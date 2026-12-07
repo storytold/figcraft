@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use figcraft_color::{Paint, PaintKind};
-use figcraft_doc::{Document, NodeId, NodeKind, Style, StyleKind, VariableId, VariableType, VariableValue};
+use figcraft_doc::{Collection, Document, Mode, NodeId, NodeKind, Style, StyleKind, Variable, VariableId, VariableType, VariableValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -144,6 +144,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "{targets, variable (id or name), library? (an enabled library: id, name or path; the variable is then one it publishes, copied in)}; binds the color variable to matching solid fill/stroke slots, replacing a color style there (text ranges with fills of their own take its value in the layer's modes)",
             true,
             bind_variable
+        ),
+        spec!(
+            "selection.createColorVariable",
+            "Create selection color variable",
+            "{targets, collection? (a local collection: id or name; default: the first, else a new one), name? (default: the next free `Color n` there), description?} → {id, collection}; makes a color variable of the solid color the targets share (its alpha included, in every mode) and binds it to them as selection.bindColorVariable does; gradients and other paints, text ranges with fills of their own (they can't hold a binding), a name the collection has, or targets that no longer share one paint are refused",
+            true,
+            create_variable
         ),
         spec!(
             "selection.detachColor",
@@ -408,6 +415,93 @@ fn bind_variable(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     Ok(json!({"ok": true}))
+}
+
+/// Why a color variable can't be made from `targets` (`selection.createColorVariable`), if it can't:
+/// a variable holds one solid color, so every target must still be that same solid paint, in a slot
+/// that takes a color variable and can hold a binding: a text range with fills of its own can't, so
+/// the new variable would bind nothing there. The style picker leaves Create variable out for such rows.
+pub fn create_variable_refusal(doc: &Document, targets: &[PaintTarget]) -> Option<String> {
+    let Some(paint) = targets.first().and_then(|t| t.paint(doc)) else { return Some("a selection color target no longer exists".into()) };
+    if !matches!(paint.kind, PaintKind::Solid { .. }) {
+        return Some("a color variable can only be made from solid paints".into());
+    }
+    if targets.iter().any(|t| t.paint(doc).as_ref() != Some(&paint)) {
+        return Some("the targets no longer share one paint".into());
+    }
+    if targets.iter().any(|t| list_field(doc, t).is_none()) {
+        return Some("a text range with fills of its own can't be bound to a variable".into());
+    }
+    targets.iter().map(slot_field).zip(targets).find_map(|(field, t)| {
+        (!crate::cmd::variables::field_takes(doc, t.id, &field, VariableType::Color)).then(|| format!("`{field}` doesn't take a color variable"))
+    })
+}
+
+/// `base N` with the smallest N no variable of `collection` is named.
+fn next_variable_name(doc: &Document, collection: Option<&str>, base: &str) -> String {
+    let taken = |n: &str| doc.variables.variables.iter().any(|v| Some(v.collection.as_str()) == collection && v.name == n);
+    (1..).map(|n| format!("{base} {n}")).find(|n| !taken(n)).unwrap_or_else(|| base.to_string())
+}
+
+fn create_variable(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "selection.createColorVariable";
+    let targets = checked_targets(s, p, CMD)?;
+    let doc = s.doc()?;
+    if let Some(why) = create_variable_refusal(doc, &targets) {
+        return Err(bad(CMD, why));
+    }
+    let paint = targets.first().and_then(|t| t.paint(doc)).ok_or_else(|| bad(CMD, "a selection color target no longer exists"))?;
+    let PaintKind::Solid { color } = paint.kind else { return Err(bad(CMD, "a color variable can only be made from solid paints")) };
+    // The alpha the color carries: a bound variable's in the color itself, a typed color's in
+    // `color_alpha` (see `Paint::solid`). An opacity of the paint's own stays on the paint.
+    let value = VariableValue::Color(color.with_alpha(color.a * paint.color_alpha));
+    let collection = match string(p, "collection") {
+        Some(c) => Some(
+            crate::library::local_collections(doc)
+                .find(|x| x.id == c || x.name == c)
+                .map(|x| x.id.clone())
+                .ok_or_else(|| bad(CMD, format!("no local collection `{c}`")))?,
+        ),
+        None => crate::library::local_collections(doc).next().map(|x| x.id.clone()),
+    };
+    let name = match string(p, "name") {
+        Some(n) => crate::cmd::variables::clean_name(&n).ok_or_else(|| bad(CMD, "name can't be empty"))?,
+        None => next_variable_name(doc, collection.as_deref(), "Color"),
+    };
+    if doc.variables.variables.iter().any(|v| Some(v.collection.as_str()) == collection.as_deref() && v.name == name) {
+        return Err(bad(CMD, format!("a variable named `{name}` already exists in this collection")));
+    }
+    let doc = s.doc_mut()?;
+    let collection = match collection {
+        Some(c) => c,
+        None => {
+            let name = (1..)
+                .map(|k| if k == 1 { "Collection".to_string() } else { format!("Collection {k}") })
+                .find(|n| doc.variables.collections.iter().all(|c| &c.name != n))
+                .unwrap_or_else(|| "Collection".into());
+            let id = doc.new_collection_id();
+            let modes = vec![Mode { id: format!("{id}/mode1"), name: "Mode 1".into() }];
+            doc.variables.collections.push(Collection { id: id.clone(), name, modes, extends: None });
+            id
+        }
+    };
+    let modes = doc.variables.collection_by_id(&collection).map(|c| c.modes.clone()).unwrap_or_default();
+    let id = doc.new_variable_id();
+    doc.variables.variables.push(Variable {
+        id: id.clone(),
+        name,
+        collection: collection.clone(),
+        kind: VariableType::Color,
+        values: modes.into_iter().map(|m| (m.id, value.clone())).collect(),
+        description: string(p, "description").unwrap_or_default(),
+        scopes: None,
+        hidden_from_publishing: false,
+        extends: None,
+        overrides: Default::default(),
+        code_syntax: Default::default(),
+    });
+    bind_variable(s, &json!({"targets": targets, "variable": id}))?;
+    Ok(json!({"id": id, "collection": collection}))
 }
 
 fn detach(s: &mut Session, p: &Value) -> Result<Value> {

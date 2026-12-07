@@ -22,6 +22,8 @@ pub(super) struct Asked {
     pub id: NodeId,
     pub key: (u64, u64, u64),
     pub bounds: figcraft_geom::Rect,
+    /// The text layout generation when it was asked for.
+    pub fonts: u64,
 }
 
 /// The image for the request numbered `seq`; `None` when it could not be rendered.

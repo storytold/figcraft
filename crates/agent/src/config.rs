@@ -289,6 +289,8 @@ pub struct CliPreset {
     pub blurb: &'static str,
     /// How to install it, shown when it is missing.
     pub install: &'static str,
+    /// How to install it on Windows, when that differs ([`CliPreset::install_command`]).
+    pub install_windows: Option<&'static str>,
     /// How to sign in, shown when it is installed but signed out.
     pub login: &'static str,
     /// Models offered before the program is asked for its own list (empty: its default only).
@@ -301,6 +303,7 @@ pub const SUBSCRIPTIONS: &[CliPreset] = &[
         kind: ApiKind::ClaudeCode,
         blurb: "Use your Claude Pro or Max plan",
         install: "curl -fsSL https://claude.ai/install.sh | bash",
+        install_windows: None,
         login: "claude auth login",
         models: &["sonnet", "opus", "haiku"],
     },
@@ -309,6 +312,7 @@ pub const SUBSCRIPTIONS: &[CliPreset] = &[
         kind: ApiKind::Codex,
         blurb: "Use your ChatGPT plan",
         install: "brew install codex",
+        install_windows: Some(r#"powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex""#),
         login: "codex login",
         models: &[],
     },
@@ -317,10 +321,18 @@ pub const SUBSCRIPTIONS: &[CliPreset] = &[
         kind: ApiKind::OpenCode,
         blurb: "Use the providers OpenCode is signed in to",
         install: "curl -fsSL https://opencode.ai/install | bash",
+        install_windows: None,
         login: "opencode auth login",
         models: &[],
     },
 ];
+
+impl CliPreset {
+    /// How to install it on this computer: on Windows when `windows`, else on macOS or Linux.
+    pub fn install_command(&self, windows: bool) -> &'static str {
+        if windows { self.install_windows.unwrap_or(self.install) } else { self.install }
+    }
+}
 
 /// The model to start with once an endpoint listed its models: the first id that matches one of
 /// `prefer` (newest first, skipping small and non-chat models), else the first chat model.
@@ -464,6 +476,17 @@ mod tests {
         assert!(p.ready());
         assert!(p.kind.is_cli());
         assert!(!p.models.is_empty());
+    }
+
+    #[test]
+    fn the_install_command_fits_the_platform() {
+        let codex = SUBSCRIPTIONS.iter().find(|s| s.kind == ApiKind::Codex).expect("Codex");
+        assert_eq!(codex.install_command(false), "brew install codex");
+        let windows = codex.install_command(true);
+        assert!(windows.starts_with("powershell ") && windows.contains("https://chatgpt.com/codex/install.ps1"), "{windows}");
+        assert!(!windows.contains("brew"));
+        let claude = SUBSCRIPTIONS.iter().find(|s| s.kind == ApiKind::ClaudeCode).expect("Claude Code");
+        assert_eq!(claude.install_command(true), claude.install, "no Windows command of its own");
     }
 
     #[test]

@@ -78,7 +78,16 @@ pub fn paste(app: &mut FigApp, event_text: Option<&str>, at: Option<(f64, f64)>)
                 }
             }
         } else {
-            clipboard_pixels(app)
+            let pixels = clipboard_pixels(app);
+            // SVG code copied in an editor or a web page often comes with a picture of it: the
+            // code is what was copied, and it pastes as editable vectors (#2195). Markup that
+            // doesn't import leaves the picture to paste, as before.
+            if let Some(svg) = sys_text.as_deref().filter(|t| pixels.is_some() && figcraft_engine::looks_like_svg(t))
+                && (dev_mode_refuses(app, "edit.paste") || import_svg_text(app, svg, (cx, cy), at.is_none()).is_ok())
+            {
+                return;
+            }
+            pixels
         };
         if let Some((bytes, (w, h))) = image {
             if dev_mode_refuses(app, "edit.paste") {
@@ -180,8 +189,9 @@ fn is_clipboard_marker(text: &str) -> bool {
 }
 
 /// Paste text from another app at `(cx, cy)` (`center`: centred there): a comment's link opens its
-/// thread, a prototype's link presents it, SVG imports, spreadsheet cells on a board make a table,
-/// a web address on a board makes a link card, anything else becomes a text layer.
+/// thread, a prototype's link presents it, SVG imports (on a board too, even when tab-indented),
+/// spreadsheet cells on a board make a table, a web address on a board makes a link card,
+/// anything else becomes a text layer.
 fn paste_text(app: &mut FigApp, text: &str, (cx, cy): (f64, f64), center: bool) {
     let board = app.session.doc().is_ok_and(figcraft_engine::board::is_board);
     if text.trim().starts_with("figcraft://comment/") {
@@ -190,7 +200,31 @@ fn paste_text(app: &mut FigApp, text: &str, (cx, cy): (f64, f64), center: bool) 
         app.run("proto.present", json!({"link": text.trim()}));
     } else if dev_mode_refuses(app, "edit.paste") {
         // Dev Mode: the note says why nothing was pasted.
-    } else if let Some((cells, more)) = board.then(|| figcraft_engine::board_table::spreadsheet_cells(text)).flatten() {
+    } else if figcraft_engine::looks_like_svg(text) {
+        // Ahead of the board's table: tab-indented markup would otherwise read as cells (#2195).
+        // Markup that doesn't import still makes the table or link card it reads as there.
+        if let Err(e) = import_svg_text(app, text, (cx, cy), center)
+            && !(board && paste_on_board(app, text, (cx, cy), center))
+        {
+            app.failed("file.import", &e);
+        }
+    } else if !(board && paste_on_board(app, text, (cx, cy), center)) {
+        app.run("text.create", json!({"text": text, "x": cx, "y": cy}));
+    }
+}
+
+/// Import SVG markup at `(cx, cy)` (`center`: centred there). An error leaves nothing added and
+/// isn't shown, for the caller to fall back on what else the clipboard holds.
+fn import_svg_text(app: &mut FigApp, svg: &str, (cx, cy): (f64, f64), center: bool) -> figcraft_engine::Result<Value> {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(svg.as_bytes());
+    app.try_run_user("file.import", json!({"data": b64, "name": "Pasted SVG.svg", "x": cx, "y": cy, "center": center}))
+}
+
+/// On a board, spreadsheet cells make a table and a web address makes a link card. False when
+/// `text` is neither (nothing was pasted).
+fn paste_on_board(app: &mut FigApp, text: &str, (cx, cy): (f64, f64), center: bool) -> bool {
+    if let Some((cells, more)) = figcraft_engine::board_table::spreadsheet_cells(text) {
         // Centred in the view, or (Paste here) its top-left at the point.
         let mut params = json!({"cells": cells});
         if !center {
@@ -203,7 +237,7 @@ fn paste_text(app: &mut FigApp, text: &str, (cx, cy): (f64, f64), center: bool) 
                 &[("rows", &rows.to_string()), ("columns", &columns.to_string())],
             ));
         }
-    } else if let Some(url) = board.then(|| figcraft_engine::board::web_address(text)).flatten() {
+    } else if let Some(url) = figcraft_engine::board::web_address(text) {
         // A card at once (centred in the view, or its top-left at the point), its preview when the
         // page answers: offline it stays a card naming the address and site.
         let mut params = json!({"url": url});
@@ -216,13 +250,10 @@ fn paste_text(app: &mut FigApp, text: &str, (cx, cy): (f64, f64), center: bool) 
                 app.failed("board.linkPreview", &e);
             }
         }
-    } else if figcraft_engine::looks_like_svg(text) {
-        use base64::Engine as _;
-        let b64 = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
-        app.run_user("file.import", json!({"data": b64, "name": "Pasted SVG.svg", "x": cx, "y": cy, "center": center}));
     } else {
-        app.run("text.create", json!({"text": text, "x": cx, "y": cy}));
+        return false;
     }
+    true
 }
 
 /// The clipboard's encoded image and its pixel dimensions.

@@ -192,6 +192,7 @@ fn measure(table: &mut Table, col: usize, layers: usize) -> CliResult<()> {
                 alt: false,
                 cmd: false,
                 ctrl: false,
+                space: false,
                 zoom,
                 pressure: None,
             };

@@ -233,6 +233,24 @@ fn settle_click(app: &mut FigApp, ctx: &egui::Context) {
     }
 }
 
+/// Whether Space was down when the primary button went up this frame (None: it didn't), from the
+/// order of the frame's events: the last Space event before the release says, or else the state
+/// the frame began with.
+fn space_at_release(i: &egui::InputState) -> Option<bool> {
+    let release =
+        i.events.iter().position(|e| matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. }))?;
+    // Space's event: (down after it, down before it; a key repeat was down already).
+    let space = |e: &egui::Event| match e {
+        egui::Event::Key { key: egui::Key::Space, pressed, repeat, .. } => Some((*pressed, *repeat || !*pressed)),
+        _ => None,
+    };
+    Some(match i.events[..release].iter().rev().find_map(space) {
+        Some((down, _)) => down,
+        // None before the release: as it was before the first one after it, or as it is now.
+        None => i.events[release..].iter().find_map(space).map_or_else(|| i.key_down(egui::Key::Space), |(_, before)| before),
+    })
+}
+
 /// The pointer and keys on the canvas. False when something on it with a cursor of its own has
 /// the pointer (a comment pin, a ruler guide, a gradient or padding handle): the tool's cursor
 /// then doesn't show.
@@ -255,7 +273,14 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     let scroll = wheel + pan;
     let editing_text = app.session.ds().map(|d| d.text_edit.is_some()).unwrap_or(false);
     let typing_elsewhere = crate::a11y::field_focused(&ctx);
-    app.canvas.space_pan = space && !editing_text && !typing_elsewhere;
+    // A drop takes Space as it was when the button went up, even where Space went down or up later
+    // in the same frame.
+    let space_keep = ctx.input(space_at_release).unwrap_or(space) && !editing_text && !typing_elsewhere;
+    let space = space && !editing_text && !typing_elsewhere;
+    // Space pressed while layers are being moved keeps them in their parent instead of panning.
+    let moving = app.canvas.dragging && app.session.tool.moves_layers();
+    app.canvas.space_pan = space && !moving;
+    app.canvas.space_keep = space_keep && moving;
     if !app.canvas.dragging && crate::selection_spacing::input(app, &ctx, hover_pos, resp.hovered(), app.canvas.space_pan) {
         return false;
     }
@@ -308,7 +333,7 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
             ds.revision += 1;
         }
     }
-    if zoom_tool(app, ui, resp, pos, mods, editing_text || typing_elsewhere) {
+    if zoom_tool(app, ui, resp, pos, mods, editing_text || typing_elsewhere) || crate::stamp_wheel::open(app) {
         return true;
     }
     // Middle-button (or side-button) / space panning.
@@ -436,12 +461,21 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
             send(app, PointerKind::Up, release_pos.unwrap_or(pos), &mods);
         }
     }
+    frame_for_ink_hold(app, &ctx);
     // Padding hover changes the cursor without skipping the normal hover and context-menu paths.
     if let Some(cursor) = handle_cursor {
         ctx.set_cursor_icon(cursor);
         false
     } else {
         true
+    }
+}
+
+/// A marker or highlighter stroke resting under the held button turns into a shape after a moment
+/// (#2641): a frame then sends the move that does it, though the pointer is still.
+fn frame_for_ink_hold(app: &FigApp, ctx: &egui::Context) {
+    if let Some(wait) = app.session.ink_hold_wait() {
+        ctx.request_repaint_after(wait);
     }
 }
 
