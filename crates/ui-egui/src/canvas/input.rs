@@ -391,7 +391,7 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     if resp.double_clicked() || (resp.triple_clicked() && (!editing || empty_canvas())) {
         let ev = pointer_event(app, PointerKind::DoubleClick, pos, &mods);
         if let Err(e) = app.session.pointer(&ev) {
-            app.toast(e.to_string());
+            app.toast_engine(&e);
         }
         app.canvas.dragging = false;
         return true;
@@ -519,7 +519,7 @@ fn send(app: &mut FigApp, kind: PointerKind, pos: Pos2, m: &egui::Modifiers) {
     if let Err(e) = app.session.pointer(&ev)
         && !matches!(e, figcraft_engine::EngineError::NoGesture)
     {
-        app.toast(e.to_string());
+        app.toast_engine(&e);
     }
     app.canvas.last_hover = hover.then(|| HoverKey::of(app, ev));
     app.handle_ui_requests();

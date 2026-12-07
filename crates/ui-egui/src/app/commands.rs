@@ -106,12 +106,15 @@ impl FigApp {
         }
     }
 
-    /// Show command `id`'s error.
+    /// Show command `id`'s error: the toast in the UI language ([`FigApp::toast_engine`]), the last
+    /// error and the notifications (which the control channel reports) and the log in the engine's
+    /// English.
     pub(crate) fn failed(&mut self, id: &str, e: &figcraft_engine::EngineError) {
         let msg = e.to_string();
         // A plugin's failure text may carry CR or terminal controls: log it escaped.
         log::warn!("{id}: {}", msg.escape_debug());
-        self.show_error(msg);
+        self.toast_engine(e);
+        self.ui.last_error = Some(msg);
     }
 
     /// Show an error as a toast, kept as the last error.
@@ -190,7 +193,7 @@ impl FigApp {
                     if let Some(id) = r.data.get("id").and_then(figcraft_engine::params::id_of)
                         && let Err(e) = figcraft_engine::board::edit_text(&mut self.session, id)
                     {
-                        self.toast(e.to_string());
+                        self.toast_engine(&e);
                     }
                 }
                 "panel.prototype" => self.ui.right_tab = RightTab::Prototype,

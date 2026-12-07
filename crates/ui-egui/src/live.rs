@@ -425,7 +425,7 @@ pub fn chat_box(app: &mut FigApp, ctx: &egui::Context) {
     if resp.changed() {
         chat.typed = Some(now);
         if let Err(e) = app.session.live_chat(&chat.text) {
-            app.toast(e.to_string());
+            app.toast_engine(&e);
             return;
         }
     }

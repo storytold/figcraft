@@ -34,6 +34,9 @@ fn list_id() -> egui::Id {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Notice {
     pub text: String,
+    /// The engine's English when `text` is its translation (an engine refusal): what the control
+    /// channel reports, the same on every machine.
+    pub english: Option<String>,
     pub at: u64,
     pub read: bool,
 }
@@ -49,12 +52,20 @@ impl Notices {
     /// Keep `text`, shown at `at`. The same message again (a retry, a repeated click) moves its
     /// entry to the top instead of filling the list with copies.
     pub fn push(&mut self, text: &str, at: u64) {
-        if let Some(i) = self.list.iter().position(|n| n.text == text) {
+        self.push_translated(text, None, at);
+    }
+
+    /// [`push`](Self::push) for an engine message shown translated, `english` its engine text.
+    /// The same message is matched by its engine English, so one shown again in another language
+    /// still moves its entry.
+    pub fn push_translated(&mut self, text: &str, english: Option<&str>, at: u64) {
+        let same = english.unwrap_or(text);
+        if let Some(i) = self.list.iter().position(|n| n.english.as_deref().unwrap_or(&n.text) == same) {
             self.list.remove(i);
         } else if self.list.len() == KEEP {
             self.list.pop_front();
         }
-        self.list.push_back(Notice { text: text.to_owned(), at, read: false });
+        self.list.push_back(Notice { text: text.to_owned(), english: english.map(str::to_owned), at, read: false });
     }
 
     pub fn unread(&self) -> usize {
@@ -79,9 +90,11 @@ impl Notices {
         self.list.clear();
     }
 
-    /// The control channel's view (`ui.inspect` → `notices`), newest first.
+    /// The control channel's view (`ui.inspect` → `notices`), newest first: engine messages in the
+    /// engine's English, whatever the UI language.
     pub fn inspect(&self) -> Value {
-        let items: Vec<_> = self.list.iter().rev().map(|n| json!({"text": n.text, "at": n.at, "read": n.read})).collect();
+        let text = |n: &Notice| n.english.clone().unwrap_or_else(|| n.text.clone());
+        let items: Vec<_> = self.list.iter().rev().map(|n| json!({"text": text(n), "at": n.at, "read": n.read})).collect();
         json!({"open": self.is_open(), "unread": self.unread(), "items": items})
     }
 }

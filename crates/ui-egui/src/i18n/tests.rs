@@ -11,6 +11,7 @@ use super::{Forms, LANGS, Lang, Plural, Text, chain, counted, fill, find, lookup
 fn dynamic_keys() -> BTreeSet<String> {
     let mut keys: BTreeSet<String> = figcraft_engine::catalog::MENU.iter().flat_map(|m| m.menu.split('/')).map(str::to_string).collect();
     keys.extend(dynamic_labels().into_iter().map(str::to_string));
+    keys.extend(super::ENGINE_FRAMES.map(str::to_string));
     keys
 }
 
@@ -331,6 +332,12 @@ fn english_text_is_its_key_except_plurals() {
         }
     }
     assert!(english().commands().is_empty() && english().menu().is_empty(), "English command labels come from the engine");
+    assert!(english().engine().is_empty(), "English refusals come from the engine (figcraft_engine::MESSAGES)");
+}
+
+/// The keys `[engine]` entries translate: the engine's refusals, with their English text.
+fn engine_messages() -> &'static [(&'static str, &'static str)] {
+    figcraft_engine::MESSAGES
 }
 
 /// The ids `[commands]` entries translate: every command and every main-menu item.
@@ -366,6 +373,13 @@ fn catalogs_have_known_keys_and_matching_placeholders() {
         for (id, _) in lang.menu() {
             assert!(menu_worded_differently().contains(id), "{}: [menu] {id:?} reads like the command; [commands] covers it", lang.code);
         }
+        for (key, t) in lang.engine() {
+            let english = engine_messages().iter().find(|(k, _)| k == key).map(|(_, e)| *e);
+            let english = english.unwrap_or_else(|| panic!("{}: unknown [engine] key {key:?}", lang.code));
+            assert!(matches!(t, Text::Plain(s) if !s.trim().is_empty()), "{}: [engine] {key:?} is empty or plural", lang.code);
+            let got = placeholders(forms(t)[0]);
+            assert_eq!(got, placeholders(english), "{}: [engine] {key:?} placeholders differ from English", lang.code);
+        }
     }
 }
 
@@ -380,7 +394,15 @@ fn missing_translations_report() {
         let ui: Vec<_> = english().ui().iter().map(|(k, _)| *k).filter(|k| own().all(|l| find(l.ui(), k).is_none())).collect();
         let commands: Vec<_> = ids.iter().filter(|id| own().all(|l| find(l.commands(), id).is_none())).collect();
         let menu: Vec<_> = worded.iter().filter(|id| own().all(|l| find(l.menu(), id).is_none())).collect();
-        println!("{}: {} UI strings, {} command labels, {} menu wordings missing", lang.code, ui.len(), commands.len(), menu.len());
+        let engine: Vec<_> = engine_messages().iter().map(|(k, _)| *k).filter(|k| own().all(|l| find(l.engine(), k).is_none())).collect();
+        println!(
+            "{}: {} UI strings, {} command labels, {} menu wordings, {} engine messages missing",
+            lang.code,
+            ui.len(),
+            commands.len(),
+            menu.len(),
+            engine.len()
+        );
         for k in ui {
             println!("  {k:?}");
         }
@@ -389,6 +411,9 @@ fn missing_translations_report() {
         }
         for id in menu {
             println!("  [menu] {id}");
+        }
+        for key in engine {
+            println!("  [engine] {key}");
         }
     }
 }
@@ -406,6 +431,43 @@ fn lookups_fall_back_to_english_and_fill_placeholders() {
     // A key Spanish lacks reads English; Spanish entries read Spanish.
     let (k, t) = LANGS[es].ui().first().unwrap();
     assert!(matches!(lookup(es, k), Some(x) if std::ptr::eq(x, t)));
+}
+
+/// A refusal from the engine reads in the UI language by its stable key, its command id and batch
+/// step kept; English reads exactly as the engine's text (what the control channel returns).
+#[test]
+fn engine_refusals_read_in_the_ui_language_with_english_fallback() {
+    use figcraft_engine::EngineError;
+    use figcraft_engine::board::NEEDS_BOARD;
+    let es = LANGS.iter().position(|l| l.code == "es").unwrap();
+    assert!(LANGS[es].draft);
+    let refused = EngineError::Disabled("board.sticky".into(), NEEDS_BOARD.into());
+    assert_eq!(super::engine_error_in(0, &refused), refused.to_string(), "English reads as the engine");
+    let shown = super::engine_error_in(es, &refused);
+    let reason = find(LANGS[es].engine(), "board.needsBoard").map(forms).unwrap()[0];
+    assert!(shown.contains(reason) && shown.contains("`board.sticky`") && !shown.contains(NEEDS_BOARD), "{shown}");
+    assert_ne!(shown, refused.to_string());
+    // In a batch, the step is kept.
+    let step = EngineError::Disabled("board.sticky".into(), format!("step 3: {NEEDS_BOARD}"));
+    let shown = super::engine_error_in(es, &step);
+    assert!(shown.contains(reason) && shown.contains('3') && !shown.contains("step 3"), "{shown}");
+    // Every refusal reads in every language, the English text where its catalog has no entry.
+    for (i, lang) in LANGS.iter().enumerate() {
+        for (key, english) in engine_messages() {
+            let e = EngineError::Disabled("x.y".into(), (*english).into());
+            let want = chain(i).find_map(|l| find(l.engine(), key)).map_or(*english, |t| forms(t)[0]);
+            assert!(super::engine_error_in(i, &e).contains(want), "{}: {key}", lang.code);
+        }
+    }
+    // A language whose catalog lacks the key: English.
+    let untranslated = |i: usize| LANGS[i].code != "en" && chain(i).all(|c| find(c.engine(), "board.needsBoard").is_none());
+    if let Some(i) = (0..LANGS.len()).find(|&i| untranslated(i)) {
+        assert!(super::engine_error_in(i, &refused).contains(NEEDS_BOARD), "{}", LANGS[i].code);
+    }
+    // Errors that aren't known refusals read as the engine wrote them.
+    for e in [EngineError::Disabled("x.y".into(), "not a known reason".into()), EngineError::NoDocument] {
+        assert_eq!(super::engine_error_in(es, &e), e.to_string());
+    }
 }
 
 #[test]
@@ -528,7 +590,9 @@ fn latin_american_spanish_overlays_spanish() {
     // An overlay lists only what differs from the catalog under it.
     for lang in LANGS.iter().filter(|l| l.parent != 0) {
         let under = &LANGS[lang.parent];
-        for (table, base) in [(lang.ui(), under.ui()), (lang.commands(), under.commands()), (lang.menu(), under.menu())] {
+        for (table, base) in
+            [(lang.ui(), under.ui()), (lang.commands(), under.commands()), (lang.menu(), under.menu()), (lang.engine(), under.engine())]
+        {
             for (k, t) in table {
                 let same = find(base, k).is_some_and(|b| forms(b) == forms(t));
                 assert!(!same, "{}: {k:?} reads as in {}", lang.code, under.code);
