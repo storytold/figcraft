@@ -123,7 +123,9 @@ pub(super) fn far_padding_fields(schema: &super::kiwi::Schema) -> [bool; 2] {
 /// The shared mapper gives a layer without `stackPaddingRight` (`stackPaddingBottom`) its left
 /// (top) padding, which is right only for a file without those fields. A file that has them leaves
 /// a side out when it is 0, so each mapped layer no file layer, main or override row gives that
-/// side a value has none there (#2914). `sides`: the fields the file's schema has.
+/// side a value has none there (#2914). An instance's main is the one the mapper resolved
+/// (`componentId`, after swaps), else the file's. Cached library branches are corrected too.
+/// `sides`: the fields the file's schema has.
 fn far_padding(msg: &Kv, json: &mut Value, sides: [bool; 2]) {
     let nodes = msg.get("nodeChanges").map(Kv::list).unwrap_or_default();
     for ((field, key), _) in FAR_PADDING.iter().zip(sides).filter(|(_, has)| *has) {
@@ -147,10 +149,11 @@ fn far_padding(msg: &Kv, json: &mut Value, sides: [bool; 2]) {
             }
             layers.insert(id, (n.get(field).is_some(), main));
         }
-        each_tree_layer(json, &mut |layer| {
+        each_mapped_layer(json, &mut |layer| {
             let Some(id) = layer.get("id").and_then(Value::as_str) else { return };
             let Some((stores, main)) = layers.get(own_guid(id)) else { return };
-            let from_main = main.as_ref().and_then(|m| layers.get(m)).is_some_and(|(s, _)| *s);
+            let main = layer.get("componentId").and_then(Value::as_str).map(own_guid).or(main.as_deref());
+            let from_main = main.and_then(|m| layers.get(m)).is_some_and(|(s, _)| *s);
             let bound = layer.get("boundVariables").and_then(|b| b.get(*key)).is_some();
             if *stores || from_main || bound || glass_source(&rows, id).is_some() {
                 return;
@@ -373,6 +376,28 @@ fn variant_bindings(msg: &Kv, json: &mut Value) {
 fn each_tree_layer(json: &mut Value, f: &mut impl FnMut(&mut Value)) {
     let Some(document) = json.get_mut("document") else { return };
     let mut pending = vec![document];
+    while let Some(layer) = pending.pop() {
+        f(layer);
+        if let Some(children) = layer.get_mut("children").and_then(Value::as_array_mut) {
+            pending.extend(children.iter_mut().rev());
+        }
+    }
+}
+
+/// [`each_tree_layer`] over the document and the cached library branches
+/// (`FIG_LIBRARY_CONTEXTS_FIELD`), which the importer builds into the library store.
+fn each_mapped_layer(json: &mut Value, f: &mut impl FnMut(&mut Value)) {
+    let Value::Object(fields) = json else { return };
+    let mut pending: Vec<&mut Value> = Vec::new();
+    for (name, value) in fields.iter_mut() {
+        if name == "document" {
+            pending.push(value);
+        } else if name == craft_fig::rest::FIG_LIBRARY_CONTEXTS_FIELD
+            && let Some(branches) = value.as_array_mut()
+        {
+            pending.extend(branches.iter_mut());
+        }
+    }
     while let Some(layer) = pending.pop() {
         f(layer);
         if let Some(children) = layer.get_mut("children").and_then(Value::as_array_mut) {

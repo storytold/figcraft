@@ -5,7 +5,7 @@
 use figcraft_doc::{Document, Node};
 
 use super::kiwi::{Kv, Schema};
-use super::tests::{arr, at, canvas, e, f, g, node, o, xy};
+use super::tests::{arr, at, canvas, e, f, g, node, o, s, xy};
 use super::*;
 
 const SCHEMA: &str = "
@@ -18,7 +18,7 @@ struct Matrix float m00, float m01, float m02, float m10, float m11, float m12
 message ParentIndex GUID guid, string position
 message GUIDPath GUID[] guids
 message SymbolData GUID symbolID, NodeChange[] symbolOverrides
-message NodeChange GUID guid, ParentIndex parentIndex, NodeType type, string name, Vector size, Matrix transform, SymbolData symbolData, StackMode stackMode, StackSize stackPrimarySizing, float stackSpacing, float stackHorizontalPadding, float stackVerticalPadding, float stackPaddingRight, float stackPaddingBottom, NodeChange[] derivedSymbolData, GUIDPath guidPath
+message NodeChange GUID guid, ParentIndex parentIndex, NodeType type, string name, bool internalOnly, GUID overriddenSymbolID, Vector size, Matrix transform, SymbolData symbolData, StackMode stackMode, StackSize stackPrimarySizing, float stackSpacing, float stackHorizontalPadding, float stackVerticalPadding, float stackPaddingRight, float stackPaddingBottom, NodeChange[] derivedSymbolData, GUIDPath guidPath
 message Message NodeChange[] nodeChanges
 ";
 
@@ -107,4 +107,42 @@ fn an_instance_takes_its_mains_far_paddings() {
     assert_eq!(padding(&doc, "StoredCopy")[2], 16.0);
     assert_eq!(padding(&doc, "Missing"), [36.0, 0.0, 0.0, 0.0]);
     assert_eq!(padding(&doc, "MissingCopy")[2], 0.0);
+}
+
+/// An instance `name` of main `main`, with further `symbolData` fields.
+fn instance(id: u64, parent: (u64, &str), name: &str, main: u64, symbol: Vec<(&'static str, Kv<'static>)>) -> Kv<'static> {
+    let mut data = vec![("symbolID", g(main))];
+    data.extend(symbol);
+    node(id, Some(parent), "INSTANCE", name, vec![("size", xy(200.0, 136.0)), ("transform", at(300.0, 0.0)), ("symbolData", o(data))])
+}
+
+#[test]
+fn a_cached_library_component_gets_no_missing_bottom_padding() {
+    let mut nodes = vec![node(2, Some((0, "~")), "CANVAS", "Internal", vec![("internalOnly", Kv::Bool(true))])];
+    let mut main = column(5, "SYMBOL", "Library column", vec![("stackVerticalPadding", f(36.0))]);
+    let Kv::Object(fields) = &mut main[0] else { panic!("not a node") };
+    fields.iter_mut().find(|(k, _)| *k == "parentIndex").unwrap().1 = o(vec![("guid", g(2)), ("position", s("!"))]);
+    nodes.extend(main);
+    nodes.push(instance(20, (1, "!"), "Placed", 5, vec![]));
+    let doc = import_nodes(nodes);
+    assert!(doc.is_remote(find(&doc, "Library column").id), "the main is a cached library component");
+    assert_eq!(padding(&doc, "Library column"), [36.0, 0.0, 0.0, 0.0]);
+    assert_eq!(padding(&doc, "Placed")[2], 0.0);
+}
+
+#[test]
+fn a_swapped_instance_takes_the_far_paddings_of_the_main_it_was_swapped_to() {
+    // "Plain" leaves its bottom padding out and "Padded" stores one. "Card" holds an instance of
+    // "Plain", which a placed "Card" swaps for "Padded".
+    let mut nodes = column(5, "SYMBOL", "Plain", vec![("stackVerticalPadding", f(36.0))]);
+    nodes.extend(column(10, "SYMBOL", "Padded", vec![("stackVerticalPadding", f(36.0)), ("stackPaddingBottom", f(16.0))]));
+    nodes.push(node(30, Some((1, "#")), "SYMBOL", "Card", vec![("size", xy(200.0, 152.0)), ("transform", at(0.0, 400.0))]));
+    nodes.push(instance(31, (30, "!"), "Slot", 5, vec![]));
+    let swap = o(vec![("guidPath", o(vec![("guids", arr(vec![g(31)]))])), ("overriddenSymbolID", g(10))]);
+    nodes.push(instance(40, (1, "$"), "Placed card", 30, vec![("symbolOverrides", arr(vec![swap]))]));
+    let doc = import_nodes(nodes);
+    assert_eq!(padding(&doc, "Slot")[2], 0.0);
+    let placed = find(&doc, "Placed card");
+    let slot = doc.node(placed.children[0]).unwrap();
+    assert_eq!(slot.layout.as_ref().expect("the swapped copy has auto layout").padding[2], 16.0);
 }
