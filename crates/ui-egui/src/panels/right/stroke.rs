@@ -233,12 +233,21 @@ fn first_pair(dashes: &[f64]) -> [f64; 2] {
     [dash, dashes.get(1).copied().unwrap_or(dash)]
 }
 
-/// The Dashes field's text as a pattern: numbers of 0 or more separated by commas (`10, 20, 10`).
-/// `None` for anything else, or nothing at all.
+/// The Dashes field's text as a pattern: numbers of 0 or more separated by commas (`10, 20, 10`),
+/// or by semicolons, where a comma is a decimal comma (`1,5; 2`, as [`dashes_text`] writes them in
+/// a language that has one). `None` for anything else, or nothing at all.
 fn parse_dashes(text: &str) -> Option<Vec<f64>> {
-    let number = |s: &str| s.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0);
-    let values = text.split(',').map(str::trim).filter(|s| !s.is_empty()).map(number).collect::<Option<Vec<f64>>>()?;
+    let number = |s: &str| s.replace(',', ".").parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0);
+    let list = if text.contains(';') { ';' } else { ',' };
+    let values = text.split(list).map(str::trim).filter(|s| !s.is_empty()).map(number).collect::<Option<Vec<f64>>>()?;
     (!values.is_empty()).then_some(values)
+}
+
+/// Dash pattern `d` as the Dashes field shows it in language `code`: separated by commas, or by
+/// semicolons where the language writes a decimal comma, so [`parse_dashes`] reads it back.
+fn dashes_text(d: &[f64], code: &str) -> String {
+    let list = if crate::i18n::decimal_separator(code) == ',' { "; " } else { ", " };
+    d.iter().map(|v| widgets::fmt_num_in(*v, code)).collect::<Vec<_>>().join(list)
 }
 
 /// The Stroke style menu and the fields of the style it shows: Dash and Gap, or a Custom list of
@@ -281,7 +290,7 @@ fn dash_settings(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], dashes: Option<&
     });
     let Some(d) = pattern else { return };
     if custom {
-        let text = d.iter().map(|v| widgets::fmt_num(*v)).collect::<Vec<_>>().join(", ");
+        let text = dashes_text(d, crate::i18n::current_code());
         widgets::setting_row(ui, tr("Dashes"), |ui| {
             let Some(typed) = widgets::text_field(ui, Id::unique("stroke_dashes"), &text, control, "").filter(|t| *t != text) else {
                 return;
@@ -505,5 +514,33 @@ pub(crate) fn cap_art(p: &egui::Painter, r: Rect, col: Color32, cap: StrokeCap, 
             line(at(5.0, 0.0), 1.5);
             fill(vec![at(0.0, 0.0), at(5.0, -5.0), at(10.0, 0.0), at(5.0, 5.0)]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{dashes_text, parse_dashes};
+
+    #[test]
+    fn fractional_dashes_show_by_language_and_keep_their_pattern() {
+        let pattern = [1234.5, 2.0, 0.25, 10.0];
+        assert_eq!(dashes_text(&pattern, "en"), "1234.5, 2, 0.25, 10");
+        assert_eq!(dashes_text(&pattern, "de"), "1234,5; 2; 0,25; 10");
+        assert_eq!(dashes_text(&pattern, "fr"), "1234,5; 2; 0,25; 10");
+        for code in ["en", "de", "fr", "es-419", "pt-BR"] {
+            let shown = dashes_text(&pattern, code);
+            assert_eq!(parse_dashes(&shown).as_deref(), Some(&pattern[..]), "{shown} in {code}");
+        }
+    }
+
+    #[test]
+    fn dashes_read_commas_as_a_list_without_semicolons() {
+        assert_eq!(parse_dashes("10, 20, 10"), Some(vec![10.0, 20.0, 10.0]));
+        assert_eq!(parse_dashes("1.5, 2"), Some(vec![1.5, 2.0]));
+        assert_eq!(parse_dashes("1,5; 2"), Some(vec![1.5, 2.0]));
+        assert_eq!(parse_dashes("1.5; 2;"), Some(vec![1.5, 2.0]));
+        assert_eq!(parse_dashes("1,5,2; 3"), None);
+        assert_eq!(parse_dashes("-1; 2"), None);
+        assert_eq!(parse_dashes(" ; "), None);
     }
 }

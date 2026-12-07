@@ -195,7 +195,12 @@ pub fn local_numbers_in(text: &str, code: &str) -> String {
 /// [`local_numbers_in`] the language the UI shows. What is saved, copied or sent over the control
 /// channel keeps its decimal point: this is for display only.
 pub fn local_numbers(text: &str) -> String {
-    local_numbers_in(text, current().map_or("en", |l| l.code))
+    local_numbers_in(text, current_code())
+}
+
+/// The code of the language the UI shows ("en" when none is set).
+pub fn current_code() -> &'static str {
+    current().map_or("en", |l| l.code)
 }
 
 /// Show the language of `pref` (a language code, or "system" for `system`, the OS or browser

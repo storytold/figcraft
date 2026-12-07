@@ -237,7 +237,7 @@ pub(crate) fn fmt_num_in(v: f64, code: &str) -> String {
 
 /// [`fmt_num_in`] the language the UI shows: how number fields show their values.
 pub(crate) fn fmt_num_local(v: f64) -> String {
-    crate::i18n::local_numbers(&fmt_num(v))
+    fmt_num_in(v, crate::i18n::current_code())
 }
 
 /// What a number field's variable button did.
