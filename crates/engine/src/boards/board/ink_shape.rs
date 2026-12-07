@@ -18,6 +18,9 @@ const OUTLINE_SLACK: f64 = 0.12;
 /// How far to each side of the shaft an arrow's wings reach, at least, as a share of how far the
 /// head reaches from the tip.
 const WING_SPREAD: f64 = 0.3;
+/// A loop's box turned less than this (radians, 5°) from level is taken as level: a hand-drawn
+/// box is rarely quite straight.
+const LEVEL_SNAP: f64 = 5.0 * std::f64::consts::PI / 180.0;
 
 /// Where a marker or highlighter stroke's pointer came to rest and when, and the shape the stroke
 /// became once it rested long enough.
@@ -42,13 +45,19 @@ pub(crate) fn clean_shape(points: &[Point], min: f64) -> Option<BezPath> {
     }
     let (first, last) = (points[0], points[points.len() - 1]);
     let length: f64 = points.windows(2).map(|w| (w[1] - w[0]).hypot()).sum();
-    if (last - first).hypot() < 0.25 * size && length > 1.8 * size { closed_shape(points, bounds, min) } else { open_shape(points, min) }
+    if (last - first).hypot() < 0.25 * size && length > 1.8 * size { closed_shape(points, min) } else { open_shape(points, min) }
 }
 
-/// A loop: the rectangle or the ellipse of its bounds, whichever it follows more closely.
-fn closed_shape(points: &[Point], b: Rect, min: f64) -> Option<BezPath> {
+/// A loop: the rectangle or the ellipse of the smallest box around it, turned as the loop is
+/// (level when it is within a few degrees of level), whichever it follows more closely. Narrow
+/// loops count as long as they are `min` across.
+fn closed_shape(points: &[Point], min: f64) -> Option<BezPath> {
+    let angle = box_angle(points);
+    let turn = |p: Point| rotate(p.to_vec2(), -angle).to_point();
+    let local: Vec<Point> = points.iter().map(|p| turn(*p)).collect();
+    let b = local.iter().map(|p| Rect::from_points(*p, *p)).reduce(|a, b| a.union(b))?;
     let (w, h) = (b.width(), b.height());
-    if w.min(h) < min.max(0.2 * w.max(h)) {
+    if w.min(h) < min.max(1e-6) {
         return None;
     }
     // A loop that leaves most of its box empty (a triangle, a figure eight) is neither.
@@ -56,31 +65,83 @@ fn closed_shape(points: &[Point], b: Rect, min: f64) -> Option<BezPath> {
         return None;
     }
     let (c, rx, ry) = (b.center(), w / 2.0, h / 2.0);
-    let n = points.len() as f64;
-    // How far each point is from the box's outline, in half-sizes of the box.
+    // How far the stroke strays is measured against the box's size as a whole, so a narrow box's
+    // short sides don't make every wobble count double.
+    let scale = (rx * ry).sqrt();
+    let n = local.len() as f64;
     let off_box =
-        points.iter().map(|p| ((p.x - b.x0).abs().min((p.x - b.x1).abs()) / rx).min((p.y - b.y0).abs().min((p.y - b.y1).abs()) / ry)).sum::<f64>()
-            / n;
-    // And from the ellipse inside it, as a share of its radius at that angle.
-    let off_ellipse = points.iter().map(|p| ((p.x - c.x) / rx).hypot((p.y - c.y) / ry) - 1.0).map(f64::abs).sum::<f64>() / n;
+        local.iter().map(|p| (p.x - b.x0).abs().min((p.x - b.x1).abs()).min((p.y - b.y0).abs().min((p.y - b.y1).abs()))).sum::<f64>() / n / scale;
+    let off_ellipse = local.iter().map(|p| off_ellipse(*p - c, rx, ry)).sum::<f64>() / n / scale;
     if off_box.min(off_ellipse) > OUTLINE_SLACK {
         return None;
     }
+    let back = |p: Point| rotate(p.to_vec2(), angle).to_point();
     let mut path = BezPath::new();
     if off_box <= off_ellipse {
-        path.move_to((b.x0, b.y0));
+        path.move_to(back(Point::new(b.x0, b.y0)));
         for p in [(b.x1, b.y0), (b.x1, b.y1), (b.x0, b.y1), (b.x0, b.y0)] {
-            path.line_to(p);
+            path.line_to(back(p.into()));
         }
     } else {
         // The ink stays an open stroke: it ends where it starts instead of closing.
-        for el in Ellipse::new(c, (rx, ry), 0.0).path_elements(0.1) {
+        for el in Ellipse::new(back(c), (rx, ry), angle).path_elements(0.1) {
             if el != PathEl::ClosePath {
                 path.push(el);
             }
         }
     }
     Some(path)
+}
+
+/// How far the point `v` from an ellipse's centre is from its outline (radii `rx`, `ry`), near
+/// enough: the outline's level-set distance.
+fn off_ellipse(v: Vec2, rx: f64, ry: f64) -> f64 {
+    let f = (v.x / rx).hypot(v.y / ry);
+    if f < 1e-9 {
+        return rx.min(ry);
+    }
+    let grad = (v.x / (rx * rx)).hypot(v.y / (ry * ry)) / f;
+    (f - 1.0).abs() / grad.max(1e-12)
+}
+
+/// The angle (radians) of the smallest-area box around `points`: one of its sides lies along an
+/// edge of their convex hull. Within [`LEVEL_SNAP`] of level it is level.
+fn box_angle(points: &[Point]) -> f64 {
+    let hull = convex_hull(points);
+    let area = |angle: f64| {
+        let r = hull.iter().map(|p| rotate(p.to_vec2(), -angle).to_point()).map(|p| Rect::from_points(p, p)).reduce(|a, b| a.union(b));
+        r.map_or(f64::INFINITY, |r| r.area())
+    };
+    let quarter = std::f64::consts::FRAC_PI_2;
+    let best = (0..hull.len())
+        .map(|i| (hull[(i + 1) % hull.len()] - hull[i]).atan2().rem_euclid(quarter))
+        .map(|a| (a, area(a)))
+        .fold((0.0, area(0.0)), |best, next| if next.1 < best.1 { next } else { best });
+    let a = best.0;
+    if a.min(quarter - a) < LEVEL_SNAP { 0.0 } else { a }
+}
+
+/// The convex hull of `points`, counter-clockwise (Andrew's monotone chain).
+fn convex_hull(points: &[Point]) -> Vec<Point> {
+    let mut pts = points.to_vec();
+    pts.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+    pts.dedup();
+    if pts.len() < 3 {
+        return pts;
+    }
+    let cross = |o: Point, a: Point, b: Point| (a - o).cross(b - o);
+    let mut hull: Vec<Point> = Vec::with_capacity(2 * pts.len());
+    for pass in [pts.clone(), pts.iter().rev().copied().collect()] {
+        let start = hull.len();
+        for p in pass {
+            while hull.len() >= start + 2 && cross(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0.0 {
+                hull.pop();
+            }
+            hull.push(p);
+        }
+        hull.pop();
+    }
+    hull
 }
 
 /// An open stroke: a line from its start to the point furthest from it, and an arrow when the
@@ -190,6 +251,68 @@ mod tests {
         assert_eq!((lines(&path), curves(&path)), (4, 0), "{path:?}");
         let b = path.bounding_box();
         assert!(b.width() > 180.0 && b.height() > 100.0, "about as big as drawn: {b:?}");
+    }
+
+    /// A wobbly loop round the corners `c` (in order, back to the first), ten samples a side.
+    fn wobbly_loop(c: &[(f64, f64)], wobble: f64) -> Vec<Point> {
+        let mut pts = Vec::new();
+        for (k, w) in c.windows(2).enumerate() {
+            for i in 0..10_u32 {
+                let t = f64::from(i) / 10.0;
+                let d = if (i % 2 == 0) == (k % 2 == 0) { wobble } else { -wobble };
+                pts.push(Point::new(w[0].0 + (w[1].0 - w[0].0) * t + d, w[0].1 + (w[1].1 - w[0].1) * t - d));
+            }
+        }
+        pts.push(Point::new(c[0].0 + wobble, c[0].1));
+        pts
+    }
+
+    /// The corners of a recognised rectangle, and the angle (radians) of its first side.
+    fn corners(path: &BezPath) -> (Vec<Point>, f64) {
+        let pts: Vec<Point> =
+            path.elements().iter().filter_map(|e| if let PathEl::MoveTo(p) | PathEl::LineTo(p) = e { Some(*p) } else { None }).collect();
+        let angle = (pts[1] - pts[0]).atan2();
+        (pts, angle)
+    }
+
+    #[test]
+    fn turned_and_narrow_rectangles_are_rectangles() {
+        // A square turned 45°: a diamond on the page.
+        let diamond = wobbly_loop(&[(100.0, 0.0), (200.0, 100.0), (100.0, 200.0), (0.0, 100.0), (100.0, 0.0)], 1.5);
+        let path = clean_shape(&diamond, 10.0).expect("a turned square");
+        assert_eq!((lines(&path), curves(&path)), (4, 0), "{path:?}");
+        let (pts, angle) = corners(&path);
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let off_level = angle.rem_euclid(quarter).min(quarter - angle.rem_euclid(quarter));
+        assert!(off_level > 0.6, "it stays turned: {angle}");
+        assert!(pts.iter().all(|p| (p.x - 100.0).abs() + (p.y - 100.0).abs() < 115.0), "its corners where drawn: {pts:?}");
+        // Long and narrow, 200 × 30.
+        let narrow = wobbly_loop(&[(0.0, 0.0), (200.0, 0.0), (200.0, 30.0), (0.0, 30.0), (0.0, 0.0)], 2.0);
+        let path = clean_shape(&narrow, 10.0).expect("a narrow rectangle");
+        assert_eq!((lines(&path), curves(&path)), (4, 0), "{path:?}");
+        let b = path.bounding_box();
+        assert!(b.width() > 190.0 && b.height() > 25.0 && b.height() < 40.0, "{b:?}");
+        // Drawn a little crooked, it comes out level.
+        let (s, c) = (0.04_f64).sin_cos();
+        let tilted: Vec<(f64, f64)> =
+            [(0.0, 0.0), (200.0, 0.0), (200.0, 120.0), (0.0, 120.0), (0.0, 0.0)].iter().map(|(x, y)| (x * c - y * s, x * s + y * c)).collect();
+        let path = clean_shape(&wobbly_loop(&tilted, 1.0), 10.0).expect("a crooked box");
+        let (_, angle) = corners(&path);
+        assert!(angle.rem_euclid(std::f64::consts::FRAC_PI_2) < 1e-9, "level: {angle}");
+    }
+
+    #[test]
+    fn a_turned_oval_is_a_turned_ellipse() {
+        let (s, c) = (0.6_f64).sin_cos();
+        let pts = around(80, |t| {
+            let (x, y) = (100.0 * t.cos(), 30.0 * t.sin());
+            (x * c - y * s, x * s + y * c)
+        });
+        let path = clean_shape(&pts, 10.0).expect("an ellipse");
+        assert!(curves(&path) > 0 && lines(&path) == 0, "{path:?}");
+        let b = path.bounding_box();
+        let want = pts.iter().map(|p| Rect::from_points(*p, *p)).reduce(|a, b| a.union(b)).unwrap();
+        assert!((b.width() - want.width()).abs() < 8.0 && (b.height() - want.height()).abs() < 8.0, "{b:?} vs {want:?}");
     }
 
     #[test]

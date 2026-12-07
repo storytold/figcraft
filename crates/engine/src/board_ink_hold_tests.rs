@@ -79,6 +79,24 @@ fn a_scribble_held_still_stays_as_drawn_and_goes_on() {
     assert!(b.x1 > 240.0, "the stroke went on after the rest: {b:?}");
 }
 
+#[test]
+fn a_pointer_left_still_sends_the_repeated_move_that_makes_the_shape() {
+    let mut s = board();
+    rough_box(&mut s, "marker");
+    // The last move, (4, 3), sent again as a held pointer does: skipped while the rest is young.
+    let still = PointerEvent::at(PointerKind::Move, 4.0, 3.0, 1.0);
+    s.pointer(&still).unwrap();
+    assert!(s.tool.ink_hold.shape.is_none(), "not yet");
+    // The rest began long enough ago: the same move now goes through and makes the shape.
+    let (at, _) = s.tool.ink_hold.rest.expect("resting");
+    let long_ago = web_time::Instant::now().checked_sub(Duration::from_secs(2)).expect("a clock two seconds old");
+    s.tool.ink_hold.rest = Some((at, long_ago));
+    assert_eq!(s.ink_hold_wait(), Some(Duration::ZERO), "a frame is due now");
+    s.pointer(&still).unwrap();
+    assert!(s.tool.ink_hold.shape.is_some(), "the box became a rectangle without the pointer moving");
+    assert!(s.ink_hold_wait().is_none(), "and no more frames are asked for");
+}
+
 /// Hold the stroke under way still at (x, y) long enough to be tried as a shape.
 fn hold(s: &mut Session, x: f64, y: f64) {
     s.ink_hold(&PointerEvent::at(PointerKind::Move, x, y, 1.0), web_time::Instant::now() + Duration::from_secs(2)).unwrap();
