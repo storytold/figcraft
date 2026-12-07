@@ -197,6 +197,12 @@ impl Picker {
     pub fn slot(&self) -> StyleSlot {
         self.slot
     }
+
+    /// The Selection colors row's paints it was opened for, if any.
+    #[cfg(test)]
+    pub(crate) fn colors(&self) -> Option<&[PaintTarget]> {
+        self.colors.as_deref()
+    }
 }
 
 /// Open the picker for `slot` of `ids`, level with the pointer.
