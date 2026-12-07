@@ -156,7 +156,7 @@ pub(crate) fn table_part(app: &mut FigApp, ui: &mut Ui, mut x: f32, cy: f32, t: 
         }
         x += 30.0;
     }
-    crate::board_bar::divider(ui, t, x, cy)
+    crate::board_bar::divider(x)
 }
 
 /// The table part's width (with the gap after it).

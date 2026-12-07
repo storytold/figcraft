@@ -18,7 +18,14 @@ fn close_at_the_end_of_the_tab_row_closes_the_panel() {
 }
 
 fn opened() -> Ui {
+    opened_in(vec2(1440.0, 900.0))
+}
+
+/// The panel open in a window `screen` big.
+fn opened_in(screen: egui::Vec2) -> Ui {
     let mut u = Ui::new(Session::new());
+    u.screen = screen;
+    u.frame(vec![]);
     u.app.ui.shortcuts_panel = true;
     for _ in 0..3 {
         u.frame(vec![]);
@@ -61,6 +68,32 @@ fn dragging_the_background_moves_the_panel() {
     // It stays where it was put.
     u.frame(vec![]);
     assert_eq!(panel(&u), after);
+}
+
+/// Where the control named `label` is drawn, from the accessibility tree.
+fn control(u: &mut Ui, label: &str) -> Rect {
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let update = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update");
+    let node = update.nodes.iter().map(|(_, n)| n).find(|n| n.label() == Some(label)).unwrap_or_else(|| panic!("no {label:?}"));
+    let b = node.bounds().expect("bounds");
+    Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32))
+}
+
+#[test]
+fn in_a_small_window_the_panel_and_its_controls_stay_inside_it() {
+    for size in [vec2(800.0, 600.0), vec2(480.0, 640.0), vec2(360.0, 640.0)] {
+        let mut u = opened_in(size);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, size).expand(0.5);
+        let r = panel(&u);
+        assert!(screen.contains_rect(r), "{size:?}: panel {r:?} inside the window");
+        for label in ["Close", "Reset all"] {
+            let c = control(&mut u, label);
+            assert!(r.expand(0.5).contains_rect(c), "{size:?}: {label} {c:?} inside the panel {r:?}");
+        }
+        click_button(&mut u, "Close");
+        assert!(!u.app.ui.shortcuts_panel, "{size:?}: Close still works");
+    }
 }
 
 #[test]

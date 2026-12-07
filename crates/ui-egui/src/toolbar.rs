@@ -22,14 +22,15 @@ const FLYOUT_W: f32 = 16.0;
 const FLYOUT_GAP: f32 = 2.0;
 
 // The pill's grid: every state of it (the tools, the vector and shape builder ones) is laid out on
-// one 32 pt cell, PAD in from its ends and GAP between its top-level items, the divider included.
+// one 32 pt cell, PAD in from its ends and GAP between its top-level items. Parts (the tools and a
+// badge, a hint or Done) are set apart by space alone, no line (#543).
 /// A toolbar button's size: the cell everything in the pill is placed on.
 const TOOL_CELL: f32 = 32.0;
 /// The pill's left and right padding.
 const PAD: f32 = 8.0;
-/// Between the pill's top-level items — the divider included.
+/// Between the pill's top-level items.
 const GAP: f32 = 8.0;
-/// The divider's width.
+/// The extra space between two parts of a pill (with a GAP after it).
 const DIVIDER: f32 = 1.0;
 /// The mode switcher's marks: smaller than the tools' (13–14 pt).
 const MODE_GLYPH: f32 = 14.0;
@@ -463,7 +464,6 @@ fn view_only_toolbar(app: &mut FigApp, ui: &mut Ui, why: &'static str) {
         }
         x += TOOL_CELL + GAP;
     }
-    divider(ui, &t, x, cy);
     let badge = Rect::from_min_size(pos2(x + DIVIDER + GAP, cy - 13.0), vec2(badge_w, 26.0));
     let resp = ui.interact(badge, ui.scope_id().with("view_only"), Sense::hover()).on_hover_text(why);
     a11y::status(&resp, label, why);
@@ -544,7 +544,6 @@ fn builder_toolbar(app: &mut FigApp, ui: &mut Ui) {
         }
         x += TOOL_CELL + GAP;
     }
-    divider(ui, &t, x, cy);
     x += DIVIDER + GAP;
     let w = galley.size().x;
     ui.painter().galley(pos2(x, cy - galley.size().y / 2.0), galley, t.text_secondary);
@@ -602,17 +601,10 @@ pub(crate) fn tool_cell(ui: &mut Ui, t: &Tokens, r: Rect, id: impl egui::AsIdSal
     resp
 }
 
-/// A vertical separator just after `x`: DIVIDER wide, as tall as the pill's content.
-fn divider(ui: &Ui, t: &Tokens, x: f32, cy: f32) {
-    let half = TOOL_CELL / 2.0;
-    ui.painter().line_segment([pos2(x + DIVIDER / 2.0, cy - half), pos2(x + DIVIDER / 2.0, cy + half)], Stroke::new(DIVIDER, t.border));
-}
-
 const DONE_W: f32 = 56.0;
 
-/// A divider at `x` and the accent Done button after it; true when clicked.
+/// The space between parts at `x` and the accent Done button after it; true when clicked.
 fn done_button(ui: &mut Ui, t: &Tokens, x: f32, cy: f32, tip: &str) -> bool {
-    divider(ui, t, x, cy);
     let done = Rect::from_min_size(pos2(x + DIVIDER + GAP, cy - 14.0), vec2(DONE_W, 28.0));
     let resp = ui.interact(done, ui.scope_id().with("tool_done"), Sense::click()).tip(tip);
     ui.painter().rect_filled(done, CornerRadius::same(6), if resp.hovered() { t.accent_hover } else { t.accent });

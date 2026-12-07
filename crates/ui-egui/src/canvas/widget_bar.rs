@@ -62,7 +62,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         let mut x = rect.min.x + 8.0;
         for (i, (m, wd)) in menu.iter().zip(&widths).enumerate() {
             if i > 0 {
-                x = divider(ui, &t, x, cy);
+                x = divider(x);
             }
             if let Some(value) = item(ui, &t, m, x, cy, *wd) {
                 app.run("widget.menu", json!({"id": w, "item": m.item, "value": value}));
