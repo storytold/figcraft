@@ -268,6 +268,29 @@ fn an_instance_saved_beside_its_main_names_no_other_main() {
     assert_eq!(fills.iter().filter(|f| f.starts_with("3366FF")).count(), 2, "both look as they did: {fills:?}");
 }
 
+#[test]
+fn an_instance_nested_in_another_is_saved_on_its_own() {
+    let mut s = board();
+    let (icon, _) = main_and_instance(&mut s, "#3366FF");
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 400, "width": 200, "height": 200})).unwrap(), "id");
+    s.execute("instance.create", &json!({"component": icon, "x": 8, "y": 8, "parent": f})).unwrap();
+    let card = id(&s.execute("component.create", &json!({"ids": [f]})).unwrap(), "id");
+    let outer = id(&s.execute("instance.create", &json!({"component": card, "x": 600, "y": 400})).unwrap(), "id");
+    let doc = s.doc().unwrap();
+    let nested = doc
+        .subtree(outer)
+        .into_iter()
+        .find(|i| *i != outer && matches!(doc.node(*i).unwrap().kind, figcraft_doc::NodeKind::Instance { .. }))
+        .expect("the instance inside the card's instance");
+    s.execute("board.saveTemplate", &json!({"name": "Icon", "ids": [nested]})).unwrap();
+    assert!(matches!(s.doc().unwrap().node(outer).unwrap().kind, figcraft_doc::NodeKind::Instance { .. }), "saving leaves the file as it was");
+    s.execute("file.newBoard", &json!({})).unwrap();
+    let placed = ids(&s.execute("board.template", &json!({"name": "Icon", "x": 0, "y": 0})).unwrap());
+    assert_eq!(placed.len(), 1);
+    let fills = placed_fills(&s, &placed);
+    assert!(fills.iter().any(|f| f.starts_with("3366FF")), "it looks as it did: {fills:?}");
+}
+
 /// A board rectangle filled `fill` made a main, and an instance of it beside it.
 fn main_and_instance(s: &mut Session, fill: &str) -> (NodeId, NodeId) {
     let r = id(&s.execute("board.shape", &json!({"shape": "rectangle", "x": 0, "y": 0, "width": 100, "height": 100})).unwrap(), "id");

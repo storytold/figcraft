@@ -216,8 +216,9 @@ fn isolated(doc: &Document, layers: &[NodeId]) -> Result<Option<Document>> {
             doc.node(**i)
                 .is_some_and(|n| matches!(n.kind, NodeKind::Instance { component, .. } if !ids.contains(&component) || home(component) != home(**i)))
         });
-        // The outermost instance among the saved layers that holds it.
-        let tops: BTreeSet<NodeId> = stray.map(|i| doc.ancestors(*i).into_iter().rfind(|a| ids.contains(a) && instance(a)).unwrap_or(*i)).collect();
+        // The outermost instance that holds it, saved or not (a nested instance is detached only
+        // after the instance it is in; this is the scratch copy, so what is saved stays the same).
+        let tops: BTreeSet<NodeId> = stray.map(|i| doc.ancestors(*i).into_iter().rfind(instance).unwrap_or(*i)).collect();
         tops.into_iter().collect()
     };
     let bound = |doc: &Document, ids: &BTreeSet<NodeId>| {
@@ -230,8 +231,9 @@ fn isolated(doc: &Document, layers: &[NodeId]) -> Result<Option<Document>> {
     let mut scratch = Session::new();
     scratch.docs = vec![crate::DocState::new(doc.clone(), None)];
     scratch.active = 0;
-    // Each round detaches the outermost ones; the instances inside them are then their own.
-    for _ in 0..=ids.len() {
+    // Each round detaches the outermost ones; the instances inside them are then their own. Every
+    // round detaches at least one instance, so there are never more rounds than layers.
+    for _ in 0..=doc.nodes().count() {
         let ids = saved(scratch.doc()?);
         let detach = outside(scratch.doc()?, &ids);
         if detach.is_empty() {
