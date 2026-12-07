@@ -305,3 +305,36 @@ fn a_field_keeps_the_keyboard_over_a_presentation_picked_from_the_overflow_menu(
     arrow_up(&mut u);
     assert!(width(&u) > stepped, "the arrows go on stepping the field");
 }
+
+#[test]
+fn a_field_hidden_on_the_way_back_or_for_another_selection_stays_closed() {
+    let (mut u, a, b, _) = setup();
+    u.run("proto.present", json!({"start": a}));
+    click(&mut u, FILE_TAB);
+    let (tab, _) = present_tab(&u, 1, 0);
+    let p = field(&mut u, "Width");
+    click(&mut u, p);
+    arrow_up(&mut u);
+    // The panels are hidden as the design comes back: the field isn't there to take the keyboard,
+    // and when the panels show again it stays closed.
+    click(&mut u, tab);
+    u.run("view.toggleUi", json!({"on": true}));
+    click(&mut u, FILE_TAB);
+    u.frames(3, Vec::new);
+    u.run("view.toggleUi", json!({"on": false}));
+    let editing = |u: &Ui| u.ctx.data(|d| d.get_temp::<String>(egui::Id::unique("lay_w").with("editing")));
+    assert_eq!(editing(&u), None, "the Width field shown again does not open");
+    u.frames(3, Vec::new);
+    assert!(!u.ctx.text_edit_focused(), "the field shown again later does not take the keyboard");
+
+    // Another selection on the way back: its Width field doesn't open either.
+    let p = field(&mut u, "Width");
+    click(&mut u, p);
+    arrow_up(&mut u);
+    click(&mut u, tab);
+    u.run("select.set", json!({"ids": [b]}));
+    click(&mut u, FILE_TAB);
+    u.frames(3, Vec::new);
+    assert!(!u.ctx.text_edit_focused(), "the field edited the card, not this selection");
+    assert_eq!(u.app.session.selection(), vec![b]);
+}

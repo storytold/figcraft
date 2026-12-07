@@ -686,7 +686,7 @@ pub struct UiState {
     pub present_next: u64,
     /// The field that had the keyboard when a presentation tab came to the front, and the file it
     /// edits: it gets the keyboard back when that file does, so arrow steps carry on.
-    pub present_return: Option<(u64, egui::Id)>,
+    pub present_return: Option<tabs::FieldReturn>,
     /// The full-window presenter's options (how it sizes the prototype), kept between
     /// presentations.
     pub present_view: present::PresentView,

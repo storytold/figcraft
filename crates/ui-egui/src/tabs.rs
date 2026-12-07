@@ -135,7 +135,6 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
         let room = (rect.max.x - buttons_w - 70.0 - x - 34.0 - BELL_ROOM).max(0.0);
         let present_pref: Vec<f32> = app.ui.presents.iter().map(present_tab_width).collect();
         let present_on = app.ui.present.as_ref().and(app.ui.present_active);
-        let pressed_in_field = field_at_press(app, ui, present_on.is_some());
         let active_present = present_on.and_then(|id| app.ui.presents.iter().position(|p| p.id == id));
         let present_layout = tab_layout(&present_pref, present_room(room, &present_pref, !document_tabs.is_empty()), active_present);
         let present_used = present_layout.widths.iter().sum::<f32>() + if present_layout.overflow { OVERFLOW_WIDTH } else { 0.0 };
@@ -234,6 +233,8 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
         // state (current screen, navigation history and scroll position) for the return trip.
         let mut to_present = None;
         let mut close_present_tab = None;
+        let strip = Rect::from_min_size(pos2(x, rect.min.y), vec2(present_used, HEIGHT));
+        note_field_at_press(app, ui, present_on.is_some(), strip);
         for (tab, &w) in app.ui.presents.iter().skip(present_layout.first).zip(&present_layout.widths) {
             let active = present_on == Some(tab.id);
             let (clicked, closed) = present_tab(ui, &t, tab, Rect::from_min_size(pos2(x, rect.min.y), vec2(w, HEIGHT)), active);
@@ -276,7 +277,7 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
         if let Some(id) = close_present_tab {
             close_present(app, id);
         } else if let Some(id) = to_present {
-            show_present_from_strip(app, id, present_on.is_none().then_some(pressed_in_field));
+            show_present_from_strip(app, ui, id, present_on.is_none());
         }
         refocus_field(app, ui);
         if let Some((i, at)) = detach {
@@ -299,34 +300,54 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
     });
 }
 
-/// The field with the keyboard as the latest press began, and its file. The press takes the
-/// keyboard from the field later in its frame, so a click on a presentation tab finds it here.
-/// A press while a menu is open (a pick in the menu of presentations that did not fit) keeps
-/// what the press that opened the menu found.
-fn field_at_press(app: &FigApp, ui: &Ui, presenting: bool) -> Option<(u64, egui::Id)> {
-    let key = ui.scope_id().with("field_at_press");
-    let ctx = ui.ctx();
-    if !presenting && ui.input(|i| i.pointer.any_pressed()) {
-        let field = ctx.memory(|m| m.focused()).filter(|_| ctx.text_edit_focused());
-        if field.is_some() || !egui::Popup::is_any_open(ctx) {
-            let found = app.session.ds().ok().map(|d| d.uid).zip(field);
-            ctx.data_mut(|d| d.insert_temp(key, found));
-        }
-    }
-    ctx.data(|d| d.get_temp::<Option<(u64, egui::Id)>>(key)).flatten()
+/// A field that had the keyboard as the design gave way to a presentation: its editor, and the
+/// file and selection it edited. It gets the keyboard back when the design returns as it was.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FieldReturn {
+    doc: u64,
+    editor: egui::Id,
+    selection: Vec<NodeId>,
 }
 
-/// Brings presentation tab `id` to the front from the tab strip. `left`: the design gave way to
-/// it, with the field that had the keyboard then, which gets it back on the return trip.
-fn show_present_from_strip(app: &mut FigApp, id: u64, left: Option<Option<(u64, egui::Id)>>) {
-    if let Some(field) = left {
-        app.ui.present_return = field;
+fn field_at_press_id(ui: &Ui) -> egui::Id {
+    ui.scope_id().with("field_at_press")
+}
+
+/// Notes the field with the keyboard as a press on the presentation tabs (`strip`, their
+/// overflow button included) begins: the press takes the keyboard from it later in its frame. A
+/// pick in the menu of presentations that did not fit keeps what the press that opened the menu
+/// noted; a press anywhere else forgets it.
+fn note_field_at_press(app: &FigApp, ui: &Ui, presenting: bool, strip: Rect) {
+    let Some(at) = ui.input(|i| i.pointer.press_origin().filter(|_| i.pointer.any_pressed())) else { return };
+    let ctx = ui.ctx();
+    let key = field_at_press_id(ui);
+    // The overflow menu's layer: egui's `Popup::default_response_id` of its button.
+    let menu = ui.scope_id().with("present_overflow").with("popup");
+    let in_menu = egui::Popup::is_id_open(ctx, menu) && ctx.layer_id_at(at).is_some_and(|l| l.id == menu);
+    if !presenting && strip.contains(at) {
+        let editor = ctx.memory(|m| m.focused()).filter(|_| ctx.text_edit_focused());
+        let found = app.session.ds().ok().zip(editor).map(|(ds, editor)| FieldReturn { doc: ds.uid, editor, selection: app.session.selection() });
+        ctx.data_mut(|d| d.insert_temp(key, found));
+    } else if !in_menu {
+        ctx.data_mut(|d| d.remove::<Option<FieldReturn>>(key));
+    }
+}
+
+/// Brings presentation tab `id` to the front from the tab strip. `from_design`: the design gave
+/// way to it, and a field the pointer's press found ([`note_field_at_press`]) gets the keyboard
+/// back on the return trip. The note is spent either way.
+fn show_present_from_strip(app: &mut FigApp, ui: &Ui, id: u64, from_design: bool) {
+    let noted = ui.ctx().data_mut(|d| d.remove_temp::<Option<FieldReturn>>(field_at_press_id(ui))).flatten();
+    if from_design {
+        app.ui.present_return = noted.filter(|_| ui.input(|i| i.pointer.any_click()));
     }
     show_present(app, id);
 }
 
-/// Back from a presentation to the file it left: the field that had the keyboard gets it again.
-/// It waits out a frame with a click, which would take the keyboard straight back from it.
+/// Back from a presentation to the file it left, with the same selection: the field that had the
+/// keyboard opens again (it ended its edit as it lost the keyboard). It waits out a frame with a
+/// click, which would take the keyboard straight back from it, then asks once: a field not shown
+/// that frame (its panel hidden) stays closed.
 fn refocus_field(app: &mut FigApp, ui: &Ui) {
     if app.ui.present.is_some() || app.ui.present_return.is_none() {
         return;
@@ -335,12 +356,10 @@ fn refocus_field(app: &mut FigApp, ui: &Ui) {
         ui.ctx().request_repaint();
         return;
     }
-    let Some((uid, id)) = app.ui.present_return.take() else { return };
-    if !app.ui.home && app.session.ds().is_ok_and(|d| d.uid == uid) {
-        // The field ended its edit as it lost the keyboard: it opens again rather than only
-        // taking the keyboard, which a closed editor isn't there to take.
-        crate::widgets::reopen_editor(ui.ctx(), id);
-        ui.ctx().memory_mut(|m| m.request_focus(id));
+    let Some(back) = app.ui.present_return.take() else { return };
+    let same = app.session.ds().is_ok_and(|d| d.uid == back.doc) && app.session.selection() == back.selection;
+    if same && !app.ui.home {
+        crate::widgets::reopen_editor(ui.ctx(), back.editor);
     }
 }
 
