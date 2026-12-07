@@ -142,7 +142,7 @@ $ figcraft-cli diff design.fig roundtrip.fig
 show what was dropped or added, not what changed inside a layer: equal counts don't prove the files
 are identical.
 
-### `export <file> -o <out> [--format png|jpg|svg|webp|pdf|xml|fig|penpot] [--scale N] [--page NAME] [--node ID|NAME] [--bleed LENGTH] [--crop-marks] [--bleed-marks] [--cmyk] [--vd-compat bestEffort|exact|ignore] [--strict] [--layout flat|flutter|ios|android] [--no-vector-drawables]`
+### `export <file> -o <out> [--format png|jpg|svg|webp|pdf|xml|fig|penpot] [--scale N] [--page NAME] [--node ID|NAME] [--bleed LENGTH] [--crop-marks] [--bleed-marks] [--cmyk] [--output-intent] [--vd-compat bestEffort|exact|ignore] [--strict] [--layout flat|flutter|ios|android] [--no-vector-drawables]`
 
 - `<out>` is a directory: one file per top-level frame of the selected page, named
   after the frame (`Home.png`, `Settings.png`…); with no frames, one file per top-level layer.
@@ -209,8 +209,10 @@ are identical.
   children are clipped there instead); `--crop-marks` and `--bleed-marks` draw hairline marks
   outside the bleed; the page boxes are set (MediaBox the sheet, BleedBox, TrimBox the frame).
   `--cmyk` writes CMYK colour, images included, converted from sRGB with the naive formula
-  `K = 1 − max(R, G, B)`, `C = (1 − R − K) / (1 − K)` (M and Y alike): DeviceCMYK without an
-  output intent (no CMYK profile ships with FigCraft), so proof against your printer's profile.
+  `K = 1 − max(R, G, B)`, `C = (1 − R − K) / (1 − K)` (M and Y alike), as DeviceCMYK.
+  `--output-intent` (implies `--cmyk`) also names FigCraft's own ICC profile of that conversion as
+  the file's output intent, so viewers and print software know which colours the CMYK stands for;
+  it describes the conversion, not a press, so still proof against your printer's profile.
 
 For `--node`, a layer ID can refer to any page. For a layer name, the CLI looks for a
 case-sensitive exact match on the chosen page, then an exact match elsewhere in the document.
@@ -340,16 +342,23 @@ the flags leave the output identical when nothing strays outside the roots.
 Every command with its label, shortcut, undoable flag (`*`) and parameter docs; `--json` for
 machines.
 
-### `mcp [--attach PORT] [--automation-read-root DIR]… [--automation-write-root DIR]… [--automation-allow-server URL]…`
+### `mcp [--headless | --attach PORT | --when-closed launch|headless|error] [--automation-read-root DIR]… [--automation-write-root DIR]… [--automation-allow-server URL]…`
 
-Serve MCP on stdio. While the ArtCraft Launcher's AI agents switch names FigCraft, each call goes to
-the open FigCraft window (started when closed) and otherwise to a session without a window, which
-uses the automation roots or else the agent folders (only the first write root is used there).
-Without the switch, or with `--headless`, it runs headless. `--attach` drives a running app started
-with `figcraft --control PORT`, reading that port's token file. See [mcp.md](mcp.md). The automation roots (each repeatable; existing
+Serve MCP on stdio, in one of two setups ([mcp.md › Set up](mcp.md#set-up)). In the open window:
+turn on agents for FigCraft (Preferences › AI agents… › Let AI agents use this window; with the
+Craft suite's `AI-MCP` flag, the ArtCraft Launcher's *Settings › AI agents* switch instead) and
+register `figcraft-cli mcp --automation-read-root DIR --automation-write-root DIR`, with roots that
+hold FigCraft's agent folders (a call reaches the window only while they do), which finds the window
+through the `agent-connection.json` it publishes in its settings folder; while FigCraft is closed it follows the saved *When FigCraft is
+closed* setting (start it by default), which `--when-closed` overrides. Without a window:
+`figcraft-cli mcp --headless --automation-read-root DIR --automation-write-root DIR`, a session
+confined to those folders; `mcp` without `--headless` runs this way too when agents are off as it
+starts (it picks its route once, at start). Every route but `--attach` refuses to start without both
+roots. `--attach` (deprecated, still works for now) drives a running app
+started with `figcraft --control PORT`, reading that port's token file. The automation roots (each repeatable; existing
 folders) confine the files the agent's calls read (inside a read or write root) and write (inside a
 write root); everything else is refused ([mcp.md › Confining file access](mcp.md#confining-file-access)).
-Without the launcher's switch, or with `--headless`, headless MCP requires both
+Headless MCP requires both
 `--automation-read-root` and `--automation-write-root`; `--attach` uses the attached app's roots
 instead.
 They apply to the headless session only, and that is why `--attach` refuses them: an attached server

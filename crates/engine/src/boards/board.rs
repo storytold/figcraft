@@ -84,7 +84,7 @@ pub use mindmap::{
     MindSides, OutlineRow, OutlineStep, mind_child_sides, mind_node_target, mind_outline, mind_sibling, mind_sides, outline_drop, outline_step,
 };
 pub(crate) use reshape::path_handle_at;
-pub use reshape::selected_connector_handles;
+pub use reshape::{bend_of, selected_connector_handles};
 
 /// Why a board command refuses on a design file.
 pub const NEEDS_BOARD: &str = "this is for boards: make one with File ▸ New board";
@@ -257,9 +257,16 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "board.reshape",
             "Reshape connector",
-            "{id? (a connector; default the selection), portion (0 is the first run of an elbow, or a curve's middle), x, y (where it moves to on the page; a first or last run gets an extra run to stay on its end)} → {id}",
+            "{id? (a connector; default the selection), portion (0 is the first run of an elbow, or a curve's middle; on a straight line 2k is the middle of run k, which adds a bend there, and 2k+1 is bend k, which moves), x, y (where it moves to on the page; a first or last run gets an extra run to stay on its end)} → {id}",
             true,
             reshape::reshape
+        ),
+        spec!(
+            "board.removeBend",
+            "Remove connector bend",
+            "{id? (a straight connector; default the selection), bend? (0 is its first bend; default every bend)} → {id, bends (how many are left)}  the line runs straight where the bend was",
+            true,
+            reshape::remove_bend
         ),
         spec!(
             "board.mindMap",
@@ -292,7 +299,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "board.mindMapMove",
             "Move in mind map",
-            "{id (a mind map node, not a first one), parent? (a mind map node, default its own), index? (its place among the parent's other children in outline order, default the end)} → {id, parent, index}  the node and everything under it hang from that parent there, growing the way of the sibling it lands next to, and the map lays itself out again in that order",
+            "{id (a mind map node, not a first one), parent? (a node of the same map, not under it; default its own), index? (its place among the parent's other children in outline order, a whole number from 0 to their count; default the end)} → {id, parent, index}  the node and everything under it hang from that parent there, growing the way of the sibling it lands next to, and the map lays itself out again in that order; a node dragged onto another node or between two siblings on the canvas runs it",
             true,
             mindmap::mind_map_move
         ),

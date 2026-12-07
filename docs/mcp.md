@@ -5,6 +5,88 @@ design with it: create and edit layers, run any menu command, inspect the result
 it as a PNG. It speaks newline-delimited JSON-RPC 2.0 over stdio (MCP protocol `2025-06-18`;
 `2025-03-26` and `2024-11-05` clients are accepted too).
 
+## Set up
+
+Build the CLI with `cargo build --release -p figcraft-cli` (the binary is
+`target/release/figcraft-cli`, `figcraft-cli.exe` on Windows), then register it with your agent tool
+as a stdio MCP server by its absolute path (the build does not put it on `PATH`). There are two
+setups: the agent works in the open FigCraft window, where you watch it, or in a session of its own
+without a window.
+
+### In the open FigCraft window
+
+1. In FigCraft, open **Preferences › AI agents…** and tick **Let AI agents use this window** (off
+   by default; **Allow Agent Control** stays on). With the Craft suite's `AI-MCP` flag on, that
+   page has no such checkbox: turn on the ArtCraft Launcher's *Settings › AI agents* switch for
+   FigCraft instead (see below). FigCraft starts listening at once, no restart: on
+   a free loopback port (or the **Control Port** you set), with a token kept in an owner-only file
+   in its settings folder, and it publishes where in `agent-connection.json` there. Unticking it,
+   or turning Allow Agent Control off, stops it and removes the file. Only you can tick it: an
+   agent's request can't change these settings, over any channel.
+2. Register `figcraft-cli mcp` with both automation roots and no `--headless`. Like every agent
+   entry point it refuses to start without them. Every call carries them, and the window runs it
+   only while the folders it confines that call to lie inside them, checked with the very folders
+   the call then runs under: the agent folders (Preferences › AI agents…; `Documents/ArtCraft/Agents/FigCraft` unless you picked your
+   own), or the roots FigCraft was started with. Otherwise the call says so and nothing reaches the
+   window. Giving the agent folder itself as both roots is enough. It picks its route when it
+   starts: if agents were still off then, it runs headless in those folders, so restart the MCP
+   server, or the agent tool, after turning agents on:
+
+```sh
+/path/to/target/release/figcraft-cli mcp --automation-read-root /path/to/Documents/ArtCraft/Agents/FigCraft --automation-write-root /path/to/Documents/ArtCraft/Agents/FigCraft
+```
+
+```json
+{"mcpServers": {"figcraft": {"command": "/path/to/target/release/figcraft-cli",
+  "args": ["mcp", "--automation-read-root", "/path/to/Documents/ArtCraft/Agents/FigCraft", "--automation-write-root", "/path/to/Documents/ArtCraft/Agents/FigCraft"]}}}
+```
+
+Before every call the CLI reads `agent-connection.json` and signs in with the challenge handshake
+(the window proves it holds the token first, and the token never crosses the wire), so the client's
+configuration holds no port and no token, and FigCraft may start, quit or restart while the client
+stays connected. What agents ask the window to read or write is confined to the agent folder,
+`Documents/ArtCraft/Agents/FigCraft` (made when missing), or to the folders set on the AI agents
+page (shown with the `AI-MCP` flag; once set, they apply without it too), unless the app was started
+with automation roots of its own, which apply instead; agents can't change these settings
+(`pref.agents` refuses every request from an agent or the control channel), and the
+`agent_folders` tool tells an agent where it may work. A call that finds FigCraft closed follows
+*When FigCraft is closed* (on the same page with the `AI-MCP` flag; start it by default): `launch`
+starts it and waits for it, `headless` serves a session without a window instead (in the agent
+folders, or the automation roots given to `mcp`), and `error` answers with an error that asks to
+open FigCraft. `--when-closed launch|headless|error` overrides the saved setting. The channel takes requests of
+up to 1 MiB and answers with up to 8 MiB: put large images in a file in the agent folder and open it
+rather than sending them inline. A Nightly never listens, and neither does a window started with
+`--control` (that channel stays the script's, see below).
+
+This is the same agent link every Craft app has (craft-libs `craft_automation::agents::AgentLink`).
+With the Craft suite's `AI-MCP` flag on, the ArtCraft Launcher's *Settings › AI agents › Let AI agents
+use Craft apps* decides instead of the checkbox, and the page adds the folders agents may open
+from and save to, *When FigCraft is closed*, and *Servers agents can reach* (none by default: each
+entry is a `ws://` or `wss://` address with no query or key that agents may join and publish to, as
+`--automation-allow-server` allows below).
+
+The older way still works for now: start FigCraft with `figcraft --control 7979` and register
+`figcraft-cli mcp --attach 7979` (deprecated, see the table below).
+
+### Without a window (headless)
+
+```sh
+/path/to/target/release/figcraft-cli mcp --headless --automation-read-root /work/project --automation-write-root /work/project/out
+```
+
+A generic MCP client configuration:
+
+```json
+{"mcpServers": {"figcraft": {"command": "/path/to/target/release/figcraft-cli",
+  "args": ["mcp", "--headless", "--automation-read-root", "/work/project", "--automation-write-root", "/work/project/out"]}}}
+```
+
+The server runs its own engine session with one untitled document, no window. Both roots are
+required and must be existing folders: every file a call reads must lie inside a read root or a
+write root, and every file it writes inside a write root; anything else is refused. FigCraft's own
+folders, which no call names (such as the icons folder), are not confined (see
+[Confining file access](#confining-file-access)). `--headless` keeps every call in that session.
+
 Incoming lines are limited to **32 MiB before the newline**, including whitespace. The limit is
 enforced while reading: an oversized or unterminated frame stops at the first excess byte, returns
 JSON-RPC error `-32600` (`message too large`, null id), and closes the stdio session without reading
@@ -14,42 +96,9 @@ The server lives in `crates/mcp` (`figcraft-mcp`) and is started by the CLI:
 
 | Command | Backend |
 |---|---|
-| `figcraft-cli mcp` | **The open app, through the ArtCraft Launcher**: while the launcher's *Settings › AI agents › Let AI agents use Craft apps* names FigCraft, each call goes to the open FigCraft window; while FigCraft is closed, *When FigCraft is closed* in Preferences decides (start it, headless, or an error). Without the switch: headless. |
-| `figcraft-cli mcp --when-closed launch\|headless\|error` | The same, with this choice instead of the one in Preferences while FigCraft is closed. |
+| `figcraft-cli mcp` (both roots) | **The open app**: chosen when the server starts. If agents may use FigCraft then (Preferences › AI agents, or the ArtCraft Launcher's switch with the `AI-MCP` flag, see [Set up](#in-the-open-figcraft-window)), each call goes to the open FigCraft window while they still may, which runs it only while its agent folders lie inside the roots (otherwise the call fails and says why, with no fallback to headless); while it is closed, the saved *When FigCraft is closed* setting decides (start it by default), or `--when-closed launch\|headless\|error` instead. Otherwise the server is headless in the roots for its whole run: restart it after turning agents on. |
 | `figcraft-cli mcp --headless` | **Headless**: an in-process engine session with one untitled document. No window; renders with the CPU renderer. |
 | `figcraft-cli mcp --attach <port>` | **Attached** (deprecated, goes in a future release; it prints a line saying so): drives a running FigCraft app through its control channel (`figcraft --control <port>`). The user sees every change live. |
-
-**Through the ArtCraft Launcher.** The launcher's switch is the one place a person lets agents use
-the Craft apps; FigCraft has no agents switch of its own, and only the launcher writes MCP client
-configurations (its one `ArtCraft` entry reaches every app). While the switch names FigCraft (with
-the suite's `AI-MCP` flag on), the app serves an agents channel on loopback (any free port, or the
-Control Port set in Preferences) with a token kept in an owner-only file in its settings folder, and
-publishes `agent-connection.json` there; `figcraft-cli mcp` reads that file before every call and
-signs in with the challenge handshake (the window proves it holds the token first, and the token
-never crosses the wire), so the client's configuration holds no port and no token, and the app may
-start, quit or restart while the client stays connected. Turning the switch off stops the channel,
-cancels requests still waiting for the window and removes the file, with no restart; a port that is
-taken is tried again every few seconds. A Nightly never listens, and neither does a window started
-with `--control` (that channel is for scripts). The link, the handshake and the connection file are
-the suite's (craft-libs `craft_automation::agents::AgentLink`), the same in every Craft app. The agents
-channel takes requests of up to 1 MiB and answers with up to 8 MiB: put large images in a file in the
-agent folder and open it rather than sending them inline.
-
-What agents ask the window to read or write is confined to the agent folders: the folders set in
-*Preferences › AI agents* (shown with the launcher's switch, as every Craft app shows it), or
-`Documents/ArtCraft/Agents/FigCraft` (made when missing) for an empty one, unless the app was started
-with automation roots of its own, which apply instead. Agents can't change these settings
-(`pref.agents` refuses a request confined to automation roots). A call that finds no window follows
-*When FigCraft is closed*: start FigCraft and wait for it (the default), a session without a window,
-or an error that asks to open FigCraft. A session without a window uses the automation roots given
-to the command, or else the agent folders. Without the switch, plain `mcp` runs headless and needs
-both roots, as before. The `agent_folders` tool tells an agent which folders it may use.
-
-Agents in the open window reach no collaboration server unless the person allows one under
-*Servers agents can reach* on the same page (`pref.agents {allowedServers: [...]}`, empty by default;
-agents can't change it either). Each entry is a `ws://` or `wss://` server address with no query or
-key, and it lets agents join, publish, share online and reconnect on that server exactly as
-`--automation-allow-server` does below, without a restart.
 
 `--attach` (deprecated) also takes `host:port`. The control channel only listens on 127.0.0.1, and every
 connection shows the app's per-launch token first: `--attach` reads it from the token file the app
@@ -92,19 +141,34 @@ which can't report a minimised window, about half a second). Only a capture
 of the window itself (`screenshot` with `window`) needs it on screen: it is then an error at once;
 `screenshot` without `window` renders the document instead.
 
+### A file open in a window and in a headless session
+
+A headless session (`--headless`, or a call made with no window) edits its own copy of the file in
+memory: the window sees nothing until the agent calls `save_file`. The open window notices that save
+by itself and reloads the tab in place (`file.refresh`, see [Control protocol](control-protocol.md)),
+keeping the tab, its view and the selection that still exists. Close and reopen are not needed. A
+tab with unsaved changes of its own is not reloaded: the app says once for each such save that the
+file changed on disk, and *Revert to saved* loads the agent's version (or *Save as* keeps both). A save still being
+written, or one the app can't read, leaves the tab as it was and is tried again later. Through the
+ArtCraft Launcher, with the window open, the agent edits the window's own document and every change
+shows at once, with no save needed.
+
 ### Confining file access
 
-The roots below belong to the **headless** side: the session `figcraft-cli mcp` runs itself, with
-no window. A server attached with `--attach` runs the commands inside the app instead, so the app
-confines them — from the flags it was started with, not from anything passed to the CLI.
+The roots below confine the session `figcraft-cli mcp` runs itself, with no window. On the open
+window's route the window confines each call to its agent folders (or the roots it was started
+with); every call carries the roots and the window runs it only while those folders lie inside
+them, checked with the folders the call then runs under. A server attached with `--attach` runs the commands inside
+the app instead, so the app confines them — from the flags it was started with, not from anything
+passed to the CLI.
 
 ```sh
-figcraft-cli mcp --automation-read-root /work/project --automation-write-root /work/project/out
+figcraft-cli mcp --headless --automation-read-root /work/project --automation-write-root /work/project/out
 ```
 
 ```json
 {"mcpServers": {"figcraft": {"command": "/path/to/figcraft-cli",
-  "args": ["mcp", "--automation-read-root", "/work/project", "--automation-write-root", "/work/project/out"]}}}
+  "args": ["mcp", "--headless", "--automation-read-root", "/work/project", "--automation-write-root", "/work/project/out"]}}}
 ```
 
 The two flags (the other Craft apps take the same ones) keep an agent to the folders you give it.
@@ -115,11 +179,10 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
   and correct, for example `automation path rejected: /etc/x.png is outside the folders that may be
   written: /work/project/out`. Nothing is written and the server keeps serving.
 - Read and write authority are separate. With only `--automation-read-root` nothing can be written
-  to disk (`export` and the export commands without a `path` still return the bytes). Without the
-  ArtCraft Launcher's switch, or with `--headless`, headless MCP refuses to start unless both
-  `--automation-read-root` and `--automation-write-root` are supplied; with the switch on, a session
-  given no roots uses the agent folder.
-  Attached MCP takes neither flag; the attached app's roots govern its file access.
+  to disk (`export` and the export commands without a `path` still return the bytes). `mcp`
+  refuses to start unless both `--automation-read-root` and `--automation-write-root` are supplied,
+  headless or for the open window. Attached MCP takes neither flag; the attached app's roots govern
+  its file access.
 - The roots must be existing folders: a missing one, or a file, stops the server at startup.
   `initialize`'s `instructions` name the folders, so the agent knows where it may work.
 - **What is covered:** everything a call does, because the engine reaches the file system through
@@ -188,7 +251,7 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
   For example:
 
   ```sh
-  figcraft-cli mcp --automation-read-root /work/designs --automation-write-root /work/designs \
+  figcraft-cli mcp --headless --automation-read-root /work/designs --automation-write-root /work/designs \
     --automation-allow-server wss://figcraft.example.com/
   ```
 
@@ -202,7 +265,8 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
   reach that server, with the same matching rules. The app refuses to start when an allowed server
   isn't a `ws://` or `wss://` address without a query, or when it is given without a root.
 - Not confined: the app's own folders, which no tool names (preferences, Data Recovery copies,
-  plugins installed from a plugin directory, the system fonts).
+  plugins installed from a plugin directory, the system fonts, and the icons folder: `icons.search`
+  lists its icon names and `icons.insert` reads an icon's SVG from it, also in a headless session).
 - `--attach` with either flag is a usage error: the app runs the commands, so only the app can
   confine them. Start it with the same flags, `figcraft --control 7979 --automation-read-root DIR
   --automation-write-root DIR` (see [Control protocol](control-protocol.md#confining-file-access)),
@@ -217,8 +281,9 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
 The headless server lays text out with the same fonts as the app: the fonts built into FigCraft
 plus the installed system fonts, indexed once, the first time text is laid out (a session that
 never touches text never pays for it). So text sizes, auto layout and exports match what users see
-in the app. For renders that come out the same on every machine (CI), start it with
-`figcraft-cli mcp --no-system-fonts` or set `FIGCRAFT_NO_SYSTEM_FONTS=1`: text then uses only the
+in the app. For renders that come out the same on every machine (CI), add `--no-system-fonts`
+(`figcraft-cli mcp --headless --automation-read-root DIR --automation-write-root DIR
+--no-system-fonts`) or set `FIGCRAFT_NO_SYSTEM_FONTS=1`: text then uses only the
 built-in fonts. Attached, the app's own fonts apply. The browser build has no system fonts.
 
 ## Configure a client
@@ -232,10 +297,11 @@ The Linux AppImage bundles the CLI: `FigCraft.AppImage cli <args>` runs `figcraf
 ### Claude Code
 
 ```sh
-# headless (or, with the ArtCraft Launcher's agents switch on, the open app)
-claude mcp add figcraft -- /path/to/figcraft-cli mcp --automation-read-root DIR --automation-write-root DIR
-# drive the running app (start it with: figcraft --control 7979); deprecated: plain `mcp` with the
-# launcher's switch on finds the open window
+# the open FigCraft window (turn on agents in Preferences › AI agents… first)
+claude mcp add figcraft-window -- /path/to/figcraft-cli mcp --automation-read-root AGENT_FOLDER --automation-write-root AGENT_FOLDER
+# headless, confined to two folders
+claude mcp add figcraft -- /path/to/figcraft-cli mcp --headless --automation-read-root DIR --automation-write-root DIR
+# drive the running app (start it with: figcraft --control 7979); deprecated
 claude mcp add figcraft-app -- /path/to/figcraft-cli mcp --attach 7979
 ```
 
@@ -244,7 +310,7 @@ Or in a project's `.mcp.json`:
 ```json
 {
   "mcpServers": {
-    "figcraft": { "command": "/path/to/figcraft-cli", "args": ["mcp", "--automation-read-root", "/work/project", "--automation-write-root", "/work/project/out"] }
+    "figcraft": { "command": "/path/to/figcraft-cli", "args": ["mcp", "--headless", "--automation-read-root", "/work/project", "--automation-write-root", "/work/project/out"] }
   }
 }
 ```
@@ -256,17 +322,18 @@ Or in a project's `.mcp.json`:
 ```json
 {
   "mcpServers": {
-    "figcraft": { "command": "/path/to/figcraft-cli", "args": ["mcp", "--automation-read-root", "/work/project", "--automation-write-root", "/work/project/out"] },
+    "figcraft": { "command": "/path/to/figcraft-cli", "args": ["mcp", "--headless", "--automation-read-root", "/work/project", "--automation-write-root", "/work/project/out"] },
     "figcraft-app": { "command": "/path/to/figcraft-cli", "args": ["mcp", "--attach", "7979"] }
   }
 }
 ```
 
 On Windows, write the paths with doubled backslashes (`"C:\\Users\\me\\FigCraft\\figcraft-cli.exe"`)
-or forward slashes. A configuration from before 0.19 that passes only `["mcp"]` now stops at start
-(Claude Desktop says it failed to connect, and its log for the server reads `headless mcp requires
-both --automation-read-root and --automation-write-root`): add both roots, as above, or turn on the
-ArtCraft Launcher's agents switch for FigCraft.
+or forward slashes. A configuration that passes only `["mcp"]` stops at start (Claude Desktop says
+it failed to connect, and its log for the server reads `mcp requires both --automation-read-root
+and --automation-write-root`). Add both roots: around FigCraft's agent folder for the open window
+([Set up](#in-the-open-figcraft-window)), or with `--headless` for a session without a window
+whatever FigCraft's settings say, as above.
 
 ## Conventions agents must know
 
@@ -394,7 +461,7 @@ ArtCraft Launcher's agents switch for FigCraft.
   `sRGB` / `gAMA` / `cHRM` chunks, else sRGB (also for CMYK or damaged profiles); `image.place` reports
   the profile's name as `imageProfile` (`null`: none usable, taken as sRGB). PNG exports are tagged (`sRGB` chunk, or a Display P3 ICC profile plus
   `cICP`), JPG embeds the ICC profile for sRGB and for Display P3, WebP embeds it for Display P3 only (sRGB WebP is untagged), and SVG and RGB PDF export Display P3 files
-  converted to sRGB (out-of-gamut colours clip). PDF with `cmyk` converts them to sRGB the same way and then to DeviceCMYK. The app's canvas shows sRGB (P3 colours outside sRGB clip on screen):
+  converted to sRGB (out-of-gamut colours clip). PDF with `cmyk` converts them to sRGB the same way and then to DeviceCMYK (with `outputIntent`, tagged by FigCraft's CMYK profile of that conversion). The app's canvas shows sRGB (P3 colours outside sRGB clip on screen):
   `view.proofSrgb {on?}` (View ▸ Soft-proof sRGB) stripes those pixels so `screenshot {window:
   true}` shows where they are (after the next canvas render), and the colour picker says Outside
   sRGB for such a colour.
@@ -551,7 +618,8 @@ ArtCraft Launcher's agents switch for FigCraft.
   reorders variables within their collection (the order the Variables window and the pickers list),
   `variable.sort {collection, group?, descending?}` sorts them by name, numbers by value (50 before
   100), `variable.sortCollections {descending?}` sorts the file's collections the same way (their
-  variables keep their order, and copies of library collections their places). `variable.update {codeSyntax: {WEB?,
+  variables keep their order, and copies of library collections their places), and
+  `variable.moveCollection {collection, before?}` puts one of them before another (by default last; copies of library collections keep their places). `variable.update {codeSyntax: {WEB?,
   iOS?, ANDROID?}}` sets code names (`""` clears); generated CSS uses the Web one, SwiftUI the iOS one and
   Compose the Android one (a variable without one keeps its value there).
 - **Live previews**: `text.preview {command, params}` shows what `style.apply`,
@@ -594,7 +662,7 @@ a later step can use `{"$step": 0, "field": "ids/0"}` to target the first match.
 | `component_mappings {ids?, unmapped?, root?}` | Which code component each design component is: `import`, `name`, `source` (and `sourceFound` under `root`, default the server's folder), a ready `snippet`, `properties` with variants, and `values` that need translating. |
 | `sync_mappings {direction, path?}` | Apply a code repository's `figcraft.connect.json` to the open design (`import`) or write the design's mappings to it (`export`); `path` defaults to that file in the server's folder. |
 | `select {ids}` | Replace the selection (`[]` deselects). |
-| `export {ids, format, scale \| size, path?, bleed?, cropMarks?, bleedMarks?, cmyk?, contentsOnly?, includeBoundingBox?, svgOutlineText?, svgIdAttribute?, svgSimplifyStroke?, vdCompat?, colorProfile?, quality?}` | png, jpg, svg, webp, pdf, xml (an Android Vector Drawable: `svgIdAttribute` writes `android:name`, `vdCompat` is `bestEffort` (default: approximated with a warning), `exact` (left out with a warning) or `ignore` (no warnings: overlapping layer opacity dropped, even-odd fills kept as `fillType="evenOdd"`, diamond gradients left out), and the result lists `warnings` for what was changed or left out), or `fig`: the whole file as `.fig`, experimental (see Exporting `.fig` files below); `size` is `2x`, `512w` or `512h`; `quality` is the JPG quality, 1 to 100 (default 90). The image covers what the layers paint (shadows towards their offset, strokes, unclipped children, a mask group's mask; hidden layers take no room; a slice is its area with everything under it, or only the frame or group it sits in while `contentsOnly` is on); `contentsOnly: false` also draws every other layer showing in that area, `includeBoundingBox` exports the layers' own boxes; SVG: `svgOutlineText: false` keeps `<text>`, `svgIdAttribute` writes unique ids from layer names, `svgSimplifyStroke: false` writes every stroke as an outline; png, jpg and webp: `colorProfile` is `sameAsFile` (default: the document's profile), `srgb` or `displayP3`, the pixels converted (out-of-gamut colors clip) and the file tagged for it (PNG: `sRGB` chunk, or ICC and `cICP` for Display P3; JPG: ICC profile; WebP: ICC profile for Display P3, none for sRGB) (SVG, XML and RGB PDF output are always sRGB; PDF with `cmyk` is DeviceCMYK). The same options go in export settings (`export.add` / `export.update`). PDF: frames one page each (sized in points), anything else together on one page; print options: `bleed` (points or a length like `"3mm"`, `"0.125in"`), crop and bleed marks, CMYK colour (see Exports below), also taken by `file.export`, `file.exportLayers`, `file.exportFramesPdf` and stored per export setting by `export.add` / `export.update`; `run_command` `file.exportFramesPdf {page?, path?}` writes every top-level frame of a page. Without `path`, images come back as MCP image content, SVG as text, XML as text followed by `{format, bytes, warnings}`. Layers' own export settings: `run_command` with `export.add` / `export.update {index, size?, suffix?, format?}` / `export.remove` and `file.exportLayers {ids?, dir?, assets?}` (every layer once per setting, named `<layer><suffix>.<format>`, a slash in a layer name making a folder; `assets: true` exports the Inspect tab's assets instead: icons as SVG, images as PNG; `layout: "flutter" | "ios" | "android"` exports the layers in that app project's folders instead, export settings not needed: PNGs in `2.0x/` and `3.0x/` folders, an `.imageset` with `@2x`, `@3x` and `Contents.json`, or `drawable-mdpi` … `drawable-xxxhdpi`, names in lower snake case; with `android`, a layer drawn only by vector shapes (at least one path) is one Android Vector Drawable, `drawable/name.xml`, by default, its file listing `warnings` for what it changed or left out and `vdCompat` applying to it, and `vectorDrawables: false` writes PNGs for it instead; `strict: true` writes nothing and fails, listing why, when any XML file would leave out or change something, and is refused for an XML file whose `vdCompat` is `ignore`, which drops content without warnings; a `strict` that isn't a boolean is refused too). |
+| `export {ids, format, scale \| size, path?, bleed?, cropMarks?, bleedMarks?, cmyk?, contentsOnly?, includeBoundingBox?, svgOutlineText?, svgIdAttribute?, svgSimplifyStroke?, vdCompat?, colorProfile?, quality?}` | png, jpg, svg, webp, pdf, xml (an Android Vector Drawable: `svgIdAttribute` writes `android:name`, `vdCompat` is `bestEffort` (default: approximated with a warning), `exact` (left out with a warning) or `ignore` (no warnings: overlapping layer opacity dropped, even-odd fills kept as `fillType="evenOdd"`, diamond gradients left out), and the result lists `warnings` for what was changed or left out), or `fig`: the whole file as `.fig`, experimental (see Exporting `.fig` files below); `size` is `2x`, `512w` or `512h`; `quality` is the JPG quality, 1 to 100 (default 90). The image covers what the layers paint (shadows towards their offset, strokes, unclipped children, a mask group's mask; hidden layers take no room; a slice is its area with everything under it, or only the frame or group it sits in while `contentsOnly` is on); `contentsOnly: false` also draws every other layer showing in that area, `includeBoundingBox` exports the layers' own boxes; SVG: `svgOutlineText: false` keeps `<text>`, `svgIdAttribute` writes unique ids from layer names, `svgSimplifyStroke: false` writes every stroke as an outline; png, jpg and webp: `colorProfile` is `sameAsFile` (default: the document's profile), `srgb` or `displayP3`, the pixels converted (out-of-gamut colors clip) and the file tagged for it (PNG: `sRGB` chunk, or ICC and `cICP` for Display P3; JPG: ICC profile; WebP: ICC profile for Display P3, none for sRGB) (SVG, XML and RGB PDF output are always sRGB; PDF with `cmyk` is DeviceCMYK). The same options go in export settings (`export.add` / `export.update`). PDF: frames one page each (sized in points), anything else together on one page; print options: `bleed` (points or a length like `"3mm"`, `"0.125in"`), crop and bleed marks, CMYK colour and `outputIntent` (see Exports below), also taken by `file.export`, `file.exportLayers`, `file.exportFramesPdf` and stored per export setting by `export.add` / `export.update`; `run_command` `file.exportFramesPdf {page?, path?}` writes every top-level frame of a page. Without `path`, images come back as MCP image content, SVG as text, XML as text followed by `{format, bytes, warnings}`. Layers' own export settings: `run_command` with `export.add` / `export.update {index, size?, suffix?, format?}` / `export.remove` and `file.exportLayers {ids?, dir?, assets?}` (every layer once per setting, named `<layer><suffix>.<format>`, a slash in a layer name making a folder; `assets: true` exports the Inspect tab's assets instead: icons as SVG, images as PNG; `layout: "flutter" | "ios" | "android"` exports the layers in that app project's folders instead, export settings not needed: PNGs in `2.0x/` and `3.0x/` folders, an `.imageset` with `@2x`, `@3x` and `Contents.json`, or `drawable-mdpi` … `drawable-xxxhdpi`, names in lower snake case; with `android`, a layer drawn only by vector shapes (at least one path) is one Android Vector Drawable, `drawable/name.xml`, by default, its file listing `warnings` for what it changed or left out and `vdCompat` applying to it, and `vectorDrawables: false` writes PNGs for it instead; `strict: true` writes nothing and fails, listing why, when any XML file would leave out or change something, and is refused for an XML file whose `vdCompat` is `ignore`, which drops content without warnings; a `strict` that isn't a boolean is refused too). |
 | `screenshot {ids?, scale?, maxSize?, window?}` | PNG of the page (with background) or of layers, scaled to fit `maxSize` (default 1600). `window: true` captures the app window in front when attached, a window id (see Windows below) that window. |
 | `open_file {path, variables?, reload?}` / `save_file {path?}` | Open `.figcraft`, `.json` (FigCraft JSON or REST API file JSON with its variables, see below), `.fig` or FigJam `.jam` (best effort, see below), `.sketch` (Sketch 48 and newer, best effort), `.xd` (Adobe XD, best effort, with `warnings`), `.svg` (see Importing SVG below) or an image; save as `.figcraft`. `open_file` returns `opened` (for a file opened anew, a `summary` of `name`, `pages`, `layers` and `images`, and `warnings` or `repairs`; a file that was already open gives its `index`, with `stale: true` when the file changed on disk since that tab read or saved it; `reload: true` reads it again into the tab, refused while the tab has unsaved changes) and the document's `document` outline. |
 | `undo` / `redo` | Step through history. |
@@ -603,7 +671,7 @@ a later step can use `{"$step": 0, "field": "ids/0"}` to target the first match.
 | `type_text {text, id?}` | Type into the text being edited, or replace the contents of text layer `id`. |
 | `inspect_ui {}` | Tool, view and status (and panels, timings and the app's `windows` when attached). |
 | `wait_for_changes {after?, timeoutMs?, topics?, limit?}` | Wait for new comment events in the attached app; returns pending events at once, else waits up to `timeoutMs` (default 20 s, max 25 s). Pass the returned `cursor` back to keep watching. Headless returns immediately. |
-| `agent_folders {}` | Where FigCraft opens and saves files for agents: `{read_folder, write_folder, confined}`, the folders this session's file access is confined to (the window's answer while it is open, otherwise the headless session's); `null` for a direction it may not use, `confined: false` for a window attached with `--attach` that has no roots. |
+| `agent_folders {}` | Where FigCraft opens and saves files for agents: `{read_folder, write_folder, confined, roots}`, the folders this session's file access is confined to (the window's answer while it is open, otherwise the headless session's); `null` for a direction it may not use, `confined: false` (and `roots: null`) for a window attached with `--attach` that has no roots. `roots` is `{read, write, allowedServers}`: every folder that may be read and written, as confinement applies them now. |
 
 ### Design context
 
@@ -847,10 +915,12 @@ one undo step and returns the ids it made:
   first, siblings in the map's order (the right side top to bottom, then the left side, then an org
   chart's row left to right). The Outline section of a board's side panel shows it (#2642).
 - `board.mindMapMove {id, parent?, index?}` → `{id, parent, index}`: the node (not a first one) and
-  everything under it hang from `parent` (a mind map node on the same page, not under it; default
-  its own) at `index` among that parent's other children in outline order (default the end),
-  growing the way of the sibling it lands next to; the map lays itself out in that order at once.
-  One undo step. The outline's Tab, Shift+Tab, Alt+Up, Alt+Down and row drags run it.
+  everything under it hang from `parent` (a node of the same map, not under it; default its own)
+  at `index` among that parent's other children in outline order (a whole number from 0 to their
+  count; default the end), growing the way of the sibling it lands next to; the map lays itself out
+  in that order at once. Another map's node, a node under it and an index out of range are refused.
+  One undo step. The outline's Tab, Shift+Tab, Alt+Up, Alt+Down and row drags run it, and so does
+  a node dragged onto another node or between two siblings on the canvas.
 - `board.codeBlock {x?, y?, language?, text?, width?, parent?, edit?}` → `{id, text, language}`: a code
   block (`codeBlock` with its `language`): a dark panel holding monospace text (Liberation Mono 16 on a
   24 line where it is embedded or installed). `language` is `bash cpp css go graphql html javascript json
@@ -889,11 +959,18 @@ one undo step and returns the ids it made:
 - `board.reshape {id?, portion, x, y}` → `{id}`: moves one portion of a connector's path to that
   page point, as dragging a path handle in the app does: run `portion` of an elbow (a first or last
   run gains an extra run to stay on its end), or a curve's middle (`portion` 0). The sides its ends
-  leave by are kept from then on, and the shape travels with what it joins. Refused for a straight
-  connector, a portion it doesn't have and a path of more than 64 runs. `board.setStyle {style}`
+  leave by are kept from then on, and the shape travels with what it joins. On a straight connector
+  an even `portion` 2k is the middle of run k and adds a bend of its own there, and 2k+1 moves bend
+  k; its ends stay free to face the bends next to them, and the bends travel with what it joins and
+  stay when an end is re-attached. Refused for a portion it doesn't have, a point beyond 1e9 and a
+  path of more than 64 runs. `board.setStyle {style}`
   keeps the bend in another style: a curve bends through the point halfway along the elbow, an
   elbow runs through the curve's middle, and a straight line keeps it unused until the style bends
   again.
+- `board.removeBend {id?, bend?}` → `{id, bends}`: removes bend `bend` (0 is the first) of a
+  straight connector, or every bend without one, as a double-click on a bend does in the app; the
+  line runs straight there again, and `bends` is how many are left. Refused for a connector with no
+  bends of its own and a bend it doesn't have.
 - `board.stamp {x, y, stamp: thumbsUp|heart|plusOne|star|question|check}` → `{id}`: a round badge
   centred there, with your name on it for hover.
 - `board.ink {path | points, highlighter?, color?, select? (default true)}` → `{id}`: a marker (or
@@ -945,23 +1022,25 @@ design file they refuse.
   `text` as `m:ss` (or `h:mm:ss`).
 - `board.vote {action: start|cast|retract|end|clear|delete, …}` → the vote as `board.voteResults` gives
   it. One vote at a time: `start {votes? (per person, 1–99, default 3), on?: all|stickies|selection
-  (default all), ids? (with selection; default the selected layers)}` (a vote that ended may be
-  replaced; one still running is refused), `cast {id}` puts one of your votes on an object (several
+  (default all), ids? (with selection; default the selected layers), prompt? (the question it asks:
+  kept as one line, control characters dropped, at most 200 characters; blank is none)}` (a vote
+  that ended may be replaced; one still running is refused), `cast {id}` puts one of your votes on an object (several
   on the same object are fine; once yours are used up it refuses), `retract {id}` takes one back,
   `end` shows everyone's votes and keeps the results in the file (the last 20 votes'), `clear` takes the vote and its
   results off the board (kept results stay), `delete {index}` removes kept results (0 the oldest). `voter` (any action)
   votes as someone else, for scripts and tests; by default you are your live-session client, or
   your name (`pref.userName`) when the file isn't shared. In the app a click on an object votes
   while a vote runs, and a click on your badge (or an Alt-click) takes the vote back.
-- `board.voteResults {voter?}` → `{state: off|running|ended, votesPerPerson, on, by, left, mine:
-  [{id, votes}], voters, results?, sessions}` (off: `{state, sessions}`): while it runs you see your own votes only (`mine`, `left`) and
+- `board.voteResults {voter?}` → `{state: off|running|ended, votesPerPerson, on, by, prompt, left, mine:
+  [{id, votes}], voters, results?, sessions}` (off: `{state, sessions}`; `prompt` is `null` for a vote
+  without one, as in files from before prompts): everyone sees the prompt; while it runs you see your own votes only (`mine`, `left`) and
   how many have voted; once it ends `results` lists `[{id, name, votes, rank, voters}]`, most votes
   first (ties share a rank), with `name` the sticky's text or the layer's name and `voters` who
   voted for it: `[{voter, name, votes}]`, `voter` as the ballots key it (a live-session client as
   `peer <id>`, else a name) and `name` what they go by (`null` for someone no longer in the live
   session). `sessions` lists every ended vote's results, newest first:
   `[{index (in the kept results, 0 the oldest; null for a vote that ended before results were kept), onBoard, ended (ms
-  since 1970), votesPerPerson, on, by, results}]`. Votes on deleted objects don't count.
+  since 1970), votesPerPerson, on, by, prompt, results}]`. Votes on deleted objects don't count.
 
 ```json
 {"command": "board.timer", "params": {"action": "start", "minutes": 10}}
@@ -1105,6 +1184,18 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   Menus, tooltips, the Actions palette, the canvas, the control channel's `key` and MCP `key` use the
   new keys at once. `pref.shortcutsReset {}` puts every command's defaults back (`{reset}`: how many
   had their own).
+- `pref.shortcutsExport {path?}`: the keys the user chose as a shortcuts file (#3182):
+  `{format: "figcraft.shortcuts", version: 1, shortcuts: {<command id>: [keys]}}`, keys in
+  `pref.shortcut`'s notation, `[]` for a command whose keys were taken away. Returns
+  `{text, shortcuts}` (how many commands), or `{path, shortcuts}` when written to `path`.
+- `pref.shortcutsImport {path | shortcuts}`: a shortcuts file (read from `path`, or the file itself
+  as an object or JSON text; at most 1 MiB whichever way it comes) in place of the user's own keys: commands it doesn't
+  name go back to their defaults, and a default key it gives another command is taken from the
+  command that had it. Unknown commands, keys that don't parse or that the canvas keeps, a key two
+  of its commands share (the first keeps it) and keys past the fourth are left out, each named in
+  `warnings`; a command all of whose keys were left out keeps its defaults. A file that isn't a
+  shortcuts file, or is of a later version, is refused and changes nothing. Returns
+  `{shortcuts, warnings}`.
 - `pref.autoSave {on?}`: files that have a path save themselves a few seconds after they change
   (off by default; the desktop app's timer does it, so scripts still call `file.save`).
 - `pref.startOnHome {on?}`: the desktop app starts on the Home screen instead of reopening the
@@ -1300,7 +1391,7 @@ past the frame's own edges scrolls only as its `overflow` allows (else it's clip
 layers stay on screen (pinned to the edges their constraints name). With `responsive: true` (saved
 in the file) the presented frame is instead resized to the device's screen, or without a device to
 the presenter's window at 100%, and its constraints and auto layout respond as when it is resized
-in the editor (an axis it hugs keeps hugging its content); the file's frames don't change. `proto.present {start?, link?}` plays the prototype full-window (`link`: a prototype link, `figcraft://present/<frame id>`, as `proto.link {start?}` gives it and Cmd/Ctrl+L in the presenter copies it) and `proto.preview
+in the editor (an axis it hugs keeps hugging its content); the file's frames don't change. `proto.present {start?, link?}` plays the prototype full-window (`link`: a prototype link, `figcraft://present/<frame id>`, as `proto.link {start?}` gives it and Cmd/Ctrl+L in the presenter, or over the preview pane or in its own window, copies it for the frame on screen) and `proto.preview
 {start?, window?}` in a resizable pane over the canvas that follows edits live (`window: true`, or
 the pane's pop-out button, shows it in an OS window of its own that can go on another screen;
 closing that window puts it back over the canvas; the browser build keeps it in the page); `proto.closePreview` closes
@@ -1911,7 +2002,13 @@ Tools act on the file in front, so with an attached app a tab the user clicks mi
 change where the next edit lands. `run_command`, `batch`, `create_node`, `set_properties`,
 `inspect_document`, `get_node`, `select`, `export`, `screenshot`, `save_file`, `undo` and `redo`
 take an optional `document`: the file's `id` (in `run_command {command: "doc.list"}`, and the `id`
-of the `document` outline `open_file` and `inspect_document` return) or the path of an open file.
+of the `document` outline `open_file` and `inspect_document` return), the file's link
+(`figcraft://file/12`) or the path of an open file.
+A user can hand an agent a file open in the app: Copy file ID in its tab's right-click menu
+(Shift+F10 or the Menu key on a focused tab), or in File and the Actions palette for the file in
+front, copies its link, `figcraft://file/12`. Passed as
+`document`, the link names that file only, never a path, so a file saved under a name like `12`
+can't be taken for it. It lasts while the file stays open in that run of the app.
 The call acts on that file and ordinary reads and edits keep the tab in front. Explicit file/tab
 commands (`file.open`, `file.new`, `doc.switch`, `doc.nextTab`, `doc.previousTab`) and player commands
 (`proto.present`, `proto.preview`) keep the requested file in front, including successful commands
@@ -1974,7 +2071,9 @@ only: a host stops hosting it, a guest leaves it.
 - `collab.join {code}` or `collab.join {link}` (a join code of either kind: spaces, dashes and
   case don't matter, `O` reads as `0` and `I` or `L` as `1`; or a link in any form: an app's
   invite, a `figcraft-server` share link, or the `ws(s)://…?file=…&token=…` URL; either parameter
-  takes either) returns at once with the new session (`session`, `status:
+  takes either; either may end with `&node=<layer id>`, which the server never sees: once the file
+  is ready it opens on that layer's page with the layer selected and zoomed to, or on that page
+  for a page's id, and an id that isn't there opens the file as usual) returns at once with the new session (`session`, `status:
   "connecting"`) and touches no other document's session. Its file opens as a new document, which
   becomes the active one: poll
   `collab.peers` until `status` is `"live"`. Until then the join shows on the document it was
@@ -2468,9 +2567,11 @@ through the outlines of its layers.
   starting 3 pt outside the bleed, in registration colour. MediaBox is the sheet, BleedBox the
   trim grown by the bleed, TrimBox the frame. CMYK converts every colour (fills, strokes, text,
   gradient stops, images and rasterised effects) from sRGB with `K = 1 − max(R, G, B)`,
-  `C = (1 − R − K) / (1 − K)` (M and Y alike), deterministic and profile-free: the file is
-  DeviceCMYK without an output intent, because embedding one needs a CMYK ICC profile and none
-  ships with FigCraft. Soft masks stay RGB (they aren't printed) and transparency groups blend in
+  `C = (1 − R − K) / (1 − K)` (M and Y alike), deterministic: the file is DeviceCMYK.
+  `outputIntent: true` (turns `cmyk` on; with `cmyk: false` it is refused) also names an ICC
+  profile FigCraft generates from that conversion as the file's output intent (`GTS_PDFX`,
+  condition `Custom`), so viewers and print software know which colours the CMYK stands for; the
+  profile describes the arithmetic, not a press. Soft masks stay RGB (they aren't printed) and transparency groups blend in
   RGB, as the PDF writer declares them.
 
 ### Brushes and pen pressure

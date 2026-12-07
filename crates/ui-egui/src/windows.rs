@@ -32,6 +32,11 @@ pub struct Window {
     pub(crate) pane: Pane,
     /// Where it opens, then where it is.
     pub(crate) geo: Geometry,
+    /// Where it was opened: the only place and size its viewport asks for ([`show`]). Never the
+    /// tracked `geo`, which is a frame old and in the points of the screen it was on: egui turns a
+    /// change there into a move and resize, which fought a drag, and between screens of different
+    /// scales threw the window back onto the screen it left, over and over (#1318).
+    place: Geometry,
     /// Which window of the restored session it is: online files still on their way open in it
     /// (and keep it open until they arrive, or can't).
     pub(crate) restored: Option<usize>,
@@ -145,7 +150,20 @@ pub fn guard(app: &mut FigApp, ctx: &Context, f: impl FnOnce(&mut FigApp)) {
     // Started with automation roots, everything the window and the control channel do is confined;
     // a frame applying an agent's queued input is confined to that agent's roots.
     let roots = app.automation_roots.clone().or_else(|| app.applied_frame.and(app.applied_roots.clone()));
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| figcraft_engine::file_access::confined(roots.as_ref(), || f(&mut *app))));
+    // A frame applying control-channel input (`ui.input`) is automation too, roots or none, and so
+    // are this viewport's frames that may still finish its click: a synthetic click on Preferences
+    // can't grant agents anything only the person may. Any other frame is the person's own, also
+    // in a window started with automation roots: they still change the agent settings there.
+    let synthetic = app.applied_frame.is_some() || app.synthetic_tails.iter().any(|(viewport, _)| *viewport == ctx.viewport_id());
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        figcraft_engine::file_access::confined(roots.as_ref(), || {
+            if synthetic {
+                figcraft_engine::file_access::from_automation(|| f(&mut *app))
+            } else {
+                figcraft_engine::file_access::by_person(|| f(&mut *app))
+            }
+        })
+    }));
     if let Err(e) = res {
         let msg = e.downcast_ref::<&str>().map(ToString::to_string).or_else(|| e.downcast_ref::<String>().cloned()).unwrap_or_else(|| "panic".into());
         log::error!("UI panic: {msg}");
@@ -349,7 +367,7 @@ pub fn open(app: &mut FigApp, ctx: &Context, index: Option<usize>, path: Option<
 pub(crate) fn push(app: &mut FigApp, ui: UiState, geo: Geometry) -> u64 {
     app.windows.last_id += 1;
     let id = app.windows.last_id;
-    app.windows.list.push(Window { id, docs: Vec::new(), active: None, pane: Pane { ui, ..Pane::default() }, geo, restored: None });
+    app.windows.list.push(Window { id, docs: Vec::new(), active: None, pane: Pane { ui, ..Pane::default() }, geo, place: geo, restored: None });
     id
 }
 
@@ -827,18 +845,20 @@ pub(crate) fn repaint_others(app: &FigApp, ctx: &Context) {
     }
 }
 
-/// Keep the other windows open (each draws itself when it needs to).
+/// Keep the other windows open (each draws itself when it needs to). Each asks for the place it
+/// was opened at: unchanged, so egui moves and resizes an open window never; the person (or a
+/// viewport command) does.
 pub(crate) fn show(app: &FigApp, ctx: &Context) {
     for w in &app.windows.list {
         let title = title_of(app.session.docs.iter().find(|d| Some(d.uid) == w.active));
         let mut b = ViewportBuilder::default()
             .with_title(title)
-            .with_inner_size(w.geo.size)
+            .with_inner_size(w.place.size)
             .with_min_inner_size([800.0, 500.0])
-            .with_maximized(w.geo.maximized)
-            .with_fullscreen(w.geo.fullscreen)
+            .with_maximized(w.place.maximized)
+            .with_fullscreen(w.place.fullscreen)
             .with_drag_and_drop(true);
-        if let Some(p) = w.geo.pos {
+        if let Some(p) = w.place.pos {
             b = b.with_position(p);
         }
         b = match w.pane.ui.title_bar {

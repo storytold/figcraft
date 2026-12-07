@@ -493,7 +493,7 @@ fn tabbed(nav: &mut Nav, ctx: &Context, at_end: Option<Option<Id>>, focused: Opt
 }
 
 /// The first of the commands `ids` a key pressed this frame is bound to (canvas keys), with the key.
-fn binding_pressed(ctx: &Context, ids: &[&str]) -> Option<(&'static str, Key, Modifiers)> {
+pub(crate) fn binding_pressed(ctx: &Context, ids: &[&str]) -> Option<(&'static str, Key, Modifiers)> {
     ctx.input(|i| {
         i.events.iter().find_map(|e| match e {
             Event::Key { key, physical_key, pressed: true, modifiers, .. } => {

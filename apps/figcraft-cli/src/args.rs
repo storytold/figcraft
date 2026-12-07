@@ -143,6 +143,9 @@ pub struct ExportArgs {
     /// PDF: write CMYK colour
     #[arg(long)]
     pub cmyk: bool,
+    /// PDF: write CMYK colour with the profile of its conversion as the output intent (implies --cmyk)
+    #[arg(long)]
+    pub output_intent: bool,
     /// Android Vector Drawable: what the format can't draw is approximated (bestEffort), left out
     /// (exact) or dropped without notes (ignore)
     #[arg(long, value_name = "bestEffort|exact|ignore", value_parser = vd_compat, default_value = "bestEffort")]
@@ -168,7 +171,13 @@ pub struct ExportArgs {
 impl ExportArgs {
     /// The PDF print options.
     pub fn print(&self) -> PrintSettings {
-        PrintSettings { bleed: self.bleed, crop_marks: self.crop_marks, bleed_marks: self.bleed_marks, cmyk: self.cmyk }
+        PrintSettings {
+            bleed: self.bleed,
+            crop_marks: self.crop_marks,
+            bleed_marks: self.bleed_marks,
+            cmyk: self.cmyk || self.output_intent,
+            output_intent: self.output_intent,
+        }
     }
 }
 
@@ -258,16 +267,19 @@ pub struct CommandsArgs {
 
 /// Serve MCP on stdio: the open app, headless, or attached to a running app
 ///
-/// While the ArtCraft Launcher's AI agents switch lets agents use FigCraft, each call goes to the
-/// open FigCraft window (started when it is closed), otherwise to a session without a window, which
-/// uses the automation roots or else the agent folders. Without the switch, the automation roots
-/// confine the headless session's file access and are required. A server started with --attach is
-/// confined by the app it attaches to: start that app with `figcraft --control PORT` and the same
-/// roots.
+/// Both automation roots are required, except with --attach. While agents may use FigCraft
+/// (Preferences › AI agents, or the ArtCraft Launcher's switch with the suite's AI-MCP flag), each
+/// call goes to the open FigCraft window (while it is closed, --when-closed or the app's When FigCraft
+/// is closed setting starts it, serves a session without a window, or fails), which runs it only while its
+/// agent folders lie inside the roots and otherwise refuses it with an error (no fallback to a
+/// session without a window); while agents may not use FigCraft, calls go to a session without a
+/// window confined to the roots. A server
+/// started with --attach is confined by the app it attaches to: start that app with `figcraft
+/// --control PORT` and the same roots.
 #[derive(Args)]
 pub struct McpArgs {
-    /// Deprecated, goes in a future release: plain `mcp` finds the open window while the ArtCraft
-    /// Launcher lets agents use FigCraft. Attaches to the app started with `figcraft --control
+    /// Deprecated, goes in a future release: `mcp` with the automation roots finds the open window
+    /// while agents may use FigCraft. Attaches to the app started with `figcraft --control
     /// PORT`; a bare port means 127.0.0.1:PORT. Refuses the automation roots
     #[arg(long, value_name = "PORT", value_parser = attach, conflicts_with_all = ["automation_read_root", "automation_write_root"])]
     pub attach: Option<String>,
@@ -520,7 +532,7 @@ mod tests {
             "3mm",
             "--crop-marks",
             "--bleed-marks",
-            "--cmyk",
+            "--output-intent",
             "--vd-compat",
             "exact",
         ]) else {
@@ -530,7 +542,7 @@ mod tests {
         assert_eq!((a.scale.scale, a.page.as_deref(), a.node.as_deref()), (2.0, Some("Screens"), Some("Poster")));
         let print = a.print();
         assert!((print.bleed - 3.0 * 72.0 / 25.4).abs() < 1e-9, "{}", print.bleed);
-        assert!(print.crop_marks && print.bleed_marks && print.cmyk);
+        assert!(print.crop_marks && print.bleed_marks && print.cmyk && print.output_intent, "--output-intent implies --cmyk");
         assert_eq!(a.vd_compat, figcraft_doc::VdCompat::Exact);
         // The defaults, and `--out` for `-o`.
         let Command::Export(a) = ok(&["export", "app.figcraft", "--out=exports/"]) else { panic!("export") };
