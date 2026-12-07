@@ -1297,8 +1297,9 @@ the else, `proto.conditional.setCondition {index, path, block, expression | cond
 `proto.conditional.removeBlock {index, path, block}` (removing the if when only an else is left
 removes the whole conditional). Every one is an undo step and applies to all `ids` given (layers
 with the same interactions). Flows `proto.flow.add` / `rename` / `remove`,
-and the device, its rotation and the background `proto.settings {device?, background?,
-rotation?, color?, width?, height?, responsive?}` (`None`, `iPhone 16`, `iPhone 16 Pro Max`,
+and the device, its rotation and the background `proto.settings {page?, device?, background?,
+rotation?, color?, width?, height?, responsive?}` (`page`: another page of the file by id, changed
+without the page on screen or the selection moving; default the page on screen; `None`, `iPhone 16`, `iPhone 16 Pro Max`,
 `Android Compact`, `iPad mini`, `MacBook Air`, `Desktop` or `Custom size`, in any case; another
 name is an error that lists the devices, and nothing changes; `rotation` `portrait` or
 `landscape`, which turns phones and tablets; `color` one of the device's colours by name, e.g.

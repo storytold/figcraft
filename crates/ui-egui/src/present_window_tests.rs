@@ -222,6 +222,35 @@ fn the_window_changes_its_own_files_device_while_another_file_is_in_front() {
 }
 
 #[test]
+fn the_windows_settings_leave_the_editors_page_and_selection_on_another_page_alone() {
+    let (mut u, second, a, ..) = in_window();
+    let presented = u.app.session.ds().unwrap().page;
+    let other = id(&u.run("page.add", json!({"name": "Second"})));
+    u.run("page.select", json!({"id": other}));
+    let layer = id(&u.run("node.create", json!({"type": "rectangle", "x": 0, "y": 0, "width": 50, "height": 50})));
+    u.run("select.set", json!({"ids": [layer]}));
+    let settings = |u: &Ui, page| crate::present::page_settings(&u.app.session.ds().unwrap().doc, page);
+    let other_before = settings(&u, other);
+    let editor = |u: &Ui| {
+        let ds = u.app.session.ds().unwrap();
+        (ds.page, ds.selection.clone())
+    };
+    second.click_label(&mut u, "iPhone 16");
+    second.click_label(&mut u, "iPhone 17  402×874");
+    assert_eq!(settings(&u, presented).device().map(|d| d.name), Some("iPhone 17"), "the presented page has it");
+    let picked = settings(&u, presented);
+    second.click_label(&mut u, "Options");
+    second.click_label(&mut u, "Fixed size");
+    assert_ne!(settings(&u, presented), picked);
+    assert_eq!(editor(&u), (other, vec![layer]), "the editor stays on its page with its selection");
+    assert_eq!(settings(&u, other), other_before, "the page on screen keeps its settings");
+    u.run("edit.undo", json!({}));
+    assert_eq!(settings(&u, presented), picked, "undo takes back the last change on the presented page");
+    assert_eq!(editor(&u), (other, vec![layer]), "and leaves the editor where it was");
+    assert_eq!(window(&u)["current"], json!(a));
+}
+
+#[test]
 fn a_presentation_tab_moves_into_a_window_from_its_options() {
     let (mut u, _, b, _) = setup();
     u.ctx.set_embed_viewports(false);

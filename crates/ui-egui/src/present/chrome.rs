@@ -340,18 +340,14 @@ fn choose_device_in(app: &mut FigApp, owner: Option<u64>, p: &mut Presenter, dev
 /// Runs `proto.settings` with `params` for presentation `p`: on the file in front, or (`owner`) on
 /// open file `owner` and the page `p` plays, without the editor's tab or page changing on screen.
 /// Whether it was saved; a refusal shows as a toast.
-fn settings_for(app: &mut FigApp, owner: Option<u64>, p: &Presenter, params: serde_json::Value) -> bool {
+fn settings_for(app: &mut FigApp, owner: Option<u64>, p: &Presenter, mut params: serde_json::Value) -> bool {
     let Some(uid) = owner else { return app.run("proto.settings", params).is_some() };
     let Ok(forward) = app.session.bring_forward(&json!(uid)) else { return false };
-    let page = p.doc.as_ref().and_then(|d| d.page_of(p.current));
-    let shown = app.session.ds_mut().ok().map(|ds| {
-        let to = page.unwrap_or(ds.page);
-        std::mem::replace(&mut ds.page, to)
-    });
-    let result = app.session.execute("proto.settings", &params);
-    if let (Some(page), Ok(ds)) = (shown, app.session.ds_mut()) {
-        ds.page = page;
+    // The presented page by id: the editor's page, selection and undo stay as they are.
+    if let Some(page) = p.doc.as_ref().and_then(|d| d.page_of(p.current)) {
+        params["page"] = json!(page);
     }
+    let result = app.session.execute("proto.settings", &params);
     app.session.put_back(forward);
     match result {
         Ok(_) => true,

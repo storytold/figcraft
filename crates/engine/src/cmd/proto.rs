@@ -8,7 +8,7 @@ use figcraft_doc::{Document, NodeId, NodeKind, VariableValue, Variables};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, ok};
-use crate::params::{boolean, color, f64_of, get, id, num, parse, req_id, req_num, req_targets, string};
+use crate::params::{boolean, color, f64_of, get, id, num, opt_id, parse, req_id, req_num, req_targets, string};
 use crate::{Result, Session, bad, spec};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -112,7 +112,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "proto.settings",
             "Prototype settings",
-            "{device? (a device name, \"Custom size\" or \"None\"; any case; another name is refused with the list), background?, rotation? portrait|landscape (or 0|90; phones and tablets turn), color? (one of the device's colours by name), width?, height? (the custom size's screen, 1–10000 points; picks \"Custom size\"), responsive? bool (frames resize to the screen and their constraints and auto layout respond)} → the page's settings after the call (none given: reads them)",
+            "{page? (page id; default: the page on screen), device? (a device name, \"Custom size\" or \"None\"; any case; another name is refused with the list), background?, rotation? portrait|landscape (or 0|90; phones and tablets turn), color? (one of the device's colours by name), width?, height? (the custom size's screen, 1–10000 points; picks \"Custom size\"), responsive? bool (frames resize to the screen and their constraints and auto layout respond)} → the page's settings after the call (none given: reads them)",
             true,
             settings
         ),
@@ -222,7 +222,12 @@ fn settings_json(ps: &PrototypeSettings) -> Value {
 /// the call, so a call without parameters reads them.
 fn settings(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "proto.settings";
-    let page = s.page()?;
+    // Another page of the file than the one on screen (a presentation in a window of its own plays
+    // one) changes without the editor's page or selection moving.
+    let page = match opt_id(cmd, p, "page")? {
+        Some(page) => page,
+        None => s.page()?,
+    };
     let bg = color(p, "background");
     let dev = match p.get("device") {
         None | Some(Value::Null) => None,
@@ -676,6 +681,34 @@ mod tests {
         assert!(s.execute("proto.preview", &json!({"start": 987_654})).is_err());
         s.execute("proto.closePreview", &json!({})).unwrap();
         assert_eq!(last(&mut s).0, "preview.close");
+    }
+
+    #[test]
+    fn settings_for_another_page_leave_the_page_on_screen_and_its_selection() {
+        let mut s = Session::new();
+        let first = s.page().unwrap();
+        let r = s.execute("page.add", &json!({"name": "Second"})).unwrap();
+        let second = id_of(&r["id"]).unwrap();
+        s.execute("page.select", &json!({"id": second})).unwrap();
+        let a = frame(&mut s, 0.0);
+        s.execute("select.set", &json!({"ids": [a]})).unwrap();
+        let device = |s: &Session, page| match &s.doc().unwrap().node(page).unwrap().kind {
+            NodeKind::Page { prototype, .. } => prototype.device.clone(),
+            _ => String::new(),
+        };
+        let shown = device(&s, second);
+        let r = s.execute("proto.settings", &json!({"page": first, "device": "iPhone 17"})).unwrap();
+        assert_eq!(r["device"], "iPhone 17");
+        assert_eq!(device(&s, first), "iPhone 17");
+        assert_eq!(device(&s, second), shown);
+        let editor = |s: &Session| (s.ds().unwrap().page, s.ds().unwrap().selection.clone());
+        assert_eq!(editor(&s), (second, vec![a]));
+        assert!(s.undo().unwrap());
+        assert_ne!(device(&s, first), "iPhone 17");
+        assert_eq!(editor(&s), (second, vec![a]), "undo leaves the editor where it is");
+        // Only a page takes them.
+        assert!(s.execute("proto.settings", &json!({"page": a, "device": "iPhone 17"})).is_err());
+        assert!(s.execute("proto.settings", &json!({"page": "x"})).is_err());
     }
 
     #[test]
