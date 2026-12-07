@@ -183,6 +183,9 @@ pub struct StrokeRun {
     pub start: usize,
     pub end: usize,
     pub closed: bool,
+    /// The points it passes through in order, from `start` to `end` (a closed run's `start` again
+    /// at the end).
+    pub points: Vec<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
@@ -732,6 +735,15 @@ impl VectorNetwork {
         self.runs(&|v| self.vertices.get(v).is_some_and(|x| x.join.is_some()))
     }
 
+    /// The runs of [`Self::stroke_path`], one per subpath in the same order (rounded points drawn
+    /// in), with the points each passes through.
+    pub fn stroke_path_runs(&self) -> Vec<StrokeRun> {
+        if let Some(r) = self.rounded() {
+            return r.stroke_path_runs();
+        }
+        self.runs(&|_| false)
+    }
+
     /// Segments chained into runs: a run goes on through points of degree 2 unless `breaks` says
     /// to stop there; a run that comes back to its start without a break is closed.
     fn runs(&self, breaks: &dyn Fn(usize) -> bool) -> Vec<StrokeRun> {
@@ -785,6 +797,7 @@ impl VectorNetwork {
                 let mut path = BezPath::new();
                 path.move_to(start.point());
                 let mut cur = v0;
+                let mut points = vec![v0];
                 let mut closed = false;
                 let mut seg = Some((si, rev));
                 while let Some((i, r)) = seg {
@@ -797,6 +810,7 @@ impl VectorNetwork {
                     let Some(s) = self.segments.get(i) else { break };
                     self.push_seg(&mut path, s, r);
                     cur = if r { s.a } else { s.b };
+                    points.push(cur);
                     if cur == v0 && !breaks(v0) {
                         path.close_path();
                         closed = true;
@@ -804,7 +818,7 @@ impl VectorNetwork {
                     }
                     seg = if stop(cur) { None } else { next_from(cur, &used) };
                 }
-                out.push(StrokeRun { path, start: v0, end: cur, closed });
+                out.push(StrokeRun { path, start: v0, end: cur, closed, points });
             }
         }
         out

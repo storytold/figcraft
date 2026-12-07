@@ -28,6 +28,8 @@ mod loose;
 mod loose_tests;
 #[cfg(test)]
 mod ops_tests;
+#[cfg(test)]
+mod point_width_tests;
 mod points;
 mod round;
 #[cfg(test)]

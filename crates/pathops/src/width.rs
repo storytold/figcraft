@@ -35,7 +35,7 @@ fn on(h: Half, sigma: f64) -> f64 {
 }
 
 /// One straight piece of an offset polyline: its ends, the half-widths there, its direction and
-/// normal.
+/// normal, and the join of a point of its own at its start (`None` takes the layer's).
 struct Seg {
     a: Point,
     b: Point,
@@ -43,6 +43,7 @@ struct Seg {
     hb: Half,
     d: Vec2,
     n: Vec2,
+    join: Option<StrokeJoin>,
 }
 
 #[derive(Clone, Copy)]
@@ -85,7 +86,7 @@ fn join(out: &mut Vec<Point>, p: &Seg, c: &Seg, sigma: f64, style: Style) {
     let v = c.a;
     if outer {
         let theta = if cross.abs() < 1e-12 { std::f64::consts::PI } else { cross.atan2(dot) };
-        match style.join {
+        match c.join.unwrap_or(style.join) {
             StrokeJoin::Round => arc(out, v, pe - v, theta, phb, cha),
             StrokeJoin::Miter => {
                 let half = (theta / 2.0).cos();
@@ -144,17 +145,19 @@ fn push_contour(path: &mut BezPath, pts: impl IntoIterator<Item = Point>) {
     path.close_path();
 }
 
-/// Outline one piece (a subpath or a dash) with its half-widths.
-fn outline_piece(path: &mut BezPath, pts: &[Point], hw: &[Half], closed: bool, style: Style) {
+/// Outline one piece (a subpath or a dash) with its half-widths. `joins` are the joins of points
+/// of their own by sample (missing or `None`: the layer's).
+fn outline_piece(path: &mut BezPath, pts: &[Point], hw: &[Half], joins: &[Option<StrokeJoin>], closed: bool, style: Style) {
     let segs: Vec<Seg> = pts
         .windows(2)
         .zip(hw.windows(2))
-        .filter_map(|(p, h)| {
+        .enumerate()
+        .filter_map(|(i, (p, h))| {
             let (a, b) = (p[0], p[1]);
             let len = (b - a).hypot();
             (len > 1e-9).then(|| {
                 let d = (b - a) / len;
-                Seg { a, b, ha: h[0], hb: h[1], d, n: d.turn_90() }
+                Seg { a, b, ha: h[0], hb: h[1], d, n: d.turn_90(), join: joins.get(i).copied().flatten() }
             })
         })
         .collect();
@@ -302,40 +305,116 @@ pub fn variable_outline(path: &BezPath, width: f64, props: &StrokeProps, profile
     if !(width.is_finite() && width > 0.0) {
         return Some(BezPath::new());
     }
-    let profile = profile.sanitized();
     let lines = polylines(path)?;
-    let [cap_start, cap_end] = props.band_caps();
-    let style = Style { join: props.join, miter_limit: props.miter_limit.clamp(1.0, 100.0), cap_start, cap_end };
-    let pattern = dash_pattern(props);
-    let mut budget = MAX_WIDTH_SAMPLES;
-    // The dashes of all subpaths together stay within MAX_DASHES; the rest draw solid.
-    let mut dash_budget = MAX_DASHES as f64;
+    let mut outliner = Outliner::new(width, props, profile);
     let mut out = BezPath::new();
     for line in &lines {
-        let len = line.length();
-        if len <= 1e-9 {
-            continue;
-        }
-        let (pts, lens) = resample(line, len / SAMPLES_PER_SUBPATH, &mut budget)?;
-        let hw: Vec<Half> = lens
-            .iter()
-            .map(|s| {
-                let (left, right) = profile.sides_at(s / len);
-                [0.5 * width * right, 0.5 * width * left]
-            })
-            .collect();
-        // Budgeted by the pattern as fitted to this line (a short line still takes a whole pattern).
-        let fit = pattern.as_ref().map(|pat| line_dashes(len, line.closed, pat));
-        let used = fit.as_ref().map_or(0.0, |(pat, _)| dash_count(len, pat).max(pat.len() as f64));
-        match fit {
-            Some((pat, offset)) if used < dash_budget && dashes_fit(len, &pat) => {
-                dash_budget -= used;
-                for (p, h) in dashes(&pts, &hw, &pat, offset) {
-                    outline_piece(&mut out, &p, &h, false, style);
-                }
-            }
-            _ => outline_piece(&mut out, &pts, &hw, line.closed, style),
+        let style = outliner.style;
+        outliner.line(&mut out, line, style, &[])?;
+    }
+    Some(out)
+}
+
+/// A run of a stroke path whose points have caps and joins of their own (see
+/// [`variable_outline_runs`]).
+pub(crate) struct StyledRun<'a> {
+    /// The run's path: one subpath.
+    pub path: &'a BezPath,
+    /// The caps at its start and end.
+    pub caps: [StrokeCap; 2],
+    /// The joins of points of their own along it, in order, where the path passes through them.
+    pub joins: Vec<(Point, StrokeJoin)>,
+}
+
+/// [`variable_outline`] of a path given run by run, each subpath a run: a run ends with its own
+/// caps, and a point with a join of its own turns with it, scaled to the width there. The width
+/// follows `profile` along each run as along a subpath of [`variable_outline`].
+pub(crate) fn variable_outline_runs(runs: &[StyledRun], width: f64, props: &StrokeProps, profile: &WidthProfile) -> Option<BezPath> {
+    if !(width.is_finite() && width > 0.0) {
+        return Some(BezPath::new());
+    }
+    let mut outliner = Outliner::new(width, props, profile);
+    let mut out = BezPath::new();
+    for run in runs {
+        let [cap_start, cap_end] = run.caps;
+        let style = Style { cap_start, cap_end, ..outliner.style };
+        for line in &polylines(run.path)? {
+            outliner.line(&mut out, line, style, &run.joins)?;
         }
     }
     Some(out)
+}
+
+/// Outlines polylines one at a time, within the sample and dash budgets of a whole stroke.
+struct Outliner {
+    width: f64,
+    profile: WidthProfile,
+    style: Style,
+    pattern: Option<Vec<f64>>,
+    budget: usize,
+    /// The dashes of all subpaths together stay within MAX_DASHES; the rest draw solid.
+    dash_budget: f64,
+}
+
+impl Outliner {
+    fn new(width: f64, props: &StrokeProps, profile: &WidthProfile) -> Self {
+        let [cap_start, cap_end] = props.band_caps();
+        Outliner {
+            width,
+            profile: profile.sanitized(),
+            style: Style { join: props.join, miter_limit: props.miter_limit.clamp(1.0, 100.0), cap_start, cap_end },
+            pattern: dash_pattern(props),
+            budget: MAX_WIDTH_SAMPLES,
+            dash_budget: MAX_DASHES as f64,
+        }
+    }
+
+    /// Outline `line` into `out` with `style`, points at `joins` (in order along it) turning with
+    /// their own join. `None` past the sample budget.
+    fn line(&mut self, out: &mut BezPath, line: &Polyline, style: Style, joins: &[(Point, StrokeJoin)]) -> Option<()> {
+        let len = line.length();
+        if len <= 1e-9 {
+            return Some(());
+        }
+        let (pts, lens) = resample(line, len / SAMPLES_PER_SUBPATH, &mut self.budget)?;
+        let hw: Vec<Half> = lens
+            .iter()
+            .map(|s| {
+                let (left, right) = self.profile.sides_at(s / len);
+                [0.5 * self.width * right, 0.5 * self.width * left]
+            })
+            .collect();
+        // Budgeted by the pattern as fitted to this line (a short line still takes a whole pattern).
+        let fit = self.pattern.as_ref().map(|pat| line_dashes(len, line.closed, pat));
+        let used = fit.as_ref().map_or(0.0, |(pat, _)| dash_count(len, pat).max(pat.len() as f64));
+        match fit {
+            Some((pat, offset)) if used < self.dash_budget && dashes_fit(len, &pat) => {
+                self.dash_budget -= used;
+                for (p, h) in dashes(&pts, &hw, &pat, offset) {
+                    outline_piece(out, &p, &h, &[], false, style);
+                }
+            }
+            _ => outline_piece(out, &pts, &hw, &sample_joins(&pts, joins), line.closed, style),
+        }
+        Some(())
+    }
+}
+
+/// The joins of points of their own by sample: each of `joins` (in order along the line) at the
+/// next sample that lies on it.
+fn sample_joins(pts: &[Point], joins: &[(Point, StrokeJoin)]) -> Vec<Option<StrokeJoin>> {
+    if joins.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![None; pts.len()];
+    let mut from = 0;
+    for (p, j) in joins {
+        if let Some(i) = pts.iter().skip(from).position(|q| (*q - *p).hypot() < 1e-9).map(|k| k + from)
+            && let Some(x) = out.get_mut(i)
+        {
+            *x = Some(*j);
+            from = i + 1;
+        }
+    }
+    out
 }
