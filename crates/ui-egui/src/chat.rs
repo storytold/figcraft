@@ -2165,8 +2165,12 @@ fn command_hint(ui: &mut Ui, t: &Tokens, text: &str, command: &str) {
 }
 
 fn primary_button(ui: &mut Ui, t: &Tokens, label: &str) -> bool {
-    let resp =
-        ui.add(egui::Button::new(RichText::new(label).font(semibold(10.5)).color(t.accent_on)).fill(t.accent).corner_radius(CornerRadius::same(6)));
+    let resp = ui.add(
+        egui::Button::new(RichText::new(label).font(semibold(10.5)).color(t.accent_on))
+            .fill(t.accent)
+            .stroke(egui::Stroke::new(1.0, t.accent_edge))
+            .corner_radius(CornerRadius::same(6)),
+    );
     a11y::named_button(&resp, label);
     resp.clicked()
 }
