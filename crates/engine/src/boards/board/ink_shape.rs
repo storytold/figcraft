@@ -75,16 +75,20 @@ fn closed_shape(points: &[Point], min: f64) -> Option<BezPath> {
     if off_box.min(off_ellipse) > OUTLINE_SLACK {
         return None;
     }
-    let back = |p: Point| rotate(p.to_vec2(), angle).to_point();
+    // Recognised in the box as drawn; made level when it was within a few degrees of level,
+    // about the same centre and with the same sides.
+    let centre = rotate(c.to_vec2(), angle).to_point();
+    let made = level_snapped(angle);
+    let place = |p: Point| centre + rotate(p - c, made);
     let mut path = BezPath::new();
     if off_box <= off_ellipse {
-        path.move_to(back(Point::new(b.x0, b.y0)));
+        path.move_to(place(Point::new(b.x0, b.y0)));
         for p in [(b.x1, b.y0), (b.x1, b.y1), (b.x0, b.y1), (b.x0, b.y0)] {
-            path.line_to(back(p.into()));
+            path.line_to(place(p.into()));
         }
     } else {
         // The ink stays an open stroke: it ends where it starts instead of closing.
-        for el in Ellipse::new(back(c), (rx, ry), angle).path_elements(0.1) {
+        for el in Ellipse::new(centre, (rx, ry), made).path_elements(0.1) {
             if el != PathEl::ClosePath {
                 path.push(el);
             }
@@ -104,8 +108,15 @@ fn off_ellipse(v: Vec2, rx: f64, ry: f64) -> f64 {
     (f - 1.0).abs() / grad.max(1e-12)
 }
 
-/// The angle (radians) of the smallest-area box around `points`: one of its sides lies along an
-/// edge of their convex hull. Within [`LEVEL_SNAP`] of level it is level.
+/// `angle` (radians, within a quarter turn) made level when it is within [`LEVEL_SNAP`] of level.
+fn level_snapped(angle: f64) -> f64 {
+    let quarter = std::f64::consts::FRAC_PI_2;
+    let nearest = (angle / quarter).round() * quarter;
+    if (angle - nearest).abs() < LEVEL_SNAP { nearest } else { angle }
+}
+
+/// The angle (radians, within a quarter turn) of the smallest-area box around `points`: one of
+/// its sides lies along an edge of their convex hull.
 fn box_angle(points: &[Point]) -> f64 {
     let hull = convex_hull(points);
     let area = |angle: f64| {
@@ -117,8 +128,7 @@ fn box_angle(points: &[Point]) -> f64 {
         .map(|i| (hull[(i + 1) % hull.len()] - hull[i]).atan2().rem_euclid(quarter))
         .map(|a| (a, area(a)))
         .fold((0.0, area(0.0)), |best, next| if next.1 < best.1 { next } else { best });
-    let a = best.0;
-    if a.min(quarter - a) < LEVEL_SNAP { 0.0 } else { a }
+    best.0
 }
 
 /// The convex hull of `points`, counter-clockwise (Andrew's monotone chain).
@@ -298,7 +308,28 @@ mod tests {
             [(0.0, 0.0), (200.0, 0.0), (200.0, 120.0), (0.0, 120.0), (0.0, 0.0)].iter().map(|(x, y)| (x * c - y * s, x * s + y * c)).collect();
         let path = clean_shape(&wobbly_loop(&tilted, 1.0), 10.0).expect("a crooked box");
         let (_, angle) = corners(&path);
-        assert!(angle.rem_euclid(std::f64::consts::FRAC_PI_2) < 1e-9, "level: {angle}");
+        assert!(off_level_by(angle) < 1e-9, "level: {angle}");
+    }
+
+    /// How far (radians) `angle` is from level.
+    fn off_level_by(angle: f64) -> f64 {
+        let r = angle.rem_euclid(std::f64::consts::FRAC_PI_2);
+        r.min(std::f64::consts::FRAC_PI_2 - r)
+    }
+
+    #[test]
+    fn a_narrow_rectangle_turned_just_under_the_snap_comes_out_level() {
+        // 200 × 20 turned 4°: level, its box would be mostly empty; the turned box it was drawn in
+        // is full, so it is a rectangle, then made level.
+        let (s, c) = 4.0_f64.to_radians().sin_cos();
+        let turned: Vec<(f64, f64)> =
+            [(0.0, 0.0), (200.0, 0.0), (200.0, 20.0), (0.0, 20.0), (0.0, 0.0)].iter().map(|(x, y)| (x * c - y * s, x * s + y * c)).collect();
+        let path = clean_shape(&wobbly_loop(&turned, 0.5), 10.0).expect("a narrow, slightly turned rectangle");
+        assert_eq!((lines(&path), curves(&path)), (4, 0), "{path:?}");
+        let (_, angle) = corners(&path);
+        assert!(off_level_by(angle) < 1e-9, "level: {angle}");
+        let b = path.bounding_box();
+        assert!(b.width() > 190.0 && b.height() > 15.0 && b.height() < 30.0, "as long and as narrow as drawn: {b:?}");
     }
 
     #[test]
