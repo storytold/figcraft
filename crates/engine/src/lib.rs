@@ -250,6 +250,8 @@ mod board_connected_tests;
 #[cfg(test)]
 mod board_connector_tests;
 #[cfg(test)]
+mod board_emote_tests;
+#[cfg(test)]
 mod board_eraser_tests;
 #[cfg(test)]
 mod board_grid_tests;
