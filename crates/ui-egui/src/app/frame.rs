@@ -170,11 +170,18 @@ impl FigApp {
         self.ui.toast = Some((msg, ToastClock::Raised));
     }
 
-    /// Say that `n` documents left unsaved by a crash were opened again from recovery copies.
+    /// Say that `n` documents left unsaved by a crash, or kept by a quit that doesn't ask
+    /// (Preferences ▸ Keep unsaved files when quitting), were opened again from recovery copies.
     pub fn note_recovered(&mut self, n: usize) {
-        if n > 0 {
-            self.toast(i18n::trn("Recovered {n} unsaved files after the app quit unexpectedly: save them to keep them", n, &[]));
+        if n == 0 {
+            return;
         }
+        let said = if self.session.prefs.keep_unsaved {
+            i18n::trn("Reopened {n} unsaved files from when the app last quit: save them to keep them", n, &[])
+        } else {
+            i18n::trn("Recovered {n} unsaved files after the app quit unexpectedly: save them to keep them", n, &[])
+        };
+        self.toast(said);
     }
 
     /// Set the widths asked for this window's side panels (within their limits); the main

@@ -278,6 +278,17 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
             if !cfg!(target_arch = "wasm32") && crate::widgets::checkbox(ui, prefs.start_on_home, tr("Start on the Home screen")) {
                 toggles.push("pref.startOnHome");
             }
+            if !cfg!(target_arch = "wasm32") && crate::widgets::checkbox(ui, prefs.keep_unsaved, tr("Keep unsaved files when quitting")) {
+                toggles.push("pref.keepUnsaved");
+            }
+            if !cfg!(target_arch = "wasm32") && prefs.keep_unsaved {
+                let note = if app.services.keeps_unsaved() {
+                    tr("Quitting doesn't ask to save: files with unsaved changes open again at the next start, still unsaved.")
+                } else {
+                    tr("Unsaved files can't be kept on this computer right now: quitting asks to save them.")
+                };
+                crate::widgets::label(ui, note, t.text_secondary);
+            }
             for c in toggles {
                 app.run(c, json!({}));
             }

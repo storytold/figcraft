@@ -225,3 +225,32 @@ fn after_a_crash_unsaved_documents_come_back_beside_the_restored_tabs_and_a_quit
     assert_eq!((names(&quit), quit.ds().unwrap().is_dirty()), (vec!["A".to_string()], false));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Preferences ▸ Keep unsaved files when quitting: a quit the interface let through without
+/// asking keeps the unsaved documents' copies, and the next start opens them again; with the
+/// preference off the same quit (Don't Save was the answer) keeps none.
+#[test]
+fn a_quit_that_keeps_unsaved_files_brings_them_back_at_the_next_start() {
+    let dir = root("keep-unsaved");
+    let recovery = dir.join("Recovery");
+    for keep in [false, true] {
+        let mut s = Session::empty();
+        s.execute("file.new", &json!({"name": "Scratch"})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        s.prefs.keep_unsaved = keep;
+        let mut app = FigApp::new(s, Box::new(Desktop::load_from(Some(dir.clone()), Arc::new(Mutex::new(None)))));
+        app.ui.quit = true;
+        wait_for_ended_runs(&recovery);
+        let r = Recovery::start(&recovery).unwrap();
+        crate::services::shutdown(&mut app, Some(&dir), Some(r));
+        wait_for_ended_runs(&recovery);
+        let mut after = next(&dir);
+        let back = recover(&recovery, &mut after);
+        assert_eq!(back > 0, keep, "kept: {keep}");
+        if keep {
+            assert_eq!(names(&after), ["Scratch"]);
+            assert!(after.ds().unwrap().is_dirty(), "still unsaved");
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

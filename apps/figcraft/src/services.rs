@@ -527,8 +527,10 @@ pub fn shutdown(app: &mut FigApp, dir: Option<&Path>, recovery: Option<crate::re
         mark_restoring(dir, false);
     }
     // Before the sessions end: a recovered online file's copy waits for its session's outcome.
+    // A quit that didn't ask about unsaved changes (Preferences ▸ Keep unsaved files when
+    // quitting) keeps their copies for the next start.
     if let Some(r) = recovery {
-        r.quit(&app.session, app.ui.quit);
+        r.quit(&app.session, app.ui.quit && !app.session.prefs.keep_unsaved);
     }
     drop(std::mem::take(&mut app.session.live));
 }
@@ -812,6 +814,9 @@ impl Services for Desktop {
             // Earlier runs' copies now covered go, so the next start doesn't open them twice.
             r.settle(session);
         }
+    }
+    fn keeps_unsaved(&self) -> bool {
+        crate::recovery::lock(&self.recovery).is_some()
     }
     fn reduce_motion(&self) -> bool {
         self.reduce_motion.load(Ordering::Relaxed)
