@@ -636,34 +636,36 @@ fn fire_timers(s: &mut Session, p: &Value) -> Result<Value> {
 
 impl Session {
     /// Fire the widget timers that are due in every open file, each call back one undo step (when
-    /// it edits), as `widget.fireTimers` does; `presenting`: a prototype is being presented, so
-    /// only the timers that asked to fire then do. A file that holds its timers (read-only, or in
-    /// the middle of an edit) fires them once it no longer does. Returns whether any fired, and
-    /// how long until the next is due (none: nothing is waiting). A failed callback is the
-    /// session's message.
-    pub fn widget_timers_tick(&mut self, presenting: bool) -> (bool, Option<Duration>) {
+    /// it edits), as `widget.fireTimers` does. `presented`: the open files (uids) a prototype of
+    /// is playing, in any window; in those only the timers that asked to fire then do. A file that
+    /// holds its timers (read-only, or in the middle of an edit) fires them once it no longer
+    /// does. Returns the files whose timers fired (to draw again), and how long until the next is
+    /// due (none: nothing is waiting). A failed callback is the session's message.
+    pub fn widget_timers_tick(&mut self, presented: &[u64]) -> (Vec<u64>, Option<Duration>) {
         prune_timers(self);
         let now = Instant::now();
-        let mut docs: Vec<u64> = self.plugins.timers.iter().filter(|t| t.ready(now, presenting)).map(|t| t.doc).collect();
+        let mut docs: Vec<u64> = self.plugins.timers.iter().filter(|t| t.ready(now, presented.contains(&t.doc))).map(|t| t.doc).collect();
         docs.sort_unstable();
         docs.dedup();
-        let mut fired = false;
+        let mut fired = Vec::new();
         for uid in docs {
             if held(self, uid).is_some() {
                 continue;
             }
             // Each file's timers fire in that file; the tab in front stays in front.
             let Ok(front) = self.bring_forward(&json!(uid)) else { continue };
-            let r = self.execute("widget.fireTimers", &json!({"presenting": presenting}));
+            let r = self.execute("widget.fireTimers", &json!({"presenting": presented.contains(&uid)}));
             self.put_back(front);
             let list = r.as_ref().ok().and_then(|v| v["fired"].as_array());
-            fired |= list.is_some_and(|l| !l.is_empty());
+            if list.is_some_and(|l| !l.is_empty()) {
+                fired.push(uid);
+            }
             if let Some(e) = list.into_iter().flatten().find_map(|f| f["error"].as_str()) {
                 self.message = Some(e.to_string());
             }
         }
         let now = Instant::now();
-        let waiting = self.plugins.timers.iter().filter(|t| (t.while_presenting || !presenting) && held(self, t.doc).is_none());
+        let waiting = self.plugins.timers.iter().filter(|t| (t.while_presenting || !presented.contains(&t.doc)) && held(self, t.doc).is_none());
         (fired, waiting.map(|t| t.due.saturating_duration_since(now)).min())
     }
 }

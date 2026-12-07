@@ -126,17 +126,39 @@ fn a_timer_is_scheduled_by_a_callback_and_fires_once_as_one_undo_step() {
 fn the_app_fires_due_timers_and_waits_for_the_others() {
     let mut s = session();
     let w = insert(&mut s);
+    let uid = s.ds().unwrap().uid;
     // A slow machine may already be past the shortest delay here; otherwise the tick waits.
-    let (mut any, mut wait) = s.widget_timers_tick(false);
-    if !any {
+    let (mut fired, mut wait) = s.widget_timers_tick(&[]);
+    if fired.is_empty() {
         assert!(wait.is_some_and(|d| d.as_secs_f64() * 1000.0 <= MIN_TIMER_MS), "the tick is waiting: {wait:?}");
         std::thread::sleep(std::time::Duration::from_secs_f64(MIN_TIMER_MS / 1000.0 * 1.5));
-        (any, wait) = s.widget_timers_tick(false);
+        (fired, wait) = s.widget_timers_tick(&[]);
     }
-    assert!(any, "the due timer fired");
+    assert_eq!(fired, [uid], "the due timer fired, in its file");
     assert_eq!(state(&mut s, w), json!({"ticks": 1}));
     assert!(wait.is_some_and(|d| d.as_secs_f64() > 60.0), "next: `again`, much later: {wait:?}");
-    assert!(!s.widget_timers_tick(false).0, "nothing else is due");
+    assert!(s.widget_timers_tick(&[]).0.is_empty(), "nothing else is due");
+}
+
+#[test]
+fn a_file_with_a_prototype_playing_holds_its_timers_and_the_others_dont() {
+    let mut s = session();
+    let w1 = insert(&mut s);
+    let one = s.ds().unwrap().uid;
+    ex(&mut s, "file.new", json!({}));
+    let w2 = insert(&mut s);
+    let two = s.ds().unwrap().uid;
+    std::thread::sleep(std::time::Duration::from_secs_f64(MIN_TIMER_MS / 1000.0 * 1.5));
+    // File one plays a prototype (in some window): its `tick` waits, and wakes nothing.
+    let (fired, wait) = s.widget_timers_tick(&[one]);
+    assert_eq!(fired, [two]);
+    assert!(wait.is_some_and(|d| d.as_secs_f64() > 60.0), "only `again` of file two is waited for: {wait:?}");
+    assert_eq!(state(&mut s, w2), json!({"ticks": 1}));
+    ex(&mut s, "doc.switch", json!({"index": 0}));
+    assert_eq!(state(&mut s, w1), json!({"ticks": 0}));
+    // Once it no longer plays, its timer fires.
+    assert_eq!(s.widget_timers_tick(&[]).0, [one]);
+    assert_eq!(state(&mut s, w1), json!({"ticks": 1}));
 }
 
 #[test]
@@ -146,7 +168,7 @@ fn a_file_behind_another_fires_its_timers_and_stays_behind() {
     ex(&mut s, "file.new", json!({}));
     let front = s.ds().unwrap().uid;
     std::thread::sleep(std::time::Duration::from_secs_f64(MIN_TIMER_MS / 1000.0 * 1.5));
-    assert!(s.widget_timers_tick(false).0, "the file behind fired its timer");
+    assert_eq!(s.widget_timers_tick(&[]).0.len(), 1, "the file behind fired its timer");
     assert_eq!(s.ds().unwrap().uid, front, "the file in front stays in front");
     ex(&mut s, "doc.switch", json!({"index": 0}));
     assert_eq!(state(&mut s, w), json!({"ticks": 1}));
@@ -218,7 +240,7 @@ fn timers_wait_in_read_only_files_and_while_presenting_unless_asked() {
     s.tool.dev_mode = true;
     let r = fire(&mut s, json!({"all": true}));
     assert!(fired(&r).is_empty() && r["held"].is_string(), "{r}");
-    assert_eq!(s.widget_timers_tick(false).1, None, "a held file wakes nothing");
+    assert_eq!(s.widget_timers_tick(&[]).1, None, "a held file wakes nothing");
     s.tool.dev_mode = false;
     assert_eq!(fired(&fire(&mut s, json!({"all": true}))), ["tick"]);
 }

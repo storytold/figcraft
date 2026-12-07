@@ -349,6 +349,84 @@ fn restarting_the_prototype_drops_the_timers_of_its_run() {
     assert_eq!(toast(&u), None, "no error");
 }
 
+/// How soon `out` asks window `viewport` to draw again (none: it doesn't).
+fn repaint_delay(out: &egui::FullOutput, viewport: egui::ViewportId) -> Option<std::time::Duration> {
+    out.viewport_output.get(&viewport).map(|v| v.repaint_delay)
+}
+
+#[test]
+fn a_prototype_playing_in_another_window_holds_only_its_files_timers() {
+    let mut s = Session::new();
+    let manifest = json!({"id": "org.test.ticker", "name": "Ticker", "version": "1.0.0", "main": "w.wasm", "api": 10, "widget": true, "permissions": {"access": "read"}});
+    ex(&mut s, "plugin.import", json!({"manifest": manifest, "wasm": base64::engine::general_purpose::STANDARD.encode(timer_module())}));
+    let a = frame(&mut s, "A", 0.0);
+    let main_file = s.ds().unwrap().uid;
+    ex(&mut s, "file.new", json!({}));
+    let b = frame(&mut s, "B", 0.0);
+    let other_file = s.ds().unwrap().uid;
+    let mut u = Harness::new(s);
+    u.ctx.set_embed_viewports(false);
+    let geo = crate::restore::Geometry { pos: None, size: egui::vec2(1000.0, 700.0), maximized: false, fullscreen: false };
+    let win = crate::windows::push(&mut u.app, crate::UiState::default(), geo);
+    crate::windows::take_tabs(&mut u.app, win, &[other_file], Some(other_file));
+    u.frames(2, Vec::new);
+    // The other window presents file B; then each file gets the ticker, with no frame in between.
+    let w_other = crate::windows::as_window(&mut u.app, win, |app| {
+        app.session.execute("proto.present", &json!({"start": b})).unwrap();
+        app.handle_ui_requests();
+        let w = id(&ex(&mut app.session, "widget.insert", json!({"plugin": "org.test.ticker", "x": 40, "y": 40})));
+        ex(&mut app.session, "node.reparent", json!({"ids": [w], "parent": b}));
+        w
+    })
+    .unwrap();
+    assert!(u.app.ui.present.is_none(), "the main window presents nothing");
+    assert_eq!(u.app.presented_files(), [other_file]);
+    assert_eq!(u.app.session.ds().unwrap().uid, main_file);
+    let w_main = insert_ticker(&mut u, a);
+    past_due(&mut u);
+    let file = |u: &Harness, uid: u64, w: NodeId| state(&u.app.session.docs.iter().find(|d| d.uid == uid).unwrap().doc, w);
+    assert_eq!(file(&u, main_file, w_main), r#"{"n":3}"#, "the main window's file fires its timer");
+    assert_eq!(file(&u, other_file, w_other), r#"{"n":1}"#, "the file presented in the other window holds its own");
+    // The presentation ends: the timer fires, and the window showing that file draws again.
+    crate::windows::as_window(&mut u.app, win, |app| app.ui.present = None);
+    let out = u.frame_output(Vec::new());
+    assert_eq!(file(&u, other_file, w_other), r#"{"n":3}"#);
+    assert_eq!(repaint_delay(&out, crate::windows::viewport(win)), Some(std::time::Duration::ZERO), "the other window is asked to draw");
+}
+
+#[test]
+fn the_last_timer_of_a_prototype_redraws_it_at_once() {
+    let (mut u, a) = timer_setup();
+    let w = insert_ticker(&mut u, a);
+    ex(&mut u.app.session, "widget.fireTimers", json!({"all": true}));
+    let doc = u.app.session.doc().unwrap();
+    let square = doc.subtree(w).into_iter().find(|i| doc.node(*i).is_some_and(|n| n.plugin_data.contains_key("figcraft.widget.target"))).unwrap();
+    u.run("proto.present", json!({"start": a}));
+    u.frames(2, Vec::new);
+    let r = on_screen(&u, square);
+    click(&mut u, r.center());
+    // Once it has settled, the player only waits for its copy's timer.
+    let mut out = u.frame_output(Vec::new());
+    for _ in 0..30 {
+        if repaint_delay(&out, egui::ViewportId::ROOT).is_some_and(|d| d > std::time::Duration::from_millis(100)) {
+            break;
+        }
+        out = u.frame_output(Vec::new());
+    }
+    assert!(
+        repaint_delay(&out, egui::ViewportId::ROOT).is_some_and(|d| d > std::time::Duration::from_millis(100)),
+        "{:?}",
+        repaint_delay(&out, egui::ViewportId::ROOT)
+    );
+    std::thread::sleep(PAST_CLICK_DUE);
+    // The frame that fires it, the last one pending, asks for the next at once to show the change.
+    let out = u.frame_output(Vec::new());
+    let p = u.app.ui.present.as_ref().unwrap();
+    assert!(p.widget_timers.is_empty());
+    assert_eq!(state(p.doc.as_ref().unwrap(), w), r#"{"n":3}"#);
+    assert_eq!(repaint_delay(&out, egui::ViewportId::ROOT), Some(std::time::Duration::ZERO));
+}
+
 #[test]
 fn file_timers_wait_while_a_prototype_plays_full_window_or_in_the_preview_pane() {
     let (mut u, a) = timer_setup();

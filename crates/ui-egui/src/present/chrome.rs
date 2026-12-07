@@ -317,12 +317,16 @@ fn finish(app: &mut FigApp, ctx: &egui::Context, p: &mut Presenter) {
             p.press = None;
         }
     }
-    let (error, next) = p.click_widgets(&app.session);
-    if let Some(e) = error {
+    let run = p.click_widgets(&app.session);
+    if let Some(e) = run.error {
         app.toast(e);
     }
-    // Wake for the next widget timer on the player's copy.
-    if let Some(wait) = next {
+    // The frame was drawn before the callbacks: what they changed shows in the next one, at once,
+    // and the next widget timer on the player's copy wakes it.
+    if run.changed {
+        ctx.request_repaint();
+    }
+    if let Some(wait) = run.next {
         ctx.request_repaint_after(wait);
     }
 }
@@ -441,6 +445,11 @@ fn selected_frame(ds: &figcraft_engine::DocState) -> Option<NodeId> {
 }
 
 impl Pane {
+    /// The open file it previews.
+    pub(crate) fn doc_uid(&self) -> u64 {
+        self.doc_uid
+    }
+
     pub fn new(start: NodeId, session: &figcraft_engine::Session) -> Self {
         let (doc_uid, selected) = session.ds().map(|ds| (ds.uid, selected_frame(ds))).unwrap_or((0, None));
         Pane { player: Presenter::new(start), doc_uid, selected, window: false, toast: None }

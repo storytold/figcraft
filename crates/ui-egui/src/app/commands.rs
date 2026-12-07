@@ -409,6 +409,8 @@ impl FigApp {
         }
         // Files that arrived without a command (joined, recovered) take the kept View toggles too.
         self.session.apply_view_prefs();
+        // Widget timers fire here whichever window shows their file, even while it is hidden.
+        self.widget_timers_tick(ctx);
         let now = self.clock.now();
         self.autosave_tick(ctx, now);
         self.auto_save_tick(ctx, now);
