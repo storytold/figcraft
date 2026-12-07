@@ -325,51 +325,79 @@ fn alpha_from_a_mix_of_colours_reads_a_variable_that_does_not_loop() {
     assert!(nodes(&mut u, |n| n.role() == Role::ComboBox && n.value() == Some("paper")).len() == 1, "the Alpha operand shows");
 }
 
-#[test]
-fn a_scrub_cut_short_by_another_document_is_one_undo_step_in_its_own() {
-    let mut u = window();
+/// Open the editor on accent as an alpha of paper at 50% and Alt-drag its Opacity field, the
+/// pointer still down: where the drag began, the opacity it scrubbed to and the mode.
+fn start_scrub(u: &mut Ui) -> (Pos2, f32, String) {
     let mode = u.app.session.doc().unwrap().variables.get("ink").unwrap().values.keys().next().unwrap().clone();
-    let accent = id_of(&u, "accent");
+    let accent = id_of(u, "accent");
     u.app
         .session
         .execute("variable.set", &json!({"variable": accent, "mode": mode, "value": {"alpha": {"variable": "paper", "opacity": 0.5}}}))
         .unwrap();
     let shapes = flat(&u.frame_output(vec![]).shapes);
     let p = text_center(&shapes, "α 50% · paper");
-    click(&mut u, p);
-    assert!(editing(&u));
-    // Alt-drag the Opacity field: a scrub, not finished.
+    click(u, p);
+    assert!(editing(u));
     let alt = Modifiers::ALT;
-    let from = percent_field(&mut u, "Opacity");
+    let from = percent_field(u, "Opacity");
     u.frame_with(vec![Event::PointerMoved(from)], alt);
     u.frame_with(vec![Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: alt }], alt);
     for k in 1..=10 {
         u.frame_with(vec![Event::PointerMoved(from + egui::vec2(k as f32 * 4.0, 0.0))], alt);
     }
-    let VariableValue::ColorAlpha { opacity: scrubbed, .. } = value(&u, "accent") else { panic!("still an alpha") };
+    let VariableValue::ColorAlpha { opacity: scrubbed, .. } = value(u, "accent") else { panic!("still an alpha") };
     assert!(scrubbed != 0.5, "the scrub changed the opacity");
-    // Another document takes the window mid-gesture, then the pointer is let go.
-    u.app.session.execute("file.new", &json!({"name": "Other"})).unwrap();
+    (from, scrubbed, mode)
+}
+
+/// Let the pointer go after the drag [`start_scrub`] began at `from`.
+fn release(u: &mut Ui, from: Pos2) {
+    let alt = Modifiers::ALT;
     for _ in 0..3 {
         u.frame_with(vec![], alt);
     }
     let to = from + egui::vec2(40.0, 0.0);
     u.frame_with(vec![Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: alt }], alt);
     u.frame(vec![]);
+}
+
+/// In the active document: no interaction left open, an edit after the scrub is its own undo
+/// step, and the whole scrub (to `scrubbed`) is one.
+fn scrub_was_one_step(u: &mut Ui, mode: &str, scrubbed: f32) {
+    assert!(u.app.session.ds().unwrap().interaction.is_none(), "the scrub was finished");
+    let paper = id_of(u, "paper");
+    u.app.session.execute("variable.set", &json!({"variable": paper, "mode": mode, "value": "#00FF00"})).unwrap();
+    undo(u);
+    assert_eq!(value(u, "paper"), VariableValue::Color(Color::new(1.0, 1.0, 1.0, 1.0)));
+    let VariableValue::ColorAlpha { opacity, .. } = value(u, "accent") else { panic!("still an alpha") };
+    assert_eq!(opacity, scrubbed);
+    undo(u);
+    let VariableValue::ColorAlpha { opacity, .. } = value(u, "accent") else { panic!("still an alpha") };
+    assert_eq!(opacity, 0.5);
+}
+
+#[test]
+fn a_scrub_cut_short_by_another_document_is_one_undo_step_in_its_own() {
+    let mut u = window();
+    let (from, scrubbed, mode) = start_scrub(&mut u);
+    // Another document takes the window mid-gesture, then the pointer is let go.
+    u.app.session.execute("file.new", &json!({"name": "Other"})).unwrap();
+    release(&mut u, from);
     assert!(!editing(&u));
     u.app.session.execute("doc.switch", &json!({"index": 0})).unwrap();
-    assert!(u.app.session.ds().unwrap().interaction.is_none(), "the scrub was finished");
-    // An edit after it is its own step: one undo takes it back and leaves the scrub.
-    let paper = id_of(&u, "paper");
-    u.app.session.execute("variable.set", &json!({"variable": paper, "mode": mode, "value": "#00FF00"})).unwrap();
-    undo(&mut u);
-    assert_eq!(value(&u, "paper"), VariableValue::Color(Color::new(1.0, 1.0, 1.0, 1.0)));
-    let VariableValue::ColorAlpha { opacity, .. } = value(&u, "accent") else { panic!("still an alpha") };
-    assert_eq!(opacity, scrubbed);
-    // And the whole scrub is one step.
-    undo(&mut u);
-    let VariableValue::ColorAlpha { opacity, .. } = value(&u, "accent") else { panic!("still an alpha") };
-    assert_eq!(opacity, 0.5);
+    scrub_was_one_step(&mut u, &mode, scrubbed);
+}
+
+#[test]
+fn a_scrub_cut_short_by_closing_the_variables_window_is_one_undo_step() {
+    let mut u = window();
+    let (from, scrubbed, mode) = start_scrub(&mut u);
+    // The window is closed from outside mid-gesture (as the control channel's `ui.set` does).
+    let ctx = u.ctx.clone();
+    crate::control::handle(&mut u.app, &ctx, "ui.set", &json!({"variables": false})).unwrap();
+    assert!(u.app.ui.variables.is_none());
+    release(&mut u, from);
+    scrub_was_one_step(&mut u, &mode, scrubbed);
 }
 
 #[test]

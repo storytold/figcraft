@@ -354,10 +354,22 @@ pub fn keys(app: &mut FigApp, ctx: &Context) {
     }
 }
 
+/// Open the editor as `next` (None closes it), in place of the one open: a scrub its calculation
+/// editor left unfinished is committed first, in its own document.
+pub(crate) fn replace(app: &mut FigApp, next: Option<Editor>) {
+    if let Some(mut st) = app.ui.variables.take() {
+        finish_calc(app, &mut st);
+    }
+    app.ui.variables = next;
+}
+
 /// Show the editor while it's open (call once per frame).
 pub fn show(app: &mut FigApp, ctx: &Context) {
     let Some(mut st) = app.ui.variables.take() else { return };
-    let Ok((uid, doc)) = app.session.ds().map(|d| (d.uid, d.doc.clone())) else { return };
+    let Ok((uid, doc)) = app.session.ds().map(|d| (d.uid, d.doc.clone())) else {
+        finish_calc(app, &mut st);
+        return;
+    };
     // A drag belongs to the document it started in (ids are per document): another document
     // taking the window ends it, before anything shown can return early.
     if uid != st.drag_doc {
@@ -423,6 +435,9 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     details(app, ctx, &doc.variables, &mut st);
     bulk_details(app, ctx, &doc.variables, &mut st);
     calc_editor(app, ctx, &mut st);
+    if !open {
+        finish_calc(app, &mut st);
+    }
     app.ui.variables = open.then_some(st);
 }
 
