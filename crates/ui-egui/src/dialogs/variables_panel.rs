@@ -109,11 +109,21 @@ pub struct Editor {
 }
 
 /// A colour calculation being edited: a variable's value in one mode, and where its editor opens.
+/// Ids are per document: the editor belongs to the one it opened in (`DocState::uid`).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CalcEdit {
+    doc: u64,
     variable: String,
     mode: String,
     at: egui::Pos2,
+}
+
+impl CalcEdit {
+    /// The editor of `variable`'s value in `mode` in the active document, opening at `at`.
+    fn open(app: &FigApp, variable: &str, mode: &str, at: egui::Pos2) -> Option<CalcEdit> {
+        let doc = app.session.ds().ok()?.uid;
+        Some(CalcEdit { doc, variable: variable.to_string(), mode: mode.to_string(), at })
+    }
 }
 
 /// A click on row `id`: plain selects only it, Shift extends from the anchor to it through the
@@ -1644,7 +1654,7 @@ fn value_cell(app: &mut FigApp, ui: &mut Ui, view: &View, v: &Variable, coll: &C
         // The formula is the point of the cell: it keeps the width an alpha readout would take.
         read_only_cell(ui, body, shown, formula, false);
         if resp.clicked() {
-            st.calc = Some(CalcEdit { variable: v.id.clone(), mode: mode.to_string(), at: body.left_bottom() });
+            st.calc = CalcEdit::open(app, &v.id, mode, body.left_bottom());
         }
         if hovered {
             detach(app, ui, view, v, coll, mode, (id.with("detach"), alias_btn), tr("Detach calculation"));
@@ -1685,7 +1695,7 @@ fn value_cell(app: &mut FigApp, ui: &mut Ui, view: &View, v: &Variable, coll: &C
                 let same = json!({"literal": c});
                 let made = app.run("variable.set", json!({"variable": v.id, "mode": mode, "value": {"mix": {"from": same, "to": same, "t": 0.5}}}));
                 if made.is_some() {
-                    st.calc = Some(CalcEdit { variable: v.id.clone(), mode: mode.to_string(), at: body.left_bottom() });
+                    st.calc = CalcEdit::open(app, &v.id, mode, body.left_bottom());
                 }
             }
         }
@@ -1968,12 +1978,12 @@ fn bulk_details(app: &mut FigApp, ctx: &Context, vars: &Variables, st: &mut Edit
 /// Alpha (a colour variable at an opacity) or Mix (two operands, each a colour variable or a
 /// colour, blended at an amount). Each change is one `variable.set`, one undo step (a scrub's
 /// whole gesture one too); one that would loop is refused with the engine's message. It closes
-/// when the value is no longer a calculation (detached, aliased, undone) or its variable or mode
-/// has gone.
+/// when the value is no longer a calculation (detached, aliased, undone), its variable or mode
+/// has gone, or another document takes the window (ids are per document).
 fn calc_editor(app: &mut FigApp, ctx: &Context, st: &mut Editor) {
     let Some(edit) = st.calc.clone() else { return };
     // The document as it is now: the table may have just made the calculation this frame.
-    let Ok(doc) = app.session.ds().map(|d| d.doc.clone()) else {
+    let Some(doc) = app.session.ds().ok().filter(|d| d.uid == edit.doc).map(|d| d.doc.clone()) else {
         st.calc = None;
         return;
     };
@@ -2192,7 +2202,11 @@ fn operand_editor(
             let mut out = source_menu(ui, tr("Colour"), 96.0, true, sources).flatten().map(|other| json!({"variable": other}));
             let (sw, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
             widgets::paint_swatch(ui.painter(), sw, &figcraft_color::Paint::solid(*literal));
-            if let Some(h) = widgets::text_field_named(ui, id.with("hex"), &literal.to_hex(), 76.0, tr("Colour"))
+            // The field commits on Enter or focus loss even when nothing was typed: the hex it
+            // showed is the colour rounded to 8 bits, which must not replace the exact colour.
+            let hex = literal.to_hex();
+            if let Some(h) = widgets::text_field_named(ui, id.with("hex"), &hex, 76.0, tr("Colour"))
+                && !h.trim().trim_start_matches('#').eq_ignore_ascii_case(&hex)
                 && let Some(nc) = typed_colour(&h, literal)
             {
                 out = Some(json!({"literal": nc}));

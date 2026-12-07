@@ -256,6 +256,54 @@ fn variables_of_the_same_name_are_told_apart_by_their_collection() {
 }
 
 #[test]
+fn entering_and_leaving_a_colour_field_keeps_the_exact_colour() {
+    let mut u = window();
+    let accent = id_of(&u, "accent");
+    let mode = u.app.session.doc().unwrap().variables.get("accent").unwrap().values.keys().next().unwrap().clone();
+    // Components between 8-bit steps: the hex the field shows rounds them.
+    let exact = json!({"literal": {"r": 0.1234, "g": 0.5, "b": 0.3, "a": 1.0}});
+    let mix = json!({"mix": {"from": exact, "to": {"literal": "#FFFFFF"}, "t": 0.5}});
+    u.app.session.execute("variable.set", &json!({"variable": accent, "mode": mode, "value": mix})).unwrap();
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    let before = value(&u, "accent");
+    let formula = before.display_with(&|id: &str| u.app.session.doc().unwrap().variables.get_by_id(id).unwrap().name.clone());
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    let p = text_center(&shapes, &formula);
+    click(&mut u, p);
+    assert!(editing(&u));
+    let VariableValue::ColorMix { from: ColorOperand::Literal { literal }, .. } = &before else { panic!("a colour operand") };
+    let hex = literal.to_hex();
+    let p = node(&mut u, "the From colour", |n| n.role() == Role::TextInput && n.value() == Some(hex.as_str()));
+    click(&mut u, p);
+    press(&mut u, Key::Enter);
+    u.frame(vec![]);
+    assert_eq!(value(&u, "accent"), before, "nothing typed, nothing changed");
+    // Nor was an undo step added: one undo takes the mix away.
+    undo(&mut u);
+    assert!(matches!(value(&u, "accent"), VariableValue::Color(_)), "{:?}", value(&u, "accent"));
+}
+
+#[test]
+fn the_editor_closes_when_another_document_takes_the_window() {
+    let mut u = window();
+    create_calculation(&mut u);
+    assert!(editing(&u));
+    // A second document with the very same ids: the editor must not edit it.
+    let copy = u.app.session.doc().unwrap().clone();
+    u.app.session.execute("file.new", &json!({"name": "Other"})).unwrap();
+    u.app.session.ds_mut().unwrap().doc = copy.into();
+    let before = value(&u, "accent");
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert!(!editing(&u), "the editor closed");
+    assert!(nodes(&mut u, |n| n.role() == Role::ComboBox && n.value() == Some("Colour")).is_empty(), "no operand dropdowns left");
+    assert_eq!(value(&u, "accent"), before);
+}
+
+#[test]
 fn the_calculation_button_works_from_the_keyboard() {
     let mut u = window();
     // Without the pointer over the cell the button is still there for the keyboard to reach.
