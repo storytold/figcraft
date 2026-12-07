@@ -177,6 +177,7 @@ pub fn invoke(app: &mut FigApp, id: &str) {
             app.ui.rename_file = true;
         }
         "text.link" => app.ui.menu_input = Some(crate::dialogs::MenuInput::Link(String::new())),
+        "file.openWebPage" => app.ui.menu_input = Some(crate::dialogs::MenuInput::WebPage(String::new())),
         "vector.offset" => app.ui.menu_input = Some(crate::dialogs::MenuInput::Offset(0.0)),
         "object.moveToPage" => app.ui.menu_input = Some(crate::dialogs::MenuInput::MoveToPage),
         "object.batchRename" => {

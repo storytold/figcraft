@@ -56,7 +56,7 @@ pub(super) fn file_stem(path: &str) -> String {
 }
 
 /// The counts the import report shows for a freshly loaded document.
-pub(super) fn import_summary(doc: &Document) -> Value {
+pub(crate) fn import_summary(doc: &Document) -> Value {
     json!({"name": doc.name, "pages": doc.pages.len(), "layers": doc.nodes().filter(|n| !n.is_page()).count(), "images": doc.images.len()})
 }
 
@@ -141,6 +141,20 @@ fn load_any(
             let mut font_notes = missing_penpot_font_warnings(&doc, &families);
             font_notes.append(&mut notes); // Show missing-font details first in the UI toast.
             Ok((figcraft_format::Loaded { issues: font_notes, ..doc.into() }, true, false))
+        }
+        "html" | "htm" | "xhtml" => {
+            // A page read from a file takes the style sheets next to it; one passed as data has
+            // no folder to read them from.
+            let path = std::path::Path::new(name_hint);
+            let links = match path.parent().filter(|_| path.is_absolute()) {
+                Some(dir) => crate::web_page::Links::Folder(dir),
+                None => crate::web_page::Links::None,
+            };
+            let source = String::from_utf8_lossy(bytes);
+            let stem = file_stem(name_hint);
+            let opts = crate::web_page::Options { name: Some(&stem), ..Default::default() };
+            let (doc, notes) = crate::web_page::from_source(&source, links, &opts)?;
+            Ok((figcraft_format::Loaded { issues: notes, ..doc.into() }, true, false))
         }
         "xd" => {
             let (mut doc, notes) = figcraft_format::xd::import(bytes, &file_stem(name_hint)).map_err(|e| EngineError::Other(e.to_string()))?;

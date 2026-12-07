@@ -54,7 +54,7 @@ impl Shown {
 /// it once that can be told ([`show`]). Not in the browser, which has only its built-in fonts.
 pub fn check_later(app: &mut FigApp, command: &str, result: Option<&Value>) {
     if !cfg!(target_arch = "wasm32")
-        && matches!(command, "file.open" | "file.openRecent" | "file.import")
+        && matches!(command, "file.open" | "file.openRecent" | "file.import" | "file.openWebPage")
         && result.is_some_and(|r| r.get("summary").is_some())
         && let Ok(ds) = app.session.ds()
     {

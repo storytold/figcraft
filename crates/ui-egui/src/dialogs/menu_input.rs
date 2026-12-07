@@ -4,6 +4,8 @@ use super::{Context, FigApp, Tokens, i18n, json, tr, window};
 #[derive(Clone, Debug, PartialEq)]
 pub enum MenuInput {
     Link(String),
+    /// The address of a web page to open as a design.
+    WebPage(String),
     Offset(f64),
     MoveToPage,
 }
@@ -15,6 +17,7 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
     let t = Tokens::get(ctx);
     let title = match &input {
         MenuInput::Link(_) => i18n::command("text.link", "Create link"),
+        MenuInput::WebPage(_) => i18n::command("file.openWebPage", "Open web page"),
         MenuInput::Offset(_) => i18n::command("vector.offset", "Offset path"),
         MenuInput::MoveToPage => i18n::command("object.moveToPage", "Move to page"),
     };
@@ -30,6 +33,17 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
                     let ok = !url.trim().is_empty();
                     if (crate::widgets::button(ui, tr("Done"), true, ok).clicked() || enter) && ok {
                         action = Some(("text.link", json!({"url": url.trim()})));
+                    }
+                });
+            }
+            MenuInput::WebPage(url) => {
+                crate::widgets::label(ui, tr("The page opens as a new file. Scripts don't run, and images become placeholders."), t.text_secondary);
+                ui.horizontal(|ui| {
+                    let field = crate::widgets::text_input(ui, egui::Id::unique("menu_input_web_page"), url, 250.0, "https://");
+                    let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let ok = !url.trim().is_empty();
+                    if (crate::widgets::button(ui, tr("Open"), true, ok).clicked() || enter) && ok {
+                        action = Some(("file.openWebPage", json!({"url": url.trim()})));
                     }
                 });
             }
@@ -68,6 +82,13 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
         }
     });
     if let Some((id, params)) = action {
+        if id == "file.openWebPage" {
+            // Opened by the user: what was left out shows in the import report, as for a file.
+            if app.run_user(id, params).is_some() {
+                app.ui.home = false;
+            }
+            return;
+        }
         app.run(id, params);
     } else if open {
         app.ui.menu_input = Some(input);

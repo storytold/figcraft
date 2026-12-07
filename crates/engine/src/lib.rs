@@ -67,6 +67,7 @@ pub use content::synthetic;
 pub use content::synthetic_ds;
 pub use content::templates;
 pub use content::textfit;
+pub use content::web_page;
 pub use design::contrast;
 pub use dev::annotations;
 pub use dev::asset_handoff;
@@ -839,6 +840,8 @@ mod view_behaviour_tests;
 mod vote_history_tests;
 #[cfg(test)]
 mod vue_codegen_tests;
+#[cfg(test)]
+mod web_page_tests;
 #[cfg(test)]
 mod widget_hover_tests;
 #[cfg(test)]

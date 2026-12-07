@@ -356,7 +356,7 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
             }
             Ok(out)
         }
-        "figcraft" | "json" | "fig" | "jam" | "sketch" | "penpot" | "xd" => {
+        "figcraft" | "json" | "fig" | "jam" | "sketch" | "penpot" | "xd" | "html" | "htm" | "xhtml" => {
             let resolver = path.as_deref().map(rest_images);
             let images: figcraft_format::rest::ImageResolver = match &resolver {
                 Some(r) => r,

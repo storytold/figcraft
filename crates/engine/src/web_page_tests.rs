@@ -1,0 +1,263 @@
+//! Web pages opened as designs (`file.openWebPage`, `.html` files): the page's structure and
+//! styles become auto layout frames and text, and what is left out is said.
+
+use std::sync::Arc;
+
+use base64::Engine as _;
+use figcraft_doc::{Document, LayoutMode, Node, NodeKind, Sizing};
+use serde_json::{Value, json};
+
+use crate::Session;
+
+fn open(html: &str, extra: Value) -> (Session, Value) {
+    let mut s = Session::new();
+    let mut p = json!({"html": html});
+    if let (Some(p), Value::Object(e)) = (p.as_object_mut(), extra) {
+        p.extend(e);
+    }
+    let out = s.execute("file.openWebPage", &p).unwrap();
+    (s, out)
+}
+
+fn named<'a>(doc: &'a Document, name: &str) -> &'a Node {
+    doc.nodes().find(|n| n.name == name).unwrap_or_else(|| panic!("no layer {name}"))
+}
+
+fn text_of<'a>(doc: &'a Document, chars: &str) -> &'a Node {
+    doc.nodes().find(|n| n.kind.text().is_some_and(|t| t.characters == chars)).unwrap_or_else(|| panic!("no text {chars:?}"))
+}
+
+fn texts(doc: &Document) -> Vec<String> {
+    doc.nodes().filter_map(|n| n.kind.text().map(|t| t.characters.clone())).collect()
+}
+
+fn mode(n: &Node) -> Option<LayoutMode> {
+    n.layout.as_ref().map(|l| l.mode)
+}
+
+#[test]
+fn blocks_stack_and_flex_rows_line_up() {
+    let page = r#"<!doctype html><html><head><title>Trail club</title>
+        <style>
+          body { margin: 0 }
+          .nav { display: flex; gap: 24px; padding: 16px 32px; background: #102030; justify-content: space-between }
+          .nav a { color: white; text-decoration: none }
+          .card { padding: 20px; border: 2px solid #ccc; border-radius: 12px; box-shadow: 0 4px 12px rgba(0,0,0,.2) }
+        </style></head>
+        <body>
+          <nav class="nav"><a href="/">Home</a><a href="/trails">Trails</a></nav>
+          <main id="content"><h1>Find a trail</h1><p>Pick a <b>route</b> and go.</p>
+            <div class="card">A card</div></main>
+        </body></html>"#;
+    let (s, out) = open(page, json!({}));
+    let doc = s.doc().unwrap();
+    assert_eq!(doc.name, "Trail club", "the title names the file");
+    assert_eq!(out["index"], json!(s.active));
+    assert!(out["summary"]["layers"].as_u64().unwrap() >= 6, "{out}");
+
+    // One top-level frame the viewport's width, its content stacked.
+    let page_id = doc.current_page.unwrap();
+    let top = doc.node(page_id).unwrap().children.clone();
+    assert_eq!(top.len(), 1);
+    let root = doc.node(top[0]).unwrap();
+    assert_eq!(root.width, 1440.0);
+    assert_eq!(mode(root), Some(LayoutMode::Vertical));
+
+    let nav = named(doc, "nav.nav");
+    assert_eq!(mode(nav), Some(LayoutMode::Horizontal), "a flex container lines its items up");
+    assert_eq!(nav.layout.as_ref().unwrap().gap, 24.0);
+    assert_eq!(nav.layout.as_ref().unwrap().padding, [16.0, 32.0, 16.0, 32.0]);
+    assert!(!nav.fills.is_empty(), "its background carries over");
+    assert_eq!(nav.child_layout.sizing_h, Sizing::Fill, "a block fills the page's width");
+    assert_eq!(nav.width, root.width, "the bar spans the page");
+
+    let main = named(doc, "main#content");
+    let h1 = text_of(doc, "Find a trail");
+    let p = text_of(doc, "Pick a route and go.");
+    let size = |n: &Node| n.kind.text().unwrap().style_at(0).font_size;
+    assert!(size(h1) > size(p), "a heading is set larger than a paragraph");
+    assert!(doc.world_bounds(h1.id).unwrap().y0 < doc.world_bounds(p.id).unwrap().y0, "blocks stack in source order");
+    assert!(doc.world_bounds(nav.id).unwrap().y1 <= doc.world_bounds(main.id).unwrap().y0 + 0.5, "the bar is above the content");
+    // The bold word is a styled range of the paragraph, not a layer of its own.
+    let t = p.kind.text().unwrap();
+    assert!(t.style_at(7).weight() > t.style_at(0).weight(), "\"route\" is bolder than the words around it");
+
+    let card = named(doc, "div.card");
+    assert!(!card.strokes.is_empty() && card.stroke.weight == 2.0);
+    assert_eq!(card.corners.radii, [12.0; 4]);
+    assert!(!card.effects.is_empty(), "the shadow carries over");
+}
+
+#[test]
+fn the_cascade_picks_the_winning_declaration() {
+    let page = r#"<style>
+        p { color: #ff0000 }
+        .note { color: #00ff00 }
+        #one { color: #0000ff }
+        .strong { color: #123456 !important }
+        @media (min-width: 1000px) { .wide { display: none } }
+        @media (max-width: 600px) { .narrow { display: none } }
+        .hover:hover { display: none }
+      </style>
+      <p class="note">by class</p>
+      <p class="note" id="one">by id</p>
+      <p id="one" style="color: #ff00ff">inline</p>
+      <p class="strong" style="color: #ff00ff">important</p>
+      <p class="wide">wide only</p>
+      <p class="narrow">narrow only</p>
+      <p class="hover">still shown</p>"#;
+    let color = |doc: &Document, chars: &str| text_of(doc, chars).fills[0].solid_color().unwrap().to_css_hex();
+    let (s, out) = open(page, json!({}));
+    let doc = s.doc().unwrap();
+    assert_eq!(color(doc, "by class"), "#00FF00");
+    assert_eq!(color(doc, "by id"), "#0000FF");
+    assert_eq!(color(doc, "inline"), "#FF00FF");
+    assert_eq!(color(doc, "important"), "#123456");
+    let shown = texts(doc);
+    assert!(!shown.contains(&"wide only".to_string()) && shown.contains(&"narrow only".to_string()), "{shown:?}");
+    assert!(shown.contains(&"still shown".to_string()), "a :hover rule doesn't apply to a still page");
+    assert!(out["warnings"].to_string().contains(":hover"), "{out}");
+
+    // Laid out narrower, the other media query applies.
+    let (s, _) = open(page, json!({"width": 500}));
+    let shown = texts(s.doc().unwrap());
+    assert!(shown.contains(&"wide only".to_string()) && !shown.contains(&"narrow only".to_string()), "{shown:?}");
+}
+
+#[test]
+fn custom_properties_and_relative_units_resolve() {
+    let page = r#"<style>
+        :root { --brand: #336699; --space: 1.5rem }
+        html { font-size: 20px }
+        .box { background: var(--brand); padding: var(--space); width: 50%; font-size: 2em }
+      </style><div class="box">Brand</div>"#;
+    let (s, _) = open(page, json!({}));
+    let doc = s.doc().unwrap();
+    let b = named(doc, "div.box");
+    assert_eq!(b.fills[0].solid_color().unwrap().to_css_hex(), "#336699");
+    assert_eq!(b.layout.as_ref().unwrap().padding[0], 30.0, "rem is of the root's size");
+    let root = doc.node(doc.node(doc.current_page.unwrap()).unwrap().children[0]).unwrap();
+    assert!(b.width < root.width && b.width > 0.0, "a percentage width is part of its parent's");
+    assert_eq!(text_of(doc, "Brand").kind.text().unwrap().style_at(0).font_size, 40.0);
+}
+
+#[test]
+fn lists_get_markers_and_hidden_things_stay_out() {
+    let page = r#"<ul><li>One</li><li>Two</ul><ol start="3"><li>Three<li>Four</ol>
+        <script>document.write("<p>added</p>")</script><div hidden>secret</div>
+        <p style="display:none">gone</p><template><p>later</p></template>"#;
+    let (s, out) = open(page, json!({}));
+    let shown = texts(s.doc().unwrap());
+    for t in ["• One", "• Two", "3. Three", "4. Four"] {
+        assert!(shown.contains(&t.to_string()), "{t}: {shown:?}");
+    }
+    for gone in ["secret", "gone", "later", "added"] {
+        assert!(!shown.iter().any(|t| t.contains(gone)), "{gone}: {shown:?}");
+    }
+    assert!(out["warnings"].to_string().contains("scripts don't run"), "{out}");
+}
+
+#[test]
+fn images_become_placeholders_and_inline_svg_vectors() {
+    let page = r#"<img src="hero.jpg" alt="Hero" width="320" height="180">
+        <svg width="48" height="48" viewBox="0 0 24 24"><path d="M2 2L22 12L2 22C6 16 6 8 2 2z" fill="currentColor"/></svg>"#;
+    let (s, out) = open(page, json!({}));
+    let doc = s.doc().unwrap();
+    let img = named(doc, "img: Hero");
+    assert!(matches!(img.kind, NodeKind::Rectangle));
+    assert_eq!((img.width, img.height), (320.0, 180.0));
+    assert!(out["warnings"].to_string().contains("placeholder"), "{out}");
+    let svg = named(doc, "svg");
+    assert!(doc.subtree(svg.id).iter().any(|i| matches!(doc.node(*i).unwrap().kind, NodeKind::Vector { .. })), "the SVG's path is a vector");
+    assert_eq!((svg.width, svg.height), (48.0, 48.0));
+}
+
+#[test]
+fn an_html_file_opens_and_imports_as_pages() {
+    let page = "<html><head><title>From a file</title></head><body><h2>Hello</h2></body></html>";
+    let data = base64::engine::general_purpose::STANDARD.encode(page);
+    let mut s = Session::new();
+    let out = s.execute("file.open", &json!({"data": data, "name": "landing.html"})).unwrap();
+    assert!(out["summary"]["layers"].as_u64().unwrap() >= 2, "{out}");
+    assert!(texts(s.doc().unwrap()).contains(&"Hello".to_string()));
+    assert!(s.ds().unwrap().path.is_none(), "the HTML file is never saved over");
+    let pages = s.doc().unwrap().pages.len();
+    s.execute("file.import", &json!({"data": data, "name": "again.htm"})).unwrap();
+    assert!(s.doc().unwrap().pages.len() > pages, "imported pages are added");
+}
+
+#[test]
+fn a_file_reads_the_style_sheets_next_to_it() {
+    let dir = std::env::temp_dir().join(format!("figcraft-web-page-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("site.css"), ".hero { background: #ABCDEF; padding: 40px }").unwrap();
+    std::fs::write(dir.join("index.html"), r#"<link rel="stylesheet" href="site.css"><section class="hero">Hi</section>"#).unwrap();
+    let mut s = Session::new();
+    let out = s.execute("file.open", &json!({"path": dir.join("index.html").to_string_lossy()})).unwrap();
+    let hero = named(s.doc().unwrap(), "section.hero");
+    assert_eq!(hero.fills[0].solid_color().unwrap().to_css_hex(), "#ABCDEF", "{out}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn bad_requests_are_refused() {
+    let mut s = Session::new();
+    let before = s.docs.len();
+    for p in
+        [json!({}), json!({"url": "ftp://example.com"}), json!({"html": "<p>x</p>", "url": "https://example.com"}), json!({"html": "x", "width": 5})]
+    {
+        assert!(s.execute("file.openWebPage", &p).is_err(), "{p}");
+    }
+    assert_eq!(s.docs.len(), before, "nothing opened");
+}
+
+#[test]
+fn confined_to_roots_no_page_is_fetched() {
+    let dir = std::env::temp_dir().join(format!("figcraft-web-roots-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let roots = Arc::new(crate::file_access::Roots::new(&[], &[dir.to_string_lossy().into_owned()]).unwrap());
+    let mut s = Session::new();
+    crate::file_access::confined(Some(&roots), || {
+        let e = s.execute("file.openWebPage", &json!({"url": "https://example.com"})).unwrap_err();
+        assert!(matches!(e, crate::EngineError::Disabled(..)), "{e}");
+        // Source passed in needs no network.
+        assert!(s.execute("file.openWebPage", &json!({"html": "<p>ok</p>"})).is_ok());
+    });
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Broken and hostile markup opens without a crash, within the layer budget.
+#[test]
+fn hostile_markup_opens() {
+    let deep = "<div>".repeat(5_000) + "deep";
+    let many = "<p>x</p>".repeat(8_000);
+    let samples = [
+        "<",
+        "</p></div><p>stray",
+        "<div class=\"a",
+        "<p a=b c='d' e>t&amp;&#x41;&#65;&bogus;&#xFFFFFFFF;</p>",
+        "<style>@media (min-width:{ .a{ color: var(--x, var(--x)) } } .b{</style><b class=b>x",
+        "<style>:root{--a: var(--b); --b: var(--a)} p{color: var(--a)}</style><p>loop</p>",
+        "<svg><path d='nonsense'/></svg><svg",
+        "<table><tr><td>1<td>2<tr><td>3</table>",
+        "<p style=\"width: calc(100% - ); border-radius: 50% / 10%; font: ; flex: ;\">odd</p>",
+        deep.as_str(),
+        many.as_str(),
+        "<img width=1e309 height=-5>",
+    ];
+    for src in samples {
+        let mut s = Session::new();
+        let out = s.execute("file.openWebPage", &json!({"html": src}));
+        let out = out.unwrap_or_else(|e| panic!("{src:.60}: {e}"));
+        assert!(out["summary"]["layers"].as_u64().unwrap() <= 5_100, "{src:.60}");
+    }
+}
+
+#[test]
+fn relative_addresses_resolve_against_the_page() {
+    let base = "https://example.com/docs/guide/page.html?x=1";
+    assert_eq!(crate::web_page::resolve_url(base, "style.css").as_deref(), Some("https://example.com/docs/guide/style.css"));
+    assert_eq!(crate::web_page::resolve_url(base, "/a.css").as_deref(), Some("https://example.com/a.css"));
+    assert_eq!(crate::web_page::resolve_url(base, "//cdn.example.org/b.css").as_deref(), Some("https://cdn.example.org/b.css"));
+    assert_eq!(crate::web_page::resolve_url(base, "data:text/css,p{}"), None);
+}
