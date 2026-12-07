@@ -483,7 +483,11 @@ fn the_recent_files_view_buttons_mirror() {
 
 /// The home screen's recent files, as cards or as a list.
 fn recent_files(mirrored: bool, list: bool) -> (Ui, Vec<egui::Shape>) {
-    let (mut u, _, _) = crate::home_recents_tests::home(&format!("mirror-{mirrored}-{list}"));
+    // A folder of files of its own per call: tests running side by side each delete and write
+    // theirs.
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (mut u, _, _) = crate::home_recents_tests::home(&format!("mirror-{mirrored}-{list}-{call}"));
     u.app.ui.mirrored = mirrored;
     if list {
         let ctx = u.ctx.clone();
