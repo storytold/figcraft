@@ -135,6 +135,7 @@ impl Session {
             }
             self.tool.gesture = Gesture::None;
             self.tool.highlighter_preview = None;
+            self.tool.ink_hold = Default::default();
             self.tool.overlay = Overlay::default();
             return self.cancel_interaction();
         }

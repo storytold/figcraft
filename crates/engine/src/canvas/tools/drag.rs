@@ -556,10 +556,16 @@ impl Session {
                 Ok(())
             }
             Gesture::Pencil { points, pressure } => {
+                // Once a held stroke became a shape, the shape stays until it is let go.
                 let (mut pts, mut pressure) = (points.clone(), pressure.clone());
+                if self.tool.ink_hold.shape.is_some() && matches!(self.tool.tool, ToolId::Marker | ToolId::Highlighter) {
+                    self.tool.gesture = Gesture::Pencil { points: pts, pressure };
+                    return Ok(());
+                }
                 pencil_add(&mut pts, &mut pressure, ev);
                 if self.tool.tool != ToolId::Highlighter {
                     self.tool.overlay.pen = pts.iter().map(|p| [p.x, p.y]).collect();
+                    self.tool.overlay.pen_breaks.clear();
                 } else if pts.len() >= 2 {
                     self.highlighter_drag(&super::pen::fitted_ink_path(&pts).to_svg())?;
                 }
@@ -567,7 +573,7 @@ impl Session {
                 if let Ok(ds) = self.ds_mut() {
                     ds.revision += 1;
                 }
-                return Ok(());
+                return self.ink_hold(ev, web_time::Instant::now());
             }
             Gesture::TextSelect { id } => {
                 let id = *id;

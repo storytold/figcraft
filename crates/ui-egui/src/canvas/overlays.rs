@@ -530,6 +530,16 @@ fn crosshair_overlay(app: &FigApp, painter: &egui::Painter) {
     painter.circle_stroke(c, 3.0, stroke(col, 1.5));
 }
 
+/// `pts` cut where each later piece starts (`breaks`, indices into it, ascending): a held marker
+/// stroke turned arrow draws its head apart from its shaft (#2641).
+fn pieces<'a>(pts: &'a [Pos2], breaks: &[usize]) -> impl Iterator<Item = &'a [Pos2]> {
+    let mut cuts: Vec<usize> = breaks.iter().copied().filter(|b| *b > 0 && *b < pts.len()).collect();
+    cuts.dedup();
+    let starts = std::iter::once(0).chain(cuts.clone());
+    let ends = cuts.into_iter().chain(std::iter::once(pts.len()));
+    starts.zip(ends).filter(|(a, b)| a < b).map(move |(a, b)| &pts[a..b])
+}
+
 fn pen_overlay(app: &FigApp, painter: &egui::Painter, zoom: f64) {
     let ov = &app.session.tool.overlay;
     if !ov.pen.is_empty() {
@@ -548,7 +558,10 @@ fn pen_overlay(app: &FigApp, painter: &egui::Painter, zoom: f64) {
             let width = (weight * zoom) as f32;
             // The pencil's line is at least a point when zoomed out.
             let width = if app.session.tool.tool == ToolId::Pencil { width.max(1.0) } else { width };
-            painter.add(Shape::line(pts, stroke(doc_c32(painter.ctx(), color), width)));
+            let ink = stroke(doc_c32(painter.ctx(), color), width);
+            for piece in pieces(&pts, &ov.pen_breaks) {
+                painter.add(Shape::line(piece.to_vec(), ink));
+            }
         } else {
             for [x0, y0, x1, y1] in &ov.pen_handles {
                 bezier_handle(painter, app.to_screen(*x0, *y0), app.to_screen(*x1, *y1), 3.5, Color32::WHITE);
