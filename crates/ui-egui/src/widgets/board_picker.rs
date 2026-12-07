@@ -66,7 +66,8 @@ fn picture(ctx: &egui::Context, id: &str) -> Option<egui::TextureHandle> {
 struct Pictures(HashMap<&'static str, Option<egui::TextureHandle>>);
 
 /// The picker: a card for each template and one for a table, its bottom at `bottom`, from the
-/// button `anchor`'s right edge leftwards (inside the canvas).
+/// button `anchor`'s right edge leftwards, or mirrored from its left edge rightwards (inside the
+/// canvas).
 fn picker(app: &mut FigApp, ui: &mut Ui, anchor: Rect, bottom: f32, t: &Tokens) {
     let ctx = ui.ctx().clone();
     let mut pictures: Pictures = ctx.data(|d| d.get_temp(area_id())).unwrap_or_default();
@@ -77,7 +78,9 @@ fn picker(app: &mut FigApp, ui: &mut Ui, anchor: Rect, bottom: f32, t: &Tokens) 
     let rows = count.div_ceil(COLUMNS);
     let size = vec2(COLUMNS as f32 * (CARD.x + GAP) - GAP + 2.0 * PAD, TITLE_H + rows as f32 * (CARD.y + GAP) - GAP + 2.0 * PAD);
     let canvas = app.canvas.rect;
-    let x = (anchor.max.x - size.x).min(canvas.max.x - size.x - 8.0).max(canvas.min.x + 8.0);
+    // Mirrored, from the button's left edge rightwards, over the tools that follow it.
+    let start = if app.ui.mirrored { anchor.min.x } else { anchor.max.x - size.x };
+    let x = start.min(canvas.max.x - size.x - 8.0).max(canvas.min.x + 8.0);
     let mut chosen = None;
     egui::Area::new(area_id()).fixed_pos(pos2(x, bottom - size.y)).order(egui::Order::Foreground).show(&ctx, |ui| {
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
