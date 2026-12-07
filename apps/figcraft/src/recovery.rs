@@ -326,6 +326,15 @@ impl Recovery {
         }
     }
 
+    /// Copy every document with unsaved changes now, and say whether each one's latest revision
+    /// is on disk: only then may a quit skip the unsaved-changes question (Preferences ▸ Keep
+    /// unsaved files when quitting). A copy that can't be written (a full disk, no permission)
+    /// answers `false`, and the quit asks.
+    pub fn keep_all(&mut self, s: &Session) -> bool {
+        self.write(s, true);
+        s.docs.iter().all(|d| self.safe(s, d))
+    }
+
     /// Test hook: pretend a write of `uid` at `revision` is in flight in `writer`.
     #[cfg(test)]
     pub fn hold(&mut self, uid: u64, revision: u64, writer: JoinHandle<bool>) {

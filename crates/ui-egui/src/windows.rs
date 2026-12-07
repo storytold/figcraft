@@ -255,11 +255,15 @@ impl FigApp {
         self.session.docs.iter().filter(|d| self.shows(d.uid) && needs_copy(&self.session, d))
     }
 
-    /// Quitting doesn't ask about unsaved changes: Preferences ▸ Keep unsaved files when quitting
-    /// is on and the app can keep their recovery copies, which open again at the next start.
-    /// The desktop app's quit then keeps the copies instead of removing them.
-    pub fn quit_keeps_unsaved(&self) -> bool {
-        self.session.prefs.keep_unsaved && self.services.keeps_unsaved()
+    /// Whether this quit may go without asking about unsaved changes: Preferences ▸ Keep unsaved
+    /// files when quitting is on and every unsaved file's recovery copy was just written, so they
+    /// open again at the next start. Marks the quit ([`UiState::kept_unsaved`](crate::UiState)) so
+    /// the desktop app keeps the copies instead of removing them. A copy that can't be written
+    /// answers `false`: the quit asks, and nothing is lost without the person's answer.
+    pub fn quit_keeps_unsaved(&mut self) -> bool {
+        let kept = self.session.prefs.keep_unsaved && self.services.copy_unsaved(&self.session);
+        self.ui.kept_unsaved = kept;
+        kept
     }
 
     /// The names of [`Self::unsaved_files`].
@@ -511,8 +515,9 @@ pub(crate) fn close_decision(app: &mut FigApp, ctx: &Context) -> CloseDecision {
 /// ([`FigApp::quit_keeps_unsaved`]).
 pub(crate) fn request_close(app: &mut FigApp, ctx: &Context) {
     let quits = app.windows.current == 0 && app.windows.list.is_empty();
-    let keeps = quits && app.quit_keeps_unsaved();
-    if !keeps && !app.unsaved().is_empty() {
+    let unsaved = !app.unsaved().is_empty();
+    let keeps = unsaved && quits && app.quit_keeps_unsaved();
+    if unsaved && !keeps {
         app.ui.confirm_close = true;
         ctx.request_repaint();
     } else {

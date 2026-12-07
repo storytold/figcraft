@@ -577,18 +577,25 @@ fn a_quit_with_unsaved_changes_waits_for_the_answer() {
     assert!(app.ui.quit && sent.contains(&egui::ViewportCommand::Close), "Don't Save quits: {sent:?}");
 }
 
-/// The desktop app, which can keep recovery copies at quit.
-struct KeepsCopies;
+/// The desktop app, which keeps recovery copies; `writes`: whether writing them now succeeds
+/// (a full disk or a folder it can't write to: not).
+struct KeepsCopies {
+    writes: bool,
+}
 
 impl crate::Services for KeepsCopies {
     fn keeps_unsaved(&self) -> bool {
         true
     }
+    fn copy_unsaved(&mut self, _session: &Session) -> bool {
+        self.writes
+    }
 }
 
 /// Preferences ▸ Keep unsaved files when quitting: the quit doesn't ask, and the unsaved file is
 /// left as it is for the copies the next start reopens. Closing a window that isn't the last
-/// still asks (its files close), and so does a quit where no copies can be kept.
+/// still asks (its files close), and so does a quit where no copies can be kept or a copy can't
+/// be written: then nothing is lost without the person's answer.
 #[test]
 fn keeping_unsaved_files_quits_without_asking() {
     let unsaved = |services: Box<dyn crate::Services>| {
@@ -601,23 +608,27 @@ fn keeping_unsaved_files_quits_without_asking() {
         frame(&ctx, &mut app, false);
         (ctx, app)
     };
-    let (ctx, mut app) = unsaved(Box::new(KeepsCopies));
+    let (ctx, mut app) = unsaved(Box::new(KeepsCopies { writes: true }));
     let sent = frame(&ctx, &mut app, true);
     assert!(!app.ui.confirm_close, "not asked");
     assert!(app.ui.quit && sent.contains(&egui::ViewportCommand::Close), "quits: {sent:?}");
+    assert!(app.ui.kept_unsaved, "and the copies are kept");
     assert!(app.session.ds().unwrap().is_dirty(), "the changes stay for the recovery copy");
 
     // Without the preference, or where copies can't be kept, the quit asks.
     let (ctx, mut app) = unsaved(Box::new(NoServices));
     frame(&ctx, &mut app, true);
     assert!(app.ui.confirm_close && !app.ui.quit, "no copies: asked");
-    let (ctx, mut app) = unsaved(Box::new(KeepsCopies));
+    let (ctx, mut app) = unsaved(Box::new(KeepsCopies { writes: false }));
+    frame(&ctx, &mut app, true);
+    assert!(app.ui.confirm_close && !app.ui.quit && !app.ui.kept_unsaved, "a copy couldn't be written: asked");
+    let (ctx, mut app) = unsaved(Box::new(KeepsCopies { writes: true }));
     app.session.execute("pref.keepUnsaved", &json!({"on": false})).unwrap();
     frame(&ctx, &mut app, true);
     assert!(app.ui.confirm_close && !app.ui.quit, "preference off: asked");
 
     // With another window open, closing the main window closes its files: asked.
-    let (ctx, mut app) = unsaved(Box::new(KeepsCopies));
+    let (ctx, mut app) = unsaved(Box::new(KeepsCopies { writes: true }));
     app.session.execute("file.new", &json!({"name": "Other"})).unwrap();
     let other = app.session.active;
     crate::control::handle(&mut app, &ctx, "window.new", &json!({"index": other})).unwrap();

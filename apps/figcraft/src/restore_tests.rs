@@ -226,23 +226,33 @@ fn after_a_crash_unsaved_documents_come_back_beside_the_restored_tabs_and_a_quit
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Preferences ▸ Keep unsaved files when quitting: a quit the interface let through without
-/// asking keeps the unsaved documents' copies, and the next start opens them again; with the
-/// preference off the same quit (Don't Save was the answer) keeps none.
+/// A run of the app with its preferences in `dir`, its recovery folder under `recovery`, and one
+/// new document with a change that isn't saved; `keep`: Preferences ▸ Keep unsaved files when
+/// quitting.
+fn unsaved_run(dir: &Path, recovery: &Path, keep: bool) -> (FigApp, crate::recovery::Shared) {
+    let mut s = Session::empty();
+    s.execute("file.new", &json!({"name": "Scratch"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    s.prefs.keep_unsaved = keep;
+    wait_for_ended_runs(recovery);
+    let shared: crate::recovery::Shared = Arc::new(Mutex::new(Recovery::start(recovery)));
+    let app = FigApp::new(s, Box::new(Desktop::load_from(Some(dir.to_path_buf()), shared.clone())));
+    (app, shared)
+}
+
+/// Preferences ▸ Keep unsaved files when quitting: the quit goes without asking once the unsaved
+/// documents' copies are written, keeps them, and the next start opens them again; with the
+/// preference off the quit (Don't Save was the answer) keeps none.
 #[test]
 fn a_quit_that_keeps_unsaved_files_brings_them_back_at_the_next_start() {
     let dir = root("keep-unsaved");
     let recovery = dir.join("Recovery");
     for keep in [false, true] {
-        let mut s = Session::empty();
-        s.execute("file.new", &json!({"name": "Scratch"})).unwrap();
-        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
-        s.prefs.keep_unsaved = keep;
-        let mut app = FigApp::new(s, Box::new(Desktop::load_from(Some(dir.clone()), Arc::new(Mutex::new(None)))));
+        let (mut app, shared) = unsaved_run(&dir, &recovery, keep);
+        assert_eq!(app.quit_keeps_unsaved(), keep, "the quit goes without asking: {keep}");
         app.ui.quit = true;
-        wait_for_ended_runs(&recovery);
-        let r = Recovery::start(&recovery).unwrap();
-        crate::services::shutdown(&mut app, Some(&dir), Some(r));
+        let r = crate::recovery::lock(&shared).take();
+        crate::services::shutdown(&mut app, Some(&dir), r);
         wait_for_ended_runs(&recovery);
         let mut after = next(&dir);
         let back = recover(&recovery, &mut after);
@@ -252,5 +262,26 @@ fn a_quit_that_keeps_unsaved_files_brings_them_back_at_the_next_start() {
             assert!(after.ds().unwrap().is_dirty(), "still unsaved");
         }
     }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// With Keep unsaved files when quitting on, a copy that can't be written (here a folder stands
+/// where it goes; a full disk or a lost permission alike) means the quit asks about the unsaved
+/// changes instead of going and losing them.
+#[test]
+fn a_copy_that_cant_be_written_makes_the_quit_ask() {
+    let dir = root("keep-unsaved-blocked");
+    let recovery = dir.join("Recovery");
+    let (mut app, shared) = unsaved_run(&dir, &recovery, true);
+    let uid = app.session.docs[0].uid;
+    let blocked = recovery.join(std::process::id().to_string()).join(format!("{uid}.figcraft"));
+    std::fs::create_dir_all(&blocked).unwrap();
+    std::fs::write(blocked.join("in the way"), b"x").unwrap();
+    assert!(!app.quit_keeps_unsaved(), "the copy wasn't written: the quit asks");
+    assert!(!app.ui.kept_unsaved);
+    // Once the copy can be written, the quit may go without asking.
+    std::fs::remove_dir_all(&blocked).unwrap();
+    assert!(app.quit_keeps_unsaved());
+    drop(crate::recovery::lock(&shared).take());
     let _ = std::fs::remove_dir_all(dir);
 }

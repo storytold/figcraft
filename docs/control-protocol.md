@@ -513,8 +513,8 @@ started without any. `figcraft-cli mcp`'s `agent_folders` tool asks this.
 ### `app.quit {}`
 
 Close the app (every window, without asking about unsaved changes). Their changes are lost,
-unless Preferences ▸ Keep unsaved files when quitting (`pref.keepUnsaved`) is on: then they open
-again, unsaved, at the next start.
+unless Preferences ▸ Keep unsaved files when quitting (`pref.keepUnsaved`) is on and their recovery
+copies could be written: then they open again, unsaved, at the next start.
 
 ### Session restore
 

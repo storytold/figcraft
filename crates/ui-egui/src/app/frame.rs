@@ -177,7 +177,8 @@ impl FigApp {
             return;
         }
         let said = if self.session.prefs.keep_unsaved {
-            i18n::trn("Reopened {n} unsaved files from when the app last quit: save them to keep them", n, &[])
+            // The copies may be a quit's or a crash's: the message doesn't say which.
+            i18n::trn("Reopened {n} unsaved files from the app's last run: save them to keep them", n, &[])
         } else {
             i18n::trn("Recovered {n} unsaved files after the app quit unexpectedly: save them to keep them", n, &[])
         };

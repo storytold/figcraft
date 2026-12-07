@@ -110,6 +110,12 @@ pub trait Services {
     fn keeps_unsaved(&self) -> bool {
         false
     }
+    /// Write the recovery copies of `session`'s unsaved files now, and say whether every one's
+    /// latest changes are on disk. A quit skips the unsaved-changes question only then; when a
+    /// copy can't be written it asks as usual.
+    fn copy_unsaved(&mut self, _session: &Session) -> bool {
+        false
+    }
     /// Keep the preferences now (the installed plugins or their settings changed), as the app
     /// does when it quits.
     fn save_prefs(&mut self, _prefs: &figcraft_engine::Prefs) {}
