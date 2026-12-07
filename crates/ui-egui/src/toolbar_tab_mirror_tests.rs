@@ -1,10 +1,11 @@
 //! A right-to-left UI language mirrors the toolbar and the tab strip, driven through egui
 //! headless: the tools run from the pill's right end and their flyouts open leftwards from their
 //! button; Home and the first tab are at the strip's right, a tab's close button is at its left,
-//! and dragging a tab follows the mirrored order. An English window is as it was.
+//! and dragging a tab follows the mirrored order, off the strip too. Other windows mirror with the
+//! main one. An English window is as it was.
 
 use egui::accesskit::Role;
-use egui::{Rect, pos2};
+use egui::{Event, Pos2, RawInput, Rect, ViewportId, ViewportInfo, pos2};
 use figcraft_engine::Session;
 use serde_json::json;
 
@@ -173,5 +174,81 @@ fn a_tool_flyout_opens_on_the_mirrored_side() {
         } else {
             assert!((item.min.x - (button.min.x + 8.0)).abs() < 0.5, "its left edge on the button's, opening rightwards: {item:?} {button:?}");
         }
+    }
+}
+
+/// One frame of `events` in a window whose inside is at `window` on the screen.
+fn frame_in(u: &mut Ui, window: Rect, events: Vec<Event>) {
+    let mut raw = RawInput { events, ..Default::default() };
+    raw.viewports.insert(ViewportId::ROOT, ViewportInfo { inner_rect: Some(window), ..Default::default() });
+    u.frame_raw(raw);
+}
+
+fn press(u: &mut Ui, window: Rect, p: Pos2, pressed: bool) {
+    let button = Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    frame_in(u, window, vec![Event::PointerMoved(p), button]);
+}
+
+#[test]
+fn a_tab_dragged_off_the_strip_is_held_by_its_new_windows_tab() {
+    for title_bar in [crate::TitleBar::Native, crate::TitleBar::Custom] {
+        for mirrored in [false, true] {
+            let case = format!("{title_bar:?}, mirrored: {mirrored}");
+            let mut u = three_files(mirrored);
+            u.app.ui.title_bar = title_bar;
+            let window = Rect::from_min_size(pos2(200.0, 100.0), u.screen);
+            frame_in(&mut u, window, vec![]);
+            // The first file tab: where the new window's one tab will be, as that window has this
+            // one's width, window buttons and Home.
+            let first = bounds(&mut u, Role::Tab, "A");
+            if title_bar == crate::TitleBar::Custom && mirrored {
+                // The window buttons stay at the right, at the strip's start: Home and the first
+                // tab come after them (three buttons, over 100 points).
+                let home = bounds(&mut u, Role::Tab, "Home");
+                assert!(home.max.x < u.screen.x - 100.0, "{case}: Home at {home:?} clears the window buttons");
+            }
+            let from = bounds(&mut u, Role::Tab, "B").center();
+            let to = from + egui::vec2(-150.0, 300.0);
+            // Measured, the drag runs as in the desktop app: other windows are windows of their
+            // own, and no screen reader reads the tree (with one, files stay tabs).
+            u.ctx = crate::framework::headless_context();
+            u.ctx.set_embed_viewports(false);
+            frame_in(&mut u, window, vec![]);
+            frame_in(&mut u, window, vec![]);
+            press(&mut u, window, from, true);
+            for k in 1..=10 {
+                frame_in(&mut u, window, vec![Event::PointerMoved(from + (to - from) * (k as f32 / 10.0))]);
+            }
+            press(&mut u, window, to, false);
+            frame_in(&mut u, window, vec![]);
+            let [w] = &u.app.windows.list[..] else { panic!("{case}: no new window") };
+            let at = w.geo.pos.expect("the new window's place");
+            // Where the pointer is inside the new window: on its file tab, not on its window
+            // buttons or Home.
+            let held = window.min + to.to_vec2() - at.to_vec2();
+            assert!(first.contains(held), "{case}: held at {held:?}, the tab is at {first:?}");
+        }
+    }
+}
+
+#[test]
+fn other_windows_mirror_with_the_main_one() {
+    for mirrored in [false, true] {
+        let mut u = three_files(mirrored);
+        u.ctx.set_embed_viewports(false);
+        let id = crate::control::handle(&mut u.app, &u.ctx, "window.new", &json!({"index": 0})).unwrap()["window"].as_u64().unwrap();
+        u.frame(vec![]);
+        // A new window reads the language the app shows, and its own setup keeps it.
+        let ctx = u.ctx.clone();
+        let child = crate::windows::as_window(&mut u.app, id, |app| {
+            app.viewport_setup(&ctx);
+            app.ui.mirrored
+        });
+        assert_eq!(child, Some(mirrored), "a new window");
+        // A change of language made while the other window draws reaches the main one, and back.
+        crate::windows::as_window(&mut u.app, id, |app| app.ui.mirrored = !mirrored);
+        assert_eq!(u.app.ui.mirrored, !mirrored, "the main window");
+        u.app.ui.mirrored = mirrored;
+        assert_eq!(crate::windows::as_window(&mut u.app, id, |app| app.ui.mirrored), Some(mirrored), "the other window");
     }
 }

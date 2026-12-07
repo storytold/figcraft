@@ -126,6 +126,9 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
         let (start_w, end_w) = if rtl { (buttons_w, left_w + inset) } else { (left_w + inset, buttons_w) };
         let mut x = rect.min.x + start_w + 8.0;
         x += home_tab(app, ui, &t, x, rect);
+        // How far the first file tab is from the strip's start edge: a tab dragged off the strip
+        // is the first one of its new window, which has these window buttons and Home too.
+        let tabs_from_start = x - rect.min.x;
         ui.painter().line_segment([pos2(fx(x), rect.min.y), pos2(fx(x), rect.max.y)], Stroke::new(1.0, t.border));
         let document_tabs: Vec<usize> = app.session.docs.iter().enumerate().filter_map(|(i, d)| app.shows(d.uid).then_some(i)).collect();
         let now = ui.input(|input| input.time);
@@ -282,7 +285,7 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
             show_present(app, id);
         }
         if let Some((i, at)) = detach {
-            detach_tab(app, ui, i, at);
+            detach_tab(app, ui, i, at, tabs_from_start);
         }
         if let Some(uid) = copy_id {
             crate::menus::copy_file_id(app, uid);
@@ -519,21 +522,26 @@ fn present_overflow_menu(app: &FigApp, resp: &egui::Response, present_on: Option
     to_present
 }
 
-/// Moves tab `i` to a window of its own; `at` is where the pointer let go, in the tab bar.
-fn detach_tab(app: &mut FigApp, ui: &Ui, i: usize, at: Option<egui::Pos2>) {
+/// Moves tab `i` to a window of its own; `at` is where the pointer let go, in the tab bar, and
+/// `tabs_from_start` how far the first file tab is from the strip's start edge.
+fn detach_tab(app: &mut FigApp, ui: &Ui, i: usize, at: Option<egui::Pos2>, tabs_from_start: f32) {
     // Where the pointer let go, on the screen, with the new window's tab under it.
     let rtl = app.ui.mirrored;
-    let at = at.and_then(|p| ui.input(|inp| inp.viewport().inner_rect).map(|r| r.min + p.to_vec2() - grab_offset(r.width(), rtl)));
+    let at = at.and_then(|p| ui.input(|inp| inp.viewport().inner_rect).map(|r| r.min + p.to_vec2() - grab_offset(r.width(), rtl, tabs_from_start)));
     if let Err(e) = crate::windows::open(app, ui.ctx(), Some(i), None, at) {
         app.toast(e);
     }
 }
 
-/// Where a tab dragged off the strip holds a new window `width` wide, from its top left: near the
-/// strip's start, where the window's one tab is, 60 points in from its left edge, or mirrored from
-/// its right edge.
-fn grab_offset(width: f32, rtl: bool) -> Vec2 {
-    vec2(if rtl { width - 60.0 } else { 60.0 }, HEIGHT / 2.0)
+/// Where a tab dragged off the strip holds a new window `width` wide (as wide as the one it left),
+/// from its top left: just inside the window's one file tab, `tabs_from_start` from the strip's
+/// start edge (past the window buttons at that end and Home), from its left edge or, mirrored, its
+/// right edge.
+fn grab_offset(width: f32, rtl: bool, tabs_from_start: f32) -> Vec2 {
+    /// How far inside the tab the pointer holds it.
+    const IN: f32 = 4.0;
+    let from_start = tabs_from_start + IN;
+    vec2(if rtl { width - from_start } else { from_start }, HEIGHT / 2.0)
 }
 
 /// How wide document tab `i` wants to be: its name, the live mark and the unsaved dot.
@@ -974,9 +982,12 @@ mod layout_tests {
     /// left edge, or mirrored 60 in from its right edge.
     #[test]
     fn a_detached_tab_holds_its_window_at_the_strips_start() {
-        assert_eq!(grab_offset(800.0, false).x, 60.0);
-        assert_eq!(grab_offset(800.0, true).x, 740.0);
-        assert_eq!(grab_offset(800.0, true).y, grab_offset(800.0, false).y);
+        // Home's 48 after the strip's 8-point margin, as in a window with no window buttons there.
+        assert_eq!(grab_offset(800.0, false, 56.0).x, 60.0);
+        assert_eq!(grab_offset(800.0, true, 56.0).x, 740.0);
+        // Window buttons 138 wide at the strip's start push the tab, and the grab, along.
+        assert_eq!(grab_offset(800.0, true, 194.0).x, 602.0);
+        assert_eq!(grab_offset(800.0, true, 56.0).y, grab_offset(800.0, false, 56.0).y);
     }
 
     #[test]
