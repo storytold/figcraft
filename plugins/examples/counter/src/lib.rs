@@ -2,12 +2,16 @@
 //! canvas, and a property menu (reset, steps of ten, a colour). Each click, edit or menu choice
 //! calls the plugin back with the widget's state; it hands back the new state and the redrawn
 //! widget. Its menu's "Set count…" opens a panel (API 5) whose Set button redraws the widget. An SVG
-//! icon and a line (API 6) set off its label.
+//! icon and a line (API 6) set off its label. Its menu's "Count by itself" (API 10) asks for a timer
+//! that adds a step every second while it's on.
 
-use figcraft_plugin_sdk::{Event, Input, Result, Value, Widget, close_ui, entry, json, render_widget, show_ui};
+use figcraft_plugin_sdk::{Event, Input, Result, Value, Widget, close_ui, entry, json, render_widget, show_ui, widget_timer};
 
 /// The count stays within ± this.
 const LIMIT: i64 = 999_999;
+/// The timer that counts while "Count by itself" is on, and how often it does (milliseconds).
+const TICK: &str = "tick";
+const TICK_MS: f64 = 1000.0;
 /// The colours the menu offers for the count (the first is the default).
 const COLORS: [&str; 4] = ["#1E1E1E", "#0D99FF", "#14AE5C", "#F24822"];
 /// Shown in the label field while it's empty.
@@ -21,26 +25,33 @@ struct Counter {
     count: i64,
     big: bool,
     color: String,
+    /// Counting by itself, a step a second.
+    auto: bool,
 }
 
 impl Counter {
     fn from_state(state: &Value) -> Counter {
         let color = state.get("color").and_then(Value::as_str).filter(|c| COLORS.contains(c)).unwrap_or(COLORS[0]);
-        Counter {
-            count: state.get("count").and_then(Value::as_i64).unwrap_or(0),
-            big: state.get("big").and_then(Value::as_bool).unwrap_or(false),
-            color: color.into(),
-        }
+        let flag = |key: &str| state.get(key).and_then(Value::as_bool).unwrap_or(false);
+        Counter { count: state.get("count").and_then(Value::as_i64).unwrap_or(0), big: flag("big"), color: color.into(), auto: flag("auto") }
     }
 
-    /// After the click, edit or menu choice `w` brings (nothing: the widget was just inserted).
+    /// After the click, edit, menu choice or timer `w` brings (nothing: the widget was just
+    /// inserted).
     fn next(mut self, w: &Widget) -> Counter {
         let step = if self.big { 10 } else { 1 };
+        if w.timer.as_deref() == Some(TICK) {
+            if self.auto {
+                self.count = self.count.saturating_add(step).clamp(-LIMIT, LIMIT);
+            }
+            return self;
+        }
         match (w.target.as_deref(), w.menu.as_deref()) {
             (Some("increment"), _) => self.count = self.count.saturating_add(step),
             (Some("decrement"), _) => self.count = self.count.saturating_sub(step),
             (_, Some("reset")) => self.count = 0,
             (_, Some("big")) => self.big = w.value.as_bool().unwrap_or(!self.big),
+            (_, Some("auto")) => self.auto = w.value.as_bool().unwrap_or(!self.auto),
             (_, Some("color")) => {
                 if let Some(c) = w.value.as_str().filter(|c| COLORS.contains(c)) {
                     self.color = c.into();
@@ -85,6 +96,7 @@ fn menu(c: &Counter) -> Value {
         {"item": "reset", "label": "Reset", "type": "action"},
         {"item": "set", "label": "Set count…", "type": "action"},
         {"item": "big", "label": "Steps of 10", "type": "toggle", "checked": c.big},
+        {"item": "auto", "label": "Count by itself", "type": "toggle", "checked": c.auto},
         {"item": "color", "label": "Colour", "type": "color", "options": COLORS, "value": c.color},
     ])
 }
@@ -129,11 +141,18 @@ fn run(input: Input) -> Result<Value> {
             show_ui(&set_panel(&c))?;
             return Ok(json!({"count": c.count}));
         }
+        // A tick left over from before "Count by itself" was turned off changes nothing.
+        None if w.timer.is_some() && !c.auto => return Ok(json!({"count": c.count})),
         None => c.next(&w),
     };
+    // While it counts by itself, the next step is a second away (each call asks again, which also
+    // restarts the count in a reopened file, whose timers ended when it closed).
+    if c.auto {
+        widget_timer(TICK, TICK_MS, false)?;
+    }
     // An edited label is in the state already, under its field's name.
     let label = w.state.get("label").and_then(Value::as_str).unwrap_or("Counter").to_string();
-    let state = json!({"count": c.count, "big": c.big, "color": c.color, "label": label});
+    let state = json!({"count": c.count, "big": c.big, "color": c.color, "auto": c.auto, "label": label});
     render_widget(&json!({"state": state, "root": view(&c, &label), "menu": menu(&c)}))?;
     Ok(json!({"count": c.count}))
 }
@@ -150,7 +169,7 @@ mod tests {
 
     #[test]
     fn counts_within_its_limit_and_follows_its_menu() {
-        let c = |count: i64| Counter { count, big: false, color: COLORS[0].into() };
+        let c = |count: i64| Counter { count, big: false, color: COLORS[0].into(), auto: false };
         let at = |n: i64, t: &str| c(n).next(&widget(Some(t), None, Value::Null)).count;
         assert_eq!(c(0).next(&Widget::default()).count, 0);
         assert_eq!((at(4, "increment"), at(4, "decrement")), (5, 3));
@@ -174,5 +193,22 @@ mod tests {
         assert_eq!(from_panel(c(3), &ev("cancel", json!(42))).count, 3);
         assert_eq!(set_panel(&c(3))["controls"][0]["value"], 3);
         assert_eq!(menu(&c(0))[1]["item"], "set");
+    }
+
+    #[test]
+    fn counts_by_itself_on_its_timer_while_turned_on() {
+        let tick = Widget { timer: Some(TICK.into()), ..Widget::default() };
+        let off = Counter { count: 4, big: false, color: COLORS[0].into(), auto: false };
+        assert_eq!(off.next(&tick).count, 4, "a leftover tick changes nothing");
+        let on = Counter::from_state(&json!({"count": 4})).next(&widget(None, Some("auto"), json!(true)));
+        assert!(on.auto && on.count == 4, "turning it on doesn't count yet");
+        let on = on.next(&tick);
+        assert_eq!(on.count, 5);
+        let big = Counter { big: true, count: LIMIT - 1, ..on };
+        assert_eq!(big.next(&tick).count, LIMIT, "a tick stays within the limit");
+        assert_eq!(
+            menu(&Counter::from_state(&json!({"auto": true})))[3],
+            json!({"item": "auto", "label": "Count by itself", "type": "toggle", "checked": true})
+        );
     }
 }

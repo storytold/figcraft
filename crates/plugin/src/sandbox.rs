@@ -2,8 +2,8 @@
 //! memory cap, and sees the outside world only through the host functions below. There is no WASI:
 //! no file system, network, clock or randomness.
 //!
-//! # ABI (version 9; version 1 is the first seven imports, version 2 adds panels and settings,
-//! version 3 widgets, version 4 `save_file`, version 9 `http_request`)
+//! # ABI (version 10; version 1 is the first seven imports, version 2 adds panels and settings,
+//! version 3 widgets, version 4 `save_file`, version 9 `http_request`, version 10 `widget_timer`)
 //!
 //! The module exports its `memory` and `figcraft_run(input_len: i32) -> i32`. Host functions are
 //! imported from the module `figcraft`; strings are UTF-8 `(ptr, len)` pairs in the plugin's memory.
@@ -25,6 +25,7 @@
 //! | `widget_render` | `(ptr, len) -> i32` | Draws the widget being called back: a [`WidgetRender`] as JSON. 1: invalid, the reply says why. |
 //! | `save_file` | `(name_ptr, name_len, mime_ptr, mime_len, data_ptr, data_len) -> i32` | Offers a file to save (needs `permissions.saveFile`). The host asks the user where it goes; the plugin never gets a path. 0: accepted, 1: refused, the reply says why. |
 //! | `http_request` | `(ptr, len) -> i32` | Reads a web address the manifest allows (`permissions.network`): `{"url", "method"}` as JSON. 0: the reply holds the response JSON; 1: refused or failed, the reply says why. |
+//! | `widget_timer` | `(ptr, len) -> i32` | Asks for the widget being called back to be called back again later: a [`WidgetTimer`] as JSON. 1: invalid or too many, the reply says why. |
 //!
 //! When `figcraft_run` starts, the reply holds the input JSON (`input_len` bytes):
 //! `{"api", "command", "params", "selection"}`, plus `event` and `values` when a panel calls the
@@ -40,7 +41,7 @@ use wasmi::{
 };
 
 use crate::manifest::Panel;
-use crate::widget::WidgetRender;
+use crate::widget::{MAX_TIMERS, WidgetRender, WidgetTimer};
 
 /// The module host functions are imported from.
 pub const IMPORT_MODULE: &str = "figcraft";
@@ -65,6 +66,7 @@ const IMPORTS: &[(&str, usize, usize)] = &[
     ("widget_render", 2, 1),
     ("save_file", 6, 1),
     ("http_request", 2, 1),
+    ("widget_timer", 2, 1),
 ];
 
 /// What a run may use.
@@ -179,6 +181,8 @@ pub struct RunOutput {
     pub ui: Option<UiChange>,
     /// The last `widget_render` of the run.
     pub widget: Option<WidgetRender>,
+    /// The timers the run asked for with `widget_timer`, each name once (a later one replaces it).
+    pub timers: Vec<WidgetTimer>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -606,6 +610,27 @@ fn linker(engine: &Engine) -> Result<Linker<State>, PluginError> {
                 st.set_reply(why.into_bytes());
                 1
             }
+        })
+    })
+    .map_err(err)?;
+    l.func_wrap(IMPORT_MODULE, "widget_timer", |mut c: Ctx<'_>, ptr: i32, len: i32| -> Result<i32, wasmi::Error> {
+        charge(&mut c)?;
+        let spec = read_str(&mut c, ptr, len)?;
+        let st = c.data_mut();
+        let added = WidgetTimer::parse(&spec).and_then(|t| {
+            let timers = &mut st.out.timers;
+            if let Some(same) = timers.iter_mut().find(|p| p.name == t.name) {
+                *same = t;
+            } else if timers.len() >= MAX_TIMERS {
+                return Err(format!("a widget can have at most {MAX_TIMERS} timers"));
+            } else {
+                timers.push(t);
+            }
+            Ok(())
+        });
+        Ok(match added {
+            Ok(()) => 0,
+            Err(why) => st.refuse(why),
         })
     })
     .map_err(err)?;

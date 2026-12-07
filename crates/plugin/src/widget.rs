@@ -1,4 +1,4 @@
-//! Widgets (ABI v3; editable text fields and a property menu since v4): a plugin draws a layer on
+//! Widgets (ABI v3; editable text fields and a property menu since v4, timers since v10): a plugin draws a layer on
 //! the canvas by describing it, and FigCraft builds the layers. The description comes from the plugin, so it is untrusted: [`WidgetRender::parse`]
 //! checks its size, node count, depth, numbers, strings, colours and image sizes before the engine
 //! sees it. The engine decides where the layers go (only inside the widget's own layer).
@@ -253,6 +253,47 @@ impl WidgetRender {
     /// Whether it uses what plugin API 6 added (lines or SVG).
     pub fn uses_api_6(&self) -> bool {
         self.root.any(&|n| matches!(n.kind, WidgetKind::Line | WidgetKind::Svg))
+    }
+}
+
+/// API 10: the shortest delay a widget timer may ask for, in milliseconds.
+pub const MIN_TIMER_MS: f64 = 100.0;
+/// API 10: the longest delay a widget timer may ask for (a day), in milliseconds.
+pub const MAX_TIMER_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
+/// API 10: most timers one widget may have pending (and ask for in one call).
+pub const MAX_TIMERS: usize = 8;
+/// The name of a timer that gives none.
+const DEFAULT_TIMER: &str = "timer";
+
+/// API 10: what a widget callback asks for with `widget_timer`: to be called back once, `after_ms`
+/// from now, with `name`. A pending timer with the same name is replaced.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WidgetTimer {
+    #[serde(default)]
+    pub name: String,
+    #[serde(rename = "afterMs")]
+    pub after_ms: f64,
+    /// Also fire while a prototype is being presented (by default the timer waits until it ends).
+    #[serde(rename = "whilePresenting", default, skip_serializing_if = "std::ops::Not::not")]
+    pub while_presenting: bool,
+}
+
+impl WidgetTimer {
+    /// Parse and validate a timer request: a name like a target's (default `timer`) and a delay
+    /// from [`MIN_TIMER_MS`] to [`MAX_TIMER_MS`].
+    pub fn parse(text: &str) -> Result<WidgetTimer, String> {
+        if text.len() > 1024 {
+            return Err("a timer request is larger than 1 KB".into());
+        }
+        let mut t: WidgetTimer = serde_json::from_str(text).map_err(|e| format!("timer: {e}"))?;
+        if t.name.is_empty() {
+            t.name = DEFAULT_TIMER.into();
+        }
+        check_id("timer", &t.name, MAX_NAME)?;
+        if !t.after_ms.is_finite() || t.after_ms < MIN_TIMER_MS || t.after_ms > MAX_TIMER_MS {
+            return Err(format!("a timer's `afterMs` must be from {MIN_TIMER_MS} to {MAX_TIMER_MS} (a day)"));
+        }
+        Ok(t)
     }
 }
 

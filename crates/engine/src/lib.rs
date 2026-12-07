@@ -870,6 +870,8 @@ mod widget_panel_tests;
 #[cfg(test)]
 mod widget_shapes_tests;
 #[cfg(test)]
+mod widget_timer_tests;
+#[cfg(test)]
 mod widgets_tests;
 #[cfg(test)]
 mod xd_import_tests;

@@ -11,15 +11,20 @@
 //! field's name and the plugin is called back), and a widget can have a small property menu
 //! (actions, toggles, a colour from a few) shown while it's selected (`widget.menu`). Since API 5 a
 //! callback can open the plugin's panel, whose callbacks get the widget and can redraw it
-//! ([`panel_callback`]). See `docs/plugins.md`.
+//! ([`panel_callback`]). Since API 10 a callback can ask to be called back once more after a delay
+//! (a timer: [`PendingTimer`], fired by [`Session::widget_timers_tick`] or `widget.fireTimers`).
+//! See `docs/plugins.md`.
+
+use std::time::Duration;
 
 use figcraft_color::{ImageScaleMode, Paint};
 use figcraft_doc::{Document, Node, NodeId, NodeKind, TextData};
 use figcraft_geom::{Affine, Point};
-use figcraft_plugin::widget::{MAX_IMAGE_BYTES, MAX_NODES, MAX_STATE_BYTES, check_menu, check_state, clean_field};
-use figcraft_plugin::{Instance, Manifest, RunOutput, UiChange, WidgetHover, WidgetKind, WidgetNode, WidgetRender};
+use figcraft_plugin::widget::{MAX_IMAGE_BYTES, MAX_NODES, MAX_STATE_BYTES, MAX_TIMERS, check_menu, check_state, clean_field};
+use figcraft_plugin::{Instance, Manifest, RunOutput, UiChange, WidgetHover, WidgetKind, WidgetNode, WidgetRender, WidgetTimer};
 pub use figcraft_plugin::{MenuItem, MenuKind};
 use serde_json::{Map, Value, json};
+use web_time::Instant;
 
 use crate::cmd::CommandSpec;
 use crate::params::{id, num, string};
@@ -200,6 +205,7 @@ fn callback(s: &mut Session, p: &InstalledPlugin, w: NodeId, event: Option<Value
         None if inserting => return Err(bad("widget.insert", format!("{} drew no widget", m.name))),
         None => {}
     }
+    schedule(s, m, w, std::mem::take(&mut out.timers))?;
     // API 5: a widget can open its plugin's panel (an older one's `ui_show` is ignored, as before);
     // the module stays loaded for the panel's callbacks, which can redraw this widget.
     match out.ui.take() {
@@ -233,6 +239,7 @@ pub(crate) fn panel_callback(
         if let Some(r) = out.widget.take() {
             build(s, &m.id, w, &r)?;
         }
+        schedule(s, m, w, std::mem::take(&mut out.timers))?;
         Ok(out)
     })
     .map_err(|e| (e, usable))
@@ -418,6 +425,164 @@ fn props(d: &WidgetNode, root: bool) -> Map<String, Value> {
     p
 }
 
+/// A widget's timer waiting to fire (API 10): one call back, kept for the session only (a saved
+/// file, a copy or a live session doesn't carry it).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingTimer {
+    /// The open file (its `uid`), the widget and the plugin that asked.
+    doc: u64,
+    widget: NodeId,
+    plugin: String,
+    name: String,
+    due: Instant,
+    while_presenting: bool,
+}
+
+impl PendingTimer {
+    /// Whether it may fire now: it is due and, while a prototype is presented, it asked to.
+    fn ready(&self, now: Instant, presenting: bool) -> bool {
+        self.due <= now && (self.while_presenting || !presenting)
+    }
+
+    fn describe(&self, now: Instant) -> Value {
+        let ms = u64::try_from(self.due.saturating_duration_since(now).as_millis()).unwrap_or(u64::MAX);
+        json!({"id": self.widget, "timer": self.name, "dueInMs": ms, "whilePresenting": self.while_presenting})
+    }
+}
+
+/// Keep the timers callback of plugin `m` on widget `w` asked for, each replacing a pending one of
+/// the same name; part of the callback's undo step, which fails when the widget would have more
+/// than [`MAX_TIMERS`] pending.
+fn schedule(s: &mut Session, m: &Manifest, w: NodeId, timers: Vec<WidgetTimer>) -> Result<()> {
+    let cmd = "widget.timer";
+    if timers.is_empty() {
+        return Ok(());
+    }
+    if m.api < 10 {
+        return Err(bad(cmd, format!("{}: timers need plugin API 10", m.name)));
+    }
+    let doc = s.ds()?.uid;
+    let pending = &mut s.plugins.timers;
+    let mine = |p: &PendingTimer| p.doc == doc && p.widget == w;
+    let added = timers.iter().filter(|t| !pending.iter().any(|p| mine(p) && p.name == t.name)).count();
+    if pending.iter().filter(|p| mine(p)).count() + added > MAX_TIMERS {
+        return Err(bad(cmd, format!("{}: a widget can have at most {MAX_TIMERS} timers pending", m.name)));
+    }
+    let now = Instant::now();
+    for t in timers {
+        pending.retain(|p| !(mine(p) && p.name == t.name));
+        let due = now + Duration::from_secs_f64(t.after_ms / 1000.0);
+        pending.push(PendingTimer { doc, widget: w, plugin: m.id.clone(), name: t.name, due, while_presenting: t.while_presenting });
+    }
+    Ok(())
+}
+
+/// Forget the timers whose file closed or whose widget was deleted (or is no longer that plugin's
+/// widget). A file showing an earlier version keeps its timers for when it comes back.
+pub(crate) fn prune_timers(s: &mut Session) {
+    if s.plugins.timers.is_empty() {
+        return;
+    }
+    let docs = &s.docs;
+    s.plugins.timers.retain(|t| {
+        docs.iter().find(|d| d.uid == t.doc).is_some_and(|d| {
+            d.preview.is_some() || d.doc.node(t.widget).is_some_and(|n| is_widget(n) && n.plugin_data.get(PLUGIN) == Some(&t.plugin))
+        })
+    });
+}
+
+/// Forget plugin `id`'s timers (it was removed or replaced).
+pub(crate) fn drop_timers(s: &mut Session, id: &str) {
+    s.plugins.timers.retain(|t| t.plugin != id);
+}
+
+/// Why open file `uid` holds its timers now, if it does: it is read-only (a live session you only
+/// view, an earlier version shown, Dev Mode) or busy with a gesture or a text edit.
+fn held(s: &Session, uid: u64) -> Option<&'static str> {
+    let ds = s.docs.iter().find(|d| d.uid == uid)?;
+    s.live_read_only(uid)
+        .or_else(|| ds.preview.is_some().then_some(crate::PREVIEW_READ_ONLY))
+        .or_else(|| s.tool.dev_mode.then_some("Dev Mode only inspects the file"))
+        .or_else(|| (ds.interaction.is_some() || ds.text_edit.is_some()).then_some("an edit is in progress"))
+}
+
+/// The active file's pending timers (of widget `only`), soonest first.
+fn pending(s: &Session, uid: u64, only: Option<NodeId>, now: Instant) -> Vec<Value> {
+    let mut list: Vec<&PendingTimer> = s.plugins.timers.iter().filter(|t| t.doc == uid && only.is_none_or(|w| t.widget == w)).collect();
+    list.sort_by_key(|t| t.due);
+    list.into_iter().map(|t| t.describe(now)).collect()
+}
+
+fn fire_timers(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "widget.fireTimers";
+    let flag = |k: &str| p.get(k).and_then(Value::as_bool).unwrap_or(false);
+    let (all, presenting) = (flag("all"), flag("presenting"));
+    let only = if p.get("id").is_some() { Some(widget_param(s, cmd, p)?) } else { None };
+    prune_timers(s);
+    let uid = s.ds()?.uid;
+    let why = held(s, uid);
+    let now = Instant::now();
+    let mut fired = Vec::new();
+    if why.is_none() {
+        let mut due: Vec<PendingTimer> = s
+            .plugins
+            .timers
+            .iter()
+            .filter(|t| t.doc == uid && only.is_none_or(|w| t.widget == w))
+            .filter(|t| t.ready(now, presenting) || (all && (t.while_presenting || !presenting)))
+            .cloned()
+            .collect();
+        due.sort_by_key(|t| t.due);
+        for t in due {
+            // One call back: it goes before the callback, which may ask for it again. An earlier
+            // callback may have replaced or dropped it.
+            let Some(i) = s.plugins.timers.iter().position(|x| *x == t) else { continue };
+            s.plugins.timers.remove(i);
+            let r = event(s, cmd, t.widget, json!({"timer": t.name}), p, |_| Ok(()));
+            fired.push(match r {
+                Ok(v) => json!({"id": t.widget, "timer": t.name, "state": v["state"], "output": v["output"], "logs": v["logs"]}),
+                Err(e) => json!({"id": t.widget, "timer": t.name, "error": e.to_string()}),
+            });
+            prune_timers(s);
+        }
+    }
+    Ok(json!({"fired": fired, "pending": pending(s, uid, only, Instant::now()), "held": why}))
+}
+
+impl Session {
+    /// Fire the widget timers that are due in every open file, each call back one undo step (when
+    /// it edits), as `widget.fireTimers` does; `presenting`: a prototype is being presented, so
+    /// only the timers that asked to fire then do. A file that holds its timers (read-only, or in
+    /// the middle of an edit) fires them once it no longer does. Returns whether any fired, and
+    /// how long until the next is due (none: nothing is waiting). A failed callback is the
+    /// session's message.
+    pub fn widget_timers_tick(&mut self, presenting: bool) -> (bool, Option<Duration>) {
+        prune_timers(self);
+        let now = Instant::now();
+        let mut docs: Vec<u64> = self.plugins.timers.iter().filter(|t| t.ready(now, presenting)).map(|t| t.doc).collect();
+        docs.sort_unstable();
+        docs.dedup();
+        let mut fired = false;
+        for uid in docs {
+            if held(self, uid).is_some() {
+                continue;
+            }
+            // Each file's timers fire in that file; the tab in front stays in front.
+            let Ok(front) = self.bring_forward(&json!(uid)) else { continue };
+            let r = self.execute("widget.fireTimers", &json!({"presenting": presenting}));
+            self.put_back(front);
+            let list = r.as_ref().ok().and_then(|v| v["fired"].as_array());
+            fired |= list.is_some_and(|l| !l.is_empty());
+            if let Some(e) = list.into_iter().flatten().find_map(|f| f["error"].as_str()) {
+                self.message = Some(e.to_string());
+            }
+        }
+        let now = Instant::now();
+        let waiting = self.plugins.timers.iter().filter(|t| (t.while_presenting || !presenting) && held(self, t.doc).is_none());
+        (fired, waiting.map(|t| t.due.saturating_duration_since(now)).min())
+    }
+}
+
 /// What `widget.insert` and the callbacks return.
 fn report(s: &Session, w: NodeId, m: &Manifest, out: RunOutput) -> Result<Value> {
     let doc = s.doc()?;
@@ -560,15 +725,17 @@ pub fn click_on(s: &Session, doc: Document, id: NodeId, target: &str) -> Result<
 }
 
 fn list(s: &mut Session, _p: &Value) -> Result<Value> {
-    let doc = s.doc()?;
+    prune_timers(s);
+    let (doc, uid, now) = (s.doc()?, s.ds()?.uid, Instant::now());
     let widgets: Vec<Value> = doc
         .ids()
         .filter_map(|i| {
             let n = doc.node(i).filter(|n| is_widget(n))?;
             let state = Value::Object(state_of(doc, i));
             let (targets, fields, menu) = (names(doc, i, TARGET), names(doc, i, FIELD), menu_of(doc, i));
+            let timers = pending(s, uid, Some(i), now);
             Some(
-                json!({"id": i, "plugin": n.plugin_data.get(PLUGIN), "name": n.name, "page": doc.page_of(i), "state": state, "targets": targets, "fields": fields, "menu": menu}),
+                json!({"id": i, "plugin": n.plugin_data.get(PLUGIN), "name": n.name, "page": doc.page_of(i), "state": state, "targets": targets, "fields": fields, "menu": menu, "timers": timers}),
             )
         })
         .collect();
@@ -616,7 +783,14 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(json!({"hovering": s.widget_hover(&ids)?}))
             }
         ),
-        spec!("widget.list", "List widgets", "{} → {widgets: [{id, plugin, name, page, state, targets, fields, menu}]}", false, list),
+        spec!("widget.list", "List widgets", "{} → {widgets: [{id, plugin, name, page, state, targets, fields, menu, timers}]}", false, list),
+        spec!(
+            "widget.fireTimers",
+            "Fire widget timers",
+            "{id? (a widget or a layer in one; default: every widget of the file), all? (true: every pending timer now, not only the due ones), presenting? (true: a prototype is presented, so only timers that fire while presenting do), fuel?} calls the widgets back for their timers, as the app does when they are due; each callback one undo step → {fired: [{id, timer, state, output, logs} | {id, timer, error}], pending: [{id, timer, dueInMs, whilePresenting}], held (why the file holds its timers, or null)}",
+            false,
+            fire_timers
+        ),
     ]
 }
 

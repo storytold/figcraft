@@ -184,6 +184,11 @@ impl FigApp {
         }
         windows::begin(self, &ctx);
         let (files, prefs) = (self.session.docs.len(), self.session.prefs.clone());
+        // Widget timers that are due call their plugins back before the frame draws what they
+        // redrew; a presentation fires only those that asked to. Wake for the next one.
+        if let (_, Some(wait)) = self.session.widget_timers_tick(self.ui.present.is_some()) {
+            ctx.request_repaint_after(wait);
+        }
         self.frame(ui);
         windows::quit_key(&ctx);
         windows::settle(self, &ctx, files);
