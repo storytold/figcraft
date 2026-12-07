@@ -385,6 +385,16 @@ fn a_thread_on_a_frame_inside_a_section_is_listed_and_picked_in_the_presenter() 
     let (mut s, [start, s1, ..]) = flow_with_section();
     let b = s.doc().unwrap().world_bounds(s1).unwrap();
     let c = add(&mut s, b.x0 + 100.0, b.y0 + 80.0, "In the section", "Sam");
+    {
+        // Its row names the frame it is on in the presenter; the editor's names the section.
+        let doc = s.doc().unwrap();
+        let thread = doc.comment(c).unwrap();
+        let name = |id| doc.node(id).map(|n| n.name.clone());
+        let section = doc.node(s1).unwrap().parent.unwrap();
+        assert_ne!(name(s1), name(section));
+        assert_eq!(crate::comments::row_frame_name(doc, thread, true), name(s1));
+        assert_eq!(crate::comments::row_frame_name(doc, thread, false), name(section));
+    }
     let mut u = Ui::new(s);
     u.run("proto.present", json!({"start": start}));
     key(&mut u, Key::C, Modifiers::NONE);
@@ -412,6 +422,19 @@ fn a_pin_by_the_players_edge_takes_no_clicks_from_the_sidebar() {
     assert_eq!(comments(&u)["open"], Value::Null, "the click on the sidebar didn't reach the pin");
     click(&mut u, pos2(side - 4.0, y));
     assert_eq!(comments(&u)["open"], c, "the pin's part in the player still opens it");
+    // A comment started by the edge: its draft pin is cut there too, off the sidebar.
+    key(&mut u, Key::Escape, Modifiers::NONE);
+    let at = pos2(side - 8.0, 340.0 + 200.0);
+    click(&mut u, at);
+    assert!(comments(&u)["draft"].is_array(), "the click starts a draft");
+    let out = u.frame_output(vec![]);
+    // The pin's bubble, its corner at the spot (its colour still fades in as the pin appears).
+    let pin = out
+        .shapes
+        .iter()
+        .find(|s| matches!(&s.shape, egui::Shape::Rect(r) if (r.rect.min - pos2(at.x, at.y - 28.0)).length() < 1.5 && (r.rect.width() - 28.0).abs() < 0.5))
+        .expect("the draft pin is drawn");
+    assert!(pin.clip_rect.max.x <= side + 0.5, "clipped at the player's edge: {:?}", pin.clip_rect);
 }
 
 #[test]

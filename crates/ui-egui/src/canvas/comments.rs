@@ -1113,6 +1113,13 @@ pub(crate) fn screen_of(doc: &figcraft_doc::Document, c: &Comment) -> Option<Nod
         .find(|f| doc.node(*f).is_some_and(|n| n.visible) && doc.world_bounds(*f).is_some_and(|b| b.contains(figcraft_geom::Point::new(x, y))))
 }
 
+/// The frame a thread's row names: in the presenter the screen it is on (a frame inside a section,
+/// not the section), in the editor its top-level frame or section.
+pub(crate) fn row_frame_name(doc: &figcraft_doc::Document, c: &Comment, presenter: bool) -> Option<String> {
+    let on = if presenter { screen_of(doc, c) } else { cc::frame_of(doc, c) };
+    on.and_then(|f| doc.node(f)).map(|n| n.name.clone())
+}
+
 /// A thread's row in the Comments panel's list.
 pub(crate) fn row_id(thread: u64) -> Id {
     Id::unique(("comment_row", thread))
@@ -1244,8 +1251,8 @@ fn threads(app: &mut FigApp, ui: &mut Ui, frames: Option<&[NodeId]>) -> Option<u
         ui.painter().with_clip_rect(clip).galley(clip.min, body, t.text);
         // The thread's frame and page, replies, state.
         let mut meta = Vec::new();
-        if let Some(f) = cc::frame_of(&doc, c).and_then(|f| doc.node(f)) {
-            meta.push(f.name.clone());
+        if let Some(name) = row_frame_name(&doc, c, frames.is_some()) {
+            meta.push(name);
         }
         if !by_page && c.page != page {
             meta.push(doc.node(c.page).map(|n| n.name.clone()).unwrap_or_default());
@@ -1332,6 +1339,8 @@ pub fn presenter(app: &mut FigApp, ctx: &egui::Context, frame: NodeId, place: cr
         egui::Area::new(Id::unique("present_comment_draft_pin")).order(egui::Order::Foreground).fixed_pos(r.min).interactable(false).show(
             ctx,
             |ui| {
+                // Cut at the edge of the view, as the other pins are.
+                ui.set_clip_rect(clip);
                 let (rr, _) = ui.allocate_exact_size(r.size(), Sense::hover());
                 ui.painter().rect_filled(rr, BUBBLE, ACCENT);
                 ui.painter().circle_filled(rr.center(), 3.0, crate::theme::ACCENT_ON);
