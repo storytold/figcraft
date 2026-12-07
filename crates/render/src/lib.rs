@@ -23,6 +23,7 @@ pub mod paint;
 pub mod pattern;
 mod resample;
 pub mod retained;
+pub mod shader;
 pub mod shadow;
 
 pub use dots::Dots;
@@ -825,6 +826,8 @@ mod retained_tests;
 mod rtl_list_tests;
 #[cfg(test)]
 mod section_tone_tests;
+#[cfg(test)]
+mod shader_tests;
 #[cfg(test)]
 mod shadow_silhouette_tests;
 #[cfg(test)]

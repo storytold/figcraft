@@ -829,6 +829,21 @@ fn a_boolean_groups_corner_radius_round_trips() {
 }
 
 #[test]
+fn a_shader_effect_is_left_out_with_a_warning_and_the_others_kept() {
+    let mut doc = Document::new("t");
+    let page = doc.first_page().unwrap();
+    let r = doc.create(page, NodeKind::Rectangle, "R", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let (shadow, blur) = (Effect::drop_shadow(), Effect::of_type("layerBlur").unwrap());
+    doc.get_mut(r).unwrap().effects = vec![shadow.clone(), Effect::shader(), blur.clone()];
+    let (bytes, warnings) = export(&doc, None).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("shader")), "{warnings:?}");
+    let (back, _) = import(&bytes, "x").unwrap();
+    let n = back.nodes().find(|n| n.name == "R").unwrap();
+    let kinds: Vec<&str> = n.effects.iter().map(Effect::label).collect();
+    assert_eq!(kinds, vec![shadow.label(), blur.label()], "the rest keep their order");
+}
+
+#[test]
 fn round_trip_keeps_the_details() {
     let doc = generate(3);
     let (back, warnings) = round_trip(&doc, "seed 3");

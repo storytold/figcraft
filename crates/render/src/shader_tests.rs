@@ -1,0 +1,110 @@
+//! Shader effect: a generated pattern between two colours over the layer's pixels, in the layer's
+//! own coordinates (stable under pans, moving with the layer), turned by its angle.
+
+use figcraft_color::{Color, Paint};
+use figcraft_doc::{Document, Effect, EffectKind, NodeId, NodeKind, Shader, ShaderPattern};
+
+use super::*;
+
+/// A mid-grey 100 × 100 rectangle at (50, 50) with shader `s`.
+fn square(s: Shader) -> (Document, NodeId) {
+    let mut d = Document::new("shader");
+    let p = d.first_page().unwrap();
+    let r = d.create(p, NodeKind::Rectangle, "R", 50.0, 50.0, 100.0, 100.0).unwrap();
+    let n = d.get_mut(r).unwrap();
+    n.fills = vec![Paint::solid(Color::from_hex("808080").unwrap())];
+    n.effects = vec![Effect { kind: EffectKind::Shader(s), visible: true }];
+    (d, r)
+}
+
+/// Opaque red to opaque blue, so every pixel of the square shows the pattern alone.
+fn opaque(pattern: ShaderPattern) -> Shader {
+    Shader { pattern, color: Color::from_hex("FF0000").unwrap(), secondary: Color::from_hex("0000FF").unwrap(), ..Shader::default() }
+}
+
+/// The page on a transparent 200 × 200 view whose top-left is page `origin`.
+fn render_at(d: &Document, id: NodeId, origin: (f64, f64)) -> Pixmap {
+    let mut pix = Pixmap::new(200, 200).unwrap();
+    render_nodes_into(d, &[id], &View { origin, scale: 1.0, width: 200, height: 200 }, &mut pix);
+    pix
+}
+
+fn px(p: &Pixmap, x: u32, y: u32) -> [u8; 4] {
+    let i = ((y * p.width() + x) * 4) as usize;
+    [p.data()[i], p.data()[i + 1], p.data()[i + 2], p.data()[i + 3]]
+}
+
+#[test]
+fn every_pattern_spans_both_colours_on_the_layer_alone() {
+    for pattern in ShaderPattern::ALL {
+        let (d, r) = square(opaque(pattern));
+        let p = render_at(&d, r, (0.0, 0.0));
+        let inside: Vec<[u8; 4]> = (52..148).flat_map(|y| (52..148).map(move |x| (x, y))).map(|(x, y)| px(&p, x, y)).collect();
+        // Mostly red somewhere, mostly blue somewhere, and no grey left showing through.
+        assert!(inside.iter().any(|c| c[0] > 200 && c[2] < 55), "{pattern:?}: no red");
+        assert!(inside.iter().any(|c| c[2] > 200 && c[0] < 55), "{pattern:?}: no blue");
+        assert!(inside.iter().all(|c| c[1] < 10 && c[3] == 255), "{pattern:?}: grey shows");
+        // Outside the layer stays empty.
+        for (x, y) in [(40, 100), (160, 100), (100, 40), (100, 160)] {
+            assert_eq!(px(&p, x, y)[3], 0, "{pattern:?} at ({x}, {y})");
+        }
+    }
+}
+
+#[test]
+fn the_pattern_moves_with_the_layer_and_stays_put_when_panning() {
+    let (mut d, r) = square(opaque(ShaderPattern::Plasma));
+    let a = render_at(&d, r, (0.0, 0.0));
+    // Panning by whole pixels shows the same pixels, moved.
+    let b = render_at(&d, r, (7.0, 3.0));
+    for (x, y) in [(60, 60), (90, 75), (130, 131)] {
+        assert_eq!(px(&a, x, y), px(&b, x - 7, y - 3), "pan at ({x}, {y})");
+    }
+    // Moving the layer by a part of a period takes its pattern along.
+    d.get_mut(r).unwrap().transform = figcraft_geom::Affine::translate((61.0, 55.0));
+    let moved = render_at(&d, r, (0.0, 0.0));
+    for (x, y) in [(60, 60), (90, 75), (130, 131)] {
+        assert_eq!(px(&a, x, y), px(&moved, x + 11, y + 5), "move at ({x}, {y})");
+    }
+}
+
+#[test]
+fn waves_run_across_the_angle() {
+    // At 0° the bands are upright: the colour changes along a row and not down a column; at 90°
+    // the other way round.
+    let changes = |p: &Pixmap, across: bool| {
+        (60..140).filter(|&k| if across { px(p, k, 100) != px(p, k + 1, 100) } else { px(p, 100, k) != px(p, 100, k + 1) }).count()
+    };
+    let (d, r) = square(opaque(ShaderPattern::Waves));
+    let upright = render_at(&d, r, (0.0, 0.0));
+    let (d, r) = square(Shader { angle: 90.0, ..opaque(ShaderPattern::Waves) });
+    let turned = render_at(&d, r, (0.0, 0.0));
+    assert!(changes(&upright, true) > changes(&upright, false), "upright bands");
+    assert!(changes(&turned, false) > changes(&turned, true), "turned bands");
+}
+
+#[test]
+fn a_larger_scale_draws_wider_bands() {
+    let bands = |scale: f64| {
+        let (d, r) = square(Shader { scale, ..opaque(ShaderPattern::Waves) });
+        let p = render_at(&d, r, (0.0, 0.0));
+        // Flips between mostly red and mostly blue along a row.
+        let red = |x: u32| px(&p, x, 100)[0] > px(&p, x, 100)[2];
+        (52..147).filter(|&x| red(x) != red(x + 1)).count()
+    };
+    assert!(bands(10.0) > bands(40.0), "{} vs {}", bands(10.0), bands(40.0));
+}
+
+#[test]
+fn hostile_values_draw_without_crashing() {
+    for (scale, angle) in [(f64::NAN, f64::NAN), (f64::INFINITY, 1e308), (0.0, -1e300), (-5.0, 0.0), (1e300, f64::NEG_INFINITY)] {
+        for pattern in ShaderPattern::ALL {
+            let (d, r) = square(Shader { scale, angle, ..opaque(pattern) });
+            let p = render_at(&d, r, (0.0, 0.0));
+            assert_eq!(px(&p, 100, 100)[3], 255, "{pattern:?} {scale} {angle}");
+        }
+    }
+    // Clear colours leave the layer as it was.
+    let (d, r) = square(Shader { color: Color::TRANSPARENT, secondary: Color::TRANSPARENT, ..Shader::default() });
+    assert_eq!(px(&render_at(&d, r, (0.0, 0.0)), 100, 100), [128, 128, 128, 255]);
+}

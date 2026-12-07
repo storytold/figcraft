@@ -612,10 +612,12 @@ Carried over from the ROADMAP's "Shipped so far" (2026-10-10). The test count th
   that sees the whole backdrop, inside clipping frames, faded groups and masks too; both blurs
   uniform or progressive (the radius ramps between two points, dragged on the canvas); noise in
   mono, duo and multi colour with grain size, density and blend mode; texture with clip to shape;
+  shader (a generated pattern over the layer: waves, rings, swirl or plasma between two colours,
+  with scale and angle, in the layer's own coordinates);
   glass with light angle and intensity, refraction, depth, dispersion, frost and splay (a thick lens
   bending towards the shape's core, its light a line on the bevel, matched to the reference tool on
   synthetic files); the same in
-  PNG, PDF and SVG exports, SVG embedding renders of noise grains, texture, progressive and
+  PNG, PDF and SVG exports, SVG embedding renders of noise grains, texture, shader, progressive and
   background blur and glass); corner radii with
   smoothing; constraints; auto layout (horizontal, vertical, wrap, grid; hug/fill/fixed; min/max;
   absolute children); layout grids; export settings; prototype interactions, flows and transitions;
@@ -667,6 +669,7 @@ Carried over from the ROADMAP's "Shipped so far" (2026-10-10). The test count th
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-07 | minor | #860: Effects gain a Shader: a generated pattern (waves, rings, swirl or plasma) between two colours over the layer's pixels, with scale and angle, in the layer's own coordinates so it moves, turns and scales with the layer. Picked from the effect type menu in the Design panel and set through `effect.add` / `effect.set`; drawn on the canvas and in PNG, PDF and SVG exports; Inspect lists it; generated CSS and `.fig` export leave it out with a note. Custom shader code is not supported. Numbers unchanged. Tests: `shader_tests`, `effects_tests`. |
 | 2026-12-06 | patch | M4, #3086: flattening a rectangle or frame with per-side stroke weights kept the weights on the vector, so the Stroke panel showed T/R/B/L fields the canvas ignores (a vector draws one weight all round); flattening and editing the shape's path now drop them, and the panel shows the per-side fields only on rectangles, frames and the other layers that draw them. Numbers unchanged. Tests: `flatten_stroke_tests`. |
 | 2026-12-06 | patch | M4, #3062: a copy event that comes with Alt and Shift held (the browser, or a desktop shell that sends one) ran Copy properties, so Alt+Shift+Cmd/Ctrl+C never copied SVG there; the keymap now picks the copy event's command from the keys held (Copy properties, Copy as PNG or SVG), and a key press in the same frame runs it only once. Numbers unchanged. Tests: `web_clipboard_tests`. |
 | 2026-12-05 | patch | M5, #3049: a presented frame was drawn from a texture at the screen's density but placed off the device-pixel grid and stretched by its rounded-up sides, so linear filtering blurred text and edges at 100%; it, its view-sized detail and its overlays now land on whole device pixels at their texture's size, as the canvas's images do. Numbers unchanged. Tests: `present::tests`. |

@@ -658,6 +658,83 @@ impl Texture {
     }
 }
 
+/// The pattern a shader effect draws: a smooth value between its two colours at every point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ShaderPattern {
+    /// Parallel bands, across the layer at the shader's angle.
+    #[default]
+    Waves,
+    /// Rings around the layer's centre.
+    Rings,
+    /// Arms turning round the layer's centre.
+    Swirl,
+    /// Overlapping waves in several directions.
+    Plasma,
+}
+
+impl ShaderPattern {
+    pub const ALL: [ShaderPattern; 4] = [ShaderPattern::Waves, ShaderPattern::Rings, ShaderPattern::Swirl, ShaderPattern::Plasma];
+    pub fn label(self) -> &'static str {
+        match self {
+            ShaderPattern::Waves => "Waves",
+            ShaderPattern::Rings => "Rings",
+            ShaderPattern::Swirl => "Swirl",
+            ShaderPattern::Plasma => "Plasma",
+        }
+    }
+}
+
+/// A generated pattern over the layer's pixels, from `color` to `secondary`, in the layer's own
+/// coordinates: it moves, turns and scales with the layer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Shader {
+    pub pattern: ShaderPattern,
+    /// One period of the pattern (document units).
+    pub scale: f64,
+    /// The pattern's turn about the layer's centre, in degrees clockwise.
+    pub angle: f64,
+    /// Where the pattern is lowest, with its opacity.
+    pub color: Color,
+    /// Where the pattern is highest, with its opacity.
+    pub secondary: Color,
+    pub blend: BlendMode,
+}
+
+impl Default for Shader {
+    fn default() -> Self {
+        Self {
+            pattern: ShaderPattern::Waves,
+            scale: 32.0,
+            angle: 0.0,
+            color: Color::new(0.2, 0.3, 1.0, 0.5),
+            secondary: Color::new(1.0, 0.35, 0.6, 0.5),
+            blend: BlendMode::Normal,
+        }
+    }
+}
+
+impl Shader {
+    /// The smallest and largest period drawn (document units).
+    pub const SCALE_RANGE: (f64, f64) = (0.5, 10_000.0);
+
+    /// The values made safe to draw: the scale within [`Self::SCALE_RANGE`], the angle turned
+    /// into -180–180 and colours sanitised (non-finite numbers at their defaults).
+    pub fn sanitized(&self) -> Shader {
+        let d = Shader::default();
+        let (lo, hi) = Self::SCALE_RANGE;
+        Shader {
+            pattern: self.pattern,
+            scale: if self.scale.is_finite() { self.scale.clamp(lo, hi) } else { d.scale },
+            angle: if self.angle.is_finite() { wrap_degrees(self.angle) } else { d.angle },
+            color: self.color.sanitized(),
+            secondary: self.secondary.sanitized(),
+            blend: self.blend,
+        }
+    }
+}
+
 /// Glass: the backdrop seen through a pane whose curved edges bend it, split its colours and catch
 /// the light, optionally frosted.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -863,6 +940,8 @@ pub enum EffectKind {
     Texture(Texture),
     /// The backdrop through curved glass.
     Glass(Glass),
+    /// A generated pattern over the layer.
+    Shader(Shader),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -879,7 +958,7 @@ fn yes() -> bool {
 
 impl Effect {
     /// Effect types in the order the Design panel lists them: (label, type name).
-    pub const TYPES: [(&str, &str); 7] = [
+    pub const TYPES: [(&str, &str); 8] = [
         ("Drop shadow", "dropShadow"),
         ("Inner shadow", "innerShadow"),
         ("Layer blur", "layerBlur"),
@@ -887,6 +966,7 @@ impl Effect {
         ("Noise", "noise"),
         ("Texture", "texture"),
         ("Glass", "glass"),
+        ("Shader", "shader"),
     ];
 
     fn of(kind: EffectKind) -> Self {
@@ -913,6 +993,9 @@ impl Effect {
     pub fn glass() -> Self {
         Self::of(EffectKind::Glass(Glass::default()))
     }
+    pub fn shader() -> Self {
+        Self::of(EffectKind::Shader(Shader::default()))
+    }
 
     /// A new effect of a type named like `dropShadow`, `drop shadow` or `DROP_SHADOW` (`blur` is
     /// a layer blur), with its defaults.
@@ -925,6 +1008,7 @@ impl Effect {
             "noise" => Self::noise(),
             "texture" => Self::texture(),
             "glass" => Self::glass(),
+            "shader" => Self::shader(),
             _ => return None,
         })
     }
@@ -938,6 +1022,7 @@ impl Effect {
             EffectKind::Noise(_) => "Noise",
             EffectKind::Texture(_) => "Texture",
             EffectKind::Glass(_) => "Glass",
+            EffectKind::Shader(_) => "Shader",
         }
     }
     /// How far outside the node's bounds this effect can paint (a shadow's spread at a sharp
@@ -972,12 +1057,14 @@ impl Effect {
             _ => None,
         }
     }
-    /// The effect's colour (`secondary`: a duo noise's second colour), if it has one.
+    /// The effect's colour (`secondary`: a duo noise's or a shader's second colour), if it has one.
     pub fn color(&self, secondary: bool) -> Option<Color> {
         match (&self.kind, secondary) {
             (EffectKind::DropShadow(s) | EffectKind::InnerShadow(s), false) => Some(s.color),
             (EffectKind::Noise(n), false) => Some(n.color),
             (EffectKind::Noise(n), true) => Some(n.secondary),
+            (EffectKind::Shader(s), false) => Some(s.color),
+            (EffectKind::Shader(s), true) => Some(s.secondary),
             _ => None,
         }
     }
@@ -987,6 +1074,8 @@ impl Effect {
             (EffectKind::DropShadow(s) | EffectKind::InnerShadow(s), false) => Some(&mut s.color),
             (EffectKind::Noise(n), false) => Some(&mut n.color),
             (EffectKind::Noise(n), true) => Some(&mut n.secondary),
+            (EffectKind::Shader(s), false) => Some(&mut s.color),
+            (EffectKind::Shader(s), true) => Some(&mut s.secondary),
             _ => None,
         }
     }
