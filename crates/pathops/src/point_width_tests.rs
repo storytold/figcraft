@@ -148,6 +148,77 @@ fn two_points_at_one_place_keep_their_own_joins() {
 }
 
 #[test]
+fn a_one_sided_corner_turns_with_its_points_join_at_that_sides_width() {
+    // Right, then down: the outer corner is on the left (-y) side, 15 wide; the right side is 5.
+    let mut n = net(&[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0)], false);
+    let plain = n.clone();
+    let path = n.stroke_path();
+    let p = props(WidthProfile { points: vec![WidthPoint::from_sides(0.0, 3.0, 1.0), WidthPoint::from_sides(1.0, 3.0, 1.0)] }.sanitized());
+    let base = stroke_outline_of(&path, &p, false, Some(&plain));
+    // Points beside the outer corner, then everywhere else.
+    let outer = |x: f64, y: f64| x > 100.0 && y < 0.0;
+    for (join, inside) in [
+        // A quarter disc of radius 15: wider than the right side (5) or the mean (10).
+        (StrokeJoin::Round, &(|x: f64, y: f64| Point::new(x, y).distance(Point::new(100.0, 0.0)) < 15.0) as &dyn Fn(f64, f64) -> bool),
+        // Cut from (100, -15) to (115, 0).
+        (StrokeJoin::Bevel, &|x: f64, y: f64| (x - 100.0) - y < 15.0),
+    ] {
+        n.vertices[1].join = Some(join);
+        let s = stroke_outline_of(&path, &p, false, Some(&n));
+        let mut checked = 0;
+        for (x, y) in grid(-10.0, -25.0, 125.0, 110.0) {
+            if outer(x, y) {
+                if x - 100.0 > 0.3 && -y > 0.3 && x < 114.7 && y > -14.7 {
+                    let r = Point::new(x, y).distance(Point::new(100.0, 0.0));
+                    let edge = if join == StrokeJoin::Round { (r - 15.0).abs() } else { ((x - 100.0) - y - 15.0).abs() / std::f64::consts::SQRT_2 };
+                    if edge > 0.3 {
+                        assert_eq!(covers(&s, x, y), inside(x, y), "{join:?} at ({x}, {y})");
+                        checked += 1;
+                    }
+                } else if x >= 115.3 || y <= -15.3 {
+                    assert!(!covers(&s, x, y), "{join:?} at ({x}, {y})");
+                }
+            } else {
+                assert_eq!(covers(&s, x, y), covers(&base, x, y), "{join:?} unchanged at ({x}, {y})");
+            }
+        }
+        assert!(checked > 300, "{checked}");
+        assert!(covers(&s, 106.0, -6.0) && !covers(&s, 113.0, -13.0), "{join:?} cuts the 15 × 15 miter");
+        // Past the mean width (10): the outer side's 15 sets the corner.
+        assert_eq!(covers(&s, 112.0, -6.0), join == StrokeJoin::Round);
+        assert!(covers(&base, 113.0, -13.0), "the layer mitres it");
+    }
+}
+
+#[test]
+fn a_styled_path_past_the_sample_budget_is_refused_before_flattening_it_all() {
+    use crate::width::{StyledRun, run_line_with_limit, variable_outline_runs};
+    // One big curve flattens to far more than 8 samples: refused while flattening.
+    let mut curve = BezPath::new();
+    curve.move_to((0.0, 0.0));
+    curve.curve_to((0.0, 1_000.0), (1_000.0, 1_000.0), (1_000.0, 0.0));
+    let joins = [None, Some(StrokeJoin::Round)];
+    assert!(run_line_with_limit(&curve, &joins, 8).is_none());
+    assert!(run_line_with_limit(&curve, &joins, 40_000).is_some());
+    // More elements than the budget: refused up front.
+    let mut long = BezPath::new();
+    long.move_to((0.0, 0.0));
+    for i in 1..=50 {
+        long.line_to((i as f64, (i % 2) as f64));
+    }
+    assert!(run_line_with_limit(&long, &[Some(StrokeJoin::Bevel); 51], 10).is_none());
+    // A styled run longer than the stroke's budget gives no outline (the caller strokes it
+    // uniformly), as without point styles.
+    let mut huge = BezPath::new();
+    huge.move_to((0.0, 0.0));
+    for i in 1..=40_001 {
+        huge.line_to((i as f64, (i % 2) as f64));
+    }
+    let run = StyledRun { path: &huge, caps: [StrokeCap::None; 2], joins: vec![Some(StrokeJoin::Round); 40_002] };
+    assert!(variable_outline_runs(&[run], 10.0, &props(WidthProfile::uniform()), &WidthProfile::uniform()).is_none());
+}
+
+#[test]
 fn a_points_own_arrowhead_follows_the_width_at_its_end() {
     // All on the right (+y), twice the weight: 20 wide from y = 0 to 20, its middle at y = 10.
     let mut n = net(&[(0.0, 0.0), (100.0, 0.0)], false);

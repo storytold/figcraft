@@ -359,9 +359,18 @@ pub(crate) fn variable_outline_runs(runs: &[StyledRun], width: f64, props: &Stro
 /// keep their own joins. `None` when the path is not one subpath ending a segment at each of
 /// `joins`' points, or too long.
 fn run_line(path: &BezPath, joins: &[Option<StrokeJoin>]) -> Option<(Polyline, Vec<(usize, StrokeJoin)>)> {
-    if !figcraft_geom::measure::finite_path(path) {
+    run_line_with_limit(path, joins, MAX_WIDTH_SAMPLES)
+}
+
+/// [`run_line`] with at most `limit` samples, as [`polylines`] bounds them: a path with more
+/// elements than that is refused before anything is flattened, and a curve stops flattening as
+/// soon as the samples pass it.
+pub(crate) fn run_line_with_limit(path: &BezPath, joins: &[Option<StrokeJoin>], limit: usize) -> Option<(Polyline, Vec<(usize, StrokeJoin)>)> {
+    if !figcraft_geom::measure::finite_path(path) || path.elements().len() > limit {
         return None;
     }
+    // Every sample counts, also those too close to the last one to keep.
+    let mut count = 0usize;
     let mut line = Polyline::default();
     let push = |line: &mut Polyline, p: Point| match (line.points.last(), line.lengths.last()) {
         (Some(&last), Some(&len)) => {
@@ -380,6 +389,10 @@ fn run_line(path: &BezPath, joins: &[Option<StrokeJoin>]) -> Option<(Polyline, V
     let mut ends: Vec<usize> = Vec::with_capacity(joins.len());
     let (mut start, mut pen) = (Point::ZERO, Point::ZERO);
     for (i, el) in path.elements().iter().enumerate() {
+        count += 1;
+        if count > limit {
+            return None;
+        }
         match *el {
             PathEl::MoveTo(p) if i == 0 => {
                 (start, pen) = (p, p);
@@ -391,11 +404,25 @@ fn run_line(path: &BezPath, joins: &[Option<StrokeJoin>]) -> Option<(Polyline, V
                 pen = p;
             }
             PathEl::QuadTo(_, end) | PathEl::CurveTo(_, _, end) => {
+                // The element itself was counted above; its flattened pieces count from here.
+                count -= 1;
+                let mut over = false;
                 kurbo::flatten([PathEl::MoveTo(pen), *el], FLATTEN_TOL, |f| {
+                    if over {
+                        return;
+                    }
                     if let PathEl::LineTo(q) = f {
+                        count += 1;
+                        if count > limit {
+                            over = true;
+                            return;
+                        }
                         push(&mut line, q);
                     }
                 });
+                if over {
+                    return None;
+                }
                 pen = end;
             }
             PathEl::ClosePath => {
@@ -403,9 +430,6 @@ fn run_line(path: &BezPath, joins: &[Option<StrokeJoin>]) -> Option<(Polyline, V
                 line.closed = line.points.len() >= 3;
                 continue;
             }
-        }
-        if line.points.len() > MAX_WIDTH_SAMPLES {
-            return None;
         }
         ends.push(line.points.len().saturating_sub(1));
     }
