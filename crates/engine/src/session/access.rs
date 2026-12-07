@@ -96,7 +96,7 @@ impl Session {
         ds.revision += 1;
         // A table cell picked with a click lasts only while the selection stays put.
         if moved {
-            self.tool.table_cell = None;
+            self.tool.table_pick = Default::default();
         }
     }
 

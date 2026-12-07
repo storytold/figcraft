@@ -165,6 +165,10 @@ impl Session {
             self.set_tool(ToolId::Move);
             return Ok(());
         }
+        // Cells picked in the selected table are let go before the table is deselected.
+        if self.table_escape() {
+            return Ok(());
+        }
         let sel = self.selection();
         if let Some(f) = self.ds()?.focused()
             && (sel.is_empty() || sel == [f])

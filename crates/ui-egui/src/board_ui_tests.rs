@@ -462,7 +462,7 @@ fn the_bars_colours_go_on_the_picked_cell_or_the_whole_table() {
     let (a, b) = (cell_of(&u, 1, 1), cell_of(&u, 1, 0));
     let at = u.app.to_screen(240.0, 60.0);
     click(&mut u, at);
-    assert_eq!(figcraft_engine::board_table::active_cell(&u.app.session), Some(a));
+    assert_eq!(figcraft_engine::board_table::active_cells(&u.app.session), [a]);
     let blue = swatch(&mut u);
     click(&mut u, blue);
     assert!(filled(&u, a) && !filled(&u, b), "only the picked cell");
@@ -471,10 +471,55 @@ fn the_bars_colours_go_on_the_picked_cell_or_the_whole_table() {
     click(&mut u, off);
     click(&mut u, at);
     assert_eq!(u.app.session.selection(), [t]);
-    assert_eq!(figcraft_engine::board_table::active_cell(&u.app.session), None);
+    assert!(figcraft_engine::board_table::active_cells(&u.app.session).is_empty());
     let blue = swatch(&mut u);
     click(&mut u, blue);
     assert!(filled(&u, b), "the whole table");
+}
+
+/// Several cells of a table: Shift-click picks a range, Cmd/Ctrl-click one more, the bar colours
+/// them all in one undo step, and Escape lets them go.
+#[test]
+fn shift_and_cmd_clicks_pick_several_cells_for_the_bars_colours() {
+    let mut u = board();
+    let t = id(&u.app.run("board.table", json!({"rows": 3, "columns": 3, "x": 0, "y": 0})).unwrap());
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    u.frame(vec![]);
+    let cell = |u: &Ui, r: usize, c: usize| {
+        let d = u.app.session.doc().unwrap();
+        let row = d.node(t).unwrap().children[r];
+        d.node(row).unwrap().children[c]
+    };
+    let filled = |u: &Ui, n: NodeId| !u.app.session.doc().unwrap().node(n).unwrap().fills.is_empty();
+    let picked = |u: &Ui| figcraft_engine::board_table::active_cells(&u.app.session);
+    // In the middle of the cell, however tall the fonts make its row.
+    let click_with = |u: &mut Ui, (r, c): (usize, usize), mods: Modifiers| {
+        let n = cell(u, r, c);
+        let mid = u.app.session.doc().unwrap().world_bounds(n).unwrap().center();
+        let p = u.app.to_screen(mid.x, mid.y);
+        u.frame_with(vec![Event::PointerMoved(p)], mods);
+        for pressed in [true, false] {
+            u.frame_with(vec![Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: mods }], mods);
+        }
+        u.frame_with(vec![], Modifiers::NONE);
+    };
+    click_with(&mut u, (0, 0), Modifiers::NONE);
+    click_with(&mut u, (1, 1), Modifiers::SHIFT);
+    let range = vec![cell(&u, 0, 0), cell(&u, 0, 1), cell(&u, 1, 0), cell(&u, 1, 1)];
+    assert_eq!((u.app.session.selection(), picked(&u)), (vec![t], range.clone()));
+    click_with(&mut u, (2, 2), Modifiers::COMMAND);
+    assert_eq!((u.app.session.selection(), picked(&u).len()), (vec![t], 5));
+    let tree = u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
+    let b = tree.iter().map(|(_, n)| n).find(|n| n.label() == Some("Blue")).and_then(|n| n.bounds()).unwrap();
+    click(&mut u, pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32));
+    assert!(range.iter().all(|c| filled(&u, *c)) && filled(&u, cell(&u, 2, 2)));
+    assert!(!filled(&u, cell(&u, 0, 2)) && !filled(&u, cell(&u, 2, 0)), "only the picked cells");
+    // Escape lets the cells go; the table stays selected.
+    press(&mut u, Key::Escape, Modifiers::NONE);
+    assert_eq!((u.app.session.selection(), picked(&u)), (vec![t], vec![]));
+    u.app.run("edit.undo", json!({}));
+    assert!(!filled(&u, cell(&u, 0, 0)) && !filled(&u, cell(&u, 2, 2)), "one undo step");
 }
 
 /// Moving a selected connector's end with the mouse: it snaps to a side, and with Cmd/Ctrl held it

@@ -397,8 +397,8 @@ fn color_part(app: &mut FigApp, ui: &mut Ui, mut x: f32, cy: f32, t: &Tokens, li
         }
         paint_choice(ui.painter(), r, &Mark::Color(*c), t.icon);
         if resp.clicked() {
-            let cell = figcraft_engine::board_table::active_cell(&app.session);
-            app.run("board.setColor", cell.map_or(json!({"color": name}), |c| json!({"ids": [c], "color": name})));
+            let cells = figcraft_engine::board_table::active_cells(&app.session);
+            app.run("board.setColor", if cells.is_empty() { json!({"color": name}) } else { json!({"ids": cells, "color": name}) });
         }
         x += SWATCH + GAP;
     }
