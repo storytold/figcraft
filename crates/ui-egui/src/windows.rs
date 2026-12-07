@@ -296,6 +296,9 @@ fn exchange(app: &mut FigApp, p: &mut Pane) {
     std::mem::swap(&mut app.ui.property_copy, &mut p.ui.property_copy);
     std::mem::swap(&mut app.ui.quit, &mut p.ui.quit);
     std::mem::swap(&mut app.ui.dark, &mut p.ui.dark);
+    // The UI language is the app's: every window, a new one too, mirrors while it reads right to
+    // left, and all of them follow a change of language made in any one.
+    std::mem::swap(&mut app.ui.mirrored, &mut p.ui.mirrored);
     std::mem::swap(&mut app.canvas, &mut p.canvas);
     std::mem::swap(&mut app.worker, &mut p.worker);
     std::mem::swap(&mut app.field_focus, &mut p.field_focus);
