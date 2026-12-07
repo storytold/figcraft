@@ -2528,6 +2528,13 @@ Pass the returned target list to:
   colors row's style picker offers, as for `variable.bind`. With `library` (an enabled library's id,
   name or path) the variable is one that library publishes, copied in linked and read-only in the
   same undo step, as `selection.applyColorStyle` does with a library style.
+- `selection.createColorVariable {targets, collection?, name?, description?}` to make a color
+  variable of the solid color the targets share and bind it to them, as
+  `selection.bindColorVariable` does, in one undo step. It goes in `collection` (a local
+  collection's id or name), else the file's first local collection, else a new collection made in
+  the same step; it is named `name`, else the next free `Color n` in that collection, and holds the
+  color, alpha included, in every mode. It returns `{id, collection}`. Gradients and other paints,
+  a name the collection already has, and targets that no longer share one paint are refused.
 - `selection.detachColor {targets}` to unlink the color style and the color variable of those
   slots, keeping their values.
 

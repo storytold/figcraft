@@ -400,6 +400,8 @@ enum Act {
     Apply(Key),
     Bind(crate::variable_ui::Pick),
     Create,
+    /// Make a colour variable of a Selection colors row's paint and bind it there.
+    CreateVariable,
     Detach,
     Edit(String),
     Back,
@@ -827,7 +829,21 @@ fn listing(app: &FigApp, ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut 
                 }
             }
         }
-        if !colors.is_empty() {
+        // A Selection colors row of one solid paint can make a colour variable of it, even before
+        // the file has any.
+        let can_create_var = p.colors.as_ref().is_some_and(|targets| selection_colors::create_variable_refusal(doc, targets).is_none());
+        if can_create_var {
+            ui.add_space(6.0);
+            let (r, _) = ui.allocate_exact_size(vec2(W, 24.0), Sense::hover());
+            let text = Rect::from_min_max(r.min, pos2(r.max.x - 26.0, r.max.y));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(text).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+                caption(ui, tr("Color variables"));
+            });
+            if menu_icon(ui, Rect::from_min_size(pos2(r.max.x - 24.0, r.min.y), vec2(24.0, 24.0)), Icon::Plus, tr("Create variable"), false).clicked()
+            {
+                out.act = Some(Act::CreateVariable);
+            }
+        } else if !colors.is_empty() {
             ui.add_space(6.0);
             caption(ui, tr("Color variables"));
         }
@@ -1394,6 +1410,16 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
             if let Some(id) = made.as_ref().and_then(|v| v["id"].as_str()) {
                 p.query.clear();
                 p.edit = Some(Editing { id: id.to_string(), name, description: String::new(), focus: true });
+            }
+        }
+        Some(Act::CreateVariable) => {
+            // The new variable ("Color n" in the file's first collection) is bound to the row and
+            // listed as the one in use; it is renamed or moved in the Variables window.
+            if let Some(targets) = &colors
+                && app.run("selection.createColorVariable", json!({"targets": targets})).is_some()
+            {
+                p.query.clear();
+                p.reveal = true;
             }
         }
         Some(Act::Edit(id)) => p.edit = doc.style(&id).map(editing),
