@@ -536,6 +536,59 @@ fn a_copy_whose_image_is_missing_or_damaged_comes_back_without_it() {
         let next = crash_and_recover(r, &root);
         assert_eq!(rectangles(next.doc().unwrap()), 2, "the document comes back, its image layer too");
         assert!(!next.doc().unwrap().images.contains_key(&hash), "{damage}: left out");
+        assert!(next.message.as_deref().is_some_and(|m| m.contains("missing or damaged")), "{damage}: the app says so: {:?}", next.message);
         let _ = std::fs::remove_dir_all(&root);
     }
+}
+
+/// `s` with a second unsaved document holding the same image as the first.
+fn two_documents_sharing_an_image(root: &std::path::Path) -> (Session, String) {
+    let mut s = edited();
+    let (hash, _) = place_image(&mut s, root);
+    s.execute("file.new", &json!({})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    assert_eq!(place_image(&mut s, root).0, hash);
+    (s, hash)
+}
+
+#[test]
+fn documents_sharing_an_image_write_it_once_even_at_the_same_time() {
+    let root = root("image-shared");
+    let (s, hash) = two_documents_sharing_an_image(&root);
+    let mut r = Recovery::start(&root).unwrap();
+    // Both copies are written on threads of their own at once.
+    r.write(&s, false);
+    // Wait for them.
+    r.write(&s, true);
+    assert_eq!(copy_count(&root), 2);
+    assert_eq!(r.image_writes(), 1, "one write of the shared image");
+    assert!(root.join(std::process::id().to_string()).join("images").join(&hash).is_file());
+    r.finish();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_image_goes_once_no_copy_uses_it() {
+    let root = root("image-reclaim");
+    let (mut s, hash) = two_documents_sharing_an_image(&root);
+    let mut r = Recovery::start(&root).unwrap();
+    r.write(&s, true);
+    let image = root.join(std::process::id().to_string()).join("images").join(&hash);
+    // One of them is saved: the other's copy still uses the image.
+    s.docs[0].mark_saved();
+    r.write(&s, true);
+    assert_eq!(copy_count(&root), 1);
+    assert!(image.is_file());
+    // Then the other is closed without saving: nothing needs the image any more.
+    s.execute("file.close", &json!({"index": 1, "force": true})).unwrap();
+    r.write(&s, true);
+    assert_eq!(copy_count(&root), 0);
+    assert!(!image.exists(), "the image goes with the last copy that used it");
+    // Edited again, the document's copy writes it again.
+    s.execute("shape.rectangle", &json!({"x": 40, "y": 0, "width": 4, "height": 4})).unwrap();
+    r.write(&s, true);
+    assert!(image.is_file());
+    assert_eq!(r.image_writes(), 2);
+    r.finish();
+    let _ = std::fs::remove_dir_all(&root);
 }

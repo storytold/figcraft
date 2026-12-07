@@ -11,9 +11,10 @@
 //!
 //! A copy leaves out the images whose keys are content hashes: they are written once per run
 //! beside the copies, as `Recovery/<pid>/images/<hash>`, when a copy first needs them, so each
-//! copy after that writes only the document, its versions and its branches (#3180). The next start
-//! puts them back into each copy before opening it; an image that is missing or doesn't match its
-//! hash is left out, and the document says so when it opens.
+//! copy after that writes only the document, its versions and its branches (#3180). An image goes
+//! once no copy uses it (its documents saved or closed). The next start puts them back into each
+//! copy before opening it; an image that is missing or doesn't match its hash is left out, and the
+//! app says so.
 //!
 //! A document that is one of your online files has a note beside its copy (`<uid>.online`, written
 //! after the copy it describes): the server, the file's id, and who the app was in the file with
@@ -30,7 +31,7 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
 use figcraft_engine::branches::{needs_copy, recovery_copy, stamp};
@@ -66,8 +67,102 @@ pub struct Recovery {
     next: f64,
     /// Copies of online files from earlier runs, kept until their outcome is known.
     waiting: Vec<Waiting>,
-    /// The images this run wrote to its [`IMAGES`] folder: never written again.
-    images: Arc<Mutex<HashSet<String>>>,
+    /// The images beside this run's copies.
+    images: Arc<Images>,
+}
+
+/// The images beside a run's copies, in its [`IMAGES`] folder: each written once, while a copy
+/// (on disk or being written) uses it, and removed once none does.
+struct Images {
+    dir: PathBuf,
+    state: Mutex<ImagesState>,
+    /// Signalled when an image's write ends.
+    written_one: Condvar,
+}
+
+#[derive(Default)]
+struct ImagesState {
+    /// The images on disk.
+    written: HashSet<String>,
+    /// The images being written (one writer each; the others wait for it).
+    writing: HashSet<String>,
+    /// The images each document's copies use: the one on disk and the one being written.
+    used: HashMap<u64, HashSet<String>>,
+    /// How many images were written (tests).
+    #[cfg(test)]
+    writes: usize,
+}
+
+impl Images {
+    fn new(dir: PathBuf) -> Self {
+        Self { dir, state: Mutex::default(), written_one: Condvar::new() }
+    }
+
+    fn state(&self) -> MutexGuard<'_, ImagesState> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A copy of document `uid` about to be written uses `hashes` (as well as the copy on disk).
+    fn claim(&self, uid: u64, hashes: impl IntoIterator<Item = String>) {
+        self.state().used.entry(uid).or_default().extend(hashes);
+    }
+
+    /// The copy of document `uid` on disk now uses only `hashes`.
+    fn settle_copy(&self, uid: u64, hashes: HashSet<String>) {
+        self.state().used.insert(uid, hashes);
+    }
+
+    /// Make sure image `hash` (claimed first) is on disk: written unless it is there, or waiting for
+    /// the copy that is writing it.
+    fn ensure(&self, hash: &str, image: &figcraft_engine::doc::ImageData, copy: &Path) -> std::io::Result<()> {
+        let mut state = self.state();
+        loop {
+            if state.written.contains(hash) {
+                return Ok(());
+            }
+            if !state.writing.contains(hash) {
+                break;
+            }
+            state = self.written_one.wait(state).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        state.writing.insert(hash.to_string());
+        drop(state);
+        let result = write_image(&self.dir, hash, image, copy);
+        let mut state = self.state();
+        state.writing.remove(hash);
+        if result.is_ok() {
+            state.written.insert(hash.to_string());
+            #[cfg(test)]
+            {
+                state.writes += 1;
+            }
+        }
+        drop(state);
+        self.written_one.notify_all();
+        result
+    }
+
+    /// Document `uid` has no copy any more: remove the images no other copy uses.
+    fn release(&self, uid: u64) {
+        let mut state = self.state();
+        state.used.remove(&uid);
+        let unused: Vec<String> = state.written.iter().filter(|h| !state.used.values().any(|u| u.contains(*h))).cloned().collect();
+        for hash in unused {
+            let file = self.dir.join(&hash);
+            match std::fs::remove_file(&file) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => log::warn!("recovery: can't remove {}: {error}", file.display()),
+                _ => {
+                    state.written.remove(&hash);
+                }
+            }
+        }
+    }
+
+    /// How many images were written (tests).
+    #[cfg(test)]
+    fn writes(&self) -> usize {
+        self.state().writes
+    }
 }
 
 /// The state of the copy of one document: only a write that succeeded counts as a copy.
@@ -103,11 +198,13 @@ impl Copy {
 }
 
 /// A dropped copy's removal: when dropped, waits for its write in flight, then removes the copy and
-/// its note, so the write can't bring them back.
+/// its note, so the write can't bring them back, and the images only it used.
 struct Cleanup {
     flight: Option<JoinHandle<bool>>,
     path: PathBuf,
     note: PathBuf,
+    uid: u64,
+    images: Arc<Images>,
 }
 
 impl Drop for Cleanup {
@@ -117,6 +214,7 @@ impl Drop for Cleanup {
         }
         settle(std::fs::remove_file(&self.path), &self.path);
         settle(std::fs::remove_file(&self.note), &self.note);
+        self.images.release(self.uid);
     }
 }
 
@@ -165,7 +263,8 @@ impl Recovery {
                     return None;
                 }
             };
-            Some(Self { dir, _lock: lock, written: HashMap::new(), stale: Vec::new(), next: 0.0, waiting: Vec::new(), images: Arc::default() })
+            let images = Arc::new(Images::new(dir.join(IMAGES)));
+            Some(Self { dir, _lock: lock, written: HashMap::new(), stale: Vec::new(), next: 0.0, waiting: Vec::new(), images })
         })
     }
 
@@ -229,14 +328,16 @@ impl Recovery {
     }
 
     /// Drop document `uid`'s copy: a write in flight is cancelled, and the copy is removed once it
-    /// ended (on a helper thread unless `wait`), so the write can't bring it back.
-    fn cancel_in_flight(stale: &mut Vec<(u64, JoinHandle<()>)>, uid: u64, mut w: Copy, path: PathBuf, note: PathBuf, wait: bool) {
+    /// ended (on a helper thread unless `wait`), so the write can't bring it back; then the images
+    /// only it used.
+    fn cancel_in_flight(&mut self, uid: u64, mut w: Copy, path: PathBuf, note: PathBuf, wait: bool) {
+        let stale = &mut self.stale;
         let flight = w.flight.take();
         let finished = flight.as_ref().is_none_or(|f| f.2.is_finished());
         if let Some((_, cancel, _)) = &flight {
             cancel.store(true, Ordering::Release);
         }
-        let cleanup = Cleanup { flight: flight.map(|(_, _, h)| h), path, note };
+        let cleanup = Cleanup { flight: flight.map(|(_, _, h)| h), path, note, uid, images: Arc::clone(&self.images) };
         if wait || finished {
             drop(cleanup);
         // A helper that can't start drops the cleanup, which then runs here.
@@ -252,7 +353,7 @@ impl Recovery {
             let note = path.with_extension(ONLINE);
             if !needs_copy(s, d) {
                 if let Some(w) = self.written.remove(&d.uid) {
-                    Self::cancel_in_flight(&mut self.stale, d.uid, w, path, note, wait);
+                    self.cancel_in_flight(d.uid, w, path, note, wait);
                 }
                 continue;
             }
@@ -285,14 +386,14 @@ impl Recovery {
                 s.online_of(d.uid).map(|(server, file, at)| format!("{server}\n{file}\n{} {} {} {}", at.session, at.client_id, at.seq, at.secret));
             let cancel = Arc::new(AtomicBool::new(false));
             let cancel_bg = Arc::clone(&cancel);
-            let (images, kept) = (self.dir.join(IMAGES), Arc::clone(&self.images));
+            let (images, uid) = (Arc::clone(&self.images), d.uid);
             let job = move || {
                 if cancel_bg.load(Ordering::Acquire) {
                     settle(std::fs::remove_file(&path), &path);
                     settle(std::fs::remove_file(&note), &note);
                     return false;
                 }
-                if !write_atomic(&path, &doc, &versions, &branches, &images, &kept) {
+                if !write_atomic(&path, uid, &doc, &versions, &branches, &images) {
                     return false;
                 }
                 if cancel_bg.load(Ordering::Acquire) {
@@ -334,7 +435,7 @@ impl Recovery {
             if let Some(w) = self.written.remove(&uid) {
                 let path = self.dir.join(format!("{uid}.figcraft"));
                 let note = self.dir.join(format!("{uid}.{ONLINE}"));
-                Self::cancel_in_flight(&mut self.stale, uid, w, path, note, wait);
+                self.cancel_in_flight(uid, w, path, note, wait);
             }
         }
     }
@@ -349,6 +450,12 @@ impl Recovery {
     #[cfg(test)]
     pub fn copying(&self, uid: u64) -> bool {
         self.written.get(&uid).is_some_and(|w| w.flight.is_some())
+    }
+
+    /// Test hook: how many images this run wrote beside its copies.
+    #[cfg(test)]
+    pub fn image_writes(&self) -> usize {
+        self.images.writes()
     }
 
     /// Quitting: a normal quit ([`finish`](Self::finish)) when the unsaved-changes question was
@@ -460,36 +567,30 @@ fn rejoin_online(file: &Path, s: &mut Session) -> Option<u64> {
     s.execute("collab.recoverFile", &params).ok()?.get("session")?.as_u64()
 }
 
-/// Write `doc` with its version history and branches to `path` through a temporary file, its
-/// images keyed by content hash in the folder `images` beside it (those in `kept` are there
-/// already); false when it couldn't be written (the copy before it is still there).
-fn write_atomic(
-    path: &Path,
-    doc: &figcraft_engine::doc::Document,
-    versions: &[Version],
-    branches: &[Branch],
-    images: &Path,
-    kept: &Mutex<HashSet<String>>,
-) -> bool {
+/// Write document `uid`'s `doc` with its version history and branches to `path` through a
+/// temporary file, its images keyed by content hash in `images` beside it (each written once);
+/// false when it couldn't be written (the copy before it is still there).
+fn write_atomic(path: &Path, uid: u64, doc: &figcraft_engine::doc::Document, versions: &[Version], branches: &[Branch], images: &Images) -> bool {
     let Ok(copy) = figcraft_format::save_bytes_images_beside(doc, versions, branches) else { return false };
-    let lock_kept = || kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Claimed before they are looked for, so they aren't removed meanwhile.
+    images.claim(uid, copy.images.keys().cloned());
     // The images first: a copy never lists an image that isn't on disk yet.
     for (hash, image) in &copy.images {
-        if lock_kept().contains(hash) {
-            continue;
-        }
-        if let Err(error) = write_image(images, hash, image, path) {
-            log::warn!("recovery: can't write image {hash} in {}: {error}", images.display());
+        if let Err(error) = images.ensure(hash, image, path) {
+            log::warn!("recovery: can't write image {hash} in {}: {error}", images.dir.display());
             return false;
         }
-        lock_kept().insert(hash.clone());
     }
     let tmp = path.with_extension("tmp");
     if write_private(&tmp, &copy.archive).is_err() {
         settle(std::fs::remove_file(&tmp), &tmp);
         return false;
     }
-    std::fs::rename(&tmp, path).is_ok()
+    let renamed = std::fs::rename(&tmp, path).is_ok();
+    if renamed {
+        images.settle_copy(uid, copy.images.into_keys().collect());
+    }
+    renamed
 }
 
 /// Write `image` as `<hash>` in the folder `images` through a temporary file named after the copy
@@ -513,29 +614,36 @@ fn write_image(images: &Path, hash: &str, image: &figcraft_engine::doc::ImageDat
 }
 
 /// Put the images `copy` keeps beside it (in the folder `images`) back into it, so it opens as any
-/// other copy; false when that failed (the copy is left as it was).
-fn join_images(copy: &Path, images: &Path) -> bool {
+/// other copy. Returns how many of its images were missing or damaged and are left out; `None`
+/// when that failed (the copy is left as it was).
+fn join_images(copy: &Path, images: &Path) -> Option<usize> {
     let tmp = copy.with_extension("tmp");
-    let joined = (|| -> Result<bool, String> {
+    let joined = (|| -> Result<Option<usize>, String> {
         let source = BufReader::new(File::open(copy).map_err(|e| e.to_string())?);
         let mut out = BufWriter::new(create_private(&tmp).map_err(|e| e.to_string())?);
-        if !figcraft_format::join_images_beside(source, |hash| read_image(&images.join(hash)), &mut out).map_err(|e| e.to_string())? {
-            return Ok(false);
-        }
+        let Some(left_out) =
+            figcraft_format::join_images_beside(source, |hash| read_image(&images.join(hash)), &mut out).map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
         out.into_inner().map_err(|e| e.error().to_string())?;
         std::fs::rename(&tmp, copy).map_err(|e| e.to_string())?;
-        Ok(true)
+        for hash in &left_out {
+            log::warn!("recovery: image {hash} of {} is missing or damaged: it is left out", copy.display());
+        }
+        Ok(Some(left_out.len()))
     })();
     match joined {
-        Ok(true) => true,
-        Ok(false) => {
+        Ok(Some(left_out)) => Some(left_out),
+        // It holds its images itself.
+        Ok(None) => {
             settle(std::fs::remove_file(&tmp), &tmp);
-            true
+            Some(0)
         }
         Err(error) => {
             log::warn!("recovery: can't put the images back into {}: {error}", copy.display());
             settle(std::fs::remove_file(&tmp), &tmp);
-            false
+            None
         }
     }
 }
@@ -645,6 +753,8 @@ pub fn recover_all(root: &Path, s: &mut Session) -> Recovered {
             }
         }));
     }
+    // Images that were missing or damaged beside their copies.
+    let mut lost = 0;
     for (path, lock) in free {
         let lock = Arc::new(lock);
         let files: Vec<PathBuf> = std::fs::read_dir(&path).into_iter().flatten().flatten().map(|f| f.path()).collect();
@@ -652,9 +762,12 @@ pub fn recover_all(root: &Path, s: &mut Session) -> Recovered {
             if f.extension().is_some_and(|e| e == "tmp") {
                 // A copy cut off mid-write; the one before it is still there.
                 settle(std::fs::remove_file(f), f);
-            } else if f.extension().is_none_or(|e| e != "figcraft") || join_images(f, &path.join(IMAGES)) {
+            } else if f.extension().is_some_and(|e| e == "figcraft") {
                 // A copy whose images can't be put back stays as it is, for the next start.
-                open(f, Some(&lock), s);
+                if let Some(left_out) = join_images(f, &path.join(IMAGES)) {
+                    lost += left_out;
+                    open(f, Some(&lock), s);
+                }
             }
         }
         // The notes go with their copies (one whose copy stays, stays with it).
@@ -669,6 +782,13 @@ pub fn recover_all(root: &Path, s: &mut Session) -> Recovered {
             settle(std::fs::remove_file(&lock_file), &lock_file);
             settle(std::fs::remove_dir(&path), &path);
         }
+    }
+    // The documents open without them: the app says so.
+    if lost > 0 {
+        s.message = Some(match lost {
+            1 => "Recovered documents: an image was missing or damaged and is left out".to_string(),
+            n => format!("Recovered documents: {n} images were missing or damaged and are left out"),
+        });
     }
     out
 }

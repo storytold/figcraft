@@ -27,9 +27,11 @@ fn with_history() -> (Document, Vec<Version>, String, String) {
     (doc, vec![Version::new("v1", "Before", "", 1, Arc::new(older))], own, old)
 }
 
-fn join(copy: &[u8], images: &BTreeMap<String, Vec<u8>>) -> Option<Vec<u8>> {
+/// The joined archive and the images left out of it (`None`: the copy lists none).
+fn join(copy: &[u8], images: &BTreeMap<String, Vec<u8>>) -> Option<(Vec<u8>, Vec<String>)> {
     let mut out = Cursor::new(Vec::new());
-    join_images_beside(Cursor::new(copy), |hash| images.get(hash).cloned(), &mut out).unwrap().then(|| out.into_inner())
+    let left_out = join_images_beside(Cursor::new(copy), |hash| images.get(hash).cloned(), &mut out).unwrap()?;
+    Some((out.into_inner(), left_out))
 }
 
 fn bytes_of(images: &BTreeMap<String, ImageData>) -> BTreeMap<String, Vec<u8>> {
@@ -45,7 +47,8 @@ fn the_archive_leaves_its_images_out_and_joining_puts_them_back() {
     let image_bytes: usize = split.images.values().map(|i| i.bytes().unwrap().len()).sum();
     assert!(split.archive.len() + image_bytes / 2 < whole.len(), "the images aren't in the archive");
 
-    let joined = join(&split.archive, &bytes_of(&split.images)).expect("the archive lists its images");
+    let (joined, left_out) = join(&split.archive, &bytes_of(&split.images)).expect("the archive lists its images");
+    assert!(left_out.is_empty());
     let loaded = load_bytes_with_versions(&joined).unwrap();
     assert!(loaded.issues.is_empty(), "{:?}", loaded.issues);
     assert_eq!(loaded.doc.images.get(&own).and_then(ImageData::bytes), doc.images.get(&own).and_then(ImageData::bytes));
@@ -62,7 +65,12 @@ fn missing_or_altered_images_are_left_out_and_reported() {
     let mut images = bytes_of(&split.images);
     images.remove(&old);
     images.insert(own.clone(), png(99));
-    let loaded = load_bytes_with_versions(&join(&split.archive, &images).unwrap()).unwrap();
+    let (joined, mut left_out) = join(&split.archive, &images).unwrap();
+    left_out.sort();
+    let mut expected = vec![own.clone(), old.clone()];
+    expected.sort();
+    assert_eq!(left_out, expected, "the caller learns what was left out");
+    let loaded = load_bytes_with_versions(&joined).unwrap();
     assert!(!loaded.doc.images.contains_key(&own), "bytes that don't match their hash aren't taken");
     assert!(loaded.issues.iter().any(|i| i.contains(&own)), "{:?}", loaded.issues);
     assert!(loaded.versions[0].images().is_empty());
@@ -79,17 +87,16 @@ fn list_entries_that_name_no_image_are_skipped() {
     let copy = z.finish().unwrap().into_inner();
     let mut asked = Vec::new();
     let mut out = Cursor::new(Vec::new());
-    assert!(
-        join_images_beside(
-            Cursor::new(&copy),
-            |h| {
-                asked.push(h.to_string());
-                Some(b"x".to_vec())
-            },
-            &mut out
-        )
-        .unwrap()
-    );
+    let left_out = join_images_beside(
+        Cursor::new(&copy),
+        |h| {
+            asked.push(h.to_string());
+            Some(b"x".to_vec())
+        },
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(left_out, Some(Vec::new()));
     assert_eq!(asked, std::slice::from_ref(&hash));
     let names: Vec<String> = zip::ZipArchive::new(Cursor::new(out.into_inner())).unwrap().file_names().map(|n| n.unwrap().into_owned()).collect();
     assert_eq!(names.iter().filter(|n| n.starts_with("images/")).collect::<Vec<_>>(), [&format!("images/{hash}")]);

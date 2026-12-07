@@ -56,14 +56,14 @@ pub fn save_bytes_images_beside(doc: &Document, versions: &[Version], branches: 
 }
 
 /// Write `copy` to `out` with the images it lists put back, each read with `image(hash)`.
-/// Returns false, writing nothing, when `copy` has no list (it holds its images itself).
-/// Listed images that `image` doesn't have, or whose bytes don't hash to their key, are left out;
-/// so are list entries that don't name an image member.
+/// Returns the hashes of the listed images that were left out because `image` doesn't have them
+/// or their bytes don't hash to their key; `None`, writing nothing, when `copy` has no list (it
+/// holds its images itself). List entries that don't name an image member are skipped.
 pub fn join_images_beside<R: Read + Seek, W: Write + Seek>(
     copy: R,
     mut image: impl FnMut(&str) -> Option<Vec<u8>>,
     out: W,
-) -> Result<bool, FormatError> {
+) -> Result<Option<Vec<String>>, FormatError> {
     let mut source = ZipArchive::new(copy).map_err(|e| FormatError::Corrupt(e.to_string()))?;
     let list = match source.by_name(IMAGES_BESIDE) {
         Ok(entry) => {
@@ -74,7 +74,7 @@ pub fn join_images_beside<R: Read + Seek, W: Write + Seek>(
             }
             serde_json::from_slice::<List>(&bytes).map_err(|e| FormatError::Corrupt(format!("{IMAGES_BESIDE}: {e}")))?
         }
-        Err(zip::result::ZipError::FileNotFound) => return Ok(false),
+        Err(zip::result::ZipError::FileNotFound) => return Ok(None),
         Err(e) => return Err(FormatError::Corrupt(e.to_string())),
     };
     let mut z = ZipWriter::new(out);
@@ -88,18 +88,22 @@ pub fn join_images_beside<R: Read + Seek, W: Write + Seek>(
         names.insert(name);
         z.raw_copy_file(entry).map_err(io_err)?;
     }
+    let mut left_out = Vec::new();
     for name in list.images {
         let Some(hash) = image_member_key(&name) else { continue };
         if names.contains(&name) {
             continue;
         }
-        let Some(bytes) = image(hash).filter(|b| crate::image_hash(b) == hash) else { continue };
+        let Some(bytes) = image(hash).filter(|b| crate::image_hash(b) == hash) else {
+            left_out.push(hash.to_string());
+            continue;
+        };
         version_store::write_stored_bytes(&mut z, &name, &bytes)?;
         names.insert(name);
     }
     let mut out = z.finish().map_err(io_err)?;
     out.flush().map_err(io_err)?;
-    Ok(true)
+    Ok(Some(left_out))
 }
 
 /// The content hash an image member `name` is kept under (`None` for any other member).
