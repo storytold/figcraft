@@ -373,7 +373,7 @@ fn dashed(kind: NodeKind, dashes: Vec<f64>) -> String {
 #[test]
 fn a_dash_offset_survives_export_and_import() {
     for kind in [NodeKind::Rectangle, NodeKind::Line] {
-        for offset in [3.0, 13.0, -4.0] {
+        for offset in [3.0, 13.0, -4.0, -5.0, 15.0] {
             let mut d = Document::new("dash offset");
             let p = d.first_page().unwrap();
             let h = if kind == NodeKind::Line { 0.0 } else { 60.0 };

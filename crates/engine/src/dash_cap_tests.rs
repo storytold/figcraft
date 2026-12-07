@@ -118,3 +118,28 @@ fn dash_offset_and_corners_set_save_inspect_and_copy() {
     let fresh = line(&mut s);
     assert_eq!(stroke(&s, a), stroke(&s, fresh), "back to the defaults");
 }
+
+/// An instance scaled with the Scale tool still follows its main's stroke when the main's dash
+/// offset doesn't come back exactly from scaling there and back: the offset the scale made is no
+/// override of its own.
+#[test]
+fn a_scaled_instance_follows_its_mains_dashed_stroke() {
+    for (offset, factor) in [(0.7, 0.3), (0.1, 3.0), (1.3, 0.7), (2.9, 1.1)] {
+        let mut s = Session::new();
+        let f = id_of(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 40, "height": 40})).unwrap()["id"]).unwrap();
+        let r = id_of(&s.execute("shape.rectangle", &json!({"parent": f, "x": 5, "y": 5, "width": 30, "height": 30})).unwrap()["id"]).unwrap();
+        s.execute("node.set", &json!({"id": r, "props": {"strokes": ["#000000"], "dashes": [3, 2], "dashOffset": offset}})).unwrap();
+        let main = id_of(&s.execute("component.create", &json!({"ids": [f]})).unwrap()["id"]).unwrap();
+        let inst = id_of(&s.execute("instance.create", &json!({"component": main, "x": 100, "y": 0})).unwrap()["id"]).unwrap();
+        s.execute("transform.scale", &json!({"ids": [inst], "factor": factor})).unwrap();
+        s.execute("node.set", &json!({"id": r, "props": {"strokeWeight": 3}})).unwrap();
+        let d = s.doc().unwrap();
+        let layer = d.node(d.node(inst).unwrap().children[0]).unwrap();
+        assert!(
+            (layer.stroke.weight - 3.0 * factor).abs() < 1e-9,
+            "{offset} × {factor}: the new weight at the instance's scale, not {}",
+            layer.stroke.weight
+        );
+        assert!((layer.stroke.dash_offset - offset * factor).abs() < 1e-9, "{offset} × {factor}: {}", layer.stroke.dash_offset);
+    }
+}

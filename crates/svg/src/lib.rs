@@ -132,6 +132,12 @@ fn dashed_pieces(path: BezPath, k: &figcraft_doc::StrokeProps) -> Vec<DashPiece>
     };
     let piece = |sub: BezPath| {
         let (dashes, offset) = figcraft_pathops::width::subpath_dash_layout(&sub, &pattern, k);
+        let open = !matches!(sub.elements().last(), Some(figcraft_geom::kurbo::PathEl::ClosePath));
+        let total: f64 = dashes.iter().sum();
+        // An open line with no offset written starts half a dash in when it is read back (as it
+        // draws without one), so one that starts on the pattern's start says so: a whole pattern
+        // in, which draws the same.
+        let offset = if open && num(offset) == "0" && dashes.first().is_some_and(|d| *d > 0.0) && total > 0.0 { total } else { offset };
         DashPiece { d: path_d(&sub), dasharray: Some(list(&dashes)), dashoffset: (offset > 0.0).then(|| num(offset)) }
     };
     figcraft_geom::split_subpaths(&path).into_iter().map(piece).collect()

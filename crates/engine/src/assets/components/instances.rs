@@ -439,7 +439,7 @@ pub(super) fn sync_instance_from(doc: &mut Document, inst: NodeId, before: Optio
 }
 
 /// Drop the overrides of instance `inst`'s layers, back at their main's scale, that only the
-/// scale made: sizes, places, stroke weights and corner radii equal to their main layer's in
+/// scale made: sizes, places, stroke weights, dashes and corner radii equal to their main layer's in
 /// `shown` (the document the instance was scaled in).
 fn drop_scale_overrides(doc: &mut Document, inst: NodeId, shown: &Document) {
     let near = |a: f64, b: f64| (a - b).abs() <= 1e-6 * b.abs().max(1.0);
@@ -463,11 +463,13 @@ fn drop_scale_overrides(doc: &mut Document, inst: NodeId, shown: &Document) {
         stroke.weight = src.stroke.weight;
         stroke.sides = src.stroke.sides;
         stroke.dashes = src.stroke.dashes.clone();
+        stroke.dash_offset = src.stroke.dash_offset;
         if l.strokes == src.strokes
             && stroke == src.stroke
             && near(l.stroke.weight, src.stroke.weight)
             && sides
             && all_near(&l.stroke.dashes, &src.stroke.dashes)
+            && near(l.stroke.dash_offset, src.stroke.dash_offset)
         {
             drop.push("strokes");
         }
