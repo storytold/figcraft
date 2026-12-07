@@ -102,6 +102,10 @@ pub(super) fn player(p: &mut Presenter, ui: &mut Ui, rect: Rect, now: f64, chrom
     {
         crate::repaint_in(&ctx, due.min(60.0));
     }
+    // And for the next frame of a Motion timeline playing.
+    if let Some(due) = p.next_timeline_frame() {
+        crate::repaint_in(&ctx, due);
+    }
     // And for the soonest mouse trigger waiting out its delay.
     if let Some(due) = p.waiting.iter().map(|w| w.due - now).reduce(f64::min) {
         crate::repaint_in(&ctx, due.clamp(0.0, 60.0));

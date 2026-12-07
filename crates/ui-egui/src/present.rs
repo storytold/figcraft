@@ -19,6 +19,8 @@
 //! actual size; Z cycles them); a prototype bigger than the window pans. Scrolling keeps its
 //! momentum after a drag or the wheel lets go ([`fling_axis`]), and a drag past the end of a
 //! scroll range stretches ([`rubber_band`]) and springs back on release.
+//!
+//! A page's Motion timeline plays on the display copy from when a screen shows (`timeline`).
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -51,6 +53,7 @@ mod media;
 mod navigate;
 mod player;
 mod scroll;
+mod timeline;
 mod transition;
 
 #[cfg(test)]
@@ -336,6 +339,8 @@ pub struct Presenter {
     bar_thumb: Option<(NodeId, usize, egui::TextureHandle)>,
     arrived: f64,
     delays_fired: HashSet<(NodeId, usize)>,
+    /// The frame each Motion timeline shown is at (root, frame index): a new one is a new revision.
+    timeline_frames: Vec<(NodeId, u64)>,
     /// Video layers whose playback an action changed (videos start over when a screen shows).
     media: HashMap<NodeId, media::Media>,
     /// How many times each video trigger (layer, interaction) had come round at the last look.
@@ -439,6 +444,7 @@ impl Presenter {
             bar_thumb: None,
             arrived: -1.0,
             delays_fired: HashSet::new(),
+            timeline_frames: Vec::new(),
             media: HashMap::new(),
             media_seen: HashMap::new(),
             swapped: HashMap::new(),
@@ -548,3 +554,6 @@ mod tests;
 
 #[cfg(test)]
 mod touch_tests;
+
+#[cfg(test)]
+mod timeline_tests;

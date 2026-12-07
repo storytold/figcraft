@@ -93,16 +93,20 @@ impl Presenter {
         }
     }
 
-    /// The player's document with scroll offsets applied and the presented frame sized to the
-    /// device's screen (cached per revision).
+    /// The player's document with the Motion timelines shown at the player's clock, scroll offsets
+    /// applied and the presented frame sized to the device's screen (cached per revision; a
+    /// timeline's next frame is a new one).
     pub(crate) fn display(&mut self) -> Option<Document> {
+        self.step_timelines();
         if let Some((r, d)) = &self.display
             && *r == self.rev
         {
             return Some(d.clone());
         }
         let doc = self.doc.as_ref()?;
-        let mut d = apply_scroll(doc, &self.scroll);
+        // The timeline first: scrolling then moves the animated layers with their frame.
+        let animated = self.animate(doc);
+        let mut d = apply_scroll(animated.as_ref().unwrap_or(doc), &self.scroll);
         if let Some(vp) = self.screen(doc) {
             fit_viewport(&mut d, self.current, vp);
         }
@@ -134,6 +138,7 @@ impl Presenter {
             "hotspotFlash": self.flash_until > self.clock,
             "waiting": self.waiting.len(),
             "videos": self.media_json(),
+            "timelines": self.timelines_json(),
             "inspect": self.view.inspect,
             "inspected": self.inspected,
             "hideUi": self.view.hide_ui,

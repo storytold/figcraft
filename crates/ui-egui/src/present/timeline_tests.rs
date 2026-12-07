@@ -1,0 +1,120 @@
+//! The Motion timeline played in the player: on the display copy, from when the screen shows, at
+//! the timeline's fps, looping or holding its end, and left behind on navigating away.
+
+use figcraft_doc::anim::motion::{AnimProperty, AnimValue, TimelineSettings};
+use figcraft_geom::Vec2 as GVec2;
+
+use super::timeline::timeline_frame;
+use super::*;
+use crate::present_tests::{Ui as Harness, id};
+
+/// Screen A holding "Card" (keyed to slide x 0 → 100 and fade 1 → 0 over the first second), and
+/// screen B; the page's timeline is `settings`.
+fn animated(settings: TimelineSettings) -> (Document, NodeId, NodeId, NodeId) {
+    let mut d = Document::new("motion");
+    let page = d.first_page().unwrap();
+    let a = d.create(page, NodeKind::Frame, "A", 0.0, 0.0, 300.0, 400.0).unwrap();
+    let b = d.create(page, NodeKind::Frame, "B", 400.0, 0.0, 300.0, 400.0).unwrap();
+    let card = d.create(a, NodeKind::Rectangle, "Card", 0.0, 20.0, 50.0, 50.0).unwrap();
+    let n = d.node_mut(card).unwrap();
+    let pos = n.motion.ensure_track(AnimProperty::Position);
+    pos.set_key(0, AnimValue::Vec2(GVec2::new(0.0, 20.0)), None);
+    pos.set_key(1000, AnimValue::Vec2(GVec2::new(100.0, 20.0)), None);
+    let op = n.motion.ensure_track(AnimProperty::Opacity);
+    op.set_key(0, AnimValue::Scalar(1.0), None);
+    op.set_key(1000, AnimValue::Scalar(0.0), None);
+    d.timelines.insert(page, settings);
+    (d, a, b, card)
+}
+
+/// The card's left edge and opacity as the player shows it at `secs` on its clock.
+fn card_at(p: &mut Presenter, card: NodeId, secs: f64) -> (f64, f32) {
+    p.clock = secs;
+    let d = p.display().unwrap();
+    (d.world_bounds(card).unwrap().x0, d.node(card).unwrap().opacity)
+}
+
+/// Equal up to the evaluation's single-precision rounding.
+fn close(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-4
+}
+
+#[test]
+fn the_timeline_steps_on_its_fps_and_loops_or_holds_its_end() {
+    let s = TimelineSettings { duration_ms: 1000, fps: 10, looping: false };
+    assert_eq!(timeline_frame(&s, 0.0).0, 0);
+    let (frame, t, next) = timeline_frame(&s, 250.0);
+    assert_eq!(frame, 2);
+    assert!(close(t, 200.0), "on the 100 ms grid: {t}");
+    assert!(close(next.unwrap(), 0.05), "the next frame is due at 300 ms");
+    assert!(close(timeline_frame(&s, 300.0).1, 300.0), "a clock on a boundary shows that frame");
+    let (end, t, next) = timeline_frame(&s, 5000.0);
+    assert!(close(t, 1000.0) && next.is_none(), "held at the end, nothing more to draw");
+    assert_eq!(timeline_frame(&s, 9000.0).0, end, "no new frame after the end");
+    let looping = TimelineSettings { looping: true, ..s };
+    let (_, t, next) = timeline_frame(&looping, 1250.0);
+    assert!(close(t, 200.0) && next.is_some(), "a loop starts over: {t}");
+    assert!(close(timeline_frame(&looping, f64::NAN).1, 0.0), "a broken clock is the start");
+}
+
+#[test]
+fn a_presented_frame_plays_its_keyframes_from_when_it_shows() {
+    let (d, a, _, card) = animated(TimelineSettings { duration_ms: 1000, fps: 10, looping: false });
+    let source = Arc::new(d);
+    let mut p = Presenter::new(a);
+    p.sync(&source, 2.0);
+    assert_eq!(card_at(&mut p, card, 2.0), (0.0, 1.0), "it starts at the first keyframe");
+    let (x, o) = card_at(&mut p, card, 2.55);
+    assert!(close(x, 50.0) && (o - 0.5).abs() < 1e-6, "half-way at 500 ms (the frame of 550 ms at 10 fps): {x}, {o}");
+    assert_eq!(card_at(&mut p, card, 2.59).0, x, "the same frame until the next one is due");
+    let next = card_at(&mut p, card, 2.6).0;
+    assert!(close(next, 60.0), "the next frame at 600 ms: {next}");
+    assert_eq!(card_at(&mut p, card, 9.0), (100.0, 0.0), "a timeline that doesn't loop holds its end");
+    assert_eq!(p.next_timeline_frame(), None, "and asks for no more frames");
+    let file = source.node(card).unwrap();
+    assert_eq!((file.transform.as_coeffs()[4], file.opacity), (0.0, 1.0), "the file doesn't change");
+    let inspected = p.inspect()["timelines"].clone();
+    assert_eq!(inspected, json!([{"root": a, "timeMs": 1000.0, "loop": false}]));
+}
+
+#[test]
+fn a_looping_timeline_repeats_and_navigating_away_stops_it() {
+    let (d, a, b, card) = animated(TimelineSettings { duration_ms: 1000, fps: 20, looping: true });
+    let mut p = Presenter::new(a);
+    p.sync(&Arc::new(d), 0.0);
+    assert!(close(card_at(&mut p, card, 0.25).0, 25.0));
+    assert!(close(card_at(&mut p, card, 1.25).0, 25.0), "a second later it is there again");
+    assert!(p.next_timeline_frame().is_some_and(|s| s > 0.0 && s <= 0.05), "the next frame at 20 fps");
+    p.go(b, Transition::Instant, 0.0, Easing::Linear, 3.0, true, false);
+    p.clock = 3.5;
+    p.display();
+    assert_eq!(p.next_timeline_frame(), None, "nothing animates on B");
+    assert_eq!(p.inspect()["timelines"], json!([]));
+    p.go(a, Transition::Instant, 0.0, Easing::Linear, 4.0, true, false);
+    assert_eq!(card_at(&mut p, card, 4.0).0, 0.0, "back on A it starts over");
+    assert!(close(card_at(&mut p, card, 4.5).0, 50.0));
+}
+
+#[test]
+fn presenting_plays_the_timeline_frame_by_frame() {
+    let mut s = figcraft_engine::Session::new();
+    let ex = |s: &mut figcraft_engine::Session, cmd: &str, p: Value| s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd} {p}: {e}"));
+    let a = id(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 300, "height": 400, "name": "A"})));
+    let card = id(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 20, "width": 50, "height": 50, "parent": a})));
+    ex(&mut s, "motion.keyframe", json!({"ids": [card], "property": "Opacity", "time": 0, "value": {"Scalar": 1.0}}));
+    ex(&mut s, "motion.keyframe", json!({"ids": [card], "property": "Opacity", "time": 1000, "value": {"Scalar": 0.0}}));
+    ex(&mut s, "motion.timeline", json!({"duration": 1000, "fps": 30, "loop": true}));
+    let mut u = Harness::new(s);
+    u.run("proto.present", json!({"start": a}));
+    let shown = |u: &Harness| u.app.inspect()["presenter"]["timelines"][0]["timeMs"].as_f64().unwrap();
+    u.frames(3, Vec::new);
+    let early = shown(&u);
+    u.frames(30, Vec::new);
+    let later = shown(&u);
+    assert!(later > early, "it plays on: {early} → {later}");
+    u.frames(40, Vec::new);
+    assert!(shown(&u) < later, "past its end a looping timeline starts over: {later} → {}", shown(&u));
+    let opacity = u.app.ui.present.as_mut().unwrap().display().unwrap().node(card).unwrap().opacity;
+    assert!(opacity < 1.0, "the presented layer fades: {opacity}");
+    assert_eq!(u.app.session.doc().unwrap().node(card).unwrap().opacity, 1.0, "the file doesn't change");
+}
