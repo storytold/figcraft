@@ -122,3 +122,35 @@ fn scrolling_frames_are_reported() {
     ex(&mut s, "node.set", json!({"ids": [a], "props": {"overflow": "vertical"}}));
     assert!(ex(&mut s, "file.exportPrototypeHtml", json!({}))["warnings"].to_string().contains("scrolling"));
 }
+
+#[test]
+fn after_delays_follow_their_link_once_the_screen_has_shown() {
+    let mut s = Session::new();
+    let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 200, "name": "Splash"})));
+    let b = idv(&ex(&mut s, "frame.create", json!({"x": 200, "y": 0, "width": 100, "height": 200, "name": "Home"})));
+    let inner = idv(&ex(&mut s, "shape.rectangle", json!({"x": 210, "y": 10, "width": 20, "height": 20, "parent": b})));
+    ex(&mut s, "proto.interaction.add", json!({"id": a, "trigger": {"type": "afterDelay", "ms": 1500}, "action": {"type": "navigate", "dest": b}}));
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": inner, "trigger": {"type": "afterDelay", "ms": 3000}, "actions": [{"type": "back"}, {"type": "openUrl", "url": "https://example.com"}]}),
+    );
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": b, "trigger": {"type": "afterDelay", "ms": 9000}, "action": {"type": "openUrl", "url": "https://example.com/x"}}),
+    );
+
+    let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
+    let html = html_of(&r);
+    let (splash, home) = (screen(&html, 0), screen(&html, 1));
+    assert!(splash.contains("<a hidden data-after=\"1500\" href=\"#s1\">"), "{splash}");
+    assert!(home.contains("<a hidden data-after=\"3000\" href=\"javascript:if(history.state)history.back()\">"), "a layer's delay counts too");
+    assert!(home.contains("data-after=\"9000\" href=\"https://example.com/x\" target=\"_blank\""), "open link in a new tab");
+    assert_eq!(splash.matches("<a ").count(), 1, "a delay alone makes no click area");
+    assert!(html.contains("setTimeout") && html.contains("clearTimeout") && html.contains("hashchange"), "the script times and cancels delays");
+    assert!(!html.contains("http://") && !html.contains("@font-face") && !html.contains(" src=\"http"), "no network or fonts");
+    let warnings = r["warnings"].to_string();
+    assert!(!warnings.contains("After delay"), "{warnings}");
+    assert!(warnings.contains("a delay's links after its first"), "{warnings}");
+}

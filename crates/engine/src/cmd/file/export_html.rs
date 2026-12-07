@@ -17,8 +17,11 @@ use crate::dev::codegen::html::attr_escape;
 const MAX_SIDE: f64 = 8192.0;
 
 /// Screen links mark the history entry they make, so Back never leaves the prototype for the page
-/// it was opened from (that entry, and a `#s…` URL followed from elsewhere, carry no mark).
-const NAV_SCRIPT: &str = "document.addEventListener('click',e=>{const a=e.target.closest('a[href^=\"#s\"]');if(a){e.preventDefault();if(a.hash!==location.hash){location.hash=a.hash;history.replaceState(1,'')}}})";
+/// it was opened from (that entry, and a `#s…` URL followed from elsewhere, carry no mark). Each
+/// time a screen shows, its After delay links start their timers, and a screen change cancels them.
+const NAV_SCRIPT: &str = "document.addEventListener('click',e=>{const a=e.target.closest('a[href^=\"#s\"]');if(a){e.preventDefault();if(a.hash!==location.hash){location.hash=a.hash;history.replaceState(1,'')}}});\
+let t=[];const arm=()=>{t.forEach(clearTimeout);t=[];const s=document.querySelector('.s:target')||document.querySelector('.start');\
+if(s)s.querySelectorAll('a[data-after]').forEach(a=>t.push(setTimeout(()=>a.click(),+a.dataset.after)))};addEventListener('hashchange',arm);arm()";
 
 /// What one hotspot does in the exported page.
 enum Link {
@@ -67,23 +70,21 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
         );
         for (node, r) in crate::proto_run::hotspots(&doc, frame) {
             let Some(link) = link_of(&doc, node, &index, &mut left_out) else { continue };
-            let href = match &link {
-                Link::Screen(j) => format!("#s{j}"),
-                // Only entries the page's own links made (see the script) go back to another screen.
-                Link::Back => "javascript:if(history.state)history.back()".into(),
-                Link::Url { url, .. } => attr_escape(url),
-            };
-            let target = if matches!(link, Link::Url { new_tab: true, .. }) { " target=\"_blank\" rel=\"noopener noreferrer\"" } else { "" };
             let pct = |v: f64, of: f64| v / of * 100.0;
             let _ = write!(
                 s,
-                "<a href=\"{href}\"{target} aria-label=\"{}\" style=\"left:{:.3}%;top:{:.3}%;width:{:.3}%;height:{:.3}%\"></a>",
+                "<a {} aria-label=\"{}\" style=\"left:{:.3}%;top:{:.3}%;width:{:.3}%;height:{:.3}%\"></a>",
+                link_attrs(&link),
                 attr_escape(&doc.get(node)?.name),
                 pct(r.x0 - area.x0, w),
                 pct(r.y0 - area.y0, h),
                 pct(r.width(), w),
                 pct(r.height(), h)
             );
+        }
+        // After delay: a hidden link the script follows once the screen has shown for its delay.
+        for (ms, link) in delayed_links(&doc, frame, &index, &mut left_out) {
+            let _ = write!(s, "<a hidden data-after=\"{ms}\" {}></a>", link_attrs(&link));
         }
         s.push_str("</section>");
         screens.push((i, s));
@@ -103,11 +104,25 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
     Ok((html, frames.len(), left_out.into_iter().collect()))
 }
 
+/// The `href` (and `target`) attributes of a link.
+fn link_attrs(link: &Link) -> String {
+    match link {
+        Link::Screen(j) => format!("href=\"#s{j}\""),
+        // Only entries the page's own links made (see the script) go back to another screen.
+        Link::Back => "href=\"javascript:if(history.state)history.back()\"".into(),
+        Link::Url { url, new_tab: true } => format!("href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\"", attr_escape(url)),
+        Link::Url { url, new_tab: false } => format!("href=\"{}\"", attr_escape(url)),
+    }
+}
+
 /// The link a hotspot's click makes: its first click interaction's first navigate, back or open
-/// link action. What the page can't play goes into `left_out`.
+/// link action. What the page can't play goes into `left_out`; After delay is `delayed_links`'.
 fn link_of(doc: &Document, node: NodeId, index: &HashMap<NodeId, usize>, left_out: &mut BTreeSet<String>) -> Option<Link> {
     let mut link = None;
     for it in &doc.node(node)?.interactions {
+        if matches!(it.trigger, Trigger::AfterDelay { .. }) {
+            continue;
+        }
         if !matches!(it.trigger, Trigger::OnClick | Trigger::MouseDown | Trigger::MouseUp) {
             left_out.insert(format!("\u{201c}{}\u{201d} interactions", trigger_kind(&it.trigger)));
             continue;
@@ -119,31 +134,7 @@ fn link_of(doc: &Document, node: NodeId, index: &HashMap<NodeId, usize>, left_ou
             left_out.insert("transitions (screens change instantly)".into());
         }
         for a in &it.actions {
-            let found = match a {
-                Action::Navigate { dest, .. } => {
-                    if doc.node(*dest).is_some_and(|n| matches!(n.kind, NodeKind::Section { .. })) {
-                        left_out.insert("returning to a section's last shown frame (links open its first)".into());
-                    }
-                    match crate::proto_run::navigate_target(doc, *dest, &HashMap::new()).and_then(|f| index.get(&f)) {
-                        Some(j) => Some(Link::Screen(*j)),
-                        None => {
-                            left_out.insert("links to frames on other pages or hidden frames".into());
-                            None
-                        }
-                    }
-                }
-                Action::Back => Some(Link::Back),
-                Action::OpenUrl { url, new_tab } if is_web_link(url) => Some(Link::Url { url: url.clone(), new_tab: *new_tab }),
-                Action::OpenUrl { .. } => {
-                    left_out.insert("links that aren't http, https or mailto".into());
-                    None
-                }
-                other => {
-                    left_out.insert(action_kind(other).into());
-                    None
-                }
-            };
-            match (&link, found) {
+            match (&link, action_link(doc, a, index, left_out)) {
                 (None, found) => link = found,
                 (Some(_), Some(_)) => {
                     left_out.insert("a click's links after its first".into());
@@ -153,6 +144,62 @@ fn link_of(doc: &Document, node: NodeId, index: &HashMap<NodeId, usize>, left_ou
         }
     }
     link
+}
+
+/// The After delay interactions in `frame`, on it or any layer in it (the player times them all
+/// from when the screen shows): each one's delay in milliseconds and its first navigate, back or
+/// open link action.
+fn delayed_links(doc: &Document, frame: NodeId, index: &HashMap<NodeId, usize>, left_out: &mut BTreeSet<String>) -> Vec<(u32, Link)> {
+    let mut out = Vec::new();
+    for node in doc.subtree(frame) {
+        let Some(n) = doc.node(node) else { continue };
+        for it in &n.interactions {
+            let Trigger::AfterDelay { ms } = it.trigger else { continue };
+            if it.transition != Transition::Instant {
+                left_out.insert("transitions (screens change instantly)".into());
+            }
+            let mut link = None;
+            for a in &it.actions {
+                match (&link, action_link(doc, a, index, left_out)) {
+                    (None, found) => link = found,
+                    (Some(_), Some(_)) => {
+                        left_out.insert("a delay's links after its first".into());
+                    }
+                    (Some(_), None) => {}
+                }
+            }
+            out.extend(link.map(|l| (ms, l)));
+        }
+    }
+    out
+}
+
+/// The link one action makes; what the page can't play goes into `left_out`.
+fn action_link(doc: &Document, a: &Action, index: &HashMap<NodeId, usize>, left_out: &mut BTreeSet<String>) -> Option<Link> {
+    match a {
+        Action::Navigate { dest, .. } => {
+            if doc.node(*dest).is_some_and(|n| matches!(n.kind, NodeKind::Section { .. })) {
+                left_out.insert("returning to a section's last shown frame (links open its first)".into());
+            }
+            match crate::proto_run::navigate_target(doc, *dest, &HashMap::new()).and_then(|f| index.get(&f)) {
+                Some(j) => Some(Link::Screen(*j)),
+                None => {
+                    left_out.insert("links to frames on other pages or hidden frames".into());
+                    None
+                }
+            }
+        }
+        Action::Back => Some(Link::Back),
+        Action::OpenUrl { url, new_tab } if is_web_link(url) => Some(Link::Url { url: url.clone(), new_tab: *new_tab }),
+        Action::OpenUrl { .. } => {
+            left_out.insert("links that aren't http, https or mailto".into());
+            None
+        }
+        other => {
+            left_out.insert(action_kind(other).into());
+            None
+        }
+    }
 }
 
 /// Only links a browser opens as a page or mail: never `javascript:` or `file:` from a document.
