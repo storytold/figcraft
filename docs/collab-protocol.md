@@ -117,6 +117,24 @@ fit FigCraft's architecture:
   Merging an offline or earlier-session branch whose new layers, styles, variables or comments lie
   in another id space is still refused by the app before anything is sent (see
   `crates/engine/src/sharing/branches.rs` and `crates/engine/src/sharing/live/branches.rs`).
+- **A shared branch's version history** (versions saved by hand or autosaved on its tab, and its
+  own entries for its creation and updates from main) syncs too when the client also announces
+  `branch-versions` (and its server answers): after `ServerMsg::Branches` the server sends
+  `ServerMsg::BranchVersion(BranchVersionEvent::Ready)`, then one `History` per branch (oldest
+  first; each `SharedVersion` carries its `diff` from the branch's base as the receiver holds it
+  then). Editors send `ClientMsg::BranchVersion(BranchVersionReq)` (`Save`, `Rename`, `Delete`)
+  and everyone that reads histories, the sender too, gets `Saved` / `Renamed` / `Deleted`; a
+  refusal (view or comment link, unknown branch or version, a full history of
+  `MAX_SHARED_VERSIONS`, 100, a version that would bring in ids from another client's space or no
+  longer fit in one message) comes back as `Rejected` to the sender only, whose version then stays
+  on their computer. Histories persist in `SessionState::branch_versions` and the journal
+  (`Journal::BranchVersionSave` / `BranchVersionRename` / `BranchVersionDelete`; `figcraft-server`
+  falls back to decoding snapshots saved without them). A branch edit may bring back layers and
+  entries that one of the branch's versions holds (restoring it). Versions saved, renamed or
+  deleted while disconnected go out after the next welcome; a branch tab's version ids end in its
+  client id, so two people's versions never share one. Older clients, and clients of older
+  servers, keep a branch's history on their own computer (see
+  `crates/engine/src/sharing/live/branch_versions.rs`).
 - Objects inside an entry are not separate objects: modes are part of their collection, a
   variable's values per mode part of the variable and replies part of their comment thread. Two
   people adding a mode to the same collection, editing different modes of one variable, or replying

@@ -8,8 +8,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::change::{Change, Entry, Family, Prop, Target};
 use crate::message::{
-    Accepted, Access, BranchEvent, BranchReq, BranchStatus, CatchUp, ClientMsg, Hello, MAX_SHARED_BRANCHES, PROTOCOL, Peer, Presence, Processed,
-    Resume, ServerMsg, SharedBranch, Signal, reads_branches, reads_comments, reads_delta_snapshot, reads_design_review, reads_signals,
+    Accepted, Access, BranchEvent, BranchReq, BranchStatus, BranchVersionEvent, BranchVersionReq, CatchUp, ClientMsg, Hello, MAX_SHARED_BRANCHES,
+    MAX_SHARED_VERSION_DESCRIPTION, MAX_SHARED_VERSION_NAME, MAX_SHARED_VERSIONS, PROTOCOL, Peer, Presence, Processed, Resume, ServerMsg,
+    SharedBranch, SharedVersion, Signal, reads_branch_versions, reads_branches, reads_comments, reads_delta_snapshot, reads_design_review,
+    reads_signals,
 };
 use crate::replica::{Mode, Replica, create_change};
 use crate::{Error, Limits, diff, docprops, same_secret};
@@ -57,6 +59,31 @@ pub enum Journal {
     BranchUpdateFromMain { id: String, rev: u64, base_changes: Vec<Change>, head_changes: Vec<Change> },
     /// A shared branch changed state (merged or archived).
     BranchState { id: String, rev: u64, status: BranchStatus },
+    /// A version was saved in a shared branch's history (`diff` from the branch's base then).
+    BranchVersionSave { branch: String, version: SharedVersion },
+    /// A version in a shared branch's history was renamed.
+    BranchVersionRename { branch: String, id: String, name: String, description: String },
+    /// A version was deleted from a shared branch's history.
+    BranchVersionDelete { branch: String, id: String },
+}
+
+/// A shared branch's version history as saved with the session's state: each version's `diff`
+/// turns the branch's base (as [`SessionState::branches`] holds it) into the version.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BranchHistory {
+    pub branch: String,
+    pub versions: Vec<SharedVersion>,
+}
+
+/// One version of a shared branch kept on the server.
+#[derive(Clone, Debug)]
+struct VersionData {
+    id: String,
+    name: String,
+    description: String,
+    time: u64,
+    auto: bool,
+    doc: Replica,
 }
 
 /// One shared branch kept on the server.
@@ -74,6 +101,22 @@ struct BranchData {
     deleted: BTreeSet<NodeId>,
     /// Document-level entries removed on this branch (so undo can bring them back).
     removed: BTreeSet<Entry>,
+    /// The branch's own version history, oldest first.
+    versions: Vec<VersionData>,
+}
+
+impl BranchData {
+    /// Put saved version `v` (its diff from this branch's base) at the end of the history, unless
+    /// the history has it or is full.
+    fn add_version(&mut self, v: SharedVersion) -> Result<(), Error> {
+        if self.versions.len() >= MAX_SHARED_VERSIONS || self.versions.iter().any(|o| o.id == v.id) {
+            return Ok(());
+        }
+        let mut doc = self.base.clone();
+        doc.apply(&v.diff, Mode::Lenient)?;
+        self.versions.push(VersionData { id: v.id, name: v.name, description: v.description, time: v.time, auto: v.auto, doc });
+        Ok(())
+    }
 }
 
 /// A session server for one file.
@@ -116,6 +159,8 @@ pub struct Server {
     branches_capable: BTreeSet<u32>,
     /// Shared branches kept by this session, oldest first.
     branches: Vec<BranchData>,
+    /// The connected clients that read shared branches' version histories.
+    branch_versions_capable: BTreeSet<u32>,
     /// The connected clients that read the design review settings (`DocProp::DesignReview`): a
     /// peer that doesn't announce them can't decode the variant, so the server keeps review
     /// edits out of everything it sends them.
@@ -170,6 +215,9 @@ pub struct SessionState {
     /// Absent in states saved before shared branches.
     #[serde(default)]
     pub branches: Vec<SharedBranch>,
+    /// Absent in states saved before shared branch histories.
+    #[serde(default)]
+    pub branch_versions: Vec<BranchHistory>,
 }
 
 impl Server {
@@ -200,6 +248,7 @@ impl Server {
             signals: BTreeSet::new(),
             branches_capable: BTreeSet::new(),
             branches: Vec::new(),
+            branch_versions_capable: BTreeSet::new(),
             design_review: BTreeSet::new(),
             spotlight: None,
             resync: false,
@@ -219,6 +268,7 @@ impl Server {
             removed: self.removed.clone(),
             log: self.log.iter().cloned().collect(),
             branches: self.wire_branches(),
+            branch_versions: self.branches.iter().map(|b| BranchHistory { branch: b.id.clone(), versions: wire_versions(b) }).collect(),
         })
     }
 
@@ -262,6 +312,14 @@ impl Server {
                     server.next_client = server.next_client.max(b.client.saturating_add(1));
                 }
                 server.branches.push(b);
+            }
+        }
+        for h in state.branch_versions {
+            if let Some(b) = server.branches.iter_mut().find(|b| b.id == h.branch) {
+                for v in h.versions {
+                    // A version that no longer applies is left out, not the rest of the state.
+                    let _ = b.add_version(v);
+                }
             }
         }
         Ok(server)
@@ -350,6 +408,26 @@ impl Server {
                 if let Some(b) = self.branches.iter_mut().find(|b| b.id == id && rev > b.rev) {
                     b.status = status;
                     b.rev = rev;
+                }
+                Ok(())
+            }
+            Journal::BranchVersionSave { branch, version } => {
+                if let Some(b) = self.branches.iter_mut().find(|b| b.id == branch) {
+                    b.add_version(version)?;
+                }
+                Ok(())
+            }
+            Journal::BranchVersionRename { branch, id, name, description } => {
+                if let Some(v) = self.branches.iter_mut().find(|b| b.id == branch).and_then(|b| b.versions.iter_mut().find(|v| v.id == id)) {
+                    v.name = name;
+                    v.description = description;
+                    v.auto = false;
+                }
+                Ok(())
+            }
+            Journal::BranchVersionDelete { branch, id } => {
+                if let Some(b) = self.branches.iter_mut().find(|b| b.id == branch) {
+                    b.versions.retain(|v| v.id != id);
                 }
                 Ok(())
             }
@@ -470,6 +548,7 @@ impl Server {
         self.presence.remove(&id);
         let signals = reads_signals(&hello.client_version);
         let branches = reads_branches(&hello.client_version);
+        let branch_versions = branches && reads_branch_versions(&hello.client_version);
         let peer = Peer { client_id: id, name: hello.name, color: hello.color };
         let others = self.peers.values().filter(|p| p.client_id != id).cloned().collect();
         let welcome = ServerMsg::Welcome { session: self.session, client_id: id, seq: self.seq, catch_up, processed, peers: others, access, secret };
@@ -494,6 +573,16 @@ impl Server {
             outs.push(Outgoing::To(id, ServerMsg::Branches(self.wire_branches_within_limit())));
         } else {
             self.branches_capable.remove(&id);
+        }
+        if branch_versions {
+            self.branch_versions_capable.insert(id);
+            outs.push(Outgoing::To(id, ServerMsg::BranchVersion(Box::new(BranchVersionEvent::Ready))));
+            for b in &self.branches {
+                let history = BranchVersionEvent::History { branch: b.id.clone(), versions: self.wire_versions_within_limit(b) };
+                outs.push(Outgoing::To(id, ServerMsg::BranchVersion(Box::new(history))));
+            }
+        } else {
+            self.branch_versions_capable.remove(&id);
         }
         if reads_design_review {
             self.design_review.insert(id);
@@ -526,6 +615,7 @@ impl Server {
         self.limited.remove(&id);
         self.signals.remove(&id);
         self.branches_capable.remove(&id);
+        self.branch_versions_capable.remove(&id);
         self.design_review.remove(&id);
         if self.spotlight == Some(id) {
             self.spotlight = None;
@@ -602,6 +692,7 @@ impl Server {
             }
             ClientMsg::Ping => vec![Outgoing::To(from, ServerMsg::Pong)],
             ClientMsg::Branch(req) => self.branch_request(from, *req),
+            ClientMsg::BranchVersion(req) => self.branch_version_request(from, *req),
             ClientMsg::Manage(_)
             | ClientMsg::Admin(_)
             | ClientMsg::OpenLibrary(_)
@@ -1020,6 +1111,7 @@ impl Server {
             head,
             deleted: BTreeSet::new(),
             removed: BTreeSet::new(),
+            versions: Vec::new(),
         };
         if !self.branches_fit_wire(None, &candidate) {
             return self.branch_reject(from, &id, "shared branches would exceed the session's message size limit");
@@ -1040,20 +1132,17 @@ impl Server {
             return self.branch_reject(from, id, "the branch isn't active");
         };
         let branch = &self.branches[bi];
-        if !self.branch_node_ids_ok(from, changes, &[branch.head.document(), branch.base.document()], Some(&branch.deleted)) {
+        // A version in the branch's history may bring back what was deleted since (a restore).
+        let versions = branch.versions.iter().map(|v| v.doc.document());
+        let existing: Vec<&Document> = [branch.head.document(), branch.base.document()].into_iter().chain(versions.clone()).collect();
+        if !self.branch_node_ids_ok(from, changes, &existing, Some(&branch.deleted)) {
             return self.branch_reject(from, id, "branch edit uses a node id outside your id space");
         }
         let Some((next, deleted)) = self.apply_branch(&branch.head, changes) else {
             return self.branch_reject(from, id, "branch edit couldn't be applied");
         };
-        let Some(entries) = self.branch_entries_ok(
-            from,
-            branch.head.document(),
-            changes,
-            next.document(),
-            &[self.state.document(), branch.base.document()],
-            Some(&branch.removed),
-        ) else {
+        let existing: Vec<&Document> = [self.state.document(), branch.base.document()].into_iter().chain(versions).collect();
+        let Some(entries) = self.branch_entries_ok(from, branch.head.document(), changes, next.document(), &existing, Some(&branch.removed)) else {
             return self.branch_reject(from, id, "branch edit uses an entry id outside your id space");
         };
         let Ok(applied) = diff(&branch.head, next.document()) else {
@@ -1185,6 +1274,143 @@ impl Server {
         self.note(Journal::BranchState { id: id.to_string(), rev, status });
         self.broadcast_branch(None, BranchEvent::State { id: id.to_string(), author: from, rev, status })
     }
+
+    /// Whether branch `branch`'s history `versions` goes out in one message.
+    fn history_fits(&self, branch: &str, versions: Vec<SharedVersion>) -> bool {
+        let msg = ServerMsg::BranchVersion(Box::new(BranchVersionEvent::History { branch: branch.to_string(), versions }));
+        crate::message::encode(&msg).is_ok_and(|enc| enc.len() <= self.limits.max_message_bytes)
+    }
+
+    /// Branch `b`'s history for a joining client: all of it, or the newest versions that fit in
+    /// one message (a base updated from main since can make the versions' diffs larger).
+    fn wire_versions_within_limit(&self, b: &BranchData) -> Vec<SharedVersion> {
+        let mut all = wire_versions(b);
+        if self.history_fits(&b.id, all.clone()) {
+            return all;
+        }
+        let empty =
+            crate::message::encode(&ServerMsg::BranchVersion(Box::new(BranchVersionEvent::History { branch: b.id.clone(), versions: Vec::new() })))
+                .map_or(usize::MAX, |e| e.len());
+        // A list's length prefix grows by at most a few bytes.
+        let mut room = self.limits.max_message_bytes.saturating_sub(empty.saturating_add(4));
+        let mut keep = all.len();
+        for v in all.iter().rev() {
+            let size = crate::message::encode(v).map_or(usize::MAX, |e| e.len());
+            if size > room {
+                break;
+            }
+            room -= size;
+            keep -= 1;
+        }
+        all.drain(..keep);
+        all
+    }
+
+    fn version_reject(&self, from: u32, branch: &str, id: &str, reason: impl Into<String>) -> Vec<Outgoing> {
+        if !self.branch_versions_capable.contains(&from) {
+            return Vec::new();
+        }
+        let ev = BranchVersionEvent::Rejected { branch: branch.to_string(), id: id.to_string(), reason: reason.into() };
+        vec![Outgoing::To(from, ServerMsg::BranchVersion(Box::new(ev)))]
+    }
+
+    fn broadcast_version(&self, ev: BranchVersionEvent) -> Vec<Outgoing> {
+        self.branch_versions_capable.iter().map(|id| Outgoing::To(*id, ServerMsg::BranchVersion(Box::new(ev.clone())))).collect()
+    }
+
+    fn branch_version_request(&mut self, from: u32, req: BranchVersionReq) -> Vec<Outgoing> {
+        let (branch, id) = (req.branch().to_string(), req.version().to_string());
+        if let Some(access) = self.limited.get(&from) {
+            let why = if *access == Access::View { VIEW_ONLY } else { COMMENT_ONLY };
+            return self.version_reject(from, &branch, &id, why);
+        }
+        let Some(bi) = self.branches.iter().position(|b| b.id == branch) else {
+            return self.version_reject(from, &branch, &id, "no such shared branch");
+        };
+        match req {
+            BranchVersionReq::Save { version, .. } => self.version_save(from, bi, version),
+            BranchVersionReq::Rename { name, description, .. } => {
+                let name = clean_version_text(&name, MAX_SHARED_VERSION_NAME, false);
+                if name.is_empty() {
+                    return self.version_reject(from, &branch, &id, "a version name can't be empty");
+                }
+                let description = clean_version_text(&description, MAX_SHARED_VERSION_DESCRIPTION, true);
+                let Some(v) = self.branches.get_mut(bi).and_then(|b| b.versions.iter_mut().find(|v| v.id == id)) else {
+                    return self.version_reject(from, &branch, &id, "no such version in the branch's history");
+                };
+                v.name = name.clone();
+                v.description = description.clone();
+                v.auto = false;
+                self.note(Journal::BranchVersionRename {
+                    branch: branch.clone(),
+                    id: id.clone(),
+                    name: name.clone(),
+                    description: description.clone(),
+                });
+                self.broadcast_version(BranchVersionEvent::Renamed { branch, author: from, id, name, description })
+            }
+            BranchVersionReq::Delete { .. } => {
+                let Some(b) = self.branches.get_mut(bi).filter(|b| b.versions.iter().any(|v| v.id == id)) else {
+                    return self.version_reject(from, &branch, &id, "no such version in the branch's history");
+                };
+                b.versions.retain(|v| v.id != id);
+                self.note(Journal::BranchVersionDelete { branch: branch.clone(), id: id.clone() });
+                self.broadcast_version(BranchVersionEvent::Deleted { branch, author: from, id })
+            }
+        }
+    }
+
+    /// Keep version `v` at the end of branch `bi`'s history. It may hold only what the branch, its
+    /// base, main or another version has, or what is new in its sender's id space (restoring it is
+    /// a branch edit, checked the same way).
+    fn version_save(&mut self, from: u32, bi: usize, v: SharedVersion) -> Vec<Outgoing> {
+        let Some(b) = self.branches.get(bi) else { return Vec::new() };
+        let reject = |why: &str| self.version_reject(from, &b.id, &v.id, why);
+        if !valid_branch_id(&v.id) {
+            return reject("invalid version id");
+        }
+        if b.versions.iter().any(|o| o.id == v.id) {
+            return reject("a version with that id already exists");
+        }
+        if b.versions.len() >= MAX_SHARED_VERSIONS {
+            return reject(&format!("the branch's history is full ({MAX_SHARED_VERSIONS} versions)"));
+        }
+        if v.diff.len() > self.limits.max_changes {
+            return reject("too many changes in one version");
+        }
+        let name = clean_version_text(&v.name, MAX_SHARED_VERSION_NAME, false);
+        if name.is_empty() {
+            return reject("a version name can't be empty");
+        }
+        let existing: Vec<&Document> =
+            [b.head.document(), b.base.document(), self.state.document()].into_iter().chain(b.versions.iter().map(|o| o.doc.document())).collect();
+        if !self.branch_node_ids_ok(from, &v.diff, &existing, Some(&b.deleted)) {
+            return reject("the version uses a node id outside your id space");
+        }
+        let Some((doc, _)) = self.apply_branch(&b.base, &v.diff) else {
+            return reject("the version couldn't be applied");
+        };
+        if self.branch_entries_ok(from, b.base.document(), &v.diff, doc.document(), &existing, Some(&b.removed)).is_none() {
+            return reject("the version uses an entry id outside your id space");
+        }
+        let description = clean_version_text(&v.description, MAX_SHARED_VERSION_DESCRIPTION, true);
+        let data = VersionData { id: v.id.clone(), name, description, time: v.time, auto: v.auto, doc };
+        // What every client and the journal get is what the server holds.
+        let Some(wire) = wire_version(b, &data) else {
+            return reject("the version couldn't be encoded");
+        };
+        let mut list = wire_versions(b);
+        list.push(wire.clone());
+        if !self.history_fits(&b.id, list) {
+            return reject("the branch's history would exceed the session's message size limit");
+        }
+        let branch = b.id.clone();
+        if let Some(b) = self.branches.get_mut(bi) {
+            b.versions.push(data);
+        }
+        self.note(Journal::BranchVersionSave { branch: branch.clone(), version: wire.clone() });
+        self.broadcast_version(BranchVersionEvent::Saved { branch, author: from, version: wire })
+    }
 }
 
 /// Document-level entries (styles, variables, collections, comments) that `changes` added or
@@ -1254,7 +1480,29 @@ fn branch_from_wire(main: &Replica, wb: SharedBranch) -> Result<BranchData, Erro
         head,
         deleted: BTreeSet::new(),
         removed: BTreeSet::new(),
+        versions: Vec::new(),
     })
+}
+
+/// A branch's history as sent and saved: each version as the diff from the branch's base (a
+/// version whose diff can't be made is left out).
+fn wire_versions(b: &BranchData) -> Vec<SharedVersion> {
+    b.versions.iter().filter_map(|v| wire_version(b, v)).collect()
+}
+
+fn wire_version(b: &BranchData, v: &VersionData) -> Option<SharedVersion> {
+    Some(SharedVersion {
+        id: v.id.clone(),
+        name: v.name.clone(),
+        description: v.description.clone(),
+        time: v.time,
+        auto: v.auto,
+        diff: diff(&b.base, v.doc.document()).ok()?.changes,
+    })
+}
+
+fn clean_version_text(text: &str, max: usize, lines: bool) -> String {
+    text.trim().chars().filter(|c| !c.is_control() || (lines && *c == '\n')).take(max).collect()
 }
 
 /// A fresh session identity: random per server (std's hasher keys are seeded from the OS).

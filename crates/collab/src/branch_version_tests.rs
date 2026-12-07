@@ -1,0 +1,128 @@
+//! The server's side of shared branch version histories: only clients that read them get them,
+//! viewers can't change them, a version can't bring in ids from someone else's space, and they
+//! survive a restart, from the saved state and from the journal.
+
+use figcraft_doc::{Document, NodeId, NodeKind};
+
+use crate::change::{Change, Json, Prop};
+use crate::message::{Access, BranchReq, BranchVersionEvent, BranchVersionReq, ClientMsg, Hello, ServerMsg, SharedVersion};
+use crate::{Client, Limits, Outgoing, Server};
+
+fn doc() -> (Document, NodeId) {
+    let mut d = Document::new("Shared");
+    let page = d.first_page().unwrap();
+    let frame = d.create(page, NodeKind::Frame, "Frame", 0.0, 0.0, 200.0, 200.0).unwrap();
+    (d, frame)
+}
+
+fn hello(name: &str) -> Hello {
+    let ClientMsg::Hello(h) = Client::hello("f", "tok", name, "#3366FF") else { panic!("not a hello") };
+    h
+}
+
+fn rect(id: NodeId, parent: NodeId) -> Change {
+    Change::Create {
+        id,
+        kind: Json::of(&NodeKind::Rectangle).unwrap(),
+        parent: Some(parent),
+        position: "a0".into(),
+        props: vec![(Prop::Name, Json::of("Card").unwrap()), (Prop::Width, Json::of(&50.0f64).unwrap())],
+    }
+}
+
+fn version(id: &str, name: &str, diff: Vec<Change>) -> SharedVersion {
+    SharedVersion { id: id.into(), name: name.into(), description: String::new(), time: 1_700_000_000, auto: false, diff }
+}
+
+fn save(branch: &str, v: SharedVersion) -> ClientMsg {
+    ClientMsg::BranchVersion(Box::new(BranchVersionReq::Save { branch: branch.into(), version: v }))
+}
+
+/// A server with branch `b1` made by its first client, who is returned.
+fn with_branch() -> (Server, u32, NodeId) {
+    let (d, frame) = doc();
+    let mut server = Server::new(d, "tok", Limits::default());
+    let (a, _) = server.join(hello("Ada")).unwrap();
+    let create = BranchReq::Create { id: "b1".into(), name: "Explore".into(), time: 1, base_seq: 0, base_diff: Vec::new(), head_diff: Vec::new() };
+    server.receive(a, ClientMsg::Branch(Box::new(create)));
+    (server, a, frame)
+}
+
+fn history(outs: &[Outgoing], to: u32) -> Option<Vec<String>> {
+    outs.iter().find_map(|o| match o {
+        Outgoing::To(t, ServerMsg::BranchVersion(ev)) if *t == to => match ev.as_ref() {
+            BranchVersionEvent::History { versions, .. } => Some(versions.iter().map(|v| v.name.clone()).collect()),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+fn rejected(outs: &[Outgoing]) -> bool {
+    matches!(outs, [Outgoing::To(_, ServerMsg::BranchVersion(ev))] if matches!(ev.as_ref(), BranchVersionEvent::Rejected { .. }))
+}
+
+#[test]
+fn only_clients_that_read_branch_histories_get_them() {
+    let (mut server, a, frame) = with_branch();
+    let mine = NodeId((u64::from(a) << 32) | 5);
+    let outs = server.receive(a, save("b1", version("v1", "First", vec![rect(mine, frame)])));
+    assert!(
+        outs.iter().any(
+            |o| matches!(o, Outgoing::To(to, ServerMsg::BranchVersion(ev)) if *to == a && matches!(ev.as_ref(), BranchVersionEvent::Saved { .. }))
+        )
+    );
+    // A client from before branch histories reads shared branches but hears nothing of them.
+    let (old, old_out) = server.join(Hello { client_version: "0.19.0 signals branches".into(), ..hello("Old") }).unwrap();
+    assert!(old_out.iter().any(|o| matches!(o, Outgoing::To(to, ServerMsg::Branches(_)) if *to == old)));
+    assert!(!old_out.iter().any(|o| matches!(o, Outgoing::To(_, ServerMsg::BranchVersion(_)))));
+    let outs = server.receive(a, save("b1", version("v2", "Second", Vec::new())));
+    assert!(!outs.iter().any(|o| matches!(o, Outgoing::To(to, _) if *to == old)));
+    // A newcomer that reads them gets the history after the branches.
+    let (b, b_out) = server.join(hello("Bo")).unwrap();
+    assert_eq!(history(&b_out, b), Some(vec!["First".to_string(), "Second".to_string()]));
+}
+
+#[test]
+fn viewers_and_foreign_ids_cant_change_a_branch_history() {
+    let (mut server, a, frame) = with_branch();
+    let (viewer, _) = server.join_as(hello("Vi"), Access::View).unwrap();
+    assert!(rejected(&server.receive(viewer, save("b1", version("v1", "Mine", Vec::new())))));
+    // A layer in someone else's id space.
+    let (b, _) = server.join(hello("Bo")).unwrap();
+    let theirs = NodeId((u64::from(b) << 32) | 9);
+    assert!(rejected(&server.receive(a, save("b1", version("v2", "Forged", vec![rect(theirs, frame)])))));
+    assert!(rejected(&server.receive(a, save("nope", version("v3", "Lost", Vec::new())))));
+    assert!(rejected(&server.receive(a, save("b1", version("../x", "Bad id", Vec::new())))));
+    assert!(rejected(&server.receive(a, save("b1", version("v4", " \u{7} ", Vec::new())))));
+    let (_, c_out) = server.join(hello("Cy")).unwrap();
+    assert!(history(&c_out, server.peers().map(|p| p.client_id).max().unwrap()).is_some_and(|h| h.is_empty()));
+}
+
+#[test]
+fn a_branch_history_survives_a_restart_from_state_and_from_the_journal() {
+    let (mut server, a, frame) = with_branch();
+    let snapshot = server.state().unwrap();
+    server.journaling(true);
+    let mine = NodeId((u64::from(a) << 32) | 5);
+    server.receive(a, save("b1", version("v1", "First", vec![rect(mine, frame)])));
+    server.receive(a, save("b1", version("v2", "Second", Vec::new())));
+    let rename = BranchVersionReq::Rename { branch: "b1".into(), id: "v1".into(), name: "Reviewed".into(), description: "Looks right".into() };
+    server.receive(a, ClientMsg::BranchVersion(Box::new(rename)));
+    server.receive(a, ClientMsg::BranchVersion(Box::new(BranchVersionReq::Delete { branch: "b1".into(), id: "v2".into() })));
+    let journal = server.take_journal();
+    for mut restarted in [Server::restore(server.state().unwrap(), "tok", Limits::default()).unwrap(), {
+        let mut s = Server::restore(snapshot.clone(), "tok", Limits::default()).unwrap();
+        for j in journal.clone() {
+            s.replay(j).unwrap();
+        }
+        s
+    }] {
+        let (b, outs) = restarted.join(hello("Bo")).unwrap();
+        assert_eq!(history(&outs, b), Some(vec!["Reviewed".to_string()]));
+        let state = restarted.state().unwrap();
+        let v = &state.branch_versions[0].versions[0];
+        assert_eq!(v.description, "Looks right");
+        assert!(v.diff.iter().any(|c| matches!(c, Change::Create { id, .. } if *id == mine)), "the version keeps its layer");
+    }
+}

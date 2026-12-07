@@ -64,7 +64,11 @@ fn snapshot_version(ds: &DocState, name: &str, description: &str) -> Version {
     if snap.current_page != Some(ds.page) {
         Arc::make_mut(&mut snap).current_page = Some(ds.page);
     }
-    Version::new(unique_id(|id| ds.versions.iter().any(|v| v.id == id)), name, description, crate::cmd::comment::now_secs(), snap)
+    // On a branch tab the id ends in the tab's client id: people saving versions of a shared branch
+    // in a live session at the same moment never make the same id.
+    let suffix = ds.branch_of.as_ref().map_or_else(String::new, |_| format!("-{:x}", ds.doc.client_id()));
+    let id = unique_id(|id| ds.versions.iter().any(|v| v.id.strip_suffix(suffix.as_str()) == Some(id)));
+    Version::new(format!("{id}{suffix}"), name, description, crate::cmd::comment::now_secs(), snap)
 }
 
 pub(super) fn version_list(ds: &DocState) -> Value {

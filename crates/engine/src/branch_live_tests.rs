@@ -420,3 +420,65 @@ fn shared_branch_preserves_and_syncs_edits_made_while_disconnected() {
     assert_eq!(room.s(1).doc().unwrap().node(r).unwrap().name, "EditedOffline");
     assert!(room.s(1).doc().unwrap().contains(online_shape));
 }
+
+/// The names in branch `id`'s history as `s` has it (its tab's when open).
+fn branch_history(s: &Session, id: &str) -> Vec<String> {
+    let main = s.docs[crate::branches::file_tab(s)].uid;
+    let b = crate::branches::current(s, main).into_iter().find(|b| b.id == id).unwrap();
+    b.versions.iter().map(|v| v.name.clone()).collect()
+}
+
+#[test]
+fn a_shared_branch_history_reaches_everyone_and_survives_a_server_restart() {
+    let mut room = Room::new(base(), 2, 47);
+    room.settle();
+    let (_, r) = frame_and_rect(room.server.document());
+    let id = ok(room.s(0), "branch.create", json!({"name": "History"}))["id"].as_str().unwrap().to_string();
+    ok(room.s(0), "node.set", json!({"id": r, "props": {"name": "First pass"}}));
+    ok(room.s(0), "file.saveVersion", json!({"name": "First pass", "description": "Renamed the card"}));
+    room.settle();
+    // Bo has Ada's versions of the branch, with what they hold, before opening it.
+    assert_eq!(branch_history(room.s(1), &id), ["Branch created", "First pass"]);
+    let bo = room.s(1);
+    let main = bo.docs[crate::branches::file_tab(bo)].uid;
+    let theirs = crate::branches::current(bo, main).into_iter().find(|b| b.id == id).unwrap();
+    assert_eq!(theirs.versions[1].document().unwrap().node(r).unwrap().name, "First pass");
+    assert_ne!(theirs.versions[0].document().unwrap().node(r).unwrap().name, "First pass");
+    // On the branch tab Bo renames one, deletes the other and saves one of his own.
+    ok(room.s(1), "branch.open", json!({"id": id}));
+    assert_eq!(version_names(room.s(1)), ["Branch created", "First pass"]);
+    ok(room.s(1), "version.rename", json!({"index": 1, "name": "Reviewed"}));
+    ok(room.s(1), "version.delete", json!({"index": 0}));
+    ok(room.s(1), "file.saveVersion", json!({"name": "Bo's take"}));
+    room.settle();
+    let want = ["Reviewed", "Bo's take"];
+    assert_eq!(version_names(room.s(0)), want, "Ada's branch tab has Bo's changes");
+    // The server keeps the history with the branch.
+    room.restart();
+    room.settle();
+    assert_eq!(version_names(room.s(0)), want);
+    assert_eq!(version_names(room.s(1)), want);
+    let state = room.server.state().unwrap();
+    let kept = &state.branch_versions.iter().find(|h| h.branch == id).unwrap().versions;
+    assert_eq!(kept.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), want);
+    assert_eq!(kept[0].description, "Renamed the card");
+}
+
+#[test]
+fn branch_versions_saved_while_disconnected_reach_everyone_on_reconnect() {
+    let mut room = Room::new(base(), 2, 53);
+    room.settle();
+    let id = ok(room.s(0), "branch.create", json!({"name": "Away"}))["id"].as_str().unwrap().to_string();
+    room.settle();
+    ok(room.s(1), "branch.open", json!({"id": id}));
+    room.disconnect(0);
+    ok(room.s(0), "file.saveVersion", json!({"name": "Saved offline"}));
+    ok(room.s(1), "file.saveVersion", json!({"name": "Saved online"}));
+    room.settle();
+    assert_eq!(version_names(room.s(1)), ["Branch created", "Saved online"]);
+    room.reconnect(0);
+    room.settle();
+    let want = ["Branch created", "Saved online", "Saved offline"];
+    assert_eq!(version_names(room.s(0)), want);
+    assert_eq!(version_names(room.s(1)), want);
+}
