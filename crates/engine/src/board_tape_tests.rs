@@ -370,6 +370,66 @@ fn an_edit_made_during_a_tape_drag_stays_as_the_pointer_moves_and_lets_go() {
     assert!(tapes(&s).is_empty() && s.doc().unwrap().node(kept).is_some(), "letting go after Escape lays nothing");
 }
 
+/// Press with the tape tool at `(x, y)` and drag to `x + 200`.
+fn start_drag(s: &mut Session, x: f64, y: f64) {
+    s.pointer(&PointerEvent::at(PointerKind::Down, x, y, 1.0)).unwrap();
+    s.pointer(&PointerEvent::at(PointerKind::Move, x + 200.0, y, 1.0)).unwrap();
+    assert_eq!(tapes(s).len(), 1, "previewed");
+}
+
+/// The drag is over: no gesture, no interaction, and moving and letting go lay nothing.
+fn drag_is_over(s: &mut Session, x: f64, y: f64) {
+    assert!(!matches!(s.tool.gesture, crate::tools::Gesture::Tape { .. }) && s.ds().unwrap().interaction.is_none());
+    s.pointer(&PointerEvent::at(PointerKind::Move, x + 250.0, y, 1.0)).unwrap();
+    s.pointer(&PointerEvent::at(PointerKind::Up, x + 300.0, y, 1.0)).unwrap();
+    assert!(tapes(s).is_empty(), "letting go after undo or redo lays nothing");
+    assert!(s.ds().unwrap().interaction.is_none());
+}
+
+#[test]
+fn undo_during_a_tape_drag_with_no_history_takes_the_strip_shown_away() {
+    let mut s = board();
+    s.execute("tool.tape", &json!({})).unwrap();
+    let steps = s.ds().unwrap().history.undo.len();
+    let before = s.doc().unwrap().clone();
+    start_drag(&mut s, 10.0, 10.0);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(tapes(&s).is_empty(), "the strip shown goes");
+    assert_eq!(*s.doc().unwrap(), before, "nothing else changed");
+    assert_eq!(s.ds().unwrap().history.undo.len(), steps);
+    drag_is_over(&mut s, 10.0, 10.0);
+    // The tool still lays the next strip.
+    s.pointer(&PointerEvent::at(PointerKind::Down, 10.0, 100.0, 1.0)).unwrap();
+    s.pointer(&PointerEvent::at(PointerKind::Up, 210.0, 100.0, 1.0)).unwrap();
+    assert_eq!(tapes(&s).len(), 1);
+    assert_eq!(s.ds().unwrap().history.undo.len(), steps + 1);
+}
+
+#[test]
+fn undo_and_redo_during_a_tape_drag_go_through_history_without_the_strip_shown() {
+    let mut s = board();
+    let sticky = id(&s.execute("board.sticky", &json!({"x": 0, "y": 400})).unwrap(), "id");
+    s.execute("tool.tape", &json!({})).unwrap();
+    start_drag(&mut s, 10.0, 10.0);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.doc().unwrap().node(sticky).is_none(), "undo takes the last step back");
+    assert!(tapes(&s).is_empty(), "and the strip shown goes");
+    drag_is_over(&mut s, 10.0, 10.0);
+    start_drag(&mut s, 10.0, 10.0);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(s.doc().unwrap().node(sticky).is_some(), "redo brings it back");
+    assert!(tapes(&s).is_empty());
+    drag_is_over(&mut s, 10.0, 10.0);
+    // An edit made during the drag is the step undo takes back.
+    start_drag(&mut s, 10.0, 10.0);
+    let during = id(&s.execute("board.sticky", &json!({"x": 0, "y": 600})).unwrap(), "id");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.doc().unwrap().node(during).is_none() && s.doc().unwrap().node(sticky).is_some() && tapes(&s).is_empty());
+    drag_is_over(&mut s, 10.0, 10.0);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(s.doc().unwrap().node(during).is_some() && tapes(&s).is_empty(), "and redo brings it back");
+}
+
 /// A small PNG, base64 as `data` takes it.
 fn picture() -> String {
     use base64::Engine as _;

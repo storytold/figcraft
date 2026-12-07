@@ -118,6 +118,9 @@ impl Session {
 
     pub fn undo(&mut self) -> Result<bool> {
         textpreview::end(self);
+        // A strip of tape being dragged out ends first: its strip goes, edits made meanwhile are
+        // a step of their own, and undo goes back from there.
+        self.tape_before_history()?;
         // While the pen draws, undo works on the anchors of its path (#1745).
         if self.ds().is_ok_and(|d| d.preview.is_none()) && self.pen_undo()? {
             return Ok(true);
@@ -167,6 +170,8 @@ impl Session {
 
     pub fn redo(&mut self) -> Result<bool> {
         textpreview::end(self);
+        // As for undo: a strip of tape being dragged out ends first.
+        self.tape_before_history()?;
         // While the pen draws, redo works on the anchors of its path (#1745).
         if self.ds().is_ok_and(|d| d.preview.is_none()) && self.pen_redo()? {
             return Ok(true);

@@ -293,29 +293,44 @@ impl Session {
     }
 
     /// The strip shown while it was dragged goes; what was done meanwhile (a command run during the
-    /// drag) stays, as one undo step, and none when nothing was.
-    fn tape_settle(&mut self, preview: Option<NodeId>) -> Result<()> {
+    /// drag) stays, as one undo step, and none when nothing was. False when the drag had already
+    /// ended (its interaction gone): the strip shown still goes, and nothing is to be laid.
+    fn tape_settle(&mut self, preview: Option<NodeId>) -> Result<bool> {
         let ds = self.ds_mut()?;
-        if ds.interaction.is_none() {
-            return Ok(());
-        }
         if preview.is_some_and(|id| ds.doc.node(id).is_some()) {
             unshow(ds.doc_mut(), preview)?;
             ds.clean_selection();
+            ds.revision += 1;
         }
-        self.commit_interaction()
+        if ds.interaction.is_none() {
+            return Ok(false);
+        }
+        self.commit_interaction()?;
+        Ok(true)
     }
 
     /// The tool changes before the strip is laid: only the strip shown goes.
     pub(crate) fn tape_abandon(&mut self) -> Result<()> {
         let Gesture::Tape { preview, .. } = std::mem::take(&mut self.tool.gesture) else { return Ok(()) };
-        self.tape_settle(preview)
+        self.tape_settle(preview).map(|_| ())
+    }
+
+    /// Undo or redo during a drag: the drag ends first, as with another tool, so history goes back
+    /// or forward from a document without the strip shown and with edits made meanwhile recorded.
+    pub(crate) fn tape_before_history(&mut self) -> Result<()> {
+        if matches!(self.tool.gesture, Gesture::Tape { .. }) {
+            self.tool.overlay = Default::default();
+            self.tape_abandon()?;
+        }
+        Ok(())
     }
 
     /// Let go: the strip shown (`preview`) goes and `board.tape` lays the strip, one undo step.
     /// Strips go on one after another: the tool stays.
     pub(crate) fn tape_up(&mut self, ev: &PointerEvent, start: Point, preview: Option<NodeId>) -> Result<()> {
-        self.tape_settle(preview)?;
+        if !self.tape_settle(preview)? {
+            return Ok(());
+        }
         let (a, b) = span(ev, start);
         self.execute("board.tape", &json!({"x1": a.x, "y1": a.y, "x2": b.x, "y2": b.y}))?;
         Ok(())
