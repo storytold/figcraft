@@ -897,4 +897,41 @@ mod tests {
         assert!(!dir.join("late.txt").exists(), "the program the launcher started kept running");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Runs the Codex installed on this computer, signed in, through the launcher pnpm or npm
+    /// installed: `cargo test -p figcraft-agent --lib real_codex -- --ignored`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs Codex installed by pnpm or npm and signed in"]
+    fn real_codex_signs_in_and_answers_a_multi_line_request_through_its_launcher() {
+        let status = status(ApiKind::Codex);
+        let Status::Ready(program) = status else { panic!("Codex is not ready: {status:?}") };
+        assert!(is_batch(&program), "not a launcher: {}", program.display());
+        eprintln!("signed in; launcher: {}", program.display());
+        let dir = std::env::temp_dir().join(format!("figcraft-cli-real-codex-{}", std::process::id()));
+        let mut turn = Turn {
+            kind: ApiKind::Codex,
+            program: &program,
+            model: "",
+            session: None,
+            prompt: "Reply with the two words on the next two lines, joined by one space, and nothing else:\nALPHA\nBRAVO",
+            system: "This is a test of FigCraft.\nAnswer briefly; \"quotes\" & 100% stay as they are.",
+            mcp_url: "http://127.0.0.1:1/mcp",
+            mcp_token: "t",
+            workdir: &dir,
+            images: &[],
+        };
+        let mut text = String::new();
+        let first = run(&turn, &mut |t| text.push_str(t), &Arc::new(AtomicBool::new(false)));
+        assert_eq!(first.error, None);
+        assert!(text.contains("ALPHA BRAVO"), "{text:?}");
+        let session = first.session.expect("a session to resume");
+        turn.session = Some(&session);
+        turn.prompt = "Which word came first?\nAnswer with that one word.";
+        let mut again = String::new();
+        let second = run(&turn, &mut |t| again.push_str(t), &Arc::new(AtomicBool::new(false)));
+        assert_eq!(second.error, None);
+        assert!(again.contains("ALPHA"), "{again:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
