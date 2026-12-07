@@ -209,8 +209,33 @@ fn drop_target(doc: &Document, s: NodeId, mid: Point, moved: &[NodeId]) -> Optio
     doc.nodes()
         .filter(|n| n.id != s && Some(n.id) != own && n.visible && !n.locked && !moved.contains(&n.id) && takes(n))
         .filter(|n| doc.page_of(n.id) == page && !in_instance(doc, n.id) && doc.world_bounds(n.id).is_some_and(|r| r.contains(mid)))
+        .filter(|n| reachable(doc, n.id))
         .map(|n| n.id)
         .max()
+}
+
+/// Whether every container `id` lies in is shown and unlocked: what a drop can land in (a hidden
+/// or locked frame or section keeps its contents out of reach, as for any other drop).
+fn reachable(doc: &Document, id: NodeId) -> bool {
+    doc.ancestors(id).iter().all(|a| doc.node(*a).is_some_and(|k| k.is_page() || (k.visible && !k.locked)))
+}
+
+/// The selection after a drag that ended: a sticky the drop put in a stack (one it was not in when
+/// the drag began, `before`) stands for its stack, so the stack is what is selected.
+pub fn select_stacks(before: &Document, doc: &Document, selection: &[NodeId]) -> Vec<NodeId> {
+    let mut out: Vec<NodeId> = Vec::with_capacity(selection.len());
+    for &i in selection {
+        let now = stack_of(doc, i).filter(|k| stack_of(before, i) != Some(*k)).unwrap_or(i);
+        if !out.contains(&now) {
+            out.push(now);
+        }
+    }
+    out
+}
+
+/// Whether `id` is a sticky stack.
+pub fn is_stack(doc: &Document, id: NodeId) -> bool {
+    layout_of(doc, id).is_some()
 }
 
 /// Stickies that moved by themselves since `before`: in the same parent, or still in the stack
@@ -343,7 +368,11 @@ pub(super) fn stack_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     if stickies.len() < 2 {
         return Err(bad(cmd, "a stack takes two stickies or more"));
     }
-    if stickies.len() > STACK_MAX {
+    // What the stack holds in the end: its own stickies (named or not) and the others.
+    let doc = s.doc()?;
+    let own = base.map(|k| stack_stickies(doc, k)).unwrap_or_default();
+    let total = own.len() + stickies.iter().filter(|st| !own.contains(st)).count();
+    if total > STACK_MAX {
         return Err(bad(cmd, format!("a stack takes at most {STACK_MAX} stickies")));
     }
     let doc = s.doc_mut()?;

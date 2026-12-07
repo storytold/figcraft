@@ -3,7 +3,7 @@
 //! board tools' flyouts share.
 
 use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
-use figcraft_doc::{BOARD_COLORS, BoardItem, BoardShape, CodeLanguage, NodeId, NodeKind, Routing, Stamp, StrokeCap};
+use figcraft_doc::{BOARD_COLORS, BoardItem, BoardShape, CodeLanguage, NodeId, NodeKind, Routing, StackLayout, Stamp, StrokeCap};
 use figcraft_engine::ToolId;
 use figcraft_engine::board::{BoardTool, MindSides, STICKY_SIZES, TEXT_SIZES};
 use figcraft_engine::board_grid::GridStyle;
@@ -128,6 +128,8 @@ struct Has {
     link: Option<NodeId>,
     /// The sides the first selected mind map node's map grows on: the bar ends in the layout menu.
     mind: Option<MindSides>,
+    /// One sticky stack selected, and how it lies: the bar ends in the stack menu.
+    stack: Option<StackLayout>,
 }
 
 /// The selected connectors' line as the bar shows it (the first one's), and their ids.
@@ -199,11 +201,19 @@ fn has(app: &FigApp) -> Option<Has> {
                 h.code.get_or_insert(*language);
             }
             Some(BoardItem::Link { .. }) if ds.selection.len() == 1 => h.link = Some(n.id),
-            Some(BoardItem::Stamp { .. } | BoardItem::Link { .. } | BoardItem::Stack { .. }) | None => {}
+            Some(BoardItem::Stack { layout }) => {
+                // A stack's colour is its stickies'.
+                h.color = true;
+                if ds.selection.len() == 1 {
+                    h.stack = Some(*layout);
+                }
+            }
+            Some(BoardItem::Stamp { .. } | BoardItem::Link { .. }) | None => {}
         }
     }
     h.only_lines = h.connector.is_some() && !others;
-    (h.color || h.text || h.connector.is_some() || h.table || h.code.is_some() || h.link.is_some() || h.mind.is_some()).then_some(h)
+    (h.color || h.text || h.connector.is_some() || h.table || h.code.is_some() || h.link.is_some() || h.mind.is_some() || h.stack.is_some())
+        .then_some(h)
 }
 
 const CELL: f32 = 28.0;
@@ -221,6 +231,8 @@ const LANGUAGE_W: f32 = 104.0;
 const OPEN_W: f32 = 88.0;
 /// The mind map layout menu's width: its name ("Both sides") and the chevron.
 const MIND_W: f32 = 92.0;
+/// The stack menu's width: its name ("Fan out") and the chevron.
+const STACK_W: f32 = 84.0;
 
 impl Has {
     /// The bar's width for these parts.
@@ -255,6 +267,9 @@ impl Has {
         }
         if self.mind.is_some() {
             w += MIND_W + PART_END;
+        }
+        if self.stack.is_some() {
+            w += STACK_W + PART_END;
         }
         w
     }
@@ -315,6 +330,9 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         }
         if let Some(sides) = h.mind {
             x = mind_part(app, ui, sides, pos2(x, cy), &t);
+        }
+        if let Some(layout) = h.stack {
+            x = stack_part(app, ui, layout, pos2(x, cy), &t);
         }
         if let Some(line) = &h.connector {
             line_part(app, ui, line, pos2(x, cy), &t);
@@ -519,6 +537,36 @@ fn mind_part(app: &mut FigApp, ui: &mut Ui, sides: MindSides, at: Pos2, t: &Toke
         }
     });
     divider(ui, t, at.x + MIND_W, at.y)
+}
+
+/// The name the stack menu shows for `layout`.
+fn stack_label(layout: StackLayout) -> &'static str {
+    match layout {
+        StackLayout::Pile => tr_noop("Piled"),
+        StackLayout::Fan => tr_noop("Fan out"),
+    }
+}
+
+/// The sticky stack menu at `at` (its left edge and middle), showing how the selected stack lies:
+/// pile it up or fan it out (`board.stackLayout`), or spread it into a grid of loose stickies
+/// (`board.spreadStack`); where the next part starts.
+fn stack_part(app: &mut FigApp, ui: &mut Ui, layout: StackLayout, at: Pos2, t: &Tokens) -> f32 {
+    let (tip, name) = (tr("Stack"), tr(stack_label(layout)));
+    let resp = menu_button(ui, (at, STACK_W), "bb_stack", (tip, &format!("{tip} {name}")), name, t);
+    crate::right::menu_popup(&resp).show(|ui| {
+        for l in [StackLayout::Pile, StackLayout::Fan] {
+            if crate::right::menu_check(ui, l == layout, tr(stack_label(l)), "") {
+                app.run("board.stackLayout", json!({"layout": l.id()}));
+                ui.close();
+            }
+        }
+        ui.separator();
+        if crate::right::menu_check(ui, false, tr("Spread into a grid"), "") {
+            app.run("board.spreadStack", json!({}));
+            ui.close();
+        }
+    });
+    divider(ui, t, at.x + STACK_W, at.y)
 }
 
 /// A menu button of the bar at `at` (its left edge and middle) and that wide, named `tip` on hover

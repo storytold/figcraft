@@ -6,9 +6,10 @@ use figcraft_geom::Rect;
 use serde_json::json;
 
 use crate::Session;
-use crate::board::{stack_of, stack_stickies};
+use crate::board::{STACK_MAX, stack_of, stack_stickies};
 use crate::board_tests::{board, id, node};
 use crate::collab_live_tests::Room;
+use crate::tools::{PointerEvent, PointerKind};
 
 fn sticky(s: &mut Session, x: f64, y: f64) -> NodeId {
     id(&s.execute("board.sticky", &json!({"x": x, "y": y, "text": "note"})).unwrap(), "id")
@@ -234,4 +235,96 @@ fn a_stack_saves_and_syncs() {
     let doc = room.server.document();
     assert_eq!(stack_stickies(doc, k), [ids[0], ids[1], c], "the peer's drop reached everyone");
     assert_eq!(doc.node(k).unwrap().board, Some(BoardItem::Stack { layout: StackLayout::Pile }));
+}
+
+/// A drag with the Move tool from `from` to `to` on the page.
+fn drag(s: &mut Session, from: (f64, f64), to: (f64, f64)) {
+    let at = |kind, (x, y): (f64, f64)| PointerEvent::at(kind, x, y, 1.0);
+    s.pointer(&at(PointerKind::Down, from)).unwrap();
+    s.pointer(&at(PointerKind::Move, ((from.0 + to.0) / 2.0, (from.1 + to.1) / 2.0))).unwrap();
+    s.pointer(&at(PointerKind::Move, to)).unwrap();
+    s.pointer(&at(PointerKind::Up, to)).unwrap();
+}
+
+#[test]
+fn a_sticky_dragged_onto_another_stacks_them_and_the_stack_is_selected() {
+    let mut s = board();
+    let (a, b, c) = (sticky(&mut s, 0.0, 0.0), sticky(&mut s, 600.0, 0.0), sticky(&mut s, 1200.0, 0.0));
+    s.execute("select.none", &json!({})).unwrap();
+    let depth = s.undo_depth().0;
+    // Pressed below b's note, on its own fill, and let go with its middle on a.
+    drag(&mut s, (700.0, 150.0), (100.0, 150.0));
+    let k = stack_of(s.doc().unwrap(), a).expect("let go on a, they stack");
+    assert_eq!(stack_stickies(s.doc().unwrap(), k), [a, b]);
+    assert_eq!(s.selection(), [k], "the stack is selected");
+    assert_eq!(count_shown(&s, k), "2");
+    assert_eq!(s.undo_depth().0, depth + 1, "one undo step");
+    second_pass_is_a_no_op(&s);
+
+    // Another one dragged onto the stack joins it.
+    drag(&mut s, (1300.0, 150.0), (100.0, 150.0));
+    assert_eq!(stack_stickies(s.doc().unwrap(), k), [a, b, c]);
+    assert_eq!((s.selection(), count_shown(&s, k)), (vec![k], "3".to_string()));
+
+    // The stack is dragged as one, and keeps its stickies.
+    let was: Vec<Rect> = [a, b, c].iter().map(|i| bx(&s, *i)).collect();
+    let top = bx(&s, c);
+    drag(&mut s, (top.center().x, top.y1 - 30.0), (top.center().x + 400.0, top.y1 + 270.0));
+    assert_eq!(stack_stickies(s.doc().unwrap(), k), [a, b, c], "still one stack");
+    for (i, w) in [a, b, c].iter().zip(&was) {
+        let now = bx(&s, *i);
+        assert!((now.x0 - w.x0 - 400.0).abs() < 1e-6 && (now.y0 - w.y0 - 300.0).abs() < 1e-6, "every sticky follows");
+    }
+
+    // Undo takes the steps back one by one.
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(stack_stickies(s.doc().unwrap(), k), [a, b, c]);
+    assert_eq!([a, b, c].iter().map(|i| bx(&s, *i)).collect::<Vec<_>>(), was);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(stack_stickies(s.doc().unwrap(), k), [a, b]);
+    assert_eq!(stack_of(s.doc().unwrap(), c), None);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(stacks(&s).is_empty() && !overlap(bx(&s, a), bx(&s, b)), "back as they were");
+}
+
+#[test]
+fn a_sticky_dragged_off_its_stack_lands_where_it_is_let_go() {
+    let mut s = board();
+    let ids = (0..3).map(|i| sticky(&mut s, f64::from(i) * 400.0, 0.0)).collect::<Vec<_>>();
+    let k = id(&s.execute("board.stack", &json!({"ids": ids})).unwrap(), "id");
+    // With a sticky of the stack selected, a press on it drags it, not its stack.
+    s.execute("select.set", &json!({"ids": [ids[2]]})).unwrap();
+    let top = bx(&s, ids[2]);
+    drag(&mut s, (top.center().x, top.y1 - 30.0), (top.center().x + 900.0, top.y1 - 30.0));
+    assert_eq!(s.selection(), [ids[2]], "the sticky stays selected");
+    assert_eq!(stack_of(s.doc().unwrap(), ids[2]), None, "off the stack");
+    assert!(bx(&s, ids[2]).x0 > top.x0 + 800.0, "where it was let go");
+    assert_eq!(stack_stickies(s.doc().unwrap(), k), [ids[0], ids[1]]);
+}
+
+#[test]
+fn stickies_in_hidden_or_locked_containers_do_not_stack() {
+    for props in [json!({"visible": false}), json!({"locked": true})] {
+        let mut s = board();
+        let fr = id(&s.execute("node.create", &json!({"type": "frame", "x": 0, "y": 0, "width": 600, "height": 600})).unwrap(), "id");
+        let inner = id(&s.execute("board.sticky", &json!({"x": 100, "y": 100, "parent": fr})).unwrap(), "id");
+        let loose = sticky(&mut s, 1200.0, 0.0);
+        s.execute("node.set", &json!({"ids": [fr], "props": props})).unwrap();
+        drop_on(&mut s, loose, inner);
+        assert!(stacks(&s).is_empty(), "{props}: no stack");
+        assert_eq!(node(&s, inner).parent, Some(fr), "{props}: the frame keeps its sticky");
+    }
+}
+
+#[test]
+fn board_stack_counts_the_whole_stack_its_first_sticky_is_in() {
+    let mut s = board();
+    let ids = (0..=STACK_MAX).map(|i| sticky(&mut s, (i % 40) as f64 * 220.0, (i / 40) as f64 * 220.0)).collect::<Vec<_>>();
+    let k = id(&s.execute("board.stack", &json!({"ids": ids[..STACK_MAX - 1]})).unwrap(), "id");
+    // A sticky of the stack named first brings the whole stack: one more fits, two don't.
+    let e = s.execute("board.stack", &json!({"ids": [ids[0], ids[STACK_MAX - 1], ids[STACK_MAX]]})).unwrap_err();
+    assert!(e.to_string().contains("at most"), "{e}");
+    assert_eq!(stack_stickies(s.doc().unwrap(), k).len(), STACK_MAX - 1, "unchanged");
+    let out = s.execute("board.stack", &json!({"ids": [ids[0], ids[STACK_MAX - 1]]})).unwrap();
+    assert_eq!(out["count"].as_u64(), Some(STACK_MAX as u64));
 }
