@@ -162,7 +162,8 @@ impl TextAxes {
 /// The axes several override rows for one layer path set, each part (the layer's axes, the text
 /// data with its run axes) from the row with the lowest `overrideLevel` that sets it: the
 /// instance's own row (level 0) beats a row restating a nested instance's level, whatever their
-/// wire order. Among rows of one level the later wins.
+/// wire order. Among rows of one level the later wins. The winning levels are kept, as rows of
+/// different instances on a nested copy's path are compared by them too ([`text_axes_sources`]).
 #[derive(Default)]
 struct RowAxes {
     axes: TextAxes,
@@ -189,18 +190,17 @@ impl RowAxes {
 /// Write the axes text layers set onto their mapped `style.fontVariations`, and each styled run's
 /// onto its `styleOverrideTable` entry; the REST importer reads them from there. An explicit
 /// `opsz` there wins over the one the import takes from the text size; the other axes are kept
-/// as given. An expanded copy takes the layer's axes and each run's from the outermost instance
-/// override that sets them (in [`glass_source`]'s order), else from its component text. Its run
-/// axes come from the text data it shows (the outermost record carrying text data), as the style
-/// IDs are that table's own. An override of the layer's axes keeps the component's run axes, and
+/// as given. An expanded copy takes the layer's axes, and the text data with its run axes, each
+/// from the override whose instance depth plus `overrideLevel` is lowest (the outer one on a tie),
+/// else from its component text; style IDs are that text data's own. An override of the layer's axes keeps the component's run axes, and
 /// replacement text data keeps the component's layer axes but none of its run axes.
 fn font_variations(msg: &Kv, json: &mut Value) {
-    let mut by_id: std::collections::BTreeMap<String, TextAxes> = std::collections::BTreeMap::new();
+    let mut by_id: std::collections::BTreeMap<String, RowAxes> = std::collections::BTreeMap::new();
     for n in msg.get("nodeChanges").map(Kv::list).unwrap_or_default() {
         let Some(id) = node_id(n) else { continue };
         let axes = TextAxes::of(n);
         if !axes.is_empty() {
-            by_id.insert(id.clone(), axes);
+            by_id.insert(id.clone(), RowAxes { axes, ..RowAxes::default() });
         }
         // Several rows can name one path (a nested level restated next to the instance's own).
         let mut rows: std::collections::BTreeMap<String, RowAxes> = std::collections::BTreeMap::new();
@@ -211,9 +211,9 @@ fn font_variations(msg: &Kv, json: &mut Value) {
                 rows.entry(format!("I{id};{}", path.join(";"))).or_default().add(row);
             }
         }
-        by_id.extend(rows.into_iter().map(|(key, r)| (key, r.axes)).filter(|(_, axes)| !axes.is_empty()));
+        by_id.extend(rows.into_iter().filter(|(_, r)| !r.axes.is_empty()));
     }
-    if !by_id.values().any(TextAxes::sets_axes) {
+    if !by_id.values().any(|r| r.axes.sets_axes()) {
         return;
     }
     each_tree_layer(json, &mut |layer| {
@@ -221,12 +221,18 @@ fn font_variations(msg: &Kv, json: &mut Value) {
             return;
         }
         let Some(sources) = layer.get("id").and_then(Value::as_str).map(|id| text_axes_sources(&by_id, id)) else { return };
-        if let Some(values) = sources.iter().find_map(|s| s.layer.as_ref())
+        // The lowest effective depth wins; `min_by` keeps the first (outer) source on a tie.
+        let pick = |level: fn(&RowAxes) -> Option<f64>| {
+            sources.iter().filter_map(|(depth, r)| Some((depth + level(r)?, *r))).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, r)| r)
+        };
+        let layer_axes = pick(|r| r.axes.layer.is_some().then_some(r.layer_level)).and_then(|r| r.axes.layer.as_ref());
+        let runs = pick(|r| r.axes.text_data.then_some(r.data_level)).map(|r| &r.axes.runs);
+        if let Some(values) = layer_axes
             && let Some(style) = layer.get_mut("style").and_then(Value::as_object_mut)
         {
             style.insert("fontVariations".into(), Value::Object(values.clone()));
         }
-        let Some(runs) = sources.iter().find(|s| s.text_data).map(|s| &s.runs).filter(|r| !r.is_empty()) else { return };
+        let Some(runs) = runs.filter(|r| !r.is_empty()) else { return };
         let Some(table) = layer.get_mut("styleOverrideTable").and_then(Value::as_object_mut) else { return };
         for (id, values) in runs {
             if let Some(run) = table.get_mut(id).and_then(Value::as_object_mut) {
@@ -377,16 +383,21 @@ fn glass_source<'a, V>(by_id: &'a std::collections::BTreeMap<String, V>, id: &st
     by_id.get(own_guid(id))
 }
 
-/// Every record setting axes for mapped layer `id`, outermost instance override first and the
-/// component text last ([`glass_source`]'s order, all of them rather than the first).
-fn text_axes_sources<'a>(by_id: &'a std::collections::BTreeMap<String, TextAxes>, id: &str) -> Vec<&'a TextAxes> {
+/// Every record setting axes for mapped layer `id` with its instance depth: the outermost
+/// instance's override at 0, the next instance's at 1 and so on ([`glass_source`]'s order, all of
+/// them rather than the first), and the component text last, below every override (infinite
+/// depth). A row's depth plus its `overrideLevel` is the level it sets, so an outer row restating
+/// level 2 loses to the own row (level 0) of the instance at depth 1.
+fn text_axes_sources<'a>(by_id: &'a std::collections::BTreeMap<String, RowAxes>, id: &str) -> Vec<(f64, &'a RowAxes)> {
     let mut out = Vec::new();
     let mut rest = Some(id.strip_prefix('I').unwrap_or(id));
+    let mut depth = 0.0;
     while let Some(suffix) = rest.filter(|r| r.contains(';')) {
-        out.extend(by_id.get(&format!("I{suffix}")));
+        out.extend(by_id.get(&format!("I{suffix}")).map(|r| (depth, r)));
         rest = suffix.split_once(';').map(|(_, r)| r);
+        depth += 1.0;
     }
-    out.extend(by_id.get(own_guid(id)));
+    out.extend(by_id.get(own_guid(id)).map(|r| (f64::INFINITY, r)));
     out
 }
 

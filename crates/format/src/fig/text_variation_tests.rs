@@ -247,9 +247,14 @@ fn label_row(fields: Fields) -> Kv<'static> {
 
 /// Text data "abcd" whose run 5 sets `opsz` to `opsz`.
 fn run_data(opsz: f32) -> (&'static str, Kv<'static>) {
+    run_text(opsz, "abcd")
+}
+
+/// Four characters `chars` whose last two are run 5, setting `opsz` to `opsz`.
+fn run_text(opsz: f32, chars: &str) -> (&'static str, Kv<'static>) {
     let row = object(vec![("styleID", Kv::Uint(5)), variations(vec![axis(tag(b"opsz"), opsz)])]);
     let data = object(vec![
-        ("characters", Kv::Str("abcd".into())),
+        ("characters", Kv::Str(chars.into())),
         ("characterStyleIDs", Kv::Array(vec![Kv::Uint(0), Kv::Uint(0), Kv::Uint(5), Kv::Uint(5)])),
         ("styleOverrideTable", Kv::Array(vec![row])),
     ]);
@@ -300,4 +305,49 @@ fn separate_rows_for_one_path_keep_both_layer_and_run_axes() {
     assert_eq!(copy_axes(rows), (axes(&[("opsz", 40.0)]), axes(&[("opsz", 60.0)])));
     let rows = vec![label_row(vec![run_data(60.0)]), label_row(vec![variations(vec![axis(tag(b"opsz"), 40.0)])])];
     assert_eq!(copy_axes(rows), (axes(&[("opsz", 40.0)]), axes(&[("opsz", 60.0)])));
+}
+
+#[test]
+fn nested_instances_rank_override_rows_by_depth_and_level() {
+    let main_axes = vec![variations(vec![axis(tag(b"opsz"), 14.0)])];
+    let main_run = vec![variations(vec![axis(tag(b"opsz"), 30.0)])];
+    let instance = |id: u64, name: &str, parent: u64, of: u64, rows: Vec<Kv<'static>>| {
+        node(id, "INSTANCE", name, parent, vec![("symbolData", object(vec![("symbolID", guid(of)), ("symbolOverrides", Kv::Array(rows))]))])
+    };
+    // A row of the outer instance on the nested copy's text, at `level`.
+    let outer_row = |level: i64, fields: Fields| {
+        let mut all = vec![("guidPath", object(vec![("guids", Kv::Array(vec![guid(41), guid(21)]))])), ("overrideLevel", Kv::Int(level))];
+        all.extend(fields);
+        object(all)
+    };
+    let outer_layer = |level| outer_row(level, vec![variations(vec![axis(tag(b"opsz"), 40.0)])]);
+    let outer_runs = |level| outer_row(level, vec![run_text(50.0, "outr")]);
+    let value = rest(vec![
+        node(20, "SYMBOL", "Main", 2, vec![]),
+        text(21, "Label", 20, main_axes, main_run),
+        // The card's nested instance sets its own layer and run axes.
+        node(40, "SYMBOL", "Card", 2, vec![]),
+        instance(41, "Nested", 40, 20, vec![label_row(vec![variations(vec![axis(tag(b"opsz"), 20.0)]), run_text(25.0, "nest")])]),
+        // Restating level 2 (the main's) loses to the nested instance's own rows (depth 1)...
+        instance(50, "Restated", 2, 40, vec![outer_layer(2), outer_runs(2)]),
+        // ...the outer instance's own rows (level 0) win...
+        instance(51, "Own", 2, 40, vec![outer_layer(0), outer_runs(0)]),
+        // ...and the layer's axes and the text data are ranked apart.
+        instance(52, "Mixed", 2, 40, vec![outer_layer(2), outer_runs(0)]),
+        instance(53, "Mixed back", 2, 40, vec![outer_layer(0), outer_runs(2)]),
+    ]);
+    let doc = import(&value);
+    let in_instance = |name: &str| {
+        let inst = doc.nodes().find(|n| n.name == name).unwrap().id;
+        let nested = doc.nodes().find(|n| n.name == "Nested" && n.parent == Some(inst)).unwrap().id;
+        let label = doc.nodes().find(|n| n.name == "Label" && n.parent == Some(nested)).unwrap();
+        let td = label.kind.text().unwrap();
+        let (layer, run) = layer_and_run(td);
+        (layer, run, td.characters.clone())
+    };
+    // The run axes go with the text data the import shows (its characters tell which).
+    assert_eq!(in_instance("Restated"), (axes(&[("opsz", 20.0)]), axes(&[("opsz", 25.0)]), "nest".into()));
+    assert_eq!(in_instance("Own"), (axes(&[("opsz", 40.0)]), axes(&[("opsz", 50.0)]), "outr".into()));
+    assert_eq!(in_instance("Mixed"), (axes(&[("opsz", 20.0)]), axes(&[("opsz", 50.0)]), "outr".into()));
+    assert_eq!(in_instance("Mixed back"), (axes(&[("opsz", 40.0)]), axes(&[("opsz", 25.0)]), "nest".into()));
 }
