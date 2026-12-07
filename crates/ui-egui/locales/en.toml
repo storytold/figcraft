@@ -1359,6 +1359,7 @@ name = "English"
 "Opening the file…" = "Opening the file…"
 "Opening {n} files as new files" = { one = "Opening as a new file", other = "Opening {n} files as new files" }
 "Open|comments" = "Open"
+"Optional" = "Optional"
 "Options" = "Options"
 "Orange" = "Orange"
 "Org chart" = "Org chart"
