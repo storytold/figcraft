@@ -31,18 +31,17 @@ pub(crate) fn pan(app: &mut FigApp, ctx: &Context, pos: Pos2) -> bool {
     true
 }
 
-/// The drag under way pans at the edge: a primary drag of the Move or a drawing tool that
-/// [`figcraft_engine::tools::ToolState::autopans`] allows, with no text being edited. Not while a
-/// manual pan (Space, or the middle button) is under way: that pan can carry the pointer off the
-/// canvas, where the view must follow the pointer, not the edge speed.
+/// The drag under way pans at the edge: a primary drag of the Move or a drawing tool, or a
+/// right-button copy drag (`pref.duplicateDrag`), that [`figcraft_engine::tools::ToolState::autopans`]
+/// allows, with no text being edited. Not while a manual pan (Space, or the middle button) is under
+/// way: that pan can carry the pointer off the canvas, where the view must follow the pointer, not
+/// the edge speed.
 pub(super) fn wanted(app: &FigApp, ctx: &Context) -> bool {
     let Ok(ds) = app.session.ds() else { return false };
-    app.canvas.dragging
-        && app.canvas.middle_pan.is_none()
-        && ds.text_edit.is_none()
-        && ds.vector_edit.is_none()
-        && ctx.input(|i| i.pointer.primary_down())
-        && app.session.tool.autopans(ds.view.zoom)
+    let held = ctx.input(|i| {
+        (app.canvas.dragging && i.pointer.primary_down()) || (app.canvas.secondary_drag && i.pointer.button_down(egui::PointerButton::Secondary))
+    });
+    held && app.canvas.middle_pan.is_none() && ds.text_edit.is_none() && ds.vector_edit.is_none() && app.session.tool.autopans(ds.view.zoom)
 }
 
 #[cfg(test)]

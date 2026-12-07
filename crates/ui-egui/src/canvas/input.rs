@@ -430,6 +430,11 @@ fn secondary_drag(app: &mut FigApp, ctx: &egui::Context, resp: &egui::Response, 
     use egui::PointerButton::Secondary;
     if app.canvas.secondary_drag {
         if ctx.input(|i| i.pointer.button_down(Secondary)) {
+            // Held near the edge it pans first, as a primary drag does, so the copy lands on the
+            // document point now under the pointer.
+            if super::autopan::wanted(app, ctx) {
+                super::autopan::pan(app, ctx, pos);
+            }
             send(app, PointerKind::Move, pos, mods);
             return true;
         }

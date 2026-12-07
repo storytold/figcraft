@@ -41,16 +41,24 @@ impl Session {
             || crate::board::path_handle_at(&doc, &sel, p, zoom).is_some()
             || crate::board_table::border_at(&doc, &sel, p, zoom).is_some();
         let on_layer = label_at(&doc, page, &self.tool.labels, p).is_some()
-            || self.hit_pick(&doc, page, p, ev.tol() * 2.0, ev.cmd).is_some()
+            || self.hit_pick(&doc, page, p, ev.tol() * 2.0, false).is_some()
             || selection_box(&doc, &sel).is_some_and(|q| in_quad(&q, p));
         if on_handle || !on_layer {
             return Ok(());
         }
-        self.move_down(ev)?;
-        // Only a drag of layers: a press that would mark out a box (Cmd/Ctrl on a layer that isn't
-        // selected) starts nothing.
-        if !matches!(self.tool.gesture, Gesture::Move { .. }) {
-            self.tool.gesture = Gesture::None;
+        // The press picks as a right click does for the context menu: a selected layer (or one
+        // inside the selection) keeps the whole selection, another layer is selected; Shift and
+        // Cmd/Ctrl don't add, take out or pick deeper.
+        self.move_down(&PointerEvent { shift: false, cmd: false, ctrl: false, ..ev.clone() })?;
+        match &mut self.tool.gesture {
+            // A release without a drag leaves that selection for the context menu: it doesn't
+            // narrow it to the layer pressed, or take that layer out.
+            Gesture::Move { deselect, keep, .. } => {
+                *deselect = None;
+                *keep = None;
+            }
+            // Only a drag of layers starts.
+            g => *g = Gesture::None,
         }
         Ok(())
     }

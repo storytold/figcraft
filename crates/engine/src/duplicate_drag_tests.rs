@@ -73,6 +73,23 @@ fn with_the_right_button_chosen_it_drags_out_a_copy_and_alt_only_moves() {
 }
 
 #[test]
+fn a_right_click_without_a_drag_keeps_a_multi_selection() {
+    let (mut s, a) = scene();
+    let out = ex(&mut s, "shape.rectangle", json!({"x": 200, "y": 0, "width": 100, "height": 100}));
+    let b = crate::params::id_of(&out["id"]).unwrap();
+    ex(&mut s, "pref.duplicateDrag", json!({"by": "right"}));
+    // Shift held too: a primary Shift-click there would take the layer out.
+    for shift in [false, true] {
+        ex(&mut s, "select.set", json!({"ids": [a, b]}));
+        let ev = |kind| PointerEvent { secondary: true, shift, ..PointerEvent::at(kind, 50.0, 50.0, 1.0) };
+        s.pointer(&ev(PointerKind::Down)).unwrap();
+        s.pointer(&ev(PointerKind::Up)).unwrap();
+        assert_eq!(s.selection(), vec![a, b], "shift {shift}: the context menu gets both layers");
+        assert_eq!(layers(&s), 2);
+    }
+}
+
+#[test]
 fn a_right_press_off_the_layers_or_with_another_tool_starts_nothing() {
     let (mut s, a) = scene();
     ex(&mut s, "pref.duplicateDrag", json!({"by": "right"}));
