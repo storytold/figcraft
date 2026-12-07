@@ -27,6 +27,8 @@ struct GroupCheckpoint {
     ui_requests: usize,
     document_selection_revision: u64,
     last_command: Option<(String, Value)>,
+    /// Closed tabs the group reopened (or closed) come back off (or on) the list on failure.
+    closed_tabs: Vec<String>,
 }
 
 impl Session {
@@ -363,6 +365,7 @@ impl Session {
             ui_requests: self.ui_requests.len(),
             document_selection_revision: self.document_selection_revision,
             last_command: self.last_command.clone(),
+            closed_tabs: self.closed_tabs.clone(),
         };
         // The steps inside are dropped again below, so they mustn't push the oldest ones out.
         for ds in &mut self.docs {
@@ -407,6 +410,7 @@ impl Session {
         // UI requests are deferred group effects, just like collaboration events.
         self.ui_requests.truncate(before.ui_requests);
         self.document_selection_revision = before.document_selection_revision;
+        self.closed_tabs = before.closed_tabs;
         if restore_last_command {
             self.last_command = before.last_command;
         }
