@@ -143,19 +143,41 @@ fn picker(app: &mut FigApp, ui: &mut Ui, anchor: Rect, bottom: f32, t: &Tokens) 
     }
 }
 
-/// The table's part of the bar over the selection from `x`: add a row or a column at the end,
-/// remove the last row or column. Where the next part starts.
+/// The buttons of the table's part of the bar: add a row or a column at the end and remove the
+/// last row or column, or with a row or column picked by its grabber, insert one before or after
+/// it and delete it. Each: icon, tooltip, action and index.
+fn table_buttons(app: &FigApp) -> Vec<(Icon, &'static str, &'static str, Option<usize>)> {
+    match figcraft_engine::board_table::picked_line(&app.session) {
+        None => vec![
+            (Icon::AddRow, tr("Add row"), "addRow", None),
+            (Icon::RemoveRow, tr("Remove row"), "removeRow", None),
+            (Icon::AddColumn, tr("Add column"), "addColumn", None),
+            (Icon::RemoveColumn, tr("Remove column"), "removeColumn", None),
+        ],
+        Some(g) if g.column => vec![
+            (Icon::AddColumnLeft, tr("Insert column left"), "addColumn", Some(g.index)),
+            (Icon::AddColumn, tr("Insert column right"), "addColumn", Some(g.index + 1)),
+            (Icon::RemoveColumn, tr("Delete column"), "removeColumn", Some(g.index)),
+        ],
+        Some(g) => vec![
+            (Icon::AddRowAbove, tr("Insert row above"), "addRow", Some(g.index)),
+            (Icon::AddRow, tr("Insert row below"), "addRow", Some(g.index + 1)),
+            (Icon::RemoveRow, tr("Delete row"), "removeRow", Some(g.index)),
+        ],
+    }
+}
+
+/// The table's part of the bar over the selection from `x` (see [`table_buttons`]). Where the
+/// next part starts.
 pub(crate) fn table_part(app: &mut FigApp, ui: &mut Ui, mut x: f32, cy: f32, t: &Tokens) -> f32 {
-    let cells = [
-        (Icon::AddRow, tr("Add row"), "addRow"),
-        (Icon::RemoveRow, tr("Remove row"), "removeRow"),
-        (Icon::AddColumn, tr("Add column"), "addColumn"),
-        (Icon::RemoveColumn, tr("Remove column"), "removeColumn"),
-    ];
-    for (icon, tip, action) in cells {
+    for (i, (icon, tip, action, index)) in table_buttons(app).into_iter().enumerate() {
         let r = Rect::from_center_size(pos2(x + 14.0, cy), vec2(28.0, 28.0));
-        if tool_cell(ui, t, r, ("bb_table", action), icon, false, tip).clicked() {
-            app.run("board.tableEdit", json!({"action": action}));
+        if tool_cell(ui, t, r, ("bb_table", action, i), icon, false, tip).clicked() {
+            let params = match index {
+                Some(index) => json!({"action": action, "index": index}),
+                None => json!({"action": action}),
+            };
+            app.run("board.tableEdit", params);
         }
         x += 30.0;
     }
@@ -163,4 +185,6 @@ pub(crate) fn table_part(app: &mut FigApp, ui: &mut Ui, mut x: f32, cy: f32, t: 
 }
 
 /// The table part's width (with the gap after it).
-pub(crate) const TABLE_PART_W: f32 = 4.0 * 30.0 + 8.0;
+pub(crate) fn table_part_w(app: &FigApp) -> f32 {
+    table_buttons(app).len() as f32 * 30.0 + 8.0
+}

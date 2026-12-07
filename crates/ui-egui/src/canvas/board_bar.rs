@@ -142,6 +142,8 @@ struct Has {
     /// Every selected board object is a connector: the colour part offers any colour too.
     only_lines: bool,
     table: bool,
+    /// The table part's width (its buttons depend on whether a row or column is picked).
+    table_w: f32,
     /// The first selected code block's language: the bar ends in the language menu.
     code: Option<CodeLanguage>,
     /// One link card selected: the bar offers to open its page.
@@ -217,6 +219,7 @@ fn has(app: &FigApp) -> Option<Has> {
             Some(BoardItem::Label { .. }) => h.text = true,
             Some(BoardItem::Table) => {
                 h.table = true;
+                h.table_w = crate::board_picker::table_part_w(app);
                 h.color = true;
             }
             Some(BoardItem::CodeBlock { language }) => {
@@ -285,7 +288,7 @@ impl Has {
             w += LINE_W - if self.connector.as_ref().is_some_and(|l| l.branch) { ROUTING_W } else { 0.0 };
         }
         if self.table {
-            w += crate::board_picker::TABLE_PART_W;
+            w += self.table_w;
         }
         if self.code.is_some() {
             w += LANGUAGE_W + PART_END;
@@ -313,6 +316,15 @@ pub(crate) fn place(sel: Rect, size: egui::Vec2, canvas: Rect) -> Pos2 {
     pos2(cx - w / 2.0, y)
 }
 
+/// Whether the selection is a table that shows its row and column grabbers (the Move tool, out of
+/// Dev Mode).
+fn table_grabbers_shown(app: &FigApp) -> bool {
+    let Ok(ds) = app.session.ds() else { return false };
+    app.session.tool.tool == figcraft_engine::tools::ToolId::Move
+        && !app.session.tool.dev_mode
+        && !figcraft_engine::board_table::grabbers(&ds.doc, &ds.selection, ds.view.zoom).is_empty()
+}
+
 /// The bar above a board's selection, while nothing is being dragged (a "+" handle included) and
 /// the file can be edited.
 pub fn show(app: &mut FigApp, ctx: &egui::Context) {
@@ -330,6 +342,10 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     // Clear of the "+" below an org chart's node too.
     if crate::mind_handles::below(app) {
         sel.max.y += crate::board_connect::REACH;
+    }
+    // Clear of a selected table's column grabbers above it.
+    if table_grabbers_shown(app) {
+        sel.min.y -= figcraft_engine::board_table::GRAB_REACH_PX as f32;
     }
     let size = vec2(h.width(), 40.0);
     let at = place(sel, size, app.canvas.rect);
@@ -397,8 +413,8 @@ fn color_part(app: &mut FigApp, ui: &mut Ui, mut x: f32, cy: f32, t: &Tokens, li
         }
         paint_choice(ui.painter(), r, &Mark::Color(*c), t.icon);
         if resp.clicked() {
-            let cell = figcraft_engine::board_table::active_cell(&app.session);
-            app.run("board.setColor", cell.map_or(json!({"color": name}), |c| json!({"ids": [c], "color": name})));
+            let cells = figcraft_engine::board_table::active_cells(&app.session);
+            app.run("board.setColor", if cells.is_empty() { json!({"color": name}) } else { json!({"ids": cells, "color": name}) });
         }
         x += SWATCH + GAP;
     }

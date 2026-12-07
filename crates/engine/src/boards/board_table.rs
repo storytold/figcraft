@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 
 use crate::board::{INK, add_text, require};
 use crate::cmd::CommandSpec;
-use crate::params::{get, id, num, num_or, opt_index, req_string};
+use crate::params::{get, id, num, num_or, opt_index, req_index, req_string};
 use crate::tools::{Gesture, PointerEvent, within_slop};
 use crate::{EngineError, Result, Session, bad, spec, textedit};
 
@@ -62,7 +62,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "board.tableEdit",
             "Edit table",
-            "{id? (a table or a layer in one; default the selection), action: addRow|addColumn|removeRow|removeColumn|resizeColumn|resizeRow, index? (where the new one goes, which one goes or which one is sized; default the last), size? (resizeColumn: the column's width, and the table grows or shrinks with it; resizeRow: the row's least height, and it still grows with its text)} → {id, rows, columns, cells}",
+            "{id? (a table or a layer in one; default the selection), action: addRow|addColumn|removeRow|removeColumn|resizeColumn|resizeRow|moveRow|moveColumn, index? (where the new one goes, which one goes or which one is sized; default the last), size? (resizeColumn: the column's width, and the table grows or shrinks with it; resizeRow: the row's least height, and it still grows with its text), from?, to? (moveRow, moveColumn: the row's or column's index now and the one it moves to)} → {id, rows, columns, cells}",
             true,
             edit_cmd
         ),
@@ -300,6 +300,37 @@ fn resize_row(doc: &mut Document, table: NodeId, index: usize, size: f64) -> Res
     Ok(())
 }
 
+/// `table`'s row (or `column`) `from` moved to index `to`, the others closing up behind it. A
+/// column's cells move in every row, so its width in `widths` (the columns') goes with it.
+fn move_line(doc: &mut Document, table: NodeId, column: bool, (from, to): (usize, usize), widths: &mut Vec<f64>) -> Result<()> {
+    let rows = parts(doc, table).0;
+    if column {
+        for row in rows {
+            if let Some(cell) = cells(doc, row).get(from).copied() {
+                doc.reorder(cell, to)?;
+            }
+        }
+        if from < widths.len() && to < widths.len() {
+            let w = widths.remove(from);
+            widths.insert(to, w);
+        }
+    } else if let Some(row) = rows.get(from).copied() {
+        // Rows come before the column lines among the table's layers.
+        doc.reorder(row, to.min(rows.len() - 1))?;
+    }
+    Ok(())
+}
+
+/// [`move_line`] with the table settled as `board.tableEdit` leaves it: each column at its width,
+/// the column lines on its borders, the first row tinted and a line under every row but the
+/// last. A drag's preview shows the table so.
+fn move_settled(doc: &mut Document, table: NodeId, column: bool, from_to: (usize, usize)) -> Result<()> {
+    let mut widths = column_widths(doc, &parts(doc, table).0);
+    move_line(doc, table, column, from_to, &mut widths)?;
+    set_columns(doc, table, &widths);
+    restyle(doc, table)
+}
+
 /// Each cell's text layer, row by row (null for a cell without one).
 fn cell_texts(doc: &Document, table: NodeId) -> Value {
     let text = |cell: NodeId| {
@@ -498,8 +529,21 @@ fn edit_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             let size = num(p, "size").filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, "`size` is the row's height, a number"))?;
             resize_row(doc, table, i, size)?;
         }
+        "moveRow" | "moveColumn" => {
+            let column = action == "moveColumn";
+            let n = if column { columns } else { rows.len() };
+            let line = |key: &str| match req_index(cmd, p, key)? {
+                i if i < n => Ok(i),
+                _ => Err(bad(cmd, format!("`{key}` is from 0 to {}", n.saturating_sub(1)))),
+            };
+            let (from, to) = (line("from")?, line("to")?);
+            move_line(doc, table, column, (from, to), &mut widths)?;
+        }
         other => {
-            return Err(bad(cmd, format!("`action` is addRow, addColumn, removeRow, removeColumn, resizeColumn or resizeRow, not `{other}`")));
+            return Err(bad(
+                cmd,
+                format!("`action` is addRow, addColumn, removeRow, removeColumn, resizeColumn, resizeRow, moveRow or moveColumn, not `{other}`"),
+            ));
         }
     }
     set_columns(doc, table, &widths);
@@ -603,6 +647,48 @@ impl Session {
         Ok(())
     }
 
+    /// A press on a row's or a column's grabber: it is picked (its cells take the board colours)
+    /// and a drag moves it.
+    pub(crate) fn table_grab_down(&mut self, g: Grabber, start: Point) -> Result<()> {
+        self.tool.table_cells = line_cells(self.doc()?, g);
+        self.tool.table_line = Some(g.column);
+        self.begin_interaction(if g.column { "Move column" } else { "Move row" })?;
+        self.tool.gesture = Gesture::TableGrab(g, start);
+        Ok(())
+    }
+
+    /// The grabber dragged: the row or column shows at the index under the pointer.
+    pub(crate) fn table_grab_drag(&mut self, ev: &PointerEvent, g: Grabber, start: Point) {
+        self.tool.gesture = Gesture::TableGrab(g, start);
+        if within_slop(ev, start) {
+            let _ = self.preview(|_, _| Ok(()));
+        } else {
+            let _ = self.preview(|d, _| {
+                let to = grab_target(d, g, ev.p());
+                move_settled(d, g.table, g.column, (g.index, to))
+            });
+        }
+        self.tool.overlay.cursor = crate::tools::Cursor::Grabbing;
+        if let Ok(ds) = self.ds_mut() {
+            ds.revision += 1;
+        }
+    }
+
+    /// The grabber let go: `board.tableEdit` `moveRow` or `moveColumn`, one undo step. A click
+    /// only picks the row or column.
+    pub(crate) fn table_grab_up(&mut self, ev: &PointerEvent, g: Grabber, start: Point) -> Result<()> {
+        self.cancel_interaction()?;
+        if within_slop(ev, start) {
+            return Ok(());
+        }
+        let to = grab_target(self.doc()?, g, ev.p());
+        if to != g.index {
+            let action = if g.column { "moveColumn" } else { "moveRow" };
+            self.execute("board.tableEdit", &json!({"id": g.table, "action": action, "from": g.index, "to": to}))?;
+        }
+        Ok(())
+    }
+
     /// A press with the Move tool: a click that follows on the selected table picks a cell.
     pub(crate) fn table_press(&mut self, sel: &[NodeId], p: Point) {
         let table = self.doc().ok().and_then(|d| match sel {
@@ -611,7 +697,8 @@ impl Session {
         });
         self.tool.table_press = table.map(|_| p);
         if table.is_none() {
-            self.tool.table_cell = None;
+            self.tool.table_cells.clear();
+            self.tool.table_line = None;
         }
     }
 
@@ -629,7 +716,102 @@ impl Session {
             let row = slot_of(&row_heights(doc, &rows), q.y).and_then(|i| rows.get(i).copied())?;
             slot_of(&column_widths(doc, &rows), q.x).and_then(|i| cells(doc, row).get(i).copied())
         })();
-        self.tool.table_cell = cell;
+        self.tool.table_cells = cell.into_iter().collect();
+        self.tool.table_line = None;
+    }
+}
+
+/// A row's grabber (on the table's left edge) or a column's (on its top edge) of the selected
+/// table: a click picks the row or column, a drag moves it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Grabber {
+    pub table: NodeId,
+    pub column: bool,
+    pub index: usize,
+}
+
+/// Grabbers on screen (pixels): how far out from the table's edge they start, how thick they
+/// are, and how long at most (a row or column shorter than `GRAB_MIN_PX` on screen gets none).
+const GRAB_GAP_PX: f64 = 8.0;
+const GRAB_THICK_PX: f64 = 12.0;
+const GRAB_LEN_PX: f64 = 24.0;
+const GRAB_MIN_PX: f64 = 12.0;
+/// How far out from the table's edge the grabbers reach on screen (pixels): what lies over the
+/// table (the bar over the selection) stays clear of them.
+pub const GRAB_REACH_PX: f64 = GRAB_GAP_PX + GRAB_THICK_PX;
+
+/// The selected table's grabbers at `zoom`, each with its box's corners on the page, in order
+/// around it. None unless the selection is one table.
+pub fn grabbers(doc: &Document, sel: &[NodeId], zoom: f64) -> Vec<(Grabber, [Point; 4])> {
+    let [table] = *sel else { return Vec::new() };
+    if doc.node(table).is_none_or(|n| n.board != Some(BoardItem::Table) || n.locked) {
+        return Vec::new();
+    }
+    let px = 1.0 / zoom.max(1e-6);
+    let rows = parts(doc, table).0;
+    let xf = doc.world_transform(table);
+    let mut out = Vec::new();
+    for (column, sizes) in [(false, row_heights(doc, &rows)), (true, column_widths(doc, &rows))] {
+        let mut start = 0.0;
+        for (index, s) in sizes.into_iter().enumerate() {
+            let (mid, len) = (start + s / 2.0, (s / px - 8.0).min(GRAB_LEN_PX) * px);
+            start += s;
+            if s / px < GRAB_MIN_PX {
+                continue;
+            }
+            // Along the line from `a` to `b`, across from the edge outwards.
+            let (a, b) = (mid - len / 2.0, mid + len / 2.0);
+            let (out0, out1) = (-(GRAB_GAP_PX + GRAB_THICK_PX) * px, -GRAB_GAP_PX * px);
+            let q = |along: f64, across: f64| xf * if column { Point::new(along, across) } else { Point::new(across, along) };
+            let corners = [q(a, out0), q(b, out0), q(b, out1), q(a, out1)];
+            out.push((Grabber { table, column, index }, corners));
+        }
+    }
+    out
+}
+
+/// The grabber under `p` at `zoom` (see [`grabbers`]).
+pub fn grabber_at(doc: &Document, sel: &[NodeId], p: Point, zoom: f64) -> Option<Grabber> {
+    grabbers(doc, sel, zoom).into_iter().find(|(_, c)| crate::tools::in_quad(c, p)).map(|(g, _)| g)
+}
+
+/// Where grabber `g` dragged to `p` puts its row or column: the one under the pointer, the first
+/// or the last past the table's ends.
+fn grab_target(doc: &Document, g: Grabber, p: Point) -> usize {
+    let rows = parts(doc, g.table).0;
+    let sizes = if g.column { column_widths(doc, &rows) } else { row_heights(doc, &rows) };
+    let v = along(doc, g.table, g.column, p);
+    let last = sizes.len().saturating_sub(1);
+    if v.is_nan() || v < 0.0 { 0 } else { slot_of(&sizes, v).unwrap_or(last) }
+}
+
+/// The row or column picked with its grabber, while every cell of it still is.
+pub fn picked_line(s: &Session) -> Option<Grabber> {
+    let column = s.tool.table_line?;
+    let ds = s.ds().ok()?;
+    let [table] = ds.selection.as_slice() else { return None };
+    let doc = &ds.doc;
+    table_of(doc, *table).filter(|t| t == table)?;
+    let rows = parts(doc, *table).0;
+    // Where the picked cells still in the table are now: the row or column follows them through
+    // moves, and through rows or columns added or removed (also by others in a live session).
+    let index = s.tool.table_cells.iter().find_map(|c| {
+        if column {
+            rows.iter().find_map(|r| cells(doc, *r).iter().position(|k| k == c))
+        } else {
+            rows.iter().position(|r| cells(doc, *r).contains(c))
+        }
+    })?;
+    Some(Grabber { table: *table, column, index })
+}
+
+/// The cells of grabber `g`'s row or column as they are now, in order.
+fn line_cells(doc: &Document, g: Grabber) -> Vec<NodeId> {
+    let rows = parts(doc, g.table).0;
+    if g.column {
+        rows.iter().filter_map(|r| cells(doc, *r).get(g.index).copied()).collect()
+    } else {
+        rows.get(g.index).map(|r| cells(doc, *r)).unwrap_or_default()
     }
 }
 
@@ -683,11 +865,27 @@ pub(crate) fn cells_of(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     ids.iter().flat_map(of).collect()
 }
 
-/// The cell the board colours apply to: the one last clicked in the selected table.
+/// The cells the board colours apply to: the one last clicked in the selected table, or every
+/// cell of the row or column picked with its grabber, as it is now ([`picked_line`]), in order.
+pub fn active_cells(s: &Session) -> Vec<NodeId> {
+    if s.tool.table_line.is_some() {
+        let line = picked_line(s);
+        return s.ds().ok().zip(line).map(|(ds, g)| line_cells(&ds.doc, g)).unwrap_or_default();
+    }
+    let Ok(ds) = s.ds() else { return Vec::new() };
+    let [table] = ds.selection.as_slice() else { return Vec::new() };
+    if table_of(&ds.doc, *table) != Some(*table) {
+        return Vec::new();
+    }
+    s.tool.table_cells.iter().copied().filter(|c| ds.doc.is_ancestor(*table, *c)).collect()
+}
+
+/// The one cell clicked in the selected table (none with a row or column picked).
 pub fn active_cell(s: &Session) -> Option<NodeId> {
-    let (cell, ds) = (s.tool.table_cell?, s.ds().ok()?);
-    let [table] = ds.selection.as_slice() else { return None };
-    (table_of(&ds.doc, *table) == Some(*table) && ds.doc.is_ancestor(*table, cell)).then_some(cell)
+    match (s.tool.table_line, active_cells(s).as_slice()) {
+        (None, [cell]) => Some(*cell),
+        _ => None,
+    }
 }
 
 /// A double-click on a table: type in the cell under the pointer (`leaf`). False when it hit no

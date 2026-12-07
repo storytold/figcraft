@@ -402,6 +402,7 @@ fn selection_overlay(
     if let Some(cell) = figcraft_engine::board_table::active_cell(&app.session) {
         draw_outline(app, painter, doc, cell, stroke(accent(painter), 2.0));
     }
+    picked_line_outline(app, painter, doc);
     if shift == egui::Vec2::ZERO {
         painter.extend(geo.outlines.iter().cloned());
     } else {
@@ -478,6 +479,9 @@ fn selection_overlay(
         if !measuring && !cropping {
             arc_overlay(app, painter, col);
             shape_overlay(app, painter, col);
+            if !app.session.tool.dev_mode && !geo.locked && app.session.tool.tool == ToolId::Move {
+                table_grabbers(app, painter, doc, sel, zoom, col);
+            }
         }
         if app.session.tool.tool == ToolId::Scale {
             // The point that stays put: the dragged pivot, else the anchor.
@@ -504,6 +508,50 @@ fn selection_overlay(
         }
     }
     size_label
+}
+
+/// The outline around the row or column of the selected table picked with its grabber.
+fn picked_line_outline(app: &FigApp, painter: &egui::Painter, doc: &Document) {
+    let Some(line) = figcraft_engine::board_table::picked_line(&app.session) else { return };
+    let cells = figcraft_engine::board_table::active_cells(&app.session);
+    let (Some(first), Some(last)) = (cells.first(), cells.last()) else { return };
+    let (Some(a), Some(b)) = (node_quad(app, doc, *first), node_quad(app, doc, *last)) else { return };
+    // The cells in their order now: from the first one's top-left to the last one's bottom-right
+    // (corners tl, tr, br, bl).
+    let quad = if line.column { [a[0], a[1], b[2], b[3]] } else { [a[0], b[1], b[2], a[3]] };
+    painter.add(Shape::closed_line(quad.to_vec(), stroke(accent(painter), 2.0)));
+}
+
+/// The selected table's row grabbers (left of it) and column grabbers (above it): the one under
+/// the pointer and the picked one stand out.
+fn table_grabbers(app: &FigApp, painter: &egui::Painter, doc: &Document, sel: &[NodeId], zoom: f64, col: Color32) {
+    use figcraft_engine::board_table as table;
+    let all = table::grabbers(doc, sel, zoom);
+    if all.is_empty() {
+        return;
+    }
+    let hover = painter.ctx().pointer_hover_pos().map(|p| app.to_page(p));
+    let hovered = hover.and_then(|p| table::grabber_at(doc, sel, p, zoom));
+    let picked = table::picked_line(&app.session);
+    for (g, corners) in all {
+        let pts = corners.map(|c| app.to_screen(c.x, c.y));
+        let r = Rect::from_points(&pts);
+        let on = picked == Some(g);
+        let (fill, mark) = if on {
+            (col, Color32::WHITE)
+        } else if hovered == Some(g) {
+            (col.gamma_multiply(0.2), col)
+        } else {
+            (Color32::WHITE, Color32::from_gray(140))
+        };
+        painter.rect_filled(r, CornerRadius::same(4), fill);
+        painter.rect_stroke(r, CornerRadius::same(4), stroke(if on { col } else { Color32::from_gray(200) }, 1.0), StrokeKind::Inside);
+        // Three dots along it: something to take hold of.
+        let along = if g.column { vec2(4.0, 0.0) } else { vec2(0.0, 4.0) };
+        for k in [-1.0, 0.0, 1.0] {
+            painter.circle_filled(r.center() + along * k, 1.25, mark);
+        }
+    }
 }
 
 /// The connector tool's attach points on the object under the pointer; the one its end is at is a

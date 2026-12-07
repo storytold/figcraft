@@ -285,9 +285,10 @@ impl Session {
         let edit = !Arc::ptr_eq(&ds.doc, &bdoc) && ds.interaction.is_none();
         ds.clean_selection();
         ds.revision += 1;
-        // A table cell picked with a click lasts only while the selection stays put.
+        // Table cells picked with a click last only while the selection stays put.
         if ds.selection != bsel {
-            self.tool.table_cell = None;
+            self.tool.table_cells.clear();
+            self.tool.table_line = None;
         }
         if edit {
             self.record(uid, spec.history.then_some(spec.label), bdoc, bsel, bpage);

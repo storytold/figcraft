@@ -49,6 +49,14 @@ impl Session {
             self.tool.overlay.shape = shape_hint(&doc, id, handle, ev.zoom);
             return Ok(());
         }
+        // A selected table's row and column grabbers sit just outside it, partly over its
+        // rotation zones: they come first.
+        if edits
+            && self.tool.tool == ToolId::Move
+            && let Some(g) = crate::board_table::grabber_at(&doc, &sel, ev.p(), ev.zoom)
+        {
+            return self.table_grab_down(g, ev.p());
+        }
         if let Some(h) = handle_at(&doc, &sel, ev.p(), ev.zoom).filter(|_| edits) {
             let ids = roots(&doc, &sel);
             if let Handle::Rotate(_) = h {
@@ -613,6 +621,11 @@ impl Session {
             Gesture::TableBorder(b, start) => {
                 let (b, start) = (*b, *start);
                 self.table_border_drag(ev, b, start);
+                return Ok(());
+            }
+            Gesture::TableGrab(g, start) => {
+                let (g, start) = (*g, *start);
+                self.table_grab_drag(ev, g, start);
                 return Ok(());
             }
             Gesture::PenDrag { anchor, press } => {
