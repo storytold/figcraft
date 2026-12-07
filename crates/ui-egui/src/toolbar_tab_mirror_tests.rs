@@ -159,6 +159,43 @@ fn the_toolbar_runs_from_the_right_when_mirrored() {
     }
 }
 
+/// The Move tool's middle x after a trackpad scroll of `delta` over it, on a canvas too narrow
+/// for the toolbar.
+fn move_tool_after_scroll(mirrored: bool, delta: egui::Vec2) -> (f32, f32) {
+    let mut u = design_file(mirrored);
+    u.screen = egui::vec2(420.0, 900.0);
+    u.frame(vec![]);
+    u.frame(vec![]);
+    let (bar, canvas) = (crate::toolbar::bar_width(&u.app), u.app.canvas.rect);
+    assert!(bar > canvas.width(), "the toolbar ({bar}) overflows the canvas {canvas:?}");
+    let before = bounds(&mut u, Role::Button, "Move").center();
+    let source = egui::MouseWheelSource::Trackpad;
+    let scroll = Event::MouseWheel { unit: egui::MouseWheelUnit::Point, source, delta, phase: egui::TouchPhase::Move, modifiers: Default::default() };
+    u.frame(vec![Event::PointerMoved(before), scroll]);
+    for _ in 0..30 {
+        u.frame(vec![]);
+    }
+    (before.x, bounds(&mut u, Role::Button, "Move").center().x)
+}
+
+/// A sideways swipe slides a narrow toolbar as a drag would: the tools follow the fingers, and the
+/// later ones come in from the strip's end, the left when mirrored. The wheel's down brings them
+/// in either way.
+#[test]
+fn a_narrow_toolbar_scrolls_toward_its_end() {
+    for mirrored in [false, true] {
+        // Toward the toolbar's end: leftwards, mirrored rightwards.
+        let ahead = if mirrored { 1.0 } else { -1.0 };
+        let (before, after) = move_tool_after_scroll(mirrored, egui::vec2(60.0 * ahead, 0.0));
+        assert!((after - before) * ahead > 10.0, "mirrored: {mirrored}, a swipe: Move from {before} to {after}");
+        // The other way, the toolbar is already at its start.
+        let (before, after) = move_tool_after_scroll(mirrored, egui::vec2(-60.0 * ahead, 0.0));
+        assert!((after - before).abs() < 0.5, "mirrored: {mirrored}, a swipe back: Move from {before} to {after}");
+        let (before, after) = move_tool_after_scroll(mirrored, egui::vec2(0.0, -60.0));
+        assert!((after - before) * ahead > 10.0, "mirrored: {mirrored}, the wheel: Move from {before} to {after}");
+    }
+}
+
 #[test]
 fn a_tool_flyout_opens_on_the_mirrored_side() {
     for mirrored in [false, true] {
@@ -177,14 +214,23 @@ fn a_tool_flyout_opens_on_the_mirrored_side() {
     }
 }
 
-/// One frame of `events` in a window whose inside is at `window` on the screen.
-fn frame_in(u: &mut Ui, window: Rect, events: Vec<Event>) {
+/// A window on the screen: its inside, and its outside with the title bar and borders the system
+/// draws around it.
+#[derive(Clone, Copy)]
+struct Window {
+    inner: Rect,
+    outer: Rect,
+}
+
+/// One frame of `events` in `window`.
+fn frame_in(u: &mut Ui, window: Window, events: Vec<Event>) {
     let mut raw = RawInput { events, ..Default::default() };
-    raw.viewports.insert(ViewportId::ROOT, ViewportInfo { inner_rect: Some(window), ..Default::default() });
+    let info = ViewportInfo { inner_rect: Some(window.inner), outer_rect: Some(window.outer), ..Default::default() };
+    raw.viewports.insert(ViewportId::ROOT, info);
     u.frame_raw(raw);
 }
 
-fn press(u: &mut Ui, window: Rect, p: Pos2, pressed: bool) {
+fn press(u: &mut Ui, window: Window, p: Pos2, pressed: bool) {
     let button = Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
     frame_in(u, window, vec![Event::PointerMoved(p), button]);
 }
@@ -196,7 +242,14 @@ fn a_tab_dragged_off_the_strip_is_held_by_its_new_windows_tab() {
             let case = format!("{title_bar:?}, mirrored: {mirrored}");
             let mut u = three_files(mirrored);
             u.app.ui.title_bar = title_bar;
-            let window = Rect::from_min_size(pos2(200.0, 100.0), u.screen);
+            let inner = Rect::from_min_size(pos2(200.0, 100.0), u.screen);
+            // The system's title bar and borders around a window with one; none without.
+            let outer = if title_bar == crate::TitleBar::Native {
+                Rect::from_min_max(inner.min - egui::vec2(8.0, 31.0), inner.max + egui::vec2(8.0, 8.0))
+            } else {
+                inner
+            };
+            let window = Window { inner, outer };
             frame_in(&mut u, window, vec![]);
             // The first file tab: where the new window's one tab will be, as that window has this
             // one's width, window buttons and Home.
@@ -222,10 +275,12 @@ fn a_tab_dragged_off_the_strip_is_held_by_its_new_windows_tab() {
             press(&mut u, window, to, false);
             frame_in(&mut u, window, vec![]);
             let [w] = &u.app.windows.list[..] else { panic!("{case}: no new window") };
+            // The new window's outer corner, then its inside, past the same title bar and borders.
             let at = w.geo.pos.expect("the new window's place");
+            let inside = at + (inner.min - outer.min);
             // Where the pointer is inside the new window: on its file tab, not on its window
-            // buttons or Home.
-            let held = window.min + to.to_vec2() - at.to_vec2();
+            // buttons, Home or the title bar.
+            let held = inner.min + to.to_vec2() - inside.to_vec2();
             assert!(first.contains(held), "{case}: held at {held:?}, the tab is at {first:?}");
         }
     }

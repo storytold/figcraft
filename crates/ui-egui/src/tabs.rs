@@ -594,7 +594,13 @@ fn present_overflow_menu(app: &FigApp, resp: &egui::Response, present_on: Option
 fn detach_tab(app: &mut FigApp, ui: &Ui, i: usize, at: Option<egui::Pos2>, tabs_from_start: f32) {
     // Where the pointer let go, on the screen, with the new window's tab under it.
     let rtl = app.ui.mirrored;
-    let at = at.and_then(|p| ui.input(|inp| inp.viewport().inner_rect).map(|r| r.min + p.to_vec2() - grab_offset(r.width(), rtl, tabs_from_start)));
+    let window = ui.input(|inp| inp.viewport().inner_rect.map(|inner| (inner, inp.viewport().outer_rect)));
+    let at = at.zip(window).map(|(p, (inner, outer))| {
+        // The new window is placed by its outer corner: its title bar and borders, as this
+        // window's, come before the inside that holds the tab.
+        let frame = outer.map_or(Vec2::ZERO, |o| inner.min - o.min);
+        inner.min + p.to_vec2() - grab_offset(inner.width(), rtl, tabs_from_start) - frame
+    });
     if let Err(e) = crate::windows::open(app, ui.ctx(), Some(i), None, at) {
         app.toast(e);
     }

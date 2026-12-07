@@ -291,7 +291,10 @@ fn pill_scroll(ui: &Ui, rect: Rect, width: f32, groups: &[Group], rtl: bool) -> 
         let dragged = |id: egui::Id| ui.ctx().read_response(id).map_or(0.0, |r| r.drag_delta().x);
         let stands: f32 = groups.iter().filter(|g| g.stand).map(|g| dragged(ui.scope_id().with(("tool", g.key)))).sum();
         let drag = (dragged(ui.scope_id().with("pill")) + stands) * if rtl { -1.0 } else { 1.0 };
-        let wheel = if ui.rect_contains_pointer(rect) { ui.input(|i| i.smooth_scroll_delta.x + i.smooth_scroll_delta.y) } else { 0.0 };
+        // A sideways scroll moves the buttons as a drag would, mirrored too; the wheel's up and
+        // down keep their way.
+        let sideways = if rtl { -1.0 } else { 1.0 };
+        let wheel = if ui.rect_contains_pointer(rect) { ui.input(|i| i.smooth_scroll_delta.x * sideways + i.smooth_scroll_delta.y) } else { 0.0 };
         scroll = (ui.data(|d| d.get_temp::<f32>(scroll_id)).unwrap_or(0.0) - drag - wheel).clamp(0.0, max_scroll);
     }
     ui.data_mut(|d| d.insert_temp(scroll_id, scroll));
