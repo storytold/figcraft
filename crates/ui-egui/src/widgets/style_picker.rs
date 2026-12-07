@@ -595,7 +595,8 @@ fn style_row(ui: &mut Ui, s: &Style, key: Key, slot: StyleSlot, applied: bool, e
     react(&resp, key, editable, out);
 }
 
-/// Colour styles as swatches and text styles as "Ag" tiles in their own font (names on hover).
+/// Colour styles as swatches and text styles as "Ag" tiles in their own font (names on hover); the
+/// applied one ringed and checked.
 fn style_grid(ui: &mut Ui, list: &[(&Style, Key)], applied: Option<&Key>, editable: impl Fn(&Key) -> bool, out: &mut Frame) {
     let t = Tokens::get(ui.ctx());
     let text = list.first().is_some_and(|(s, _)| text_def(s).is_some());
@@ -627,6 +628,11 @@ fn style_grid(ui: &mut Ui, list: &[(&Style, Key)], applied: Option<&Key>, editab
                 }
                 if applied == Some(key) {
                     ui.painter().rect_stroke(r.expand(2.0), CornerRadius::same(5), Stroke::new(2.0, crate::theme::ACCENT), egui::StrokeKind::Inside);
+                    // A check badge in the corner, as the list checks the applied style: readable
+                    // over any swatch, and not only a colour.
+                    let badge = pos2(r.max.x - 5.0, r.max.y - 5.0);
+                    ui.painter().circle_filled(badge, 6.0, t.accent);
+                    icons::paint(ui.painter(), Rect::from_center_size(badge, vec2(8.0, 8.0)), Icon::Check, t.accent_on);
                     crate::variable_ui::reveal_if_asked(ui, r);
                 } else if resp.hovered() && !text {
                     ui.painter().rect_stroke(r.expand(2.0), CornerRadius::same(4), Stroke::new(1.0, t.menu_text), egui::StrokeKind::Inside);
