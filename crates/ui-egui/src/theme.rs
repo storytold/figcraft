@@ -247,6 +247,14 @@ pub fn apply_with(ctx: &Context, t: Tokens, reduce_motion: bool) {
 pub(crate) const SCROLL_HANDLE_OPACITY: f32 = 0.5;
 pub(crate) const SCROLL_HANDLE_HOVER_OPACITY: f32 = 0.7;
 
+/// Corner radius of windows, dialogs and the floating bars over the canvas: a subtle rounding,
+/// not a capsule.
+pub(crate) const PANEL_RADIUS: u8 = 8;
+/// Corner radius of menus, popups and flyouts.
+pub(crate) const MENU_RADIUS: u8 = 6;
+/// Corner radius of buttons, fields and the rows inside menus.
+pub(crate) const CONTROL_RADIUS: u8 = 5;
+
 /// egui visuals for tokens `t`.
 fn visuals(t: Tokens) -> Visuals {
     let mut v = if t.dark { Visuals::dark() } else { Visuals::light() };
@@ -256,15 +264,15 @@ fn visuals(t: Tokens) -> Visuals {
     v.faint_bg_color = t.hover;
     v.override_text_color = Some(t.text);
     v.window_stroke = Stroke::new(1.0, t.border);
-    v.window_corner_radius = egui::CornerRadius::same(13);
-    v.menu_corner_radius = egui::CornerRadius::same(13);
+    v.window_corner_radius = egui::CornerRadius::same(PANEL_RADIUS);
+    v.menu_corner_radius = egui::CornerRadius::same(MENU_RADIUS);
     v.selection.bg_fill = t.accent.gamma_multiply(0.3);
     // Also the colour of selected text on that highlight (and a focused text box's outline): the
     // theme's readable green, not the darker one that sinks into the dark theme's highlight.
     v.selection.stroke = Stroke::new(1.0, t.accent_text);
     v.hyperlink_color = t.accent_text;
     for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open, &mut v.widgets.noninteractive] {
-        w.corner_radius = egui::CornerRadius::same(5);
+        w.corner_radius = egui::CornerRadius::same(CONTROL_RADIUS);
         w.fg_stroke = Stroke::new(1.0, t.text);
     }
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, t.border);
