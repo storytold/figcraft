@@ -19,16 +19,32 @@ impl Session {
         self.document_selection_revision
     }
 
-    /// The uid of open file `target`: its `id` (from `doc.list` or `document.inspect`) or its path.
+    /// What an open file's link starts with: `figcraft://file/<id>`.
+    pub const FILE_LINK_PREFIX: &str = "figcraft://file/";
+
+    /// The link of open file `uid`, as a file tab's Copy file ID copies it: it names that file and
+    /// no other, wherever a `document` goes, also as text pasted into a prompt.
+    pub fn file_link(uid: u64) -> String {
+        format!("{}{uid}", Self::FILE_LINK_PREFIX)
+    }
+
+    /// The uid of open file `target`: its `id` (from `doc.list` or `document.inspect`), its link
+    /// ([`Session::file_link`]) or its path.
     pub fn document_uid(&self, target: &Value) -> Result<u64> {
         let found = match target {
             Value::Number(n) => n.as_u64().and_then(|id| self.docs.iter().find(|d| d.uid == id)),
+            // A file's link names its id only: it is never read as a path.
+            Value::String(p) if p.trim().starts_with(Self::FILE_LINK_PREFIX) => {
+                let t = &p.trim()[Self::FILE_LINK_PREFIX.len()..];
+                let id = t.parse::<u64>().ok().filter(|_| t.bytes().all(|b| b.is_ascii_digit()));
+                id.and_then(|id| self.docs.iter().find(|d| d.uid == id))
+            }
             Value::String(p) => self.docs.iter().find(|d| d.path.as_deref() == Some(p.as_str())),
             _ => None,
         };
-        found
-            .map(|d| d.uid)
-            .ok_or_else(|| EngineError::Other(format!("no open document {target} (`document` takes an `id` from doc.list, or an open file's path)")))
+        found.map(|d| d.uid).ok_or_else(|| {
+            EngineError::Other(format!("no open document {target} (`document` takes an `id` from doc.list, a file's link, or an open file's path)"))
+        })
     }
 
     /// Put open file `target` in front for one request (a control call naming its `document`),

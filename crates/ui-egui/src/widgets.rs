@@ -347,7 +347,37 @@ fn sync_field_owner(ui: &mut Ui, id: Id, current_val: Option<f64>) -> (Option<St
             _ => false,
         };
 
-    let value_changed = editing.is_some() && owner_val.is_some_and(|was| !same_value(was, current_val));
+    // The frame after an arrow step, the field takes the value as the layer stored it: clamped to
+    // its range (Up at 100%) or rounded to single precision (a fill's opacity), not as stepped (#3048).
+    // Any other value is a change from elsewhere, and the check below ends the edit. The draft is
+    // replaced by the stored value, so a change from elsewhere that a step could also explain is
+    // shown, and committing the field leaves it as it is: the step was already applied, so nothing
+    // is left pending until the field is typed in again (a Cmd/Ctrl-begun padding edit would
+    // otherwise write the adopted side to every side).
+    let kept_id = id.with("kept");
+    let stepped_from: Option<Option<f64>> = ui.data_mut(|d| d.remove_temp(id.with("adopt")));
+    if let Some(before) = stepped_from
+        && let Some(Some(nv)) = owner_val
+        && let Some(c) = current_val.filter(|&c| stored_from_step(before, nv, c))
+        && !selection_changed
+        && let Some(text) = editing.as_mut()
+        && ui.data(|d| d.get_temp::<String>(kept_id)).as_deref() == Some(text.as_str())
+    {
+        let shown = fmt_num(c);
+        ui.data_mut(|d| {
+            d.insert_temp(owner_val_id, current_val);
+            d.remove::<bool>(id.with("edited"));
+            if *text != shown {
+                *text = shown.clone();
+                d.insert_temp(editing_id, shown.clone());
+                d.insert_temp(kept_id, shown);
+                d.insert_temp(id.with("selectall"), true);
+            }
+        });
+        return (editing, cur_snap);
+    }
+
+    let value_changed = editing.is_some() && owner_val.is_some_and(|was| was != current_val);
 
     if selection_changed || value_changed {
         ui.data_mut(|d| {
@@ -365,13 +395,12 @@ fn sync_field_owner(ui: &mut Ui, id: Id, current_val: Option<f64>) -> (Option<St
     (editing, cur_snap)
 }
 
-/// Whether a field still shows the value it had: a layer keeps many values in single precision, so
-/// one the field set reads back off in its last digits (#3048).
-fn same_value(was: Option<f64>, now: Option<f64>) -> bool {
-    match (was, now) {
-        (Some(a), Some(b)) => (a - b).abs() <= 1e-5 * a.abs().max(b.abs()).max(1.0),
-        _ => was == now,
-    }
+/// Whether `stored` is what a layer can keep for a step from `before` to `stepped`: a value
+/// between the two (a clamp toward the range), give or take single precision's rounding.
+fn stored_from_step(before: Option<f64>, stepped: f64, stored: f64) -> bool {
+    let (lo, hi) = before.map_or((stepped, stepped), |b| (b.min(stepped), b.max(stepped)));
+    let slack = f64::from(f32::EPSILON) * lo.abs().max(hi.abs());
+    (lo - slack..=hi + slack).contains(&stored)
 }
 
 /// Drop a text field draft when the active selection, document, or string value has changed since the edit began.
@@ -411,6 +440,7 @@ fn clear_field_editor(ui: &mut Ui, id: Id) {
         d.remove::<String>(id.with("editing"));
         d.remove::<SelectionSnapshot>(id.with("owner_sel"));
         d.remove::<Option<f64>>(id.with("owner_val"));
+        d.remove::<Option<f64>>(id.with("adopt"));
         d.remove::<String>(id.with("owner_text"));
     });
     ui.memory_mut(|m| m.surrender_focus(id.with("te")));
@@ -622,6 +652,7 @@ fn number_field_impl(
                         ui.data_mut(|d| {
                             d.insert_temp(kept_id, text.clone());
                             d.insert_temp(id.with("owner_val"), Some(nv));
+                            d.insert_temp(id.with("adopt"), value);
                             d.insert_temp(id.with("selectall"), true);
                             d.insert_temp(id.with("edited"), true);
                         });
@@ -887,6 +918,11 @@ fn text_field_in(ui: &mut Ui, id: Id, value: &str, rect: Rect, placeholder: &str
 /// editor is more than a line of text, and in a box of one line's height the text hangs below the
 /// middle (#1703).
 pub(crate) fn field_editor(ui: &mut Ui, rect: Rect, id: Id, text: &mut String, hint: &str, password: bool) -> Response {
+    field_editor_aligned(ui, rect, id, text, hint, password, Align2::LEFT_CENTER)
+}
+
+/// [`field_editor`] with its text (and hint) at `align`.
+fn field_editor_aligned(ui: &mut Ui, rect: Rect, id: Id, text: &mut String, hint: &str, password: bool, align: Align2) -> Response {
     let t = Tokens::get(ui.ctx());
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(8.0, 0.0))));
     let r = child.add(
@@ -894,7 +930,7 @@ pub(crate) fn field_editor(ui: &mut Ui, rect: Rect, id: Id, text: &mut String, h
             .id(id)
             .frame(egui::Frame::NONE)
             .password(password)
-            .align(Align2::LEFT_CENTER)
+            .align(align)
             .font(regular(11.0))
             .hint_text(egui::RichText::new(hint).font(regular(11.0)).color(t.text_tertiary))
             .desired_width(rect.width() - 16.0)
@@ -905,12 +941,17 @@ pub(crate) fn field_editor(ui: &mut Ui, rect: Rect, id: Id, text: &mut String, h
 }
 
 /// A search field's look in `field`: its background, a magnifier and the editor after it; the
-/// accent outline while it has the keyboard.
+/// accent outline while it has the keyboard. Mirrored (right to left), the magnifier is at the
+/// field's right end and the text reads from there.
 pub(crate) fn search_box(ui: &mut Ui, field: Rect, id: Id, text: &mut String, hint: &str) -> Response {
     let t = Tokens::get(ui.ctx());
+    let rtl = rtl(ui);
     ui.painter().rect_filled(field, CornerRadius::same(5), t.field);
-    icons::paint(ui.painter(), Rect::from_center_size(pos2(field.min.x + 12.0, field.center().y), vec2(12.0, 12.0)), Icon::Search, t.icon_secondary);
-    let r = field_editor(ui, Rect::from_min_max(pos2(field.min.x + 16.0, field.min.y), field.max), id, text, hint, false);
+    let glass = Rect::from_center_size(pos2(flip_x(rtl, field, field.min.x + 12.0), field.center().y), vec2(12.0, 12.0));
+    icons::paint(ui.painter(), glass, Icon::Search, t.icon_secondary);
+    let editor = flip_rect(rtl, field, Rect::from_min_max(pos2(field.min.x + 16.0, field.min.y), field.max));
+    let align = if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
+    let r = field_editor_aligned(ui, editor, id, text, hint, false, align);
     if r.has_focus() {
         ui.painter().rect_stroke(field, CornerRadius::same(5), Stroke::new(1.0, crate::theme::ACCENT), egui::StrokeKind::Inside);
     }

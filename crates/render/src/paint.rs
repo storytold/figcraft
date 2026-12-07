@@ -155,6 +155,9 @@ pub fn prepare_at(paint: &Paint, w: f64, h: f64, scale: f64, doc: &Document, tim
         }
         PaintKind::Image(img) => {
             let data = doc.images.get(&img.image);
+            // Only the presenter moves videos on (at 0 they show their first frame, no decoder needed).
+            let time =
+                if time > 0.0 || img.video.playhead.is_some() { crate::images::video_at(img, data, time).map_or(time, |(at, _)| at) } else { time };
             let moving = crate::images::frame_at(&img.image, data, &img.filters, doc.color_profile, time);
             let pm = match &moving {
                 Some(f) => f.clone(),
