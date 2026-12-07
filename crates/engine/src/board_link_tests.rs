@@ -13,14 +13,18 @@ use serde_json::json;
 
 use crate::board::web_address;
 use crate::board_tests::{board, id, node};
-use crate::live::{Event, HostOptions, LiveLink, NO_WEB, Presence, SessionInfo, WebPage};
+use crate::live::{Event, HostOptions, LiveLink, NO_WEB, NetReply, NetRequest, Presence, SessionInfo, WebPage};
 use crate::{EngineError, Session};
 
-/// A scripted web: the pages it serves by address, and the addresses asked for.
+/// A scripted web: the pages it serves by address, and the addresses asked for. With `background`
+/// on, requests sent in the background are held in `out` until the test answers them.
 #[derive(Default)]
 struct Web {
     pages: HashMap<String, WebPage>,
     asked: Vec<String>,
+    background: bool,
+    out: Vec<(u64, NetRequest)>,
+    answers: Vec<Event>,
 }
 
 struct Link(Arc<Mutex<Web>>);
@@ -36,13 +40,33 @@ impl LiveLink for Link {
     fn presence(&mut self, _: u64, _: &Presence) {}
     fn send(&mut self, _: u64, _: ClientMsg) {}
     fn poll(&mut self) -> Vec<(u64, Event)> {
-        Vec::new()
+        std::mem::take(&mut self.0.lock().unwrap().answers).into_iter().map(|e| (0, e)).collect()
     }
     fn web(&mut self, url: &str) -> Result<WebPage, String> {
         let mut w = self.0.lock().unwrap();
         w.asked.push(url.to_string());
         w.pages.get(url).cloned().ok_or_else(|| format!("couldn't reach {url}"))
     }
+    fn background(&mut self, job: u64, req: NetRequest) -> bool {
+        let mut w = self.0.lock().unwrap();
+        if w.background {
+            w.out.push((job, req));
+        }
+        w.background
+    }
+}
+
+/// Answer the background requests out from the scripted pages and let the session take the
+/// answers; how many there were.
+fn answer(s: &mut Session, web: &Arc<Mutex<Web>>) -> usize {
+    let out = std::mem::take(&mut web.lock().unwrap().out);
+    for (job, req) in &out {
+        let NetRequest::Web { url } = req else { panic!("only pages are read") };
+        let reply = Link(web.clone()).web(url);
+        web.lock().unwrap().answers.push(Event::Net { job: *job, reply: Box::new(NetReply::Web(reply)) });
+    }
+    s.live_poll();
+    out.len()
 }
 
 fn page(url: &str, content_type: &str, body: &[u8]) -> (String, WebPage) {
@@ -58,7 +82,7 @@ fn png() -> Vec<u8> {
 
 /// A board online to the scripted `pages`.
 fn online(pages: impl IntoIterator<Item = (String, WebPage)>) -> (Session, Arc<Mutex<Web>>) {
-    let web = Arc::new(Mutex::new(Web { pages: pages.into_iter().collect(), asked: Vec::new() }));
+    let web = Arc::new(Mutex::new(Web { pages: pages.into_iter().collect(), ..Web::default() }));
     let mut s = board();
     s.live.install(Box::new(Link(web.clone())));
     (s, web)
@@ -248,4 +272,30 @@ fn a_refreshed_page_without_a_picture_loses_the_cards_picture() {
     assert_eq!(r["picture"], false);
     assert_eq!(shown(&s, c), (vec!["Gallery, emptied".into(), "example.com".into()], false));
     assert!(!node(&s, c).children.iter().any(|k| matches!(node(&s, *k).kind, NodeKind::Rectangle)), "no picture layer is left");
+}
+
+#[test]
+fn a_background_refresh_changes_the_card_once_its_picture_is_read() {
+    let url = "https://example.com/story";
+    let story =
+        |title: &str| page(url, "text/html", format!(r#"<head><title>{title}</title><meta property="og:image" content="/p.png"></head>"#).as_bytes());
+    let (mut s, web) = online([story("First"), page("https://example.com/p.png", "image/png", &png())]);
+    let c = card(&mut s, url);
+    s.execute("board.linkPreview", &json!({"id": c})).unwrap();
+    assert_eq!(shown(&s, c), (vec!["First".into(), "example.com".into()], true));
+
+    // Refreshed the way the bar does: the page, then its picture, each read in the background.
+    web.lock().unwrap().pages.extend([story("Second")]);
+    web.lock().unwrap().background = true;
+    let (before, undo) = (node(&s, c), s.ds().unwrap().history.undo.len());
+    assert_eq!(s.start_background("board.linkPreview", json!({"id": c})).unwrap(), None);
+    assert_eq!(answer(&mut s, &web), 1, "the page");
+    assert_eq!(node(&s, c), before, "nothing changes while the picture downloads");
+    assert_eq!(s.ds().unwrap().history.undo.len(), undo);
+    assert_eq!(answer(&mut s, &web), 1, "the picture");
+    assert!(matches!(s.take_background_done(), Some((_, Ok(_)))));
+    assert_eq!(shown(&s, c), (vec!["Second".into(), "example.com".into()], true));
+    assert_eq!(s.ds().unwrap().history.undo.len(), undo + 1, "one undo step");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(node(&s, c), before);
 }

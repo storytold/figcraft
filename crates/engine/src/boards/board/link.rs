@@ -288,7 +288,12 @@ pub(super) fn preview_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     // A page's picture that can't be read leaves the card without one.
     let picture = match found.image.as_deref().and_then(|href| resolve(&page.url, href)) {
         Some(_) if is_picture => Some(page.body),
-        Some(src) => read(s, &src).ok().map(|p| p.body),
+        // Run in the background, the card changes only once its picture has been read too.
+        Some(src) => match read(s, &src) {
+            Ok(p) => Some(p.body),
+            Err(EngineError::Waiting) => return Err(EngineError::Waiting),
+            Err(_) => None,
+        },
         None => None,
     };
     let doc = s.doc_mut()?;
