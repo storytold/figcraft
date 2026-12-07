@@ -128,6 +128,11 @@ impl Session {
             return self.pen_end();
         }
         if self.tool.busy() {
+            if matches!(self.tool.gesture, Gesture::Tape { .. }) {
+                // Only the strip shown goes: an edit made during the drag stays.
+                self.tool.overlay = Overlay::default();
+                return self.tape_abandon();
+            }
             self.tool.gesture = Gesture::None;
             self.tool.highlighter_preview = None;
             self.tool.overlay = Overlay::default();
