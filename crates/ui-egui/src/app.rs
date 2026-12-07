@@ -313,6 +313,9 @@ impl FigApp {
             self.observe_ime(&ctx, false);
             return;
         }
+        // First, before the panels and the canvas (an open comment thread closes on Escape): Escape
+        // during a drag in the Local variables window ends the drag, and nothing else.
+        crate::variables_panel::keys(self, &ctx);
         let hidden = self.session.ds().map(|d| d.view.ui_hidden).unwrap_or(false);
         // Minimized (Shift+Cmd/Ctrl+\, the Minimize button by the file name): "collapses the
         // navigation bar, left sidebar, and right sidebar"; "If you select an object while the
@@ -430,13 +433,15 @@ impl FigApp {
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.canvas)).show(ui, |ui| {
             let worker = self.worker.take();
             let mut worker = worker.unwrap_or_else(|| render_worker::Worker::new(ctx.clone()));
-            canvas::show(self, ui, &mut worker);
-            // The strip the floating bottom toolbar covers, for Zoom to selection (0 when it's hidden).
-            let inset =
-                if !hidden && mobile.is_none() { f64::from(self.canvas.rect.max.y - toolbar::pill_rect(self.canvas.rect, 0.0).min.y) } else { 0.0 };
+            // The strip the floating bottom toolbar covers (Draw mode's standing tools included), for
+            // Zoom to selection (0 when it's hidden), in the canvas's rect: set first, as the canvas's
+            // first sizing may fit a join link's layer.
+            let rect = ui.max_rect();
+            let inset = if !hidden && mobile.is_none() { f64::from(rect.max.y - toolbar::covered_top(self, rect)) } else { 0.0 };
             if let Ok(ds) = self.session.ds_mut() {
                 ds.view.bottom_inset = inset;
             }
+            canvas::show(self, ui, &mut worker);
             self.worker = Some(worker);
             if !hidden && mobile.is_none() {
                 ui.scope_builder(egui::UiBuilder::new().id_salt("toolbar"), |ui| {

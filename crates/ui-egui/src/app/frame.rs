@@ -370,6 +370,12 @@ impl FigApp {
         if matches!(clock, ToastClock::Since(_)) {
             repaint_in(ctx, left);
         }
+        Self::draw_toast(ctx, msg);
+    }
+
+    /// Draw a toast saying `msg` at the bottom centre of the window `ctx` draws in (the main
+    /// window, or another OS window from inside its viewport).
+    pub(crate) fn draw_toast(ctx: &egui::Context, msg: String) {
         let screen = ctx.content_rect();
         egui::Area::new(egui::Id::unique("toast"))
             .fixed_pos(egui::pos2(screen.center().x, screen.max.y - 96.0))
