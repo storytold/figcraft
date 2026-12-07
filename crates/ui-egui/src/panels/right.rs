@@ -76,9 +76,14 @@ impl FigApp {
         let (rel, scrub) = match edit {
             Some(Edit::Each(rel)) => (rel, None),
             // A scrub's amount is from where each layer was when it began: the frames before
-            // are taken back, so the layers move from their own values again.
+            // are taken back, so the layers move from their own values again. Back where it began
+            // (or not moved sideways) it sets nothing: a setter can change more than the value it
+            // reads (a rectangle's largest corner radius set on all four).
             Some(Edit::EachScrub(by, done)) => {
                 let _ = self.session.cancel_interaction();
+                if by == 0.0 {
+                    return;
+                }
                 (Rel::Add(by), Some(done))
             }
             Some(Edit::All(e)) => return self.field(ids, key, Some(e), map),

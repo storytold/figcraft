@@ -725,6 +725,62 @@ fn scrubbing_a_mixed_field_moves_each_layer_from_its_own_value() {
     assert_eq!((geom(&u, a).2, geom(&u, b).2), (wa + 8.0, wb + 8.0));
 }
 
+/// A scrub of a Mixed field that ends where it began, or only moved up or down, changes nothing:
+/// a rectangle's unequal corners stay as they were, and there is no undo step.
+#[test]
+fn a_mixed_scrub_with_no_distance_changes_nothing() {
+    let (mut u, a, b) = setup();
+    let radii = json!({"topLeftRadius": 0, "topRightRadius": 60, "bottomRightRadius": 20, "bottomLeftRadius": 43});
+    u.app.run("node.set", json!({"ids": [a], "props": radii}));
+    u.app.run("node.set", json!({"ids": [b], "props": {"cornerRadius": 8}}));
+    u.app.run("select.set", json!({"ids": [a, b]}));
+    assert_eq!(field(&mut u, "Corner radius").1, "Mixed");
+    let corners = |u: &Ui| {
+        let doc = u.app.session.doc().unwrap();
+        (doc.node(a).unwrap().corners.radii, doc.node(b).unwrap().corners.radii)
+    };
+    let before = (corners(&u), undo_steps(&u));
+    let from = label(&mut u, "Corner radius");
+    let m = Modifiers::NONE;
+    let press = |pressed, pos| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: m };
+    // Out and back to where it began.
+    u.frame_with(vec![Event::PointerMoved(from), press(true, from)], m);
+    for x in [5.0, 10.0, 20.0, 10.0, 5.0, 0.0] {
+        u.frame_with(vec![Event::PointerMoved(pos2(from.x + x, from.y))], m);
+    }
+    assert_eq!(corners(&u), before.0, "back where it began, the corners are as they were while still held");
+    u.frame_with(vec![press(false, from)], m);
+    u.frame(vec![]);
+    assert_eq!((corners(&u), undo_steps(&u)), before, "out and back");
+    // Only up and down.
+    u.frame_with(vec![Event::PointerMoved(from), press(true, from)], m);
+    for y in [10.0, 20.0, 30.0] {
+        u.frame_with(vec![Event::PointerMoved(pos2(from.x, from.y + y))], m);
+    }
+    let to = pos2(from.x, from.y + 30.0);
+    u.frame_with(vec![press(false, to)], m);
+    u.frame(vec![]);
+    assert_eq!((corners(&u), undo_steps(&u)), before, "only down");
+}
+
+/// A Mixed opacity scrub moves each layer from its own opacity, fraction and all, not from the
+/// whole percent the field would show for it.
+#[test]
+fn a_mixed_opacity_scrub_keeps_each_layers_fraction() {
+    let (mut u, a, b) = setup();
+    u.app.run("node.set", json!({"ids": [a], "props": {"opacity": 0.404}}));
+    u.app.run("node.set", json!({"ids": [b], "props": {"opacity": 0.706}}));
+    u.app.run("select.set", json!({"ids": [a, b]}));
+    assert_eq!(field(&mut u, "Opacity").1, "Mixed");
+    let steps = undo_steps(&u);
+    // Twenty points: ten percent.
+    scrub(&mut u, "Opacity", 20.0, Modifiers::NONE);
+    let doc = u.app.session.doc().unwrap();
+    let (oa, ob) = (f64::from(doc.node(a).unwrap().opacity), f64::from(doc.node(b).unwrap().opacity));
+    assert!((oa - 0.504).abs() < 1e-6 && (ob - 0.806).abs() < 1e-6, "A 40.4% → {oa}, B 70.6% → {ob}");
+    assert_eq!(undo_steps(&u), steps + 1);
+}
+
 /// The middle of the label (what scrubs) of the field with id `id`, as last painted.
 fn lead(u: &Ui, id: Id) -> Pos2 {
     u.ctx.read_response(id.with("lead")).unwrap_or_else(|| panic!("no field {id:?}")).rect.center()

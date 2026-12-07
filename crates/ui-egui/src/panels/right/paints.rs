@@ -68,7 +68,9 @@ pub(super) fn appearance(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[N
     row(ui, 32.0, |ui| {
         let lead = Lead::Icon(Icon::Opacity, tr("Opacity"));
         let e = crate::variable_ui::number_field_mixed(app, ui, &ids, "opacity", Id::unique("ap_op"), lead, op, "%", col);
-        app.field_of(&ids, "opacity", e, |_, n| op_of(n), |v| json!((v / 100.0).clamp(0.0, 1.0)));
+        // Each layer's own opacity, not the rounded one the field shows, is what a Mixed edit
+        // starts from.
+        app.field_of(&ids, "opacity", e, |_, n| f64::from(n.opacity) * 100.0, |v| json!((v / 100.0).clamp(0.0, 1.0)));
         if radius_ok {
             let e = crate::variable_ui::number_field_mixed(
                 app,
