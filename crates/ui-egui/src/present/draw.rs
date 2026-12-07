@@ -156,6 +156,8 @@ fn smart_frame(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Context, 
         && let Some(pix) = figcraft_render::render_node(&tmp, p.current, texture_scale(ctx, b, px) * detail)
     {
         let img = crate::render_worker::screen_image(&pix, tmp.color_profile);
+        #[cfg(test)]
+        p.uploaded.push((None, img.clone()));
         let tex = match &mut p.anim_tex {
             Some(t) => {
                 t.set(img, egui::TextureOptions::LINEAR);
@@ -208,6 +210,11 @@ pub(super) const ANIM_DETAIL_MIN: f64 = 0.4;
 /// `detail` took `ms`: the rendered area follows the time, so the side scales with its square
 /// root towards [`ANIM_FRAME_MS`], never past the device resolution nor below
 /// [`ANIM_DETAIL_MIN`]. A frame with no usable time keeps `detail`.
+///
+/// Only the rasterising shrinks with the resolution: building the in-between screen (matching
+/// and tweening the layers) costs the same at any size. When that work alone, or the work left at
+/// the floor, is over the budget, the resolution stays at the floor and the frames come less
+/// often than the display's rate; the motion still plays in real time, in fewer steps.
 pub(super) fn next_anim_detail(detail: f64, ms: f64) -> f64 {
     let detail = if detail.is_finite() { detail.clamp(ANIM_DETAIL_MIN, 1.0) } else { 1.0 };
     if !ms.is_finite() || ms <= 0.0 {

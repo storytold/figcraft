@@ -246,54 +246,97 @@ fn smart_animate_renders_heavy_frames_at_a_resolution_that_keeps_up() {
     assert_eq!(next_anim_detail(f64::NAN, ANIM_FRAME_MS), 1.0);
 }
 
-/// A bouncy Smart Animate between two heavy screens, played frame by frame in the presenter: each
-/// frame takes as long as its render (8 frame budgets at the full resolution). The spring's quick
-/// travel up to its first overshoot shows in steps instead of a jump, the screen it lands on isn't
-/// rendered while it plays, and once it has landed that screen is drawn at the full resolution.
-#[test]
-fn a_heavy_bouncy_smart_animate_shows_its_travel_and_lands_sharp() {
-    use draw::ANIM_FRAME_MS;
+/// What a bouncy Smart Animate showed, read from the images the presenter uploaded: for each of its
+/// frames, how far the red box had travelled (0 where it starts, 1 where it lands) and the image's
+/// size; then the same for the screen it landed on.
+struct Played {
+    frames: Vec<(f64, [usize; 2])>,
+    landed: (f64, [usize; 2]),
+}
+
+/// A red box moves 140 points down (and 50 across) between two 200 × 400 screens with a bouncy
+/// Smart Animate, played frame by frame in the full-window presenter. Each frame starts once the
+/// last is done, after the time `cost` gives for rendering it at a resolution (a fraction of the
+/// device's).
+fn play_heavy_bouncy(cost: fn(f64) -> f64) -> Played {
     let mut s = figcraft_engine::Session::new();
     let frame = |s: &mut figcraft_engine::Session, x: f64, name: &str| {
         id(&s.execute("frame.create", &json!({"x": x, "y": 0, "width": 200, "height": 400, "name": name})).unwrap())
     };
     let (a, b) = (frame(&mut s, 0.0, "A"), frame(&mut s, 300.0, "B"));
-    for (parent, x, y) in [(a, 10.0, 10.0), (b, 120.0, 300.0)] {
-        s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": 60, "height": 60, "parent": parent, "props": {"name": "Box"}})).unwrap();
+    for (parent, x, y) in [(a, 10.0, 10.0), (b, 60.0, 150.0)] {
+        let props = json!({"name": "Box", "fills": [{"type": "solid", "color": "#FF0000"}]});
+        s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": 60, "height": 60, "parent": parent, "props": props})).unwrap();
     }
     let mut ui = Ui::new(s);
     ui.run("proto.present", json!({"start": a}));
     ui.frames(2, Vec::new);
-    let dur = Easing::Bouncy.seconds(300);
-    let peak =
-        (1..=1000).map(|i| f64::from(i) / 1000.0).fold(0.0, |best, t| if Easing::Bouncy.eval(t) > Easing::Bouncy.eval(best) { t } else { best });
     let p = ui.app.ui.present.as_mut().unwrap();
-    p.anim_cost = Some(|detail| 8.0 * ANIM_FRAME_MS * detail * detail);
+    p.anim_cost = Some(cost);
+    p.uploaded.clear();
     // Started as a click does: the frame drawn next is the transition's first.
-    p.go(b, Transition::SmartAnimate, dur, Easing::Bouncy, ui.time + 1.0 / 60.0, true, false);
-
-    let (mut shown, mut sizes, mut cost) = (Vec::new(), Vec::new(), 0.0);
+    p.go(b, Transition::SmartAnimate, Easing::Bouncy.seconds(300), Easing::Bouncy, ui.time + 1.0 / 60.0, true, false);
+    let mut last = 0.0;
     for _ in 0..600 {
-        // The frame starts once the last one is done.
-        ui.time += cost / 1000.0;
+        ui.time += last / 1000.0;
         ui.frame(vec![]);
         let p = ui.app.ui.present.as_ref().unwrap();
-        let Some(anim) = &p.anim else { break };
-        assert!(p.textures.get(&b).is_none_or(|t| t.key.0 != p.rev), "the screen it lands on waits until it is shown");
-        shown.push(Easing::Bouncy.eval(((ui.time - anim.start) / anim.dur).clamp(0.0, 1.0)));
-        sizes.push(p.anim_tex.as_ref().unwrap().size_vec2());
-        cost = p.render_ms;
+        if p.anim.is_none() {
+            break;
+        }
+        last = p.render_ms;
     }
     let p = ui.app.ui.present.as_ref().unwrap();
     assert!(p.anim.is_none(), "it lands");
-    assert_eq!(shown[0], 0.0, "the first frame is where it starts: its render time isn't cut from the motion");
-    let rising: Vec<f64> = shown.iter().copied().take_while(|e| *e < Easing::Bouncy.eval(peak)).collect();
-    assert!(rising.iter().filter(|e| **e > 0.0).count() >= 3, "the travel shows in steps: {shown:?}");
-    assert!(rising.windows(2).all(|w| w[1] - w[0] < 0.5), "no frame skips most of the way: {shown:?}");
-    // Its later frames are rendered smaller; the screen it lands on at the full resolution.
-    let landed = p.textures.get(&b).expect("the screen it lands on is drawn").tex.size_vec2();
-    assert!(sizes.last().unwrap().x < landed.x * 0.75, "{sizes:?} then {landed:?}");
-    assert!((sizes[0] - landed).abs().max_elem() <= 1.0, "the first frame is at the full resolution: {sizes:?} then {landed:?}");
+    // The box's centre row in an image of the 400-point-high screen, as travel.
+    let travel = |img: &egui::ColorImage| {
+        let [w, h] = img.size;
+        let rows: Vec<usize> =
+            (0..w * h).filter(|i| matches!(img.pixels[*i].to_array(), [r, g, b, _] if r > 200 && g < 60 && b < 60)).map(|i| i / w).collect();
+        assert!(!rows.is_empty(), "the box shows");
+        let cy = rows.iter().sum::<usize>() as f64 / rows.len() as f64 + 0.5;
+        (cy / h as f64 * 400.0 - 40.0) / 140.0
+    };
+    let smart = p.uploaded.iter().rposition(|(id, _)| id.is_none()).expect("it played");
+    assert!(p.uploaded[..smart].iter().all(|(id, _)| id.is_none()), "the screen it lands on isn't rendered while it plays");
+    let (_, landed) = p.uploaded[smart + 1..].iter().find(|(id, _)| *id == Some(b)).expect("the screen it lands on is drawn");
+    Played { frames: p.uploaded[..=smart].iter().map(|(_, img)| (travel(img), img.size)).collect(), landed: (travel(landed), landed.size) }
+}
+
+/// A heavy pair of screens (8 frame budgets to render at the full resolution): the spring's quick
+/// travel up to its first overshoot shows in steps instead of a jump, then overshoots and lands
+/// where the box ends; its later frames are rendered smaller, the screen it lands on sharp.
+#[test]
+fn a_heavy_bouncy_smart_animate_shows_its_travel_and_lands_sharp() {
+    use draw::ANIM_FRAME_MS;
+    let played = play_heavy_bouncy(|detail| 8.0 * ANIM_FRAME_MS * detail * detail);
+    let travel: Vec<f64> = played.frames.iter().map(|f| f.0).collect();
+    assert!(travel[0].abs() < 0.03, "the first frame is where it starts, its render time isn't cut from the motion: {travel:?}");
+    let top = travel.iter().copied().fold(f64::MIN, f64::max);
+    assert!(top > 1.1, "it overshoots: {travel:?}");
+    let rising: Vec<f64> = travel.iter().copied().take_while(|t| *t < top).collect();
+    assert!(rising.iter().filter(|t| **t > 0.03).count() >= 3, "the travel shows in steps: {travel:?}");
+    assert!(rising.windows(2).all(|w| w[1] > w[0] && w[1] - w[0] < 0.5), "it moves on each frame and no frame skips most of the way: {travel:?}");
+    assert!((played.landed.0 - 1.0).abs() < 0.03, "it lands where the box ends: {:?}", played.landed);
+    let [full, _] = played.landed.1;
+    assert!(played.frames[0].1[0].abs_diff(full) <= 1, "the first frame is at the full resolution: {:?}", played.frames);
+    assert!((played.frames.last().unwrap().1[0] as f64) < full as f64 * 0.75, "later frames are smaller: {:?}", played.frames);
+}
+
+/// When much of a frame's time goes on work the resolution doesn't change (matching and tweening
+/// the layers, say: here two frame budgets of a frame's eight), the resolution drops to its floor
+/// and the frames, still over budget, come less often; the motion still shows in between and lands.
+#[test]
+fn a_bouncy_smart_animate_with_fixed_overhead_bottoms_out_and_still_shows_its_travel() {
+    use draw::{ANIM_DETAIL_MIN, ANIM_FRAME_MS};
+    let played = play_heavy_bouncy(|detail| 2.0 * ANIM_FRAME_MS + 6.0 * ANIM_FRAME_MS * detail * detail);
+    let travel: Vec<f64> = played.frames.iter().map(|f| f.0).collect();
+    let full = played.landed.1[0] as f64;
+    assert!((played.frames.last().unwrap().1[0] as f64) < full * (ANIM_DETAIL_MIN + 0.05), "at the floor: {:?}", played.frames);
+    let top = travel.iter().copied().fold(f64::MIN, f64::max);
+    let rising: Vec<f64> = travel.iter().copied().take_while(|t| *t < top).collect();
+    assert!(rising.iter().filter(|t| **t > 0.03).count() >= 2, "the travel still shows in between: {travel:?}");
+    assert!((played.landed.0 - 1.0).abs() < 0.03, "it lands where the box ends: {:?}", played.landed);
 }
 
 #[test]

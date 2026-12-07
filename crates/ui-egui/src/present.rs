@@ -301,6 +301,10 @@ pub struct Presenter {
     /// measured time.
     #[cfg(test)]
     anim_cost: Option<fn(f64) -> f64>,
+    /// Tests: every image the player uploads to draw, in order: a smart-animate frame (None) or a
+    /// screen's texture.
+    #[cfg(test)]
+    uploaded: Vec<(Option<NodeId>, egui::ColorImage)>,
     temp: Option<Temp>,
     textures: HashMap<NodeId, FrameTex>,
     /// The part of the presented frame in view, drawn at device scale over the (capped) whole-frame
@@ -404,6 +408,8 @@ impl Presenter {
             anim_detail: 1.0,
             #[cfg(test)]
             anim_cost: None,
+            #[cfg(test)]
+            uploaded: Vec::new(),
             temp: None,
             textures: HashMap::new(),
             detail: None,
