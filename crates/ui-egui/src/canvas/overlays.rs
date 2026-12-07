@@ -437,8 +437,9 @@ fn selection_overlay(
         // Mode: no handles either.
         // Crop mode draws its own marks on the box instead (`handles::crop_marks`).
         let cropping = app.ui.crop.is_some();
-        // A code block keeps only its width: handles on its left and right edges instead of corners.
-        let width_only = figcraft_engine::board::is_one_code_block(doc, sel);
+        // A code block keeps only its width, tape only its length: handles on its left and right
+        // edges (a strip's ends) instead of corners.
+        let width_only = figcraft_engine::board::width_only(doc, sel);
         let handles = if cropping || measuring || app.session.tool.dev_mode || connector.is_some() || geo.locked {
             0
         } else if is_line {

@@ -145,6 +145,31 @@ fn text_copied_elsewhere_after_our_copy_still_pastes_as_text() {
     assert_eq!(p.count(text), 1, "newer text from elsewhere becomes a text layer");
 }
 
+/// #3024: several frames copied together mirror a large SVG, and some clipboards hand back only
+/// its beginning. That cut-off SVG is still our copy: the frames paste, not a failed SVG import.
+#[test]
+fn a_cut_off_svg_of_several_copied_frames_pastes_the_frames() {
+    let mut p = Page::new();
+    let mut frames = Vec::new();
+    for i in 0..3 {
+        let f = p.app.session.execute("node.create", &json!({"type": "frame", "x": i * 300, "y": 200, "width": 200, "height": 200})).unwrap();
+        p.app.session.execute("node.create", &json!({"type": "rectangle", "parent": f["id"], "x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+        frames.push(f["id"].clone());
+    }
+    p.app.session.execute("select.set", &json!({"ids": frames})).unwrap();
+    p.frame(vec![]);
+    p.copy();
+    let full = p.clipboard.clone();
+    assert!(full.contains("<svg") && full.len() > 600, "the frames' SVG was mirrored: {full}");
+    let cut = (full.len() / 2..).find(|i| full.is_char_boundary(*i)).unwrap();
+    p.clipboard = full[..cut].to_string();
+    let frame = |k: &NodeKind| matches!(k, NodeKind::Frame);
+    p.paste();
+    assert_eq!(p.count(frame), 6, "the three frames were pasted, not an SVG import");
+    assert_eq!(p.count(rect), 7, "with their contents");
+    assert!(p.app.ui.toast.is_none(), "no import error: {:?}", p.app.ui.toast);
+}
+
 #[test]
 fn copying_text_layers_puts_their_text_on_the_clipboard() {
     // #808: other apps get a text layer's text, not its SVG; FigCraft still pastes the layers.

@@ -119,6 +119,17 @@ impl Session {
         if !matches!(t, ToolId::Move | ToolId::Scale | ToolId::Hand) && self.ds().is_ok_and(|d| d.vector_edit.is_some()) {
             let _ = crate::vectoredit::end(self);
         }
+        // A strip of tape still being dragged out: the tape tool chosen again leaves the drag as it
+        // is; another tool ends it, taking away only the strip shown, so its interaction doesn't
+        // stay open with no gesture left to finish it and edits made meanwhile stay.
+        if matches!(self.tool.gesture, Gesture::Tape { .. }) {
+            if t == ToolId::Tape {
+                return;
+            }
+            if let Err(e) = self.tape_abandon() {
+                log::warn!("dropping the tape preview on tool switch: {e}");
+            }
+        }
         // The placement crosshair goes with a change of tool, not with the same tool chosen again.
         if self.tool.tool != t {
             self.tool.place_at = None;
@@ -157,6 +168,10 @@ impl Session {
     /// Drop the gesture under way (a drag, a resize, a shape being drawn), restoring the document
     /// as Escape does; the UI calls it when Dev Mode starts, where nothing may move.
     pub fn drop_gesture(&mut self) -> Result<()> {
+        if matches!(self.tool.gesture, Gesture::Tape { .. }) {
+            // Only the strip shown goes: an edit made during the drag stays.
+            return self.tape_abandon();
+        }
         self.tool.gesture = Gesture::None;
         self.tool.highlighter_preview = None;
         self.tool.ink_hold = Default::default();
