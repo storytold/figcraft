@@ -1626,7 +1626,14 @@ fn value_cell(app: &mut FigApp, ui: &mut Ui, view: &View, v: &Variable, coll: &C
     // A calculation shows what it resolves to and names its operands. A click opens its editor
     // (which can also swap it for an alias); it can be detached to its colour.
     if matches!(val, VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. }) {
-        let name = |id: &str| view.vars.get_by_id(id).map_or_else(|| tr("Missing variable").to_string(), |x| x.name.clone());
+        // Operands are named as the editor names them (a name shared across collections with its
+        // collection's); only the operands' names are counted, the cell being drawn every frame.
+        let reads: Vec<&str> = val.references().iter().filter_map(|id| view.vars.get_by_id(id)).map(|x| x.name.as_str()).collect();
+        let mut named: HashMap<&str, usize> = HashMap::new();
+        for x in view.vars.variables.iter().filter(|x| x.kind == VariableType::Color && reads.contains(&x.name.as_str())) {
+            *named.entry(x.name.as_str()).or_default() += 1;
+        }
+        let name = |id: &str| operand_name(view.vars, &named, id);
         let formula = val.display_with(&name);
         let resp = ui.interact(body, id.with("calc"), if editable { Sense::click() } else { Sense::hover() });
         let resp = resp.tip(format!("{formula}\n{}", tr("Calculated from other variables; it follows them")));
@@ -1661,12 +1668,20 @@ fn value_cell(app: &mut FigApp, ui: &mut Ui, view: &View, v: &Variable, coll: &C
             {
                 set(app, v, mode, json!(nc.to_css_hex()));
             }
-            // On hover the alpha readout makes room for the button that turns the colour into a
-            // calculation: a mix of the colour with itself, which shows the same until edited.
+            // On hover, or while it has the keyboard (Tab reaches it after the hex field), the
+            // alpha readout makes room for the button that turns the colour into a calculation: a
+            // mix of the colour with itself, which shows the same until edited.
             let calc_btn = Rect::from_center_size(pos2(body.max.x - 13.0, body.center().y), vec2(22.0, 22.0));
-            if !hovered {
+            let resp = ui.interact(calc_btn, id.with("mkcalc"), Sense::click()).tip(tr("Create calculation"));
+            if hovered || resp.has_focus() {
+                if resp.hovered() {
+                    ui.painter().rect_filled(calc_btn, CornerRadius::same(5), t.hover);
+                }
+                icons::paint(ui.painter(), widgets::icon_glyph_rect(calc_btn), Icon::Blend, t.icon);
+            } else {
                 alpha_text(ui, c, body);
-            } else if widgets::icon_button_at(ui, id.with("mkcalc"), calc_btn, Icon::Blend, tr("Create calculation")) {
+            }
+            if resp.clicked() {
                 let same = json!({"literal": c});
                 let made = app.run("variable.set", json!({"variable": v.id, "mode": mode, "value": {"mix": {"from": same, "to": same, "t": 0.5}}}));
                 if made.is_some() {
@@ -1971,9 +1986,18 @@ fn calc_editor(app: &mut FigApp, ctx: &Context, st: &mut Editor) {
     };
     // What it can read: this file's colour variables (a library's are read through the copies
     // its pickers make), not itself.
-    let sources: Vec<&Variable> =
-        vars.variables.iter().filter(|x| x.kind == VariableType::Color && x.id != v.id && !library::is_remote_variable(doc, &x.id)).collect();
-    let name = |id: &str| vars.get_by_id(id).map_or_else(|| tr("Missing variable").to_string(), |x| x.name.clone());
+    // How many colour variables have each name: a shared one is followed by its collection's.
+    let mut named: HashMap<&str, usize> = HashMap::new();
+    for x in vars.variables.iter().filter(|x| x.kind == VariableType::Color) {
+        *named.entry(x.name.as_str()).or_default() += 1;
+    }
+    let name = |id: &str| operand_name(vars, &named, id);
+    let sources: Vec<(String, String)> = vars
+        .variables
+        .iter()
+        .filter(|x| x.kind == VariableType::Color && x.id != v.id && !library::is_remote_variable(doc, &x.id))
+        .map(|x| (x.id.clone(), name(&x.id)))
+        .collect();
     let mode_name = vars.collection_by_id(&v.collection).and_then(|c| c.modes.iter().find(|m| m.id == edit.mode)).map_or("", |m| m.name.as_str());
     let modes: BTreeMap<String, String> = [(v.collection.clone(), edit.mode.clone())].into_iter().collect();
     // A variable operand turned into a colour starts as the colour it shows in this mode.
@@ -2016,7 +2040,7 @@ fn calc_editor(app: &mut FigApp, ctx: &Context, st: &mut Editor) {
             if let Some(k) = widgets::segmented_text(ui, &[tr("Alpha"), tr("Mix")], usize::from(!alpha))
                 && (k == 0) != alpha
             {
-                match switched_calc(val, sources.first().map(|s| s.id.as_str())) {
+                match switched_calc(val, sources.first().map(|(id, _)| id.as_str())) {
                     Some(value) => change = Some((value, None)),
                     None => no_source = true,
                 }
@@ -2116,9 +2140,22 @@ fn calc_row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
     });
 }
 
+/// How the calculation editor names colour variable `id`: its name, followed by its collection's
+/// when another colour variable has the same name (in another collection; `named` counts the
+/// colour variables of each name), so the two can be told apart.
+fn operand_name(vars: &Variables, named: &HashMap<&str, usize>, id: &str) -> String {
+    let Some(x) = vars.get_by_id(id) else { return tr("Missing variable").to_string() };
+    let twin = named.get(x.name.as_str()).is_some_and(|n| *n > 1);
+    match vars.collection_by_id(&x.collection).filter(|_| twin) {
+        Some(c) => format!("{} ({})", x.name, c.name),
+        None => x.name.clone(),
+    }
+}
+
 /// A dropdown `width` wide showing `label`, whose menu lists Colour (when `colour`) and the
-/// variables `sources`. What was picked: None for Colour, else the variable's id.
-fn source_menu(ui: &mut Ui, label: &str, width: f32, colour: bool, sources: &[&Variable]) -> Option<Option<String>> {
+/// variables `sources` (id, name as [`operand_name`] gives it). What was picked: None for Colour,
+/// else the variable's id.
+fn source_menu(ui: &mut Ui, label: &str, width: f32, colour: bool, sources: &[(String, String)]) -> Option<Option<String>> {
     let resp = widgets::dropdown(ui, label, width, None);
     let mut out = None;
     crate::right::menu_popup(&resp).show(|ui| {
@@ -2126,9 +2163,9 @@ fn source_menu(ui: &mut Ui, label: &str, width: f32, colour: bool, sources: &[&V
             out = Some(None);
             ui.close();
         }
-        for s in sources {
-            if menu_item(ui, &s.name, "") {
-                out = Some(Some(s.id.clone()));
+        for (id, name) in sources {
+            if menu_item(ui, name, "") {
+                out = Some(Some(id.clone()));
                 ui.close();
             }
         }
@@ -2142,7 +2179,7 @@ fn operand_editor(
     ui: &mut Ui,
     id: Id,
     op: &ColorOperand,
-    sources: &[&Variable],
+    sources: &[(String, String)],
     name: &dyn Fn(&str) -> String,
     colour_of: &dyn Fn(&str) -> figcraft_color::Color,
 ) -> Option<Value> {

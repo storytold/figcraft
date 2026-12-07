@@ -120,7 +120,9 @@ fn create_calculation(u: &mut Ui) {
     let shapes = flat(&u.frame_output(vec![]).shapes);
     let hex = text_center(&shapes, "FF0000");
     u.frame(vec![Event::PointerMoved(hex)]);
-    let p = node(u, "Create calculation button", |n| n.label() == Some("Create calculation"));
+    // Every colour cell has one (for the keyboard): accent's is the one on its row.
+    let buttons = nodes(u, |n| n.label() == Some("Create calculation"));
+    let p = *buttons.iter().min_by(|a, b| (a.y - hex.y).abs().total_cmp(&(b.y - hex.y).abs())).expect("a Create calculation button");
     click(u, p);
 }
 
@@ -227,4 +229,44 @@ fn a_calculations_cell_opens_its_editor() {
     assert!(editing(&u));
     let shown = nodes(&mut u, |n| n.role() == Role::ComboBox && n.value() == Some("paper"));
     assert_eq!(shown.len(), 1, "the editor shows the variable it reads");
+}
+
+#[test]
+fn variables_of_the_same_name_are_told_apart_by_their_collection() {
+    let mut u = window();
+    u.app.session.execute("variable.createCollection", &json!({"name": "Brand"})).unwrap();
+    let made = u.app.session.execute("variable.create", &json!({"collection": "Brand", "name": "ink", "type": "color", "value": "#00FF00"})).unwrap();
+    let brand_ink = made["id"].as_str().unwrap().to_string();
+    create_calculation(&mut u);
+    // Both inks are listed, each with its collection, and the one picked is the one read.
+    let p = node(&mut u, "dropdown showing Colour", |n| n.role() == Role::ComboBox && n.value() == Some("Colour"));
+    click(&mut u, p);
+    for item in ["ink (Theme)", "ink (Brand)"] {
+        assert!(!nodes(&mut u, |n| n.role() == Role::MenuItem && n.label() == Some(item)).is_empty(), "no menu item {item}");
+    }
+    let p = node(&mut u, "menu item ink (Brand)", |n| n.role() == Role::MenuItem && n.label() == Some("ink (Brand)"));
+    click(&mut u, p);
+    let VariableValue::ColorMix { from: ColorOperand::Variable { variable }, .. } = value(&u, "accent") else { panic!("a mix reading a variable") };
+    assert_eq!(variable, brand_ink);
+    // The editor shows which ink it reads, and so does the table's formula.
+    assert_eq!(nodes(&mut u, |n| n.role() == Role::ComboBox && n.value() == Some("ink (Brand)")).len(), 1);
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    let named = shapes.iter().any(|s| matches!(s, egui::Shape::Text(t) if t.galley.text().contains("ink (Brand)") && t.galley.text().contains('@')));
+    assert!(named, "the formula names the collection");
+}
+
+#[test]
+fn the_calculation_button_works_from_the_keyboard() {
+    let mut u = window();
+    // Without the pointer over the cell the button is still there for the keyboard to reach.
+    assert!(!nodes(&mut u, |n| n.label() == Some("Create calculation")).is_empty(), "the button is in the tab order");
+    let accent = id_of(&u, "accent");
+    let mode = u.app.session.doc().unwrap().variables.get("accent").unwrap().values.keys().next().unwrap().clone();
+    let button = egui::Id::unique(("var_cell", &accent, &mode)).with("mkcalc");
+    u.ctx.memory_mut(|m| m.request_focus(button));
+    u.frame(vec![]);
+    press(&mut u, Key::Enter);
+    u.frame(vec![]);
+    assert!(matches!(value(&u, "accent"), VariableValue::ColorMix { .. }), "{:?}", value(&u, "accent"));
+    assert!(editing(&u), "the editor opened");
 }
