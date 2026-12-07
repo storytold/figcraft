@@ -434,6 +434,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     if app.ui.export_preview {
         export_dialog(app, ctx);
     }
+    crate::export_panel::replace_dialog(app, ctx);
     color_profile_dialog(app, ctx);
     crate::plugins_ui::show(app, ctx);
     crate::live::join_dialog(app, ctx);

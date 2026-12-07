@@ -49,30 +49,102 @@ fn an_ios_layout_writes_its_image_set_into_the_folder_picked() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A frame named Icon holding a star: written as a Vector Drawable on Android.
+fn vector_icon(s: &mut Session) -> NodeId {
+    let r = s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 24, "height": 24, "name": "Icon"})).unwrap();
+    let icon: NodeId = serde_json::from_value(r["id"].clone()).unwrap();
+    s.execute("shape.star", &json!({"x": 2, "y": 2, "width": 20, "height": 20, "parent": icon})).unwrap();
+    icon
+}
+
+/// Export `icon` for Android into the folder `app` picks, drawables on or off.
+fn export_android(app: &mut FigApp, icon: NodeId, drawables: bool) {
+    app.ui.export_vector_drawables = drawables;
+    let params = crate::export_panel::layout_params(app, &[icon], "android");
+    export_files(app, params);
+    app.poll_dialog(&egui::Context::default());
+}
+
 #[test]
 fn the_android_switch_picks_drawables_or_pngs_for_vector_layers() {
     let dir = std::env::temp_dir().join(format!("figcraft-layout-vd-ui-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut s = Session::new();
-    let r = s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 24, "height": 24, "name": "Icon"})).unwrap();
-    let icon: NodeId = serde_json::from_value(r["id"].clone()).unwrap();
-    s.execute("shape.star", &json!({"x": 2, "y": 2, "width": 20, "height": 20, "parent": icon})).unwrap();
+    let icon = vector_icon(&mut s);
     let mut app = FigApp::new(s, Box::new(Folder(dir.clone())));
     let (xml, png) = (dir.join("drawable/icon.xml"), dir.join("drawable-xxxhdpi/icon.png"));
-    // Each switch replaces the resource's old form in the folder, which Android could keep using.
-    for (drawables, written, gone, toast_text) in [
-        (true, &xml, &png, "Exported 1 file"),
-        (false, &png, &xml, "Exported 5 files; removed 1 outdated file of the same resource"),
-        (true, &xml, &png, "Exported 1 file; removed 5 outdated files of the same resources"),
-    ] {
-        app.ui.export_vector_drawables = drawables;
-        let params = crate::export_panel::layout_params(&app, &[icon], "android");
-        export_files(&mut app, params);
-        app.poll_dialog(&egui::Context::default());
-        assert!(written.is_file(), "{written:?}");
-        assert!(!gone.exists(), "{gone:?} is replaced");
-        assert_eq!(toast(&app), toast_text);
+    // Into an empty folder each form is written without a question.
+    export_android(&mut app, icon, true);
+    assert!(xml.is_file() && app.ui.export_replace.is_none());
+    assert_eq!(toast(&app), "Exported 1 file");
+    let _ = std::fs::remove_dir_all(&dir);
+    export_android(&mut app, icon, false);
+    assert!(png.is_file() && app.ui.export_replace.is_none());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn replacing_the_other_form_of_a_resource_asks_first() {
+    let dir = std::env::temp_dir().join(format!("figcraft-layout-replace-ui-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = Session::new();
+    let icon = vector_icon(&mut s);
+    let mut app = FigApp::new(s, Box::new(Folder(dir.clone())));
+    let xml = dir.join("drawable/icon.xml");
+    let pngs: Vec<PathBuf> = ["mdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi"].iter().map(|d| dir.join(format!("drawable-{d}/icon.png"))).collect();
+    // Files the project keeps itself: another resource, and a density this layout doesn't write.
+    let own = [dir.join("drawable-hdpi/logo.png"), dir.join("drawable-ldpi/icon.png")];
+    for f in &own {
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, b"keep").unwrap();
     }
+    let kept = || own.iter().all(|f| std::fs::read(f).is_ok_and(|b| b == b"keep"));
+    export_android(&mut app, icon, false);
+    assert!(pngs.iter().all(|p| p.is_file()));
+    // The drawable would leave the PNGs behind: the export waits for an answer, writing nothing.
+    export_android(&mut app, icon, true);
+    let asked = app.ui.export_replace.as_ref().map(|q| q.files.clone()).unwrap_or_default();
+    assert_eq!(asked.len(), 5, "{asked:?}");
+    assert!(asked.iter().all(|f| f.ends_with("/icon.png") && f.starts_with("drawable-")), "{asked:?}");
+    assert!(!xml.exists() && pngs.iter().all(|p| p.is_file()));
+    // Cancel: nothing written, nothing removed.
+    crate::export_panel::answer_replace(&mut app, false);
+    assert!(app.ui.export_replace.is_none());
+    assert!(!xml.exists() && pngs.iter().all(|p| p.is_file()) && kept());
+    // Replace: the drawable is written and only the files listed are removed.
+    export_android(&mut app, icon, true);
+    crate::export_panel::answer_replace(&mut app, true);
+    assert!(xml.is_file() && pngs.iter().all(|p| !p.exists()) && kept());
+    assert_eq!(toast(&app), "Exported 1 file; removed 5 outdated files of the same resources");
+    // And back: the drawable is the one asked about.
+    export_android(&mut app, icon, false);
+    let asked = app.ui.export_replace.as_ref().map(|q| q.files.clone()).unwrap_or_default();
+    assert_eq!(asked, ["drawable/icon.xml"]);
+    crate::export_panel::answer_replace(&mut app, true);
+    assert!(!xml.exists() && pngs.iter().all(|p| p.is_file()) && kept());
+    assert_eq!(toast(&app), "Exported 5 files; removed 1 outdated file of the same resource");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_replace_question_lists_the_files_and_escape_cancels_it() {
+    let dir = std::env::temp_dir().join(format!("figcraft-layout-replace-window-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = Session::new();
+    let icon = vector_icon(&mut s);
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    let png = dir.join("drawable-mdpi/icon.png");
+    std::fs::create_dir_all(png.parent().unwrap()).unwrap();
+    std::fs::write(&png, b"keep").unwrap();
+    let mut params = crate::export_panel::layout_params(&u.app, &[icon], "android");
+    params["dir"] = json!(dir.to_string_lossy());
+    u.app.ui.export_replace = Some(crate::export_panel::ExportReplace { params, files: vec!["drawable-mdpi/icon.png".into()] });
+    let shown = controls(&mut u);
+    assert!(shown.iter().any(|(role, name, _)| *role == Role::Button && name == "Replace"), "{shown:?}");
+    assert!(shown.iter().any(|(_, name, value)| name == "drawable-mdpi/icon.png" || value == "drawable-mdpi/icon.png"), "{shown:?}");
+    u.frame(vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+    assert!(u.app.ui.export_replace.is_none(), "Escape answers Cancel");
+    assert!(std::fs::read(&png).is_ok_and(|b| b == b"keep") && !dir.join("drawable/icon.xml").exists());
     let _ = std::fs::remove_dir_all(dir);
 }
 

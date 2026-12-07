@@ -130,11 +130,80 @@ pub(crate) fn layout_params(app: &FigApp, ids: &[NodeId], layout: &str) -> Value
     let mut params = json!({"ids": ids, "layout": layout});
     if layout == "android" {
         params["vectorDrawables"] = json!(app.ui.export_vector_drawables);
-        // A resource switching between a drawable and PNGs replaces its old form, which Android
-        // could otherwise keep using; the toast says how many files went.
-        params["replace"] = json!(true);
     }
     params
+}
+
+/// An Android layout export waiting for an answer: the folder already holds the other form of
+/// resources it writes (`drawable/name.xml`, or density PNGs), which Android could keep using.
+#[derive(Clone, Debug)]
+pub struct ExportReplace {
+    /// The `file.exportLayers` params, `dir` included.
+    pub(crate) params: Value,
+    /// The files it would remove, relative to `dir`.
+    pub(crate) files: Vec<String>,
+}
+
+/// The files `params` (an Android layout export into `dir`) would replace: none for other exports.
+fn replaced_files(app: &FigApp, params: &Value) -> Vec<String> {
+    let (Some("android"), Some(dir)) = (params["layout"].as_str(), params["dir"].as_str()) else { return Vec::new() };
+    let ids: Vec<NodeId> = serde_json::from_value(params["ids"].clone()).unwrap_or_default();
+    let drawables = params["vectorDrawables"].as_bool().unwrap_or(true);
+    app.session.doc().map(|doc| figcraft_engine::cmd::file::android_conflicts(doc, &ids, drawables, dir)).unwrap_or_default()
+}
+
+/// Act on the replace question: Replace exports and removes the files listed, Cancel writes and
+/// removes nothing.
+pub(crate) fn answer_replace(app: &mut FigApp, replace: bool) {
+    let Some(ExportReplace { mut params, .. }) = app.ui.export_replace.take() else { return };
+    if replace {
+        params["replace"] = json!(true);
+        if let Some(r) = app.run("file.exportLayers", params) {
+            exported_toast(app, &r, true);
+        }
+    }
+}
+
+/// The question before an Android layout export replaces files already in the folder, listing
+/// them (Cancel is the default: Escape and the close button answer it).
+pub(crate) fn replace_dialog(app: &mut FigApp, ctx: &egui::Context) {
+    let Some(files) = app.ui.export_replace.as_ref().map(|q| q.files.clone()) else { return };
+    let t = Tokens::get(ctx);
+    let mut open = true;
+    let mut answer = None;
+    crate::dialogs::window(tr("Replace files?"), ctx).order(egui::Order::Foreground).open(&mut open).show(ctx, |ui| {
+        ui.set_width(380.0);
+        let text = trn(
+            "This folder already has {n} files of these resources in their other form. Android could keep using them instead of the new files. Replace removes them.",
+            files.len(),
+            &[],
+        );
+        widgets::label(ui, &text, t.text);
+        ui.add_space(8.0);
+        egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+            for f in &files {
+                widgets::label(ui, f, t.text_secondary);
+            }
+        });
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            if widgets::button(ui, tr("Cancel"), false, true).clicked() {
+                answer = Some(false);
+            }
+            if widgets::button(ui, tr("Replace"), true, true).clicked() {
+                answer = Some(true);
+            }
+        });
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            answer = Some(false);
+        }
+    });
+    if !open {
+        answer = Some(false);
+    }
+    if let Some(replace) = answer {
+        answer_replace(app, replace);
+    }
 }
 
 /// Android's choice for layers drawn only by vector shapes: one Vector Drawable, or density PNGs.
@@ -616,6 +685,12 @@ pub(crate) fn export_files(app: &mut FigApp, mut params: Value) {
     }
     app.pick_folder(tr("Export"), move |app, dir| {
         params["dir"] = json!(dir.to_string_lossy());
+        // Files of the same resources in their other form are only removed once the person agrees.
+        let files = replaced_files(app, &params);
+        if !files.is_empty() {
+            app.ui.export_replace = Some(ExportReplace { params, files });
+            return;
+        }
         if let Some(r) = app.run("file.exportLayers", params) {
             exported_toast(app, &r, layout);
         }
@@ -624,7 +699,7 @@ pub(crate) fn export_files(app: &mut FigApp, mut params: Value) {
 
 /// What a `file.exportLayers` result `r` wrote. With a `layout`, the layers the engine's file
 /// limit left out come first; Android Vector Drawables say what they changed or left out, and
-/// the outdated files a layout replaced are counted.
+/// the outdated files a layout replaced (once the person agreed) are counted.
 fn exported_toast(app: &mut FigApp, r: &Value, layout: bool) {
     let files = r["files"].as_array().map_or(&[][..], Vec::as_slice);
     let left_out = if layout { r["skipped"].as_u64().unwrap_or(0) as usize } else { 0 };

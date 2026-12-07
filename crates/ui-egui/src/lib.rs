@@ -759,6 +759,8 @@ pub struct UiState {
     pub export_layout: Option<&'static str>,
     /// Android layouts write layers drawn only by vector shapes as Vector Drawables (else PNGs).
     pub export_vector_drawables: bool,
+    /// An Android layout export asking before it replaces files already in its folder.
+    pub export_replace: Option<export_panel::ExportReplace>,
     /// The Color profile dialog is open, with this profile chosen.
     pub color_profile: Option<figcraft_color::ColorProfile>,
     /// The open style picker.
@@ -969,6 +971,7 @@ impl Default for UiState {
             pdf_print: figcraft_doc::PrintSettings::default(),
             export_layout: None,
             export_vector_drawables: true,
+            export_replace: None,
             color_profile: None,
             style_picker: None,
             style_picker_popover: None,

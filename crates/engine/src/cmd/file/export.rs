@@ -261,7 +261,7 @@ fn size_param(cmd: &str, p: &Value) -> Result<Option<ExportSize>> {
 }
 
 /// Most files one `file.exportLayers` writes.
-const MAX_EXPORT_FILES: usize = 1000;
+pub(super) const MAX_EXPORT_FILES: usize = 1000;
 
 /// Most bytes the files of one zip export add up to: the files, the archive and its base64 copy
 /// are all in memory at once (in the browser too).
@@ -441,10 +441,7 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
     // in the folder, where Android can keep picking it: refused, or with `replace`, removed after
     // the new files are written. Only those exact files are looked at.
     let stale: Vec<String> = match (dir.as_deref(), layout) {
-        (Some(d), Some(super::app_layout::AppLayout::Android)) => super::app_layout::android_other_forms(&jobs)
-            .into_iter()
-            .filter(|f| crate::file_access::link_metadata(std::path::Path::new(d).join(f)).is_ok_and(|m| m.is_file()))
-            .collect(),
+        (Some(d), Some(super::app_layout::AppLayout::Android)) => super::app_layout::other_forms_in(&jobs, d),
         _ => Vec::new(),
     };
     if !stale.is_empty() && !replace {

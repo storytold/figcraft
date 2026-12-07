@@ -122,6 +122,22 @@ pub(super) fn android_other_forms(jobs: &[ExportJob]) -> Vec<String> {
     other.into_iter().collect()
 }
 
+/// The files of [`android_other_forms`] that are in folder `dir` (regular files only).
+pub(super) fn other_forms_in(jobs: &[ExportJob], dir: &str) -> Vec<String> {
+    android_other_forms(jobs)
+        .into_iter()
+        .filter(|f| crate::file_access::link_metadata(std::path::Path::new(dir).join(f)).is_ok_and(|m| m.is_file()))
+        .collect()
+}
+
+/// The files in `dir` that `file.exportLayers {ids, layout: "android", vectorDrawables, dir}`
+/// would refuse to leave behind: the other form of a resource it writes. Empty, it goes ahead
+/// without `replace`; else the app asks before passing it.
+pub fn android_conflicts(doc: &Document, ids: &[NodeId], vector_drawables: bool, dir: &str) -> Vec<String> {
+    let (jobs, _) = layout_jobs(doc, ids, AppLayout::Android, vector_drawables, super::export::MAX_EXPORT_FILES);
+    other_forms_in(&jobs, dir)
+}
+
 /// The PNGs exporting `ids` in `layout` makes (one per scale, at most `limit` files with the extra), and the extra
 /// files it needs: each iOS image set's `Contents.json`. Repeated names get `_2`, `_3`…. With
 /// `vector_drawables`, an Android layer drawn only by vector shapes is one Vector Drawable instead.
