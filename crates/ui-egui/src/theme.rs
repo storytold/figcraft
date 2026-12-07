@@ -159,10 +159,13 @@ impl Tokens {
             border: Color32::from_rgb(0x44, 0x44, 0x44),
             border_strong: Color32::from_rgb(0x55, 0x55, 0x55),
             text: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-            text_secondary: Color32::from_rgb(0xB3, 0xB3, 0xB3),
+            // Labels and secondary icons: 7:1 or more (WCAG AAA) on panels, fields, hovered and
+            // selected rows (#B3B3B3 was 5.4:1 on a selected row, #3071), still greyer than text.
+            text_secondary: Color32::from_rgb(0xD0, 0xD0, 0xD0),
             text_tertiary: Color32::from_rgb(0x88, 0x88, 0x88),
-            icon: Color32::from_rgb(0xF5, 0xF5, 0xF5),
-            icon_secondary: Color32::from_rgb(0xB3, 0xB3, 0xB3),
+            // White, as the text beside them.
+            icon: Color32::WHITE,
+            icon_secondary: Color32::from_rgb(0xD0, 0xD0, 0xD0),
             hover: Color32::from_rgb(0x38, 0x38, 0x38),
             pressed: Color32::from_rgb(0x44, 0x44, 0x44),
             field: Color32::from_rgb(0x38, 0x38, 0x38),
@@ -247,6 +250,14 @@ pub fn apply_with(ctx: &Context, t: Tokens, reduce_motion: bool) {
 pub(crate) const SCROLL_HANDLE_OPACITY: f32 = 0.5;
 pub(crate) const SCROLL_HANDLE_HOVER_OPACITY: f32 = 0.7;
 
+/// Corner radius of windows, dialogs and the floating bars over the canvas: a subtle rounding,
+/// not a capsule.
+pub(crate) const PANEL_RADIUS: u8 = 8;
+/// Corner radius of menus, popups and flyouts.
+pub(crate) const MENU_RADIUS: u8 = 6;
+/// Corner radius of buttons, fields and the rows inside menus.
+pub(crate) const CONTROL_RADIUS: u8 = 5;
+
 /// egui visuals for tokens `t`.
 fn visuals(t: Tokens) -> Visuals {
     let mut v = if t.dark { Visuals::dark() } else { Visuals::light() };
@@ -256,15 +267,15 @@ fn visuals(t: Tokens) -> Visuals {
     v.faint_bg_color = t.hover;
     v.override_text_color = Some(t.text);
     v.window_stroke = Stroke::new(1.0, t.border);
-    v.window_corner_radius = egui::CornerRadius::same(13);
-    v.menu_corner_radius = egui::CornerRadius::same(13);
+    v.window_corner_radius = egui::CornerRadius::same(PANEL_RADIUS);
+    v.menu_corner_radius = egui::CornerRadius::same(MENU_RADIUS);
     v.selection.bg_fill = t.accent.gamma_multiply(0.3);
     // Also the colour of selected text on that highlight (and a focused text box's outline): the
     // theme's readable green, not the darker one that sinks into the dark theme's highlight.
     v.selection.stroke = Stroke::new(1.0, t.accent_text);
     v.hyperlink_color = t.accent_text;
     for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open, &mut v.widgets.noninteractive] {
-        w.corner_radius = egui::CornerRadius::same(5);
+        w.corner_radius = egui::CornerRadius::same(CONTROL_RADIUS);
         w.fg_stroke = Stroke::new(1.0, t.text);
     }
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, t.border);
@@ -562,6 +573,22 @@ mod tests {
                 let ratio = c(v.selection.stroke.color).contrast(c(highlight));
                 assert!(ratio >= 3.0, "{theme}: selected text on {highlight:?} is {ratio:.2}:1");
             }
+        }
+    }
+
+    #[test]
+    fn dark_theme_labels_and_icons_stand_out() {
+        let t = Tokens::dark();
+        // Secondary labels and icons reach AAA on every surface they sit on, and stay a step
+        // below primary text so the hierarchy still reads.
+        for bg in [t.panel, t.field, t.hover, t.selected_row, t.selected_row_child, t.component_row, t.component_row_child] {
+            for (name, fg) in [("secondary text", t.text_secondary), ("secondary icon", t.icon_secondary)] {
+                let ratio = c(fg).contrast(c(bg));
+                assert!(ratio >= 7.0, "{name} {fg:?} on {bg:?} is {ratio:.2}:1");
+                assert!(ratio < c(t.text).contrast(c(bg)), "{name} reads dimmer than text");
+            }
+            // Primary icons are as bright as primary text.
+            assert!(c(t.icon).contrast(c(bg)) >= c(t.text).contrast(c(bg)), "icons on {bg:?} match the text");
         }
     }
 

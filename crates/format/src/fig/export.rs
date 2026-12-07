@@ -574,21 +574,10 @@ impl<'d> Exporter<'d> {
     /// the instance's layers refer to what the main's do. An instance placed in a component is the
     /// component's own layer (its `source` is its main, which it doesn't belong to).
     fn component_of(&self, n: &Node) -> Option<NodeId> {
-        let in_instance = |x: &Node| {
-            let mut p = x.parent.and_then(|p| self.doc.node(p));
-            for _ in 0..MAX_DEPTH {
-                match p {
-                    Some(a) if matches!(a.kind, NodeKind::Instance { .. }) => return true,
-                    Some(a) => p = a.parent.and_then(|q| self.doc.node(q)),
-                    None => return false,
-                }
-            }
-            false
-        };
         let mut n = n;
         for _ in 0..MAX_DEPTH {
             match n.source.and_then(|s| self.doc.node(s)) {
-                Some(src) if in_instance(n) => n = src,
+                Some(src) if self.in_instance(n) => n = src,
                 _ => break,
             }
         }
@@ -601,6 +590,37 @@ impl<'d> Exporter<'d> {
             cur = c.parent.and_then(|p| self.doc.node(p));
         }
         None
+    }
+
+    /// Whether a layer is inside an instance (it mirrors a layer of the instance's main).
+    fn in_instance(&self, x: &Node) -> bool {
+        let mut p = x.parent.and_then(|p| self.doc.node(p));
+        for _ in 0..MAX_DEPTH {
+            match p {
+                Some(a) if matches!(a.kind, NodeKind::Instance { .. }) => return true,
+                Some(a) => p = a.parent.and_then(|q| self.doc.node(q)),
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// The property bindings a layer follows: field, the layer that binds it and the property.
+    /// A layer inside an instance mirrors its main's layer (through nested instances), which keeps
+    /// the bindings; the nearest layer binding a field wins, as for the values it shows.
+    pub(super) fn bindings(&self, n: &'d Node) -> Vec<(&'d str, &'d Node, &'d str)> {
+        let mut out: Vec<(&'d str, &'d Node, &'d str)> = Vec::new();
+        let mut cur = Some(n);
+        for _ in 0..MAX_DEPTH {
+            let Some(x) = cur else { break };
+            for (f, p) in &x.prop_refs {
+                if !out.iter().any(|(g, _, _)| g == f) {
+                    out.push((f.as_str(), x, p.as_str()));
+                }
+            }
+            cur = x.source.and_then(|s| self.doc.node(s)).filter(|_| self.in_instance(x));
+        }
+        out
     }
 
     /// The message: the document, its pages and their layers, and the blobs.
