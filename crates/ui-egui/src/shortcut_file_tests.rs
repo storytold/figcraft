@@ -79,3 +79,27 @@ fn a_downloaded_shortcuts_file_is_named_so_a_hosting_page_never_takes_it_for_the
     // The suffix the hosting page's rules count as a copy, never as the document's file.
     assert!(names[0].ends_with(".shortcuts.json"), "{names:?}");
 }
+
+#[test]
+fn a_picked_file_too_large_for_shortcuts_is_refused_before_it_is_decoded() {
+    use base64::Engine as _;
+    let big = vec![b' '; figcraft_engine::keymap::MAX_SHORTCUTS_FILE as usize + 3];
+    let file = serde_json::json!({"name": "huge.json", "data": base64::engine::general_purpose::STANDARD.encode(&big)});
+    let e = crate::panels::shortcuts_panel::import_params(&file).unwrap_err();
+    assert!(e.contains("huge.json") && e.contains("too large"), "{e}");
+    let small = serde_json::json!({"name": "keys.json", "data": base64::engine::general_purpose::STANDARD.encode(b"{}")});
+    assert_eq!(crate::panels::shortcuts_panel::import_params(&small).unwrap()["shortcuts"], "{}");
+}
+
+#[test]
+fn each_entry_a_load_left_out_is_listed_in_the_notifications() {
+    let mut u = Ui::new(Session::new());
+    let r =
+        serde_json::json!({"shortcuts": 1, "warnings": ["`no.such` is not a command; left out", "`view.rulers`: `Cmd+Nope` is not a key; left out"]});
+    crate::panels::shortcuts_panel::report_load(&mut u.app, &r);
+    let listed = u.app.ui.notices.inspect().to_string();
+    for which in ["no.such", "Cmd+Nope"] {
+        assert!(listed.contains(which), "{which}: {listed}");
+    }
+    assert!(u.app.ui.toast.as_ref().is_some_and(|t| t.0.contains('2')), "the message counts them");
+}

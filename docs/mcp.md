@@ -1133,8 +1133,8 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   `{format: "figcraft.shortcuts", version: 1, shortcuts: {<command id>: [keys]}}`, keys in
   `pref.shortcut`'s notation, `[]` for a command whose keys were taken away. Returns
   `{text, shortcuts}` (how many commands), or `{path, shortcuts}` when written to `path`.
-- `pref.shortcutsImport {path | shortcuts}`: a shortcuts file (at most 1 MiB, read from `path`, or
-  the file itself as an object or JSON text) in place of the user's own keys: commands it doesn't
+- `pref.shortcutsImport {path | shortcuts}`: a shortcuts file (read from `path`, or the file itself
+  as an object or JSON text; at most 1 MiB whichever way it comes) in place of the user's own keys: commands it doesn't
   name go back to their defaults, and a default key it gives another command is taken from the
   command that had it. Unknown commands, keys that don't parse or that the canvas keeps, a key two
   of its commands share (the first keeps it) and keys past the fourth are left out, each named in

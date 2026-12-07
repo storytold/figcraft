@@ -266,8 +266,30 @@ const FILE_FORMAT: &str = "figcraft.shortcuts";
 /// The version of the shortcuts file written now.
 const FILE_VERSION: u64 = 1;
 
-/// The largest shortcuts file read: far more than every command's keys take.
-const MAX_FILE: u64 = 1 << 20;
+/// The largest shortcuts file read, from a path or given as text or an object: far more than every
+/// command's keys take.
+pub const MAX_FILE: u64 = 1 << 20;
+
+/// Why a shortcuts file of more than [`MAX_FILE`] bytes is refused.
+fn too_large() -> crate::EngineError {
+    bad("pref.shortcutsImport", format!("a shortcuts file is at most {} KiB", MAX_FILE >> 10))
+}
+
+/// Whether `v` written as JSON takes more than [`MAX_FILE`] bytes; counted as it is written, which
+/// stops at the limit, so nothing the size of the input is made.
+fn larger_than_a_file(v: &Value) -> bool {
+    struct Count(u64);
+    impl std::io::Write for Count {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0 += b.len() as u64;
+            if self.0 > MAX_FILE { Err(std::io::Error::other("too large")) } else { Ok(b.len()) }
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(Count(0), v).is_err()
+}
 
 /// Command id to its keys, as the preferences keep them.
 type Keys = BTreeMap<String, Vec<String>>;
@@ -293,7 +315,9 @@ fn import_param(p: &Value) -> Result<Value> {
     const CMD: &str = "pref.shortcutsImport";
     let parse = |text: &str| serde_json::from_str::<Value>(text).map_err(|e| bad(CMD, format!("not a shortcuts file: {e}")));
     match (get(p, "shortcuts"), crate::params::string(p, "path")) {
-        (Some(Value::Object(_)), _) => Ok(p["shortcuts"].clone()),
+        (Some(v @ Value::Object(_)), _) if larger_than_a_file(v) => Err(too_large()),
+        (Some(v @ Value::Object(_)), _) => Ok(v.clone()),
+        (Some(Value::String(text)), _) if text.len() as u64 > MAX_FILE => Err(too_large()),
         (Some(Value::String(text)), _) => parse(text),
         (Some(_), _) => Err(bad(CMD, "`shortcuts` must be the shortcuts file: an object or its JSON text")),
         (None, Some(path)) => {

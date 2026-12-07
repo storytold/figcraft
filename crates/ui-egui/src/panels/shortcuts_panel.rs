@@ -382,32 +382,50 @@ pub(crate) fn save(app: &mut FigApp) {
 }
 
 /// What `pref.shortcutsImport` takes for a picked file: its path, or its contents where the
-/// platform hands over contents. `None`: the contents aren't text.
-fn import_params(file: &serde_json::Value) -> Option<serde_json::Value> {
+/// platform hands over contents. `Err`: why the file isn't read (too large for a shortcuts file,
+/// checked before its contents are decoded, or not text).
+pub(crate) fn import_params(file: &serde_json::Value) -> Result<serde_json::Value, String> {
     use base64::Engine as _;
     if let Some(path) = file["path"].as_str() {
-        return Some(json!({"path": path}));
+        return Ok(json!({"path": path}));
     }
-    let bytes = base64::engine::general_purpose::STANDARD.decode(file["data"].as_str()?).ok()?;
-    Some(json!({"shortcuts": String::from_utf8(bytes).ok()?}))
+    let name = file["name"].as_str().unwrap_or(FILE_NAME);
+    let data = file["data"].as_str().unwrap_or_default();
+    // Base64 takes 4 characters for every 3 bytes.
+    if data.len() as u64 / 4 * 3 > keymap::MAX_SHORTCUTS_FILE {
+        return Err(trf("{name} is too large to be a shortcuts file.", &[("name", &name)]));
+    }
+    let text = base64::engine::general_purpose::STANDARD.decode(data).ok().and_then(|b| String::from_utf8(b).ok());
+    text.map(|t| json!({"shortcuts": t})).ok_or_else(|| crate::services::unreadable(name))
 }
 
 /// Load the keys of a shortcuts file the user picks in place of their own (`pref.shortcutsImport`).
 pub(crate) fn load(app: &mut FigApp) {
-    app.pick_file(tr("Load shortcuts"), &["json"], false, |app, file| {
-        let Some(params) = import_params(&file) else {
-            let name = file["name"].as_str().unwrap_or(FILE_NAME).to_string();
-            app.show_error(crate::services::unreadable(&name));
-            return;
-        };
-        let Some(r) = app.run("pref.shortcutsImport", params) else { return };
-        app.ui.shortcut_rebind = None;
-        let skipped = r["warnings"].as_array().map_or(0, Vec::len);
-        let mut msg = tr("Shortcuts loaded").to_string();
-        if skipped > 0 {
-            msg = format!("{msg} {}", i18n::trn("({n} warnings: some entries were skipped)", skipped, &[]));
-        }
-        app.toast(msg);
+    app.pick_file(tr("Load shortcuts"), &["json"], false, |app, file| match import_params(&file) {
+        Ok(params) => loaded(app, params),
+        Err(why) => app.show_error(why),
+    });
+}
+
+/// Load the shortcuts file `params` names, and say how it went.
+fn loaded(app: &mut FigApp, params: serde_json::Value) {
+    let Some(r) = app.run("pref.shortcutsImport", params) else { return };
+    app.ui.shortcut_rebind = None;
+    report_load(app, &r);
+}
+
+/// Say a load is done (`r`: `pref.shortcutsImport`'s answer). Each entry left out goes to the
+/// notifications, saying which and why, and the message at the bottom counts them.
+pub(crate) fn report_load(app: &mut FigApp, r: &serde_json::Value) {
+    let warnings: Vec<&str> = r["warnings"].as_array().map(|w| w.iter().filter_map(|w| w.as_str()).collect()).unwrap_or_default();
+    let now = figcraft_engine::cmd::comment::now_secs();
+    for w in &warnings {
+        app.ui.notices.push(&trf("Left out of the shortcuts loaded: {warning}", &[("warning", w)]), now);
+    }
+    app.toast(if warnings.is_empty() {
+        tr("Shortcuts loaded").to_string()
+    } else {
+        i18n::trn("Shortcuts loaded; {n} entries were left out (listed in the notifications)", warnings.len(), &[])
     });
 }
 

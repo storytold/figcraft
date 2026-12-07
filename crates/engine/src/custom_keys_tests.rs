@@ -203,3 +203,20 @@ fn a_damaged_shortcuts_file_is_refused_or_loads_what_it_can() {
     assert_eq!(runs("Alt+Shift+F7"), Some("file.revert"), "a key two commands share stays with the first");
     assert_eq!(keymap::bindings("edit.copyLink", Platform::current()).count(), keymap::MAX_KEYS);
 }
+
+#[test]
+fn a_shortcuts_file_larger_than_the_limit_is_refused_however_it_comes() {
+    let mut s = Session::new();
+    set(&mut s, json!({"id": "edit.copyLink", "keys": ["Alt+Shift+F9"]}));
+    let before = s.prefs.shortcuts.clone();
+    // Valid shortcuts, padded past the limit with an entry the file may carry.
+    let pad = "x".repeat(keymap::MAX_SHORTCUTS_FILE as usize);
+    let file = json!({"format": "figcraft.shortcuts", "version": 1, "shortcuts": {"view.rulers": ["Alt+Shift+F10"]}, "note": pad});
+    for p in [json!({"shortcuts": file.to_string()}), json!({"shortcuts": file})] {
+        let e = s.execute("pref.shortcutsImport", &p).map(|v| panic!("ran: {v}")).unwrap_err().to_string();
+        assert!(e.contains("at most"), "{e}");
+    }
+    assert_eq!(s.prefs.shortcuts, before, "nothing changed");
+    assert_eq!(runs("Alt+Shift+F9"), Some("edit.copyLink"));
+    assert_eq!(runs("Alt+Shift+F10"), None);
+}
