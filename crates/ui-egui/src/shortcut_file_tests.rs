@@ -53,3 +53,29 @@ fn save_writes_the_users_keys_and_load_refuses_a_file_that_isnt_one() {
     assert_eq!(u.app.session.prefs.shortcuts, before, "a refused file changes nothing");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Saves by downloads, as the browser build does, and keeps the names it was given.
+struct Downloads(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl Services for Downloads {
+    fn downloads(&self) -> bool {
+        true
+    }
+    fn download(&mut self, name: &str, _bytes: &[u8]) -> bool {
+        self.0.lock().unwrap().push(name.to_string());
+        true
+    }
+}
+
+#[test]
+fn a_downloaded_shortcuts_file_is_named_so_a_hosting_page_never_takes_it_for_the_document() {
+    let names = std::sync::Arc::default();
+    let mut u = Ui::new(Session::new());
+    u.app = FigApp::new(Session::new(), Box::new(Downloads(std::sync::Arc::clone(&names))));
+    u.app.ui.shortcuts_panel = true;
+    click_button(&mut u, "Save…");
+    let names = names.lock().unwrap().clone();
+    assert_eq!(names.len(), 1, "{names:?}");
+    // The suffix the hosting page's rules count as a copy, never as the document's file.
+    assert!(names[0].ends_with(".shortcuts.json"), "{names:?}");
+}

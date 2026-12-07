@@ -357,8 +357,9 @@ fn rebind_bar(app: &mut FigApp, ui: &mut Ui, t: &Tokens, platform: Platform) {
     ui.add_space(6.0);
 }
 
-/// The name a shortcuts file is offered under.
-const FILE_NAME: &str = "figcraft-shortcuts.json";
+/// The name a shortcuts file is offered under. Its `.shortcuts.json` suffix tells a page hosting
+/// the browser build that the download is not a document (`figcraft-web`'s `hostmode`).
+const FILE_NAME: &str = "figcraft.shortcuts.json";
 
 /// Save the user's own keys to a file they pick (`pref.shortcutsExport`), or as a download where
 /// the platform saves that way.
