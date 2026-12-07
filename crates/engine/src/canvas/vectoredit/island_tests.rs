@@ -147,6 +147,51 @@ fn a_midpoint_click_adds_its_point_once_it_is_no_double_click() {
 }
 
 #[test]
+fn viewing_a_version_right_after_a_midpoint_click_keeps_the_point_as_an_undo_step() {
+    let mut s = Session::new();
+    let id = two_islands(&mut s);
+    ex(&mut s, "file.saveVersion", json!({"name": "Before"}));
+    let before = net(&s, id);
+    let p = page(&s, id, 250.0, 0.0);
+    s.pointer(&ev(PointerKind::Down, p.x, p.y)).unwrap();
+    s.pointer(&ev(PointerKind::Up, p.x, p.y)).unwrap();
+    assert!(s.click_pending());
+    ex(&mut s, "version.preview", json!({"index": 0}));
+    ex(&mut s, "version.exitPreview", json!({}));
+    assert!(!s.click_pending());
+    assert_eq!(net(&s, id).vertices.len(), before.vertices.len() + 1);
+    assert!(s.undo().unwrap());
+    assert_eq!(net(&s, id), before, "Undo takes the point back");
+}
+
+#[test]
+fn reading_the_edit_state_leaves_a_midpoint_click_waiting() {
+    // With and without the second press reaching the session.
+    for second_press in [true, false] {
+        let mut s = Session::new();
+        let id = two_islands(&mut s);
+        let before = net(&s, id);
+        let history = s.undo_depth();
+        // The double-click's first click, then queries, then the rest of the double-click.
+        let p = page(&s, id, 250.0, 0.0);
+        s.pointer(&ev(PointerKind::Down, p.x, p.y)).unwrap();
+        s.pointer(&ev(PointerKind::Up, p.x, p.y)).unwrap();
+        for q in ["vector.edit.state", "vector.edit.bounds", "version.list"] {
+            ex(&mut s, q, json!({}));
+            assert!(s.click_pending(), "{q} keeps nothing");
+        }
+        assert_eq!(s.undo_depth(), history);
+        if second_press {
+            s.pointer(&ev(PointerKind::Down, p.x, p.y)).unwrap();
+        }
+        s.pointer(&ev(PointerKind::DoubleClick, p.x, p.y)).unwrap();
+        assert_eq!(net(&s, id), before);
+        assert_eq!(s.undo_depth(), history);
+        assert_eq!(selected(&s), island(&before, &RIGHT));
+    }
+}
+
+#[test]
 fn a_press_again_on_a_new_midpoint_drags_it_in_the_same_step() {
     let mut s = Session::new();
     let id = two_islands(&mut s);

@@ -24,6 +24,15 @@ pub(crate) fn finite_check_candidates(doc: &Document, before: &Document) -> Vec<
     doc.changed_ids(before, usize::MAX).unwrap_or_default()
 }
 
+/// Whether command `id` (`history`: it edits the document) keeps a waiting vector edit click's
+/// point first (`Session::settle_click`): an edit, a file command, a version command (a preview
+/// shows another document and drops the open edit) or a change of edit mode. Queries and view
+/// changes leave the click waiting, so a double-click there can still select the island.
+fn settles_click(history: bool, id: &str) -> bool {
+    const QUERIES: &[&str] = &["vector.edit.state", "vector.edit.bounds", "version.list"];
+    !QUERIES.contains(&id) && (history || ["file.", "version.", "vector.edit."].iter().any(|p| id.starts_with(p)))
+}
+
 impl Session {
     /// Append a live event with the active document's identity (nothing without one). Inside a
     /// [`Session::grouped`] call the event is buffered and committed only when the group succeeds.
@@ -77,9 +86,7 @@ impl Session {
         if id == "file.refresh" {
             return guard::run(id, || (spec.run)(self, params));
         }
-        // A waiting click's point (vector edit mode) is kept before an edit, a file command or a
-        // change of edit mode; a query or a view change leaves the click waiting.
-        if spec.history || id.starts_with("file.") || id.starts_with("vector.edit.") {
+        if settles_click(spec.history, id) {
             self.settle_click()?;
         }
         board::refuse_on_board(self, id)?;
