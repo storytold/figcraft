@@ -174,8 +174,8 @@ impl<'d> Exporter<'d> {
             self.warn("nested list levels were written as the first level");
         }
         let mut styles = std::iter::once(&td.style).chain(td.runs.iter().map(|r| &r.style));
-        if styles.any(|st| unsupported_decoration_look(st) || !st.variations.is_empty()) {
-            self.warn("text decoration looks and variable font settings were left out");
+        if styles.any(unsupported_decoration_look) {
+            self.warn("text decoration looks were left out");
         }
         if !td.features.is_empty() {
             self.warn("OpenType features were left out");

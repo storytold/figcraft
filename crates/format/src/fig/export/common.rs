@@ -1,7 +1,7 @@
 use super::{
     Bound, ExportSize, Fields, GAMEPAD_BUTTONS, GridAlign, GridKind, KeyMods, Kv, LetterSpacing, LineHeight, MAX_NETWORK, Node, NodeKind, Paint,
     PropDef, SCHEMA, TextCase, TextDecoration, TextPosition, TextStyle, VariableType, VectorNetwork, WindingRule, arr, b, color, e, face_style, fl,
-    guid, int, o, s, xy,
+    guid, int, o, s, u, xy,
 };
 
 /// Longest kept description of such a layer (bytes of JSON).
@@ -338,6 +338,9 @@ pub(super) fn style_fields(st: &TextStyle, f: &mut Fields) {
         // the import leaves out again.
         ("textDecorationSkipInk", b(st.look().skip_ink || st.decoration != TextDecoration::Underline)),
     ]);
+    if !st.variations.is_empty() {
+        f.push(("fontVariations", arr(st.variations.iter().filter_map(|(tag, v)| font_variation(tag, *v)).collect())));
+    }
     if let Some(url) = &st.link {
         f.push(("hyperlink", o(vec![("url", s(url))])));
     }
@@ -345,6 +348,22 @@ pub(super) fn style_fields(st: &TextStyle, f: &mut Fields) {
     if st.position != TextPosition::None {
         f.push(("fontVariantPosition", position(st.position)));
     }
+}
+
+/// One variable font axis value as a design file keeps it: the OpenType tag packed big-endian
+/// (`wght` is 0x77676874), the axis's name, and the value. Registered axes get their names; another
+/// axis is named by its tag. A tag that isn't four ASCII characters is left out.
+fn font_variation(tag: &str, value: f64) -> Option<Kv<'static>> {
+    let bytes: [u8; 4] = tag.as_bytes().try_into().ok().filter(|b: &[u8; 4]| b.iter().all(|c| (0x20..0x7f).contains(c)))?;
+    let name = match tag {
+        "wght" => "Weight",
+        "wdth" => "Width",
+        "slnt" => "Slant",
+        "ital" => "Italic",
+        "opsz" => "Optical size",
+        other => other,
+    };
+    Some(o(vec![("axisTag", u(u32::from_be_bytes(bytes))), ("axisName", s(name)), ("value", fl(value))]))
 }
 
 /// Where a style's characters sit on the line.
