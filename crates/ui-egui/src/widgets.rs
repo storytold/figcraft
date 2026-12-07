@@ -918,6 +918,11 @@ fn text_field_in(ui: &mut Ui, id: Id, value: &str, rect: Rect, placeholder: &str
 /// editor is more than a line of text, and in a box of one line's height the text hangs below the
 /// middle (#1703).
 pub(crate) fn field_editor(ui: &mut Ui, rect: Rect, id: Id, text: &mut String, hint: &str, password: bool) -> Response {
+    field_editor_aligned(ui, rect, id, text, hint, password, Align2::LEFT_CENTER)
+}
+
+/// [`field_editor`] with its text (and hint) at `align`.
+fn field_editor_aligned(ui: &mut Ui, rect: Rect, id: Id, text: &mut String, hint: &str, password: bool, align: Align2) -> Response {
     let t = Tokens::get(ui.ctx());
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(8.0, 0.0))));
     let r = child.add(
@@ -925,7 +930,7 @@ pub(crate) fn field_editor(ui: &mut Ui, rect: Rect, id: Id, text: &mut String, h
             .id(id)
             .frame(egui::Frame::NONE)
             .password(password)
-            .align(Align2::LEFT_CENTER)
+            .align(align)
             .font(regular(11.0))
             .hint_text(egui::RichText::new(hint).font(regular(11.0)).color(t.text_tertiary))
             .desired_width(rect.width() - 16.0)
@@ -936,12 +941,17 @@ pub(crate) fn field_editor(ui: &mut Ui, rect: Rect, id: Id, text: &mut String, h
 }
 
 /// A search field's look in `field`: its background, a magnifier and the editor after it; the
-/// accent outline while it has the keyboard.
+/// accent outline while it has the keyboard. Mirrored (right to left), the magnifier is at the
+/// field's right end and the text reads from there.
 pub(crate) fn search_box(ui: &mut Ui, field: Rect, id: Id, text: &mut String, hint: &str) -> Response {
     let t = Tokens::get(ui.ctx());
+    let rtl = rtl(ui);
     ui.painter().rect_filled(field, CornerRadius::same(5), t.field);
-    icons::paint(ui.painter(), Rect::from_center_size(pos2(field.min.x + 12.0, field.center().y), vec2(12.0, 12.0)), Icon::Search, t.icon_secondary);
-    let r = field_editor(ui, Rect::from_min_max(pos2(field.min.x + 16.0, field.min.y), field.max), id, text, hint, false);
+    let glass = Rect::from_center_size(pos2(flip_x(rtl, field, field.min.x + 12.0), field.center().y), vec2(12.0, 12.0));
+    icons::paint(ui.painter(), glass, Icon::Search, t.icon_secondary);
+    let editor = flip_rect(rtl, field, Rect::from_min_max(pos2(field.min.x + 16.0, field.min.y), field.max));
+    let align = if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
+    let r = field_editor_aligned(ui, editor, id, text, hint, false, align);
     if r.has_focus() {
         ui.painter().rect_stroke(field, CornerRadius::same(5), Stroke::new(1.0, crate::theme::ACCENT), egui::StrokeKind::Inside);
     }
