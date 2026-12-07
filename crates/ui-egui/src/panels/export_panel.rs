@@ -142,6 +142,23 @@ pub struct ExportReplace {
     pub(crate) params: Value,
     /// The files it would remove, relative to `dir`.
     pub(crate) files: Vec<String>,
+    /// The uid of the file it exports from: answered while another file is open, it is cancelled.
+    pub(crate) doc: u64,
+}
+
+/// The uid of the file open in the window.
+fn open_file(app: &FigApp) -> Option<u64> {
+    app.session.ds().ok().map(|d| d.uid)
+}
+
+/// An export started from file `doc` whose answer came while another file is open (its ids and
+/// names would be another file's): it is cancelled, writing and removing nothing.
+fn moved_on(app: &mut FigApp, doc: u64) -> bool {
+    let moved = open_file(app) != Some(doc);
+    if moved {
+        app.toast(tr("Export cancelled: another file is open now"));
+    }
+    moved
 }
 
 /// The files `params` (an Android layout export into `dir`) would replace: none for other exports.
@@ -157,8 +174,8 @@ fn replaced_files(app: &FigApp, params: &Value) -> Vec<String> {
 /// document changed), it is asked again with the files found now; the engine is only allowed to
 /// remove the files listed, and refuses the export if it finds another.
 pub(crate) fn answer_replace(app: &mut FigApp, replace: bool) {
-    let Some(ExportReplace { mut params, files }) = app.ui.export_replace.take() else { return };
-    if !replace {
+    let Some(ExportReplace { mut params, files, doc }) = app.ui.export_replace.take() else { return };
+    if !replace || moved_on(app, doc) {
         return;
     }
     let now = replaced_files(app, &params);
@@ -169,7 +186,7 @@ pub(crate) fn answer_replace(app: &mut FigApp, replace: bool) {
                 exported_toast(app, &r, true);
             }
         } else {
-            app.ui.export_replace = Some(ExportReplace { params, files: now });
+            app.ui.export_replace = Some(ExportReplace { params, files: now, doc });
         }
         return;
     }
@@ -182,7 +199,12 @@ pub(crate) fn answer_replace(app: &mut FigApp, replace: bool) {
 /// The question before an Android layout export replaces files already in the folder, listing
 /// them (Cancel is the default: Escape and the close button answer it).
 pub(crate) fn replace_dialog(app: &mut FigApp, ctx: &egui::Context) {
-    let Some(files) = app.ui.export_replace.as_ref().map(|q| q.files.clone()) else { return };
+    let Some((files, doc)) = app.ui.export_replace.as_ref().map(|q| (q.files.clone(), q.doc)) else { return };
+    // Another file was opened or picked meanwhile: the question isn't about it.
+    if moved_on(app, doc) {
+        app.ui.export_replace = None;
+        return;
+    }
     let t = Tokens::get(ctx);
     let mut open = true;
     let mut answer = None;
@@ -698,12 +720,18 @@ pub(crate) fn export_files(app: &mut FigApp, mut params: Value) {
         }
         return;
     }
+    // The layers are this file's: picking the folder can take a while, and another file may be
+    // open by then.
+    let Some(doc) = open_file(app) else { return };
     app.pick_folder(tr("Export"), move |app, dir| {
+        if moved_on(app, doc) {
+            return;
+        }
         params["dir"] = json!(dir.to_string_lossy());
         // Files of the same resources in their other form are only removed once the person agrees.
         let files = replaced_files(app, &params);
         if !files.is_empty() {
-            app.ui.export_replace = Some(ExportReplace { params, files });
+            app.ui.export_replace = Some(ExportReplace { params, files, doc });
             return;
         }
         if let Some(r) = app.run("file.exportLayers", params) {

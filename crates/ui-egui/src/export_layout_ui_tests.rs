@@ -156,6 +156,29 @@ fn a_file_that_appears_while_replace_is_asked_is_asked_about_before_anything_is_
 }
 
 #[test]
+fn a_replace_answered_while_another_file_is_open_is_cancelled() {
+    let dir = std::env::temp_dir().join(format!("figcraft-layout-replace-tab-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = Session::new();
+    let icon = vector_icon(&mut s);
+    let mut app = FigApp::new(s, Box::new(Folder(dir.clone())));
+    let (xml, png) = (dir.join("drawable/icon.xml"), dir.join("drawable-mdpi/icon.png"));
+    std::fs::create_dir_all(png.parent().unwrap()).unwrap();
+    std::fs::write(&png, b"old").unwrap();
+    export_android(&mut app, icon, true);
+    assert!(app.ui.export_replace.is_some());
+    // Another file with a layer of the same id and name: the same files would be asked about.
+    app.run("file.new", json!({}));
+    let other = vector_icon(&mut app.session);
+    assert_eq!(other, icon, "the same node id in both files");
+    crate::export_panel::answer_replace(&mut app, true);
+    assert!(app.ui.export_replace.is_none());
+    assert!(!xml.exists() && std::fs::read(&png).is_ok_and(|b| b == b"old"), "nothing written or removed");
+    assert_eq!(toast(&app), "Export cancelled: another file is open now");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn the_replace_question_lists_the_files_and_escape_cancels_it() {
     let dir = std::env::temp_dir().join(format!("figcraft-layout-replace-window-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -167,7 +190,8 @@ fn the_replace_question_lists_the_files_and_escape_cancels_it() {
     std::fs::write(&png, b"keep").unwrap();
     let mut params = crate::export_panel::layout_params(&u.app, &[icon], "android");
     params["dir"] = json!(dir.to_string_lossy());
-    u.app.ui.export_replace = Some(crate::export_panel::ExportReplace { params, files: vec!["drawable-mdpi/icon.png".into()] });
+    u.app.ui.export_replace =
+        Some(crate::export_panel::ExportReplace { params, files: vec!["drawable-mdpi/icon.png".into()], doc: u.app.session.ds().unwrap().uid });
     let shown = controls(&mut u);
     assert!(shown.iter().any(|(role, name, _)| *role == Role::Button && name == "Replace"), "{shown:?}");
     assert!(shown.iter().any(|(_, name, value)| name == "drawable-mdpi/icon.png" || value == "drawable-mdpi/icon.png"), "{shown:?}");
