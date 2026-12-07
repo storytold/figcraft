@@ -86,12 +86,14 @@ impl Presenter {
 
     /// Run the widget clicks the player took: each calls its plugin back on the player's copy (the
     /// prototype's own state of the widget), as on the canvas but without touching the file.
-    /// Returns what went wrong, for a toast.
-    pub fn click_widgets(&mut self, s: &figcraft_engine::Session) -> Option<String> {
+    /// Then the widget timers on the copy that are due fire (only those that asked to fire while
+    /// presenting are kept). Returns what went wrong, for a toast, and how long until the next
+    /// timer is due.
+    pub fn click_widgets(&mut self, s: &figcraft_engine::Session) -> (Option<String>, Option<std::time::Duration>) {
         let mut error = None;
         for (id, target) in std::mem::take(&mut self.widget_clicks) {
             let Some(doc) = self.design.clone() else { break };
-            match figcraft_engine::widgets::click_on(s, doc, id, &target) {
+            match figcraft_engine::widgets::click_on(s, doc, id, &target, &mut self.widget_timers) {
                 Ok((d, _)) => {
                     self.design = Some(d);
                     self.relayout();
@@ -99,7 +101,21 @@ impl Presenter {
                 Err(e) => error = Some(e.to_string()),
             }
         }
-        error
+        if self.widget_timers.due()
+            && let Some(doc) = self.design.clone()
+        {
+            match figcraft_engine::widgets::fire_on(s, doc, &mut self.widget_timers) {
+                Ok((d, fired)) => {
+                    if let Some(e) = fired.iter().find_map(|f| f["error"].as_str()) {
+                        error = Some(e.to_string());
+                    }
+                    self.design = Some(d);
+                    self.relayout();
+                }
+                Err(e) => error = Some(e.to_string()),
+            }
+        }
+        (error, self.widget_timers.next())
     }
 
     pub(crate) fn perform(&mut self, a: &Action, node: NodeId, tr: Transition, dur: f64, easing: Easing, rect: Option<Rect>, now: f64) -> bool {

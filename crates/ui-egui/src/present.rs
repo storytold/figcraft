@@ -398,6 +398,8 @@ pub struct Presenter {
     pads_held: u32,
     /// Clicks on widgets' clickable parts (widget, target), for [`Presenter::click_widgets`].
     widget_clicks: Vec<(NodeId, String)>,
+    /// The timers widgets asked for on the player's copy (those that fire while presenting).
+    widget_timers: figcraft_engine::widgets::CopyTimers,
 }
 
 impl Presenter {
@@ -469,6 +471,7 @@ impl Presenter {
             uses_pads: false,
             pads_held: 0,
             widget_clicks: Vec::new(),
+            widget_timers: figcraft_engine::widgets::CopyTimers::default(),
         }
     }
 

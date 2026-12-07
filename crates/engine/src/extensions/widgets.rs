@@ -496,6 +496,77 @@ pub(crate) fn drop_timers(s: &mut Session, id: &str) {
     s.plugins.timers.retain(|t| t.plugin != id);
 }
 
+/// Put back the timers `before` that were pending when a failed group began: the ones it fired or
+/// cancelled come back, the ones it asked for go. Those of a plugin no longer installed stay
+/// gone (removing a plugin isn't rolled back), and so do those whose widget or file is.
+pub(crate) fn restore_timers(s: &mut Session, before: Vec<PendingTimer>) {
+    let plugins = &s.prefs.plugins;
+    let kept: Vec<PendingTimer> = before.into_iter().filter(|t| plugins.iter().any(|p| p.manifest.id == t.plugin)).collect();
+    s.plugins.timers = kept;
+    prune_timers(s);
+}
+
+/// The widget timers of a prototype's own copy of a file (the player's, see [`click_on`]): they
+/// fire on that copy, never on the file. The copy lives only while it is presented, so only the
+/// timers that asked to fire while presenting are kept.
+#[derive(Clone, Debug, Default)]
+pub struct CopyTimers(Vec<PendingTimer>);
+
+impl CopyTimers {
+    /// How long until the next one is due (none: none is pending).
+    pub fn next(&self) -> Option<Duration> {
+        let now = Instant::now();
+        self.0.iter().map(|t| t.due.saturating_duration_since(now)).min()
+    }
+
+    /// Whether one is due now ([`fire_on`]).
+    pub fn due(&self) -> bool {
+        let now = Instant::now();
+        self.0.iter().any(|t| t.due <= now)
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// A session of its own for a prototype's copy `doc`, with `s`'s plugins and the copy's `timers`.
+fn copy_session(s: &Session, doc: Document, timers: &CopyTimers) -> Session {
+    let mut scratch = Session::with_document(doc);
+    scratch.prefs.plugins.clone_from(&s.prefs.plugins);
+    scratch.plugins.modules.clone_from(&s.plugins.modules);
+    if let Ok(uid) = scratch.ds().map(|d| d.uid) {
+        scratch.plugins.timers = timers.0.iter().map(|t| PendingTimer { doc: uid, ..t.clone() }).collect();
+    }
+    scratch
+}
+
+/// The copy back from `scratch`, and in `timers` its timers that fire while presenting.
+fn copy_back(mut scratch: Session, timers: &mut CopyTimers) -> Result<Document> {
+    prune_timers(&mut scratch);
+    timers.0 = std::mem::take(&mut scratch.plugins.timers).into_iter().filter(|t| t.while_presenting).collect();
+    let ds = scratch.docs.pop().ok_or(crate::EngineError::NoDocument)?;
+    Ok(std::sync::Arc::unwrap_or_clone(ds.doc))
+}
+
+/// Fire the due timers of a prototype's copy `doc` (`timers`, as [`click_on`] left them), as
+/// `widget.fireTimers` does while presenting, on the copy only. Returns the copy and what fired
+/// (`[{id, timer, state…} | {id, timer, error}]`).
+pub fn fire_on(s: &Session, doc: Document, timers: &mut CopyTimers) -> Result<(Document, Vec<Value>)> {
+    let mut scratch = copy_session(s, doc, timers);
+    let r = fire_timers(&mut scratch, &json!({"presenting": true})).inspect_err(|_| {
+        // One call back each, even when it couldn't be made.
+        let now = Instant::now();
+        timers.0.retain(|t| t.due > now);
+    })?;
+    let fired = r["fired"].as_array().cloned().unwrap_or_default();
+    Ok((copy_back(scratch, timers)?, fired))
+}
+
 /// Why open file `uid` holds its timers now, if it does: it is read-only (a live session you only
 /// view, an earlier version shown, Dev Mode) or busy with a gesture or a text edit.
 fn held(s: &Session, uid: u64) -> Option<&'static str> {
@@ -714,14 +785,12 @@ fn menu(s: &mut Session, p: &Value) -> Result<Value> {
 /// installed plugins and the same sandbox limits, but the widget's state and layers are the
 /// copy's, nothing reaches the session's documents and there is no undo step. Returns the
 /// document as the callback left it (on failure the caller keeps its copy as it was) and what
-/// `widget.click` returns.
-pub fn click_on(s: &Session, doc: Document, id: NodeId, target: &str) -> Result<(Document, Value)> {
-    let mut scratch = Session::with_document(doc);
-    scratch.prefs.plugins.clone_from(&s.prefs.plugins);
-    scratch.plugins.modules.clone_from(&s.plugins.modules);
+/// `widget.click` returns. `timers` are the copy's: the timers the callback asks for that fire
+/// while presenting join them, for [`fire_on`] (on failure they stay as they were).
+pub fn click_on(s: &Session, doc: Document, id: NodeId, target: &str, timers: &mut CopyTimers) -> Result<(Document, Value)> {
+    let mut scratch = copy_session(s, doc, timers);
     let out = click(&mut scratch, &json!({"id": id, "target": target}))?;
-    let ds = scratch.docs.pop().ok_or(crate::EngineError::NoDocument)?;
-    Ok((std::sync::Arc::unwrap_or_clone(ds.doc), out))
+    Ok((copy_back(scratch, timers)?, out))
 }
 
 fn list(s: &mut Session, _p: &Value) -> Result<Value> {

@@ -135,7 +135,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
     } else if app.ui.comments.open.is_some() || app.ui.comments.draft.is_some() {
         app.ui.comments.close();
     }
-    finish(app, &mut pres);
+    finish(app, &ctx, &mut pres);
     link_notice(app, &mut pres, &ctx, Id::unique("present_link_notice"));
     // The options carry over to the next presentation.
     app.ui.present_view = pres.view;
@@ -297,12 +297,13 @@ fn poll_pads(app: &mut FigApp, p: &mut Presenter, ctx: &egui::Context) {
     crate::repaint_in(ctx, PAD_POLL_SECS);
 }
 
-/// After a player's frame: the links it opens and the widget clicks it took. Every link waits in
+/// After a player's frame: the links it opens, the widget clicks it took and the widget timers due
+/// on its copy. Every link waits in
 /// [`link_notice`] — to a website or to the mail app (#1096). Skipping the notice opens at once
 /// only a link the viewer's own click, press, drag or key fired, one per frame, and never while a
 /// notice shows: a delay or the pointer passing over a layer never opens anything unasked. A
 /// further link that fires while the notice shows is dropped, whatever fired it.
-fn finish(app: &mut FigApp, p: &mut Presenter) {
+fn finish(app: &mut FigApp, ctx: &egui::Context, p: &mut Presenter) {
     let skipped = app.session.prefs.link_notice_skipped;
     let mut opened = false;
     for (u, asked, new_tab) in p.urls.drain(..) {
@@ -316,8 +317,13 @@ fn finish(app: &mut FigApp, p: &mut Presenter) {
             p.press = None;
         }
     }
-    if let Some(e) = p.click_widgets(&app.session) {
+    let (error, next) = p.click_widgets(&app.session);
+    if let Some(e) = error {
         app.toast(e);
+    }
+    // Wake for the next widget timer on the player's copy.
+    if let Some(wait) = next {
+        ctx.request_repaint_after(wait);
     }
 }
 
@@ -622,7 +628,7 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
             app.toast(tr("Link copied"));
         }
     }
-    finish(app, &mut pane.player);
+    finish(app, ctx, &mut pane.player);
     link_notice(app, &mut pane.player, ctx, pane_id().with("link_notice"));
     match action {
         Some(BarAction::Close) => {}

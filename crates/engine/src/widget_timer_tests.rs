@@ -23,10 +23,11 @@ fn look(state: Value, targets: &[&str]) -> Value {
 }
 
 /// The test widget: inserted, it asks for `tick` after the shortest delay. Its tick redraws it
-/// (`ticks: 1`) and asks for `again`; its parts ask for more timers.
+/// (`ticks: 1`) and asks for `again`; its parts ask for more timers (`show` and `soon` for one
+/// that fires while presenting, `soon` after the shortest delay).
 fn ticker() -> Vec<u8> {
     let mut w = W::default();
-    let targets = ["slow", "seven", "many", "fast", "show"];
+    let targets = ["slow", "seven", "many", "fast", "show", "soon"];
     let on = |w: &mut W, needle: &str, then: String| format!("(if {} (then {then} (return (i32.const 0))))", w.has(needle));
     let named = |w: &mut W, n: usize| (1..=n).map(|i| w.timer(&json!({"name": format!("t{i}"), "afterMs": LATER}))).collect::<String>();
     let tick = format!("{} {}", w.render(&look(json!({"ticks": 1}), &targets)), w.timer(&json!({"name": "again", "afterMs": LATER})));
@@ -55,6 +56,10 @@ fn ticker() -> Vec<u8> {
         {
             let show = w.timer(&json!({"name": "show", "afterMs": LATER, "whilePresenting": true}));
             on(&mut w, r#""target":"show""#, show)
+        },
+        {
+            let soon = w.timer(&json!({"name": "show", "afterMs": MIN_TIMER_MS, "whilePresenting": true}));
+            on(&mut w, r#""target":"soon""#, soon)
         },
         w.render(&look(json!({"ticks": 0}), &targets)),
         w.timer(&json!({"name": "tick", "afterMs": MIN_TIMER_MS})),
@@ -213,4 +218,58 @@ fn timers_wait_in_read_only_files_and_while_presenting_unless_asked() {
     assert_eq!(s.widget_timers_tick(false).1, None, "a held file wakes nothing");
     s.tool.dev_mode = false;
     assert_eq!(fired(&fire(&mut s, json!({"all": true}))), ["tick"]);
+}
+
+/// `commands` and then a command that fails, as one batch: it is rolled back.
+fn failed_batch(s: &mut Session, commands: Value) {
+    let mut list = commands.as_array().unwrap().clone();
+    list.push(json!({"command": "node.set", "params": {"id": 999_999, "props": {"name": "must fail"}}}));
+    assert!(s.execute("command.batch", &json!({"commands": list})).is_err());
+}
+
+#[test]
+fn a_failed_batch_puts_its_timers_back_as_they_were() {
+    let mut s = session();
+    let w = insert(&mut s);
+    // A delete rolled back brings back the timers it cancelled.
+    failed_batch(&mut s, json!([{"command": "edit.delete", "params": {"ids": [w]}}]));
+    assert_eq!(timers(&mut s, w), ["tick"]);
+    // A timer fired in it is pending again, its edit undone.
+    failed_batch(&mut s, json!([{"command": "widget.fireTimers", "params": {"all": true}}]));
+    assert_eq!((state(&mut s, w), timers(&mut s, w)), (json!({"ticks": 0}), vec!["tick".to_string()]));
+    // A timer asked for in it goes with it.
+    failed_batch(&mut s, json!([{"command": "widget.click", "params": {"id": w, "target": "show"}}]));
+    assert_eq!(timers(&mut s, w), ["tick"]);
+    // A user's undo never brings back a cancelled timer (`timers_stop_with_their_widget_file_or_plugin`),
+    // and a removed plugin's timers stay gone even when the batch that removed it fails, as the
+    // removal stays.
+    failed_batch(&mut s, json!([{"command": "plugin.remove", "params": {"id": ID}}]));
+    assert!(s.plugins.timers.is_empty());
+}
+
+#[test]
+fn a_prototypes_copy_keeps_its_own_timers_that_fire_while_presenting() {
+    use crate::widgets::{CopyTimers, click_on, fire_on};
+    let mut s = session();
+    let w = insert(&mut s);
+    let mut t = CopyTimers::default();
+    // A click on the copy asking for a timer that doesn't fire while presenting keeps none; one
+    // that does is kept for the copy, not the file.
+    let (copy, _) = click_on(&s, s.doc().unwrap().clone(), w, "slow", &mut t).unwrap();
+    assert!(t.is_empty());
+    let (copy, _) = click_on(&s, copy, w, "soon", &mut t).unwrap();
+    assert_eq!(t.len(), 1);
+    assert!(!t.due() && t.next().is_some_and(|d| d.as_secs_f64() * 1000.0 <= MIN_TIMER_MS));
+    assert_eq!(timers(&mut s, w), ["tick"], "the file's timers are its own");
+    // Due, it fires on the copy only: the copy is redrawn, the file and its history aren't.
+    std::thread::sleep(std::time::Duration::from_secs_f64(MIN_TIMER_MS / 1000.0 * 1.5));
+    assert!(t.due());
+    let steps = undo_len(&s);
+    let (copy, fired) = fire_on(&s, copy, &mut t).unwrap();
+    assert_eq!(fired.iter().map(|f| f["timer"].clone()).collect::<Vec<_>>(), [json!("show")]);
+    let copy_state = copy.node(w).and_then(|n| n.plugin_data.get("figcraft.widget.state").cloned());
+    assert_eq!(copy_state.as_deref(), Some(r#"{"shown":true}"#));
+    assert!(t.is_empty() && t.next().is_none());
+    assert_eq!((state(&mut s, w), undo_len(&s)), (json!({"ticks": 0}), steps));
+    assert_eq!(timers(&mut s, w), ["tick"]);
 }

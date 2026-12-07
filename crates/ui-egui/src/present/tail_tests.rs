@@ -229,6 +229,142 @@ fn a_widget_without_its_plugin_says_so_and_stays() {
     assert!(toast(&u).is_some_and(|t| t.contains("no plugin")), "{:?}", toast(&u));
 }
 
+/// The shortest delay a widget timer takes, and a wait that outlasts it.
+const TIMER_MS: u64 = 100;
+const PAST_DUE: std::time::Duration = std::time::Duration::from_millis(TIMER_MS * 2);
+
+/// A widget plugin with timers (API 10): inserted it shows "one" (n: 1) and asks for timer `d`;
+/// a click on its square `inc` shows "two" (n: 2) and asks for `d` and for `p`, which fires while
+/// presenting; any timer shows "fired" (n: 3).
+fn timer_module() -> Vec<u8> {
+    let look = |n: u32, label: &str| {
+        json!({"state": {"n": n}, "root": {"type": "frame", "name": "Ticker", "layout": "horizontal", "gap": 8, "padding": 10, "fill": "#FFFFFF",
+            "children": [{"type": "text", "text": label, "size": 12}, {"type": "rectangle", "target": "inc", "width": 40, "height": 40, "fill": "#0D99FF"}]}})
+        .to_string()
+    };
+    let (one, two, fired) = (look(1, "one"), look(2, "two"), look(3, "fired"));
+    let d = json!({"name": "d", "afterMs": TIMER_MS}).to_string();
+    let p = json!({"name": "p", "afterMs": TIMER_MS, "whilePresenting": true}).to_string();
+    let q = |s: &str| s.replace('"', "\\\"");
+    // `"tim` (a timer's event) and `"tar` (a click's), each read as one little-endian i32.
+    let wat = format!(
+        r#"(module
+          (import "figcraft" "reply_read" (func $reply_read (param i32 i32) (result i32)))
+          (import "figcraft" "widget_render" (func $render (param i32 i32) (result i32)))
+          (import "figcraft" "widget_timer" (func $timer (param i32 i32) (result i32)))
+          (memory (export "memory") 2)
+          (data (i32.const 1000) "{}") (data (i32.const 5000) "{}") (data (i32.const 9000) "{}")
+          (data (i32.const 13000) "{}") (data (i32.const 13200) "{}")
+          (func $has (param $n i32) (param $needle i32) (result i32) (local $i i32)
+            (block $done (loop $scan
+              (br_if $done (i32.gt_s (i32.add (local.get $i) (i32.const 4)) (local.get $n)))
+              (if (i32.eq (i32.load (i32.add (i32.const 20000) (local.get $i))) (local.get $needle)) (then (return (i32.const 1))))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br $scan)))
+            (i32.const 0))
+          (func (export "figcraft_run") (param $n i32) (result i32)
+            (drop (call $reply_read (i32.const 20000) (local.get $n)))
+            (if (call $has (local.get $n) (i32.const 0x6d697422))
+              (then (drop (call $render (i32.const 9000) (i32.const {}))) (return (i32.const 0))))
+            (if (call $has (local.get $n) (i32.const 0x72617422))
+              (then
+                (drop (call $render (i32.const 5000) (i32.const {})))
+                (drop (call $timer (i32.const 13000) (i32.const {})))
+                (drop (call $timer (i32.const 13200) (i32.const {})))
+                (return (i32.const 0))))
+            (drop (call $render (i32.const 1000) (i32.const {})))
+            (drop (call $timer (i32.const 13000) (i32.const {})))
+            (i32.const 0)))"#,
+        q(&one),
+        q(&two),
+        q(&fired),
+        q(&d),
+        q(&p),
+        fired.len(),
+        two.len(),
+        d.len(),
+        p.len(),
+        one.len(),
+        d.len()
+    );
+    wat::parse_str(&wat).unwrap()
+}
+
+/// A file with screen A and the timer widget's plugin installed; nothing presented yet.
+fn timer_setup() -> (Harness, NodeId) {
+    let mut s = Session::new();
+    let manifest = json!({"id": "org.test.ticker", "name": "Ticker", "version": "1.0.0", "main": "w.wasm", "api": 10, "widget": true, "permissions": {"access": "read"}});
+    ex(&mut s, "plugin.import", json!({"manifest": manifest, "wasm": base64::engine::general_purpose::STANDARD.encode(timer_module())}));
+    let a = frame(&mut s, "A", 0.0);
+    (Harness::new(s), a)
+}
+
+/// Put the timer widget in screen A of the file: it asks for timer `d` at once.
+fn insert_ticker(u: &mut Harness, a: NodeId) -> NodeId {
+    let s = &mut u.app.session;
+    let w = id(&ex(s, "widget.insert", json!({"plugin": "org.test.ticker", "x": 40, "y": 40})));
+    ex(s, "node.reparent", json!({"ids": [w], "parent": a}));
+    w
+}
+
+/// Let the timers asked for so far come due, then draw a few frames.
+fn past_due(u: &mut Harness) {
+    std::thread::sleep(PAST_DUE);
+    u.frames(3, Vec::new);
+}
+
+#[test]
+fn file_timers_wait_while_a_prototype_plays_full_window_or_in_the_preview_pane() {
+    let (mut u, a) = timer_setup();
+    let file = |u: &Harness, w: NodeId| state(u.app.session.doc().unwrap(), w);
+    // Presented in the full window: the file's widget timer waits.
+    u.run("proto.present", json!({"start": a}));
+    let w = insert_ticker(&mut u, a);
+    past_due(&mut u);
+    assert_eq!(file(&u, w), r#"{"n":1}"#, "held while presenting");
+    u.app.ui.present = None;
+    past_due(&mut u);
+    assert_eq!(file(&u, w), r#"{"n":3}"#, "fired once the presentation ended");
+    // In the preview pane over the canvas: the same.
+    u.run("proto.preview", json!({"start": a}));
+    assert!(u.app.ui.preview.is_some());
+    let w2 = insert_ticker(&mut u, a);
+    past_due(&mut u);
+    assert_eq!(file(&u, w2), r#"{"n":1}"#, "held while the preview pane plays");
+    u.run("proto.closePreview", json!({}));
+    past_due(&mut u);
+    assert_eq!(file(&u, w2), r#"{"n":3}"#, "fired once the preview closed");
+    assert_eq!(toast(&u), None, "no error");
+}
+
+#[test]
+fn a_widget_clicked_in_the_prototype_keeps_its_presenting_timers_on_the_copy() {
+    let (mut u, a) = timer_setup();
+    let w = insert_ticker(&mut u, a);
+    // The file's own timer fires first: nothing of the file's is pending while presenting.
+    let r = ex(&mut u.app.session, "widget.fireTimers", json!({"all": true}));
+    assert_eq!((r["fired"].as_array().map(Vec::len), &r["pending"]), (Some(1), &json!([])));
+    let doc = u.app.session.doc().unwrap();
+    let square = doc.subtree(w).into_iter().find(|i| doc.node(*i).is_some_and(|n| n.plugin_data.contains_key("figcraft.widget.target"))).unwrap();
+    u.run("proto.present", json!({"start": a}));
+    u.frames(2, Vec::new);
+    let player = |u: &Harness| state(u.app.ui.present.as_ref().unwrap().doc.as_ref().unwrap(), w);
+    assert_eq!(player(&u), r#"{"n":3}"#);
+    let r = on_screen(&u, square);
+    click(&mut u, r.center());
+    assert_eq!(player(&u), r#"{"n":2}"#, "the click redrew the prototype's widget");
+    let p = u.app.ui.present.as_ref().unwrap();
+    assert_eq!(p.widget_timers.len(), 1, "only the timer that fires while presenting is kept for the copy");
+    past_due(&mut u);
+    assert_eq!(player(&u), r#"{"n":3}"#, "the timer fired on the prototype's copy");
+    assert!(u.app.ui.present.as_ref().unwrap().widget_timers.is_empty());
+    // The file keeps its own state, and the copy's timers never reach it.
+    assert_eq!(state(u.app.session.doc().unwrap(), w), r#"{"n":3}"#);
+    let r = ex(&mut u.app.session, "widget.fireTimers", json!({"all": true}));
+    assert_eq!((&r["fired"], &r["pending"]), (&json!([]), &json!([])));
+    assert_eq!(toast(&u), None, "no error");
+}
+
 #[test]
 fn the_interaction_editor_picks_a_controller_button() {
     let mut s = Session::new();

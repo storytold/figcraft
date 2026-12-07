@@ -581,8 +581,15 @@ again from each call back.
   file, a copy and a live session don't carry them.
 - A timer that comes due while its file is read-only (a live session you only view, an earlier
   version shown, Dev Mode) or in the middle of an edit waits until it no longer is. While a
-  prototype is presented, only timers with `"whilePresenting": true` fire; the others wait for
-  the presentation to end.
+  prototype plays (presented, or in the preview pane over the canvas or in its own window), only
+  timers with `"whilePresenting": true` fire; the others wait for it to end.
+- A widget clicked in a playing prototype changes the prototype's own copy of the file, not the
+  file. The timers its callback asks for belong to that copy too: those with
+  `"whilePresenting": true` fire on the copy while it plays, and the others are dropped. All of
+  them end with the presentation.
+- When a command that failed is rolled back (a `command.batch` whose step fails, say), the
+  timers go back to how they were before it: the ones it fired or cancelled are pending again,
+  and the ones it asked for are gone. An undo, though, never brings back a cancelled timer.
 - A widget callback that asks for a timer when its manifest says less than `10` fails. A timer
   asked for outside a widget's callback (a command, a panel no widget opened) is ignored, with a
   line in the run's log.
