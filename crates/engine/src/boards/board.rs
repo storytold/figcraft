@@ -25,6 +25,7 @@ mod code;
 mod connectors;
 mod derived;
 mod edit;
+mod emote;
 mod ink;
 mod items;
 mod link;
@@ -40,6 +41,8 @@ pub use connectors::{END_HANDLE_PX, selected_connector_ends};
 use connectors::{connector_cmd, reattach};
 pub use derived::route;
 pub(crate) use derived::{settle_routes, settle_stamps, settle_text};
+pub(crate) use emote::record as record_emote;
+pub use emote::{EMOTE_SECS, Emote, EmoteBurst};
 pub(crate) use figcraft_doc::stamp_target;
 pub use link::web_address;
 pub(crate) use pens::read as read_pens;
@@ -370,6 +373,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "{x, y (its centre on the page), stamp: thumbsUp|heart|plusOne|star|question|check} → {id}  a badge with your name on hover",
             true,
             stamp_cmd
+        ),
+        spec!(
+            "board.emote",
+            "Emote",
+            "{kind: heart|thumbsUp|laugh|fire|clap, x, y (on the page)} → {kind, x, y, shared (others in the live session see it too)}  a reaction that floats up and fades at the point for about a second and a half; not in the file and not an undo step",
+            false,
+            emote::emote_cmd
         ),
         spec!(
             "board.ink",
