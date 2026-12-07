@@ -128,6 +128,19 @@ fn a_drawing_finds_the_downloaded_icon_of_its_shape() {
     ]);
     assert_eq!(unpack(&LIBRARIES[0], &archive, &dir().unwrap()), Ok(3));
 
+    // The interface never waits for the shapes: they build on a thread of their own.
+    let ready = || super::sketch::shapes_ready(&LIBRARIES[0], "regular");
+    let started = std::time::Instant::now();
+    let built = loop {
+        if let Some(built) = ready() {
+            break built;
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(60), "the shapes never got built");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert_eq!(built.len(), 3);
+    assert_eq!(super::sketch::shapes_ready(&LIBRARIES[0], "bold").map(|s| s.len()), Some(0), "a variant without icons has no shapes to wait for");
+
     let mut s = Session::new();
     let round: Vec<[f64; 2]> =
         (0..=40).map(|k| f64::from(k) / 40.0 * std::f64::consts::TAU).map(|a| [300.0 + 50.0 * a.cos(), 80.0 + 50.0 * a.sin()]).collect();

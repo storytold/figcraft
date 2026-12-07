@@ -2,7 +2,7 @@
 
 use serde_json::json;
 
-use super::{MAX_POINTS, Shape, mask_shape, rank, sketch_shape};
+use super::{MAX_POINTS, Shape, SketchError, mask_shape, rank, sketch_shape};
 use crate::{EngineError, Session};
 
 /// A `size` × `size` mask inked where `inside(x, y)` holds (cell centres in 0..1).
@@ -74,9 +74,9 @@ fn a_sketch_with_strokes_of_one_point_still_has_a_shape() {
 
 #[test]
 fn an_empty_or_unusable_sketch_is_refused_not_matched() {
-    assert!(sketch_shape(&[]).is_err());
-    assert!(sketch_shape(&[vec![], vec![]]).is_err());
-    assert!(sketch_shape(&[vec![(3.0, 3.0), (3.0, 3.0)]]).is_err(), "a single dot has no shape");
+    assert_eq!(sketch_shape(&[]).err(), Some(SketchError::Empty));
+    assert_eq!(sketch_shape(&[vec![], vec![]]).err(), Some(SketchError::Empty));
+    assert_eq!(sketch_shape(&[vec![(3.0, 3.0), (3.0, 3.0)]]).err(), Some(SketchError::Dot), "a single dot has no shape");
     assert!(sketch_shape(&[vec![(0.0, 0.0), (f64::NAN, 1.0)]]).is_err());
     assert!(sketch_shape(&[vec![(0.0, 0.0), (f64::INFINITY, 1.0)]]).is_err());
     assert!(sketch_shape(&[(0..=MAX_POINTS).map(|i| (i as f64, 0.0)).collect()]).is_err());

@@ -16,6 +16,7 @@ use std::sync::Arc;
 use egui::{Align2, Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 use figcraft_color::{Color, Paint};
 use figcraft_engine::fonts::Download;
+use figcraft_engine::icons::sketch::SketchError;
 use figcraft_engine::icons::{self, LIBRARIES, Library};
 use serde_json::json;
 
@@ -79,8 +80,11 @@ struct Thumbs(HashMap<(String, Color32), Option<egui::TextureHandle>>);
 #[derive(Clone)]
 struct SketchHits {
     key: SketchKey,
-    hits: Result<Arc<[String]>, String>,
+    hits: Ranking,
 }
+
+/// Icon names, most like the drawing first, or what to tell the user instead.
+type Ranking = Result<Arc<[String]>, String>;
 
 /// What a ranking depends on: library, variant, search words and the drawing's points themselves
 /// (a new drawing with as many points per stroke is still another drawing).
@@ -265,33 +269,29 @@ fn sketch_pad(ui: &mut Ui, c: &mut Choice) {
     };
     a11y::drawing(&resp, tr("Drawing area"), &described);
     let local = |p: Pos2| (f64::from(p.x - pad.min.x), f64::from(p.y - pad.min.y));
-    let room = c.strokes.iter().map(Vec::len).sum::<usize>() < icons::sketch::MAX_POINTS;
-    if resp.drag_started() && room {
+    if resp.drag_started() {
         let from = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos());
         if let Some(p) = from {
-            c.strokes.push(vec![local(pad.clamp(p))]);
-            c.drawing = true;
+            c.drawing = add_point(&mut c.strokes, local(pad.clamp(p)), true);
         }
     }
     if resp.dragged()
         && c.drawing
-        && room
-        && let (Some(p), Some(stroke)) = (resp.interact_pointer_pos(), c.strokes.last_mut())
+        && let Some(p) = resp.interact_pointer_pos()
     {
         let p = local(pad.clamp(p));
         // Points closer than a point and a half add nothing to the shape.
-        if stroke.last().is_none_or(|q| (p.0 - q.0).hypot(p.1 - q.1) >= 1.5) {
-            stroke.push(p);
+        if c.strokes.last().and_then(|s| s.last()).is_none_or(|q| (p.0 - q.0).hypot(p.1 - q.1) >= 1.5) {
+            c.drawing = add_point(&mut c.strokes, p, false);
         }
     }
-    if resp.drag_stopped() || !room {
+    if resp.drag_stopped() {
         c.drawing = false;
     }
     if resp.clicked()
-        && room
         && let Some(p) = resp.interact_pointer_pos()
     {
-        c.strokes.push(vec![local(p)]);
+        add_point(&mut c.strokes, local(p), true);
     }
     let painter = ui.painter_at(pad.expand(1.0));
     painter.rect_filled(pad, CornerRadius::same(6), t.field);
@@ -313,10 +313,34 @@ fn sketch_pad(ui: &mut Ui, c: &mut Choice) {
     a11y::ring_around(ui, pad, &resp);
 }
 
+/// Add `p` to the drawing, as a new stroke or to the last one, while it has fewer than
+/// [`icons::sketch::MAX_POINTS`] points; false (nothing added) once it's full.
+fn add_point(strokes: &mut Vec<Vec<(f64, f64)>>, p: (f64, f64), new_stroke: bool) -> bool {
+    if strokes.iter().map(Vec::len).sum::<usize>() >= icons::sketch::MAX_POINTS {
+        return false;
+    }
+    match strokes.last_mut() {
+        Some(last) if !new_stroke => last.push(p),
+        _ => strokes.push(vec![p]),
+    }
+    true
+}
+
+/// What's wrong with the drawing, in the user's language.
+fn sketch_problem(e: SketchError) -> &'static str {
+    match e {
+        SketchError::Empty => tr("Draw an icon's shape to find icons like it."),
+        SketchError::Dot => tr("That's a single dot. Draw the icon's shape to find icons like it."),
+        SketchError::TooManyPoints(_) => tr("The drawing has too many points. Clear it and draw again."),
+        SketchError::NotANumber => tr("The drawing can't be read. Clear it and draw again."),
+    }
+}
+
 /// The icons ranked for the drawing, worked out again when the drawing, library, variant or search
-/// words change, not while a stroke is being drawn. None without a drawing; true when the ranking
-/// was just worked out.
-fn sketch_hits(ui: &Ui, lib: &'static Library, c: &Choice) -> (Option<Result<Arc<[String]>, String>>, bool) {
+/// words change, not while a stroke is being drawn, and not before the library's shapes are built
+/// (that happens on a thread of its own; till then this says so). None without a drawing; true when
+/// the ranking was just worked out.
+fn sketch_hits(ui: &Ui, lib: &'static Library, c: &Choice) -> (Option<Ranking>, bool) {
     if !c.sketching || c.strokes.is_empty() {
         return (None, false);
     }
@@ -328,10 +352,16 @@ fn sketch_hits(ui: &Ui, lib: &'static Library, c: &Choice) -> (Option<Result<Arc
         _ if c.drawing => return (None, false),
         _ => {}
     }
-    let hits = icons::sketch::sketch_shape(&c.strokes).map(|shape| {
-        let shapes = icons::sketch::shapes(lib, &c.variant);
-        icons::sketch::rank(&shape, &shapes, &c.query).into_iter().map(|(n, _)| n.to_string()).collect::<Arc<[String]>>()
-    });
+    let hits = match icons::sketch::sketch_shape(&c.strokes) {
+        Err(e) => Err(sketch_problem(e).to_string()),
+        Ok(shape) => {
+            let Some(shapes) = icons::sketch::shapes_ready(lib, &c.variant) else {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+                return (Some(Err(tr("Getting the icons ready to compare with your drawing…").to_string())), false);
+            };
+            Ok(icons::sketch::rank(&shape, &shapes, &c.query).into_iter().map(|(n, _)| n.to_string()).collect::<Arc<[String]>>())
+        }
+    };
     ui.data_mut(|d| d.insert_temp(id, SketchHits { key, hits: hits.clone() }));
     (Some(hits), true)
 }
@@ -428,5 +458,18 @@ mod tests {
         c.strokes.clear();
         c.strokes.push(vec![(0.0, 40.0), (20.0, 0.0), (40.0, 40.0)]);
         assert!(square != sketch_key("phosphor", &c), "a new drawing isn't the old one");
+    }
+
+    /// A drawing one point short of the limit takes one more point, whether it starts a stroke or
+    /// goes on one, and then no more: the engine never gets a drawing over the limit.
+    #[test]
+    fn the_drawing_stops_at_its_point_limit() {
+        let max = icons::sketch::MAX_POINTS;
+        let mut strokes = vec![(0..max - 1).map(|i| (i as f64, 0.0)).collect::<Vec<_>>()];
+        assert!(add_point(&mut strokes, (0.0, 5.0), true), "the last point fits");
+        assert!(!add_point(&mut strokes, (1.0, 5.0), false), "a stroke can't go past the limit");
+        assert!(!add_point(&mut strokes, (2.0, 5.0), true), "nor can a new one start");
+        assert_eq!(strokes.iter().map(Vec::len).sum::<usize>(), max);
+        assert!(icons::sketch::sketch_shape(&strokes).is_ok(), "a full drawing is still searched");
     }
 }

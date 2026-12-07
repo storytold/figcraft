@@ -140,23 +140,48 @@ impl Fit {
     }
 }
 
+/// Why a sketch has no shape to search with. Its text is for automation; the interface words each
+/// case itself, in the user's language.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SketchError {
+    /// No points.
+    Empty,
+    /// All its points are in one place.
+    Dot,
+    /// More than [`MAX_POINTS`] points (how many).
+    TooManyPoints(usize),
+    /// A coordinate that isn't a finite number.
+    NotANumber,
+}
+
+impl std::fmt::Display for SketchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => write!(f, "the sketch is empty; draw the icon's shape"),
+            Self::Dot => write!(f, "the sketch is a single dot; draw the icon's shape"),
+            Self::TooManyPoints(n) => write!(f, "the sketch has {n} points; at most {MAX_POINTS}"),
+            Self::NotANumber => write!(f, "a point of the sketch isn't a number"),
+        }
+    }
+}
+
 /// The shape of a sketch: `strokes` of points (any units, y down). A stroke of one point is a dot.
-pub fn sketch_shape(strokes: &[Vec<(f64, f64)>]) -> std::result::Result<Shape, String> {
+pub fn sketch_shape(strokes: &[Vec<(f64, f64)>]) -> std::result::Result<Shape, SketchError> {
     let points = strokes.iter().map(Vec::len).sum::<usize>();
     if points == 0 {
-        return Err("the sketch is empty; draw the icon's shape".into());
+        return Err(SketchError::Empty);
     }
     if points > MAX_POINTS {
-        return Err(format!("the sketch has {points} points; at most {MAX_POINTS}"));
+        return Err(SketchError::TooManyPoints(points));
     }
     if strokes.iter().flatten().any(|(x, y)| !x.is_finite() || !y.is_finite()) {
-        return Err("a point of the sketch isn't a number".into());
+        return Err(SketchError::NotANumber);
     }
     let all = || strokes.iter().flatten();
     let min = all().fold((f64::INFINITY, f64::INFINITY), |m, p| (m.0.min(p.0), m.1.min(p.1)));
     let max = all().fold((f64::NEG_INFINITY, f64::NEG_INFINITY), |m, p| (m.0.max(p.0), m.1.max(p.1)));
     if max.0 - min.0 <= 0.0 && max.1 - min.1 <= 0.0 {
-        return Err("the sketch is a single dot; draw the icon's shape".into());
+        return Err(SketchError::Dot);
     }
     let fit = Fit::new(min, max);
     let mut cells = vec![false; GRID * GRID];
@@ -175,7 +200,7 @@ pub fn sketch_shape(strokes: &[Vec<(f64, f64)>]) -> std::result::Result<Shape, S
             }
         }
     }
-    Shape::from_cells(&cells).ok_or_else(|| "the sketch is empty; draw the icon's shape".into())
+    Shape::from_cells(&cells).ok_or(SketchError::Empty)
 }
 
 /// The shape of an image's ink, `w` × `h` cells row by row: the outline of what's inked.
@@ -259,6 +284,48 @@ pub fn shapes(lib: &'static Library, variant: &str) -> Arc<[(String, Shape)]> {
     built
 }
 
+/// (library, variant) pairs whose shapes are being built on a thread of their own.
+static BUILDING: Mutex<Vec<(&'static str, String)>> = Mutex::new(Vec::new());
+
+/// Takes its pair off [`BUILDING`] when the build ends, even if it panicked.
+struct Built((&'static str, String));
+
+impl Drop for Built {
+    fn drop(&mut self) {
+        BUILDING.lock().unwrap_or_else(PoisonError::into_inner).retain(|k| *k != self.0);
+    }
+}
+
+/// [`shapes`] for the interface, which mustn't wait: the shapes when they're built (empty when the
+/// library has no icons in `variant`). Otherwise None, and they start building on a thread of their
+/// own, once; ask again later.
+pub fn shapes_ready(lib: &'static Library, variant: &str) -> Option<Arc<[(String, Shape)]>> {
+    let key = (lib.id, variant.to_string());
+    if let Some(found) = SHAPES.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(HashMap::new).get(&key) {
+        return Some(found.clone());
+    }
+    if names(lib, variant).is_empty() {
+        return Some(Arc::from([]));
+    }
+    let mut building = BUILDING.lock().unwrap_or_else(PoisonError::into_inner);
+    if building.contains(&key) {
+        return None;
+    }
+    building.push(key.clone());
+    drop(building);
+    let guard = Built(key.clone());
+    let spawned = std::thread::Builder::new().name("figcraft-icon-shapes".into()).spawn(move || {
+        let guard = guard;
+        let _ = shapes(lib, &guard.0.1);
+    });
+    if spawned.is_err() {
+        // No thread to spare: build here rather than never.
+        BUILDING.lock().unwrap_or_else(PoisonError::into_inner).retain(|k| *k != key);
+        return Some(shapes(lib, variant));
+    }
+    None
+}
+
 /// The icons of `shapes` whose names hold every word of `query`, most like `sketch` first (ties
 /// by name), with their similarity.
 pub fn rank<'a>(sketch: &Shape, shapes: &'a [(String, Shape)], query: &str) -> Vec<(&'a str, f64)> {
@@ -299,7 +366,7 @@ fn strokes_param(cmd: &str, p: &Value) -> Result<Vec<Vec<(f64, f64)>>> {
 /// `icons.sketch`: icons of the downloaded libraries ranked by how like a drawing they are.
 fn sketch_cmd(_: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "icons.sketch";
-    let sketch = sketch_shape(&strokes_param(CMD, p)?).map_err(|e| bad(CMD, e))?;
+    let sketch = sketch_shape(&strokes_param(CMD, p)?).map_err(|e| bad(CMD, e.to_string()))?;
     let libs: Vec<&'static Library> = match p.get("library") {
         Some(_) => vec![lib_param(CMD, p)?],
         None => LIBRARIES.iter().filter(|l| installed(l)).collect(),
