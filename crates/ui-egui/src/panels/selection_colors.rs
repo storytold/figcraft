@@ -147,7 +147,16 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, doc: &Arc<Document>, ids: &[NodeId
                         );
                         toggle(app, group.targets.clone(), Some(&swatch));
                         if let Some(response) = name_response {
-                            toggle(app, group.targets.clone(), Some(&response));
+                            if linked_name.is_some() {
+                                // A linked style's or variable's name opens the style picker for the
+                                // row, as the Fill and Stroke rows' linked names do; the swatch still
+                                // opens the colour picker.
+                                if response.clicked() {
+                                    crate::style_picker::open_for_colors(app, ui, &group.targets);
+                                }
+                            } else {
+                                toggle(app, group.targets.clone(), Some(&response));
+                            }
                         }
                         if let Some(edit) = opacity {
                             let (value, scrub, done) = match edit {
@@ -459,21 +468,29 @@ mod tests {
         assert_eq!(colors.len(), 2);
     }
 
+    /// A click on a linked style or variable name opens the style picker for that row's paints,
+    /// as its Styles button does, not the custom colour picker.
     #[test]
-    fn a_linked_name_control_tracks_itself_and_toggles_closed() {
-        let (mut p, a, _) = Panel::new();
+    fn a_linked_name_opens_the_style_picker_for_its_row_and_the_swatch_the_colour_picker() {
+        let (mut p, a, b) = Panel::new();
         p.app.run("style.create", json!({"type":"paint","name":"Brand","value":"#ff0000"}));
         p.app.run("style.apply", json!({"id":a,"style":"Brand","target":"fill"}));
-        let name = p.frame(vec![]).into_iter().find(|(s, _)| s == "Brand").unwrap().1;
-        p.click(name);
-        assert!(p.app.ui.picker.is_some());
-        let opening = p.app.ui.picker_button.unwrap();
-        let opening_id = p.app.ui.picker_button_id.unwrap();
-        p.frame(vec![]);
-        assert_eq!(p.app.ui.picker_button_id, Some(opening_id), "the swatch must not replace the name control");
-        assert_eq!(p.app.ui.picker_button, Some(opening));
-        p.click(name);
-        assert!(p.app.ui.picker.is_none());
+        p.app.run("variable.createCollection", json!({"name":"Theme"}));
+        p.app.run("variable.create", json!({"collection":"Theme","name":"Accent","type":"color","value":"#0000ff"}));
+        p.app.run("variable.bind", json!({"id":b,"field":"fill","variable":"Accent"}));
+        for (name, id) in [("Brand", a), ("Accent", b)] {
+            p.app.ui.style_picker = None;
+            let row = p.frame(vec![]).into_iter().find(|(s, _)| s == name).unwrap().1;
+            p.click(row);
+            let picker = p.app.ui.style_picker.as_ref().unwrap_or_else(|| panic!("{name}: the style picker opens"));
+            let targets = picker.colors().expect("for the row's paints");
+            assert_eq!(targets.iter().map(|t| t.id).collect::<Vec<_>>(), [id], "{name}: only its row");
+            assert!(p.app.ui.picker.is_none(), "{name}: not the colour picker");
+            // The swatch beside the name still opens the colour picker.
+            p.click(Pos2::new(28.0, row.y));
+            assert!(matches!(p.app.ui.picker, Some(PickerTarget::SelectionColor { .. })), "{name}: the swatch opens the colour picker");
+            p.app.ui.picker = None;
+        }
     }
 
     #[test]

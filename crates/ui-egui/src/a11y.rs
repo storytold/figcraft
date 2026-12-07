@@ -493,7 +493,7 @@ fn tabbed(nav: &mut Nav, ctx: &Context, at_end: Option<Option<Id>>, focused: Opt
 }
 
 /// The first of the commands `ids` a key pressed this frame is bound to (canvas keys), with the key.
-fn binding_pressed(ctx: &Context, ids: &[&str]) -> Option<(&'static str, Key, Modifiers)> {
+pub(crate) fn binding_pressed(ctx: &Context, ids: &[&str]) -> Option<(&'static str, Key, Modifiers)> {
     ctx.input(|i| {
         i.events.iter().find_map(|e| match e {
             Event::Key { key, physical_key, pressed: true, modifiers, .. } => {
@@ -610,7 +610,7 @@ fn tab_mode(app: &FigApp) -> bool {
 
 /// A dialog, the palette, the presenter, a menu or a popup is open, or a closing menu is about to
 /// give the keyboard back to its button.
-fn overlay_open(app: &FigApp, ctx: &Context) -> bool {
+pub(crate) fn overlay_open(app: &FigApp, ctx: &Context) -> bool {
     blocked(app)
         || menus_open(app)
         || app.ui.nav.opener.is_some()
