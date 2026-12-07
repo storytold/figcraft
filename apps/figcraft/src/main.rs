@@ -567,11 +567,14 @@ fn main() -> eframe::Result {
         .with_min_inner_size([800.0, 500.0])
         .with_drag_and_drop(true);
     // The main window opens where it was (the first frame moves it onto a screen if none shows it).
+    // Not full screen yet: a window created full screen kept its windowed place on Windows, with
+    // the desktop showing above and left of it (#3141). The restore enters full screen on the
+    // first frame, once the window is placed.
     if let Some(w) = saved_main.filter(|_| start == services::Start::Restore) {
         if let Some([x, y, width, height]) = w.rect {
             viewport = viewport.with_position([x, y]).with_inner_size([width, height]);
         }
-        viewport = viewport.with_maximized(w.maximized).with_fullscreen(w.fullscreen);
+        viewport = viewport.with_maximized(w.maximized);
     }
     // Who draws the window frame is decided once, before the viewport is built, by the shared
     // craft-window crate (the rest of the Craft suite uses it too). On macOS the system frame is
