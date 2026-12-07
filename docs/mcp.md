@@ -2395,8 +2395,9 @@ permissions: without it nothing is downloaded); `plugin.directory.publish {path 
   {language: uno}` returns) as `<Class>.cs` into `dir`, with every PNG it refers to at the path it uses: `ms-appx:///Assets/<name>.png`
   is `Assets/<name>.png` in the folder. Asset names are unique across the whole file (also between the view, slot content and a
   component's definition). An image fill's picture is the file's own PNG byte for byte, or re-encoded as PNG when the file holds
-  another format; a layer a path can't draw is rendered at 2x without its own opacity and rotation, which the code sets on the
-  `Image`. Files already there are replaced. Without `dir`, each file comes back as base64 `data`, or with `zip: true` all of them as
+  another format; a layer a path can't draw is rendered by itself at 2x in its own coordinates (the frames around it don't turn or
+  clip it), visible even when hidden (a component property may show it), and without its own opacity and rotation, which the code
+  sets on the `Image`. Files already there are replaced. Without `dir`, each file comes back as base64 `data`, or with `zip: true` all of them as
   one base64 zip. → `{files: [{path, bytes, source: code|original|converted|rendered, id, file? | data?}], skipped: [{path, id, why}],
   dir?, data?}`; an asset that can't be made (the file doesn't hold the image) is listed in `skipped` and its path stays missing. The
   Inspect tab's Code section offers the same as **Export to folder…** under Uno code (a zip download in the browser).

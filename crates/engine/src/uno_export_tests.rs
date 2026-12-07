@@ -100,6 +100,44 @@ fn a_rendered_layer_leaves_its_opacity_to_the_code() {
     assert!(png.pixels().any(|p| p[3] == 255), "the picture is drawn opaque");
 }
 
+/// A wide star with two fills (a path can't draw it, so it is an image) in `parent`.
+fn wide_badge(s: &mut Session, parent: NodeId) -> NodeId {
+    let star = idv(&ex(s, "node.create", json!({"type": "star", "parent": parent, "name": "Badge", "x": 10, "y": 10, "width": 80, "height": 20})));
+    ex(s, "node.set", json!({"id": star, "props": {"fills": ["#FF0000", "#00FF00"]}}));
+    star
+}
+
+fn badge_png(dir: &Path) -> image::RgbaImage {
+    image::load_from_memory(&std::fs::read(dir.join("Assets/badge.png")).unwrap()).unwrap().to_rgba8()
+}
+
+#[test]
+fn a_rendered_layer_leaves_the_turns_of_the_frames_around_it_to_the_code() {
+    let (mut s, dir) = (Session::new(), folder("turned"));
+    let f = frame(&mut s, "Turned");
+    wide_badge(&mut s, f);
+    ex(&mut s, "node.set", json!({"id": f, "props": {"rotation": 90}}));
+    ex(&mut s, "inspect.exportUno", json!({"id": f, "dir": dir}));
+    let code = std::fs::read_to_string(dir.join("TurnedView.cs")).unwrap();
+    assert!(code.contains("RotateTransform"), "the code turns the frame: {code}");
+    let png = badge_png(&dir);
+    assert!(png.width() > png.height() * 2, "drawn as wide as the layer, not turned with its frame: {}x{}", png.width(), png.height());
+}
+
+#[test]
+fn a_hidden_layer_a_component_property_shows_is_drawn() {
+    let (mut s, dir) = (Session::new(), folder("hidden"));
+    let f = frame(&mut s, "Card");
+    let star = wide_badge(&mut s, f);
+    let c = idv(&ex(&mut s, "component.create", json!({"ids": [f]})));
+    ex(&mut s, "component.addProperty", json!({"id": star, "name": "Show badge", "type": "boolean", "default": false}));
+    ex(&mut s, "node.set", json!({"id": star, "props": {"visible": false}}));
+    let r = ex(&mut s, "inspect.exportUno", json!({"id": c, "dir": dir}));
+    let code = std::fs::read_to_string(dir.join(r["files"][0]["path"].as_str().unwrap())).unwrap();
+    assert!(code.contains("showBadge ? Visibility.Visible") && code.contains("Assets/badge.png"), "{code}");
+    assert!(badge_png(&dir).pixels().any(|p| p[3] == 255), "the picture holds the badge");
+}
+
 #[test]
 fn asset_names_are_unique_and_safe_on_every_file_system() {
     let mut s = Session::new();

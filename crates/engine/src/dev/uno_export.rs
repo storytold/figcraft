@@ -2,8 +2,9 @@
 //! writes for a layer, with every PNG asset it refers to at the path the code uses
 //! (`ms-appx:///Assets/<name>.png` is `Assets/<name>.png` in the folder). An image fill's picture
 //! is the file's own PNG, or the picture re-encoded as PNG when the file holds another format; a
-//! layer drawn as an image (what a path can't draw) is rendered at 2x without its own opacity and
-//! rotation, which the code applies.
+//! layer drawn as an image (what a path can't draw) is rendered by itself at 2x in its own
+//! coordinates (none of the frames around it), visible, and without its own opacity and rotation,
+//! all of which the code applies.
 
 use base64::Engine as _;
 use figcraft_doc::{Document, ExportFormat, ExportSetting, NodeId};
@@ -77,18 +78,31 @@ fn file_class(doc: &Document, id: NodeId, code: &str) -> String {
     file_access::escape_device_names(&class)
 }
 
-/// A copy of `doc` in which the layers drawn as images have no opacity or rotation of their own:
-/// the code sets both on the `Image`, so the picture must not hold them too.
+/// A copy of `doc` in which each layer drawn as an image stands by itself in its own coordinates:
+/// moved onto its page, so no frame or group around it turns, scales or clips the picture (the
+/// code places it inside those already), visible (a hidden layer a component property shows is
+/// still in the code), and without the opacity and rotation of its own the code sets on the
+/// `Image`. Its children keep their own visibility.
 fn without_own_transform(doc: &Document, assets: &[UnoAsset]) -> Document {
     let mut tmp = doc.clone();
     for a in assets.iter().filter(|a| a.source == UnoAssetSource::Layer) {
-        let Some(n) = tmp.node_mut(a.id) else { continue };
-        n.opacity = 1.0;
-        let rot = figcraft_geom::rotation_degrees(n.transform);
-        if rot.abs() > 0.01 && rot.is_finite() {
-            let [_, _, _, _, x, y] = n.transform.as_coeffs();
-            n.transform = figcraft_geom::Affine::translate((x, y));
+        let Some(own) = tmp.node(a.id).map(|n| n.transform) else { continue };
+        if let Some(page) = tmp.page_of(a.id)
+            && tmp.node(a.id).and_then(|n| n.parent) != Some(page)
+        {
+            let _ = tmp.reparent(a.id, page, None);
         }
+        let Some(n) = tmp.node_mut(a.id) else { continue };
+        n.visible = true;
+        n.opacity = 1.0;
+        let rot = figcraft_geom::rotation_degrees(own);
+        n.transform = if rot.abs() > 0.01 && rot.is_finite() {
+            figcraft_geom::Affine::IDENTITY
+        } else {
+            // A flip stays: the code doesn't write one.
+            let [a, b, c, d, _, _] = own.as_coeffs();
+            figcraft_geom::Affine::new([a, b, c, d, 0.0, 0.0])
+        };
     }
     tmp
 }
