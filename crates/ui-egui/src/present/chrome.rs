@@ -475,6 +475,23 @@ pub(crate) fn pane_window(size: egui::Vec2, own_title_bar: bool) -> egui::Viewpo
         .with_decorations(!own_title_bar)
 }
 
+/// The window buttons of the preview's own title bar: the desktop's, in its order and look, but
+/// always with Minimize and Maximize. A desktop layout without them (GNOME's `appmenu:close`)
+/// would leave the frameless window with no way to minimize or maximize it; then the three go
+/// at the end that has Close (the right end when there is none).
+pub(crate) fn pane_captions(captions: &craft_window::policy::Captions) -> craft_window::policy::Captions {
+    use craft_ui::shell::{Caption, CaptionPlan};
+    let bar = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, PANE_TITLE_H));
+    let slots = CaptionPlan::new(captions, false).place(bar, bar.min.x, bar.max.x);
+    let has = |c: Caption| slots.iter().any(|s| s.caption == c);
+    if has(Caption::Minimize) && has(Caption::Maximize) {
+        return captions.clone();
+    }
+    let close_left = slots.iter().any(|s| s.caption == Caption::Close && s.rect.center().x < bar.center().x);
+    let layout = if close_left { "close,minimize,maximize:" } else { ":minimize,maximize,close" };
+    craft_window::policy::Captions { family: captions.family, layout: craft_window::Layout::parse(layout) }
+}
+
 /// The preview window's own title bar along `bar`: its name, empty space that drags the window
 /// (double-click maximizes; the system snaps it to the screen's edges), and the window buttons.
 /// True when its Close was clicked.
@@ -532,7 +549,7 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
     let mut action = None;
     if windowed {
         let size = ctx.memory(|m| m.area_rect(pane_id())).map_or(vec2(360.0, 640.0), |r| r.size());
-        let captions = own_title_bar(app.ui.title_bar).then(|| app.ui.captions.clone());
+        let captions = own_title_bar(app.ui.title_bar).then(|| pane_captions(&app.ui.captions));
         let builder = pane_window(size, captions.is_some());
         ctx.show_viewport_immediate(pane_viewport(), builder, |ui, _| {
             let (mut rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());

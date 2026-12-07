@@ -88,13 +88,21 @@ struct Bar {
     ctx: egui::Context,
     time: f64,
     maximized: bool,
+    captions: craft_window::policy::Captions,
 }
 
 const BAR: Rect = Rect { min: pos2(0.0, 0.0), max: pos2(400.0, 32.0) };
 
 impl Bar {
     fn new() -> Self {
-        Self { ctx: crate::framework::headless_context(), time: 0.0, maximized: false }
+        let captions =
+            craft_window::policy::Captions { family: craft_window::policy::CaptionFamily::Windows, layout: craft_window::Layout::default() };
+        Self::with(captions)
+    }
+
+    /// The bar the preview draws on a desktop with `captions`.
+    fn with(captions: craft_window::policy::Captions) -> Self {
+        Self { ctx: crate::framework::headless_context(), time: 0.0, maximized: false, captions: crate::present::pane_captions(&captions) }
     }
 
     /// One frame: the window commands it sent and whether Close was clicked.
@@ -103,10 +111,9 @@ impl Bar {
         let mut input =
             RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))), time: Some(self.time), events, ..Default::default() };
         input.viewports.entry(ViewportId::ROOT).or_default().maximized = Some(self.maximized);
-        let captions =
-            craft_window::policy::Captions { family: craft_window::policy::CaptionFamily::Windows, layout: craft_window::Layout::default() };
+        let captions = &self.captions;
         let mut closed = false;
-        let mut out = self.ctx.run_ui(input, |ui| closed = crate::present::pane_title_bar(ui, &captions, BAR));
+        let mut out = self.ctx.run_ui(input, |ui| closed = crate::present::pane_title_bar(ui, captions, BAR));
         out.textures_delta.clear();
         (out.viewport_output.get(&ViewportId::ROOT).map(|v| v.commands.clone()).unwrap_or_default(), closed)
     }
@@ -155,4 +162,30 @@ fn its_own_title_bar_drags_maximizes_minimizes_and_closes() {
     assert!(b.click(window_button(1)).0.contains(&ViewportCommand::Maximized(false)), "a maximized window restores");
     let (cmds, closed) = b.click(window_button(2));
     assert!(closed && !cmds.contains(&ViewportCommand::Close), "Close is the preview's own: it returns to the editor");
+}
+
+/// A GNOME `button-layout` with Close only (`appmenu:close`, or `close:` at the left) still gives
+/// the frameless preview window Minimize and Maximize, next to Close; a layout that has them is
+/// kept as the desktop has it.
+#[test]
+fn a_close_only_desktop_layout_still_gets_minimize_and_maximize() {
+    use craft_ui::shell::{Caption, CaptionFamily, CaptionPlan, Captions};
+    for (layout, left) in [("appmenu:close", false), ("close:", true), (":", false)] {
+        let desktop = Captions { family: CaptionFamily::Adwaita, layout: craft_window::Layout::parse(layout) };
+        let mut b = Bar::with(desktop);
+        let slots = CaptionPlan::new(&b.captions, false).place(BAR, BAR.min.x, BAR.max.x);
+        let at = |caption| slots.iter().find(|s| s.caption == caption).map(|s| s.rect.center()).expect("the button is there");
+        for c in [Caption::Minimize, Caption::Maximize, Caption::Close] {
+            assert_eq!(at(c).x < BAR.center().x, left, "{layout}: {c:?} at the end Close was at");
+        }
+        b.frame(vec![]);
+        assert!(b.click(at(Caption::Minimize)).0.contains(&ViewportCommand::Minimized(true)), "{layout}");
+        b.time += 1.0;
+        assert!(b.click(at(Caption::Maximize)).0.contains(&ViewportCommand::Maximized(true)), "{layout}");
+        b.time += 1.0;
+        assert!(b.click(at(Caption::Close)).1, "{layout}");
+    }
+    let full = Captions { family: CaptionFamily::Adwaita, layout: craft_window::Layout::parse("close,minimize,maximize:appmenu") };
+    let kept = crate::present::pane_captions(&full);
+    assert_eq!(kept.layout, full.layout, "a layout with all three buttons is the desktop's");
 }
