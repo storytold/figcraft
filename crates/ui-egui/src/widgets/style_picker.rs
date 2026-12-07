@@ -34,6 +34,9 @@ const W: f32 = 224.0;
 const ROW_H: f32 = 26.0;
 /// Height of a text style's list row (its name in its own font).
 const TEXT_ROW_H: f32 = 32.0;
+/// What the style editor keeps below its properties: the space, the buttons row and the
+/// popover's bottom margin.
+const EDITOR_FOOTER_H: f32 = 56.0;
 /// Side of a swatch in the grid view.
 const SWATCH: f32 = 24.0;
 /// A text style's tile in the grid view.
@@ -968,6 +971,41 @@ fn effect_binding(fx: &figcraft_doc::Effect, i: usize) -> Option<(String, figcra
     }
 }
 
+/// The number fields of effect `fx` (item `i`) that take a variable on rows of their own under the
+/// effect's row: a shadow's offsets, blur and spread.
+fn effect_number_fields(fx: &figcraft_doc::Effect, i: usize) -> Vec<(&'static str, String, f64)> {
+    use figcraft_doc::EffectKind as K;
+    match &fx.kind {
+        K::DropShadow(s) | K::InnerShadow(s) => vec![
+            ("X", format!("effects/{i}/offsetX"), s.offset.0),
+            ("Y", format!("effects/{i}/offsetY"), s.offset.1),
+            (tr("Blur"), format!("effects/{i}/radius"), s.radius),
+            (tr("Spread"), format!("effects/{i}/spread"), s.spread),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+/// The number fields of layout grid `g` (item `i`) besides its size that take a variable on rows of
+/// their own under the grid's row: a column or row grid's count, gutter and offset. A square grid
+/// has none, unless one is bound already (its chip detaches it).
+fn grid_number_fields(style: &Style, g: &figcraft_doc::LayoutGrid, i: usize) -> Vec<(&'static str, String, f64)> {
+    let all = [
+        (tr("Count"), format!("layoutGrids/{i}/count"), f64::from(g.count)),
+        (tr("Gutter"), format!("layoutGrids/{i}/gutter"), g.gutter),
+        (tr("Offset"), format!("layoutGrids/{i}/offset"), g.offset),
+    ];
+    all.into_iter().filter(|(_, field, _)| g.kind != GridKind::Grid || style.bound.contains_key(field)).collect()
+}
+
+/// A field row under a property row of the editor: the field's name and its value, indented.
+fn field_row(ui: &mut Ui, label: &str, value: f64) {
+    let t = Tokens::get(ui.ctx());
+    let (r, _) = ui.allocate_exact_size(vec2(W, ROW_H), Sense::hover());
+    ui.painter().text(pos2(r.min.x + 26.0, r.center().y), Align2::LEFT_CENTER, label, regular(11.0), t.menu_dim);
+    ui.painter().text(pos2(r.min.x + 76.0, r.center().y), Align2::LEFT_CENTER, widgets::fmt_num_local(value), regular(11.0), t.menu_text);
+}
+
 /// A layout grid's summary ("Columns 12", "Grid 8").
 fn grid_label(g: &figcraft_doc::LayoutGrid) -> String {
     match g.kind {
@@ -1315,7 +1353,10 @@ fn editor(ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut Frame) {
     ui.add(egui::TextEdit::multiline(&mut e.description).font(regular(11.0)).desired_width(W).desired_rows(2));
     ui.add_space(8.0);
     caption(ui, tr("Properties"));
-    ui.scope(|ui| {
+    // The properties scroll when they don't fit between here and the window's bottom, keeping room
+    // for the buttons below them (a style with several shadows has many rows).
+    let room = ui.ctx().content_rect().max.y - ui.cursor().min.y - EDITOR_FOOTER_H;
+    egui::ScrollArea::vertical().id_salt("style_editor_scroll").max_height(room.max(ROW_H * 3.0)).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         match &style.kind {
             StyleKind::Paint { paints } if paints.is_empty() => caption(ui, tr("No paints")),
@@ -1338,12 +1379,20 @@ fn editor(ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut Frame) {
                     if let Some((field, kind)) = effect_binding(fx, i) {
                         binding_cell(ui, doc, &style, &field, kind, out);
                     }
+                    for (label, field, value) in effect_number_fields(fx, i) {
+                        field_row(ui, label, value);
+                        binding_cell(ui, doc, &style, &field, figcraft_doc::VariableType::Number, out);
+                    }
                 }
             }
             StyleKind::Grid { grids } => {
                 for (i, g) in grids.iter().enumerate() {
                     property_row(ui, &grid_label(g), None, slot);
                     binding_cell(ui, doc, &style, &format!("layoutGrids/{i}/size"), figcraft_doc::VariableType::Number, out);
+                    for (label, field, value) in grid_number_fields(&style, g, i) {
+                        field_row(ui, label, value);
+                        binding_cell(ui, doc, &style, &field, figcraft_doc::VariableType::Number, out);
+                    }
                 }
             }
             StyleKind::Text { style: def, .. } => text_properties(ui, doc, &style, def, out),
