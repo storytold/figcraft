@@ -273,6 +273,15 @@ pub(crate) fn place(sel: Rect, size: egui::Vec2, canvas: Rect) -> Pos2 {
     pos2(cx - w / 2.0, y)
 }
 
+/// Whether the selection is a table that shows its row and column grabbers (the Move tool, out of
+/// Dev Mode).
+fn table_grabbers_shown(app: &FigApp) -> bool {
+    let Ok(ds) = app.session.ds() else { return false };
+    app.session.tool.tool == figcraft_engine::tools::ToolId::Move
+        && !app.session.tool.dev_mode
+        && !figcraft_engine::board_table::grabbers(&ds.doc, &ds.selection, ds.view.zoom).is_empty()
+}
+
 /// The bar above a board's selection, while nothing is being dragged (a "+" handle included) and
 /// the file can be edited.
 pub fn show(app: &mut FigApp, ctx: &egui::Context) {
@@ -290,6 +299,10 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     // Clear of the "+" below an org chart's node too.
     if crate::mind_handles::below(app) {
         sel.max.y += crate::board_connect::REACH;
+    }
+    // Clear of a selected table's column grabbers above it.
+    if table_grabbers_shown(app) {
+        sel.min.y -= figcraft_engine::board_table::GRAB_REACH_PX as f32;
     }
     let size = vec2(h.width(), 40.0);
     let at = place(sel, size, app.canvas.rect);

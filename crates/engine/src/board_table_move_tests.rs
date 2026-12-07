@@ -183,6 +183,97 @@ fn a_click_on_a_grabber_picks_the_row_or_column_for_colouring() {
     assert!(active_cell(&s).is_some() && picked_line(&s).is_none());
 }
 
+/// The current cells of row `r` and column `c`, in order.
+fn row_cells(s: &Session, t: NodeId, r: usize) -> Vec<NodeId> {
+    let d = s.doc().unwrap();
+    cells(d, rows(d, t)[r])
+}
+
+fn column_cells(s: &Session, t: NodeId, c: usize) -> Vec<NodeId> {
+    let d = s.doc().unwrap();
+    rows(d, t).into_iter().map(|r| cells(d, r)[c]).collect()
+}
+
+#[test]
+fn a_picked_line_keeps_up_with_inserts_and_reorders_across_it() {
+    let (mut s, t) = table();
+    let at = row_grabber(&s, t, 1);
+    click(&mut s, at);
+    // A column added across the picked row: the row, all four cells of it, is still picked.
+    edit(&mut s, json!({"id": t, "action": "addColumn", "index": 1})).unwrap();
+    assert_eq!(picked_line(&s), Some(Grabber { table: t, column: false, index: 1 }));
+    assert_eq!(active_cells(&s), row_cells(&s, t, 1));
+    assert_eq!(active_cells(&s).len(), 4);
+    // Its cells reordered: they come in their order now (the outline spans first to last).
+    edit(&mut s, json!({"id": t, "action": "moveColumn", "from": 0, "to": 3})).unwrap();
+    assert_eq!(active_cells(&s), row_cells(&s, t, 1));
+    // A row added above it: it is now the third row.
+    edit(&mut s, json!({"id": t, "action": "addRow", "index": 0})).unwrap();
+    assert_eq!(picked_line(&s), Some(Grabber { table: t, column: false, index: 2 }));
+    // The same for a column: a row added across it, and its rows reordered.
+    click(&mut s, column_grabber(2));
+    edit(&mut s, json!({"id": t, "action": "addRow", "index": 1})).unwrap();
+    assert_eq!(picked_line(&s), Some(Grabber { table: t, column: true, index: 2 }));
+    assert_eq!(active_cells(&s), column_cells(&s, t, 2));
+    assert_eq!(active_cells(&s).len(), 4);
+    edit(&mut s, json!({"id": t, "action": "moveRow", "from": 3, "to": 0})).unwrap();
+    assert_eq!(active_cells(&s), column_cells(&s, t, 2));
+    // The colours go on exactly the line that shows as picked.
+    s.execute("board.setColor", &json!({"ids": active_cells(&s), "color": "blue"})).unwrap();
+    let d = s.doc().unwrap();
+    let filled: Vec<NodeId> = rows(d, t).into_iter().flat_map(|r| cells(d, r)).filter(|c| !d.node(*c).unwrap().fills.is_empty()).collect();
+    let mut want = column_cells(&s, t, 2);
+    want.sort();
+    let mut got = filled;
+    got.sort();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn a_peers_insert_across_a_picked_line_keeps_it_whole() {
+    let s = board();
+    let mut room = Room::new(s.doc().unwrap().clone(), 2, 14);
+    let texts = json!([["A1", "B1"], ["A2", "B2"]]);
+    let t = NodeId(room.s(0).execute("board.table", &json!({"cells": texts, "x": 0, "y": 0})).unwrap()["id"].as_u64().unwrap());
+    room.settle();
+    let at = row_grabber(room.s(0), t, 0);
+    click(room.s(0), at);
+    room.s(1).execute("board.tableEdit", &json!({"id": t, "action": "addColumn", "index": 0})).unwrap();
+    room.settle();
+    room.check();
+    let me = room.s(0);
+    assert_eq!(picked_line(me), Some(Grabber { table: t, column: false, index: 0 }));
+    assert_eq!(active_cells(me), row_cells(me, t, 0));
+    assert_eq!(active_cells(me).len(), 3);
+}
+
+#[test]
+fn a_drags_preview_shows_the_table_as_the_move_leaves_it() {
+    let (mut s, t) = table();
+    edit(&mut s, json!({"id": t, "action": "resizeColumn", "index": 0, "size": 240})).unwrap();
+    // Column 0 (240 wide) held over the last column: the preview has it last, at its width,
+    // with the lines on the new borders.
+    let from = Point::new(120.0, -14.0);
+    s.pointer(&ev(PointerKind::Down, from)).unwrap();
+    s.pointer(&ev(PointerKind::Move, Point::new(500.0, -14.0))).unwrap();
+    assert_eq!(texts(&s, t), [["B1", "C1", "A1"], ["B2", "C2", "A2"]]);
+    assert_eq!(widths(&s, t), [160.0, 160.0, 240.0]);
+    assert_eq!(lines(&s, t), [160.0, 320.0]);
+    s.pointer(&ev(PointerKind::Up, Point::new(500.0, -14.0))).unwrap();
+    // The header row held below the other: the tint and the line under it go with the order.
+    let at = row_grabber(&s, t, 0);
+    s.pointer(&ev(PointerKind::Down, at)).unwrap();
+    let below = row_height(&s, t, 0) + row_height(&s, t, 1) - 5.0;
+    s.pointer(&ev(PointerKind::Move, Point::new(-14.0, below))).unwrap();
+    assert_eq!(texts(&s, t), [["B2", "C2", "A2"], ["B1", "C1", "A1"]]);
+    let d = s.doc().unwrap();
+    let [first, last] = rows(d, t)[..] else { panic!() };
+    assert_eq!((d.node(first).unwrap().fills.len(), d.node(last).unwrap().fills.len()), (1, 0), "the new first row is tinted");
+    assert_eq!((d.node(first).unwrap().strokes.len(), d.node(last).unwrap().strokes.len()), (1, 0), "no line under the last");
+    s.pointer(&ev(PointerKind::Up, Point::new(-14.0, below))).unwrap();
+    assert_eq!(texts(&s, t), [["B2", "C2", "A2"], ["B1", "C1", "A1"]]);
+}
+
 #[test]
 fn dragging_a_grabber_moves_the_row_or_column_in_one_undo_step() {
     let (mut s, t) = table();

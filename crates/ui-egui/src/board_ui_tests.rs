@@ -568,6 +568,26 @@ fn a_grabber_click_picks_the_row_and_the_bar_edits_it() {
     assert_eq!(table_texts(&u, t), [vec!["A1", "", "B1", "C1"], vec!["", "", "", ""]]);
 }
 
+/// The bar over a selected table stays above its column grabbers, so a press on one reaches it.
+#[test]
+fn the_bar_leaves_the_column_grabbers_clear() {
+    let mut u = board();
+    let t = grab_table(&mut u);
+    // The bar is 40 tall, its swatches on its middle.
+    let bar_bottom = labelled(&mut u, "Blue").unwrap().y + 20.0;
+    let top = u.app.to_screen(0.0, 0.0).y;
+    let reach = figcraft_engine::board_table::GRAB_REACH_PX as f32;
+    assert!(bar_bottom <= top - reach, "bar to {bar_bottom}, grabbers from {}", top - reach);
+    for c in 0..3 {
+        let at = column_grab(&u, c);
+        assert!(at.y > bar_bottom, "column {c}'s grabber at {at:?}");
+        click(&mut u, at);
+        let line = figcraft_engine::board_table::picked_line(&u.app.session).unwrap();
+        assert_eq!((line.column, line.index), (true, c));
+    }
+    assert_eq!(u.app.session.selection(), [t]);
+}
+
 /// Dragging a grabber moves its row or column, in one undo step.
 #[test]
 fn dragging_a_grabber_moves_the_row_or_column() {

@@ -509,7 +509,8 @@ fn picked_line_outline(app: &FigApp, painter: &egui::Painter, doc: &Document) {
     let cells = figcraft_engine::board_table::active_cells(&app.session);
     let (Some(first), Some(last)) = (cells.first(), cells.last()) else { return };
     let (Some(a), Some(b)) = (node_quad(app, doc, *first), node_quad(app, doc, *last)) else { return };
-    // From the first cell's top-left to the last one's bottom-right (corners tl, tr, br, bl).
+    // The cells in their order now: from the first one's top-left to the last one's bottom-right
+    // (corners tl, tr, br, bl).
     let quad = if line.column { [a[0], a[1], b[2], b[3]] } else { [a[0], b[1], b[2], a[3]] };
     painter.add(Shape::closed_line(quad.to_vec(), stroke(accent(painter), 2.0)));
 }
