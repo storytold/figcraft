@@ -380,8 +380,10 @@ fn text_instance(id: u32, name: &str, def: u32, value: Kv<'static>, rows: Vec<Kv
 }
 
 /// A main 9:10 with text definitions "Mark" (9:71) and "Alt" (9:72) and a text 9:12 holding
-/// `text` that reads "Mark".
+/// `text` that reads "Mark", bound both ways FigCraft's export writes: the consumption map and
+/// `componentPropRefs`.
 fn two_text_props(text: Kv<'static>, instances: Vec<Kv<'static>>) -> Kv<'static> {
+    let refs = Kv::Array(vec![o(vec![("defID", g(71)), ("componentPropNodeField", Kv::Enum("TEXT_DATA"))])]);
     let mut nodes = vec![
         node(
             10,
@@ -396,7 +398,7 @@ fn two_text_props(text: Kv<'static>, instances: Vec<Kv<'static>>) -> Kv<'static>
                 ]),
             )],
         ),
-        node(12, "TEXT", "Mark", Some(10), vec![("textData", text), bound("TEXT_DATA", 71)]),
+        node(12, "TEXT", "Mark", Some(10), vec![("textData", text), bound("TEXT_DATA", 71), ("componentPropRefs", refs)]),
     ];
     nodes.extend(instances);
     message(nodes)
