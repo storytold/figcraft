@@ -596,6 +596,96 @@ fn text_style_editor_binds_variables_from_its_fields() {
     assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
 }
 
+/// A session with the effect style "Depth" (a drop shadow), the grid style "Columns" (a column
+/// grid), number variables to bind to their fields ("Lift" scoped to effect numbers, "Track" to
+/// font sizes) and the editor of `style` open on slot `slot`.
+fn effect_grid_session(slot: StyleSlot, style: &str) -> crate::layers_drag_tests::Ui {
+    let mut s = Session::new();
+    s.execute("style.create", &json!({"type": "effect", "name": "Depth", "value": [{"type": "dropShadow"}]})).unwrap();
+    s.execute("style.create", &json!({"type": "grid", "name": "Columns", "value": [{"kind": "columns", "count": 12, "gutter": 16, "offset": 8}]}))
+        .unwrap();
+    s.execute("variable.createCollection", &json!({"name": "Space", "modes": ["Base"]})).unwrap();
+    for (name, value, scope) in [("Lift", 6, "EFFECT_FLOAT"), ("Track", 4, "FONT_SIZE")] {
+        s.execute("variable.create", &json!({"collection": "Space", "name": name, "type": "number", "values": {"Base": value}})).unwrap();
+        s.execute("variable.update", &json!({"variable": name, "scopes": [scope]})).unwrap();
+    }
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    open_for_selection(&mut u.app, slot, Some(style));
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert!(u.app.ui.style_picker.as_ref().is_some_and(|p| p.edit.is_some()), "the {style} editor is open");
+    u
+}
+
+/// The name of the variable on `field` of style `style`.
+fn bound_on(u: &crate::layers_drag_tests::Ui, style: &str, field: &str) -> Option<String> {
+    let doc = u.app.session.doc().unwrap();
+    doc.style(style).unwrap().bound.get(field).map(|v| doc.variables.get(v).map_or_else(|| v.clone(), |x| x.name.clone()))
+}
+
+/// Each `(label, field)` row of the open editor of `style` binds `var` from the variable button its
+/// row shows on hover (the picker offering `var` and not `not_offered`), then detaches it from its chip.
+fn binds_and_detaches_rows(u: &mut crate::layers_drag_tests::Ui, style: &str, rows: &[(&str, &str)], var: &str, not_offered: Option<&str>) {
+    let left = editor_left(u);
+    let in_editor = |u: &mut crate::layers_drag_tests::Ui| -> Vec<(String, Pos2)> {
+        drawn_texts(u).into_iter().filter(|(_, p)| p.x > left && p.x < left + W).collect()
+    };
+    for (label, field) in rows {
+        let y = text_at(&in_editor(u), label).y;
+        click(u, Pos2::new(left + W - 13.0, y));
+        assert!(crate::variable_ui::picker_open(&u.ctx), "{field}: the variable picker opens");
+        let texts = drawn_texts(u);
+        if let Some(other) = not_offered {
+            assert!(!texts.iter().any(|(t, _)| t == other), "{field} does not offer {other}");
+        }
+        click(u, text_at(&texts, var));
+        assert_eq!(bound_on(u, style, field).as_deref(), Some(var), "{field} is bound");
+        for _ in 0..2 {
+            u.frame(vec![]);
+        }
+        // The row shows the variable's chip at its end; a click on it detaches the variable.
+        let chip = text_at(&in_editor(u), var);
+        assert!((chip.y - y).abs() < 2.0, "{field}: the chip is on its row");
+        click(u, chip);
+        assert_eq!(bound_on(u, style, field), None, "{field} is detached");
+    }
+    assert!(u.app.ui.style_picker.is_some(), "the editor stays open");
+    assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
+}
+
+#[test]
+fn effect_style_editor_binds_and_detaches_a_shadows_offsets_blur_and_spread() {
+    let mut u = effect_grid_session(StyleSlot::Effect, "Depth");
+    let rows = [("X", "effects/0/offsetX"), ("Y", "effects/0/offsetY"), ("Blur", "effects/0/radius"), ("Spread", "effects/0/spread")];
+    // Effect fields offer the variables scoped to effects, not one scoped to font sizes.
+    binds_and_detaches_rows(&mut u, "Depth", &rows, "Lift", Some("Track"));
+}
+
+#[test]
+fn grid_style_editor_binds_and_detaches_a_column_grids_count_gutter_and_offset() {
+    let mut u = effect_grid_session(StyleSlot::Grid, "Columns");
+    let rows = [("Count", "layoutGrids/0/count"), ("Gutter", "layoutGrids/0/gutter"), ("Offset", "layoutGrids/0/offset")];
+    // Layout grid fields take any number variable.
+    binds_and_detaches_rows(&mut u, "Columns", &rows, "Track", None);
+}
+
+#[test]
+fn a_square_grid_shows_its_count_gutter_and_offset_only_when_bound() {
+    let mut s = Session::new();
+    s.execute("style.create", &json!({"type": "grid", "name": "Square", "value": [{"kind": "grid", "size": 8}]})).unwrap();
+    let g = s.doc().unwrap().style("Square").unwrap().clone();
+    let StyleKind::Grid { grids } = &g.kind else { panic!("a grid style") };
+    assert!(grid_number_fields(&g, &grids[0], 0).is_empty(), "a square grid has only its size");
+    s.execute("variable.createCollection", &json!({"name": "Space", "modes": ["Base"]})).unwrap();
+    s.execute("variable.create", &json!({"collection": "Space", "name": "Gap", "type": "number", "values": {"Base": 4}})).unwrap();
+    s.execute("style.bind", &json!({"style": "Square", "field": "layoutGrids/0/gutter", "variable": "Gap"})).unwrap();
+    let g = s.doc().unwrap().style("Square").unwrap().clone();
+    let StyleKind::Grid { grids } = &g.kind else { panic!("a grid style") };
+    let shown: Vec<String> = grid_number_fields(&g, &grids[0], 0).into_iter().map(|(_, f, _)| f).collect();
+    assert_eq!(shown, ["layoutGrids/0/gutter"], "a bound field shows so its chip can detach it");
+}
+
 /// The picker's 24 pt icon buttons paint their glyphs at 16 pt; a smaller button keeps a smaller one
 /// (#2238).
 #[test]
