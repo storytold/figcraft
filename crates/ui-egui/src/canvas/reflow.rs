@@ -125,12 +125,15 @@ fn place(doc: &Document, id: NodeId) -> Vec2 {
 
 /// `doc` with each gliding layer moved by its offset at `now`, or `None` when none is on its way.
 fn glided(doc: &Document, glides: &HashMap<NodeId, Glide>, now: Instant) -> Option<Document> {
-    let moves: Vec<(NodeId, Vec2)> = glides.iter().filter_map(|(id, g)| Some((*id, g.offset(now)?))).filter(|(id, _)| doc.contains(*id)).collect();
+    let moves: HashMap<NodeId, Vec2> = glides.iter().filter_map(|(id, g)| Some((*id, g.offset(now)?))).filter(|(id, _)| doc.contains(*id)).collect();
     if moves.is_empty() {
         return None;
     }
     let mut out = doc.clone();
-    for (id, by) in moves {
+    for (&id, &offset) in &moves {
+        // Offsets are where each layer shows on the page; a gliding frame above it already carries
+        // it by that frame's own offset (a child of an inner auto layout frame that moves too).
+        let by = offset - carried(doc, id, &moves);
         let parent = doc.node(id).and_then(|n| n.parent).map_or(Affine::IDENTITY, |p| doc.world_transform(p));
         let d = parent.inverse() * Affine::translate(by) * parent;
         if let Some(n) = out.node_mut(id) {
@@ -138,6 +141,21 @@ fn glided(doc: &Document, glides: &HashMap<NodeId, Glide>, now: Instant) -> Opti
         }
     }
     Some(out)
+}
+
+/// How far the gliding layers above `id` move it on the page: the sum of their own offsets.
+fn carried(doc: &Document, id: NodeId, moves: &HashMap<NodeId, Vec2>) -> Vec2 {
+    let mut sum = Vec2::ZERO;
+    let mut up = doc.node(id).and_then(|n| n.parent);
+    // A parent chain is never deeper than the document has layers (a cycle stops there).
+    for _ in 0..doc.node_count() {
+        let Some(p) = up else { break };
+        if let Some(by) = moves.get(&p) {
+            sum += *by;
+        }
+        up = doc.node(p).and_then(|n| n.parent);
+    }
+    sum
 }
 
 /// The auto layout frames a move rearranges: those that place the dragged layers now, and those
@@ -392,6 +410,95 @@ mod tests {
         r.track(of, &moved, None, &[], &[], later, true);
         r.build(&moved, later);
         assert!(!r.gliding(later) && r.shown(&moved).is_none(), "an unrelated edit animates nothing");
+    }
+
+    /// Where a layer is on the page (its box's top left).
+    fn at(doc: &Document, id: NodeId) -> (f64, f64) {
+        let b = doc.world_bounds(id).unwrap();
+        (b.x0, b.y0)
+    }
+
+    fn near(a: (f64, f64), b: (f64, f64)) -> bool {
+        (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6
+    }
+
+    #[test]
+    fn a_child_of_a_gliding_inner_frame_glides_from_where_it_showed_not_twice_as_far() {
+        let mut s = Session::new();
+        // A vertical outer frame holding a row: the row's first child is dragged out above it.
+        let outer = id(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 200})).unwrap());
+        let inner = id(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 200, "height": 30, "parent": outer})).unwrap());
+        let kids: Vec<NodeId> = (0..3)
+            .map(|i| id(s.execute("shape.rectangle", &json!({"x": i * 60, "y": 0, "width": 50, "height": 30, "parent": inner})).unwrap()))
+            .collect();
+        s.execute("layout.add", &json!({"ids": [inner]})).unwrap();
+        s.execute("node.set", &json!({"id": inner, "props": {"layoutMode": "horizontal", "gap": 10, "padding": 0}})).unwrap();
+        s.execute("layout.add", &json!({"ids": [outer]})).unwrap();
+        s.execute("node.set", &json!({"id": outer, "props": {"layoutMode": "vertical", "gap": 10, "padding": 0}})).unwrap();
+        let a = Arc::new(s.doc().unwrap().clone());
+        // The drag's preview: the first child leaves the row for the top of the outer frame, so the
+        // row moves down and its second child moves left inside it.
+        s.execute("edit.delete", &json!({"ids": [kids[0]]})).unwrap();
+        let dragged = id(s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50, "height": 30, "parent": outer, "index": 0})).unwrap());
+        let b = Arc::new(s.doc().unwrap().clone());
+        let (was, now) = (at(&a, kids[1]), at(&b, kids[1]));
+        assert!(now.0 < was.0 && now.1 > was.1, "the child moved along the row and down with it: {was:?} → {now:?}");
+        assert!(at(&b, inner).1 > at(&a, inner).1, "the row moved down");
+        let t0 = Instant::now();
+        let of = (1, NodeId(0));
+        let mut r = Reflow::default();
+        r.track(of, &a, None, &[outer, inner], &[dragged], t0, true);
+        r.track(of, &b, None, &[outer, inner], &[dragged], t0, true);
+        r.build(&b, t0);
+        let start = r.shown(&b).expect("both glide");
+        assert!(near(at(&start, inner), at(&a, inner)), "the row shows where it was");
+        assert!(near(at(&start, kids[1]), was), "the child shows where it was: {:?} vs {was:?}", at(&start, kids[1]));
+        assert!(near(at(&start, kids[2]), at(&a, kids[2])), "and so does the last child");
+        let mid = t0 + Duration::from_secs_f64(GLIDE_SECS / 2.0);
+        r.build(&b, mid);
+        let half = at(&r.shown(&b).unwrap(), kids[1]);
+        let between = |v: f64, p: f64, q: f64| v > p.min(q) && v < p.max(q);
+        assert!(between(half.0, was.0, now.0) && between(half.1, was.1, now.1), "on its way, not past it: {half:?}");
+        let end = t0 + Duration::from_secs_f64(GLIDE_SECS);
+        r.track(of, &b, None, &[outer, inner], &[dragged], end, true);
+        r.build(&b, end);
+        assert!(r.shown(&b).is_none(), "it settles on the layout");
+    }
+
+    #[test]
+    fn a_rectangle_dragged_into_a_row_and_back_out_draws_its_children_gliding_back() {
+        let mut s = Session::new();
+        let (f, kids) = row(&mut s);
+        let free = id(s.execute("shape.rectangle", &json!({"x": 60, "y": 200, "width": 50, "height": 30})).unwrap());
+        s.execute("select.set", &json!({"ids": [free]})).unwrap();
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        crate::canvas_drag_tests::settle(&mut u);
+        let doc = u.app.session.ds().unwrap().doc.clone();
+        let k1 = doc.world_bounds(kids[1]).unwrap();
+        let start = (85.0, 215.0);
+        let to = |u: &crate::layers_drag_tests::Ui, (px, py): (f64, f64)| u.app.to_screen(px, py);
+        u.button(to(&u, start), true);
+        // Into the row, before its second child: the children after it make room.
+        let inside = (k1.x0 + 2.0, k1.center().y);
+        for k in 1..=6 {
+            let t = f64::from(k) / 6.0;
+            u.frame(vec![egui::Event::PointerMoved(to(&u, (start.0 + (inside.0 - start.0) * t, start.1 + (inside.1 - start.1) * t)))]);
+        }
+        let ds = u.app.session.ds().unwrap();
+        assert_eq!(ds.doc.node(free).and_then(|n| n.parent), Some(f), "the preview put it in the row");
+        // Back out where it came from, before the room it made has closed.
+        for k in 1..=3 {
+            let t = f64::from(k) / 3.0;
+            u.frame(vec![egui::Event::PointerMoved(to(&u, (inside.0 + (start.0 - inside.0) * t, inside.1 + (start.1 - inside.1) * t)))]);
+        }
+        let ds = u.app.session.ds().unwrap();
+        assert_ne!(ds.doc.node(free).and_then(|n| n.parent), Some(f), "out of the row again");
+        assert_eq!(x(&ds.doc, kids[1]), x(&doc, kids[1]), "the layout put the children back");
+        let glided = u.app.canvas.reflow.shown(&ds.doc).expect("the children glide back");
+        assert!(x(&glided, kids[1]) > x(&ds.doc, kids[1]), "from the room they made");
+        assert!(u.app.canvas.sprite_rect(&u.app).is_none(), "no sprite stands in for the gliding document");
+        assert_eq!(u.app.canvas.submitted_doc(), Some(Arc::as_ptr(&glided) as usize), "the canvas draws the glide back");
+        u.button(to(&u, start), false);
     }
 
     #[test]
