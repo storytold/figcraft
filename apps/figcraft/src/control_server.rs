@@ -250,12 +250,20 @@ fn spawn_connection(
         let Some((i, _)) = longest else { return };
         let _ = workers.swap_remove(i).stream.shutdown(Shutdown::Both);
     }
-    let Ok(handle) = stream.try_clone() else { return };
+    let handle = match stream.try_clone() {
+        Ok(handle) => handle,
+        Err(error) => {
+            log::warn!("control connection: can't keep a handle on the socket: {error}");
+            return;
+        }
+    };
     let idle: Idle = Arc::new(Mutex::new(Some(Instant::now())));
     let (budget, mine, token, roots, waiting) = (budget.clone(), idle.clone(), gates.token.clone(), gates.roots.cloned(), gates.waiting.clone());
     match std::thread::Builder::new().name("figcraft-control-conn".into()).spawn(move || {
         let close = stream.try_clone();
-        let _ = serve_with_events(stream, Some(&token), roots, Some(&waiting), queue, ctx, events, &budget, &mine, timeout);
+        if let Err(error) = serve_with_events(stream, Some(&token), roots, Some(&waiting), queue, ctx, events, &budget, &mine, timeout) {
+            log::debug!("control connection ended: {error}");
+        }
         // The worker keeps a handle on the socket until the next connection reaps it: close it now,
         // so a connection that ended (a silent one at the token wait) ends for its client too.
         if let Ok(close) = close {
@@ -394,7 +402,13 @@ fn serve_with_events(
             writeln!(out, "{}", json!({"id": null, "ok": false, "error": "message too large"}))?;
             break;
         }
-        let Ok(line) = std::str::from_utf8(&line) else { break };
+        let line = match std::str::from_utf8(&line) {
+            Ok(line) => line,
+            Err(error) => {
+                log::debug!("control connection: closing on a line that is not UTF-8: {error}");
+                break;
+            }
+        };
         if line.trim().is_empty() {
             // Blank lines can't hold a connection open past the token wait.
             if !shown {

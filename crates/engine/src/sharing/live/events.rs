@@ -477,9 +477,19 @@ impl Session {
     }
 
     /// The file a join link named a layer of (`&node=`) opens on it: its page, selected and zoomed
-    /// to as Zoom to selection does; a page's id opens that page. A layer that is gone, or isn't on
-    /// a page, leaves the file as it opened (no error: the join still worked).
+    /// to as Zoom to selection does; a page's id opens that page as `page.select` does. A layer that
+    /// is gone, or isn't on a page, and a divider leave the file as it opened (no error: the join
+    /// still worked).
     fn live_open_on(&mut self, layer: NodeId) {
+        let Ok(ds) = self.ds_mut() else { return };
+        if ds.doc.pages.contains(&layer) {
+            if !ds.doc.is_divider(layer) {
+                ds.open_page(layer);
+                ds.selection.clear();
+                ds.text_edit = None;
+            }
+            return;
+        }
         if crate::cmd::edit::select_and_page(self, vec![layer]).is_err() {
             return;
         }

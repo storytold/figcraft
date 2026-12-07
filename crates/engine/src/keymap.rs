@@ -378,6 +378,7 @@ pub static GESTURES: &[(Group, &str, &str, &str)] = &[
     (Selection, "Pick select: into a layer, out to its parent", "↵ / ⇧↵", "Enter / Shift+Enter"),
     (Selection, "Pick select: select the picked layer", "Space", "Space"),
     (Text, "While editing text: next or previous text layer", "⇥ / ⇧⇥", "Tab / Shift+Tab"),
+    (Text, "Auto width", "Double-click a text layer's left or right edge", "Double-click a text layer's left or right edge"),
     (Edit, "Duplicate by dragging", "⌥ drag", "Alt+drag"),
     (Transform, "Nudge (Shift: big nudge)", "← ↑ → ↓", "← ↑ → ↓"),
     (Transform, "Resize by the nudge amount", "⌘ arrows", "Ctrl+arrows"),

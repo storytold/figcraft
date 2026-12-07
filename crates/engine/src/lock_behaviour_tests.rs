@@ -141,6 +141,18 @@ fn ctrl_shift_l_on_a_panel_selected_locked_layer_unlocks_it() {
 }
 
 #[test]
+fn ctrl_shift_l_keeps_the_selection_so_pressing_it_again_unlocks() {
+    let mut s = Session::new();
+    let (_f, _d, _lk, r) = scene(&mut s);
+    ex(&mut s, "select.set", json!({"ids": [r]}));
+    ex(&mut s, "object.toggleLock", json!({}));
+    assert!(locked(&s, r), "Lock/Unlock locks the selected layer");
+    assert_eq!(s.selection(), vec![r], "the locked layer stays selected");
+    ex(&mut s, "object.toggleLock", json!({}));
+    assert!(!locked(&s, r), "the same command unlocks it again");
+}
+
+#[test]
 fn unlock_all_frees_every_locked_layer_on_the_page_and_undoes() {
     let mut s = Session::new();
     let (f, d, lk, r) = scene(&mut s);

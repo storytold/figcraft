@@ -14,6 +14,7 @@ use crate::colorpicker::PickerTarget;
 use crate::dialogs::{floating, tab_strip, window};
 use crate::i18n::{tr, trf};
 use crate::theme::{Tokens, regular, semibold};
+use crate::widgets::plugin_tile::{TILE, plugin_tile};
 use crate::widgets::{self, FieldEdit, Lead};
 
 /// The parameters form of a plugin command, with the values entered so far.
@@ -455,8 +456,10 @@ fn installed_tab(app: &FigApp, ui: &mut Ui, t: &Tokens) -> Option<Manage> {
             ui.add_space(8.0);
         }
         ui.horizontal(|ui| {
+            let (tile, _) = ui.allocate_exact_size(egui::Vec2::splat(TILE), egui::Sense::hover());
+            plugin_tile(ui, t, &app.session, &p.manifest, tile);
             ui.vertical(|ui| {
-                ui.set_width(ROW_TEXT_W);
+                ui.set_width(ROW_TEXT_W - TILE - ui.spacing().item_spacing.x);
                 ui.label(RichText::new(&p.manifest.name).font(semibold(12.0)).color(t.text));
                 widgets::label(ui, &summary(p), t.text_secondary);
             });

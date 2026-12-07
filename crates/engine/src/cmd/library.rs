@@ -339,7 +339,7 @@ fn publish_args(cmd: &str, doc: &Document, p: &Value, prev: Option<&LibraryManif
             return Err(bad(
                 cmd,
                 format!(
-                    "the last version offered {} that `include` leaves out: add them to `include` to keep offering them, or name them in `exclude` to stop",
+                    "the last version offered {} that `include` leaves out: add their ids (in brackets) to `include` to keep offering them, or to `exclude` to stop",
                     left_out.join(", ")
                 ),
             ));
@@ -352,36 +352,27 @@ fn publish_args(cmd: &str, doc: &Document, p: &Value, prev: Option<&LibraryManif
     Ok((sel, description))
 }
 
-/// The names of the assets `prev` offered that are still publishable (`all`) and not hidden, but
-/// neither `sel` nor `exclude` lists.
+/// The assets `prev` offered that are still publishable (`all`) and not hidden, but neither `sel`
+/// nor `exclude` lists: each `"name" (id)`, its name as `doc` has it now and its id as `include` and
+/// `exclude` take it. The id, since a name can be shared or read as a style or collection id.
 fn withdrawn(doc: &Document, prev: &LibraryManifest, all: &Selection, sel: &Selection, exclude: &Selection) -> Vec<String> {
-    let shown = |name: Option<&str>| name.is_some_and(|n| !crate::library::hidden_name(n));
-    let components = prev.components.iter().filter(|a| {
-        a.published
-            && all.components.contains(&a.id)
-            && !sel.components.contains(&a.id)
-            && !exclude.components.contains(&a.id)
-            && shown(doc.node(a.id).map(|n| n.name.as_str()))
-    });
-    let styles = prev.styles.iter().filter(|st| {
-        st.published
-            && all.styles.contains(&st.id)
-            && !sel.styles.contains(&st.id)
-            && !exclude.styles.contains(&st.id)
-            && shown(doc.style(&st.id).map(|x| x.name.as_str()))
-    });
-    let collections = prev.collections.iter().filter(|c| {
-        c.published
-            && all.collections.contains(&c.id)
-            && !sel.collections.contains(&c.id)
-            && !exclude.collections.contains(&c.id)
-            && shown(doc.variables.collection_by_id(&c.id).map(|x| x.name.as_str()))
-    });
-    components
-        .map(|a| format!("\"{}\"", a.name))
-        .chain(styles.map(|st| format!("\"{}\"", st.name)))
-        .chain(collections.map(|c| format!("\"{}\"", c.name)))
-        .collect()
+    let shown = |name: Option<&str>, id: Value| name.filter(|n| !crate::library::hidden_name(n)).map(|n| format!("\"{n}\" ({id})"));
+    let components = prev
+        .components
+        .iter()
+        .filter(|a| a.published && all.components.contains(&a.id) && !sel.components.contains(&a.id) && !exclude.components.contains(&a.id))
+        .filter_map(|a| shown(doc.node(a.id).map(|n| n.name.as_str()), json!(a.id.0)));
+    let styles = prev
+        .styles
+        .iter()
+        .filter(|st| st.published && all.styles.contains(&st.id) && !sel.styles.contains(&st.id) && !exclude.styles.contains(&st.id))
+        .filter_map(|st| shown(doc.style(&st.id).map(|x| x.name.as_str()), json!(st.id)));
+    let collections = prev
+        .collections
+        .iter()
+        .filter(|c| c.published && all.collections.contains(&c.id) && !sel.collections.contains(&c.id) && !exclude.collections.contains(&c.id))
+        .filter_map(|c| shown(doc.variables.collection_by_id(&c.id).map(|x| x.name.as_str()), json!(c.id)));
+    components.chain(styles).chain(collections).collect()
 }
 
 /// What a publish answers.

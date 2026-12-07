@@ -80,7 +80,9 @@ pub use items::{CONNECTED_GAP, connected_place};
 pub use items::{STICKY_TEXT_SIZE, edit_text, owner_of_text, text_of};
 use items::{add_connected, ink_cmd, next_sticky, shape_cmd, stamp_cmd, sticky_cmd};
 pub(crate) use mindmap::settle_mind_maps;
-pub use mindmap::{MindSides, OutlineRow, OutlineStep, mind_node_target, mind_outline, mind_sibling, mind_sides, outline_drop, outline_step};
+pub use mindmap::{
+    MindSides, OutlineRow, OutlineStep, mind_child_sides, mind_node_target, mind_outline, mind_sibling, mind_sides, outline_drop, outline_step,
+};
 pub(crate) use reshape::path_handle_at;
 pub use reshape::selected_connector_handles;
 
@@ -269,7 +271,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "board.mindMapAdd",
             "Add mind map node",
-            "{id? (a mind map node; default the selected or edited one), relation?: child|sibling (default child), text?, edit? (start typing in it; default false)} → {id, text, connector}  a child below the node's other children, or a sibling right after it; the map lays itself out again",
+            "{id? (a mind map node; default the selected or edited one), relation?: child|sibling (default child), side?: right|left|down (a child's way: its node's own; a first node's right or left unless an org chart, any when it has no children; default the map's side, the shorter on both sides), text?, edit? (start typing in it; default false)} → {id, text, connector}  a child after the node's other children on its side, or a sibling right after it; the map lays itself out again",
             true,
             mindmap::mind_map_add
         ),

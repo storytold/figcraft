@@ -48,13 +48,27 @@ fn a_link_with_a_layer_opens_on_it() {
 
 #[test]
 fn a_link_with_a_page_opens_on_that_page() {
-    let (doc, page, _) = shared();
+    let (doc, page, layer) = shared();
     let (mut s, script) = session();
     join(&mut s, &script, &doc, &format!("{LINK}&node={}", page.0));
     let ds = s.ds().unwrap();
     assert_eq!(ds.page, page);
     assert!(ds.selection.is_empty(), "the page isn't selected as a layer");
     assert!(!ds.fit_selection_when_sized);
+    let bounds = ds.doc.world_bounds(layer).unwrap();
+    assert!(bounds.contains(figcraft_geom::Point::new(ds.view.cx, ds.view.cy)), "the view fits the page's content");
+}
+
+#[test]
+fn a_link_with_a_divider_opens_the_file_as_usual() {
+    let (mut doc, _, _) = shared();
+    let divider = doc.add_page("---");
+    assert!(doc.is_divider(divider));
+    let (mut s, script) = session();
+    join(&mut s, &script, &doc, &format!("{LINK}&node={}", divider.0));
+    let ds = s.ds().unwrap();
+    assert_eq!(ds.page, doc.first_page().unwrap(), "a divider isn't a page to open");
+    assert!(ds.selection.is_empty());
 }
 
 #[test]
