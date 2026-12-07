@@ -852,6 +852,47 @@ fn a_child_that_ignores_a_wrapping_layout_goes_with_the_child_under_it_at_its_of
 }
 
 #[test]
+fn a_child_that_ignores_a_wrapping_layout_stays_at_its_offset_from_the_frame_as_the_lines_reflow() {
+    let mut s = Session::new();
+    let f = frame(&mut s, "Row", 50.0, 100.0);
+    set(
+        &mut s,
+        f,
+        json!({"layout": "horizontal", "wrap": true, "padding": 0, "gap": 0, "crossGap": 4, "fills": [], "sizingH": "fixed", "sizingV": "fixed"}),
+    );
+    rect(&mut s, f, 30.0, 20.0, "A");
+    // B doesn't fit next to A: it starts the second line, at 0, 24.
+    rect(&mut s, f, 30.0, 20.0, "B");
+    let front = rect(&mut s, f, 10.0, 10.0, "Front");
+    set(&mut s, front, json!({"absolute": true, "x": 40, "y": 30}));
+    let code = uno(&mut s, f);
+    // Written at its offset from B in the design, it goes with B for its paint order ...
+    assert_eq!(chain(&code, "front")[0], ".Canvas(left: 40, top: 6)", "{code}");
+    assert!(has_call(&code, "bOver.Children.Add(front)"), "{code}");
+    // ... and whenever layout runs (B may move to another line or place as the frame resizes) it
+    // is put back at its offset from the frame, less where B's grid sits in the panel.
+    assert!(
+        has_block(
+            &code,
+            "bStack.LayoutUpdated += (_, _) =>
+            {
+                if (bStack.Parent is UIElement bStackPanel)
+                {
+                    var bStackAt = bStack.TransformToVisual(bStackPanel).TransformPoint(new Point(0, 0));
+                    Canvas.SetLeft(front, 40 - bStackAt.X);
+                    Canvas.SetTop(front, 30 - bStackAt.Y);
+                }
+            };
+            row.Children.Add(bStack);"
+        ),
+        "{code}"
+    );
+    assert!(code.contains("using Windows.Foundation;\n"), "{code}");
+    // A child in the lines with nothing going with it has no handler.
+    assert!(!code.contains("aStack"), "{code}");
+}
+
+#[test]
 fn a_child_under_the_lines_of_an_opaque_wrapping_frame_is_drawn_over_its_fill() {
     let mut s = Session::new();
     let f = frame(&mut s, "Row", 200.0, 100.0);

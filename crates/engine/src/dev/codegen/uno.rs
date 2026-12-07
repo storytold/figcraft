@@ -266,6 +266,8 @@ struct Element {
     into: Option<String>,
     /// Declared ahead of its siblings (another sibling adds to it), still added in its order.
     early: bool,
+    /// Statements after its children (lines relative to its indent; not with a slot).
+    post: Vec<String>,
 }
 
 impl Element {
@@ -281,6 +283,7 @@ impl Element {
             slot_overlay: None,
             into: None,
             early: false,
+            post: Vec::new(),
         }
     }
 
@@ -326,6 +329,9 @@ impl Element {
         out.push('\n');
         let Some((param, item)) = &self.slot else {
             self.write_kids(depth, out);
+            for l in &self.post {
+                out.push_str(&format!("{pad}{l}\n"));
+            }
             return;
         };
         let deeper = uno_indent(depth + 2);
@@ -460,10 +466,13 @@ pub(crate) fn uno_class(ctx: &Ctx, comment: &str, decls: &str, class: &str, ctor
     let mut usings: Vec<&str> = [
         ("using Microsoft.UI.Text;", "FontWeights."),
         ("using Windows.Foundation;", "new Rect("),
+        ("using Windows.Foundation;", "new Point("),
         ("using Windows.UI;", "Color.FromArgb("),
         ("using Windows.UI.Text;", "FontStyle."),
         ("using Uno.Toolkit.UI;", "new AutoLayout("),
         ("using Uno.Toolkit.UI;", "new FlexPanel("),
+        // A child of a wrapping layout passed in as slot content, without the panel itself.
+        ("using Uno.Toolkit.UI;", ".FlexPanel("),
     ]
     .into_iter()
     .filter(|(_, marker)| body.contains(marker))
@@ -812,8 +821,18 @@ impl<'a> Gen<'a> {
             // The ones going with it, bottom first.
             let mut with: Vec<usize> = (0..kids.len()).filter(|i| anchors[*i].is_some_and(|a| a.0 == j)).collect();
             with.sort_by_key(|i| rank(*i));
+            // Their locals and offsets from the frame.
+            let mut follow = Vec::new();
             let mut take = |over: bool| -> Vec<Element> {
-                with.iter().filter(|i| anchors[**i].is_some_and(|a| a.1 == over)).filter_map(|i| built[*i].take()).collect()
+                with.iter()
+                    .filter(|i| anchors[**i].is_some_and(|a| a.1 == over))
+                    .filter_map(|i| {
+                        let e = built[*i].take()?;
+                        let [_, _, _, _, x, y] = nodes[*i]?.transform.as_coeffs();
+                        follow.push((e.var.clone(), x, y));
+                        Some(e)
+                    })
+                    .collect()
             };
             let (under, over) = (take(false), take(true));
             if under.is_empty() && over.is_empty() {
@@ -821,7 +840,7 @@ impl<'a> Gen<'a> {
                 continue;
             }
             let z = l.reverse_z.then_some(kids.len() - j);
-            items.push(self.anchored(c, item, (under, over), Place::Line { vertical, z, flex: true }));
+            items.push(self.anchored(c, item, (under, over), &follow, Place::Line { vertical, z, flex: true }));
         }
         (items, loose)
     }
@@ -829,7 +848,17 @@ impl<'a> Gen<'a> {
     /// Child `a` of a wrapping layout (built as `item`) with the children that ignore the layout
     /// and go with it, on canvases under and over it: a `Grid` in its place in the line (`at`),
     /// which takes its attached calls and its name comment.
-    fn anchored(&mut self, a: &Node, mut item: Element, (under, over): (Vec<Element>, Vec<Element>), at: Place) -> Element {
+    /// The others are written at their offsets from `a` as laid out in the design; `follow` (their
+    /// locals and offsets from the frame) keeps them there when the lines reflow: whenever layout
+    /// runs, each is placed at its offset from the frame less where the `Grid` sits in the panel.
+    fn anchored(
+        &mut self,
+        a: &Node,
+        mut item: Element,
+        (under, over): (Vec<Element>, Vec<Element>),
+        follow: &[(String, f64, f64)],
+        at: Place,
+    ) -> Element {
         let mut wrap = Element::new("new Grid()");
         place(&mut wrap, a, at);
         if item.calls.starts_with(&wrap.calls) {
@@ -851,6 +880,19 @@ impl<'a> Gen<'a> {
         wrap.kids.extend(under);
         wrap.kids.push(item);
         wrap.kids.extend(over);
+        let (panel, origin) = (self.fresh(&format!("{} panel", wrap.var), "panel"), self.fresh(&format!("{} at", wrap.var), "at"));
+        let (w, i1, i2) = (&wrap.var, uno_indent(1), uno_indent(2));
+        wrap.post.push(format!("{w}.LayoutUpdated += (_, _) =>"));
+        wrap.post.push("{".into());
+        wrap.post.push(format!("{i1}if ({w}.Parent is UIElement {panel})"));
+        wrap.post.push(format!("{i1}{{"));
+        wrap.post.push(format!("{i2}var {origin} = {w}.TransformToVisual({panel}).TransformPoint(new Point(0, 0));"));
+        for (var, x, y) in follow {
+            wrap.post.push(format!("{i2}Canvas.SetLeft({var}, {} - {origin}.X);", num(*x)));
+            wrap.post.push(format!("{i2}Canvas.SetTop({var}, {} - {origin}.Y);", num(*y)));
+        }
+        wrap.post.push(format!("{i1}}}"));
+        wrap.post.push("};".into());
         wrap
     }
 

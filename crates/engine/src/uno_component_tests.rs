@@ -149,6 +149,33 @@ fn a_wrapping_component_named_like_the_toolkit_panel_never_hides_it() {
     assert!(cs.contains("    public FlexPanelComponent(") && cs.contains("= new FlexPanel()"), "{cs}");
     let i = idv(&ex(&mut s, "instance.create", json!({"component": c, "x": 200, "y": 0})));
     assert_eq!(usage(&mut s, i), "new FlexPanelComponent()\n");
+    // Nor the types the code of a wrapping layout's children names.
+    for (k, name) in ["DependencyProperty", "Point", "UIElement"].into_iter().enumerate() {
+        let f = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 200 + 150 * k, "width": 100, "height": 100, "name": name})));
+        let c = idv(&ex(&mut s, "component.create", json!({"ids": [f]})));
+        let cs = code(&mut s, c, "uno");
+        assert!(cs.contains(&format!("public sealed partial class {name}Component : UserControl")), "{cs}");
+    }
+}
+
+#[test]
+fn slot_content_filling_a_wrapping_slot_brings_the_toolkit_using_line() {
+    let mut s = Session::new();
+    let chip_frame = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 400, "width": 40, "height": 20, "name": "Chip"})));
+    let chip = idv(&ex(&mut s, "component.create", json!({"ids": [chip_frame]})));
+    let f = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 300, "height": 200, "name": "Panel"})));
+    let content = idv(&ex(&mut s, "frame.create", json!({"x": 10, "y": 10, "width": 280, "height": 180, "parent": f, "name": "Content"})));
+    ex(&mut s, "node.set", json!({"id": content, "props": {"layout": "horizontal", "wrap": true}}));
+    let panel = idv(&ex(&mut s, "component.create", json!({"ids": [f]})));
+    ex(&mut s, "component.makeSlot", json!({"id": content}));
+    // A screen without auto layout: the panel is a call, so no `FlexPanel` is constructed in it.
+    let screen = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 600, "width": 400, "height": 300, "name": "Screen"})));
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": panel, "x": 0, "y": 0, "parent": screen})));
+    let inserted = idv(&ex(&mut s, "instance.slotInsert", json!({"id": i, "slot": "Content", "component": chip, "replace": true})));
+    ex(&mut s, "node.set", json!({"id": inserted, "props": {"sizingH": "fill"}}));
+    let cs = code(&mut s, screen, "uno");
+    assert!(cs.contains(".FlexPanel(grow: 1)") && !cs.contains("new FlexPanel("), "{cs}");
+    assert_eq!(cs.matches("using Uno.Toolkit.UI;\n").count(), 1, "{cs}");
 }
 
 #[test]
@@ -246,6 +273,10 @@ else
     assert!(call.contains("return [chip2Stack, chip4Stack];"), "{call}");
     for (var, left) in [("chip", 3), ("chip3", 10), ("chip5", 6)] {
         assert!(call.contains(&format!("var {var} = new Chip()\n        .Canvas(left: {left}, top: 4)")), "{var}: {call}");
+    }
+    // Kept at their offsets from the slot as its lines reflow.
+    for (var, x) in [("chip", 3), ("chip3", 10), ("chip5", 50)] {
+        assert!(call.contains(&format!("Canvas.SetLeft({var}, {x} - ")) && call.contains(&format!("Canvas.SetTop({var}, 4 - ")), "{var}: {call}");
     }
     assert!(!call.contains("not mapped"), "{call}");
 

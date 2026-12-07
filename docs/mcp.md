@@ -2367,7 +2367,8 @@ permissions: without it nothing is downloaded); `plugin.directory.publish {path 
   space between when the lines are spread); a filling child is `.FlexPanel(grow: 1, alignSelf: FlexAlignItems.Stretch)`. The children
   that ignore the layout take no place in its lines and keep their paint order: each goes with the child in the lines that paints just
   under it (below them all, the lowest), which becomes a `Grid` in its place in the line (taking its attached calls) holding that child
-  and a `Canvas` over it (under it for the lowest) with the other at `.Canvas(left:, top:)`, its offset from that child. With no child in
+  and a `Canvas` over it (under it for the lowest) with the other at `.Canvas(left:, top:)`, its offset from that child; a `LayoutUpdated` handler on the `Grid` keeps it at its offset
+  from the frame (less where the `Grid` sits in the panel) when the lines reflow. With no child in
   the lines they go in a `Canvas` over the panel, both in a `Grid`. Slot content passed in is placed the same way; a wrapping slot always
   has the `Canvas` over its panel, and content placed on a canvas (`Canvas.Left` set) goes there instead of in the lines. Children are sized per axis: fixed writes `Width` /
   `Height`, hug writes none, fill stretches with `.AutoLayout(primaryAlignment:, counterAlignment:)`, `MinWidth` / `MaxWidth` / `MinHeight`
