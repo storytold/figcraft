@@ -357,6 +357,59 @@ fn rebind_bar(app: &mut FigApp, ui: &mut Ui, t: &Tokens, platform: Platform) {
     ui.add_space(6.0);
 }
 
+/// The name a shortcuts file is offered under.
+const FILE_NAME: &str = "figcraft-shortcuts.json";
+
+/// Save the user's own keys to a file they pick (`pref.shortcutsExport`), or as a download where
+/// the platform saves that way.
+pub(crate) fn save(app: &mut FigApp) {
+    if app.services.downloads() {
+        let Some(r) = app.run("pref.shortcutsExport", json!({})) else { return };
+        if app.services.download(FILE_NAME, r["text"].as_str().unwrap_or_default().as_bytes()) {
+            app.toast(trf("Exported {file}", &[("file", &FILE_NAME)]));
+        } else {
+            app.toast(trf("Couldn't download {name}", &[("name", &FILE_NAME)]));
+        }
+        return;
+    }
+    app.pick_save(tr("Save shortcuts"), FILE_NAME, &["json"], |app, p| {
+        if app.run("pref.shortcutsExport", json!({"path": p.to_string_lossy()})).is_some() {
+            let file = p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+            app.toast(trf("Exported {file}", &[("file", &file)]));
+        }
+    });
+}
+
+/// What `pref.shortcutsImport` takes for a picked file: its path, or its contents where the
+/// platform hands over contents. `None`: the contents aren't text.
+fn import_params(file: &serde_json::Value) -> Option<serde_json::Value> {
+    use base64::Engine as _;
+    if let Some(path) = file["path"].as_str() {
+        return Some(json!({"path": path}));
+    }
+    let bytes = base64::engine::general_purpose::STANDARD.decode(file["data"].as_str()?).ok()?;
+    Some(json!({"shortcuts": String::from_utf8(bytes).ok()?}))
+}
+
+/// Load the keys of a shortcuts file the user picks in place of their own (`pref.shortcutsImport`).
+pub(crate) fn load(app: &mut FigApp) {
+    app.pick_file(tr("Load shortcuts"), &["json"], false, |app, file| {
+        let Some(params) = import_params(&file) else {
+            let name = file["name"].as_str().unwrap_or(FILE_NAME).to_string();
+            app.show_error(crate::services::unreadable(&name));
+            return;
+        };
+        let Some(r) = app.run("pref.shortcutsImport", params) else { return };
+        app.ui.shortcut_rebind = None;
+        let skipped = r["warnings"].as_array().map_or(0, Vec::len);
+        let mut msg = tr("Shortcuts loaded").to_string();
+        if skipped > 0 {
+            msg = format!("{msg} {}", i18n::trn("({n} warnings: some entries were skipped)", skipped, &[]));
+        }
+        app.toast(msg);
+    });
+}
+
 pub fn show(app: &mut FigApp, ctx: &Context) {
     if !app.ui.shortcuts_panel {
         app.ui.shortcut_rebind = None;
@@ -395,6 +448,12 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                 {
                     app.ui.shortcut_rebind = None;
                     app.toast(tr("Shortcuts reset to their defaults"));
+                }
+                if crate::widgets::button(ui, tr("Load…"), false, true).on_hover_text(tr("Load shortcuts from a file")).clicked() {
+                    load(app);
+                }
+                if crate::widgets::button(ui, tr("Save…"), false, true).on_hover_text(tr("Save your shortcuts to a file")).clicked() {
+                    save(app);
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     grip(ui, &t);
