@@ -82,6 +82,13 @@ impl Menu {
         Self(self.0.id(id))
     }
 
+    /// Opened from the keyboard (Shift+F10 or the Menu key on its anchor): open now, below
+    /// `anchor` instead of at the pointer, which may be anywhere.
+    pub fn open_below(self, open: bool, anchor: Rect) -> Self {
+        let set = open.then_some(egui::SetOpenCommand::Bool(true));
+        Self(self.0.open_memory(set).anchor(anchor).align(egui::RectAlign::BOTTOM_START))
+    }
+
     pub fn close_behavior(self, behavior: egui::PopupCloseBehavior) -> Self {
         Self(self.0.close_behavior(behavior))
     }

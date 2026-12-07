@@ -86,6 +86,58 @@ fn agent_requests_reach_the_window_confined_to_the_agent_folders() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// Rule 18: a request that carries the roots `figcraft-cli mcp` was given runs only while the folders
+// the forwarder confines it to lie inside them, checked with the very roots it then runs under; it
+// reaches the window with its own parameters.
+#[test]
+fn a_request_runs_only_inside_the_roots_its_sender_was_given() {
+    use figcraft_engine::file_access::wrap_within;
+    let dir = folder("within");
+    let (inside, outside) = (dir.join("in"), dir.join("out"));
+    for f in [&inside, &outside] {
+        std::fs::create_dir_all(f).unwrap();
+    }
+    let at = |f: &Path| [f.display().to_string()];
+    let queue: Queue = Arc::default();
+    let agent = Arc::new(Roots::new(&at(&inside), &at(&inside)).unwrap());
+    let (requests, from_link) = mpsc::channel();
+    let _forwarding = control_server::forward_agents(
+        from_link,
+        move || Some(agent.clone()),
+        queue.clone(),
+        Arc::new(Mutex::new(None)),
+        Arc::new(EventLog::default()),
+    )
+    .unwrap();
+    let send = |given: &Path| {
+        let roots = Roots::new(&at(given), &at(given)).unwrap();
+        let (request, reply) = control_server::AgentRequest::new("ui.inspect", wrap_within(json!({"x": 1}), &roots.to_json()));
+        requests.send(request.with_deadline()).unwrap();
+        reply
+    };
+
+    let refused = send(&outside).recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert!(queue.lock().unwrap().is_empty(), "nothing reached the window");
+
+    // The folders that come with a request are taken by name, never looked up: `in/..` names `dir`
+    // only through the disk, so it is refused.
+    let dotted = inside.join("..").display().to_string();
+    let named = json!({"read": [dotted], "write": [dotted]});
+    let (request, reply) = control_server::AgentRequest::new("ui.inspect", wrap_within(json!({"x": 1}), &named));
+    requests.send(request.with_deadline()).unwrap();
+    let refused = reply.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert!(queue.lock().unwrap().is_empty(), "nothing reached the window");
+
+    let reply = send(&dir);
+    let asked = queued(&queue);
+    assert_eq!(asked.params, json!({"x": 1}), "the request's own parameters");
+    asked.reply.send(ControlReply { id: asked.id.clone(), result: Ok(json!({"from": "window"})) }).unwrap();
+    assert_eq!(reply.recv_timeout(Duration::from_secs(10)).unwrap()["result"]["from"], "window");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn control_folder() -> Option<PathBuf> {
     Some(std::env::temp_dir().join(format!("figcraft-agents-port-{}", std::process::id())))
 }
@@ -109,4 +161,22 @@ fn a_second_launch_on_a_taken_port_keeps_the_first_ones_token() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), token, "the running app's token stays");
     first.stop();
     let _ = std::fs::remove_dir_all(control_folder().unwrap());
+}
+
+// `wait_for_changes` (`events.poll`) comes wrapped with the CLI's roots like every other call; the
+// forwarder reads its own parameters from inside, so an unknown topic is still refused.
+#[test]
+fn a_wrapped_event_poll_keeps_its_parameters() {
+    use figcraft_engine::file_access::wrap_within;
+    let (requests, from_link) = mpsc::channel();
+    let _forwarding =
+        control_server::forward_agents(from_link, || None, Arc::default(), Arc::new(Mutex::new(None)), Arc::new(EventLog::default())).unwrap();
+    let poll = |topics: serde_json::Value| {
+        let params = wrap_within(json!({"topics": topics, "timeoutMs": 0}), &json!({"read": [], "write": []}));
+        let (request, reply) = control_server::AgentRequest::new("events.poll", params);
+        requests.send(request.with_deadline()).unwrap();
+        reply.recv_timeout(Duration::from_secs(10)).unwrap()
+    };
+    assert_eq!(poll(json!(["nope"]))["ok"], false, "the topics inside the wrapping were read");
+    assert_eq!(poll(json!([]))["ok"], true);
 }

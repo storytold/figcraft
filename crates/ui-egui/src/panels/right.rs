@@ -479,18 +479,26 @@ fn label_hover(resp: egui::Response, named: Option<&Node>, shown: &str, label: &
     }
 }
 
+/// The header's name: the named component or set, else the selection's type ("Frame", "Frames"),
+/// else Mixed.
+fn header_label(doc: &Document, sel: &[NodeId], named: Option<(&Node, Icon)>) -> String {
+    if let Some((n, _)) = named {
+        return n.name.clone();
+    }
+    match common(doc, sel, |n| n.kind.label()) {
+        Some(l) if sel.len() == 1 => tr(l).to_string(),
+        // The plural ("Frames") is a key of its own.
+        Some(l) => tr(&format!("{l}s")).to_string(),
+        None => tr("Mixed").into(),
+    }
+}
+
 /// Draw the selection header: type name (or Mixed), frame/group conversion, orientation
 /// swap and frame presets, component/mask/boolean quick actions, and instance details.
 fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
     let t = Tokens::get(ui.ctx());
     let named = named_component(doc, sel);
-    let label = match common(doc, sel, |n| n.kind.label()) {
-        _ if named.is_some() => named.map(|(n, _)| n.name.clone()).unwrap_or_default(),
-        Some(l) if sel.len() == 1 => tr(l).to_string(),
-        // The plural ("Frames") is a key of its own.
-        Some(l) => tr(&format!("{l}s")).to_string(),
-        None => tr("Mixed").into(),
-    };
+    let label = header_label(doc, sel, named);
     let is_frame = sel.len() == 1 && sel.first().and_then(|i| doc.node(*i)).is_some_and(|n| matches!(n.kind, NodeKind::Frame));
     // Frames and groups convert into each other from the type menu.
     let is_group = !sel.is_empty() && crate::selection_cache::every(doc, sel, |n| matches!(n.kind, NodeKind::Group));
