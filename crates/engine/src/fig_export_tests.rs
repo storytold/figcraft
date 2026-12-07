@@ -136,6 +136,48 @@ fn edited_template_saved_as_fig_opens_with_the_edits() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// #2045: a text bound to a property of a component nested in another (a Button's label inside a
+/// Toolbar) and then edited directly in a Toolbar instance keeps the edit through a `.fig` save,
+/// open and rebuild; the Toolbar instance left alone keeps the value the Toolbar main gives.
+#[test]
+fn an_edited_text_in_a_nested_instance_survives_a_fig_round_trip() {
+    let mut s = Session::empty();
+    s.execute("file.new", &json!({})).unwrap();
+    let card = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 120, "height": 60})).unwrap());
+    let label = id(&s.execute("text.create", &json!({"text": "Label", "x": 10, "y": 10, "parent": card})).unwrap());
+    let button = id(&s.execute("component.create", &json!({"ids": [card]})).unwrap());
+    s.execute("component.addProperty", &json!({"id": button, "name": "Title", "type": "text", "default": "Label", "layer": label})).unwrap();
+    let bar = id(&s.execute("frame.create", &json!({"x": 0, "y": 200, "width": 200, "height": 100})).unwrap());
+    let nested = id(&s.execute("instance.create", &json!({"component": button, "x": 10, "y": 210, "parent": bar})).unwrap());
+    s.execute("instance.setProperties", &json!({"ids": [nested], "properties": {"Title": "Save"}})).unwrap();
+    let toolbar = id(&s.execute("component.create", &json!({"ids": [bar]})).unwrap());
+    let edited = id(&s.execute("instance.create", &json!({"component": toolbar, "x": 300, "y": 200})).unwrap());
+    s.execute("instance.create", &json!({"component": toolbar, "x": 300, "y": 400})).unwrap();
+    let text = {
+        let doc = s.doc().unwrap();
+        doc.subtree(figcraft_doc::NodeId(edited)).into_iter().find(|i| doc.node(*i).is_some_and(|n| n.kind.text().is_some())).unwrap().0
+    };
+    s.execute("node.set", &json!({"id": text, "props": {"characters": "Edited"}})).unwrap();
+    let texts = |doc: &Document| -> Vec<String> {
+        doc.nodes().filter_map(|n| n.kind.text().map(|t| t.characters.clone())).collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+    };
+    assert_eq!(texts(s.doc().unwrap()), ["Edited", "Label", "Save"]);
+    let before = shown(s.doc().unwrap());
+    let path = temp("nested-edit.fig");
+    s.execute("file.saveAs", &json!({"path": path.to_string_lossy()})).unwrap();
+    let mut reopened = Session::empty();
+    reopened.execute("file.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(shown(reopened.doc().unwrap()), before);
+    let mut rebuilt = reopened.doc().unwrap().clone();
+    let insts: Vec<_> =
+        rebuilt.nodes().filter(|n| matches!(n.kind, NodeKind::Instance { .. })).map(|n| (rebuilt.ancestors(n.id).len(), n.id)).collect();
+    for (_, i) in insts {
+        crate::components::sync_instance(&mut rebuilt, i);
+    }
+    assert_eq!(shown(&rebuilt), before);
+    let _ = std::fs::remove_file(&path);
+}
+
 /// #2045: only a `.fig` file marks an instance layer without its main's binding as edited. A REST
 /// API file that doesn't list an instance layer's bindings opens with the layer still following
 /// the instance's property.
