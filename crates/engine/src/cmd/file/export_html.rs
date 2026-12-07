@@ -1,7 +1,9 @@
 //! A prototype as one self-contained HTML file (#2886): every visible top-level frame of a page as
 //! an embedded image, its click interactions as links. It opens from a local or network folder in
 //! any browser, offline. Screens switch through the URL fragment (`:target`), so the browser's
-//! own back and forward buttons and the "Back" action walk the screens shown.
+//! own back and forward buttons and the "Back" action walk the screens shown. Mouse enter and mouse
+//! leave follow their link when the pointer enters or leaves the hotspot; while hovering shows its
+//! screen over the current one until the pointer leaves the hotspot's place, without a history entry.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -18,7 +20,64 @@ const MAX_SIDE: f64 = 8192.0;
 
 /// Screen links mark the history entry they make, so Back never leaves the prototype for the page
 /// it was opened from (that entry, and a `#s…` URL followed from elsewhere, carry no mark).
-const NAV_SCRIPT: &str = "document.addEventListener('click',e=>{const a=e.target.closest('a[href^=\"#s\"]');if(a){e.preventDefault();if(a.hash!==location.hash){location.hash=a.hash;history.replaceState(1,'')}}})";
+/// Hotspots' `data-enter` and `data-leave` links (`#s…`, `back` or a web link, `-blank` for a new
+/// tab) follow the pointer entering and leaving them. `data-hover` shows its screen (class `hov`)
+/// while the pointer stays where the hotspot was; leaving the window or any screen change ends it.
+const NAV_SCRIPT: &str = concat!(
+    "const go=(t,b)=>{if(t==='back'){if(history.state)history.back()}",
+    "else if(t[0]==='#'){if(t!==location.hash){location.hash=t;history.replaceState(1,'')}}",
+    "else if(b)window.open(t,'_blank','noopener');else location.href=t};",
+    "document.addEventListener('click',e=>{const a=e.target.closest('a[href^=\"#s\"]');if(a){e.preventDefault();go(a.hash)}});",
+    "let h=null;const unhover=()=>{if(h){h.s.classList.remove('hov');document.body.classList.remove('h');h=null}};",
+    "document.querySelectorAll('.s a').forEach(a=>{const d=a.dataset;",
+    "a.addEventListener('pointerenter',()=>{if(d.hover&&!h){const s=document.querySelector(d.hover);",
+    "if(s){h={a,r:a.getBoundingClientRect(),s};s.classList.add('hov');document.body.classList.add('h')}}",
+    "if(d.enter)go(d.enter,'enterBlank'in d)});",
+    "a.addEventListener('pointerleave',()=>{if(d.leave&&!(h&&h.a===a))go(d.leave,'leaveBlank'in d)})});",
+    "document.addEventListener('pointermove',e=>{if(h){const r=h.r;",
+    "if(e.clientX<r.left||e.clientX>=r.right||e.clientY<r.top||e.clientY>=r.bottom)unhover()}});",
+    "document.documentElement.addEventListener('pointerleave',unhover);addEventListener('hashchange',unhover)"
+);
+
+/// The trigger a hotspot's link answers to in the exported page.
+#[derive(Clone, Copy, PartialEq)]
+enum On {
+    Click,
+    Enter,
+    Leave,
+    Hover,
+}
+
+impl On {
+    fn of(t: &Trigger) -> Option<On> {
+        match t {
+            Trigger::OnClick | Trigger::MouseDown | Trigger::MouseUp => Some(On::Click),
+            Trigger::MouseEnter => Some(On::Enter),
+            Trigger::MouseLeave => Some(On::Leave),
+            Trigger::OnHover => Some(On::Hover),
+            _ => None,
+        }
+    }
+
+    /// The name of the `data-` attribute holding the link (clicks use `href`).
+    fn attr(self) -> &'static str {
+        match self {
+            On::Click => "href",
+            On::Enter => "enter",
+            On::Leave => "leave",
+            On::Hover => "hover",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            On::Click => "a click",
+            On::Enter => "a mouse enter",
+            On::Leave => "a mouse leave",
+            On::Hover => "a while hovering",
+        }
+    }
+}
 
 /// What one hotspot does in the exported page.
 enum Link {
@@ -66,18 +125,34 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
             base64::engine::general_purpose::STANDARD.encode(png)
         );
         for (node, r) in crate::proto_run::hotspots(&doc, frame) {
-            let Some(link) = link_of(&doc, node, &index, &mut left_out) else { continue };
-            let href = match &link {
-                Link::Screen(j) => format!("#s{j}"),
-                // Only entries the page's own links made (see the script) go back to another screen.
-                Link::Back => "javascript:if(history.state)history.back()".into(),
-                Link::Url { url, .. } => attr_escape(url),
-            };
-            let target = if matches!(link, Link::Url { new_tab: true, .. }) { " target=\"_blank\" rel=\"noopener noreferrer\"" } else { "" };
+            let links = links_of(&doc, node, &index, &mut left_out);
+            if links.is_empty() {
+                continue;
+            }
+            let mut attrs = String::new();
+            for (on, link) in &links {
+                let name = on.attr();
+                let _ = match (on, link) {
+                    (On::Click, Link::Screen(j)) => write!(attrs, " href=\"#s{j}\""),
+                    // Only entries the page's own links made (see the script) go back to another screen.
+                    (On::Click, Link::Back) => write!(attrs, " href=\"javascript:if(history.state)history.back()\""),
+                    (On::Click, Link::Url { url, new_tab }) => write!(
+                        attrs,
+                        " href=\"{}\"{}",
+                        attr_escape(url),
+                        if *new_tab { " target=\"_blank\" rel=\"noopener noreferrer\"" } else { "" }
+                    ),
+                    (_, Link::Screen(j)) => write!(attrs, " data-{name}=\"#s{j}\""),
+                    (_, Link::Back) => write!(attrs, " data-{name}=\"back\""),
+                    (_, Link::Url { url, new_tab }) => {
+                        write!(attrs, " data-{name}=\"{}\"{}", attr_escape(url), if *new_tab { format!(" data-{name}-blank") } else { String::new() })
+                    }
+                };
+            }
             let pct = |v: f64, of: f64| v / of * 100.0;
             let _ = write!(
                 s,
-                "<a href=\"{href}\"{target} aria-label=\"{}\" style=\"left:{:.3}%;top:{:.3}%;width:{:.3}%;height:{:.3}%\"></a>",
+                "<a{attrs} aria-label=\"{}\" style=\"left:{:.3}%;top:{:.3}%;width:{:.3}%;height:{:.3}%\"></a>",
                 attr_escape(&doc.get(node)?.name),
                 pct(r.x0 - area.x0, w),
                 pct(r.y0 - area.y0, h),
@@ -95,7 +170,7 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
         "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><style>\
          html,body{{margin:0;height:100%}}body{{display:flex;align-items:center;justify-content:center;overflow:hidden;background:{}}}\
          .s{{display:none;position:relative;flex:none}}.s:target,.start{{display:block}}.s:target~.start{{display:none}}\
-         .s img{{display:block;width:100%;height:100%}}.s a{{position:absolute}}.s a:focus-visible{{outline:2px solid #0d99ff;outline-offset:2px}}\
+         .s img{{display:block;width:100%;height:100%}}body.h .s{{display:none!important}}body.h .s.hov{{display:block!important}}.s a{{position:absolute}}.s a:focus-visible{{outline:2px solid #0d99ff;outline-offset:2px}}\
          </style></head><body>{body}<script>{NAV_SCRIPT}</script></body></html>",
         attr_escape(&doc.name),
         background.to_css_hex()
@@ -103,15 +178,17 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
     Ok((html, frames.len(), left_out.into_iter().collect()))
 }
 
-/// The link a hotspot's click makes: its first click interaction's first navigate, back or open
-/// link action. What the page can't play goes into `left_out`.
-fn link_of(doc: &Document, node: NodeId, index: &HashMap<NodeId, usize>, left_out: &mut BTreeSet<String>) -> Option<Link> {
-    let mut link = None;
-    for it in &doc.node(node)?.interactions {
-        if !matches!(it.trigger, Trigger::OnClick | Trigger::MouseDown | Trigger::MouseUp) {
+/// The links a hotspot makes, at most one per trigger: for each of click (or mouse down / up),
+/// mouse enter, mouse leave and while hovering, its first interaction's first navigate, back or
+/// open link action (while hovering: navigate only). What the page can't play goes into `left_out`.
+fn links_of(doc: &Document, node: NodeId, index: &HashMap<NodeId, usize>, left_out: &mut BTreeSet<String>) -> Vec<(On, Link)> {
+    let mut links: Vec<(On, Link)> = Vec::new();
+    let Some(n) = doc.node(node) else { return links };
+    for it in &n.interactions {
+        let Some(on) = On::of(&it.trigger) else {
             left_out.insert(format!("\u{201c}{}\u{201d} interactions", trigger_kind(&it.trigger)));
             continue;
-        }
+        };
         if it.delay_secs() > 0.0 {
             left_out.insert("delays (links act at once)".into());
         }
@@ -132,8 +209,16 @@ fn link_of(doc: &Document, node: NodeId, index: &HashMap<NodeId, usize>, left_ou
                         }
                     }
                 }
+                Action::Back | Action::OpenUrl { .. } if on == On::Hover => {
+                    left_out.insert("back and open link while hovering (it shows a frame)".into());
+                    None
+                }
                 Action::Back => Some(Link::Back),
-                Action::OpenUrl { url, new_tab } if is_web_link(url) => Some(Link::Url { url: url.clone(), new_tab: *new_tab }),
+                Action::OpenUrl { url, new_tab: true } if is_web_link(url) && on != On::Click => {
+                    left_out.insert("new tabs from mouse enter or leave (browsers may block them as pop-ups)".into());
+                    Some(Link::Url { url: url.clone(), new_tab: true })
+                }
+                Action::OpenUrl { url, new_tab } if is_web_link(url) =>Some(Link::Url { url: url.clone(), new_tab: *new_tab }),
                 Action::OpenUrl { .. } => {
                     left_out.insert("links that aren't http, https or mailto".into());
                     None
@@ -143,16 +228,15 @@ fn link_of(doc: &Document, node: NodeId, index: &HashMap<NodeId, usize>, left_ou
                     None
                 }
             };
-            match (&link, found) {
-                (None, found) => link = found,
-                (Some(_), Some(_)) => {
-                    left_out.insert("a click's links after its first".into());
-                }
-                (Some(_), None) => {}
+            let Some(found) = found else { continue };
+            if links.iter().any(|(o, _)| *o == on) {
+                left_out.insert(format!("{}'s links after its first", on.name()));
+            } else {
+                links.push((on, found));
             }
         }
     }
-    link
+    links
 }
 
 /// Only links a browser opens as a page or mail: never `javascript:` or `file:` from a document.

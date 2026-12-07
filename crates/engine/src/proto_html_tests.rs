@@ -32,7 +32,7 @@ fn clicks_become_links_between_screens_and_the_rest_is_reported() {
     );
     ex(&mut s, "proto.interaction.add", json!({"id": back, "action": {"type": "back"}}));
     ex(&mut s, "proto.interaction.add", json!({"id": bad, "action": {"type": "openUrl", "url": "javascript:alert(1)"}}));
-    ex(&mut s, "proto.interaction.add", json!({"id": a, "trigger": {"type": "onHover"}, "action": {"type": "navigate", "dest": b}}));
+    ex(&mut s, "proto.interaction.add", json!({"id": a, "trigger": {"type": "onPress"}, "action": {"type": "navigate", "dest": b}}));
     ex(&mut s, "proto.flow.add", json!({"start": b}));
 
     let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
@@ -47,7 +47,83 @@ fn clicks_become_links_between_screens_and_the_rest_is_reported() {
     assert!(html.find("id=\"s1\"").unwrap() > html.find("id=\"s0\"").unwrap(), "the start screen comes last, after the screens that hide it");
     assert!(home.contains("data:image/png;base64,"), "the screen's image is inside the file");
     let warnings = r["warnings"].to_string();
-    assert!(warnings.contains("While hovering") && warnings.contains("http") && warnings.contains("after its first"), "{warnings}");
+    assert!(warnings.contains("While pressing") && warnings.contains("http") && warnings.contains("after its first"), "{warnings}");
+}
+
+#[test]
+fn mouse_enter_leave_and_hover_follow_the_pointer() {
+    let mut s = Session::new();
+    let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 200})));
+    let b = idv(&ex(&mut s, "frame.create", json!({"x": 200, "y": 0, "width": 100, "height": 200})));
+    let enter = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20, "parent": a})));
+    let leave = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 50, "width": 20, "height": 20, "parent": a})));
+    let hover = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 90, "width": 20, "height": 20, "parent": a})));
+    let web = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20, "parent": b})));
+    ex(&mut s, "proto.interaction.add", json!({"id": enter, "trigger": {"type": "mouseEnter"}, "action": {"type": "navigate", "dest": b}}));
+    ex(&mut s, "proto.interaction.add", json!({"id": enter, "action": {"type": "openUrl", "url": "https://example.com/click"}}));
+    ex(&mut s, "proto.interaction.add", json!({"id": leave, "trigger": {"type": "mouseLeave"}, "action": {"type": "back"}}));
+    ex(&mut s, "proto.interaction.add", json!({"id": hover, "trigger": {"type": "onHover"}, "action": {"type": "navigate", "dest": b}}));
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": web, "trigger": {"type": "mouseEnter"}, "action": {"type": "openUrl", "url": "https://example.com/?a=1&b=2"}}),
+    );
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": web, "trigger": {"type": "mouseLeave"}, "action": {"type": "openUrl", "url": "javascript:alert(1)"}}),
+    );
+
+    let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
+    let html = html_of(&r);
+    let (home, details) = (screen(&html, 0), screen(&html, 1));
+    assert!(
+        home.contains("<a data-enter=\"#s1\" href=\"https://example.com/click\" target=\"_blank\""),
+        "a layer's click and mouse enter share its hotspot: {home}"
+    );
+    assert!(home.contains("<a data-leave=\"back\""), "mouse leave goes back, without a click link");
+    assert!(home.contains("<a data-hover=\"#s1\""), "while hovering shows the other screen");
+    assert!(details.contains("data-enter=\"https://example.com/?a=1&amp;b=2\""), "web links on mouse enter, escaped");
+    assert!(!details.contains("data-leave") && !html.contains("javascript:alert"), "only web links leave the prototype");
+    for js in ["pointerenter", "pointerleave", "dataset", "classList.add('hov')"] {
+        assert!(html.contains(js), "the script follows the pointer: {js}");
+    }
+    let warnings = r["warnings"].to_string();
+    for w in ["While hovering", "Mouse enter", "Mouse leave"] {
+        assert!(!warnings.contains(w), "{w} is exported: {warnings}");
+    }
+    assert!(warnings.contains("http"), "{warnings}");
+}
+
+#[test]
+fn hover_triggers_report_what_they_cannot_play() {
+    let mut s = Session::new();
+    let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 200})));
+    let b = idv(&ex(&mut s, "frame.create", json!({"x": 200, "y": 0, "width": 100, "height": 200})));
+    let back = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20, "parent": a})));
+    let late = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 50, "width": 20, "height": 20, "parent": a})));
+    let tab = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 90, "width": 20, "height": 20, "parent": a})));
+    ex(&mut s, "proto.interaction.add", json!({"id": back, "trigger": {"type": "onHover"}, "action": {"type": "back"}}));
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": late, "trigger": {"type": "mouseLeave"}, "delayMs": 300, "actions": [{"type": "navigate", "dest": b}, {"type": "back"}]}),
+    );
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": tab, "trigger": {"type": "mouseEnter"}, "action": {"type": "openUrl", "url": "https://example.com", "newTab": true}}),
+    );
+
+    let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
+    let home = screen(&html_of(&r), 0).to_string();
+    assert!(!home.contains("data-hover"), "while hovering only shows frames");
+    assert!(home.contains("<a data-leave=\"#s1\""), "a delayed mouse leave acts at once");
+    assert!(home.contains("data-enter=\"https://example.com\" data-enter-blank"), "a new tab stays a new tab");
+    let warnings = r["warnings"].to_string();
+    for w in ["while hovering (it shows a frame)", "delays", "a mouse leave's links after its first", "pop-ups"] {
+        assert!(warnings.contains(w), "{w}: {warnings}");
+    }
 }
 
 #[test]
