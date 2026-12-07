@@ -235,10 +235,11 @@ impl<'s> TextProps<'s> {
             self.consumed.insert(key.to_string(), def);
         }
         // A record that carries an assignment list is kept even when the list is empty or assigns
-        // no text: an outer instance's override row replaces the nested instance's list as a whole.
+        // no text: an outer instance's override row replaces the nested instance's list as a whole,
+        // and a later row for the same copy replaces an earlier one.
         if let Some(list) = n.get("componentPropAssignments") {
-            let values = list.list().iter().filter_map(|a| Some((a.get("defID").and_then(origin)?, rich_in(a, 0)?)));
-            self.assigned.entry(key.to_string()).or_default().extend(values);
+            let values = list.list().iter().filter_map(|a| Some((a.get("defID").and_then(origin)?, rich_in(a, 0)?))).collect();
+            self.assigned.insert(key.to_string(), values);
         }
     }
 

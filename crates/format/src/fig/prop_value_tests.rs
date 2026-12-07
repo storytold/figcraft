@@ -448,8 +448,9 @@ fn an_override_removing_the_text_binding_keeps_the_layers_positions() {
 
 /// #2338: an outer instance's override row that clears a nested instance's assignments leaves
 /// the nested copy with the main's own text, and its positions, not the nested instance's value.
-#[test]
-fn an_outer_instance_clearing_nested_assignments_keeps_the_texts_positions() {
+/// The nested copy of outer instance 9:40 whose override `rows` target nested instance 9:31,
+/// which assigns "xyz" to the text the main's "H2O" (its "2" raised) reads.
+fn cleared_by(rows: Vec<Kv<'static>>) {
     use figcraft_doc::TextPosition::{None as Line, Superscript as Sup};
     let own = rich("H2O", &[0, 1, 0], &[(1, Some("SUPER"))]);
     let nested = vec![
@@ -467,25 +468,7 @@ fn an_outer_instance_clearing_nested_assignments_keeps_the_texts_positions() {
                 ),
             ],
         ),
-        node(
-            40,
-            "INSTANCE",
-            "Outer",
-            Some(2),
-            vec![(
-                "symbolData",
-                o(vec![
-                    ("symbolID", g(30)),
-                    (
-                        "symbolOverrides",
-                        Kv::Array(vec![o(vec![
-                            ("guidPath", o(vec![("guids", Kv::Array(vec![g(31)]))])),
-                            ("componentPropAssignments", Kv::Array(vec![])),
-                        ])]),
-                    ),
-                ]),
-            )],
-        ),
+        node(40, "INSTANCE", "Outer", Some(2), vec![("symbolData", o(vec![("symbolID", g(30)), ("symbolOverrides", Kv::Array(rows))]))]),
     ];
     let msg = two_text_props(own, nested);
     let (rest, _, _) = to_rest(&msg, "Synthetic", crate::rest::MAX_NODES);
@@ -497,4 +480,21 @@ fn an_outer_instance_clearing_nested_assignments_keeps_the_texts_positions() {
     let td = doc.node(inner.children[0]).and_then(|n| n.kind.text()).unwrap();
     let positions: Vec<_> = (0..td.char_count()).map(|i| td.position_of(td.style_at(i))).collect();
     assert_eq!(positions, [Line, Sup, Line]);
+}
+
+/// A row for nested instance 9:31 with the assignment list `list`.
+fn assignments_row(list: Vec<Kv<'static>>) -> Kv<'static> {
+    o(vec![("guidPath", o(vec![("guids", Kv::Array(vec![g(31)]))])), ("componentPropAssignments", Kv::Array(list))])
+}
+
+#[test]
+fn an_outer_instance_clearing_nested_assignments_keeps_the_texts_positions() {
+    cleared_by(vec![assignments_row(vec![])]);
+}
+
+/// A later row for the same copy replaces an earlier one, so its empty list clears the value.
+#[test]
+fn a_later_override_row_clearing_assignments_replaces_an_earlier_one() {
+    let earlier = o(vec![("defID", g(71)), ("value", o(vec![("textValue", rich("CO2", &[0, 0, 1], &[(1, Some("SUB"))]))]))]);
+    cleared_by(vec![assignments_row(vec![earlier]), assignments_row(vec![])]);
 }
