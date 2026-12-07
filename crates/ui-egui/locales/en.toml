@@ -863,6 +863,7 @@ name = "English"
 "Export frames and layers as PNG, JPG, SVG or PDF" = "Export frames and layers as PNG, JPG, SVG or PDF"
 "Export page as PNG" = "Export page as PNG"
 "Export settings" = "Export settings"
+"Export to folder…" = "Export to folder…"
 "Export variables" = "Export variables"
 "Export {name}" = "Export {name}"
 "Export {n} layers" = { one = "Export {n} layer", other = "Export {n} layers" }
@@ -2352,6 +2353,7 @@ name = "English"
 "{name}, online, open only to you" = "{name}, online, open only to you"
 "{name}, {kind}, {w} by {h}, selected" = "{name}, {kind}, {w} by {h}, selected"
 "{n} added" = { one = "{n} added", other = "{n} added" }
+"{n} assets couldn't be exported" = { one = "{n} asset couldn't be exported", other = "{n} assets couldn't be exported" }
 "{n} autosave versions" = { one = "{n} autosave version", other = "{n} autosave versions" }
 "{n} changed" = { one = "{n} changed", other = "{n} changed" }
 "{n} columns" = { one = "{n} column", other = "{n} columns" }

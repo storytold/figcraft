@@ -80,6 +80,7 @@ pub use dev::devcompare;
 pub use dev::devinspect;
 pub use dev::responsive;
 pub use dev::tailwind;
+pub use dev::uno_export;
 pub use dev::visual_compare;
 pub use extensions::plugin_directory;
 pub use extensions::plugins;
@@ -811,6 +812,8 @@ mod unknown_params_tests;
 mod uno_codegen_tests;
 #[cfg(test)]
 mod uno_component_tests;
+#[cfg(test)]
+mod uno_export_tests;
 #[cfg(test)]
 mod variable_edit_scope_tests;
 #[cfg(test)]
