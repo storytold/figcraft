@@ -604,7 +604,7 @@ fn template_grid(app: &mut FigApp, ui: &mut Ui, t: &Tokens, list: &[&Template]) 
         ui.with_layout(row_layout(ui), |ui| {
             for template in row {
                 let key = (template.id, dark);
-                if !thumbs.0.contains_key(&key) && ui.is_rect_visible(Rect::from_min_size(ui.cursor().min, vec2(CARD_W, CARD_H))) {
+                if !thumbs.0.contains_key(&key) && ui.is_rect_visible(next_card(ui)) {
                     if rendered {
                         // One a frame keeps the screen moving; the rest follow.
                         ui.ctx().request_repaint();
@@ -626,6 +626,14 @@ fn template_grid(app: &mut FigApp, ui: &mut Ui, t: &Tokens, list: &[&Template]) 
     {
         app.ui.home = false;
     }
+}
+
+/// Where the next card of a row goes: after the cursor's leading edge, its left (its right in a
+/// right-to-left row, whose cursor reaches out to minus infinity on the left).
+fn next_card(ui: &Ui) -> Rect {
+    let cursor = ui.cursor();
+    let x = if widgets::rtl(ui) { cursor.max.x - CARD_W } else { cursor.min.x };
+    Rect::from_min_size(pos2(x, cursor.min.y), vec2(CARD_W, CARD_H))
 }
 
 fn template_card(ui: &mut Ui, t: &Tokens, template: &Template, thumb: Option<&Thumb>) -> bool {

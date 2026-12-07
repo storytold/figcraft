@@ -349,6 +349,41 @@ fn the_inspect_panels_rows_mirror() {
     assert!(x("Width") > x("300"));
 }
 
+/// The Code section's row: the language's menu (120 wide) at the row's start, the units' (px or
+/// rem, 56 wide) after it; mirrored, both from the right, the units left of the language.
+#[test]
+fn the_inspect_code_controls_mirror() {
+    let (english, mirrored) = (inspect(false), inspect(true));
+    let lang = figcraft_engine::codegen::CodeLang::default().label();
+    // The fields of the code row: the filled boxes on the line of its units' label.
+    let controls = |shapes: &[egui::Shape], panel: std::ops::RangeInclusive<f32>| {
+        let y = text_rects(shapes, "px").into_iter().find(|r| panel.contains(&r.center().x)).expect("the units' label").center().y;
+        let field = |w: f32| {
+            shapes
+                .iter()
+                .filter_map(|s| match s {
+                    egui::Shape::Rect(r) if (r.rect.width() - w).abs() < 0.5 && r.rect.y_range().contains(y) => Some(r.rect),
+                    _ => None,
+                })
+                .find(|r| panel.contains(&r.center().x))
+                .unwrap_or_else(|| panic!("no {w}-wide field on the code row"))
+        };
+        (field(120.0), field(56.0))
+    };
+    let (en_lang, en_units) = controls(&english, (WINDOW_W - PANEL_DEFAULT)..=WINDOW_W);
+    let (rtl_lang, rtl_units) = controls(&mirrored, 0.0..=PANEL_DEFAULT);
+    for (en, rtl) in [(en_lang, rtl_lang), (en_units, rtl_units)] {
+        assert!((en.min.x - (WINDOW_W - rtl.max.x)).abs() <= 1.0, "{en:?} in English, {rtl:?} mirrored");
+        assert_eq!(en.min.y, rtl.min.y, "on the same line");
+    }
+    assert!(en_lang.max.x < en_units.min.x, "English: the language, then the units to its right");
+    assert!(rtl_units.max.x < rtl_lang.min.x, "mirrored: the units left of the language");
+    // Each label inside its own field.
+    for (shapes, field, text) in [(&english, en_lang, lang), (&mirrored, rtl_lang, lang), (&english, en_units, "px"), (&mirrored, rtl_units, "px")] {
+        assert!(text_rects(shapes, text).iter().any(|r| field.contains(r.center())), "{text:?} in {field:?}");
+    }
+}
+
 /// The home screen of a first run.
 fn first_run(mirrored: bool) -> Vec<egui::Shape> {
     let mut u = Ui::new(Session::empty());
@@ -372,6 +407,23 @@ fn the_home_screen_mirrors() {
     // Read from the right: the first card right of the second.
     let x = |t: &str| text_rects(&mirrored, t).into_iter().map(|r| r.center().x).fold(f32::MIN, f32::max);
     assert!(x("New design file") > x("New board") && x("Draw a frame") > x("Add auto layout") && x(first) > x(second));
+}
+
+/// The Templates section draws every card's picture in both directions: a mirrored row's cursor
+/// reaches out to minus infinity on the left, so where the next card goes is taken from its right.
+#[test]
+fn template_pictures_load_in_a_mirrored_grid() {
+    use crate::home::{Section, cached_thumbnails};
+    use figcraft_engine::templates::TEMPLATES;
+    for mirrored in [false, true] {
+        let mut u = Ui::new(Session::empty());
+        u.app.ui.mirrored = mirrored;
+        u.app.ui.home_view.section = Section::Templates;
+        for _ in 0..(TEMPLATES.len() + 12) {
+            u.frame(vec![]);
+        }
+        assert_eq!(cached_thumbnails(&u.ctx, false).len(), TEMPLATES.len(), "mirrored: {mirrored}, every card has its picture");
+    }
 }
 
 /// The home screen's recent files, as cards or as a list.
