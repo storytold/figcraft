@@ -1,0 +1,69 @@
+//! A large corner radius beside a small one is drawn whole while the two fit along their side
+//! (#3144): a 253 × 37.16 pill with radii 32, 32, 32, 4 keeps its top-left 32, past half its height.
+
+use figcraft_color::{Color, Paint};
+use figcraft_doc::{Document, NodeId, NodeKind};
+use figcraft_geom::{Affine, Point};
+
+use crate::draw::{clip_covers, in_box};
+use crate::{Options, Pixmap, View, render_view_single};
+
+/// The pill of the report on a white page, and its page.
+fn pill() -> (Document, NodeId, NodeId) {
+    let mut d = Document::new("pill");
+    let page = d.first_page().unwrap();
+    let f = d.create(page, NodeKind::Frame, "Pill", 0.0, 0.0, 253.0, 37.16).unwrap();
+    let n = d.get_mut(f).unwrap();
+    n.fills = vec![Paint::solid(Color::from_hex("FF9993").unwrap())];
+    n.corners.radii = [32.0, 32.0, 32.0, 4.0];
+    (d, page, f)
+}
+
+/// The first column of row `y` whose pixel is mostly the fill (its green well under the white's).
+fn first_filled(p: &Pixmap, y: u32) -> Option<u32> {
+    (0..p.width()).find(|x| p.data()[((y * p.width() + x) * 4 + 1) as usize] < 0xCC)
+}
+
+#[test]
+fn the_top_left_corner_keeps_its_radius_in_a_4x_render() {
+    let (d, page, _) = pill();
+    let v = View { origin: (0.0, 0.0), scale: 4.0, width: 1012, height: 149 };
+    let p = render_view_single(&d, page, &v, &Options { background: Some(Color::WHITE), ..Default::default() }).unwrap();
+    // On the top row (y = 0.125 units) a 32 circle starts 32 − √(32² − 31.875²) ≈ 29.2 units in,
+    // 117 pixels; clamped to half the height (18.58) it started at about 16.4, 66 pixels.
+    let top = first_filled(&p, 0).unwrap();
+    assert!((110..=122).contains(&top), "top row starts at pixel {top}");
+    // The bottom-left 4 is kept as it was: its row starts 4 − √(4² − 3.875²) ≈ 3 units in.
+    let bottom = first_filled(&p, 148).unwrap();
+    assert!((8..=16).contains(&bottom), "bottom row starts at pixel {bottom}");
+    // The right side's 32 + 32 doesn't fit its 37.16: both are scaled to half of it.
+    let right_top = (0..p.width()).rev().find(|x| p.data()[((p.width() + x) * 4 + 1) as usize] < 0xCC).unwrap();
+    assert!((940..=960).contains(&right_top), "top row on the right ends at pixel {right_top}");
+}
+
+#[test]
+fn clip_and_hit_tests_follow_the_full_corner() {
+    let (d, _, f) = pill();
+    let n = d.node(f).unwrap();
+    // (4, 4) is outside a 32 arc but was inside the 18.58 one.
+    assert!(!in_box(n, Point::new(4.0, 4.0)));
+    assert!(in_box(n, Point::new(12.0, 12.0)));
+    assert!(in_box(n, Point::new(3.0, 35.0)), "inside the small bottom-left corner");
+    assert!(!in_box(n, Point::new(0.5, 36.8)), "outside it");
+    assert!(!clip_covers(n, Affine::translate((-3.0, -3.0)), (2, 2)));
+    assert!(clip_covers(n, Affine::translate((-100.0, -10.0)), (20, 20)));
+}
+
+#[test]
+fn a_stroke_follows_the_full_corner() {
+    let (mut d, page, f) = pill();
+    let n = d.get_mut(f).unwrap();
+    n.fills.clear();
+    n.strokes = vec![Paint::solid(Color::from_hex("FF9993").unwrap())];
+    n.stroke.weight = 1.0;
+    n.stroke.align = figcraft_doc::StrokeAlign::Inside;
+    let v = View { origin: (0.0, 0.0), scale: 4.0, width: 1012, height: 149 };
+    let p = render_view_single(&d, page, &v, &Options { background: Some(Color::WHITE), ..Default::default() }).unwrap();
+    let top = first_filled(&p, 0).unwrap();
+    assert!((110..=122).contains(&top), "the stroke's top row starts at pixel {top}");
+}

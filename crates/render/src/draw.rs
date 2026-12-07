@@ -1766,11 +1766,11 @@ pub(crate) fn clip_covers(n: &Node, xf: Affine, size: (u32, u32)) -> bool {
     if !(det.is_finite() && det.abs() > 1e-12 && w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
         return false;
     }
-    let max_r = w.min(h) / 2.0;
     // Only a plain round corner is tested as its arc: every other kind cuts off more.
     let smooth = if n.corners.smoothing > 0.0 || !n.corners.smoothing.is_finite() || !n.corners.style.is_round() { 1.0 } else { 0.0 };
-    // Top-left, top-right, bottom-right, bottom-left: the corner and its radius.
-    let r = n.corners.radii.map(|r| if r.is_finite() { r.clamp(0.0, max_r) } else { max_r });
+    // Top-left, top-right, bottom-right, bottom-left: the corner and its radius, fitted as the
+    // shape fits them (a non-finite one counts as large, erring towards cutting off more).
+    let r = figcraft_geom::fit_radii(w, h, n.corners.radii.map(|r| if r.is_finite() { r } else { w.max(h) }));
     let corners = [(0.0, 0.0, r[0]), (w, 0.0, r[1]), (w, h, r[2]), (0.0, h, r[3])];
     let inside = |p: figcraft_geom::Point| {
         if !(p.x >= 0.0 && p.y >= 0.0 && p.x <= w && p.y <= h) {
@@ -1795,11 +1795,11 @@ pub(crate) fn in_box(n: &Node, p: figcraft_geom::Point) -> bool {
     if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 && p.x >= 0.0 && p.y >= 0.0 && p.x <= w && p.y <= h) {
         return false;
     }
-    let max_r = w.min(h) / 2.0;
     // Only a plain round corner is tested as its arc: every other kind cuts off more.
     let smooth = if n.corners.smoothing > 0.0 || !n.corners.smoothing.is_finite() || !n.corners.style.is_round() { 1.0 } else { 0.0 };
-    // Top-left, top-right, bottom-right, bottom-left: the corner and its radius.
-    let r = n.corners.radii.map(|r| if r.is_finite() { r.clamp(0.0, max_r) } else { max_r });
+    // Top-left, top-right, bottom-right, bottom-left: the corner and its radius, fitted as the
+    // shape fits them (a non-finite one counts as large, erring towards cutting off more).
+    let r = figcraft_geom::fit_radii(w, h, n.corners.radii.map(|r| if r.is_finite() { r } else { w.max(h) }));
     [(0.0, 0.0, r[0]), (w, 0.0, r[1]), (w, h, r[2]), (0.0, h, r[3])].iter().all(|(cx, cy, r)| {
         let (dx, dy) = ((p.x - cx).abs(), (p.y - cy).abs());
         let zone = r * (1.0 + smooth);

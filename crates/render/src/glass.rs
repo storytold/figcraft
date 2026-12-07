@@ -778,7 +778,9 @@ pub struct RoundedRect {
 
 impl RoundedRect {
     /// The rounded rectangle `n`'s glass is the shape of, when its outline is one: rectangles,
-    /// frames, components, instances and sections whose corners aren't smoothed.
+    /// frames, components, instances and sections whose corners aren't smoothed, and each of whose
+    /// corners stays within its quarter (a radius past half the shorter side, next to small ones,
+    /// is not one the closed form draws).
     pub fn of(n: &Node) -> Option<RoundedRect> {
         let rect_like = matches!(
             n.kind,
@@ -790,12 +792,14 @@ impl RoundedRect {
                 | NodeKind::Section { .. }
         );
         let sized = n.width.is_finite() && n.height.is_finite() && n.width > 0.0 && n.height > 0.0;
-        (rect_like && sized && n.corners.style.is_round() && n.corners.smoothing == 0.0).then(|| {
-            // Clamped as `rounded_rect` clamps them: each radius to half the shorter side.
-            let most = n.width.min(n.height) / 2.0;
-            let radii = n.corners.radii.map(|r| if r.is_finite() { r.clamp(0.0, most) } else { 0.0 });
-            RoundedRect { width: n.width, height: n.height, radii }
-        })
+        if !(rect_like && sized && n.corners.style.is_round() && n.corners.smoothing == 0.0) {
+            return None;
+        }
+        // Fitted as `rounded_rect` fits them.
+        let radii = figcraft_geom::fit_radii(n.width, n.height, n.corners.radii);
+        let most = n.width.min(n.height) / 2.0;
+        // (A capsule's fitted radii may land a rounding error past the half side.)
+        radii.iter().all(|r| *r <= most * (1.0 + 1e-9)).then(|| RoundedRect { width: n.width, height: n.height, radii: radii.map(|r| r.min(most)) })
     }
 }
 

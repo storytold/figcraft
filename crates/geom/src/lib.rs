@@ -125,8 +125,8 @@ fn finite(v: f64) -> f64 {
 /// A rectangle path at the origin with per-corner radii and corner smoothing (0..=1, Figma's
 /// "Corner smoothing"; 0.6 is the iOS look).
 ///
-/// Radii are clamped so adjacent corners never overlap; when smoothing doesn't fit, it is reduced
-/// first, then the radius.
+/// Radii are fitted with [`fit_radii`] so adjacent corners never overlap; when smoothing doesn't
+/// fit, it is reduced first, then the radius.
 pub fn rounded_rect(width: f64, height: f64, radii: Radii, smoothing: f64) -> BezPath {
     styled_rect(width, height, radii, smoothing, CornerStyle::Round)
 }
@@ -140,8 +140,7 @@ pub fn styled_rect(width: f64, height: f64, radii: Radii, smoothing: f64, style:
         return path;
     }
     let s = if style.is_round() { bounded(smoothing).clamp(0.0, 1.0) } else { 0.0 };
-    let max_r = w.min(h) / 2.0;
-    let radii = radii.map(|r| bounded(r).clamp(0.0, max_r));
+    let radii = fit_radii(w, h, radii);
     if radii.iter().all(|r| *r <= 0.0) {
         path.move_to((0.0, 0.0));
         path.line_to((w, 0.0));
@@ -157,12 +156,13 @@ pub fn styled_rect(width: f64, height: f64, radii: Radii, smoothing: f64, style:
         (Point::new(0.0, h), Vec2::new(-1.0, 0.0), Vec2::new(0.0, -1.0), radii[3]),
         (Point::new(0.0, 0.0), Vec2::new(0.0, -1.0), Vec2::new(1.0, 0.0), radii[0]),
     ];
-    let first = corner_profile(radii[0], s, max_r);
+    let room = corner_room(w, h, radii);
+    let first = corner_profile(radii[0], s, room[0]);
     // Start on the top edge just after the top-left corner.
     path.move_to((first.p, 0.0));
-    for (c, din, dout, r) in corners {
+    for (i, (c, din, dout, r)) in corners.into_iter().enumerate() {
         if style.is_round() {
-            append_corner(&mut path, c, din, dout, &corner_profile(r, s, max_r));
+            append_corner(&mut path, c, din, dout, &corner_profile(r, s, room[(i + 1) % 4]));
         } else if r == 0.0 {
             path.line_to(c);
         } else {
@@ -183,6 +183,31 @@ pub fn styled_rect(width: f64, height: f64, radii: Radii, smoothing: f64, style:
     }
     path.close_path();
     path
+}
+
+/// The radii `[tl, tr, br, bl]` a `width`×`height` rectangle draws: each side is shared by two
+/// corners, and only when their radii add up to more than that side are both scaled down to fill
+/// it exactly; a corner takes the tighter of its two sides. So a radius may reach past half the
+/// shorter side when its neighbours are small (a 32 next to a 4 on a 37 tall side stays 32), and
+/// equal radii still stop at half the shorter side (a capsule). Negative and non-finite radii are 0.
+pub fn fit_radii(width: f64, height: f64, radii: Radii) -> Radii {
+    let (w, h) = (bounded(width).max(0.0), bounded(height).max(0.0));
+    let r = radii.map(|r| bounded(r).max(0.0));
+    let scale = |a: f64, b: f64, side: f64| if a + b > side { side / (a + b) } else { 1.0 };
+    let (top, right, bottom, left) = (scale(r[0], r[1], w), scale(r[1], r[2], h), scale(r[2], r[3], w), scale(r[3], r[0], h));
+    [r[0] * top.min(left), r[1] * top.min(right), r[2] * right.min(bottom), r[3] * bottom.min(left)]
+}
+
+/// How far along its sides each corner of `fit_radii` output may reach with its smoothing: its
+/// share of each side, split in proportion to the two radii there (half for equal radii).
+fn corner_room(w: f64, h: f64, r: Radii) -> Radii {
+    let share = |own: f64, other: f64, side: f64| if own + other > 0.0 { side * own / (own + other) } else { side };
+    [
+        share(r[0], r[1], w).min(share(r[0], r[3], h)),
+        share(r[1], r[0], w).min(share(r[1], r[2], h)),
+        share(r[2], r[3], w).min(share(r[2], r[1], h)),
+        share(r[3], r[2], w).min(share(r[3], r[0], h)),
+    ]
 }
 
 /// The smoothed-corner profile along one corner (lengths measured from the corner point).
