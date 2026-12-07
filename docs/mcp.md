@@ -471,7 +471,10 @@ whatever FigCraft's settings say, as above.
   `fade`, `reset`) or one saved in the file, with any `filters` values on top.
   `image.replace {ids?, target?: fill|stroke, index?, data | path}` puts another image in a paint
   (by default each layer's top image paint), keeping its fill mode, crop, position and adjustments;
-  a paint at `index` that isn't an image becomes one, filling the layer.
+  a paint at `index` that isn't an image becomes one, filling the layer. In place of `ids`, pass
+  `style` (a colour style's id or name, with `index?`) to put it in the style's paint, or `slots`
+  (`[{id, fills, index, range: [start, end] | null}]`, the paint slots `selection.colors` lists, a
+  text range's fill among them) to put it in each slot's paint.
   `image.data {image | ids?, target?, index?}` reads an image the file holds, by its key (a paint's
   `image`) or a layer's paint, as `{image, format, width, height, bytes, data}`: `data` is base64 of
   the original file, never re-encoded. Plugins with read access may call it.
@@ -2637,6 +2640,14 @@ Pass the returned target list to:
   colors row's style picker offers, as for `variable.bind`. With `library` (an enabled library's id,
   name or path) the variable is one that library publishes, copied in linked and read-only in the
   same undo step, as `selection.applyColorStyle` does with a library style.
+- `selection.createColorVariable {targets, collection?, name?, description?}` to make a color
+  variable of the solid color the targets share and bind it to them, as
+  `selection.bindColorVariable` does, in one undo step. It goes in `collection` (a local
+  collection's id or name), else the file's first local collection, else a new collection made in
+  the same step; it is named `name`, else the next free `Color n` in that collection, and holds the
+  color, alpha included, in every mode. It returns `{id, collection}`. Gradients and other paints,
+  text ranges with fills of their own (which can't hold a binding), a name the collection already
+  has, and targets that no longer share one paint are refused.
 - `selection.detachColor {targets}` to unlink the color style and the color variable of those
   slots, keeping their values.
 

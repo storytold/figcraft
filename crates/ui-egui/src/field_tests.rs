@@ -46,6 +46,15 @@ fn typed_text_is_a_number_arithmetic_or_an_edit_relative_to_the_value() {
         ("*2", false, Some(R(Rel::Mul(2.0)))),
         ("/4", false, Some(R(Rel::Div(4.0)))),
         ("*(1+1)", false, Some(R(Rel::Mul(2.0)))),
+        ("x2", false, Some(R(Rel::Mul(2.0)))),
+        ("X1.5", false, Some(R(Rel::Mul(1.5)))),
+        ("x 1,5", false, Some(R(Rel::Mul(1.5)))),
+        ("×2", false, Some(R(Rel::Mul(2.0)))),
+        ("x2", true, Some(R(Rel::Mul(2.0)))),
+        ("x", false, None),
+        ("xx2", false, None),
+        ("x*2", false, None),
+        ("2xx2", false, None),
         ("50%", false, Some(R(Rel::Mul(0.5)))),
         ("+10%", false, Some(R(Rel::Mul(1.1)))),
         ("-10%", false, Some(R(Rel::Mul(0.9)))),
@@ -589,6 +598,10 @@ fn arithmetic_commits_tab_moves_on_and_escape_restores() {
         ("X", "*2", (60.0, 20.0, 40.0, 30.0)),
         ("X", "+15", (75.0, 20.0, 40.0, 30.0)),
         ("X", "/3", (25.0, 20.0, 40.0, 30.0)),
+        ("Width", "x2", (25.0, 20.0, 80.0, 30.0)),
+        ("Width", "×0.5", (25.0, 20.0, 40.0, 30.0)),
+        ("Width", "x", (25.0, 20.0, 40.0, 30.0)),
+        ("Width", "xx2", (25.0, 20.0, 40.0, 30.0)),
         ("Y", "-8", (25.0, -8.0, 40.0, 30.0)),
         ("Width", "50%", (25.0, -8.0, 20.0, 30.0)),
         ("Height", "30px + 12", (25.0, -8.0, 20.0, 42.0)),
@@ -705,7 +718,10 @@ fn mixed_values_take_edits_relative_to_each_layer() {
     let rows = [
         ("X", "+10", (20.0, 20.0, 40.0, 30.0), (110.0, 50.0, 20.0, 20.0)),
         ("Width", "*2", (20.0, 20.0, 80.0, 30.0), (110.0, 50.0, 40.0, 20.0)),
-        ("Width", "/4", (20.0, 20.0, 20.0, 30.0), (110.0, 50.0, 10.0, 20.0)),
+        ("Width", "x1.5", (20.0, 20.0, 120.0, 30.0), (110.0, 50.0, 60.0, 20.0)),
+        ("Width", "xx2", (20.0, 20.0, 120.0, 30.0), (110.0, 50.0, 60.0, 20.0)),
+        ("Width", "x", (20.0, 20.0, 120.0, 30.0), (110.0, 50.0, 60.0, 20.0)),
+        ("Width", "/6", (20.0, 20.0, 20.0, 30.0), (110.0, 50.0, 10.0, 20.0)),
         ("Height", "50%", (20.0, 20.0, 20.0, 15.0), (110.0, 50.0, 10.0, 10.0)),
         ("Y", "+ (2*3)", (20.0, 26.0, 20.0, 15.0), (110.0, 56.0, 10.0, 10.0)),
         ("Y", "/0", (20.0, 26.0, 20.0, 15.0), (110.0, 56.0, 10.0, 10.0)),
@@ -732,6 +748,104 @@ fn mixed_values_take_edits_relative_to_each_layer() {
     type_into(&mut u, "X", "64", Key::Enter);
     assert_eq!((geom(&u, a).0, geom(&u, b).0), (64.0, 64.0));
     assert_eq!(field(&mut u, "X").1, "64");
+}
+
+/// Scrubbing a field showing Mixed moves each layer by the scrubbed amount from its own value, at
+/// the rates of a single value's scrub, live, in one undo step when let go.
+#[test]
+fn scrubbing_a_mixed_field_moves_each_layer_from_its_own_value() {
+    let (mut u, a, b) = setup();
+    u.app.run("select.set", json!({"ids": [a, b]}));
+    assert_eq!(field(&mut u, "X").1, "Mixed");
+    let shift = Modifiers { shift: true, ..Modifiers::NONE };
+    let alt = Modifiers { alt: true, ..Modifiers::NONE };
+    // (points, modifiers, how far each layer moves): half a pixel a point, Shift ×10, Alt ×0.1.
+    for (dx, m, by) in [(24.0, Modifiers::NONE, 12.0), (-8.0, shift, -40.0), (20.0, alt, 1.0)] {
+        let (xa, xb) = (geom(&u, a).0, geom(&u, b).0);
+        let steps = undo_steps(&u);
+        scrub(&mut u, "X", dx, m);
+        let (na, nb) = (geom(&u, a).0, geom(&u, b).0);
+        assert!((na - xa - by).abs() < 1e-9 && (nb - xb - by).abs() < 1e-9, "{dx} points with {m:?}: A {xa} → {na}, B {xb} → {nb}");
+        assert_eq!(undo_steps(&u), steps + 1, "one undo step for the whole scrub");
+        assert_eq!(field(&mut u, "X").1, "Mixed");
+    }
+    // Live: the layers follow the pointer while the button is down, each from its own X.
+    let (xa, xb) = (geom(&u, a).0, geom(&u, b).0);
+    let from = label(&mut u, "X");
+    let m = Modifiers::NONE;
+    let press = |pressed, pos| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: m };
+    u.frame_with(vec![Event::PointerMoved(from), press(true, from)], m);
+    for k in 1..=10 {
+        u.frame_with(vec![Event::PointerMoved(pos2(from.x + 2.0 * k as f32, from.y))], m);
+    }
+    assert_eq!((geom(&u, a).0, geom(&u, b).0), (xa + 10.0, xb + 10.0), "twenty points move both by ten while still held");
+    let to = pos2(from.x + 20.0, from.y);
+    u.frame_with(vec![Event::PointerMoved(to), press(false, to)], m);
+    u.frame(vec![]);
+    assert_eq!((geom(&u, a).0, geom(&u, b).0), (xa + 10.0, xb + 10.0));
+    // One undo takes the scrub back from both layers.
+    u.app.run("edit.undo", json!({}));
+    assert_eq!((geom(&u, a).0, geom(&u, b).0), (xa, xb));
+    // Width too, from each layer's own: A is 40 wide, B 20.
+    let (wa, wb) = (geom(&u, a).2, geom(&u, b).2);
+    scrub(&mut u, "Width", 16.0, Modifiers::NONE);
+    assert_eq!((geom(&u, a).2, geom(&u, b).2), (wa + 8.0, wb + 8.0));
+}
+
+/// A scrub of a Mixed field that ends where it began, or only moved up or down, changes nothing:
+/// a rectangle's unequal corners stay as they were, and there is no undo step.
+#[test]
+fn a_mixed_scrub_with_no_distance_changes_nothing() {
+    let (mut u, a, b) = setup();
+    let radii = json!({"topLeftRadius": 0, "topRightRadius": 60, "bottomRightRadius": 20, "bottomLeftRadius": 43});
+    u.app.run("node.set", json!({"ids": [a], "props": radii}));
+    u.app.run("node.set", json!({"ids": [b], "props": {"cornerRadius": 8}}));
+    u.app.run("select.set", json!({"ids": [a, b]}));
+    assert_eq!(field(&mut u, "Corner radius").1, "Mixed");
+    let corners = |u: &Ui| {
+        let doc = u.app.session.doc().unwrap();
+        (doc.node(a).unwrap().corners.radii, doc.node(b).unwrap().corners.radii)
+    };
+    let before = (corners(&u), undo_steps(&u));
+    let from = label(&mut u, "Corner radius");
+    let m = Modifiers::NONE;
+    let press = |pressed, pos| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: m };
+    // Out and back to where it began.
+    u.frame_with(vec![Event::PointerMoved(from), press(true, from)], m);
+    for x in [5.0, 10.0, 20.0, 10.0, 5.0, 0.0] {
+        u.frame_with(vec![Event::PointerMoved(pos2(from.x + x, from.y))], m);
+    }
+    assert_eq!(corners(&u), before.0, "back where it began, the corners are as they were while still held");
+    u.frame_with(vec![press(false, from)], m);
+    u.frame(vec![]);
+    assert_eq!((corners(&u), undo_steps(&u)), before, "out and back");
+    // Only up and down.
+    u.frame_with(vec![Event::PointerMoved(from), press(true, from)], m);
+    for y in [10.0, 20.0, 30.0] {
+        u.frame_with(vec![Event::PointerMoved(pos2(from.x, from.y + y))], m);
+    }
+    let to = pos2(from.x, from.y + 30.0);
+    u.frame_with(vec![press(false, to)], m);
+    u.frame(vec![]);
+    assert_eq!((corners(&u), undo_steps(&u)), before, "only down");
+}
+
+/// A Mixed opacity scrub moves each layer from its own opacity, fraction and all, not from the
+/// whole percent the field would show for it.
+#[test]
+fn a_mixed_opacity_scrub_keeps_each_layers_fraction() {
+    let (mut u, a, b) = setup();
+    u.app.run("node.set", json!({"ids": [a], "props": {"opacity": 0.404}}));
+    u.app.run("node.set", json!({"ids": [b], "props": {"opacity": 0.706}}));
+    u.app.run("select.set", json!({"ids": [a, b]}));
+    assert_eq!(field(&mut u, "Opacity").1, "Mixed");
+    let steps = undo_steps(&u);
+    // Twenty points: ten percent.
+    scrub(&mut u, "Opacity", 20.0, Modifiers::NONE);
+    let doc = u.app.session.doc().unwrap();
+    let (oa, ob) = (f64::from(doc.node(a).unwrap().opacity), f64::from(doc.node(b).unwrap().opacity));
+    assert!((oa - 0.504).abs() < 1e-6 && (ob - 0.806).abs() < 1e-6, "A 40.4% → {oa}, B 70.6% → {ob}");
+    assert_eq!(undo_steps(&u), steps + 1);
 }
 
 /// The middle of the label (what scrubs) of the field with id `id`, as last painted.
