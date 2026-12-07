@@ -126,8 +126,8 @@ pub use doc_state::{DocState, History, HistoryEntry, Interaction, PREVIEW_READ_O
 pub use error::{EngineError, Result, bad};
 pub use file_views::{FileView, MAX_FILE_VIEWS, PageView};
 pub use prefs::{
-    AgentSettings, Clipboard, DefaultProps, MAX_RECENT_ACTIONS, Prefs, UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_SIZES, UiRequest, WhenAppClosed,
-    clamp_ui_scale,
+    ACCENT_PRESETS, AgentSettings, Clipboard, DEFAULT_ACCENT, DefaultProps, MAX_RECENT_ACTIONS, Prefs, UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_SIZES,
+    UiRequest, WhenAppClosed, clamp_ui_scale, parse_accent,
 };
 pub use session::Forward;
 pub use view_state::ViewState;

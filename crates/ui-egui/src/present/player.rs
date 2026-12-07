@@ -7,8 +7,8 @@ use super::navigate::next_delay;
 use super::scroll::page_settings;
 use super::transition::lerp;
 use super::{
-    ACCENT, Align2, Arc, Color32, CornerRadius, Device, Icon, NodeKind, PresentScale, Presenter, Rect, Sense, Stroke, StrokeKind, Tip, Tokens, Ui,
-    icons, pos2, regular, semibold, tr, tr_noop, vec2,
+    Align2, Arc, Color32, CornerRadius, Device, Icon, NodeKind, PresentScale, Presenter, Rect, Sense, Stroke, StrokeKind, Tip, Tokens, Ui, icons,
+    pos2, regular, semibold, tr, tr_noop, vec2,
 };
 
 /// One frame of the player in `rect`: the top bar, then the prototype (on its device) below.
@@ -120,7 +120,12 @@ fn inspect_hover(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Context
     if let Some(id) = p.inspected.filter(|id| *id == root || l.disp.is_ancestor(root, *id))
         && let Some(b) = l.disp.world_bounds(id)
     {
-        painter.with_clip_rect(clip).rect_stroke(place.rect(b), CornerRadius::ZERO, Stroke::new(1.5, ACCENT), StrokeKind::Outside);
+        painter.with_clip_rect(clip).rect_stroke(
+            place.rect(b),
+            CornerRadius::ZERO,
+            Stroke::new(1.5, Tokens::get(ctx).accent_strong),
+            StrokeKind::Outside,
+        );
     }
 }
 
