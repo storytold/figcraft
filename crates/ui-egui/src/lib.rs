@@ -351,6 +351,8 @@ mod present_tests;
 #[cfg(test)]
 mod present_view_tests;
 #[cfg(test)]
+mod present_window_tests;
+#[cfg(test)]
 mod preview_window_tests;
 #[cfg(test)]
 mod property_menu_tests;
@@ -700,6 +702,8 @@ pub struct UiState {
     pub present_view: present::PresentView,
     /// The prototype preview pane floating over the canvas, when open.
     pub preview: Option<present::Pane>,
+    /// A presentation in an OS window of its own beside the editor, when open.
+    pub present_window: Option<present::PresentWindow>,
     /// The window only presents one file, with no editor ([`view_only`]).
     pub view_only: Option<view_only::ViewOnly>,
     pub picker: Option<colorpicker::PickerTarget>,
@@ -945,6 +949,7 @@ impl Default for UiState {
             present_return: None,
             present_view: present::PresentView::default(),
             preview: None,
+            present_window: None,
             view_only: None,
             picker: None,
             picker_context: None,

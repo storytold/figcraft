@@ -1407,8 +1407,9 @@ the else, `proto.conditional.setCondition {index, path, block, expression | cond
 `proto.conditional.removeBlock {index, path, block}` (removing the if when only an else is left
 removes the whole conditional). Every one is an undo step and applies to all `ids` given (layers
 with the same interactions). Flows `proto.flow.add` / `rename` / `remove`,
-and the device, its rotation and the background `proto.settings {device?, background?,
-rotation?, color?, width?, height?, responsive?}` (`None`, `iPhone 16`, `iPhone 16 Pro Max`,
+and the device, its rotation and the background `proto.settings {page?, device?, background?,
+rotation?, color?, width?, height?, responsive?}` (`page`: another page of the file by id, changed
+without the page on screen or the selection moving; default the page on screen; `None`, `iPhone 16`, `iPhone 16 Pro Max`,
 `Android Compact`, `iPad mini`, `MacBook Air`, `Desktop` or `Custom size`, in any case; another
 name is an error that lists the devices, and nothing changes; `rotation` `portrait` or
 `landscape`, which turns phones and tablets; `color` one of the device's colours by name, e.g.
@@ -1423,7 +1424,7 @@ past the frame's own edges scrolls only as its `overflow` allows (else it's clip
 layers stay on screen (pinned to the edges their constraints name). With `responsive: true` (saved
 in the file) the presented frame is instead resized to the device's screen, or without a device to
 the presenter's window at 100%, and its constraints and auto layout respond as when it is resized
-in the editor (an axis it hugs keeps hugging its content); the file's frames don't change. `proto.present {start?, link?}` plays the prototype full-window (`link`: a prototype link, `figcraft://present/<frame id>`, as `proto.link {start?}` gives it and Cmd/Ctrl+L in the presenter, or over the preview pane or in its own window, copies it for the frame on screen) and `proto.preview
+in the editor (an axis it hugs keeps hugging its content); the file's frames don't change. `proto.present {start?, link?, window?}` plays the prototype full-window (`link`: a prototype link, `figcraft://present/<frame id>`, as `proto.link {start?}` gives it and Cmd/Ctrl+L in the presenter, or over the preview pane or in its own window, copies it for the frame on screen; `window: true`, or Options ▸ Open in new window in a presentation tab, plays it in an OS window of its own beside the editor, which stays usable: the window keeps the presenter's bar, navigation, device and input, follows edits to its file and `proto.presentOptions`, saves a device or size picked in it to its own file whichever file is in front, and comments on its own file with a thread and draft of its own, apart from the editor's; controller buttons go to whichever window has the focus; closing it, Close, Escape or closing its file ends the presentation; `ui.inspect` reports its player as `presentWindow`; the browser build, and the desktop app while a screen reader runs, present in a tab instead and say so) and `proto.preview
 {start?, window?}` in a resizable pane over the canvas that follows edits live (`window: true`, or
 the pane's pop-out button, shows it in an OS window of its own that can go on another screen;
 closing that window puts it back over the canvas; the browser build keeps it in the page); `proto.closePreview` closes
