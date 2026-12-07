@@ -199,7 +199,14 @@ impl FigApp {
         let resp = ui.interact(rect, id, egui::Sense::CLICK | egui::Sense::DRAG);
         if resp.hovered() || resp.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-            ui.painter().vline(x, rows, egui::Stroke::new(2.0, theme::Tokens::get(ui.ctx()).accent_strong));
+            ui.painter().vline(
+                x,
+                rows,
+                egui::Stroke::new(2.0, {
+                    let t = theme::Tokens::get(ui.ctx());
+                    theme::accent_over(&t, t.panel)
+                }),
+            );
         }
         if resp.double_clicked() {
             return Some(PANEL_DEFAULT);

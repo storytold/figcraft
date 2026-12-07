@@ -123,7 +123,10 @@ fn inspect_hover(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Context
         painter.with_clip_rect(clip).rect_stroke(
             place.rect(b),
             CornerRadius::ZERO,
-            Stroke::new(1.5, Tokens::get(ctx).accent_strong),
+            Stroke::new(1.5, {
+                let t = Tokens::get(ctx);
+                crate::theme::accent_over(&t, t.canvas)
+            }),
             StrokeKind::Outside,
         );
     }

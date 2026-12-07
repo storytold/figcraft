@@ -124,7 +124,9 @@ pub fn draw(app: &FigApp, painter: &Painter, t: &Tokens, doc: &Document, id: Nod
         let eye = if hidden { 16.0 } else { 0.0 };
         let galley = crate::bidi::name_galley(painter, &n.name, semibold(11.0), fg, (edge.len - 16.0 - eye).clamp(20.0, 480.0));
         let r = Rect::from_min_size(tl, galley.size() + vec2(16.0 + eye, 8.0));
-        painter.rect_filled(r, CornerRadius::same(4), if selected { t.accent_strong } else { t.hover });
+        // Selected: white text on a fill that carries it and stands out from the page.
+        let fill = if selected { crate::theme::accent_fill(t, crate::theme::canvas_page(painter.ctx())) } else { t.hover };
+        painter.rect_filled(r, CornerRadius::same(4), fill);
         if hidden {
             let ir = Rect::from_center_size(pos2(r.min.x + 14.0, r.center().y), vec2(12.0, 12.0));
             crate::icons::paint(painter, ir, crate::icons::Icon::EyeOff, fg);

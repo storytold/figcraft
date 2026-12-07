@@ -351,9 +351,11 @@ pub(crate) fn images(ui: &mut Ui, t: &Tokens, r: Rect, shots: [(&Shot, &str); 2]
             if resp.hovered() || resp.dragged() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
-            p.line_segment([pos2(split_x, img.min.y), pos2(split_x, img.max.y)], Stroke::new(2.0, t.accent_strong));
+            // A white glyph on the knob, which stands out from the panel around the pictures.
+            let handle = crate::theme::accent_fill(t, t.panel);
+            p.line_segment([pos2(split_x, img.min.y), pos2(split_x, img.max.y)], Stroke::new(2.0, handle));
             let knob = pos2(split_x, img.center().y);
-            p.circle_filled(knob, 10.0, t.accent_strong);
+            p.circle_filled(knob, 10.0, handle);
             crate::icons::paint(&p, Rect::from_center_size(knob, vec2(12.0, 12.0)), Icon::DistributeH, Color32::WHITE);
         }
     }

@@ -888,13 +888,15 @@ fn card(paint: CardPaint<'_>) {
     p.text(pos2(x, y - 8.0), Align2::LEFT_CENTER, name, semibold(12.5), t.text);
     let detail = widgets::elide_font(ui, &file.detail(now), w, regular(11.5));
     p.text(pos2(x, y + 9.0), Align2::LEFT_CENTER, detail, regular(11.5), t.text_secondary);
+    let ground = if resp.hovered() { t.hover } else { t.panel };
     if selected {
-        p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(2.0, t.accent_strong), StrokeKind::Inside);
+        p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(2.0, crate::theme::accent_over(t, ground)), StrokeKind::Inside);
     } else {
         p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, if resp.hovered() { t.border_strong } else { t.border }), StrokeKind::Inside);
-        if resp.has_focus() {
-            p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(2.0, t.focus), StrokeKind::Outside);
-        }
+    }
+    // The keyboard's card shows the focus ring, selected or not.
+    if resp.has_focus() {
+        p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(2.0, t.focus), StrokeKind::Outside);
     }
 }
 

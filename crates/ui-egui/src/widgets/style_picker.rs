@@ -626,7 +626,12 @@ fn style_grid(ui: &mut Ui, list: &[(&Style, Key)], applied: Option<&Key>, editab
                     None => preview(ui, r, s, StyleSlot::Fill),
                 }
                 if applied == Some(key) {
-                    ui.painter().rect_stroke(r.expand(2.0), CornerRadius::same(5), Stroke::new(2.0, t.accent_strong), egui::StrokeKind::Inside);
+                    ui.painter().rect_stroke(
+                        r.expand(2.0),
+                        CornerRadius::same(5),
+                        Stroke::new(2.0, crate::theme::accent_over(&t, t.panel)),
+                        egui::StrokeKind::Inside,
+                    );
                     crate::variable_ui::reveal_if_asked(ui, r);
                 } else if resp.hovered() && !text {
                     ui.painter().rect_stroke(r.expand(2.0), CornerRadius::same(4), Stroke::new(1.0, t.menu_text), egui::StrokeKind::Inside);

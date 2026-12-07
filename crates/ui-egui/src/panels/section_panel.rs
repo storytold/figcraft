@@ -91,7 +91,7 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
                 ui.painter().rect_filled(r, CornerRadius::same(9), crate::theme::doc_c32(ui.ctx(), shown));
                 let hex = light.to_hex();
                 let on = current.as_ref().and_then(|c| c.as_ref()).is_some_and(|h| *h == hex);
-                let stroke = if on { Stroke::new(2.0, t.accent_strong) } else { Stroke::new(1.0, t.border) };
+                let stroke = if on { Stroke::new(2.0, crate::theme::accent_over(&t, t.panel)) } else { Stroke::new(1.0, t.border) };
                 ui.painter().rect_stroke(r, CornerRadius::same(9), stroke, egui::StrokeKind::Inside);
                 let name = tr(name);
                 crate::a11y::radio(&resp, name, on);

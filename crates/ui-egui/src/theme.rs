@@ -79,7 +79,28 @@ const CANVAS_ACCENT: &str = "figcraft-canvas-accent";
 pub fn set_canvas_page(ctx: &Context, page: Color32) {
     let t = Tokens::get(ctx);
     let pick = if c(t.accent).contrast(c(page)) > c(t.accent_strong).contrast(c(page)) { t.accent } else { t.accent_strong };
-    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(CANVAS_ACCENT), readable(pick, page)));
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::unique(CANVAS_ACCENT), readable(pick, page));
+        d.insert_temp(egui::Id::unique(CANVAS_PAGE), page);
+    });
+}
+
+/// Id of the page colour the canvas shows this frame ([`set_canvas_page`]).
+const CANVAS_PAGE: &str = "figcraft-canvas-page";
+
+/// The page colour the canvas shows ([`set_canvas_page`]); the theme's canvas before a page shows.
+/// Markers and labels drawn on the page take the accent against it ([`accent_over`],
+/// [`accent_fill`]).
+pub fn canvas_page(ctx: &Context) -> Color32 {
+    ctx.data(|d| d.get_temp(egui::Id::unique(CANVAS_PAGE))).unwrap_or_else(|| Tokens::get(ctx).canvas)
+}
+
+/// The accent as a fill with white on it (a selected label, a pin, a send button) drawn on
+/// `ground`: the deeper shade ([`Tokens::accent_strong`], 4.5:1 under white), or the nearest
+/// shade of it that also stands out from `ground` at 3:1 while white keeps 4.5:1 on it. On a
+/// mid-dark ground (a dark field, a mid-grey page) no colour does both: white stays readable then.
+pub fn accent_fill(t: &Tokens, ground: Color32) -> Color32 {
+    highlight(t.accent_strong, ground, Color32::WHITE)
 }
 
 /// The least the accent's outlines and markers contrast with what they are drawn on (WCAG's 3:1
@@ -163,7 +184,7 @@ fn over(fill: Color32, bg: Color32) -> Color32 {
 }
 
 /// The contrast ratio of two opaque colours.
-fn ratio(a: Color32, b: Color32) -> f32 {
+pub(crate) fn ratio(a: Color32, b: Color32) -> f32 {
     c(a).contrast(c(b))
 }
 
@@ -792,8 +813,17 @@ mod tests {
                 for g in [t.panel, t.canvas, t.field, t.hover] {
                     assert!(ratio(t.focus, g) >= 3.0, "{what}: the focus ring and a focused field's border on {g:?}");
                 }
-                for g in [t.panel, t.menu] {
-                    assert!(ratio(accent_over(&t, g), g) >= 3.0, "{what}: a selection outline on {g:?}");
+                let grounds = [t.panel, t.menu, t.field, t.hover, t.canvas, t.tab_bar, t.tab_active, t.selected_row, Color32::WHITE, Color32::BLACK];
+                for g in grounds {
+                    assert!(ratio(accent_over(&t, g), g) >= 3.0, "{what}: a selection outline or marker on {g:?}");
+                }
+                // A selected frame label, a comment pin, a send button: white on a fill that
+                // stands out from the panel, the canvas or the page around it.
+                let pages = [Color32::WHITE, Color32::from_rgb(0xF5, 0xF5, 0xF5), Color32::from_rgb(0x1E, 0x1E, 0x1E), Color32::BLACK];
+                for g in [t.panel, t.canvas].into_iter().chain(pages) {
+                    let fill = accent_fill(&t, g);
+                    assert!(ratio(fill, g) >= 3.0, "{what}: the fill {fill:?} on {g:?}");
+                    assert!(ratio(Color32::WHITE, fill) >= 4.5, "{what}: white on the fill {fill:?}");
                 }
                 // The hovered or keyboard-selected menu row: seen on the menu, its label readable.
                 assert!(ratio(t.menu_hover, t.menu) >= 3.0, "{what}: the menu highlight {:?} on the menu", t.menu_hover);

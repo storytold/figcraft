@@ -616,10 +616,18 @@ fn interactions(app: &mut FigApp, ui: &mut Ui, doc: &Document, page: NodeId, nod
         } else if resp.hovered() {
             ui.painter().rect_filled(body, CornerRadius::same(5), t.hover);
         }
-        // A small connection glyph.
+        // A small connection glyph, in a shade that reads on the row behind it.
         let g = pos2(body.min.x + 14.0, body.center().y);
-        ui.painter().circle_stroke(g, 5.0, Stroke::new(1.2, t.accent_strong));
-        ui.painter().circle_filled(g, 2.0, t.accent_strong);
+        let ground = if active {
+            t.selected_row
+        } else if resp.hovered() {
+            t.hover
+        } else {
+            t.panel
+        };
+        let glyph = crate::theme::accent_over(&t, ground);
+        ui.painter().circle_stroke(g, 5.0, Stroke::new(1.2, glyph));
+        ui.painter().circle_filled(g, 2.0, glyph);
         let tx = body.min.x + 28.0;
         let clip = ui.painter().with_clip_rect(body);
         clip.text(pos2(tx, body.center().y - 7.0), Align2::LEFT_CENTER, trigger_summary(&it.trigger), semibold(11.0), t.text);
@@ -1212,7 +1220,7 @@ fn animation_rows(app: &mut FigApp, ui: &mut Ui, node: NodeId, k: usize, it: &In
         } else {
             1.0
         };
-        curve(ui.painter(), box_r.shrink2(vec2(10.0, 12.0)), it.easing, t.accent_strong, Some(phase));
+        curve(ui.painter(), box_r.shrink2(vec2(10.0, 12.0)), it.easing, crate::theme::accent_over(&t, t.field), Some(phase));
     }
 }
 
