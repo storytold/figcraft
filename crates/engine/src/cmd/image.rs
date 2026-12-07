@@ -249,7 +249,8 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
         ReplaceInto::Style { id, index } => (put_style_image(doc, id, *index, &image), *index),
         ReplaceInto::Slots(slots) => {
             for slot in slots {
-                crate::selection_colors::edit_slot(doc, slot, cmd, |paint| set_image(paint, &image))?;
+                // A text range span by span: characters with differing paints keep theirs.
+                crate::selection_colors::edit_spans(doc, slot, cmd, |paint| set_image(paint, &image))?;
             }
             (slots.len(), None)
         }

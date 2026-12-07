@@ -217,6 +217,38 @@ pub(crate) fn edit_slot(doc: &mut Document, target: &PaintTarget, cmd: &str, f: 
     Ok(true)
 }
 
+/// Like [`edit_slot`], but a text range is edited span by span: each run of characters that share
+/// a fill list keeps its own list and has `f` applied to its paint at the target's index, so
+/// characters whose paints differ (another crop, adjustments, more fills) keep what is theirs.
+/// Spans without a paint at that index are left alone. Returns whether a paint changed.
+pub(crate) fn edit_spans(doc: &mut Document, target: &PaintTarget, cmd: &str, f: impl Fn(&mut Paint)) -> Result<bool> {
+    let Some((start, end)) = target.range.filter(|(start, end)| start < end) else { return edit_slot(doc, target, cmd, f) };
+    target.paints(doc).ok_or_else(|| bad(cmd, "invalid target"))?;
+    let n = doc.get(target.id)?;
+    let t = n.kind.text().ok_or_else(|| bad(cmd, "invalid target"))?;
+    let mut edits = Vec::new();
+    for (from, to, style) in t.spans() {
+        let (from, to) = (from.max(start), to.min(end));
+        if from >= to {
+            continue;
+        }
+        let mut paints = style.fills.clone().unwrap_or_else(|| n.fills.clone());
+        let Some(slot) = paints.get_mut(target.index) else { continue };
+        let old = slot.clone();
+        f(slot);
+        if *slot != old {
+            edits.push((from, to, paints));
+        }
+    }
+    let changed = !edits.is_empty();
+    if let NodeKind::Text(t) = &mut doc.get_mut(target.id)?.kind {
+        for (from, to, paints) in edits {
+            t.restyle(from, to, |style| style.fills = Some(paints.clone()));
+        }
+    }
+    Ok(changed)
+}
+
 fn apply_style(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "selection.applyColorStyle";
     let targets = checked_targets(s, p, CMD)?;

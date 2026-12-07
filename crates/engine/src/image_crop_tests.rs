@@ -206,6 +206,25 @@ fn replacing_an_image_in_a_style_or_a_text_range_keeps_its_settings() {
     assert_eq!((after.scale_mode, after.filters), (ImageScaleMode::Fit, image_in(&paint).filters));
     assert!(range_fill(&s, 3).is_none(), "the other characters keep the layer's fill");
 
+    // A range over characters whose image paints differ: each keeps its own settings and fills.
+    let mut tiled = paint.clone();
+    if let PaintKind::Image(i) = &mut tiled.kind {
+        i.scale_mode = ImageScaleMode::Tile;
+        i.filters.contrast = -0.5;
+    }
+    let over = Paint::solid(figcraft_color::Color::BLACK);
+    ex(&mut s, "text.style", json!({"id": text, "start": 2, "end": 5, "textFills": [tiled.clone(), over.clone()]}));
+    let first = range_fill(&s, 0).unwrap();
+    let slot = json!([{"id": text, "fills": true, "index": 0, "range": [0, 5]}]);
+    ex(&mut s, "image.replace", json!({"slots": slot, "data": png(4)}));
+    let (head, tail) = (range_fill(&s, 0).unwrap(), range_fill(&s, 3).unwrap());
+    let (a, b) = (image_in(&head[0]), image_in(&tail[0]));
+    assert_eq!(a.image, b.image, "both spans show the new image");
+    assert_ne!(a.image, image_in(&first[0]).image);
+    assert_eq!((a.scale_mode, a.filters), (image_in(&first[0]).scale_mode, image_in(&first[0]).filters), "the first span keeps its settings");
+    assert_eq!((b.scale_mode, b.filters), (ImageScaleMode::Tile, image_in(&tiled).filters), "the second span keeps its own");
+    assert_eq!((head.len(), &tail[1]), (1, &over), "each span keeps its other fills");
+
     // Refused: two ways of naming the paint, no such style, a slot that isn't there.
     let doc = s.doc().unwrap().clone();
     assert!(s.execute("image.replace", &json!({"ids": [layer], "style": style, "data": png(3)})).is_err());
