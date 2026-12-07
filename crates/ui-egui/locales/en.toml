@@ -1506,7 +1506,6 @@ name = "English"
 "Recent" = "Recent"
 "Recent files" = "Recent files"
 "Recents" = "Recents"
-"Recovered {n} unsaved files after the app quit unexpectedly: save them to keep them" = { one = "Recovered an unsaved file after the app quit unexpectedly: save it to keep it", other = "Recovered {n} unsaved files after the app quit unexpectedly: save them to keep them" }
 "Reopened {n} unsaved files from the app's last run: save them to keep them" = { one = "Reopened an unsaved file from the app's last run: save it to keep it", other = "Reopened {n} unsaved files from the app's last run: save them to keep them" }
 "Rectangle" = "Rectangle"
 "Rectangles" = "Rectangles"

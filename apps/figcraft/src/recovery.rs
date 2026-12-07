@@ -332,7 +332,11 @@ impl Recovery {
     /// answers `false`, and the quit asks.
     pub fn keep_all(&mut self, s: &Session) -> bool {
         self.write(s, true);
-        s.docs.iter().all(|d| self.safe(s, d))
+        // The copy must be of the document as it is now: an older copy that was written before a
+        // later write failed doesn't count.
+        s.docs
+            .iter()
+            .all(|d| !needs_copy(s, d) || self.written.get(&d.uid).is_some_and(|w| w.flight.is_none() && w.done.as_deref() == Some(&*stamp(s, d))))
     }
 
     /// Test hook: pretend a write of `uid` at `revision` is in flight in `writer`.

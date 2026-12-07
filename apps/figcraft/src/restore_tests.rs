@@ -267,7 +267,8 @@ fn a_quit_that_keeps_unsaved_files_brings_them_back_at_the_next_start() {
 
 /// With Keep unsaved files when quitting on, a copy that can't be written (here a folder stands
 /// where it goes; a full disk or a lost permission alike) means the quit asks about the unsaved
-/// changes instead of going and losing them.
+/// changes instead of going and losing them; so does one whose newest change can't be copied
+/// after an earlier copy was.
 #[test]
 fn a_copy_that_cant_be_written_makes_the_quit_ask() {
     let dir = root("keep-unsaved-blocked");
@@ -282,6 +283,14 @@ fn a_copy_that_cant_be_written_makes_the_quit_ask() {
     // Once the copy can be written, the quit may go without asking.
     std::fs::remove_dir_all(&blocked).unwrap();
     assert!(app.quit_keeps_unsaved());
+    // A later change whose copy can't be written: the earlier copy doesn't have it, so the quit
+    // asks again.
+    std::fs::remove_file(&blocked).unwrap();
+    std::fs::create_dir_all(&blocked).unwrap();
+    std::fs::write(blocked.join("in the way"), b"x").unwrap();
+    app.session.execute("shape.rectangle", &json!({"x": 20, "y": 0, "width": 10, "height": 10})).unwrap();
+    assert!(!app.quit_keeps_unsaved(), "the newest change wasn't copied: the quit asks");
+    assert!(!app.ui.kept_unsaved);
     drop(crate::recovery::lock(&shared).take());
     let _ = std::fs::remove_dir_all(dir);
 }

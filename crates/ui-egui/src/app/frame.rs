@@ -176,13 +176,9 @@ impl FigApp {
         if n == 0 {
             return;
         }
-        let said = if self.session.prefs.keep_unsaved {
-            // The copies may be a quit's or a crash's: the message doesn't say which.
-            i18n::trn("Reopened {n} unsaved files from the app's last run: save them to keep them", n, &[])
-        } else {
-            i18n::trn("Recovered {n} unsaved files after the app quit unexpectedly: save them to keep them", n, &[])
-        };
-        self.toast(said);
+        // The copies may be a crash's or a quit's that kept them, whatever the preference says now:
+        // the message doesn't say which.
+        self.toast(i18n::trn("Reopened {n} unsaved files from the app's last run: save them to keep them", n, &[]));
     }
 
     /// Set the widths asked for this window's side panels (within their limits); the main

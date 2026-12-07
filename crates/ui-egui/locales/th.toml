@@ -1123,7 +1123,6 @@ status = "draft — needs native review"
 "Recent" = "ล่าสุด"
 "Recent files" = "ไฟล์ล่าสุด"
 "Recents" = "ล่าสุด"
-"Recovered {n} unsaved files after the app quit unexpectedly: save them to keep them" = { other = "กู้คืนไฟล์ที่ยังไม่ได้บันทึก {n} ไฟล์หลังแอปปิดโดยไม่คาดคิด: บันทึกเพื่อเก็บไว้" }
 "Rectangle" = "สี่เหลี่ยมผืนผ้า"
 "Rectangles" = "สี่เหลี่ยมผืนผ้า"
 "Red" = "แดง"
