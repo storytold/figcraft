@@ -496,6 +496,12 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 - **Estimate:** 3–6 h.
 
 ### 13. Vector tail: none left
+- **Landed (2026-12-07):** per-point caps and joins on dashed strokes (Dash and Custom): a dash
+  running through a point with a join of its own draws that join there, and a dash at the start
+  or end of an open path takes that point's own cap; the Dash cap still draws the dash ends in
+  between, and points without a style dash as before (canvas, PNG, SVG, PDF, outline stroke;
+  `crates/pathops/src/dash_points_tests.rs`, `crates/engine/src/dash_point_styles_tests.rs`).
+  Left: per-point caps and joins on variable-width and brush strokes.
 - **Landed (2026-11-10):** a boolean group takes a corner radius (and smoothing) that rounds every sharp
   corner of its result, convex and concave, with the children's own radii kept and a radius larger
   than the edges allow shrinking to fit (#2222; `crates/pathops/src/round_tests.rs`).
@@ -505,8 +511,8 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 - **Landed (2026-10-12):** several Bezier handles selected with Shift-click and dragged together,
   sharp points beside curved segments rounded, a stroke cap and join per point (canvas, PNG, SVG,
   PDF, outline stroke), the Pen outside edit mode connecting to its own points and continuing a
-  selected open path. Left: per-point caps and joins on dashed, variable-width and brush
-  strokes.
+  selected open path. Left: per-point caps and joins on dashed (landed 2026-12-07),
+  variable-width and brush strokes.
 - **Landed (2026-10-11):** boolean groups are clicked where their result is (a click in a
   subtracted hole reaches what's behind; with the group or an operand selected its operands are
   hit, so each can still be picked; "Select layer" lists the group only where its result is), live

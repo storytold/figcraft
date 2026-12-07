@@ -342,6 +342,8 @@ mod dark_page_text_tests;
 #[cfg(test)]
 mod dash_cap_tests;
 #[cfg(test)]
+mod dash_point_styles_tests;
+#[cfg(test)]
 mod datafill_tests;
 #[cfg(test)]
 mod default_props_tests;

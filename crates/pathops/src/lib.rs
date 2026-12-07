@@ -22,6 +22,8 @@ mod dash_cap_tests;
 #[cfg(test)]
 mod dash_ends_tests;
 #[cfg(test)]
+mod dash_points_tests;
+#[cfg(test)]
 mod dot_dash_tests;
 mod loose;
 #[cfg(test)]
@@ -410,13 +412,8 @@ pub fn stroke_center(path: &BezPath, width: f64, props: &StrokeProps) -> BezPath
         .with_miter_limit(props.miter_limit.clamp(1.0, 100.0))
         .with_start_cap(kcap(caps[0]))
         .with_end_cap(kcap(caps[1]));
-    // Each subpath restarts the pattern, so it can add up to one more pattern's worth of dashes.
-    let subpaths = path.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count() as f64;
-    // A zero-length dash is a dot of its cap, in viewers too; older squares stay undrawn here.
-    let dots = caps.into_iter().any(|c| matches!(kcap(c), Cap::Round)) || props.dash_cap == Some(StrokeCap::Square);
-    let pattern = width::dash_pattern(props).map(|p| p.into_iter().map(|d| if dots && d == 0.0 { 1e-3 } else { d }).collect::<Vec<_>>());
     let opts = kurbo::StrokeOpts::default();
-    let Some(pat) = pattern.filter(|p| width::dashes_fit(path.perimeter(1.0) + subpaths * p.iter().sum::<f64>(), p)) else {
+    let Some(pat) = stroke_dashes(path, props) else {
         return kurbo::stroke(path.iter(), &style, &opts, 0.05);
     };
     // Each subpath fits the pattern to its own length.
@@ -426,6 +423,19 @@ pub fn stroke_center(path: &BezPath, width: f64, props: &StrokeProps) -> BezPath
         out.extend(kurbo::stroke(sub.iter(), &style.clone().with_dashes(offset, dashes), &opts, 0.05));
     }
     out
+}
+
+/// The dash pattern `path` is stroked with under `props` (a zero-length dash lengthened a hair
+/// where its cap draws it as a dot), or `None` when it draws solid: no pattern, or more dashes
+/// than [`width::dashes_fit`] allows.
+pub(crate) fn stroke_dashes(path: &BezPath, props: &StrokeProps) -> Option<Vec<f64>> {
+    let caps = props.band_caps();
+    // Each subpath restarts the pattern, so it can add up to one more pattern's worth of dashes.
+    let subpaths = path.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count() as f64;
+    // A zero-length dash is a dot of its cap, in viewers too; older squares stay undrawn here.
+    let dots = caps.into_iter().any(|c| matches!(kcap(c), Cap::Round)) || props.dash_cap == Some(StrokeCap::Square);
+    let pattern = width::dash_pattern(props).map(|p| p.into_iter().map(|d| if dots && d == 0.0 { 1e-3 } else { d }).collect::<Vec<_>>());
+    pattern.filter(|p| width::dashes_fit(path.perimeter(1.0) + subpaths * p.iter().sum::<f64>(), p))
 }
 
 /// The painted stroke area of a shape as a fill path (local coordinates). `closed` says whether the
@@ -485,7 +495,7 @@ pub fn stroke_outline_of(path: &BezPath, props: &StrokeProps, closed_shape: bool
 /// a brush or a width profile when it has one.
 fn centred(path: &BezPath, styled: Option<&points::Styled>, width: f64, props: &StrokeProps) -> BezPath {
     match (styled, &props.brush, props.profile()) {
-        (Some(st), ..) => st.outline(width, props),
+        (Some(st), ..) => st.outline(path, width, props),
         (None, Some(b), _) => brush::outline(path, width, props, b).unwrap_or_else(|| stroke_center(path, width, props)),
         (None, None, Some(p)) => width::variable_outline(path, width, props, p).unwrap_or_else(|| stroke_center(path, width, props)),
         (None, None, None) => stroke_center(path, width, props),

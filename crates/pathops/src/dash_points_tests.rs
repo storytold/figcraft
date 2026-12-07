@@ -1,0 +1,161 @@
+//! Points' own caps and joins on dashed strokes: a dash running through a point with a join of its
+//! own draws that join there, and a dash at the start or end of an open line takes the cap of the
+//! point there. The dashes themselves, and every point without a style, stay as they were.
+
+use figcraft_doc::{Segment, StrokeAlign, StrokeCap, StrokeJoin, StrokeProps, VectorNetwork, Vertex};
+use figcraft_geom::Point;
+use figcraft_geom::kurbo::{BezPath, Shape};
+
+use crate::{stroke_center, stroke_outline_of};
+
+/// An L from (0, 0) right to (60, 0), then down to (60, 60): 120 long, so a `20, 10` pattern fits
+/// it four times and dashes 50 to 70 run through the corner, 110 to 120 end at (60, 60).
+fn ell() -> BezPath {
+    let mut p = BezPath::new();
+    p.move_to((0.0, 0.0));
+    p.line_to((60.0, 0.0));
+    p.line_to((60.0, 60.0));
+    p
+}
+
+/// The L as a network: a round join on the corner, a square cap on the end, the start unset.
+fn styled_ell() -> VectorNetwork {
+    VectorNetwork {
+        vertices: vec![
+            Vertex::new(0.0, 0.0),
+            Vertex { join: Some(StrokeJoin::Round), ..Vertex::new(60.0, 0.0) },
+            Vertex { cap: Some(StrokeCap::Square), ..Vertex::new(60.0, 60.0) },
+        ],
+        segments: vec![Segment::line(0, 1), Segment::line(1, 2)],
+        ..Default::default()
+    }
+}
+
+fn solid() -> StrokeProps {
+    StrokeProps { weight: 10.0, align: StrokeAlign::Center, join: StrokeJoin::Miter, ..Default::default() }
+}
+
+fn dashed(dashes: &[f64]) -> StrokeProps {
+    StrokeProps { dashes: dashes.to_vec(), ..solid() }
+}
+
+/// Whether `a` and `b` cover the same points of `[x0, x1] × [y0, y1]` (non-zero).
+fn same_in(a: &BezPath, b: &BezPath, (x0, x1): (f64, f64), (y0, y1): (f64, f64)) -> Result<(), Point> {
+    let step = 0.37;
+    let mut y = y0;
+    while y <= y1 {
+        let mut x = x0;
+        while x <= x1 {
+            let p = Point::new(x, y);
+            if (a.winding(p) != 0) != (b.winding(p) != 0) {
+                return Err(p);
+            }
+            x += step;
+        }
+        y += step;
+    }
+    Ok(())
+}
+
+fn covers(s: &BezPath, x: f64, y: f64) -> bool {
+    s.winding(Point::new(x, y)) != 0
+}
+
+#[test]
+fn a_dash_through_a_point_takes_its_join_and_an_end_dash_its_cap_as_the_solid_stroke_does() {
+    let net = styled_ell();
+    let dashed_out = stroke_outline_of(&ell(), &dashed(&[20.0, 10.0]), false, Some(&net));
+    let solid_out = stroke_outline_of(&ell(), &solid(), false, Some(&net));
+    // Around the corner, the dash from 50 to 70 is drawn like the solid stroke: a round join.
+    same_in(&dashed_out, &solid_out, (52.0, 68.0), (-8.0, 8.0)).unwrap_or_else(|p| panic!("the corner differs at {p:?}"));
+    // Around the end, the last dash takes the point's square cap, as the solid stroke does.
+    same_in(&dashed_out, &solid_out, (52.0, 68.0), (52.0, 68.0)).unwrap_or_else(|p| panic!("the end differs at {p:?}"));
+    // The layer alone would draw a miter there and leave the end butt.
+    let layer = stroke_center(&ell(), 10.0, &dashed(&[20.0, 10.0]));
+    assert!(covers(&layer, 64.5, -4.5) && !covers(&dashed_out, 64.5, -4.5), "the point's round join replaces the layer's miter");
+    assert!(!covers(&layer, 60.0, 63.0) && covers(&dashed_out, 60.0, 63.0), "the point's square cap is drawn at the end");
+    // The gaps stay gaps.
+    assert!(!covers(&dashed_out, 45.0, 0.0) && !covers(&dashed_out, 60.0, 15.0), "the dashes are where they were");
+}
+
+#[test]
+fn points_without_a_style_draw_their_dashes_as_before() {
+    let net = styled_ell();
+    let props = dashed(&[20.0, 10.0]);
+    let styled = stroke_outline_of(&ell(), &props, false, Some(&net));
+    let before = stroke_center(&ell(), 10.0, &props);
+    // From the unset start up to the dash before the corner, and along the second leg between the
+    // corner's dash and the last one.
+    same_in(&styled, &before, (-8.0, 48.0), (-8.0, 8.0)).unwrap_or_else(|p| panic!("the first leg differs at {p:?}"));
+    same_in(&styled, &before, (52.0, 68.0), (12.0, 48.0)).unwrap_or_else(|p| panic!("the second leg differs at {p:?}"));
+    // A network without styles strokes exactly as before.
+    let plain = VectorNetwork { vertices: styled_ell().vertices.iter().map(|v| Vertex::new(v.x, v.y)).collect(), ..styled_ell() };
+    assert_eq!(stroke_outline_of(&ell(), &props, false, Some(&plain)), stroke_center(&ell(), 10.0, &props));
+}
+
+#[test]
+fn the_dash_cap_keeps_the_ends_between_and_a_point_cap_wins_at_its_end() {
+    let net = styled_ell();
+    let props = StrokeProps { dash_cap: Some(StrokeCap::Round), ..dashed(&[20.0, 10.0]) };
+    let s = stroke_outline_of(&ell(), &props, false, Some(&net));
+    // The dash from 80 to 100 starts at (60, 20): a round dash end.
+    assert!(covers(&s, 60.0, 16.0) && !covers(&s, 64.5, 16.5), "a dash end in between is round");
+    // The last dash ends at the point with its own square cap: its corner is filled.
+    assert!(covers(&s, 64.5, 64.5), "the end takes the point's square cap");
+    // The unset start keeps the dash cap.
+    assert!(covers(&s, -4.0, 0.0) && !covers(&s, -4.5, -4.5), "the unset start is round");
+    // Where the corner's dash is cut for the join, it isn't capped.
+    let solid_round = stroke_outline_of(&ell(), &StrokeProps { dash_cap: Some(StrokeCap::Round), ..solid() }, false, Some(&net));
+    same_in(&s, &solid_round, (52.0, 68.0), (-8.0, 8.0)).unwrap_or_else(|p| panic!("the corner differs at {p:?}"));
+}
+
+#[test]
+fn custom_patterns_and_closed_paths_take_point_joins_too() {
+    let square = || figcraft_geom::Rect::new(0.0, 0.0, 60.0, 60.0).to_path(0.1);
+    let mut net = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(60.0, 0.0), Point::new(60.0, 60.0), Point::new(0.0, 60.0)], true);
+    if let Some(v) = net.vertices.get_mut(1) {
+        v.join = Some(StrokeJoin::Round);
+    }
+    let solid_out = stroke_outline_of(&square(), &solid(), true, Some(&net));
+    // Dash and a custom pattern, each with a dash through (60, 0): 50 to 65, and 10 to 62.
+    for dashes in [vec![15.0, 10.0], vec![5.0, 5.0, 52.0, 3.0]] {
+        let s = stroke_outline_of(&square(), &dashed(&dashes), true, Some(&net));
+        let layer = stroke_center(&square(), 10.0, &dashed(&dashes));
+        same_in(&s, &solid_out, (55.5, 68.0), (-8.0, 1.5)).unwrap_or_else(|p| panic!("{dashes:?}: the corner differs at {p:?}"));
+        assert!(covers(&layer, 64.5, -4.5) && !covers(&s, 64.5, -4.5), "{dashes:?}: the point's join replaces the layer's");
+    }
+    // One dash all the way round, cut at the point: the round join there and the layer's miter on
+    // the other corners, the start included.
+    let s = stroke_outline_of(&square(), &dashed(&[1000.0, 10.0]), true, Some(&net));
+    same_in(&s, &solid_out, (-8.0, 68.0), (-8.0, 68.0)).unwrap_or_else(|p| panic!("the whole loop differs at {p:?}"));
+    assert!(covers(&s, -4.5, -4.5) && !covers(&s, 64.5, -4.5));
+}
+
+#[test]
+fn a_dash_ending_at_a_point_with_a_join_keeps_its_dash_cap() {
+    // `20, 10` from 0 on the closed square: a gap ends at 60, at (60, 0), and the next dash starts
+    // there going down; none runs through.
+    let square = figcraft_geom::Rect::new(0.0, 0.0, 60.0, 60.0).to_path(0.1);
+    let mut net = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(60.0, 0.0), Point::new(60.0, 60.0), Point::new(0.0, 60.0)], true);
+    if let Some(v) = net.vertices.get_mut(1) {
+        v.join = Some(StrokeJoin::Round);
+    }
+    let props = StrokeProps { dash_cap: Some(StrokeCap::Square), ..dashed(&[20.0, 10.0]) };
+    let s = stroke_outline_of(&square, &props, true, Some(&net));
+    assert!(covers(&s, 64.5, -4.5) && covers(&s, 60.0, -3.0), "the dash starting there is square capped");
+    // Nothing runs through the point, so its join isn't drawn: the stroke is the one without it.
+    let before = stroke_center(&square, 10.0, &props);
+    same_in(&s, &before, (-8.0, 68.0), (-8.0, 68.0)).unwrap_or_else(|p| panic!("the stroke differs at {p:?}"));
+}
+
+#[test]
+fn junk_dashes_with_point_styles_do_not_panic() {
+    let net = styled_ell();
+    for dashes in [vec![f64::NAN, -1.0], vec![0.0, 1e-9], vec![1e-300, 1e300], vec![0.0, 5.0]] {
+        for dash_cap in [None, Some(StrokeCap::Round), Some(StrokeCap::Square)] {
+            let props = StrokeProps { dash_cap, ..dashed(&dashes) };
+            let s = stroke_outline_of(&ell(), &props, false, Some(&net));
+            assert!(s.elements().iter().all(|e| e.end_point().is_none_or(|p| p.x.is_finite() && p.y.is_finite())), "{dashes:?}");
+        }
+    }
+}
