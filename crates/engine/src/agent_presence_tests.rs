@@ -168,3 +168,55 @@ fn moving_the_view_escape_or_the_agent_leaving_stop_following() {
     assert!(s.agent_follow_check(gone));
     assert!(!s.agent_following());
 }
+
+#[test]
+fn following_never_takes_the_agent_back_to_a_page_it_left() {
+    let mut s = Session::new();
+    let first = s.ds().unwrap().page;
+    let other = id(&s.execute("page.add", &json!({"name": "Other"})).unwrap());
+    s.execute("view.prevPage", &json!({})).unwrap();
+    let a = &json!({"x": 0, "y": 0, "width": 40, "height": 40, "select": false});
+    s.execute_as(Some("Claude"), "shape.rectangle", a).unwrap();
+    s.execute("agent.follow", &json!({"on": true})).unwrap();
+    // It goes to the other page without selecting anything there: its old layer is stale.
+    s.execute_as(Some("Claude"), "view.nextPage", &json!({})).unwrap();
+    assert_eq!(s.ds().unwrap().page, other, "the page it went to");
+    assert!(s.agent_presence.as_ref().unwrap().layers.is_empty());
+    let next = id(&s.execute_as(Some("Claude"), "shape.rectangle", a).unwrap());
+    assert_eq!(s.ds().unwrap().doc.page_of(next), Some(other), "its next layer lands where it went");
+    assert_eq!(s.ds().unwrap().page, other);
+    assert_ne!(other, first);
+    assert!(s.agent_following());
+}
+
+#[test]
+fn another_agent_at_work_ends_following_the_first() {
+    let mut s = Session::new();
+    rect(&mut s, Some("Claude"), 0);
+    s.execute("agent.follow", &json!({"on": true})).unwrap();
+    let at = view(&s);
+    let far = rect(&mut s, Some("Gemini"), 30_000);
+    assert!(!s.agent_following(), "the follow was Claude's");
+    assert_eq!(view(&s), at, "the other agent's layer doesn't move the view");
+    assert!(!in_view(&s, far));
+}
+
+#[test]
+fn choosing_another_file_ends_following_and_a_routed_request_does_not() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let followed = s.ds().unwrap().uid;
+    rect(&mut s, Some("Claude"), 0);
+    s.execute("agent.follow", &json!({"on": true})).unwrap();
+    // A request naming the first file runs there for a moment: no choice of tab.
+    let first = s.docs[0].uid;
+    let f = s.bring_forward(&json!(first)).unwrap();
+    s.execute("view.get", &json!({})).unwrap();
+    s.put_back(f);
+    assert!(!s.agent_follow_check(web_time::Instant::now()));
+    assert_eq!(s.agent_follow_doc(), Some(followed));
+    // Switching tabs ends it.
+    s.execute("doc.switch", &json!({"index": 0})).unwrap();
+    assert!(s.agent_follow_check(web_time::Instant::now()));
+    assert!(!s.agent_following());
+}

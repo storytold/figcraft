@@ -22,6 +22,17 @@ pub(crate) fn shown<'a>(app: &'a FigApp, ctx: &egui::Context) -> Option<&'a Agen
     Some(p)
 }
 
+/// Each frame: following the agent ends once it is gone, you moved the view, or the window holding
+/// its file shows another tab.
+pub(crate) fn follow_check(app: &mut FigApp) {
+    app.session.agent_follow_check(Instant::now());
+    if let Some(uid) = app.session.agent_follow_doc()
+        && app.windows.active_doc(&app.session, app.windows.of(uid)) != Some(uid)
+    {
+        app.session.agent_unfollow();
+    }
+}
+
 /// Its avatar at `c` in the people row: ringed in its colour while it works, its name as the tip.
 /// A click opens its menu: Follow agent, or Stop following while `following`. True when that was
 /// chosen.
@@ -126,6 +137,20 @@ mod tests {
         click(&mut u, "Claude (agent)");
         assert!(labels(&mut u).iter().any(|(l, _)| l == "Stop following"));
         click(&mut u, "Stop following");
+        assert!(!u.app.session.agent_following());
+    }
+
+    #[test]
+    fn showing_another_tab_ends_following_the_agent() {
+        let mut u = Ui::new(Session::new());
+        u.run("file.new", json!({}));
+        rect(&mut u, Some("Claude"));
+        u.run("agent.follow", json!({"on": true}));
+        u.frames(2, Vec::new);
+        assert!(u.app.session.agent_following(), "still following while its tab is in front");
+        // A tab clicked in the tab bar puts the other file in front.
+        u.app.session.active = 0;
+        u.frames(2, Vec::new);
         assert!(!u.app.session.agent_following());
     }
 

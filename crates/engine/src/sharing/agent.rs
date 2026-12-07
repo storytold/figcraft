@@ -45,12 +45,15 @@ impl AgentPresence {
     }
 }
 
-/// Following the agent at work in file `doc`: the view the follow last left (page, centre, zoom);
-/// any other view means the user moved it.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Following the agent named `name` at work in file `doc`: the view the follow last left (page,
+/// centre, zoom), any other view meaning the user moved it; and the count of files chosen to be in
+/// front then ([`Session::document_selection_revision`]), so choosing another one ends it.
+#[derive(Clone, Debug, PartialEq)]
 pub struct AgentFollow {
+    name: String,
     doc: u64,
     shown: (NodeId, f64, f64, f64),
+    chosen: u64,
 }
 
 /// Whether two view numbers are the same view.
@@ -58,8 +61,8 @@ fn same(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1e-6 * a.abs().max(b.abs()).max(1.0)
 }
 
-/// The document and selection a command started from: (file, document, selection).
-pub(crate) type Before = (u64, Arc<Document>, Vec<NodeId>);
+/// The document and selection a command started from: (file, document, selection, page).
+pub(crate) type Before = (u64, Arc<Document>, Vec<NodeId>, NodeId);
 
 /// The layers a command worked on, going from `before` to `after`: the innermost layers it edited
 /// (a parent changes with its children's list), else the selection it changed to; `None` when it
@@ -77,16 +80,18 @@ fn touched(before: &Document, after: &Document, sel_before: &[NodeId], sel_after
 impl Session {
     /// The document and selection before a command, for [`Session::note_agent`].
     pub(crate) fn agent_before(&self) -> Option<Before> {
-        self.ds().ok().map(|d| (d.uid, d.doc.clone(), d.selection.clone()))
+        self.ds().ok().map(|d| (d.uid, d.doc.clone(), d.selection.clone(), d.page))
     }
 
     /// The running command is the agent's: it is at work, on what it just edited or selected
-    /// (else on what it worked on before in the same file).
+    /// (else on what it worked on before in the same file, unless it went to another page).
     pub(crate) fn note_agent(&mut self, before: Option<Before>) {
         let (Some(name), Ok(ds)) = (self.agent.clone(), self.ds()) else { return };
-        let uid = ds.uid;
-        let now = before.filter(|b| b.0 == uid).and_then(|(_, doc, sel)| touched(&doc, &ds.doc, &sel, &ds.selection));
-        let kept = self.agent_presence.take().filter(|p| p.doc == uid && p.name == name).map(|p| p.layers);
+        let (uid, page) = (ds.uid, ds.page);
+        let before = before.filter(|b| b.0 == uid);
+        let moved = before.as_ref().is_some_and(|b| b.3 != page);
+        let now = before.and_then(|(_, doc, sel, _)| touched(&doc, &ds.doc, &sel, &ds.selection));
+        let kept = self.agent_presence.take().filter(|p| p.doc == uid && p.name == name && !moved).map(|p| p.layers);
         let layers = now.or(kept).unwrap_or_default();
         self.agent_presence = Some(AgentPresence { name, doc: uid, layers, at: Instant::now() });
         self.agent_follow_apply();
@@ -114,13 +119,22 @@ impl Session {
         self.agent_follow.take().is_some()
     }
 
-    /// End following when the agent's presence is gone at `now` or went to another file, the file
-    /// closed, or the user moved its view since the follow last left it. True when it ended. The
+    /// The file whose view follows the agent, while one does.
+    pub fn agent_follow_doc(&self) -> Option<u64> {
+        self.agent_follow.as_ref().map(|f| f.doc)
+    }
+
+    /// End following when the agent's presence is gone at `now`, went to another file or is
+    /// another agent's, the file closed, another file was chosen to be in front, or the user moved
+    /// its view since the follow last left it. A request routed to another file for a moment
+    /// (`document` on a control call, a background command) is no choice. True when it ended. The
     /// window calls it every frame; [`Session::execute_as`] before each command.
     pub fn agent_follow_check(&mut self, now: Instant) -> bool {
-        let Some(f) = self.agent_follow else { return false };
+        let Some(f) = self.agent_follow.as_ref() else { return false };
         let (page, cx, cy, zoom) = f.shown;
-        let kept = self.agent_presence_at(now).is_some_and(|p| p.doc == f.doc)
+        let front = self.ds().ok().map(|d| d.uid);
+        let kept = self.agent_presence_at(now).is_some_and(|p| p.doc == f.doc && p.name == f.name)
+            && (self.document_selection_revision == f.chosen || front == Some(f.doc))
             && self
                 .docs
                 .iter()
@@ -135,8 +149,12 @@ impl Session {
     /// While following: show what the agent works on, on its page, fitting it unless all of it is
     /// in view already. An agent that only looked keeps the view where it is.
     pub(crate) fn agent_follow_apply(&mut self) {
-        let Some(f) = self.agent_follow else { return };
-        let Some(layers) = self.agent_presence.as_ref().filter(|p| p.doc == f.doc).map(|p| p.layers.clone()) else { return };
+        let Some(f) = self.agent_follow.take() else { return };
+        // Another agent at work, or in another file: the one followed is gone, so following ends.
+        let Some(layers) = self.agent_presence.as_ref().filter(|p| p.doc == f.doc && p.name == f.name).map(|p| p.layers.clone()) else {
+            return;
+        };
+        let chosen = self.document_selection_revision;
         let Some(ds) = self.docs.iter_mut().find(|d| d.uid == f.doc) else { return };
         let doc = ds.doc.clone();
         let was = (ds.page, ds.view.cx, ds.view.cy, ds.view.zoom);
@@ -164,7 +182,10 @@ impl Session {
         if shown != was {
             ds.revision += 1;
         }
-        self.agent_follow = Some(AgentFollow { doc: f.doc, shown });
+        // An explicit choice of file this command made counts from here only when it kept this
+        // one in front; otherwise the check ends following.
+        let chosen = if self.ds().is_ok_and(|d| d.uid == f.doc) { chosen } else { f.chosen };
+        self.agent_follow = Some(AgentFollow { shown, chosen, ..f });
     }
 }
 
@@ -182,7 +203,8 @@ fn follow(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("agent.follow", "no AI agent is at work in this file"));
     };
     let ds = s.ds()?;
-    s.agent_follow = Some(AgentFollow { doc, shown: (ds.page, ds.view.cx, ds.view.cy, ds.view.zoom) });
+    let shown = (ds.page, ds.view.cx, ds.view.cy, ds.view.zoom);
+    s.agent_follow = Some(AgentFollow { name: name.clone(), doc, shown, chosen: s.document_selection_revision });
     s.agent_follow_apply();
     Ok(json!({"following": true, "agent": name}))
 }
