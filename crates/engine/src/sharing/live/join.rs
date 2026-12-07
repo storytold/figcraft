@@ -3,7 +3,8 @@ use super::host::{
 };
 use super::types::{Published, Role, SessionId, Share, Shared, Status, join_target};
 use super::{
-    Admin, AdminReply, CommandSpec, EngineError, Live, Result, Resume, Session, Value, bad, display_name, get, json, num, req_string, spec, string,
+    Admin, AdminReply, CommandSpec, EngineError, Live, NodeId, Result, Resume, Session, Value, bad, display_name, get, json, num, req_string, spec,
+    string,
 };
 
 fn join(s: &mut Session, p: &Value) -> Result<Value> {
@@ -12,9 +13,25 @@ fn join(s: &mut Session, p: &Value) -> Result<Value> {
         Some(code) => code,
         None => req_string(CMD, p, "link").map_err(|_| bad(CMD, "give the join `code` you were told, or the invite `link`"))?,
     };
-    let link = join_target(&s.prefs.publish_server, &typed).map_err(|e| bad(CMD, e))?;
+    let (typed, layer) = link_and_layer(&typed);
+    let link = join_target(&s.prefs.publish_server, typed).map_err(|e| bad(CMD, e))?;
     let id = start_join(s, CMD, &link, None, None, None)?;
+    if let Some(live) = s.live.sessions.get_mut(&id) {
+        live.open_on = layer;
+    }
     Ok(s.live.get(id).map_or(Value::Null, |l| s.summary(l)))
+}
+
+/// A join link or code may end with the layer to open on, `<link>&node=<layer id>` (the id the CLI
+/// and the JSON export give, `0:12`, or a layer's link): the link without it, which is all the
+/// server sees, and the layer when the id reads as one (one that doesn't is dropped, and the file
+/// opens as usual). Only a last `&node=` is the layer: one with other parameters after it is part
+/// of the link, as before, and goes to the server whole.
+fn link_and_layer(typed: &str) -> (&str, Option<NodeId>) {
+    match typed.rsplit_once("&node=").filter(|(_, layer)| !layer.contains('&')) {
+        Some((link, layer)) => (link, layer.parse().ok()),
+        None => (typed, None),
+    }
 }
 
 /// Start joining the session behind `link` for command `cmd`: the new session. `published` and
@@ -213,7 +230,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "collab.join",
             "Join live session",
-            "{code | link (a join code: K7M-2QX-9TD from a server, asked at the server in Preferences; a longer one for the local network; spaces, dashes and case don't matter, O reads as 0 and I or L as 1; or an invite link: figcraft://join?host=…&file=…&token=…, figcraft://join?server=ws(s)://…&file=…&token=… or ws(s)://host:port/?file=…&token=…, from a session an app hosts or a server's share link; either key takes either)} → the new session: {session, status: \"connecting\", …}; its file opens in a tab of its own (other files' sessions go on) and `collab.peers` tells when it's live (`sessions` lists it until then, and if it fails)",
+            "{code | link (a join code: K7M-2QX-9TD from a server, asked at the server in Preferences; a longer one for the local network; spaces, dashes and case don't matter, O reads as 0 and I or L as 1; or an invite link: figcraft://join?host=…&file=…&token=…, figcraft://join?server=ws(s)://…&file=…&token=… or ws(s)://host:port/?file=…&token=…, from a session an app hosts or a server's share link; either key takes either; either may end with `&node=<layer id>`, never sent to the server: once the file is ready it opens on that layer's page, the layer selected and zoomed to, or on that page for a page's id; an id that isn't there or doesn't read as one opens the file as usual)} → the new session: {session, status: \"connecting\", …}; its file opens in a tab of its own (other files' sessions go on) and `collab.peers` tells when it's live (`sessions` lists it until then, and if it fails)",
             false,
             join
         ),
