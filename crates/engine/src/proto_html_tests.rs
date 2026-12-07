@@ -203,6 +203,18 @@ check('the layer on top enters and leaves too', shown(), '#s2');
 restart('');
 move(80, 80);
 check('a web link on mouse enter', opened.join(), 'https://example.com/?a=1&b=2');
+
+restart('');
+move(25, 10);
+move(15, 10);
+check('a Back with nowhere to go does not stop the hover it moved onto', shown(), 's1 (hover)');
+
+restart('#s0');
+move(15, 15);
+check('hovering over a screen the history is on', shown(), 's1 (hover)');
+move(5, 5);
+check('a link to the screen under the hover screen shows it', shown(), '#s0');
+check('without a second entry for it', entries.length, 1);
 console.log('ok');
 "#;
 
@@ -219,7 +231,10 @@ fn hover_triggers_play_in_the_page_script() {
     // Above the clicking `tap`, a layer that only leaves.
     let cover = layer(&mut s, a, 10, 50, "cover");
     let (web, bounce) = (layer(&mut s, a, 70, 70, "web"), layer(&mut s, a, 40, 70, "bounce"));
+    let noback = layer(&mut s, a, 20, 0, "noback");
     let (leave, back) = (layer(&mut s, b, 0, 0, "leave"), layer(&mut s, b, 40, 40, "back"));
+    // Inside where `hover` is, on its hover screen: a link back to the screen under it.
+    let home = idv(&ex(&mut s, "shape.rectangle", json!({"x": 2, "y": 2, "width": 6, "height": 6, "parent": b, "name": "home"})));
     let add = |s: &mut Session, id: NodeId, trigger: &str, action: Value| {
         ex(s, "proto.interaction.add", json!({"id": id, "trigger": {"type": trigger}, "action": action}));
     };
@@ -234,6 +249,8 @@ fn hover_triggers_play_in_the_page_script() {
     add(&mut s, web, "mouseEnter", json!({"type": "openUrl", "url": "https://example.com/?a=1&b=2", "newTab": false}));
     add(&mut s, leave, "mouseLeave", json!({"type": "back"}));
     add(&mut s, back, "mouseEnter", json!({"type": "back"}));
+    add(&mut s, noback, "mouseLeave", json!({"type": "back"}));
+    add(&mut s, home, "mouseEnter", json!({"type": "navigate", "dest": a}));
 
     let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
     let script = &html[html.find("<script>").unwrap() + 8..html.find("</script>").unwrap()];

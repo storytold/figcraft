@@ -26,13 +26,15 @@ const MAX_SIDE: f64 = 8192.0;
 /// one that hovers shows its screen (class `hov`) while the pointer stays where it was. They take no
 /// clicks (see the style), so a click reaches the top-most clicking hotspot below them. A screen
 /// change forgets what the pointer was over without leaving it; only a hotspot hidden under its own
-/// hover screen leaves, once the pointer leaves its place or the window. Touch can't hover.
+/// hover screen leaves, once the pointer leaves its place or the window. Touch can't hover. `go`
+/// says whether it did anything: a Back with nowhere to go doesn't stop the pointer's other
+/// triggers, as in the player. A link to the screen under a hover screen just ends the hover.
 const NAV_SCRIPT: &str = concat!(
     "let h=null,inside=[];",
-    "const go=(t,b)=>{if(t==='back'){if(history.state)history.back()}",
-    "else if(t[0]==='#'){if(t!==location.hash){inside=[];location.hash=t;history.replaceState(1,'')}}",
-    "else if(b)window.open(t,'_blank','noopener');else location.href=t};",
-    "const act=(a,k)=>{const d=a.dataset;if(d[k]){go(d[k],k+'Blank'in d);return 1}};",
+    "const go=(t,b)=>{if(t==='back'){if(!history.state)return;history.back()}",
+    "else if(t[0]==='#'){if(t!==location.hash){inside=[];location.hash=t;history.replaceState(1,'')}else if(h)unhover();else return}",
+    "else if(b)window.open(t,'_blank','noopener');else location.href=t;return 1};",
+    "const act=(a,k)=>{const d=a.dataset;return d[k]&&go(d[k],k+'Blank'in d)};",
     "document.addEventListener('click',e=>{const a=e.target.closest('a[href^=\"#s\"]');if(a){e.preventDefault();go(a.hash)}});",
     "const shown=()=>h?h.s:(/^#s\\d+$/.test(location.hash)&&document.querySelector(location.hash))||document.querySelector('.start');",
     "const unhover=left=>{if(h){const a=h.a;h.s.classList.remove('hov');document.body.classList.remove('h');h=null;inside=[];",
