@@ -28,8 +28,8 @@ const MAX_OVERLAYS: usize = 256;
 /// outside an overlay set to close so, close the top one; changing screens closes them all. Only
 /// the top overlay can be used: everything else on its screen is `inert` (no clicks, focus or
 /// keys) while it is open. Focus moves into an overlay as it opens and back to the link that opened
-/// it as it closes.
-const NAV_SCRIPT: &str = r##"const k=[],f=()=>{const t=k.length?k[k.length-1][0]:null,p=t&&t.parentNode;document.querySelectorAll('.s>*').forEach(e=>{e.inert=!!p&&e.parentNode===p&&e!==t})},c=()=>{const x=k.pop();if(x){x[0].hidden=true;f();x[1].focus()}return!!x},z=()=>{while(c());};document.addEventListener('click',e=>{const a=e.target.closest('a'),h=(a&&a.getAttribute('href'))||'';if(h.startsWith('#s')){e.preventDefault();z();if(a.hash!==location.hash){location.hash=a.hash;history.replaceState(1,'')}}else if(h.startsWith('#o')){e.preventDefault();const o=document.getElementById(h.slice(1));if(o&&o.hidden){o.hidden=false;k.push([o,a]);f();o.firstChild.focus()}}else if(h==='#x'||(h.startsWith('javascript:')&&k.length)){e.preventDefault();c()}else if(!a&&k.length){const t=k[k.length-1][0];if(t.dataset.out!=null&&e.target.closest('.d')?.parentNode!==t)c()}});addEventListener('hashchange',z)"##;
+/// it as it closes. Escape closes the top overlay when a click outside would.
+const NAV_SCRIPT: &str = r##"const k=[],f=()=>{const t=k.length?k[k.length-1][0]:null,p=t&&t.parentNode;document.querySelectorAll('.s>*').forEach(e=>{e.inert=!!p&&e.parentNode===p&&e!==t})},c=()=>{const x=k.pop();if(x){x[0].hidden=true;f();x[1].focus()}return!!x},z=()=>{while(c());};document.addEventListener('keydown',e=>{if(e.key==='Escape'&&k.length&&k[k.length-1][0].dataset.out!=null){e.preventDefault();c()}});document.addEventListener('click',e=>{const a=e.target.closest('a'),h=(a&&a.getAttribute('href'))||'';if(h.startsWith('#s')){e.preventDefault();z();if(a.hash!==location.hash){location.hash=a.hash;history.replaceState(1,'')}}else if(h.startsWith('#o')){e.preventDefault();const o=document.getElementById(h.slice(1));if(o&&o.hidden){o.hidden=false;k.push([o,a]);f();o.firstChild.focus()}}else if(h==='#x'||(h.startsWith('javascript:')&&k.length)){e.preventDefault();c()}else if(!a&&k.length){const t=k[k.length-1][0];if(t.dataset.out!=null&&e.target.closest('.d')?.parentNode!==t)c()}});addEventListener('hashchange',z)"##;
 
 /// What one hotspot does in the exported page.
 enum Link {
@@ -158,6 +158,13 @@ impl Export<'_> {
             self.left_out.insert(format!("overlays after the first {MAX_OVERLAYS}"));
             return Ok(None);
         }
+        let at = place(o, screen, area.size(), anchor);
+        // Wholly past the screen's edge it would show nothing and nothing in it could close it.
+        let seen = at.intersect(screen);
+        if seen.width() <= 0.0 || seen.height() <= 0.0 {
+            self.left_out.insert("overlays placed wholly off their screen".into());
+            return Ok(None);
+        }
         let img = match self.images.iter().position(|(d, _)| *d == o.dest) {
             Some(i) => i,
             None => {
@@ -167,7 +174,6 @@ impl Export<'_> {
         };
         let n = self.overlays;
         self.overlays += 1;
-        let at = place(o, screen, area.size(), anchor);
         let slot = layers.len();
         layers.push(String::new());
         chain.push(o.dest);

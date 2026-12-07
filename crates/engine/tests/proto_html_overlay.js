@@ -41,11 +41,13 @@ const img1 = el({ class: 'i i1' }, d1);
 const back1 = el({ href: 'javascript:if(history.state)history.back()' }, d1);
 const ids = { o0, o1 };
 
-let click, hashchange;
+const on = {};
+let hashchange;
+const click = e => on.click(e);
 const location = { hash: '' };
 const history = { replaceState() {} };
 const document = {
-  addEventListener: (_, f) => (click = f),
+  addEventListener: (type, f) => (on[type] = f),
   getElementById: id => ids[id],
   querySelectorAll: sel => (sel === '.s>*' ? section.children : []),
 };
@@ -58,6 +60,7 @@ const fire = target => {
   click({ target, preventDefault: () => (prevented = true) });
   return prevented;
 };
+const key = k => on.keydown({ key: k, preventDefault() {} });
 let failed = 0;
 const check = (ok, what) => { console.log((ok ? 'ok   ' : 'FAIL ') + what); if (!ok) failed++; };
 
@@ -73,6 +76,8 @@ check(!o1.hidden && focused === d1, 'a nested overlay opens and takes the focus'
 check(!usable(close0) && !usable(nav), 'the overlay under it is out of reach too');
 fire(o1);
 check(!o1.hidden, 'without close-on-outside a click outside keeps it');
+key('Escape');
+check(!o1.hidden, 'and so does Escape');
 fire(img1);
 check(!o1.hidden, 'and so does a click on it');
 check(fire(back1), "Back in an overlay doesn't leave the screen");
@@ -81,6 +86,12 @@ check(focused === more && usable(close0), 'the overlay under it is usable again,
 fire(o0);
 check(o0.hidden, 'a click outside an overlay set so closes it');
 check(focused === open && usable(nav) && usable(back), 'the screen is usable again, focus back on the link that opened');
+fire(open);
+key('Enter');
+check(!o0.hidden, 'other keys leave it open');
+key('Escape');
+check(o0.hidden, 'Escape closes an overlay a click outside would close');
+check(focused === open && usable(nav), 'Escape gives the screen and the focus back to the link that opened it');
 fire(open);
 fire(close0);
 check(o0.hidden, 'Close overlay closes it');

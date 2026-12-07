@@ -239,6 +239,27 @@ fn overlays_and_their_links_stop_at_the_screen_edge() {
     assert!(o0.contains("style=\"left:40.000%;top:40.000%;width:10.000%;height:10.000%\""), "a link across the edge stops there: {o0}");
 }
 
+#[test]
+fn overlays_wholly_off_their_screen_are_left_out() {
+    let mut s = Session::new();
+    let home = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 200})));
+    let menu = idv(&ex(&mut s, "frame.create", json!({"x": 300, "y": 0, "width": 100, "height": 100})));
+    let away = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10, "parent": home})));
+    let close = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10, "parent": menu})));
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": away, "action": {"type": "openOverlay", "dest": menu, "position": "manual", "offset": [500, 0], "closeOnOutside": false}}),
+    );
+    ex(&mut s, "proto.interaction.add", json!({"id": close, "action": {"type": "closeOverlay"}}));
+
+    let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
+    let html = html_of(&r);
+    assert!(!html.contains("id=\"o0\"") && !html.contains("href=\"#o"), "nothing opens an overlay no one could see or close");
+    assert!(!html.contains(".i0{"), "and its image is not in the file");
+    assert!(r["warnings"].to_string().contains("wholly off their screen"), "{}", r["warnings"]);
+}
+
 /// The exported script, played by `tests/proto_html_overlay.js` in Node: clicks and focus open and
 /// close overlays, and nothing under the top one can be clicked or tabbed to. Skipped without Node.
 #[test]
