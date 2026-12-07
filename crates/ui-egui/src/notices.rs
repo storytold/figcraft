@@ -56,8 +56,11 @@ impl Notices {
     }
 
     /// [`push`](Self::push) for an engine message shown translated, `english` its engine text.
+    /// The same message is matched by its engine English, so one shown again in another language
+    /// still moves its entry.
     pub fn push_translated(&mut self, text: &str, english: Option<&str>, at: u64) {
-        if let Some(i) = self.list.iter().position(|n| n.text == text) {
+        let same = english.unwrap_or(text);
+        if let Some(i) = self.list.iter().position(|n| n.english.as_deref().unwrap_or(&n.text) == same) {
             self.list.remove(i);
         } else if self.list.len() == KEEP {
             self.list.pop_front();

@@ -37,6 +37,8 @@ fn refusal_toasts_read_in_a_draft_language_and_the_control_channel_in_english() 
     assert!(shown.contains("`board.sticky`") && !shown.contains(NEEDS_BOARD) && !shown.contains("not available"), "{shown}");
     assert_eq!(app.ui.last_error.as_deref(), Some(english.as_str()), "the control channel's lastError stays English");
     assert_eq!(newest_notice(&app), english, "the notifications the control channel reads stay English");
+    let items = app.inspect()["notices"]["items"].as_array().map(Vec::len);
+    assert_eq!(items, Some(1), "the refusal shown again in another language is one notification");
 
     // A refused step of a batch keeps its step number, translated too.
     let batch = json!({"commands": [{"command": "board.sticky", "params": {"x": 0, "y": 0}}]});
