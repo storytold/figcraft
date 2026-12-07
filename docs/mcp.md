@@ -2390,8 +2390,8 @@ ask for other permissions); `plugin.directory.publish {path | plugin, server}` a
   with the family missing it is a note; a line height below the font's natural height keeps `LineHeight` and adds `LineStackingStrategy.BlockLineHeight`, with no shift. Vectors, booleans and shapes are a
   `Microsoft.UI.Xaml.Shapes.Path` with `Data("F1 M …")` (`F1` non-zero, `F0` even-odd; at most 5,000 elements), one solid `Fill` and one
   solid `Stroke`; gradients, several fills or strokes, effects and bigger outlines are an `Image` on `ms-appx:///Assets/<name>.png` with a
-  comment to export it. Image fills are an `ImageBrush` on `<name>.png` (names lowercase ASCII, unique in the snippet; the files are not
-  written). Shadows, blurs, blend modes, masks, gradients beyond the first stop, pattern fills, stroke alignment other than inside,
+  comment to export it. Image fills are an `ImageBrush` on `<name>.png` (names lowercase ASCII starting with a letter, unique in the
+  snippet, never a Windows device name such as `con`; `inspect.code` doesn't write the files, `inspect.exportUno` below does). Shadows, blurs, blend modes, masks, gradients beyond the first stop, pattern fills, stroke alignment other than inside,
   corner smoothing and arcs are `// not mapped: …` comments. A component (or set) is a `public sealed partial class Card :
   UserControl` whose constructor takes its properties as optional named parameters: text `string`, boolean `bool`, a variant
   property a `public enum CardSize { Small, Large }` (component and property name), an instance swap a `FrameworkElement?` that
@@ -2404,6 +2404,16 @@ ask for other permissions); `plugin.directory.publish {path | plugin, server}` a
   `Component` (`GridComponent`), and locals never take a parameter's name. `inspect.componentCode {language: uno}` returns the
   same parts as for the other languages; `inspect.code` on an instance writes its call as a comment above the namespace, since
   no statement may come before a file-scoped namespace.
+- **Uno code as a folder:** `inspect.exportUno {id?, dir?, zip?}` writes the layer's Uno code (the same text `inspect.code
+  {language: uno}` returns) as `<Class>.cs` into `dir`, with every PNG it refers to at the path it uses: `ms-appx:///Assets/<name>.png`
+  is `Assets/<name>.png` in the folder. Asset names are unique across the whole file (also between the view, slot content and a
+  component's definition). An image fill's picture is the file's own PNG byte for byte, or re-encoded as PNG when the file holds
+  another format; a layer a path can't draw is rendered by itself at 2x in its own coordinates (the frames around it don't turn or
+  clip it), visible even when hidden (a component property may show it), and without its own opacity and rotation, which the code
+  sets on the `Image`. Files already there are replaced. Without `dir`, each file comes back as base64 `data`, or with `zip: true` all of them as
+  one base64 zip. → `{files: [{path, bytes, source: code|original|converted|rendered, id, file? | data?}], skipped: [{path, id, why}],
+  dir?, data?}`; an asset that can't be made (the file doesn't hold the image) is listed in `skipped` and its path stays missing. The
+  Inspect tab's Code section offers the same as **Export to folder…** under Uno code (a zip download in the browser).
 - **Code connect:** link a component (a variant links its set) to the code component it is built
   as, per language (`react`, `leptos`, `vue`, `swiftui`, `compose`, `arkui`, `flutter`, `uno`, `raw`; Uno's import path is a C#
   namespace, `importPath: "Acme.Ui"` giving `using Acme.Ui;`, its default template `new AcmeCard(title: {title})`): `codeConnect.set {id?, language?, importPath?,
