@@ -100,26 +100,35 @@ fn a_published_library_is_announced_to_the_files_that_enable_it() {
     assert!(notices(&mut unrelated).is_empty(), "a file that doesn't enable the library hears nothing");
 }
 
-/// What an app gets from a server that sends no notices (one from before them, or one that
-/// doesn't hold the file the app is in): nothing tells it of the new version, and the regular
-/// check, as the Assets panel makes now and then, still finds it.
+/// What a connected app gets from a server that sends no notices: Bo is live in a file on one
+/// server and uses a library published on another. The server he is connected to never hears of
+/// the publish, as a server from before notices never tells of one: his session goes on, nothing
+/// tells his app of the new version, and the regular check, as the Assets panel makes now and
+/// then, still finds it.
 #[test]
 fn without_a_notice_the_regular_check_finds_the_update() {
+    let lib_dir = TempDir::new("library-no-notice-lib");
+    let lib_server = crate::start(&config(lib_dir.path())).unwrap();
+    let (mut a, button, lib) = design_system(lib_dir.path(), lib_server.addr());
+    // Bo works live in a file on a server of his own, connected all along.
     let dir = TempDir::new("library-no-notice");
     let server = crate::start(&config(dir.path())).unwrap();
-    let addr = server.addr();
-    let (mut a, button, lib) = design_system(dir.path(), addr);
-    // Bo's file stays on his computer: no live session, so no notice can reach his app.
     let mut b = session("Bo");
+    ex(&mut b, "frame.create", json!({"x": 0, "y": 0, "width": 10, "height": 10, "name": "Page"}));
+    publish(&mut b, dir.path(), server.addr());
     let lid = ex(&mut b, "library.add", json!({"path": lib.view}))["id"].as_str().unwrap().to_string();
     ex(&mut b, "library.place", json!({"library": lid, "component": "Button", "x": 0, "y": 0}));
-    assert!(!b.live().syncing());
+    pump(&mut [&mut b], "the library enabled in the live file", |s| {
+        s[0].live().client().is_some_and(|c| c.pending() == 0 && c.confirmed().document().libraries.enabled.iter().any(|l| l.id == lid))
+    });
 
     ex(&mut a, "node.set", json!({"id": button, "props": {"fill": "#00ff00"}}));
     assert_eq!(ex(&mut a, "library.publishToServer", json!({}))["version"], 2);
     for _ in 0..20 {
         b.live_poll();
+        b.live_sync();
     }
+    assert!(b.live().syncing(), "still connected");
     assert_eq!(version(&b, &lib.view), Some(1), "nothing arrives by itself");
     b.refresh_server_libraries();
     pump(&mut [&mut b], "the new version, found by the check", |s| version(s[0], &lib.view) == Some(2));
