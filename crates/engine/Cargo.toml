@@ -49,6 +49,8 @@ tar = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
+# Short test videos (the video trigger and action tests).
+figcraft-format = { workspace = true, features = ["test-support"] }
 zip = { workspace = true }
 craft-heif = { workspace = true, features = ["test-support"] }
 wat = { workspace = true }

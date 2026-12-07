@@ -91,6 +91,8 @@ mod publish_withdraw_tests;
 #[cfg(test)]
 mod scrollbar_tests;
 #[cfg(test)]
+mod stamp_wheel_tests;
+#[cfg(test)]
 mod theme_startup_tests;
 
 #[cfg(test)]
@@ -248,6 +250,8 @@ mod live_join_tests;
 #[cfg(test)]
 mod live_joining_tests;
 #[cfg(test)]
+mod live_layer_link_tests;
+#[cfg(test)]
 mod live_publish_to_tests;
 #[cfg(test)]
 mod live_server_tests;
@@ -290,6 +294,8 @@ mod nav_bar_tests;
 #[cfg(test)]
 mod notices_tests;
 #[cfg(test)]
+mod number_format_tests;
+#[cfg(test)]
 mod online_tests;
 #[cfg(test)]
 mod open_issues_tests;
@@ -299,6 +305,8 @@ mod padding_individual_tests;
 mod page_variable_modes_tests;
 #[cfg(test)]
 mod pages_scroll_tests;
+#[cfg(test)]
+mod palette_shortcut_tests;
 #[cfg(test)]
 mod palette_tests;
 #[cfg(test)]
@@ -376,6 +384,8 @@ mod selection_colors_tests;
 #[cfg(test)]
 mod server_files_tests;
 #[cfg(test)]
+mod shortcut_file_tests;
+#[cfg(test)]
 mod shortcut_keys_tests;
 #[cfg(test)]
 mod shortcut_rebind_tests;
@@ -391,6 +401,8 @@ mod stroke_settings_tests;
 mod style_folder_rename_tests;
 #[cfg(test)]
 mod style_props_tests;
+#[cfg(test)]
+mod tab_copy_id_tests;
 #[cfg(test)]
 mod table_paste_tests;
 #[cfg(test)]
@@ -480,6 +492,7 @@ pub use canvas::mind_handles;
 pub use canvas::proto_canvas;
 pub use canvas::render_worker;
 use canvas::selection_spacing;
+pub use canvas::stamp_wheel;
 pub use canvas::variant_add;
 pub use canvas::widget_bar;
 pub use dialogs::branch_ui;
@@ -505,6 +518,7 @@ pub use panels::layout_panel;
 pub use panels::list_drag;
 pub use panels::mind_outline;
 pub use panels::proto_editor;
+pub use panels::proto_media;
 pub use panels::proto_panel;
 pub use panels::right;
 pub use panels::scale_panel;
@@ -674,6 +688,9 @@ pub struct UiState {
     /// The tab shown last. It is on screen while `present` has a value.
     pub present_active: Option<u64>,
     pub present_next: u64,
+    /// The field that had the keyboard when a presentation tab came to the front, and the file it
+    /// edits: it gets the keyboard back when that file does, so arrow steps carry on.
+    pub present_return: Option<tabs::FieldReturn>,
     /// The full-window presenter's options (how it sizes the prototype), kept between
     /// presentations.
     pub present_view: present::PresentView,
@@ -918,6 +935,7 @@ impl Default for UiState {
             presents: Vec::new(),
             present_active: None,
             present_next: 1,
+            present_return: None,
             present_view: present::PresentView::default(),
             preview: None,
             view_only: None,
@@ -1096,6 +1114,12 @@ pub struct FigApp {
     pub(crate) control_input_roots: Option<Arc<figcraft_engine::file_access::Roots>>,
     /// Those roots while a frame applies the batch ([`windows::guard`] confines it to them).
     pub(crate) applied_roots: Option<Arc<figcraft_engine::file_access::Roots>>,
+    /// For each viewport, the number of its frames after one that applied a control-channel pointer
+    /// press or release: egui may finish that click a frame later (a press and release in one
+    /// batch), so these frames of that viewport still count as automation ([`windows::guard`]) and
+    /// nothing only the person may choose can be ticked by it. One entry per viewport, so a
+    /// simulated click in another window neither replaces nor ends this one's.
+    pub(crate) synthetic_tails: Vec<(egui::ViewportId, u8)>,
     /// The viewport whose batch this frame took into its raw input (`applied_input`/`applied_acks`).
     pub(crate) applied_frame: Option<egui::ViewportId>,
     /// Monotonic time for background work and capture deadlines.
