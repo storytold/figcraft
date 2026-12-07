@@ -94,14 +94,19 @@ fn pick(u: &mut Ui, shown: &str, item: &str) {
 
 /// Type `text` into the percentage field named `name` and press Enter.
 fn type_percent(u: &mut Ui, name: &str, text: &str) {
-    // The editor's field: the one nearest its Mix choice (the Design panel has an Opacity too).
-    let mix = node(u, "the Mix choice", |n| n.label() == Some("Mix") && n.role() == Role::Button);
-    let fields = nodes(u, |n| n.label() == Some(name) && n.role() != Role::Button);
-    let p = *fields.iter().min_by(|a, b| a.distance(mix).total_cmp(&b.distance(mix))).unwrap_or_else(|| panic!("no {name} field"));
+    let p = percent_field(u, name);
     click(u, p);
     u.frame(vec![Event::Text(text.into())]);
     press(u, Key::Enter);
     u.frame(vec![]);
+}
+
+/// The middle of the editor's percentage field named `name`: the one nearest its Mix choice (the
+/// Design panel has an Opacity too).
+fn percent_field(u: &mut Ui, name: &str) -> Pos2 {
+    let mix = node(u, "the Mix choice", |n| n.label() == Some("Mix") && n.role() == Role::Button);
+    let fields = nodes(u, |n| n.label() == Some(name) && n.role() != Role::Button);
+    *fields.iter().min_by(|a, b| a.distance(mix).total_cmp(&b.distance(mix))).unwrap_or_else(|| panic!("no {name} field"))
 }
 
 fn undo(u: &mut Ui) {
@@ -301,6 +306,70 @@ fn the_editor_closes_when_another_document_takes_the_window() {
     assert!(!editing(&u), "the editor closed");
     assert!(nodes(&mut u, |n| n.role() == Role::ComboBox && n.value() == Some("Colour")).is_empty(), "no operand dropdowns left");
     assert_eq!(value(&u, "accent"), before);
+}
+
+#[test]
+fn alpha_from_a_mix_of_colours_reads_a_variable_that_does_not_loop() {
+    let mut u = window();
+    let (ink, paper) = (id_of(&u, "ink"), id_of(&u, "paper"));
+    let mode = u.app.session.doc().unwrap().variables.get("ink").unwrap().values.keys().next().unwrap().clone();
+    // ink, the first colour listed, reads accent: accent can't read it.
+    u.app
+        .session
+        .execute("variable.set", &json!({"variable": ink, "mode": mode, "value": {"alpha": {"variable": "accent", "opacity": 0.5}}}))
+        .unwrap();
+    create_calculation(&mut u);
+    let p = node(&mut u, "the Alpha choice", |n| n.label() == Some("Alpha") && n.toggled() == Some(Toggled::False));
+    click(&mut u, p);
+    assert_eq!(value(&u, "accent"), VariableValue::ColorAlpha { variable: paper, opacity: 0.5 });
+    assert!(nodes(&mut u, |n| n.role() == Role::ComboBox && n.value() == Some("paper")).len() == 1, "the Alpha operand shows");
+}
+
+#[test]
+fn a_scrub_cut_short_by_another_document_is_one_undo_step_in_its_own() {
+    let mut u = window();
+    let mode = u.app.session.doc().unwrap().variables.get("ink").unwrap().values.keys().next().unwrap().clone();
+    let accent = id_of(&u, "accent");
+    u.app
+        .session
+        .execute("variable.set", &json!({"variable": accent, "mode": mode, "value": {"alpha": {"variable": "paper", "opacity": 0.5}}}))
+        .unwrap();
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    let p = text_center(&shapes, "α 50% · paper");
+    click(&mut u, p);
+    assert!(editing(&u));
+    // Alt-drag the Opacity field: a scrub, not finished.
+    let alt = Modifiers::ALT;
+    let from = percent_field(&mut u, "Opacity");
+    u.frame_with(vec![Event::PointerMoved(from)], alt);
+    u.frame_with(vec![Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: alt }], alt);
+    for k in 1..=10 {
+        u.frame_with(vec![Event::PointerMoved(from + egui::vec2(k as f32 * 4.0, 0.0))], alt);
+    }
+    let VariableValue::ColorAlpha { opacity: scrubbed, .. } = value(&u, "accent") else { panic!("still an alpha") };
+    assert!(scrubbed != 0.5, "the scrub changed the opacity");
+    // Another document takes the window mid-gesture, then the pointer is let go.
+    u.app.session.execute("file.new", &json!({"name": "Other"})).unwrap();
+    for _ in 0..3 {
+        u.frame_with(vec![], alt);
+    }
+    let to = from + egui::vec2(40.0, 0.0);
+    u.frame_with(vec![Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: alt }], alt);
+    u.frame(vec![]);
+    assert!(!editing(&u));
+    u.app.session.execute("doc.switch", &json!({"index": 0})).unwrap();
+    assert!(u.app.session.ds().unwrap().interaction.is_none(), "the scrub was finished");
+    // An edit after it is its own step: one undo takes it back and leaves the scrub.
+    let paper = id_of(&u, "paper");
+    u.app.session.execute("variable.set", &json!({"variable": paper, "mode": mode, "value": "#00FF00"})).unwrap();
+    undo(&mut u);
+    assert_eq!(value(&u, "paper"), VariableValue::Color(Color::new(1.0, 1.0, 1.0, 1.0)));
+    let VariableValue::ColorAlpha { opacity, .. } = value(&u, "accent") else { panic!("still an alpha") };
+    assert_eq!(opacity, scrubbed);
+    // And the whole scrub is one step.
+    undo(&mut u);
+    let VariableValue::ColorAlpha { opacity, .. } = value(&u, "accent") else { panic!("still an alpha") };
+    assert_eq!(opacity, 0.5);
 }
 
 #[test]

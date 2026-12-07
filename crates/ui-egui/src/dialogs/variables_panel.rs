@@ -14,7 +14,7 @@ use std::sync::{Arc, Weak};
 
 use egui::{Align2, Context, CornerRadius, Id, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
 use figcraft_doc::{Collection, ColorOperand, Document, PublishedLibrary, Variable, VariableType, VariableValue, Variables, scopes_for};
-use figcraft_engine::cmd::variables::{natural_cmp, tidy_name};
+use figcraft_engine::cmd::variables::{alias_target, natural_cmp, tidy_name};
 use figcraft_engine::library;
 use serde_json::{Value, json};
 
@@ -116,14 +116,40 @@ pub(crate) struct CalcEdit {
     variable: String,
     mode: String,
     at: egui::Pos2,
+    /// A field of the editor is being scrubbed: its gesture is an interaction open in `doc`.
+    scrubbing: bool,
 }
+
+/// The undo label of the calculation editor's scrubs (what [`finish_calc`] commits).
+const CALC_SCRUB: &str = "Edit calculation";
 
 impl CalcEdit {
     /// The editor of `variable`'s value in `mode` in the active document, opening at `at`.
     fn open(app: &FigApp, variable: &str, mode: &str, at: egui::Pos2) -> Option<CalcEdit> {
         let doc = app.session.ds().ok()?.uid;
-        Some(CalcEdit { doc, variable: variable.to_string(), mode: mode.to_string(), at })
+        Some(CalcEdit { doc, variable: variable.to_string(), mode: mode.to_string(), at, scrubbing: false })
     }
+}
+
+/// Open the calculation editor on `variable`'s value in `mode` (the one open before is closed).
+fn open_calc(app: &mut FigApp, st: &mut Editor, variable: &str, mode: &str, at: egui::Pos2) {
+    finish_calc(app, st);
+    st.calc = CalcEdit::open(app, variable, mode, at);
+}
+
+/// Close the calculation editor. A scrub it left unfinished (the editor closed mid-gesture, say as
+/// another document took the window) is committed in the document it began in, as one undo step,
+/// so later edits there aren't folded into it.
+fn finish_calc(app: &mut FigApp, st: &mut Editor) {
+    let Some(edit) = st.calc.take().filter(|e| e.scrubbing) else { return };
+    let Some(index) = app.session.docs.iter().position(|d| d.uid == edit.doc) else { return };
+    if app.session.docs[index].interaction.as_ref().is_none_or(|i| i.label != CALC_SCRUB) {
+        return;
+    }
+    let active = app.session.active;
+    app.session.active = index;
+    let _ = app.session.commit_interaction();
+    app.session.active = active;
 }
 
 /// A click on row `id`: plain selects only it, Shift extends from the anchor to it through the
@@ -1654,7 +1680,7 @@ fn value_cell(app: &mut FigApp, ui: &mut Ui, view: &View, v: &Variable, coll: &C
         // The formula is the point of the cell: it keeps the width an alpha readout would take.
         read_only_cell(ui, body, shown, formula, false);
         if resp.clicked() {
-            st.calc = CalcEdit::open(app, &v.id, mode, body.left_bottom());
+            open_calc(app, st, &v.id, mode, body.left_bottom());
         }
         if hovered {
             detach(app, ui, view, v, coll, mode, (id.with("detach"), alias_btn), tr("Detach calculation"));
@@ -1695,7 +1721,7 @@ fn value_cell(app: &mut FigApp, ui: &mut Ui, view: &View, v: &Variable, coll: &C
                 let same = json!({"literal": c});
                 let made = app.run("variable.set", json!({"variable": v.id, "mode": mode, "value": {"mix": {"from": same, "to": same, "t": 0.5}}}));
                 if made.is_some() {
-                    st.calc = CalcEdit::open(app, &v.id, mode, body.left_bottom());
+                    open_calc(app, st, &v.id, mode, body.left_bottom());
                 }
             }
         }
@@ -1984,14 +2010,14 @@ fn calc_editor(app: &mut FigApp, ctx: &Context, st: &mut Editor) {
     let Some(edit) = st.calc.clone() else { return };
     // The document as it is now: the table may have just made the calculation this frame.
     let Some(doc) = app.session.ds().ok().filter(|d| d.uid == edit.doc).map(|d| d.doc.clone()) else {
-        st.calc = None;
+        finish_calc(app, st);
         return;
     };
     let doc = &doc;
     let vars = &doc.variables;
     let found = vars.get_by_id(&edit.variable).filter(|_| st.library.is_none()).and_then(|v| Some((v, v.values.get(&edit.mode)?)));
     let Some((v, val)) = found.filter(|(_, val)| matches!(val, VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. })) else {
-        st.calc = None;
+        finish_calc(app, st);
         return;
     };
     // What it can read: this file's colour variables (a library's are read through the copies
@@ -2050,7 +2076,10 @@ fn calc_editor(app: &mut FigApp, ctx: &Context, st: &mut Editor) {
             if let Some(k) = widgets::segmented_text(ui, &[tr("Alpha"), tr("Mix")], usize::from(!alpha))
                 && (k == 0) != alpha
             {
-                match switched_calc(val, sources.first().map(|(id, _)| id.as_str())) {
+                // A mix of colours alone becomes an alpha of the first variable it may read
+                // (one reading this variable would loop).
+                let fallback = sources.iter().map(|(id, _)| id.as_str()).find(|id| alias_target(vars, v, id).is_ok());
+                match switched_calc(val, fallback) {
                     Some(value) => change = Some((value, None)),
                     None => no_source = true,
                 }
@@ -2103,12 +2132,15 @@ fn calc_editor(app: &mut FigApp, ctx: &Context, st: &mut Editor) {
         Some((value, None)) => set(app, v, &edit.mode, value),
         Some((value, Some(done))) => {
             let params = json!({"variable": v.id, "mode": edit.mode, "value": value});
-            crate::typography::live(app, "Edit variable", "variable.set", params, done);
+            crate::typography::live(app, CALC_SCRUB, "variable.set", params, done);
+            if let Some(c) = st.calc.as_mut() {
+                c.scrubbing = !done;
+            }
         }
         None => {}
     }
     if !open {
-        st.calc = None;
+        finish_calc(app, st);
     }
 }
 
