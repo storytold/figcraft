@@ -171,6 +171,32 @@ fn an_auto_height_text_in_a_stand_in_keeps_to_the_height_its_file_saved() {
 }
 
 #[test]
+fn an_auto_height_text_cut_at_its_line_limit_in_a_stand_in_draws_its_ellipsis_as_short_as_its_lines() {
+    let Some(t) = text("Lorem ipsum dolor sit amet consectetur adipiscing") else { return };
+    let mut t = missing_font(&t);
+    t.max_lines = 2;
+    let w = width(&t, "Lorem ipsum");
+    let all = layout(&t, Some(w), None);
+    assert!(all.truncated && all.lines.len() == 2, "the text is cut after two lines");
+    // The file's own font fitted the two lines in a box 10% shorter.
+    let h = all.height * 0.9;
+    t.save_size(w, h);
+    let l = layout(&t, Some(w), Some(h));
+    assert!(l.truncated && l.lines.len() == 2);
+    assert!(l.height <= h + 0.5, "{} in a box {h} tall", l.height);
+    let k = l.height / all.height;
+    // Every glyph, the ellipsis and the chars the last line borrows from the cut line included,
+    // is drawn as short as the lines.
+    for g in &l.glyphs {
+        let sy = g.warp.as_coeffs()[3];
+        assert!((sy - k).abs() < 1e-9, "glyph {} drawn {sy} tall, the lines {k}", g.gid);
+    }
+    let ((top, foot), (all_top, all_foot)) = (ink_y(&l), ink_y(&all));
+    assert!(foot <= all_foot * k + 0.5 && top >= all_top * k - 0.5, "ink {top}..{foot}, unsqueezed {all_top}..{all_foot}, k {k}");
+    assert!(foot <= h + 0.5, "ink to {foot} in a box {h} tall");
+}
+
+#[test]
 fn an_underline_drawn_closer_together_shrinks_with_its_line() {
     let Some(t) = text("Lorem ipsum dolor sit") else { return };
     let mut t = missing_font(&t);

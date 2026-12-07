@@ -1181,7 +1181,22 @@ fn fit_saved_height(out: &mut TextLayout, finish: &LayoutFinish<'_>) -> f64 {
     k
 }
 
-fn truncate_layout(out: &mut TextLayout, finish: &LayoutFinish<'_>) {
+/// Draw the glyphs truncation added to the last line (the ellipsis, chars borrowed from the line
+/// cut after it) as short as [`fit_saved_height`] drew the line's own: those all carry its
+/// squeeze in their warp, the added ones none yet.
+fn squeeze_added_glyphs(out: &mut TextLayout, k: f64) {
+    if k == 1.0 {
+        return;
+    }
+    let Some(line) = out.lines.last() else { return };
+    let (baseline, gs, ge) = (line.baseline, line.glyph_start, line.glyph_end);
+    for g in out.glyphs.get_mut(gs..ge).unwrap_or(&mut []).iter_mut().filter(|g| g.warp == Affine::IDENTITY) {
+        g.y = baseline + (g.y - baseline) * k;
+        g.warp = Affine::translate((0.0, g.y)) * Affine::scale_non_uniform(1.0, k) * Affine::translate((0.0, -g.y));
+    }
+}
+
+fn truncate_layout(out: &mut TextLayout, finish: &LayoutFinish<'_>, squeeze: f64) {
     let LayoutFinish { text, box_height, wrap, lines, items, styles, .. } = *finish;
     let trim = text.leading_trim == LeadingTrim::CapHeight && text.path.is_none();
     let bottom = |line: &Line| if trim { line.baseline } else { line.top + line.height };
@@ -1227,6 +1242,7 @@ fn truncate_layout(out: &mut TextLayout, finish: &LayoutFinish<'_>) {
             }
         }
         add_ellipsis(out, wrap);
+        squeeze_added_glyphs(out, squeeze);
         // The ellipsis can make the last line the widest: an auto-width box hugs it too.
         out.width = out.width.max(out.lines.last().map_or(0.0, |l| l.width));
         // Carets and selections reach every char the line shows, borrowed ones included.
@@ -1258,7 +1274,7 @@ fn finish_layout(out: &mut TextLayout, finish: LayoutFinish<'_>) {
     out.height = out.lines.last().map_or(flow_height, bottom).max(0.0);
 
     let squeeze = fit_saved_height(out, &finish);
-    truncate_layout(out, &finish);
+    truncate_layout(out, &finish, squeeze);
 
     // Horizontal alignment within the box.
     let align_width = match text.auto_resize {
