@@ -95,13 +95,18 @@ pub(super) fn to_rest_for(msg: &Kv, name: &str, max_nodes: usize, board: bool) -
     (mapped.json, mapped.warnings, networks)
 }
 
+/// Where [`video_fills`] keeps a video paint's still frame (not a field of the format).
+const VIDEO_STILL: &str = "figcraftVideoStill";
+
 /// Turn every video paint in `msg` into an image paint of its video, before the layers are mapped:
 /// the editor keeps a video fill as an image fill whose bytes are the video, so the shared mapper
 /// then carries it like any image (scale mode, crop, styles, instances and overrides), and a video
 /// that travels inside the message is found as an embedded image is. Returns, for each video
 /// (lowercase hex hash), the still frame the file keeps with it (the paint's `image`), for a
-/// video that isn't in the file or can't play. A video paint without a video hash keeps that
-/// still frame. The walk is iterative and leaves the blobs alone.
+/// video that isn't in the file or can't play. That still frame stays in the paint, under
+/// [`VIDEO_STILL`] as an `image`, so one embedded in the message is still copied out with the
+/// others. A video paint without a video hash keeps its still frame as its image. The walk is
+/// iterative and leaves the blobs alone.
 pub(super) fn video_fills(msg: &mut Kv) -> std::collections::BTreeMap<String, String> {
     let hex = |image: Option<&Kv>| -> String {
         let hash = image.and_then(|i| i.get("hash")).and_then(Kv::bytes).filter(|h| h.len() <= craft_fig::MAX_IMAGE_HASH).unwrap_or_default();
@@ -112,8 +117,9 @@ pub(super) fn video_fills(msg: &mut Kv) -> std::collections::BTreeMap<String, St
     while let Some(value) = pending.pop() {
         match value {
             Kv::Object(fields) => {
-                let video_paint =
-                    fields.iter().any(|(k, v)| *k == "type" && matches!(v, Kv::Enum("VIDEO"))) && fields.iter().any(|(k, _)| *k == "video");
+                // A video paint names its video, its still frame, or both.
+                let video_paint = fields.iter().any(|(k, v)| *k == "type" && matches!(v, Kv::Enum("VIDEO")))
+                    && fields.iter().any(|(k, _)| *k == "video" || *k == "image");
                 if video_paint {
                     let video = fields.iter().position(|(k, _)| *k == "video").map(|i| fields.remove(i).1);
                     let (video_hash, poster) = (hex(video.as_ref()), hex(fields.iter().find(|(k, _)| *k == "image").map(|(_, v)| v)));
@@ -123,8 +129,11 @@ pub(super) fn video_fills(msg: &mut Kv) -> std::collections::BTreeMap<String, St
                         }
                     }
                     if let Some(video) = video.filter(|_| !video_hash.is_empty()) {
-                        fields.retain(|(k, _)| *k != "image");
+                        let still = fields.iter().position(|(k, _)| *k == "image").map(|i| fields.remove(i).1);
                         fields.push(("image", video));
+                        if let Some(still) = still {
+                            fields.push((VIDEO_STILL, Kv::Object(vec![("image", still)])));
+                        }
                         if !poster.is_empty() && poster != video_hash {
                             posters.insert(video_hash, poster);
                         }

@@ -179,7 +179,7 @@ fn import_inner(bytes: &[u8], name: &str, image_limit: u64, higher: bool, identi
     })?;
     drop(message);
     // Video fills come in as image fills of their video, which the editor plays (#856).
-    let posters = map::video_fills(&mut msg);
+    let mut posters = map::video_fills(&mut msg);
     let file_name = archive.file_name.as_deref().filter(|n| !n.trim().is_empty()).unwrap_or(name);
     let (mut json, mut warnings, networks) = map::to_rest_for(&msg, file_name, max_nodes, board);
     // The message goes before the layers are built, so the images it carries are copied out first.
@@ -188,15 +188,23 @@ fn import_inner(bytes: &[u8], name: &str, image_limit: u64, higher: bool, identi
     let aliases = embedded_aliases(&embedded, |hash| archive.has_image(hash));
     if !aliases.is_empty() {
         canonical_image_refs(&mut json, &aliases);
+        // A video renamed to the hash that first names its blob keeps its still frame.
+        for (alias, canonical) in &aliases {
+            if let Some(poster) = posters.get(alias).cloned() {
+                posters.entry(canonical.clone()).or_insert(poster);
+            }
+        }
     }
     let fetch = |r: &str| archive.image(r).or_else(|| embedded.get(r).map(|b| b.to_vec()));
     // A video the file doesn't carry, or one the editor can't play (another codec, or the browser
-    // version, which has no decoder), shows the still frame the file keeps with it.
+    // version, which has no decoder), shows the still frame the file keeps with it. Whether it
+    // plays is told by decoding its first frame: its container can describe a picture whose
+    // samples don't decode.
     let stills = std::cell::Cell::new(0usize);
     let images = |r: &str| {
         let bytes = fetch(r);
         match posters.get(r) {
-            Some(poster) if bytes.as_deref().is_none_or(|b| crate::video::size(b).is_none()) => {
+            Some(poster) if bytes.as_deref().is_none_or(|b| crate::video::poster(b).is_none()) => {
                 let still = fetch(poster);
                 if still.is_some() {
                     stills.set(stills.get() + 1);
