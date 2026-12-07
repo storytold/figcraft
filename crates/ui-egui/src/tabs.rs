@@ -135,6 +135,7 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
         let room = (rect.max.x - buttons_w - 70.0 - x - 34.0 - BELL_ROOM).max(0.0);
         let present_pref: Vec<f32> = app.ui.presents.iter().map(present_tab_width).collect();
         let present_on = app.ui.present.as_ref().and(app.ui.present_active);
+        let pressed_in_field = field_at_press(app, ui, present_on.is_some());
         let active_present = present_on.and_then(|id| app.ui.presents.iter().position(|p| p.id == id));
         let present_layout = tab_layout(&present_pref, present_room(room, &present_pref, !document_tabs.is_empty()), active_present);
         let present_used = present_layout.widths.iter().sum::<f32>() + if present_layout.overflow { OVERFLOW_WIDTH } else { 0.0 };
@@ -277,8 +278,12 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
         if let Some(id) = close_present_tab {
             close_present(app, id);
         } else if let Some(id) = to_present {
+            if present_on.is_none() {
+                app.ui.present_return = pressed_in_field;
+            }
             show_present(app, id);
         }
+        refocus_field(app, ui);
         if let Some((i, at)) = detach {
             detach_tab(app, ui, i, at);
         }
@@ -294,6 +299,38 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
             ui.ctx().request_repaint();
         }
     });
+}
+
+/// The field with the keyboard as the latest press began, and its file. The press takes the
+/// keyboard from the field later in its frame, so a click on a presentation tab finds it here.
+fn field_at_press(app: &FigApp, ui: &Ui, presenting: bool) -> Option<(u64, egui::Id)> {
+    let key = ui.scope_id().with("field_at_press");
+    let ctx = ui.ctx();
+    if !presenting && ui.input(|i| i.pointer.any_pressed()) {
+        let field = ctx.memory(|m| m.focused()).filter(|_| ctx.text_edit_focused());
+        let found = app.session.ds().ok().map(|d| d.uid).zip(field);
+        ctx.data_mut(|d| d.insert_temp(key, found));
+    }
+    ctx.data(|d| d.get_temp::<Option<(u64, egui::Id)>>(key)).flatten()
+}
+
+/// Back from a presentation to the file it left: the field that had the keyboard gets it again.
+/// It waits out a frame with a click, which would take the keyboard straight back from it.
+fn refocus_field(app: &mut FigApp, ui: &Ui) {
+    if app.ui.present.is_some() || app.ui.present_return.is_none() {
+        return;
+    }
+    if ui.input(|i| i.pointer.any_click() || i.pointer.any_pressed()) {
+        ui.ctx().request_repaint();
+        return;
+    }
+    let Some((uid, id)) = app.ui.present_return.take() else { return };
+    if !app.ui.home && app.session.ds().is_ok_and(|d| d.uid == uid) {
+        // The field ended its edit as it lost the keyboard: it opens again rather than only
+        // taking the keyboard, which a closed editor isn't there to take.
+        crate::widgets::reopen_editor(ui.ctx(), id);
+        ui.ctx().memory_mut(|m| m.request_focus(id));
+    }
 }
 
 /// The chevron button at `at` that opens a menu of the tabs that did not fit.

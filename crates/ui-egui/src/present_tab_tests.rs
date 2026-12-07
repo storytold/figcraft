@@ -202,3 +202,45 @@ fn cmd_w_closes_the_presentation_tab_and_leaves_its_file_open() {
     assert_eq!(u.app.session.docs.len(), 1, "the file stays open");
     assert!(!u.app.ui.home, "back to its file");
 }
+
+/// The middle of the Design panel's field named `name`.
+fn field(u: &mut Ui, name: &str) -> Pos2 {
+    let all = nodes(u);
+    let n = all.iter().find(|n| n.role() == Role::SpinButton && n.label() == Some(name)).unwrap_or_else(|| panic!("no field {name:?}"));
+    centre(n)
+}
+
+fn arrow_up(u: &mut Ui) {
+    let k = |pressed| egui::Event::Key { key: Key::ArrowUp, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    u.frame(vec![k(true), k(false)]);
+    u.frame(vec![]);
+}
+
+#[test]
+fn a_field_keeps_the_keyboard_over_a_look_at_the_presentation() {
+    let (mut u, a, _, card) = setup();
+    let width = |u: &Ui| u.app.session.doc().unwrap().world_bounds(card).unwrap().width();
+    u.run("proto.present", json!({"start": a}));
+    click(&mut u, FILE_TAB);
+    let p = field(&mut u, "Width");
+    click(&mut u, p);
+    arrow_up(&mut u);
+    let stepped = width(&u);
+    let (tab, _) = present_tab(&u, 1, 0);
+    click(&mut u, tab);
+    assert!(presenting(&u));
+    click(&mut u, FILE_TAB);
+    assert!(!presenting(&u));
+    u.frames(3, Vec::new);
+    assert!(u.ctx.text_edit_focused(), "the field has the keyboard again");
+    arrow_up(&mut u);
+    assert!(width(&u) > stepped, "the arrows go on stepping the field");
+
+    // A click on the canvas still ends the edit, and the presentation does not bring the field back.
+    click(&mut u, pos2(700.0, 600.0));
+    assert!(!u.ctx.text_edit_focused());
+    click(&mut u, tab);
+    click(&mut u, FILE_TAB);
+    u.frames(3, Vec::new);
+    assert!(!u.ctx.text_edit_focused(), "nothing had the keyboard when the presentation came to the front");
+}
