@@ -85,24 +85,100 @@ fn cmd_l_in_the_pane_waits_while_text_is_being_edited() {
 }
 
 #[test]
+fn cmd_l_copies_the_frame_on_screen_as_it_is_pressed_when_the_prototype_moves_on_in_that_frame() {
+    let (mut u, a, b, _) = setup();
+    // A press anywhere on B goes to A at once.
+    let hot = u.run("node.create", json!({"type": "rectangle", "parent": b, "x": 0, "y": 0, "width": 393, "height": 852}))["id"].clone();
+    let it = json!({"id": hot, "trigger": {"type": "mouseDown"}, "action": {"type": "navigate", "dest": a}, "transition": {"type": "instant"}});
+    u.run("proto.interaction.add", it);
+    let copied = std::sync::Arc::new(std::sync::Mutex::new(None));
+    u.app.services = Box::new(Clipboard(copied.clone()));
+    u.run("proto.preview", json!({"start": b}));
+    assert_eq!(u.preview()["current"], json!(b));
+    let at = u.pane().center();
+    u.frame(vec![egui::Event::PointerMoved(at)]);
+    let k = |pressed| egui::Event::Key { key: Key::L, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::COMMAND };
+    let press = egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::COMMAND };
+    u.frame(vec![k(true), k(false), press]);
+    assert_eq!(u.preview()["current"], json!(a), "the press moved the prototype on in the key's frame");
+    let link = copied.lock().unwrap().clone().expect("a link on the clipboard");
+    assert_eq!(link, figcraft_engine::cmd::proto::present_link(b), "the link is to the frame on screen as the key was pressed");
+}
+
+/// The preview's own OS window, driven as a native build drives an immediate viewport: a pass of
+/// its own, with its own input, inside each pass of the editor's window.
+#[derive(Default)]
+struct PreviewWindow {
+    /// Input for its next pass.
+    events: Vec<egui::Event>,
+    /// The texts its last pass drew.
+    texts: Vec<String>,
+    passes: usize,
+}
+
+/// The texts `out` draws.
+fn texts(out: &egui::FullOutput) -> Vec<String> {
+    fn walk(shape: &egui::Shape, into: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => into.push(t.galley.text().to_string()),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, into)),
+            _ => {}
+        }
+    }
+    let mut into = Vec::new();
+    out.shapes.iter().for_each(|c| walk(&c.shape, &mut into));
+    into
+}
+
+#[test]
 fn cmd_l_in_the_popped_out_preview_copies_the_link_and_says_so_in_that_window() {
     let (mut u, a, b, _) = setup();
     u.ctx.set_embed_viewports(false);
+    let window = std::sync::Arc::new(std::sync::Mutex::new(PreviewWindow::default()));
+    let w = window.clone();
+    egui::Context::set_immediate_viewport_renderer(move |ctx, viewport| {
+        let time = ctx.input(|i| i.time);
+        let events = std::mem::take(&mut w.lock().unwrap().events);
+        let mut input = egui::RawInput {
+            viewport_id: viewport.ids.this,
+            screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(360.0, 640.0))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        input.viewports.insert(viewport.ids.this, egui::ViewportInfo { focused: Some(true), ..Default::default() });
+        let mut draw = viewport.viewport_ui_cb;
+        let mut out = ctx.run_ui(input, |ui| draw(ui));
+        out.textures_delta.clear();
+        let mut w = w.lock().unwrap();
+        w.texts = texts(&out);
+        w.passes += 1;
+    });
     let copied = std::sync::Arc::new(std::sync::Mutex::new(None));
     u.app.services = Box::new(Clipboard(copied.clone()));
     u.run("proto.preview", json!({"start": b, "window": true}));
     assert_eq!(u.app.inspect()["previewWindow"], json!(true));
     assert_eq!(u.preview()["current"], json!(b));
-    cmd_l(&mut u, pos2(700.0, 500.0));
+    let passes = window.lock().unwrap().passes;
+    assert!(passes > 0, "the preview draws in a window of its own");
+    // Cmd/Ctrl+L pressed in that window, the pointer anywhere: the editor's window gets no key.
+    let k = |pressed| egui::Event::Key { key: Key::L, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::COMMAND };
+    window.lock().unwrap().events = vec![egui::Event::PointerMoved(pos2(180.0, 320.0)), k(true), k(false)];
+    let mut editor = texts(&u.frame_output(vec![]));
     let link = copied.lock().unwrap().clone().expect("a link on the clipboard");
     assert_eq!(link, figcraft_engine::cmd::proto::present_link(b));
-    // The toast shows in the preview's own window, not in the editor's.
-    let toast = |u: &crate::present_tests::Ui| u.app.ui.preview.as_ref().and_then(|p| p.toast.as_ref()).map(|t| t.0.clone());
-    assert_eq!(toast(&u).as_deref(), Some("Link copied"));
-    assert!(u.app.ui.toast.is_none(), "the editor's window shows no toast");
-    // It goes after the toast's time, as the editor's do.
-    u.frames((crate::clock::TOAST_SECS * 60.0) as usize + 2, Vec::new);
-    assert_eq!(toast(&u), None);
+    // The toast shows in the preview's window (from the next pass: egui sizes a new area unseen
+    // first, as it does the editor's toasts), and not in the editor's.
+    editor.extend(texts(&u.frame_output(vec![])));
+    assert!(window.lock().unwrap().texts.iter().any(|t| t == "Link copied"), "{:?}", window.lock().unwrap().texts);
+    assert!(!editor.iter().any(|t| t == "Link copied"));
+    assert!(u.app.ui.toast.is_none(), "the editor's window has no toast to show");
+    // It stays its time there, then goes, as the editor's toasts do.
+    u.frames((crate::clock::TOAST_SECS * 60.0) as usize - 10, Vec::new);
+    assert!(window.lock().unwrap().texts.iter().any(|t| t == "Link copied"));
+    u.frames(12, Vec::new);
+    assert!(!window.lock().unwrap().texts.iter().any(|t| t == "Link copied"));
+    assert!(window.lock().unwrap().passes > passes);
     // The link presents from the pane's frame (B), not from the selected layer's (A).
     assert_eq!(u.run("proto.present", json!({"link": link}))["start"], json!(b));
     u.key(pos2(700.0, 500.0), Key::Escape);

@@ -459,13 +459,15 @@ pub fn pane_id() -> Id {
 
 /// Cmd/Ctrl+L in the preview pane copies a link to the prototype from the frame it shows, as in
 /// the presenter: in its own OS window, or over the canvas while the pointer is over it and no
-/// text field has the keyboard (`chrome.keys`). Read before the prototype takes the keys.
-fn pane_link_key(ui: &Ui, p: &Presenter, rect: Rect, chrome: Chrome, windowed: bool) -> bool {
-    chrome.keys
+/// text field has the keyboard (`chrome.keys`). Read before the prototype takes the keys, and
+/// gives the frame on screen as the key is pressed (the prototype can move on in the same frame).
+fn pane_link_key(ui: &Ui, p: &Presenter, rect: Rect, chrome: Chrome, windowed: bool) -> Option<NodeId> {
+    let pressed = chrome.keys
         && p.link_notice.is_none()
         && (windowed || ui.rect_contains_pointer(rect))
         && p.doc.as_ref().is_some_and(|d| d.contains(p.current))
-        && ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::L))
+        && ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::L));
+    pressed.then_some(p.current)
 }
 
 /// Show the preview pane while `app.ui.preview` is set (call once per frame, before shortcuts:
@@ -503,7 +505,7 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
     };
     poll_pads(app, &mut pane.player, ctx);
     let mut action = None;
-    let mut copy_link = false;
+    let mut copy_link = None;
     // The window's own toast goes at its time (and with the window).
     pane.toast = pane.toast.take().filter(|(_, until)| windowed && *until > now);
     if windowed {
@@ -519,7 +521,7 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
                 action = Some(BarAction::PopOut);
             }
             // Said in this window, which may be on another screen than the editor.
-            if copy_link {
+            if copy_link.is_some() {
                 pane.toast = Some((tr("Link copied").to_string(), now + crate::clock::TOAST_SECS));
             }
             if let Some((msg, _)) = &pane.toast {
@@ -546,8 +548,8 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
                 action = player(&mut pane.player, ui, rect, now, chrome);
             });
     }
-    if copy_link {
-        app.clipboard_set_text(&figcraft_engine::cmd::proto::present_link(pane.player.current));
+    if let Some(shown) = copy_link {
+        app.clipboard_set_text(&figcraft_engine::cmd::proto::present_link(shown));
         if windowed {
             // Shown in the preview's window; the notices keep it, as they keep every toast.
             app.ui.notices.push(tr("Link copied"), figcraft_engine::cmd::comment::now_secs());
