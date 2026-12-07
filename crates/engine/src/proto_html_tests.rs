@@ -156,7 +156,9 @@ fn after_delays_follow_their_link_once_the_screen_has_shown() {
 
 /// Plays an exported page's script against a small stand-in for a browser on a clock of its own:
 /// timers past the browser's limit fire at once, hash changes arrive as tasks after the timers
-/// already due, and a new tab opened without a click is blocked. Prints what showed when.
+/// already due, and a new tab opened without a click is blocked. A test's scenario follows it:
+/// `step(ms, name)` runs the clock to `ms` and notes what shows as `name`, `tap(screen, layer)`
+/// clicks a layer's link.
 const PAGE_HARNESS: &str = r##"
 const fs = require('fs');
 const html = fs.readFileSync(process.argv[process.argv.length - 1], 'utf8');
@@ -174,7 +176,14 @@ const location = {
 const history = {
   get state() { return entries[idx].state; },
   replaceState(s) { entries[idx].state = s; },
-  back() { setTimeout(() => { if (idx > 0) { idx--; visits.push(entries[idx].hash); hashListeners.forEach(f => f()); } }, 0); },
+  back() {
+    setTimeout(() => {
+      if (idx === 0) return;
+      const was = entries[idx--].hash;
+      visits.push(entries[idx].hash);
+      if (entries[idx].hash !== was) hashListeners.forEach(f => f());
+    }, 0);
+  },
 };
 const sections = [];
 for (const m of html.matchAll(/<section id="(s\d+)" class="([^"]*)"[^>]*>([\s\S]*?)<\/section>/g)) {
@@ -184,7 +193,7 @@ for (const m of html.matchAll(/<section id="(s\d+)" class="([^"]*)"[^>]*>([\s\S]
     for (const x of am[1].matchAll(/([\w-]+)(?:="([^"]*)")?/g)) at[x[1]] = x[2] ?? '';
     const href = at.href || '';
     const a = {
-      text: am[2], href: href.startsWith('#') ? 'file:///p.html' + href : href, hash: href.startsWith('#') ? href : '',
+      text: am[2], label: at['aria-label'], href: href.startsWith('#') ? 'file:///p.html' + href : href, hash: href.startsWith('#') ? href : '',
       target: at.target || '', hidden: 'hidden' in at, className: '', dataset: { after: at['data-after'] },
       matches: sel => sel === '[href^="#s"]' && href.startsWith('#s'), closest: () => a,
       click() {
@@ -216,27 +225,41 @@ new Function('document', 'location', 'history', 'performance', 'setTimeout', 'cl
 const out = {};
 const snap = k => { out[k] = { hash: location.hash, visits: visits.slice(), opened: opened.slice(), shown: all().filter(a => !a.hidden && a.className === 'late').map(a => a.text) }; };
 const step = (to, k) => { advance(to); snap(k); };
-step(1000, 'first');
-advance(1500);
-sections.find(s => s.id === 's1').anchors.find(a => a.dataset.after === undefined).click();
-step(1500, 'clicked');
-step(4500, 'beforeRestart');
-step(5600, 'restarted');
-step(5600 + 2.5e9, 'longWait');
-step(5600 + 3e9, 'longDone');
-console.log(JSON.stringify(out));
+const tap = (id, label) => { sections.find(s => s.id === id).anchors.find(a => a.label === label).click(); };
 "##;
 
-#[test]
-fn delay_timers_count_from_when_their_screen_shows_and_stop_when_it_changes() {
+/// What the page's script did in `scenario` (see `PAGE_HARNESS`), or `None` without Node.js.
+fn play(html: &str, scenario: &str) -> Option<Value> {
     use std::io::Write as _;
     use std::process::{Command, Stdio};
 
+    let dir = crate::plugins_tests::TempDir(std::env::temp_dir().join(format!("figcraft-proto-html-{}-{}", std::process::id(), html.len())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let page = dir.0.join("prototype.html");
+    std::fs::write(&page, html).unwrap();
+    let child = Command::new("node").arg("-").arg(&page).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+    let mut child = match child {
+        Ok(child) => child,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("skipping the page's script: Node.js is unavailable");
+            return None;
+        }
+        Err(e) => panic!("{e}"),
+    };
+    let script = format!("{PAGE_HARNESS}{scenario}\nconsole.log(JSON.stringify(out));\n");
+    child.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    Some(serde_json::from_slice(&out.stdout).unwrap())
+}
+
+#[test]
+fn delay_timers_count_from_when_their_screen_shows_and_stop_when_it_changes() {
     let mut s = Session::new();
     let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100})));
     let b = idv(&ex(&mut s, "frame.create", json!({"x": 200, "y": 0, "width": 100, "height": 100})));
     let c = idv(&ex(&mut s, "frame.create", json!({"x": 400, "y": 0, "width": 100, "height": 100})));
-    let home = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10,"y": 10, "width": 20, "height": 20, "parent": b})));
+    let home = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20, "parent": b, "name": "Home"})));
     // Two delays due at once on A: only the first may act.
     for dest in [b, c] {
         ex(
@@ -254,24 +277,9 @@ fn delay_timers_count_from_when_their_screen_shows_and_stop_when_it_changes() {
         json!({"id": c, "trigger": {"type": "afterDelay", "ms": 3_000_000_000_u32}, "action": {"type": "openUrl", "url": "https://example.com/next"}}),
     );
     let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
-
-    let dir = crate::plugins_tests::TempDir(std::env::temp_dir().join(format!("figcraft-proto-html-{}", std::process::id())));
-    std::fs::create_dir_all(&dir.0).unwrap();
-    let page = dir.0.join("prototype.html");
-    std::fs::write(&page, &html).unwrap();
-    let child = Command::new("node").arg("-").arg(&page).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
-    let mut child = match child {
-        Ok(child) => child,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("skipping the page's script: Node.js is unavailable");
-            return;
-        }
-        Err(e) => panic!("{e}"),
-    };
-    child.stdin.take().unwrap().write_all(PAGE_HARNESS.as_bytes()).unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let scenario = "step(1000, 'first'); advance(1500); tap('s1', 'Home'); step(1500, 'clicked'); step(4500, 'beforeRestart'); \
+                    step(5600, 'restarted'); step(5600 + 2.5e9, 'longWait'); step(5600 + 3e9, 'longDone');";
+    let Some(r) = play(&html, scenario) else { return };
 
     assert_eq!(r["first"]["visits"], json!(["#s1"]), "of two delays due at once, only the first acts");
     assert_eq!(r["clicked"]["hash"], "#s0", "a click before B's delay leaves B");
@@ -280,4 +288,31 @@ fn delay_timers_count_from_when_their_screen_shows_and_stop_when_it_changes() {
     assert_eq!(r["longWait"]["opened"], json!([]), "a long delay waits it out");
     assert_eq!(r["longDone"]["opened"], json!(["https://example.com/next"]));
     assert_eq!(r["longDone"]["shown"], json!(["https://example.com/next"]), "a blocked new tab shows its link to click");
+}
+
+#[test]
+fn going_back_shows_a_screen_whose_delays_count_again() {
+    let mut s = Session::new();
+    let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100})));
+    let b = idv(&ex(&mut s, "frame.create", json!({"x": 200, "y": 0, "width": 100, "height": 100})));
+    let again = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20, "parent": a, "name": "Again"})));
+    let back = idv(&ex(&mut s, "shape.rectangle", json!({"x": 50, "y": 10, "width": 20, "height": 20, "parent": a, "name": "Back"})));
+    ex(&mut s, "proto.interaction.add", json!({"id": again, "action": {"type": "navigate", "dest": a}}));
+    ex(&mut s, "proto.interaction.add", json!({"id": back, "action": {"type": "back"}}));
+    ex(&mut s, "proto.interaction.add", json!({"id": a, "trigger": {"type": "afterDelay", "ms": 1000}, "action": {"type": "navigate", "dest": b}}));
+    ex(&mut s, "proto.interaction.add", json!({"id": b, "trigger": {"type": "afterDelay", "ms": 500}, "action": {"type": "back"}}));
+    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+    // The start screen opens without a fragment; its link to itself adds an entry with one, and
+    // Back returns to the entry without: the same screen.
+    let scenario = "advance(200); tap('s0', 'Again'); advance(300); tap('s0', 'Back'); step(1250, 'backOnStart'); step(1300, 'delayAfterBack'); \
+                    step(1799, 'beforeDelayedBack'); step(1800, 'delayedBack'); step(2799, 'beforeAgain'); step(2800, 'again');";
+    let Some(r) = play(&html, scenario) else { return };
+
+    assert_eq!(r["backOnStart"]["visits"], json!(["#s0", ""]), "{r}");
+    assert_eq!(r["backOnStart"]["hash"], "", "A's delay counts from the Back, not from the start");
+    assert_eq!(r["delayAfterBack"]["hash"], "#s1", "back on the same screen, its delay still runs");
+    assert_eq!(r["beforeDelayedBack"]["hash"], "#s1");
+    assert_eq!(r["delayedBack"]["hash"], "", "B's delay goes back");
+    assert_eq!(r["beforeAgain"]["hash"], "", "A's delay counts from when the delayed Back showed it");
+    assert_eq!(r["again"]["visits"], json!(["#s0", "", "#s1", "", "#s1"]), "{r}");
 }

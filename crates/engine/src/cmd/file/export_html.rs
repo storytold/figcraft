@@ -24,19 +24,21 @@ const MAX_SIDE: f64 = 8192.0;
 /// still shows and no screen change came in between (`g`), so a timer due in the same moment
 /// can't follow a link of the screen that just went away. Long delays wait in steps the browser's
 /// timer can hold. A new tab the browser blocks without a click shows the link instead, for the
-/// viewer to click.
+/// viewer to click. A history entry the script didn't arm itself (`on` holds the one it did, none
+/// after a cancel) arms its screen when it shows, also when it shows the same screen as the last,
+/// as the start screen's entries with and without a fragment do.
 const NAV_SCRIPT: &str = "let t=[],g=0,on;\
 const cur=()=>{const s=location.hash&&document.getElementById(location.hash.slice(1));return s&&s.classList.contains('s')?s:document.querySelector('.start')};\
-const stop=()=>{t.forEach(clearTimeout);t=[];g++};\
+const stop=()=>{t.forEach(clearTimeout);t=[];g++;on=null};\
 const fire=a=>{if(!a.target)return a.click();const w=open(a.href,'_blank');if(w)w.opener=null;else{a.hidden=false;a.className='late'}};\
-const arm=()=>{stop();document.querySelectorAll('.late').forEach(a=>{a.hidden=true;a.className=''});const s=on=cur(),k=g;\
+const arm=()=>{stop();document.querySelectorAll('.late').forEach(a=>{a.hidden=true;a.className=''});on=location.hash;const s=cur(),k=g;\
 s.querySelectorAll('a[data-after]').forEach(a=>{const at=performance.now()+ +a.dataset.after;\
 const w=()=>{if(k!==g||cur()!==s)return;const r=at-performance.now();if(r>0)t.push(setTimeout(w,Math.min(r,2e9)));else fire(a)};\
 t.push(setTimeout(w,Math.min(+a.dataset.after,2e9)))})};\
 document.addEventListener('click',e=>{const a=e.target.closest('a');if(!a||a.target)return;\
 if(a.matches('[href^=\"#s\"]')){e.preventDefault();if(a.hash!==location.hash){location.hash=a.hash;history.replaceState(1,'');arm()}}\
 else if(a.href.startsWith('javascript:')&&history.state)stop()});\
-addEventListener('hashchange',()=>{if(cur()!==on)arm()});arm()";
+addEventListener('hashchange',()=>{if(location.hash!==on)arm()});arm()";
 
 /// What one hotspot does in the exported page.
 enum Link {
