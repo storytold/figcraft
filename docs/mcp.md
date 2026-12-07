@@ -1129,6 +1129,18 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   Menus, tooltips, the Actions palette, the canvas, the control channel's `key` and MCP `key` use the
   new keys at once. `pref.shortcutsReset {}` puts every command's defaults back (`{reset}`: how many
   had their own).
+- `pref.shortcutsExport {path?}`: the keys the user chose as a shortcuts file (#3182):
+  `{format: "figcraft.shortcuts", version: 1, shortcuts: {<command id>: [keys]}}`, keys in
+  `pref.shortcut`'s notation, `[]` for a command whose keys were taken away. Returns
+  `{text, shortcuts}` (how many commands), or `{path, shortcuts}` when written to `path`.
+- `pref.shortcutsImport {path | shortcuts}`: a shortcuts file (read from `path`, or the file itself
+  as an object or JSON text; at most 1 MiB whichever way it comes) in place of the user's own keys: commands it doesn't
+  name go back to their defaults, and a default key it gives another command is taken from the
+  command that had it. Unknown commands, keys that don't parse or that the canvas keeps, a key two
+  of its commands share (the first keeps it) and keys past the fourth are left out, each named in
+  `warnings`; a command all of whose keys were left out keeps its defaults. A file that isn't a
+  shortcuts file, or is of a later version, is refused and changes nothing. Returns
+  `{shortcuts, warnings}`.
 - `pref.autoSave {on?}`: files that have a path save themselves a few seconds after they change
   (off by default; the desktop app's timer does it, so scripts still call `file.save`).
 - `pref.startOnHome {on?}`: the desktop app starts on the Home screen instead of reopening the
