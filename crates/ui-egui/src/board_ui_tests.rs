@@ -493,19 +493,22 @@ fn shift_and_cmd_clicks_pick_several_cells_for_the_bars_colours() {
     };
     let filled = |u: &Ui, n: NodeId| !u.app.session.doc().unwrap().node(n).unwrap().fills.is_empty();
     let picked = |u: &Ui| figcraft_engine::board_table::active_cells(&u.app.session);
-    let click_with = |u: &mut Ui, x: f64, y: f64, mods: Modifiers| {
-        let p = u.app.to_screen(x, y);
+    // In the middle of the cell, however tall the fonts make its row.
+    let click_with = |u: &mut Ui, (r, c): (usize, usize), mods: Modifiers| {
+        let n = cell(u, r, c);
+        let mid = u.app.session.doc().unwrap().world_bounds(n).unwrap().center();
+        let p = u.app.to_screen(mid.x, mid.y);
         u.frame_with(vec![Event::PointerMoved(p)], mods);
         for pressed in [true, false] {
             u.frame_with(vec![Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: mods }], mods);
         }
         u.frame_with(vec![], Modifiers::NONE);
     };
-    click_with(&mut u, 80.0, 20.0, Modifiers::NONE);
-    click_with(&mut u, 240.0, 60.0, Modifiers::SHIFT);
+    click_with(&mut u, (0, 0), Modifiers::NONE);
+    click_with(&mut u, (1, 1), Modifiers::SHIFT);
     let range = vec![cell(&u, 0, 0), cell(&u, 0, 1), cell(&u, 1, 0), cell(&u, 1, 1)];
     assert_eq!((u.app.session.selection(), picked(&u)), (vec![t], range.clone()));
-    click_with(&mut u, 400.0, 100.0, Modifiers::COMMAND);
+    click_with(&mut u, (2, 2), Modifiers::COMMAND);
     assert_eq!((u.app.session.selection(), picked(&u).len()), (vec![t], 5));
     let tree = u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
     let b = tree.iter().map(|(_, n)| n).find(|n| n.label() == Some("Blue")).and_then(|n| n.bounds()).unwrap();
