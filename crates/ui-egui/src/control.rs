@@ -1234,10 +1234,11 @@ fn ui_input(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String>
     }
     // Controller buttons go straight to the prototype playing (its next frame takes them).
     if !pads.is_empty() {
-        match (app.ui.present.as_mut(), app.ui.preview.as_mut()) {
-            (Some(p), _) => p.pads.extend(pads),
-            (None, Some(pane)) => pane.player.pads.extend(pads),
-            (None, None) => return Err("controller buttons go to a prototype that is playing: run proto.present or proto.preview".into()),
+        match (app.ui.present.as_mut(), app.ui.preview.as_mut(), app.ui.present_window.as_mut()) {
+            (Some(p), _, _) => p.pads.extend(pads),
+            (None, Some(pane), _) => pane.player.pads.extend(pads),
+            (None, None, Some(w)) => w.pres.pads.extend(pads),
+            (None, None, None) => return Err("controller buttons go to a prototype that is playing: run proto.present or proto.preview".into()),
         }
     }
     app.control_input_queued = app.push_control_input(events);
@@ -1469,6 +1470,10 @@ fn ui_set_panels(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), Strin
     // The preview pane in an OS window of its own (true) or over the canvas (false).
     if let Some(on) = p.get("previewWindow").and_then(Value::as_bool) {
         app.ui.preview.as_mut().ok_or("no preview is open")?.window = on;
+    }
+    // The presentation in a window of its own: false or null closes the window, ending it.
+    if matches!(p.get("presentWindow"), Some(Value::Bool(false) | Value::Null)) {
+        app.ui.present_window = None;
     }
     // Scroll the presented screen (the full-window player, else the preview pane) to [x, y].
     if let Some(s) = p.get("presentScroll").and_then(Value::as_array) {

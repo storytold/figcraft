@@ -269,6 +269,8 @@ impl FigApp {
         tabs::relink_presents(self);
         // A window that only presents has no tabs to go to (crate::view_only).
         let view_only = self.ui.view_only.is_some();
+        // A presentation in a window of its own plays on whatever this window shows.
+        present::show_window(self, &ctx);
         if !view_only {
             tabs::tab_bar(self, ui);
         }

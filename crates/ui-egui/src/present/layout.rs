@@ -205,9 +205,12 @@ pub(super) struct Chrome {
     /// The window only presents ([`crate::view_only`]): there is no editor to close to, and
     /// nothing the player offers changes the file (no device or responsive choice, no comments).
     pub(super) view_only: bool,
-    /// The pane's pop-out button: `None` where the preview can't have a window of its own, else
-    /// whether it is in one now.
+    /// The pane's pop-out button, or the full presenter's "Open in new window": `None` where the
+    /// player can't have a window of its own, else whether it is in one now.
     pub(super) pop: Option<bool>,
+    /// The full presenter offers the comment mode (not in a window of its own: the editor beside
+    /// it keeps the comments).
+    pub(super) comments: bool,
 }
 
-pub(super) const FULL: Chrome = Chrome { pane: false, bar_h: 40.0, pad: 32.0, round: 0, keys: true, view_only: false, pop: None };
+pub(super) const FULL: Chrome = Chrome { pane: false, bar_h: 40.0, pad: 32.0, round: 0, keys: true, view_only: false, pop: None, comments: true };

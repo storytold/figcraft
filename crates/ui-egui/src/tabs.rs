@@ -669,16 +669,15 @@ fn show_present(app: &mut FigApp, id: u64) {
 }
 
 /// Closes tab `id`. If it was on screen, its file comes to the front, or Home when it is closed.
-pub fn close_present(app: &mut FigApp, id: u64) {
-    let Some(k) = app.ui.presents.iter().position(|t| t.id == id) else { return };
-    let tab = app.ui.presents.remove(k);
+/// Gives back the tab's presenter (to go on in a window of its own).
+pub fn close_present(app: &mut FigApp, id: u64) -> Option<Presenter> {
+    let k = app.ui.presents.iter().position(|t| t.id == id)?;
+    let mut tab = app.ui.presents.remove(k);
     if app.ui.present_active != Some(id) {
-        return;
+        return tab.pres.take();
     }
     app.ui.present_active = None;
-    if app.ui.present.take().is_none() {
-        return;
-    }
+    let pres = app.ui.present.take()?;
     match owner(app, tab.doc_uid) {
         Some(i) => {
             if i != app.session.active {
@@ -688,6 +687,7 @@ pub fn close_present(app: &mut FigApp, id: u64) {
         }
         None => app.ui.home = true,
     }
+    Some(pres)
 }
 
 /// A file that opens again has a new uid. Find it by its path to give its tabs back.

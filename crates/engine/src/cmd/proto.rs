@@ -119,9 +119,13 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "proto.present",
             "Present",
-            "{start? (frame id; default: the selected frame, else the first flow, else the first frame), link? (a prototype link, `figcraft://present/<frame id>` as proto.link gives it: starts at its frame)}",
+            "{start? (frame id; default: the selected frame, else the first flow, else the first frame), link? (a prototype link, `figcraft://present/<frame id>` as proto.link gives it: starts at its frame), window? (true: in an OS window of its own beside the editor, which stays usable and the prototype follows its edits; closing the window ends it; where the app can't open another window it presents in a tab, and says so; default false)}",
             false,
-            |s, p| { open_player(s, p, "proto.present", "present") }
+            |s, p| {
+                let start = start_frame(s, p, "proto.present")?;
+                s.request_ui("present", json!({"start": start, "window": boolean(p, "window").unwrap_or(false)}));
+                Ok(json!({"start": start}))
+            }
         ),
         spec!(
             "proto.link",
@@ -340,12 +344,6 @@ pub fn parse_present_link(s: &str) -> Option<NodeId> {
 }
 
 /// Ask the UI to present (full screen or in the preview pane) from [`start_frame`].
-fn open_player(s: &mut Session, p: &Value, cmd: &str, ui: &str) -> Result<Value> {
-    let start = start_frame(s, p, cmd)?;
-    s.request_ui(ui, json!({"start": start}));
-    Ok(json!({"start": start}))
-}
-
 /// The frame a presentation starts at: `link`'s or `start`'s top-level frame, else the selected
 /// frame, else the page's first flow, else its first frame.
 fn start_frame(s: &Session, p: &Value, cmd: &str) -> Result<NodeId> {

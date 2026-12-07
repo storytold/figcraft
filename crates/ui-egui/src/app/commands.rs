@@ -248,7 +248,11 @@ impl FigApp {
                 "dialog.colorProfile" => self.ui.color_profile = self.session.doc().ok().map(|d| d.color_profile),
                 "present" => {
                     if let Some(start) = r.data.get("start").and_then(figcraft_engine::params::id_of) {
-                        tabs::open_present(self, start);
+                        if r.data.get("window").and_then(Value::as_bool) == Some(true) {
+                            present::open_window(self, start);
+                        } else {
+                            tabs::open_present(self, start);
+                        }
                     }
                 }
                 "present.options" => {
