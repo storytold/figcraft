@@ -23,20 +23,24 @@ const MAX_SIDE: f64 = 8192.0;
 /// Hotspots' `data-enter` and `data-leave` links (`#s…`, `back` or a web link, `-blank` for a new
 /// tab) follow the pointer entering and leaving them. `data-hover` shows its screen (class `hov`)
 /// while the pointer stays where the hotspot was; leaving the window or any screen change ends it.
+/// Hiding the hotspot under its own hover screen isn't leaving it: its mouse leave fires when the
+/// pointer leaves the hotspot's place. Touch can't hover, so taps only click.
 const NAV_SCRIPT: &str = concat!(
     "const go=(t,b)=>{if(t==='back'){if(history.state)history.back()}",
     "else if(t[0]==='#'){if(t!==location.hash){location.hash=t;history.replaceState(1,'')}}",
     "else if(b)window.open(t,'_blank','noopener');else location.href=t};",
     "document.addEventListener('click',e=>{const a=e.target.closest('a[href^=\"#s\"]');if(a){e.preventDefault();go(a.hash)}});",
-    "let h=null;const unhover=()=>{if(h){h.s.classList.remove('hov');document.body.classList.remove('h');h=null}};",
+    "let h=null;const unhover=left=>{if(h){const d=h.a.dataset;h.s.classList.remove('hov');document.body.classList.remove('h');h=null;",
+    "if(left&&d.leave)go(d.leave,'leaveBlank'in d)}};",
+    "const hovers=e=>e.pointerType!=='touch';",
     "document.querySelectorAll('.s a').forEach(a=>{const d=a.dataset;",
-    "a.addEventListener('pointerenter',()=>{if(d.hover&&!h){const s=document.querySelector(d.hover);",
+    "a.addEventListener('pointerenter',e=>{if(!hovers(e))return;if(d.hover&&!h){const s=document.querySelector(d.hover);",
     "if(s){h={a,r:a.getBoundingClientRect(),s};s.classList.add('hov');document.body.classList.add('h')}}",
     "if(d.enter)go(d.enter,'enterBlank'in d)});",
-    "a.addEventListener('pointerleave',()=>{if(d.leave&&!(h&&h.a===a))go(d.leave,'leaveBlank'in d)})});",
-    "document.addEventListener('pointermove',e=>{if(h){const r=h.r;",
-    "if(e.clientX<r.left||e.clientX>=r.right||e.clientY<r.top||e.clientY>=r.bottom)unhover()}});",
-    "document.documentElement.addEventListener('pointerleave',unhover);addEventListener('hashchange',unhover)"
+    "a.addEventListener('pointerleave',e=>{if(hovers(e)&&d.leave&&!(h&&h.a===a))go(d.leave,'leaveBlank'in d)})});",
+    "document.addEventListener('pointermove',e=>{if(h&&hovers(e)){const r=h.r;",
+    "if(e.clientX<r.left||e.clientX>=r.right||e.clientY<r.top||e.clientY>=r.bottom)unhover(1)}});",
+    "document.documentElement.addEventListener('pointerleave',e=>{if(hovers(e))unhover(1)});addEventListener('hashchange',()=>unhover())"
 );
 
 /// The trigger a hotspot's link answers to in the exported page.
@@ -218,7 +222,7 @@ fn links_of(doc: &Document, node: NodeId, index: &HashMap<NodeId, usize>, left_o
                     left_out.insert("new tabs from mouse enter or leave (browsers may block them as pop-ups)".into());
                     Some(Link::Url { url: url.clone(), new_tab: true })
                 }
-                Action::OpenUrl { url, new_tab } if is_web_link(url) =>Some(Link::Url { url: url.clone(), new_tab: *new_tab }),
+                Action::OpenUrl { url, new_tab } if is_web_link(url) => Some(Link::Url { url: url.clone(), new_tab: *new_tab }),
                 Action::OpenUrl { .. } => {
                     left_out.insert("links that aren't http, https or mailto".into());
                     None
