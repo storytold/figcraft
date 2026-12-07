@@ -216,7 +216,7 @@ impl FigApp {
                         left.unwrap_or(if reset { PANEL_DEFAULT } else { self.ui.left_width }),
                         right.unwrap_or(if reset { PANEL_DEFAULT } else { self.ui.right_width }),
                     );
-                    self.services.save_prefs(&self.session.prefs);
+                    self.save_prefs();
                 }
                 "focus.region" => self.ui.nav.step(r.data.get("step").and_then(Value::as_i64).unwrap_or(1).clamp(-4, 4) as i32),
                 "panel.layers" => self.ui.left_tab = LeftTab::File,
@@ -242,7 +242,7 @@ impl FigApp {
                 "home.gettingStarted" => {
                     self.ui.home = true;
                     self.ui.home_view.section = home::Section::Recents;
-                    self.services.save_prefs(&self.session.prefs);
+                    self.save_prefs();
                 }
                 "dialog.saveAs" => self.save_as_dialog(),
                 "dialog.colorProfile" => self.ui.color_profile = self.session.doc().ok().map(|d| d.color_profile),
@@ -391,7 +391,8 @@ impl FigApp {
         // The agents link follows the launcher's switch and the agent settings without a restart.
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(agents) = self.agents.as_mut() {
-            agents.sync(&self.session.prefs.agents, &self.session.prefs.agent_servers, &craft_ui::runtime::windows::WindowHost::of(ctx));
+            let consent = figcraft_engine::agents_consent(self.session.prefs.connect_agents);
+            agents.sync(&self.session.prefs.agents, consent, &self.session.prefs.agent_servers, &craft_ui::runtime::windows::WindowHost::of(ctx));
         }
         crate::control::background(self, ctx);
         self.restore.main_was = self.session.ds().ok().map(|d| d.uid);
