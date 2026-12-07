@@ -116,7 +116,8 @@ pub(crate) fn meta(html: &str) -> Meta {
         }
         at = start + close;
     }
-    let first = |keys: &[&str]| keys.iter().find_map(|k| tags.iter().find(|(n, v)| n == k && !v.trim().is_empty()).map(|(_, v)| clean(v)));
+    // A value that is empty once unescaped (`&#32;`, `&nbsp;`) gives way to the next key.
+    let first = |keys: &[&str]| keys.iter().find_map(|k| tags.iter().filter(|(n, _)| n == k).map(|(_, v)| clean(v)).find(|v| !v.is_empty()));
     let title_tag = lower.find("<title").and_then(|i| {
         let open = i + lower[i..].find('>')? + 1;
         let close = open + lower[open..].find("</title")?;
@@ -325,12 +326,16 @@ pub(super) fn preview_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let image = picture.and_then(|bytes| crate::cmd::create::add_readable_image(doc, bytes).ok()).map(|(hash, _, _)| hash);
-    if let Some(hash) = &image {
-        let first = doc.get(id)?.children.first().copied().filter(|c| doc.node(*c).is_some_and(|n| matches!(n.kind, NodeKind::Rectangle)));
-        let fill = vec![Paint::image(hash.clone(), ImageScaleMode::Fill)];
-        match first {
-            Some(old) => doc.get_mut(old)?.fills = fill,
-            None => {
+    let first = doc.get(id)?.children.first().copied().filter(|c| doc.node(*c).is_some_and(|n| matches!(n.kind, NodeKind::Rectangle)));
+    match (&image, first) {
+        // A refreshed page that no longer has a picture (or one that can't be read) loses it.
+        (None, Some(old)) => doc.remove(old)?,
+        (None, None) => {}
+        (Some(hash), first) => {
+            let fill = vec![Paint::image(hash.clone(), ImageScaleMode::Fill)];
+            if let Some(old) = first {
+                doc.get_mut(old)?.fills = fill;
+            } else {
                 let pic = add(doc, id, NodeKind::Rectangle, "Picture", (0.0, 0.0), (LINK_W - 2.0 * LINK_PAD, PICTURE_H), |n| {
                     n.fills = fill;
                     n.corners.radii = [4.0; 4];

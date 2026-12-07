@@ -183,7 +183,8 @@ fn a_preview_shows_the_pages_description_as_one_line_under_the_title() {
         page(
             "https://example.com/plain",
             "text/html",
-            br#"<head><title>Plain</title><meta name="Description" content="Only  the &amp; meta one"></head>"#,
+            // A sharing description that is blank once unescaped gives way to the meta one.
+            br#"<head><title>Plain</title><meta property="og:description" content="&#32;&nbsp;"><meta name="Description" content="Only  the &amp; meta one"></head>"#,
         ),
     ]);
     let c = card(&mut s, "https://example.com/shared");
@@ -229,4 +230,22 @@ fn a_refreshed_preview_shows_what_the_page_says_now() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(shown(&s, c).0, ["New", "After", "example.com"]);
     assert_eq!(web.lock().unwrap().asked.len(), 3, "each refresh reads the page again");
+}
+
+#[test]
+fn a_refreshed_page_without_a_picture_loses_the_cards_picture() {
+    let url = "https://example.com/gallery";
+    let (mut s, web) = online([
+        page(url, "text/html", br#"<head><title>Gallery</title><meta property="og:image" content="/cover.png"></head>"#),
+        page("https://example.com/cover.png", "image/png", &png()),
+    ]);
+    let c = card(&mut s, url);
+    s.execute("board.linkPreview", &json!({"id": c})).unwrap();
+    assert!(shown(&s, c).1);
+
+    web.lock().unwrap().pages.extend([page(url, "text/html", b"<head><title>Gallery, emptied</title></head>")]);
+    let r = s.execute("board.linkPreview", &json!({"id": c})).unwrap();
+    assert_eq!(r["picture"], false);
+    assert_eq!(shown(&s, c), (vec!["Gallery, emptied".into(), "example.com".into()], false));
+    assert!(!node(&s, c).children.iter().any(|k| matches!(node(&s, *k).kind, NodeKind::Rectangle)), "no picture layer is left");
 }
