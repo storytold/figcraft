@@ -83,7 +83,7 @@ fn picker(app: &mut FigApp, ui: &mut Ui, anchor: Rect, bottom: f32, t: &Tokens) 
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
         a11y::container_bounds(ui, rect);
         let p = ui.painter();
-        p.rect_filled(rect, CornerRadius::same(13), t.menu);
+        p.rect_filled(rect, CornerRadius::same(crate::theme::MENU_RADIUS), t.menu);
         p.text(pos2(rect.min.x + PAD + 2.0, rect.min.y + PAD + 8.0), Align2::LEFT_CENTER, tr("Templates"), crate::theme::semibold(12.0), t.menu_text);
         for i in 0..count {
             let (col, row) = (i % COLUMNS, i / COLUMNS);

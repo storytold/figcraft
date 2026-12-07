@@ -184,14 +184,14 @@ pub(crate) fn bar_width(app: &FigApp) -> f32 {
     main_width(groups_for(app, board), board)
 }
 
-/// The main toolbar pill's width: the tool groups with their flyout carets, Actions, the divider
-/// and the mode switcher (boards: the templates and the Design panel's buttons instead).
+/// The main toolbar pill's width: the tool groups with their flyout carets, Actions and the mode
+/// switcher (boards: the templates and the Design panel's buttons instead).
 fn main_width(groups: &[Group], board: bool) -> f32 {
     let tools: f32 = groups.iter().map(|g| TOOL_CELL + if g.has_flyout() { FLYOUT_GAP + FLYOUT_W } else { 0.0 }).sum();
-    // The end, and the gaps that aren't a group's own: after Actions and after the divider (and
-    // between a board's two buttons, which the end counts as one item).
-    let (end, gaps) = if board { (2.0 * TOOL_CELL, 3.0) } else { (5.0 * TOOL_CELL, 2.0) };
-    PAD * 2.0 + tools + (groups.len() as f32 + gaps) * GAP + TOOL_CELL + DIVIDER + end
+    // The end, and the gaps that aren't a group's own: after Actions (and between a board's two
+    // buttons, which the end counts as one item).
+    let (end, gaps) = if board { (2.0 * TOOL_CELL, 2.0) } else { (5.0 * TOOL_CELL, 1.0) };
+    PAD * 2.0 + tools + (groups.len() as f32 + gaps) * GAP + TOOL_CELL + end
 }
 
 /// The main toolbar pill: the tool groups with their flyouts, Actions, then the
@@ -208,9 +208,8 @@ fn main_toolbar(app: &mut FigApp, ui: &mut Ui, canvas: Rect, t: &Tokens, board: 
     for g in groups {
         x = group_cell(app, ui, g, pos2(x, cy), rect.min.y, t);
     }
+    // No line between Actions and the mode switcher: the switcher's own field sets it apart.
     x = actions_button(app, ui, x, cy, t);
-    divider(ui, t, x, cy);
-    x += DIVIDER + GAP;
     if board {
         // Boards have no prototypes or Dev Mode; the Design panel is hidden until asked for.
         x = crate::board_picker::button(app, ui, pos2(x, cy), rect.min.y, t) + GAP;
@@ -574,10 +573,14 @@ fn pill(ui: &Ui, nav: &mut Nav, canvas: Rect, width: f32, t: &Tokens) -> Rect {
     a11y::container_bounds(ui, rect);
     let painter = ui.painter();
     for (i, a) in [(6.0, 10u8), (3.0, 16), (1.0, 24)] {
-        painter.rect_filled(rect.expand(i).translate(vec2(0.0, i * 0.5)), CornerRadius::same((13.0 + i) as u8), Color32::from_black_alpha(a));
+        painter.rect_filled(
+            rect.expand(i).translate(vec2(0.0, i * 0.5)),
+            CornerRadius::same(crate::theme::PANEL_RADIUS + i as u8),
+            Color32::from_black_alpha(a),
+        );
     }
-    painter.rect_filled(rect, CornerRadius::same(13), t.panel);
-    painter.rect_stroke(rect, CornerRadius::same(13), Stroke::new(1.0, t.border), StrokeKind::Inside);
+    painter.rect_filled(rect, CornerRadius::same(crate::theme::PANEL_RADIUS), t.panel);
+    painter.rect_stroke(rect, CornerRadius::same(crate::theme::PANEL_RADIUS), Stroke::new(1.0, t.border), StrokeKind::Inside);
     rect
 }
 
@@ -630,7 +633,7 @@ fn options_flyout(app: &mut FigApp, ui: &mut Ui, g: &Group, bottom_left: egui::P
     let mut chosen = None;
     egui::Area::new(flyout_id(g.key)).fixed_pos(pos2(bottom_left.x, bottom_left.y - size.y)).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-        ui.painter().rect_filled(rect, CornerRadius::same(13), t.menu);
+        ui.painter().rect_filled(rect, CornerRadius::same(crate::theme::MENU_RADIUS), t.menu);
         for (i, c) in items.iter().enumerate() {
             let at = vec2((i % cols) as f32, (i / cols) as f32) * (cell + 4.0);
             let r = Rect::from_min_size(rect.min + vec2(pad, pad) + at, vec2(cell, cell));
@@ -665,7 +668,7 @@ fn flyout(app: &mut FigApp, ui: &mut Ui, g: &Group, bottom_left: egui::Pos2) {
     let mut chosen = None;
     egui::Area::new(flyout_id(g.key)).fixed_pos(pos2(bottom_left.x, bottom_left.y - h)).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
         let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
-        ui.painter().rect_filled(rect, CornerRadius::same(13), t.menu);
+        ui.painter().rect_filled(rect, CornerRadius::same(crate::theme::MENU_RADIUS), t.menu);
         let mut y = rect.min.y + 8.0;
         for (tid, icon) in g.tools {
             let r = Rect::from_min_size(pos2(rect.min.x + 8.0, y), vec2(w - 16.0, item_h));
@@ -738,8 +741,7 @@ mod tests {
         assert_eq!(pill_rect(Rect::from_min_size(pos2(0.0, 0.0), vec2(4.0, 4.0)), full).width(), 0.0);
     }
 
-    /// The width the pill asks for is the width its items take — the groups, Actions, the divider
-    /// and the end (the mode switcher, or a board's two buttons), PAD in from either end and one
+    /// The width the pill asks for is the width its items take — the groups, Actions and the end (the mode switcher, or a board's two buttons), PAD in from either end and one
     /// GAP apart — so its last item ends exactly PAD from its right edge.
     #[test]
     fn the_pill_is_as_wide_as_its_items() {
@@ -751,7 +753,6 @@ mod tests {
                 x += TOOL_CELL + if g.has_flyout() { FLYOUT_GAP + FLYOUT_W } else { 0.0 } + GAP;
             }
             x += TOOL_CELL + GAP; // Actions
-            x += DIVIDER + GAP; // the divider
             let end = if board { 2.0 * TOOL_CELL + GAP } else { 5.0 * TOOL_CELL };
             assert!((x + end - (pill.max.x - PAD)).abs() < 0.01, "board {board}: {} vs {}", x + end, pill.max.x - PAD);
         }

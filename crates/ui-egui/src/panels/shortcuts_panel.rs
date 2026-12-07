@@ -1,11 +1,12 @@
-//! Help ▸ Keyboard shortcuts: a panel along the bottom of the window with a tab per group of the
+//! Help ▸ Keyboard shortcuts: a compact panel that opens along the bottom of the window and can be
+//! dragged anywhere inside it (by its grip or background), with a tab per group of the
 //! keymap (Essential, Tools, View…), each command's keys as keycaps for this platform, and a search
 //! across every group (and every command without a key, so one can be given). Clicking a row (or
 //! Enter on it) records its new key: the next key pressed with the row focused becomes the
 //! command's (`pref.shortcut`, kept in the preferences); Escape stops, and a key another command
 //! has asks first.
 
-use egui::{Align2, Context, CornerRadius, Event, Id, Key, Modifiers, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Align2, Context, CornerRadius, Event, Id, Key, Modifiers, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use figcraft_engine::keymap::{self, GESTURES, Group, KEYS, Platform};
 use serde_json::json;
 
@@ -15,10 +16,28 @@ use crate::theme::{Tokens, regular};
 
 /// Most keys a row shows (a command's first bindings; the rest stay in the menus' alternates).
 const MAX_KEYS: usize = 2;
-const ROW_H: f32 = 26.0;
+const ROW_H: f32 = 22.0;
 const COLUMNS: usize = 3;
 /// Rows a column shows before the panel scrolls.
-const MAX_ROWS: usize = 7;
+const MAX_ROWS: usize = 6;
+/// The panel's widest, on a large window.
+const MAX_WIDTH: f32 = 980.0;
+
+/// The panel's window, for egui's memory of where it was moved to.
+pub(crate) fn area_id() -> Id {
+    Id::unique("shortcuts_panel")
+}
+
+/// The grip at the start of the tab row: shows that a drag there (or on any empty part of the
+/// panel) moves the panel.
+fn grip(ui: &mut Ui, t: &Tokens) {
+    let (r, resp) = ui.allocate_exact_size(vec2(12.0, 24.0), Sense::hover());
+    crate::icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(12.0, 12.0)), crate::icons::Icon::DragHandle, t.icon_secondary);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(if ui.input(|i| i.pointer.primary_down()) { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+    }
+    resp.on_hover_text(tr("Drag to move"));
+}
 
 /// A command whose keys are being changed in the panel.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -107,7 +126,7 @@ fn rows(group: Option<Group>, query: &str, platform: Platform) -> Vec<Row> {
 fn keycap(ui: &Ui, t: &Tokens, text: &str, right: f32, cy: f32, edge: egui::Color32) -> f32 {
     let galley = ui.painter().layout_no_wrap(text.to_string(), regular(11.0), t.text);
     let w = galley.size().x + 10.0;
-    let r = egui::Rect::from_min_size(pos2(right - w, cy - 10.0), vec2(w, 20.0));
+    let r = Rect::from_min_size(pos2(right - w, cy - 9.0), vec2(w, 18.0));
     ui.painter().rect_filled(r, CornerRadius::same(4), t.field);
     ui.painter().rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, edge), StrokeKind::Inside);
     ui.painter().galley(pos2(r.min.x + 5.0, cy - galley.size().y / 2.0), galley, t.text);
@@ -326,19 +345,29 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     }
     let t = Tokens::get(ctx);
     let platform = crate::shortcuts::platform();
-    let width = (ctx.content_rect().width() - 48.0).clamp(480.0, 1040.0);
+    let screen = ctx.content_rect();
+    let width = (screen.width() - 48.0).clamp(480.0, MAX_WIDTH);
     let mut open = true;
     // No title bar: the tabs are the top row, with Close at its end, so the panel spends its height
-    // on the shortcuts.
-    crate::dialogs::window(tr("Keyboard shortcuts"), ctx).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -16.0)).title_bar(false).show(ctx, |ui| {
+    // on the shortcuts. It opens at the bottom centre; a drag on its grip or background moves it,
+    // and it stays inside the window.
+    let window = crate::dialogs::floating(tr("Keyboard shortcuts"), ctx)
+        .id(area_id())
+        .frame(egui::Frame::window(&ctx.global_style()).fill(t.panel).inner_margin(egui::Margin::same(12)))
+        .pivot(Align2::CENTER_BOTTOM)
+        .default_pos(pos2(screen.center().x, screen.max.y - 16.0))
+        .constrain(true)
+        .title_bar(false);
+    window.show(ctx, |ui| {
         ui.set_width(width);
         ui.horizontal(|ui| {
+            grip(ui, &t);
             crate::dialogs::tab_strip(ui, &t, &Group::ALL, |g| tr(g.label()), &mut app.ui.shortcuts_tab);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if crate::widgets::icon_button(ui, crate::icons::Icon::Close, tr("Close")) {
                     open = false;
                 }
-                let r = ui.add(egui::TextEdit::singleline(&mut app.ui.shortcuts_query).hint_text(tr("Search shortcuts")).desired_width(180.0));
+                let r = ui.add(egui::TextEdit::singleline(&mut app.ui.shortcuts_query).hint_text(tr("Search shortcuts")).desired_width(150.0));
                 crate::widgets::select_all_on_focus(ui, &r, &app.ui.shortcuts_query);
                 if crate::widgets::button(ui, tr("Reset all"), false, !app.session.prefs.shortcuts.is_empty()).clicked()
                     && app.run("pref.shortcutsReset", json!({})).is_some()
@@ -348,7 +377,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                 }
             });
         });
-        ui.add_space(10.0);
+        ui.add_space(6.0);
         rebind_bar(app, ui, &t, platform);
         let searching = !app.ui.shortcuts_query.trim().is_empty();
         let list = rows((!searching).then_some(app.ui.shortcuts_tab), &app.ui.shortcuts_query, platform);

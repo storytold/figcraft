@@ -330,9 +330,9 @@ pub(crate) fn bar(ui: &mut Ui, size: egui::Vec2, t: &Tokens) -> Rect {
     let (rect, _) = ui.allocate_exact_size(size, Sense::click());
     a11y::container_bounds(ui, rect);
     let p = ui.painter();
-    p.rect_filled(rect.expand(2.0).translate(vec2(0.0, 1.0)), CornerRadius::same(12), Color32::from_black_alpha(18));
-    p.rect_filled(rect, CornerRadius::same(10), t.panel);
-    p.rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, t.border), StrokeKind::Inside);
+    p.rect_filled(rect.expand(2.0).translate(vec2(0.0, 1.0)), CornerRadius::same(crate::theme::PANEL_RADIUS + 2), Color32::from_black_alpha(18));
+    p.rect_filled(rect, CornerRadius::same(crate::theme::PANEL_RADIUS), t.panel);
+    p.rect_stroke(rect, CornerRadius::same(crate::theme::PANEL_RADIUS), Stroke::new(1.0, t.border), StrokeKind::Inside);
     rect
 }
 
