@@ -134,6 +134,8 @@ pub struct DocState {
     /// When it does, the canvas fits the selection rather than the page: a join link named a layer
     /// to open on (`&node=`), selected before the canvas had its size.
     pub fit_selection_when_sized: bool,
+    /// Emotes showing on the board, yours and others' in its live session (not saved).
+    pub emotes: Vec<crate::board::EmoteBurst>,
 }
 
 /// A version shown on the canvas in place of the document: read-only until it's restored or the
@@ -205,6 +207,7 @@ impl DocState {
             page_views: BTreeMap::new(),
             fit_when_sized: true,
             fit_selection_when_sized: false,
+            emotes: Vec::new(),
         };
         st.zoom_to_fit();
         st

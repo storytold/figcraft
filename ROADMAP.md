@@ -85,7 +85,7 @@ native speakers' reviews of the nine language drafts need people.
 | Text | 90% | 70% | 3–7 | [target-app-parity](docs/target-app-parity.md) |
 | Components & variants | 96% | 72% | 4–9 | [components-parity](docs/components-parity.md) |
 | Styles & variables | 95% | 76% | 2–4 | [components-parity](docs/components-parity.md) |
-| Prototyping | 92% | 74% | 2–5 | [prototyping-parity](docs/prototyping-parity.md) |
+| Prototyping | 95% | 74% | 1–3 | [prototyping-parity](docs/prototyping-parity.md) |
 | Import/export | 86% | 58% | 5–10 | [file-format-parity](docs/file-format-parity.md) |
 | Dev Mode / inspect | 98% | 78% | 1–2 | [dev-mode-parity](docs/dev-mode-parity.md) |
 | Comments, versions, misc | 87% | 63% | 1–3 | [collaboration-parity](docs/collaboration-parity.md) |

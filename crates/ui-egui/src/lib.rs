@@ -93,6 +93,8 @@ mod publish_withdraw_tests;
 #[cfg(test)]
 mod scrollbar_tests;
 #[cfg(test)]
+mod stamp_wheel_tests;
+#[cfg(test)]
 mod theme_startup_tests;
 
 #[cfg(test)]
@@ -489,6 +491,7 @@ pub use canvas::mind_handles;
 pub use canvas::proto_canvas;
 pub use canvas::render_worker;
 use canvas::selection_spacing;
+pub use canvas::stamp_wheel;
 pub use canvas::variant_add;
 pub use canvas::widget_bar;
 pub use dialogs::branch_ui;
@@ -514,6 +517,7 @@ pub use panels::layout_panel;
 pub use panels::list_drag;
 pub use panels::mind_outline;
 pub use panels::proto_editor;
+pub use panels::proto_media;
 pub use panels::proto_panel;
 pub use panels::right;
 pub use panels::scale_panel;

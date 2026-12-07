@@ -267,6 +267,24 @@ fn edits_in_a_live_session_end_with_the_same_heights() {
 }
 
 #[test]
+fn a_shape_shortened_by_hand_keeps_its_height_when_another_persons_grown_height_is_merged_in() {
+    let mut s = board();
+    let (sh, text) = shape(&mut s, "rectangle");
+    fill(&mut s, text);
+    let grown = node(&s, sh).height;
+    s.execute("node.set", &json!({"id": sh, "props": {"height": 40}})).unwrap();
+    assert!(cut(&s, sh));
+    // A live session merges in another person's concurrent typing: the height their text grew the
+    // shape to arrives on its own, this shape's fit (made shorter by hand) unchanged.
+    let before = s.doc().unwrap().clone();
+    let mut merged = before.clone();
+    figcraft_layout::set_size(&mut merged, sh, 160.0, grown + 50.0);
+    crate::normalize(&mut merged, &before);
+    assert_eq!(merged.node(sh).unwrap().height, 40.0, "it stays as short as it was made");
+    assert!(cuts_text(&merged, sh), "its text still cut off");
+}
+
+#[test]
 fn text_growing_while_someone_else_changes_the_outline_keeps_the_height_it_was_given() {
     for seed in [3, 11, 29] {
         let mut s = board();

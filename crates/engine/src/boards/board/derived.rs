@@ -80,7 +80,9 @@ fn fit_shape(doc: &mut Document, id: NodeId, was: Option<(f64, BoardShape)>) {
     let set = if given { h } else { kept };
     // A height given by a resize is kept whenever the text needs more, however little.
     let short = if given && resized { need > h + 1e-6 } else { stored.short };
-    let fit = if short { h } else { set.max(need) };
+    // A shape made shorter than its text by hand is as tall as it was given, whatever height an
+    // edit from elsewhere (a live session merging another person's grown height) brought.
+    let fit = if short { set } else { set.max(need) };
     let grown = fit > set + 1e-6;
     // The box as given, kept while the shape stays where fitting put it (else it was moved: the
     // box is where it is now), so it shrinks back to exactly there with no drift. Where fitting
