@@ -59,7 +59,10 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, doc: &Arc<Document>, sel: &[NodeId
     let ids = sel.to_vec();
     let Exports { list, mixed, text, layers, first, name } = crate::selection_cache::cached(ui.ctx(), "exports", doc, sel, &[], || exports(doc, sel));
     let tip = if mixed { tr("Replace mixed export settings") } else { tr("Add export setting") };
-    if widgets::section_header(ui, tr("Export"), &[(Icon::Plus, tip)], list.is_empty()).is_some() {
+    // An app project layout picks its own scales and formats: the settings and their preview
+    // don't apply while one is chosen, so they are shown disabled, and so is adding one.
+    let own_settings = app.ui.export_layout.is_none();
+    if widgets::section_header_enabled(ui, tr("Export"), &[(Icon::Plus, tip)], list.is_empty(), own_settings).is_some() {
         if mixed {
             app.set_props(&ids, json!({"exports": [ExportSetting::default()]}));
         } else {
@@ -71,9 +74,6 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, doc: &Arc<Document>, sel: &[NodeId
     }
     let preview_idx_id = Id::unique("export_preview_index");
     let mut preview_idx: usize = ui.data(|d| d.get_temp(preview_idx_id)).unwrap_or(0);
-    // An app project layout picks its own scales and formats: the settings and their preview
-    // don't apply while one is chosen, so they are shown disabled.
-    let own_settings = app.ui.export_layout.is_none();
     ui.add_enabled_ui(own_settings, |ui| {
         for (i, e) in list.iter().enumerate() {
             if setting_row(app, ui, &ids, i, e, text, doc.color_profile) {
@@ -130,6 +130,9 @@ pub(crate) fn layout_params(app: &FigApp, ids: &[NodeId], layout: &str) -> Value
     let mut params = json!({"ids": ids, "layout": layout});
     if layout == "android" {
         params["vectorDrawables"] = json!(app.ui.export_vector_drawables);
+        // A resource switching between a drawable and PNGs replaces its old form, which Android
+        // could otherwise keep using; the toast says how many files went.
+        params["replace"] = json!(true);
     }
     params
 }
@@ -620,18 +623,22 @@ pub(crate) fn export_files(app: &mut FigApp, mut params: Value) {
 }
 
 /// What a `file.exportLayers` result `r` wrote. With a `layout`, the layers the engine's file
-/// limit left out come first; Android Vector Drawables say what they changed or left out.
+/// limit left out come first; Android Vector Drawables say what they changed or left out, and
+/// the outdated files a layout replaced are counted.
 fn exported_toast(app: &mut FigApp, r: &Value, layout: bool) {
     let files = r["files"].as_array().map_or(&[][..], Vec::as_slice);
     let left_out = if layout { r["skipped"].as_u64().unwrap_or(0) as usize } else { 0 };
     let changed = files.iter().any(|f| f["warnings"].as_array().is_some_and(|w| !w.is_empty()));
-    app.toast(if left_out > 0 {
+    let msg = if left_out > 0 {
         trn("{n} layers were left out: too many files for one export", left_out, &[])
     } else if changed {
         trn("Exported {n} files; some content was changed or left out", files.len(), &[])
     } else {
         trn("Exported {n} files", files.len(), &[])
-    });
+    };
+    // Android files of the other form of a resource, removed with `replace`.
+    let removed = r["removed"].as_array().map_or(0, Vec::len);
+    app.toast(if removed > 0 { format!("{msg}; {}", trn("removed {n} outdated files of the same resources", removed, &[])) } else { msg });
 }
 
 /// Export `ids` together as one file with `setting`, through a save dialog suggesting `file`.

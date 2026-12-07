@@ -58,12 +58,20 @@ fn the_android_switch_picks_drawables_or_pngs_for_vector_layers() {
     let icon: NodeId = serde_json::from_value(r["id"].clone()).unwrap();
     s.execute("shape.star", &json!({"x": 2, "y": 2, "width": 20, "height": 20, "parent": icon})).unwrap();
     let mut app = FigApp::new(s, Box::new(Folder(dir.clone())));
-    for (drawables, written) in [(true, dir.join("drawable/icon.xml")), (false, dir.join("drawable-xxxhdpi/icon.png"))] {
+    let (xml, png) = (dir.join("drawable/icon.xml"), dir.join("drawable-xxxhdpi/icon.png"));
+    // Each switch replaces the resource's old form in the folder, which Android could keep using.
+    for (drawables, written, gone, toast_text) in [
+        (true, &xml, &png, "Exported 1 file"),
+        (false, &png, &xml, "Exported 5 files; removed 1 outdated file of the same resource"),
+        (true, &xml, &png, "Exported 1 file; removed 5 outdated files of the same resources"),
+    ] {
         app.ui.export_vector_drawables = drawables;
         let params = crate::export_panel::layout_params(&app, &[icon], "android");
         export_files(&mut app, params);
         app.poll_dialog(&egui::Context::default());
         assert!(written.is_file(), "{written:?}");
+        assert!(!gone.exists(), "{gone:?} is replaced");
+        assert_eq!(toast(&app), toast_text);
     }
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -113,11 +121,14 @@ fn a_chosen_layout_disables_the_export_settings_it_overrides() {
     s.execute("select.set", &json!({"ids": ids})).unwrap();
     let mut u = crate::layers_drag_tests::Ui::new(s);
     assert_eq!(button(&mut u, "Export settings"), Some(true), "the layers' own settings apply");
+    assert_eq!(button(&mut u, "Add export setting"), Some(true));
     u.app.ui.export_layout = Some("android");
     assert_eq!(button(&mut u, "Export settings"), Some(false), "the layout picks its own scales and formats");
+    assert_eq!(button(&mut u, "Add export setting"), Some(false), "no setting is added that the layout would ignore");
     assert_eq!(button(&mut u, "Export 1 layer"), Some(true));
     u.app.ui.export_layout = None;
     assert_eq!(button(&mut u, "Export settings"), Some(true));
+    assert_eq!(button(&mut u, "Add export setting"), Some(true));
 }
 
 #[test]

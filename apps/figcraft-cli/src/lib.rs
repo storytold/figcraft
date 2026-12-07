@@ -107,6 +107,7 @@ fn dispatch(cli: Cli, io: &mut Io) -> CliResult<i32> {
                 strict: a.strict,
                 layout: a.layout,
                 vector_drawables: !a.no_vector_drawables,
+                replace: a.replace,
             };
             confined(&a.roots, || files::export(&a.file, &a.out, &target, io))
         }
@@ -302,6 +303,9 @@ fn check(command: &Command) -> CliResult<()> {
     match command {
         Command::Export(a) if a.no_vector_drawables && a.layout.as_deref() != Some("android") => {
             return Err(CliError::Usage("--no-vector-drawables goes only with --layout android".into()));
+        }
+        Command::Export(a) if a.replace && a.layout.as_deref() != Some("android") => {
+            return Err(CliError::Usage("--replace goes only with --layout android".into()));
         }
         Command::Export(a) if a.strict && !layout_xml(a) && (layout(a).is_some() || !files::export_reports_losses(a.format.as_deref(), &a.out)) => {
             let what = layout(a).map_or_else(|| format!("--out {}", a.out), |l| format!("--layout {l}"));

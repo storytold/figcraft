@@ -50,6 +50,16 @@ pub(super) fn vector_drawables_param(cmd: &str, p: &Value, layout: Option<AppLay
     }
 }
 
+/// `replace` (android only, default false): remove the other form of each resource written, which
+/// is otherwise refused (see [`android_other_forms`]).
+pub(super) fn replace_param(cmd: &str, p: &Value, layout: Option<AppLayout>) -> Result<bool> {
+    match get(p, "replace") {
+        None | Some(Value::Null) => Ok(false),
+        Some(_) if layout != Some(AppLayout::Android) => Err(bad(cmd, "replace goes only with layout android")),
+        Some(v) => bool_of(v).ok_or_else(|| bad(cmd, "replace: true or false")),
+    }
+}
+
 impl AppLayout {
     /// Each scale with the file it writes, for asset `name` (folders kept for Flutter only).
     fn files(self, name: &str) -> Vec<(f64, String)> {
@@ -92,6 +102,24 @@ pub(super) fn asset_name(layer: &str, folders: bool) -> String {
     let parts: Vec<String> = layer.split('/').map(word).filter(|s| !s.is_empty()).take(32).collect();
     let name = parts.join(if folders { "/" } else { "_" });
     if name.starts_with(|c: char| c.is_ascii_lowercase()) { name } else { format!("image_{name}").trim_end_matches('_').to_string() }
+}
+
+/// The Android files that hold the other form of a resource `jobs` write: a resource's density
+/// PNGs when it is written as `drawable/name.xml`, and `drawable/name.xml` when it is written as
+/// PNGs. Left in a project beside the new form, they are stale, and Android can keep picking
+/// them (a density folder wins over `drawable/` on a screen of that density).
+pub(super) fn android_other_forms(jobs: &[ExportJob]) -> Vec<String> {
+    let mut other = BTreeSet::new();
+    for job in jobs {
+        if let Some(name) = job.file.strip_prefix("drawable/").and_then(|f| f.strip_suffix(".xml")) {
+            other.extend(AppLayout::Android.files(name).into_iter().map(|(_, f)| f));
+        } else if let Some((_, file)) = job.file.split_once('/')
+            && let Some(name) = file.strip_suffix(".png")
+        {
+            other.insert(format!("drawable/{name}.xml"));
+        }
+    }
+    other.into_iter().collect()
 }
 
 /// The PNGs exporting `ids` in `layout` makes (one per scale, at most `limit` files with the extra), and the extra

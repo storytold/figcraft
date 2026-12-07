@@ -148,6 +148,57 @@ fn strict_writes_nothing_when_a_drawable_would_change_something() {
 }
 
 #[test]
+fn switching_an_android_resource_between_drawable_and_pngs_leaves_no_stale_form_behind() {
+    let mut s = Session::new();
+    let icon = vector_icon(&mut s, "Star");
+    let dir = std::env::temp_dir().join(format!("figcraft-layout-replace-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let d = dir.to_string_lossy().to_string();
+    let densities = ["mdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi"];
+    let pngs: Vec<std::path::PathBuf> = densities.iter().map(|k| dir.join(format!("drawable-{k}/star.png"))).collect();
+    let xml = dir.join("drawable/star.xml");
+    // A project resource of another name, and a file in a density folder Android layouts don't write.
+    let unrelated = [dir.join("drawable-hdpi/logo.png"), dir.join("drawable-ldpi/star.png")];
+    for f in &unrelated {
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, b"keep").unwrap();
+    }
+    let pngs_exist = || pngs.iter().all(|p| p.is_file());
+    ex(&mut s, "file.exportLayers", json!({"ids": [icon], "layout": "android", "dir": d, "vectorDrawables": false}));
+    assert!(pngs_exist() && !xml.exists());
+    // PNGs -> drawable: refused while the PNGs are there, and nothing is written.
+    let to_xml = json!({"ids": [icon], "layout": "android", "dir": d});
+    let err = s.execute("file.exportLayers", &to_xml).unwrap_err().to_string();
+    assert!(err.contains("drawable-xxhdpi/star.png") && err.contains("replace"), "{err}");
+    assert!(!xml.exists() && pngs_exist(), "nothing written or removed");
+    // With `replace`, the drawable is written and the PNGs it supersedes are removed.
+    let mut p = to_xml.clone();
+    p["replace"] = json!(true);
+    let r = ex(&mut s, "file.exportLayers", p);
+    assert!(xml.is_file());
+    assert!(pngs.iter().all(|p| !p.exists()), "the stale PNGs are gone");
+    assert_eq!(r["removed"].as_array().map(Vec::len), Some(5), "{r}");
+    // Drawable -> PNGs: the same both ways.
+    let to_png = json!({"ids": [icon], "layout": "android", "dir": d, "vectorDrawables": false});
+    let err = s.execute("file.exportLayers", &to_png).unwrap_err().to_string();
+    assert!(err.contains("drawable/star.xml"), "{err}");
+    assert!(xml.is_file() && !pngs.iter().any(|p| p.exists()));
+    let mut p = to_png.clone();
+    p["replace"] = json!(true);
+    let r = ex(&mut s, "file.exportLayers", p);
+    assert!(pngs_exist() && !xml.exists());
+    assert_eq!(r["removed"], json!(["drawable/star.xml"]));
+    // Exporting the same form again needs nothing replaced, and other files are never touched.
+    let r = ex(&mut s, "file.exportLayers", to_png);
+    assert!(r.get("removed").is_none(), "{r}");
+    assert!(unrelated.iter().all(|f| std::fs::read(f).is_ok_and(|b| b == b"keep")));
+    // `replace` is Android's, and a boolean.
+    assert!(s.execute("file.exportLayers", &json!({"ids": [icon], "layout": "ios", "replace": true})).is_err());
+    assert!(s.execute("file.exportLayers", &json!({"ids": [icon], "layout": "android", "replace": "maybe"})).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_layout_zips_like_the_flat_export() {
     let mut s = Session::new();
     let id = layer(&mut s, "Logo");

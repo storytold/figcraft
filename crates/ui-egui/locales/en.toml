@@ -852,6 +852,7 @@ name = "English"
 "Exported {name}; {n} kinds of content were left out" = { one = "Exported {name}; {n} kind of content was left out", other = "Exported {name}; {n} kinds of content were left out" }
 "Exported {n} files" = { one = "Exported {n} file", other = "Exported {n} files" }
 "Exported {n} files; some content was changed or left out" = { one = "Exported {n} file; some content was changed or left out", other = "Exported {n} files; some content was changed or left out" }
+"removed {n} outdated files of the same resources" = { one = "removed {n} outdated file of the same resource", other = "removed {n} outdated files of the same resources" }
 "Export…" = "Export…"
 "Expose properties to instances" = "Expose properties to instances"
 "Exposure" = "Exposure"

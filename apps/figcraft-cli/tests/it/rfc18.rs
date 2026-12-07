@@ -335,6 +335,16 @@ fn an_android_layout_reports_its_drawables_and_takes_strict() {
     let got = invoke(["export", doc.as_str(), "-o", pngs.as_str(), "--layout", "android", "--no-vector-drawables"]);
     assert_eq!(got.code, 0, "{}", got.err);
     assert!(dir.join("pngs/drawable-xxxhdpi/icon.png").is_file() && !dir.join("pngs/drawable").exists(), "{}", got.out);
+    // Switching that folder to the drawable would leave the PNGs, which Android could keep using:
+    // refused, writing nothing, unless --replace removes them.
+    let got = invoke(["export", doc.as_str(), "-o", pngs.as_str(), "--layout", "android"]);
+    assert_eq!(got.code, 1, "{}", got.err);
+    assert!(got.err.contains("drawable-mdpi/icon.png") && !dir.join("pngs/drawable").exists(), "{}", got.err);
+    let got = invoke(["export", doc.as_str(), "-o", pngs.as_str(), "--layout", "android", "--replace"]);
+    assert_eq!(got.code, 0, "{}", got.err);
+    assert!(dir.join("pngs/drawable/icon.xml").is_file() && !dir.join("pngs/drawable-xxxhdpi/icon.png").exists());
+    assert_eq!(got.out.lines().filter(|l| l.starts_with("removed ")).count(), 5, "{}", got.out);
+    assert!(usage_error(&["export", doc.as_str(), "-o", "res", "--layout", "ios", "--replace"]).contains("android"));
 
     // PNGs report nothing, so --strict has nothing to check; the PNG switch is Android's alone.
     for args in [

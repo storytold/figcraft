@@ -164,6 +164,11 @@ pub struct ExportArgs {
     /// Vector Drawable each
     #[arg(long, requires = "layout")]
     pub no_vector_drawables: bool,
+    /// With --layout android: remove the other form of each resource written (drawable/name.xml,
+    /// or its drawable-<density>/name.png files), which Android could keep using. Without it, an
+    /// export that finds them writes nothing and fails
+    #[arg(long, requires = "layout")]
+    pub replace: bool,
     #[command(flatten)]
     pub roots: RootArgs,
 }
@@ -554,7 +559,9 @@ mod tests {
         let Command::Export(a) = ok(&["export", "app.figcraft", "-o", "res/", "--layout", "android", "--no-vector-drawables"]) else {
             panic!("export")
         };
-        assert!(a.no_vector_drawables);
+        assert!(a.no_vector_drawables && !a.replace);
+        let Command::Export(a) = ok(&["export", "app.figcraft", "-o", "res/", "--layout", "android", "--replace"]) else { panic!("export") };
+        assert!(a.replace);
     }
 
     #[test]

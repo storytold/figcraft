@@ -391,6 +391,7 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "assets and layout don't go together: pick the layers to export with ids"));
     }
     let vector_drawables = super::app_layout::vector_drawables_param(cmd, p, layout)?;
+    let replace = super::app_layout::replace_param(cmd, p, layout)?;
     let (jobs, extra) = match layout {
         Some(l) => super::app_layout::layout_jobs(doc, &ids, l, vector_drawables, MAX_EXPORT_FILES),
         None if assets => (crate::devinspect::asset_jobs(doc, &ids), Vec::new()),
@@ -436,6 +437,25 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, format!("nothing was written (strict): the export would leave out or change: {}", lost.join("; "))));
         }
     }
+    // An Android resource switching between a Vector Drawable and density PNGs leaves the old form
+    // in the folder, where Android can keep picking it: refused, or with `replace`, removed after
+    // the new files are written. Only those exact files are looked at.
+    let stale: Vec<String> = match (dir.as_deref(), layout) {
+        (Some(d), Some(super::app_layout::AppLayout::Android)) => super::app_layout::android_other_forms(&jobs)
+            .into_iter()
+            .filter(|f| crate::file_access::link_metadata(std::path::Path::new(d).join(f)).is_ok_and(|m| m.is_file()))
+            .collect(),
+        _ => Vec::new(),
+    };
+    if !stale.is_empty() && !replace {
+        return Err(bad(
+            cmd,
+            format!(
+                "nothing was written: {} in the folder hold the other form of a resource this export writes, and Android could keep using them; pass replace: true to remove them",
+                stale.join(", ")
+            ),
+        ));
+    }
     let mut files = Vec::with_capacity(jobs.len());
     for job in &jobs {
         let setting = setting_of(job);
@@ -454,8 +474,17 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
         deliver(dir.as_deref(), zip, &mut members, name, bytes.clone(), &mut f)?;
         files.push(f);
     }
+    // Removed only once the new form of every resource is in place.
+    if let Some(d) = dir.as_deref() {
+        for f in &stale {
+            crate::file_access::remove_file(std::path::Path::new(d).join(f))?;
+        }
+    }
     let with_settings: std::collections::BTreeSet<NodeId> = jobs.iter().map(|j| j.id).collect();
     let mut r = json!({"files": files, "skipped": ids.len().saturating_sub(with_settings.len())});
+    if !stale.is_empty() {
+        r["removed"] = json!(stale);
+    }
     if zip {
         let archive = figcraft_format::zip_files(members.iter().map(|(n, b)| (*n, b.as_slice()))).map_err(|e| EngineError::Other(e.to_string()))?;
         r["data"] = json!(base64::engine::general_purpose::STANDARD.encode(&archive));

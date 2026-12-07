@@ -846,6 +846,12 @@ pub fn remove_dir_all(path: impl AsRef<Path>) -> Result<()> {
     std::fs::remove_dir_all(allow(path, Access::Write)?).map_err(io(path))
 }
 
+/// Remove file `path`.
+pub fn remove_file(path: impl AsRef<Path>) -> Result<()> {
+    let path = path.as_ref();
+    std::fs::remove_file(allow(path, Access::Write)?).map_err(io(path))
+}
+
 /// Rename `from` to `to` (both written).
 pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
     let from = from.as_ref();
