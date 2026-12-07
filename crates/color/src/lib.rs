@@ -393,6 +393,19 @@ impl Gradient {
         self.width = (self.from.0 - dy / w, self.from.1 + dx / h);
     }
 
+    /// Turn the gradient 90° clockwise in place: about the middle of its axis for a linear
+    /// gradient, about its centre (`from`) for the others, so it rotates rather than shifts.
+    pub fn rotate_90(&mut self) {
+        let (cx, cy) = match self.kind {
+            GradientKind::Linear => ((self.from.0 + self.to.0) / 2.0, (self.from.1 + self.to.1) / 2.0),
+            _ => self.from,
+        };
+        let rot = |(x, y): (f64, f64)| (cx - (y - cy), cy + (x - cx));
+        self.from = rot(self.from);
+        self.to = rot(self.to);
+        self.width = rot(self.width);
+    }
+
     /// Stops sorted by position with NaNs removed; at least one stop.
     pub fn sorted_stops(&self) -> Vec<ColorStop> {
         let mut s: Vec<ColorStop> = self
