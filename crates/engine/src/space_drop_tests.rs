@@ -95,3 +95,50 @@ fn space_keeps_a_layer_in_its_frame_when_dragged_out_or_into_another() {
     drag(&mut s, Point::new(100.0, 100.0), Point::new(300.0, 400.0), true, true);
     assert_eq!(parent(&s, r), home);
 }
+
+/// An auto layout frame with three rectangles in it, a rectangle on the page and a frame to drag
+/// over: (the auto layout frame, its first child, the page rectangle, the frame).
+fn mixed_scene(s: &mut Session) -> (NodeId, NodeId, NodeId, NodeId) {
+    let al = add(s, "frame.create", None, 400.0, 0.0, 200.0, 200.0);
+    let c = add(s, "shape.rectangle", Some(al), 10.0, 10.0, 40.0, 40.0);
+    add(s, "shape.rectangle", Some(al), 60.0, 10.0, 40.0, 40.0);
+    add(s, "shape.rectangle", Some(al), 110.0, 10.0, 40.0, 40.0);
+    s.execute("layout.add", &json!({"ids": [al]})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let r = add(s, "shape.rectangle", None, 300.0, 300.0, 40.0, 40.0);
+    let f = add(s, "frame.create", None, 0.0, 0.0, 200.0, 200.0);
+    (al, c, r, f)
+}
+
+#[test]
+fn space_keeps_each_layer_of_a_mixed_selection_in_its_own_parent() {
+    for page_first in [true, false] {
+        let mut s = Session::new();
+        let (al, c, r, f) = mixed_scene(&mut s);
+        let page = s.page().unwrap();
+        let ids = if page_first { [r, c] } else { [c, r] };
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        let x0 = s.doc().unwrap().world_bounds(r).unwrap().x0;
+        let from = s.doc().unwrap().world_bounds(r).unwrap().center();
+        // Over the frame, over the auto layout frame and over empty page, Space held throughout.
+        s.pointer(&ev(PointerKind::Down, from, false)).unwrap();
+        for to in [Point::new(100.0, 100.0), Point::new(500.0, 100.0), Point::new(250.0, 500.0)] {
+            s.pointer(&ev(PointerKind::Move, to, true)).unwrap();
+            assert_eq!(parent(&s, r), page, "page first: {page_first}, at {to:?}");
+            assert_eq!(parent(&s, c), al, "page first: {page_first}, at {to:?}");
+            assert!(s.tool.overlay.drop_target.is_none());
+        }
+        // Released 120 to the right: the page layer moves that far, and the auto layout child
+        // moves within its frame, past the next two children, to the last slot.
+        let to = Point::new(from.x + 120.0, from.y);
+        s.pointer(&ev(PointerKind::Move, to, true)).unwrap();
+        s.pointer(&ev(PointerKind::Up, to, true)).unwrap();
+        assert_eq!(parent(&s, r), page, "page first: {page_first}");
+        assert_eq!(parent(&s, c), al, "page first: {page_first}");
+        let kids = s.doc().unwrap().node(al).unwrap().children.clone();
+        assert_eq!(kids.len(), 3);
+        assert_eq!(kids.last(), Some(&c), "page first: {page_first}: the auto layout child moved to the last slot");
+        assert!(s.doc().unwrap().node(f).unwrap().children.is_empty());
+        assert_eq!(s.doc().unwrap().world_bounds(r).unwrap().x0, x0 + 120.0, "the page layer moves");
+    }
+}

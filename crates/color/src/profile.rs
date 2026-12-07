@@ -25,7 +25,7 @@ pub(crate) type Mat3 = [[f64; 3]; 3];
 const IDENTITY: Mat3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
 /// The D65 white point (CIE 1931 xy) both spaces use.
-const D65: (f64, f64) = (0.3127, 0.3290);
+pub(crate) const D65: (f64, f64) = (0.3127, 0.3290);
 
 impl ColorProfile {
     pub const ALL: [ColorProfile; 2] = [ColorProfile::Srgb, ColorProfile::DisplayP3];
@@ -162,7 +162,7 @@ fn straight(c: u8, a: u8) -> u8 {
 
 /// A linear channel the target space can't hold: below 0 or above 1 by more than two 8-bit steps
 /// once encoded (smaller excesses are the rounding of 8-bit values in the other space).
-fn outside(l: f64) -> bool {
+pub(crate) fn outside(l: f64) -> bool {
     const SLACK: f64 = 2.0 / 255.0;
     let enc = |x: f64| if x <= 0.003_130_8 { x * 12.92 } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 };
     (l < 0.0 && enc(-l) > SLACK) || (l > 1.0 && enc(l) > 1.0 + SLACK)

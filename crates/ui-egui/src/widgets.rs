@@ -13,6 +13,7 @@ pub mod colorpicker;
 pub mod field_math;
 pub mod field_wheel;
 pub mod font_preview;
+pub(crate) mod plugin_tile;
 pub mod style_picker;
 
 pub const ROW_H: f32 = 32.0;
@@ -346,7 +347,37 @@ fn sync_field_owner(ui: &mut Ui, id: Id, current_val: Option<f64>) -> (Option<St
             _ => false,
         };
 
-    let value_changed = editing.is_some() && owner_val.is_some_and(|was| !same_value(was, current_val));
+    // The frame after an arrow step, the field takes the value as the layer stored it: clamped to
+    // its range (Up at 100%) or rounded to single precision (a fill's opacity), not as stepped (#3048).
+    // Any other value is a change from elsewhere, and the check below ends the edit. The draft is
+    // replaced by the stored value, so a change from elsewhere that a step could also explain is
+    // shown, and committing the field leaves it as it is: the step was already applied, so nothing
+    // is left pending until the field is typed in again (a Cmd/Ctrl-begun padding edit would
+    // otherwise write the adopted side to every side).
+    let kept_id = id.with("kept");
+    let stepped_from: Option<Option<f64>> = ui.data_mut(|d| d.remove_temp(id.with("adopt")));
+    if let Some(before) = stepped_from
+        && let Some(Some(nv)) = owner_val
+        && let Some(c) = current_val.filter(|&c| stored_from_step(before, nv, c))
+        && !selection_changed
+        && let Some(text) = editing.as_mut()
+        && ui.data(|d| d.get_temp::<String>(kept_id)).as_deref() == Some(text.as_str())
+    {
+        let shown = fmt_num(c);
+        ui.data_mut(|d| {
+            d.insert_temp(owner_val_id, current_val);
+            d.remove::<bool>(id.with("edited"));
+            if *text != shown {
+                *text = shown.clone();
+                d.insert_temp(editing_id, shown.clone());
+                d.insert_temp(kept_id, shown);
+                d.insert_temp(id.with("selectall"), true);
+            }
+        });
+        return (editing, cur_snap);
+    }
+
+    let value_changed = editing.is_some() && owner_val.is_some_and(|was| was != current_val);
 
     if selection_changed || value_changed {
         ui.data_mut(|d| {
@@ -364,13 +395,12 @@ fn sync_field_owner(ui: &mut Ui, id: Id, current_val: Option<f64>) -> (Option<St
     (editing, cur_snap)
 }
 
-/// Whether a field still shows the value it had: a layer keeps many values in single precision, so
-/// one the field set reads back off in its last digits (#3048).
-fn same_value(was: Option<f64>, now: Option<f64>) -> bool {
-    match (was, now) {
-        (Some(a), Some(b)) => (a - b).abs() <= 1e-5 * a.abs().max(b.abs()).max(1.0),
-        _ => was == now,
-    }
+/// Whether `stored` is what a layer can keep for a step from `before` to `stepped`: a value
+/// between the two (a clamp toward the range), give or take single precision's rounding.
+fn stored_from_step(before: Option<f64>, stepped: f64, stored: f64) -> bool {
+    let (lo, hi) = before.map_or((stepped, stepped), |b| (b.min(stepped), b.max(stepped)));
+    let slack = f64::from(f32::EPSILON) * lo.abs().max(hi.abs());
+    (lo - slack..=hi + slack).contains(&stored)
 }
 
 /// Drop a text field draft when the active selection, document, or string value has changed since the edit began.
@@ -410,6 +440,7 @@ fn clear_field_editor(ui: &mut Ui, id: Id) {
         d.remove::<String>(id.with("editing"));
         d.remove::<SelectionSnapshot>(id.with("owner_sel"));
         d.remove::<Option<f64>>(id.with("owner_val"));
+        d.remove::<Option<f64>>(id.with("adopt"));
         d.remove::<String>(id.with("owner_text"));
     });
     ui.memory_mut(|m| m.surrender_focus(id.with("te")));
@@ -621,6 +652,7 @@ fn number_field_impl(
                         ui.data_mut(|d| {
                             d.insert_temp(kept_id, text.clone());
                             d.insert_temp(id.with("owner_val"), Some(nv));
+                            d.insert_temp(id.with("adopt"), value);
                             d.insert_temp(id.with("selectall"), true);
                             d.insert_temp(id.with("edited"), true);
                         });

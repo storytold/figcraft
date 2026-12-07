@@ -25,16 +25,22 @@ before anything is queued; so does a connection that sends nothing for 5 s. The 
 the file is written, so a second launch on a taken port leaves the running app's token alone, and an
 app that can't write the file doesn't listen.
 
-**The agents channel.** While the ArtCraft Launcher's agents switch names FigCraft, the window also
-serves the same methods on a second loopback port, the suite's agents channel (craft-libs
-`craft_automation::agents::AgentLink`, the same in every Craft app): the port and the token file
-(`<settings folder>/agent-control.token`, kept across launches) are named in
-`<settings folder>/agent-connection.json`. A connection there signs in first, within 10 s: with the
-challenge handshake (`auth.challenge {clientNonce}` answered with `{serverNonce, serverProof}`, then
-`auth {proof}`; the token never crosses the wire, and the client checks the window's proof before it
-sends its own), or with `auth {token}`. Requests are the lines above without `"token"`, at most
-1 MiB; replies at most 8 MiB. Each request runs confined to the agent folders (see *Confining file
-access*); `agent.folders {}` answers which. A window started with `--control` has no agents channel.
+**The agents channel.** While the person lets agents use FigCraft, the window also serves the same
+methods on a loopback port of the suite's agents channel (craft-libs
+`craft_automation::agents::AgentLink`, the same in every Craft app). The consent is the person's
+own: Preferences › AI agents… › Let AI agents use this window (`connectAgents` in the preferences,
+off by default, as PhotoCraft saves it; a saved Control Port alone is no consent). Allow Agent Control off refuses agents either way. With the Craft suite's `AI-MCP` flag, the
+ArtCraft Launcher's agents switch decides instead. Only the person changes these: `pref.agents`
+refuses a change from any control-channel request (the agents channel, `--control`, the in-app
+agent) and from a frame applying `ui.input`, so an agent can't let itself in. The port is
+any free one unless Control Port names one. The port and the token file (`<settings
+folder>/agent-control.token`, kept across launches) are named in `<settings
+folder>/agent-connection.json`. A connection there signs in first, within 10 s: with the challenge
+handshake (`auth.challenge {clientNonce}` answered with `{serverNonce, serverProof}`, then `auth
+{proof}`; the token never crosses the wire, and the client checks the window's proof before it sends
+its own), or with `auth {token}`. Requests are the lines above without `"token"`, at most 1 MiB;
+replies at most 8 MiB. Each request runs confined to the agent folders (see *Confining file access*);
+`agent.folders {}` answers which. A window started with `--control` has no agents channel. Plain
 `figcraft-cli mcp` is its client (`docs/mcp.md`).
 
 Requests are queued and run on the UI thread at the start of the next frame, so replies reflect the
@@ -177,14 +183,16 @@ per step; the request succeeds even when some steps fail (see [MCP server](mcp.m
 
 `file.refresh {automatic?}` reloads externally changed native files that have no local edits, gestures,
 text/version previews, live session or open branch tabs. It keeps tab identity, view, and any
-selection still present in the replacement, returning `{refreshed: [document uid], errors: [message]}`.
+selection still present in the replacement, returning `{refreshed: [document uid], errors: [message],
+conflicts: [message]}`; `conflicts` lists the files another process saved while their tab has
+unsaved edits, which were left unloaded.
 The desktop app uses `automatic: true`: a failed replacement waits 30 seconds before another
 attempt, and its deadline wakes the app even if its stamp stays unchanged. An explicit refresh
 (the default, `automatic: false`) retries immediately. The UI reports each file/replacement
 failure once until recovery or a new stamp.
 
 The desktop app runs this when its file watcher notices a save from another process. Conflicting
-local edits stay unsaved: use Revert to saved to load the disk version, or Save as to a different
+local edits stay unsaved, and the app says so once for each such save: use Revert to saved to load the disk version, or Save as to a different
 file to keep both. `file.save {overwrite: true}` explicitly chooses the local version.
 
 Inside `command.batch`, a step can name itself with `"as"` and later steps use its result:
@@ -505,9 +513,20 @@ closing while others are open takes over one of them, and closing the last windo
 ### `agent.folders {}`
 
 The folders this connection's requests may open files from and save them to:
-`{read_folder, write_folder, confined}`. On the agents channel these are the agent folders; on
-`--control` the app's own automation roots, or `confined: false` (and `null` folders) for an app
-started without any. `figcraft-cli mcp`'s `agent_folders` tool asks this.
+`{read_folder, write_folder, confined, roots}`. On the agents channel these are the agent folders,
+or the app's own automation roots when it was started with any; on `--control` the app's own
+automation roots, or `confined: false` (and `null` folders and `roots`) for an app started without
+any. `roots` lists every folder that may be read (`read`) and written (`write`), as the app applies
+them now. `figcraft-cli mcp`'s `agent_folders` tool asks this.
+
+On the agents channel, `figcraft-cli mcp` sends each request's parameters as
+`{"automationWithin": {read, write}, "automationParams": params}`, `automationWithin` being the
+roots it was given. The window takes them apart, and runs the request with `automationParams` only
+while every folder the request is confined to lies inside `automationWithin` (checked with the
+roots it then runs under); otherwise it answers with an error and runs nothing. Right after
+signing in, before the first such request, `figcraft-cli mcp` sends `agent.within {}`, which the
+agents channel answers with `{"within": true}`. A window from before this check doesn't know the
+request, and `figcraft-cli mcp` sends it nothing else: the call fails and says to update FigCraft.
 
 ### `app.quit {}`
 
@@ -547,8 +566,9 @@ echo '{"id":2,"method":"ui.screenshot","params":{"path":"/tmp/figcraft.png"}}' >
 read -r reply <&3; echo "$reply"
 ```
 
-For agents, prefer the MCP server (plain `figcraft-cli mcp` with the ArtCraft Launcher's agents
-switch on, see `docs/mcp.md`): it wraps these methods in documented tools and returns images inline.
+For agents, prefer the MCP server (`figcraft-cli mcp --automation-read-root DIR
+--automation-write-root DIR` with agents turned on in FigCraft for the open window, or `figcraft-cli mcp --headless --automation-read-root DIR --automation-write-root
+DIR` without one, see `docs/mcp.md`): it wraps these methods in documented tools and returns images inline.
 
 ## In the browser: `window.figcraft`
 

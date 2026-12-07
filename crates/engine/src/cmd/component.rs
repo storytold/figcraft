@@ -27,7 +27,6 @@ pub(crate) use props::{apply_prop_bindings, check_prop_binding, describe_props};
 pub(crate) use variants::fit_set;
 use variants::{add_variant, combine, create_set};
 pub use variants::{can_add_variant, can_combine_variants, can_create_set};
-
 /// `component.hideWhenPublishing`: the leading `.` of the names of this file's components and
 /// sets (those `ids` are or are in), put on or taken off.
 fn hide_when_publishing(s: &mut Session, p: &Value) -> Result<Value> {
@@ -59,7 +58,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "component.create",
             "Create component",
-            "{ids?}  (one frame/group becomes a component; several layers are wrapped in one)",
+            "{ids?}  (one frame/group becomes a component; several layers are wrapped in one; one component or component set is refused (Disabled))",
             true,
             create
         ),
@@ -373,12 +372,39 @@ pub(crate) fn main_of(doc: &Document, id: NodeId) -> Option<NodeId> {
     }
 }
 
+/// Why `component.create` can't make a component of `ids`, if it can't: layers inside an instance,
+/// or one layer that already is a component or component set (it would only be wrapped in a second
+/// main, #892).
+fn create_refusal(doc: &Document, ids: &[NodeId]) -> Option<&'static str> {
+    let distinct: Vec<NodeId> = ids.iter().copied().collect::<BTreeSet<_>>().into_iter().collect();
+    if distinct.iter().any(|i| inside_instance(doc, *i)) {
+        Some("layers inside an instance can't become components")
+    } else if let [only] = roots(doc, &distinct).as_slice()
+        && doc.node(*only).is_some_and(|n| matches!(n.kind, NodeKind::Component { .. } | NodeKind::ComponentSet { .. }))
+    {
+        Some("the layer already is a component")
+    } else {
+        None
+    }
+}
+
+/// Whether "Create component" is on offer for `ids`: layers that [`create_refusal`] lets through.
+pub fn can_create(doc: &Document, ids: &[NodeId]) -> bool {
+    !ids.is_empty() && ids.iter().all(|i| doc.contains(*i)) && create_refusal(doc, ids).is_none()
+}
+
+/// Whether "Create multiple components" is on offer for `ids`: it makes one component of each
+/// layer, so every layer on its own must be one "Create component" takes.
+pub fn can_create_multiple(doc: &Document, ids: &[NodeId]) -> bool {
+    !ids.is_empty() && ids.iter().all(|i| can_create(doc, &[*i]))
+}
+
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.create";
     let ids = req_targets(cmd, s, p)?;
     let doc = s.doc_mut()?;
-    if ids.iter().any(|i| inside_instance(doc, *i)) {
-        return Err(EngineError::Disabled(cmd.into(), "layers inside an instance can't become components".into()));
+    if let Some(why) = create_refusal(doc, &ids) {
+        return Err(EngineError::Disabled(cmd.into(), why.into()));
     }
     let ids = z_sorted(doc, &roots(doc, &ids));
     let target = if ids.len() == 1 && ids.first().and_then(|i| doc.node(*i)).is_some_and(|n| matches!(n.kind, NodeKind::Frame | NodeKind::Group)) {
