@@ -428,3 +428,18 @@ fn a_property_value_with_the_layers_own_characters_keeps_the_layers_positions() 
     assert_eq!(child_positions(&doc, "Note"), [Line, Sup, Line]);
     assert_eq!(child_positions(&doc, "Same text"), [Line, Sup, Line], "the layer's own table stays");
 }
+
+/// #2338: an override row whose map binds nothing unbinds the text, so the mapper keeps the
+/// layer's own text, and its positions stay, whatever the instance assigns the property.
+#[test]
+fn an_override_removing_the_text_binding_keeps_the_layers_positions() {
+    use figcraft_doc::TextPosition::{None as Line, Superscript as Sup};
+    let unbind =
+        o(vec![("guidPath", o(vec![("guids", Kv::Array(vec![g(12)]))])), ("parameterConsumptionMap", o(vec![("entries", Kv::Array(vec![]))]))]);
+    let own = rich("H2O", &[0, 1, 0], &[(1, Some("SUPER"))]);
+    let msg = two_text_props(own, vec![text_instance(20, "Unbound", 71, rich("xyz", &[0, 1], &[]), vec![unbind])]);
+    let (rest, _, _) = to_rest(&msg, "Synthetic", crate::rest::MAX_NODES);
+    assert_eq!(by_id(&rest["document"], "I9:20;9:12")["characters"], "H2O", "the mapper keeps the layer's text");
+    let (doc, _) = crate::rest::import_fig(&rest, &crate::rest::no_images).unwrap();
+    assert_eq!(child_positions(&doc, "Unbound"), [Line, Sup, Line]);
+}

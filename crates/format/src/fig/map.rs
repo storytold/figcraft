@@ -187,8 +187,12 @@ struct TextProps<'s> {
     parent: std::collections::HashMap<String, String>,
     /// A definition → its default value.
     defaults: std::collections::HashMap<String, Rich<'s>>,
-    /// A component layer → the definition its text reads.
-    bound: std::collections::HashMap<String, String>,
+    /// A record (a layer, or an override row's expanded id) that carries a
+    /// `parameterConsumptionMap` → the definition that map binds its text to, if any. The record
+    /// that carries the map wins as a whole, so a map without a text binding unbinds the text.
+    consumed: std::collections::HashMap<String, Option<String>>,
+    /// The same for `componentPropRefs`.
+    referenced: std::collections::HashMap<String, Option<String>>,
     /// An instance (its guid, or an override row's expanded id) → the values it assigns.
     assigned: std::collections::HashMap<String, Vec<(String, Rich<'s>)>>,
 }
@@ -205,18 +209,19 @@ impl<'s> TextProps<'s> {
                 self.defaults.insert(id, value);
             }
         }
-        let consumed = n.get("parameterConsumptionMap").and_then(|m| m.get("entries")).map(Kv::list).unwrap_or_default().iter().find_map(|e| {
-            (e.get("variableField").and_then(Kv::str) == Some("TEXT_DATA")).then_some(())?;
-            e.get("variableData")?.get("value")?.get("propRefValue")?.get("defId").and_then(origin)
-        });
-        let referenced = || {
-            n.get("componentPropRefs").map(Kv::list).unwrap_or_default().iter().find_map(|r| {
+        if let Some(map) = n.get("parameterConsumptionMap") {
+            let def = map.get("entries").map(Kv::list).unwrap_or_default().iter().find_map(|e| {
+                (e.get("variableField").and_then(Kv::str) == Some("TEXT_DATA")).then_some(())?;
+                e.get("variableData")?.get("value")?.get("propRefValue")?.get("defId").and_then(origin)
+            });
+            self.consumed.insert(key.to_string(), def);
+        }
+        if let Some(refs) = n.get("componentPropRefs") {
+            let def = refs.list().iter().find_map(|r| {
                 (r.get("componentPropNodeField").and_then(Kv::str) == Some("TEXT_DATA")).then_some(())?;
                 r.get("defID").and_then(origin)
-            })
-        };
-        if let Some(def) = consumed.or_else(referenced) {
-            self.bound.insert(key.to_string(), def);
+            });
+            self.referenced.insert(key.to_string(), def);
         }
         let values: Vec<(String, Rich<'s>)> = n
             .get("componentPropAssignments")
@@ -251,7 +256,11 @@ impl<'s> TextProps<'s> {
     /// property), the value the instances its copy sits in assign (outermost first, an outer
     /// instance's override row before the nested instance's own), and the property's default.
     fn values(&self, id: &str, sources: &[String]) -> (Option<&Rich<'s>>, Option<&Rich<'s>>) {
-        let Some(def) = sources.iter().find_map(|s| self.bound.get(s)) else { return (None, None) };
+        // The effective map of each field is the outermost record's that carries one.
+        fn effective<'m>(field: &'m std::collections::HashMap<String, Option<String>>, sources: &[String]) -> Option<&'m String> {
+            sources.iter().find_map(|s| field.get(s)).and_then(Option::as_ref)
+        }
+        let Some(def) = effective(&self.consumed, sources).or_else(|| effective(&self.referenced, sources)) else { return (None, None) };
         let root = self.root(def);
         let segs: Vec<&str> = id.strip_prefix('I').map_or_else(Vec::new, |p| p.split(';').collect());
         let mut assigned = None;
