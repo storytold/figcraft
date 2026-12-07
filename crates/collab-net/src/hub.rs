@@ -365,7 +365,12 @@ impl<B: Backend> Hub<B> {
             && let Some(room) = self.rooms.get(file)
             && let Err(reason) = self.backend.room(file, &room.server, n)
         {
-            let ev = figcraft_collab::BranchVersionEvent::Rejected { branch: req.branch().to_string(), id: req.version().to_string(), reason };
+            let ev = figcraft_collab::BranchVersionEvent::Rejected {
+                branch: req.branch().to_string(),
+                id: req.version().to_string(),
+                reason,
+                retry: false,
+            };
             return self.queue(file, vec![Outgoing::To(id, ServerMsg::BranchVersion(Box::new(ev)))]);
         }
         let Some(room) = self.rooms.get_mut(file) else { return };

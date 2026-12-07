@@ -482,3 +482,87 @@ fn branch_versions_saved_while_disconnected_reach_everyone_on_reconnect() {
     assert_eq!(version_names(room.s(0)), want);
     assert_eq!(version_names(room.s(1)), want);
 }
+
+/// Branch `id`'s versions as `s` has them (its tab's when open).
+fn branch_versions(s: &Session, id: &str) -> Vec<figcraft_format::Version> {
+    let main = s.docs[crate::branches::file_tab(s)].uid;
+    crate::branches::current(s, main).into_iter().find(|b| b.id == id).unwrap().versions
+}
+
+#[test]
+fn versions_saved_at_once_end_in_the_same_order_everywhere() {
+    for seed in 0..6 {
+        let mut room = Room::new(base(), 2, 59 + seed);
+        room.settle();
+        let id = ok(room.s(0), "branch.create", json!({"name": "Race"}))["id"].as_str().unwrap().to_string();
+        room.settle();
+        ok(room.s(1), "branch.open", json!({"id": id}));
+        // Both save before either hears of the other's.
+        ok(room.s(0), "file.saveVersion", json!({"name": "Ada's"}));
+        ok(room.s(1), "file.saveVersion", json!({"name": "Bo's"}));
+        room.settle();
+        let (a, b) = (version_names(room.s(0)), version_names(room.s(1)));
+        assert_eq!(a, b, "seed {seed}");
+        assert_eq!(a.len(), 3, "seed {seed}");
+        let state = room.server.state().unwrap();
+        let kept: Vec<&str> = state.branch_versions[0].versions.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(a, kept, "seed {seed}: the server's order");
+    }
+}
+
+#[test]
+fn a_version_saved_while_a_peer_updates_the_branch_from_main_keeps_what_it_held() {
+    let mut room = Room::new(base(), 2, 61);
+    room.settle();
+    let (f, _) = frame_and_rect(room.server.document());
+    let id = ok(room.s(0), "branch.create", json!({"name": "Crossing"}))["id"].as_str().unwrap().to_string();
+    room.settle();
+    let main1 = room.s(1).active;
+    ok(room.s(1), "node.set", json!({"id": f, "props": {"name": "Renamed on main"}}));
+    room.settle();
+    // Bo updates the branch from main and the server takes it before Ada's save, made from the
+    // base she had (without main's rename).
+    ok(room.s(1), "doc.switch", json!({"index": main1}));
+    ok(room.s(1), "branch.updateFromMain", json!({"id": id}));
+    room.send_up(1);
+    ok(room.s(0), "file.saveVersion", json!({"name": "Before the update"}));
+    room.settle();
+    let held = |s: &Session| {
+        let v = branch_versions(s, &id).into_iter().find(|v| v.name == "Before the update").unwrap();
+        v.document().unwrap().node(f).unwrap().name.clone()
+    };
+    let (a, b) = (held(room.s(0)), held(room.s(1)));
+    assert_eq!(a, b, "everyone holds the same version");
+    assert_ne!(a, "Renamed on main", "the version is what Ada saved");
+    assert_eq!(version_names(room.s(0)), branch_history(room.s(1), &id));
+}
+
+#[test]
+fn a_history_too_large_for_one_message_comes_back_whole_after_a_reconnect() {
+    let limits = figcraft_collab::Limits { max_message_bytes: 6_000, ..figcraft_collab::Limits::default() };
+    let mut room = Room::new_with_limits(base(), 2, 67, limits);
+    room.settle();
+    let (f, _) = frame_and_rect(room.server.document());
+    ok(room.s(0), "node.set", json!({"id": f, "props": {"name": "x".repeat(2_500)}}));
+    room.settle();
+    let id = ok(room.s(0), "branch.create", json!({"name": "Grows"}))["id"].as_str().unwrap().to_string();
+    for name in ["One", "Two", "Three"] {
+        ok(room.s(0), "file.saveVersion", json!({"name": name}));
+    }
+    room.settle();
+    // Main's short name, taken into the branch's base, makes every version's diff from the base
+    // carry the long one: the history no longer fits in one message.
+    let main0 = crate::branches::file_tab(room.s(0));
+    ok(room.s(0), "doc.switch", json!({"index": main0}));
+    ok(room.s(0), "node.set", json!({"id": f, "props": {"name": "Short"}}));
+    room.settle();
+    assert_eq!(ok(room.s(0), "branch.updateFromMain", json!({"id": id}))["updated"], true);
+    room.settle();
+    let want = ["Branch created", "One", "Two", "Three", "Updated from main"];
+    assert_eq!(branch_history(room.s(1), &id), want);
+    room.disconnect(1);
+    room.reconnect(1);
+    room.settle();
+    assert_eq!(branch_history(room.s(1), &id), want, "nothing the server keeps goes missing");
+    assert_eq!(branch_history(room.s(0), &id), want);
+}

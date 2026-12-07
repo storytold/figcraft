@@ -96,6 +96,9 @@ struct BranchData {
     status: BranchStatus,
     rev: u64,
     base: Replica,
+    /// The `rev` of the branch's last update from main (or what it was restored at): a version
+    /// saved from another base is refused, to be sent again.
+    base_rev: u64,
     head: Replica,
     /// Node ids deleted on this branch (so undo can bring a peer-created layer back with its id).
     deleted: BTreeSet<NodeId>,
@@ -401,6 +404,7 @@ impl Server {
                     b.base.apply(&base_changes, Mode::Lenient)?;
                     b.head.apply(&head_changes, Mode::Lenient)?;
                     b.rev = rev;
+                    b.base_rev = rev;
                 }
                 Ok(())
             }
@@ -578,8 +582,7 @@ impl Server {
             self.branch_versions_capable.insert(id);
             outs.push(Outgoing::To(id, ServerMsg::BranchVersion(Box::new(BranchVersionEvent::Ready))));
             for b in &self.branches {
-                let history = BranchVersionEvent::History { branch: b.id.clone(), versions: self.wire_versions_within_limit(b) };
-                outs.push(Outgoing::To(id, ServerMsg::BranchVersion(Box::new(history))));
+                outs.extend(self.history_messages(b).into_iter().map(|h| Outgoing::To(id, ServerMsg::BranchVersion(Box::new(h)))));
             }
         } else {
             self.branch_versions_capable.remove(&id);
@@ -1108,6 +1111,7 @@ impl Server {
             status: BranchStatus::Active,
             rev: 0,
             base,
+            base_rev: 0,
             head,
             deleted: BTreeSet::new(),
             removed: BTreeSet::new(),
@@ -1239,6 +1243,12 @@ impl Server {
         candidate.base = next_base;
         candidate.head = next_head;
         candidate.rev = branch.rev.saturating_add(1);
+        candidate.base_rev = candidate.rev;
+        // Every version still goes out in a message of its own from the new base: a history is
+        // sent whole, never cut short.
+        if !candidate.versions.iter().all(|v| wire_version(&candidate, v).is_some_and(|w| self.version_fits(&candidate, w))) {
+            return self.branch_reject(from, id, "a version in the branch's history would exceed the session's message size limit");
+        }
         candidate.deleted.extend(deleted);
         for (entry, now) in entries {
             if now {
@@ -1275,42 +1285,49 @@ impl Server {
         self.broadcast_branch(None, BranchEvent::State { id: id.to_string(), author: from, rev, status })
     }
 
-    /// Whether branch `branch`'s history `versions` goes out in one message.
-    fn history_fits(&self, branch: &str, versions: Vec<SharedVersion>) -> bool {
-        let msg = ServerMsg::BranchVersion(Box::new(BranchVersionEvent::History { branch: branch.to_string(), versions }));
-        crate::message::encode(&msg).is_ok_and(|enc| enc.len() <= self.limits.max_message_bytes)
+    /// Whether version `v` of branch `b` goes out in a message of its own.
+    fn version_fits(&self, b: &BranchData, v: SharedVersion) -> bool {
+        let msg = BranchVersionEvent::History { branch: b.id.clone(), base_rev: b.base_rev, versions: vec![v], done: true };
+        crate::message::encode(&ServerMsg::BranchVersion(Box::new(msg))).is_ok_and(|enc| enc.len() <= self.limits.max_message_bytes)
     }
 
-    /// Branch `b`'s history for a joining client: all of it, or the newest versions that fit in
-    /// one message (a base updated from main since can make the versions' diffs larger).
-    fn wire_versions_within_limit(&self, b: &BranchData) -> Vec<SharedVersion> {
-        let mut all = wire_versions(b);
-        if self.history_fits(&b.id, all.clone()) {
-            return all;
-        }
-        let empty =
-            crate::message::encode(&ServerMsg::BranchVersion(Box::new(BranchVersionEvent::History { branch: b.id.clone(), versions: Vec::new() })))
-                .map_or(usize::MAX, |e| e.len());
+    /// Branch `b`'s whole history for a joining client, in as many messages as it takes to stay
+    /// within the message size limit (at least one, the last `done`). Saves and updates from main
+    /// keep every version small enough for a message of its own; one that isn't (the limit was
+    /// lowered since) is left out.
+    fn history_messages(&self, b: &BranchData) -> Vec<BranchVersionEvent> {
+        let chunk =
+            |versions: Vec<SharedVersion>, done: bool| BranchVersionEvent::History { branch: b.id.clone(), base_rev: b.base_rev, versions, done };
+        let empty = crate::message::encode(&ServerMsg::BranchVersion(Box::new(chunk(Vec::new(), true)))).map_or(usize::MAX, |e| e.len());
         // A list's length prefix grows by at most a few bytes.
-        let mut room = self.limits.max_message_bytes.saturating_sub(empty.saturating_add(4));
-        let mut keep = all.len();
-        for v in all.iter().rev() {
-            let size = crate::message::encode(v).map_or(usize::MAX, |e| e.len());
-            if size > room {
-                break;
+        let room = self.limits.max_message_bytes.saturating_sub(empty.saturating_add(4));
+        let mut out = Vec::new();
+        let (mut current, mut used) = (Vec::new(), 0usize);
+        for v in wire_versions(b) {
+            let n = crate::message::encode(&v).map_or(usize::MAX, |e| e.len());
+            if n > room {
+                continue;
             }
-            room -= size;
-            keep -= 1;
+            if used + n > room {
+                out.push(chunk(std::mem::take(&mut current), false));
+                used = 0;
+            }
+            used += n;
+            current.push(v);
         }
-        all.drain(..keep);
-        all
+        out.push(chunk(current, true));
+        out
     }
 
     fn version_reject(&self, from: u32, branch: &str, id: &str, reason: impl Into<String>) -> Vec<Outgoing> {
+        self.version_refuse(from, branch, id, reason, false)
+    }
+
+    fn version_refuse(&self, from: u32, branch: &str, id: &str, reason: impl Into<String>, retry: bool) -> Vec<Outgoing> {
         if !self.branch_versions_capable.contains(&from) {
             return Vec::new();
         }
-        let ev = BranchVersionEvent::Rejected { branch: branch.to_string(), id: id.to_string(), reason: reason.into() };
+        let ev = BranchVersionEvent::Rejected { branch: branch.to_string(), id: id.to_string(), reason: reason.into(), retry };
         vec![Outgoing::To(from, ServerMsg::BranchVersion(Box::new(ev)))]
     }
 
@@ -1328,7 +1345,7 @@ impl Server {
             return self.version_reject(from, &branch, &id, "no such shared branch");
         };
         match req {
-            BranchVersionReq::Save { version, .. } => self.version_save(from, bi, version),
+            BranchVersionReq::Save { base_rev, version, .. } => self.version_save(from, bi, base_rev, version),
             BranchVersionReq::Rename { name, description, .. } => {
                 let name = clean_version_text(&name, MAX_SHARED_VERSION_NAME, false);
                 if name.is_empty() {
@@ -1363,9 +1380,14 @@ impl Server {
     /// Keep version `v` at the end of branch `bi`'s history. It may hold only what the branch, its
     /// base, main or another version has, or what is new in its sender's id space (restoring it is
     /// a branch edit, checked the same way).
-    fn version_save(&mut self, from: u32, bi: usize, v: SharedVersion) -> Vec<Outgoing> {
+    fn version_save(&mut self, from: u32, bi: usize, base_rev: u64, v: SharedVersion) -> Vec<Outgoing> {
         let Some(b) = self.branches.get(bi) else { return Vec::new() };
         let reject = |why: &str| self.version_reject(from, &b.id, &v.id, why);
+        // Diffed from another base, the version would take that base's values for what it left
+        // out: the sender makes it again from the base it hears of next.
+        if base_rev != b.base_rev {
+            return self.version_refuse(from, &b.id, &v.id, "the branch was updated from main meanwhile", true);
+        }
         if !valid_branch_id(&v.id) {
             return reject("invalid version id");
         }
@@ -1399,10 +1421,8 @@ impl Server {
         let Some(wire) = wire_version(b, &data) else {
             return reject("the version couldn't be encoded");
         };
-        let mut list = wire_versions(b);
-        list.push(wire.clone());
-        if !self.history_fits(&b.id, list) {
-            return reject("the branch's history would exceed the session's message size limit");
+        if !self.version_fits(b, wire.clone()) {
+            return reject("the version would exceed the session's message size limit");
         }
         let branch = b.id.clone();
         if let Some(b) = self.branches.get_mut(bi) {
@@ -1477,6 +1497,7 @@ fn branch_from_wire(main: &Replica, wb: SharedBranch) -> Result<BranchData, Erro
         status: wb.status,
         rev: wb.rev,
         base,
+        base_rev: wb.rev,
         head,
         deleted: BTreeSet::new(),
         removed: BTreeSet::new(),

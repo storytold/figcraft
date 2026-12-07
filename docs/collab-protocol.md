@@ -120,20 +120,27 @@ fit FigCraft's architecture:
 - **A shared branch's version history** (versions saved by hand or autosaved on its tab, and its
   own entries for its creation and updates from main) syncs too when the client also announces
   `branch-versions` (and its server answers): after `ServerMsg::Branches` the server sends
-  `ServerMsg::BranchVersion(BranchVersionEvent::Ready)`, then one `History` per branch (oldest
-  first; each `SharedVersion` carries its `diff` from the branch's base as the receiver holds it
-  then). Editors send `ClientMsg::BranchVersion(BranchVersionReq)` (`Save`, `Rename`, `Delete`)
-  and everyone that reads histories, the sender too, gets `Saved` / `Renamed` / `Deleted`; a
-  refusal (view or comment link, unknown branch or version, a full history of
-  `MAX_SHARED_VERSIONS`, 100, a version that would bring in ids from another client's space or no
-  longer fit in one message) comes back as `Rejected` to the sender only, whose version then stays
-  on their computer. Histories persist in `SessionState::branch_versions` and the journal
-  (`Journal::BranchVersionSave` / `BranchVersionRename` / `BranchVersionDelete`; `figcraft-server`
-  falls back to decoding snapshots saved without them). A branch edit may bring back layers and
-  entries that one of the branch's versions holds (restoring it). Versions saved, renamed or
-  deleted while disconnected go out after the next welcome; a branch tab's version ids end in its
-  client id, so two people's versions never share one. Older clients, and clients of older
-  servers, keep a branch's history on their own computer (see
+  `ServerMsg::BranchVersion(BranchVersionEvent::Ready)`, then each branch's whole history, oldest
+  first, in as many `History` messages as the message size limit takes (the last one `done`). Each
+  `SharedVersion` carries its `diff` from the branch's base as the server holds it, and `History`
+  names that base's revision (`base_rev`: the `rev` of the branch's last update from main). Clients
+  keep that base apart from their own unconfirmed update from main. Editors send
+  `ClientMsg::BranchVersion(BranchVersionReq)` (`Save` naming its `base_rev`, `Rename`, `Delete`)
+  and everyone that reads histories, the sender too, gets `Saved` / `Renamed` / `Deleted`; clients
+  put their histories in the order the server accepted them, with versions still on their way
+  after. A `Save` made from an older base comes back as `Rejected` with `retry`, after the update
+  from main that moved the base, and the sender makes it again from the new base. Other refusals
+  (view or comment link, unknown branch or version, a full history of `MAX_SHARED_VERSIONS`, 100,
+  a version that would bring in ids from another client's space or not fit in a message of its
+  own) come back as `Rejected` to the sender only, whose version then stays on their computer. An
+  update from main that would make a version too large for a message of its own is refused, so a
+  history is always sent whole. Histories persist in `SessionState::branch_versions` and the
+  journal (`Journal::BranchVersionSave` / `BranchVersionRename` / `BranchVersionDelete`;
+  `figcraft-server` falls back to decoding snapshots saved without them). A branch edit may bring
+  back layers and entries that one of the branch's versions holds (restoring it). Versions saved,
+  renamed or deleted while disconnected go out after the next welcome; a branch tab's version ids
+  end in its client id, so two people's versions never share one. Older clients, and clients of
+  older servers, keep a branch's history on their own computer (see
   `crates/engine/src/sharing/live/branch_versions.rs`).
 - Objects inside an entry are not separate objects: modes are part of their collection, a
   variable's values per mode part of the variable and replies part of their comment thread. Two

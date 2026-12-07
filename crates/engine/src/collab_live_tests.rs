@@ -164,6 +164,15 @@ impl Room {
         self.route(out);
     }
 
+    /// The server takes everything person `i` sent so far (what it answers waits to be delivered).
+    pub(crate) fn send_up(&mut self, i: usize) {
+        self.pump();
+        while let Some(msg) = self.people[i].up.pop_front() {
+            let out = self.server.receive(self.people[i].id, msg);
+            self.route(out);
+        }
+    }
+
     /// The server restarts from its saved state (what is in flight is lost) and everyone comes
     /// back.
     pub(crate) fn restart(&mut self) {

@@ -35,7 +35,7 @@ fn version(id: &str, name: &str, diff: Vec<Change>) -> SharedVersion {
 }
 
 fn save(branch: &str, v: SharedVersion) -> ClientMsg {
-    ClientMsg::BranchVersion(Box::new(BranchVersionReq::Save { branch: branch.into(), version: v }))
+    ClientMsg::BranchVersion(Box::new(BranchVersionReq::Save { branch: branch.into(), base_rev: 0, version: v }))
 }
 
 /// A server with branch `b1` made by its first client, who is returned.
@@ -125,4 +125,59 @@ fn a_branch_history_survives_a_restart_from_state_and_from_the_journal() {
         assert_eq!(v.description, "Looks right");
         assert!(v.diff.iter().any(|c| matches!(c, Change::Create { id, .. } if *id == mine)), "the version keeps its layer");
     }
+}
+
+#[test]
+fn a_version_made_from_an_older_base_is_sent_again() {
+    let (mut server, a, _) = with_branch();
+    let update = BranchReq::UpdateFromMain { id: "b1".into(), base_changes: Vec::new(), head_changes: Vec::new() };
+    server.receive(a, ClientMsg::Branch(Box::new(update)));
+    let outs = server.receive(a, save("b1", version("v1", "Stale", Vec::new())));
+    assert!(matches!(
+        outs.as_slice(),
+        [Outgoing::To(_, ServerMsg::BranchVersion(ev))] if matches!(ev.as_ref(), BranchVersionEvent::Rejected { retry: true, .. })
+    ));
+    let (_, joined) = server.join(hello("Bo")).unwrap();
+    let base_rev = joined
+        .iter()
+        .find_map(|o| match o {
+            Outgoing::To(_, ServerMsg::BranchVersion(ev)) => match ev.as_ref() {
+                BranchVersionEvent::History { base_rev, .. } => Some(*base_rev),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    let fresh = BranchVersionReq::Save { branch: "b1".into(), base_rev, version: version("v1", "Fresh", Vec::new()) };
+    let outs = server.receive(a, ClientMsg::BranchVersion(Box::new(fresh)));
+    assert!(!rejected(&outs), "made from the base the server holds");
+}
+
+#[test]
+fn a_history_larger_than_one_message_is_sent_whole_in_parts() {
+    let (d, _) = doc();
+    let limits = Limits { max_message_bytes: 5_000, ..Limits::default() };
+    let mut server = Server::new(d, "tok", limits);
+    let (a, _) = server.join(hello("Ada")).unwrap();
+    let create = BranchReq::Create { id: "b1".into(), name: "Explore".into(), time: 1, base_seq: 0, base_diff: Vec::new(), head_diff: Vec::new() };
+    server.receive(a, ClientMsg::Branch(Box::new(create)));
+    let names: Vec<String> = (0..4).map(|i| format!("V{i}")).collect();
+    for n in &names {
+        let v = SharedVersion { description: "d".repeat(1_500), ..version(n, n, Vec::new()) };
+        assert!(!rejected(&server.receive(a, save("b1", v))));
+    }
+    let (b, outs) = server.join(hello("Bo")).unwrap();
+    let parts: Vec<(Vec<String>, bool)> = outs
+        .iter()
+        .filter_map(|o| match o {
+            Outgoing::To(t, ServerMsg::BranchVersion(ev)) if *t == b => match ev.as_ref() {
+                BranchVersionEvent::History { versions, done, .. } => Some((versions.iter().map(|v| v.name.clone()).collect(), *done)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert!(parts.len() > 1, "more than one message");
+    assert!(parts.iter().rev().skip(1).all(|(_, done)| !done) && parts.last().is_some_and(|(_, done)| *done));
+    assert_eq!(parts.into_iter().flat_map(|(v, _)| v).collect::<Vec<_>>(), names, "every version, in order");
 }

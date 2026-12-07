@@ -1022,8 +1022,9 @@ pub const MAX_SHARED_VERSIONS: usize = 100;
 pub const MAX_SHARED_VERSION_NAME: usize = 200;
 pub const MAX_SHARED_VERSION_DESCRIPTION: usize = 2000;
 
-/// A version in a shared branch's history. `diff` turns the branch's base, as the receiver holds
-/// it when the message arrives, into the version's document.
+/// A version in a shared branch's history. `diff` turns the branch's base into the version's
+/// document: the base the server holds when it sends the message (the base revision a `Save`
+/// names, when the client sends it).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SharedVersion {
     pub id: String,
@@ -1041,9 +1042,12 @@ pub struct SharedVersion {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum BranchVersionReq {
-    /// A new version at the end of the history.
+    /// A new version at the end of the history, diffed from the branch's base as it was at
+    /// `base_rev` (the `rev` of the branch's last update from main the sender heard of, or of its
+    /// history). The server refuses it, to be sent again, when the base changed since.
     Save {
         branch: String,
+        base_rev: u64,
         version: SharedVersion,
     },
     /// A version's new name and description (no longer an autosave).
@@ -1084,10 +1088,14 @@ pub enum BranchVersionEvent {
     /// The server syncs branch histories: sent after [`ServerMsg::Branches`], before the
     /// histories.
     Ready,
-    /// A shared branch's whole history, oldest first (after `Ready`, one per branch).
+    /// A shared branch's whole history, oldest first, after `Ready`: as many messages per branch
+    /// as it takes to stay within the message size limit, the last one `done`. `base_rev`: the
+    /// revision of the base its diffs are from (what the next `Save` names).
     History {
         branch: String,
+        base_rev: u64,
         versions: Vec<SharedVersion>,
+        done: bool,
     },
     Saved {
         branch: String,
@@ -1106,11 +1114,13 @@ pub enum BranchVersionEvent {
         author: u32,
         id: String,
     },
-    /// Sent only to the sender of a refused [`BranchVersionReq`].
+    /// Sent only to the sender of a refused [`BranchVersionReq`]. `retry`: a `Save` made from an
+    /// older base, to send again from the base the sender gets next.
     Rejected {
         branch: String,
         id: String,
         reason: String,
+        retry: bool,
     },
 }
 

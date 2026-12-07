@@ -309,9 +309,10 @@ impl Session {
         let head_doc = Arc::new(view_rep.document().clone());
         let id = wb.id.clone();
         let state = from_status(wb.status);
-        if state != BranchState::Active {
-            self.live_branch_history_freeze(session_id, &id, base_rep.clone());
-        } else if let Some(live) = self.live.sessions.get_mut(&session_id) {
+        self.live_branch_history_base(session_id, &id, base_rep.clone());
+        if state == BranchState::Active
+            && let Some(live) = self.live.sessions.get_mut(&session_id)
+        {
             live.branch_replicas.insert(
                 id.clone(),
                 SyncedBranch {
@@ -358,8 +359,12 @@ impl Session {
         match ev {
             BranchEvent::Created { author, branch } => {
                 let (id, name) = (branch.id.clone(), branch.name.clone());
+                // The base as the server made it: the history's versions are diffs from it.
+                let mut base = confirmed.clone();
+                if base.apply(&branch.base_diff, Mode::Lenient).is_ok() {
+                    self.live_branch_history_new(session_id, &id, base);
+                }
                 self.install_shared_branch(session_id, main_uid, &confirmed, branch, author == me);
-                self.live_branch_history_new(session_id, &id);
                 if author != me {
                     let who = self.peer_name(session_id, author);
                     self.message = Some(format!("{who} created branch “{name}”"));
@@ -368,7 +373,8 @@ impl Session {
             BranchEvent::Edited { id, author, changes, .. } => {
                 self.apply_remote_branch_edit(session_id, main_uid, &id, author == me, &changes);
             }
-            BranchEvent::UpdatedFromMain { id, author, base_changes, head_changes, .. } => {
+            BranchEvent::UpdatedFromMain { id, author, rev, base_changes, head_changes } => {
+                self.live_branch_history_rebase(session_id, &id, rev, &base_changes);
                 self.apply_remote_branch_update(session_id, main_uid, &id, author == me, &base_changes, &head_changes);
             }
             BranchEvent::State { id, author, status, .. } => {
@@ -381,8 +387,8 @@ impl Session {
                     name = Some(b.name.clone());
                 }
                 if state != BranchState::Active {
-                    if let Some(sb) = self.live.sessions.get_mut(&session_id).and_then(|l| l.branch_replicas.remove(&id)) {
-                        self.live_branch_history_freeze(session_id, &id, sb.base);
+                    if let Some(live) = self.live.sessions.get_mut(&session_id) {
+                        live.branch_replicas.remove(&id);
                     }
                     if author != me {
                         let was_active = branches::tab_of(self, main_uid, &id) == Some(self.active);
