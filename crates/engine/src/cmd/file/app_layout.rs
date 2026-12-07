@@ -110,7 +110,9 @@ impl AppLayout {
 
 /// A layer name as an asset name: lower snake case ASCII, words split at spaces, punctuation and
 /// lower-to-upper case changes; with `folders`, each `/` keeps its folder, else joins with `_`.
-/// Never empty, and it starts with a letter.
+/// Never empty, and it starts with a letter. A part that is a Windows device name (`con`, `aux`,
+/// `com1`…), which can't be a file or folder there, gets a trailing `_` (`con_`): the `_` prefix
+/// the flat export uses would break the starting letter Android resource names need.
 pub(super) fn asset_name(layer: &str, folders: bool) -> String {
     let word = |seg: &str| {
         let mut out = String::new();
@@ -133,7 +135,11 @@ pub(super) fn asset_name(layer: &str, folders: bool) -> String {
     };
     let parts: Vec<String> = layer.split('/').map(word).filter(|s| !s.is_empty()).take(32).collect();
     let name = parts.join(if folders { "/" } else { "_" });
-    if name.starts_with(|c: char| c.is_ascii_lowercase()) { name } else { format!("image_{name}").trim_end_matches('_').to_string() }
+    let name = if name.starts_with(|c: char| c.is_ascii_lowercase()) { name } else { format!("image_{name}").trim_end_matches('_').to_string() };
+    name.split('/')
+        .map(|part| if crate::file_access::device_name(part) { format!("{part}_") } else { part.to_string() })
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// The Android files that hold the other form of a resource `jobs` write: a resource's density

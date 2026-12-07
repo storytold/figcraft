@@ -82,6 +82,45 @@ fn android_writes_one_density_folder_each_and_names_resources_it_accepts() {
     }
 }
 
+#[test]
+fn windows_device_names_become_resource_names_every_platform_can_write() {
+    let mut s = Session::new();
+    let con = layer(&mut s, "CON");
+    let nested = layer(&mut s, "aux/Nul");
+    let com = layer(&mut s, "com1");
+    let r = ex(&mut s, "file.exportLayers", json!({"ids": [con, nested, com], "layout": "flutter"}));
+    assert_eq!(
+        names(&r),
+        [
+            "con_.png",
+            "2.0x/con_.png",
+            "3.0x/con_.png",
+            "aux_/nul_.png",
+            "aux_/2.0x/nul_.png",
+            "aux_/3.0x/nul_.png",
+            "com1_.png",
+            "2.0x/com1_.png",
+            "3.0x/com1_.png"
+        ]
+    );
+    let r = ex(&mut s, "file.exportLayers", json!({"ids": [con, nested], "layout": "android"}));
+    assert!(names(&r).contains(&"drawable-mdpi/con_.png") && names(&r).contains(&"drawable-mdpi/aux_nul.png"), "{:?}", names(&r));
+    let r = ex(&mut s, "file.exportLayers", json!({"ids": [con], "layout": "ios"}));
+    assert!(names(&r).contains(&"con_.imageset/con_.png"), "{:?}", names(&r));
+    // Names that only start like one stay as they are.
+    let console = layer(&mut s, "Console");
+    let r = ex(&mut s, "file.exportLayers", json!({"ids": [console], "layout": "android"}));
+    assert!(names(&r).contains(&"drawable-mdpi/console.png"), "{:?}", names(&r));
+    // Every name is still a valid Android resource name.
+    for n in names(&ex(&mut s, "file.exportLayers", json!({"ids": [con, nested, com], "layout": "android"}))) {
+        let res = n.rsplit('/').next().unwrap().trim_end_matches(".png");
+        assert!(
+            res.starts_with(|c: char| c.is_ascii_lowercase()) && res.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
+            "{n}"
+        );
+    }
+}
+
 /// A 24 × 24 frame named `name` holding a star: drawn by vector shapes only.
 fn vector_icon(s: &mut Session, name: &str) -> NodeId {
     let f = id_of(&ex(s, "frame.create", json!({"x": 100, "y": 0, "width": 24, "height": 24}))["id"]).unwrap();
