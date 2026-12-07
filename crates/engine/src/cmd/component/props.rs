@@ -445,10 +445,19 @@ fn rename_prop_refs(doc: &mut Document, comp: NodeId, old: &str, new: Option<&st
     Ok(())
 }
 
+/// The `index` parameter: a property's new place (0 = first), when one is given.
+fn index_arg(cmd: &str, p: &Value) -> Result<Option<usize>> {
+    get(p, "index")
+        .filter(|v| !v.is_null())
+        .map(|v| v.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad(cmd, "`index`: a property place (0 = first)")))
+        .transpose()
+}
+
 pub(super) fn edit_prop(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.editProperty";
     let target = targets(s, p).first().copied().ok_or_else(|| bad(cmd, "select a component"))?;
     let name = req_string(cmd, p, "name")?;
+    let index = index_arg(cmd, p)?;
     let new_name = string(p, "newName").map(|n| valid_prop_name(cmd, &n)).transpose()?.filter(|n| *n != name);
     let doc = s.doc_mut()?;
     let owner = Owner::resolve(doc, target).ok_or_else(|| bad(cmd, "select a component or component set"))?;
@@ -480,8 +489,7 @@ pub(super) fn edit_prop(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let mut order: Vec<String> = order.into_iter().map(|k| if k == name { new_name.clone().unwrap_or(k) } else { k }).collect();
         // Reordered: every variant's name lists the properties in the new order.
-        if let Some(to) = get(p, "index").filter(|v| !v.is_null()) {
-            let to = to.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad(cmd, "`index`: a property place (0 = first)"))?;
+        if let Some(to) = index {
             let key = new_name.clone().unwrap_or(name.clone());
             order.retain(|k| *k != key);
             order.insert(to.min(order.len()), key);
@@ -571,7 +579,29 @@ pub(super) fn edit_prop(s: &mut Session, p: &Value) -> Result<Value> {
     if let PropDef::Boolean { default } = new_def {
         set_boolean_default(doc, &comps, new_name.as_deref().unwrap_or(&name), default);
     }
+    move_shared_prop(doc, &comps, new_name.as_deref().unwrap_or(&name), index)?;
     ok()
+}
+
+/// Move shared (non-variant) property `name` to place `to`, when given, among the shared
+/// properties of each of components `comps` (every variant of a set), so the main, its instances
+/// and exports list it there.
+fn move_shared_prop(doc: &mut Document, comps: &[NodeId], name: &str, to: Option<usize>) -> Result<()> {
+    let Some(to) = to else { return Ok(()) };
+    for c in comps {
+        if let NodeKind::Component { props, prop_order, .. } = &mut doc.get_mut(*c)?.kind
+            && props.contains_key(name)
+        {
+            let (variant, mut shared): (Vec<String>, Vec<String>) = ordered_props(props, prop_order)
+                .into_iter()
+                .map(|(k, _)| k.clone())
+                .partition(|k| matches!(props.get(k), Some(PropDef::Variant { .. })));
+            shared.retain(|k| k != name);
+            shared.insert(to.min(shared.len()), name.to_string());
+            *prop_order = variant.into_iter().chain(shared).collect();
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn delete_prop(s: &mut Session, p: &Value) -> Result<Value> {

@@ -158,3 +158,45 @@ fn an_instance_lists_only_the_properties_its_variant_uses() {
     ex(&mut s, "instance.setProperties", json!({"ids": [inst], "properties": {"State": "Selected"}}));
     assert_eq!(names(&mut s, inst), ["Type", "State", "Selected label"]);
 }
+
+/// The boolean, text, instance swap and slot properties reorder with `component.editProperty
+/// {index}` (#1536 left them in the order made): on every variant of a set, its instances and
+/// what is saved, one undo step.
+#[test]
+fn shared_properties_move_to_the_index_given() {
+    let mut s = Session::new();
+    let (card, _) = card_with_slots(&mut s);
+    let mv = |s: &mut Session, id: NodeId, name: &str, index: u64| {
+        ex(s, "component.editProperty", json!({"id": id, "name": name, "index": index}));
+    };
+    mv(&mut s, card, "Slot 4", 0);
+    assert_eq!(names(&mut s, card), ["Slot 4", "Slot 1", "Slot 2", "Slot 3", "Slot 5"]);
+    mv(&mut s, card, "Slot 1", 99);
+    assert_eq!(names(&mut s, card), ["Slot 4", "Slot 2", "Slot 3", "Slot 5", "Slot 1"], "past the end goes last");
+    s.undo().unwrap();
+    assert_eq!(names(&mut s, card), ["Slot 4", "Slot 1", "Slot 2", "Slot 3", "Slot 5"], "one undo step");
+    assert!(s.execute("component.editProperty", &json!({"id": card, "name": "Slot 2", "index": -1})).is_err());
+    assert!(s.execute("component.editProperty", &json!({"id": card, "name": "Nope", "index": 0})).is_err());
+    // Renamed and moved at once.
+    ex(&mut s, "component.editProperty", json!({"id": card, "name": "Slot 5", "newName": "Body", "index": 1}));
+    assert_eq!(names(&mut s, card), ["Slot 4", "Body", "Slot 1", "Slot 2", "Slot 3"]);
+    let saved = serde_json::to_string(s.doc().unwrap()).unwrap();
+    let back: figcraft_doc::Document = serde_json::from_str(&saved).unwrap();
+    assert_eq!(back.node(card).map(|n| &n.kind), s.doc().unwrap().node(card).map(|n| &n.kind), "the order is saved");
+
+    // In a set: the shared ones move on every variant, after the variant ones, and instances follow.
+    ex(&mut s, "component.addVariant", json!({"id": card}));
+    let set = s.doc().unwrap().node(card).and_then(|n| n.parent).unwrap();
+    let inst = idv(&ex(&mut s, "instance.create", json!({"component": set, "x": 0, "y": 600})));
+    let before = names(&mut s, set);
+    mv(&mut s, set, "Slot 3", 0);
+    let after = names(&mut s, set);
+    assert_ne!(before, after);
+    assert_eq!(after.first(), before.first(), "the variant property stays first");
+    assert_eq!(after.get(1).map(String::as_str), Some("Slot 3"));
+    let variants: Vec<NodeId> = s.doc().unwrap().node(set).unwrap().children.clone();
+    for v in variants {
+        assert_eq!(names(&mut s, v), after);
+    }
+    assert_eq!(names(&mut s, inst), after);
+}
