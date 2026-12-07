@@ -320,6 +320,9 @@ fn assert_texts_mirrored(english: &[egui::Shape], mirrored: &[egui::Shape], with
     }
 }
 
+/// The Design panel's width in the Inspect tests.
+const INSPECT_W: f32 = 400.0;
+
 /// The Inspect tab of a selected 300 × 200 rectangle with a measurement and a dev resource.
 fn inspect(mirrored: bool) -> Vec<egui::Shape> {
     let mut s = Session::new();
@@ -328,10 +331,13 @@ fn inspect(mirrored: bool) -> Vec<egui::Shape> {
     s.execute("devResource.add", &json!({"id": r, "url": "https://example.com/spec", "name": "Spec"})).unwrap();
     let mut u = ui_from(s, mirrored);
     u.app.run("devMode.addMeasurement", json!({"from": r, "side": "top"}));
+    // Wide enough that no text the tests look for ends with an ellipsis in any UI font.
+    u.app.run("view.panelWidths", json!({"left": PANEL_DEFAULT, "right": INSPECT_W}));
     u.app.ui.right_tab = crate::RightTab::Inspect;
     for _ in 0..3 {
         u.frame(vec![]);
     }
+    assert_eq!(u.app.ui.right_width, INSPECT_W, "the Design panel is as wide as asked");
     crate::live_tests::flat(&u.frame_output(vec![]).shapes)
 }
 
@@ -341,11 +347,11 @@ fn inspect(mirrored: bool) -> Vec<egui::Shape> {
 fn the_inspect_panels_rows_mirror() {
     let (english, mirrored) = (inspect(false), inspect(true));
     let measured = crate::live_tests::texts(&english).into_iter().map(|(t, ..)| t).find(|t| t.ends_with("Along the top")).expect("the measurement");
-    let panel = (WINDOW_W - PANEL_DEFAULT)..=WINDOW_W;
+    let panel = (WINDOW_W - INSPECT_W)..=WINDOW_W;
     let texts = ["Measurements", measured.as_str(), "Dev resources", "Spec", "https://example.com/spec", "Width", "300", "Code", "Color format"];
     assert_texts_mirrored(&english, &mirrored, panel, &texts);
     // The label before its value, read from the right.
-    let x = |t: &str| text_rects(&mirrored, t).into_iter().find(|r| r.max.x <= PANEL_DEFAULT).expect(t).center().x;
+    let x = |t: &str| text_rects(&mirrored, t).into_iter().find(|r| r.max.x <= INSPECT_W).expect(t).center().x;
     assert!(x("Width") > x("300"));
 }
 
@@ -370,8 +376,8 @@ fn the_inspect_code_controls_mirror() {
         };
         (field(120.0), field(56.0))
     };
-    let (en_lang, en_units) = controls(&english, (WINDOW_W - PANEL_DEFAULT)..=WINDOW_W);
-    let (rtl_lang, rtl_units) = controls(&mirrored, 0.0..=PANEL_DEFAULT);
+    let (en_lang, en_units) = controls(&english, (WINDOW_W - INSPECT_W)..=WINDOW_W);
+    let (rtl_lang, rtl_units) = controls(&mirrored, 0.0..=INSPECT_W);
     for (en, rtl) in [(en_lang, rtl_lang), (en_units, rtl_units)] {
         assert!((en.min.x - (WINDOW_W - rtl.max.x)).abs() <= 1.0, "{en:?} in English, {rtl:?} mirrored");
         assert_eq!(en.min.y, rtl.min.y, "on the same line");
