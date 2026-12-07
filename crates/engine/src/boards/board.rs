@@ -27,14 +27,16 @@ mod derived;
 mod edit;
 mod emote;
 mod ink;
+mod ink_shape;
 mod items;
 mod link;
 mod mindmap;
 mod pens;
 mod reshape;
+mod tape;
 mod tools;
 
-pub use code::{is_code_text, is_one_code_block};
+pub use code::is_code_text;
 pub(crate) use connectors::end_handle_at;
 pub use connectors::{END_HANDLE_PX, selected_connector_ends};
 use connectors::{connector_cmd, reattach};
@@ -43,9 +45,18 @@ pub(crate) use derived::{refit_after_layout, settle_routes, settle_stamps, settl
 pub(crate) use emote::record as record_emote;
 pub use emote::{EMOTE_SECS, Emote, EmoteBurst};
 pub(crate) use figcraft_doc::stamp_target;
+pub(crate) use ink_shape::InkHold;
 pub use link::web_address;
 pub(crate) use pens::read as read_pens;
 pub use pens::{InkPen, MAX_PENS, active_pen};
+pub use tape::{TAPE_OPACITY, specs as tape_specs};
+
+/// Whether the selection `sel` is one code block (only its width is kept) or one strip of washi
+/// tape (only its length changes, along its own axis): its box has only its left and right edges
+/// to drag, the middles of a strip's torn ends.
+pub fn width_only(doc: &Document, sel: &[NodeId]) -> bool {
+    matches!(sel, [id] if doc.node(*id).is_some_and(|n| matches!(n.board, Some(BoardItem::CodeBlock { .. } | BoardItem::Tape { .. }))))
+}
 
 /// A board read from another app's file: what the normalize pass keeps on code blocks (plain code
 /// coloured by its language, and its line numbers) is worked out for every block, as none was
@@ -185,6 +196,9 @@ pub struct BoardTool {
     /// What the Eraser takes, and how far the point eraser reaches (screen pixels).
     pub eraser: EraserMode,
     pub eraser_size: f64,
+    /// The pattern and colour the tape tool lays.
+    pub tape: figcraft_doc::TapePattern,
+    pub tape_color: Color,
 }
 
 impl BoardTool {
@@ -220,6 +234,8 @@ impl Default for BoardTool {
             highlighter_weight: HIGHLIGHTER.0,
             eraser: EraserMode::Stroke,
             eraser_size: ERASER_SIZES[1].1,
+            tape: figcraft_doc::TapePattern::default(),
+            tape_color: board_color("pink").unwrap_or(Color::WHITE),
         }
     }
 }

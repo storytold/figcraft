@@ -17,6 +17,7 @@ pub(crate) fn settle_text(doc: &mut Document, before: &Document, touched: &BTree
     }
     crate::board_table::settle_resize(doc, before, touched);
     super::code::settle_code(doc, touched);
+    super::tape::settle_tape(doc, before, touched);
     // The shapes touched, or whose text was (typed in, resized).
     let shapes: BTreeSet<NodeId> = touched
         .iter()

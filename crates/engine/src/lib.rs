@@ -258,6 +258,8 @@ mod board_grid_tests;
 #[cfg(test)]
 mod board_imported_code_tests;
 #[cfg(test)]
+mod board_ink_hold_tests;
+#[cfg(test)]
 mod board_ink_lasso_tests;
 #[cfg(test)]
 mod board_ink_pens_tests;
@@ -287,6 +289,8 @@ mod board_table_paste_tests;
 mod board_table_size_tests;
 #[cfg(test)]
 mod board_tables_tests;
+#[cfg(test)]
+mod board_tape_tests;
 #[cfg(test)]
 mod board_tests;
 #[cfg(test)]
