@@ -900,7 +900,10 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   counting); the server keeps the latest in the same `usage.json` entry and answers `assets` with
   them. It sends `reportAssetActions` with its totals of inserted and detached styles and variables,
   counted over the weeks as for components (`asset-actions.json`), and `assetActions` answers with
-  those weeks (`component` is the style's or variable's id). The variants are appended to the enums, so the older messages keep their bytes; an older server refuses the new
+  those weeks (`component` is the style's or variable's id). A variable mode the file sets on
+  its layers is counted among the variables in both reports, under `mode:` and the first 24 hex
+  digits of the SHA-256 of its collection's id and its own, joined by a newline (the library's
+  snapshot names it); servers keep it as they keep a variable. The variants are appended to the enums, so the older messages keep their bytes; an older server refuses the new
   requests, and the app ignores that.
 
 *Built* (the plugin directory; operating it: [`server.md`](server.md#plugin-directory), publishing and

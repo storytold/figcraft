@@ -1,11 +1,12 @@
-//! Help ▸ Keyboard shortcuts: a panel along the bottom of the window with a tab per group of the
+//! Help ▸ Keyboard shortcuts: a compact panel that opens along the bottom of the window and can be
+//! dragged anywhere inside it (by its grip or background), with a tab per group of the
 //! keymap (Essential, Tools, View…), each command's keys as keycaps for this platform, and a search
 //! across every group (and every command without a key, so one can be given). Clicking a row (or
 //! Enter on it) records its new key: the next key pressed with the row focused becomes the
 //! command's (`pref.shortcut`, kept in the preferences); Escape stops, and a key another command
 //! has asks first.
 
-use egui::{Align2, Context, CornerRadius, Event, Id, Key, Modifiers, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Align2, Context, CornerRadius, Event, Id, Key, Modifiers, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use figcraft_engine::keymap::{self, GESTURES, Group, KEYS, Platform};
 use serde_json::json;
 
@@ -15,10 +16,47 @@ use crate::theme::{Tokens, regular};
 
 /// Most keys a row shows (a command's first bindings; the rest stay in the menus' alternates).
 const MAX_KEYS: usize = 2;
-const ROW_H: f32 = 26.0;
+const ROW_H: f32 = 22.0;
+/// Columns of shortcuts on a wide window; fewer when a column would be narrower than `MIN_COLUMN`.
 const COLUMNS: usize = 3;
+const MIN_COLUMN: f32 = 220.0;
+/// Between two columns.
+const COLUMN_GAP: f32 = 24.0;
 /// Rows a column shows before the panel scrolls.
-const MAX_ROWS: usize = 7;
+const MAX_ROWS: usize = 6;
+/// The panel's widest content, on a large window.
+const MAX_WIDTH: f32 = 980.0;
+/// The panel's inner margin.
+const MARGIN: f32 = 12.0;
+/// The space kept between the panel and each side of the window.
+const EDGE: f32 = 8.0;
+
+/// The panel's content width in a window `screen` points wide: never wider than `MAX_WIDTH`, and
+/// with its margins it fits inside the window, `EDGE` from either side.
+fn panel_width(screen: f32) -> f32 {
+    (screen - 2.0 * (MARGIN + EDGE)).min(MAX_WIDTH).max(1.0)
+}
+
+/// How many columns of shortcuts a panel `width` wide shows.
+fn columns(width: f32) -> usize {
+    (((width + COLUMN_GAP) / (MIN_COLUMN + COLUMN_GAP)) as usize).clamp(1, COLUMNS)
+}
+
+/// The panel's window, for egui's memory of where it was moved to.
+pub(crate) fn area_id() -> Id {
+    Id::unique("shortcuts_panel")
+}
+
+/// The grip at the start of the tab row: shows that a drag there (or on any empty part of the
+/// panel) moves the panel.
+fn grip(ui: &mut Ui, t: &Tokens) {
+    let (r, resp) = ui.allocate_exact_size(vec2(12.0, 24.0), Sense::hover());
+    crate::icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(12.0, 12.0)), crate::icons::Icon::DragHandle, t.icon_secondary);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(if ui.input(|i| i.pointer.primary_down()) { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+    }
+    resp.on_hover_text(tr("Drag to move"));
+}
 
 /// A command whose keys are being changed in the panel.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -42,10 +80,10 @@ struct Row {
     custom: bool,
 }
 
-/// Rows per column of the fullest tab, so switching tabs doesn't resize the panel.
-fn tallest_column() -> usize {
+/// Rows per column (of `columns`) of the fullest tab, so switching tabs doesn't resize the panel.
+fn tallest_column(columns: usize) -> usize {
     let count = |g: Group| KEYS.iter().filter(|b| b.group == g).count() + GESTURES.iter().filter(|x| x.0 == g).count();
-    Group::ALL.iter().map(|g| count(*g).div_ceil(COLUMNS)).max().unwrap_or(1)
+    Group::ALL.iter().map(|g| count(*g).div_ceil(columns.max(1))).max().unwrap_or(1)
 }
 
 /// `keys` as this platform writes them; alternatives that read the same (⌘+ and ⇧⌘+) show once.
@@ -107,7 +145,7 @@ fn rows(group: Option<Group>, query: &str, platform: Platform) -> Vec<Row> {
 fn keycap(ui: &Ui, t: &Tokens, text: &str, right: f32, cy: f32, edge: egui::Color32) -> f32 {
     let galley = ui.painter().layout_no_wrap(text.to_string(), regular(11.0), t.text);
     let w = galley.size().x + 10.0;
-    let r = egui::Rect::from_min_size(pos2(right - w, cy - 10.0), vec2(w, 20.0));
+    let r = Rect::from_min_size(pos2(right - w, cy - 9.0), vec2(w, 18.0));
     ui.painter().rect_filled(r, CornerRadius::same(4), t.field);
     ui.painter().rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, edge), StrokeKind::Inside);
     ui.painter().galley(pos2(r.min.x + 5.0, cy - galley.size().y / 2.0), galley, t.text);
@@ -326,19 +364,31 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     }
     let t = Tokens::get(ctx);
     let platform = crate::shortcuts::platform();
-    let width = (ctx.content_rect().width() - 48.0).clamp(480.0, 1040.0);
+    let screen = ctx.content_rect();
+    let width = panel_width(screen.width());
+    let columns = columns(width);
     let mut open = true;
     // No title bar: the tabs are the top row, with Close at its end, so the panel spends its height
-    // on the shortcuts.
-    crate::dialogs::window(tr("Keyboard shortcuts"), ctx).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -16.0)).title_bar(false).show(ctx, |ui| {
+    // on the shortcuts. It opens at the bottom centre; a drag on its grip or background moves it,
+    // and it stays inside the window.
+    let window = crate::dialogs::floating(tr("Keyboard shortcuts"), ctx)
+        .id(area_id())
+        .frame(egui::Frame::window(&ctx.global_style()).fill(t.panel).inner_margin(egui::Margin::same(MARGIN as i8)))
+        .pivot(Align2::CENTER_BOTTOM)
+        .default_pos(pos2(screen.center().x, screen.max.y - 16.0))
+        .constrain(true)
+        .title_bar(false);
+    window.show(ctx, |ui| {
         ui.set_width(width);
+        // The controls take their room at the right first; the grip and the tabs share what is left,
+        // the tabs scrolling sideways when they don't fit (a narrow window, a long translation).
         ui.horizontal(|ui| {
-            crate::dialogs::tab_strip(ui, &t, &Group::ALL, |g| tr(g.label()), &mut app.ui.shortcuts_tab);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if crate::widgets::icon_button(ui, crate::icons::Icon::Close, tr("Close")) {
                     open = false;
                 }
-                let r = ui.add(egui::TextEdit::singleline(&mut app.ui.shortcuts_query).hint_text(tr("Search shortcuts")).desired_width(180.0));
+                let search_w = (width * 0.25).clamp(80.0, 150.0);
+                let r = ui.add(egui::TextEdit::singleline(&mut app.ui.shortcuts_query).hint_text(tr("Search shortcuts")).desired_width(search_w));
                 crate::widgets::select_all_on_focus(ui, &r, &app.ui.shortcuts_query);
                 if crate::widgets::button(ui, tr("Reset all"), false, !app.session.prefs.shortcuts.is_empty()).clicked()
                     && app.run("pref.shortcutsReset", json!({})).is_some()
@@ -346,13 +396,19 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                     app.ui.shortcut_rebind = None;
                     app.toast(tr("Shortcuts reset to their defaults"));
                 }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    grip(ui, &t);
+                    egui::ScrollArea::horizontal().id_salt("shortcut_tabs").show(ui, |ui| {
+                        crate::dialogs::tab_strip(ui, &t, &Group::ALL, |g| tr(g.label()), &mut app.ui.shortcuts_tab);
+                    });
+                });
             });
         });
-        ui.add_space(10.0);
+        ui.add_space(6.0);
         rebind_bar(app, ui, &t, platform);
         let searching = !app.ui.shortcuts_query.trim().is_empty();
         let list = rows((!searching).then_some(app.ui.shortcuts_tab), &app.ui.shortcuts_query, platform);
-        let body_h = (ROW_H + 2.0) * tallest_column().min(MAX_ROWS) as f32;
+        let body_h = (ROW_H + 2.0) * tallest_column(columns).min(MAX_ROWS) as f32;
         if list.is_empty() {
             ui.allocate_ui(vec2(width, body_h), |ui| {
                 ui.set_min_height(body_h);
@@ -360,9 +416,9 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
             });
             return;
         }
-        let gap = 24.0;
-        let col_w = (width - gap * (COLUMNS as f32 - 1.0)) / COLUMNS as f32;
-        let per = list.len().div_ceil(COLUMNS);
+        let gap = COLUMN_GAP;
+        let col_w = (width - gap * (columns as f32 - 1.0)) / columns as f32;
+        let per = list.len().div_ceil(columns);
         let rebind = app.ui.shortcut_rebind.clone();
         let mut clicked = None;
         egui::ScrollArea::vertical().min_scrolled_height(body_h).max_height(body_h).show(ui, |ui| {

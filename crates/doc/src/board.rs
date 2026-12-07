@@ -765,6 +765,10 @@ pub enum ConnectorPath {
     Runs { across: bool, at: Vec<f64> },
     /// How far a curve's middle was moved.
     Bow { x: f64, y: f64 },
+    /// A straight line's own bend points, in order from the start: each as `[x, y]` from the
+    /// middle of the ends' centres (a free end's point, the middle of an attached layer's box, or
+    /// where an end placed by hand sits), so the bends travel with what the line joins.
+    Bends { at: Vec<[f64; 2]> },
 }
 
 impl ConnectorPath {
@@ -773,6 +777,7 @@ impl ConnectorPath {
         match self {
             ConnectorPath::Runs { .. } => Routing::Elbow,
             ConnectorPath::Bow { .. } => Routing::Curved,
+            ConnectorPath::Bends { .. } => Routing::Straight,
         }
     }
 }
