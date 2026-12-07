@@ -58,6 +58,64 @@ fn the_timeline_steps_on_its_fps_and_loops_or_holds_its_end() {
 }
 
 #[test]
+fn every_round_of_a_loop_shows_the_same_frames_from_its_first() {
+    // 1050 ms is ten and a half frames at 10 fps: each round still starts on its first frame.
+    let s = TimelineSettings { duration_ms: 1050, fps: 10, looping: true };
+    let times = |from: f64| (0..11).map(|k| timeline_frame(&s, from + k as f64 * 100.0).1).collect::<Vec<_>>();
+    let first = times(0.0);
+    assert!(close(first[10], 1000.0), "the round's last frame: {first:?}");
+    for round in 1..4 {
+        let again = times(round as f64 * 1050.0);
+        assert!(first.iter().zip(&again).all(|(a, b)| close(*a, *b)), "round {round}: {first:?} vs {again:?}");
+    }
+    let (at_end, ..) = timeline_frame(&s, 1049.0);
+    let (_, t, _) = timeline_frame(&s, 1050.0);
+    assert!(close(t, 0.0) && timeline_frame(&s, 1050.0).0 > at_end, "the next round is a new frame at the start");
+    let (_, _, next) = timeline_frame(&s, 1020.0);
+    assert!(close(next.unwrap(), 0.03), "the next frame is the next round's first, at 1050 ms");
+}
+
+#[test]
+fn a_detail_drawn_before_the_timelines_frame_is_not_shown() {
+    let mut s = figcraft_engine::Session::new();
+    let frame = id(&s.execute("node.create", &json!({"type": "frame", "width": 1440, "height": 9701})).unwrap());
+    let card = id(&s.execute("node.create", &json!({"type": "rectangle", "parent": frame, "x": 0, "y": 100, "width": 300, "height": 200})).unwrap());
+    for (time, x) in [(0, 0.0), (1000, 600.0)] {
+        let p = json!({"ids": [card], "property": "Position", "time": time, "value": {"Vec2": [x, 100.0]}});
+        s.execute("motion.keyframe", &p).unwrap();
+    }
+    s.execute("motion.timeline", &json!({"duration": 1000, "fps": 10})).unwrap();
+    let mut u = Harness::new(s);
+    u.hidpi = Some((2.0, 16_384));
+    u.run("proto.present", json!({"start": frame}));
+    u.app.ui.present.as_mut().unwrap().view.scale = PresentScale::FitWidth;
+    u.frames(2, Vec::new);
+    let ctx = u.ctx.clone();
+    let p = u.app.ui.present.as_mut().unwrap();
+    assert!(p.detail_asked.is_none(), "no detail is rendered while the timeline plays");
+    let whole = figcraft_geom::Rect::new(0.0, 0.0, 1440.0, 9701.0);
+    let view = figcraft_geom::Rect::new(0.0, 0.0, 1440.0, 860.0);
+    let now = p.clock;
+    let doc = p.display().unwrap();
+    p.detail_texture(&ctx, &doc, frame, 2.0, whole, view, false, now);
+    p.settle_detail(&ctx);
+    assert!(p.detail_texture(&ctx, &doc, frame, 2.0, whole, view, true, now).is_some(), "a detail of this frame shows");
+    p.clock = now + 0.2;
+    let moved = p.display().unwrap();
+    assert!(moved.world_bounds(card).unwrap().x0 > doc.world_bounds(card).unwrap().x0, "the card moved on");
+    assert!(p.detail_texture(&ctx, &moved, frame, 2.0, whole, view, true, now + 0.2).is_none(), "the earlier frame's detail stays hidden");
+    // Held at its end, the detail of the last frame is rendered and shown.
+    u.frames(70, Vec::new);
+    let p = u.app.ui.present.as_mut().unwrap();
+    assert_eq!(p.next_timeline_frame(), None);
+    let doc = p.display().unwrap();
+    let now = p.clock;
+    p.detail_texture(&ctx, &doc, frame, 2.0, whole, view, false, now);
+    p.settle_detail(&ctx);
+    assert!(p.detail_texture(&ctx, &doc, frame, 2.0, whole, view, false, now).is_some(), "a detail once it holds its end");
+}
+
+#[test]
 fn a_presented_frame_plays_its_keyframes_from_when_it_shows() {
     let (d, a, _, card) = animated(TimelineSettings { duration_ms: 1000, fps: 10, looping: false });
     let source = Arc::new(d);

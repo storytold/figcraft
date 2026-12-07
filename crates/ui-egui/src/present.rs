@@ -341,6 +341,9 @@ pub struct Presenter {
     delays_fired: HashSet<(NodeId, usize)>,
     /// The frame each Motion timeline shown is at (root, frame index): a new one is a new revision.
     timeline_frames: Vec<(NodeId, u64)>,
+    /// The revision the timelines last moved to a new frame in: a detail drawn before it shows an
+    /// earlier frame of the animation.
+    timeline_rev: u64,
     /// Video layers whose playback an action changed (videos start over when a screen shows).
     media: HashMap<NodeId, media::Media>,
     /// How many times each video trigger (layer, interaction) had come round at the last look.
@@ -445,6 +448,7 @@ impl Presenter {
             arrived: -1.0,
             delays_fired: HashSet::new(),
             timeline_frames: Vec::new(),
+            timeline_rev: 0,
             media: HashMap::new(),
             media_seen: HashMap::new(),
             swapped: HashMap::new(),

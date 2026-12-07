@@ -21,21 +21,31 @@ struct Playing {
 
 /// Where a timeline is `elapsed_ms` after it started: the frame it shows (on its fps grid; a
 /// timeline that doesn't loop stops counting at its end), the timeline time of that frame, and the
-/// seconds until the next frame (None once a timeline that doesn't loop has ended).
+/// seconds until the next frame (None once a timeline that doesn't loop has ended). A looping
+/// timeline's frames count from the start of each time round, so every round shows the same
+/// frames from its first, even when the duration isn't a whole number of frames.
 pub(super) fn timeline_frame(settings: &TimelineSettings, elapsed_ms: f64) -> (u64, f64, Option<f64>) {
     let settings = settings.sanitized();
     let frame_ms = 1000.0 / f64::from(settings.fps);
     let duration = f64::from(settings.duration_ms);
     let elapsed = if elapsed_ms.is_finite() { elapsed_ms.max(0.0) } else { 0.0 };
+    if settings.looping {
+        // The frames of one round: those that start before its end.
+        let per_round = ((duration / frame_ms - 1e-6).ceil() as u64).max(1);
+        let round = (elapsed / duration + 1e-9).floor().min(u64::MAX as f64 / 2.0 / per_round as f64);
+        let within = (elapsed - round * duration).max(0.0);
+        let index = ((within / frame_ms + 1e-6).floor() as u64).min(per_round - 1);
+        let next_at = ((index + 1) as f64 * frame_ms).min(duration);
+        return (round as u64 * per_round + index, index as f64 * frame_ms, Some((next_at - within).max(0.0) / 1000.0));
+    }
     // A clock landing on a frame boundary within rounding shows that frame.
     let mut index = (elapsed / frame_ms + 1e-6).floor().min(u64::MAX as f64 / 2.0) as u64;
     let last = (duration / frame_ms).ceil() as u64;
-    if !settings.looping && index >= last {
+    if index >= last {
         index = last;
         return (index, duration, None);
     }
-    let raw = index as f64 * frame_ms;
-    let t = if settings.looping { raw.rem_euclid(duration) } else { raw.min(duration) };
+    let t = (index as f64 * frame_ms).min(duration);
     let next = ((index + 1) as f64 * frame_ms - elapsed).max(0.0) / 1000.0;
     (index, t, Some(next))
 }
@@ -68,6 +78,7 @@ impl Presenter {
         if frames != self.timeline_frames {
             self.timeline_frames = frames;
             self.rev += 1;
+            self.timeline_rev = self.rev;
         }
     }
 
