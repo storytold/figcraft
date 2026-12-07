@@ -101,13 +101,7 @@ impl Desktop {
 
     /// With the preferences kept in `dir`.
     pub fn load_from(dir: Option<PathBuf>, recovery: crate::recovery::Shared) -> Self {
-        // A preferences file this large isn't one the app wrote: starting never waits on it.
-        let read = |d: &PathBuf| {
-            let path = d.join(STATE);
-            std::fs::metadata(&path).ok().filter(|m| m.len() <= MAX_STATE)?;
-            std::fs::read_to_string(path).ok()
-        };
-        let state: Value = dir.as_ref().and_then(read).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));
+        let state = dir.as_deref().map_or_else(|| json!({}), read_state);
         let prefs = state.get("prefs").and_then(|p| serde_json::from_value::<Prefs>(p.clone()).ok()).map(|mut p| {
             // Recent files lived next to the preferences before they moved into them.
             if p.recent_files.is_empty()
@@ -293,7 +287,13 @@ fn watch_system_dark(dark: &AtomicU8, wake: &dyn Fn()) {
         for msg in zbus::blocking::MessageIterator::for_match_rule(rule, &conn, Some(8))? {
             let msg = msg?;
             let body = msg.body();
-            let Ok((namespace, key, value)) = body.deserialize::<(String, String, Value<'_>)>() else { continue };
+            let (namespace, key, value) = match body.deserialize::<(String, String, Value<'_>)>() {
+                Ok(signal) => signal,
+                Err(e) => {
+                    log::debug!("colour scheme: ignoring a setting change that doesn't parse: {e}");
+                    continue;
+                }
+            };
             if namespace == APPEARANCE && key == "color-scheme" {
                 store(scheme(&value));
             }
@@ -415,6 +415,51 @@ fn open_directory(file: &std::fs::File) -> Result<(), String> {
 const STATE: &str = "state.json";
 const MAX_STATE: u64 = 64 << 20;
 
+/// What `dir`'s preferences file holds, or an empty object. A file this large isn't one the app
+/// wrote: nothing waits on it.
+fn read_state(dir: &Path) -> Value {
+    let path = dir.join(STATE);
+    let len = match std::fs::metadata(&path) {
+        Ok(m) => m.len(),
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                log::warn!("preferences: can't stat the file: {:?}", e.kind());
+            }
+            return json!({});
+        }
+    };
+    if len > MAX_STATE {
+        return json!({});
+    }
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                log::warn!("preferences: can't read the file: {:?}", e.kind());
+            }
+            return json!({});
+        }
+    };
+    serde_json::from_str(&text).unwrap_or_else(|e| {
+        log::warn!("preferences: the file isn't valid JSON: {e}");
+        json!({})
+    })
+}
+
+/// This run's recent files, then the ones another app window kept in `on_disk` since this run read
+/// it, except those this run removed (#3029): each window keeps the list it read at start.
+fn merged_recents(prefs: &Prefs, on_disk: &Value) -> Vec<String> {
+    let mut recents = prefs.recent_files.clone();
+    let theirs = on_disk.pointer("/prefs/recent_files").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+    for path in theirs {
+        if !recents.iter().any(|r| r == path) && !prefs.forgotten_recents.iter().any(|r| r == path) {
+            recents.push(path.to_string());
+        }
+    }
+    recents.truncate(figcraft_engine::cmd::file::MAX_RECENT);
+    recents
+}
+
 /// The mark kept in the config folder while the last session is being restored: one left behind
 /// means the run that wrote it never got through restoring (it crashed, or was killed).
 const RESTORING: &str = "restoring";
@@ -490,10 +535,13 @@ pub fn shutdown(app: &mut FigApp, dir: Option<&Path>, recovery: Option<crate::re
 
 /// Write `prefs` to `dir` atomically (a temporary file renamed over the old one: a crash leaves
 /// either version whole). They hold online owner tokens, so on Unix only the owner can read them.
+/// The recent files are merged with the ones on disk ([`merged_recents`]).
 pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) {
     let tmp = dir.join("state.json.tmp");
+    let mut kept = json!(prefs);
+    kept["recent_files"] = json!(merged_recents(prefs, &read_state(dir)));
     let written = std::fs::create_dir_all(dir)
-        .and_then(|()| write_private(&tmp, json!({"prefs": prefs}).to_string().as_bytes()))
+        .and_then(|()| write_private(&tmp, json!({"prefs": kept}).to_string().as_bytes()))
         .and_then(|()| std::fs::rename(&tmp, dir.join(STATE)));
     if let Err(e) = written {
         log::warn!("preferences: couldn't save them in {}: {e}", dir.display());
@@ -550,7 +598,13 @@ const CLIPBOARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2)
 /// timeout of its own, so an app that hangs must not hang the window too.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn read_clipboard<T: Send + 'static>(_: &mut arboard::Clipboard, read: fn(&mut arboard::Clipboard) -> Option<T>) -> Option<T> {
-    read_on_helper(read, None).recv_timeout(CLIPBOARD_TIMEOUT).ok().flatten()
+    match read_on_helper(read, None).recv_timeout(CLIPBOARD_TIMEOUT) {
+        Ok(value) => value,
+        Err(e) => {
+            log::warn!("clipboard: no answer from the helper thread: {e}");
+            None
+        }
+    }
 }
 
 /// Read the clipboard on a helper thread with its own handle; `ctx` repaints once it's read.

@@ -47,6 +47,13 @@ pub fn specs() -> Vec<CommandSpec> {
             true,
             sort_collections
         ),
+        spec!(
+            "variable.moveCollection",
+            "Move collection",
+            "{collection, before? (another of this file's collections; default: the end)}  the order the Variables window lists this file's collections in; copies of library collections don't move",
+            true,
+            move_collection
+        ),
         spec!("variable.renameMode", "Rename mode", "{collection, mode, name}", true, rename_mode),
         spec!("variable.removeMode", "Delete mode", "{collection, mode} (a collection keeps at least one mode)", true, remove_mode),
         spec!("variable.moveMode", "Move mode", "{collection, mode, to (index; 0 = the default mode, layers on Auto follow it)}", true, move_mode),
@@ -124,11 +131,19 @@ pub(crate) fn check_modes_editable(doc: &Document, cmd: &str, collection: &str) 
     }
 }
 
+/// The most characters a variable's name keeps: a longer one is cut to this many.
+pub const NAME_MAX: usize = 500;
+
+/// A variable name with each `/`-separated group part trimmed and empty parts dropped: the name
+/// `variable.update` keeps, before it cuts a long one.
+pub fn tidy_name(name: &str) -> String {
+    name.split('/').map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/")
+}
+
 /// A variable name with each `/`-separated group part trimmed; None when nothing is left.
 pub(crate) fn clean_name(name: &str) -> Option<String> {
-    let parts: Vec<&str> = name.split('/').map(str::trim).filter(|s| !s.is_empty()).collect();
-    let out = parts.join("/");
-    (!out.is_empty()).then(|| out.chars().take(500).collect())
+    let out = tidy_name(name);
+    (!out.is_empty()).then(|| out.chars().take(NAME_MAX).collect())
 }
 
 fn update(s: &mut Session, p: &Value) -> Result<Value> {
@@ -306,18 +321,62 @@ fn sort_variables(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn sort_collections(s: &mut Session, p: &Value) -> Result<Value> {
     let descending = boolean(p, "descending").unwrap_or(false);
-    let doc = s.doc_mut()?;
-    // This file's own collections only: copies of library collections keep their places.
+    reorder_own_collections(s.doc_mut()?, |own| {
+        own.sort_by(|a, b| {
+            let o = natural_cmp(&a.name, &b.name);
+            if descending { o.reverse() } else { o }
+        });
+        Ok(())
+    })?;
+    ok()
+}
+
+/// Reorder this file's own collections with `order`, among the slots they hold: copies of library
+/// collections keep their places. Nothing changes when `order` fails.
+fn reorder_own_collections(doc: &mut Document, order: impl FnOnce(&mut Vec<Collection>) -> Result<()>) -> Result<()> {
     let slots: Vec<usize> =
         (0..doc.variables.collections.len()).filter(|&i| !crate::library::is_remote_collection(doc, &doc.variables.collections[i].id)).collect();
-    let mut own: Vec<Collection> = slots.iter().map(|&i| doc.variables.collections[i].clone()).collect();
-    own.sort_by(|a, b| {
-        let o = natural_cmp(&a.name, &b.name);
-        if descending { o.reverse() } else { o }
-    });
+    let mut own: Vec<Collection> = slots.iter().filter_map(|&i| doc.variables.collections.get(i).cloned()).collect();
+    order(&mut own)?;
     for (i, c) in slots.into_iter().zip(own) {
-        doc.variables.collections[i] = c;
+        if let Some(slot) = doc.variables.collections.get_mut(i) {
+            *slot = c;
+        }
     }
+    Ok(())
+}
+
+fn move_collection(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "variable.moveCollection";
+    let doc = s.doc_mut()?;
+    // This file's own collection, by exact id first, then by name (a name can look like another
+    // collection's id); copies of library collections have no place of their own.
+    let own = |doc: &Document, c: &str| {
+        let id = doc.variables.collection(c).map(|x| x.id.clone()).ok_or_else(|| bad(cmd, "no such collection"))?;
+        if crate::library::is_remote_collection(doc, &id) {
+            return Err(bad(cmd, format!("`{c}` is a copy of a library collection, which keeps its place")));
+        }
+        Ok(id)
+    };
+    let id = own(doc, &req_string(cmd, p, "collection")?)?;
+    let before = match string(p, "before") {
+        Some(b) => {
+            let b = own(doc, &b)?;
+            if b == id {
+                return Err(bad(cmd, "`before` can't be the collection moved"));
+            }
+            Some(b)
+        }
+        None => None,
+    };
+    // Only this file's collections change places, as in a sort.
+    reorder_own_collections(doc, |own| {
+        let from = own.iter().position(|x| x.id == id).ok_or_else(|| bad(cmd, "no such collection"))?;
+        let c = own.remove(from);
+        let at = before.and_then(|b| own.iter().position(|x| x.id == b)).unwrap_or(own.len());
+        own.insert(at, c);
+        Ok(())
+    })?;
     ok()
 }
 

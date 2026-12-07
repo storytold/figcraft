@@ -94,11 +94,56 @@ fn the_crosshair_is_drawn_dark_with_a_white_edge_so_it_shows_on_white() {
     for (pts, ..) in &dark {
         for p in pts {
             let d = (p.x - at.x).abs().max((p.y - at.y).abs());
-            assert!((2.0..=8.0).contains(&d), "{p:?}");
+            assert!((2.0..=crate::cursors::CROSSHAIR_REACH).contains(&d), "{p:?}");
             assert!((p.x - at.x).abs() < 0.01 || (p.y - at.y).abs() < 0.01, "{p:?}");
         }
     }
     assert_eq!(dark.len(), 4);
+}
+
+/// The dark lines and reach of the glyph `g` drawn at `at`: (widest dark stroke, farthest point
+/// from `at` along either axis).
+fn glyph_extent(g: Glyph, at: Pos2) -> (f32, f32) {
+    use egui::epaint::Shape;
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("glyph_extent"));
+        crate::cursors::paint(&ui.ctx().layer_painter(layer), at, g);
+    });
+    out.textures_delta.clear();
+    let (mut width, mut reach) = (0.0f32, 0.0f32);
+    for clipped in &out.shapes {
+        let (points, color, stroke_width) = match &clipped.shape {
+            Shape::LineSegment { points, stroke } => (points.to_vec(), stroke.color, stroke.width),
+            Shape::Path(p) => match p.stroke.color {
+                egui::epaint::ColorMode::Solid(c) => (p.points.clone(), c, p.stroke.width),
+                _ => continue,
+            },
+            _ => continue,
+        };
+        if color != crate::cursors::INK {
+            continue;
+        }
+        width = width.max(stroke_width);
+        for p in points {
+            reach = reach.max((p.x - at.x).abs().max((p.y - at.y).abs()));
+        }
+    }
+    (width, reach)
+}
+
+/// The shape tools' crosshair hides the system's pointer, so it has to be as easy to find: no
+/// smaller or fainter than the Pen's cross, and its dark line more than a hairline, which on the
+/// dark canvas (the same dark) left only a faint white outline to see (#2290).
+#[test]
+fn the_crosshair_is_as_easy_to_find_as_the_pens_cross() {
+    let at = pos2(60.0, 60.0);
+    let (cross_width, cross_reach) = glyph_extent(Glyph::Crosshair, at);
+    let (pen_width, pen_reach) = glyph_extent(Glyph::Pen(PenCursor::New), at);
+    assert!(pen_width > 0.0 && pen_reach > 0.0, "the pen's cross is measured");
+    assert!(cross_width >= pen_width, "{cross_width} >= {pen_width}");
+    assert!(cross_width > 1.0, "more than a hairline: {cross_width}");
+    assert!(cross_reach > pen_reach, "{cross_reach} > {pen_reach}");
 }
 
 #[test]

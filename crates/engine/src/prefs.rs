@@ -101,6 +101,10 @@ pub struct Prefs {
     /// Recently opened or saved files, newest first (File ▸ Open recent; at most
     /// [`cmd::file::MAX_RECENT`]).
     pub recent_files: Vec<String>,
+    /// The recent files this run removed (Remove from recents, Clear, or gone from disk), not kept:
+    /// another app window's copy of the list doesn't bring them back when the desktop app saves.
+    #[serde(skip)]
+    pub forgotten_recents: Vec<String>,
     /// The files open when the desktop app last quit, in tab order: the next start opens them again
     /// ([`Session::reopen_files`](crate::Session::reopen_files)).
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -173,6 +177,12 @@ pub struct Prefs {
     /// same key from the saved preferences.
     #[serde(skip_serializing_if = "is_default_agents", deserialize_with = "read_agents")]
     pub agents: AgentSettings,
+    /// The collaboration servers agents in the open window may reach (`pref.agents`
+    /// `allowedServers`, the AI agents page of Preferences), as `--automation-allow-server` gives
+    /// them to `figcraft-cli mcp`: `ws://` or `wss://` addresses, never with a key. Empty: agents
+    /// reach no server.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub agent_servers: Vec<String>,
 }
 
 /// The agent settings every Craft app saves (camelCase: `controlPort`, `readRoot`, `writeRoot`,
@@ -223,6 +233,7 @@ impl Default for Prefs {
             plugin_directory: None,
             publish_server: live::DEFAULT_SERVER.into(),
             recent_files: Vec::new(),
+            forgotten_recents: Vec::new(),
             open_files: Vec::new(),
             front_file: None,
             session: Default::default(),
@@ -242,6 +253,7 @@ impl Default for Prefs {
             team_libraries: Vec::new(),
             shortcuts: BTreeMap::new(),
             agents: AgentSettings::default(),
+            agent_servers: Vec::new(),
         }
     }
 }

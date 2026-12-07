@@ -38,7 +38,10 @@ pub(crate) use menu::preview_blend;
 pub use menu::{blend_menu, context_popup, menu_check, menu_icon_item, menu_item, menu_item_beside_checks, menu_item_with, menu_popup, menu_row};
 pub(crate) use menu::{block, menu_row_lit, menu_style, row, row_rect};
 use paints::{appearance, page_variable_modes, paints, variable_modes};
-pub(crate) use stroke::{CAP_ART_W, cap_art, join_label};
+#[cfg(test)]
+pub(crate) use stroke::open_settings as open_stroke_settings;
+pub(crate) use stroke::{CAP_ART_W, Settings as StrokeSettings, cap_art, join_label};
+pub use stroke::{close_settings as close_stroke_settings, show as show_stroke_settings};
 
 /// Common value of `f` across `ids` (None when mixed or empty).
 pub(crate) fn common<T: PartialEq + Clone>(doc: &Document, ids: &[NodeId], f: impl Fn(&Node) -> T) -> Option<T> {
@@ -476,18 +479,26 @@ fn label_hover(resp: egui::Response, named: Option<&Node>, shown: &str, label: &
     }
 }
 
+/// The header's name: the named component or set, else the selection's type ("Frame", "Frames"),
+/// else Mixed.
+fn header_label(doc: &Document, sel: &[NodeId], named: Option<(&Node, Icon)>) -> String {
+    if let Some((n, _)) = named {
+        return n.name.clone();
+    }
+    match common(doc, sel, |n| n.kind.label()) {
+        Some(l) if sel.len() == 1 => tr(l).to_string(),
+        // The plural ("Frames") is a key of its own.
+        Some(l) => tr(&format!("{l}s")).to_string(),
+        None => tr("Mixed").into(),
+    }
+}
+
 /// Draw the selection header: type name (or Mixed), frame/group conversion, orientation
 /// swap and frame presets, component/mask/boolean quick actions, and instance details.
 fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
     let t = Tokens::get(ui.ctx());
     let named = named_component(doc, sel);
-    let label = match common(doc, sel, |n| n.kind.label()) {
-        _ if named.is_some() => named.map(|(n, _)| n.name.clone()).unwrap_or_default(),
-        Some(l) if sel.len() == 1 => tr(l).to_string(),
-        // The plural ("Frames") is a key of its own.
-        Some(l) => tr(&format!("{l}s")).to_string(),
-        None => tr("Mixed").into(),
-    };
+    let label = header_label(doc, sel, named);
     let is_frame = sel.len() == 1 && sel.first().and_then(|i| doc.node(*i)).is_some_and(|n| matches!(n.kind, NodeKind::Frame));
     // Frames and groups convert into each other from the type menu.
     let is_group = !sel.is_empty() && crate::selection_cache::every(doc, sel, |n| matches!(n.kind, NodeKind::Group));
@@ -598,7 +609,9 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
     ];
     // Layers in boolean groups, or one boolean group: the operation they use (checked in the menu).
     let current = figcraft_engine::booleans::shown_op(doc, sel);
-    for (icon, label, cmd) in actions.into_iter().rev() {
+    // A component or component set already selected has nothing to create (#892).
+    let can_create = figcraft_engine::cmd::component::can_create(doc, sel);
+    for (icon, label, cmd) in actions.into_iter().rev().filter(|a| a.2 != "component.create" || can_create) {
         // With several layers the component button is a dropdown: a small chevron sits beside its icon.
         let dropdown = cmd == "component.create" && sel.len() > 1;
         let bw = if dropdown { 34.0 } else { 24.0 };
@@ -648,7 +661,11 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
             let set = crate::i18n::command("component.createSet", "Create component set");
             // Like the layers menu, leave out what the selection can't use.
             let can_set = figcraft_engine::cmd::component::can_create_set(doc, sel);
-            let mut entries = vec![("component.create", &create), ("component.createMultiple", &multiple)];
+            let mut entries = vec![("component.create", &create)];
+            // One component per layer: left out when one of them already is a component (#892).
+            if figcraft_engine::cmd::component::can_create_multiple(doc, sel) {
+                entries.push(("component.createMultiple", &multiple));
+            }
             if can_set {
                 entries.push(("component.createSet", &set));
             }

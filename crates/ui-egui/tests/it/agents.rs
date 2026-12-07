@@ -92,11 +92,11 @@ fn the_launchers_switch_turns_the_agents_channel_on_and_off() {
     let host = WindowHost::of(&ctx);
     let settings = AgentSettings::default();
 
-    agents.sync(&settings, &host);
+    agents.sync(&settings, &[], &host);
     assert!(read_connection(&dir).unwrap().is_none(), "the switch is off: nothing published");
 
     flip.set(true);
-    agents.sync(&settings, &host);
+    agents.sync(&settings, &[], &host);
     let connection = read_connection(&dir).unwrap().expect("the connection file");
     assert_eq!(connection.pid, std::process::id());
     assert_eq!(agents.status().port, Some(connection.port));
@@ -117,15 +117,24 @@ fn the_launchers_switch_turns_the_agents_channel_on_and_off() {
     request.reply.send(json!({"ok": true, "result": {"from": "window"}})).unwrap();
     assert_eq!(asking.join().unwrap().unwrap()["from"], "window");
 
+    // No server is reachable until the person allows one; then the next request may reach it.
+    assert!(roots.allowed_servers().is_empty(), "no servers by default");
+    let team = ["wss://figcraft.example.com/".to_string()];
+    agents.sync(&settings, &team, &host);
+    assert_eq!(folders.lock().unwrap().allowed_servers(), team, "allowed without a restart");
+    assert!(folders.lock().unwrap().check(&agent_folder.join("a.figcraft"), Access::Write).is_ok(), "still the agent folder");
+    agents.sync(&settings, &[], &host);
+    assert!(folders.lock().unwrap().allowed_servers().is_empty(), "and taken back");
+
     flip.set(false);
-    agents.sync(&settings, &host);
+    agents.sync(&settings, &[], &host);
     assert!(read_connection(&dir).unwrap().is_none(), "the connection file is gone");
     assert!(handed.dropped.load(Ordering::SeqCst), "the stopped link drops the forwarding");
     assert_eq!(agents.status().port, None);
 
     // On again: a new channel and a new file; a closing window removes it.
     flip.set(true);
-    agents.sync(&settings, &host);
+    agents.sync(&settings, &[], &host);
     assert!(read_connection(&dir).unwrap().is_some());
     drop(agents);
     assert!(read_connection(&dir).unwrap().is_none(), "a closing app removes its file");
@@ -139,7 +148,7 @@ fn without_the_flag_nothing_listens() {
     let forward = Box::new(|_, _| -> Option<Box<dyn std::any::Any>> { None });
     let mut agents = Agents::new(Some(dir.clone()), "FigCraft test".into(), AgentSwitch::fixed(false, true), forward);
     let ctx = egui::Context::default();
-    agents.sync(&AgentSettings::default(), &WindowHost::of(&ctx));
+    agents.sync(&AgentSettings::default(), &[], &WindowHost::of(&ctx));
     assert!(agents.status().port.is_none());
     assert!(read_connection(&dir).unwrap().is_none());
     let _ = std::fs::remove_dir_all(&dir);

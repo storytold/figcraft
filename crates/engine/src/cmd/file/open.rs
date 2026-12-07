@@ -15,6 +15,13 @@ pub(super) fn remember(s: &mut Session, path: &str) {
     r.truncate(MAX_RECENT);
 }
 
+/// Take the recent files `drop` picks off the list, noting them as forgotten.
+fn forget(s: &mut Session, drop: impl Fn(&String) -> bool) {
+    let (gone, kept): (Vec<_>, _) = std::mem::take(&mut s.prefs.recent_files).into_iter().partition(|r| drop(r));
+    s.prefs.recent_files = kept;
+    s.prefs.forgotten_recents.extend(gone);
+}
+
 pub(super) fn open_recent(s: &mut Session, p: &Value) -> Result<Value> {
     use crate::file_access::{Access, allow, allowed};
     const CMD: &str = "file.openRecent";
@@ -22,10 +29,10 @@ pub(super) fn open_recent(s: &mut Session, p: &Value) -> Result<Value> {
     // or named: `index` counts the files listed.
     let listed = |r: &String| allowed(r, Access::Read);
     if p.get("clear").and_then(Value::as_bool) == Some(true) {
-        s.prefs.recent_files.retain(|r| !listed(r));
+        forget(s, listed);
     }
     if let Some(gone) = string(p, "remove") {
-        s.prefs.recent_files.retain(|r| *r != gone || !listed(r));
+        forget(s, |r| *r == gone && listed(r));
     }
     let path = match (string(p, "path"), num(p, "index")) {
         (Some(path), _) => {
@@ -40,7 +47,7 @@ pub(super) fn open_recent(s: &mut Session, p: &Value) -> Result<Value> {
     };
     if let Some(path) = path {
         if !crate::file_access::exists(&path) {
-            s.prefs.recent_files.retain(|r| *r != path);
+            forget(s, |r| *r == path);
             return Err(bad(CMD, format!("{path} no longer exists")));
         }
         return open(s, &json!({"path": path, "higherFigLimits": boolean(p, "higherFigLimits").unwrap_or(false)}));
@@ -144,6 +151,9 @@ pub(super) fn refresh(s: &mut Session, p: &Value) -> Result<Value> {
     let mut errors = Vec::new();
     let mut replacements = Vec::new();
     let mut failures = Vec::new();
+    let mut conflicts = Vec::new();
+    let mut conflict_messages = Vec::new();
+    let mut new_conflicts = Vec::new();
     for i in 0..s.docs.len() {
         let Some(ds) = s.docs.get(i) else { continue };
         let (Some(path), Some(was)) = (&ds.path, &ds.on_disk) else {
@@ -166,18 +176,33 @@ pub(super) fn refresh(s: &mut Session, p: &Value) -> Result<Value> {
         };
         if stamp == *was {
             failures.push((i, None));
+            conflicts.push((i, None));
             continue;
         }
         let previous = ds.refresh_failure.as_ref().filter(|f| f.path == *path && f.stamp.as_ref() == Some(&stamp));
-        if ds.branch_of.is_some()
+        // Undo/normalisation can copy the saved document without changing its contents.
+        let edited = ds.is_dirty() && (ds.versions_changed || ds.doc != ds.saved_doc);
+        if edited {
+            // Both versions stand: say so, rather than letting a later save be the first notice.
+            let message = format!(
+                "{} changed on disk (another app or figcraft-cli saved it) while it has unsaved changes here, so it wasn't reloaded. Revert to saved to load that version, or Save as to keep this one as well.",
+                file_stem(path)
+            );
+            // The app tells the user once per external save, not on every refresh.
+            if ds.disk_conflict.as_ref() != Some(&stamp) {
+                new_conflicts.push(message.clone());
+            }
+            conflict_messages.push(message);
+            conflicts.push((i, Some(stamp.clone())));
+        }
+        if edited
+            || ds.branch_of.is_some()
             || ds.interaction.is_some()
             || ds.text_edit.is_some()
             || ds.text_preview.is_some()
             || ds.preview.is_some()
             || s.live_of(ds.uid).doc_uid.is_some()
             || s.docs.iter().any(|b| b.branch_of.as_ref().is_some_and(|(uid, _)| *uid == ds.uid))
-            // Undo/normalisation can copy the saved document without changing its contents.
-            || (ds.is_dirty() && (ds.versions_changed || ds.doc != ds.saved_doc))
         {
             // Keep the warning's identity while busy, but never leave an expired deadline that
             // would make the desktop spin. Finishing the edit also triggers another check.
@@ -237,12 +262,20 @@ pub(super) fn refresh(s: &mut Session, p: &Value) -> Result<Value> {
             slot.refresh_failure = failure;
         }
     }
+    for (i, conflict) in conflicts {
+        if let Some(slot) = s.docs.get_mut(i) {
+            slot.disk_conflict = conflict;
+        }
+    }
+    if !new_conflicts.is_empty() {
+        s.message = Some(new_conflicts.join("\n"));
+    }
     for (i, replacement) in replacements {
         if let Some(slot) = s.docs.get_mut(i) {
             *slot = replacement;
         }
     }
-    Ok(json!({"refreshed": refreshed, "errors": errors}))
+    Ok(json!({"refreshed": refreshed, "errors": errors, "conflicts": conflict_messages}))
 }
 
 /// Replace the active tab's document with its file as saved (`file.revert`, `file.open {reload}`).

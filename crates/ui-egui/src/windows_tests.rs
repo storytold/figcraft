@@ -110,6 +110,56 @@ fn windows_hold_tabs_and_close_with_their_files() {
     assert_eq!(app.session.ds().unwrap().doc.name, "A");
 }
 
+/// The viewport builder one main-window frame gives window `id`.
+fn builder_of(ctx: &egui::Context, app: &mut FigApp, id: u64) -> egui::ViewportBuilder {
+    app.before_input(ctx);
+    let mut out = ctx.run_ui(RawInput::default(), |ui| app.ui(ui));
+    out.textures_delta.clear();
+    out.viewport_output.remove(&crate::windows::viewport(id)).expect("the window is shown").builder
+}
+
+/// Asserts another window opens where it is placed and then is never moved or resized by the app
+/// as the person moves it: the place it reports, a frame late and in the points of the screen it
+/// was on, used to go back to it as a move, which fought a drag and, between screens of different
+/// scales, threw the window back across (#1318).
+#[test]
+fn another_window_moved_by_the_person_gets_no_move_or_resize_back() {
+    use egui::{ViewportCommand, pos2, vec2};
+    let mut s = Session::empty();
+    for n in ["A", "B"] {
+        s.execute("file.new", &json!({"name": n})).unwrap();
+    }
+    let ctx = crate::framework::headless_context();
+    ctx.set_embed_viewports(false);
+    let mut app = FigApp::new(s, Box::new(NoServices));
+    frame(&ctx, &mut app, false);
+    let a = app.session.docs[0].uid;
+    let at = crate::restore::Geometry { pos: Some(pos2(300.0, 200.0)), size: vec2(1000.0, 700.0), maximized: false, fullscreen: false };
+    let w = crate::windows::push(&mut app, crate::UiState::default(), at);
+    crate::windows::take_tabs(&mut app, w, &[a], Some(a));
+    let opened = builder_of(&ctx, &mut app, w);
+    assert_eq!((opened.position, opened.inner_size), (at.pos, Some(at.size)), "it opens where it was placed");
+
+    // The person drags it onto another screen, resizes it and maximizes it; the window reports it.
+    let moved = crate::restore::Geometry { pos: Some(pos2(-1500.0, 400.0)), size: vec2(1200.0, 800.0), maximized: true, fullscreen: false };
+    app.windows.list.iter_mut().find(|x| x.id == w).unwrap().geo = moved;
+    for _ in 0..2 {
+        // As eframe does: the change from the window's current builder is what it sends the window.
+        let (sent, recreate) = opened.clone().patch(builder_of(&ctx, &mut app, w));
+        let moves = sent.iter().filter(|c| {
+            matches!(
+                c,
+                ViewportCommand::OuterPosition(_) | ViewportCommand::InnerSize(_) | ViewportCommand::Maximized(_) | ViewportCommand::Fullscreen(_)
+            )
+        });
+        assert_eq!(moves.count(), 0, "no move or resize back: {sent:?}");
+        assert!(!recreate);
+    }
+    // Where it is now is still what the session keeps.
+    let rect = crate::windows::list(&app).as_array().unwrap().iter().find(|x| x["id"] == json!(w)).unwrap()["rect"].clone();
+    assert_eq!(rect, json!([-1500.0, 400.0, 1200.0, 800.0]));
+}
+
 /// Asserts a hidden other window answers edits and inspection in its own file while the main
 /// window keeps its file, and a capture parks with a deadline and times out once.
 #[test]

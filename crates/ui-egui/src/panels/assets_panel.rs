@@ -900,6 +900,10 @@ fn publish_form(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
     }
     let def = library::default_selection(doc, m);
     let mut include: Vec<Value> = Vec::new();
+    // What is unchecked: withdrawn on purpose, which the publish is told, as it refuses to drop
+    // an asset the last version offered that `include` merely leaves out. That version is the
+    // server's for Publish to server, so every unchecked asset goes, offered or not.
+    let mut exclude: Vec<Value> = Vec::new();
     let mut check = |ui: &mut Ui, key: String, default: bool, label: &str| -> bool {
         let on = form.picked.get(&key).copied().unwrap_or(default);
         let mut clicked = false;
@@ -919,6 +923,8 @@ fn publish_form(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
             let name = doc.node(*c).map(|n| n.name.as_str()).unwrap_or_default();
             if check(ui, format!("c{}", c.0), def.components.contains(c), name) {
                 include.push(json!(c.0));
+            } else {
+                exclude.push(json!(c.0));
             }
         }
     }
@@ -928,6 +934,8 @@ fn publish_form(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
             let name = doc.style(s).map(|x| x.name.as_str()).unwrap_or_default();
             if check(ui, format!("s{s}"), def.styles.contains(s), name) {
                 include.push(json!(s));
+            } else {
+                exclude.push(json!(s));
             }
         }
     }
@@ -937,6 +945,8 @@ fn publish_form(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
             let name = doc.variables.collection_by_id(c).map(|x| x.name.as_str()).unwrap_or_default();
             if check(ui, format!("v{c}"), def.collections.contains(c), name) {
                 include.push(json!(c));
+            } else {
+                exclude.push(json!(c));
             }
         }
     }
@@ -979,7 +989,8 @@ fn publish_form(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
         }
         None => {}
     }
-    let params = (publish || to_server).then(|| json!({"description": form.description.clone().unwrap_or(description), "include": include}));
+    let params = (publish || to_server)
+        .then(|| json!({"description": form.description.clone().unwrap_or(description), "include": include, "exclude": exclude}));
     if publish
         && !crate::menus::dev_mode_refuses(app, "library.publish")
         && let Some(r) = params.clone().and_then(|p| app.run("library.publish", p))

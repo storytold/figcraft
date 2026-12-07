@@ -1,12 +1,13 @@
 //! Keyboard shortcuts driven through egui headless: number keys for opacity (two quick digits make
 //! an exact percentage), Shift+0/1/2 zoom, alignment and Shift+E/Shift+D panel keys, Cmd/Ctrl+K on
 //! the canvas and while editing text, text formatting keys while editing, and the hold-Z zoom tool.
-//! Modifiers are Cmd/Alt/Shift only, which mean the same on every platform.
+//! Every binding's keys also reach it as a control channel `ui.input` key on each platform. The
+//! driven modifiers are Cmd/Alt/Shift only, which mean the same on every platform.
 
 use egui::{Event, Key, Modifiers, pos2};
 use figcraft_doc::{NodeId, TextDecoration};
 use figcraft_engine::Session;
-use figcraft_engine::keymap::KEYS;
+use figcraft_engine::keymap::{self, KEYS, Platform};
 use serde_json::json;
 
 use crate::RightTab;
@@ -51,6 +52,23 @@ fn setup() -> (Ui, NodeId, NodeId) {
 fn every_shortcut_reaches_something_the_app_runs() {
     for b in KEYS {
         assert!(crate::menus::available(b.id), "{} is bound but nothing runs it", b.id);
+    }
+}
+
+/// Every binding's own keys, sent as a control channel `ui.input` key, are keys it fires on, on
+/// each platform: on macOS a Cmd shortcut used to arrive with Ctrl held as well, which the exact
+/// comparison there never matched (#2361).
+#[test]
+fn every_shortcuts_keys_sent_as_control_input_reach_it_on_each_platform() {
+    for platform in [Platform::Mac, Platform::Other] {
+        for b in KEYS {
+            for spec in b.keys(platform) {
+                let Some((m, key)) = keymap::parse(spec) else { continue };
+                let event = json!({"key": key, "shift": m.shift, "alt": m.alt, "cmd": m.cmd, "ctrl": m.ctrl});
+                let got = crate::shortcuts::mods(crate::control::synthetic_mods(platform, &event));
+                assert!(keymap::matches(spec, platform, key, got), "{spec} ({}) sent as control input on {platform:?}", b.id);
+            }
+        }
     }
 }
 

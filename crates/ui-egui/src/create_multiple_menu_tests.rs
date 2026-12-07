@@ -56,10 +56,16 @@ fn settle(u: &mut Ui) {
     }
 }
 
+/// The Design panel's component button or its menu's first entry: "Create component", the tooltip
+/// perhaps followed by the shortcut. Not the Properties section's "Create component property".
+fn is_component_button(label: &str) -> bool {
+    label == "Create component" || label.starts_with("Create component  ")
+}
+
 /// The header's component button (its tooltip may carry the shortcut).
 fn click_button(u: &mut Ui) {
     let all = nodes(u);
-    let button = all.iter().find(|n| n.label().is_some_and(|l| l.starts_with("Create component"))).expect("the Design panel's component button");
+    let button = all.iter().find(|n| n.label().is_some_and(is_component_button)).expect("the Design panel's component button");
     click(u, bounds(button).center());
     settle(u);
 }
@@ -112,6 +118,9 @@ fn one_layer_keeps_the_plain_button() {
     assert!(matches!(doc.node(sel[0]).unwrap().kind, NodeKind::Component { .. }));
     assert_eq!(doc.node(sel[0]).unwrap().name, NAMES[0]);
     let _ = ids;
+    // The new component stays selected and has nothing left to create: the button goes (#892).
+    let all = nodes(&mut u);
+    assert!(all.iter().all(|n| !n.label().is_some_and(is_component_button)), "no Create component button on a component");
 }
 
 #[test]
@@ -138,7 +147,7 @@ fn the_third_entry_creates_one_component_set() {
 /// The component button's width in the Design panel: wider with a dropdown chevron beside the icon.
 fn button_width(u: &mut Ui) -> f32 {
     let all = nodes(u);
-    let button = all.iter().find(|n| n.label().is_some_and(|l| l.starts_with("Create component"))).expect("the Design panel's component button");
+    let button = all.iter().find(|n| n.label().is_some_and(is_component_button)).expect("the Design panel's component button");
     bounds(button).width()
 }
 
@@ -160,6 +169,24 @@ fn create_component_set_is_offered_only_where_it_works() {
     u.frame(vec![]);
     click_button(&mut u);
     let all = nodes(&mut u);
-    assert!(all.iter().any(|n| n.label() == Some("Create multiple components")), "the menu is open");
+    // The button and the menu's one entry: wrapping them all in one component still works.
+    assert!(all.iter().filter(|n| n.label().is_some_and(is_component_button)).count() >= 2, "the menu is open");
     assert!(all.iter().all(|n| n.label() != Some("Create component set")), "left out for a selection with a component");
+    // One component per layer would refuse the component (#892): left out too.
+    assert!(all.iter().all(|n| n.label() != Some("Create multiple components")), "left out for a selection with a component");
+}
+
+/// One component or component set selected: the button is gone and there's nothing to create (#892).
+#[test]
+fn no_component_button_for_a_component_or_set() {
+    let (mut u, ids) = frames(2);
+    u.app.session.execute("component.createSet", &json!({"ids": ids})).unwrap();
+    let set = u.app.session.selection()[0];
+    let variant = u.app.session.doc().unwrap().node(set).unwrap().children[0];
+    for (what, pick) in [("set", set), ("variant", variant)] {
+        u.app.session.execute("select.set", &json!({"ids": [pick]})).unwrap();
+        u.frame(vec![]);
+        let all = nodes(&mut u);
+        assert!(all.iter().all(|n| !n.label().is_some_and(is_component_button)), "{what}: no Create component button");
+    }
 }

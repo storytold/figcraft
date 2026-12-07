@@ -13,6 +13,7 @@ pub mod colorpicker;
 pub mod field_math;
 pub mod field_wheel;
 pub mod font_preview;
+pub(crate) mod plugin_tile;
 pub mod style_picker;
 
 pub const ROW_H: f32 = 32.0;
@@ -346,7 +347,7 @@ fn sync_field_owner(ui: &mut Ui, id: Id, current_val: Option<f64>) -> (Option<St
             _ => false,
         };
 
-    let value_changed = editing.is_some() && owner_val.is_some() && owner_val != Some(current_val);
+    let value_changed = editing.is_some() && owner_val.is_some_and(|was| !same_value(was, current_val));
 
     if selection_changed || value_changed {
         ui.data_mut(|d| {
@@ -362,6 +363,15 @@ fn sync_field_owner(ui: &mut Ui, id: Id, current_val: Option<f64>) -> (Option<St
         editing = None;
     }
     (editing, cur_snap)
+}
+
+/// Whether a field still shows the value it had: a layer keeps many values in single precision, so
+/// one the field set reads back off in its last digits (#3048).
+fn same_value(was: Option<f64>, now: Option<f64>) -> bool {
+    match (was, now) {
+        (Some(a), Some(b)) => (a - b).abs() <= 1e-5 * a.abs().max(b.abs()).max(1.0),
+        _ => was == now,
+    }
 }
 
 /// Drop a text field draft when the active selection, document, or string value has changed since the edit began.
@@ -622,7 +632,8 @@ fn number_field_impl(
                 }
             }
             if esc {
-                // Back to what it was: nothing is committed.
+                // Back to what it was: nothing is committed. The Escape ends this edit only.
+                a11y::spend_escape(ui);
                 clear_field_editor(ui, id);
             } else if r.lost_focus() || enter {
                 // Enter, Tab or a click elsewhere commits what was typed (a field left as it was
@@ -843,6 +854,8 @@ fn text_field_in(ui: &mut Ui, id: Id, value: &str, rect: Rect, placeholder: &str
             let enter = !started && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
             if esc {
+                // The Escape ends this edit only (not the popover the field sits in).
+                a11y::spend_escape(ui);
                 clear_field_editor(ui, id);
             } else if r.lost_focus() || enter {
                 out = Some(text);
@@ -1029,13 +1042,7 @@ pub fn dropdown(ui: &mut Ui, label: &str, width: f32, lead: Option<Icon>) -> Res
 /// [`dropdown`] with an icon or a colour dot before the label.
 pub fn dropdown_lead(ui: &mut Ui, label: &str, width: f32, lead: Option<DropLead>) -> Response {
     let t = Tokens::get(ui.ctx());
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, FIELD_H), Sense::click());
-    a11y::combo(&resp, "", label, a11y::menu_open(&resp));
-    let bg = t.field;
-    ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
-    if resp.hovered() {
-        ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, t.field_hover_border), StrokeKind::Inside);
-    }
+    let (rect, resp) = dropdown_frame(ui, label, width);
     let mut x = rect.min.x + 8.0;
     match lead {
         Some(DropLead::Icon(i)) => {
@@ -1053,8 +1060,29 @@ pub fn dropdown_lead(ui: &mut Ui, label: &str, width: f32, lead: Option<DropLead
     let shown = elide(ui, label, rect.max.x - x - 20.0);
     let galley = ui.painter().layout_no_wrap(shown.clone(), regular(11.0), t.text);
     ui.painter().galley(pos2(x, rect.center().y - galley.size().y / 2.0), galley, t.text);
-    icons::paint(ui.painter(), Rect::from_center_size(pos2(rect.max.x - 10.0, rect.center().y), vec2(12.0, 12.0)), Icon::Chevron, t.icon_secondary);
     if shown != label { resp.on_hover_text(label) } else { resp }
+}
+
+/// [`dropdown`] that shows a drawing in place of its label (a width profile's or a brush's shape):
+/// `art` gets the whole label area, so nothing is drawn over it. `label` stays its accessible name
+/// and shows on hover.
+pub fn dropdown_art(ui: &mut Ui, label: &str, width: f32, art: impl FnOnce(&egui::Painter, Rect)) -> Response {
+    let (rect, resp) = dropdown_frame(ui, label, width);
+    art(ui.painter(), Rect::from_min_max(pos2(rect.min.x + 8.0, rect.center().y - 5.0), pos2(rect.max.x - 20.0, rect.center().y + 5.0)));
+    resp.on_hover_text(label)
+}
+
+/// A dropdown's field, hover border and chevron, named `label`; the caller fills the label area.
+fn dropdown_frame(ui: &mut Ui, label: &str, width: f32) -> (Rect, Response) {
+    let t = Tokens::get(ui.ctx());
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, FIELD_H), Sense::click());
+    a11y::combo(&resp, "", label, a11y::menu_open(&resp));
+    ui.painter().rect_filled(rect, CornerRadius::same(5), t.field);
+    if resp.hovered() {
+        ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, t.field_hover_border), StrokeKind::Inside);
+    }
+    icons::paint(ui.painter(), Rect::from_center_size(pos2(rect.max.x - 10.0, rect.center().y), vec2(12.0, 12.0)), Icon::Chevron, t.icon_secondary);
+    (rect, resp)
 }
 
 /// `s` shortened with an ellipsis to fit `max_w` on one line at the UI's 11 px.
@@ -1610,6 +1638,7 @@ pub fn text_field_inline(ui: &mut Ui, id: Id, value: &str, rect: Rect, font: egu
             let enter = !started && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
             if esc {
+                a11y::spend_escape(ui);
                 ui.data_mut(|d| d.remove::<String>(buf_id));
                 ui.memory_mut(|m| m.surrender_focus(te_id));
                 None

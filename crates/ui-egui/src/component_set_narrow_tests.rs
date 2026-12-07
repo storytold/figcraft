@@ -61,6 +61,32 @@ fn a_component_sets_properties_fit_the_narrowest_panel() {
 }
 
 #[test]
+fn the_create_property_menu_offers_boolean_first_and_leaves_the_component_on_its_own() {
+    let mut s = Session::new();
+    let frame = id(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 80, "height": 40, "name": "Button"})).unwrap());
+    let main = id(s.execute("component.create", &json!({"ids": [frame]})).unwrap());
+    s.execute("select.set", &json!({"ids": [main]})).unwrap();
+    let mut u = Ui::new(s);
+    u.ctx.enable_accesskit();
+    let nodes = tree(&mut u);
+    let create = nodes.iter().find(|n| n.label() == Some("Create component property") && n.bounds().is_some()).expect("the create button");
+    click(&mut u, centre(create));
+    let nodes = tree(&mut u);
+    let item =
+        |text| nodes.iter().find(|n| n.role() == Role::MenuItem && n.label() == Some(text) && n.bounds().is_some()).expect("the property menu item");
+    let boolean = item("Boolean");
+    let variant = item("Variant (creates a component set)");
+    assert!(centre(boolean).y < centre(variant).y, "Boolean precedes Variant in the property menu");
+
+    click(&mut u, centre(boolean));
+    let doc = u.app.session.doc().unwrap();
+    let node = doc.node(main).unwrap();
+    assert_eq!(node.name, "Button", "the component keeps its name");
+    assert!(figcraft_engine::components::variant_set(doc, main).is_none(), "the component is still on its own");
+    assert!(figcraft_engine::components::prop_list(doc, main).iter().any(|(_, def)| matches!(def, figcraft_doc::PropDef::Boolean { .. })));
+}
+
+#[test]
 fn the_edit_property_window_renames_a_value_and_adds_one() {
     let (mut u, set, variants) = button_set();
     let nodes = tree(&mut u);

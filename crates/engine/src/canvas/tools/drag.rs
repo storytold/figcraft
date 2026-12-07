@@ -1,6 +1,6 @@
 use super::handles::{
-    SNAP_PX, handle_at, in_quad, label_at, locked_in, on_corner_square, paints_below, resized_box, scale_factor, selection_box, selection_frame,
-    shape_hint, shared_rotation_degrees,
+    SNAP_PX, handle_at, held_sides, in_quad, label_at, locked_in, on_corner_square, paints_below, resized_box, scale_factor, selection_box,
+    selection_frame, shape_hint, shared_rotation_degrees,
 };
 use super::{
     Affine, ArcHandle, ArcHint, Cursor, Document, Gesture, Guide, Handle, ImageScaleMode, LayoutMode, NodeId, NodeKind, PaintKind, Point,
@@ -138,6 +138,11 @@ impl Session {
             }
             _ => target,
         };
+        // A Cmd/Ctrl press on a layer that isn't selected marks out a marquee over it once it
+        // becomes a drag, so a large layer behind others doesn't move (#3050); a click selects
+        // that layer, as a Cmd/Ctrl-click does. A selected layer still moves.
+        let marquee_over = target.filter(|t| ev.cmd && !ev.shift && !ev.alt && label.is_none() && !sel.contains(t));
+        let target = target.filter(|_| marquee_over.is_none());
         match target {
             Some(target) => {
                 // Clicking inside the current selection's box keeps it (drag them all); a click
@@ -210,17 +215,28 @@ impl Session {
                 // out to that frame. Keep the marquee gesture (without a Move interaction), so
                 // dragging here still selects its contents and cannot leave a stale snapshot.
                 let parent = hit.filter(|f| !ev.shift && !ev.cmd && within == Some(*f) && sel.iter().any(|s| doc.is_ancestor(*f, *s)));
+                // A Cmd/Ctrl press on a board's background, or on a layer that isn't selected, picks
+                // it for a click. A marquee that small holds nothing wholly, so it too waits for a
+                // real drag. With Shift the click toggles the board.
+                let board = background_under_cmd;
+                let picked = board.or(marquee_over);
                 if let Some(f) = parent {
                     self.set_selection(vec![f]);
+                } else if let Some(b) = board.filter(|_| ev.shift) {
+                    let mut t: Vec<NodeId> = sel.iter().copied().filter(|s| *s != b).collect();
+                    if t.len() == sel.len() {
+                        t.push(b);
+                    }
+                    self.set_selection(t);
                 } else if !ev.shift {
-                    self.set_selection(background_under_cmd.into_iter().collect());
+                    self.set_selection(picked.into_iter().collect());
                 }
                 self.tool.gesture = Gesture::Marquee {
                     start: ev.p(),
                     additive: ev.shift,
                     base: if ev.shift { sel } else { vec![] },
                     within,
-                    pending_click: parent.is_some(),
+                    pending_click: parent.is_some() || picked.is_some(),
                 };
             }
         }
@@ -256,7 +272,7 @@ impl Session {
             Gesture::Marquee { start, additive, base, within, .. } => {
                 let r = Rect::from_points(*start, ev.p());
                 self.tool.overlay.marquee = Some([r.x0, r.y0, r.x1, r.y1]);
-                // Cmd/Ctrl: the nested layers it touches.
+                // Cmd/Ctrl: the layers wholly inside it, nested ones too.
                 let sel = self.marquee_selection(r, *within, ev.cmd, base, *additive)?;
                 self.set_selection(sel);
                 Ok(())
@@ -567,12 +583,22 @@ impl Session {
         let page = self.page()?;
         let snap = self.ds().map(|d| d.view.snap_objects).unwrap_or(true) && !ev.cmd && !ev.ctrl;
         let ids: Vec<NodeId> = r.nodes.iter().map(|n| n.0).collect();
-        let targets = if snap { Some(Targets::gather(self.doc()?, page, &ids)) } else { None };
+        // In the handle box's own axes (one layer: its local space).
+        let (frame, w0, h0) = r.frame;
+        let image_box = ids.first().filter(|_| ev.cmd && r.single).and_then(|i| self.image_box(*i));
+        // Constrain proportions (Shift, or the node's lock; cropping an image ignores the lock).
+        let locked =
+            r.single && image_box.is_none() && ids.first().and_then(|i| self.doc().ok()?.node(*i).map(|n| n.constrain_proportions)).unwrap_or(false);
+        let keep = ev.shift || locked;
+        // The Scale tool scales what's in a frame along with it, so only a resize snaps to it.
+        let targets = match (snap, scale_tool) {
+            (false, _) => None,
+            (true, true) => Some(Targets::gather(self.doc()?, page, &ids)),
+            (true, false) => Some(Targets::gather_for_resize(self.doc()?, page, &ids, held_sides(r.handle, w0, h0, keep, ev.alt))),
+        };
         let mut p = ev.p();
         let mut guides = Vec::new();
         let _ = start;
-        // In the handle box's own axes (one layer: its local space).
-        let (frame, w0, h0) = r.frame;
         // The pixel grid: an upright box's dragged sides land on whole pixels (the Scale tool
         // scales by the factor as dragged). Snapping to layers comes after, so it wins on the axes
         // it snaps.
@@ -621,11 +647,6 @@ impl Session {
             self.tool.overlay.guides = guides;
             return Ok(());
         }
-        let image_box = ids.first().filter(|_| ev.cmd && r.single).and_then(|i| self.image_box(*i));
-        // Constrain proportions (Shift, or the node's lock; cropping an image ignores the lock).
-        let locked =
-            r.single && image_box.is_none() && ids.first().and_then(|i| self.doc().ok()?.node(*i).map(|n| n.constrain_proportions)).unwrap_or(false);
-        let keep = ev.shift || locked;
         let resized = resized_box(r.handle, q, w0, h0, keep, ev.alt);
         let (x0, y0, x1, y1) = match image_box {
             Some(image) => within_the_image(resized, image, (w0, h0), keep),

@@ -328,3 +328,38 @@ fn a_page_switch_does_not_keep_the_drags_base_render_as_the_pages_image() {
     assert!(!u.app.canvas.has_texture(), "so coming back shows no image until the render lands");
     u.button(p + vec2(30.0, 10.0), false);
 }
+
+#[test]
+fn a_layer_dragged_under_one_drawn_above_it_keeps_the_stacking_order() {
+    // #3051: the sprite draws above everything, so it stands aside where the layer meets one above it.
+    let (mut u, f, p) = frame_with_child(false);
+    u.app.run("shape.rectangle", json!({"x": 450, "y": 100, "width": 100, "height": 200}));
+    u.app.run("select.set", json!({"ids": [f]}));
+    settle(&mut u);
+    start_drag(&mut u, p);
+    assert_eq!(u.app.canvas.submitted_skip(), Some(&[f][..]), "clear of the layer above: the sprite");
+    // Far enough right that the frame (300 wide, ending at 400) lies under the layer above.
+    let under = u.app.to_screen(350.0 + 150.0, 250.0);
+    let above = egui::Rect::from_two_pos(u.app.to_screen(450.0, 100.0), u.app.to_screen(550.0, 300.0));
+    let clear_of_it = |u: &Ui| u.app.canvas.sprite_rect(&u.app).is_none_or(|r| !r.intersects(above));
+    u.frame(vec![Event::PointerMoved(under)]);
+    assert_eq!(u.app.canvas.submitted_skip(), Some(&[][..]), "under it: the canvas draws the page in order");
+    assert!(clear_of_it(&u), "until that render shows, the sprite waits where it was, not over the layer above");
+    u.frame(vec![Event::PointerMoved(under + vec2(4.0, 0.0))]);
+    assert_eq!(u.app.canvas.submitted_skip(), Some(&[][..]), "not started again in this gesture");
+    assert!(clear_of_it(&u));
+    u.button(under, false);
+}
+
+#[test]
+fn a_layer_already_under_one_drawn_above_it_drags_without_a_sprite() {
+    let (mut u, f, p) = frame_with_child(false);
+    u.app.run("shape.rectangle", json!({"x": 380, "y": 100, "width": 100, "height": 200}));
+    u.app.run("select.set", json!({"ids": [f]}));
+    settle(&mut u);
+    u.button(p, true);
+    drag_frames(&mut u, p, 4);
+    assert!(u.app.canvas.sprite_rect(&u.app).is_none());
+    assert_eq!(u.app.canvas.submitted_skip(), Some(&[][..]));
+    u.button(p + vec2(30.0, 10.0), false);
+}

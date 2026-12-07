@@ -181,6 +181,68 @@ fn a_long_table_creates_from_its_top_and_shows_the_new_row() {
     assert!(on_screen(field), "the new row being named is scrolled into view at {field:?}");
 }
 
+/// A collection of many modes, its table scrolled sideways to the last mode: a variable made from
+/// the button above the table scrolls back to its name field, which is narrower than the row.
+#[test]
+fn a_new_variable_in_a_table_scrolled_sideways_shows_its_name_field() {
+    let mut s = Session::new();
+    s.execute("variable.createCollection", &json!({"name": "Theme"})).unwrap();
+    for i in 0..20 {
+        s.execute("variable.addMode", &json!({"collection": "Theme", "name": format!("m{i}")})).unwrap();
+    }
+    for i in 0..5 {
+        s.execute("variable.create", &json!({"collection": "Theme", "name": format!("space/v{i}"), "type": "number", "value": 1})).unwrap();
+    }
+    let mut u = Ui::new(s);
+    u.app.ui.variables = Some(Default::default());
+    settle(&mut u);
+    let w = u.ctx.memory(|m| m.area_rect(egui::Id::unique("variables_window"))).expect("the variables window is open");
+    let x_of = |u: &mut Ui, s: &str| {
+        texts(&flat(&u.frame_output(vec![]).shapes)).into_iter().find(|(t, ..)| t == s).map(|(_, at, size)| (at + size / 2.0).x)
+    };
+    let at = leftmost(&mut u, "v0");
+    let top = texts(&flat(&u.frame_output(vec![]).shapes))
+        .into_iter()
+        .filter(|(t, ..)| t == "+ Create variable")
+        .map(|(_, at, size)| at + size / 2.0)
+        .min_by(|a, b| a.y.total_cmp(&b.y))
+        .expect("a create button above the table");
+
+    // Scroll the table to its right end.
+    let wheel = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        source: egui::MouseWheelSource::Unknown,
+        delta: egui::vec2(-20_000.0, 0.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: Modifiers::NONE,
+    };
+    u.frame(vec![Event::PointerMoved(Pos2::new(at.x + 300.0, at.y)), wheel]);
+    // The wheel scrolls smoothly, over many frames: let it come to rest.
+    let mut last = None;
+    for _ in 0..400 {
+        settle(&mut u);
+        let now = x_of(&mut u, "Name");
+        if now == last {
+            break;
+        }
+        last = now;
+    }
+    let scrolled = x_of(&mut u, "v0");
+    assert!(scrolled.is_none_or(|x| x < w.min.x), "the names are scrolled out of view: v0 at {scrolled:?}, window {w:?}");
+
+    click(&mut u, top, PointerButton::Primary);
+    let number = text_center(&flat(&u.frame_output(vec![]).shapes), "Number");
+    click(&mut u, number, PointerButton::Primary);
+    // The scroll is animated.
+    for _ in 0..4 {
+        settle(&mut u);
+    }
+    let field = x_of(&mut u, "Number");
+    assert!(field.is_some_and(|x| w.x_range().contains(x)), "the name field at {field:?} is in the window {w:?}");
+    type_and_enter(&mut u, "first");
+    assert!(names(&u).contains(&"first".to_string()), "{:?}", names(&u));
+}
+
 /// At the window's narrowest, the search field gives way: + Create variable above the table sits
 /// whole beside the sort dropdown, inside the window.
 #[test]

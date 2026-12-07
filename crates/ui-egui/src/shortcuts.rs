@@ -172,18 +172,21 @@ pub(crate) fn handle_input(
     // An image-only clipboard brings no paste event with text: the desktop shell sends an image
     // paste event instead, and in the browser it's the key press that pastes.
     let paste_event = events.iter().any(|e| matches!(e, Event::Paste(_)));
-    let paste_key = events.iter().any(|e| matches!(e, Event::Key { key: Key::V, pressed: true, repeat: false, modifiers, .. } if modifiers.command && v_binding(*modifiers) == Some("edit.paste")));
+    let paste_key = events.iter().any(|e| matches!(e, Event::Key { key: Key::V, pressed: true, repeat: false, modifiers, .. } if modifiers.command && cmd_binding(Key::V, *modifiers) == Some("edit.paste")));
     if paste.image || (paste_key && !paste_event) {
         crate::menus::paste(app, None, None);
     }
+    let c_key = events.iter().any(|e| matches!(e, Event::Key { key: Key::C, pressed: true, modifiers, .. } if modifiers.command));
     let now = ctx.input(|i| i.time);
     for ev in &events {
         match ev {
-            // egui-winit sends Cmd/Ctrl+C as a copy event whatever Alt does, so Copy properties
-            // (Alt+Cmd/Ctrl+C) arrives here and never as a key.
+            // A copy event can come with Alt or Shift held (Copy properties, Copy as PNG/SVG): the
+            // keymap picks the command, unless the key press came too and already ran it.
             Event::Copy => {
-                let props = ctx.input(|i| i.modifiers.alt);
-                crate::menus::invoke(app, if props { "edit.copyProperties" } else { "edit.copy" });
+                let id = cmd_binding(Key::C, ctx.input(|i| i.modifiers)).unwrap_or("edit.copy");
+                if id == "edit.copy" || !c_key {
+                    crate::menus::invoke(app, id);
+                }
             }
             Event::Cut => cut(app, ctx.input(|i| i.modifiers)),
             Event::Paste(text) if !paste.drop_text => crate::menus::paste(app, Some(text), None),
@@ -374,10 +377,11 @@ pub(crate) fn release_field_for_save(response: &egui::Response) {
     }
 }
 
-/// The command Cmd/Ctrl+V runs with `m` held too: `edit.paste`, `edit.pasteOver` (Shift),
-/// `edit.pasteProperties` (Alt), or `None` for a chord nothing is bound to. The keymap decides.
-fn v_binding(m: Modifiers) -> Option<&'static str> {
-    lookup(keymap::Context::Canvas, Key::V, Some(Key::V), Modifiers { command: true, ..m }).map(|b| b.id)
+/// The command Cmd/Ctrl+`key` runs with `m` held too (for V: `edit.paste`, `edit.pasteOver` with
+/// Shift, `edit.pasteProperties` with Alt), or `None` for a chord nothing is bound to. The keymap
+/// decides.
+fn cmd_binding(key: Key, m: Modifiers) -> Option<&'static str> {
+    lookup(keymap::Context::Canvas, key, Some(key), Modifiers { command: true, ..m }).map(|b| b.id)
 }
 
 /// What this frame's paste events ask for ([`paste_events`]).
@@ -404,7 +408,7 @@ pub fn paste_events(app: &mut FigApp, ctx: &Context) -> PasteEvents {
             match ev {
                 Event::ModifiersChanged(m) => *held = *m,
                 // Without Cmd/Ctrl held it's another paste key (Shift+Insert, a Paste key).
-                Event::Paste(_) if held.command => out.drop_text |= v_binding(*held) != Some("edit.paste"),
+                Event::Paste(_) if held.command => out.drop_text |= cmd_binding(Key::V, *held) != Some("edit.paste"),
                 Event::PasteImage(_) => out.image = true,
                 // Keys let go in another window never come back as releases.
                 Event::WindowFocused(false) => *held = Modifiers::NONE,
@@ -465,6 +469,10 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
     }
     // And the auto layout's settings popover, unless one of its dropdowns takes this Escape.
     if key == Key::Escape && !egui::Popup::is_any_open(ctx) && crate::layout_panel::close_settings(app) {
+        return true;
+    }
+    // And the stroke's advanced settings popover, the same way.
+    if key == Key::Escape && !egui::Popup::is_any_open(ctx) && crate::right::close_stroke_settings(app) {
         return true;
     }
     // A fill, stroke or effect row highlighted in the Design panel: Escape lets it go, before the

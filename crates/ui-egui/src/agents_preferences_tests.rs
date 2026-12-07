@@ -34,7 +34,7 @@ fn the_agent_settings_are_offered_with_the_suites_flag() {
     with_agents(&mut h, true);
     let shapes = agents_window(&mut h);
     assert!(h.app.ui.agent_settings);
-    for label in ["Control Port", "Folder agents can open from", "Folder agents can save to"] {
+    for label in ["Control Port", "Folder agents can open from", "Folder agents can save to", "Servers agents can reach"] {
         let Some((_, p, size)) = texts(&shapes).into_iter().find(|(t, _, _)| t == label) else { panic!("{label}") };
         assert!(p.y >= 0.0 && p.y + size.y <= 900.0, "{label} is on screen: {p:?}");
     }
@@ -55,4 +55,33 @@ fn a_folder_typed_on_the_agent_settings_is_kept() {
     h.frames(2);
     assert_eq!(h.app.session.prefs.agents.write_root, "C:/work");
     assert!(h.app.session.prefs.agents.read_root.is_empty(), "only the field typed in changed");
+}
+
+// A server typed on the page is allowed to agents (`pref.agents` `allowedServers`); a key is refused.
+#[test]
+fn a_server_typed_on_the_agent_settings_is_allowed() {
+    let (mut h, _) = Harness::new();
+    with_agents(&mut h, true);
+    let shapes = agents_window(&mut h);
+    h.click(text_center(&shapes, "One ws:// or wss:// address per line, without a key"));
+    h.frame(vec![Event::Text("wss://figcraft.example.com/".into())]);
+    // Clicking away commits the field.
+    h.click(text_center(&shapes, "Servers agents can reach"));
+    h.frames(2);
+    assert_eq!(h.app.session.prefs.agent_servers, ["wss://figcraft.example.com/"]);
+    assert!(h.app.session.prefs.agents.write_root.is_empty(), "the folders stay as they were");
+}
+
+// A list the command refuses stays in the field to be corrected, and the saved list is unchanged.
+#[test]
+fn a_refused_server_list_stays_in_the_field() {
+    let (mut h, _) = Harness::new();
+    with_agents(&mut h, true);
+    let shapes = agents_window(&mut h);
+    h.click(text_center(&shapes, "One ws:// or wss:// address per line, without a key"));
+    h.frame(vec![Event::Text("https://figcraft.example.com/".into())]);
+    h.click(text_center(&shapes, "Servers agents can reach"));
+    let shapes = h.frames(2);
+    assert!(h.app.session.prefs.agent_servers.is_empty(), "nothing is allowed");
+    assert!(has_text(&shapes, "https://figcraft.example.com/"), "the refused text is still there to fix");
 }

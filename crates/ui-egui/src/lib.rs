@@ -87,6 +87,8 @@ mod image_double_click_tests;
 #[cfg(test)]
 mod ink_bar_pens_tests;
 #[cfg(test)]
+mod publish_withdraw_tests;
+#[cfg(test)]
 mod scrollbar_tests;
 #[cfg(test)]
 mod theme_startup_tests;
@@ -272,6 +274,8 @@ mod menu_overflow_tests;
 #[cfg(test)]
 mod menu_scroll_tests;
 #[cfg(test)]
+mod mind_map_handle_ui_tests;
+#[cfg(test)]
 mod mirror_tests;
 #[cfg(test)]
 mod missing_fonts_tests;
@@ -382,6 +386,8 @@ mod shortcuts_tests;
 #[cfg(test)]
 mod stroke_row_tests;
 #[cfg(test)]
+mod stroke_settings_tests;
+#[cfg(test)]
 mod style_folder_rename_tests;
 #[cfg(test)]
 mod style_props_tests;
@@ -409,6 +415,8 @@ mod unconnected_library_tests;
 mod usage_summary_tests;
 #[cfg(test)]
 mod variable_picker_tests;
+#[cfg(test)]
+mod variables_drag_tests;
 #[cfg(test)]
 mod variables_export_ui_tests;
 #[cfg(test)]
@@ -468,6 +476,7 @@ pub use canvas::guides;
 pub use canvas::handles;
 pub use canvas::live_text;
 pub use canvas::measure_overlay;
+pub use canvas::mind_handles;
 pub use canvas::proto_canvas;
 pub use canvas::render_worker;
 use canvas::selection_spacing;
@@ -752,6 +761,12 @@ pub struct UiState {
     pub layout_settings: Option<layout_panel::Settings>,
     pub layout_settings_button: Option<egui::Rect>,
     pub layout_settings_anchor: Option<f32>,
+    /// The Stroke section's advanced settings popover (style, width profile, join, brush), the
+    /// stroke row's dots button that toggles it (its rect as drawn this frame) and the top it
+    /// opened at.
+    pub stroke_settings: Option<right::StrokeSettings>,
+    pub stroke_settings_button: Option<egui::Rect>,
+    pub stroke_settings_anchor: Option<f32>,
     /// The style picker shows colour styles as a grid of swatches.
     pub style_grid: bool,
     /// Style folders closed in the style picker.
@@ -948,6 +963,9 @@ impl Default for UiState {
             layout_settings: None,
             layout_settings_button: None,
             layout_settings_anchor: None,
+            stroke_settings: None,
+            stroke_settings_button: None,
+            stroke_settings_anchor: None,
             style_grid: false,
             style_folds: BTreeSet::new(),
             text_preview: None,
