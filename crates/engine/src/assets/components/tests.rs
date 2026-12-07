@@ -1017,3 +1017,44 @@ fn an_absolutely_positioned_variants_copy_is_placed_off_it_in_an_auto_layout_set
     assert!(c.x0 >= b.x1 || c.y0 >= b.y1, "out of the flow like its variant, but not on top of it");
     healthy(&s);
 }
+
+#[test]
+fn return_to_instance_goes_back_until_something_else_is_selected() {
+    let mut s = Session::new();
+    let f = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 60, "name": "Button"})));
+    let main = idv(&ex(&mut s, "component.create", json!({"ids": [f]})));
+    let kit = s.page().unwrap();
+    let screens = idv(&ex(&mut s, "page.add", json!({"name": "Screens"})));
+    let inst = idv(&ex(&mut s, "instance.create", json!({"component": main, "x": 900, "y": 700})));
+    let refused = |s: &mut Session| matches!(s.execute("component.returnToInstance", &json!({})), Err(EngineError::Disabled(_, _)));
+    assert!(refused(&mut s), "nothing to return to before Go to main component");
+
+    ex(&mut s, "component.goToMain", json!({"id": inst}));
+    assert_eq!((s.page().unwrap(), s.ds().unwrap().selection.clone()), (kit, vec![main]));
+    assert!(s.can_return_to_instance());
+    let r = ex(&mut s, "component.returnToInstance", json!({}));
+    assert_eq!(idv(&r), inst);
+    let ds = s.ds().unwrap();
+    assert_eq!((ds.page, ds.selection.clone()), (screens, vec![inst]), "back on the instance's page, the instance selected");
+    let shown = ds.doc.world_bounds(inst).unwrap().center();
+    assert_eq!((ds.view.cx, ds.view.cy), (shown.x, shown.y), "zoomed to the instance");
+    assert!(refused(&mut s), "the way back is used once");
+
+    // Selecting something else ends it, even when the main is selected again.
+    ex(&mut s, "component.goToMain", json!({"id": inst}));
+    ex(&mut s, "select.none", json!({}));
+    ex(&mut s, "select.set", json!({"ids": [main]}));
+    assert!(refused(&mut s), "another selection ends the way back");
+
+    // So does going to another page and coming back.
+    ex(&mut s, "component.goToMain", json!({"id": inst}));
+    ex(&mut s, "page.select", json!({"id": screens}));
+    ex(&mut s, "page.select", json!({"id": kit}));
+    ex(&mut s, "select.set", json!({"ids": [main]}));
+    assert!(refused(&mut s), "another page ends the way back");
+
+    // An instance deleted since has nowhere to go back to.
+    ex(&mut s, "component.goToMain", json!({"id": inst}));
+    ex(&mut s, "edit.delete", json!({"ids": [inst]}));
+    assert!(refused(&mut s), "the instance is gone");
+}

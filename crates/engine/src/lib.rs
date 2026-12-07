@@ -187,6 +187,9 @@ pub struct Session {
     pub agent: Option<String>,
     /// Where an attached AI agent last worked ([`Session::agent_presence_at`]): display only.
     pub agent_presence: Option<agent::AgentPresence>,
+    /// The instance "Go to main component" came from, while the main it went to is still the
+    /// selection there (`component.returnToInstance`).
+    pub(crate) return_point: Option<cmd::component::ReturnPoint>,
 }
 
 impl Default for Session {

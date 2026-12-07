@@ -224,7 +224,38 @@ fn main_toolbar(app: &mut FigApp, ui: &mut Ui, canvas: Rect, t: &Tokens, board: 
     }
     ui.set_clip_rect(outer_clip);
     crate::canvas::ink_bar::show(app, ui, rect);
+    return_button(app, ui, rect, t);
     help_button(app, ui, canvas, rect, t);
+}
+
+/// "Return to instance" above the toolbar pill at `pill`, after Go to main component while the main
+/// is still the selection (`component.returnToInstance`): back to the instance, selected and zoomed
+/// to. Not while the ink bar or a tool flyout has that place.
+fn return_button(app: &mut FigApp, ui: &Ui, pill: Rect, t: &Tokens) {
+    let tool = app.session.tool.tool;
+    let ink_bar = tool == ToolId::Eraser || app.session.tool.ink(tool).is_some();
+    if ink_bar || app.ui.tool_flyout.is_some() || !app.session.can_return_to_instance() {
+        return;
+    }
+    let label = tr("Return to instance");
+    let back = egui::Area::new(egui::Id::unique("return_to_instance"))
+        .order(egui::Order::Middle)
+        .pivot(Align2::CENTER_BOTTOM)
+        .fixed_pos(pos2(pill.center().x, pill.min.y - 8.0))
+        .show(ui.ctx(), |ui| {
+            egui::Frame::NONE
+                .fill(t.panel)
+                .stroke(Stroke::new(1.0, t.border))
+                .corner_radius(CornerRadius::same(8))
+                .shadow(egui::epaint::Shadow { offset: [0, 2], blur: 12, spread: 0, color: t.shadow })
+                .inner_margin(egui::Margin::same(6))
+                .show(ui, |ui| crate::widgets::button(ui, label, false, true))
+                .inner
+        });
+    a11y::area(&mut app.ui.nav, Region::Toolbar, back.response.rect);
+    if back.inner.clicked() {
+        app.run("component.returnToInstance", json!({}));
+    }
 }
 
 /// How far the buttons of a pill `width` wide drawn at `rect` are scrolled: wider than the pill (a

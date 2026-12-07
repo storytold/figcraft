@@ -125,6 +125,8 @@ impl Session {
             Ok(_) => {
                 self.after_command(spec, before);
                 self.apply_view_prefs();
+                // A command that selected something else or went elsewhere ends the way back.
+                self.can_return_to_instance();
                 // A save brought in from another app (`image.syncEdits`) is no command of the user's to repeat.
                 if spec.history && id != "edit.repeat" && id != "image.syncEdits" {
                     self.last_command = Some((id.to_string(), params.clone()));
