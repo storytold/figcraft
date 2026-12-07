@@ -426,6 +426,61 @@ fn template_pictures_load_in_a_mirrored_grid() {
     }
 }
 
+/// Click `p` with the primary button.
+fn click_at(u: &mut Ui, p: egui::Pos2) {
+    u.button(p, true);
+    u.button(p, false);
+    u.frame(vec![]);
+}
+
+/// The Templates section's kind filter reads from the right when mirrored ("All" at its right
+/// end, the kinds to its left), and a click picks the option under it in both directions.
+#[test]
+fn the_template_kind_filter_mirrors() {
+    use crate::home::Section;
+    use figcraft_engine::templates::Kind;
+    let first = Kind::ALL[0];
+    let shapes = |mirrored: bool| {
+        let mut u = Ui::new(Session::empty());
+        u.app.ui.mirrored = mirrored;
+        u.app.ui.home_view.section = Section::Templates;
+        for _ in 0..4 {
+            u.frame(vec![]);
+        }
+        let s = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
+        (u, s)
+    };
+    let ((_, english), (mut u, mirrored)) = (shapes(false), shapes(true));
+    assert_texts_mirrored(&english, &mirrored, 240.0..=WINDOW_W, &["All", first.label()]);
+    let at = |s: &[egui::Shape], t: &str| text_rects(s, t).into_iter().find(|r| r.center().x < WINDOW_W - 240.0).expect(t).center();
+    assert!(at(&english, "All").x < at(&english, first.label()).x, "English: All first, from the left");
+    assert!(at(&mirrored, "All").x > at(&mirrored, first.label()).x, "mirrored: All first, from the right");
+    click_at(&mut u, at(&mirrored, first.label()));
+    assert_eq!(u.app.ui.home_view.kind, Some(first), "the click picks the kind under it");
+    click_at(&mut u, at(&mirrored, "All"));
+    assert_eq!(u.app.ui.home_view.kind, None);
+}
+
+/// The recent files' grid-or-list buttons run from the right when mirrored (grid at the right
+/// end, list to its left), each as far from the window's right edge as from its left in English,
+/// and a click on one shows that view.
+#[test]
+fn the_recent_files_view_buttons_mirror() {
+    use egui::accesskit::Role;
+    let mut at = Vec::new();
+    for mirrored in [false, true] {
+        let (mut u, _) = recent_files(mirrored, false);
+        let grid = crate::panel_width_tests::control(&mut u, Role::Button, "Show as grid").expect("the grid button");
+        let list = crate::panel_width_tests::control(&mut u, Role::Button, "Show as list").expect("the list button");
+        assert_eq!(grid.x > list.x, mirrored, "mirrored: {mirrored}, grid at {grid:?}, list at {list:?}");
+        click_at(&mut u, list);
+        assert_eq!(u.app.inspect()["homeRecents"]["view"], "list", "mirrored: {mirrored}, the list button shows the list");
+        at.push((grid, list));
+    }
+    let ((en_grid, en_list), (rtl_grid, rtl_list)) = (at[0], at[1]);
+    assert!((en_grid.x - (WINDOW_W - rtl_grid.x)).abs() <= 1.0 && (en_list.x - (WINDOW_W - rtl_list.x)).abs() <= 1.0, "{at:?}");
+}
+
 /// The home screen's recent files, as cards or as a list.
 fn recent_files(mirrored: bool, list: bool) -> (Ui, Vec<egui::Shape>) {
     let (mut u, _, _) = crate::home_recents_tests::home(&format!("mirror-{mirrored}-{list}"));

@@ -1211,10 +1211,22 @@ fn elide_with(ui: &Ui, s: &str, max_w: f32, font: egui::FontId, shortened: impl 
     if fit == 0 { "…".into() } else { shortened(&chars, fit) }
 }
 
-/// A row of icon buttons; returns the index clicked.
+/// A row of icon buttons; returns the index clicked. The order stays as given in a mirrored
+/// window (alignment and direction buttons point where they act).
 pub fn segmented(ui: &mut Ui, items: &[(Icon, &str)], active: Option<usize>, cell: f32) -> Option<usize> {
+    segmented_icons(ui, items, active, cell, false)
+}
+
+/// [`segmented`] for options that read as a list (a view as a grid or a list): in a right-to-left
+/// window the first is at the right end. The index clicked is the option's, as given.
+pub fn segmented_mirroring(ui: &mut Ui, items: &[(Icon, &str)], active: Option<usize>, cell: f32) -> Option<usize> {
+    let mirror = rtl(ui);
+    segmented_icons(ui, items, active, cell, mirror)
+}
+
+fn segmented_icons(ui: &mut Ui, items: &[(Icon, &str)], active: Option<usize>, cell: f32, mirror: bool) -> Option<usize> {
     let names: Vec<&str> = items.iter().map(|(_, tip)| *tip).collect();
-    segments(ui, &names, active, cell, true, |ui, r, i, on, t| {
+    segments(ui, &names, active, cell, true, mirror, |ui, r, i, on, t| {
         if let Some((icon, _)) = items.get(i) {
             icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(14.0, 14.0)), *icon, if on { t.icon } else { t.icon_secondary });
         }
@@ -1224,8 +1236,19 @@ pub fn segmented(ui: &mut Ui, items: &[(Icon, &str)], active: Option<usize>, cel
 /// A choice between a few labelled options across the available width (the active one raised);
 /// returns the index clicked. A label too long for its cell ends with an ellipsis.
 pub fn segmented_text(ui: &mut Ui, labels: &[&str], active: usize) -> Option<usize> {
+    segmented_labels(ui, labels, active, false)
+}
+
+/// [`segmented_text`] whose options run from the right in a right-to-left window (the first at
+/// the right end); the index clicked is the option's, as given.
+pub fn segmented_text_mirroring(ui: &mut Ui, labels: &[&str], active: usize) -> Option<usize> {
+    let mirror = rtl(ui);
+    segmented_labels(ui, labels, active, mirror)
+}
+
+fn segmented_labels(ui: &mut Ui, labels: &[&str], active: usize, mirror: bool) -> Option<usize> {
     let cell = (ui.available_width() / labels.len().max(1) as f32).floor();
-    segments(ui, labels, Some(active), cell, false, |ui, r, i, on, t| {
+    segments(ui, labels, Some(active), cell, false, mirror, |ui, r, i, on, t| {
         let label = labels.get(i).copied().unwrap_or_default();
         let font = if on { semibold(11.0) } else { regular(11.0) };
         let shown = elide_font(ui, label, r.width() - 12.0, font.clone());
@@ -1234,13 +1257,15 @@ pub fn segmented_text(ui: &mut Ui, labels: &[&str], active: usize) -> Option<usi
 }
 
 /// The cells of a segmented control, each `cell` wide and named by `names` (shown on hover when
-/// `tips`), drawn by `paint(ui, cell, index, active, tokens)`; returns the index clicked.
+/// `tips`), drawn by `paint(ui, cell, index, active, tokens)`; returns the index clicked. With
+/// `mirror`, the cells run from the control's right end.
 fn segments(
     ui: &mut Ui,
     names: &[&str],
     active: Option<usize>,
     cell: f32,
     tips: bool,
+    mirror: bool,
     paint: impl Fn(&Ui, Rect, usize, bool, &Tokens),
 ) -> Option<usize> {
     let t = Tokens::get(ui.ctx());
@@ -1249,7 +1274,7 @@ fn segments(
     ui.painter().rect_filled(rect, CornerRadius::same(5), t.field);
     let mut out = None;
     for (i, name) in names.iter().enumerate() {
-        let r = Rect::from_min_size(pos2(rect.min.x + i as f32 * cell, rect.min.y), vec2(cell, FIELD_H));
+        let r = flip_rect(mirror, rect, Rect::from_min_size(pos2(rect.min.x + i as f32 * cell, rect.min.y), vec2(cell, FIELD_H)));
         let mut resp = ui.interact(r, ui.scope_id().with(("seg", i, *name)), Sense::click());
         if tips {
             resp = resp.on_hover_text(*name);

@@ -570,7 +570,7 @@ fn templates(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
         let active = app.ui.home_view.kind.and_then(|k| Kind::ALL.iter().position(|x| *x == k)).map_or(0, |i| i + 1);
         ui.scope(|ui| {
             ui.set_max_width((labels.len() as f32 * 124.0).min(ui.available_width()));
-            if let Some(i) = widgets::segmented_text(ui, &labels, active) {
+            if let Some(i) = widgets::segmented_text_mirroring(ui, &labels, active) {
                 app.ui.home_view.kind = i.checked_sub(1).and_then(|i| Kind::ALL.get(i).copied());
             }
         });

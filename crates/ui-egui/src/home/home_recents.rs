@@ -653,7 +653,7 @@ fn toolbar(ui: &mut Ui, t: &Tokens, view: View, sort: Sort, with_created: bool) 
     let toggle = flip(toggle_ltr);
     ui.scope_builder(egui::UiBuilder::new().max_rect(toggle), |ui| {
         let active = Some(if view == View::Grid { 0 } else { 1 });
-        match widgets::segmented(ui, &[(Icon::ViewGrid, tr("Show as grid")), (Icon::ViewList, tr("Show as list"))], active, 28.0) {
+        match widgets::segmented_mirroring(ui, &[(Icon::ViewGrid, tr("Show as grid")), (Icon::ViewList, tr("Show as list"))], active, 28.0) {
             Some(0) if view != View::Grid => action = Some(Action::View(View::Grid)),
             Some(1) if view != View::List => action = Some(Action::View(View::List)),
             _ => {}
