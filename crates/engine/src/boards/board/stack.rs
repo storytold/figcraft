@@ -61,6 +61,11 @@ fn badge_of(doc: &Document, id: NodeId) -> Option<NodeId> {
         .find(|c| doc.node(*c).is_some_and(|k| k.board.is_none() && k.name == BADGE && matches!(k.kind, NodeKind::Frame)))
 }
 
+/// The number on badge `badge`: its first text layer.
+fn badge_text(doc: &Document, badge: NodeId) -> Option<NodeId> {
+    doc.node(badge)?.children.iter().copied().find(|c| doc.node(*c).is_some_and(|k| matches!(k.kind, NodeKind::Text(_))))
+}
+
 /// Whether `id` lies in a component instance, whose layers follow their main component (a stack
 /// made there would be undone by it).
 fn in_instance(doc: &Document, id: NodeId) -> bool {
@@ -137,7 +142,7 @@ fn set_badge(doc: &mut Document, stack: NodeId, count: usize, size: (f64, f64)) 
     if doc.node(stack).and_then(|n| n.children.last()) != Some(&badge) {
         doc.place(badge, stack, usize::MAX)?;
     }
-    let Some(text) = doc.node(badge).and_then(|n| n.children.first().copied()) else { return Ok(()) };
+    let Some(text) = badge_text(doc, badge) else { return Ok(()) };
     let count = count.to_string();
     if let Some(n) = doc.node_mut(text)
         && let NodeKind::Text(td) = &mut n.kind
@@ -165,7 +170,12 @@ fn set_badge(doc: &mut Document, stack: NodeId, count: usize, size: (f64, f64)) 
 /// place on the page, so laying the stack out, dissolving or spreading it never deletes it.
 fn evict_strays(doc: &mut Document, id: NodeId) -> Result<()> {
     let badge = badge_of(doc, id);
-    let strays: Vec<NodeId> = doc.get(id)?.children.iter().copied().filter(|c| Some(*c) != badge && !is_sticky(doc, *c)).collect();
+    let mut strays: Vec<NodeId> = doc.get(id)?.children.iter().copied().filter(|c| Some(*c) != badge && !is_sticky(doc, *c)).collect();
+    // The badge holds its count and nothing else.
+    if let Some(b) = badge {
+        let text = badge_text(doc, b);
+        strays.extend(doc.get(b)?.children.iter().copied().filter(|c| Some(*c) != text));
+    }
     let Some(parent) = doc.get(id)?.parent.filter(|_| !strays.is_empty()) else { return Ok(()) };
     for c in strays {
         let at = doc.index_in_parent(id).map(|i| i + 1);

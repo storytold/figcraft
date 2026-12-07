@@ -329,11 +329,11 @@ fn board_stack_counts_the_whole_stack_its_first_sticky_is_in() {
     assert_eq!(out["count"].as_u64(), Some(STACK_MAX as u64));
 }
 
-/// A rectangle put straight into stack `k`, as a peer's edit or an old file could leave it (no
-/// command, so no normalize pass has seen it yet).
-fn stray_in(s: &mut Session, k: NodeId) -> NodeId {
+/// A rectangle put straight into `parent` (a stack or its badge), as a peer's edit or an old file
+/// could leave it (no command, so no normalize pass has seen it yet).
+fn stray_in(s: &mut Session, parent: NodeId) -> NodeId {
     let doc = s.doc_mut().unwrap();
-    let r = doc.create(k, NodeKind::Rectangle, "Stray", 20.0, 30.0, 10.0, 10.0).unwrap();
+    let r = doc.create(parent, NodeKind::Rectangle, "Stray", 20.0, 30.0, 10.0, 10.0).unwrap();
     doc.take_dirty();
     r
 }
@@ -366,5 +366,36 @@ fn a_stack_holds_only_stickies_and_never_takes_other_layers_with_it() {
     let out = s.execute("board.spreadStack", &json!({"id": k})).unwrap();
     assert!(!s.doc().unwrap().contains(k));
     assert_eq!(out["ids"].as_array().unwrap().len(), 3);
+    assert_eq!(node(&s, stray).parent, Some(page), "the layer stays");
+}
+
+#[test]
+fn a_stacks_badge_holds_only_its_count() {
+    let mut s = board();
+    let ids = (0..3).map(|i| sticky(&mut s, f64::from(i) * 400.0, 0.0)).collect::<Vec<_>>();
+    let k = id(&s.execute("board.stack", &json!({"ids": ids})).unwrap(), "id");
+    let page = s.page().unwrap();
+    let badge = *node(&s, k).children.last().unwrap();
+
+    // Moved into the badge by command, even under its number, a layer goes back out, in place.
+    let r = id(&s.execute("node.create", &json!({"type": "rectangle", "x": 40, "y": 40, "width": 10, "height": 10})).unwrap(), "id");
+    let was = bx(&s, r);
+    s.execute("node.reparent", &json!({"ids": [r], "parent": badge, "index": 0})).unwrap();
+    assert_eq!((node(&s, r).parent, bx(&s, r)), (Some(page), was), "out of the badge, in place");
+    assert_eq!(count_shown(&s, k), "3", "the badge still counts");
+    second_pass_is_a_no_op(&s);
+
+    // A layer found in the badge stays when the stack dissolves.
+    let stray = stray_in(&mut s, badge);
+    let at = bx(&s, stray);
+    s.execute("edit.delete", &json!({"ids": [ids[1], ids[2]]})).unwrap();
+    assert!(stacks(&s).is_empty(), "the stack goes");
+    assert_eq!((node(&s, stray).parent, bx(&s, stray)), (Some(page), at), "the layer stays, in place");
+
+    // And when it is spread.
+    s.execute("edit.undo", &json!({})).unwrap();
+    let stray = stray_in(&mut s, badge);
+    s.execute("board.spreadStack", &json!({"id": k})).unwrap();
+    assert!(!s.doc().unwrap().contains(k));
     assert_eq!(node(&s, stray).parent, Some(page), "the layer stays");
 }
