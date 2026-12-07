@@ -84,19 +84,17 @@ const SHAPE: Group = Group::tools(
 );
 const TEXT: Group = Group::tools("text", tr_noop("Text"), &[(ToolId::Text, Icon::Text), (ToolId::TextOnPath, Icon::TextOnPath)]);
 const COMMENT: Group = Group::tools("comment", tr_noop("Comment"), &[(ToolId::Comment, Icon::Comment)]);
+const PEN: Group = Group::tools(
+    "pen",
+    tr_noop("Drawing tools"),
+    &[(ToolId::Pen, Icon::Pen), (ToolId::Pencil, Icon::Pencil), (ToolId::ShapeBuilder, Icon::ShapeBuilder)],
+);
 
-const GROUPS: &[Group] = &[
-    MOVE,
-    FRAME,
-    SHAPE,
-    Group::tools(
-        "pen",
-        tr_noop("Drawing tools"),
-        &[(ToolId::Pen, Icon::Pen), (ToolId::Pencil, Icon::Pencil), (ToolId::ShapeBuilder, Icon::ShapeBuilder)],
-    ),
-    TEXT,
-    COMMENT,
-];
+const GROUPS: &[Group] = &[MOVE, FRAME, SHAPE, PEN, TEXT, COMMENT];
+
+/// Developer Mode's toolbar: the design file's, with the Annotation tool after Comment.
+const DEV_GROUPS: &[Group] =
+    &[MOVE, FRAME, SHAPE, PEN, TEXT, COMMENT, Group::tools("annotation", tr_noop("Annotation"), &[(ToolId::Annotation, Icon::Annotate)])];
 
 /// Draw mode's toolbar: the drawing tools each a button of their own right after Move, one click
 /// apart instead of behind a flyout.
@@ -172,6 +170,8 @@ fn groups_for(app: &FigApp, board: bool) -> &'static [Group] {
         BOARD_GROUPS
     } else if drawing(app) {
         DRAW_GROUPS
+    } else if app.ui.right_tab == crate::RightTab::Inspect {
+        DEV_GROUPS
     } else {
         GROUPS
     }
@@ -744,7 +744,7 @@ mod tests {
     #[test]
     fn the_pill_is_as_wide_as_its_items() {
         let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(1400.0, 800.0));
-        for (groups, board) in [(GROUPS, false), (BOARD_GROUPS, true)] {
+        for (groups, board) in [(GROUPS, false), (DEV_GROUPS, false), (BOARD_GROUPS, true)] {
             let pill = pill_rect(canvas, main_width(groups, board));
             let mut x = pill.min.x + PAD;
             for g in groups {
@@ -794,7 +794,7 @@ mod tests {
             assert_eq!(mark.len(), 1, "one width at {ppp}×: {mark:?}");
             assert_eq!(widths(ppp, Icon::Chevron, CARET), mark, "caret at {ppp}×");
             assert_eq!(widths(ppp, Icon::Code, GLYPH), mark, "mode mark at {ppp}×");
-            for icon in [Icon::Frame, Icon::Text] {
+            for icon in [Icon::Frame, Icon::Text, Icon::Annotate] {
                 assert_eq!(widths(ppp, icon, GLYPH), mark, "{icon:?} at {ppp}×");
             }
         }
