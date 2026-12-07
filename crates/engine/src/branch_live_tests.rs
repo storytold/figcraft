@@ -566,3 +566,60 @@ fn a_history_too_large_for_one_message_comes_back_whole_after_a_reconnect() {
     assert_eq!(branch_history(room.s(1), &id), want, "nothing the server keeps goes missing");
     assert_eq!(branch_history(room.s(0), &id), want);
 }
+
+/// The ids in branch `id`'s history as `s` has it.
+fn branch_ids(s: &Session, id: &str) -> Vec<String> {
+    branch_versions(s, id).into_iter().map(|v| v.id).collect()
+}
+
+/// Ada's branch with one version holding a long layer name (its diff from the base is large),
+/// while the branch itself is back to the short name.
+fn branch_with_a_large_version(room: &mut Room) -> String {
+    let (f, _) = frame_and_rect(room.server.document());
+    let id = ok(room.s(0), "branch.create", json!({"name": "Large"}))["id"].as_str().unwrap().to_string();
+    ok(room.s(0), "node.set", json!({"id": f, "props": {"name": "x".repeat(2_500)}}));
+    ok(room.s(0), "file.saveVersion", json!({"name": "Big"}));
+    ok(room.s(0), "node.set", json!({"id": f, "props": {"name": "Short"}}));
+    room.settle();
+    id
+}
+
+#[test]
+fn a_rename_that_would_outgrow_a_message_is_refused_and_the_version_survives_a_reconnect() {
+    let limits = figcraft_collab::Limits { max_message_bytes: 4_000, ..figcraft_collab::Limits::default() };
+    let mut room = Room::new_with_limits(base(), 2, 71, limits);
+    room.settle();
+    let id = branch_with_a_large_version(&mut room);
+    let want = branch_ids(room.s(0), &id);
+    assert_eq!(branch_ids(room.s(1), &id), want);
+    ok(room.s(0), "version.rename", json!({"index": 1, "name": "Big", "description": "d".repeat(2_000)}));
+    room.settle();
+    assert!(room.s(0).message.as_deref().is_some_and(|m| m.contains("size limit")), "{:?}", room.s(0).message);
+    for i in [1, 0] {
+        room.disconnect(i);
+        room.reconnect(i);
+        room.settle();
+    }
+    assert_eq!(branch_ids(room.s(0), &id), want, "nothing the server keeps goes missing");
+    assert_eq!(branch_ids(room.s(1), &id), want);
+}
+
+#[test]
+fn versions_too_large_for_a_lowered_limit_stay_with_everyone_after_a_restart() {
+    let mut room = Room::new(base(), 2, 73);
+    room.settle();
+    let id = branch_with_a_large_version(&mut room);
+    ok(room.s(0), "file.saveVersion", json!({"name": "Small"}));
+    room.settle();
+    let want = branch_ids(room.s(0), &id);
+    assert_eq!(want.len(), 3);
+    assert_eq!(branch_ids(room.s(1), &id), want);
+    // The operator lowers the limit below the large version's size.
+    room.limits.max_message_bytes = 2_000;
+    room.restart();
+    room.settle();
+    assert_eq!(branch_ids(room.s(0), &id), want);
+    assert_eq!(branch_ids(room.s(1), &id), want);
+    let kept = room.server.state().unwrap();
+    assert_eq!(kept.branch_versions[0].versions.len(), 3, "the server didn't lose it either");
+}

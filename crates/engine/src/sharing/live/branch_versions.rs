@@ -40,6 +40,8 @@ pub(super) struct KnownHistory {
     base_rev: u64,
     /// The parts of a history still coming in.
     incoming: Vec<SharedVersion>,
+    /// Of those, the ones the server sent by name only (see [`BranchVersionEvent::History`]).
+    withheld: BTreeSet<String>,
 }
 
 impl KnownHistory {
@@ -217,18 +219,21 @@ impl Session {
                     for h in live.branch_histories.values_mut() {
                         h.synced = false;
                         h.incoming.clear();
+                        h.withheld.clear();
                     }
                 }
             }
-            BranchVersionEvent::History { branch, base_rev, versions, done } => {
+            BranchVersionEvent::History { branch, base_rev, versions, withheld, done } => {
                 let Some(h) = self.live.sessions.get_mut(&session_id).map(|l| l.branch_histories.entry(branch.clone()).or_default()) else {
                     return;
                 };
                 h.incoming.extend(versions);
+                h.withheld.extend(withheld);
                 if done {
                     h.base_rev = base_rev;
                     let versions = std::mem::take(&mut h.incoming);
-                    self.install_history(session_id, main_uid, &branch, &versions);
+                    let withheld = std::mem::take(&mut h.withheld);
+                    self.install_history(session_id, main_uid, &branch, &versions, &withheld);
                 }
             }
             BranchVersionEvent::Saved { branch, author, version } => {
@@ -302,7 +307,9 @@ impl Session {
 
     /// The server's history of branch `branch`, after a (re)join. Versions saved, renamed or
     /// deleted here while away from the session go out again; what others did meanwhile comes in.
-    fn install_history(&mut self, session_id: SessionId, main_uid: u64, branch: &str, versions: &[SharedVersion]) {
+    /// A `withheld` version (sent by name only) stays as this client has it; one it doesn't have
+    /// isn't known here, so it is never deleted for everyone for being missing here.
+    fn install_history(&mut self, session_id: SessionId, main_uid: u64, branch: &str, versions: &[SharedVersion], withheld: &BTreeSet<String>) {
         let Some(h) = self.live.sessions.get(&session_id).and_then(|l| l.branch_histories.get(branch)) else { return };
         let Some(base) = h.base.as_ref() else { return };
         // What the server confirmed before: what was only sent may never have arrived.
@@ -310,9 +317,13 @@ impl Session {
         let mut list = Vec::new();
         let mut confirmed = Vec::new();
         for sv in versions {
+            let here = local.iter().find(|v| v.id == sv.id);
+            if withheld.contains(&sv.id) && here.is_none() && h.confirmed(&sv.id).is_none() {
+                continue;
+            }
             confirmed.push((sv.id.clone(), sv.name.clone(), sv.description.clone()));
             let before = h.confirmed(&sv.id);
-            match (before, local.iter().find(|v| v.id == sv.id)) {
+            match (before, here) {
                 // Deleted here while away: the deletion goes out.
                 (Some(_), None) => {}
                 // Renamed here while away (and not by others): the new name goes out.

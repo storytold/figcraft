@@ -1090,11 +1090,14 @@ pub enum BranchVersionEvent {
     Ready,
     /// A shared branch's whole history, oldest first, after `Ready`: as many messages per branch
     /// as it takes to stay within the message size limit, the last one `done`. `base_rev`: the
-    /// revision of the base its diffs are from (what the next `Save` names).
+    /// revision of the base its diffs are from (what the next `Save` names). `withheld`: versions
+    /// the server keeps but can't send within the limit (it was lowered since they were saved),
+    /// listed in `versions` by name with an empty diff: a client keeps its own copy.
     History {
         branch: String,
         base_rev: u64,
         versions: Vec<SharedVersion>,
+        withheld: Vec<String>,
         done: bool,
     },
     Saved {

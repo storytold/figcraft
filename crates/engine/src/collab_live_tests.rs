@@ -36,7 +36,8 @@ pub(crate) struct Room {
     pub(crate) server: Server,
     people: Vec<Person>,
     rng: Rng,
-    limits: Limits,
+    /// What the server runs with (a [`restart`](Self::restart) takes changes to it).
+    pub(crate) limits: Limits,
 }
 
 fn welcome_of(out: &[Outgoing], id: u32) -> ServerMsg {

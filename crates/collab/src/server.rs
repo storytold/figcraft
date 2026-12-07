@@ -1246,7 +1246,7 @@ impl Server {
         candidate.base_rev = candidate.rev;
         // Every version still goes out in a message of its own from the new base: a history is
         // sent whole, never cut short.
-        if !candidate.versions.iter().all(|v| wire_version(&candidate, v).is_some_and(|w| self.version_fits(&candidate, w))) {
+        if !candidate.versions.iter().all(|v| wire_version(&candidate, v).is_some_and(|w| self.version_fits(&candidate, &w))) {
             return self.branch_reject(from, id, "a version in the branch's history would exceed the session's message size limit");
         }
         candidate.deleted.extend(deleted);
@@ -1285,37 +1285,57 @@ impl Server {
         self.broadcast_branch(None, BranchEvent::State { id: id.to_string(), author: from, rev, status })
     }
 
-    /// Whether version `v` of branch `b` goes out in a message of its own.
-    fn version_fits(&self, b: &BranchData, v: SharedVersion) -> bool {
-        let msg = BranchVersionEvent::History { branch: b.id.clone(), base_rev: b.base_rev, versions: vec![v], done: true };
-        crate::message::encode(&ServerMsg::BranchVersion(Box::new(msg))).is_ok_and(|enc| enc.len() <= self.limits.max_message_bytes)
+    /// The bytes a history message of branch `b` has for its versions: the limit less an empty
+    /// part, its base revision at its widest and the most its lists' length prefixes can grow, so
+    /// the room never shrinks after a version was let in.
+    fn version_room(&self, b: &BranchData) -> usize {
+        let empty = BranchVersionEvent::History { branch: b.id.clone(), base_rev: u64::MAX, versions: Vec::new(), withheld: Vec::new(), done: true };
+        let empty = crate::message::encode(&ServerMsg::BranchVersion(Box::new(empty))).map_or(usize::MAX, |e| e.len());
+        self.limits.max_message_bytes.saturating_sub(empty.saturating_add(2 * LIST_PREFIX))
+    }
+
+    /// Whether version `v` of branch `b` goes out in a history message: the one rule saves,
+    /// renames, updates from main and [`history_messages`](Self::history_messages) share.
+    fn version_fits(&self, b: &BranchData, v: &SharedVersion) -> bool {
+        encoded_len(v) <= self.version_room(b)
     }
 
     /// Branch `b`'s whole history for a joining client, in as many messages as it takes to stay
-    /// within the message size limit (at least one, the last `done`). Saves and updates from main
-    /// keep every version small enough for a message of its own; one that isn't (the limit was
-    /// lowered since) is left out.
+    /// within the message size limit (at least one, the last `done`). Saves, renames and updates
+    /// from main keep every version within [`version_fits`](Self::version_fits); one that isn't
+    /// (the limit was lowered since) goes by name only, `withheld`, never left out.
     fn history_messages(&self, b: &BranchData) -> Vec<BranchVersionEvent> {
-        let chunk =
-            |versions: Vec<SharedVersion>, done: bool| BranchVersionEvent::History { branch: b.id.clone(), base_rev: b.base_rev, versions, done };
-        let empty = crate::message::encode(&ServerMsg::BranchVersion(Box::new(chunk(Vec::new(), true)))).map_or(usize::MAX, |e| e.len());
-        // A list's length prefix grows by at most a few bytes.
-        let room = self.limits.max_message_bytes.saturating_sub(empty.saturating_add(4));
+        let chunk = |versions: Vec<SharedVersion>, withheld: Vec<String>, done: bool| BranchVersionEvent::History {
+            branch: b.id.clone(),
+            base_rev: b.base_rev,
+            versions,
+            withheld,
+            done,
+        };
+        let room = self.version_room(b);
         let mut out = Vec::new();
-        let (mut current, mut used) = (Vec::new(), 0usize);
-        for v in wire_versions(b) {
-            let n = crate::message::encode(&v).map_or(usize::MAX, |e| e.len());
-            if n > room {
-                continue;
-            }
-            if used + n > room {
-                out.push(chunk(std::mem::take(&mut current), false));
+        let (mut versions, mut withheld, mut used) = (Vec::new(), Vec::new(), 0usize);
+        for data in &b.versions {
+            let (v, held, n) = match wire_version(b, data) {
+                Some(v) if encoded_len(&v) <= room => {
+                    let n = encoded_len(&v);
+                    (v, None, n)
+                }
+                _ => {
+                    let v = name_only(data);
+                    let n = encoded_len(&v).saturating_add(encoded_len(&v.id));
+                    (v, Some(data.id.clone()), n)
+                }
+            };
+            if used.saturating_add(n) > room && !versions.is_empty() {
+                out.push(chunk(std::mem::take(&mut versions), std::mem::take(&mut withheld), false));
                 used = 0;
             }
-            used += n;
-            current.push(v);
+            used = used.saturating_add(n);
+            versions.push(v);
+            withheld.extend(held);
         }
-        out.push(chunk(current, true));
+        out.push(chunk(versions, withheld, true));
         out
     }
 
@@ -1352,6 +1372,16 @@ impl Server {
                     return self.version_reject(from, &branch, &id, "a version name can't be empty");
                 }
                 let description = clean_version_text(&description, MAX_SHARED_VERSION_DESCRIPTION, true);
+                let Some(b) = self.branches.get(bi) else { return Vec::new() };
+                let Some(mut renamed) = b.versions.iter().find(|v| v.id == id).cloned() else {
+                    return self.version_reject(from, &branch, &id, "no such version in the branch's history");
+                };
+                (renamed.name, renamed.description) = (name.clone(), description.clone());
+                // A longer name or description mustn't push the version out of the history sent to
+                // whoever joins next.
+                if !wire_version(b, &renamed).is_some_and(|w| self.version_fits(b, &w)) {
+                    return self.version_reject(from, &branch, &id, "the version would exceed the session's message size limit");
+                }
                 let Some(v) = self.branches.get_mut(bi).and_then(|b| b.versions.iter_mut().find(|v| v.id == id)) else {
                     return self.version_reject(from, &branch, &id, "no such version in the branch's history");
                 };
@@ -1421,7 +1451,7 @@ impl Server {
         let Some(wire) = wire_version(b, &data) else {
             return reject("the version couldn't be encoded");
         };
-        if !self.version_fits(b, wire.clone()) {
+        if !self.version_fits(b, &wire) {
             return reject("the version would exceed the session's message size limit");
         }
         let branch = b.id.clone();
@@ -1520,6 +1550,19 @@ fn wire_version(b: &BranchData, v: &VersionData) -> Option<SharedVersion> {
         auto: v.auto,
         diff: diff(&b.base, v.doc.document()).ok()?.changes,
     })
+}
+
+/// Version `v` by name only (a withheld version in a history message).
+fn name_only(v: &VersionData) -> SharedVersion {
+    SharedVersion { id: v.id.clone(), name: v.name.clone(), description: v.description.clone(), time: v.time, auto: v.auto, diff: Vec::new() }
+}
+
+/// The most a list's length prefix can grow as items go in (a varint of a `usize`).
+const LIST_PREFIX: usize = 10;
+
+/// The bytes `v` takes in a message.
+fn encoded_len<T: Serialize>(v: &T) -> usize {
+    crate::message::encode(v).map_or(usize::MAX, |e| e.len())
 }
 
 fn clean_version_text(text: &str, max: usize, lines: bool) -> String {

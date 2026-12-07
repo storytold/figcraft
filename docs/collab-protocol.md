@@ -132,9 +132,13 @@ fit FigCraft's architecture:
   from main that moved the base, and the sender makes it again from the new base. Other refusals
   (view or comment link, unknown branch or version, a full history of `MAX_SHARED_VERSIONS`, 100,
   a version that would bring in ids from another client's space or not fit in a message of its
-  own) come back as `Rejected` to the sender only, whose version then stays on their computer. An
-  update from main that would make a version too large for a message of its own is refused, so a
-  history is always sent whole. Histories persist in `SessionState::branch_versions` and the
+  own) come back as `Rejected` to the sender only, whose version then stays on their computer. A
+  `Rename` whose name or description would make the version too large, and an update from main
+  that would make one too large, are refused the same way: saves, renames, updates from main and
+  the batching of `History` all measure a version's encoded size against one room, so a history
+  is always sent whole. A version that no longer fits anyway (the server restarted with a lower
+  limit) is still sent by name with an empty diff and listed in `History`'s `withheld`; clients
+  that hold it keep their own copy, and none treats it as deleted. Histories persist in `SessionState::branch_versions` and the
   journal (`Journal::BranchVersionSave` / `BranchVersionRename` / `BranchVersionDelete`;
   `figcraft-server` falls back to decoding snapshots saved without them). A branch edit may bring
   back layers and entries that one of the branch's versions holds (restoring it). Versions saved,

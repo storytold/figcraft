@@ -153,6 +153,63 @@ fn a_version_made_from_an_older_base_is_sent_again() {
     assert!(!rejected(&outs), "made from the base the server holds");
 }
 
+/// A history message's parts for client `to`: each part's names, its withheld ids and `done`.
+fn history_parts(outs: &[Outgoing], to: u32) -> Vec<(Vec<String>, Vec<String>, bool)> {
+    outs.iter()
+        .filter_map(|o| match o {
+            Outgoing::To(t, ServerMsg::BranchVersion(ev)) if *t == to => match ev.as_ref() {
+                BranchVersionEvent::History { versions, withheld, done, .. } => {
+                    Some((versions.iter().map(|v| v.name.clone()).collect(), withheld.clone(), *done))
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_version_at_the_size_limit_comes_back_whole_and_a_rename_cant_push_it_past() {
+    let (d, _) = doc();
+    let limits = Limits { max_message_bytes: 1_500, ..Limits::default() };
+    let mut server = Server::new(d, "tok", limits);
+    let (a, _) = server.join(hello("Ada")).unwrap();
+    let create = BranchReq::Create { id: "b1".into(), name: "Explore".into(), time: 1, base_seq: 0, base_diff: Vec::new(), head_diff: Vec::new() };
+    server.receive(a, ClientMsg::Branch(Box::new(create)));
+    // The longest description a save takes: one character more is refused.
+    let longest = (0..=2_000)
+        .rev()
+        .find(|n| {
+            let v = SharedVersion { description: "d".repeat(*n), ..version(&format!("v{n}"), "Edge", Vec::new()) };
+            !rejected(&server.receive(a, save("b1", v)))
+        })
+        .unwrap();
+    assert!(longest < 2_000, "the limit, not the description's own cap, decides");
+    let (b, outs) = server.join(hello("Bo")).unwrap();
+    assert_eq!(history_parts(&outs, b), [(vec!["Edge".to_string()], Vec::new(), true)], "sent whole, not withheld");
+    // Its metadata can't grow past what a history message carries.
+    let rename = BranchVersionReq::Rename { branch: "b1".into(), id: format!("v{longest}"), name: "Edge!".into(), description: "d".repeat(longest) };
+    assert!(rejected(&server.receive(a, ClientMsg::BranchVersion(Box::new(rename)))));
+    let (c, outs) = server.join(hello("Cy")).unwrap();
+    assert_eq!(history_parts(&outs, c), [(vec!["Edge".to_string()], Vec::new(), true)]);
+}
+
+#[test]
+fn a_version_too_large_after_the_limit_was_lowered_is_named_not_left_out() {
+    let (mut server, a, _) = with_branch();
+    let v = SharedVersion { description: "d".repeat(1_500), ..version("v1", "Big", Vec::new()) };
+    assert!(!rejected(&server.receive(a, save("b1", v))));
+    server.receive(a, save("b1", version("v2", "Small", Vec::new())));
+    let state = server.state().unwrap();
+    let mut lowered = Server::restore(state, "tok", Limits { max_message_bytes: 1_000, ..Limits::default() }).unwrap();
+    let (b, outs) = lowered.join(hello("Bo")).unwrap();
+    let parts = history_parts(&outs, b);
+    let names: Vec<String> = parts.iter().flat_map(|(n, ..)| n.clone()).collect();
+    let withheld: Vec<String> = parts.iter().flat_map(|(_, w, _)| w.clone()).collect();
+    assert_eq!(names, ["Big", "Small"], "every version the server keeps, in order");
+    assert_eq!(withheld, ["v1"]);
+}
+
 #[test]
 fn a_history_larger_than_one_message_is_sent_whole_in_parts() {
     let (d, _) = doc();
