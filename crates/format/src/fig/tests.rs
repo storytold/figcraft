@@ -11,7 +11,7 @@ use super::*;
 
 /// The fixture schema: `enum Name A B …`, `struct|message Name type field, type field[] …`.
 /// Message field ids count from 1; enum values from 0.
-const SCHEMA: &str = "
+pub(super) const SCHEMA: &str = "
 enum NodeType NONE DOCUMENT CANVAS GROUP FRAME BOOLEAN_OPERATION VECTOR STAR LINE ELLIPSE RECTANGLE REGULAR_POLYGON ROUNDED_RECTANGLE TEXT SLICE SYMBOL INSTANCE STICKY VARIABLE VARIABLE_SET SHAPE_WITH_TEXT CONNECTOR TABLE TABLE_CELL
 enum PaintType SOLID GRADIENT_LINEAR IMAGE EMOJI
 enum ImageScaleMode STRETCH FIT FILL TILE
