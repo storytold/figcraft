@@ -244,3 +244,64 @@ fn a_field_keeps_the_keyboard_over_a_look_at_the_presentation() {
     u.frames(3, Vec::new);
     assert!(!u.ctx.text_edit_focused(), "nothing had the keyboard when the presentation came to the front");
 }
+
+#[test]
+fn the_padding_field_steps_on_after_a_look_at_the_presentation() {
+    // #3108: padding adjusted with the arrows, a look at the presentation, then more arrows.
+    let (mut u, a, ..) = setup();
+    u.run("node.set", json!({"id": a, "props": {"layout": "horizontal", "padding": 10}}));
+    u.run("select.set", json!({"ids": [a]}));
+    let left = |u: &Ui| u.app.session.doc().unwrap().node(a).unwrap().layout.clone().unwrap().padding[3];
+    u.run("proto.present", json!({"start": a}));
+    click(&mut u, FILE_TAB);
+    let p = field(&mut u, "Horizontal padding");
+    click(&mut u, p);
+    arrow_up(&mut u);
+    let stepped = left(&u);
+    assert!(stepped > 10.0);
+    let (tab, _) = present_tab(&u, 1, 0);
+    click(&mut u, tab);
+    assert!(presenting(&u));
+    click(&mut u, FILE_TAB);
+    u.frames(3, Vec::new);
+    arrow_up(&mut u);
+    assert!(left(&u) > stepped, "the arrows go on stepping the padding");
+}
+
+#[test]
+fn a_field_keeps_the_keyboard_over_a_presentation_picked_from_the_overflow_menu() {
+    let (mut u, a, ..) = setup();
+    u.run("proto.present", json!({"start": a}));
+    click(&mut u, FILE_TAB);
+    let mut last = None;
+    for k in 0..8 {
+        let page = id(&u.run("page.add", json!({"name": format!("P{k}")})));
+        u.run("page.select", json!({"id": page}));
+        let f = id(&u.run("node.create", json!({"type": "frame", "x": 0, "y": 0, "width": 200, "height": 200})));
+        u.run("proto.present", json!({"start": f}));
+        click(&mut u, FILE_TAB);
+        last = Some(f);
+    }
+    let f = last.unwrap();
+    u.run("select.set", json!({"ids": [f]}));
+    let width = |u: &Ui| u.app.session.doc().unwrap().world_bounds(f).unwrap().width();
+    let p = field(&mut u, "Width");
+    click(&mut u, p);
+    arrow_up(&mut u);
+    let stepped = width(&u);
+    // The first presentation's tab is on the strip too; its entry is the one in the menu below it.
+    click_label(&mut u, "Open presentations");
+    let all = nodes(&mut u);
+    let entry = all
+        .iter()
+        .filter(|n| n.label().is_some_and(|l| l.trim() == "Untitled - Page 1"))
+        .find(|n| n.bounds().is_some_and(|b| b.y0 > 40.0))
+        .expect("the presentation in the menu");
+    click(&mut u, centre(entry));
+    assert!(presenting(&u));
+    click(&mut u, FILE_TAB);
+    u.frames(3, Vec::new);
+    assert!(u.ctx.text_edit_focused(), "the field has the keyboard again");
+    arrow_up(&mut u);
+    assert!(width(&u) > stepped, "the arrows go on stepping the field");
+}

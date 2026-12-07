@@ -303,13 +303,17 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
 
 /// The field with the keyboard as the latest press began, and its file. The press takes the
 /// keyboard from the field later in its frame, so a click on a presentation tab finds it here.
+/// A press while a menu is open (a pick in the menu of presentations that did not fit) keeps
+/// what the press that opened the menu found.
 fn field_at_press(app: &FigApp, ui: &Ui, presenting: bool) -> Option<(u64, egui::Id)> {
     let key = ui.scope_id().with("field_at_press");
     let ctx = ui.ctx();
     if !presenting && ui.input(|i| i.pointer.any_pressed()) {
         let field = ctx.memory(|m| m.focused()).filter(|_| ctx.text_edit_focused());
-        let found = app.session.ds().ok().map(|d| d.uid).zip(field);
-        ctx.data_mut(|d| d.insert_temp(key, found));
+        if field.is_some() || !egui::Popup::is_any_open(ctx) {
+            let found = app.session.ds().ok().map(|d| d.uid).zip(field);
+            ctx.data_mut(|d| d.insert_temp(key, found));
+        }
     }
     ctx.data(|d| d.get_temp::<Option<(u64, egui::Id)>>(key)).flatten()
 }
