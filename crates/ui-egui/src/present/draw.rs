@@ -1,13 +1,19 @@
 use super::actions::texture_scale;
 use super::layout::{Layout, Place, hotspots};
 use super::transition::{smart_interpolate, transition_frames};
-use super::{ACCENT, Color32, CornerRadius, FLASH_SECS, NodeId, OverlayState, Presenter, Rect, Stroke, StrokeKind, Transition, pos2, vec2};
+use super::{
+    ACCENT, Color32, CornerRadius, FLASH_SECS, NodeId, OverlayState, Pos2, Presenter, Rect, Stroke, StrokeKind, Transition, Vec2, pos2, vec2,
+};
 
 pub(super) fn draw(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Context, l: &Layout, now: f64) {
     let ppp = f64::from(ctx.pixels_per_point());
     let px = l.scale * ppp;
     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-    let to_tex = p.texture(ctx, &l.disp, p.current, px, now);
+    // While Smart Animate plays every frame is rendered from both screens, so the screen it lands
+    // on is only rendered once it is shown: rendered up front, it would hold up the transition's
+    // first frames.
+    let smart = p.anim.as_ref().is_some_and(|a| matches!(a.transition, Transition::SmartAnimate) && (now - a.start) / a.dur.max(1e-3) < 1.0);
+    let to_tex = if smart { None } else { p.texture(ctx, &l.disp, p.current, px, now) };
     // Transition progress.
     let mut drawn = false;
     if let Some(a) = &p.anim {
@@ -19,32 +25,7 @@ pub(super) fn draw(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Conte
             let e = a.easing.eval(raw);
             let from_place = a.from_doc.world_bounds(a.from_frame).map(|fb| Place::centered(fb, l.screen.center(), l.scale));
             if matches!(a.transition, Transition::SmartAnimate) {
-                #[cfg(not(target_arch = "wasm32"))]
-                let t0 = std::time::Instant::now();
-                let tmp = smart_interpolate(&a.from_doc, a.from_frame, &l.disp, p.current, e);
-                let bounds = figcraft_render::export_bounds(&tmp, p.current);
-                if let Some(b) = bounds
-                    && let Some(pix) = figcraft_render::render_node(&tmp, p.current, texture_scale(ctx, b, px))
-                {
-                    let img = crate::render_worker::screen_image(&pix, tmp.color_profile);
-                    let tex = match &mut p.anim_tex {
-                        Some(t) => {
-                            t.set(img, egui::TextureOptions::LINEAR);
-                            t.clone()
-                        }
-                        None => {
-                            let t = ctx.load_texture("present-anim", img, egui::TextureOptions::LINEAR);
-                            p.anim_tex = Some(t.clone());
-                            t
-                        }
-                    };
-                    painter.with_clip_rect(l.screen).image(tex.id(), l.place.rect(b), uv, Color32::WHITE);
-                    drawn = true;
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    p.render_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                }
+                drawn = smart_frame(p, painter, ctx, l, e, now);
             } else if let (Some(ft), Some(to), Some(fp)) = (&a.from_tex, &to_tex, from_place) {
                 let f = transition_frames(a.transition, e as f32);
                 let from_rect = fp.rect(ft.bounds);
@@ -73,6 +54,8 @@ pub(super) fn draw(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Conte
             }
         }
     }
+    // A Smart Animate that couldn't render its frame shows the screen it lands on.
+    let to_tex = if !drawn && smart { p.texture(ctx, &l.disp, p.current, px, now) } else { to_tex };
     if !drawn && let Some(to) = &to_tex {
         let on_clip = painter.with_clip_rect(l.clip);
         // A frame too big for one texture at device scale is drawn from a smaller one: the part in
@@ -93,12 +76,17 @@ pub(super) fn draw(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Conte
             let moving = changed || p.fling.is_some() || p.drag_scroll.is_some() || p.wheel.is_some();
             detail = p.detail_texture(ctx, &l.disp, p.current, px, to.bounds, visible, moving, now);
         }
-        let hole = detail.as_ref().map(|d| l.clip.intersect(l.place.rect(d.bounds)));
+        // One shift for both, so the detail (on the frame texture's pixel grid) stays in line.
+        let base = l.place.rect(to.bounds);
+        let shift = to_pixel(base.min, ppp);
+        let detail = detail.map(|d| (sized(l.place.rect(d.bounds).translate(shift), &d.tex, ppp), d));
+        let hole = detail.as_ref().map(|(r, _)| l.clip.intersect(*r));
+        let whole = sized(base.translate(shift), &to.tex, ppp);
         for part in base_parts(l.clip, hole) {
-            painter.with_clip_rect(part).image(to.tex.id(), l.place.rect(to.bounds), uv, Color32::WHITE);
+            painter.with_clip_rect(part).image(to.tex.id(), whole, uv, Color32::WHITE);
         }
-        if let Some(d) = detail {
-            on_clip.image(d.tex.id(), l.place.rect(d.bounds), uv, Color32::WHITE);
+        if let Some((r, d)) = detail {
+            on_clip.image(d.tex.id(), r, uv, Color32::WHITE);
         }
     }
     // Overlays (each with its background and opening transition); closing ones run it backwards.
@@ -129,7 +117,8 @@ pub(super) fn draw(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Conte
             on_screen.rect_filled(l.screen, CornerRadius::ZERO, c.gamma_multiply(raw as f32));
         }
         if let Some(tex) = p.texture(ctx, &l.disp, *id, px, now) {
-            let r = place.rect(tex.bounds).translate(vec2(orect.width() * f.to_off.0, orect.height() * f.to_off.1));
+            let r = place.rect(tex.bounds);
+            let r = sized(r.translate(to_pixel(r.min, ppp)), &tex.tex, ppp).translate(vec2(orect.width() * f.to_off.0, orect.height() * f.to_off.1));
             on_screen.image(tex.tex.id(), r, uv, Color32::WHITE.gamma_multiply(f.to_alpha));
         }
     }
@@ -145,6 +134,108 @@ pub(super) fn draw(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Conte
         }
         ctx.request_repaint();
     }
+}
+
+/// One frame of a Smart Animate at eased progress `e`, drawn from both screens; whether it drew.
+/// A frame that renders slowly lowers the next ones' resolution, and the transition's clock starts
+/// once its first frame is ready.
+fn smart_frame(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Context, l: &Layout, e: f64, now: f64) -> bool {
+    let Some(a) = &p.anim else { return false };
+    let px = l.scale * f64::from(ctx.pixels_per_point());
+    #[cfg(not(target_arch = "wasm32"))]
+    let t0 = std::time::Instant::now();
+    let tmp = smart_interpolate(&a.from_doc, a.from_frame, &l.disp, p.current, e);
+    let bounds = figcraft_render::export_bounds(&tmp, p.current);
+    // Both screens' layers are rendered every frame: at the full device resolution a heavy pair
+    // takes long enough that a quick motion (a spring settles most of its travel in a fraction of a
+    // second) would show only a frame or two of it. The in-between frames come at the resolution
+    // that renders in time; the screen it lands on is drawn sharp.
+    let detail = p.anim_detail;
+    let mut drawn = false;
+    if let Some(b) = bounds
+        && let Some(pix) = figcraft_render::render_node(&tmp, p.current, texture_scale(ctx, b, px) * detail)
+    {
+        let img = crate::render_worker::screen_image(&pix, tmp.color_profile);
+        #[cfg(test)]
+        p.uploaded.push((None, img.clone()));
+        let tex = match &mut p.anim_tex {
+            Some(t) => {
+                t.set(img, egui::TextureOptions::LINEAR);
+                t.clone()
+            }
+            None => {
+                let t = ctx.load_texture("present-anim", img, egui::TextureOptions::LINEAR);
+                p.anim_tex = Some(t.clone());
+                t
+            }
+        };
+        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        painter.with_clip_rect(l.screen).image(tex.id(), l.place.rect(b), uv, Color32::WHITE);
+        drawn = true;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
+    #[cfg(target_arch = "wasm32")]
+    let ms: Option<f64> = None;
+    #[cfg(test)]
+    let ms = p.anim_cost.map(|cost| cost(detail)).or(ms);
+    if let Some(ms) = ms {
+        p.render_ms = ms;
+        p.anim_detail = next_anim_detail(detail, ms);
+    }
+    // The transition starts once its first frame is ready: the time that frame took (with the work
+    // of the click that started it) would otherwise be cut from the start of the motion, where a
+    // spring moves fastest. A drag sets its own progress.
+    if let Some(a) = p.anim.as_mut()
+        && !a.shown
+    {
+        a.shown = true;
+        if a.follow.is_none()
+            && let Some(ms) = ms
+        {
+            a.start = now + ms / 1000.0;
+        }
+    }
+    drawn
+}
+
+/// Milliseconds a smart-animate frame may take to build and render, so the transition plays at
+/// close to the display's rate with room left for the rest of the frame.
+pub(super) const ANIM_FRAME_MS: f64 = 12.0;
+
+/// The lowest fraction of the device resolution a smart-animate frame is rendered at.
+pub(super) const ANIM_DETAIL_MIN: f64 = 0.4;
+
+/// The resolution (a fraction of the device's) for the next smart-animate frame, after one at
+/// `detail` took `ms`: the rendered area follows the time, so the side scales with its square
+/// root towards [`ANIM_FRAME_MS`], never past the device resolution nor below
+/// [`ANIM_DETAIL_MIN`]. A frame with no usable time keeps `detail`.
+///
+/// Only the rasterising shrinks with the resolution: building the in-between screen (matching
+/// and tweening the layers) costs the same at any size. When that work alone, or the work left at
+/// the floor, is over the budget, the resolution stays at the floor and the frames come less
+/// often than the display's rate; the motion still plays in real time, in fewer steps.
+pub(super) fn next_anim_detail(detail: f64, ms: f64) -> f64 {
+    let detail = if detail.is_finite() { detail.clamp(ANIM_DETAIL_MIN, 1.0) } else { 1.0 };
+    if !ms.is_finite() || ms <= 0.0 {
+        return detail;
+    }
+    (detail * (ANIM_FRAME_MS / ms).sqrt()).clamp(ANIM_DETAIL_MIN, 1.0)
+}
+
+/// How far `at` is from the nearest device pixel.
+fn to_pixel(at: Pos2, ppp: f64) -> Vec2 {
+    let ppp = ppp as f32;
+    (at.to_vec2() * ppp).round() / ppp - at.to_vec2()
+}
+
+/// `r` at the size of texture `tex` when that holds one pixel per device pixel (its sides round
+/// up), so drawn from a whole device pixel linear filtering copies its pixels instead of blending
+/// neighbours, as the canvas does (#3049). Else `r` (a capped texture).
+fn sized(r: Rect, tex: &egui::TextureHandle, ppp: f64) -> Rect {
+    let size = tex.size_vec2() / ppp as f32;
+    let over = (size - r.size()) * ppp as f32;
+    if over.min_elem() > -1e-3 && over.max_elem() < 1.0 { Rect::from_min_size(r.min, size) } else { r }
 }
 
 /// The parts of `clip` outside `hole` (up to four disjoint rectangles; `clip` itself with no hole).
