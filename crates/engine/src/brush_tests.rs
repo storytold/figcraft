@@ -97,7 +97,6 @@ fn the_pencil_records_pressure_and_its_brush() {
     assert_eq!(n.stroke.brush.as_ref().map(|b| b.preset.as_str()), Some("taper"));
     // A mouse (no pressure) draws a plain uniform stroke.
     s.execute("tool.pencilBrush", &json!({"preset": null})).unwrap();
-    s.execute("edit.selectAll", &json!({})).ok();
     let before = s.doc().unwrap().nodes().count();
     s.pointer(&PointerEvent::at(PointerKind::Down, 0.0, 200.0, 1.0)).unwrap();
     s.pointer(&PointerEvent::at(PointerKind::Move, 50.0, 220.0, 1.0)).unwrap();

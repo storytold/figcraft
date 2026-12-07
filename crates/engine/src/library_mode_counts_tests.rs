@@ -109,3 +109,48 @@ fn duplicating_counts_the_modes_content_sets_and_an_instance_counts_its_own() {
     ex(&mut s, "edit.duplicate", json!({}));
     assert_eq!((inserted(&s, &dark), layers(&s, &lib, &dark)), (4, 4));
 }
+
+/// A local Panel whose Content frame is a slot, and an instance of it: the instance and its copy
+/// of the slot.
+fn panel(s: &mut Session) -> (NodeId, NodeId) {
+    let f = idv(&ex(s, "frame.create", json!({"x": 0, "y": 500, "width": 200, "height": 100, "name": "Panel"})));
+    let content = idv(&ex(s, "frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 100, "parent": f.0, "name": "Content"})));
+    let main = idv(&ex(s, "component.create", json!({"ids": [f.0]})));
+    ex(s, "component.makeSlot", json!({"id": content.0}));
+    let i = idv(&ex(s, "instance.create", json!({"component": main.0, "x": 0, "y": 700})));
+    let slot = s.doc().unwrap().node(i).unwrap().children[0];
+    (i, slot)
+}
+
+#[test]
+fn an_instance_placed_in_a_slots_content_counts_on_its_own() {
+    let (mut s, lib, _, dark) = user();
+    let (i, slot) = panel(&mut s);
+    let chip = idv(&ex(&mut s, "frame.create", json!({"x": 400, "y": 0, "width": 40, "height": 20, "name": "Chip"})));
+    let chip = idv(&ex(&mut s, "component.create", json!({"ids": [chip.0]})));
+    ex(&mut s, "instance.slotInsert", json!({"id": i.0, "slot": "Content", "component": chip.0, "replace": true}));
+    let inner = s.doc().unwrap().node(slot).unwrap().children[0];
+    assert!(!crate::components::inside_instance(s.doc().unwrap(), inner), "slot content stands alone");
+    set(&mut s, &lib, "Dark", &[inner]);
+    assert_eq!((inserted(&s, &dark), layers(&s, &lib, &dark)), (1, 1), "its layer and its insertion both count");
+    ex(&mut s, "select.set", json!({"ids": [inner.0]}));
+    ex(&mut s, "edit.duplicate", json!({}));
+    assert_eq!((inserted(&s, &dark), layers(&s, &lib, &dark)), (2, 2), "a copy of it in the slot counts too");
+}
+
+#[test]
+fn a_layer_inside_an_instance_counts_no_insertion() {
+    let (mut s, lib, _, dark) = user();
+    let (_, slot) = panel(&mut s);
+    assert!(crate::components::inside_instance(s.doc().unwrap(), slot));
+    set(&mut s, &lib, "Dark", &[slot]);
+    assert_eq!((inserted(&s, &dark), layers(&s, &lib, &dark)), (0, 0), "the instance's layers aren't counted");
+    // A duplicate of a layer inside an instance is still inside it, so it counts nothing either.
+    let before = s.doc().unwrap().libraries.asset_counts.clone();
+    let parent = s.doc().unwrap().node(slot).unwrap().parent.unwrap();
+    let doc = s.doc_mut().unwrap();
+    let copy = crate::components::copy_in_file(doc, slot, parent, None).unwrap();
+    crate::library::count_inserted(doc, &[copy]);
+    assert_eq!(s.doc().unwrap().libraries.asset_counts, before);
+    assert_eq!(layers(&s, &lib, &dark), 0);
+}

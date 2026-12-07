@@ -226,3 +226,53 @@ fn hostile_print_settings_still_export() {
         Err(PdfError::TooLarge(..))
     ));
 }
+
+/// Pixels that count who still holds them.
+#[derive(Clone)]
+struct Held(std::sync::Arc<Vec<u8>>);
+
+impl std::hash::Hash for Held {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+impl krilla::image::CustomImage for Held {
+    fn color_channel(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+    fn alpha_channel(&self) -> Option<&[u8]> {
+        None
+    }
+    fn bits_per_component(&self) -> krilla::image::BitsPerComponent {
+        krilla::image::BitsPerComponent::Eight
+    }
+    fn size(&self) -> (u32, u32) {
+        (64, 64)
+    }
+    fn icc_profile(&self) -> Option<&[u8]> {
+        None
+    }
+    fn color_space(&self) -> krilla::image::ImageColorspace {
+        krilla::image::ImageColorspace::Cmyk
+    }
+}
+
+#[test]
+fn images_compress_when_made() {
+    // Bitmaps (adjusted images, rasterised effects, CMYK pixels) are compressed when they're
+    // made, so the full-size pixels aren't held until the PDF is written. If the writer kept them
+    // (compressing later, or in the background) many full-size buffers would be alive at once.
+    let px = std::sync::Arc::new(vec![7u8; 64 * 64 * 4]);
+    let image = krilla::image::Image::from_custom(Held(px.clone()), true).unwrap();
+    assert_eq!(std::sync::Arc::strong_count(&px), 1, "the writer still holds the raw pixels");
+    assert_eq!(image.size(), (64, 64));
+    // And the image still writes.
+    let mut doc = krilla::Document::new();
+    let mut page = doc.start_page_with(krilla::page::PageSettings::from_wh(64.0, 64.0).unwrap());
+    let mut s = page.surface();
+    s.draw_image(image, krilla::geom::Size::from_wh(64.0, 64.0).unwrap());
+    s.finish();
+    page.finish();
+    assert!(doc.finish().is_ok());
+}

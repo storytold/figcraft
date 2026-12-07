@@ -424,6 +424,8 @@ pub struct Pane {
     selected: Option<NodeId>,
     /// Shown in its own OS window (where the build has more than one, see [`pops_out`]).
     pub window: bool,
+    /// A toast shown in its own OS window (where a key there was pressed), and the time it goes.
+    pub toast: Option<(String, f64)>,
 }
 
 /// The top-level frame of the editor's first selected layer.
@@ -434,7 +436,7 @@ fn selected_frame(ds: &figcraft_engine::DocState) -> Option<NodeId> {
 impl Pane {
     pub fn new(start: NodeId, session: &figcraft_engine::Session) -> Self {
         let (doc_uid, selected) = session.ds().map(|ds| (ds.uid, selected_frame(ds))).unwrap_or((0, None));
-        Pane { player: Presenter::new(start), doc_uid, selected, window: false }
+        Pane { player: Presenter::new(start), doc_uid, selected, window: false, toast: None }
     }
 }
 
@@ -453,6 +455,19 @@ fn pane_viewport() -> egui::ViewportId {
 /// The preview pane's window id (its position and size persist under it).
 pub fn pane_id() -> Id {
     Id::unique("proto_preview_pane")
+}
+
+/// Cmd/Ctrl+L in the preview pane copies a link to the prototype from the frame it shows, as in
+/// the presenter: in its own OS window, or over the canvas while the pointer is over it and no
+/// text field has the keyboard (`chrome.keys`). Read before the prototype takes the keys, and
+/// gives the frame on screen as the key is pressed (the prototype can move on in the same frame).
+fn pane_link_key(ui: &Ui, p: &Presenter, rect: Rect, chrome: Chrome, windowed: bool) -> Option<NodeId> {
+    let pressed = chrome.keys
+        && p.link_notice.is_none()
+        && (windowed || ui.rect_contains_pointer(rect))
+        && p.doc.as_ref().is_some_and(|d| d.contains(p.current))
+        && ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::L));
+    pressed.then_some(p.current)
 }
 
 /// Show the preview pane while `app.ui.preview` is set (call once per frame, before shortcuts:
@@ -490,18 +505,32 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
     };
     poll_pads(app, &mut pane.player, ctx);
     let mut action = None;
+    let mut copy_link = None;
+    // The window's own toast goes at its time (and with the window).
+    pane.toast = pane.toast.take().filter(|(_, until)| windowed && *until > now);
     if windowed {
         let size = ctx.memory(|m| m.area_rect(pane_id())).map_or(vec2(360.0, 640.0), |r| r.size());
         let builder =
             egui::ViewportBuilder::default().with_title(tr("Prototype preview")).with_inner_size(size).with_min_inner_size(vec2(220.0, 260.0));
         ctx.show_viewport_immediate(pane_viewport(), builder, |ui, _| {
             let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+            copy_link = pane_link_key(ui, &pane.player, rect, chrome, true);
             action = player(&mut pane.player, ui, rect, now, chrome);
             // Closing the window puts the preview back over the canvas.
             if ui.input(|i| i.viewport().close_requested()) {
                 action = Some(BarAction::PopOut);
             }
+            // Said in this window, which may be on another screen than the editor.
+            if copy_link.is_some() {
+                pane.toast = Some((tr("Link copied").to_string(), now + crate::clock::TOAST_SECS));
+            }
+            if let Some((msg, _)) = &pane.toast {
+                FigApp::draw_toast(ui.ctx(), msg.clone());
+            }
         });
+        if let Some((_, until)) = &pane.toast {
+            crate::clock::repaint_in(ctx, until - now);
+        }
     } else {
         egui::Window::new(tr("Prototype preview"))
             .id(pane_id())
@@ -515,8 +544,18 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
             .frame(egui::Frame::window(&style).fill(t.panel).inner_margin(egui::Margin::same(0)))
             .show(ctx, |ui| {
                 let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+                copy_link = pane_link_key(ui, &pane.player, rect, chrome, false);
                 action = player(&mut pane.player, ui, rect, now, chrome);
             });
+    }
+    if let Some(shown) = copy_link {
+        app.clipboard_set_text(&figcraft_engine::cmd::proto::present_link(shown));
+        if windowed {
+            // Shown in the preview's window; the notices keep it, as they keep every toast.
+            app.ui.notices.push(tr("Link copied"), figcraft_engine::cmd::comment::now_secs());
+        } else {
+            app.toast(tr("Link copied"));
+        }
     }
     finish(app, &mut pane.player);
     link_notice(app, &mut pane.player, ctx, pane_id().with("link_notice"));

@@ -254,8 +254,10 @@ impl Session {
         }
         d.insert(n, parent, None)?;
         // Edit ▸ Set default properties from a text layer: its fills and font (best effort).
-        if let Some(defaults) = &defaults {
-            let _ = crate::cmd::edit::apply_copied_props("edit.setDefaultProperties", d, id, defaults);
+        if let Some(defaults) = &defaults
+            && let Err(e) = crate::cmd::edit::apply_copied_props("edit.setDefaultProperties", d, id, defaults)
+        {
+            log::warn!("default properties not applied to a new text layer: {e}");
         }
         let line = d.node_mut(id).map_or(14.0, |n| {
             if let Some((w, h)) = figcraft_text::auto_size(n) {

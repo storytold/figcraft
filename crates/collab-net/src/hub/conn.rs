@@ -225,9 +225,21 @@ fn serve(mut stream: TcpStream, conn: u64, hub: &Sender<HubIn>, limits: NetLimit
         None if health_check(&mut stream, Instant::now() + limits.hello_timeout) => return,
         None => None,
     };
-    let Ok(peer) = stream.peer_addr().map(|a| a.ip().to_canonical()) else { return };
+    let peer = match stream.peer_addr() {
+        Ok(a) => a.ip().to_canonical(),
+        Err(e) => {
+            log::debug!("live session: no peer address: {e}");
+            return;
+        }
+    };
     let proxied = limits.trusted_proxy.is_some_and(|p| p.contains(peer));
-    let Ok((mut rd, wr, sock)) = Duplex::split(stream, tls) else { return };
+    let (mut rd, wr, sock) = match Duplex::split(stream, tls) {
+        Ok(parts) => parts,
+        Err(e) => {
+            log::debug!("live session: could not split the connection: {e}");
+            return;
+        }
+    };
     // The handshake and the hello must be in by the deadline, however slowly they trickle in.
     rd.read_until(Some(hello_deadline));
     let cfg = config(limits.max_client_message);
