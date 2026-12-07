@@ -44,10 +44,13 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
     let area = Rect::from_min_max(pos2(bar.min.x, bar.min.y - 8.0 - (PALETTE_H + 16.0)), pos2(bar.max.x, bar.min.y - 8.0));
     let mut run: Option<String> = None;
     let mut close = false;
+    // A row's context menu: it has the keys and the presses on it.
+    let menu_open = egui::Popup::is_any_open(ctx);
+    let mut pick: Option<(String, ShortcutAction)> = None;
     // A press anywhere outside closes the panel. The opening press is spared once, and the
     // spare expires the first frame without a press (so the next outside press always closes).
     let pressed = ctx.input(|i| i.pointer.any_pressed());
-    if pressed && !std::mem::replace(&mut app.ui.palette_armed, false) {
+    if pressed && !std::mem::replace(&mut app.ui.palette_armed, false) && !menu_open {
         let on_toggle = app.ui.actions_rect.is_some_and(|b| ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| b.contains(p))));
         let outside = !on_toggle && ctx.input(|i| i.pointer.hover_pos().map(|p| !area.contains(p)).unwrap_or(false));
         if outside {
@@ -56,11 +59,17 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
     } else if !pressed {
         app.ui.palette_armed = false;
     }
-    // Taken before the search field sees them (it would move its cursor).
-    let step = ctx.input_mut(|i| {
-        i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) as i64
-            - i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) as i64
-    });
+    // Taken before the search field sees them (it would move its cursor). Shift+F10 opens the
+    // highlighted row's context menu.
+    let (step, open_menu) = if menu_open {
+        (0, false)
+    } else {
+        ctx.input_mut(|i| {
+            let step = i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) as i64
+                - i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) as i64;
+            (step, i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10))
+        })
+    };
     egui::Area::new(Id::unique("palette")).fixed_pos(area.min).order(egui::Order::Foreground).show(ctx, |ui| {
         egui::Frame::NONE
             .fill(t.panel)
@@ -81,7 +90,9 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
                         .font(regular(14.0))
                         .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(8))),
                 );
-                r.request_focus();
+                if !menu_open {
+                    r.request_focus();
+                }
                 crate::widgets::select_all_on_focus(ui, &r, &q);
                 // A new search starts again at the first row.
                 if r.changed() {
@@ -133,18 +144,29 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
                                 if step != 0 && i == hi {
                                     resp.scroll_to_me(None);
                                 }
+                                if let Some(id) = row.key.strip_prefix("command:")
+                                    && let Some(action) = shortcut_menu(&resp, id, open_menu && i == hi)
+                                {
+                                    pick = Some((id.to_string(), action));
+                                }
                                 i += 1;
                             }
                         });
                     }
                 });
-                if run.is_none() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                if run.is_none() && !menu_open && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     run = sections.iter().flat_map(|(_, rows)| rows).nth(hi).map(|row| row.key.clone());
                 }
             });
     });
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    // Escape with a row's menu open closes only the menu.
+    if !menu_open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;
+    }
+    if let Some((id, action)) = pick {
+        app.ui.palette = Some(q);
+        shortcut_action(app, &id, action);
+        return;
     }
     if let Some(key) = run {
         app.ui.palette = None;
@@ -200,6 +222,64 @@ pub(crate) fn run_action(app: &mut FigApp, key: &str) {
             app.toast(tr("Select layers to apply the style to"));
         } else {
             app.run("style.apply", json!({ "style": style }));
+        }
+    }
+}
+
+/// What a command row's context menu does to the command's shortcut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShortcutAction {
+    /// Record a new key for it in the Keyboard shortcuts panel, which asks before taking a key
+    /// another command has.
+    Assign,
+    /// Leave it without a key.
+    Remove,
+    /// Give it back its default keys.
+    Reset,
+}
+
+/// A command row's context menu (a secondary click, or Shift+F10 on the highlighted row): assign
+/// a shortcut, remove it when it has one, reset it when the user changed it; `open`: opened from
+/// the keyboard this frame. The item picked.
+fn shortcut_menu(resp: &egui::Response, id: &str, open: bool) -> Option<ShortcutAction> {
+    let bound = figcraft_engine::keymap::bindings(id, crate::shortcuts::platform()).next().is_some();
+    let custom = figcraft_engine::keymap::is_custom(id);
+    let mut pick = None;
+    crate::right::context_popup_or_keys(resp, open).show(|ui| {
+        let items = [
+            (ShortcutAction::Assign, tr("Assign shortcut…"), true),
+            (ShortcutAction::Remove, tr("Remove shortcut"), bound),
+            (ShortcutAction::Reset, tr("Reset shortcut"), custom),
+        ];
+        for (action, label, shown) in items {
+            if shown && crate::right::menu_item(ui, label, "") {
+                pick = Some(action);
+                ui.close();
+            }
+        }
+    });
+    pick
+}
+
+/// Do `action` to command `id`'s shortcut through `pref.shortcut` (kept in the preferences).
+/// Assigning closes the palette and records the new key in the Keyboard shortcuts panel; removing
+/// and resetting leave the palette open, its row showing the change.
+pub(crate) fn shortcut_action(app: &mut FigApp, id: &str, action: ShortcutAction) {
+    match action {
+        ShortcutAction::Assign => {
+            if crate::shortcuts_panel::record_new_key(app, id) {
+                app.ui.palette = None;
+            }
+        }
+        ShortcutAction::Remove => {
+            if app.run("pref.shortcut", json!({"id": id, "keys": []})).is_some() {
+                app.toast(tr("Shortcut removed"));
+            }
+        }
+        ShortcutAction::Reset => {
+            if app.run("pref.shortcut", json!({"id": id, "reset": true})).is_some() {
+                app.toast(tr("Shortcut reset to its default"));
+            }
         }
     }
 }
