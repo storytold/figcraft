@@ -133,6 +133,67 @@ fn a_raised_glyph_drawn_closer_together_keeps_its_rise_in_proportion() {
     assert!(foot <= all_foot * k + 0.5 && top >= all_top * k - 0.5, "ink {top}..{foot}, unsqueezed {all_top}..{all_foot}, k {k}");
 }
 
+#[test]
+fn an_auto_width_text_in_a_stand_in_keeps_to_the_width_its_file_saved() {
+    let Some(t) = text("Lorem ipsum") else { return };
+    let mut t = missing_font(&t);
+    t.auto_resize = TextAutoResize::WidthAndHeight;
+    let own = layout(&t, None, None);
+    // The file's own font set it 10% narrower than the stand-in does.
+    let (w, h) = (own.width * 0.9, own.height);
+    t.save_size(w, h);
+    let l = layout(&t, Some(w), Some(h));
+    let (x0, x1) = ink_x(&l);
+    assert!(l.width <= w + 1e-6 && x0 >= -1.0 && x1 <= w + 1.0, "ink {x0}..{x1}, width {} in a box {w} wide", l.width);
+    // Edited, the text takes its own measure again.
+    let edited = TextData { characters: "Lorem ipsum!".into(), ..t.clone() };
+    assert!(layout(&edited, Some(w), Some(h)).width > w);
+}
+
+#[test]
+fn an_auto_height_text_in_a_stand_in_keeps_to_the_height_its_file_saved() {
+    let Some(t) = text("Lorem ipsum dolor sit") else { return };
+    let mut t = missing_font(&t);
+    let w = width(&t, "Lorem ipsum");
+    let all = layout(&t, Some(w), None);
+    assert!(all.lines.len() > 1, "the text wraps");
+    // The file's own font fitted the lines in a box 10% shorter.
+    let h = all.height * 0.9;
+    t.save_size(w, h);
+    let l = layout(&t, Some(w), Some(h));
+    assert_eq!(l.lines.len(), all.lines.len());
+    assert!(l.height <= h + 0.5, "{} in a box {h} tall", l.height);
+    let k = l.height / all.height;
+    let ((top, foot), (all_top, all_foot)) = (ink_y(&l), ink_y(&all));
+    assert!(foot <= all_foot * k + 0.5 && top >= all_top * k - 0.5, "ink {top}..{foot}, unsqueezed {all_top}..{all_foot}, k {k}");
+    // At another width the saved size no longer holds: the text takes its own height.
+    assert!(layout(&t, Some(w + 1.0), Some(h)).height > h + 0.5);
+}
+
+#[test]
+fn an_underline_drawn_closer_together_shrinks_with_its_line() {
+    let Some(t) = text("Lorem ipsum dolor sit") else { return };
+    let mut t = missing_font(&t);
+    t.style.font_size = 40.0;
+    t.style.decoration = figcraft_doc::TextDecoration::Underline;
+    t.style.set_look(|l| l.skip_ink = false);
+    let w = width(&t, "Lorem ipsum");
+    let all = layout(&t, Some(w), None);
+    t.save_size(w, all.height * 0.85);
+    let l = layout(&t, Some(w), Some(all.height * 0.85));
+    let k = l.height / all.height;
+    assert!(k < 0.9 && l.decorations.len() == all.decorations.len() && !l.decorations.is_empty());
+    // Each underline is as much thinner and nearer its baseline as its line is shorter.
+    let baseline_of = |layout: &crate::TextLayout, y: f64| {
+        layout.lines.iter().map(|line| line.baseline).fold(f64::NAN, |b, x| if b.is_nan() || (x - y).abs() < (b - y).abs() { x } else { b })
+    };
+    for (d, all_d) in l.decorations.iter().zip(&all.decorations) {
+        assert!((d.rect.height() - all_d.rect.height() * k).abs() < 1e-6, "{} against {}", d.rect.height(), all_d.rect.height());
+        let (off, all_off) = (d.rect.y0 - baseline_of(&l, d.rect.y0), all_d.rect.y0 - baseline_of(&all, all_d.rect.y0));
+        assert!((off - all_off * k).abs() < 1e-6, "{off} below the baseline, unsqueezed {all_off}");
+    }
+}
+
 /// `t` in a family no machine has, so it is drawn with a stand-in.
 fn missing_font(t: &TextData) -> TextData {
     let mut t = t.clone();

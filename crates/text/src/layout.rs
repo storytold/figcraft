@@ -1118,6 +1118,8 @@ struct LayoutFinish<'a> {
     flow_height: f64,
     /// The file's saved lines, drawn in a stand-in font ([`STAND_IN_HEIGHT_SLACK`]).
     stand_in_saved: bool,
+    /// The size the file saved for this auto-size text, while it holds and a stand-in draws it.
+    saved_box: Option<(f64, f64)>,
 }
 
 fn glyph_at(styles: &[TextStyle], item: &Item, pen: f64, baseline: f64) -> Option<Glyph> {
@@ -1138,37 +1140,51 @@ fn glyph_at(styles: &[TextStyle], item: &Item, pen: f64, baseline: f64) -> Optio
     })
 }
 
+/// The height a stand-in's lines are fitted to: the box the file saved for them. A truncating
+/// box's saved lines may run a little taller than the box the file's own font fitted them in;
+/// while the box is the height the file saved they fit it instead of being cut into an ellipsis
+/// (a box resized since cuts them as usual). An auto-size text keeps the size the file saved
+/// while the text is as saved ([`TextData::saved_size_for`]): its lines fit that.
+fn saved_fit_height(out: &TextLayout, finish: &LayoutFinish<'_>) -> Option<f64> {
+    let LayoutFinish { text, box_height, wrap, stand_in_saved, saved_box, .. } = *finish;
+    let h = match text.auto_resize {
+        TextAutoResize::Truncate => {
+            let (h, saved) = (box_height?, wrap.and_then(|w| text.saved_breaks_height(w))?);
+            let fits = stand_in_saved && (h - saved).abs() <= 1e-6 * h.abs().max(1.0) && out.height <= h * STAND_IN_HEIGHT_SLACK;
+            fits.then_some(h)?
+        }
+        TextAutoResize::Height | TextAutoResize::WidthAndHeight => saved_box?.1,
+        TextAutoResize::None => return None,
+    };
+    (h > 0.0 && out.height > h + 0.5).then_some(h)
+}
+
+/// Draw the lines closer together, and their glyphs shorter, to fit the box the file saved for a
+/// stand-in's lines ([`saved_fit_height`]). Returns how much they were scaled (1: not at all).
+fn fit_saved_height(out: &mut TextLayout, finish: &LayoutFinish<'_>) -> f64 {
+    let Some(h) = saved_fit_height(out, finish) else { return 1.0 };
+    let k = h / out.height;
+    for li in 0..out.lines.len() {
+        let Some(l) = out.lines.get_mut(li) else { continue };
+        let old = l.baseline;
+        (l.top, l.height, l.baseline) = (l.top * k, l.height * k, l.baseline * k);
+        let (baseline, gs, ge) = (l.baseline, l.glyph_start, l.glyph_end);
+        // The glyphs shrink with their lines, about their baseline, so their ink stays as far
+        // inside the box as the stand-in's lines would have it; a glyph set above or below the
+        // baseline (a mark, a superscript) keeps its offset in proportion.
+        for g in out.glyphs.get_mut(gs..ge).unwrap_or(&mut []) {
+            g.y = baseline + (g.y - old) * k;
+            g.warp = Affine::translate((0.0, g.y)) * Affine::scale_non_uniform(1.0, k) * Affine::translate((0.0, -g.y)) * g.warp;
+        }
+    }
+    out.height *= k;
+    k
+}
+
 fn truncate_layout(out: &mut TextLayout, finish: &LayoutFinish<'_>) {
-    let LayoutFinish { text, box_height, wrap, lines, items, styles, stand_in_saved, .. } = *finish;
+    let LayoutFinish { text, box_height, wrap, lines, items, styles, .. } = *finish;
     let trim = text.leading_trim == LeadingTrim::CapHeight && text.path.is_none();
     let bottom = |line: &Line| if trim { line.baseline } else { line.top + line.height };
-    // The file's lines in a stand-in font may run a little taller than the box its own font
-    // fitted them in. While the box is the height the file saved, they are drawn closer together
-    // to fit it instead of being cut into an ellipsis; a box resized since cuts them as usual.
-    let saved_height = wrap.and_then(|w| text.saved_breaks_height(w));
-    if matches!(text.auto_resize, TextAutoResize::Truncate)
-        && stand_in_saved
-        && let (Some(h), Some(saved)) = (box_height, saved_height)
-        && (h - saved).abs() <= 1e-6 * h.abs().max(1.0)
-        && out.height > h + 0.5
-        && out.height <= h * STAND_IN_HEIGHT_SLACK
-    {
-        let k = h / out.height;
-        for li in 0..out.lines.len() {
-            let Some(l) = out.lines.get_mut(li) else { continue };
-            let old = l.baseline;
-            (l.top, l.height, l.baseline) = (l.top * k, l.height * k, l.baseline * k);
-            let (baseline, gs, ge) = (l.baseline, l.glyph_start, l.glyph_end);
-            // The glyphs shrink with their lines, about their baseline, so their ink stays as
-            // far inside the box as the stand-in's lines would have it; a glyph set above or below
-            // the baseline (a mark, a superscript) keeps its offset in proportion.
-            for g in out.glyphs.get_mut(gs..ge).unwrap_or(&mut []) {
-                g.y = baseline + (g.y - old) * k;
-                g.warp = Affine::translate((0.0, g.y)) * Affine::scale_non_uniform(1.0, k) * Affine::translate((0.0, -g.y)) * g.warp;
-            }
-        }
-        out.height *= k;
-    }
     // Truncation by height.
     if matches!(text.auto_resize, TextAutoResize::Truncate)
         && let Some(h) = box_height
@@ -1241,6 +1257,7 @@ fn finish_layout(out: &mut TextLayout, finish: LayoutFinish<'_>) {
     let bottom = |l: &Line| if trim { l.baseline } else { box_px(l.top + l.height) };
     out.height = out.lines.last().map_or(flow_height, bottom).max(0.0);
 
+    let squeeze = fit_saved_height(out, &finish);
     truncate_layout(out, &finish);
 
     // Horizontal alignment within the box.
@@ -1308,6 +1325,9 @@ fn finish_layout(out: &mut TextLayout, finish: LayoutFinish<'_>) {
                     m if underline => line.baseline + deco_len(m, size, 0.0).clamp(-size, size),
                     _ => line.baseline - f.strike_pos * s - th / 2.0,
                 };
+                // Lines drawn closer together to fit a saved box shrink their decorations with
+                // their glyphs: thinner, and nearer the baseline.
+                let (th, top) = (th * squeeze, line.baseline + (top - line.baseline) * squeeze);
                 let style = match look.color {
                     Some(c) => {
                         let own = TextStyle { fills: Some(vec![figcraft_doc::color::Paint::solid(c)]), ..st.clone() };
@@ -1344,6 +1364,19 @@ fn finish_layout(out: &mut TextLayout, finish: LayoutFinish<'_>) {
     if let Some(tp) = &text.path {
         crate::onpath::place(out, tp, text.align_h);
     }
+}
+
+/// The size the file saved for an auto-size text in a box `box_width` wide, while it holds
+/// ([`TextData::saved_size_for`]).
+fn saved_box(text: &TextData, box_width: Option<f64>) -> Option<(f64, f64)> {
+    text.saved_size_for(box_width.unwrap_or(f64::NAN))
+}
+
+/// The width the file saved for an auto-width text a stand-in draws: its lines are condensed to
+/// fit it, so the text keeps the file's box instead of running over the layers beside it.
+fn saved_auto_width(text: &TextData, box_width: Option<f64>, stand_in: bool) -> Option<f64> {
+    let auto_width = stand_in && text.auto_resize == TextAutoResize::WidthAndHeight;
+    auto_width.then(|| saved_box(text, box_width)).flatten().map(|(w, _)| w)
 }
 
 /// How much a line `width` wide is condensed to fit `room` (1: it fits, or there is no room to
@@ -1420,7 +1453,7 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
     let hung_of = |l: LineRange| hung_width(&items, l, hang_start, hang_end, &rtl_para_at);
     let (lines, followed) = wrapped_lines(text, wrap, &items, policy, &line_indent_of, &hung_of, &breaks);
     // The box width a stand-in following the saved lines condenses a wider line to.
-    let condense_to = wrap.filter(|_| followed && stand_in);
+    let condense_to = wrap.filter(|_| followed && stand_in).or_else(|| saved_auto_width(text, box_width, stand_in));
     // Line metrics and positions.
     let default_style = styles.first().cloned().unwrap_or_default();
     let default_face = faces.first().cloned().flatten();
@@ -1641,6 +1674,7 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
             first_cap,
             flow_height: y,
             stand_in_saved: followed && stand_in,
+            saved_box: stand_in.then(|| saved_box(text, box_width)).flatten(),
         },
     );
 
