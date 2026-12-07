@@ -854,6 +854,7 @@ name = "English"
 "Exported {n} files; some content was changed or left out" = { one = "Exported {n} file; some content was changed or left out", other = "Exported {n} files; some content was changed or left out" }
 "Replace files?" = "Replace files?"
 "Export cancelled: another file is open now" = "Export cancelled: another file is open now"
+"Export cancelled: the layers changed while it was asked" = "Export cancelled: the layers changed while it was asked"
 "This folder already has {n} files of these resources in their other form. Android could keep using them instead of the new files. Replace removes them." = { one = "This folder already has {n} file of these resources in its other form. Android could keep using it instead of the new files. Replace removes it.", other = "This folder already has {n} files of these resources in their other form. Android could keep using them instead of the new files. Replace removes them." }
 "removed {n} outdated files of the same resources" ={ one = "removed {n} outdated file of the same resource", other = "removed {n} outdated files of the same resources" }
 "Export…" = "Export…"

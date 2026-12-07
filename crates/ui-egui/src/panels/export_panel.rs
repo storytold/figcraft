@@ -144,6 +144,9 @@ pub struct ExportReplace {
     pub(crate) files: Vec<String>,
     /// The uid of the file it exports from: answered while another file is open, it is cancelled.
     pub(crate) doc: u64,
+    /// The files it writes, relative to `dir`, as they were when it was asked: when a layer was
+    /// renamed, added or redrawn meanwhile, it is cancelled rather than writing files nobody saw.
+    pub(crate) plan: Vec<String>,
 }
 
 /// The uid of the file open in the window.
@@ -169,13 +172,25 @@ fn replaced_files(app: &FigApp, params: &Value) -> Vec<String> {
     app.session.doc().map(|doc| figcraft_engine::cmd::file::android_conflicts(doc, &ids, drawables, dir)).unwrap_or_default()
 }
 
+/// The files an Android layout export with `params` writes, relative to its folder.
+fn planned_files(app: &FigApp, params: &Value) -> Vec<String> {
+    let ids: Vec<NodeId> = serde_json::from_value(params["ids"].clone()).unwrap_or_default();
+    let drawables = params["vectorDrawables"].as_bool().unwrap_or(true);
+    app.session.doc().map(|doc| figcraft_engine::cmd::file::android_files(doc, &ids, drawables)).unwrap_or_default()
+}
+
 /// Act on the replace question: Replace exports and removes the files listed, Cancel writes and
-/// removes nothing. When the files to replace changed while it was asked (the folder or the
-/// document changed), it is asked again with the files found now; the engine is only allowed to
-/// remove the files listed, and refuses the export if it finds another.
+/// removes nothing. When the files it writes changed while it was asked (a layer was renamed,
+/// say), it is cancelled; when only the files to replace changed (the folder changed), it is
+/// asked again with the files found now. The engine is only allowed to remove the files listed,
+/// and refuses the export if it finds another.
 pub(crate) fn answer_replace(app: &mut FigApp, replace: bool) {
-    let Some(ExportReplace { mut params, files, doc }) = app.ui.export_replace.take() else { return };
+    let Some(ExportReplace { mut params, files, doc, plan }) = app.ui.export_replace.take() else { return };
     if !replace || moved_on(app, doc) {
+        return;
+    }
+    if planned_files(app, &params) != plan {
+        app.toast(tr("Export cancelled: the layers changed while it was asked"));
         return;
     }
     let now = replaced_files(app, &params);
@@ -186,7 +201,7 @@ pub(crate) fn answer_replace(app: &mut FigApp, replace: bool) {
                 exported_toast(app, &r, true);
             }
         } else {
-            app.ui.export_replace = Some(ExportReplace { params, files: now, doc });
+            app.ui.export_replace = Some(ExportReplace { params, files: now, doc, plan });
         }
         return;
     }
@@ -731,7 +746,8 @@ pub(crate) fn export_files(app: &mut FigApp, mut params: Value) {
         // Files of the same resources in their other form are only removed once the person agrees.
         let files = replaced_files(app, &params);
         if !files.is_empty() {
-            app.ui.export_replace = Some(ExportReplace { params, files, doc });
+            let plan = planned_files(app, &params);
+            app.ui.export_replace = Some(ExportReplace { params, files, doc, plan });
             return;
         }
         if let Some(r) = app.run("file.exportLayers", params) {

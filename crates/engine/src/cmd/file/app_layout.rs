@@ -170,6 +170,13 @@ pub fn android_conflicts(doc: &Document, ids: &[NodeId], vector_drawables: bool,
     other_forms_in(&jobs, dir)
 }
 
+/// The files `file.exportLayers {ids, layout: "android", vectorDrawables}` writes, relative to its
+/// folder: the export's plan, which an app compares before acting on an answer given for it.
+pub fn android_files(doc: &Document, ids: &[NodeId], vector_drawables: bool) -> Vec<String> {
+    let (jobs, _) = layout_jobs(doc, ids, AppLayout::Android, vector_drawables, super::export::MAX_EXPORT_FILES);
+    jobs.into_iter().map(|j| j.file).collect()
+}
+
 /// The PNGs exporting `ids` in `layout` makes (one per scale, at most `limit` files with the extra), and the extra
 /// files it needs: each iOS image set's `Contents.json`. Repeated names get `_2`, `_3`…. With
 /// `vector_drawables`, an Android layer drawn only by vector shapes is one Vector Drawable instead.

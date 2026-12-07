@@ -156,6 +156,33 @@ fn a_file_that_appears_while_replace_is_asked_is_asked_about_before_anything_is_
 }
 
 #[test]
+fn a_layer_renamed_while_replace_is_asked_cancels_the_export() {
+    let dir = std::env::temp_dir().join(format!("figcraft-layout-replace-rename-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = Session::new();
+    let icon = vector_icon(&mut s);
+    let mut app = FigApp::new(s, Box::new(Folder(dir.clone())));
+    let png = dir.join("drawable-mdpi/icon.png");
+    // A resource of the project's own, under the name the layer is about to get.
+    let theirs = dir.join("drawable/logo.xml");
+    for f in [&png, &theirs] {
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, b"old").unwrap();
+    }
+    export_android(&mut app, icon, true);
+    assert!(app.ui.export_replace.is_some());
+    // Renamed while the question is open: nothing would conflict any more, but the files written
+    // would be others than the ones the question was about.
+    app.run("node.set", json!({"id": icon, "props": {"name": "Logo"}}));
+    crate::export_panel::answer_replace(&mut app, true);
+    assert!(app.ui.export_replace.is_none());
+    assert!(std::fs::read(&theirs).is_ok_and(|b| b == b"old"), "the project's own drawable is not overwritten");
+    assert!(std::fs::read(&png).is_ok_and(|b| b == b"old") && !dir.join("drawable/icon.xml").exists());
+    assert_eq!(toast(&app), "Export cancelled: the layers changed while it was asked");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn a_replace_answered_while_another_file_is_open_is_cancelled() {
     let dir = std::env::temp_dir().join(format!("figcraft-layout-replace-tab-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -190,8 +217,12 @@ fn the_replace_question_lists_the_files_and_escape_cancels_it() {
     std::fs::write(&png, b"keep").unwrap();
     let mut params = crate::export_panel::layout_params(&u.app, &[icon], "android");
     params["dir"] = json!(dir.to_string_lossy());
-    u.app.ui.export_replace =
-        Some(crate::export_panel::ExportReplace { params, files: vec!["drawable-mdpi/icon.png".into()], doc: u.app.session.ds().unwrap().uid });
+    u.app.ui.export_replace = Some(crate::export_panel::ExportReplace {
+        params,
+        files: vec!["drawable-mdpi/icon.png".into()],
+        doc: u.app.session.ds().unwrap().uid,
+        plan: vec!["drawable/icon.xml".into()],
+    });
     let shown = controls(&mut u);
     assert!(shown.iter().any(|(role, name, _)| *role == Role::Button && name == "Replace"), "{shown:?}");
     assert!(shown.iter().any(|(_, name, value)| name == "drawable-mdpi/icon.png" || value == "drawable-mdpi/icon.png"), "{shown:?}");
