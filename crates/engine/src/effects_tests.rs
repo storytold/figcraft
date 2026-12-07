@@ -124,6 +124,23 @@ fn inspect_shows_a_frost_from_an_older_file_as_it_draws() {
 }
 
 #[test]
+fn generated_css_says_a_shader_is_left_out() {
+    let mut s = Session::new();
+    let r = rect(&mut s);
+    s.execute("effect.add", &json!({"ids": [r], "type": "dropShadow"})).unwrap();
+    let before = code_for(s.doc().unwrap(), r, CodeLang::Css);
+    assert!(!before.contains("left out"), "{before}");
+    s.execute("effect.add", &json!({"ids": [r], "type": "shader"})).unwrap();
+    let css = code_for(s.doc().unwrap(), r, CodeLang::Css);
+    assert!(css.contains("Shader effect left out"), "{css}");
+    // What CSS can draw is still there.
+    assert!(css.contains("box-shadow:"), "{css}");
+    // A hidden shader draws nothing: nothing to report.
+    s.execute("effect.set", &json!({"ids": [r], "index": 1, "effect": {"type": "shader", "visible": false}})).unwrap();
+    assert!(!code_for(s.doc().unwrap(), r, CodeLang::Css).contains("left out"));
+}
+
+#[test]
 fn inspect_and_css_show_the_new_effects() {
     let mut s = Session::new();
     let r = rect(&mut s);
