@@ -112,6 +112,15 @@ fn spreadsheet_cells_come_first_on_a_board_paste() {
 }
 
 #[test]
+fn a_quoted_tab_in_comma_separated_cells_stays_in_its_cell() {
+    let text = "Name,Note\nAda,\"a\tb\"";
+    assert_eq!(pasted_cells(text), Some((rows(&[&["Name", "Note"], &["Ada", "a\tb"]]), false)));
+    // A tab outside the quotes still makes it spreadsheet cells.
+    let text = "\"x,y\"\tz\n1\t2";
+    assert_eq!(pasted_cells(text).unwrap().0, rows(&[&["x,y", "z"], &["1", "2"]]));
+}
+
+#[test]
 fn a_comma_separated_table_keeps_at_most_its_largest_size() {
     let row = vec!["x"; MAX_COLUMNS + 5].join(",");
     let text = vec![row.as_str(); MAX_ROWS + 10].join("\n");

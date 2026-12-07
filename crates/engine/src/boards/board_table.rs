@@ -107,9 +107,41 @@ pub fn csv_cells(text: &str) -> Option<(Vec<Vec<String>>, bool)> {
 }
 
 /// Text pasted on a board as a table's cells: spreadsheet (tab-separated) cells, else
-/// comma-separated ones ([`spreadsheet_cells`], [`csv_cells`]).
+/// comma-separated ones ([`spreadsheet_cells`], [`csv_cells`]). Comma-separated cells whose
+/// every tab is inside a quoted cell are read as such, not split on those tabs.
 pub fn pasted_cells(text: &str) -> Option<(Vec<Vec<String>>, bool)> {
+    if text.contains('\t')
+        && !tab_outside_csv_quotes(text)
+        && let Some(cells) = csv_cells(text)
+    {
+        return Some(cells);
+    }
     spreadsheet_cells(text).or_else(|| csv_cells(text))
+}
+
+/// Whether `text` has a tab outside the quoted cells of comma-separated text.
+fn tab_outside_csv_quotes(text: &str) -> bool {
+    let (mut quoted, mut cell_start) = (false, true);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if quoted {
+            match c {
+                '"' if chars.peek() == Some(&'"') => {
+                    chars.next();
+                }
+                '"' => quoted = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' if cell_start => quoted = true,
+            '\t' => return true,
+            _ => {}
+        }
+        cell_start = matches!(c, ',' | '\n' | '\r') || (cell_start && c == ' ');
+    }
+    false
 }
 
 /// `text` split into rows on line breaks and into cells on `sep`, honouring quoted cells, and
