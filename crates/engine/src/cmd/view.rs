@@ -65,13 +65,31 @@ pub(crate) fn apply_kept(prefs: &crate::Prefs, v: &mut ViewState) {
     }
 }
 
-/// Whether the View menu's toggle `id` is on (the menus show a check mark); `None` for a command
+/// Reads one of the preferences' on/off settings.
+type PrefRead = fn(&crate::Prefs) -> bool;
+
+/// The preferences' on/off settings, read for the menus' check marks.
+const PREF_TOGGLES: &[(&str, PrefRead)] = &[
+    ("view.autoHideNavBar", |p| p.nav_bar_auto_hide),
+    ("pref.keepTool", |p| p.keep_tool),
+    ("pref.highlightHover", |p| p.highlight_on_hover),
+    ("pref.renameDuplicates", |p| p.rename_duplicates),
+    ("pref.showDimensions", |p| p.show_dimensions),
+    ("pref.numberKeysOpacity", |p| p.number_keys_opacity),
+    ("pref.liveDrag", |p| p.live_drag),
+    ("pref.scrollWheelZoom", |p| p.scroll_wheel_zoom),
+    ("pref.invertZoom", |p| p.invert_zoom),
+    ("pref.wheelStepsFields", |p| p.wheel_steps_fields),
+    ("pref.reduceMotion", |p| p.reduce_motion),
+    ("pref.autoSave", |p| p.auto_save),
+    ("pref.startOnHome", |p| p.start_on_home),
+];
+
+/// Whether the View or Preferences menu's toggle `id` is on (the menus show a check mark); `None` for a command
 /// that isn't one.
 pub fn checked(s: &Session, id: &str) -> Option<bool> {
-    match id {
-        "view.autoHideNavBar" => return Some(s.prefs.nav_bar_auto_hide),
-        "pref.liveDrag" => return Some(s.prefs.live_drag),
-        _ => {}
+    if let Some((_, on)) = PREF_TOGGLES.iter().find(|(k, _)| *k == id) {
+        return Some(on(&s.prefs));
     }
     let mut v = s.ds().ok()?.view.clone();
     if id == "view.pixelPreview" {
@@ -367,9 +385,7 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         spec!("view.zoomSelection", "Zoom to selection", "{}", false, |s, _| {
             let ds = s.ds_mut()?;
-            if let Some(b) = ds.doc.bounds_of(&ds.selection) {
-                ds.view.fit_selection(b, 256.0);
-            }
+            ds.zoom_to_selection();
             Ok(json!({"zoom": ds.view.zoom}))
         }),
         spec!(

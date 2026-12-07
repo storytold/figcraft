@@ -22,14 +22,15 @@ const FLYOUT_W: f32 = 16.0;
 const FLYOUT_GAP: f32 = 2.0;
 
 // The pill's grid: every state of it (the tools, the vector and shape builder ones) is laid out on
-// one 32 pt cell, PAD in from its ends and GAP between its top-level items, the divider included.
+// one 32 pt cell, PAD in from its ends and GAP between its top-level items. Parts (the tools and a
+// badge, a hint or Done) are set apart by space alone, no line (#543).
 /// A toolbar button's size: the cell everything in the pill is placed on.
 const TOOL_CELL: f32 = 32.0;
 /// The pill's left and right padding.
 const PAD: f32 = 8.0;
-/// Between the pill's top-level items — the divider included.
+/// Between the pill's top-level items.
 const GAP: f32 = 8.0;
-/// The divider's width.
+/// The extra space between two parts of a pill (with a GAP after it).
 const DIVIDER: f32 = 1.0;
 /// The mode switcher's marks: smaller than the tools' (13–14 pt).
 const MODE_GLYPH: f32 = 14.0;
@@ -84,19 +85,17 @@ const SHAPE: Group = Group::tools(
 );
 const TEXT: Group = Group::tools("text", tr_noop("Text"), &[(ToolId::Text, Icon::Text), (ToolId::TextOnPath, Icon::TextOnPath)]);
 const COMMENT: Group = Group::tools("comment", tr_noop("Comment"), &[(ToolId::Comment, Icon::Comment)]);
+const PEN: Group = Group::tools(
+    "pen",
+    tr_noop("Drawing tools"),
+    &[(ToolId::Pen, Icon::Pen), (ToolId::Pencil, Icon::Pencil), (ToolId::ShapeBuilder, Icon::ShapeBuilder)],
+);
 
-const GROUPS: &[Group] = &[
-    MOVE,
-    FRAME,
-    SHAPE,
-    Group::tools(
-        "pen",
-        tr_noop("Drawing tools"),
-        &[(ToolId::Pen, Icon::Pen), (ToolId::Pencil, Icon::Pencil), (ToolId::ShapeBuilder, Icon::ShapeBuilder)],
-    ),
-    TEXT,
-    COMMENT,
-];
+const GROUPS: &[Group] = &[MOVE, FRAME, SHAPE, PEN, TEXT, COMMENT];
+
+/// Developer Mode's toolbar: the design file's, with the Annotation tool after Comment.
+const DEV_GROUPS: &[Group] =
+    &[MOVE, FRAME, SHAPE, PEN, TEXT, COMMENT, Group::tools("annotation", tr_noop("Annotation"), &[(ToolId::Annotation, Icon::Annotate)])];
 
 /// Draw mode's toolbar: the drawing tools each a button of their own right after Move, one click
 /// apart instead of behind a flyout.
@@ -172,6 +171,8 @@ fn groups_for(app: &FigApp, board: bool) -> &'static [Group] {
         BOARD_GROUPS
     } else if drawing(app) {
         DRAW_GROUPS
+    } else if app.ui.right_tab == crate::RightTab::Inspect {
+        DEV_GROUPS
     } else {
         GROUPS
     }
@@ -184,14 +185,14 @@ pub(crate) fn bar_width(app: &FigApp) -> f32 {
     main_width(groups_for(app, board), board)
 }
 
-/// The main toolbar pill's width: the tool groups with their flyout carets, Actions, the divider
-/// and the mode switcher (boards: the templates and the Design panel's buttons instead).
+/// The main toolbar pill's width: the tool groups with their flyout carets, Actions and the mode
+/// switcher (boards: the templates and the Design panel's buttons instead).
 fn main_width(groups: &[Group], board: bool) -> f32 {
     let tools: f32 = groups.iter().map(|g| TOOL_CELL + if g.has_flyout() { FLYOUT_GAP + FLYOUT_W } else { 0.0 }).sum();
-    // The end, and the gaps that aren't a group's own: after Actions and after the divider (and
-    // between a board's two buttons, which the end counts as one item).
-    let (end, gaps) = if board { (2.0 * TOOL_CELL, 3.0) } else { (5.0 * TOOL_CELL, 2.0) };
-    PAD * 2.0 + tools + (groups.len() as f32 + gaps) * GAP + TOOL_CELL + DIVIDER + end
+    // The end, and the gaps that aren't a group's own: after Actions (and between a board's two
+    // buttons, which the end counts as one item).
+    let (end, gaps) = if board { (2.0 * TOOL_CELL, 2.0) } else { (5.0 * TOOL_CELL, 1.0) };
+    PAD * 2.0 + tools + (groups.len() as f32 + gaps) * GAP + TOOL_CELL + end
 }
 
 /// The main toolbar pill: the tool groups with their flyouts, Actions, then the
@@ -208,9 +209,8 @@ fn main_toolbar(app: &mut FigApp, ui: &mut Ui, canvas: Rect, t: &Tokens, board: 
     for g in groups {
         x = group_cell(app, ui, g, pos2(x, cy), rect.min.y, t);
     }
+    // No line between Actions and the mode switcher: the switcher's own field sets it apart.
     x = actions_button(app, ui, x, cy, t);
-    divider(ui, t, x, cy);
-    x += DIVIDER + GAP;
     if board {
         // Boards have no prototypes or Dev Mode; the Design panel is hidden until asked for.
         x = crate::board_picker::button(app, ui, pos2(x, cy), rect.min.y, t) + GAP;
@@ -464,7 +464,6 @@ fn view_only_toolbar(app: &mut FigApp, ui: &mut Ui, why: &'static str) {
         }
         x += TOOL_CELL + GAP;
     }
-    divider(ui, &t, x, cy);
     let badge = Rect::from_min_size(pos2(x + DIVIDER + GAP, cy - 13.0), vec2(badge_w, 26.0));
     let resp = ui.interact(badge, ui.scope_id().with("view_only"), Sense::hover()).on_hover_text(why);
     a11y::status(&resp, label, why);
@@ -545,7 +544,6 @@ fn builder_toolbar(app: &mut FigApp, ui: &mut Ui) {
         }
         x += TOOL_CELL + GAP;
     }
-    divider(ui, &t, x, cy);
     x += DIVIDER + GAP;
     let w = galley.size().x;
     ui.painter().galley(pos2(x, cy - galley.size().y / 2.0), galley, t.text_secondary);
@@ -574,10 +572,14 @@ fn pill(ui: &Ui, nav: &mut Nav, canvas: Rect, width: f32, t: &Tokens) -> Rect {
     a11y::container_bounds(ui, rect);
     let painter = ui.painter();
     for (i, a) in [(6.0, 10u8), (3.0, 16), (1.0, 24)] {
-        painter.rect_filled(rect.expand(i).translate(vec2(0.0, i * 0.5)), CornerRadius::same((13.0 + i) as u8), Color32::from_black_alpha(a));
+        painter.rect_filled(
+            rect.expand(i).translate(vec2(0.0, i * 0.5)),
+            CornerRadius::same(crate::theme::PANEL_RADIUS + i as u8),
+            Color32::from_black_alpha(a),
+        );
     }
-    painter.rect_filled(rect, CornerRadius::same(13), t.panel);
-    painter.rect_stroke(rect, CornerRadius::same(13), Stroke::new(1.0, t.border), StrokeKind::Inside);
+    painter.rect_filled(rect, CornerRadius::same(crate::theme::PANEL_RADIUS), t.panel);
+    painter.rect_stroke(rect, CornerRadius::same(crate::theme::PANEL_RADIUS), Stroke::new(1.0, t.border), StrokeKind::Inside);
     rect
 }
 
@@ -599,17 +601,10 @@ pub(crate) fn tool_cell(ui: &mut Ui, t: &Tokens, r: Rect, id: impl egui::AsIdSal
     resp
 }
 
-/// A vertical separator just after `x`: DIVIDER wide, as tall as the pill's content.
-fn divider(ui: &Ui, t: &Tokens, x: f32, cy: f32) {
-    let half = TOOL_CELL / 2.0;
-    ui.painter().line_segment([pos2(x + DIVIDER / 2.0, cy - half), pos2(x + DIVIDER / 2.0, cy + half)], Stroke::new(DIVIDER, t.border));
-}
-
 const DONE_W: f32 = 56.0;
 
-/// A divider at `x` and the accent Done button after it; true when clicked.
+/// The space between parts at `x` and the accent Done button after it; true when clicked.
 fn done_button(ui: &mut Ui, t: &Tokens, x: f32, cy: f32, tip: &str) -> bool {
-    divider(ui, t, x, cy);
     let done = Rect::from_min_size(pos2(x + DIVIDER + GAP, cy - 14.0), vec2(DONE_W, 28.0));
     let resp = ui.interact(done, ui.scope_id().with("tool_done"), Sense::click()).tip(tip);
     ui.painter().rect_filled(done, CornerRadius::same(6), if resp.hovered() { t.accent_hover } else { t.accent });
@@ -630,7 +625,7 @@ fn options_flyout(app: &mut FigApp, ui: &mut Ui, g: &Group, bottom_left: egui::P
     let mut chosen = None;
     egui::Area::new(flyout_id(g.key)).fixed_pos(pos2(bottom_left.x, bottom_left.y - size.y)).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-        ui.painter().rect_filled(rect, CornerRadius::same(13), t.menu);
+        ui.painter().rect_filled(rect, CornerRadius::same(crate::theme::MENU_RADIUS), t.menu);
         for (i, c) in items.iter().enumerate() {
             let at = vec2((i % cols) as f32, (i / cols) as f32) * (cell + 4.0);
             let r = Rect::from_min_size(rect.min + vec2(pad, pad) + at, vec2(cell, cell));
@@ -665,7 +660,7 @@ fn flyout(app: &mut FigApp, ui: &mut Ui, g: &Group, bottom_left: egui::Pos2) {
     let mut chosen = None;
     egui::Area::new(flyout_id(g.key)).fixed_pos(pos2(bottom_left.x, bottom_left.y - h)).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
         let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
-        ui.painter().rect_filled(rect, CornerRadius::same(13), t.menu);
+        ui.painter().rect_filled(rect, CornerRadius::same(crate::theme::MENU_RADIUS), t.menu);
         let mut y = rect.min.y + 8.0;
         for (tid, icon) in g.tools {
             let r = Rect::from_min_size(pos2(rect.min.x + 8.0, y), vec2(w - 16.0, item_h));
@@ -738,20 +733,18 @@ mod tests {
         assert_eq!(pill_rect(Rect::from_min_size(pos2(0.0, 0.0), vec2(4.0, 4.0)), full).width(), 0.0);
     }
 
-    /// The width the pill asks for is the width its items take — the groups, Actions, the divider
-    /// and the end (the mode switcher, or a board's two buttons), PAD in from either end and one
+    /// The width the pill asks for is the width its items take — the groups, Actions and the end (the mode switcher, or a board's two buttons), PAD in from either end and one
     /// GAP apart — so its last item ends exactly PAD from its right edge.
     #[test]
     fn the_pill_is_as_wide_as_its_items() {
         let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(1400.0, 800.0));
-        for (groups, board) in [(GROUPS, false), (BOARD_GROUPS, true)] {
+        for (groups, board) in [(GROUPS, false), (DEV_GROUPS, false), (BOARD_GROUPS, true)] {
             let pill = pill_rect(canvas, main_width(groups, board));
             let mut x = pill.min.x + PAD;
             for g in groups {
                 x += TOOL_CELL + if g.has_flyout() { FLYOUT_GAP + FLYOUT_W } else { 0.0 } + GAP;
             }
             x += TOOL_CELL + GAP; // Actions
-            x += DIVIDER + GAP; // the divider
             let end = if board { 2.0 * TOOL_CELL + GAP } else { 5.0 * TOOL_CELL };
             assert!((x + end - (pill.max.x - PAD)).abs() < 0.01, "board {board}: {} vs {}", x + end, pill.max.x - PAD);
         }
@@ -794,7 +787,7 @@ mod tests {
             assert_eq!(mark.len(), 1, "one width at {ppp}×: {mark:?}");
             assert_eq!(widths(ppp, Icon::Chevron, CARET), mark, "caret at {ppp}×");
             assert_eq!(widths(ppp, Icon::Code, GLYPH), mark, "mode mark at {ppp}×");
-            for icon in [Icon::Frame, Icon::Text] {
+            for icon in [Icon::Frame, Icon::Text, Icon::Annotate] {
                 assert_eq!(widths(ppp, icon, GLYPH), mark, "{icon:?} at {ppp}×");
             }
         }
