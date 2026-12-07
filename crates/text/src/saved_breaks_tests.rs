@@ -172,6 +172,25 @@ fn an_auto_width_text_cut_at_its_line_limit_in_a_stand_in_keeps_its_ellipsis_in_
 }
 
 #[test]
+fn a_stand_in_ellipsis_wider_than_the_width_its_file_saved_is_condensed_to_it() {
+    let Some(t) = text("Lo\nrem") else { return };
+    let mut t = missing_font(&t);
+    t.auto_resize = TextAutoResize::WidthAndHeight;
+    t.max_lines = 1;
+    let own = layout(&t, None, None);
+    assert!(own.truncated, "the text is cut after one line");
+    // The file's own, narrower font set the text in less than the stand-in's ellipsis alone.
+    let (w, h) = (width(&t, "\u{2026}") * 0.5, own.height);
+    t.save_size(w, h);
+    let l = layout(&t, Some(w), Some(h));
+    assert!(l.truncated);
+    let ellipsis = l.glyphs.last().expect("the ellipsis draws");
+    assert_eq!(ellipsis.char_start, ellipsis.char_end, "the line ends in an ellipsis");
+    let (x0, x1) = ink_x(&l);
+    assert!(l.width <= w + 1e-6 && x0 >= -1.0 && x1 <= w + 1.0, "ink {x0}..{x1}, width {} in a box {w} wide", l.width);
+}
+
+#[test]
 fn an_auto_height_text_in_a_stand_in_keeps_to_the_height_its_file_saved() {
     let Some(t) = text("Lorem ipsum dolor sit") else { return };
     let mut t = missing_font(&t);

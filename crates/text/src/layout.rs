@@ -1196,6 +1196,25 @@ fn squeeze_added_glyphs(out: &mut TextLayout, k: f64) {
     }
 }
 
+/// Condense the ellipsis ending the last line when even alone it runs past `width`, the width the
+/// file saved for an auto-width text a stand-in draws: a stand-in's ellipsis can be wider than
+/// the whole box the file's own font set the text in.
+fn condense_ellipsis(out: &mut TextLayout, width: f64) {
+    let Some(ge) = out.lines.last().map(|l| l.glyph_end) else { return };
+    let Some(g) = ge.checked_sub(1).and_then(|i| out.glyphs.get_mut(i)) else { return };
+    let room = width - g.x;
+    if g.advance <= 0.0 || g.x + g.advance <= width + 1e-6 || room <= 0.0 {
+        return;
+    }
+    let k = room / g.advance;
+    g.advance = room;
+    g.warp = Affine::translate((g.x, 0.0)) * Affine::scale_non_uniform(k, 1.0) * Affine::translate((-g.x, 0.0)) * g.warp;
+    let end = g.x + g.advance;
+    if let Some(l) = out.lines.last_mut() {
+        l.width = end;
+    }
+}
+
 fn truncate_layout(out: &mut TextLayout, finish: &LayoutFinish<'_>, squeeze: f64) {
     let LayoutFinish { text, box_height, wrap, lines, items, styles, saved_box, .. } = *finish;
     let trim = text.leading_trim == LeadingTrim::CapHeight && text.path.is_none();
@@ -1246,6 +1265,11 @@ fn truncate_layout(out: &mut TextLayout, finish: &LayoutFinish<'_>, squeeze: f64
         let saved_width = saved_box.filter(|_| text.auto_resize == TextAutoResize::WidthAndHeight).map(|(w, _)| w);
         add_ellipsis(out, wrap.or(saved_width));
         squeeze_added_glyphs(out, squeeze);
+        if wrap.is_none()
+            && let Some(w) = saved_width
+        {
+            condense_ellipsis(out, w);
+        }
         // The ellipsis can make the last line the widest: an auto-width box hugs it too.
         out.width = out.width.max(out.lines.last().map_or(0.0, |l| l.width));
         // Carets and selections reach every char the line shows, borrowed ones included.
