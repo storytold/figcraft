@@ -112,3 +112,52 @@ fn many_tiny_sides_draw_solid_instead_of_too_many_dashes() {
     let pieces = s.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count();
     assert!(pieces < 20_000, "{pieces} pieces");
 }
+
+/// Where `(seq, start)` from [`dash_layout`] draws dashes along a line `len` long, as `(from, to)`.
+fn dash_spans(seq: &[f64], start: f64, len: f64) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    let mut at = -start;
+    'outer: loop {
+        for (i, d) in seq.iter().enumerate() {
+            if i % 2 == 0 {
+                out.push((at, at + d));
+            }
+            at += d;
+            if at > 2.0 * len || out.len() > 10_000 {
+                break 'outer;
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn corner_dashes_reach_as_far_either_side_of_their_corner() {
+    // Sides of 10 and 39 (open), and a 10 × 39 loop: the sides fit the pattern at different scales.
+    for (len, corners, closed) in [(49.0, vec![10.0], false), (98.0, vec![0.0, 10.0, 49.0, 59.0], true), (140.0, vec![7.0, 100.0], false)] {
+        let (seq, start) = dash_layout(len, closed, Some(&corners), &[10.0, 10.0], 0.0);
+        let spans = dash_spans(&seq, start, len);
+        for c in corners.iter().copied().filter(|c| *c > 0.0) {
+            let (a, b) = *spans.iter().find(|(a, b)| *a <= c && c <= *b).unwrap_or_else(|| panic!("{len}: a dash on {c}"));
+            assert!(((c - a) - (b - c)).abs() < 1e-6, "{len}: the dash on {c} runs from {a} to {b}");
+            assert!(b - a > 1e-6, "{len}: the dash on {c} has a length");
+        }
+    }
+}
+
+#[test]
+fn a_variable_width_stroke_starts_where_its_offset_says() {
+    use crate::width::variable_outline;
+    use figcraft_doc::WidthProfile;
+    // A uniform profile draws as the plain stroke does, for offsets that start in a dash, in a gap
+    // and in a later pair of the pattern.
+    let profile = WidthProfile::new([(0.0, 1.0), (1.0, 1.0)]);
+    for offset in [0.0, 3.0, 10.0, 14.0, 21.0, 33.0, -7.0] {
+        let props = dashed(&[6.0, 4.0, 2.0, 8.0], offset, false);
+        let plain = stroke_center(&line(100.0), 2.0, &props);
+        let varied = variable_outline(&line(100.0), 2.0, &props, &profile).unwrap();
+        for x in (0..100).map(|i| f64::from(i) + 0.5) {
+            assert_eq!(covers(&varied, x, 0.0), covers(&plain, x, 0.0), "offset {offset} at {x}");
+        }
+    }
+}

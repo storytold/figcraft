@@ -188,7 +188,20 @@ fn outline_piece(path: &mut BezPath, pts: &[Point], hw: &[Half], closed: bool, s
 fn dashes(pts: &[Point], hw: &[Half], pattern: &[f64], offset: f64) -> Vec<(Vec<Point>, Vec<Half>)> {
     let mut out = Vec::new();
     let Some(&first) = pattern.first() else { return out };
-    let (mut idx, mut left, mut on) = (0usize, (first - offset).max(0.0), true);
+    // Walk into the pattern by the whole offset: it can start in any dash or gap.
+    let total: f64 = pattern.iter().sum();
+    let mut phase = if total > 0.0 && offset.is_finite() { offset.rem_euclid(total) } else { 0.0 };
+    let (mut idx, mut left, mut on) = (0usize, first, true);
+    for _ in 0..pattern.len() {
+        if phase <= left {
+            break;
+        }
+        phase -= left;
+        idx = (idx + 1) % pattern.len();
+        left = pattern.get(idx).copied().unwrap_or(first);
+        on = !on;
+    }
+    left = (left - phase).max(0.0);
     let mut cur: (Vec<Point>, Vec<Half>) = (pts.iter().take(1).copied().collect(), hw.iter().take(1).copied().collect());
     for (p, h) in pts.windows(2).zip(hw.windows(2)) {
         let (a, b, ha, hb) = (p[0], p[1], h[0], h[1]);
@@ -273,7 +286,7 @@ pub fn subpath_dash_layout(sub: &BezPath, pattern: &[f64], props: &StrokeProps) 
 
 /// How a line `len` long draws `pattern`: as [`line_dashes`] fits it, or, with `corners` (how far
 /// along the line each corner is), with a dash centred on every corner and a whole number of
-/// patterns on each side between them, dashes and gaps scaled together. A closed line without
+/// patterns on each side between them, spread to fill it. A closed line without
 /// corners fits a whole number of patterns round it. `offset` then moves the start that far
 /// further into the pattern.
 pub fn dash_layout(len: f64, closed: bool, corners: Option<&[f64]>, pattern: &[f64], offset: f64) -> (Vec<f64>, f64) {
@@ -313,22 +326,48 @@ fn corner_dashes(len: f64, closed: bool, corners: &[f64], pattern: &[f64]) -> Op
     if sides.len().saturating_mul(pattern.len()) > MAX_DASHES || !dashes_fit(len + sides.len() as f64 * total, pattern) {
         return None;
     }
-    // Each side: half a dash, whole patterns, and half a dash, so the halves meet at its corners.
+    // Each side takes a whole number of patterns, scaled to fit it.
+    let fits: Vec<(f64, f64)> = sides
+        .iter()
+        .map(|side| {
+            let n = (side / total + 0.01).floor().max(1.0);
+            (n, side / (n * total))
+        })
+        .collect();
+    // The half dash either side of a corner is the same length, so the dash is centred on it: half
+    // the first dash as the more tightly scaled of the two sides has it. An open line's ends have
+    // only their own side.
+    let count = sides.len();
+    let starts: Vec<f64> = (0..count)
+        .map(|i| {
+            let own = fits[i].1;
+            let before = if i > 0 { Some(fits[i - 1].1) } else { closed.then(|| fits[count - 1].1) };
+            first * before.map_or(own, |b| b.min(own)) / 2.0
+        })
+        .collect();
+    // Each side: its start half dash, the rest of its patterns (gap first) spread over what the
+    // halves leave, and its end half dash, the next side's start.
     let mut seq: Vec<f64> = Vec::new();
-    for side in sides {
-        let n = (side / total + 0.01).floor().max(1.0);
-        let k = side / (n * total);
-        let half = first * k / 2.0;
+    for (i, (side, (n, k))) in sides.iter().zip(&fits).enumerate() {
+        let start = starts[i];
+        let end = match starts.get(i + 1) {
+            Some(e) => *e,
+            None if closed => starts[0],
+            None => first * k / 2.0,
+        };
+        let rest = n * total - first;
+        if rest <= 1e-12 {
+            return None;
+        }
+        let spread = (side - start - end).max(0.0) / rest;
         match seq.last_mut() {
-            Some(last) => *last += half,
-            None => seq.push(half),
+            Some(last) => *last += start,
+            None => seq.push(start),
         }
-        for i in 0..(n as usize * pattern.len()) {
-            if i > 0 {
-                seq.push(pattern[i % pattern.len()] * k);
-            }
+        for j in 1..(*n as usize * pattern.len()) {
+            seq.push(pattern[j % pattern.len()] * spread);
         }
-        seq.push(half);
+        seq.push(end);
     }
     if closed {
         // The last side's half dash and the first's are one dash, round the first corner.
