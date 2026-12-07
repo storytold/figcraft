@@ -847,3 +847,45 @@ fn creating_a_variable_refuses_gradients_stale_rows_taken_names_and_unknown_coll
     assert_eq!(doc.variables.variables.len(), variables);
     assert!([a, b, c].iter().all(|id| doc.node(*id).unwrap().bound.is_empty()));
 }
+
+#[test]
+fn a_variable_created_from_a_translucent_bound_row_keeps_its_alpha() {
+    let mut s = Session::new();
+    let a = rectangle(&mut s, "#ff0000");
+    let b = rectangle(&mut s, "#0000ff");
+    let old = theme_variable(&mut s, "Glass", "#00ff0080");
+    run(&mut s, "variable.bind", json!({"id":a,"field":"fill","variable":old}));
+    let shown = |s: &Session| s.doc().unwrap().node(a).unwrap().fills[0].solid_color().unwrap();
+    let before = shown(&s);
+    assert!(before.a < 1.0);
+    let row = collect(s.doc().unwrap(), &[a, b]).into_iter().find(|g| g.variable.is_some()).unwrap();
+    let made = run(&mut s, "selection.createColorVariable", json!({"targets":row.targets}));
+    let doc = s.doc().unwrap();
+    assert_eq!(doc.node(a).unwrap().bound.get("fills/0/color").map(String::as_str), made["id"].as_str());
+    let Some(figcraft_doc::VariableValue::Color(c)) = doc.variables.get_by_id(made["id"].as_str().unwrap()).unwrap().values.values().next().cloned()
+    else {
+        panic!("a color value")
+    };
+    assert!((c.a - before.a).abs() < 1e-3, "the variable keeps the bound color's alpha: {c:?} vs {before:?}");
+    let after = shown(&s);
+    assert!((after.a - before.a).abs() < 1e-3 && after.to_hex() == before.to_hex(), "the layer looks the same: {before:?} vs {after:?}");
+}
+
+#[test]
+fn a_text_range_with_its_own_fills_is_refused_and_one_inheriting_the_layers_fills_is_bound() {
+    let mut s = Session::new();
+    let id = NodeId(run(&mut s, "text.create", json!({"text":"abc","props":{"fill":"#ff0000"}}))["id"].as_u64().unwrap());
+    run(&mut s, "text.style", json!({"id":id,"start":1,"end":2,"textFills":["#0000ff"]}));
+    let blue = group(&s, &[id], "0000FF");
+    assert!(blue.targets.iter().all(|t| t.range.is_some()));
+    assert!(selection_colors::create_variable_refusal(s.doc().unwrap(), &blue.targets).is_some());
+    let before = s.undo_depth();
+    assert!(s.execute("selection.createColorVariable", &json!({"targets":blue.targets})).is_err());
+    assert_eq!(s.undo_depth(), before);
+    assert!(s.doc().unwrap().variables.variables.is_empty(), "no unused variable is left behind");
+    // The ranges showing the layer's own fills hold its binding.
+    let red = group(&s, &[id], "FF0000");
+    assert!(selection_colors::create_variable_refusal(s.doc().unwrap(), &red.targets).is_none());
+    let made = run(&mut s, "selection.createColorVariable", json!({"targets":red.targets}));
+    assert_eq!(s.doc().unwrap().node(id).unwrap().bound.get("fills/0/color").map(String::as_str), made["id"].as_str());
+}

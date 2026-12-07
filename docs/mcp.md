@@ -2534,7 +2534,8 @@ Pass the returned target list to:
   collection's id or name), else the file's first local collection, else a new collection made in
   the same step; it is named `name`, else the next free `Color n` in that collection, and holds the
   color, alpha included, in every mode. It returns `{id, collection}`. Gradients and other paints,
-  a name the collection already has, and targets that no longer share one paint are refused.
+  text ranges with fills of their own (which can't hold a binding), a name the collection already
+  has, and targets that no longer share one paint are refused.
 - `selection.detachColor {targets}` to unlink the color style and the color variable of those
   slots, keeping their values.
 

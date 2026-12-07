@@ -148,7 +148,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "selection.createColorVariable",
             "Create selection color variable",
-            "{targets, collection? (a local collection: id or name; default: the first, else a new one), name? (default: the next free `Color n` there), description?} → {id, collection}; makes a color variable of the solid color the targets share (its alpha included, in every mode) and binds it to them as selection.bindColorVariable does; gradients and other paints, a name the collection has, or targets that no longer share one paint are refused",
+            "{targets, collection? (a local collection: id or name; default: the first, else a new one), name? (default: the next free `Color n` there), description?} → {id, collection}; makes a color variable of the solid color the targets share (its alpha included, in every mode) and binds it to them as selection.bindColorVariable does; gradients and other paints, text ranges with fills of their own (they can't hold a binding), a name the collection has, or targets that no longer share one paint are refused",
             true,
             create_variable
         ),
@@ -419,7 +419,8 @@ fn bind_variable(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Why a color variable can't be made from `targets` (`selection.createColorVariable`), if it can't:
 /// a variable holds one solid color, so every target must still be that same solid paint, in a slot
-/// that takes a color variable. The style picker leaves Create variable out for such rows.
+/// that takes a color variable and can hold a binding: a text range with fills of its own can't, so
+/// the new variable would bind nothing there. The style picker leaves Create variable out for such rows.
 pub fn create_variable_refusal(doc: &Document, targets: &[PaintTarget]) -> Option<String> {
     let Some(paint) = targets.first().and_then(|t| t.paint(doc)) else { return Some("a selection color target no longer exists".into()) };
     if !matches!(paint.kind, PaintKind::Solid { .. }) {
@@ -427,6 +428,9 @@ pub fn create_variable_refusal(doc: &Document, targets: &[PaintTarget]) -> Optio
     }
     if targets.iter().any(|t| t.paint(doc).as_ref() != Some(&paint)) {
         return Some("the targets no longer share one paint".into());
+    }
+    if targets.iter().any(|t| list_field(doc, t).is_none()) {
+        return Some("a text range with fills of its own can't be bound to a variable".into());
     }
     targets.iter().map(slot_field).zip(targets).find_map(|(field, t)| {
         (!crate::cmd::variables::field_takes(doc, t.id, &field, VariableType::Color)).then(|| format!("`{field}` doesn't take a color variable"))
@@ -448,8 +452,9 @@ fn create_variable(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let paint = targets.first().and_then(|t| t.paint(doc)).ok_or_else(|| bad(CMD, "a selection color target no longer exists"))?;
     let PaintKind::Solid { color } = paint.kind else { return Err(bad(CMD, "a color variable can only be made from solid paints")) };
-    // The alpha a typed or bound color brought (see `Paint::solid`); an opacity of the paint's own stays on the paint.
-    let value = VariableValue::Color(color.with_alpha(paint.color_alpha));
+    // The alpha the color carries: a bound variable's in the color itself, a typed color's in
+    // `color_alpha` (see `Paint::solid`). An opacity of the paint's own stays on the paint.
+    let value = VariableValue::Color(color.with_alpha(color.a * paint.color_alpha));
     let collection = match string(p, "collection") {
         Some(c) => Some(
             crate::library::local_collections(doc)
