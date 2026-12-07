@@ -86,7 +86,7 @@ fn mouse_enter_leave_and_hover_follow_the_pointer() {
     assert!(home.contains("<a data-hover=\"#s1\""), "while hovering shows the other screen");
     assert!(details.contains("data-enter=\"https://example.com/?a=1&amp;b=2\""), "web links on mouse enter, escaped");
     assert!(!details.contains("data-leave") && !html.contains("javascript:alert"), "only web links leave the prototype");
-    for js in ["pointerenter", "pointerleave", "dataset", "classList.add('hov')"] {
+    for js in ["pointermove", "pointerleave", "dataset", "classList.add('hov')", "a:not([href]){pointer-events:none}"] {
         assert!(html.contains(js), "the script follows the pointer: {js}");
     }
     let warnings = r["warnings"].to_string();
@@ -97,83 +97,111 @@ fn mouse_enter_leave_and_hover_follow_the_pointer() {
 }
 
 /// A browser just big enough for the exported script: screens are 100 by 100 at the origin, so a
-/// hotspot's percentages are its pixels. `PAGE` holds the page's hotspots, `SCRIPT` its script.
+/// hotspot's percentages are its pixels, and a click goes to the top-most hotspot under it that the
+/// page's style lets take pointer events. `PAGE` holds the page without its script, `SCRIPT` the script.
 const STUB: &str = r#"
 const listeners = (o) => { o.l = {}; o.addEventListener = (t, f) => (o.l[t] = o.l[t] || []).push(f); o.fire = (t, e) => (o.l[t] || []).forEach((f) => f(e)); return o; };
-const classes = () => { const s = new Set(); return { add: (c) => s.add(c), remove: (c) => s.delete(c), contains: (c) => s.has(c) }; };
+const classes = (init) => { const s = new Set(init); return { add: (c) => s.add(c), remove: (c) => s.delete(c), contains: (c) => s.has(c) }; };
 const sections = {};
-for (const m of PAGE.matchAll(/<section id="(s\d+)"/g)) sections[m[1]] = { id: m[1], classList: classes() };
-const anchors = [...PAGE.matchAll(/<a([^>]*)>/g)].map((m) => {
-  const attr = (n) => { const v = m[1].match(new RegExp(' ' + n + '="([^"]*)"')); return v && v[1].replace(/&amp;/g, '&'); };
-  const pc = (n) => +m[1].match(new RegExp(n + ':([\\d.]+)%'))[1];
-  const a = listeners({ href: attr('href'), dataset: {} });
-  for (const d of m[1].matchAll(/ data-([a-z-]+)(?:="([^"]*)")?/g)) a.dataset[d[1].replace(/-(\w)/g, (_, c) => c.toUpperCase())] = d[2] === undefined ? '' : d[2].replace(/&amp;/g, '&');
-  a.hash = a.href;
-  a.closest = (sel) => (a.href && a.href.startsWith('#s') ? a : null);
-  const [x, y, w, h] = [pc('left'), pc('top'), pc('width'), pc('height')];
-  a.getBoundingClientRect = () => ({ left: x, top: y, right: x + w, bottom: y + h });
-  a.name = attr('aria-label');
-  return a;
-});
+for (const m of PAGE.matchAll(/<section id="(s\d+)" class="([^"]*)"(.*?)<\/section>/g)) {
+  const anchors = [...m[3].matchAll(/<a([^>]*)>/g)].map((t) => {
+    const attr = (n) => { const v = t[1].match(new RegExp(' ' + n + '="([^"]*)"')); return v && v[1].replace(/&amp;/g, '&'); };
+    const pc = (n) => +t[1].match(new RegExp(n + ':([\\d.]+)%'))[1];
+    const a = { href: attr('href'), name: attr('aria-label'), dataset: {} };
+    for (const d of t[1].matchAll(/ data-([a-z-]+)(?:="([^"]*)")?/g)) a.dataset[d[1].replace(/-(\w)/g, (_, c) => c.toUpperCase())] = d[2] === undefined ? '' : d[2].replace(/&amp;/g, '&');
+    a.hash = a.href;
+    a.closest = () => (a.href && a.href.startsWith('#s') ? a : null);
+    const [x, y, w, h] = [pc('left'), pc('top'), pc('width'), pc('height')];
+    a.getBoundingClientRect = () => ({ left: x, top: y, right: x + w, bottom: y + h });
+    return a;
+  });
+  sections[m[1]] = { id: m[1], classList: classes(m[2].split(' ')), querySelectorAll: () => anchors };
+}
 const opened = [];
 let entries = [{ hash: '', state: null }], at = 0;
 const win = listeners({});
 global.addEventListener = win.addEventListener;
+// `hashchange` comes later, as a task of its own: here only at the next check, after any pointer
+// events in between.
+let changed = 0;
+const settle = () => { for (; changed > 0; changed--) win.fire('hashchange', {}); };
 global.location = {
   get hash() { return entries[at].hash; },
-  set hash(v) { entries = entries.slice(0, at + 1); entries.push({ hash: v, state: null }); at++; win.fire('hashchange', {}); },
+  set hash(v) { entries = entries.slice(0, at + 1); entries.push({ hash: v, state: null }); at++; changed++; },
   set href(v) { opened.push(v); },
 };
-global.history = { get state() { return entries[at].state; }, replaceState: (s) => (entries[at].state = s), back: () => { if (at > 0) { at--; win.fire('hashchange', {}); } } };
+global.history = { get state() { return entries[at].state; }, replaceState: (s) => (entries[at].state = s), back: () => { if (at > 0) { at--; changed++; } } };
 global.window = { open: (u) => opened.push('tab:' + u) };
-global.document = listeners({ body: { classList: classes() }, documentElement: listeners({}), querySelectorAll: () => anchors, querySelector: (s) => sections[s.slice(1)] });
+const all = Object.values(sections);
+global.document = listeners({
+  body: { classList: classes() },
+  documentElement: listeners({}),
+  querySelector: (s) => (s === '.start' ? all.find((x) => x.classList.contains('start')) : sections[s.slice(1)]),
+});
 eval(SCRIPT);
-const hot = (n) => anchors.find((a) => a.name === n);
+const visible = () => all.find((x) => x.classList.contains('hov')) || sections[location.hash.slice(1)] || document.querySelector('.start');
+const shown = () => (document.body.classList.contains('h') ? visible().id + ' (hover)' : location.hash || 'start');
 const mouse = { pointerType: 'mouse' }, touch = { pointerType: 'touch' };
-const enter = (n, e = mouse) => hot(n).fire('pointerenter', e);
-const leave = (n, e = mouse) => hot(n).fire('pointerleave', e);
 const move = (x, y, e = mouse) => document.fire('pointermove', { ...e, clientX: x, clientY: y });
-const click = (n) => document.fire('click', { target: hot(n), preventDefault() {} });
-const shown = () => (document.body.classList.contains('h') ? Object.values(sections).find((s) => s.classList.contains('hov')).id + ' (hover)' : location.hash || 'start');
-const check = (what, got, want) => { if (got !== want) { console.error(what + ': got ' + got + ', want ' + want); process.exit(1); } };
-const restart = (hash) => { entries = [{ hash, state: null }]; at = 0; };
+const takesClicks = (a) => a.href || !PAGE.includes('.s a:not([href]){pointer-events:none}');
+const clickAt = (x, y) => {
+  const r = (a) => a.getBoundingClientRect();
+  const top = visible().querySelectorAll().filter((a) => takesClicks(a) && x >= r(a).left && x < r(a).right && y >= r(a).top && y < r(a).bottom).pop();
+  document.fire('click', { target: top || { closest: () => null }, preventDefault() {} });
+};
+const check = (what, got, want) => { if (got !== want) { console.error(what + ': got ' + got + ', want ' + want); process.exit(1); } settle(); };
+const restart = (hash) => { entries = [{ hash, state: null }]; at = 0; changed = 1; settle(); };
 
-enter('hover');
-check('hovering shows its screen', shown(), 's1 (hover)');
-leave('hover');
 move(10, 10);
+check('hovering shows its screen', shown(), 's1 (hover)');
+move(12, 12);
 check('the hidden hotspot is not left while the pointer stays in its place', shown(), 's1 (hover)');
 check('hovering makes no history entry', entries.length, 1);
-move(50, 50);
+move(30, 30);
 check('leaving its place returns, then its mouse leave fires', shown(), '#s2');
 check('mouse leave marks its entry', history.state, 1);
+check('the hover screen\'s own hotspots are not left', entries.length, 2);
 
 restart('');
-enter('hover');
+move(10, 10);
 document.documentElement.fire('pointerleave', mouse);
 check('leaving the window also leaves the hotspot', shown(), '#s2');
 
 restart('');
-enter('enter');
+move(50, 10);
 check('mouse enter navigates', shown(), '#s1');
-enter('back');
+move(50, 50);
 check('mouse enter goes back to a screen the prototype showed', shown(), 'start');
 
 restart('#s1');
-enter('back');
-leave('leave');
+move(50, 50);
+move(10, 10);
+move(30, 30);
 check('back never leaves the prototype at the start of its history', shown(), '#s1');
 check('nothing opened', opened.length, 0);
-leave('leave', touch);
 
 restart('');
-enter('tap', touch);
-check('a tap does not hover', shown(), 'start');
-click('tap');
-leave('tap', touch);
-move(90, 90, touch);
-check('a tap clicks', shown(), '#s1');
-enter('web');
+move(50, 80);
+move(51, 81);
+check('the screen change is not a mouse leave: its back stays undone', shown(), '#s1');
+check('one entry', entries.length, 2);
+
+restart('');
+move(15, 55, touch);
+check('a touch does not hover', shown(), 'start');
+clickAt(15, 55);
+check('a click passes the hover-only layer on top to the clicking one below', shown(), '#s1');
+
+restart('');
+move(15, 55);
+check('the top-most layer that hovers shows its screen, past one on top that only leaves', shown(), 's2 (hover)');
+move(25, 65);
+check('leaving the hovering layer returns', shown(), 'start');
+move(35, 75);
+check('the layer on top enters and leaves too', shown(), '#s2');
+
+restart('');
+move(80, 80);
 check('a web link on mouse enter', opened.join(), 'https://example.com/?a=1&b=2');
 console.log('ok');
 "#;
@@ -188,7 +216,9 @@ fn hover_triggers_play_in_the_page_script() {
         idv(&ex(s, "shape.rectangle", json!({"x": x, "y": y, "width": 20, "height": 20, "parent": parent, "name": name})))
     };
     let (hover, enter, tap) = (layer(&mut s, a, 0, 0, "hover"), layer(&mut s, a, 40, 0, "enter"), layer(&mut s, a, 0, 40, "tap"));
-    let web = layer(&mut s, a, 70, 70, "web");
+    // Above the clicking `tap`, a layer that only leaves.
+    let cover = layer(&mut s, a, 10, 50, "cover");
+    let (web, bounce) = (layer(&mut s, a, 70, 70, "web"), layer(&mut s, a, 40, 70, "bounce"));
     let (leave, back) = (layer(&mut s, b, 0, 0, "leave"), layer(&mut s, b, 40, 40, "back"));
     let add = |s: &mut Session, id: NodeId, trigger: &str, action: Value| {
         ex(s, "proto.interaction.add", json!({"id": id, "trigger": {"type": trigger}, "action": action}));
@@ -198,6 +228,9 @@ fn hover_triggers_play_in_the_page_script() {
     add(&mut s, enter, "mouseEnter", json!({"type": "navigate", "dest": b}));
     add(&mut s, tap, "onHover", json!({"type": "navigate", "dest": c}));
     add(&mut s, tap, "onClick", json!({"type": "navigate", "dest": b}));
+    add(&mut s, cover, "mouseLeave", json!({"type": "navigate", "dest": c}));
+    add(&mut s, bounce, "mouseEnter", json!({"type": "navigate", "dest": b}));
+    add(&mut s, bounce, "mouseLeave", json!({"type": "back"}));
     add(&mut s, web, "mouseEnter", json!({"type": "openUrl", "url": "https://example.com/?a=1&b=2", "newTab": false}));
     add(&mut s, leave, "mouseLeave", json!({"type": "back"}));
     add(&mut s, back, "mouseEnter", json!({"type": "back"}));

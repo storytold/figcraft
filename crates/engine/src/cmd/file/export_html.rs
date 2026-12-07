@@ -21,26 +21,32 @@ const MAX_SIDE: f64 = 8192.0;
 /// Screen links mark the history entry they make, so Back never leaves the prototype for the page
 /// it was opened from (that entry, and a `#s…` URL followed from elsewhere, carry no mark).
 /// Hotspots' `data-enter` and `data-leave` links (`#s…`, `back` or a web link, `-blank` for a new
-/// tab) follow the pointer entering and leaving them. `data-hover` shows its screen (class `hov`)
-/// while the pointer stays where the hotspot was; leaving the window or any screen change ends it.
-/// Hiding the hotspot under its own hover screen isn't leaving it: its mouse leave fires when the
-/// pointer leaves the hotspot's place. Touch can't hover, so taps only click.
+/// tab) and `data-hover` screens follow the pointer by position, as in the player: every hotspot of
+/// the screen shown under the pointer (`inside`, top-most first) enters and leaves, and the top-most
+/// one that hovers shows its screen (class `hov`) while the pointer stays where it was. They take no
+/// clicks (see the style), so a click reaches the top-most clicking hotspot below them. A screen
+/// change forgets what the pointer was over without leaving it; only a hotspot hidden under its own
+/// hover screen leaves, once the pointer leaves its place or the window. Touch can't hover.
 const NAV_SCRIPT: &str = concat!(
+    "let h=null,inside=[];",
     "const go=(t,b)=>{if(t==='back'){if(history.state)history.back()}",
-    "else if(t[0]==='#'){if(t!==location.hash){location.hash=t;history.replaceState(1,'')}}",
+    "else if(t[0]==='#'){if(t!==location.hash){inside=[];location.hash=t;history.replaceState(1,'')}}",
     "else if(b)window.open(t,'_blank','noopener');else location.href=t};",
+    "const act=(a,k)=>{const d=a.dataset;if(d[k]){go(d[k],k+'Blank'in d);return 1}};",
     "document.addEventListener('click',e=>{const a=e.target.closest('a[href^=\"#s\"]');if(a){e.preventDefault();go(a.hash)}});",
-    "let h=null;const unhover=left=>{if(h){const d=h.a.dataset;h.s.classList.remove('hov');document.body.classList.remove('h');h=null;",
-    "if(left&&d.leave)go(d.leave,'leaveBlank'in d)}};",
-    "const hovers=e=>e.pointerType!=='touch';",
-    "document.querySelectorAll('.s a').forEach(a=>{const d=a.dataset;",
-    "a.addEventListener('pointerenter',e=>{if(!hovers(e))return;if(d.hover&&!h){const s=document.querySelector(d.hover);",
-    "if(s){h={a,r:a.getBoundingClientRect(),s};s.classList.add('hov');document.body.classList.add('h')}}",
-    "if(d.enter)go(d.enter,'enterBlank'in d)});",
-    "a.addEventListener('pointerleave',e=>{if(hovers(e)&&d.leave&&!(h&&h.a===a))go(d.leave,'leaveBlank'in d)})});",
-    "document.addEventListener('pointermove',e=>{if(h&&hovers(e)){const r=h.r;",
-    "if(e.clientX<r.left||e.clientX>=r.right||e.clientY<r.top||e.clientY>=r.bottom)unhover(1)}});",
-    "document.documentElement.addEventListener('pointerleave',e=>{if(hovers(e))unhover(1)});addEventListener('hashchange',()=>unhover())"
+    "const shown=()=>h?h.s:(/^#s\\d+$/.test(location.hash)&&document.querySelector(location.hash))||document.querySelector('.start');",
+    "const unhover=left=>{if(h){const a=h.a;h.s.classList.remove('hov');document.body.classList.remove('h');h=null;inside=[];",
+    "return left&&act(a,'leave')}};",
+    "const track=(x,y)=>{if(h&&!(x>=h.r.left&&x<h.r.right&&y>=h.r.top&&y<h.r.bottom)&&unhover(1))return;",
+    "const hits=x==null?[]:[...shown().querySelectorAll('a')].filter(a=>{const r=a.getBoundingClientRect();",
+    "return x>=r.left&&x<r.right&&y>=r.top&&y<r.bottom}).reverse();",
+    "const left=inside.filter(a=>!hits.includes(a)),entered=hits.filter(a=>!inside.includes(a));inside=hits;",
+    "for(const a of left)if(act(a,'leave'))return;for(const a of entered)if(act(a,'enter'))return;",
+    "const top=hits.find(a=>a.dataset.hover),s=top&&!h&&entered.includes(top)&&document.querySelector(top.dataset.hover);",
+    "if(s){h={a:top,r:top.getBoundingClientRect(),s};s.classList.add('hov');document.body.classList.add('h');inside=[]}};",
+    "document.addEventListener('pointermove',e=>{if(e.pointerType!=='touch')track(e.clientX,e.clientY)});",
+    "document.documentElement.addEventListener('pointerleave',e=>{if(e.pointerType!=='touch')track()});",
+    "addEventListener('hashchange',()=>{unhover();inside=[]})"
 );
 
 /// The trigger a hotspot's link answers to in the exported page.
@@ -174,7 +180,7 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
         "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><style>\
          html,body{{margin:0;height:100%}}body{{display:flex;align-items:center;justify-content:center;overflow:hidden;background:{}}}\
          .s{{display:none;position:relative;flex:none}}.s:target,.start{{display:block}}.s:target~.start{{display:none}}\
-         .s img{{display:block;width:100%;height:100%}}body.h .s{{display:none!important}}body.h .s.hov{{display:block!important}}.s a{{position:absolute}}.s a:focus-visible{{outline:2px solid #0d99ff;outline-offset:2px}}\
+         .s img{{display:block;width:100%;height:100%}}body.h .s{{display:none!important}}body.h .s.hov{{display:block!important}}.s a{{position:absolute}}.s a:not([href]){{pointer-events:none}}.s a:focus-visible{{outline:2px solid #0d99ff;outline-offset:2px}}\
          </style></head><body>{body}<script>{NAV_SCRIPT}</script></body></html>",
         attr_escape(&doc.name),
         background.to_css_hex()
