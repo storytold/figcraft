@@ -199,6 +199,7 @@ fn unset(key: &str) -> Option<Kv<'static>> {
         | "prototypeInteractions"
         | "fillGeometry"
         | "variableWidthPoints"
+        | "fontVariations"
         | "guides" => arr(Vec::new()),
         "cornerSmoothing" | "stackChildPrimaryGrow" => fl(0.0),
         "stackMode" => e("NONE"),
@@ -354,7 +355,7 @@ pub(super) fn style_fields(st: &TextStyle, f: &mut Fields) {
 /// (`wght` is 0x77676874), the axis's name, and the value. Registered axes get their names; another
 /// axis is named by its tag. A tag that isn't four ASCII characters is left out.
 fn font_variation(tag: &str, value: f64) -> Option<Kv<'static>> {
-    let bytes: [u8; 4] = tag.as_bytes().try_into().ok().filter(|b: &[u8; 4]| b.iter().all(|c| (0x20..0x7f).contains(c)))?;
+    let packed = axis_tag(tag)?;
     let name = match tag {
         "wght" => "Weight",
         "wdth" => "Width",
@@ -363,7 +364,13 @@ fn font_variation(tag: &str, value: f64) -> Option<Kv<'static>> {
         "opsz" => "Optical size",
         other => other,
     };
-    Some(o(vec![("axisTag", u(u32::from_be_bytes(bytes))), ("axisName", s(name)), ("value", fl(value))]))
+    Some(o(vec![("axisTag", u(packed)), ("axisName", s(name)), ("value", fl(value))]))
+}
+
+/// Axis tag `tag` packed big-endian, when it is four printable ASCII characters.
+pub(super) fn axis_tag(tag: &str) -> Option<u32> {
+    let bytes: [u8; 4] = tag.as_bytes().try_into().ok()?;
+    bytes.iter().all(|c| (0x20..0x7f).contains(c)).then(|| u32::from_be_bytes(bytes))
 }
 
 /// Where a style's characters sit on the line.
