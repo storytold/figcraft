@@ -308,6 +308,29 @@ fn a_truncating_label_in_a_stand_in_font_keeps_its_saved_line_and_no_ellipsis() 
 }
 
 #[test]
+fn more_paragraph_spacing_cuts_a_stand_ins_saved_lines_instead_of_drawing_them_closer() {
+    let Some(t) = text("Lorem ipsum\ndolor sit") else { return };
+    let mut t = missing_font(&t);
+    t.auto_resize = TextAutoResize::Truncate;
+    let w = width(&t, "Lorem ipsum") + 1.0;
+    let all = layout(&t, Some(w), None);
+    assert_eq!(all.lines.len(), 2);
+    // The file's own font fitted the two paragraphs in a box a little shorter.
+    let h = all.height * 0.95;
+    t.save_breaks_in(Vec::new(), w, h);
+    assert!(!layout(&t, Some(w), Some(h)).truncated, "as saved, the lines fit the box");
+    // Spaced further apart since, by a little: the lines would still fit drawn closer together,
+    // but the saved height was for the paragraphs as they were, so the box cuts them as usual.
+    let mut spaced = t.clone();
+    spaced.paragraph_spacing = all.height * 0.05;
+    assert!(spaced.saved_breaks_for(w).is_some(), "the saved line breaks still hold");
+    assert_eq!(spaced.saved_breaks_height(w), None, "the saved height doesn't");
+    let l = layout(&spaced, Some(w), Some(h));
+    assert!(l.truncated, "the box cuts the spaced lines");
+    assert!(l.glyphs.iter().all(|g| g.warp == figcraft_geom::Affine::IDENTITY), "nothing drawn closer together");
+}
+
+#[test]
 fn a_truncating_text_in_a_stand_in_font_keeps_its_saved_lines_when_they_run_a_little_taller() {
     let Some(t) = text("Lorem ipsum dolor sit") else { return };
     let mut t = missing_font(&t);

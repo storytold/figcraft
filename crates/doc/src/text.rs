@@ -660,6 +660,10 @@ pub struct SavedBreaks {
     /// The height of the box the file showed these lines in (0: not saved).
     #[serde(skip_serializing_if = "crate::node::is_default")]
     pub height: f64,
+    /// The content `height` was saved for ([`TextData::size_key`]): the vertical settings
+    /// (paragraph and list spacing, trim, line limit) count too, as they move the lines down.
+    #[serde(skip_serializing_if = "crate::node::is_default")]
+    pub height_for: u64,
 }
 
 /// An auto-size text's box size a file saved, for the content ([`TextData::size_key`]) it was
@@ -781,14 +785,17 @@ impl TextData {
     /// [`Self::save_breaks`] for a box `width` × `height` as the file showed the lines in.
     pub fn save_breaks_in(&mut self, starts: Vec<usize>, width: f64, height: f64) {
         let height = if height.is_finite() && height > 0.0 { height } else { 0.0 };
-        self.saved_breaks = Some(Box::new(SavedBreaks { starts, width, for_text: self.layout_key(), height }));
+        let height_for = if height > 0.0 { self.size_key() } else { 0 };
+        self.saved_breaks = Some(Box::new(SavedBreaks { starts, width, for_text: self.layout_key(), height, height_for }));
     }
 
     /// The height of the box the saved lines were shown in, while they hold for a box `width`
-    /// wide ([`Self::saved_breaks_for`]); None when no height was saved.
+    /// wide ([`Self::saved_breaks_for`]) and nothing that moves them down (paragraph spacing, say)
+    /// changed since ([`Self::size_key`]); None when no height was saved.
     pub fn saved_breaks_height(&self, width: f64) -> Option<f64> {
         self.saved_breaks_for(width)?;
-        self.saved_breaks.as_deref().map(|b| b.height).filter(|h| h.is_finite() && *h > 0.0)
+        let b = self.saved_breaks.as_deref()?;
+        (b.height.is_finite() && b.height > 0.0 && b.height_for == self.size_key()).then_some(b.height)
     }
 
     /// The saved line starts (empty: no wrapped line) while they still hold: the same box width and
