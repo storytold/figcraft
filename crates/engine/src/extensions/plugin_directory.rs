@@ -230,18 +230,21 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
     if manifest.permissions.network.is_some() {
         return Err(fail(NO_NETWORK));
     }
-    // An update accepted without showing the permissions again: only while they stay as they
-    // are; otherwise the next try asks first.
-    if get(p, "samePermissions") == Some(&Value::Bool(true))
-        && let Some(have) = s.prefs.plugins.iter().find(|ip| ip.manifest.id == manifest.id)
-        && (have.manifest.permissions != manifest.permissions || have.manifest.widget != manifest.widget)
-    {
-        for u in s.plugins.updates.iter_mut().filter(|u| u.entry.id == manifest.id) {
-            u.permissions_changed = true;
-        }
-        return Err(fail("its new version asks for other permissions: review them and update it again"));
-    }
     let source = address(&server);
+    // An update accepted without showing the permissions again: only of a plugin still installed
+    // from this directory (one removed meanwhile isn't put back), and only while its permissions
+    // stay as they are; otherwise the next try asks first.
+    if get(p, "samePermissions") == Some(&Value::Bool(true)) {
+        let Some(have) = s.prefs.plugins.iter().find(|ip| ip.manifest.id == manifest.id && ip.source.as_deref() == Some(source.as_str())) else {
+            return Err(fail("it isn't installed from this directory any more"));
+        };
+        if have.manifest.permissions != manifest.permissions || have.manifest.widget != manifest.widget {
+            for u in s.plugins.updates.iter_mut().filter(|u| u.entry.id == manifest.id) {
+                u.permissions_changed = true;
+            }
+            return Err(fail("its new version asks for other permissions: review them and update it again"));
+        }
+    }
     let path = save(s, &mut manifest, &bundle).map_err(|e| fail(&e))?;
     let out = json!({
         "installed": manifest.id,

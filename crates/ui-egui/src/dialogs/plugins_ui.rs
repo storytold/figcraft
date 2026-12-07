@@ -56,6 +56,8 @@ pub struct PluginsWindow {
     /// The confirmation is for an update the background check found (in the directory the plugin
     /// came from), not for the directory listed in Browse.
     pub confirm_update: bool,
+    /// The installed plugin whose update is downloading (removing it cancels the download).
+    pub updating: Option<String>,
     /// When (monotonic [`FrameClock`](crate::FrameClock), seconds) the directories installed plugins
     /// came from are next checked for newer versions (`None`: at the next chance).
     pub next_update_check: Option<f64>,
@@ -449,11 +451,13 @@ fn update(app: &mut FigApp, ctx: &Context, id: &str) {
         "confirm": true,
         "samePermissions": true,
     });
+    app.ui.plugins_manage.updating = Some(id.to_string());
     app.run_background(ctx, INSTALL, params, Box::new(updated));
 }
 
 /// An update was installed: say so.
 fn updated(app: &mut FigApp, _: &Context, v: Value) {
+    app.ui.plugins_manage.updating = None;
     let name = v["name"].as_str().unwrap_or(tr("the plugin")).to_string();
     app.toast(trf("Updated {name}", &[("name", &name)]));
 }
@@ -483,6 +487,12 @@ fn manage_window(app: &mut FigApp, ctx: &Context) {
     app.ui.plugins_window = open;
     match asked {
         Some(Manage::Remove(id)) => {
+            // An update of it on its way would put it back: stop waiting for it.
+            if app.ui.plugins_manage.updating.as_deref() == Some(id.as_str()) && app.session.waiting_for(INSTALL) {
+                app.cancel_background(INSTALL);
+                app.ui.plugins_manage.updating = None;
+                app.ui.plugins_manage.confirm = None;
+            }
             app.run("plugin.remove", json!({"id": id}));
         }
         Some(Manage::Import) => import_dialog(app),
@@ -731,12 +741,14 @@ fn confirm_window(app: &mut FigApp, ctx: &Context, t: &Tokens) {
     if install {
         // The window stays open (Installing…) until the download is in; an error leaves it open.
         let params = json!({"id": e.id, "version": e.version, "sha256": e.sha256, "server": server, "confirm": true});
+        app.ui.plugins_manage.updating = app.ui.plugins_manage.confirm_update.then(|| e.id.clone());
         app.run_background(
             ctx,
             INSTALL,
             params,
             Box::new(move |app, _, v| {
                 app.ui.plugins_manage.confirm = None;
+                app.ui.plugins_manage.updating = None;
                 let name = v["name"].as_str().unwrap_or(tr("the plugin")).to_string();
                 let args: &[(&str, &dyn std::fmt::Display)] = &[("name", &name)];
                 app.toast(if update { trf("Updated {name}", args) } else { trf("Installed {name}", args) });

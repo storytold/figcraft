@@ -229,9 +229,18 @@ fn update_check_asks_only_the_plugins_directories_and_keeps_permissions_as_appro
     assert_eq!(r["checked"], json!(["ws://127.0.0.1:9/"]));
     assert!(d.lock().unwrap().requests[before..].iter().all(|(server, _)| server == "ws://127.0.0.1:9/"));
     assert_eq!((r["updates"][0]["version"].as_str(), r["updates"][0]["permissionsChanged"].as_bool()), (Some("1.1.0"), Some(false)));
-    // The same permissions: updated without asking again, and no longer pending.
-    let u = s.execute("plugin.directory.install", &json!({"id": ID, "version": "1.1.0", "confirm": true, "samePermissions": true})).unwrap();
+    // The same permissions: updated from the plugin's own directory without asking again, and no
+    // longer pending.
+    let found = crate::plugin_directory::pending_updates(&s).next().unwrap().clone();
+    let install =
+        json!({"id": ID, "version": "1.1.0", "server": found.server, "sha256": found.entry.sha256, "confirm": true, "samePermissions": true});
+    let before = d.lock().unwrap().requests.len();
+    let u = s.execute("plugin.directory.install", &install).unwrap();
     assert_eq!(u["replaced"].as_bool(), Some(true));
+    let fetched_from: Vec<String> =
+        d.lock().unwrap().requests[before..].iter().filter(|(_, r)| matches!(r, PluginReq::Fetch { .. })).map(|(server, _)| server.clone()).collect();
+    assert_eq!(fetched_from, ["ws://127.0.0.1:9/"]);
+    assert_eq!(s.prefs.plugins[0].source.as_deref(), Some("ws://127.0.0.1:9/"));
     assert_eq!(crate::plugin_directory::pending_updates(&s).count(), 0);
     // A newer version that asks to edit the document needs the user to see that first.
     let b = Bundle {
@@ -243,9 +252,23 @@ fn update_check_asks_only_the_plugins_directories_and_keeps_permissions_as_appro
     d.lock().unwrap().plugins.push((PluginEntry { access: "write".into(), ..entry(ID, "2.0.0", &b) }, b));
     let r = s.execute("plugin.directory.updates", &json!({})).unwrap();
     assert_eq!(r["updates"][0]["permissionsChanged"].as_bool(), Some(true), "{r}");
-    let e = s.execute("plugin.directory.install", &json!({"id": ID, "version": "2.0.0", "confirm": true, "samePermissions": true})).unwrap_err();
+    let server = "ws://127.0.0.1:9/";
+    let e = s
+        .execute("plugin.directory.install", &json!({"id": ID, "version": "2.0.0", "server": server, "confirm": true, "samePermissions": true}))
+        .unwrap_err();
     assert!(e.to_string().contains("other permissions"), "{e}");
     assert_eq!(s.prefs.plugins[0].manifest.version, "1.1.0", "not updated behind the user's back");
+    // A plugin removed while its update downloads isn't put back by the update.
+    offer(&d, ID, "2.1.0");
+    s.execute("plugin.remove", &json!({"id": ID})).unwrap();
+    let e = s
+        .execute("plugin.directory.install", &json!({"id": ID, "version": "2.1.0", "server": server, "confirm": true, "samePermissions": true}))
+        .unwrap_err();
+    assert!(e.to_string().contains("isn't installed"), "{e}");
+    assert!(s.prefs.plugins.is_empty(), "the removed plugin stays removed");
+    // Installed again (1.1.0) for the last check.
+    s.execute("plugin.directory.install", &json!({"id": ID, "version": "1.1.0", "server": server, "confirm": true})).unwrap();
+    d.lock().unwrap().plugins.retain(|(e, _)| e.version != "2.1.0");
     // A server that can't be reached is reported, and what it offered is kept.
     s.live = Default::default();
     let r = s.execute("plugin.directory.updates", &json!({})).unwrap();
