@@ -74,6 +74,32 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
         app.clipboard_set_text(&figcraft_engine::cmd::proto::present_link(pres.current));
         app.toast(tr("Link copied"));
     }
+    // The comment mode shows the comments sidebar: the threads on the flow's screens. Picking one
+    // on another screen goes there first. The prototype keeps out of its room.
+    if live && pres.view.comments {
+        let t = Tokens::get(&ctx);
+        let frames = pres.flow_frames();
+        let picked = egui::Panel::right("present_comments")
+            .resizable(false)
+            .exact_size(COMMENTS_W)
+            .frame(egui::Frame::NONE.fill(t.panel).stroke(Stroke::new(1.0, t.border)))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+                        crate::comments::presenter_panel(app, ui, &frames)
+                    })
+                    .inner
+            })
+            .inner;
+        if let Some((id, frame)) = picked {
+            if frame != pres.current {
+                pres.go(frame, Transition::Instant, 0.0, Easing::Linear, now, true, false);
+            }
+            app.ui.comments.show(id);
+        }
+    }
     if pres.view.inspect {
         let t = Tokens::get(&ctx);
         egui::Panel::right("present_inspect")
@@ -82,8 +108,10 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
             .frame(egui::Frame::NONE.fill(t.panel).stroke(Stroke::new(1.0, t.border)))
             .show(ui, |ui| inspect_panel(app, ui, &pres));
     }
+    let mut area = ctx.content_rect();
     egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-        action = player(&mut pres, ui, ui.max_rect(), now, Chrome { keys: !typing, view_only, ..FULL }).or(action);
+        area = ui.max_rect();
+        action = player(&mut pres, ui, area, now, Chrome { keys: !typing, view_only, ..FULL }).or(action);
     });
     let picked_device = if pres.view.hide_ui { None } else { navigation_bar(&mut pres, &ctx, now, !view_only) };
     // Keys the prototype left alone: C shows the comments, F fills the screen.
@@ -130,7 +158,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
         && pres.view.comments
         && let Some((frame, place, clip)) = pres.shown
     {
-        crate::comments::presenter(app, &ctx, frame, place, clip);
+        crate::comments::presenter(app, &ctx, frame, place, clip, area);
     } else if app.ui.comments.open.is_some() || app.ui.comments.draft.is_some() {
         app.ui.comments.close();
     }
@@ -378,6 +406,8 @@ fn link_notice(app: &mut FigApp, p: &mut Presenter, ctx: &egui::Context, id: Id)
 
 /// The width of the presenter's Inspect panel.
 const INSPECT_W: f32 = 280.0;
+/// The width of the presenter's comments sidebar.
+pub(crate) const COMMENTS_W: f32 = 280.0;
 
 /// The presenter's Inspect panel: the inspected layer's properties, as in the Inspect tab.
 fn inspect_panel(app: &mut FigApp, ui: &mut Ui, pres: &Presenter) {

@@ -1081,8 +1081,31 @@ pub(crate) fn copy_for_ai(app: &mut FigApp, id: Option<u64>) {
 
 /// The Comments panel (right side, Comment tool).
 pub fn panel(app: &mut FigApp, ui: &mut Ui) {
+    if let Some(id) = threads(app, ui, None) {
+        app.run("comment.open", json!({"id": id, "view": "center"}));
+    }
+}
+
+/// The presenter's comments sidebar: the Comments panel's list kept to the threads on `frames`
+/// (the flow's screens). Returns the thread picked and the frame it is on; the presenter goes
+/// there and opens it.
+pub fn presenter_panel(app: &mut FigApp, ui: &mut Ui, frames: &[NodeId]) -> Option<(u64, NodeId)> {
+    let id = threads(app, ui, Some(frames))?;
+    let doc = app.session.doc().ok()?;
+    let frame = cc::frame_of(doc, doc.comment(id)?)?;
+    Some((id, frame))
+}
+
+/// A thread's row in the Comments panel's list.
+pub(crate) fn row_id(thread: u64) -> Id {
+    Id::unique(("comment_row", thread))
+}
+
+/// The Comments panel's header (filter and sort, search) and its list of threads, on every page or
+/// only on `frames`. Returns the thread clicked.
+fn threads(app: &mut FigApp, ui: &mut Ui, frames: Option<&[NodeId]>) -> Option<u64> {
     let t = Tokens::get(ui.ctx());
-    let Ok(ds) = app.session.ds() else { return };
+    let Ok(ds) = app.session.ds() else { return None };
     let page = ds.page;
     let doc = ds.doc.clone();
     let me = me(app);
@@ -1145,10 +1168,14 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
     ui.add_space(8.0);
     let search = app.ui.comments.search.clone();
     let q = Query { page: None, frame: None, filter: app.ui.comments.filter, sort: app.ui.comments.sort, text: &search };
-    let list = cc::query(&doc, &q, &me, legacy);
+    let on_frames = |c: &Comment| frames.is_none_or(|f| cc::frame_of(&doc, c).is_some_and(|x| f.contains(&x)));
+    let mut list = cc::query(&doc, &q, &me, legacy);
+    list.retain(|c| on_frames(c));
     if list.is_empty() {
-        let (title, sub) = if doc.comments.iter().any(|c| doc.pages.contains(&c.page)) {
+        let (title, sub) = if doc.comments.iter().any(|c| doc.pages.contains(&c.page) && on_frames(c)) {
             (tr("No matching comments"), tr("Try another search or filter."))
+        } else if frames.is_some() {
+            (tr("No comments yet"), tr("Click on the prototype to leave one."))
         } else {
             (tr("No comments yet"), tr("Click anywhere on the canvas to leave one."))
         };
@@ -1158,7 +1185,7 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
             ui.add_space(4.0);
             ui.label(egui::RichText::new(sub).font(regular(11.0)).color(t.text_tertiary));
         });
-        return;
+        return None;
     }
     let by_page = app.ui.comments.sort == Sort::Page;
     let scroll = std::mem::take(&mut app.ui.comments.scroll_to_open);
@@ -1178,7 +1205,8 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
         let w = ui.available_width();
         let body = ui.painter().layout(c.first.text.clone(), regular(12.0), t.text, w - 64.0);
         let lines = body.rows.len().clamp(1, 3) as f32;
-        let (r, resp) = ui.allocate_exact_size(vec2(w, 52.0 + 16.0 * lines), Sense::click());
+        let (r, _) = ui.allocate_exact_size(vec2(w, 52.0 + 16.0 * lines), Sense::hover());
+        let resp = ui.interact(r, row_id(c.id), Sense::click());
         if app.ui.comments.open == Some(c.id) {
             ui.painter().rect_filled(r, CornerRadius::ZERO, t.selected_row);
             if scroll {
@@ -1221,17 +1249,16 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
             go = Some(c.id);
         }
     }
-    if let Some(id) = go {
-        app.run("comment.open", json!({"id": id, "view": "center"}));
-    }
+    go
 }
 
 // ---------------------------------------------------------------------------------------------
 // The presenter.
 
 /// Pins on the presented `frame` (placed by the player's `place`, inside `clip`) while the
-/// presenter shows comments, and the open thread's popover (read and reply).
-pub fn presenter(app: &mut FigApp, ctx: &egui::Context, frame: NodeId, place: crate::present::Place, clip: Rect) {
+/// presenter shows comments, and the open thread's popover (read and reply), kept inside `bounds`
+/// (the player, beside the comments sidebar).
+pub fn presenter(app: &mut FigApp, ctx: &egui::Context, frame: NodeId, place: crate::present::Place, clip: Rect, bounds: Rect) {
     if escape(app, ctx) {
         return;
     }
@@ -1289,12 +1316,22 @@ pub fn presenter(app: &mut FigApp, ctx: &egui::Context, frame: NodeId, place: cr
                 ui.painter().circle_filled(rr.center(), 3.0, crate::theme::ACCENT_ON);
             },
         );
-        draft_composer(app, ctx, at, ctx.content_rect(), doc.page_of(frame).map(|page| (page, frame)));
+        draft_composer(app, ctx, at, bounds, doc.page_of(frame).map(|page| (page, frame)));
         return;
     }
-    match app.ui.comments.open.and_then(|o| pins.iter().find(|p| p.id == o)) {
-        Some(p) => thread(app, ctx, p.id, p.at, ctx.content_rect()),
-        // A thread on another frame (or none) closes.
-        None => app.ui.comments.close(),
+    let Some(open) = app.ui.comments.open else { return };
+    match pins.iter().find(|p| p.id == open) {
+        Some(p) => thread(app, ctx, p.id, p.at, bounds),
+        // A thread on this frame whose pin is scrolled out of view (picked in the sidebar) shows
+        // at the nearest edge of the view.
+        None => match doc.comment(open).filter(|c| cc::frame_of(&doc, c) == Some(frame)) {
+            Some(c) => {
+                let at = to_screen(c.position(&doc));
+                let inner = clip.shrink2(vec2(PIN.min(clip.width() * 0.5), PIN.min(clip.height() * 0.5)));
+                thread(app, ctx, open, at.clamp(inner.min, inner.max), bounds);
+            }
+            // A thread on another frame closes.
+            None => app.ui.comments.close(),
+        },
     }
 }

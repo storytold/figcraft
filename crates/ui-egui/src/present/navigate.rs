@@ -1,5 +1,5 @@
 use super::scroll::{apply_scroll, clamp_scroll, fit_viewport, page_settings, raise_fixed, viewport};
-use super::{Anim, Arc, Document, Easing, NodeId, Presenter, Scroller, Snapshot, Transition, Trigger, Value, Visit, json};
+use super::{Action, Anim, Arc, Document, Easing, HashSet, NodeId, Presenter, Scroller, Snapshot, Transition, Trigger, Value, VecDeque, Visit, json};
 
 impl Presenter {
     /// Close the top overlay; it animates out with its opening transition reversed.
@@ -248,6 +248,48 @@ impl Presenter {
         self.hovered.clear();
         self.rev += 1;
     }
+}
+
+impl Presenter {
+    /// The frames of the flow playing: [`flow_frames`] from where it started, with the frame on
+    /// screen (wherever it came from).
+    pub fn flow_frames(&self) -> Vec<NodeId> {
+        let mut out = self.doc.as_ref().map(|d| flow_frames(d, self.start)).unwrap_or_default();
+        if !out.contains(&self.current) {
+            out.push(self.current);
+        }
+        out
+    }
+}
+
+/// The screens a flow from `start` can reach: `start`, then every frame a "Navigate to" leads to
+/// from a screen already reached or from an overlay one opens (overlays themselves aren't screens),
+/// in the order they are reached.
+pub fn flow_frames(doc: &Document, start: NodeId) -> Vec<NodeId> {
+    let mut screens = vec![start];
+    let mut seen: HashSet<NodeId> = HashSet::from([start]);
+    let mut queue: VecDeque<NodeId> = VecDeque::from([start]);
+    while let Some(root) = queue.pop_front() {
+        for id in doc.subtree(root) {
+            let Some(n) = doc.node(id) else { continue };
+            for it in &n.interactions {
+                for a in figcraft_doc::proto::walk(&it.actions) {
+                    let (dest, screen) = match a {
+                        Action::Navigate { dest, .. } => (*dest, true),
+                        Action::OpenOverlay { dest, .. } | Action::SwapOverlay { dest } => (*dest, false),
+                        _ => continue,
+                    };
+                    if doc.contains(dest) && seen.insert(dest) {
+                        if screen {
+                            screens.push(dest);
+                        }
+                        queue.push_back(dest);
+                    }
+                }
+            }
+        }
+    }
+    screens
 }
 
 /// The soonest "after delay" interaction in `root`'s subtree that hasn't fired yet, and the seconds

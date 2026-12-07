@@ -280,9 +280,7 @@ fn the_presenter_shows_the_frames_comments() {
     key(&mut u, Key::C, Modifiers::SHIFT);
     assert_eq!(u.app.inspect()["presenter"]["comments"], true);
     // The frame is presented at 100% (Fit never scales up), centred under the bar.
-    let screen = egui::Rect::from_min_size(pos2(0.0, 80.0), vec2(1440.0, 820.0));
-    let frame_min = screen.center() - vec2(200.0, 150.0);
-    let pin = frame_min + vec2(100.0, 100.0) + vec2(14.0, -14.0);
+    let pin = presented_min() + vec2(100.0, 100.0) + vec2(14.0, -14.0);
     click(&mut u, pin);
     assert_eq!(comments(&u)["open"], c);
     assert!(u.app.ui.present.is_some(), "the click didn't reach the prototype or close it");
@@ -303,8 +301,118 @@ fn present_comment_mode() -> (Ui, figcraft_doc::NodeId, figcraft_doc::NodeId, Po
     u.run("proto.present", json!({"start": f}));
     key(&mut u, Key::C, Modifiers::NONE);
     assert_eq!(u.app.inspect()["presenter"]["comments"], true);
-    let screen = egui::Rect::from_min_size(pos2(0.0, 80.0), vec2(1440.0, 820.0));
-    (u, f, other, screen.center() - vec2(200.0, 150.0))
+    (u, f, other, presented_min())
+}
+
+/// The top-left of a presented 400 x 300 frame at 100% in the comment mode: centred under the bar
+/// in the room the comments sidebar leaves.
+fn presented_min() -> Pos2 {
+    let player = egui::Rect::from_min_max(pos2(0.0, 80.0), pos2(1440.0 - crate::present::COMMENTS_W, 900.0));
+    player.center() - vec2(200.0, 150.0)
+}
+
+/// A thread's row in the comments sidebar (or panel), if it is listed.
+fn row(u: &Ui, thread: u64) -> Option<egui::Rect> {
+    u.ctx.read_response(crate::comments::row_id(thread)).map(|r| r.rect)
+}
+
+/// Screens A (navigating to B), B (opening overlay O, which navigates to D), D and E (not in the
+/// flow), each with a comment; A presented in the comment mode.
+fn present_flow() -> (Ui, [figcraft_doc::NodeId; 5], [u64; 4]) {
+    let mut s = Session::new();
+    let frame =
+        |s: &mut Session, x: f64| id(&s.execute("node.create", &json!({"type": "frame", "x": x, "y": 0, "width": 400, "height": 300})).unwrap());
+    let a = frame(&mut s, 0.0);
+    let b = frame(&mut s, 600.0);
+    let o = frame(&mut s, 1200.0);
+    let d = frame(&mut s, 1800.0);
+    let e = frame(&mut s, 2400.0);
+    let link = |s: &mut Session, from: figcraft_doc::NodeId, action: Value| {
+        s.execute("proto.interaction.add", &json!({"id": from, "trigger": {"type": "onClick"}, "action": action})).unwrap();
+    };
+    link(&mut s, a, json!({"type": "navigate", "dest": b}));
+    link(&mut s, b, json!({"type": "openOverlay", "dest": o}));
+    link(&mut s, o, json!({"type": "navigate", "dest": d}));
+    let ca = add(&mut s, 100.0, 100.0, "On A", "Sam");
+    let cb = add(&mut s, 700.0, 100.0, "On B", "Sam");
+    let cd = add(&mut s, 1900.0, 100.0, "On D", "Sam");
+    let ce = add(&mut s, 2500.0, 100.0, "On E", "Sam");
+    let mut u = Ui::new(s);
+    u.run("proto.present", json!({"start": a}));
+    key(&mut u, Key::C, Modifiers::NONE);
+    (u, [a, b, o, d, e], [ca, cb, cd, ce])
+}
+
+#[test]
+fn the_flows_screens_are_the_ones_its_navigations_reach() {
+    let (u, [a, b, _, d, _], _) = present_flow();
+    let doc = u.app.session.doc().unwrap();
+    assert_eq!(crate::present::flow_frames(doc, a), vec![a, b, d], "an overlay isn't a screen, but where it leads is");
+    assert_eq!(crate::present::flow_frames(doc, d), vec![d]);
+}
+
+#[test]
+fn the_presenters_comment_mode_lists_the_flows_threads_in_a_sidebar() {
+    let (mut u, _, [ca, cb, cd, ce]) = present_flow();
+    let side = 1440.0 - crate::present::COMMENTS_W;
+    for c in [ca, cb, cd] {
+        let r = row(&u, c).unwrap_or_else(|| panic!("thread {c} is listed"));
+        assert!(r.min.x >= side - 1.0, "beside the prototype: {r:?}");
+    }
+    assert!(row(&u, ce).is_none(), "a thread off the flow isn't listed");
+    // The comment key closes it with the mode.
+    key(&mut u, Key::C, Modifiers::NONE);
+    assert_eq!(u.app.inspect()["presenter"]["comments"], false);
+    // A response is read from the last two passes: let the one the key came in go by.
+    u.frame(vec![]);
+    assert!(row(&u, ca).is_none(), "the sidebar closed");
+    key(&mut u, Key::C, Modifiers::NONE);
+    assert!(row(&u, ca).is_some(), "and opens again");
+}
+
+#[test]
+fn a_thread_picked_in_the_presenters_sidebar_on_another_screen_goes_there() {
+    let (mut u, [a, _, _, d, _], [ca, _, cd, _]) = present_flow();
+    let r = row(&u, cd).unwrap();
+    click(&mut u, r.center());
+    u.frames(2, Vec::new);
+    assert_eq!(u.app.inspect()["presenter"]["current"], json!(d), "the prototype went to the thread's screen");
+    assert_eq!(comments(&u)["open"], cd, "and shows the thread");
+    assert!(comments(&u)["draft"].is_null(), "the click on the sidebar placed no comment");
+    // Replying works as in the editor.
+    u.frame(vec![Event::Text("On it".into())]);
+    key(&mut u, Key::Enter, Modifiers::NONE);
+    let doc = u.app.session.doc().unwrap();
+    let c = doc.comment(cd).unwrap();
+    assert_eq!(c.replies.len(), 1, "the reply posted");
+    assert_eq!(c.replies[0].text, "On it");
+    // So does resolving: the thread's Resolve button.
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let out = u.frame_output(vec![]);
+    let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    let b = nodes.iter().find(|(_, n)| n.label() == Some("Resolve")).and_then(|(_, n)| n.bounds()).expect("a Resolve button");
+    click(&mut u, pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32));
+    assert!(u.app.session.doc().unwrap().comment(cd).unwrap().resolved, "the thread resolved");
+    u.frame(vec![]);
+    assert!(row(&u, cd).is_none(), "and leaves the list of open threads");
+    // A thread on the screen shown stays on it; one back on the first screen goes back there.
+    let r = row(&u, ca).unwrap();
+    click(&mut u, r.center());
+    u.frames(2, Vec::new);
+    assert_eq!(u.app.inspect()["presenter"]["current"], json!(a));
+    assert_eq!(comments(&u)["open"], ca);
+}
+
+#[test]
+fn a_click_on_the_presenters_sidebar_does_not_reach_the_prototype() {
+    let (mut u, [a, ..], _) = present_flow();
+    // Empty room at the bottom of the sidebar, level with the presented frame.
+    click(&mut u, pos2(1440.0 - crate::present::COMMENTS_W / 2.0, 880.0));
+    u.frames(10, Vec::new);
+    assert_eq!(u.app.inspect()["presenter"]["current"], json!(a));
+    assert!(comments(&u)["draft"].is_null());
+    assert_eq!(comments(&u)["open"], Value::Null);
 }
 
 fn comment_count(u: &Ui) -> usize {
@@ -396,9 +504,7 @@ fn a_comment_posted_in_the_overlap_anchors_to_the_presented_frame() {
     let mut u = Ui::new(s);
     u.run("proto.present", json!({"start": a}));
     key(&mut u, Key::C, Modifiers::NONE);
-    let screen = egui::Rect::from_min_size(pos2(0.0, 80.0), vec2(1440.0, 820.0));
-    let frame_min = screen.center() - vec2(200.0, 150.0);
-    click(&mut u, frame_min + vec2(250.0, 90.0));
+    click(&mut u, presented_min() + vec2(250.0, 90.0));
     u.frame(vec![Event::Text("overlap".into())]);
     key(&mut u, Key::Enter, Modifiers::NONE);
     assert_eq!(comment_count(&u), 1);
