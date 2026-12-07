@@ -11,7 +11,7 @@ pub fn label_at(doc: &Document, page: NodeId, labels: &[(NodeId, [Point; 4])], p
 }
 
 /// Whether `p` is inside the convex quadrilateral `q` (either winding; edges included).
-pub(super) fn in_quad(q: &[Point; 4], p: Point) -> bool {
+pub(crate) fn in_quad(q: &[Point; 4], p: Point) -> bool {
     let (mut left, mut right) = (false, false);
     for (a, b) in q.iter().zip(q.iter().cycle().skip(1)) {
         let side = (*b - *a).cross(p - *a);

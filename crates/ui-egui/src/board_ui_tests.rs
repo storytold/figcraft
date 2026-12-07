@@ -477,6 +477,120 @@ fn the_bars_colours_go_on_the_picked_cell_or_the_whole_table() {
     assert!(filled(&u, b), "the whole table");
 }
 
+/// A 2 × 3 table at the page's origin, selected, its cells `A1`…`C2`; the accessibility tree on.
+fn grab_table(u: &mut Ui) -> NodeId {
+    let cells = json!([["A1", "B1", "C1"], ["A2", "B2", "C2"]]);
+    let t = id(&u.app.run("board.table", json!({"cells": cells, "x": 0, "y": 0})).unwrap());
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    u.frame(vec![]);
+    t
+}
+
+/// The cells' texts, row by row.
+fn table_texts(u: &Ui, t: NodeId) -> Vec<Vec<String>> {
+    let d = u.app.session.doc().unwrap();
+    let rows = d.node(t).unwrap().children.iter().copied().filter(|c| !d.node(*c).unwrap().child_layout.absolute);
+    let text = |cell: &NodeId| match &d.node(d.node(*cell).unwrap().children[0]).unwrap().kind {
+        figcraft_doc::NodeKind::Text(td) => td.characters.clone(),
+        _ => panic!("not text"),
+    };
+    rows.map(|r| d.node(r).unwrap().children.iter().map(text).collect()).collect()
+}
+
+/// The middle of row `r`'s grabber (14 px left of the table) or column `c`'s (14 px above it).
+fn row_grab(u: &Ui, t: NodeId, r: usize) -> Pos2 {
+    let d = u.app.session.doc().unwrap();
+    let rows: Vec<f64> =
+        d.node(t).unwrap().children.iter().filter_map(|c| d.node(*c)).filter(|n| !n.child_layout.absolute).map(|n| n.height).collect();
+    let y = rows[..r].iter().sum::<f64>() + rows[r] / 2.0;
+    u.app.to_screen(0.0, y) - egui::vec2(14.0, 0.0)
+}
+
+fn column_grab(u: &Ui, c: usize) -> Pos2 {
+    u.app.to_screen(160.0 * c as f64 + 80.0, 0.0) - egui::vec2(0.0, 14.0)
+}
+
+/// The middle of the control the accessibility tree labels `label`, if it is on screen.
+fn labelled(u: &mut Ui, label: &str) -> Option<Pos2> {
+    let tree = u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
+    let b = tree.iter().map(|(_, n)| n).find(|n| n.label() == Some(label)).and_then(|n| n.bounds())?;
+    Some(pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+}
+
+fn mouse_drag(u: &mut Ui, from: Pos2, to: Pos2) {
+    u.frame(vec![Event::PointerMoved(from)]);
+    let press = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    u.frame(vec![press(from, true)]);
+    for t in 1..=8 {
+        u.frame(vec![Event::PointerMoved(from + (to - from) * (t as f32 / 8.0))]);
+    }
+    u.frame(vec![press(to, false)]);
+    u.frame(vec![]);
+}
+
+/// A click on a row's grabber picks the whole row: the bar's colours go on its cells, and the bar
+/// offers inserting a row above or below it and deleting it.
+#[test]
+fn a_grabber_click_picks_the_row_and_the_bar_edits_it() {
+    let mut u = board();
+    let t = grab_table(&mut u);
+    assert!(labelled(&mut u, "Add row").is_some() && labelled(&mut u, "Insert row above").is_none());
+    let at = row_grab(&u, t, 1);
+    click(&mut u, at);
+    assert_eq!(u.app.session.selection(), [t]);
+    let line = figcraft_engine::board_table::picked_line(&u.app.session).unwrap();
+    assert_eq!((line.column, line.index), (false, 1));
+    let picked = figcraft_engine::board_table::active_cells(&u.app.session);
+    assert_eq!(picked.len(), 3);
+    let blue = labelled(&mut u, "Blue").unwrap();
+    click(&mut u, blue);
+    let d = u.app.session.doc().unwrap();
+    assert!(picked.iter().all(|c| !d.node(*c).unwrap().fills.is_empty()), "every cell of the row");
+    let first_row = d.node(t).unwrap().children[0];
+    assert!(d.node(first_row).unwrap().children.iter().all(|c| d.node(*c).unwrap().fills.is_empty()), "no other row");
+    // The row's menu on the bar: insert above it, then delete it.
+    assert!(labelled(&mut u, "Add row").is_none());
+    let above = labelled(&mut u, "Insert row above").unwrap();
+    click(&mut u, above);
+    assert_eq!(table_texts(&u, t), [vec!["A1", "B1", "C1"], vec!["", "", ""], vec!["A2", "B2", "C2"]]);
+    let line = figcraft_engine::board_table::picked_line(&u.app.session).unwrap();
+    assert_eq!(line.index, 2, "still the same row");
+    let delete = labelled(&mut u, "Delete row").unwrap();
+    click(&mut u, delete);
+    assert_eq!(table_texts(&u, t), [vec!["A1", "B1", "C1"], vec!["", "", ""]]);
+    assert!(figcraft_engine::board_table::picked_line(&u.app.session).is_none());
+    // A column's grabber: its own menu.
+    let at = column_grab(&u, 0);
+    click(&mut u, at);
+    let right = labelled(&mut u, "Insert column right").unwrap();
+    click(&mut u, right);
+    assert_eq!(table_texts(&u, t), [vec!["A1", "", "B1", "C1"], vec!["", "", "", ""]]);
+}
+
+/// Dragging a grabber moves its row or column, in one undo step.
+#[test]
+fn dragging_a_grabber_moves_the_row_or_column() {
+    let mut u = board();
+    let t = grab_table(&mut u);
+    let (from, to) = (column_grab(&u, 0), column_grab(&u, 2));
+    mouse_drag(&mut u, from, to);
+    assert_eq!(table_texts(&u, t), [["B1", "C1", "A1"], ["B2", "C2", "A2"]]);
+    // The moved column stays picked, and the table stays where it was.
+    let line = figcraft_engine::board_table::picked_line(&u.app.session).unwrap();
+    assert_eq!((line.column, line.index), (true, 2));
+    let at = u.app.session.doc().unwrap().node(t).unwrap().transform.translation();
+    assert_eq!((at.x, at.y), (0.0, 0.0));
+    u.app.run("edit.undo", json!({}));
+    u.frame(vec![]);
+    assert_eq!(table_texts(&u, t), [["A1", "B1", "C1"], ["A2", "B2", "C2"]], "one undo step");
+    // A row's grabber dragged below the table: the last row.
+    let from = row_grab(&u, t, 0);
+    let to = u.app.to_screen(0.0, 400.0) - egui::vec2(14.0, 0.0);
+    mouse_drag(&mut u, from, to);
+    assert_eq!(table_texts(&u, t), [["A2", "B2", "C2"], ["A1", "B1", "C1"]]);
+}
+
 /// Moving a selected connector's end with the mouse: it snaps to a side, and with Cmd/Ctrl held it
 /// goes where the pointer is on the object.
 #[test]

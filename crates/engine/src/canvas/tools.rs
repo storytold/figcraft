@@ -34,7 +34,7 @@ pub use handles::{
     PENCIL_STROKE, SMALL_BOX_PX, anchor_name, anchor_of, box_sides_px, handle_at, handle_at_corners, label_at, locked_in, scale_anchor_point,
     selection_box, selection_frame, shared_rotation_degrees,
 };
-pub(crate) use handles::{SNAP_PX, UNMEASURED_SNAP_PX, handle_cursor, readable_text_fills, resized_box};
+pub(crate) use handles::{SNAP_PX, UNMEASURED_SNAP_PX, handle_cursor, in_quad, readable_text_fills, resized_box};
 #[cfg(test)]
 pub(crate) use pen::pressure_profile;
 
@@ -559,6 +559,8 @@ pub(crate) enum Gesture {
     },
     /// Dragging the border between two columns or two rows of the selected table (pressed at the point).
     TableBorder(crate::board_table::Border, Point),
+    /// Dragging a row's or a column's grabber of the selected table (pressed at the point).
+    TableGrab(crate::board_table::Grabber, Point),
     /// Dragging the selected connector `id`'s path handle for `portion` (pressed at `start`).
     Reshape {
         id: NodeId,
@@ -687,8 +689,10 @@ pub struct ToolState {
     pub pencil_ink: Ink,
     /// The board tools' colours and choices.
     pub board: crate::board::BoardTool,
-    /// The table cell colours apply to, and where the press that may pick another one was.
-    pub(crate) table_cell: Option<NodeId>,
+    /// The table cells colours apply to, and where the press that may pick another one was.
+    pub(crate) table_cells: Vec<NodeId>,
+    /// Whether those cells are a column (`Some(true)`) or a row picked with its grabber.
+    pub(crate) table_line: Option<bool>,
     pub(crate) table_press: Option<Point>,
     /// The eyedropper samples for a colour picker (`edit.pickColor` with `apply: false`): the
     /// colour goes to `picked`, for the picker to write to the paint it edits, not to the fill.

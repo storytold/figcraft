@@ -227,6 +227,9 @@ icons! {
     RemoveRow,
     AddColumn,
     RemoveColumn,
+    /// A row inserted above a table's, a column to the left of one.
+    AddRowAbove,
+    AddColumnLeft,
     /// Board tools: a chisel-tipped marker; a broad highlighter over its band; a connector
     /// between two boxes; shapes (a square behind a circle); a stamp (a badge with a check).
     Marker,

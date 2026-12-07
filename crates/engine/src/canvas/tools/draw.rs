@@ -269,6 +269,7 @@ impl Session {
             Gesture::Reattach { id, from, start } => self.reattach_up(ev, id, from, start)?,
             Gesture::Reshape { id, portion, start } => self.reshape_up(ev, id, portion, start)?,
             Gesture::TableBorder(b, start) => self.table_border_up(ev, b, start)?,
+            Gesture::TableGrab(g, start) => self.table_grab_up(ev, g, start)?,
             Gesture::TextSelect { .. } | Gesture::TextBox { .. } | Gesture::Marquee { .. } | Gesture::None => {}
             Gesture::PenDrag { .. } | Gesture::ShapeBuild { .. } | Gesture::Origin => {}
             Gesture::Vector(_) => self.commit_interaction()?,

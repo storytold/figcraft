@@ -122,6 +122,8 @@ struct Has {
     /// Every selected board object is a connector: the colour part offers any colour too.
     only_lines: bool,
     table: bool,
+    /// The table part's width (its buttons depend on whether a row or column is picked).
+    table_w: f32,
     /// The first selected code block's language: the bar ends in the language menu.
     code: Option<CodeLanguage>,
     /// One link card selected: the bar offers to open its page.
@@ -193,6 +195,7 @@ fn has(app: &FigApp) -> Option<Has> {
             Some(BoardItem::Label { .. }) => h.text = true,
             Some(BoardItem::Table) => {
                 h.table = true;
+                h.table_w = crate::board_picker::table_part_w(app);
                 h.color = true;
             }
             Some(BoardItem::CodeBlock { language }) => {
@@ -245,7 +248,7 @@ impl Has {
             w += LINE_W - if self.connector.as_ref().is_some_and(|l| l.branch) { ROUTING_W } else { 0.0 };
         }
         if self.table {
-            w += crate::board_picker::TABLE_PART_W;
+            w += self.table_w;
         }
         if self.code.is_some() {
             w += LANGUAGE_W + PART_END;
@@ -348,8 +351,8 @@ fn color_part(app: &mut FigApp, ui: &mut Ui, mut x: f32, cy: f32, t: &Tokens, li
         }
         paint_choice(ui.painter(), r, &Mark::Color(*c), t.icon);
         if resp.clicked() {
-            let cell = figcraft_engine::board_table::active_cell(&app.session);
-            app.run("board.setColor", cell.map_or(json!({"color": name}), |c| json!({"ids": [c], "color": name})));
+            let cells = figcraft_engine::board_table::active_cells(&app.session);
+            app.run("board.setColor", if cells.is_empty() { json!({"color": name}) } else { json!({"ids": cells, "color": name}) });
         }
         x += SWATCH + GAP;
     }

@@ -78,9 +78,10 @@ impl Session {
         ds.selection = ids;
         ds.clean_selection();
         ds.revision += 1;
-        // A table cell picked with a click lasts only while the selection stays put.
+        // Table cells picked with a click last only while the selection stays put.
         if moved {
-            self.tool.table_cell = None;
+            self.tool.table_cells.clear();
+            self.tool.table_line = None;
         }
     }
 
