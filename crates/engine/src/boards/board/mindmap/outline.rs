@@ -7,15 +7,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use figcraft_doc::{BoardItem, Document, MIND_MAX_NODES, NodeId};
 use serde_json::{Value, json};
 
-use super::super::{Result, Session, bad, id, is_board, num, require, text_of};
+use super::super::{Result, Session, bad, get, id, is_board, require, text_of};
 use super::{
     Branch, Grow, arriving, branches, child_side, children_of, hangs_under, lay_out_ranked, map_children, map_root, set_routing, set_side, target,
     under,
 };
 use crate::EngineError;
+use crate::params::f64_of;
 
 /// The ways a node's children grow, in outline order.
-const GROWS: [Grow; 3] = [Grow::Right, Grow::Left, Grow::Down];
+pub(super) const GROWS: [Grow; 3] = [Grow::Right, Grow::Left, Grow::Down];
 
 /// One row of a map's outline: a node, how deep it is (the first node: 0) and its text.
 #[derive(Clone, Debug, PartialEq)]
@@ -158,9 +159,18 @@ pub(in super::super) fn mind_map_move(s: &mut Session, p: &Value) -> Result<Valu
     if parent == node || hangs_under(&bs, parent, node) {
         return Err(bad(cmd, "a node can't hang from itself or from a node under it"));
     }
+    if map_root(&bs, parent) != map_root(&bs, node) {
+        return Err(bad(cmd, "`parent` is a node of the same mind map"));
+    }
     let sibs: Vec<(NodeId, Grow)> =
         GROWS.into_iter().flat_map(|g| map_children(doc, &bs, parent, g).into_iter().map(move |c| (c, g))).filter(|(c, _)| *c != node).collect();
-    let index = num(p, "index").map_or(sibs.len(), |i| if i.is_finite() { i.max(0.0).min(sibs.len() as f64) as usize } else { sibs.len() });
+    let index = match get(p, "index") {
+        None => sibs.len(),
+        Some(v) => match f64_of(v) {
+            Some(i) if i.fract() == 0.0 && (0.0..=sibs.len() as f64).contains(&i) => i as usize,
+            _ => return Err(bad(cmd, format!("`index` is a whole number from 0 to {} (the parent's other children)", sibs.len()))),
+        },
+    };
     let near = sibs.get(index).or_else(|| index.checked_sub(1).and_then(|k| sibs.get(k)));
     let grow = near.map_or_else(|| if parent == a.parent { a.grow } else { child_side(&bs, parent) }, |s| s.1);
     let (before, after) = sibs.split_at(index);
