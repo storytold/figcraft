@@ -166,6 +166,10 @@ impl Session {
     /// Drop the gesture under way (a drag, a resize, a shape being drawn), restoring the document
     /// as Escape does; the UI calls it when Dev Mode starts, where nothing may move.
     pub fn drop_gesture(&mut self) -> Result<()> {
+        if matches!(self.tool.gesture, Gesture::Tape { .. }) {
+            // Only the strip shown goes: an edit made during the drag stays.
+            return self.tape_abandon();
+        }
         self.tool.gesture = Gesture::None;
         self.tool.highlighter_preview = None;
         self.cancel_interaction()

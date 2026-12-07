@@ -335,6 +335,41 @@ fn switching_tools_during_a_tape_drag_drops_the_strip_and_keeps_edits_made_meanw
     assert!(s.doc().unwrap().node(during).is_none() && tapes(&s).is_empty(), "then the one made during the drag");
 }
 
+#[test]
+fn an_edit_made_during_a_tape_drag_stays_as_the_pointer_moves_and_lets_go() {
+    let mut s = board();
+    s.execute("tool.tape", &json!({})).unwrap();
+    let steps = s.ds().unwrap().history.undo.len();
+    s.pointer(&PointerEvent::at(PointerKind::Down, 10.0, 10.0, 1.0)).unwrap();
+    s.pointer(&PointerEvent::at(PointerKind::Move, 100.0, 10.0, 1.0)).unwrap();
+    let during = id(&s.execute("board.sticky", &json!({"x": 0, "y": 400})).unwrap(), "id");
+    for x in [200.0, 250.0] {
+        s.pointer(&PointerEvent::at(PointerKind::Move, x, 10.0, 1.0)).unwrap();
+        assert!(s.doc().unwrap().node(during).is_some(), "the edit stays as the strip follows the pointer");
+        assert_eq!(tapes(&s).len(), 1, "one strip shown");
+    }
+    s.pointer(&PointerEvent::at(PointerKind::Up, 300.0, 10.0, 1.0)).unwrap();
+    assert!(s.doc().unwrap().node(during).is_some(), "and once the strip is laid");
+    let t = tapes(&s);
+    assert_eq!(t.len(), 1, "the strip laid, the one shown gone");
+    let (a, b) = ends(&s, t[0]);
+    assert!(near(a, Point::new(10.0, 10.0)) && near(b, Point::new(300.0, 10.0)), "{a:?} → {b:?}");
+    assert!(s.ds().unwrap().interaction.is_none());
+    assert_eq!(s.ds().unwrap().history.undo.len(), steps + 2, "the edit and the strip, a step each");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(tapes(&s).is_empty() && s.doc().unwrap().node(during).is_some(), "undo takes the strip away first");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.doc().unwrap().node(during).is_none(), "then the edit");
+    // Escape mid-drag takes away the strip shown, not an edit made meanwhile.
+    s.pointer(&PointerEvent::at(PointerKind::Down, 10.0, 100.0, 1.0)).unwrap();
+    s.pointer(&PointerEvent::at(PointerKind::Move, 200.0, 100.0, 1.0)).unwrap();
+    let kept = id(&s.execute("board.sticky", &json!({"x": 0, "y": 600})).unwrap(), "id");
+    s.escape().unwrap();
+    assert!(tapes(&s).is_empty() && s.doc().unwrap().node(kept).is_some() && s.ds().unwrap().interaction.is_none());
+    s.pointer(&PointerEvent::at(PointerKind::Up, 200.0, 100.0, 1.0)).unwrap();
+    assert!(tapes(&s).is_empty() && s.doc().unwrap().node(kept).is_some(), "letting go after Escape lays nothing");
+}
+
 /// A small PNG, base64 as `data` takes it.
 fn picture() -> String {
     use base64::Engine as _;

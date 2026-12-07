@@ -535,9 +535,9 @@ impl Session {
                 self.connect_drag(ev, from, start);
                 return Ok(());
             }
-            Gesture::Tape { start, .. } => {
-                let start = *start;
-                return self.tape_drag(ev, start);
+            Gesture::Tape { start, preview } => {
+                let (start, preview) = (*start, *preview);
+                return self.tape_drag(ev, start, preview);
             }
             Gesture::InkLasso { points } => {
                 let points = points.clone();

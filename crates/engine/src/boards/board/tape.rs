@@ -239,6 +239,16 @@ pub(super) fn paint(doc: &mut Document, id: NodeId, color: Color) -> Result<bool
     Ok(painted)
 }
 
+/// Take away the strip `shown` while the tape tool drags (if it is still there and still tape).
+fn unshow(doc: &mut Document, shown: Option<NodeId>) -> Result<()> {
+    if let Some(id) = shown
+        && doc.node(id).is_some_and(|n| matches!(n.board, Some(BoardItem::Tape { .. })))
+    {
+        doc.remove(id)?;
+    }
+    Ok(())
+}
+
 /// Where a strip laid with the tape tool runs: from the press to the pointer, at most
 /// [`TAPE_MAX_LENGTH`] long; a click (or a drag shorter than the shortest strip, at high zoom)
 /// lays a short piece, as long as the tape is wide, centred on it.
@@ -256,39 +266,56 @@ impl Session {
     pub(crate) fn tape_down(&mut self, ev: &PointerEvent) -> Result<()> {
         self.tool.gesture = Gesture::Tape { start: ev.p(), preview: None };
         self.begin_interaction("Washi tape")?;
-        self.tape_drag(ev, ev.p())
+        self.tape_drag(ev, ev.p(), None)
     }
 
-    pub(crate) fn tape_drag(&mut self, ev: &PointerEvent, start: Point) -> Result<()> {
+    /// The strip shown follows the pointer. It is redrawn in the document as it is now, not in the
+    /// one from before the drag, so an edit made meanwhile (a command run during the drag) stays.
+    /// `shown` is the strip shown till now.
+    pub(crate) fn tape_drag(&mut self, ev: &PointerEvent, start: Point, shown: Option<NodeId>) -> Result<()> {
+        self.tool.gesture = Gesture::Tape { start, preview: shown };
         let (a, b) = span(ev, start);
         let (page, pattern, color) = (self.page()?, self.tool.board.tape, self.tool.board.tape_color);
-        let mut shown = None;
-        let res = self.preview(|d, _| make(d, page, a, b, pattern, color, None).map(|id| shown = Some(id)));
-        self.tool.gesture = Gesture::Tape { start, preview: shown };
-        res
+        let ds = self.ds_mut()?;
+        if ds.interaction.is_none() {
+            return Err(crate::EngineError::NoGesture);
+        }
+        let before = ds.doc.clone();
+        let mut doc = (*before).clone();
+        unshow(&mut doc, shown)?;
+        let id = make(&mut doc, page, a, b, pattern, color, None)?;
+        crate::derived::normalize(&mut doc, &before);
+        ds.doc = std::sync::Arc::new(doc);
+        ds.clean_selection();
+        ds.revision += 1;
+        self.tool.gesture = Gesture::Tape { start, preview: Some(id) };
+        Ok(())
     }
 
-    /// The tool changes before the strip is laid: only the strip shown while it was dragged goes.
-    /// What was done meanwhile (a command run during the drag) stays, as one undo step.
-    pub(crate) fn tape_abandon(&mut self) -> Result<()> {
-        let Gesture::Tape { preview, .. } = std::mem::take(&mut self.tool.gesture) else { return Ok(()) };
+    /// The strip shown while it was dragged goes; what was done meanwhile (a command run during the
+    /// drag) stays, as one undo step, and none when nothing was.
+    fn tape_settle(&mut self, preview: Option<NodeId>) -> Result<()> {
         let ds = self.ds_mut()?;
         if ds.interaction.is_none() {
             return Ok(());
         }
-        if let Some(id) = preview
-            && ds.doc.node(id).is_some()
-        {
-            ds.doc_mut().remove(id)?;
+        if preview.is_some_and(|id| ds.doc.node(id).is_some()) {
+            unshow(ds.doc_mut(), preview)?;
             ds.clean_selection();
         }
         self.commit_interaction()
     }
 
-    /// Let go: the preview goes and `board.tape` lays the strip, one undo step. Strips go on one
-    /// after another: the tool stays.
-    pub(crate) fn tape_up(&mut self, ev: &PointerEvent, start: Point) -> Result<()> {
-        self.cancel_interaction()?;
+    /// The tool changes before the strip is laid: only the strip shown goes.
+    pub(crate) fn tape_abandon(&mut self) -> Result<()> {
+        let Gesture::Tape { preview, .. } = std::mem::take(&mut self.tool.gesture) else { return Ok(()) };
+        self.tape_settle(preview)
+    }
+
+    /// Let go: the strip shown (`preview`) goes and `board.tape` lays the strip, one undo step.
+    /// Strips go on one after another: the tool stays.
+    pub(crate) fn tape_up(&mut self, ev: &PointerEvent, start: Point, preview: Option<NodeId>) -> Result<()> {
+        self.tape_settle(preview)?;
         let (a, b) = span(ev, start);
         self.execute("board.tape", &json!({"x1": a.x, "y1": a.y, "x2": b.x, "y2": b.y}))?;
         Ok(())
