@@ -747,9 +747,10 @@ fn safe_break_index(items: &[Item], chars: &[char], cluster_start: &[bool], line
 /// with, and the text wraps by its own measure.
 const SAVED_LINE_SLACK: f64 = 1.03;
 
-/// How much taller than its box a truncating text's saved lines may come out in a stand-in font
-/// before the lines past the box are cut: the file's own font fitted them, and a stand-in's
-/// natural line height can run this much taller (a UI font's ~1.2 against ~1.35).
+/// How much taller than its box, as the file saved it, a truncating text's saved lines may come
+/// out in a stand-in font and still be drawn closer together to fit it rather than cut: the file's
+/// own font fitted them, and a stand-in's natural line height can run this much taller (a UI
+/// font's ~1.2 against ~1.35).
 const STAND_IN_HEIGHT_SLACK: f64 = 1.2;
 
 /// Saved line starts being followed ([`TextData::saved_breaks_for`]).
@@ -757,8 +758,9 @@ struct SavedStarts<'a> {
     starts: &'a [usize],
     next: usize,
     /// A stand-in draws a font that isn't installed: the saved lines hold however wide it sets
-    /// them, so the text keeps the file's lines and box instead of wrapping into more lines (cut
-    /// with an ellipsis in a truncating box) by a font the file never used.
+    /// them (a line wider than its box is condensed to fit, in [`layout`]), so the text keeps the
+    /// file's lines and box instead of wrapping into more lines (cut with an ellipsis in a
+    /// truncating box) by a font the file never used.
     any_width: bool,
 }
 
@@ -1140,10 +1142,32 @@ fn truncate_layout(out: &mut TextLayout, finish: &LayoutFinish<'_>) {
     let LayoutFinish { text, box_height, wrap, lines, items, styles, stand_in_saved, .. } = *finish;
     let trim = text.leading_trim == LeadingTrim::CapHeight && text.path.is_none();
     let bottom = |line: &Line| if trim { line.baseline } else { line.top + line.height };
-    // Truncation by height. The file's lines in a stand-in font may run taller than the box its
-    // own font fitted them in: they are not cut into an ellipsis for that.
+    // The file's lines in a stand-in font may run a little taller than the box its own font
+    // fitted them in. While the box is the height the file saved, they are drawn closer together
+    // to fit it instead of being cut into an ellipsis; a box resized since cuts them as usual.
+    let saved_height = wrap.and_then(|w| text.saved_breaks_height(w));
     if matches!(text.auto_resize, TextAutoResize::Truncate)
-        && let Some(h) = box_height.map(|h| if stand_in_saved { h * STAND_IN_HEIGHT_SLACK } else { h })
+        && stand_in_saved
+        && let (Some(h), Some(saved)) = (box_height, saved_height)
+        && (h - saved).abs() <= 1e-6 * h.abs().max(1.0)
+        && out.height > h + 0.5
+        && out.height <= h * STAND_IN_HEIGHT_SLACK
+    {
+        let k = h / out.height;
+        for li in 0..out.lines.len() {
+            let Some(l) = out.lines.get_mut(li) else { continue };
+            let old = l.baseline;
+            (l.top, l.height, l.baseline) = (l.top * k, l.height * k, l.baseline * k);
+            let (dy, gs, ge) = (l.baseline - old, l.glyph_start, l.glyph_end);
+            for g in out.glyphs.get_mut(gs..ge).unwrap_or(&mut []) {
+                g.y += dy;
+            }
+        }
+        out.height *= k;
+    }
+    // Truncation by height.
+    if matches!(text.auto_resize, TextAutoResize::Truncate)
+        && let Some(h) = box_height
         && out.height > h + 0.5
     {
         let keep = out.lines.iter().take_while(|l| bottom(l) <= h + 0.5).count().max(1);
@@ -1231,6 +1255,10 @@ fn finish_layout(out: &mut TextLayout, finish: LayoutFinish<'_>) {
             let (gs, ge) = (line.glyph_start, line.glyph_end);
             for g in out.glyphs.get_mut(gs..ge).unwrap_or(&mut []) {
                 g.x += dx;
+                // A condensed glyph's warp moves with it.
+                if g.warp != Affine::IDENTITY {
+                    g.warp = Affine::translate((dx, 0.0)) * g.warp * Affine::translate((-dx, 0.0));
+                }
             }
             if let Some(l) = out.lines.get_mut(li) {
                 l.x = dx;
@@ -1314,6 +1342,30 @@ fn finish_layout(out: &mut TextLayout, finish: LayoutFinish<'_>) {
     }
 }
 
+/// How much a line `width` wide is condensed to fit `room` (1: it fits, or there is no room to
+/// fit).
+fn condense_factor(width: f64, room: Option<f64>) -> f64 {
+    match room {
+        Some(room) if room > 0.0 && width > room + 1e-6 => room / width,
+        _ => 1.0,
+    }
+}
+
+/// Condense a line's `glyphs` horizontally by `k` (< 1) from where its visible text starts
+/// (`start`, or 0 right to left): their positions and advances, and their outlines through each
+/// glyph's warp.
+fn condense_glyphs(glyphs: &mut [Glyph], rtl: bool, start: f64, k: f64) {
+    if k >= 1.0 {
+        return;
+    }
+    let x0 = if rtl { 0.0 } else { start };
+    for g in glyphs {
+        g.x = x0 + (g.x - x0) * k;
+        g.advance *= k;
+        g.warp = Affine::translate((g.x, 0.0)) * Affine::scale_non_uniform(k, 1.0) * Affine::translate((-g.x, 0.0));
+    }
+}
+
 /// Lay out `text` for a box of `box_width` (used when the text wraps or aligns; for auto width
 /// pass `None`). `box_height` is used for truncation only.
 pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) -> TextLayout {
@@ -1363,6 +1415,8 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
     });
     let hung_of = |l: LineRange| hung_width(&items, l, hang_start, hang_end, &rtl_para_at);
     let (lines, followed) = wrapped_lines(text, wrap, &items, policy, &line_indent_of, &hung_of, &breaks);
+    // The box width a stand-in following the saved lines condenses a wider line to.
+    let condense_to = wrap.filter(|_| followed && stand_in);
     // Line metrics and positions.
     let default_style = styles.first().cloned().unwrap_or_default();
     let default_face = faces.first().cloned().flatten();
@@ -1419,7 +1473,7 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
         }
         // Letter spacing separates glyphs: none after the line's last visible one.
         let end_spacing = vis_end.checked_sub(1).filter(|i| *i >= *s).and_then(|i| items.get(i)).map_or(0.0, |it| it.spacing);
-        let width: f64 = items.get(*s..vis_end).unwrap_or(&[]).iter().map(|it| it.adv).sum::<f64>() - end_spacing;
+        let mut width: f64 = items.get(*s..vis_end).unwrap_or(&[]).iter().map(|it| it.adv).sum::<f64>() - end_spacing;
         // An empty last line has no item: the position after the last char is its paragraph's.
         let first_char = items.get(*s).map_or(chars.len(), |it| it.char_start);
         let rtl_line = rtl_para_at(first_char);
@@ -1428,6 +1482,11 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
         let hang_l = items.get(*s).filter(|it| hang_start && !rtl_line && vis_end > *s && opens(it.ch)).map_or(0.0, |it| it.adv);
         let hang_r =
             items.get(vis_end.wrapping_sub(1)).filter(|it| hang_end && !rtl_line && vis_end > *s + 1 && closes(it.ch)).map_or(0.0, |it| it.adv);
+        // A stand-in keeps the file's saved lines however wide it sets them ([`SavedStarts`]); a
+        // line wider than the box the file's own font fitted it in is condensed to the box, so
+        // the text keeps the file's bounds instead of running over the layers beside it.
+        let condense = condense_factor(width, condense_to.map(|maxw| maxw - line_indent + hang_l + hang_r));
+        width *= condense;
         let gstart = out.glyphs.len();
         // Justify: extra space per gap (a space, or between ideographs, whose text has no spaces;
         // never inside a grapheme cluster, so a mark stays on its base).
@@ -1531,6 +1590,7 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
         // Each gap opens at its visual boundary; trailing spaces widen where they are.
         let after: Vec<bool> = (0..line_items.len()).map(|k| widens(*s + k)).collect();
         let gaps_at = visual_gaps(&levels, &after, vis_end - *s);
+        let text_start = out.glyphs.len();
         for (i, &k) in order.iter().enumerate() {
             let Some(it) = line_items.get(k) else { continue };
             if is_line_break(it.ch) {
@@ -1542,6 +1602,7 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
                 pen += justify_extra;
             }
         }
+        condense_glyphs(out.glyphs.get_mut(text_start..).unwrap_or(&mut []), rtl_line, line_indent - hang_l, condense);
         let char_start = items.get(*s).map(|it| it.char_start).unwrap_or_else(|| chars.len());
         let char_end = items.get(e.saturating_sub(1)).map(|it| it.char_end).unwrap_or(char_start).max(char_start);
         out.lines.push(Line {

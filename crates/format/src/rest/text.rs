@@ -55,16 +55,15 @@ pub(super) fn text_data(cx: &mut Ctx, v: &Value) -> TextData {
     {
         td.save_size(w, h);
     }
-    // The line breaks the .fig file saved, for the box width the layer imports with.
-    let width = size.map(|(w, _)| w);
+    // The line breaks the .fig file saved, for the box the layer imports with.
     if cx.fig_sources.is_some()
         && td.path.is_none()
         && td.auto_resize != TextAutoResize::WidthAndHeight
-        && let (Some(starts), Some(width)) = (v.get("_figLineStarts").and_then(Value::as_array), width)
+        && let (Some(starts), Some((width, height))) = (v.get("_figLineStarts").and_then(Value::as_array), size)
     {
         let n = td.char_count();
         let starts = starts.iter().filter_map(Value::as_u64).filter_map(|s| usize::try_from(s).ok()).filter(|s| *s < n).collect();
-        td.save_breaks(starts, width);
+        td.save_breaks_in(starts, width, height);
     }
     td
 }

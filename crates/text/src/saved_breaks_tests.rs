@@ -4,7 +4,8 @@
 
 use std::sync::Arc;
 
-use figcraft_doc::{TextAutoResize, TextData};
+use figcraft_doc::{TextAlignH, TextAutoResize, TextData};
+use figcraft_geom::Shape;
 
 use super::{db, layout, layout_cached, scan_system_fonts};
 
@@ -82,6 +83,12 @@ fn saved_breaks_that_would_overflow_the_box_are_dropped() {
     assert_eq!(lines(&t, w), own);
 }
 
+/// Where the glyphs' outlines reach horizontally (layout coordinates).
+fn ink_x(l: &crate::TextLayout) -> (f64, f64) {
+    let boxes = l.glyphs.iter().map(|g| g.path().bounding_box()).filter(|r| r.width() > 0.0);
+    boxes.fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), r| (a.min(r.x0), b.max(r.x1)))
+}
+
 /// `t` in a family no machine has, so it is drawn with a stand-in.
 fn missing_font(t: &TextData) -> TextData {
     let mut t = t.clone();
@@ -98,6 +105,19 @@ fn saved_breaks_hold_with_a_stand_in_font_however_wide_it_sets() {
     assert_ne!(lines(&t, w), ["Lorem ipsum ", "a"], "unhinted, the stand-in wraps by its own measure");
     t.save_breaks(vec![12], w);
     assert_eq!(lines(&t, w), ["Lorem ipsum ", "a"]);
+    // The wider line is condensed into the box: its ink, its width and its carets stay inside it
+    // whatever the alignment, so it doesn't run over the layers beside the box.
+    for align in [TextAlignH::Left, TextAlignH::Center, TextAlignH::Right] {
+        let t = TextData { align_h: align, ..t.clone() };
+        let l = layout(&t, Some(w), None);
+        let (x0, x1) = ink_x(&l);
+        assert!(x0 >= -1.0 && x1 <= w + 1.0, "{align:?}: ink {x0}..{x1} in a box {w} wide");
+        assert!(l.lines.iter().all(|line| line.x >= -1e-6 && line.x + line.width <= w + 1e-6), "{align:?}");
+        // Trailing spaces hang past the box as on any line; the visible chars' carets stay in it.
+        let chars: Vec<char> = t.characters.chars().collect();
+        let visible = l.glyphs.iter().filter(|g| chars.get(g.char_start).is_some_and(|c| !c.is_whitespace()));
+        assert!(visible.into_iter().all(|g| g.x >= -1e-6 && g.x + g.advance <= w + 1e-6), "{align:?}");
+    }
 }
 
 #[test]
@@ -112,6 +132,8 @@ fn a_truncating_label_in_a_stand_in_font_keeps_its_saved_line_and_no_ellipsis() 
     let l = layout(&t, Some(w), Some(one_line));
     assert!(!l.truncated, "the file showed the whole word on one line");
     assert_eq!(l.lines.len(), 1);
+    let (x0, x1) = ink_x(&l);
+    assert!(x0 >= -1.0 && x1 <= w + 1.0, "ink {x0}..{x1} in a box {w} wide");
 }
 
 #[test]
@@ -126,16 +148,27 @@ fn a_truncating_text_in_a_stand_in_font_keeps_its_saved_lines_when_they_run_a_li
     let all = layout(&t, Some(w), None);
     // The file's own font fitted its lines in a box a little shorter than the stand-in sets them.
     let h = all.height * 0.95;
+    t.save_breaks_in(starts.clone(), w, h);
     let unhinted = TextData { saved_breaks: None, ..t.clone() };
     assert!(layout(&unhinted, Some(w), Some(h)).truncated, "unhinted, the last line is cut");
     let l = layout(&t, Some(w), Some(h));
     assert!(!l.truncated, "the file showed every line");
     assert_eq!(l.lines.len(), all.lines.len());
+    // Drawn closer together, every line stays inside the box.
+    assert!(l.height <= h + 0.5, "{} in a box {h} tall", l.height);
+    assert!(l.lines.iter().all(|line| line.top + line.height <= h + 0.5));
+    assert!(l.glyphs.iter().all(|g| g.y <= h), "baselines inside the box");
+    // A box resized shorter than the file saved it cuts the lines, as any truncating text's.
+    assert!(layout(&t, Some(w), Some(h * 0.97)).truncated, "resized after opening");
+    // Lines saved without their box's height get no allowance either.
+    let mut no_height = t.clone();
+    no_height.save_breaks(starts.clone(), w);
+    assert!(layout(&no_height, Some(w), Some(h)).truncated);
     // A box with room for far fewer lines still cuts them.
     assert!(layout(&t, Some(w), Some(all.height / all.lines.len() as f64)).truncated);
     // In an installed font the box decides, as the file's own font did.
     let mut installed = TextData { style: text("").unwrap().style, ..t.clone() };
-    installed.save_breaks(starts, w);
+    installed.save_breaks_in(starts, w, h);
     let h = layout(&installed, Some(w), None).height * 0.95;
     assert!(layout(&installed, Some(w), Some(h)).truncated);
 }

@@ -109,7 +109,7 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   sizes, spacing, case, axes, features, lists, paragraph settings) are as saved, and are given up
   where a line would come out more than 3% (+1 px) wider than its box in the text's own installed
   font. Where the font isn't installed and a stand-in draws it, the breaks hold however wide the
-  stand-in sets them (#2030): before, a wider stand-in rewrapped the text into more lines, which a
+  stand-in sets them, a line wider than its box condensed to fit it (#2030): before, a wider stand-in rewrapped the text into more lines, which a
   truncating box cut with an ellipsis and which moved the layers around it. Auto-size text with
   truncation on but no line limit also stays auto-size on import instead of becoming a fixed
   truncating box. The line breaker itself
