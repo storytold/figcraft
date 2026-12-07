@@ -244,36 +244,56 @@ fn smart_animate_renders_heavy_frames_at_a_resolution_that_keeps_up() {
         assert_eq!(next_anim_detail(0.7, ms), 0.7, "{ms}");
     }
     assert_eq!(next_anim_detail(f64::NAN, ANIM_FRAME_MS), 1.0);
+}
 
-    // A pair of screens that takes 8 frame budgets to render at full resolution (the cost follows
-    // the area). Played with a bouncy spring, the travel up to its first overshoot is a fraction
-    // of a second: at full resolution only a frame or two of it shows, so it seems to jump; at the
-    // resolution that keeps up, the motion shows in steps.
-    let cost = |detail: f64| 8.0 * ANIM_FRAME_MS * detail * detail;
+/// A bouncy Smart Animate between two heavy screens, played frame by frame in the presenter: each
+/// frame takes as long as its render (8 frame budgets at the full resolution). The spring's quick
+/// travel up to its first overshoot shows in steps instead of a jump, the screen it lands on isn't
+/// rendered while it plays, and once it has landed that screen is drawn at the full resolution.
+#[test]
+fn a_heavy_bouncy_smart_animate_shows_its_travel_and_lands_sharp() {
+    use draw::ANIM_FRAME_MS;
+    let mut s = figcraft_engine::Session::new();
+    let frame = |s: &mut figcraft_engine::Session, x: f64, name: &str| {
+        id(&s.execute("frame.create", &json!({"x": x, "y": 0, "width": 200, "height": 400, "name": name})).unwrap())
+    };
+    let (a, b) = (frame(&mut s, 0.0, "A"), frame(&mut s, 300.0, "B"));
+    for (parent, x, y) in [(a, 10.0, 10.0), (b, 120.0, 300.0)] {
+        s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": 60, "height": 60, "parent": parent, "props": {"name": "Box"}})).unwrap();
+    }
+    let mut ui = Ui::new(s);
+    ui.run("proto.present", json!({"start": a}));
+    ui.frames(2, Vec::new);
     let dur = Easing::Bouncy.seconds(300);
     let peak =
         (1..=1000).map(|i| f64::from(i) / 1000.0).fold(0.0, |best, t| if Easing::Bouncy.eval(t) > Easing::Bouncy.eval(best) { t } else { best });
-    assert!(peak > 0.0 && peak < 0.5, "the overshoot comes early: {peak}");
-    let frames_before_peak = |adapt: bool| {
-        let (mut now, mut detail, mut frames) = (0.0, 1.0, 0);
-        while now / dur < peak {
-            frames += 1;
-            let ms = cost(detail);
-            if adapt {
-                detail = next_anim_detail(detail, ms);
-            }
-            now += ms / 1000.0;
-        }
-        frames
-    };
-    assert!(frames_before_peak(false) <= 2, "{}", frames_before_peak(false));
-    assert!(frames_before_peak(true) >= 2 * frames_before_peak(false), "{}", frames_before_peak(true));
-    // And the steps the eye sees stay small: no frame jumps most of the way.
-    let mut detail = 1.0;
-    for _ in 0..4 {
-        detail = next_anim_detail(detail, cost(detail));
+    let p = ui.app.ui.present.as_mut().unwrap();
+    p.anim_cost = Some(|detail| 8.0 * ANIM_FRAME_MS * detail * detail);
+    // Started as a click does: the frame drawn next is the transition's first.
+    p.go(b, Transition::SmartAnimate, dur, Easing::Bouncy, ui.time + 1.0 / 60.0, true, false);
+
+    let (mut shown, mut sizes, mut cost) = (Vec::new(), Vec::new(), 0.0);
+    for _ in 0..600 {
+        // The frame starts once the last one is done.
+        ui.time += cost / 1000.0;
+        ui.frame(vec![]);
+        let p = ui.app.ui.present.as_ref().unwrap();
+        let Some(anim) = &p.anim else { break };
+        assert!(p.textures.get(&b).is_none_or(|t| t.key.0 != p.rev), "the screen it lands on waits until it is shown");
+        shown.push(Easing::Bouncy.eval(((ui.time - anim.start) / anim.dur).clamp(0.0, 1.0)));
+        sizes.push(p.anim_tex.as_ref().unwrap().size_vec2());
+        cost = p.render_ms;
     }
-    assert!(cost(detail) <= 2.0 * ANIM_FRAME_MS, "settles near the budget: {} ms at {detail}", cost(detail));
+    let p = ui.app.ui.present.as_ref().unwrap();
+    assert!(p.anim.is_none(), "it lands");
+    assert_eq!(shown[0], 0.0, "the first frame is where it starts: its render time isn't cut from the motion");
+    let rising: Vec<f64> = shown.iter().copied().take_while(|e| *e < Easing::Bouncy.eval(peak)).collect();
+    assert!(rising.iter().filter(|e| **e > 0.0).count() >= 3, "the travel shows in steps: {shown:?}");
+    assert!(rising.windows(2).all(|w| w[1] - w[0] < 0.5), "no frame skips most of the way: {shown:?}");
+    // Its later frames are rendered smaller; the screen it lands on at the full resolution.
+    let landed = p.textures.get(&b).expect("the screen it lands on is drawn").tex.size_vec2();
+    assert!(sizes.last().unwrap().x < landed.x * 0.75, "{sizes:?} then {landed:?}");
+    assert!((sizes[0] - landed).abs().max_elem() <= 1.0, "the first frame is at the full resolution: {sizes:?} then {landed:?}");
 }
 
 #[test]
