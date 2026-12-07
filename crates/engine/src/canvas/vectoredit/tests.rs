@@ -670,6 +670,41 @@ fn eraser_strokes_cut_paths_in_one_step() {
 }
 
 #[test]
+fn a_long_eraser_stroke_over_a_detailed_path_cuts_only_where_it_crossed() {
+    // A closed path of many short segments (a circle at (200, 200), radius 150), and a stroke of
+    // many moves straight across it (#3107: each move replays the whole stroke over every segment).
+    let mut s = Session::new();
+    let ring: Vec<[f64; 2]> = (0..200)
+        .map(|k| {
+            let a = f64::from(k) / 200.0 * std::f64::consts::TAU;
+            [200.0 + 150.0 * a.cos(), 200.0 + 150.0 * a.sin()]
+        })
+        .collect();
+    let r = ex(&mut s, "vector.create", json!({"points": ring, "closed": true}));
+    let id = crate::params::id_of(&r["id"]).unwrap();
+    ex(&mut s, "vector.edit.begin", json!({"id": id}));
+    ex(&mut s, "vector.edit.tool", json!({"tool": "eraser"}));
+    let before = net(&s, id);
+    let page_points = |s: &Session| -> Vec<Point> {
+        let w = s.doc().unwrap().world_transform(id);
+        net(s, id).vertices.iter().map(|v| w * v.point()).collect()
+    };
+    let far = |pts: &[Point]| pts.iter().filter(|p| (p.y - 200.0).abs() > 20.0).count();
+    let far_before = far(&page_points(&s));
+    s.pointer(&ev(PointerKind::Down, 30.0, 200.0)).unwrap();
+    for k in 1..=170 {
+        s.pointer(&ev(PointerKind::Move, 30.0 + 2.0 * f64::from(k), 200.0)).unwrap();
+    }
+    s.pointer(&ev(PointerKind::Up, 370.0, 200.0)).unwrap();
+    let after = page_points(&s);
+    assert!(after.iter().all(|p| (p.y - 200.0).abs() >= 7.9), "nothing left under the stroke at either crossing");
+    assert_eq!(far(&after), far_before, "the rest of the path is untouched");
+    assert!(net(&s, id).segments.len() < before.segments.len(), "the stroke cut through both sides");
+    s.undo().unwrap();
+    assert_eq!(net(&s, id), before, "the whole stroke is one undo step");
+}
+
+#[test]
 fn a_segment_shows_its_midpoint_and_a_press_adds_a_point_there() {
     let mut s = Session::new();
     let id = rect(&mut s);
