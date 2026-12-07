@@ -200,3 +200,51 @@ fn shared_properties_move_to_the_index_given() {
     }
     assert_eq!(names(&mut s, inst), after);
 }
+
+/// Variants made apart keep their own property order and definitions when combined; moving one
+/// gives every variant the order the set shows, and changes nothing but the order (no default
+/// copied across, no layer shown or hidden).
+#[test]
+fn moving_a_property_in_a_set_of_differing_variants_only_reorders() {
+    let mut s = Session::new();
+    let mut variants = Vec::new();
+    let mut dots = Vec::new();
+    for (k, (name, order, on)) in [("Size=Small", ["A", "B", "C"], true), ("Size=Large", ["C", "B", "A"], false)].into_iter().enumerate() {
+        let f = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": k * 100, "width": 80, "height": 40, "name": name})));
+        let dot = idv(&ex(&mut s, "shape.rectangle", json!({"x": 4, "y": 4, "width": 10, "height": 10, "parent": f})));
+        let c = idv(&ex(&mut s, "component.create", json!({"ids": [f]})));
+        for p in order {
+            let mut args = json!({"id": c, "name": p, "type": "boolean", "default": on});
+            if p == "A" {
+                args["layer"] = json!(dot);
+            }
+            ex(&mut s, "component.addProperty", args);
+        }
+        dots.push(dot);
+        variants.push(c);
+    }
+    let set = idv(&ex(&mut s, "component.combineVariants", json!({"ids": variants})));
+    let defs = |s: &Session, c: NodeId| crate::components::prop_list(s.doc().unwrap(), c);
+    let before: Vec<_> = variants.iter().map(|c| defs(&s, *c)).collect();
+    assert_ne!(before[0], before[1], "the variants start with different orders and defaults");
+    let visible = |s: &Session| dots.iter().map(|d| s.doc().unwrap().node(*d).unwrap().visible).collect::<Vec<_>>();
+    let shown = visible(&s);
+    ex(&mut s, "component.editProperty", json!({"id": set, "name": "C", "index": 0}));
+    let shared = |s: &mut Session, c: NodeId| names(s, c).into_iter().filter(|n| n != "Size").collect::<Vec<_>>();
+    let order = shared(&mut s, set);
+    assert_eq!(order.first().map(String::as_str), Some("C"));
+    for (c, old) in variants.iter().zip(&before) {
+        assert_eq!(shared(&mut s, *c), order, "every variant lists the set's order");
+        let mut now = defs(&s, *c);
+        let mut was = old.clone();
+        now.sort_by(|a, b| a.0.cmp(&b.0));
+        was.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(now, was, "each variant keeps its own definitions");
+    }
+    assert_eq!(visible(&s), shown, "no layer shown or hidden");
+    for v in &variants {
+        let inst = idv(&ex(&mut s, "instance.create", json!({"component": v, "x": 400, "y": 0})));
+        let listed = shared(&mut s, inst);
+        assert_eq!(listed, order.iter().filter(|n| listed.contains(n)).cloned().collect::<Vec<_>>());
+    }
+}
