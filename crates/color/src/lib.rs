@@ -9,6 +9,7 @@
 use serde::{Deserialize, Serialize};
 
 mod blend;
+pub mod cmyk;
 mod hsx;
 mod icc;
 mod lch;
@@ -390,6 +391,19 @@ impl Gradient {
         let (w, h) = if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 { (w, h) } else { (1.0, 1.0) };
         let (dx, dy) = ((self.to.0 - self.from.0) * w, (self.to.1 - self.from.1) * h);
         self.width = (self.from.0 - dy / w, self.from.1 + dx / h);
+    }
+
+    /// Turn the gradient 90° clockwise in place: about the middle of its axis for a linear
+    /// gradient, about its centre (`from`) for the others, so it rotates rather than shifts.
+    pub fn rotate_90(&mut self) {
+        let (cx, cy) = match self.kind {
+            GradientKind::Linear => ((self.from.0 + self.to.0) / 2.0, (self.from.1 + self.to.1) / 2.0),
+            _ => self.from,
+        };
+        let rot = |(x, y): (f64, f64)| (cx - (y - cy), cy + (x - cx));
+        self.from = rot(self.from);
+        self.to = rot(self.to);
+        self.width = rot(self.width);
     }
 
     /// Stops sorted by position with NaNs removed; at least one stop.
@@ -785,6 +799,8 @@ impl Paint {
     }
 }
 
+#[cfg(test)]
+mod cmyk_tests;
 #[cfg(test)]
 mod gradient_tests;
 #[cfg(test)]

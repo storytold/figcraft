@@ -173,6 +173,11 @@ pub fn sampled_swatch(ctx: &egui::Context, at: Pos2, color: Color32) {
 pub(crate) const SWATCH_OFFSET: f32 = 16.0;
 pub(crate) const SWATCH_RADIUS: f32 = 8.0;
 
+/// How far the crosshair's arms reach from the pointer, and the clear gap they leave around it
+/// (points).
+pub(crate) const CROSSHAIR_REACH: f32 = 11.0;
+pub(crate) const CROSSHAIR_GAP: f32 = 3.0;
+
 /// Dark lines over a light edge: readable on any page and artwork.
 pub(crate) const INK: Color32 = Color32::from_rgb(0x1E, 0x1E, 0x1E);
 const EDGE: Color32 = Color32::WHITE;
@@ -216,18 +221,21 @@ pub fn paint(painter: &Painter, at: Pos2, glyph: Glyph) {
         }
         Glyph::Crosshair => {
             // A plus centred on the pointer, open at the centre so its pixel stays visible; the
-            // light edge goes under both arms of each line first, then the dark line on top.
+            // light edge goes under both arms of each line first, then the dark line on top. It
+            // stands in for the system's pointer, so it is about as large, and its dark line is
+            // wide enough to read beside the edge on the dark canvas, where it matches the page.
+            let (gap, reach) = (CROSSHAIR_GAP, CROSSHAIR_REACH);
             let arms = [
-                (vec2(-8.0, 0.0), vec2(-2.0, 0.0)),
-                (vec2(2.0, 0.0), vec2(8.0, 0.0)),
-                (vec2(0.0, -8.0), vec2(0.0, -2.0)),
-                (vec2(0.0, 2.0), vec2(0.0, 8.0)),
+                (vec2(-reach, 0.0), vec2(-gap, 0.0)),
+                (vec2(gap, 0.0), vec2(reach, 0.0)),
+                (vec2(0.0, -reach), vec2(0.0, -gap)),
+                (vec2(0.0, gap), vec2(0.0, reach)),
             ];
             for (a, b) in arms {
-                painter.add(Shape::line_segment([at + a, at + b], Stroke::new(3.0, EDGE)));
+                painter.add(Shape::line_segment([at + a, at + b], Stroke::new(4.0, EDGE)));
             }
             for (a, b) in arms {
-                painter.add(Shape::line_segment([at + a, at + b], Stroke::new(1.0, INK)));
+                painter.add(Shape::line_segment([at + a, at + b], Stroke::new(1.5, INK)));
             }
         }
         Glyph::Pen(state) => {

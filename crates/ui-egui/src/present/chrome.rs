@@ -5,6 +5,7 @@ use super::{
     Align2, Color32, CornerRadius, Document, Easing, FigApp, HashSet, Icon, Id, NodeId, Pos2, PresentScale, Presenter, PrototypeSettings, Rect,
     Sense, Stroke, Tokens, Transition, Ui, icons, json, pos2, regular, tr, vec2, widgets,
 };
+use crate::{TitleBar, tabs};
 
 /// What the player's top bar asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -424,6 +425,8 @@ pub struct Pane {
     selected: Option<NodeId>,
     /// Shown in its own OS window (where the build has more than one, see [`pops_out`]).
     pub window: bool,
+    /// A toast shown in its own OS window (where a key there was pressed), and the time it goes.
+    pub toast: Option<(String, f64)>,
 }
 
 /// The top-level frame of the editor's first selected layer.
@@ -434,7 +437,7 @@ fn selected_frame(ds: &figcraft_engine::DocState) -> Option<NodeId> {
 impl Pane {
     pub fn new(start: NodeId, session: &figcraft_engine::Session) -> Self {
         let (doc_uid, selected) = session.ds().map(|ds| (ds.uid, selected_frame(ds))).unwrap_or((0, None));
-        Pane { player: Presenter::new(start), doc_uid, selected, window: false }
+        Pane { player: Presenter::new(start), doc_uid, selected, window: false, toast: None }
     }
 }
 
@@ -450,9 +453,78 @@ fn pane_viewport() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("proto_preview_window")
 }
 
+/// Height of the title bar the preview's window draws where the app draws its own.
+const PANE_TITLE_H: f32 = 32.0;
+
+/// Whether the preview's window draws its own title bar: where the app draws its own, since the
+/// system's caption is taken off every window of the app there.
+pub(crate) fn own_title_bar(title_bar: TitleBar) -> bool {
+    title_bar == TitleBar::Custom
+}
+
+/// The preview's OS window: `size` to start with, movable, resizable, and with the window buttons
+/// (minimize, maximize). With `own_title_bar` the system draws no frame and the window draws its
+/// title bar itself ([`pane_title_bar`]), as the app's other windows do there.
+pub(crate) fn pane_window(size: egui::Vec2, own_title_bar: bool) -> egui::ViewportBuilder {
+    let extra = if own_title_bar { PANE_TITLE_H } else { 0.0 };
+    egui::ViewportBuilder::default()
+        .with_title(tr("Prototype preview"))
+        .with_inner_size(size + vec2(0.0, extra))
+        .with_min_inner_size(vec2(220.0, 260.0 + extra))
+        .with_resizable(true)
+        .with_minimize_button(true)
+        .with_maximize_button(true)
+        .with_decorations(!own_title_bar)
+}
+
+/// The window buttons of the preview's own title bar: the desktop's, in its order and look, but
+/// always with Minimize and Maximize. A desktop layout without them (GNOME's `appmenu:close`)
+/// would leave the frameless window with no way to minimize or maximize it; then the three go
+/// at the end that has Close (the right end when there is none).
+pub(crate) fn pane_captions(captions: &craft_window::policy::Captions) -> craft_window::policy::Captions {
+    use craft_ui::shell::{Caption, CaptionPlan};
+    let bar = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, PANE_TITLE_H));
+    let slots = CaptionPlan::new(captions, false).place(bar, bar.min.x, bar.max.x);
+    let has = |c: Caption| slots.iter().any(|s| s.caption == c);
+    if has(Caption::Minimize) && has(Caption::Maximize) {
+        return captions.clone();
+    }
+    let close_left = slots.iter().any(|s| s.caption == Caption::Close && s.rect.center().x < bar.center().x);
+    let layout = if close_left { "close,minimize,maximize:" } else { ":minimize,maximize,close" };
+    craft_window::policy::Captions { family: captions.family, layout: craft_window::Layout::parse(layout) }
+}
+
+/// The preview window's own title bar along `bar`: its name, empty space that drags the window
+/// (double-click maximizes; the system snaps it to the screen's edges), and the window buttons.
+/// True when its Close was clicked.
+pub(crate) fn pane_title_bar(ui: &mut Ui, captions: &craft_window::policy::Captions, bar: Rect) -> bool {
+    let t = Tokens::get(ui.ctx());
+    ui.painter().rect_filled(bar, CornerRadius::ZERO, t.tab_bar);
+    ui.painter().line_segment([bar.left_bottom(), bar.right_bottom()], Stroke::new(1.0, t.border));
+    let (left, right, close) = tabs::caption_buttons(captions, ui, bar);
+    let x = bar.min.x + left + 10.0;
+    let title = ui.painter().with_clip_rect(Rect::from_min_max(pos2(x, bar.min.y), pos2(bar.max.x - right, bar.max.y)));
+    title.text(pos2(x, bar.center().y), Align2::LEFT_CENTER, tr("Prototype preview"), regular(12.0), t.text_secondary);
+    tabs::drag_free_space(ui, bar, bar.min.x + left, bar.max.x - right);
+    close
+}
+
 /// The preview pane's window id (its position and size persist under it).
 pub fn pane_id() -> Id {
     Id::unique("proto_preview_pane")
+}
+
+/// Cmd/Ctrl+L in the preview pane copies a link to the prototype from the frame it shows, as in
+/// the presenter: in its own OS window, or over the canvas while the pointer is over it and no
+/// text field has the keyboard (`chrome.keys`). Read before the prototype takes the keys, and
+/// gives the frame on screen as the key is pressed (the prototype can move on in the same frame).
+fn pane_link_key(ui: &Ui, p: &Presenter, rect: Rect, chrome: Chrome, windowed: bool) -> Option<NodeId> {
+    let pressed = chrome.keys
+        && p.link_notice.is_none()
+        && (windowed || ui.rect_contains_pointer(rect))
+        && p.doc.as_ref().is_some_and(|d| d.contains(p.current))
+        && ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::L));
+    pressed.then_some(p.current)
 }
 
 /// Show the preview pane while `app.ui.preview` is set (call once per frame, before shortcuts:
@@ -490,18 +562,40 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
     };
     poll_pads(app, &mut pane.player, ctx);
     let mut action = None;
+    let mut copy_link = None;
+    // The window's own toast goes at its time (and with the window).
+    pane.toast = pane.toast.take().filter(|(_, until)| windowed && *until > now);
     if windowed {
         let size = ctx.memory(|m| m.area_rect(pane_id())).map_or(vec2(360.0, 640.0), |r| r.size());
-        let builder =
-            egui::ViewportBuilder::default().with_title(tr("Prototype preview")).with_inner_size(size).with_min_inner_size(vec2(220.0, 260.0));
+        let captions = own_title_bar(app.ui.title_bar).then(|| pane_captions(&app.ui.captions));
+        let builder = pane_window(size, captions.is_some());
         ctx.show_viewport_immediate(pane_viewport(), builder, |ui, _| {
-            let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
-            action = player(&mut pane.player, ui, rect, now, chrome);
+            let (mut rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+            if let Some(captions) = &captions {
+                tabs::resize_edges(ui.ctx());
+                let bar = Rect::from_min_size(rect.min, vec2(rect.width(), PANE_TITLE_H));
+                if pane_title_bar(ui, captions, bar) {
+                    action = Some(BarAction::PopOut);
+                }
+                rect.min.y = bar.max.y;
+            }
+            copy_link = pane_link_key(ui, &pane.player, rect, chrome, true);
+            action = player(&mut pane.player, ui, rect, now, chrome).or(action);
             // Closing the window puts the preview back over the canvas.
             if ui.input(|i| i.viewport().close_requested()) {
                 action = Some(BarAction::PopOut);
             }
+            // Said in this window, which may be on another screen than the editor.
+            if copy_link.is_some() {
+                pane.toast = Some((tr("Link copied").to_string(), now + crate::clock::TOAST_SECS));
+            }
+            if let Some((msg, _)) = &pane.toast {
+                FigApp::draw_toast(ui.ctx(), msg.clone());
+            }
         });
+        if let Some((_, until)) = &pane.toast {
+            crate::clock::repaint_in(ctx, until - now);
+        }
     } else {
         egui::Window::new(tr("Prototype preview"))
             .id(pane_id())
@@ -515,8 +609,18 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
             .frame(egui::Frame::window(&style).fill(t.panel).inner_margin(egui::Margin::same(0)))
             .show(ctx, |ui| {
                 let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+                copy_link = pane_link_key(ui, &pane.player, rect, chrome, false);
                 action = player(&mut pane.player, ui, rect, now, chrome);
             });
+    }
+    if let Some(shown) = copy_link {
+        app.clipboard_set_text(&figcraft_engine::cmd::proto::present_link(shown));
+        if windowed {
+            // Shown in the preview's window; the notices keep it, as they keep every toast.
+            app.ui.notices.push(tr("Link copied"), figcraft_engine::cmd::comment::now_secs());
+        } else {
+            app.toast(tr("Link copied"));
+        }
     }
     finish(app, &mut pane.player);
     link_notice(app, &mut pane.player, ctx, pane_id().with("link_notice"));

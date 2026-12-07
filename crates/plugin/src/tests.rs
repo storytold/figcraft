@@ -453,6 +453,10 @@ fn bad_manifests_are_refused() {
         json!({"commands": [{"id": "a", "label": "A", "params": [{"name": "n", "type": "date"}]}]}),
         json!({"commands": [{"id": "a", "label": "A", "params": [{"name": "i", "type": "image", "data": "iVBORw0KGgo="}]}]}),
         json!({"commands": "run"}),
+        json!({"icon": "../icon.svg"}),
+        json!({"icon": "icon.gif"}),
+        json!({"color": "green"}),
+        json!({"color": "#02DA9"}),
     ];
     for extra in bad {
         assert!(manifest(extra.clone()).is_err(), "accepted {extra}");
@@ -462,6 +466,12 @@ fn bad_manifests_are_refused() {
     for junk in ["", "null", "[]", "{", "\"id\"", "{\"id\": 5}", &deep, &huge] {
         assert!(Manifest::parse(junk).is_err(), "accepted {}", junk.chars().take(40).collect::<String>());
     }
+}
+
+#[test]
+fn icon_and_color_are_kept_in_one_form() {
+    let m = manifest(json!({"icon": " assets/Logo.SVG ", "color": "#02da96"})).unwrap();
+    assert_eq!((m.icon.as_deref(), m.color.as_deref()), (Some("Logo.SVG"), Some("#02DA96")));
 }
 
 #[test]

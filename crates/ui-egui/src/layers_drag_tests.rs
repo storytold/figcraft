@@ -291,6 +291,41 @@ fn dropping_layers_on_another_page_moves_them_there() {
 }
 
 #[test]
+fn the_gap_just_above_a_row_drops_above_it_so_layers_can_leave_a_group() {
+    // #3069: the gaps between the rows (and above the first) took no drop, so layers couldn't be
+    // put above a group's row except from inside its top edge.
+    let mut s = Session::new();
+    let rect =
+        |s: &mut Session, x: i32| id(s.execute("node.create", &json!({"type": "rectangle", "x": x, "y": 0, "width": 10, "height": 10})).unwrap());
+    let (a, b, c) = (rect(&mut s, 0), rect(&mut s, 20), rect(&mut s, 40));
+    s.execute("select.none", &json!({})).unwrap();
+    let page = s.page().unwrap();
+    let mut u = Ui::new(s);
+    let kids = |u: &Ui| u.app.session.doc().unwrap().node(page).unwrap().children.clone();
+    // Just above a row's box, in the gap: the list shows c, b, a, and `a` goes between c and b.
+    let above = |u: &mut Ui, id| u.row_at(id) - vec2(0.0, crate::panels::layers::ROW / 2.0 + 1.5);
+    let (from, to) = (u.row_at(a), above(&mut u, b));
+    u.drag_to(from, to);
+    u.button(to, false);
+    assert_eq!(kids(&u), [b, a, c], "dropped above b");
+    // The issue's case: both layers of a boolean group, the page's only layer, dropped in the gap
+    // above its row (between the panel's title and the list): they leave the group.
+    let mut s = Session::new();
+    let (a, b) = (rect(&mut s, 0), rect(&mut s, 5));
+    let g = id(s.execute("bool.subtract", &json!({"ids": [a, b]})).unwrap());
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    let page = s.page().unwrap();
+    let mut u = Ui::new(s);
+    u.app.ui.expanded.insert(g);
+    u.frame(vec![]);
+    let (from, to) = (u.row_at(a), above(&mut u, g));
+    u.drag_to(from, to);
+    u.button(to, false);
+    let doc = u.app.session.doc().unwrap();
+    assert_eq!((doc.node(a).unwrap().parent, doc.node(b).unwrap().parent), (Some(page), Some(page)), "out of the group");
+}
+
+#[test]
 fn dropping_a_layer_one_place_over_moves_it_one_place() {
     // #992: the panel drops on a gap between rows; the layer ends up in that gap.
     let mut s = Session::new();

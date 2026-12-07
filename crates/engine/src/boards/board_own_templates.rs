@@ -3,12 +3,17 @@
 //! (each layer with everything in it, the images their paints show, where they were), and
 //! `board.template` places one as a paste places a copy: new ids, connectors joined to the copies,
 //! one undo step. `board.deleteTemplate` removes one.
+//!
+//! A template keeps nothing that names something else in its file: an instance of a main that
+//! isn't saved with it is detached and a layer bound to a variable keeps the value it showed,
+//! unbound, so a file that happens to hold another main or variable under the same id can't change
+//! what is placed.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use base64::Engine as _;
-use figcraft_doc::{Document, ImageData, Node, NodeId};
+use figcraft_doc::{BoardItem, Document, End, ImageData, Node, NodeId, NodeKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -154,15 +159,95 @@ pub(crate) fn place(
         .map_err(|e| bad(cmd, format!("your template “{name}” can't be read ({e}): delete it with board.deleteTemplate")))?;
     let [x0, y0, x1, y1] = t.bounds;
     let at = origin(s, (x1 - x0, y1 - y0))?;
+    let mut layers = t.layers;
+    isolate(&mut layers);
+    // A connector's free end is a point on the page: it moves with the copy.
+    let (dx, dy) = (at.0 - x0, at.1 - y0);
+    for n in layers.iter_mut().flat_map(|(_, n)| n) {
+        if let Some(BoardItem::Connector(c)) = &mut n.board {
+            for end in [&mut c.from, &mut c.to] {
+                if let End::Point { x, y } = end {
+                    (*x, *y) = (*x + dx, *y + dy);
+                }
+            }
+        }
+    }
     // Pasted from no open file (no file has this id): copies, joined among themselves.
     let clip =
-        Clipboard { nodes: t.layers, images, bounds: Some(figcraft_geom::Rect::new(x0, y0, x1, y1)), source_doc: u64::MAX, ..Default::default() };
+        Clipboard { nodes: layers, images, bounds: Some(figcraft_geom::Rect::new(x0, y0, x1, y1)), source_doc: u64::MAX, ..Default::default() };
     let kept = std::mem::replace(&mut s.clipboard, clip);
     let placed = s.page().and_then(|page| crate::cmd::edit::paste_into(s, page, Some(at)));
     s.clipboard = kept;
     let ids = placed?;
     s.set_selection(ids.clone());
     Ok(Some(json!({"name": t.name, "ids": ids})))
+}
+
+/// Saved layers (`layers`, each with everything in it) that name nothing outside them: an
+/// instance of a main not in the same saved layer becomes a frame (a paste joins an instance to a
+/// copied main only within one layer) and variable bindings go, each layer keeping the values it
+/// shows. A guard for a template saved without [`isolated`]'s care.
+fn isolate(layers: &mut [(NodeId, Vec<Node>)]) {
+    for (_, nodes) in layers.iter_mut() {
+        let ids: BTreeSet<NodeId> = nodes.iter().map(|n| n.id).collect();
+        for n in nodes.iter_mut() {
+            n.bound.retain(|k, _| k.starts_with(crate::components::PROP_BINDING));
+            if matches!(n.kind, NodeKind::Instance { component, .. } if !ids.contains(&component)) {
+                n.kind = NodeKind::Frame;
+                n.source = None;
+                n.overrides.clear();
+            }
+        }
+    }
+}
+
+/// `doc` with the layers `layers` (and everything in them) made to name nothing outside them, as
+/// Detach instance would leave them: each instance of a main that isn't in the same saved layer
+/// is detached (the outermost instance holding it, so the ones inside follow), since a paste joins
+/// an instance to a copied main only within one layer, and their variable bindings go, the values
+/// they show staying. `None` when there is nothing to change.
+fn isolated(doc: &Document, layers: &[NodeId]) -> Result<Option<Document>> {
+    let saved = |doc: &Document| -> BTreeSet<NodeId> { layers.iter().flat_map(|i| doc.subtree(*i)).collect() };
+    let outside = |doc: &Document, ids: &BTreeSet<NodeId>| -> Vec<NodeId> {
+        let instance = |i: &NodeId| doc.node(*i).is_some_and(|n| matches!(n.kind, NodeKind::Instance { .. }));
+        // The saved layer `i` is in: its outermost ancestor (or itself) among those saved.
+        let home = |i: NodeId| doc.ancestors(i).into_iter().rfind(|a| layers.contains(a)).unwrap_or(i);
+        let stray = ids.iter().filter(|i| {
+            doc.node(**i)
+                .is_some_and(|n| matches!(n.kind, NodeKind::Instance { component, .. } if !ids.contains(&component) || home(component) != home(**i)))
+        });
+        // The outermost instance among the saved layers that holds it.
+        let tops: BTreeSet<NodeId> = stray.map(|i| doc.ancestors(*i).into_iter().rfind(|a| ids.contains(a) && instance(a)).unwrap_or(*i)).collect();
+        tops.into_iter().collect()
+    };
+    let bound = |doc: &Document, ids: &BTreeSet<NodeId>| {
+        ids.iter().any(|i| doc.node(*i).is_some_and(|n| n.bound.keys().any(|k| !k.starts_with(crate::components::PROP_BINDING))))
+    };
+    let ids = saved(doc);
+    if outside(doc, &ids).is_empty() && !bound(doc, &ids) {
+        return Ok(None);
+    }
+    let mut scratch = Session::new();
+    scratch.docs = vec![crate::DocState::new(doc.clone(), None)];
+    scratch.active = 0;
+    // Each round detaches the outermost ones; the instances inside them are then their own.
+    for _ in 0..=ids.len() {
+        let ids = saved(scratch.doc()?);
+        let detach = outside(scratch.doc()?, &ids);
+        if detach.is_empty() {
+            break;
+        }
+        scratch.execute("component.detach", &json!({"ids": detach}))?;
+    }
+    let ids = saved(scratch.doc()?);
+    let doc = scratch.doc_mut()?;
+    for i in ids {
+        if let Some(n) = doc.node_mut(i).filter(|n| !n.bound.is_empty()) {
+            n.bound.retain(|k, _| k.starts_with(crate::components::PROP_BINDING));
+        }
+    }
+    let ds = scratch.docs.pop().ok_or(EngineError::NoDocument)?;
+    Ok(Some(Arc::try_unwrap(ds.doc).unwrap_or_else(|d| (*d).clone())))
 }
 
 /// A template name from `p`: trimmed, not empty, at most [`MAX_NAME`] characters and not a
@@ -194,6 +279,8 @@ fn save_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     if layers.is_empty() {
         return Err(EngineError::Disabled(SAVE.into(), "select the board objects to save".into()));
     }
+    let scratch = isolated(doc, &layers)?;
+    let doc = scratch.as_ref().unwrap_or(doc);
     // Base64 takes 4 bytes for every 3: refused from the declared sizes, before any image is read.
     let keys = image_keys(doc, &layers);
     let image_bytes: u64 = keys.iter().filter_map(|k| doc.images.get(*k)).map(|d| d.byte_len().div_ceil(3) * 4).sum();

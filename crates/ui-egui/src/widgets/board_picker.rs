@@ -120,7 +120,7 @@ fn picker(app: &mut FigApp, ui: &mut Ui, anchor: Rect, bottom: f32, t: &Tokens) 
     egui::Area::new(area_id()).fixed_pos(pos2(x, bottom - shown_h)).order(egui::Order::Foreground).show(&ctx, |ui| {
         let frame = Rect::from_min_size(ui.cursor().min, vec2(size.x, shown_h));
         a11y::container_bounds(ui, frame);
-        ui.painter().rect_filled(frame, CornerRadius::same(13), t.menu);
+        ui.painter().rect_filled(frame, CornerRadius::same(crate::theme::MENU_RADIUS), t.menu);
         egui::ScrollArea::vertical().id_salt("board_templates_scroll").max_height(shown_h).min_scrolled_height(shown_h).show(ui, |ui| {
             let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
             let heading = |ui: &Ui, y: f32, text: &str| {
@@ -251,7 +251,7 @@ pub(crate) fn table_part(app: &mut FigApp, ui: &mut Ui, mut x: f32, cy: f32, t: 
         }
         x += 30.0;
     }
-    crate::board_bar::divider(ui, t, x, cy)
+    crate::board_bar::divider(x)
 }
 
 /// The table part's width (with the gap after it).

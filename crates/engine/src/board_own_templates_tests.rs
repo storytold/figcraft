@@ -193,3 +193,116 @@ fn an_image_missing_from_the_file_is_reported_when_saved() {
     let out = s.execute("board.saveTemplate", &json!({"name": "Photo", "ids": [a]})).unwrap();
     assert!(out["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.contains("gone")))), "{out}");
 }
+
+/// The connector among `ids`, as placed.
+fn connector(s: &Session, ids: &[NodeId]) -> figcraft_doc::Connector {
+    let doc = s.doc().unwrap();
+    ids.iter()
+        .find_map(|i| match doc.node(*i)?.board.clone()? {
+            BoardItem::Connector(c) => Some(c),
+            _ => None,
+        })
+        .expect("a connector was placed")
+}
+
+#[test]
+fn a_connectors_free_ends_move_with_the_placed_copy() {
+    let mut s = board();
+    let k = id(&s.execute("board.connector", &json!({"from": {"x": 0, "y": 0}, "to": {"x": 300, "y": 100}})).unwrap(), "id");
+    s.execute("board.saveTemplate", &json!({"name": "Arrow", "ids": [k]})).unwrap();
+    let b = s.doc().unwrap().bounds_of(&[k]).unwrap();
+    let placed = ids(&s.execute("board.template", &json!({"name": "Arrow", "x": 3000, "y": 2000})).unwrap());
+    let c = connector(&s, &placed);
+    let (dx, dy) = (3000.0 - b.x0, 2000.0 - b.y0);
+    assert_eq!(c.from, End::Point { x: dx, y: dy }, "its start moved with it");
+    assert_eq!(c.to, End::Point { x: 300.0 + dx, y: 100.0 + dy }, "its end moved with it");
+    let p = s.doc().unwrap().bounds_of(&placed).unwrap();
+    assert!((p.x0 - 3000.0).abs() < 1.0 && (p.y0 - 2000.0).abs() < 1.0, "drawn where it was placed: {p:?}");
+    assert!((p.width() - b.width()).abs() < 1.0 && (p.height() - b.height()).abs() < 1.0, "the same size");
+}
+
+#[test]
+fn a_connector_with_one_free_end_moves_it_and_joins_the_copy() {
+    let mut s = board();
+    let a = id(&s.execute("board.sticky", &json!({"x": 0, "y": 0, "text": "One"})).unwrap(), "id");
+    let k = id(&s.execute("board.connector", &json!({"from": a, "to": {"x": 600, "y": 300}})).unwrap(), "id");
+    let Some(BoardItem::Connector(before)) = s.doc().unwrap().node(k).unwrap().board.clone() else { panic!("a connector") };
+    s.execute("board.saveTemplate", &json!({"name": "Lead", "ids": [a, k]})).unwrap();
+    let b = s.doc().unwrap().bounds_of(&[a, k]).unwrap();
+    let placed = ids(&s.execute("board.template", &json!({"name": "Lead", "x": 3000, "y": 2000})).unwrap());
+    let c = connector(&s, &placed);
+    assert!(matches!(c.from, End::Node { node, .. } if placed.contains(&node)), "{:?} joins the copied sticky", c.from);
+    let End::Point { x, y } = before.to else { panic!("a free end") };
+    assert_eq!(c.to, End::Point { x: x + 3000.0 - b.x0, y: y + 2000.0 - b.y0 }, "its free end moved with it");
+    let p = s.doc().unwrap().bounds_of(&placed).unwrap();
+    assert!((p.width() - b.width()).abs() < 1.0 && (p.height() - b.height()).abs() < 1.0, "laid out as saved: {p:?} vs {b:?}");
+}
+
+#[test]
+fn an_instance_of_a_main_left_out_is_placed_detached() {
+    // Made the same way in two boards, the mains have the same id in both.
+    let mut s = board();
+    let (main, inst) = main_and_instance(&mut s, "#3366FF");
+    s.execute("board.saveTemplate", &json!({"name": "Card", "ids": [inst]})).unwrap();
+    s.execute("file.newBoard", &json!({})).unwrap();
+    let (other, _) = main_and_instance(&mut s, "#FF0000");
+    assert_eq!(other, main, "the other board's main has the saved instance's main's id");
+    let placed = ids(&s.execute("board.template", &json!({"name": "Card", "x": 0, "y": 600})).unwrap());
+    let fills = placed_fills(&s, &placed);
+    assert!(fills.iter().any(|f| f.starts_with("3366FF")), "it looks as it did: {fills:?}");
+    assert!(!fills.iter().any(|f| f.starts_with("FF0000")), "not as the other main: {fills:?}");
+}
+
+#[test]
+fn an_instance_saved_beside_its_main_names_no_other_main() {
+    // A main and its instance saved as two objects: a paste joins copies only within one object.
+    let mut s = board();
+    let (main, inst) = main_and_instance(&mut s, "#3366FF");
+    s.execute("board.saveTemplate", &json!({"name": "Pair", "ids": [main, inst]})).unwrap();
+    s.execute("file.newBoard", &json!({})).unwrap();
+    let (other, _) = main_and_instance(&mut s, "#FF0000");
+    assert_eq!(other, main, "the other board's main has the saved main's id");
+    let placed = ids(&s.execute("board.template", &json!({"name": "Pair", "x": 0, "y": 600})).unwrap());
+    let fills = placed_fills(&s, &placed);
+    assert!(!fills.iter().any(|f| f.starts_with("FF0000")), "nothing looks like the other main: {fills:?}");
+    assert_eq!(fills.iter().filter(|f| f.starts_with("3366FF")).count(), 2, "both look as they did: {fills:?}");
+}
+
+/// A board rectangle filled `fill` made a main, and an instance of it beside it.
+fn main_and_instance(s: &mut Session, fill: &str) -> (NodeId, NodeId) {
+    let r = id(&s.execute("board.shape", &json!({"shape": "rectangle", "x": 0, "y": 0, "width": 100, "height": 100})).unwrap(), "id");
+    s.execute("node.set", &json!({"id": r, "props": {"fill": fill}})).unwrap();
+    let main = id(&s.execute("component.create", &json!({"ids": [r]})).unwrap(), "id");
+    let inst = id(&s.execute("instance.create", &json!({"component": main, "x": 400, "y": 0})).unwrap(), "id");
+    (main, inst)
+}
+
+/// The first fills of `placed` and everything in them, as hex; every instance among them is of a
+/// main placed with it.
+fn placed_fills(s: &Session, placed: &[NodeId]) -> Vec<String> {
+    let doc = s.doc().unwrap();
+    let all: Vec<NodeId> = placed.iter().flat_map(|p| doc.subtree(*p)).collect();
+    for i in &all {
+        if let figcraft_doc::NodeKind::Instance { component, .. } = doc.node(*i).unwrap().kind {
+            assert!(all.contains(&component), "an instance placed names a main it didn't bring: {component:?}");
+        }
+    }
+    all.iter().filter_map(|i| doc.node(*i)?.fills.first()?.solid_color()).map(|c| c.to_hex().to_ascii_uppercase()).collect()
+}
+
+#[test]
+fn a_bound_layer_keeps_the_value_it_showed() {
+    let mut s = board();
+    let r = id(&s.execute("board.shape", &json!({"shape": "rectangle", "x": 0, "y": 0, "width": 100, "height": 100})).unwrap(), "id");
+    s.execute("variable.createCollection", &json!({"name": "Tokens"})).unwrap();
+    s.execute("variable.create", &json!({"collection": "Tokens", "name": "brand", "type": "color", "value": "#3366FF"})).unwrap();
+    s.execute("variable.bind", &json!({"ids": [r], "field": "fill", "variable": "brand"})).unwrap();
+    s.execute("board.saveTemplate", &json!({"name": "Brand", "ids": [r]})).unwrap();
+    // The same variable id now holds another value, as an unrelated variable of another file could.
+    s.execute("variable.set", &json!({"variable": "brand", "value": "#FF0000"})).unwrap();
+    let placed = ids(&s.execute("board.template", &json!({"name": "Brand", "x": 0, "y": 600})).unwrap());
+    let n = s.doc().unwrap().node(placed[0]).unwrap();
+    assert!(n.bound.is_empty(), "unbound: {:?}", n.bound);
+    let fill = n.fills.first().and_then(|f| f.solid_color()).map(|c| c.to_hex().to_ascii_uppercase());
+    assert!(fill.as_deref().is_some_and(|f| f.starts_with("3366FF")), "{fill:?}");
+}

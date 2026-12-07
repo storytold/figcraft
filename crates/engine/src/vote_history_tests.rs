@@ -114,6 +114,36 @@ fn kept_results_save_and_older_files_open() {
 }
 
 #[test]
+fn kept_results_keep_each_votes_prompt() {
+    let mut s = board();
+    let a = sticky(&mut s, 0.0, "A");
+    vote(&mut s, &[("Ada", a)]);
+    ex(&mut s, "board.vote", json!({"action": "start", "prompt": "Ship A?"}));
+    ex(&mut s, "board.vote", json!({"action": "cast", "id": a, "voter": "Bo"}));
+    ex(&mut s, "board.vote", json!({"action": "end"}));
+    let prompts = |s: &mut Session| -> Vec<Value> {
+        let r = ex(s, "board.voteResults", json!({}));
+        r["sessions"].as_array().unwrap().iter().map(|x| x["prompt"].clone()).collect()
+    };
+    assert_eq!(prompts(&mut s), vec![json!("Ship A?"), Value::Null], "newest first: with a prompt, then without");
+    assert_eq!(s.doc().unwrap().vote_history.iter().map(|r| r.vote.prompt.as_str()).collect::<Vec<_>>(), ["", "Ship A?"]);
+    // Off the board, the kept results still have it.
+    ex(&mut s, "board.vote", json!({"action": "clear"}));
+    assert_eq!(prompts(&mut s), vec![json!("Ship A?"), Value::Null]);
+    // Saved with the file; results kept before prompts open without one.
+    let doc = s.doc().unwrap().clone();
+    let (back, _) = figcraft_format::load_bytes(&figcraft_format::save_bytes(&doc, None).unwrap()).unwrap();
+    assert_eq!(back.vote_history, doc.vote_history);
+    let mut v = figcraft_format::to_json(&doc).unwrap();
+    for r in v["vote_history"].as_array_mut().unwrap() {
+        r["vote"].as_object_mut().unwrap().remove("prompt");
+    }
+    let (old, _) = figcraft_format::from_json(&v.to_string()).unwrap();
+    assert!(old.vote_history.iter().all(|r| r.vote.prompt.is_empty()), "none");
+    assert_eq!(old.vote_history.iter().map(|r| &r.ballots).collect::<Vec<_>>(), doc.vote_history.iter().map(|r| &r.ballots).collect::<Vec<_>>());
+}
+
+#[test]
 fn undo_leaves_kept_results_alone() {
     let mut s = board();
     let a = sticky(&mut s, 0.0, "A");
@@ -133,7 +163,7 @@ fn voters_go_by_the_names_kept_with_the_results() {
     let mut s = board();
     let a = sticky(&mut s, 0.0, "A");
     let record = |names: &[(&str, &str)]| VoteRecord {
-        vote: Vote { per_person: 3, scope: VoteScope::All, ended: true, by: String::new() },
+        vote: Vote { per_person: 3, scope: VoteScope::All, ended: true, by: String::new(), prompt: String::new() },
         ballots: [("peer 7".to_string(), vec![a]), ("peer 9".to_string(), vec![a])].into(),
         names: names.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect(),
         ended: 1,
