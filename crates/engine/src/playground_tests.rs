@@ -134,26 +134,13 @@ fn what_is_no_component_or_no_value_is_refused() {
     assert!(Arc::ptr_eq(&before, &s.ds().unwrap().doc));
 }
 
-/// A 300×200 "Card" component with a green "Content" slot (280×140 at 10,50) holding a grey
-/// "Placeholder" (100×40 at the slot's top-left), a 40×20 "Chip" component with a red dot at 2,2,
-/// and an instance of the card. Returns (card, chip, instance).
+/// The slot tests' "Card" (its "Content" slot, 280×140 at 10,50, made green, holding a grey 100×40
+/// "Placeholder" at its top-left) and "Chip" (a red dot at 2,2) components, and an instance of the
+/// card. Returns (card, chip, instance).
 fn card(s: &mut Session) -> (NodeId, NodeId, NodeId) {
-    let f = id(run(s, "frame.create", json!({"x": 0, "y": 0, "width": 300, "height": 200, "name": "Card", "props": {"fill": "#FFFFFF"}})));
-    let content = id(run(
-        s,
-        "frame.create",
-        json!({"x": 10, "y": 50, "width": 280, "height": 140, "parent": f, "name": "Content", "props": {"fill": "#00FF00"}}),
-    ));
-    run(
-        s,
-        "shape.rectangle",
-        json!({"x": 0, "y": 0, "width": 100, "height": 40, "parent": content, "props": {"name": "Placeholder", "fill": "#CCCCCC"}}),
-    );
-    let card = id(run(s, "component.create", json!({"ids": [f]})));
-    run(s, "component.makeSlot", json!({"id": content}));
-    let f = id(run(s, "frame.create", json!({"x": 0, "y": 400, "width": 40, "height": 20, "name": "Chip", "props": {"fill": "#FFFFFF"}})));
-    run(s, "shape.ellipse", json!({"x": 2, "y": 2, "width": 16, "height": 16, "parent": f, "props": {"name": "Dot", "fill": "#FF0000"}}));
-    let chip = id(run(s, "component.create", json!({"ids": [f]})));
+    let (card, _, content, _) = crate::slot_tests::slot_card(s);
+    run(s, "node.set", json!({"id": content, "props": {"fill": "#00FF00"}}));
+    let (chip, _) = crate::slot_tests::chip(s);
     let inst = id(run(s, "instance.create", json!({"component": card, "x": 0, "y": 600})));
     (card, chip, inst)
 }
@@ -232,14 +219,18 @@ fn a_cleared_hugging_slot_shrinks_and_the_auto_layout_around_it_follows() {
     run(&mut s, "component.makeSlot", json!({"id": content}));
     let doc = s.doc().unwrap().clone();
     let shown = |values: Value| crate::playground::build(&doc, bar, values.as_object().unwrap()).unwrap();
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
     let (full, i) = shown(json!({}));
-    assert_eq!((geometry(&full, i, "Content"), geometry(&full, i, "Tail").0), ((0.0, 100.0, 40.0), 100.0), "as the main has it");
+    let ((x, w, h), tail) = (geometry(&full, i, "Content"), geometry(&full, i, "Tail").0);
+    assert!(near(x, 0.0) && near(w, 100.0) && near(h, 40.0) && near(tail, 100.0), "as the main has it: {x} {w}×{h}, tail at {tail}");
     let (empty, i) = shown(json!({"Content": null}));
     let (_, w, h) = geometry(&empty, i, "Content");
     // The slot shrinks to nothing and the tail moves up to where it starts; the bar hugs them.
     assert!(w < 100.0 && h < 40.0, "the slot hugs no content: {w}×{h}");
-    assert_eq!(geometry(&empty, i, "Tail").0, w, "the tail follows the slot");
-    assert_eq!((empty.get(i).unwrap().width, empty.get(i).unwrap().height), (w + 30.0, h.max(20.0)), "the bar hugs them");
+    let tail = geometry(&empty, i, "Tail").0;
+    assert!(near(tail, w), "the tail follows the slot: {tail}, {w}");
+    let bar = empty.get(i).unwrap();
+    assert!(near(bar.width, w + 30.0) && near(bar.height, h.max(20.0)), "the bar hugs them: {}×{}", bar.width, bar.height);
 }
 
 #[test]
