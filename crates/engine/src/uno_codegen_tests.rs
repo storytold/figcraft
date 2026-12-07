@@ -767,14 +767,66 @@ fn an_absolute_child_of_a_grid_spans_all_cells_at_its_offset_inside_the_padding(
 }
 
 #[test]
-fn wrapping_is_one_line_and_a_note() {
+fn a_horizontal_wrap_is_a_flex_panel_with_row_and_column_gaps() {
     let mut s = Session::new();
-    let f = row(&mut s, json!({"wrap": true}));
+    let f = row(&mut s, json!({"wrap": true, "gap": 8, "crossGap": 12, "padding": [1, 2, 3, 4], "mainAlign": "center", "crossAlign": "max"}));
+    let b = rect(&mut s, f, 20.0, 20.0, "B");
+    set(&mut s, b, json!({"sizingH": "fill", "sizingV": "fill"}));
     let code = uno(&mut s, f);
-    assert!(code.contains("// not mapped: wrap (FlexPanel needs Uno.Toolkit 10; one line written)"), "{code}");
-    assert!(code.contains("new AutoLayout()"), "{code}");
+    assert!(code.contains("using Uno.Toolkit.UI;\n"), "{code}");
+    assert_eq!(code.matches("using Uno.Toolkit.UI;").count(), 1, "{code}");
+    assert!(!code.contains("new AutoLayout()") && !code.contains("not mapped"), "{code}");
+    assert!(
+        has_block(
+            &code,
+            "var row = new FlexPanel()
+            .Width(200)
+            .Height(100)
+            .Direction(FlexDirection.Row)
+            .Wrap(FlexWrap.Wrap)
+            .ColumnGap(8)
+            .RowGap(12)
+            .Padding(4, 1, 2, 3)
+            .JustifyContent(FlexJustifyContent.Center)
+            .AlignItems(FlexAlignItems.End)
+            .AlignContent(FlexAlignContent.End)"
+        ),
+        "{code}"
+    );
+    // A filling child grows along its line and stretches across it.
+    assert_eq!(chain(&code, "b")[0], ".FlexPanel(grow: 1, alignSelf: FlexAlignItems.Stretch)", "{code}");
+    assert!(!chain(&code, "a").iter().any(|c| c.starts_with(".FlexPanel(") || c.starts_with(".AutoLayout(")), "{code}");
+    // Without wrap it is an AutoLayout again.
     set(&mut s, f, json!({"wrap": false}));
-    assert!(!uno(&mut s, f).contains("wrap (FlexPanel"));
+    let code = uno(&mut s, f);
+    assert!(code.contains("new AutoLayout()") && !code.contains("FlexPanel"), "{code}");
+}
+
+#[test]
+fn a_vertical_wrap_swaps_the_gaps_and_spreads_its_lines() {
+    let mut s = Session::new();
+    let f = row(
+        &mut s,
+        json!({"layout": "vertical", "wrap": true, "gap": 8, "crossGap": 12, "contentAlign": "spaceBetween", "mainAlign": "spaceBetween"}),
+    );
+    let badge = rect(&mut s, f, 10.0, 10.0, "Badge");
+    set(&mut s, badge, json!({"absolute": true, "x": 30, "y": 40}));
+    let code = uno(&mut s, f);
+    let c = chain(&code, "row");
+    assert!(c.contains(&".Direction(FlexDirection.Column)".to_string()), "{code}");
+    // Space between makes the gaps along a line itself.
+    assert!(!c.iter().any(|l| l.starts_with(".RowGap(")), "{code}");
+    assert!(c.contains(&".ColumnGap(12)".to_string()), "{code}");
+    assert!(c.contains(&".JustifyContent(FlexJustifyContent.SpaceBetween)".to_string()), "{code}");
+    assert!(c.contains(&".AlignContent(FlexAlignContent.SpaceBetween)".to_string()), "{code}");
+    // The children of a line are not stretched by default either.
+    assert!(c.contains(&".AlignItems(FlexAlignItems.Start)".to_string()), "{code}");
+    // A child that ignores the layout has no counterpart in a FlexPanel.
+    assert!(
+        chain(&code, "badge").iter().any(|l| l == "// not mapped: absolute position in a wrapping layout (the child is laid out in the flow)"),
+        "{code}"
+    );
+    assert!(!code.contains("isIndependentLayout"), "{code}");
 }
 
 /// A text in `parent` with an explicit pixel line height, in the first installed family (any, as the

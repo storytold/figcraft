@@ -9,8 +9,8 @@ use std::collections::BTreeSet;
 
 use figcraft_color::{BlendMode, Color, ImageScaleMode, PaintKind};
 use figcraft_doc::{
-    AutoLayout, CellAlign, CrossAlign, Document, EffectKind, HConstraint, LayoutMode, LetterSpacing, LineHeight, MainAlign, Node, NodeId, NodeKind,
-    Sizing, StrokeAlign, TextAlignH, TextAlignV, TextAutoResize, TextCase, TextData, TextDecoration, TextStyle, VConstraint,
+    AutoLayout, CellAlign, ContentAlign, CrossAlign, Document, EffectKind, HConstraint, LayoutMode, LetterSpacing, LineHeight, MainAlign, Node,
+    NodeId, NodeKind, Sizing, StrokeAlign, TextAlignH, TextAlignV, TextAutoResize, TextCase, TextData, TextDecoration, TextStyle, VConstraint,
 };
 
 use super::swift::one_line;
@@ -344,9 +344,11 @@ enum Place {
     /// its content keeps hugging (its size then follows the content, as FigCraft's layout does).
     Root,
     At(f64, f64),
+    /// `flex`: the parent wraps, so it is a `FlexPanel` and the child takes its attached call.
     Line {
         vertical: bool,
         z: Option<usize>,
+        flex: bool,
     },
     Independent {
         x: f64,
@@ -421,17 +423,20 @@ pub(crate) fn uno_class(ctx: &Ctx, comment: &str, decls: &str, class: &str, ctor
     top.write(2, &mut body);
     body.push_str(&format!("{}Content = {};\n", uno_indent(2), top.var));
     let mut out = String::new();
-    let usings: Vec<&str> = [
+    let mut usings: Vec<&str> = [
         ("using Microsoft.UI.Text;", "FontWeights."),
         ("using Windows.Foundation;", "new Rect("),
         ("using Windows.UI;", "Color.FromArgb("),
         ("using Windows.UI.Text;", "FontStyle."),
         ("using Uno.Toolkit.UI;", "new AutoLayout("),
+        ("using Uno.Toolkit.UI;", "new FlexPanel("),
     ]
     .into_iter()
     .filter(|(_, marker)| body.contains(marker))
     .map(|(u, _)| u)
     .collect();
+    // One `using` line for several of its markers (they are listed next to each other).
+    usings.dedup();
     for u in &usings {
         out.push_str(u);
         out.push('\n');
@@ -459,7 +464,7 @@ pub(crate) fn uno_slot(doc: &Document, slot: NodeId, depth: usize) -> String {
         let place = match n.layout.as_ref() {
             Some(_) if c.child_layout.absolute => Place::Independent { x, y, z: None },
             Some(l) if l.mode == LayoutMode::Grid => Place::Flow,
-            Some(l) => Place::Line { vertical: l.mode == LayoutMode::Vertical, z: None },
+            Some(l) => Place::Line { vertical: l.mode == LayoutMode::Vertical, z: None, flex: l.wrap },
             None => Place::At(x, y),
         };
         if let Some(e) = g.layer(c, 1, place) {
@@ -543,7 +548,7 @@ impl<'a> Gen<'a> {
     }
 
     /// A frame-like layer, group or rectangle. Auto layout is an `AutoLayout` (horizontal,
-    /// vertical) or a `Grid` (grid mode); anything else is a `Border` holding a `Canvas` with the
+    /// vertical), a `FlexPanel` (wrapping) or a `Grid` (grid mode); anything else is a `Border` holding a `Canvas` with the
     /// children at their offsets.
     fn boxed(&mut self, n: &Node, depth: usize, at: Place) -> Element {
         match n.layout.as_ref() {
@@ -568,7 +573,14 @@ impl<'a> Gen<'a> {
         let pad = [pt - weights[0], pr - weights[1], pb - weights[2], pl - weights[3]];
         let behind = pad.iter().any(|p| *p < 0.0);
         let grid = l.mode == LayoutMode::Grid;
-        let mut line = Element::new(if grid { "new Grid()" } else { "new AutoLayout()" });
+        let flex = l.wrap && !grid;
+        let mut line = Element::new(if grid {
+            "new Grid()"
+        } else if flex {
+            "new FlexPanel()"
+        } else {
+            "new AutoLayout()"
+        });
         line.slot = self.slot(n);
         let kids = self.ctx.kids(n);
         let vertical = l.mode == LayoutMode::Vertical;
@@ -593,7 +605,10 @@ impl<'a> Gen<'a> {
             let Some(c) = self.ctx.doc.node(*k) else { continue };
             // "First on top": the paint order descends, the order of the children stays.
             let z = (l.reverse_z && !grid).then_some(kids.len() - i);
-            let place = if c.child_layout.absolute {
+            let place = if c.child_layout.absolute && flex {
+                // A `FlexPanel` has no independent children: it goes in the flow, with a note.
+                Place::Line { vertical, z, flex }
+            } else if c.child_layout.absolute {
                 absolute = true;
                 let [_, _, _, _, x, y] = c.transform.as_coeffs();
                 if grid {
@@ -622,9 +637,13 @@ impl<'a> Gen<'a> {
                     None => Place::Flow,
                 }
             } else {
-                Place::Line { vertical, z }
+                Place::Line { vertical, z, flex }
             };
-            line.kids.extend(self.layer(c, depth + 1, place));
+            let mut kid = self.layer(c, depth + 1, place);
+            if let Some(k) = kid.as_mut().filter(|_| c.child_layout.absolute && flex) {
+                k.note("absolute position in a wrapping layout (the child is laid out in the flow)");
+            }
+            line.kids.extend(kid);
         }
         // The Toolkit grows a hugging layout to cover a child that ignores it; FigCraft's does not.
         let (aw, ah) = axes(n, at);
@@ -901,18 +920,19 @@ fn place(e: &mut Element, n: &Node, at: Place) {
         Place::Flow | Place::Root => {}
         // The offsets read as the element's address.
         Place::At(x, y) => lead.push(format!(".Canvas(left: {}, top: {})", num(x), num(y))),
-        Place::Line { vertical, z: order } => {
+        Place::Line { vertical, z: order, flex } => {
             let cl = &n.child_layout;
             let (primary, counter) = if vertical { (cl.sizing_v, cl.sizing_h) } else { (cl.sizing_h, cl.sizing_v) };
             let mut args: Vec<&str> = Vec::new();
+            // In a `FlexPanel` a filling child grows along its line and stretches across it.
             if primary == Sizing::Fill {
-                args.push("primaryAlignment: AutoLayoutPrimaryAlignment.Stretch");
+                args.push(if flex { "grow: 1" } else { "primaryAlignment: AutoLayoutPrimaryAlignment.Stretch" });
             }
             if counter == Sizing::Fill {
-                args.push("counterAlignment: AutoLayoutAlignment.Stretch");
+                args.push(if flex { "alignSelf: FlexAlignItems.Stretch" } else { "counterAlignment: AutoLayoutAlignment.Stretch" });
             }
             if !args.is_empty() {
-                lead.push(format!(".AutoLayout({})", args.join(", ")));
+                lead.push(format!(".{}({})", if flex { "FlexPanel" } else { "AutoLayout" }, args.join(", ")));
             }
             z(order, &mut lead);
             for (name, v) in [("MinWidth", cl.min_w), ("MaxWidth", cl.max_w), ("MinHeight", cl.min_h), ("MaxHeight", cl.max_h)] {
@@ -1201,17 +1221,18 @@ pub(crate) fn path_data(path: &figcraft_geom::BezPath, rule: figcraft_render::Fi
 }
 
 /// The calls an `AutoLayout` takes for its orientation, gap, padding (`pad` is top, right,
-/// bottom, left as written) and alignment.
+/// bottom, left as written) and alignment; a wrapping layout's are [`flex_calls`].
 fn layout_calls(e: &mut Element, l: &AutoLayout, pad: [f64; 4]) {
+    if l.wrap {
+        flex_calls(e, l, pad);
+        return;
+    }
     e.call(format!(".Orientation(Orientation.{})", if l.mode == LayoutMode::Vertical { "Vertical" } else { "Horizontal" }));
     // The space distributions make the gaps themselves.
     if l.gap != 0.0 && !l.main_align.is_auto_gap() {
         e.call(format!(".Spacing({})", num(l.gap)));
     }
     padding_call(e, pad);
-    if l.wrap {
-        e.note("wrap (FlexPanel needs Uno.Toolkit 10; one line written)");
-    }
     match l.main_align {
         MainAlign::Min => {}
         MainAlign::Center => e.call(".PrimaryAxisAlignment(AutoLayoutAlignment.Center)"),
@@ -1228,6 +1249,45 @@ fn layout_calls(e: &mut Element, l: &AutoLayout, pad: [f64; 4]) {
         CrossAlign::Max => e.call(".CounterAxisAlignment(AutoLayoutAlignment.End)"),
         CrossAlign::Baseline => e.note("baseline alignment (children are aligned to the start)"),
     }
+}
+
+/// The calls a wrapping layout's `FlexPanel` (Uno Toolkit 10) takes: direction and wrap, the gaps
+/// (`gap` along a line, `cross_gap` between lines: column and row gaps in a row, the other way
+/// round in a column), padding, and the alignment of the children in a line and of the lines in
+/// the frame. FigCraft packs the lines at the cross alignment (`Auto`) or spreads them
+/// (`SpaceBetween`), so the lines' alignment is always written: a flex container stretches them
+/// (and the children of a line) by default.
+fn flex_calls(e: &mut Element, l: &AutoLayout, pad: [f64; 4]) {
+    let vertical = l.mode == LayoutMode::Vertical;
+    e.call(format!(".Direction(FlexDirection.{})", if vertical { "Column" } else { "Row" }));
+    e.call(".Wrap(FlexWrap.Wrap)");
+    let (main, cross) = if vertical { ("RowGap", "ColumnGap") } else { ("ColumnGap", "RowGap") };
+    // The space distributions make the gaps along a line themselves.
+    if l.gap != 0.0 && !l.main_align.is_auto_gap() {
+        e.call(format!(".{main}({})", num(l.gap)));
+    }
+    if l.cross_gap != 0.0 {
+        e.call(format!(".{cross}({})", num(l.cross_gap)));
+    }
+    padding_call(e, pad);
+    match l.main_align {
+        MainAlign::Min => {}
+        MainAlign::Center => e.call(".JustifyContent(FlexJustifyContent.Center)"),
+        MainAlign::Max => e.call(".JustifyContent(FlexJustifyContent.End)"),
+        MainAlign::SpaceBetween => e.call(".JustifyContent(FlexJustifyContent.SpaceBetween)"),
+        MainAlign::SpaceAround => e.call(".JustifyContent(FlexJustifyContent.SpaceAround)"),
+        MainAlign::SpaceEvenly => e.call(".JustifyContent(FlexJustifyContent.SpaceEvenly)"),
+    }
+    // Like the lines, the children of a line are stretched by default: their alignment is always written.
+    let (items, packed) = match l.cross_align {
+        CrossAlign::Min => ("Start", "Start"),
+        CrossAlign::Center => ("Center", "Center"),
+        CrossAlign::Max => ("End", "End"),
+        CrossAlign::Baseline => ("Baseline", "Start"),
+    };
+    e.call(format!(".AlignItems(FlexAlignItems.{items})"));
+    let lines = if l.content_align == ContentAlign::SpaceBetween { "SpaceBetween" } else { packed };
+    e.call(format!(".AlignContent(FlexAlignContent.{lines})"));
 }
 
 /// The layer's width and height on the axes where it is fixed (a hugging axis takes its size
