@@ -143,6 +143,9 @@ pub struct ExportArgs {
     /// PDF: write CMYK colour
     #[arg(long)]
     pub cmyk: bool,
+    /// PDF: write CMYK colour with the profile of its conversion as the output intent (implies --cmyk)
+    #[arg(long)]
+    pub output_intent: bool,
     /// Android Vector Drawable: what the format can't draw is approximated (bestEffort), left out
     /// (exact) or dropped without notes (ignore)
     #[arg(long, value_name = "bestEffort|exact|ignore", value_parser = vd_compat, default_value = "bestEffort")]
@@ -163,7 +166,13 @@ pub struct ExportArgs {
 impl ExportArgs {
     /// The PDF print options.
     pub fn print(&self) -> PrintSettings {
-        PrintSettings { bleed: self.bleed, crop_marks: self.crop_marks, bleed_marks: self.bleed_marks, cmyk: self.cmyk }
+        PrintSettings {
+            bleed: self.bleed,
+            crop_marks: self.crop_marks,
+            bleed_marks: self.bleed_marks,
+            cmyk: self.cmyk || self.output_intent,
+            output_intent: self.output_intent,
+        }
     }
 }
 
@@ -515,7 +524,7 @@ mod tests {
             "3mm",
             "--crop-marks",
             "--bleed-marks",
-            "--cmyk",
+            "--output-intent",
             "--vd-compat",
             "exact",
         ]) else {
@@ -525,7 +534,7 @@ mod tests {
         assert_eq!((a.scale.scale, a.page.as_deref(), a.node.as_deref()), (2.0, Some("Screens"), Some("Poster")));
         let print = a.print();
         assert!((print.bleed - 3.0 * 72.0 / 25.4).abs() < 1e-9, "{}", print.bleed);
-        assert!(print.crop_marks && print.bleed_marks && print.cmyk);
+        assert!(print.crop_marks && print.bleed_marks && print.cmyk && print.output_intent, "--output-intent implies --cmyk");
         assert_eq!(a.vd_compat, figcraft_doc::VdCompat::Exact);
         // The defaults, and `--out` for `-o`.
         let Command::Export(a) = ok(&["export", "app.figcraft", "--out=exports/"]) else { panic!("export") };
