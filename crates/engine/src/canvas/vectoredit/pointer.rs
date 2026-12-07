@@ -288,6 +288,11 @@ impl Session {
         self.tool.split_click.is_some_and(|sc| sc.state == SplitState::Released)
     }
 
+    /// [`click_pending`](Self::click_pending) in document `uid`.
+    pub(crate) fn click_pending_in(&self, uid: u64) -> bool {
+        self.tool.split_click.is_some_and(|sc| sc.state == SplitState::Released && sc.uid == uid)
+    }
+
     /// Keep the point a waiting click added (see [`click_pending`](Self::click_pending)) as an
     /// undo step. Anything other than a press or double-click on that point does this first.
     pub fn settle_click(&mut self) -> Result<()> {

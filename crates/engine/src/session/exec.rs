@@ -27,9 +27,10 @@ pub(crate) fn finite_check_candidates(doc: &Document, before: &Document) -> Vec<
 /// Whether command `id` (`history`: it edits the document) keeps a waiting vector edit click's
 /// point first (`Session::settle_click`): an edit, a file command, a version command (a preview
 /// shows another document and drops the open edit) or a change of edit mode. Queries and view
-/// changes leave the click waiting, so a double-click there can still select the island.
+/// changes leave the click waiting, so a double-click there can still select the island. An
+/// automatic checkpoint waits for the click instead (`version.autosave` defers itself).
 fn settles_click(history: bool, id: &str) -> bool {
-    const QUERIES: &[&str] = &["vector.edit.state", "vector.edit.bounds", "version.list"];
+    const QUERIES: &[&str] = &["vector.edit.state", "vector.edit.bounds", "version.list", "version.autosave"];
     !QUERIES.contains(&id) && (history || ["file.", "version.", "vector.edit."].iter().any(|p| id.starts_with(p)))
 }
 

@@ -165,6 +165,39 @@ fn viewing_a_version_right_after_a_midpoint_click_keeps_the_point_as_an_undo_ste
 }
 
 #[test]
+fn an_automatic_checkpoint_waits_for_a_midpoint_click() {
+    // With and without the second press reaching the session.
+    for second_press in [true, false] {
+        let mut s = Session::new();
+        let id = two_islands(&mut s);
+        let before = net(&s, id);
+        let history = s.undo_depth();
+        let versions = s.ds().unwrap().versions.len();
+        let p = page(&s, id, 250.0, 0.0);
+        s.pointer(&ev(PointerKind::Down, p.x, p.y)).unwrap();
+        s.pointer(&ev(PointerKind::Up, p.x, p.y)).unwrap();
+        // The checkpoint comes due between the clicks: it neither keeps nor saves the point.
+        let r = ex(&mut s, "version.autosave", json!({}));
+        assert_eq!((r["saved"].as_bool(), r["deferred"].as_bool()), (Some(false), Some(true)));
+        assert!(s.click_pending());
+        assert_eq!(s.ds().unwrap().versions.len(), versions);
+        if second_press {
+            s.pointer(&ev(PointerKind::Down, p.x, p.y)).unwrap();
+        }
+        s.pointer(&ev(PointerKind::DoubleClick, p.x, p.y)).unwrap();
+        assert_eq!(net(&s, id), before);
+        assert_eq!(s.undo_depth(), history);
+        assert_eq!(selected(&s), island(&before, &RIGHT));
+        // Asked again afterwards, it saves the document as it is: without the point.
+        let r = ex(&mut s, "version.autosave", json!({}));
+        assert_eq!(r["saved"].as_bool(), Some(true));
+        let v = s.ds().unwrap().versions.last().unwrap().clone();
+        ex(&mut s, "version.preview", json!({"id": v.id}));
+        assert_eq!(net(&s, id), before, "the checkpoint has no added point");
+    }
+}
+
+#[test]
 fn reading_the_edit_state_leaves_a_midpoint_click_waiting() {
     // With and without the second press reaching the session.
     for second_press in [true, false] {
