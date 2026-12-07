@@ -75,15 +75,20 @@ impl Default for Choice {
 #[derive(Clone, Default)]
 struct Thumbs(HashMap<(String, Color32), Option<egui::TextureHandle>>);
 
-/// The icons ranked for a drawing (or why it has none), and what they were ranked for: library,
-/// variant, search words and the drawing's points per stroke.
+/// The icons ranked for a drawing (or why it has none), and what they were ranked for.
 #[derive(Clone)]
 struct SketchHits {
     key: SketchKey,
     hits: Result<Arc<[String]>, String>,
 }
 
-type SketchKey = (&'static str, String, String, Vec<usize>);
+/// What a ranking depends on: library, variant, search words and the drawing's points themselves
+/// (a new drawing with as many points per stroke is still another drawing).
+type SketchKey = (&'static str, String, String, Vec<Vec<(f64, f64)>>);
+
+fn sketch_key(lib: &'static str, c: &Choice) -> SketchKey {
+    (lib, c.variant.clone(), c.query.clone(), c.strokes.clone())
+}
 
 pub fn show(app: &mut FigApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
@@ -102,7 +107,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
     controls(ui, &installed, lib, &mut c);
     sketch_pad(ui, &mut c);
     let names = icons::names(lib, &c.variant);
-    let hits = sketch_hits(ui, lib, &c);
+    let (hits, fresh) = sketch_hits(ui, lib, &c);
     let found: Vec<&str> = match &hits {
         Some(Ok(hits)) => {
             widgets::note(ui, tr("Most like your drawing first."), t.text_secondary);
@@ -114,7 +119,8 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
         }
         None => icons::search(&names, &c.query),
     };
-    if let Some(name) = tiles(ui, lib, &c, &found) {
+    // A new ranking starts at its best matches, wherever the list was scrolled to.
+    if let Some(name) = tiles(ui, lib, &c, &found, fresh) {
         app.run("icons.insert", json!({"library": lib.id, "variant": c.variant, "name": name, "size": c.size, "color": c.color.to_css_hex()}));
     }
     ui.data_mut(|d| d.insert_temp(choice_id, c));
@@ -308,17 +314,18 @@ fn sketch_pad(ui: &mut Ui, c: &mut Choice) {
 }
 
 /// The icons ranked for the drawing, worked out again when the drawing, library, variant or search
-/// words change, not while a stroke is being drawn. None without a drawing.
-fn sketch_hits(ui: &Ui, lib: &'static Library, c: &Choice) -> Option<Result<Arc<[String]>, String>> {
+/// words change, not while a stroke is being drawn. None without a drawing; true when the ranking
+/// was just worked out.
+fn sketch_hits(ui: &Ui, lib: &'static Library, c: &Choice) -> (Option<Result<Arc<[String]>, String>>, bool) {
     if !c.sketching || c.strokes.is_empty() {
-        return None;
+        return (None, false);
     }
     let id = Id::unique("icons_sketch_hits");
     let kept: Option<SketchHits> = ui.data(|d| d.get_temp(id));
-    let key: SketchKey = (lib.id, c.variant.clone(), c.query.clone(), c.strokes.iter().map(Vec::len).collect());
+    let key = sketch_key(lib.id, c);
     match kept {
-        Some(k) if c.drawing || k.key == key => return Some(k.hits),
-        _ if c.drawing => return None,
+        Some(k) if c.drawing || k.key == key => return (Some(k.hits), false),
+        _ if c.drawing => return (None, false),
         _ => {}
     }
     let hits = icons::sketch::sketch_shape(&c.strokes).map(|shape| {
@@ -326,11 +333,11 @@ fn sketch_hits(ui: &Ui, lib: &'static Library, c: &Choice) -> Option<Result<Arc<
         icons::sketch::rank(&shape, &shapes, &c.query).into_iter().map(|(n, _)| n.to_string()).collect::<Arc<[String]>>()
     });
     ui.data_mut(|d| d.insert_temp(id, SketchHits { key, hits: hits.clone() }));
-    Some(hits)
+    (Some(hits), true)
 }
 
-/// The icons `found` as tiles; returns the one clicked.
-fn tiles(ui: &mut Ui, lib: &'static Library, c: &Choice, found: &[&str]) -> Option<String> {
+/// The icons `found` as tiles, scrolled back to the first when `to_top`; returns the one clicked.
+fn tiles(ui: &mut Ui, lib: &'static Library, c: &Choice, found: &[&str], to_top: bool) -> Option<String> {
     let t = Tokens::get(ui.ctx());
     if found.is_empty() {
         widgets::note(ui, tr("No icons match the search."), t.text_secondary);
@@ -350,7 +357,11 @@ fn tiles(ui: &mut Ui, lib: &'static Library, c: &Choice, found: &[&str]) -> Opti
     }
     let mut budget = THUMBS_PER_FRAME;
     let mut clicked = None;
-    egui::ScrollArea::vertical().id_salt("icons_tiles").auto_shrink(false).show_rows(ui, tile_w + GAP, rows, |ui, range| {
+    let mut area = egui::ScrollArea::vertical().id_salt("icons_tiles").auto_shrink(false);
+    if to_top {
+        area = area.vertical_scroll_offset(0.0);
+    }
+    area.show_rows(ui, tile_w + GAP, rows, |ui, range| {
         for row in range {
             let (r, _) = ui.allocate_exact_size(vec2(w, tile_w + GAP), Sense::hover());
             for (k, &name) in found.iter().skip(row * cols).take(cols).enumerate() {
@@ -401,4 +412,21 @@ fn thumbnail(ctx: &egui::Context, lib: &Library, variant: &str, name: &str, tint
     let pix = figcraft_render::render_node(&doc, id, f64::from(GLYPH * ctx.pixels_per_point()) / side)?;
     let img = crate::render_worker::screen_image(&pix, doc.color_profile);
     Some(ctx.load_texture(format!("icon-{}-{variant}-{name}", lib.id), img, egui::TextureOptions::LINEAR))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A drawing cleared and drawn again as another shape with as many points per stroke is ranked
+    /// afresh, not shown the old drawing's matches.
+    #[test]
+    fn another_drawing_with_as_many_points_is_ranked_again() {
+        let mut c = Choice { sketching: true, strokes: vec![vec![(0.0, 0.0), (40.0, 0.0), (40.0, 40.0)]], ..Choice::default() };
+        let square = sketch_key("phosphor", &c);
+        assert!(square == sketch_key("phosphor", &c), "the same drawing keeps its ranking");
+        c.strokes.clear();
+        c.strokes.push(vec![(0.0, 40.0), (20.0, 0.0), (40.0, 40.0)]);
+        assert!(square != sketch_key("phosphor", &c), "a new drawing isn't the old one");
+    }
 }
