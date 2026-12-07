@@ -3,6 +3,7 @@
 
 use egui::{Key, pos2};
 use figcraft_color::{ImageScaleMode, Paint};
+use figcraft_doc::NodeId;
 use figcraft_engine::Session;
 use serde_json::{Value, json};
 
@@ -128,4 +129,141 @@ fn a_video_reaching_a_time_fires_but_a_skip_past_it_does_not() {
     assert_eq!(screen(&u), json!("A"), "not before the time");
     u.frames(12, Vec::new);
     assert_eq!(screen(&u), json!("B"), "playing through the time fires it");
+}
+
+#[test]
+fn a_skip_goes_where_it_says_and_only_play_restarts_an_ended_video() {
+    let to = |secs: f64| json!({"type": "video", "op": "skipTo", "secs": secs});
+    let mut u = presented(json!({"loop": false}), &[(key("T"), to(0.25)), (key("E"), to(5.0)), (key("L"), op("play"))]);
+    press(&mut u, Key::T);
+    let (at, playing, _) = video(&u);
+    assert!(playing && (0.25..0.3).contains(&at), "a skip into the last frame goes there: {at}");
+    press(&mut u, Key::L);
+    let (at, playing, _) = video(&u);
+    assert!(playing && at >= 0.25, "Play on a playing video leaves it where it is: {at}");
+    press(&mut u, Key::E);
+    let (at, playing, _) = video(&u);
+    assert!(!playing && at > 0.2, "a skip past the end holds the last frame: {at}");
+    press(&mut u, Key::L);
+    let (at, playing, _) = video(&u);
+    assert!(playing && at < 0.1, "Play on an ended video starts it over: {at}");
+}
+
+#[test]
+fn pausing_an_ended_video_keeps_it_ended() {
+    let mut u = presented(json!({"loop": false}), &[(key("P"), op("pause")), (key("L"), op("play"))]);
+    u.frames(30, Vec::new);
+    let (end, playing, _) = video(&u);
+    assert!(!playing && end > 0.2, "it ended: {end}");
+    press(&mut u, Key::P);
+    let (at, playing, _) = video(&u);
+    assert!(!playing && at == end, "paused, it still shows its last frame: {at}");
+    u.frames(3, Vec::new);
+    press(&mut u, Key::L);
+    let (at, playing, _) = video(&u);
+    assert!(playing && at < 0.1, "Play after the pause starts it over: {at}");
+}
+
+/// Screen A holding a video layer that doesn't loop, overlay O holding one too, and screen B; A
+/// presented, with `on_a` and `on_o` (trigger, action) on the two videos. An action's `dest` is
+/// "O" or "B". Gives the harness and O's video.
+fn with_overlay(on_a: &[(Value, Value)], on_o: &[(Value, Value)]) -> (Harness, NodeId) {
+    let mut s = Session::new();
+    let frame = |s: &mut Session, x: i32, name: &str| id(&ex(s, "frame.create", json!({"x": x, "y": 0, "width": 300, "height": 400, "name": name})));
+    let (a, b, o) = (frame(&mut s, 0, "A"), frame(&mut s, 400, "B"), frame(&mut s, 800, "O"));
+    let bytes = figcraft_format::video::test_clip(&[30, 220, 120]).unwrap();
+    let mut videos = Vec::new();
+    for parent in [a, o] {
+        let v = id(&ex(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 64, "height": 64, "parent": parent})));
+        let doc = s.doc_mut().unwrap();
+        let (hash, ..) = figcraft_format::add_image(doc, bytes.clone()).unwrap();
+        doc.get_mut(v).unwrap().fills = vec![Paint::image(hash, ImageScaleMode::Fill)];
+        ex(&mut s, "proto.videoPlayback", json!({"id": v, "loop": false}));
+        videos.push(v);
+    }
+    for (v, interactions) in videos.iter().zip([on_a, on_o]) {
+        for (trigger, action) in interactions {
+            let mut action = action.clone();
+            action["dest"] = json!(if action["dest"] == "B" { b } else { o });
+            ex(&mut s, "proto.interaction.add", json!({"id": v, "trigger": trigger, "action": action, "transition": {"type": "instant"}}));
+        }
+    }
+    let mut u = Harness::new(s);
+    u.run("proto.present", json!({"start": a}));
+    (u, videos[1])
+}
+
+fn open_o() -> Value {
+    json!({"type": "openOverlay", "dest": "O"})
+}
+
+fn overlays(u: &Harness) -> usize {
+    presenter(u)["overlays"].as_array().map_or(0, Vec::len)
+}
+
+#[test]
+fn an_overlays_videos_play_from_when_it_opens() {
+    let (mut u, in_o) = with_overlay(&[(key("O"), open_o())], &[(json!({"type": "afterVideoEnds"}), to_b())]);
+    u.frames(30, Vec::new);
+    press(&mut u, Key::O);
+    assert_eq!(overlays(&u), 1);
+    let videos = presenter(&u)["videos"].clone();
+    let shown = videos.as_array().and_then(|v| v.iter().find(|v| v["id"] == json!(in_o))).cloned().unwrap_or_default();
+    assert!(shown["time"].as_f64().is_some_and(|t| t < 0.1) && shown["playing"] == json!(true), "it starts with the overlay: {shown}");
+    u.frames(2, Vec::new);
+    assert_eq!(screen(&u), json!("A"), "its end is still to come");
+    u.frames(25, Vec::new);
+    assert_eq!(screen(&u), json!("B"), "and fires when it comes");
+}
+
+#[test]
+fn videos_under_an_overlay_still_fire_their_triggers() {
+    let (mut u, _) = with_overlay(&[(key("O"), open_o()), (json!({"type": "afterVideoEnds"}), to_b())], &[]);
+    press(&mut u, Key::O);
+    assert_eq!(overlays(&u), 1);
+    u.frames(30, Vec::new);
+    assert_eq!(screen(&u), json!("B"), "the screen's video ended under the overlay");
+}
+
+#[test]
+fn an_edit_replaces_the_playback_actions_set() {
+    let mut u = presented(json!({}), &[(key("P"), op("pause"))]);
+    u.frames(6, Vec::new);
+    press(&mut u, Key::P);
+    let (held, playing, _) = video(&u);
+    assert!(held > 0.0 && !playing, "paused partway: {held}");
+    let v = presenter(&u)["videos"][0]["id"].clone();
+    u.run("proto.videoPlayback", json!({"id": v, "autoplay": false}));
+    u.frames(2, Vec::new);
+    assert_eq!(video(&u), (0.0, false, true), "the edited options apply: it waits on its first frame");
+}
+
+#[test]
+fn the_prototype_tabs_checkboxes_set_the_playback_options() {
+    let mut s = Session::new();
+    let v = id(&ex(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 64, "height": 64})));
+    let bytes = figcraft_format::video::test_clip(&[30, 220, 120]).unwrap();
+    let doc = s.doc_mut().unwrap();
+    let (hash, ..) = figcraft_format::add_image(doc, bytes).unwrap();
+    doc.get_mut(v).unwrap().fills = vec![Paint::image(hash, ImageScaleMode::Fill)];
+    let mut u = Harness::new(s);
+    u.run("select.set", json!({"ids": [v]}));
+    u.app.ui.right_tab = crate::RightTab::Prototype;
+    u.frame(vec![]);
+    u.ctx.enable_accesskit();
+    for (label, key) in [("Autoplay", "autoplay"), ("Loop", "loop"), ("Mute", "mute")] {
+        u.frame(vec![]);
+        let nodes = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
+        let b = nodes
+            .iter()
+            .find(|(_, n)| n.label().is_some_and(|l| l.trim() == label))
+            .and_then(|(_, n)| n.bounds())
+            .unwrap_or_else(|| panic!("no {label:?} checkbox"));
+        let at = pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+        u.button(at, true);
+        u.button(at, false);
+        u.frame(vec![]);
+        let now = u.app.session.execute("proto.videoPlayback", &json!({"id": v})).unwrap();
+        assert_eq!(now[key], json!(false), "{label} turned off: {now}");
+    }
 }

@@ -1,12 +1,12 @@
 //! Videos in the player: video actions (play, pause, mute, skip) move a layer's playhead on the
 //! player's copy, and video triggers (after video ends, video reaches a time) fire as its video
-//! comes round. Videos play from when their screen shows; the player's clock for them is
-//! [`Presenter::media_clock`]. No sound is played: mute is state only.
+//! comes round. Videos play from when their screen shows, or their overlay opens; the player's
+//! clock for them is [`Presenter::media_clock`]. No sound is played: mute is state only.
 
 use figcraft_color::{ImagePaint, PaintKind, Playhead};
 use figcraft_doc::proto::{MAX_VIDEO_SECS, VideoOp};
 
-use super::{Document, NodeId, Presenter, Trigger, Value, json};
+use super::{Document, NodeId, OverlayState, Presenter, Trigger, Value, json};
 
 /// A video layer's playback after an action changed it.
 #[derive(Clone, Copy, Debug)]
@@ -31,11 +31,48 @@ fn secs(v: f64) -> f64 {
 }
 
 impl Presenter {
-    /// Seconds since the screen showed: videos and animated GIFs play on this clock. (egui wakes a
-    /// display frame a little before the time asked for: count a frame due within a few
-    /// milliseconds as due.)
-    pub(super) fn media_clock(&self, now: f64) -> f64 {
-        (now - self.arrived).max(0.0) + 0.005
+    /// Seconds since layer `id` showed: since its overlay opened (the topmost overlay holding it;
+    /// one animating out keeps its clock), else since the screen did. Videos and animated GIFs play
+    /// on this clock. (egui wakes a display frame a little before the time asked for: count a frame
+    /// due within a few milliseconds as due.)
+    pub(super) fn media_clock(&self, doc: &Document, id: NodeId, now: f64) -> f64 {
+        let holds = |o: &&OverlayState| doc.is_ancestor(o.id, id);
+        let since = self
+            .overlays
+            .iter()
+            .rev()
+            .find(holds)
+            .or_else(|| self.closing.iter().rev().map(|(_, o)| o).find(holds))
+            .map_or(self.arrived, |o| o.opened);
+        (now - since).max(0.0) + 0.005
+    }
+
+    /// The roots shown: the screen and its open overlays.
+    pub(super) fn media_roots(&self) -> Vec<NodeId> {
+        std::iter::once(self.current).chain(self.overlays.iter().map(|o| o.id)).collect()
+    }
+
+    /// An overlay `root` opens (or opens again): its videos start over on its clock.
+    pub(super) fn reset_media_in(&mut self, doc: &Document, root: NodeId) {
+        self.media.retain(|id, _| !doc.is_ancestor(root, *id));
+        self.media_seen.retain(|(id, _), _| !doc.is_ancestor(root, *id));
+    }
+
+    /// The edited document replaced the player's: playback the actions set no longer applies
+    /// (the edit's options do), and the video triggers count on from where their videos are now
+    /// (none fires again for an edit).
+    pub(super) fn reset_media(&mut self, now: f64) {
+        self.media.clear();
+        self.media_seen.clear();
+        let Some(doc) = self.doc.as_ref() else { return };
+        let mut seen = Vec::new();
+        for root in self.media_roots() {
+            for id in doc.subtree(root) {
+                let Some(n) = doc.node(id) else { continue };
+                seen.extend((0..n.interactions.len()).filter_map(|k| Some(((id, k), self.media_count(doc, id, k, now)?))));
+            }
+        }
+        self.media_seen.extend(seen);
     }
 
     /// Layer `id`'s playback: as an action left it, else as its first video fill starts.
@@ -46,9 +83,11 @@ impl Presenter {
     /// Run video action `op` on layer `dest`'s video (`n`: the seconds a skip takes). False when
     /// it has no video.
     pub(super) fn video_action(&mut self, doc: &Document, dest: NodeId, op: VideoOp, n: f64, now: f64) -> bool {
-        let Some((img, total, frame)) = video(doc, dest) else { return false };
-        let t = self.media_clock(now);
+        let Some((img, total, _)) = video(doc, dest) else { return false };
+        let t = self.media_clock(doc, dest, now);
         let mut m = self.media_of(img, dest);
+        // It ran to its end and stopped there (it doesn't loop).
+        let ended = !img.video.looping && m.playhead.time(t) >= total;
         let mut shown = img.clone();
         shown.video.playhead = Some(m.playhead);
         let Some((at, playing)) = figcraft_render::images::video_at(&shown, doc.images.get(&img.image), t) else { return false };
@@ -58,7 +97,8 @@ impl Presenter {
         let (pos, play) = match op {
             VideoOp::PlayPause => (at, !playing),
             VideoOp::Play => (at, true),
-            VideoOp::Pause => (at, false),
+            // An ended video stays ended (Play starts it over), not held just before its end.
+            VideoOp::Pause => (if ended { total } else { at }, false),
             VideoOp::SkipForward => (seek(at + n), playing),
             VideoOp::SkipBackward => (seek(at - n), playing),
             VideoOp::SkipTo => (seek(n), playing),
@@ -72,14 +112,14 @@ impl Presenter {
                 return true;
             }
         };
-        // Played again, a video that stopped at its end starts over.
-        let pos = if play && !img.video.looping && pos >= total - frame { 0.0 } else { pos };
+        // Played again, a video that stopped at its end starts over; a skip goes where it says.
+        let pos = if play && ended && matches!(op, VideoOp::Play | VideoOp::PlayPause) { 0.0 } else { pos };
         m.playhead = Playhead { offset: if play { pos - t } else { pos }, playing: play };
         self.media.insert(dest, m);
         // Where the action took it counts as seen: a skip past a trigger's time doesn't fire it.
         if let Some(n) = doc.node(dest) {
             for k in 0..n.interactions.len() {
-                if let Some(c) = self.media_count(doc, dest, k, t) {
+                if let Some(c) = self.media_count(doc, dest, k, now) {
                     self.media_seen.insert((dest, k), c);
                 }
             }
@@ -88,10 +128,10 @@ impl Presenter {
         true
     }
 
-    /// How many times interaction `k` of `id`, a video trigger, has come round at clock `t`: its
+    /// How many times interaction `k` of `id`, a video trigger, has come round at `now`: its
     /// video ended, or reached its time (once at most when it doesn't loop). `None` for other
     /// triggers and layers without a video.
-    fn media_count(&self, doc: &Document, id: NodeId, k: usize, t: f64) -> Option<u64> {
+    fn media_count(&self, doc: &Document, id: NodeId, k: usize, now: f64) -> Option<u64> {
         let mark = match doc.node(id)?.interactions.get(k)?.trigger {
             Trigger::AfterVideoEnds => None,
             Trigger::VideoTime { secs: s } => Some(secs(s)),
@@ -99,7 +139,7 @@ impl Presenter {
         };
         let (img, total, _) = video(doc, id)?;
         let mark = mark.unwrap_or(total);
-        let raw = self.media_of(img, id).playhead.time(t).max(0.0);
+        let raw = self.media_of(img, id).playhead.time(self.media_clock(doc, id, now)).max(0.0);
         Some(match () {
             _ if raw < mark => 0,
             _ if !img.video.looping => 1,
@@ -110,12 +150,11 @@ impl Presenter {
     /// Fire the video triggers in `root`'s subtree that came round since the last look. True when
     /// one changed what shows.
     pub(super) fn fire_media(&mut self, doc: &Document, root: NodeId, now: f64) -> bool {
-        let t = self.media_clock(now);
         let mut due = Vec::new();
         for id in doc.subtree(root) {
             let Some(n) = doc.node(id) else { continue };
             for k in 0..n.interactions.len() {
-                let Some(c) = self.media_count(doc, id, k, t) else { continue };
+                let Some(c) = self.media_count(doc, id, k, now) else { continue };
                 // A count that went back (a skip) is where it counts from now.
                 if c > self.media_seen.insert((id, k), c).unwrap_or(0) {
                     due.push((id, k));
@@ -143,15 +182,16 @@ impl Presenter {
 }
 
 impl Presenter {
-    /// The videos on the screen shown, for `ui.inspect`: where each is, whether it plays and whether
-    /// it is muted (state only: no sound is played).
+    /// The videos on the screen shown and its open overlays, for `ui.inspect`: where each is,
+    /// whether it plays and whether it is muted (state only: no sound is played).
     pub(super) fn media_json(&self) -> Value {
         let Some(doc) = self.doc.as_ref() else { return Value::Null };
-        let t = self.media_clock(self.clock);
-        let videos: Vec<Value> = doc
-            .subtree(self.current)
+        let videos: Vec<Value> = self
+            .media_roots()
             .into_iter()
+            .flat_map(|root| doc.subtree(root))
             .filter_map(|id| {
+                let t = self.media_clock(doc, id, self.clock);
                 let (img, ..) = video(doc, id)?;
                 let m = self.media_of(img, id);
                 let mut shown = img.clone();

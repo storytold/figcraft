@@ -47,6 +47,8 @@ impl Presenter {
         self.anim = None;
         self.scroll_anim = None;
         self.stop_scrolling();
+        // The edit's playback options replace what video actions set.
+        self.reset_media(now);
         self.scroll.retain(|f, _| doc.contains(*f));
         if let Some(laid) = self.doc.as_ref() {
             let clamped: Vec<(NodeId, (f64, f64))> = self.scroll.iter().map(|(f, s)| (*f, clamp_scroll(*s, self.range(laid, *f)))).collect();

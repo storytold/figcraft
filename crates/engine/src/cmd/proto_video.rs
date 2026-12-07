@@ -2,7 +2,7 @@
 //! video triggers (after video ends, video reaches a time) and video actions (play, pause, mute,
 //! skip). The player runs them on its own copy (`ui-egui`'s presenter).
 
-use figcraft_color::PaintKind;
+use figcraft_color::{PaintKind, VideoPlayback};
 use figcraft_doc::proto::{Action, MAX_VIDEO_SECS, Trigger};
 use figcraft_doc::{Document, NodeId};
 use serde_json::{Value, json};
@@ -77,6 +77,20 @@ fn playback(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(i) = ids.iter().find(|i| !has_video(doc, **i)) {
         return Err(bad(cmd, format!("layer {i} has no video fill")));
     }
+    // Without options it only reads: the document stays as it is (no undo step, nothing to save).
+    if autoplay.is_none() && looping.is_none() && mute.is_none() {
+        let v = ids
+            .first()
+            .and_then(|i| doc.node(*i))
+            .and_then(|n| {
+                n.fills.iter().find_map(|p| match &p.kind {
+                    PaintKind::Image(img) if figcraft_render::images::is_video(&img.image, doc.images.get(&img.image)) => Some(img.video.clone()),
+                    _ => None,
+                })
+            })
+            .unwrap_or_default();
+        return Ok(answer(&v));
+    }
     let mut first = None;
     for i in ids {
         let doc = s.doc_mut()?;
@@ -91,6 +105,10 @@ fn playback(s: &mut Session, p: &Value) -> Result<Value> {
             first.get_or_insert_with(|| v.clone());
         }
     }
-    let v = first.unwrap_or_default();
-    Ok(json!({"autoplay": v.autoplay, "loop": v.looping, "mute": v.muted, "sound": false, "note": NO_SOUND}))
+    Ok(answer(&first.unwrap_or_default()))
+}
+
+/// The answer: the playback options, and that no sound is played.
+fn answer(v: &VideoPlayback) -> Value {
+    json!({"autoplay": v.autoplay, "loop": v.looping, "mute": v.muted, "sound": false, "note": NO_SOUND})
 }

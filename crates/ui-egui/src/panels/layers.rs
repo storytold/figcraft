@@ -1069,7 +1069,7 @@ fn search_field(ui: &mut Ui, w: f32, id: Id, hint: &str, text: &mut String, open
 }
 
 /// Dragging near the list's top or bottom edge scrolls it, faster closer to the edge.
-fn drag_autoscroll(ui: &mut Ui, dragging: bool) {
+pub(crate) fn drag_autoscroll(ui: &mut Ui, dragging: bool) {
     if dragging && let Some(p) = ui.input(|i| i.pointer.hover_pos()) {
         const EDGE: f32 = 28.0;
         let view = ui.clip_rect();
@@ -1106,8 +1106,9 @@ fn row_color(t: &Tokens, component: bool, shown: bool, normal: Color32, faded: C
     }
 }
 
-/// The pointer `p` over row `rects` = [row, padded row]: the drop zone it shows (-1 above, 0 into,
-/// 1 below), whether holding there should open the collapsed row, and whether the button was released.
+/// The pointer `p` over row `rects` = [row's slot, padded row]: the drop zone it shows (-1 above,
+/// 0 into, 1 below), whether holding there should open the collapsed row, and whether the button
+/// was released.
 fn drop_zone(ui: &mut Ui, p: egui::Pos2, rects: [Rect; 2], x0: f32, id: NodeId, collapsed: bool, n: &figcraft_doc::Node) -> (i8, bool, bool) {
     let [r, rr] = rects;
     let mut open = false;
@@ -1120,11 +1121,14 @@ fn drop_zone(ui: &mut Ui, p: egui::Pos2, rects: [Rect; 2], x0: f32, id: NodeId, 
     } else {
         1
     };
+    // Mid-gap, where the rows' slots meet; the first and last rows' line stays in the list's view.
+    let clip = ui.clip_rect();
     let y = match zone {
         -1 => r.min.y,
         1 => r.max.y,
         _ => r.center().y,
-    };
+    }
+    .clamp(clip.min.y + 1.0, (clip.max.y - 1.0).max(clip.min.y + 1.0));
     if zone == 0 {
         ui.painter().rect_stroke(rr, CornerRadius::same(5), Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
         // Holding over a collapsed group or frame opens it, to drop deeper inside.
@@ -1630,10 +1634,18 @@ fn layers(app: &mut FigApp, ui: &mut Ui) {
             if resp.drag_started() && !crate::menus::dev_mode_refuses(app, "node.reparent") {
                 ui.data_mut(|d| d.insert_temp(drag_id, row.id));
             }
-            // In the row and in the list's view: a wide row runs on under the canvas (#1904), and a
-            // drag released there lands nowhere.
+            // A row takes drops over its slot: the row and half the gap on each side, so the rows
+            // meet and the gap just above a row drops above it, as in the reference app; the gaps
+            // took no drop at all (#3069). In the list's view: a wide row runs on under the canvas
+            // (#1904), and a drag released there lands nowhere; the first and last slots reach half
+            // a gap past it.
+            let half_gap = (pitch - ROW) / 2.0;
+            let slot = r.expand2(vec2(0.0, half_gap));
             let clip = ui.clip_rect();
-            let over = dragging.is_some() && ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| r.contains(p) && clip.contains(p));
+            let in_slot = |p: egui::Pos2| {
+                slot.x_range().contains(p.x) && (slot.min.y..slot.max.y).contains(&p.y) && clip.expand2(vec2(0.0, half_gap)).contains(p)
+            };
+            let over = dragging.is_some() && ui.input(|i| i.pointer.hover_pos()).is_some_and(in_slot);
             // What is inside the dragged layers, and inside an instance, takes no drop.
             refused |= over
                 && (doc.ancestors(row.id).iter().any(|a| moving.contains(a))
@@ -1641,11 +1653,10 @@ fn layers(app: &mut FigApp, ui: &mut Ui) {
             if dragging.is_some()
                 && !blocked(row.id)
                 && let Some(p) = ui.input(|i| i.pointer.hover_pos())
-                && r.contains(p)
-                && clip.contains(p)
+                && in_slot(p)
             {
                 let collapsed = row.has_kids && !app.ui.expanded.contains(&row.id);
-                let (zone, open, released) = drop_zone(ui, p, [r, rr], x0, row.id, collapsed, n);
+                let (zone, open, released) = drop_zone(ui, p, [slot, rr], x0, row.id, collapsed, n);
                 if open {
                     toggle = Some(row.id);
                 }

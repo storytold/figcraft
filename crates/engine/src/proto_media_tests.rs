@@ -74,3 +74,18 @@ fn playback_options_are_saved_and_say_no_sound_is_played() {
     let PaintKind::Image(img) = &old.node(video).unwrap().fills[0].kind else { panic!("an image fill") };
     assert!(img.video.autoplay && img.video.looping && img.video.muted);
 }
+
+#[test]
+fn reading_playback_options_leaves_the_document_and_its_history_alone() {
+    let (mut s, video, _) = setup();
+    ex(&mut s, "proto.videoPlayback", json!({"id": video, "loop": false}));
+    assert_eq!(ex(&mut s, "edit.undo", json!({}))["undone"], json!(true));
+    let before: *const _ = s.doc().unwrap();
+    let read = ex(&mut s, "proto.videoPlayback", json!({"id": video}));
+    assert_eq!(read["loop"], json!(true), "it reads the options as they are");
+    assert!(std::ptr::eq(before, s.doc().unwrap()), "a read keeps the same document");
+    assert_eq!(ex(&mut s, "edit.redo", json!({}))["redone"], json!(true), "the redo is still there");
+    assert_eq!(ex(&mut s, "proto.videoPlayback", json!({"id": video}))["loop"], json!(false));
+    assert_eq!(ex(&mut s, "edit.undo", json!({}))["undone"], json!(true), "and reads added no undo step of their own");
+    assert_eq!(ex(&mut s, "proto.videoPlayback", json!({"id": video}))["loop"], json!(true));
+}

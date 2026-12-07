@@ -438,8 +438,13 @@ pub(super) fn input(p: &mut Presenter, ctx: &egui::Context, l: &Layout, mode: In
         p.fire(id, k, None, now);
         return;
     }
-    // Video triggers (as their videos come round; not while animating).
+    // Video triggers (as their videos come round; not while animating), on the screen and every
+    // overlay shown: the videos under the top overlay play on.
     if p.anim.is_none() {
-        p.fire_media(doc, root, now);
+        for r in p.media_roots() {
+            if p.fire_media(doc, r, now) {
+                break;
+            }
+        }
     }
 }

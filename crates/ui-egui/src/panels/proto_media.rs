@@ -86,7 +86,7 @@ pub(crate) fn playback_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, se
     for (on, label, key) in [(v.autoplay, tr("Autoplay"), "autoplay"), (v.looping, tr("Loop"), "loop"), (v.muted, tr("Mute"), "mute")] {
         row(ui, 28.0, |ui| {
             if widgets::checkbox(ui, on, label) {
-                app.run("proto.videoPlayback", json!({"ids": sel, key: !on}));
+                app.run("proto.videoPlayback", json!({"ids": sel, (key): !on}));
             }
         });
     }
