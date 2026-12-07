@@ -477,8 +477,8 @@ impl Client {
                 self.presence.remove(&client_id);
                 Ok(Vec::new())
             }
-            // Cursor chat, spotlights and what a server says about its hosting are the app's (the
-            // transport hands them over).
+            // Cursor chat, spotlights, what a server says about its hosting and library notices
+            // are the app's (the transport hands them over).
             ServerMsg::Pong
             | ServerMsg::Signal { .. }
             | ServerMsg::Hosting(_)
@@ -486,6 +486,7 @@ impl Client {
             | ServerMsg::Resolved { .. }
             | ServerMsg::Branches(_)
             | ServerMsg::Branch(_)
+            | ServerMsg::LibraryPublished { .. }
             | ServerMsg::BranchVersion(_) => Ok(Vec::new()),
             ServerMsg::Welcome { .. } if self.online => Err(Error::Protocol("already joined".into())),
             ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret } => {

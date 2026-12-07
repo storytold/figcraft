@@ -418,11 +418,15 @@ mod tidy_tests;
 #[cfg(test)]
 mod titlebar_tests;
 #[cfg(test)]
+mod toolbar_tab_mirror_tests;
+#[cfg(test)]
 mod ui_params_tests;
 #[cfg(test)]
 mod ui_scale_tests;
 #[cfg(test)]
 mod unconnected_library_tests;
+#[cfg(test)]
+mod usage_chart_tests;
 #[cfg(test)]
 mod usage_summary_tests;
 #[cfg(test)]
@@ -761,6 +765,9 @@ pub struct UiState {
     pub frame_ms: f64,
     pub render_ms: f64,
     pub quit: bool,
+    /// This quit went without asking about unsaved changes because their recovery copies were
+    /// written ([`FigApp::quit_keeps_unsaved`]): the desktop app keeps the copies for the next start.
+    pub kept_unsaved: bool,
     /// The Export dialog is open.
     pub export_preview: bool,
     /// The Export dialog's PDF print options (bleed, marks, CMYK).
@@ -972,6 +979,7 @@ impl Default for UiState {
             frame_ms: 0.0,
             render_ms: 0.0,
             quit: false,
+            kept_unsaved: false,
             export_preview: false,
             pdf_print: figcraft_doc::PrintSettings::default(),
             color_profile: None,

@@ -156,6 +156,7 @@ impl Session {
     /// Take in what happened in every session (the UI calls it every frame; the network wakes the
     /// UI when something arrives). Returns whether anything changed.
     pub fn live_poll(&mut self) -> bool {
+        self.library_notices_due();
         let Some(link) = self.live.link.as_mut() else { return false };
         let events = link.poll();
         // This pass decides afresh whether time runs out with batches left.
@@ -179,6 +180,7 @@ impl Session {
     fn live_event(&mut self, id: SessionId, e: Event) {
         let e = match e {
             Event::Library { link, reply } => return self.library_answer(&link, reply),
+            Event::LibraryPublished { library, version } => return self.library_published(id, &library, version),
             Event::Net { job, reply } => return self.background_answer(job, *reply),
             e => e,
         };
@@ -276,7 +278,7 @@ impl Session {
                     Some(error.map_or_else(|| "Your report was sent to the server's operator".into(), |e| format!("The report wasn't sent: {e}")));
             }
             // Answered above.
-            Event::Library { .. } | Event::Net { .. } => {}
+            Event::Library { .. } | Event::LibraryPublished { .. } | Event::Net { .. } => {}
         }
     }
 

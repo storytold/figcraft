@@ -52,6 +52,8 @@ impl Session {
 
     /// Start a gesture: later [`preview`](Self::preview) calls re-apply edits to this snapshot.
     pub fn begin_interaction(&mut self, label: &str) -> Result<()> {
+        // A waiting click's edit (vector edit mode) is kept, not joined.
+        self.settle_click()?;
         textpreview::end(self);
         if let Some(why) = self.active_read_only() {
             return Err(EngineError::Disabled(label.to_string(), why.into()));
@@ -123,6 +125,8 @@ impl Session {
     }
 
     pub fn undo(&mut self) -> Result<bool> {
+        // A waiting click's point (vector edit mode) is the step to undo.
+        self.settle_click()?;
         textpreview::end(self);
         // A strip of tape being dragged out ends first: its strip goes, edits made meanwhile are
         // a step of their own, and undo goes back from there.
@@ -175,6 +179,7 @@ impl Session {
     }
 
     pub fn redo(&mut self) -> Result<bool> {
+        self.settle_click()?;
         textpreview::end(self);
         // As for undo: a strip of tape being dragged out ends first.
         self.tape_before_history()?;

@@ -50,13 +50,21 @@ pub const DESIGN_REVIEW: &str = "design-review";
 pub const DELTA_SNAPSHOT: &str = "delta-snapshot";
 
 /// The word a client puts in its [`Hello::client_version`] when it reads
+/// [`ServerMsg::LibraryPublished`]: a server tells only clients that say so about team libraries
+/// published while they are in a file (older ones keep asking now and then).
+pub const LIBRARY_NOTICES: &str = "library-notices";
+
+/// The word a client puts in its [`Hello::client_version`] when it reads
 /// [`ServerMsg::BranchVersion`]: a server syncs the version history of shared branches only with
 /// clients that say so (older ones keep a branch's history on their own computer).
 pub const BRANCH_VERSIONS: &str = "branch-versions";
 
 /// The `client_version` this build announces: its version, then what it reads beyond the protocol.
 pub fn client_version() -> String {
-    format!("{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {BRANCH_VERSIONS}", env!("CARGO_PKG_VERSION"))
+    format!(
+        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS}",
+        env!("CARGO_PKG_VERSION")
+    )
 }
 
 /// Whether `client_version` announces `word`.
@@ -102,6 +110,11 @@ pub fn reads_branch_versions(client_version: &str) -> bool {
 /// A [`Hello::client_version`] that announces [`DELTA_SNAPSHOT`].
 pub fn reads_delta_snapshot(client_version: &str) -> bool {
     announces(client_version, DELTA_SNAPSHOT)
+}
+
+/// A [`Hello::client_version`] that announces [`LIBRARY_NOTICES`].
+pub fn reads_library_notices(client_version: &str) -> bool {
+    announces(client_version, LIBRARY_NOTICES)
 }
 
 /// Join a file's session.
@@ -1267,6 +1280,14 @@ pub enum ServerMsg {
     Branches(Vec<SharedBranch>),
     /// A shared branch update, sent to clients announcing [`BRANCHES`].
     Branch(Box<BranchEvent>),
+    /// A team library the file enables was published again on this server: `library` is its id
+    /// (the enabled library's, as the document names it) and `version` the one now kept. Sent at
+    /// once to clients announcing [`LIBRARY_NOTICES`], so they fetch it without waiting for their
+    /// next check.
+    LibraryPublished {
+        library: String,
+        version: u64,
+    },
     /// A shared branch history update, sent to clients announcing [`BRANCH_VERSIONS`].
     BranchVersion(Box<BranchVersionEvent>),
 }

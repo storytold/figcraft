@@ -77,3 +77,153 @@ fn an_auto_height_text_measures_again_at_another_width() {
     s.execute("node.set", &json!({"id": text, "props": {"width": w + 40.0}})).unwrap();
     assert_ne!(size(&s, text).1, h, "a wider box takes our height");
 }
+
+fn canvas_x(s: &Session, id: NodeId) -> f64 {
+    s.doc().unwrap().world_transform(id).as_coeffs()[4]
+}
+
+/// An opened `.fig` truncating text in a font this machine lacks (#2030), in a row beside a
+/// rectangle, with the lines the file saved for its box; the stand-in sets them wider than the
+/// file's font did. The text shows every line inside its box, so it doesn't run over the
+/// rectangle, and an edit leaves the rectangle where the file put it.
+#[test]
+fn a_stand_in_font_keeps_an_opened_text_inside_its_box_beside_its_neighbour() {
+    use figcraft_doc::{NodeKind, Sizing, TextAutoResize, TextData};
+    use figcraft_geom::Shape;
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let text = id(&s.execute("text.create", &json!({"text": "Lorem ipsum dolor", "x": 0, "y": 0})).unwrap());
+    let rect = id(&s.execute("shape.rectangle", &json!({"x": 300, "y": 0, "width": 50, "height": 20})).unwrap());
+    s.execute("layout.add", &json!({"ids": [text, rect], "direction": "horizontal"})).unwrap();
+    // As the file opened it: a box 10% narrower than the stand-in sets "Lorem ipsum", as tall as
+    // the stand-in sets its two saved lines.
+    let n = s.doc_mut().unwrap().node_mut(text).unwrap();
+    let NodeKind::Text(t) = &mut n.kind else { panic!("not a text") };
+    t.style.font_family = "Figcraft Missing Test Family".into();
+    t.auto_resize = TextAutoResize::Truncate;
+    let one_line = TextData { characters: "Lorem ipsum".into(), auto_resize: TextAutoResize::WidthAndHeight, ..(**t).clone() };
+    let w = figcraft_text::layout(&one_line, None, None).width * 0.9;
+    if w <= 0.0 {
+        return; // No font on this machine.
+    }
+    t.save_breaks(vec![12], w);
+    let h = figcraft_text::layout(t, Some(w), None).height;
+    t.save_breaks_in(vec![12], w, h);
+    (n.width, n.height) = (w, h);
+    (n.child_layout.sizing_h, n.child_layout.sizing_v) = (Sizing::Fixed, Sizing::Fixed);
+    s.execute("node.set", &json!({"id": text, "props": {"name": "Label"}})).unwrap();
+    let before = canvas_x(&s, rect);
+    s.execute("node.set", &json!({"id": rect, "props": {"name": "Neighbour"}})).unwrap();
+    assert_eq!(canvas_x(&s, rect), before, "the rectangle stays where it was");
+    let n = s.doc().unwrap().node(text).unwrap();
+    assert_eq!((n.width, n.height), (w, h), "the box keeps the file's size");
+    let (l, _) = figcraft_text::layout_node(n).unwrap();
+    assert!(!l.truncated, "the file showed every line");
+    assert_eq!(l.lines.len(), 2);
+    let ink = l.glyphs.iter().map(|g| g.path().bounding_box().x1).fold(f64::NEG_INFINITY, f64::max);
+    assert!(ink <= w + 1.0, "ink to {ink} in a box {w} wide");
+    assert!(canvas_x(&s, text) + ink <= canvas_x(&s, rect) + 1.0, "the text doesn't run over the rectangle");
+}
+
+/// Opened `.fig` auto-width text in a font this machine lacks (#2030), cut at its line limit, in
+/// a row before a rectangle: the stand-in sets it 10% wider than the file's font did. Its lines
+/// and its ellipsis keep to the width the file saved, so they don't run over the rectangle.
+#[test]
+fn a_stand_in_font_keeps_the_ellipsis_of_opened_auto_width_text_off_its_neighbour() {
+    use figcraft_doc::{NodeKind, TextAutoResize};
+    use figcraft_geom::Shape;
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let text = id(&s.execute("text.create", &json!({"text": "Lorem\ndolor sit amet\nconsectetur", "x": 0, "y": 0})).unwrap());
+    let rect = id(&s.execute("shape.rectangle", &json!({"x": 300, "y": 0, "width": 50, "height": 20})).unwrap());
+    s.execute("layout.add", &json!({"ids": [text, rect], "direction": "horizontal"})).unwrap();
+    let n = s.doc_mut().unwrap().node_mut(text).unwrap();
+    let NodeKind::Text(t) = &mut n.kind else { panic!("not a text") };
+    t.style.font_family = "Figcraft Missing Test Family".into();
+    t.auto_resize = TextAutoResize::WidthAndHeight;
+    t.max_lines = 2;
+    let own = figcraft_text::layout(t, None, None);
+    if own.width <= 0.0 {
+        return; // No font on this machine.
+    }
+    assert!(own.truncated, "the text is cut after two lines");
+    let (w, h) = (own.width * 0.9, own.height);
+    t.save_size(w, h);
+    (n.width, n.height) = (w, h);
+    s.execute("node.set", &json!({"id": text, "props": {"name": "Label"}})).unwrap();
+    let before = canvas_x(&s, rect);
+    s.execute("node.set", &json!({"id": rect, "props": {"name": "Neighbour"}})).unwrap();
+    assert_eq!(canvas_x(&s, rect), before, "the rectangle stays where it was");
+    let n = s.doc().unwrap().node(text).unwrap();
+    assert_eq!((n.width, n.height), (w, h), "the box keeps the file's size");
+    let (l, _) = figcraft_text::layout_node(n).unwrap();
+    assert!(l.truncated, "the text still ends in an ellipsis");
+    let ink = l.glyphs.iter().map(|g| g.path().bounding_box().x1).fold(f64::NEG_INFINITY, f64::max);
+    assert!(ink <= w + 1.0, "ink to {ink} in a box {w} wide");
+    assert!(canvas_x(&s, text) + ink <= canvas_x(&s, rect) + 1.0, "the text doesn't run over the rectangle");
+}
+
+/// Opened `.fig` auto-size text in a font this machine lacks (#2030), with the size its file
+/// saved, beside a rectangle: auto width in a row with the rectangle after it, auto height in a
+/// column with the rectangle below. The stand-in sets the text 10% wider (auto width) or taller
+/// (auto height) than the file's font did; the text keeps to its saved box, so it doesn't run
+/// over the rectangle, and an edit leaves the rectangle where the file put it.
+#[test]
+fn a_stand_in_font_keeps_opened_auto_size_text_in_its_saved_box_beside_its_neighbour() {
+    use figcraft_doc::{NodeKind, TextAutoResize};
+    use figcraft_geom::Shape;
+    figcraft_text::scan_system_fonts();
+    for (resize, direction) in [(TextAutoResize::WidthAndHeight, "horizontal"), (TextAutoResize::Height, "vertical")] {
+        let mut s = Session::new();
+        let text = id(&s.execute("text.create", &json!({"text": "Lorem ipsum dolor sit", "x": 0, "y": 0})).unwrap());
+        let rect = id(&s.execute("shape.rectangle", &json!({"x": 0, "y": 300, "width": 50, "height": 20})).unwrap());
+        s.execute("layout.add", &json!({"ids": [text, rect], "direction": direction})).unwrap();
+        let n = s.doc_mut().unwrap().node_mut(text).unwrap();
+        let NodeKind::Text(t) = &mut n.kind else { panic!("not a text") };
+        t.style.font_family = "Figcraft Missing Test Family".into();
+        t.auto_resize = resize;
+        let own = figcraft_text::layout(t, None, None);
+        if own.width <= 0.0 {
+            return; // No font on this machine.
+        }
+        let (w, h) = match resize {
+            TextAutoResize::WidthAndHeight => (own.width * 0.9, own.height),
+            _ => {
+                let w = own.width * 0.6;
+                (w, figcraft_text::layout(t, Some(w), None).height * 0.9)
+            }
+        };
+        t.save_size(w, h);
+        (n.width, n.height) = (w, h);
+        s.execute("node.set", &json!({"id": text, "props": {"name": "Label"}})).unwrap();
+        let place = |s: &Session, id: NodeId| {
+            let c = s.doc().unwrap().world_transform(id).as_coeffs();
+            (c[4], c[5])
+        };
+        let before = place(&s, rect);
+        s.execute("node.set", &json!({"id": rect, "props": {"name": "Neighbour"}})).unwrap();
+        assert_eq!(place(&s, rect), before, "{resize:?}: the rectangle stays where it was");
+        let n = s.doc().unwrap().node(text).unwrap();
+        assert_eq!((n.width, n.height), (w, h), "{resize:?}: the box keeps the file's size");
+        let (l, dy) = figcraft_text::layout_node(n).unwrap();
+        let ink = l
+            .glyphs
+            .iter()
+            .map(|g| g.path().bounding_box())
+            .filter(|r| r.width() > 0.0)
+            .fold(None, |a: Option<figcraft_geom::Rect>, r| Some(a.map_or(r, |a| a.union(r))));
+        let ink = ink.expect("the text draws");
+        let (tx, ty) = place(&s, text);
+        let (rx, ry) = place(&s, rect);
+        match resize {
+            TextAutoResize::WidthAndHeight => {
+                assert!(ink.x1 <= w + 1.0, "ink to {} in a box {w} wide", ink.x1);
+                assert!(tx + ink.x1 <= rx + 1.0, "the text doesn't run over the rectangle");
+            }
+            _ => {
+                assert!(l.height <= h + 0.5, "{} in a box {h} tall", l.height);
+                assert!(ty + dy + l.lines.last().unwrap().baseline <= ry + 0.5, "the last line sits above the rectangle");
+            }
+        }
+    }
+}

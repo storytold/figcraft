@@ -18,7 +18,7 @@ The catalogs: English (`en`, the source), and Spanish (`es`, with the Latin Amer
 `es-419`), French (`fr`), German (`de`), Dutch (`nl`), Brazilian Portuguese (`pt-BR`), Japanese
 (`ja`), Korean (`ko`), Simplified Chinese (`zh-Hans`), Traditional Chinese (`zh-Hant`), Czech
 (`cs`), Indonesian (`id`), Finnish
-(`fi`), Bengali (`bn`), Italian (`it`), Vietnamese (`vi`), Thai (`th`) and Bosnian (`bs`), machine-drafted and waiting for native speakers' review. Polish (`pl`,
+(`fi`), Bengali (`bn`), Italian (`it`), Vietnamese (`vi`), Thai (`th`), Bosnian (`bs`) and Hindi (`hi`), machine-drafted and waiting for native speakers' review. Polish (`pl`,
 Polski) was reviewed and approved by Lucas (@lukasz-sklad). Georgian (`ka`) was written with AI
 assistance and reviewed by a native speaker, and stays a draft until a maintainer changes its status.
 Russian (`ru`, Русский) was reviewed and approved by VanTan; its catalog keeps Frame and
@@ -83,6 +83,11 @@ imperatives for buttons and menu items (சேமி, நீக்கு), the p
 (தேர்ந்தெடுக்கவும்), Western digits, and design terms in Tamil script as Tamil designers say them
 (ஃப்ரேம், லேயர், காம்போனென்ட், இன்ஸ்டன்ஸ், ஆட்டோ லேஅவுட்) while everyday words are translated
 (கோப்பு, பக்கம், நிறம், ஏற்றுமதி). A case ending follows a placeholder after a space (`{name} கோப்பை`).
+Hindi uses standard Hindi in Devanagari, the polite -एँ/-ें imperative for buttons and menu items
+(सहेजें, हटाएँ, बनाएँ), Western digits, the danda (।) to end a sentence, and design terms in
+Devanagari as Indian designers say them (फ़्रेम, लेयर, कंपोनेंट, इंस्टेंस, वेरिएंट, वेरिएबल, ऑटो लेआउट,
+प्रोटोटाइप, प्लगइन) while everyday words are translated (फ़ाइल, पेज, रंग, छवि, सहेजें). A postposition
+follows a placeholder after a space (`{name} को`, `{file} में`), and dates read `{day} {month} {year}`.
 
 CJK and Thai text need their own fonts, which egui and Inter lack: the desktop app adds an installed
 one when something on screen needs it, so layer and page names in those scripts show whatever the
@@ -138,6 +143,16 @@ The desktop UI draws Tamil in an installed face (Tamil Sangam MN, Nirmala UI or 
 Noto Sans Tamil. Tamil runs longer than English: the left rail's Variables label and the frame type
 dropdown cut it off.
 
+## Hindi draft
+
+`hi.toml` adds हिन्दी as a machine draft: 2,467 UI entries, 731 command labels and 34 menu wordings
+(3,232 entries, measured 2026-12-07), covering every English key. It waits for a native speaker's
+review. Hindi takes the `one` form for 0 and 1.
+
+The desktop UI draws Hindi in an installed Devanagari face (Nirmala UI, Kohinoor Devanagari, Noto
+Sans Devanagari or Lohit, #2014); no font is added to this repository. The web picker offers Hindi
+only when the build embeds Noto Sans Devanagari (`FIGCRAFT_EMBED_SCRIPTS=Deva`).
+
 ## Traditional Chinese (Taiwan) draft
 
 `zh-Hant.toml` adds 繁體中文（台灣） as a draft: 1,975 UI entries, 641 command labels and 31 menu
@@ -165,7 +180,7 @@ checks of long labels in the right panel.
    brand names and keyboard glyphs. English labels of commands: `figcraft-cli commands`.
 3. Plurals: give `one` only if the language has a singular form (Japanese, Korean, Chinese and
    Vietnamese give only `other`). `other` is required; `one`, `few` and `many` are optional. `trn` picks `one` for
-   1 (also 0 in French and Brazilian Portuguese). Russian uses `one` for 1, 21, 31… except 11;
+   1 (also 0 in French, Brazilian Portuguese and Hindi). Russian uses `one` for 1, 21, 31… except 11;
    `few` for 2–4, 22–24… except 12–14; and `many` for the other integers, including 0. Keep `{n}`
    in all Russian forms. Add new rules to `plural` in
    [`crates/ui-egui/src/i18n.rs`](../crates/ui-egui/src/i18n.rs). A missing form reads `other`;
