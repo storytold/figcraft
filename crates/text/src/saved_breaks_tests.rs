@@ -99,6 +99,40 @@ fn ink_y(l: &crate::TextLayout) -> (f64, f64) {
     ink_y_of(&l.glyphs)
 }
 
+#[test]
+fn a_raised_glyph_drawn_closer_together_keeps_its_rise_in_proportion() {
+    let Some(t) = text("Lorem λжλ dolor λж") else { return };
+    let mut t = missing_font(&t);
+    t.style.font_size = 40.0;
+    t.auto_resize = TextAutoResize::Truncate;
+    // Raised above their baselines: letters a font seldom has superscripts for, so they are
+    // shrunk and shifted up.
+    t.set_position(6, 9, figcraft_doc::TextPosition::Superscript);
+    t.set_position(16, 18, figcraft_doc::TextPosition::Superscript);
+    let w = width(&t, "Lorem λжλ");
+    let starts: Vec<usize> = layout(&t, Some(w), None).lines.iter().skip(1).map(|l| l.char_start).collect();
+    t.save_breaks(starts.clone(), w);
+    let all = layout(&t, Some(w), None);
+    let rise = |l: &crate::TextLayout| -> Vec<f64> {
+        let per_line = l.lines.iter().map(|line| (line.baseline, l.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or(&[])));
+        per_line.flat_map(|(baseline, gs)| gs.iter().map(move |g| baseline - g.y)).collect()
+    };
+    if rise(&all).iter().all(|r| r.abs() < 1.0) {
+        return; // The stand-in has superscript glyphs of its own: nothing is raised.
+    }
+    // The file's own font fitted the lines in a box 15% shorter.
+    let h = all.height * 0.85;
+    t.save_breaks_in(starts, w, h);
+    let l = layout(&t, Some(w), Some(h));
+    assert!(!l.truncated && l.lines.len() == all.lines.len());
+    let k = l.height / all.height;
+    for (r, all_r) in rise(&l).into_iter().zip(rise(&all)) {
+        assert!((r - all_r * k).abs() < 1e-6, "raised {r}, unsqueezed {all_r}, k {k}");
+    }
+    let ((top, foot), (all_top, all_foot)) = (ink_y(&l), ink_y(&all));
+    assert!(foot <= all_foot * k + 0.5 && top >= all_top * k - 0.5, "ink {top}..{foot}, unsqueezed {all_top}..{all_foot}, k {k}");
+}
+
 /// `t` in a family no machine has, so it is drawn with a stand-in.
 fn missing_font(t: &TextData) -> TextData {
     let mut t = t.clone();

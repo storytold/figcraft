@@ -1158,11 +1158,12 @@ fn truncate_layout(out: &mut TextLayout, finish: &LayoutFinish<'_>) {
             let Some(l) = out.lines.get_mut(li) else { continue };
             let old = l.baseline;
             (l.top, l.height, l.baseline) = (l.top * k, l.height * k, l.baseline * k);
-            let (dy, gs, ge) = (l.baseline - old, l.glyph_start, l.glyph_end);
+            let (baseline, gs, ge) = (l.baseline, l.glyph_start, l.glyph_end);
             // The glyphs shrink with their lines, about their baseline, so their ink stays as
-            // far inside the box as the stand-in's lines would have it.
+            // far inside the box as the stand-in's lines would have it; a glyph set above or below
+            // the baseline (a mark, a superscript) keeps its offset in proportion.
             for g in out.glyphs.get_mut(gs..ge).unwrap_or(&mut []) {
-                g.y += dy;
+                g.y = baseline + (g.y - old) * k;
                 g.warp = Affine::translate((0.0, g.y)) * Affine::scale_non_uniform(1.0, k) * Affine::translate((0.0, -g.y)) * g.warp;
             }
         }

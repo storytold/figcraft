@@ -177,7 +177,9 @@ fn glyph_runs(ex: &mut Exporter, s: &mut Surface, selection: GlyphSelection<'_>,
             // Glyphs at a variable font instance other than the default are outlined (an
             // embedded font draws its default instance).
             let has_source = g.char_end > g.char_start && g.char_end <= chars.len() && g.coords.is_empty();
-            let scale = glyph_scale(g);
+            // A run's scale would scale its paint too: a gradient, laid out over the whole layer,
+            // is drawn on condensed glyphs' outlines instead.
+            let scale = glyph_scale(g).filter(|s| *s == (1.0, 1.0) || matches!(p.kind, PaintKind::Solid { .. }));
             let font = match scale {
                 Some(_) if has_source && g.size.is_finite() && g.size > 0.0 && g.x.is_finite() && g.y.is_finite() => ex.font(&g.face),
                 _ => None,
