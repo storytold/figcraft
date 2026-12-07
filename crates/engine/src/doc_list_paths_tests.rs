@@ -84,17 +84,20 @@ fn a_plugin_gets_a_fixed_message_for_library_update_failures() {
 }
 
 #[test]
-fn a_files_id_pasted_as_text_names_it_and_a_path_still_wins() {
+fn a_files_link_names_that_file_even_beside_a_file_named_after_its_id() {
     let mut s = two_files();
     let list = ex(&mut s, "doc.list", json!({}));
-    let back = list[0]["id"].as_u64().unwrap();
-    // The id as a file tab copies it, pasted into a prompt and sent back as text.
-    assert_eq!(s.document_uid(&json!(back.to_string())).unwrap(), back);
-    assert_eq!(s.document_uid(&json!(format!(" {back}\n"))).unwrap(), back);
-    assert!(s.document_uid(&json!(format!("+{back}"))).is_err(), "only digits");
-    assert!(s.document_uid(&json!("999999999")).is_err(), "no file has that id");
-    // A file saved under a name of digits is still found by its path.
-    let front = list[1]["id"].as_u64().unwrap();
+    let (back, front) = (list[0]["id"].as_u64().unwrap(), list[1]["id"].as_u64().unwrap());
+    // Another open file saved under the id's digits as its path.
     s.docs[1].path = Some(back.to_string());
+    // The link a file tab copies, pasted into a prompt and sent back as text, names the tab's file.
+    let link = Session::file_link(back);
+    assert_eq!(s.document_uid(&json!(link)).unwrap(), back);
+    assert_eq!(s.document_uid(&json!(format!(" {link}\n"))).unwrap(), back);
+    // The number is still the id and the digits as text still the path.
+    assert_eq!(s.document_uid(&json!(back)).unwrap(), back);
     assert_eq!(s.document_uid(&json!(back.to_string())).unwrap(), front);
+    for bad in [format!("{link}x"), format!("{}+{back}", Session::FILE_LINK_PREFIX), Session::file_link(999_999_999)] {
+        assert!(s.document_uid(&json!(bad)).is_err(), "{bad}");
+    }
 }
