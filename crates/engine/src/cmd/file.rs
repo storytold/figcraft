@@ -161,7 +161,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "file.exportPrototypeHtml",
             "Export prototype as HTML",
-            "{path?, page? (page id, default the current page)}  one self-contained HTML file that plays the page's prototype in any browser, offline: every visible top-level frame as an image (starting at the first flow, else the first frame), click interactions that navigate, go back or open a web link as links; returns {frames, warnings (what was left out: other triggers, overlays, scrolling, variables, transitions)} and base64 `data` without a path",
+            "{path?, page? (page id, default the current page)}  one self-contained HTML file that plays the page's prototype in any browser, offline: every visible top-level frame as an image (starting at the first flow, else the first frame), click interactions that navigate, go back or open a web link as links; a navigate link plays its transition (dissolve, move in/out, push, slide in/out with their direction, duration and easing; smart animate as a dissolve) and going back plays it reversed; returns {frames, warnings (what was left out: other triggers, overlays, scrolling, variables, smart animate played as dissolve)} and base64 `data` without a path",
             false,
             export_prototype_html
         ),
@@ -183,7 +183,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "file.refresh",
             "Refresh saved files",
-            "{automatic? (false: retry immediately; true: failed replacements wait 30 seconds)}  reload externally changed native files with no local edits, previews, branch tabs or live session; keeps tab identity and view; returns {refreshed: [document uid], errors: [message]}",
+            "{automatic? (false: retry immediately; true: failed replacements wait 30 seconds)}  reload externally changed native files with no local edits, previews, branch tabs or live session; keeps tab identity and view; returns {refreshed: [document uid], errors: [message], conflicts: [message] (files another app saved while their tab has unsaved edits, left unloaded)}",
             false,
             refresh
         ),

@@ -157,3 +157,25 @@ fn bends_are_saved_and_kept_when_an_end_is_moved_elsewhere() {
     s.execute("board.setStyle", &json!({"ids": [k], "style": "elbow"})).unwrap();
     assert!(matches!(connector(&s, k).path, Some(ConnectorPath::Runs { .. })), "bent as an elbow");
 }
+
+/// An end that names its side (as the connector tool's do) still turns to face the bend next to
+/// it, so a bend dragged behind a shape doesn't pull the line across it; the same after the end is
+/// reattached by its side. An end placed on its layer by hand stays where it was placed.
+#[test]
+fn ends_that_name_a_side_turn_to_face_their_bends() {
+    let mut s = board();
+    let mut shape = |x: f64| id(&s.execute("board.shape", &json!({"x": x, "y": 0, "width": 100, "height": 100})).unwrap(), "id");
+    let (a, b) = (shape(0.0), shape(300.0));
+    let p = json!({"from": a, "fromSide": "right", "to": b, "toSide": "top", "style": "straight"});
+    let k = id(&s.execute("board.connector", &p).unwrap(), "id");
+    reshape(&mut s, k, 0.0, pt(50.0, 300.0)).unwrap();
+    let line = drawn(&s, k);
+    assert_eq!(line.len(), 3, "{line:?}");
+    assert!(near(line[0], pt(50.0, 104.0)), "a leaves by its bottom, toward the bend: {line:?}");
+    assert!(near(line[2], pt(296.0, 50.0)), "b is reached by its left, toward the bend: {line:?}");
+    s.execute("board.reattach", &json!({"id": k, "end": "to", "target": b, "side": "top", "at": [0.5, 0.25]})).unwrap();
+    assert!(near(drawn(&s, k)[2], pt(350.0, 25.0)), "placed by hand: {:?}", drawn(&s, k));
+    s.execute("board.reattach", &json!({"id": k, "end": "to", "target": b, "side": "right"})).unwrap();
+    let line = drawn(&s, k);
+    assert!(line.len() == 3 && near(line[2], pt(296.0, 50.0)), "reattached by its side, it faces the bend: {line:?}");
+}

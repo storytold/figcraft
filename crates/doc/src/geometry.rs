@@ -463,26 +463,35 @@ pub fn marquee(doc: &Document, page: NodeId, rect: Rect, within: Option<NodeId>)
     doc.node(parent).map(|p| marquee_children(doc, p, rect)).unwrap_or_default()
 }
 
-/// Nodes on `page` a Cmd/Ctrl marquee selects: the innermost layers the marquee touches
-/// (frames, groups and instances are looked into; a container none of whose children are touched
-/// counts itself; boolean groups count as one shape).
-pub fn marquee_deep(doc: &Document, page: NodeId, rect: Rect) -> Vec<NodeId> {
+/// Nodes under `root` (a page, or a focus view's frame) a Cmd/Ctrl marquee selects: the layers
+/// wholly inside the marquee, each at the highest level it can be. A frame, group or instance the
+/// marquee only partly covers is looked into; a layer it only partly covers is left out; boolean
+/// groups count as one shape.
+pub fn marquee_deep(doc: &Document, root: NodeId, rect: Rect) -> Vec<NodeId> {
     fn walk(doc: &Document, parent: NodeId, rect: Rect, depth: usize, out: &mut Vec<NodeId>) {
         let Some(p) = doc.node(parent) else { return };
         for c in marquee_children(doc, p, rect) {
-            let before = out.len();
+            if marquee_encloses(doc, c, rect) {
+                out.push(c);
+                continue;
+            }
             let opens = doc.node(c).is_some_and(|n| !n.children.is_empty() && !matches!(n.kind, NodeKind::BooleanOp { .. }));
             if opens && depth < 256 {
                 walk(doc, c, rect, depth + 1, out);
-            }
-            if out.len() == before {
+            } else if opens {
+                // Past the depth limit the container stands for the layers it holds.
                 out.push(c);
             }
         }
     }
     let mut out = Vec::new();
-    walk(doc, page, rect, 0, &mut out);
+    walk(doc, root, rect, 0, &mut out);
     out
+}
+
+/// Whether layer `id`'s box lies wholly inside the marquee `rect` (edges included).
+fn marquee_encloses(doc: &Document, id: NodeId, rect: Rect) -> bool {
+    doc.world_bounds(id).is_some_and(|b| rect.contains_rect(b))
 }
 
 /// The visible, unlocked children of `p` the marquee touches (see [`marquee_touches`]).

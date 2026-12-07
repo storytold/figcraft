@@ -71,11 +71,14 @@ pub fn route_along(from: RouteEnd, to: RouteEnd, routing: Routing, path: Option<
 }
 
 /// A straight line from `from` to `to` through its own bends `at` (see [`ConnectorPath::Bends`]):
-/// an end attached by its side takes the side facing the bend next to it.
+/// an end attached by its side takes the side facing the bend next to it, whichever side it names
+/// (one placed on its layer by hand stays where it was placed).
 fn through_bends(from: RouteEnd, to: RouteEnd, at: &[[f64; 2]]) -> Option<Vec<Point>> {
     let mid = bends_origin(from, to);
     let bends: Vec<Point> = at.iter().map(|&[x, y]| Point::new(mid.x + x, mid.y + y)).collect();
     let (Some(&first), Some(&last)) = (bends.first(), bends.last()) else { return route_points(from, to, Routing::Straight) };
+    let facing = |e: RouteEnd| if let RouteEnd::Box(b, _) = e { RouteEnd::Box(b, Side::Auto) } else { e };
+    let (from, to) = (facing(from), facing(to));
     let pts: Vec<Point> = std::iter::once(attach(from, first).0).chain(bends).chain(std::iter::once(attach(to, last).0)).collect();
     pts.iter().all(|p| p.x.is_finite() && p.y.is_finite()).then_some(pts)
 }
