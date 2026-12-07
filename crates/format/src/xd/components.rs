@@ -10,10 +10,11 @@
 //! on the canvas.
 //!
 //! A definition becomes a component; one with two or more states a component set whose variants
-//! are its states (`State=<name>`). It goes where its main sits on the canvas, else on a page of
-//! its own. Every other use becomes an instance of the variant for its state, keeping its own
-//! layers, so what it overrides stays; the editor then links its layers to the main's by name.
-//! A use whose definition isn't in the file is a plain group, with a note.
+//! are its states (`State=<name>`). It goes where its main sits on the canvas, holding the main's
+//! own layers (for the state it shows), else on a page of its own. Every other use becomes an
+//! instance of the variant for its state, keeping its own layers, so what it overrides stays; the
+//! editor then links its layers to the main's by name. A use whose definition or state isn't in
+//! the file, or nested more than [`MAX_NESTING`] components deep, is a plain group, with a note.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -29,6 +30,8 @@ const MAX_STATES: usize = 256;
 const GAP: f64 = 20.0;
 /// Deepest layer nesting searched for mains on the canvas.
 const MAX_DEPTH: usize = 128;
+/// Most components nested inside each other; deeper uses are groups.
+const MAX_NESTING: usize = 32;
 
 /// The file's component definitions and what their mapping has handed out so far.
 #[derive(Default)]
@@ -146,12 +149,18 @@ impl<'a> Cx<'a> {
     /// A placed component (`j`, a use of `sid`) at `m`: the main when it is the main and none was
     /// built yet, else an instance; a plain group when its definition isn't in the file.
     pub(super) fn component_use(&mut self, j: &Value, sid: &str, m: Affine) -> Option<Map<String, Value>> {
+        // Uses can expand definitions kept elsewhere, so the JSON reader's depth limit doesn't
+        // bound this nesting: past the limit, a use keeps only its own layers, as a group.
+        if self.components.chain.len() >= MAX_NESTING {
+            self.warn("components nested too deep were imported as groups");
+            return self.group(j, m);
+        }
         let Some(&def) = self.components.defs.get(sid) else {
             self.warn("components whose definition isn't in the file were imported as groups");
             return self.group(j, m);
         };
         if is_master(j) && !self.components.built.contains(sid) {
-            return self.main(sid, def, m);
+            return self.main(sid, def, m, Some(j));
         }
         let states = states(def);
         let wanted = ux(j).and_then(|u| str_of(u, "stateId"));
@@ -160,8 +169,8 @@ impl<'a> Cx<'a> {
             Some(w) => match states.iter().find(|s| state_id(s) == Some(w)) {
                 Some(s) => Some(s),
                 None => {
-                    self.warn("component uses showing a state the component doesn't have link to its default state");
-                    states.first()
+                    self.warn("component uses showing a state the component doesn't have were imported as groups");
+                    return self.group(j, m);
                 }
             },
             None => states.first(),
@@ -184,20 +193,22 @@ impl<'a> Cx<'a> {
         Some(o)
     }
 
-    /// Definition `sid`'s main at `m`: a component, or a component set of its states.
-    fn main(&mut self, sid: &str, def: &Value, m: Affine) -> Option<Map<String, Value>> {
+    /// Definition `sid`'s main at `m`: a component, or a component set of its states. `canvas`: the
+    /// main on the canvas, whose own layers are what the component (or the state it shows) holds.
+    fn main(&mut self, sid: &str, def: &Value, m: Affine, canvas: Option<&Value>) -> Option<Map<String, Value>> {
         self.components.built.insert(sid.to_string());
         self.components.chain.push(sid.to_string());
-        let out = self.main_inner(sid, def, m);
+        let out = self.main_inner(sid, def, m, canvas);
         self.components.chain.pop();
         out
     }
 
-    fn main_inner(&mut self, sid: &str, def: &Value, m: Affine) -> Option<Map<String, Value>> {
+    fn main_inner(&mut self, sid: &str, def: &Value, m: Affine, canvas: Option<&Value>) -> Option<Map<String, Value>> {
         let name = str_of(def, "name").map(clip);
         let states = states(def);
+        let own = canvas.map_or(&[][..], content);
         if states.is_empty() {
-            let mut o = self.boxed("COMPONENT", content(def), m)?;
+            let mut o = self.boxed("COMPONENT", non_empty(own, content(def)), m)?;
             o.insert("id".into(), self.main_id(sid, "").into());
             if let Some(n) = name {
                 o.insert("name".into(), n.into());
@@ -207,16 +218,25 @@ impl<'a> Cx<'a> {
         let mut variants = Vec::new();
         let mut taken = BTreeSet::new();
         let (mut x, mut h) = (0.0_f64, 0.0_f64);
-        let mut origin = None;
+        // The state the main on the canvas shows (the default when it names none it has).
+        let wanted = canvas.and_then(ux).and_then(|u| str_of(u, "stateId"));
+        let shown = wanted.and_then(|w| states.iter().position(|s| state_id(s) == Some(w))).unwrap_or(0);
+        let (mut origin, mut fallback) = (None, None);
         for (i, s) in states.iter().enumerate() {
             let Some(st) = state_id(s) else {
                 self.warn("component states without an id were skipped");
                 continue;
             };
-            let Some(mut v) = self.boxed("COMPONENT", non_empty(content(s), content(def)), Affine::IDENTITY) else { continue };
+            let layers = if i == shown { non_empty(own, non_empty(content(s), content(def))) } else { non_empty(content(s), content(def)) };
+            let Some(mut v) = self.boxed("COMPONENT", layers, Affine::IDENTITY) else { continue };
             let (vw, vh) = size_of(&v);
-            // The set sits where the default state's layers start.
-            origin.get_or_insert_with(|| at_of(&v));
+            // The set sits so the shown state's layers stay where they were (else the first's).
+            let at = at_of(&v);
+            let start = Point::new(at.x - x, at.y);
+            if i == shown {
+                origin = Some(start);
+            }
+            fallback.get_or_insert(start);
             v.insert("relativeTransform".into(), super::rows(Affine::translate((x, 0.0))));
             v.insert("id".into(), self.main_id(sid, st).into());
             v.insert("name".into(), variant_name(str_of(s, "name"), i, &mut taken).into());
@@ -224,7 +244,7 @@ impl<'a> Cx<'a> {
             x += vw + GAP;
             h = h.max(vh);
         }
-        let origin = origin?;
+        let origin = origin.or(fallback)?;
         let mut o = placed("COMPONENT_SET", m * Affine::translate((origin.x, origin.y)), (x - GAP).max(0.0), h);
         o.insert("children".into(), variants.into());
         if let Some(n) = name {
@@ -252,7 +272,7 @@ impl<'a> Cx<'a> {
         let mut kids = Vec::new();
         for sid in self.components.unbuilt() {
             let Some(&def) = self.components.defs.get(&sid) else { continue };
-            let Some(mut main) = self.main(&sid, def, Affine::IDENTITY) else { continue };
+            let Some(mut main) = self.main(&sid, def, Affine::IDENTITY, None) else { continue };
             main.insert("relativeTransform".into(), super::rows(Affine::translate((x, 0.0))));
             main.entry("id").or_insert_with(|| self.id().into());
             x += size_of(&main).0 + GAP;

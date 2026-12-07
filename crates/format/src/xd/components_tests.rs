@@ -145,9 +145,50 @@ fn states_become_variants_of_a_component_set() {
     let (bare, main) = instance(&doc, "Bare");
     assert_eq!(main.id, hovered.id);
     assert!(inside(&doc, bare, "Bg").fills[0].visible, "a use without layers shows its state's");
-    let (_, lost) = instance(&doc, "Lost");
-    assert_eq!(lost.id, plain.id, "an unknown state falls back to the default");
+    // A state the component doesn't have: its layers stay, unlinked.
+    let lost = all(&doc, "Lost")[0];
+    assert!(matches!(lost.kind, NodeKind::Group), "{:?}", lost.kind);
+    assert!(inside(&doc, lost, "Label").parent == Some(lost.id));
     assert!(warnings.iter().any(|w| w.contains("state")), "{warnings:?}");
+}
+
+#[test]
+fn the_main_on_the_canvas_keeps_its_own_layers() {
+    // The canvas main says "Go!" where the stored definition says "Go".
+    let layers = json!([use_of("Button", "B1", 0.0, 0.0, None, true, button_layers("Go!", (0, 0, 255)))]);
+    let (doc, _) = import(&file(layers, json!([button(json!([]))])), "Kit").unwrap();
+    let main = doc.nodes().find(|n| matches!(n.kind, NodeKind::Component { .. })).unwrap();
+    assert_eq!(chars(inside(&doc, main, "Label")), "Go!");
+
+    // A main showing its hover state: that variant holds the main's layers and stays in place.
+    let states = json!([
+        {"id": "s-default", "name": "Default", "group": {"children": button_layers("Go", (0, 0, 255))}},
+        {"id": "s-hover", "name": "Hover", "group": {"children": button_layers("Go", (255, 0, 0))}},
+    ]);
+    let layers = json!([use_of("Button", "B1", 50.0, 60.0, Some("s-hover"), true, button_layers("Hovering", (255, 0, 0)))]);
+    let (doc, _) = import(&file(layers, json!([button(states)])), "Kit").unwrap();
+    let hover = doc.nodes().find(|n| n.name == "State=Hover").unwrap();
+    let default = doc.nodes().find(|n| n.name == "State=Default").unwrap();
+    assert_eq!(chars(inside(&doc, hover, "Label")), "Hovering");
+    assert_eq!(chars(inside(&doc, default, "Label")), "Go");
+    let (home, at) = (origin(&doc, all(&doc, "Home")[0]), origin(&doc, hover));
+    assert!((at.x - home.x - 50.0).abs() < 1e-6 && (at.y - home.y - 60.0).abs() < 1e-6, "{at:?}");
+}
+
+#[test]
+fn long_chains_of_components_stop_at_a_depth() {
+    // Each definition holds a bare use of the next: no cycle, but each use expands the next one.
+    // Longer than the nesting limit; without it, a long enough chain would overflow the stack.
+    let defs: Vec<Value> = (0..40)
+        .map(|i| {
+            json!({"type": "syncRef", "name": format!("C{i}"), "meta": {"ux": {"symbolId": format!("C{i}")}},
+                "group": {"children": [rect("Edge", 0.0, 0.0, 4.0, 4.0, (0, 0, 0)), use_of("Next", &format!("C{}", i + 1), 1.0, 1.0, None, false, json!([]))]}})
+        })
+        .collect();
+    let layers = json!([use_of("Top", "C0", 0.0, 0.0, None, false, json!([]))]);
+    let (doc, warnings) = import(&file(layers, Value::Array(defs)), "x").unwrap();
+    assert!(warnings.iter().any(|w| w.contains("nested too deep")), "{warnings:?}");
+    assert!(doc.nodes().any(|n| matches!(n.kind, NodeKind::Instance { .. })));
 }
 
 #[test]
