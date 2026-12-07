@@ -347,6 +347,12 @@ impl Session {
         }
         stands
     }
+
+    /// The user left the editor (for Home, or to present): the way back is gone for good, even
+    /// though the main is still the selection when they come back.
+    pub fn forget_return_to_instance(&mut self) {
+        self.return_point = None;
+    }
 }
 
 /// `component.returnToInstance`: back to the tab and page of the instance Go to main component
@@ -361,9 +367,12 @@ fn return_to_instance(s: &mut Session, _: &Value) -> Result<Value> {
     })?;
     let index =
         s.docs.iter().position(|d| d.uid == r.tab).ok_or_else(|| EngineError::Disabled(cmd.into(), "the instance's tab was closed".into()))?;
+    // The canvas shown now is the one the instance's tab opens on, so the fit is for its size.
+    let viewport = s.ds().map(|d| (d.view.vw, d.view.vh))?;
     s.active = index;
     super::edit::select_and_page(s, vec![r.instance])?;
     let ds = s.ds_mut()?;
+    (ds.view.vw, ds.view.vh) = viewport;
     if let Some(b) = ds.doc.world_bounds(r.instance) {
         ds.view.fit(b, 2.0);
     }

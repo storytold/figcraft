@@ -97,6 +97,17 @@ fn return_to_instance_shows_after_go_to_main_and_goes_back() {
     u.app.run("select.set", json!({"ids": [inst]}));
     u.frame(vec![]);
     assert!(!has_text(&flat(&u.frame_output(vec![]).shapes), "Return to instance"), "gone once something else is selected");
+
+    // Going Home and back to the file, the main still selected, doesn't bring it back.
+    u.app.run("component.goToMain", json!({"id": inst}));
+    u.frame(vec![]);
+    assert!(has_text(&flat(&u.frame_output(vec![]).shapes), "Return to instance"));
+    u.app.ui.home = true;
+    u.frame(vec![]);
+    u.app.ui.home = false;
+    u.frame(vec![]);
+    assert_eq!(u.app.session.ds().unwrap().selection, vec![comp], "the main is still selected");
+    assert!(!has_text(&flat(&u.frame_output(vec![]).shapes), "Return to instance"), "gone once Home was shown");
 }
 
 #[test]
