@@ -418,6 +418,8 @@ mod tidy_tests;
 #[cfg(test)]
 mod titlebar_tests;
 #[cfg(test)]
+mod toolbar_tab_mirror_tests;
+#[cfg(test)]
 mod ui_params_tests;
 #[cfg(test)]
 mod ui_scale_tests;

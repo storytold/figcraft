@@ -412,7 +412,9 @@ fn keys(app: &mut FigApp, ctx: &Context) {
         focused.is_some_and(|f| widget.is_some_and(|w| app.ui.nav.region_at(w.rect.center()) == Some(region)) && Some(f) != app.ui.nav.last.canvas);
     match region {
         Region::Toolbar if in_region => {
-            for (k, step) in [(Key::ArrowLeft, -1), (Key::ArrowRight, 1)] {
+            // The arrows move on screen: a mirrored toolbar runs from right to left.
+            let ahead = if app.ui.mirrored { -1 } else { 1 };
+            for (k, step) in [(Key::ArrowLeft, -ahead), (Key::ArrowRight, ahead)] {
                 if pressed(k, Modifiers::NONE) {
                     ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
                     app.ui.nav.keyboard = true;
