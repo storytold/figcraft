@@ -188,7 +188,7 @@ pub(crate) fn text_style_params(ids: &[NodeId], range: Option<(NodeId, usize, us
 pub(crate) fn live(app: &mut FigApp, label: &str, cmd: &str, params: Value, done: bool) {
     let _ = app.session.begin_interaction(label);
     if let Err(e) = app.session.execute(cmd, &params) {
-        app.toast(crate::i18n::engine_error(&e));
+        app.toast_engine(&e);
     }
     if done {
         let _ = app.session.commit_interaction();

@@ -46,7 +46,7 @@ maintainer changes its status.
   engine. The toast wraps the reason in the `[ui]` strings
   ``"command `{command}` is not available right now: {why}"`` and, for a step of a batch,
   `"step {step}: {why}"`. A key a catalog lacks reads the engine's English; the CLI, MCP and the
-  control channel (`lastError` too) always read English.
+  control channel (`lastError` and the notifications in `ui.inspect` too) always read English.
 - `[meta] name` is the language's own name (the picker shows it untranslated); `[meta] status` marks
   a draft (the Preferences window says so).
 - A **regional overlay** (`es-419.toml`: a code with a region whose language has a catalog) lists

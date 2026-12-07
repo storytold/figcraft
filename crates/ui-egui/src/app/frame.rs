@@ -188,8 +188,20 @@ impl FigApp {
     }
 
     pub fn toast(&mut self, msg: impl Into<String>) {
-        let msg = msg.into();
-        self.ui.notices.push(&msg, figcraft_engine::cmd::comment::now_secs());
+        self.toast_as(msg.into(), None);
+    }
+
+    /// Toast engine error `e` in the UI language ([`i18n::engine_error`]); the notifications the
+    /// control channel reads keep the engine's English.
+    pub fn toast_engine(&mut self, e: &figcraft_engine::EngineError) {
+        let english = e.to_string();
+        let shown = i18n::engine_error(e);
+        let english = (shown != english).then_some(english);
+        self.toast_as(shown, english);
+    }
+
+    fn toast_as(&mut self, msg: String, english: Option<String>) {
+        self.ui.notices.push_translated(&msg, english.as_deref(), figcraft_engine::cmd::comment::now_secs());
         self.ui.toast = Some((msg, ToastClock::Raised));
     }
 

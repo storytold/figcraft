@@ -189,7 +189,7 @@ fn write(app: &mut FigApp, target: &PickerTarget, paint: &Paint, live: bool) {
     }
     let Some((cmd, params)) = paint_command(app, target, paint) else { return };
     if let Err(e) = app.session.execute(cmd, &params) {
-        app.toast(crate::i18n::engine_error(&e));
+        app.toast_engine(&e);
     }
     // Drag previews (`live`) are not choices: a drag records only the colour it ends on. Not "an
     // interaction is open": editing text holds one, and its colour clicks are choices.
