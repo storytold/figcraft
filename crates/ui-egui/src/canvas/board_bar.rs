@@ -124,7 +124,7 @@ struct Has {
     table: bool,
     /// The first selected code block's language: the bar ends in the language menu.
     code: Option<CodeLanguage>,
-    /// One link card selected: the bar offers to open its page.
+    /// One link card selected: the bar offers to open its page and to refresh its preview.
     link: Option<NodeId>,
     /// The sides the first selected mind map node's map grows on: the bar ends in the layout menu.
     mind: Option<MindSides>,
@@ -219,6 +219,8 @@ const STICKY_W: f32 = 96.0;
 const LANGUAGE_W: f32 = 104.0;
 /// The Open link button's width.
 const OPEN_W: f32 = 88.0;
+/// The Refresh preview button's width.
+const REFRESH_W: f32 = 116.0;
 /// The mind map layout menu's width: its name ("Both sides") and the chevron.
 const MIND_W: f32 = 92.0;
 
@@ -251,7 +253,7 @@ impl Has {
             w += LANGUAGE_W + PART_END;
         }
         if self.link.is_some() {
-            w += OPEN_W;
+            w += OPEN_W + REFRESH_W;
         }
         if self.mind.is_some() {
             w += MIND_W + PART_END;
@@ -484,19 +486,29 @@ fn language_part(app: &mut FigApp, ui: &mut Ui, language: CodeLanguage, at: Pos2
     divider(ui, t, at.x + LANGUAGE_W, at.y)
 }
 
-/// The Open link button at `at` (its left edge and middle): `board.openLink` on card `id`.
+/// The Open link and Refresh preview buttons at `at` (their left edge and middle) for card `id`:
+/// `board.openLink`, and `board.linkPreview` read again in the background like a paste's.
 fn open_part(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Pos2, t: &Tokens) {
-    let r = Rect::from_min_size(pos2(at.x, at.y - CELL / 2.0), vec2(OPEN_W - 8.0, CELL));
-    let label = tr("Open link");
-    let resp = ui.interact(r, ui.scope_id().with("bb_open_link"), Sense::click());
+    if link_button(ui, (at, OPEN_W), "bb_open_link", tr("Open link"), t) {
+        app.run("board.openLink", json!({"id": id}));
+    }
+    if link_button(ui, (pos2(at.x + OPEN_W, at.y), REFRESH_W), "bb_refresh_link", tr("Refresh preview"), t)
+        && let Err(e) = app.session.start_background("board.linkPreview", json!({"id": id}))
+    {
+        app.failed("board.linkPreview", &e);
+    }
+}
+
+/// A text button `w` wide at `at` (its left edge and middle) saying `label`; whether it was clicked.
+fn link_button(ui: &mut Ui, (at, w): (Pos2, f32), key: &str, label: &str, t: &Tokens) -> bool {
+    let r = Rect::from_min_size(pos2(at.x, at.y - CELL / 2.0), vec2(w - 8.0, CELL));
+    let resp = ui.interact(r, ui.scope_id().with(key), Sense::click());
     a11y::button(&resp, label);
     if resp.hovered() {
         ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
     }
     ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, label, semibold(11.0), t.text);
-    if resp.clicked() {
-        app.run("board.openLink", json!({"id": id}));
-    }
+    resp.clicked()
 }
 
 /// The mind map layout menu at `at` (its left edge and middle), showing the sides `sides` the map

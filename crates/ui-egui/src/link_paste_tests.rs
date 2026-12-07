@@ -1,6 +1,7 @@
 //! Pasting a web address (#2205): on a board it makes a link card at once (centred in the view, or
 //! with Paste here its top-left at the point), and without the network a note says why there is no
-//! preview; in a design file it stays a text layer. The bar over one card opens its page.
+//! preview; in a design file it stays a text layer. The bar over one card opens its page and reads its
+//! preview again.
 
 use std::sync::{Arc, Mutex};
 
@@ -85,4 +86,27 @@ fn the_bar_over_one_card_opens_its_page() {
     u.button(at, false);
     u.frame(vec![]);
     assert_eq!(*opened.0.lock().unwrap(), [URL]);
+}
+
+#[test]
+fn the_bar_over_one_card_refreshes_its_preview() {
+    let mut s = Session::new();
+    s.execute("file.newBoard", &json!({})).unwrap();
+    s.execute("board.link", &json!({"url": URL, "x": 100, "y": 100})).unwrap();
+    let [card] = cards(s.doc().unwrap())[..] else { panic!("one link card") };
+    let before = s.doc().unwrap().node(card).unwrap().clone();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let tree = u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
+    let button = tree.into_iter().map(|(_, n)| n).find(|n| n.label() == Some("Refresh preview")).expect("a Refresh preview button");
+    let b = button.bounds().unwrap();
+    let at = egui::Pos2::new(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+    u.button(at, true);
+    u.button(at, false);
+    u.frame(vec![]);
+    // It read the page again: with no network here the note says why, and the card is as it was.
+    let note = u.app.ui.toast.as_ref().map(|(m, _)| m.clone()).unwrap_or_default();
+    assert!(note.contains(figcraft_engine::live::NO_WEB), "{note}");
+    assert_eq!(u.app.session.doc().unwrap().node(card), Some(&before));
 }

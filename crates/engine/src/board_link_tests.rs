@@ -170,3 +170,63 @@ fn a_page_that_cant_be_reached_leaves_the_card_and_open_link_asks_the_window() {
     let sticky = id(&s.execute("board.sticky", &json!({"x": 0, "y": 0})).unwrap(), "id");
     assert!(s.execute("board.openLink", &json!({"id": sticky})).is_err());
 }
+
+#[test]
+fn a_preview_shows_the_pages_description_as_one_line_under_the_title() {
+    let long = "A description that goes on and on about the page, far longer than one line of a link card can show. ".repeat(3);
+    let html = format!(
+        r#"<head><meta name="description" content="The plain one"><meta property="og:title" content="Post">
+        <meta property="og:description" content="{long}"></head>"#
+    );
+    let (mut s, _) = online([
+        page("https://example.com/shared", "text/html", html.as_bytes()),
+        page(
+            "https://example.com/plain",
+            "text/html",
+            br#"<head><title>Plain</title><meta name="Description" content="Only  the &amp; meta one"></head>"#,
+        ),
+    ]);
+    let c = card(&mut s, "https://example.com/shared");
+    let r = s.execute("board.linkPreview", &json!({"id": c})).unwrap();
+    let (texts, _) = shown(&s, c);
+    assert_eq!(texts.len(), 3, "title, description, site");
+    assert_eq!((texts[0].as_str(), texts[2].as_str()), ("Post", "example.com"));
+    assert!(texts[1].starts_with("A description that goes on"), "the sharing description comes before the meta one: {}", texts[1]);
+    assert_eq!(r["description"], texts[1]);
+
+    // Drawn as one clipped line: no taller than the site's line under it, though its text wraps.
+    let kids = node(&s, c).children.clone();
+    let (line, site) = (node(&s, kids[1]), node(&s, kids[2]));
+    let NodeKind::Text(td) = &line.kind else { panic!("a text") };
+    assert!(td.truncates(), "it ends in an ellipsis when the page says more");
+    assert!(line.height <= site.height + 0.5, "{} > {}", line.height, site.height);
+    assert!(line.width <= node(&s, c).width, "inside the card");
+
+    let plain = card(&mut s, "https://example.com/plain");
+    s.execute("board.linkPreview", &json!({"id": plain})).unwrap();
+    assert_eq!(shown(&s, plain).0, ["Plain", "Only the & meta one", "example.com"]);
+}
+
+#[test]
+fn a_refreshed_preview_shows_what_the_page_says_now() {
+    let url = "https://example.com/news";
+    let (mut s, web) = online([page(url, "text/html", br#"<head><title>Old</title><meta name="description" content="Before"></head>"#)]);
+    let c = card(&mut s, url);
+    s.execute("board.linkPreview", &json!({"id": c})).unwrap();
+    assert_eq!(shown(&s, c).0, ["Old", "Before", "example.com"]);
+
+    // The page changes: a refresh updates the same card in place, one description line still.
+    web.lock().unwrap().pages.extend([page(url, "text/html", br#"<head><title>New</title><meta property="og:description" content="After"></head>"#)]);
+    let layers = node(&s, c).children.len();
+    s.execute("board.linkPreview", &json!({"id": c})).unwrap();
+    assert_eq!(shown(&s, c).0, ["New", "After", "example.com"]);
+    assert_eq!(node(&s, c).children.len(), layers);
+
+    // A page that no longer describes itself loses the line; undo brings it back.
+    web.lock().unwrap().pages.extend([page(url, "text/html", b"<head><title>Bare</title></head>")]);
+    s.execute("board.linkPreview", &json!({"id": c})).unwrap();
+    assert_eq!(shown(&s, c).0, ["Bare", "example.com"]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(shown(&s, c).0, ["New", "After", "example.com"]);
+    assert_eq!(web.lock().unwrap().asked.len(), 3, "each refresh reads the page again");
+}
