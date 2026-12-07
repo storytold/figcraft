@@ -357,3 +357,74 @@ fn an_outer_instance_sets_a_nested_text_property_with_its_own_positions() {
     assert_eq!(positions("Card"), [Line, Sup, Line], "the nested instance's own value");
     assert_eq!(positions("Outer"), [Line, Sub, Line], "the outer instance's override wins");
 }
+
+/// The positions of the text in the first child of the layer named `parent`.
+fn child_positions(doc: &figcraft_doc::Document, parent: &str) -> Vec<figcraft_doc::TextPosition> {
+    let parent = doc.ids().filter_map(|id| doc.node(id)).find(|n| n.name == parent).unwrap();
+    let td = doc.node(parent.children[0]).and_then(|n| n.kind.text()).unwrap();
+    (0..td.char_count()).map(|i| td.position_of(td.style_at(i))).collect()
+}
+
+/// An instance assigning `value` to definition 71 or 72 of main 9:10, with override `rows`.
+fn text_instance(id: u32, name: &str, def: u32, value: Kv<'static>, rows: Vec<Kv<'static>>) -> Kv<'static> {
+    node(
+        id,
+        "INSTANCE",
+        name,
+        Some(2),
+        vec![
+            ("symbolData", o(vec![("symbolID", g(10)), ("symbolOverrides", Kv::Array(rows))])),
+            ("componentPropAssignments", Kv::Array(vec![o(vec![("defID", g(def)), ("value", o(vec![("textValue", value)]))])])),
+        ],
+    )
+}
+
+/// A main 9:10 with text definitions "Mark" (9:71) and "Alt" (9:72) and a text 9:12 holding
+/// `text` that reads "Mark".
+fn two_text_props(text: Kv<'static>, instances: Vec<Kv<'static>>) -> Kv<'static> {
+    let mut nodes = vec![
+        node(
+            10,
+            "SYMBOL",
+            "Note",
+            Some(2),
+            vec![(
+                "componentPropDefs",
+                Kv::Array(vec![
+                    definition(71, "Mark", "TEXT", o(vec![("textValue", rich("a1", &[0, 1], &[]))])),
+                    definition(72, "Alt", "TEXT", o(vec![("textValue", rich("x", &[], &[]))])),
+                ]),
+            )],
+        ),
+        node(12, "TEXT", "Mark", Some(10), vec![("textData", text), bound("TEXT_DATA", 71)]),
+    ];
+    nodes.extend(instances);
+    message(nodes)
+}
+
+/// #2338: an instance's override row binds the text to another property; the text and its
+/// positions come from that property's value, not the one the main's layer reads.
+#[test]
+fn an_override_binding_the_text_to_another_property_brings_that_propertys_positions() {
+    use figcraft_doc::TextPosition::{None as Line, Subscript as Sub};
+    let rebind = o(vec![("guidPath", o(vec![("guids", Kv::Array(vec![g(12)]))])), bound("TEXT_DATA", 72)]);
+    let msg =
+        two_text_props(rich("a1", &[0, 1], &[]), vec![text_instance(20, "Rebound", 72, rich("H2O", &[0, 1, 0], &[(1, Some("SUB"))]), vec![rebind])]);
+    let (rest, _, _) = to_rest(&msg, "Synthetic", crate::rest::MAX_NODES);
+    assert_eq!(by_id(&rest["document"], "I9:20;9:12")["characters"], "H2O", "the mapper reads the property the override binds");
+    let (doc, _) = crate::rest::import_fig(&rest, &crate::rest::no_images).unwrap();
+    assert_eq!(child_positions(&doc, "Rebound"), [Line, Sub, Line]);
+}
+
+/// #2338: a property value reading the same as the layer's own text leaves the layer's styling
+/// (the mapper keeps its table), even when the value's table places the characters otherwise.
+#[test]
+fn a_property_value_with_the_layers_own_characters_keeps_the_layers_positions() {
+    use figcraft_doc::TextPosition::{None as Line, Superscript as Sup};
+    let own = rich("H2O", &[0, 1, 0], &[(1, Some("SUPER"))]);
+    let msg = two_text_props(own, vec![text_instance(20, "Same text", 71, rich("H2O", &[0, 1, 0], &[(1, Some("SUB"))]), vec![])]);
+    let (rest, _, _) = to_rest(&msg, "Synthetic", crate::rest::MAX_NODES);
+    let (doc, _) = crate::rest::import_fig(&rest, &crate::rest::no_images).unwrap();
+    assert_eq!(child_positions(&doc, "Note"), [Line, Sup, Line]);
+    assert_eq!(child_positions(&doc, "Same text"), [Line, Sup, Line], "the layer's own table stays");
+}

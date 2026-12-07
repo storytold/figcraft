@@ -246,11 +246,12 @@ impl<'s> TextProps<'s> {
         self.defaults.values().chain(self.assigned.values().flatten().map(|(_, r)| r)).any(|r| !r.table.is_empty())
     }
 
-    /// The value assigned to the property mapped layer `id` reads, by the instances its copy sits
-    /// in (outermost first, an outer instance's override row before the nested instance's own),
-    /// and the property's default.
-    fn values(&self, id: &str) -> (Option<&Rich<'s>>, Option<&Rich<'s>>) {
-        let Some(def) = self.bound.get(own_guid(id)) else { return (None, None) };
+    /// The value of the property mapped layer `id` reads: the binding the outermost record of
+    /// `sources` that says gives (an instance's override row can bind the layer to another
+    /// property), the value the instances its copy sits in assign (outermost first, an outer
+    /// instance's override row before the nested instance's own), and the property's default.
+    fn values(&self, id: &str, sources: &[String]) -> (Option<&Rich<'s>>, Option<&Rich<'s>>) {
+        let Some(def) = sources.iter().find_map(|s| self.bound.get(s)) else { return (None, None) };
         let root = self.root(def);
         let segs: Vec<&str> = id.strip_prefix('I').map_or_else(Vec::new, |p| p.split(';').collect());
         let mut assigned = None;
@@ -366,13 +367,20 @@ fn text_positions(msg: &Kv, json: &mut Value) {
         if let Some(own) = found.iter().find_map(|p| p.own).or(linked) {
             put_position(layer.get_mut("style"), own);
         }
-        // The characters' positions come with the text the mapper wrote: the value an instance
-        // assigns to the text property the layer reads (the mapper rebuilds the text from it),
-        // else the record that replaced the text last, else the property's default. Each only
-        // when its text is the layer's, so no table lands on text it didn't come with.
-        let (assigned, default) = props.values(&id);
-        let table =
-            [assigned, found.iter().find_map(|p| p.text.as_ref()), default].into_iter().flatten().find(|t| t.is_text_of(layer)).map(|t| &t.table);
+        // The characters' positions come with the text the mapper wrote. Its own text is the
+        // record's that replaced it last (an override row, else the layer's); the mapper rebuilds
+        // it from the value an instance assigns to the text property the layer reads only when
+        // that reads differently, and keeps the layer's table otherwise. The property's default
+        // is a last resort for text that is neither. Each applies only when its text is the
+        // layer's, so no table lands on text it didn't come with.
+        let own_text = found.iter().find_map(|p| p.text.as_ref());
+        let (assigned, default) = props.values(&id, &sources);
+        let source = match (assigned, own_text) {
+            (Some(value), Some(own)) if value.characters == own.characters => Some(own),
+            (Some(value), _) => Some(value),
+            (None, own) => own,
+        };
+        let table = source.filter(|t| t.is_text_of(layer)).or(default.filter(|t| t.is_text_of(layer))).map(|t| &t.table);
         if let Some(table) = table {
             for (sid, position) in table {
                 put_position(layer.get_mut("styleOverrideTable").and_then(|t| t.get_mut(sid.to_string())), position);
