@@ -143,19 +143,20 @@ fn glided(doc: &Document, glides: &HashMap<NodeId, Glide>, now: Instant) -> Opti
     Some(out)
 }
 
-/// How far the gliding layers above `id` move it on the page: the sum of their own offsets.
+/// How far the gliding layers above `id` move it on the page: the offset of the nearest one.
+/// Each offset is where that layer shows on the page, so it already holds what the gliding layers
+/// above it move it by; adding theirs as well would count them twice.
 fn carried(doc: &Document, id: NodeId, moves: &HashMap<NodeId, Vec2>) -> Vec2 {
-    let mut sum = Vec2::ZERO;
     let mut up = doc.node(id).and_then(|n| n.parent);
     // A parent chain is never deeper than the document has layers (a cycle stops there).
     for _ in 0..doc.node_count() {
         let Some(p) = up else { break };
         if let Some(by) = moves.get(&p) {
-            sum += *by;
+            return *by;
         }
         up = doc.node(p).and_then(|n| n.parent);
     }
-    sum
+    Vec2::ZERO
 }
 
 /// The auto layout frames a move rearranges: those that place the dragged layers now, and those
@@ -420,6 +421,65 @@ mod tests {
 
     fn near(a: (f64, f64), b: (f64, f64)) -> bool {
         (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6
+    }
+
+    #[test]
+    fn three_gliding_levels_each_show_where_they_were_and_settle_on_the_layout() {
+        let mut s = Session::new();
+        // Outer (vertical) holds middle (vertical), which holds a row: a drag through them leaves a
+        // layer at the top of outer and of middle and takes the row's first child.
+        let frame = |s: &mut Session, parent: Option<NodeId>, w: f64| {
+            let mut p = json!({"x": 0, "y": 0, "width": w, "height": 30});
+            if let Some(parent) = parent {
+                p["parent"] = json!(parent);
+            }
+            id(s.execute("frame.create", &p).unwrap())
+        };
+        let outer = frame(&mut s, None, 300.0);
+        let middle = frame(&mut s, Some(outer), 250.0);
+        let row = frame(&mut s, Some(middle), 200.0);
+        let kids: Vec<NodeId> = (0..3)
+            .map(|i| id(s.execute("shape.rectangle", &json!({"x": i * 60, "y": 0, "width": 50, "height": 30, "parent": row})).unwrap()))
+            .collect();
+        for (f, mode) in [(row, "horizontal"), (middle, "vertical"), (outer, "vertical")] {
+            s.execute("layout.add", &json!({"ids": [f]})).unwrap();
+            s.execute("node.set", &json!({"id": f, "props": {"layoutMode": mode, "gap": 10, "padding": 0}})).unwrap();
+        }
+        let a = Arc::new(s.doc().unwrap().clone());
+        s.execute("edit.delete", &json!({"ids": [kids[0]]})).unwrap();
+        for parent in [outer, middle] {
+            s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50, "height": 30, "parent": parent, "index": 0})).unwrap();
+        }
+        let b = Arc::new(s.doc().unwrap().clone());
+        let levels = [middle, row, kids[1]];
+        for l in levels {
+            assert!(!near(at(&a, l), at(&b, l)), "every level moved: {:?} → {:?}", at(&a, l), at(&b, l));
+        }
+        assert!(at(&b, kids[1]).0 < at(&a, kids[1]).0, "the child moved along the row too");
+        let t0 = Instant::now();
+        let of = (1, NodeId(0));
+        let mut r = Reflow::default();
+        let frames = [outer, middle, row];
+        r.track(of, &a, None, &frames, &[], t0, true);
+        r.track(of, &b, None, &frames, &[], t0, true);
+        r.build(&b, t0);
+        let start = r.shown(&b).expect("they glide");
+        for l in levels.into_iter().chain([kids[2]]) {
+            assert!(near(at(&start, l), at(&a, l)), "it shows where it was: {:?} vs {:?}", at(&start, l), at(&a, l));
+        }
+        let mid = t0 + Duration::from_secs_f64(GLIDE_SECS / 2.0);
+        r.build(&b, mid);
+        let half = r.shown(&b).unwrap();
+        let k = ease_out(0.5);
+        for l in levels {
+            let (was, now) = (at(&a, l), at(&b, l));
+            let want = (was.0 + (now.0 - was.0) * k, was.1 + (now.1 - was.1) * k);
+            assert!(near(at(&half, l), want), "on its own way: {:?} vs {want:?}", at(&half, l));
+        }
+        let end = t0 + Duration::from_secs_f64(GLIDE_SECS);
+        r.track(of, &b, None, &frames, &[], end, true);
+        r.build(&b, end);
+        assert!(r.shown(&b).is_none() && !r.gliding(end), "they settle on the layout");
     }
 
     #[test]
