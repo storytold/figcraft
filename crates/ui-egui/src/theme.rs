@@ -96,6 +96,16 @@ fn readable(x: Color32, ground: Color32) -> Color32 {
     shade(x, away, |s| ratio(s, ground) >= MARK_CONTRAST)
 }
 
+/// A highlight fill for the hovered or keyboard-selected row of a menu on `ground` with `text` on
+/// it: `x`, or the nearest shade of it toward white or black, that stands out from `ground` at
+/// [`MARK_CONTRAST`] while `text` keeps 4.5:1 on it. The band can be narrow (white text on a near
+/// black menu), so the steps are fine; failing every shade of `x`, the first grey that does.
+fn highlight(x: Color32, ground: Color32, text: Color32) -> Color32 {
+    let ok = |s: Color32| ratio(s, ground) >= MARK_CONTRAST && ratio(text, s) >= 4.5;
+    let steps = |to: Color32| (0..=64).map(move |i| mix(x, to, i as f32 / 64.0));
+    steps(Color32::WHITE).chain(steps(Color32::BLACK)).chain((0..=255u8).map(Color32::from_gray)).find(|s| ok(*s)).unwrap_or(x)
+}
+
 /// The accent for a selection outline or marker drawn on `ground` (a panel, a menu): the deeper
 /// shade ([`Tokens::accent_strong`]), else the accent itself, whichever first reads at 3:1 there;
 /// failing both, the one that stands out more, lightened or deepened until it does.
@@ -280,7 +290,7 @@ impl Tokens {
         t.accent = base;
         // Thin outlines and white labels: deep enough for 4.5:1 on white (the dark menus too).
         t.accent_strong = shade(base, black, |x| ratio(x, white) >= 4.5);
-        t.menu_hover = t.accent_strong;
+        t.menu_hover = highlight(t.accent_strong, self.menu, self.menu_text);
         // Ink on the accent (primary buttons, checked boxes): white, else a deep shade of it, at
         // 4.5:1; a mid-tone that neither reaches takes black or white, whichever reads better.
         let deep = mix(base, black, 0.75);
@@ -677,10 +687,13 @@ mod tests {
         }
     }
 
-    /// Custom accents at the edges: white, black, dark ones, a light one and a mid grey.
-    const EDGE_ACCENTS: [Color32; 8] = [
+    /// Custom accents at the edges: white (the light panel), black, the menus' and the dark
+    /// panel's own colours, dark ones, a light one and a mid grey.
+    const EDGE_ACCENTS: [Color32; 10] = [
         Color32::WHITE,
         Color32::BLACK,
+        Color32::from_rgb(0x1E, 0x1E, 0x1E),
+        Color32::from_rgb(0x2C, 0x2C, 0x2C),
         Color32::from_rgb(0x11, 0x11, 0x11),
         Color32::from_rgb(0x10, 0x18, 0x30),
         Color32::from_rgb(0x3A, 0x00, 0x00),
@@ -782,6 +795,9 @@ mod tests {
                 for g in [t.panel, t.menu] {
                     assert!(ratio(accent_over(&t, g), g) >= 3.0, "{what}: a selection outline on {g:?}");
                 }
+                // The hovered or keyboard-selected menu row: seen on the menu, its label readable.
+                assert!(ratio(t.menu_hover, t.menu) >= 3.0, "{what}: the menu highlight {:?} on the menu", t.menu_hover);
+                assert!(ratio(t.menu_text, t.menu_hover) >= 4.5, "{what}: a menu label on the highlight");
                 let v = visuals(t);
                 for bg in [t.panel, t.field] {
                     assert!(ratio(v.selection.stroke.color, over(v.selection.bg_fill, bg)) >= 3.0, "{what}: selected text");
