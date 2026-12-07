@@ -578,6 +578,11 @@ pub fn key(s: &mut Session, key: &str, shift: bool, word: bool, line: bool) -> R
     let t = text_of(s, te.id)?;
     let chars: Vec<char> = t.characters.chars().collect();
     let n = chars.len();
+    // In a board table cell Tab and Shift+Tab type in the next and previous cell, also from a
+    // list (a list's Tab nests it everywhere else).
+    if key == "Tab" && !word && !line && crate::board_table::tab_cell(s, te.id, shift)? {
+        return Ok(());
+    }
     if matches!(key, "Tab" | "Backspace" | "Delete" | "Enter") && !word && !line && list_key(s, key, shift)? {
         return Ok(());
     }
@@ -590,10 +595,6 @@ pub fn key(s: &mut Session, key: &str, shift: bool, word: bool, line: bool) -> R
         let start = line_start(&chars, a);
         let indent: String = chars.get(start..a).unwrap_or(&[]).iter().take(256).take_while(|c| matches!(c, ' ' | '\t')).collect();
         return insert(s, &format!("\n{indent}"));
-    }
-    // In a board table cell Tab and Shift+Tab type in the next and previous cell.
-    if key == "Tab" && !word && !line && crate::board_table::tab_cell(s, te.id, shift)? {
-        return Ok(());
     }
     match key {
         "Escape" => return end(s),

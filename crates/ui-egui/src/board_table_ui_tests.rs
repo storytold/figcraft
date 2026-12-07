@@ -107,3 +107,48 @@ fn tab_in_the_last_cell_adds_a_row_in_one_undo_step() {
     u.app.run("edit.undo", json!({})).unwrap();
     assert_eq!(grid(&u, t), before, "then the row, at once");
 }
+
+/// The list paragraph at the start of text layer `id`, as (style, nesting).
+fn list_at_start(u: &Ui, id: NodeId) -> (figcraft_doc::ListStyle, u8) {
+    match &u.app.session.doc().unwrap().node(id).unwrap().kind {
+        NodeKind::Text(t) => {
+            let p = t.para_list(t.para_of(0));
+            (p.list, p.indent)
+        }
+        _ => panic!("not a text layer"),
+    }
+}
+
+/// Starts a bulleted list in the cell being typed in ("- " then text).
+fn type_list(u: &mut Ui) {
+    for typed in ["-", " ", "item"] {
+        u.frame(vec![Event::Text(typed.into())]);
+    }
+}
+
+#[test]
+fn tab_in_a_cell_holding_a_list_still_moves_between_cells() {
+    let mut u = board();
+    let t = table(&mut u);
+    let g = grid(&u, t);
+    type_list(&mut u);
+    let listed = list_at_start(&u, g[0][0]);
+    assert_ne!(listed.0, figcraft_doc::ListStyle::None, "the cell holds a list");
+    press(&mut u, Key::Tab, Modifiers::NONE);
+    assert_eq!(typing_in(&u), Some(g[0][1]), "the next cell, not a deeper item");
+    press(&mut u, Key::Tab, Modifiers::SHIFT);
+    assert_eq!(typing_in(&u), Some(g[0][0]), "back to the list's cell");
+    press(&mut u, Key::Tab, Modifiers::SHIFT);
+    assert_eq!(list_at_start(&u, g[0][0]), listed, "Shift+Tab in the first cell leaves the list as it was");
+    // A list in the last cell: Tab still adds a row.
+    for _ in 0..3 {
+        press(&mut u, Key::Tab, Modifiers::NONE);
+    }
+    assert_eq!(typing_in(&u), Some(g[1][1]));
+    type_list(&mut u);
+    press(&mut u, Key::Tab, Modifiers::NONE);
+    let after = grid(&u, t);
+    assert!(after.len() > g.len(), "a row added");
+    assert_eq!(typing_in(&u), after.last().and_then(|r| r.first()).copied());
+    assert_eq!(list_at_start(&u, g[1][1]).1, listed.1, "the list's item not nested");
+}
