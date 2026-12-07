@@ -465,3 +465,77 @@ fn a_copy_made_while_a_version_is_previewed_is_of_the_file_not_the_version() {
     assert_eq!(next.docs[0].versions.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["v1"]);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// `s` with an image placed in its document: the image's key and bytes.
+fn place_image(s: &mut Session, root: &std::path::Path) -> (String, Vec<u8>) {
+    // Noise, so the image doesn't compress to almost nothing.
+    let mut seed = 7u32;
+    let picture = image::RgbaImage::from_fn(96, 96, |_, _| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        image::Rgba([(seed >> 24) as u8, (seed >> 16) as u8, (seed >> 8) as u8, 255])
+    });
+    let file = root.with_extension("png");
+    picture.save(&file).unwrap();
+    let placed = s.execute("image.place", &json!({"path": file.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&file);
+    let hash = placed["image"].as_str().unwrap().to_string();
+    let bytes = s.doc().unwrap().images[&hash].bytes().unwrap().to_vec();
+    (hash, bytes)
+}
+
+#[test]
+fn images_are_written_once_beside_the_copies_and_come_back_after_a_crash() {
+    // #3180: a copy rewrote every image each time the document changed.
+    let root = root("images");
+    let mut s = edited();
+    let (hash, bytes) = place_image(&mut s, &root);
+    let mut r = Recovery::start(&root).unwrap();
+    r.write(&s, true);
+    let dir = root.join(std::process::id().to_string());
+    let image = dir.join("images").join(&hash);
+    assert_eq!(std::fs::read(&image).unwrap(), bytes, "the image is kept beside the copy");
+    let copy = dir.join(format!("{}.figcraft", s.docs[0].uid));
+    assert!(std::fs::metadata(&copy).unwrap().len() < bytes.len() as u64, "the copy itself holds no image");
+    // A later copy leaves the image already written alone.
+    std::fs::write(&image, b"left alone").unwrap();
+    s.execute("shape.rectangle", &json!({"x": 30, "y": 0, "width": 4, "height": 4})).unwrap();
+    r.write(&s, true);
+    assert_eq!(std::fs::read(&image).unwrap(), b"left alone");
+    std::fs::write(&image, &bytes).unwrap();
+    // The run crashes; the next start puts the image back into the document.
+    drop(r);
+    let left = root.join("crashed");
+    std::fs::rename(&dir, &left).unwrap();
+    let (next, mut r) = restart(&root);
+    assert_eq!(next.doc().unwrap().images.get(&hash).and_then(|i| i.bytes()).map(|b| b.to_vec()), Some(bytes.clone()));
+    assert_eq!(rectangles(next.doc().unwrap()), 3, "two rectangles and the image layer");
+    // Once this run has its own copy, the old folder goes, images and all.
+    r.write(&next, true);
+    r.tick(&next, 100.0);
+    assert!(!left.exists());
+    assert_eq!(std::fs::read(dir.join("images").join(&hash)).unwrap(), bytes);
+    r.finish();
+    assert!(!dir.exists(), "a normal quit removes the images too");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_copy_whose_image_is_missing_or_damaged_comes_back_without_it() {
+    for damage in ["missing", "damaged"] {
+        let root = root(&format!("image-{damage}"));
+        let mut s = edited();
+        let (hash, _) = place_image(&mut s, &root);
+        let mut r = Recovery::start(&root).unwrap();
+        r.write(&s, true);
+        let image = root.join(std::process::id().to_string()).join("images").join(&hash);
+        if damage == "missing" {
+            std::fs::remove_file(&image).unwrap();
+        } else {
+            std::fs::write(&image, b"not the image").unwrap();
+        }
+        let next = crash_and_recover(r, &root);
+        assert_eq!(rectangles(next.doc().unwrap()), 2, "the document comes back, its image layer too");
+        assert!(!next.doc().unwrap().images.contains_key(&hash), "{damage}: left out");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

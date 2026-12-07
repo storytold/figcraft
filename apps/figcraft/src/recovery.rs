@@ -9,6 +9,12 @@
 //! that can't keep copies of its own leaves it for the next start. Then it goes, and its folder
 //! with its last copy. Closing the app normally removes its own.
 //!
+//! A copy leaves out the images whose keys are content hashes: they are written once per run
+//! beside the copies, as `Recovery/<pid>/images/<hash>`, when a copy first needs them, so each
+//! copy after that writes only the document, its versions and its branches (#3180). The next start
+//! puts them back into each copy before opening it; an image that is missing or doesn't match its
+//! hash is left out, and the document says so when it opens.
+//!
 //! A document that is one of your online files has a note beside its copy (`<uid>.online`, written
 //! after the copy it describes): the server, the file's id, and who the app was in the file with
 //! the last change of the server's it had; never a token. The next start joins that file again
@@ -19,8 +25,9 @@
 //! became is copied into this run's folder before the old copy is removed. Without the note, or
 //! when the file is no longer recorded, the copy opens as any other.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -35,6 +42,9 @@ use serde_json::json;
 pub const INTERVAL: f64 = 10.0;
 
 const LOCK: &str = "lock";
+
+/// The folder beside the copies that holds their images, one file per content hash.
+const IMAGES: &str = "images";
 
 /// The app's recovery, shared by its frame loop and its services (the panic path).
 pub type Shared = Arc<Mutex<Option<Recovery>>>;
@@ -56,6 +66,8 @@ pub struct Recovery {
     next: f64,
     /// Copies of online files from earlier runs, kept until their outcome is known.
     waiting: Vec<Waiting>,
+    /// The images this run wrote to its [`IMAGES`] folder: never written again.
+    images: Arc<Mutex<HashSet<String>>>,
 }
 
 /// The state of the copy of one document: only a write that succeeded counts as a copy.
@@ -153,7 +165,7 @@ impl Recovery {
                     return None;
                 }
             };
-            Some(Self { dir, _lock: lock, written: HashMap::new(), stale: Vec::new(), next: 0.0, waiting: Vec::new() })
+            Some(Self { dir, _lock: lock, written: HashMap::new(), stale: Vec::new(), next: 0.0, waiting: Vec::new(), images: Arc::default() })
         })
     }
 
@@ -273,13 +285,14 @@ impl Recovery {
                 s.online_of(d.uid).map(|(server, file, at)| format!("{server}\n{file}\n{} {} {} {}", at.session, at.client_id, at.seq, at.secret));
             let cancel = Arc::new(AtomicBool::new(false));
             let cancel_bg = Arc::clone(&cancel);
+            let (images, kept) = (self.dir.join(IMAGES), Arc::clone(&self.images));
             let job = move || {
                 if cancel_bg.load(Ordering::Acquire) {
                     settle(std::fs::remove_file(&path), &path);
                     settle(std::fs::remove_file(&note), &note);
                     return false;
                 }
-                if !write_atomic(&path, &doc, &versions, &branches) {
+                if !write_atomic(&path, &doc, &versions, &branches, &images, &kept) {
                     return false;
                 }
                 if cancel_bg.load(Ordering::Acquire) {
@@ -382,6 +395,15 @@ fn settle(removed: std::io::Result<()>, path: &Path) {
     }
 }
 
+/// Remove the images beside the copies in `dir` once no copy is left there to need them.
+fn remove_unused_images(dir: &Path) {
+    let copies = std::fs::read_dir(dir).into_iter().flatten().flatten().any(|f| f.path().extension().is_some_and(|e| e == "figcraft"));
+    let images = dir.join(IMAGES);
+    if !copies && images.is_dir() {
+        settle(std::fs::remove_dir_all(&images), &images);
+    }
+}
+
 /// Remove a kept copy and its note, and its folder with its last copy (while another is kept
 /// there, its lock is held).
 fn remove_kept(w: Waiting) {
@@ -392,6 +414,7 @@ fn remove_kept(w: Waiting) {
     let dir = w.copy.parent().map(Path::to_path_buf).filter(|_| last);
     drop(w);
     if let Some(dir) = dir {
+        remove_unused_images(&dir);
         let lock = dir.join(LOCK);
         settle(std::fs::remove_file(&lock), &lock);
         settle(std::fs::remove_dir(&dir), &dir);
@@ -437,34 +460,115 @@ fn rejoin_online(file: &Path, s: &mut Session) -> Option<u64> {
     s.execute("collab.recoverFile", &params).ok()?.get("session")?.as_u64()
 }
 
-/// Write `doc` with its version history and branches to `path` through a temporary file; false
-/// when it couldn't be written (the copy before it is still there).
-fn write_atomic(path: &Path, doc: &figcraft_engine::doc::Document, versions: &[Version], branches: &[Branch]) -> bool {
-    let Ok(bytes) = figcraft_format::save_bytes_with_history(doc, None, versions, branches) else { return false };
+/// Write `doc` with its version history and branches to `path` through a temporary file, its
+/// images keyed by content hash in the folder `images` beside it (those in `kept` are there
+/// already); false when it couldn't be written (the copy before it is still there).
+fn write_atomic(
+    path: &Path,
+    doc: &figcraft_engine::doc::Document,
+    versions: &[Version],
+    branches: &[Branch],
+    images: &Path,
+    kept: &Mutex<HashSet<String>>,
+) -> bool {
+    let Ok(copy) = figcraft_format::save_bytes_images_beside(doc, versions, branches) else { return false };
+    let lock_kept = || kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // The images first: a copy never lists an image that isn't on disk yet.
+    for (hash, image) in &copy.images {
+        if lock_kept().contains(hash) {
+            continue;
+        }
+        if let Err(error) = write_image(images, hash, image, path) {
+            log::warn!("recovery: can't write image {hash} in {}: {error}", images.display());
+            return false;
+        }
+        lock_kept().insert(hash.clone());
+    }
     let tmp = path.with_extension("tmp");
-    if write_private(&tmp, &bytes).is_err() {
+    if write_private(&tmp, &copy.archive).is_err() {
         settle(std::fs::remove_file(&tmp), &tmp);
         return false;
     }
     std::fs::rename(&tmp, path).is_ok()
 }
 
-/// Write `bytes` to `path`, created (or cut back) readable by its owner only on Unix.
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// Write `image` as `<hash>` in the folder `images` through a temporary file named after the copy
+/// `copy` (whose writes never overlap), so a file there is always a whole image.
+fn write_image(images: &Path, hash: &str, image: &figcraft_engine::doc::ImageData, copy: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(images)?;
+    let stem = copy.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = images.join(format!("{hash}.{stem}.tmp"));
+    let written = (|| {
+        let mut out = BufWriter::new(create_private(&tmp)?);
+        if !image.stream_to(&mut out)? {
+            return Err(std::io::Error::other("its data is unavailable"));
+        }
+        out.into_inner().map_err(std::io::IntoInnerError::into_error)?;
+        std::fs::rename(&tmp, images.join(hash))
+    })();
+    if written.is_err() {
+        settle(std::fs::remove_file(&tmp), &tmp);
+    }
+    written
+}
+
+/// Put the images `copy` keeps beside it (in the folder `images`) back into it, so it opens as any
+/// other copy; false when that failed (the copy is left as it was).
+fn join_images(copy: &Path, images: &Path) -> bool {
+    let tmp = copy.with_extension("tmp");
+    let joined = (|| -> Result<bool, String> {
+        let source = BufReader::new(File::open(copy).map_err(|e| e.to_string())?);
+        let mut out = BufWriter::new(create_private(&tmp).map_err(|e| e.to_string())?);
+        if !figcraft_format::join_images_beside(source, |hash| read_image(&images.join(hash)), &mut out).map_err(|e| e.to_string())? {
+            return Ok(false);
+        }
+        out.into_inner().map_err(|e| e.error().to_string())?;
+        std::fs::rename(&tmp, copy).map_err(|e| e.to_string())?;
+        Ok(true)
+    })();
+    match joined {
+        Ok(true) => true,
+        Ok(false) => {
+            settle(std::fs::remove_file(&tmp), &tmp);
+            true
+        }
+        Err(error) => {
+            log::warn!("recovery: can't put the images back into {}: {error}", copy.display());
+            settle(std::fs::remove_file(&tmp), &tmp);
+            false
+        }
+    }
+}
+
+/// The bytes of the image file at `path` (`None` when it can't be read or is larger than an
+/// archive member may be).
+fn read_image(path: &Path) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(path).ok()?.take(figcraft_format::MAX_MEMBER.saturating_add(1)).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= figcraft_format::MAX_MEMBER).then_some(bytes)
+}
+
+/// Create (or cut back) the file at `path`, readable by its owner only on Unix.
+fn create_private(path: &Path) -> std::io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true).mode(0o600);
-        let mut f = opts.open(path)?;
+        let f = opts.open(path)?;
         // `mode` applies to a new file only: one that was there keeps its mode unless set.
         f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        std::io::Write::write_all(&mut f, bytes)
+        Ok(f)
     }
     #[cfg(not(unix))]
     {
-        std::fs::write(path, bytes)
+        File::create(path)
     }
+}
+
+/// Write `bytes` to `path`, created (or cut back) readable by its owner only on Unix.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    create_private(path)?.write_all(bytes)
 }
 
 /// [`recover_all`], for a start that keeps nothing waiting: how many documents came back as
@@ -548,7 +652,8 @@ pub fn recover_all(root: &Path, s: &mut Session) -> Recovered {
             if f.extension().is_some_and(|e| e == "tmp") {
                 // A copy cut off mid-write; the one before it is still there.
                 settle(std::fs::remove_file(f), f);
-            } else {
+            } else if f.extension().is_none_or(|e| e != "figcraft") || join_images(f, &path.join(IMAGES)) {
+                // A copy whose images can't be put back stays as it is, for the next start.
                 open(f, Some(&lock), s);
             }
         }
@@ -559,6 +664,7 @@ pub fn recover_all(root: &Path, s: &mut Session) -> Recovered {
         // Empty now unless a copy couldn't be read, or is kept (its lock held).
         if Arc::strong_count(&lock) == 1 {
             drop(lock);
+            remove_unused_images(&path);
             let lock_file = path.join(LOCK);
             settle(std::fs::remove_file(&lock_file), &lock_file);
             settle(std::fs::remove_dir(&path), &path);
