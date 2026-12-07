@@ -1707,6 +1707,13 @@ fn handle_method(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Re
             in_document(app, p, |s| s.execute("file.export", &params).map_err(|e| e.to_string()))
         }
         "app.quit" => {
+            // With Keep unsaved files when quitting on, unsaved files are kept for the next start
+            // only when their copies were written: when one can't be, the quit is refused and the
+            // files stay open, rather than going without them.
+            let unsaved = app.session.docs.iter().any(|d| figcraft_engine::branches::needs_copy(&app.session, d));
+            if unsaved && app.session.prefs.keep_unsaved && !app.quit_keeps_unsaved() {
+                return Err("app.quit: unsaved files couldn't be kept for the next start (a recovery copy couldn't be written): save them or close them, or turn off pref.keepUnsaved to quit without them".into());
+            }
             app.ui.quit = true;
             ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
             Ok(json!({"ok": true}))

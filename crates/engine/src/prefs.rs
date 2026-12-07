@@ -81,6 +81,10 @@ pub struct Prefs {
     /// The desktop app starts on the Home screen instead of reopening the files open when it last
     /// quit.
     pub start_on_home: bool,
+    /// Quitting the desktop app doesn't ask about unsaved changes: the files that have them are
+    /// kept as recovery copies and open again, still unsaved, at the next start (off: quitting
+    /// asks to save them).
+    pub keep_unsaved: bool,
     /// `figcraft://` invite links open this app (`collab.registerLinks`); `None`: on for installed
     /// builds, off for development builds.
     pub invite_links: Option<bool>,
@@ -257,6 +261,7 @@ impl Default for Prefs {
             ui_scale: 1.0,
             auto_save: false,
             start_on_home: false,
+            keep_unsaved: false,
             invite_links: None,
             plugins: Vec::new(),
             plugin_settings: BTreeMap::new(),

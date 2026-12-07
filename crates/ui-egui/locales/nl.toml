@@ -1130,7 +1130,6 @@ status = "draft — needs native review"
 "Recent" = "Onlangs geopend"
 "Recent files" = "Onlangs geopende bestanden"
 "Recents" = "Onlangs geopend"
-"Recovered {n} unsaved files after the app quit unexpectedly: save them to keep them" = { one = "Na een onverwachte afsluiting van de app is één niet-opgeslagen bestand hersteld: sla het op om het te bewaren", other = "Na een onverwachte afsluiting van de app zijn {n} niet-opgeslagen bestanden hersteld: sla ze op om ze te bewaren" }
 "Rectangle" = "Rechthoek"
 "Rectangles" = "Rechthoeken"
 "Red" = "Rood"
