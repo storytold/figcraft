@@ -72,6 +72,30 @@ fn the_context_menu_offers_go_to_main_for_an_instance() {
     assert!(!has_text(&shapes, "Create component"), "not offered for an instance");
 }
 
+#[test]
+fn the_context_menu_leaves_out_create_component_for_a_component_or_set() {
+    // A component, component set or variant has nothing to create (#892); a plain layer still does.
+    let mut s = Session::new();
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 100, "height": 60, "name": "Button"})).unwrap());
+    let comp = id(&s.execute("component.create", &json!({"ids": [f]})).unwrap());
+    let a = id(&s.execute("frame.create", &json!({"x": 0, "y": 200, "width": 100, "height": 60, "name": "A"})).unwrap());
+    let b = id(&s.execute("frame.create", &json!({"x": 150, "y": 200, "width": 100, "height": 60, "name": "B"})).unwrap());
+    let set = id(&s.execute("component.createSet", &json!({"ids": [a, b]})).unwrap());
+    let variant = s.doc().unwrap().node(set).unwrap().children[0];
+    let plain = id(&s.execute("frame.create", &json!({"x": 0, "y": 400, "width": 100, "height": 60, "name": "Plain"})).unwrap());
+    let mut u = Ui::new(s);
+    u.frame(vec![]);
+    for (what, pick, offered) in [("component", comp, false), ("set", set, false), ("variant", variant, false), ("plain frame", plain, true)] {
+        u.app.ui.context_menu = Some((Pos2::new(700.0, 300.0), vec![pick]));
+        u.frame(vec![]);
+        let shapes = flat(&u.frame_output(vec![]).shapes);
+        assert!(has_text(&shapes, "Copy"), "{what}: the menu is open");
+        assert_eq!(has_text(&shapes, "Create component"), offered, "{what}");
+        u.app.ui.context_menu = None;
+        u.frame(vec![]);
+    }
+}
+
 /// Press Cmd/Ctrl+L on the canvas.
 fn cmd_l(u: &mut Ui) {
     let held = egui::Modifiers { command: true, mac_cmd: cfg!(target_os = "macos"), ctrl: !cfg!(target_os = "macos"), ..egui::Modifiers::NONE };

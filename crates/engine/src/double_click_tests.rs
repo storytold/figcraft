@@ -190,6 +190,17 @@ fn a_double_click_on_an_auto_layout_edge_hugs_and_with_alt_fills() {
     let b = s.doc().unwrap().world_bounds(x).unwrap();
     alt_double_click(&mut s, b.x1, (b.y0 + b.y1) / 2.0, 1.0);
     assert_eq!(sizing(&s, x), (Sizing::Fill, Sizing::Fixed), "a text child fills too");
+    // A plain double-click on the filling text's side edge: Auto width hugs its text, so the
+    // parent stops stretching it, and one undo fills again.
+    let filled = size(&s, x);
+    let b = s.doc().unwrap().world_bounds(x).unwrap();
+    double_click(&mut s, b.x1 - 1.0, (b.y0 + b.y1) / 2.0, 0.0, 1.0);
+    assert_eq!(sizing(&s, x), (Sizing::Hug, Sizing::Hug), "a filling text hugs");
+    assert!(size(&s, x).0 < filled.0, "the text shrinks onto its contents");
+    assert_eq!(editing(&s), None, "not entered");
+    s.undo().unwrap();
+    assert_eq!(sizing(&s, x), (Sizing::Fill, Sizing::Fixed), "one undo fills again");
+    assert_eq!(size(&s, x), filled);
     let r = id_of(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 300, "width": 100, "height": 100}))["id"]).unwrap();
     ex(&mut s, "select.set", json!({"ids": [r]}));
     double_click(&mut s, 99.0, 350.0, 0.0, 1.0);

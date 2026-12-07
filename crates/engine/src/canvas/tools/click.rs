@@ -32,13 +32,20 @@ impl Session {
         let Some(super::Handle::Edge(edge)) = super::handles::handle_at(doc, sel, ev.p(), ev.zoom) else { return Ok(false) };
         let Some(n) = doc.node(id) else { return Ok(false) };
         // Edges run top, right, bottom, left: the odd ones are vertical and size the width. While
-        // the text is being edited, a double-click selects a word instead.
+        // the text is being edited, a double-click selects a word instead. A text that fills its
+        // auto layout parent's width hugs its text too, or the parent would keep stretching it.
+        let fills = n.child_layout.sizing_h == Sizing::Fill;
         if !ev.alt
             && edge % 2 == 1
-            && n.kind.text().is_some_and(|t| t.auto_resize != TextAutoResize::WidthAndHeight)
+            && n.kind.text().is_some_and(|t| t.auto_resize != TextAutoResize::WidthAndHeight || fills)
             && self.ds()?.text_edit.is_none()
         {
-            self.execute("node.set", &json!({"id": id, "props": {"textAutoResize": "widthAndHeight"}}))?;
+            let mut props = serde_json::Map::new();
+            if fills {
+                props.insert("sizingH".to_string(), json!("hug"));
+            }
+            props.insert("textAutoResize".to_string(), json!("widthAndHeight"));
+            self.execute("node.set", &json!({"id": id, "props": props}))?;
             return Ok(true);
         }
         let applies = if ev.alt {
@@ -264,8 +271,10 @@ impl Session {
         }
         d.insert(n, parent, None)?;
         // Edit ▸ Set default properties from a text layer: its fills and font (best effort).
-        if let Some(defaults) = &defaults {
-            let _ = crate::cmd::edit::apply_copied_props("edit.setDefaultProperties", d, id, defaults);
+        if let Some(defaults) = &defaults
+            && let Err(e) = crate::cmd::edit::apply_copied_props("edit.setDefaultProperties", d, id, defaults)
+        {
+            log::warn!("default properties not applied to a new text layer: {e}");
         }
         let line = d.node_mut(id).map_or(14.0, |n| {
             if let Some((w, h)) = figcraft_text::auto_size(n) {

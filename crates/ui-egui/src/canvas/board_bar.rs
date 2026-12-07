@@ -284,6 +284,10 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     if crate::board_connect::shown(app) {
         sel = sel.expand2(vec2(0.0, crate::board_connect::REACH));
     }
+    // Clear of the "+" below an org chart's node too.
+    if crate::mind_handles::below(app) {
+        sel.max.y += crate::board_connect::REACH;
+    }
     let size = vec2(h.width(), 40.0);
     let at = place(sel, size, app.canvas.rect);
     let t = Tokens::get(ctx);
