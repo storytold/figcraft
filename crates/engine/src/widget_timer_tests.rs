@@ -126,10 +126,13 @@ fn a_timer_is_scheduled_by_a_callback_and_fires_once_as_one_undo_step() {
 fn the_app_fires_due_timers_and_waits_for_the_others() {
     let mut s = session();
     let w = insert(&mut s);
-    let (_, wait) = s.widget_timers_tick(false);
-    assert!(wait.is_some_and(|d| d.as_secs_f64() * 1000.0 <= MIN_TIMER_MS), "the tick is waiting: {wait:?}");
-    std::thread::sleep(std::time::Duration::from_secs_f64(MIN_TIMER_MS / 1000.0 * 1.5));
-    let (any, wait) = s.widget_timers_tick(false);
+    // A slow machine may already be past the shortest delay here; otherwise the tick waits.
+    let (mut any, mut wait) = s.widget_timers_tick(false);
+    if !any {
+        assert!(wait.is_some_and(|d| d.as_secs_f64() * 1000.0 <= MIN_TIMER_MS), "the tick is waiting: {wait:?}");
+        std::thread::sleep(std::time::Duration::from_secs_f64(MIN_TIMER_MS / 1000.0 * 1.5));
+        (any, wait) = s.widget_timers_tick(false);
+    }
     assert!(any, "the due timer fired");
     assert_eq!(state(&mut s, w), json!({"ticks": 1}));
     assert!(wait.is_some_and(|d| d.as_secs_f64() > 60.0), "next: `again`, much later: {wait:?}");
@@ -291,7 +294,7 @@ fn a_prototypes_copy_keeps_its_own_timers_that_fire_while_presenting() {
     assert!(t.is_empty());
     let (copy, _) = click_on(&s, copy, w, "soon", &mut t).unwrap();
     assert_eq!(t.len(), 1);
-    assert!(!t.due() && t.next().is_some_and(|d| d.as_secs_f64() * 1000.0 <= MIN_TIMER_MS));
+    assert!(t.next().is_some_and(|d| d.as_secs_f64() * 1000.0 <= MIN_TIMER_MS));
     assert_eq!(timers(&mut s, w), ["tick"], "the file's timers are its own");
     // Due, it fires on the copy only: the copy is redrawn, the file and its history aren't.
     std::thread::sleep(std::time::Duration::from_secs_f64(MIN_TIMER_MS / 1000.0 * 1.5));

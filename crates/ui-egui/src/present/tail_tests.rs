@@ -229,14 +229,18 @@ fn a_widget_without_its_plugin_says_so_and_stays() {
     assert!(toast(&u).is_some_and(|t| t.contains("no plugin")), "{:?}", toast(&u));
 }
 
-/// The test widget's timers' delay (long enough for a few frames to pass first), and a wait that
-/// outlasts it.
+/// The delay of the timer the test widget asks for when it's inserted, and a wait that outlasts
+/// it.
 const TIMER_MS: u64 = 300;
 const PAST_DUE: std::time::Duration = std::time::Duration::from_millis(TIMER_MS * 2);
+/// The delay of the timer a click asks for: long enough for the click's frames and a restart to
+/// pass first, even in a slow (instrumented) build, and a wait that outlasts it.
+const CLICK_TIMER_MS: u64 = 3000;
+const PAST_CLICK_DUE: std::time::Duration = std::time::Duration::from_millis(CLICK_TIMER_MS + 600);
 
-/// A widget plugin with timers (API 10): inserted it shows "one" (n: 1) and asks for timer `d`;
-/// a click on its square `inc` shows "two" (n: 2) and asks for `d` and for `p`, which fires while
-/// presenting; any timer shows "fired" (n: 3).
+/// A widget plugin with timers (API 10): inserted it shows "one" (n: 1) and asks for timer `d`
+/// ([`TIMER_MS`]); a click on its square `inc` shows "two" (n: 2) and asks for `d` and for `p`
+/// ([`CLICK_TIMER_MS`]), which fires while presenting; any timer shows "fired" (n: 3).
 fn timer_module() -> Vec<u8> {
     let look = |n: u32, label: &str| {
         json!({"state": {"n": n}, "root": {"type": "frame", "name": "Ticker", "layout": "horizontal", "gap": 8, "padding": 10, "fill": "#FFFFFF",
@@ -245,7 +249,7 @@ fn timer_module() -> Vec<u8> {
     };
     let (one, two, fired) = (look(1, "one"), look(2, "two"), look(3, "fired"));
     let d = json!({"name": "d", "afterMs": TIMER_MS}).to_string();
-    let p = json!({"name": "p", "afterMs": TIMER_MS, "whilePresenting": true}).to_string();
+    let p = json!({"name": "p", "afterMs": CLICK_TIMER_MS, "whilePresenting": true}).to_string();
     let q = |s: &str| s.replace('"', "\\\"");
     // `"tim` (a timer's event) and `"tar` (a click's), each read as one little-endian i32.
     let wat = format!(
@@ -314,6 +318,12 @@ fn past_due(u: &mut Harness) {
     u.frames(3, Vec::new);
 }
 
+/// Let the timer a click asked for come due too, then draw a few frames.
+fn past_click_due(u: &mut Harness) {
+    std::thread::sleep(PAST_CLICK_DUE);
+    u.frames(3, Vec::new);
+}
+
 #[test]
 fn restarting_the_prototype_drops_the_timers_of_its_run() {
     let (mut u, a) = timer_setup();
@@ -333,7 +343,7 @@ fn restarting_the_prototype_drops_the_timers_of_its_run() {
     let r_key = |pressed| egui::Event::Key { key: egui::Key::R, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
     u.frame(vec![r_key(true), r_key(false)]);
     assert!(u.app.ui.present.as_ref().unwrap().widget_timers.is_empty());
-    past_due(&mut u);
+    past_click_due(&mut u);
     assert_eq!(player(&u), r#"{"n":1}"#, "restarted, and the timer of the run before never fired");
     assert_eq!(state(u.app.session.doc().unwrap(), w), r#"{"n":1}"#, "the file's own timer still waits");
     assert_eq!(toast(&u), None, "no error");
@@ -381,7 +391,7 @@ fn a_widget_clicked_in_the_prototype_keeps_its_presenting_timers_on_the_copy() {
     assert_eq!(player(&u), r#"{"n":2}"#, "the click redrew the prototype's widget");
     let p = u.app.ui.present.as_ref().unwrap();
     assert_eq!(p.widget_timers.len(), 1, "only the timer that fires while presenting is kept for the copy");
-    past_due(&mut u);
+    past_click_due(&mut u);
     assert_eq!(player(&u), r#"{"n":3}"#, "the timer fired on the prototype's copy");
     assert!(u.app.ui.present.as_ref().unwrap().widget_timers.is_empty());
     // The file keeps its own state, and the copy's timers never reach it.
