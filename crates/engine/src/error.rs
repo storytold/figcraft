@@ -52,7 +52,44 @@ impl EngineError {
             e => e,
         }
     }
+
+    /// The refusal this error is, when its reason is one of [`MESSAGES`]: a [`Disabled`] error,
+    /// from a batch's step or not. The UI shows it in its own language by [`Refusal::key`]; the
+    /// error's text (the CLI, MCP and the control channel) stays English.
+    ///
+    /// [`Disabled`]: EngineError::Disabled
+    pub fn refusal(&self) -> Option<Refusal<'_>> {
+        let EngineError::Disabled(command, msg) = self else { return None };
+        let (step, reason) = match msg.strip_prefix("step ").and_then(|m| m.split_once(": ")) {
+            Some((n, rest)) if n.parse::<usize>().is_ok() => (n.parse().ok(), rest),
+            _ => (None, msg.as_str()),
+        };
+        let &(key, english) = MESSAGES.iter().find(|(_, english)| *english == reason)?;
+        Some(Refusal { command, step, key, english })
+    }
 }
+
+/// A refusal [`EngineError::refusal`] recognised: `command` (an id) refused for the reason with
+/// stable key `key` (English text `english`), in batch step `step` if one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Refusal<'a> {
+    pub command: &'a str,
+    pub step: Option<usize>,
+    pub key: &'static str,
+    pub english: &'static str,
+}
+
+/// The engine's refusals the UI translates, by stable key (the UI catalogs' `[engine]` table) with
+/// their English text. A key never changes once given; a reworded refusal keeps its key.
+pub static MESSAGES: &[(&str, &str)] = &[
+    ("board.needsBoard", crate::board::NEEDS_BOARD),
+    ("board.notOnBoards", crate::board::NOT_ON_BOARDS),
+    ("library.readOnly", crate::library::READ_ONLY),
+    ("live.commentOnly", crate::live::COMMENT_ONLY),
+    ("live.publishing", crate::live::PUBLISHING),
+    ("live.viewOnly", crate::live::VIEW_ONLY),
+    ("version.previewReadOnly", crate::PREVIEW_READ_ONLY),
+];
 
 pub type Result<T> = std::result::Result<T, EngineError>;
 

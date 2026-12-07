@@ -236,7 +236,7 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Option<Pos2>, hovered: 
                         if *last_value != Some(value) {
                             match app.session.execute("arrange.spacing", &json!({"ids":drag.ids,key:value,"fromGesture":true})) {
                                 Ok(_) => *last_value = Some(value),
-                                Err(e) => app.toast(e.to_string()),
+                                Err(e) => app.toast(crate::i18n::engine_error(&e)),
                             }
                         }
                     }
@@ -264,7 +264,7 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Option<Pos2>, hovered: 
                                 *target = nearest;
                                 *swap = swapping;
                             }
-                            Err(e) => app.toast(e.to_string()),
+                            Err(e) => app.toast(crate::i18n::engine_error(&e)),
                         }
                     }
                 }

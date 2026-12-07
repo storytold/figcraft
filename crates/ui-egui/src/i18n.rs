@@ -4,7 +4,8 @@
 //! Keys are the English text as written in the code: `tr("Fill")`,
 //! `trf("Delete {name}", &[("name", &name)])`, `trn("{n} layers", count)`. A key a catalog lacks
 //! shows its English text, so the UI never shows a raw key. Command labels are looked up by command
-//! id ([`command`]): ids, the CLI, MCP and the control channel stay English.
+//! id ([`command`]), and the engine's refusals by their stable key ([`engine_error`]): ids, the CLI,
+//! MCP and the control channel stay English.
 
 use std::borrow::Cow;
 use std::fmt::Display;
@@ -51,6 +52,7 @@ struct Tables {
     ui: Vec<(&'static str, Text)>,
     commands: Vec<(&'static str, Text)>,
     menu: Vec<(&'static str, Text)>,
+    engine: Vec<(&'static str, Text)>,
 }
 
 impl Lang {
@@ -70,6 +72,11 @@ impl Lang {
         &self.tables().menu
     }
 
+    /// The engine's refusals by stable key ([`figcraft_engine::MESSAGES`]), sorted.
+    pub fn engine(&'static self) -> &'static [(&'static str, Text)] {
+        &self.tables().engine
+    }
+
     fn tables(&'static self) -> &'static Tables {
         self.tables.get_or_init(|| {
             unpack(self.packed, self.unpacked_len).unwrap_or_else(|| {
@@ -80,14 +87,14 @@ impl Lang {
     }
 }
 
-/// Decode a packed catalog: a whole Brotli stream of exactly `len` bytes, then three tables of
+/// Decode a packed catalog: a whole Brotli stream of exactly `len` bytes, then four tables of
 /// rows (see build.rs `table`). The text lives as long as the program, like the baked-in strings
 /// it replaces.
 fn unpack(packed: &[u8], len: usize) -> Option<Tables> {
     let raw = crate::packed::unpack(packed, len)?;
     let raw: &'static [u8] = Vec::leak(raw);
     let mut at = 0;
-    let mut tables = [Vec::new(), Vec::new(), Vec::new()];
+    let mut tables = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     for rows in &mut tables {
         let count = u32_at(raw, &mut at)?;
         for _ in 0..count {
@@ -106,8 +113,8 @@ fn unpack(packed: &[u8], len: usize) -> Option<Tables> {
             rows.push((key, text));
         }
     }
-    let [ui, commands, menu] = tables;
-    (at == raw.len()).then_some(Tables { ui, commands, menu })
+    let [ui, commands, menu, engine] = tables;
+    (at == raw.len()).then_some(Tables { ui, commands, menu, engine })
 }
 
 fn u32_at(raw: &[u8], at: &mut usize) -> Option<u32> {
@@ -219,7 +226,12 @@ pub fn tr(key: &str) -> &str {
 /// [`tr`] for text that comes from data and may have no catalog entry (an importer's notes, say):
 /// `None` when the catalog doesn't have it.
 pub fn try_tr(key: &str) -> Option<&str> {
-    match lookup(CURRENT.load(Ordering::Relaxed), key)? {
+    try_tr_in(CURRENT.load(Ordering::Relaxed), key)
+}
+
+/// [`try_tr`] in language `lang`.
+fn try_tr_in(lang: usize, key: &str) -> Option<&'static str> {
+    match lookup(lang, key)? {
         Text::Plain(s) | Text::Plural(Forms { other: s, .. }) => Some(s),
     }
 }
@@ -326,6 +338,34 @@ fn fill(text: &str, args: &[(&str, &dyn Display)]) -> String {
     out.push_str(rest);
     out
 }
+
+/// An engine error as the UI shows it (a toast): a refusal with a stable key
+/// ([`EngineError::refusal`](figcraft_engine::EngineError::refusal)) in the current language, its
+/// command id and batch step kept; any other error, and a key no catalog translates, reads the
+/// engine's English. What the CLI, MCP and the control channel return stays `e.to_string()`.
+pub fn engine_error(e: &figcraft_engine::EngineError) -> String {
+    engine_error_in(CURRENT.load(Ordering::Relaxed), e)
+}
+
+/// [`engine_error`] in language `lang`.
+fn engine_error_in(lang: usize, e: &figcraft_engine::EngineError) -> String {
+    let Some(r) = e.refusal() else { return e.to_string() };
+    let tr = |key| try_tr_in(lang, key).unwrap_or(key);
+    let why = match chain(lang).find_map(|l| find(l.engine(), r.key)) {
+        Some(Text::Plain(s) | Text::Plural(Forms { other: s, .. })) => s,
+        None => r.english,
+    };
+    let [refused, at_step] = ENGINE_FRAMES;
+    let why = match r.step {
+        Some(step) => fill(tr(at_step), &[("step", &step), ("why", &why)]),
+        None => why.to_string(),
+    };
+    fill(tr(refused), &[("command", &r.command), ("why", &why)])
+}
+
+/// The UI keys [`engine_error`] puts a refusal's reason in, worded as the engine's English
+/// ([`EngineError::Disabled`](figcraft_engine::EngineError::Disabled) and its batch step).
+const ENGINE_FRAMES: [&str; 2] = ["command `{command}` is not available right now: {why}", "step {step}: {why}"];
 
 /// A command's label in the current language: the catalog's by command id, else `english` (the
 /// engine's label).

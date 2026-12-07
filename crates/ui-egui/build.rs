@@ -57,7 +57,7 @@ fn locales() -> String {
         // A regional catalog ("es-419") overlays its language's ("es"), if there is one.
         let parent = code.split_once('-').and_then(|(base, _)| langs.iter().position(|(c, ..)| c == base)).unwrap_or(0);
         let mut raw = Vec::new();
-        for name in ["ui", "commands", "menu"] {
+        for name in ["ui", "commands", "menu", "engine"] {
             table(&mut raw, path, t.get(name));
         }
         let packed_path = out_dir.join(format!("locale-{code}.br"));
