@@ -533,3 +533,29 @@ fn superscript_and_subscript_survive_a_fig_round_trip() {
     assert_eq!(positions_of(&back, note), before);
     assert_eq!(positions_of(&back, note)[0], none);
 }
+
+/// #2338: a main cached from a library (on a hidden page) keeps its superscript, as the visible
+/// instance of it does.
+#[test]
+fn a_cached_library_main_keeps_its_superscript_with_its_instance() {
+    let (none, sup) = (TextPosition::None, TextPosition::Superscript);
+    let value = rest(vec![
+        node(3, "CANVAS", "Remote library", Some(1), vec![("internalOnly", Kv::Bool(true))]),
+        node(20, "SYMBOL", "Cached note", Some(3), vec![]),
+        node(
+            21,
+            "TEXT",
+            "Mark",
+            Some(20),
+            vec![("fontName", font("Inter")), ("fontSize", Kv::Float(14.0)), ("textData", positioned("a1", &[0, 1], &[(1, "SUPER")]))],
+        ),
+        node(30, "INSTANCE", "Visible note", Some(2), vec![("symbolData", object(vec![("symbolID", guid(20))]))]),
+    ]);
+    assert!(value.get(crate::rest::FIG_LIBRARY_CONTEXTS_FIELD).is_some(), "the main is in the library cache");
+    let doc = import(&value);
+    let main = doc.nodes().find(|n| n.name == "Cached note").unwrap();
+    assert!(doc.library_store().is_some_and(|_| doc.is_remote(main.id)), "the main comes in as a cached library main");
+    let copy = doc.node(doc.nodes().find(|n| n.name == "Visible note").unwrap().id).unwrap().children[0];
+    assert_eq!(positions_of(&doc, main.children[0]), [none, sup], "the cached main");
+    assert_eq!(positions_of(&doc, copy), [none, sup], "its visible instance");
+}

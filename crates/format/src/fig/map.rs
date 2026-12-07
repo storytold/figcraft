@@ -402,7 +402,8 @@ fn text_positions(msg: &Kv, json: &mut Value) {
             }
         }
     };
-    each_tree_layer(json, &mut |layer| apply(layer));
+    // The document and the cached library branches, so a library main keeps what its instances do.
+    each_mapped_layer(json, &mut |layer| apply(layer));
     for d in json.get_mut("styleDefinitions").and_then(Value::as_array_mut).into_iter().flatten() {
         if let Some(node) = d.get_mut("node") {
             apply(node);
