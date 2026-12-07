@@ -105,19 +105,16 @@ fn open_recent_rejects_negative_and_fractional_index() {
 #[test]
 fn every_on_off_setting_shows_its_check_mark() {
     let mut s = Session::new();
-    // The Preferences menu's items, and every preference that is an on/off setting.
-    let menu = crate::catalog::MENU.iter().filter(|m| m.menu == "Preferences").map(|m| m.id);
+    // The Preferences menu's items but Nudge amount… and Preferences…, and every preference that is
+    // an on/off setting: each one turns on and off and its check mark follows.
+    const NOT_TOGGLES: &[&str] = &["pref.nudge", "app.preferences"];
+    let menu = crate::catalog::MENU.iter().filter(|m| m.menu == "Preferences" && !NOT_TOGGLES.contains(&m.id)).map(|m| m.id);
     let prefs = crate::cmd::all_commands().iter().filter(|c| c.id.starts_with("pref.") && c.params.starts_with("{on?")).map(|c| c.id);
-    let ids: Vec<&str> = menu.chain(prefs).chain(["view.autoHideNavBar"]).collect();
-    let mut toggles = 0;
-    for id in ids {
-        let Ok(r) = s.execute(id, &json!({"on": true})) else { continue };
-        let Some(on) = r.get("on").and_then(|v| v.as_bool()) else { continue };
-        assert!(on, "{id} {{on: true}} turns it on");
-        assert_eq!(crate::cmd::view::checked(&s, id), Some(true), "{id} on shows a check mark");
-        s.execute(id, &json!({"on": false})).unwrap();
-        assert_eq!(crate::cmd::view::checked(&s, id), Some(false), "{id} off shows none");
-        toggles += 1;
+    for id in menu.chain(prefs).chain(["view.autoHideNavBar"]) {
+        for on in [true, false] {
+            let r = s.execute(id, &json!({"on": on})).unwrap_or_else(|e| panic!("{id}: {e}"));
+            assert_eq!(r.get("on").and_then(|v| v.as_bool()), Some(on), "{id} {{on: {on}}} sets it");
+            assert_eq!(crate::cmd::view::checked(&s, id), Some(on), "{id} {on}: the check mark follows");
+        }
     }
-    assert!(toggles > 8, "the Preferences menu has on/off settings");
 }
