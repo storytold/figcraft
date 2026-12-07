@@ -45,12 +45,13 @@ fn the_top_left_corner_keeps_its_radius_in_a_4x_render() {
 fn clip_and_hit_tests_follow_the_full_corner() {
     let (d, _, f) = pill();
     let n = d.node(f).unwrap();
-    // (4, 4) is outside a 32 arc but was inside the 18.58 one.
-    assert!(!in_box(n, Point::new(4.0, 4.0)));
+    // (7, 7) is outside the 32 arc (35.4 from its centre) but was inside the 18.58 one (16.4 from
+    // its centre), as is all of the 1 × 1 pixmap there.
+    assert!(!in_box(n, Point::new(7.0, 7.0)));
     assert!(in_box(n, Point::new(12.0, 12.0)));
     assert!(in_box(n, Point::new(3.0, 35.0)), "inside the small bottom-left corner");
     assert!(!in_box(n, Point::new(0.5, 36.8)), "outside it");
-    assert!(!clip_covers(n, Affine::translate((-3.0, -3.0)), (2, 2)));
+    assert!(!clip_covers(n, Affine::translate((-7.0, -7.0)), (1, 1)));
     assert!(clip_covers(n, Affine::translate((-100.0, -10.0)), (20, 20)));
 }
 

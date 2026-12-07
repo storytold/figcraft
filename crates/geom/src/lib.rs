@@ -140,7 +140,7 @@ pub fn styled_rect(width: f64, height: f64, radii: Radii, smoothing: f64, style:
         return path;
     }
     let s = if style.is_round() { bounded(smoothing).clamp(0.0, 1.0) } else { 0.0 };
-    let radii = fit_radii(w, h, radii);
+    let radii = fit_cuts(w, h, fit_radii(w, h, radii), style);
     if radii.iter().all(|r| *r <= 0.0) {
         path.move_to((0.0, 0.0));
         path.line_to((w, 0.0));
@@ -196,6 +196,26 @@ pub fn fit_radii(width: f64, height: f64, radii: Radii) -> Radii {
     let scale = |a: f64, b: f64, side: f64| if a + b > side { side / (a + b) } else { 1.0 };
     let (top, right, bottom, left) = (scale(r[0], r[1], w), scale(r[1], r[2], h), scale(r[2], r[3], w), scale(r[3], r[0], h));
     [r[0] * top.min(left), r[1] * top.min(right), r[2] * right.min(bottom), r[3] * bottom.min(left)]
+}
+
+/// `fit_radii` output for corners of `style` that reach into the shape far enough to meet the
+/// corner diagonally across: a pair of square notches meets once its radii add up to more than
+/// the longer side, a pair of concave quarter circles once they add up to more than the diagonal.
+/// Such a pair is scaled down to just touch. Round corners and chamfers can't cross that way.
+fn fit_cuts(w: f64, h: f64, mut r: Radii, style: CornerStyle) -> Radii {
+    let reach = match style {
+        CornerStyle::Notch => w.max(h),
+        CornerStyle::Concave => w.hypot(h),
+        CornerStyle::Round | CornerStyle::Chamfer => return r,
+    };
+    for (a, b) in [(0, 2), (1, 3)] {
+        let sum = r[a] + r[b];
+        if sum > reach {
+            let k = reach / sum;
+            (r[a], r[b]) = (r[a] * k, r[b] * k);
+        }
+    }
+    r
 }
 
 /// How far along its sides each corner of `fit_radii` output may reach with its smoothing: its

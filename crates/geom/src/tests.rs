@@ -94,6 +94,31 @@ fn a_large_radius_beside_a_small_one_is_drawn_whole() {
 }
 
 #[test]
+fn large_opposite_notches_and_concave_corners_do_not_cross() {
+    // Each pair fits its sides (no neighbours), but reaches past the corner across: the outline
+    // would cross itself, its area the box less more than all of it. Scaled down to touch, the
+    // area is the box less each cut, the cuts apart.
+    let concave_area = |w: f64, h: f64, r: Radii| w * h - PI / 4.0 * r.iter().map(|r| r * r).sum::<f64>();
+    let notch_area = |w: f64, h: f64, r: Radii| w * h - r.iter().map(|r| r * r).sum::<f64>();
+    for (w, h, radii) in [(100.0, 100.0, [80.0, 0.0, 80.0, 0.0]), (100.0, 100.0, [0.0, 90.0, 0.0, 95.0]), (160.0, 60.0, [60.0, 0.0, 60.0, 0.0])] {
+        let notch = styled_rect(w, h, radii, 0.0, CornerStyle::Notch);
+        let concave = styled_rect(w, h, radii, 0.0, CornerStyle::Concave);
+        let (sum, n) = (radii.iter().sum::<f64>(), w.max(h));
+        let notched = radii.map(|r| if sum > n { r * n / sum } else { r });
+        let d = w.hypot(h);
+        let hollowed = radii.map(|r| if sum > d { r * d / sum } else { r });
+        assert!((area(&notch) - notch_area(w, h, notched)).abs() < 1e-6, "notch {w}×{h} {radii:?}: {}", area(&notch));
+        // (A concave corner is one cubic, a little off a quarter circle's area.)
+        assert!((area(&concave) - concave_area(w, h, hollowed)).abs() < 1e-3 * w * h, "concave {w}×{h} {radii:?}: {}", area(&concave));
+    }
+    // Round corners and chamfers that size keep it: they can't cross.
+    let round = rounded_rect(100.0, 100.0, [80.0, 0.0, 80.0, 0.0], 0.0);
+    assert!((area(&round) - (10_000.0 - 2.0 * 6400.0 * (1.0 - PI / 4.0))).abs() < 0.5, "{}", area(&round));
+    let chamfer = styled_rect(100.0, 100.0, [80.0, 0.0, 80.0, 0.0], 0.0, CornerStyle::Chamfer);
+    assert!((area(&chamfer) - (10_000.0 - 6400.0)).abs() < 1e-6, "{}", area(&chamfer));
+}
+
+#[test]
 fn smoothing_stays_in_bounds_and_reduces_area_less_than_sharp() {
     for s in [0.0, 0.3, 0.6, 1.0] {
         let p = rounded_rect(200.0, 120.0, [24.0, 0.0, 40.0, 8.0], s);
