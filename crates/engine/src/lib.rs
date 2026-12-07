@@ -250,6 +250,8 @@ mod board_connected_tests;
 #[cfg(test)]
 mod board_connector_tests;
 #[cfg(test)]
+mod board_emote_tests;
+#[cfg(test)]
 mod board_eraser_tests;
 #[cfg(test)]
 mod board_grid_tests;
@@ -283,6 +285,8 @@ mod board_table_paste_tests;
 mod board_table_size_tests;
 #[cfg(test)]
 mod board_tables_tests;
+#[cfg(test)]
+mod board_tape_tests;
 #[cfg(test)]
 mod board_tests;
 #[cfg(test)]
@@ -671,6 +675,8 @@ mod proto_delay_tests;
 mod proto_html_tests;
 #[cfg(test)]
 mod proto_link_tests;
+#[cfg(test)]
+mod proto_media_tests;
 #[cfg(test)]
 mod proto_multi_tests;
 #[cfg(test)]

@@ -206,7 +206,8 @@ pub static KEYS: &[Binding] = &[
     k(Tools, "tool.marker", &["M"]),
     k(Tools, "tool.highlighter", &["U"]),
     k(Tools, "tool.eraser", &["E"]),
-    k(Tools, "tool.stamp", &["W"]),
+    // Stamps have no key of their own (no free key suits them): the toolbar and Actions reach them.
+    k(Tools, "tool.tape", &["W"]),
     k(Tools, "tool.codeBlock", &["`"]),
     k(Tools, "board.nextSticky", &["Shift+Cmd+Enter"])
         .label("Board: a new sticky beside the selected one, the next shape joined to it, or a mind map node's next sibling")
@@ -368,6 +369,7 @@ pub static GESTURES: &[(Group, &str, &str, &str)] = &[
     (Transform, "Rotate a degree (Shift: 15)", "⌥⌘ ← ↑ → ↓", "Ctrl+Alt+← ↑ → ↓"),
     (Tools, "Place a shape or frame (its tool chosen)", "↵", "Enter"),
     (Tools, "Show and move the placement crosshair (its tool chosen, nothing selected)", "← ↑ → ↓", "← ↑ → ↓"),
+    (Tools, "Board: stamp and emote wheel (let go over one; a tap keeps it open)", "Hold Y", "Hold Y"),
     (Zoom, "Zoom tool: click to zoom in, drag an area", "Hold Z", "Hold Z"),
     (Zoom, "Zoom tool: zoom out", "Hold ⌥Z", "Hold Alt+Z"),
     (Zoom, "Zoom around the pointer", "⌘ scroll", "Ctrl+scroll"),

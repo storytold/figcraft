@@ -150,6 +150,7 @@ impl Presenter {
                     return false;
                 }
                 self.delays_fired.retain(|(id, _)| !doc.is_ancestor(*dest, *id));
+                self.reset_media_in(&doc, *dest);
                 self.overlays.push(OverlayState {
                     id: *dest,
                     position: *position,
@@ -172,6 +173,7 @@ impl Presenter {
                     return false;
                 }
                 self.delays_fired.retain(|(id, _)| !doc.is_ancestor(*dest, *id));
+                self.reset_media_in(&doc, *dest);
                 match self.overlays.last_mut() {
                     Some(o) => {
                         o.id = *dest;
@@ -278,6 +280,7 @@ impl Presenter {
                 }
                 did
             }
+            Action::Video { dest, op, secs } => self.video_action(&doc, *dest, *op, *secs, now),
         }
     }
 
@@ -287,9 +290,10 @@ impl Presenter {
         // and a wake-up for that moment (nothing else draws frames while it shows). egui wakes a
         // display frame before the time asked for, a little earlier still at times: ask that much
         // later, and count a frame due within a few milliseconds as due.
-        let t = (now - self.arrived).max(0.0) + 0.005;
+        let t = self.media_clock(doc, id, now);
         let clock = figcraft_render::images::animation_clock(doc, id, t);
-        if let Some((_, next)) = clock {
+        // A video held still has nothing due.
+        if let Some((_, next)) = clock.filter(|c| c.1.is_finite()) {
             crate::repaint_in(ctx, next + f64::from(ctx.input(|i| i.predicted_dt)));
         }
         (t, clock)
