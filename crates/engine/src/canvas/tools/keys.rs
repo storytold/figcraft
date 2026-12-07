@@ -19,10 +19,6 @@ impl Session {
         if !alt && !cmd && self.guide_key(name, shift)? {
             return Ok(true);
         }
-        // Escape lets go of the cells picked in the selected table before it deselects the table.
-        if name == "Escape" && !shift && !alt && !cmd && self.table_escape() {
-            return Ok(true);
-        }
         crate::shapebuilder::key(self, name)
     }
 
@@ -158,6 +154,10 @@ impl Session {
         }
         if self.tool.tool != ToolId::Move {
             self.set_tool(ToolId::Move);
+            return Ok(());
+        }
+        // Cells picked in the selected table are let go before the table is deselected.
+        if self.table_escape() {
             return Ok(());
         }
         let sel = self.selection();

@@ -171,7 +171,7 @@ fn shift_click_picks_the_range_from_the_first_cell() {
     pick(&mut s, t, (0, 1), true, false);
     assert_eq!(active_cells(&s), [cell_at(&s, t, 0, 1), cell_at(&s, t, 0, 2)]);
     // With nothing picked, a Shift-click picks just its cell.
-    assert!(s.tool_key("Escape", false, false, false).unwrap());
+    s.escape().unwrap();
     pick(&mut s, t, (1, 0), true, false);
     assert_eq!((s.selection().to_vec(), active_cells(&s)), (vec![t], vec![cell_at(&s, t, 1, 0)]));
 }
@@ -205,11 +205,39 @@ fn the_picked_cells_take_a_colour_in_one_undo_step_and_escape_lets_them_go() {
     let filled = |s: &Session, c: NodeId| !s.doc().unwrap().node(c).unwrap().fills.is_empty();
     assert!(picked.iter().all(|c| filled(&s, *c)) && !filled(&s, cell_at(&s, t, 1, 2)));
     // Escape lets them go, and the table stays selected; the next Escape is the usual one.
-    assert!(s.tool_key("Escape", false, false, false).unwrap());
+    s.escape().unwrap();
     assert_eq!((s.selection().to_vec(), active_cells(&s)), (vec![t], vec![]));
-    assert!(!s.tool_key("Escape", false, false, false).unwrap());
+    s.escape().unwrap();
+    assert!(s.selection().is_empty());
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(picked.iter().all(|c| !filled(&s, *c)), "one undo step");
+}
+
+/// Escape during a drag of the table or a row's border cancels the drag, cells picked or not: the
+/// release that follows changes nothing, and the picked cells stay.
+#[test]
+fn escape_cancels_a_drag_before_it_lets_the_picked_cells_go() {
+    let (mut s, t, _) = table();
+    pick(&mut s, t, (0, 0), false, false);
+    pick(&mut s, t, (1, 1), true, false);
+    let picked = active_cells(&s);
+    let ev = |kind, p: Point| PointerEvent::at(kind, p.x, p.y, 1.0);
+    let row = row_height(&s, t, 0);
+    let (cell, border) = (at(&s, t, 1, 2), Point::new(50.0, row));
+    for (from, to) in [(cell, Point::new(300.0, 300.0)), (border, Point::new(50.0, row + 80.0))] {
+        s.pointer(&ev(PointerKind::Down, from)).unwrap();
+        s.pointer(&ev(PointerKind::Move, from.midpoint(to))).unwrap();
+        s.pointer(&ev(PointerKind::Move, to)).unwrap();
+        s.escape().unwrap();
+        s.pointer(&ev(PointerKind::Up, to)).unwrap();
+        let n = s.doc().unwrap().node(t).unwrap();
+        assert_eq!((n.transform.translation().x, n.transform.translation().y), (0.0, 0.0), "the table stays put");
+        assert_eq!(row_height(&s, t, 0), row, "the row keeps its height");
+        assert_eq!((s.selection().to_vec(), active_cells(&s)), (vec![t], picked.clone()));
+    }
+    // With no gesture under way, Escape lets the cells go.
+    s.escape().unwrap();
+    assert_eq!((s.selection().to_vec(), active_cells(&s)), (vec![t], vec![]));
 }
 
 /// Shift or Cmd/Ctrl off the selected table's cells still changes the selection as usual.
