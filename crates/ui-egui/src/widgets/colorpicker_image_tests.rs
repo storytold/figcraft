@@ -312,3 +312,101 @@ fn upload_from_computer_on_a_regions_fill_puts_the_image_in_the_region() {
     assert!(matches!(region.last().map(|p| &p.kind), Some(PaintKind::Image(_))), "{region:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// An image paint in Fit mode with an adjustment, its image held by `s`'s document.
+fn fit_image(s: &mut Session) -> figcraft_color::Paint {
+    let r = s.execute("shape.rectangle", &json!({"x": 0, "y": 400, "width": 20, "height": 20})).unwrap();
+    let id = crate::present_tests::id(&r);
+    let data = base64::engine::general_purpose::STANDARD.encode(png(1));
+    s.execute("image.place", &json!({"data": data, "target": id, "mode": "fit"})).unwrap();
+    s.execute("image.adjust", &json!({"ids": [id], "filters": {"tint": 0.5}})).unwrap();
+    let mut fills = s.doc().unwrap().node(id).unwrap().fills.clone();
+    fills.pop().unwrap()
+}
+
+fn image_of(paint: Option<figcraft_color::Paint>) -> figcraft_color::ImagePaint {
+    match paint.map(|p| p.kind) {
+        Some(PaintKind::Image(img)) => img,
+        other => panic!("not an image: {other:?}"),
+    }
+}
+
+/// The picker for `target` shows the image well like a layer's: a file dropped on it replaces the
+/// image keeping the fill mode and adjustments, as one undo step, with the picker still open; and
+/// Upload from computer does the same.
+fn image_well_replaces(name: &str, mut u: Ui, target: PickerTarget, read: impl Fn(&Ui) -> Option<figcraft_color::Paint>) {
+    u.app.ui.picker = Some(target.clone());
+    for _ in 0..4 {
+        u.frame(vec![]);
+    }
+    let before = image_of(read(&u));
+    assert_eq!(before.scale_mode, ImageScaleMode::Fit);
+    assert!(has_text(&flat(&u.frame_output(vec![]).shapes), "Upload from computer"), "{target:?}: the well shows");
+    let (count, steps) = (layers(&u), u.app.session.undo_depth().0);
+    drop_png(&mut u, None, png(2));
+    let dropped = image_of(read(&u));
+    assert_ne!(dropped.image, before.image, "{target:?}: a new image");
+    assert_eq!((dropped.scale_mode, dropped.filters), (before.scale_mode, before.filters), "{target:?}: its settings stay");
+    assert_eq!(layers(&u), count, "{target:?}: no new layer");
+    assert_eq!(u.app.session.undo_depth().0, steps + 1, "{target:?}: one undo step");
+    assert_eq!(u.app.ui.picker, Some(target.clone()), "the picker stays open");
+
+    let dir = temp_dir(name);
+    let asked = fake_picker(&mut u, Some(png(8)), false, &dir);
+    click_upload(&mut u);
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    let uploaded = image_of(read(&u));
+    assert_ne!(uploaded.image, dropped.image, "{target:?}: uploaded");
+    assert_eq!((uploaded.scale_mode, uploaded.filters), (before.scale_mode, before.filters));
+    assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_text_ranges_image_well_replaces_the_image_keeping_its_settings() {
+    let mut s = Session::new();
+    let paint = fit_image(&mut s);
+    let text = NodeId(s.execute("text.create", &json!({"text": "Hello", "x": 0, "y": 0})).unwrap()["id"].as_u64().unwrap());
+    s.execute("text.style", &json!({"id": text, "start": 0, "end": 3, "textFills": [paint]})).unwrap();
+    s.execute("select.set", &json!({"ids": [text]})).unwrap();
+    let read = move |u: &Ui| super::range_fills(u.app.session.doc().unwrap(), text, 0).and_then(|f| f.into_iter().next());
+    image_well_replaces("text-range", Ui::new(s), PickerTarget::TextRange { id: text, start: 0, end: 3 }, read);
+}
+
+#[test]
+fn a_paint_styles_image_well_replaces_the_image_keeping_its_settings() {
+    let mut s = Session::new();
+    let paint = fit_image(&mut s);
+    let style = s.execute("style.create", &json!({"type": "paint", "name": "Photo", "value": [paint]})).unwrap()["id"].as_str().unwrap().to_string();
+    let target = PickerTarget::Style { id: style.clone(), index: 0 };
+    let read = move |u: &Ui| super::style_paints(u.app.session.doc().unwrap(), &style).and_then(|p| p.into_iter().next());
+    image_well_replaces("style", Ui::new(s), target, read);
+}
+
+/// A Selection colors row lists solid paints: its Image tab shows the placeholder, a file fills
+/// it, and from then on the row's slots hold an image the well replaces like any other.
+#[test]
+fn a_selection_colors_rows_image_well_fills_and_replaces_the_image() {
+    let (mut u, id) = layer(false);
+    u.app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let ds = u.app.session.ds().unwrap();
+    let rows = figcraft_engine::selection_colors::collect(&ds.doc, &ds.selection);
+    let target = PickerTarget::SelectionColor { targets: rows[0].targets.clone(), selection: ds.selection.clone(), document: ds.uid };
+    u.app.ui.picker = Some(target.clone());
+    for _ in 0..4 {
+        u.frame(vec![]);
+    }
+    assert!(!has_text(&flat(&u.frame_output(vec![]).shapes), "Upload from computer"), "a solid row has no well");
+    click_image_tab(&mut u);
+    assert!(has_text(&flat(&u.frame_output(vec![]).shapes), "Upload from computer"), "the placeholder");
+    assert!(super::image_drop_target(&u.app, &u.ctx).is_some(), "the placeholder takes a drop");
+    drop_png(&mut u, None, png(3));
+    assert_eq!(top_image(&u, id, 0).scale_mode, ImageScaleMode::Fill, "the image fills the layer");
+    // Its settings, as the picker's own controls would change them, stay with the next image.
+    let mut fills = u.app.session.doc().unwrap().node(id).unwrap().fills.clone();
+    let PaintKind::Image(img) = &mut fills[0].kind else { panic!("the row's slot holds an image now") };
+    img.scale_mode = ImageScaleMode::Fit;
+    let target = PickerTarget::SelectionColor { targets: rows[0].targets.clone(), selection: vec![id], document: u.app.session.ds().unwrap().uid };
+    u.app.session.execute("selection.setPaint", &json!({"targets": rows[0].targets, "paint": fills[0]})).unwrap();
+    image_well_replaces("selection-colors", u, target, move |u: &Ui| u.app.session.doc().unwrap().node(id).unwrap().fills.first().cloned());
+}
