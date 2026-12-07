@@ -551,7 +551,7 @@ fn button_part(app: &mut FigApp, ui: &mut Ui, (key, label): (&str, &str), (cmd, 
 /// `board.linkPreview` read again in the background, like a paste's.
 fn refresh_part(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Pos2, t: &Tokens) {
     if text_button(ui, (at, REFRESH_W), "bb_refresh_link", tr("Refresh preview"), t)
-        && let Err(e) = app.session.start_background("board.linkPreview", json!({"id": id}))
+        && let Err(e) = app.session.start_background_each("board.linkPreview", json!({"id": id}))
     {
         app.failed("board.linkPreview", &e);
     }

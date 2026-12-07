@@ -304,6 +304,40 @@ fn a_background_refresh_changes_the_card_once_its_picture_is_read() {
     assert_eq!(node(&s, c), before);
 }
 
+#[test]
+fn refreshing_two_cards_at_once_updates_both() {
+    let (a, b) = ("https://example.com/a", "https://example.com/b");
+    let (mut s, web) = online([page(a, "text/html", b"<title>A old</title>"), page(b, "text/html", b"<title>B old</title>")]);
+    let (ca, cb) = (card(&mut s, a), card(&mut s, b));
+    web.lock().unwrap().pages.extend([page(a, "text/html", b"<title>A new</title>"), page(b, "text/html", b"<title>B new</title>")]);
+    web.lock().unwrap().hold = true;
+
+    // Both refreshes go out before either page answers; neither drops the other.
+    for c in [ca, cb] {
+        assert_eq!(s.start_background_each("board.linkPreview", json!({"id": c})).unwrap(), None);
+    }
+    assert!(s.waiting_for("board.linkPreview"));
+    assert_eq!(answer(&mut s, &web), 2, "one page read for each card");
+    let mut done = 0;
+    while let Some((cmd, r)) = s.take_background_done() {
+        assert_eq!(cmd, "board.linkPreview");
+        r.unwrap();
+        done += 1;
+    }
+    assert_eq!(done, 2);
+    assert_eq!(shown(&s, ca).0, ["A new", "example.com"]);
+    assert_eq!(shown(&s, cb).0, ["B new", "example.com"]);
+    assert!(!s.waiting_for("board.linkPreview"));
+
+    // The same card refreshed again while waiting replaces its own read, not the other card's.
+    s.start_background_each("board.linkPreview", json!({"id": ca})).unwrap();
+    s.start_background_each("board.linkPreview", json!({"id": cb})).unwrap();
+    s.start_background_each("board.linkPreview", json!({"id": ca})).unwrap();
+    assert_eq!(answer(&mut s, &web), 3, "three reads went out");
+    let finished = std::iter::from_fn(|| s.take_background_done()).count();
+    assert_eq!(finished, 2, "the first read of card A is dropped, card B's is kept");
+}
+
 /// Keeps what is logged, so a test can check what the engine lets out.
 struct Captured(Mutex<Vec<(std::thread::ThreadId, String)>>);
 
