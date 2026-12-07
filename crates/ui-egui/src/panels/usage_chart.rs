@@ -1,7 +1,8 @@
 //! Show usage's chart of one component's, style's or variable's insertions and detachments week by
 //! week over the period chosen: one column a week, insertions rising above a middle line and
 //! detachments hanging below it. Its top line is the key; pointing at a week (or stepping through
-//! the weeks with ← and → while the chart has the keyboard) puts that week's counts there instead.
+//! the weeks with ← and → while the chart has the keyboard) shows a label over it with the week's
+//! first day and both counts, wrapped rather than cut short.
 //! A history with nothing in it shows a line saying so instead of an empty chart.
 
 use egui::{Align2, CornerRadius, Id, Key, Rect, Sense, Stroke, Ui, pos2, vec2};
@@ -120,26 +121,37 @@ pub(crate) fn chart(ui: &mut Ui, w: f32, id: Id, name: &str, weeks: &[Week]) {
         }
     }
 
-    // The top line: the week pointed at, or the key.
+    // The top line: the key.
     let top = r.min.y + 8.0;
     let font = regular(10.0);
+    let mut x = r.min.x + PAD;
+    for (label, color, above) in [(tr("Inserted"), t.accent, true), (tr("Detached"), t.danger, false)] {
+        // The key's swatch sits above or below a short line, as its bars do.
+        painter.line_segment([pos2(x, top), pos2(x + 8.0, top)], Stroke::new(1.0, t.border_strong));
+        let (y0, y1) = if above { (top - 4.0, top) } else { (top, top + 4.0) };
+        painter.rect_filled(Rect::from_min_max(pos2(x + 2.0, y0), pos2(x + 6.0, y1)), CornerRadius::ZERO, color);
+        let g = painter.text(pos2(x + 12.0, top), Align2::LEFT_CENTER, label, font.clone(), t.text_secondary);
+        x = g.max.x + 12.0;
+    }
     let described = shown.and_then(|i| weeks.get(i)).map(week_label);
     if let Some(text) = &described {
-        let fit = crate::widgets::elide_font(ui, text, w - PAD * 2.0, font.clone());
-        painter.text(pos2(r.min.x + PAD, top), Align2::LEFT_CENTER, fit, font, t.text);
-    } else {
-        let mut x = r.min.x + PAD;
-        for (label, color, above) in [(tr("Inserted"), t.accent, true), (tr("Detached"), t.danger, false)] {
-            // The key's swatch sits above or below a short line, as its bars do.
-            painter.line_segment([pos2(x, top), pos2(x + 8.0, top)], Stroke::new(1.0, t.border_strong));
-            let (y0, y1) = if above { (top - 4.0, top) } else { (top, top + 4.0) };
-            painter.rect_filled(Rect::from_min_max(pos2(x + 2.0, y0), pos2(x + 6.0, y1)), CornerRadius::ZERO, color);
-            let g = painter.text(pos2(x + 12.0, top), Align2::LEFT_CENTER, label, font.clone(), t.text_secondary);
-            x = g.max.x + 12.0;
-        }
+        week_tip(ui, id, Rect::from_min_max(r.min + vec2(PAD, 0.0), pos2(r.max.x - PAD, plot.min.y - 1.0)), text);
     }
     crate::a11y::image(&resp, &trf("{name}: insertions and detachments by week", &[("name", &name)]));
     if let Some(text) = &described {
         crate::a11y::describe(&resp, text);
     }
+}
+
+/// The label of the week shown, whole: wrapped to the width of `over` (the chart's top line) and
+/// drawn above the panel, its bottom on `over`'s, so neither count is ever cut off.
+fn week_tip(ui: &Ui, id: Id, over: Rect, text: &str) {
+    let t = Tokens::get(ui.ctx());
+    let inset = vec2(6.0, 3.0);
+    let galley = ui.painter().layout(text.to_string(), regular(10.0), t.menu_text, (over.width() - inset.x * 2.0).max(20.0));
+    let size = galley.size() + inset * 2.0;
+    let box_ = Rect::from_min_size(pos2(over.min.x, over.max.y - size.y), size);
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, id.with("week_tip")));
+    painter.rect(box_, CornerRadius::same(4), t.menu, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+    painter.galley(box_.min + inset, galley, t.menu_text);
 }
