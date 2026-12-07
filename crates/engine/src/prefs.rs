@@ -177,6 +177,12 @@ pub struct Prefs {
     /// same key from the saved preferences.
     #[serde(skip_serializing_if = "is_default_agents", deserialize_with = "read_agents")]
     pub agents: AgentSettings,
+    /// The collaboration servers agents in the open window may reach (`pref.agents`
+    /// `allowedServers`, the AI agents page of Preferences), as `--automation-allow-server` gives
+    /// them to `figcraft-cli mcp`: `ws://` or `wss://` addresses, never with a key. Empty: agents
+    /// reach no server.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub agent_servers: Vec<String>,
 }
 
 /// The agent settings every Craft app saves (camelCase: `controlPort`, `readRoot`, `writeRoot`,
@@ -247,6 +253,7 @@ impl Default for Prefs {
             team_libraries: Vec::new(),
             shortcuts: BTreeMap::new(),
             agents: AgentSettings::default(),
+            agent_servers: Vec::new(),
         }
     }
 }

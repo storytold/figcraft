@@ -327,6 +327,10 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     if crate::board_connect::shown(app) {
         sel = sel.expand2(vec2(0.0, crate::board_connect::REACH));
     }
+    // Clear of the "+" below an org chart's node too.
+    if crate::mind_handles::below(app) {
+        sel.max.y += crate::board_connect::REACH;
+    }
     let size = vec2(h.width(), 40.0);
     let at = place(sel, size, app.canvas.rect);
     let t = Tokens::get(ctx);
@@ -375,9 +379,9 @@ pub(crate) fn bar(ui: &mut Ui, size: egui::Vec2, t: &Tokens) -> Rect {
     let (rect, _) = ui.allocate_exact_size(size, Sense::click());
     a11y::container_bounds(ui, rect);
     let p = ui.painter();
-    p.rect_filled(rect.expand(2.0).translate(vec2(0.0, 1.0)), CornerRadius::same(12), Color32::from_black_alpha(18));
-    p.rect_filled(rect, CornerRadius::same(10), t.panel);
-    p.rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, t.border), StrokeKind::Inside);
+    p.rect_filled(rect.expand(2.0).translate(vec2(0.0, 1.0)), CornerRadius::same(crate::theme::PANEL_RADIUS + 2), Color32::from_black_alpha(18));
+    p.rect_filled(rect, CornerRadius::same(crate::theme::PANEL_RADIUS), t.panel);
+    p.rect_stroke(rect, CornerRadius::same(crate::theme::PANEL_RADIUS), Stroke::new(1.0, t.border), StrokeKind::Inside);
     rect
 }
 
@@ -409,7 +413,7 @@ fn color_part(app: &mut FigApp, ui: &mut Ui, mut x: f32, cy: f32, t: &Tokens, li
         app.picker_control(crate::colorpicker::PickerTarget::Paint { fills: false, index: 0, ids: ids.to_vec() }, &resp);
         x += SWATCH + GAP;
     }
-    divider(ui, t, x, cy)
+    divider(x)
 }
 
 /// A small colour wheel: the button for any colour.
@@ -463,7 +467,7 @@ fn shape_part(app: &mut FigApp, ui: &mut Ui, shape: BoardShape, at: Pos2, t: &To
             }
         });
     });
-    divider(ui, t, at.x + CELL + 12.0 + GAP, at.y)
+    divider(at.x + CELL + 12.0 + GAP)
 }
 
 /// The text sizes from `x` (`board.setStyle {fontSize}`); where the next part starts.
@@ -481,7 +485,7 @@ fn size_part(app: &mut FigApp, ui: &mut Ui, mut x: f32, cy: f32, t: &Tokens) -> 
         }
         x += CELL + 2.0;
     }
-    divider(ui, t, x, cy)
+    divider(x)
 }
 
 /// A sticky size's name as the UI says it (`None` when no entry has that size).
@@ -510,7 +514,7 @@ fn sticky_size_part(app: &mut FigApp, ui: &mut Ui, size: f64, at: Pos2, t: &Toke
             }
         }
     });
-    divider(ui, t, at.x + STICKY_W, at.y)
+    divider(at.x + STICKY_W)
 }
 
 /// The code language menu at `at` (its left edge and middle), showing `language`:
@@ -526,7 +530,7 @@ fn language_part(app: &mut FigApp, ui: &mut Ui, language: CodeLanguage, at: Pos2
             }
         }
     });
-    divider(ui, t, at.x + LANGUAGE_W, at.y)
+    divider(at.x + LANGUAGE_W)
 }
 
 /// A text button of the bar at `at` (its left edge and middle), named `label`: runs `cmd` with
@@ -572,7 +576,7 @@ fn tape_part(app: &mut FigApp, ui: &mut Ui, pattern: TapePattern, ids: &[NodeId]
             ui.close();
         }
     });
-    divider(ui, t, at.x + TAPE_W, at.y)
+    divider(at.x + TAPE_W)
 }
 
 /// The mind map layout menu at `at` (its left edge and middle), showing the sides `sides` the map
@@ -594,7 +598,7 @@ fn mind_part(app: &mut FigApp, ui: &mut Ui, sides: MindSides, at: Pos2, t: &Toke
             ui.close();
         }
     });
-    divider(ui, t, at.x + MIND_W, at.y)
+    divider(at.x + MIND_W)
 }
 
 /// A menu button of the bar at `at` (its left edge and middle) and that wide, named `tip` on hover
@@ -641,7 +645,7 @@ fn line_part(app: &mut FigApp, ui: &mut Ui, line: &Line, at: Pos2, t: &Tokens) {
             }
             x += CELL + 2.0;
         }
-        x = divider(ui, t, x - 2.0, at.y);
+        x = divider(x - 2.0);
     }
     // Each end's menu sits on the side where that end lies on the canvas, so the left menu sets
     // the left end whichever way the connector was drawn (#1744).
@@ -650,7 +654,7 @@ fn line_part(app: &mut FigApp, ui: &mut Ui, line: &Line, at: Pos2, t: &Tokens) {
         cap_menu(app, ui, t, pos2(x, at.y), start, cap, i == 0);
         x += CAP_W + 2.0;
     }
-    x = divider(ui, t, x - 2.0, at.y);
+    x = divider(x - 2.0);
     style_menu(app, ui, t, pos2(x, at.y), line);
 }
 
@@ -734,9 +738,9 @@ fn style_menu(app: &mut FigApp, ui: &mut Ui, t: &Tokens, at: Pos2, line: &Line) 
     });
 }
 
-/// A thin separator after `x`; where the next part starts.
-pub(crate) fn divider(ui: &Ui, t: &Tokens, x: f32, cy: f32) -> f32 {
-    ui.painter().line_segment([pos2(x + 2.0, cy - 10.0), pos2(x + 2.0, cy + 10.0)], Stroke::new(1.0, t.border));
+/// The gap between two parts of a bar after `x`; where the next part starts. No line is drawn in
+/// it: the space alone sets the parts apart (#543).
+pub(crate) fn divider(x: f32) -> f32 {
     x + 8.0
 }
 

@@ -48,6 +48,9 @@ pub fn specs() -> Vec<CommandSpec> {
             false,
             |s, p| {
                 // Everything is checked before the tool keeps a choice, so a refused call changes nothing.
+                if matches!(s.tool.gesture, Gesture::Tape { .. }) {
+                    return Err(bad("tool.tape", "a strip is being laid: let go of it first"));
+                }
                 let pattern = string(p, "pattern").map(|v| pattern_of("tool.tape", &v)).transpose()?;
                 if pattern == Some(TapePattern::Image) {
                     return Err(bad("tool.tape", "a picture goes on with `board.tape` or `board.setTapePattern`"));
@@ -251,16 +254,35 @@ fn span(ev: &PointerEvent, start: Point) -> (Point, Point) {
 impl Session {
     /// The tape tool pressed: the strip shows as it will be laid while it is dragged out.
     pub(crate) fn tape_down(&mut self, ev: &PointerEvent) -> Result<()> {
-        self.tool.gesture = Gesture::Tape { start: ev.p() };
+        self.tool.gesture = Gesture::Tape { start: ev.p(), preview: None };
         self.begin_interaction("Washi tape")?;
         self.tape_drag(ev, ev.p())
     }
 
     pub(crate) fn tape_drag(&mut self, ev: &PointerEvent, start: Point) -> Result<()> {
-        self.tool.gesture = Gesture::Tape { start };
         let (a, b) = span(ev, start);
         let (page, pattern, color) = (self.page()?, self.tool.board.tape, self.tool.board.tape_color);
-        self.preview(|d, _| make(d, page, a, b, pattern, color, None).map(|_| ()))
+        let mut shown = None;
+        let res = self.preview(|d, _| make(d, page, a, b, pattern, color, None).map(|id| shown = Some(id)));
+        self.tool.gesture = Gesture::Tape { start, preview: shown };
+        res
+    }
+
+    /// The tool changes before the strip is laid: only the strip shown while it was dragged goes.
+    /// What was done meanwhile (a command run during the drag) stays, as one undo step.
+    pub(crate) fn tape_abandon(&mut self) -> Result<()> {
+        let Gesture::Tape { preview, .. } = std::mem::take(&mut self.tool.gesture) else { return Ok(()) };
+        let ds = self.ds_mut()?;
+        if ds.interaction.is_none() {
+            return Ok(());
+        }
+        if let Some(id) = preview
+            && ds.doc.node(id).is_some()
+        {
+            ds.doc_mut().remove(id)?;
+            ds.clean_selection();
+        }
+        self.commit_interaction()
     }
 
     /// Let go: the preview goes and `board.tape` lays the strip, one undo step. Strips go on one

@@ -65,13 +65,31 @@ pub(crate) fn apply_kept(prefs: &crate::Prefs, v: &mut ViewState) {
     }
 }
 
-/// Whether the View menu's toggle `id` is on (the menus show a check mark); `None` for a command
+/// Reads one of the preferences' on/off settings.
+type PrefRead = fn(&crate::Prefs) -> bool;
+
+/// The preferences' on/off settings, read for the menus' check marks.
+const PREF_TOGGLES: &[(&str, PrefRead)] = &[
+    ("view.autoHideNavBar", |p| p.nav_bar_auto_hide),
+    ("pref.keepTool", |p| p.keep_tool),
+    ("pref.highlightHover", |p| p.highlight_on_hover),
+    ("pref.renameDuplicates", |p| p.rename_duplicates),
+    ("pref.showDimensions", |p| p.show_dimensions),
+    ("pref.numberKeysOpacity", |p| p.number_keys_opacity),
+    ("pref.liveDrag", |p| p.live_drag),
+    ("pref.scrollWheelZoom", |p| p.scroll_wheel_zoom),
+    ("pref.invertZoom", |p| p.invert_zoom),
+    ("pref.wheelStepsFields", |p| p.wheel_steps_fields),
+    ("pref.reduceMotion", |p| p.reduce_motion),
+    ("pref.autoSave", |p| p.auto_save),
+    ("pref.startOnHome", |p| p.start_on_home),
+];
+
+/// Whether the View or Preferences menu's toggle `id` is on (the menus show a check mark); `None` for a command
 /// that isn't one.
 pub fn checked(s: &Session, id: &str) -> Option<bool> {
-    match id {
-        "view.autoHideNavBar" => return Some(s.prefs.nav_bar_auto_hide),
-        "pref.liveDrag" => return Some(s.prefs.live_drag),
-        _ => {}
+    if let Some((_, on)) = PREF_TOGGLES.iter().find(|(k, _)| *k == id) {
+        return Some(on(&s.prefs));
     }
     let mut v = s.ds().ok()?.view.clone();
     if id == "view.pixelPreview" {
@@ -232,12 +250,23 @@ fn pref(s: &mut Session, p: &Value, f: fn(&mut crate::Prefs) -> &mut bool) -> Re
     Ok(json!({"on": *slot}))
 }
 
+/// Whether `url` is a server address the preferences keep: `ws://` or `wss://`, without a query or
+/// key (they are saved as text) and nothing a link could hide.
+fn server_address(url: &str) -> bool {
+    (url.starts_with("ws://") || url.starts_with("wss://"))
+        && url.len() <= 500
+        && !url.contains(|c: char| c.is_whitespace() || c.is_control() || c == '?' || c == '#')
+}
+
+/// The most servers agents may be allowed to reach.
+const MAX_AGENT_SERVERS: usize = 32;
+
 /// `pref.agents`: the agent settings, changed by the keys given. A request confined to automation
 /// roots (every agent's request in the open window is) may read them but not change them: widening
-/// its own folders is the person's choice.
+/// its own folders or servers is the person's choice.
 fn pref_agents(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "pref.agents";
-    const KEYS: [&str; 4] = ["controlPort", "readRoot", "writeRoot", "whenAppClosed"];
+    const KEYS: [&str; 5] = ["controlPort", "readRoot", "writeRoot", "whenAppClosed", "allowedServers"];
     let given = match p {
         Value::Null => serde_json::Map::new(),
         Value::Object(o) => o.clone(),
@@ -267,15 +296,39 @@ fn pref_agents(s: &mut Session, p: &Value) -> Result<Value> {
             .and_then(crate::WhenAppClosed::parse)
             .ok_or_else(|| bad(CMD, format!("whenAppClosed is one of {}", crate::WhenAppClosed::NAMES.join(", "))))?;
     }
-    if next != s.prefs.agents {
+    let mut servers = s.prefs.agent_servers.clone();
+    if let Some(v) = given.get("allowedServers") {
+        const WHAT: &str = "allowedServers is a list of ws:// or wss:// server addresses without a query or key";
+        let list = v.as_array().filter(|l| l.len() <= MAX_AGENT_SERVERS).ok_or_else(|| bad(CMD, WHAT))?;
+        servers = Vec::with_capacity(list.len());
+        for (i, v) in list.iter().enumerate() {
+            // Lowercased only for the check: the scheme reads in any case, as `--automation-allow-server` reads it.
+            let url = v.as_str().map(str::trim).filter(|u| server_address(&u.to_ascii_lowercase())).ok_or_else(|| bad(CMD, WHAT))?;
+            // Read as the allowlist reads it, so a host or port it can't use is refused now, not kept unmatched.
+            match figcraft_collab::address::Address::split(url) {
+                Err(why) => return Err(bad(CMD, format!("allowedServers entry {}: {why}", i + 1))),
+                Ok(a) if !figcraft_collab::address::safe_path(a.path) => {
+                    return Err(bad(CMD, format!("allowedServers entry {}: the address's path has a `.` or `..` part", i + 1)));
+                }
+                Ok(_) => {}
+            }
+            if !servers.iter().any(|kept| kept == url) {
+                servers.push(url.to_string());
+            }
+        }
+    }
+    if next != s.prefs.agents || servers != s.prefs.agent_servers {
         if crate::file_access::current().is_some() {
             return Err(bad(CMD, "agents can't change the agent settings: the person sets them in Preferences"));
         }
         s.prefs.agents = next;
+        s.prefs.agent_servers = servers;
         // Kept at once: `figcraft-cli mcp` reads them from the saved preferences.
         s.prefs_unsaved = true;
     }
-    serde_json::to_value(&s.prefs.agents).map_err(|e| bad(CMD, e.to_string()))
+    let mut answer = serde_json::to_value(&s.prefs.agents).map_err(|e| bad(CMD, e.to_string()))?;
+    answer["allowedServers"] = json!(s.prefs.agent_servers);
+    Ok(answer)
 }
 
 /// Switch the tool, unless the file is read-only and this tool needs editing.
@@ -332,9 +385,7 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         spec!("view.zoomSelection", "Zoom to selection", "{}", false, |s, _| {
             let ds = s.ds_mut()?;
-            if let Some(b) = ds.doc.bounds_of(&ds.selection) {
-                ds.view.fit_selection(b, 256.0);
-            }
+            ds.zoom_to_selection();
             Ok(json!({"zoom": ds.view.zoom}))
         }),
         spec!(
@@ -590,10 +641,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     None => crate::live::DEFAULT_SERVER.to_string(),
                     Some(_) => req_string(CMD, p, "url")?.trim().to_string(),
                 };
-                let web_socket = url.starts_with("ws://") || url.starts_with("wss://");
-                if !url.is_empty()
-                    && (!web_socket || url.len() > 500 || url.contains(|c: char| c.is_whitespace() || c.is_control() || c == '?' || c == '#'))
-                {
+                if !url.is_empty() && !server_address(&url) {
                     return Err(bad(
                         CMD,
                         "the server's address is ws://host:port/ or wss://host/path/, without a key (it is saved with your preferences)",
@@ -606,7 +654,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "pref.agents",
             "Agent settings",
-            "{controlPort?: 0-65535 (0: any free port), readRoot?: folder agents open files from (empty: the agent folder), writeRoot?: folder agents save to (empty: the agent folder), whenAppClosed?: launch|headless|error} → the agent settings: what agents the ArtCraft Launcher's switch lets into the open window may do; only the person changes them, never a request confined to automation roots (an agent's)",
+            "{controlPort?: 0-65535 (0: any free port), readRoot?: folder agents open files from (empty: the agent folder), writeRoot?: folder agents save to (empty: the agent folder), whenAppClosed?: launch|headless|error, allowedServers?: [ws://host:port/ or wss://host/path/ (no query or key; empty: agents reach no server)]} → the agent settings: what agents the ArtCraft Launcher's switch lets into the open window may do; only the person changes them, never a request confined to automation roots (an agent's)",
             false,
             pref_agents
         ),
@@ -812,6 +860,38 @@ mod pref_agents_tests {
         assert!(s.execute("pref.agents", &json!({"controlPort": 70000})).is_err());
         assert!(s.execute("pref.agents", &json!({"allowAgentControl": false})).is_err(), "not one of the settings it takes");
         assert_eq!(s.prefs.agents.write_root, "/work", "a refused change leaves the settings as they were");
+    }
+
+    // The servers agents may reach are the person's too, and never carry a key.
+    #[test]
+    fn only_the_person_allows_servers_and_never_with_a_key() {
+        let mut s = Session::new();
+        let agent = Arc::new(Roots::none());
+        let servers = json!({"allowedServers": ["wss://figcraft.example.com/"]});
+        assert!(confined(Some(&agent), || s.execute("pref.agents", &servers)).is_err(), "an agent can't allow a server");
+        assert!(s.prefs.agent_servers.is_empty());
+
+        let set = s.execute("pref.agents", &servers).unwrap();
+        assert_eq!(set["allowedServers"], json!(["wss://figcraft.example.com/"]));
+        for bad in [
+            json!(["wss://figcraft.example.com/?key=secret"]),
+            json!(["https://figcraft.example.com/"]),
+            json!("wss://a/"),
+            json!([5]),
+            json!(["wss://"]),
+            json!(["wss://figcraft.example.com:0/"]),
+            json!(["wss://figcraft.example.com/team/../shared/"]),
+            json!(["ws://bad_host/"]),
+        ] {
+            assert!(s.execute("pref.agents", &json!({"allowedServers": bad})).is_err(), "{bad} is refused");
+        }
+        assert_eq!(s.prefs.agent_servers, ["wss://figcraft.example.com/"], "a refused list leaves the one before");
+        assert!(s.execute("pref.agents", &json!({"allowedServers": ["WSS://figcraft.example.com/"]})).is_ok(), "the scheme in any case");
+        assert!(
+            s.execute("pref.agents", &json!({"allowedServers": ["wss://figcraft.example.com/team/v1.2/"]})).is_ok(),
+            "a dot inside a part is fine"
+        );
+        assert!(s.execute("pref.agents", &json!({"allowedServers": []})).unwrap()["allowedServers"].as_array().unwrap().is_empty());
     }
 
     // A hand-edited agents entry that doesn't read costs only itself, not the other preferences.

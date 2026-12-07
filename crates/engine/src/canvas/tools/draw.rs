@@ -112,7 +112,9 @@ impl Session {
             }
             if let Some(d) = &defaults {
                 // Best effort: a default the shape can't take leaves it as drawn.
-                let _ = crate::cmd::edit::apply_copied_props("edit.setDefaultProperties", doc, nid, d);
+                if let Err(e) = crate::cmd::edit::apply_copied_props("edit.setDefaultProperties", doc, nid, d) {
+                    log::warn!("default properties not applied to a new shape: {e}");
+                }
             }
             *sel = vec![nid];
             created = Some(nid);
@@ -129,7 +131,9 @@ impl Session {
         if matches!(&self.tool.gesture, Gesture::Move { moved: true, duplicate, .. } if *duplicate != ev.alt) {
             self.drag(ev)?;
         }
+        // A mind map node's drag lands on its own; nothing is left to release then.
         let g = std::mem::take(&mut self.tool.gesture);
+        let g = self.mind_release(g, ev.p())?;
         self.table_release(ev);
         self.tool.overlay.marquee = None;
         self.tool.overlay.guides.clear();
@@ -262,7 +266,7 @@ impl Session {
                 self.pencil_finish(&points, &pressure)?;
             }
             Gesture::Connect { from, start } => self.connect_up(ev, from, start)?,
-            Gesture::Tape { start } => self.tape_up(ev, start)?,
+            Gesture::Tape { start, .. } => self.tape_up(ev, start)?,
             Gesture::Erase { .. } => self.erase_up()?,
             Gesture::InkLasso { points } => self.ink_lasso_up(ev, points)?,
             Gesture::Reattach { id, from, start } => self.reattach_up(ev, id, from, start)?,

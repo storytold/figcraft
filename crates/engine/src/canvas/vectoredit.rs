@@ -117,6 +117,8 @@ pub struct VectorEdit {
     /// The other layers in edit mode (several vectors edited at once), each with its own points.
     pub others: Vec<EditPart>,
     pub tool: VTool,
+    /// Rotation of the selection's canvas box in page space, in counter-clockwise degrees.
+    pub(crate) box_angle: f64,
     /// Pen: the point the next click continues from.
     pub anchor: Option<usize>,
     /// Pen: the outgoing handle dragged out of `anchor`, used by the next segment.
@@ -165,6 +167,7 @@ impl VectorEdit {
             handles: vec![],
             others: vec![],
             tool: VTool::Move,
+            box_angle: 0.0,
             anchor: None,
             pen_out: None,
             width_point: None,
@@ -225,8 +228,12 @@ impl VectorEdit {
     /// longer vectors. False when the active layer is.
     pub fn clamp_doc(&mut self, doc: &Document) -> bool {
         let Some(net) = network(doc, self.id) else { return false };
+        let parts = (self.box_angle != 0.0).then(|| self.box_selection());
         self.clamp(net);
         self.others.retain_mut(|o| network(doc, o.id).map(|n| o.clamp(n)).is_some());
+        if parts.is_some_and(|parts| parts != self.box_selection()) {
+            self.box_angle = 0.0;
+        }
         true
     }
 
@@ -235,6 +242,14 @@ impl VectorEdit {
         std::iter::once(EditPart { id: self.id, vertices: self.vertices.clone(), segments: self.segments.clone() })
             .chain(self.others.clone())
             .collect()
+    }
+
+    /// The same point selection can have a different active layer.
+    fn box_selection(&self) -> Vec<EditPart> {
+        let mut parts = self.parts();
+        parts.retain(|part| !part.is_empty());
+        parts.sort_unstable_by_key(|part| part.id);
+        parts
     }
 
     /// Whether `id` is one of the edited layers.
@@ -267,6 +282,7 @@ impl VectorEdit {
 
     /// Clear the points, segments, handles and regions selected in every layer.
     pub fn clear_selection(&mut self) {
+        self.box_angle = 0.0;
         self.vertices.clear();
         self.segments.clear();
         self.handles.clear();
@@ -317,6 +333,9 @@ pub struct HandleLine {
 pub struct EditOverlay {
     /// Cubic control points per segment.
     pub segments: Vec<[[f64; 2]; 4]>,
+    /// The straight edge across each open fill loop's gap, from its end to its start: the fill
+    /// closes the loop there (a cut leaves its pieces filled), so the outline is drawn closed (#3104).
+    pub fill_edges: Vec<[[f64; 2]; 2]>,
     pub vertices: Vec<[f64; 2]>,
     pub handles: Vec<HandleLine>,
     pub selected_vertices: Vec<usize>,
@@ -351,6 +370,9 @@ pub fn ensure_vector(doc: &mut Document, id: NodeId) -> Result<()> {
         node.stroke.align = StrokeAlign::Center;
     }
     node.corners = Corners::default();
+    // A vector draws one weight all round (#3086); a side's binding would set them again.
+    node.stroke.sides = None;
+    node.bound.retain(|k, _| !crate::cmd::props::STROKE_SIDES.contains(&k.as_str()));
     refit(doc, id)?;
     Ok(())
 }
@@ -493,6 +515,24 @@ pub fn overlay(doc: &Document, ve: &VectorEdit) -> Option<EditOverlay> {
         [q.x, q.y]
     };
     let segments = (0..net.segments.len()).filter_map(|i| net.cubic(i)).map(|c| [p(c.p0), p(c.p1), p(c.p2), p(c.p3)]).collect();
+    // The loops as the fill draws them: rounded with the layer's smoothing, an open loop follows a
+    // segment joining its ends.
+    let smoothing = doc.node(ve.id).map_or(0.0, |n| n.corners.smoothing);
+    let drawn = figcraft_doc::geometry::drawn_network(net, smoothing);
+    let filled = drawn.as_ref();
+    let fill_edges = filled
+        .regions
+        .iter()
+        .flat_map(|r| &r.loops)
+        .filter_map(|lp| {
+            let walk = filled.loop_walk(lp);
+            let (&(first, first_back), &(last, last_back)) = (walk.first()?, walk.last()?);
+            let start = filled.segments.get(first).map(|s| if first_back { s.b } else { s.a })?;
+            let end = filled.segments.get(last).map(|s| if last_back { s.a } else { s.b })?;
+            let (a, b) = (filled.vertices.get(end)?.point(), filled.vertices.get(start)?.point());
+            (a != b).then(|| [p(a), p(b)])
+        })
+        .collect();
     let vertices = net.vertices.iter().map(|v| p(v.point())).collect();
     let handles = visible_handles(net, ve)
         .into_iter()
@@ -505,6 +545,7 @@ pub fn overlay(doc: &Document, ve: &VectorEdit) -> Option<EditOverlay> {
         .collect();
     Some(EditOverlay {
         segments,
+        fill_edges,
         vertices,
         handles,
         selected_vertices: ve.shown_vertices(),
@@ -598,7 +639,11 @@ pub fn editing(s: &Session) -> Result<VectorEdit> {
 pub(crate) fn set_state(s: &mut Session, f: impl FnOnce(&mut VectorEdit)) -> Result<()> {
     let ds = s.ds_mut()?;
     if let Some(ve) = ds.vector_edit.as_mut() {
+        let parts = (ve.box_angle != 0.0).then(|| ve.box_selection());
         f(ve);
+        if parts.is_some_and(|parts| parts != ve.box_selection()) {
+            ve.box_angle = 0.0;
+        }
     }
     ds.revision += 1;
     Ok(())

@@ -15,6 +15,9 @@ const TOOTH: f64 = 4.0;
 const TEETH: usize = 4;
 /// How far the pattern repeats along the strip.
 const STEP: f64 = 12.0;
+/// The most repeats a print has: as many as the longest strip, so a strip resized past it (or
+/// made very thick) spaces its pattern further apart rather than drawing without bound.
+const MAX_REPEATS: f64 = (TAPE_MAX_LENGTH + TAPE_WIDTH) / STEP;
 
 /// What a strip of tape is printed with.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -72,17 +75,23 @@ impl TapePattern {
             p.line_to((a.x, b.y));
             p.close_path();
         };
-        let steps = ((x1 - x0) / STEP).floor().max(0.0) as usize;
+        // The repeat, widened past `STEP` only when the strip outgrows [`MAX_REPEATS`]: the repeats
+        // and the stripes' lean back each stay within it whatever the size (none when not finite).
+        let step = STEP.max((x1 - x0 + w.abs()) / MAX_REPEATS);
+        if !step.is_finite() || !x1.is_finite() || !w.is_finite() {
+            return p;
+        }
+        let steps = ((x1 - x0) / step).floor().max(0.0) as usize;
         match self {
             TapePattern::Plain | TapePattern::Image => {}
             TapePattern::Stripes => {
                 // Slanted bands, half a step wide, cut off at the ends.
                 let lean = w * 0.5;
                 // Bands starting past the end still lean back into it.
-                for i in 0..=steps + 1 + (lean / STEP).ceil() as usize {
-                    let x = x0 + i as f64 * STEP;
+                for i in 0..=steps + 1 + (lean / step).ceil() as usize {
+                    let x = x0 + i as f64 * step;
                     let c = |v: f64| v.clamp(x0, x1);
-                    let pts = [(c(x), 0.0), (c(x + STEP / 2.0), 0.0), (c(x + STEP / 2.0 - lean), w), (c(x - lean), w)];
+                    let pts = [(c(x), 0.0), (c(x + step / 2.0), 0.0), (c(x + step / 2.0 - lean), w), (c(x - lean), w)];
                     if (pts[1].0 - pts[0].0).abs() + (pts[2].0 - pts[3].0).abs() < 0.5 {
                         continue;
                     }
@@ -96,11 +105,14 @@ impl TapePattern {
             TapePattern::Dots => {
                 // Two rows, the second offset by half a step.
                 let r = w * 0.09;
-                for (row, y) in [(0.0, w * 0.3), (STEP / 2.0, w * 0.7)] {
-                    let mut x = x0 + STEP / 2.0 + row;
+                // As fine as on a strip of the usual width, relative to the dot: a dot of a very
+                // thick strip takes no more pieces than one of a usual strip.
+                let tolerance = 0.1 * (r / (TAPE_WIDTH * 0.09)).max(1.0);
+                for (row, y) in [(0.0, w * 0.3), (step / 2.0, w * 0.7)] {
+                    let mut x = x0 + step / 2.0 + row;
                     while x + r <= x1 {
-                        p.extend(Circle::new((x, y), r).path_elements(0.1));
-                        x += STEP;
+                        p.extend(Circle::new((x, y), r).path_elements(tolerance));
+                        x += step;
                     }
                 }
             }
@@ -110,7 +122,7 @@ impl TapePattern {
                     rect(&mut p, Point::new(x0, y - t / 2.0), Point::new(x1, y + t / 2.0));
                 }
                 for i in 1..=steps {
-                    let x = x0 + i as f64 * STEP;
+                    let x = x0 + i as f64 * step;
                     rect(&mut p, Point::new(x - t / 2.0, 0.0), Point::new(x + t / 2.0, w));
                 }
             }

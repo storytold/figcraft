@@ -257,6 +257,84 @@ fn dragging_a_tape_end_lengthens_it_along_its_own_line_only() {
     assert!(print_pieces(&s, t) > pieces, "the print repeats further rather than stretching");
 }
 
+#[test]
+fn a_strip_resized_far_past_the_longest_keeps_its_print_bounded() {
+    let mut s = board();
+    let mut longest = Vec::new();
+    for name in ["stripes", "dots", "grid"] {
+        let t = id(&s.execute("board.tape", &json!({"x1": 0, "y1": 0, "x2": 10000, "y2": 0, "pattern": name})).unwrap(), "id");
+        longest.push(print_pieces(&s, t));
+        // Far longer and thicker than a strip can be laid: the print spaces out instead of growing.
+        for (w, h) in [(1e9, 32.0), (10000.0, 1e9), (1e9, 1e9)] {
+            s.execute("node.set", &json!({"id": t, "props": {"width": w, "height": h}})).unwrap();
+            assert_eq!((node(&s, t).width, node(&s, t).height), (w, h), "{name} resized");
+            let pieces = print_pieces(&s, t);
+            // (Dots as big as the strip is thick may not fit along it at all.)
+            assert!(pieces <= longest.last().unwrap() * 2 && (pieces > 0 || h > w), "{name} at {w} × {h}: {pieces} pieces");
+        }
+    }
+    // Changing the pattern of a strip that size is bounded the same way.
+    let cap = longest.iter().max().unwrap() * 2;
+    let t = tapes(&s)[0];
+    for name in ["dots", "grid", "stripes"] {
+        s.execute("board.setTapePattern", &json!({"ids": [t], "pattern": name})).unwrap();
+        assert!(print_pieces(&s, t) <= cap, "{name}: {} pieces", print_pieces(&s, t));
+    }
+}
+
+#[test]
+fn the_tape_tool_chosen_again_mid_drag_is_refused_and_the_strip_still_lays() {
+    let mut s = board();
+    s.execute("tool.tape", &json!({"pattern": "dots", "color": "blue"})).unwrap();
+    let steps = s.ds().unwrap().history.undo.len();
+    s.pointer(&PointerEvent::at(PointerKind::Down, 10.0, 10.0, 1.0)).unwrap();
+    s.pointer(&PointerEvent::at(PointerKind::Move, 200.0, 10.0, 1.0)).unwrap();
+    let kept = (s.tool.board.tape, s.tool.board.tape_color);
+    assert!(s.execute("tool.tape", &json!({"pattern": "grid", "color": "green"})).is_err());
+    assert!(s.execute("tool.tape", &json!({})).is_err());
+    assert_eq!((s.tool.board.tape, s.tool.board.tape_color), kept, "the tool's choices stay");
+    assert!(matches!(s.tool.gesture, crate::tools::Gesture::Tape { .. }) && s.ds().unwrap().interaction.is_some(), "the drag goes on");
+    s.pointer(&PointerEvent::at(PointerKind::Up, 300.0, 10.0, 1.0)).unwrap();
+    let t = tapes(&s);
+    assert_eq!(t.len(), 1, "letting go lays the strip");
+    let (a, b) = ends(&s, t[0]);
+    assert!(near(a, Point::new(10.0, 10.0)) && near(b, Point::new(300.0, 10.0)), "{a:?} → {b:?}");
+    assert!(matches!(node(&s, t[0]).board, Some(BoardItem::Tape { pattern: TapePattern::Dots, .. })));
+    assert!(s.ds().unwrap().interaction.is_none());
+    assert_eq!(s.ds().unwrap().history.undo.len(), steps + 1, "one undo step");
+    // A later edit keeps its own step, and undo takes them away in turn.
+    let sticky = id(&s.execute("board.sticky", &json!({"x": 0, "y": 200})).unwrap(), "id");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.doc().unwrap().node(sticky).is_none() && tapes(&s).len() == 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(tapes(&s).is_empty());
+}
+
+#[test]
+fn switching_tools_during_a_tape_drag_drops_the_strip_and_keeps_edits_made_meanwhile() {
+    let mut s = board();
+    s.execute("tool.tape", &json!({})).unwrap();
+    let steps = s.ds().unwrap().history.undo.len();
+    s.pointer(&PointerEvent::at(PointerKind::Down, 10.0, 10.0, 1.0)).unwrap();
+    s.pointer(&PointerEvent::at(PointerKind::Move, 300.0, 10.0, 1.0)).unwrap();
+    assert_eq!(tapes(&s).len(), 1, "previewed");
+    // An edit accepted during the drag, then another tool.
+    let during = id(&s.execute("board.sticky", &json!({"x": 0, "y": 400})).unwrap(), "id");
+    s.execute("tool.sticky", &json!({})).unwrap();
+    assert!(tapes(&s).is_empty(), "the unfinished strip goes");
+    assert!(s.ds().unwrap().interaction.is_none(), "and its interaction with it");
+    assert!(s.doc().unwrap().node(during).is_some(), "the edit made during the drag stays");
+    let after = id(&s.execute("board.sticky", &json!({"x": 0, "y": 200})).unwrap(), "id");
+    s.pointer(&PointerEvent::at(PointerKind::Up, 300.0, 10.0, 1.0)).unwrap();
+    assert!(tapes(&s).is_empty(), "letting go lays nothing");
+    assert!(s.doc().unwrap().node(during).is_some() && s.doc().unwrap().node(after).is_some(), "both edits stay");
+    assert_eq!(s.ds().unwrap().history.undo.len(), steps + 2, "each its own undo step");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.doc().unwrap().node(after).is_none() && s.doc().unwrap().node(during).is_some(), "undo takes the later away");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.doc().unwrap().node(during).is_none() && tapes(&s).is_empty(), "then the one made during the drag");
+}
+
 /// A small PNG, base64 as `data` takes it.
 fn picture() -> String {
     use base64::Engine as _;
