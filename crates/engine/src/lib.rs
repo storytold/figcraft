@@ -744,6 +744,8 @@ mod sketch_import_tests;
 #[cfg(test)]
 mod slot_tests;
 #[cfg(test)]
+mod space_drop_tests;
+#[cfg(test)]
 mod stored_ids_tests;
 #[cfg(test)]
 mod stroke_cap_error_tests;
