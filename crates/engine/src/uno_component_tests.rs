@@ -152,13 +152,13 @@ fn a_wrapping_component_named_like_the_toolkit_panel_never_hides_it() {
 }
 
 #[test]
-fn a_wrapping_slot_puts_content_that_ignores_it_over_its_lines_at_its_offset() {
+fn a_wrapping_slot_keeps_content_that_ignores_it_at_its_offset_and_paint_order() {
     let mut s = Session::new();
     let chip_frame = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 400, "width": 40, "height": 20, "name": "Chip"})));
     let chip = idv(&ex(&mut s, "component.create", json!({"ids": [chip_frame]})));
     let f = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 300, "height": 200, "name": "Panel"})));
     let content = idv(&ex(&mut s, "frame.create", json!({"x": 10, "y": 10, "width": 280, "height": 180, "parent": f, "name": "Content"})));
-    ex(&mut s, "node.set", json!({"id": content, "props": {"layout": "horizontal", "wrap": true, "gap": 4, "crossGap": 6}}));
+    ex(&mut s, "node.set", json!({"id": content, "props": {"layout": "horizontal", "wrap": true, "gap": 4, "crossGap": 6, "padding": 0}}));
     ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 20, "parent": content, "props": {"name": "Placeholder"}}));
     let pin = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 8, "height": 8, "parent": content, "props": {"name": "Pin"}})));
     ex(&mut s, "node.set", json!({"id": pin, "props": {"absolute": true, "x": 5, "y": 6}}));
@@ -191,25 +191,81 @@ else
 {",
     );
     assert!(cs.contains(&routing), "{cs}");
-    // The default content goes the same way, only when no content is passed.
+    // The default content, only when no content is passed: the pin goes with the placeholder it
+    // paints over, at its offset from it, taking no place in the lines.
     let tail = cs.split("else\n        {").nth(1).unwrap_or_default();
-    assert!(tail.contains(".Canvas(left: 5, top: 6)") && tail.contains("    contentOverlay.Children.Add(pin);"), "{cs}");
-    assert!(tail.contains("    contentLayout.Children.Add(placeholder);"), "{cs}");
+    let adds: Vec<&str> = tail.lines().map(str::trim).filter(|l| l.contains(".Children.Add(")).collect();
+    assert_eq!(
+        adds[..4],
+        [
+            "placeholderStack.Children.Add(placeholder);",
+            "placeholderOver.Children.Add(pin);",
+            "placeholderStack.Children.Add(placeholderOver);",
+            "contentLayout.Children.Add(placeholderStack);"
+        ],
+        "{cs}"
+    );
+    assert!(tail.contains(".Canvas(left: 5, top: 6)"), "{cs}");
     // The frame's local is not named after the slot's parameter.
     assert!(cs.contains("content2.Children.Add(contentLayout);\n        content2.Children.Add(contentOverlay);"), "{cs}");
     assert!(!cs.contains("isIndependentLayout") && !cs.contains("not mapped"), "{cs}");
-    // Content passed in is placed on a canvas at its offset, taking no place in the lines.
+
+    // Content passed in alone is placed on a canvas at its offset: the slot puts it over the panel.
     let i = idv(&ex(&mut s, "instance.create", json!({"component": panel, "x": 400, "y": 0})));
-    let inserted = idv(&ex(&mut s, "instance.slotInsert", json!({"id": i, "slot": "Content", "component": chip, "replace": true})));
-    ex(&mut s, "node.set", json!({"id": inserted, "props": {"absolute": true, "x": 3, "y": 4}}));
+    let slot_insert = |s: &mut Session, replace: bool| {
+        idv(&ex(s, "instance.slotInsert", json!({"id": i, "slot": "Content", "component": chip, "replace": replace})))
+    };
+    let absolute = |s: &mut Session, id: NodeId, x: f64| ex(s, "node.set", json!({"id": id, "props": {"absolute": true, "x": x, "y": 4}}));
+    let below = slot_insert(&mut s, true);
+    absolute(&mut s, below, 3.0);
     let call = usage(&mut s, i);
     assert!(call.contains("new Chip()") && call.contains(".Canvas(left: 3, top: 4)"), "{call}");
     assert!(!call.contains("isIndependentLayout") && !call.contains("not mapped"), "{call}");
-    // A chip in the lines above it: the canvas over the panel can't draw it below, so a note says so.
-    ex(&mut s, "instance.slotInsert", json!({"id": i, "slot": "Content", "component": chip}));
+
+    // Below, between and above two chips in the lines (at 0 and 44): each goes with the chip in
+    // the lines just under it (the lowest, under it, for the one below them all).
+    slot_insert(&mut s, false);
+    let between = slot_insert(&mut s, false);
+    absolute(&mut s, between, 10.0);
+    slot_insert(&mut s, false);
+    let above = slot_insert(&mut s, false);
+    absolute(&mut s, above, 50.0);
     let call = usage(&mut s, i);
-    assert_eq!(call.matches("// not mapped: paint order (drawn over the children in the flow)").count(), 1, "{call}");
-    assert_eq!(call.matches(".Canvas(left:").count(), 1, "{call}");
+    let adds = |code: &str| code.lines().map(str::trim).filter(|l| l.contains(".Children.Add(")).map(str::to_string).collect::<Vec<_>>();
+    let want = [
+        "chip2Under.Children.Add(chip);",
+        "chip2Stack.Children.Add(chip2Under);",
+        "chip2Stack.Children.Add(chip2);",
+        "chip2Over.Children.Add(chip3);",
+        "chip2Stack.Children.Add(chip2Over);",
+        "chip4Stack.Children.Add(chip4);",
+        "chip4Over.Children.Add(chip5);",
+        "chip4Stack.Children.Add(chip4Over);",
+    ];
+    assert_eq!(adds(&call), want, "{call}");
+    assert!(call.contains("return [chip2Stack, chip4Stack];"), "{call}");
+    for (var, left) in [("chip", 3), ("chip3", 10), ("chip5", 6)] {
+        assert!(call.contains(&format!("var {var} = new Chip()\n        .Canvas(left: {left}, top: 4)")), "{var}: {call}");
+    }
+    assert!(!call.contains("not mapped"), "{call}");
+
+    // First on top: the chips in the lines take the descending z-index, and the others go with
+    // the chip just under them in that order (the setting comes from the main component).
+    ex(&mut s, "node.set", json!({"id": content, "props": {"reverseZ": true}}));
+    let call = usage(&mut s, i);
+    let want = [
+        "chip2Stack.Children.Add(chip2);",
+        "chip2Over.Children.Add(chip);",
+        "chip2Stack.Children.Add(chip2Over);",
+        "chip4Under.Children.Add(chip5);",
+        "chip4Stack.Children.Add(chip4Under);",
+        "chip4Stack.Children.Add(chip4);",
+        "chip4Over.Children.Add(chip3);",
+        "chip4Stack.Children.Add(chip4Over);",
+    ];
+    assert_eq!(adds(&call), want, "{call}");
+    assert!(call.contains("var chip2Stack = new Grid()\n        .Canvas(zIndex: 4);"), "{call}");
+    assert!(call.contains("var chip4Stack = new Grid()\n        .Canvas(zIndex: 2);"), "{call}");
 }
 
 #[test]

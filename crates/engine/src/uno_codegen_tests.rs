@@ -825,27 +825,81 @@ fn a_vertical_wrap_swaps_the_gaps_and_spreads_its_lines() {
 }
 
 #[test]
-fn a_child_that_ignores_a_wrapping_layout_sits_over_it_at_its_offset() {
+fn a_child_that_ignores_a_wrapping_layout_goes_with_the_child_under_it_at_its_offset() {
     let mut s = Session::new();
     let f = row(&mut s, json!({"wrap": true, "gap": 8, "crossGap": 12, "padding": 10, "fills": ["#FFFFFF"]}));
     let badge = rect(&mut s, f, 10.0, 10.0, "Badge");
     set(&mut s, badge, json!({"absolute": true, "x": 30, "y": 40}));
     let code = uno(&mut s, f);
-    // A grid holds the panel (with the box, gaps and padding) and a canvas over it.
-    let outer = chain(&code, "row");
-    assert!(outer.contains(&".Width(200)".to_string()) && !outer.iter().any(|l| l.starts_with(".Background(")), "{code}");
-    let layout = chain(&code, "rowLayout");
-    for want in [".Background(Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF))", ".Wrap(FlexWrap.Wrap)", ".ColumnGap(8)", ".RowGap(12)", ".Padding(10)"] {
-        assert!(layout.contains(&want.to_string()), "{want}: {code}");
+    // The panel keeps the box, gaps and padding.
+    let panel = chain(&code, "row");
+    for want in
+        [".Width(200)", ".Background(Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF))", ".Wrap(FlexWrap.Wrap)", ".ColumnGap(8)", ".RowGap(12)", ".Padding(10)"]
+    {
+        assert!(panel.contains(&want.to_string()), "{want}: {code}");
     }
-    assert!(code.contains("var row = new Grid()") && code.contains("var rowLayout = new FlexPanel()"), "{code}");
-    assert!(code.contains("var rowOverlay = new Canvas()"), "{code}");
-    // The badge keeps its offset and takes no place in the lines.
-    assert_eq!(chain(&code, "badge")[0], ".Canvas(left: 30, top: 40)", "{code}");
-    assert!(has_call(&code, "rowOverlay.Children.Add(badge)") && has_call(&code, "rowLayout.Children.Add(a)"), "{code}");
-    assert!(!has_call(&code, "rowLayout.Children.Add(badge)"), "{code}");
-    assert!(has_call(&code, "row.Children.Add(rowLayout)") && has_call(&code, "row.Children.Add(rowOverlay)"), "{code}");
+    assert!(code.contains("var row = new FlexPanel()"), "{code}");
+    // A grid takes A's place in the line, with a canvas over A holding the badge at its offset from
+    // A (which sits inside the padding): the badge takes no place in the lines.
+    assert!(code.contains("// A\n        var aStack = new Grid();"), "the layer's name stays above its outermost element: {code}");
+    assert_eq!(chain(&code, "badge")[0], ".Canvas(left: 20, top: 30)", "{code}");
+    assert_eq!(
+        adds(&code),
+        ["aStack.Children.Add(a);", "aOver.Children.Add(badge);", "aStack.Children.Add(aOver);", "row.Children.Add(aStack);"],
+        "{code}"
+    );
     assert!(!code.contains("isIndependentLayout") && !code.contains("not mapped"), "{code}");
+}
+
+#[test]
+fn a_child_under_the_lines_of_an_opaque_wrapping_frame_is_drawn_over_its_fill() {
+    let mut s = Session::new();
+    let f = frame(&mut s, "Row", 200.0, 100.0);
+    set(
+        &mut s,
+        f,
+        json!({"layout": "horizontal", "wrap": true, "padding": 0, "gap": 0, "fills": ["#FFFFFF"], "sizingH": "fixed", "sizingV": "fixed"}),
+    );
+    let back = rect(&mut s, f, 30.0, 30.0, "Back");
+    set(&mut s, back, json!({"absolute": true, "x": 2, "y": 3}));
+    rect(&mut s, f, 20.0, 20.0, "A");
+    let code = uno(&mut s, f);
+    // The fill is the panel's background, painted under all its children: the back plate is in the
+    // panel, on a canvas under A.
+    assert!(chain(&code, "row").contains(&".Background(Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF))".to_string()), "{code}");
+    assert_eq!(
+        adds(&code),
+        ["aUnder.Children.Add(back);", "aStack.Children.Add(aUnder);", "aStack.Children.Add(a);", "row.Children.Add(aStack);"],
+        "{code}"
+    );
+    assert_eq!(chain(&code, "back")[0], ".Canvas(left: 2, top: 3)", "{code}");
+}
+
+#[test]
+fn a_wrapping_frame_with_only_children_that_ignore_it_has_a_canvas_over_its_panel() {
+    let mut s = Session::new();
+    let f = frame(&mut s, "Row", 200.0, 100.0);
+    set(
+        &mut s,
+        f,
+        json!({"layout": "horizontal", "wrap": true, "padding": 10, "gap": 0, "fills": ["#FFFFFF"], "sizingH": "fixed", "sizingV": "fixed"}),
+    );
+    for (name, x) in [("One", 30), ("Two", 50)] {
+        let r = rect(&mut s, f, 10.0, 10.0, name);
+        set(&mut s, r, json!({"absolute": true, "x": x, "y": 40}));
+    }
+    set(&mut s, f, json!({"reverseZ": true}));
+    let code = uno(&mut s, f);
+    assert!(code.contains("var row = new Grid()") && code.contains("var rowLayout = new FlexPanel()"), "{code}");
+    assert!(chain(&code, "rowLayout").contains(&".Background(Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF))".to_string()), "{code}");
+    assert_eq!(
+        adds(&code),
+        ["row.Children.Add(rowLayout);", "rowOverlay.Children.Add(one);", "rowOverlay.Children.Add(two);", "row.Children.Add(rowOverlay);"],
+        "{code}"
+    );
+    // At their offsets from the frame, first on top.
+    assert_eq!(chain(&code, "one")[..2], [".Canvas(left: 30, top: 40)", ".Canvas(zIndex: 2)"], "{code}");
+    assert_eq!(chain(&code, "two")[..2], [".Canvas(left: 50, top: 40)", ".Canvas(zIndex: 1)"], "{code}");
 }
 
 /// The lines of `code` that add a child, in order.
@@ -866,44 +920,54 @@ fn children_that_ignore_a_wrapping_layout_keep_their_paint_order() {
         }
     }
     let code = uno(&mut s, f);
-    // Under the panel what paints under all its children, over it what paints over them; the one
-    // between can't be both, so it is drawn over with a note.
+    // Each goes with the child in the lines just under it (the back plate, under them all, under
+    // the lowest), so it paints between the same children: back < a < mid < b < front.
     assert_eq!(
         adds(&code),
         [
-            "rowUnderlay.Children.Add(back);",
-            "row.Children.Add(rowUnderlay);",
-            "rowLayout.Children.Add(a);",
-            "rowLayout.Children.Add(b);",
-            "row.Children.Add(rowLayout);",
-            "rowOverlay.Children.Add(mid);",
-            "rowOverlay.Children.Add(front);",
-            "row.Children.Add(rowOverlay);",
+            "aUnder.Children.Add(back);",
+            "aStack.Children.Add(aUnder);",
+            "aStack.Children.Add(a);",
+            "aOver.Children.Add(mid);",
+            "aStack.Children.Add(aOver);",
+            "row.Children.Add(aStack);",
+            "bStack.Children.Add(b);",
+            "bOver.Children.Add(front);",
+            "bStack.Children.Add(bOver);",
+            "row.Children.Add(bStack);",
         ],
         "{code}"
     );
-    assert!(chain(&code, "mid").contains(&"// not mapped: paint order (drawn over the children in the flow)".to_string()), "{code}");
-    assert_eq!(code.matches("not mapped").count(), 1, "{code}");
+    // At its offset from the child it goes with (b sits 20 to the right).
+    assert_eq!(chain(&code, "back")[0], ".Canvas(left: 5, top: 5)", "{code}");
+    assert_eq!(chain(&code, "mid")[0], ".Canvas(left: 5, top: 5)", "{code}");
+    assert_eq!(chain(&code, "front")[0], ".Canvas(left: -15, top: 5)", "{code}");
+    assert!(!code.contains("not mapped"), "{code}");
 
-    // First on top: the order turns round, in the panel (z-index) and in the canvases (adds).
+    // First on top: front < b < mid < a < back. The grids in the lines take the descending z-index.
     set(&mut s, f, json!({"reverseZ": true}));
     let code = uno(&mut s, f);
     assert_eq!(
         adds(&code),
         [
-            "rowUnderlay.Children.Add(front);",
-            "row.Children.Add(rowUnderlay);",
-            "rowLayout.Children.Add(a);",
-            "rowLayout.Children.Add(b);",
-            "row.Children.Add(rowLayout);",
-            "rowOverlay.Children.Add(mid);",
-            "rowOverlay.Children.Add(back);",
-            "row.Children.Add(rowOverlay);",
+            "aStack.Children.Add(a);",
+            "aOver.Children.Add(back);",
+            "aStack.Children.Add(aOver);",
+            "row.Children.Add(aStack);",
+            "bUnder.Children.Add(front);",
+            "bStack.Children.Add(bUnder);",
+            "bStack.Children.Add(b);",
+            "bOver.Children.Add(mid);",
+            "bStack.Children.Add(bOver);",
+            "row.Children.Add(bStack);",
         ],
         "{code}"
     );
-    assert!(chain(&code, "a").contains(&".Canvas(zIndex: 4)".to_string()) && chain(&code, "b").contains(&".Canvas(zIndex: 2)".to_string()), "{code}");
-    assert!(chain(&code, "mid").contains(&"// not mapped: paint order (drawn over the children in the flow)".to_string()), "{code}");
+    assert_eq!(chain(&code, "aStack"), [".Canvas(zIndex: 4)"], "{code}");
+    assert_eq!(chain(&code, "bStack"), [".Canvas(zIndex: 2)"], "{code}");
+    assert!(!chain(&code, "a").iter().any(|l| l.starts_with(".Canvas(")), "{code}");
+    assert_eq!(chain(&code, "mid")[0], ".Canvas(left: -15, top: 5)", "{code}");
+    assert!(!code.contains("not mapped"), "{code}");
 }
 
 /// A text in `parent` with an explicit pixel line height, in the first installed family (any, as the

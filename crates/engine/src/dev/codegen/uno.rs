@@ -406,33 +406,6 @@ enum Place {
     },
 }
 
-/// The children that ignore a wrapping layout: the canvases under and over its `FlexPanel`. In a
-/// slot (`routed`) they stay in the panel's default content, at the indices `lifted`, and are
-/// added to the canvases from there.
-struct Floating {
-    under: Element,
-    over: Element,
-    routed: bool,
-    lifted: Vec<usize>,
-}
-
-impl Floating {
-    fn new(routed: bool) -> Self {
-        Floating { under: Element::new("new Canvas()"), over: Element::new("new Canvas()"), routed, lifted: Vec::new() }
-    }
-
-    /// "First on top": a canvas paints the children added last on top, so they are added the
-    /// other way round.
-    fn reverse(&mut self, line: &mut Element) {
-        self.under.kids.reverse();
-        self.over.kids.reverse();
-        let l = &self.lifted;
-        for j in 0..l.len() / 2 {
-            line.kids.swap(l[j], l[l.len() - 1 - j]);
-        }
-    }
-}
-
 /// What a tree walk keeps between layers.
 struct Gen<'a> {
     ctx: &'a Ctx<'a>,
@@ -520,29 +493,27 @@ pub(crate) fn uno_slot(doc: &Document, slot: NodeId, depth: usize) -> String {
     let mut g = Gen::new(&ctx);
     let (mut body, mut vars) = (String::new(), Vec::new());
     let kids = ctx.kids(n);
-    for (i, k) in kids.iter().enumerate() {
-        let Some(c) = doc.node(*k) else { continue };
+    // A wrapping slot takes its content as its frame does its children: the ones that ignore the
+    // layout go with a child in the lines, or (with none) are placed on a canvas, which the slot
+    // puts in the canvas over its `FlexPanel`.
+    if let Some(l) = n.layout.as_ref().filter(|l| l.wrap && l.mode != LayoutMode::Grid) {
+        let (items, loose) = g.flex_items(l, &kids, 0);
+        for e in items.into_iter().chain(loose) {
+            e.write(depth + 1, &mut body);
+            vars.push(e.var);
+        }
+        return format!("() =>\n{pad}{{\n{body}{inner}return [{}];\n{pad}}}", vars.join(", "));
+    }
+    for k in kids {
+        let Some(c) = doc.node(k) else { continue };
         let [_, _, _, _, x, y] = c.transform.as_coeffs();
-        // In a wrapping slot a child that ignores the layout is placed on a canvas: the slot puts
-        // such content in the canvas over its `FlexPanel`, at its offset.
-        let flex_absolute = c.child_layout.absolute && n.layout.as_ref().is_some_and(|l| l.wrap && l.mode != LayoutMode::Grid);
         let place = match n.layout.as_ref() {
-            Some(_) if flex_absolute => Place::At(x, y),
             Some(_) if c.child_layout.absolute => Place::Independent { x, y, z: None },
             Some(l) if l.mode == LayoutMode::Grid => Place::Flow,
             Some(l) => Place::Line { vertical: l.mode == LayoutMode::Vertical, z: None, flex: l.wrap },
             None => Place::At(x, y),
         };
-        if let Some(mut e) = g.layer(c, 1, place) {
-            let reverse_z = n.layout.as_ref().is_some_and(|l| l.reverse_z);
-            if flex_absolute && reverse_z {
-                // "First on top" in the canvas, which paints the children added last on top.
-                let at = e.calls.iter().position(|c| c.starts_with(".Canvas(left:")).map_or(0, |p| p + 1);
-                e.calls.insert(at, format!(".Canvas(zIndex: {})", kids.len() - i));
-            }
-            if flex_absolute && flex_layer(doc, &kids, i, reverse_z) != Some(false) {
-                e.note("paint order (drawn over the children in the flow)");
-            }
+        if let Some(e) = g.layer(c, 1, place) {
             e.write(depth + 1, &mut body);
             vars.push(e.var);
         }
@@ -676,26 +647,12 @@ impl<'a> Gen<'a> {
                 _ => CellAlign::Min,
             },
         );
-        // A `FlexPanel` has no independent children: the children that ignore a wrapping layout go
-        // in a `Canvas` under it or over it (as they paint against the children in its lines), at
-        // their offsets, so they take no place in its lines. A slot's children are its default
-        // content, written where content passed in would go: they are added to the canvases from
-        // inside the panel's code, and the slot's panel always has the canvas over it.
         let shown = &kids[..kids.len().min(MAX_CHILDREN)];
-        let mut floating = Floating::new(flex && line.slot.is_some());
-        if floating.routed {
-            floating.over.var = self.fresh(&format!("{} overlay", n.name), "canvas");
-            floating.over.early = true;
-            line.slot_overlay = Some(floating.over.var.clone());
-        }
-        for (i, k) in shown.iter().enumerate() {
+        let overlay = if flex { self.flex_children(n, l, shown, depth, &mut line) } else { None };
+        for (i, k) in shown.iter().enumerate().filter(|_| !flex) {
             let Some(c) = self.ctx.doc.node(*k) else { continue };
             // "First on top": the paint order descends, the order of the children stays.
             let z = (l.reverse_z && !grid).then_some(kids.len() - i);
-            if c.child_layout.absolute && flex {
-                self.float(&mut floating, &mut line, (n, c), (shown, i, l.reverse_z), depth);
-                continue;
-            }
             let place = if c.child_layout.absolute {
                 absolute = true;
                 let [_, _, _, _, x, y] = c.transform.as_coeffs();
@@ -729,10 +686,6 @@ impl<'a> Gen<'a> {
             };
             line.kids.extend(self.layer(c, depth + 1, place));
         }
-        if l.reverse_z {
-            floating.reverse(&mut line);
-        }
-        let (underlay, overlay) = self.canvases(floating, n);
         // The Toolkit grows a hugging layout to cover a child that ignores it; FigCraft's does not.
         let (aw, ah) = axes(n, at);
         let force = (absolute && aw == Sizing::Hug, absolute && ah == Sizing::Hug);
@@ -743,9 +696,9 @@ impl<'a> Gen<'a> {
             }
         };
         let mut outer;
-        if behind || underlay.is_some() || overlay.is_some() {
+        if behind || overlay.is_some() {
             // In a `Grid`: the border behind the layout (which then keeps the whole padding), the
-            // children that ignore the layout and paint under it, the layout, and those over it.
+            // layout, and the canvas over a wrapping layout.
             let mut layers = Vec::new();
             if behind {
                 let mut border = Element::new("new Border()");
@@ -755,7 +708,6 @@ impl<'a> Gen<'a> {
             } else {
                 self.paint_box(&mut line, n, false, at);
             }
-            layers.extend(underlay);
             let inner = if behind { [pt, pr, pb, pl] } else { pad };
             if grid {
                 grid_calls(&mut line, l, &tracks, inner);
@@ -788,44 +740,118 @@ impl<'a> Gen<'a> {
         outer
     }
 
-    /// Child `c` of wrapping frame `n`, which ignores the layout: at its offset on the canvas under
-    /// or over the panel, as it paints against the children in the lines (`order`: the shown
-    /// children, its index and whether the first is on top). In a slot it is added to the canvas
-    /// from the panel's default content.
-    fn float(&mut self, fl: &mut Floating, line: &mut Element, (n, c): (&Node, &Node), order: (&[NodeId], usize, bool), depth: usize) {
-        let [_, _, _, _, x, y] = c.transform.as_coeffs();
-        let layer = flex_layer(self.ctx.doc, order.0, order.1, order.2);
-        let Some(mut kid) = self.layer(c, depth + 1, Place::At(x, y)) else { return };
-        if layer.is_none() {
-            kid.note("paint order (drawn over the children in the flow)");
+    /// The children of wrapping frame `n` in its `FlexPanel` `line`, and the `Canvas` over the
+    /// panel for those that ignore the layout with no child in the lines to go with (see
+    /// [`Gen::flex_items`]). A slot's panel always has that canvas: its default content is added to
+    /// it from inside the panel's code, where content passed in is routed to it too.
+    fn flex_children(&mut self, n: &Node, l: &AutoLayout, kids: &[NodeId], depth: usize, line: &mut Element) -> Option<Element> {
+        let mut overlay = Element::new("new Canvas()");
+        let routed = line.slot.is_some();
+        if routed {
+            overlay.var = self.fresh(&format!("{} overlay", n.name), "canvas");
+            overlay.early = true;
+            line.slot_overlay = Some(overlay.var.clone());
         }
-        let canvas = if layer == Some(true) { &mut fl.under } else { &mut fl.over };
-        if !fl.routed {
-            canvas.kids.push(kid);
-            return;
+        let (items, loose) = self.flex_items(l, kids, depth);
+        line.kids.extend(items);
+        for mut e in loose {
+            if routed {
+                e.into = Some(overlay.var.clone());
+                line.kids.push(e);
+            } else {
+                overlay.kids.push(e);
+            }
         }
-        if canvas.var.is_empty() {
-            canvas.var = self.fresh(&format!("{} underlay", n.name), "canvas");
+        if overlay.kids.is_empty() && !routed {
+            return None;
         }
-        kid.into = Some(canvas.var.clone());
-        fl.lifted.push(line.kids.len());
-        line.kids.push(kid);
+        if overlay.var.is_empty() {
+            overlay.var = self.fresh(&format!("{} overlay", n.name), "canvas");
+        }
+        Some(overlay)
     }
 
-    /// The canvases under and over a wrapping frame's panel that hold anything, or that a slot
-    /// adds to, named.
-    fn canvases(&mut self, fl: Floating, n: &Node) -> (Option<Element>, Option<Element>) {
-        let mut named = |mut e: Element, what: &str| {
-            if e.var.is_empty() && e.kids.is_empty() {
-                return None;
+    /// The children of a wrapping layout (`kids`, in order) as the items of its `FlexPanel`, and
+    /// those that ignore the layout with no child in the lines (at their offsets on a canvas).
+    /// A panel has no children out of its lines, so a child that ignores the layout goes with the
+    /// child in the lines that paints just under it: a `Grid` takes that child's place in the
+    /// line, holding it and a `Canvas` over it with the other at its offset from it. It then takes
+    /// no place in the lines and paints over and under the same children as in the design (below
+    /// them all, it goes on a canvas under the lowest).
+    fn flex_items(&mut self, l: &AutoLayout, kids: &[NodeId], depth: usize) -> (Vec<Element>, Vec<Element>) {
+        let doc = self.ctx.doc;
+        let nodes: Vec<Option<&Node>> = kids.iter().map(|k| doc.node(*k)).collect();
+        let anchors = flex_anchors(&nodes, l.reverse_z);
+        let vertical = l.mode == LayoutMode::Vertical;
+        let mut built: Vec<Option<Element>> = Vec::new();
+        let mut loose = Vec::new();
+        for (i, c) in nodes.iter().enumerate() {
+            // "First on top": the paint order descends, the order of the children stays.
+            let z = l.reverse_z.then_some(kids.len() - i);
+            let made = match (c, anchors[i]) {
+                (None, _) => None,
+                (Some(c), _) if !c.child_layout.absolute => self.layer(c, depth + 1, Place::Line { vertical, z, flex: true }),
+                (Some(c), Some((j, _))) => {
+                    let [_, _, _, _, x, y] = c.transform.as_coeffs();
+                    let [_, _, _, _, ax, ay] = nodes[j].map_or([0.0; 6], |a| a.transform.as_coeffs());
+                    self.layer(c, depth + 2, Place::At(x - ax, y - ay))
+                }
+                (Some(c), None) => {
+                    let [_, _, _, _, x, y] = c.transform.as_coeffs();
+                    loose.extend(self.layer(c, depth + 1, Place::At(x, y)).map(|e| with_z(e, z)));
+                    None
+                }
+            };
+            built.push(made);
+        }
+        let rank = |i: usize| if l.reverse_z { kids.len() - i } else { i };
+        let mut items = Vec::new();
+        for (j, c) in nodes.iter().enumerate() {
+            let Some(c) = c.filter(|c| !c.child_layout.absolute) else { continue };
+            let Some(item) = built[j].take() else { continue };
+            // The ones going with it, bottom first.
+            let mut with: Vec<usize> = (0..kids.len()).filter(|i| anchors[*i].is_some_and(|a| a.0 == j)).collect();
+            with.sort_by_key(|i| rank(*i));
+            let mut take = |over: bool| -> Vec<Element> {
+                with.iter().filter(|i| anchors[**i].is_some_and(|a| a.1 == over)).filter_map(|i| built[*i].take()).collect()
+            };
+            let (under, over) = (take(false), take(true));
+            if under.is_empty() && over.is_empty() {
+                items.push(item);
+                continue;
             }
-            if e.var.is_empty() {
-                e.var = self.fresh(&format!("{} {what}", n.name), "canvas");
-            }
-            Some(e)
+            let z = l.reverse_z.then_some(kids.len() - j);
+            items.push(self.anchored(c, item, (under, over), Place::Line { vertical, z, flex: true }));
+        }
+        (items, loose)
+    }
+
+    /// Child `a` of a wrapping layout (built as `item`) with the children that ignore the layout
+    /// and go with it, on canvases under and over it: a `Grid` in its place in the line (`at`),
+    /// which takes its attached calls and its name comment.
+    fn anchored(&mut self, a: &Node, mut item: Element, (under, over): (Vec<Element>, Vec<Element>), at: Place) -> Element {
+        let mut wrap = Element::new("new Grid()");
+        place(&mut wrap, a, at);
+        if item.calls.starts_with(&wrap.calls) {
+            item.calls.drain(..wrap.calls.len());
+        }
+        wrap.lead = std::mem::take(&mut item.lead);
+        // Named after the child's local, which tells apart layers of the same name.
+        wrap.var = self.fresh(&format!("{} stack", item.var), "stack");
+        let base = item.var.clone();
+        let mut canvas = |kids: Vec<Element>, what: &str| {
+            (!kids.is_empty()).then(|| {
+                let mut c = Element::new("new Canvas()");
+                c.var = self.fresh(&format!("{base} {what}"), "canvas");
+                c.kids = kids;
+                c
+            })
         };
-        let under = named(fl.under, "underlay");
-        (under, named(fl.over, "overlay"))
+        let (under, over) = (canvas(under, "under"), canvas(over, "over"));
+        wrap.kids.extend(under);
+        wrap.kids.push(item);
+        wrap.kids.extend(over);
+        wrap
     }
 
     /// A frame-like layer, group or rectangle without a layout of its own to map: a `Border`
@@ -1390,20 +1416,31 @@ fn layout_calls(e: &mut Element, l: &AutoLayout, pad: [f64; 4]) {
     }
 }
 
-/// Where child `i` of `kids`, which ignores a wrapping layout, paints against the children in the
-/// layout's lines: under them all (`Some(true)`), over them all (`Some(false)`, also when there
-/// are none), or between them (`None`: a canvas under or over the panel cannot show that).
-fn flex_layer(doc: &Document, kids: &[NodeId], i: usize, reverse_z: bool) -> Option<bool> {
+/// For each child of a wrapping layout that ignores it, the child in the lines it goes with and
+/// whether it paints over it: the one that paints just under it, else (under them all) the lowest,
+/// under which it then paints. `None` for the children in the lines, and for all when none is.
+fn flex_anchors(nodes: &[Option<&Node>], reverse_z: bool) -> Vec<Option<(usize, bool)>> {
     // The paint order: higher is on top.
-    let rank = |j: usize| if reverse_z { kids.len() - j } else { j };
-    let flow: Vec<usize> =
-        kids.iter().enumerate().filter(|(_, k)| doc.node(**k).is_some_and(|c| !c.child_layout.absolute)).map(|(j, _)| rank(j)).collect();
-    let (Some(lo), Some(hi)) = (flow.iter().min(), flow.iter().max()) else { return Some(false) };
-    match rank(i) {
-        r if r < *lo => Some(true),
-        r if r > *hi => Some(false),
-        _ => None,
+    let rank = |j: usize| if reverse_z { nodes.len() - j } else { j };
+    let flow: Vec<usize> = (0..nodes.len()).filter(|j| nodes[*j].is_some_and(|c| !c.child_layout.absolute)).collect();
+    (0..nodes.len())
+        .map(|i| {
+            if !nodes[i].is_some_and(|c| c.child_layout.absolute) {
+                return None;
+            }
+            let below = flow.iter().copied().filter(|j| rank(*j) < rank(i)).max_by_key(|j| rank(*j));
+            below.map(|j| (j, true)).or_else(|| flow.iter().copied().min_by_key(|j| rank(*j)).map(|j| (j, false)))
+        })
+        .collect()
+}
+
+/// `e`, placed on a canvas, with its paint order `z` (when the first child is on top).
+fn with_z(mut e: Element, z: Option<usize>) -> Element {
+    if let Some(z) = z {
+        let at = e.calls.iter().position(|c| c.starts_with(".Canvas(left:")).map_or(0, |p| p + 1);
+        e.calls.insert(at, format!(".Canvas(zIndex: {z})"));
     }
+    e
 }
 
 /// The calls a wrapping layout's `FlexPanel` (Uno Toolkit 10) takes: direction and wrap, the gaps

@@ -2365,10 +2365,11 @@ permissions: without it nothing is downloaded); `plugin.directory.publish {path 
   `Direction`, `Wrap(FlexWrap.Wrap)`, the gap as `ColumnGap` in a row (`RowGap` in a column) and the cross gap between lines as the other
   one (left out where space between makes the gaps), `Padding`, `JustifyContent`, `AlignItems` and `AlignContent` (the cross alignment, or
   space between when the lines are spread); a filling child is `.FlexPanel(grow: 1, alignSelf: FlexAlignItems.Stretch)`. The children
-  that ignore the layout take no place in its lines: they sit at their offsets (`.Canvas(left:, top:)`) in a `Canvas` under the panel when
-  they paint under all its children and over it otherwise, all in a `Grid` (one painting between children in the lines is drawn over
-  them, with a note). A wrapping slot always has the `Canvas` over its panel, and content passed in that is placed on a canvas
-  (`Canvas.Left` set) goes there instead of in the lines. Children are sized per axis: fixed writes `Width` /
+  that ignore the layout take no place in its lines and keep their paint order: each goes with the child in the lines that paints just
+  under it (below them all, the lowest), which becomes a `Grid` in its place in the line (taking its attached calls) holding that child
+  and a `Canvas` over it (under it for the lowest) with the other at `.Canvas(left:, top:)`, its offset from that child. With no child in
+  the lines they go in a `Canvas` over the panel, both in a `Grid`. Slot content passed in is placed the same way; a wrapping slot always
+  has the `Canvas` over its panel, and content placed on a canvas (`Canvas.Left` set) goes there instead of in the lines. Children are sized per axis: fixed writes `Width` /
   `Height`, hug writes none, fill stretches with `.AutoLayout(primaryAlignment:, counterAlignment:)`, `MinWidth` / `MaxWidth` / `MinHeight`
   / `MaxHeight` go on the child; a child that ignores the layout is `.AutoLayout(isIndependentLayout: true)` at its offset as a `Margin`
   (a hugging parent with one is written at its current size), and "first on top" is a descending `.Canvas(zIndex: n)`. A grid is a `Grid`
