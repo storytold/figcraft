@@ -247,11 +247,25 @@ impl Session {
     /// (the connected part of that layer's network it belongs to); with Shift they are added to
     /// the selection. False when the double-click wasn't on a point or segment.
     fn island_double_click(&mut self, ev: &PointerEvent) -> Result<bool> {
-        // The second press began dragging points (and may have added one on a segment) that
-        // haven't moved: a double-click isn't a drag, so that is taken back first.
-        if matches!(self.tool.gesture, Gesture::Vector(VGesture::Points { moved: false, .. })) {
+        // The second press began dragging points (and may have added one on a segment) or the
+        // transform box, and the double-click came instead of its release: a double-click isn't a
+        // drag, so that is taken back first.
+        if matches!(
+            self.tool.gesture,
+            Gesture::Vector(VGesture::Points { moved: false, .. } | VGesture::BoxScale { .. } | VGesture::BoxRotate { .. })
+        ) {
             self.tool.gesture = Gesture::None;
+            self.tool.overlay.guides.clear();
             self.cancel_interaction()?;
+        }
+        // The first click added a point at a segment's midpoint: that goes too, when nothing else
+        // was done since.
+        if let Some((at, depth, true)) = self.tool.split_press.take()
+            && (at - ev.p()).hypot() * ev.zoom < 8.0
+            && self.undo_depth().0 == depth + 1
+            && self.undo()?
+        {
+            set_state(self, VectorEdit::clear_selection)?;
         }
         let ve = editing(self)?;
         let doc = self.doc()?.clone();
@@ -635,6 +649,8 @@ impl Session {
 
     /// Returns false when the click left edit mode (the caller then runs the normal tool).
     fn vector_down(&mut self, ve: &VectorEdit, ev: &PointerEvent) -> Result<bool> {
+        // A point added at a midpoint counts for the next press only (a double-click's second).
+        self.tool.split_press = self.tool.split_press.take().filter(|(_, _, again)| !again).map(|(at, depth, _)| (at, depth, true));
         let doc = self.doc()?.clone();
         let tol = 6.0 / ev.zoom.max(1e-6);
         // A press on another edited layer's point, handle or segment (or, with the paint bucket,
@@ -769,6 +785,9 @@ impl Session {
                     if ev.alt || midpoint {
                         // Add a point on the segment and drag it.
                         let t = if midpoint { 0.5 } else { t };
+                        if midpoint {
+                            self.tool.split_press = Some((ev.p(), self.undo_depth().0, false));
+                        }
                         self.begin_interaction("Add point")?;
                         let mut v = None;
                         self.preview(|doc, _| {

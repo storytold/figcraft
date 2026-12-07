@@ -4,7 +4,7 @@ use serde_json::json;
 
 use super::tests::{ev, ex, net, ve, vertex_at};
 use super::*;
-use crate::tools::{PointerEvent, PointerKind};
+use crate::tools::{Gesture, PointerEvent, PointerKind};
 
 /// Two triangles in one layer, in edit mode: (0,0) (100,0) (100,100) and (200,0) (300,0) (300,100).
 fn two_islands(s: &mut Session) -> NodeId {
@@ -70,6 +70,50 @@ fn double_clicking_a_segment_selects_its_island() {
     assert_eq!(n.vertices.len(), 6, "no point added");
     assert_eq!(selected(&s), island(&n, &RIGHT));
     assert!(ve(&s).segments.is_empty());
+}
+
+#[test]
+fn double_clicking_a_midpoint_keeps_no_point_from_its_first_click() {
+    let mut s = Session::new();
+    let id = two_islands(&mut s);
+    let before = net(&s, id);
+    let depth = s.undo_depth().0;
+    double_click(&mut s, id, (250.0, 0.0), false);
+    let n = net(&s, id);
+    assert_eq!(n, before, "the first click's point at the midpoint is taken back");
+    assert_eq!(s.undo_depth().0, depth);
+    assert_eq!(selected(&s), island(&n, &RIGHT));
+    // With nothing selected (no transform box over the edge), a single click there still adds the
+    // point.
+    let off = page(&s, id, 150.0, 300.0);
+    s.pointer(&ev(PointerKind::Down, off.x, off.y)).unwrap();
+    s.pointer(&ev(PointerKind::Up, off.x, off.y)).unwrap();
+    assert!(selected(&s).is_empty());
+    let p = page(&s, id, 250.0, 0.0);
+    s.pointer(&ev(PointerKind::Down, p.x, p.y)).unwrap();
+    s.pointer(&ev(PointerKind::Up, p.x, p.y)).unwrap();
+    assert!(net(&s, id).vertices.len() > before.vertices.len());
+}
+
+#[test]
+fn a_double_click_on_the_transform_box_edge_ends_its_gesture() {
+    let mut s = Session::new();
+    let id = two_islands(&mut s);
+    // The right triangle's points selected: its top edge runs along the transform box's.
+    double_click(&mut s, id, (300.0, 100.0), false);
+    let before = net(&s, id);
+    let depth = s.undo_depth().0;
+    let p = page(&s, id, 225.0, 0.0);
+    for kind in [PointerKind::Down, PointerKind::Up, PointerKind::Down] {
+        s.pointer(&ev(kind, p.x, p.y)).unwrap();
+    }
+    assert!(matches!(s.tool.gesture, Gesture::Vector(VGesture::BoxScale { .. })), "the press scales: {:?}", s.tool.gesture);
+    s.pointer(&ev(PointerKind::DoubleClick, p.x, p.y)).unwrap();
+    assert!(matches!(s.tool.gesture, Gesture::None));
+    assert!(s.ds().unwrap().interaction.is_none(), "no edit left open");
+    assert_eq!(net(&s, id), before);
+    assert_eq!(s.undo_depth().0, depth);
+    assert_eq!(selected(&s), island(&before, &RIGHT));
 }
 
 #[test]
