@@ -683,6 +683,48 @@ fn mixed_values_take_edits_relative_to_each_layer() {
     assert_eq!(field(&mut u, "X").1, "64");
 }
 
+/// Scrubbing a field showing Mixed moves each layer by the scrubbed amount from its own value, at
+/// the rates of a single value's scrub, live, in one undo step when let go.
+#[test]
+fn scrubbing_a_mixed_field_moves_each_layer_from_its_own_value() {
+    let (mut u, a, b) = setup();
+    u.app.run("select.set", json!({"ids": [a, b]}));
+    assert_eq!(field(&mut u, "X").1, "Mixed");
+    let shift = Modifiers { shift: true, ..Modifiers::NONE };
+    let alt = Modifiers { alt: true, ..Modifiers::NONE };
+    // (points, modifiers, how far each layer moves): half a pixel a point, Shift ×10, Alt ×0.1.
+    for (dx, m, by) in [(24.0, Modifiers::NONE, 12.0), (-8.0, shift, -40.0), (20.0, alt, 1.0)] {
+        let (xa, xb) = (geom(&u, a).0, geom(&u, b).0);
+        let steps = undo_steps(&u);
+        scrub(&mut u, "X", dx, m);
+        let (na, nb) = (geom(&u, a).0, geom(&u, b).0);
+        assert!((na - xa - by).abs() < 1e-9 && (nb - xb - by).abs() < 1e-9, "{dx} points with {m:?}: A {xa} → {na}, B {xb} → {nb}");
+        assert_eq!(undo_steps(&u), steps + 1, "one undo step for the whole scrub");
+        assert_eq!(field(&mut u, "X").1, "Mixed");
+    }
+    // Live: the layers follow the pointer while the button is down, each from its own X.
+    let (xa, xb) = (geom(&u, a).0, geom(&u, b).0);
+    let from = label(&mut u, "X");
+    let m = Modifiers::NONE;
+    let press = |pressed, pos| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: m };
+    u.frame_with(vec![Event::PointerMoved(from), press(true, from)], m);
+    for k in 1..=10 {
+        u.frame_with(vec![Event::PointerMoved(pos2(from.x + 2.0 * k as f32, from.y))], m);
+    }
+    assert_eq!((geom(&u, a).0, geom(&u, b).0), (xa + 10.0, xb + 10.0), "twenty points move both by ten while still held");
+    let to = pos2(from.x + 20.0, from.y);
+    u.frame_with(vec![Event::PointerMoved(to), press(false, to)], m);
+    u.frame(vec![]);
+    assert_eq!((geom(&u, a).0, geom(&u, b).0), (xa + 10.0, xb + 10.0));
+    // One undo takes the scrub back from both layers.
+    u.app.run("edit.undo", json!({}));
+    assert_eq!((geom(&u, a).0, geom(&u, b).0), (xa, xb));
+    // Width too, from each layer's own: A is 40 wide, B 20.
+    let (wa, wb) = (geom(&u, a).2, geom(&u, b).2);
+    scrub(&mut u, "Width", 16.0, Modifiers::NONE);
+    assert_eq!((geom(&u, a).2, geom(&u, b).2), (wa + 8.0, wb + 8.0));
+}
+
 /// The middle of the label (what scrubs) of the field with id `id`, as last painted.
 fn lead(u: &Ui, id: Id) -> Pos2 {
     u.ctx.read_response(id.with("lead")).unwrap_or_else(|| panic!("no field {id:?}")).rect.center()

@@ -84,6 +84,9 @@ pub enum FieldEdit {
 pub enum Edit {
     All(FieldEdit),
     Each(Rel),
+    /// A scrub of no single value: each layer moves this far from the value it had when the scrub
+    /// began (live; `.1` is true when the drag ended).
+    EachScrub(f64, bool),
 }
 
 impl Edit {
@@ -93,7 +96,7 @@ impl Edit {
         match self {
             Edit::All(e) => Some(e),
             Edit::Each(Rel::Add(v)) => Some(FieldEdit::Set(v)),
-            Edit::Each(_) => None,
+            Edit::Each(_) | Edit::EachScrub(..) => None,
         }
     }
 }
@@ -177,14 +180,20 @@ pub fn scrubbed(from: f64, amount: f64, quantum: f64) -> f64 {
 /// Callers supply the hit area and apply live values until the final `Scrub(_, true)`. `fine_on_alt`:
 /// Alt gives tenths (off where Alt is what makes the drag a scrub at all).
 pub(crate) fn scrub(ui: &Ui, id: Id, response: &Response, value: Option<f64>, step: f64, fine_on_alt: bool) -> Option<FieldEdit> {
-    let v = value?;
+    value?;
+    scrub_mixed(ui, id, response, value, step, fine_on_alt).map(|(e, _)| e)
+}
+
+/// [`scrub`] that also scrubs a field showing no single value ("Mixed"): from 0, the value then
+/// being how far each layer moves from its own; `.1` is true for such a scrub (as it began).
+fn scrub_mixed(ui: &Ui, id: Id, response: &Response, value: Option<f64>, step: f64, fine_on_alt: bool) -> Option<(FieldEdit, bool)> {
     // Where the scrub began and how far it has taken the value (the modifiers can change on
     // the way: each stretch counts at its own rate).
     let scrub_id = id.with("scrub");
     if response.dragged() || response.drag_stopped() {
         let began = response.drag_started();
-        let (v0, mut amount, last_speed, last_rise): (f64, f64, &'static str, f64) =
-            ui.data(|d| d.get_temp(scrub_id)).filter(|_| !began).unwrap_or((v, 0.0, "", 0.0));
+        let (v0, mut amount, last_speed, last_rise, mixed): (f64, f64, &'static str, f64, bool) =
+            ui.data(|d| d.get_temp(scrub_id)).filter(|_| !began).unwrap_or((value.unwrap_or(0.0), 0.0, "", 0.0, value.is_none()));
         let (dx, rise, shift, alt) = ui.input(|i| {
             let p = &i.pointer;
             // As it begins: all the way from the press (a drag is one only after a few points).
@@ -213,12 +222,23 @@ pub(crate) fn scrub(ui: &Ui, id: Id, response: &Response, value: Option<f64>, st
             if notice != last_speed && !(last_speed.is_empty() && speed == 1.0) {
                 ui.data_mut(|d| d.insert_temp(scrub_notice_id(), notice));
             }
-            ui.data_mut(|d| d.insert_temp(scrub_id, (v0, amount, notice, rise)));
+            ui.data_mut(|d| d.insert_temp(scrub_id, (v0, amount, notice, rise, mixed)));
         }
         let quantum = if alt { step * 0.1 } else { step };
-        return Some(FieldEdit::Scrub(scrubbed(v0, amount, quantum), response.drag_stopped()));
+        return Some((FieldEdit::Scrub(scrubbed(v0, amount, quantum), response.drag_stopped()), mixed));
     }
     None
+}
+
+/// A number field's scrub: by its label, or by the field itself (`field`, while Alt makes the drag
+/// a scrub there, so it is not the fine rate). With no single value ("Mixed") each layer moves by
+/// the scrubbed amount from its own.
+fn field_scrub(ui: &Ui, id: Id, lead: &Response, field: Option<&Response>, value: Option<f64>, step: f64) -> Option<Edit> {
+    let (edit, mixed) = scrub_mixed(ui, id, lead, value, step, true).or_else(|| field.and_then(|f| scrub_mixed(ui, id, f, value, step, false)))?;
+    Some(match edit {
+        FieldEdit::Scrub(by, done) if mixed => Edit::EachScrub(by, done),
+        e => Edit::All(e),
+    })
 }
 
 pub(crate) fn fmt_num(v: f64) -> String {
@@ -495,11 +515,8 @@ fn number_field_impl(
     if lead_resp.hovered() || lead_resp.dragged() || (alt_now && editing.is_none() && field_resp.hovered()) || (alt_scrub && field_resp.dragged()) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
     }
-    // On the field, Alt is what makes the drag a scrub, so it is not the fine rate there.
-    if let Some(edit) =
-        scrub(ui, id, &lead_resp, value, step, true).or_else(|| alt_scrub.then(|| scrub(ui, id, &field_resp, value, step, false)).flatten())
-    {
-        out = Some(Edit::All(edit));
+    if let Some(edit) = field_scrub(ui, id, &lead_resp, alt_scrub.then_some(&field_resp), value, step) {
+        out = Some(edit);
     }
     let (key_step, key_big) = key_steps(ui.ctx(), suffix, step);
     // The keyboard is on the field (also in a window that isn't in front: keys reach one only
