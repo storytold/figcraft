@@ -621,3 +621,48 @@ fn mixed_runs_paint_each_decoration_in_its_own_colour_or_its_run_fill() {
     let d_of = |p: &str| p.split("d=\"").nth(1).and_then(|s| s.split('"').next()).unwrap().to_string();
     assert!(d_of(&green).starts_with(&d_of(bare_green)) && d_of(&green).len() > d_of(bare_green).len(), "{svg}\n{bare}");
 }
+
+/// A text in a family no machine has, with the line breaks a file saved for a box 10% narrower
+/// than the stand-in sets its first line (`tall`: a truncating box 5% shorter than the stand-in
+/// sets its lines, as the file saved it). None on a machine without fonts.
+fn stand_in_text(tall: bool) -> Option<(Document, NodeId, f64)> {
+    use figcraft_doc::{TextAutoResize, TextData};
+    figcraft_text::scan_system_fonts();
+    let mut d = Document::new("t");
+    let page = d.first_page()?;
+    let mut t = TextData::new("Lorem ipsum a");
+    t.style.font_family = "Figcraft Missing Test Family".into();
+    t.style.font_size = 20.0;
+    t.auto_resize = if tall { TextAutoResize::Truncate } else { TextAutoResize::None };
+    let one_line = TextData { characters: "Lorem ipsum".into(), auto_resize: TextAutoResize::WidthAndHeight, ..t.clone() };
+    let w = figcraft_text::layout(&one_line, None, None).width * 0.9;
+    if w <= 0.0 {
+        return None;
+    }
+    t.save_breaks(vec![12], w);
+    let h = figcraft_text::layout(&t, Some(w), None).height * if tall { 0.95 } else { 1.0 };
+    t.save_breaks_in(vec![12], w, h);
+    let id = d.create(page, NodeKind::Text(t.into()), "Text", 0.0, 0.0, w, h).ok()?;
+    d.get_mut(id).ok()?.fills = vec![Paint::solid(Color::BLACK)];
+    Some((d, id, w))
+}
+
+#[test]
+fn live_text_a_stand_in_condensed_keeps_to_its_box() {
+    let Some((d, id, w)) = stand_in_text(false) else { return };
+    let svg = export_svg(&d, &[id], &SvgOptions { outline_text: false, ..SvgOptions::default() }).unwrap();
+    assert!(svg.contains("lengthAdjust=\"spacingAndGlyphs\""), "{svg}");
+    let lengths: Vec<f64> = svg.split("textLength=\"").skip(1).filter_map(|s| s.split('"').next()?.parse().ok()).collect();
+    // The first line's text ends in the space it wrapped after, which hangs past the box on any
+    // line (under half an em at 20 px); its visible text ends at the box.
+    assert!(!lengths.is_empty() && lengths.iter().all(|l| *l <= w + 10.0), "{lengths:?} in a box {w} wide");
+    // Unhinted, the stand-in sets "Lorem ipsum" alone 10% wider than the box.
+    assert!(lengths[0] < w / 0.9, "{lengths:?}: condensed");
+}
+
+#[test]
+fn live_text_drawn_closer_together_is_outlined() {
+    let Some((d, id, _)) = stand_in_text(true) else { return };
+    let svg = export_svg(&d, &[id], &SvgOptions { outline_text: false, ..SvgOptions::default() }).unwrap();
+    assert!(!svg.contains("<tspan") && svg.contains("<path "), "{svg}");
+}

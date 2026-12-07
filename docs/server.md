@@ -310,7 +310,11 @@ which other files use without anyone copying the library file around.
   layers and files using each style and variable with their insertions and detachments, and
   those setting each variable mode with its insertions. Applying a style or variable, or setting
   a mode, or copying or duplicating content that uses it, inserts it, and the Detach button
-  detaches it. Layers inside instances count for their component. Files are
+  detaches it. Under each component, style and variable (not variable modes) a small chart shows
+  the period week by week: insertions rise above its middle line and detachments hang below it. Point
+  at a week, or Tab to the chart and step through the weeks with ← and →, to see that week's date
+  and both counts. A row with nothing in the period says so instead. A list longer than eight
+  rows shows the rest with **Show all**. Layers inside instances count for their component. Files are
   told apart by their names; a file's report changes only when its usage does. The server counts
   what a file's totals grow past their highest in the week it hears of it, keeps a year of weeks,
   and counts an undo and a redo once. A server from before these counts refuses the reports
