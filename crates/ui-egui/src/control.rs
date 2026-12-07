@@ -603,7 +603,9 @@ pub fn background(app: &mut FigApp, ctx: &Context) {
             let before = app.control_synthetic;
             app.control_synthetic = true;
             crate::windows::guard(app, ctx, |app| {
-                res = figcraft_engine::file_access::confined(r.roots.as_ref(), || handle(app, ctx, &r.method, &r.params));
+                res = figcraft_engine::file_access::from_automation(|| {
+                    figcraft_engine::file_access::confined(r.roots.as_ref(), || handle(app, ctx, &r.method, &r.params))
+                });
             });
             app.control_synthetic = before;
             res
@@ -844,7 +846,9 @@ fn route_queued(app: &mut FigApp, ctx: &Context, viewport: egui::ViewportId, now
     // restored so a batch already in a frame's raw input keeps its own provenance).
     let before = app.control_synthetic;
     app.control_synthetic = true;
-    let res = figcraft_engine::file_access::confined(r.roots.as_ref(), || handle(app, ctx, &r.method, &r.params));
+    let res = figcraft_engine::file_access::from_automation(|| {
+        figcraft_engine::file_access::confined(r.roots.as_ref(), || handle(app, ctx, &r.method, &r.params))
+    });
     app.control_synthetic = before;
     if r.method == "ui.input" && std::mem::take(&mut app.control_input_queued) {
         // The frame that applies the batch runs confined to its roots: a queued shortcut (Save)
@@ -1166,6 +1170,22 @@ fn touch(events: &mut Vec<egui::Event>, e: &Value, at: egui::Pos2) -> Result<(),
     Ok(())
 }
 
+/// The egui modifiers a synthesized event carries on `platform` for its `cmd`/`ctrl`: the ones a
+/// real keyboard event holds there (Cmd is `mac_cmd` and `command` on macOS, Ctrl is `ctrl` and
+/// `command` elsewhere), so `keymap::same_mods`, which compares exactly on Mac, meets a Cmd
+/// binding's keys as the user's own press gives them (#2361).
+pub(crate) fn synthetic_mods(platform: figcraft_engine::keymap::Platform, e: &Value) -> egui::Modifiers {
+    let (cmd, ctrl, alt, shift) = (b(e, "cmd"), b(e, "ctrl"), b(e, "alt"), b(e, "shift"));
+    match platform {
+        figcraft_engine::keymap::Platform::Mac => egui::Modifiers { alt, ctrl, shift, mac_cmd: cmd, command: cmd },
+        // Cmd and Ctrl are one key here (`keymap::same_mods`), as egui reports Ctrl.
+        figcraft_engine::keymap::Platform::Other => {
+            let primary = cmd || ctrl;
+            egui::Modifiers { alt, ctrl: primary, shift, mac_cmd: false, command: primary }
+        }
+    }
+}
+
 fn ui_input(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String> {
     let list = p.get("events").and_then(Value::as_array).ok_or(
         "`events` required: [{move|down|up: [x, y]} | {touch: [x, y], phase, finger?} | {key, shift?, alt?, cmd?} | {text} | {leave: true}]",
@@ -1177,11 +1197,11 @@ fn ui_input(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String>
     };
     let mut events = Vec::new();
     let mut pads = Vec::new();
+    let platform = crate::shortcuts::platform();
     for e in list.iter().take(256) {
         let button =
             if e.get("button").and_then(Value::as_str) == Some("secondary") { egui::PointerButton::Secondary } else { egui::PointerButton::Primary };
-        let command = b(e, "cmd") || b(e, "ctrl");
-        let mods = egui::Modifiers { alt: b(e, "alt"), ctrl: command, shift: b(e, "shift"), mac_cmd: false, command };
+        let mods = synthetic_mods(platform, e);
         if let Some(p) = e.get("move").and_then(pos) {
             events.push(egui::Event::PointerMoved(p));
         } else if let Some((p, pressed)) = e.get("down").and_then(pos).map(|p| (p, true)).or_else(|| e.get("up").and_then(pos).map(|p| (p, false))) {
@@ -1211,14 +1231,7 @@ fn ui_input(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String>
         } else if b(e, "leave") {
             events.push(egui::Event::PointerGone);
         } else if let Some(h) = e.get("hold") {
-            let held = egui::Modifiers {
-                alt: b(h, "alt"),
-                ctrl: b(h, "cmd") || b(h, "ctrl"),
-                shift: b(h, "shift"),
-                mac_cmd: false,
-                command: b(h, "cmd") || b(h, "ctrl"),
-            };
-            events.push(egui::Event::ModifiersChanged(held));
+            events.push(egui::Event::ModifiersChanged(synthetic_mods(platform, h)));
         } else {
             return Err(format!("unknown input event {e}"));
         }

@@ -15,7 +15,7 @@ use figcraft_doc::NodeId;
 
 const ID: &str = "org.test.note";
 
-fn manifest(id: &str, api: u32) -> Value {
+pub(crate) fn manifest(id: &str, api: u32) -> Value {
     json!({"id": id, "name": "Note", "version": "1.0.0", "main": "n.wasm", "api": api, "widget": true, "permissions": {"access": "read"}})
 }
 
@@ -36,7 +36,7 @@ fn look(bare: bool) -> Value {
 }
 
 /// The note plugin's module; `on_field` runs on a field edit (default: return without drawing).
-fn note(on_field: &str) -> Vec<u8> {
+pub(crate) fn note(on_field: &str) -> Vec<u8> {
     let mut w = W::default();
     let (field, reset) = (w.has(r#""field":"label""#), w.has(r#""menu":"reset""#));
     let (bare, full) = (w.render(&look(true)), w.render(&look(false)));

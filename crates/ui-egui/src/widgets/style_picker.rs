@@ -377,6 +377,24 @@ impl Key {
     }
 }
 
+/// The command (and its params) picking a style ([`Act::Apply`]) or colour variable ([`Act::Bind`])
+/// runs on `ids`' `slot`, or on a Selection colors row's paints `colors`; None for other acts.
+fn pick_command(act: &Act, ids: &[NodeId], slot: StyleSlot, colors: Option<&[PaintTarget]>) -> Option<(&'static str, Value)> {
+    Some(match (act, colors) {
+        (Act::Apply(key), Some(targets)) => key.apply_to_colors(targets),
+        (Act::Apply(key), None) => key.apply(ids, slot),
+        (Act::Bind(pick), Some(targets)) => {
+            let mut q = json!({"targets": targets, "variable": pick.id});
+            if let Some(lib) = &pick.library {
+                q["library"] = json!(lib);
+            }
+            ("selection.bindColorVariable", q)
+        }
+        (Act::Bind(pick), None) => crate::variable_ui::bind_command(ids, slot.key(), pick),
+        _ => return None,
+    })
+}
+
 /// What the user asked the picker to do this frame.
 enum Act {
     Apply(Key),
@@ -396,10 +414,11 @@ enum Act {
     ToggleView,
 }
 
-/// What a listing reports besides acts: the style under the pointer, and the preview budget.
+/// What a listing reports besides acts: the style or variable under the pointer (as the pick it
+/// would be), and the preview budget.
 struct Frame {
     act: Option<Act>,
-    hover: Option<Key>,
+    hover: Option<Act>,
     /// Text previews still allowed to render this frame.
     budget: usize,
 }
@@ -509,7 +528,7 @@ fn preview(ui: &Ui, r: Rect, s: &Style, slot: StyleSlot) {
 /// Click, right-click and hover on a listed style become acts.
 fn react(resp: &Response, key: Key, editable: bool, out: &mut Frame) {
     if resp.hovered() {
-        out.hover = Some(key.clone());
+        out.hover = Some(Act::Apply(key.clone()));
     }
     if resp.secondary_clicked() && editable {
         out.act = Some(Act::Edit(key.style));
@@ -819,8 +838,13 @@ fn listing(app: &FigApp, ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut 
             crate::variable_ui::group_caption(ui, *lib, c);
             let all = lib.map_or(&doc.variables, |l| &l.doc.variables);
             for v in vars {
-                if crate::variable_ui::variable_row(ui, all, v, W, crate::variable_ui::is_current(doc, current.as_deref(), *lib, v)) {
-                    out.act = Some(Act::Bind(crate::variable_ui::Pick { library: lib.map(|l| l.manifest.id.clone()), id: v.id.clone() }));
+                let resp = crate::variable_ui::variable_row(ui, all, v, W, crate::variable_ui::is_current(doc, current.as_deref(), *lib, v));
+                let pick = || Act::Bind(crate::variable_ui::Pick { library: lib.map(|l| l.manifest.id.clone()), id: v.id.clone() });
+                if resp.hovered() {
+                    out.hover = Some(pick());
+                }
+                if resp.clicked() {
+                    out.act = Some(pick());
                 }
             }
         }
@@ -1341,34 +1365,17 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     let ids = p.ids.clone();
     let slot = p.slot;
     let colors = p.colors.clone();
-    // The canvas shows the text style under the pointer on the selected text.
-    if slot == StyleSlot::Text
-        && !close
+    // The canvas shows the style or colour variable under the pointer on what the picker acts on.
+    if !close
         && out.act.is_none()
-        && let Some(key) = &out.hover
+        && let Some((cmd, params)) = out.hover.as_ref().and_then(|h| pick_command(h, &ids, slot, colors.as_deref()))
     {
-        let (cmd, params) = key.apply(&ids, slot);
         app.preview_text(ctx, cmd, params);
     }
     match out.act {
-        Some(Act::Apply(key)) => {
-            let (cmd, params) = match &colors {
-                Some(targets) => key.apply_to_colors(targets),
-                None => key.apply(&ids, slot),
-            };
-            app.run(cmd, params);
-            close = true;
-        }
-        Some(Act::Bind(pick)) => {
-            match &colors {
-                Some(targets) => {
-                    let mut q = json!({"targets": targets, "variable": pick.id});
-                    if let Some(lib) = &pick.library {
-                        q["library"] = json!(lib);
-                    }
-                    app.run("selection.bindColorVariable", q);
-                }
-                None => crate::variable_ui::bind(app, &ids, slot.key(), &pick),
+        Some(pick @ (Act::Apply(_) | Act::Bind(_))) => {
+            if let Some((cmd, params)) = pick_command(&pick, &ids, slot, colors.as_deref()) {
+                app.run(cmd, params);
             }
             close = true;
         }

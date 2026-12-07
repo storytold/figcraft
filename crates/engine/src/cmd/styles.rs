@@ -993,8 +993,13 @@ pub(crate) fn rebind_paint_alpha(fills: &mut [Paint], strokes: &mut [Paint], fie
     }
 }
 
-/// `variable.setMode`: choose a collection's mode on frames (the page when none are given).
+/// `variable.setMode`: choose a collection's mode on frames (the page when none are given); a
+/// library collection's mode counts as inserted on each layer that takes it.
 pub fn set_mode(s: &mut Session, p: &Value) -> Result<Value> {
+    crate::library::counting_links(s, false, |s| set_modes(s, p))
+}
+
+fn set_modes(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "variable.setMode";
     let c = req_string(cmd, p, "collection")?;
     let doc = s.doc()?;
@@ -1474,10 +1479,12 @@ fn apply_bindings_matching(doc: &mut Document, only: Option<&std::collections::B
         return;
     }
 
-    let bound: Vec<NodeId> = match only {
+    let mut bound: Vec<NodeId> = match only {
         Some(ids) => ids.iter().copied().filter(|i| doc.node(*i).is_some_and(|n| !n.bound.is_empty())).collect(),
         None => doc.nodes().filter(|n| !n.bound.is_empty()).map(|n| n.id).collect(),
     };
+    // Parents first: a bound size resizes the layers inside, whose own bindings then win (#3027).
+    bound.sort_by_cached_key(|i| doc.ancestors(*i).len());
     for id in bound {
         let modes = doc.modes_for(id);
         let scale = scale_of(doc, id);

@@ -581,3 +581,62 @@ fn a_clipboard_png_with_a_cut_off_body_falls_back_to_the_decoded_image() {
     let pasted = doc.nodes().find(|n| n.name == "Pasted image").expect("pasted from the decoded image");
     assert_eq!((pasted.width, pasted.height), (2.0, 2.0));
 }
+
+/// SVG code copied in an editor or a web page often comes with a picture of it on the clipboard:
+/// the code wins and pastes as editable layers, not as a flat image (#2195).
+#[test]
+fn svg_code_copied_with_a_picture_of_it_pastes_as_vectors() {
+    let vectors = |w: &Win| w.app.session.doc().unwrap().nodes().filter(|n| matches!(n.kind, figcraft_doc::NodeKind::Vector { .. })).count();
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><path d="M0 0H24V24Z" fill="#f00"/></svg>"##;
+    for (image, png) in [(Some((2, 2, vec![255; 16])), None), (None, Some(retina_screenshot(48, 48)))] {
+        let mut w = Win::new();
+        *w.clip.borrow_mut() = Clip { text: Some(svg.into()), image, png, ..Clip::default() };
+        let before = vectors(&w);
+        w.cmd_v();
+        assert_eq!(w.named("Pasted image"), 0, "the picture beside the code is not what pastes");
+        assert!(vectors(&w) > before, "the code's path pastes as a vector");
+    }
+}
+
+/// Tab-indented SVG code pasted on a board imports as vectors: its tabs don't make it a table (#2195).
+#[test]
+fn tab_indented_svg_code_on_a_board_pastes_as_vectors() {
+    let vectors = |w: &Win| w.app.session.doc().unwrap().nodes().filter(|n| matches!(n.kind, figcraft_doc::NodeKind::Vector { .. })).count();
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\">\n\t<path d=\"M0 0H24V24Z\" fill=\"#f00\"/>\n\t<path d=\"M0 0H12V12Z\" fill=\"#00f\"/>\n</svg>\n";
+    assert!(figcraft_engine::board_table::spreadsheet_cells(svg).is_some(), "the markup alone reads as cells");
+    let mut w = Win::new();
+    w.app.session.execute("file.newBoard", &json!({})).unwrap();
+    w.frame(vec![]);
+    *w.clip.borrow_mut() = Clip { text: Some(svg.into()), image: Some((2, 2, vec![255; 16])), ..Clip::default() };
+    let before = vectors(&w);
+    w.cmd_v();
+    assert_eq!(w.named("Pasted image"), 0, "the picture beside the code is not what pastes");
+    assert!(vectors(&w) > before, "the code's paths paste as vectors, not as a table");
+}
+
+/// Markup cut off part way: it starts like SVG but doesn't import.
+const BROKEN_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\">\n\t<path d=\"M0 0H24V24Z\"/>\n\t<path d=";
+
+/// SVG code that doesn't import leaves the picture beside it to paste, without an error (#2195).
+#[test]
+fn broken_svg_code_copied_with_a_picture_pastes_the_picture() {
+    let mut w = Win::new();
+    *w.clip.borrow_mut() = Clip { text: Some(BROKEN_SVG.into()), image: Some((2, 2, vec![255; 16])), ..Clip::default() };
+    w.cmd_v();
+    assert_eq!(w.named("Pasted image"), 1, "the picture pastes when the code doesn't import");
+    assert!(w.app.ui.last_error.is_none(), "no error for the code: {:?}", w.app.ui.last_error);
+}
+
+/// Tab-indented SVG code that doesn't import still makes the table its cells read as on a board (#2195).
+#[test]
+fn broken_tab_indented_svg_code_on_a_board_still_makes_a_table() {
+    assert!(figcraft_engine::board_table::spreadsheet_cells(BROKEN_SVG).is_some(), "the markup reads as cells");
+    let tables = |w: &Win| w.app.session.doc().unwrap().nodes().filter(|n| n.board == Some(figcraft_doc::BoardItem::Table)).count();
+    let mut w = Win::new();
+    w.app.session.execute("file.newBoard", &json!({})).unwrap();
+    w.frame(vec![]);
+    *w.clip.borrow_mut() = Clip { text: Some(BROKEN_SVG.into()), ..Clip::default() };
+    w.cmd_v();
+    assert_eq!(tables(&w), 1, "the cells make a table when the code doesn't import");
+    assert!(w.app.ui.last_error.is_none(), "no error for the code: {:?}", w.app.ui.last_error);
+}

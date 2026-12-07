@@ -24,12 +24,30 @@ impl Session {
 
     /// A double-click on an edge handle of the one selected layer auto layout sizes: Hug contents
     /// on that axis for an auto layout frame, Fill container with Alt for a child of one (a
-    /// vertical edge sizes the width, a horizontal one the height). Whether it applied: on any
-    /// other layer, or off the edges, the double-click goes on as before.
+    /// vertical edge sizes the width, a horizontal one the height), and Auto width for a text layer
+    /// without it on its left or right edge. Whether it applied: on any other layer, or off the
+    /// edges, the double-click goes on as before.
     fn edge_double_click(&mut self, doc: &Document, sel: &[NodeId], ev: &PointerEvent) -> Result<bool> {
         let [id] = sel[..] else { return Ok(false) };
         let Some(super::Handle::Edge(edge)) = super::handles::handle_at(doc, sel, ev.p(), ev.zoom) else { return Ok(false) };
         let Some(n) = doc.node(id) else { return Ok(false) };
+        // Edges run top, right, bottom, left: the odd ones are vertical and size the width. While
+        // the text is being edited, a double-click selects a word instead. A text that fills its
+        // auto layout parent's width hugs its text too, or the parent would keep stretching it.
+        let fills = n.child_layout.sizing_h == Sizing::Fill;
+        if !ev.alt
+            && edge % 2 == 1
+            && n.kind.text().is_some_and(|t| t.auto_resize != TextAutoResize::WidthAndHeight || fills)
+            && self.ds()?.text_edit.is_none()
+        {
+            let mut props = serde_json::Map::new();
+            if fills {
+                props.insert("sizingH".to_string(), json!("hug"));
+            }
+            props.insert("textAutoResize".to_string(), json!("widthAndHeight"));
+            self.execute("node.set", &json!({"id": id, "props": props}))?;
+            return Ok(true);
+        }
         let applies = if ev.alt {
             !n.child_layout.absolute && n.parent.and_then(|p| doc.node(p)).is_some_and(|p| p.layout.is_some())
         } else {
@@ -38,7 +56,6 @@ impl Session {
         if !applies {
             return Ok(false);
         }
-        // Edges run top, right, bottom, left: the odd ones are vertical and size the width.
         let mut props = serde_json::Map::new();
         props.insert(if edge % 2 == 1 { "sizingH" } else { "sizingV" }.to_string(), json!(if ev.alt { "fill" } else { "hug" }));
         self.execute("node.set", &json!({"id": id, "props": props}))?;
@@ -67,6 +84,20 @@ impl Session {
             self.request_ui("canvas.renameLabel", serde_json::json!({"id": id}));
             return Ok(());
         }
+        // A selected straight connector's bend goes, and the line runs straight there again; the
+        // second press began dragging it: undo that.
+        if edits
+            && matches!(self.tool.tool, ToolId::Move | ToolId::Scale)
+            && !(ev.shift || ev.cmd || ev.alt)
+            && crate::board::end_handle_at(&doc, &sel, ev.p(), ev.zoom).is_none()
+            && let Some((id, portion)) = crate::board::path_handle_at(&doc, &sel, ev.p(), ev.zoom)
+            && let Some(bend) = crate::board::bend_of(&doc, id, portion)
+        {
+            self.tool.gesture = Gesture::None;
+            self.cancel_interaction()?;
+            self.execute("board.removeBend", &serde_json::json!({"id": id, "bend": bend}))?;
+            return Ok(());
+        }
         // Quick clicks on a widget's clickable part are clicks, one by one.
         if edits
             && matches!(self.tool.tool, ToolId::Move | ToolId::Scale)
@@ -78,17 +109,21 @@ impl Session {
             self.widget_click(ev.p(), ev.tol() * 2.0)?;
             return Ok(());
         }
-        // The second press began a move, a resize, a shape or a marquee: a double-click isn't one.
-        if matches!(self.tool.gesture, Gesture::Move { .. } | Gesture::Resize { .. } | Gesture::Draw { .. } | Gesture::Marquee { .. }) {
+        // The second press began a move, a resize, a shape, a marquee or a connector's reshape: a
+        // double-click isn't one.
+        if matches!(
+            self.tool.gesture,
+            Gesture::Move { .. } | Gesture::Resize { .. } | Gesture::Draw { .. } | Gesture::Marquee { .. } | Gesture::Reshape { .. }
+        ) {
             self.tool.gesture = Gesture::None;
             self.tool.overlay.marquee = None;
             self.cancel_interaction()?;
         }
-        // An edge of an auto layout object's bounding box: Hug contents on that axis, with Alt
-        // Fill container ("Tip: Double-click the vertical or horizontal edge of an auto layout
-        // object's bounding box to set it to Hug contents." and "Hold ⌥ Option or Alt and
-        // double-click the vertical or horizontal edge of an auto layout object's bounding box to
-        // set it to Fill container.", Guide to auto layout).
+        // A fixed-width text layer's side edge: Auto width. An edge of an auto layout object's
+        // bounding box: Hug contents on that axis, with Alt Fill container ("Tip: Double-click the
+        // vertical or horizontal edge of an auto layout object's bounding box to set it to Hug
+        // contents." and "Hold ⌥ Option or Alt and double-click the vertical or horizontal edge of
+        // an auto layout object's bounding box to set it to Fill container.", Guide to auto layout).
         if edits && matches!(self.tool.tool, ToolId::Move | ToolId::Scale) && !(ev.shift || ev.cmd) && self.edge_double_click(&doc, &sel, ev)? {
             return Ok(());
         }
@@ -254,8 +289,10 @@ impl Session {
         }
         d.insert(n, parent, None)?;
         // Edit ▸ Set default properties from a text layer: its fills and font (best effort).
-        if let Some(defaults) = &defaults {
-            let _ = crate::cmd::edit::apply_copied_props("edit.setDefaultProperties", d, id, defaults);
+        if let Some(defaults) = &defaults
+            && let Err(e) = crate::cmd::edit::apply_copied_props("edit.setDefaultProperties", d, id, defaults)
+        {
+            log::warn!("default properties not applied to a new text layer: {e}");
         }
         let line = d.node_mut(id).map_or(14.0, |n| {
             if let Some((w, h)) = figcraft_text::auto_size(n) {

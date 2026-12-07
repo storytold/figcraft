@@ -18,6 +18,7 @@ use super::items::{add, add_text, owner_of_text};
 use super::{INK, Result, Session, bad, boolean, get, id, is_board, num_or, parent_of, require, string, textedit};
 use crate::EngineError;
 
+mod drag;
 mod outline;
 pub use outline::{OutlineRow, OutlineStep, mind_outline, outline_drop, outline_step};
 pub(super) use outline::{mind_map_move, mind_map_outline};
@@ -94,6 +95,19 @@ impl Grow {
             Grow::Left => (Side::Left, Side::Right),
             Grow::Down => (Side::Bottom, Side::Top),
         }
+    }
+
+    /// Its name in commands (`board.mindMapAdd {side}`).
+    fn id(self) -> &'static str {
+        match self {
+            Grow::Right => "right",
+            Grow::Left => "left",
+            Grow::Down => "down",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Grow> {
+        [Grow::Right, Grow::Left, Grow::Down].into_iter().find(|g| g.id() == s)
     }
 
     /// Its line: an org chart's are right-angled reporting lines, the others curves.
@@ -199,6 +213,41 @@ fn child_side(bs: &[Branch], node: NodeId) -> Grow {
     } else {
         Grow::Right
     }
+}
+
+/// The ways a new child of mind map node `node` grows, as its "+" handles offer them (right, left
+/// or down, `board.mindMapAdd {side}`): its own branch's way, or for a first node its map's sides
+/// (both ways on both sides). `None` for anything but a mind map node on a board.
+pub fn mind_child_sides(doc: &Document, node: NodeId) -> Option<Vec<&'static str>> {
+    if !is_board(doc) || doc.node(node)?.board != Some(BoardItem::MindNode) {
+        return None;
+    }
+    let bs = branches(doc);
+    if arriving(&bs, node).is_some() {
+        return Some(vec![map_side(&bs, node).id()]);
+    }
+    Some(match map_sides(doc, &bs, node) {
+        MindSides::Right => vec!["right"],
+        MindSides::Left => vec!["left"],
+        MindSides::Both => vec!["right", "left"],
+        MindSides::Down => vec!["down"],
+    })
+}
+
+/// The way `board.mindMapAdd` grows a new child of `node` (`side` asked, or the way it would
+/// choose): a node's own way, and a first node's sideways (right or left) unless it is an org chart,
+/// or down when it has no sideways children; a first node with no children takes any.
+fn child_way(cmd: &str, bs: &[Branch], node: NodeId, side: Option<&str>) -> Result<Grow> {
+    let own = child_side(bs, node);
+    let Some(side) = side else { return Ok(own) };
+    let asked = Grow::parse(side).ok_or_else(|| bad(cmd, format!("`side` is right, left or down, not `{side}`")))?;
+    let first = arriving(bs, node).is_none();
+    let lone = first && bs.iter().all(|b| b.parent != node);
+    let fits = asked == own || lone || (first && own != Grow::Down && asked != Grow::Down);
+    if !fits {
+        return Err(bad(cmd, format!("a child of that node grows {}", own.id())));
+    }
+    Ok(asked)
 }
 
 /// Which sides of its first node a mind map grows on, or down from it as an org chart
@@ -474,6 +523,12 @@ pub(super) fn mind_map_add(s: &mut Session, p: &Value) -> Result<Value> {
         Some("sibling") => true,
         Some(other) => return Err(bad(cmd, format!("`relation` is child or sibling, not `{other}`"))),
     };
+    // Strict: `string` would read an array or object as absent and add on the default side.
+    let side =
+        get(p, "side").map(|v| v.as_str().map(str::to_owned).ok_or_else(|| bad(cmd, "`side` must be a string: right, left or down"))).transpose()?;
+    if sibling && side.is_some() {
+        return Err(bad(cmd, "`side` is for a child: a sibling grows its node's way"));
+    }
     let (page, container) = (s.page()?, n.parent.ok_or_else(|| bad(cmd, "that node has no parent"))?);
     if doc.page_of(from) != Some(page) {
         return Err(bad(cmd, "that node is on another page"));
@@ -492,7 +547,7 @@ pub(super) fn mind_map_add(s: &mut Session, p: &Value) -> Result<Value> {
         };
         (a.parent, a.grow, to)
     } else {
-        let grow = child_side(&bs, from);
+        let grow = child_way(cmd, &bs, from, side.as_deref())?;
         let last = map_children(doc, &bs, from, grow).last().and_then(|l| doc.world_bounds(*l));
         let to = match grow {
             Grow::Down => Point::new(last.map_or(at.center().x - MIND_MIN_W / 2.0, |l| l.x1 + MIND_GAP_Y), at.y1 + MIND_GAP_X),
@@ -583,7 +638,8 @@ fn hangs_under(bs: &[Branch], node: NodeId, top: NodeId) -> bool {
 /// A node that moved by itself (a drag, a nudge) and whose middle is now on another node becomes
 /// that node's child, with everything under it: its branch leaves the new parent ("Dropping a node
 /// on another node makes it that node's child"). A first node, with no branch arriving, and a
-/// drop on a node under the moved one change nothing. The layers whose places follow are stirred.
+/// drop on a node under the moved one change nothing, nor does a node its map's layout put where
+/// it is ([`laid_out`]). The layers whose places follow are stirred.
 fn regraft(doc: &mut Document, before: &Document, touched: &BTreeSet<NodeId>) -> BTreeSet<NodeId> {
     let mut stirred = BTreeSet::new();
     let is_node = |doc: &Document, id: NodeId| doc.node(id).is_some_and(|n| n.board == Some(BoardItem::MindNode));
@@ -599,6 +655,10 @@ fn regraft(doc: &mut Document, before: &Document, touched: &BTreeSet<NodeId>) ->
             .filter(|t| *t != id && is_node(doc, *t) && doc.page_of(*t) == page && doc.world_bounds(*t).is_some_and(|r| r.contains(mid)))
             .find(|t| !hangs_under(&bs, *t, id));
         let Some(onto) = onto.filter(|t| *t != a.parent) else { continue };
+        // Moved by its map's layout (`board.mindMapMove`, a layout change), not by itself.
+        if laid_out(doc, &bs, id) {
+            continue;
+        }
         let grow = child_side(&bs, onto);
         let (out, back) = grow.sides();
         if let Some(BoardItem::Connector(c)) = doc.node_mut(a.line).and_then(|n| n.board.as_mut()) {
@@ -612,6 +672,17 @@ fn regraft(doc: &mut Document, before: &Document, touched: &BTreeSet<NodeId>) ->
         }
     }
     stirred
+}
+
+/// Whether node `id` stands where its map's layout puts it: a command that laid the map out moved
+/// it there, so it didn't move by itself (a node moved by hand has left its place).
+fn laid_out(doc: &Document, bs: &[Branch], id: NodeId) -> bool {
+    let (_, kids) = children_of(bs);
+    let root = map_root(bs, id);
+    let Some((boxes, _)) = map_boxes(doc, root, &kids) else { return false };
+    let to = if child_side(bs, root) == Grow::Down { mind_layout_down(&boxes) } else { mind_layout(&boxes) };
+    let at = to.into_iter().find(|(n, _)| *n == id).map(|(_, p)| p);
+    at.zip(doc.world_bounds(id)).is_some_and(|(p, r)| (p - r.origin()).hypot() <= 1e-6)
 }
 
 /// The boxes of the map under `root`, breadth first (so a parent always comes before its

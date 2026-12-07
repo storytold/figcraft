@@ -808,3 +808,51 @@ fn a_main_pasted_from_its_library_file_is_an_instance_of_it() {
     healthy(&s);
     let _ = std::fs::remove_dir_all(d);
 }
+
+/// A publish whose `include` leaves out a component, style or collection the last version offered
+/// is refused, naming them, unless `exclude` names them: listing the one changed component no
+/// longer takes every other asset out of the library.
+#[test]
+fn an_include_that_leaves_out_offered_assets_is_refused() {
+    let mut s = Session::new();
+    let k = kit(&mut s);
+    ex(&mut s, "variable.createCollection", json!({"name": "Theme"}));
+    ex(&mut s, "variable.create", json!({"collection": "Theme", "name": "ink", "type": "color", "value": "#000000"}));
+    let r = ex(&mut s, "library.publish", json!({}));
+    assert_eq!((r["components"].as_u64(), r["styles"].as_u64(), r["collections"].as_u64()), (Some(2), Some(1), Some(1)), "{r}");
+    ex(&mut s, "node.set", json!({"id": k.card, "props": {"fill": "#eeeeee"}}));
+    let e = s.execute("library.publish", &json!({"include": [k.card]})).unwrap_err().to_string();
+    for name in ["\"Button\"", "\"Brand\"", "\"Theme\""] {
+        assert!(e.contains(name), "the refusal names {name}: {e}");
+    }
+    assert_eq!(s.doc().unwrap().published.as_ref().map(|p| p.manifest.version), Some(1), "nothing was published");
+    // Listing them keeps them offered; naming them in `exclude` withdraws them.
+    let r = ex(&mut s, "library.publish", json!({"include": [k.card, "Button", "Brand", "Theme"]}));
+    assert_eq!((r["components"].as_u64(), r["styles"].as_u64(), r["collections"].as_u64()), (Some(2), Some(1), Some(1)), "{r}");
+    ex(&mut s, "node.set", json!({"id": k.card, "props": {"fill": "#dddddd"}}));
+    let r = ex(&mut s, "library.publish", json!({"include": [k.card], "exclude": ["Button", "Brand", "Theme"]}));
+    assert_eq!((r["components"].as_u64(), r["styles"].as_u64(), r["collections"].as_u64()), (Some(1), Some(0), Some(0)), "{r}");
+    // What the last version didn't offer can stay out without naming it.
+    ex(&mut s, "node.set", json!({"id": k.card, "props": {"fill": "#cccccc"}}));
+    ex(&mut s, "library.publish", json!({"include": [k.card]}));
+}
+
+/// The refusal names a left-out asset as it is called now, not by its name in the last version,
+/// and gives the id that selects only it: a name can be shared, or read as a style's id.
+#[test]
+fn a_refusal_names_a_renamed_asset_by_its_current_name() {
+    let mut s = Session::new();
+    let k = kit(&mut s);
+    ex(&mut s, "library.publish", json!({}));
+    ex(&mut s, "node.set", json!({"id": k.button, "props": {"name": "Primary button"}}));
+    let e = s.execute("library.publish", &json!({"include": [k.card, "Brand"]})).unwrap_err().to_string();
+    assert!(e.contains(&format!("\"Primary button\" ({})", k.button.0)), "{e}");
+    assert!(!e.contains("\"Button\""), "{e}");
+    // Renamed to the style's id, the component's name would select the style; its id selects it.
+    let style = s.doc().unwrap().styles[0].id.clone();
+    ex(&mut s, "node.set", json!({"id": k.button, "props": {"name": style}}));
+    let e = s.execute("library.publish", &json!({"include": [k.card, style]})).unwrap_err().to_string();
+    assert!(e.contains(&format!("\"{style}\" ({})", k.button.0)), "{e}");
+    let r = ex(&mut s, "library.publish", json!({"include": [k.card, style], "exclude": [k.button.0]}));
+    assert_eq!((r["components"].as_u64(), r["styles"].as_u64()), (Some(1), Some(1)), "{r}");
+}

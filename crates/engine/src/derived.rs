@@ -264,14 +264,13 @@ fn reshaped(a: &Node, b: &Node) -> bool {
         || a.kind != b.kind
 }
 
-/// The layers whose variable bindings an edit may have changed: every bound layer when a variable
-/// changed, else the touched layers and everything below those that moved, are new, chose
+/// The layers whose variable bindings an edit may have changed: every bound layer when a
+/// collection changed; the layers bound to a variable that may read differently (themselves or
+/// through a style); and the touched layers and everything below those that moved, are new, chose
 /// another variable mode or became an instance of another main (modes are inherited, an
 /// instance's from its main too), and the instances of a main that chose another mode.
-fn binding_scope(doc: &Document, before: &Document, touched: &BTreeSet<NodeId>) -> Option<BTreeSet<NodeId>> {
-    if doc.variables != before.variables {
-        return None;
-    }
+pub(crate) fn binding_scope(doc: &Document, before: &Document, touched: &BTreeSet<NodeId>) -> Option<BTreeSet<NodeId>> {
+    let revalued = if doc.variables == before.variables { BTreeSet::new() } else { revalued_variables(&doc.variables, &before.variables)? };
     let main = |n: &Node| match n.kind {
         figcraft_doc::NodeKind::Instance { component, .. } => Some(component),
         _ => None,
@@ -295,7 +294,64 @@ fn binding_scope(doc: &Document, before: &Document, touched: &BTreeSet<NodeId>) 
             }
         }
     }
+    // Only these, not every bound layer: a colour picker dragged on a variable edits it each
+    // frame, and a large file's bound layers took seconds (#3027).
+    if !revalued.is_empty() {
+        let styles: BTreeSet<&str> = doc.styles.iter().filter(|s| s.bound.values().any(|v| revalued.contains(v))).map(|s| s.id.as_str()).collect();
+        // A layer in scope applies all its bindings: a bound size resizes it, and the layers inside
+        // it by their constraints, whose own bindings then resolve again.
+        const SIZES: &[&str] = &["width", "height", "w", "h", "minWidth", "maxWidth", "minHeight", "maxHeight"];
+        let mut resized = BTreeSet::new();
+        for n in doc.nodes() {
+            if !n.bound.values().any(|v| revalued.contains(v)) && !style_vars::uses_any(n, &styles) {
+                continue;
+            }
+            out.insert(n.id);
+            if n.bound.keys().any(|f| SIZES.contains(&f.as_str())) {
+                resized.insert(n.id);
+            }
+        }
+        // Each subtree once: one inside another resized layer is already in it.
+        let inside = |id: NodeId| {
+            std::iter::successors(doc.node(id).and_then(|n| n.parent), |p| doc.node(*p).and_then(|n| n.parent))
+                .take(10_000)
+                .any(|a| resized.contains(&a))
+        };
+        for &id in resized.iter().filter(|i| !inside(**i)) {
+            out.extend(doc.subtree(id).into_iter().filter(|i| doc.node(*i).is_some_and(|n| !n.bound.is_empty())));
+        }
+    }
     Some(out)
+}
+
+/// The variables that may read differently in `now` than in `was`: those added, removed or
+/// changed, and those aliasing, calculating from or extending them. None when a collection
+/// changed: its modes decide every value read from it.
+pub(crate) fn revalued_variables(now: &figcraft_doc::Variables, was: &figcraft_doc::Variables) -> Option<BTreeSet<String>> {
+    if now.collections != was.collections {
+        return None;
+    }
+    // The first of equal ids, as `get_by_id` finds it.
+    fn index(vars: &figcraft_doc::Variables) -> std::collections::HashMap<&str, &figcraft_doc::Variable> {
+        let mut by_id = std::collections::HashMap::new();
+        for v in &vars.variables {
+            by_id.entry(v.id.as_str()).or_insert(v);
+        }
+        by_id
+    }
+    let (by_now, by_was) = (index(now), index(was));
+    let mut out: BTreeSet<String> = by_now.iter().filter(|(id, v)| by_was.get(*id) != Some(*v)).map(|(id, _)| id.to_string()).collect();
+    out.extend(by_was.keys().filter(|id| !by_now.contains_key(*id)).map(|id| id.to_string()));
+    loop {
+        let reads = |v: &figcraft_doc::Variable| {
+            v.extends.as_ref().is_some_and(|e| out.contains(e)) || v.values.values().any(|x| x.references().into_iter().any(|r| out.contains(r)))
+        };
+        let more: Vec<String> = now.variables.iter().filter(|v| !out.contains(&v.id) && reads(v)).map(|v| v.id.clone()).collect();
+        if more.is_empty() {
+            return Some(out);
+        }
+        out.extend(more);
+    }
 }
 
 /// Flag the frames and sections marked ready for dev (before this edit) that contain a layer whose

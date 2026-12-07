@@ -5,6 +5,8 @@
 //! any other layer. The metadata says what the object is for: which text a sticky note fits, what
 //! a connector joins, who placed a stamp.
 
+use std::f64::consts::FRAC_1_SQRT_2;
+
 use figcraft_color::Color;
 use figcraft_geom::kurbo::{Ellipse, RoundedRect};
 use figcraft_geom::{BezPath, Point, Rect, Shape, Vec2};
@@ -197,10 +199,17 @@ pub enum BoardShape {
     PredefinedProcess,
     ManualInput,
     InternalStorage,
+    Queue,
+    File,
+    Folder,
+    Shield,
+    MultipleDocuments,
+    SummingJunction,
+    Or,
 }
 
 impl BoardShape {
-    pub const ALL: [BoardShape; 23] = [
+    pub const ALL: [BoardShape; 30] = [
         BoardShape::Rectangle,
         BoardShape::RoundedRectangle,
         BoardShape::Ellipse,
@@ -220,10 +229,17 @@ impl BoardShape {
         BoardShape::Chevron,
         BoardShape::SpeechBubble,
         BoardShape::Database,
+        BoardShape::Queue,
         BoardShape::Document,
+        BoardShape::MultipleDocuments,
+        BoardShape::File,
+        BoardShape::Folder,
         BoardShape::PredefinedProcess,
         BoardShape::ManualInput,
         BoardShape::InternalStorage,
+        BoardShape::Shield,
+        BoardShape::SummingJunction,
+        BoardShape::Or,
     ];
 
     /// The id used in commands and saved files, and the English name shown in the UI.
@@ -252,6 +268,13 @@ impl BoardShape {
             BoardShape::PredefinedProcess => ("predefinedProcess", "Predefined process"),
             BoardShape::ManualInput => ("manualInput", "Manual input"),
             BoardShape::InternalStorage => ("internalStorage", "Internal storage"),
+            BoardShape::Queue => ("queue", "Queue"),
+            BoardShape::File => ("file", "File"),
+            BoardShape::Folder => ("folder", "Folder"),
+            BoardShape::Shield => ("shield", "Shield"),
+            BoardShape::MultipleDocuments => ("multipleDocuments", "Multiple documents"),
+            BoardShape::SummingJunction => ("summingJunction", "Summing junction"),
+            BoardShape::Or => ("or", "Or"),
         }
     }
 
@@ -312,9 +335,52 @@ impl BoardShape {
             BoardShape::Chevron => poly(&[(0.0, 0.0), (0.72, 0.0), (1.0, 0.5), (0.72, 1.0), (0.0, 1.0), (0.28, 0.5)]),
             BoardShape::ManualInput => poly(&[(0.0, 0.25), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]),
             BoardShape::Database => database(w, h),
+            BoardShape::Queue => queue(w, h),
             BoardShape::Document => document(w, h),
-            BoardShape::PredefinedProcess => with_lines(w, h, &[[0.1, 0.0, 0.1, 1.0], [0.9, 0.0, 0.9, 1.0]]),
-            BoardShape::InternalStorage => with_lines(w, h, &[[0.12, 0.0, 0.12, 1.0], [0.0, 0.12, 1.0, 0.12]]),
+            BoardShape::MultipleDocuments => multiple_documents(w, h),
+            BoardShape::File => {
+                // A page with its top right corner folded down.
+                let c = r * 0.2;
+                let mut p = BezPath::new();
+                p.move_to((0.0, 0.0));
+                p.line_to((w - c, 0.0));
+                p.line_to((w, c));
+                p.line_to((w, h));
+                p.line_to((0.0, h));
+                p.close_path();
+                p.move_to((w - c, 0.0));
+                p.line_to((w - c, c));
+                p.line_to((w, c));
+                p
+            }
+            BoardShape::Folder => {
+                // A tab on the top left, set off from the body by a line.
+                let mut p = poly(&[(0.0, 0.0), (0.38, 0.0), (0.46, 0.14), (1.0, 0.14), (1.0, 1.0), (0.0, 1.0)]);
+                p.move_to((0.0, h * 0.14));
+                p.line_to((w * 0.46, h * 0.14));
+                p
+            }
+            BoardShape::Shield => {
+                // Straight sides down to the middle, then curving in to a point.
+                let mut p = BezPath::new();
+                p.move_to((0.0, 0.0));
+                p.line_to((w, 0.0));
+                p.line_to((w, h * 0.45));
+                p.curve_to((w, h * 0.75), (w * 0.75, h * 0.9), (w * 0.5, h));
+                p.curve_to((w * 0.25, h * 0.9), (0.0, h * 0.75), (0.0, h * 0.45));
+                p.close_path();
+                p
+            }
+            BoardShape::PredefinedProcess => with_lines(Rect::new(0.0, 0.0, w, h).to_path(0.1), w, h, &[[0.1, 0.0, 0.1, 1.0], [0.9, 0.0, 0.9, 1.0]]),
+            BoardShape::InternalStorage => {
+                with_lines(Rect::new(0.0, 0.0, w, h).to_path(0.1), w, h, &[[0.12, 0.0, 0.12, 1.0], [0.0, 0.12, 1.0, 0.12]])
+            }
+            BoardShape::SummingJunction => {
+                // The diagonals of the circle's square inside it: an X meeting its rim.
+                let (a, b) = (0.5 - 0.5 * FRAC_1_SQRT_2, 0.5 + 0.5 * FRAC_1_SQRT_2);
+                with_lines(circle(w, h), w, h, &[[a, a, b, b], [b, a, a, b]])
+            }
+            BoardShape::Or => with_lines(circle(w, h), w, h, &[[0.5, 0.0, 0.5, 1.0], [0.0, 0.5, 1.0, 0.5]]),
             BoardShape::SpeechBubble => {
                 // A rounded body over the bottom fifth, with a tail down to the left.
                 let (b, c) = (h * 0.8, r * 0.14);
@@ -361,6 +427,12 @@ impl BoardShape {
             BoardShape::PredefinedProcess => [0.08, 0.14, 0.08, 0.14],
             BoardShape::ManualInput => [0.3, 0.08, 0.08, 0.08],
             BoardShape::InternalStorage => [0.18, 0.08, 0.08, 0.18],
+            BoardShape::Queue => [0.08, 0.24, 0.08, 0.12],
+            BoardShape::MultipleDocuments => [0.16, 0.16, 0.22, 0.06],
+            BoardShape::File => [0.16, 0.08, 0.08, 0.08],
+            BoardShape::Folder => [0.22, 0.08, 0.08, 0.08],
+            BoardShape::Shield => [0.08, 0.12, 0.3, 0.12],
+            BoardShape::SummingJunction | BoardShape::Or => [0.16, 0.16, 0.16, 0.16],
         }
     }
 }
@@ -403,6 +475,28 @@ fn database(w: f64, h: f64) -> BezPath {
     p
 }
 
+/// A cylinder lying on its side: an elliptic left end and an elliptic right end with its near rim
+/// drawn.
+fn queue(w: f64, h: f64) -> BezPath {
+    let (rx, ry) = ((w * 0.1).min(h * 0.25), h / 2.0);
+    let (kx, k) = (rx * QUARTER, ry * QUARTER);
+    let mut p = BezPath::new();
+    p.move_to((rx, 0.0));
+    p.line_to((w - rx, 0.0));
+    p.curve_to((w - rx + kx, 0.0), (w, ry - k), (w, ry));
+    p.curve_to((w, ry + k), (w - rx + kx, h), (w - rx, h));
+    p.line_to((rx, h));
+    p.curve_to((rx - kx, h), (0.0, ry + k), (0.0, ry));
+    p.curve_to((0.0, ry - k), (rx - kx, 0.0), (rx, 0.0));
+    p.close_path();
+    // The right end's near rim: a line, not a region.
+    let c = w - rx;
+    p.move_to((c, 0.0));
+    p.curve_to((c - kx, 0.0), (c - rx, ry - k), (c - rx, ry));
+    p.curve_to((c - rx, ry + k), (c - kx, h), (c, h));
+    p
+}
+
 /// A page whose bottom edge waves.
 fn document(w: f64, h: f64) -> BezPath {
     let mut p = BezPath::new();
@@ -414,10 +508,46 @@ fn document(w: f64, h: f64) -> BezPath {
     p
 }
 
-/// A rectangle with straight `lines` across it (`[x0, y0, x1, y1]` in the unit box), drawn as
-/// lines, not regions.
-fn with_lines(w: f64, h: f64, lines: &[[f64; 4]]) -> BezPath {
-    let mut p = Rect::new(0.0, 0.0, w, h).to_path(0.1);
+/// Three pages stacked: a waving page in front and two behind it, up and to the right, filled as
+/// one; the edges of the front two show across the pages behind them.
+fn multiple_documents(w: f64, h: f64) -> BezPath {
+    let d = w.min(h) * 0.08;
+    let (fw, fh) = (w - 2.0 * d, h - 2.0 * d);
+    // The front page's right edge ends here; the pages behind end d and 2d above it.
+    let bottom = 2.0 * d + fh * 0.86;
+    let mut p = BezPath::new();
+    p.move_to((0.0, 2.0 * d));
+    p.line_to((d, 2.0 * d));
+    p.line_to((d, d));
+    p.line_to((2.0 * d, d));
+    p.line_to((2.0 * d, 0.0));
+    p.line_to((w, 0.0));
+    p.line_to((w, bottom - 2.0 * d));
+    p.line_to((fw + d, bottom - 2.0 * d));
+    p.line_to((fw + d, bottom - d));
+    p.line_to((fw, bottom - d));
+    p.line_to((fw, bottom));
+    p.curve_to((fw * 0.7, 2.0 * d + fh * 0.7), (fw * 0.3, 2.0 * d + fh * 1.04), (0.0, bottom));
+    p.close_path();
+    // The front two pages' top and right edges: lines, not regions.
+    for o in [0.0, d] {
+        p.move_to((o + d, 2.0 * d - o));
+        p.line_to((fw + o, 2.0 * d - o));
+        p.line_to((fw + o, bottom - d - o));
+    }
+    p
+}
+
+/// The ellipse filling the box, closed so lines can follow it in the same path.
+fn circle(w: f64, h: f64) -> BezPath {
+    let mut p = Ellipse::from_rect(Rect::new(0.0, 0.0, w, h)).to_path(0.1);
+    p.close_path();
+    p
+}
+
+/// `outline` with straight `lines` across it (`[x0, y0, x1, y1]` in the unit box of `w` × `h`),
+/// drawn as lines, not regions.
+fn with_lines(mut p: BezPath, w: f64, h: f64, lines: &[[f64; 4]]) -> BezPath {
     for [x0, y0, x1, y1] in lines {
         p.move_to((x0 * w, y0 * h));
         p.line_to((x1 * w, y1 * h));
@@ -635,6 +765,10 @@ pub enum ConnectorPath {
     Runs { across: bool, at: Vec<f64> },
     /// How far a curve's middle was moved.
     Bow { x: f64, y: f64 },
+    /// A straight line's own bend points, in order from the start: each as `[x, y]` from the
+    /// middle of the ends' centres (a free end's point, the middle of an attached layer's box, or
+    /// where an end placed by hand sits), so the bends travel with what the line joins.
+    Bends { at: Vec<[f64; 2]> },
 }
 
 impl ConnectorPath {
@@ -643,6 +777,7 @@ impl ConnectorPath {
         match self {
             ConnectorPath::Runs { .. } => Routing::Elbow,
             ConnectorPath::Bow { .. } => Routing::Curved,
+            ConnectorPath::Bends { .. } => Routing::Straight,
         }
     }
 }
