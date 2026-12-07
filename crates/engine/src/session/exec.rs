@@ -123,10 +123,11 @@ impl Session {
             });
         match &result {
             Ok(_) => {
+                let tab_before = before.as_ref().map(|b| b.3);
                 self.after_command(spec, before);
                 self.apply_view_prefs();
                 // A command that selected something else or went elsewhere ends the way back.
-                self.can_return_to_instance();
+                self.drop_stale_return_point(tab_before);
                 // A save brought in from another app (`image.syncEdits`) is no command of the user's to repeat.
                 if spec.history && id != "edit.repeat" && id != "image.syncEdits" {
                     self.last_command = Some((id.to_string(), params.clone()));

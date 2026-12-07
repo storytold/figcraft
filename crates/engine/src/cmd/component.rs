@@ -338,14 +338,32 @@ impl Session {
     /// the only selection, on its page of its tab, and the instance is still in its own tab.
     /// Once the user selects something else or goes elsewhere the way back is gone for good.
     pub fn can_return_to_instance(&mut self) -> bool {
-        let stands = self.return_point.as_ref().is_some_and(|r| {
-            self.ds().is_ok_and(|ds| ds.uid == r.main_tab && ds.page == r.page && ds.selection == [r.main])
-                && self.docs.iter().any(|d| d.uid == r.tab && d.doc.contains(r.instance))
-        });
+        let shown = self.ds().ok().map(|d| d.uid);
+        let stands = self.return_point.as_ref().is_some_and(|r| shown == Some(r.main_tab) && self.return_point_holds(r));
         if !stands {
             self.return_point = None;
         }
         stands
+    }
+
+    /// After a command that ran with the tab with uid `tab_before` in front: the way back ends
+    /// when the main's tab no longer has the main alone selected on its page, the instance is
+    /// gone, or the command itself brought another tab to the front. A command routed to a
+    /// file in the background ([`Session::bring_forward`]) changes none of these.
+    pub(crate) fn drop_stale_return_point(&mut self, tab_before: Option<u64>) {
+        let shown = self.ds().ok().map(|d| d.uid);
+        let Some(r) = &self.return_point else { return };
+        let went_elsewhere = shown != tab_before && shown != Some(r.main_tab);
+        if went_elsewhere || !self.return_point_holds(r) {
+            self.return_point = None;
+        }
+    }
+
+    /// The main's tab (in front or not) still has the main alone selected on the page Go to main
+    /// component went to, and the instance is still in its own tab.
+    fn return_point_holds(&self, r: &ReturnPoint) -> bool {
+        self.docs.iter().any(|d| d.uid == r.main_tab && d.page == r.page && d.selection == [r.main])
+            && self.docs.iter().any(|d| d.uid == r.tab && d.doc.contains(r.instance))
     }
 
     /// The user left the editor (for Home, or to present): the way back is gone for good, even

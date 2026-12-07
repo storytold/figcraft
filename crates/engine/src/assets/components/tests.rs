@@ -1058,3 +1058,40 @@ fn return_to_instance_goes_back_until_something_else_is_selected() {
     ex(&mut s, "edit.delete", json!({"ids": [inst]}));
     assert!(refused(&mut s), "the instance is gone");
 }
+
+#[test]
+fn return_to_instance_outlives_background_commands_and_failed_batches() {
+    let mut s = Session::new();
+    let f = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 60, "name": "Button"})));
+    let main = idv(&ex(&mut s, "component.create", json!({"ids": [f]})));
+    let inst = idv(&ex(&mut s, "instance.create", json!({"component": main, "x": 0, "y": 400})));
+    let shown = s.ds().unwrap().uid;
+    ex(&mut s, "file.new", json!({"name": "Other"}));
+    let other = s.ds().unwrap().uid;
+    s.active = 0;
+    ex(&mut s, "component.goToMain", json!({"id": inst}));
+
+    // A request routed to the other file, in the background, leaves the tab on screen alone.
+    let forward = s.bring_forward(&json!(other)).unwrap();
+    ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 50, "height": 50}));
+    s.put_back(forward);
+    assert_eq!(s.ds().unwrap().uid, shown);
+    assert!(s.can_return_to_instance(), "a background command keeps the way back");
+
+    // A batch that selects something else and then fails is undone, the way back with it.
+    let r = s.execute(
+        "command.batch",
+        &json!({"commands": [
+            {"command": "select.set", "params": {"ids": [inst]}},
+            {"command": "node.set", "params": {"id": 999999, "props": {"name": "must fail"}}}
+        ]}),
+    );
+    assert!(r.is_err());
+    assert_eq!(s.ds().unwrap().selection, vec![main]);
+    assert!(s.can_return_to_instance(), "a failed batch keeps the way back");
+
+    // Bringing the other file to the front is going elsewhere, even after coming back.
+    ex(&mut s, "doc.switch", json!({"index": 1}));
+    ex(&mut s, "doc.switch", json!({"index": 0}));
+    assert!(!s.can_return_to_instance(), "another tab ends the way back");
+}
