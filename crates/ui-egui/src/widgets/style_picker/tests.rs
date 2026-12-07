@@ -677,3 +677,57 @@ fn a_library_that_cant_be_read_is_tried_again_only_after_the_refresh_interval() 
     }
     assert_eq!(checked(&u), Some(first), "a refused library doesn't make every frame read again");
 }
+
+/// The marks (paths, meshes, lines and circles) one frame paints inside the style picker.
+fn picker_marks(u: &mut crate::layers_drag_tests::Ui) -> Vec<egui::Shape> {
+    fn walk(shape: &egui::Shape, area: Rect, out: &mut Vec<egui::Shape>) {
+        match shape {
+            egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, area, out)),
+            egui::Shape::Path(_) | egui::Shape::Mesh(_) | egui::Shape::LineSegment { .. } | egui::Shape::Circle(_)
+                if area.contains_rect(shape.visual_bounding_rect()) =>
+            {
+                out.push(shape.clone())
+            }
+            _ => {}
+        }
+    }
+    let shapes = u.frame_output(vec![]).shapes;
+    let area = u.ctx.memory(|m| m.area_rect(Id::unique("style_picker_area"))).expect("the picker shows");
+    let mut out = Vec::new();
+    shapes.iter().for_each(|c| walk(&c.shape, area, &mut out));
+    out
+}
+
+/// Asserts the applied colour style is checked in the grid view as in the list view, and that
+/// nothing is checked once the style is detached (#3112).
+#[test]
+fn the_applied_colour_style_is_checked_in_the_list_and_the_grid() {
+    let mut s = Session::new();
+    let r = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+    for (name, c) in [("Brand/Primary", "#0D99FF"), ("Brand/Accent", "#FFC700"), ("Danger", "#F24822")] {
+        s.execute("style.create", &json!({"type": "paint", "name": name, "value": [{"type": "solid", "color": c}]})).unwrap();
+    }
+    s.execute("style.apply", &json!({"ids": [r], "style": "Brand/Accent", "target": "fill"})).unwrap();
+    s.execute("select.set", &json!({"ids": [r]})).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    // The badge is the picker's only circle (its colour fades in with the popover).
+    let marks = |u: &mut crate::layers_drag_tests::Ui, grid: bool| {
+        u.app.ui.style_grid = grid;
+        open_for_selection(&mut u.app, StyleSlot::Fill, None);
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        let shapes = picker_marks(u);
+        let badges = shapes.iter().filter(|s| matches!(s, egui::Shape::Circle(_))).count();
+        (shapes.len(), badges)
+    };
+    let (list_on, _) = marks(&mut u, false);
+    let (grid_on, grid_badges) = marks(&mut u, true);
+    assert_eq!(grid_badges, 1, "the grid checks the applied swatch");
+    u.app.run("style.detach", json!({"ids": [r], "which": "fill"}));
+    let (list_off, _) = marks(&mut u, false);
+    let (grid_off, grid_badges_off) = marks(&mut u, true);
+    assert_eq!(grid_badges_off, 0, "nothing is checked without a style");
+    assert!(list_on > list_off, "the list checks the applied row: {list_on} marks, {list_off} after detaching");
+    assert!(grid_on > grid_off + 1, "the badge carries a check: {grid_on} marks, {grid_off} after detaching");
+}

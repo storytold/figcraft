@@ -72,10 +72,11 @@ pub enum ToolId {
     MindMap,
     CodeBlock,
     InkLasso,
+    Tape,
 }
 
 impl ToolId {
-    pub const ALL: [ToolId; 30] = [
+    pub const ALL: [ToolId; 31] = [
         ToolId::Move,
         ToolId::Scale,
         ToolId::Hand,
@@ -106,6 +107,7 @@ impl ToolId {
         ToolId::MindMap,
         ToolId::CodeBlock,
         ToolId::InkLasso,
+        ToolId::Tape,
     ];
     pub fn id(self) -> &'static str {
         match self {
@@ -139,6 +141,7 @@ impl ToolId {
             ToolId::MindMap => "mindMap",
             ToolId::CodeBlock => "codeBlock",
             ToolId::InkLasso => "inkLasso",
+            ToolId::Tape => "tape",
         }
     }
     /// Whether Developer Mode keeps this tool: it only inspects, so the tools that edit leave it.
@@ -181,6 +184,7 @@ impl ToolId {
             ToolId::MindMap => "Mind map",
             ToolId::CodeBlock => "Code block",
             ToolId::InkLasso => "Lasso select",
+            ToolId::Tape => "Washi tape",
         }
     }
 
@@ -198,6 +202,7 @@ impl ToolId {
                 | ToolId::Stamp
                 | ToolId::MindMap
                 | ToolId::CodeBlock
+                | ToolId::Tape
         )
     }
     /// The tool's key (from [`crate::keymap`], the user's own if they chose one; empty when it has
@@ -260,6 +265,9 @@ pub struct PointerEvent {
     /// Cmd on macOS, Ctrl elsewhere.
     pub cmd: bool,
     pub ctrl: bool,
+    /// Space held: layers being moved keep their parent (they don't go into the frame under the
+    /// pointer).
+    pub space: bool,
     /// Screen pixels per page unit.
     pub zoom: f64,
     /// Pen pressure, 0..1, where the device reports it (`None`: a mouse, or a platform that doesn't).
@@ -273,7 +281,7 @@ pub(crate) fn within_slop(ev: &PointerEvent, start: Point) -> bool {
 
 impl PointerEvent {
     pub fn at(kind: PointerKind, x: f64, y: f64, zoom: f64) -> Self {
-        Self { kind, x, y, sx: x * zoom, sy: y * zoom, shift: false, alt: false, cmd: false, ctrl: false, zoom, pressure: None }
+        Self { kind, x, y, sx: x * zoom, sy: y * zoom, shift: false, alt: false, cmd: false, ctrl: false, space: false, zoom, pressure: None }
     }
     pub(crate) fn p(&self) -> Point {
         Point::new(self.x, self.y)
@@ -482,6 +490,8 @@ pub(crate) enum Gesture {
         /// A press on one layer of a multi-selection, or on a layer inside a selected one, that
         /// keeps the selection to drag it all: a release without a drag selects just this layer.
         keep: Option<NodeId>,
+        /// Space was held at the last move: the layers keep their parent.
+        keep_parent: bool,
     },
     Resize {
         start: Point,
@@ -545,6 +555,13 @@ pub(crate) enum Gesture {
     },
     /// Dragging the rotation origin handle (see [`crate::rotation_origin`]).
     Origin,
+    /// The tape tool: laying a strip from `start` in document `doc` (its uid), shown as `preview`
+    /// (the strip's id there) meanwhile.
+    Tape {
+        start: Point,
+        preview: Option<NodeId>,
+        doc: u64,
+    },
     /// The connector tool: dragging from `from` (pressed at `start`).
     Connect {
         from: figcraft_doc::End,
@@ -738,6 +755,12 @@ impl ToolState {
 
     pub fn busy(&self) -> bool {
         !matches!(self.gesture, Gesture::None)
+    }
+
+    /// Whether layers are being moved (pressed on, dragged or not yet): Space then keeps them in
+    /// their parent instead of panning.
+    pub fn moves_layers(&self) -> bool {
+        matches!(self.gesture, Gesture::Move { .. })
     }
 
     /// Whether the gesture under way pans the canvas when the pointer holds near the viewport's

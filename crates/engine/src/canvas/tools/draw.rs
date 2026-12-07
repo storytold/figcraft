@@ -127,11 +127,15 @@ impl Session {
     }
 
     pub(super) fn up(&mut self, ev: &PointerEvent) -> Result<()> {
-        // Alt went down or up since the last move: the drop is a copy or a move as the release has it.
-        if matches!(&self.tool.gesture, Gesture::Move { moved: true, duplicate, .. } if *duplicate != ev.alt) {
+        // Alt or Space went down or up since the last move: the drop is a copy or a move, into the
+        // frame under the pointer or not, as the release has it.
+        if matches!(&self.tool.gesture, Gesture::Move { moved: true, duplicate, keep_parent, .. } if *duplicate != ev.alt || *keep_parent != ev.space)
+        {
             self.drag(ev)?;
         }
+        // A mind map node's drag lands on its own; nothing is left to release then.
         let g = std::mem::take(&mut self.tool.gesture);
+        let g = self.mind_release(g, ev.p())?;
         self.table_release(ev);
         self.tool.overlay.marquee = None;
         self.tool.overlay.guides.clear();
@@ -144,10 +148,11 @@ impl Session {
         self.tool.overlay.stamp_target = None;
         let drop_target = self.tool.overlay.drop_target.take();
         match g {
-            Gesture::Move { ids, moved, duplicate, start, deselect, keep, .. } => {
+            Gesture::Move { ids, moved, duplicate, start, deselect, keep, keep_parent, .. } => {
                 if moved {
                     // A free move lands in the frame under the pointer (or the page) where it was
-                    // dropped; layers in an auto layout frame already sit in their slot.
+                    // dropped; layers in an auto layout frame already sit in their slot. With Space
+                    // held at the release, every layer keeps its parent.
                     let page = self.page()?;
                     let sel = self.selection();
                     let sources = if duplicate { ids.clone() } else { Vec::new() };
@@ -157,7 +162,7 @@ impl Session {
                         moving.iter().any(|m| doc.node(*m).and_then(|n| n.parent).and_then(|p| doc.node(p)).is_some_and(|p| p.layout.is_some()));
                     let target = drop_target.unwrap_or(page);
                     let current = moving.first().and_then(|m| doc.node(*m)).and_then(|n| n.parent);
-                    if !in_al && current != Some(target) {
+                    if !in_al && !keep_parent && current != Some(target) {
                         let ds = self.ds_mut()?;
                         let before = ds.doc.clone();
                         let d = ds.doc_mut();
@@ -264,6 +269,7 @@ impl Session {
                 self.pencil_finish(&points, &pressure)?;
             }
             Gesture::Connect { from, start } => self.connect_up(ev, from, start)?,
+            Gesture::Tape { start, preview, doc } => self.tape_up(ev, start, preview, doc)?,
             Gesture::Erase { .. } => self.erase_up()?,
             Gesture::InkLasso { points } => self.ink_lasso_up(ev, points)?,
             Gesture::Reattach { id, from, start } => self.reattach_up(ev, id, from, start)?,
