@@ -677,3 +677,144 @@ fn a_library_that_cant_be_read_is_tried_again_only_after_the_refresh_interval() 
     }
     assert_eq!(checked(&u), Some(first), "a refused library doesn't make every frame read again");
 }
+
+/// A selected rectangle (a text layer for [`StyleSlot::Text`]) with `count` styles of `slot`'s
+/// kind, named "{folder}Style 00", "{folder}Style 01", …, and the one at `applied` linked to it.
+fn many_styles(slot: StyleSlot, folder: &str, count: usize, applied: Option<usize>) -> crate::layers_drag_tests::Ui {
+    let mut s = Session::new();
+    let id = if slot == StyleSlot::Text {
+        s.execute("text.create", &json!({"x": 0, "y": 0, "text": "Hello"})).unwrap()["id"].clone()
+    } else {
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone()
+    };
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    for i in 0..count {
+        let name = format!("{folder}Style {i:02}");
+        let q = if slot == StyleSlot::Text {
+            json!({"type": "text", "name": name, "from": id})
+        } else {
+            json!({"type": "paint", "name": name, "value": [{"type": "solid", "color": "#0D99FF"}]})
+        };
+        s.execute("style.create", &q).unwrap();
+    }
+    if let Some(i) = applied {
+        let mut q = json!({"ids": [id], "style": format!("{folder}Style {i:02}")});
+        if slot.paints() {
+            q["target"] = json!(slot.key());
+        }
+        s.execute("style.apply", &q).unwrap();
+    }
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    u
+}
+
+/// Open the picker for `slot` of the selection and let it settle (it lays out unseen first).
+fn open_settled(u: &mut crate::layers_drag_tests::Ui, slot: StyleSlot) {
+    open_for_selection(&mut u.app, slot, None);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+}
+
+/// The open picker's row (or tile) of the style `name`, and the bottom of the search field over
+/// its list, as `(row top, row bottom, list top)`.
+fn row_in_list(u: &mut crate::layers_drag_tests::Ui, name: &str) -> (f32, f32, f32) {
+    use egui::accesskit::Role;
+    let out = u.frame_output(vec![]);
+    let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    let row = nodes.iter().map(|(_, n)| n).find(|n| n.role() == Role::RadioButton && n.label() == Some(name));
+    let b = row.unwrap_or_else(|| panic!("no picker row {name:?}")).bounds().expect("row bounds");
+    let x = (b.x0 + b.x1) / 2.0;
+    // The search field is the text field across the list's width.
+    let search = nodes
+        .iter()
+        .map(|(_, n)| n)
+        .filter(|n| n.role() == Role::TextInput)
+        .filter_map(|n| n.bounds())
+        .find(|s| s.x0 <= x && x <= s.x1)
+        .expect("the search field over the list");
+    (b.y0 as f32, b.y1 as f32, search.y1 as f32)
+}
+
+/// Whether the open picker's row of the style `name` is marked as the one in use.
+fn marked(u: &mut crate::layers_drag_tests::Ui, name: &str) -> bool {
+    use egui::accesskit::{Role, Toggled};
+    let out = u.frame_output(vec![]);
+    let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    let row = nodes.iter().map(|(_, n)| n).find(|n| n.role() == Role::RadioButton && n.label() == Some(name));
+    row.unwrap_or_else(|| panic!("no picker row {name:?}")).toggled() == Some(Toggled::True)
+}
+
+/// The height of the list's viewport, under the search field.
+const LIST_H: f32 = 320.0;
+
+#[test]
+fn colour_and_text_style_pickers_open_with_the_applied_style_in_the_middle_of_the_list() {
+    for slot in [StyleSlot::Fill, StyleSlot::Stroke, StyleSlot::Text] {
+        for grid in [false, true] {
+            // Enough styles that the grid scrolls too.
+            let mut u = many_styles(slot, "", 160, Some(80));
+            u.app.ui.style_grid = grid;
+            open_settled(&mut u, slot);
+            let (top, bottom, list) = row_in_list(&mut u, "Style 80");
+            let middle = list + LIST_H / 2.0;
+            let off = (top + bottom) / 2.0 - middle;
+            assert!(off.abs() <= ROW_H, "{slot:?} grid={grid}: the applied style is centred in the list: {top}..{bottom}, list middle {middle}");
+            assert!(marked(&mut u, "Style 80"), "{slot:?} grid={grid}: and marked");
+        }
+    }
+}
+
+#[test]
+fn an_applied_style_near_either_end_shows_without_scrolling_past_the_list() {
+    for slot in [StyleSlot::Fill, StyleSlot::Text] {
+        // Near the top: the list can't scroll above its first row to centre it.
+        let mut u = many_styles(slot, "", 60, Some(1));
+        open_settled(&mut u, slot);
+        let (first, _, list) = row_in_list(&mut u, "Style 00");
+        let (top, bottom, _) = row_in_list(&mut u, "Style 01");
+        assert!(first >= list && first < list + ROW_H, "{slot:?}: the list starts at its first row ({first}, list top {list})");
+        assert!(top > list && bottom < list + LIST_H, "{slot:?}: the applied style is in view: {top}..{bottom}");
+        // Near the bottom: nor below its last.
+        let mut u = many_styles(slot, "", 60, Some(58));
+        open_settled(&mut u, slot);
+        let (_, last, list) = row_in_list(&mut u, "Style 59");
+        let (top, bottom, _) = row_in_list(&mut u, "Style 58");
+        assert!(
+            last > list + LIST_H - TEXT_ROW_H && last <= list + LIST_H + ROW_H,
+            "{slot:?}: the list ends at its last row ({last}, list top {list})"
+        );
+        assert!(top > list && bottom <= list + LIST_H + ROW_H, "{slot:?}: the applied style is in view: {top}..{bottom}");
+    }
+}
+
+#[test]
+fn with_no_style_applied_the_picker_opens_at_the_top_of_the_list() {
+    for slot in [StyleSlot::Fill, StyleSlot::Text] {
+        // Opened once at a style far down the list, closed, then opened with none applied.
+        let mut u = many_styles(slot, "", 60, Some(50));
+        open_settled(&mut u, slot);
+        let (top, _, list) = row_in_list(&mut u, "Style 50");
+        assert!(top > list && top < list + LIST_H, "{slot:?}: first opened at the applied style");
+        u.app.ui.style_picker = None;
+        u.frame(vec![]);
+        let ids = u.app.session.selection();
+        u.app.run("style.detach", json!({"ids": ids, "which": slot.key()}));
+        open_settled(&mut u, slot);
+        let (first, _, list) = row_in_list(&mut u, "Style 00");
+        assert!(first >= list && first < list + ROW_H, "{slot:?}: the list opens at its top, not where it was left ({first}, list top {list})");
+        assert!(!marked(&mut u, "Style 50"));
+    }
+}
+
+#[test]
+fn an_applied_style_in_a_collapsed_folder_opens_its_folder() {
+    let mut u = many_styles(StyleSlot::Fill, "Brand/", 60, Some(40));
+    u.app.ui.style_folds.insert("Brand".into());
+    open_settled(&mut u, StyleSlot::Fill);
+    assert!(!u.app.ui.style_folds.contains("Brand"), "the folder holding the applied style opens");
+    let (top, bottom, list) = row_in_list(&mut u, "Brand/Style 40");
+    assert!(top > list && bottom < list + LIST_H, "and the style is in view: {top}..{bottom}, list top {list}");
+}

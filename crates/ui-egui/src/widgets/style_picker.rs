@@ -268,6 +268,32 @@ fn link_of(app: &FigApp, doc: &Document, ids: &[NodeId], slot: StyleSlot) -> Opt
     links.all(|l| l == first).then_some(first)
 }
 
+/// The style the open picker's paints or chars link to, as [`link_of`] answers.
+fn picker_link(app: &FigApp, doc: &Document, p: &Picker) -> Option<Option<String>> {
+    match &p.colors {
+        Some(targets) => colors_link(doc, &p.ids, targets),
+        None => link_of(app, doc, &p.ids, p.slot),
+    }
+}
+
+/// The folder (as [`FigApp`]'s `style_folds` names it) the style in use is listed in, so opening
+/// the picker can unfold it to reveal the style; None for a style at the top level.
+fn applied_fold(app: &FigApp, doc: &Document, p: &Picker) -> Option<String> {
+    let key = Key::of_local(doc, &picker_link(app, doc, p).flatten()?);
+    let name = match &key.library {
+        None => doc.style(&key.style)?.name.clone(),
+        Some(id) => crate::variable_ui::libraries(app, doc).iter().find(|l| l.manifest.id == *id)?.doc.style(&key.style)?.name.clone(),
+    };
+    let f = folder(&name);
+    if f.is_empty() {
+        return None;
+    }
+    Some(match &key.library {
+        Some(id) => format!("{id}/{f}"),
+        None => f.to_string(),
+    })
+}
+
 /// The text style the targeted chars of `ids` link to (see [`link_of`]).
 pub fn text_link(app: &FigApp, doc: &Document, ids: &[NodeId]) -> Option<Option<String>> {
     link_of(app, doc, ids, StyleSlot::Text)
@@ -592,6 +618,7 @@ fn style_row(ui: &mut Ui, s: &Style, key: Key, slot: StyleSlot, applied: bool, e
         Some(tip) => resp.on_hover_text(tip),
         None => resp,
     };
+    crate::a11y::radio(&resp, &s.name, applied);
     react(&resp, key, editable, out);
 }
 
@@ -636,6 +663,7 @@ fn style_grid(ui: &mut Ui, list: &[(&Style, Key)], applied: Option<&Key>, editab
                     None => s.name.clone(),
                 };
                 let resp = resp.on_hover_text(tip);
+                crate::a11y::radio(&resp, &s.name, applied == Some(key));
                 react(&resp, key.clone(), editable(key), out);
             }
         });
@@ -680,10 +708,7 @@ fn source_menu(ui: &mut Ui, libs: &[std::sync::Arc<PublishedLibrary>], source: &
 fn listing(app: &FigApp, ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut Frame) {
     let t = Tokens::get(ui.ctx());
     let slot = p.slot;
-    let link = match &p.colors {
-        Some(targets) => colors_link(doc, &p.ids, targets),
-        None => link_of(app, doc, &p.ids, slot),
-    };
+    let link = picker_link(app, doc, p);
     let applied = link.clone().flatten().map(|id| Key::of_local(doc, &id));
     let current = bound_variable(doc, &p.ids, slot, p.colors.as_deref());
     let grid = slot.has_grid() && app.ui.style_grid;
@@ -766,7 +791,13 @@ fn listing(app: &FigApp, ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut 
     } else if reveal {
         crate::variable_ui::ask_reveal(ui.ctx());
     }
-    egui::ScrollArea::vertical().id_salt("style_picker_scroll").max_height(320.0).show(ui, |ui| {
+    let mut area = egui::ScrollArea::vertical().id_salt("style_picker_scroll").max_height(320.0);
+    if reveal {
+        // A list that opens from its top, not where it was left: the row in use is centred from
+        // there, and with none in use the list shows its first styles.
+        area = area.vertical_scroll_offset(0.0);
+    }
+    area.show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         if sources.iter().all(|(_, l)| l.is_empty()) {
             let any = library::local_styles(doc).any(|s| slot.holds(&s.kind));
@@ -1343,6 +1374,13 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     };
     let x = crate::popover::beside_panel(panel, W, gap, app.ui.mirrored);
     let y = p.y.clamp(screen.min.y + 48.0, (screen.max.y - 460.0).max(screen.min.y + 48.0));
+    // Opening unfolds the folder of the style in use, so the list can scroll to it.
+    if p.reveal
+        && p.edit.is_none()
+        && let Some(f) = applied_fold(app, &doc, &p)
+    {
+        app.ui.style_folds.remove(&f);
+    }
     let mut out = Frame { act: None, hover: None, budget: 4 };
     // The title and the X are the shared popover's now; the list keeps its tools row.
     let title = if p.edit.is_some() { tr("Edit style") } else { p.slot.title() };
