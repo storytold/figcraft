@@ -444,12 +444,13 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
         (Some(d), Some(super::app_layout::AppLayout::Android)) => super::app_layout::other_forms_in(&jobs, d),
         _ => Vec::new(),
     };
-    if !stale.is_empty() && !replace {
+    let unapproved: Vec<&str> = stale.iter().map(String::as_str).filter(|f| !replace.allows(f)).collect();
+    if !unapproved.is_empty() {
         return Err(bad(
             cmd,
             format!(
-                "nothing was written: {} in the folder hold the other form of a resource this export writes, and Android could keep using them; pass replace: true to remove them",
-                stale.join(", ")
+                "nothing was written: {} in the folder hold the other form of a resource this export writes, and Android could keep using them; pass replace: true, or a list naming them, to remove them",
+                unapproved.join(", ")
             ),
         ));
     }

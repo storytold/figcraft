@@ -50,13 +50,45 @@ pub(super) fn vector_drawables_param(cmd: &str, p: &Value, layout: Option<AppLay
     }
 }
 
-/// `replace` (android only, default false): remove the other form of each resource written, which
-/// is otherwise refused (see [`android_other_forms`]).
-pub(super) fn replace_param(cmd: &str, p: &Value, layout: Option<AppLayout>) -> Result<bool> {
+/// Which files of the other form of a resource written (see [`android_other_forms`]) an export
+/// may remove.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Replace {
+    /// None: finding any refuses the export.
+    No,
+    /// `replace: true`: whatever is found.
+    All,
+    /// `replace: [paths]`: only these files, relative to `dir`, as a person approved them; finding
+    /// any other refuses the export, so a folder that changed since can't lose a file nobody saw.
+    Only(BTreeSet<String>),
+}
+
+impl Replace {
+    pub(super) fn allows(&self, file: &str) -> bool {
+        match self {
+            Self::No => false,
+            Self::All => true,
+            Self::Only(files) => files.contains(file),
+        }
+    }
+}
+
+/// `replace` (android only, default false): true, or the list of files that may be removed.
+pub(super) fn replace_param(cmd: &str, p: &Value, layout: Option<AppLayout>) -> Result<Replace> {
     match get(p, "replace") {
-        None | Some(Value::Null) => Ok(false),
+        None | Some(Value::Null) => Ok(Replace::No),
         Some(_) if layout != Some(AppLayout::Android) => Err(bad(cmd, "replace goes only with layout android")),
-        Some(v) => bool_of(v).ok_or_else(|| bad(cmd, "replace: true or false")),
+        Some(Value::Array(files)) => files
+            .iter()
+            .map(|f| f.as_str().map(String::from))
+            .collect::<Option<BTreeSet<String>>>()
+            .map(Replace::Only)
+            .ok_or_else(|| bad(cmd, "replace: true, false or a list of file paths")),
+        Some(v) => match bool_of(v) {
+            Some(true) => Ok(Replace::All),
+            Some(false) => Ok(Replace::No),
+            None => Err(bad(cmd, "replace: true, false or a list of file paths")),
+        },
     }
 }
 

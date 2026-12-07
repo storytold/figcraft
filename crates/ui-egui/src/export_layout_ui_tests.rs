@@ -127,6 +127,35 @@ fn replacing_the_other_form_of_a_resource_asks_first() {
 }
 
 #[test]
+fn a_file_that_appears_while_replace_is_asked_is_asked_about_before_anything_is_removed() {
+    let dir = std::env::temp_dir().join(format!("figcraft-layout-replace-late-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = Session::new();
+    let icon = vector_icon(&mut s);
+    let mut app = FigApp::new(s, Box::new(Folder(dir.clone())));
+    let xml = dir.join("drawable/icon.xml");
+    let png = |d: &str| dir.join(format!("drawable-{d}/icon.png"));
+    let write = |p: PathBuf| {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"old").unwrap();
+    };
+    write(png("mdpi"));
+    export_android(&mut app, icon, true);
+    let asked = |app: &FigApp| app.ui.export_replace.as_ref().map(|q| q.files.clone()).unwrap_or_default();
+    assert_eq!(asked(&app), ["drawable-mdpi/icon.png"]);
+    // While the question is open, another file of the resource lands in the folder.
+    write(png("xxhdpi"));
+    crate::export_panel::answer_replace(&mut app, true);
+    // Nothing was written or removed: the question comes back naming both files.
+    assert!(!xml.exists() && png("mdpi").is_file() && png("xxhdpi").is_file());
+    assert_eq!(asked(&app), ["drawable-mdpi/icon.png", "drawable-xxhdpi/icon.png"]);
+    crate::export_panel::answer_replace(&mut app, true);
+    assert!(xml.is_file() && !png("mdpi").exists() && !png("xxhdpi").exists());
+    assert_eq!(toast(&app), "Exported 1 file; removed 2 outdated files of the same resources");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn the_replace_question_lists_the_files_and_escape_cancels_it() {
     let dir = std::env::temp_dir().join(format!("figcraft-layout-replace-window-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

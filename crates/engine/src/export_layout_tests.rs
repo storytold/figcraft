@@ -171,6 +171,13 @@ fn switching_an_android_resource_between_drawable_and_pngs_leaves_no_stale_form_
     let err = s.execute("file.exportLayers", &to_xml).unwrap_err().to_string();
     assert!(err.contains("drawable-xxhdpi/star.png") && err.contains("replace"), "{err}");
     assert!(!xml.exists() && pngs_exist(), "nothing written or removed");
+    // A list approves only the files it names: one more found is refused, nothing written.
+    let mut p = to_xml.clone();
+    p["replace"] = json!(densities[..4].iter().map(|k| format!("drawable-{k}/star.png")).collect::<Vec<_>>());
+    let err = s.execute("file.exportLayers", &p).unwrap_err().to_string();
+    assert!(err.contains("drawable-xxxhdpi/star.png") && !err.contains("drawable-mdpi/star.png"), "{err}");
+    assert!(!xml.exists() && pngs_exist(), "nothing written or removed");
+    assert!(s.execute("file.exportLayers", &json!({"ids": [icon], "layout": "android", "dir": d, "replace": [1]})).is_err());
     // With `replace`, the drawable is written and the PNGs it supersedes are removed.
     let mut p = to_xml.clone();
     p["replace"] = json!(true);

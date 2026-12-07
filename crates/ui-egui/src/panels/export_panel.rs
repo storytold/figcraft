@@ -153,14 +153,29 @@ fn replaced_files(app: &FigApp, params: &Value) -> Vec<String> {
 }
 
 /// Act on the replace question: Replace exports and removes the files listed, Cancel writes and
-/// removes nothing.
+/// removes nothing. When the files to replace changed while it was asked (the folder or the
+/// document changed), it is asked again with the files found now; the engine is only allowed to
+/// remove the files listed, and refuses the export if it finds another.
 pub(crate) fn answer_replace(app: &mut FigApp, replace: bool) {
-    let Some(ExportReplace { mut params, .. }) = app.ui.export_replace.take() else { return };
-    if replace {
-        params["replace"] = json!(true);
-        if let Some(r) = app.run("file.exportLayers", params) {
-            exported_toast(app, &r, true);
+    let Some(ExportReplace { mut params, files }) = app.ui.export_replace.take() else { return };
+    if !replace {
+        return;
+    }
+    let now = replaced_files(app, &params);
+    if now != files {
+        if now.is_empty() {
+            // Nothing to replace any more: the export needs no answer.
+            if let Some(r) = app.run("file.exportLayers", params) {
+                exported_toast(app, &r, true);
+            }
+        } else {
+            app.ui.export_replace = Some(ExportReplace { params, files: now });
         }
+        return;
+    }
+    params["replace"] = json!(files);
+    if let Some(r) = app.run("file.exportLayers", params) {
+        exported_toast(app, &r, true);
     }
 }
 
