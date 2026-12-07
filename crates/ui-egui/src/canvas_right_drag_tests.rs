@@ -105,3 +105,33 @@ fn a_right_drag_held_past_the_edge_pans_and_ends_when_let_go_off_the_canvas() {
     assert_eq!(layers(&u), 3, "with the copy dropped");
     assert!(x_of(&u, a).abs() < 1e-9, "the original stays");
 }
+
+#[test]
+fn a_right_drag_let_go_before_any_move_reached_the_canvas_still_drops_its_copy() {
+    // The press in one frame, the release far off in the next: no move between them.
+    let (mut u, [a, _]) = scene(true, 1);
+    let p = u.app.to_screen(50.0, 50.0);
+    right(&mut u, p, true);
+    right(&mut u, p + vec2(120.0, 0.0), false);
+    u.frame(vec![]);
+    assert_eq!(layers(&u), 3, "one copy");
+    let copy = u.app.session.selection()[0];
+    assert!(x_of(&u, copy) > x_of(&u, a) + 50.0, "dropped where the button came up");
+    assert!(u.app.ui.context_menu.is_none(), "a drag is not a click");
+    assert!(!u.app.session.tool.busy());
+}
+
+#[test]
+fn a_right_drag_pressed_and_let_go_within_one_frame_drops_its_copy() {
+    let (mut u, [a, _]) = scene(true, 1);
+    let p = u.app.to_screen(50.0, 50.0);
+    let q = p + vec2(120.0, 0.0);
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Default::default() };
+    u.frame(vec![Event::PointerMoved(p), button(p, true), Event::PointerMoved(q), button(q, false)]);
+    u.frame(vec![]);
+    assert_eq!(layers(&u), 3, "one copy");
+    let copy = u.app.session.selection()[0];
+    assert!(x_of(&u, copy) > x_of(&u, a) + 50.0, "dropped where the button came up");
+    assert!(u.app.ui.context_menu.is_none(), "a drag is not a click");
+    assert!(!u.app.session.tool.busy());
+}

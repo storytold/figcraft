@@ -27,8 +27,13 @@ impl Session {
         if self.prefs.duplicate_drag != DuplicateDrag::RightButton || self.acting_tool() != ToolId::Move || self.tool.dev_mode {
             return Ok(());
         }
+        // A file that can't be edited now (a version being viewed, a view-only or comment-only
+        // live file) gets no copy: the press is only the context menu's, with no error.
+        if self.active_read_only().is_some() {
+            return Ok(());
+        }
         let ds = self.ds()?;
-        if ds.text_edit.is_some() || ds.vector_edit.is_some() || ds.on_origin_handle(ev.p(), ev.zoom) {
+        if ds.preview.is_some() || ds.text_edit.is_some() || ds.vector_edit.is_some() || ds.on_origin_handle(ev.p(), ev.zoom) {
             return Ok(());
         }
         let (doc, sel, page) = (ds.doc.clone(), ds.selection.clone(), ds.page);

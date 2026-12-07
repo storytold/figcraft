@@ -428,6 +428,7 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
 /// press the tools had nothing to drag for) is left to open the context menu.
 fn secondary_drag(app: &mut FigApp, ctx: &egui::Context, resp: &egui::Response, pos: Pos2, mods: &egui::Modifiers) -> bool {
     use egui::PointerButton::Secondary;
+    let (press_pos, release_pos) = secondary_positions(ctx);
     if app.canvas.secondary_drag {
         if ctx.input(|i| i.pointer.button_down(Secondary)) {
             // Held near the edge it pans first, as a primary drag does, so the copy lands on the
@@ -438,10 +439,7 @@ fn secondary_drag(app: &mut FigApp, ctx: &egui::Context, resp: &egui::Response, 
             send(app, PointerKind::Move, pos, mods);
             return true;
         }
-        let moved = app.session.tool.moving();
-        send(app, PointerKind::Up, pos, mods);
-        app.canvas.secondary_drag = false;
-        return moved;
+        return end_secondary_drag(app, release_pos.unwrap_or(pos), mods);
     }
     let wanted = app.session.prefs.duplicate_drag == figcraft_engine::DuplicateDrag::RightButton;
     if !wanted || app.canvas.dragging || !resp.hovered() || !ctx.input(|i| i.pointer.button_pressed(Secondary)) {
@@ -450,19 +448,46 @@ fn secondary_drag(app: &mut FigApp, ctx: &egui::Context, resp: &egui::Response, 
     app.ui.context_menu = None;
     app.ui.tool_flyout = None;
     app.canvas.secondary_drag = true;
-    send(app, PointerKind::Down, pos, mods);
+    send(app, PointerKind::Down, press_pos.unwrap_or(pos), mods);
     if !app.session.tool.busy() {
         // Nothing under the press to drag out.
         app.canvas.secondary_drag = false;
         return false;
     }
-    // Pressed and let go within this frame: a click, for the context menu.
+    // Pressed and let go within this frame (a quick drag, or a slow frame): a drag if the pointer
+    // went far enough between the two, otherwise a click, for the context menu.
     if !ctx.input(|i| i.pointer.button_down(Secondary)) {
-        send(app, PointerKind::Up, pos, mods);
-        app.canvas.secondary_drag = false;
-        return false;
+        return end_secondary_drag(app, release_pos.unwrap_or(pos), mods);
     }
     true
+}
+
+/// Where this frame's right button went down and came up, each when it did.
+fn secondary_positions(ctx: &egui::Context) -> (Option<Pos2>, Option<Pos2>) {
+    ctx.input(|i| {
+        let (mut press, mut release) = (None, None);
+        for e in &i.events {
+            if let egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, .. } = e {
+                if *pressed {
+                    press = Some(*pos);
+                } else {
+                    release = Some(*pos);
+                }
+            }
+        }
+        (press, release)
+    })
+}
+
+/// The right button came up at `at`: the tools get the pointer there first, so a drag finished
+/// between frames still drops its copy where it was let go, then the release. Whether it was a
+/// drag (a click is left to open the context menu).
+fn end_secondary_drag(app: &mut FigApp, at: Pos2, mods: &egui::Modifiers) -> bool {
+    send(app, PointerKind::Move, at, mods);
+    let moved = app.session.tool.moving();
+    send(app, PointerKind::Up, at, mods);
+    app.canvas.secondary_drag = false;
+    moved
 }
 
 /// A drag released off the canvas, or off the window, ends where the pointer was last seen: a
@@ -476,10 +501,12 @@ fn end_drags_off_canvas(app: &mut FigApp, ctx: &egui::Context, hover_pos: Option
         }
     }
     if app.canvas.secondary_drag && !ctx.input(|i| i.pointer.button_down(egui::PointerButton::Secondary)) {
-        if let Some(at) = last_seen(app) {
-            send(app, PointerKind::Up, at, mods);
+        match secondary_positions(ctx).1.or_else(|| last_seen(app)) {
+            Some(at) => {
+                end_secondary_drag(app, at, mods);
+            }
+            None => app.canvas.secondary_drag = false,
         }
-        app.canvas.secondary_drag = false;
     }
 }
 

@@ -90,6 +90,22 @@ fn a_right_click_without_a_drag_keeps_a_multi_selection() {
 }
 
 #[test]
+fn a_right_click_on_a_version_being_viewed_is_no_error_and_copies_nothing() {
+    let (mut s, a) = scene();
+    ex(&mut s, "pref.duplicateDrag", json!({"by": "right"}));
+    let v = ex(&mut s, "file.saveVersion", json!({"name": "Start"}));
+    ex(&mut s, "version.preview", json!({"id": v["id"]}));
+    ex(&mut s, "select.set", json!({"ids": [a]}));
+    let ev = |kind, x| PointerEvent { secondary: true, ..PointerEvent::at(kind, x, 50.0, 1.0) };
+    s.pointer(&ev(PointerKind::Down, 50.0)).expect("a right click on a read-only file is the context menu's");
+    assert!(!s.tool.busy(), "no copy drag starts");
+    s.pointer(&ev(PointerKind::Move, 200.0)).unwrap();
+    s.pointer(&ev(PointerKind::Up, 200.0)).unwrap();
+    assert_eq!(layers(&s), 1);
+    assert_eq!(s.selection(), vec![a]);
+}
+
+#[test]
 fn a_right_press_off_the_layers_or_with_another_tool_starts_nothing() {
     let (mut s, a) = scene();
     ex(&mut s, "pref.duplicateDrag", json!({"by": "right"}));
