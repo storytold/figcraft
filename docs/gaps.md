@@ -491,9 +491,13 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   looping in the presenter and the preview (one frame decoded at a time, on the GIF clock);
   desktop only, the browser version leaves the decoder out to stay under its wasm size gate (#2720).
 - **Landed (2026-12-02):** a shape filled with a video shows a video mark (a frame with a play triangle) in the layers panel.
+- **Landed (2026-12-07):** `.fig` video fills (#856): a video paint comes in as a video fill of the
+  file's video (from `images/` or embedded in the message), keeping its scale mode, so it shows on
+  the canvas and plays in the presenter; a video the file doesn't carry or that can't play here
+  shows the still frame the file keeps with it, with a note.
 - **Missing:** WebM and HEVC/VP9 video; sound; the fill's play, scrub and timestamp controls; the
-  autoplay, loop and mute options and the media triggers and actions (#15); `.fig` video fills
-  (#856).
+  autoplay, loop and mute options (a `.fig` video's playback settings are not read) and the media
+  triggers and actions (#15).
 - **Estimate:** 3–6 h.
 
 ### 13. Vector tail: none left
