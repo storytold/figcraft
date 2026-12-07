@@ -162,6 +162,11 @@ impl Session {
 
     /// Feed one pointer event to the current tool.
     pub fn pointer(&mut self, ev: &PointerEvent) -> Result<()> {
+        // A click that added a point at a midpoint is kept now, unless this goes on its
+        // double-click.
+        if !self.continues_click(ev) {
+            self.settle_click()?;
+        }
         // A held button sends the same move every frame: running the gesture again would only
         // rebuild the same preview (a new document, and a canvas render, every frame).
         if ev.kind != PointerKind::Move {

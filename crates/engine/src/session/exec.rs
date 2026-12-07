@@ -77,6 +77,11 @@ impl Session {
         if id == "file.refresh" {
             return guard::run(id, || (spec.run)(self, params));
         }
+        // A waiting click's point (vector edit mode) is kept before an edit, a file command or a
+        // change of edit mode; a query or a view change leaves the click waiting.
+        if spec.history || id.starts_with("file.") || id.starts_with("vector.edit.") {
+            self.settle_click()?;
+        }
         board::refuse_on_board(self, id)?;
         // Revert replaces the document's uid: refuse before ending previews or syncing branches.
         if id == "file.revert" && self.live().doc_uid.is_some() {

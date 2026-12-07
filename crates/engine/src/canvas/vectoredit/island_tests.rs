@@ -30,6 +30,26 @@ fn double_click(s: &mut Session, id: NodeId, (x, y): (f64, f64), shift: bool) {
     s.pointer(&at(PointerKind::DoubleClick)).unwrap();
 }
 
+/// A double-click whose second press and release came in one frame: the canvas sends only the
+/// double-click after the first click.
+fn quick_double_click(s: &mut Session, id: NodeId, (x, y): (f64, f64)) {
+    let p = page(s, id, x, y);
+    for kind in [PointerKind::Down, PointerKind::Up, PointerKind::DoubleClick] {
+        s.pointer(&ev(kind, p.x, p.y)).unwrap();
+    }
+}
+
+/// [`double_click`] without Shift.
+fn plain_double_click(s: &mut Session, id: NodeId, at: (f64, f64)) {
+    double_click(s, id, at, false);
+}
+
+/// A way a double-click at a local point of a layer reaches the session.
+type DoubleClick = fn(&mut Session, NodeId, (f64, f64));
+
+/// Both ways a double-click reaches the session.
+const DOUBLE_CLICKS: [DoubleClick; 2] = [plain_double_click, quick_double_click];
+
 fn selected(s: &Session) -> Vec<usize> {
     let mut v = ve(s).vertices;
     v.sort_unstable();
@@ -74,58 +94,136 @@ fn double_clicking_a_segment_selects_its_island() {
 
 #[test]
 fn double_clicking_a_midpoint_keeps_no_point_from_its_first_click() {
+    for double_click in DOUBLE_CLICKS {
+        let mut s = Session::new();
+        let id = two_islands(&mut s);
+        let before = net(&s, id);
+        // A point added at the left triangle's top midpoint and undone: a step to redo.
+        let left = page(&s, id, 50.0, 0.0);
+        s.pointer(&ev(PointerKind::Down, left.x, left.y)).unwrap();
+        s.pointer(&ev(PointerKind::Up, left.x, left.y)).unwrap();
+        assert!(s.undo().unwrap());
+        assert_eq!(net(&s, id), before);
+        let history = s.undo_depth();
+        assert_eq!(history.1, 1);
+        double_click(&mut s, id, (250.0, 0.0));
+        let n = net(&s, id);
+        assert_eq!(n, before, "the first click's point at the midpoint is taken back");
+        assert_eq!(s.undo_depth(), history, "undo and redo history as they were");
+        assert!(s.ds().unwrap().interaction.is_none() && !s.click_pending(), "nothing left open");
+        assert_eq!(selected(&s), island(&n, &RIGHT));
+        // Redo still brings back the left point, and not one the double-click added.
+        assert!(s.redo().unwrap());
+        let n = net(&s, id);
+        assert!(n.vertices.iter().any(|v| (v.x - 50.0).abs() < 1e-6 && v.y.abs() < 1e-6));
+        assert!(!n.vertices.iter().any(|v| (v.x - 250.0).abs() < 1e-6 && v.y.abs() < 1e-6));
+    }
+}
+
+#[test]
+fn a_midpoint_click_adds_its_point_once_it_is_no_double_click() {
     let mut s = Session::new();
     let id = two_islands(&mut s);
     let before = net(&s, id);
-    // A point added at the left triangle's top midpoint and undone: a step to redo.
-    let left = page(&s, id, 50.0, 0.0);
-    s.pointer(&ev(PointerKind::Down, left.x, left.y)).unwrap();
-    s.pointer(&ev(PointerKind::Up, left.x, left.y)).unwrap();
-    assert!(s.undo().unwrap());
-    assert_eq!(net(&s, id), before);
-    let history = s.undo_depth();
-    assert_eq!(history.1, 1);
-    double_click(&mut s, id, (250.0, 0.0), false);
-    let n = net(&s, id);
-    assert_eq!(n, before, "the first click's point at the midpoint is taken back");
-    assert_eq!(s.undo_depth(), history, "undo and redo history as they were");
-    assert_eq!(selected(&s), island(&n, &RIGHT));
-    // Redo still brings back the left point, and not the one the double-click added.
-    assert!(s.redo().unwrap());
-    let n = net(&s, id);
-    assert!(n.vertices.iter().any(|v| (v.x - 50.0).abs() < 1e-6 && v.y.abs() < 1e-6));
-    assert!(!n.vertices.iter().any(|v| (v.x - 250.0).abs() < 1e-6 && v.y.abs() < 1e-6));
-    assert!(s.undo().unwrap());
-    // With nothing selected (no transform box over the edge), a single click there still adds the
-    // point.
-    let off = page(&s, id, 150.0, 300.0);
-    s.pointer(&ev(PointerKind::Down, off.x, off.y)).unwrap();
-    s.pointer(&ev(PointerKind::Up, off.x, off.y)).unwrap();
-    assert!(selected(&s).is_empty());
+    let depth = s.undo_depth().0;
     let p = page(&s, id, 250.0, 0.0);
     s.pointer(&ev(PointerKind::Down, p.x, p.y)).unwrap();
     s.pointer(&ev(PointerKind::Up, p.x, p.y)).unwrap();
+    // The point shows while the click waits; the double-click time over, it is an undo step.
+    assert!(s.click_pending());
+    assert!(net(&s, id).vertices.len() > before.vertices.len());
+    assert_eq!(s.undo_depth().0, depth);
+    s.settle_click().unwrap();
+    assert!(!s.click_pending() && s.ds().unwrap().interaction.is_none());
+    assert_eq!(s.undo_depth().0, depth + 1);
+    assert!(net(&s, id).vertices.len() > before.vertices.len());
+    // Anything else (here a command) keeps it as well.
+    assert!(s.undo().unwrap());
+    s.pointer(&ev(PointerKind::Down, p.x, p.y)).unwrap();
+    s.pointer(&ev(PointerKind::Up, p.x, p.y)).unwrap();
+    ex(&mut s, "vector.edit.tool", json!({"tool": "move"}));
+    assert_eq!(s.undo_depth().0, depth + 1);
     assert!(net(&s, id).vertices.len() > before.vertices.len());
 }
 
 #[test]
-fn a_midpoint_double_click_with_a_full_history_changes_nothing() {
+fn a_press_again_on_a_new_midpoint_drags_it_in_the_same_step() {
     let mut s = Session::new();
-    for x in [500, 700] {
-        ex(&mut s, "shape.rectangle", json!({"x": x, "y": 500, "width": 50, "height": 50}));
-    }
     let id = two_islands(&mut s);
-    // The history is at its limit: the point's step pushes the oldest one out.
-    let full = s.undo_depth().0;
-    assert!(full > 1);
-    s.ds_mut().unwrap().history.limit = full;
-    let before = net(&s, id);
-    let labels = s.undo_labels(full);
-    double_click(&mut s, id, (250.0, 0.0), false);
-    assert_eq!(net(&s, id), before);
-    assert_eq!(s.undo_depth(), (full, 0));
-    assert_eq!(s.undo_labels(full), labels, "the oldest step is back");
-    assert_eq!(selected(&s), island(&before, &RIGHT));
+    let depth = s.undo_depth().0;
+    let p = page(&s, id, 250.0, 0.0);
+    s.pointer(&ev(PointerKind::Down, p.x, p.y)).unwrap();
+    s.pointer(&ev(PointerKind::Up, p.x, p.y)).unwrap();
+    s.pointer(&ev(PointerKind::Down, p.x, p.y)).unwrap();
+    s.pointer(&ev(PointerKind::Move, p.x, p.y - 20.0)).unwrap();
+    s.pointer(&ev(PointerKind::Move, p.x, p.y - 40.0)).unwrap();
+    s.pointer(&ev(PointerKind::Up, p.x, p.y - 40.0)).unwrap();
+    assert_eq!(s.undo_depth().0, depth + 1, "adding and dragging the point is one step");
+    let n = net(&s, id);
+    assert_eq!(n.vertices.len(), 7);
+    let w = s.doc().unwrap().world_transform(id);
+    assert!(n.vertices.iter().any(|v| ((w * v.point()) - Point::new(p.x, p.y - 40.0)).hypot() < 1.0), "the new point went with the drag");
+}
+
+#[test]
+fn a_midpoint_double_click_with_a_full_history_changes_nothing() {
+    for double_click in DOUBLE_CLICKS {
+        let mut s = Session::new();
+        for x in [500, 700] {
+            ex(&mut s, "shape.rectangle", json!({"x": x, "y": 500, "width": 50, "height": 50}));
+        }
+        let id = two_islands(&mut s);
+        // The history is at its limit: a step for the point would push the oldest one out.
+        let full = s.undo_depth().0;
+        assert!(full > 1);
+        s.ds_mut().unwrap().history.limit = full;
+        let before = net(&s, id);
+        let labels = s.undo_labels(full);
+        double_click(&mut s, id, (250.0, 0.0));
+        assert_eq!(net(&s, id), before);
+        assert_eq!(s.undo_depth(), (full, 0));
+        assert_eq!(s.undo_labels(full), labels, "the oldest step is still there");
+        assert_eq!(selected(&s), island(&before, &RIGHT));
+    }
+}
+
+#[test]
+fn a_midpoint_double_click_in_a_live_session_sends_nothing() {
+    use crate::live_tests::{push, relay, serve, session};
+    for double_click in DOUBLE_CLICKS {
+        let (mut s, script) = session();
+        s.execute("collab.host", &json!({})).unwrap();
+        let (mut server, me, welcome) = serve(s.doc().unwrap());
+        push(&script, vec![welcome]);
+        s.live_poll();
+        let id = two_islands(&mut s);
+        s.live_sync();
+        push(&script, relay(&script, &mut server, me));
+        s.live_poll();
+        script.lock().unwrap().msgs.clear();
+        let before = net(&s, id);
+        let history = s.undo_depth();
+        double_click(&mut s, id, (250.0, 0.0));
+        s.live_sync();
+        assert!(script.lock().unwrap().msgs.is_empty(), "nothing synced");
+        assert_eq!(net(&s, id), before);
+        assert_eq!(s.undo_depth(), history);
+        assert_eq!(selected(&s), island(&before, &RIGHT));
+        // With nothing selected (no transform box over the edge), a click there does add the
+        // point, synced once it is kept.
+        let off = page(&s, id, 150.0, 300.0);
+        s.pointer(&ev(PointerKind::Down, off.x, off.y)).unwrap();
+        s.pointer(&ev(PointerKind::Up, off.x, off.y)).unwrap();
+        let p = page(&s, id, 250.0, 0.0);
+        s.pointer(&ev(PointerKind::Down, p.x, p.y)).unwrap();
+        s.pointer(&ev(PointerKind::Up, p.x, p.y)).unwrap();
+        assert!(s.click_pending());
+        s.live_sync();
+        assert!(script.lock().unwrap().msgs.is_empty(), "not while the click waits");
+        s.settle_click().unwrap();
+        s.live_sync();
+        assert_eq!(script.lock().unwrap().msgs.len(), 1);
+    }
 }
 
 #[test]

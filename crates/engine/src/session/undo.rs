@@ -52,6 +52,8 @@ impl Session {
 
     /// Start a gesture: later [`preview`](Self::preview) calls re-apply edits to this snapshot.
     pub fn begin_interaction(&mut self, label: &str) -> Result<()> {
+        // A waiting click's edit (vector edit mode) is kept, not joined.
+        self.settle_click()?;
         textpreview::end(self);
         if let Some(why) = self.active_read_only() {
             return Err(EngineError::Disabled(label.to_string(), why.into()));
@@ -117,6 +119,8 @@ impl Session {
     }
 
     pub fn undo(&mut self) -> Result<bool> {
+        // A waiting click's point (vector edit mode) is the step to undo.
+        self.settle_click()?;
         textpreview::end(self);
         // While the pen draws, undo works on the anchors of its path (#1745).
         if self.ds().is_ok_and(|d| d.preview.is_none()) && self.pen_undo()? {
@@ -166,6 +170,7 @@ impl Session {
     }
 
     pub fn redo(&mut self) -> Result<bool> {
+        self.settle_click()?;
         textpreview::end(self);
         // While the pen draws, redo works on the anchors of its path (#1745).
         if self.ds().is_ok_and(|d| d.preview.is_none()) && self.pen_redo()? {

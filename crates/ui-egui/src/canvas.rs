@@ -119,6 +119,9 @@ pub struct CanvasState {
     pressure: Option<f32>,
     /// The latest scroll came from a mouse wheel rather than a trackpad (Scroll wheel zoom).
     wheel_is_mouse: bool,
+    /// Since when (egui time) a vector edit click that added a point waits to be known as a click
+    /// ([`figcraft_engine::Session::click_pending`]).
+    click_pending_since: Option<f64>,
 }
 
 #[cfg(test)]
@@ -205,6 +208,7 @@ impl Default for CanvasState {
             preedit: None,
             pressure: None,
             wheel_is_mouse: false,
+            click_pending_since: None,
         }
     }
 }

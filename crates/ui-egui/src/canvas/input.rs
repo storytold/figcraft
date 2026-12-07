@@ -213,10 +213,31 @@ pub(crate) fn release_fields_for_press(ctx: &egui::Context) {
     }
 }
 
+/// A vector edit click that added a point at a segment's midpoint waits out the double-click time
+/// (a double-click there selects the island instead, adding nothing): then the point is kept.
+fn settle_click(app: &mut FigApp, ctx: &egui::Context) {
+    if !app.session.click_pending() {
+        app.canvas.click_pending_since = None;
+        return;
+    }
+    let now = ctx.input(|i| i.time);
+    let since = *app.canvas.click_pending_since.get_or_insert(now);
+    let window = ctx.memory(|m| m.options.input_options.max_double_click_delay);
+    if now - since < window {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(window - (now - since)));
+        return;
+    }
+    app.canvas.click_pending_since = None;
+    if let Err(e) = app.session.settle_click() {
+        app.toast(e.to_string());
+    }
+}
+
 /// The pointer and keys on the canvas. False when something on it with a cursor of its own has
 /// the pointer (a comment pin, a ruler guide, a gradient or padding handle): the tool's cursor
 /// then doesn't show.
 pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> bool {
+    settle_click(app, ui.ctx());
     if crate::proto_canvas::input(app, ui, resp) {
         // A prototype gesture is a press on the canvas too: the Pages list gives up the keyboard.
         app.ui.pages_focus = None;
