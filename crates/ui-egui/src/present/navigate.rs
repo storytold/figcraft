@@ -130,6 +130,7 @@ impl Presenter {
             "hotspots": self.hot.iter().map(|(id, r)| json!({"id": id, "rect": [r.min.x, r.min.y, r.max.x, r.max.y]})).collect::<Vec<_>>(),
             "hotspotFlash": self.flash_until > self.clock,
             "waiting": self.waiting.len(),
+            "held": self.held.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(),
             "inspect": self.view.inspect,
             "inspected": self.inspected,
             "hideUi": self.view.hide_ui,
@@ -218,6 +219,7 @@ impl Presenter {
         self.pan = None;
         self.anim = None;
         self.temp = None;
+        self.held.clear();
         self.design = self.original.clone();
         self.relayout();
         self.arrive(now);

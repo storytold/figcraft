@@ -34,6 +34,7 @@ pub(super) fn player(p: &mut Presenter, ui: &mut Ui, rect: Rect, now: f64, chrom
         // Controller buttons pressed with no frame to show are dropped, as they are while a link
         // notice shows.
         p.pads.clear();
+        p.pads_up.clear();
         if !chrome.pane {
             return Some(BarAction::Close);
         }
@@ -77,6 +78,7 @@ pub(super) fn player(p: &mut Presenter, ui: &mut Ui, rect: Rect, now: f64, chrom
         );
     } else {
         p.pads.clear();
+        p.pads_up.clear();
     }
     let Some(l) = layout(p, area, chrome, ctx.pixels_per_point()) else { return action };
     p.shown = Some((p.current, l.place, l.clip.intersect(area)));
@@ -104,6 +106,10 @@ pub(super) fn player(p: &mut Presenter, ui: &mut Ui, rect: Rect, now: f64, chrom
     }
     // And for the soonest mouse trigger waiting out its delay.
     if let Some(due) = p.waiting.iter().map(|w| w.due - now).reduce(f64::min) {
+        crate::repaint_in(&ctx, due.clamp(0.0, 60.0));
+    }
+    // And for the soonest key/gamepad press a held key is waiting out the hold time of.
+    if let Some((.., due)) = super::input::next_hold(p, &l.disp, l.active(p.current).0, now) {
         crate::repaint_in(&ctx, due.clamp(0.0, 60.0));
     }
     action

@@ -74,6 +74,18 @@ struct Waiting {
     due: f64,
 }
 
+/// A key or controller button held down in the player: its name (and the keyboard's key, none for
+/// a controller button), the modifiers held as it went down, since when (the player's clock), and
+/// the key/gamepad presses with a hold time it has fired.
+#[derive(Clone, Debug)]
+struct Held {
+    name: String,
+    key: Option<egui::Key>,
+    mods: KeyMods,
+    since: f64,
+    fired: Vec<(NodeId, usize)>,
+}
+
 /// A page in the player's history (what Back returns to, and how).
 #[derive(Clone, Debug)]
 pub struct Visit {
@@ -359,6 +371,10 @@ pub struct Presenter {
     shown: Option<(NodeId, Place, Rect)>,
     /// Controller buttons pressed since the last frame (as key trigger names), for the next frame.
     pub pads: Vec<String>,
+    /// Controller buttons let go of since the last frame, likewise.
+    pub pads_up: Vec<String>,
+    /// The keys and controller buttons held down, for key/gamepad hold times and releases.
+    held: Vec<Held>,
     /// The prototype has gamepad triggers: the player polls the controllers.
     uses_pads: bool,
     /// The controller buttons held at the last poll (bit i: standard layout index i).
@@ -425,6 +441,8 @@ impl Presenter {
             sections: HashMap::new(),
             shown: None,
             pads: Vec::new(),
+            pads_up: Vec::new(),
+            held: Vec::new(),
             uses_pads: false,
             pads_held: 0,
             widget_clicks: Vec::new(),
@@ -493,6 +511,9 @@ mod tail_tests;
 
 #[cfg(test)]
 mod delay_tests;
+
+#[cfg(test)]
+mod key_hold_tests;
 
 #[cfg(test)]
 mod afterdelay_chain_tests;

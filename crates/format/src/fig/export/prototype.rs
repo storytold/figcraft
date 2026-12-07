@@ -81,7 +81,14 @@ impl<'d> Exporter<'d> {
                 };
                 let device = e(if pad { "UNKNOWN_CONTROLLER" } else { "KEYBOARD" });
                 event.push(("keyTrigger", o(vec![("keyCodes", arr(codes.into_iter().map(int).collect())), ("triggerDevice", device)])));
+                if it.hold_secs() > 0.0 {
+                    self.warn("key triggers' hold times aren't in the format: they fire as the key goes down");
+                }
                 "ON_KEY_DOWN"
+            }
+            Trigger::KeyRelease { .. } => {
+                self.warn("key release triggers aren't in the format and were left out");
+                return None;
             }
         };
         // A mouse trigger's delay is the event's timeout.

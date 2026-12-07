@@ -302,6 +302,7 @@ fn trigger_kind(t: &Trigger) -> &'static str {
         Trigger::MouseLeave => "Mouse leave",
         Trigger::AfterDelay { .. } => "After delay",
         Trigger::KeyPress { .. } => "Key/Gamepad",
+        Trigger::KeyRelease { .. } => "Key/Gamepad release",
         Trigger::OnClick | Trigger::MouseDown | Trigger::MouseUp => "On click",
     }
 }

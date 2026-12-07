@@ -69,7 +69,13 @@ impl Presenter {
         let asked = live
             && matches!(
                 it.trigger,
-                Trigger::OnClick | Trigger::OnPress | Trigger::OnDrag | Trigger::MouseDown | Trigger::MouseUp | Trigger::KeyPress { .. }
+                Trigger::OnClick
+                    | Trigger::OnPress
+                    | Trigger::OnDrag
+                    | Trigger::MouseDown
+                    | Trigger::MouseUp
+                    | Trigger::KeyPress { .. }
+                    | Trigger::KeyRelease { .. }
             );
         for link in self.urls.iter_mut().skip(first_link) {
             link.1 = asked;
