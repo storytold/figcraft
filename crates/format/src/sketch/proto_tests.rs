@@ -158,25 +158,51 @@ fn smart_layout_rows_become_auto_layout() {
     assert_eq!((r.child_layout.sizing_h, r.child_layout.sizing_v), (figcraft_doc::Sizing::Hug, figcraft_doc::Sizing::Hug));
     let order: Vec<&str> = r.children.iter().map(|c| doc.node(*c).unwrap().name.as_str()).collect();
     assert_eq!(order, ["A", "B", "C"], "flow order is the order on the canvas");
-    let (_, places) = laid_out(doc, &["Row", "A", "B", "C"]);
+    let (mut doc, places) = laid_out(doc, &["Row", "A", "B", "C"]);
     assert_near(&places, &[[10.0, 20.0, 76.0, 16.0], [10.0, 20.0, 20.0, 10.0], [38.0, 20.0, 30.0, 16.0], [76.0, 20.0, 10.0, 10.0]]);
+    // Growing from the left: the left edge stays, the layers after B move along.
+    let b = node(&doc, "B").id;
+    figcraft_layout::set_size(&mut doc, b, 50.0, 16.0);
+    let (_, places) = laid_out(doc, &["Row", "C"]);
+    assert_near(&places, &[[10.0, 20.0, 96.0, 16.0], [96.0, 20.0, 10.0, 10.0]]);
 }
 
 #[test]
-fn smart_layout_columns_keep_their_anchor_and_centring() {
-    // Centred across, growing from the bottom, gap 4; the hidden layer takes no room.
+fn smart_layout_columns_grow_from_the_top_and_keep_their_centring() {
+    // Centred across, growing from the top, gap 4; the hidden layer takes no room.
     let mut hidden = rect("Hidden", 0.0, 0.0, 40.0, 40.0);
     hidden["isVisible"] = json!(false);
     let col =
-        smart(group("Col", 0.0, 0.0, 40.0, 34.0, vec![rect("Top", 10.0, 0.0, 20.0, 10.0), hidden, rect("Bottom", 0.0, 14.0, 40.0, 20.0)]), 1, 2);
+        smart(group("Col", 0.0, 0.0, 40.0, 34.0, vec![rect("Top", 10.0, 0.0, 20.0, 10.0), hidden, rect("Bottom", 0.0, 14.0, 40.0, 20.0)]), 1, 0);
     let (doc, warnings) = open(vec![artboard("Ab", "Board", 0.0, 0.0, 200.0, 100.0, vec![col])]);
     assert!(!warnings.iter().any(|w| w.contains("Smart Layout")), "{warnings:?}");
     let l = node(&doc, "Col").layout.as_ref().expect("auto layout");
     assert_eq!(l.mode, figcraft_doc::LayoutMode::Vertical);
     assert_eq!(l.gap, 4.0);
-    assert_eq!((l.main_align, l.cross_align), (figcraft_doc::MainAlign::Max, figcraft_doc::CrossAlign::Center));
-    let (_, places) = laid_out(doc, &["Col", "Top", "Bottom"]);
+    assert_eq!((l.main_align, l.cross_align), (figcraft_doc::MainAlign::Min, figcraft_doc::CrossAlign::Center));
+    let (mut doc, places) = laid_out(doc, &["Col", "Top", "Bottom"]);
     assert_near(&places, &[[0.0, 0.0, 40.0, 34.0], [10.0, 0.0, 20.0, 10.0], [0.0, 14.0, 40.0, 20.0]]);
+    // Growing from the top: the top edge stays, the bottom layer moves down.
+    let top = node(&doc, "Top").id;
+    figcraft_layout::set_size(&mut doc, top, 20.0, 30.0);
+    let (_, places) = laid_out(doc, &["Col", "Bottom"]);
+    assert_near(&places, &[[0.0, 0.0, 40.0, 54.0], [0.0, 34.0, 40.0, 20.0]]);
+}
+
+#[test]
+fn smart_layout_growing_from_the_centre_or_end_stays_laid_out() {
+    // A hugging auto layout frame grows from its start, so these anchors can't be kept.
+    let row = |id: &str, y: f64, axis: i64, anchor: i64| {
+        let (w, h) = if axis == 0 { (30.0, 10.0) } else { (10.0, 30.0) };
+        let second = if axis == 0 { rect(&format!("{id}b"), 20.0, 0.0, 10.0, 10.0) } else { rect(&format!("{id}b"), 0.0, 20.0, 10.0, 10.0) };
+        smart(group(id, 0.0, y, w, h, vec![rect(&format!("{id}a"), 0.0, 0.0, 10.0, 10.0), second]), axis, anchor)
+    };
+    let groups = vec![row("HC", 0.0, 0, 1), row("HE", 20.0, 0, 2), row("VC", 40.0, 1, 1), row("VE", 80.0, 1, 2)];
+    let (doc, warnings) = open(vec![artboard("A", "Board", 0.0, 0.0, 100.0, 200.0, groups)]);
+    assert_eq!(warnings.iter().filter(|w| w.contains("Smart Layout growing from the centre or the end")).count(), 1, "{warnings:?}");
+    for g in ["HC", "HE", "VC", "VE"] {
+        assert!(matches!(node(&doc, g).kind, NodeKind::Group) && node(&doc, g).layout.is_none(), "{g}");
+    }
 }
 
 #[test]
@@ -199,29 +225,74 @@ fn smart_layout_backgrounds_follow_their_pins() {
 }
 
 #[test]
-fn smart_layout_instances_keep_their_size() {
-    // A master growing from its centre; its instance, saved wider, places the label in the middle.
+fn smart_layout_spanning_layers_that_arent_backgrounds_stay_laid_out() {
+    let pinned = |id: &str| with(rect(id, 0.0, 0.0, 100.0, 40.0), "resizingConstraint", json!(63 & !4 & !1 & !16 & !32));
+    let label = |id: &str| rect(id, 16.0, 12.0, 68.0, 16.0);
+    // A stretching layer over the label (a decoration in front), and one behind it its pins don't
+    // stretch.
+    let front = smart(group("Front", 0.0, 0.0, 100.0, 40.0, vec![label("Fl"), pinned("Fd")]), 0, 0);
+    let loose = smart(group("Loose", 0.0, 50.0, 100.0, 40.0, vec![rect("Lb", 0.0, 0.0, 100.0, 40.0), label("Ll")]), 0, 0);
+    // One behind it that doesn't cover it across.
+    let short = smart(
+        group("Short", 0.0, 100.0, 100.0, 40.0, vec![with(rect("Sb", 0.0, 0.0, 100.0, 4.0), "resizingConstraint", json!(58)), label("Sl")]),
+        0,
+        0,
+    );
+    let (doc, warnings) = open(vec![artboard("A", "Board", 0.0, 0.0, 200.0, 200.0, vec![front, loose, short])]);
+    assert!(warnings.iter().any(|w| w.contains("Smart Layout")), "{warnings:?}");
+    for g in ["Front", "Loose", "Short"] {
+        assert!(node(&doc, g).layout.is_none(), "{g}");
+    }
+}
+
+/// A master growing from the left: a background pinned left and right behind a label.
+fn chip() -> Value {
     let mut bg = rect("Bg", 0.0, 0.0, 100.0, 40.0);
     bg["resizingConstraint"] = json!(63 & !4 & !1 & !16 & !32);
-    let m = smart(master("M", "S", "Chip", 100.0, 40.0, vec![bg, rect("Label", 16.0, 12.0, 68.0, 16.0)]), 0, 1);
-    let (mut doc, warnings) = open(vec![m, instance("I", "S", 0.0, 100.0, 140.0, 40.0, &[])]);
+    smart(master("M", "S", "Chip", 100.0, 40.0, vec![bg, rect("Label", 16.0, 12.0, 68.0, 16.0)]), 0, 0)
+}
+
+/// Open `chip` with one instance `w` wide and lay it out; the instance's, its background's and its
+/// label's places.
+fn chip_instance(w: f64) -> (Document, Vec<String>, Vec<[f64; 4]>) {
+    let (mut doc, warnings) = open(vec![chip(), instance("I", "S", 0.0, 100.0, w, 40.0, &[])]);
+    let inst = node(&doc, "I").id;
+    let kids = doc.subtree(inst);
+    let find = |doc: &Document, name: &str| kids.iter().copied().find(|k| doc.node(*k).is_some_and(|n| n.name == name)).unwrap();
+    let ids = [inst, find(&doc, "Bg"), find(&doc, "Label")];
+    let page = doc.first_page().unwrap();
+    figcraft_layout::layout_page(&mut doc, page, &figcraft_layout::NoMeasure);
+    let places = ids
+        .iter()
+        .map(|id| {
+            let b = doc.world_bounds(*id).unwrap();
+            [b.x0, b.y0, b.width(), b.height()]
+        })
+        .collect();
+    (doc, warnings, places)
+}
+
+#[test]
+fn smart_layout_instances_keep_their_size() {
+    // Saved wider than the master: the background stretches, the label keeps its place.
+    let (doc, warnings, places) = chip_instance(140.0);
+    assert!(!warnings.iter().any(|w| w.contains("Smart Layout")), "{warnings:?}");
+    let inst = node(&doc, "I");
+    assert!(inst.layout.is_some() && inst.child_layout.sizing_h == figcraft_doc::Sizing::Fixed);
+    assert_near(&places, &[[0.0, 100.0, 140.0, 40.0], [0.0, 100.0, 140.0, 40.0], [16.0, 112.0, 68.0, 16.0]]);
+}
+
+#[test]
+fn smart_layout_narrower_instances_keep_the_masters_plan() {
+    // Saved narrower than the master: resizing the background to 60 must not change the layout
+    // (the label, not resized, is then wider than the background).
+    let (doc, warnings, places) = chip_instance(60.0);
     assert!(!warnings.iter().any(|w| w.contains("Smart Layout")), "{warnings:?}");
     let inst = node(&doc, "I");
     let l = inst.layout.as_ref().expect("auto layout");
-    assert_eq!(l.main_align, figcraft_doc::MainAlign::Center);
-    assert_eq!(inst.child_layout.sizing_h, figcraft_doc::Sizing::Fixed);
-    let inst = inst.id;
-    let kids = doc.subtree(inst);
-    let find = |doc: &Document, name: &str| kids.iter().copied().find(|k| doc.node(*k).is_some_and(|n| n.name == name)).unwrap();
-    let (bg, label) = (find(&doc, "Bg"), find(&doc, "Label"));
-    let page = doc.first_page().unwrap();
-    figcraft_layout::layout_page(&mut doc, page, &figcraft_layout::NoMeasure);
-    let b = doc.world_bounds(inst).unwrap();
-    assert!((b.width() - 140.0).abs() < 1e-6, "{b:?}");
-    let bg = doc.world_bounds(bg).unwrap();
-    assert!((bg.x0 - 0.0).abs() < 1e-6 && (bg.width() - 140.0).abs() < 1e-6, "{bg:?}");
-    let label = doc.world_bounds(label).unwrap();
-    assert!((label.x0 - 36.0).abs() < 1e-6 && (label.width() - 68.0).abs() < 1e-6, "{label:?}");
+    assert_eq!(l.padding, [12.0, 16.0, 12.0, 16.0]);
+    assert!(node(&doc, "Bg").child_layout.absolute);
+    assert_near(&places, &[[0.0, 100.0, 60.0, 40.0], [0.0, 100.0, 60.0, 40.0], [16.0, 112.0, 68.0, 16.0]]);
 }
 
 #[test]

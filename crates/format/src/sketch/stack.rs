@@ -9,9 +9,11 @@
 //! The older Smart Layout (`groupLayout` `MSImmutableInferredGroupLayout`) keeps no gap or
 //! alignment: it has an `axis` (0 horizontal, 1 vertical) and a `layoutAnchor` (0 left or top,
 //! 1 middle, 2 right or bottom: where the group grows from) and moves the layers as they change
-//! size. It becomes hugging auto layout with the gap, padding and alignment across measured from
-//! the saved layers; a layer spanning the whole axis behind the others (a button's background)
-//! ignores the layout and follows its pins.
+//! size. Growing from its start, it becomes hugging auto layout with the gap, padding and
+//! alignment across measured from the saved layers; a layer spanning the whole axis behind the
+//! others and stretched by its pins (a button's background) ignores the layout and follows its
+//! pins. Growing from the centre or the end stays as laid out: a hugging auto layout frame keeps
+//! its top left corner where it is.
 
 use serde_json::{Map as JsonMap, Value, json};
 
@@ -127,8 +129,7 @@ fn item(src: &Value, m: &mut JsonMap<String, Value>, row: bool, stretch: bool) {
 pub(crate) struct Smart {
     row: bool,
     gap: f64,
-    /// Main axis alignment (from the anchor) and alignment across, as REST values.
-    main: &'static str,
+    /// Alignment across, as a REST value.
     cross: &'static str,
     /// Top, right, bottom, left.
     padding: [f64; 4],
@@ -138,61 +139,70 @@ pub(crate) struct Smart {
     pub backgrounds: Vec<String>,
 }
 
-/// One layer's extent along the axis and across it.
+/// One layer's extent along the axis and across it, its place in the stacking order (0 at the
+/// bottom) and whether its pins stretch it along the axis (both sides pinned, size free).
 struct Span<'a> {
     id: &'a str,
     start: f64,
     end: f64,
     cross_start: f64,
     cross_end: f64,
+    index: usize,
+    stretches: bool,
 }
 
+/// Why a Smart Layout stays as laid out.
+const SMART_ANCHOR: &str =
+    "Smart Layout growing from the centre or the end was imported as laid out (auto layout grows from its start); it doesn't resize with its content";
+const SMART_SHAPE: &str = "Smart Layout with uneven gaps, mixed alignment, rotated layers, masks or layers spanning the others that aren't a background was imported as laid out; it doesn't resize with its content";
+
 /// Whether `l` has the older Smart Layout.
-fn is_smart(l: &Value) -> bool {
+pub(crate) fn is_smart(l: &Value) -> bool {
     l.get("groupLayout").and_then(|g| g.get("_class")).and_then(Value::as_str) == Some("MSImmutableInferredGroupLayout")
 }
 
-/// The auto layout Smart Layout group `l` maps to, when its saved layers fit one: a single gap
-/// between them, aligned or centred across, none rotated or masking.
-pub(crate) fn smart_plan(l: &Value) -> Option<Smart> {
-    if !is_smart(l) {
-        return None;
-    }
-    let g = l.get("groupLayout")?;
+/// The auto layout Smart Layout group `l` maps to, when its saved layers fit one: growing from its
+/// start (a hugging auto layout frame keeps its top left corner), a single gap between the layers,
+/// aligned or centred across, none rotated or masking, and any layer spanning the others a
+/// background (behind all of them, covering them across too, stretched by its pins). Else the
+/// note saying why it can't.
+pub(crate) fn smart_plan(l: &Value) -> Result<Smart, &'static str> {
+    let g = l.get("groupLayout").filter(|_| is_smart(l)).ok_or(SMART_SHAPE)?;
     let row = match g.get("axis").and_then(Value::as_i64).unwrap_or(0) {
         0 => true,
         1 => false,
-        _ => return None,
+        _ => return Err(SMART_SHAPE),
     };
-    let main = match g.get("layoutAnchor").and_then(Value::as_i64).unwrap_or(0) {
-        0 => "MIN",
-        1 => "CENTER",
-        2 => "MAX",
-        _ => return None,
-    };
+    if g.get("layoutAnchor").and_then(Value::as_i64).unwrap_or(0) != 0 {
+        return Err(SMART_ANCHOR);
+    }
     let (w, h) = super::tree::size(l);
     let (len, across) = if row { (w, h) } else { (h, w) };
     let mut spans = Vec::new();
-    for c in super::tree::layers(l) {
+    for (index, c) in super::tree::layers(l).iter().enumerate() {
         // A mask regroups the layers it clips; they no longer match the flow.
         if c.get("hasClippingMask").and_then(Value::as_bool) == Some(true) {
-            return None;
+            return Err(SMART_SHAPE);
         }
         // Hidden layers take no room, in Sketch as in auto layout.
         if c.get("isVisible").and_then(Value::as_bool) == Some(false) {
             continue;
         }
         if c.get("rotation").and_then(Value::as_f64).is_some_and(|r| r % 360.0 != 0.0) {
-            return None;
+            return Err(SMART_SHAPE);
         }
-        let id = c.get("do_objectID").and_then(Value::as_str)?;
-        let f = c.get("frame")?;
-        let n = |k: &str| f.get(k).and_then(Value::as_f64).filter(|v| v.is_finite());
+        let id = c.get("do_objectID").and_then(Value::as_str).ok_or(SMART_SHAPE)?;
+        let f = c.get("frame").ok_or(SMART_SHAPE)?;
+        let n = |k: &str| f.get(k).and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or(SMART_SHAPE);
         let (x, y, cw, ch) = (n("x")?, n("y")?, n("width")?.max(0.0), n("height")?.max(0.0));
         let (start, size, cross_start, cross_size) = if row { (x, cw, y, ch) } else { (y, ch, x, cw) };
-        spans.push(Span { id, start, end: start + size, cross_start, cross_end: cross_start + cross_size });
+        // A cleared bit pins: right 1, width 2, left 4, bottom 8, height 16, top 32.
+        let mask = super::tree::pin_mask(c);
+        let (low, size_bit, high) = if row { (4, 2, 1) } else { (32, 16, 8) };
+        let stretches = mask & low == 0 && mask & high == 0 && mask & size_bit != 0;
+        spans.push(Span { id, start, end: start + size, cross_start, cross_end: cross_start + cross_size, index, stretches });
     }
-    // Layers covering the whole run of the others lie behind them (backgrounds), not in the flow.
+    // Layers covering the whole run of the others are backgrounds, not in the flow.
     let lo = spans.iter().map(|s| s.start).fold(f64::INFINITY, f64::min);
     let hi = spans.iter().map(|s| s.end).fold(f64::NEG_INFINITY, f64::max);
     let (mut backgrounds, mut flow): (Vec<Span>, Vec<Span>) =
@@ -200,20 +210,30 @@ pub(crate) fn smart_plan(l: &Value) -> Option<Smart> {
     // A single layer is the flow; several that all span the run can't tell which one is.
     if flow.is_empty() {
         if backgrounds.len() != 1 {
-            return None;
+            return Err(SMART_SHAPE);
         }
         std::mem::swap(&mut backgrounds, &mut flow);
+    }
+    // A background lies behind every layer of the flow, covers them across too and stretches
+    // with the group; a spanning layer that doesn't (a decoration over the others) leaves the
+    // layout unclear.
+    let lowest = flow.iter().map(|s| s.index).min().unwrap_or(0);
+    let cross_lo = flow.iter().map(|s| s.cross_start).fold(f64::INFINITY, f64::min);
+    let cross_hi = flow.iter().map(|s| s.cross_end).fold(f64::NEG_INFINITY, f64::max);
+    let background = |b: &Span| b.index < lowest && b.stretches && b.cross_start <= cross_lo + SMART_EPS && b.cross_end >= cross_hi - SMART_EPS;
+    if !backgrounds.iter().all(background) {
+        return Err(SMART_SHAPE);
     }
     let saved: Vec<&str> = flow.iter().map(|s| s.id).collect();
     flow.sort_by(|a, b| a.start.total_cmp(&b.start));
     let gaps: Vec<f64> = flow.windows(2).map(|p| p[1].start - p[0].end).collect();
     let gap = gaps.first().copied().unwrap_or(0.0);
     if gaps.iter().any(|g| (g - gap).abs() > SMART_EPS) {
-        return None;
+        return Err(SMART_SHAPE);
     }
     // Overlapping layers keep their stacking only in their saved order.
     if gap < -SMART_EPS && flow.iter().map(|s| s.id).ne(saved.iter().copied()) {
-        return None;
+        return Err(SMART_SHAPE);
     }
     let same = |f: &dyn Fn(&Span) -> f64| flow.iter().all(|s| (f(s) - f(&flow[0])).abs() <= SMART_EPS);
     let cross = if same(&|s| s.cross_start) {
@@ -223,22 +243,19 @@ pub(crate) fn smart_plan(l: &Value) -> Option<Smart> {
     } else if same(&|s| s.cross_end) {
         "MAX"
     } else {
-        return None;
+        return Err(SMART_SHAPE);
     };
-    let first = flow.first()?.start;
-    let last = flow.last()?.end;
-    let cross_lo = flow.iter().map(|s| s.cross_start).fold(f64::INFINITY, f64::min);
-    let cross_hi = flow.iter().map(|s| s.cross_end).fold(f64::NEG_INFINITY, f64::max);
+    let first = flow.first().ok_or(SMART_SHAPE)?.start;
+    let last = flow.last().ok_or(SMART_SHAPE)?.end;
     let (before, after, cross_before, cross_after) = (first, len - last, cross_lo, across - cross_hi);
     if [before, after, cross_before, cross_after].iter().any(|p| *p < -SMART_EPS) {
-        return None;
+        return Err(SMART_SHAPE);
     }
     let p = |v: f64| v.clamp(0.0, 1e5);
     let padding = if row { [cross_before, after, cross_after, before] } else { [before, cross_after, after, cross_before] }.map(p);
-    Some(Smart {
+    Ok(Smart {
         row,
         gap: gap.clamp(-1e5, 1e5),
-        main,
         cross,
         padding,
         flow: flow.iter().map(|s| s.id.to_string()).collect(),
@@ -247,19 +264,22 @@ pub(crate) fn smart_plan(l: &Value) -> Option<Smart> {
 }
 
 /// Make `node` (the REST node of Smart Layout group `l`, its children built in Sketch's order) an
-/// auto layout frame, hugging its content when `hug` (an instance keeps its size and places its
-/// layers from the anchor); a layout auto layout can't show is noted and stays as laid out.
-pub(crate) fn apply_smart(cx: &mut Cx, l: &Value, node: &mut JsonMap<String, Value>, hug: bool) {
-    if !is_smart(l) {
-        return;
+/// auto layout frame hugging its content; a layout auto layout can't show is noted and stays as
+/// laid out.
+pub(crate) fn apply_smart(cx: &mut Cx, l: &Value, node: &mut JsonMap<String, Value>) {
+    if is_smart(l) {
+        put_smart(cx, &smart_plan(l), node, true);
     }
+}
+
+/// Make `node` the auto layout frame `plan` says, hugging its content when `hug` (an instance
+/// keeps the size Sketch gave it); a layout auto layout can't show is noted and stays as laid out.
+pub(crate) fn put_smart(cx: &mut Cx, plan: &Result<Smart, &'static str>, node: &mut JsonMap<String, Value>, hug: bool) {
     let ty = node.get("type").and_then(Value::as_str).unwrap_or("");
-    let plan = smart_plan(l).filter(|_| matches!(ty, "FRAME" | "COMPONENT" | "INSTANCE" | "GROUP"));
-    let Some(s) = plan else {
-        cx.warn(
-            "Smart Layout with uneven gaps, mixed alignment, rotated layers or masks was imported as laid out; it doesn't resize with its content",
-        );
-        return;
+    let s = match plan {
+        Ok(s) if matches!(ty, "FRAME" | "COMPONENT" | "INSTANCE" | "GROUP") => s,
+        Ok(_) => return cx.warn(SMART_SHAPE),
+        Err(note) => return cx.warn(*note),
     };
     // A group becomes a frame showing nothing of its own (a Sketch group draws no fill or border).
     if ty == "GROUP" {
@@ -270,7 +290,7 @@ pub(crate) fn apply_smart(cx: &mut Cx, l: &Value, node: &mut JsonMap<String, Val
     }
     node.insert("layoutMode".into(), json!(if s.row { "HORIZONTAL" } else { "VERTICAL" }));
     node.insert("itemSpacing".into(), json!(s.gap));
-    node.insert("primaryAxisAlignItems".into(), json!(s.main));
+    node.insert("primaryAxisAlignItems".into(), json!("MIN"));
     node.insert("counterAxisAlignItems".into(), json!(s.cross));
     for (k, v) in ["paddingTop", "paddingRight", "paddingBottom", "paddingLeft"].into_iter().zip(s.padding) {
         node.insert(k.into(), json!(v));

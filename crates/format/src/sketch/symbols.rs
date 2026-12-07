@@ -158,7 +158,7 @@ pub(crate) fn component(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, ro
     cx.chain.pop();
     node.insert("children".into(), Value::Array(kids));
     super::stack::apply(l, &mut node);
-    super::stack::apply_smart(cx, l, &mut node, true);
+    super::stack::apply_smart(cx, l, &mut node);
     Some(Value::Object(node))
 }
 
@@ -242,14 +242,17 @@ pub(crate) fn instance(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, roo
     // A stack's layers are placed by its auto layout (when the file is opened), not by their pins.
     let stacked = !graphic && super::stack::is_stack(&copy);
     // So are those of a Smart Layout auto layout can show; the layers behind them follow their pins.
-    let smart = super::stack::smart_plan(&copy).map(|s| s.backgrounds);
+    // The plan is made once, from the master's layers as saved: resizing the backgrounds mustn't
+    // change it.
+    let smart = super::stack::is_smart(&copy).then(|| super::stack::smart_plan(&copy));
+    let laid_out = smart.as_ref().and_then(|p| p.as_ref().ok());
     if ((mw - w).abs() > 1e-9 || (mh - h).abs() > 1e-9)
         && !stacked
         && let Some(layers) = copy.get_mut("layers").and_then(Value::as_array_mut)
     {
         for layer in layers.iter_mut() {
             let id = str_field(layer, "do_objectID").unwrap_or("");
-            if smart.as_ref().is_none_or(|b| b.iter().any(|b| b == id)) {
+            if laid_out.is_none_or(|s| s.backgrounds.iter().any(|b| b == id)) {
                 resize(std::slice::from_mut(layer), (mw, mh), (w, h), cx.legacy_resize || graphic, 0);
             }
         }
@@ -267,7 +270,9 @@ pub(crate) fn instance(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, roo
     }
     super::stack::apply(&copy, &mut node);
     // Sketch sized the instance to its content already: it keeps that size.
-    super::stack::apply_smart(cx, &copy, &mut node, false);
+    if let Some(plan) = &smart {
+        super::stack::put_smart(cx, plan, &mut node, false);
+    }
     let prefix = str_field(l, "do_objectID").unwrap_or("I").to_string();
     for k in node.get_mut("children").and_then(Value::as_array_mut).into_iter().flatten() {
         prefix_ids(k, &prefix, 0);
