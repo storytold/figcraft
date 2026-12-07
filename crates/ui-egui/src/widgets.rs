@@ -350,7 +350,9 @@ fn sync_field_owner(ui: &mut Ui, id: Id, current_val: Option<f64>) -> (Option<St
     // its range (Up at 100%) or rounded to single precision (a fill's opacity), not as stepped (#3048).
     // Any other value is a change from elsewhere, and the check below ends the edit. The draft is
     // replaced by the stored value, so a change from elsewhere that a step could also explain is
-    // shown, and committing the field leaves it as it is.
+    // shown, and committing the field leaves it as it is: the step was already applied, so nothing
+    // is left pending until the field is typed in again (a Cmd/Ctrl-begun padding edit would
+    // otherwise write the adopted side to every side).
     let kept_id = id.with("kept");
     let stepped_from: Option<Option<f64>> = ui.data_mut(|d| d.remove_temp(id.with("adopt")));
     if let Some(before) = stepped_from
@@ -363,6 +365,7 @@ fn sync_field_owner(ui: &mut Ui, id: Id, current_val: Option<f64>) -> (Option<St
         let shown = fmt_num(c);
         ui.data_mut(|d| {
             d.insert_temp(owner_val_id, current_val);
+            d.remove::<bool>(id.with("edited"));
             if *text != shown {
                 *text = shown.clone();
                 d.insert_temp(editing_id, shown.clone());
