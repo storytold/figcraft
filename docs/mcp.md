@@ -139,7 +139,8 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
   anywhere else in the engine, so a command added later is covered too. That is `open_file` (and the
   `variables` file it may name), `save_file`, `export {path}`, and through `run_command` / `batch`
   every command that names a file: `file.open`, `file.openRecent` (recent files outside the roots
-  are never listed, opened, removed or named: `index` counts the files listed), `file.import`,
+  are never listed, opened, removed or named: `index` counts the files listed), `file.reopenClosed`
+  (closed files outside the roots are passed over, never opened or named), `file.import`,
   `file.placeImage`, `image.place`, `file.save`, `file.saveAs`, `file.revert`, `file.recover`,
   `file.export`, `file.exportSvg`, `file.exportLayers` (and the folders it makes), `file.exportFramesPdf`, `file.exportPrototypeHtml`, the images and variables JSON read next to an imported REST API
   file, `library.add` and the library files open documents link to, `variable.import` /

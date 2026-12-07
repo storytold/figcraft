@@ -56,6 +56,8 @@ pub static MENU: &[MenuItem] = &[
     m!("File", "Color profile…", "file.colorProfile"),
     m!("File", "Revert to saved", "file.revert"),
     m!("File", "Close tab", "file.close"),
+    // FigCraft's own (in `OWN`): the last closed tabs, one at a time.
+    m!("File", "Reopen closed tab", "file.reopenClosed"),
     m!("File", "Open recent", "file.openRecent"),
     // Edit
     m!("Edit", "Undo", "edit.undo"),
@@ -316,8 +318,9 @@ pub fn items() -> impl Iterator<Item = &'static MenuItem> {
 
 /// Items the parity count leaves out (as it does the `collab.` ones): FigCraft's own, and the
 /// navigation bar's auto-hide, whose place in the reference menu isn't recorded here.
-const OWN: [&str; 12] = [
+const OWN: [&str; 13] = [
     "edit.duplicateAsInstances",
+    "file.reopenClosed",
     "file.exportPrototypeHtml",
     "file.newFromTemplate",
     "file.newBoard",

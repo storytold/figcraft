@@ -115,6 +115,13 @@ pub fn invoke(app: &mut FigApp, id: &str) {
             app.ui.home = true;
             app.ui.home_view.section = crate::home::Section::Recents;
         }
+        // From the home screen too: the reopened file comes to the front.
+        "file.reopenClosed" => {
+            if app.run_user(id, json!({})).is_some() {
+                crate::tabs::pause_present(app);
+                app.ui.home = false;
+            }
+        }
         "file.saveVersion" => crate::versions::start_save(app),
         "branch.create" => crate::versions::start_branch(app),
         "file.export" | "file.exportSvg" => app.ui.export_preview = true,

@@ -696,6 +696,7 @@ fn command_reason(cmd: &str) -> Option<String> {
         "file.exportLayers",
         "file.exportFramesPdf",
         "file.openRecent",
+        "file.reopenClosed",
     ];
     if file.iter().any(|p| cmd.starts_with(p)) {
         return Some("reads or writes a file".into());

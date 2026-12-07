@@ -43,7 +43,7 @@ pub use open::RefreshFailure;
 #[cfg(test)]
 use open::append_pages;
 pub(crate) use open::open;
-use open::{import, open_recent, refresh, revert};
+use open::{import, open_recent, refresh, remember_closed, reopen_closed, revert};
 pub(crate) use save::save_ends_preview;
 #[cfg(not(target_arch = "wasm32"))]
 pub use save::{CompletedNativeSave, PreparedNativeSave};
@@ -180,6 +180,13 @@ pub fn specs() -> Vec<CommandSpec> {
             super::create::place_image
         ),
         spec!("file.close", "Close tab", "{index?, force? (discard unsaved changes)}", false, close),
+        spec!(
+            "file.reopenClosed",
+            "Reopen closed tab",
+            "{}  open the file of the tab closed last in this session again, on the page and at the view it was left at; again: the one closed before it, and so on. Files open again since are passed over; one that no longer exists is dropped with an error. Returns what `file.open` does",
+            false,
+            reopen_closed
+        ),
         spec!(
             "file.refresh",
             "Refresh saved files",
@@ -492,10 +499,15 @@ fn close(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Disabled("file.close".into(), "the document has unsaved changes (pass force: true to discard)".into()));
     }
     let uid = ds.uid;
+    // A branch tab's file is its main file's, which stays open.
+    let reopenable = ds.path.clone().filter(|_| ds.branch_of.is_none());
     cancel_saves(s, uid);
     let active_uid = s.docs.get(s.active).map(|d| d.uid);
     s.remember_view(i);
     s.remove_tabs(|d| d.uid == uid);
+    if let Some(path) = reopenable {
+        remember_closed(s, path);
+    }
     // Removing a tab before the active one shifts its index; keep the same document selected.
     s.active = active_uid.and_then(|a| s.docs.iter().position(|d| d.uid == a)).unwrap_or(i.min(s.docs.len().saturating_sub(1)));
     crate::branches::close_tabs(s, uid, None);
@@ -504,6 +516,9 @@ fn close(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tab_order_tests;
+
+#[cfg(test)]
+mod reopen_closed_tests;
 
 /// Ctrl+Tab / Ctrl+Shift+Tab: the next or previous open document, wrapping around.
 fn cycle_doc(s: &mut Session, dir: i64) -> Result<Value> {

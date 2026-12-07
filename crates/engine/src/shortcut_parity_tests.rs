@@ -98,6 +98,7 @@ static ROWS: &[Row] = &[
     pin(Essential, "file.save", &["Cmd+S"], &[]),
     pin(Essential, "file.saveAs", &["Shift+Cmd+S"], &[]),
     pin(Essential, "file.close", &["Cmd+W"], &[]).reserved(BROWSER_TAB),
+    pin(Essential, "file.reopenClosed", &["Shift+Cmd+T"], &[]).reserved(BROWSER_TAB),
     // Tools
     doc(Tools, "Move tool", &["V"], &[], Bound("tool.move"), ""),
     doc(Tools, "Scale tool", &["K"], &[], Bound("tool.scale"), ""),
@@ -422,7 +423,7 @@ fn counts_match_the_docs() {
     let reserved = documented.iter().filter(|r| !r.reserved.is_empty()).count();
     let pinned = ROWS.len() - documented.len();
     // docs/ui-parity.md quotes these.
-    assert_eq!((documented.len(), bound, moved, missing, reserved, pinned), (137, 136, 1, 0, 2, 62));
+    assert_eq!((documented.len(), bound, moved, missing, reserved, pinned), (137, 136, 1, 0, 2, 63));
 }
 
 #[test]
