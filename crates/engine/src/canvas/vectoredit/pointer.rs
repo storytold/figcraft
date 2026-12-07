@@ -192,7 +192,7 @@ fn apply_pen(net: &mut VectorNetwork, plan: PenPlan, out: Option<(f64, f64)>, dr
 
 impl Session {
     /// The transform box to draw around the selected points (page corners tl, tr, br, bl): turned
-    /// with them while a rotation is dragged.
+    /// with them while a rotation is dragged and after it finishes.
     pub fn vector_edit_box(&self) -> Option<[Point; 4]> {
         let ds = self.ds().ok()?;
         if let Gesture::Vector(VGesture::BoxRotate { b, angle, .. }) = &self.tool.gesture {
@@ -1135,9 +1135,11 @@ impl Session {
                     self.cancel_interaction()?;
                 }
             }
-            VGesture::Handle { .. } | VGesture::BendSegment { .. } | VGesture::Pen { .. } | VGesture::BoxRotate { .. } => {
-                self.commit_interaction()?
+            VGesture::BoxRotate { angle, .. } => {
+                self.commit_interaction()?;
+                set_state(self, |e| e.box_angle = (e.box_angle - angle) % 360.0)?;
             }
+            VGesture::Handle { .. } | VGesture::BendSegment { .. } | VGesture::Pen { .. } => self.commit_interaction()?,
             VGesture::Marquee { start, leave: Some(press), .. } if within_slop(ev, start) => {
                 super::end(self)?;
                 self.pointer(&press)?;

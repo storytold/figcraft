@@ -162,6 +162,83 @@ fn paragraph_settings_follow_their_paragraphs() {
     assert_eq!(lists, [ListStyle::None, ListStyle::None, ListStyle::Bulleted, ListStyle::None]);
 }
 
+fn lists(m: &TextData) -> Vec<ListStyle> {
+    (0..m.paragraph_count()).map(|p| m.para_list(p).list).collect()
+}
+
+#[test]
+fn a_paragraph_added_before_the_first_keeps_its_own_settings() {
+    // One side adds a paragraph before the first; the other makes the first a bullet. The bullet
+    // stays on the first paragraph, which is now the second, whichever side did what.
+    for prepend_on_branch in [true, false] {
+        let (base, mut branch, mut main, t) = files(TextData::new("one\ntwo"));
+        let (adds, lists_it) = if prepend_on_branch { (&mut branch, &mut main) } else { (&mut main, &mut branch) };
+        edit(adds, t, |d| d.replace_range(0, 0, "zero\n"));
+        edit(lists_it, t, |d| d.set_para_lists(0, 3, |p| p.list = ListStyle::Bulleted));
+        let m = merged(&base, &branch, &main, t);
+        assert_eq!(m.characters, "zero\none\ntwo");
+        assert_eq!(lists(&m), [ListStyle::None, ListStyle::Bulleted, ListStyle::None]);
+    }
+    // The side that adds it can list it too, and the other side's change still follows "one".
+    let (base, mut branch, mut main, t) = files(TextData::new("one\ntwo"));
+    edit(&mut branch, t, |d| {
+        d.replace_range(0, 0, "zero\n");
+        d.set_para_lists(0, 4, |p| p.list = ListStyle::Numbered);
+    });
+    edit(&mut main, t, |d| d.set_para_lists(0, 3, |p| p.list = ListStyle::Bulleted));
+    let m = merged(&base, &branch, &main, t);
+    assert_eq!(lists(&m), [ListStyle::Numbered, ListStyle::Bulleted, ListStyle::None]);
+}
+
+#[test]
+fn a_paragraph_whose_text_is_replaced_keeps_the_other_sides_settings() {
+    // One side rewrites the last paragraph's whole text; the other makes it a bullet. It stays a
+    // bullet, whichever side did what, and the same for a text of one paragraph.
+    for (text, from, to, at) in [("one\ntwo", "two", "xyz", 4), ("two", "two", "xyz", 0)] {
+        for rewrite_on_branch in [true, false] {
+            let (base, mut branch, mut main, t) = files(TextData::new(text));
+            let (rewrites, lists_it) = if rewrite_on_branch { (&mut branch, &mut main) } else { (&mut main, &mut branch) };
+            replace(rewrites, t, from, to);
+            edit(lists_it, t, |d| d.set_para_lists(at, at + 3, |p| p.list = ListStyle::Bulleted));
+            let m = merged(&base, &branch, &main, t);
+            assert_eq!(m.characters, text.replace(from, to));
+            assert_eq!(lists(&m).last(), Some(&ListStyle::Bulleted), "{text:?}, rewritten on the branch: {rewrite_on_branch}");
+        }
+    }
+    // Its settings changed both ways conflict.
+    let (base, mut branch, mut main, t) = files(TextData::new("one\ntwo"));
+    replace(&mut branch, t, "two", "xyz");
+    edit(&mut branch, t, |d| d.set_para_lists(4, 7, |p| p.list = ListStyle::Numbered));
+    edit(&mut main, t, |d| d.set_para_lists(4, 7, |p| p.list = ListStyle::Bulleted));
+    kind_conflict(&base, &branch, &main, t);
+}
+
+#[test]
+fn the_same_edit_with_different_formatting_conflicts() {
+    // Both sides type " big", one at 20 px and the other at 30 px.
+    let (base, mut branch, mut main, t) = files(TextData::new("a dog"));
+    for (doc, size) in [(&mut branch, 20.0), (&mut main, 30.0)] {
+        replace(doc, t, "a", "a big");
+        edit(doc, t, |d| d.restyle(2, 5, |s| s.font_size = size));
+    }
+    kind_conflict(&base, &branch, &main, t);
+    // Both add the same paragraph, as a bullet on one side and a numbered item on the other.
+    let (base, mut branch, mut main, t) = files(TextData::new("one"));
+    for (doc, list) in [(&mut branch, ListStyle::Bulleted), (&mut main, ListStyle::Numbered)] {
+        replace(doc, t, "one", "one\ntwo");
+        edit(doc, t, |d| d.set_para_lists(4, 7, |p| p.list = list));
+    }
+    kind_conflict(&base, &branch, &main, t);
+    // The same edit formatted the same way is kept once, with its formatting.
+    let (base, mut branch, mut main, t) = files(TextData::new("a dog"));
+    for doc in [&mut branch, &mut main] {
+        replace(doc, t, "a", "a big");
+        edit(doc, t, |d| d.restyle(2, 5, |s| s.font_size = 20.0));
+    }
+    let m = merged(&base, &branch, &main, t);
+    assert_eq!((m.characters.as_str(), m.style_at(3).font_size), ("a big dog", 20.0));
+}
+
 #[test]
 fn multi_byte_text_merges_by_character() {
     // Accents, a skin-toned emoji (two chars) and CJK: offsets are chars, never bytes.
@@ -293,4 +370,31 @@ fn long_texts_with_scattered_edits_merge_quickly() {
     replace(&mut main, t, "w39990 ", "w39990 end ");
     let m = merged(&base, &branch, &main, t);
     assert!(m.characters.contains("w10 ten w11") && m.characters.contains("w39990 end w39991"));
+}
+
+#[test]
+fn formatting_inside_a_change_past_the_budget_conflicts() {
+    // The branch's scattered edits are one change from the first "7" to the last; main only
+    // restyles a word, or lists a paragraph, inside it. Neither is lost: they conflict.
+    let words: String = (0..40_000).map(|i| if i % 1000 == 999 { format!("w{i}\n") } else { format!("w{i} ") }).collect();
+    let at = |d: &TextData, word: &str| d.characters[..d.characters.find(word).unwrap()].chars().count();
+    let (base, mut branch, main, t) = files(TextData::new(words));
+    edit(&mut branch, t, |d| d.characters = d.characters.replace('7', "seven"));
+    let mut styled = main.clone();
+    edit(&mut styled, t, |d| {
+        let i = at(d, "w20000 ");
+        d.restyle(i, i + 6, |s| s.font_size = 40.0);
+    });
+    kind_conflict(&base, &branch, &styled, t);
+    let mut listed = main.clone();
+    edit(&mut listed, t, |d| {
+        let i = at(d, "w20000 ");
+        d.set_para_lists(i, i + 1, |p| p.list = ListStyle::Bulleted);
+    });
+    kind_conflict(&base, &branch, &listed, t);
+    // Formatting before the change still merges.
+    let mut before = main;
+    edit(&mut before, t, |d| d.restyle(0, 2, |s| s.font_size = 40.0));
+    let m = merged(&base, &branch, &before, t);
+    assert_eq!((m.style_at(0).font_size, m.characters.contains("wseven ")), (40.0, true));
 }

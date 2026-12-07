@@ -127,7 +127,7 @@ pub use error::{EngineError, Result, bad};
 pub use file_views::{FileView, MAX_FILE_VIEWS, PageView};
 pub use prefs::{
     AgentSettings, Clipboard, DefaultProps, MAX_RECENT_ACTIONS, Prefs, UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_SIZES, UiRequest, WhenAppClosed,
-    clamp_ui_scale,
+    agents_consent, clamp_ui_scale,
 };
 pub use session::Forward;
 pub use view_state::ViewState;
@@ -240,6 +240,8 @@ mod batch_undo_snapshot_tests;
 #[cfg(test)]
 mod binding_lists_tests;
 #[cfg(test)]
+mod board_bend_tests;
+#[cfg(test)]
 mod board_code_gutter_tests;
 #[cfg(test)]
 mod board_code_tests;
@@ -259,6 +261,8 @@ mod board_ink_pens_tests;
 mod board_link_tests;
 #[cfg(test)]
 mod board_mindmap_down_tests;
+#[cfg(test)]
+mod board_mindmap_drag_tests;
 #[cfg(test)]
 mod board_mindmap_outline_tests;
 #[cfg(test)]
@@ -508,6 +512,8 @@ mod library_asset_counts_tests;
 #[cfg(test)]
 mod library_beacon_tests;
 #[cfg(test)]
+mod library_mode_counts_tests;
+#[cfg(test)]
 mod library_path_tests;
 #[cfg(test)]
 mod library_range_styles_tests;
@@ -525,6 +531,10 @@ mod line_endings_tests;
 mod live_access_tests;
 #[cfg(test)]
 mod live_docs_tests;
+#[cfg(test)]
+mod live_follow_resize_tests;
+#[cfg(test)]
+mod live_layer_link_tests;
 #[cfg(test)]
 mod live_library_tests;
 #[cfg(test)]
@@ -551,6 +561,8 @@ mod masks_behaviour_tests;
 mod measure_tests;
 #[cfg(test)]
 mod menu_gaps_tests;
+#[cfg(test)]
+mod mind_map_handle_tests;
 #[cfg(test)]
 mod move_shortcut_tests;
 #[cfg(test)]
@@ -633,6 +645,8 @@ mod plugin_clock_tests;
 mod plugin_data_tests;
 #[cfg(test)]
 mod plugin_directory_tests;
+#[cfg(test)]
+mod plugin_icon_tests;
 #[cfg(test)]
 mod plugin_libraries_tests;
 #[cfg(test)]
