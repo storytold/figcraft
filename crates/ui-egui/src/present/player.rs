@@ -162,13 +162,6 @@ fn top_bar(p: &mut Presenter, ui: &mut Ui, bar: Rect, now: f64, chrome: Chrome) 
             (BarAction::Options, tr_noop("Options"), Icon::Dots),
             (BarAction::Inspect, tr_noop("Inspect"), Icon::Code),
         ]
-    } else if !chrome.comments {
-        &[
-            (BarAction::Close, tr_noop("Close"), Icon::Close),
-            (BarAction::Restart, tr_noop("Restart"), Icon::Reset),
-            (BarAction::Options, tr_noop("Options"), Icon::Dots),
-            (BarAction::Inspect, tr_noop("Inspect"), Icon::Code),
-        ]
     } else {
         &[
             (BarAction::Close, tr_noop("Close"), Icon::Close),

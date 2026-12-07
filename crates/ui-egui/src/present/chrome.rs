@@ -35,6 +35,8 @@ pub struct PresentWindow {
     pub pres: Presenter,
     /// The open file it plays (closing that file ends it).
     pub doc_uid: u64,
+    /// Its comment mode's open thread and draft, apart from the editor's.
+    pub comments: crate::comments::CommentUi,
 }
 
 /// Where a full presenter plays, and what it may do there.
@@ -83,7 +85,10 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
     if live && let Ok(ds) = app.session.ds() {
         pres.sync(&ds.doc, now);
     }
-    let pop = !view_only && pops_out(ui.ctx());
+    // Only a presentation of an open file can move into a window of its own, which follows it.
+    let tab_file = app.ui.present_active.and_then(|id| app.ui.presents.iter().find(|t| t.id == id)).map(|t| t.doc_uid);
+    let file_open = tab_file.map_or(app.session.ds().is_ok(), |uid| app.session.docs.iter().any(|d| d.uid == uid));
+    let pop = !view_only && file_open && pops_out(ui.ctx());
     let ended = full(app, ui, &mut pres, Host { live, view_only, window: false, pop, owner: None });
     app.ui.present = Some(pres);
     if view_only {
@@ -98,14 +103,12 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
         },
         // The presentation goes on in a window of its own, and its tab closes back to the editor.
         Some(Ended::PopOut) => {
-            let doc_uid = app.ui.present_active.and_then(|id| app.ui.presents.iter().find(|t| t.id == id)).map(|t| t.doc_uid);
             let closed = match app.ui.present_active {
                 Some(id) => crate::tabs::close_present(app, id),
                 None => app.ui.present.take(),
             };
-            if let (Some(mut pres), Some(doc_uid)) = (closed, doc_uid.or_else(|| app.session.ds().ok().map(|d| d.uid))) {
-                pres.view.comments = false;
-                app.ui.present_window = Some(PresentWindow { pres, doc_uid });
+            if let (Some(pres), Some(doc_uid)) = (closed, tab_file.or_else(|| app.session.ds().ok().map(|d| d.uid))) {
+                app.ui.present_window = Some(PresentWindow { pres, doc_uid, comments: Default::default() });
             }
         }
         None => {}
@@ -118,8 +121,7 @@ pub fn open_window(app: &mut FigApp, start: NodeId) {
     let Ok(ds) = app.session.ds() else { return };
     let mut pres = Presenter::new(start);
     pres.view = app.ui.present_view;
-    pres.view.comments = false;
-    app.ui.present_window = Some(PresentWindow { pres, doc_uid: ds.uid });
+    app.ui.present_window = Some(PresentWindow { pres, doc_uid: ds.uid, comments: Default::default() });
 }
 
 /// The presentation's own OS window.
@@ -157,7 +159,6 @@ pub fn show_window(app: &mut FigApp, ctx: &egui::Context) {
     }
     let now = ctx.input(|i| i.time);
     w.pres.sync(&doc, now);
-    w.pres.view.comments = false;
     let page_name = doc.page_of(w.pres.current).and_then(|p| doc.node(p)).or_else(|| doc.node(page)).map(|n| n.name.clone()).unwrap_or_default();
     let title = if page_name.is_empty() { doc.name.clone() } else { format!("{} - {}", doc.name, page_name) };
     let builder = egui::ViewportBuilder::default().with_title(title).with_inner_size(vec2(1024.0, 768.0)).with_min_inner_size(vec2(360.0, 360.0));
@@ -180,7 +181,10 @@ pub fn show_window(app: &mut FigApp, ctx: &egui::Context) {
                 drag_by_bar(ui, FULL.bar_h);
             }
         }
+        // Its comment mode keeps its own thread and draft, so the editor's stay as they are.
+        std::mem::swap(&mut app.ui.comments, &mut w.comments);
         ended = full(app, ui, &mut w.pres, Host { live, view_only: false, window: true, pop: false, owner: Some(w.doc_uid) });
+        std::mem::swap(&mut app.ui.comments, &mut w.comments);
         if ui.input(|i| i.viewport().close_requested()) {
             ended = Some(Ended::Close);
         }
@@ -242,7 +246,7 @@ fn full(app: &mut FigApp, ui: &mut Ui, pres: &mut Presenter, host: Host) -> Opti
             .frame(egui::Frame::NONE.fill(t.panel).stroke(Stroke::new(1.0, t.border)))
             .show(ui, |ui| inspect_panel(app, ui, pres));
     }
-    let chrome = Chrome { keys: !typing, view_only, pop: pop.then_some(false), comments: !window, ..FULL };
+    let chrome = Chrome { keys: !typing, view_only, pop: pop.then_some(false), ..FULL };
     egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
         action = player(pres, ui, ui.max_rect(), now, chrome).or(action);
     });
@@ -261,10 +265,6 @@ fn full(app: &mut FigApp, ui: &mut Ui, pres: &mut Presenter, host: Host) -> Opti
     if view_only && matches!(action, Some(BarAction::Comments | BarAction::Responsive(_))) {
         action = None;
     }
-    // A presentation in a window of its own leaves the comments to the editor beside it.
-    if window && action == Some(BarAction::Comments) {
-        action = None;
-    }
     match action {
         Some(BarAction::Comments) => pres.view.comments = !pres.view.comments,
         Some(BarAction::Inspect) => pres.view.inspect = !pres.view.inspect,
@@ -279,8 +279,10 @@ fn full(app: &mut FigApp, ui: &mut Ui, pres: &mut Presenter, host: Host) -> Opti
         _ => {}
     }
     // Escape with no draft or thread open turns the comment mode off and keeps the presentation.
+    // A tab shows the comments of the file in front; a window those of its own file.
+    let commenting = live || owner.is_some();
     let cu = &app.ui.comments;
-    if live
+    if commenting
         && pres.view.comments
         && pres.link_notice.is_none()
         && cu.open.is_none()
@@ -291,21 +293,26 @@ fn full(app: &mut FigApp, ui: &mut Ui, pres: &mut Presenter, host: Host) -> Opti
     {
         pres.view.comments = false;
     }
-    if window {
-        // The editor's comments are its own.
-    } else if live
+    if commenting
         && pres.view.comments
         && let Some((frame, place, clip)) = pres.shown
     {
-        crate::comments::presenter(app, &ctx, frame, place, clip);
+        match owner {
+            // Its file comes forward for the comments only: the editor keeps the one it shows.
+            Some(uid) => {
+                if let Ok(forward) = app.session.bring_forward(&json!(uid)) {
+                    crate::comments::presenter(app, &ctx, frame, place, clip);
+                    app.session.put_back(forward);
+                }
+            }
+            None => crate::comments::presenter(app, &ctx, frame, place, clip),
+        }
     } else if app.ui.comments.open.is_some() || app.ui.comments.draft.is_some() {
         app.ui.comments.close();
     }
     finish(app, pres);
     link_notice(app, pres, &ctx, Id::unique("present_link_notice").with(window));
-    // The options carry over to the next presentation (the comment mode only from a tab).
-    let comments = if window { app.ui.present_view.comments } else { pres.view.comments };
-    app.ui.present_view = super::PresentView { comments, ..pres.view };
+    app.ui.present_view = pres.view;
     // A tab changes the file only while it plays the one in front; a window always changes its own.
     if live || owner.is_some() {
         if let Some(BarAction::Responsive(on)) = action {
@@ -753,7 +760,6 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
         keys: windowed || !typing,
         view_only: false,
         pop: can_pop.then_some(windowed),
-        comments: false,
     };
     poll_pads(app, &mut pane.player, ctx);
     let mut action = None;

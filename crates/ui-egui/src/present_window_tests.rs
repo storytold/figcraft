@@ -1,12 +1,14 @@
 //! A presentation in an OS window of its own beside the editor: `proto.present {window: true}`
 //! or the presenter's Options ▸ Open in new window opens it, it follows edits made in the editor
-//! and the presentation options, plays its prototype with the window's own input, changes its own
-//! file's device whichever file is in front, closing it ends it, and a one-window build presents
-//! in a tab instead.
+//! and the presentation options, plays its prototype with the window's own input (clicks, keys,
+//! controllers), changes and comments on its own file whichever file is in front, closing it ends
+//! it, a presentation whose file closed stays in its tab, and a one-window build presents in a tab
+//! instead.
 //!
 //! The headless context draws no other windows by itself: [`Second`] stands in for the platform's
 //! renderer, so the presentation's window draws with input of its own, as on the desktop.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use egui::epaint::ClippedShape;
@@ -30,6 +32,8 @@ const SIZE: Rect = Rect { min: Pos2::ZERO, max: pos2(800.0, 600.0) };
 struct Pending {
     events: Vec<Event>,
     close: bool,
+    /// Another window has the focus (the system's controllers go to the focused one).
+    unfocused: bool,
     shapes: Vec<ClippedShape>,
 }
 
@@ -44,14 +48,14 @@ impl Second {
         let second = Second::default();
         let state = second.clone();
         egui::Context::set_immediate_viewport_renderer(move |ctx, viewport| {
-            let (events, close) = {
+            let (events, close, focused) = {
                 let mut s = state.0.lock().unwrap();
-                (std::mem::take(&mut s.events), std::mem::take(&mut s.close))
+                (std::mem::take(&mut s.events), std::mem::take(&mut s.close), !s.unfocused)
             };
             let id = viewport.ids.this;
-            let mut input = RawInput { viewport_id: id, screen_rect: Some(SIZE), events, ..Default::default() };
+            let mut input = RawInput { viewport_id: id, screen_rect: Some(SIZE), events, focused, ..Default::default() };
             let events = if close { vec![ViewportEvent::Close] } else { vec![] };
-            input.viewports.insert(id, ViewportInfo { events, focused: Some(true), ..Default::default() });
+            input.viewports.insert(id, ViewportInfo { events, focused: Some(focused), ..Default::default() });
             let mut draw = viewport.viewport_ui_cb;
             let mut out = ctx.run_ui(input, |ui| draw(ui));
             out.textures_delta.clear();
@@ -81,8 +85,21 @@ impl Second {
     /// Clicks the text `label` painted in the second window.
     fn click_label(&self, u: &mut Ui, label: &str) {
         self.frame(u, vec![]);
-        let at = find_painted(&self.0.lock().unwrap().shapes, label);
+        let at = self.painted(label).unwrap_or_else(|| panic!("no {label:?} painted"));
         self.click(u, at);
+    }
+
+    /// Where the second window last painted the text `label`.
+    fn painted(&self, label: &str) -> Option<Pos2> {
+        find_painted(&self.0.lock().unwrap().shapes, label)
+    }
+
+    fn type_text(&self, u: &mut Ui, text: &str) {
+        self.frame(u, vec![Event::Text(text.into())]);
+    }
+
+    fn focus(&self, on: bool) {
+        self.0.lock().unwrap().unfocused = !on;
     }
 
     /// The system asks the window to close.
@@ -93,7 +110,7 @@ impl Second {
 }
 
 /// The middle of the text `label` in `shapes`, topmost first.
-fn find_painted(shapes: &[ClippedShape], label: &str) -> Pos2 {
+fn find_painted(shapes: &[ClippedShape], label: &str) -> Option<Pos2> {
     fn find(shape: &Shape, label: &str) -> Option<Pos2> {
         match shape {
             // Menu items pad their text where a check mark would go.
@@ -102,14 +119,27 @@ fn find_painted(shapes: &[ClippedShape], label: &str) -> Pos2 {
             _ => None,
         }
     }
-    shapes.iter().rev().find_map(|c| find(&c.shape, label)).unwrap_or_else(|| panic!("no {label:?} painted"))
+    shapes.iter().rev().find_map(|c| find(&c.shape, label))
 }
 
 /// The middle of the text `label` painted on screen (found without the AccessKit tree, which
 /// counts as a screen reader running and keeps the presentation in the main window).
 fn painted(u: &mut Ui, label: &str) -> Pos2 {
+    painted_maybe(u, label).unwrap_or_else(|| panic!("no {label:?} painted"))
+}
+
+fn painted_maybe(u: &mut Ui, label: &str) -> Option<Pos2> {
     let out = u.frame_output(vec![]);
     find_painted(&out.shapes, label)
+}
+
+/// Controllers as the system reports them: the buttons held (bit i: standard index i).
+struct Pads(Arc<AtomicU32>);
+
+impl crate::Services for Pads {
+    fn gamepad_held(&mut self) -> u32 {
+        self.0.load(Ordering::Relaxed)
+    }
 }
 
 /// The prototype settings of open file `k`'s page on screen.
@@ -248,6 +278,98 @@ fn the_windows_settings_leave_the_editors_page_and_selection_on_another_page_alo
     assert_eq!(settings(&u, presented), picked, "undo takes back the last change on the presented page");
     assert_eq!(editor(&u), (other, vec![layer]), "and leaves the editor where it was");
     assert_eq!(window(&u)["current"], json!(a));
+}
+
+#[test]
+fn controller_buttons_play_in_the_focused_window_and_leave_the_editor_alone() {
+    let (mut u, a, b, card) = setup();
+    let instant = json!({"type": "instant"});
+    let to_b = json!({"type": "navigate", "dest": b});
+    u.run("proto.interaction.add", json!({"id": a, "trigger": {"type": "keyPress", "key": "Gamepad A"}, "action": to_b, "transition": instant}));
+    u.run(
+        "proto.interaction.add",
+        json!({"id": b, "trigger": {"type": "keyPress", "key": "Gamepad B"}, "action": {"type": "back"}, "transition": instant}),
+    );
+    let held = Arc::new(AtomicU32::new(0));
+    u.app.services = Box::new(Pads(held.clone()));
+    let second = Second::install(&u);
+    u.run("proto.present", json!({"window": true, "start": a}));
+    second.frame(&mut u, vec![]);
+    assert_eq!(window(&u)["gamepad"], json!(true));
+    let editor = |u: &Ui| {
+        let ds = u.app.session.ds().unwrap();
+        (ds.selection.clone(), ds.revision, ds.doc.world_bounds(card))
+    };
+    let before = editor(&u);
+    let press = |u: &mut Ui, bits: u32| {
+        held.store(bits, Ordering::Relaxed);
+        for _ in 0..3 {
+            second.frame(u, vec![]);
+        }
+        held.store(0, Ordering::Relaxed);
+        second.frame(u, vec![]);
+    };
+    // While another window has the focus, the controller is that window's.
+    second.focus(false);
+    press(&mut u, 0b01);
+    assert_eq!(window(&u)["current"], json!(a), "a window without the focus takes no buttons");
+    second.focus(true);
+    press(&mut u, 0b01);
+    assert_eq!(window(&u)["current"], json!(b), "the focused window plays Gamepad A");
+    // The control channel's buttons reach it too.
+    let ctx = u.ctx.clone();
+    crate::control::handle(&mut u.app, &ctx, "ui.input", &json!({"events": [{"gamepad": "B"}]})).unwrap();
+    second.frame(&mut u, vec![]);
+    second.frame(&mut u, vec![]);
+    assert_eq!(window(&u)["current"], json!(a), "Gamepad B from the control channel");
+    assert_eq!(editor(&u), before, "the editor's selection and file are as they were");
+    assert!(!presenting(&u));
+}
+
+#[test]
+fn the_window_comments_on_its_own_file_apart_from_the_editor() {
+    let (mut u, second, ..) = in_window();
+    u.run("file.new", json!({}));
+    let front = u.app.session.ds().unwrap().uid;
+    assert!(second.painted("Comments").is_some(), "the window's bar has the comment mode");
+    second.key(&mut u, Key::C);
+    assert_eq!(window(&u)["comments"], json!(true), "C turns it on in the window");
+    second.click(&mut u, SIZE.center());
+    let draft = |u: &Ui| u.app.ui.present_window.as_ref().unwrap().comments.draft.is_some();
+    assert!(draft(&u), "a click on the presented frame starts a comment in the window");
+    assert!(u.app.ui.comments.draft.is_none(), "and not in the editor");
+    second.type_text(&mut u, "Looks good");
+    second.key(&mut u, Key::Enter);
+    let comments = |u: &Ui, k: usize| u.app.session.docs[k].doc.comments.len();
+    assert_eq!((comments(&u, 0), comments(&u, 1)), (1, 0), "posted on the presented file only");
+    assert_eq!(u.app.session.ds().unwrap().uid, front, "the editor keeps the file in front");
+    assert!(u.app.ui.comments.open.is_none(), "the editor opened no thread");
+    // Escape closes what is open, then leaves the comment mode; the presentation goes on.
+    for _ in 0..3 {
+        if window(&u)["comments"] == json!(false) {
+            break;
+        }
+        second.key(&mut u, Key::Escape);
+    }
+    assert_eq!(window(&u)["comments"], json!(false));
+    assert!(!window(&u).is_null());
+}
+
+#[test]
+fn a_tab_whose_file_closed_offers_no_window() {
+    let (mut u, a, ..) = setup();
+    u.ctx.set_embed_viewports(false);
+    u.run("proto.present", json!({"start": a}));
+    u.app.session.execute("file.close", &json!({"index": 0, "force": true})).unwrap();
+    u.app.handle_ui_requests();
+    u.frames(2, Vec::new);
+    assert!(presenting(&u), "the presentation plays on without its file");
+    let options = painted(&mut u, "Options");
+    click(&mut u, options);
+    assert!(painted_maybe(&mut u, "Hide UI").is_some(), "the Options menu is open");
+    assert!(painted_maybe(&mut u, "Open in new window").is_none(), "a window could not follow a closed file");
+    assert!(window(&u).is_null());
+    assert!(presenting(&u));
 }
 
 #[test]
