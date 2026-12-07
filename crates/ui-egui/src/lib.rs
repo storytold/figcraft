@@ -684,6 +684,9 @@ pub struct UiState {
     /// The tab shown last. It is on screen while `present` has a value.
     pub present_active: Option<u64>,
     pub present_next: u64,
+    /// The field that had the keyboard when a presentation tab came to the front, and the file it
+    /// edits: it gets the keyboard back when that file does, so arrow steps carry on.
+    pub present_return: Option<tabs::FieldReturn>,
     /// The full-window presenter's options (how it sizes the prototype), kept between
     /// presentations.
     pub present_view: present::PresentView,
@@ -928,6 +931,7 @@ impl Default for UiState {
             presents: Vec::new(),
             present_active: None,
             present_next: 1,
+            present_return: None,
             present_view: present::PresentView::default(),
             preview: None,
             view_only: None,

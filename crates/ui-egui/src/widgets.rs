@@ -273,6 +273,24 @@ pub fn request_edit(ui: &Ui, id: Id) {
     });
 }
 
+/// Ask the number field whose editor is `editor` (the widget with the keyboard while it is edited)
+/// to open for typing this frame only: a field that had the keyboard before a presentation came to
+/// the front. A field not drawn this frame (its panel hidden) ignores the request when it shows.
+pub fn reopen_editor(ctx: &egui::Context, editor: Id) {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| d.insert_temp(editor.with("reopen"), frame));
+}
+
+/// Whether number field `id` was asked to open this frame ([`request_edit`], [`reopen_editor`]).
+/// Either request is spent by reading it.
+fn edit_requested(ui: &Ui, id: Id) -> bool {
+    let frame = ui.ctx().cumulative_frame_nr();
+    ui.data_mut(|d| {
+        let asked = d.remove_temp::<bool>(id.with("beginedit")).unwrap_or(false);
+        asked || d.remove_temp::<u64>(id.with("te").with("reopen")) == Some(frame)
+    })
+}
+
 /// Whether the edit of number field `id` began with a Cmd/Ctrl-click. A padding field edited
 /// that way sets every side (Guide to auto layout, Keyboard shortcut guide).
 pub fn edit_began_with_command(ui: &Ui, id: Id) -> bool {
@@ -594,7 +612,7 @@ fn number_field_impl(
     }
     // Typing on a field the keyboard reached (Tab) edits it: the editor takes the typed text.
     let typed_now = editing.is_none() && on_field && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_))));
-    let requested = ui.data_mut(|d| d.remove_temp::<bool>(id.with("beginedit"))).unwrap_or(false);
+    let requested = edit_requested(ui, id);
     let started = editing.is_none() && ((field_resp.clicked() && !alt_now) || typed_now || requested);
     // The text the field would commit to no effect: what it showed when the edit began, or the
     // value the arrows last stepped it to.
