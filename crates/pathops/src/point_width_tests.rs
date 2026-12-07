@@ -125,3 +125,43 @@ fn layer_styled_points_and_widths_stay_as_they_were() {
     assert_eq!(near_end(&s), near_end(&plain));
     assert!(s.bounding_box().x0 < plain.bounding_box().x0, "the round start reaches back");
 }
+
+#[test]
+fn two_points_at_one_place_keep_their_own_joins() {
+    // The path turns sharply at (0, 0) twice, through two points: first east then back up-left
+    // (its corner points east), later south then up-right (its corner points south).
+    let n = net(&[(-100.0, 0.0), (0.0, 0.0), (-100.0, -60.0), (0.0, -100.0), (0.0, 0.0), (60.0, -100.0)], false);
+    let mut later = n.clone();
+    later.vertices[4].join = Some(StrokeJoin::Round);
+    let mut earlier = n.clone();
+    earlier.vertices[1].join = Some(StrokeJoin::Round);
+    let path = n.stroke_path();
+    let p = props(WidthProfile::uniform());
+    let (east, south) = ((9.64, 2.67), (-2.67, 9.64));
+    let draws = |net: &VectorNetwork| {
+        let s = stroke_outline_of(&path, &p, false, Some(net));
+        (covers(&s, east.0, east.1), covers(&s, south.0, south.1))
+    };
+    assert_eq!(draws(&n), (true, true), "both mitred by the layer");
+    assert_eq!(draws(&later), (true, false), "only the later point is round");
+    assert_eq!(draws(&earlier), (false, true), "only the earlier point is round");
+}
+
+#[test]
+fn a_points_own_arrowhead_follows_the_width_at_its_end() {
+    // All on the right (+y), twice the weight: 20 wide from y = 0 to 20, its middle at y = 10.
+    let mut n = net(&[(0.0, 0.0), (100.0, 0.0)], false);
+    n.vertices[1].cap = Some(StrokeCap::TriangleArrow);
+    let path = n.stroke_path();
+    let p = props(WidthProfile { points: vec![WidthPoint::from_sides(0.0, 0.0, 4.0), WidthPoint::from_sides(1.0, 0.0, 4.0)] }.sanitized());
+    let b = stroke_outline_of(&path, &p, false, Some(&n)).bounding_box();
+    // A head for a 20-wide stroke: 60 long, 72 across around the middle, its tip 10 past the end.
+    assert!((b.y0 + 26.0).abs() < 0.5 && (b.y1 - 46.0).abs() < 0.5 && (b.x1 - 110.0).abs() < 0.5, "{b:?}");
+    // The layer's arrowhead stays as it was without point styles, also beside a point's own join.
+    let layer = StrokeProps { cap_end: StrokeCap::TriangleArrow, ..p.clone() };
+    let mut bent = net(&[(0.0, 0.0), (50.0, 0.0), (100.0, 0.0)], false);
+    bent.vertices[1].join = Some(StrokeJoin::Round);
+    let plain = stroke_outline(&bent.stroke_path(), &layer, false).bounding_box();
+    let styled = stroke_outline_of(&bent.stroke_path(), &layer, false, Some(&bent)).bounding_box();
+    assert!((plain.y0 + 18.0).abs() < 0.5 && (styled.y0 - plain.y0).abs() < 1e-9 && (styled.x1 - plain.x1).abs() < 1e-9, "{plain:?} {styled:?}");
+}

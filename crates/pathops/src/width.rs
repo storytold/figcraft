@@ -273,11 +273,12 @@ fn dash_count(len: f64, pattern: &[f64]) -> f64 {
     len / pattern.iter().sum::<f64>() * (pattern.len() as f64)
 }
 
-/// Resample a polyline so no step is longer than `max_step`; returns the points and the length at
-/// each, or `None` past the sample budget.
-fn resample(line: &Polyline, max_step: f64, budget: &mut usize) -> Option<(Vec<Point>, Vec<f64>)> {
+/// Resample a polyline so no step is longer than `max_step`; returns the points, the length at
+/// each and where each of the line's own points went, or `None` past the sample budget.
+fn resample(line: &Polyline, max_step: f64, budget: &mut usize) -> Option<(Vec<Point>, Vec<f64>, Vec<usize>)> {
     let mut pts: Vec<Point> = Vec::with_capacity(line.points.len());
     let mut lens: Vec<f64> = Vec::with_capacity(line.points.len());
+    let mut at: Vec<usize> = Vec::with_capacity(line.points.len());
     for (i, p) in line.points.iter().enumerate() {
         let s = line.lengths.get(i).copied().unwrap_or(0.0);
         if let (Some(&prev), Some(&ps)) = (pts.last(), lens.last()) {
@@ -288,6 +289,7 @@ fn resample(line: &Polyline, max_step: f64, budget: &mut usize) -> Option<(Vec<P
                 lens.push(ps + (s - ps) * f);
             }
         }
+        at.push(pts.len());
         pts.push(*p);
         lens.push(s);
         if pts.len() > *budget {
@@ -295,7 +297,7 @@ fn resample(line: &Polyline, max_step: f64, budget: &mut usize) -> Option<(Vec<P
         }
     }
     *budget -= pts.len();
-    Some((pts, lens))
+    Some((pts, lens, at))
 }
 
 /// The filled outline of a stroke of `width` along `path` whose width follows `profile` (its
@@ -322,8 +324,9 @@ pub(crate) struct StyledRun<'a> {
     pub path: &'a BezPath,
     /// The caps at its start and end.
     pub caps: [StrokeCap; 2],
-    /// The joins of points of their own along it, in order, where the path passes through them.
-    pub joins: Vec<(Point, StrokeJoin)>,
+    /// The join of each point it passes through, in order (`StrokeRun::points`: one for the start
+    /// and one for the end of each segment of the path); `None` takes the layer's.
+    pub joins: Vec<Option<StrokeJoin>>,
 }
 
 /// [`variable_outline`] of a path given run by run, each subpath a run: a run ends with its own
@@ -338,11 +341,81 @@ pub(crate) fn variable_outline_runs(runs: &[StyledRun], width: f64, props: &Stro
     for run in runs {
         let [cap_start, cap_end] = run.caps;
         let style = Style { cap_start, cap_end, ..outliner.style };
-        for line in &polylines(run.path)? {
-            outliner.line(&mut out, line, style, &run.joins)?;
+        match run_line(run.path, &run.joins) {
+            Some((line, joins)) => outliner.line(&mut out, &line, style, &joins)?,
+            // Not one subpath with a point per segment end: the layer's joins.
+            None => {
+                for line in &polylines(run.path)? {
+                    outliner.line(&mut out, line, style, &[])?;
+                }
+            }
         }
     }
     Some(out)
+}
+
+/// A run's path (one subpath) flattened, with the joins of its points of their own by index into
+/// the line: each point is where its segment of the path ends, so points that share a position
+/// keep their own joins. `None` when the path is not one subpath ending a segment at each of
+/// `joins`' points, or too long.
+fn run_line(path: &BezPath, joins: &[Option<StrokeJoin>]) -> Option<(Polyline, Vec<(usize, StrokeJoin)>)> {
+    if !figcraft_geom::measure::finite_path(path) {
+        return None;
+    }
+    let mut line = Polyline::default();
+    let push = |line: &mut Polyline, p: Point| match (line.points.last(), line.lengths.last()) {
+        (Some(&last), Some(&len)) => {
+            let d = (p - last).hypot();
+            if d > 1e-9 {
+                line.points.push(p);
+                line.lengths.push(len + d);
+            }
+        }
+        _ => {
+            line.points.push(p);
+            line.lengths.push(0.0);
+        }
+    };
+    // Where each point of the run is in the line.
+    let mut ends: Vec<usize> = Vec::with_capacity(joins.len());
+    let (mut start, mut pen) = (Point::ZERO, Point::ZERO);
+    for (i, el) in path.elements().iter().enumerate() {
+        match *el {
+            PathEl::MoveTo(p) if i == 0 => {
+                (start, pen) = (p, p);
+                push(&mut line, p);
+            }
+            PathEl::MoveTo(_) => return None,
+            PathEl::LineTo(p) => {
+                push(&mut line, p);
+                pen = p;
+            }
+            PathEl::QuadTo(_, end) | PathEl::CurveTo(_, _, end) => {
+                kurbo::flatten([PathEl::MoveTo(pen), *el], FLATTEN_TOL, |f| {
+                    if let PathEl::LineTo(q) = f {
+                        push(&mut line, q);
+                    }
+                });
+                pen = end;
+            }
+            PathEl::ClosePath => {
+                push(&mut line, start);
+                line.closed = line.points.len() >= 3;
+                continue;
+            }
+        }
+        if line.points.len() > MAX_WIDTH_SAMPLES {
+            return None;
+        }
+        ends.push(line.points.len().saturating_sub(1));
+    }
+    if ends.len() != joins.len() {
+        return None;
+    }
+    // A closed line turns at its first point too; an open one only between its ends.
+    let corners = if line.closed { 0..ends.len().saturating_sub(1) } else { 1..ends.len().saturating_sub(1) };
+    let at: Vec<(usize, StrokeJoin)> = corners.filter_map(|k| Some((*ends.get(k)?, (*joins.get(k)?)?))).collect();
+    Some((line, at))
 }
 
 /// Outlines polylines one at a time, within the sample and dash budgets of a whole stroke.
@@ -369,14 +442,14 @@ impl Outliner {
         }
     }
 
-    /// Outline `line` into `out` with `style`, points at `joins` (in order along it) turning with
-    /// their own join. `None` past the sample budget.
-    fn line(&mut self, out: &mut BezPath, line: &Polyline, style: Style, joins: &[(Point, StrokeJoin)]) -> Option<()> {
+    /// Outline `line` into `out` with `style`, its points at `joins` (indices into `line.points`)
+    /// turning with their own join. `None` past the sample budget.
+    fn line(&mut self, out: &mut BezPath, line: &Polyline, style: Style, joins: &[(usize, StrokeJoin)]) -> Option<()> {
         let len = line.length();
         if len <= 1e-9 {
             return Some(());
         }
-        let (pts, lens) = resample(line, len / SAMPLES_PER_SUBPATH, &mut self.budget)?;
+        let (pts, lens, at) = resample(line, len / SAMPLES_PER_SUBPATH, &mut self.budget)?;
         let hw: Vec<Half> = lens
             .iter()
             .map(|s| {
@@ -394,27 +467,17 @@ impl Outliner {
                     outline_piece(out, &p, &h, &[], false, style);
                 }
             }
-            _ => outline_piece(out, &pts, &hw, &sample_joins(&pts, joins), line.closed, style),
+            _ => {
+                // The joins by sample: each line point's sample takes its join.
+                let mut by_sample = vec![None; if joins.is_empty() { 0 } else { pts.len() }];
+                for &(i, j) in joins {
+                    if let Some(x) = at.get(i).and_then(|s| by_sample.get_mut(*s)) {
+                        *x = Some(j);
+                    }
+                }
+                outline_piece(out, &pts, &hw, &by_sample, line.closed, style);
+            }
         }
         Some(())
     }
-}
-
-/// The joins of points of their own by sample: each of `joins` (in order along the line) at the
-/// next sample that lies on it.
-fn sample_joins(pts: &[Point], joins: &[(Point, StrokeJoin)]) -> Vec<Option<StrokeJoin>> {
-    if joins.is_empty() {
-        return Vec::new();
-    }
-    let mut out = vec![None; pts.len()];
-    let mut from = 0;
-    for (p, j) in joins {
-        if let Some(i) = pts.iter().skip(from).position(|q| (*q - *p).hypot() < 1e-9).map(|k| k + from)
-            && let Some(x) = out.get_mut(i)
-        {
-            *x = Some(*j);
-            from = i + 1;
-        }
-    }
-    out
 }

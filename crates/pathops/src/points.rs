@@ -104,30 +104,24 @@ impl Styled {
     /// of its own turning with it. `None` when the path is too long (stroked uniformly instead).
     fn variable(&self, width: f64, props: &StrokeProps, profile: &WidthProfile) -> Option<BezPath> {
         let runs = self.net.stroke_path_runs();
-        let join_at = |v: &usize| self.net.vertices.get(*v).and_then(|x| Some((x.point(), x.join?)));
         let styled: Vec<StyledRun> = runs
             .iter()
-            .map(|run| {
-                let inner = run.points.get(1..run.points.len().saturating_sub(1)).unwrap_or_default();
-                // A closed run's first point is a corner too: its samples start there.
-                let first = run.closed.then_some(run.start);
-                StyledRun {
-                    path: &run.path,
-                    caps: if run.closed {
-                        [StrokeCap::None; 2]
-                    } else {
-                        [self.cap_at(run.start, props.cap_start), self.cap_at(run.end, props.cap_end)]
-                    },
-                    joins: first.iter().chain(inner).filter_map(join_at).collect(),
-                }
+            .map(|run| StyledRun {
+                path: &run.path,
+                caps: if run.closed { [StrokeCap::None; 2] } else { [self.cap_at(run.start, props.cap_start), self.cap_at(run.end, props.cap_end)] },
+                joins: run.points.iter().map(|v| self.net.vertices.get(*v).and_then(|x| x.join)).collect(),
             })
             .collect();
         variable_outline_runs(&styled, width, props, profile)
     }
 
     /// Arrowheads at run ends: a point's own arrow cap, and the layer's at the stroke's first start
-    /// and last end (as without point styles).
+    /// and last end (as without point styles). With a width profile a point's own arrowhead is
+    /// sized to the width at its end and centred on the middle of that end.
     pub(crate) fn arrowheads(&self, weight: f64, props: &StrokeProps) -> BezPath {
+        if let Some(profile) = props.profile() {
+            return self.variable_arrowheads(weight, props, &profile.sanitized());
+        }
         let mut out = BezPath::new();
         let last = self.runs.iter().filter(|r| !r.closed).count().saturating_sub(1);
         for (k, run) in self.runs.iter().filter(|r| !r.closed).enumerate() {
@@ -143,4 +137,45 @@ impl Styled {
         }
         out
     }
+
+    /// [`Self::arrowheads`] of a stroke whose width follows `profile` along each subpath of the
+    /// stroke path: the layer's at the first start and last end as without point styles, a point's
+    /// own at the width of the stroke there.
+    fn variable_arrowheads(&self, weight: f64, props: &StrokeProps, profile: &WidthProfile) -> BezPath {
+        let mut out = BezPath::new();
+        let runs: Vec<StrokeRun> = self.net.stroke_path_runs().into_iter().filter(|r| !r.closed).collect();
+        let last = runs.len().saturating_sub(1);
+        for (k, run) in runs.iter().enumerate() {
+            for (at_end, v, layer) in [(false, run.start, (k == 0).then_some(props.cap_start)), (true, run.end, (k == last).then_some(props.cap_end))]
+            {
+                let own = self.net.vertices.get(v).and_then(|x| x.cap).filter(|_| !self.breaks(v));
+                let head = match (own, layer) {
+                    (Some(cap), _) if cap.is_arrow() => scaled_arrowhead(&run.path, cap, weight, at_end, profile),
+                    (None, Some(cap)) if cap.is_arrow() => crate::arrowhead(&run.path, cap, weight, at_end),
+                    _ => None,
+                };
+                if let Some(head) = head {
+                    out.extend(head.elements().iter().copied());
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The arrowhead for `cap` at one end of `path` (one subpath), sized to the stroke's width there
+/// (`weight` scaled by `profile`) and centred on the middle of that end, as the band's own cap is.
+fn scaled_arrowhead(path: &BezPath, cap: StrokeCap, weight: f64, at_end: bool, profile: &WidthProfile) -> Option<BezPath> {
+    let (left, right) = profile.sides_at(if at_end { 1.0 } else { 0.0 });
+    let w = weight * (left + right) / 2.0;
+    if !(w.is_finite() && w > 0.0) {
+        return None;
+    }
+    let (_, outward) = crate::path_end(path, at_end)?;
+    // The right side (looking along the path) is `right` wide, the left `left`: the middle of the
+    // end is off the path towards the wider one.
+    let along = if at_end { outward } else { -outward };
+    let shift = along.turn_90() * (weight * (right - left) / 4.0);
+    let head = crate::arrowhead(path, cap, w, at_end)?;
+    Some(kurbo::Affine::translate(shift) * head)
 }
