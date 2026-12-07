@@ -1,0 +1,323 @@
+//! XD components → REST components, component sets and instances.
+//!
+//! A component's definition is a layer listed under `resources.meta.ux.symbols` in
+//! `resources/graphics/graphicContent.agc`, named by `meta.ux.symbolId` (or its `id`), its layers
+//! in `group.children`. Its states are under `meta.ux.states`, each with an `id`, a `name` and its
+//! own `group.children`; the first is the default state. A placed component is a `syncRef` layer
+//! (or, in older files, a `group` with `meta.ux.symbolId`) naming its definition by
+//! `syncSourceGuid` or `meta.ux.symbolId`, the state it shows by `meta.ux.stateId`, and holding its
+//! layers as they show, overrides applied. The one marked `meta.ux.isMaster` is the main component
+//! on the canvas.
+//!
+//! A definition becomes a component; one with two or more states a component set whose variants
+//! are its states (`State=<name>`). It goes where its main sits on the canvas, else on a page of
+//! its own. Every other use becomes an instance of the variant for its state, keeping its own
+//! layers, so what it overrides stays; the editor then links its layers to the main's by name.
+//! A use whose definition isn't in the file is a plain group, with a note.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use figcraft_doc::geom::{Affine, Point, Rect};
+use serde_json::{Map, Value, json};
+
+use super::{Cx, clip, list, num, placed, str_of};
+
+/// Most definitions read from one file, and most states read from one definition.
+const MAX_DEFS: usize = 10_000;
+const MAX_STATES: usize = 256;
+/// Space between a component set's variants, and between the mains on the components page.
+const GAP: f64 = 20.0;
+/// Deepest layer nesting searched for mains on the canvas.
+const MAX_DEPTH: usize = 128;
+
+/// The file's component definitions and what their mapping has handed out so far.
+#[derive(Default)]
+pub(super) struct Components<'a> {
+    defs: BTreeMap<String, &'a Value>,
+    /// REST ids of each definition's main (`""`) or variant (a state id), given out on first use.
+    ids: BTreeMap<(String, String), String>,
+    /// Definitions whose main was built, and those being built (a use inside its own definition).
+    built: BTreeSet<String>,
+    chain: Vec<String>,
+}
+
+impl<'a> Components<'a> {
+    /// The definitions of `resources`, then mains on the canvas (`layers`) that have none there.
+    pub(super) fn read(resources: &'a Value, layers: &[&'a Value]) -> Self {
+        let mut c = Components::default();
+        let ux = resources.get("resources").and_then(|r| r.get("meta")).and_then(|m| m.get("ux"));
+        for d in ux.map_or(&[][..], |u| list(u, "symbols")) {
+            if let Some(id) = symbol_id(d) {
+                c.add(id, d);
+            }
+        }
+        let mut stack: Vec<(&Value, usize)> = layers.iter().map(|l| (*l, 0)).collect();
+        while let Some((l, depth)) = stack.pop() {
+            if is_master(l)
+                && let Some(id) = use_of(l)
+            {
+                c.add(id, l);
+            }
+            if depth < MAX_DEPTH {
+                for k in ["group", "artboard", "syncRef"] {
+                    stack.extend(l.get(k).map_or(&[][..], |g| list(g, "children")).iter().map(|c| (c, depth + 1)));
+                }
+                stack.extend(list(l, "children").iter().map(|c| (c, depth + 1)));
+            }
+        }
+        c
+    }
+
+    fn add(&mut self, id: &str, def: &'a Value) {
+        if self.defs.len() < MAX_DEFS && !content(def).is_empty() {
+            self.defs.entry(id.to_string()).or_insert(def);
+        }
+    }
+
+    /// The definitions no main was built for yet, in the file's order of ids.
+    pub(super) fn unbuilt(&self) -> Vec<String> {
+        self.defs.keys().filter(|k| !self.built.contains(*k)).cloned().collect()
+    }
+}
+
+/// A definition's states, at most [`MAX_STATES`] of them (none when it has fewer than two).
+fn states(def: &Value) -> &[Value] {
+    let s = def.get("meta").and_then(|m| m.get("ux")).map_or(&[][..], |u| list(u, "states"));
+    let s = &s[..s.len().min(MAX_STATES)];
+    if s.len() < 2 { &[] } else { s }
+}
+
+fn state_id(s: &Value) -> Option<&str> {
+    str_of(s, "id").filter(|i| !i.is_empty())
+}
+
+/// The layers a definition or state holds.
+fn content(v: &Value) -> &[Value] {
+    v.get("group").map_or(&[][..], |g| list(g, "children"))
+}
+
+fn ux(v: &Value) -> Option<&Value> {
+    v.get("meta").and_then(|m| m.get("ux"))
+}
+
+fn symbol_id(v: &Value) -> Option<&str> {
+    ux(v).and_then(|u| str_of(u, "symbolId")).or_else(|| str_of(v, "id")).filter(|i| !i.is_empty())
+}
+
+/// The definition a layer is a use of, if it is one.
+pub(super) fn use_of(l: &Value) -> Option<&str> {
+    let from_ux = ux(l).and_then(|u| str_of(u, "symbolId")).filter(|i| !i.is_empty());
+    match str_of(l, "type")? {
+        "syncRef" => str_of(l, "syncSourceGuid").filter(|i| !i.is_empty()).or(from_ux),
+        "group" => from_ux,
+        _ => None,
+    }
+}
+
+fn is_master(l: &Value) -> bool {
+    let flag = |v: Option<&Value>| v.and_then(|v| v.get("isMaster")).and_then(Value::as_bool) == Some(true);
+    flag(Some(l)) || flag(ux(l))
+}
+
+/// A variant name for a state: `,` and `=` would split it into other properties.
+fn variant_name(name: Option<&str>, i: usize, taken: &mut BTreeSet<String>) -> String {
+    let clean: String = clip(name.unwrap_or("")).chars().map(|c| if matches!(c, ',' | '=') { ' ' } else { c }).collect();
+    let clean = clean.trim();
+    let mut v = if clean.is_empty() { format!("State {}", i + 1) } else { clean.to_string() };
+    if !taken.insert(v.clone()) {
+        v = format!("{v} {}", i + 1);
+        taken.insert(v.clone());
+    }
+    format!("State={v}")
+}
+
+impl<'a> Cx<'a> {
+    /// The REST id of definition `sid`'s main (`state` `""`) or of its variant for `state`.
+    fn main_id(&mut self, sid: &str, state: &str) -> String {
+        let key = (sid.to_string(), state.to_string());
+        if let Some(id) = self.components.ids.get(&key) {
+            return id.clone();
+        }
+        let id = self.id();
+        self.components.ids.insert(key, id.clone());
+        id
+    }
+
+    /// A placed component (`j`, a use of `sid`) at `m`: the main when it is the main and none was
+    /// built yet, else an instance; a plain group when its definition isn't in the file.
+    pub(super) fn component_use(&mut self, j: &Value, sid: &str, m: Affine) -> Option<Map<String, Value>> {
+        let Some(&def) = self.components.defs.get(sid) else {
+            self.warn("components whose definition isn't in the file were imported as groups");
+            return self.group(j, m);
+        };
+        if is_master(j) && !self.components.built.contains(sid) {
+            return self.main(sid, def, m);
+        }
+        let states = states(def);
+        let wanted = ux(j).and_then(|u| str_of(u, "stateId"));
+        let state = match wanted {
+            _ if states.is_empty() => None,
+            Some(w) => match states.iter().find(|s| state_id(s) == Some(w)) {
+                Some(s) => Some(s),
+                None => {
+                    self.warn("component uses showing a state the component doesn't have link to its default state");
+                    states.first()
+                }
+            },
+            None => states.first(),
+        };
+        let own = content(j);
+        let layers = if own.is_empty() { state.map_or_else(|| content(def), |s| non_empty(content(s), content(def))) } else { own };
+        if own.is_empty() && self.components.chain.iter().any(|c| c == sid) {
+            self.warn("components that contain themselves were left out where they repeat");
+            return None;
+        }
+        let main = match state.and_then(state_id) {
+            Some(s) => self.main_id(sid, s),
+            None => self.main_id(sid, ""),
+        };
+        self.components.chain.push(sid.to_string());
+        let o = self.boxed("INSTANCE", layers, m);
+        self.components.chain.pop();
+        let mut o = o?;
+        o.insert("componentId".into(), main.into());
+        Some(o)
+    }
+
+    /// Definition `sid`'s main at `m`: a component, or a component set of its states.
+    fn main(&mut self, sid: &str, def: &Value, m: Affine) -> Option<Map<String, Value>> {
+        self.components.built.insert(sid.to_string());
+        self.components.chain.push(sid.to_string());
+        let out = self.main_inner(sid, def, m);
+        self.components.chain.pop();
+        out
+    }
+
+    fn main_inner(&mut self, sid: &str, def: &Value, m: Affine) -> Option<Map<String, Value>> {
+        let name = str_of(def, "name").map(clip);
+        let states = states(def);
+        if states.is_empty() {
+            let mut o = self.boxed("COMPONENT", content(def), m)?;
+            o.insert("id".into(), self.main_id(sid, "").into());
+            if let Some(n) = name {
+                o.insert("name".into(), n.into());
+            }
+            return Some(o);
+        }
+        let mut variants = Vec::new();
+        let mut taken = BTreeSet::new();
+        let (mut x, mut h) = (0.0_f64, 0.0_f64);
+        let mut origin = None;
+        for (i, s) in states.iter().enumerate() {
+            let Some(st) = state_id(s) else {
+                self.warn("component states without an id were skipped");
+                continue;
+            };
+            let Some(mut v) = self.boxed("COMPONENT", non_empty(content(s), content(def)), Affine::IDENTITY) else { continue };
+            let (vw, vh) = size_of(&v);
+            // The set sits where the default state's layers start.
+            origin.get_or_insert_with(|| at_of(&v));
+            v.insert("relativeTransform".into(), super::rows(Affine::translate((x, 0.0))));
+            v.insert("id".into(), self.main_id(sid, st).into());
+            v.insert("name".into(), variant_name(str_of(s, "name"), i, &mut taken).into());
+            variants.push(Value::Object(v));
+            x += vw + GAP;
+            h = h.max(vh);
+        }
+        let origin = origin?;
+        let mut o = placed("COMPONENT_SET", m * Affine::translate((origin.x, origin.y)), (x - GAP).max(0.0), h);
+        o.insert("children".into(), variants.into());
+        if let Some(n) = name {
+            o.insert("name".into(), n.into());
+        }
+        Some(o)
+    }
+
+    /// A frame-like layer of type `ty` around `layers` (in the space `m` takes to the enclosing
+    /// frame's), as large as what they cover and placed where they start.
+    fn boxed(&mut self, ty: &str, layers: &[Value], m: Affine) -> Option<Map<String, Value>> {
+        let mut kids: Vec<Value> = layers.iter().filter_map(|c| self.node(c, Affine::IDENTITY)).collect();
+        let b = bounds(&kids, 0)?;
+        for k in &mut kids {
+            shift(k, -b.x0, -b.y0, 0);
+        }
+        let mut o = placed(ty, m * Affine::translate((b.x0, b.y0)), b.width(), b.height());
+        o.insert("children".into(), kids.into());
+        Some(o)
+    }
+
+    /// Mains of definitions that no main on the canvas placed: a page of their own, side by side.
+    pub(super) fn components_page(&mut self) -> Option<Value> {
+        let mut x = 0.0;
+        let mut kids = Vec::new();
+        for sid in self.components.unbuilt() {
+            let Some(&def) = self.components.defs.get(&sid) else { continue };
+            let Some(mut main) = self.main(&sid, def, Affine::IDENTITY) else { continue };
+            main.insert("relativeTransform".into(), super::rows(Affine::translate((x, 0.0))));
+            main.entry("id").or_insert_with(|| self.id().into());
+            x += size_of(&main).0 + GAP;
+            kids.push(Value::Object(main));
+        }
+        if kids.is_empty() {
+            return None;
+        }
+        Some(json!({"id": "0:2", "name": "Components", "type": "CANVAS", "children": kids}))
+    }
+}
+
+fn non_empty<'v>(a: &'v [Value], b: &'v [Value]) -> &'v [Value] {
+    if a.is_empty() { b } else { a }
+}
+
+/// The translation of a REST layer's `relativeTransform`.
+fn at_of(o: &Map<String, Value>) -> Point {
+    let r = o.get("relativeTransform");
+    let k = |row: usize| r.and_then(|r| r.get(row)).and_then(|r| r.get(2)).and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(0.0);
+    Point::new(k(0), k(1))
+}
+
+fn size_of(o: &Map<String, Value>) -> (f64, f64) {
+    let s = o.get("size");
+    let k = |key: &str| s.and_then(|s| num(s, key)).unwrap_or(0.0);
+    (k("x"), k("y"))
+}
+
+/// The REST layer's `relativeTransform`.
+fn transform_of(v: &Value) -> Option<Affine> {
+    let r = v.get("relativeTransform")?;
+    let k = |row: usize, col: usize| r.get(row).and_then(|r| r.get(col)).and_then(Value::as_f64).filter(|x| x.is_finite());
+    Some(Affine::new([k(0, 0)?, k(1, 0)?, k(0, 1)?, k(1, 1)?, k(0, 2)?, k(1, 2)?]))
+}
+
+/// What REST layers `kids` cover in their frame's space. A group's layers are in that space too;
+/// a frame's are inside its own box.
+fn bounds(kids: &[Value], depth: usize) -> Option<Rect> {
+    let mut out: Option<Rect> = None;
+    for k in kids {
+        let b = if str_of(k, "type") == Some("GROUP") {
+            if depth >= MAX_DEPTH {
+                continue;
+            }
+            bounds(list(k, "children"), depth + 1)
+        } else {
+            let (w, h) = k.as_object().map_or((0.0, 0.0), size_of);
+            transform_of(k).map(|t| figcraft_doc::geom::transform_rect_bbox(t, Rect::new(0.0, 0.0, w, h)))
+        };
+        if let Some(b) = b.filter(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite())) {
+            out = Some(out.map_or(b, |o| o.union(b)));
+        }
+    }
+    out
+}
+
+/// Move a REST layer by `(dx, dy)` in its frame's space (a group's layers with it).
+fn shift(v: &mut Value, dx: f64, dy: f64, depth: usize) {
+    if let Some(t) = transform_of(v) {
+        v["relativeTransform"] = super::rows(Affine::translate((dx, dy)) * t);
+    }
+    if str_of(v, "type") == Some("GROUP") && depth < MAX_DEPTH {
+        for k in v.get_mut("children").and_then(Value::as_array_mut).into_iter().flatten() {
+            shift(k, dx, dy, depth + 1);
+        }
+    }
+}

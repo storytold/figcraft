@@ -95,3 +95,53 @@ fn local_xd_samples_open() {
         assert!(r["summary"]["layers"].as_u64().unwrap() > 0);
     }
 }
+
+/// A component's main and a use whose label says something else (the override the file records).
+fn component_file() -> Vec<u8> {
+    let bg = json!({"type": "shape", "name": "Bg", "style": {"fill": {"type": "solid", "color": {"mode": "RGB", "value": {"r": 0, "g": 0, "b": 255}}}},
+        "shape": {"type": "rect", "x": 0, "y": 0, "width": 80, "height": 40}});
+    let label = |s: &str| {
+        json!({"type": "text", "name": "Label", "transform": {"a": 1, "b": 0, "c": 0, "d": 1, "tx": 10, "ty": 10},
+            "style": {"font": {"family": "Sans", "style": "Regular", "size": 14}},
+            "text": {"frame": {"type": "area", "width": 60, "height": 20}, "rawText": s}})
+    };
+    let at = |x: f64| json!({"a": 1, "b": 0, "c": 0, "d": 1, "tx": x, "ty": 100});
+    let main = json!({"type": "syncRef", "name": "Button", "syncSourceGuid": "B1", "transform": at(120.0),
+        "meta": {"ux": {"symbolId": "B1", "isMaster": true}}, "group": {"children": [bg.clone(), label("Go")]}});
+    let other = json!({"type": "syncRef", "name": "Buy", "syncSourceGuid": "B1", "transform": at(300.0),
+        "meta": {"ux": {"symbolId": "B1"}}, "group": {"children": [bg.clone(), label("Buy now")]}});
+    let mut bytes = xd(json!([main, other]));
+    // The definition, in the shared resources.
+    let def = json!({"resources": {"meta": {"ux": {"symbols": [{"type": "syncRef", "name": "Button", "meta": {"ux": {"symbolId": "B1"}},
+        "group": {"children": [bg, label("Go")]}}]}}}});
+    let mut z = zip::ZipWriter::new_append(std::io::Cursor::new(&mut bytes)).unwrap();
+    z.start_file("resources/graphics/graphicContent.agc", zip::write::SimpleFileOptions::default()).unwrap();
+    z.write_all(def.to_string().as_bytes()).unwrap();
+    z.finish().unwrap();
+    bytes
+}
+
+#[test]
+fn xd_component_uses_open_linked_to_their_main_with_their_overrides() {
+    let mut s = Session::new();
+    open(&mut s, &component_file());
+    let doc = s.doc().unwrap();
+    let inst = doc.nodes().find(|n| n.name == "Buy").unwrap();
+    let NodeKind::Instance { component, .. } = inst.kind else { panic!("not an instance: {:?}", inst.kind) };
+    let in_inst = |name: &str| doc.subtree(inst.id).into_iter().filter_map(|i| doc.node(i)).find(|n| n.name == name).unwrap();
+    let in_main = |name: &str| doc.subtree(component).into_iter().filter_map(|i| doc.node(i)).find(|n| n.name == name).unwrap();
+    for name in ["Bg", "Label"] {
+        assert_eq!(in_inst(name).source, Some(in_main(name).id), "{name} mirrors the main's layer");
+    }
+    assert!(in_inst("Bg").overrides.is_empty(), "{:?}", in_inst("Bg").overrides);
+    assert!(!in_inst("Label").overrides.is_empty(), "the other label is an override");
+    // An edit to the main reaches the use, and its own label stays.
+    let (bg, main_label) = (in_main("Bg").id, in_main("Label").id);
+    s.execute("node.set", &json!({"ids": [bg, main_label], "props": {"opacity": 0.5}})).unwrap();
+    let doc = s.doc().unwrap();
+    let inst = doc.nodes().find(|n| n.name == "Buy").unwrap();
+    let in_inst = |name: &str| doc.subtree(inst.id).into_iter().filter_map(|i| doc.node(i)).find(|n| n.name == name).unwrap();
+    assert!((in_inst("Bg").opacity - 0.5).abs() < 1e-6, "the main's change reaches its instance");
+    let NodeKind::Text(t) = &in_inst("Label").kind else { panic!("not text") };
+    assert_eq!(t.characters, "Buy now");
+}
