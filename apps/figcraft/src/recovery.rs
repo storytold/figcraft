@@ -107,9 +107,12 @@ impl Images {
         self.state().used.entry(uid).or_default().extend(hashes);
     }
 
-    /// The copy of document `uid` on disk now uses only `hashes`.
+    /// The copy of document `uid` on disk now uses only `hashes`: the images it no longer uses go,
+    /// unless another copy uses them (or claimed them for its write).
     fn settle_copy(&self, uid: u64, hashes: HashSet<String>) {
-        self.state().used.insert(uid, hashes);
+        let mut state = self.state();
+        state.used.insert(uid, hashes);
+        self.remove_unused(&mut state);
     }
 
     /// Make sure image `hash` (claimed first) is on disk: written unless it is there, or waiting for
@@ -146,6 +149,11 @@ impl Images {
     fn release(&self, uid: u64) {
         let mut state = self.state();
         state.used.remove(&uid);
+        self.remove_unused(&mut state);
+    }
+
+    /// Remove the images on disk that no copy uses or claimed (one being written isn't on disk yet).
+    fn remove_unused(&self, state: &mut ImagesState) {
         let unused: Vec<String> = state.written.iter().filter(|h| !state.used.values().any(|u| u.contains(*h))).cloned().collect();
         for hash in unused {
             let file = self.dir.join(&hash);
@@ -212,9 +220,12 @@ impl Drop for Cleanup {
         if let Some(h) = self.flight.take() {
             let _ = h.join();
         }
-        settle(std::fs::remove_file(&self.path), &self.path);
+        let removed = settle(std::fs::remove_file(&self.path), &self.path);
         settle(std::fs::remove_file(&self.note), &self.note);
-        self.images.release(self.uid);
+        // A copy that stays on disk keeps its images, which it needs to be recovered.
+        if removed {
+            self.images.release(self.uid);
+        }
     }
 }
 
@@ -493,13 +504,15 @@ impl Recovery {
     }
 }
 
-/// Logs a failed removal of `path`, except that it was gone already.
-fn settle(removed: std::io::Result<()>, path: &Path) {
+/// Logs a failed removal of `path`, except that it was gone already; whether `path` is gone.
+fn settle(removed: std::io::Result<()>, path: &Path) -> bool {
     if let Err(error) = removed
         && error.kind() != std::io::ErrorKind::NotFound
     {
         log::warn!("recovery: can't remove {}: {error}", path.display());
+        return false;
     }
+    true
 }
 
 /// Remove the images beside the copies in `dir` once no copy is left there to need them.

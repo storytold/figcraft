@@ -7,7 +7,8 @@
 //! keeps those images elsewhere, once each, however often the archive is written again.
 //! [`join_images_beside`] puts them back: the result is the archive the plain save writes, and
 //! opens like any other. An image that isn't found, or whose bytes don't match its hash, is left
-//! out (the file reports it missing when it opens).
+//! out (the file reports it missing when it opens). Images past what a file may hold
+//! ([`IMAGE_BUDGET`]) are not put back: the join fails instead, and the copy stays as it is.
 //!
 //! The list is an entry of its own: a reader that doesn't know it opens the archive without the
 //! images it lists.
@@ -21,7 +22,7 @@ use figcraft_doc::{Document, ImageData};
 use serde::{Deserialize, Serialize};
 use zip::{ZipArchive, ZipWriter};
 
-use crate::{Branch, FormatError, MAX_VERSION_INDEX, Version, io_err, version_store};
+use crate::{Branch, FormatError, IMAGE_BUDGET, ImageBudget, MAX_VERSION_INDEX, Version, io_err, version_store};
 
 /// The entry listing the members kept beside the archive.
 pub const IMAGES_BESIDE: &str = "recovery/images.json";
@@ -59,10 +60,23 @@ pub fn save_bytes_images_beside(doc: &Document, versions: &[Version], branches: 
 /// Returns the hashes of the listed images that were left out because `image` doesn't have them
 /// or their bytes don't hash to their key; `None`, writing nothing, when `copy` has no list (it
 /// holds its images itself). List entries that don't name an image member are skipped.
+///
+/// The images put back stay within [`IMAGE_BUDGET`], what a file may hold that opens: past it,
+/// this fails, and what was written to `out` is to be thrown away.
 pub fn join_images_beside<R: Read + Seek, W: Write + Seek>(
+    copy: R,
+    image: impl FnMut(&str) -> Option<Vec<u8>>,
+    out: W,
+) -> Result<Option<Vec<String>>, FormatError> {
+    join_within(copy, image, out, IMAGE_BUDGET)
+}
+
+/// [`join_images_beside`] putting back at most `budget` of images.
+pub(crate) fn join_within<R: Read + Seek, W: Write + Seek>(
     copy: R,
     mut image: impl FnMut(&str) -> Option<Vec<u8>>,
     out: W,
+    budget: ImageBudget,
 ) -> Result<Option<Vec<String>>, FormatError> {
     let mut source = ZipArchive::new(copy).map_err(|e| FormatError::Corrupt(e.to_string()))?;
     let list = match source.by_name(IMAGES_BESIDE) {
@@ -89,6 +103,7 @@ pub fn join_images_beside<R: Read + Seek, W: Write + Seek>(
         z.raw_copy_file(entry).map_err(io_err)?;
     }
     let mut left_out = Vec::new();
+    let (mut count, mut total) = (0usize, 0u64);
     for name in list.images {
         let Some(hash) = image_member_key(&name) else { continue };
         if names.contains(&name) {
@@ -98,6 +113,14 @@ pub fn join_images_beside<R: Read + Seek, W: Write + Seek>(
             left_out.push(hash.to_string());
             continue;
         };
+        count += 1;
+        total = total.saturating_add(bytes.len() as u64);
+        if count > budget.images {
+            return Err(FormatError::Corrupt(format!("the copy lists more than {} images", budget.images)));
+        }
+        if total > budget.bytes {
+            return Err(FormatError::Corrupt(format!("the copy's images together pass {} MB", budget.bytes / (1024 * 1024))));
+        }
         version_store::write_stored_bytes(&mut z, &name, &bytes)?;
         names.insert(name);
     }

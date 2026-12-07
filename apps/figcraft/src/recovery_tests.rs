@@ -468,8 +468,12 @@ fn a_copy_made_while_a_version_is_previewed_is_of_the_file_not_the_version() {
 
 /// `s` with an image placed in its document: the image's key and bytes.
 fn place_image(s: &mut Session, root: &std::path::Path) -> (String, Vec<u8>) {
+    place_image_from(s, root, 7)
+}
+
+/// [`place_image`] of a picture made from `seed` (the same seed, the same picture).
+fn place_image_from(s: &mut Session, root: &std::path::Path, mut seed: u32) -> (String, Vec<u8>) {
     // Noise, so the image doesn't compress to almost nothing.
-    let mut seed = 7u32;
     let picture = image::RgbaImage::from_fn(96, 96, |_, _| {
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         image::Rgba([(seed >> 24) as u8, (seed >> 16) as u8, (seed >> 8) as u8, 255])
@@ -590,5 +594,69 @@ fn an_image_goes_once_no_copy_uses_it() {
     assert!(image.is_file());
     assert_eq!(r.image_writes(), 2);
     r.finish();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_image_a_newer_copy_no_longer_uses_goes() {
+    let root = root("image-superseded");
+    let mut s = edited();
+    let (old, _) = place_image_from(&mut s, &root, 7);
+    let mut r = Recovery::start(&root).unwrap();
+    r.write(&s, true);
+    let images = root.join(std::process::id().to_string()).join("images");
+    assert!(images.join(&old).is_file());
+    // The image is taken out again and another put in its place.
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(!s.doc().unwrap().images.contains_key(&old), "undone with its layer");
+    let (new, _) = place_image_from(&mut s, &root, 8);
+    r.write(&s, true);
+    assert!(images.join(&new).is_file());
+    assert!(!images.join(&old).exists(), "no copy uses it any more");
+    r.finish();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_copy_that_cant_be_removed_keeps_its_images() {
+    let root = root("image-stuck");
+    let mut s = edited();
+    let (hash, _) = place_image(&mut s, &root);
+    let mut r = Recovery::start(&root).unwrap();
+    r.write(&s, true);
+    let dir = root.join(std::process::id().to_string());
+    // Something takes the copy's place that its removal can't remove: a folder.
+    let copy = dir.join(format!("{}.figcraft", s.docs[0].uid));
+    std::fs::remove_file(&copy).unwrap();
+    std::fs::create_dir(&copy).unwrap();
+    s.ds_mut().unwrap().mark_saved();
+    r.write(&s, true);
+    assert!(copy.exists());
+    assert!(dir.join("images").join(&hash).is_file(), "what stays on disk keeps the images it needs");
+    std::fs::remove_dir(&copy).unwrap();
+    r.finish();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_copy_whose_images_cant_be_put_back_stays_as_it_was() {
+    let root = root("image-unjoinable");
+    let mut s = edited();
+    place_image(&mut s, &root);
+    let mut r = Recovery::start(&root).unwrap();
+    r.write(&s, true);
+    let dir = root.join(std::process::id().to_string());
+    let copy = dir.join(format!("{}.figcraft", s.docs[0].uid));
+    // The copy is cut short: its images can't be put back into it.
+    let whole = std::fs::read(&copy).unwrap();
+    let damaged = whole[..whole.len() / 2].to_vec();
+    std::fs::write(&copy, &damaged).unwrap();
+    drop(r);
+    let mut next = Session::empty();
+    assert_eq!(recover(&root, &mut next), 0, "not opened without its images");
+    assert_eq!(std::fs::read(&copy).unwrap(), damaged, "left as it was, for a later start");
+    let leftovers = std::fs::read_dir(&dir).unwrap().flatten().filter(|f| f.path().extension().is_some_and(|e| e == "tmp")).count();
+    assert_eq!(leftovers, 0, "no partial archive is left behind");
+    assert!(dir.join("images").is_dir(), "its images stay with it");
     let _ = std::fs::remove_dir_all(&root);
 }

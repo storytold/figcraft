@@ -115,3 +115,18 @@ fn a_document_without_hashed_images_gets_the_plain_archive() {
     assert!(split.images.is_empty());
     assert!(load_bytes(&split.archive).unwrap().0.images.contains_key("logo"));
 }
+
+#[test]
+fn images_past_the_budget_are_not_put_back() {
+    let (doc, versions, _, _) = with_history();
+    let split = save_bytes_images_beside(&doc, &versions, &[]).unwrap();
+    let images = bytes_of(&split.images);
+    let total: u64 = images.values().map(|b| b.len() as u64).sum();
+    let join = |budget: ImageBudget| {
+        let mut out = Cursor::new(Vec::new());
+        images_beside::join_within(Cursor::new(&split.archive), |h| images.get(h).cloned(), &mut out, budget)
+    };
+    assert!(join(ImageBudget { images: 2, bytes: total }).unwrap().is_some_and(|left_out| left_out.is_empty()), "within it: all put back");
+    assert!(join(ImageBudget { images: 2, bytes: total - 1 }).is_err(), "past its bytes");
+    assert!(join(ImageBudget { images: 1, bytes: total }).is_err(), "past its count");
+}
