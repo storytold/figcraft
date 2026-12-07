@@ -302,6 +302,7 @@ fn trigger_kind(t: &Trigger) -> &'static str {
         Trigger::MouseLeave => "Mouse leave",
         Trigger::AfterDelay { .. } => "After delay",
         Trigger::KeyPress { .. } => "Key/Gamepad",
+        Trigger::AfterVideoEnds | Trigger::VideoTime { .. } => "Video",
         Trigger::OnClick | Trigger::MouseDown | Trigger::MouseUp => "On click",
     }
 }
@@ -313,6 +314,7 @@ fn action_kind(a: &Action) -> &'static str {
         Action::ChangeTo { .. } => "change to (interactive components)",
         Action::SetVariable { .. } | Action::SetVariableMode { .. } | Action::Conditional { .. } => "variables and conditionals",
         Action::Navigate { .. } | Action::Back | Action::OpenUrl { .. } => "links",
+        Action::Video { .. } => "video playback",
     }
 }
 
