@@ -212,6 +212,48 @@ fn installed_plugins_live_in_their_folder_update_and_go() {
 }
 
 #[test]
+fn update_check_asks_only_the_plugins_directories_and_keeps_permissions_as_approved() {
+    let (mut s, d) = session();
+    // Nothing installed from a directory: no server is contacted.
+    let r = s.execute("plugin.directory.updates", &json!({})).unwrap();
+    assert!(r["checked"].as_array().unwrap().is_empty() && d.lock().unwrap().requests.is_empty());
+    offer(&d, ID, "1.0.0");
+    s.execute("plugin.directory.install", &json!({"id": ID, "server": "ws://127.0.0.1:9/", "confirm": true})).unwrap();
+    // The directory browsed later is another server: it isn't checked.
+    s.prefs.plugin_directory = Some("ws://127.0.0.1:10/".into());
+    let r = s.execute("plugin.directory.updates", &json!({})).unwrap();
+    assert!(r["updates"].as_array().unwrap().is_empty(), "nothing newer yet: {r}");
+    offer(&d, ID, "1.1.0");
+    let before = d.lock().unwrap().requests.len();
+    let r = s.execute("plugin.directory.updates", &json!({})).unwrap();
+    assert_eq!(r["checked"], json!(["ws://127.0.0.1:9/"]));
+    assert!(d.lock().unwrap().requests[before..].iter().all(|(server, _)| server == "ws://127.0.0.1:9/"));
+    assert_eq!((r["updates"][0]["version"].as_str(), r["updates"][0]["permissionsChanged"].as_bool()), (Some("1.1.0"), Some(false)));
+    // The same permissions: updated without asking again, and no longer pending.
+    let u = s.execute("plugin.directory.install", &json!({"id": ID, "version": "1.1.0", "confirm": true, "samePermissions": true})).unwrap();
+    assert_eq!(u["replaced"].as_bool(), Some(true));
+    assert_eq!(crate::plugin_directory::pending_updates(&s).count(), 0);
+    // A newer version that asks to edit the document needs the user to see that first.
+    let b = Bundle {
+        manifest: json!({"id": ID, "name": "Tiny", "version": "2.0.0", "main": "tiny.wasm", "permissions": {"access": "write"}}).to_string(),
+        wasm: wasm(),
+        assets: Vec::new(),
+    }
+    .encode();
+    d.lock().unwrap().plugins.push((PluginEntry { access: "write".into(), ..entry(ID, "2.0.0", &b) }, b));
+    let r = s.execute("plugin.directory.updates", &json!({})).unwrap();
+    assert_eq!(r["updates"][0]["permissionsChanged"].as_bool(), Some(true), "{r}");
+    let e = s.execute("plugin.directory.install", &json!({"id": ID, "version": "2.0.0", "confirm": true, "samePermissions": true})).unwrap_err();
+    assert!(e.to_string().contains("other permissions"), "{e}");
+    assert_eq!(s.prefs.plugins[0].manifest.version, "1.1.0", "not updated behind the user's back");
+    // A server that can't be reached is reported, and what it offered is kept.
+    s.live = Default::default();
+    let r = s.execute("plugin.directory.updates", &json!({})).unwrap();
+    assert_eq!(r["failed"].as_array().map(Vec::len), Some(1));
+    assert_eq!(r["updates"][0]["version"].as_str(), Some("2.0.0"));
+}
+
+#[test]
 fn publishing_sends_a_checked_folder() {
     let (mut s, d) = session();
     let dir = temp("publish");

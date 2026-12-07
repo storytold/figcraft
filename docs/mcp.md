@@ -2299,7 +2299,9 @@ Plugins from a `figcraft-server`'s plugin directory ([`plugins.md`](plugins.md#p
 permissions it asks for (`access`, `commands`), its size and SHA-256, and `installed` / `update`;
 `plugin.directory.install {id, version?, confirm: true, sha256?}` downloads it, checks the SHA-256 and
 installs it for the session (an agent must pass `confirm: true`, after showing its user the
-permissions: without it nothing is downloaded); `plugin.directory.publish {path | plugin, server}` and
+permissions: without it nothing is downloaded); `plugin.directory.updates {}` asks the directories the
+installed plugins came from for newer versions (`updates`, with `permissionsChanged` for those that
+ask for other permissions); `plugin.directory.publish {path | plugin, server}` and
 `plugin.directory.unpublish {id, version?, server}` need the server's key in `server`
 (`ws://host:port/?key=…`).
 
