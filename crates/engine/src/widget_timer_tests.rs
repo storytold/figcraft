@@ -248,6 +248,38 @@ fn a_failed_batch_puts_its_timers_back_as_they_were() {
 }
 
 #[test]
+fn a_prototypes_timers_end_with_the_plugin_install_that_asked_for_them() {
+    use crate::widgets::{CopyTimers, click_on, fire_on};
+    let mut s = session();
+    let w = insert(&mut s);
+    let ticks = |d: &figcraft_doc::Document| d.node(w).and_then(|n| n.plugin_data.get("figcraft.widget.state").cloned());
+    let wait = || std::thread::sleep(std::time::Duration::from_secs_f64(MIN_TIMER_MS / 1000.0 * 1.5));
+    let mut t = CopyTimers::default();
+    // Removed and installed again under the same id before it is due: it never calls back.
+    let (copy, _) = click_on(&s, s.doc().unwrap().clone(), w, "soon", &mut t).unwrap();
+    assert_eq!(t.len(), 1);
+    ex(&mut s, "plugin.remove", json!({"id": ID}));
+    install(&mut s, manifest(10), &ticker());
+    wait();
+    let (copy, fired) = fire_on(&s, copy, &mut t).unwrap();
+    assert!(fired.is_empty() && t.is_empty(), "{fired:?}");
+    assert_eq!(ticks(&copy).as_deref(), Some(r#"{"ticks":0}"#));
+    // Replaced in place: the same.
+    let (copy, _) = click_on(&s, copy, w, "soon", &mut t).unwrap();
+    assert_eq!(t.len(), 1);
+    install(&mut s, manifest(10), &ticker());
+    wait();
+    let (copy, fired) = fire_on(&s, copy, &mut t).unwrap();
+    assert!(fired.is_empty() && t.is_empty(), "{fired:?}");
+    // One asked for by the install now in place fires.
+    let (copy, _) = click_on(&s, copy, w, "soon", &mut t).unwrap();
+    wait();
+    let (copy, fired) = fire_on(&s, copy, &mut t).unwrap();
+    assert_eq!(fired.len(), 1);
+    assert_eq!(ticks(&copy).as_deref(), Some(r#"{"shown":true}"#));
+}
+
+#[test]
 fn a_prototypes_copy_keeps_its_own_timers_that_fire_while_presenting() {
     use crate::widgets::{CopyTimers, click_on, fire_on};
     let mut s = session();

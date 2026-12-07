@@ -61,6 +61,10 @@ pub struct Runtime {
     /// Plugins installed or replaced this session: what was drawn from a plugin's files (its icon)
     /// is drawn again when it changes.
     pub installs: u64,
+    /// Which install of each plugin is the current one: `installs` when it was last installed or
+    /// replaced (none: it was installed when the session started). A widget timer belongs to the
+    /// install that asked for it and never calls back another one.
+    pub(crate) generations: HashMap<String, u64>,
     /// Widget timers waiting to fire (API 10), in every open file.
     pub(crate) timers: Vec<crate::widgets::PendingTimer>,
 }
@@ -662,6 +666,7 @@ pub(crate) fn register(s: &mut Session, entry: InstalledPlugin, wasm: Vec<u8>) -
     crate::widgets::drop_timers(s, &id);
     s.plugins.unsaved = true;
     s.plugins.installs += 1;
+    s.plugins.generations.insert(id.clone(), s.plugins.installs);
     let list = &mut s.prefs.plugins;
     match list.iter_mut().find(|x| x.manifest.id == id) {
         Some(slot) => {

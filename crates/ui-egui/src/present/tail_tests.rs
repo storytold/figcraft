@@ -229,8 +229,9 @@ fn a_widget_without_its_plugin_says_so_and_stays() {
     assert!(toast(&u).is_some_and(|t| t.contains("no plugin")), "{:?}", toast(&u));
 }
 
-/// The shortest delay a widget timer takes, and a wait that outlasts it.
-const TIMER_MS: u64 = 100;
+/// The test widget's timers' delay (long enough for a few frames to pass first), and a wait that
+/// outlasts it.
+const TIMER_MS: u64 = 300;
 const PAST_DUE: std::time::Duration = std::time::Duration::from_millis(TIMER_MS * 2);
 
 /// A widget plugin with timers (API 10): inserted it shows "one" (n: 1) and asks for timer `d`;
@@ -311,6 +312,31 @@ fn insert_ticker(u: &mut Harness, a: NodeId) -> NodeId {
 fn past_due(u: &mut Harness) {
     std::thread::sleep(PAST_DUE);
     u.frames(3, Vec::new);
+}
+
+#[test]
+fn restarting_the_prototype_drops_the_timers_of_its_run() {
+    let (mut u, a) = timer_setup();
+    // Presented with no frame in between: the file's own timer waits for the presentation.
+    let w = insert_ticker(&mut u, a);
+    let doc = u.app.session.doc().unwrap();
+    let square = doc.subtree(w).into_iter().find(|i| doc.node(*i).is_some_and(|n| n.plugin_data.contains_key("figcraft.widget.target"))).unwrap();
+    u.run("proto.present", json!({"start": a}));
+    u.frames(2, Vec::new);
+    let player = |u: &Harness| state(u.app.ui.present.as_ref().unwrap().doc.as_ref().unwrap(), w);
+    assert_eq!(player(&u), r#"{"n":1}"#);
+    // A click asks for a timer on the prototype's copy; a restart before it is due drops it.
+    let r = on_screen(&u, square);
+    click(&mut u, r.center());
+    assert_eq!(player(&u), r#"{"n":2}"#);
+    assert_eq!(u.app.ui.present.as_ref().unwrap().widget_timers.len(), 1);
+    let r_key = |pressed| egui::Event::Key { key: egui::Key::R, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+    u.frame(vec![r_key(true), r_key(false)]);
+    assert!(u.app.ui.present.as_ref().unwrap().widget_timers.is_empty());
+    past_due(&mut u);
+    assert_eq!(player(&u), r#"{"n":1}"#, "restarted, and the timer of the run before never fired");
+    assert_eq!(state(u.app.session.doc().unwrap(), w), r#"{"n":1}"#, "the file's own timer still waits");
+    assert_eq!(toast(&u), None, "no error");
 }
 
 #[test]

@@ -429,10 +429,12 @@ fn props(d: &WidgetNode, root: bool) -> Map<String, Value> {
 /// file, a copy or a live session doesn't carry it).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PendingTimer {
-    /// The open file (its `uid`), the widget and the plugin that asked.
+    /// The open file (its `uid`), the widget and the plugin that asked, and which install of it
+    /// (see [`generation`]).
     doc: u64,
     widget: NodeId,
     plugin: String,
+    install: u64,
     name: String,
     due: Instant,
     while_presenting: bool,
@@ -442,6 +444,12 @@ impl PendingTimer {
     /// Whether it may fire now: it is due and, while a prototype is presented, it asked to.
     fn ready(&self, now: Instant, presenting: bool) -> bool {
         self.due <= now && (self.while_presenting || !presenting)
+    }
+
+    /// Whether the install of the plugin that asked for it is still the one in `s`: not removed,
+    /// nor replaced (even by the same id again).
+    fn current(&self, s: &Session) -> bool {
+        s.prefs.plugins.iter().any(|p| p.manifest.id == self.plugin) && generation(s, &self.plugin) == self.install
     }
 
     fn describe(&self, now: Instant) -> Value {
@@ -461,7 +469,7 @@ fn schedule(s: &mut Session, m: &Manifest, w: NodeId, timers: Vec<WidgetTimer>) 
     if m.api < 10 {
         return Err(bad(cmd, format!("{}: timers need plugin API 10", m.name)));
     }
-    let doc = s.ds()?.uid;
+    let (doc, install) = (s.ds()?.uid, generation(s, &m.id));
     let pending = &mut s.plugins.timers;
     let mine = |p: &PendingTimer| p.doc == doc && p.widget == w;
     let added = timers.iter().filter(|t| !pending.iter().any(|p| mine(p) && p.name == t.name)).count();
@@ -472,7 +480,7 @@ fn schedule(s: &mut Session, m: &Manifest, w: NodeId, timers: Vec<WidgetTimer>) 
     for t in timers {
         pending.retain(|p| !(mine(p) && p.name == t.name));
         let due = now + Duration::from_secs_f64(t.after_ms / 1000.0);
-        pending.push(PendingTimer { doc, widget: w, plugin: m.id.clone(), name: t.name, due, while_presenting: t.while_presenting });
+        pending.push(PendingTimer { doc, widget: w, plugin: m.id.clone(), install, name: t.name, due, while_presenting: t.while_presenting });
     }
     Ok(())
 }
@@ -500,10 +508,14 @@ pub(crate) fn drop_timers(s: &mut Session, id: &str) {
 /// cancelled come back, the ones it asked for go. Those of a plugin no longer installed stay
 /// gone (removing a plugin isn't rolled back), and so do those whose widget or file is.
 pub(crate) fn restore_timers(s: &mut Session, before: Vec<PendingTimer>) {
-    let plugins = &s.prefs.plugins;
-    let kept: Vec<PendingTimer> = before.into_iter().filter(|t| plugins.iter().any(|p| p.manifest.id == t.plugin)).collect();
+    let kept: Vec<PendingTimer> = before.into_iter().filter(|t| t.current(s)).collect();
     s.plugins.timers = kept;
     prune_timers(s);
+}
+
+/// Which install of plugin `id` is the current one (see `Runtime::generations`).
+fn generation(s: &Session, id: &str) -> u64 {
+    s.plugins.generations.get(id).copied().unwrap_or(0)
 }
 
 /// The widget timers of a prototype's own copy of a file (the player's, see [`click_on`]): they
@@ -534,13 +546,15 @@ impl CopyTimers {
     }
 }
 
-/// A session of its own for a prototype's copy `doc`, with `s`'s plugins and the copy's `timers`.
+/// A session of its own for a prototype's copy `doc`, with `s`'s plugins and the copy's `timers`,
+/// less those of a plugin removed or replaced since they were asked for.
 fn copy_session(s: &Session, doc: Document, timers: &CopyTimers) -> Session {
     let mut scratch = Session::with_document(doc);
     scratch.prefs.plugins.clone_from(&s.prefs.plugins);
     scratch.plugins.modules.clone_from(&s.plugins.modules);
+    scratch.plugins.generations.clone_from(&s.plugins.generations);
     if let Ok(uid) = scratch.ds().map(|d| d.uid) {
-        scratch.plugins.timers = timers.0.iter().map(|t| PendingTimer { doc: uid, ..t.clone() }).collect();
+        scratch.plugins.timers = timers.0.iter().filter(|t| t.current(s)).map(|t| PendingTimer { doc: uid, ..t.clone() }).collect();
     }
     scratch
 }
