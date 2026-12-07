@@ -63,6 +63,37 @@ const PASSWD: &[u8] = b"# local accounts\n\
     gus:x:1009:1009:\x07\x02:/home/gus:/bin/sh\n\
     +ldapuser::::::";
 
+/// The `/etc/passwd` line we read is seven-field on every platform, the BSDs included: `pwd_mkdb(8)`
+/// generates it from the ten-field `/etc/master.passwd` with the class, change and expire fields
+/// removed, so GECOS is field 4. This is what that generated line looks like on a BSD.
+const PASSWD_BSD_GENERATED: &[u8] = b"ada:*:1000:1000:Ada Lovelace,Room 1:/home/ada:/bin/sh\n\
+    bob:*:1001:1001::/home/bob:/bin/sh\n";
+
+#[test]
+fn the_passwd_file_we_read_has_gecos_at_field_four_on_every_platform() {
+    // `/etc/passwd` is seven-field everywhere; the name is field 4. Not field 7 - that index only
+    // appears in `/etc/master.passwd`, which this module never reads (see `GECOS_FIELD`).
+    assert_eq!(full_name(PASSWD_BSD_GENERATED, "1000").as_deref(), Some("Ada Lovelace"));
+    assert_eq!(full_name(PASSWD_BSD_GENERATED, "1001"), None, "an empty GECOS field is no name");
+    assert_eq!(GECOS_FIELD, 4, "the file read here is the seven-field /etc/passwd, never master.passwd");
+    // A ten-field master.passwd line, if one were ever (wrongly) fed in, has the class at field 4;
+    // reading field 4 of the real /etc/passwd is still right because that file has no class field.
+    let master = b"ada:*:1000:1000:default:0:0:Ada Lovelace:/home/ada:/bin/sh\n";
+    assert_eq!(full_name_at(master, "1000", 4).as_deref(), Some("default"), "the class, not the name: this is not the file we read");
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[test]
+fn a_numeric_uid_from_id_is_no_name() {
+    // `id -F` prints the bare uid when `getpwuid` finds no entry; that is not a name.
+    assert_eq!(id_full_name("501"), None, "a numeric uid is not a person's name");
+    assert_eq!(id_full_name(" 501\n"), None);
+    assert_eq!(id_full_name(""), None, "nothing printed");
+    assert_eq!(id_full_name("   "), None);
+    assert_eq!(id_full_name("Jane Roe\n").as_deref(), Some("Jane Roe"), "the real name, trimmed");
+    assert_eq!(id_full_name("jroe").as_deref(), Some("jroe"), "the login name `id -F` prints without a real name");
+}
+
 #[test]
 fn the_passwd_full_name_is_the_gecos_name_without_office_and_phones() {
     assert_eq!(full_name(PASSWD, "0").as_deref(), Some("root"));
