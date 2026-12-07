@@ -70,8 +70,11 @@ pub fn import(bytes: &[u8], name: &str) -> Result<(Document, Vec<String>), Forma
     let manifest = read_json(&mut zip, "manifest")?.ok_or_else(|| corrupt("the file has no `manifest`"))?;
     let resources = read_json(&mut zip, "resources/graphics/graphicContent.agc").ok().flatten().unwrap_or(Value::Null);
     let interactions = read_json(&mut zip, "interactions/interactions.json");
-    let damaged_links = interactions.is_err();
+    let mut damaged_links = interactions.is_err();
     let interactions = interactions.ok().flatten().unwrap_or(Value::Null);
+    // A links file that isn't an object, or whose `interactions` isn't one, is damaged too.
+    damaged_links |= !interactions.is_null() && !interactions.get("interactions").is_none_or(Value::is_object);
+    damaged_links |= !interactions.is_null() && !interactions.is_object();
     let no_links = Map::new();
     let max_nodes = crate::fig::layer_budget(bytes.len());
     let mut cx = Cx {
@@ -527,8 +530,14 @@ impl Cx<'_> {
     /// the home artboard, when the file names one or has links.
     fn prototype(&mut self, interactions: &Value, layers: &mut [Value]) -> Vec<Value> {
         let mut by_layer: BTreeMap<String, Value> = BTreeMap::new();
+        let mut read: BTreeSet<String> = BTreeSet::new();
         for (rest, xd) in std::mem::take(&mut self.sources) {
-            let links = self.links.get(&xd).and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+            let entry = self.links.get(&xd);
+            if entry.is_some_and(|e| !e.is_array()) {
+                self.warn("prototype links that aren't a list were skipped");
+            }
+            read.insert(xd);
+            let links = entry.and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
             if links.len() > MAX_LINKS {
                 self.warn("layers with more prototype links than the import reads kept the first ones");
             }
@@ -536,6 +545,11 @@ impl Cx<'_> {
             if !mapped.is_empty() {
                 by_layer.insert(rest, mapped.into());
             }
+        }
+        // Links whose layer isn't in the file, or wasn't imported, go nowhere: say so.
+        let lost = self.links.iter().filter(|(xd, v)| !read.contains(*xd) && v.as_array().is_none_or(|l| !l.is_empty())).count();
+        if lost > 0 {
+            self.warn(format!("prototype links on {lost} layer(s) that weren't imported were skipped"));
         }
         let linked = !by_layer.is_empty();
         if linked {

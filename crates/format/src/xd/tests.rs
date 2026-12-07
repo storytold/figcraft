@@ -282,13 +282,36 @@ fn links_without_an_equivalent_are_reported_not_fatal() {
         "back": "junk"
     }});
     let (doc, warnings) = import(&linked(interactions), "Proto").unwrap();
-    for w in ["voice triggers", "speak actions", "overlay actions", "aren't in the file", "play instantly", "without a trigger"] {
+    for w in ["voice triggers", "speak actions", "overlay actions", "aren't in the file", "play instantly", "without a trigger", "aren't a list"] {
         assert!(warnings.iter().any(|x| x.contains(w)), "{w}: {warnings:?}");
     }
     let go = &named(&doc, "Go").interactions;
     assert_eq!(go.len(), 1, "only the link with an equivalent stays: {go:?}");
     assert_eq!(go[0].transition, figcraft_doc::proto::Transition::Instant);
     assert!(named(&doc, "Back").interactions.is_empty());
+}
+
+#[test]
+fn links_on_layers_that_were_not_imported_are_reported() {
+    let interactions = json!({"interactions": {
+        "go": [{"data": {"triggerEvent": "tap", "action": "goBack"}}],
+        "ghost": [{"data": {"triggerEvent": "voice", "action": "speak"}}],
+        "empty": []
+    }});
+    let (doc, warnings) = import(&linked(interactions), "Proto").unwrap();
+    assert!(warnings.iter().any(|w| w.contains("on 1 layer(s) that weren't imported")), "{warnings:?}");
+    assert_eq!(named(&doc, "Go").interactions.len(), 1);
+}
+
+#[test]
+fn a_links_file_of_the_wrong_shape_is_a_note() {
+    for bad in [json!({"interactions": [1, 2]}), json!([1]), json!("links")] {
+        let (doc, warnings) = import(&linked(bad.clone()), "Proto").unwrap();
+        assert!(warnings.iter().any(|w| w.contains("file is damaged")), "{bad}: {warnings:?}");
+        named(&doc, "Go");
+    }
+    let (_, warnings) = import(&linked(json!({"version": "1.0.0"})), "Proto").unwrap();
+    assert!(warnings.is_empty(), "a links file without links is fine: {warnings:?}");
 }
 
 #[test]
