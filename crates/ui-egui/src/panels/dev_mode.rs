@@ -419,9 +419,8 @@ pub fn playground_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: Nod
             "slot" => row(ui, 32.0, |ui| {
                 widgets::label(ui, name, t.text_secondary);
                 let w = ui.available_width().max(60.0);
-                if let Some(pick) = slot_dropdown(ui, doc, p, play.values.get(name), &comps, w, name) {
-                    slot_pick = Some((name.to_string(), pick));
-                }
+                slot_pick =
+                    slot_dropdown(ui, doc, p, play.values.get(name), &comps, w, name).map(|pick| (name.to_string(), pick)).or(slot_pick.take());
             }),
             _ => {}
         }
@@ -435,16 +434,19 @@ pub fn playground_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: Nod
     if let Some((k, v)) = set {
         play.values.insert(k, v);
     }
-    match slot_pick {
-        Some((k, Some(v))) => {
-            play.values.insert(k, v);
-        }
-        Some((k, None)) => {
-            play.values.remove(&k);
-        }
-        None => {}
+    if let Some((k, pick)) = slot_pick {
+        try_slot(&mut play.values, k, pick);
     }
     code
+}
+
+/// Try slot `k` with `pick` (a component's id, or `null` for empty), or back to the main's default
+/// content (`None`).
+fn try_slot(values: &mut serde_json::Map<String, serde_json::Value>, k: String, pick: Option<serde_json::Value>) {
+    match pick {
+        Some(v) => values.insert(k, v),
+        None => values.remove(&k),
+    };
 }
 
 /// The playground's dropdown for slot property `p`, tried with `tried` (a component's id, `null`
@@ -470,42 +472,49 @@ fn slot_dropdown(
     };
     let resp = widgets::dropdown(ui, &label, w, Some(Icon::Slot));
     crate::a11y::combo(&resp, name, &label, crate::a11y::menu_open(&resp));
+    let preferred: Vec<(NodeId, &str)> = p["preferred"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(figcraft_engine::params::id_of)
+        .filter_map(|c| doc.node(c).map(|n| (c, n.name.as_str())))
+        .collect();
+    let all: Vec<(NodeId, &str)> = comps.iter().map(|(c, n)| (*c, n.as_str())).collect();
     let mut pick = None;
     menu_popup(&resp).width(w.max(200.0)).show(|ui| {
         let heading = |ui: &mut Ui, text: &str| ui.label(egui::RichText::new(text).font(semibold(11.0)).color(t.text_secondary));
-        let preferred: Vec<NodeId> =
-            p["preferred"].as_array().into_iter().flatten().filter_map(figcraft_engine::params::id_of).filter(|c| doc.contains(*c)).collect();
+        let mut comp = None;
         if !preferred.is_empty() {
             heading(ui, tr("Preferred"));
-            for c in preferred {
-                let cname = doc.node(c).map(|n| n.name.clone()).unwrap_or_default();
-                if menu_check(ui, tried_comp == Some(c), &cname, "") {
-                    pick = Some(Some(json!(c.0)));
-                    ui.close();
-                }
-            }
+            comp = check_rows(ui, &preferred, tried_comp);
         }
         heading(ui, tr("All components"));
-        egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-            for (c, cname) in comps.iter() {
-                if menu_check(ui, tried_comp == Some(*c), cname, "") {
-                    pick = Some(Some(json!(c.0)));
-                    ui.close();
-                }
-            }
-        });
+        comp = egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| check_rows(ui, &all, tried_comp)).inner.or(comp);
+        pick = comp.map(|c| Some(json!(c.0)));
         ui.separator();
         if menu_check(ui, tried.is_some() && tried_comp.is_none(), tr("Empty"), "") {
             pick = Some(Some(serde_json::Value::Null));
-            ui.close();
         }
         if menu_check(ui, tried.is_none(), tr("Default content"), "") {
             pick = Some(None);
+        }
+        if pick.is_some() {
             ui.close();
         }
     });
     // Picking what is tried already picks nothing.
     pick.filter(|v: &Option<serde_json::Value>| v.as_ref() != tried)
+}
+
+/// A menu row for each of `comps` (id, name), `tried` ticked; the one clicked.
+fn check_rows(ui: &mut Ui, comps: &[(NodeId, &str)], tried: Option<NodeId>) -> Option<NodeId> {
+    let mut clicked = None;
+    for &(c, name) in comps {
+        if menu_check(ui, tried == Some(c), name, "") {
+            clicked = Some(c);
+        }
+    }
+    clicked
 }
 
 /// Connect to code for the selected component, set or instance (its main), in the Code section's

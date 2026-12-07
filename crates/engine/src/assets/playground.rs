@@ -45,35 +45,41 @@ pub fn build(doc: &Document, target: NodeId, values: &Map<String, Value>) -> Res
     all.extend(values.clone());
     // Slots hold content rather than a value: they are filled once the variant is in place.
     let slot_names: BTreeSet<String> = slots_of(doc, variant_set(doc, comp).unwrap_or(comp)).into_iter().map(|(_, n)| n).collect();
-    let mut slots = Vec::new();
-    for name in &slot_names {
-        if let Some(v) = all.remove(name) {
-            slots.push((name.clone(), slot_content(doc, name, &v)?));
-        }
-    }
+    let slots = slot_names
+        .into_iter()
+        .filter_map(|name| all.remove(&name).map(|v| (name, v)))
+        .map(|(name, v)| slot_content(doc, &name, &v).map(|c| (name, c)))
+        .collect::<Result<Vec<_>>>()?;
     if !all.is_empty() {
         s.execute("instance.setProperties", &json!({"ids": [inst], "properties": all})).map_err(|e| bad(cmd, e.to_string()))?;
     }
     for (name, content) in slots {
-        let Some(slot) = slots_of(s.doc()?, inst).into_iter().find(|(_, n)| *n == name).map(|(l, _)| l) else { continue };
-        match content {
-            Some(c) => {
-                let p = json!({"id": slot, "component": c, "replace": true});
-                s.execute("instance.slotInsert", &p).map_err(|e| bad(cmd, format!("`{name}`: {e}")))?;
-            }
-            None => {
-                let before = s.doc()?.clone();
-                let copy = s.doc_mut()?;
-                for k in copy.get(slot)?.children.clone() {
-                    copy.remove(k)?;
-                }
-                copy.get_mut(slot)?.overrides.insert(SLOT.into());
-                // As after a command: a hugging slot shrinks and the auto layout around it re-flows.
-                crate::normalize(copy, &before);
-            }
-        }
+        fill_slot(&mut s, inst, &name, content)?;
     }
     Ok((s.doc()?.clone(), inst))
+}
+
+/// Fill slot `name` of the playground's instance `inst` with one instance of component `content`,
+/// or leave it empty (`None`). A slot the instance's variant doesn't have is left alone.
+fn fill_slot(s: &mut Session, inst: NodeId, name: &str, content: Option<NodeId>) -> Result<()> {
+    let Some(slot) = slots_of(s.doc()?, inst).into_iter().find(|(_, n)| n == name).map(|(l, _)| l) else { return Ok(()) };
+    let Some(c) = content else { return empty_slot(s, slot) };
+    let p = json!({"id": slot, "component": c, "replace": true});
+    s.execute("instance.slotInsert", &p).map_err(|e| bad("component.playground", format!("`{name}`: {e}")))?;
+    Ok(())
+}
+
+/// Empty slot `slot` of the playground's copy, as holding the instance's own (no) content.
+fn empty_slot(s: &mut Session, slot: NodeId) -> Result<()> {
+    let before = s.doc()?.clone();
+    let copy = s.doc_mut()?;
+    for k in copy.get(slot)?.children.clone() {
+        copy.remove(k)?;
+    }
+    copy.get_mut(slot)?.overrides.insert(SLOT.into());
+    // As after a command: a hugging slot shrinks and the auto layout around it re-flows.
+    crate::normalize(copy, &before);
+    Ok(())
 }
 
 /// What slot `name` is tried with: `Some` component or component set of `doc` to fill it with, or
