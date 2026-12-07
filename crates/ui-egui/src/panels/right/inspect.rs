@@ -64,7 +64,11 @@ pub(crate) fn prop_row(app: &mut FigApp, ui: &mut Ui, p: &figcraft_engine::devin
         x += 18.0;
     }
     let value_r = flip(Rect::from_min_max(pos2(x, r.min.y), pos2(right.max(x + 10.0), r.max.y)));
-    painter.with_clip_rect(value_r).text(pos2(fx(x), r.center().y), widgets::align_start(rtl), &p.value, regular(11.0), t.text);
+    // Numbers read with the UI language's decimal separator; names and text are shown as written,
+    // and a click copies the value as the engine gives it.
+    let shown =
+        if matches!(p.label.as_str(), "Font" | "Style" | "Font style" | "Content") { p.value.clone() } else { crate::i18n::local_numbers(&p.value) };
+    painter.with_clip_rect(value_r).text(pos2(fx(x), r.center().y), widgets::align_start(rtl), shown, regular(11.0), t.text);
     if resp.clicked() {
         app.clipboard_set_text(&p.value);
         app.toast(trf("Copied {value}", &[("value", &label.to_lowercase())]));

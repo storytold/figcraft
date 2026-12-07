@@ -468,6 +468,8 @@ mod tests {
         assert_eq!(colors.len(), 2);
     }
 
+    /// A click on a linked style or variable name opens the style picker for that row's paints,
+    /// as its Styles button does, not the custom colour picker.
     #[test]
     fn a_linked_name_opens_the_style_picker_for_its_row_and_the_swatch_the_colour_picker() {
         let (mut p, a, b) = Panel::new();

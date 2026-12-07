@@ -71,7 +71,10 @@ pub(super) fn request_render(
     };
     // A dragged layer drawn as a sprite: the render is of the document the drag started from, without it.
     // Motion's preview draws every layer at the playhead, the dragged ones too, so it takes no sprite.
-    let sprite = if preview.is_some() || held.is_some() {
+    // Children of an auto layout frame still gliding ([`super::reflow`]) are drawn from the live
+    // document, which the sprite's start document doesn't show: no sprite until they settle.
+    let gliding = app.session.ds().is_ok_and(|ds| app.canvas.reflow.shown(&ds.doc).is_some());
+    let sprite = if preview.is_some() || held.is_some() || gliding {
         app.canvas.sprite = None;
         None
     } else {
@@ -104,7 +107,11 @@ pub(super) fn request_render(
             Some(base) => (base, vec![], None),
             None => {
                 let (doc, generation) = app.canvas_document(ds);
-                (doc, vec![], generation)
+                // Children of an auto layout frame a drag rearranged glide to their new places.
+                match app.canvas.reflow.shown(&doc) {
+                    Some(glided) => (glided, vec![], generation),
+                    None => (doc, vec![], generation),
+                }
             }
         },
     };
