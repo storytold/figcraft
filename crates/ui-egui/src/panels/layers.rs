@@ -1069,7 +1069,7 @@ fn search_field(ui: &mut Ui, w: f32, id: Id, hint: &str, text: &mut String, open
 }
 
 /// Dragging near the list's top or bottom edge scrolls it, faster closer to the edge.
-fn drag_autoscroll(ui: &mut Ui, dragging: bool) {
+pub(crate) fn drag_autoscroll(ui: &mut Ui, dragging: bool) {
     if dragging && let Some(p) = ui.input(|i| i.pointer.hover_pos()) {
         const EDGE: f32 = 28.0;
         let view = ui.clip_rect();

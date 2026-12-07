@@ -92,7 +92,11 @@ impl BoardGrid {
 /// Reads the saved grid: anything unreadable is the default grid and values out of range are
 /// clamped, so a settings file edited by hand never costs the other preferences.
 pub(crate) fn read<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<BoardGrid, D::Error> {
-    Ok(serde_json::from_value::<BoardGrid>(Value::deserialize(d)?).unwrap_or_default().sanitized())
+    let grid = serde_json::from_value::<BoardGrid>(Value::deserialize(d)?).unwrap_or_else(|e| {
+        log::warn!("board grid setting is unreadable, using the default: {e}");
+        BoardGrid::default()
+    });
+    Ok(grid.sanitized())
 }
 
 const CMD: &str = "board.grid";
