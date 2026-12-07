@@ -581,23 +581,17 @@ fn every_subpath_closed(path: &BezPath) -> bool {
 }
 
 /// The stroke of `s` on a layer whose lengths `world` scales by `k`; `closed` says whether its
-/// outline closes on itself: a closed outline runs a dash pattern from its start, so an offset into
-/// the pattern rotates it, while an open line starts half a dash in by itself (and export writes
-/// that offset), so that one is already there.
+/// outline closes on itself: a closed outline runs a dash pattern from its start, while an open
+/// line starts half a dash in by itself (and export writes that offset), so its dash offset is
+/// what `stroke-dashoffset` adds to that ([`dash_offset`]).
 pub(crate) fn stroke_props(s: &usvg::Stroke, k: f64, closed: bool) -> figcraft_doc::StrokeProps {
     let cap = match s.linecap() {
         usvg::LineCap::Round => StrokeCap::Round,
         usvg::LineCap::Square => StrokeCap::Square,
         usvg::LineCap::Butt => StrokeCap::None,
     };
-    let mut dashes: Vec<f64> = s.dasharray().unwrap_or(&[]).iter().map(|v| f64::from(*v) * k).collect();
-    if !dashes.is_empty() {
-        let offset = f64::from(s.dashoffset()) * k;
-        let half_dash_in = !closed && dashes.first().is_some_and(|d| (d / 2.0 - offset).abs() <= 1e-3);
-        if !half_dash_in {
-            dashes = dash_offset(&dashes, offset, cap == StrokeCap::None).unwrap_or(dashes);
-        }
-    }
+    let dashes: Vec<f64> = s.dasharray().unwrap_or(&[]).iter().map(|v| f64::from(*v) * k).collect();
+    let offset = dash_offset(&dashes, f64::from(s.dashoffset()) * k, closed);
     figcraft_doc::StrokeProps {
         weight: f64::from(s.width().get()) * k,
         align: StrokeAlign::Center,
@@ -610,43 +604,26 @@ pub(crate) fn stroke_props(s: &usvg::Stroke, k: f64, closed: bool) -> figcraft_d
         },
         miter_limit: f64::from(s.miterlimit().get()),
         dashes,
+        dash_offset: offset,
         ..Default::default()
     }
 }
 
-/// The dash pattern started `offset` into it (dash patterns have no offset of their own). `None`
-/// when it can't be expressed: an offset into a gap needs a zero-length dash first, which only
-/// draws nothing with butt caps.
-pub(crate) fn dash_offset(dashes: &[f64], offset: f64, butt: bool) -> Option<Vec<f64>> {
-    let total: f64 = dashes.iter().sum();
-    if !(total > 0.0 && offset.is_finite()) || dashes.len() % 2 == 1 || dashes.iter().any(|d| *d < 0.0) {
-        return None;
+/// The dash offset of a stroke whose `stroke-dashoffset` is `offset` into `dashes`: on a `closed`
+/// outline, which runs the pattern from its start, the offset itself; on an open line, which starts
+/// half its first dash in by itself, what the offset adds to that (no offset at all leaves it to
+/// that fit, as a line without one always drew). Within one pattern, and 0 for a solid stroke or an
+/// offset that is no number.
+pub(crate) fn dash_offset(dashes: &[f64], offset: f64, closed: bool) -> f64 {
+    // Odd patterns draw repeated: one pattern is the list twice over.
+    let total: f64 = dashes.iter().sum::<f64>() * if dashes.len() % 2 == 1 { 2.0 } else { 1.0 };
+    if !(total > 0.0 && total.is_finite() && offset.is_finite() && offset != 0.0) || dashes.iter().any(|d| !d.is_finite() || *d < 0.0) {
+        return 0.0;
     }
-    let mut o = offset.rem_euclid(total);
-    if o < 1e-9 {
-        return Some(dashes.to_vec());
-    }
-    for (i, d) in dashes.iter().enumerate() {
-        if o < *d {
-            let mut out = Vec::with_capacity(dashes.len() + 2);
-            if i % 2 == 1 {
-                if !butt {
-                    return None;
-                }
-                out.push(0.0);
-            }
-            out.push(d - o);
-            out.extend(dashes.get(i + 1..).unwrap_or(&[]));
-            out.extend(dashes.get(..i).unwrap_or(&[]));
-            out.push(o);
-            if out.len() % 2 == 1 {
-                out.push(0.0);
-            }
-            return Some(out);
-        }
-        o -= d;
-    }
-    None
+    let own = if closed { 0.0 } else { dashes.first().map_or(0.0, |d| d / 2.0) };
+    let o = (offset - own).rem_euclid(total);
+    // A hair either side of a whole pattern (rounding in the file) is none.
+    if o < 1e-3 || total - o < 1e-3 { 0.0 } else { o }
 }
 
 fn image(cx: &mut Ctx, img: &usvg::Image, id: &str, parent: NodeId, base: Affine, depth: usize) {

@@ -113,6 +113,20 @@ fn many_tiny_sides_draw_solid_instead_of_too_many_dashes() {
     assert!(pieces < 20_000, "{pieces} pieces");
 }
 
+/// A variable-width stroke round a rectangle joins the dash on the corner it starts and ends at,
+/// as on the others: the outside of every corner is drawn.
+#[test]
+fn a_variable_width_loop_keeps_the_join_where_it_closes() {
+    use crate::width::variable_outline;
+    use figcraft_doc::WidthProfile;
+    let rect = Rect::new(0.0, 0.0, 113.0, 67.0).to_path(0.1);
+    let props = StrokeProps { weight: 4.0, ..dashed(&[10.0, 10.0], 0.0, true) };
+    let s = variable_outline(&rect, 4.0, &props, &WidthProfile::new([(0.0, 1.0), (1.0, 1.0)])).unwrap();
+    for (x, y) in [(-1.5, -1.5), (114.5, -1.5), (114.5, 68.5), (-1.5, 68.5)] {
+        assert!(covers(&s, x, y), "the outside of the corner at ({x}, {y})");
+    }
+}
+
 /// Where `(seq, start)` from [`dash_layout`] draws dashes along a line `len` long, as `(from, to)`.
 fn dash_spans(seq: &[f64], start: f64, len: f64) -> Vec<(f64, f64)> {
     let mut out = Vec::new();

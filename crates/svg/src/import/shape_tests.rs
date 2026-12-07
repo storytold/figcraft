@@ -81,20 +81,26 @@ fn placement_keeps_rotation_and_flips_but_not_skew() {
 }
 
 #[test]
-fn dash_offsets_rotate_the_pattern() {
-    assert_eq!(dash_offset(&[20.0, 10.0], 0.0, true), Some(vec![20.0, 10.0]));
-    assert_eq!(dash_offset(&[20.0, 10.0], 30.0, true), Some(vec![20.0, 10.0]));
-    // Into the dash.
-    assert_eq!(dash_offset(&[20.0, 10.0], 5.0, false), Some(vec![15.0, 10.0, 5.0, 0.0]));
-    // Into the gap: a zero-length dash first, which only butt caps draw as nothing.
-    assert_eq!(dash_offset(&[20.0, 10.0], 25.0, true), Some(vec![0.0, 5.0, 20.0, 5.0]));
-    assert_eq!(dash_offset(&[20.0, 10.0], 25.0, false), None);
+fn dash_offsets_are_kept_within_one_pattern() {
+    assert_eq!(dash_offset(&[20.0, 10.0], 0.0, true), 0.0);
+    assert_eq!(dash_offset(&[20.0, 10.0], 30.0, true), 0.0, "a whole pattern is none");
+    // Into the dash and into the gap, whatever the caps.
+    assert_eq!(dash_offset(&[20.0, 10.0], 5.0, true), 5.0);
+    assert_eq!(dash_offset(&[20.0, 10.0], 25.0, true), 25.0);
     // Backwards.
-    assert_eq!(dash_offset(&[20.0, 10.0], -5.0, true), Some(vec![0.0, 5.0, 20.0, 5.0]));
+    assert_eq!(dash_offset(&[20.0, 10.0], -5.0, true), 25.0);
+    // An open line starts half its first dash in by itself.
+    assert_eq!(dash_offset(&[20.0, 10.0], 10.0, false), 0.0);
+    assert_eq!(dash_offset(&[20.0, 10.0], 15.0, false), 5.0);
+    assert_eq!(dash_offset(&[20.0, 10.0], 5.0, false), 25.0);
+    assert_eq!(dash_offset(&[20.0, 10.0], 0.0, false), 0.0, "none: the line's own fit");
+    // An odd pattern repeats: one pattern is twice the list.
+    assert_eq!(dash_offset(&[4.0, 2.0, 1.0], 9.0, true), 9.0);
     for bad in [f64::NAN, f64::INFINITY] {
-        assert_eq!(dash_offset(&[20.0, 10.0], bad, true), None);
+        assert_eq!(dash_offset(&[20.0, 10.0], bad, true), 0.0);
     }
-    assert_eq!(dash_offset(&[0.0, 0.0], 3.0, true), None);
+    assert_eq!(dash_offset(&[0.0, 0.0], 3.0, true), 0.0);
+    assert_eq!(dash_offset(&[], 3.0, true), 0.0);
 }
 
 #[test]

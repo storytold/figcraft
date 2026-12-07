@@ -112,6 +112,9 @@ fn dash_offset_and_corners_set_save_inspect_and_copy() {
     s.execute("edit.pasteProperties", &json!({"ids": [b]})).unwrap();
     assert_eq!((stroke(&s, b).dash_offset, stroke(&s, b).dash_corners), (7.5, true));
     s.execute("node.set", &json!({"id": a, "props": {"dashOffset": 0, "dashCorners": false}})).unwrap();
+    // Scaling keeps the dashes where they were along the stroke: the offset scales with them.
+    crate::cmd::arrange::scale_node(s.doc_mut().unwrap(), b, 2.0).unwrap();
+    assert_eq!((stroke(&s, b).dashes, stroke(&s, b).dash_offset), (vec![40.0, 40.0], 15.0));
     let fresh = line(&mut s);
     assert_eq!(stroke(&s, a), stroke(&s, fresh), "back to the defaults");
 }

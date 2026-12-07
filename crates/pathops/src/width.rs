@@ -184,8 +184,9 @@ fn outline_piece(path: &mut BezPath, pts: &[Point], hw: &[Half], closed: bool, s
 }
 
 /// Split a sampled polyline into dashes (`pattern` alternates dash and gap lengths), `offset` into
-/// the pattern at its start.
-fn dashes(pts: &[Point], hw: &[Half], pattern: &[f64], offset: f64) -> Vec<(Vec<Point>, Vec<Half>)> {
+/// the pattern at its start. On a `closed` polyline (its last point back on its first) a dash that
+/// runs on past the end into the start is one piece, so it keeps its join there.
+fn dashes(pts: &[Point], hw: &[Half], pattern: &[f64], offset: f64, closed: bool) -> Vec<(Vec<Point>, Vec<Half>)> {
     let mut out = Vec::new();
     let Some(&first) = pattern.first() else { return out };
     // Walk into the pattern by the whole offset: it can start in any dash or gap.
@@ -202,6 +203,7 @@ fn dashes(pts: &[Point], hw: &[Half], pattern: &[f64], offset: f64) -> Vec<(Vec<
         on = !on;
     }
     left = (left - phase).max(0.0);
+    let starts_on = on;
     let mut cur: (Vec<Point>, Vec<Half>) = (pts.iter().take(1).copied().collect(), hw.iter().take(1).copied().collect());
     for (p, h) in pts.windows(2).zip(hw.windows(2)) {
         let (a, b, ha, hb) = (p[0], p[1], h[0], h[1]);
@@ -232,6 +234,12 @@ fn dashes(pts: &[Point], hw: &[Half], pattern: &[f64], offset: f64) -> Vec<(Vec<
         }
     }
     if on && !cur.0.is_empty() {
+        if closed && starts_on && !out.is_empty() {
+            // The last dash goes on into the first: one piece through the start.
+            let (head_pts, head_hw) = out.remove(0);
+            cur.0.extend(head_pts.into_iter().skip(1));
+            cur.1.extend(head_hw.into_iter().skip(1));
+        }
         out.push(cur);
     }
     out
@@ -496,7 +504,7 @@ pub fn variable_outline(path: &BezPath, width: f64, props: &StrokeProps, profile
         match fit {
             Some((pat, offset)) if used < dash_budget && dashes_fit(len, &pat) => {
                 dash_budget -= used;
-                for (p, h) in dashes(&pts, &hw, &pat, offset) {
+                for (p, h) in dashes(&pts, &hw, &pat, offset, line.closed) {
                     outline_piece(&mut out, &p, &h, false, style);
                 }
             }

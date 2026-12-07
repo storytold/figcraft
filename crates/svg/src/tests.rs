@@ -368,6 +368,36 @@ fn dashed(kind: NodeKind, dashes: Vec<f64>) -> String {
     export_svg(&d, &[n], &SvgOptions { simplify_stroke: true, ..SvgOptions::default() }).unwrap()
 }
 
+/// A dash offset written out comes back as the same offset, on a closed rectangle and an open line,
+/// with round caps (where an offset into a gap can't be written into the pattern itself).
+#[test]
+fn a_dash_offset_survives_export_and_import() {
+    for kind in [NodeKind::Rectangle, NodeKind::Line] {
+        for offset in [3.0, 13.0, -4.0] {
+            let mut d = Document::new("dash offset");
+            let p = d.first_page().unwrap();
+            let h = if kind == NodeKind::Line { 0.0 } else { 60.0 };
+            let n = d.create(p, kind.clone(), "Shape", 0.0, 0.0, 100.0, h).unwrap();
+            let node = d.get_mut(n).unwrap();
+            node.strokes = vec![Paint::solid(Color::from_hex("000000").unwrap())];
+            node.stroke.align = figcraft_doc::StrokeAlign::Center;
+            (node.stroke.cap_start, node.stroke.cap_end) = (figcraft_doc::StrokeCap::Round, figcraft_doc::StrokeCap::Round);
+            (node.stroke.dashes, node.stroke.dash_offset) = (vec![10.0, 10.0], offset);
+            let svg = export_svg(&d, &[n], &SvgOptions { simplify_stroke: true, ..SvgOptions::default() }).unwrap();
+            let mut d2 = Document::new("t");
+            let p2 = d2.first_page().unwrap();
+            let f = import_svg(&mut d2, svg.as_bytes(), p2, 0.0, 0.0, "x").unwrap();
+            let back = d2.subtree(f).into_iter().filter_map(|i| d2.node(i)).find(|n| !n.strokes.is_empty()).expect("a stroked layer");
+            assert_eq!(back.stroke.dashes, vec![10.0, 10.0], "{kind:?} {offset}: {svg}");
+            assert!(
+                (back.stroke.dash_offset - f64::rem_euclid(offset, 20.0)).abs() < 1e-3,
+                "{kind:?} {offset}: {} from {svg}",
+                back.stroke.dash_offset
+            );
+        }
+    }
+}
+
 /// The `stroke-linecap` a dashed or solid line with a round start cap and `dash_cap` writes.
 fn linecap(dashes: Vec<f64>, dash_cap: Option<figcraft_doc::StrokeCap>) -> Option<String> {
     let mut d = Document::new("dash cap");

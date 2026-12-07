@@ -563,6 +563,7 @@ pub fn scale_node(doc: &mut Document, id: NodeId, k: f64) -> Result<()> {
         for d in &mut n.stroke.dashes {
             *d *= k;
         }
+        n.stroke.dash_offset *= k;
         n.corners.radii = n.corners.radii.map(|r| r * k);
         for e in &mut n.effects {
             match &mut e.kind {
