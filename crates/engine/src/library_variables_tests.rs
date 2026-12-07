@@ -208,6 +208,31 @@ fn sorting_collections_leaves_library_copies_in_place() {
 }
 
 #[test]
+fn a_library_copy_is_not_moved_among_the_files_collections() {
+    let d = dir("movecolls");
+    let lib_path = path_str(&d.join("theme.figcraft"));
+    let mut lib = Session::new();
+    theme(&mut lib);
+    let lid = publish_to(&mut lib, &lib_path);
+
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": lib_path}));
+    ex(&mut s, "variable.createCollection", json!({"name": "a"}));
+    let rect = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})));
+    ex(&mut s, "library.bindVariable", json!({"library": lid, "variable": "primary", "field": "fill", "ids": [rect]}));
+    ex(&mut s, "variable.createCollection", json!({"name": "b"}));
+    assert!(s.execute("variable.moveCollection", &json!({"collection": "Theme", "before": "a"})).is_err());
+    assert!(s.execute("variable.moveCollection", &json!({"collection": "b", "before": "Theme"})).is_err());
+    let names = |s: &Session| s.doc().unwrap().variables.collections.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+    let copy_at = names(&s).iter().position(|n| n == "Theme");
+    ex(&mut s, "variable.moveCollection", json!({"collection": "b", "before": "a"}));
+    let own: Vec<_> = local_collections(s.doc().unwrap()).map(|c| c.name.clone()).collect();
+    assert_eq!(own, ["b", "a"]);
+    assert_eq!(names(&s).iter().position(|n| n == "Theme"), copy_at, "the copy keeps its place: {:?}", names(&s));
+    healthy(&s);
+}
+
+#[test]
 fn bind_alias_mode_read_only_and_updates() {
     let d = dir("flow");
     let lib_path = path_str(&d.join("theme.figcraft"));

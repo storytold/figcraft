@@ -112,7 +112,9 @@ impl Session {
             }
             if let Some(d) = &defaults {
                 // Best effort: a default the shape can't take leaves it as drawn.
-                let _ = crate::cmd::edit::apply_copied_props("edit.setDefaultProperties", doc, nid, d);
+                if let Err(e) = crate::cmd::edit::apply_copied_props("edit.setDefaultProperties", doc, nid, d) {
+                    log::warn!("default properties not applied to a new shape: {e}");
+                }
             }
             *sel = vec![nid];
             created = Some(nid);

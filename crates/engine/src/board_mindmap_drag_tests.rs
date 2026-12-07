@@ -160,6 +160,25 @@ fn a_drag_in_a_live_session_reaches_everyone() {
 }
 
 #[test]
+fn a_move_keeps_its_parent_where_the_layout_puts_it_on_another_map() {
+    let mut s = board();
+    let (_, [a, _, c], _) = map(&mut s);
+    let mv = json!({"id": c, "parent": a, "index": 0});
+    // Where c lands, and where a new map's first node stands from the point it is placed at.
+    s.execute("board.mindMapMove", &mv).unwrap();
+    let landed = bx(&s, c).center();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let probe = id(&s.execute("board.mindMap", &json!({"x": 5000, "y": 5000})).unwrap(), "id");
+    let off = bx(&s, probe).center() - Point::new(5000.0, 5000.0);
+    s.execute("edit.undo", &json!({})).unwrap();
+    let to = landed - off;
+    let other = id(&s.execute("board.mindMap", &json!({"x": to.x, "y": to.y})).unwrap(), "id");
+    s.execute("board.mindMapMove", &mv).unwrap();
+    assert!(bx(&s, other).contains(bx(&s, c).center()), "c lands on the other map's first node");
+    assert_eq!(parent(&s, c), Some(a), "and keeps the parent it was moved to");
+}
+
+#[test]
 fn a_move_refuses_another_map_and_an_index_out_of_range() {
     let mut s = board();
     let (_, [a, b, c], _) = map(&mut s);
