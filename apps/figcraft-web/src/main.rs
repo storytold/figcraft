@@ -39,6 +39,7 @@
 //!
 //! URL fragment: `#join=<invite link or join code>` joins that live session once the page has
 //! loaded, so a bookmark opens a shared file. `join` takes the rest of the fragment: put it last.
+//! `#join=<link>&node=<layer id>` opens the file on that layer (its page, selected and zoomed to).
 //! The link carries the session's secret; a fragment is never sent to the web host, but the address
 //! bar and the browser history keep it, so the URL is as private as the link itself.
 //! `#present=<file>&start=<frame>` (`file` a path or URL on the page's own site, escaped) only
