@@ -606,9 +606,10 @@ pub fn people_bar(app: &mut FigApp, ui: &mut Ui, area: Rect) {
         ui.painter().circle_filled(c, R, t.pressed);
         ui.painter().text(c, Align2::CENTER_CENTER, format!("+{more}"), semibold(10.0), t.text);
     }
+    let mut follow_agent = false;
     if let Some(name) = &agent {
         x += STEP;
-        agent::avatar(ui, pos2(x, cy), R, name);
+        follow_agent = agent::avatar(ui, pos2(x, cy), R, name, app.session.agent_following());
     }
     let chev = Rect::from_center_size(pos2(x + R + 10.0, cy), vec2(16.0, 24.0));
     let cresp = ui.interact(chev, ui.scope_id().with("live_people"), Sense::click());
@@ -624,6 +625,9 @@ pub fn people_bar(app: &mut FigApp, ui: &mut Ui, area: Rect) {
     }
     if spotlight {
         app.run("collab.spotlight", json!({"on": !spotlighting}));
+    }
+    if follow_agent {
+        app.run("agent.follow", json!({"on": !app.session.agent_following()}));
     }
     // A server is asked without the window waiting for it.
     if let Some(id) = remove {

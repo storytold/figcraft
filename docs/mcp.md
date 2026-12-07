@@ -63,7 +63,11 @@ Comments), joins the people row at the top of the right panel, and the canvas ou
 its last edit changed, or that it last selected, with its name. Both go 8 seconds after its last
 command, and only the file it works in shows them. This is display only: no undo step, nothing
 saved, nothing sent to a live session's other people, and nothing changes in what the agent may
-do.
+do. The avatar's menu offers **Follow agent** (`agent.follow {on?}`, `on` omitted toggles; it
+answers `{following, agent?}`): the view goes to the page of the layers the agent works on and
+fits them when they aren't all in view, after each of its commands, while a frame around the
+canvas says so. **Stop following**, Escape or moving the view yourself stops it, and it ends when
+the avatar goes; with no agent at work in the open file `agent.follow` is refused.
 
 An attached agent's copies stay inside FigCraft: `edit.copy` and `edit.cut` fill the app's own
 clipboard, which the agent's `edit.paste` uses, but never the system clipboard, so nothing the
