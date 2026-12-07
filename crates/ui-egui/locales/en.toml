@@ -2406,3 +2406,10 @@ name = "English"
 "Waiting for the server to confirm…" = "Waiting for the server to confirm…"
 "With the key of a server you run, see every file on it, those published with the key included. Stop sharing keeps a file on the server; Remove from server deletes it for everyone." = "With the key of a server you run, see every file on it, those published with the key included. Stop sharing keeps a file on the server; Remove from server deletes it for everyone."
 "{n} changes not saved to the server yet" = { one = "{n} change not saved to the server yet", other = "{n} changes not saved to the server yet" }
+"Find by drawing" = "Find by drawing"
+"Clear drawing" = "Clear drawing"
+"Drawing area" = "Drawing area"
+"Draw an icon here" = "Draw an icon here"
+"Empty. Drag in it to draw an icon's shape; the icons most like it come first." = "Empty. Drag in it to draw an icon's shape; the icons most like it come first."
+"Most like your drawing first." = "Most like your drawing first."
+"{n} strokes drawn" = { one = "{n} stroke drawn", other = "{n} strokes drawn" }

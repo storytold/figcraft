@@ -4,11 +4,16 @@
 //! Download. That click is the user's own action, so it also allows downloading icon libraries;
 //! agents can't turn that on. Desktop only.
 //!
+//! Find by drawing (#3161) opens an area to sketch an icon's shape in with the pointer; while it
+//! holds a drawing, the tiles are the icons most like it first (`icons::sketch`, as
+//! `icons.sketch`), still narrowed by the search words.
+//!
 //! Only the rows in view are laid out, and their thumbnails render a few per frame and are cached.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use egui::{Color32, CornerRadius, Id, Rect, Sense, Ui, Vec2, pos2, vec2};
+use egui::{Align2, Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 use figcraft_color::{Color, Paint};
 use figcraft_engine::fonts::Download;
 use figcraft_engine::icons::{self, LIBRARIES, Library};
@@ -16,8 +21,8 @@ use serde_json::json;
 
 use crate::FigApp;
 use crate::a11y;
-use crate::i18n::{tr, trf};
-use crate::theme::Tokens;
+use crate::i18n::{tr, trf, trn};
+use crate::theme::{Tokens, regular};
 use crate::widgets::{self, FieldEdit, Lead};
 
 const PAD: f32 = 16.0;
@@ -29,6 +34,8 @@ const GLYPH: f32 = 24.0;
 const THUMBS_PER_FRAME: usize = 24;
 /// Thumbnails kept; past this the cache starts again.
 const MAX_THUMBS: usize = 2000;
+/// The drawing area's height (points).
+const SKETCH_H: f32 = 140.0;
 
 /// What the controls above the tiles are set to.
 #[derive(Clone)]
@@ -40,17 +47,43 @@ struct Choice {
     color: Color,
     /// The colour field's text (kept while it doesn't name a colour).
     color_text: String,
+    /// Find by drawing is open.
+    sketching: bool,
+    /// The drawing: strokes of points in the drawing area (points from its top-left).
+    strokes: Vec<Vec<(f64, f64)>>,
+    /// A stroke is being drawn.
+    drawing: bool,
 }
 
 impl Default for Choice {
     fn default() -> Self {
-        Self { library: "", variant: String::new(), query: String::new(), size: 24.0, color: Color::BLACK, color_text: Color::BLACK.to_hex() }
+        Self {
+            library: "",
+            variant: String::new(),
+            query: String::new(),
+            size: 24.0,
+            color: Color::BLACK,
+            color_text: Color::BLACK.to_hex(),
+            sketching: false,
+            strokes: Vec::new(),
+            drawing: false,
+        }
     }
 }
 
 /// Rendered tiles by `library/variant/name` and the colour they're drawn in (None: nothing drawn).
 #[derive(Clone, Default)]
 struct Thumbs(HashMap<(String, Color32), Option<egui::TextureHandle>>);
+
+/// The icons ranked for a drawing (or why it has none), and what they were ranked for: library,
+/// variant, search words and the drawing's points per stroke.
+#[derive(Clone)]
+struct SketchHits {
+    key: SketchKey,
+    hits: Result<Arc<[String]>, String>,
+}
+
+type SketchKey = (&'static str, String, String, Vec<usize>);
 
 pub fn show(app: &mut FigApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
@@ -67,7 +100,21 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
         c.variant = lib.variants[0].to_string();
     }
     controls(ui, &installed, lib, &mut c);
-    if let Some(name) = tiles(ui, lib, &c) {
+    sketch_pad(ui, &mut c);
+    let names = icons::names(lib, &c.variant);
+    let hits = sketch_hits(ui, lib, &c);
+    let found: Vec<&str> = match &hits {
+        Some(Ok(hits)) => {
+            widgets::note(ui, tr("Most like your drawing first."), t.text_secondary);
+            hits.iter().map(String::as_str).collect()
+        }
+        Some(Err(why)) => {
+            widgets::note(ui, why, t.text_secondary);
+            icons::search(&names, &c.query)
+        }
+        None => icons::search(&names, &c.query),
+    };
+    if let Some(name) = tiles(ui, lib, &c, &found) {
         app.run("icons.insert", json!({"library": lib.id, "variant": c.variant, "name": name, "size": c.size, "color": c.color.to_css_hex()}));
     }
     ui.data_mut(|d| d.insert_temp(choice_id, c));
@@ -181,11 +228,110 @@ fn controls(ui: &mut Ui, installed: &[&'static Library], lib: &Library, c: &mut 
     ui.add_space(4.0);
 }
 
-/// The icons matching the search as tiles; returns the one clicked.
-fn tiles(ui: &mut Ui, lib: &'static Library, c: &Choice) -> Option<String> {
+/// Find by drawing, and while it's open the area to draw in and Clear drawing.
+fn sketch_pad(ui: &mut Ui, c: &mut Choice) {
     let t = Tokens::get(ui.ctx());
-    let names = icons::names(lib, &c.variant);
-    let found = icons::search(&names, &c.query);
+    ui.horizontal(|ui| {
+        ui.add_space(PAD);
+        let label = tr("Find by drawing");
+        let r = widgets::button(ui, label, c.sketching, true);
+        a11y::toggle(&r, label, c.sketching);
+        if r.clicked() {
+            c.sketching = !c.sketching;
+            c.drawing = false;
+        }
+        if c.sketching && !c.strokes.is_empty() && widgets::button(ui, tr("Clear drawing"), false, true).clicked() {
+            c.strokes.clear();
+            c.drawing = false;
+        }
+    });
+    if !c.sketching {
+        return;
+    }
+    let w = ui.available_width();
+    let (row, _) = ui.allocate_exact_size(vec2(w, SKETCH_H + 8.0), Sense::hover());
+    let pad = Rect::from_min_max(pos2(row.min.x + PAD, row.min.y + 4.0), pos2(row.max.x - PAD, row.max.y - 4.0));
+    let resp = ui.interact(pad, Id::unique("icons_sketch_pad"), Sense::click_and_drag());
+    let described = if c.strokes.is_empty() {
+        tr("Empty. Drag in it to draw an icon's shape; the icons most like it come first.").to_string()
+    } else {
+        trn("{n} strokes drawn", c.strokes.len(), &[])
+    };
+    a11y::drawing(&resp, tr("Drawing area"), &described);
+    let local = |p: Pos2| (f64::from(p.x - pad.min.x), f64::from(p.y - pad.min.y));
+    let room = c.strokes.iter().map(Vec::len).sum::<usize>() < icons::sketch::MAX_POINTS;
+    if resp.drag_started() && room {
+        let from = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos());
+        if let Some(p) = from {
+            c.strokes.push(vec![local(pad.clamp(p))]);
+            c.drawing = true;
+        }
+    }
+    if resp.dragged()
+        && c.drawing
+        && room
+        && let (Some(p), Some(stroke)) = (resp.interact_pointer_pos(), c.strokes.last_mut())
+    {
+        let p = local(pad.clamp(p));
+        // Points closer than a point and a half add nothing to the shape.
+        if stroke.last().is_none_or(|q| (p.0 - q.0).hypot(p.1 - q.1) >= 1.5) {
+            stroke.push(p);
+        }
+    }
+    if resp.drag_stopped() || !room {
+        c.drawing = false;
+    }
+    if resp.clicked()
+        && room
+        && let Some(p) = resp.interact_pointer_pos()
+    {
+        c.strokes.push(vec![local(p)]);
+    }
+    let painter = ui.painter_at(pad.expand(1.0));
+    painter.rect_filled(pad, CornerRadius::same(6), t.field);
+    painter.rect_stroke(pad, CornerRadius::same(6), Stroke::new(1.0, t.border_strong), StrokeKind::Inside);
+    let at = |&(x, y): &(f64, f64)| pos2(pad.min.x + x as f32, pad.min.y + y as f32);
+    for stroke in &c.strokes {
+        match stroke.as_slice() {
+            [only] => {
+                painter.circle_filled(at(only), 1.5, t.text);
+            }
+            _ => {
+                painter.line(stroke.iter().map(at).collect(), Stroke::new(2.0, t.text));
+            }
+        }
+    }
+    if c.strokes.is_empty() {
+        painter.text(pad.center(), Align2::CENTER_CENTER, tr("Draw an icon here"), regular(11.0), t.text_secondary);
+    }
+    a11y::ring_around(ui, pad, &resp);
+}
+
+/// The icons ranked for the drawing, worked out again when the drawing, library, variant or search
+/// words change, not while a stroke is being drawn. None without a drawing.
+fn sketch_hits(ui: &Ui, lib: &'static Library, c: &Choice) -> Option<Result<Arc<[String]>, String>> {
+    if !c.sketching || c.strokes.is_empty() {
+        return None;
+    }
+    let id = Id::unique("icons_sketch_hits");
+    let kept: Option<SketchHits> = ui.data(|d| d.get_temp(id));
+    let key: SketchKey = (lib.id, c.variant.clone(), c.query.clone(), c.strokes.iter().map(Vec::len).collect());
+    match kept {
+        Some(k) if c.drawing || k.key == key => return Some(k.hits),
+        _ if c.drawing => return None,
+        _ => {}
+    }
+    let hits = icons::sketch::sketch_shape(&c.strokes).map(|shape| {
+        let shapes = icons::sketch::shapes(lib, &c.variant);
+        icons::sketch::rank(&shape, &shapes, &c.query).into_iter().map(|(n, _)| n.to_string()).collect::<Arc<[String]>>()
+    });
+    ui.data_mut(|d| d.insert_temp(id, SketchHits { key, hits: hits.clone() }));
+    Some(hits)
+}
+
+/// The icons `found` as tiles; returns the one clicked.
+fn tiles(ui: &mut Ui, lib: &'static Library, c: &Choice, found: &[&str]) -> Option<String> {
+    let t = Tokens::get(ui.ctx());
     if found.is_empty() {
         widgets::note(ui, tr("No icons match the search."), t.text_secondary);
         return None;
