@@ -151,6 +151,8 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
         let mut close = None;
         // A tab dragged off the strip, or "Open in new window", moves to a window of its own.
         let mut detach = None;
+        // Copy file ID: the file's `id`, what an agent's call takes as its `document`.
+        let mut copy_id = None;
         let mut dragging = None;
         let mut dropped = None;
         let several = !ui.ctx().embed_viewports();
@@ -174,16 +176,18 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
                 Some(TabGesture::Drag(p)) => dragging = Some((i, p)),
                 None => {}
             }
-            if several {
-                // The tab strip's own menu takes the theme like its overflow menus (the in-app
-                // menus stay dark, #843): its rows read on the white popup of the light theme.
-                crate::right::context_popup(&resp).show(|ui| {
-                    if crate::right::menu_item(ui, tr("Open in new window"), "") {
-                        detach = Some((i, None));
-                        ui.close();
-                    }
-                });
-            }
+            // The tab strip's own menu takes the theme like its overflow menus (the in-app
+            // menus stay dark, #843): its rows read on the white popup of the light theme.
+            crate::right::context_popup(&resp).show(|ui| {
+                if several && crate::right::menu_item(ui, tr("Open in new window"), "") {
+                    detach = Some((i, None));
+                    ui.close();
+                }
+                if crate::right::menu_item(ui, tr("Copy file ID"), "") {
+                    copy_id = Some(d.uid);
+                    ui.close();
+                }
+            });
             let branch_parent =
                 d.branch_of.as_ref().and_then(|(main, _)| app.session.docs.iter().find(|m| m.uid == *main)).map(|m| m.doc.name.as_str());
             let upload = crate::live::tab_upload(app, ui.ctx(), d.uid);
@@ -281,6 +285,10 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
         }
         if let Some((i, at)) = detach {
             detach_tab(app, ui, i, at);
+        }
+        if let Some(uid) = copy_id {
+            app.clipboard_set_text(&uid.to_string());
+            app.toast(tr("File ID copied"));
         }
         if let Some((from, to)) = reorder
             && from != to

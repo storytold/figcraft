@@ -1934,6 +1934,9 @@ change where the next edit lands. `run_command`, `batch`, `create_node`, `set_pr
 `inspect_document`, `get_node`, `select`, `export`, `screenshot`, `save_file`, `undo` and `redo`
 take an optional `document`: the file's `id` (in `run_command {command: "doc.list"}`, and the `id`
 of the `document` outline `open_file` and `inspect_document` return) or the path of an open file.
+A user can hand an agent the `id` of a file open in the app: Copy file ID in its tab's right-click
+menu copies it (`12`); it lasts while the file stays open in that run of the app, and the `id` as
+text (`"12"`) names the file too when no open file has that path.
 The call acts on that file and ordinary reads and edits keep the tab in front. Explicit file/tab
 commands (`file.open`, `file.new`, `doc.switch`, `doc.nextTab`, `doc.previousTab`) and player commands
 (`proto.present`, `proto.preview`) keep the requested file in front, including successful commands

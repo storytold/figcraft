@@ -82,3 +82,19 @@ fn a_plugin_gets_a_fixed_message_for_library_update_failures() {
     assert!(out.contains("could not be read"), "{out}");
     assert!(!out.contains("someone") && !out.contains("private"), "{out}");
 }
+
+#[test]
+fn a_files_id_pasted_as_text_names_it_and_a_path_still_wins() {
+    let mut s = two_files();
+    let list = ex(&mut s, "doc.list", json!({}));
+    let back = list[0]["id"].as_u64().unwrap();
+    // The id as a file tab copies it, pasted into a prompt and sent back as text.
+    assert_eq!(s.document_uid(&json!(back.to_string())).unwrap(), back);
+    assert_eq!(s.document_uid(&json!(format!(" {back}\n"))).unwrap(), back);
+    assert!(s.document_uid(&json!(format!("+{back}"))).is_err(), "only digits");
+    assert!(s.document_uid(&json!("999999999")).is_err(), "no file has that id");
+    // A file saved under a name of digits is still found by its path.
+    let front = list[1]["id"].as_u64().unwrap();
+    s.docs[1].path = Some(back.to_string());
+    assert_eq!(s.document_uid(&json!(back.to_string())).unwrap(), front);
+}

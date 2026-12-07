@@ -19,11 +19,17 @@ impl Session {
         self.document_selection_revision
     }
 
-    /// The uid of open file `target`: its `id` (from `doc.list` or `document.inspect`) or its path.
+    /// The uid of open file `target`: its `id` (from `doc.list` or `document.inspect`, a number or
+    /// its digits as text) or its path.
     pub fn document_uid(&self, target: &Value) -> Result<u64> {
         let found = match target {
             Value::Number(n) => n.as_u64().and_then(|id| self.docs.iter().find(|d| d.uid == id)),
-            Value::String(p) => self.docs.iter().find(|d| d.path.as_deref() == Some(p.as_str())),
+            // A path first; else the `id` as text, as a file tab's Copy file ID puts it in a prompt.
+            Value::String(p) => self.docs.iter().find(|d| d.path.as_deref() == Some(p.as_str())).or_else(|| {
+                let t = p.trim();
+                let id = t.parse::<u64>().ok().filter(|_| t.bytes().all(|b| b.is_ascii_digit()))?;
+                self.docs.iter().find(|d| d.uid == id)
+            }),
             _ => None,
         };
         found
