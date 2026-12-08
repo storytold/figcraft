@@ -222,3 +222,64 @@ fn a_join_reaches_no_further_than_a_short_dash_through_it() {
     assert!(!covers(&s, 65.0, 0.6), "the join doesn't paint into the gap after the dash");
     assert!(covers(&s, 67.0, -7.0) && !covers(&s, 69.0, -9.0), "the corner is round");
 }
+
+#[test]
+fn overlapping_subpaths_keep_their_own_points_styles() {
+    // A: a closed triangle, its corner at (0, 0) round. B: a line laid over A's bottom edge from
+    // (0, 0) to (50, 0), a square cap on its own start. The stroke draws B first, then A, and
+    // `20, 10` runs a dash on A through its start. Each draws as it does alone: B's start
+    // square, A's corner round.
+    let a = [(0.0, 0.0), (50.0, 0.0), (25.0, 30.0)];
+    let b = [(0.0, 0.0), (50.0, 0.0)];
+    let triangle = |first: usize| -> (Vec<Vertex>, Vec<Segment>) {
+        let vertices = a.iter().enumerate().map(|(i, &(x, y))| Vertex { join: (i == 0).then_some(StrokeJoin::Round), ..Vertex::new(x, y) }).collect();
+        (vertices, (0..3).map(|i| Segment::line(first + i, first + (i + 1) % 3)).collect())
+    };
+    let line = |first: usize| -> (Vec<Vertex>, Vec<Segment>) {
+        let vertices = b.iter().enumerate().map(|(i, &(x, y))| Vertex { cap: (i == 0).then_some(StrokeCap::Square), ..Vertex::new(x, y) }).collect();
+        (vertices, vec![Segment::line(first, first + 1)])
+    };
+    let network = |parts: &[(Vec<Vertex>, Vec<Segment>)]| VectorNetwork {
+        vertices: parts.iter().flat_map(|p| p.0.iter().copied()).collect(),
+        segments: parts.iter().flat_map(|p| p.1.iter().copied()).collect(),
+        ..Default::default()
+    };
+    let both = network(&[triangle(0), line(3)]);
+    let (tri, ln) = (network(&[triangle(0)]), network(&[line(0)]));
+    let props = dashed(&[20.0, 10.0]);
+    let stroke = |net: &VectorNetwork| stroke_outline_of(&net.stroke_path(), &props, false, Some(net));
+    let (s, ta, lb) = (stroke(&both), stroke(&tri), stroke(&ln));
+    let (mut y, step) = (-10.0, 0.37);
+    while y <= 40.0 {
+        let mut x = -10.0;
+        while x <= 60.0 {
+            let alone = covers(&ta, x, y) || covers(&lb, x, y);
+            assert_eq!(covers(&s, x, y), alone, "at ({x}, {y}) the stroke isn't each subpath's own");
+            x += step;
+        }
+        y += step;
+    }
+    assert!(covers(&s, -4.5, -4.5), "B's square start");
+}
+
+#[test]
+fn a_join_stays_on_a_short_segment_before_the_next_corner() {
+    // Right to (50, 0), a round join there, down 0.5, then right again at an unstyled corner, 20
+    // wide. `2, 39, 12.5, 47` puts a dash from 40 to 52.5 along it: through the round corner and
+    // 2 past the next, the rest of the second leg in a gap.
+    let net = VectorNetwork {
+        vertices: vec![
+            Vertex::new(0.0, 0.0),
+            Vertex { join: Some(StrokeJoin::Round), ..Vertex::new(50.0, 0.0) },
+            Vertex::new(50.0, 0.5),
+            Vertex::new(100.0, 0.5),
+        ],
+        segments: vec![Segment::line(0, 1), Segment::line(1, 2), Segment::line(2, 3)],
+        ..Default::default()
+    };
+    let props = StrokeProps { weight: 20.0, ..dashed(&[2.0, 39.0, 12.5, 47.0]) };
+    let s = stroke_outline_of(&net.stroke_path(), &props, false, Some(&net));
+    assert!(covers(&s, 51.0, 0.8), "the dash goes on 2 past the second corner");
+    assert!(!covers(&s, 56.0, 0.8), "the round join doesn't reach down past the short segment");
+    assert!(covers(&s, 57.0, -7.0) && !covers(&s, 58.0, -8.0), "the first corner is round");
+}

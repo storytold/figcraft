@@ -12,29 +12,101 @@ use figcraft_geom::kurbo::{self, BezPath, Cap, ParamCurve as _, ParamCurveArclen
 
 use crate::{kcap, kjoin};
 
-/// How close a dash's point must be to a vector point to be at it.
-const AT: f64 = 1e-6;
-
 /// A network ready to stroke with its points' styles: rounded points drawn in, its runs and each
 /// point's segment count.
 pub(crate) struct Styled {
     net: VectorNetwork,
     runs: Vec<StrokeRun>,
     degrees: Vec<usize>,
-    /// Points sorted by x, to find the points a subpath may start at.
-    by_x: Vec<(f64, usize)>,
-    /// Each point's segments and the point at their other end.
-    adjacent: Vec<Vec<(usize, usize)>>,
+    /// The runs of the network's stroke path, in its order, with the points each passes.
+    plain: Vec<Run>,
+}
+
+/// One run of [`VectorNetwork::stroke_path`] (one subpath of it): the points it passes in order
+/// (`verts[i]` starts its `i`th segment; the last ends it, the first again when `closed`).
+struct Run {
+    verts: Vec<usize>,
+    closed: bool,
+}
+
+/// The runs [`VectorNetwork::stroke_path`] draws (with no point breaking one), in the same order,
+/// each with the points it passes: segments chained through points with two of them, starting
+/// at end points and junctions, then loops. The path alone can't tell points apart that lie on
+/// top of each other.
+fn plain_runs(net: &VectorNetwork, degrees: &[usize]) -> Vec<Run> {
+    // Each point's segments in segment order (a loop segment at its `a` end only), and how far
+    // down that list the used ones reach.
+    let mut adjacent: Vec<Vec<(usize, bool)>> = vec![Vec::new(); net.vertices.len()];
+    for (i, s) in net.segments.iter().enumerate() {
+        if let Some(l) = adjacent.get_mut(s.a) {
+            l.push((i, false));
+        }
+        if s.b != s.a
+            && let Some(l) = adjacent.get_mut(s.b)
+        {
+            l.push((i, true));
+        }
+    }
+    let mut cursor = vec![0usize; net.vertices.len()];
+    let mut next_from = |v: usize, used: &[bool]| -> Option<(usize, bool)> {
+        let list = adjacent.get(v)?;
+        let at = cursor.get_mut(v)?;
+        while let Some(&(i, rev)) = list.get(*at) {
+            if !used.get(i).copied().unwrap_or(true) {
+                return Some((i, rev));
+            }
+            *at += 1;
+        }
+        None
+    };
+    let stop = |v: usize| degrees.get(v).copied().unwrap_or(0) != 2;
+    let mut starts: Vec<usize> = (0..net.vertices.len()).filter(|v| stop(*v)).collect();
+    starts.extend((0..net.vertices.len()).filter(|v| !stop(*v)));
+    let mut used = vec![false; net.segments.len()];
+    let mut remaining = net.segments.len();
+    let mut out = Vec::new();
+    for v0 in starts {
+        if remaining == 0 {
+            break;
+        }
+        while let Some(first) = next_from(v0, &used) {
+            if net.vertices.get(v0).is_none() {
+                break;
+            }
+            let mut run = Run { verts: vec![v0], closed: false };
+            let mut seg = Some(first);
+            while let Some((i, rev)) = seg {
+                if let Some(u) = used.get_mut(i)
+                    && !*u
+                {
+                    *u = true;
+                    remaining = remaining.saturating_sub(1);
+                }
+                let Some(s) = net.segments.get(i) else { break };
+                let cur = if rev { s.a } else { s.b };
+                run.verts.push(cur);
+                if cur == v0 {
+                    run.closed = true;
+                    break;
+                }
+                seg = if stop(cur) { None } else { next_from(cur, &used) };
+            }
+            out.push(run);
+        }
+    }
+    out
 }
 
 /// How exactly dashes are measured along their segments.
 const ARCLEN_ACCURACY: f64 = 1e-6;
 
 /// A subpath of the stroke path with the points it passes: `verts[i]` starts `segs[i]` and the
-/// last ends it (the first again when `closed`), `lens` their lengths, `total` all of it.
+/// last ends it (the first again when `closed`), `lens` their lengths, `starts` how far along
+/// each starts, `total` all of it.
 struct Traced {
     segs: Vec<PathSeg>,
     lens: Vec<f64>,
+    starts: Vec<f64>,
     verts: Vec<usize>,
     closed: bool,
     total: f64,
@@ -43,6 +115,26 @@ struct Traced {
 }
 
 impl Traced {
+    /// Subpath `sub` with the points of `run`, the run of the network that drew it; `None` when
+    /// they don't match (a path that isn't the network's stroke path).
+    fn of(sub: &BezPath, run: &Run, net: &VectorNetwork) -> Option<Traced> {
+        let segs: Vec<PathSeg> = sub.segments().collect();
+        let closed = matches!(sub.elements().last(), Some(PathEl::ClosePath));
+        if segs.len() + 1 != run.verts.len() || closed != run.closed {
+            return None;
+        }
+        let at = |p: Point, v: usize| net.vertices.get(v).is_some_and(|x| (x.point() - p).hypot() <= 1e-9 * (1.0 + p.x.abs().max(p.y.abs())));
+        let ends = segs.iter().zip(run.verts.windows(2));
+        if !ends.into_iter().all(|(s, w)| at(s.start(), w[0]) && at(s.end(), w[1])) {
+            return None;
+        }
+        let lens: Vec<f64> = segs.iter().map(|s| s.arclen(ARCLEN_ACCURACY)).collect();
+        let starts: Vec<f64> = lens.iter().scan(0.0, |c, l| Some(std::mem::replace(c, *c + l))).collect();
+        let total = lens.iter().sum();
+        let eps = 1e-9 * (1.0 + f64::abs(total));
+        Some(Traced { segs, lens, starts, verts: run.verts.clone(), closed, total, eps })
+    }
+
     /// Whether a point on it has a style of its own: a join where it goes on, a cap at an open end.
     fn styled(&self, st: &Styled) -> bool {
         let cap = |v: Option<&usize>| v.and_then(|v| st.net.vertices.get(*v)).is_some_and(|x| x.cap.is_some());
@@ -97,7 +189,7 @@ impl Traced {
         {
             if out.len() == 1 && a0 <= self.eps && b0 >= self.total - self.eps {
                 // All the way round: from a point with a join of its own back to it.
-                let c: f64 = self.lens.iter().take(ring_at).sum();
+                let c = self.starts.get(ring_at).copied().unwrap_or(0.0);
                 return vec![(c, c + self.total, true)];
             }
             if out.len() > 1 && a0 <= self.eps && bn >= self.total - self.eps {
@@ -134,21 +226,8 @@ impl Styled {
                 }
             }
         }
-        let mut by_x: Vec<(f64, usize)> =
-            net.vertices.iter().enumerate().filter(|(_, x)| x.x.is_finite() && x.y.is_finite()).map(|(i, x)| (x.x, i)).collect();
-        by_x.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut adjacent: Vec<Vec<(usize, usize)>> = vec![Vec::new(); net.vertices.len()];
-        for (i, s) in net.segments.iter().enumerate() {
-            if let Some(l) = adjacent.get_mut(s.a) {
-                l.push((i, s.b));
-            }
-            if s.b != s.a
-                && let Some(l) = adjacent.get_mut(s.b)
-            {
-                l.push((i, s.a));
-            }
-        }
-        Some(Styled { net, runs, degrees, by_x, adjacent })
+        let plain = plain_runs(&net, &degrees);
+        Some(Styled { net, runs, degrees, plain })
     }
 
     /// Whether point `v` breaks a run to draw its own join.
@@ -197,13 +276,15 @@ impl Styled {
         // How far the dashes reach on either side of each point they run through, which draws its
         // own join no further than that.
         let mut through: Vec<Option<f64>> = vec![None; self.net.vertices.len()];
-        let mut used = vec![false; self.net.segments.len()];
-        for sub in figcraft_geom::split_subpaths(path) {
-            let (dashes, offset) = crate::width::subpath_dashes(&sub, pattern);
-            let traced = self.trace(&sub, &mut used);
+        let subs = figcraft_geom::split_subpaths(path);
+        // Each subpath is a run of the network, in order, unless `path` isn't its stroke path.
+        let runs = Some(&self.plain).filter(|r| r.len() == subs.len());
+        for (k, sub) in subs.iter().enumerate() {
+            let (dashes, offset) = crate::width::subpath_dashes(sub, pattern);
+            let traced = runs.and_then(|r| r.get(k)).and_then(|run| Traced::of(sub, run, &self.net));
             let Some(t) = traced.filter(|t| t.styled(self)) else {
-                // No point of its own on this subpath (or one it can't be followed through the
-                // network): dashed as without point styles.
+                // No point of its own on this subpath (or a path that isn't the network's):
+                // dashed as without point styles.
                 let style = style.clone().with_start_cap(kcap(caps[0])).with_end_cap(kcap(caps[1])).with_dashes(offset, dashes);
                 out.extend(kurbo::stroke(sub.iter(), &style, &opts, 0.05).elements().iter().copied());
                 continue;
@@ -237,59 +318,6 @@ impl Styled {
         out
     }
 
-    /// Subpath `sub` of the stroke path followed through the network: the points it passes, in
-    /// order. Points can lie on top of each other, so it goes by the segments joining them
-    /// (`used` keeps each segment to one subpath); `None` when it can't be followed.
-    fn trace(&self, sub: &BezPath, used: &mut [bool]) -> Option<Traced> {
-        let segs: Vec<PathSeg> = sub.segments().collect();
-        let first = segs.first()?;
-        let closed = matches!(sub.elements().last(), Some(PathEl::ClosePath));
-        let near = |p: Point, q: Point| (p - q).hypot() <= AT * (1.0 + p.x.abs().max(p.y.abs()));
-        let starts: Vec<usize> = self.all_at(first.start()).collect();
-        for start in starts {
-            let mut verts = vec![start];
-            let mut taken = Vec::new();
-            for seg in &segs {
-                let Some(&cur) = verts.last() else { break };
-                // An unused segment from here whose other end and middle are this one's.
-                // (A curve's middle is the same whichever way it runs.)
-                let next = self.adjacent.get(cur).into_iter().flatten().find(|(si, other)| {
-                    !used.get(*si).copied().unwrap_or(true)
-                        && !taken.contains(si)
-                        && self.net.vertices.get(*other).is_some_and(|o| near(o.point(), seg.end()))
-                        && self.net.cubic(*si).is_some_and(|c| near(c.eval(0.5), seg.eval(0.5)))
-                });
-                let Some(&(si, other)) = next else { break };
-                taken.push(si);
-                verts.push(other);
-            }
-            if verts.len() == segs.len() + 1 {
-                for si in taken {
-                    if let Some(u) = used.get_mut(si) {
-                        *u = true;
-                    }
-                }
-                let lens: Vec<f64> = segs.iter().map(|s| s.arclen(ARCLEN_ACCURACY)).collect();
-                let total = lens.iter().sum();
-                let eps = 1e-9 * (1.0 + f64::abs(total));
-                return Some(Traced { segs, lens, verts, closed, total, eps });
-            }
-        }
-        None
-    }
-
-    /// Every point at `p`.
-    fn all_at(&self, p: Point) -> impl Iterator<Item = usize> + '_ {
-        let from = self.by_x.partition_point(|(x, _)| *x < p.x - AT);
-        self.by_x
-            .get(from..)
-            .unwrap_or_default()
-            .iter()
-            .take_while(move |(x, _)| *x <= p.x + AT)
-            .map(|(_, v)| *v)
-            .filter(move |v| self.net.vertices.get(*v).is_some_and(|x| (x.point() - p).hypot() <= AT))
-    }
-
     /// The dash from `a` to `b` along `t` (past its length on a closed line: on through its start)
     /// cut at the points with a join of their own it runs through, with each such point and how far
     /// the dash reaches on its shorter side. A `ring` goes all the way round from one such point
@@ -300,8 +328,10 @@ impl Styled {
         // Where the pieces start and end, along the line.
         let mut bounds = vec![a];
         let mut cut_at = Vec::new();
-        let mut c = 0.0;
-        for k in 0..if t.closed { 2 * n } else { n } {
+        // From the segment the dash starts on (`a` is within the line), not the line's start.
+        let first = t.starts.partition_point(|s| *s <= a).saturating_sub(1);
+        let mut c = t.starts.get(first).copied().unwrap_or(0.0);
+        for k in first..if t.closed { 2 * n } else { n } {
             let (Some(seg), Some(len)) = (t.segs.get(k % n), t.lens.get(k % n)) else { break };
             let (s, e) = (a.max(c), b.min(c + len));
             if e > s {
@@ -341,7 +371,8 @@ impl Styled {
     }
 
     /// The joins of the points `drawn` gives a reach for that have one of their own: a short corner
-    /// along its two segments, no longer than that reach, stroked with that join.
+    /// along its two segments, no longer than that reach nor than either segment, stroked with that
+    /// join.
     fn joins(&self, width: f64, miter: f64, drawn: &[Option<f64>]) -> BezPath {
         let mut out = BezPath::new();
         let limit = |v: usize| drawn.get(v).copied().flatten().filter(|_| self.breaks(v));
@@ -363,8 +394,13 @@ impl Styled {
         }
         for (v, x) in self.net.vertices.iter().enumerate() {
             let Some((join, reach)) = x.join.zip(limit(v)) else { continue };
-            let reach = base.min(reach);
             let Some([(s1, a1), (s2, a2)]) = incident.get(&v).map(Vec::as_slice) else { continue };
+            // Past a short segment the stroke turns at the next point: the corner stays on it.
+            let length = |s: usize| self.net.cubic(s).map_or(0.0, |c| c.arclen(ARCLEN_ACCURACY));
+            let reach = base.min(reach).min(length(*s1)).min(length(*s2));
+            if reach.is_nan() || reach <= 0.0 {
+                continue;
+            }
             let (Some(d1), Some(d2)) = (self.net.tangent_out(*s1, *a1), self.net.tangent_out(*s2, *a2)) else { continue };
             let p = x.point();
             let mut corner = BezPath::new();
