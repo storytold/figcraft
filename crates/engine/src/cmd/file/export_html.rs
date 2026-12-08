@@ -36,10 +36,33 @@ const MAX_SIDE: f64 = 8192.0;
 /// Both screens' hotspots are hidden while it plays (no click or focus on a link that isn't
 /// where it is drawn), and come back when it ends or another change cuts it short. Viewers who ask
 /// for reduced motion get instant changes.
+///
+/// Each time a screen shows, its After delay links start their timers (`arm`), counted from then.
+/// Following a link cancels them at once (`stop`), and a timer only acts while its own screen
+/// still shows and no screen change came in between (`g`), so a timer due in the same moment
+/// can't follow a link of the screen that just went away. Long delays wait in steps the browser's
+/// timer can hold. A delayed link is followed as a click on it, and changes screens instantly: a
+/// screen link carries no transition, and the screen change a delayed Back makes (`q`) skips the
+/// reverse of the entry it leaves. A new tab the browser blocks without a click shows the link
+/// instead, for the viewer to click. A history entry the script didn't arm itself (`on` holds the one it did, none after a
+/// cancel) arms its screen when it shows, also when it shows the same screen as the last, as the
+/// start screen's entries with and without a fragment do. Leaving the page (a link in the same
+/// tab) cancels the timers; when the browser brings the page back from its cache, the screen's
+/// delays count again from then.
 const NAV_SCRIPT: &str = "const R=matchMedia('(prefers-reduced-motion: reduce)'),b=document.body,shown=()=>document.querySelector('.s:target')||document.querySelector('.start');\
-let st=history.state||{i:0},cur=shown(),end;\
-document.addEventListener('click',e=>{const a=e.target.closest('a[href^=\"#s\"]');if(a){e.preventDefault();if(a.hash!==location.hash){location.hash=a.hash;history.replaceState({i:st.i+1,t:a.dataset.t,r:a.dataset.r},'')}}});\
-addEventListener('hashchange',()=>{const n=history.state||{i:0},f=cur,t=shown(),k=n.i>st.i?n.t:n.i<st.i?st.r:null;st=n;cur=t;if(end)end();if(k!=null&&f&&t&&f!==t&&!R.matches)play(f,t,'t'+k)});\
+let st=history.state||{i:0},cur=shown(),end,tm=[],g=0,on,q=0;\
+const stop=()=>{tm.forEach(clearTimeout);tm=[];g++;on=null};\
+const fire=a=>{if(!a.target){q=a.href.startsWith('javascript:')&&!!history.state;return a.click()}const w=open(a.href,'_blank');if(w)w.opener=null;else{a.hidden=false;a.className='late'}};\
+const arm=()=>{stop();document.querySelectorAll('.late').forEach(a=>{a.hidden=true;a.className=''});on=location.hash;const s=shown(),k=g;\
+s.querySelectorAll('a[data-after]').forEach(a=>{const at=performance.now()+ +a.dataset.after;\
+const w=()=>{if(k!==g||shown()!==s)return;const r=at-performance.now();if(r>0)tm.push(setTimeout(w,Math.min(r,2e9)));else fire(a)};\
+tm.push(setTimeout(w,Math.min(+a.dataset.after,2e9)))})};\
+document.addEventListener('click',e=>{const a=e.target.closest('a');if(!a||a.target)return;\
+if(a.matches('[href^=\"#s\"]')){e.preventDefault();if(a.hash!==location.hash){location.hash=a.hash;history.replaceState({i:st.i+1,t:a.dataset.t,r:a.dataset.r},'');arm()}}\
+else if(a.href.startsWith('javascript:')&&history.state)stop()});\
+addEventListener('hashchange',()=>{const n=history.state||{i:0},f=cur,t=shown(),k=q?null:n.i>st.i?n.t:n.i<st.i?st.r:null;q=0;st=n;cur=t;if(end)end();if(k!=null&&f&&t&&f!==t&&!R.matches)play(f,t,'t'+k);\
+if(location.hash!==on)arm()});\
+addEventListener('pagehide',stop);addEventListener('pageshow',e=>{if(e.persisted){q=0;arm()}});arm();\
 function play(f,t,c){f.classList.add('out');t.classList.add('in');b.classList.add(c,'from');\
 const a=t.getBoundingClientRect(),o=f.getBoundingClientRect();f.style.setProperty('--clip',`inset(${a.top-o.top}px ${o.right-a.right}px ${o.bottom-a.bottom}px ${a.left-o.left}px)`);\
 b.offsetWidth;b.classList.remove('from');\
@@ -153,41 +176,35 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
             }
             let Some(link) = link_of(&doc, node, &index, &mut left_out) else { continue };
             let pct = |v: f64, of: f64| v / of * 100.0;
-            let attrs = format!(
-                " aria-label=\"{}\" style=\"left:{:.3}%;top:{:.3}%;width:{:.3}%;height:{:.3}%\"",
+            let _ = write!(
+                s,
+                "<a {} aria-label=\"{}\" style=\"left:{:.3}%;top:{:.3}%;width:{:.3}%;height:{:.3}%\"></a>",
+                link_attrs(&link, &mut motions),
                 attr_escape(&doc.get(node)?.name),
                 pct(r.x0 - area.x0, w),
                 pct(r.y0 - area.y0, h),
                 pct(r.width(), w),
                 pct(r.height(), h)
             );
-            s.push_str(&anchor(&link, &mut motions, &attrs));
         }
         if scroll.is_some() {
             s.push_str("</div></div>");
         }
+        // After delay: a hidden link the script follows once the screen has shown for its delay. A
+        // web link carries its address, shown when the browser blocks the tab the delay opens (on
+        // the screen, outside what scrolls).
+        for (ms, link) in delayed_links(&doc, frame, &index, &mut left_out) {
+            let text = match &link {
+                Link::Url { url, .. } => attr_escape(url),
+                _ => String::new(),
+            };
+            let _ = write!(s, "<a hidden data-after=\"{ms}\" {}>{text}</a>", link_attrs(&link, &mut motions));
+        }
         // Key/gamepad links, hidden: the script clicks them. As in the player, a key plays the
         // first interaction for it of the first layer of the screen that has one (hidden layers too).
-        let mut keys = BTreeSet::new();
-        for node in doc.subtree(frame) {
-            for it in doc.node(node).map_or(&[][..], |n| &n.interactions[..]) {
-                let Some(key) = key_of(&it.trigger) else { continue };
-                if !keys.insert(key.clone()) {
-                    continue;
-                }
-                if !heard(&key) {
-                    if let Trigger::KeyPress { key } = &it.trigger {
-                        left_out.insert(format!("the \u{201c}{}\u{201d} key (browsers don't report it)", key.trim()));
-                    }
-                    continue;
-                }
-                let mut link = None;
-                add_links(&doc, it, &index, &mut left_out, &mut link, "a key's links after its first");
-                if let Some(link) = link {
-                    s.push_str(&anchor(&link, &mut motions, &format!(" hidden data-key=\"{}\"", attr_escape(&key))));
-                    key_names.insert(key);
-                }
-            }
+        for (key, link) in key_links(&doc, frame, &index, &mut left_out) {
+            let _ = write!(s, "<a {} hidden data-key=\"{}\"></a>", link_attrs(&link, &mut motions), attr_escape(&key));
+            key_names.insert(key);
         }
         s.push_str("</section>");
         screens.push((i, s));
@@ -210,6 +227,8 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
          .s{{display:none;position:relative;flex:none}}.s:target,.start{{display:block}}.s:target~.start{{display:none}}\
          .s img{{display:block;width:100%;height:100%}}.s a{{position:absolute}}\
          .v{{width:100%;height:100%}}.c{{position:relative}}.s a:focus-visible{{outline:2px solid #0d99ff;outline-offset:2px}}.v:focus-visible{{outline:2px solid #0d99ff;outline-offset:-2px}}\
+         .s a.late{{left:50%;bottom:12px;transform:translateX(-50%);max-width:90%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;\
+         padding:8px 12px;border-radius:6px;background:#fff;color:#000;box-shadow:0 1px 4px #0006;font:13px system-ui,sans-serif}}\
          .s.out{{display:block!important;position:absolute;pointer-events:none;clip-path:var(--clip,none)}}.s.in{{overflow:hidden;z-index:1}}\
          .s.in a,.s.out a{{visibility:hidden;pointer-events:none}}{motion_css}\
          </style></head><body>{body}<script>{script}</script></body></html>",
@@ -217,6 +236,26 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
         background.to_css_hex()
     );
     Ok((html, frames.len(), left_out.into_iter().collect()))
+}
+
+/// The `href` (and `target`) attributes of a link, and a screen link's transition classes forward
+/// (`data-t`) and back (`data-r`).
+fn link_attrs(link: &Link, motions: &mut Vec<(String, String)>) -> String {
+    let mut attrs = match link {
+        Link::Screen(j, _) => format!("href=\"#s{j}\""),
+        // Only entries the page's own links made (see the script) go back to another screen.
+        Link::Back => "href=\"javascript:if(history.state)history.back()\"".into(),
+        Link::Url { url, new_tab: true } => format!("href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\"", attr_escape(url)),
+        Link::Url { url, new_tab: false } => format!("href=\"{}\"", attr_escape(url)),
+    };
+    if let Link::Screen(_, (tr, ms, easing)) = *link {
+        for (attr, tr) in [("t", tr), ("r", tr.reversed())] {
+            if tr != Transition::Instant {
+                let _ = write!(attrs, " data-{attr}=\"{}\"", motion_class(motions, tr, ms, easing));
+            }
+        }
+    }
+    attrs
 }
 
 /// The part of top-level `frame` a screen shows and the content it scrolls through, `(view,
@@ -245,26 +284,6 @@ fn scroll_area(doc: &Document, frame: NodeId, device: Option<&Device>) -> Option
     let content = (x1.max(n.width), y1.max(n.height));
     let view = device.map_or((n.width, n.height), |d| (n.width.min(d.width), n.height.min(d.height)));
     (view.0 > 0.0 && view.1 > 0.0 && (content.0 > view.0 || content.1 > view.1)).then_some((view, content))
-}
-
-/// An `<a>` that follows `link`, with `attrs` after its link attributes.
-fn anchor(link: &Link, motions: &mut Vec<(String, String)>, attrs: &str) -> String {
-    let mut data = String::new();
-    if let Link::Screen(_, (tr, ms, easing)) = *link {
-        for (attr, tr) in [("t", tr), ("r", tr.reversed())] {
-            if tr != Transition::Instant {
-                let _ = write!(data, " data-{attr}=\"{}\"", motion_class(motions, tr, ms, easing));
-            }
-        }
-    }
-    let href = match link {
-        Link::Screen(j, _) => format!("#s{j}"),
-        // Only entries the page's own links made (see the script) go back to another screen.
-        Link::Back => "javascript:if(history.state)history.back()".into(),
-        Link::Url { url, .. } => attr_escape(url),
-    };
-    let target = if matches!(link, Link::Url { new_tab: true, .. }) { " target=\"_blank\" rel=\"noopener noreferrer\"" } else { "" };
-    format!("<a href=\"{href}\"{target}{data}{attrs}></a>")
 }
 
 /// The name the page's script knows a key trigger's key by: its modifiers in a fixed order and the
@@ -346,69 +365,136 @@ fn heard(name: &str) -> bool {
 }
 
 /// The link a hotspot's click makes: its first click interaction's first navigate, back or open
-/// link action. What the page can't play goes into `left_out`; key/gamepad interactions play as
-/// their screen's keys.
+/// link action. What the page can't play goes into `left_out`; After delay is `delayed_links`',
+/// key/gamepad `key_links`'.
 fn link_of(doc: &Document, node: NodeId, index: &HashMap<NodeId, usize>, left_out: &mut BTreeSet<String>) -> Option<Link> {
     let mut link = None;
     for it in &doc.node(node)?.interactions {
-        match it.trigger {
-            Trigger::OnClick | Trigger::MouseDown | Trigger::MouseUp => {
-                add_links(doc, it, index, left_out, &mut link, "a click's links after its first")
-            }
-            Trigger::KeyPress { .. } => {}
-            _ => {
-                left_out.insert(format!("\u{201c}{}\u{201d} interactions", trigger_kind(&it.trigger)));
+        if matches!(it.trigger, Trigger::AfterDelay { .. } | Trigger::KeyPress { .. }) {
+            continue;
+        }
+        if !matches!(it.trigger, Trigger::OnClick | Trigger::MouseDown | Trigger::MouseUp) {
+            left_out.insert(format!("\u{201c}{}\u{201d} interactions", trigger_kind(&it.trigger)));
+            continue;
+        }
+        if it.delay_secs() > 0.0 {
+            left_out.insert("delays (links act at once)".into());
+        }
+        for a in &it.actions {
+            match (&link, action_link(doc, it, a, index, left_out)) {
+                (None, found) => link = found,
+                (Some(_), Some(_)) => {
+                    left_out.insert("a click's links after its first".into());
+                }
+                (Some(_), None) => {}
             }
         }
     }
     link
 }
 
-/// Sets `link` to interaction `it`'s first navigate, back or open link action when it has none
-/// yet. Later links are reported as `more`, and what the page can't play goes into `left_out`.
-fn add_links(doc: &Document, it: &Interaction, index: &HashMap<NodeId, usize>, left_out: &mut BTreeSet<String>, link: &mut Option<Link>, more: &str) {
-    if it.delay_secs() > 0.0 {
-        left_out.insert("delays (links act at once)".into());
+/// The key/gamepad links of `frame`: for each key (a [`key_of`] name) the first navigate, back or
+/// open link action of the first interaction for it, on the frame or the first layer in it that has
+/// one, as the player plays them. Keys a browser doesn't report, and what the page can't play, go
+/// into `left_out`.
+fn key_links(doc: &Document, frame: NodeId, index: &HashMap<NodeId, usize>, left_out: &mut BTreeSet<String>) -> Vec<(String, Link)> {
+    let mut keys = BTreeSet::new();
+    let mut out = Vec::new();
+    for node in doc.subtree(frame) {
+        let Some(n) = doc.node(node) else { continue };
+        for it in &n.interactions {
+            let Some(key) = key_of(&it.trigger) else { continue };
+            if !keys.insert(key.clone()) {
+                continue;
+            }
+            if !heard(&key) {
+                if let Trigger::KeyPress { key } = &it.trigger {
+                    left_out.insert(format!("the \u{201c}{}\u{201d} key (browsers don't report it)", key.trim()));
+                }
+                continue;
+            }
+            if it.delay_secs() > 0.0 {
+                left_out.insert("delays (links act at once)".into());
+            }
+            let mut link = None;
+            for a in &it.actions {
+                match (&link, action_link(doc, it, a, index, left_out)) {
+                    (None, found) => link = found,
+                    (Some(_), Some(_)) => {
+                        left_out.insert("a key's links after its first".into());
+                    }
+                    (Some(_), None) => {}
+                }
+            }
+            out.extend(link.map(|l| (key, l)));
+        }
     }
-    for a in &it.actions {
-        let found = match a {
-            Action::Navigate { dest, .. } => {
-                if doc.node(*dest).is_some_and(|n| matches!(n.kind, NodeKind::Section { .. })) {
-                    left_out.insert("returning to a section's last shown frame (links open its first)".into());
-                }
-                match crate::proto_run::navigate_target(doc, *dest, &HashMap::new()).and_then(|f| index.get(&f)) {
-                    Some(j) => {
-                        let tr = if it.transition == Transition::SmartAnimate {
-                            left_out.insert("smart animate (plays as dissolve)".into());
-                            Transition::Dissolve
-                        } else {
-                            it.transition
-                        };
-                        Some(Link::Screen(*j, (tr, it.duration_ms, it.easing)))
+    out
+}
+
+/// The After delay interactions in `frame`, on it or any layer in it (the player times them all
+/// from when the screen shows): each one's delay in milliseconds and its first navigate, back or
+/// open link action.
+fn delayed_links(doc: &Document, frame: NodeId, index: &HashMap<NodeId, usize>, left_out: &mut BTreeSet<String>) -> Vec<(u32, Link)> {
+    let mut out = Vec::new();
+    for node in doc.subtree(frame) {
+        let Some(n) = doc.node(node) else { continue };
+        for it in &n.interactions {
+            let Trigger::AfterDelay { ms } = it.trigger else { continue };
+            // A delay changes screens instantly.
+            if it.transition != Transition::Instant {
+                left_out.insert("transitions after a delay (screens change instantly)".into());
+            }
+            let it = &Interaction { transition: Transition::Instant, ..it.clone() };
+            let mut link = None;
+            for a in &it.actions {
+                match (&link, action_link(doc, it, a, index, left_out)) {
+                    (None, found) => link = found,
+                    (Some(_), Some(_)) => {
+                        left_out.insert("a delay's links after its first".into());
                     }
-                    None => {
-                        left_out.insert("links to frames on other pages or hidden frames".into());
-                        None
-                    }
+                    (Some(_), None) => {}
                 }
             }
-            Action::Back => Some(Link::Back),
-            Action::OpenUrl { url, new_tab } if is_web_link(url) => Some(Link::Url { url: url.clone(), new_tab: *new_tab }),
-            Action::OpenUrl { .. } => {
-                left_out.insert("links that aren't http, https or mailto".into());
-                None
+            out.extend(link.map(|l| (ms, l)));
+        }
+    }
+    out
+}
+
+/// The link one action of interaction `it` makes, a screen link with the interaction's transition;
+/// what the page can't play goes into `left_out`.
+fn action_link(doc: &Document, it: &Interaction, a: &Action, index: &HashMap<NodeId, usize>, left_out: &mut BTreeSet<String>) -> Option<Link> {
+    match a {
+        Action::Navigate { dest, .. } => {
+            if doc.node(*dest).is_some_and(|n| matches!(n.kind, NodeKind::Section { .. })) {
+                left_out.insert("returning to a section's last shown frame (links open its first)".into());
             }
-            other => {
-                left_out.insert(action_kind(other).into());
-                None
+            match crate::proto_run::navigate_target(doc, *dest, &HashMap::new()).and_then(|f| index.get(&f)) {
+                Some(j) => {
+                    let tr = if it.transition == Transition::SmartAnimate {
+                        left_out.insert("smart animate (plays as dissolve)".into());
+                        Transition::Dissolve
+                    } else {
+                        it.transition
+                    };
+                    Some(Link::Screen(*j, (tr, it.duration_ms, it.easing)))
+                }
+                None => {
+                    left_out.insert("links to frames on other pages or hidden frames".into());
+                    None
+                }
             }
-        };
-        match (&*link, found) {
-            (None, found) => *link = found,
-            (Some(_), Some(_)) => {
-                left_out.insert(more.into());
-            }
-            (Some(_), None) => {}
+        }
+        Action::Back => Some(Link::Back),
+        Action::OpenUrl { url, new_tab } if is_web_link(url) => Some(Link::Url { url: url.clone(), new_tab: *new_tab }),
+        Action::OpenUrl { .. } => {
+            left_out.insert("links that aren't http, https or mailto".into());
+            None
+        }
+        other => {
+            left_out.insert(action_kind(other).into());
+            None
         }
     }
 }

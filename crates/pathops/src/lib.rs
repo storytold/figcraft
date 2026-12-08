@@ -22,6 +22,8 @@ mod dash_cap_tests;
 #[cfg(test)]
 mod dash_ends_tests;
 #[cfg(test)]
+mod dash_points_tests;
+#[cfg(test)]
 mod dot_dash_tests;
 mod loose;
 #[cfg(test)]
@@ -412,13 +414,8 @@ pub fn stroke_center(path: &BezPath, width: f64, props: &StrokeProps) -> BezPath
         .with_miter_limit(props.miter_limit.clamp(1.0, 100.0))
         .with_start_cap(kcap(caps[0]))
         .with_end_cap(kcap(caps[1]));
-    // Each subpath restarts the pattern, so it can add up to one more pattern's worth of dashes.
-    let subpaths = path.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count() as f64;
-    // A zero-length dash is a dot of its cap, in viewers too; older squares stay undrawn here.
-    let dots = caps.into_iter().any(|c| matches!(kcap(c), Cap::Round)) || props.dash_cap == Some(StrokeCap::Square);
-    let pattern = width::dash_pattern(props).map(|p| p.into_iter().map(|d| if dots && d == 0.0 { 1e-3 } else { d }).collect::<Vec<_>>());
     let opts = kurbo::StrokeOpts::default();
-    let Some(pat) = pattern.filter(|p| width::dashes_fit(path.perimeter(1.0) + subpaths * p.iter().sum::<f64>(), p)) else {
+    let Some(pat) = stroke_dashes(path, props) else {
         return kurbo::stroke(path.iter(), &style, &opts, 0.05);
     };
     // Each subpath fits the pattern to its own length.
@@ -428,6 +425,19 @@ pub fn stroke_center(path: &BezPath, width: f64, props: &StrokeProps) -> BezPath
         out.extend(kurbo::stroke(sub.iter(), &style.clone().with_dashes(offset, dashes), &opts, 0.05));
     }
     out
+}
+
+/// The dash pattern `path` is stroked with under `props` (a zero-length dash lengthened a hair
+/// where its cap draws it as a dot), or `None` when it draws solid: no pattern, or more dashes
+/// than [`width::dashes_fit`] allows.
+pub(crate) fn stroke_dashes(path: &BezPath, props: &StrokeProps) -> Option<Vec<f64>> {
+    let caps = props.band_caps();
+    // Each subpath restarts the pattern, so it can add up to one more pattern's worth of dashes.
+    let subpaths = path.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count() as f64;
+    // A zero-length dash is a dot of its cap, in viewers too; older squares stay undrawn here.
+    let dots = caps.into_iter().any(|c| matches!(kcap(c), Cap::Round)) || props.dash_cap == Some(StrokeCap::Square);
+    let pattern = width::dash_pattern(props).map(|p| p.into_iter().map(|d| if dots && d == 0.0 { 1e-3 } else { d }).collect::<Vec<_>>());
+    pattern.filter(|p| width::dashes_fit(path.perimeter(1.0) + subpaths * p.iter().sum::<f64>(), p))
 }
 
 /// The painted stroke area of a shape as a fill path (local coordinates). `closed` says whether the
@@ -452,6 +462,10 @@ pub fn stroke_outline_of(path: &BezPath, props: &StrokeProps, closed_shape: bool
     };
     let w = props.weight;
     let align = if closed_shape { props.align } else { StrokeAlign::Center };
+    // A brush draws the points' own caps and joins itself, an arrow cap of a point's own on any
+    // open run (also in a network with filled areas, which strokes as a closed shape).
+    let marks = net.filter(|_| props.brush.is_some()).and_then(brush::Marks::new);
+    let brush_heads = marks.as_ref().and_then(|m| m.arrowheads(w, props, !closed_shape));
     // A network with lines that are not its fill's outline: only the outline is aligned.
     let styled = net.and_then(|n| points::Styled::new(n, props));
     if align != StrokeAlign::Center
@@ -460,11 +474,13 @@ pub fn stroke_outline_of(path: &BezPath, props: &StrokeProps, closed_shape: bool
         // Its open runs still end at their points' own arrows (only closed shapes are aligned).
         if let Some(st) = styled.as_ref() {
             out = with_heads(out, st.arrowheads(w, props, false), true);
+        } else if let Some(heads) = brush_heads {
+            out = with_heads(out, heads, true);
         }
         return out;
     }
     // Centred at `width` (twice the weight for Inside/Outside, which clip half of it away).
-    let centred = |width: f64| centred(path, styled.as_ref(), width, props);
+    let centred = |width: f64| centred(path, styled.as_ref(), marks.as_ref(), width, props);
     // Inside/Outside clip against the shape's own fill, so an even-odd shape's holes stay holes.
     let even_odd = net.is_some_and(|n| n.regions.iter().any(|r| r.winding == WindingRule::EvenOdd));
     let clip = |s: BezPath, op: linesweeper::BinaryOp| clip(s, path, even_odd, op);
@@ -476,6 +492,8 @@ pub fn stroke_outline_of(path: &BezPath, props: &StrokeProps, closed_shape: bool
     // A closed shape's open runs (lines beside a filled loop) still end at their points' own arrows.
     if let Some(st) = styled.as_ref() {
         out = with_heads(out, st.arrowheads(w, props, !closed_shape), align != StrokeAlign::Center);
+    } else if let Some(heads) = brush_heads {
+        out = with_heads(out, heads, align != StrokeAlign::Center);
     } else if !closed_shape {
         for (at_end, cap) in [(false, props.cap_start), (true, props.cap_end)] {
             if cap.is_arrow()
@@ -504,11 +522,11 @@ fn with_heads(stroke: BezPath, heads: BezPath, even_odd: bool) -> BezPath {
 }
 
 /// The stroke of `path` on its centre at `width`: with the points' own caps and joins (`styled`),
-/// a brush or a width profile when it has one.
-fn centred(path: &BezPath, styled: Option<&points::Styled>, width: f64, props: &StrokeProps) -> BezPath {
+/// a brush (with the points' own caps and joins, `marks`) or a width profile when it has one.
+fn centred(path: &BezPath, styled: Option<&points::Styled>, marks: Option<&brush::Marks>, width: f64, props: &StrokeProps) -> BezPath {
     match (styled, &props.brush, props.profile()) {
-        (Some(st), ..) => st.outline(width, props),
-        (None, Some(b), _) => brush::outline(path, width, props, b).unwrap_or_else(|| stroke_center(path, width, props)),
+        (Some(st), ..) => st.outline(path, width, props),
+        (None, Some(b), _) => brush::outline_marked(path, width, props, b, marks).unwrap_or_else(|| stroke_center(path, width, props)),
         (None, None, Some(p)) => width::variable_outline(path, width, props, p).unwrap_or_else(|| stroke_center(path, width, props)),
         (None, None, None) => stroke_center(path, width, props),
     }

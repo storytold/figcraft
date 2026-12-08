@@ -184,7 +184,8 @@ pub struct StrokeRun {
     pub end: usize,
     pub closed: bool,
     /// The points it passes through in order, from `start` to `end` (a closed run's `start` again
-    /// at the end).
+    /// at the end): `points[i]` starts its `i`th segment. Points on top of each other stay apart
+    /// here, as the path alone can't keep them.
     pub points: Vec<usize>,
 }
 
@@ -715,11 +716,8 @@ impl VectorNetwork {
     /// The stroke path: segments chained into maximal open runs (vertices of degree 2 continue a
     /// run); closed loops come out closed.
     pub fn stroke_path(&self) -> BezPath {
-        if let Some(r) = self.rounded() {
-            return r.stroke_path();
-        }
         let mut path = BezPath::new();
-        for run in self.runs(&|_| false) {
+        for run in self.stroke_path_runs() {
             path.extend(run.path.elements().iter().copied());
         }
         path
