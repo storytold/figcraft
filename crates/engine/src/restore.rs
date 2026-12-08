@@ -357,6 +357,15 @@ impl Session {
         self.active = active.and_then(|a| self.docs.iter().position(|d| d.uid == a)).unwrap_or(self.active.min(last));
     }
 
+    /// Tab `uid` closed: when it was an online file that couldn't be reached, it is forgotten, and
+    /// a Try again on its way is called off at once (the file mustn't open after all).
+    pub(crate) fn restore_closed(&mut self, uid: u64) {
+        let Some(k) = self.restore.unreachable.iter().position(|u| u.uid == uid) else { return };
+        if let Some(session) = self.restore.unreachable.remove(k).session {
+            self.live.end(session);
+        }
+    }
+
     /// Open a tab for online file `tab`, whose server couldn't be reached (`reason`): an empty
     /// document named after the file, which can't be edited, last among the tabs. Its uid.
     fn unreachable_tab(&mut self, tab: &SavedTab, reason: String) -> u64 {
@@ -434,6 +443,10 @@ impl Session {
                 Some((Some(uid), _)) if self.docs.iter().any(|d| d.uid == uid) => {
                     if open {
                         self.replace_tab(u.uid, uid);
+                        // Files still on their way that were to follow the tab follow the file.
+                        for p in self.restore.pending.iter_mut().filter(|p| p.after == Some(u.uid)) {
+                            p.after = Some(uid);
+                        }
                         if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) {
                             show(ds, &u.tab);
                         }

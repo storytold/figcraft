@@ -490,10 +490,52 @@ fn closing_an_unreachable_tab_forgets_it_and_calls_off_its_join() {
     script.lock().unwrap().refuse = None;
     let session = s.execute("session.retry", &json!({})).unwrap()["session"].as_u64().unwrap();
     s.execute("file.close", &json!({"index": 0})).unwrap();
-    assert!(s.restore_arrivals().is_empty());
-    assert!(s.live.get(session).is_none());
+    assert!(s.live.get(session).is_none(), "called off as the tab closes");
     assert_eq!(s.restore.unreachable_tabs().count(), 0);
+    // The server answers that join before anything else looks at the restore: the file doesn't open.
+    arrive(&script, session, "f1");
+    s.live_poll();
+    assert!(s.restore_arrivals().is_empty());
+    assert!(s.docs.is_empty(), "closing the tab forgot it");
     assert!(saved(&s).is_empty());
+}
+
+#[test]
+fn a_file_try_again_joins_keeps_the_restored_files_after_it_in_their_places() {
+    // A, f1, f2, B: f1's server refuses, and f2 is still on its way when Try again brings f1.
+    let (dir, paths) = files("retry-order", &["A", "B"]);
+    let online = |file: &str| SavedTab { server: Some(SERVER.into()), file: Some(file.into()), ..SavedTab::default() };
+    let mut s = run_with(SavedSession { windows: vec![window(vec![tab(&paths[0]), online("f1"), online("f2"), tab(&paths[1])], 0)] });
+    s.prefs.online_files = serde_json::from_value::<Prefs>(json!({"online_files": [record("f1"), record("f2")]})).unwrap().online_files;
+    let script = Arc::new(Mutex::new(Script::default()));
+    s.live.install(Box::new(Link(script.clone())));
+    s.execute("session.restore", &json!({})).unwrap();
+    let f2 = script.lock().unwrap().joined[1].0;
+    let first = script.lock().unwrap().joined[0].0;
+    script.lock().unwrap().events.push((first, Event::Status(Status::Failed { reason: "the server refused the connection".into() })));
+    s.live_poll();
+    assert_eq!(s.restore_arrivals().len(), 1);
+    let name = |t: SavedTab| t.file.or(t.path.map(|p| p.rsplit(['/', '\\']).next().unwrap().to_string())).unwrap();
+    // The session saved meanwhile: the open tabs with those on their way in their places.
+    let snapshot = |s: &Session| {
+        let open = s.docs.iter().map(|d| (d.uid, s.saved_tab(d).unwrap())).collect();
+        s.restore.with_joining(open, |k| k == 0).0.into_iter().map(name).collect::<Vec<_>>()
+    };
+    assert_eq!(snapshot(&s), ["A.figcraft", "f1", "f2", "B.figcraft"]);
+
+    // Try again brings f1 while f2 is still on its way: f2 keeps its place after it.
+    let i = s.docs.iter().position(|d| s.restore.unreachable(d.uid).is_some()).unwrap();
+    let retry = s.execute("session.retry", &json!({"index": i})).unwrap()["session"].as_u64().unwrap();
+    arrive(&script, retry, "f1");
+    s.live_poll();
+    assert_eq!(s.restore_arrivals().len(), 1);
+    assert_eq!(saved(&s), ["A.figcraft", "f1", "B.figcraft"]);
+    assert_eq!(snapshot(&s), ["A.figcraft", "f1", "f2", "B.figcraft"], "in a session saved meanwhile");
+    arrive(&script, f2, "f2");
+    s.live_poll();
+    assert_eq!(s.restore_arrivals().len(), 1);
+    assert_eq!(saved(&s), ["A.figcraft", "f1", "f2", "B.figcraft"], "where it was left");
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
