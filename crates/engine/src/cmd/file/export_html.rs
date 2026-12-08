@@ -4,7 +4,9 @@
 //! own back and forward buttons and the "Back" action walk the screens shown. A navigate link's
 //! transition plays as CSS transitions on the two screens' images; going back plays it reversed.
 //! A screen bigger than its device's screen, or with content past its edges on an axis its
-//! overflow scrolls, scrolls inside a box the size of what the player shows of it.
+//! overflow scrolls, scrolls inside a box the size of what the player shows of it. Its fixed and
+//! sticky layers are images of their own over that box: fixed ones stay put, sticky ones stop at
+//! its edge.
 //! Mouse enter and mouse leave follow their link when the pointer enters or leaves the hotspot;
 //! while hovering shows its screen over the current one until the pointer leaves the hotspot's
 //! place, without a history entry.
@@ -13,6 +15,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use figcraft_doc::proto::{Action, Device, Direction, Easing, Interaction, Overflow, ScrollPosition, Transition, Trigger};
+use figcraft_doc::{Constraints, HConstraint, VConstraint};
 use figcraft_geom::Rect;
 
 use super::export::export_bytes_with;
@@ -167,6 +170,89 @@ enum Link {
     Url { url: String, new_tab: bool },
 }
 
+/// A fixed or sticky layer of a scrolling screen, drawn as an image of its own: where it is on the
+/// page (`bounds`, its geometry, places it as the player does; `paint`, what it draws with its
+/// shadows and strokes, is what its image covers), how it keeps to the screen's edges, and the
+/// links in it. A sticky layer also keeps the scrolling layers above it in the frame (`above`, up
+/// to the next sticky layer) and their image and links, so they still draw over it.
+struct Pinned {
+    layer: NodeId,
+    at: ScrollPosition,
+    bounds: Rect,
+    paint: Rect,
+    img: String,
+    constraints: Constraints,
+    links: String,
+    above: Vec<NodeId>,
+    above_img: String,
+    above_links: String,
+}
+
+/// Where a hotspot's link goes in a scrolling screen: into the content below every sticky layer,
+/// into a fixed or sticky layer, or among the scrolling layers above a sticky one.
+#[derive(Clone, Copy)]
+enum Holder {
+    Content,
+    Layer(usize),
+    Above(usize),
+}
+
+/// The fixed and sticky layers of scrolling `frame` (its direct children, as in the player), each
+/// drawn alone at `scale`, and the images of the scrolling layers above each sticky one (the whole
+/// frame's size, without its own fills, strokes and effects). Leaves them all hidden in `doc`, so
+/// the frame's image is the content under every sticky layer and nothing shows twice.
+fn pin_layers(doc: &mut Document, frame: NodeId, scale: f64) -> Result<Vec<Pinned>> {
+    let children = doc.get(frame)?.children.clone();
+    // Without the bounding box, an image covers what the layer paints: its shadow too.
+    let painted = ExportSetting { format: ExportFormat::Png, ..Default::default() };
+    let png_img = |alt: &str, png: Vec<u8>, class: &str| {
+        format!("<img{class} alt=\"{}\" src=\"data:image/png;base64,{}\">", attr_escape(alt), base64::engine::general_purpose::STANDARD.encode(png))
+    };
+    let mut layers: Vec<Pinned> = Vec::new();
+    for &c in &children {
+        let Some(n) = doc.node(c).filter(|n| n.visible) else { continue };
+        if n.scroll_position == ScrollPosition::Scrolls {
+            if let Some(p) = layers.iter_mut().rev().find(|p| p.at == ScrollPosition::Sticky) {
+                p.above.push(c);
+            }
+            continue;
+        }
+        let (at, constraints, name) = (n.scroll_position, n.constraints, n.name.clone());
+        let Some(bounds) = doc.world_bounds(c).filter(|b| b.width() > 0.0 && b.height() > 0.0) else { continue };
+        let Some(paint) = super::export::export_area(doc, &[c], &painted).filter(|b| b.width() > 0.0 && b.height() > 0.0) else { continue };
+        let img = png_img(&name, export_bytes_with(doc, &[c], &painted, scale)?, "");
+        let (links, above, above_img, above_links) = (String::new(), Vec::new(), String::new(), String::new());
+        layers.push(Pinned { layer: c, at, bounds, paint, img, constraints, links, above, above_img, above_links });
+    }
+    for p in &layers {
+        doc.get_mut(p.layer)?.visible = false;
+    }
+    // The scrolling layers above each sticky one: the frame with only them showing, without its own
+    // paint (under the content's image).
+    let whole = ExportSetting { format: ExportFormat::Png, include_bounding_box: true, ..Default::default() };
+    let shown: Vec<(NodeId, bool)> = children.iter().map(|c| (*c, doc.node(*c).is_some_and(|n| n.visible))).collect();
+    let n = doc.get(frame)?;
+    let own_paint = (n.fills.clone(), n.strokes.clone(), n.effects.clone());
+    for k in 0..layers.len() {
+        if layers[k].above.is_empty() {
+            continue;
+        }
+        for &(c, vis) in &shown {
+            doc.get_mut(c)?.visible = vis && layers[k].above.contains(&c);
+        }
+        let n = doc.get_mut(frame)?;
+        (n.fills, n.strokes, n.effects) = (Vec::new(), Vec::new(), Vec::new());
+        layers[k].above_img = png_img("", export_bytes_with(doc, &[frame], &whole, scale)?, " class=\"o\"");
+    }
+    // The content under every sticky layer.
+    for &(c, vis) in &shown {
+        doc.get_mut(c)?.visible = vis && !layers.iter().any(|p| p.above.contains(&c));
+    }
+    let n = doc.get_mut(frame)?;
+    (n.fills, n.strokes, n.effects) = own_paint;
+    Ok(layers)
+}
+
 /// The HTML for every visible top-level frame of `page`, starting at its first flow (else its first
 /// frame), and what the export left out. Errors when the page has no visible frames.
 fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<String>)> {
@@ -217,17 +303,19 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
         // A scrolling screen shows `view` of its content: the frame grows to the content, so its
         // image and hotspots cover all of it, and the box it scrolls in has the size of `view`.
         let scroll = scroll_area(&doc, frame, device.as_ref());
+        // The frame's own size: fixed layers keep to the edges of the part of it a screen shows.
+        let own = (doc.get(frame)?.width, doc.get(frame)?.height);
+        // A scrolling screen's fixed and sticky layers, each as an image of its own over the content.
         if let Some((_, (cw, ch))) = scroll {
-            let pinned = |c: &NodeId| doc.node(*c).is_some_and(|c| c.visible && c.scroll_position != ScrollPosition::Scrolls);
-            if doc.get(frame)?.children.iter().any(pinned) {
-                left_out.insert("fixed and sticky layers (they scroll with the screen)".into());
-            }
             let n = doc.get_mut(frame)?;
             (n.width, n.height) = (cw, ch);
             area = doc.world_bounds(frame).unwrap_or(area);
         }
         let setting = ExportSetting { format: ExportFormat::Png, include_bounding_box: true, ..Default::default() };
-        let png = export_bytes_with(&doc, &[frame], &setting, (MAX_SIDE / area.width().max(area.height())).min(2.0))?;
+        let scale = (MAX_SIDE / area.width().max(area.height())).min(2.0);
+        let hot = crate::proto_run::hotspots(&doc, frame);
+        let mut layers = if scroll.is_some() { pin_layers(&mut doc, frame, scale)? } else { Vec::new() };
+        let png = export_bytes_with(&doc, &[frame], &setting, scale)?;
         let name = attr_escape(&doc.get(frame)?.name);
         let (w, h) = (area.width(), area.height());
         let (vw, vh) = scroll.map_or((w, h), |(view, _)| view);
@@ -258,60 +346,37 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
         } else {
             let _ = write!(s, "{img} class=\"m\">");
         }
-        for (node, r) in crate::proto_run::hotspots(&doc, frame) {
+        for (node, r) in hot {
+            // A link in a fixed or sticky layer goes with that layer's image, one in a layer above a
+            // sticky one with that layer's image (so it stays above the sticky one's links).
+            let holder = holder_of(&doc, frame, node, &layers);
             // Layers past the image (a frame that doesn't clip its content) have nothing drawn
             // there: their links stay inside the image, so they don't stretch what scrolls.
-            let r = r.intersect(area);
+            let within = if let Holder::Layer(o) = holder { layers[o].paint } else { area };
+            let r = r.intersect(within);
             if !(r.width() > 0.0 && r.height() > 0.0) {
                 continue;
             }
-            let links = links_of(&doc, node, &index, &mut left_out);
-            if links.is_empty() {
-                continue;
-            }
-            let mut attrs = String::new();
-            for (on, link) in &links {
-                let name = on.attr();
-                let _ = match (on, link) {
-                    // A click is a link, with its transition classes.
-                    (On::Click, link) => write!(attrs, " {}", link_attrs(link, &groups, &mut motions)),
-                    (_, Link::Screen(j, ..)) => write!(attrs, " data-{name}=\"#s{j}\""),
-                    (_, Link::Back) => write!(attrs, " data-{name}=\"back\""),
-                    (_, Link::Url { url, new_tab }) => {
-                        write!(attrs, " data-{name}=\"{}\"{}", attr_escape(url), if *new_tab { format!(" data-{name}-blank") } else { String::new() })
-                    }
-                };
-                // A pointer link's transition and its reverse: `data-enter-t` and so on. While
-                // hovering shows at once.
-                if let Link::Screen(_, (tr, ms, easing), section) = *link
-                    && *on != On::Click
-                {
-                    if matches!(on, On::Enter | On::Leave) {
-                        for (attr, tr) in [("t", tr), ("r", tr.reversed())] {
-                            if tr != Transition::Instant {
-                                let _ = write!(attrs, " data-{name}-{attr}=\"{}\"", motion_class(&mut motions, tr, ms, easing));
-                            }
-                        }
-                    }
-                    // The section it goes to, as a click's `data-g`.
-                    if let Some(g) = section.and_then(|g| groups.get(&g)) {
-                        let _ = write!(attrs, " data-{name}-g=\"{g}\"");
-                    }
-                }
-            }
-            let pct = |v: f64, of: f64| v / of * 100.0;
+            let Some(tag) = link_tag(&doc, node, &index, &groups, &mut motions, &mut left_out)? else { continue };
+            let out = match holder {
+                Holder::Layer(o) => &mut layers[o].links,
+                Holder::Above(o) => &mut layers[o].above_links,
+                Holder::Content => &mut s,
+            };
             let _ = write!(
-                s,
-                "<a{attrs} aria-label=\"{}\" style=\"left:{:.3}%;top:{:.3}%;width:{:.3}%;height:{:.3}%\"></a>",
-                attr_escape(&doc.get(node)?.name),
-                pct(r.x0 - area.x0, w),
-                pct(r.y0 - area.y0, h),
-                pct(r.width(), w),
-                pct(r.height(), h)
+                out,
+                "{tag} style=\"left:{:.3}%;top:{:.3}%;width:{:.3}%;height:{:.3}%\"></a>",
+                pct(r.x0 - within.x0, within.width()),
+                pct(r.y0 - within.y0, within.height()),
+                pct(r.width(), within.width()),
+                pct(r.height(), within.height())
             );
         }
+        sticky_html(&mut s, &layers, area, (vw, vh));
         if scroll.is_some() {
-            s.push_str("</div></div>");
+            s.push_str("</div>");
+            fixed_html(&mut s, &layers, area, (vw, vh), own);
+            s.push_str("</div>");
         }
         // After delay: a hidden link the script follows once the screen has shown for its delay. A
         // web link carries its address, shown when the browser blocks the tab the delay opens (on
@@ -335,7 +400,8 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
          html,body{{margin:0;height:100%}}body{{display:flex;align-items:center;justify-content:center;overflow:hidden;background:{}}}\
          .s{{display:none;position:relative;flex:none}}.s:target,.start{{display:block}}.s:target~.start{{display:none}}\
          .s img{{display:block;width:100%;height:100%}}body.h .s{{display:none!important}}body.h .s.hov{{display:block!important}}.s a{{position:absolute}}.s a:not([href]){{pointer-events:none}}\
-         .v{{width:100%;height:100%}}.c{{position:relative}}.s a:focus-visible{{outline:2px solid #0d99ff;outline-offset:2px}}.v:focus-visible{{outline:2px solid #0d99ff;outline-offset:-2px}}\
+         .v{{width:100%;height:100%;container-type:size}}.c{{position:relative}}\
+         .k{{position:absolute;pointer-events:none}}.k>div{{position:sticky}}.f{{position:sticky;left:0;bottom:0;height:0;pointer-events:none}}.f>div{{position:absolute}}.k a,.f a{{pointer-events:auto}}.c>.o{{position:absolute;left:0;top:0;pointer-events:none}}.s a:focus-visible{{outline:2px solid #0d99ff;outline-offset:2px}}.v:focus-visible{{outline:2px solid #0d99ff;outline-offset:-2px}}\
          .s a.late{{left:50%;bottom:12px;transform:translateX(-50%);max-width:90%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;\
          padding:8px 12px;border-radius:6px;background:#fff;color:#000;box-shadow:0 1px 4px #0006;font:13px system-ui,sans-serif}}\
          .s.out{{display:block!important;position:absolute;pointer-events:none;clip-path:var(--clip,none)}}.s.in{{overflow:hidden;z-index:1}}\
@@ -345,6 +411,152 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
         background.to_css_hex()
     );
     Ok((html, frames.len(), left_out.into_iter().collect()))
+}
+
+/// Percent of `of`.
+fn pct(v: f64, of: f64) -> f64 {
+    v / of * 100.0
+}
+
+/// The sticky `layers` of a screen whose content fills `area` and scrolls in a box of `view`
+/// (page units), written into the content. A sticky layer scrolls with the content until it
+/// reaches the box's edge on an axis that scrolls, then stays there to the end, as in the player.
+/// Its own box (CSS `position: sticky`) sits in one reaching from its place to the content's end,
+/// the room it can stick in; a layer that starts before the content's edge just scrolls on that
+/// axis. Its image covers what it paints (a shadow too), and it stops where its own edge, not its
+/// shadow's, meets the box's. It keeps its place among the scrolling layers, as in the player: the
+/// ones above it in the frame follow it as one image over the content, with their links.
+fn sticky_html(s: &mut String, layers: &[Pinned], area: Rect, (vw, vh): (f64, f64)) {
+    let (w, h) = (area.width(), area.height());
+    let (sx, sy) = (w > vw, h > vh);
+    for p in layers.iter().filter(|p| p.at == ScrollPosition::Sticky) {
+        let (b, pt) = (p.bounds, p.paint);
+        let (x, y) = (pt.x0 - area.x0, pt.y0 - area.y0);
+        let room_w = if sx { (w - x).max(pt.width()) } else { pt.width() };
+        let _ = write!(
+            s,
+            "<div class=\"k\" style=\"left:{}%;top:{}%;{};{}\"><div style=\"{}{}width:{}%;aspect-ratio:{:.2}/{:.2}\">{}{}</div></div>",
+            num(pct(x, w)),
+            num(pct(y, h)),
+            if sx { "right:0".to_string() } else { format!("width:{}%", num(pct(pt.width(), w))) },
+            if sy { "bottom:0".to_string() } else { format!("height:{}%", num(pct(pt.height(), h))) },
+            if sy && b.y0 >= area.y0 { format!("top:{}%;", num(pct(pt.y0 - b.y0, vh))) } else { String::new() },
+            if sx && b.x0 >= area.x0 { format!("left:{}%;", num(pct(pt.x0 - b.x0, vw))) } else { String::new() },
+            num(pct(pt.width(), room_w)),
+            pt.width(),
+            pt.height(),
+            p.img,
+            p.links
+        );
+        if !p.above_img.is_empty() {
+            s.push_str(&p.above_img);
+            s.push_str(&p.above_links);
+        }
+    }
+}
+
+/// Where the link of hotspot `node` in scrolling `frame` goes, by the frame's child it is in.
+fn holder_of(doc: &Document, frame: NodeId, node: NodeId, layers: &[Pinned]) -> Holder {
+    let Some(child) = std::iter::once(node).chain(doc.ancestors(node)).find(|a| doc.node(*a).and_then(|n| n.parent) == Some(frame)) else {
+        return Holder::Content;
+    };
+    for (o, p) in layers.iter().enumerate() {
+        if p.layer == child {
+            return Holder::Layer(o);
+        }
+        if p.above.contains(&child) {
+            return Holder::Above(o);
+        }
+    }
+    Holder::Content
+}
+
+/// The fixed `layers` of a screen whose content fills `area` and scrolls in a box of `view`, the
+/// frame's `own` size before it grew to its content, written into the box after the content.
+/// Fixed layers stay put on the screen while the content scrolls under them, and draw above it
+/// (and above sticky layers), as in the player: they follow their constraints to the edges of the
+/// part of the frame the screen shows.
+///
+/// They hang from an empty sticky line (`.f`) held to the bottom-left of the part of the box the
+/// content shows in, so the browser's scrollbars stay clear and visible, and they move with the box
+/// in a transition. `--u`, one page unit, is the content's own scale (the box's room across, or
+/// down for content that scrolls only sideways, as the content is sized; `cqw` and `cqh` are that
+/// room), so they line up with the content even where a scrollbar takes some of the box. A layer
+/// keeps to the edge its constraint names: its distance from that edge is in page units.
+fn fixed_html(s: &mut String, layers: &[Pinned], area: Rect, (vw, vh): (f64, f64), own: (f64, f64)) {
+    let fixed: Vec<&Pinned> = layers.iter().filter(|p| p.at == ScrollPosition::Fixed).collect();
+    if fixed.is_empty() {
+        return;
+    }
+    let unit = if area.height() > vh { format!("100cqw/{}", num(vw)) } else { format!("100cqh/{}", num(vh)) };
+    let _ = write!(s, "<div class=\"f\" style=\"--u:calc({unit})\">");
+    let (dw, dh) = (vw - own.0, vh - own.1);
+    let u = |v: f64| format!("var(--u)*{}", num(v));
+    for p in fixed {
+        let b = p.paint;
+        let (pw, ph) = (b.width(), b.height());
+        let (x, y) = (b.x0 - area.x0, b.y0 - area.y0);
+        let left = match p.constraints.horizontal {
+            HConstraint::Right => format!("right:calc({})", u(vw - (x + dw) - pw)),
+            HConstraint::Center => format!("left:calc(50% + {})", u(x + dw / 2.0 - vw / 2.0)),
+            _ => format!("left:calc({})", u(x)),
+        };
+        // From the line at the bottom of the box.
+        let top = match p.constraints.vertical {
+            VConstraint::Bottom => format!("top:calc({})", u(y + dh - vh)),
+            VConstraint::Center => format!("top:calc({} - 50cqh)", u(y + dh / 2.0 - vh / 2.0)),
+            _ => format!("top:calc({} - 100cqh)", u(y)),
+        };
+        let _ = write!(s, "<div style=\"{left};{top};width:calc({});height:calc({})\">{}{}</div>", u(pw), u(ph), p.img, p.links);
+    }
+    s.push_str("</div>");
+}
+
+/// The start of the `<a` tag that holds the links hotspot `node` makes, up to its place and the
+/// closing `></a>`; None when it makes none.
+fn link_tag(
+    doc: &Document,
+    node: NodeId,
+    index: &HashMap<NodeId, usize>,
+    groups: &HashMap<NodeId, usize>,
+    motions: &mut Vec<(String, String)>,
+    left_out: &mut BTreeSet<String>,
+) -> Result<Option<String>> {
+    let links = links_of(doc, node, index, left_out);
+    if links.is_empty() {
+        return Ok(None);
+    }
+    let mut attrs = String::new();
+    for (on, link) in &links {
+        let name = on.attr();
+        let _ = match (on, link) {
+            // A click is a link, with its transition classes.
+            (On::Click, link) => write!(attrs, " {}", link_attrs(link, groups, motions)),
+            (_, Link::Screen(j, ..)) => write!(attrs, " data-{name}=\"#s{j}\""),
+            (_, Link::Back) => write!(attrs, " data-{name}=\"back\""),
+            (_, Link::Url { url, new_tab }) => {
+                write!(attrs, " data-{name}=\"{}\"{}", attr_escape(url), if *new_tab { format!(" data-{name}-blank") } else { String::new() })
+            }
+        };
+        // A pointer link's transition and its reverse: `data-enter-t` and so on. While hovering
+        // shows at once.
+        if let Link::Screen(_, (tr, ms, easing), section) = *link
+            && *on != On::Click
+        {
+            if matches!(on, On::Enter | On::Leave) {
+                for (attr, tr) in [("t", tr), ("r", tr.reversed())] {
+                    if tr != Transition::Instant {
+                        let _ = write!(attrs, " data-{name}-{attr}=\"{}\"", motion_class(motions, tr, ms, easing));
+                    }
+                }
+            }
+            // The section it goes to, as a click's `data-g`.
+            if let Some(g) = section.and_then(|g| groups.get(&g)) {
+                let _ = write!(attrs, " data-{name}-g=\"{g}\"");
+            }
+        }
+    }
+    Ok(Some(format!("<a{attrs} aria-label=\"{}\"", attr_escape(&doc.get(node)?.name))))
 }
 
 /// The `href` (and `target`) attributes of a link, and a screen link's transition classes forward
