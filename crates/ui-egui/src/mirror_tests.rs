@@ -504,3 +504,165 @@ fn mirrored_assets_rows_end_on_the_left() {
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_dir(&dir);
 }
+
+/// A file with a red rectangle selected and one recent colour; with `image`, an image fill over
+/// it. The colour picker open on its top fill, mirrored or not.
+fn picker_ui(mirrored: bool, image: bool) -> Ui {
+    use base64::Engine as _;
+    let mut s = Session::new();
+    let r = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100, "props": {"fill": "#FF0000"}})).unwrap();
+    let id = figcraft_doc::NodeId(r["id"].as_u64().unwrap());
+    if image {
+        let png = image::RgbaImage::from_pixel(8, 4, image::Rgba([200, 0, 0, 255]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        png.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes.into_inner());
+        s.execute("image.place", &json!({"data": data, "target": id, "mode": "fit"})).unwrap();
+    }
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.recent_colors.push(figcraft_color::Color::from_hex("#00FF00").unwrap());
+    let mut u = Ui::new(s);
+    u.app.ui.mirrored = mirrored;
+    u.app.ui.picker = Some(crate::colorpicker::PickerTarget::Paint { fills: true, index: usize::from(image), ids: vec![id] });
+    for _ in 0..4 {
+        u.frame(vec![]);
+    }
+    u
+}
+
+/// One accessible control inside a popover: its role, name and value, and where it is, measured
+/// from the popover's start edge (its left, or its right when mirrored) and from its top.
+type Placed = (String, (f32, f32), (f32, f32));
+
+/// Every accessible control inside the popover `area` (bar its title row), in a stable order.
+/// Left out: the window's own buttons that happen to be under the popover, and text runs (each
+/// repeats a label's place, a fraction of a point off where it is right-aligned). A number field
+/// is placed by its field: its text box is inset 6 from the field's left in either direction, as
+/// in the Design panel's fields.
+fn placed_in(u: &mut Ui, area: egui::Id) -> (egui::Rect, Vec<Placed>) {
+    use egui::accesskit::Role;
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let out = u.frame_output(vec![]);
+    let rect = u.ctx.memory(|m| m.area_rect(area)).expect("the popover is open");
+    let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    let round = |v: f32| (v * 2.0).round() / 2.0;
+    let mut placed: Vec<Placed> = nodes
+        .iter()
+        .map(|(_, n)| n)
+        .filter_map(|n| {
+            let b = n.bounds()?;
+            let (mut x0, x1, y0, y1) = (b.x0 as f32, b.x1 as f32, b.y0 as f32, b.y1 as f32);
+            let inside = x0 >= rect.min.x && x1 <= rect.max.x && y0 >= rect.min.y + 40.0 && y1 <= rect.max.y;
+            // The popover's own frame and whatever spans it.
+            let whole = x1 - x0 >= rect.width() - 1.0;
+            let window = matches!(n.label(), Some("Help and resources" | "Inspect"));
+            if !inside || whole || window || n.role() == Role::TextRun || (n.label().is_none() && n.value().is_none()) {
+                return None;
+            }
+            if n.role() == Role::SpinButton {
+                x0 -= 6.0;
+            }
+            let (a, z) = if u.app.ui.mirrored { (rect.max.x - x1, rect.max.x - x0) } else { (x0 - rect.min.x, x1 - rect.min.x) };
+            let key = format!("{:?} {:?} {:?}", n.role(), n.label(), n.value());
+            Some((key, (round(a), round(z)), (round(y0 - rect.min.y), round(y1 - rect.min.y))))
+        })
+        .collect();
+    placed.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    (rect, placed)
+}
+
+/// Where the control named `label` is, from the start edge.
+fn span_of(placed: &[Placed], label: &str) -> (f32, f32) {
+    placed.iter().find(|(k, ..)| k.contains(&format!("{label:?}"))).unwrap_or_else(|| panic!("no {label:?} in {placed:#?}")).1
+}
+
+/// The colour picker mirrors: with the window mirrored each of its controls (the paint-type tabs,
+/// the blend mode and colour model dropdowns, the value and opacity fields, the eyedropper, the
+/// recent swatches) is as far from the picker's right edge as it is from the left in English,
+/// so the tabs read from the right (Solid first); the hue strip still runs from red on the left.
+#[test]
+fn the_colour_picker_reads_from_the_right_when_mirrored() {
+    let mut english = picker_ui(false, false);
+    let (_, ltr) = placed_in(&mut english, crate::colorpicker::window_id());
+    let mut arabic = picker_ui(true, false);
+    let (rect, rtl) = placed_in(&mut arabic, crate::colorpicker::window_id());
+    for label in ["Solid", "Pattern", "Pick color (I)", "Hex"] {
+        span_of(&ltr, label);
+    }
+    assert_eq!(rtl, ltr, "mirrored, each control as far from the right edge as it is from the left in English");
+    // In English the tabs start with Solid on the left; mirrored, on the right.
+    assert!(span_of(&ltr, "Solid").0 < span_of(&ltr, "Pattern").0);
+    let eyedropper = span_of(&rtl, "Pick color (I)");
+    assert!(eyedropper.1 < rect.width() / 2.0, "the eyedropper at the right: {eyedropper:?}");
+    // The hue strip is a scale of values: red (hue 0) stays at its left end.
+    let shapes = crate::live_tests::flat(&arabic.frame_output(vec![]).shapes);
+    let hue = shapes
+        .iter()
+        .find_map(|s| match s {
+            egui::Shape::Mesh(m) if m.vertices.len() == 26 && rect.contains(m.vertices[0].pos) => Some(m.clone()),
+            _ => None,
+        })
+        .expect("the hue strip");
+    let (first, last) = (hue.vertices[0], hue.vertices[24]);
+    assert!(first.pos.x < last.pos.x, "hue 0 on the left");
+    assert!(first.color.r() > 200 && first.color.g() < 60 && first.color.b() < 60, "red at the left end: {:?}", first.color);
+}
+
+/// The Image tab's controls (Upload, the fill mode, Rotate, the presets and Reset) mirror too.
+#[test]
+fn the_colour_pickers_image_tab_reads_from_the_right_when_mirrored() {
+    let mut english = picker_ui(false, true);
+    let (_, ltr) = placed_in(&mut english, crate::colorpicker::window_id());
+    let mut arabic = picker_ui(true, true);
+    let (_, rtl) = placed_in(&mut arabic, crate::colorpicker::window_id());
+    for label in ["Upload from computer", "Rotate 90°", "Reset"] {
+        span_of(&ltr, label);
+    }
+    assert_eq!(rtl, ltr, "mirrored, each control as far from the right edge as it is from the left in English");
+}
+
+/// The fill's style picker lists paint styles and colour variables from the right when mirrored:
+/// its Create button at the left end, and each folder's, style's and variable's name starting as
+/// far from the right edge as it does from the left in English.
+#[test]
+fn the_paint_style_and_variable_lists_read_from_the_right_when_mirrored() {
+    let mut measured = Vec::new();
+    for mirrored in [false, true] {
+        let mut s = Session::new();
+        let r = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
+        s.execute("select.set", &json!({"ids": [r["id"]]})).unwrap();
+        s.execute("style.create", &json!({"type": "paint", "name": "Brand/Ocean", "value": "#0D99FF"})).unwrap();
+        s.execute("variable.createCollection", &json!({"name": "Tokens"})).unwrap();
+        s.execute("variable.create", &json!({"collection": "Tokens", "name": "accent", "type": "color", "value": "#FF8800"})).unwrap();
+        let mut u = Ui::new(s);
+        u.app.ui.mirrored = mirrored;
+        crate::style_picker::open_for_selection(&mut u.app, crate::style_picker::StyleSlot::Fill, None);
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        let (rect, placed) = placed_in(&mut u, egui::Id::unique("style_picker_area"));
+        let shapes = painted_shapes(&mut u);
+        let from_start = |r: egui::Rect| if mirrored { rect.max.x - r.max.x } else { r.min.x - rect.min.x };
+        // Where the text `s` is painted (its galley's own rectangle, which a right-aligned label
+        // offsets from its position).
+        let text = |s: &str| {
+            let r = shapes
+                .iter()
+                .find_map(|shape| match shape {
+                    egui::Shape::Text(t) if t.galley.text() == s => Some(t.galley.rect.translate(t.pos.to_vec2())),
+                    _ => None,
+                })
+                .filter(|r| rect.contains(r.center()))
+                .unwrap_or_else(|| panic!("no text {s:?} in the style picker"));
+            from_start(r)
+        };
+        let create = span_of(&placed, "Create style");
+        measured.push([create.0, create.1, text("Brand"), text("Ocean"), text("Tokens"), text("accent")]);
+    }
+    let (english, arabic) = (measured[0], measured[1]);
+    // Within a point: a label's text, right-aligned, can land on a half point.
+    let same = english.iter().zip(arabic).all(|(a, b)| (a - b).abs() <= 1.0);
+    assert!(same, "mirrored, each as far from the right edge as it is from the left in English: {english:?} and {arabic:?}");
+    assert!(english[0] > english[3], "Create at the row's end, past the names: {english:?}");
+}

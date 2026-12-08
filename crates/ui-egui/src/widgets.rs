@@ -1313,6 +1313,32 @@ pub fn flip_rect(rtl: bool, within: Rect, r: Rect) -> Rect {
     if rtl { Rect::from_x_y_ranges(flip_x(true, within, r.max.x)..=flip_x(true, within, r.min.x), r.y_range()) } else { r }
 }
 
+/// Text anchored at its start edge: its left, or its right when `rtl`.
+pub fn start_align(rtl: bool) -> Align2 {
+    if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER }
+}
+
+/// A row of controls `inset` in from the start edge, running from it: `ui.horizontal` from the
+/// left, or from right to left when mirrored.
+pub fn start_row<R>(ui: &mut Ui, inset: f32, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    let body = |ui: &mut Ui| {
+        ui.add_space(inset);
+        add(ui)
+    };
+    if rtl(ui) {
+        let size = vec2(ui.available_size_before_wrap().x, ui.spacing().interact_size.y);
+        ui.allocate_ui_with_layout(size, egui::Layout::right_to_left(egui::Align::Center), body)
+    } else {
+        ui.horizontal(body)
+    }
+}
+
+/// `add` (a label, a caption) in a top-down `ui`, at its start edge: as it is on the left, or on
+/// the right when mirrored.
+pub fn at_start<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    if rtl(ui) { ui.with_layout(egui::Layout::top_down(egui::Align::Max), add).inner } else { add(ui) }
+}
+
 /// A section header ("Fill", "Stroke"…) with optional right-side icon buttons; returns which
 /// button was clicked. `dim` greys the title (empty sections).
 pub fn section_header(ui: &mut Ui, title: &str, buttons: &[(Icon, &str)], dim: bool) -> Option<usize> {
