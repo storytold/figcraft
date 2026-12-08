@@ -356,11 +356,9 @@ pub(crate) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeI
     }
     let t = Tokens::get(ui.ctx());
     let ids = sel.to_vec();
-    // Regions selected in vector edit mode: their own fills (#1875); the fill commands edit those too.
-    let region_list = match sel {
-        [id] if fills => figcraft_engine::vectoredit::selected_region_fills(&app.session, *id),
-        _ => None,
-    };
+    // Regions selected in vector edit mode, in one edited layer or several: their own fills
+    // (#1875); the fill commands edit those too.
+    let region_list = if fills { figcraft_engine::vectoredit::selected_regions_fills(&app.session, sel) } else { None };
     // The fill style, a variable bound to the layer's fill and the image crop are the layer's:
     // they stay off a region's rows.
     let region = region_list.is_some();

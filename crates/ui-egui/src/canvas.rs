@@ -801,4 +801,7 @@ mod surround_tests;
 mod sharp_preview_tests;
 
 #[cfg(test)]
+mod region_multi_tests;
+
+#[cfg(test)]
 mod tab_switch_tests;

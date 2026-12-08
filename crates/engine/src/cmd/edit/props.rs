@@ -330,9 +330,9 @@ pub(super) fn reparent(s: &mut Session, p: &Value, cmd: &str, keep_order: bool) 
 
 /// The regions of a vector whose own fill stacks a fill command edits instead of the layer's: the
 /// `regions` named (with one target, a vector; indices into its network's regions), else the
-/// regions selected in vector edit mode when the one target is the layer being edited (#1875).
-/// None: the layer's.
-pub(crate) fn fill_regions(s: &Session, cmd: &str, p: &Value, ids: &[NodeId]) -> Result<Option<(NodeId, Vec<usize>)>> {
+/// regions selected in vector edit mode in each target that has some, when every target is an
+/// edited layer (several layers edited at once each have their own, #1875). None: the layers'.
+pub(crate) fn fill_regions(s: &Session, cmd: &str, p: &Value, ids: &[NodeId]) -> Result<Option<crate::vectoredit::RegionSets>> {
     let doc = s.doc()?;
     let region_count = |id: NodeId| match doc.node(id).map(|n| &n.kind) {
         Some(NodeKind::Vector { network }) => Some(network.regions.len()),
@@ -358,15 +358,9 @@ pub(crate) fn fill_regions(s: &Session, cmd: &str, p: &Value, ids: &[NodeId]) ->
         if regions.is_empty() {
             return Err(bad(cmd, "regions: at least one"));
         }
-        return Ok(Some((*id, regions)));
+        return Ok(Some(vec![(*id, regions)]));
     }
-    let [id] = ids else { return Ok(None) };
-    let Some(ve) = s.ds()?.vector_edit.as_ref().filter(|ve| ve.id == *id && !ve.regions.is_empty()) else { return Ok(None) };
-    let count = region_count(*id).unwrap_or(0);
-    let mut regions: Vec<usize> = ve.regions.iter().copied().filter(|r| *r < count).collect();
-    regions.sort_unstable();
-    regions.dedup();
-    Ok((!regions.is_empty()).then_some((*id, regions)))
+    Ok(crate::vectoredit::selected_regions(s, ids))
 }
 
 /// Runs `f` on the own fill stack of each of `regions` of vector `id` (a region without one
@@ -398,25 +392,27 @@ pub(super) fn paint_list(s: &mut Session, p: &Value, fills: bool, add: bool) -> 
     let index = if add || get(p, "index").is_none() { None } else { Some(req_index(cmd, p, "index")?) };
     // `replace`: the new paint takes the place of every paint (a mixed selection's + in the panel).
     let replace = add && boolean(p, "replace").unwrap_or(false);
-    if let Some((id, regions)) = fill_regions(s, cmd, p, &ids)?.filter(|_| fills) {
+    if let Some(sets) = fill_regions(s, cmd, p, &ids)?.filter(|_| fills) {
         let paint = match get(p, "paint").or_else(|| get(p, "color")) {
             Some(v) => Some(paint_of(v).ok_or_else(|| bad(cmd, "invalid paint"))?),
             None => None,
         };
-        edit_region_fills(s.doc_mut()?, id, &regions, |list| {
-            if add {
-                if replace {
-                    list.clear();
+        for (id, regions) in sets {
+            edit_region_fills(s.doc_mut()?, id, &regions, |list| {
+                if add {
+                    if replace {
+                        list.clear();
+                    }
+                    list.push(paint.clone().unwrap_or_else(|| figcraft_color::Paint::solid(figcraft_color::Color::DEFAULT_SHAPE)));
+                } else {
+                    let idx = index.unwrap_or(list.len().saturating_sub(1));
+                    if idx < list.len() {
+                        let _ = list.remove(idx);
+                    }
                 }
-                list.push(paint.clone().unwrap_or_else(|| figcraft_color::Paint::solid(figcraft_color::Color::DEFAULT_SHAPE)));
-            } else {
-                let idx = index.unwrap_or(list.len().saturating_sub(1));
-                if idx < list.len() {
-                    let _ = list.remove(idx);
-                }
-            }
-            Ok(())
-        })?;
+                Ok(())
+            })?;
+        }
         return ok();
     }
     let doc = s.doc_mut()?;
@@ -501,8 +497,7 @@ fn paint_set_in(s: &mut Session, p: &Value, fills: bool, to_regions: bool) -> Re
             slot.blend = b;
         }
     };
-    if let Some((id, regions)) = fill_regions(s, cmd, p, &ids)?.filter(|_| fills && to_regions) {
-        let (nw, nh) = s.doc().ok().and_then(|d| d.node(id)).map_or((100.0, 100.0), |n| (n.width, n.height));
+    if let Some(sets) = fill_regions(s, cmd, p, &ids)?.filter(|_| fills && to_regions) {
         let image_dims = s.doc().ok().and_then(|d| match &new_paint {
             Some(figcraft_color::Paint { kind: figcraft_color::PaintKind::Image(img), .. })
                 if img.scale_mode == figcraft_color::ImageScaleMode::Crop =>
@@ -511,38 +506,43 @@ fn paint_set_in(s: &mut Session, p: &Value, fills: bool, to_regions: bool) -> Re
             }
             _ => None,
         });
-        edit_region_fills(s.doc_mut()?, id, &regions, |list| {
-            if list.is_empty() {
-                list.push(figcraft_color::Paint::solid(figcraft_color::Color::DEFAULT_SHAPE));
-            }
-            let at = idx.unwrap_or(list.len().saturating_sub(1));
-            let Some(slot) = list.get_mut(at) else { return Err(bad(cmd, format!("no paint at index {at}"))) };
-            let old = slot.clone();
-            edit_slot(slot);
-            if let Some((iw, ih)) = image_dims
-                && let figcraft_color::PaintKind::Image(img) = &mut slot.kind
-                && img.scale_mode == figcraft_color::ImageScaleMode::Crop
-            {
-                match &old.kind {
-                    figcraft_color::PaintKind::Image(old_img) if old_img.image == img.image => {
-                        if old_img.rotation != img.rotation {
-                            img.crop = None;
-                            img.crop = Some(img.placement_crop(iw, ih, nw, nh));
-                        } else if img.crop.is_none() {
-                            img.crop = Some(old_img.placement_crop(iw, ih, nw, nh));
-                        } else if regions.len() > 1 && old_img.scale_mode == figcraft_color::ImageScaleMode::Crop {
-                            img.crop = old_img.crop;
+        // Several regions (in one layer or several) each keep their own crop of the same image.
+        let many = sets.iter().map(|(_, regions)| regions.len()).sum::<usize>() > 1;
+        for (id, regions) in sets {
+            let (nw, nh) = s.doc().ok().and_then(|d| d.node(id)).map_or((100.0, 100.0), |n| (n.width, n.height));
+            edit_region_fills(s.doc_mut()?, id, &regions, |list| {
+                if list.is_empty() {
+                    list.push(figcraft_color::Paint::solid(figcraft_color::Color::DEFAULT_SHAPE));
+                }
+                let at = idx.unwrap_or(list.len().saturating_sub(1));
+                let Some(slot) = list.get_mut(at) else { return Err(bad(cmd, format!("no paint at index {at}"))) };
+                let old = slot.clone();
+                edit_slot(slot);
+                if let Some((iw, ih)) = image_dims
+                    && let figcraft_color::PaintKind::Image(img) = &mut slot.kind
+                    && img.scale_mode == figcraft_color::ImageScaleMode::Crop
+                {
+                    match &old.kind {
+                        figcraft_color::PaintKind::Image(old_img) if old_img.image == img.image => {
+                            if old_img.rotation != img.rotation {
+                                img.crop = None;
+                                img.crop = Some(img.placement_crop(iw, ih, nw, nh));
+                            } else if img.crop.is_none() {
+                                img.crop = Some(old_img.placement_crop(iw, ih, nw, nh));
+                            } else if many && old_img.scale_mode == figcraft_color::ImageScaleMode::Crop {
+                                img.crop = old_img.crop;
+                            }
                         }
-                    }
-                    _ => {
-                        if img.crop.is_none() {
-                            img.crop = Some(img.placement_crop(iw, ih, nw, nh));
+                        _ => {
+                            if img.crop.is_none() {
+                                img.crop = Some(img.placement_crop(iw, ih, nw, nh));
+                            }
                         }
                     }
                 }
-            }
-            Ok(())
-        })?;
+                Ok(())
+            })?;
+        }
         return ok();
     }
     let image_dims = s.doc().ok().and_then(|d| match &new_paint {
@@ -601,14 +601,15 @@ fn paint_set_in(s: &mut Session, p: &Value, fills: bool, to_regions: bool) -> Re
 /// takes its node-wide settings (weight, alignment, sides, caps, joins, dashes) along.
 pub(super) fn paint_copy(s: &mut Session, p: &Value, fills: bool) -> Result<Value> {
     let cmd = if fills { "fill.copy" } else { "stroke.copy" };
-    let id = targets(s, p).first().copied().ok_or_else(|| bad(cmd, "select a layer"))?;
+    let ids = targets(s, p);
+    let id = ids.first().copied().ok_or_else(|| bad(cmd, "select a layer"))?;
     let at = opt_index(cmd, p, "index")?;
     let (paint, stroke) = {
         let doc = s.doc()?;
         let n = doc.get(id)?;
-        // Regions selected in vector edit mode: their own fills, as the Fill section lists them
-        // (#1875); a text's fills are what its characters show (#1856).
-        let regions = if fills { crate::vectoredit::selected_region_fills(s, id) } else { None };
+        // Regions selected in vector edit mode (in any of the edited layers): their own fills, as
+        // the Fill section lists them (#1875); a text's fills are what its characters show (#1856).
+        let regions = if fills { crate::vectoredit::selected_regions_fills(s, &ids) } else { None };
         let list: Vec<figcraft_color::Paint> = match regions {
             Some(Some(list)) => list,
             Some(None) => return Err(bad(cmd, "the selected regions' fills differ")),
