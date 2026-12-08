@@ -24,6 +24,40 @@ fn accent(h: &Harness) -> String {
     h.app.session.prefs.accent.clone()
 }
 
+// The presets and the hex field stay inside the dialog's 360 pt width, at the usual interface size
+// and at twice it.
+#[test]
+fn the_accent_controls_fit_the_preferences_width() {
+    for scale in [1.0, 2.0] {
+        let (mut h, _) = Harness::new();
+        h.app.session.execute("pref.uiScale", &serde_json::json!({"scale": scale})).unwrap();
+        let mut shapes = preferences(&mut h);
+        // At a larger size the dialog scrolls: down, a step at a time, until the hex field shows.
+        let over = text_center(&shapes, "Keep tool selected after use");
+        for _ in 0..20 {
+            if texts(&shapes).iter().any(|(t, _, _)| t == "Accent color (hex)") {
+                break;
+            }
+            let wheel = Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                source: egui::MouseWheelSource::Unknown,
+                delta: egui::vec2(0.0, -60.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: Modifiers::NONE,
+            };
+            h.frame(vec![Event::PointerMoved(over), wheel]);
+            shapes = h.frames(5);
+        }
+        let all = texts(&shapes);
+        let at = |s: &str| all.iter().find(|(t, _, _)| t == s).unwrap_or_else(|| panic!("{s} at {scale}x")).clone();
+        let left = at("Accent color").1.x;
+        for s in ["Green", "Blue", "Purple", "Orange", "Accent color (hex)", figcraft_engine::DEFAULT_ACCENT] {
+            let (_, p, size) = at(s);
+            assert!(p.x >= left - 0.5 && p.x + size.x <= left + 360.5, "{s} at {scale}x runs out of the dialog: {p:?} {size:?}");
+        }
+    }
+}
+
 #[test]
 fn the_accent_is_picked_typed_refused_and_reset_in_preferences() {
     let (mut h, _) = Harness::new();

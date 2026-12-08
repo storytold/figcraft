@@ -619,7 +619,10 @@ fn draw_layer_row(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: &Row
         let x0 = x_of(*a as f64);
         let x1 = x_of(*b as f64).max(x0 + 3.0);
         let r = Rect::from_min_max(pos2(x0, cy - 11.0), pos2(x1, cy + 11.0));
-        ui.painter().rect_filled(r, CornerRadius::same(4), t.accent.gamma_multiply(0.45));
+        // A tint that shows on the panel, edged when the accent is the panel's own colour, so even a
+        // span too short for grips stays visible.
+        ui.painter().rect_filled(r, CornerRadius::same(4), crate::theme::accent_tint(t, t.panel, 0.45));
+        ui.painter().rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, t.accent_edge), egui::StrokeKind::Inside);
         // The grips: 4 pt in from each end, 2 wide, 14 tall, rounded.
         if x1 - x0 >= 20.0 {
             for gx in [x0 + 4.0, x1 - 6.0] {
@@ -811,7 +814,7 @@ fn draw_property_track(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f:
         // The link between two keys is always there — only its weight and the mid-point curve badge
         // change with the selection.
         let mark = crate::theme::accent_mark(t, t.panel);
-        let line = if seg_sel { Stroke::new(2.0, mark) } else { Stroke::new(1.0, t.accent.gamma_multiply(0.35 * alpha)) };
+        let line = if seg_sel { Stroke::new(2.0, mark) } else { Stroke::new(1.0, crate::theme::accent_tint(t, t.panel, 0.35).gamma_multiply(alpha)) };
         // Run from the diamonds' left/right tips, not their centres, so a hollow key's interior is not
         // crossed by the line.
         let off = KF_R.min((xb - xa) / 2.0);
@@ -878,7 +881,7 @@ fn draw_clip_row(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: &RowF
     let a = x_of(start as f64);
     let b = x_of(end as f64).max(a + 6.0);
     let r = Rect::from_min_max(pos2(a, cy - 11.0), pos2(b, cy + 11.0));
-    ui.painter().rect_filled(r, CornerRadius::same(4), t.accent.gamma_multiply(0.36));
+    ui.painter().rect_filled(r, CornerRadius::same(4), crate::theme::accent_tint(t, t.panel, 0.36));
     ui.painter().rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, crate::theme::accent_mark(t, t.panel)), egui::StrokeKind::Inside);
     // The grips: 4 pt in from each end, 2 wide, the 22 pt bar less 8 (14) tall, rounded.
     if b - a >= 20.0 {

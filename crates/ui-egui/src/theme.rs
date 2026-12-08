@@ -150,6 +150,21 @@ pub fn accent_mark(t: &Tokens, ground: Color32) -> Color32 {
     if ratio(t.accent, ground) >= ratio(BRAND, ground).min(MARK_CONTRAST) { t.accent } else { accent_over(t, ground) }
 }
 
+/// A translucent tint of the accent (`k`: its opacity) for a bar or line drawn on `ground`: the
+/// accent's own while, painted there, it stands off `ground` as far as the built-in green's tint
+/// does (the green's always does), else the tint of a shade that does: the mark shade
+/// ([`accent_mark`]), the focus colour, then black or white.
+pub fn accent_tint(t: &Tokens, ground: Color32, k: f32) -> Color32 {
+    let ground = Color32::from_rgb(ground.r(), ground.g(), ground.b());
+    let step = |x: Color32| ratio(over(x.gamma_multiply(k), ground), ground);
+    let want = step(BRAND).min(TINT_STEP);
+    let toward = if ratio(Color32::BLACK, ground) > ratio(Color32::WHITE, ground) { Color32::BLACK } else { Color32::WHITE };
+    [t.accent, accent_mark(t, ground), t.focus, toward].into_iter().find(|x| step(*x) >= want).unwrap_or(toward).gamma_multiply(k)
+}
+
+/// How far an accent tint ([`accent_tint`]) stands off its ground, at the least (contrast ratio).
+const TINT_STEP: f32 = 1.2;
+
 /// A progress bar's fill on its `track`: the accent's deeper shade (the darker green by default)
 /// while it shows there as well as that green does, else the shade [`accent_over`] picks.
 pub fn progress(t: &Tokens, track: Color32) -> Color32 {
@@ -219,7 +234,7 @@ fn shade(from: Color32, to: Color32, ok: impl Fn(Color32) -> bool) -> Color32 {
 }
 
 /// `fill` (premultiplied, maybe translucent) painted over the opaque `bg`.
-fn over(fill: Color32, bg: Color32) -> Color32 {
+pub(crate) fn over(fill: Color32, bg: Color32) -> Color32 {
     let k = 1.0 - f32::from(fill.a()) / 255.0;
     let mix = |f: u8, b: u8| (f32::from(f) + f32::from(b) * k).round().min(255.0) as u8;
     Color32::from_rgb(mix(fill.r(), bg.r()), mix(fill.g(), bg.g()), mix(fill.b(), bg.b()))
@@ -1047,6 +1062,22 @@ mod tests {
                     set_canvas_page(&ctx, page);
                     let on = selected_point(canvas_accent(&ctx));
                     assert!(ratio(on, Color32::WHITE) >= POINT_STEP, "accent {accent:?} on {page:?}: a selected point {on:?} beside a white one");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn accent_tints_show_on_their_ground_and_the_green_keeps_its_own() {
+        let presets = figcraft_engine::ACCENT_PRESETS.map(|(_, hex)| accent_color(hex));
+        for base in [Tokens::light(), Tokens::dark()] {
+            for k in [0.35, 0.45] {
+                assert_eq!(accent_tint(&base, base.panel, k), BRAND.gamma_multiply(k), "the green's tint as before");
+                for accent in presets.into_iter().chain(EDGE_ACCENTS).chain([base.panel, base.field, base.hover, base.bg]) {
+                    let t = base.with_accent(accent);
+                    let lit = over(accent_tint(&t, t.panel, k), t.panel);
+                    let want = ratio(over(BRAND.gamma_multiply(k), t.panel), t.panel).min(TINT_STEP);
+                    assert!(ratio(lit, t.panel) >= want, "accent {accent:?} at {k}: the tint {lit:?} on the panel");
                 }
             }
         }

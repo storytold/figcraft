@@ -577,8 +577,10 @@ fn accent_color(app: &mut FigApp, ui: &mut egui::Ui) {
     let saved = &app.session.prefs.accent;
     let current = if saved.is_empty() { figcraft_engine::DEFAULT_ACCENT.to_string() } else { saved.clone() };
     let mut pick = None;
-    ui.horizontal(|ui| {
-        ui.label(tr("Accent color"));
+    ui.label(tr("Accent color"));
+    // The presets wrap onto more lines where their names (in a longer language, at a larger
+    // interface size) don't fit the dialog's width; each keeps its dot beside its name.
+    ui.horizontal_wrapped(|ui| {
         for (name, hex) in figcraft_engine::ACCENT_PRESETS {
             let label = match name {
                 "green" => tr("Green"),
@@ -586,13 +588,19 @@ fn accent_color(app: &mut FigApp, ui: &mut egui::Ui) {
                 "purple" => tr("Purple"),
                 _ => tr("Orange"),
             };
-            let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
-            ui.painter().circle_filled(dot.center(), 5.0, crate::theme::accent_color(hex));
-            if ui.selectable_label(current == hex, label).clicked() {
-                pick = Some(name.to_string());
-            }
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                ui.painter().circle_filled(dot.center(), 5.0, crate::theme::accent_color(hex));
+                if ui.selectable_label(current == hex, label).clicked() {
+                    pick = Some(name.to_string());
+                }
+            });
         }
+    });
+    // Any colour as hex, on a line of its own.
+    ui.horizontal(|ui| {
         let name = tr("Accent color (hex)");
+        ui.label(name);
         if let Some(hex) = crate::widgets::text_field_named(ui, egui::Id::unique("pref_accent_color"), &current, 72.0, name) {
             pick = Some(hex);
         }
