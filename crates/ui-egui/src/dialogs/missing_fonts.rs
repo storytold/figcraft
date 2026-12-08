@@ -246,7 +246,8 @@ fn row(ui: &mut egui::Ui, t: &Tokens, m: &Missing, job: Option<&Download>) -> Ro
         let used = if m.layers == 0 { tr("only in a text style or variable").to_string() } else { trn("{n} text layers", m.layers, &[]) };
         ui.label(RichText::new(used).color(t.text_secondary));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let replace = crate::widgets::button(ui, tr("Replace…"), false, true);
+            // Hover names the command it runs (`font.replace`).
+            let replace = crate::widgets::button(ui, tr("Replace…"), false, true).on_hover_text(tr("Replace font"));
             clicked.replace = crate::typography::installed_font_picker(ui, &replace, None, 240.0).and_then(|p| p.picked);
             let Some(source) = &m.source else { return };
             let download = &mut clicked.download;
@@ -353,6 +354,10 @@ fn replace(app: &mut FigApp, from: &str, to: &str) {
     // Read-only library copies keep it, so it stays on the list: say why.
     if let Some(why) = result["kept"]["why"].as_str() {
         app.toast(trf("{family} stays in {why}", &[("family", &from), ("why", &why)]));
+    }
+    // A style or weight variable keeps a style the new family lacks: say so.
+    if let Some(why) = result["styleFromVariable"]["why"].as_str() {
+        app.toast(trf("Some text keeps its style: {why}", &[("why", &why)]));
     }
     list(app, uid);
 }

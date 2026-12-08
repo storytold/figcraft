@@ -530,6 +530,18 @@ whatever FigCraft's settings say, as above.
   none of the text is an expression.
   `text.missingFonts` lists the families the document names that aren't installed
   (`{families: [{family, layers, source}]}`); their text draws in a fallback font.
+  `font.replace {"from": {"family": "Helvetica Neue"}, "to": {"family": "Inter"}}` sets every text
+  layer (instance layers included), styled range and text style in `from` in the installed family
+  `to`, in one undo step (`edit.undo` takes it all back); auto-sizing text then fits the new font.
+  `from` and `to` also take a family name on its own. Each keeps its style name when `to` has it,
+  else takes the style of `to` with the same slant and nearest weight; `to.style` sets one for all,
+  and `from.style` replaces only that style. Font family variables holding `from` hold `to` instead
+  (an inherited mode changes in the variable it inherits from), so bound layers follow and keep
+  their bindings; a style or weight variable keeps setting the style, and those whose style `to`
+  lacks are listed under `styleFromVariable`. Read-only library copies (library components' layers,
+  library styles and variables) keep `from` and are listed under `kept` with the reason. It is
+  refused when `to` isn't installed or lacks `to.style`, or when nothing that can change uses `from`
+  (`{family, layers, styles, variables, kept?, styleFromVariable?}`).
   `text.usedFonts` lists each family and style the text is set in (a layer or text style
   bound to font family, style or weight variables in each of their modes), with what the file recorded
   about it, as the file was when it was opened (`recorded: {postscript, version, source}`), the face here (`here`,

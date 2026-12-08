@@ -241,6 +241,55 @@ fn library_copies_keep_the_font_while_this_files_layers_and_instances_change() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[test]
+fn an_inherited_family_changes_where_it_is_inherited_from() {
+    let to = installed();
+    let mut s = Session::new();
+    let parent = family_variable(&mut s);
+    ok(&mut s, "variable.extendCollection", json!({"collection": "Type", "name": "Brand"}));
+    let inheriting = s.doc().unwrap().variables.variables.iter().find(|v| v.extends.as_deref() == Some(parent.as_str())).unwrap().id.clone();
+    let layer = text(&mut s, "Brand", OTHER, None);
+    ok(&mut s, "variable.bind", json!({"ids": [layer], "field": "fontFamily", "variable": inheriting}));
+    assert_eq!(families(&s, layer), [MISSING], "it inherits the default mode's family");
+
+    let r = ok(&mut s, "font.replace", json!({"from": MISSING, "to": to}));
+    assert_eq!(r["variables"], json!([parent]), "the value changes where it is inherited from: {r}");
+    let doc = s.doc().unwrap();
+    let ext = doc.variables.get_by_id(&inheriting).unwrap();
+    assert!(ext.overrides.is_empty(), "the inheriting variable still inherits");
+    assert!(variable_values(&s, &inheriting).contains(&to.to_string()), "and follows the new family");
+    assert_eq!(families(&s, layer), [to]);
+    assert!(!missing_listed(&mut s).contains(&MISSING.to_string()));
+
+    ok(&mut s, "edit.undo", json!({}));
+    assert!(variable_values(&s, &inheriting).contains(&MISSING.to_string()));
+    assert_eq!(families(&s, layer), [MISSING]);
+    assert!(missing_listed(&mut s).contains(&MISSING.to_string()));
+}
+
+#[test]
+fn a_style_variable_keeps_its_style_and_one_the_family_lacks_is_reported() {
+    let to = installed();
+    let mut s = Session::new();
+    ok(&mut s, "variable.createCollection", json!({"name": "Weights", "modes": ["Default"]}));
+    ok(&mut s, "variable.create", json!({"collection": "Weights", "name": "Strong", "type": "string", "value": "Bold"}));
+    let bold = text(&mut s, "Bold", MISSING, None);
+    ok(&mut s, "variable.bind", json!({"ids": [bold], "field": "fontStyle", "variable": "Strong"}));
+    let plain = text(&mut s, "Plain", MISSING, None);
+    ok(&mut s, "node.set", json!({"id": plain, "props": {"fontStyle": "Bold"}}));
+
+    // The synthetic family has only Regular.
+    let r = ok(&mut s, "font.replace", json!({"from": MISSING, "to": to}));
+    assert_eq!(r["styleFromVariable"]["layers"], json!([bold]), "{r}");
+    let style = |s: &Session, id| match &s.doc().unwrap().node(id).unwrap().kind {
+        NodeKind::Text(t) => (t.style.font_family.clone(), t.style.font_style.clone()),
+        _ => panic!("not text"),
+    };
+    assert_eq!(style(&s, bold), (to.to_string(), "Bold".to_string()), "the variable's style stays");
+    assert!(s.doc().unwrap().node(bold).unwrap().bound.contains_key("fontStyle"), "still bound");
+    assert_eq!(style(&s, plain), (to.to_string(), "Regular".to_string()), "a style of its own takes the closest");
+}
+
 fn ok(s: &mut Session, cmd: &str, p: Value) -> Value {
     s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd} {p}: {e}"))
 }

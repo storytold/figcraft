@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use figcraft_doc::{NodeId, NodeKind, StyleKind, TextStyle, Variable, VariableId, VariableValue, Variables};
+use figcraft_doc::{Document, ModeId, NodeId, NodeKind, StyleKind, TextStyle, Variable, VariableId, VariableValue, Variables};
 use serde_json::{Value, json};
 
 use crate::params::get;
@@ -67,13 +67,25 @@ pub fn closest_style(styles: &[(String, u16)], st: &TextStyle) -> Option<String>
 }
 
 /// Set `st` in `to`: its family, and the style asked or the closest one `styles` has (its own name
-/// when the family lists none).
-fn swap(st: &mut TextStyle, to: &FontRef, styles: &[(String, u16)]) {
-    let style = to.style.clone().or_else(|| closest_style(styles, st));
+/// when the family lists none). Where a variable sets the style (`style_bound`: a `fontStyle` or
+/// `fontWeight` binding) the style stays the variable's; returns false when `to` can't show it as
+/// asked: the family lacks it, or another style was asked for.
+fn swap(st: &mut TextStyle, to: &FontRef, styles: &[(String, u16)], style_bound: bool) -> bool {
     st.font_family.clone_from(&to.family);
+    if style_bound {
+        let has = styles.is_empty() || styles.iter().any(|(name, _)| name.eq_ignore_ascii_case(st.font_style.trim()));
+        return has && to.style.as_ref().is_none_or(|s| s.eq_ignore_ascii_case(st.font_style.trim()));
+    }
+    let style = to.style.clone().or_else(|| closest_style(styles, st));
     if let Some(style) = style.filter(|s| *s != st.font_style) {
         st.set_font_style(style);
     }
+    true
+}
+
+/// Whether a variable sets the style of a layer or text style bound by `bound`.
+fn style_bound(bound: &BTreeMap<String, VariableId>) -> bool {
+    bound.contains_key("fontStyle") || bound.contains_key("fontWeight")
 }
 
 /// `font.replace`: every text layer, styled range and text style set in `from` is set in `to`, and
@@ -140,38 +152,52 @@ pub(super) fn replace(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|st| doc.libraries.style_import(&st.id).is_some() || !follows(&st.bound))
         .map(|st| st.id.clone())
         .collect();
-    for v in doc.variables.variables.iter_mut().filter(|v| vars.contains(&v.id)) {
-        for val in v.values.values_mut() {
-            if let VariableValue::String(f) = val
-                && f.trim().eq_ignore_ascii_case(&from.family)
-            {
-                f.clone_from(&to.family);
+    let mut edited = Vec::new();
+    for (var, mode, overridden) in value_edits(doc, &vars, &from.family) {
+        if let Some(v) = doc.variables.variables.iter_mut().find(|v| v.id == var) {
+            v.values.insert(mode.clone(), VariableValue::String(to.family.clone()));
+            if overridden {
+                v.overrides.insert(mode);
             }
         }
+        if !edited.contains(&var) {
+            edited.push(var);
+        }
     }
+    let vars = edited;
+    // Those whose style a variable sets and the new family can't show as asked.
+    let (mut style_layers, mut style_styles) = (Vec::new(), Vec::new());
     let mut restyled = Vec::new();
     for st in &mut doc.styles {
+        let bound = style_bound(&st.bound);
         if let StyleKind::Text { style, .. } = &mut st.kind
             && from.sets(style)
             && !kept_styles.contains(&st.id)
         {
-            swap(style, &to, &styles);
+            if !swap(style, &to, &styles, bound) {
+                style_styles.push(st.id.clone());
+            }
             restyled.push(st.id.clone());
         }
     }
     for id in &layers {
-        if let Some(n) = doc.node_mut(*id)
-            && let NodeKind::Text(t) = &mut n.kind
-        {
-            if from.sets(&t.style) {
-                swap(&mut t.style, &to, &styles);
-            }
-            for r in &mut t.runs {
-                if from.sets(&r.style) {
-                    swap(&mut r.style, &to, &styles);
+        if let Some(n) = doc.node_mut(*id) {
+            let bound = style_bound(&n.bound);
+            if let NodeKind::Text(t) = &mut n.kind {
+                let mut shown = true;
+                if from.sets(&t.style) {
+                    shown &= swap(&mut t.style, &to, &styles, bound);
+                }
+                for r in &mut t.runs {
+                    if from.sets(&r.style) {
+                        shown &= swap(&mut r.style, &to, &styles, bound);
+                    }
+                }
+                t.normalize();
+                if !shown {
+                    style_layers.push(*id);
                 }
             }
-            t.normalize();
         }
     }
     let what = match &from.style {
@@ -193,7 +219,54 @@ pub(super) fn replace(s: &mut Session, p: &Value) -> Result<Value> {
             "why": kept(&kept_layers, &kept_styles, &kept_vars),
         });
     }
+    if !(style_layers.is_empty() && style_styles.is_empty()) {
+        let why = format!(
+            "a font style or weight variable sets their style, which {} doesn't have{}: change the variable to a style it has",
+            to.family,
+            to.style.as_ref().map(|s| format!(" as {s}")).unwrap_or_default()
+        );
+        r["styleFromVariable"] = json!({"layers": style_layers, "styles": style_styles, "why": why});
+    }
     Ok(r)
+}
+
+/// Where each value of variables `vars` holding `family` is written: (variable, mode, whether it
+/// becomes an override). A mode an inheriting variable (of an extended collection) doesn't
+/// override takes its value from the variable it inherits from, so the value changes there,
+/// up the chain, and the inheriting ones keep following it. Where that variable is a read-only
+/// library copy, the inheriting variable overrides the mode instead.
+fn value_edits(doc: &Document, vars: &[String], family: &str) -> Vec<(VariableId, ModeId, bool)> {
+    let variables = &doc.variables;
+    let mut edits = Vec::new();
+    for v in vars.iter().filter_map(|id| variables.get_by_id(id)) {
+        for (mode, val) in &v.values {
+            if !matches!(val, VariableValue::String(f) if f.trim().eq_ignore_ascii_case(family)) {
+                continue;
+            }
+            let (mut at, mut overridden) = (v, false);
+            let mut seen = vec![v.id.as_str()];
+            while let Some(parent) = at.extends.as_deref().filter(|_| !at.overrides.contains(mode)) {
+                // A loop of extensions inherits nothing.
+                if seen.contains(&parent) {
+                    break;
+                }
+                seen.push(parent);
+                match variables.get_by_id(parent) {
+                    Some(p) if doc.libraries.variable_import(&p.id).is_some() => {
+                        overridden = true;
+                        break;
+                    }
+                    Some(p) => at = p,
+                    None => break,
+                }
+            }
+            let edit = (at.id.clone(), mode.clone(), overridden);
+            if !edits.contains(&edit) {
+                edits.push(edit);
+            }
+        }
+    }
+    edits
 }
 
 /// The variables `id` reads: itself and those it aliases, each once.
