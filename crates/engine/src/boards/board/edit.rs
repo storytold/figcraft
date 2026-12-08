@@ -283,6 +283,17 @@ pub(crate) fn copied_items(doc: &Document, map: &BTreeMap<NodeId, NodeId>) -> Ve
 /// connector's end there stays where it is drawn, as a point, and a label without its connector
 /// goes.
 pub(crate) fn rejoin(doc: &mut Document, originals: &[(NodeId, BoardItem)], map: &BTreeMap<NodeId, NodeId>, foreign: bool) {
+    // A copy of a mind map layer hidden only by a fold shows; a fold copied with it hides it again.
+    if !foreign {
+        let away = super::hidden_by_fold(doc);
+        for copy in map.iter().filter(|(o, _)| away.contains(o)).map(|(_, c)| *c) {
+            if doc.node(copy).is_some_and(|n| !n.visible)
+                && let Some(n) = doc.node_mut(copy)
+            {
+                n.visible = true;
+            }
+        }
+    }
     for (copy, item) in originals {
         let mut item = item.clone();
         let copied = |n: NodeId| map.contains_key(&n);

@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use figcraft_doc::{BoardItem, Document, NodeId};
 use serde_json::{Value, json};
 
-use super::super::{Result, Session, bad, boolean, get, id, is_board, owner_of_text, require, textedit};
+use super::super::{Result, Session, bad, boolean, get, is_board, opt_id, owner_of_text, require, textedit};
 use super::{Branch, Children, MindSides, arriving, branches, children_of, map_side, map_sides, target};
 use crate::EngineError;
 
@@ -102,15 +102,28 @@ pub(crate) fn set_visible(doc: &mut Document, id: NodeId, visible: bool) {
     }
 }
 
+/// Whether any mind map node of `doc` is folded or keeps a record of layers hidden by hand.
+fn any_fold(doc: &Document) -> bool {
+    doc.nodes().any(|n| matches!(&n.board, Some(BoardItem::MindNode { folded, kept_hidden }) if *folded || !kept_hidden.is_empty()))
+}
+
+/// The layers of `doc` hidden only by a fold: they show once it opens. A copy of one is a layer of
+/// its own, shown (a fold copied with it hides it again).
+pub(crate) fn hidden_by_fold(doc: &Document) -> BTreeSet<NodeId> {
+    if !is_board(doc) || !any_fold(doc) {
+        return BTreeSet::new();
+    }
+    let kept = kept_hidden(doc, |_| true);
+    folded_away(doc, &branches(doc)).into_keys().filter(|id| !kept.contains(id)).collect()
+}
+
 /// After an edit, every layer a fold hides is hidden, and one it no longer hides shows again unless
 /// it was hidden by hand. A layer hidden by hand before a fold reached it is recorded on the folded
 /// node (`kept_hidden`) and stays hidden when it unfolds; one shown by hand while folded away stays
 /// hidden until the fold opens, then shows. A folded node left with nothing under it is unfolded.
 /// The layers whose visibility changed come back.
 pub(super) fn sync_folds(doc: &mut Document, before: &Document, bs: &[Branch]) -> BTreeSet<NodeId> {
-    let any =
-        |d: &Document| d.nodes().any(|n| matches!(&n.board, Some(BoardItem::MindNode { folded, kept_hidden }) if *folded || !kept_hidden.is_empty()));
-    if !any(doc) && !any(before) {
+    if !any_fold(doc) && !any_fold(before) {
         return BTreeSet::new();
     }
     let now = folded_away(doc, bs);
@@ -119,9 +132,10 @@ pub(super) fn sync_folds(doc: &mut Document, before: &Document, bs: &[Branch]) -
     let mut kept = kept_hidden(doc, |_| true);
     kept.extend(kept_hidden(before, |id| !doc.contains(id)));
     let mut changed = BTreeSet::new();
+    // Only a layer that changes is touched: taking one to write marks it changed.
     let mut set = |doc: &mut Document, id: NodeId, show: bool| {
-        if let Some(n) = doc.node_mut(id)
-            && n.visible != show
+        if doc.node(id).is_some_and(|n| n.visible != show)
+            && let Some(n) = doc.node_mut(id)
         {
             n.visible = show;
             changed.insert(id);
@@ -155,13 +169,20 @@ pub(super) fn sync_folds(doc: &mut Document, before: &Document, bs: &[Branch]) -
             by_top.entry(*top).or_default().insert(id);
         }
     }
-    let nodes: Vec<NodeId> = doc.nodes().filter(|n| matches!(n.board, Some(BoardItem::MindNode { .. }))).map(|n| n.id).collect();
-    for id in nodes {
-        let want = by_top.remove(&id).unwrap_or_default();
-        if let Some(BoardItem::MindNode { folded, kept_hidden }) = doc.node_mut(id).and_then(|n| n.board.as_mut()) {
-            if *kept_hidden != want {
-                *kept_hidden = want;
+    // A node whose fold and record are already right is left alone.
+    let stale: Vec<(NodeId, BTreeSet<NodeId>)> = doc
+        .nodes()
+        .filter_map(|n| match &n.board {
+            Some(BoardItem::MindNode { folded, kept_hidden }) => {
+                let want = by_top.remove(&n.id).unwrap_or_default();
+                (*kept_hidden != want || (*folded && !parents.contains(&n.id))).then_some((n.id, want))
             }
+            _ => None,
+        })
+        .collect();
+    for (id, want) in stale {
+        if let Some(BoardItem::MindNode { folded, kept_hidden }) = doc.node_mut(id).and_then(|n| n.board.as_mut()) {
+            *kept_hidden = want;
             if *folded && !parents.contains(&id) {
                 *folded = false;
             }
@@ -174,7 +195,9 @@ pub(super) fn sync_folds(doc: &mut Document, before: &Document, bs: &[Branch]) -
 pub(super) fn unfold_to(doc: &mut Document, bs: &[Branch], node: NodeId) {
     let mut at = node;
     for _ in 0..=bs.len() {
-        if let Some(BoardItem::MindNode { folded, .. }) = doc.node_mut(at).and_then(|n| n.board.as_mut()) {
+        if is_folded(doc, at)
+            && let Some(BoardItem::MindNode { folded, .. }) = doc.node_mut(at).and_then(|n| n.board.as_mut())
+        {
             *folded = false;
         }
         let Some(b) = arriving(bs, at) else { break };
@@ -242,8 +265,9 @@ pub(in super::super) fn mind_map_fold(s: &mut Session, p: &Value) -> Result<Valu
     if get(p, "folded").is_some_and(|v| !v.is_boolean()) {
         return Err(bad(cmd, "`folded` is true or false"));
     }
+    let given = opt_id(cmd, p, "id")?;
     let doc = s.doc()?;
-    let node = id(p, "id").or_else(|| target(s)).ok_or_else(|| EngineError::Disabled(cmd.into(), "select a mind map node first".into()))?;
+    let node = given.or_else(|| target(s)).ok_or_else(|| EngineError::Disabled(cmd.into(), "select a mind map node first".into()))?;
     let Some(BoardItem::MindNode { folded: was, .. }) = doc.get(node)?.board else {
         return Err(bad(cmd, "that isn't a mind map node"));
     };

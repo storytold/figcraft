@@ -154,6 +154,10 @@ fn folding_refuses_a_node_with_nothing_under_it_and_bad_params() {
     assert!(s.execute("board.mindMapFold", &json!({"id": root, "folded": "yes"})).is_err());
     let sticky = id(&s.execute("board.sticky", &json!({"x": 900, "y": 0})).unwrap(), "id");
     assert!(s.execute("board.mindMapFold", &json!({"id": sticky})).is_err());
+    // A malformed id is an error, not the selection.
+    s.set_selection(vec![root]);
+    assert!(s.execute("board.mindMapFold", &json!({"id": "root"})).is_err());
+    assert!(!folded(&s, root) && visible(&s, a));
     assert!(mind_fold(s.doc().unwrap(), a).is_none() && mind_fold(s.doc().unwrap(), sticky).is_none());
     // The first node folds its whole map.
     s.set_selection(vec![root]);
@@ -204,6 +208,55 @@ fn a_duplicated_folded_map_unfolds_its_copy_as_the_original_does() {
     let nodes = |s: &Session| new.iter().copied().filter(|n| matches!(node(s, *n).board, Some(BoardItem::MindNode { .. }))).collect::<Vec<_>>();
     let hidden: Vec<NodeId> = nodes(&s).into_iter().filter(|n| !visible(&s, *n)).collect();
     assert_eq!(hidden, vec![hand], "the rest of the copied map shows");
+}
+
+#[test]
+fn a_folded_away_topic_copied_on_its_own_shows() {
+    let mut s = board();
+    let (_, [_, b, _], under, _) = deep_map(&mut s);
+    show(&mut s, under[1], false);
+    fold(&mut s, b, true);
+    let new_since = |s: &Session, before: &std::collections::BTreeSet<NodeId>| -> Vec<NodeId> {
+        s.doc().unwrap().ids().filter(|i| !before.contains(i) && matches!(node(s, *i).board, Some(BoardItem::MindNode { .. }))).collect()
+    };
+    // Picked in the outline and duplicated: the copy stands apart from the fold, in sight.
+    let before: std::collections::BTreeSet<NodeId> = s.doc().unwrap().ids().collect();
+    s.set_selection(vec![under[2]]);
+    s.execute("edit.duplicate", &json!({})).unwrap();
+    let copies = new_since(&s, &before);
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert!(visible(&s, copies[0]), "the copy shows");
+    assert!(!visible(&s, under[2]), "the original stays folded away");
+    // One hidden by hand is copied hidden.
+    let before: std::collections::BTreeSet<NodeId> = s.doc().unwrap().ids().collect();
+    s.set_selection(vec![under[1]]);
+    s.execute("edit.duplicate", &json!({})).unwrap();
+    assert!(new_since(&s, &before).iter().all(|c| !visible(&s, *c)), "hidden by hand stays hidden");
+    // Copied and pasted: the same.
+    let before: std::collections::BTreeSet<NodeId> = s.doc().unwrap().ids().collect();
+    s.set_selection(vec![under[2]]);
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("edit.paste", &json!({})).unwrap();
+    let pasted = new_since(&s, &before);
+    assert!(!pasted.is_empty() && pasted.iter().all(|c| visible(&s, *c)), "pasted copy shows");
+    // Unfolded, the originals come back as they were.
+    fold(&mut s, b, false);
+    assert!(visible(&s, under[0]) && visible(&s, under[2]) && !visible(&s, under[1]));
+}
+
+#[test]
+fn settling_an_edit_elsewhere_leaves_folded_maps_untouched() {
+    let mut s = board();
+    let (_, [_, b, _], under, _) = deep_map(&mut s);
+    show(&mut s, under[1], false);
+    fold(&mut s, b, true);
+    let sticky = id(&s.execute("board.sticky", &json!({"x": 2000, "y": 2000})).unwrap(), "id");
+    let mut doc = s.doc().unwrap().clone();
+    let before = doc.clone();
+    doc.take_dirty();
+    crate::board::settle_mind_maps(&mut doc, &before, &[sticky].into());
+    let mind: Vec<NodeId> = doc.dirty().iter().copied().filter(|n| matches!(doc.node(*n).and_then(|n| n.board.as_ref()), Some(BoardItem::MindNode { .. }) | Some(BoardItem::Connector(_)))).collect();
+    assert!(mind.is_empty(), "nothing in the map is written: {mind:?}");
 }
 
 #[test]

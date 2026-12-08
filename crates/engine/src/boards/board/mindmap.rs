@@ -26,7 +26,7 @@ mod import_tests;
 mod outline;
 mod paste;
 pub(super) use fold::mind_map_fold;
-pub(crate) use fold::set_visible;
+pub(crate) use fold::{hidden_by_fold, set_visible};
 pub use fold::{MindFold, mind_fold, mind_folded_nodes};
 pub use image::{MIND_IMAGE_MAX, mind_has_image, mind_image_of};
 pub(super) use image::{mind_map_image, mind_map_remove_image};
