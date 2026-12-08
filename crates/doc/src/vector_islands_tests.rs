@@ -1,0 +1,88 @@
+//! Islands (`vector_islands.rs`): connected networks stay whole, disconnected pieces split with
+//! their regions, holes stay with the shape around them, and empty or damaged networks don't crash.
+
+use figcraft_color::Paint;
+use figcraft_geom::Point;
+
+use crate::vector::{Region, Segment, VectorNetwork, Vertex, WindingRule};
+
+/// A closed square at (`x0`, `y0`) appended to `n`; its segment indexes in ring order.
+fn square(n: &mut VectorNetwork, x0: f64, y0: f64, size: f64) -> Vec<usize> {
+    let v0 = n.vertices.len();
+    for (x, y) in [(x0, y0), (x0 + size, y0), (x0 + size, y0 + size), (x0, y0 + size)] {
+        n.vertices.push(Vertex::new(x, y));
+    }
+    let s0 = n.segments.len();
+    for k in 0..4 {
+        n.segments.push(Segment::line(v0 + k, v0 + (k + 1) % 4));
+    }
+    (s0..s0 + 4).collect()
+}
+
+#[test]
+fn a_connected_network_is_one_piece_and_an_empty_one_none() {
+    let mut n = VectorNetwork::default();
+    let lp = square(&mut n, 0.0, 0.0, 100.0);
+    n.regions.push(Region { loops: vec![lp], ..Default::default() });
+    let pieces = n.islands();
+    assert_eq!(pieces.len(), 1);
+    assert_eq!(pieces.first(), Some(&n));
+    assert!(VectorNetwork::default().islands().is_empty());
+}
+
+#[test]
+fn disconnected_squares_split_with_their_own_loops_and_fills() {
+    let mut n = VectorNetwork::default();
+    let a = square(&mut n, 0.0, 0.0, 50.0);
+    let b = square(&mut n, 200.0, 0.0, 50.0);
+    // An open stroke of its own, apart from both.
+    n.vertices.push(Vertex::new(0.0, 300.0));
+    n.vertices.push(Vertex::new(80.0, 300.0));
+    n.segments.push(Segment::line(8, 9));
+    let fills = Some(vec![Paint::solid(figcraft_color::Color::DEFAULT_SHAPE)]);
+    n.regions.push(Region { loops: vec![a, b], winding: WindingRule::EvenOdd, fills: fills.clone(), paint_space: None });
+
+    let pieces = n.islands();
+    assert_eq!(pieces.len(), 3);
+    let (vertices, segments): (usize, usize) = pieces.iter().fold((0, 0), |(v, s), p| (v + p.vertices.len(), s + p.segments.len()));
+    assert_eq!((vertices, segments), (n.vertices.len(), n.segments.len()), "nothing lost or doubled");
+    for (piece, x) in pieces.iter().take(2).zip([25.0, 225.0]) {
+        let [region] = piece.regions.as_slice() else { panic!("one region per filled piece: {piece:?}") };
+        assert_eq!(region.loops.len(), 1);
+        assert_eq!((region.winding, &region.fills), (WindingRule::EvenOdd, &fills), "the region keeps how it fills");
+        assert!(piece.fill_contains(Point::new(x, 25.0)), "the piece still fills its own square");
+        assert!(piece.segments.iter().all(|s| s.a < piece.vertices.len() && s.b < piece.vertices.len()));
+    }
+    let line = pieces.get(2).expect("the open stroke");
+    assert!(line.regions.is_empty());
+    assert_eq!(line.segments.len(), 1);
+}
+
+#[test]
+fn a_hole_stays_with_the_shape_around_it() {
+    let mut n = VectorNetwork::default();
+    let outer = square(&mut n, 0.0, 0.0, 200.0);
+    let hole = square(&mut n, 60.0, 60.0, 80.0);
+    let apart = square(&mut n, 400.0, 0.0, 50.0);
+    n.regions.push(Region { loops: vec![outer, hole, apart], winding: WindingRule::EvenOdd, ..Default::default() });
+
+    let pieces = n.islands();
+    assert_eq!(pieces.len(), 2);
+    let ring = pieces.first().expect("the ring");
+    assert_eq!(ring.regions.first().map(|r| r.loops.len()), Some(2));
+    assert!(ring.fill_contains(Point::new(20.0, 20.0)));
+    assert!(!ring.fill_contains(Point::new(100.0, 100.0)), "the hole is still a hole");
+}
+
+#[test]
+fn damaged_networks_split_without_crashing() {
+    let mut n = VectorNetwork::default();
+    let a = square(&mut n, 0.0, 0.0, 50.0);
+    square(&mut n, 100.0, 0.0, 50.0);
+    n.segments.push(Segment::line(3, 99));
+    n.regions.push(Region { loops: vec![a, vec![42], vec![]], ..Default::default() });
+    let pieces = n.islands();
+    assert_eq!(pieces.len(), 2);
+    assert_eq!(pieces.iter().map(|p| p.segments.len()).sum::<usize>(), 8, "the broken segment is dropped");
+    assert_eq!(pieces.iter().flat_map(|p| &p.regions).map(|r| r.loops.len()).sum::<usize>(), 1, "broken loops are dropped");
+}

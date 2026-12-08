@@ -72,6 +72,13 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("bool.flatten", "Flatten boolean", "{ids?}", true, flatten),
         spec!("vector.flatten", "Flatten", "{ids?}", true, flatten),
         spec!("vector.outlineStroke", "Outline stroke", "{ids?}", true, outline_stroke),
+        spec!(
+            "vector.split",
+            "Split vector",
+            "{ids?}  each vector made of pieces that share no point becomes one vector layer per piece, in its place and drawn as it was; a hole stays with the shape around it. Returns the resulting `ids`; refused when no selected vector has more than one piece. Layers inside instances are left alone",
+            true,
+            split_vector
+        ),
         spec!("layout.add", "Add auto layout", "{ids?, direction? (horizontal|vertical|grid)}", true, layout_add),
         spec!("layout.remove", "Remove auto layout", "{ids?}", true, |s, p| {
             for i in req_targets("layout.remove", s, p)? {
@@ -575,6 +582,45 @@ fn append_flatten_part(
             ..region
         }),
     );
+}
+
+/// Split each targeted vector into one vector layer per island (see `VectorNetwork::islands`). Every
+/// piece is a copy of the layer (fills, strokes, effects, name, place in the stack) holding its part
+/// of the network, its box fitted to that part, so nothing moves on screen.
+fn split_vector(s: &mut Session, p: &Value) -> Result<Value> {
+    let ids = req_targets("vector.split", s, p)?;
+    let doc = s.doc_mut()?;
+    let mut out = Vec::new();
+    let mut split_any = false;
+    for id in ids {
+        let n = doc.get(id)?.clone();
+        let pieces = match &n.kind {
+            NodeKind::Vector { network } if !crate::assets::components::inside_instance(doc, id) => network.islands(),
+            _ => Vec::new(),
+        };
+        let Some(parent) = n.parent.filter(|_| pieces.len() > 1) else {
+            out.push(id);
+            continue;
+        };
+        let index = doc.index_in_parent(id).map(|i| i + 1);
+        for (k, piece) in pieces.into_iter().enumerate() {
+            let pid = doc.alloc_id();
+            let mut v = n.clone();
+            v.id = pid;
+            v.children.clear();
+            v.kind = NodeKind::Vector { network: piece.into() };
+            doc.insert(v, parent, index.map(|i| i + k))?;
+            crate::vectoredit::refit(doc, pid)?;
+            out.push(pid);
+        }
+        doc.remove(id)?;
+        split_any = true;
+    }
+    if !split_any {
+        return Err(EngineError::Disabled("vector.split".into(), "select a vector made of separate pieces".into()));
+    }
+    s.set_selection(out.clone());
+    Ok(json!({"ids": out}))
 }
 
 fn outline_stroke(s: &mut Session, p: &Value) -> Result<Value> {

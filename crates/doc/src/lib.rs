@@ -32,6 +32,7 @@ pub mod styles;
 pub mod text;
 pub mod vector;
 pub mod vector_faces;
+pub mod vector_islands;
 pub mod vector_regions;
 
 pub use board::*;
@@ -1483,6 +1484,8 @@ mod shared_tests;
 mod tests;
 #[cfg(test)]
 mod text_style_follow_tests;
+#[cfg(test)]
+mod vector_islands_tests;
 #[cfg(test)]
 mod vector_radius_tests;
 #[cfg(test)]
