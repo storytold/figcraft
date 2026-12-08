@@ -136,11 +136,13 @@ impl Session {
     }
 }
 
-/// The bounds of every node of the map of first node `root` in `doc`: `None` when one has no
-/// place.
+/// The bounds of every node of the map of first node `root` in `doc` that a fold doesn't hide:
+/// `None` when one has no place.
 fn map_bounds(doc: &Document, root: NodeId) -> Option<Rect> {
-    let nodes = map_nodes(&branches(doc), root);
-    nodes.iter().try_fold(doc.world_bounds(root)?, |b, n| Some(b.union(doc.world_bounds(*n)?)))
+    let bs = branches(doc);
+    let away = super::fold::folded_away(doc, &bs);
+    let nodes = map_nodes(&bs, root);
+    nodes.iter().filter(|n| !away.contains_key(n)).try_fold(doc.world_bounds(root)?, |b, n| Some(b.union(doc.world_bounds(*n)?)))
 }
 
 /// The map of first node `root` on branches `bs`, breadth first from it, at most

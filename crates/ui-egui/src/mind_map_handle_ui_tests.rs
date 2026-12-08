@@ -180,3 +180,21 @@ fn clicking_the_fold_toggle_folds_a_branch_and_its_count_unfolds_it() {
     u.frame(vec![]);
     assert!(under.iter().all(|n| !visible(&u, *n)));
 }
+
+#[test]
+fn a_folded_away_node_selected_in_the_outline_shows_no_handles() {
+    let mut u = board();
+    let (_, kids, _) = mind_map(&mut u);
+    let add = |u: &mut Ui, to: NodeId| NodeId(u.app.run("board.mindMapAdd", json!({"id": to})).unwrap()["id"].as_u64().unwrap());
+    let under = add(&mut u, kids[1]);
+    add(&mut u, under);
+    u.app.run("board.mindMapFold", json!({"id": kids[1], "folded": true})).unwrap();
+    // The outline selects a row's node, folded away or not.
+    select(&mut u, &[under]);
+    assert!(!u.app.session.doc().unwrap().node(under).unwrap().visible);
+    assert!(fold_toggle(&u, under).is_none(), "no fold toggle where it was");
+    for key in ["right", "left", "down", SIBLING] {
+        assert!(handle(&u, key).is_none(), "no {key} handle where it was");
+    }
+    assert!(fold_toggle(&u, kids[1]).is_some(), "the folded node still shows its count");
+}

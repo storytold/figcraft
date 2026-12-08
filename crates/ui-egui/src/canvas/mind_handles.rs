@@ -41,7 +41,9 @@ fn target(app: &FigApp) -> Option<(NodeId, figcraft_geom::Rect, Vec<Handle>)> {
     let ds = app.session.ds().ok()?;
     let ([id], None) = (ds.selection.as_slice(), &ds.text_edit) else { return None };
     let node = owner_of_text(&ds.doc, *id).unwrap_or(*id);
-    if !matches!(ds.doc.node(node)?.board, Some(BoardItem::MindNode { .. })) {
+    // A node out of sight (folded away, or hidden) shows no handles where it was.
+    let n = ds.doc.node(node)?;
+    if !matches!(n.board, Some(BoardItem::MindNode { .. })) || !n.visible {
         return None;
     }
     let sides = mind_child_sides(&ds.doc, node)?;
@@ -140,7 +142,8 @@ fn fold_targets(app: &FigApp) -> Vec<(NodeId, MindFold)> {
     let mut nodes = mind_folded_nodes(&ds.doc, page);
     if let ([id], None) = (ds.selection.as_slice(), &ds.text_edit) {
         let node = owner_of_text(&ds.doc, *id).unwrap_or(*id);
-        if !nodes.contains(&node) {
+        // Only one in sight: a node selected in the outline while folded away shows no toggle.
+        if !nodes.contains(&node) && ds.doc.node(node).is_some_and(|n| n.visible) {
             nodes.push(node);
         }
     }
