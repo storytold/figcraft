@@ -151,8 +151,14 @@ impl Session {
             // not progress: counted as processed, a long run of them could cut every pass short
             // with nothing applied, and the headless drain (`while live_poll && live_backlog`)
             // would spin until that gesture ends, which only a later call can do.
-            if let ServerMsg::Branch(ev) = &m
-                && crate::branches::tab_of(self, uid, ev.id()).and_then(|ti| self.docs.get(ti)).is_some_and(busy)
+            let branch = match &m {
+                ServerMsg::Branch(ev) => Some(ev.id()),
+                // After the branch's own events, in order: a version's diff is from its base then.
+                ServerMsg::BranchVersion(ev) => ev.branch(),
+                _ => None,
+            };
+            if let Some(branch) = branch
+                && crate::branches::tab_of(self, uid, branch).and_then(|ti| self.docs.get(ti)).is_some_and(busy)
             {
                 still_waiting.push(m);
                 continue;
@@ -173,6 +179,10 @@ impl Session {
                 }
                 ServerMsg::Branch(ev) => {
                     self.live_branch_event(id, *ev);
+                    continue;
+                }
+                ServerMsg::BranchVersion(ev) => {
+                    self.live_branch_version_event(id, *ev);
                     continue;
                 }
                 _ => {}
@@ -393,6 +403,8 @@ impl Session {
         live.follow = Some(peer);
         live.followed = None;
         let id = live.id;
+        // One view follows one at a time: following a person stops following an AI agent.
+        self.agent_unfollow();
         self.live_follow_apply(id);
         Ok(())
     }

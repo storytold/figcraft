@@ -486,7 +486,8 @@ impl Client {
             | ServerMsg::Resolved { .. }
             | ServerMsg::Branches(_)
             | ServerMsg::Branch(_)
-            | ServerMsg::LibraryPublished { .. } => Ok(Vec::new()),
+            | ServerMsg::LibraryPublished { .. }
+            | ServerMsg::BranchVersion(_) => Ok(Vec::new()),
             ServerMsg::Welcome { .. } if self.online => Err(Error::Protocol("already joined".into())),
             ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret } => {
                 if session != self.session || client_id != self.id {

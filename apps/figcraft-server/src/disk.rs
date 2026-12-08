@@ -167,6 +167,20 @@ struct SessionStateV1 {
     log: Vec<figcraft_collab::Accepted>,
 }
 
+/// Snapshot state before shared branch histories (fallback decoder for existing snapshots on disk).
+#[derive(serde::Deserialize)]
+struct SessionStateV2 {
+    session: u64,
+    snapshot: Vec<figcraft_collab::Change>,
+    seq: u64,
+    next_client: u32,
+    issued: std::collections::BTreeMap<u32, figcraft_collab::Processed>,
+    deleted: std::collections::BTreeSet<figcraft_collab::NodeId>,
+    removed: std::collections::BTreeSet<figcraft_collab::Entry>,
+    log: Vec<figcraft_collab::Accepted>,
+    branches: Vec<figcraft_collab::SharedBranch>,
+}
+
 /// A snapshot file's bytes.
 pub fn encode_snapshot(generation: u64, state: &SessionState) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(SNAP_HEADER);
@@ -207,19 +221,34 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
     let (generation, body) = snapshot_body(bytes)?;
     let state = match message::decode::<SessionState>(body, body.len()) {
         Ok(state) => state,
-        Err(err) => match message::decode::<SessionStateV1>(body, body.len()) {
-            Ok(v1) => SessionState {
-                session: v1.session,
-                snapshot: v1.snapshot,
-                seq: v1.seq,
-                next_client: v1.next_client,
-                issued: v1.issued,
-                deleted: v1.deleted,
-                removed: v1.removed,
-                log: v1.log,
-                branches: Vec::new(),
+        Err(err) => match message::decode::<SessionStateV2>(body, body.len()) {
+            Ok(v2) => SessionState {
+                session: v2.session,
+                snapshot: v2.snapshot,
+                seq: v2.seq,
+                next_client: v2.next_client,
+                issued: v2.issued,
+                deleted: v2.deleted,
+                removed: v2.removed,
+                log: v2.log,
+                branches: v2.branches,
+                branch_versions: Vec::new(),
             },
-            Err(_) => return Err(format!("the snapshot can't be read: {err}")),
+            Err(_) => match message::decode::<SessionStateV1>(body, body.len()) {
+                Ok(v1) => SessionState {
+                    session: v1.session,
+                    snapshot: v1.snapshot,
+                    seq: v1.seq,
+                    next_client: v1.next_client,
+                    issued: v1.issued,
+                    deleted: v1.deleted,
+                    removed: v1.removed,
+                    log: v1.log,
+                    branches: Vec::new(),
+                    branch_versions: Vec::new(),
+                },
+                Err(_) => return Err(format!("the snapshot can't be read: {err}")),
+            },
         },
     };
     Ok((generation, state))
@@ -325,19 +354,65 @@ mod tests {
             removed: BTreeSet::new(),
             log: Vec::new(),
         };
-        let mut out = Vec::with_capacity(SNAP_HEADER);
-        out.extend_from_slice(SNAP_MAGIC);
-        out.push(FORMAT);
-        out.extend_from_slice(&9u64.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        let mut out = message::encode_into(&v1, out).unwrap();
-        let sum = crc(&out[SNAP_HEADER..]);
-        out[SNAP_HEADER - 4..SNAP_HEADER].copy_from_slice(&sum.to_le_bytes());
-        let (generation, state) = decode_snapshot(&out).unwrap();
+        let (generation, state) = decode_snapshot(&legacy_snapshot(&v1)).unwrap();
         assert_eq!(generation, 9);
         assert_eq!(state.session, 42);
         assert_eq!(state.seq, 7);
         assert_eq!(state.next_client, 3);
         assert!(state.branches.is_empty());
+    }
+
+    /// A snapshot file (generation 9) holding `body` as the state.
+    fn legacy_snapshot<T: serde::Serialize>(body: &T) -> Vec<u8> {
+        let mut out = Vec::with_capacity(SNAP_HEADER);
+        out.extend_from_slice(SNAP_MAGIC);
+        out.push(FORMAT);
+        out.extend_from_slice(&9u64.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let mut out = message::encode_into(body, out).unwrap();
+        let sum = crc(&out[SNAP_HEADER..]);
+        out[SNAP_HEADER - 4..SNAP_HEADER].copy_from_slice(&sum.to_le_bytes());
+        out
+    }
+
+    #[derive(serde::Serialize)]
+    struct LegacySessionStateV2 {
+        session: u64,
+        snapshot: Vec<figcraft_collab::Change>,
+        seq: u64,
+        next_client: u32,
+        issued: BTreeMap<u32, figcraft_collab::Processed>,
+        deleted: BTreeSet<figcraft_collab::NodeId>,
+        removed: BTreeSet<figcraft_collab::Entry>,
+        log: Vec<figcraft_collab::Accepted>,
+        branches: Vec<figcraft_collab::SharedBranch>,
+    }
+
+    #[test]
+    fn decode_snapshot_reads_snapshots_from_before_branch_histories() {
+        let branch = figcraft_collab::SharedBranch {
+            id: "b1".into(),
+            name: "Explore".into(),
+            time: 1,
+            client: 2,
+            status: figcraft_collab::BranchStatus::Active,
+            rev: 3,
+            base_diff: Vec::new(),
+            head_diff: Vec::new(),
+        };
+        let v2 = LegacySessionStateV2 {
+            session: 42,
+            snapshot: Vec::new(),
+            seq: 7,
+            next_client: 3,
+            issued: BTreeMap::new(),
+            deleted: BTreeSet::new(),
+            removed: BTreeSet::new(),
+            log: Vec::new(),
+            branches: vec![branch.clone()],
+        };
+        let (_, state) = decode_snapshot(&legacy_snapshot(&v2)).unwrap();
+        assert_eq!(state.branches, [branch], "the shared branches are kept");
+        assert!(state.branch_versions.is_empty());
     }
 }

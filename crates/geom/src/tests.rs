@@ -47,6 +47,78 @@ fn full_radius_is_capsule_and_bounds_hold() {
 }
 
 #[test]
+fn radii_shrink_only_where_a_side_cannot_hold_both_its_corners() {
+    let near = |a: Radii, b: Radii| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9);
+    // The pill of #3144: the left side holds 32 + 4 = 36 < 37.16, so top-left keeps 32; the right
+    // side's 32 + 32 is scaled to fill its 37.16, half each.
+    let pill = fit_radii(253.0, 37.16, [32.0, 32.0, 32.0, 4.0]);
+    assert!(near(pill, [32.0, 18.58, 18.58, 4.0]), "{pill:?}");
+    // Radii that fit are kept, even past half the shorter side.
+    assert!(near(fit_radii(100.0, 40.0, [36.0, 0.0, 0.0, 4.0]), [36.0, 0.0, 0.0, 4.0]));
+    assert!(near(fit_radii(100.0, 100.0, [100.0, 0.0, 0.0, 0.0]), [100.0, 0.0, 0.0, 0.0]));
+    // Equal radii still stop at half the shorter side, and a corner takes its tighter side.
+    assert!(near(fit_radii(100.0, 40.0, [1000.0; 4]), [20.0; 4]));
+    assert!(near(fit_radii(100.0, 40.0, [30.0, 0.0, 0.0, 30.0]), [20.0, 0.0, 0.0, 20.0]));
+    // Degenerate input: no radius, NaN, negative, infinite, an empty side.
+    assert_eq!(fit_radii(100.0, 40.0, [f64::NAN, -5.0, f64::INFINITY, 0.0]), [0.0; 4]);
+    assert_eq!(fit_radii(0.0, 40.0, [10.0; 4]), [0.0; 4]);
+    assert_eq!(fit_radii(f64::NAN, f64::NAN, [10.0; 4]), [0.0; 4]);
+    assert!(fit_radii(1e300, 1e300, [1e300; 4]).iter().all(|r| r.is_finite()));
+}
+
+#[test]
+fn a_large_radius_beside_a_small_one_is_drawn_whole() {
+    // 253 × 37.16 with top-left 32 and bottom-left 4: the top edge starts 32 in, the left edge 32
+    // down, and the top-left arc passes the point a 32 circle does.
+    let (w, h) = (253.0, 37.16);
+    let p = rounded_rect(w, h, [32.0, 32.0, 32.0, 4.0], 0.0);
+    let b = p.bounding_box();
+    assert!(b.x0 >= -1e-6 && b.y0 >= -1e-6 && b.x1 <= w + 1e-6 && b.y1 <= h + 1e-6, "{b:?}");
+    let kurbo::PathEl::MoveTo(start) = p.elements()[0] else { panic!("starts with a move") };
+    assert!((start - Point::new(32.0, 0.0)).hypot() < 1e-9, "{start:?}");
+    let on_arc = 32.0 - 32.0 * std::f64::consts::FRAC_1_SQRT_2;
+    assert!(p.contains(Point::new(on_arc + 0.05, on_arc + 0.05)) && !p.contains(Point::new(on_arc - 0.05, on_arc - 0.05)));
+    // Under half the height (18.58) the corner would already be filled here.
+    assert!(!p.contains(Point::new(4.0, 4.0)));
+    // Its area is the box less each corner's square-minus-quarter-circle.
+    let fitted = [32.0, 18.58, 18.58, 4.0];
+    let cut: f64 = fitted.iter().map(|r| r * r * (1.0 - PI / 4.0)).sum();
+    assert!((area(&p) - (w * h - cut)).abs() < 0.5, "{} vs {}", area(&p), w * h - cut);
+    // Every corner style and smoothing stays inside the box.
+    for style in [CornerStyle::Round, CornerStyle::Chamfer, CornerStyle::Concave, CornerStyle::Notch] {
+        for s in [0.0, 0.6, 1.0] {
+            let b = styled_rect(w, h, [32.0, 32.0, 32.0, 4.0], s, style).bounding_box();
+            assert!(b.x0 >= -1e-6 && b.y0 >= -1e-6 && b.x1 <= w + 1e-6 && b.y1 <= h + 1e-6, "{style:?} s={s} {b:?}");
+        }
+    }
+}
+
+#[test]
+fn large_opposite_notches_and_concave_corners_do_not_cross() {
+    // Each pair fits its sides (no neighbours), but reaches past the corner across: the outline
+    // would cross itself, its area the box less more than all of it. Scaled down to touch, the
+    // area is the box less each cut, the cuts apart.
+    let concave_area = |w: f64, h: f64, r: Radii| w * h - PI / 4.0 * r.iter().map(|r| r * r).sum::<f64>();
+    let notch_area = |w: f64, h: f64, r: Radii| w * h - r.iter().map(|r| r * r).sum::<f64>();
+    for (w, h, radii) in [(100.0, 100.0, [80.0, 0.0, 80.0, 0.0]), (100.0, 100.0, [0.0, 90.0, 0.0, 95.0]), (160.0, 60.0, [60.0, 0.0, 60.0, 0.0])] {
+        let notch = styled_rect(w, h, radii, 0.0, CornerStyle::Notch);
+        let concave = styled_rect(w, h, radii, 0.0, CornerStyle::Concave);
+        let (sum, n) = (radii.iter().sum::<f64>(), w.max(h));
+        let notched = radii.map(|r| if sum > n { r * n / sum } else { r });
+        let d = w.hypot(h);
+        let hollowed = radii.map(|r| if sum > d { r * d / sum } else { r });
+        assert!((area(&notch) - notch_area(w, h, notched)).abs() < 1e-6, "notch {w}×{h} {radii:?}: {}", area(&notch));
+        // (A concave corner is one cubic, a little off a quarter circle's area.)
+        assert!((area(&concave) - concave_area(w, h, hollowed)).abs() < 1e-3 * w * h, "concave {w}×{h} {radii:?}: {}", area(&concave));
+    }
+    // Round corners and chamfers that size keep it: they can't cross.
+    let round = rounded_rect(100.0, 100.0, [80.0, 0.0, 80.0, 0.0], 0.0);
+    assert!((area(&round) - (10_000.0 - 2.0 * 6400.0 * (1.0 - PI / 4.0))).abs() < 0.5, "{}", area(&round));
+    let chamfer = styled_rect(100.0, 100.0, [80.0, 0.0, 80.0, 0.0], 0.0, CornerStyle::Chamfer);
+    assert!((area(&chamfer) - (10_000.0 - 6400.0)).abs() < 1e-6, "{}", area(&chamfer));
+}
+
+#[test]
 fn smoothing_stays_in_bounds_and_reduces_area_less_than_sharp() {
     for s in [0.0, 0.3, 0.6, 1.0] {
         let p = rounded_rect(200.0, 120.0, [24.0, 0.0, 40.0, 8.0], s);
