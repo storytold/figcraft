@@ -279,6 +279,28 @@ fn point_joins_equal_to_the_layer_join_keep_a_plain_stroke() {
 }
 
 #[test]
+fn a_brush_stroke_exports_its_points_caps_and_joins() {
+    use figcraft_doc::{Brush, StrokeCap, StrokeJoin, VectorNetwork};
+    use figcraft_geom::kurbo::Point;
+    let svg_with = |styled: bool| {
+        let mut network = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(30.0, 40.0), Point::new(130.0, 40.0)], false);
+        if styled {
+            network.vertices[0].cap = Some(StrokeCap::Round);
+            network.vertices[1].join = Some(StrokeJoin::Round);
+        }
+        let mut d = Document::new("t");
+        let p = d.first_page().unwrap();
+        let v = d.create(p, NodeKind::Vector { network: network.into() }, "V", 0.0, 0.0, 130.0, 40.0).unwrap();
+        let n = d.get_mut(v).unwrap();
+        n.strokes = vec![Paint::solid(Color::from_hex("000000").unwrap())];
+        n.stroke.weight = 10.0;
+        n.stroke.brush = Some(Brush::new("ribbon"));
+        export_svg(&d, &[v], &SvgOptions::default()).unwrap()
+    };
+    assert_ne!(svg_with(true), svg_with(false));
+}
+
+#[test]
 fn unique_id_is_linear_for_repeated_names() {
     let d = Document::new("t");
     let opts = SvgOptions::default();
