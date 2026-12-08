@@ -1067,7 +1067,6 @@ status = "draft — needs native review"
 "Recent" = "Recentes"
 "Recent files" = "Arquivos recentes"
 "Recents" = "Recentes"
-"Recovered {n} unsaved files after the app quit unexpectedly: save them to keep them" = { one = "{n} arquivo não salvo foi recuperado após o app fechar inesperadamente: salve-o para mantê-lo", other = "{n} arquivos não salvos foram recuperados após o app fechar inesperadamente: salve-os para mantê-los" }
 "Rectangle" = "Retângulo"
 "Rectangles" = "Retângulos"
 "Red" = "Vermelho"

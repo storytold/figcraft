@@ -1112,7 +1112,6 @@ status = "draft — needs native review"
 "Recent" = "Terbaru"
 "Recent files" = "File terbaru"
 "Recents" = "Terbaru"
-"Recovered {n} unsaved files after the app quit unexpectedly: save them to keep them" = { other = "Memulihkan {n} file yang belum disimpan setelah aplikasi keluar tiba-tiba: simpan agar tidak hilang" }
 "Rectangle" = "Persegi panjang"
 "Rectangles" = "Persegi panjang"
 "Red" = "Merah"

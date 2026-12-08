@@ -625,9 +625,8 @@ pub fn rounded_side_strokes(w: f64, h: f64, radii: [f64; 4], smoothing: f64, sid
         StrokeAlign::Center => 0.5,
         StrokeAlign::Outside => 1.0,
     };
-    // Clamped like the fill: at most half the shorter side.
-    let max_r = non_negative(w.min(h)) / 2.0;
-    let radii = radii.map(|v| non_negative(v).min(max_r));
+    // Fitted like the fill.
+    let radii = figcraft_geom::fit_radii(w, h, radii);
     // Each corner's radius with the weights across and down it, clockwise from the top-left.
     let corners = [(radii[0], l, t), (radii[1], r, t), (radii[2], r, b), (radii[3], l, b)];
     let outer = if align == StrokeAlign::Inside {

@@ -22,7 +22,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "image.replace",
             "Replace image",
-            "{ids?, target? (fill|stroke, default fill), index? (default each layer's top image paint), data (base64) | path}  puts the image in the paint, keeping its fill mode, crop, position and adjustments; a paint at `index` that isn't an image becomes one, filling the layer; returns {image, width, height, changed}",
+            "{ids?, target? (fill|stroke, default fill), index? (default each layer's top image paint) | style (a colour style: id or name), index? (default its top image paint) | slots ([{id, fills, index, range: [start,end] | null}], paint slots as selection.colors names them, text ranges included), data (base64) | path}  puts the image in the paint, keeping its fill mode, crop, position and adjustments; a paint at `index` that isn't an image becomes one, filling the layer; returns {image, width, height, changed}",
             true,
             replace
         ),
@@ -191,22 +191,104 @@ fn adjust(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"changed": changed}))
 }
 
+/// The paints `image.replace` puts its image in.
+enum ReplaceInto {
+    /// Each layer's fill or stroke at `index` (default its top image paint).
+    Layers { ids: Vec<NodeId>, stroke: bool, index: Option<usize> },
+    /// Paint `index` of a colour style (default its top image paint).
+    Style { id: String, index: Option<usize> },
+    /// Paint slots as `selection.colors` names them, text ranges included.
+    Slots(Vec<crate::selection_colors::PaintTarget>),
+}
+
+impl ReplaceInto {
+    fn of(cmd: &str, s: &Session, p: &Value) -> Result<Self> {
+        let index = match get(p, "index") {
+            None | Some(Value::Null) => None,
+            Some(_) => Some(req_index(cmd, p, "index")?),
+        };
+        let given = |key| get(p, key).is_some_and(|v| !v.is_null());
+        if [given("ids") || given("id"), given("style"), given("slots")].into_iter().filter(|x| *x).count() > 1 {
+            return Err(bad(cmd, "pass one of `ids`, `style` or `slots`"));
+        }
+        if given("style") {
+            let key = req_string(cmd, p, "style")?;
+            let doc = s.doc()?;
+            let st = doc.styles.iter().find(|x| x.id == key || x.name == key).ok_or_else(|| bad(cmd, "no such style"))?;
+            if !matches!(st.kind, figcraft_doc::StyleKind::Paint { .. }) {
+                return Err(bad(cmd, "a color style is required"));
+            }
+            if crate::library::is_remote_style(doc, &st.id) {
+                return Err(EngineError::Disabled(cmd.into(), crate::library::READ_ONLY.into()));
+            }
+            return Ok(Self::Style { id: st.id.clone(), index });
+        }
+        if given("slots") {
+            let slots: Vec<crate::selection_colors::PaintTarget> = crate::params::parse(cmd, p, "slots")?.unwrap_or_default();
+            if slots.is_empty() {
+                return Err(bad(cmd, "`slots` must not be empty"));
+            }
+            let doc = s.doc()?;
+            if slots.iter().any(|t| t.paint(doc).is_none()) {
+                return Err(bad(cmd, "a paint slot no longer exists"));
+            }
+            return Ok(Self::Slots(slots));
+        }
+        Ok(Self::Layers { ids: req_targets(cmd, s, p)?, stroke: strokes(cmd, p)?, index })
+    }
+}
+
 fn replace(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "image.replace";
-    let ids = req_targets(cmd, s, p)?;
-    let stroke = strokes(cmd, p)?;
-    let index = match get(p, "index") {
-        None | Some(Value::Null) => None,
-        Some(_) => Some(req_index(cmd, p, "index")?),
-    };
+    let into = ReplaceInto::of(cmd, s, p)?;
     let bytes = super::create::image_bytes(cmd, p)?;
     let doc = s.doc_mut()?;
     let (image, width, height) = crate::cmd::create::add_readable_image(doc, bytes).map_err(|e| bad(cmd, e))?;
-    let changed = put_image(doc, &ids, stroke, index, &image)?;
+    let (changed, at) = match &into {
+        ReplaceInto::Layers { ids, stroke, index } => (put_image(doc, ids, *stroke, *index, &image)?, *index),
+        ReplaceInto::Style { id, index } => (put_style_image(doc, id, *index, &image), *index),
+        ReplaceInto::Slots(slots) => {
+            for slot in slots {
+                // A text range span by span: characters with differing paints keep theirs.
+                crate::selection_colors::edit_spans(doc, slot, cmd, |paint| set_image(paint, &image))?;
+            }
+            (slots.len(), None)
+        }
+    };
     if changed == 0 {
-        return Err(bad(cmd, if index.is_some() { "no paint at that index" } else { "the layers have no image paints" }));
+        return Err(bad(
+            cmd,
+            match (&into, at) {
+                (_, Some(_)) => "no paint at that index",
+                (ReplaceInto::Style { .. }, None) => "the style has no image paint",
+                _ => "the layers have no image paints",
+            },
+        ));
     }
     Ok(json!({"image": image, "width": width, "height": height, "changed": changed}))
+}
+
+/// Puts `image` in `paint`, keeping its fill mode, crop, position and adjustments; a paint that
+/// isn't an image becomes one, filling its layer.
+fn set_image(paint: &mut Paint, image: &str) {
+    match &mut paint.kind {
+        PaintKind::Image(img) => img.image = image.to_string(),
+        kind => *kind = Paint::image(image.to_string(), ImageScaleMode::Fill).kind,
+    }
+}
+
+/// Puts `image` in colour style `id`'s paint at `index` (default its top image paint), updating the
+/// layers that use the style; returns how many paints changed.
+fn put_style_image(doc: &mut Document, id: &str, index: Option<usize>, image: &str) -> usize {
+    let Some(style) = doc.styles.iter_mut().find(|x| x.id == id) else { return 0 };
+    let old = style.clone();
+    let figcraft_doc::StyleKind::Paint { paints } = &mut style.kind else { return 0 };
+    let at = index.or_else(|| paints.iter().rposition(|x| matches!(x.kind, PaintKind::Image(_))));
+    let Some(paint) = at.and_then(|i| paints.get_mut(i)) else { return 0 };
+    set_image(paint, image);
+    crate::style_vars::prune(style);
+    crate::cmd::styles::propagate_style(doc, id, Some(&old));
+    1
 }
 
 /// Puts `image` in each layer's paint at `index` (default its top image paint), keeping the
@@ -218,10 +300,7 @@ fn put_image(doc: &mut Document, ids: &[NodeId], stroke: bool, index: Option<usi
         let list = if stroke { &mut n.strokes } else { &mut n.fills };
         let at = index.or_else(|| list.iter().rposition(|x| matches!(x.kind, PaintKind::Image(_))));
         let Some(paint) = at.and_then(|i| list.get_mut(i)) else { continue };
-        match &mut paint.kind {
-            PaintKind::Image(img) => img.image = image.to_string(),
-            kind => *kind = Paint::image(image.to_string(), ImageScaleMode::Fill).kind,
-        }
+        set_image(paint, image);
         // Like any paint edit, the layer leaves its paint style.
         if stroke {
             n.styles.stroke = None;

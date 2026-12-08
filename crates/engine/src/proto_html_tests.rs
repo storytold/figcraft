@@ -132,6 +132,7 @@ global.location = {
 };
 global.history = { get state() { return entries[at].state; }, replaceState: (s) => (entries[at].state = s), back: () => { if (at > 0) { at--; changed++; } } };
 global.window = { open: (u) => opened.push('tab:' + u) };
+global.matchMedia = () => ({ matches: false });
 const all = Object.values(sections);
 global.document = listeners({
   body: { classList: classes() },
@@ -159,7 +160,7 @@ check('the hidden hotspot is not left while the pointer stays in its place', sho
 check('hovering makes no history entry', entries.length, 1);
 move(30, 30);
 check('leaving its place returns, then its mouse leave fires', shown(), '#s2');
-check('mouse leave marks its entry', history.state, 1);
+check('mouse leave marks its entry', history.state.i, 1);
 check('the hover screen\'s own hotspots are not left', entries.length, 2);
 
 restart('');
@@ -216,7 +217,7 @@ move(5, 5);
 check('a link to the screen under the hover screen shows it', shown(), '#s0');
 check('without a second entry for it', entries.length, 1);
 
-const withHistory = () => { restart(''); entries.push({ hash: '#s0', state: 1 }); at = 1; changed = 1; settle(); };
+const withHistory = () => { restart(''); entries.push({ hash: '#s0', state: { i: 1 } }); at = 1; changed = 1; settle(); };
 for (const before of [restart, withHistory]) {
   before('');
   const was = shown();
@@ -392,4 +393,181 @@ fn scrolling_frames_are_reported() {
     assert!(!ex(&mut s, "file.exportPrototypeHtml", json!({}))["warnings"].to_string().contains("scrolling"));
     ex(&mut s, "node.set", json!({"ids": [a], "props": {"overflow": "vertical"}}));
     assert!(ex(&mut s, "file.exportPrototypeHtml", json!({}))["warnings"].to_string().contains("scrolling"));
+}
+
+/// The `<style>` of the page.
+fn style(html: &str) -> &str {
+    let at = html.find("<style>").unwrap();
+    &html[at..at + html[at..].find("</style>").unwrap()]
+}
+
+/// The selector of the `data-{attr}` transition class of the first link in `screen`.
+fn class_of(screen: &str, attr: &str) -> Option<String> {
+    let at = screen.find(&format!("data-{attr}=\"")).map(|i| i + attr.len() + 7)?;
+    Some(format!(".t{}", &screen[at..at + screen[at..].find('"').unwrap()]))
+}
+
+#[test]
+fn navigate_transitions_play_as_css_and_back_plays_them_reversed() {
+    let mut s = Session::new();
+    let mut frames = Vec::new();
+    for x in [0, 200, 400, 600] {
+        frames.push(idv(&ex(&mut s, "frame.create", json!({"x": x, "y": 0, "width": 100, "height": 200}))));
+    }
+    let hot: Vec<_> =
+        frames.iter().map(|f| idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20, "parent": f})))).collect();
+    let push = json!({"type": "push", "direction": "left"});
+    ex(&mut s, "proto.interaction.add", json!({"id": hot[0], "dest": frames[1], "transition": push, "durationMs": 450, "easing": "easeIn"}));
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": hot[1], "dest": frames[2], "transition": {"type": "slideOut", "direction": "top"}, "durationMs": 200, "easing": "linear"}),
+    );
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": hot[2], "dest": frames[3], "transition": {"type": "smartAnimate"}, "easing": {"customBezier": {"x1": 0.1, "y1": 0.2, "x2": 0.3, "y2": 1.4}}}),
+    );
+    ex(&mut s, "proto.interaction.add", json!({"id": hot[3], "dest": frames[0]}));
+
+    let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
+    let html = html_of(&r);
+    let css = style(&html);
+
+    // Push left: the next screen comes from the right, the current one leaves to the left.
+    let (push, push_back) = (class_of(screen(&html, 0), "t").unwrap(), class_of(screen(&html, 0), "r").unwrap());
+    assert_ne!(push, push_back);
+    let ease_in = "cubic-bezier(0.32,0,0.67,0)";
+    for rule in [
+        format!("{push}:not(.from) .in img,{push}:not(.from) .out img{{transition:transform 0.45s {ease_in},opacity 0.45s {ease_in}}}"),
+        format!("{push}.from .in img{{transform:translate(100%,0%)}}"),
+        format!("{push} .out img{{transform:translate(-100%,0%)}}{push}.from .out img{{transform:none}}"),
+        // Back plays the push the other way, as long and with the same easing.
+        format!("{push_back}:not(.from) .in img,{push_back}:not(.from) .out img{{transition:transform 0.45s {ease_in}"),
+        format!("{push_back}.from .in img{{transform:translate(-100%,0%)}}"),
+        format!("{push_back} .out img{{transform:translate(100%,0%)}}"),
+    ] {
+        assert!(css.contains(&rule), "{rule}\n{css}");
+    }
+
+    // Slide out up: the current screen leaves upward on top, the next one rises 30% under it.
+    let (slide, slide_back) = (class_of(screen(&html, 1), "t").unwrap(), class_of(screen(&html, 1), "r").unwrap());
+    for rule in [
+        format!("transition:transform 0.2s linear,opacity 0.2s linear}}{slide}.from .in img{{transform:translate(0%,30%)}}"),
+        format!("{slide} .out img{{transform:translate(0%,-100%)}}"),
+        format!("{slide} .out{{z-index:2}}"),
+        // Reversed it is a slide in down: the screen shown comes down over the one left.
+        format!("{slide_back}.from .in img{{transform:translate(0%,-100%)}}"),
+        format!("{slide_back} .out img{{transform:translate(0%,30%)}}"),
+    ] {
+        assert!(css.contains(&rule), "{rule}\n{css}");
+    }
+    assert!(!css.contains(&format!("{slide_back} .out{{z-index")), "the slide in draws the screen shown on top");
+
+    // Smart animate dissolves, the same both ways, and says so.
+    let fade = class_of(screen(&html, 2), "t").unwrap();
+    assert_eq!(class_of(screen(&html, 2), "r"), Some(fade.clone()), "a dissolve back is the same class");
+    assert!(
+        css.contains(&format!("{fade}:not(.from) .in img,{fade}:not(.from) .out img{{transition:transform 0.3s cubic-bezier(0.1,0.2,0.3,1.4)")),
+        "{css}"
+    );
+    assert!(css.contains(&format!("{fade}.from .in img{{transform:translate(0%,0%);opacity:0}}")), "{css}");
+    assert!(r["warnings"].to_string().contains("smart animate (plays as dissolve)"), "{}", r["warnings"]);
+
+    // Instant links carry no transition; no transition is reported as left out.
+    assert_eq!((class_of(screen(&html, 3), "t"), class_of(screen(&html, 3), "r")), (None, None));
+    assert!(!r["warnings"].to_string().contains("transitions"), "{}", r["warnings"]);
+    // The script plays the reached entry's transition forward and the left entry's reverse back.
+    assert!(
+        html.contains("history.replaceState({i:st.i+1,t:m.t,r:m.r},'')")
+            && html.contains("go('back'in a.dataset?'back':a.hash,0,a.dataset)")
+            && html.contains("n.i<st.i?st.r")
+    );
+    // While a transition plays, neither screen's hotspots can be clicked or focused; the classes
+    // that hide them go when it ends or is cut short.
+    assert!(css.contains(".s.in a,.s.out a{visibility:hidden;pointer-events:none}"), "{css}");
+    assert!(html.contains("if(end)end();") && html.contains("f.classList.remove('out');t.classList.remove('in')"));
+}
+
+#[test]
+fn screens_of_different_sizes_move_inside_the_screen_shown() {
+    let mut s = Session::new();
+    let narrow = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 200})));
+    let wide = idv(&ex(&mut s, "frame.create", json!({"x": 200, "y": 0, "width": 400, "height": 300})));
+    let to_wide = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20, "parent": narrow})));
+    let to_narrow = idv(&ex(&mut s, "shape.rectangle", json!({"x": 210, "y": 10, "width": 20, "height": 20, "parent": wide})));
+    ex(&mut s, "proto.interaction.add", json!({"id": to_wide, "dest": wide, "transition": {"type": "push", "direction": "left"}}));
+    ex(&mut s, "proto.interaction.add", json!({"id": to_narrow, "dest": narrow, "transition": {"type": "dissolve"}}));
+    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+    let css = style(&html);
+
+    // Forward (narrow to wide) and back (wide to narrow) both clip to the box of the screen shown:
+    // it clips its own image, and the screen left is cut to that box, not to its own.
+    assert!(css.contains(".s.in{overflow:hidden;z-index:1}"), "{css}");
+    assert!(css.contains("pointer-events:none;clip-path:var(--clip,none)}"), "{css}");
+    assert!(!css.contains(".s.out{overflow") && !css.contains(".s.in,.s.out{overflow"), "the screen left is not cut to its own box: {css}");
+    assert!(
+        html.contains("const a=t.getBoundingClientRect(),o=f.getBoundingClientRect();f.style.setProperty('--clip',`inset(${a.top-o.top}px ${o.right-a.right}px ${o.bottom-a.bottom}px ${a.left-o.left}px)`)"),
+        "the clip is the shown screen's box, measured from the screen left (negative where it is bigger)"
+    );
+    assert!(html.contains("f.style.removeProperty('--clip')"), "the clip goes when the transition ends");
+    let (push, push_back) = (class_of(screen(&html, 0), "t").unwrap(), class_of(screen(&html, 0), "r").unwrap());
+    assert!(!css.contains(&format!("{push} .s.out{{clip-path:none}}")) && !css.contains(&format!("{push_back} .s.out{{clip-path:none}}")));
+    // A dissolve shows both screens whole.
+    let fade = class_of(screen(&html, 1), "t").unwrap();
+    assert!(css.contains(&format!("{fade} .s.out{{clip-path:none}}")), "{css}");
+}
+
+#[test]
+fn custom_curves_keep_the_presenters_limits() {
+    let mut s = Session::new();
+    let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 200})));
+    let b = idv(&ex(&mut s, "frame.create", json!({"x": 200, "y": 0, "width": 100, "height": 200})));
+    let go = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20, "parent": a})));
+    let easing = json!({"customBezier": {"x1": -0.5, "y1": -40, "x2": 1.5, "y2": 25}});
+    ex(&mut s, "proto.interaction.add", json!({"id": go, "dest": b, "transition": {"type": "dissolve"}, "easing": easing}));
+    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+    assert!(style(&html).contains("transition:transform 0.3s cubic-bezier(0,-10,1,10)"), "{}", style(&html));
+}
+
+#[test]
+fn springs_play_sampled_over_their_settle_time_and_repeats_share_a_class() {
+    let mut s = Session::new();
+    let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 200})));
+    let b = idv(&ex(&mut s, "frame.create", json!({"x": 200, "y": 0, "width": 100, "height": 200})));
+    for y in [10, 50] {
+        let go = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": y, "width": 20, "height": 20, "parent": a})));
+        ex(
+            &mut s,
+            "proto.interaction.add",
+            json!({"id": go, "dest": b, "transition": {"type": "moveIn", "direction": "bottom"}, "easing": "bouncy"}),
+        );
+    }
+    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+    let css = style(&html);
+    let home = screen(&html, 0);
+    assert_eq!(home.matches("data-t=\"0\"").count(), 2, "the same transition is one class: {home}");
+    let secs = (figcraft_doc::proto::Easing::Bouncy.seconds(300) * 1000.0).round() / 1000.0;
+    assert!(css.contains(&format!("transition:transform {secs}s ease-out,")), "a fallback for browsers without linear(): {css}");
+    assert!(css.contains(&format!("transition:transform {secs}s linear(0,")), "{css}");
+    assert!(css.contains(".t0.from .in img{transform:translate(0%,-100%)}"), "moving in downward starts above: {css}");
+    assert!(!css.contains(".t0 .out img"), "move in leaves the screen under it in place");
+}
+
+#[test]
+fn pointer_links_play_their_transitions_and_hovering_shows_at_once() {
+    let mut s = Session::new();
+    let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 200})));
+    let b = idv(&ex(&mut s, "frame.create", json!({"x": 200, "y": 0, "width": 100, "height": 200})));
+    let enter = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20, "parent": a})));
+    let hover = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 50, "width": 20, "height": 20, "parent": a})));
+    let push = json!({"type": "push", "direction": "left"});
+    ex(&mut s, "proto.interaction.add", json!({"id": enter, "trigger": {"type": "mouseEnter"}, "dest": b, "transition": push}));
+    ex(&mut s, "proto.interaction.add", json!({"id": hover, "trigger": {"type": "onHover"}, "dest": b, "transition": push}));
+
+    let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
+    let home = screen(&html_of(&r), 0).to_string();
+    assert!(home.contains("<a data-enter=\"#s1\" data-enter-t=\"0\" data-enter-r=\"1\""), "{home}");
+    assert!(home.contains("<a data-hover=\"#s1\" aria-label"), "while hovering carries no transition: {home}");
+    assert!(r["warnings"].to_string().contains("transitions while hovering"), "{}", r["warnings"]);
 }
