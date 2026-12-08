@@ -242,13 +242,38 @@ fn find_key(doc: &Document, root: NodeId, want: impl Fn(&Interaction) -> bool) -
     doc.subtree(root).into_iter().find_map(|id| doc.node(id)?.interactions.iter().position(&want).map(|k| (id, k)))
 }
 
+/// Whether a layer of `root` has a key/gamepad press or release on `name` pressed with `mods`.
+fn owns_key(doc: &Document, root: NodeId, name: &str, mods: KeyMods) -> bool {
+    find_key(doc, root, |it| it.trigger.fires_on_key(name, mods) || it.trigger.fires_on_key_release(name, mods)).is_some()
+}
+
+/// The keyboard's repeats of a key the prototype has a press or release on, while it is held (or
+/// its press waits its turn), are kept from the editor's shortcuts: they neither fire again nor
+/// restart its hold time, and an arrow key held for a hold time doesn't nudge the selection.
+fn consume_owned_repeats(p: &Presenter, ctx: &egui::Context, doc: &Document, root: NodeId, repeats: &[egui::Key]) {
+    for &key in repeats {
+        let held = p.held.iter().any(|h| h.owned && h.key == Some(key));
+        let waiting = || {
+            p.key_queue.iter().any(|e| {
+                e.down
+                    && e.key.is_some_and(|(k, m)| {
+                        k == key && owns_key(doc, root, k.name(), KeyMods { ctrl: m.ctrl, alt: m.alt, shift: m.shift, cmd: m.mac_cmd })
+                    })
+            })
+        };
+        if held || waiting() {
+            consume_key(ctx, key);
+        }
+    }
+}
+
 /// The key or controller button `name` (`key`: the keyboard's) went down with `mods`: it is held
 /// from now, for hold times and its release, and a key/gamepad press on it without a hold time
 /// fires. Returns whether that fired, and whether the prototype has a press or release on it.
 fn key_down(p: &mut Presenter, doc: &Document, root: NodeId, name: &str, key: Option<egui::Key>, mods: KeyMods, now: f64) -> (bool, bool) {
+    let used = owns_key(doc, root, name, mods);
     p.held.retain(|h| h.name != name);
-    p.held.push(Held { name: name.to_string(), key, mods, since: now, fired: Vec::new() });
-    let used = find_key(doc, root, |it| it.trigger.fires_on_key(name, mods) || it.trigger.fires_on_key_release(name, mods)).is_some();
+    p.held.push(Held { name: name.to_string(), key, mods, since: now, fired: Vec::new(), owned: used });
     let now_one = find_key(doc, root, |it| it.hold_secs() <= 0.0 && it.trigger.fires_on_key(name, mods));
     (now_one.is_some_and(|(id, k)| p.fire(id, k, None, now)), used)
 }
@@ -351,7 +376,16 @@ pub(super) struct InputMode {
 
 pub(super) fn input(p: &mut Presenter, ctx: &egui::Context, l: &Layout, mode: InputMode) {
     let InputMode { over_area, clicks, keys_on, pane, now } = mode;
-    let (pos, pressed, released, down, wheel, velocity, dt, keys, focused, keys_down) = ctx.input(|i| {
+    let (pos, pressed, released, down, wheel, velocity, dt, (keys, repeats), focused, keys_down) = ctx.input(|i| {
+        // The keyboard repeating a held key.
+        let repeats: Vec<egui::Key> = i
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                egui::Event::Key { key, pressed: true, repeat: true, .. } => Some(*key),
+                _ => None,
+            })
+            .collect();
         // Keys going down and up, in order.
         let keys: Vec<(egui::Key, egui::Modifiers, bool)> = i
             .events
@@ -372,7 +406,7 @@ pub(super) fn input(p: &mut Presenter, ctx: &egui::Context, l: &Layout, mode: In
             i.smooth_scroll_delta,
             i.pointer.velocity(),
             f64::from(i.unstable_dt).clamp(1.0 / 500.0, 0.1),
-            keys,
+            (keys, repeats),
             i.focused,
             i.keys_down.clone(),
         )
@@ -410,6 +444,9 @@ pub(super) fn input(p: &mut Presenter, ctx: &egui::Context, l: &Layout, mode: In
     let doc = &l.disp;
     let hot = hotspots(doc, root, &place, clip);
     p.hot.clone_from(&hot);
+    if keys_on {
+        consume_owned_repeats(p, ctx, doc, root, &repeats);
+    }
     if p.fire_waiting(root, now) {
         return;
     }

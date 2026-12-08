@@ -84,6 +84,8 @@ struct Held {
     mods: KeyMods,
     since: f64,
     fired: Vec<(NodeId, usize)>,
+    /// The prototype has a press or release on it: its repeats are the player's too.
+    owned: bool,
 }
 
 /// A key or controller button going down or up in the player: its name, the keyboard's key and

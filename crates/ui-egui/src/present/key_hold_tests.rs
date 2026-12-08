@@ -212,3 +212,32 @@ fn a_held_button_does_nothing_behind_a_link_notice() {
     assert_eq!(screen(&u), "A", "X's hold time ran out behind the notice: cancelled");
     assert_eq!(u.app.inspect()["presenter"]["held"], json!([]), "X was let go of");
 }
+
+#[test]
+fn repeats_of_a_held_prototype_key_reach_neither_the_editor_nor_its_hold_time() {
+    // In the preview pane, ArrowRight let go of after a 1 s hold goes to B. A layer outside the
+    // prototype is selected in the editor, where ArrowRight nudges it.
+    let mut s = Session::new();
+    let a = frame(&mut s, "A", 0.0);
+    let b = frame(&mut s, "B", 400.0);
+    let hot = id(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 30, "parent": a})));
+    on(&mut s, hot, "keyRelease", "ArrowRight", 1000, json!({"type": "navigate", "dest": b}));
+    let loose = id(&ex(&mut s, "shape.rectangle", json!({"x": 900, "y": 0, "width": 40, "height": 40})));
+    ex(&mut s, "select.set", json!({"ids": [loose]}));
+    let x = |u: &Harness| u.app.session.doc().unwrap().node(loose).unwrap().transform;
+    let mut u = Harness::new(s);
+    u.run("proto.preview", json!({"start": a}));
+    let over = Event::PointerMoved(u.pane().center());
+    u.frame(vec![over.clone()]);
+    let before = x(&u);
+    let repeat = Event::Key { key: Key::ArrowRight, physical_key: None, pressed: true, repeat: true, modifiers: Modifiers::NONE };
+    u.frame(vec![over.clone(), key(Key::ArrowRight, true)]);
+    // The keyboard repeats it for well past the hold time.
+    u.frames(80, || vec![repeat.clone()]);
+    assert_eq!(x(&u), before, "the repeats didn't nudge the editor's selection");
+    assert_eq!(u.preview()["name"], "A", "a release doesn't fire while the key is held");
+    u.frame(vec![key(Key::ArrowRight, false)]);
+    u.frames(2, Vec::new);
+    assert_eq!(u.preview()["name"], "B", "the repeats didn't restart the hold time: the release fires");
+    assert_eq!(x(&u), before);
+}
