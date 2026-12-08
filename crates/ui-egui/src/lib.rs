@@ -282,6 +282,8 @@ mod menu_overflow_tests;
 #[cfg(test)]
 mod menu_scroll_tests;
 #[cfg(test)]
+mod mind_image_ui_tests;
+#[cfg(test)]
 mod mind_map_handle_ui_tests;
 #[cfg(test)]
 mod mind_paste_tests;
