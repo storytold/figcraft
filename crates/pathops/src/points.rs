@@ -133,7 +133,8 @@ impl Traced {
 impl Styled {
     /// `None` when no point has a style of its own, or the stroke is a brush, or dashed and
     /// variable-width at once.
-    /// shortcut: brush strokes and dashed variable-width strokes keep the layer's caps and joins at every point; stroke them run by run too if asked for.
+    /// shortcut: dashed variable-width strokes keep the layer's caps and joins at every point; stroke them run by run too if asked for.
+    /// A brush draws the points' own caps and joins itself (`brush::Marks`).
     /// Joins equal to the layer do not require styled runs; stored overrides remain unchanged.
     pub(crate) fn new(net: &VectorNetwork, props: &StrokeProps) -> Option<Styled> {
         let dashed_variable = !props.dashes.is_empty() && props.profile().is_some();

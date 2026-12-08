@@ -572,6 +572,15 @@ whatever FigCraft's settings say, as above.
   vector layers centred on the point (default: the middle of the view), `size` px wide (default
   24) and drawn in `color` (default black), and selects it (`{id}`). Variants: Phosphor
   `regular`, `thin`, `light`, `bold`, `fill`, `duotone`; Bootstrap `regular`, `fill`.
+  `icons.sketch {strokes, query?, library?, variant?, limit?}` finds icons by drawing: `strokes` is
+  a list of strokes, each a list of points `[x, y]` or `{x, y}` (any units, y down, at most 20000
+  points), and the answer is the icons ranked by how like the drawing their shape is
+  (`{icons: [{library, variant, name, score}], total}`, `score` from 0 to 1, default limit 50).
+  Where and how big the drawing is doesn't matter; it is compared on a 32 × 32 grid with each
+  icon's outline, so a drawn outline also finds a filled icon. It matches shape only: a rotated or
+  mirrored drawing doesn't find the upright icon, and stroke order and direction are ignored. An
+  empty drawing or a single dot is refused. The first sketch search of a library's variant renders
+  each of its icons once (a second or so); later ones reuse that.
 - **Wrap style** (`auto`, `balance`, `pretty`) works at three levels: `wrapStyle` on `node.set`
   sets the layer (every paragraph); with `start`/`end` it sets the paragraphs those chars touch,
   and a paragraph's own style beats the layer's. `text.wrapStyle` sets the selected paragraphs while
@@ -664,9 +673,9 @@ a later step can use `{"$step": 0, "field": "ids/0"}` to target the first match.
 | `run_command {command, params}` | Run any command (e.g. `align.left`, `layout.add`, `component.create`, `instance.place` (drop an instance at a page point into the frame or auto layout slot under it), `component.exposeInstance` / `instance.exposed` (nested instance properties on instances), `component.makeSlot` / `instance.slotInsert` / `instance.resetSlot` (slots, below), `inspect.code` (CSS, HTML + CSS for a whole frame, React, Leptos, Vue, SwiftUI, Jetpack Compose, ArkUI or Flutter for a layer; components take their properties as parameters and instances are calls, see Developer Mode below), `inspect.properties` (layout, auto layout, typography, fills, strokes and effects with their style and variable names; `colorFormat`: hex, rgb, css, hsl or hsb), `inspect.assets` (layers under the selection with export settings, icons and images, each with its `kind`), `inspect.code` takes `unit: rem` and `rootFontSize` for CSS, HTML, React, Leptos and Vue, `style.create`, `variable.bind`, `variable.update` (rename, describe, scope), `variable.set` with `{alias}` or a colour calculation (`{alpha}`, `{mix}`), `variable.renameMode` / `variable.removeMode`, `variable.deleteCollection`, `proto.interaction.add`, `codeConnect.set` (components linked to real code, see Developer Mode below)). |
 | `batch {commands: [{command, params}], label?}` | Several commands as one undo step (`command.batch`), which keeps one copy of the document however many steps there are (an `edit.undo` step undoes the batch's edits so far together); all-or-nothing for open documents and their document state. Failed inner commands are removed from the journal; preferences, clipboard, tool state and UI requests are not rolled back. A step can use what an earlier step returned: name it with `"as": "card"` and `{"$ref": "card"}` anywhere in a later step's params becomes the `id` in its result (`{"$step": n}` does the same by zero-based position); `"field"` takes another key or a slash path such as `ids/0` (see Step references below). |
 | `create_node {type, x, y, width, height, parent, index, name, text, path, props, fields?, outline?}` | Create a frame, rectangle, ellipse, polygon, star, line, arrow, text, vector, section, component or slice; returns `{id, node}`. `warnings` reports a fontFamily that isn't installed (with where to get it) or a fontStyle that draws in another face. `fields` / `outline` shrink `node` as they do for `get_node`; a bad option is an error and creates nothing. |
-| `set_properties {ids, props, fields?, outline?}` | `node.set` on layers (geometry, fills, strokes, effects, corner radius, auto layout, sizing, constraints, masks (`isMask`, `maskType: alpha\|vector\|luminance`), handoff status (`devStatus: none\|readyForDev\|completed`; marking again clears "Changed"), a section's `sectionContentsHidden`, text…); returns the updated layers (up to 20) and `warnings` (a fontFamily that isn't installed, with where to get it; a fontStyle that draws in another face), which `fields` / `outline` shrink as they do for `get_node`; a bad option is an error and sets nothing. |
+| `set_properties {ids, props, fields?, outline?}` | `node.set` on layers (geometry, fills, strokes, effects, corner radius, auto layout, sizing, constraints, masks (`isMask`, `maskType: alpha\|vector\|luminance`, `showMask`: the mask also draws as a layer under what it masks), handoff status (`devStatus: none\|readyForDev\|completed`; marking again clears "Changed"), a section's `sectionContentsHidden`, text…); returns the updated layers (up to 20) and `warnings` (a fontFamily that isn't installed, with where to get it; a fontStyle that draws in another face), which `fields` / `outline` shrink as they do for `get_node`; a bad option is an error and sets nothing. |
 | `create_node {type, x, y, width, height, parent, index, name, text, path, props, children}` | Create a frame, rectangle, ellipse, polygon, star, line, arrow, text, vector, section, component or slice; returns `{id, node}`. `warnings` reports a fontFamily that isn't installed (with where to get it) or a fontStyle that draws in another face. `children` makes the layers inside it in the same call and undo step: each takes the same keys but `parent`, its own `children` included, and the result's `children` mirrors the tree (`[{id, children?}, …]`), so a batch step names any of them with a `field` path such as `children/1/id`. A refused child is named by its place (`children[1].children[0]: …`) and nothing is made (#2185). |
-| `set_properties {ids, props}` | `node.set` on layers (geometry, fills, strokes, effects, corner radius, auto layout, sizing, constraints, masks (`isMask`, `maskType: alpha\|vector\|luminance`), handoff status (`devStatus: none\|readyForDev\|completed`; marking again clears "Changed"), a section's `sectionContentsHidden`, text…); returns the updated layers. |
+| `set_properties {ids, props}` | `node.set` on layers (geometry, fills, strokes, effects, corner radius, auto layout, sizing, constraints, masks (`isMask`, `maskType: alpha\|vector\|luminance`, `showMask`: the mask also draws as a layer under what it masks), handoff status (`devStatus: none\|readyForDev\|completed`; marking again clears "Changed"), a section's `sectionContentsHidden`, text…); returns the updated layers. |
 | `inspect_document {depth, allPages, fields?, outline?}` | The document as JSON (its `id`, layer tree, styles, selection, history); `fields` selects layer properties, `outline: true` gives a compact tree (below). The tools that act on a document also take `document` (see Naming the document below). |
 | `get_node {id, depth, fields?, outline?}` | One layer as JSON; takes the same `fields` and `outline` options; `pluginData` (`{key: value}`, values as strings) when the layer or page has layer data written with `set_properties {props: {pluginData}}`. |
 | `design_context {ids?, scope?, depth?, maxNodes?, maxBytes?}` | Everything needed to build a design in one read: see [Design context](#design-context). |
@@ -1706,6 +1715,16 @@ a subtracted hole reaches what's behind it); while the group or one of its opera
 operands are hit instead, so each can be picked. `bool.flatten` bakes the result. Only the operands from the edited one up are
 recombined during a drag (`figcraft_render::boolean`; timed by `cargo xtask bench`).
 
+`bool.subtractEach` / `bool.intersectEach {ids?}` take two or more layers, none inside another, and
+let the topmost cut each of the others in a new boolean group of its own (a copy of it for all but
+the layer right beneath it), in that layer's place (its frame or group and stacking order, its mask
+role, auto layout sizing and constraints) and painted like it (fills, or the default shape fill
+when it has none, strokes, effects, opacity and blend; in an outer boolean group it keeps how the
+layer combined there). A plain group is cut layer by layer, so its layers keep their colours; its
+hidden layers stay as they are. One undo step; the new groups are returned as `ids` and, when on
+the current page, selected. Fewer than two layers (after dropping layers inside other selected ones)
+are refused.
+
 ### Shape builder
 
 The selected shapes' outlines split the canvas into regions (areas covered by the same shapes).
@@ -1982,6 +2001,13 @@ design it replaces is first kept as an autosave unless a version of it was just 
 `version.rename {id | index, name, description?}` (a titled autosave becomes a named version),
 `version.delete {id | index}` and
 `version.duplicate {id | index}` (opens the version as a new document tab).
+`version.compare {from, to?, show?}` compares two versions without editing anything: each side is a
+version id or index, or `"current"` (the default for `to`: the file as it is now, also while
+another version is shown). It returns `{name, from, to, changed, added, removed, modified,
+truncated, changes}`, where `from` and `to` are the versions as `version.list` lists them (`null`
+for the current file) and each change is a layer added, removed or changed, page by page (`depth`
+0 is a page), with its property changes as Inspect formats them (`width 120 → 136`), like
+`dev.compare`. `show: true` opens the compare window in the app, side by side or overlaid.
 `version.preview {id | index}` shows a version in place of the document, read-only: edits, undo and
 gestures are refused until `version.restore` keeps it or `version.exitPreview` goes back. Saving,
 closing or saving a version ends the preview first, and `version.list` marks the shown version
@@ -2620,7 +2646,9 @@ unbinds): `fill` or `fills/<i>/color` and `fills/<i>/stops/<j>/color` on a paint
 `letterSpacing`, `fontWeight` (numbers; a weight picks the family's face nearest it and sets the
 `wght` axis of a variable font), `fontFamily`, `fontStyle` (strings; a bound weight and a bound style
 name replace each other) on a text style. Each layer using the style shows the
-field in its own modes and stays linked; `style.list` gives a style's `bound` map.
+field in its own modes and stays linked; `style.list` gives a style's `bound` map. With `library`
+(an enabled library), `variable` is one that library publishes: it is copied in as a linked,
+read-only copy and the style binds that copy, in one step.
 
 `effect.add {ids?, type? | effect?}` adds an effect (`dropShadow`, `innerShadow`, `layerBlur`,
 `backgroundBlur`, `noise`, `texture`, `glass`) with its defaults, or the full `effect` object;
@@ -2669,7 +2697,12 @@ through the outlines of its layers.
   `rotationJitter` (0–1, up to half a turn) and `scatter` (0–4 weights off the path), repeatably
   from `seed`. The stroke weight sets the brush's size and a width profile scales it along the
   path. Brushes draw on the canvas, in PNG, SVG and PDF (as filled outlines) and `vector.outlineStroke`
-  flattens them; dashes don't apply to brushes.
+  flattens them; dashes don't apply to brushes. The layer's caps and joins don't change a brush,
+  but a point's own (`vector.edit.strokeCap`, `vector.edit.strokeJoin`) do: a stretch brush draws a
+  point's join on the outside of a bend there, on each strand of the brush and as far out as the
+  brush is wide there, and a point's cap where an open path starts or ends on it, as wide as the
+  brush is at that end (a pointed end, as the taper's, stays pointed). A scatter brush draws no joins,
+  and a point's cap as a whole disc or square a weight wide, centred on the path's end. A point's own arrow cap puts an arrowhead there.
 - **Pen pressure**: the Pencil records pressure into the stroke's width profile (up to 32 points by
   length; medium pressure, 0.5, draws the stroke weight, from a tenth of it to twice it); without
   pressure (a mouse) the stroke stays uniform. `pointer` takes `pressure` and, for drags,

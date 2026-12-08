@@ -2,6 +2,7 @@
 //! the frames and whose click interactions are links, and says what it left out.
 
 use base64::Engine as _;
+use figcraft_doc::NodeId;
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -32,7 +33,7 @@ fn clicks_become_links_between_screens_and_the_rest_is_reported() {
     );
     ex(&mut s, "proto.interaction.add", json!({"id": back, "action": {"type": "back"}}));
     ex(&mut s, "proto.interaction.add", json!({"id": bad, "action": {"type": "openUrl", "url": "javascript:alert(1)"}}));
-    ex(&mut s, "proto.interaction.add", json!({"id": a, "trigger": {"type": "onHover"}, "action": {"type": "navigate", "dest": b}}));
+    ex(&mut s, "proto.interaction.add", json!({"id": a, "trigger": {"type": "onPress"}, "action": {"type": "navigate", "dest": b}}));
     ex(&mut s, "proto.flow.add", json!({"start": b}));
 
     let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
@@ -47,7 +48,334 @@ fn clicks_become_links_between_screens_and_the_rest_is_reported() {
     assert!(html.find("id=\"s1\"").unwrap() > html.find("id=\"s0\"").unwrap(), "the start screen comes last, after the screens that hide it");
     assert!(home.contains("data:image/png;base64,"), "the screen's image is inside the file");
     let warnings = r["warnings"].to_string();
-    assert!(warnings.contains("While hovering") && warnings.contains("http") && warnings.contains("after its first"), "{warnings}");
+    assert!(warnings.contains("While pressing") && warnings.contains("http") && warnings.contains("after its first"), "{warnings}");
+}
+
+#[test]
+fn mouse_enter_leave_and_hover_follow_the_pointer() {
+    let mut s = Session::new();
+    let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 200})));
+    let b = idv(&ex(&mut s, "frame.create", json!({"x": 200, "y": 0, "width": 100, "height": 200})));
+    let enter = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20, "parent": a})));
+    let leave = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 50, "width": 20, "height": 20, "parent": a})));
+    let hover = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 90, "width": 20, "height": 20, "parent": a})));
+    let web = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20, "parent": b})));
+    ex(&mut s, "proto.interaction.add", json!({"id": enter, "trigger": {"type": "mouseEnter"}, "action": {"type": "navigate", "dest": b}}));
+    ex(&mut s, "proto.interaction.add", json!({"id": enter, "action": {"type": "openUrl", "url": "https://example.com/click"}}));
+    ex(&mut s, "proto.interaction.add", json!({"id": leave, "trigger": {"type": "mouseLeave"}, "action": {"type": "back"}}));
+    ex(&mut s, "proto.interaction.add", json!({"id": hover, "trigger": {"type": "onHover"}, "action": {"type": "navigate", "dest": b}}));
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": web, "trigger": {"type": "mouseEnter"}, "action": {"type": "openUrl", "url": "https://example.com/?a=1&b=2"}}),
+    );
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": web, "trigger": {"type": "mouseLeave"}, "action": {"type": "openUrl", "url": "javascript:alert(1)"}}),
+    );
+
+    let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
+    let html = html_of(&r);
+    let (home, details) = (screen(&html, 0), screen(&html, 1));
+    assert!(
+        home.contains("<a data-enter=\"#s1\" href=\"https://example.com/click\" target=\"_blank\""),
+        "a layer's click and mouse enter share its hotspot: {home}"
+    );
+    assert!(home.contains("<a data-leave=\"back\""), "mouse leave goes back, without a click link");
+    assert!(home.contains("<a data-hover=\"#s1\""), "while hovering shows the other screen");
+    assert!(details.contains("data-enter=\"https://example.com/?a=1&amp;b=2\""), "web links on mouse enter, escaped");
+    assert!(!details.contains("data-leave") && !html.contains("javascript:alert"), "only web links leave the prototype");
+    for js in ["pointermove", "pointerleave", "dataset", "classList.add('hov')", "a:not([href]){pointer-events:none}"] {
+        assert!(html.contains(js), "the script follows the pointer: {js}");
+    }
+    let warnings = r["warnings"].to_string();
+    for w in ["While hovering", "Mouse enter", "Mouse leave"] {
+        assert!(!warnings.contains(w), "{w} is exported: {warnings}");
+    }
+    assert!(warnings.contains("http"), "{warnings}");
+}
+
+/// A browser just big enough for the exported script: screens are 100 by 100 at the origin, so a
+/// hotspot's percentages are its pixels, and a click goes to the top-most hotspot under it that the
+/// page's style lets take pointer events. `PAGE` holds the page without its script, `SCRIPT` the script.
+const STUB: &str = r#"
+const listeners = (o) => { o.l = {}; o.addEventListener = (t, f) => (o.l[t] = o.l[t] || []).push(f); o.fire = (t, e) => (o.l[t] || []).forEach((f) => f(e)); return o; };
+const classes = (init) => { const s = new Set(init); return { add: (c) => s.add(c), remove: (c) => s.delete(c), contains: (c) => s.has(c) }; };
+const sections = {};
+const screenBox = () => ({ left: 0, top: 0, right: 100, bottom: 100 });
+for (const m of PAGE.matchAll(/<section id="(s\d+)" class="([^"]*)"(.*?)<\/section>/g)) {
+  // A scrolling screen: its box is the screen, its content as wide and as tall as its aspect ratio
+  // says, moved up by the box's `scrollTop`.
+  const c = m[3].match(/<div class="c" style="[^"]*aspect-ratio:([\d.]+)\/([\d.]+)/);
+  const box = c && { scrollTop: 0, getBoundingClientRect: screenBox };
+  const tall = c ? (100 * +c[2]) / +c[1] : 100;
+  const anchors = [...m[3].matchAll(/<a([^>]*)>/g)].map((t) => {
+    const attr = (n) => { const v = t[1].match(new RegExp(' ' + n + '="([^"]*)"')); return v && v[1].replace(/&amp;/g, '&'); };
+    const pc = (n) => +t[1].match(new RegExp(n + ':([\\d.]+)%'))[1];
+    const a = { href: attr('href'), name: attr('aria-label'), dataset: {} };
+    for (const d of t[1].matchAll(/ data-([a-z-]+)(?:="([^"]*)")?/g)) a.dataset[d[1].replace(/-(\w)/g, (_, c) => c.toUpperCase())] = d[2] === undefined ? '' : d[2].replace(/&amp;/g, '&');
+    a.hash = a.href;
+    a.closest = () => a;
+    a.matches = (sel) => sel === '[href^="' + '#s"]' && !!a.href && a.href.startsWith('#s');
+    const [x, y, w, h] = [pc('left'), pc('top'), pc('width'), pc('height')];
+    const top = () => (y * tall) / 100 - (box ? box.scrollTop : 0);
+    a.getBoundingClientRect = () => ({ left: x, top: top(), right: x + w, bottom: top() + (h * tall) / 100 });
+    return a;
+  });
+  sections[m[1]] = {
+    id: m[1],
+    classList: classes(m[2].split(' ')),
+    querySelectorAll: (sel) => (sel === 'a[data-after]' ? anchors.filter((a) => a.dataset.after !== undefined) : anchors),
+    querySelector: (s) => (s === '.v' ? box : null),
+    getBoundingClientRect: screenBox,
+    box,
+  };
+}
+const opened = [];
+let entries = [{ hash: '', state: null }], at = 0;
+const win = listeners({});
+global.addEventListener = win.addEventListener;
+// `hashchange` comes later, as a task of its own: here only at the next check, after any pointer
+// events in between.
+let changed = 0;
+const settle = () => { for (; changed > 0; changed--) win.fire('hashchange', {}); };
+global.location = {
+  get hash() { return entries[at].hash; },
+  set hash(v) { entries = entries.slice(0, at + 1); entries.push({ hash: v, state: null }); at++; changed++; },
+  set href(v) { opened.push(v); },
+};
+global.history = { get state() { return entries[at].state; }, replaceState: (s) => (entries[at].state = s), back: () => { if (at > 0) { at--; changed++; } } };
+// A new tab without a click: the browser opens it, or blocks it as a pop-up and returns null.
+let blocked = false;
+global.open = (u) => (blocked ? null : (opened.push('tab:' + u), {}));
+global.matchMedia = () => ({ matches: false });
+const all = Object.values(sections);
+global.document = listeners({
+  body: { classList: classes() },
+  documentElement: listeners({}),
+  querySelector: (s) =>
+    s === '.start' ? all.find((x) => x.classList.contains('start')) : s === '.s:target' ? sections[location.hash.slice(1)] || null : sections[s.slice(1)],
+  querySelectorAll: () => [],
+});
+eval(SCRIPT);
+const visible = () => all.find((x) => x.classList.contains('hov')) || sections[location.hash.slice(1)] || document.querySelector('.start');
+const shown = () => (document.body.classList.contains('h') ? visible().id + ' (hover)' : location.hash || 'start');
+const mouse = { pointerType: 'mouse' }, touch = { pointerType: 'touch' };
+const move = (x, y, e = mouse) => document.fire('pointermove', { ...e, clientX: x, clientY: y });
+const takesClicks = (a) => a.href || !PAGE.includes('.s a:not([href]){pointer-events:none}');
+const clickAt = (x, y) => {
+  const r = (a) => a.getBoundingClientRect();
+  const top = visible().querySelectorAll().filter((a) => takesClicks(a) && x >= r(a).left && x < r(a).right && y >= r(a).top && y < r(a).bottom).pop();
+  document.fire('click', { target: top || { closest: () => null }, preventDefault() {} });
+};
+const check = (what, got, want) => { if (got !== want) { console.error(what + ': got ' + got + ', want ' + want); process.exit(1); } settle(); };
+const restart = (hash) => { entries = [{ hash, state: null }]; at = 0; changed = 1; settle(); };
+
+move(10, 10);
+check('hovering shows its screen', shown(), 's1 (hover)');
+move(12, 12);
+check('the hidden hotspot is not left while the pointer stays in its place', shown(), 's1 (hover)');
+check('hovering makes no history entry', entries.length, 1);
+move(30, 30);
+check('leaving its place returns, then its mouse leave fires', shown(), '#s2');
+check('mouse leave marks its entry', history.state.i, 1);
+check('the hover screen\'s own hotspots are not left', entries.length, 2);
+
+restart('');
+move(10, 10);
+document.documentElement.fire('pointerleave', mouse);
+check('leaving the window also leaves the hotspot', shown(), '#s2');
+
+restart('');
+move(50, 10);
+check('mouse enter navigates', shown(), '#s1');
+move(50, 50);
+check('mouse enter goes back to a screen the prototype showed', shown(), 'start');
+
+restart('#s1');
+move(50, 50);
+move(10, 10);
+move(30, 30);
+check('back never leaves the prototype at the start of its history', shown(), '#s1');
+check('nothing opened', opened.length, 0);
+
+restart('');
+move(50, 80);
+move(51, 81);
+check('the screen change is not a mouse leave: its back stays undone', shown(), '#s1');
+check('one entry', entries.length, 2);
+
+restart('');
+move(15, 55, touch);
+check('a touch does not hover', shown(), 'start');
+clickAt(15, 55);
+check('a click passes the hover-only layer on top to the clicking one below', shown(), '#s1');
+
+restart('');
+move(15, 55);
+check('the top-most layer that hovers shows its screen, past one on top that only leaves', shown(), 's2 (hover)');
+move(25, 65);
+check('leaving the hovering layer returns', shown(), 'start');
+move(35, 75);
+check('the layer on top enters and leaves too', shown(), '#s2');
+
+restart('');
+move(80, 80);
+check('a web link on mouse enter', opened.join(), 'https://example.com/?a=1&b=2');
+
+restart('');
+move(25, 10);
+move(15, 10);
+check('a Back with nowhere to go does not stop the hover it moved onto', shown(), 's1 (hover)');
+
+restart('#s0');
+move(15, 15);
+check('hovering over a screen the history is on', shown(), 's1 (hover)');
+move(5, 5);
+check('a link to the screen under the hover screen shows it', shown(), '#s0');
+check('without a second entry for it', entries.length, 1);
+
+restart('');
+move(15, 15);
+move(5, 5);
+check('a link to the start screen under a hover screen, opened without a fragment, shows it', shown(), 'start');
+check('without an entry for it', entries.length, 1);
+
+for (const block of [false, true]) {
+  restart('');
+  opened.length = 0;
+  blocked = block;
+  move(80, 20);
+  check(block ? 'a blocked new tab opens the link here' : 'a new tab on mouse enter', opened.join(), block ? 'https://example.com/new' : 'tab:https://example.com/new');
+}
+blocked = false;
+
+const withHistory = () => { restart(''); entries.push({ hash: '#s0', state: { i: 1 } }); at = 1; changed = 1; settle(); };
+for (const before of [restart, withHistory]) {
+  before('');
+  const was = shown();
+  move(15, 15);
+  check('hovering', shown(), 's1 (hover)');
+  clickAt(15, 15);
+  check('a clicked Back on a hover screen returns to the screen under it', shown(), was);
+  check('without leaving it in history', at, entries.length - 1);
+}
+withHistory();
+move(16, 4);
+move(16, 5);
+check('a mouse enter Back on a hover screen returns to the screen under it', shown(), '#s0');
+check('and stays on its entry', at, 1);
+
+// `s3` scrolls: 170 tall in a box 100 tall, a hover hotspot at 150 to 170, below the box.
+restart('#s3');
+move(50, 160);
+check('a hotspot scrolled out of view does not hover where it would be', shown(), '#s3');
+move(50, 60);
+sections.s3.box.scrollTop = 100;
+document.fire('scroll', {});
+check('scrolling it under a still pointer hovers it', shown(), 's0 (hover)');
+move(50, 95);
+check('its hover ends where it leaves the box, not where the hotspot would go on', shown(), '#s3');
+console.log('ok');
+"#;
+
+#[test]
+fn hover_triggers_play_in_the_page_script() {
+    let mut s = Session::new();
+    let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100})));
+    let b = idv(&ex(&mut s, "frame.create", json!({"x": 200, "y": 0, "width": 100, "height": 100})));
+    let c = idv(&ex(&mut s, "frame.create", json!({"x": 400, "y": 0, "width": 100, "height": 100})));
+    let layer = |s: &mut Session, parent: NodeId, x: i64, y: i64, name: &str| {
+        idv(&ex(s, "shape.rectangle", json!({"x": x, "y": y, "width": 20, "height": 20, "parent": parent, "name": name})))
+    };
+    // A screen that scrolls down to a hover hotspot below its edge.
+    let d = idv(&ex(&mut s, "frame.create", json!({"x": 600, "y": 0, "width": 100, "height": 100})));
+    ex(&mut s, "node.set", json!({"ids": [d], "props": {"overflow": "vertical"}}));
+    let below = layer(&mut s, d, 40, 150, "below");
+    ex(&mut s, "proto.interaction.add", json!({"id": below, "trigger": {"type": "onHover"}, "dest": a}));
+    let (hover, enter, tap) = (layer(&mut s, a, 0, 0, "hover"), layer(&mut s, a, 40, 0, "enter"), layer(&mut s, a, 0, 40, "tap"));
+    // Above the clicking `tap`, a layer that only leaves.
+    let cover = layer(&mut s, a, 10, 50, "cover");
+    let (web, bounce) = (layer(&mut s, a, 70, 70, "web"), layer(&mut s, a, 40, 70, "bounce"));
+    let noback = layer(&mut s, a, 20, 0, "noback");
+    let newtab = layer(&mut s, a, 70, 10, "newtab");
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": newtab, "trigger": {"type": "mouseEnter"}, "action": {"type": "openUrl", "url": "https://example.com/new"}}),
+    );
+    let (leave, back) = (layer(&mut s, b, 0, 0, "leave"), layer(&mut s, b, 40, 40, "back"));
+    // Inside where `hover` is, on its hover screen: a link back to the screen under it.
+    let home = idv(&ex(&mut s, "shape.rectangle", json!({"x": 2, "y": 2, "width": 6, "height": 6, "parent": b, "name": "home"})));
+    let add = |s: &mut Session, id: NodeId, trigger: &str, action: Value| {
+        ex(s, "proto.interaction.add", json!({"id": id, "trigger": {"type": trigger}, "action": action}));
+    };
+    add(&mut s, hover, "onHover", json!({"type": "navigate", "dest": b}));
+    add(&mut s, hover, "mouseLeave", json!({"type": "navigate", "dest": c}));
+    add(&mut s, enter, "mouseEnter", json!({"type": "navigate", "dest": b}));
+    add(&mut s, tap, "onHover", json!({"type": "navigate", "dest": c}));
+    add(&mut s, tap, "onClick", json!({"type": "navigate", "dest": b}));
+    add(&mut s, cover, "mouseLeave", json!({"type": "navigate", "dest": c}));
+    add(&mut s, bounce, "mouseEnter", json!({"type": "navigate", "dest": b}));
+    add(&mut s, bounce, "mouseLeave", json!({"type": "back"}));
+    add(&mut s, web, "mouseEnter", json!({"type": "openUrl", "url": "https://example.com/?a=1&b=2", "newTab": false}));
+    add(&mut s, leave, "mouseLeave", json!({"type": "back"}));
+    add(&mut s, back, "mouseEnter", json!({"type": "back"}));
+    add(&mut s, noback, "mouseLeave", json!({"type": "back"}));
+    add(&mut s, home, "mouseEnter", json!({"type": "navigate", "dest": a}));
+    // Back on the hover screen, within where `hover` is: clicked, and on mouse enter.
+    let clickback = idv(&ex(&mut s, "shape.rectangle", json!({"x": 12, "y": 12, "width": 6, "height": 6, "parent": b})));
+    let enterback = idv(&ex(&mut s, "shape.rectangle", json!({"x": 14, "y": 2, "width": 4, "height": 4, "parent": b})));
+    add(&mut s, clickback, "onClick", json!({"type": "back"}));
+    add(&mut s, enterback, "mouseEnter", json!({"type": "back"}));
+
+    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+    let script = &html[html.find("<script>").unwrap() + 8..html.find("</script>").unwrap()];
+    let page = html.replace(script, "");
+    let source =
+        format!("const PAGE = {};\nconst SCRIPT = {};\n{STUB}", serde_json::to_string(&page).unwrap(), serde_json::to_string(script).unwrap());
+    let path = std::env::temp_dir().join(format!("figcraft-proto-html-{}.js", std::process::id()));
+    std::fs::write(&path, source).unwrap();
+    let run = std::process::Command::new("node").arg(&path).output();
+    let _ = std::fs::remove_file(&path);
+    match run {
+        // Without Node.js there is nothing to run the script; the markup tests above still hold.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => eprintln!("node not found: the page script was not run"),
+        Err(e) => panic!("{e}"),
+        Ok(out) => assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)),
+    }
+}
+
+#[test]
+fn hover_triggers_report_what_they_cannot_play() {
+    let mut s = Session::new();
+    let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 200})));
+    let b = idv(&ex(&mut s, "frame.create", json!({"x": 200, "y": 0, "width": 100, "height": 200})));
+    let back = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20, "parent": a})));
+    let late = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 50, "width": 20, "height": 20, "parent": a})));
+    let tab = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 90, "width": 20, "height": 20, "parent": a})));
+    ex(&mut s, "proto.interaction.add", json!({"id": back, "trigger": {"type": "onHover"}, "action": {"type": "back"}}));
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": late, "trigger": {"type": "mouseLeave"}, "delayMs": 300, "actions": [{"type": "navigate", "dest": b}, {"type": "back"}]}),
+    );
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": tab, "trigger": {"type": "mouseEnter"}, "action": {"type": "openUrl", "url": "https://example.com", "newTab": true}}),
+    );
+
+    let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
+    let home = screen(&html_of(&r), 0).to_string();
+    assert!(!home.contains("data-hover"), "while hovering only shows frames");
+    assert!(home.contains("<a data-leave=\"#s1\""), "a delayed mouse leave acts at once");
+    assert!(home.contains("data-enter=\"https://example.com\" data-enter-blank"), "a new tab stays a new tab");
+    let warnings = r["warnings"].to_string();
+    for w in ["while hovering (it shows a frame)", "delays", "a mouse leave's links after its first", "pop-ups"] {
+        assert!(warnings.contains(w), "{w}: {warnings}");
+    }
 }
 
 #[test]
@@ -337,7 +665,9 @@ for (const m of html.matchAll(/<section id="(s\d+)" class="([^"]*)"[^>]*>([\s\S]
 }
 const all = () => sections.flatMap(s => s.anchors);
 const document = {
-  addEventListener: (k, f) => clicks.push(f),
+  // No pointer here: only clicks reach the page.
+  addEventListener: (k, f) => { if (k === 'click') clicks.push(f); },
+  documentElement: { addEventListener() {} },
   getElementById: id => sections.find(s => s.id === id) || null,
   querySelector: sel =>
     sel === '.start' ? sections.find(s => s.classList.contains('start')) : sel === '.s:target' ? sections.find(s => '#' + s.id === location.hash) || null : null,
@@ -559,7 +889,11 @@ fn navigate_transitions_play_as_css_and_back_plays_them_reversed() {
     assert_eq!((class_of(screen(&html, 3), "t"), class_of(screen(&html, 3), "r")), (None, None));
     assert!(!r["warnings"].to_string().contains("transitions"), "{}", r["warnings"]);
     // The script plays the reached entry's transition forward and the left entry's reverse back.
-    assert!(html.contains("history.replaceState({i:st.i+1,t:a.dataset.t,r:a.dataset.r},'')") && html.contains("n.i<st.i?st.r"));
+    assert!(
+        html.contains("history.replaceState({i:st.i+1,t:m.t,r:m.r},'')")
+            && html.contains("go(back?'back':a.hash,0,a.dataset)")
+            && html.contains("n.i<st.i?st.r")
+    );
     // While a transition plays, neither screen's hotspots can be clicked or focused; the classes
     // that hide them go when it ends or is cut short.
     assert!(css.contains(".s.in a,.s.out a{visibility:hidden;pointer-events:none}"), "{css}");
@@ -629,6 +963,31 @@ fn springs_play_sampled_over_their_settle_time_and_repeats_share_a_class() {
     assert!(css.contains(&format!("transition:transform {secs}s linear(0,")), "{css}");
     assert!(css.contains(".t0.from .in .m{transform:translate(0%,-100%)}"), "moving in downward starts above: {css}");
     assert!(!css.contains(".t0 .out .m"), "move in leaves the screen under it in place");
+}
+
+#[test]
+fn pointer_links_play_their_transitions_and_hovering_shows_at_once() {
+    let mut s = Session::new();
+    let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 200})));
+    let b = idv(&ex(&mut s, "frame.create", json!({"x": 200, "y": 0, "width": 100, "height": 200})));
+    let enter = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20, "parent": a})));
+    let hover = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 50, "width": 20, "height": 20, "parent": a})));
+    let push = json!({"type": "push", "direction": "left"});
+    ex(&mut s, "proto.interaction.add", json!({"id": enter, "trigger": {"type": "mouseEnter"}, "dest": b, "transition": push}));
+    ex(&mut s, "proto.interaction.add", json!({"id": hover, "trigger": {"type": "onHover"}, "dest": b, "transition": push}));
+
+    let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
+    let home = screen(&html_of(&r), 0).to_string();
+    assert!(home.contains("<a data-enter=\"#s1\" data-enter-t=\"0\" data-enter-r=\"1\""), "{home}");
+    assert!(home.contains("<a data-hover=\"#s1\" aria-label"), "while hovering carries no transition: {home}");
+    assert!(r["warnings"].to_string().contains("transitions while hovering"), "{}", r["warnings"]);
+
+    // Smart animate on while hovering shows at once too: it is not said to play as a dissolve.
+    ex(&mut s, "proto.interaction.remove", json!({"id": enter, "index": 0}));
+    ex(&mut s, "proto.interaction.remove", json!({"id": hover, "index": 0}));
+    ex(&mut s, "proto.interaction.add", json!({"id": hover, "trigger": {"type": "onHover"}, "dest": b, "transition": {"type": "smartAnimate"}}));
+    let warnings = ex(&mut s, "file.exportPrototypeHtml", json!({}))["warnings"].to_string();
+    assert!(warnings.contains("transitions while hovering") && !warnings.contains("smart animate"), "{warnings}");
 }
 
 #[test]

@@ -30,7 +30,7 @@ pub(crate) fn finite_check_candidates(doc: &Document, before: &Document) -> Vec<
 /// changes leave the click waiting, so a double-click there can still select the island. An
 /// automatic checkpoint waits for the click instead (`version.autosave` defers itself).
 fn settles_click(history: bool, id: &str) -> bool {
-    const QUERIES: &[&str] = &["vector.edit.state", "vector.edit.bounds", "version.list", "version.autosave"];
+    const QUERIES: &[&str] = &["vector.edit.state", "vector.edit.bounds", "version.list", "version.compare", "version.autosave"];
     !QUERIES.contains(&id) && (history || ["file.", "version.", "vector.edit."].iter().any(|p| id.starts_with(p)))
 }
 
@@ -138,8 +138,11 @@ impl Session {
             });
         match &result {
             Ok(_) => {
+                let tab_before = before.as_ref().map(|b| b.3);
                 self.after_command(spec, before);
                 self.apply_view_prefs();
+                // A command that selected something else or went elsewhere ends the way back.
+                self.drop_stale_return_point(tab_before);
                 // A save brought in from another app (`image.syncEdits`) is no command of the user's to repeat.
                 if spec.history && id != "edit.repeat" && id != "image.syncEdits" {
                     self.last_command = Some((id.to_string(), params.clone()));

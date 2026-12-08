@@ -801,7 +801,7 @@ impl<'a> Ctx<'a> {
     }
 
     /// The `board` field (a FigCraft extension): what the object is on a board. A sticky, shape,
-    /// code block (`language`) or table is set at once; a connector (a vector), a connector's label
+    /// code block (`language`), table or mind map node is set at once; a connector (a vector), a connector's label
     /// (a frame) or a stamp (a frame, `stamp` its kind) once every layer is in and what it names or
     /// sits on can be found; anything else, or junk, is ignored with a warning.
     fn board_item(&mut self, n: &mut Node, b: &'a Value) {
@@ -829,6 +829,7 @@ impl<'a> Ctx<'a> {
                 text(b, "language").and_then(figcraft_doc::CodeLanguage::from_id).map(|language| figcraft_doc::BoardItem::CodeBlock { language })
             }
             Some("table") if frame => Some(figcraft_doc::BoardItem::Table),
+            Some("mindNode") if frame => Some(figcraft_doc::BoardItem::MindNode),
             _ => None,
         };
         match item {
@@ -841,7 +842,8 @@ impl<'a> Ctx<'a> {
     /// layer is imported and `ids` can resolve them.
     /// A connector's `from` and `to` are each `{node: <REST id>, side?, at?: [x, y]}` (`at`: where
     /// on the layer, as fractions of its box) or a page point `{x, y}`; `routing` is straight,
-    /// elbow or curved. One whose ends don't resolve is ignored with a warning (it stays a vector).
+    /// elbow or curved; `branch: true` makes one joining two layers a mind map's branch, from the
+    /// parent to the child. One whose ends don't resolve is ignored with a warning (it stays a vector).
     /// A label's `connector` is the REST id of a connector beside it; labels resolve after every
     /// connector, and one whose connector isn't one is ignored with a warning. A stamp sits on the
     /// sticky or shape it is in, or else on the topmost layer beside it under its middle, as one
@@ -867,8 +869,9 @@ impl<'a> Ctx<'a> {
             };
             let ends = b.get("from").and_then(end).zip(b.get("to").and_then(end));
             let routing = text(b, "routing").and_then(figcraft_doc::Routing::from_id).unwrap_or_default();
-            let item =
-                ends.map(|(from, to)| figcraft_doc::BoardItem::Connector(figcraft_doc::Connector { from, to, routing, path: None, branch: false }));
+            // A mind map's branch joins two layers; one with a free end is a plain connector.
+            let branch = flag(b, "branch") == Some(true) && ends.is_some_and(|(f, t)| f.node().is_some() && t.node().is_some());
+            let item = ends.map(|(from, to)| figcraft_doc::BoardItem::Connector(figcraft_doc::Connector { from, to, routing, path: None, branch }));
             self.set_board(id, item);
         }
         for (id, b) in labels {

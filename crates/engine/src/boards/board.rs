@@ -59,13 +59,15 @@ pub fn width_only(doc: &Document, sel: &[NodeId]) -> bool {
 }
 
 /// A board read from another app's file: what the normalize pass keeps on code blocks (plain code
-/// coloured by its language, and its line numbers) is worked out for every block, as none was
-/// edited here yet.
+/// coloured by its language, and its line numbers) is worked out for every block, and every mind
+/// map is laid out with its branches routed, as none was edited here yet.
 pub(crate) fn settle_imported(doc: &mut Document) {
     let blocks: BTreeSet<NodeId> = doc.nodes().filter(|n| matches!(n.board, Some(BoardItem::CodeBlock { .. }))).map(|n| n.id).collect();
     if !blocks.is_empty() {
         code::settle_code(doc, &blocks);
     }
+    let nodes: BTreeSet<NodeId> = doc.nodes().filter(|n| n.board == Some(BoardItem::MindNode)).map(|n| n.id).collect();
+    mindmap::settle_imported_maps(doc, &nodes);
 }
 
 /// The topmost sticky or shape at `p` on `page`, other than `except`, sections and frames looked

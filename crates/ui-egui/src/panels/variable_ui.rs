@@ -133,6 +133,16 @@ pub fn bind_command(ids: &[NodeId], field: &str, pick: &Pick) -> (&'static str, 
     }
 }
 
+/// The command (and its params) binding `field` of the shared style `style` to `pick` (a library
+/// variable is copied in first, in the same step).
+pub fn style_bind_command(style: &str, field: &str, pick: &Pick) -> (&'static str, Value) {
+    let mut params = json!({"style": style, "field": field, "variable": pick.id});
+    if let Some(lib) = &pick.library {
+        params["library"] = json!(lib);
+    }
+    ("style.bind", params)
+}
+
 /// The enabled libraries this session has read, for pickers and the Variables editor.
 pub fn libraries(app: &FigApp, doc: &Document) -> Vec<Arc<PublishedLibrary>> {
     library::read_libraries(&app.session.libraries, doc).map(|(_, lib)| lib.clone()).collect()
@@ -557,8 +567,8 @@ pub fn picker(app: &mut FigApp, ctx: &egui::Context) {
         Target::Style { style, field } => doc.style(style).and_then(|st| figcraft_engine::style_vars::field_scopes(&st.kind, field)),
         _ => None,
     };
-    // Prototypes and styles use this file's variables.
-    let local_only = matches!(p.target, Target::Proto(_) | Target::Style { .. } | Target::StyleWeight { .. });
+    // Prototypes use this file's variables; a style's fields copy a library's in too.
+    let local_only = matches!(p.target, Target::Proto(_));
     // A picker offering only this file's variables has no library to warn about.
     let missing = if local_only { Vec::new() } else { unconnected_libraries(app, &doc) };
     let weight_target = matches!(p.target, Target::StyleWeight { .. });
@@ -585,7 +595,7 @@ pub fn picker(app: &mut FigApp, ctx: &egui::Context) {
             && (lib.is_some() || own.is_none_or(|o| figcraft_engine::cmd::variables::alias_target(&doc.variables, o, &v.id).is_ok()))
     };
     let groups = groups(&doc, &libs, keep);
-    let mut chosen: Option<Pick> = None;
+    let mut chosen: Option<(Pick, VariableType)> = None;
     let mut close = false;
     let area = egui::Area::new(Id::unique("variable_picker_area")).order(egui::Order::Foreground).fixed_pos(p.at + vec2(0.0, 4.0)).show(ctx, |ui| {
         // The whole screen's height, not last frame's, so the list grows back after a search (#2043);
@@ -610,7 +620,7 @@ pub fn picker(app: &mut FigApp, ctx: &egui::Context) {
                     let all = lib.map_or(&doc.variables, |l| &l.doc.variables);
                     for v in vars {
                         if variable_row(ui, all, v, 224.0, is_current(&doc, current.as_deref(), *lib, v)).clicked() {
-                            chosen = Some(Pick { library: lib.map(|l| l.manifest.id.clone()), id: v.id.clone() });
+                            chosen = Some((Pick { library: lib.map(|l| l.manifest.id.clone()), id: v.id.clone() }, v.kind));
                         }
                     }
                 }
@@ -649,7 +659,7 @@ pub fn picker(app: &mut FigApp, ctx: &egui::Context) {
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) || clicked_outside {
         close = true;
     }
-    if let Some(pick) = chosen {
+    if let Some((pick, kind)) = chosen {
         match (&p.target, &pick.library) {
             (Target::Bind { ids, field }, _) => bind(app, ids, field, &pick),
             (Target::Alias { variable, mode }, None) => {
@@ -660,12 +670,13 @@ pub fn picker(app: &mut FigApp, ctx: &egui::Context) {
             }
             (Target::Proto(slot), _) => crate::proto_editor::pick_variable(app, slot, &pick.id),
             (Target::Style { style, field }, _) => {
-                app.run("style.bind", json!({"style": style, "field": field, "variable": pick.id}));
+                let (cmd, params) = style_bind_command(style, field, &pick);
+                app.run(cmd, params);
             }
             (Target::StyleWeight { style }, _) => {
-                let number = app.session.ds().is_ok_and(|d| d.doc.variables.get_by_id(&pick.id).is_some_and(|v| v.kind == VariableType::Number));
-                let field = if number { "fontWeight" } else { "fontStyle" };
-                app.run("style.bind", json!({"style": style, "field": field, "variable": pick.id}));
+                let field = if kind == VariableType::Number { "fontWeight" } else { "fontStyle" };
+                let (cmd, params) = style_bind_command(style, field, &pick);
+                app.run(cmd, params);
             }
         }
         close = true;
