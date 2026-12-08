@@ -48,6 +48,8 @@ mod text;
 #[cfg(test)]
 mod text_position_tests;
 mod variables;
+#[cfg(test)]
+mod video_tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
