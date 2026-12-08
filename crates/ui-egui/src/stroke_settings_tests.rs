@@ -78,6 +78,65 @@ fn escape_in_a_popover_field_ends_the_edit_and_leaves_the_popover_open() {
     assert!(h.app.ui.stroke_settings.is_none(), "Escape then closes the popover");
 }
 
+/// Opens the advanced stroke settings on a new rectangle whose stroke has dash pattern `dashes`.
+fn dashed(dashes: &[f64]) -> (Harness, figcraft_doc::NodeId) {
+    let (mut h, _) = Harness::new();
+    let rect = id(h.app.session.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap());
+    h.app.session.execute("stroke.add", &json!({"ids": [rect]})).unwrap();
+    h.app.session.execute("node.set", &json!({"ids": [rect], "props": {"dashes": dashes}})).unwrap();
+    h.app.session.execute("select.set", &json!({"ids": [rect]})).unwrap();
+    h.frames(3);
+    let btn = h.app.ui.stroke_settings_button.expect("the stroke row shows its advanced settings button");
+    h.click(btn.center());
+    h.frames(3);
+    (h, rect)
+}
+
+/// Types `text` into the number field `field` of the open stroke settings and commits it.
+fn type_into(h: &mut Harness, field: &str, text: &str) {
+    let r = h.ctx.read_response(egui::Id::unique(field).with("field")).expect("the field is drawn");
+    h.click(r.rect.center());
+    h.frames(2);
+    let key = |pressed| Event::Key { key: Key::A, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::COMMAND };
+    h.frame(vec![key(true), key(false)]);
+    h.frame(vec![Event::Text(text.into())]);
+    let enter = |pressed| Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+    h.frame(vec![enter(true), enter(false)]);
+    h.frames(2);
+}
+
+fn dashes_of(h: &Harness, rect: figcraft_doc::NodeId) -> Vec<f64> {
+    h.app.session.doc().unwrap().node(rect).unwrap().stroke.dashes.clone()
+}
+
+#[test]
+fn dash_and_gap_are_linked_by_default_and_edit_together() {
+    let (mut h, rect) = dashed(&[4.0, 4.0]);
+    type_into(&mut h, "stroke_dash", "10");
+    assert_eq!(dashes_of(&h, rect), vec![10.0, 10.0], "the gap follows the dash");
+    type_into(&mut h, "stroke_gap", "6");
+    assert_eq!(dashes_of(&h, rect), vec![6.0, 6.0], "the dash follows the gap");
+}
+
+#[test]
+fn the_link_button_unlinks_dash_and_gap() {
+    let (mut h, rect) = dashed(&[4.0, 4.0]);
+    let dash = h.ctx.read_response(egui::Id::unique("stroke_dash").with("field")).expect("the dash field is drawn").rect;
+    let gap = h.ctx.read_response(egui::Id::unique("stroke_gap").with("field")).expect("the gap field is drawn").rect;
+    // The link sits right of the two fields, between their rows.
+    h.click(egui::pos2(dash.max.x + 8.0 + 12.0, (dash.center().y + gap.center().y) / 2.0));
+    h.frames(2);
+    type_into(&mut h, "stroke_dash", "10");
+    assert_eq!(dashes_of(&h, rect), vec![10.0, 4.0], "unlinked, only the dash changes");
+}
+
+#[test]
+fn a_dash_and_gap_that_differ_start_unlinked() {
+    let (mut h, rect) = dashed(&[10.0, 5.0]);
+    type_into(&mut h, "stroke_gap", "3");
+    assert_eq!(dashes_of(&h, rect), vec![10.0, 3.0], "the dash keeps its length");
+}
+
 #[test]
 fn the_width_profile_dropdown_shows_its_shape_with_nothing_drawn_over_it() {
     let (mut h, _) = Harness::new();
