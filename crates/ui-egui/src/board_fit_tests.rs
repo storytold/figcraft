@@ -23,6 +23,10 @@ fn a_shape_shorter_than_its_text_has_a_button_that_fits_it_again() {
     let (sh, text) = (NodeId(r["id"].as_u64().unwrap()), r["text"].as_u64().unwrap());
     u.app.session.execute("node.set", &json!({"id": text, "props": {"characters": "One\ntwo\nthree\nfour\nfive", "fontSize": 96}})).unwrap();
     u.app.session.execute("node.set", &json!({"id": sh, "props": {"height": 40}})).unwrap();
+    // A diamond grows both ways: with fonts at hand its top went far above the view. Back where
+    // its button can be seen (a move keeps the height it was given and its text cut off).
+    u.app.session.execute("node.set", &json!({"id": sh, "props": {"y": 0}})).unwrap();
+    assert_eq!(height(&u, sh), 40.0);
     u.app.session.execute("select.set", &json!({"ids": [sh]})).unwrap();
     u.frame(vec![]);
     let found = find(&mut u, Role::Button, NAME);
