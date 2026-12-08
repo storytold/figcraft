@@ -682,6 +682,9 @@ pub struct ToolState {
     pub scale_anchor: (u8, u8),
     /// The last drag move handled (a held button repeats it every frame).
     pub(crate) last_move: Option<PointerEvent>,
+    /// The gesture under way is a copy drag the right button started (`pref.duplicateDrag`): the
+    /// right button's moves and release go to it, and to nothing else.
+    pub(crate) secondary_drag: bool,
     /// The name labels of top-level frames and sections as the canvas last drew them (each label's
     /// corners on the page, turned with its frame): the Move and Scale tools treat a press or
     /// hover on one as on its frame.

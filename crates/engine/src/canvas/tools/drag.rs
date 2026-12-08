@@ -1,3 +1,4 @@
+use super::PointerKind;
 use super::handles::{
     SNAP_PX, handle_at, held_sides, in_quad, label_at, locked_in, on_corner_square, paints_below, resized_box, scale_factor, selection_box,
     selection_frame, shape_hint, shared_rotation_degrees,
@@ -16,6 +17,26 @@ impl Session {
         match self.prefs.duplicate_drag {
             DuplicateDrag::Alt => ev.alt && !ev.secondary,
             DuplicateDrag::RightButton => ev.secondary,
+        }
+    }
+
+    /// A right-button event: a press may start a copy drag ([`Self::secondary_down`]); moves and the
+    /// release go to that drag only. Anything else (a double-click, a move or release with no copy
+    /// drag of its own) edits nothing; a hover is a hover.
+    pub(super) fn secondary_pointer(&mut self, ev: &PointerEvent) -> Result<()> {
+        let own = self.tool.secondary_drag && matches!(self.tool.gesture, Gesture::Move { .. });
+        if !own {
+            self.tool.secondary_drag = false;
+        }
+        match ev.kind {
+            PointerKind::Down if !self.tool.busy() => self.secondary_down(ev),
+            PointerKind::Move if own => self.drag(ev),
+            PointerKind::Up if own => {
+                self.tool.secondary_drag = false;
+                self.up(ev)
+            }
+            PointerKind::Hover if !self.tool.busy() => self.hover(ev),
+            _ => Ok(()),
         }
     }
 
@@ -54,6 +75,7 @@ impl Session {
         // The press picks as a right click does for the context menu: a selected layer (or one
         // inside the selection) keeps the whole selection, another layer is selected; Shift and
         // Cmd/Ctrl don't add, take out or pick deeper.
+        let before = sel;
         self.move_down(&PointerEvent { shift: false, cmd: false, ctrl: false, ..ev.clone() })?;
         match &mut self.tool.gesture {
             // A release without a drag leaves that selection for the context menu: it doesn't
@@ -61,9 +83,16 @@ impl Session {
             Gesture::Move { deselect, keep, .. } => {
                 *deselect = None;
                 *keep = None;
+                self.tool.secondary_drag = true;
             }
-            // Only a drag of layers starts.
-            g => *g = Gesture::None,
+            // Only a drag of layers starts; a press that would have started something else (a
+            // marquee on a frame's background) leaves the selection as it was.
+            g => {
+                *g = Gesture::None;
+                if self.ds()?.selection != before {
+                    self.set_selection(before);
+                }
+            }
         }
         Ok(())
     }

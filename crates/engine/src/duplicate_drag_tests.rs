@@ -144,3 +144,47 @@ fn the_choice_reads_back_refuses_unknown_ways_and_survives_a_bad_settings_file()
         assert!((read.nudge_big - 25.0).abs() < 1e-9);
     }
 }
+
+#[test]
+fn the_right_button_edits_nothing_but_its_own_copy_drag() {
+    for by in ["alt", "right"] {
+        let (mut s, a) = scene();
+        ex(&mut s, "pref.duplicateDrag", json!({"by": by}));
+        let right = |kind, x| PointerEvent { secondary: true, ..PointerEvent::at(kind, x, 50.0, 1.0) };
+        // A right double-click doesn't edit the layer's points as a left one does.
+        s.pointer(&right(PointerKind::DoubleClick, 50.0)).unwrap();
+        assert!(s.ds().unwrap().vector_edit.is_none(), "{by}: a right double-click edits nothing");
+        // Right moves and a release with no copy drag of their own move nothing: not a left drag
+        // under way either.
+        s.pointer(&PointerEvent::at(PointerKind::Down, 50.0, 50.0, 1.0)).unwrap();
+        for x in [100.0, 200.0] {
+            s.pointer(&right(PointerKind::Move, x)).unwrap();
+        }
+        s.pointer(&right(PointerKind::Up, 200.0)).unwrap();
+        assert!(x_of(&s, a).abs() < 1e-9, "{by}: right moves don't drive a left press");
+        s.pointer(&PointerEvent::at(PointerKind::Up, 50.0, 50.0, 1.0)).unwrap();
+        assert_eq!(layers(&s), 1, "{by}");
+        assert!(x_of(&s, a).abs() < 1e-9, "{by}");
+    }
+    // A left double-click there does edit the points (the right one above is what differs).
+    let (mut s, _) = scene();
+    s.pointer(&PointerEvent::at(PointerKind::DoubleClick, 50.0, 50.0, 1.0)).unwrap();
+    assert!(s.ds().unwrap().vector_edit.is_some());
+}
+
+#[test]
+fn a_right_drag_on_a_frames_background_keeps_the_selection() {
+    let (mut s, a) = scene();
+    let f = crate::params::id_of(&ex(&mut s, "frame.create", json!({"x": 300, "y": 0, "width": 300, "height": 300}))["id"]).unwrap();
+    ex(&mut s, "shape.rectangle", json!({"x": 320, "y": 20, "width": 40, "height": 40, "parent": f}));
+    ex(&mut s, "select.set", json!({"ids": [a]}));
+    ex(&mut s, "pref.duplicateDrag", json!({"by": "right"}));
+    let before = layers(&s);
+    let right = |kind, x, y| PointerEvent { secondary: true, ..PointerEvent::at(kind, x, y, 1.0) };
+    s.pointer(&right(PointerKind::Down, 500.0, 200.0)).unwrap();
+    assert!(!s.tool.busy(), "nothing to drag out there");
+    s.pointer(&right(PointerKind::Move, 550.0, 250.0)).unwrap();
+    s.pointer(&right(PointerKind::Up, 550.0, 250.0)).unwrap();
+    assert_eq!(s.selection(), vec![a], "the selection stays");
+    assert_eq!(layers(&s), before);
+}

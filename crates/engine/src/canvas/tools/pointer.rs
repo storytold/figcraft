@@ -173,8 +173,12 @@ impl Session {
             self.tool.last_move = Some(ev.clone());
         }
         // The right button only drags out copies (`pref.duplicateDrag`); its click is the UI's.
-        if ev.kind == PointerKind::Down && ev.secondary {
-            return self.secondary_down(ev);
+        // Its moves and release reach only a copy drag it started; its double-click does nothing.
+        if ev.kind == PointerKind::Down {
+            self.tool.secondary_drag = false;
+        }
+        if ev.secondary {
+            return self.secondary_pointer(ev);
         }
         let tool = self.acting_tool();
         let edits = matches!(tool, ToolId::Move | ToolId::Scale) && !self.tool.dev_mode;
