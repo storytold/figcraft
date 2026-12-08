@@ -3,9 +3,9 @@
 
 use figcraft_color::{Color, Paint};
 use figcraft_doc::{Document, NodeId, NodeKind};
-use figcraft_geom::{Affine, Point};
+use figcraft_geom::{Affine, Point, kurbo};
 
-use crate::draw::{clip_covers, in_box};
+use crate::draw::{clip_covers, in_box, ring};
 use crate::{Options, Pixmap, View, render_view_single};
 
 /// The pill of the report on a white page, and its page.
@@ -78,6 +78,36 @@ fn zoomed_out_large_opposite_cuts_keep_their_ink() {
         let ink: f64 = pix.data().chunks(4).map(|c| f64::from(255 - c[0]) / 255.0).sum();
         assert!((ink - 0.64 * share).abs() < 0.03, "{style:?}: ink {ink}, want {}", 0.64 * share);
     }
+}
+
+/// An inside or outside stroke's edges are the drawn corner offset by the weight: the radii are
+/// fitted to the shape first, then moved in or out, so the band keeps its width round the corner.
+#[test]
+fn stroke_edges_offset_the_drawn_corner() {
+    // Where each edge's path starts on the top side: its left end plus its top-left radius.
+    let start = |p: &kurbo::BezPath| match p.elements().first() {
+        Some(kurbo::PathEl::MoveTo(q)) => q.x,
+        other => panic!("{other:?}"),
+    };
+    let rect = |w: f64, h: f64, radii: [f64; 4]| {
+        let mut d = Document::new("ring");
+        let page = d.first_page().unwrap();
+        let r = d.create(page, NodeKind::Rectangle, "R", 0.0, 0.0, w, h).unwrap();
+        d.get_mut(r).unwrap().corners.radii = radii;
+        d.node(r).unwrap().clone()
+    };
+    // 100 × 40 with top-left 100 draws 40 (its left side). A 5 outside stroke's outer edge is 45
+    // round the same centre, starting at 40 on the top side (offsetting the stored 100 made 50).
+    let n = rect(100.0, 40.0, [100.0, 0.0, 0.0, 0.0]);
+    assert!((start(&ring(&n, 0.0).unwrap()) - 40.0).abs() < 1e-9);
+    assert!((start(&ring(&n, -5.0).unwrap()) - 40.0).abs() < 1e-9, "{}", start(&ring(&n, -5.0).unwrap()));
+    // 200 × 40 with 60 over 10 on the left draws 40 · 6/7 and 40 / 7. A 4 inside stroke's inner
+    // edge is 4 in with 40 · 6/7 − 4 (fits its 32 tall side): offsetting 60 and 10 and fitting
+    // them to 32 made 32 · 56/62.
+    let n = rect(200.0, 40.0, [60.0, 0.0, 0.0, 10.0]);
+    let drawn = 40.0 * 6.0 / 7.0;
+    assert!((start(&ring(&n, 0.0).unwrap()) - drawn).abs() < 1e-9);
+    assert!((start(&ring(&n, 4.0).unwrap()) - (4.0 + drawn - 4.0)).abs() < 1e-9, "{}", start(&ring(&n, 4.0).unwrap()));
 }
 
 #[test]

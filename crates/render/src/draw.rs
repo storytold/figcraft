@@ -305,7 +305,7 @@ fn ring_stroke(n: &Node, closed: bool) -> bool {
 
 /// A rect's or full ellipse's outline moved `inset` inwards (outwards when negative), `None` for
 /// other shapes or one inset to nothing.
-fn ring(n: &Node, inset: f64) -> Option<BezPath> {
+pub(crate) fn ring(n: &Node, inset: f64) -> Option<BezPath> {
     let (x0, y0, ww, hh) = (inset, inset, n.width - 2.0 * inset, n.height - 2.0 * inset);
     if ww <= 0.0 || hh <= 0.0 {
         return None;
@@ -319,7 +319,8 @@ fn ring(n: &Node, inset: f64) -> Option<BezPath> {
         | NodeKind::Section { .. }
             if n.corners.style.is_round() && n.corners.smoothing == 0.0 =>
         {
-            let radii = n.corners.radii.map(|r| if r > 0.0 { (r - inset).max(0.0) } else { 0.0 });
+            // The drawn (fitted) radii, offset: a constant-width band round the corner as drawn.
+            let radii = figcraft_geom::fit_radii(n.width, n.height, n.corners.radii).map(|r| if r > 0.0 { (r - inset).max(0.0) } else { 0.0 });
             let mut p = figcraft_geom::rounded_rect(ww, hh, radii, 0.0);
             p.apply_affine(Affine::translate((x0, y0)));
             Some(p)

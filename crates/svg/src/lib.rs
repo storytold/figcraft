@@ -909,13 +909,23 @@ impl W<'_> {
                     NodeKind::Rectangle | NodeKind::Frame | NodeKind::Component { .. } | NodeKind::Instance { .. }
                         if n.corners.style.is_round() && n.corners.smoothing == 0.0 =>
                     {
-                        // A rounded corner keeps a radius only while the shifted radius stays positive.
-                        let radii = n.corners.radii.map(|c| if c > 0.0 { c + d } else { 0.0 });
-                        if n.corners.radii.iter().zip(radii).any(|(c, r)| *c > 0.0 && r <= 0.0) {
+                        // The drawn (fitted) radii, shifted; a rounded corner keeps a radius only
+                        // while the shifted radius stays positive.
+                        let fitted = figcraft_geom::fit_radii(n.width, n.height, n.corners.radii);
+                        let radii = fitted.map(|c| if c > 0.0 { c + d } else { 0.0 });
+                        if fitted.iter().zip(radii).any(|(c, r)| *c > 0.0 && r <= 0.0) {
                             return None;
                         }
-                        let [tl, tr, br, bl] = radii;
-                        figcraft_geom::kurbo::Shape::to_path(&figcraft_geom::kurbo::RoundedRect::from_rect(r, (tl, tr, br, bl)), 0.1)
+                        if radii.iter().all(|c| *c <= r.width().min(r.height()) / 2.0) {
+                            let [tl, tr, br, bl] = radii;
+                            figcraft_geom::kurbo::Shape::to_path(&figcraft_geom::kurbo::RoundedRect::from_rect(r, (tl, tr, br, bl)), 0.1)
+                        } else {
+                            // A radius past half the shorter side, which kurbo's rounded rectangle
+                            // would cut there: the shape's own builder, which fits it as the fill.
+                            let mut p = figcraft_geom::rounded_rect(r.width(), r.height(), radii, 0.0);
+                            p.apply_affine(figcraft_geom::Affine::translate((r.x0, r.y0)));
+                            p
+                        }
                     }
                     _ => return None,
                 }
