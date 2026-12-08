@@ -187,6 +187,10 @@ impl Agent {
             self.messages.pop();
             return Err("this request is too large for the model's context window; attach fewer or smaller images, or shorten it".into());
         }
+        if let Err(e) = self.sendable() {
+            self.messages.pop();
+            return Err(e);
+        }
 
         for _step in 0..MAX_STEPS {
             if cancel.load(Ordering::Relaxed) {
@@ -355,26 +359,19 @@ impl Agent {
         let mut on_text = |t: &str| {
             out(ChatEvent::Text(t.to_string()));
         };
-        // A model that reads no images gets none, also from earlier in the conversation (a chat
-        // begun on another connection); the saved conversation keeps them.
-        let filtered;
-        let messages: &[Message] = if self.provider.vision {
-            &self.messages
-        } else {
-            filtered = without_images(&self.messages);
-            &filtered
-        };
+        let messages = self.sendable()?;
         // Sized by the model's own limits where its endpoint reports them.
         let provider = self.sized_provider();
         let result = match self.provider.kind {
             ApiKind::OpenAiCompletions => {
-                crate::openai::stream(&self.http, &provider, &self.system, messages, &self.tools, &self.session, &mut on_text, cancel)
+                crate::openai::stream(&self.http, &provider, &self.system, &messages, &self.tools, &self.session, &mut on_text, cancel)
             }
             ApiKind::AnthropicMessages => {
-                crate::anthropic::stream(&self.http, &provider, &self.system, messages, &self.tools, &self.session, &mut on_text, cancel)
+                crate::anthropic::stream(&self.http, &provider, &self.system, &messages, &self.tools, &self.session, &mut on_text, cancel)
             }
             ApiKind::ClaudeCode | ApiKind::Codex | ApiKind::OpenCode => Err("a command-line agent runs its own loop".to_string()),
         };
+        drop(messages);
         if let Ok(step) = &result {
             self.usage.input = self.usage.input.saturating_add(step.usage.input);
             self.usage.output = self.usage.output.saturating_add(step.usage.output);
@@ -524,10 +521,41 @@ impl Agent {
     }
 
     /// Shorten the oldest tool output when the conversation grows past what the model's context
-    /// window takes, so a long session keeps its shape without resending megabytes.
+    /// window takes, so a long session keeps its shape without resending megabytes. Only once the
+    /// model's limits are known: sized by the connection's stored values after a failed lookup,
+    /// the conversation keeps its steps and each request sends a shortened copy instead
+    /// ([`sendable`](Self::sendable)), so a later lookup can still use all of it.
     fn trim(&mut self) {
+        if self.limits_confirmed() {
+            let budget = self.budget();
+            trim_messages(&mut self.messages, budget);
+        }
+    }
+
+    /// The conversation as the next request sends it: within the budget, without images for a
+    /// model that reads none. Refused when even the shortened conversation does not fit (the last
+    /// steps are kept whole).
+    fn sendable(&self) -> Result<std::borrow::Cow<'_, [Message]>, String> {
         let budget = self.budget();
-        trim_messages(&mut self.messages, budget);
+        let mut messages = std::borrow::Cow::Borrowed(self.messages.as_slice());
+        if !self.limits_confirmed() {
+            trim_messages(messages.to_mut(), budget);
+        }
+        // A model that reads no images gets none, also from earlier in the conversation (a chat
+        // begun on another connection); the saved conversation keeps them.
+        if !self.provider.vision {
+            messages = std::borrow::Cow::Owned(without_images(&messages));
+        }
+        if messages.iter().map(message_chars).sum::<usize>() > budget {
+            return Err("the conversation is too large for the model's context window, even with older tool output left out; start a new chat or ask for less at once".into());
+        }
+        Ok(messages)
+    }
+
+    /// Whether the selected model's limits were read from its endpoint (or it answered that it
+    /// lists none), rather than standing in for a failed lookup.
+    fn limits_confirmed(&self) -> bool {
+        matches!(&self.limits, Some(known) if known.connection == connection_id(&self.provider) && known.failed_at.is_none())
     }
 
     /// Characters of conversation the model's context window takes, with room for the answer.
@@ -558,8 +586,9 @@ impl Agent {
         }
         self.limits = Some(match fetch(&self.http, &self.provider) {
             Ok(limits) => LimitsLookup { connection, limits, failed_at: None },
-            Err(e) => {
-                log::info!("the model's limits could not be read from its endpoint ({e}); using the connection's for now");
+            // The error may quote the endpoint's answer: it is not logged.
+            Err(_) => {
+                log::info!("the model's limits could not be read from its endpoint; using the connection's for now");
                 LimitsLookup { connection, limits: ModelLimits::default(), failed_at: Some(now) }
             }
         });
@@ -1145,11 +1174,49 @@ mod tests {
         let mut back = agent_for("https://api.deepseek.com/v1", "deepseek-flash");
         back.load_history(&path).expect("loaded");
         assert_eq!(back.messages.iter().map(message_chars).sum::<usize>(), total, "nothing left out on reopening");
-        // The next request trims only after the model's limits are known.
-        report(&mut back, ModelLimits { context_window: Some(1_048_576), max_output: Some(393_216) });
+        // A failed lookup: the request goes out shortened to the stored window, the conversation
+        // keeps all of it.
+        let start = std::time::Instant::now();
+        back.look_up_limits_with(start, |_, _| Err("unreachable".into()));
+        back.trim();
+        let sent: usize = back.sendable().expect("fits once shortened").iter().map(message_chars).sum();
+        assert!(sent <= back.budget() && sent < total, "sent {sent}");
+        assert_eq!(back.messages.iter().map(message_chars).sum::<usize>(), total, "nothing left out while unconfirmed");
+        // The lookup succeeds later: the model has room for all of it.
+        back.look_up_limits_with(start + LIMITS_RETRY, |_, _| Ok(ModelLimits { context_window: Some(1_048_576), max_output: Some(393_216) }));
         back.trim();
         assert_eq!(back.messages.iter().map(message_chars).sum::<usize>(), total, "the model has room for all of it");
+        let sent: usize = back.sendable().expect("fits").iter().map(message_chars).sum();
+        assert_eq!(sent, total);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_conversation_whose_last_steps_do_not_fit_is_refused_before_sending() {
+        let mut agent = agent_for("https://example.test/v1", "m");
+        report(&mut agent, ModelLimits::default());
+        let budget = agent.budget();
+        // The last steps are kept whole by trimming; each fits alone, together they do not.
+        let step = |_| Message {
+            role: Role::User,
+            blocks: vec![Block::ToolResult {
+                id: "t".into(),
+                name: "inspect_document".into(),
+                ok: true,
+                text: "x".repeat(budget / 4),
+                images: vec![],
+            }],
+        };
+        agent.messages = (0..6).map(step).collect();
+        agent.trim();
+        let err = agent.sendable().err().unwrap_or_default();
+        assert!(err.contains("too large for the model's context window"), "{err}");
+        // Through a request: refused before reaching the (unreachable) endpoint, and the new
+        // message is not kept.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let err = agent.run_turn("hi", None, &|_| {}, &cancel).err().unwrap_or_default();
+        assert!(err.contains("even with older tool output left out"), "{err}");
+        assert_eq!(agent.messages.len(), 6);
     }
 
     #[test]
