@@ -365,6 +365,18 @@ impl<B: Backend> Hub<B> {
             let reject = ServerMsg::Branch(Box::new(figcraft_collab::BranchEvent::Rejected { id: req.id().to_string(), reason }));
             return self.queue(file, vec![Outgoing::To(id, reject)]);
         }
+        if let (ClientMsg::BranchVersion(req), Some(n)) = (&msg, bytes)
+            && let Some(room) = self.rooms.get(file)
+            && let Err(reason) = self.backend.room(file, &room.server, n)
+        {
+            let ev = figcraft_collab::BranchVersionEvent::Rejected {
+                branch: req.branch().to_string(),
+                id: req.version().to_string(),
+                reason,
+                retry: false,
+            };
+            return self.queue(file, vec![Outgoing::To(id, ServerMsg::BranchVersion(Box::new(ev)))]);
+        }
         let Some(room) = self.rooms.get_mut(file) else { return };
         let outs = room.server.receive(id, msg);
         self.backend.changed(file, &mut room.server);
@@ -844,7 +856,9 @@ pub(crate) fn to_local(inbox: &Inbox, local: u32, msg: &ServerMsg) {
         ServerMsg::PeerJoined(p) if p.client_id != local => inbox.push(Event::PeerJoined(p.clone())),
         ServerMsg::PeerLeft { client_id } => inbox.push(Event::PeerLeft(*client_id)),
         ServerMsg::Presence { client_id, presence } => inbox.presence(*client_id, presence.clone()),
-        ServerMsg::Changes { .. } | ServerMsg::Reject { .. } | ServerMsg::Branches(_) | ServerMsg::Branch(_) => inbox.push(Event::Sync(msg.clone())),
+        ServerMsg::Changes { .. } | ServerMsg::Reject { .. } | ServerMsg::Branches(_) | ServerMsg::Branch(_) | ServerMsg::BranchVersion(_) => {
+            inbox.push(Event::Sync(msg.clone()))
+        }
         ServerMsg::Signal { client_id, signal } => inbox.push(Event::Signal(*client_id, signal.clone())),
         _ => {}
     }

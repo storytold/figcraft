@@ -23,6 +23,7 @@ fn reset_for_reconnect(live: &mut Live) {
     live.sent = None;
     live.signals = false;
     live.shared_branches = false;
+    live.shared_versions = false;
     live.chats.clear();
     live.chat.clear();
     live.spotlight = None;
