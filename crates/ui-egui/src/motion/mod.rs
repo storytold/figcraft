@@ -5,12 +5,14 @@
 
 pub mod clip_popover;
 pub mod easing;
+#[cfg(test)]
+mod fps_tests;
 pub mod inspector;
 pub mod timeline;
 
 use figcraft_doc::NodeId;
 use figcraft_doc::anim::motion::AnimProperty;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 use crate::FigApp;
 
@@ -202,4 +204,49 @@ pub struct MotionUi {
     pub edit_blocked: bool,
     /// The page evaluated at the playhead and what it was built from.
     pub preview: Option<(Preview, std::sync::Arc<figcraft_doc::Document>)>,
+    /// The frames playback has drawn, for the timeline's frame-rate readout.
+    pub fps: FpsMeter,
+}
+
+/// The frame rate playback actually draws at: the times (on the app's frame clock, seconds) of the
+/// frames drawn in the last [`FpsMeter::WINDOW`]. It only records the frames playback asks for, so
+/// it never asks for one itself.
+#[derive(Default)]
+pub struct FpsMeter {
+    frames: VecDeque<f64>,
+}
+
+impl FpsMeter {
+    /// How far back the rate is averaged (seconds): long enough to read steadily, short enough to
+    /// follow a slowdown within a second.
+    pub const WINDOW: f64 = 1.0;
+
+    /// Records a frame drawn at `now`. A second pass at the same time (egui may rerun a frame) is
+    /// not another frame, and a clock that went back starts the count again.
+    pub fn tick(&mut self, now: f64) {
+        if !now.is_finite() {
+            return;
+        }
+        match self.frames.back() {
+            Some(&last) if now == last => return,
+            Some(&last) if now < last => self.frames.clear(),
+            _ => {}
+        }
+        self.frames.push_back(now);
+        while self.frames.front().is_some_and(|&t| now - t > Self::WINDOW) {
+            self.frames.pop_front();
+        }
+    }
+
+    /// Frames per second over the window, once two frames have been drawn.
+    pub fn fps(&self) -> Option<f64> {
+        let (first, last) = (*self.frames.front()?, *self.frames.back()?);
+        let span = last - first;
+        (span > 0.0).then(|| (self.frames.len() - 1) as f64 / span)
+    }
+
+    /// Forgets every frame: playback stopped.
+    pub fn reset(&mut self) {
+        self.frames.clear();
+    }
 }
