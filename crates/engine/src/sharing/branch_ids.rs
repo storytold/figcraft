@@ -1,28 +1,38 @@
 //! New ids for what a branch made outside a live session adds, so the session can take its merge.
 //!
-//! A branch made outside the session makes its layers, styles, variables, collections and comments
-//! in an id space of its own, which the session server doesn't take from the person merging it
-//! (see [`figcraft_collab::Server`]). Before merging, every one of them gets a new id in the merging
-//! person's own client space, starting where a branch made in the session would start (far above
-//! the main file's ids there), and every reference to it follows: parents, instances' mains,
-//! variable and style links, prototype destinations, comment pins, the order of lists.
+//! A branch made outside the session (offline, or in an earlier session) makes its layers, styles,
+//! variables, collections and comments in an id space of its own, which the session server doesn't
+//! take from the person merging it (see [`figcraft_collab::Server`]); even when that space happens
+//! to be the merging person's, its ids may be ones main already used or deleted. So before
+//! merging, everything such a branch adds gets a new id in the merging person's own client space,
+//! starting where a branch made in the session would start (far above the main file's ids there),
+//! and every reference to it follows. A branch made in the session (its base taken in this
+//! session) already makes its ids there: only what it adds outside the space, or under an id main
+//! has, is renamed.
 //!
-//! A layer of the branch's base that the main file deleted since and the branch brings back (a
-//! conflict resolved for the branch) comes back under a new id the same way, after the merge:
-//! the server takes a deleted layer back under its own id only when it saw it deleted, which it
-//! didn't when the branch was made outside the session.
+//! References are renamed field by field, never by matching text: styles, variables, collections
+//! and their modes as a file being imported renames them ([`Renames`]); layers in what names a
+//! layer (its parent and children, an instance's main and instance-swap values, component property
+//! defaults, prototype destinations and flow starts, measurements, board connectors, labels,
+//! stamps and mind map nodes, pattern sources, pages, comment pins, dev snapshots, timelines,
+//! votes and library copies); comment threads by their id. Names, text, plugin data and every
+//! other value stay as they are.
 //!
-//! It works on the changes as the session sends them ([`Change`]): every id in them is a node id,
-//! an entry key or a value in their JSON, so renaming those covers what names a layer or entry
-//! wherever it does. Applied to the document they were made from again, they give it as it would
-//! have been had the ids been made in your space.
+//! A layer of the branch's base that the main file deleted since and the merge brings back (a
+//! conflict resolved for the branch) comes back under a new id the same way, after the merge
+//! ([`restored`]): the server takes a deleted layer back under its own id only when it saw it
+//! deleted, which it didn't when the branch was made outside the session.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use figcraft_collab::{Change, Entry, Json, Mode, Replica};
-use figcraft_doc::ids::{COLLECTION_ID_PREFIX, MODE_ID_INFIX, STYLE_ID_PREFIX, VARIABLE_ID_PREFIX, id_number, mode_number, space_of};
-use figcraft_doc::{Document, NodeId};
+use figcraft_color::PaintKind;
+use figcraft_doc::ids::{COLLECTION_ID_PREFIX, STYLE_ID_PREFIX, VARIABLE_ID_PREFIX, id_number, mode_number, space_of};
+use figcraft_doc::proto::{self, Action};
+use figcraft_doc::{BoardItem, Document, Node, NodeId, NodeKind, PropDef};
 use serde_json::Value;
+
+use crate::cmd::file::import_ids::Renames;
 
 /// What [`added`] and [`restored`] give: the document with its new ids, and the highest of them.
 pub(crate) struct Rekeyed {
@@ -32,98 +42,108 @@ pub(crate) struct Rekeyed {
 
 const FULL: &str = "no id space is left for what the branch adds";
 
-/// `head` (a branch of `base`) with everything it adds that the session wouldn't take from client
-/// `client` under its id given a new one in that space, from `start` up and above every id `main`
-/// already has there. What needs one: a layer outside the space, and a style, variable, collection
-/// or comment in another client's space (ids of space 0, made before any session, go through as
-/// they are), or either kind when `main` already uses its id. `Ok(None)`: nothing does.
-/// `Err`: the branch can't be read back, or the space has no room (`start` is `None`).
-pub(crate) fn added(base: &Document, head: &Document, main: &Document, client: u32, start: Option<NodeId>) -> Result<Option<Rekeyed>, String> {
-    rekey(base, head, main, client, start, |c| match c {
-        Change::Create { id, .. } if !base.contains(*id) && (space_of(id.0) != client || main.contains(*id)) => Some(id.0),
-        Change::Put { entry, .. } => number(entry).filter(|n| {
-            let space = space_of(*n);
-            space != 0 && !has(base, entry) && (space != client || has(main, entry))
-        }),
-        _ => None,
-    })
-}
-
-/// `merged` (the main file `main` with a branch merged into it) with the layers it brings back that
-/// main deleted, outside client `client`'s space and not of `kept` (a base taken in this session:
-/// the server takes those back under their ids), under new ids in that space from `start` up.
-pub(crate) fn restored(
-    main: &Document,
-    merged: &Document,
-    client: u32,
-    start: Option<NodeId>,
-    kept: Option<&Document>,
-) -> Result<Option<Rekeyed>, String> {
-    let out = rekey(main, merged, main, client, start, |c| match c {
-        Change::Create { id, .. } if !main.contains(*id) && space_of(id.0) != client && !kept.is_some_and(|k| k.contains(*id)) => Some(id.0),
-        _ => None,
-    })?;
-    // Rebuilt from `main`, which carries what doesn't sync (the published library) as the merge did.
-    Ok(out.map(|mut r| {
-        r.doc.published.clone_from(&merged.published);
-        r
-    }))
-}
-
-/// `to` (an edit of `from`) with the ids `pick` picks from its changes given new ones in client
-/// space `client`, from `start` up and above every id `main` has there.
-fn rekey(
-    from: &Document,
-    to: &Document,
+/// `head` (a branch of `base`) with what it adds under new ids in client space `client`, from
+/// `start` up and above every id `main` has there. A branch made outside the session
+/// (`in_session` false) renames every layer, numbered style, variable or collection
+/// (`S:<n>`, `VariableID:<n>`, `VariableCollectionId:<n>`; library copies keep their ids) and
+/// comment thread it adds; one made in the session only those outside the space or whose id main
+/// already uses. `Ok(None)`: nothing to rename. `Err`: the space has no room (`start` is `None`).
+pub(crate) fn added(
+    base: &Document,
+    head: &Document,
     main: &Document,
     client: u32,
+    in_session: bool,
     start: Option<NodeId>,
-    pick: impl Fn(&Change) -> Option<u64>,
 ) -> Result<Option<Rekeyed>, String> {
-    let from_r = Replica::new(from.clone());
-    let changes = figcraft_collab::diff(&from_r, to).map_err(|e| e.to_string())?.changes;
-    let mut old: Vec<u64> = changes.iter().filter_map(&pick).collect();
-    if old.is_empty() {
-        return Ok(None);
-    }
-    old.sort_unstable();
-    old.dedup();
-    let start = start.ok_or(FULL)?;
-    // Above what main already has in the space too: what an earlier merge brought in.
-    let first = highest_in(main, client).map_or(start.0, |h| start.0.max(h.saturating_add(1)));
-    let mut map = BTreeMap::new();
-    for (k, n) in old.into_iter().enumerate() {
-        let new = u64::try_from(k).ok().and_then(|k| first.checked_add(k)).filter(|m| space_of(*m) == client);
-        map.insert(n, new.ok_or(FULL)?);
-    }
-    let last = NodeId(map.values().copied().max().unwrap_or(first));
-    let rename = Rename(&map);
-    let changes: Vec<Change> = changes.into_iter().map(|c| rename.change(c)).collect();
-    let mut r = from_r;
-    r.apply(&changes, Mode::Strict).map_err(|e| e.to_string())?;
-    Ok(Some(Rekeyed { doc: r.document().clone(), last }))
+    let renamed = |n: u64, on_main: bool| !in_session || space_of(n) != client || on_main;
+    let numbered = |id: &str, prefix: &str, on_main: bool| id_number(id, prefix).is_some_and(|n| renamed(n, on_main));
+    let styles = head.styles.iter().filter(|st| base.style(&st.id).is_none());
+    let vars = head.variables.variables.iter().filter(|v| base.variables.get_by_id(&v.id).is_none());
+    let colls = head.variables.collections.iter().filter(|c| base.variables.collection_by_id(&c.id).is_none());
+    let has_comment = |d: &Document, id: u64| d.comments.iter().any(|c| c.id == id);
+    let want = Wanted {
+        nodes: head.ids().filter(|n| !base.contains(*n) && renamed(n.0, main.contains(*n))).collect(),
+        styles: styles.filter(|st| numbered(&st.id, STYLE_ID_PREFIX, main.style(&st.id).is_some())).map(|st| st.id.clone()).collect(),
+        variables: vars.filter(|v| numbered(&v.id, VARIABLE_ID_PREFIX, main.variables.get_by_id(&v.id).is_some())).map(|v| v.id.clone()).collect(),
+        collections: colls
+            .filter(|c| numbered(&c.id, COLLECTION_ID_PREFIX, main.variables.collection_by_id(&c.id).is_some()))
+            .map(|c| c.id.clone())
+            .collect(),
+        comments: head.comments.iter().map(|c| c.id).filter(|id| !has_comment(base, *id) && renamed(*id, has_comment(main, *id))).collect(),
+    };
+    want.rename(head, main, client, start)
 }
 
-/// The number of a style, variable, collection or comment id (`None` for other entries and ids of
-/// other forms).
-fn number(entry: &Entry) -> Option<u64> {
-    match entry {
-        Entry::Style(id) => id_number(id, STYLE_ID_PREFIX),
-        Entry::Variable(id) => id_number(id, VARIABLE_ID_PREFIX),
-        Entry::Collection(id) => id_number(id, COLLECTION_ID_PREFIX),
-        Entry::Comment(n) => Some(*n),
-        Entry::DevSnapshot(_) | Entry::Image(_) | Entry::Ballot(_) | Entry::Timeline(_) => None,
-    }
+/// `merged` (the main file `main` with a branch made outside the session merged into it) with
+/// the layers it has that main doesn't and that lie outside client space `client` (layers of the
+/// branch's base that main deleted and the merge brings back) under new ids in that space, from
+/// `start` up. References to them anywhere in the file follow.
+pub(crate) fn restored(main: &Document, merged: &Document, client: u32, start: Option<NodeId>) -> Result<Option<Rekeyed>, String> {
+    let want = Wanted { nodes: merged.ids().filter(|n| !main.contains(*n) && space_of(n.0) != client).collect(), ..Wanted::default() };
+    want.rename(merged, main, client, start)
 }
 
-/// Whether `doc` has a style, variable, collection or comment with `entry`'s id.
-fn has(doc: &Document, entry: &Entry) -> bool {
-    match entry {
-        Entry::Style(id) => doc.style(id).is_some(),
-        Entry::Variable(id) => doc.variables.get_by_id(id).is_some(),
-        Entry::Collection(id) => doc.variables.collection_by_id(id).is_some(),
-        Entry::Comment(n) => doc.comments.iter().any(|c| c.id == *n),
-        Entry::DevSnapshot(_) | Entry::Image(_) | Entry::Ballot(_) | Entry::Timeline(_) => false,
+/// What to give new ids: layers, styles, variables, collections and comment threads.
+#[derive(Default)]
+struct Wanted {
+    nodes: Vec<NodeId>,
+    styles: Vec<String>,
+    variables: Vec<String>,
+    collections: Vec<String>,
+    comments: Vec<u64>,
+}
+
+impl Wanted {
+    fn is_empty(&self) -> bool {
+        self.nodes.is_empty() && self.styles.is_empty() && self.variables.is_empty() && self.collections.is_empty() && self.comments.is_empty()
+    }
+
+    /// `doc` with everything wanted under new numbers in client space `client`, from `start` up
+    /// and above every number `main` uses there.
+    fn rename(self, doc: &Document, main: &Document, client: u32, start: Option<NodeId>) -> Result<Option<Rekeyed>, String> {
+        if self.is_empty() {
+            return Ok(None);
+        }
+        let start = start.ok_or(FULL)?;
+        // Above what main already has in the space too: what an earlier merge brought in.
+        let mut next = highest_in(main, client).map_or(start.0, |h| start.0.max(h.saturating_add(1)));
+        let mut last = next;
+        let mut fresh = || -> Result<u64, String> {
+            let n = next;
+            if space_of(n) != client {
+                return Err(FULL.into());
+            }
+            next = n.checked_add(1).ok_or(FULL)?;
+            last = n;
+            Ok(n)
+        };
+        let mut nodes = BTreeMap::new();
+        for n in &self.nodes {
+            nodes.insert(*n, NodeId(fresh()?));
+        }
+        let mut entries = |list: &[String], prefix: &str| -> Result<BTreeMap<String, String>, String> {
+            list.iter().map(|id| Ok((id.clone(), format!("{prefix}{}", fresh()?)))).collect()
+        };
+        let styles = entries(&self.styles, STYLE_ID_PREFIX)?;
+        let variables = entries(&self.variables, VARIABLE_ID_PREFIX)?;
+        let collections = entries(&self.collections, COLLECTION_ID_PREFIX)?;
+        let mut comments = BTreeMap::new();
+        for c in &self.comments {
+            comments.insert(*c, fresh()?);
+        }
+        let mut out = if styles.is_empty() && variables.is_empty() && collections.is_empty() {
+            doc.clone()
+        } else {
+            Renames::from_maps(styles, variables, collections).applied(doc)
+        };
+        for c in &mut out.comments {
+            if let Some(m) = comments.get(&c.id) {
+                c.id = *m;
+            }
+        }
+        rename_layers(&mut out, &nodes);
+        Ok(Some(Rekeyed { doc: out, last: NodeId(last) }))
     }
 }
 
@@ -139,78 +159,205 @@ fn highest_in(doc: &Document, client: u32) -> Option<u64> {
     nodes.chain(comments).chain(styles).chain(vars).chain(colls).chain(modes).filter(|n| space_of(*n) == client).max()
 }
 
-/// Old number → new number, for layer ids and the numbers of style, variable, collection and
-/// comment ids (one allocator hands them all out, so no two share a number).
-struct Rename<'a>(&'a BTreeMap<u64, u64>);
-
-impl Rename<'_> {
-    fn node(&self, id: NodeId) -> NodeId {
-        NodeId(self.0.get(&id.0).copied().unwrap_or(id.0))
+/// Rename the layers of `doc` by `map`, and every place that names a layer.
+fn rename_layers(doc: &mut Document, map: &BTreeMap<NodeId, NodeId>) {
+    if map.is_empty() {
+        return;
     }
-
-    fn change(&self, c: Change) -> Change {
-        match c {
-            Change::Create { id, kind, parent, position, props } => Change::Create {
-                id: self.node(id),
-                kind: self.json(kind),
-                parent: parent.map(|p| self.node(p)),
-                position,
-                props: props.into_iter().map(|(p, v)| (p, self.json(v))).collect(),
-            },
-            Change::Set { id, prop, value } => Change::Set { id: self.node(id), prop, value: self.json(value) },
-            Change::Delete { id } => Change::Delete { id: self.node(id) },
-            Change::SetDoc { prop, value } => Change::SetDoc { prop, value: self.json(value) },
-            Change::Put { entry, value } => Change::Put { entry: self.entry(entry), value: self.json(value) },
-            Change::Remove { entry } => Change::Remove { entry: self.entry(entry) },
+    let to = |id: &mut NodeId| {
+        if let Some(m) = map.get(id) {
+            *id = *m;
+        }
+    };
+    // Instance-swap property values are layer ids in JSON: the properties that are, by main.
+    let swaps = |component: NodeId| -> Vec<String> {
+        match doc.node(component).map(|c| &c.kind) {
+            Some(NodeKind::Component { props, .. }) => {
+                props.iter().filter(|(_, d)| matches!(d, PropDef::InstanceSwap { .. })).map(|(k, _)| k.clone()).collect()
+            }
+            _ => Vec::new(),
+        }
+    };
+    let mut nodes = Vec::new();
+    for arc in doc.ids().filter_map(|id| doc.node_arc(id)) {
+        let mut n = (**arc).clone();
+        let keys = match &n.kind {
+            NodeKind::Instance { component, .. } => swaps(*component),
+            _ => Vec::new(),
+        };
+        rename_in_node(&mut n, map, &keys);
+        let id = n.id;
+        // Layers that name nothing renamed keep their allocation (and compare as unchanged).
+        let kept = n == **arc;
+        nodes.push((id, if kept { arc.clone() } else { Arc::new(n) }));
+    }
+    let next = doc.next_id();
+    doc.set_raw_nodes(nodes, next);
+    doc.pages.iter_mut().for_each(to);
+    if let Some(p) = doc.current_page.as_mut() {
+        to(p);
+    }
+    for c in &mut doc.comments {
+        to(&mut c.page);
+        if let Some(a) = c.anchor.as_mut() {
+            to(a);
         }
     }
-
-    fn entry(&self, e: Entry) -> Entry {
-        match e {
-            Entry::Style(id) => Entry::Style(self.string(id)),
-            Entry::Variable(id) => Entry::Variable(self.string(id)),
-            Entry::Collection(id) => Entry::Collection(self.string(id)),
-            Entry::Comment(n) => Entry::Comment(self.0.get(&n).copied().unwrap_or(n)),
-            Entry::DevSnapshot(id) => Entry::DevSnapshot(self.node(id)),
-            Entry::Timeline(id) => Entry::Timeline(self.node(id)),
-            other @ (Entry::Image(_) | Entry::Ballot(_)) => other,
+    doc.dev_snapshots = std::mem::take(&mut doc.dev_snapshots)
+        .into_iter()
+        .map(|(mut k, snap)| {
+            to(&mut k);
+            let nodes = snap
+                .nodes
+                .iter()
+                .map(|n| {
+                    let mut c = (**n).clone();
+                    rename_in_node(&mut c, map, &[]);
+                    Arc::new(c)
+                })
+                .collect();
+            (k, Arc::new(figcraft_doc::DevSnapshot { nodes }))
+        })
+        .collect();
+    doc.timelines = std::mem::take(&mut doc.timelines)
+        .into_iter()
+        .map(|(mut k, v)| {
+            to(&mut k);
+            (k, v)
+        })
+        .collect();
+    let rename_votes = |ballots: &mut figcraft_doc::Ballots, scope: &mut figcraft_doc::VoteScope| {
+        ballots.values_mut().flatten().for_each(to);
+        if let figcraft_doc::VoteScope::Only { ids } = scope {
+            ids.iter_mut().for_each(to);
         }
+    };
+    if let Some(v) = doc.vote.as_mut() {
+        rename_votes(&mut doc.votes, &mut v.scope);
+    } else {
+        doc.votes.values_mut().flatten().for_each(to);
     }
-
-    fn json(&self, v: Json) -> Json {
-        Json(self.value(v.0))
+    for r in &mut doc.vote_history {
+        rename_votes(&mut r.ballots, &mut r.vote.scope);
     }
+    let libs = Arc::make_mut(&mut doc.libraries);
+    if let Some(s) = libs.store.as_mut() {
+        to(s);
+    }
+    for c in &mut libs.components {
+        to(&mut c.root);
+        c.ids.values_mut().for_each(to);
+    }
+    let renamed: Vec<NodeId> = map.values().copied().collect();
+    doc.mark_dirty(renamed);
+}
 
-    /// Layer ids are whole numbers (and, as map keys, their digits); styles, variables and
-    /// collections are prefixed strings; a mode id starts with its collection's.
-    fn value(&self, v: Value) -> Value {
-        match v {
-            Value::Number(n) => match n.as_u64().and_then(|n| self.0.get(&n)) {
-                Some(m) => Value::from(*m),
-                None => Value::Number(n),
-            },
-            Value::String(s) => Value::String(self.string(s)),
-            Value::Array(items) => Value::Array(items.into_iter().map(|i| self.value(i)).collect()),
-            Value::Object(map) => Value::Object(map.into_iter().map(|(k, v)| (self.string(k), self.value(v))).collect()),
-            other => other,
+/// Rename the layers `n` names (and its own id) by `map`. `swaps`: its instance-swap properties.
+fn rename_in_node(n: &mut Node, map: &BTreeMap<NodeId, NodeId>, swaps: &[String]) {
+    let to = |id: &mut NodeId| {
+        if let Some(m) = map.get(id) {
+            *id = *m;
         }
+    };
+    to(&mut n.id);
+    if let Some(p) = n.parent.as_mut() {
+        to(p);
     }
-
-    fn string(&self, s: String) -> String {
-        let renamed = |digits: &str| digits.parse::<u64>().ok().filter(|_| digits.bytes().all(|b| b.is_ascii_digit())).and_then(|n| self.0.get(&n));
-        if let Some(m) = renamed(&s) {
-            return m.to_string();
-        }
-        for prefix in [STYLE_ID_PREFIX, VARIABLE_ID_PREFIX, COLLECTION_ID_PREFIX] {
-            if let Some(m) = s.strip_prefix(prefix).and_then(renamed) {
-                return format!("{prefix}{m}");
+    n.children.iter_mut().for_each(to);
+    if let Some(s) = n.source.as_mut() {
+        to(s);
+    }
+    match &mut n.kind {
+        NodeKind::Instance { component, props } => {
+            to(component);
+            for k in swaps {
+                if let Some(v) = props.get_mut(k) {
+                    rename_value(v, map);
+                }
             }
         }
-        if let Some((coll, k)) = s.rsplit_once(MODE_ID_INFIX)
-            && let Some(m) = coll.strip_prefix(COLLECTION_ID_PREFIX).and_then(renamed)
-        {
-            return format!("{COLLECTION_ID_PREFIX}{m}{MODE_ID_INFIX}{k}");
+        NodeKind::Component { props, .. } => {
+            for d in props.values_mut() {
+                match d {
+                    PropDef::InstanceSwap { default, preferred } => {
+                        to(default);
+                        preferred.iter_mut().for_each(to);
+                    }
+                    PropDef::Slot { preferred } => preferred.iter_mut().for_each(to),
+                    _ => {}
+                }
+            }
         }
-        s
+        NodeKind::Page { flows, .. } => flows.iter_mut().for_each(|f| to(&mut f.start)),
+        NodeKind::Vector { network } => {
+            let named = |p: &figcraft_color::Paint| matches!(&p.kind, PaintKind::Pattern(pt) if map.contains_key(&NodeId(pt.source)));
+            if network.regions.iter().filter_map(|r| r.fills.as_deref()).flatten().any(named) {
+                for p in network.regions.iter_mut().filter_map(|r| r.fills.as_mut()).flatten() {
+                    rename_pattern(&mut p.kind, map);
+                }
+            }
+        }
+        _ => {}
     }
+    for it in &mut n.interactions {
+        proto::walk_mut(&mut it.actions, &mut |a| {
+            if let Action::Navigate { dest, .. }
+            | Action::ScrollTo { dest, .. }
+            | Action::OpenOverlay { dest, .. }
+            | Action::SwapOverlay { dest }
+            | Action::ChangeTo { dest }
+            | Action::Video { dest, .. } = a
+            {
+                to(dest);
+            }
+        });
+    }
+    for m in &mut n.measurements {
+        if let Some(t) = m.to.as_mut() {
+            to(t);
+        }
+    }
+    for p in n.fills.iter_mut().chain(n.strokes.iter_mut()) {
+        rename_pattern(&mut p.kind, map);
+    }
+    match n.board.as_mut() {
+        Some(BoardItem::Connector(c)) => {
+            for end in [&mut c.from, &mut c.to] {
+                if let figcraft_doc::End::Node { node, .. } = end {
+                    to(node);
+                }
+            }
+        }
+        Some(BoardItem::Label { connector }) => to(connector),
+        Some(BoardItem::Stamp { on, .. }) => {
+            if let Some(o) = on.as_mut() {
+                to(o);
+            }
+        }
+        Some(BoardItem::MindNode { kept_hidden, .. }) => {
+            *kept_hidden = std::mem::take(kept_hidden)
+                .into_iter()
+                .map(|mut k| {
+                    to(&mut k);
+                    k
+                })
+                .collect();
+        }
+        _ => {}
+    }
+}
+
+fn rename_pattern(kind: &mut PaintKind, map: &BTreeMap<NodeId, NodeId>) {
+    if let PaintKind::Pattern(pt) = kind
+        && let Some(m) = map.get(&NodeId(pt.source))
+    {
+        pt.source = m.0;
+    }
+}
+
+/// An instance-swap value (a layer id, as a number or as text) renamed by `map`, in the same form.
+fn rename_value(v: &mut Value, map: &BTreeMap<NodeId, NodeId>) {
+    let Some(id) = crate::params::id_of(v) else { return };
+    let Some(m) = map.get(&id) else { return };
+    *v = if v.is_string() { Value::String(m.0.to_string()) } else { Value::from(m.0) };
 }
