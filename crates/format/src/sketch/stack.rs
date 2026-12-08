@@ -77,36 +77,7 @@ pub(crate) fn apply(l: &Value, node: &mut JsonMap<String, Value>) {
             item(src, m, row, stretch);
         }
         kids.reverse();
-        keep_border_copies_on_top(kids, int("stackingOrder") == 0);
     }
-}
-
-/// Border copies (`tree::border_copies`, each right above its layer before `kids` were reversed
-/// into flow order, so now right before it) stay where they are, out of the flow, and draw above
-/// their layer: before it when the first item draws on top (`first_on_top`), else after it.
-fn keep_border_copies_on_top(kids: &mut Vec<Value>, first_on_top: bool) {
-    let is_copy = |k: &Value| k.get(super::tree::BORDER_COPY).and_then(Value::as_bool) == Some(true);
-    if !kids.iter().any(is_copy) {
-        return;
-    }
-    let mut out = Vec::with_capacity(kids.len());
-    let mut copies = Vec::new();
-    for mut k in std::mem::take(kids) {
-        if is_copy(&k) {
-            if let Some(m) = k.as_object_mut() {
-                m.insert("layoutPositioning".into(), json!("ABSOLUTE"));
-            }
-            copies.push(k);
-        } else if first_on_top {
-            out.append(&mut copies);
-            out.push(k);
-        } else {
-            out.push(k);
-            out.extend(copies.drain(..).rev());
-        }
-    }
-    out.append(&mut copies);
-    *kids = out;
 }
 
 /// An item's place in its stack: absolute, or sized fixed, hugging or filling.

@@ -291,7 +291,7 @@ pub(crate) fn layer(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, root: 
         node.insert("children".into(), Value::Array(kids));
         super::stack::apply(l, &mut node);
     }
-    Some(fade(cx, l, node, world, w, h))
+    Some(fade(cx, l, bordered(node), world, w, h))
 }
 
 /// Layer `node` with a progressive opacity (Fade: the style's `contextSettings` with
@@ -329,12 +329,9 @@ fn fade(cx: &mut Cx, l: &Value, node: JsonMap<String, Value>, world: Affine, w: 
     inner.insert("relativeTransform".into(), identity.clone());
     inner.insert("absoluteBoundingBox".into(), abs.clone());
     inner.insert("visible".into(), json!(true));
-    // Its border copies fade with it.
-    let borders = border_copies(&mut inner);
     let mask = json!({"type": "RECTANGLE", "id": format!("{id}-fade-mask"), "name": "Fade", "visible": true, "size": {"x": w, "y": h},
         "relativeTransform": identity, "absoluteBoundingBox": abs, "fills": fills, "isMask": true, "maskType": "ALPHA"});
-    let kids: Vec<Value> = [mask, Value::Object(inner)].into_iter().chain(borders).collect();
-    group.insert("children".into(), Value::Array(kids));
+    group.insert("children".into(), json!([mask, Value::Object(inner)]));
     Value::Object(group)
 }
 
@@ -406,10 +403,6 @@ pub(crate) fn styles(cx: &mut Cx, l: &Value, w: f64, h: f64, node: &mut JsonMap<
     }
 }
 
-/// Marks a stroked copy made by [`border_copies`] (not REST: a stack places it, see
-/// `stack::apply`).
-pub(crate) const BORDER_COPY: &str = "sketchBorderCopy";
-
 /// Keys a stroked copy doesn't take from its layer: what it is (id, children, component), what it
 /// paints besides its border, and what it does (masking, links, exports, grids, auto layout).
 const NOT_COPIED: [&str; 35] = [
@@ -450,9 +443,61 @@ const NOT_COPIED: [&str; 35] = [
     "layoutAlign",
 ];
 
+/// Layer `node` with borders its own strokes can't carry (see [`border_copies`]) as a frame in its
+/// place (no fill, no clipping) holding the layer and the stroked copies above it, stretched to
+/// it, so they move, resize and fade as one: an auto layout lays the frame out as the item and
+/// its constraints resize the layer and copies together. The frame takes the layer's id (stacks,
+/// links and overrides find it), place, visibility, opacity and blend mode, the layer a new id.
+/// Other layers, and masks (a frame would stop them masking the layers above; see [`children`]),
+/// as they are.
+fn bordered(mut node: JsonMap<String, Value>) -> JsonMap<String, Value> {
+    if !node.contains_key(super::style::MORE_BORDERS) || node.get("isMask").and_then(Value::as_bool) == Some(true) {
+        return node;
+    }
+    let size = node.get("size").cloned().unwrap_or_else(|| json!({"x": 0.0, "y": 0.0}));
+    let abs = node.get("absoluteBoundingBox").cloned().unwrap_or_else(|| {
+        // A layer on the page: its transform is its place on the page.
+        let t = node.get("relativeTransform");
+        let at = |r: usize, c: usize| {
+            t.and_then(|t| t.get(r)).and_then(|r| r.get(c)).and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(if r == c {
+                1.0
+            } else {
+                0.0
+            })
+        };
+        let n = |k: &str| size.get(k).and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(0.0);
+        let world = Affine::new([at(0, 0), at(1, 0), at(0, 1), at(1, 1), at(0, 2), at(1, 2)]);
+        let bb = world.transform_rect_bbox(Rect::new(0.0, 0.0, n("x"), n("y")));
+        json!({"x": bb.x0, "y": bb.y0, "width": bb.width(), "height": bb.height()})
+    });
+    let mut group = JsonMap::new();
+    group.insert("type".into(), json!("FRAME"));
+    for k in ["id", "name", "relativeTransform", "constraints", "visible", "locked", "opacity", "blendMode"] {
+        if let Some(v) = node.remove(k) {
+            group.insert(k.into(), v);
+        }
+    }
+    group.insert("size".into(), size);
+    group.insert("absoluteBoundingBox".into(), abs.clone());
+    group.insert("clipsContent".into(), json!(false));
+    group.insert("fills".into(), json!([]));
+    if let Some(id) = group.get("id").and_then(Value::as_str) {
+        node.insert("id".into(), json!(format!("{id}-bordered")));
+    }
+    node.insert("name".into(), group.get("name").cloned().unwrap_or_else(|| json!("Layer")));
+    node.insert("relativeTransform".into(), json!([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]));
+    node.insert("absoluteBoundingBox".into(), abs);
+    node.insert("visible".into(), json!(true));
+    // The layer and its copies fill the frame, whatever resizes it.
+    node.insert("constraints".into(), json!({"horizontal": "LEFT_RIGHT", "vertical": "TOP_BOTTOM"}));
+    let copies = border_copies(&mut node);
+    group.insert("children".into(), Value::Array(std::iter::once(Value::Object(node)).chain(copies).collect()));
+    group
+}
+
 /// The borders of `node` its own strokes can't carry (other widths or positions, see
 /// `style::MORE_BORDERS`), taken out of it, as stroked copies of it to draw right above it, bottom
-/// to top: same place, shape, opacity, dashes and ends, no fills and no effects but layer blurs.
+/// to top: same place, shape, dashes and ends, no fills and no effects but layer blurs.
 /// Each is named after the layer with " (border)"; a frame's, component's or instance's is an
 /// empty frame.
 pub(crate) fn border_copies(node: &mut JsonMap<String, Value>) -> Vec<Value> {
@@ -496,7 +541,6 @@ pub(crate) fn border_copies(node: &mut JsonMap<String, Value>) -> Vec<Value> {
     if !blurs.is_empty() {
         base.insert("effects".into(), Value::Array(blurs));
     }
-    base.insert(BORDER_COPY.into(), json!(true));
     runs.into_iter()
         .filter_map(|r| match r {
             Value::Object(r) => {
@@ -688,17 +732,27 @@ pub(crate) fn children(cx: &mut Cx, l: &Value, world: Affine, size: (f64, f64), 
             let breaks = bool_field(c, "shouldBreakMaskChain") == Some(true) || bool_field(c, "hasClippingMask") == Some(true);
             layer(cx, c, world, depth + 1, root).map(|n| (breaks, n))
         })
-        .flat_map(|(breaks, mut n)| {
-            // Borders of other widths: stroked copies right above the layer, clipped as it is.
-            let borders = n.as_object_mut().map(border_copies).unwrap_or_default();
-            match drawn_mask(&n) {
-                // Sketch also draws a mask with its own style, under what it clips; a FigCraft mask
-                // only clips, so a plain copy of it goes underneath, its border copies above that.
-                // The copies end an earlier mask's chain as the mask itself would.
-                Some(copy) => std::iter::once(copy).chain(borders).map(|c| (breaks, true, c)).chain([(breaks, false, n)]).collect(),
-                // A mask that shows nothing only clips.
-                None if n.get("isMask").and_then(Value::as_bool) == Some(true) => vec![(breaks, false, n)],
-                None => std::iter::once(n).chain(borders).map(|c| (breaks, false, c)).collect::<Vec<_>>(),
+        .flat_map(|(breaks, n)| {
+            // Sketch also draws a mask with its own style, under what it clips; a FigCraft mask
+            // only clips, so a plain copy of it goes underneath, with its border copies (see
+            // `bordered`), and the mask only clips.
+            // The copy ends an earlier mask's chain as the mask itself would.
+            let copy = match drawn_mask(&n) {
+                Some(Value::Object(m)) => Some(Value::Object(bordered(m))),
+                _ => None,
+            };
+            let n = match n {
+                Value::Object(mut m) => {
+                    if m.get("isMask").and_then(Value::as_bool) == Some(true) {
+                        m.remove(super::style::MORE_BORDERS);
+                    }
+                    Value::Object(bordered(m))
+                }
+                other => other,
+            };
+            match copy {
+                Some(copy) => vec![(breaks, true, copy), (breaks, false, n)],
+                None => vec![(breaks, false, n)],
             }
         })
         .collect();
@@ -721,15 +775,14 @@ pub(crate) fn children(cx: &mut Cx, l: &Value, world: Affine, size: (f64, f64), 
             i += 1;
             continue;
         };
-        // A faded mask's drawn copy (and its border copies) goes into the group too, at full
-        // opacity.
-        let mut start = i;
-        while fade.is_some()
-            && let Some((_, true, _)) = start.checked_sub(1).and_then(|k| built.get(k))
-        {
-            out.pop();
-            start -= 1;
-        }
+        // A faded mask's drawn copy goes into the group too, at full opacity.
+        let start = match (fade, i.checked_sub(1).and_then(|k| built.get(k))) {
+            (Some(_), Some((_, true, _))) => {
+                out.pop();
+                i - 1
+            }
+            _ => i,
+        };
         let masked: Vec<Value> = built
             .get(start..end)
             .unwrap_or_default()

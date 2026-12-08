@@ -160,12 +160,23 @@ fn borders_of_different_widths_become_stroked_copies() {
         json!([border(1, 1.0, 0.1), border(1, 1.0, 0.2), off, border(2, 4.0, 0.3), border(2, 4.0, 0.4), border(0, 2.0, 0.5)]),
     );
     card = styled(card, "shadows", json!([shadow]));
+    card = styled(card, "contextSettings", json!({"_class": "graphicsContextSettings", "blendMode": 2, "opacity": 0.5}));
     let after = r("After");
     let (doc, warnings) = open(vec![card, after]);
     let board = node(&doc, "Board");
     let names: Vec<&str> = board.children.iter().map(|c| doc.node(*c).unwrap().name.as_str()).collect();
-    assert_eq!(names, ["Card", "Card (border)", "Card (border)", "After"], "copies right above the layer, bottom to top");
-    let kids: Vec<&figcraft_doc::Node> = board.children.iter().map(|c| doc.node(*c).unwrap()).collect();
+    assert_eq!(names, ["Card", "After"]);
+    // One frame in the layer's place holds the layer and its copies, and fades and blends them
+    // together.
+    let group = doc.node(board.children[0]).unwrap();
+    assert_eq!(group.kind, NodeKind::Frame);
+    assert!((group.opacity - 0.5).abs() < 1e-6 && group.blend == BlendMode::Multiply, "{group:?}");
+    let names: Vec<&str> = group.children.iter().map(|c| doc.node(*c).unwrap().name.as_str()).collect();
+    assert_eq!(names, ["Card", "Card (border)", "Card (border)"], "copies right above the layer, bottom to top");
+    let kids: Vec<&figcraft_doc::Node> = group.children.iter().map(|c| doc.node(*c).unwrap()).collect();
+    for k in &kids {
+        assert!(k.opacity == 1.0 && k.blend == BlendMode::Normal, "{k:?}");
+    }
     let red = |n: &figcraft_doc::Node| -> Vec<f32> {
         n.strokes
             .iter()

@@ -83,29 +83,25 @@ fn stacks_become_auto_layout() {
     assert!(format!("{c:?}").contains("SpaceBetween"), "{c:?}");
 }
 
-/// A stack item's border copies stay out of the flow, drawn right above the item whichever end of
-/// the stack draws on top.
+/// A stack item with border copies is one item of the stack: the frame holding the layer and its
+/// copies takes the layer's place in the flow and its sizing.
 #[test]
-fn border_copies_stay_out_of_stacks() {
+fn bordered_stack_items_stay_one_item() {
     let border = |pos: i64, t: f64| json!({"_class": "border", "isEnabled": true, "fillType": 0, "color": color(0.0, 0.0, 0.0, 1.0), "position": pos, "thickness": t});
-    let two = styled(rect("Two", 0.0, 0.0, 20.0, 20.0), "borders", json!([border(1, 1.0), border(2, 4.0)]));
-    let row = |name: &str, order: i64| {
-        let mut s = stack(frame_group(name, 0.0, 0.0, 200.0, 40.0, vec![rect("Last", 30.0, 0.0, 20.0, 20.0), two.clone()]), 0, 0, 0, 8.0, [0.0; 4]);
-        s["groupLayout"]["stackingOrder"] = json!(order);
-        s
-    };
-    let (doc, _) = open(vec![row("FirstOnTop", 0), row("LastOnTop", 1)]);
-    for (name, expected) in [("FirstOnTop", ["Two (border)", "Two", "Last"]), ("LastOnTop", ["Two", "Two (border)", "Last"])] {
-        let r = node(&doc, name);
-        let kids: Vec<&Node> = r.children.iter().map(|c| doc.node(*c).unwrap()).collect();
-        let names: Vec<&str> = kids.iter().map(|n| n.name.as_str()).collect();
-        assert_eq!(names, expected, "{name}");
-        let reverse = r.layout.as_ref().unwrap().reverse_z;
-        assert_eq!(reverse, name == "FirstOnTop");
-        for k in kids {
-            assert_eq!(k.child_layout.absolute, k.name.ends_with("(border)"), "{name}: {}", k.name);
-        }
-    }
+    let mut two = styled(rect("Two", 0.0, 0.0, 20.0, 20.0), "borders", json!([border(1, 1.0), border(2, 4.0)]));
+    two["horizontalSizing"] = json!(2);
+    let row = stack(frame_group("Row", 0.0, 0.0, 200.0, 40.0, vec![rect("Last", 30.0, 0.0, 20.0, 20.0), two]), 0, 0, 0, 8.0, [0.0; 4]);
+    let (doc, _) = open(vec![row]);
+    let r = node(&doc, "Row");
+    let kids: Vec<&Node> = r.children.iter().map(|c| doc.node(*c).unwrap()).collect();
+    let names: Vec<&str> = kids.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(names, ["Two", "Last"], "flow order");
+    let item = kids[0];
+    assert_eq!(item.kind, NodeKind::Frame);
+    assert!(!item.child_layout.absolute);
+    assert_eq!(item.child_layout.sizing_h, figcraft_doc::Sizing::Fill);
+    let inside: Vec<&str> = item.children.iter().map(|c| doc.node(*c).unwrap().name.as_str()).collect();
+    assert_eq!(inside, ["Two", "Two (border)"]);
 }
 
 /// A frame resized as an instance's layer follows its pins and sizing (Sketch 2025+ keep them in
