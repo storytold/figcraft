@@ -1128,16 +1128,30 @@ pub fn dropdown(ui: &mut Ui, label: &str, width: f32, lead: Option<Icon>) -> Res
 
 /// [`dropdown`] with an icon or a colour dot before the label.
 pub fn dropdown_lead(ui: &mut Ui, label: &str, width: f32, lead: Option<DropLead>) -> Response {
+    dropdown_in(ui, label, width, lead, false)
+}
+
+/// [`dropdown`] laid out from the start edge inside too: mirrored (a right-to-left UI), its icon and
+/// label read from the right and its chevron is on the left; otherwise it is a [`dropdown`].
+pub fn start_dropdown(ui: &mut Ui, label: &str, width: f32, lead: Option<Icon>) -> Response {
+    let rtl = rtl(ui);
+    dropdown_in(ui, label, width, lead.map(DropLead::Icon), rtl)
+}
+
+/// A dropdown, its inside mirrored when `rtl`.
+fn dropdown_in(ui: &mut Ui, label: &str, width: f32, lead: Option<DropLead>, rtl: bool) -> Response {
     let t = Tokens::get(ui.ctx());
-    let (rect, resp) = dropdown_frame(ui, label, width);
+    let (rect, resp) = dropdown_frame(ui, label, width, rtl);
+    // Laid out from the left, each x mirrored across the field when `rtl`.
     let mut x = rect.min.x + 8.0;
     match lead {
         Some(DropLead::Icon(i)) => {
-            icons::paint(ui.painter(), Rect::from_center_size(pos2(x + 6.0, rect.center().y), vec2(14.0, 14.0)), i, t.icon_secondary);
+            let at = pos2(flip_x(rtl, rect, x + 6.0), rect.center().y);
+            icons::paint(ui.painter(), Rect::from_center_size(at, vec2(14.0, 14.0)), i, t.icon_secondary);
             x += 18.0;
         }
         Some(DropLead::Dot(c)) => {
-            ui.painter().circle_filled(pos2(x + 5.0, rect.center().y), 4.5, c);
+            ui.painter().circle_filled(pos2(flip_x(rtl, rect, x + 5.0), rect.center().y), 4.5, c);
             x += 16.0;
         }
         None => {}
@@ -1146,7 +1160,8 @@ pub fn dropdown_lead(ui: &mut Ui, label: &str, width: f32, lead: Option<DropLead
     // a long translation) ends with an ellipsis and shows in full on hover.
     let shown = elide(ui, label, rect.max.x - x - 20.0);
     let galley = ui.painter().layout_no_wrap(shown.clone(), regular(11.0), t.text);
-    ui.painter().galley(pos2(x, rect.center().y - galley.size().y / 2.0), galley, t.text);
+    let gx = if rtl { flip_x(true, rect, x) - galley.size().x } else { x };
+    ui.painter().galley(pos2(gx, rect.center().y - galley.size().y / 2.0), galley, t.text);
     if shown != label { resp.on_hover_text(label) } else { resp }
 }
 
@@ -1154,13 +1169,14 @@ pub fn dropdown_lead(ui: &mut Ui, label: &str, width: f32, lead: Option<DropLead
 /// `art` gets the whole label area, so nothing is drawn over it. `label` stays its accessible name
 /// and shows on hover.
 pub fn dropdown_art(ui: &mut Ui, label: &str, width: f32, art: impl FnOnce(&egui::Painter, Rect)) -> Response {
-    let (rect, resp) = dropdown_frame(ui, label, width);
+    let (rect, resp) = dropdown_frame(ui, label, width, false);
     art(ui.painter(), Rect::from_min_max(pos2(rect.min.x + 8.0, rect.center().y - 5.0), pos2(rect.max.x - 20.0, rect.center().y + 5.0)));
     resp.on_hover_text(label)
 }
 
-/// A dropdown's field, hover border and chevron, named `label`; the caller fills the label area.
-fn dropdown_frame(ui: &mut Ui, label: &str, width: f32) -> (Rect, Response) {
+/// A dropdown's field, hover border and chevron (on the left when `rtl`), named `label`; the
+/// caller fills the label area.
+fn dropdown_frame(ui: &mut Ui, label: &str, width: f32, rtl: bool) -> (Rect, Response) {
     let t = Tokens::get(ui.ctx());
     let (rect, resp) = ui.allocate_exact_size(vec2(width, FIELD_H), Sense::click());
     a11y::combo(&resp, "", label, a11y::menu_open(&resp));
@@ -1168,7 +1184,8 @@ fn dropdown_frame(ui: &mut Ui, label: &str, width: f32) -> (Rect, Response) {
     if resp.hovered() {
         ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, t.field_hover_border), StrokeKind::Inside);
     }
-    icons::paint(ui.painter(), Rect::from_center_size(pos2(rect.max.x - 10.0, rect.center().y), vec2(12.0, 12.0)), Icon::Chevron, t.icon_secondary);
+    let chevron = pos2(flip_x(rtl, rect, rect.max.x - 10.0), rect.center().y);
+    icons::paint(ui.painter(), Rect::from_center_size(chevron, vec2(12.0, 12.0)), Icon::Chevron, t.icon_secondary);
     (rect, resp)
 }
 
@@ -1213,8 +1230,20 @@ fn elide_with(ui: &Ui, s: &str, max_w: f32, font: egui::FontId, shortened: impl 
 
 /// A row of icon buttons; returns the index clicked.
 pub fn segmented(ui: &mut Ui, items: &[(Icon, &str)], active: Option<usize>, cell: f32) -> Option<usize> {
+    segmented_in(ui, items, active, cell, false)
+}
+
+/// [`segmented`] running from the start edge: mirrored (a right-to-left UI), the first item is at
+/// the right end. The items keep their order and indices, so they are read and tabbed through
+/// first to last either way.
+pub fn start_segmented(ui: &mut Ui, items: &[(Icon, &str)], active: Option<usize>, cell: f32) -> Option<usize> {
+    let rtl = rtl(ui);
+    segmented_in(ui, items, active, cell, rtl)
+}
+
+fn segmented_in(ui: &mut Ui, items: &[(Icon, &str)], active: Option<usize>, cell: f32, rtl: bool) -> Option<usize> {
     let names: Vec<&str> = items.iter().map(|(_, tip)| *tip).collect();
-    segments(ui, &names, active, cell, true, |ui, r, i, on, t| {
+    segments(ui, &names, active, cell, true, rtl, |ui, r, i, on, t| {
         if let Some((icon, _)) = items.get(i) {
             icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(14.0, 14.0)), *icon, if on { t.icon } else { t.icon_secondary });
         }
@@ -1224,8 +1253,18 @@ pub fn segmented(ui: &mut Ui, items: &[(Icon, &str)], active: Option<usize>, cel
 /// A choice between a few labelled options across the available width (the active one raised);
 /// returns the index clicked. A label too long for its cell ends with an ellipsis.
 pub fn segmented_text(ui: &mut Ui, labels: &[&str], active: usize) -> Option<usize> {
+    segmented_text_in(ui, labels, active, false)
+}
+
+/// [`segmented_text`] running from the start edge, as [`start_segmented`].
+pub fn start_segmented_text(ui: &mut Ui, labels: &[&str], active: usize) -> Option<usize> {
+    let rtl = rtl(ui);
+    segmented_text_in(ui, labels, active, rtl)
+}
+
+fn segmented_text_in(ui: &mut Ui, labels: &[&str], active: usize, rtl: bool) -> Option<usize> {
     let cell = (ui.available_width() / labels.len().max(1) as f32).floor();
-    segments(ui, labels, Some(active), cell, false, |ui, r, i, on, t| {
+    segments(ui, labels, Some(active), cell, false, rtl, |ui, r, i, on, t| {
         let label = labels.get(i).copied().unwrap_or_default();
         let font = if on { semibold(11.0) } else { regular(11.0) };
         let shown = elide_font(ui, label, r.width() - 12.0, font.clone());
@@ -1234,13 +1273,15 @@ pub fn segmented_text(ui: &mut Ui, labels: &[&str], active: usize) -> Option<usi
 }
 
 /// The cells of a segmented control, each `cell` wide and named by `names` (shown on hover when
-/// `tips`), drawn by `paint(ui, cell, index, active, tokens)`; returns the index clicked.
+/// `tips`), drawn by `paint(ui, cell, index, active, tokens)`; returns the index clicked. When
+/// `rtl`, the first cell is at the right end; cells are still added first to last.
 fn segments(
     ui: &mut Ui,
     names: &[&str],
     active: Option<usize>,
     cell: f32,
     tips: bool,
+    rtl: bool,
     paint: impl Fn(&Ui, Rect, usize, bool, &Tokens),
 ) -> Option<usize> {
     let t = Tokens::get(ui.ctx());
@@ -1249,7 +1290,7 @@ fn segments(
     ui.painter().rect_filled(rect, CornerRadius::same(5), t.field);
     let mut out = None;
     for (i, name) in names.iter().enumerate() {
-        let r = Rect::from_min_size(pos2(rect.min.x + i as f32 * cell, rect.min.y), vec2(cell, FIELD_H));
+        let r = flip_rect(rtl, rect, Rect::from_min_size(pos2(rect.min.x + i as f32 * cell, rect.min.y), vec2(cell, FIELD_H)));
         let mut resp = ui.interact(r, ui.scope_id().with(("seg", i, *name)), Sense::click());
         if tips {
             resp = resp.on_hover_text(*name);

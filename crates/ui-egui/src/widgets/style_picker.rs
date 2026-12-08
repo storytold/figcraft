@@ -713,7 +713,7 @@ fn source_menu(ui: &mut Ui, libs: &[std::sync::Arc<PublishedLibrary>], source: &
         Source::ThisFile => tr("This file").to_string(),
         Source::Library(id) => libs.iter().find(|l| l.manifest.id == *id).map(|l| l.manifest.name.clone()).unwrap_or_default(),
     };
-    let resp = widgets::dropdown(ui, &label, W, None);
+    let resp = widgets::start_dropdown(ui, &label, W, None);
     crate::right::menu_popup(&resp).width(W).show(|ui| {
         let mut choices = vec![(Source::All, tr("All libraries").to_string()), (Source::ThisFile, tr("This file").to_string())];
         choices.extend(libs.iter().map(|l| (Source::Library(l.manifest.id.clone()), l.manifest.name.clone())));

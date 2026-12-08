@@ -413,7 +413,7 @@ fn model_fields(ui: &mut Ui, c: Color) -> Option<(Color, bool)> {
         ui.spacing_mut().item_spacing.x = 4.0;
         // "LCH" and "OKLCH" need a wider dropdown; their fields and alpha give up the room.
         let wide = matches!(MODELS.get(model).copied(), Some("LCH" | "OKLCH"));
-        let resp = widgets::dropdown(ui, MODELS.get(model).copied().unwrap_or("Hex"), if wide { 66.0 } else { 52.0 }, None);
+        let resp = widgets::start_dropdown(ui, MODELS.get(model).copied().unwrap_or("Hex"), if wide { 66.0 } else { 52.0 }, None);
         crate::right::menu_popup(&resp).show(|ui| {
             for (i, m) in MODELS.iter().enumerate() {
                 if crate::right::menu_item(ui, m, "") {
@@ -863,12 +863,8 @@ fn paint_type_row(ui: &mut Ui, app: &mut FigApp, target: &PickerTarget, paint: &
         PaintKind::Pattern(_) => 6,
     };
     // Mirrored, the tabs read from the right: Solid at the right end, Pattern at the left.
-    let rtl = widgets::rtl(ui);
-    let last = kinds.len() - 1;
-    let order = |i: usize| if rtl { last - i } else { i };
-    let shown: Vec<(Icon, &str)> = (0..kinds.len()).map(|i| kinds[order(i)]).collect();
     widgets::start_row(ui, 12.0, |ui| {
-        if let Some(i) = widgets::segmented(ui, &shown, Some(order(active)), 30.0).map(order) {
+        if let Some(i) = widgets::start_segmented(ui, &kinds, Some(active), 30.0) {
             let base = paint.preview_color();
             let choosing = i == 5;
             set_image_pending(ui.ctx(), choosing.then_some(target).filter(|_| !matches!(paint.kind, PaintKind::Image(_))));
@@ -903,7 +899,7 @@ fn paint_type_row(ui: &mut Ui, app: &mut FigApp, target: &PickerTarget, paint: &
 /// The paint's own blend mode dropdown.
 fn blend_row(ui: &mut Ui, app: &mut FigApp, target: &PickerTarget, paint: &mut Paint) {
     widgets::start_row(ui, 16.0, |ui| {
-        let resp = widgets::dropdown(ui, tr(paint.blend.label()), 208.0, Some(Icon::Blend)).on_hover_text(tr("Blend mode"));
+        let resp = widgets::start_dropdown(ui, tr(paint.blend.label()), 208.0, Some(Icon::Blend)).on_hover_text(tr("Blend mode"));
         crate::right::menu_popup(&resp).width(200.0).show(|ui| {
             let ctx = ui.ctx().clone();
             if let Some(b) = crate::right::blend_menu(ui, false, |b| preview_blend(app, &ctx, target, paint, b)) {
@@ -917,7 +913,7 @@ fn blend_row(ui: &mut Ui, app: &mut FigApp, target: &PickerTarget, paint: &mut P
 /// The image paint's scale mode, rotation, colour profile, presets and filter sliders.
 fn image_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &mut Paint, mut img: ImagePaint, t: &Tokens) {
     widgets::start_row(ui, 16.0, |ui| {
-        let resp = widgets::dropdown(ui, tr(&format!("{:?}", img.scale_mode)), 100.0, None);
+        let resp = widgets::start_dropdown(ui, tr(&format!("{:?}", img.scale_mode)), 100.0, None);
         crate::right::menu_popup(&resp).show(|ui| {
             for (l, m) in [
                 (tr("Fill"), ImageScaleMode::Fill),
@@ -1486,9 +1482,8 @@ fn contrast_row(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Option<usize>, t:
         ui.with_layout(end, |ui| {
             ui.add_space(16.0);
             ui.allocate_ui(vec2(72.0, widgets::FIELD_H), |ui| {
-                // Mirrored, the levels are too.
-                let levels = if rtl { ["AAA", "AA"] } else { ["AA", "AAA"] };
-                chosen = widgets::segmented_text(ui, &levels, usize::from(aaa != rtl)).map(|i| (i == 1) != rtl);
+                // Mirrored, the levels are too (AA at the right).
+                chosen = widgets::start_segmented_text(ui, &["AA", "AAA"], usize::from(aaa)).map(|i| i == 1);
             });
         });
     });
@@ -1534,7 +1529,7 @@ fn pattern_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint:
     let name = app.session.doc().ok().and_then(|d| d.node(NodeId(pt.source)).map(|n| n.name.clone())).unwrap_or_else(|| tr("Missing layer").into());
     let sources = pattern_sources(app, target);
     widgets::start_row(ui, 16.0, |ui| {
-        let resp = widgets::dropdown(ui, &name, 208.0, None);
+        let resp = widgets::start_dropdown(ui, &name, 208.0, None);
         crate::a11y::combo(&resp, tr("Pattern source"), &name, crate::a11y::menu_open(&resp));
         crate::right::menu_popup(&resp).show(|ui| {
             for (id, label) in &sources {
@@ -1550,7 +1545,7 @@ fn pattern_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint:
         let tiles =
             [(tr("Grid"), PatternTile::Grid), (tr("Horizontal hex"), PatternTile::HorizontalHex), (tr("Vertical hex"), PatternTile::VerticalHex)];
         let label = tiles.iter().find(|t| t.1 == pt.tile).map_or(tr("Grid"), |t| t.0);
-        let resp = widgets::dropdown(ui, label, 120.0, Some(Icon::ViewGrid));
+        let resp = widgets::start_dropdown(ui, label, 120.0, Some(Icon::ViewGrid));
         crate::a11y::combo(&resp, tr("Tile type"), label, crate::a11y::menu_open(&resp));
         crate::right::menu_popup(&resp).show(|ui| {
             for (l, v) in tiles {
@@ -1563,7 +1558,7 @@ fn pattern_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint:
         });
         let aligns = [(tr("Start"), PatternAlign::Start), (tr("Center"), PatternAlign::Center), (tr("End"), PatternAlign::End)];
         let label = aligns.iter().find(|a| a.1 == pt.align).map_or(tr("Start"), |a| a.0);
-        let resp = widgets::dropdown(ui, label, 80.0, None);
+        let resp = widgets::start_dropdown(ui, label, 80.0, None);
         crate::a11y::combo(&resp, tr("Pattern alignment"), label, crate::a11y::menu_open(&resp));
         crate::right::menu_popup(&resp).show(|ui| {
             for (l, v) in aligns {
@@ -1688,7 +1683,7 @@ fn image_presets(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &m
     let mut action = None;
     widgets::start_row(ui, 16.0, |ui| {
         let width = presets_width(ui, ui.available_width(), tr("Reset"));
-        let resp = widgets::dropdown(ui, &current, width, None).on_hover_text(tr("Adjustment presets"));
+        let resp = widgets::start_dropdown(ui, &current, width, None).on_hover_text(tr("Adjustment presets"));
         crate::right::menu_popup(&resp).show(|ui| {
             for (id, label, _) in built_in {
                 if crate::right::menu_item(ui, tr(label), "") {

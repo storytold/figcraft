@@ -637,6 +637,11 @@ fn the_colour_pickers_arabic_labels_fit_it() {
 
 /// A combo box's centre, by the value it shows.
 fn combo_at(u: &mut Ui, value: &str) -> egui::Pos2 {
+    combo_rect(u, value).center()
+}
+
+/// A combo box's rectangle, by the value it shows.
+fn combo_rect(u: &mut Ui, value: &str) -> egui::Rect {
     u.ctx.enable_accesskit();
     u.frame(vec![]);
     let out = u.frame_output(vec![]);
@@ -647,7 +652,78 @@ fn combo_at(u: &mut Ui, value: &str) -> egui::Pos2 {
         .find(|n| n.role() == egui::accesskit::Role::ComboBox && n.value() == Some(value))
         .unwrap_or_else(|| panic!("no dropdown showing {value:?}"));
     let b = n.bounds().expect("bounds");
-    pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
+    egui::Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32))
+}
+
+/// Inside the picker's dropdown showing `value`, measured from the dropdown's start edge (its
+/// left, or its right when mirrored): where its label starts, and the centres of its icon and
+/// chevron, nearest first.
+fn dropdown_inside(u: &mut Ui, value: &str) -> (f32, Vec<f32>) {
+    let field = combo_rect(u, value);
+    let mirrored = u.app.ui.mirrored;
+    let from_start = |x: f32| if mirrored { field.max.x - x } else { x - field.min.x };
+    let shapes = painted_shapes(u);
+    let label = shapes
+        .iter()
+        .find_map(|s| match s {
+            egui::Shape::Text(t) if t.galley.text() == value => Some(t.galley.rect.translate(t.pos.to_vec2())),
+            _ => None,
+        })
+        .filter(|r| field.contains(r.center()))
+        .unwrap_or_else(|| panic!("no label {value:?} in its dropdown"));
+    let mut marks: Vec<f32> = shapes
+        .iter()
+        .filter(|s| !matches!(s, egui::Shape::Text(_)))
+        .map(egui::Shape::visual_bounding_rect)
+        .filter(|r| r.is_positive() && r.width() < 20.0 && field.contains(r.center()))
+        .map(|r| from_start(r.center().x))
+        .collect();
+    marks.sort_by(f32::total_cmp);
+    marks.dedup_by(|a, b| (*a - *b).abs() < 1.0);
+    (from_start(if mirrored { label.max.x } else { label.min.x }), marks)
+}
+
+/// The picker's dropdowns mirror inside too: mirrored, the blend mode's icon and label and the
+/// colour model's label read from the right, with the chevron at the left end, each as far from
+/// the right edge as it is from the left in English.
+#[test]
+fn a_mirrored_pickers_dropdowns_read_from_the_right_inside() {
+    let mut measured = Vec::new();
+    for mirrored in [false, true] {
+        let mut u = picker_ui(mirrored, false);
+        measured.push([dropdown_inside(&mut u, "Normal"), dropdown_inside(&mut u, "Hex")]);
+    }
+    let (english, arabic) = (&measured[0], &measured[1]);
+    for ((label_en, marks_en), (label_ar, marks_ar)) in english.iter().zip(arabic) {
+        assert!((label_en - label_ar).abs() <= 1.0, "the label starts {label_en} in from the start edge in English, {label_ar} mirrored");
+        assert_eq!(marks_en.len(), marks_ar.len(), "the same icon and chevron: {marks_en:?} and {marks_ar:?}");
+        for (a, b) in marks_en.iter().zip(marks_ar) {
+            assert!((a - b).abs() <= 1.0, "icon and chevron as far from the start edge: {marks_en:?} and {marks_ar:?}");
+        }
+    }
+    // The blend mode's: its icon before the label, the chevron at the far end.
+    let (label, marks) = &english[0];
+    assert!(marks.len() >= 2 && marks[0] < *label && *marks.last().unwrap() > 190.0, "icon {marks:?}, label {label}");
+}
+
+/// Mirrored, the paint-type tabs are placed from the right but still read first to last: Solid,
+/// at the right end, comes before Pattern for a screen reader and the Tab key.
+#[test]
+fn mirrored_tabs_keep_their_reading_order() {
+    for mirrored in [false, true] {
+        let mut u = picker_ui(mirrored, false);
+        u.ctx.enable_accesskit();
+        u.frame(vec![]);
+        let out = u.frame_output(vec![]);
+        let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+        let id = |label: &str| nodes.iter().find(|(_, n)| n.label() == Some(label)).map(|(id, _)| *id).expect(label);
+        let (solid, pattern) = (id("Solid"), id("Pattern"));
+        let parent = nodes.iter().map(|(_, n)| n.children()).find(|c| c.contains(&solid) && c.contains(&pattern)).expect("the tabs' row");
+        let at = |id| parent.iter().position(|c| *c == id).unwrap();
+        assert!(at(solid) < at(pattern), "mirrored: {mirrored}, Solid is read before Pattern");
+        let x = |id| nodes.iter().find(|(i, _)| *i == id).and_then(|(_, n)| n.bounds()).map(|b| b.x0).unwrap();
+        assert_eq!(x(solid) > x(pattern), mirrored, "mirrored: {mirrored}, Solid at the start edge");
+    }
 }
 
 /// A saved image preset in the presets menu mirrors: its name starts as far from the row's right
