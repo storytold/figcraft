@@ -572,6 +572,124 @@ fn placed_in(u: &mut Ui, area: egui::Id) -> (egui::Rect, Vec<Placed>) {
     (rect, placed)
 }
 
+/// The Arabic catalog's translation of `key`, or `key` itself where it has none (as the UI shows
+/// it). Read from the catalog, not by switching the UI language, which is shared by the tests that
+/// run beside this one.
+fn arabic(key: &'static str) -> &'static str {
+    use crate::i18n::{Forms, Text};
+    let ar = crate::i18n::languages().iter().find(|l| l.code == "ar").expect("the Arabic catalog");
+    ar.ui().iter().find(|(k, _)| *k == key).map_or(key, |(_, t)| match t {
+        Text::Plain(s) | Text::Plural(Forms { other: s, .. }) => s,
+    })
+}
+
+/// A context drawing the UI fonts with the built-in Noto Sans Arabic, or `None` (said, and failing
+/// where the fonts are required) in a build without craft-fonts, as the bidi tests do: a system
+/// face's widths would prove nothing about what ships.
+fn arabic_fonts() -> Option<egui::Context> {
+    if !figcraft_text::CRAFT_FONTS.iter().any(|f| f.family == "Noto Sans Arabic" && f.style == "Regular") {
+        assert!(option_env!("CRAFT_FONTS_REQUIRED").is_none(), "the required craft-fonts input must include Noto Sans Arabic Regular");
+        eprintln!("optional craft-fonts input absent: the Arabic picker labels were not measured");
+        return None;
+    }
+    let ctx = egui::Context::default();
+    crate::theme::install_fonts(&ctx, false, 0);
+    ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+    Some(ctx)
+}
+
+/// The picker's translated Arabic labels fit it: each image adjustment's label in the column the
+/// sliders line up after, with its slider still inside the picker; the Reset button beside the
+/// presets dropdown inside the picker's 8-point end margin (the dropdown elides instead); the
+/// gradient stop's buttons on their row. English keeps its 72-point column and 152-point dropdown.
+#[test]
+fn the_colour_pickers_arabic_labels_fit_it() {
+    use crate::colorpicker::{adjustment_label_width, presets_width};
+    let Some(ctx) = arabic_fonts() else { return };
+    // The picker's rows: 240 wide, their controls 16 in from the start edge.
+    let row = 240.0 - 16.0;
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let width = |s: &str| ui.painter().layout_no_wrap(s.to_string(), crate::theme::regular(11.0), egui::Color32::WHITE).size().x;
+        let gap = ui.spacing().item_spacing.x;
+        let adjustments = ["Exposure", "Contrast", "Saturation", "Temperature", "Tint", "Highlights", "Shadows"];
+        assert_eq!(adjustment_label_width(ui, &adjustments), 72.0, "English keeps its column");
+        assert_eq!(presets_width(ui, row, "Reset"), 152.0, "English keeps its dropdown");
+        let translated: Vec<&str> = adjustments.iter().map(|k| arabic(k)).collect();
+        let column = adjustment_label_width(ui, &translated);
+        for label in &translated {
+            assert!(width(label) <= column, "{label:?} fits its column ({column})");
+        }
+        assert!(column + gap + ui.spacing().slider_width <= row - crate::widgets::PAD_RIGHT, "the sliders stay inside the picker");
+        let reset = arabic("Reset");
+        let presets = presets_width(ui, row, reset);
+        assert!(presets + gap + width(reset) + 24.0 <= row - crate::widgets::PAD_RIGHT, "{reset:?} beside a {presets}-wide dropdown");
+        let pad = 2.0 * ui.spacing().button_padding.x;
+        let stops: f32 = ["Remove stop", "Flip", "Rotate 90°"].iter().map(|k| width(arabic(k)) + pad).sum::<f32>() + 2.0 * gap;
+        assert!(stops <= row - crate::widgets::PAD_RIGHT, "the gradient stop's buttons fit their row: {stops}");
+    });
+    out.textures_delta.clear();
+}
+
+/// A combo box's centre, by the value it shows.
+fn combo_at(u: &mut Ui, value: &str) -> egui::Pos2 {
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let out = u.frame_output(vec![]);
+    let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    let n = nodes
+        .iter()
+        .map(|(_, n)| n)
+        .find(|n| n.role() == egui::accesskit::Role::ComboBox && n.value() == Some(value))
+        .unwrap_or_else(|| panic!("no dropdown showing {value:?}"));
+    let b = n.bounds().expect("bounds");
+    pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
+}
+
+/// A saved image preset in the presets menu mirrors: its name starts as far from the row's right
+/// edge as from its left in English, and its Delete button is at the row's left end, where a click
+/// deletes it.
+#[test]
+fn a_saved_image_preset_reads_from_the_right_when_mirrored() {
+    let mut starts = Vec::new();
+    for mirrored in [false, true] {
+        let mut u = picker_ui(mirrored, true);
+        u.app.run("image.savePreset", json!({"name": "Studio look", "filters": {"temperature": 0.4}}));
+        let presets = combo_at(&mut u, "No preset");
+        crate::export_preview_tests::click(&mut u, presets);
+        // Past the menu's opening animation.
+        for t in 1..4 {
+            u.advance_clock(f64::from(t));
+            u.frame(vec![]);
+        }
+        let shapes = painted_shapes(&mut u);
+        let name = shapes
+            .iter()
+            .find_map(|s| match s {
+                egui::Shape::Text(t) if t.galley.text() == "Studio look" => Some(t.galley.rect.translate(t.pos.to_vec2())),
+                _ => None,
+            })
+            .expect("the saved preset in the menu");
+        // Hovered, the row shows its highlight (26 tall; faded while the menu opens): the row's
+        // extent.
+        u.frame(vec![egui::Event::PointerMoved(name.center())]);
+        let row = painted_shapes(&mut u)
+            .iter()
+            .find_map(|s| match s {
+                egui::Shape::Rect(r) if (r.rect.height() - 26.0).abs() < 0.5 && r.fill.a() > 0 && r.rect.contains(name.center()) => Some(r.rect),
+                _ => None,
+            })
+            .expect("the preset's row");
+        starts.push(if mirrored { row.max.x - name.max.x } else { name.min.x - row.min.x });
+        // The Delete button, 14 in from the row's end: its right, or its left when mirrored.
+        let delete = pos2(if mirrored { row.min.x + 14.0 } else { row.max.x - 14.0 }, row.center().y);
+        u.frame(vec![egui::Event::PointerMoved(delete)]);
+        crate::export_preview_tests::click(&mut u, delete);
+        u.frame(vec![]);
+        assert!(u.app.session.doc().unwrap().image_presets.is_empty(), "mirrored: {mirrored}, Delete removes the preset");
+    }
+    assert!((starts[0] - starts[1]).abs() <= 1.0, "the name as far from the row's start edge: {starts:?}");
+}
+
 /// Where the control named `label` is, from the start edge.
 fn span_of(placed: &[Placed], label: &str) -> (f32, f32) {
     placed.iter().find(|(k, ..)| k.contains(&format!("{label:?}"))).unwrap_or_else(|| panic!("no {label:?} in {placed:#?}")).1

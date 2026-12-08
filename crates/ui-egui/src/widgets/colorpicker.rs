@@ -954,6 +954,8 @@ fn image_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &
         ui.add(egui::Label::new(egui::RichText::new(text).font(regular(11.0)).color(t.text_secondary)).truncate());
     });
     image_presets(app, ui, target, paint, img.filters);
+    let adjustments = [tr("Exposure"), tr("Contrast"), tr("Saturation"), tr("Temperature"), tr("Tint"), tr("Highlights"), tr("Shadows")];
+    let column = adjustment_label_width(ui, &adjustments);
     for (label, val) in [
         (tr_noop("Exposure"), img.filters.exposure),
         (tr_noop("Contrast"), img.filters.contrast),
@@ -965,7 +967,7 @@ fn image_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &
     ] {
         widgets::start_row(ui, 16.0, |ui| {
             // Labels share a column so the sliders line up.
-            let (lr, _) = ui.allocate_exact_size(vec2(72.0, 18.0), Sense::hover());
+            let (lr, _) = ui.allocate_exact_size(vec2(column, 18.0), Sense::hover());
             let rtl = widgets::rtl(ui);
             let at = if rtl { lr.right_center() } else { lr.left_center() };
             ui.painter().text(at, widgets::start_align(rtl), tr(label), regular(11.0), t.text);
@@ -1602,6 +1604,20 @@ fn pattern_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint:
     }
 }
 
+/// The column the image adjustments' `labels` share: 72 points, wider when a translation needs it
+/// (the labels are painted, not elided, so a long one would run under its slider).
+pub(crate) fn adjustment_label_width(ui: &Ui, labels: &[&str]) -> f32 {
+    labels.iter().map(|l| ui.painter().layout_no_wrap((*l).to_string(), regular(11.0), Color32::WHITE).size().x + 6.0).fold(72.0, f32::max)
+}
+
+/// The adjustment presets dropdown's width in a row `avail` wide that ends with the Reset button
+/// labelled `reset`: 152 points, narrower when a long translation of Reset would otherwise come
+/// closer than 8 points to the picker's edge (the dropdown elides its label instead).
+pub(crate) fn presets_width(ui: &Ui, avail: f32, reset: &str) -> f32 {
+    let reset_w = ui.painter().layout_no_wrap(reset.to_string(), regular(11.0), Color32::WHITE).size().x + 24.0;
+    152.0_f32.min(avail - widgets::PAD_RIGHT - ui.spacing().item_spacing.x - reset_w).max(80.0)
+}
+
 /// What the image preset row was asked to do.
 enum PresetAction {
     Apply(String),
@@ -1613,14 +1629,17 @@ fn saved_preset_row(ui: &mut Ui, name: &str) -> Option<PresetAction> {
     let t = Tokens::get(ui.ctx());
     let w = ui.available_width().max(180.0);
     let (r, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
-    let del = Rect::from_center_size(pos2(r.max.x - 14.0, r.center().y), vec2(20.0, 20.0));
+    // Mirrored, the name starts at the right and the Delete button is at the row's left end.
+    let rtl = widgets::rtl(ui);
+    let del = Rect::from_center_size(pos2(widgets::flip_x(rtl, r, r.max.x - 14.0), r.center().y), vec2(20.0, 20.0));
     let del_resp = ui.interact(del, ui.scope_id().with(("cp_preset_del", name)), Sense::click()).tip(tr("Delete preset"));
     let hot = resp.hovered() || del_resp.hovered();
     if hot {
         ui.painter().rect_filled(r, CornerRadius::same(5), t.menu_hover);
     }
     let col = if hot { Color32::WHITE } else { t.text };
-    ui.painter().text(pos2(r.min.x + 8.0, r.center().y), Align2::LEFT_CENTER, name, regular(11.5), col);
+    let at = pos2(widgets::flip_x(rtl, r, r.min.x + 8.0), r.center().y);
+    crate::bidi::paint_name_from(ui.painter(), at, rtl, name, regular(11.5), col, r.width() - 44.0);
     if hot {
         icons::paint(ui.painter(), del.shrink(4.0), Icon::Close, col);
     }
@@ -1650,7 +1669,8 @@ fn image_presets(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &m
     let mut naming: Option<String> = ui.data(|d| d.get_temp(name_id));
     let mut action = None;
     widgets::start_row(ui, 16.0, |ui| {
-        let resp = widgets::dropdown(ui, &current, 152.0, None).on_hover_text(tr("Adjustment presets"));
+        let width = presets_width(ui, ui.available_width(), tr("Reset"));
+        let resp = widgets::dropdown(ui, &current, width, None).on_hover_text(tr("Adjustment presets"));
         crate::right::menu_popup(&resp).show(|ui| {
             for (id, label, _) in built_in {
                 if crate::right::menu_item(ui, tr(label), "") {
