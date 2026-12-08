@@ -34,7 +34,7 @@ const EDGE: f32 = 8.0;
 /// The panel's content width in a window `screen` points wide: never wider than `MAX_WIDTH`, and
 /// with its margins it fits inside the window, `EDGE` from either side.
 fn panel_width(screen: f32) -> f32 {
-    (screen - 2.0 * (MARGIN + EDGE)).min(MAX_WIDTH).max(1.0)
+    (screen - 2.0 * (MARGIN + EDGE)).clamp(1.0, MAX_WIDTH)
 }
 
 /// How many columns of shortcuts a panel `width` wide shows.
@@ -68,6 +68,8 @@ pub struct Rebind {
     pub note: Option<&'static str>,
     /// A key pressed that other commands have, and them: replace it there, or not.
     pub taken: Option<(String, Vec<&'static str>)>,
+    /// Its row takes the keyboard when it is next drawn (chosen from outside the panel).
+    pub focus: bool,
 }
 
 /// One row: the action and its keys as written on this platform.
@@ -212,8 +214,9 @@ fn row(ui: &mut Ui, t: &Tokens, row: &Row, width: f32, rebind: Option<&Rebind>) 
     crate::a11y::named_button(&resp, &format!("{}, {keys}{changed}", row.label));
     crate::a11y::describe(&resp, tr("Press Enter, then the new shortcut"));
     let resp = resp.on_hover_text(if label == row.label { tr("Click, then press the new shortcut") } else { &*row.label });
-    if resp.clicked() {
+    if resp.clicked() || (selected && rebind.is_some_and(|x| x.focus)) {
         resp.request_focus();
+        resp.scroll_to_me(None);
     }
     if recording {
         // The arrows and Escape are keys to record (or to stop with), not moves between controls;
@@ -278,6 +281,10 @@ pub fn keys(app: &mut FigApp, ctx: &Context) {
         return;
     }
     let id = rebind.id;
+    // Not drawn yet: its row takes the keyboard this frame.
+    if rebind.focus && app.ui.shortcuts_panel {
+        return;
+    }
     if !app.ui.shortcuts_panel || !ctx.memory(|m| m.has_focus(row_id(id))) {
         rebind.recording = false;
         return;
@@ -313,6 +320,23 @@ fn label_of(id: &'static str) -> std::borrow::Cow<'static, str> {
         .or_else(|| figcraft_engine::catalog::items().find(|m| m.id == id).map(|m| m.label))
         .or_else(|| figcraft_engine::find_command(id).map(|c| c.label));
     i18n::command(id, english.unwrap_or(id))
+}
+
+/// Open the panel on command `id`, searched for by its label, with its row recording the next key
+/// pressed, as a click on the row does (the Actions palette's "Assign shortcut…"). False, and
+/// nothing opens, for an id no command has.
+pub fn record_new_key(app: &mut FigApp, id: &str) -> bool {
+    let known = keymap::active()
+        .map(|b| b.id)
+        .find(|x| *x == id)
+        .or_else(|| figcraft_engine::catalog::items().map(|m| m.id).find(|x| *x == id))
+        .or_else(|| figcraft_engine::find_command(id).map(|c| c.id));
+    let Some(id) = known else { return false };
+    app.ui.shortcuts_panel = true;
+    app.ui.shortcuts_query = label_of(id).into_owned();
+    // The recorder takes keys only while the row has the keyboard: it takes it when drawn.
+    app.ui.shortcut_rebind = Some(Rebind { id, recording: true, focus: true, ..Rebind::default() });
+    true
 }
 
 /// The line above the list: how to change a shortcut; while a command is chosen, what to press or
@@ -357,6 +381,78 @@ fn rebind_bar(app: &mut FigApp, ui: &mut Ui, t: &Tokens, platform: Platform) {
     ui.add_space(6.0);
 }
 
+/// The name a shortcuts file is offered under. Its `.shortcuts.json` suffix tells a page hosting
+/// the browser build that the download is not a document (`figcraft-web`'s `hostmode`).
+const FILE_NAME: &str = "figcraft.shortcuts.json";
+
+/// Save the user's own keys to a file they pick (`pref.shortcutsExport`), or as a download where
+/// the platform saves that way.
+pub(crate) fn save(app: &mut FigApp) {
+    if app.services.downloads() {
+        let Some(r) = app.run("pref.shortcutsExport", json!({})) else { return };
+        if app.services.download(FILE_NAME, r["text"].as_str().unwrap_or_default().as_bytes()) {
+            app.toast(trf("Exported {file}", &[("file", &FILE_NAME)]));
+        } else {
+            app.toast(trf("Couldn't download {name}", &[("name", &FILE_NAME)]));
+        }
+        return;
+    }
+    app.pick_save(tr("Save shortcuts"), FILE_NAME, &["json"], |app, p| {
+        if app.run("pref.shortcutsExport", json!({"path": p.to_string_lossy()})).is_some() {
+            let file = p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+            app.toast(trf("Exported {file}", &[("file", &file)]));
+        }
+    });
+}
+
+/// What `pref.shortcutsImport` takes for a picked file: its path, or its contents where the
+/// platform hands over contents. `Err`: why the file isn't read (too large for a shortcuts file,
+/// checked before its contents are decoded, or not text).
+pub(crate) fn import_params(file: &serde_json::Value) -> Result<serde_json::Value, String> {
+    use base64::Engine as _;
+    if let Some(path) = file["path"].as_str() {
+        return Ok(json!({"path": path}));
+    }
+    let name = file["name"].as_str().unwrap_or(FILE_NAME);
+    let data = file["data"].as_str().unwrap_or_default();
+    // Base64 takes 4 characters for every 3 bytes.
+    if data.len() as u64 / 4 * 3 > keymap::MAX_SHORTCUTS_FILE {
+        return Err(trf("{name} is too large to be a shortcuts file.", &[("name", &name)]));
+    }
+    let text = base64::engine::general_purpose::STANDARD.decode(data).ok().and_then(|b| String::from_utf8(b).ok());
+    text.map(|t| json!({"shortcuts": t})).ok_or_else(|| crate::services::unreadable(name))
+}
+
+/// Load the keys of a shortcuts file the user picks in place of their own (`pref.shortcutsImport`).
+pub(crate) fn load(app: &mut FigApp) {
+    app.pick_file(tr("Load shortcuts"), &["json"], false, |app, file| match import_params(&file) {
+        Ok(params) => loaded(app, params),
+        Err(why) => app.show_error(why),
+    });
+}
+
+/// Load the shortcuts file `params` names, and say how it went.
+fn loaded(app: &mut FigApp, params: serde_json::Value) {
+    let Some(r) = app.run("pref.shortcutsImport", params) else { return };
+    app.ui.shortcut_rebind = None;
+    report_load(app, &r);
+}
+
+/// Say a load is done (`r`: `pref.shortcutsImport`'s answer). Each entry left out goes to the
+/// notifications, saying which and why, and the message at the bottom counts them.
+pub(crate) fn report_load(app: &mut FigApp, r: &serde_json::Value) {
+    let warnings: Vec<&str> = r["warnings"].as_array().map(|w| w.iter().filter_map(|w| w.as_str()).collect()).unwrap_or_default();
+    let now = figcraft_engine::cmd::comment::now_secs();
+    for w in &warnings {
+        app.ui.notices.push(&trf("Left out of the shortcuts loaded: {warning}", &[("warning", w)]), now);
+    }
+    app.toast(if warnings.is_empty() {
+        tr("Shortcuts loaded").to_string()
+    } else {
+        i18n::trn("Shortcuts loaded; {n} entries were left out (listed in the notifications)", warnings.len(), &[])
+    });
+}
+
 pub fn show(app: &mut FigApp, ctx: &Context) {
     if !app.ui.shortcuts_panel {
         app.ui.shortcut_rebind = None;
@@ -396,6 +492,12 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                     app.ui.shortcut_rebind = None;
                     app.toast(tr("Shortcuts reset to their defaults"));
                 }
+                if crate::widgets::button(ui, tr("Load…"), false, true).on_hover_text(tr("Load shortcuts from a file")).clicked() {
+                    load(app);
+                }
+                if crate::widgets::button(ui, tr("Save…"), false, true).on_hover_text(tr("Save your shortcuts to a file")).clicked() {
+                    save(app);
+                }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     grip(ui, &t);
                     egui::ScrollArea::horizontal().id_salt("shortcut_tabs").show(ui, |ui| {
@@ -410,6 +512,9 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
         let list = rows((!searching).then_some(app.ui.shortcuts_tab), &app.ui.shortcuts_query, platform);
         let body_h = (ROW_H + 2.0) * tallest_column(columns).min(MAX_ROWS) as f32;
         if list.is_empty() {
+            if let Some(r) = app.ui.shortcut_rebind.as_mut() {
+                r.focus = false;
+            }
             ui.allocate_ui(vec2(width, body_h), |ui| {
                 ui.set_min_height(body_h);
                 ui.label(egui::RichText::new(tr("No shortcuts match")).color(t.text_secondary).font(regular(12.0)));
@@ -440,6 +545,8 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
         });
         if let Some(id) = clicked {
             app.ui.shortcut_rebind = Some(Rebind { id, recording: true, ..Rebind::default() });
+        } else if let Some(r) = app.ui.shortcut_rebind.as_mut() {
+            r.focus = false;
         }
     });
     if !open {

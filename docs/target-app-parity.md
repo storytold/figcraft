@@ -284,7 +284,8 @@ Hours in this narrative are the builders' estimates; the tables above supersede 
    fonts lack). The text style browser in the Typography section (list and grid views in each
    style's own font, search, folders, this file's and enabled libraries' styles, apply, detach, edit
    the typography, create from the selected chars, hover to preview on the canvas, "Mixed" when the
-   chars use several styles); text styles link chars, not just layers (what the chars set unlike
+   chars use several styles; it opens with the style in use centred in the list, its folder
+   unfolded, as the colour style picker does, #3111); text styles link chars, not just layers (what the chars set unlike
    their style stays linked as a local change, shown as "+N" beside the style's name with Reset to
    style, and style edits move the rest, #2435). Live previews of a hovered named instance or font style, of a
    hovered style or colour variable in a style picker (a shade on the selected text or layer, #3043) and of a
@@ -668,6 +669,7 @@ Carried over from the ROADMAP's "Shipped so far" (2026-10-10). The test count th
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-06 | patch | M4, #3062: a copy event took its command from the keys still held when the frame ended, so letting go of Alt or Shift in the same frame swapped Copy as SVG or PNG for a plain Copy, and a held key's repeat or another copy chord in that frame could stop it copying at all; each copy event now runs the chord held at that event, and is skipped only when its own key press already ran that command. Numbers unchanged. Tests: `web_clipboard_tests`. |
 | 2026-12-06 | patch | M2, #3081: a double-click on the left or right edge of a selected text layer with a fixed width sets it back to Auto width, so the box shrinks onto the text, in one undo step; a double-click inside the text, or on an Auto width one, still edits it. The Keyboard shortcuts panel lists the gesture under Text. Numbers unchanged. Tests: `double_click_tests`. |
 | 2026-12-06 | patch | M4, #3086: flattening a rectangle or frame with per-side stroke weights kept the weights on the vector, so the Stroke panel showed T/R/B/L fields the canvas ignores (a vector draws one weight all round); flattening and editing the shape's path now drop them, and the panel shows the per-side fields only on rectangles, frames and the other layers that draw them. Numbers unchanged. Tests: `flatten_stroke_tests`. |
 | 2026-12-06 | patch | M4, #3062: a copy event that comes with Alt and Shift held (the browser, or a desktop shell that sends one) ran Copy properties, so Alt+Shift+Cmd/Ctrl+C never copied SVG there; the keymap now picks the copy event's command from the keys held (Copy properties, Copy as PNG or SVG), and a key press in the same frame runs it only once. Numbers unchanged. Tests: `web_clipboard_tests`. |

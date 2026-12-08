@@ -1,7 +1,7 @@
 //! The line breaks a `.fig` file saved with its text (`derivedTextData`) come across as the text's
 //! saved breaks, on messages built in code.
 
-use figcraft_doc::{Document, TextData};
+use figcraft_doc::{Document, Sizing, TextAutoResize, TextData};
 
 use super::kiwi::Kv;
 
@@ -99,4 +99,46 @@ fn a_saved_layout_for_other_text_is_left_out() {
     // The instance's text comes from its override, the saved layout only from the main.
     let inst = labels.iter().find(|t| t.characters == "Something much longer").unwrap();
     assert_eq!(inst.saved_breaks, None);
+}
+
+/// A text sized by `resize` in a vertical auto layout frame, with truncation switched on and
+/// `max_lines` (none: no limit), and a font the machine doesn't have.
+fn truncating(id: u64, name: &str, resize: &'static str, max_lines: Option<i64>) -> Kv<'static> {
+    let mut t = label(id, name, 3, "A sentence long enough to wrap onto a few lines", resize, &[0, 11, 27]);
+    if let Kv::Object(fields) = &mut t {
+        fields.push(("fontName", object(vec![("family", Kv::Str("Not Installed Sans".into())), ("style", Kv::Str("Regular".into()))])));
+        fields.push(("textTruncation", Kv::Enum("ENDING")));
+        fields.extend(max_lines.map(|n| ("maxLines", Kv::Int(n))));
+    }
+    t
+}
+
+/// Truncation switched on with no line limit never cuts auto-size text: it keeps growing with its
+/// lines (in a stand-in font too) instead of becoming a fixed box that ends in an ellipsis.
+#[test]
+fn truncation_without_a_line_limit_keeps_auto_size_text_whole() {
+    let doc = import(vec![
+        node(3, "FRAME", "Stack", 2, vec![("stackMode", Kv::Enum("VERTICAL"))]),
+        truncating(10, "Auto height", "HEIGHT", None),
+        truncating(11, "Auto width", "WIDTH_AND_HEIGHT", None),
+        truncating(12, "Limited", "HEIGHT", Some(2)),
+        truncating(13, "Fixed", "NONE", None),
+    ]);
+    let text = |name: &str| doc.nodes().find(|n| n.name == name).unwrap();
+    for (name, mode) in [("Auto height", TextAutoResize::Height), ("Auto width", TextAutoResize::WidthAndHeight)] {
+        let n = text(name);
+        let t = n.kind.text().unwrap();
+        assert_eq!(t.auto_resize, mode, "{name}");
+        assert!(!t.truncates(), "{name}: nothing to cut without a line limit");
+        assert_eq!(n.child_layout.sizing_v, Sizing::Hug, "{name}: the height follows its lines");
+    }
+    // A line limit still cuts auto height, which hugs up to the limit.
+    let limited = text("Limited");
+    let t = limited.kind.text().unwrap();
+    assert_eq!((t.auto_resize, t.max_lines), (TextAutoResize::Height, 2));
+    assert!(t.truncates());
+    assert_eq!(limited.child_layout.sizing_v, Sizing::Hug);
+    // A fixed box with truncation on is a truncating box.
+    assert_eq!(text("Fixed").kind.text().unwrap().auto_resize, TextAutoResize::Truncate);
+    assert_eq!(text("Fixed").child_layout.sizing_v, Sizing::Fixed);
 }

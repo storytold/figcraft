@@ -38,6 +38,7 @@ impl Session {
             save_gates: Vec::new(),
             agent: None,
             agent_presence: None,
+            agent_follow: None,
         }
     }
 

@@ -15,6 +15,10 @@ const DOC_EXTS: &[&str] = &["figcraft", "json"];
 /// document, so its extension alone can't tell the `saveAs` decision.
 const VARIABLES_SIDECAR: &str = ".variables.json";
 
+/// The suffix a saved keyboard shortcuts file carries (the Keyboard shortcuts panel's Save…): a
+/// `.json` that is the user's keys, not a document.
+const SHORTCUTS_FILE: &str = ".shortcuts.json";
+
 /// The name `craft-web-host` gives an open request that carries no usable one (it cleans a host's
 /// name and falls back to this).
 const NAMELESS: &str = "document";
@@ -33,10 +37,11 @@ pub fn open_name(name: &str) -> String {
 ///   `true`. Names compare without case.
 /// - A Save of the host's own file under its name is not: `false`.
 /// - Everything else is a copy or export that never becomes the document — rendered images, SVG,
-///   PDF, `.fig` copies, variables — and the variables sidecar counts as one whatever its `.json`
-///   extension says: `false`.
+///   PDF, `.fig` copies, variables, keyboard shortcuts — and the variables sidecar and the
+///   shortcuts file count as one whatever their `.json` extension says: `false`.
 pub fn save_as(name: &str, host_file: Option<&str>) -> bool {
-    if name.to_ascii_lowercase().ends_with(VARIABLES_SIDECAR) {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(VARIABLES_SIDECAR) || lower.ends_with(SHORTCUTS_FILE) {
         return false;
     }
     let ext = std::path::Path::new(name).extension().and_then(std::ffi::OsStr::to_str);
@@ -88,5 +93,12 @@ mod tests {
         assert!(!save_as("Poster.variables.json", Some("Poster.figcraft")));
         assert!(!save_as("Poster.variables.json", None));
         assert!(!save_as("design.variables.json", Some("design.variables.json")));
+    }
+
+    #[test]
+    fn a_saved_shortcuts_file_never_becomes_the_document_s_file() {
+        assert!(!save_as("figcraft.shortcuts.json", Some("Poster.figcraft")));
+        assert!(!save_as("figcraft.shortcuts.json", Some("design.json")));
+        assert!(!save_as("FigCraft.Shortcuts.JSON", None));
     }
 }

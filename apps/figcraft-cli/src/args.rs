@@ -262,16 +262,19 @@ pub struct CommandsArgs {
 
 /// Serve MCP on stdio: the open app, headless, or attached to a running app
 ///
-/// While the ArtCraft Launcher's AI agents switch lets agents use FigCraft, each call goes to the
-/// open FigCraft window (started when it is closed), otherwise to a session without a window, which
-/// uses the automation roots or else the agent folders. Without the switch, the automation roots
-/// confine the headless session's file access and are required. A server started with --attach is
-/// confined by the app it attaches to: start that app with `figcraft --control PORT` and the same
-/// roots.
+/// Both automation roots are required, except with --attach. While agents may use FigCraft
+/// (Preferences › AI agents, or the ArtCraft Launcher's switch with the suite's AI-MCP flag), each
+/// call goes to the open FigCraft window (while it is closed, --when-closed or the app's When FigCraft
+/// is closed setting starts it, serves a session without a window, or fails), which runs it only while its
+/// agent folders lie inside the roots and otherwise refuses it with an error (no fallback to a
+/// session without a window); while agents may not use FigCraft, calls go to a session without a
+/// window confined to the roots. A server
+/// started with --attach is confined by the app it attaches to: start that app with `figcraft
+/// --control PORT` and the same roots.
 #[derive(Args)]
 pub struct McpArgs {
-    /// Deprecated, goes in a future release: plain `mcp` finds the open window while the ArtCraft
-    /// Launcher lets agents use FigCraft. Attaches to the app started with `figcraft --control
+    /// Deprecated, goes in a future release: `mcp` with the automation roots finds the open window
+    /// while agents may use FigCraft. Attaches to the app started with `figcraft --control
     /// PORT`; a bare port means 127.0.0.1:PORT. Refuses the automation roots
     #[arg(long, value_name = "PORT", value_parser = attach, conflicts_with_all = ["automation_read_root", "automation_write_root"])]
     pub attach: Option<String>,

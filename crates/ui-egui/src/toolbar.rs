@@ -35,6 +35,30 @@ const DIVIDER: f32 = 1.0;
 /// The mode switcher's marks: smaller than the tools' (13–14 pt).
 const MODE_GLYPH: f32 = 14.0;
 
+/// Where a pill's items go: laid out from its start edge, its left, and mirrored across the pill
+/// in a right-to-left window, so the first tool is at its right end.
+#[derive(Clone, Copy)]
+struct Row {
+    pill: Rect,
+    rtl: bool,
+}
+
+impl Row {
+    fn new(app: &FigApp, pill: Rect) -> Row {
+        Row { pill, rtl: app.ui.mirrored }
+    }
+    /// `r`, laid out from the pill's left, where it goes on screen.
+    fn place(self, r: Rect) -> Rect {
+        crate::widgets::flip_rect(self.rtl, self.pill, r)
+    }
+}
+
+/// A flyout `w` wide over the button `anchor`: its left edge on the button's, or mirrored its right
+/// edge on the button's, opening over the tools that follow.
+fn flyout_x(anchor: Rect, w: f32, rtl: bool) -> f32 {
+    if rtl { anchor.max.x - w } else { anchor.min.x }
+}
+
 /// `GLYPH`'s box centred in `r`.
 fn glyph_rect(r: Rect) -> Rect {
     Rect::from_center_size(r.center(), vec2(GLYPH, GLYPH))
@@ -47,6 +71,8 @@ struct Group {
     tools: &'static [(ToolId, Icon)],
     /// What a one-tool group's flyout offers instead of tools (boards: colours, shapes, stamps).
     options: Options,
+    /// Drawn as a picture of its tool standing in the pill (Draw mode's Pen and Pencil).
+    stand: bool,
 }
 
 /// The choices a board tool's flyout shows.
@@ -56,11 +82,16 @@ pub(crate) enum Options {
     Colors,
     Shapes,
     Stamps,
+    Tapes,
 }
 
 impl Group {
     const fn tools(key: &'static str, name: &'static str, tools: &'static [(ToolId, Icon)]) -> Group {
-        Group { key, name, tools, options: Options::None }
+        Group { key, name, tools, options: Options::None, stand: false }
+    }
+    /// A one-tool group drawn as its tool standing in the pill, its point up.
+    const fn standing(key: &'static str, name: &'static str, tools: &'static [(ToolId, Icon)]) -> Group {
+        Group { key, name, tools, options: Options::None, stand: true }
     }
     fn has_flyout(&self) -> bool {
         self.tools.len() > 1 || self.options != Options::None
@@ -98,11 +129,11 @@ const DEV_GROUPS: &[Group] =
     &[MOVE, FRAME, SHAPE, PEN, TEXT, COMMENT, Group::tools("annotation", tr_noop("Annotation"), &[(ToolId::Annotation, Icon::Annotate)])];
 
 /// Draw mode's toolbar: the drawing tools each a button of their own right after Move, one click
-/// apart instead of behind a flyout.
+/// apart instead of behind a flyout, drawn as the tools themselves standing in the pill.
 const DRAW_GROUPS: &[Group] = &[
     MOVE,
-    Group::tools("draw_pen", tr_noop("Pen"), &[(ToolId::Pen, Icon::Pen)]),
-    Group::tools("draw_pencil", tr_noop("Pencil"), &[(ToolId::Pencil, Icon::Pencil)]),
+    Group::standing("draw_pen", tr_noop("Pen"), &[(ToolId::Pen, Icon::Pen)]),
+    Group::standing("draw_pencil", tr_noop("Pencil"), &[(ToolId::Pencil, Icon::Pencil)]),
     FRAME,
     SHAPE,
     TEXT,
@@ -117,18 +148,20 @@ const BOARD_GROUPS: &[Group] = &[
         tr_noop("Drawing tools"),
         &[(ToolId::Marker, Icon::Marker), (ToolId::Highlighter, Icon::Highlighter), (ToolId::Eraser, Icon::Eraser), (ToolId::InkLasso, Icon::Lasso)],
     ),
-    Group { key: "sticky", name: tr_noop("Sticky note colors"), tools: &[(ToolId::Sticky, Icon::Board)], options: Options::Colors },
+    Group { key: "sticky", name: tr_noop("Sticky note colors"), tools: &[(ToolId::Sticky, Icon::Board)], options: Options::Colors, stand: false },
     Group {
         key: "bshape",
         name: tr_noop("Shapes"),
         tools: &[(ToolId::BoardShape, Icon::Shapes), (ToolId::MindMap, Icon::MindMap)],
         options: Options::Shapes,
+        stand: false,
     },
     Group::tools("connector", tr_noop("Connector"), &[(ToolId::Connector, Icon::Connector)]),
     // Its own key: a design file's text group remembers other tools.
     Group::tools("btext", tr_noop("Text tools"), &[(ToolId::Text, Icon::Text), (ToolId::CodeBlock, Icon::Code)]),
     Group::tools("section", tr_noop("Section"), &[(ToolId::Section, Icon::Section)]),
-    Group { key: "stamp", name: tr_noop("Stamps"), tools: &[(ToolId::Stamp, Icon::Stamp)], options: Options::Stamps },
+    Group { key: "stamp", name: tr_noop("Stamps"), tools: &[(ToolId::Stamp, Icon::Stamp)], options: Options::Stamps, stand: false },
+    Group { key: "tape", name: tr_noop("Washi tape patterns"), tools: &[(ToolId::Tape, Icon::Tape)], options: Options::Tapes, stand: false },
     Group::tools("comment", tr_noop("Comment"), &[(ToolId::Comment, Icon::Comment)]),
 ];
 
@@ -178,6 +211,19 @@ fn groups_for(app: &FigApp, board: bool) -> &'static [Group] {
     }
 }
 
+/// The top of what the toolbar covers on the canvas at `canvas`: the pill's top edge, or with the
+/// main toolbar's standing drawing tools shown (Draw mode), the top of the room they take above it.
+pub(crate) fn covered_top(app: &FigApp, canvas: Rect) -> f32 {
+    let pill = pill_rect(canvas, 0.0);
+    // The main toolbar is shown unless the file is read only, or vector edit or the shape builder
+    // swaps it for their own pills (see `show`).
+    let main = app.session.active_read_only().is_none()
+        && app.session.ds().ok().is_none_or(|d| d.vector_edit.is_none())
+        && app.session.tool.tool != ToolId::ShapeBuilder;
+    let board = app.session.doc().is_ok_and(figcraft_engine::board::is_board);
+    if main && groups_for(app, board).iter().any(|g| g.stand) { stand_rect(pill).min.y } else { pill.min.y }
+}
+
 /// The main toolbar pill's width for the active file: the Actions palette matches it so the two
 /// read as one bar.
 pub(crate) fn bar_width(app: &FigApp) -> f32 {
@@ -201,56 +247,77 @@ fn main_toolbar(app: &mut FigApp, ui: &mut Ui, canvas: Rect, t: &Tokens, board: 
     let groups = groups_for(app, board);
     let width = main_width(groups, board);
     let rect = pill(ui, &mut app.ui.nav, canvas, width, t);
+    let row = Row::new(app, rect);
     let cy = rect.center().y;
-    let scroll = pill_scroll(ui, rect, width);
+    let scroll = pill_scroll(ui, rect, width, groups, row.rtl);
     let outer_clip = ui.clip_rect();
     ui.set_clip_rect(rect.intersect(outer_clip));
+    // Laid out from the pill's left; `row` mirrors every item in a right-to-left window.
     let mut x = rect.min.x + PAD - scroll;
     for g in groups {
-        x = group_cell(app, ui, g, pos2(x, cy), rect.min.y, t);
+        x = group_cell(app, ui, g, pos2(x, cy), row, t);
     }
     // No line between Actions and the mode switcher: the switcher's own field sets it apart.
-    x = actions_button(app, ui, x, cy, t);
+    x = actions_button(app, ui, x, cy, row, t);
     if board {
         // Boards have no prototypes or Dev Mode; the Design panel is hidden until asked for.
-        x = crate::board_picker::button(app, ui, pos2(x, cy), rect.min.y, t) + GAP;
-        let r = Rect::from_center_size(pos2(x + TOOL_CELL / 2.0, cy), vec2(TOOL_CELL, TOOL_CELL));
+        let templates = row.place(Rect::from_min_size(pos2(x, cy - TOOL_CELL / 2.0), vec2(TOOL_CELL, TOOL_CELL)));
+        crate::board_picker::button(app, ui, pos2(templates.min.x, cy), rect.min.y, t);
+        x += TOOL_CELL + GAP;
+        let r = row.place(Rect::from_center_size(pos2(x + TOOL_CELL / 2.0, cy), vec2(TOOL_CELL, TOOL_CELL)));
         let tip = crate::shortcuts::tip(tr("Design panel"), "view.design");
         if tool_cell(ui, t, r, "board_panel", Icon::Panels, app.ui.board_panel, tip).clicked() {
             app.run("view.design", json!({}));
         }
     } else {
-        mode_switcher(app, ui, x, cy, t);
+        mode_switcher(app, ui, x, cy, row, t);
     }
     ui.set_clip_rect(outer_clip);
-    crate::canvas::ink_bar::show(app, ui, rect);
+    // The ink bar clears the drawing tools standing above the pill.
+    let stands = groups.iter().any(|g| g.stand);
+    crate::canvas::ink_bar::show(app, ui, if stands { stand_rect(rect) } else { rect });
     help_button(app, ui, canvas, rect, t);
 }
 
 /// How far the buttons of a pill `width` wide drawn at `rect` are scrolled: wider than the pill (a
-/// phone), they slide sideways under a drag or the wheel.
-fn pill_scroll(ui: &Ui, rect: Rect, width: f32) -> f32 {
+/// phone), they slide sideways under a drag or the wheel. `groups`' standing tools take drags of
+/// their own (so one doesn't reach the canvas): a drag that starts on one slides them too. Mirrored
+/// (`rtl`), the buttons go on to the left: a drag to the right brings the later ones in.
+fn pill_scroll(ui: &Ui, rect: Rect, width: f32, groups: &[Group], rtl: bool) -> f32 {
     let scroll_id = ui.scope_id().with("tb_scroll");
     let max_scroll = (width - rect.width()).max(0.0);
     let mut scroll = 0.0;
     if max_scroll > 0.0 {
-        let drag = ui.ctx().read_response(ui.scope_id().with("pill")).map_or(0.0, |r| r.drag_delta().x);
-        let wheel = if ui.rect_contains_pointer(rect) { ui.input(|i| i.smooth_scroll_delta.x + i.smooth_scroll_delta.y) } else { 0.0 };
+        let dragged = |id: egui::Id| ui.ctx().read_response(id).map_or(0.0, |r| r.drag_delta().x);
+        let stands: f32 = groups.iter().filter(|g| g.stand).map(|g| dragged(ui.scope_id().with(("tool", g.key)))).sum();
+        let drag = (dragged(ui.scope_id().with("pill")) + stands) * if rtl { -1.0 } else { 1.0 };
+        // A sideways scroll moves the buttons as a drag would, mirrored too; the wheel's up and
+        // down keep their way.
+        let sideways = if rtl { -1.0 } else { 1.0 };
+        let wheel = if ui.rect_contains_pointer(rect) { ui.input(|i| i.smooth_scroll_delta.x * sideways + i.smooth_scroll_delta.y) } else { 0.0 };
         scroll = (ui.data(|d| d.get_temp::<f32>(scroll_id)).unwrap_or(0.0) - drag - wheel).clamp(0.0, max_scroll);
     }
     ui.data_mut(|d| d.insert_temp(scroll_id, scroll));
     scroll
 }
 
-/// Tool group `g` at `at` (its left edge, the pill's middle): the shown tool's button, its flyout
-/// caret and, while open, its flyout above the pill (whose top is `top`). Where the next starts.
-fn group_cell(app: &mut FigApp, ui: &mut Ui, g: &Group, at: egui::Pos2, top: f32, t: &Tokens) -> f32 {
+/// Tool group `g` at `at` (its start edge in `row`, the pill's middle): the shown tool's button, its
+/// flyout caret and, while open, its flyout above the pill. Where the next starts.
+fn group_cell(app: &mut FigApp, ui: &mut Ui, g: &Group, at: egui::Pos2, row: Row, t: &Tokens) -> f32 {
     let current = app.session.tool.tool;
     let in_group = g.tools.iter().any(|(tid, _)| *tid == current);
     let shown = if in_group { current } else { remembered(ui, g.key, g.tools.first().map(|x| x.0).unwrap_or(ToolId::Move)) };
     let icon = g.tools.iter().find(|(tid, _)| *tid == shown).map(|(_, i)| *i).unwrap_or(Icon::Move);
-    let r = Rect::from_center_size(pos2(at.x + TOOL_CELL / 2.0, at.y), vec2(TOOL_CELL, TOOL_CELL));
-    let resp = tool_cell(ui, t, r, ("tool", g.key), icon, in_group, &format!("{}  {}", tr(shown.label()), pretty_shortcut(shown.shortcut())));
+    let r = row.place(Rect::from_center_size(pos2(at.x + TOOL_CELL / 2.0, at.y), vec2(TOOL_CELL, TOOL_CELL)));
+    let tip = format!("{}  {}", tr(shown.label()), pretty_shortcut(shown.shortcut()));
+    let resp = if g.stand {
+        // The Pencil's lead shows its ink: its own colour, or both of the automatic one's.
+        let point =
+            if shown == ToolId::Pencil { Point::Lead(app.session.tool.ink(shown).and_then(|i| i.color).map(crate::theme::c32)) } else { Point::Nib };
+        standing_cell(ui, t, r, ("tool", g.key), in_group, &tip, point)
+    } else {
+        tool_cell(ui, t, r, ("tool", g.key), icon, in_group, &tip)
+    };
     if in_group {
         a11y::prefer(&mut app.ui.nav, Region::Toolbar, resp.id);
     }
@@ -267,23 +334,24 @@ fn group_cell(app: &mut FigApp, ui: &mut Ui, g: &Group, at: egui::Pos2, top: f32
     }
     let mut x = at.x + TOOL_CELL;
     if g.has_flyout() {
-        flyout_caret(app, ui, g, pos2(x, at.y), t);
+        flyout_caret(app, ui, g, pos2(x, at.y), row, t);
         x += FLYOUT_GAP + FLYOUT_W;
     }
     if app.ui.tool_flyout == Some(g.key) {
+        let bottom = row.pill.min.y - 8.0;
         if g.options == Options::None {
-            flyout(app, ui, g, pos2(r.min.x, top - 8.0));
+            flyout(app, ui, g, r, bottom);
         } else {
-            options_flyout(app, ui, g, pos2(r.min.x, top - 8.0));
+            options_flyout(app, ui, g, r, bottom);
         }
     }
     x + GAP
 }
 
-/// The caret after group `g`'s button (at `at`, its left edge and middle): opens or closes its
-/// flyout.
-fn flyout_caret(app: &mut FigApp, ui: &mut Ui, g: &Group, at: egui::Pos2, t: &Tokens) {
-    let cr = Rect::from_min_size(pos2(at.x + FLYOUT_GAP, at.y - TOOL_CELL / 2.0), vec2(FLYOUT_W, TOOL_CELL));
+/// The caret after group `g`'s button (at `at`, its start edge in `row` and middle): opens or
+/// closes its flyout.
+fn flyout_caret(app: &mut FigApp, ui: &mut Ui, g: &Group, at: egui::Pos2, row: Row, t: &Tokens) {
+    let cr = row.place(Rect::from_min_size(pos2(at.x + FLYOUT_GAP, at.y - TOOL_CELL / 2.0), vec2(FLYOUT_W, TOOL_CELL)));
     let cresp = ui.interact(cr, ui.scope_id().with(("flyout", g.key)), Sense::click());
     let open = app.ui.tool_flyout == Some(g.key);
     a11y::menu_button(&cresp, tr(g.name), open);
@@ -299,9 +367,9 @@ fn flyout_caret(app: &mut FigApp, ui: &mut Ui, g: &Group, at: egui::Pos2, t: &To
     }
 }
 
-/// The Actions palette's button, from `x`. Where the next part starts.
-fn actions_button(app: &mut FigApp, ui: &mut Ui, x: f32, cy: f32, t: &Tokens) -> f32 {
-    let r = Rect::from_center_size(pos2(x + TOOL_CELL / 2.0, cy), vec2(TOOL_CELL, TOOL_CELL));
+/// The Actions palette's button, from `x` in `row`. Where the next part starts.
+fn actions_button(app: &mut FigApp, ui: &mut Ui, x: f32, cy: f32, row: Row, t: &Tokens) -> f32 {
+    let r = row.place(Rect::from_center_size(pos2(x + TOOL_CELL / 2.0, cy), vec2(TOOL_CELL, TOOL_CELL)));
     let resp = ui.interact(r, ui.scope_id().with("actions"), Sense::click()).tip(crate::shortcuts::tip(tr("Actions"), "app.actions"));
     app.ui.actions_rect = Some(r);
     // The Actions button reads on while its panel is open; clicking it again closes it.
@@ -318,8 +386,8 @@ fn actions_button(app: &mut FigApp, ui: &mut Ui, x: f32, cy: f32, t: &Tokens) ->
     x + TOOL_CELL + GAP
 }
 
-/// The mode switcher from `x`: Draw · Design · Prototype · Animation · Inspect (code).
-fn mode_switcher(app: &mut FigApp, ui: &mut Ui, x: f32, cy: f32, t: &Tokens) {
+/// The mode switcher from `x` in `row`: Draw · Design · Prototype · Animation · Inspect (code).
+fn mode_switcher(app: &mut FigApp, ui: &mut Ui, x: f32, cy: f32, row: Row, t: &Tokens) {
     let modes = [
         (Icon::Pencil, tr("Draw")),
         (Icon::Frame, tr("Design")),
@@ -339,9 +407,9 @@ fn mode_switcher(app: &mut FigApp, ui: &mut Ui, x: f32, cy: f32, t: &Tokens) {
         }
     };
     let seg = Rect::from_min_size(pos2(x, cy - TOOL_CELL / 2.0), vec2(modes.len() as f32 * TOOL_CELL, TOOL_CELL));
-    ui.painter().rect_filled(seg, CornerRadius::same(5), t.field);
+    ui.painter().rect_filled(row.place(seg), CornerRadius::same(5), t.field);
     for (i, (icon, tip)) in modes.iter().enumerate() {
-        let r = Rect::from_min_size(pos2(seg.min.x + i as f32 * TOOL_CELL, seg.min.y), vec2(TOOL_CELL, TOOL_CELL));
+        let r = row.place(Rect::from_min_size(pos2(seg.min.x + i as f32 * TOOL_CELL, seg.min.y), vec2(TOOL_CELL, TOOL_CELL)));
         let resp = ui.interact(r, ui.scope_id().with(("mode", i)), Sense::click()).on_hover_text(*tip);
         a11y::toggle(&resp, tip, i == active);
         if i == active {
@@ -450,10 +518,11 @@ fn view_only_toolbar(app: &mut FigApp, ui: &mut Ui, why: &'static str) {
     let badge_w = 12.0 + 14.0 + 6.0 + text.size().x + 12.0;
     let width = PAD * 2.0 + tools.len() as f32 * (TOOL_CELL + GAP) + DIVIDER + GAP + badge_w;
     let rect = pill(ui, &mut app.ui.nav, app.canvas.rect, width, &t);
+    let row = Row::new(app, rect);
     let cy = rect.center().y;
     let mut x = rect.min.x + PAD;
     for &(tool, icon) in tools {
-        let r = Rect::from_center_size(pos2(x + TOOL_CELL / 2.0, cy), vec2(TOOL_CELL, TOOL_CELL));
+        let r = row.place(Rect::from_center_size(pos2(x + TOOL_CELL / 2.0, cy), vec2(TOOL_CELL, TOOL_CELL)));
         let active = app.session.tool.tool == tool;
         let resp = tool_cell(ui, &t, r, ("tool", tool.id()), icon, active, &format!("{}  {}", tr(tool.label()), pretty_shortcut(tool.shortcut())));
         if active {
@@ -465,11 +534,15 @@ fn view_only_toolbar(app: &mut FigApp, ui: &mut Ui, why: &'static str) {
         x += TOOL_CELL + GAP;
     }
     let badge = Rect::from_min_size(pos2(x + DIVIDER + GAP, cy - 13.0), vec2(badge_w, 26.0));
+    // The badge's mark and words read from its start too: mirrored, the mark at its right end.
+    let mark = row.place(Rect::from_center_size(pos2(badge.min.x + 12.0 + 7.0, cy), vec2(14.0, 14.0)));
+    let words = row.place(Rect::from_min_size(pos2(badge.min.x + 12.0 + 14.0 + 6.0, cy - text.size().y / 2.0), text.size()));
+    let badge = row.place(badge);
     let resp = ui.interact(badge, ui.scope_id().with("view_only"), Sense::hover()).on_hover_text(why);
     a11y::status(&resp, label, why);
     ui.painter().rect_filled(badge, CornerRadius::same(13), t.field);
-    icons::paint(ui.painter(), Rect::from_center_size(pos2(badge.min.x + 12.0 + 7.0, cy), vec2(14.0, 14.0)), badge_icon, t.icon_secondary);
-    ui.painter().galley(pos2(badge.min.x + 12.0 + 14.0 + 6.0, cy - text.size().y / 2.0), text, t.text);
+    icons::paint(ui.painter(), mark, badge_icon, t.icon_secondary);
+    ui.painter().galley(words.min, text, t.text);
 }
 
 /// The pill shown in vector edit mode: the edit tools and Done.
@@ -478,12 +551,13 @@ fn edit_toolbar(app: &mut FigApp, ui: &mut Ui, current: VTool) {
     let canvas = app.canvas.rect;
     let width = VTool::ALL.len() as f32 * (TOOL_CELL + GAP) + PAD * 2.0 + DIVIDER + GAP + DONE_W;
     let rect = pill(ui, &mut app.ui.nav, canvas, width, &t);
+    let row = Row::new(app, rect);
     let cy = rect.center().y;
     let mut x = rect.min.x + PAD;
     // Holding Cmd with the Move tool bends: show it.
     let held = current == VTool::Move && ui.input(|i| i.modifiers.command);
     for tool in VTool::ALL {
-        let r = Rect::from_center_size(pos2(x + TOOL_CELL / 2.0, cy), vec2(TOOL_CELL, TOOL_CELL));
+        let r = row.place(Rect::from_center_size(pos2(x + TOOL_CELL / 2.0, cy), vec2(TOOL_CELL, TOOL_CELL)));
         let tip = if tool == VTool::Bend {
             trf("{tool}  hold {key}", &[("tool", &tr(tool.label())), ("key", &pretty_shortcut(tool.shortcut()))])
         } else {
@@ -509,7 +583,7 @@ fn edit_toolbar(app: &mut FigApp, ui: &mut Ui, current: VTool) {
         }
         x += TOOL_CELL + GAP;
     }
-    if done_button(ui, &t, x, cy, &format!("{}  Esc", tr("Done editing"))) {
+    if done_button(ui, &t, pos2(x, cy), row, &format!("{}  Esc", tr("Done editing"))) {
         app.run("vector.edit.end", json!({}));
     }
 }
@@ -530,10 +604,11 @@ fn builder_toolbar(app: &mut FigApp, ui: &mut Ui) {
     let galley = ui.painter().layout_no_wrap(hint, regular(12.0), t.text_secondary);
     let width = PAD * 2.0 + 2.0 * (TOOL_CELL + GAP) + 2.0 * (DIVIDER + GAP) + galley.size().x + GAP + DONE_W;
     let rect = pill(ui, &mut app.ui.nav, app.canvas.rect, width, &t);
+    let row = Row::new(app, rect);
     let cy = rect.center().y;
     let mut x = rect.min.x + PAD;
     for (mode, icon, tip) in [("merge", Icon::ShapeBuilder, tr("Merge regions")), ("remove", Icon::ShapeBuilderRemove, tr("Remove regions"))] {
-        let r = Rect::from_center_size(pos2(x + TOOL_CELL / 2.0, cy), vec2(TOOL_CELL, TOOL_CELL));
+        let r = row.place(Rect::from_center_size(pos2(x + TOOL_CELL / 2.0, cy), vec2(TOOL_CELL, TOOL_CELL)));
         let active = (mode == "remove") == remove;
         let resp = tool_cell(ui, &t, r, ("sbmode", mode), icon, active, tip);
         if active {
@@ -546,9 +621,10 @@ fn builder_toolbar(app: &mut FigApp, ui: &mut Ui) {
     }
     x += DIVIDER + GAP;
     let w = galley.size().x;
-    ui.painter().galley(pos2(x, cy - galley.size().y / 2.0), galley, t.text_secondary);
+    let hint = row.place(Rect::from_min_size(pos2(x, cy - galley.size().y / 2.0), galley.size()));
+    ui.painter().galley(hint.min, galley, t.text_secondary);
     x += w + GAP;
-    if done_button(ui, &t, x, cy, &format!("{}  {}", tr("Done"), pretty_shortcut("Enter"))) {
+    if done_button(ui, &t, pos2(x, cy), row, &format!("{}  {}", tr("Done"), pretty_shortcut("Enter"))) {
         app.run("tool.set", json!({"tool": "move"}));
     }
 }
@@ -557,8 +633,11 @@ fn builder_toolbar(app: &mut FigApp, ui: &mut Ui) {
 /// (Never wider than the canvas less a margin: on a phone the main toolbar scrolls inside it.)
 pub(crate) fn pill_rect(canvas: Rect, width: f32) -> Rect {
     let width = width.min((canvas.width() - 16.0).max(0.0));
-    Rect::from_center_size(pos2(canvas.center().x, canvas.max.y - 12.0 - 24.0), vec2(width, 48.0))
+    Rect::from_center_size(pos2(canvas.center().x, canvas.max.y - 12.0 - PILL_H / 2.0), vec2(width, PILL_H))
 }
+
+/// The toolbar pill's height.
+const PILL_H: f32 = 48.0;
 
 /// The floating pill (shadow, panel, border) `width` wide at the bottom centre of the canvas: the
 /// toolbar region keyboard navigation moves through.
@@ -601,20 +680,120 @@ pub(crate) fn tool_cell(ui: &mut Ui, t: &Tokens, r: Rect, id: impl egui::AsIdSal
     resp
 }
 
+/// How far a standing drawing tool reaches above the pill's top edge: at rest, hovered and chosen.
+const STAND_REST: f32 = 8.0;
+const STAND_HOVER: f32 = 12.0;
+const STAND_UP: f32 = 20.0;
+/// A standing tool's body width, and the length of its point.
+const STAND_W: f32 = 12.0;
+const STAND_TIP: f32 = 13.0;
+
+/// A standing tool's outline, which reads against the pill as a control's edge should (3:1) where
+/// the body's own fill doesn't (the faint field colour, or the accent on a light pill): the icon
+/// colour when chosen, else the secondary icon colour.
+pub(crate) fn stand_edge(t: &Tokens, active: bool) -> Color32 {
+    if active { t.icon } else { t.icon_secondary }
+}
+
+/// What a standing tool has at its point.
+#[derive(Clone, Copy)]
+enum Point {
+    /// A pen's nib.
+    Nib,
+    /// A pencil's lead in its ink colour; `None` for the automatic ink, black or white by what it
+    /// draws on, so the lead shows both, as the ink bar's automatic swatch does.
+    Lead(Option<Color32>),
+}
+
+/// The pill at `pill` with the room its standing tools take above it.
+fn stand_rect(pill: Rect) -> Rect {
+    Rect::from_min_max(pos2(pill.min.x, pill.min.y - STAND_UP), pill.max)
+}
+
+/// A drawing tool in the pill's cell `r`, drawn as the tool itself standing in the pill with its
+/// point up: the chosen one stands tallest, in the accent, and a hovered one rises a little. Its
+/// `point` makes it a pen or a pencil. The button reaches up to the tallest point, and takes drags
+/// too, so one there doesn't draw on the canvas.
+fn standing_cell(ui: &mut Ui, t: &Tokens, r: Rect, id: impl egui::AsIdSalt, active: bool, tip: &str, point: Point) -> egui::Response {
+    // The pill's top: its cells sit in its middle.
+    let top = r.center().y - PILL_H / 2.0;
+    let hit = Rect::from_min_max(pos2(r.min.x, top - STAND_UP), r.max);
+    // The pill's clip (it scrolls sideways on a phone), opened upwards for the parts above it and
+    // closed a little above its bottom edge, so the tools stand in it. The hit area is clipped too,
+    // so it is opened for the button as well as for the painting. The painter is taken while it is
+    // open: a painter's `with_clip_rect` only narrows its clip, never opens it.
+    let clip = ui.clip_rect();
+    let stand_clip = Rect::from_min_max(pos2(clip.min.x, top - STAND_UP - 1.0), pos2(clip.max.x, r.max.y + 4.0));
+    ui.set_clip_rect(stand_clip);
+    let resp = ui.interact(hit, ui.scope_id().with(id), Sense::click_and_drag()).on_hover_ui(|ui| {
+        ui.label(tip);
+    });
+    let painter = ui.painter().clone();
+    ui.set_clip_rect(clip);
+    a11y::toggle(&resp, tip, active);
+    let rise = if active {
+        STAND_UP
+    } else if resp.hovered() {
+        STAND_HOVER
+    } else {
+        STAND_REST
+    };
+    let (cx, tip_y) = (r.center().x, top - rise);
+    let shoulder = tip_y + STAND_TIP;
+    let half = STAND_W / 2.0;
+    let edge = Stroke::new(1.0, stand_edge(t, active));
+    let body = Rect::from_min_max(pos2(cx - half, shoulder), pos2(cx + half, r.max.y + 8.0));
+    painter.rect_filled(body, CornerRadius::ZERO, if active { t.accent } else { t.field });
+    painter.rect_stroke(body, CornerRadius::ZERO, edge, StrokeKind::Inside);
+    // Two ridges along the body.
+    let ridge = Stroke::new(1.0, if active { t.accent_on } else { t.border });
+    for dx in [-half / 3.0, half / 3.0] {
+        painter.line_segment([pos2(cx + dx, shoulder + 3.0), pos2(cx + dx, body.max.y)], ridge);
+    }
+    if let Point::Lead(ink) = point {
+        // A sharpened point, its lead in the ink colour.
+        painter.add(egui::Shape::convex_polygon(vec![pos2(cx - half, shoulder), pos2(cx + half, shoulder), pos2(cx, tip_y)], t.panel, edge));
+        let len = STAND_TIP * 0.4;
+        let w = half * len / STAND_TIP;
+        let (left, right) = match ink {
+            Some(c) => (c, c),
+            None => (crate::theme::c32(figcraft_engine::tools::PENCIL_STROKE.0), Color32::WHITE),
+        };
+        let base = tip_y + len;
+        painter.add(egui::Shape::convex_polygon(vec![pos2(cx - w, base), pos2(cx, base), pos2(cx, tip_y)], left, Stroke::NONE));
+        painter.add(egui::Shape::convex_polygon(vec![pos2(cx, base), pos2(cx + w, base), pos2(cx, tip_y)], right, Stroke::NONE));
+    } else {
+        // A nib with its slit and breather hole.
+        let nib = vec![
+            pos2(cx - half, shoulder),
+            pos2(cx + half, shoulder),
+            pos2(cx + half - 1.0, tip_y + 6.0),
+            pos2(cx, tip_y),
+            pos2(cx - half + 1.0, tip_y + 6.0),
+        ];
+        painter.add(egui::Shape::convex_polygon(nib, t.icon, Stroke::NONE));
+        painter.line_segment([pos2(cx, tip_y + 2.0), pos2(cx, shoulder - 4.0)], Stroke::new(1.0, t.panel));
+        painter.circle_filled(pos2(cx, shoulder - 4.0), 1.5, t.panel);
+    }
+    resp
+}
+
 const DONE_W: f32 = 56.0;
 
-/// The space between parts at `x` and the accent Done button after it; true when clicked.
-fn done_button(ui: &mut Ui, t: &Tokens, x: f32, cy: f32, tip: &str) -> bool {
-    let done = Rect::from_min_size(pos2(x + DIVIDER + GAP, cy - 14.0), vec2(DONE_W, 28.0));
+/// The space between parts at `at` (its x in `row`, the pill's middle) and the accent Done button
+/// after it; true when clicked.
+fn done_button(ui: &mut Ui, t: &Tokens, at: egui::Pos2, row: Row, tip: &str) -> bool {
+    let done = row.place(Rect::from_min_size(pos2(at.x + DIVIDER + GAP, at.y - 14.0), vec2(DONE_W, 28.0)));
     let resp = ui.interact(done, ui.scope_id().with("tool_done"), Sense::click()).tip(tip);
     ui.painter().rect_filled(done, CornerRadius::same(6), if resp.hovered() { t.accent_hover } else { t.accent });
     ui.painter().text(done.center(), Align2::CENTER_CENTER, tr("Done"), crate::theme::semibold(11.5), t.accent_on);
     resp.clicked()
 }
 
-/// A board tool's flyout: the colours, shapes or stamps it places, in rows of up to eight. A pick
-/// chooses the tool with it.
-fn options_flyout(app: &mut FigApp, ui: &mut Ui, g: &Group, bottom_left: egui::Pos2) {
+/// A board tool's flyout over its button `anchor`, its bottom at `bottom`: the colours, shapes or
+/// stamps it places, in rows of up to eight, from the right in a mirrored window. A pick chooses
+/// the tool with it.
+fn options_flyout(app: &mut FigApp, ui: &mut Ui, g: &Group, anchor: Rect, bottom: f32) {
     let t = Tokens::get(ui.ctx());
     let Some(&(tool, _)) = g.tools.first() else { return };
     let items = crate::board_bar::choices(g.options, &app.session.tool.board, app.session.tool.tool);
@@ -622,13 +801,15 @@ fn options_flyout(app: &mut FigApp, ui: &mut Ui, g: &Group, bottom_left: egui::P
     let cols = items.len().clamp(1, 8);
     let rows = items.len().div_ceil(cols);
     let size = vec2(cols as f32 * (cell + 4.0) - 4.0 + 2.0 * pad, rows as f32 * (cell + 4.0) - 4.0 + 2.0 * pad);
+    let rtl = app.ui.mirrored;
     let mut chosen = None;
-    egui::Area::new(flyout_id(g.key)).fixed_pos(pos2(bottom_left.x, bottom_left.y - size.y)).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
+    let corner = pos2(flyout_x(anchor, size.x, rtl), bottom - size.y);
+    egui::Area::new(flyout_id(g.key)).fixed_pos(corner).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
         ui.painter().rect_filled(rect, CornerRadius::same(crate::theme::MENU_RADIUS), t.menu);
         for (i, c) in items.iter().enumerate() {
             let at = vec2((i % cols) as f32, (i / cols) as f32) * (cell + 4.0);
-            let r = Rect::from_min_size(rect.min + vec2(pad, pad) + at, vec2(cell, cell));
+            let r = crate::widgets::flip_rect(rtl, rect, Rect::from_min_size(rect.min + vec2(pad, pad) + at, vec2(cell, cell)));
             let resp = ui.interact(r, ui.scope_id().with(("opt", g.key, i)), Sense::click()).on_hover_text(tr(c.label));
             a11y::menu_item(&resp, tr(c.label), "", Some(c.on));
             a11y::own_focus(&resp);
@@ -650,15 +831,17 @@ fn options_flyout(app: &mut FigApp, ui: &mut Ui, g: &Group, bottom_left: egui::P
     }
 }
 
-/// Draw a tool group's flyout above its button, with keyboard/hover highlighting, remembered
-/// selection when a tool is clicked, and Escape to close.
-fn flyout(app: &mut FigApp, ui: &mut Ui, g: &Group, bottom_left: egui::Pos2) {
+/// Draw a tool group's flyout above its button `anchor` (its bottom at `bottom`), with
+/// keyboard/hover highlighting, remembered selection when a tool is clicked, and Escape to close.
+/// Mirrored, it opens leftwards from the button and its rows read from the right.
+fn flyout(app: &mut FigApp, ui: &mut Ui, g: &Group, anchor: Rect, bottom: f32) {
     let t = Tokens::get(ui.ctx());
     let item_h = 32.0;
     let w = 220.0;
     let h = item_h * g.tools.len() as f32 + 16.0;
+    let rtl = app.ui.mirrored;
     let mut chosen = None;
-    egui::Area::new(flyout_id(g.key)).fixed_pos(pos2(bottom_left.x, bottom_left.y - h)).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
+    egui::Area::new(flyout_id(g.key)).fixed_pos(pos2(flyout_x(anchor, w, rtl), bottom - h)).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
         let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
         ui.painter().rect_filled(rect, CornerRadius::same(crate::theme::MENU_RADIUS), t.menu);
         let mut y = rect.min.y + 8.0;
@@ -671,12 +854,15 @@ fn flyout(app: &mut FigApp, ui: &mut Ui, g: &Group, bottom_left: egui::Pos2) {
             if resp.hovered() || resp.has_focus() {
                 ui.painter().rect_filled(r, CornerRadius::same(5), t.menu_hover);
             }
+            // The check, the mark and the name from the row's start, the shortcut at its end.
+            let x = |x: f32| crate::widgets::flip_x(rtl, r, x);
+            let (start, end) = if rtl { (Align2::RIGHT_CENTER, Align2::LEFT_CENTER) } else { (Align2::LEFT_CENTER, Align2::RIGHT_CENTER) };
             if *tid == app.session.tool.tool {
-                icons::paint(ui.painter(), Rect::from_center_size(pos2(r.min.x + 10.0, r.center().y), vec2(12.0, 12.0)), Icon::Check, t.menu_text);
+                icons::paint(ui.painter(), Rect::from_center_size(pos2(x(r.min.x + 10.0), r.center().y), vec2(12.0, 12.0)), Icon::Check, t.menu_text);
             }
-            icons::paint(ui.painter(), Rect::from_center_size(pos2(r.min.x + 32.0, r.center().y), vec2(16.0, 16.0)), *icon, t.menu_text);
-            ui.painter().text(pos2(r.min.x + 48.0, r.center().y), Align2::LEFT_CENTER, tr(tid.label()), regular(12.0), t.menu_text);
-            ui.painter().text(pos2(r.max.x - 8.0, r.center().y), Align2::RIGHT_CENTER, pretty_shortcut(tid.shortcut()), regular(12.0), t.menu_dim);
+            icons::paint(ui.painter(), Rect::from_center_size(pos2(x(r.min.x + 32.0), r.center().y), vec2(16.0, 16.0)), *icon, t.menu_text);
+            ui.painter().text(pos2(x(r.min.x + 48.0), r.center().y), start, tr(tid.label()), regular(12.0), t.menu_text);
+            ui.painter().text(pos2(x(r.max.x - 8.0), r.center().y), end, pretty_shortcut(tid.shortcut()), regular(12.0), t.menu_dim);
             if resp.clicked() {
                 chosen = Some(*tid);
             }

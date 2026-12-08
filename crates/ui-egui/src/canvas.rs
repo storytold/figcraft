@@ -22,6 +22,7 @@ pub(crate) mod input;
 pub(crate) use input::release_fields_for_press;
 mod outline;
 pub(crate) mod overlays;
+pub(crate) mod reflow;
 mod render;
 mod rulers;
 
@@ -50,6 +51,7 @@ pub mod mind_handles;
 pub mod proto_canvas;
 pub mod render_worker;
 pub(crate) mod selection_spacing;
+pub mod stamp_wheel;
 pub mod variant_add;
 pub mod widget_bar;
 
@@ -88,6 +90,8 @@ pub struct CanvasState {
     /// ([`drag_sprite`]), and the gesture (its start document, held weakly) that can't have one.
     sprite: Option<drag_sprite::Sprite>,
     sprite_declined: Option<std::sync::Weak<figcraft_doc::Document>>,
+    /// Children of an auto layout frame a drag rearranges, drawn gliding to their new places ([`reflow`]).
+    pub(crate) reflow: reflow::Reflow,
     /// The view of the last render asked for.
     want_view: Option<figcraft_render::View>,
     /// What the last canvas render had to do (shown by `ui.inspect`).
@@ -100,10 +104,14 @@ pub struct CanvasState {
     pub uncovered: f32,
     dragging: bool,
     space_pan: bool,
+    /// Space held while layers are being moved: they keep their parent (it doesn't pan).
+    space_keep: bool,
     middle_pan: Option<(Pos2, f64, f64)>,
     /// The zoom tool (Z held): zooming out (Alt) or in, and where its drag started.
     zoom_tool: Option<bool>,
     zoom_drag: Option<Pos2>,
+    /// The stamp wheel, while it is open (Y held on a board).
+    pub wheel: Option<stamp_wheel::Wheel>,
     pub last_pointer: Option<Point>,
     /// The real pointer was over the canvas last frame (leaving it clears what it hovered).
     hovering: bool,
@@ -119,6 +127,9 @@ pub struct CanvasState {
     pressure: Option<f32>,
     /// The latest scroll came from a mouse wheel rather than a trackpad (Scroll wheel zoom).
     wheel_is_mouse: bool,
+    /// Since when (egui time) a vector edit click that added a point waits to be known as a click
+    /// ([`figcraft_engine::Session::click_pending`]).
+    click_pending_since: Option<f64>,
 }
 
 #[cfg(test)]
@@ -188,6 +199,7 @@ impl Default for CanvasState {
             submitted: None,
             sprite: None,
             sprite_declined: None,
+            reflow: reflow::Reflow::default(),
             want_view: None,
             render_work: None,
             preview_latency_ms: None,
@@ -195,9 +207,11 @@ impl Default for CanvasState {
             uncovered: 0.0,
             dragging: false,
             space_pan: false,
+            space_keep: false,
             middle_pan: None,
             cursor: None,
             zoom_tool: None,
+            wheel: None,
             zoom_drag: None,
             last_pointer: None,
             hovering: false,
@@ -205,6 +219,7 @@ impl Default for CanvasState {
             preedit: None,
             pressure: None,
             wheel_is_mouse: false,
+            click_pending_since: None,
         }
     }
 }
@@ -443,6 +458,7 @@ fn pointer_event(app: &FigApp, kind: PointerKind, pos: Pos2, m: &egui::Modifiers
         // are being edited, where Cmd/Ctrl bends a segment).
         cmd: m.command || (app.ui.crop.is_some() && app.session.ds().is_ok_and(|d| d.vector_edit.is_none())),
         ctrl: m.ctrl,
+        space: app.canvas.space_keep,
         zoom,
         pressure: app.canvas.pressure,
     }
@@ -531,6 +547,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     // Motion previews the page at the playhead for the renderer alone: what the canvas hit-tests,
     // edits and records in undo is the real document.
     let preview = app.preview_document();
+    reflow::step(app, &ctx, web_time::Instant::now());
     request_render(app, worker, &ctx, ppp, max_texture_side, dots, preview);
     drag_sprite::drop_orphan(&mut app.canvas);
     // Every finished render is shown, even when a newer one is already on its way: renders finish
@@ -608,9 +625,11 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     crate::handles::draw(app, &painter);
     crate::board_facilitate::badges(app, &painter);
     crate::board_bar::stamp_author(app, &painter, ctx.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p)));
+    crate::stamp_wheel::emotes(app, &painter, &ctx);
     crate::board_bar::show(app, &ctx);
     crate::board_connect::show(app, &ctx);
     crate::mind_handles::show(app, &ctx);
+    crate::stamp_wheel::show(app, &ctx);
     crate::board_facilitate::show(app, &ctx, rect);
     crate::widget_bar::show(app, &ctx);
     crate::variant_add::show(app, &ctx);

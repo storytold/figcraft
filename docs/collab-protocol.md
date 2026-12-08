@@ -117,6 +117,36 @@ fit FigCraft's architecture:
   Merging an offline or earlier-session branch whose new layers, styles, variables or comments lie
   in another id space is still refused by the app before anything is sent (see
   `crates/engine/src/sharing/branches.rs` and `crates/engine/src/sharing/live/branches.rs`).
+- **A shared branch's version history** (versions saved by hand or autosaved on its tab, and its
+  own entries for its creation and updates from main) syncs too when the client also announces
+  `branch-versions` (and its server answers): after `ServerMsg::Branches` the server sends
+  `ServerMsg::BranchVersion(BranchVersionEvent::Ready)`, then each branch's whole history, oldest
+  first, in as many `History` messages as the message size limit takes (the last one `done`). Each
+  `SharedVersion` carries its `diff` from the branch's base as the server holds it, and `History`
+  names that base's revision (`base_rev`: the `rev` of the branch's last update from main). Clients
+  keep that base apart from their own unconfirmed update from main. Editors send
+  `ClientMsg::BranchVersion(BranchVersionReq)` (`Save` naming its `base_rev`, `Rename`, `Delete`)
+  and everyone that reads histories, the sender too, gets `Saved` / `Renamed` / `Deleted`; clients
+  put their histories in the order the server accepted them, with versions still on their way
+  after. A `Save` made from an older base comes back as `Rejected` with `retry`, after the update
+  from main that moved the base, and the sender makes it again from the new base. Other refusals
+  (view or comment link, unknown branch or version, a full history of `MAX_SHARED_VERSIONS`, 100,
+  a version that would bring in ids from another client's space or not fit in a message of its
+  own) come back as `Rejected` to the sender only, whose version then stays on their computer. A
+  `Rename` whose name or description would make the version too large, and an update from main
+  that would make one too large, are refused the same way: saves, renames, updates from main and
+  the batching of `History` all measure a version's encoded size against one room, so a history
+  is always sent whole. A version that no longer fits anyway (the server restarted with a lower
+  limit) is still sent, with an empty diff, no description and its name cut short to fit, and
+  listed in `History`'s `withheld`; clients that hold it keep their own copy, name and
+  description included, and none treats it as deleted. Histories persist in `SessionState::branch_versions` and the
+  journal (`Journal::BranchVersionSave` / `BranchVersionRename` / `BranchVersionDelete`;
+  `figcraft-server` falls back to decoding snapshots saved without them). A branch edit may bring
+  back layers and entries that one of the branch's versions holds (restoring it). Versions saved,
+  renamed or deleted while disconnected go out after the next welcome; a branch tab's version ids
+  end in its client id, so two people's versions never share one. Older clients, and clients of
+  older servers, keep a branch's history on their own computer (see
+  `crates/engine/src/sharing/live/branch_versions.rs`).
 - Objects inside an entry are not separate objects: modes are part of their collection, a
   variable's values per mode part of the variable and replies part of their comment thread. Two
   people adding a mode to the same collection, editing different modes of one variable, or replying
@@ -885,6 +915,12 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   unchanged library costs a few bytes) when it opens and every 30 seconds, and the answers arrive
   like other session events. The last library fetched stays in use while the server can't be
   reached.
+- **Update notices.** When a publish succeeds, the server looks at every open file whose document
+  enables a library whose link names the published file, and sends
+  `LibraryPublished {library, version}` (`library`: the id the document gives it) to the clients in
+  it whose hello announced `library-notices`. Such an app fetches that library at once in the
+  background, when it is one you added or checked and is older than `version`. Older clients are
+  sent nothing new, and against older servers the 30-second check finds the update as before.
 - **Usage.** Each fetch carries the asking file's name and its instances of each library component;
   the server keeps the latest report per file name (`usage.json`, rewritten only when it changes,
   capped) and answers `usage` with them. `library.usage` adds them up with the components' names.

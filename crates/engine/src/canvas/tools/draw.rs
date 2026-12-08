@@ -126,10 +126,25 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn up(&mut self, ev: &PointerEvent) -> Result<()> {
-        // Alt went down or up since the last move: the drop is a copy or a move as the release has it.
-        if matches!(&self.tool.gesture, Gesture::Move { moved: true, duplicate, .. } if *duplicate != ev.alt) {
+    /// A mind map node's drag shows the node where it is let go, which may be past the last move:
+    /// whether it leaves its map is read from there.
+    fn mind_drag_to_release(&mut self, ev: &PointerEvent) -> Result<()> {
+        if let Gesture::Move { ids, moved: true, duplicate: false, .. } = &self.tool.gesture
+            && self.mind_dragged(ids).is_some()
+        {
             self.drag(ev)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn up(&mut self, ev: &PointerEvent) -> Result<()> {
+        // Alt or Space went down or up since the last move: the drop is a copy or a move, into the
+        // frame under the pointer or not, as the release has it.
+        if matches!(&self.tool.gesture, Gesture::Move { moved: true, duplicate, keep_parent, .. } if *duplicate != ev.alt || *keep_parent != ev.space)
+        {
+            self.drag(ev)?;
+        } else {
+            self.mind_drag_to_release(ev)?;
         }
         // A mind map node's drag lands on its own; nothing is left to release then.
         let g = std::mem::take(&mut self.tool.gesture);
@@ -146,10 +161,11 @@ impl Session {
         self.tool.overlay.stamp_target = None;
         let drop_target = self.tool.overlay.drop_target.take();
         match g {
-            Gesture::Move { ids, moved, duplicate, start, deselect, keep, .. } => {
+            Gesture::Move { ids, moved, duplicate, start, deselect, keep, keep_parent, .. } => {
                 if moved {
                     // A free move lands in the frame under the pointer (or the page) where it was
-                    // dropped; layers in an auto layout frame already sit in their slot.
+                    // dropped; layers in an auto layout frame already sit in their slot. With Space
+                    // held at the release, every layer keeps its parent.
                     let page = self.page()?;
                     let sel = self.selection();
                     let sources = if duplicate { ids.clone() } else { Vec::new() };
@@ -159,7 +175,7 @@ impl Session {
                         moving.iter().any(|m| doc.node(*m).and_then(|n| n.parent).and_then(|p| doc.node(p)).is_some_and(|p| p.layout.is_some()));
                     let target = drop_target.unwrap_or(page);
                     let current = moving.first().and_then(|m| doc.node(*m)).and_then(|n| n.parent);
-                    if !in_al && current != Some(target) {
+                    if !in_al && !keep_parent && current != Some(target) {
                         let ds = self.ds_mut()?;
                         let before = ds.doc.clone();
                         let d = ds.doc_mut();
@@ -257,15 +273,9 @@ impl Session {
                     self.tool.tool = t;
                 }
             }
-            Gesture::Pencil { mut points, mut pressure } => {
-                self.tool.overlay.pen.clear();
-                self.tool.overlay.pen_color = None;
-                self.tool.highlighter_preview = None;
-                // The stroke ends where the button came up, even without a move to get there.
-                pencil_add(&mut points, &mut pressure, ev);
-                self.pencil_finish(&points, &pressure)?;
-            }
+            Gesture::Pencil { points, pressure } => self.pencil_up(ev, points, pressure)?,
             Gesture::Connect { from, start } => self.connect_up(ev, from, start)?,
+            Gesture::Tape { start, preview, doc } => self.tape_up(ev, start, preview, doc)?,
             Gesture::Erase { .. } => self.erase_up()?,
             Gesture::InkLasso { points } => self.ink_lasso_up(ev, points)?,
             Gesture::Reattach { id, from, start } => self.reattach_up(ev, id, from, start)?,
@@ -279,5 +289,21 @@ impl Session {
             ds.revision += 1;
         }
         Ok(())
+    }
+
+    /// A Pencil, Marker or Highlighter stroke let go: made as drawn, or as the clean shape a
+    /// marker or highlighter stroke held still became (#2641).
+    fn pencil_up(&mut self, ev: &PointerEvent, mut points: Vec<Point>, mut pressure: Vec<Option<f32>>) -> Result<()> {
+        self.tool.overlay.pen.clear();
+        self.tool.overlay.pen_breaks.clear();
+        self.tool.overlay.pen_color = None;
+        self.tool.highlighter_preview = None;
+        let held = std::mem::take(&mut self.tool.ink_hold).shape.filter(|_| matches!(self.tool.tool, ToolId::Marker | ToolId::Highlighter));
+        if let Some(shape) = held {
+            return self.ink_finish(&shape.to_svg());
+        }
+        // The stroke ends where the button came up, even without a move to get there.
+        pencil_add(&mut points, &mut pressure, ev);
+        self.pencil_finish(&points, &pressure)
     }
 }

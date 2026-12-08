@@ -74,10 +74,62 @@ fn ring(app: &FigApp, b: figcraft_geom::Rect) -> Option<(Pos2, f32)> {
     (side >= 16.0).then(|| (app.to_screen((b.x0 + b.x1) * 0.5, (b.y0 + b.y1) * 0.5), (side / 4.0).min(8.0)))
 }
 
+/// Layers of the smart selection marked with Shift-click on their rings, to be dragged together.
+/// The marks belong to one document, page and selection, and lapse when any of them changes.
+#[derive(Clone)]
+struct Marks {
+    uid: u64,
+    page: NodeId,
+    ids: Vec<NodeId>,
+    marked: Vec<NodeId>,
+}
+
+fn marks_id() -> Id {
+    Id::unique("selection_reorder_marks")
+}
+
+/// The layers marked in the current selection, in no particular order; empty when none are.
+/// Marks of another document, page or selection are dropped here, so coming back to the same
+/// selection later does not bring them back.
+fn marked(app: &FigApp, ctx: &egui::Context) -> Vec<NodeId> {
+    let Some(marks) = ctx.data(|d| d.get_temp::<Marks>(marks_id())) else { return vec![] };
+    let current = app.session.ds().is_ok_and(|ds| marks.uid == ds.uid && marks.page == ds.page && marks.ids == ds.selection);
+    if current {
+        marks.marked
+    } else {
+        ctx.data_mut(|d| d.remove::<Marks>(marks_id()));
+        vec![]
+    }
+}
+
+/// Mark `id`, or unmark it when it is marked already.
+fn toggle_mark(app: &FigApp, ctx: &egui::Context, id: NodeId) {
+    let Ok(ds) = app.session.ds() else { return };
+    let mut marked = marked(app, ctx);
+    if let Some(i) = marked.iter().position(|m| *m == id) {
+        marked.remove(i);
+    } else {
+        marked.push(id);
+    }
+    let marks = Marks { uid: ds.uid, page: ds.page, ids: ds.selection.clone(), marked };
+    ctx.data_mut(|d| d.insert_temp(marks_id(), marks));
+}
+
 #[derive(Clone)]
 enum Action {
-    Spacing { axis: Axis, value: f64, last_value: Option<f64> },
-    Reorder { layout: Arc<ReorderLayout>, source: NodeId, target: NodeId, swap: bool },
+    Spacing {
+        axis: Axis,
+        value: f64,
+        last_value: Option<f64>,
+    },
+    /// `marked` are the layers that move with `source` as one block (empty for one layer).
+    Reorder {
+        layout: Arc<ReorderLayout>,
+        source: NodeId,
+        marked: Vec<NodeId>,
+        target: NodeId,
+        swap: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -91,6 +143,8 @@ struct Drag {
     /// The modifiers at the press: a release is a click only if it was a plain press, however the
     /// modifiers stand when the button comes up.
     plain: bool,
+    /// Shift alone was held at the press: a release that is no drag marks or unmarks the ring.
+    mark: bool,
 }
 
 fn start_drag(app: &mut FigApp, ctx: &egui::Context, ids: Vec<NodeId>, p: Pos2, action: Action) {
@@ -98,11 +152,15 @@ fn start_drag(app: &mut FigApp, ctx: &egui::Context, ids: Vec<NodeId>, p: Pos2, 
         Action::Spacing { .. } => tr("Spacing"),
         Action::Reorder { .. } => tr("Reorder selection"),
     };
-    let plain = ctx.input(|i| !(i.modifiers.shift || i.modifiers.alt || i.modifiers.command || i.modifiers.ctrl));
+    let (plain, mark) = ctx.input(|i| {
+        let m = i.modifiers;
+        let other = m.alt || m.command || m.ctrl;
+        (!(m.shift || other), m.shift && !other)
+    });
     if app.session.begin_interaction(label).is_ok()
         && let Ok(ds) = app.session.ds()
     {
-        let drag = Drag { ids, action, start: p, uid: ds.uid, page: ds.page, moved: false, plain };
+        let drag = Drag { ids, action, start: p, uid: ds.uid, page: ds.page, moved: false, plain, mark };
         app.ui.layers_focus = false;
         app.ui.pages_focus = None;
         app.ui.key_box = None;
@@ -195,6 +253,8 @@ pub fn cancel(app: &mut FigApp, ctx: &egui::Context) -> bool {
 
 /// Retire handles when another document, page, tool or editing context takes over.
 pub fn sync(app: &mut FigApp, ctx: &egui::Context) {
+    // Every frame: marks lapse as soon as their document, page or selection is left.
+    marked(app, ctx);
     if let Some(drag) = ctx.data(|d| d.get_temp::<Drag>(drag_id())) {
         let same = app.session.ds().is_ok_and(|d| d.uid == drag.uid && d.page == drag.page && d.selection == drag.ids && d.interaction.is_some());
         if !same || !available(app) {
@@ -241,7 +301,7 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Option<Pos2>, hovered: 
                         }
                     }
                 }
-                Action::Reorder { layout, source, target, swap } if app.canvas.rect.contains(p) => {
+                Action::Reorder { layout, source, marked, target, swap } if app.canvas.rect.contains(p) => {
                     drag.moved |= p.distance(drag.start) >= 3.0;
                     // Hit original slots, never the moving preview: otherwise a stationary
                     // pointer could alternate between two permutations on successive frames.
@@ -256,10 +316,10 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Option<Pos2>, hovered: 
                         .unwrap_or(*source);
                     let swapping = ctx.input(|i| i.modifiers.command);
                     if drag.moved && (nearest != *target || swapping != *swap) {
-                        match app
-                            .session
-                            .execute("arrange.reorder", &json!({"ids":drag.ids,"source":source,"target":nearest,"swap":swapping,"fromGesture":true}))
-                        {
+                        // Swapping exchanges the dragged layer alone; insertion takes the block.
+                        let with: &[NodeId] = if swapping { &[] } else { marked };
+                        let args = json!({"ids":drag.ids,"source":source,"marked":with,"target":nearest,"swap":swapping,"fromGesture":true});
+                        match app.session.execute("arrange.reorder", &args) {
                             Ok(_) => {
                                 *target = nearest;
                                 *swap = swapping;
@@ -283,15 +343,19 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Option<Pos2>, hovered: 
             // the selection narrows to it, as a click on the canvas would. The press's modifiers
             // decide (letting Shift go before the release doesn't make it a plain click), and a
             // release away from where it pressed (outside the canvas, say) ends a drag, not a click.
+            // A Shift-click marks or unmarks the layer instead, keeping the selection.
             let released = pos.is_some_and(|p| app.canvas.rect.contains(p) && p.distance(drag.start) < 3.0);
-            let clicked = match &drag.action {
-                Action::Reorder { source, .. } if drag.plain && !drag.moved && released => Some(*source),
-                _ => None,
+            let (clicked, toggled) = match &drag.action {
+                Action::Reorder { source, .. } if !drag.moved && released => (drag.plain.then_some(*source), drag.mark.then_some(*source)),
+                _ => (None, None),
             };
             let _ = app.session.commit_interaction();
             ctx.data_mut(|d| d.remove::<Drag>(drag_id()));
             if let Some(id) = clicked {
                 app.session.set_selection(vec![id]);
+            }
+            if let Some(id) = toggled {
+                toggle_mark(app, ctx, id);
             }
         } else {
             ctx.data_mut(|d| d.insert_temp(drag_id(), drag));
@@ -309,7 +373,10 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Option<Pos2>, hovered: 
                 ctx.set_cursor_icon(CursorIcon::Grab);
                 if ctx.input(|i| i.pointer.primary_pressed()) {
                     let source = *id;
-                    start_drag(app, ctx, ids, p, Action::Reorder { layout: reorder, source, target: source, swap: false });
+                    // A marked ring drags every marked layer; an unmarked one drags its layer alone.
+                    let marked = marked(app, ctx);
+                    let marked = if marked.contains(&source) { marked } else { vec![] };
+                    start_drag(app, ctx, ids, p, Action::Reorder { layout: reorder, source, marked, target: source, swap: false });
                 }
                 return true;
             }
@@ -353,11 +420,13 @@ pub fn draw(app: &FigApp, painter: &egui::Painter) {
         None => reorder_layout(app, ctx, &ds.selection),
     };
     if let Some(layout) = reorder {
+        let marked = marked(app, ctx);
         for (id, _) in &layout.slots {
             let Some((center, r)) = ds.doc.world_bounds(*id).and_then(|b| ring(app, b)) else { continue };
             let hot = hover.is_some_and(|p| center.distance(p) <= r);
             let active = matches!(drag.as_ref().map(|d| &d.action), Some(Action::Reorder { source, .. }) if source == id);
-            if active {
+            // Filled, not only coloured: a marked or dragged ring reads by its shape too.
+            if active || marked.contains(id) {
                 painter.circle_filled(center, 4.5, PINK);
             } else {
                 painter.circle_stroke(center, 4.5, Stroke::new(if hot { 2.5 } else { 1.5 }, PINK));

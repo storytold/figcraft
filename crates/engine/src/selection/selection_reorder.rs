@@ -1,6 +1,6 @@
 //! Geometry for reordering a smart selection. Only regular, non-overlapping rows, columns
 //! and complete top-left-aligned grids have unambiguous insertion slots.
-//! Marking several items and irregular grids are out of scope.
+//! Several marked layers move as one block; irregular grids are out of scope.
 use figcraft_doc::{Document, NodeId};
 use figcraft_geom::{Point, Rect};
 
@@ -59,8 +59,19 @@ impl ReorderLayout {
     /// Insertion shifts intervening items; swapping exchanges just two entries. Sizes and
     /// original gaps are retained, so unequal-sized layers reflow instead of overlapping.
     pub fn positions(&self, source: NodeId, target: NodeId, swap: bool) -> Option<Vec<(NodeId, Point)>> {
+        self.block_positions(source, &[], target, swap)
+    }
+
+    /// Like [`Self::positions`], with the `marked` layers moved along with `source` as one block,
+    /// in their visual order: the block lands so that `source` takes `target`'s slot (as near as
+    /// the ends allow), and the others close up and make room around it. Swapping exchanges one
+    /// layer only, so it is `None` when other layers are marked; so is a layer outside the slots.
+    pub fn block_positions(&self, source: NodeId, marked: &[NodeId], target: NodeId, swap: bool) -> Option<Vec<(NodeId, Point)>> {
         let from = self.slots.iter().position(|(id, _)| *id == source)?;
         let to = self.slots.iter().position(|(id, _)| *id == target)?;
+        if !marked.iter().all(|m| self.slots.iter().any(|(id, _)| id == m)) || (swap && marked.iter().any(|m| *m != source)) {
+            return None;
+        }
         if from == to {
             return Some(self.slots.iter().map(|(id, b)| (*id, Point::new(b.x0, b.y0))).collect());
         }
@@ -68,8 +79,12 @@ impl ReorderLayout {
         if swap {
             order.swap(from, to);
         } else {
-            let item = order.remove(from);
-            order.insert(to, item);
+            let moving = |id: &NodeId| *id == source || marked.contains(id);
+            let (block, mut rest): (Vec<_>, Vec<_>) = order.into_iter().partition(|(id, _)| moving(id));
+            let before = self.slots.iter().take(from).filter(|(id, _)| moving(id)).count();
+            let at = to.saturating_sub(before).min(rest.len());
+            rest.splice(at..at, block);
+            order = rest;
         }
         let mut widths = vec![0.0_f64; self.columns];
         let mut heights = vec![0.0_f64; self.rows];

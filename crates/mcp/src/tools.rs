@@ -147,7 +147,7 @@ const DOCUMENT_TOOLS: &[&str] = &[
 pub fn tool_definitions() -> Vec<Value> {
     let mut tools = tools();
     let document = id_schema(
-        "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front",
+        "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return), its link as the user copies it from a tab (figcraft://file/{id}) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front",
     );
     for t in &mut tools {
         if t.get("name").and_then(Value::as_str).is_some_and(|n| DOCUMENT_TOOLS.contains(&n))
@@ -441,6 +441,7 @@ fn tools() -> Vec<Value> {
                     "alt": boolean("Alt/Option held"),
                     "cmd": boolean("Cmd (macOS) / Ctrl held"),
                     "ctrl": boolean("Ctrl held (the Control key on macOS)"),
+                    "space": boolean("Space held: moved layers keep their parent instead of going into the frame under the pointer"),
                     "pressure": num("Pen pressure 0-1 (the Pencil records it as the stroke's width profile; a drag starts with it)"),
                     "pressureTo": num("Pen pressure 0-1 at a drag's end (interpolated along it)"),
                 }),
@@ -1376,8 +1377,8 @@ fn save_file(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, 
     exec(b, "file.save", params).map(|v| ToolResult::json(&v))
 }
 
-fn mods(a: &Map<String, Value>, out: &mut Map<String, Value>) -> Result<(), String> {
-    for k in ["shift", "alt", "cmd", "ctrl"] {
+fn mods(a: &Map<String, Value>, out: &mut Map<String, Value>, keys: &[&str]) -> Result<(), String> {
+    for &k in keys {
         match a.get(k) {
             None | Some(Value::Null) => {}
             Some(Value::Bool(x)) => {
@@ -1413,7 +1414,8 @@ fn pointer(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, St
             p.insert(k.into(), json!(v.clamp(0.0, 1.0)));
         }
     }
-    mods(a, &mut p)?;
+    // Space held while moving layers keeps them in their parent.
+    mods(a, &mut p, &["shift", "alt", "cmd", "ctrl", "space"])?;
     b.call("ui.pointer", Value::Object(p)).map(|v| ToolResult::json(&v))
 }
 
@@ -1421,7 +1423,7 @@ fn key(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, String
     let k = req_s(a, "key")?;
     let mut p = Map::new();
     p.insert("key".into(), json!(k));
-    mods(a, &mut p)?;
+    mods(a, &mut p, &["shift", "alt", "cmd", "ctrl"])?;
     b.call("ui.key", Value::Object(p)).map(|v| ToolResult::json(&v))
 }
 

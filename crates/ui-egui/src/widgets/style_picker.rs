@@ -197,6 +197,12 @@ impl Picker {
     pub fn slot(&self) -> StyleSlot {
         self.slot
     }
+
+    /// The Selection colors row's paints it was opened for, if any.
+    #[cfg(test)]
+    pub(crate) fn colors(&self) -> Option<&[PaintTarget]> {
+        self.colors.as_deref()
+    }
 }
 
 /// Open the picker for `slot` of `ids`, level with the pointer.
@@ -266,6 +272,32 @@ fn link_of(app: &FigApp, doc: &Document, ids: &[NodeId], slot: StyleSlot) -> Opt
     let mut links = styles.iter().map(|s| s.style_id.clone());
     let Some(first) = links.next() else { return Some(None) };
     links.all(|l| l == first).then_some(first)
+}
+
+/// The style the open picker's paints or chars link to, as [`link_of`] answers.
+fn picker_link(app: &FigApp, doc: &Document, p: &Picker) -> Option<Option<String>> {
+    match &p.colors {
+        Some(targets) => colors_link(doc, &p.ids, targets),
+        None => link_of(app, doc, &p.ids, p.slot),
+    }
+}
+
+/// The folder (as [`FigApp`]'s `style_folds` names it) the style in use is listed in, so opening
+/// the picker can unfold it to reveal the style; None for a style at the top level.
+fn applied_fold(app: &FigApp, doc: &Document, p: &Picker) -> Option<String> {
+    let key = Key::of_local(doc, &picker_link(app, doc, p).flatten()?);
+    let name = match &key.library {
+        None => doc.style(&key.style)?.name.clone(),
+        Some(id) => crate::variable_ui::libraries(app, doc).iter().find(|l| l.manifest.id == *id)?.doc.style(&key.style)?.name.clone(),
+    };
+    let f = folder(&name);
+    if f.is_empty() {
+        return None;
+    }
+    Some(match &key.library {
+        Some(id) => format!("{id}/{f}"),
+        None => f.to_string(),
+    })
 }
 
 /// The text style the targeted chars of `ids` link to (see [`link_of`]).
@@ -400,6 +432,8 @@ enum Act {
     Apply(Key),
     Bind(crate::variable_ui::Pick),
     Create,
+    /// Make a colour variable of a Selection colors row's paint and bind it there.
+    CreateVariable,
     Detach,
     Edit(String),
     Back,
@@ -450,10 +484,10 @@ fn menu_button(ui: &mut Ui, label: &str) -> Response {
     resp
 }
 
-/// A dim caption on the popover.
+/// A dim caption on the popover, at its start edge.
 fn caption(ui: &mut Ui, text: &str) {
     let t = Tokens::get(ui.ctx());
-    ui.label(egui::RichText::new(text).font(regular(10.0)).color(t.menu_dim));
+    widgets::at_start(ui, |ui| ui.label(egui::RichText::new(text).font(regular(10.0)).color(t.menu_dim)));
 }
 
 /// The folder part of a style name ("Brand/Blue/500" → "Brand/Blue"), empty at the top level.
@@ -498,17 +532,24 @@ fn text_meta(def: &TextStyle) -> String {
     format!("{}/{}", trim_num(def.font_size), def.line_height.label())
 }
 
-/// A text style's sample (`text` in its own font at most `max` big), painted from `left_center`;
-/// falls back to plain UI text until the preview renders (or when the font is missing).
-fn text_sample(ui: &Ui, def: &TextStyle, text: &str, max: f64, left_center: egui::Pos2, max_w: f32, max_h: f32, budget: &mut usize) {
+/// A text style's sample (`text` in its own font at most `max` big), painted from `start` (its
+/// left, or its right end when `rtl`); falls back to plain UI text until the preview renders (or
+/// when the font is missing).
+fn text_sample(ui: &Ui, def: &TextStyle, text: &str, max: f64, start: egui::Pos2, rtl: bool, max_w: f32, max_h: f32, budget: &mut usize) {
     let t = Tokens::get(ui.ctx());
     let shown = TextStyle { font_size: def.font_size.clamp(6.0, max), ..def.clone() };
     match crate::font_preview::texture(ui.ctx(), &shown, text, budget) {
         Some(tex) => {
-            crate::font_preview::paint(ui.painter(), &tex, left_center, max_w, max_h, t.menu_text);
+            let left = if rtl {
+                let w = (tex.size_vec2().x / ui.ctx().pixels_per_point().max(0.5)).min(max_w.max(0.0));
+                pos2(start.x - w, start.y)
+            } else {
+                start
+            };
+            crate::font_preview::paint(ui.painter(), &tex, left, max_w, max_h, t.menu_text);
         }
         None => {
-            crate::bidi::paint_name(ui.painter(), left_center, text, regular(11.0), t.menu_text, max_w);
+            crate::bidi::paint_name_from(ui.painter(), start, rtl, text, regular(11.0), t.menu_text, max_w);
         }
     }
 }
@@ -543,7 +584,13 @@ fn style_row(ui: &mut Ui, s: &Style, key: Key, slot: StyleSlot, applied: bool, e
     let t = Tokens::get(ui.ctx());
     let h = if slot == StyleSlot::Text { TEXT_ROW_H } else { ROW_H };
     let (r, resp) = ui.allocate_exact_size(vec2(W, h), Sense::click());
-    let edit_r = Rect::from_center_size(pos2(r.max.x - 14.0, r.center().y), vec2(22.0, 22.0));
+    // Laid out from the left as in English, then mirrored across the row when the window is: the
+    // preview and name from the right, the edit button and check on the left.
+    let rtl = widgets::rtl(ui);
+    let x = |x: f32| widgets::flip_x(rtl, r, x);
+    let edit_r = Rect::from_center_size(pos2(x(r.max.x - 14.0), r.center().y), vec2(22.0, 22.0));
+    // The edit button's near edge, before mirroring.
+    let edit_in = r.max.x - 14.0 - 11.0;
     let hovered = resp.hovered() || ui.rect_contains_pointer(edit_r);
     if hovered {
         ui.painter().rect_filled(r, CornerRadius::same(5), t.menu_hover);
@@ -552,24 +599,20 @@ fn style_row(ui: &mut Ui, s: &Style, key: Key, slot: StyleSlot, applied: bool, e
         Some(def) => {
             let meta = text_meta(def);
             let meta_w = ui.painter().layout_no_wrap(meta.clone(), regular(10.0), t.menu_dim).size().x;
-            ui.painter().text(
-                pos2(edit_r.min.x - 4.0, r.center().y),
-                Align2::RIGHT_CENTER,
-                meta,
-                regular(10.0),
-                if hovered { t.menu_text } else { t.menu_dim },
-            );
-            let max_w = edit_r.min.x - 12.0 - meta_w - (r.min.x + 8.0);
-            text_sample(ui, def, leaf(&s.name), LIST_PREVIEW_MAX, pos2(r.min.x + 8.0, r.center().y), max_w, h - 4.0, &mut out.budget);
+            let end_align = if rtl { Align2::LEFT_CENTER } else { Align2::RIGHT_CENTER };
+            ui.painter().text(pos2(x(edit_in - 4.0), r.center().y), end_align, meta, regular(10.0), if hovered { t.menu_text } else { t.menu_dim });
+            let max_w = edit_in - 12.0 - meta_w - (r.min.x + 8.0);
+            text_sample(ui, def, leaf(&s.name), LIST_PREVIEW_MAX, pos2(x(r.min.x + 8.0), r.center().y), rtl, max_w, h - 4.0, &mut out.budget);
         }
         None => {
-            preview(ui, Rect::from_center_size(pos2(r.min.x + 12.0, r.center().y), vec2(14.0, 14.0)), s, slot);
-            crate::bidi::paint_name(ui.painter(), pos2(r.min.x + 26.0, r.center().y), leaf(&s.name), regular(11.0), t.menu_text, W - 64.0);
+            preview(ui, Rect::from_center_size(pos2(x(r.min.x + 12.0), r.center().y), vec2(14.0, 14.0)), s, slot);
+            let at = pos2(x(r.min.x + 26.0), r.center().y);
+            crate::bidi::paint_name_from(ui.painter(), at, rtl, leaf(&s.name), regular(11.0), t.menu_text, W - 64.0);
         }
     }
     // A style with variables bound inside it is marked (its users follow their own modes).
     if !s.bound.is_empty() {
-        icons::paint(ui.painter(), Rect::from_center_size(pos2(edit_r.min.x - 10.0, r.center().y), vec2(11.0, 11.0)), Icon::Variable, t.menu_dim);
+        icons::paint(ui.painter(), Rect::from_center_size(pos2(x(edit_in - 10.0), r.center().y), vec2(11.0, 11.0)), Icon::Variable, t.menu_dim);
     }
     if hovered && editable {
         if menu_icon(ui, edit_r, Icon::Adjust, tr("Edit style"), false).clicked() {
@@ -592,18 +635,20 @@ fn style_row(ui: &mut Ui, s: &Style, key: Key, slot: StyleSlot, applied: bool, e
         Some(tip) => resp.on_hover_text(tip),
         None => resp,
     };
+    crate::a11y::radio(&resp, &s.name, applied);
     react(&resp, key, editable, out);
 }
 
-/// Colour styles as swatches and text styles as "Ag" tiles in their own font (names on hover).
+/// Colour styles as swatches and text styles as "Ag" tiles in their own font (names on hover); the
+/// applied one ringed and checked.
 fn style_grid(ui: &mut Ui, list: &[(&Style, Key)], applied: Option<&Key>, editable: impl Fn(&Key) -> bool, out: &mut Frame) {
     let t = Tokens::get(ui.ctx());
     let text = list.first().is_some_and(|(s, _)| text_def(s).is_some());
     let cell = if text { TILE } else { vec2(SWATCH, SWATCH) };
     let per_row = ((W - 8.0 + 6.0) / (cell.x + 6.0)).floor().max(1.0) as usize;
     for chunk in list.chunks(per_row) {
-        ui.horizontal(|ui| {
-            ui.add_space(4.0);
+        // From the start edge: the right when mirrored.
+        widgets::start_row(ui, 4.0, |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             for (s, key) in chunk {
                 let (r, resp) = ui.allocate_exact_size(cell, Sense::click());
@@ -618,6 +663,7 @@ fn style_grid(ui: &mut Ui, list: &[(&Style, Key)], applied: Option<&Key>, editab
                             "Ag",
                             24.0,
                             pos2(r.center().x - sample_w / 2.0, r.center().y),
+                            false,
                             r.width() - 6.0,
                             r.height() - 4.0,
                             &mut out.budget,
@@ -627,6 +673,11 @@ fn style_grid(ui: &mut Ui, list: &[(&Style, Key)], applied: Option<&Key>, editab
                 }
                 if applied == Some(key) {
                     ui.painter().rect_stroke(r.expand(2.0), CornerRadius::same(5), Stroke::new(2.0, crate::theme::ACCENT), egui::StrokeKind::Inside);
+                    // A check badge in the corner, as the list checks the applied style: readable
+                    // over any swatch, and not only a colour.
+                    let badge = pos2(r.max.x - 5.0, r.max.y - 5.0);
+                    ui.painter().circle_filled(badge, 6.0, t.accent);
+                    icons::paint(ui.painter(), Rect::from_center_size(badge, vec2(8.0, 8.0)), Icon::Check, t.accent_on);
                     crate::variable_ui::reveal_if_asked(ui, r);
                 } else if resp.hovered() && !text {
                     ui.painter().rect_stroke(r.expand(2.0), CornerRadius::same(4), Stroke::new(1.0, t.menu_text), egui::StrokeKind::Inside);
@@ -636,6 +687,7 @@ fn style_grid(ui: &mut Ui, list: &[(&Style, Key)], applied: Option<&Key>, editab
                     None => s.name.clone(),
                 };
                 let resp = resp.on_hover_text(tip);
+                crate::a11y::radio(&resp, &s.name, applied == Some(key));
                 react(&resp, key.clone(), editable(key), out);
             }
         });
@@ -661,7 +713,7 @@ fn source_menu(ui: &mut Ui, libs: &[std::sync::Arc<PublishedLibrary>], source: &
         Source::ThisFile => tr("This file").to_string(),
         Source::Library(id) => libs.iter().find(|l| l.manifest.id == *id).map(|l| l.manifest.name.clone()).unwrap_or_default(),
     };
-    let resp = widgets::dropdown(ui, &label, W, None);
+    let resp = widgets::start_dropdown(ui, &label, W, None);
     crate::right::menu_popup(&resp).width(W).show(|ui| {
         let mut choices = vec![(Source::All, tr("All libraries").to_string()), (Source::ThisFile, tr("This file").to_string())];
         choices.extend(libs.iter().map(|l| (Source::Library(l.manifest.id.clone()), l.manifest.name.clone())));
@@ -680,18 +732,17 @@ fn source_menu(ui: &mut Ui, libs: &[std::sync::Arc<PublishedLibrary>], source: &
 fn listing(app: &FigApp, ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut Frame) {
     let t = Tokens::get(ui.ctx());
     let slot = p.slot;
-    let link = match &p.colors {
-        Some(targets) => colors_link(doc, &p.ids, targets),
-        None => link_of(app, doc, &p.ids, slot),
-    };
+    let link = picker_link(app, doc, p);
     let applied = link.clone().flatten().map(|id| Key::of_local(doc, &id));
     let current = bound_variable(doc, &p.ids, slot, p.colors.as_deref());
     let grid = slot.has_grid() && app.ui.style_grid;
     // The title is the popover's; this row keeps the view toggle, detach and create.
     let (hr, _) = ui.allocate_exact_size(vec2(W, 24.0), Sense::hover());
+    // Its buttons from the row's end: the right, or the left when mirrored.
+    let rtl = widgets::rtl(ui);
     let mut x = hr.max.x - 24.0;
     let mut slot_rect = || {
-        let r = Rect::from_min_size(pos2(x, hr.min.y), vec2(24.0, 24.0));
+        let r = widgets::flip_rect(rtl, hr, Rect::from_min_size(pos2(x, hr.min.y), vec2(24.0, 24.0)));
         x -= 26.0;
         r
     };
@@ -766,7 +817,13 @@ fn listing(app: &FigApp, ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut 
     } else if reveal {
         crate::variable_ui::ask_reveal(ui.ctx());
     }
-    egui::ScrollArea::vertical().id_salt("style_picker_scroll").max_height(320.0).show(ui, |ui| {
+    let mut area = egui::ScrollArea::vertical().id_salt("style_picker_scroll").max_height(320.0);
+    if reveal {
+        // A list that opens from its top, not where it was left: the row in use is centred from
+        // there, and with none in use the list shows its first styles.
+        area = area.vertical_scroll_offset(0.0);
+    }
+    area.show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         if sources.iter().all(|(_, l)| l.is_empty()) {
             let any = library::local_styles(doc).any(|s| slot.holds(&s.kind));
@@ -801,10 +858,11 @@ fn listing(app: &FigApp, ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut 
                     if resp.hovered() {
                         ui.painter().rect_filled(r, CornerRadius::same(5), t.menu_hover);
                     }
-                    let chevron = Rect::from_center_size(pos2(r.min.x + 10.0, r.center().y), vec2(10.0, 10.0));
-                    icons::paint(ui.painter(), chevron, if closed { Icon::ChevronRight } else { Icon::Chevron }, t.menu_dim);
+                    let chevron = Rect::from_center_size(pos2(widgets::flip_x(rtl, r, r.min.x + 10.0), r.center().y), vec2(10.0, 10.0));
+                    icons::paint(ui.painter(), chevron, widgets::disclosure_icon(!closed, rtl), t.menu_dim);
                     let label = f.split('/').map(str::trim).collect::<Vec<_>>().join(" / ");
-                    crate::bidi::paint_name(ui.painter(), pos2(r.min.x + 22.0, r.center().y), &label, regular(11.0), t.menu_dim, W - 26.0);
+                    let at = pos2(widgets::flip_x(rtl, r, r.min.x + 22.0), r.center().y);
+                    crate::bidi::paint_name_from(ui.painter(), at, rtl, &label, regular(11.0), t.menu_dim, W - 26.0);
                     if resp.clicked() && q.is_empty() {
                         out.act = Some(Act::ToggleFolder(fold.clone()));
                     }
@@ -827,7 +885,22 @@ fn listing(app: &FigApp, ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut 
                 }
             }
         }
-        if !colors.is_empty() {
+        // A Selection colors row of one solid paint can make a colour variable of it, even before
+        // the file has any.
+        let can_create_var = p.colors.as_ref().is_some_and(|targets| selection_colors::create_variable_refusal(doc, targets).is_none());
+        if can_create_var {
+            ui.add_space(6.0);
+            let (r, _) = ui.allocate_exact_size(vec2(W, 24.0), Sense::hover());
+            let text = widgets::flip_rect(rtl, r, Rect::from_min_max(r.min, pos2(r.max.x - 26.0, r.max.y)));
+            let flow = if rtl { egui::Layout::right_to_left(egui::Align::Center) } else { egui::Layout::left_to_right(egui::Align::Center) };
+            ui.scope_builder(egui::UiBuilder::new().max_rect(text).layout(flow), |ui| {
+                caption(ui, tr("Color variables"));
+            });
+            let plus = widgets::flip_rect(rtl, r, Rect::from_min_size(pos2(r.max.x - 24.0, r.min.y), vec2(24.0, 24.0)));
+            if menu_icon(ui, plus, Icon::Plus, tr("Create variable"), false).clicked() {
+                out.act = Some(Act::CreateVariable);
+            }
+        } else if !colors.is_empty() {
             ui.add_space(6.0);
             caption(ui, tr("Color variables"));
         }
@@ -959,7 +1032,7 @@ fn text_sample_header(ui: &mut Ui, def: &TextStyle, out: &mut Frame) {
     let t = Tokens::get(ui.ctx());
     let (r, _) = ui.allocate_exact_size(vec2(W, 40.0), Sense::hover());
     ui.painter().rect_filled(r, CornerRadius::same(5), Color32::from_white_alpha(14));
-    text_sample(ui, def, "Ag", 28.0, pos2(r.min.x + 10.0, r.center().y), 60.0, r.height() - 4.0, &mut out.budget);
+    text_sample(ui, def, "Ag", 28.0, pos2(r.min.x + 10.0, r.center().y), false, 60.0, r.height() - 4.0, &mut out.budget);
     let summary = format!("{} {}\n{}", def.font_family, def.font_style, text_meta(def));
     let g = ui.painter().layout(summary, regular(10.5), t.menu_dim, W - 80.0);
     ui.painter().galley(pos2(r.min.x + 72.0, r.center().y - g.size().y / 2.0), g, t.menu_dim);
@@ -1343,6 +1416,13 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     };
     let x = crate::popover::beside_panel(panel, W, gap, app.ui.mirrored);
     let y = p.y.clamp(screen.min.y + 48.0, (screen.max.y - 460.0).max(screen.min.y + 48.0));
+    // Opening unfolds the folder of the style in use, so the list can scroll to it.
+    if p.reveal
+        && p.edit.is_none()
+        && let Some(f) = applied_fold(app, &doc, &p)
+    {
+        app.ui.style_folds.remove(&f);
+    }
     let mut out = Frame { act: None, hover: None, budget: 4 };
     // The title and the X are the shared popover's now; the list keeps its tools row.
     let title = if p.edit.is_some() { tr("Edit style") } else { p.slot.title() };
@@ -1394,6 +1474,16 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
             if let Some(id) = made.as_ref().and_then(|v| v["id"].as_str()) {
                 p.query.clear();
                 p.edit = Some(Editing { id: id.to_string(), name, description: String::new(), focus: true });
+            }
+        }
+        Some(Act::CreateVariable) => {
+            // The new variable ("Color n" in the file's first collection) is bound to the row and
+            // listed as the one in use; it is renamed or moved in the Variables window.
+            if let Some(targets) = &colors
+                && app.run("selection.createColorVariable", json!({"targets": targets})).is_some()
+            {
+                p.query.clear();
+                p.reveal = true;
             }
         }
         Some(Act::Edit(id)) => p.edit = doc.style(&id).map(editing),

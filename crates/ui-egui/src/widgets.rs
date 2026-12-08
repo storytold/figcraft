@@ -84,6 +84,9 @@ pub enum FieldEdit {
 pub enum Edit {
     All(FieldEdit),
     Each(Rel),
+    /// A scrub of no single value: each layer moves this far from the value it had when the scrub
+    /// began (live; `.1` is true when the drag ended).
+    EachScrub(f64, bool),
 }
 
 impl Edit {
@@ -93,7 +96,7 @@ impl Edit {
         match self {
             Edit::All(e) => Some(e),
             Edit::Each(Rel::Add(v)) => Some(FieldEdit::Set(v)),
-            Edit::Each(_) => None,
+            Edit::Each(_) | Edit::EachScrub(..) => None,
         }
     }
 }
@@ -177,14 +180,20 @@ pub fn scrubbed(from: f64, amount: f64, quantum: f64) -> f64 {
 /// Callers supply the hit area and apply live values until the final `Scrub(_, true)`. `fine_on_alt`:
 /// Alt gives tenths (off where Alt is what makes the drag a scrub at all).
 pub(crate) fn scrub(ui: &Ui, id: Id, response: &Response, value: Option<f64>, step: f64, fine_on_alt: bool) -> Option<FieldEdit> {
-    let v = value?;
+    value?;
+    scrub_mixed(ui, id, response, value, step, fine_on_alt).map(|(e, _)| e)
+}
+
+/// [`scrub`] that also scrubs a field showing no single value ("Mixed"): from 0, the value then
+/// being how far each layer moves from its own; `.1` is true for such a scrub (as it began).
+fn scrub_mixed(ui: &Ui, id: Id, response: &Response, value: Option<f64>, step: f64, fine_on_alt: bool) -> Option<(FieldEdit, bool)> {
     // Where the scrub began and how far it has taken the value (the modifiers can change on
     // the way: each stretch counts at its own rate).
     let scrub_id = id.with("scrub");
     if response.dragged() || response.drag_stopped() {
         let began = response.drag_started();
-        let (v0, mut amount, last_speed, last_rise): (f64, f64, &'static str, f64) =
-            ui.data(|d| d.get_temp(scrub_id)).filter(|_| !began).unwrap_or((v, 0.0, "", 0.0));
+        let (v0, mut amount, last_speed, last_rise, mixed): (f64, f64, &'static str, f64, bool) =
+            ui.data(|d| d.get_temp(scrub_id)).filter(|_| !began).unwrap_or((value.unwrap_or(0.0), 0.0, "", 0.0, value.is_none()));
         let (dx, rise, shift, alt) = ui.input(|i| {
             let p = &i.pointer;
             // As it begins: all the way from the press (a drag is one only after a few points).
@@ -213,12 +222,23 @@ pub(crate) fn scrub(ui: &Ui, id: Id, response: &Response, value: Option<f64>, st
             if notice != last_speed && !(last_speed.is_empty() && speed == 1.0) {
                 ui.data_mut(|d| d.insert_temp(scrub_notice_id(), notice));
             }
-            ui.data_mut(|d| d.insert_temp(scrub_id, (v0, amount, notice, rise)));
+            ui.data_mut(|d| d.insert_temp(scrub_id, (v0, amount, notice, rise, mixed)));
         }
         let quantum = if alt { step * 0.1 } else { step };
-        return Some(FieldEdit::Scrub(scrubbed(v0, amount, quantum), response.drag_stopped()));
+        return Some((FieldEdit::Scrub(scrubbed(v0, amount, quantum), response.drag_stopped()), mixed));
     }
     None
+}
+
+/// A number field's scrub: by its label, or by the field itself (`field`, while Alt makes the drag
+/// a scrub there, so it is not the fine rate). With no single value ("Mixed") each layer moves by
+/// the scrubbed amount from its own.
+fn field_scrub(ui: &Ui, id: Id, lead: &Response, field: Option<&Response>, value: Option<f64>, step: f64) -> Option<Edit> {
+    let (edit, mixed) = scrub_mixed(ui, id, lead, value, step, true).or_else(|| field.and_then(|f| scrub_mixed(ui, id, f, value, step, false)))?;
+    Some(match edit {
+        FieldEdit::Scrub(by, done) if mixed => Edit::EachScrub(by, done),
+        e => Edit::All(e),
+    })
 }
 
 pub(crate) fn fmt_num(v: f64) -> String {
@@ -227,6 +247,17 @@ pub(crate) fn fmt_num(v: f64) -> String {
     }
     let r = (v * 100.0).round() / 100.0;
     if (r - r.round()).abs() < 1e-9 { format!("{}", r.round() as i64) } else { format!("{r}") }
+}
+
+/// [`fmt_num`] as language `code` writes it (a decimal comma in German or French). A number field
+/// reads either separator back ([`parse`]), so editing it keeps the value.
+pub(crate) fn fmt_num_in(v: f64, code: &str) -> String {
+    crate::i18n::local_numbers_in(&fmt_num(v), code)
+}
+
+/// [`fmt_num_in`] the language the UI shows: how number fields show their values.
+pub(crate) fn fmt_num_local(v: f64) -> String {
+    fmt_num_in(v, crate::i18n::current_code())
 }
 
 /// What a number field's variable button did.
@@ -251,6 +282,24 @@ pub fn request_edit(ui: &Ui, id: Id) {
         d.remove::<String>(id.with("editing"));
         d.insert_temp(id.with("beginedit"), true);
     });
+}
+
+/// Ask the number field whose editor is `editor` (the widget with the keyboard while it is edited)
+/// to open for typing this frame only: a field that had the keyboard before a presentation came to
+/// the front. A field not drawn this frame (its panel hidden) ignores the request when it shows.
+pub fn reopen_editor(ctx: &egui::Context, editor: Id) {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| d.insert_temp(editor.with("reopen"), frame));
+}
+
+/// Whether number field `id` was asked to open this frame ([`request_edit`], [`reopen_editor`]).
+/// Either request is spent by reading it.
+fn edit_requested(ui: &Ui, id: Id) -> bool {
+    let frame = ui.ctx().cumulative_frame_nr();
+    ui.data_mut(|d| {
+        let asked = d.remove_temp::<bool>(id.with("beginedit")).unwrap_or(false);
+        asked || d.remove_temp::<u64>(id.with("te").with("reopen")) == Some(frame)
+    })
 }
 
 /// Whether the edit of number field `id` began with a Cmd/Ctrl-click. A padding field edited
@@ -363,7 +412,7 @@ fn sync_field_owner(ui: &mut Ui, id: Id, current_val: Option<f64>) -> (Option<St
         && let Some(text) = editing.as_mut()
         && ui.data(|d| d.get_temp::<String>(kept_id)).as_deref() == Some(text.as_str())
     {
-        let shown = fmt_num(c);
+        let shown = fmt_num_local(c);
         ui.data_mut(|d| {
             d.insert_temp(owner_val_id, current_val);
             d.remove::<bool>(id.with("edited"));
@@ -525,11 +574,8 @@ fn number_field_impl(
     if lead_resp.hovered() || lead_resp.dragged() || (alt_now && editing.is_none() && field_resp.hovered()) || (alt_scrub && field_resp.dragged()) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
     }
-    // On the field, Alt is what makes the drag a scrub, so it is not the fine rate there.
-    if let Some(edit) =
-        scrub(ui, id, &lead_resp, value, step, true).or_else(|| alt_scrub.then(|| scrub(ui, id, &field_resp, value, step, false)).flatten())
-    {
-        out = Some(Edit::All(edit));
+    if let Some(edit) = field_scrub(ui, id, &lead_resp, alt_scrub.then_some(&field_resp), value, step) {
+        out = Some(edit);
     }
     let (key_step, key_big) = key_steps(ui.ctx(), suffix, step);
     // The keyboard is on the field (also in a window that isn't in front: keys reach one only
@@ -577,7 +623,7 @@ fn number_field_impl(
     }
     // Typing on a field the keyboard reached (Tab) edits it: the editor takes the typed text.
     let typed_now = editing.is_none() && on_field && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_))));
-    let requested = ui.data_mut(|d| d.remove_temp::<bool>(id.with("beginedit"))).unwrap_or(false);
+    let requested = edit_requested(ui, id);
     let started = editing.is_none() && ((field_resp.clicked() && !alt_now) || typed_now || requested);
     // The text the field would commit to no effect: what it showed when the edit began, or the
     // value the arrows last stepped it to.
@@ -589,13 +635,13 @@ fn number_field_impl(
     let (cmd_pressed, any_down) = ui.input(|i| (field_resp.is_pointer_button_down_on() && i.modifiers.command, i.pointer.any_down()));
     ui.data_mut(|d| d.insert_temp(cmd_press_id, cmd_pressed || (cmd_held_before && any_down)));
     if started {
-        editing = Some(if typed_now { String::new() } else { value.map(fmt_num).unwrap_or_default() });
+        editing = Some(if typed_now { String::new() } else { value.map(fmt_num_local).unwrap_or_default() });
         // Whether Cmd/Ctrl was held on the click that began the edit: a padding field then sets
         // every side ([`edit_began_with_command`]). The flag lives as long as the edit.
         let with_command = !typed_now && (cmd_pressed || cmd_held_before || ui.input(|i| i.modifiers.command));
         ui.data_mut(|d| {
             d.insert_temp(editing_id, editing.clone().unwrap_or_default());
-            d.insert_temp(kept_id, value.map(fmt_num).unwrap_or_default());
+            d.insert_temp(kept_id, value.map(fmt_num_local).unwrap_or_default());
             if let Some(ref s) = cur_snap {
                 d.insert_temp(owner_id, s.clone());
             }
@@ -647,7 +693,7 @@ fn number_field_impl(
                 match typed(&text) {
                     Some(Edit::All(FieldEdit::Set(v))) => {
                         let nv = stepped(v, 1.0, by);
-                        text = fmt_num(nv);
+                        text = fmt_num_local(nv);
                         // The stepped value stays selected: typing replaces it.
                         ui.data_mut(|d| {
                             d.insert_temp(kept_id, text.clone());
@@ -688,7 +734,7 @@ fn number_field_impl(
         }
         None => {
             let s = match value {
-                Some(v) => format!("{}{}", fmt_num(v), suffix),
+                Some(v) => format!("{}{}", fmt_num_local(v), suffix),
                 None => empty.text().to_string(),
             };
             let col = if value.is_some() { t.text } else { t.text_secondary };
@@ -918,6 +964,11 @@ fn text_field_in(ui: &mut Ui, id: Id, value: &str, rect: Rect, placeholder: &str
 /// editor is more than a line of text, and in a box of one line's height the text hangs below the
 /// middle (#1703).
 pub(crate) fn field_editor(ui: &mut Ui, rect: Rect, id: Id, text: &mut String, hint: &str, password: bool) -> Response {
+    field_editor_aligned(ui, rect, id, text, hint, password, Align2::LEFT_CENTER)
+}
+
+/// [`field_editor`] with its text (and hint) at `align`.
+fn field_editor_aligned(ui: &mut Ui, rect: Rect, id: Id, text: &mut String, hint: &str, password: bool, align: Align2) -> Response {
     let t = Tokens::get(ui.ctx());
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(8.0, 0.0))));
     let r = child.add(
@@ -925,7 +976,7 @@ pub(crate) fn field_editor(ui: &mut Ui, rect: Rect, id: Id, text: &mut String, h
             .id(id)
             .frame(egui::Frame::NONE)
             .password(password)
-            .align(Align2::LEFT_CENTER)
+            .align(align)
             .font(regular(11.0))
             .hint_text(egui::RichText::new(hint).font(regular(11.0)).color(t.text_tertiary))
             .desired_width(rect.width() - 16.0)
@@ -936,12 +987,17 @@ pub(crate) fn field_editor(ui: &mut Ui, rect: Rect, id: Id, text: &mut String, h
 }
 
 /// A search field's look in `field`: its background, a magnifier and the editor after it; the
-/// accent outline while it has the keyboard.
+/// accent outline while it has the keyboard. Mirrored (right to left), the magnifier is at the
+/// field's right end and the text reads from there.
 pub(crate) fn search_box(ui: &mut Ui, field: Rect, id: Id, text: &mut String, hint: &str) -> Response {
     let t = Tokens::get(ui.ctx());
+    let rtl = rtl(ui);
     ui.painter().rect_filled(field, CornerRadius::same(5), t.field);
-    icons::paint(ui.painter(), Rect::from_center_size(pos2(field.min.x + 12.0, field.center().y), vec2(12.0, 12.0)), Icon::Search, t.icon_secondary);
-    let r = field_editor(ui, Rect::from_min_max(pos2(field.min.x + 16.0, field.min.y), field.max), id, text, hint, false);
+    let glass = Rect::from_center_size(pos2(flip_x(rtl, field, field.min.x + 12.0), field.center().y), vec2(12.0, 12.0));
+    icons::paint(ui.painter(), glass, Icon::Search, t.icon_secondary);
+    let editor = flip_rect(rtl, field, Rect::from_min_max(pos2(field.min.x + 16.0, field.min.y), field.max));
+    let align = if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
+    let r = field_editor_aligned(ui, editor, id, text, hint, false, align);
     if r.has_focus() {
         ui.painter().rect_stroke(field, CornerRadius::same(5), Stroke::new(1.0, crate::theme::ACCENT), egui::StrokeKind::Inside);
     }
@@ -1072,16 +1128,30 @@ pub fn dropdown(ui: &mut Ui, label: &str, width: f32, lead: Option<Icon>) -> Res
 
 /// [`dropdown`] with an icon or a colour dot before the label.
 pub fn dropdown_lead(ui: &mut Ui, label: &str, width: f32, lead: Option<DropLead>) -> Response {
+    dropdown_in(ui, label, width, lead, false)
+}
+
+/// [`dropdown`] laid out from the start edge inside too: mirrored (a right-to-left UI), its icon and
+/// label read from the right and its chevron is on the left; otherwise it is a [`dropdown`].
+pub fn start_dropdown(ui: &mut Ui, label: &str, width: f32, lead: Option<Icon>) -> Response {
+    let rtl = rtl(ui);
+    dropdown_in(ui, label, width, lead.map(DropLead::Icon), rtl)
+}
+
+/// A dropdown, its inside mirrored when `rtl`.
+fn dropdown_in(ui: &mut Ui, label: &str, width: f32, lead: Option<DropLead>, rtl: bool) -> Response {
     let t = Tokens::get(ui.ctx());
-    let (rect, resp) = dropdown_frame(ui, label, width);
+    let (rect, resp) = dropdown_frame(ui, label, width, rtl);
+    // Laid out from the left, each x mirrored across the field when `rtl`.
     let mut x = rect.min.x + 8.0;
     match lead {
         Some(DropLead::Icon(i)) => {
-            icons::paint(ui.painter(), Rect::from_center_size(pos2(x + 6.0, rect.center().y), vec2(14.0, 14.0)), i, t.icon_secondary);
+            let at = pos2(flip_x(rtl, rect, x + 6.0), rect.center().y);
+            icons::paint(ui.painter(), Rect::from_center_size(at, vec2(14.0, 14.0)), i, t.icon_secondary);
             x += 18.0;
         }
         Some(DropLead::Dot(c)) => {
-            ui.painter().circle_filled(pos2(x + 5.0, rect.center().y), 4.5, c);
+            ui.painter().circle_filled(pos2(flip_x(rtl, rect, x + 5.0), rect.center().y), 4.5, c);
             x += 16.0;
         }
         None => {}
@@ -1090,7 +1160,8 @@ pub fn dropdown_lead(ui: &mut Ui, label: &str, width: f32, lead: Option<DropLead
     // a long translation) ends with an ellipsis and shows in full on hover.
     let shown = elide(ui, label, rect.max.x - x - 20.0);
     let galley = ui.painter().layout_no_wrap(shown.clone(), regular(11.0), t.text);
-    ui.painter().galley(pos2(x, rect.center().y - galley.size().y / 2.0), galley, t.text);
+    let gx = if rtl { flip_x(true, rect, x) - galley.size().x } else { x };
+    ui.painter().galley(pos2(gx, rect.center().y - galley.size().y / 2.0), galley, t.text);
     if shown != label { resp.on_hover_text(label) } else { resp }
 }
 
@@ -1098,13 +1169,14 @@ pub fn dropdown_lead(ui: &mut Ui, label: &str, width: f32, lead: Option<DropLead
 /// `art` gets the whole label area, so nothing is drawn over it. `label` stays its accessible name
 /// and shows on hover.
 pub fn dropdown_art(ui: &mut Ui, label: &str, width: f32, art: impl FnOnce(&egui::Painter, Rect)) -> Response {
-    let (rect, resp) = dropdown_frame(ui, label, width);
+    let (rect, resp) = dropdown_frame(ui, label, width, false);
     art(ui.painter(), Rect::from_min_max(pos2(rect.min.x + 8.0, rect.center().y - 5.0), pos2(rect.max.x - 20.0, rect.center().y + 5.0)));
     resp.on_hover_text(label)
 }
 
-/// A dropdown's field, hover border and chevron, named `label`; the caller fills the label area.
-fn dropdown_frame(ui: &mut Ui, label: &str, width: f32) -> (Rect, Response) {
+/// A dropdown's field, hover border and chevron (on the left when `rtl`), named `label`; the
+/// caller fills the label area.
+fn dropdown_frame(ui: &mut Ui, label: &str, width: f32, rtl: bool) -> (Rect, Response) {
     let t = Tokens::get(ui.ctx());
     let (rect, resp) = ui.allocate_exact_size(vec2(width, FIELD_H), Sense::click());
     a11y::combo(&resp, "", label, a11y::menu_open(&resp));
@@ -1112,7 +1184,8 @@ fn dropdown_frame(ui: &mut Ui, label: &str, width: f32) -> (Rect, Response) {
     if resp.hovered() {
         ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, t.field_hover_border), StrokeKind::Inside);
     }
-    icons::paint(ui.painter(), Rect::from_center_size(pos2(rect.max.x - 10.0, rect.center().y), vec2(12.0, 12.0)), Icon::Chevron, t.icon_secondary);
+    let chevron = pos2(flip_x(rtl, rect, rect.max.x - 10.0), rect.center().y);
+    icons::paint(ui.painter(), Rect::from_center_size(chevron, vec2(12.0, 12.0)), Icon::Chevron, t.icon_secondary);
     (rect, resp)
 }
 
@@ -1157,8 +1230,20 @@ fn elide_with(ui: &Ui, s: &str, max_w: f32, font: egui::FontId, shortened: impl 
 
 /// A row of icon buttons; returns the index clicked.
 pub fn segmented(ui: &mut Ui, items: &[(Icon, &str)], active: Option<usize>, cell: f32) -> Option<usize> {
+    segmented_in(ui, items, active, cell, false)
+}
+
+/// [`segmented`] running from the start edge: mirrored (a right-to-left UI), the first item is at
+/// the right end. The items keep their order and indices, so they are read and tabbed through
+/// first to last either way.
+pub fn start_segmented(ui: &mut Ui, items: &[(Icon, &str)], active: Option<usize>, cell: f32) -> Option<usize> {
+    let rtl = rtl(ui);
+    segmented_in(ui, items, active, cell, rtl)
+}
+
+fn segmented_in(ui: &mut Ui, items: &[(Icon, &str)], active: Option<usize>, cell: f32, rtl: bool) -> Option<usize> {
     let names: Vec<&str> = items.iter().map(|(_, tip)| *tip).collect();
-    segments(ui, &names, active, cell, true, |ui, r, i, on, t| {
+    segments(ui, &names, active, cell, true, rtl, |ui, r, i, on, t| {
         if let Some((icon, _)) = items.get(i) {
             icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(14.0, 14.0)), *icon, if on { t.icon } else { t.icon_secondary });
         }
@@ -1168,8 +1253,18 @@ pub fn segmented(ui: &mut Ui, items: &[(Icon, &str)], active: Option<usize>, cel
 /// A choice between a few labelled options across the available width (the active one raised);
 /// returns the index clicked. A label too long for its cell ends with an ellipsis.
 pub fn segmented_text(ui: &mut Ui, labels: &[&str], active: usize) -> Option<usize> {
+    segmented_text_in(ui, labels, active, false)
+}
+
+/// [`segmented_text`] running from the start edge, as [`start_segmented`].
+pub fn start_segmented_text(ui: &mut Ui, labels: &[&str], active: usize) -> Option<usize> {
+    let rtl = rtl(ui);
+    segmented_text_in(ui, labels, active, rtl)
+}
+
+fn segmented_text_in(ui: &mut Ui, labels: &[&str], active: usize, rtl: bool) -> Option<usize> {
     let cell = (ui.available_width() / labels.len().max(1) as f32).floor();
-    segments(ui, labels, Some(active), cell, false, |ui, r, i, on, t| {
+    segments(ui, labels, Some(active), cell, false, rtl, |ui, r, i, on, t| {
         let label = labels.get(i).copied().unwrap_or_default();
         let font = if on { semibold(11.0) } else { regular(11.0) };
         let shown = elide_font(ui, label, r.width() - 12.0, font.clone());
@@ -1178,13 +1273,15 @@ pub fn segmented_text(ui: &mut Ui, labels: &[&str], active: usize) -> Option<usi
 }
 
 /// The cells of a segmented control, each `cell` wide and named by `names` (shown on hover when
-/// `tips`), drawn by `paint(ui, cell, index, active, tokens)`; returns the index clicked.
+/// `tips`), drawn by `paint(ui, cell, index, active, tokens)`; returns the index clicked. When
+/// `rtl`, the first cell is at the right end; cells are still added first to last.
 fn segments(
     ui: &mut Ui,
     names: &[&str],
     active: Option<usize>,
     cell: f32,
     tips: bool,
+    rtl: bool,
     paint: impl Fn(&Ui, Rect, usize, bool, &Tokens),
 ) -> Option<usize> {
     let t = Tokens::get(ui.ctx());
@@ -1193,7 +1290,7 @@ fn segments(
     ui.painter().rect_filled(rect, CornerRadius::same(5), t.field);
     let mut out = None;
     for (i, name) in names.iter().enumerate() {
-        let r = Rect::from_min_size(pos2(rect.min.x + i as f32 * cell, rect.min.y), vec2(cell, FIELD_H));
+        let r = flip_rect(rtl, rect, Rect::from_min_size(pos2(rect.min.x + i as f32 * cell, rect.min.y), vec2(cell, FIELD_H)));
         let mut resp = ui.interact(r, ui.scope_id().with(("seg", i, *name)), Sense::click());
         if tips {
             resp = resp.on_hover_text(*name);
@@ -1255,6 +1352,32 @@ pub fn flip_x(rtl: bool, within: Rect, x: f32) -> f32 {
 /// `r` mirrored inside `within` when `rtl` (see [`flip_x`]).
 pub fn flip_rect(rtl: bool, within: Rect, r: Rect) -> Rect {
     if rtl { Rect::from_x_y_ranges(flip_x(true, within, r.max.x)..=flip_x(true, within, r.min.x), r.y_range()) } else { r }
+}
+
+/// Text anchored at its start edge: its left, or its right when `rtl`.
+pub fn start_align(rtl: bool) -> Align2 {
+    if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER }
+}
+
+/// A row of controls `inset` in from the start edge, running from it: `ui.horizontal` from the
+/// left, or from right to left when mirrored.
+pub fn start_row<R>(ui: &mut Ui, inset: f32, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    let body = |ui: &mut Ui| {
+        ui.add_space(inset);
+        add(ui)
+    };
+    if rtl(ui) {
+        let size = vec2(ui.available_size_before_wrap().x, ui.spacing().interact_size.y);
+        ui.allocate_ui_with_layout(size, egui::Layout::right_to_left(egui::Align::Center), body)
+    } else {
+        ui.horizontal(body)
+    }
+}
+
+/// `add` (a label, a caption) in a top-down `ui`, at its start edge: as it is on the left, or on
+/// the right when mirrored.
+pub fn at_start<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    if rtl(ui) { ui.with_layout(egui::Layout::top_down(egui::Align::Max), add).inner } else { add(ui) }
 }
 
 /// A section header ("Fill", "Stroke"…) with optional right-side icon buttons; returns which

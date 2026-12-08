@@ -347,10 +347,62 @@ impl Session {
         }
     }
 
+    /// The server of live session `session` says the team library its document enables as
+    /// `library` (its id) was published at `version`: when that is newer than the one fetched, it
+    /// is fetched now in the background, as the Assets panel's next check would ("Library updates
+    /// available" follows), instead of waiting for that check. Like the checks, only libraries you
+    /// added or checked are asked (#1097). Servers from before the notice never send it: the checks
+    /// still find their updates.
+    pub(crate) fn library_published(&mut self, session: crate::live::SessionId, library: &str, version: u64) {
+        let Some(uid) = self.live.get(session).and_then(|l| l.doc_uid) else { return };
+        let Some(doc) = self.docs.iter().find(|d| d.uid == uid).map(|d| d.doc.clone()) else { return };
+        let newer = |path: &str| match self.libraries.cached(path) {
+            Some(Ok(lib)) => lib.manifest.version < version,
+            _ => true,
+        };
+        let jobs: Vec<(String, LibraryReq)> = doc
+            .libraries
+            .enabled
+            .iter()
+            .filter(|l| l.id == library && is_server_link(&l.path) && self.library_allowed(&l.path) && newer(&l.path))
+            .map(|l| {
+                let have = match self.libraries.cached(&l.path) {
+                    Some(Ok(lib)) => Some(lib.manifest.version),
+                    _ => None,
+                };
+                (l.path.clone(), LibraryReq::Fetch { have, usage: Some(usage(&doc, &l.id)) })
+            })
+            .collect();
+        // Confined to automation roots, nothing reaches a server (#1095).
+        if jobs.is_empty() || crate::file_access::network_refused().is_some() {
+            return;
+        }
+        let waiting = &mut self.live.library_notices;
+        waiting.retain(|(link, _)| !jobs.iter().any(|(l, _)| l == link));
+        waiting.extend(jobs);
+        self.library_notices_due();
+    }
+
+    /// Send the fetches notices asked for, unless an earlier check is still out (then they wait
+    /// for the next call: [`live_poll`](Self::live_poll) makes one every frame).
+    pub(crate) fn library_notices_due(&mut self) {
+        if self.live.library_notices.is_empty() {
+            return;
+        }
+        let jobs = self.live.library_notices.clone();
+        let sent = self.live.link().is_none_or(|net| net.library_background(jobs));
+        if sent {
+            self.live.library_notices.clear();
+        }
+    }
+
     /// A background library request was answered: a newer library replaces the one shown ("Library
     /// updates available" follows).
     pub(crate) fn library_answer(&mut self, link: &str, reply: std::result::Result<LibraryReply, String>) {
-        let _ = self.take_library(link, reply);
+        // Neither the link (it may carry a token) nor the error text (it may repeat the link) is logged.
+        if self.take_library(link, reply).is_err() {
+            log::info!("team library: background request failed");
+        }
     }
 
     /// Take the answer to a fetch of the team library behind `link` into the cache. While the
