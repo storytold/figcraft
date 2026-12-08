@@ -37,6 +37,7 @@ pub mod plugins_ui;
 pub mod sampled_color;
 pub mod updates_ui;
 pub mod variables_panel;
+pub mod version_compare;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -471,6 +472,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     crate::variables_panel::show(app, ctx);
     crate::dev_compare::show(app, ctx);
     crate::branch_ui::show(app, ctx);
+    crate::version_compare::show(app, ctx);
     if app.ui.export_preview {
         export_dialog(app, ctx);
     }

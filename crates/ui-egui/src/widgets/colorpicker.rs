@@ -910,8 +910,10 @@ fn blend_row(ui: &mut Ui, app: &mut FigApp, target: &PickerTarget, paint: &mut P
     });
 }
 
-/// The image paint's scale mode, rotation, colour profile, presets and filter sliders.
+/// A video's play, scrub and time controls, then the image paint's scale mode, rotation, colour
+/// profile, presets and filter sliders.
 fn image_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &mut Paint, mut img: ImagePaint, t: &Tokens) {
+    super::video_fill::controls(app, ui, target, &img, t);
     widgets::start_row(ui, 16.0, |ui| {
         let resp = widgets::start_dropdown(ui, tr(&format!("{:?}", img.scale_mode)), 100.0, None);
         crate::right::menu_popup(&resp).show(|ui| {
@@ -1130,6 +1132,13 @@ pub fn window_id() -> Id {
 /// gradient-stop edits live, positioned beside a plugin field when applicable.
 /// An image-adjustment picker follows a single newly selected image layer instead of closing.
 pub fn show(app: &mut FigApp, ctx: &egui::Context) {
+    // A video preview lasts while the picker draws its controls.
+    super::video_fill::begin(app);
+    show_picker(app, ctx);
+    super::video_fill::end_unseen(app, ctx);
+}
+
+fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
     if app.ui.picker.is_none() {
         // A colour sampled for a picker that has closed has no paint to go to.
         app.session.tool.picked = None;

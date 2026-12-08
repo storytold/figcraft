@@ -73,6 +73,44 @@ fn the_context_menu_offers_go_to_main_for_an_instance() {
 }
 
 #[test]
+fn return_to_instance_shows_after_go_to_main_and_goes_back() {
+    // After Go to main component a button above the toolbar goes back to the instance; it is
+    // gone once something else is selected.
+    let mut s = Session::new();
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 100, "height": 60, "name": "Button"})).unwrap());
+    let comp = id(&s.execute("component.create", &json!({"ids": [f]})).unwrap());
+    let inst = id(&s.execute("instance.create", &json!({"component": comp, "x": 0, "y": 400})).unwrap());
+    let mut u = Ui::new(s);
+    u.frame(vec![]);
+    assert!(!has_text(&flat(&u.frame_output(vec![]).shapes), "Return to instance"), "not before Go to main component");
+    u.app.run("component.goToMain", json!({"id": inst}));
+    u.frame(vec![]);
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    let at = text_center(&shapes, "Return to instance");
+    u.button(at, true);
+    u.button(at, false);
+    assert_eq!(u.app.session.ds().unwrap().selection, vec![inst], "the instance is selected again");
+    u.frame(vec![]);
+    assert!(!has_text(&flat(&u.frame_output(vec![]).shapes), "Return to instance"), "gone once used");
+
+    u.app.run("component.goToMain", json!({"id": inst}));
+    u.app.run("select.set", json!({"ids": [inst]}));
+    u.frame(vec![]);
+    assert!(!has_text(&flat(&u.frame_output(vec![]).shapes), "Return to instance"), "gone once something else is selected");
+
+    // Going Home and back to the file, the main still selected, doesn't bring it back.
+    u.app.run("component.goToMain", json!({"id": inst}));
+    u.frame(vec![]);
+    assert!(has_text(&flat(&u.frame_output(vec![]).shapes), "Return to instance"));
+    u.app.ui.home = true;
+    u.frame(vec![]);
+    u.app.ui.home = false;
+    u.frame(vec![]);
+    assert_eq!(u.app.session.ds().unwrap().selection, vec![comp], "the main is still selected");
+    assert!(!has_text(&flat(&u.frame_output(vec![]).shapes), "Return to instance"), "gone once Home was shown");
+}
+
+#[test]
 fn the_context_menu_leaves_out_create_component_for_a_component_or_set() {
     // A component, component set or variant has nothing to create (#892); a plain layer still does.
     let mut s = Session::new();

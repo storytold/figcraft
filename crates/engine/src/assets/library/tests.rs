@@ -437,6 +437,17 @@ fn going_to_a_library_main_opens_the_library_file() {
     assert_eq!((ds.view.vw, ds.view.vh), (900.0, 500.0), "the canvas it opens on is the one shown, so the fit stands");
     let shown = ds.doc.world_bounds(k.card).unwrap().center();
     assert_eq!((ds.view.cx, ds.view.cy), (shown.x, shown.y));
+    // Return to instance brings the file the instance is in back to the front, on the instance,
+    // fitted to the canvas as it is now (the window was resized while the library was shown).
+    s.ds_mut().unwrap().view.vw = 1300.0;
+    s.ds_mut().unwrap().view.vh = 760.0;
+    let r = ex(&mut s, "component.returnToInstance", json!({}));
+    assert_eq!((id_of(&r["id"]), r["index"].as_u64(), s.active), (Some(card), Some(0), 0), "{r}");
+    let ds = s.ds().unwrap();
+    assert_eq!(ds.selection, vec![card]);
+    assert_eq!((ds.view.vw, ds.view.vh), (1300.0, 760.0), "the canvas it returns on is the one shown");
+    let shown = ds.doc.world_bounds(card).unwrap().center();
+    assert_eq!((ds.view.cx, ds.view.cy), (shown.x, shown.y));
 
     for (layer, main) in [(nested_button, k.button), (chip, chips[1])] {
         let r = go_to_main(&mut s, layer);

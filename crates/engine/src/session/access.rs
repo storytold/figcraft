@@ -97,6 +97,8 @@ impl Session {
         // A table cell picked with a click lasts only while the selection stays put.
         if moved {
             self.tool.table_cell = None;
+            // Selecting something else on the canvas (no command runs) ends the way back too.
+            self.drop_return_point_on_reselect();
         }
     }
 

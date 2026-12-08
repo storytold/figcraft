@@ -474,6 +474,8 @@ mod vector_tail_ui_tests;
 #[cfg(test)]
 mod vectorize_menu_tests;
 #[cfg(test)]
+mod version_compare_ui_tests;
+#[cfg(test)]
 mod video_layer_icon_tests;
 #[cfg(test)]
 mod view_only_tests;
@@ -515,6 +517,7 @@ pub use dialogs::plugins_ui;
 pub use dialogs::sampled_color;
 pub use dialogs::updates_ui;
 pub use dialogs::variables_panel;
+pub use dialogs::version_compare;
 pub use home::home_recents;
 pub use home::online;
 pub use panels::assets_panel;
@@ -718,6 +721,8 @@ pub struct UiState {
     /// Crop mode (`image.crop`): the layer and the index of the image fill whose crop handles
     /// show on the canvas until Enter, Escape or a click outside the image.
     pub crop: Option<(NodeId, usize)>,
+    /// The fill picker's preview of a video fill (play, pause, scrub), drawn on the canvas only.
+    pub(crate) video_preview: Option<widgets::video_fill::VideoPreview>,
     /// The colour picker's popover while it is open (its place survives a drag).
     pub picker_popover: Option<popover::Popover>,
     /// The control that opened the picker, refreshed every frame it is drawn (the panel scrolls):
@@ -832,6 +837,8 @@ pub struct UiState {
     pub versions: versions::VersionUi,
     /// The branch review dialog, while open.
     pub branch_review: Option<branch_ui::ReviewView>,
+    /// The window comparing two versions of the file, while open.
+    pub version_compare: Option<version_compare::CompareView>,
     /// Dev Mode: annotations on the canvas and the ready-for-dev list.
     pub dev: dev_mode::DevUi,
 
@@ -960,6 +967,7 @@ impl Default for UiState {
             picker: None,
             picker_context: None,
             crop: None,
+            video_preview: None,
             picker_popover: None,
             picker_button: None,
             picker_button_id: None,
@@ -1020,6 +1028,7 @@ impl Default for UiState {
             comments: comments::CommentUi::default(),
             versions: versions::VersionUi::default(),
             branch_review: None,
+            version_compare: None,
             dev: dev_mode::DevUi::default(),
 
             last_copy: None,

@@ -305,12 +305,18 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Option<Pos2>, hovered: 
                     drag.moved |= p.distance(drag.start) >= 3.0;
                     // Hit original slots, never the moving preview: otherwise a stationary
                     // pointer could alternate between two permutations on successive frames.
+                    // The slot under the pointer wins, else the nearest centre, as cells of an
+                    // irregular grid can be far larger than their neighbours.
+                    let under = |b: &figcraft_geom::Rect| Rect::from_two_pos(app.to_screen(b.x0, b.y0), app.to_screen(b.x1, b.y1)).contains(p);
                     let nearest = layout
                         .slots
                         .iter()
-                        .min_by(|a, b| {
-                            let center = |b: figcraft_geom::Rect| app.to_screen((b.x0 + b.x1) * 0.5, (b.y0 + b.y1) * 0.5);
-                            center(a.1).distance_sq(p).total_cmp(&center(b.1).distance_sq(p))
+                        .find(|(_, b)| under(b))
+                        .or_else(|| {
+                            layout.slots.iter().min_by(|a, b| {
+                                let center = |b: figcraft_geom::Rect| app.to_screen((b.x0 + b.x1) * 0.5, (b.y0 + b.y1) * 0.5);
+                                center(a.1).distance_sq(p).total_cmp(&center(b.1).distance_sq(p))
+                            })
                         })
                         .map(|(id, _)| *id)
                         .unwrap_or(*source);
