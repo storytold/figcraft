@@ -73,12 +73,35 @@ pub fn keys(app: &mut FigApp, ctx: &egui::Context) {
     }
 }
 
-/// `doc`'s rendering of frame `frame`, the layers of `cmp` in it outlined: in the older document
-/// what was removed, in the newer one what was added or changed.
-fn shot(ctx: &egui::Context, doc: &Document, frame: NodeId, cmp: &Comparison, old: bool) -> Option<Shot> {
-    doc.node(frame)?;
-    let marks = cmp.changes.iter().filter(|c| (c.change == ChangeKind::Removed) == old).map(|c| (c.id, c.change));
-    Shot::new(ctx, doc, frame, marks.filter(|(id, _)| *id != frame && frame_of(doc, *id) == Some(frame)))
+/// What the images show for changed layer `id`: the whole page when it is a page, else the
+/// top-level layer it is in (in the newer document `b`, or else the older `a`).
+fn subject(a: &Document, b: &Document, id: NodeId) -> Option<NodeId> {
+    if [a, b].iter().any(|d| d.node(id).is_some_and(figcraft_doc::Node::is_page)) {
+        return Some(id);
+    }
+    frame_of(b, id).or_else(|| frame_of(a, id))
+}
+
+/// Layer `id` is in `subject` (and isn't it).
+fn inside(doc: &Document, id: NodeId, subject: NodeId) -> bool {
+    let mut cur = id;
+    for _ in 0..10_000 {
+        match doc.node(cur).and_then(|n| n.parent) {
+            Some(p) if p == subject => return true,
+            Some(p) => cur = p,
+            None => return false,
+        }
+    }
+    false
+}
+
+/// `doc`'s rendering of `subject` (a top-level layer or a page), the layers of `cmp` in it
+/// outlined: in the older document what was removed, in the newer one what was added or changed.
+/// `None` when `doc` doesn't have it, or it draws nothing.
+fn shot(ctx: &egui::Context, doc: &Document, subject: NodeId, cmp: &Comparison, old: bool) -> Option<Shot> {
+    doc.node(subject)?;
+    let marks = cmp.changes.iter().filter(|c| c.depth > 0 && (c.change == ChangeKind::Removed) == old && inside(doc, c.id, subject));
+    Shot::new(ctx, doc, subject, marks.map(|c| (c.id, c.change)))
 }
 
 /// The compare window, while open.
@@ -110,12 +133,13 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         view.cache = Some(Cached { from: view.from.clone(), to: view.to.clone(), docs, cmp, shots: None });
     }
     let Some(cache) = view.cache.as_mut() else { return };
-    // The frame to show: the chosen layer's, else the first changed one's.
+    // What to show: the chosen layer's frame (or page), else the first changed layer's, else the
+    // first added or removed page.
     if let (Some([a, b]), Some(cmp)) = (&cache.docs, &cache.cmp) {
-        let target = view.selected.or_else(|| cmp.changes.iter().find(|c| c.depth > 0).map(|c| c.id));
-        let frame = target.and_then(|id| frame_of(b, id).or_else(|| frame_of(a, id)));
-        if cache.shots.as_ref().map(|s| s.0) != frame {
-            cache.shots = frame.map(|f| (f, shot(ctx, a, f, cmp, true), shot(ctx, b, f, cmp, false)));
+        let target = view.selected.or_else(|| cmp.changes.iter().find(|c| c.depth > 0).or(cmp.changes.first()).map(|c| c.id));
+        let shown = target.and_then(|id| subject(a, b, id));
+        if cache.shots.as_ref().map(|s| s.0) != shown {
+            cache.shots = shown.map(|f| (f, shot(ctx, a, f, cmp, true), shot(ctx, b, f, cmp, false)));
         }
     }
     let name_of = |side: &Option<String>| match side {
@@ -148,12 +172,12 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
                 let (r, _) = ui.allocate_exact_size(vec2(size.x - LIST_W - 1.0, body_h), Sense::hover());
                 match cache.shots.as_ref() {
                     _ if cache.cmp.is_none() => dev_compare::message(ui, &t, r, tr("This version can't be read.")),
-                    Some((_, Some(a), Some(b))) => {
-                        dev_compare::images(ui, &t, r, [(a, &from_name), (b, &to_name)], view.mode, &mut view.split, view.hovered)
+                    // A layer or page only one version has shows beside (or under) an empty side.
+                    Some((_, a, b)) if a.is_some() || b.is_some() => {
+                        let shots = [(a.as_ref(), from_name.as_str()), (b.as_ref(), to_name.as_str())];
+                        dev_compare::images_or_missing(ui, &t, r, shots, view.mode, &mut view.split, view.hovered);
                     }
-                    Some((_, None, Some(_))) => dev_compare::message(ui, &t, r, &trf("This frame isn't in “{name}”.", &[("name", &from_name)])),
-                    Some((_, Some(_), None)) => dev_compare::message(ui, &t, r, &trf("This frame isn't in “{name}”.", &[("name", &to_name)])),
-                    // No change in a frame (only pages, or nothing at all).
+                    // Nothing changed, or nothing that draws.
                     _ => dev_compare::message(ui, &t, r, tr("No layer changes to show.")),
                 }
                 let (line, _) = ui.allocate_exact_size(vec2(1.0, body_h), Sense::hover());
