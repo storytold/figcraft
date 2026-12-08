@@ -2213,8 +2213,6 @@ status = "draft — reviewed by a native speaker, awaiting a maintainer's approv
 "vectors without geometry are empty (export the file JSON with geometry=paths)" = "გეომეტრიის გარეშე ვექტორები ცარიელია (ფაილის JSON-ის ექსპორტი გააკეთეთ geometry=paths პარამეტრით)"
 "very long text was cut to 1,048,576 characters" = "ძალიან გრძელი ტექსტი 1 048 576 სიმბოლომდე შემოკლდა"
 "very long vector paths were skipped" = "ძალიან გრძელი ვექტორული ტრაექტორიები გამოტოვებულია"
-"video actions are not supported and were skipped" = "ვიდეოს მოქმედებები მხარდაუჭერელია და გამოტოვებულია"
-"video triggers are not supported and were skipped" = "ვიდეოს გამშვებები მხარდაუჭერელია და გამოტოვებულია"
 "yesterday" = "გუშინ"
 "{count} in it now · Changed {date}" = "ახლა მასშია: {count} · შეცვლილია: {date}"
 "{insertions} · {detachments}" = "{insertions} · {detachments}"

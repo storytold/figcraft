@@ -4,7 +4,8 @@ use super::layout::{Layout, Place, hotspots};
 use super::navigate::next_delay;
 use super::scroll::{COAST_MIN, DECAY_DRAG, DECAY_WHEEL, RUBBER_PTS, clamp_scroll, page_settings, rubber_band, scrollers_at, units_per_point};
 use super::transition::{direction_vec, lerp};
-use super::{Document, Easing, FLASH_SECS, Fling, KeyMods, NodeId, Pos2, Presenter, Rect, Scroller, Transition, Trigger, Vec2, vec2};
+use super::{Document, Easing, FLASH_SECS, Fling, Held, KeyEvent, KeyMods, NodeId, Pos2, Presenter, Rect, Scroller, Transition, Trigger, Vec2, vec2};
+use figcraft_doc::proto::Interaction;
 
 /// Keep a key the prototype used from reaching the editor's shortcuts.
 fn consume_key(ctx: &egui::Context, key: egui::Key) {
@@ -213,17 +214,185 @@ fn step_frames(p: &mut Presenter, ctx: &egui::Context, key: &egui::Key, mods: &e
     false
 }
 
-/// Controller buttons: pressed alone, anywhere on the screen, like keys. True when one fired.
-fn fire_pads(p: &mut Presenter, doc: &Document, root: NodeId, pads: &[String], now: f64) -> bool {
-    for name in pads {
-        let found = doc.subtree(root).into_iter().find_map(|id| find_trigger(doc, id, |t| t.fires_on_key(name, KeyMods::default())).map(|k| (id, k)));
-        if let Some((id, k)) = found
-            && p.fire(id, k, None, now)
+/// Controller buttons the player can't take now (no frame shows, or a link notice does): their
+/// presses and releases, new and queued, are dropped, and those held are let go of without playing
+/// their releases, so their hold times cancel (as the keyboard's do when the player loses it).
+pub(super) fn drop_pads(p: &mut Presenter) {
+    p.pads.clear();
+    p.key_queue.retain(|e| e.key.is_some());
+    p.held.retain(|h| h.key.is_some());
+}
+
+/// Fires the soonest key/gamepad press whose hold time ran out by `at` (and that its held key
+/// hasn't fired yet). True when one fired.
+fn fire_due_hold(p: &mut Presenter, doc: &Document, root: NodeId, at: f64, now: f64) -> bool {
+    let Some((i, id, k, due)) = next_hold(p, doc, root, at) else { return false };
+    if due > HOLD_SLACK {
+        return false;
+    }
+    p.held[i].fired.push((id, k));
+    p.fire(id, k, None, now)
+}
+
+/// Some slack for the player's clock adding up frame times (seconds).
+const HOLD_SLACK: f64 = 1e-6;
+
+/// The first interaction on a layer of `root` (in layer order) that `want` takes.
+fn find_key(doc: &Document, root: NodeId, want: impl Fn(&Interaction) -> bool) -> Option<(NodeId, usize)> {
+    doc.subtree(root).into_iter().find_map(|id| doc.node(id)?.interactions.iter().position(&want).map(|k| (id, k)))
+}
+
+/// Whether a layer of `root` has a key/gamepad press or release on `name` pressed with `mods`.
+fn owns_key(doc: &Document, root: NodeId, name: &str, mods: KeyMods) -> bool {
+    find_key(doc, root, |it| it.trigger.fires_on_key(name, mods) || it.trigger.fires_on_key_release(name, mods)).is_some()
+}
+
+/// Keys the prototype has a press or release on are kept from the editor's shortcuts in the frame
+/// they arrive, even when playing them waits for a later frame: those going down and up this frame
+/// (`now`), and the keyboard's repeats of one held or waiting its turn (repeats neither fire again
+/// nor restart a hold time). An arrow key the prototype uses never nudges the selection.
+/// The decision is the one the prototype keeps: an event claimed here plays on whatever shows when
+/// its turn comes, and one left to the editor never plays.
+fn claim_keys(p: &mut Presenter, ctx: &egui::Context, doc: &Document, root: NodeId, repeats: &[egui::Key], now: f64) {
+    let owned_down = |e: &KeyEvent| {
+        e.down
+            && (e.claimed
+                || e.key.is_some_and(|(k, m)| owns_key(doc, root, k.name(), KeyMods { ctrl: m.ctrl, alt: m.alt, shift: m.shift, cmd: m.mac_cmd })))
+    };
+    // Held, or going down in the queue, as the prototype's.
+    let owned: Vec<egui::Key> = p
+        .held
+        .iter()
+        .filter(|h| h.owned)
+        .filter_map(|h| h.key)
+        .chain(p.key_queue.iter().filter(|e| owned_down(e)).filter_map(|e| e.key.map(|(k, _)| k)))
+        .collect();
+    for e in p.key_queue.iter_mut().filter(|e| e.at == now) {
+        if let Some((key, _)) = e.key
+            && owned.contains(&key)
+        {
+            e.claimed = true;
+            consume_key(ctx, key);
+        }
+    }
+    for key in repeats {
+        if owned.contains(key) {
+            consume_key(ctx, *key);
+        }
+    }
+}
+
+/// The key or controller button `name` (`key`: the keyboard's) went down with `mods`: it is held
+/// from now, for hold times and its release, and a key/gamepad press on it without a hold time
+/// fires. Returns whether that fired, and whether the prototype has a press or release on it.
+fn key_down(p: &mut Presenter, doc: &Document, root: NodeId, name: &str, key: Option<egui::Key>, mods: KeyMods, now: f64) -> (bool, bool) {
+    let used = owns_key(doc, root, name, mods);
+    p.held.retain(|h| h.name != name);
+    p.held.push(Held { name: name.to_string(), key, mods, since: now, fired: Vec::new(), owned: used });
+    let now_one = find_key(doc, root, |it| it.hold_secs() <= 0.0 && it.trigger.fires_on_key(name, mods));
+    (now_one.is_some_and(|(id, k)| p.fire(id, k, None, now)), used)
+}
+
+/// The held key or controller button `name` came back up at `at`: of the key/gamepad releases on
+/// it that it was held long enough for, the one asking the longest hold fires (so a long hold
+/// doesn't also play a short one's). One the player didn't see go down, or that went down as the
+/// editor's, is let go of silently. True when one fired.
+fn key_up(p: &mut Presenter, doc: &Document, root: NodeId, name: &str, at: f64, now: f64) -> bool {
+    let Some(i) = p.held.iter().position(|h| h.name == name) else { return false };
+    let h = p.held.remove(i);
+    if !h.owned {
+        return false;
+    }
+    let held_for = at - h.since + HOLD_SLACK;
+    let mut best: Option<(NodeId, usize, f64)> = None;
+    for id in doc.subtree(root) {
+        for (k, it) in doc.node(id).map_or(&[][..], |n| &n.interactions[..]).iter().enumerate() {
+            let hold = it.hold_secs();
+            if hold <= held_for && it.trigger.fires_on_key_release(&h.name, h.mods) && best.is_none_or(|b| hold > b.2) {
+                best = Some((id, k, hold));
+            }
+        }
+    }
+    best.is_some_and(|(id, k, _)| p.fire(id, k, None, now))
+}
+
+/// The soonest key/gamepad press with a hold time that a held key hasn't fired yet: which held
+/// key, the layer and interaction, and how long until it is due (seconds; 0 or less: due). A key
+/// that went down as the editor's never times a hold, even on a frame that binds it.
+pub(super) fn next_hold(p: &Presenter, doc: &Document, root: NodeId, now: f64) -> Option<(usize, NodeId, usize, f64)> {
+    if !p.held.iter().any(|h| h.owned) {
+        return None;
+    }
+    let layers = doc.subtree(root);
+    let mut best: Option<(usize, NodeId, usize, f64)> = None;
+    for (i, h) in p.held.iter().enumerate().filter(|(_, h)| h.owned) {
+        for &id in &layers {
+            for (k, it) in doc.node(id).map_or(&[][..], |n| &n.interactions[..]).iter().enumerate() {
+                let hold = it.hold_secs();
+                if hold > 0.0 && it.trigger.fires_on_key(&h.name, h.mods) && !h.fired.contains(&(id, k)) {
+                    let due = h.since + hold - now;
+                    if best.is_none_or(|b| due < b.3) {
+                        best = Some((i, id, k, due));
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Keys and controller buttons in the order they went down and up (a key the prototype has a
+/// press or release on is its own; the player's keys take the others), then hold times: a
+/// key/gamepad press whose key has been held its hold time fires (each once per press; letting go
+/// sooner cancels it). A hold that ran out before an event fires first, even when that event lets
+/// its key go. True when one fired or the player took a key: the events after it wait for the next
+/// frame, played on what shows then and timed from when they happened.
+fn play_keys(p: &mut Presenter, ctx: &egui::Context, l: &Layout, root: NodeId, pane: bool, now: f64) -> bool {
+    let doc = &l.disp;
+    while let Some(at) = p.key_queue.first().map(|e| e.at) {
+        if fire_due_hold(p, doc, root, at, now) {
+            return true;
+        }
+        let e = p.key_queue.remove(0);
+        // A key left to the editor as it arrived, on an earlier frame: the editor has had it.
+        if !e.claimed && e.at != now {
+            continue;
+        }
+        if !e.down {
+            if key_up(p, doc, root, &e.name, e.at, now) {
+                return true;
+            }
+            continue;
+        }
+        let mods = e.key.map_or(KeyMods::default(), |(_, m)| KeyMods { ctrl: m.ctrl, alt: m.alt, shift: m.shift, cmd: m.mac_cmd });
+        let (fired, used) = key_down(p, doc, root, &e.name, e.key.map(|(k, _)| k), mods, e.at);
+        // Whose it is was decided as it arrived: a key the prototype took is its own for the whole
+        // hold, wherever it plays (a controller button always is).
+        if e.claimed
+            && let Some(h) = p.held.last_mut()
+        {
+            h.owned = true;
+        }
+        if let Some((key, _)) = e.key
+            && (fired || used)
+        {
+            // Fired, or waiting out a hold time or for its release: not the editor's.
+            consume_key(ctx, key);
+        }
+        if fired {
+            return true;
+        }
+        // A key the prototype doesn't use goes to the player's own keys in the frame it arrives;
+        // played later, the editor has already had it.
+        if let Some((key, m)) = e.key
+            && !used
+            && e.at == now
+            && (player_key(p, ctx, l, &key, &m, pane, now) || step_frames(p, ctx, &key, &m, now))
         {
             return true;
         }
     }
-    false
+    fire_due_hold(p, doc, root, now, now)
 }
 
 /// Pointer, wheel, keys and timers. `over_area`: the pointer is over the player; `keys_on`: the
@@ -240,12 +409,22 @@ pub(super) struct InputMode {
 
 pub(super) fn input(p: &mut Presenter, ctx: &egui::Context, l: &Layout, mode: InputMode) {
     let InputMode { over_area, clicks, keys_on, pane, now } = mode;
-    let (pos, pressed, released, down, wheel, velocity, dt, keys) = ctx.input(|i| {
-        let keys: Vec<(egui::Key, egui::Modifiers)> = i
+    let (pos, pressed, released, down, wheel, velocity, dt, (keys, repeats), focused, keys_down) = ctx.input(|i| {
+        // The keyboard repeating a held key.
+        let repeats: Vec<egui::Key> = i
             .events
             .iter()
             .filter_map(|e| match e {
-                egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } => Some((*key, *modifiers)),
+                egui::Event::Key { key, pressed: true, repeat: true, .. } => Some(*key),
+                _ => None,
+            })
+            .collect();
+        // Keys going down and up, in order.
+        let keys: Vec<(egui::Key, egui::Modifiers, bool)> = i
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                egui::Event::Key { key, pressed, repeat: false, modifiers, .. } => Some((*key, *modifiers, *pressed)),
                 _ => None,
             })
             .collect();
@@ -260,18 +439,36 @@ pub(super) fn input(p: &mut Presenter, ctx: &egui::Context, l: &Layout, mode: In
             i.smooth_scroll_delta,
             i.pointer.velocity(),
             f64::from(i.unstable_dt).clamp(1.0 / 500.0, 0.1),
-            keys,
+            (keys, repeats),
+            i.focused,
+            i.keys_down.clone(),
         )
     });
     let keys = if keys_on { keys } else { Vec::new() };
+    // Keys held while the player stops taking the keyboard (and anything held while the window
+    // loses the focus) are let go of without playing their releases: their hold times cancel.
+    if !focused {
+        p.held.clear();
+        p.key_queue.clear();
+    } else if !keys_on {
+        p.held.retain(|h| h.key.is_none());
+        p.key_queue.retain(|e| e.key.is_none());
+    }
     let pinch = track_touch(p, ctx);
     let pressed = pressed && clicks && !pinch;
     // A press already in progress when the comment mode starts is dropped, so its release is no
     // click; so is one a second finger joins (a pinch neither drags, scrolls nor taps).
     drop_press(p, l, !clicks || pinch, now);
     // Controller buttons pressed while a link notice shows are dropped, as keys are.
-    let pads = std::mem::take(&mut p.pads);
-    let pads = if p.link_notice.is_none() { pads } else { Vec::new() };
+    if p.link_notice.is_some() {
+        drop_pads(p);
+    }
+    // Controller buttons, then keys, wait their turn in the order they went down and up.
+    let pads = std::mem::take(&mut p.pads).into_iter().map(|(name, down)| KeyEvent { name, key: None, down, at: now, claimed: true });
+    let keys = keys.into_iter().map(|(key, m, down)| KeyEvent { name: key.name().to_string(), key: Some((key, m)), down, at: now, claimed: false });
+    p.key_queue.extend(pads.chain(keys));
+    // A key let go of without its release reaching the player is no longer held (silently).
+    p.held.retain(|h| h.key.is_none_or(|k| keys_down.contains(&k) || p.key_queue.iter().any(|e| e.name == h.name)));
     follow_drag(p, pos, down, now);
     let pos = pos.filter(|_| over_area || p.press.is_some());
     release_drag_scroll(p, l, down, velocity, now);
@@ -280,6 +477,9 @@ pub(super) fn input(p: &mut Presenter, ctx: &egui::Context, l: &Layout, mode: In
     let doc = &l.disp;
     let hot = hotspots(doc, root, &place, clip);
     p.hot.clone_from(&hot);
+    if keys_on {
+        claim_keys(p, ctx, doc, root, &repeats, now);
+    }
     if p.fire_waiting(root, now) {
         return;
     }
@@ -411,23 +611,9 @@ pub(super) fn input(p: &mut Presenter, ctx: &egui::Context, l: &Layout, mode: In
             }
         }
     }
-    if fire_pads(p, doc, root, &pads, now) {
+    // Controller buttons and keys, then hold times.
+    if play_keys(p, ctx, l, root, pane, now) {
         return;
-    }
-    // Keys.
-    for (key, mods) in &keys {
-        let (name, held) = (key.name(), KeyMods { ctrl: mods.ctrl, alt: mods.alt, shift: mods.shift, cmd: mods.mac_cmd });
-        let found = doc.subtree(root).into_iter().find_map(|id| find_trigger(doc, id, |t| t.fires_on_key(name, held)).map(|k| (id, k)));
-        if let Some((id, k)) = found {
-            if p.fire(id, k, None, now) {
-                consume_key(ctx, *key);
-                return;
-            }
-            continue;
-        }
-        if player_key(p, ctx, l, key, mods, pane, now) || step_frames(p, ctx, key, mods, now) {
-            return;
-        }
     }
     // After delay (timers start when the frame appears; not while animating).
     if p.anim.is_none()
