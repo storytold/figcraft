@@ -1198,6 +1198,38 @@ fn every_link_of_an_interaction_plays_in_order() {
 }
 
 #[test]
+fn a_blocked_new_tab_on_mouse_enter_or_leave_does_not_end_the_interaction() {
+    let mut s = Session::new();
+    let mut frames = Vec::new();
+    for (x, name) in [(0, "Home"), (200, "One"), (400, "Two")] {
+        frames.push(idv(&ex(&mut s, "frame.create", json!({"x": x, "y": 0, "width": 100, "height": 100, "name": name}))));
+    }
+    let (home, one, two) = (frames[0], frames[1], frames[2]);
+    let layer = |s: &mut Session, parent: NodeId, name: &str, trigger: &str, url: &str, dest: NodeId| {
+        let id = idv(&ex(s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20, "parent": parent, "name": name})));
+        let actions = json!([{"type": "openUrl", "url": url, "newTab": true}, {"type": "navigate", "dest": dest}]);
+        ex(s, "proto.interaction.add", json!({"id": id, "trigger": {"type": trigger}, "actions": actions}));
+    };
+    layer(&mut s, home, "Enter", "mouseEnter", "https://example.com/enter", one);
+    layer(&mut s, one, "Leave", "mouseLeave", "https://example.com/leave", two);
+    ex(&mut s, "proto.flow.add", json!({"start": home}));
+
+    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+    let id = |name: &str| format!("s{}", (0..3).find(|i| screen(&html, *i).contains(&format!("aria-label=\"{name}\""))).unwrap());
+    let (h, o, t) = (id("Home"), id("One"), id("Two"));
+    // The pointer enters Home's layer, then One's in the same place, then leaves the window. The
+    // browser blocks both new tabs: no click asked for them.
+    let scenario = format!("point('{h}', 'Enter'); step(10, 'entered'); point('{o}', 'Leave'); point(); step(20, 'left');");
+    let Some(r) = play(&html, &scenario) else { return };
+    assert_eq!(r["entered"]["hash"], format!("#{o}"), "mouse enter still navigates: {r}");
+    assert_eq!(r["entered"]["tabs"], json!(["https://example.com/enter"]), "{r}");
+    assert_eq!(r["left"]["hash"], format!("#{t}"), "mouse leave still navigates: {r}");
+    let order = json!(["https://example.com/enter", format!("#{o}"), "https://example.com/leave", format!("#{t}")]);
+    assert_eq!(r["left"]["order"], order, "nothing opened in the prototype's own tab: {r}");
+    assert_eq!(r["left"]["tabs"], json!(["https://example.com/enter", "https://example.com/leave"]), "{r}");
+}
+
+#[test]
 fn a_blocked_new_tab_inside_an_interaction_shows_its_link_and_section_links_count_each_screen() {
     let mut s = Session::new();
     let home = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100, "name": "Home"})));

@@ -93,7 +93,7 @@ const NAV_SCRIPT: &str = concat!(
     "else if(t[0]==='#'){if(m.g&&last[m.g])t='#'+last[m.g];if(h&&t==='#'+under().id)unhover();",
     "else if(t!==location.hash){const i=(history.state||{i:0}).i+1;inside=[];location.hash=t;history.replaceState({i,t:m.t,r:m.r},'');seen(document.querySelector(t));arm()}else return}",
     // Without a click a browser may block the new tab as a pop-up: then the link opens here, or
-    // with `l` (a link after an interaction's first) shows to click.
+    // with `l` (the interaction goes on after this link) shows to click.
     "else{const w=nt&&open(t,'_blank');if(w)w.opener=null;else if(nt&&l)tab(t);else{location.href=t;return 2}}return 1};",
     // An interaction's links after its first (`data-more` and so on) play in order: after a Back
     // once it has shown its screen (`rest`), and none after the page is left (`go` answers 2).
@@ -101,7 +101,7 @@ const NAV_SCRIPT: &str = concat!(
     "if(k===3){rest={i:bi,s:s.slice(i+1)};return k}if(k===2)return k;did=did||k}return did};",
     "const more=(a,k)=>JSON.parse(a.dataset[k?k+'More':'more']||'[]');",
     "const then=(a,k,r)=>{const s=more(a,k);if(r===3)rest={i:bi,s};return r===3||r===2?r:run(s,r)};",
-    "const act=(a,k)=>{const d=a.dataset;if(!d[k])return;rest=null;return then(a,k,go(d[k],k+'Blank'in d,{t:d[k+'T'],r:d[k+'R'],g:d[k+'G']}))};",
+    "const act=(a,k)=>{const d=a.dataset;if(!d[k])return;rest=null;return then(a,k,go(d[k],k+'Blank'in d,{t:d[k+'T'],r:d[k+'R'],g:d[k+'G']},more(a,k).length))};",
     // A clicked new tab with links after it opens here, before them (else the browser opens it by
     // its own click); a delay's (shown when it was blocked) played its other links already. A
     // click by the viewer outside the blocked tabs' links (not the page's own) puts them away. Back
