@@ -162,7 +162,7 @@ pub fn play_interactions(doc: &mut Document) {
     // remap any video target inside the owning instance's component onto its copy in the instance.
     let child_updates: Vec<(NodeId, Vec<Interaction>)> = doc
         .nodes()
-        .filter(|n| !n.interactions.is_empty())
+        .filter(|n| !n.interactions.is_empty() && !matches!(n.kind, NodeKind::Instance { .. }))
         .filter_map(|n| {
             let inst_id = crate::components::owning_instance(doc, n.id)?;
             let NodeKind::Instance { component, .. } = &doc.node(inst_id)?.kind else { return None };
@@ -201,10 +201,16 @@ fn remap_inherited_video_dest(doc: &Document, instance_id: NodeId, component_id:
         Action::Video { dest, .. } => {
             if *dest == component_id {
                 *dest = instance_id;
-            } else if doc.ancestors(*dest).contains(&component_id)
-                && let Some(mapped) = doc.subtree(instance_id).into_iter().find(|id| matches_source_chain(doc, *id, *dest))
-            {
-                *dest = mapped;
+            } else if doc.ancestors(*dest).contains(&component_id) {
+                let subtree = doc.subtree(instance_id);
+                if let Some(mapped) = subtree
+                    .iter()
+                    .copied()
+                    .find(|id| doc.node(*id).and_then(|n| n.source) == Some(*dest))
+                    .or_else(|| subtree.into_iter().find(|id| matches_source_chain(doc, *id, *dest)))
+                {
+                    *dest = mapped;
+                }
             }
         }
         Action::Conditional { blocks } => {

@@ -176,4 +176,10 @@ fn inherited_video_actions_on_child_and_nested_instance_layers_remap_through_sou
     assert_eq!(doc.node(v1).unwrap().interactions[0].actions[0], Action::Video { dest: v1, op: VideoOp::Pause, secs: 0.0 });
     assert_eq!(doc.node(v2).unwrap().interactions[0].actions[0], Action::Video { dest: v2, op: VideoOp::Pause, secs: 0.0 });
     assert_eq!(doc.node(v2).unwrap().interactions[0].actions[1], Action::Video { dest: external_video, op: VideoOp::Mute, secs: 0.0 });
+
+    // An instance root's own authored interaction targeting the component's video is preserved.
+    let mut own_doc = s.doc().unwrap().clone();
+    own_doc.get_mut(inst_a_in_b).unwrap().interactions = vec![interaction];
+    crate::proto_run::play_interactions(&mut own_doc);
+    assert_eq!(own_doc.node(inst_a_in_b).unwrap().interactions[0].actions[0], Action::Video { dest: video_a, op: VideoOp::Pause, secs: 0.0 });
 }
