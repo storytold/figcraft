@@ -5,6 +5,7 @@ use super::{
     Align2, Color32, CornerRadius, Document, Easing, FigApp, HashSet, Icon, Id, NodeId, Pos2, PresentScale, Presenter, PrototypeSettings, Rect,
     Sense, Stroke, Tokens, Transition, Ui, icons, json, pos2, regular, tr, vec2, widgets,
 };
+use crate::{TitleBar, tabs};
 
 /// What the player's top bar asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,7 +24,41 @@ pub(super) enum BarAction {
     Inspect,
     /// Hide UI: hide or show the bars (the Options menu, Cmd/Ctrl+\).
     HideUi,
-    /// Move the preview pane into a window of its own, or back over the canvas.
+    /// Move the preview pane into a window of its own, or back over the canvas; move the
+    /// presentation in a tab into a window of its own.
+    PopOut,
+}
+
+/// A presentation in an OS window of its own beside the editor (desktop): the full presenter,
+/// following the edits to the file it plays. Closing the window ends it.
+pub struct PresentWindow {
+    pub pres: Presenter,
+    /// The open file it plays (closing that file ends it).
+    pub doc_uid: u64,
+    /// Its comment mode's open thread and draft, apart from the editor's.
+    pub comments: crate::comments::CommentUi,
+}
+
+/// Where a full presenter plays, and what it may do there.
+#[derive(Clone, Copy)]
+struct Host {
+    /// It plays the file in front, so it may change it (device, responsive) and show its comments.
+    live: bool,
+    /// The window only presents ([`crate::view_only`]).
+    view_only: bool,
+    /// In an OS window of its own ([`PresentWindow`]).
+    window: bool,
+    /// The presentation can move into a window of its own.
+    pop: bool,
+    /// The open file a window of its own plays: its device and responsive choices change that
+    /// file, whichever one the editor shows.
+    owner: Option<u64>,
+}
+
+/// What the full presenter's frame ended with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ended {
+    Close,
     PopOut,
 }
 
@@ -41,20 +76,149 @@ pub struct PresentTab {
 /// The full-window presenter (while `app.ui.present` is set). Escape or Close ends it, unless the
 /// window only presents ([`crate::view_only`]).
 pub fn show(app: &mut FigApp, ui: &mut Ui) {
-    let ctx = ui.ctx().clone();
-    let now = ctx.input(|i| i.time);
+    let now = ui.ctx().input(|i| i.time);
     let view_only = app.ui.view_only.is_some();
     let Some(mut pres) = app.ui.present.take() else { return };
-    // Escape with a menu open (Options, the flows, the devices) closes the menu, not the
-    // presentation.
-    let menu_open = egui::Popup::is_any_open(&ctx);
     // A tab can play a file that is closed or not in front. Then it must not read or change
     // the file in front.
     let live = crate::tabs::present_owner_active(app);
     if live && let Ok(ds) = app.session.ds() {
         pres.sync(&ds.doc, now);
     }
-    poll_pads(app, &mut pres, &ctx);
+    // Only a presentation of an open file can move into a window of its own, which follows it.
+    let tab_file = app.ui.present_active.and_then(|id| app.ui.presents.iter().find(|t| t.id == id)).map(|t| t.doc_uid);
+    let file_open = tab_file.map_or(app.session.ds().is_ok(), |uid| app.session.docs.iter().any(|d| d.uid == uid));
+    let pop = !view_only && file_open && pops_out(ui.ctx());
+    let ended = full(app, ui, &mut pres, Host { live, view_only, window: false, pop, owner: None });
+    app.ui.present = Some(pres);
+    if view_only {
+        return;
+    }
+    match ended {
+        Some(Ended::Close) => match app.ui.present_active {
+            Some(id) => {
+                crate::tabs::close_present(app, id);
+            }
+            None => app.ui.present = None,
+        },
+        // The presentation goes on in a window of its own, and its tab closes back to the editor.
+        Some(Ended::PopOut) => {
+            let closed = match app.ui.present_active {
+                Some(id) => crate::tabs::close_present(app, id),
+                None => app.ui.present.take(),
+            };
+            if let (Some(pres), Some(doc_uid)) = (closed, tab_file.or_else(|| app.session.ds().ok().map(|d| d.uid))) {
+                app.ui.present_window = Some(PresentWindow { pres, doc_uid, comments: Default::default() });
+            }
+        }
+        None => {}
+    }
+}
+
+/// Presents from `start` in a window of its own beside the editor (`proto.present {window: true}`).
+/// A presentation already in one starts again there, from `start`, with the file in front.
+pub fn open_window(app: &mut FigApp, start: NodeId) {
+    let Ok(ds) = app.session.ds() else { return };
+    let mut pres = Presenter::new(start);
+    pres.view = app.ui.present_view;
+    app.ui.present_window = Some(PresentWindow { pres, doc_uid: ds.uid, comments: Default::default() });
+}
+
+/// The presentation's own OS window.
+fn present_viewport() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("present_window")
+}
+
+/// Show the presentation in a window of its own while `app.ui.present_window` is set (call once per
+/// frame, whatever the main window shows). It follows the edits to its file, as a presentation tab
+/// does, and plays on while the editor is used; closing the window, Close, Escape or Cmd/Ctrl+W
+/// end it, and so does closing its file. Where the app can't open another window (the browser, or
+/// while a screen reader runs: eframe gives only the main window an AccessKit tree) it moves into a
+/// presentation tab instead, and says so.
+pub fn show_window(app: &mut FigApp, ctx: &egui::Context) {
+    // A window that only presents has no editor to present beside ([`crate::view_only`]).
+    if app.ui.view_only.is_some() {
+        app.ui.present_window = None;
+        return;
+    }
+    let Some(mut w) = app.ui.present_window.take() else { return };
+    let Some((doc, page)) = app.session.docs.iter().find(|d| d.uid == w.doc_uid).map(|d| (d.doc.clone(), d.page)) else { return };
+    let live = app.session.ds().is_ok_and(|ds| ds.uid == w.doc_uid);
+    if !pops_out(ctx) {
+        // The tab plays the file in front: only this one's, then, and on from where it got to.
+        if live {
+            crate::tabs::open_present(app, w.pres.current);
+            if app.ui.present.is_some() {
+                app.ui.present = Some(w.pres);
+            }
+            app.toast(tr("The prototype is presented in a tab: this app can't open another window here"));
+        } else {
+            app.toast(tr("The presentation ended: this app can't open another window here"));
+        }
+        return;
+    }
+    let now = ctx.input(|i| i.time);
+    w.pres.sync(&doc, now);
+    let page_name = doc.page_of(w.pres.current).and_then(|p| doc.node(p)).or_else(|| doc.node(page)).map(|n| n.name.clone()).unwrap_or_default();
+    let title = if page_name.is_empty() { doc.name.clone() } else { format!("{} - {}", doc.name, page_name) };
+    let builder = egui::ViewportBuilder::default().with_title(title).with_inner_size(vec2(1024.0, 768.0)).with_min_inner_size(vec2(360.0, 360.0));
+    // The title bar the app's other windows have ([`crate::windows`]): without the system's, the
+    // presenter's bar moves the window and its edges resize it.
+    let own_bar = app.ui.title_bar != crate::TitleBar::Native;
+    let builder = match app.ui.title_bar {
+        crate::TitleBar::Custom => builder.with_decorations(false),
+        crate::TitleBar::Inset => builder.with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false),
+        crate::TitleBar::Native => builder,
+    };
+    let mut ended = None;
+    ctx.show_viewport_immediate(present_viewport(), builder, |ui, _| {
+        // The window's Escape, which the runtime keeps from egui, ends the presentation as it
+        // does in a tab.
+        crate::framework::return_window_escape(ui.ctx());
+        if own_bar {
+            crate::tabs::resize_edges(ui.ctx());
+            if !w.pres.view.hide_ui {
+                drag_by_bar(ui, FULL.bar_h);
+            }
+        }
+        // Its comment mode keeps its own thread and draft, so the editor's stay as they are.
+        std::mem::swap(&mut app.ui.comments, &mut w.comments);
+        ended = full(app, ui, &mut w.pres, Host { live, view_only: false, window: true, pop: false, owner: Some(w.doc_uid) });
+        std::mem::swap(&mut app.ui.comments, &mut w.comments);
+        if ui.input(|i| i.viewport().close_requested()) {
+            ended = Some(Ended::Close);
+        }
+    });
+    if ended != Some(Ended::Close) {
+        app.ui.present_window = Some(w);
+    }
+}
+
+/// A window without the system's title bar moves by the free space of the presenter's top bar
+/// (`bar_h` high; its buttons, drawn later, keep their clicks), and a double click maximizes it.
+fn drag_by_bar(ui: &mut Ui, bar_h: f32) {
+    let r = ui.max_rect();
+    let bar = Rect::from_min_size(r.min, vec2(r.width(), bar_h));
+    let drag = ui.interact(bar, ui.scope_id().with("present_window_drag"), Sense::click_and_drag());
+    if drag.drag_started() {
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    }
+    if drag.double_clicked() {
+        let max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
+    }
+}
+
+/// One frame of the full presenter `pres` in `ui`: in a presentation tab, a window that only
+/// presents, or a window of its own ([`Host`]). What it ended with is for the caller to do.
+fn full(app: &mut FigApp, ui: &mut Ui, pres: &mut Presenter, host: Host) -> Option<Ended> {
+    let ctx = ui.ctx().clone();
+    let now = ctx.input(|i| i.time);
+    let Host { live, view_only, window, pop, owner } = host;
+    // Escape with a menu open (Options, the flows, the devices) closes the menu, not the
+    // presentation.
+    let menu_open = egui::Popup::is_any_open(&ctx);
+    poll_pads(app, pres, &ctx);
     let mut action = None;
     // Typing a reply to a comment keeps the keys from the prototype, and so does the link notice
     // while it shows; Shift+C shows the comments.
@@ -80,12 +244,13 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
             .resizable(false)
             .exact_size(INSPECT_W)
             .frame(egui::Frame::NONE.fill(t.panel).stroke(Stroke::new(1.0, t.border)))
-            .show(ui, |ui| inspect_panel(app, ui, &pres));
+            .show(ui, |ui| inspect_panel(app, ui, pres));
     }
+    let chrome = Chrome { keys: !typing, view_only, pop: pop.then_some(false), ..FULL };
     egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-        action = player(&mut pres, ui, ui.max_rect(), now, Chrome { keys: !typing, view_only, ..FULL }).or(action);
+        action = player(pres, ui, ui.max_rect(), now, chrome).or(action);
     });
-    let picked_device = if pres.view.hide_ui { None } else { navigation_bar(&mut pres, &ctx, now, !view_only) };
+    let picked_device = if pres.view.hide_ui { None } else { navigation_bar(pres, &ctx, now, !view_only) };
     // Keys the prototype left alone: C shows the comments, F fills the screen.
     if !typing {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::C)) {
@@ -114,8 +279,10 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
         _ => {}
     }
     // Escape with no draft or thread open turns the comment mode off and keeps the presentation.
+    // A tab shows the comments of the file in front; a window those of its own file.
+    let commenting = live || owner.is_some();
     let cu = &app.ui.comments;
-    if live
+    if commenting
         && pres.view.comments
         && pres.link_notice.is_none()
         && cu.open.is_none()
@@ -126,41 +293,76 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
     {
         pres.view.comments = false;
     }
-    if live
+    if commenting
         && pres.view.comments
         && let Some((frame, place, clip)) = pres.shown
     {
-        crate::comments::presenter(app, &ctx, frame, place, clip);
+        match owner {
+            // Its file comes forward for the comments only: the editor keeps the one it shows.
+            Some(uid) => {
+                if let Ok(forward) = app.session.bring_forward(&json!(uid)) {
+                    crate::comments::presenter(app, &ctx, frame, place, clip);
+                    app.session.put_back(forward);
+                }
+            }
+            None => crate::comments::presenter(app, &ctx, frame, place, clip),
+        }
     } else if app.ui.comments.open.is_some() || app.ui.comments.draft.is_some() {
         app.ui.comments.close();
     }
-    finish(app, &mut pres);
-    link_notice(app, &mut pres, &ctx, Id::unique("present_link_notice"));
-    // The options carry over to the next presentation.
+    finish(app, pres);
+    link_notice(app, pres, &ctx, Id::unique("present_link_notice").with(window));
     app.ui.present_view = pres.view;
-    if live && let Some(BarAction::Responsive(on)) = action {
-        app.run("proto.settings", json!({"responsive": on}));
-    }
-    if live && let Some(device) = picked_device {
-        choose_device(app, &mut pres, &device);
-    }
-    app.ui.present = Some(pres);
-    let close = action == Some(BarAction::Close) || close_key || (!menu_open && ctx.input(|i| i.key_pressed(egui::Key::Escape)));
-    if close && !view_only {
-        if let Some(id) = app.ui.present_active {
-            crate::tabs::close_present(app, id);
-        } else {
-            app.ui.present = None;
+    // A tab changes the file only while it plays the one in front; a window always changes its own.
+    if live || owner.is_some() {
+        if let Some(BarAction::Responsive(on)) = action {
+            settings_for(app, owner, pres, json!({"responsive": on}));
+        }
+        if let Some(device) = picked_device {
+            choose_device_in(app, owner, pres, &device);
         }
     }
+    if action == Some(BarAction::PopOut) {
+        return Some(Ended::PopOut);
+    }
+    let close = action == Some(BarAction::Close) || close_key || (!menu_open && ctx.input(|i| i.key_pressed(egui::Key::Escape)));
+    close.then_some(Ended::Close)
 }
 
 /// Device choices in the presenter use the screen's real dimensions and reflow a copy of the
 /// design through constraints and auto layout. "No device" returns to the original frame size.
+#[cfg(test)]
 pub(super) fn choose_device(app: &mut FigApp, p: &mut Presenter, device: &str) {
+    choose_device_in(app, None, p, device);
+}
+
+/// [`choose_device`] for the presentation of open file `owner` (a window of its own), else of the
+/// file in front.
+fn choose_device_in(app: &mut FigApp, owner: Option<u64>, p: &mut Presenter, device: &str) {
     let responsive = device != "None";
-    if app.run("proto.settings", json!({"device": device, "responsive": responsive})).is_some() {
+    if settings_for(app, owner, p, json!({"device": device, "responsive": responsive})) {
         p.reset_for_device();
+    }
+}
+
+/// Runs `proto.settings` with `params` for presentation `p`: on the file in front, or (`owner`) on
+/// open file `owner` and the page `p` plays, without the editor's tab or page changing on screen.
+/// Whether it was saved; a refusal shows as a toast.
+fn settings_for(app: &mut FigApp, owner: Option<u64>, p: &Presenter, mut params: serde_json::Value) -> bool {
+    let Some(uid) = owner else { return app.run("proto.settings", params).is_some() };
+    let Ok(forward) = app.session.bring_forward(&json!(uid)) else { return false };
+    // The presented page by id: the editor's page, selection and undo stay as they are.
+    if let Some(page) = p.doc.as_ref().and_then(|d| d.page_of(p.current)) {
+        params["page"] = json!(page);
+    }
+    let result = app.session.execute("proto.settings", &params);
+    app.session.put_back(forward);
+    match result {
+        Ok(_) => true,
+        Err(e) => {
+            app.toast(e.to_string());
+            false
+        }
     }
 }
 
@@ -452,6 +654,62 @@ fn pane_viewport() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("proto_preview_window")
 }
 
+/// Height of the title bar the preview's window draws where the app draws its own.
+const PANE_TITLE_H: f32 = 32.0;
+
+/// Whether the preview's window draws its own title bar: where the app draws its own, since the
+/// system's caption is taken off every window of the app there.
+pub(crate) fn own_title_bar(title_bar: TitleBar) -> bool {
+    title_bar == TitleBar::Custom
+}
+
+/// The preview's OS window: `size` to start with, movable, resizable, and with the window buttons
+/// (minimize, maximize). With `own_title_bar` the system draws no frame and the window draws its
+/// title bar itself ([`pane_title_bar`]), as the app's other windows do there.
+pub(crate) fn pane_window(size: egui::Vec2, own_title_bar: bool) -> egui::ViewportBuilder {
+    let extra = if own_title_bar { PANE_TITLE_H } else { 0.0 };
+    egui::ViewportBuilder::default()
+        .with_title(tr("Prototype preview"))
+        .with_inner_size(size + vec2(0.0, extra))
+        .with_min_inner_size(vec2(220.0, 260.0 + extra))
+        .with_resizable(true)
+        .with_minimize_button(true)
+        .with_maximize_button(true)
+        .with_decorations(!own_title_bar)
+}
+
+/// The window buttons of the preview's own title bar: the desktop's, in its order and look, but
+/// always with Minimize and Maximize. A desktop layout without them (GNOME's `appmenu:close`)
+/// would leave the frameless window with no way to minimize or maximize it; then the three go
+/// at the end that has Close (the right end when there is none).
+pub(crate) fn pane_captions(captions: &craft_window::policy::Captions) -> craft_window::policy::Captions {
+    use craft_ui::shell::{Caption, CaptionPlan};
+    let bar = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, PANE_TITLE_H));
+    let slots = CaptionPlan::new(captions, false).place(bar, bar.min.x, bar.max.x);
+    let has = |c: Caption| slots.iter().any(|s| s.caption == c);
+    if has(Caption::Minimize) && has(Caption::Maximize) {
+        return captions.clone();
+    }
+    let close_left = slots.iter().any(|s| s.caption == Caption::Close && s.rect.center().x < bar.center().x);
+    let layout = if close_left { "close,minimize,maximize:" } else { ":minimize,maximize,close" };
+    craft_window::policy::Captions { family: captions.family, layout: craft_window::Layout::parse(layout) }
+}
+
+/// The preview window's own title bar along `bar`: its name, empty space that drags the window
+/// (double-click maximizes; the system snaps it to the screen's edges), and the window buttons.
+/// True when its Close was clicked.
+pub(crate) fn pane_title_bar(ui: &mut Ui, captions: &craft_window::policy::Captions, bar: Rect) -> bool {
+    let t = Tokens::get(ui.ctx());
+    ui.painter().rect_filled(bar, CornerRadius::ZERO, t.tab_bar);
+    ui.painter().line_segment([bar.left_bottom(), bar.right_bottom()], Stroke::new(1.0, t.border));
+    let (left, right, close) = tabs::caption_buttons(captions, ui, bar);
+    let x = bar.min.x + left + 10.0;
+    let title = ui.painter().with_clip_rect(Rect::from_min_max(pos2(x, bar.min.y), pos2(bar.max.x - right, bar.max.y)));
+    title.text(pos2(x, bar.center().y), Align2::LEFT_CENTER, tr("Prototype preview"), regular(12.0), t.text_secondary);
+    tabs::drag_free_space(ui, bar, bar.min.x + left, bar.max.x - right);
+    close
+}
+
 /// The preview pane's window id (its position and size persist under it).
 pub fn pane_id() -> Id {
     Id::unique("proto_preview_pane")
@@ -510,12 +768,20 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
     pane.toast = pane.toast.take().filter(|(_, until)| windowed && *until > now);
     if windowed {
         let size = ctx.memory(|m| m.area_rect(pane_id())).map_or(vec2(360.0, 640.0), |r| r.size());
-        let builder =
-            egui::ViewportBuilder::default().with_title(tr("Prototype preview")).with_inner_size(size).with_min_inner_size(vec2(220.0, 260.0));
+        let captions = own_title_bar(app.ui.title_bar).then(|| pane_captions(&app.ui.captions));
+        let builder = pane_window(size, captions.is_some());
         ctx.show_viewport_immediate(pane_viewport(), builder, |ui, _| {
-            let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+            let (mut rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+            if let Some(captions) = &captions {
+                tabs::resize_edges(ui.ctx());
+                let bar = Rect::from_min_size(rect.min, vec2(rect.width(), PANE_TITLE_H));
+                if pane_title_bar(ui, captions, bar) {
+                    action = Some(BarAction::PopOut);
+                }
+                rect.min.y = bar.max.y;
+            }
             copy_link = pane_link_key(ui, &pane.player, rect, chrome, true);
-            action = player(&mut pane.player, ui, rect, now, chrome);
+            action = player(&mut pane.player, ui, rect, now, chrome).or(action);
             // Closing the window puts the preview back over the canvas.
             if ui.input(|i| i.viewport().close_requested()) {
                 action = Some(BarAction::PopOut);

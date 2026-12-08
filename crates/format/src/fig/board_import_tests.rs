@@ -8,7 +8,7 @@ fn board_schema() -> Schema {
 }
 
 /// [`board_schema`] over another base schema.
-fn board_schema_of(base: &str) -> Schema {
+pub(super) fn board_schema_of(base: &str) -> Schema {
     Schema::parse(&base.replace("enum ShapeWithTextType SQUARE ELLIPSE", "enum ShapeWithTextType SQUARE ROUNDED_RECTANGLE ELLIPSE DIAMOND TRIANGLE_UP TRIANGLE_DOWN PARALLELOGRAM_RIGHT PARALLELOGRAM_LEFT TRAPEZOID PENTAGON HEXAGON OCTAGON STAR PLUS ARROW_LEFT ARROW_RIGHT CHEVRON SPEECH_BUBBLE ENG_DATABASE DOCUMENT_SINGLE PREDEFINED_PROCESS MANUAL_INPUT INTERNAL_STORAGE ENG_QUEUE ENG_FILE ENG_FOLDER SHIELD DOCUMENT_MULTIPLE SUMMING_JUNCTION OR").replace(
         "\nmessage Blob ",
         ", GeneratedData nodeGenerationData, GeneratedData derivedImmutableFrameData, string textAlignHorizontal, string textAlignVertical\nmessage GeneratedData NodeChange[] overrides, uint version\nmessage Blob ",
@@ -42,7 +42,7 @@ fn text(chars: &str, size: f64) -> Vec<(&'static str, Kv<'static>)> {
 }
 
 /// A synthetic note or shape with shuffled background, body and author records.
-fn board_node(ty: &'static str) -> Kv<'static> {
+pub(super) fn board_node(ty: &'static str) -> Kv<'static> {
     let background = record(0, vec![("fillPaints", arr(vec![solid(1.0, 0.75, 0.25)])), ("opacity", f(1.0))]);
     let note = record(1, text("Olá\nIdea", 24.0));
     let author = record(2, text("Test Author", 12.0));
@@ -562,7 +562,7 @@ fn shape_node(kind: &'static str) -> Kv<'static> {
 fn a_jam_diamond_is_a_native_shape_drawn_by_figcraft() {
     let (doc, warnings) = jam(shape_node("DIAMOND"));
     let frame = named(&doc, "Board object");
-    assert_eq!(frame.board, Some(figcraft_doc::BoardItem::Shape { shape: figcraft_doc::BoardShape::Diamond }));
+    assert_eq!(frame.board, Some(figcraft_doc::BoardItem::Shape { shape: figcraft_doc::BoardShape::Diamond, fit: Default::default() }));
     assert!(frame.fills.is_empty());
     assert_eq!((frame.width, frame.height), (240.0, 240.0));
     assert_eq!(frame.layout.as_ref().expect("shape auto layout").padding, [0.25 * 240.0; 4]);
@@ -592,7 +592,11 @@ fn a_jam_shape_past_the_size_cap_draws_its_outline_at_the_cap() {
     set(&mut layer, "size", xy(2_000_000.0, 2_000_000.0));
     let (doc, warnings) = jam(layer);
     let frame = named(&doc, "Board object");
-    assert_eq!(frame.board, Some(figcraft_doc::BoardItem::Shape { shape: figcraft_doc::BoardShape::Diamond }), "{warnings:?}");
+    assert_eq!(
+        frame.board,
+        Some(figcraft_doc::BoardItem::Shape { shape: figcraft_doc::BoardShape::Diamond, fit: Default::default() }),
+        "{warnings:?}"
+    );
     assert_eq!((frame.width, frame.height), (1e6, 1e6));
     let outline = doc.node(frame.children[0]).unwrap();
     let NodeKind::Vector { network } = &outline.kind else { panic!("{:?}", outline.kind) };
@@ -642,7 +646,7 @@ fn every_figjam_shape_kind_maps_or_stays_a_frame() {
         let frame = named(&doc, "Board object");
         if let Some(shape) = table {
             mapped += 1;
-            assert_eq!(frame.board, Some(figcraft_doc::BoardItem::Shape { shape }), "{kind}");
+            assert_eq!(frame.board, Some(figcraft_doc::BoardItem::Shape { shape, fit: Default::default() }), "{kind}");
         } else {
             assert!(frame.board.is_none(), "{kind}");
             assert!(warnings.iter().any(|w| w.contains(kind) && w.contains("no FigCraft outline")), "{kind}: {warnings:?}");
@@ -660,7 +664,7 @@ fn a_square_keeps_its_paints_and_weight() {
     set(&mut layer, "nodeGenerationData", o(vec![("overrides", arr(vec![background, record(1, text("Olá", 16.0))]))]));
     let (doc, _) = jam(layer);
     let frame = named(&doc, "Board object");
-    assert_eq!(frame.board, Some(figcraft_doc::BoardItem::Shape { shape: figcraft_doc::BoardShape::Rectangle }));
+    assert_eq!(frame.board, Some(figcraft_doc::BoardItem::Shape { shape: figcraft_doc::BoardShape::Rectangle, fit: Default::default() }));
     let outline = doc.node(frame.children[0]).unwrap();
     assert_eq!(outline.fills[0].solid_color().unwrap().to_rgba8(), [255, 255, 255, 255]);
     assert_eq!(outline.strokes[0].solid_color().unwrap().to_rgba8(), [128, 128, 128, 255]);
@@ -703,7 +707,7 @@ fn a_jam_shape_without_text_is_still_a_native_shape() {
     set(&mut layer, "nodeGenerationData", o(vec![("overrides", arr(vec![background, record(1, text("", 16.0))]))]));
     let (doc, _) = jam(layer);
     let frame = named(&doc, "Board object");
-    assert_eq!(frame.board, Some(figcraft_doc::BoardItem::Shape { shape: figcraft_doc::BoardShape::Rectangle }));
+    assert_eq!(frame.board, Some(figcraft_doc::BoardItem::Shape { shape: figcraft_doc::BoardShape::Rectangle, fit: Default::default() }));
     assert_eq!(doc.node(frame.children[1]).unwrap().kind.text().unwrap().characters, "");
 }
 

@@ -1,11 +1,11 @@
 //! Plugins in the UI: the installed plugins in the Plugins menu (widgets in Plugins ▸ Widgets), the
 //! parameters form a command with parameters asks for before it runs, the panels running plugins
-//! show, and the Manage plugins window (installed plugins, and a server's plugin directory to
-//! browse, install from and update from). Everything runs through the engine's `plugin.*`,
-//! `plugin.directory.*` and `widget.*` commands.
+//! show, and the Manage plugins window (installed plugins with the updates found for them, and a
+//! server's plugin directory to browse, install from and update from). Everything runs through the
+//! engine's `plugin.*`, `plugin.directory.*` and `widget.*` commands.
 
 use egui::{Align2, Context, Id, RichText, Ui};
-use figcraft_engine::plugin_directory::{PluginEntry, installed_version, newer_version};
+use figcraft_engine::plugin_directory::{PluginEntry, installed_version, newer_version, pending_updates};
 use figcraft_engine::plugins::{Access, InstalledPlugin, OpenPanel, Param, ParamKind, Placement};
 use serde_json::{Map, Value, json};
 
@@ -53,6 +53,14 @@ pub struct PluginsWindow {
     pub server: Option<String>,
     pub query: String,
     pub confirm: Option<String>,
+    /// The confirmation is for an update the background check found (in the directory the plugin
+    /// came from), not for the directory listed in Browse.
+    pub confirm_update: bool,
+    /// The installed plugin whose update is downloading (removing it cancels the download).
+    pub updating: Option<String>,
+    /// When (monotonic [`FrameClock`](crate::FrameClock), seconds) the directories installed plugins
+    /// came from are next checked for newer versions (`None`: at the next chance).
+    pub next_update_check: Option<f64>,
     /// A manifest picked to import whose network access the user hasn't approved yet (checked, not
     /// installed).
     pub import: Option<InstalledPlugin>,
@@ -389,6 +397,8 @@ enum Manage {
     Import,
     Browse(String),
     Confirm(String),
+    /// Update an installed plugin to the newer version the background check found.
+    Update(String),
     /// Stop waiting for the directory's listing.
     StopBrowsing,
 }
@@ -396,6 +406,61 @@ enum Manage {
 /// The directory requests the window sends without waiting (the server answers later).
 const LIST: &str = "plugin.directory.list";
 const INSTALL: &str = "plugin.directory.install";
+const UPDATES: &str = "plugin.directory.updates";
+
+/// How often the directories installed plugins came from are checked for newer versions (seconds).
+pub(crate) const UPDATE_CHECK_SECS: f64 = 60.0 * 60.0;
+
+/// At startup and every [`UPDATE_CHECK_SECS`], look for newer versions of the installed plugins in
+/// the directories they came from, without waiting for the servers. Only those servers are asked,
+/// and only when some plugin came from one; what's found shows in Manage plugins.
+pub(crate) fn check_updates(app: &mut FigApp, ctx: &Context) {
+    if !app.session.prefs.plugins.iter().any(|p| p.source.is_some()) {
+        return;
+    }
+    let now = app.now_secs();
+    if let Some(at) = app.ui.plugins_manage.next_update_check
+        && now < at
+    {
+        crate::clock::repaint_in(ctx, at - now);
+        return;
+    }
+    app.ui.plugins_manage.next_update_check = Some(now + UPDATE_CHECK_SECS);
+    crate::clock::repaint_in(ctx, UPDATE_CHECK_SECS);
+    if !app.session.waiting_for(UPDATES) {
+        // A server that can't be reached is part of the result, not an error: nothing to show.
+        app.run_background(ctx, UPDATES, json!({}), Box::new(|_, _, _| {}));
+    }
+}
+
+/// Update plugin `id` to the version the background check found: at once when it asks for the same
+/// permissions, else after the confirmation shows them. The engine refuses an update whose
+/// permissions turn out to differ, and the next try asks first.
+fn update(app: &mut FigApp, ctx: &Context, id: &str) {
+    let Some(u) = pending_updates(&app.session).find(|u| u.entry.id == id).cloned() else { return };
+    if u.permissions_changed {
+        app.ui.plugins_manage.confirm = Some(u.entry.id);
+        app.ui.plugins_manage.confirm_update = true;
+        return;
+    }
+    let params = json!({
+        "id": u.entry.id,
+        "version": u.entry.version,
+        "sha256": u.entry.sha256,
+        "server": u.server,
+        "confirm": true,
+        "samePermissions": true,
+    });
+    app.ui.plugins_manage.updating = Some(id.to_string());
+    app.run_background(ctx, INSTALL, params, Box::new(updated));
+}
+
+/// An update was installed: say so.
+fn updated(app: &mut FigApp, _: &Context, v: Value) {
+    app.ui.plugins_manage.updating = None;
+    let name = v["name"].as_str().unwrap_or(tr("the plugin")).to_string();
+    app.toast(trf("Updated {name}", &[("name", &name)]));
+}
 
 /// Width of the Manage plugins window, and of a plugin's text beside its button.
 const MANAGE_W: f32 = 400.0;
@@ -422,6 +487,12 @@ fn manage_window(app: &mut FigApp, ctx: &Context) {
     app.ui.plugins_window = open;
     match asked {
         Some(Manage::Remove(id)) => {
+            // An update of it on its way would put it back: stop waiting for it.
+            if app.ui.plugins_manage.updating.as_deref() == Some(id.as_str()) && app.session.waiting_for(INSTALL) {
+                app.cancel_background(INSTALL);
+                app.ui.plugins_manage.updating = None;
+                app.ui.plugins_manage.confirm = None;
+            }
             app.run("plugin.remove", json!({"id": id}));
         }
         Some(Manage::Import) => import_dialog(app),
@@ -430,7 +501,11 @@ fn manage_window(app: &mut FigApp, ctx: &Context) {
             app.cancel_background(INSTALL);
             app.run_background(ctx, LIST, json!({"server": server}), Box::new(|_, _, _| {}));
         }
-        Some(Manage::Confirm(id)) => app.ui.plugins_manage.confirm = Some(id),
+        Some(Manage::Confirm(id)) => {
+            app.ui.plugins_manage.confirm = Some(id);
+            app.ui.plugins_manage.confirm_update = false;
+        }
+        Some(Manage::Update(id)) => update(app, ctx, &id),
         Some(Manage::StopBrowsing) => app.cancel_background(LIST),
         None => {}
     }
@@ -451,10 +526,13 @@ fn installed_tab(app: &FigApp, ui: &mut Ui, t: &Tokens) -> Option<Manage> {
     if plugins.is_empty() {
         widgets::label(ui, tr("No plugins yet. Import a development plugin from its figcraft-plugin.json."), t.text_secondary);
     }
+    // One install at a time: the Update buttons wait for it.
+    let installing = app.session.waiting_for(INSTALL);
     for (i, p) in plugins.iter().enumerate() {
         if i > 0 {
             ui.add_space(8.0);
         }
+        let update = pending_updates(&app.session).find(|u| u.entry.id == p.manifest.id);
         ui.horizontal(|ui| {
             let (tile, _) = ui.allocate_exact_size(egui::Vec2::splat(TILE), egui::Sense::hover());
             plugin_tile(ui, t, &app.session, &p.manifest, tile);
@@ -462,10 +540,21 @@ fn installed_tab(app: &FigApp, ui: &mut Ui, t: &Tokens) -> Option<Manage> {
                 ui.set_width(ROW_TEXT_W - TILE - ui.spacing().item_spacing.x);
                 ui.label(RichText::new(&p.manifest.name).font(semibold(12.0)).color(t.text));
                 widgets::label(ui, &summary(p), t.text_secondary);
+                if let Some(u) = update {
+                    let notice = if u.permissions_changed {
+                        trf("Version {version} is available. It asks for other permissions.", &[("version", &u.entry.version)])
+                    } else {
+                        trf("Version {version} is available.", &[("version", &u.entry.version)])
+                    };
+                    ui.add(egui::Label::new(RichText::new(notice).font(semibold(11.0)).color(t.text)).wrap());
+                }
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                 if widgets::button(ui, tr("Remove"), false, true).clicked() {
                     asked = Some(Manage::Remove(p.manifest.id.clone()));
+                }
+                if update.is_some() && widgets::button(ui, tr("Update"), true, !installing).clicked() {
+                    asked = Some(Manage::Update(p.manifest.id.clone()));
                 }
             });
         });
@@ -585,7 +674,11 @@ pub(crate) fn size(bytes: u64) -> String {
 /// from and its SHA-256, and installs only when Install is pressed.
 fn confirm_window(app: &mut FigApp, ctx: &Context, t: &Tokens) {
     let id = app.ui.plugins_manage.confirm.clone().unwrap_or_default();
-    let found = app.session.plugins.directory.as_ref().and_then(|l| Some((l.server.clone(), l.entries.iter().find(|e| e.id == id)?.clone())));
+    let found = if app.ui.plugins_manage.confirm_update {
+        pending_updates(&app.session).find(|u| u.entry.id == id).map(|u| (u.server.clone(), u.entry.clone()))
+    } else {
+        app.session.plugins.directory.as_ref().and_then(|l| Some((l.server.clone(), l.entries.iter().find(|e| e.id == id)?.clone())))
+    };
     let Some((server, e)) = found else {
         app.ui.plugins_manage.confirm = None;
         return;
@@ -648,12 +741,14 @@ fn confirm_window(app: &mut FigApp, ctx: &Context, t: &Tokens) {
     if install {
         // The window stays open (Installing…) until the download is in; an error leaves it open.
         let params = json!({"id": e.id, "version": e.version, "sha256": e.sha256, "server": server, "confirm": true});
+        app.ui.plugins_manage.updating = app.ui.plugins_manage.confirm_update.then(|| e.id.clone());
         app.run_background(
             ctx,
             INSTALL,
             params,
             Box::new(move |app, _, v| {
                 app.ui.plugins_manage.confirm = None;
+                app.ui.plugins_manage.updating = None;
                 let name = v["name"].as_str().unwrap_or(tr("the plugin")).to_string();
                 let args: &[(&str, &dyn std::fmt::Display)] = &[("name", &name)];
                 app.toast(if update { trf("Updated {name}", args) } else { trf("Installed {name}", args) });

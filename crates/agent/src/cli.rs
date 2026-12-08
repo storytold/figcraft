@@ -47,15 +47,15 @@ pub fn locate(kind: ApiKind) -> Option<PathBuf> {
 
 /// The file names the program may have. On Windows, npm and pnpm install a `.cmd` launcher and no
 /// `.exe`. A batch launcher can't carry a line break in an argument, so it is taken only for
-/// OpenCode, whose rules travel in its environment and whose prompt can go on standard input
-/// ([`prompt_on_stdin`]); Claude Code and Codex take their multi-line rules as arguments.
+/// OpenCode and Codex, whose request (with Codex's rules in it) can go on standard input
+/// ([`prompt_on_stdin`]); Claude Code takes its multi-line rules as an argument.
 fn file_names(kind: ApiKind, windows: bool) -> Vec<String> {
     let Some(name) = kind.program() else { return Vec::new() };
     if !windows {
         return vec![name.to_string()];
     }
     let mut names = vec![format!("{name}.exe")];
-    if kind == ApiKind::OpenCode {
+    if matches!(kind, ApiKind::OpenCode | ApiKind::Codex) {
         names.push(format!("{name}.cmd"));
     }
     names
@@ -73,10 +73,16 @@ fn is_batch(program: &Path) -> bool {
 }
 
 /// Whether the request goes to the program on standard input instead of as an argument: OpenCode
-/// started through a batch launcher, whose command line can't carry a line break and is cut off
-/// at about 8,000 characters.
+/// or Codex started through a batch launcher, whose command line can't carry a line break and is
+/// cut off at about 8,000 characters.
 fn prompt_on_stdin(turn: &Turn<'_>) -> bool {
-    turn.kind == ApiKind::OpenCode && is_batch(turn.program)
+    matches!(turn.kind, ApiKind::OpenCode | ApiKind::Codex) && is_batch(turn.program)
+}
+
+/// The request as the program reads it: Codex has no flag for added instructions, so its first
+/// turn carries FigCraft's rules ahead of the prompt.
+fn request(turn: &Turn<'_>) -> String {
+    if turn.kind == ApiKind::Codex && turn.session.is_none() { format!("{}\n\n---\n\n{}", turn.system, turn.prompt) } else { turn.prompt.to_string() }
 }
 
 /// End the program. A batch launcher runs the program as a process of its own, so on Windows the
@@ -225,9 +231,8 @@ pub fn command(turn: &Turn<'_>, files: &[PathBuf]) -> Command {
             for f in files {
                 cmd.arg("--image").arg(f);
             }
-            // Codex has no flag for added instructions: the first turn carries them.
-            let prompt = if turn.session.is_none() { format!("{}\n\n---\n\n{}", turn.system, turn.prompt) } else { turn.prompt.to_string() };
-            cmd.arg("--").arg(prompt);
+            // `-` reads the request from standard input.
+            cmd.arg("--").arg(if piped { "-".to_string() } else { request(turn) });
         }
         ApiKind::OpenCode => {
             let config = json!({
@@ -279,8 +284,10 @@ struct Staged(Option<PathBuf>);
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        if let Some(dir) = self.0.take() {
-            let _ = std::fs::remove_dir_all(dir);
+        if let Some(dir) = self.0.take()
+            && let Err(e) = std::fs::remove_dir_all(&dir)
+        {
+            log::warn!("can't remove the staged images: {}", e.kind());
         }
     }
 }
@@ -294,7 +301,7 @@ fn write_images(turn: &Turn<'_>, staged: &mut Staged) -> Result<Vec<PathBuf>, St
     use base64::Engine as _;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let dir = turn.workdir.join("attachments").join(format!("{stamp}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).map_err(|e| format!("can't make {}: {e}", dir.display()))?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("can't make the image folder: {}", e.kind()))?;
     staged.0 = Some(dir.clone());
     let mut out = Vec::new();
     for (n, i) in turn.images.iter().enumerate() {
@@ -306,7 +313,7 @@ fn write_images(turn: &Turn<'_>, staged: &mut Staged) -> Result<Vec<PathBuf>, St
         };
         let bytes = base64::engine::general_purpose::STANDARD.decode(i.data.as_bytes()).map_err(|e| format!("an attached image is damaged: {e}"))?;
         let path = dir.join(format!("{n}.{ext}"));
-        std::fs::write(&path, bytes).map_err(|e| format!("can't write {}: {e}", path.display()))?;
+        std::fs::write(&path, bytes).map_err(|e| format!("can't write an attached image: {}", e.kind()))?;
         out.push(path);
     }
     Ok(out)
@@ -462,7 +469,9 @@ pub struct Outcome {
 /// Run one turn to the end, streaming text through `on_text`; Stop kills the program.
 pub fn run(turn: &Turn<'_>, on_text: &mut dyn FnMut(&str), cancel: &Arc<AtomicBool>) -> Outcome {
     let mut outcome = Outcome { session: turn.session.map(str::to_string), usage: Usage::default(), stopped: false, error: None };
-    let _ = std::fs::create_dir_all(turn.workdir);
+    if let Err(e) = std::fs::create_dir_all(turn.workdir) {
+        log::warn!("can't create the working folder: {}", e.kind());
+    }
     let name = turn.kind.label();
     // Declared before the child, so the copies outlive it: removed after it has exited.
     let mut staged = Staged(None);
@@ -476,24 +485,31 @@ pub fn run(turn: &Turn<'_>, on_text: &mut dyn FnMut(&str), cancel: &Arc<AtomicBo
     let mut child = match command(turn, &files).spawn() {
         Ok(c) => c,
         Err(e) => {
-            outcome.error = Some(format!("can't start {name} ({}): {e}", turn.program.display()));
+            outcome.error = Some(format!("can't start {name}: {}", e.kind()));
             return outcome;
         }
     };
     if let Some(mut stdin) = child.stdin.take() {
         use std::io::Write as _;
-        let message = if prompt_on_stdin(turn) { turn.prompt.to_string() } else { stdin_message(turn) };
+        let message = if prompt_on_stdin(turn) { request(turn) } else { stdin_message(turn) };
         // Closing standard input after the message ends the request.
         std::thread::spawn(move || {
-            let _ = stdin.write_all(message.as_bytes());
-            let _ = stdin.write_all(b"\n");
+            if let Err(e) = stdin.write_all(message.as_bytes()).and_then(|()| stdin.write_all(b"\n")) {
+                log::warn!("can't send the message to the program: {e}");
+            }
         });
     }
     let (tx, rx) = channel::<String>();
     if let Some(stdout) = child.stdout.take() {
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
+                let line = match line {
+                    Ok(l) => l,
+                    Err(e) => {
+                        log::warn!("can't read the program's output: {e}");
+                        break;
+                    }
+                };
                 if tx.send(line).is_err() {
                     break;
                 }
@@ -549,7 +565,10 @@ pub fn run(turn: &Turn<'_>, on_text: &mut dyn FnMut(&str), cancel: &Arc<AtomicBo
             Err(e) => break Err(e),
         }
     };
-    let stderr = erx.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
+    let stderr = erx.recv_timeout(Duration::from_secs(2)).unwrap_or_else(|e| {
+        log::debug!("no stderr text from the program: {e}");
+        String::new()
+    });
     if !failed.is_empty() {
         outcome.error = Some(format!("{name}: {}", failed.join("; ")));
     } else if let Ok(s) = status
@@ -730,8 +749,11 @@ mod tests {
         assert_eq!(find_in([shims.clone(), native.clone()], &names), Some(shims.join("opencode.cmd")), "the earlier folder wins");
         std::fs::write(shims.join("opencode.exe"), "").expect("write");
         assert_eq!(find_in([shims.clone()], &names), Some(shims.join("opencode.exe")), "an .exe before a .cmd in one folder");
-        assert_eq!(find_in([shims.clone()], &file_names(ApiKind::Codex, true)), None, "its rules don't fit a batch command line");
+        assert_eq!(find_in([shims.clone()], &file_names(ApiKind::Codex, true)), Some(shims.join("codex.cmd")), "Codex installed by pnpm or npm");
+        std::fs::write(shims.join("claude.cmd"), "").expect("write");
+        assert_eq!(find_in([shims.clone()], &file_names(ApiKind::ClaudeCode, true)), None, "its rules don't fit a batch command line");
         assert!(file_names(ApiKind::OpenCode, false).iter().all(|n| !n.contains('.')), "no extension elsewhere");
+        assert!(file_names(ApiKind::Codex, false).iter().all(|n| !n.contains('.')), "no extension elsewhere");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -759,15 +781,77 @@ mod tests {
         assert!(args(&turn).ends_with(&["--".to_string(), long.clone()]), "a program takes it as an argument");
     }
 
-    /// A launcher named like OpenCode's, in a folder of its own, written from `body`.
+    #[test]
+    fn codex_takes_the_request_on_its_input_through_a_launcher() {
+        let dir = std::env::temp_dir();
+        let mut turn = Turn {
+            kind: ApiKind::Codex,
+            program: Path::new("C:/pnpm/codex.cmd"),
+            model: "",
+            session: None,
+            prompt: "first line\nsecond line",
+            system: "rules\nmore rules",
+            mcp_url: "http://127.0.0.1:1/mcp",
+            mcp_token: "t",
+            workdir: &dir,
+            images: &[],
+        };
+        let args = |t: &Turn<'_>| command(t, &[]).get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let first = args(&turn);
+        assert!(!first.iter().any(|a| a.contains('\n')), "a batch launcher can't pass a line break");
+        assert!(first.ends_with(&["--".to_string(), "-".to_string()]), "{first:?}");
+        assert_eq!(request(&turn), "rules\nmore rules\n\n---\n\nfirst line\nsecond line", "the first turn carries the rules");
+        turn.session = Some("th-1");
+        let resumed = args(&turn);
+        assert!(resumed.ends_with(&["--".to_string(), "-".to_string()]), "{resumed:?}");
+        assert_eq!(request(&turn), "first line\nsecond line");
+        turn.program = Path::new("C:/bin/codex.exe");
+        assert!(args(&turn).ends_with(&["--".to_string(), "first line\nsecond line".to_string()]), "a program takes it as an argument");
+    }
+
+    /// A launcher named `file`, in a folder of its own, written from `body`.
     #[cfg(windows)]
-    fn launcher(name: &str, body: &str) -> PathBuf {
+    fn launcher_named(name: &str, file: &str, body: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("figcraft-cli-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("dir");
-        let path = dir.join("opencode.cmd");
+        let path = dir.join(file);
         std::fs::write(&path, body.replace('\n', "\r\n")).expect("write");
         path
+    }
+
+    /// A launcher named like OpenCode's, in a folder of its own, written from `body`.
+    #[cfg(windows)]
+    fn launcher(name: &str, body: &str) -> PathBuf {
+        launcher_named(name, "opencode.cmd", body)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_codex_launcher_receives_the_rules_and_the_whole_request() {
+        // Writes its arguments and its input where the test can read them.
+        let program = launcher_named("codex-input", "codex.cmd", "@echo %* > \"%~dp0args.txt\"\n@findstr \"^\" > \"%~dp0got.txt\"\n");
+        let dir = program.parent().expect("dir").to_path_buf();
+        let prompt = "make a card & a \"button\" at 100%\nthen a second line";
+        let turn = Turn {
+            kind: ApiKind::Codex,
+            program: &program,
+            model: "",
+            session: None,
+            prompt,
+            system: "rules\nmore rules",
+            mcp_url: "http://127.0.0.1:1/mcp",
+            mcp_token: "t",
+            workdir: &dir,
+            images: &[],
+        };
+        let outcome = run(&turn, &mut |_| {}, &Arc::new(AtomicBool::new(false)));
+        assert_eq!(outcome.error, None);
+        let got = std::fs::read_to_string(dir.join("got.txt")).expect("the launcher ran");
+        assert_eq!(got.lines().collect::<Vec<_>>(), request(&turn).lines().collect::<Vec<_>>());
+        let args = std::fs::read_to_string(dir.join("args.txt")).expect("the launcher ran");
+        assert!(args.contains("read-only") && args.trim_end().ends_with("-- -"), "{args}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(windows)]
@@ -825,6 +909,43 @@ mod tests {
         assert!(run(&turn, &mut |_| {}, &cancel).stopped);
         std::thread::sleep(Duration::from_secs(4));
         assert!(!dir.join("late.txt").exists(), "the program the launcher started kept running");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Runs the Codex installed on this computer, signed in, through the launcher pnpm or npm
+    /// installed: `cargo test -p figcraft-agent --lib real_codex -- --ignored`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs Codex installed by pnpm or npm and signed in"]
+    fn real_codex_signs_in_and_answers_a_multi_line_request_through_its_launcher() {
+        let status = status(ApiKind::Codex);
+        let Status::Ready(program) = status else { panic!("Codex is not ready: {status:?}") };
+        assert!(is_batch(&program), "not a launcher: {}", program.display());
+        eprintln!("signed in; launcher: {}", program.display());
+        let dir = std::env::temp_dir().join(format!("figcraft-cli-real-codex-{}", std::process::id()));
+        let mut turn = Turn {
+            kind: ApiKind::Codex,
+            program: &program,
+            model: "",
+            session: None,
+            prompt: "Reply with the two words on the next two lines, joined by one space, and nothing else:\nALPHA\nBRAVO",
+            system: "This is a test of FigCraft.\nAnswer briefly; \"quotes\" & 100% stay as they are.",
+            mcp_url: "http://127.0.0.1:1/mcp",
+            mcp_token: "t",
+            workdir: &dir,
+            images: &[],
+        };
+        let mut text = String::new();
+        let first = run(&turn, &mut |t| text.push_str(t), &Arc::new(AtomicBool::new(false)));
+        assert_eq!(first.error, None);
+        assert!(text.contains("ALPHA BRAVO"), "{text:?}");
+        let session = first.session.expect("a session to resume");
+        turn.session = Some(&session);
+        turn.prompt = "Which word came first?\nAnswer with that one word.";
+        let mut again = String::new();
+        let second = run(&turn, &mut |t| again.push_str(t), &Arc::new(AtomicBool::new(false)));
+        assert_eq!(second.error, None);
+        assert!(again.contains("ALPHA"), "{again:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -19,9 +19,10 @@ mod tree;
 
 pub use clipboard::paste;
 use clipboard::{figcraft_svg_export, text_layers_text};
+pub(crate) use clipboard::{paste_mind_image, paste_mind_list, paste_mind_topics};
 use palette::palette;
 #[cfg(test)]
-pub(crate) use palette::{ActionRow, command_sections, palette_sections, recent_row, run_action};
+pub(crate) use palette::{ActionRow, ShortcutAction, command_sections, palette_sections, recent_row, run_action, shortcut_action};
 pub use palette::{PaletteTab, set_palette, toggle_palette};
 pub use select_layer::open_select_layer;
 use select_layer::{SELECT_LAYER, select_layer_ask_id, select_layer_menu};
@@ -45,6 +46,7 @@ pub const UI_COMMANDS: &[&str] = &[
     "edit.copyAsSvg",
     "edit.copyAsPng",
     "edit.copyLink",
+    "file.copyId",
 ];
 
 /// Dev Mode (the Inspect tab) refuses command `id` from the menus, shortcuts, clipboard, the
@@ -75,6 +77,13 @@ pub fn record_recent(app: &mut FigApp, key: &str) {
 pub(crate) fn copy_link(app: &mut FigApp, id: figcraft_doc::NodeId) {
     app.clipboard_set_text(&id.link());
     app.toast(tr("Link copied"));
+}
+
+/// Put open file `uid`'s link ([`figcraft_engine::Session::file_link`]), which an agent's call
+/// takes as its `document`, on the clipboard and say so (File ▸ Copy file ID, a file tab's menu).
+pub(crate) fn copy_file_id(app: &mut FigApp, uid: u64) {
+    app.clipboard_set_text(&figcraft_engine::Session::file_link(uid));
+    app.toast(tr("File ID copied"));
 }
 
 /// Run a menu, shortcut or palette action by id: actions that need the UI (dialogs, panels, the
@@ -162,6 +171,12 @@ pub fn invoke(app: &mut FigApp, id: &str) {
             // The selected layer's link, else the page's (#2507).
             if let Some(id) = app.session.selection().first().copied().or_else(|| app.session.page().ok()) {
                 copy_link(app, id);
+            }
+        }
+        // The file in front, from the menu or the Actions palette: the keyboard's way to it.
+        "file.copyId" => {
+            if let Ok(uid) = app.session.ds().map(|d| d.uid) {
+                copy_file_id(app, uid);
             }
         }
         "edit.findReplace" => app.ui.find = Some((String::new(), String::new())),

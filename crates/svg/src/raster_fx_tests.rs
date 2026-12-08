@@ -79,7 +79,7 @@ fn a_shader_embeds_the_layer_whole_as_the_renderer_draws_it() {
     let b64 = svg.split("data:image/png;base64,").nth(1).and_then(|s| s.split('"').next()).unwrap();
     let img = Pixmap::decode_png(&base64::engine::general_purpose::STANDARD.decode(b64).unwrap()).unwrap();
     let view = figcraft_render::raster_bounds(&d, n).and_then(|b| raster_view(b, RASTER_SCALE)).unwrap();
-    let want = figcraft_render::render_alone(&d, n, &view, Alone::WithEffects).unwrap();
+    let want = figcraft_render::render_alone(&d, n, &view, Alone::WithEffects, false).unwrap();
     assert_eq!((img.width(), img.height()), (want.width(), want.height()));
     let worst = img.data().iter().zip(want.data()).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
     assert!(worst <= 2, "{worst}");
@@ -106,7 +106,7 @@ fn a_shader_over_a_backdrop_effect_is_one_image_with_the_backdrop_in_it() {
         let b64 = svg.split("data:image/png;base64,").nth(1).and_then(|s| s.split('"').next()).unwrap();
         let img = Pixmap::decode_png(&base64::engine::general_purpose::STANDARD.decode(b64).unwrap()).unwrap();
         let view = figcraft_render::raster_bounds(&d, pane).and_then(|b| raster_view(b, RASTER_SCALE)).unwrap();
-        let want = backdrop::render_with_backdrop(&d, &[under, pane], pane, &view, None).unwrap();
+        let want = backdrop::render_with_backdrop(&d, &[under, pane], pane, &view, None, false).unwrap();
         assert_eq!((img.width(), img.height()), (want.width(), want.height()));
         let worst = img.data().iter().zip(want.data()).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
         assert!(worst <= 2, "{back:?}: {worst}");

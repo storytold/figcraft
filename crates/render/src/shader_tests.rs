@@ -168,7 +168,7 @@ fn over_a_backdrop_effect_the_layer_drawn_alone_matches_the_canvas() {
         let mut canvas = Pixmap::new(200, 160).unwrap();
         render_nodes_into(&d, &[f], &view, &mut canvas);
         let mut composed = backdrop::render_beneath(&d, &[f], pane, &view).unwrap();
-        let layer = backdrop::render_with_backdrop(&d, &[f], pane, &view, None).unwrap();
+        let layer = backdrop::render_with_backdrop(&d, &[f], pane, &view, None, false).unwrap();
         crate::paint::composite(&mut composed, (0, 0), &layer, 1.0, figcraft_color::BlendMode::Normal);
         let worst = canvas.data().iter().zip(composed.data()).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
         assert!(worst <= 3, "{back:?}: {worst}");
