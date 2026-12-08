@@ -1444,10 +1444,13 @@ names; modes chosen on layers inside the screen still win); `{type: "conditional
 `play`, `pause`, `muteUnmute`, `mute`, `unmute`, `skipForward`, `skipBackward` or `skipTo`; `secs`,
 0–86400, is how far a skip goes or where `skipTo` goes), and the triggers `{type: "afterVideoEnds"}`
 and `{type: "videoTime", secs}` fire on a layer with a video fill as its video comes round (each
-time round when it loops). `proto.videoPlayback {ids?, autoplay?, loop?, mute?}` sets a video
+time round when it loops). `proto.videoPlayback {ids?, index?, autoplay?, loop?, mute?}` sets a video
 fill's playback (all on by default) and answers `{autoplay, loop, mute, sound: false, note}`:
-FigCraft plays videos without sound, so mute is state only. The presenter's `ui.inspect` lists the
-videos on screen under `videos` (`time`, `playing`, `muted`). Expressions are `{value: {type: number|string|boolean|color|alias, value}}` (`alias` reads
+FigCraft plays videos without sound, so mute is state only. Without `index` it sets every video
+fill of the layers and reads the first; `index`, the fill's place among the layer's fills as the
+`fill.*` commands count it, sets or reads only that fill and is refused when it isn't a video fill.
+The presenter's `ui.inspect` lists the video fills on screen under `videos` (`id`, `fill`, `time`,
+`playing`, `muted`). Expressions are `{value: {type: number|string|boolean|color|alias, value}}` (`alias` reads
 a variable) or `{op: {op, args}}` with `add` (text joins when a string is involved), `subtract`,
 `multiply`, `divide`, `equals`, `notEqual`, `less`, `lessOrEqual`, `greater`, `greaterOrEqual`,
 `and`, `or`, `not` and `negate`; `{inMode: {variable, mode}}` reads a variable's value in one mode

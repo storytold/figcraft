@@ -239,6 +239,34 @@ fn an_edit_replaces_the_playback_actions_set() {
 }
 
 #[test]
+fn each_video_fill_of_a_layer_plays_by_its_own_options() {
+    let mut s = Session::new();
+    let a = id(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 300, "height": 400, "name": "A"})));
+    let v = id(&ex(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 64, "height": 64, "parent": a})));
+    let doc = s.doc_mut().unwrap();
+    let mut clip = |lumas: &[u8]| figcraft_format::add_image(doc, figcraft_format::video::test_clip(lumas).unwrap()).unwrap().0;
+    let (first, second) = (clip(&[30, 220, 120]), clip(&[200, 40, 90]));
+    doc.get_mut(v).unwrap().fills = vec![Paint::image(first, ImageScaleMode::Fill), Paint::image(second, ImageScaleMode::Fill)];
+    ex(&mut s, "proto.videoPlayback", json!({"id": v, "index": 0, "loop": false}));
+    ex(&mut s, "proto.videoPlayback", json!({"id": v, "index": 1, "autoplay": false, "mute": false}));
+    let mut u = Harness::new(s);
+    u.run("proto.present", json!({"start": a}));
+    let fill = |u: &Harness, k: usize| {
+        let all = presenter(u)["videos"].clone();
+        let v = all.as_array().and_then(|l| l.iter().find(|v| v["fill"] == json!(k))).cloned().unwrap_or_else(|| panic!("no fill {k}: {all}"));
+        (v["time"].as_f64().unwrap_or(f64::NAN), v["playing"] == json!(true), v["muted"] == json!(true))
+    };
+    u.frames(6, Vec::new);
+    let (at, playing, muted) = fill(&u, 0);
+    assert!(at > 0.0 && playing && muted, "fill 0 plays by itself, muted: {at}");
+    assert_eq!(fill(&u, 1), (0.0, false, false), "fill 1 waits on its first frame, unmuted");
+    u.frames(30, Vec::new);
+    let (at, playing, _) = fill(&u, 0);
+    assert!(!playing && at > 0.2 && at < 0.3, "fill 0 doesn't loop: it holds its last frame: {at}");
+    assert_eq!(fill(&u, 1), (0.0, false, false), "fill 1 still waits");
+}
+
+#[test]
 fn the_prototype_tabs_checkboxes_set_the_playback_options() {
     let mut s = Session::new();
     let v = id(&ex(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 64, "height": 64})));
@@ -265,5 +293,36 @@ fn the_prototype_tabs_checkboxes_set_the_playback_options() {
         u.frame(vec![]);
         let now = u.app.session.execute("proto.videoPlayback", &json!({"id": v})).unwrap();
         assert_eq!(now[key], json!(false), "{label} turned off: {now}");
+    }
+}
+
+#[test]
+fn a_layer_with_two_video_fills_shows_options_for_each() {
+    let mut s = Session::new();
+    let v = id(&ex(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 64, "height": 64})));
+    let doc = s.doc_mut().unwrap();
+    let mut clip = |lumas: &[u8]| figcraft_format::add_image(doc, figcraft_format::video::test_clip(lumas).unwrap()).unwrap().0;
+    let (first, second) = (clip(&[30, 220, 120]), clip(&[200, 40, 90]));
+    doc.get_mut(v).unwrap().fills = vec![Paint::image(first, ImageScaleMode::Fill), Paint::image(second, ImageScaleMode::Fill)];
+    let mut u = Harness::new(s);
+    u.run("select.set", json!({"ids": [v]}));
+    u.app.ui.right_tab = crate::RightTab::Prototype;
+    u.frame(vec![]);
+    u.ctx.enable_accesskit();
+    let read = |u: &mut Harness, k: usize| u.app.session.execute("proto.videoPlayback", &json!({"id": v, "index": k})).unwrap();
+    // The topmost fill (the last) is listed first, as in the Fill section.
+    for (nth, label, key, fill) in [(1, "Loop", "loop", 0), (0, "Mute", "mute", 1)] {
+        u.frame(vec![]);
+        let nodes = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
+        let mut boxes: Vec<_> = nodes.iter().filter(|(_, n)| n.label().is_some_and(|l| l.trim() == label)).filter_map(|(_, n)| n.bounds()).collect();
+        boxes.sort_by(|a, b| a.y0.total_cmp(&b.y0));
+        assert_eq!(boxes.len(), 2, "a {label:?} checkbox for each video fill");
+        let b = boxes[nth];
+        let at = pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+        u.button(at, true);
+        u.button(at, false);
+        u.frame(vec![]);
+        let (set, other) = (read(&mut u, fill), read(&mut u, 1 - fill));
+        assert_eq!((set[key].clone(), other[key].clone()), (json!(false), json!(true)), "{label} turned off on fill {fill} only");
     }
 }

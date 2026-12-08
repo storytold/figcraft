@@ -17,9 +17,15 @@ pub(super) struct Media {
 
 /// Layer `id`'s first video fill, with its length and the seconds a frame shows.
 fn video(doc: &Document, id: NodeId) -> Option<(&ImagePaint, f64, f64)> {
-    doc.node(id)?.fills.iter().find_map(|p| match &p.kind {
+    videos(doc, id).next().map(|(_, img, total, frame)| (img, total, frame))
+}
+
+/// Layer `id`'s video fills, each with its place among the fills, its length and the seconds a
+/// frame shows.
+fn videos(doc: &Document, id: NodeId) -> impl Iterator<Item = (usize, &ImagePaint, f64, f64)> {
+    doc.node(id).into_iter().flat_map(|n| n.fills.iter().enumerate()).filter_map(|(k, p)| match &p.kind {
         PaintKind::Image(img) => {
-            figcraft_render::images::video_timing(&img.image, doc.images.get(&img.image)).map(|(total, frame)| (img, total, frame))
+            figcraft_render::images::video_timing(&img.image, doc.images.get(&img.image)).map(|(total, frame)| (k, img, total, frame))
         }
         _ => None,
     })
@@ -182,22 +188,25 @@ impl Presenter {
 }
 
 impl Presenter {
-    /// The videos on the screen shown and its open overlays, for `ui.inspect`: where each is,
-    /// whether it plays and whether it is muted (state only: no sound is played).
+    /// The video fills on the screen shown and its open overlays, for `ui.inspect`: the layer and
+    /// the fill's place among its fills, where it is, whether it plays and whether it is muted
+    /// (state only: no sound is played). Each fill plays by its own options until an action on
+    /// its layer sets the layer's playback.
     pub(super) fn media_json(&self) -> Value {
         let Some(doc) = self.doc.as_ref() else { return Value::Null };
         let videos: Vec<Value> = self
             .media_roots()
             .into_iter()
             .flat_map(|root| doc.subtree(root))
-            .filter_map(|id| {
+            .flat_map(|id| {
                 let t = self.media_clock(doc, id, self.clock);
-                let (img, ..) = video(doc, id)?;
-                let m = self.media_of(img, id);
-                let mut shown = img.clone();
-                shown.video.playhead = Some(m.playhead);
-                let (at, playing) = figcraft_render::images::video_at(&shown, doc.images.get(&img.image), t)?;
-                Some(json!({"id": id, "time": at, "playing": playing, "muted": m.muted, "sound": false}))
+                videos(doc, id).filter_map(move |(k, img, ..)| {
+                    let m = self.media_of(img, id);
+                    let mut shown = img.clone();
+                    shown.video.playhead = Some(m.playhead);
+                    let (at, playing) = figcraft_render::images::video_at(&shown, doc.images.get(&img.image), t)?;
+                    Some(json!({"id": id, "fill": k, "time": at, "playing": playing, "muted": m.muted, "sound": false}))
+                })
             })
             .collect();
         json!(videos)
