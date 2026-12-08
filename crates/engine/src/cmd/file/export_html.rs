@@ -1,12 +1,13 @@
 //! A prototype as one self-contained HTML file (#2886): every visible top-level frame of a page as
 //! an embedded image, its click interactions as links. It opens from a local or network folder in
 //! any browser, offline. Screens switch through the URL fragment (`:target`), so the browser's
-//! own back and forward buttons and the "Back" action walk the screens shown.
+//! own back and forward buttons and the "Back" action walk the screens shown. A navigate link's
+//! transition plays as CSS transitions on the two screens' images; going back plays it reversed.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 
-use figcraft_doc::proto::{Action, Overflow, Transition, Trigger};
+use figcraft_doc::proto::{Action, Direction, Easing, Interaction, Overflow, Transition, Trigger};
 use figcraft_geom::Rect;
 
 use super::export::export_bytes_with;
@@ -17,35 +18,53 @@ use crate::dev::codegen::html::attr_escape;
 const MAX_SIDE: f64 = 8192.0;
 
 /// Screen links mark the history entry they make, so Back never leaves the prototype for the page
-/// it was opened from (that entry, and a `#s…` URL followed from elsewhere, carry no mark).
+/// it was opened from (that entry, and a `#s…` URL followed from elsewhere, carry no mark). The mark
+/// counts the entries and names the link's transition class (`data-t`) and its reverse (`data-r`):
+/// a screen change to a later entry plays the transition of the entry reached, to an earlier one
+/// the reverse of the entry left. While one plays, the body has the transition's class (`t3`), the
+/// screen left is `out` and the screen shown `in`; `from` puts them where it starts for one style
+/// pass. As in the player, both screens move inside the box of the screen shown: it clips its own
+/// image, and the screen left is clipped to that box through `--clip` (a dissolve shows both whole).
+/// Both screens' hotspots are hidden while it plays (no click or focus on a link that isn't
+/// where it is drawn), and come back when it ends or another change cuts it short. Viewers who ask
+/// for reduced motion get instant changes.
 ///
 /// Each time a screen shows, its After delay links start their timers (`arm`), counted from then.
 /// Following a link cancels them at once (`stop`), and a timer only acts while its own screen
 /// still shows and no screen change came in between (`g`), so a timer due in the same moment
 /// can't follow a link of the screen that just went away. Long delays wait in steps the browser's
-/// timer can hold. A new tab the browser blocks without a click shows the link instead, for the
-/// viewer to click. A history entry the script didn't arm itself (`on` holds the one it did, none
-/// after a cancel) arms its screen when it shows, also when it shows the same screen as the last,
-/// as the start screen's entries with and without a fragment do. Leaving the page (a link in the
-/// same tab) cancels the timers; when the browser brings the page back from its cache, the screen's
+/// timer can hold. A delayed link is followed as a click on it, so a screen link plays its
+/// transition. A new tab the browser blocks without a click shows the link instead, for the viewer
+/// to click. A history entry the script didn't arm itself (`on` holds the one it did, none after a
+/// cancel) arms its screen when it shows, also when it shows the same screen as the last, as the
+/// start screen's entries with and without a fragment do. Leaving the page (a link in the same
+/// tab) cancels the timers; when the browser brings the page back from its cache, the screen's
 /// delays count again from then.
-const NAV_SCRIPT: &str = "let t=[],g=0,on;\
-const cur=()=>{const s=location.hash&&document.getElementById(location.hash.slice(1));return s&&s.classList.contains('s')?s:document.querySelector('.start')};\
-const stop=()=>{t.forEach(clearTimeout);t=[];g++;on=null};\
+const NAV_SCRIPT: &str = "const R=matchMedia('(prefers-reduced-motion: reduce)'),b=document.body,shown=()=>document.querySelector('.s:target')||document.querySelector('.start');\
+let st=history.state||{i:0},cur=shown(),end,tm=[],g=0,on;\
+const stop=()=>{tm.forEach(clearTimeout);tm=[];g++;on=null};\
 const fire=a=>{if(!a.target)return a.click();const w=open(a.href,'_blank');if(w)w.opener=null;else{a.hidden=false;a.className='late'}};\
-const arm=()=>{stop();document.querySelectorAll('.late').forEach(a=>{a.hidden=true;a.className=''});on=location.hash;const s=cur(),k=g;\
+const arm=()=>{stop();document.querySelectorAll('.late').forEach(a=>{a.hidden=true;a.className=''});on=location.hash;const s=shown(),k=g;\
 s.querySelectorAll('a[data-after]').forEach(a=>{const at=performance.now()+ +a.dataset.after;\
-const w=()=>{if(k!==g||cur()!==s)return;const r=at-performance.now();if(r>0)t.push(setTimeout(w,Math.min(r,2e9)));else fire(a)};\
-t.push(setTimeout(w,Math.min(+a.dataset.after,2e9)))})};\
+const w=()=>{if(k!==g||shown()!==s)return;const r=at-performance.now();if(r>0)tm.push(setTimeout(w,Math.min(r,2e9)));else fire(a)};\
+tm.push(setTimeout(w,Math.min(+a.dataset.after,2e9)))})};\
 document.addEventListener('click',e=>{const a=e.target.closest('a');if(!a||a.target)return;\
-if(a.matches('[href^=\"#s\"]')){e.preventDefault();if(a.hash!==location.hash){location.hash=a.hash;history.replaceState(1,'');arm()}}\
+if(a.matches('[href^=\"#s\"]')){e.preventDefault();if(a.hash!==location.hash){location.hash=a.hash;history.replaceState({i:st.i+1,t:a.dataset.t,r:a.dataset.r},'');arm()}}\
 else if(a.href.startsWith('javascript:')&&history.state)stop()});\
-addEventListener('hashchange',()=>{if(location.hash!==on)arm()});\
-addEventListener('pagehide',stop);addEventListener('pageshow',e=>{if(e.persisted)arm()});arm()";
+addEventListener('hashchange',()=>{const n=history.state||{i:0},f=cur,t=shown(),k=n.i>st.i?n.t:n.i<st.i?st.r:null;st=n;cur=t;if(end)end();if(k!=null&&f&&t&&f!==t&&!R.matches)play(f,t,'t'+k);\
+if(location.hash!==on)arm()});\
+addEventListener('pagehide',stop);addEventListener('pageshow',e=>{if(e.persisted)arm()});arm();\
+function play(f,t,c){f.classList.add('out');t.classList.add('in');b.classList.add(c,'from');\
+const a=t.getBoundingClientRect(),o=f.getBoundingClientRect();f.style.setProperty('--clip',`inset(${a.top-o.top}px ${o.right-a.right}px ${o.bottom-a.bottom}px ${a.left-o.left}px)`);\
+b.offsetWidth;b.classList.remove('from');\
+const s=parseFloat(getComputedStyle(t.querySelector('img')).transitionDuration)||0,h=setTimeout(end=()=>{clearTimeout(h);end=null;f.style.removeProperty('--clip');f.classList.remove('out');t.classList.remove('in');b.classList.remove(c)},s*1000+50)}";
+
+/// How a navigate link changes screens: its transition, duration (ms) and easing.
+type Motion = (Transition, u32, Easing);
 
 /// What one hotspot does in the exported page.
 enum Link {
-    Screen(usize),
+    Screen(usize, Motion),
     Back,
     Url { url: String, new_tab: bool },
 }
@@ -75,6 +94,8 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
     let start = flows.iter().find_map(|f| doc.top_level_frame(f.start).and_then(|t| index.get(&t).copied())).unwrap_or(0);
     let mut left_out = BTreeSet::new();
     let mut screens = Vec::with_capacity(frames.len());
+    // Each transition the links play: the key that tells it apart, and its CSS rules.
+    let mut motions: Vec<(String, String)> = Vec::new();
     for (i, &(frame, area)) in frames.iter().enumerate() {
         if doc.subtree(frame).iter().any(|n| doc.node(*n).is_some_and(|n| n.overflow != Overflow::None)) {
             left_out.insert("scrolling (screens show at their own size)".into());
@@ -94,7 +115,7 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
             let _ = write!(
                 s,
                 "<a {} aria-label=\"{}\" style=\"left:{:.3}%;top:{:.3}%;width:{:.3}%;height:{:.3}%\"></a>",
-                link_attrs(&link),
+                link_attrs(&link, &mut motions),
                 attr_escape(&doc.get(node)?.name),
                 pct(r.x0 - area.x0, w),
                 pct(r.y0 - area.y0, h),
@@ -109,7 +130,7 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
                 Link::Url { url, .. } => attr_escape(url),
                 _ => String::new(),
             };
-            let _ = write!(s, "<a hidden data-after=\"{ms}\" {}>{text}</a>", link_attrs(&link));
+            let _ = write!(s, "<a hidden data-after=\"{ms}\" {}>{text}</a>", link_attrs(&link, &mut motions));
         }
         s.push_str("</section>");
         screens.push((i, s));
@@ -117,6 +138,7 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
     // The start screen goes last: it shows until a screen before it is the URL's target.
     screens.sort_by_key(|(i, _)| *i == start);
     let body: String = screens.into_iter().map(|(_, s)| s).collect();
+    let motion_css: String = motions.into_iter().map(|(_, css)| css).collect();
     let html = format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><style>\
          html,body{{margin:0;height:100%}}body{{display:flex;align-items:center;justify-content:center;overflow:hidden;background:{}}}\
@@ -124,6 +146,8 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
          .s img{{display:block;width:100%;height:100%}}.s a{{position:absolute}}.s a:focus-visible{{outline:2px solid #0d99ff;outline-offset:2px}}\
          .s a.late{{left:50%;bottom:12px;transform:translateX(-50%);max-width:90%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;\
          padding:8px 12px;border-radius:6px;background:#fff;color:#000;box-shadow:0 1px 4px #0006;font:13px system-ui,sans-serif}}\
+         .s.out{{display:block!important;position:absolute;pointer-events:none;clip-path:var(--clip,none)}}.s.in{{overflow:hidden;z-index:1}}\
+         .s.in a,.s.out a{{visibility:hidden;pointer-events:none}}{motion_css}\
          </style></head><body>{body}<script>{NAV_SCRIPT}</script></body></html>",
         attr_escape(&doc.name),
         background.to_css_hex()
@@ -131,15 +155,24 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
     Ok((html, frames.len(), left_out.into_iter().collect()))
 }
 
-/// The `href` (and `target`) attributes of a link.
-fn link_attrs(link: &Link) -> String {
-    match link {
-        Link::Screen(j) => format!("href=\"#s{j}\""),
+/// The `href` (and `target`) attributes of a link, and a screen link's transition classes forward
+/// (`data-t`) and back (`data-r`).
+fn link_attrs(link: &Link, motions: &mut Vec<(String, String)>) -> String {
+    let mut attrs = match link {
+        Link::Screen(j, _) => format!("href=\"#s{j}\""),
         // Only entries the page's own links made (see the script) go back to another screen.
         Link::Back => "href=\"javascript:if(history.state)history.back()\"".into(),
         Link::Url { url, new_tab: true } => format!("href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\"", attr_escape(url)),
         Link::Url { url, new_tab: false } => format!("href=\"{}\"", attr_escape(url)),
+    };
+    if let Link::Screen(_, (tr, ms, easing)) = *link {
+        for (attr, tr) in [("t", tr), ("r", tr.reversed())] {
+            if tr != Transition::Instant {
+                let _ = write!(attrs, " data-{attr}=\"{}\"", motion_class(motions, tr, ms, easing));
+            }
+        }
     }
+    attrs
 }
 
 /// The link a hotspot's click makes: its first click interaction's first navigate, back or open
@@ -157,11 +190,8 @@ fn link_of(doc: &Document, node: NodeId, index: &HashMap<NodeId, usize>, left_ou
         if it.delay_secs() > 0.0 {
             left_out.insert("delays (links act at once)".into());
         }
-        if it.transition != Transition::Instant {
-            left_out.insert("transitions (screens change instantly)".into());
-        }
         for a in &it.actions {
-            match (&link, action_link(doc, a, index, left_out)) {
+            match (&link, action_link(doc, it, a, index, left_out)) {
                 (None, found) => link = found,
                 (Some(_), Some(_)) => {
                     left_out.insert("a click's links after its first".into());
@@ -182,12 +212,9 @@ fn delayed_links(doc: &Document, frame: NodeId, index: &HashMap<NodeId, usize>, 
         let Some(n) = doc.node(node) else { continue };
         for it in &n.interactions {
             let Trigger::AfterDelay { ms } = it.trigger else { continue };
-            if it.transition != Transition::Instant {
-                left_out.insert("transitions (screens change instantly)".into());
-            }
             let mut link = None;
             for a in &it.actions {
-                match (&link, action_link(doc, a, index, left_out)) {
+                match (&link, action_link(doc, it, a, index, left_out)) {
                     (None, found) => link = found,
                     (Some(_), Some(_)) => {
                         left_out.insert("a delay's links after its first".into());
@@ -201,15 +228,24 @@ fn delayed_links(doc: &Document, frame: NodeId, index: &HashMap<NodeId, usize>, 
     out
 }
 
-/// The link one action makes; what the page can't play goes into `left_out`.
-fn action_link(doc: &Document, a: &Action, index: &HashMap<NodeId, usize>, left_out: &mut BTreeSet<String>) -> Option<Link> {
+/// The link one action of interaction `it` makes, a screen link with the interaction's transition;
+/// what the page can't play goes into `left_out`.
+fn action_link(doc: &Document, it: &Interaction, a: &Action, index: &HashMap<NodeId, usize>, left_out: &mut BTreeSet<String>) -> Option<Link> {
     match a {
         Action::Navigate { dest, .. } => {
             if doc.node(*dest).is_some_and(|n| matches!(n.kind, NodeKind::Section { .. })) {
                 left_out.insert("returning to a section's last shown frame (links open its first)".into());
             }
             match crate::proto_run::navigate_target(doc, *dest, &HashMap::new()).and_then(|f| index.get(&f)) {
-                Some(j) => Some(Link::Screen(*j)),
+                Some(j) => {
+                    let tr = if it.transition == Transition::SmartAnimate {
+                        left_out.insert("smart animate (plays as dissolve)".into());
+                        Transition::Dissolve
+                    } else {
+                        it.transition
+                    };
+                    Some(Link::Screen(*j, (tr, it.duration_ms, it.easing)))
+                }
                 None => {
                     left_out.insert("links to frames on other pages or hidden frames".into());
                     None
@@ -229,6 +265,100 @@ fn action_link(doc: &Document, a: &Action, index: &HashMap<NodeId, usize>, left_
     }
 }
 
+/// The index of the CSS class (`t{index}`) that plays `tr`, adding its rules the first time.
+fn motion_class(motions: &mut Vec<(String, String)>, tr: Transition, ms: u32, easing: Easing) -> usize {
+    let key = format!("{tr:?} {ms} {easing:?}");
+    if let Some(k) = motions.iter().position(|(m, _)| *m == key) {
+        return k;
+    }
+    let k = motions.len();
+    motions.push((key, motion_css(k, tr, ms, easing)));
+    k
+}
+
+/// The rules of transition class `t{k}`, placing the two screens as the player does: offsets are
+/// fractions of each screen's own size; the screen shown fades in or moves from where it starts to
+/// its place while the screen left moves away from its place.
+fn motion_css(k: usize, tr: Transition, ms: u32, easing: Easing) -> String {
+    let way = |d: Direction| match d {
+        Direction::Left => (-1.0, 0.0),
+        Direction::Right => (1.0, 0.0),
+        Direction::Top => (0.0, -1.0),
+        Direction::Bottom => (0.0, 1.0),
+    };
+    let times = |(x, y): (f64, f64), f: f64| (x * f, y * f);
+    // Where the screen shown starts (and whether it fades in), where the screen left ends, and
+    // whether the screen left is drawn on top.
+    let ((to, fade), from, from_on_top) = match tr {
+        Transition::Instant => return String::new(),
+        Transition::Dissolve | Transition::SmartAnimate => (((0.0, 0.0), true), (0.0, 0.0), false),
+        Transition::MoveIn { direction } => ((times(way(direction), -1.0), false), (0.0, 0.0), false),
+        Transition::MoveOut { direction } => (((0.0, 0.0), false), way(direction), true),
+        Transition::Push { direction } => ((times(way(direction), -1.0), false), way(direction), false),
+        Transition::SlideIn { direction } => ((times(way(direction), -1.0), false), times(way(direction), 0.3), false),
+        Transition::SlideOut { direction } => ((times(way(direction), -0.3), false), way(direction), true),
+    };
+    let translate = |(x, y): (f64, f64)| format!("translate({}%,{}%)", num(x * 100.0), num(y * 100.0));
+    let t = format!(".t{k}");
+    let secs = num(easing.seconds(ms));
+    let curve = easing_css(easing);
+    let mut css = format!("{t}:not(.from) .in img,{t}:not(.from) .out img{{");
+    if curve.starts_with("linear(") {
+        // Browsers without `linear()` drop the declaration after this one and keep this.
+        let _ = write!(css, "transition:transform {secs}s ease-out,opacity {secs}s ease-out;");
+    }
+    let _ = write!(css, "transition:transform {secs}s {curve},opacity {secs}s {curve}}}");
+    let _ = write!(css, "{t}.from .in img{{transform:{}{}}}", translate(to), if fade { ";opacity:0" } else { "" });
+    if from != (0.0, 0.0) {
+        let _ = write!(css, "{t} .out img{{transform:{}}}{t}.from .out img{{transform:none}}", translate(from));
+    }
+    if from_on_top {
+        let _ = write!(css, "{t} .out{{z-index:2}}");
+    }
+    if fade {
+        // A dissolve moves nothing: the screen left shows whole under the one fading in.
+        let _ = write!(css, "{t} .s.out{{clip-path:none}}");
+    }
+    css
+}
+
+/// An easing as a CSS timing function: the curves as `cubic-bezier`, the springs sampled into
+/// `linear()` over the time they take to settle.
+fn easing_css(easing: Easing) -> String {
+    let bezier = |x1: f64, y1: f64, x2: f64, y2: f64| {
+        let fin = |v: f64, d: f64| if v.is_finite() { v } else { d };
+        format!(
+            "cubic-bezier({},{},{},{})",
+            num(fin(x1, 0.42).clamp(0.0, 1.0)),
+            num(fin(y1, 0.0).clamp(-10.0, 10.0)),
+            num(fin(x2, 0.58).clamp(0.0, 1.0)),
+            num(fin(y2, 1.0).clamp(-10.0, 10.0))
+        )
+    };
+    match easing {
+        Easing::Linear => "linear".into(),
+        Easing::EaseIn => bezier(0.32, 0.0, 0.67, 0.0),
+        Easing::EaseOut => bezier(0.33, 1.0, 0.68, 1.0),
+        Easing::EaseInOut => bezier(0.65, 0.0, 0.35, 1.0),
+        Easing::EaseInBack => bezier(0.36, 0.0, 0.66, -0.56),
+        Easing::EaseOutBack => bezier(0.34, 1.56, 0.64, 1.0),
+        Easing::EaseInOutBack => bezier(0.68, -0.6, 0.32, 1.6),
+        Easing::CustomBezier { x1, y1, x2, y2 } => bezier(x1, y1, x2, y2),
+        Easing::Gentle | Easing::Quick | Easing::Bouncy | Easing::Slow | Easing::CustomSpring { .. } => {
+            const STEPS: u32 = 40;
+            let points: Vec<String> = (0..=STEPS).map(|i| num(easing.eval(f64::from(i) / f64::from(STEPS)))).collect();
+            format!("linear({})", points.join(","))
+        }
+    }
+}
+
+/// A CSS number: at most three decimals, without trailing zeros or a negative zero.
+fn num(v: f64) -> String {
+    let s = format!("{:.3}", if v.is_finite() { v } else { 0.0 });
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" { "0".into() } else { s.into() }
+}
+
 /// Only links a browser opens as a page or mail: never `javascript:` or `file:` from a document.
 fn is_web_link(url: &str) -> bool {
     let u = url.trim().to_ascii_lowercase();
@@ -244,6 +374,7 @@ fn trigger_kind(t: &Trigger) -> &'static str {
         Trigger::MouseLeave => "Mouse leave",
         Trigger::AfterDelay { .. } => "After delay",
         Trigger::KeyPress { .. } => "Key/Gamepad",
+        Trigger::AfterVideoEnds | Trigger::VideoTime { .. } => "Video",
         Trigger::OnClick | Trigger::MouseDown | Trigger::MouseUp => "On click",
     }
 }
@@ -255,6 +386,7 @@ fn action_kind(a: &Action) -> &'static str {
         Action::ChangeTo { .. } => "change to (interactive components)",
         Action::SetVariable { .. } | Action::SetVariableMode { .. } | Action::Conditional { .. } => "variables and conditionals",
         Action::Navigate { .. } | Action::Back | Action::OpenUrl { .. } => "links",
+        Action::Video { .. } => "video playback",
     }
 }
 

@@ -108,6 +108,8 @@ impl Session {
     }
 
     pub fn set_tool(&mut self, t: ToolId) {
+        // A held stroke's shape (#2641) goes with the stroke it belonged to.
+        self.tool.ink_hold = Default::default();
         if self.tool.tool == ToolId::Pen
             && t != ToolId::Pen
             && let Err(e) = self.pen_finish()
@@ -116,6 +118,17 @@ impl Session {
         }
         if !matches!(t, ToolId::Move | ToolId::Scale | ToolId::Hand) && self.ds().is_ok_and(|d| d.vector_edit.is_some()) {
             let _ = crate::vectoredit::end(self);
+        }
+        // A strip of tape still being dragged out: the tape tool chosen again leaves the drag as it
+        // is; another tool ends it, taking away only the strip shown, so its interaction doesn't
+        // stay open with no gesture left to finish it and edits made meanwhile stay.
+        if matches!(self.tool.gesture, Gesture::Tape { .. }) {
+            if t == ToolId::Tape {
+                return;
+            }
+            if let Err(e) = self.tape_abandon() {
+                log::warn!("dropping the tape preview on tool switch: {e}");
+            }
         }
         // The placement crosshair goes with a change of tool, not with the same tool chosen again.
         if self.tool.tool != t {
@@ -155,19 +168,30 @@ impl Session {
     /// Drop the gesture under way (a drag, a resize, a shape being drawn), restoring the document
     /// as Escape does; the UI calls it when Dev Mode starts, where nothing may move.
     pub fn drop_gesture(&mut self) -> Result<()> {
+        if matches!(self.tool.gesture, Gesture::Tape { .. }) {
+            // Only the strip shown goes: an edit made during the drag stays.
+            return self.tape_abandon();
+        }
         self.tool.gesture = Gesture::None;
         self.tool.highlighter_preview = None;
+        self.tool.ink_hold = Default::default();
         self.cancel_interaction()
     }
 
     /// Feed one pointer event to the current tool.
     pub fn pointer(&mut self, ev: &PointerEvent) -> Result<()> {
+        // A click that added a point at a midpoint is kept now, unless this goes on its
+        // double-click.
+        if !self.continues_click(ev) {
+            self.settle_click()?;
+        }
         // A held button sends the same move every frame: running the gesture again would only
         // rebuild the same preview (a new document, and a canvas render, every frame).
         if ev.kind != PointerKind::Move {
             self.tool.last_move = None;
         } else if self.tool.busy() {
-            if self.tool.last_move.as_ref() == Some(ev) {
+            // A marker or highlighter stroke that rested long enough goes on: the rest makes a shape.
+            if self.tool.last_move.as_ref() == Some(ev) && !self.ink_hold_due() {
                 return Ok(());
             }
             self.tool.last_move = Some(ev.clone());
@@ -216,6 +240,7 @@ impl Session {
                     // The preview draws in the colour the stroke will have (#1741).
                     self.tool.overlay.pen_color = self.pencil_color_at(ev.p()).ok();
                     self.tool.gesture = Gesture::Pencil { points: vec![ev.p()], pressure: vec![ev.pressure] };
+                    self.tool.ink_hold = Default::default();
                     Ok(())
                 }
                 ToolId::Comment => {
