@@ -483,6 +483,34 @@ fn a_simple_stroke_follows_a_corner_past_half_the_side() {
     }
 }
 
+/// A corner that fills its whole side, beside a sharp one: an inside stroke's middle line, moved
+/// in by half the weight, no longer fits the box moved in, and refitted it would leave the corner.
+/// It exports as the stroke's outline instead, whose band keeps its width round the corner.
+#[test]
+fn an_inside_stroke_on_a_corner_that_fills_its_side_exports_as_an_outline() {
+    let mut doc = Document::new("corner");
+    let p = doc.first_page().unwrap();
+    let n = doc.create(p, NodeKind::Rectangle, "R", 0.0, 0.0, 100.0, 40.0).unwrap();
+    let node = doc.get_mut(n).unwrap();
+    node.fills.clear();
+    node.strokes = vec![Paint::solid(Color::from_hex("000000").unwrap())];
+    (node.stroke.weight, node.stroke.align, node.corners.radii) = (10.0, figcraft_doc::StrokeAlign::Inside, [40.0, 0.0, 0.0, 0.0]);
+    let svg = export_svg(&doc, &[n], &SvgOptions { simplify_stroke: true, ..SvgOptions::default() }).unwrap();
+    assert!(!svg.contains("stroke-width"), "not a simple stroke\n{svg}");
+    let path = svg.split("<path").nth(1).unwrap();
+    let data = path.split(" d=\"").nth(1).and_then(|s| s.split('"').next()).unwrap();
+    let bez = BezPath::from_svg(data).unwrap();
+    let even_odd = path.contains("evenodd");
+    let inside = |x: f64, y: f64| {
+        let w = figcraft_geom::Shape::winding(&bez, figcraft_geom::Point::new(x, y));
+        if even_odd { w % 2 != 0 } else { w != 0 }
+    };
+    // 31.8 from the corner's centre (40, 40): in the band; 20.6 from it: in the hole.
+    assert!(inside(12.0, 25.0), "in the band round the corner\n{data}");
+    assert!(!inside(35.0, 20.0), "in the hole\n{data}");
+    assert!(inside(70.0, 5.0) && !inside(70.0, 15.0), "the top band is the weight\n{data}");
+}
+
 #[test]
 fn shared_xml_escaping_keeps_markup_controls_and_attribute_whitespace() {
     let input = "A<&\"'\t\n\r\u{1}\u{fffe}🦊";

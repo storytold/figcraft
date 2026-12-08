@@ -916,6 +916,12 @@ impl W<'_> {
                         if fitted.iter().zip(radii).any(|(c, r)| *c > 0.0 && r <= 0.0) {
                             return None;
                         }
+                        // Shifted radii that no longer fit the shifted box would be refitted round
+                        // other centres, off the corner: the outline draws those.
+                        let refit = figcraft_geom::fit_radii(r.width(), r.height(), radii);
+                        if refit.iter().zip(radii).any(|(a, b)| (a - b).abs() > 1e-9 * b.max(1.0)) {
+                            return None;
+                        }
                         if radii.iter().all(|c| *c <= r.width().min(r.height()) / 2.0) {
                             let [tl, tr, br, bl] = radii;
                             figcraft_geom::kurbo::Shape::to_path(&figcraft_geom::kurbo::RoundedRect::from_rect(r, (tl, tr, br, bl)), 0.1)

@@ -110,6 +110,33 @@ fn stroke_edges_offset_the_drawn_corner() {
     assert!((start(&ring(&n, 4.0).unwrap()) - (4.0 + drawn - 4.0)).abs() < 1e-9, "{}", start(&ring(&n, 4.0).unwrap()));
 }
 
+/// A large corner beside a sharp one, the whole of its side: moved in by an inside stroke's weight
+/// it no longer fits the box moved in. The stroke keeps its width round the corner (its inner edge
+/// 30 from the corner's centre) instead of refitting it to 20 round another centre.
+#[test]
+fn an_inside_stroke_keeps_its_width_round_a_corner_that_fills_its_side() {
+    let mut d = Document::new("inside");
+    let page = d.first_page().unwrap();
+    let r = d.create(page, NodeKind::Rectangle, "R", 0.0, 0.0, 100.0, 40.0).unwrap();
+    let n = d.get_mut(r).unwrap();
+    n.corners.radii = [40.0, 0.0, 0.0, 0.0];
+    n.strokes = vec![Paint::solid(Color::BLACK)];
+    (n.stroke.weight, n.stroke.align) = (10.0, figcraft_doc::StrokeAlign::Inside);
+    let v = View { origin: (-10.0, -10.0), scale: 4.0, width: 480, height: 240 };
+    let p = render_view_single(&d, page, &v, &Options { background: Some(Color::WHITE), ..Default::default() }).unwrap();
+    let dark = |x: f64, y: f64| {
+        let (px, py) = (((x + 10.0) * 4.0) as u32, ((y + 10.0) * 4.0) as u32);
+        p.data()[((py * p.width() + px) * 4) as usize] < 0x80
+    };
+    // 31.8 from the corner's centre (40, 40): in the band. A refitted 20 corner round (30, 30)
+    // left it in the hole.
+    assert!(dark(12.0, 25.0), "in the band round the corner");
+    // 20.6 from the centre: in the hole.
+    assert!(!dark(35.0, 20.0), "in the hole");
+    // The straight sides are the weight: the top band, the hole under it, the right band.
+    assert!(dark(70.0, 5.0) && !dark(70.0, 15.0) && dark(95.0, 20.0));
+}
+
 #[test]
 fn a_stroke_follows_the_full_corner() {
     let (mut d, page, f) = pill();

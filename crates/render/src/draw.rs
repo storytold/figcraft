@@ -301,6 +301,22 @@ fn ring_stroke(n: &Node, closed: bool) -> bool {
     plain_stroke(n) && closed && props.align != StrokeAlign::Center
         // An outside ring grows square corners as miters; other joins take the generic outline.
         && !(props.align == StrokeAlign::Outside && props.join != StrokeJoin::Miter && n.corners.radii.contains(&0.0))
+        // Inside, the corners moved in by the weight must still fit the box moved in, or the ring
+        // would refit them and its band would narrow round the corner. (Outside they always fit,
+        // and a weight that fits also fits at half.)
+        && (props.align != StrokeAlign::Inside || offset_corners_fit(n, props.weight))
+}
+
+/// Whether `n`'s drawn corner radii, moved `inset` inwards, still fit its box moved in as much, so
+/// [`ring`] offsets them as they are. True for a shape [`ring`] doesn't draw as a rounded box, or
+/// one inset to nothing.
+fn offset_corners_fit(n: &Node, inset: f64) -> bool {
+    let (ww, hh) = (n.width - 2.0 * inset, n.height - 2.0 * inset);
+    if !(ww > 0.0 && hh > 0.0 && n.corners.style.is_round() && n.corners.smoothing == 0.0) {
+        return true;
+    }
+    let moved = figcraft_geom::fit_radii(n.width, n.height, n.corners.radii).map(|r| if r > 0.0 { (r - inset).max(0.0) } else { 0.0 });
+    figcraft_geom::fit_radii(ww, hh, moved).iter().zip(moved).all(|(a, b)| (a - b).abs() <= 1e-9 * b.max(1.0))
 }
 
 /// A rect's or full ellipse's outline moved `inset` inwards (outwards when negative), `None` for
