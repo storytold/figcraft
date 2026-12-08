@@ -151,6 +151,12 @@ pub fn models(kind: ApiKind) -> Option<Vec<String>> {
 
 /// Run `program args`, giving up after 20 seconds; its standard output, or `None`.
 fn output(program: &Path, args: &[&str]) -> Option<String> {
+    finished(program, args, None).map(|(_, s)| s)
+}
+
+/// Run `program args`: whether it exited successfully, and its standard output and error. `None`
+/// when it couldn't start, took longer than 20 seconds, or `cancel` was set while it ran.
+fn finished(program: &Path, args: &[&str], cancel: Option<&AtomicBool>) -> Option<(bool, String)> {
     let mut child = hidden(&mut Command::new(program)).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
     let mut stdout = child.stdout.take()?;
     let mut stderr = child.stderr.take()?;
@@ -162,16 +168,26 @@ fn output(program: &Path, args: &[&str]) -> Option<String> {
         let _ = stderr.read_to_string(&mut e);
         let _ = tx.send(format!("{s}\n{e}"));
     });
-    match rx.recv_timeout(Duration::from_secs(20)) {
-        Ok(s) => {
-            let _ = child.wait();
-            Some(s)
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            break;
         }
-        Err(_) => {
-            stop(&mut child, program);
-            None
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(left.min(Duration::from_millis(100))) {
+            Ok(s) => {
+                let ok = child.wait().is_ok_and(|s| s.success());
+                return Some((ok, s));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
+    stop(&mut child, program);
+    None
 }
 
 /// Everything one turn needs to start the program.
@@ -199,17 +215,18 @@ const TOKEN_ENV: &str = "FIGCRAFT_MCP_TOKEN";
 /// Without it, `run` joins the background service when one is running, and that service never sees
 /// the agent and MCP server FigCraft hands over in `OPENCODE_CONFIG_CONTENT`: the turn fails with
 /// "Agent not found". Asked once per program (`run --help`), because an OpenCode that doesn't know
-/// the flag refuses it as an unknown argument.
-fn opencode_standalone(program: &Path) -> bool {
+/// the flag refuses it as an unknown argument. Stop (`cancel`) ends the question early.
+fn opencode_standalone(program: &Path, cancel: &AtomicBool) -> bool {
     static KNOWN: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
     let known = KNOWN.get_or_init(Mutex::default);
     if let Some(s) = known.lock().ok().and_then(|k| k.get(program).copied()) {
         return s;
     }
-    // Not remembered when the program couldn't answer, so the next turn asks again.
-    let Some(help) = output(program, &["run", "--help"]) else { return false };
+    let Some((ok, help)) = finished(program, &["run", "--help"], Some(cancel)) else { return false };
     let standalone = lists_standalone(&help);
-    if let Ok(mut k) = known.lock() {
+    // Remembered only when the program answered: one that failed to start (or was stopped) is
+    // asked again on the next turn, instead of losing the flag until FigCraft restarts.
+    if ok && let Ok(mut k) = known.lock() {
         k.insert(program.to_path_buf(), standalone);
     }
     standalone
@@ -528,7 +545,12 @@ pub fn run(turn: &Turn<'_>, on_text: &mut dyn FnMut(&str), cancel: &Arc<AtomicBo
             return outcome;
         }
     };
-    let standalone = turn.kind == ApiKind::OpenCode && opencode_standalone(turn.program);
+    let standalone = turn.kind == ApiKind::OpenCode && opencode_standalone(turn.program, cancel);
+    // Stop pressed while OpenCode was asked: the turn doesn't start.
+    if cancel.load(Ordering::Relaxed) {
+        outcome.stopped = true;
+        return outcome;
+    }
     let mut child = match command(turn, &files, standalone).spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -824,6 +846,57 @@ mod tests {
         assert!(!lists_standalone(v1));
         assert!(!lists_standalone("--standalone-ish"));
         assert!(!lists_standalone(""));
+    }
+
+    #[test]
+    fn a_failed_standalone_question_is_asked_again() {
+        // The first `run --help` fails (as when OpenCode couldn't start); the next one answers.
+        let dir = std::env::temp_dir().join(format!("figcraft-cli-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        #[cfg(windows)]
+        let program = {
+            let p = dir.join("opencode.cmd");
+            let body = "@echo off\nif not exist \"%~dp0asked\" (\n  type nul > \"%~dp0asked\"\n  exit /b 1\n)\necho       --standalone  run on a server of its own\n";
+            std::fs::write(&p, body.replace('\n', "\r\n")).expect("write");
+            p
+        };
+        #[cfg(not(windows))]
+        let program = {
+            use std::os::unix::fs::PermissionsExt as _;
+            let p = dir.join("opencode");
+            let body = "#!/bin/sh\nd=$(dirname \"$0\")\nif [ ! -e \"$d/asked\" ]; then : > \"$d/asked\"; exit 1; fi\necho '      --standalone  run on a server of its own'\n";
+            std::fs::write(&p, body).expect("write");
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+            p
+        };
+        let cancel = AtomicBool::new(false);
+        assert!(!opencode_standalone(&program, &cancel), "the failed question");
+        assert!(opencode_standalone(&program, &cancel), "asked again, not remembered as missing");
+        std::fs::remove_file(&program).expect("remove");
+        assert!(opencode_standalone(&program, &cancel), "an answer is remembered");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_before_the_turn_starts_starts_nothing() {
+        let dir = std::env::temp_dir().join(format!("figcraft-cli-stopped-{}", std::process::id()));
+        let turn = Turn {
+            kind: ApiKind::OpenCode,
+            program: &dir.join("missing-opencode"),
+            model: "",
+            session: None,
+            prompt: "hi",
+            system: "rules",
+            mcp_url: "http://127.0.0.1:1/mcp",
+            mcp_token: "t",
+            workdir: &dir,
+            images: &[],
+        };
+        let outcome = run(&turn, &mut |_| {}, &Arc::new(AtomicBool::new(true)));
+        assert!(outcome.stopped, "stopped, not started");
+        assert_eq!(outcome.error, None, "the missing program was never started");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(windows)]

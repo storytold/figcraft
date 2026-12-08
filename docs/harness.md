@@ -175,6 +175,19 @@ there, so the conversation looks the same whichever way the model is reached. Th
 offers the program's own aliases (Claude Code: sonnet, opus, haiku; OpenCode: `opencode models`),
 with **Default model** leaving the choice to the program.
 
+OpenCode takes its agent and the MCP server from `OPENCODE_CONFIG_CONTENT`. OpenCode 2's `run`
+joins a background service when one is running (the OpenCode desktop app keeps one up), and that
+service never sees the variable: the turn would fail with "Agent not found". So the turn runs as
+`run --standalone`, on a server of its own that is started with FigCraft's config. Conversations
+still resume, because OpenCode keeps its sessions in a data folder that all its servers share.
+Before the first turn FigCraft asks `opencode run --help` whether the option exists, because an
+older OpenCode refuses an argument it doesn't know. An answer is kept per program until FigCraft
+quits; a question that fails or is stopped is asked again on the next turn, and Stop pressed while
+it runs ends it and starts no turn.
+
+On Windows every program the Agent tab starts (the turn, the sign-in, model and `--help` questions,
+and the `taskkill` that Stop uses) is created without a console window.
+
 **Use an API key** opens a card with one key field: Anthropic, OpenAI, OpenCode Go, OpenCode Zen,
 OpenRouter, DeepSeek, and the local Ollama and LM Studio (no key). **Connect** lists the
 endpoint's models (`GET {base}/models`) as the check that the key works, then picks a model with
