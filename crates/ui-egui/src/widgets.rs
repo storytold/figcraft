@@ -15,6 +15,7 @@ pub mod field_wheel;
 pub mod font_preview;
 pub(crate) mod plugin_tile;
 pub mod style_picker;
+pub mod video_fill;
 
 pub const ROW_H: f32 = 32.0;
 pub const FIELD_H: f32 = 24.0;

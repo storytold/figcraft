@@ -423,6 +423,9 @@ impl FigApp {
             (preedit.doc.clone(), None)
         } else if let Some((doc, generation)) = self.session.highlighter_preview_doc() {
             (doc, Some(generation))
+        } else if let Some(doc) = crate::widgets::video_fill::canvas_doc(self, &ds.doc) {
+            // The fill picker previews a video on a copy of the document.
+            (doc, None)
         } else {
             (ds.doc.clone(), None)
         }
