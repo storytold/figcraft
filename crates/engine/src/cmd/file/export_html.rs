@@ -77,7 +77,10 @@ const NAV_SCRIPT: &str = concat!(
     "const R=matchMedia('(prefers-reduced-motion: reduce)'),b=document.body;",
     "const under=()=>document.querySelector('.s:target')||document.querySelector('.start'),shown=()=>h?h.s:under();",
     "const last={},seen=t=>{const s=t?.dataset?.g;if(s)for(const d of s.split(' '))last[d]=t.id};",
-    "let h=null,inside=[],st=history.state||{i:0},cur=shown(),end,tm=[],g=0,on,q=0,rest,bi;seen(cur);",
+    "let h=null,inside=[],st=history.state||{i:0},cur=shown(),end,tm=[],g=0,on,q=0,rest,bi,lt;seen(cur);",
+    // A new tab the browser blocked in the middle of an interaction: its link shows for the viewer
+    // to click (`#late`, until the next click), and the interaction goes on.
+    "const tab=u=>{lt=document.getElementById('late');lt.href=u;lt.textContent=u;lt.hidden=false};",
     "const stop=()=>{tm.forEach(clearTimeout);tm=[];g++;on=null};",
     "const fire=a=>{if(h)unhover();if(!a.target){q=a.href.startsWith('javascript:')&&!!history.state;return a.click()}",
     "const w=open(a.href,'_blank');if(w)w.opener=null;else{a.hidden=false;a.className='late'}rest=null;then(a,'',1)};",
@@ -85,20 +88,24 @@ const NAV_SCRIPT: &str = concat!(
     "s.querySelectorAll('a[data-after]').forEach(a=>{const at=performance.now()+ +a.dataset.after;",
     "const w=()=>{if(k!==g||under()!==s)return;const r=at-performance.now();if(r>0)tm.push(setTimeout(w,Math.min(r,2e9)));else fire(a)};",
     "tm.push(setTimeout(w,Math.min(+a.dataset.after,2e9)))})};",
-    "const go=(t,nt,m)=>{if(t==='back'){if(h)unhover();else if(!history.state)return;else{stop();bi=history.state.i-1;history.back();return 3}}",
+    "const go=(t,nt,m,l)=>{if(t==='back'){if(h)unhover();else if(!history.state)return;else{stop();bi=history.state.i-1;history.back();return 3}}",
     "else if(t[0]==='#'){if(m.g&&last[m.g])t='#'+last[m.g];if(h&&t==='#'+under().id)unhover();",
-    "else if(t!==location.hash){const i=(history.state||{i:0}).i+1;inside=[];location.hash=t;history.replaceState({i,t:m.t,r:m.r},'');arm()}else return}",
-    // Without a click a browser may block the new tab as a pop-up: then the link opens here.
-    "else{const w=nt&&open(t,'_blank');if(w)w.opener=null;else{location.href=t;return 2}}return 1};",
+    "else if(t!==location.hash){const i=(history.state||{i:0}).i+1;inside=[];location.hash=t;history.replaceState({i,t:m.t,r:m.r},'');seen(document.querySelector(t));arm()}else return}",
+    // Without a click a browser may block the new tab as a pop-up: then the link opens here, or
+    // with `l` (a link after an interaction's first) shows to click.
+    "else{const w=nt&&open(t,'_blank');if(w)w.opener=null;else if(nt&&l)tab(t);else{location.href=t;return 2}}return 1};",
     // An interaction's links after its first (`data-more` and so on) play in order: after a Back
     // once it has shown its screen (`rest`), and none after the page is left (`go` answers 2).
-    "const run=(s,did)=>{for(let i=0;i<s.length;i++){const d=s[i];q=!!d.q;const k=go(d.to,d.blank,d);if(k!==3)q=0;",
+    "const run=(s,did)=>{for(let i=0;i<s.length;i++){const d=s[i];q=!!d.q;const k=go(d.to,d.blank,d,1);if(k!==3)q=0;",
     "if(k===3){rest={i:bi,s:s.slice(i+1)};return k}if(k===2)return k;did=did||k}return did};",
-    "const then=(a,k,r)=>{const s=JSON.parse(a.dataset[k?k+'More':'more']||'[]');if(r===3)rest={i:bi,s};return r===3||r===2?r:run(s,r)};",
+    "const more=(a,k)=>JSON.parse(a.dataset[k?k+'More':'more']||'[]');",
+    "const then=(a,k,r)=>{const s=more(a,k);if(r===3)rest={i:bi,s};return r===3||r===2?r:run(s,r)};",
     "const act=(a,k)=>{const d=a.dataset;if(!d[k])return;rest=null;return then(a,k,go(d[k],k+'Blank'in d,{t:d[k+'T'],r:d[k+'R'],g:d[k+'G']}))};",
-    // The browser opens a new tab by its own click; a delay's (shown when it was blocked) played its
-    // other links already. Back is the only `javascript:` link.
-    "document.addEventListener('click',e=>{const a=e.target.closest('a');if(!a)return;rest=null;if(a.target){if(!('after'in a.dataset))then(a,'',1);return}",
+    // A clicked new tab with links after it opens here, before them (else the browser opens it by
+    // its own click); a delay's (shown when it was blocked) played its other links already. Back
+    // is the only `javascript:` link.
+    "document.addEventListener('click',e=>{const a=e.target.closest('a');if(lt){lt.hidden=true;lt=null}if(!a)return;rest=null;",
+    "if(a.target){const s='after'in a.dataset?[]:more(a,'');if(s.length){e.preventDefault();const w=open(a.href,'_blank');if(w)w.opener=null;else tab(a.href);run(s,1)}return}",
     "const back=a.href.startsWith('javascript:');if(back||a.matches('[href^=\"#s\"]')){e.preventDefault();then(a,'',go(back?'back':a.hash,0,a.dataset))}});",
     "const unhover=left=>{if(h){const a=h.a;h.s.classList.remove('hov');b.classList.remove('h');h=null;inside=[];",
     "return left&&act(a,'leave')}};",
@@ -321,11 +328,11 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
          .s{{display:none;position:relative;flex:none}}.s:target,.start{{display:block}}.s:target~.start{{display:none}}\
          .s img{{display:block;width:100%;height:100%}}body.h .s{{display:none!important}}body.h .s.hov{{display:block!important}}.s a{{position:absolute}}.s a:not([href]){{pointer-events:none}}\
          .v{{width:100%;height:100%}}.c{{position:relative}}.s a:focus-visible{{outline:2px solid #0d99ff;outline-offset:2px}}.v:focus-visible{{outline:2px solid #0d99ff;outline-offset:-2px}}\
-         .s a.late{{left:50%;bottom:12px;transform:translateX(-50%);max-width:90%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;\
+         #late{{position:fixed;z-index:3}}.s a.late,#late{{left:50%;bottom:12px;transform:translateX(-50%);max-width:90%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;\
          padding:8px 12px;border-radius:6px;background:#fff;color:#000;box-shadow:0 1px 4px #0006;font:13px system-ui,sans-serif}}\
          .s.out{{display:block!important;position:absolute;pointer-events:none;clip-path:var(--clip,none)}}.s.in{{overflow:hidden;z-index:1}}\
          .s.in a,.s.out a{{visibility:hidden;pointer-events:none}}{motion_css}\
-         </style></head><body>{body}<script>{NAV_SCRIPT}</script></body></html>",
+         </style></head><body>{body}<a id=\"late\" hidden target=\"_blank\" rel=\"noopener noreferrer\"></a><script>{NAV_SCRIPT}</script></body></html>",
         attr_escape(&doc.name),
         background.to_css_hex()
     );
@@ -514,7 +521,8 @@ fn more_steps(steps: &[Link], delayed: bool, groups: &HashMap<NodeId, usize>, mo
                     }
                 }
                 if let Some(g) = section.and_then(|g| groups.get(&g)) {
-                    step["g"] = json!(g);
+                    // A string, as in `data-g`: section 0 is no false.
+                    step["g"] = json!(g.to_string());
                 }
                 step
             }

@@ -705,6 +705,12 @@ const setTimeout = (f, d) => { d = +d; if (!(d <= 2147483647)) d = 1; const id =
 const clearTimeout = id => { timers = timers.filter(x => x.id !== id); };
 const advance = to => { for (;;) { timers.sort((a, b) => a.at - b.at || a.id - b.id); const n = timers[0]; if (!n || n.at > to) break; timers.shift(); now = n.at; n.f(); } now = to; };
 const hashListeners = [], clicks = [], moves = [], visits = [], opened = [], played = [];
+// Screens shown and links opened, in the order they happened.
+const order = [];
+for (const list of [visits, opened]) { const push = list.push.bind(list); list.push = (...v) => { order.push(...v); return push(...v); }; }
+// The viewer's own click lets the page open new tabs; the page's link for a blocked one.
+let tapping = false;
+const lateLink = { hidden: true, href: '', textContent: '' };
 let entries = [{ hash: '', state: null }], idx = 0;
 const hashchange = () => setTimeout(() => hashListeners.forEach(f => f()), 0);
 const location = {
@@ -768,7 +774,7 @@ const all = () => sections.flatMap(s => s.anchors);
 const document = {
   addEventListener: (k, f) => { if (k === 'click') clicks.push(f); else if (k === 'pointermove') moves.push(f); },
   documentElement: { addEventListener() {} },
-  getElementById: id => sections.find(s => s.id === id) || null,
+  getElementById: id => (id === 'late' ? lateLink : sections.find(s => s.id === id) || null),
   querySelector: sel =>
     sel === '.start' ? sections.find(s => s.classList.contains('start')) : sel === '.s:target' ? sections.find(s => '#' + s.id === location.hash) || null
     : sections.find(s => '#' + s.id === sel) || null,
@@ -776,7 +782,7 @@ const document = {
   body: { classList: { add: c => { if (c !== 'h') played.push(c); }, remove() {} }, offsetWidth: 0 },
   querySelectorAll: sel => (sel === '.late' ? all().filter(a => a.className === 'late') : []),
 };
-const open = u => { opened.push(u); return null; };
+const open = u => { opened.push(tapping ? 'tab:' + u : u); return tapping ? {} : null; };
 const performance = { now: () => now };
 const pageListeners = { pagehide: [], pageshow: [] };
 const addEventListener = (k, f) => { if (k === 'hashchange') hashListeners.push(f); else if (pageListeners[k]) pageListeners[k].push(f); };
@@ -787,9 +793,9 @@ const getComputedStyle = () => ({ transitionDuration: '0.3s' });
 new Function('document', 'location', 'history', 'performance', 'setTimeout', 'clearTimeout', 'open', 'addEventListener', 'matchMedia', 'getComputedStyle', html.slice(a, html.indexOf('</' + 'script>', a)))(
   document, location, history, performance, setTimeout, clearTimeout, open, addEventListener, matchMedia, getComputedStyle);
 const out = {};
-const snap = k => { out[k] = { hash: location.hash, hover: (sections.find(s => s.classList.contains('hov')) || {}).id ?? null, visits: visits.slice(), played: played.slice(), opened: opened.slice(), shown: all().filter(a => !a.hidden && a.className === 'late').map(a => a.text) }; };
+const snap = k => { out[k] = { hash: location.hash, hover: (sections.find(s => s.classList.contains('hov')) || {}).id ?? null, visits: visits.slice(), played: played.slice(), opened: opened.slice(), shown: all().filter(a => !a.hidden && a.className === 'late').map(a => a.text), tab: lateLink.hidden ? null : lateLink.href, order: order.slice() }; };
 const step = (to, k) => { advance(to); snap(k); };
-const tap = (id, label) => { sections.find(s => s.id === id).anchors.find(a => a.label === label).click(); };
+const tap = (id, label) => { tapping = true; sections.find(s => s.id === id).anchors.find(a => a.label === label).click(); tapping = false; };
 // The mouse moves to the middle of a layer's hotspot, or out of the window without `id`.
 const point = (id, label) => {
   const r = id ? sections.find(s => s.id === id).anchors.find(a => a.label === label).getBoundingClientRect() : { left: -10, right: -10, top: -10, bottom: -10 };
@@ -1167,9 +1173,10 @@ fn every_link_of_an_interaction_plays_in_order() {
          tap('{o}', 'Leave'); step(60, 'leave'); tap('{o}', 'Swap'); step(5059, 'beforeDelay'); step(5070, 'delay');"
     );
     let Some(r) = play(&html, &scenario) else { return };
-    // Open link, then navigate: both.
+    // Open link, then navigate: both, in that order.
     assert_eq!(r["visit"]["opened"], json!(["tab:https://example.com"]), "{r}");
     assert_eq!(r["visit"]["hash"], format!("#{o}"), "{r}");
+    assert_eq!(r["visit"]["order"], json!(["tab:https://example.com", format!("#{o}")]), "{r}");
     // Back, then navigate: the screen it went back from is no longer in its history.
     assert_eq!(r["swap"]["hash"], format!("#{t}"), "{r}");
     assert_eq!(r["swapBack"]["hash"], "", "Back from the second screen returns to the first: {r}");
@@ -1183,4 +1190,37 @@ fn every_link_of_an_interaction_plays_in_order() {
     assert_eq!(r["beforeDelay"]["hash"], format!("#{t}"), "{r}");
     assert_eq!(r["delay"]["hash"], format!("#{h}"), "{r}");
     assert_eq!(r["delay"]["opened"].as_array().unwrap().last(), Some(&json!("https://example.com")), "{r}");
+}
+
+#[test]
+fn a_blocked_new_tab_inside_an_interaction_shows_its_link_and_section_links_count_each_screen() {
+    let mut s = Session::new();
+    let home = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100, "name": "Home"})));
+    let one = idv(&ex(&mut s, "frame.create", json!({"x": 1000, "y": 0, "width": 100, "height": 100, "name": "One"})));
+    let two = idv(&ex(&mut s, "frame.create", json!({"x": 1200, "y": 0, "width": 100, "height": 100, "name": "Two"})));
+    let section = idv(&ex(&mut s, "node.create", json!({"type": "section", "x": 900, "y": -100, "width": 500, "height": 400})));
+    ex(&mut s, "node.reparent", json!({"ids": [one, two], "parent": section}));
+    // To the section's second screen, then to the section: it stays on the screen just shown.
+    let peek = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20, "parent": home, "name": "Peek"})));
+    ex(&mut s, "proto.interaction.add", json!({"id": peek, "actions": [{"type": "navigate", "dest": two}, {"type": "navigate", "dest": section}]}));
+    // After a delay, a new tab between two screen changes: the browser blocks it without a click.
+    let url = json!({"type": "openUrl", "url": "https://example.com", "newTab": true});
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": two, "trigger": {"type": "afterDelay", "ms": 1000}, "actions": [{"type": "navigate", "dest": home}, url, {"type": "navigate", "dest": one}]}),
+    );
+    ex(&mut s, "proto.flow.add", json!({"start": home}));
+
+    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+    assert!(html.contains("<a id=\"late\" hidden target=\"_blank\" rel=\"noopener noreferrer\"></a><script>"), "the link for a blocked tab");
+    let id = |name: &str| format!("s{}", (0..3).find(|i| screen(&html, *i).contains(&format!("aria-label=\"{name}\""))).unwrap());
+    let (h, o, t) = (id("Home"), id("One"), id("Two"));
+    let scenario = format!("tap('{h}', 'Peek'); step(10, 'peek'); step(999, 'beforeDelay'); step(1010, 'delay');");
+    let Some(r) = play(&html, &scenario) else { return };
+    assert_eq!(r["peek"]["hash"], format!("#{t}"), "the section link opens the screen shown just before it: {r}");
+    assert_eq!(r["beforeDelay"]["hash"], format!("#{t}"), "{r}");
+    assert_eq!(r["delay"]["hash"], format!("#{o}"), "the blocked tab doesn't end the interaction: {r}");
+    assert_eq!(r["delay"]["order"], json!([format!("#{t}"), format!("#{h}"), "https://example.com", format!("#{o}")]), "{r}");
+    assert_eq!(r["delay"]["tab"], "https://example.com", "the blocked tab's link shows to click: {r}");
 }
