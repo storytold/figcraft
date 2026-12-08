@@ -7,7 +7,8 @@
 //! on a machine without fonts.
 
 use figcraft_doc::{
-    DecorationLength, DecorationStyle, ListStyle, ParaList, TextAlignH, TextAutoResize, TextData, TextDecoration, color::Color, color::Paint,
+    DecorationLength, DecorationStyle, ListStyle, ParaList, TextAlignH, TextAutoResize, TextData, TextDecoration, TextDirection, color::Color,
+    color::Paint,
 };
 use figcraft_geom::{Rect, Shape};
 
@@ -158,7 +159,8 @@ fn list_spacing_between_items_only() {
 fn hanging_punctuation_outside_the_aligned_edge() {
     // Hanging punctuation: opening quotes and brackets at a line's start sit left of a left-aligned
     // (or justified) box; closing punctuation at its end right of a right-aligned (or justified)
-    // one, so the letters line up. Silent on centred text and right-to-left paragraphs: no hang.
+    // one, so the letters line up. Centred text and right-to-left paragraphs: see
+    // `hanging_punctuation_follows_direction_and_centring`.
     let Some(mut t) = text("\u{201C}Quote\u{201D} here.") else { return };
     t.auto_resize = TextAutoResize::Height;
     let Some(plain) = laid(&t) else { return };
@@ -180,12 +182,6 @@ fn hanging_punctuation_outside_the_aligned_edge() {
     let stop = l.glyphs.last().unwrap().advance;
     let edge = flush.lines[0].x + flush.lines[0].width;
     assert!((edge - 400.0).abs() < EPS && moved(&l, &flush, stop), "right: the full stop hangs past the edge");
-    t.align_h = TextAlignH::Center;
-    let (a, b) = (laid(&t).unwrap(), {
-        t.hanging_punctuation = false;
-        laid(&t).unwrap()
-    });
-    assert!((a.glyphs[0].x - b.glyphs[0].x).abs() < EPS, "centred: nothing hangs");
     // Hanging punctuation takes no room in the box: a line that fits only without its opening
     // quote stays on one line.
     let mut t = text("\u{201C}ab cd").unwrap();
@@ -195,6 +191,75 @@ fn hanging_punctuation_outside_the_aligned_edge() {
     assert_eq!(layout(&t, Some(room), None).lines.len(), 2, "without hanging it wraps");
     t.hanging_punctuation = true;
     assert_eq!(layout(&t, Some(room), None).lines.len(), 1, "with hanging it fits");
+}
+
+#[test]
+fn hanging_punctuation_follows_direction_and_centring() {
+    // A line's start and end edges are its paragraph's (detected, or forced with the text
+    // direction): right to left, an opening mark hangs past the right edge of a start-aligned
+    // (right-aligned) line and a closing one past the left edge of an end-aligned (left-aligned)
+    // one. Silent on centred text; pinned: both edges hang as on a justified line, the letters
+    // centred on the box.
+    let Some(mut t) = text("\u{201C}Quote\u{201D} here.") else { return };
+    t.auto_resize = TextAutoResize::Height;
+    let Some(plain) = laid(&t) else { return };
+    let (open, stop) = (plain.glyphs[0].advance, plain.glyphs.last().unwrap().advance);
+    let moved = |a: &TextLayout, b: &TextLayout, by: f64| {
+        a.glyphs.len() == b.glyphs.len() && a.glyphs.iter().zip(&b.glyphs).all(|(a, b)| (a.x - b.x - by).abs() < EPS)
+    };
+    // (direction, alignment, how far hanging moves every glyph, derivation)
+    let rtl = ParaList { direction: TextDirection::Rtl, ..ParaList::default() };
+    let cases = [
+        (None, TextAlignH::Center, (stop - open) / 2.0, "centred LTR: the quote hangs left, the stop right, the letters centred"),
+        (Some(rtl), TextAlignH::Right, open, "RTL start-aligned: the opening quote hangs past the right edge"),
+        (Some(rtl), TextAlignH::Left, -stop, "RTL end-aligned: the full stop hangs past the left edge"),
+        (Some(rtl), TextAlignH::Center, (open - stop) / 2.0, "centred RTL: the quote hangs right, the stop left, the letters centred"),
+    ];
+    for (para, align, by, why) in cases {
+        t.paragraphs = para.into_iter().collect();
+        t.align_h = align;
+        t.hanging_punctuation = false;
+        let flush = laid(&t).unwrap();
+        t.hanging_punctuation = true;
+        let l = laid(&t).unwrap();
+        assert_eq!(l.lines[0].rtl, para.is_some(), "{why}");
+        assert!(moved(&l, &flush, by), "{why}: by {by}");
+        // The quote (char 0) and the full stop sit on the edges the direction gives them.
+        let quote = l.glyphs.iter().find(|g| g.char_start == 0).unwrap();
+        let x_max = l.glyphs.iter().map(|g| g.x).fold(f64::MIN, f64::max);
+        assert_eq!(quote.x == x_max, para.is_some(), "{why}: the quote starts the line on its start side");
+    }
+    // The flush lines the hanging ones are measured from sit on the box edges.
+    t.hanging_punctuation = false;
+    t.align_h = TextAlignH::Right;
+    let flush = laid(&t).unwrap();
+    let right = flush.glyphs.iter().map(|g| g.x + g.advance).fold(f64::MIN, f64::max);
+    assert!((right - 400.0).abs() < EPS, "RTL right-aligned flush: {right}");
+    t.align_h = TextAlignH::Left;
+    let flush = laid(&t).unwrap();
+    let left = flush.glyphs.iter().map(|g| g.x).fold(f64::MAX, f64::min);
+    assert!(left.abs() < EPS, "RTL left-aligned flush: {left}");
+    // Right to left, hanging takes no room in the box either.
+    let mut t = text("\u{201C}ab cd").unwrap();
+    (t.auto_resize, t.align_h, t.paragraphs) = (TextAutoResize::Height, TextAlignH::Right, vec![rtl]);
+    let unwrapped = layout(&t, None, None);
+    let quote = unwrapped.glyphs.iter().find(|g| g.char_start == 0).unwrap();
+    let room = unwrapped.width - quote.advance + 0.01;
+    assert_eq!(layout(&t, Some(room), None).lines.len(), 2, "RTL without hanging it wraps");
+    t.hanging_punctuation = true;
+    assert_eq!(layout(&t, Some(room), None).lines.len(), 1, "RTL with hanging it fits");
+    // A paragraph detected right to left by its Hebrew letters hangs the same way.
+    let mut t = text("\u{201C}\u{05E9}\u{05DC}\u{05D5}\u{05DD}.").unwrap();
+    (t.auto_resize, t.align_h) = (TextAutoResize::Height, TextAlignH::Right);
+    let flush = laid(&t).unwrap();
+    if flush.glyphs.iter().any(|g| g.gid == 0) {
+        eprintln!("no font for Hebrew; skipping the detected case");
+        return;
+    }
+    assert!(flush.lines[0].rtl);
+    let open = flush.glyphs.iter().find(|g| g.char_start == 0).unwrap().advance;
+    t.hanging_punctuation = true;
+    assert!(moved(&laid(&t).unwrap(), &flush, open), "detected RTL start-aligned: the quote hangs right");
 }
 
 /// (decoration, look change, top edge, height, derivation)

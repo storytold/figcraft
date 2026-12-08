@@ -810,8 +810,7 @@ fn break_lines(
     wrap_of: &WidthOf<'_>,
     line_indent_of: &impl Fn(usize, bool, usize) -> f64,
     rtl_para_at: &impl Fn(usize) -> bool,
-    hang_start: bool,
-    hang_end: bool,
+    hang: Hang,
     mut saved: Option<SavedStarts>,
 ) -> Option<Vec<(usize, usize, bool, usize)>> {
     let mut lines: Vec<(usize, usize, bool, usize)> = Vec::new(); // item range, paragraph end, paragraph
@@ -850,9 +849,9 @@ fn break_lines(
         let line_indent = line_indent_of(para, para_first_line, it.char_start);
         let w = it.adv;
         // Hanging punctuation takes no room inside the box.
-        let ltr = !rtl_para_at(it.char_start);
-        let hung = items.get(line_start).filter(|f| hang_start && ltr && opens(f.ch)).map_or(0.0, |f| f.adv)
-            + if hang_end && ltr && closes(it.ch) { w } else { 0.0 };
+        let (hang_start, hang_end) = hang.edges(rtl_para_at(it.char_start));
+        let hung =
+            items.get(line_start).filter(|f| hang_start && opens(f.ch)).map_or(0.0, |f| f.adv) + if hang_end && closes(it.ch) { w } else { 0.0 };
         if let Some(maxw) = wrap_of(para, line_in_para)
             && i > line_start
             && !it.is_space()
@@ -939,11 +938,40 @@ fn emergency_breaks(items: &[Item], policy: BreakPolicy, lines: &[LineRange]) ->
 /// What a line's hanging punctuation adds to the room [`break_lines`] gives it (its opening mark
 /// at the start, its closing one at the end), so Pretty narrows a line by its text as the breaker
 /// measures it.
-fn hung_width(items: &[Item], (s, e, _, _): LineRange, hang_start: bool, hang_end: bool, rtl_para_at: &dyn Fn(usize) -> bool) -> f64 {
-    let ltr = items.get(s).is_none_or(|it| !rtl_para_at(it.char_start));
-    let first = items.get(s).filter(|it| hang_start && ltr && opens(it.ch)).map_or(0.0, |it| it.adv);
-    let last = e.checked_sub(1).filter(|k| *k > s).and_then(|k| items.get(k)).filter(|it| hang_end && ltr && closes(it.ch)).map_or(0.0, |it| it.adv);
+fn hung_width(items: &[Item], (s, e, _, _): LineRange, hang: Hang, rtl_para_at: &dyn Fn(usize) -> bool) -> f64 {
+    let (hang_start, hang_end) = hang.edges(items.get(s).is_some_and(|it| rtl_para_at(it.char_start)));
+    let first = items.get(s).filter(|it| hang_start && opens(it.ch)).map_or(0.0, |it| it.adv);
+    let last = e.checked_sub(1).filter(|k| *k > s).and_then(|k| items.get(k)).filter(|it| hang_end && closes(it.ch)).map_or(0.0, |it| it.adv);
     first + last
+}
+
+/// Where punctuation hangs outside the box: at a line's start edge (an opening mark) when the
+/// line is start-aligned, at its end edge (a closing mark) when it is end-aligned; justified and
+/// centred lines hang at both, a centred line staying centred on its letters. The start edge is
+/// the paragraph's: the left left to right, the right right to left.
+#[derive(Clone, Copy)]
+struct Hang {
+    on: bool,
+    align: TextAlignH,
+}
+
+impl Hang {
+    /// Whether punctuation hangs at the start edge and at the end edge of a line of a
+    /// right-to-left (`rtl`) or left-to-right paragraph.
+    fn edges(self, rtl: bool) -> (bool, bool) {
+        let (start, end) = if rtl { (TextAlignH::Right, TextAlignH::Left) } else { (TextAlignH::Left, TextAlignH::Right) };
+        let both = matches!(self.align, TextAlignH::Justified | TextAlignH::Center);
+        (self.on && (both || self.align == start), self.on && (both || self.align == end))
+    }
+
+    /// How far a line's punctuation hangs past its visual left and right edges: its visible text
+    /// is items `s..vis_end`, its first an opening mark, its last a closing one.
+    fn sides(self, items: &[Item], s: usize, vis_end: usize, rtl: bool) -> (f64, f64) {
+        let (hang_start, hang_end) = self.edges(rtl);
+        let start = items.get(s).filter(|it| hang_start && vis_end > s && opens(it.ch)).map_or(0.0, |it| it.adv);
+        let end = items.get(vis_end.wrapping_sub(1)).filter(|it| hang_end && vis_end > s + 1 && closes(it.ch)).map_or(0.0, |it| it.adv);
+        if rtl { (end, start) } else { (start, end) }
+    }
 }
 
 /// The width of the line's text, its trailing spaces and line break aside, as the breaker
@@ -1432,13 +1460,12 @@ fn condense_factor(width: f64, room: Option<f64>) -> f64 {
 }
 
 /// Condense a line's `glyphs` horizontally by `k` (< 1) from where its visible text starts
-/// (`start`, or 0 right to left): their positions and advances, and their outlines through each
+/// (`x0`, its visual left): their positions and advances, and their outlines through each
 /// glyph's warp.
-fn condense_glyphs(glyphs: &mut [Glyph], rtl: bool, start: f64, k: f64) {
+fn condense_glyphs(glyphs: &mut [Glyph], x0: f64, k: f64) {
     if k >= 1.0 {
         return;
     }
-    let x0 = if rtl { 0.0 } else { start };
     for g in glyphs {
         g.x = x0 + (g.x - x0) * k;
         g.advance *= k;
@@ -1478,10 +1505,7 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
             _ => level,
         }
     };
-    // Hanging punctuation: at the start edge of left-aligned and justified lines, at the end edge
-    // of right-aligned and justified ones (left-to-right paragraphs).
-    let hang_start = text.hanging_punctuation && matches!(text.align_h, TextAlignH::Left | TextAlignH::Justified);
-    let hang_end = text.hanging_punctuation && matches!(text.align_h, TextAlignH::Right | TextAlignH::Justified);
+    let hang = Hang { on: text.hanging_punctuation, align: text.align_h };
 
     let wrap = match text.auto_resize {
         TextAutoResize::WidthAndHeight => None,
@@ -1491,9 +1515,9 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
     let policy = BreakPolicy { words: &word_breaks, held: &held };
     let breaks = breaker(|wrap_of, saved| {
         let saved = saved.map(|s| SavedStarts { any_width: stand_in, ..s });
-        break_lines(&items, &chars, &cluster_start, policy, wrap_of, &line_indent_of, &rtl_para_at, hang_start, hang_end, saved)
+        break_lines(&items, &chars, &cluster_start, policy, wrap_of, &line_indent_of, &rtl_para_at, hang, saved)
     });
-    let hung_of = |l: LineRange| hung_width(&items, l, hang_start, hang_end, &rtl_para_at);
+    let hung_of = |l: LineRange| hung_width(&items, l, hang, &rtl_para_at);
     let (lines, followed) = wrapped_lines(text, wrap, &items, policy, &line_indent_of, &hung_of, &breaks);
     // The box width a stand-in following the saved lines condenses a wider line to.
     let condense_to = wrap.filter(|_| followed && stand_in).or_else(|| saved_auto_width(text, box_width, stand_in));
@@ -1558,10 +1582,9 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
         let first_char = items.get(*s).map_or(chars.len(), |it| it.char_start);
         let rtl_line = rtl_para_at(first_char);
         let line_indent = line_indent_of(*para, para_start_line, first_char);
-        // Hanging punctuation at the line's edges (the visible text's first and last chars).
-        let hang_l = items.get(*s).filter(|it| hang_start && !rtl_line && vis_end > *s && opens(it.ch)).map_or(0.0, |it| it.adv);
-        let hang_r =
-            items.get(vis_end.wrapping_sub(1)).filter(|it| hang_end && !rtl_line && vis_end > *s + 1 && closes(it.ch)).map_or(0.0, |it| it.adv);
+        // Hanging punctuation at the line's edges (the visible text's first and last chars), on
+        // the visual left and right: a right-to-left line starts on the right.
+        let (hang_l, hang_r) = hang.sides(&items, *s, vis_end, rtl_line);
         // A stand-in keeps the file's saved lines however wide it sets them ([`SavedStarts`]); a
         // line wider than the box the file's own font fitted it in is condensed to the box, so
         // the text keeps the file's bounds instead of running over the layers beside it.
@@ -1600,7 +1623,10 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
             .filter(|it| !is_line_break(it.ch))
             .map(|it| it.adv + if it.stretches() { justify_extra } else { 0.0 })
             .sum();
-        let mut pen = if rtl_line { -trailing } else { line_indent - hang_l };
+        let mut pen = if rtl_line { -trailing - hang_l } else { line_indent - hang_l };
+        // Right to left, where the letters end (the hanging start mark aside): the gutter and
+        // indent come after it.
+        let text_end = if rtl_line { text_end - hang_l - hang_r } else { text_end };
         // List marker (before the line's text; zero-length char range so carets skip it).
         let pl = list_of(*para);
         if para_start_line && pl.list != ListStyle::None {
@@ -1682,7 +1708,7 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
                 pen += justify_extra;
             }
         }
-        condense_glyphs(out.glyphs.get_mut(text_start..).unwrap_or(&mut []), rtl_line, line_indent - hang_l, condense);
+        condense_glyphs(out.glyphs.get_mut(text_start..).unwrap_or(&mut []), if rtl_line { -hang_l } else { line_indent - hang_l }, condense);
         let char_start = items.get(*s).map(|it| it.char_start).unwrap_or_else(|| chars.len());
         let char_end = items.get(e.saturating_sub(1)).map(|it| it.char_end).unwrap_or(char_start).max(char_start);
         out.lines.push(Line {
