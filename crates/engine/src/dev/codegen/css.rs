@@ -124,8 +124,8 @@ pub(super) fn css(doc: &Document, id: NodeId) -> String {
 }
 
 /// A comment for each visible effect CSS can't draw and the declarations leave out, so the code
-/// doesn't pass for the whole look.
-fn left_out(n: &Node) -> String {
+/// doesn't pass for the whole look (empty when there is none).
+pub(super) fn left_out(n: &Node) -> String {
     let shaders = n.effects.iter().filter(|e| e.visible && matches!(e.kind, EffectKind::Shader(_))).count();
     match shaders {
         0 => String::new(),

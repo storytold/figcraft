@@ -279,6 +279,14 @@ impl<'c, 'a> Markup<'c, 'a> {
         self.rules.push((path.to_string(), class.to_string(), decls));
     }
 
+    /// What CSS can't draw of `n` (a shader), said in the stylesheet after its rule. A vector's
+    /// embedded SVG draws it, so nothing is left out there.
+    fn left_out(&mut self, n: &Node) {
+        if !matches!(n.kind, NodeKind::Vector { .. }) {
+            self.styles.push_str(&super::css::left_out(n));
+        }
+    }
+
     /// An instance as a call to its component (see `element`); true when it was written.
     fn instance_call(&mut self, n: &Node, depth: usize, path: &str, class: &str, decls: &str, root: bool) -> bool {
         let pad = self.pad(depth);
@@ -390,6 +398,7 @@ impl<'c, 'a> Markup<'c, 'a> {
         vector_wrapper_decls(n, in_flow, &mut own);
         decls.push_str(&own);
         self.rule(path, &class, decls);
+        self.left_out(n);
         // The root's variant attributes, and a Vue `v-if` guard, ride on the open tag.
         let mut attrs = if root { self.root_attrs.clone() } else { String::new() };
         if self.lang == CodeLang::Vue

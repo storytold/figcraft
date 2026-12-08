@@ -141,6 +141,36 @@ fn generated_css_says_a_shader_is_left_out() {
 }
 
 #[test]
+fn generated_markup_says_a_shader_is_left_out() {
+    let mut s = Session::new();
+    let r = rect(&mut s);
+    for lang in [CodeLang::Html, CodeLang::React] {
+        assert!(!code_for(s.doc().unwrap(), r, lang).contains("left out"), "{lang:?}");
+    }
+    s.execute("effect.add", &json!({"ids": [r], "type": "shader"})).unwrap();
+    for lang in [CodeLang::Html, CodeLang::React] {
+        let code = code_for(s.doc().unwrap(), r, lang);
+        assert!(code.contains("Shader effect left out"), "{lang:?}: {code}");
+    }
+}
+
+#[test]
+fn scaling_a_shader_starts_from_the_period_it_draws() {
+    // A period below the range draws at its smallest: doubled, it draws twice that.
+    let mut s = Session::new();
+    let r = rect(&mut s);
+    s.execute("effect.add", &json!({"ids": [r], "effect": {"type": "shader", "scale": 0.1}})).unwrap();
+    s.execute("transform.scale", &json!({"ids": [r], "factor": 2})).unwrap();
+    let EffectKind::Shader(sh) = &s.doc().unwrap().node(r).unwrap().effects[0].kind else { panic!() };
+    let (lo, hi) = figcraft_doc::Shader::SCALE_RANGE;
+    assert_eq!(sh.scale, lo * 2.0);
+    // A huge layer scale stays in range.
+    s.execute("transform.scale", &json!({"ids": [r], "factor": 1e6})).unwrap();
+    let EffectKind::Shader(sh) = &s.doc().unwrap().node(r).unwrap().effects[0].kind else { panic!() };
+    assert_eq!(sh.scale, hi);
+}
+
+#[test]
 fn inspect_and_css_show_the_new_effects() {
     let mut s = Session::new();
     let r = rect(&mut s);
