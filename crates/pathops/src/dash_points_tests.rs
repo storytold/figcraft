@@ -159,3 +159,66 @@ fn junk_dashes_with_point_styles_do_not_panic() {
         }
     }
 }
+
+/// Lines `a` and `b` (each a list of points) as one network, with `style` setting points' own caps
+/// and joins by index.
+fn lines(a: &[(f64, f64)], b: &[(f64, f64)], style: impl Fn(usize, &mut Vertex)) -> VectorNetwork {
+    let mut net = VectorNetwork::default();
+    for line in [a, b] {
+        let first = net.vertices.len();
+        net.vertices.extend(line.iter().map(|&(x, y)| Vertex::new(x, y)));
+        net.segments.extend((first..first + line.len() - 1).map(|i| Segment::line(i, i + 1)));
+    }
+    for (i, v) in net.vertices.iter_mut().enumerate() {
+        style(i, v);
+    }
+    net
+}
+
+#[test]
+fn a_point_on_top_of_another_keeps_its_own_cap() {
+    // A from (0, 0) right to (50, 0), B from there down to (50, 50): two lines, two points at
+    // (50, 0). The layer's ends are square; the point given a round cap is the only round end.
+    let props = StrokeProps { cap_start: StrokeCap::Square, cap_end: StrokeCap::Square, ..dashed(&[10.0, 10.0]) };
+    for round in [1, 2] {
+        let net = lines(&[(0.0, 0.0), (50.0, 0.0)], &[(50.0, 0.0), (50.0, 50.0)], |i, v| {
+            if i == round {
+                v.cap = Some(StrokeCap::Round);
+            }
+        });
+        let s = stroke_outline_of(&net.stroke_path(), &props, false, Some(&net));
+        // Up and right of (50, 0) only a square end reaches: A's end going right, B's start going
+        // down. One of them stays square, whichever point is round.
+        assert!(covers(&s, 54.5, -4.5), "point {round}: the other end at (50, 0) keeps the layer's square cap");
+    }
+}
+
+#[test]
+fn a_point_on_top_of_another_keeps_its_own_join() {
+    // A: (0, 0) to (55, 0) to (55, 55), a round join at its corner, which a gap of `20, 10` covers.
+    // B: (55, -30) to (55, 0) to (125, 0), its corner on A's and in a dash, without a join of its
+    // own: it keeps the layer's miter, and A's join isn't drawn there.
+    let net = lines(&[(0.0, 0.0), (55.0, 0.0), (55.0, 55.0)], &[(55.0, -30.0), (55.0, 0.0), (125.0, 0.0)], |i, v| {
+        if i == 1 {
+            v.join = Some(StrokeJoin::Round);
+        }
+    });
+    let props = dashed(&[20.0, 10.0]);
+    let s = stroke_outline_of(&net.stroke_path(), &props, false, Some(&net));
+    assert!(covers(&s, 51.0, 4.0), "B's corner is mitred");
+    let plain = VectorNetwork { vertices: net.vertices.iter().map(|v| Vertex::new(v.x, v.y)).collect(), ..net.clone() };
+    same_in(&s, &stroke_center(&plain.stroke_path(), 10.0, &props), (40.0, 70.0), (-15.0, 15.0))
+        .unwrap_or_else(|p| panic!("the stroke differs from the one without A's join at {p:?}"));
+}
+
+#[test]
+fn a_join_reaches_no_further_than_a_short_dash_through_it() {
+    // The L, 20 wide, a round join on its corner. `20, 40, 10.3, 49.7` fits it once: dashes 0 to
+    // 10, 50 to 60.3 (through the corner, 0.3 past it) and 110 to 120.
+    let net = VectorNetwork { vertices: styled_ell().vertices.iter().map(|v| Vertex { cap: None, ..*v }).collect(), ..styled_ell() };
+    let props = StrokeProps { weight: 20.0, ..dashed(&[20.0, 40.0, 10.3, 49.7]) };
+    let s = stroke_outline_of(&ell(), &props, false, Some(&net));
+    assert!(covers(&s, 65.0, 0.2), "the dash reaches 0.3 down the second leg");
+    assert!(!covers(&s, 65.0, 0.6), "the join doesn't paint into the gap after the dash");
+    assert!(covers(&s, 67.0, -7.0) && !covers(&s, 69.0, -9.0), "the corner is round");
+}

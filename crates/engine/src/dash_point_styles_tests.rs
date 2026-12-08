@@ -3,7 +3,7 @@
 //! its own, or ends a line at a point with a cap of its own, it is drawn as the solid stroke is.
 
 use figcraft_doc::{ExportFormat, NodeId, NodeKind};
-use figcraft_geom::{BezPath, Point, Rect, Shape};
+use figcraft_geom::{Affine, BezPath, Point, Rect, Shape};
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -64,6 +64,68 @@ fn differs(a: &BezPath, b: &BezPath, r: Rect) -> Option<Point> {
         y += step;
     }
     None
+}
+
+/// The areas a PDF fills black, in its page space turned y-down: its content streams read for
+/// paths, the transforms they are drawn under and the fill colour.
+fn pdf_black(pdf: &[u8]) -> BezPath {
+    use std::io::Read;
+    let find = |h: &[u8], n: &[u8]| h.windows(n.len()).position(|w| w == n);
+    let mut content = String::new();
+    let mut i = 0;
+    while let Some(off) = pdf.get(i..).and_then(|h| find(h, b"stream")) {
+        let mut start = i + off + 6;
+        start += usize::from(pdf.get(start) == Some(&b'\r'));
+        start += usize::from(pdf.get(start) == Some(&b'\n'));
+        let Some(end) = pdf.get(start..).and_then(|h| find(h, b"endstream")) else { break };
+        let mut buf = Vec::new();
+        if flate2::read::ZlibDecoder::new(&pdf[start..start + end]).read_to_end(&mut buf).is_ok() {
+            content.push_str(&String::from_utf8_lossy(&buf));
+            content.push('\n');
+        }
+        i = start + end + 9;
+    }
+    let (mut out, mut cur) = (BezPath::new(), BezPath::new());
+    let (mut ctm, mut black, mut saved) = (Affine::IDENTITY, false, Vec::new());
+    let mut n: Vec<f64> = Vec::new();
+    for tok in content.split_whitespace() {
+        if let Ok(v) = tok.parse::<f64>() {
+            n.push(v);
+            continue;
+        }
+        let p = |k: usize| Point::new(n[n.len() - k], n[n.len() - k + 1]);
+        match tok {
+            "q" => saved.push((ctm, black)),
+            "Q" => (ctm, black) = saved.pop().unwrap_or((ctm, black)),
+            "cm" if n.len() >= 6 => {
+                ctm *= Affine::new([n[n.len() - 6], n[n.len() - 5], n[n.len() - 4], n[n.len() - 3], n[n.len() - 2], n[n.len() - 1]])
+            }
+            "m" if n.len() >= 2 => cur.move_to(p(2)),
+            "l" if n.len() >= 2 => cur.line_to(p(2)),
+            "c" if n.len() >= 6 => cur.curve_to(p(6), p(4), p(2)),
+            "v" if n.len() >= 4 => {
+                let from = cur.elements().last().and_then(|e| e.end_point()).unwrap_or(p(4));
+                cur.curve_to(from, p(4), p(2));
+            }
+            "y" if n.len() >= 4 => cur.curve_to(p(4), p(2), p(2)),
+            "h" => cur.close_path(),
+            "re" if n.len() >= 4 => {
+                let (o, w, h) = (p(4), n[n.len() - 2], n[n.len() - 1]);
+                cur.extend(figcraft_geom::kurbo::Shape::path_elements(&Rect::new(o.x, o.y, o.x + w, o.y + h), 0.1));
+            }
+            "rg" | "g" | "sc" | "scn" => black = !n.is_empty() && n.iter().all(|v| *v == 0.0),
+            "k" => black = n == [0.0, 0.0, 0.0, 1.0],
+            "f" | "f*" | "F" | "b" | "b*" | "B" | "B*" | "n" | "S" | "s" => {
+                if black && !matches!(tok, "n" | "S" | "s") {
+                    out.extend((Affine::FLIP_Y * ctm * std::mem::take(&mut cur)).elements().iter().copied());
+                }
+                cur = BezPath::new();
+            }
+            _ => {}
+        }
+        n.clear();
+    }
+    out
 }
 
 /// Around the tip (in the dash through it) and around the end (in the last dash), in a frame where
@@ -133,8 +195,17 @@ fn exports_and_outline_stroke_draw_them_too() {
     }
     assert!(inked > 100, "the regions compared are drawn ({inked} pixels)");
 
-    // PDF draws the stroke the canvas does.
-    assert!(export(dashed, ExportFormat::Pdf).starts_with(b"%PDF"));
+    // PDF: the black outlines it fills, put in the canvas's frame, match the solid stroke's there.
+    let (d, so) = (pdf_black(&export(dashed, ExportFormat::Pdf)), pdf_black(&export(solid, ExportFormat::Pdf)));
+    let canvas = canvas_stroke(&s, solid).bounding_box();
+    let (bp, bd) = (so.bounding_box(), d.bounding_box());
+    assert!(bp.width() > 0.0 && (bd.x0 - bp.x0).abs() < 1e-3 && (bd.y0 - bp.y0).abs() < 1e-3, "PDF outlines: {bd:?} vs {bp:?}");
+    let to_canvas = Affine::translate((canvas.x0, canvas.y0)) * Affine::scale(canvas.width() / bp.width()) * Affine::translate((-bp.x0, -bp.y0));
+    let (d, so) = (to_canvas * d, to_canvas * so);
+    for (r, what) in regions(canvas) {
+        assert_eq!(differs(&d, &so, r), None, "PDF, {what}");
+    }
+    assert!(d.winding(Point::new(50.0, -3.0)) != 0 && d.winding(Point::new(53.5, -4.0)) == 0, "PDF: the tip is round");
 
     // Outline stroke: the outlined shape matches the solid stroke's outline there.
     let outline = |s: &mut Session, id: NodeId| {
