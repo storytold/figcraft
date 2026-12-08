@@ -457,8 +457,10 @@ pub fn stroke_outline_of(path: &BezPath, props: &StrokeProps, closed_shape: bool
         return out;
     }
     let styled = net.and_then(|n| points::Styled::new(n, props));
+    // A brush draws the points' own caps and joins itself.
+    let marks = net.filter(|_| props.brush.is_some()).and_then(brush::Marks::new);
     // Centred at `width` (twice the weight for Inside/Outside, which clip half of it away).
-    let centred = |width: f64| centred(path, styled.as_ref(), width, props);
+    let centred = |width: f64| centred(path, styled.as_ref(), marks.as_ref(), width, props);
     // Inside/Outside clip against the shape's own fill, so an even-odd shape's holes stay holes.
     let even_odd = net.is_some_and(|n| n.regions.iter().any(|r| r.winding == WindingRule::EvenOdd));
     let clip = |s: BezPath, op: linesweeper::BinaryOp| clip(s, path, even_odd, op);
@@ -467,8 +469,11 @@ pub fn stroke_outline_of(path: &BezPath, props: &StrokeProps, closed_shape: bool
         StrokeAlign::Inside => clip(centred(w * 2.0), linesweeper::BinaryOp::Intersection),
         StrokeAlign::Outside => clip(centred(w * 2.0), linesweeper::BinaryOp::Difference),
     };
+    let brush_heads = marks.as_ref().filter(|_| !closed_shape).and_then(|m| m.arrowheads(path, w, props));
     if let Some(st) = styled.as_ref().filter(|_| !closed_shape) {
         out.extend(st.arrowheads(w, props).elements().iter().copied());
+    } else if let Some(heads) = brush_heads {
+        out.extend(heads.elements().iter().copied());
     } else if !closed_shape {
         for (at_end, cap) in [(false, props.cap_start), (true, props.cap_end)] {
             if cap.is_arrow()
@@ -482,11 +487,11 @@ pub fn stroke_outline_of(path: &BezPath, props: &StrokeProps, closed_shape: bool
 }
 
 /// The stroke of `path` on its centre at `width`: with the points' own caps and joins (`styled`),
-/// a brush or a width profile when it has one.
-fn centred(path: &BezPath, styled: Option<&points::Styled>, width: f64, props: &StrokeProps) -> BezPath {
+/// a brush (with the points' own caps and joins, `marks`) or a width profile when it has one.
+fn centred(path: &BezPath, styled: Option<&points::Styled>, marks: Option<&brush::Marks>, width: f64, props: &StrokeProps) -> BezPath {
     match (styled, &props.brush, props.profile()) {
         (Some(st), ..) => st.outline(width, props),
-        (None, Some(b), _) => brush::outline(path, width, props, b).unwrap_or_else(|| stroke_center(path, width, props)),
+        (None, Some(b), _) => brush::outline_marked(path, width, props, b, marks).unwrap_or_else(|| stroke_center(path, width, props)),
         (None, None, Some(p)) => width::variable_outline(path, width, props, p).unwrap_or_else(|| stroke_center(path, width, props)),
         (None, None, None) => stroke_center(path, width, props),
     }

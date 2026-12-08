@@ -55,7 +55,7 @@ struct Style {
 
 /// Points of an arc around `c` from the direction of `from` turning by `sweep` radians, with the
 /// radius going from `r0` to `r1` (ends excluded).
-fn arc(out: &mut Vec<Point>, c: Point, from: Vec2, sweep: f64, r0: f64, r1: f64) {
+pub(crate) fn arc(out: &mut Vec<Point>, c: Point, from: Vec2, sweep: f64, r0: f64, r1: f64) {
     let r = r0.max(r1);
     if r <= FLATTEN_TOL || !sweep.is_finite() {
         return;
@@ -134,7 +134,7 @@ fn cap(out: &mut Vec<Point>, c: Point, dir: Vec2, from: f64, to: f64, kind: Stro
     }
 }
 
-fn push_contour(path: &mut BezPath, pts: impl IntoIterator<Item = Point>) {
+pub(crate) fn push_contour(path: &mut BezPath, pts: impl IntoIterator<Item = Point>) {
     let mut it = pts.into_iter();
     let Some(first) = it.next() else { return };
     path.move_to(first);

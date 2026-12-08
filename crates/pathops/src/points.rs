@@ -17,7 +17,8 @@ pub(crate) struct Styled {
 
 impl Styled {
     /// `None` when no point has a style of its own, or the stroke is dashed, variable or a brush.
-    /// shortcut: dashed, variable-width and brush strokes keep the layer's caps and joins at every point; stroke them run by run too if asked for.
+    /// shortcut: dashed and variable-width strokes keep the layer's caps and joins at every point; stroke them run by run too if asked for.
+    /// A brush draws the points' own caps and joins itself (`brush::Marks`).
     /// Joins equal to the layer do not require styled runs; stored overrides remain unchanged.
     pub(crate) fn new(net: &VectorNetwork, props: &StrokeProps) -> Option<Styled> {
         if !net.has_point_styles(props.join) || !props.dashes.is_empty() || props.profile().is_some() || props.brush.is_some() {

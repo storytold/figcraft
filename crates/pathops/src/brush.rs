@@ -4,9 +4,11 @@
 //! shapes are the built-in presets below, drawn in code. A width profile (pen pressure) scales the
 //! brush along the path. The result may overlap itself; fill it with the non-zero rule.
 
+use std::collections::HashMap;
+
 use crate::width::{Polyline, polylines};
-use figcraft_doc::{Brush, StrokeProps};
-use figcraft_geom::kurbo::{self, Affine, BezPath, PathEl, Point, Vec2};
+use figcraft_doc::{Brush, StrokeCap, StrokeJoin, StrokeProps, VectorNetwork};
+use figcraft_geom::kurbo::{self, Affine, BezPath, ParamCurve as _, PathEl, Point, Shape as _, Vec2};
 
 /// What a preset does with its shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,6 +130,14 @@ fn rand(seed: u32, i: u64, k: u64) -> f64 {
 /// The stroke of `path` drawn with `brush` at `width` (the profile, if any, scales it along each
 /// subpath). `None` for an unknown preset or a path too long to measure.
 pub fn outline(path: &BezPath, width: f64, props: &StrokeProps, brush: &Brush) -> Option<BezPath> {
+    outline_marked(path, width, props, brush, None)
+}
+
+/// [`outline`] with the caps and joins of the points `marks` holds: a stretch brush draws a
+/// point's join where it bends there and a point's cap where an open subpath starts or ends on
+/// it; a scatter brush, which has no edges to join, draws the caps only, each a whole disc or
+/// square centred on the end.
+pub(crate) fn outline_marked(path: &BezPath, width: f64, props: &StrokeProps, brush: &Brush, marks: Option<&Marks>) -> Option<BezPath> {
     let p = preset(&brush.preset)?;
     let unit = shape(p.id)?;
     let lines = polylines(path)?;
@@ -140,11 +150,296 @@ pub fn outline(path: &BezPath, width: f64, props: &StrokeProps, brush: &Brush) -
             let steps = (MAX_STRETCH_STEPS / lines.len().max(1)).clamp(8, STRETCH_STEPS);
             for line in &lines {
                 stretch(&mut out, &unit, line, steps, &scale);
+                if let Some(m) = marks {
+                    stretch_joins(&mut out, &unit, line, m, props.miter_limit.clamp(1.0, 100.0), &scale);
+                    for at_end in [false, true] {
+                        let x = if at_end { 1.0 - EDGE } else { EDGE };
+                        end_cap(&mut out, line, m, at_end, &section(&unit, x), false, &scale);
+                    }
+                }
             }
         }
-        BrushKind::Scatter => scatter(&mut out, &unit, &lines, width, brush, &scale),
+        BrushKind::Scatter => {
+            scatter(&mut out, &unit, &lines, width, brush, &scale);
+            if let Some(m) = marks {
+                // Copies are about one weight across: the cap's whole shape as wide, centred on
+                // the end (there is no band to end), wound as the copies are.
+                let across = [(-0.5, 0.5, unit.winding(Point::ZERO))];
+                for line in &lines {
+                    for at_end in [false, true] {
+                        end_cap(&mut out, line, m, at_end, &across, true, &scale);
+                    }
+                }
+            }
+        }
     }
     Some(out)
+}
+
+/// How far in from a stretch shape's ends its width there is measured (its outline closes on the
+/// very ends).
+const EDGE: f64 = 1e-4;
+/// The thinnest piece (in stroke units) a cap or join is drawn for.
+const THINNEST: f64 = 1e-6;
+
+/// Points of a vector network with a cap or join of their own, found where the stroke path passes
+/// them: its corners and subpath ends lie on the points themselves.
+pub(crate) struct Marks {
+    spots: Vec<(Point, Option<StrokeCap>, Option<StrokeJoin>)>,
+    cells: HashMap<(i64, i64), Vec<usize>>,
+    caps: bool,
+}
+
+/// Grid cell size for looking points up, and how near a path point must be to be one.
+const CELL: f64 = 1e-3;
+const NEAR: f64 = 1e-6;
+
+fn cell(p: Point) -> (i64, i64) {
+    ((p.x / CELL).floor() as i64, (p.y / CELL).floor() as i64)
+}
+
+impl Marks {
+    /// `None` when no point of `net` has a cap or join of its own. A join counts only at a point
+    /// with two segments, where the stroke can bend.
+    pub(crate) fn new(net: &VectorNetwork) -> Option<Marks> {
+        if !net.vertices.iter().any(|v| v.cap.is_some() || v.join.is_some()) {
+            return None;
+        }
+        let rounded = net.rounded();
+        let net = rounded.as_ref().unwrap_or(net);
+        let mut degrees = vec![0usize; net.vertices.len()];
+        for s in &net.segments {
+            for v in [s.a, s.b] {
+                if let Some(d) = degrees.get_mut(v) {
+                    *d += 1;
+                }
+            }
+        }
+        let mut marks = Marks { spots: Vec::new(), cells: HashMap::new(), caps: false };
+        for (v, x) in net.vertices.iter().enumerate() {
+            let join = x.join.filter(|_| degrees.get(v) == Some(&2));
+            let p = x.point();
+            if (x.cap.is_none() && join.is_none()) || !(p.x.is_finite() && p.y.is_finite()) {
+                continue;
+            }
+            marks.caps |= x.cap.is_some();
+            marks.cells.entry(cell(p)).or_default().push(marks.spots.len());
+            marks.spots.push((p, x.cap, join));
+        }
+        (!marks.spots.is_empty()).then_some(marks)
+    }
+
+    /// The marked points at `p`.
+    fn at(&self, p: Point) -> impl Iterator<Item = &(Point, Option<StrokeCap>, Option<StrokeJoin>)> {
+        let (cx, cy) = cell(p);
+        (-1..=1)
+            .flat_map(move |dx| (-1..=1).map(move |dy| (cx + dx, cy + dy)))
+            .filter_map(|c| self.cells.get(&c))
+            .flatten()
+            .filter_map(|&i| self.spots.get(i))
+            .filter(move |s| (s.0 - p).hypot() <= NEAR)
+    }
+
+    fn cap_at(&self, p: Point) -> Option<StrokeCap> {
+        self.at(p).find_map(|s| s.1)
+    }
+
+    fn join_at(&self, p: Point) -> Option<StrokeJoin> {
+        self.at(p).find_map(|s| s.2)
+    }
+
+    /// Arrowheads at the ends of `path`'s open subpaths: a point's own arrow cap, and the layer's
+    /// at the stroke's first start and last end where the point has no cap of its own. `None`
+    /// when no point has a cap (the layer's arrowheads are drawn as without point styles).
+    pub(crate) fn arrowheads(&self, path: &BezPath, weight: f64, props: &StrokeProps) -> Option<BezPath> {
+        if !self.caps {
+            return None;
+        }
+        let subs: Vec<BezPath> =
+            figcraft_geom::split_subpaths(path).into_iter().filter(|s| !matches!(s.elements().last(), Some(PathEl::ClosePath))).collect();
+        let last = subs.len().saturating_sub(1);
+        let mut out = BezPath::new();
+        for (k, sub) in subs.iter().enumerate() {
+            let ends = [
+                (false, sub.segments().next().map(|s| s.start()), k == 0, props.cap_start),
+                (true, sub.segments().last().map(|s| s.end()), k == last, props.cap_end),
+            ];
+            for (at_end, p, outer, layer) in ends {
+                let Some(p) = p else { continue };
+                let cap = self.cap_at(p).unwrap_or(if outer { layer } else { StrokeCap::None });
+                if cap.is_arrow()
+                    && let Some(head) = crate::arrowhead(sub, cap, weight, at_end)
+                {
+                    out.extend(head.elements().iter().copied());
+                }
+            }
+        }
+        Some(out)
+    }
+}
+
+/// Where `unit` crosses the line at `x`: its pieces across, (top, bottom, winding inside), paired
+/// even-odd.
+fn section(unit: &BezPath, x: f64) -> Vec<(f64, f64, i32)> {
+    let mut ys = Vec::new();
+    let (mut start, mut last) = (Point::ZERO, Point::ZERO);
+    let mut cross = |a: Point, b: Point| {
+        if (a.x <= x) != (b.x <= x) {
+            ys.push(a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x));
+        }
+    };
+    kurbo::flatten(unit.iter(), 0.002, |el| match el {
+        PathEl::MoveTo(q) => (start, last) = (q, q),
+        PathEl::LineTo(q) => {
+            cross(last, q);
+            last = q;
+        }
+        PathEl::ClosePath => {
+            cross(last, start);
+            last = start;
+        }
+        _ => {}
+    });
+    ys.sort_by(f64::total_cmp);
+    ys.chunks_exact(2)
+        .filter(|c| c[1] - c[0] > THINNEST)
+        .map(|c| (c[0], c[1], unit.winding(Point::new(x, (c[0] + c[1]) / 2.0))))
+        .filter(|s| s.2 != 0)
+        .collect()
+}
+
+/// Adds the contour `pts` to `out`, wound as `winding` (checked at `inside`, a point inside it),
+/// so non-zero filling unites it with the brush around it.
+fn push_wound(out: &mut BezPath, mut pts: Vec<Point>, inside: Point, winding: i32) {
+    let mut c = BezPath::new();
+    crate::width::push_contour(&mut c, pts.iter().copied());
+    let w = c.winding(inside);
+    if w != 0 && w.signum() != winding.signum() {
+        pts.reverse();
+        c = BezPath::new();
+        crate::width::push_contour(&mut c, pts);
+    }
+    out.extend(c);
+}
+
+/// The joins of the marked points where the stretched brush along `line` bends: on the outside
+/// of each bend, every piece of the brush's cross-section there is joined round, mitred or
+/// bevelled (the inside overlaps already). A closed line's first point is where the brush starts
+/// and ends, not a bend.
+fn stretch_joins(out: &mut BezPath, unit: &BezPath, line: &Polyline, marks: &Marks, miter_limit: f64, scale: &dyn Fn(f64) -> f64) {
+    let len = line.length();
+    if len <= 1e-9 {
+        return;
+    }
+    for i in 1..line.points.len().saturating_sub(1) {
+        let (Some(&a), Some(&p), Some(&b), Some(&at)) = (line.points.get(i - 1), line.points.get(i), line.points.get(i + 1), line.lengths.get(i))
+        else {
+            continue;
+        };
+        let Some(join) = marks.join_at(p) else { continue };
+        let (d1, d2) = (p - a, b - p);
+        if d1.hypot() < 1e-12 || d2.hypot() < 1e-12 {
+            continue;
+        }
+        let (d1, d2) = (d1.normalize(), d2.normalize());
+        let (cross, dot) = (d1.cross(d2), d1.dot(d2));
+        if cross.abs() < 1e-9 && dot > 0.0 {
+            continue;
+        }
+        let (n1, n2) = (d1.turn_90(), d2.turn_90());
+        // The outer side (+1 along the normals), turned through by `sweep`; a path that doubles
+        // back has both sides outside.
+        let sides: &[(f64, f64)] =
+            if cross.abs() < 1e-9 { &[(1.0, -std::f64::consts::PI), (-1.0, std::f64::consts::PI)] } else { &[(-cross.signum(), cross.atan2(dot))] };
+        let t = at / len;
+        let s = scale(t);
+        for &(sigma, sweep) in sides {
+            let half = (sweep / 2.0).cos();
+            let mitred = join == StrokeJoin::Miter && half > 1e-6 && 1.0 / half <= miter_limit;
+            // How far out along the bend's middle the join reaches, in radii.
+            let reach = match join {
+                StrokeJoin::Round => 1.0,
+                _ if mitred => 1.0 / half,
+                _ => half,
+            };
+            if reach < 1e-6 {
+                continue;
+            }
+            let (s1, s2) = (n1 * sigma, n2 * sigma);
+            let mid = Vec2::from_angle(s1.atan2() + sweep / 2.0);
+            let rim = |pts: &mut Vec<Point>, r: f64| {
+                pts.push(p + s1 * r);
+                match join {
+                    StrokeJoin::Round => crate::width::arc(pts, p, s1, sweep, r, r),
+                    _ if mitred => pts.push(p + mid * (r / half)),
+                    _ => {}
+                }
+                pts.push(p + s2 * r);
+            };
+            for &(y0, y1, winding) in &section(unit, t) {
+                let (u0, u1) = (y0 * sigma, y1 * sigma);
+                let (r_in, r_out) = (u0.min(u1).max(0.0) * s, u0.max(u1) * s);
+                if r_out - r_in <= THINNEST * s.max(1.0) {
+                    continue;
+                }
+                let mut pts = Vec::new();
+                rim(&mut pts, r_out);
+                if r_in > 0.0 {
+                    let mut inner = Vec::new();
+                    rim(&mut inner, r_in);
+                    pts.extend(inner.into_iter().rev());
+                } else {
+                    pts.push(p);
+                }
+                push_wound(out, pts, p + mid * ((r_in + r_out) / 2.0 * reach), winding);
+            }
+        }
+    }
+}
+
+/// The cap of the marked point an open `line` starts (or ends, `at_end`) on, on each piece of
+/// the brush's cross-section there (`across`, in stroke units with their winding): a round or
+/// square end past the line's end, as wide as the piece. `whole` draws the cap's whole shape
+/// centred on the end instead (a disc or a square), for brushes with no band to end.
+fn end_cap(out: &mut BezPath, line: &Polyline, marks: &Marks, at_end: bool, across: &[(f64, f64, i32)], whole: bool, scale: &dyn Fn(f64) -> f64) {
+    if line.closed {
+        return;
+    }
+    let n = line.points.len();
+    let (end, next) = if at_end { (n.checked_sub(1), n.checked_sub(2)) } else { (Some(0), Some(1)) };
+    let (Some(&p), Some(&q)) = (end.and_then(|i| line.points.get(i)), next.and_then(|i| line.points.get(i))) else { return };
+    let Some(cap) = marks.cap_at(p).map(StrokeCap::shape).filter(|c| *c != StrokeCap::None) else { return };
+    let dir = p - q;
+    if dir.hypot() < 1e-12 {
+        return;
+    }
+    let dir = dir.normalize();
+    // Across the end, measured along `dir.turn_90()`: the path's normal at the end, against it
+    // at the start.
+    let (side, sign) = (dir.turn_90(), if at_end { 1.0 } else { -1.0 });
+    let s = scale(if at_end { 1.0 } else { 0.0 });
+    for &(y0, y1, winding) in across {
+        let (a, b) = ((y0 * sign).min(y1 * sign) * s, (y0 * sign).max(y1 * sign) * s);
+        let r = (b - a) / 2.0;
+        if r <= THINNEST * s.max(1.0) {
+            continue;
+        }
+        let m = p + side * ((a + b) / 2.0);
+        let mut pts = vec![p + side * b];
+        for back in if whole { [false, true].as_slice() } else { [false].as_slice() } {
+            // The outer half, past the end, then (whole) the inner half, back over it.
+            let (side, dir) = if *back { (-side, -dir) } else { (side, dir) };
+            match cap {
+                StrokeCap::Square => pts.extend([m + side * r + dir * r, m - side * r + dir * r]),
+                _ => crate::width::arc(&mut pts, m, side, -std::f64::consts::PI, r, r),
+            }
+            if !*back {
+                pts.push(p + side * a);
+            }
+        }
+        let inside = if whole { m } else { m + dir * (r / 2.0) };
+        push_wound(out, pts, inside, winding);
+    }
 }
 
 /// `unit` bent along `line` in at most `steps` steps along it: x by length, y across at the scaled
