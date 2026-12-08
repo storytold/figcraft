@@ -176,15 +176,31 @@ pub(crate) fn handle_input(
     if paste.image || (paste_key && !paste_event) {
         crate::menus::paste(app, None, None);
     }
-    let c_key = events.iter().any(|e| matches!(e, Event::Key { key: Key::C, pressed: true, modifiers, .. } if modifiers.command));
     let now = ctx.input(|i| i.time);
+    // The modifiers held at each event, and the command the last Cmd/Ctrl+C press ran (a repeat
+    // runs none) and its copy event hasn't claimed yet.
+    let mut held = paste.held;
+    let mut c_ran = None;
     for ev in &events {
         match ev {
+            Event::ModifiersChanged(m) => held = *m,
+            Event::WindowFocused(false) => held = Modifiers::NONE,
+            // A key carries the modifiers held at it, with or without a modifier change event.
+            Event::Key { key, pressed, repeat, modifiers, .. } => {
+                held = *modifiers;
+                if *key == Key::C && *pressed && !*repeat && modifiers.command {
+                    c_ran = cmd_binding(Key::C, *modifiers);
+                }
+            }
+            _ => {}
+        }
+        match ev {
             // A copy event can come with Alt or Shift held (Copy properties, Copy as PNG/SVG): the
-            // keymap picks the command, unless the key press came too and already ran it.
+            // chord held at the event picks the command, unless its key press already ran it (the
+            // key path leaves a plain Copy to the event).
             Event::Copy => {
-                let id = cmd_binding(Key::C, ctx.input(|i| i.modifiers)).unwrap_or("edit.copy");
-                if id == "edit.copy" || !c_key {
+                let id = cmd_binding(Key::C, held).unwrap_or("edit.copy");
+                if c_ran.take() != Some(id) || id == "edit.copy" {
                     crate::menus::invoke(app, id);
                 }
             }
@@ -384,7 +400,7 @@ fn cmd_binding(key: Key, m: Modifiers) -> Option<&'static str> {
     lookup(keymap::Context::Canvas, key, Some(key), Modifiers { command: true, ..m }).map(|b| b.id)
 }
 
-/// What this frame's paste events ask for ([`paste_events`]).
+/// What this frame's paste and copy events ask for ([`paste_events`]).
 #[derive(Clone, Copy, Default)]
 pub struct PasteEvents {
     /// The clipboard holds an image and no text: paste it.
@@ -392,6 +408,9 @@ pub struct PasteEvents {
     /// This frame's paste event belongs to another command or an unbound chord: its text isn't
     /// pasted.
     pub drop_text: bool,
+    /// The modifiers held when this frame's events began: each copy event takes the chord held at
+    /// it from these and the modifier changes and keys before it.
+    pub held: Modifiers,
 }
 
 /// egui-winit swallows a plain Cmd/Ctrl+V, press and release, and sends a paste event for text or
@@ -402,11 +421,13 @@ pub struct PasteEvents {
 /// presenter still carry.
 pub fn paste_events(app: &mut FigApp, ctx: &Context) -> PasteEvents {
     let held = &mut app.ui.held;
-    let mut out = PasteEvents::default();
+    let mut out = PasteEvents { held: *held, ..Default::default() };
     ctx.input(|i| {
         for ev in &i.raw.events {
             match ev {
                 Event::ModifiersChanged(m) => *held = *m,
+                // A key carries the modifiers held at it, with or without a modifier change event.
+                Event::Key { modifiers, .. } => *held = *modifiers,
                 // Without Cmd/Ctrl held it's another paste key (Shift+Insert, a Paste key).
                 Event::Paste(_) if held.command => out.drop_text |= cmd_binding(Key::V, *held) != Some("edit.paste"),
                 Event::PasteImage(_) => out.image = true,
@@ -452,6 +473,10 @@ pub fn run_binding(app: &mut FigApp, id: &str) {
 }
 
 fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, repeat: bool, now: f64, ctx: &Context) -> bool {
+    // The stamp wheel takes every key while it is open (its own: the arrows, Enter, Escape).
+    if crate::stamp_wheel::open(app) {
+        return true;
+    }
     if key == Key::Escape && crate::proto_panel::close_editor(ctx) {
         return true;
     }
@@ -872,8 +897,12 @@ fn match_style_chord(m: Modifiers) -> bool {
 }
 
 /// Paste `t` into the edit: with the formatting it was copied with when it's the characters
-/// FigCraft last copied and `match_style` is off, otherwise in the style at the caret.
+/// FigCraft last copied and `match_style` is off, otherwise in the style at the caret. In a mind
+/// map node, a list of several lines becomes topics after it instead.
 fn paste_text(app: &mut FigApp, ctx: &Context, t: &str, match_style: bool) {
+    if crate::menus::paste_mind_topics(app, t) {
+        return;
+    }
     let pasted = t.replace("\r\n", "\n").replace('\r', "\n");
     let Some(copied) = app.ui.text_copy.clone().filter(|c| !match_style && c.text == pasted) else {
         insert_text(app, ctx, t);

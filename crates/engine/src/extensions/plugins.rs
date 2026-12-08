@@ -55,6 +55,9 @@ pub struct Runtime {
     pub install_dir: Option<std::path::PathBuf>,
     /// The plugin directory listed last (Plugins ▸ Manage plugins ▸ Browse shows it).
     pub directory: Option<crate::plugin_directory::Listing>,
+    /// Newer versions of installed plugins that the last update check found in the directories
+    /// they came from (`plugin.directory.updates`; Manage plugins offers them).
+    pub updates: Vec<crate::plugin_directory::Update>,
     /// The installed plugins or their settings changed since the app last saved the preferences
     /// (it saves them at once, so a crash keeps them).
     pub unsaved: bool,

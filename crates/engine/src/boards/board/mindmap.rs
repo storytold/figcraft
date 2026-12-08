@@ -18,9 +18,13 @@ use super::items::{add, add_text, owner_of_text};
 use super::{INK, Result, Session, bad, boolean, get, id, is_board, num_or, parent_of, require, string, textedit};
 use crate::EngineError;
 
+mod drag;
 mod outline;
+mod paste;
 pub use outline::{OutlineRow, OutlineStep, mind_outline, outline_drop, outline_step};
 pub(super) use outline::{mind_map_move, mind_map_outline};
+pub(super) use paste::mind_map_paste;
+pub use paste::{MIND_MAX_PASTED, pasted_topics};
 
 /// The first node's text size and the other nodes'.
 const MIND_ROOT_SIZE: f64 = 24.0;
@@ -637,7 +641,8 @@ fn hangs_under(bs: &[Branch], node: NodeId, top: NodeId) -> bool {
 /// A node that moved by itself (a drag, a nudge) and whose middle is now on another node becomes
 /// that node's child, with everything under it: its branch leaves the new parent ("Dropping a node
 /// on another node makes it that node's child"). A first node, with no branch arriving, and a
-/// drop on a node under the moved one change nothing. The layers whose places follow are stirred.
+/// drop on a node under the moved one change nothing, nor does a node its map's layout put where
+/// it is ([`laid_out`]). The layers whose places follow are stirred.
 fn regraft(doc: &mut Document, before: &Document, touched: &BTreeSet<NodeId>) -> BTreeSet<NodeId> {
     let mut stirred = BTreeSet::new();
     let is_node = |doc: &Document, id: NodeId| doc.node(id).is_some_and(|n| n.board == Some(BoardItem::MindNode));
@@ -653,6 +658,10 @@ fn regraft(doc: &mut Document, before: &Document, touched: &BTreeSet<NodeId>) ->
             .filter(|t| *t != id && is_node(doc, *t) && doc.page_of(*t) == page && doc.world_bounds(*t).is_some_and(|r| r.contains(mid)))
             .find(|t| !hangs_under(&bs, *t, id));
         let Some(onto) = onto.filter(|t| *t != a.parent) else { continue };
+        // Moved by its map's layout (`board.mindMapMove`, a layout change), not by itself.
+        if laid_out(doc, &bs, id) {
+            continue;
+        }
         let grow = child_side(&bs, onto);
         let (out, back) = grow.sides();
         if let Some(BoardItem::Connector(c)) = doc.node_mut(a.line).and_then(|n| n.board.as_mut()) {
@@ -666,6 +675,17 @@ fn regraft(doc: &mut Document, before: &Document, touched: &BTreeSet<NodeId>) ->
         }
     }
     stirred
+}
+
+/// Whether node `id` stands where its map's layout puts it: a command that laid the map out moved
+/// it there, so it didn't move by itself (a node moved by hand has left its place).
+fn laid_out(doc: &Document, bs: &[Branch], id: NodeId) -> bool {
+    let (_, kids) = children_of(bs);
+    let root = map_root(bs, id);
+    let Some((boxes, _)) = map_boxes(doc, root, &kids) else { return false };
+    let to = if child_side(bs, root) == Grow::Down { mind_layout_down(&boxes) } else { mind_layout(&boxes) };
+    let at = to.into_iter().find(|(n, _)| *n == id).map(|(_, p)| p);
+    at.zip(doc.world_bounds(id)).is_some_and(|(p, r)| (p - r.origin()).hypot() <= 1e-6)
 }
 
 /// The boxes of the map under `root`, breadth first (so a parent always comes before its

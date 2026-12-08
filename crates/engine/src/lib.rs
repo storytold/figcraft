@@ -80,6 +80,7 @@ pub use dev::devcompare;
 pub use dev::devinspect;
 pub use dev::responsive;
 pub use dev::tailwind;
+pub use dev::uno_export;
 pub use dev::visual_compare;
 pub use extensions::plugin_directory;
 pub use extensions::plugins;
@@ -127,7 +128,7 @@ pub use error::{EngineError, Result, bad};
 pub use file_views::{FileView, MAX_FILE_VIEWS, PageView};
 pub use prefs::{
     AgentSettings, Clipboard, DefaultProps, MAX_RECENT_ACTIONS, Prefs, UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_SIZES, UiRequest, WhenAppClosed,
-    clamp_ui_scale,
+    agents_consent, clamp_ui_scale,
 };
 pub use session::Forward;
 pub use view_state::ViewState;
@@ -190,6 +191,8 @@ pub struct Session {
     /// The instance "Go to main component" came from, while the main it went to is still the
     /// selection there (`component.returnToInstance`).
     pub(crate) return_point: Option<cmd::component::ReturnPoint>,
+    /// The view follows that agent (`agent.follow`, [`Session::agent_following`]).
+    pub(crate) agent_follow: Option<agent::AgentFollow>,
 }
 
 impl Default for Session {
@@ -243,6 +246,8 @@ mod batch_undo_snapshot_tests;
 #[cfg(test)]
 mod binding_lists_tests;
 #[cfg(test)]
+mod board_bend_tests;
+#[cfg(test)]
 mod board_code_gutter_tests;
 #[cfg(test)]
 mod board_code_tests;
@@ -251,9 +256,15 @@ mod board_connected_tests;
 #[cfg(test)]
 mod board_connector_tests;
 #[cfg(test)]
+mod board_emote_tests;
+#[cfg(test)]
 mod board_eraser_tests;
 #[cfg(test)]
 mod board_grid_tests;
+#[cfg(test)]
+mod board_imported_code_tests;
+#[cfg(test)]
+mod board_ink_hold_tests;
 #[cfg(test)]
 mod board_ink_lasso_tests;
 #[cfg(test)]
@@ -263,7 +274,11 @@ mod board_link_tests;
 #[cfg(test)]
 mod board_mindmap_down_tests;
 #[cfg(test)]
+mod board_mindmap_drag_tests;
+#[cfg(test)]
 mod board_mindmap_outline_tests;
+#[cfg(test)]
+mod board_mindmap_paste_tests;
 #[cfg(test)]
 mod board_mindmap_sides_tests;
 #[cfg(test)]
@@ -280,6 +295,8 @@ mod board_table_paste_tests;
 mod board_table_size_tests;
 #[cfg(test)]
 mod board_tables_tests;
+#[cfg(test)]
+mod board_tape_tests;
 #[cfg(test)]
 mod board_tests;
 #[cfg(test)]
@@ -344,6 +361,8 @@ mod custom_keys_tests;
 mod dark_page_text_tests;
 #[cfg(test)]
 mod dash_cap_tests;
+#[cfg(test)]
+mod dash_point_styles_tests;
 #[cfg(test)]
 mod datafill_tests;
 #[cfg(test)]
@@ -509,6 +528,8 @@ mod library_asset_counts_tests;
 #[cfg(test)]
 mod library_beacon_tests;
 #[cfg(test)]
+mod library_mode_counts_tests;
+#[cfg(test)]
 mod library_path_tests;
 #[cfg(test)]
 mod library_range_styles_tests;
@@ -526,6 +547,10 @@ mod line_endings_tests;
 mod live_access_tests;
 #[cfg(test)]
 mod live_docs_tests;
+#[cfg(test)]
+mod live_follow_resize_tests;
+#[cfg(test)]
+mod live_layer_link_tests;
 #[cfg(test)]
 mod live_library_tests;
 #[cfg(test)]
@@ -663,6 +688,8 @@ mod proto_html_tests;
 #[cfg(test)]
 mod proto_link_tests;
 #[cfg(test)]
+mod proto_media_tests;
+#[cfg(test)]
 mod proto_multi_tests;
 #[cfg(test)]
 mod proto_overlay_anchor_tests;
@@ -737,6 +764,8 @@ mod sketch_import_tests;
 #[cfg(test)]
 mod slot_tests;
 #[cfg(test)]
+mod space_drop_tests;
+#[cfg(test)]
 mod stored_ids_tests;
 #[cfg(test)]
 mod stroke_cap_error_tests;
@@ -792,6 +821,8 @@ mod unknown_params_tests;
 mod uno_codegen_tests;
 #[cfg(test)]
 mod uno_component_tests;
+#[cfg(test)]
+mod uno_export_tests;
 #[cfg(test)]
 mod variable_edit_scope_tests;
 #[cfg(test)]

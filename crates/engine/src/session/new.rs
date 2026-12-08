@@ -38,6 +38,7 @@ impl Session {
             agent: None,
             agent_presence: None,
             return_point: None,
+            agent_follow: None,
         }
     }
 

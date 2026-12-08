@@ -756,6 +756,8 @@ mod bounds_memo_tests;
 #[cfg(test)]
 mod clip_cover_tests;
 #[cfg(test)]
+mod corner_fit_tests;
+#[cfg(test)]
 mod dots_tests;
 #[cfg(test)]
 mod downscaled_image_tests;

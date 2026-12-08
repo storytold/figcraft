@@ -24,6 +24,16 @@ pub(crate) fn finite_check_candidates(doc: &Document, before: &Document) -> Vec<
     doc.changed_ids(before, usize::MAX).unwrap_or_default()
 }
 
+/// Whether command `id` (`history`: it edits the document) keeps a waiting vector edit click's
+/// point first (`Session::settle_click`): an edit, a file command, a version command (a preview
+/// shows another document and drops the open edit) or a change of edit mode. Queries and view
+/// changes leave the click waiting, so a double-click there can still select the island. An
+/// automatic checkpoint waits for the click instead (`version.autosave` defers itself).
+fn settles_click(history: bool, id: &str) -> bool {
+    const QUERIES: &[&str] = &["vector.edit.state", "vector.edit.bounds", "version.list", "version.autosave"];
+    !QUERIES.contains(&id) && (history || ["file.", "version.", "vector.edit."].iter().any(|p| id.starts_with(p)))
+}
+
 impl Session {
     /// Append a live event with the active document's identity (nothing without one). Inside a
     /// [`Session::grouped`] call the event is buffered and committed only when the group succeeds.
@@ -57,6 +67,8 @@ impl Session {
     /// none), or for the user (`None`): the comments it makes are signed with the agent's name and
     /// marked as an agent's, and the app shows where it works ([`Session::agent_presence_at`]).
     pub fn execute_as(&mut self, agent: Option<&str>, id: &str, params: &Value) -> Result<Value> {
+        // A view moved, or an agent gone, since the last command ends following it.
+        self.agent_follow_check(web_time::Instant::now());
         let was = std::mem::replace(&mut self.agent, agent.map(cmd::comment::agent_author));
         let before = agent.and_then(|_| self.agent_before());
         let r = self.execute(id, params);
@@ -76,6 +88,9 @@ impl Session {
         // edit bookkeeping here would end previews, normalise replacements and mark them dirty.
         if id == "file.refresh" {
             return guard::run(id, || (spec.run)(self, params));
+        }
+        if settles_click(spec.history, id) {
+            self.settle_click()?;
         }
         board::refuse_on_board(self, id)?;
         // Revert replaces the document's uid: refuse before ending previews or syncing branches.
@@ -259,6 +274,8 @@ impl Session {
 
     /// Bookkeeping after a successful command (normalised already): push undo, bump revision.
     fn after_command(&mut self, spec: &CommandSpec, before: Option<(Arc<Document>, Vec<NodeId>, NodeId, u64)>) {
+        // A tape drag in a document this command took away from the screen ends there.
+        self.tape_follow_document();
         // Count executed commands, including nested ones; scanning input JSON cannot account for failures.
         if Self::command_shows_document(spec.id) {
             self.document_selection_revision = self.document_selection_revision.wrapping_add(1);

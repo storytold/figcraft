@@ -53,6 +53,22 @@ pub fn context_popup(resp: &egui::Response) -> Menu {
     Menu(egui::Popup::context_menu(resp).width(MENU_MIN_W).style(menu_style))
 }
 
+/// A context menu like [`context_popup`] that `open` also opens from the keyboard (Shift+F10):
+/// then it hangs below `resp`, as there is no pointer press to place it at.
+pub fn context_popup_or_keys(resp: &egui::Response, open: bool) -> Menu {
+    let keyed = egui::Popup::default_response_id(resp).with("opened_by_keys");
+    let clicked = resp.secondary_clicked();
+    if clicked {
+        resp.ctx.data_mut(|d| d.remove::<bool>(keyed));
+    } else if open {
+        resp.ctx.data_mut(|d| d.insert_temp(keyed, true));
+    }
+    let by_keys = resp.ctx.data(|d| d.get_temp::<bool>(keyed)).unwrap_or(false);
+    let set = (clicked || open).then_some(egui::SetOpenCommand::Bool(true));
+    let popup = egui::Popup::menu(resp).width(MENU_MIN_W).style(menu_style).open_memory(set);
+    Menu(if by_keys { popup } else { popup.at_pointer_fixed() })
+}
+
 /// A context menu for a property row: a secondary click anywhere over `rect` opens it, even over
 /// the row's fields (which would otherwise take the click), like the incumbent's row menus.
 pub(super) fn row_context_menu(ui: &Ui, rect: Rect, id: Id) -> Menu {
@@ -80,6 +96,13 @@ impl Menu {
     /// Open and closed under `id` instead of the anchor's.
     pub fn id(self, id: Id) -> Self {
         Self(self.0.id(id))
+    }
+
+    /// Opened from the keyboard (Shift+F10 or the Menu key on its anchor): open now, below
+    /// `anchor` instead of at the pointer, which may be anywhere.
+    pub fn open_below(self, open: bool, anchor: Rect) -> Self {
+        let set = open.then_some(egui::SetOpenCommand::Bool(true));
+        Self(self.0.open_memory(set).anchor(anchor).align(egui::RectAlign::BOTTOM_START))
     }
 
     pub fn close_behavior(self, behavior: egui::PopupCloseBehavior) -> Self {
