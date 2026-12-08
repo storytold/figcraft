@@ -324,22 +324,40 @@ impl Targets {
     /// vector) and the guides to draw. Besides lines, the box snaps to equal spacing with the
     /// layers beside it (whichever is nearer on each axis), and equal gaps show labelled.
     pub fn snap_move(&self, d: Vec2, threshold: f64) -> (Vec2, Vec<Guide>) {
+        self.snap_move_on(d, Some(threshold), None)
+    }
+
+    /// [`Self::snap_move`] with the pixel grid: snapping to layers (`threshold`; `None`: off) is
+    /// worked out where the pointer put the box, so a large grid cell never takes it out of reach
+    /// of a layer nearby or into reach of one far off; the axes it leaves free put the box's origin
+    /// on the nearest multiple of `grid` (the grid's cell; `None`: off) in snap space.
+    pub fn snap_move_on(&self, d: Vec2, threshold: Option<f64>, grid: Option<f64>) -> (Vec2, Vec<Guide>) {
         let Some(b) = self.moving else { return (Vec2::ZERO, Vec::new()) };
         let r = b + self.to_space_vec(d);
-        let (xs, ys) = rect_spans(r);
-        let (mut dx, mut dy, _) = self.snap_spans(&xs, &ys, threshold);
-        for (horizontal, slot) in [(true, &mut dx), (false, &mut dy)] {
-            if let Some(e) = self.equal_spacing(r, threshold, horizontal)
-                && slot.is_none_or(|v| e.abs() < v.abs())
-            {
-                *slot = Some(e);
+        let (mut dx, mut dy) = (None, None);
+        if let Some(threshold) = threshold {
+            let (xs, ys) = rect_spans(r);
+            (dx, dy, _) = self.snap_spans(&xs, &ys, threshold);
+            for (horizontal, slot) in [(true, &mut dx), (false, &mut dy)] {
+                if let Some(e) = self.equal_spacing(r, threshold, horizontal)
+                    && slot.is_none_or(|v| e.abs() < v.abs())
+                {
+                    *slot = Some(e);
+                }
             }
+        }
+        if let Some(k) = grid {
+            dx = dx.or_else(|| Some(crate::view_state::round_to(r.x0, k) - r.x0));
+            dy = dy.or_else(|| Some(crate::view_state::round_to(r.y0, k) - r.y0));
         }
         let c = Vec2::new(dx.unwrap_or(0.0), dy.unwrap_or(0.0));
         let at = r + c;
-        let mut guides = self.guides_for(at);
-        guides.extend(self.spacing_guides(at, true));
-        guides.extend(self.spacing_guides(at, false));
+        let mut guides = Vec::new();
+        if threshold.is_some() {
+            guides = self.guides_for(at);
+            guides.extend(self.spacing_guides(at, true));
+            guides.extend(self.spacing_guides(at, false));
+        }
         (self.to_page_vec(c), self.to_page(guides))
     }
 
@@ -404,15 +422,43 @@ impl Targets {
     /// Page move `d` adjusted so that the moving layers' box keeps its origin on whole pixels of
     /// the snap space (a rotated frame's own, inside one).
     pub fn round_move(&self, d: Vec2) -> Vec2 {
-        self.round_move_to(d, 1.0)
-    }
-
-    /// [`Self::round_move`] onto multiples of `step` (the pixel grid's cell) instead of whole pixels.
-    pub fn round_move_to(&self, d: Vec2, step: f64) -> Vec2 {
         let Some(b) = self.moving else { return d };
         let l = self.to_space_vec(d);
-        let r = |v: f64| crate::view_state::round_to(v, step);
-        self.to_page_vec(Vec2::new(r(b.x0 + l.x) - b.x0, r(b.y0 + l.y) - b.y0))
+        self.to_page_vec(Vec2::new((b.x0 + l.x).round() - b.x0, (b.y0 + l.y).round() - b.y0))
+    }
+
+    /// [`Self::snap_point`] with the pixel grid: snapping to layers (`threshold`; `None`: off) is
+    /// worked out at the point itself, and the page axes it leaves free put the point on the
+    /// nearest multiple of `grid` (the grid's cell; `None`: off). In a turned snap space, a snap on
+    /// either of its axes moves the point on both page axes, so the grid then leaves it alone.
+    pub fn snap_point_on(&self, x: f64, y: f64, threshold: Option<f64>, grid: Option<f64>) -> (f64, f64, Vec<Guide>) {
+        let (mut d, mut free) = (Vec2::ZERO, (true, true));
+        if let Some(threshold) = threshold {
+            let q = self.space.inverse() * Point::new(x, y);
+            let (sx, sy, _) = self.snap_spans(&[(q.x, q.y, q.y)], &[(q.y, q.x, q.x)], threshold);
+            d = self.to_page_vec(Vec2::new(sx.unwrap_or(0.0), sy.unwrap_or(0.0)));
+            free = if self.space == Affine::IDENTITY {
+                (sx.is_none(), sy.is_none())
+            } else {
+                let any = sx.is_some() || sy.is_some();
+                (!any, !any)
+            };
+        }
+        if let Some(k) = grid {
+            if free.0 {
+                d.x = crate::view_state::round_to(x, k) - x;
+            }
+            if free.1 {
+                d.y = crate::view_state::round_to(y, k) - y;
+            }
+        }
+        let guides = if threshold.is_some() {
+            let q = self.space.inverse() * Point::new(x + d.x, y + d.y);
+            self.to_page(self.guides_spans(&[(q.x, q.y, q.y)], &[(q.y, q.x, q.x)]))
+        } else {
+            Vec::new()
+        };
+        (d.x, d.y, guides)
     }
 
     /// Snap a single page point (resize handles, drawing): the correction (a page vector) and

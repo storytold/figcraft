@@ -30,21 +30,18 @@ impl Session {
     pub(super) fn draw_drag(&mut self, ev: &PointerEvent, start: Point, id: Option<NodeId>, parent: NodeId, targets: &Targets) -> Result<()> {
         let tool = self.tool.tool;
         let mut p = ev.p();
-        let mut guides = Vec::new();
         // Frames and sections land on whole pixels whatever the setting, also where a layer they
         // snap to doesn't (see `snap::always_on_pixels`).
         let board = matches!(tool, ToolId::Frame | ToolId::Section);
         // The pixel grid's cell with Snap to pixel grid on (whole pixels for frames without it).
         let grid = self.ds().map(|d| d.view.snap_pixel.then(|| d.view.grid_step())).unwrap_or(Some(1.0)).or(board.then_some(1.0));
         let on_grid = |p: Point| grid.map_or(p, |step| Point::new(crate::view_state::round_to(p.x, step), crate::view_state::round_to(p.y, step)));
-        // The pixel grid first: snapping to layers comes after, so it wins on the axes it snaps.
-        p = on_grid(p);
-        if self.ds().map(|d| d.view.snap_objects).unwrap_or(true) && !ev.cmd && !ev.ctrl {
-            let (dx, dy, g) = targets.snap_point(p.x, p.y, SNAP_PX / ev.zoom.max(1e-6));
-            p.x += dx;
-            p.y += dy;
-            guides = g;
-        }
+        // Snapping to layers is worked out at the pointer and wins on the axes it snaps; the pixel
+        // grid takes the others.
+        let objects = self.ds().map(|d| d.view.snap_objects).unwrap_or(true) && !ev.cmd && !ev.ctrl;
+        let (dx, dy, guides) = targets.snap_point_on(p.x, p.y, objects.then(|| SNAP_PX / ev.zoom.max(1e-6)), grid);
+        p.x += dx;
+        p.y += dy;
         if board {
             p = Point::new(p.x.round(), p.y.round());
         }

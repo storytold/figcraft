@@ -322,6 +322,39 @@ fn snapping_to_the_pixel_grid_places_and_moves_on_whole_pixels() {
 }
 
 #[test]
+fn a_large_pixel_grid_leaves_a_nearby_layer_edge_in_reach() {
+    // A layer with edges at x 48, 68 and 88, far above everything else; a 100 px grid. Rounding to
+    // the grid first would take an edge dragged to 47 or 87 out of the layer's reach.
+    let setup = || {
+        let mut s = Session::new();
+        rect(&mut s, 48.0, -1000.0, 40.0, 40.0, None);
+        ex(&mut s, "view.pixelGridSize", json!({"size": 100}));
+        s
+    };
+
+    // Moving: x snaps to the layer's edge, y (nothing near) lands on the grid.
+    let mut s = setup();
+    let r = rect(&mut s, 200.0, 200.0, 40.0, 40.0, None);
+    drag(&mut s, (220.0, 220.0), (67.0, 233.0));
+    let o = origin(&s, r);
+    assert!(near(o.0, 48.0) && near(o.1, 200.0), "the layer's edge wins on x, the grid takes y: {o:?}");
+
+    // Resizing the bottom-right corner.
+    let mut s = setup();
+    let r = rect(&mut s, 0.0, 400.0, 40.0, 40.0, None);
+    drag(&mut s, (40.0, 440.0), (87.0, 513.0));
+    let b = s.doc().unwrap().world_bounds(r).unwrap();
+    assert!(near(b.x1, 88.0) && near(b.y1, 500.0), "the dragged corner snaps to the edge on x, the grid on y: {b:?}");
+
+    // Drawing a new shape.
+    let mut s = setup();
+    ex(&mut s, "tool.rectangle", json!({}));
+    drag(&mut s, (-90.0, 200.0), (87.0, 313.0));
+    let b = s.doc().unwrap().world_bounds(s.selection()[0]).unwrap();
+    assert!(near(b.x1, 88.0) && near(b.y1, 300.0), "the drawn corner snaps to the edge on x, the grid on y: {b:?}");
+}
+
+#[test]
 fn a_custom_pixel_grid_size_draws_and_snaps_on_its_cells() {
     let mut s = Session::new();
     ex(&mut s, "view.snapObjects", json!({"on": false}));

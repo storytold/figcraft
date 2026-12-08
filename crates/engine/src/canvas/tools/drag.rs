@@ -285,7 +285,6 @@ impl Session {
                 // The pointer's own drag, before snapping: a reorder in auto layout follows it.
                 let raw = d;
                 let snap_on = self.ds().map(|ds| ds.view.snap_objects).unwrap_or(true) && !ev.cmd && !ev.ctrl;
-                let mut guides = Vec::new();
                 let boards = {
                     let doc = self.doc()?;
                     ids.iter().all(|i| doc.node(*i).is_some_and(crate::snap::always_on_pixels))
@@ -293,16 +292,11 @@ impl Session {
                 // The pixel grid's cell with Snap to pixel grid on; frames and the like keep to
                 // whole pixels without it.
                 let grid = self.ds().map(|ds| ds.view.snap_pixel.then(|| ds.view.grid_step())).unwrap_or(Some(1.0));
-                if let Some(step) = grid.or(boards.then_some(1.0)) {
-                    // Keep the box's origin on the grid (a rotated parent frame's, inside one);
-                    // snapping to layers comes after, so it wins on the axes it snaps.
-                    d = targets.round_move_to(d, step);
-                }
-                if snap_on {
-                    let (c, g2) = targets.snap_move(d, SNAP_PX / ev.zoom.max(1e-6));
-                    d += c;
-                    guides = g2;
-                }
+                // Snapping to layers is worked out where the pointer put the box, and wins on the
+                // axes it snaps; the others keep the box's origin on the grid (a rotated parent
+                // frame's, inside one).
+                let (c, guides) = targets.snap_move_on(d, snap_on.then(|| SNAP_PX / ev.zoom.max(1e-6)), grid.or(boards.then_some(1.0)));
+                d += c;
                 if boards {
                     // Frames, sections and components stay on whole pixels even where a layer
                     // they snap to doesn't.
@@ -597,8 +591,8 @@ impl Session {
         let mut guides = Vec::new();
         let _ = start;
         // The pixel grid: an upright box's dragged sides land on its multiples (the Scale tool
-        // scales by the factor as dragged). Snapping to layers comes after, so it wins on the axes
-        // it snaps.
+        // scales by the factor as dragged). Snapping to layers is worked out at the pointer and
+        // wins on the axes it snaps; the grid takes the others.
         // Frames, sections and components land on whole pixels whatever the setting, also where a
         // layer they snap to doesn't.
         let boards = {
@@ -607,15 +601,20 @@ impl Session {
         };
         let grid = self.ds().map(|d| d.view.snap_pixel.then(|| d.view.grid_step())).unwrap_or(Some(1.0));
         let step = if !scale_tool && crate::guides::axis_aligned(frame) { grid } else { None };
-        if let Some(step) = step.or(boards.then_some(1.0)) {
-            let r = |v: f64| crate::view_state::round_to(v, step);
-            p = Point::new(r(p.x), r(p.y));
-        }
-        if let Some(t) = &targets {
-            let (dx, dy, g) = t.snap_point(p.x, p.y, SNAP_PX / ev.zoom.max(1e-6));
-            p.x += dx;
-            p.y += dy;
-            guides = g;
+        let step = step.or(boards.then_some(1.0));
+        match &targets {
+            Some(t) => {
+                let (dx, dy, g) = t.snap_point_on(p.x, p.y, Some(SNAP_PX / ev.zoom.max(1e-6)), step);
+                p.x += dx;
+                p.y += dy;
+                guides = g;
+            }
+            None => {
+                if let Some(step) = step {
+                    let r = |v: f64| crate::view_state::round_to(v, step);
+                    p = Point::new(r(p.x), r(p.y));
+                }
+            }
         }
         if boards {
             p = Point::new(p.x.round(), p.y.round());
