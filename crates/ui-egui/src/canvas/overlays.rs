@@ -201,13 +201,18 @@ fn pixel_grid(app: &FigApp, painter: &egui::Painter) {
 }
 
 /// The layout grids of `root` and of every frame under it that shows ([`grid_layers`]), nested
-/// ones included; off-screen and rotated frames draw none.
+/// ones included, each cut to what its clipping frames show; off-screen and rotated frames draw
+/// none.
 fn all_layout_grids(app: &FigApp, painter: &egui::Painter, doc: &Document, root: NodeId) {
-    for c in grid_layers(doc, root) {
+    let screen = |r: figcraft_geom::Rect| Rect::from_two_pos(app.to_screen(r.x0, r.y0), app.to_screen(r.x1, r.y1));
+    for (c, clip) in grid_layers(doc, root) {
         let (Some(n), Some(b)) = (doc.node(c), doc.world_bounds(c)) else { continue };
-        let on_screen = Rect::from_two_pos(app.to_screen(b.x0, b.y0), app.to_screen(b.x1, b.y1));
-        if on_screen.intersects(app.canvas.rect) && figcraft_layout::grids_shown(doc, c) {
-            layout_grids(app, painter, doc, c, n);
+        if !screen(b).intersects(app.canvas.rect) || !figcraft_layout::grids_shown(doc, c) {
+            continue;
+        }
+        match clip {
+            Some(k) => layout_grids(app, &painter.with_clip_rect(painter.clip_rect().intersect(screen(k))), doc, c, n),
+            None => layout_grids(app, painter, doc, c, n),
         }
     }
 }
