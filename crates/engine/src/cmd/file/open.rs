@@ -41,7 +41,12 @@ pub(super) fn reopen_closed(s: &mut Session, _: &Value) -> Result<Value> {
     if !exists(&path) {
         return Err(bad(CMD, format!("{path} no longer exists")));
     }
-    open(s, &json!({"path": path}))
+    // A file there that can't be read now (locked, damaged, too large) stays on the list, to try again.
+    let opened = open(s, &json!({"path": path}));
+    if opened.is_err() {
+        s.closed_tabs.push(path);
+    }
+    opened
 }
 
 /// Put `path` at the top of the recent files.

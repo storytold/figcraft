@@ -105,3 +105,19 @@ fn closing_the_same_file_twice_lists_it_once_and_the_list_is_bounded() {
     assert_eq!(s.closed_tabs.last(), Some(&last), "the last closed is reopened first");
     assert_eq!(s.closed_tabs.iter().filter(|p| **p == last).count(), 1, "listed once");
 }
+
+#[test]
+fn a_file_that_cannot_be_read_now_can_be_reopened_once_it_can() {
+    let d = dir("unreadable");
+    let mut s = Session::empty();
+    let a = saved(&mut s, &d, "A");
+    ex(&mut s, "file.close", json!({}));
+    let good = std::fs::read(&a).unwrap();
+    std::fs::write(&a, b"not a FigCraft file").unwrap();
+
+    assert!(s.execute("file.reopenClosed", &json!({})).is_err(), "the damaged file doesn't open");
+    assert!(s.docs.is_empty());
+    std::fs::write(&a, good).unwrap();
+    ex(&mut s, "file.reopenClosed", json!({}));
+    assert_eq!(front(&s), Some(a), "still on the list, and it opens once it can be read");
+}

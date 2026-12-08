@@ -183,7 +183,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "file.reopenClosed",
             "Reopen closed tab",
-            "{}  open the file of the tab closed last in this session again, on the page and at the view it was left at; again: the one closed before it, and so on. Files open again since are passed over; one that no longer exists is dropped with an error. Returns what `file.open` does",
+            "{}  open the file of the tab closed last in this session again, on the page and at the view it was left at; again: the one closed before it, and so on. Files open again since are passed over; one that no longer exists is dropped with an error, and one that can't be read now stays on the list to try again. Returns what `file.open` does",
             false,
             reopen_closed
         ),

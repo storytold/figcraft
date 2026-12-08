@@ -71,7 +71,7 @@ pub(crate) fn applies(app: &FigApp, b: &keymap::Binding) -> bool {
 }
 
 /// The commands whose shortcuts still apply on the home screen, where the keymap doesn't run.
-const HOME_COMMANDS: &[&str] = &["file.reopenClosed"];
+const HOME_COMMANDS: &[&str] = &["app.preferences", "file.reopenClosed"];
 
 /// The home screen's share of the keymap: a key bound (by default or by the user) to one of
 /// [`HOME_COMMANDS`] runs it, unless a field has the keyboard.
