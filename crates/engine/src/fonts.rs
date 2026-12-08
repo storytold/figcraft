@@ -302,7 +302,7 @@ fn missing_fonts(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({"families": families}))
 }
 
-/// The font commands: `text.missingFonts`, `text.refit`, and on the desktop [`download`]'s.
+/// The font commands: `text.missingFonts`, `text.refit`, `font.replace`, and on the desktop [`download`]'s.
 pub fn specs() -> Vec<CommandSpec> {
     #[allow(unused_mut)]
     let mut list = vec![
@@ -327,6 +327,13 @@ pub fn specs() -> Vec<CommandSpec> {
             true,
             refit_text
         ),
+        spec!(
+            "font.replace",
+            "Replace font",
+            "{from: {family, style?} | family, to: {family, style?} | family}  sets every text layer (instance layers included), styled range and text style set in `from` (only its `style` when given; typically a missing family, see text.missingFonts) in the installed family `to`: in `to.style` when given, else in the style of `to` closest to each one's (same name, else same slant and nearest weight), in one undo step; auto-sizing text then fits the new font. A layer or text style whose family comes from a variable keeps it. Refused when `to` isn't installed or lacks `to.style`, or when no text is set in `from` → {family, layers: [ids], styles: [text style ids]}",
+            true,
+            replace::replace
+        ),
     ];
     #[cfg(not(target_arch = "wasm32"))]
     list.extend(download::specs());
@@ -336,9 +343,12 @@ pub fn specs() -> Vec<CommandSpec> {
 #[cfg(not(target_arch = "wasm32"))]
 pub mod download;
 pub mod record;
+pub mod replace;
 pub use record::{FontMatch, UsedFont, record, used};
 
 #[cfg(test)]
 mod record_tests;
+#[cfg(test)]
+mod replace_tests;
 #[cfg(test)]
 mod tests;
