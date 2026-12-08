@@ -44,6 +44,23 @@ fn button_set(s: &mut Session) -> (NodeId, NodeId, NodeId) {
 }
 
 #[test]
+fn a_shader_on_another_variant_alone_is_said_to_be_left_out() {
+    // The Hover variant differs only by a shader on its background: no declaration shows it, so
+    // the stylesheet says it is left out, under that variant's selector.
+    let mut s = Session::new();
+    let (set, _, hover) = button_set(&mut s);
+    let bg = s.doc().unwrap().node(hover).unwrap().children[0];
+    ex(&mut s, "node.set", json!({"id": bg, "props": {"fill": "#ff0000"}}));
+    ex(&mut s, "effect.add", json!({"ids": [bg], "type": "shader"}));
+    for lang in ["react", "vue", "leptos"] {
+        let code = code(&mut s, set, lang);
+        let note = code.find("Shader effect left out").unwrap_or_else(|| panic!("{lang}:\n{code}"));
+        let sel = code[..note].rfind("/* .").unwrap_or_else(|| panic!("{lang}:\n{code}"));
+        assert!(code[sel..note].contains("Hover"), "{lang}: under the Hover selector:\n{code}");
+    }
+}
+
+#[test]
 fn strict_mode_reserved_words_are_not_parameter_names() {
     let mut s = Session::new();
     let (c, title, _) = card(&mut s);
