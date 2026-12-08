@@ -263,12 +263,15 @@ fn an_open_line_beside_a_filled_loop_ends_at_its_points_own_arrow() {
     let path = n.stroke_path();
     // Beside the arrowhead's base, off the 10 wide band.
     let beside = (280.0, 12.0);
-    for p in [props(WidthProfile::new([(0.0, 1.0), (1.0, 1.0)])), StrokeProps { width_profile: None, ..props(WidthProfile::uniform()) }] {
+    let widths = [props(WidthProfile::new([(0.0, 1.0), (1.0, 1.0)])), StrokeProps { width_profile: None, ..props(WidthProfile::uniform()) }];
+    for (base, align) in widths.iter().flat_map(|p| [StrokeAlign::Center, StrokeAlign::Inside, StrokeAlign::Outside].map(|a| (p, a))) {
+        let p = StrokeProps { align, ..base.clone() };
         let s = stroke_outline_of(&path, &p, true, Some(&n));
-        assert!(covers(&s, beside.0, beside.1), "{:?}", p.width_profile);
-        assert!(!covers(&stroke_outline_of(&path, &p, true, Some(&plain)), beside.0, beside.1));
+        assert!(covers(&s, 250.0, 0.0), "{align:?}: the line is drawn");
+        assert!(covers(&s, beside.0, beside.1), "{align:?} {:?}", p.width_profile);
+        assert!(!covers(&stroke_outline_of(&path, &p, true, Some(&plain)), beside.0, beside.1), "{align:?}");
         // The layer's own arrow caps stay off a closed shape.
         let layer = StrokeProps { cap_end: StrokeCap::TriangleArrow, ..p.clone() };
-        assert!(!covers(&stroke_outline_of(&path, &layer, true, Some(&plain)), beside.0, beside.1));
+        assert!(!covers(&stroke_outline_of(&path, &layer, true, Some(&plain)), beside.0, beside.1), "{align:?}");
     }
 }

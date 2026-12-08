@@ -453,12 +453,16 @@ pub fn stroke_outline_of(path: &BezPath, props: &StrokeProps, closed_shape: bool
     let w = props.weight;
     let align = if closed_shape { props.align } else { StrokeAlign::Center };
     // A network with lines that are not its fill's outline: only the outline is aligned.
+    let styled = net.and_then(|n| points::Styled::new(n, props));
     if align != StrokeAlign::Center
-        && let Some(out) = net.and_then(|n| loose::outline(n, props, align))
+        && let Some(mut out) = net.and_then(|n| loose::outline(n, props, align))
     {
+        // Its open runs still end at their points' own arrows (only closed shapes are aligned).
+        if let Some(st) = styled.as_ref() {
+            out.extend(st.arrowheads(w, props, false).elements().iter().copied());
+        }
         return out;
     }
-    let styled = net.and_then(|n| points::Styled::new(n, props));
     // Centred at `width` (twice the weight for Inside/Outside, which clip half of it away).
     let centred = |width: f64| centred(path, styled.as_ref(), width, props);
     // Inside/Outside clip against the shape's own fill, so an even-odd shape's holes stay holes.
