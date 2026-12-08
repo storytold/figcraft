@@ -10,6 +10,7 @@ use serde_json::Value;
 use super::kiwi::Kv;
 
 mod board_items;
+mod mind_maps;
 
 /// FigCraft's board routing and text measure, for the mapping.
 struct FigGeometry;
@@ -99,6 +100,8 @@ pub(super) fn to_rest_with(
     if board {
         native_board_shapes(msg, &mut mapped.json, &mut mapped.warnings);
         board_items::native_board_items(msg, &mut mapped.json, &mut mapped.warnings, max_nodes, &unsnapped);
+        // Before the connectors: those between a node and its child give way to its branches.
+        mind_maps::native_mind_maps(msg, &mut mapped.json, &mut mapped.warnings, max_nodes);
         let native = native_board_connectors(msg, &mut mapped.json);
         uncount(&mut mapped.warnings, "connector layers import as vectors", native);
     }
