@@ -2436,7 +2436,7 @@ status = "draft — needs native review"
 "table cells were snapped to their table's rows and columns" = "buňky tabulek byly přichyceny k řádkům a sloupcům tabulky"
 "tables whose rows and columns couldn't be told kept their cells' saved bounds" = "tabulky, u nichž nešlo určit řádky a sloupce, si ponechaly uložené hranice buněk"
 "the page hosting FigCraft opened another file before confirming it" = "stránka hostující FigCraft otevřela jiný soubor dříve, než ho potvrdila"
-"the page hosting FigCraft didn't confirm it within {n} seconds" = { one = "stránka hostující FigCraft ho nepotvrdila do {n} sekundy", few = "stránka hostující FigCraft ho nepotvrdila do {n} sekund", other = "stránka hostující FigCraft ho nepotvrdila do {n} sekund" }
+"the page hosting FigCraft didn't confirm it within {n} seconds" = { one = "stránka hostující FigCraft ho nepotvrdila do {n} sekundy", few = "stránka hostující FigCraft ho nepotvrdila do {n} sekund", many = "stránka hostující FigCraft ho nepotvrdila do {n} sekundy", other = "stránka hostující FigCraft ho nepotvrdila do {n} sekund" }
 "variable-bound vector region paints keep resolved appearance; live bindings were left out" = "výplně oblastí vektoru navázané na proměnné si zachovávají výsledný vzhled; živé vazby byly vynechány"
 "vector region paint data exceeded import limits and was skipped" = "data výplní oblastí vektoru překročila limity importu a byla přeskočena"
 "vector region references a missing fill style; layer fill used" = "oblast vektoru odkazuje na chybějící styl výplně; použita výplň vrstvy"
