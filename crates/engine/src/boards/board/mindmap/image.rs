@@ -53,6 +53,10 @@ pub(in crate::boards::board) fn mind_map_image(s: &mut Session, p: &Value) -> Re
     let cmd = "board.mindMapImage";
     require(s, cmd)?;
     let node = node_param(cmd, s, p)?;
+    // Typing ends first, as it does for a new topic: the text stays as typed.
+    if s.ds()?.text_edit.is_some() {
+        crate::textedit::end(s)?;
+    }
     let doc = s.doc_mut()?;
     let (hash, iw, ih, density) = picture(cmd, doc, p)?;
     let (w, h) = figcraft_format::placed_size(iw, ih, density, MIND_IMAGE_MAX);

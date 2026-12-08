@@ -52,6 +52,37 @@ fn an_image_pasted_on_a_selected_node_goes_above_its_text() {
 }
 
 #[test]
+fn an_image_pasted_with_several_layers_selected_leaves_the_nodes_alone() {
+    let (mut app, child) = app();
+    // The map's first node: the outline's first row.
+    let root = figcraft_engine::board::mind_outline(app.session.doc().unwrap(), child)[0].id;
+    app.session.execute("select.set", &json!({"ids": [child, root]})).unwrap();
+    crate::menus::paste(&mut app, None, None);
+    let doc = app.session.doc().unwrap();
+    assert_eq!((mind_image_of(doc, child), mind_image_of(doc, root)), (None, None), "no node took the image");
+}
+
+#[test]
+fn an_image_pasted_while_typing_in_a_node_goes_above_its_text() {
+    let (mut app, child) = app();
+    figcraft_engine::board::edit_text(&mut app.session, child).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(app.session);
+    u.app.services = Box::new(Png(png()));
+    // The desktop shell's event for an image on the clipboard.
+    u.frame(vec![egui::Event::PasteImage(Default::default())]);
+    let doc = u.app.session.doc().unwrap();
+    assert!(mind_image_of(doc, child).is_some(), "the node shows the image");
+    assert_eq!(
+        figcraft_engine::board::text_of(doc, child).and_then(|t| doc.node(t)).and_then(|t| t.kind.text()).map(|t| t.characters.as_str()),
+        Some("Idea 1"),
+        "its text is unchanged"
+    );
+    // Undo takes the picture back in one step.
+    u.app.session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(mind_image_of(u.app.session.doc().unwrap(), child), None);
+}
+
+#[test]
 fn a_drop_on_the_selected_node_targets_it() {
     let (mut app, child) = app();
     // A window's view: no frame has run to size it.

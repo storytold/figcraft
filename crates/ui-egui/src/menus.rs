@@ -19,7 +19,7 @@ mod tree;
 
 pub use clipboard::paste;
 use clipboard::{figcraft_svg_export, text_layers_text};
-pub(crate) use clipboard::{paste_mind_list, paste_mind_topics};
+pub(crate) use clipboard::{paste_mind_image, paste_mind_list, paste_mind_topics};
 use palette::palette;
 #[cfg(test)]
 pub(crate) use palette::{ActionRow, ShortcutAction, command_sections, palette_sections, recent_row, run_action, shortcut_action};
