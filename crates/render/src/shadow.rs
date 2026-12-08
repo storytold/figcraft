@@ -320,14 +320,17 @@ fn spans(g: &figcraft_color::Gradient) -> bool {
     (a.0 * b.1 - a.1 * b.0).abs() > 1e-9
 }
 
-/// Whether fill `p` paints node `n`'s whole box at full alpha: [`opaque`], or an image without
-/// transparent pixels that covers the box ([`crate::paint::fills_box_opaque`]).
+/// Whether fill `p` paints node `n`'s whole box at full alpha: [`opaque`], or a still image without
+/// transparent pixels that covers the box ([`crate::paint::fills_box_opaque`]). GIFs and videos
+/// don't count: only their first frame is looked at, and a later one can be transparent.
 fn fills_opaque(doc: &Document, n: &Node, p: &Paint) -> bool {
     opaque(p)
         || (p.visible
             && p.opacity >= 1.0
             && p.blend == figcraft_color::BlendMode::Normal
-            && matches!(&p.kind, PaintKind::Image(img) if crate::paint::fills_box_opaque(doc, img, n.width, n.height)))
+            && matches!(&p.kind, PaintKind::Image(img)
+                if !crate::images::may_move(&img.image, doc.images.get(&img.image))
+                    && crate::paint::fills_box_opaque(doc, img, n.width, n.height)))
 }
 
 /// The outlines node `n`'s drop shadows are cast from when its pixels are those outlines, filled:
@@ -344,8 +347,9 @@ pub fn outline_caster(doc: &Document, n: &Node) -> Option<Vec<Outline>> {
     let shape =
         n.kind.is_frame_like() || matches!(n.kind, NodeKind::Rectangle | NodeKind::Ellipse { .. } | NodeKind::Polygon { .. } | NodeKind::Star { .. });
     let plain = n.effects.iter().filter(|e| e.visible).all(|e| matches!(e.kind, EffectKind::DropShadow(_) | EffectKind::InnerShadow(_)));
-    // Colours first: an image is only looked at when nothing else fills the box.
-    let fills = || n.fills.iter().any(opaque) || n.fills.iter().any(|f| fills_opaque(doc, n, f));
+    // Colours first: an image is only looked at (in full, once) when nothing else fills the box
+    // and a drop shadow is there to cast.
+    let fills = || n.fills.iter().any(opaque) || (drop_shadows(n).next().is_some() && n.fills.iter().any(|f| fills_opaque(doc, n, f)));
     let strokes = !n.has_visible_stroke() || n.strokes.iter().filter(|s| s.visible).all(opaque);
     if !(shape && plain && strokes && figcraft_doc::geometry::is_closed(n) && fills()) {
         return None;

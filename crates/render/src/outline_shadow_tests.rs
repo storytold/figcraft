@@ -311,6 +311,45 @@ fn an_image_with_transparency_casts_its_shadows_from_its_pixels() {
     assert!(crate::shadow::outline_caster(&d, d.node(r).unwrap()).is_some(), "a colour under the image");
 }
 
+/// A GIF whose first frame is opaque and whose second is half transparent can show a see-through
+/// frame in the presenter: its shadows come from the frame drawn, not from its outline.
+#[test]
+fn an_animated_image_casts_its_shadows_from_its_pixels() {
+    use image::codecs::gif::{GifEncoder, Repeat};
+    let mut bytes = Vec::new();
+    {
+        let mut enc = GifEncoder::new(&mut bytes);
+        enc.set_repeat(Repeat::Infinite).unwrap();
+        let frame = |c: [u8; 4]| {
+            image::Frame::from_parts(image::RgbaImage::from_pixel(8, 8, image::Rgba(c)), 0, 0, image::Delay::from_numer_denom_ms(100, 1))
+        };
+        enc.encode_frames([frame([255, 0, 0, 255]), frame([0, 255, 0, 0])]).unwrap();
+    }
+    let (mut d, _, r) = picture("outline-animated-image", 60, 90, 255, figcraft_color::ImageScaleMode::Fill);
+    d.images.insert("outline-animated-image".into(), figcraft_doc::ImageData::new(std::sync::Arc::new(bytes), 8, 8));
+    assert!(
+        matches!(&d.node(r).unwrap().fills[0].kind,
+            figcraft_color::PaintKind::Image(img) if crate::paint::fills_box_opaque(&d, img, 120.0, 160.0)),
+        "the first frame is opaque"
+    );
+    assert!(crate::shadow::outline_caster(&d, d.node(r).unwrap()).is_none(), "a GIF casts from the frame drawn");
+}
+
+/// Without a drop shadow there's nothing to cast: an image layer (here one faded, so it is drawn
+/// in a layer of its own) isn't looked at in full for its opacity.
+#[test]
+fn an_image_without_shadows_is_not_scanned_for_transparency() {
+    let hash = "outline-unshadowed-image";
+    let (mut d, page, r) = picture(hash, 60, 90, 255, figcraft_color::ImageScaleMode::Fill);
+    let n = d.get_mut(r).unwrap();
+    n.effects.clear();
+    n.opacity = 0.5;
+    assert!(crate::shadow::outline_caster(&d, d.node(r).unwrap()).is_none());
+    let v = View { origin: (0.0, 0.0), scale: 1.0, width: 200, height: 200 };
+    render_view_single(&d, page, &v, &white()).unwrap();
+    assert!(crate::images::known_opaque(hash).is_none(), "the image was scanned for its opacity");
+}
+
 /// A linear gradient from opaque black to black at alpha `to`.
 fn fade(to: f32) -> Vec<Paint> {
     let mut g = figcraft_color::Gradient::default_for(figcraft_color::GradientKind::Linear, Color::BLACK);
