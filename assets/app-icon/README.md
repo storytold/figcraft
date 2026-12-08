@@ -35,7 +35,8 @@ image is not kept in this repo. License: see `LICENSE.txt`.
 - `hicolor/<size>/apps/ai.storyteller.figcraft.png` (16–512) and `hicolor/scalable/...svg`:
   Linux icon theme; the 256 px one is also the runtime window icon off macOS. The scalable slot
   wraps the 512 px render (same artwork) because QtSvg drops the trace's 459 KB ink path and draws
-  only the silhouette in Qt-based launchers.
+  only the silhouette in Qt-based launchers. The wrapper carries both `href` and `xlink:href` so
+  Qt 5 and Qt 6 renderers load it.
 
 ## Regenerate
 
