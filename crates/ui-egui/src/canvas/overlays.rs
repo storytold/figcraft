@@ -23,19 +23,20 @@ pub(super) fn overlays(app: &FigApp, painter: &egui::Painter, t: &Tokens) -> Vec
     if view.pixel_grid_shown() {
         pixel_grid(app, painter);
     }
-    // Layout grids and frame labels for top-level frames (also those in sections); the focus view
-    // labels only its frame.
+    // Frame labels for top-level frames (also those in sections), layout grids for them and the
+    // frames nested inside; the focus view shows only its frame.
     let focus = ds.focused();
-    for c in boards(&doc, page).iter().filter(|c| focus.is_none_or(|f| f == **c)) {
+    let shown = boards(&doc, page).into_iter().filter(|c| focus.is_none_or(|f| f == *c)).collect::<Vec<_>>();
+    if view.layout_grids {
+        all_layout_grids(app, painter, &doc, &shown);
+    }
+    for c in &shown {
         let Some(n) = doc.node(*c) else { continue };
         let Some(b) = doc.world_bounds(*c) else { continue };
-        // Off-screen frames draw neither grids nor a label (labels sit just outside the frame).
+        // Off-screen frames draw no label (labels sit just outside the frame).
         let on_screen = Rect::from_two_pos(app.to_screen(b.x0, b.y0), app.to_screen(b.x1, b.y1)).expand(20.0);
         if !on_screen.intersects(app.canvas.rect) {
             continue;
-        }
-        if view.layout_grids && !n.grids.is_empty() && figcraft_layout::grids_shown(&doc, *c) {
-            layout_grids(app, painter, &doc, *c, n);
         }
         // The focus view's bar names its frame.
         // Board objects (stickies, shapes with text, stamps) are frames without a name label.
@@ -196,6 +197,41 @@ fn pixel_grid(app: &FigApp, painter: &egui::Painter) {
         let s = painter.round_to_pixel_center(app.to_screen(0.0, y).y);
         painter.line_segment([pos2(r.min.x, s), pos2(r.max.x, s)], line);
         y += 1.0;
+    }
+}
+
+/// The layers whose layout grids draw: those of `boards` with grids and every visible layer with
+/// grids inside them, nested at any depth, parents before their children so a child's grid draws
+/// over its parent's. A section's children are boards of their own, so a section isn't entered;
+/// a hidden layer hides its whole branch.
+pub(crate) fn grid_frames(doc: &Document, boards: &[NodeId]) -> Vec<NodeId> {
+    let mut out = Vec::new();
+    let mut stack: Vec<(NodeId, usize)> = boards.iter().rev().map(|b| (*b, 0)).collect();
+    while let Some((id, depth)) = stack.pop() {
+        let Some(n) = doc.node(id) else { continue };
+        if !n.visible {
+            continue;
+        }
+        if !n.grids.is_empty() {
+            out.push(id);
+        }
+        if !matches!(n.kind, NodeKind::Section { .. }) && depth < 256 {
+            stack.extend(n.children.iter().rev().map(|c| (*c, depth + 1)));
+        }
+    }
+    out
+}
+
+/// The layout grids of every visible frame in `boards`, nested ones too (#3259); off-screen
+/// frames and frames turned off 0° draw none.
+fn all_layout_grids(app: &FigApp, painter: &egui::Painter, doc: &Document, boards: &[NodeId]) {
+    for c in grid_frames(doc, boards) {
+        let Some(n) = doc.node(c) else { continue };
+        let Some(b) = doc.world_bounds(c) else { continue };
+        let on_screen = Rect::from_two_pos(app.to_screen(b.x0, b.y0), app.to_screen(b.x1, b.y1));
+        if on_screen.intersects(app.canvas.rect) && figcraft_layout::grids_shown(doc, c) {
+            layout_grids(app, painter, doc, c, n);
+        }
     }
 }
 

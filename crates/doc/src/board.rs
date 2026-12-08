@@ -70,8 +70,15 @@ pub enum BoardItem {
     /// rectangles laid over it).
     Table,
     /// A mind map's node: a frame hugging its text, with no outline. What it hangs from is the
-    /// branch (a connector with `branch`) arriving at it.
-    MindNode,
+    /// branch (a connector with `branch`) arriving at it. `folded`: the branches leaving it and
+    /// every node under them are hidden, and the map is laid out without them. `kept_hidden`: the
+    /// layers under it a fold hides that were hidden by hand, so they stay hidden when it unfolds.
+    MindNode {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        folded: bool,
+        #[serde(default, rename = "keptHidden", skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+        kept_hidden: std::collections::BTreeSet<NodeId>,
+    },
     /// A code block: a dark panel holding one monospace text (its first text layer), as wide as
     /// it was made and as tall as its lines. `language` picks the highlighting.
     CodeBlock {
@@ -106,7 +113,7 @@ impl BoardItem {
                 | BoardItem::Label { .. }
                 | BoardItem::Stamp { .. }
                 | BoardItem::Table
-                | BoardItem::MindNode
+                | BoardItem::MindNode { .. }
                 | BoardItem::CodeBlock { .. }
                 | BoardItem::Link { .. }
                 | BoardItem::Tape { .. }
@@ -117,7 +124,7 @@ impl BoardItem {
     pub fn has_text(&self) -> bool {
         matches!(
             self,
-            BoardItem::Sticky { .. } | BoardItem::Shape { .. } | BoardItem::Label { .. } | BoardItem::MindNode | BoardItem::CodeBlock { .. }
+            BoardItem::Sticky { .. } | BoardItem::Shape { .. } | BoardItem::Label { .. } | BoardItem::MindNode { .. } | BoardItem::CodeBlock { .. }
         )
     }
 
@@ -151,6 +158,9 @@ impl BoardItem {
                     *connector = *m;
                 }
             }
+            BoardItem::MindNode { kept_hidden, .. } => {
+                *kept_hidden = kept_hidden.iter().filter_map(|k| map.get(k).copied()).collect();
+            }
             BoardItem::Tape { outline, print, .. } => {
                 for part in [outline, print].into_iter().flatten() {
                     if let Some(m) = map.get(part) {
@@ -171,7 +181,7 @@ impl BoardItem {
             BoardItem::Stamp { .. } => "stamp",
             BoardItem::Ink => "ink",
             BoardItem::Table => "table",
-            BoardItem::MindNode => "mindNode",
+            BoardItem::MindNode { .. } => "mindNode",
             BoardItem::CodeBlock { .. } => "codeBlock",
             BoardItem::Link { .. } => "link",
             BoardItem::Tape { .. } => "tape",

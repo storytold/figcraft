@@ -208,7 +208,7 @@ fn has(app: &FigApp) -> Option<Has> {
                 line.branch &= c.branch;
                 line.ids.push(n.id);
             }
-            Some(BoardItem::MindNode) => {
+            Some(BoardItem::MindNode { .. }) => {
                 // A node's text takes the board colours as its colour.
                 h.color = true;
                 h.text = true;
