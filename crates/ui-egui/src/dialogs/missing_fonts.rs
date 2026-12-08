@@ -15,8 +15,10 @@
 //! was saved (#1025), whose text may wrap or space differently here.
 
 use egui::RichText;
+use figcraft_doc::Document;
 use figcraft_engine::fonts::{Download, FontMatch, Missing, UsedFont, allow_downloads, downloads, downloads_allowed, missing, source, used};
 use serde_json::{Value, json};
+use std::sync::{Arc, Weak};
 
 use crate::FigApp;
 use crate::i18n::{tr, trf, trn};
@@ -33,11 +35,13 @@ pub struct Shown {
     pub indexing: bool,
     /// The family whose Download asks the user to turn downloading fonts on.
     pub consent: Option<String>,
+    /// The version of the document listed: an edit or an undo since lists it again.
+    listed: Weak<Document>,
 }
 
 impl Shown {
     pub fn new(uid: u64, families: Vec<Missing>, indexing: bool) -> Self {
-        Self { uid, families, other_versions: Vec::new(), indexing, consent: None }
+        Self { uid, families, other_versions: Vec::new(), indexing, consent: None, listed: Weak::new() }
     }
 
     pub fn inspect(&self) -> Value {
@@ -72,7 +76,8 @@ fn list(app: &mut FigApp, uid: u64) -> Option<Vec<Missing>> {
     let families = missing(&ds.doc);
     let other_versions = used(&ds.doc).into_iter().filter(|u| u.matches() == FontMatch::OtherVersion).collect();
     let consent = app.ui.missing_fonts.as_mut().filter(|m| m.uid == uid).and_then(|m| m.consent.take());
-    app.ui.missing_fonts = Some(Shown { consent, other_versions, ..Shown::new(uid, families.clone(), false) });
+    let listed = Arc::downgrade(&ds.doc);
+    app.ui.missing_fonts = Some(Shown { consent, other_versions, listed, ..Shown::new(uid, families.clone(), false) });
     Some(families)
 }
 
@@ -102,8 +107,17 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
 }
 
 /// Lists the fonts of a window that waits for the installed fonts to be indexed, and of a file
-/// opened since, once they are; a window whose file closed goes.
+/// opened since, once they are; a window whose file changed (an edit, an undo) lists them again,
+/// and one whose file closed goes.
 fn list_when_known(app: &mut FigApp) {
+    let changed = app.ui.missing_fonts.as_ref().filter(|m| !m.indexing).and_then(|m| {
+        let ds = app.session.docs.iter().find(|d| d.uid == m.uid)?;
+        // The weak reference keeps the listed version's address from being reused.
+        (m.listed.as_ptr() != Arc::as_ptr(&ds.doc)).then_some(m.uid)
+    });
+    if let Some(uid) = changed {
+        list(app, uid);
+    }
     // Whether the installed fonts are indexed is asked only while a list waits for it.
     let waiting = app.ui.missing_fonts.as_ref().filter(|m| m.indexing).map(|m| m.uid);
     if (waiting.is_some() || !app.ui.font_checks.is_empty()) && figcraft_text::installed_fonts_known() {
@@ -233,7 +247,7 @@ fn row(ui: &mut egui::Ui, t: &Tokens, m: &Missing, job: Option<&Download>) -> Ro
         ui.label(RichText::new(used).color(t.text_secondary));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let replace = crate::widgets::button(ui, tr("Replace…"), false, true);
-            clicked.replace = crate::typography::font_picker(ui, &replace, None, 240.0, |_| false).and_then(|p| p.picked);
+            clicked.replace = crate::typography::installed_font_picker(ui, &replace, None, 240.0).and_then(|p| p.picked);
             let Some(source) = &m.source else { return };
             let download = &mut clicked.download;
             match job {
@@ -335,9 +349,12 @@ fn replace(app: &mut FigApp, from: &str, to: &str) {
     if app.session.ds().map(|d| d.uid).ok() != Some(uid) {
         return;
     }
-    if app.run_user("font.replace", json!({"from": {"family": from}, "to": {"family": to}})).is_some() {
-        list(app, uid);
+    let Some(result) = app.run_user("font.replace", json!({"from": {"family": from}, "to": {"family": to}})) else { return };
+    // Read-only library copies keep it, so it stays on the list: say why.
+    if let Some(why) = result["kept"]["why"].as_str() {
+        app.toast(trf("{family} stays in {why}", &[("family", &from), ("why", &why)]));
     }
+    list(app, uid);
 }
 
 fn start(app: &mut FigApp, family: &str) {

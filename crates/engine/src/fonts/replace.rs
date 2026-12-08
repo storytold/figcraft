@@ -4,7 +4,9 @@
 //! or the new family's style closest to the one it had, in one undo step. Auto-sizing text then
 //! measures its box in the new font.
 
-use figcraft_doc::{NodeId, NodeKind, StyleKind, TextStyle};
+use std::collections::{BTreeMap, BTreeSet};
+
+use figcraft_doc::{NodeId, NodeKind, StyleKind, TextStyle, Variable, VariableId, VariableValue, Variables};
 use serde_json::{Value, json};
 
 use crate::params::get;
@@ -74,8 +76,8 @@ fn swap(st: &mut TextStyle, to: &FontRef, styles: &[(String, u16)]) {
     }
 }
 
-/// `font.replace`: every text layer, styled range and text style set in `from` is set in `to`.
-/// A layer or text style whose family comes from a variable keeps it: the variable sets it.
+/// `font.replace`: every text layer, styled range and text style set in `from` is set in `to`, and
+/// the font family variables holding `from` hold `to`. Read-only library copies keep it (reported).
 pub(super) fn replace(s: &mut Session, p: &Value) -> Result<Value> {
     let from = FontRef::of(p, "from")?;
     let to = FontRef::of(p, "to")?;
@@ -105,18 +107,53 @@ pub(super) fn replace(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(CMD, format!("{} is already set in {}", from.family, to.family)));
     }
     let doc = s.doc_mut()?;
-    let free = |bound: &std::collections::BTreeMap<String, figcraft_doc::VariableId>| !bound.contains_key("fontFamily");
-    let layers: Vec<NodeId> = doc
-        .nodes()
-        .filter(|n| free(&n.bound))
-        .filter(|n| matches!(&n.kind, NodeKind::Text(t) if from.sets(&t.style) || t.runs.iter().any(|r| from.sets(&r.style))))
-        .map(|n| n.id)
+    // The variables that set a family (bound to `fontFamily` by a layer or text style, and those
+    // they alias) holding `from` in some mode. They change with it, except library copies (read-only)
+    // and, when only one style is replaced, every one: a family variable sets all the styles.
+    let bound = doc.nodes().map(|n| &n.bound).chain(doc.styles.iter().map(|st| &st.bound));
+    let family_vars: BTreeSet<String> = bound.filter_map(|b| b.get("fontFamily")).flat_map(|v| aliased(&doc.variables, v)).collect();
+    let holds_from =
+        |v: &Variable| v.values.values().any(|val| matches!(val, VariableValue::String(f) if f.trim().eq_ignore_ascii_case(&from.family)));
+    let (vars, kept_vars): (Vec<String>, Vec<String>) = doc
+        .variables
+        .variables
+        .iter()
+        .filter(|v| family_vars.contains(&v.id) && holds_from(v))
+        .map(|v| v.id.clone())
+        .partition(|id| from.style.is_none() && doc.libraries.variable_import(id).is_none());
+    // A layer or text style bound to a family variable follows the replacement unless one of the
+    // variables it reads keeps `from`.
+    let follows =
+        |b: &BTreeMap<String, VariableId>| b.get("fontFamily").is_none_or(|v| aliased(&doc.variables, v).iter().all(|id| !kept_vars.contains(id)));
+    let mut layers = Vec::new();
+    let mut kept_layers = Vec::new();
+    for n in doc.nodes() {
+        if matches!(&n.kind, NodeKind::Text(t) if from.sets(&t.style) || t.runs.iter().any(|r| from.sets(&r.style))) {
+            // Library copies are read-only: they change when the library publishes the change.
+            if doc.is_remote(n.id) || !follows(&n.bound) { kept_layers.push(n.id) } else { layers.push(n.id) }
+        }
+    }
+    let kept_styles: Vec<String> = doc
+        .styles
+        .iter()
+        .filter(|st| matches!(&st.kind, StyleKind::Text { style, .. } if from.sets(style)))
+        .filter(|st| doc.libraries.style_import(&st.id).is_some() || !follows(&st.bound))
+        .map(|st| st.id.clone())
         .collect();
+    for v in doc.variables.variables.iter_mut().filter(|v| vars.contains(&v.id)) {
+        for val in v.values.values_mut() {
+            if let VariableValue::String(f) = val
+                && f.trim().eq_ignore_ascii_case(&from.family)
+            {
+                f.clone_from(&to.family);
+            }
+        }
+    }
     let mut restyled = Vec::new();
     for st in &mut doc.styles {
         if let StyleKind::Text { style, .. } = &mut st.kind
-            && free(&st.bound)
             && from.sets(style)
+            && !kept_styles.contains(&st.id)
         {
             swap(style, &to, &styles);
             restyled.push(st.id.clone());
@@ -137,12 +174,56 @@ pub(super) fn replace(s: &mut Session, p: &Value) -> Result<Value> {
             t.normalize();
         }
     }
-    if layers.is_empty() && restyled.is_empty() {
-        let what = match &from.style {
-            Some(style) => format!("{} {style}", from.family),
-            None => from.family.clone(),
-        };
-        return Err(bad(CMD, format!("no text layer or text style is set in {what}")));
+    let what = match &from.style {
+        Some(style) => format!("{} {style}", from.family),
+        None => from.family.clone(),
+    };
+    if layers.is_empty() && restyled.is_empty() && vars.is_empty() {
+        if kept_layers.is_empty() && kept_styles.is_empty() && kept_vars.is_empty() {
+            return Err(bad(CMD, format!("no text layer, text style or font variable is set in {what}")));
+        }
+        return Err(bad(CMD, format!("{what} is set only where it can't be replaced here: {}", kept(&kept_layers, &kept_styles, &kept_vars))));
     }
-    Ok(json!({"family": to.family, "layers": layers, "styles": restyled}))
+    let mut r = json!({"family": to.family, "layers": layers, "styles": restyled, "variables": vars});
+    if !(kept_layers.is_empty() && kept_styles.is_empty() && kept_vars.is_empty()) {
+        r["kept"] = json!({
+            "layers": kept_layers,
+            "styles": kept_styles,
+            "variables": kept_vars,
+            "why": kept(&kept_layers, &kept_styles, &kept_vars),
+        });
+    }
+    Ok(r)
+}
+
+/// The variables `id` reads: itself and those it aliases, each once.
+fn aliased(vars: &Variables, id: &str) -> Vec<String> {
+    let mut seen = Vec::new();
+    let mut todo = vec![id.to_string()];
+    while let Some(id) = todo.pop() {
+        if seen.contains(&id) {
+            continue;
+        }
+        if let Some(var) = vars.get_by_id(&id) {
+            todo.extend(var.values.values().filter_map(|v| if let VariableValue::Alias(a) = v { Some(a.clone()) } else { None }));
+        }
+        seen.push(id);
+    }
+    seen
+}
+
+/// What kept the font, for a person: library copies are read-only, and a family variable sets
+/// every style of the family.
+fn kept(layers: &[NodeId], styles: &[String], vars: &[String]) -> String {
+    let mut parts = Vec::new();
+    if !layers.is_empty() {
+        parts.push(format!("{} text layers (library copies, or bound to a font variable that keeps it)", layers.len()));
+    }
+    if !styles.is_empty() {
+        parts.push(format!("{} text styles (from a library, or bound to a font variable that keeps it)", styles.len()));
+    }
+    if !vars.is_empty() {
+        parts.push(format!("{} font family variables (from a library, or a style was named: a family variable sets every style)", vars.len()));
+    }
+    parts.join("; ")
 }

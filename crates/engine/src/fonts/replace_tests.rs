@@ -1,7 +1,7 @@
 //! `font.replace`: a missing family swapped for an installed one on text layers, styled ranges,
 //! text styles and instance overrides, in one undo step.
 
-use figcraft_doc::{NodeId, NodeKind, StyleKind, TextStyle};
+use figcraft_doc::{NodeId, NodeKind, StyleKind, TextStyle, VariableValue};
 use serde_json::{Value, json};
 
 use super::replace::closest_style;
@@ -146,4 +146,101 @@ fn the_closest_style_keeps_the_name_else_the_slant_and_nearest_weight() {
     assert_eq!(of("Thin").as_deref(), Some("Light"));
     assert_eq!(of("Medium Italic").as_deref(), Some("Italic"));
     assert_eq!(closest_style(&[], &TextStyle::default()), None);
+}
+
+/// A font family variable `Family` in collection `Type`, `MISSING` in Light and `OTHER` in Dark.
+fn family_variable(s: &mut Session) -> String {
+    s.execute("variable.createCollection", &json!({"name": "Type", "modes": ["Light", "Dark"]})).unwrap();
+    let v = json!({"collection": "Type", "name": "Family", "type": "string", "values": {"Light": MISSING, "Dark": OTHER}});
+    s.execute("variable.create", &v).unwrap();
+    s.doc().unwrap().variables.get("Family").unwrap().id.clone()
+}
+
+fn variable_values(s: &Session, id: &str) -> Vec<String> {
+    let var = s.doc().unwrap().variables.get_by_id(id).unwrap();
+    var.values.values().filter_map(|v| if let VariableValue::String(f) = v { Some(f.clone()) } else { None }).collect()
+}
+
+#[test]
+fn font_variables_holding_the_family_hold_the_new_one_and_their_layers_follow() {
+    let to = installed();
+    let mut s = Session::new();
+    let var = family_variable(&mut s);
+    let bound = text(&mut s, "Bound", OTHER, None);
+    s.execute("variable.bind", &json!({"ids": [bound], "field": "fontFamily", "variable": "Family"})).unwrap();
+    assert_eq!(families(&s, bound), [MISSING], "the default mode sets it");
+    let direct = text(&mut s, "Direct", MISSING, None);
+    assert!(missing_listed(&mut s).contains(&MISSING.to_string()));
+
+    let r = s.execute("font.replace", &json!({"from": MISSING, "to": to})).unwrap();
+    assert_eq!(r["variables"], json!([var]));
+    assert!(r.get("kept").is_none(), "{r}");
+    let mut values = variable_values(&s, &var);
+    values.sort();
+    assert_eq!(values, [OTHER, to], "the other mode's family stays");
+    assert_eq!(families(&s, bound), [to]);
+    assert!(s.doc().unwrap().node(bound).unwrap().bound.contains_key("fontFamily"), "still bound");
+    assert_eq!(families(&s, direct), [to]);
+    assert!(!missing_listed(&mut s).contains(&MISSING.to_string()));
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(variable_values(&s, &var).contains(&MISSING.to_string()));
+    assert_eq!(families(&s, bound), [MISSING]);
+}
+
+#[test]
+fn a_family_only_a_variable_names_is_replaced_but_not_for_one_style() {
+    let to = installed();
+    let mut s = Session::new();
+    let var = family_variable(&mut s);
+    let st = json!({"type": "text", "name": "Body", "value": {"fontFamily": OTHER}});
+    let body = s.execute("style.create", &st).unwrap()["id"].as_str().unwrap().to_string();
+    s.execute("style.bind", &json!({"style": body, "field": "fontFamily", "variable": "Family"})).unwrap();
+    assert_eq!(style_family(&s, &body), MISSING, "the default mode sets it");
+    // A family variable sets every style: replacing one style leaves it.
+    let one_style = s.execute("font.replace", &json!({"from": {"family": MISSING, "style": "Regular"}, "to": to}));
+    assert!(matches!(&one_style, Err(EngineError::BadParams { msg, .. }) if msg.contains("variable")), "{one_style:?}");
+    s.execute("font.replace", &json!({"from": MISSING, "to": to})).unwrap();
+    assert!(variable_values(&s, &var).contains(&to.to_string()));
+    assert_eq!(style_family(&s, &body), to);
+    assert!(!missing_listed(&mut s).contains(&MISSING.to_string()));
+}
+
+#[test]
+fn library_copies_keep_the_font_while_this_files_layers_and_instances_change() {
+    let to = installed();
+    let dir = std::env::temp_dir().join(format!("figcraft-font-replace-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // A library whose Card component's text is set in the missing family.
+    let mut kit = Session::new();
+    let card = id(ok(&mut kit, "node.create", json!({"type": "component", "width": 200, "height": 60, "name": "Card"})));
+    text(&mut kit, "Card", MISSING, Some(card));
+    let lib = ok(&mut kit, "library.publish", json!({}))["id"].as_str().unwrap().to_string();
+    let path = dir.join("kit.figcraft").to_string_lossy().into_owned();
+    ok(&mut kit, "file.saveAs", json!({"path": path}));
+
+    let mut s = Session::new();
+    ok(&mut s, "library.add", json!({"path": path}));
+    ok(&mut s, "library.import", json!({"library": lib, "component": "Card"}));
+    let main = s.doc().unwrap().nodes().find(|n| n.name == "Card" && matches!(n.kind, NodeKind::Component { .. })).unwrap().id;
+    let remote_text = s.doc().unwrap().node(main).unwrap().children[0];
+    assert!(s.doc().unwrap().is_remote(remote_text));
+    // Only the library's copy uses it: nothing here can change.
+    let only = s.execute("font.replace", &json!({"from": MISSING, "to": to}));
+    assert!(matches!(&only, Err(EngineError::BadParams { msg, .. }) if msg.contains("library")), "{only:?}");
+
+    let inst = id(ok(&mut s, "instance.create", json!({"component": main, "x": 0, "y": 300})));
+    let copy = s.doc().unwrap().node(inst).unwrap().children[0];
+    let own = text(&mut s, "Own", MISSING, None);
+    let r = ok(&mut s, "font.replace", json!({"from": MISSING, "to": to}));
+    assert_eq!(r["kept"]["layers"], json!([remote_text]), "{r}");
+    assert_eq!(families(&s, own), [to]);
+    assert_eq!(families(&s, copy), [to], "the instance takes it as its own");
+    assert!(s.doc().unwrap().node(copy).unwrap().overrides.contains("textStyle"));
+    assert_eq!(families(&s, remote_text), [MISSING], "the read-only library copy is left alone");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+fn ok(s: &mut Session, cmd: &str, p: Value) -> Value {
+    s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd} {p}: {e}"))
 }

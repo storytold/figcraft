@@ -45,6 +45,48 @@ fn replacing_a_family_takes_it_off_the_list_in_one_undo_step() {
     assert!(used.contains(&to) && !used.iter().any(|f| f == "FigCraft Missing Swap"), "{used:?}");
 
     u.app.run("edit.undo", json!({}));
-    let back = u.app.session.execute("text.missingFonts", &json!({})).unwrap();
-    assert_eq!(back["families"].as_array().map(Vec::len), Some(2), "one undo brings it back: {back}");
+    u.frame(vec![]);
+    assert_eq!(listed(&u), ["FigCraft Missing Stay", "FigCraft Missing Swap"], "one undo brings it back to the window");
+}
+
+/// Searches a picker for `query` and presses Enter: the family it picks.
+fn search_and_enter(installed_only: bool, query: &str) -> Option<String> {
+    let ctx = egui::Context::default();
+    let field = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(200.0, 24.0));
+    let frame = |events: Vec<egui::Event>| {
+        let mut picked = None;
+        let mut shown = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            let resp = ui.interact(field, egui::Id::unique("replace_field"), egui::Sense::click());
+            let pick = if installed_only {
+                crate::typography::installed_font_picker(ui, &resp, None, 240.0)
+            } else {
+                crate::typography::font_picker(ui, &resp, None, 240.0, |_| false)
+            };
+            picked = pick.and_then(|p| p.picked);
+        });
+        shown.textures_delta.clear();
+        picked
+    };
+    let button =
+        |pressed| egui::Event::PointerButton { pos: field.center(), button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    frame(vec![]);
+    frame(vec![egui::Event::PointerMoved(field.center())]);
+    frame(vec![button(true)]);
+    frame(vec![button(false)]);
+    frame(vec![egui::Event::Text(query.to_string())]);
+    let enter = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    frame(vec![enter])
+}
+
+#[test]
+fn the_replace_menu_offers_installed_fonts_only() {
+    figcraft_text::scan_system_fonts();
+    let installed: Vec<String> = figcraft_text::family_names().into_iter().map(|f| f.to_lowercase()).collect();
+    // A family the font store has, with no installed family named like it.
+    let Some(store) = figcraft_engine::fonts::downloadable("").into_iter().find(|f| !installed.iter().any(|i| i.contains(&f.to_lowercase()))) else {
+        eprintln!("skipped: the font store offers nothing here");
+        return;
+    };
+    assert_eq!(search_and_enter(false, &store).as_deref(), Some(store.as_str()), "the font menu offers it to download");
+    assert_eq!(search_and_enter(true, &store), None, "the Replace menu doesn't");
 }
