@@ -45,7 +45,7 @@ pub(crate) use derived::{refit_after_layout, settle_routes, settle_stamps, settl
 pub(crate) use emote::record as record_emote;
 pub use emote::{EMOTE_SECS, Emote, EmoteBurst};
 pub(crate) use figcraft_doc::stamp_target;
-pub(crate) use ink_shape::InkHold;
+pub(crate) use ink_shape::{InkHold, preview_points};
 pub use link::web_address;
 pub(crate) use pens::read as read_pens;
 pub use pens::{InkPen, MAX_PENS, active_pen};

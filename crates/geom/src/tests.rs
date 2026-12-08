@@ -822,7 +822,56 @@ fn a_freehand_stroke_keeps_its_turns_and_sparse_samples() {
     let out = smooth_stroke(&sparse, 2.0, 1.5, 0.75);
     let ends: Vec<Point> = out.segments().map(|s| s.end()).collect();
     assert_eq!(ends, sparse[1..], "{}", out.to_svg());
-    assert!(deviation(&out, &polyline_through(&sparse)) <= 3.0, "{}", out.to_svg());
+    assert!(deviation(&out, &polyline_through(&sparse)) <= 1.5, "{}", out.to_svg());
+}
+
+/// A sharp bend between samples far apart stays a bend: no cubic bows more than the accuracy off
+/// the legs, here a right angle drawn with three samples, which bowed about 8.8 units off its first
+/// leg with the handles a third of the leg long. Bends from gentle to a hairpin short of turning
+/// back keep within twice the accuracy too, the curve still turning without a kink.
+#[test]
+fn a_freehand_stroke_keeps_sparse_bends_close() {
+    use kurbo::ParamCurve;
+    let right = [Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(100.0, 100.0)];
+    let out = smooth_stroke(&right, 2.0, 1.5, 0.75);
+    assert!(deviation(&out, &polyline_through(&right)) <= 0.75 + 1e-9, "{}", out.to_svg());
+    assert_eq!(out.segments().map(|s| s.end()).collect::<Vec<_>>(), right[1..], "{}", out.to_svg());
+    for degrees in [10.0_f64, 45.0, 80.0, 89.0] {
+        let turn = degrees.to_radians();
+        let bend = [Point::new(0.0, 0.0), Point::new(80.0, 0.0), Point::new(80.0 + 120.0 * turn.cos(), 120.0 * turn.sin())];
+        let out = smooth_stroke(&bend, 2.0, 1.5, 0.75);
+        let d = deviation(&out, &polyline_through(&bend));
+        assert!(d <= 1.5, "a {degrees}° bend strays {d}: {}", out.to_svg());
+        let segs: Vec<kurbo::PathSeg> = out.segments().collect();
+        let (a, b) = (segs[0].to_cubic(), segs[1].to_cubic());
+        let (into, out_of) = (a.p3 - a.p2, b.p1 - b.p0);
+        assert!(into.cross(out_of).abs() <= 1e-9 * into.hypot() * out_of.hypot() && into.dot(out_of) > 0.0, "a kink at the {degrees}° bend");
+    }
+}
+
+/// A long stroke without a corner is smoothed with each sample's window found by how far along it
+/// is, not by walking the whole stroke: fifty thousand samples a unit apart, which took billions
+/// of steps when every window ran from one corner to the next, are done at once.
+#[test]
+fn a_long_freehand_stroke_is_smoothed_in_linear_time() {
+    let samples: Vec<Point> = (0..50_000).map(|i| f64::from(i)).map(|x| Point::new(x, (x / 500.0).sin() * 40.0)).collect();
+    let started = std::time::Instant::now();
+    let out = smooth_stroke(&samples, 0.0, 1.5, 0.75);
+    assert!(out.segments().count() > 1);
+    assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+}
+
+/// A stroke too short to keep two samples `spacing` apart still makes a stroke: a pixel out and
+/// back keeps its turn instead of shrinking to the point it started at.
+#[test]
+fn a_short_freehand_stroke_is_kept() {
+    use kurbo::ParamCurve;
+    let back = [Point::new(0.0, 0.0), Point::new(1.0, 0.0), Point::new(0.0, 0.0)];
+    let out = smooth_stroke(&back, 2.0, 1.5, 0.75);
+    assert_eq!(out.segments().map(|s| s.end()).collect::<Vec<_>>(), back[1..], "{}", out.to_svg());
+    let short = [Point::new(0.0, 0.0), Point::new(0.6, 0.2), Point::new(1.2, 0.1)];
+    let out = smooth_stroke(&short, 2.0, 1.5, 0.75);
+    assert_eq!(out.segments().last().map(|s| s.end()), Some(Point::new(1.2, 0.1)), "{}", out.to_svg());
 }
 
 /// Input with no stroke in it makes an empty path, and samples that aren't finite are skipped.

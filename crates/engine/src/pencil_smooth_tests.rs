@@ -12,6 +12,11 @@ use figcraft_geom::kurbo::{BezPath, ParamCurve as _, PathEl, PathSeg, Point, Vec
 /// Draws `samples` (page points) with `tool` at `zoom` and returns the stroke's path in page
 /// coordinates.
 fn draw(tool: &str, samples: &[Point], zoom: f64) -> BezPath {
+    draw_with_preview(tool, samples, zoom).0
+}
+
+/// As [`draw`], with the points the stroke's preview showed just before it was let go.
+fn draw_with_preview(tool: &str, samples: &[Point], zoom: f64) -> (BezPath, Vec<[f64; 2]>) {
     let mut s = if tool == "pencil" { Session::new() } else { crate::board_tests::board() };
     s.execute("tool.set", &json!({"tool": tool})).unwrap();
     let before: Vec<_> = s.doc().unwrap().nodes().map(|n| n.id).collect();
@@ -20,11 +25,12 @@ fn draw(tool: &str, samples: &[Point], zoom: f64) -> BezPath {
     for p in samples.iter().skip(1) {
         s.pointer(&ev(PointerKind::Move, *p)).unwrap();
     }
+    let preview = s.tool.overlay.pen.clone();
     s.pointer(&ev(PointerKind::Up, samples[samples.len() - 1])).unwrap();
     let doc = s.doc().unwrap();
     let n = doc.nodes().find(|n| !before.contains(&n.id) && matches!(n.kind, NodeKind::Vector { .. })).expect("a stroke");
     let NodeKind::Vector { network } = &n.kind else { panic!("not a vector") };
-    doc.world_transform(n.id) * network.stroke_path()
+    (doc.world_transform(n.id) * network.stroke_path(), preview)
 }
 
 /// Three quarters of a circle of radius `r` about (300, 300), drawn by hand at `zoom`: a sample
@@ -110,4 +116,54 @@ fn a_pencil_scribble_keeps_its_turns() {
         &BezPath::from_vec(samples.iter().enumerate().map(|(k, p)| if k == 0 { PathEl::MoveTo(*p) } else { PathEl::LineTo(*p) }).collect()),
     );
     assert!(strays <= 1.5, "the scribble strays {strays} from where it was drawn");
+}
+
+/// While a Pencil or Marker stroke is drawn, its preview is already the smooth stroke that letting
+/// go makes, not the jagged line through the samples: every preview point lies on the stroke made,
+/// and the preview runs from its start to its end.
+#[test]
+fn the_pencil_previews_the_smooth_stroke_it_makes() {
+    for tool in ["pencil", "marker"] {
+        for zoom in [1.0, 4.0] {
+            let what = format!("{tool} at {}%", zoom * 100.0);
+            let samples = hand_arc(100.0, zoom);
+            let (path, preview) = draw_with_preview(tool, &samples, zoom);
+            assert!(preview.len() >= 2 && preview.len() < samples.len(), "{what}: {} preview points", preview.len());
+            let made = BezPath::from_vec(
+                preview
+                    .iter()
+                    .enumerate()
+                    .map(|(k, [x, y])| {
+                        let p = Point::new(*x, *y);
+                        if k == 0 { PathEl::MoveTo(p) } else { PathEl::LineTo(p) }
+                    })
+                    .collect(),
+            );
+            let off = crate::vector_behaviour_tests::strays(&made, &path) * zoom;
+            assert!(off <= 0.3, "{what}: the preview is {off:.2} px off the stroke made");
+            let back = crate::vector_behaviour_tests::strays(&path, &made) * zoom;
+            assert!(back <= 0.3, "{what}: the stroke made is {back:.2} px off the preview");
+        }
+    }
+}
+
+/// A short stroke out and back, a pixel each way, makes a stroke: thinning the samples to two
+/// pixels apart left one point, and no layer was made of it.
+#[test]
+fn a_short_pencil_stroke_out_and_back_is_made() {
+    let samples = [Point::new(10.0, 10.0), Point::new(11.0, 10.0), Point::new(10.0, 10.0)];
+    let path = draw("pencil", &samples, 1.0);
+    let far = path.segments().map(|s| (s.end() - samples[0]).hypot()).fold(0.0, f64::max);
+    assert!((far - 1.0).abs() < 1e-9, "the stroke reaches {far} out: {}", path.to_svg());
+}
+
+/// A sharp bend drawn fast, three samples far apart, stays a bend: the stroke keeps within the
+/// fit's accuracy of the two legs instead of bowing out of the corner.
+#[test]
+fn a_sparse_pencil_bend_keeps_to_its_legs() {
+    let samples = [Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(100.0, 100.0)];
+    let path = draw("pencil", &samples, 1.0);
+    let legs = BezPath::from_vec(vec![PathEl::MoveTo(samples[0]), PathEl::LineTo(samples[1]), PathEl::LineTo(samples[2])]);
+    let off = crate::vector_behaviour_tests::strays(&path, &legs);
+    assert!(off <= 0.75 + 1e-6, "{off} off the legs: {}", path.to_svg());
 }

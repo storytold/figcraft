@@ -314,6 +314,10 @@ impl Session {
             return Ok(());
         }
         let fitted = fitted_ink_path(points, zoom);
+        // Samples all on one point make no stroke.
+        if fitted.segments().next().is_none() {
+            return Ok(());
+        }
         let d = fitted.to_svg();
         if matches!(self.tool.tool, ToolId::Marker | ToolId::Highlighter) {
             return self.ink_finish(&d);
