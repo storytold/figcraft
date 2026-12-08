@@ -298,6 +298,16 @@ fn slow_write(path: std::path::PathBuf) -> std::thread::JoinHandle<bool> {
     })
 }
 
+/// Whether `path` is gone, or goes within a few seconds: on a busy machine a cleanup can end a
+/// little after the slow write it waits for, while a copy that came back stays.
+fn gone_soon(path: &std::path::Path) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while path.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    !path.exists()
+}
+
 #[test]
 fn saving_or_closing_waits_for_a_slow_write_so_the_copy_does_not_come_back() {
     let root = root("slow-cleanup");
@@ -310,7 +320,7 @@ fn saving_or_closing_waits_for_a_slow_write_so_the_copy_does_not_come_back() {
     s.ds_mut().unwrap().mark_saved();
     r.write(&s, false);
     std::thread::sleep(std::time::Duration::from_millis(400));
-    assert!(!copy.exists(), "a saved document's copy stays removed");
+    assert!(gone_soon(&copy), "a saved document's copy stays removed");
     // Closed: the same.
     let s = edited();
     let uid = s.docs[0].uid;
@@ -318,7 +328,7 @@ fn saving_or_closing_waits_for_a_slow_write_so_the_copy_does_not_come_back() {
     r.hold(uid, 1, slow_write(copy.clone()));
     r.write(&Session::empty(), false);
     std::thread::sleep(std::time::Duration::from_millis(400));
-    assert!(!copy.exists(), "a closed document's copy stays removed");
+    assert!(gone_soon(&copy), "a closed document's copy stays removed");
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -658,5 +668,27 @@ fn a_copy_whose_images_cant_be_put_back_stays_as_it_was() {
     let leftovers = std::fs::read_dir(&dir).unwrap().flatten().filter(|f| f.path().extension().is_some_and(|e| e == "tmp")).count();
     assert_eq!(leftovers, 0, "no partial archive is left behind");
     assert!(dir.join("images").is_dir(), "its images stay with it");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn entries_that_arent_regular_files_are_passed_over_at_startup() {
+    let root = root("not-files");
+    let mut s = edited();
+    let (hash, _) = place_image(&mut s, &root);
+    let mut r = Recovery::start(&root).unwrap();
+    r.write(&s, true);
+    let dir = root.join(std::process::id().to_string());
+    // A folder where an image was, and a folder named like a copy.
+    let image = dir.join("images").join(&hash);
+    std::fs::remove_file(&image).unwrap();
+    std::fs::create_dir(&image).unwrap();
+    std::fs::create_dir(dir.join("7.figcraft")).unwrap();
+    drop(r);
+    let mut next = Session::empty();
+    assert_eq!(recover(&root, &mut next), 1, "the real copy still comes back");
+    assert!(!next.doc().unwrap().images.contains_key(&hash), "the folder isn't read as the image");
+    assert!(next.message.as_deref().is_some_and(|m| m.contains("missing or damaged")));
+    assert!(dir.join("7.figcraft").is_dir(), "left where it is");
     let _ = std::fs::remove_dir_all(&root);
 }

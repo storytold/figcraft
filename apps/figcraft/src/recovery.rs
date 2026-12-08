@@ -632,7 +632,7 @@ fn write_image(images: &Path, hash: &str, image: &figcraft_engine::doc::ImageDat
 fn join_images(copy: &Path, images: &Path) -> Option<usize> {
     let tmp = copy.with_extension("tmp");
     let joined = (|| -> Result<Option<usize>, String> {
-        let source = BufReader::new(File::open(copy).map_err(|e| e.to_string())?);
+        let source = BufReader::new(open_regular(copy, figcraft_engine::cmd::file::MAX_DOCUMENT_FILE).map_err(|e| e.to_string())?);
         let mut out = BufWriter::new(create_private(&tmp).map_err(|e| e.to_string())?);
         let Some(left_out) =
             figcraft_format::join_images_beside(source, |hash| read_image(&images.join(hash)), &mut out).map_err(|e| e.to_string())?
@@ -662,11 +662,30 @@ fn join_images(copy: &Path, images: &Path) -> Option<usize> {
 }
 
 /// The bytes of the image file at `path` (`None` when it can't be read or is larger than an
-/// archive member may be).
+/// archive member may be, or isn't a regular file).
 fn read_image(path: &Path) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
-    File::open(path).ok()?.take(figcraft_format::MAX_MEMBER.saturating_add(1)).read_to_end(&mut bytes).ok()?;
+    open_regular(path, figcraft_format::MAX_MEMBER).ok()?.take(figcraft_format::MAX_MEMBER.saturating_add(1)).read_to_end(&mut bytes).ok()?;
     (bytes.len() as u64 <= figcraft_format::MAX_MEMBER).then_some(bytes)
+}
+
+/// Open the file at `path` for reading when it is a regular file of at most `max` bytes, as the
+/// app's file reader does: looked at before opening (opening a pipe waits for whoever writes it)
+/// and again once open (the path could have been swapped in between).
+fn open_regular(path: &Path, max: u64) -> std::io::Result<File> {
+    let check = |meta: std::fs::Metadata| {
+        if !meta.is_file() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "isn't a regular file, so it isn't read"));
+        }
+        if meta.len() > max {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("is larger than the {max} bytes allowed here")));
+        }
+        Ok(())
+    };
+    check(std::fs::metadata(path)?)?;
+    let f = File::open(path)?;
+    check(f.metadata()?)?;
+    Ok(f)
 }
 
 /// Create (or cut back) the file at `path`, readable by its owner only on Unix.
