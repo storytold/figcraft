@@ -545,6 +545,13 @@ mod tests {
     use crate::params::id_of;
     use serde_json::json;
 
+    /// A gradient from opaque black to transparent black, the ramp the expected code is written for.
+    fn fade(kind: figcraft_color::GradientKind) -> figcraft_color::Gradient {
+        let mut g = figcraft_color::Gradient::default_for(kind, Color::BLACK);
+        g.stops[1].color = Color::BLACK.with_alpha(0.0);
+        g
+    }
+
     #[test]
     fn num_keeps_finite_values_past_the_x100_overflow() {
         for v in [1e307, -1e307, f64::MAX] {
@@ -581,7 +588,7 @@ mod tests {
     fn css_gradient_folds_in_paint_opacity() {
         let mut s = Session::new();
         let f = id_of(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 200, "height": 100})).unwrap()["id"]).unwrap();
-        let mut p = figcraft_color::Paint::gradient(figcraft_color::Gradient::default_for(figcraft_color::GradientKind::Linear, Color::BLACK));
+        let mut p = figcraft_color::Paint::gradient(fade(figcraft_color::GradientKind::Linear));
         p.opacity = 0.5;
         s.doc_mut().unwrap().get_mut(f).unwrap().fills = vec![p];
         let css = code_for(s.doc().unwrap(), f, CodeLang::Css);
@@ -592,7 +599,7 @@ mod tests {
     /// The measured frame: white at the bottom, a 20% gradient above it, 50% black on top.
     fn layered_frame(s: &mut Session) -> figcraft_doc::NodeId {
         let f = id_of(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 200, "height": 120})).unwrap()["id"]).unwrap();
-        let mut g = figcraft_color::Paint::gradient(figcraft_color::Gradient::default_for(figcraft_color::GradientKind::Linear, Color::BLACK));
+        let mut g = figcraft_color::Paint::gradient(fade(figcraft_color::GradientKind::Linear));
         g.opacity = 0.2;
         let mut top = figcraft_color::Paint::solid(Color::BLACK);
         top.opacity = 0.5;
@@ -1031,9 +1038,9 @@ mod tests {
         }
     }
 
-    /// White, a 20% default linear gradient of black, then 50% black: bottom to top.
+    /// White, a 20% linear fade of black, then 50% black: bottom to top.
     fn three_fills() -> Vec<figcraft_color::Paint> {
-        let mut gradient = figcraft_color::Paint::gradient(figcraft_color::Gradient::default_for(figcraft_color::GradientKind::Linear, Color::BLACK));
+        let mut gradient = figcraft_color::Paint::gradient(fade(figcraft_color::GradientKind::Linear));
         gradient.opacity = 0.2;
         let mut top = figcraft_color::Paint::solid(Color::BLACK);
         top.opacity = 0.5;
@@ -1148,9 +1155,9 @@ mod tests {
 
     #[test]
     fn native_gradients_are_written_as_gradients() {
-        use figcraft_color::{Gradient, GradientKind};
+        use figcraft_color::GradientKind;
         let mut s = Session::new();
-        let radial = one_gradient(&mut s, Gradient::default_for(GradientKind::Radial, Color::BLACK));
+        let radial = one_gradient(&mut s, fade(GradientKind::Radial));
         let doc = s.doc().unwrap();
         let sw = code_for(doc, radial, CodeLang::SwiftUi);
         assert!(sw.contains("RadialGradient(stops: ["), "{sw}");
@@ -1164,14 +1171,14 @@ mod tests {
             ),
             "{dart}"
         );
-        let angular = one_gradient(&mut s, Gradient::default_for(GradientKind::Angular, Color::BLACK));
+        let angular = one_gradient(&mut s, fade(GradientKind::Angular));
         let doc = s.doc().unwrap();
         assert!(code_for(doc, angular, CodeLang::SwiftUi).contains("angle: .degrees(90))"));
         assert!(code_for(doc, angular, CodeLang::Compose).contains("Brush.sweepGradient("));
         assert!(code_for(doc, angular, CodeLang::Flutter).contains("transform: GradientRotation(1.57))"));
         // Compose snaps a linear gradient to one of eight directions.
         let mut directed = |from: (f64, f64), to: (f64, f64)| {
-            let mut g = Gradient::default_for(GradientKind::Linear, Color::BLACK);
+            let mut g = fade(GradientKind::Linear);
             (g.from, g.to) = (from, to);
             let id = one_gradient(&mut s, g);
             code_for(s.doc().unwrap(), id, CodeLang::Compose)
@@ -1183,7 +1190,7 @@ mod tests {
         let corner = directed((0.0, 0.0), (1.0, 1.0));
         assert!(corner.contains("end = Offset(Float.POSITIVE_INFINITY, Float.POSITIVE_INFINITY)"), "{corner}");
         // A single stop is written twice, since a brush needs two colours.
-        let mut one = Gradient::default_for(GradientKind::Linear, Color::BLACK);
+        let mut one = fade(GradientKind::Linear);
         one.stops.truncate(1);
         let id = one_gradient(&mut s, one);
         let kt = code_for(s.doc().unwrap(), id, CodeLang::Compose);
@@ -1299,9 +1306,9 @@ mod tests {
 
     #[test]
     fn arkui_writes_a_lone_gradient_as_a_gradient() {
-        use figcraft_color::{Gradient, GradientKind};
+        use figcraft_color::GradientKind;
         let mut s = Session::new();
-        let mut g = Gradient::default_for(GradientKind::Linear, Color::BLACK);
+        let mut g = fade(GradientKind::Linear);
         g.stops[0].color = Color::WHITE;
         let f = one_gradient(&mut s, g.clone());
         let code = code_for(s.doc().unwrap(), f, CodeLang::ArkUi);
@@ -1320,14 +1327,14 @@ mod tests {
         assert!(code.contains(".clip(new Ellipse({ width: 200, height: 120 }))"), "{code}");
         assert!(!code.contains(".fill("), "{code}");
         // Radial and angular gradients sit at their start handle, in vp from the top left.
-        let radial = one_gradient(&mut s, Gradient::default_for(GradientKind::Radial, Color::BLACK));
+        let radial = one_gradient(&mut s, fade(GradientKind::Radial));
         let code = code_for(s.doc().unwrap(), radial, CodeLang::ArkUi);
         assert!(code.contains(".radialGradient({ center: [100, 60], radius: 60, colors: [['#000000', 0], ['#00000000', 1]] })"), "{code}");
-        let angular = one_gradient(&mut s, Gradient::default_for(GradientKind::Angular, Color::BLACK));
+        let angular = one_gradient(&mut s, fade(GradientKind::Angular));
         let code = code_for(s.doc().unwrap(), angular, CodeLang::ArkUi);
         assert!(code.contains(".sweepGradient({ center: [100, 60], start: 0, end: 360, rotation: 90, colors: ["), "{code}");
         // A gradient running to the right is a 90 degree one.
-        g = Gradient::default_for(GradientKind::Linear, Color::BLACK);
+        g = fade(GradientKind::Linear);
         (g.from, g.to) = ((0.0, 0.5), (1.0, 0.5));
         let right = one_gradient(&mut s, g);
         assert!(code_for(s.doc().unwrap(), right, CodeLang::ArkUi).contains(".linearGradient({ angle: 90, "));
