@@ -550,11 +550,18 @@ fn a_vertically_scrolling_frame_scrolls_in_a_box_with_its_links() {
     // The link sits in the content, at its place in it, so it scrolls with the image.
     let link = &feed[feed.find("<a href=\"#s1\"").unwrap()..];
     assert!(link.contains("left:10.000%;top:83.333%;width:20.000%;height:10.000%"), "{link}");
-    assert!(feed.find("<a ").unwrap() > feed.find("class=\"c\"").unwrap() && feed.contains("</a></div></div><div class=\"f m\">"), "{feed}");
+    assert!(
+        feed.find("<a ").unwrap() > feed.find("class=\"c\"").unwrap() && feed.contains("</a></div><div class=\"f\" style=\"--u:calc(100cqw/100)\">"),
+        "{feed}"
+    );
     // Transitions move the scroll container, keeping its scroll position.
     let push = class_of(feed, "t").unwrap();
     assert!(style(&html).contains(&format!("{push} .out .m{{transform:translate(-100%,0%)}}")), "{}", style(&html));
-    assert!(style(&html).contains(".v{width:100%;height:100%}") && style(&html).contains(".v:focus-visible{outline:"), "{}", style(&html));
+    assert!(
+        style(&html).contains(".v{width:100%;height:100%;container-type:size}") && style(&html).contains(".v:focus-visible{outline:"),
+        "{}",
+        style(&html)
+    );
     assert!(!style(&html).contains("scrollbar"), "the browser's scrollbars stay: {}", style(&html));
     assert!(screen(&html, 1).contains("<img alt=\"Frame") && screen(&html, 1).contains("\" class=\"m\">"), "{}", screen(&html, 1));
     let warnings = r["warnings"].to_string();
@@ -598,7 +605,7 @@ fn fixed_and_sticky_layers_are_images_of_their_own_over_the_scrolling_box() {
 
     // The sticky row sits in the content, in a box reaching from its place to the content's end,
     // and sticks to the top of the scrolling box; its link goes with it.
-    let content = &feed[feed.find("<div class=\"c\"").unwrap()..feed.find("</div></div><div class=\"f m\">").unwrap()];
+    let content = &feed[feed.find("<div class=\"c\"").unwrap()..feed.find("</div><div class=\"f\"").unwrap()];
     let sticky = &content[content.find("<div class=\"k\"").expect(feed)..];
     assert!(
         sticky.starts_with("<div class=\"k\" style=\"left:0%;top:13.333%;width:100%;bottom:0\"><div style=\"top:0%;width:100%;aspect-ratio:100.00/20.00\"><img alt=\"Row\""),
@@ -608,14 +615,20 @@ fn fixed_and_sticky_layers_are_images_of_their_own_over_the_scrolling_box() {
         sticky.contains("<a href=\"#s1\" aria-label=\"Row\" style=\"left:0.000%;top:0.000%;width:100.000%;height:100.000%\"></a></div></div>"),
         "{sticky}"
     );
-    // The fixed header is over the box, outside what scrolls, at its place on the screen.
-    let fixed = &feed[feed.find("<div class=\"f m\">").unwrap()..];
+    // The fixed header is in the box after the content, held to the part of the box the content
+    // shows in, at its place on the screen in the content's scale (a page unit is the box's room
+    // across over the frame's 100 wide).
+    let fixed = &feed[feed.find("<div class=\"f\"").unwrap()..];
     assert!(
-        fixed.starts_with("<div class=\"f m\"><div style=\"left:0.000%;top:0.000%;width:100.000%;height:10.000%\"><img alt=\"Header\""),
+        fixed.starts_with(
+            "<div class=\"f\" style=\"--u:calc(100cqw/100)\"><div style=\"left:calc(var(--u)*0);top:calc(var(--u)*0 - 100cqh);\
+             width:calc(var(--u)*100);height:calc(var(--u)*10)\"><img alt=\"Header\""
+        ),
         "{fixed}"
     );
     assert!(
-        fixed.contains("<a href=\"#s1\" aria-label=\"Header\" style=\"left:0.000%;top:0.000%;width:100.000%;height:100.000%\"></a></div></div>"),
+        fixed
+            .contains("<a href=\"#s1\" aria-label=\"Header\" style=\"left:0.000%;top:0.000%;width:100.000%;height:100.000%\"></a></div></div></div>"),
         "{fixed}"
     );
     assert_eq!(feed.matches("<a href=\"#s1\"").count(), 2, "each link once: {feed}");
@@ -624,7 +637,9 @@ fn fixed_and_sticky_layers_are_images_of_their_own_over_the_scrolling_box() {
     assert!(feed.find("<img alt=\"Feed\"").unwrap() < feed.find("<img alt=\"Row\"").unwrap());
     assert!(feed.find("<img alt=\"Row\"").unwrap() < feed.find("<img alt=\"Header\"").unwrap());
     let css = style(&html);
-    assert!(css.contains(".k>div{position:sticky}") && css.contains(".f{inset:0;overflow:hidden}"), "{css}");
+    assert!(css.contains(".k>div{position:sticky}"), "{css}");
+    // An empty line held to the bottom-left of the box, inside its scrollbars.
+    assert!(css.contains(".f{position:sticky;left:0;bottom:0;height:0;pointer-events:none}.f>div{position:absolute}"), "{css}");
 
     // The content is drawn without them, so they don't show twice; each layer is its own image.
     // At 2x: the content is 200 by 600 pixels.
@@ -652,7 +667,7 @@ fn a_fixed_layers_image_keeps_its_shadow() {
     let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
     let feed = screen(&html, 0);
     // The image covers the header and its shadow below it: 20 of the screen's 100 high.
-    assert!(feed.contains("<div class=\"f m\"><div style=\"left:0.000%;top:0.000%;width:100.000%;height:20.000%\"><img alt=\"Header\""), "{feed}");
+    assert!(feed.contains("width:calc(var(--u)*100);height:calc(var(--u)*20)\"><img alt=\"Header\""), "{feed}");
     // At 2x: the header's image is 200 by 40 pixels, red over black.
     assert_eq!(pixel(&html, 1, 50, 5), [255, 0, 0, 255], "the header");
     assert_eq!(pixel(&html, 1, 50, 30), [0, 0, 0, 255], "its shadow");
@@ -711,8 +726,69 @@ fn a_fixed_bar_keeps_to_the_bottom_of_the_devices_screen() {
     ex(&mut s, "node.set", json!({"ids": [bar], "props": {"scrollPosition": "fixed", "constraints": {"vertical": "bottom"}}}));
     ex(&mut s, "proto.settings", json!({"device": "iPhone 16"}));
     let feed = screen(&html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({}))), 0).to_string();
-    // 852 high: the bar's top is 60 above the screen's bottom.
-    assert!(feed.contains("<div class=\"f m\"><div style=\"left:0.000%;top:92.958%;width:100.000%;height:7.042%\"><img alt=\"Tab bar\""), "{feed}");
+    // The bar's top is 60 above the bottom of the box's room, in the content's scale.
+    assert!(
+        feed.contains(
+            "<div class=\"f\" style=\"--u:calc(100cqw/393)\"><div style=\"left:calc(var(--u)*0);top:calc(var(--u)*-60);\
+             width:calc(var(--u)*393);height:calc(var(--u)*60)\"><img alt=\"Tab bar\""
+        ),
+        "{feed}"
+    );
+}
+
+#[test]
+fn fixed_layers_keep_to_the_edges_their_constraints_name() {
+    let mut s = Session::new();
+    // Scrolls only sideways: the content takes the box's height, so a page unit is its room down.
+    let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100})));
+    ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 300, "height": 100, "parent": a}));
+    let corner = idv(&ex(&mut s, "shape.rectangle", json!({"x": 80, "y": 80, "width": 10, "height": 10, "parent": a, "props": {"name": "Corner"}})));
+    let mid = idv(&ex(&mut s, "shape.rectangle", json!({"x": 40, "y": 30, "width": 20, "height": 20, "parent": a, "props": {"name": "Mid"}})));
+    ex(&mut s, "node.set", json!({"ids": [corner, mid], "props": {"scrollPosition": "fixed"}}));
+    ex(&mut s, "node.set", json!({"ids": [corner], "props": {"constraints": {"horizontal": "right", "vertical": "bottom"}}}));
+    ex(&mut s, "node.set", json!({"ids": [mid], "props": {"constraints": {"horizontal": "center", "vertical": "center"}}}));
+    ex(&mut s, "node.set", json!({"ids": [a], "props": {"overflow": "horizontal"}}));
+    let feed = screen(&html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({}))), 0).to_string();
+    assert!(feed.contains("<div class=\"f\" style=\"--u:calc(100cqh/100)\">"), "{feed}");
+    assert!(feed.contains("<div style=\"right:calc(var(--u)*10);top:calc(var(--u)*-20);width:calc(var(--u)*10)"), "{feed}");
+    assert!(feed.contains("<div style=\"left:calc(50% + var(--u)*-10);top:calc(var(--u)*-20 - 50cqh);width:calc(var(--u)*20)"), "{feed}");
+}
+
+#[test]
+fn a_fixed_layers_image_is_placed_where_it_paints() {
+    let mut s = Session::new();
+    let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100})));
+    ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 300, "parent": a}));
+    // A long thin ellipse turned 45°: its outline takes less room than its turned box.
+    let badge = idv(&ex(
+        &mut s,
+        "shape.ellipse",
+        json!({"x": 20, "y": 20, "width": 60, "height": 10, "parent": a, "props": {"name": "Badge", "rotation": 45, "fill": "#ff0000"}}),
+    ));
+    ex(&mut s, "node.set", json!({"ids": [badge], "props": {"scrollPosition": "fixed"}}));
+    ex(&mut s, "node.set", json!({"ids": [a], "props": {"overflow": "vertical"}}));
+    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+    let feed = screen(&html, 0);
+    let at = feed.find("<img alt=\"Badge\"").unwrap();
+    let style = &feed[feed[..at].rfind("style=\"").unwrap() + 7..at];
+    let n = |key: &str| -> f64 {
+        let i = style.find(key).unwrap() + key.len();
+        style[i..i + style[i..].find(')').unwrap()].parse().unwrap()
+    };
+    let (w, h) = (n("width:calc(var(--u)*"), n("height:calc(var(--u)*"));
+    // The image fills its box without stretching: at 2x its pixels are twice the box's units.
+    let key = "src=\"data:image/png;base64,";
+    let b64 = &feed[at + feed[at..].find(key).unwrap() + key.len()..];
+    let png = base64::engine::general_purpose::STANDARD.decode(&b64[..b64.find('"').unwrap()]).unwrap();
+    let img = image::load_from_memory(&png).unwrap();
+    assert!(
+        (f64::from(img.width()) - w * 2.0).abs() <= 1.0 && (f64::from(img.height()) - h * 2.0).abs() <= 1.0,
+        "{style} {}x{}",
+        img.width(),
+        img.height()
+    );
+    // Tighter than the turned box (about 49.5 across).
+    assert!(w < 49.0, "{style}");
 }
 
 #[test]
@@ -764,7 +840,8 @@ fn links_of_a_frame_that_does_not_clip_stay_inside_its_image() {
     assert!(feed.contains("<div class=\"c\" style=\"width:100%;aspect-ratio:100.00/300.00\">"), "{feed}");
     assert!(feed.contains("left:80.000%;top:10.000%;width:20.000%;height:10.000%"), "cut to the image: {feed}");
     assert_eq!(feed.matches("<a href=\"#s2\"").count(), 1, "the link past the image is dropped: {feed}");
-    for (at, _) in feed.match_indices("style=\"left:") {
+    // The links (the fixed header's box, placed in page units, has none).
+    for (at, _) in feed.match_indices("style=\"left:").filter(|(at, _)| !feed[*at..].starts_with("style=\"left:calc(")) {
         let at = at + "style=\"".len();
         let rest = &feed[at..at + feed[at..].find('"').unwrap()];
         let n = |key: &str| -> f64 {

@@ -222,7 +222,7 @@ fn pin_layers(doc: &mut Document, frame: NodeId, scale: f64) -> Result<Vec<Pinne
         let Some(paint) = super::export::export_area(doc, &[c], &painted).filter(|b| b.width() > 0.0 && b.height() > 0.0) else { continue };
         let img = png_img(&name, export_bytes_with(doc, &[c], &painted, scale)?, "");
         let (links, above, above_img, above_links) = (String::new(), Vec::new(), String::new(), String::new());
-        layers.push(Pinned { layer: c, at, bounds, paint: paint.union(bounds), img, constraints, links, above, above_img, above_links });
+        layers.push(Pinned { layer: c, at, bounds, paint, img, constraints, links, above, above_img, above_links });
     }
     for p in &layers {
         doc.get_mut(p.layer)?.visible = false;
@@ -374,9 +374,10 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
         }
         sticky_html(&mut s, &layers, area, (vw, vh));
         if scroll.is_some() {
-            s.push_str("</div></div>");
+            s.push_str("</div>");
+            fixed_html(&mut s, &layers, area, (vw, vh), own);
+            s.push_str("</div>");
         }
-        fixed_html(&mut s, &layers, area, (vw, vh), own);
         // After delay: a hidden link the script follows once the screen has shown for its delay. A
         // web link carries its address, shown when the browser blocks the tab the delay opens (on
         // the screen, outside what scrolls).
@@ -399,8 +400,8 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
          html,body{{margin:0;height:100%}}body{{display:flex;align-items:center;justify-content:center;overflow:hidden;background:{}}}\
          .s{{display:none;position:relative;flex:none}}.s:target,.start{{display:block}}.s:target~.start{{display:none}}\
          .s img{{display:block;width:100%;height:100%}}body.h .s{{display:none!important}}body.h .s.hov{{display:block!important}}.s a{{position:absolute}}.s a:not([href]){{pointer-events:none}}\
-         .v{{width:100%;height:100%}}.c{{position:relative}}\
-         .k,.f{{position:absolute;pointer-events:none}}.k>div{{position:sticky}}.f{{inset:0;overflow:hidden}}.f>div{{position:absolute}}.k a,.f a{{pointer-events:auto}}.c>.o{{position:absolute;left:0;top:0;pointer-events:none}}.s a:focus-visible{{outline:2px solid #0d99ff;outline-offset:2px}}.v:focus-visible{{outline:2px solid #0d99ff;outline-offset:-2px}}\
+         .v{{width:100%;height:100%;container-type:size}}.c{{position:relative}}\
+         .k{{position:absolute;pointer-events:none}}.k>div{{position:sticky}}.f{{position:sticky;left:0;bottom:0;height:0;pointer-events:none}}.f>div{{position:absolute}}.k a,.f a{{pointer-events:auto}}.c>.o{{position:absolute;left:0;top:0;pointer-events:none}}.s a:focus-visible{{outline:2px solid #0d99ff;outline-offset:2px}}.v:focus-visible{{outline:2px solid #0d99ff;outline-offset:-2px}}\
          .s a.late{{left:50%;bottom:12px;transform:translateX(-50%);max-width:90%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;\
          padding:8px 12px;border-radius:6px;background:#fff;color:#000;box-shadow:0 1px 4px #0006;font:13px system-ui,sans-serif}}\
          .s.out{{display:block!important;position:absolute;pointer-events:none;clip-path:var(--clip,none)}}.s.in{{overflow:hidden;z-index:1}}\
@@ -471,39 +472,42 @@ fn holder_of(doc: &Document, frame: NodeId, node: NodeId, layers: &[Pinned]) -> 
 }
 
 /// The fixed `layers` of a screen whose content fills `area` and scrolls in a box of `view`, the
-/// frame's `own` size before it grew to its content: a layer over the box, outside what scrolls.
+/// frame's `own` size before it grew to its content, written into the box after the content.
 /// Fixed layers stay put on the screen while the content scrolls under them, and draw above it
 /// (and above sticky layers), as in the player: they follow their constraints to the edges of the
-/// part of the frame the screen shows. They move with the screen in a transition (`m`).
+/// part of the frame the screen shows.
+///
+/// They hang from an empty sticky line (`.f`) held to the bottom-left of the part of the box the
+/// content shows in, so the browser's scrollbars stay clear and visible, and they move with the box
+/// in a transition. `--u`, one page unit, is the content's own scale (the box's room across, or
+/// down for content that scrolls only sideways, as the content is sized; `cqw` and `cqh` are that
+/// room), so they line up with the content even where a scrollbar takes some of the box. A layer
+/// keeps to the edge its constraint names: its distance from that edge is in page units.
 fn fixed_html(s: &mut String, layers: &[Pinned], area: Rect, (vw, vh): (f64, f64), own: (f64, f64)) {
     let fixed: Vec<&Pinned> = layers.iter().filter(|p| p.at == ScrollPosition::Fixed).collect();
     if fixed.is_empty() {
         return;
     }
-    s.push_str("<div class=\"f m\">");
+    let unit = if area.height() > vh { format!("100cqw/{}", num(vw)) } else { format!("100cqh/{}", num(vh)) };
+    let _ = write!(s, "<div class=\"f\" style=\"--u:calc({unit})\">");
     let (dw, dh) = (vw - own.0, vh - own.1);
+    let u = |v: f64| format!("var(--u)*{}", num(v));
     for p in fixed {
-        let dx = match p.constraints.horizontal {
-            HConstraint::Right => dw,
-            HConstraint::Center => dw / 2.0,
-            _ => 0.0,
-        };
-        let dy = match p.constraints.vertical {
-            VConstraint::Bottom => dh,
-            VConstraint::Center => dh / 2.0,
-            _ => 0.0,
-        };
         let b = p.paint;
-        let _ = write!(
-            s,
-            "<div style=\"left:{:.3}%;top:{:.3}%;width:{:.3}%;height:{:.3}%\">{}{}</div>",
-            pct(b.x0 - area.x0 + dx, vw),
-            pct(b.y0 - area.y0 + dy, vh),
-            pct(b.width(), vw),
-            pct(b.height(), vh),
-            p.img,
-            p.links
-        );
+        let (pw, ph) = (b.width(), b.height());
+        let (x, y) = (b.x0 - area.x0, b.y0 - area.y0);
+        let left = match p.constraints.horizontal {
+            HConstraint::Right => format!("right:calc({})", u(vw - (x + dw) - pw)),
+            HConstraint::Center => format!("left:calc(50% + {})", u(x + dw / 2.0 - vw / 2.0)),
+            _ => format!("left:calc({})", u(x)),
+        };
+        // From the line at the bottom of the box.
+        let top = match p.constraints.vertical {
+            VConstraint::Bottom => format!("top:calc({})", u(y + dh - vh)),
+            VConstraint::Center => format!("top:calc({} - 50cqh)", u(y + dh / 2.0 - vh / 2.0)),
+            _ => format!("top:calc({} - 100cqh)", u(y)),
+        };
+        let _ = write!(s, "<div style=\"{left};{top};width:calc({});height:calc({})\">{}{}</div>", u(pw), u(ph), p.img, p.links);
     }
     s.push_str("</div>");
 }
