@@ -155,24 +155,67 @@ fn states_become_variants_of_a_component_set() {
 #[test]
 fn the_main_on_the_canvas_keeps_its_own_layers() {
     // The canvas main says "Go!" where the stored definition says "Go".
-    let layers = json!([use_of("Button", "B1", 0.0, 0.0, None, true, button_layers("Go!", (0, 0, 255)))]);
+    // A use without layers of its own shows the main's, not the stored definition's.
+    let layers = json!([
+        use_of("Button", "B1", 0.0, 0.0, None, true, button_layers("Go!", (0, 0, 255))),
+        use_of("Bare", "B1", 200.0, 0.0, None, false, json!([])),
+    ]);
     let (doc, _) = import(&file(layers, json!([button(json!([]))])), "Kit").unwrap();
     let main = doc.nodes().find(|n| matches!(n.kind, NodeKind::Component { .. })).unwrap();
     assert_eq!(chars(inside(&doc, main, "Label")), "Go!");
+    let (bare, bare_main) = instance(&doc, "Bare");
+    assert_eq!(bare_main.id, main.id);
+    assert_eq!(chars(inside(&doc, bare, "Label")), "Go!");
 
     // A main showing its hover state: that variant holds the main's layers and stays in place.
     let states = json!([
         {"id": "s-default", "name": "Default", "group": {"children": button_layers("Go", (0, 0, 255))}},
         {"id": "s-hover", "name": "Hover", "group": {"children": button_layers("Go", (255, 0, 0))}},
     ]);
-    let layers = json!([use_of("Button", "B1", 50.0, 60.0, Some("s-hover"), true, button_layers("Hovering", (255, 0, 0)))]);
-    let (doc, _) = import(&file(layers, json!([button(states)])), "Kit").unwrap();
+    let layers = json!([
+        use_of("Button", "B1", 50.0, 60.0, Some("s-hover"), true, button_layers("Hovering", (255, 0, 0))),
+        use_of("Bare hover", "B1", 300.0, 60.0, Some("s-hover"), false, json!([])),
+        use_of("Bare default", "B1", 300.0, 200.0, Some("s-default"), false, json!([])),
+    ]);
+    let (doc, _) = import(&file(layers, json!([button(states.clone())])), "Kit").unwrap();
     let hover = doc.nodes().find(|n| n.name == "State=Hover").unwrap();
     let default = doc.nodes().find(|n| n.name == "State=Default").unwrap();
     assert_eq!(chars(inside(&doc, hover, "Label")), "Hovering");
     assert_eq!(chars(inside(&doc, default, "Label")), "Go");
     let (home, at) = (origin(&doc, all(&doc, "Home")[0]), origin(&doc, hover));
     assert!((at.x - home.x - 50.0).abs() < 1e-6 && (at.y - home.y - 60.0).abs() < 1e-6, "{at:?}");
+    let (bare, main) = instance(&doc, "Bare hover");
+    assert_eq!((main.id, chars(inside(&doc, bare, "Label"))), (hover.id, "Hovering"));
+    let (bare, main) = instance(&doc, "Bare default");
+    assert_eq!((main.id, chars(inside(&doc, bare, "Label"))), (default.id, "Go"));
+
+    // A main showing a state its component doesn't have stays a group; the set is built from
+    // the stored states on a page of its own.
+    let layers = json!([use_of("Button", "B1", 0.0, 0.0, Some("s-gone"), true, button_layers("Odd", (1, 1, 1)))]);
+    let (doc, warnings) = import(&file(layers, json!([button(states)])), "Kit").unwrap();
+    assert!(matches!(all(&doc, "Button").iter().find(|n| n.parent != Some(doc.pages[1])).unwrap().kind, NodeKind::Group));
+    let set = doc.nodes().find(|n| matches!(n.kind, NodeKind::ComponentSet { .. })).unwrap();
+    assert_eq!(set.parent, Some(doc.pages[1]));
+    assert!(!doc.subtree(set.id).into_iter().filter_map(|i| doc.node(i)).any(|n| matches!(&n.kind, NodeKind::Text(t) if t.characters == "Odd")));
+    assert!(warnings.iter().any(|w| w.contains("state")), "{warnings:?}");
+}
+
+#[test]
+fn a_state_named_on_a_component_without_states_is_a_group() {
+    let layers = json!([
+        use_of("Named", "B1", 0.0, 0.0, Some("s-what"), false, button_layers("Go", (0, 0, 255))),
+        use_of("Bare named", "B1", 100.0, 0.0, Some("s-what"), false, json!([])),
+    ]);
+    let (doc, warnings) = import(&file(layers, json!([button(json!([]))])), "Kit").unwrap();
+    assert!(matches!(all(&doc, "Named")[0].kind, NodeKind::Group));
+    assert!(all(&doc, "Bare named").is_empty(), "nothing of its own to keep");
+    assert!(warnings.iter().any(|w| w.contains("state")), "{warnings:?}");
+    // The component's own state is known.
+    let mut def = button(json!([]));
+    def["meta"]["ux"]["stateId"] = json!("s-own");
+    let layers = json!([use_of("Own", "B1", 0.0, 0.0, Some("s-own"), false, json!([]))]);
+    let (doc, _) = import(&file(layers, json!([def])), "Kit").unwrap();
+    instance(&doc, "Own");
 }
 
 #[test]

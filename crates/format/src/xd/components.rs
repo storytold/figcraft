@@ -12,8 +12,8 @@
 //! A definition becomes a component; one with two or more states a component set whose variants
 //! are its states (`State=<name>`). It goes where its main sits on the canvas, holding the main's
 //! own layers (for the state it shows), else on a page of its own. Every other use becomes an
-//! instance of the variant for its state, keeping its own layers, so what it overrides stays; the
-//! editor then links its layers to the main's by name. A use whose definition or state isn't in
+//! instance of the variant for its state, keeping its own layers, so what it overrides stays (a
+//! use without layers shows its main's); the editor then links its layers to the main's by name. A use whose definition or state isn't in
 //! the file, or nested more than [`MAX_NESTING`] components deep, is a plain group, with a note.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,6 +37,8 @@ const MAX_NESTING: usize = 32;
 #[derive(Default)]
 pub(super) struct Components<'a> {
     defs: BTreeMap<String, &'a Value>,
+    /// The main on the canvas of each definition that has one (showing a state it has).
+    canvas: BTreeMap<String, &'a Value>,
     /// REST ids of each definition's main (`""`) or variant (a state id), given out on first use.
     ids: BTreeMap<(String, String), String>,
     /// Definitions whose main was built, and those being built (a use inside its own definition).
@@ -60,6 +62,11 @@ impl<'a> Components<'a> {
                 && let Some(id) = use_of(l)
             {
                 c.add(id, l);
+                if let Some(&def) = c.defs.get(id)
+                    && requested_state(def, l).is_some()
+                {
+                    c.canvas.entry(id.to_string()).or_insert(l);
+                }
             }
             if depth < MAX_DEPTH {
                 for k in ["group", "artboard", "syncRef"] {
@@ -74,6 +81,23 @@ impl<'a> Components<'a> {
     fn add(&mut self, id: &str, def: &'a Value) {
         if self.defs.len() < MAX_DEFS && !content(def).is_empty() {
             self.defs.entry(id.to_string()).or_insert(def);
+        }
+    }
+
+    /// What definition `sid` (`def`) shows in `state` (an index into [`states`], `None` without
+    /// states): the main on the canvas's own layers when it shows that state, else the state's,
+    /// else the definition's. Mains and uses without layers of their own both show this, so a
+    /// use differs from its main only where the file says it does.
+    fn layers_for(&self, sid: &str, def: &'a Value, state: Option<usize>) -> &'a [Value] {
+        if let Some(&c) = self.canvas.get(sid)
+            && requested_state(def, c) == Some(state)
+            && !content(c).is_empty()
+        {
+            return content(c);
+        }
+        match state.and_then(|i| states(def).get(i)) {
+            Some(s) => non_empty(content(s), content(def)),
+            None => content(def),
         }
     }
 
@@ -92,6 +116,23 @@ fn states(def: &Value) -> &[Value] {
 
 fn state_id(s: &Value) -> Option<&str> {
     str_of(s, "id").filter(|i| !i.is_empty())
+}
+
+/// The state use `j` of `def` shows: `Some(None)` for a component without states, `Some(Some(i))`
+/// for state `i` of [`states`] (the first when it names none), and `None` when it names a state
+/// the component doesn't have. A component without states knows only the one state it lists, or
+/// its own `stateId`.
+fn requested_state(def: &Value, j: &Value) -> Option<Option<usize>> {
+    let states = states(def);
+    let Some(w) = ux(j).and_then(|u| str_of(u, "stateId")).filter(|w| !w.is_empty()) else {
+        return Some((!states.is_empty()).then_some(0));
+    };
+    if let Some(i) = states.iter().position(|s| state_id(s) == Some(w)) {
+        return Some(Some(i));
+    }
+    let listed = ux(def).map_or(&[][..], |u| list(u, "states"));
+    let own = ux(def).and_then(|u| str_of(u, "stateId")) == Some(w);
+    (states.is_empty() && (own || listed.iter().take(MAX_STATES).any(|s| state_id(s) == Some(w)))).then_some(None)
 }
 
 /// The layers a definition or state holds.
@@ -159,29 +200,23 @@ impl<'a> Cx<'a> {
             self.warn("components whose definition isn't in the file were imported as groups");
             return self.group(j, m);
         };
-        if is_master(j) && !self.components.built.contains(sid) {
-            return self.main(sid, def, m, Some(j));
-        }
-        let states = states(def);
-        let wanted = ux(j).and_then(|u| str_of(u, "stateId"));
-        let state = match wanted {
-            _ if states.is_empty() => None,
-            Some(w) => match states.iter().find(|s| state_id(s) == Some(w)) {
-                Some(s) => Some(s),
-                None => {
-                    self.warn("component uses showing a state the component doesn't have were imported as groups");
-                    return self.group(j, m);
-                }
-            },
-            None => states.first(),
+        // A use (the main on the canvas too) naming a state the component doesn't have would link
+        // its layers to another state: it stays as it is, a group.
+        let Some(state) = requested_state(def, j) else {
+            self.warn("component uses showing a state the component doesn't have were imported as groups");
+            return self.group(j, m);
         };
+        let is_main = self.components.canvas.get(sid).is_some_and(|c| std::ptr::eq(*c, j));
+        if is_main && !self.components.built.contains(sid) {
+            return self.main(sid, def, m);
+        }
         let own = content(j);
-        let layers = if own.is_empty() { state.map_or_else(|| content(def), |s| non_empty(content(s), content(def))) } else { own };
+        let layers = if own.is_empty() { self.components.layers_for(sid, def, state) } else { own };
         if own.is_empty() && self.components.chain.iter().any(|c| c == sid) {
             self.warn("components that contain themselves were left out where they repeat");
             return None;
         }
-        let main = match state.and_then(state_id) {
+        let main = match state.and_then(|i| states(def).get(i)).and_then(state_id) {
             Some(s) => self.main_id(sid, s),
             None => self.main_id(sid, ""),
         };
@@ -193,22 +228,22 @@ impl<'a> Cx<'a> {
         Some(o)
     }
 
-    /// Definition `sid`'s main at `m`: a component, or a component set of its states. `canvas`: the
-    /// main on the canvas, whose own layers are what the component (or the state it shows) holds.
-    fn main(&mut self, sid: &str, def: &Value, m: Affine, canvas: Option<&Value>) -> Option<Map<String, Value>> {
+    /// Definition `sid`'s main at `m`: a component, or a component set of its states, each holding
+    /// what [`Components::layers_for`] gives.
+    fn main(&mut self, sid: &str, def: &'a Value, m: Affine) -> Option<Map<String, Value>> {
         self.components.built.insert(sid.to_string());
         self.components.chain.push(sid.to_string());
-        let out = self.main_inner(sid, def, m, canvas);
+        let out = self.main_inner(sid, def, m);
         self.components.chain.pop();
         out
     }
 
-    fn main_inner(&mut self, sid: &str, def: &Value, m: Affine, canvas: Option<&Value>) -> Option<Map<String, Value>> {
+    fn main_inner(&mut self, sid: &str, def: &'a Value, m: Affine) -> Option<Map<String, Value>> {
         let name = str_of(def, "name").map(clip);
         let states = states(def);
-        let own = canvas.map_or(&[][..], content);
         if states.is_empty() {
-            let mut o = self.boxed("COMPONENT", non_empty(own, content(def)), m)?;
+            let layers = self.components.layers_for(sid, def, None);
+            let mut o = self.boxed("COMPONENT", layers, m)?;
             o.insert("id".into(), self.main_id(sid, "").into());
             if let Some(n) = name {
                 o.insert("name".into(), n.into());
@@ -218,16 +253,15 @@ impl<'a> Cx<'a> {
         let mut variants = Vec::new();
         let mut taken = BTreeSet::new();
         let (mut x, mut h) = (0.0_f64, 0.0_f64);
-        // The state the main on the canvas shows (the default when it names none it has).
-        let wanted = canvas.and_then(ux).and_then(|u| str_of(u, "stateId"));
-        let shown = wanted.and_then(|w| states.iter().position(|s| state_id(s) == Some(w))).unwrap_or(0);
+        // The state the main on the canvas shows (checked when it was found), else the default.
+        let shown = self.components.canvas.get(sid).and_then(|c| requested_state(def, c)).flatten().unwrap_or(0);
         let (mut origin, mut fallback) = (None, None);
         for (i, s) in states.iter().enumerate() {
             let Some(st) = state_id(s) else {
                 self.warn("component states without an id were skipped");
                 continue;
             };
-            let layers = if i == shown { non_empty(own, non_empty(content(s), content(def))) } else { non_empty(content(s), content(def)) };
+            let layers = self.components.layers_for(sid, def, Some(i));
             let Some(mut v) = self.boxed("COMPONENT", layers, Affine::IDENTITY) else { continue };
             let (vw, vh) = size_of(&v);
             // The set sits so the shown state's layers stay where they were (else the first's).
@@ -272,7 +306,7 @@ impl<'a> Cx<'a> {
         let mut kids = Vec::new();
         for sid in self.components.unbuilt() {
             let Some(&def) = self.components.defs.get(&sid) else { continue };
-            let Some(mut main) = self.main(&sid, def, Affine::IDENTITY, None) else { continue };
+            let Some(mut main) = self.main(&sid, def, Affine::IDENTITY) else { continue };
             main.insert("relativeTransform".into(), super::rows(Affine::translate((x, 0.0))));
             main.entry("id").or_insert_with(|| self.id().into());
             x += size_of(&main).0 + GAP;
