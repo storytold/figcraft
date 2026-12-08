@@ -148,8 +148,8 @@ fn after_delays_follow_their_link_once_the_screen_has_shown() {
     let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
     let html = html_of(&r);
     let (splash, home) = (screen(&html, 0), screen(&html, 1));
-    assert!(splash.contains("<a hidden data-after=\"1500\" href=\"#s1\" data-t="), "the delay's link plays its transition: {splash}");
-    assert!(!r["warnings"].to_string().contains("transitions"), "{}", r["warnings"]);
+    assert!(splash.contains("<a hidden data-after=\"1500\" href=\"#s1\">"), "the delay's link changes screens instantly: {splash}");
+    assert!(r["warnings"].to_string().contains("transitions after a delay"), "{}", r["warnings"]);
     assert!(home.contains("<a hidden data-after=\"3000\" href=\"javascript:if(history.state)history.back()\">"), "a layer's delay counts too");
     assert!(home.contains("data-after=\"9000\" href=\"https://example.com/x\" target=\"_blank\""), "open link in a new tab");
     assert_eq!(splash.matches("<a ").count(), 1, "a delay alone makes no click area");
@@ -238,7 +238,7 @@ const step = (to, k) => { advance(to); snap(k); };
 const tap = (id, label) => { sections.find(s => s.id === id).anchors.find(a => a.label === label).click(); };
 // The tab leaves for another page until `to`, then the browser brings this one back from its
 // cache: the page's timers stand still meanwhile, and those still set run on return.
-const away = to => { pageListeners.pagehide.forEach(f => f({ persisted: true })); now = to; pageListeners.pageshow.forEach(f => f({ persisted: true })); };
+const away = to => { pageListeners.pagehide.forEach(f => f({ persisted: true })); out.timersWhileAway = timers.length; now = to; pageListeners.pageshow.forEach(f => f({ persisted: true })); };
 "##;
 
 /// What the page's script did in `scenario` (see `PAGE_HARNESS`), or `None` without Node.js.
@@ -343,6 +343,7 @@ fn coming_back_from_a_link_in_the_same_tab_counts_the_delay_again() {
     let scenario = "advance(500); tap('s0', 'Leave'); away(5000); step(5000, 'returned'); step(5999, 'beforeDue'); step(6000, 'due');";
     let Some(r) = play(&html, scenario) else { return };
 
+    assert_eq!(r["timersWhileAway"], 0, "leaving the page cancels the delay");
     assert_eq!(r["returned"]["hash"], "", "the delay didn't run out while the viewer was away");
     assert_eq!(r["beforeDue"]["hash"], "", "it counts from the return");
     assert_eq!(r["due"]["hash"], "#s2");

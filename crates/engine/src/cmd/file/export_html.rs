@@ -33,8 +33,8 @@ const MAX_SIDE: f64 = 8192.0;
 /// Following a link cancels them at once (`stop`), and a timer only acts while its own screen
 /// still shows and no screen change came in between (`g`), so a timer due in the same moment
 /// can't follow a link of the screen that just went away. Long delays wait in steps the browser's
-/// timer can hold. A delayed link is followed as a click on it, so a screen link plays its
-/// transition. A new tab the browser blocks without a click shows the link instead, for the viewer
+/// timer can hold. A delayed link is followed as a click on it, and changes screens
+/// instantly (it carries no transition). A new tab the browser blocks without a click shows the link instead, for the viewer
 /// to click. A history entry the script didn't arm itself (`on` holds the one it did, none after a
 /// cancel) arms its screen when it shows, also when it shows the same screen as the last, as the
 /// start screen's entries with and without a fragment do. Leaving the page (a link in the same
@@ -212,6 +212,11 @@ fn delayed_links(doc: &Document, frame: NodeId, index: &HashMap<NodeId, usize>, 
         let Some(n) = doc.node(node) else { continue };
         for it in &n.interactions {
             let Trigger::AfterDelay { ms } = it.trigger else { continue };
+            // A delay changes screens instantly.
+            if it.transition != Transition::Instant {
+                left_out.insert("transitions after a delay (screens change instantly)".into());
+            }
+            let it = &Interaction { transition: Transition::Instant, ..it.clone() };
             let mut link = None;
             for a in &it.actions {
                 match (&link, action_link(doc, it, a, index, left_out)) {
