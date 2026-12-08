@@ -337,11 +337,22 @@ fn painted_shapes(u: &mut Ui) -> Vec<egui::Shape> {
 /// edge, and its rectangle.
 fn text_span(u: &Ui, shapes: &[egui::Shape], s: &str) -> (f32, egui::Rect) {
     let (left, right) = assets_panel(u);
-    let (_, p, size) = crate::live_tests::texts(shapes)
-        .into_iter()
-        .find(|(t, p, _)| t == s && (left..=right).contains(&p.x))
-        .unwrap_or_else(|| panic!("no text {s:?} in the panel"));
-    let r = egui::Rect::from_min_size(p, size);
+    text_where(u, shapes, s, |t, r| t == s && (left..=right).contains(&r.min.x))
+}
+
+/// Where the first text `pick` accepts (given its text and rectangle) starts, measured from the
+/// left panel's start edge, and its rectangle; `s` names it when there is none. The rectangle is
+/// where the text shows, also for a right-aligned wrapped label, which hangs left of its position.
+fn text_where(u: &Ui, shapes: &[egui::Shape], s: &str, pick: impl Fn(&str, egui::Rect) -> bool) -> (f32, egui::Rect) {
+    let r = shapes
+        .iter()
+        .filter_map(|s| match s {
+            egui::Shape::Text(t) => Some((t.galley.text(), t.galley.rect.translate(t.pos.to_vec2()))),
+            _ => None,
+        })
+        .find(|(t, r)| pick(t, *r))
+        .unwrap_or_else(|| panic!("no text {s:?} in the panel"))
+        .1;
     (from_start(u, if u.app.ui.mirrored { r.max.x } else { r.min.x }), r)
 }
 
@@ -503,6 +514,151 @@ fn mirrored_assets_rows_end_on_the_left() {
     assert!(placed[0].4 > placed[0].2 + 100.0, "Remove at the row's end, Back at the header's start: {:?}", placed[0]);
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_dir(&dir);
+}
+
+/// A file with a saved version "Kickoff" and a branch "Experiment", its version history showing
+/// in the left panel (where the Assets panel is, see [`assets_panel`]), mirrored or not; and the
+/// version's id.
+fn versions_ui(mirrored: bool) -> (Ui, String) {
+    let mut s = Session::new();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40, "height": 40})).unwrap();
+    let v = s.execute("file.saveVersion", &json!({"name": "Kickoff"})).unwrap()["id"].as_str().unwrap().to_string();
+    s.execute("branch.create", &json!({"name": "Experiment"})).unwrap();
+    s.execute("doc.switch", &json!({"index": 0})).unwrap();
+    let mut u = Ui::new(s);
+    crate::versions::open(&mut u.app);
+    u.app.ui.mirrored = mirrored;
+    u.frame(vec![]);
+    u.frame(vec![]);
+    (u, v)
+}
+
+/// Where the first text starting with `s` painted in the version history (below its title)
+/// starts, measured from the panel's start edge, and its rectangle.
+fn history_text(u: &Ui, shapes: &[egui::Shape], s: &str) -> (f32, egui::Rect) {
+    let (left, right) = assets_panel(u);
+    let (_, title) = text_span(u, shapes, "Version history");
+    text_where(u, shapes, s, |t, r| t.starts_with(s) && r.min.y > title.max.y && r.min.x >= left && r.max.x <= right)
+}
+
+/// Positions in the version history, each measured from the panel's start edge.
+#[derive(Debug, PartialEq)]
+struct VersionsLayout {
+    title: f32,
+    branch_name: f32,
+    branch_state: f32,
+    current: f32,
+    version_name: f32,
+    version_time: f32,
+    version_menu: f32,
+}
+
+fn versions_layout(u: &mut Ui, version: &str) -> VersionsLayout {
+    let shapes = painted_shapes(u);
+    let (title, _) = text_span(u, &shapes, "Version history");
+    let (version_name, name) = history_text(u, &shapes, "Kickoff");
+    // Hovered, the row shows its More button.
+    u.frame(vec![egui::Event::PointerMoved(name.center())]);
+    let shapes = painted_shapes(u);
+    let time = crate::comments::ago_long(u.app.session.ds().unwrap().versions[0].time);
+    let more = u.ctx.read_response(egui::Id::unique(("version_more", version))).expect("the version's More button").rect;
+    VersionsLayout {
+        title,
+        branch_name: history_text(u, &shapes, "Experiment").0,
+        branch_state: history_text(u, &shapes, "Active").0,
+        current: history_text(u, &shapes, "Current version").0,
+        version_name,
+        version_time: history_text(u, &shapes, &time).0,
+        version_menu: from_start(u, more.center().x),
+    }
+}
+
+/// The version history mirrors: the title, the branches' names and states, the timeline's rows
+/// (names and times) run from the panel's right end and each row's More button is at its left
+/// end, each as far from the start edge as in English; the row's menu reads from the right.
+#[test]
+fn the_version_history_mirrors_from_its_right_end() {
+    let mut placed = Vec::new();
+    for mirrored in [false, true] {
+        let (mut u, version) = versions_ui(mirrored);
+        let layout = versions_layout(&mut u, &version);
+        assert!(layout.version_menu > layout.version_name + 100.0, "mirrored: {mirrored}, the menu at the row's end: {layout:?}");
+        // The More menu's items start at the same edge: the left, or the right when mirrored.
+        let more = u.ctx.read_response(egui::Id::unique(("version_more", version.as_str()))).unwrap().rect;
+        u.button(more.center(), true);
+        u.button(more.center(), false);
+        u.frame(vec![]);
+        let shapes = painted_shapes(&mut u);
+        let item = |s: &str| {
+            let (_, p, size) = crate::live_tests::texts(&shapes).into_iter().find(|(t, _, _)| t == s).unwrap_or_else(|| panic!("no menu item {s:?}"));
+            egui::Rect::from_min_size(p, size)
+        };
+        let (restore, rename) = (item("Restore this version"), item("Rename"));
+        let (shared, other) = if mirrored {
+            ((restore.max.x - rename.max.x).abs(), rename.min.x - restore.min.x)
+        } else {
+            ((restore.min.x - rename.min.x).abs(), restore.max.x - rename.max.x)
+        };
+        assert!(shared < 0.5, "mirrored: {mirrored}, the items line up at the menu's start: {restore:?}, {rename:?}");
+        assert!(other > 10.0, "mirrored: {mirrored}, the longer item reaches further toward the end");
+        placed.push(layout);
+    }
+    assert_eq!(placed[1], placed[0], "mirrored, each as far from the right edge as it is from the left in English");
+}
+
+/// Where the version history's forms, buttons and folded lines are, each measured from the panel's
+/// start edge: the empty history's note, the folded autosaves' line, the save form's Save and
+/// Cancel, the delete confirmation's text, Delete and Cancel, and the new branch form's Create.
+fn version_forms_layout(mirrored: bool) -> Vec<f32> {
+    use egui::accesskit::Role;
+    let button = |u: &mut Ui, label: &str| {
+        let at = crate::panel_width_tests::control(u, Role::Button, label).unwrap_or_else(|| panic!("no {label} button"));
+        from_start(u, at.x)
+    };
+    let mut s = Session::new();
+    let mut u = Ui::new(Session::new());
+    crate::versions::open(&mut u.app);
+    u.app.ui.mirrored = mirrored;
+    u.frame(vec![]);
+    let shapes = painted_shapes(&mut u);
+    let mut placed = vec![history_text(&u, &shapes, "No saved versions").0];
+
+    // Two autosaves, folded into one line, under a named version.
+    for x in [0, 100] {
+        s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 40, "height": 40})).unwrap();
+        s.execute("version.autosave", &json!({})).unwrap();
+    }
+    let v = s.execute("file.saveVersion", &json!({"name": "Kickoff"})).unwrap()["id"].as_str().unwrap().to_string();
+    u = Ui::new(s);
+    crate::versions::open(&mut u.app);
+    u.app.ui.mirrored = mirrored;
+    u.frame(vec![]);
+    let shapes = painted_shapes(&mut u);
+    placed.push(history_text(&u, &shapes, "2 autosave versions").0);
+
+    crate::versions::start_save(&mut u.app);
+    placed.extend([button(&mut u, "Save"), button(&mut u, "Cancel")]);
+
+    u.app.ui.versions.form = None;
+    u.app.ui.versions.confirm_delete = Some(v);
+    let shapes = painted_shapes(&mut u);
+    placed.extend([history_text(&u, &shapes, "Delete “Kickoff”").0, button(&mut u, "Delete"), button(&mut u, "Cancel")]);
+
+    crate::versions::start_branch(&mut u.app);
+    placed.push(button(&mut u, "Create"));
+    placed
+}
+
+/// The version history's forms mirror with its rows: the empty history's note and the folded
+/// autosaves start at the panel's right end, and the forms' buttons are at their rows' left end,
+/// each as far from the right edge as in English.
+#[test]
+fn the_version_history_forms_mirror_from_its_right_end() {
+    let (ltr, rtl) = (version_forms_layout(false), version_forms_layout(true));
+    assert!(ltr[2] > ltr[3], "the primary button at the row's end, Cancel before it: {ltr:?}");
+    for (a, b) in ltr.iter().zip(&rtl) {
+        assert!((a - b).abs() < 1.0, "mirrored, each as far from the right edge as from the left in English: {ltr:?}, {rtl:?}");
+    }
 }
 
 /// A file with a red rectangle selected and one recent colour; with `image`, an image fill over
