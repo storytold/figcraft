@@ -84,13 +84,16 @@ impl Session {
     }
 
     /// The running command is the agent's: it is at work, on what it just edited or selected
-    /// (else on what it worked on before in the same file, unless it went to another page).
+    /// (else on what it worked on before in the same file). A command that ended on another page
+    /// (a batch that edits and then goes elsewhere) works where it went: only the layers it
+    /// touched on that page count, and nothing from the page it left.
     pub(crate) fn note_agent(&mut self, before: Option<Before>) {
         let (Some(name), Ok(ds)) = (self.agent.clone(), self.ds()) else { return };
         let (uid, page) = (ds.uid, ds.page);
         let before = before.filter(|b| b.0 == uid);
         let moved = before.as_ref().is_some_and(|b| b.3 != page);
         let now = before.and_then(|(_, doc, sel, _)| touched(&doc, &ds.doc, &sel, &ds.selection));
+        let now = if moved { Some(now.unwrap_or_default().into_iter().filter(|n| ds.doc.page_of(*n) == Some(page)).collect()) } else { now };
         let kept = self.agent_presence.take().filter(|p| p.doc == uid && p.name == name && !moved).map(|p| p.layers);
         let layers = now.or(kept).unwrap_or_default();
         self.agent_presence = Some(AgentPresence { name, doc: uid, layers, at: Instant::now() });

@@ -190,6 +190,28 @@ fn following_never_takes_the_agent_back_to_a_page_it_left() {
 }
 
 #[test]
+fn a_batch_that_edits_then_goes_to_another_page_is_followed_there() {
+    let mut s = Session::new();
+    let other = id(&s.execute("page.add", &json!({"name": "Other"})).unwrap());
+    s.execute("view.prevPage", &json!({})).unwrap();
+    let left = s.ds().unwrap().page;
+    let a = json!({"x": 0, "y": 0, "width": 40, "height": 40, "select": false});
+    s.execute_as(Some("Claude"), "shape.rectangle", &a).unwrap();
+    s.execute("agent.follow", &json!({"on": true})).unwrap();
+    // One batch: a layer on this page, then the other page.
+    let batch = json!({"commands": [
+        {"command": "shape.rectangle", "params": a},
+        {"command": "view.nextPage", "params": {}},
+    ]});
+    s.execute_as(Some("Claude"), "command.batch", &batch).unwrap();
+    assert_eq!(s.ds().unwrap().page, other, "the page the batch went to, not the one it left");
+    let next = id(&s.execute_as(Some("Claude"), "shape.rectangle", &a).unwrap());
+    assert_eq!(s.ds().unwrap().doc.page_of(next), Some(other));
+    assert_ne!(other, left);
+    assert!(s.agent_following());
+}
+
+#[test]
 fn another_agent_at_work_ends_following_the_first() {
     let mut s = Session::new();
     rect(&mut s, Some("Claude"), 0);
