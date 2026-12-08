@@ -118,8 +118,9 @@ fn a_three_level_map_is_one_native_mind_map() {
         assert_eq!(c.routing, Routing::Curved);
         assert!(matches!((c.from, c.to), (End::Node { side: Side::Right, .. }, End::Node { side: Side::Left, .. })), "growing right");
     }
-    let connectors = doc.nodes().filter(|n| matches!(n.board, Some(BoardItem::Connector(_)))).count();
-    assert_eq!(connectors, 5, "the file's line between Plan and Design gave way to its branch");
+    let others: Vec<&Node> = doc.nodes().filter(|n| matches!(&n.board, Some(BoardItem::Connector(c)) if !c.branch)).collect();
+    assert_eq!(others.len(), 1, "the file's line between Plan and Design stays a connector of its own");
+    assert_eq!(others[0].name, "Line");
     // Siblings in the file's order, not where they were drawn.
     assert!(middle_y(&doc, build) < middle_y(&doc, design));
     assert!(middle_y(&doc, id("Sketch")) < middle_y(&doc, id("Review")));
@@ -130,7 +131,8 @@ fn a_three_level_map_is_one_native_mind_map() {
     assert_eq!(text(design).kind.text().unwrap().style.font_size, 16.0);
     assert_eq!(doc.world_bounds(plan).unwrap().origin(), figcraft_doc::geom::Point::new(100.0, 100.0), "the first node stays");
     assert!(warnings.iter().any(|w| w.starts_with("mind maps take FigCraft's")), "{warnings:?}");
-    assert!(!warnings.iter().any(|w| w.contains("connector layers") || w.contains("unknown board item")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w == "connectors between mind map nodes stay connectors of their own beside the branches"), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("unknown board item")), "{warnings:?}");
 }
 
 /// The first node's children on both sides make a map on both sides, the nodes under each following
@@ -267,35 +269,65 @@ fn a_node_holding_more_than_its_text_keeps_its_map_as_it_was() {
     assert_eq!(parent_of(&doc, topic_node(&doc, "Inner").id), Some(topic_node(&doc, "Root").id));
 }
 
-/// A connector between `from` and `to`, with a label when `label` is given.
-fn line(id: u64, from: u64, to: u64, label: Option<&str>) -> Kv<'static> {
+/// A connector `name` from `from` to `to`, at `position` among the page's layers, with `more`
+/// fields.
+fn line(id: u64, name: &str, position: &str, (from, to): (u64, u64), mut more: Vec<(&'static str, Kv<'static>)>) -> Kv<'static> {
     let on = |node| o(vec![("endpointNodeID", g(node)), ("magnet", e("AUTO"))]);
-    let mut more = vec![
-        ("strokePaints", arr(vec![solid(0.0, 0.0, 0.0)])),
-        ("connectorStart", on(from)),
-        ("connectorEnd", on(to)),
-        ("connectorLineStyle", e("CURVED")),
-    ];
-    if let Some(label) = label {
-        more.push(("textData", o(vec![("characters", s(label))])));
-    }
-    node(id, Some((1, "+")), "CONNECTOR", "Line", more)
+    more.extend([("connectorStart", on(from)), ("connectorEnd", on(to)), ("connectorLineStyle", e("CURVED"))]);
+    node(id, Some((1, position)), "CONNECTOR", name, more)
 }
 
-/// Only the first unlabelled connector from a parent to its child gives way to the branch: a
-/// labelled one, one more beside it and one the other way round stay connectors, the label kept,
-/// with a note.
+/// Nothing in a connector's record says it is a map's branch: every connector between two nodes
+/// stays as it is beside the branch, an unlabelled red dashed arrow drawn before a plain line from
+/// the parent to the child included, with its ends, dashes and colour; a labelled one keeps its
+/// label. One note counts them.
 #[test]
-fn only_a_plain_connector_from_parent_to_child_gives_way_to_its_branch() {
+fn connectors_between_nodes_stay_as_they_are_beside_the_branches() {
     let mut layers = three_levels();
-    layers.extend([line(21, 10, 11, Some("depends on")), line(22, 10, 11, None), line(23, 12, 10, None)]);
+    layers.extend([
+        line(
+            21,
+            "Arrow",
+            "*",
+            (10, 12),
+            vec![
+                ("strokePaints", arr(vec![solid(1.0, 0.0, 0.0)])),
+                ("strokeWeight", f(3.0)),
+                ("connectorEndCap", e("ARROW_LINES")),
+                ("dashPattern", arr(vec![f(6.0), f(4.0)])),
+            ],
+        ),
+        line(22, "Plain", "+", (10, 12), vec![("strokePaints", arr(vec![solid(0.0, 0.0, 0.0)]))]),
+        line(
+            23,
+            "Labelled",
+            ",",
+            (12, 16),
+            vec![("strokePaints", arr(vec![solid(0.0, 0.0, 0.0)])), ("textData", o(vec![("characters", s("depends on"))]))],
+        ),
+    ]);
     let (doc, warnings) = jam(layers);
     assert_eq!(branches(&doc).len(), 5);
-    let others = doc.nodes().filter(|n| matches!(&n.board, Some(BoardItem::Connector(c)) if !c.branch)).count();
-    assert_eq!(others, 3, "the labelled, the second and the reversed connector stay");
+    let others: Vec<&Node> = doc.nodes().filter(|n| matches!(&n.board, Some(BoardItem::Connector(c)) if !c.branch)).collect();
+    assert_eq!(
+        others.len(),
+        4,
+        "the file's line, the arrow, the plain line and the labelled one all stay: {:?}",
+        others.iter().map(|n| &n.name).collect::<Vec<_>>()
+    );
+    let arrow = others.iter().find(|n| n.name == "Arrow").expect("the arrow stays");
+    let (build, plan) = (topic_node(&doc, "Build").id, topic_node(&doc, "Plan").id);
+    assert!(
+        matches!(&arrow.board, Some(BoardItem::Connector(c)) if c.from.node() == Some(plan) && c.to.node() == Some(build)),
+        "still joining Plan and Build"
+    );
+    assert_eq!(arrow.strokes[0].solid_color().map(|c| (c.r, c.g)), Some((1.0, 0.0)), "its colour kept");
+    assert_ne!(arrow.stroke.cap_end, figcraft_doc::StrokeCap::None, "its arrowhead kept");
+    assert!(!arrow.stroke.dashes.is_empty(), "its dashes kept");
+    assert!(others.iter().any(|n| n.name == "Plain"));
     let label = doc.nodes().any(|n| matches!(n.board, Some(BoardItem::Label { .. })) || n.kind.text().is_some_and(|t| t.characters == "depends on"));
     assert!(label, "the label is kept");
-    assert!(warnings.iter().any(|w| w == "connectors beside a mind map's branch stay connectors of their own (×3)"), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w == "connectors between mind map nodes stay connectors of their own beside the branches (×4)"), "{warnings:?}");
 }
 
 /// A `.fig` design file with the same records is not a board: its texts stay texts.

@@ -2,13 +2,13 @@
 //! each node but the first names its parent and its place among its siblings
 //! (`diagramParentIndex`: the parent's GUID and a fractional index, ordered as `parentIndex` orders
 //! layers). The shared mapper draws each node as the layer its record is (a text, or a frame
-//! holding its text) and a branch the file saved as a connector. This adapter makes every map whose
+//! holding its text) and any connector between them as a connector. This adapter makes every map whose
 //! nodes all sit in one parent FigCraft's own: each node a mind map node, a frame hugging its text
 //! (its characters and colour kept, in FigCraft's node text), and each branch a board connector from
 //! the parent to the child (`branch`), growing the way the first node's children lie from it: right,
-//! left, both sides, or down as an org chart when they are all below it. For each link, the first
-//! unlabelled connector the file draws from the parent to the child gives way to its branch; any
-//! other connector between them (labelled, the other way round, one more) stays, with a note. The
+//! left, both sides, or down as an org chart when they are all below it. Nothing in a connector's
+//! record says it is a map's branch, so every connector the file draws between two nodes stays as
+//! it is (its label, ends, dashes and colour kept) beside the branch, with a note. The
 //! nodes are put in their order about where FigCraft's layout puts them; the editor lays the map out
 //! exactly when the file opens. A map that can't be read (a broken tree, a node that is its own
 //! parent, a node without a text or turned, a node holding more than its text, nodes in different
@@ -22,7 +22,7 @@ use figcraft_doc::{MIND_MAX_DEPTH, MIND_MAX_NODES, MindBox, NodeId, VectorNetwor
 use serde_json::{Value, json};
 
 use super::board_items::{layer_count, size_of, solid};
-use super::{Kv, each_tree_layer, layer_origin, origin, translation, tree_layer_count, uncount, warn};
+use super::{Kv, each_tree_layer, layer_origin, origin, translation, tree_layer_count, warn};
 
 /// The first node's text size and the other nodes', their line height (percent) and letter
 /// spacing (percent of the size), as a mind map made in FigCraft has them.
@@ -131,23 +131,6 @@ fn read_maps(changes: &[Kv]) -> (Vec<Map>, usize, usize) {
     (maps, named.len().saturating_sub(reached), big)
 }
 
-/// The file's connectors that may be a branch, by the layers they run from and to: those without a
-/// label, in the file's order. A labelled one is a connector of its own.
-fn branch_lines(changes: &[Kv]) -> HashMap<(String, String), Vec<String>> {
-    let mut out: HashMap<(String, String), Vec<String>> = HashMap::new();
-    for node in changes {
-        if node.get("type").and_then(Kv::str) != Some("CONNECTOR") {
-            continue;
-        }
-        let labelled = node.get("textData").and_then(|t| t.get("characters")).and_then(Kv::str).is_some_and(|t| !t.trim().is_empty());
-        let end = |key: &str| node.get(key)?.get("endpointNodeID").and_then(origin);
-        if let (false, Some(id), Some(a), Some(b)) = (labelled, node.get("guid").and_then(origin), end("connectorStart"), end("connectorEnd")) {
-            out.entry((a, b)).or_default().push(id);
-        }
-    }
-    out
-}
-
 /// How many of the file's connectors join each two layers (either way round, labelled or not).
 fn connector_counts(changes: &[Kv]) -> HashMap<(String, String), usize> {
     let mut out = HashMap::new();
@@ -158,33 +141,6 @@ fn connector_counts(changes: &[Kv]) -> HashMap<(String, String), usize> {
         }
     }
     out
-}
-
-/// For each link of a native map (`links`: the unlabelled connectors running from its parent to its
-/// child), the first one drawn as a plain line gives way to the branch. Any other connector between
-/// the two (labelled, the other way round, or one more) stays a connector of its own. Returns how
-/// many gave way.
-fn replace_branch_lines(json: &mut Value, links: &[Vec<String>], warnings: &mut Vec<String>) -> usize {
-    if links.is_empty() {
-        return 0;
-    }
-    let by_line: HashMap<&str, usize> = links.iter().enumerate().flat_map(|(l, ids)| ids.iter().map(move |id| (id.as_str(), l))).collect();
-    let mut claimed = vec![false; links.len()];
-    let mut removed = 0;
-    each_tree_layer(json, &mut |layer| {
-        let Some(children) = layer.get_mut("children").and_then(Value::as_array_mut) else { return };
-        children.retain(|c| {
-            let Some(&l) = layer_origin(c).and_then(|o| by_line.get(o)) else { return true };
-            if c["type"] != "VECTOR" || claimed[l] {
-                return true;
-            }
-            claimed[l] = true;
-            removed += 1;
-            false
-        });
-    });
-    uncount(warnings, "connector layers import as vectors", removed);
-    removed
 }
 
 /// Make the file's mind maps native mind maps. The layers that adds come out of what is left of the
@@ -198,13 +154,10 @@ pub(super) fn native_mind_maps(msg: &Kv, json: &mut Value, warnings: &mut Vec<St
     if maps.is_empty() {
         return;
     }
-    let lines = branch_lines(changes);
     let counts = connector_counts(changes);
     let mut between = 0;
     let mut room = max_nodes.saturating_sub(tree_layer_count(json));
     let (mut done, mut native, mut damaged, mut rich, mut over) = (vec![false; maps.len()], 0, 0, 0, 0);
-    // The connectors that may be each native map's branches, by link.
-    let mut links: Vec<Vec<String>> = Vec::new();
     each_tree_layer(json, &mut |container| {
         let Some(children) = container.get_mut("children").and_then(Value::as_array_mut) else { return };
         let at: HashMap<&str, usize> = children.iter().enumerate().filter_map(|(i, c)| Some((layer_origin(c)?, i))).collect();
@@ -241,10 +194,7 @@ pub(super) fn native_mind_maps(msg: &Kv, json: &mut Value, warnings: &mut Vec<St
             for (k, parent) in map.parents.iter().enumerate() {
                 let Some(p) = parent else { continue };
                 let (a, b) = (map.nodes[*p].clone(), map.nodes[k].clone());
-                between += counts.get(&if a <= b { (a.clone(), b.clone()) } else { (b.clone(), a.clone()) }).copied().unwrap_or(0);
-                if let Some(found) = lines.get(&(a, b)) {
-                    links.push(found.clone());
-                }
+                between += counts.get(&if a <= b { (a, b) } else { (b, a) }).copied().unwrap_or(0);
             }
             native += 1;
         }
@@ -256,8 +206,7 @@ pub(super) fn native_mind_maps(msg: &Kv, json: &mut Value, warnings: &mut Vec<St
         }
     });
     damaged += done.iter().filter(|d| !**d).count();
-    let replaced = replace_branch_lines(json, &links, warnings);
-    warn("connectors beside a mind map's branch stay connectors of their own", between.saturating_sub(replaced), warnings);
+    warn("connectors between mind map nodes stay connectors of their own beside the branches", between, warnings);
     warn("mind maps whose layers are damaged or in different frames import as frames with their text", damaged, warnings);
     warn("mind maps whose nodes hold more than their text import as frames with their layers", rich, warnings);
     warn("mind maps past the file's layer limit import as frames with their layers", over, warnings);
