@@ -122,6 +122,11 @@ struct DashPiece {
     dashoffset: Option<String>,
 }
 
+/// Whether subpath `sub` closes on itself.
+fn ends_closed(sub: &BezPath) -> bool {
+    matches!(sub.elements().last(), Some(figcraft_geom::kurbo::PathEl::ClosePath))
+}
+
 /// A stroke's path as `d` values, each with its dash attributes. A dashed one takes a `<path>` for
 /// each subpath, as each fits the pattern to its own length (see
 /// [`figcraft_pathops::width::line_dashes`]), so a viewer draws what the canvas does.
@@ -132,7 +137,7 @@ fn dashed_pieces(path: BezPath, k: &figcraft_doc::StrokeProps) -> Vec<DashPiece>
     };
     let piece = |sub: BezPath| {
         let (dashes, offset) = figcraft_pathops::width::subpath_dash_layout(&sub, &pattern, k);
-        let open = !matches!(sub.elements().last(), Some(figcraft_geom::kurbo::PathEl::ClosePath));
+        let open = !ends_closed(&sub);
         let total: f64 = dashes.iter().sum();
         // An open line with no offset written starts half a dash in when it is read back (as it
         // draws without one), so one that starts on the pattern's start says so: a whole pattern
@@ -910,6 +915,12 @@ impl W<'_> {
             }
             _ => return None,
         };
+        // Dashes centred on the bends of an open subpath are written out for that subpath alone,
+        // which read back is an ordinary pattern fitted again to the line: only the outline keeps
+        // them where they are.
+        if k.dash_corners && !k.dashes.is_empty() && figcraft_geom::split_subpaths(&path).iter().any(|s| !ends_closed(s)) {
+            return None;
+        }
         let cap = match k.band_caps()[0] {
             StrokeCap::Round => Some("round"),
             StrokeCap::Square => Some("square"),

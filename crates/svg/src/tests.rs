@@ -398,6 +398,43 @@ fn a_dash_offset_survives_export_and_import() {
     }
 }
 
+/// An open path with dashes centred on its bend, sides of unequal length, draws the same after a
+/// trip through SVG: its dashes stay where they were, the one on the bend included.
+#[test]
+fn corner_centred_dashes_on_an_open_path_survive_export_and_import() {
+    let mut d = Document::new("corner dashes");
+    let p = d.first_page().unwrap();
+    let net = VectorNetwork {
+        vertices: vec![Vertex::new(0.0, 0.0), Vertex::new(173.0, 0.0), Vertex::new(173.0, 47.0)],
+        segments: vec![Segment::line(0, 1), Segment::line(1, 2)],
+        ..Default::default()
+    };
+    let n = d.create(p, NodeKind::Vector { network: net.into() }, "Bent", 20.0, 20.0, 173.0, 47.0).unwrap();
+    let node = d.get_mut(n).unwrap();
+    node.fills.clear();
+    node.strokes = vec![Paint::solid(Color::from_hex("000000").unwrap())];
+    node.stroke.align = figcraft_doc::StrokeAlign::Center;
+    (node.stroke.weight, node.stroke.dashes, node.stroke.dash_corners) = (4.0, vec![10.0, 10.0], true);
+    let svg = export_svg(&d, &[n], &SvgOptions { simplify_stroke: true, ..SvgOptions::default() }).unwrap();
+    let mut d2 = Document::new("back");
+    let p2 = d2.first_page().unwrap();
+    let f = import_svg(&mut d2, svg.as_bytes(), p2, 0.0, 0.0, "x").unwrap();
+    // The file starts where the stroke does: at the layer's left (its first dash starts on its
+    // first point) and half the weight above it. The import puts that at the page's origin.
+    assert!(d2.node(f).is_some());
+    let draw = |d: &Document, x: f64, y: f64| {
+        let v = figcraft_render::View { origin: (x - 10.0, y - 10.0), scale: 1.0, width: 220, height: 90 };
+        figcraft_render::render_view_single(d, d.first_page().unwrap(), &v, &figcraft_render::Options::default()).unwrap()
+    };
+    let (a, z) = (draw(&d, 20.0, 18.0), draw(&d2, 0.0, 0.0));
+    // The black stroke on the page's light background.
+    let dark = |px: &[u8]| px[0] < 100;
+    let inked = a.data().chunks(4).filter(|px| dark(px)).count();
+    assert!(inked > 200, "the original draws its dashes: {inked}");
+    let differ = a.data().chunks(4).zip(z.data().chunks(4)).filter(|(x, y)| dark(x) != dark(y)).count();
+    assert!(differ < inked / 50, "{differ} of {inked} pixels moved: {svg}");
+}
+
 /// The `stroke-linecap` a dashed or solid line with a round start cap and `dash_cap` writes.
 fn linecap(dashes: Vec<f64>, dash_cap: Option<figcraft_doc::StrokeCap>) -> Option<String> {
     let mut d = Document::new("dash cap");
