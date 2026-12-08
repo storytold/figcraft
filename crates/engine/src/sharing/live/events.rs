@@ -14,6 +14,15 @@ fn loop_notice(names: &str) -> String {
     format!("Components contain each other's instances ({names}): those instances stop where they would show themselves")
 }
 
+/// The page a file joined from a session opens on: the one set with `page.setOpening` (the page
+/// flagged `opening`, which syncs with the page), else the first page that isn't a divider. The
+/// page the file was saved or published on (its `current_page`) doesn't decide; files and servers
+/// from before the flag open on the first page.
+fn joined_opening_page(doc: &Document) -> Option<NodeId> {
+    let chosen = |p: &NodeId| matches!(doc.node(*p).map(|n| &n.kind), Some(figcraft_doc::NodeKind::Page { opening: true, .. }));
+    doc.pages.iter().copied().find(|p| chosen(p) && !doc.is_divider(*p)).or_else(|| doc.first_open_page())
+}
+
 /// A session that starts reconnecting forgets who's here (that comes again with the next welcome;
 /// edits wait for it), and the host's signal support until it says it reads them again (a
 /// spotlight of yours goes out again then).
@@ -463,8 +472,12 @@ impl Session {
                 (uid, Some(doc))
             }
             (Some(Role::Guest), None) => {
-                // The session's file gets a tab of its own, in front.
-                let ds = DocState::new(client.document().clone(), None);
+                // The session's file gets a tab of its own, in front, on its opening page.
+                let mut ds = DocState::new(client.document().clone(), None);
+                if let Some(page) = joined_opening_page(&ds.doc).filter(|p| *p != ds.page) {
+                    ds.page = page;
+                    ds.zoom_to_fit();
+                }
                 self.message = Some(match crate::components::cycle_text(&ds.doc) {
                     Some(names) => format!("Joined {}. {}", ds.doc.name, loop_notice(&names)),
                     None => format!("Joined {}", ds.doc.name),

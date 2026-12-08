@@ -565,6 +565,8 @@ mod live_layer_link_tests;
 #[cfg(test)]
 mod live_library_tests;
 #[cfg(test)]
+mod live_opening_page_tests;
+#[cfg(test)]
 mod live_peer_cap_tests;
 #[cfg(test)]
 mod live_share_tests;

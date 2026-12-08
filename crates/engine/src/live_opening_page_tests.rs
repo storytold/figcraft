@@ -1,0 +1,145 @@
+//! The page a file joined from a session opens on: the one set with `page.setOpening`, else the
+//! first page that isn't a divider, never just the page it was saved or published on. A link's
+//! `&node=` and a spotlight still decide over it, and nobody already in the file is moved.
+
+use figcraft_doc::{Document, NodeId, NodeKind};
+use serde_json::{Value, json};
+
+use crate::Session;
+use crate::collab_live_tests::Room;
+use crate::collab_tests::base;
+use crate::live::{Access, Event, Peer, Presence, Role, Signal};
+use crate::live_tests::{info, push, serve_as, session};
+
+const LINK: &str = "figcraft://join?host=a:1&file=f&token=t";
+
+fn ex(s: &mut Session, cmd: &str, p: Value) -> Value {
+    s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"))
+}
+
+fn id_of(v: &Value) -> NodeId {
+    NodeId(v["id"].as_u64().unwrap())
+}
+
+/// A file of three pages, the third with a layer on it, being viewed on the third:
+/// (session, pages, layer).
+fn three_pages() -> (Session, [NodeId; 3], NodeId) {
+    let mut s = Session::new();
+    let one = s.page().unwrap();
+    let two = id_of(&ex(&mut s, "page.add", json!({"name": "Two"})));
+    let three = id_of(&ex(&mut s, "page.add", json!({"name": "Three"})));
+    let layer = id_of(&ex(&mut s, "shape.rectangle", json!({"x": 5000, "y": 4000, "width": 40, "height": 30})));
+    assert_eq!(s.page().unwrap(), three);
+    (s, [one, two, three], layer)
+}
+
+/// The document a real save writes (the serializer, as publishing a saved file sends it).
+fn saved(s: &Session) -> Document {
+    let bytes = crate::cmd::file::file_bytes(s.ds().unwrap()).unwrap();
+    figcraft_format::load_bytes(&bytes).unwrap().0
+}
+
+/// Join `doc` from a server with `link`: the joiner's session, the file in a tab of its own.
+fn joined(doc: &Document, link: &str) -> Session {
+    let (mut s, script) = session();
+    let tabs = s.docs.len();
+    s.execute("collab.join", &json!({"link": link})).unwrap();
+    let (_server, id, welcome) = serve_as(doc, Access::Edit);
+    push(&script, vec![Event::Welcome { info: info(Role::Guest, id), peers: vec![] }, welcome]);
+    s.live_poll();
+    assert!(s.live().syncing());
+    assert_eq!(s.docs.len(), tabs + 1, "the joined file has a tab of its own");
+    s
+}
+
+#[test]
+fn a_file_saved_on_its_third_page_opens_on_the_first_for_a_joiner() {
+    let (s, [one, _, three], _) = three_pages();
+    let doc = saved(&s);
+    assert_eq!(doc.current_page, Some(three), "the save stamped the page being viewed");
+    let j = joined(&doc, LINK);
+    assert_eq!(j.page().unwrap(), one, "a joiner lands on the first page");
+    // Opening the saved file itself still opens where it was saved.
+    assert_eq!(Session::with_document(doc).page().unwrap(), three);
+}
+
+#[test]
+fn a_file_whose_opening_page_was_set_opens_on_it_for_a_joiner() {
+    let (mut s, [one, _, three], _) = three_pages();
+    ex(&mut s, "page.setOpening", json!({"id": three}));
+    ex(&mut s, "page.select", json!({"id": one}));
+    let doc = saved(&s);
+    let j = joined(&doc, LINK);
+    assert_eq!(j.page().unwrap(), three, "the opening page that was set");
+    // Undone, the choice is gone and joiners land on the first page again.
+    ex(&mut s, "edit.undo", json!({}));
+    ex(&mut s, "page.select", json!({"id": three}));
+    assert_eq!(joined(&saved(&s), LINK).page().unwrap(), one);
+}
+
+#[test]
+fn a_link_s_layer_still_decides_the_page() {
+    let (mut s, [one, two, three], layer) = three_pages();
+    ex(&mut s, "page.setOpening", json!({"id": two}));
+    let doc = saved(&s);
+    let j = joined(&doc, &format!("{LINK}&node={}", layer.0));
+    assert_eq!(j.page().unwrap(), three, "the named layer's page");
+    assert_eq!(j.ds().unwrap().selection, vec![layer]);
+    let j = joined(&doc, &format!("{LINK}&node={}", one.0));
+    assert_eq!(j.page().unwrap(), one, "a named page");
+}
+
+#[test]
+fn dividers_at_the_front_are_passed_over() {
+    let mut doc = Document::new("Shared");
+    let first = doc.first_page().unwrap();
+    let real = doc.add_page("Real");
+    doc.pages.retain(|p| *p != real);
+    doc.pages.insert(1, real);
+    doc.node_mut(first).unwrap().name = "---".into();
+    assert!(doc.is_divider(first));
+    doc.current_page = Some(first);
+    assert_eq!(joined(&doc, LINK).page().unwrap(), real, "the first page that isn't a divider");
+    // An opening flag on a page that became a divider since doesn't open the divider.
+    if let NodeKind::Page { opening, .. } = &mut doc.node_mut(first).unwrap().kind {
+        *opening = true;
+    }
+    assert_eq!(joined(&doc, LINK).page().unwrap(), real);
+}
+
+/// In a running session: the opening page synced to the server is where the next joiner lands,
+/// and nobody already in the file moves.
+#[test]
+fn a_synced_opening_page_is_where_the_next_joiner_lands() {
+    let mut room = Room::new(base(), 2, 11);
+    let first = room.server.document().first_open_page().unwrap();
+    let cover = id_of(&ex(room.s(0), "page.add", json!({"name": "Cover"})));
+    room.settle();
+    assert_eq!(room.server.document().current_page, Some(first));
+    assert_eq!(room.s(1).page().unwrap(), first);
+    ex(room.s(0), "page.setOpening", json!({"id": cover}));
+    room.settle();
+    room.check();
+    assert_eq!(room.s(1).page().unwrap(), first, "nobody's own page moves");
+    assert_eq!(joined(&room.server.document().clone(), LINK).page().unwrap(), cover);
+}
+
+#[test]
+fn a_spotlight_still_takes_a_joiner_to_the_presenter_s_page() {
+    let (mut s, [_, two, three], _) = three_pages();
+    ex(&mut s, "page.setOpening", json!({"id": three}));
+    let doc = saved(&s);
+    let (mut j, script) = session();
+    j.execute("collab.join", &json!({"link": LINK})).unwrap();
+    let (_server, id, welcome) = serve_as(&doc, Access::Edit);
+    let hana = Peer { client_id: id + 1, name: "Hana".into(), color: "#9747FF".into() };
+    push(&script, vec![Event::Welcome { info: info(Role::Guest, id), peers: vec![hana] }, welcome, Event::Signal(id, Signal::ready())]);
+    j.live_poll();
+    assert_eq!(j.page().unwrap(), three, "on the opening page first");
+    let viewport = Some((two, 0.0, 0.0, 600.0, 400.0));
+    push(&script, vec![Event::Signal(id + 1, Signal::spotlight(true)), Event::Presence(id + 1, Presence { viewport, ..Default::default() })]);
+    j.live_poll();
+    j.live_sync();
+    assert_eq!(j.live().follow, Some(id + 1));
+    assert_eq!(j.page().unwrap(), two, "the spotlighter's page");
+}
