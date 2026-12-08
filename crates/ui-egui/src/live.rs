@@ -442,22 +442,32 @@ pub fn chat_box(app: &mut FigApp, ctx: &egui::Context) {
 }
 
 /// While the active document's live session is disconnected: a thin strip across the top of the
-/// canvas that says so, with what can be done about it. Returns how much of the canvas it takes.
+/// canvas that says so, with what can be done about it. The same on the tab of an online file whose
+/// server couldn't be reached when the session was restored: which file, why, and Try again.
+/// Returns how much of the canvas it takes.
 pub fn connection_banner(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) -> f32 {
     const H: f32 = 30.0;
     let live = app.session.live();
-    if !app.session.docs.get(app.session.active).is_some_and(|d| crate::tabs::live_lost(app, d.uid)) {
+    let Some(uid) = app.session.docs.get(app.session.active).map(|d| d.uid).filter(|uid| crate::tabs::live_lost(app, *uid)) else {
         return 0.0;
-    }
-    let (text, retry, gone) = match &live.status {
-        Status::Failed { reason } => {
+    };
+    let unreachable = app.session.restore.unreachable(uid);
+    let (text, retry, gone) = match (unreachable, &live.status) {
+        (Some(u), _) if u.session.is_some() => (trf("Reaching {name}…", &[("name", &u.name)]), None, false),
+        (Some(u), _) => (
+            trf("Couldn't reach {name}: {reason}. Try again once its server is up.", &[("name", &u.name), ("reason", &failure_text(&u.reason))]),
+            Some(tr("Try again")),
+            false,
+        ),
+        (None, Status::Failed { reason }) => {
             (trf("Not connected: {reason}. Your work is still in this tab.", &[("reason", &failure_text(reason))]), Some(tr("Try again")), true)
         }
-        Status::Reconnecting { .. } => {
+        (None, Status::Reconnecting { .. }) => {
             (tr("Disconnected. Your edits stay here and sync when the connection returns. Reconnecting…").to_string(), Some(tr("Retry now")), false)
         }
         _ => (tr("Disconnected. Reconnecting…").to_string(), None, false),
     };
+    let rejoin = unreachable.is_some();
     let t = Tokens::get(ctx);
     let ink = text_on(t.danger);
     let (mut try_now, mut save, mut dismiss) = (false, false, false);
@@ -491,7 +501,7 @@ pub fn connection_banner(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) ->
         });
     });
     if try_now {
-        app.run("collab.reconnect", json!({}));
+        app.run(if rejoin { "session.retry" } else { "collab.reconnect" }, json!({}));
     }
     if save {
         app.save_as_dialog();

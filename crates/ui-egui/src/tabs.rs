@@ -901,9 +901,11 @@ pub fn live_mark(app: &FigApp, uid: u64) -> Option<bool> {
 }
 
 /// Document `uid` is a live session's whose connection is gone: what happens in it reaches no one.
+/// Or it is the tab of an online file whose server couldn't be reached when the session was
+/// restored.
 pub fn live_lost(app: &FigApp, uid: u64) -> bool {
     let live = app.session.live_of(uid);
-    live.disconnected() && live.doc_uid == Some(uid)
+    (live.disconnected() && live.doc_uid == Some(uid)) || app.session.restore.unreachable(uid).is_some()
 }
 
 /// The window buttons at the title bar's ends, in the desktop's order and look (`UiState::captions`): square
