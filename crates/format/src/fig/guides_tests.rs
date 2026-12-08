@@ -1,12 +1,12 @@
-//! Ruler guides in `.fig` exports: a page's and a frame's `guides`, as a synthetic file saved from
-//! Figma's web app wrote them.
+//! Ruler guides in `.fig` files: a page's and a frame's `guides`, as a synthetic file saved from
+//! Figma's web app wrote them, and read back on import.
 
 use std::collections::BTreeMap;
 
 use figcraft_doc::{Document, Guide, NodeId, NodeKind};
 
 use super::kiwi::Kv;
-use super::{Archive, decode_canvas, export};
+use super::{Archive, EXPORT_SCHEMA, decode_canvas, export, import, pack_canvas};
 
 /// A document with a page guide at `page` and a frame guide at `frame` (both vertical and
 /// horizontal), and the frame's id.
@@ -159,4 +159,123 @@ fn the_schema_numbers_the_guides() {
     let axis = def("Axis");
     assert_eq!(axis.fields.iter().find(|x| x.name == "X").unwrap().value, 0);
     assert_eq!(axis.fields.iter().find(|x| x.name == "Y").unwrap().value, 1);
+}
+
+/// `doc` written to a `.fig` file and imported again, with the import's warnings.
+fn round_trip(doc: &Document) -> (Document, Vec<String>) {
+    let (bytes, _) = export(doc, None).unwrap();
+    import(&bytes, "t").unwrap()
+}
+
+/// The guides of the layer named `name` in `doc`.
+fn guides_of<'d>(doc: &'d Document, name: &str) -> &'d [Guide] {
+    doc.nodes().find(|n| n.name == name).unwrap_or_else(|| panic!("no layer {name}")).guides()
+}
+
+#[test]
+fn page_and_frame_guides_survive_export_and_import() {
+    let page = [horizontal(120.0), vertical(120.0), vertical(-30.5)];
+    let frame = [horizontal(40.0), vertical(12.25)];
+    let (doc, _) = doc_with(&page, &frame);
+    let (back, warnings) = round_trip(&doc);
+    assert_eq!(guides_of(&back, "Page 1"), page);
+    // A frame's guides stay in its own coordinates, not moved by where the frame sits.
+    assert_eq!(guides_of(&back, "Frame 1"), frame);
+    assert!(warnings.iter().all(|w| !w.contains("ruler guides")), "{warnings:?}");
+}
+
+#[test]
+fn a_page_and_a_frame_without_guides_import_without_guides() {
+    let (doc, _) = doc_with(&[], &[]);
+    let (back, _) = round_trip(&doc);
+    assert!(guides_of(&back, "Page 1").is_empty());
+    assert!(guides_of(&back, "Frame 1").is_empty());
+}
+
+#[test]
+fn an_instance_imports_its_own_guides_over_its_mains() {
+    let instance = |d: &Document| d.nodes().find(|n| matches!(n.kind, NodeKind::Instance { .. })).unwrap().guides().to_vec();
+    let main = |d: &Document| d.nodes().find(|n| matches!(n.kind, NodeKind::Component { .. })).unwrap().guides().to_vec();
+    let (mut doc, inst) = component_and_instance();
+    // Untouched: the instance shows its main's guides, and its layer the main layer's.
+    let (back, _) = round_trip(&doc);
+    assert_eq!(main(&back), [vertical(24.0)]);
+    assert_eq!(instance(&back), [vertical(24.0)]);
+    let inner: Vec<&[Guide]> = back.nodes().filter(|n| n.name == "Inner").map(|n| n.guides()).collect();
+    assert_eq!(inner, [[vertical(7.0)], [vertical(7.0)]]);
+    // Its own guides win over the main's.
+    doc.node_mut(inst).unwrap().guides = vec![horizontal(60.0)];
+    let (back, _) = round_trip(&doc);
+    assert_eq!(instance(&back), [horizontal(60.0)]);
+    assert_eq!(main(&back), [vertical(24.0)]);
+    // Its guides removed: none, not the main's.
+    doc.node_mut(inst).unwrap().guides.clear();
+    let (back, _) = round_trip(&doc);
+    assert_eq!(instance(&back), Vec::<Guide>::new());
+    assert_eq!(main(&back), [vertical(24.0)]);
+}
+
+/// Replace field `key` of record `v` with `value`.
+fn set<'s>(v: &mut Kv<'s>, key: &'s str, value: Kv<'s>) {
+    let Kv::Object(fields) = v else { panic!("not a record") };
+    fields.retain(|(k, _)| *k != key);
+    fields.push((key, value));
+}
+
+/// A `Guide` record with the fields given.
+fn guide_kv(axis: Option<&'static str>, offset: Option<f32>) -> Kv<'static> {
+    let mut fields = Vec::new();
+    if let Some(a) = axis {
+        fields.push(("axis", Kv::Enum(a)));
+    }
+    if let Some(x) = offset {
+        fields.push(("offset", Kv::Float(x)));
+    }
+    Kv::Object(fields)
+}
+
+/// The message of `doc`'s `.fig` export with the page's `guides` replaced by `page` and the frame's by `frame`, handed
+/// to `then`.
+fn with_guides<R>(page: Vec<Kv<'static>>, frame: Vec<Kv<'static>>, then: impl FnOnce(&Kv) -> R) -> R {
+    let (doc, _) = doc_with(&[vertical(1.0)], &[vertical(1.0)]);
+    let (bytes, _) = export(&doc, None).unwrap();
+    let archive = Archive::open(&bytes).unwrap();
+    let (schema, message) = decode_canvas(&archive.canvas).unwrap();
+    let mut msg = schema.decode_message(schema.find("Message").unwrap(), &message).unwrap();
+    let Kv::Object(fields) = &mut msg else { panic!("no message") };
+    let Some((_, Kv::Array(nodes))) = fields.iter_mut().find(|(k, _)| *k == "nodeChanges") else { panic!("no nodeChanges") };
+    let (mut page, mut frame) = (Some(page), Some(frame));
+    for n in nodes.iter_mut() {
+        match n.get("type").and_then(Kv::str) {
+            Some("CANVAS") if n.get("name").and_then(Kv::str) == Some("Page 1") => set(n, "guides", Kv::Array(page.take().unwrap())),
+            Some("FRAME") => set(n, "guides", Kv::Array(frame.take().unwrap())),
+            _ => {}
+        }
+    }
+    then(&msg)
+}
+
+#[test]
+fn a_file_with_more_guides_than_a_layer_keeps_and_guides_missing_fields_opens() {
+    // Far more guides than a layer keeps on the page; guides missing their axis, their offset or both on the frame.
+    let page = (0..5000).map(|i| guide_kv(Some("Y"), Some(i as f32))).collect();
+    let frame = vec![guide_kv(None, Some(5.0)), guide_kv(Some("Y"), None), guide_kv(None, None), guide_kv(Some("X"), Some(3.0))];
+    let canvas = with_guides(page, frame, |msg| pack_canvas(EXPORT_SCHEMA, msg).unwrap());
+    let (back, warnings) = import(&canvas, "t").unwrap();
+    assert_eq!(guides_of(&back, "Frame 1"), [vertical(3.0)]);
+    let page = guides_of(&back, "Page 1");
+    assert_eq!(page.len(), 1024);
+    assert_eq!(page[..2], [horizontal(0.0), horizontal(1.0)]);
+    assert!(warnings.iter().any(|w| w.contains("ruler guides past 1024")), "{warnings:?}");
+}
+
+#[test]
+fn a_guide_whose_offset_is_not_finite_is_not_imported() {
+    // The encoder refuses such a float, so the decoded message goes to the mapping and the importer directly.
+    let page = vec![guide_kv(Some("X"), Some(f32::NAN)), guide_kv(Some("Y"), Some(-8.0))];
+    let frame = vec![guide_kv(Some("Y"), Some(f32::INFINITY)), guide_kv(Some("X"), Some(f32::NEG_INFINITY)), guide_kv(Some("X"), Some(3.0))];
+    let (json, _, _) = with_guides(page, frame, |msg| super::map::to_rest(msg, "t", 10_000));
+    let (back, _) = crate::rest::import_fig(&json, &|_| None).unwrap();
+    assert_eq!(guides_of(&back, "Page 1"), [horizontal(-8.0)]);
+    assert_eq!(guides_of(&back, "Frame 1"), [vertical(3.0)]);
 }

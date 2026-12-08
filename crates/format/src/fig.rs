@@ -92,6 +92,8 @@ pub use craft_fig::{JAM_HEADER, is_fig, kiwi};
 #[cfg(test)]
 use craft_fig::{MAX_CANVAS, chunks, network};
 pub(crate) use craft_figma_rest::style_name;
+/// The ruler guides the `.fig` mapping left on a mapped layer, for the importer.
+pub(crate) use map::layer_guides;
 
 /// Largest image member read.
 const MAX_IMAGE: u64 = figcraft_doc::ImageData::MAX_BYTES;

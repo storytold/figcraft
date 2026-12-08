@@ -507,6 +507,12 @@ impl<'a> Ctx<'a> {
         if let Some(n) = self.doc.node_mut(page).filter(|_| !modes.is_empty()) {
             n.var_modes = modes;
         }
+        // The ruler guides only the `.fig` mapping hands over.
+        if self.fig_sources.is_some()
+            && let Some(n) = self.doc.node_mut(page)
+        {
+            n.guides = crate::fig::layer_guides(c);
+        }
         if let Some(bg) = c.get("backgroundColor").and_then(props::color)
             && let Some(NodeKind::Page { background, .. }) = self.doc.node_mut(page).map(|n| &mut n.kind)
         {
@@ -583,6 +589,9 @@ impl<'a> Ctx<'a> {
         }
         n.transform = local(space.world, world);
         self.common(&mut n, j, parent_mode);
+        if self.fig_sources.is_some() {
+            n.guides = crate::fig::layer_guides(j);
+        }
         let (container, follows, mode) = (n.kind.is_container(), n.kind.bounds_follow_children(), n.layout.as_ref().map(|l| l.mode));
         if self.doc.insert(n, parent, None).is_err() {
             return;
