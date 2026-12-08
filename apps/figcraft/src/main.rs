@@ -107,6 +107,8 @@ struct App {
     nightly_notice_pending: bool,
     /// When (app clock) the screens are looked up next.
     monitors_at: f64,
+    /// The pen's reader for the main window; its pressure reaches the canvas as a touch force.
+    tablet: craft_tablet::egui::Tablet,
 }
 
 /// How often the screens are looked up, in frames drawn anyway (seconds).
@@ -188,6 +190,8 @@ impl eframe::App for App {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // First, so the pen's input is in the frame before anything reads or adds to it.
+        self.tablet.raw_input_hook(ctx, raw_input);
         // winit gives an undecorated window its caption back when it changes the window's flags
         // (maximize, restore, ...): take it off again before the frame is laid out (#1343).
         self.window_frame.run();
@@ -441,7 +445,9 @@ fn main() -> eframe::Result {
     // The preferences first: a file named on the command line opens where it was left and goes to
     // the top of the recent files, and they hold the online files a recovered document may be one of.
     let recovery = recovery::Shared::default();
-    // A pen reaches the window only through XWayland while winit has no Wayland tablet input (#1180).
+    // A pen attached at start still opens the window through XWayland (#1180), where craft-tablet's
+    // XInput2 reader gives it pressure. craft-tablet's native Wayland reader runs only with
+    // `FIGCRAFT_NATIVE_WAYLAND=1` until it has been tried with a pen on GNOME and KDE.
     #[cfg(target_os = "linux")]
     let xwayland = xwayland_pen::opens_through_xwayland();
     #[cfg(not(target_os = "linux"))]
@@ -665,6 +671,7 @@ fn main() -> eframe::Result {
             // (Fn+Ctrl+Arrow window tiling) and the live window list.
             #[cfg(target_os = "macos")]
             let native_menu = install_macos_menu(&cc.egui_ctx);
+            let tablet = craft_tablet::egui::Tablet::start(&cc.egui_ctx, cc.winit_window().cloned(), craft_tablet::egui::Options::new("figcraft"));
             Ok(Box::new(App {
                 queue,
                 control,
@@ -676,6 +683,7 @@ fn main() -> eframe::Result {
                 nightly_notice: exit_notice,
                 nightly_notice_pending,
                 monitors_at: 0.0,
+                tablet,
                 // The custom title bar's undecorated window must stay borderless, or its caption
                 // and border offset the content and the pointer on some Windows systems (#1343).
                 window_frame: window_frame::WindowFrame::new(custom_titlebar),

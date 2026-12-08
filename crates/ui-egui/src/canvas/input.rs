@@ -456,8 +456,9 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
         }
         None
     };
-    // Pen pressure comes with touch events (a pen on Windows, a stylus in a browser); a mouse,
-    // macOS and Linux tablets report none and draw at the stroke weight.
+    // Pen pressure comes with touch events: a Windows Ink pen, a stylus in a browser, and on the
+    // desktop app the pen craft-tablet reads (X11, Xwayland, Wayland, macOS); a mouse reports none
+    // and draws at the stroke weight.
     let force = ctx.input(|i| {
         i.events.iter().rev().find_map(|e| match e {
             egui::Event::Touch { force: Some(f), .. } if f.is_finite() && *f > 0.0 => Some(f.clamp(0.0, 1.0)),

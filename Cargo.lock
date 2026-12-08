@@ -1222,6 +1222,18 @@ dependencies = [
 [[package]]
 name = "craft-appkit"
 version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=22145698bd491aa5a5af75d373e064313cdae030#22145698bd491aa5a5af75d373e064313cdae030"
+dependencies = [
+ "block2 0.6.2",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-graphics",
+ "objc2-foundation 0.3.2",
+]
+
+[[package]]
+name = "craft-appkit"
+version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=d45308b704a4c60e3538c38294b911ba6fa514f0#d45308b704a4c60e3538c38294b911ba6fa514f0"
 dependencies = [
  "block2 0.6.2",
@@ -1700,7 +1712,7 @@ dependencies = [
  "async-channel",
  "async-io",
  "async-process",
- "craft-appkit",
+ "craft-appkit 0.1.0 (git+https://github.com/storytold/craft-libs?rev=d45308b704a4c60e3538c38294b911ba6fa514f0)",
  "craft-atomic",
  "craft-docpath",
  "craft-host",
@@ -1802,6 +1814,20 @@ dependencies = [
  "usvg",
  "vectorcraft-geom",
  "vectorcraft-pathops",
+]
+
+[[package]]
+name = "craft-tablet"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=22145698bd491aa5a5af75d373e064313cdae030#22145698bd491aa5a5af75d373e064313cdae030"
+dependencies = [
+ "craft-appkit 0.1.0 (git+https://github.com/storytold/craft-libs?rev=22145698bd491aa5a5af75d373e064313cdae030)",
+ "craft-wayland",
+ "craft-win32 0.1.0 (git+https://github.com/storytold/craft-libs?rev=22145698bd491aa5a5af75d373e064313cdae030)",
+ "egui",
+ "log",
+ "raw-window-handle",
+ "x11rb",
 ]
 
 [[package]]
@@ -2042,6 +2068,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-wayland"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=22145698bd491aa5a5af75d373e064313cdae030#22145698bd491aa5a5af75d373e064313cdae030"
+dependencies = [
+ "raw-window-handle",
+ "rustix 1.1.6",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
+]
+
+[[package]]
 name = "craft-web-api"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=d45308b704a4c60e3538c38294b911ba6fa514f0#d45308b704a4c60e3538c38294b911ba6fa514f0"
@@ -2067,6 +2105,15 @@ dependencies = [
 [[package]]
 name = "craft-win32"
 version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=22145698bd491aa5a5af75d373e064313cdae030#22145698bd491aa5a5af75d373e064313cdae030"
+dependencies = [
+ "windows-sys 0.61.2",
+ "winsafe",
+]
+
+[[package]]
+name = "craft-win32"
+version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=d45308b704a4c60e3538c38294b911ba6fa514f0#d45308b704a4c60e3538c38294b911ba6fa514f0"
 dependencies = [
  "winsafe",
@@ -2077,12 +2124,12 @@ name = "craft-window"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=d45308b704a4c60e3538c38294b911ba6fa514f0#d45308b704a4c60e3538c38294b911ba6fa514f0"
 dependencies = [
- "craft-appkit",
+ "craft-appkit 0.1.0 (git+https://github.com/storytold/craft-libs?rev=d45308b704a4c60e3538c38294b911ba6fa514f0)",
  "craft-atomic",
  "craft-behavior",
  "craft-host",
  "craft-settings",
- "craft-win32",
+ "craft-win32 0.1.0 (git+https://github.com/storytold/craft-libs?rev=d45308b704a4c60e3538c38294b911ba6fa514f0)",
  "egui",
  "muda",
  "objc2 0.6.5",
@@ -2857,6 +2904,7 @@ dependencies = [
  "craft-menu",
  "craft-nightly",
  "craft-settings",
+ "craft-tablet",
  "craft-update",
  "craft-window",
  "eframe",
