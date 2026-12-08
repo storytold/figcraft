@@ -255,7 +255,12 @@ fn settling_an_edit_elsewhere_leaves_folded_maps_untouched() {
     let before = doc.clone();
     doc.take_dirty();
     crate::board::settle_mind_maps(&mut doc, &before, &[sticky].into());
-    let mind: Vec<NodeId> = doc.dirty().iter().copied().filter(|n| matches!(doc.node(*n).and_then(|n| n.board.as_ref()), Some(BoardItem::MindNode { .. }) | Some(BoardItem::Connector(_)))).collect();
+    let mind: Vec<NodeId> = doc
+        .dirty()
+        .iter()
+        .copied()
+        .filter(|n| matches!(doc.node(*n).and_then(|n| n.board.as_ref()), Some(BoardItem::MindNode { .. }) | Some(BoardItem::Connector(_))))
+        .collect();
     assert!(mind.is_empty(), "nothing in the map is written: {mind:?}");
 }
 
