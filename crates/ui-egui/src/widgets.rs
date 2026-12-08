@@ -1949,7 +1949,7 @@ pub fn text_field_inline(ui: &mut Ui, id: Id, value: &str, rect: Rect, font: egu
             } else if r.lost_focus() || enter {
                 ui.data_mut(|d| d.remove::<String>(buf_id));
                 ui.memory_mut(|m| m.surrender_focus(te_id));
-                (text != value && !text.trim().is_empty()).then_some(text)
+                renamed(&text, value).then_some(text)
             } else if !r.ctx.memory(|m| m.has_focus(te_id)) && !started {
                 ui.data_mut(|d| d.remove::<String>(buf_id));
                 ui.memory_mut(|m| m.surrender_focus(te_id));
@@ -1983,6 +1983,25 @@ pub fn rename_field(ui: &mut Ui, id: Id, value: &str, rect: Rect, font: egui::Fo
     let out = text_field_inline(ui, id, value, rect, font);
     let open = out.is_none() && ui.memory(|m| m.has_focus(te_id));
     (out, open)
+}
+
+/// The new name of a [`rename_field`] that let go of the keyboard before it drew this frame (a
+/// press elsewhere took it), as a click elsewhere commits it: for a caller that has to act on it
+/// before what the press does. Its edit is taken, so the field ends without a second commit when
+/// it next draws. `None` while it keeps the keyboard, holds no edit, or kept the name.
+pub fn take_released_rename(ctx: &egui::Context, id: Id, value: &str) -> Option<String> {
+    let te_id = id.with("te");
+    // A save refused for this field drops its edit when it draws (`cancel_retargeted_field_save`).
+    if ctx.memory(|m| m.has_focus(te_id)) || crate::shortcuts::field_save_cancelled(ctx, te_id) {
+        return None;
+    }
+    let text = ctx.data_mut(|d| d.remove_temp::<String>(id.with("buf")))?;
+    renamed(&text, value).then_some(text)
+}
+
+/// Whether an inline field's `text` commits over `value`: changed, and not blank.
+fn renamed(text: &str, value: &str) -> bool {
+    text != value && !text.trim().is_empty()
 }
 
 /// Tab (`Some(false)`) or Shift+Tab (`Some(true)`) pressed this frame, taken from the input and
