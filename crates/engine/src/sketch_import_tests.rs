@@ -244,21 +244,30 @@ fn sketch_blurred_layers_blur_their_borders_together() {
     assert!(bluest < 100, "the border draws");
 }
 
-/// A symbol that clips its layers still draws its borders in full, the one outside its edge too,
-/// in the master and in its instances.
+/// A stacked symbol that clips its layers still draws all its borders in full, several outside
+/// and centred ones of different widths too, in the master and in its instances, while its layers
+/// stay clipped and its stack still hugs them.
 #[test]
 fn sketch_clipped_symbols_draw_all_their_borders() {
     let border = |pos: i64, t: f64, rgb: [f64; 3]| {
         json!({"isEnabled": true, "fillType": 0, "position": pos, "thickness": t,
             "color": {"red": rgb[0], "green": rgb[1], "blue": rgb[2], "alpha": 1}})
     };
-    let dot = shape("rectangle", "Dot", [10.0, 10.0, 20.0, 20.0], json!({"points": []}));
+    let item = shape("rectangle", "Item", [10.0, 10.0, 20.0, 20.0], json!({"points": []}));
+    // A layer out of the stack reaching past the left edge, which the symbol clips.
+    let mut dot = shape("rectangle", "Dot", [-10.0, 10.0, 20.0, 20.0], json!({"points": []}));
+    dot["style"] = json!({"fills": [{"isEnabled": true, "fillType": 0, "color": {"red": 0, "green": 0, "blue": 0, "alpha": 1}}]});
+    dot["flexItem"] = json!({"ignoreLayout": true});
+    let layout = json!({"_class": "MSImmutableFlexGroupLayout", "flexDirection": 0, "justifyContent": 0, "alignItems": 0, "allGuttersGap": 0, "stackingOrder": 0});
+    let borders =
+        [border(2, 8.0, [0.0, 0.0, 1.0]), border(2, 3.0, [1.0, 1.0, 0.0]), border(0, 2.0, [0.0, 1.0, 0.0]), border(1, 2.0, [1.0, 0.0, 0.0])];
     let master = shape(
         "symbolMaster",
         "Badge",
         [0.0, 0.0, 40.0, 40.0],
-        json!({"symbolID": "S", "groupBehavior": 1, "clippingBehavior": 1, "layers": [dot],
-            "style": {"fills": [], "borders": [border(1, 2.0, [1.0, 0.0, 0.0]), border(2, 6.0, [0.0, 0.0, 1.0])]}}),
+        json!({"symbolID": "S", "groupBehavior": 1, "clippingBehavior": 1, "layers": [dot, item], "groupLayout": layout,
+            "horizontalSizing": 1, "verticalSizing": 1, "leftPadding": 10, "rightPadding": 10, "topPadding": 10, "bottomPadding": 10,
+            "style": {"fills": [], "borders": borders}}),
     );
     let inst = shape("symbolInstance", "Copy", [100.0, 100.0, 40.0, 40.0], json!({"symbolID": "S", "overrideValues": []}));
     // The instance on one page, the master on a page of its own.
@@ -292,15 +301,24 @@ fn sketch_clipped_symbols_draw_all_their_borders() {
                 _ => matches!(n.kind, NodeKind::Instance { .. }),
             })
             .unwrap_or_else(|| panic!("no {kind}"));
-        assert!(n.clip, "{kind} clips");
         let b = doc.world_bounds(n.id).unwrap();
+        assert!((b.width() - 40.0).abs() < 1e-6 && (b.height() - 40.0).abs() < 1e-6, "{kind} still hugs its layers: {b:?}");
         let area = figcraft_doc::geom::Rect::new(b.x0 - 20.0, b.y0 - 20.0, b.x1 + 20.0, b.y1 + 20.0);
         let pix = figcraft_render::render_area(doc, &[n.id], area, 1.0).unwrap();
-        // The edge is 20 px into the area: the inside border at 20–22, the outside one at 14–20.
-        let inside = pix.pixel(21, 40).unwrap();
-        assert!(inside.red() > 200 && inside.blue() < 60 && inside.alpha() > 200, "{kind} inside border: {inside:?}");
-        let outside = pix.pixel(16, 40).unwrap();
-        assert!(outside.blue() > 200 && outside.red() < 60 && outside.alpha() > 200, "{kind} outside border: {outside:?}");
+        let px = |x: u32| pix.pixel(x, 40).unwrap();
+        // The edge is 20 px into the area. Bottom to top: blue outside at 12–20, yellow outside at
+        // 17–20, green centred at 19–21, red inside at 20–22.
+        let is = |x: u32, rgb: [bool; 3]| {
+            let c = px(x);
+            let on = |v: u8, want: bool| if want { v > 200 } else { v < 60 };
+            assert!(c.alpha() > 200 && on(c.red(), rgb[0]) && on(c.green(), rgb[1]) && on(c.blue(), rgb[2]), "{kind} at {x}: {c:?}");
+        };
+        is(14, [false, false, true]);
+        is(17, [true, true, false]);
+        is(19, [false, true, false]);
+        is(21, [true, false, false]);
+        // The layer reaching past the edge stays clipped there.
+        assert!(px(11).alpha() < 30, "{kind}: the clip lets {:?} through", px(11));
     }
 }
 

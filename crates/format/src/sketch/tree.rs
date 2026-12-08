@@ -291,8 +291,7 @@ pub(crate) fn layer(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, root: 
         node.insert("children".into(), Value::Array(kids));
         super::stack::apply(l, &mut node);
     }
-    let node = bordered(cx, node);
-    Some(fade(cx, l, node, world, w, h))
+    Some(fade(cx, l, bordered(node), world, w, h))
 }
 
 /// Layer `node` with a progressive opacity (Fade: the style's `contextSettings` with
@@ -455,7 +454,7 @@ const NOT_COPIED: [&str; 35] = [
 /// its auto layout (see [`bordered_in_place`]).
 /// Other layers, and masks (a frame would stop them masking the layers above; see [`children`]),
 /// as they are.
-fn bordered(cx: &mut Cx, mut node: JsonMap<String, Value>) -> JsonMap<String, Value> {
+fn bordered(mut node: JsonMap<String, Value>) -> JsonMap<String, Value> {
     if !node.contains_key(super::style::MORE_BORDERS) || node.get("isMask").and_then(Value::as_bool) == Some(true) {
         return node;
     }
@@ -476,7 +475,7 @@ fn bordered(cx: &mut Cx, mut node: JsonMap<String, Value>) -> JsonMap<String, Va
         json!({"x": bb.x0, "y": bb.y0, "width": bb.width(), "height": bb.height()})
     });
     if matches!(node.get("type").and_then(Value::as_str), Some("COMPONENT" | "INSTANCE")) {
-        bordered_in_place(cx, &mut node, abs);
+        bordered_in_place(&mut node, abs);
         return node;
     }
     // Layer blurs: of the whole, on the frame.
@@ -518,34 +517,21 @@ fn bordered(cx: &mut Cx, mut node: JsonMap<String, Value>) -> JsonMap<String, Va
 /// [`bordered`] for a component or instance `node` (placed at `abs`): its own strokes and the
 /// borders it can't carry as stroked copies stretched over its layers, above them, out of its auto
 /// layout; it composites, fades and blurs them with its layers.
-/// One that clips its layers would clip the copies too, while its own strokes draw outside that
-/// clip: there its topmost run reaching outside its edge (centred or outside) stays its own
-/// strokes, drawn over the copies; runs inside its edge are copies, which the clip doesn't touch.
-/// Further runs reaching outside are clipped to its edge (with a note).
-fn bordered_in_place(cx: &mut Cx, node: &mut JsonMap<String, Value>, abs: Value) {
-    const RUN: [&str; 4] = ["strokes", "strokeWeight", "strokeAlign", "individualStrokeWeights"];
+/// One that clips its layers would clip the copies too: it clips no more, and its layers go into a
+/// frame of its size and corners that clips them in its place (see [`clipped_content`]), with the
+/// copies above that frame, outside its clip.
+fn bordered_in_place(node: &mut JsonMap<String, Value>, abs: Value) {
     let mut own = JsonMap::new();
-    for k in RUN {
+    for k in ["strokes", "strokeWeight", "strokeAlign", "individualStrokeWeights"] {
         if let Some(v) = node.remove(k) {
             own.insert(k.into(), v);
         }
     }
-    let clips = node.get("clipsContent").and_then(Value::as_bool) == Some(true);
-    let mut native = None;
     if let Some(Value::Array(runs)) = node.get_mut(super::style::MORE_BORDERS) {
         runs.insert(0, Value::Object(own));
-        if clips {
-            let outer = |r: &Value| r.get("strokeAlign").and_then(Value::as_str) != Some("INSIDE");
-            if runs.iter().filter(|r| outer(r)).count() > 1 {
-                cx.warn("symbols that clip their layers draw only their topmost border reaching outside their edge in full; their other ones are clipped to the edge");
-            }
-            if let Some(i) = runs.iter().rposition(outer) {
-                native = Some(runs.remove(i));
-            }
-        }
     }
-    if let Some(Value::Object(run)) = native {
-        node.extend(run);
+    if node.get("clipsContent").and_then(Value::as_bool) == Some(true) {
+        clipped_content(node, &abs);
     }
     let stacked = node.contains_key("layoutMode");
     let copies: Vec<Value> = border_copies(node)
@@ -578,6 +564,86 @@ fn bordered_in_place(cx: &mut Cx, node: &mut JsonMap<String, Value>, abs: Value)
             kids.extend(copies);
         }
     }
+}
+
+/// Auto layout settings of a frame, which [`clipped_content`] hands to the frame inside it.
+const LAYOUT: [&str; 14] = [
+    "layoutMode",
+    "itemSpacing",
+    "primaryAxisAlignItems",
+    "counterAxisAlignItems",
+    "layoutWrap",
+    "counterAxisSpacing",
+    "paddingLeft",
+    "paddingTop",
+    "paddingRight",
+    "paddingBottom",
+    "itemReverseZIndex",
+    "strokesIncludedInLayout",
+    "primaryAxisSizingMode",
+    "counterAxisSizingMode",
+];
+
+/// Move the layers of clipping component or instance `node` (placed at `abs`) into a frame that
+/// clips them in its place: its size and corners, stretched to it, the only layer it lays out.
+/// `node` clips no more, so what it draws over that frame isn't clipped. Its auto layout goes to
+/// the frame, which fills it where it has a fixed size and hugs its layers where it hugs, so it
+/// still hugs them. The frame's id follows the component's, so an instance's matches its
+/// component's.
+fn clipped_content(node: &mut JsonMap<String, Value>, abs: &Value) {
+    let id = match (node.get("type").and_then(Value::as_str), node.get("id").and_then(Value::as_str)) {
+        (Some("INSTANCE"), Some(id)) => {
+            let main = node.get("componentId").and_then(Value::as_str).unwrap_or("main");
+            format!("{id};{main}-content")
+        }
+        (_, Some(id)) => format!("{id}-content"),
+        _ => "content".into(),
+    };
+    let mut content = JsonMap::new();
+    content.insert("type".into(), json!("FRAME"));
+    content.insert("id".into(), json!(id));
+    content.insert("name".into(), json!("Content"));
+    content.insert("visible".into(), json!(true));
+    content.insert("size".into(), node.get("size").cloned().unwrap_or_else(|| json!({"x": 0.0, "y": 0.0})));
+    content.insert("relativeTransform".into(), json!([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]));
+    content.insert("absoluteBoundingBox".into(), abs.clone());
+    content.insert("constraints".into(), json!({"horizontal": "LEFT_RIGHT", "vertical": "TOP_BOTTOM"}));
+    content.insert("clipsContent".into(), json!(true));
+    content.insert("fills".into(), json!([]));
+    for k in ["cornerRadius", "rectangleCornerRadii", "cornerSmoothing", "cornerStyle"] {
+        if let Some(v) = node.get(k) {
+            content.insert(k.into(), v.clone());
+        }
+    }
+    for k in LAYOUT {
+        if let Some(v) = node.remove(k) {
+            content.insert(k.into(), v);
+        }
+    }
+    if let Some(mode) = content.get("layoutMode").cloned() {
+        let row = mode.as_str() == Some("HORIZONTAL");
+        let sizing = |k: &str| content.get(k).cloned().unwrap_or_else(|| json!("FIXED"));
+        let (main, cross) = (sizing("primaryAxisSizingMode"), sizing("counterAxisSizingMode"));
+        // `node` lays out the frame alone, hugging it where it hugged its layers.
+        node.insert("layoutMode".into(), mode);
+        node.insert("itemSpacing".into(), json!(0.0));
+        node.insert("primaryAxisSizingMode".into(), main.clone());
+        node.insert("counterAxisSizingMode".into(), cross.clone());
+        let fill = |s: &Value| s.as_str() != Some("AUTO");
+        let item = |s: &Value| if fill(s) { "FILL" } else { "HUG" };
+        let (h, v) = if row { (item(&main), item(&cross)) } else { (item(&cross), item(&main)) };
+        content.insert("layoutSizingHorizontal".into(), json!(h));
+        content.insert("layoutSizingVertical".into(), json!(v));
+        if fill(&main) {
+            content.insert("layoutGrow".into(), json!(1));
+        }
+        if fill(&cross) {
+            content.insert("layoutAlign".into(), json!("STRETCH"));
+        }
+    }
+    content.insert("children".into(), node.remove("children").unwrap_or_else(|| json!([])));
+    node.insert("clipsContent".into(), json!(false));
+    node.insert("children".into(), json!([Value::Object(content)]));
 }
 
 /// The borders of `node` its own strokes can't carry (other widths or positions, see
@@ -799,22 +865,19 @@ fn clip(s: &str) -> String {
 /// clips everything above it.
 pub(crate) fn children(cx: &mut Cx, l: &Value, world: Affine, size: (f64, f64), depth: usize, root: bool) -> Vec<Value> {
     // (ends a mask chain, is a drawn copy of the mask after it, the node)
-    let laid: Vec<(bool, Value)> = layers(l)
+    let built: Vec<(bool, bool, Value)> = layers(l)
         .iter()
         .filter_map(|c| {
             let breaks = bool_field(c, "shouldBreakMaskChain") == Some(true) || bool_field(c, "hasClippingMask") == Some(true);
             layer(cx, c, world, depth + 1, root).map(|n| (breaks, n))
         })
-        .collect();
-    let built: Vec<(bool, bool, Value)> = laid
-        .into_iter()
         .flat_map(|(breaks, n)| {
             // Sketch also draws a mask with its own style, under what it clips; a FigCraft mask
             // only clips, so a plain copy of it goes underneath, with its border copies (see
             // `bordered`), and the mask only clips.
             // The copy ends an earlier mask's chain as the mask itself would.
             let copy = match drawn_mask(&n) {
-                Some(Value::Object(m)) => Some(Value::Object(bordered(cx, m))),
+                Some(Value::Object(m)) => Some(Value::Object(bordered(m))),
                 _ => None,
             };
             let n = match n {
@@ -822,7 +885,7 @@ pub(crate) fn children(cx: &mut Cx, l: &Value, world: Affine, size: (f64, f64), 
                     if m.get("isMask").and_then(Value::as_bool) == Some(true) {
                         m.remove(super::style::MORE_BORDERS);
                     }
-                    Value::Object(bordered(cx, m))
+                    Value::Object(bordered(m))
                 }
                 other => other,
             };

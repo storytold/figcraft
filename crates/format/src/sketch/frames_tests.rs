@@ -249,34 +249,48 @@ fn masters_with_borders_of_different_widths_stay_live() {
     }
 }
 
-/// A master that clips its layers would clip copies of its borders too: its topmost border
-/// reaching outside its edge stays its own stroke (drawn outside the clip), the ones inside its
-/// edge are copies. More than one reaching outside is noted.
+/// A master that clips its layers would clip copies of its borders too: its layers go into a
+/// frame that clips them in its place, taking its stack, and all its borders are copies above that
+/// frame, outside its clip; it and its instances stay linked.
 #[test]
-fn clipping_masters_keep_their_outer_border_as_their_stroke() {
+fn clipping_masters_clip_their_layers_not_their_borders() {
     let border = |pos: i64, t: f64| json!({"_class": "border", "isEnabled": true, "fillType": 0, "color": color(0.0, 0.0, 0.0, 1.0), "position": pos, "thickness": t});
-    let make = |id: &str, sid: &str, borders: Value| {
-        let mut m = master(id, sid, id, 40.0, 40.0, vec![rect(&format!("{id} dot"), 10.0, 10.0, 20.0, 20.0)]);
-        m["groupBehavior"] = json!(1);
-        m["clippingBehavior"] = json!(1);
-        m["style"]["borders"] = borders;
-        m
-    };
-    let one = make("One", "S1", json!([border(1, 1.0), border(2, 4.0), border(1, 2.0)]));
-    let two = make("Two", "S2", json!([border(2, 1.0), border(0, 4.0)]));
-    let z = sketch_zip("2026.3.1", 196, document(&["S"]), &[page("S", "Symbols", vec![one, two])], &[]);
-    let (doc, warnings) = import(&z, "f").unwrap();
-    let copies = |n: &Node| -> Vec<f64> {
-        n.children.iter().filter_map(|c| doc.node(*c)).filter(|k| k.name.ends_with("(border)")).map(|k| k.stroke.weight).collect()
-    };
-    let one = node(&doc, "One");
-    assert!(one.clip);
-    assert_eq!((one.stroke.align, one.stroke.weight), (figcraft_doc::StrokeAlign::Outside, 4.0));
-    assert_eq!(copies(one), [1.0, 2.0], "the inside borders are copies");
-    let two = node(&doc, "Two");
-    assert_eq!((two.stroke.align, two.stroke.weight), (figcraft_doc::StrokeAlign::Center, 4.0), "the topmost one");
-    assert_eq!(copies(two), [1.0]);
-    assert!(warnings.iter().any(|w| w.contains("clip")), "{warnings:?}");
+    let mut m = master("M", "S", "Badge", 40.0, 40.0, vec![rect("Dot", 10.0, 10.0, 20.0, 20.0)]);
+    m["groupBehavior"] = json!(1);
+    m["clippingBehavior"] = json!(1);
+    m["style"]["borders"] = json!([border(2, 6.0), border(0, 2.0), border(2, 3.0), border(1, 1.0)]);
+    m["style"]["corners"] = json!({"_class": "MSImmutableStyleCorners", "radii": [8], "style": 0});
+    let mut m = stack(m, 0, 0, 0, 0.0, [10.0; 4]);
+    m["horizontalSizing"] = json!(1);
+    m["verticalSizing"] = json!(1);
+    let z = sketch_zip(
+        "2026.3.1",
+        196,
+        document(&["P", "S"]),
+        &[page("P", "Page", vec![instance("I", "S", 0.0, 0.0, 40.0, 40.0, &[])]), page("S", "Symbols", vec![m])],
+        &[],
+    );
+    let (doc, _) = import(&z, "f").unwrap();
+    let main = doc.nodes().find(|n| matches!(n.kind, NodeKind::Component { .. })).expect("a component");
+    let inst = doc.nodes().find(|n| matches!(n.kind, NodeKind::Instance { .. })).expect("an instance");
+    let NodeKind::Instance { component, .. } = inst.kind else { panic!("not an instance") };
+    assert_eq!(component, main.id, "the instance links to the master");
+    for n in [main, inst] {
+        assert!(!n.clip && n.strokes.is_empty(), "{}: clips nothing itself, draws no stroke itself", n.name);
+        let kids: Vec<&Node> = n.children.iter().map(|c| doc.node(*c).unwrap()).collect();
+        let names: Vec<&str> = kids.iter().map(|k| k.name.as_str()).collect();
+        let copy = format!("{} (border)", n.name);
+        assert_eq!(names, ["Content", copy.as_str(), copy.as_str(), copy.as_str(), copy.as_str()], "{}", n.name);
+        let content = kids[0];
+        assert!(content.clip && content.corners.radii == [8.0; 4], "{}: {content:?}", n.name);
+        assert!(content.layout.is_some() && !content.child_layout.absolute, "{}: the stack is the frame's", n.name);
+        assert_eq!(content.layout.as_ref().unwrap().padding, [10.0; 4]);
+        assert_eq!(doc.node(content.children[0]).unwrap().name, "Dot");
+        let weights: Vec<f64> = kids[1..].iter().map(|k| k.stroke.weight).collect();
+        assert_eq!(weights, [6.0, 2.0, 3.0, 1.0], "{}: every border, in order", n.name);
+        assert!(kids[1..].iter().all(|k| k.child_layout.absolute), "{}", n.name);
+        assert_eq!(n.child_layout.sizing_h, figcraft_doc::Sizing::Hug, "{}: still hugs", n.name);
+    }
 }
 
 fn solid_of(n: &Node) -> Option<[f32; 3]> {
