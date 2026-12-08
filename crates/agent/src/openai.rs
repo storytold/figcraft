@@ -328,6 +328,74 @@ mod tests {
         assert!(!wants_no_reasoning(&payload(&p, "s", &messages, &tool()), "400: Unsupported parameter: 'reasoning_effort'"));
     }
 
+    /// A stand-in endpoint that rejects tools with reasoning the way the GPT-6 models do, then
+    /// answers; returns its address and the request bodies it received.
+    fn tools_need_no_reasoning() -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = bodies.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        length = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut raw = vec![0; length];
+                let _ = reader.read_exact(&mut raw);
+                let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+                let ok = body["reasoning_effort"] == "none";
+                if let Ok(mut b) = seen.lock() {
+                    b.push(body);
+                }
+                let (status, kind, text) = if ok {
+                    let chunk = json!({"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}]});
+                    ("200 OK", "text/event-stream", format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+                } else {
+                    let error = json!({"error": {"message": "Function tools with reasoning_effort are not supported for gpt-6.1-terra in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'."}});
+                    ("400 Bad Request", "application/json", error.to_string())
+                };
+                let _ =
+                    write!(stream, "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}", text.len());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}/v1"), bodies)
+    }
+
+    #[test]
+    fn a_turn_on_a_model_that_needs_reasoning_off_for_tools_goes_through() {
+        use crate::config::Reasoning;
+        let (base, bodies) = tools_need_no_reasoning();
+        let mut p = Provider::new("Stand-in", ApiKind::OpenAiCompletions, &base);
+        p.model = "gpt-6.1-terra".into();
+        p.api_key = "k".into();
+        p.reasoning = Reasoning::High;
+        let mut streamed = String::new();
+        let step = stream(&Http::new(), &p, "s", &[Message::user_text("hi")], &tool(), "ses", &mut |t| streamed.push_str(t), &AtomicBool::new(false))
+            .expect("the second request goes through");
+        assert_eq!(step.text, "Done.");
+        assert_eq!(streamed, "Done.");
+        let bodies = bodies.lock().map(|b| b.clone()).unwrap_or_default();
+        assert_eq!(bodies.len(), 2, "one rejected request, one retry");
+        assert_eq!(bodies[0]["reasoning_effort"], "high");
+        assert_eq!(bodies[1]["reasoning_effort"], "none");
+        assert_eq!(bodies[1]["tools"], bodies[0]["tools"], "the retry keeps the tools");
+        assert_eq!(bodies[1]["messages"], bodies[0]["messages"]);
+        assert_eq!(bodies[1]["tools"][0]["function"]["name"], "run_command");
+    }
+
     #[test]
     fn opencode_gets_a_stable_session_header() {
         let h = headers(&provider(), "abc");
