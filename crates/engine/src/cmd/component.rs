@@ -370,6 +370,17 @@ impl Session {
         }
     }
 
+    /// The active tab's selection just changed ([`Session::set_selection`], as a canvas click
+    /// does without a command): when that tab is the main's and the main is no longer its only
+    /// selection, the way back is gone for good, whether or not the button is drawn now. A failed
+    /// group brings it back with the selection it undoes.
+    pub(crate) fn drop_return_point_on_reselect(&mut self) {
+        let Some(r) = &self.return_point else { return };
+        if self.ds().is_ok_and(|ds| ds.uid == r.main_tab && ds.selection != [r.main]) {
+            self.return_point = None;
+        }
+    }
+
     /// The main's tab (in front or not) still has the main alone selected on the page Go to main
     /// component went to, and the instance is still in its own tab.
     fn return_point_holds(&self, r: &ReturnPoint) -> bool {

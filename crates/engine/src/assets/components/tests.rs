@@ -1060,6 +1060,23 @@ fn return_to_instance_goes_back_until_something_else_is_selected() {
 }
 
 #[test]
+fn a_canvas_selection_ends_return_to_instance_while_nothing_checks_it() {
+    // A click on the canvas selects without a command, and with the interface hidden nothing asks
+    // whether the button is on offer: picking another layer and then the main again still ends it.
+    let mut s = Session::new();
+    let f = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 60, "name": "Button"})));
+    let main = idv(&ex(&mut s, "component.create", json!({"ids": [f]})));
+    let other = idv(&ex(&mut s, "frame.create", json!({"x": 300, "y": 0, "width": 50, "height": 50})));
+    let inst = idv(&ex(&mut s, "instance.create", json!({"component": main, "x": 0, "y": 400})));
+    ex(&mut s, "component.goToMain", json!({"id": inst}));
+    s.set_selection(vec![main]);
+    assert!(s.can_return_to_instance(), "selecting the main again changes nothing");
+    s.set_selection(vec![other]);
+    s.set_selection(vec![main]);
+    assert!(!s.can_return_to_instance(), "another layer was selected in between");
+}
+
+#[test]
 fn return_to_instance_outlives_background_commands_and_failed_batches() {
     let mut s = Session::new();
     let f = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 60, "name": "Button"})));
