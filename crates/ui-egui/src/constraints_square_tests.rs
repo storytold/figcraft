@@ -7,7 +7,7 @@ use figcraft_engine::Session;
 use serde_json::json;
 
 use crate::layers_drag_tests::Ui;
-use crate::panels::right::Pin;
+use crate::panels::right::{Pin, SelConstraints};
 
 /// A rectangle in a frame without auto layout, selected.
 fn child() -> (Ui, NodeId) {
@@ -95,5 +95,62 @@ fn mixed_constraints_light_nothing_and_a_click_sets_them_all() {
     for id in [a, b] {
         assert_eq!(constraints(&u, NodeId(id)).horizontal, HConstraint::Left, "mixed: the clicked side, on every layer");
     }
-    assert!(Pin::ALL.iter().all(|p| !p.lit(Constraints { horizontal: HConstraint::Scale, vertical: VConstraint::Scale })), "scale lights no bar");
+    let scale = SelConstraints { horizontal: Some(HConstraint::Scale), vertical: Some(VConstraint::Scale) };
+    assert!(Pin::ALL.iter().all(|p| !p.lit(scale)), "scale lights no bar");
+}
+
+/// The selection's constraints as the panel reads them.
+fn shown(u: &Ui) -> SelConstraints {
+    let ds = u.app.session.ds().unwrap();
+    crate::right::position_values(&u.ctx, &ds.doc.clone(), &ds.selection.clone()).constraints
+}
+
+#[test]
+fn an_axis_the_layers_share_shows_and_adds_to_their_constraint_when_the_other_differs() {
+    let mut s = Session::new();
+    let f = s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 400, "height": 300})).unwrap()["id"].as_u64().unwrap();
+    let mut ids = vec![];
+    for (x, vertical) in [(20, "top"), (80, "bottom")] {
+        let id = s.execute("shape.rectangle", &json!({"x": x, "y": 40, "width": 20, "height": 20, "parent": f})).unwrap()["id"].as_u64().unwrap();
+        s.execute("node.set", &json!({"id": id, "props": {"constraints": {"horizontal": "right", "vertical": vertical}}})).unwrap();
+        ids.push(id);
+    }
+    s.execute("select.set", &json!({"ids": ids})).unwrap();
+    let mut u = Ui::new(s);
+    u.frame(vec![]);
+    let c = shown(&u);
+    assert!(Pin::Right.lit(c), "the shared horizontal constraint still lights its bar");
+    assert!(![Pin::Top, Pin::Bottom].iter().any(|p| p.lit(c)), "the mixed vertical one lights none");
+    click(&mut u, Pin::Left, Modifiers::SHIFT);
+    let verticals = [VConstraint::Top, VConstraint::Bottom];
+    for (id, vertical) in ids.into_iter().zip(verticals) {
+        assert_eq!(
+            constraints(&u, NodeId(id)),
+            Constraints { horizontal: HConstraint::LeftRight, vertical },
+            "Shift adds the side, the other axis kept"
+        );
+    }
+}
+
+fn key(u: &mut Ui, key: egui::Key, modifiers: Modifiers) {
+    for pressed in [true, false] {
+        u.frame_with(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }], modifiers);
+    }
+    u.frame(vec![]);
+}
+
+#[test]
+fn a_part_with_the_keyboard_is_set_by_enter_and_keeps_its_focus_when_lit() {
+    let (mut u, r) = child();
+    let id = Id::unique(("pin_square", Pin::Bottom));
+    u.ctx.memory_mut(|m| m.request_focus(id));
+    u.frame(vec![]);
+    key(&mut u, egui::Key::Enter, Modifiers::NONE);
+    assert_eq!(constraints(&u, r).vertical, VConstraint::Bottom);
+    assert!(u.ctx.memory(|m| m.has_focus(id)), "the lit part keeps the keyboard");
+    let top = Id::unique(("pin_square", Pin::Top));
+    u.ctx.memory_mut(|m| m.request_focus(top));
+    u.frame(vec![]);
+    key(&mut u, egui::Key::Enter, Modifiers::SHIFT);
+    assert_eq!(constraints(&u, r).vertical, VConstraint::TopBottom, "Shift+Enter adds the side");
 }

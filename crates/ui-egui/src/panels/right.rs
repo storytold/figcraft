@@ -755,7 +755,15 @@ pub(crate) struct PositionValues {
     pub absolute: Option<bool>,
     /// Every selected layer is in a frame that places it by constraints, and those constraints.
     pub in_frame: bool,
-    pub constraints: Option<figcraft_doc::Constraints>,
+    pub constraints: SelConstraints,
+}
+
+/// The selection's constraints, each axis on its own (`None`: mixed on that axis), so layers that
+/// differ only vertically still show, and add to, their common horizontal constraint.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub(crate) struct SelConstraints {
+    pub horizontal: Option<figcraft_doc::HConstraint>,
+    pub vertical: Option<figcraft_doc::VConstraint>,
 }
 
 /// What the X field shows of a layer (in its frame's space: groups have none of their own); a
@@ -787,7 +795,10 @@ pub(crate) fn position_values(ctx: &egui::Context, doc: &Arc<Document>, sel: &[N
         in_frame: sel.iter().all(|i| {
             doc.node(*i).is_some_and(|n| parent(n).is_some_and(|p| p.kind.is_frame_like() && (p.layout.is_none() || n.child_layout.absolute)))
         }),
-        constraints: common(doc, sel, |n| n.constraints),
+        constraints: SelConstraints {
+            horizontal: common(doc, sel, |n| n.constraints.horizontal),
+            vertical: common(doc, sel, |n| n.constraints.vertical),
+        },
     })
 }
 
@@ -954,25 +965,26 @@ impl Pin {
         }
     }
 
-    /// Whether constraints `c` light this part (scale lights none: its dropdown says so).
-    pub(crate) fn lit(self, c: figcraft_doc::Constraints) -> bool {
+    /// Whether constraints `c` light this part: a mixed axis and scale light none of that axis's
+    /// parts (its dropdown says which).
+    pub(crate) fn lit(self, c: SelConstraints) -> bool {
         use figcraft_doc::{HConstraint as H, VConstraint as V};
         match self {
-            Pin::Left => matches!(c.horizontal, H::Left | H::LeftRight),
-            Pin::Right => matches!(c.horizontal, H::Right | H::LeftRight),
-            Pin::Top => matches!(c.vertical, V::Top | V::TopBottom),
-            Pin::Bottom => matches!(c.vertical, V::Bottom | V::TopBottom),
-            Pin::HCenter => c.horizontal == H::Center,
-            Pin::VCenter => c.vertical == V::Center,
+            Pin::Left => matches!(c.horizontal, Some(H::Left | H::LeftRight)),
+            Pin::Right => matches!(c.horizontal, Some(H::Right | H::LeftRight)),
+            Pin::Top => matches!(c.vertical, Some(V::Top | V::TopBottom)),
+            Pin::Bottom => matches!(c.vertical, Some(V::Bottom | V::TopBottom)),
+            Pin::HCenter => c.horizontal == Some(H::Center),
+            Pin::VCenter => c.vertical == Some(V::Center),
         }
     }
 
     /// The constraint a click on this part sets, as `node.set`'s `constraints` takes it. A click
     /// pins its side; with Shift it adds or takes away that side, keeping the opposite one (both
-    /// sides pinned stretch with the frame). `c` is the selection's constraints (`None`: mixed).
-    pub(crate) fn click(self, c: Option<figcraft_doc::Constraints>, shift: bool) -> Value {
+    /// sides pinned stretch with the frame). `c` is the selection's constraints.
+    pub(crate) fn click(self, c: SelConstraints, shift: bool) -> Value {
         use figcraft_doc::{HConstraint as H, VConstraint as V};
-        let (h, v) = (c.map(|c| c.horizontal), c.map(|c| c.vertical));
+        let (h, v) = (c.horizontal, c.vertical);
         match self {
             Pin::Left | Pin::Right => {
                 let (this, other) = if self == Pin::Left { ("left", "right") } else { ("right", "left") };
@@ -1006,7 +1018,7 @@ const PIN_SQUARE: f32 = 2.0 * FIELD_H + 8.0;
 /// The constraints square: an inner square with a bar from each of its sides to the outer edge
 /// and a centre line each way, lit where the selection is pinned. A click (or Enter on the focused
 /// part) sets that constraint; Shift adds or takes away a side.
-fn pin_square(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], c: Option<figcraft_doc::Constraints>) {
+fn pin_square(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], c: SelConstraints) {
     let t = Tokens::get(ui.ctx());
     let (outer, _) = ui.allocate_exact_size(vec2(PIN_SQUARE, PIN_SQUARE), Sense::hover());
     ui.painter().rect_filled(outer, CornerRadius::same(5), t.field);
@@ -1049,7 +1061,7 @@ fn pin_square(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], c: Option<figcraft_
             ),
         };
         let resp = ui.interact(target, Id::unique(("pin_square", pin)), Sense::click());
-        let on = c.is_some_and(|c| pin.lit(c));
+        let on = pin.lit(c);
         let name = pin.name();
         a11y::toggle(&resp, name, on);
         let stroke = if on {
@@ -1060,6 +1072,13 @@ fn pin_square(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], c: Option<figcraft_
             Stroke::new(1.0, t.icon_secondary)
         };
         ui.painter().line_segment([from, to], stroke);
+        // The part the keyboard is on shows a ring of its own, lit or not, inside the square (the
+        // shared ring round its target would cover its neighbours).
+        if resp.has_focus() && a11y::keyboard(ui.ctx()) {
+            let ring = Rect::from_two_pos(from, to).expand(3.0).intersect(outer.shrink(1.0));
+            ui.painter().rect_stroke(ring, CornerRadius::same(3), Stroke::new(1.5, t.focus), egui::StrokeKind::Outside);
+            a11y::own_focus(&resp);
+        }
         let resp = resp.on_hover_text(name);
         if resp.clicked() {
             let shift = ui.input(|i| i.modifiers.shift);
@@ -1070,7 +1089,7 @@ fn pin_square(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], c: Option<figcraft_
 
 /// The horizontal and vertical constraints of children of frames without auto layout: the
 /// constraints square, with the two dropdowns stacked beside it.
-fn constraints_row(app: &mut FigApp, ui: &mut Ui, sel: &[NodeId], c: Option<figcraft_doc::Constraints>) {
+fn constraints_row(app: &mut FigApp, ui: &mut Ui, sel: &[NodeId], c: SelConstraints) {
     let ids = sel.to_vec();
     widgets::sublabels(ui, tr("Constraints"), None);
     block(ui, PIN_SQUARE + 12.0, 6.0, |ui| {
@@ -1080,9 +1099,9 @@ fn constraints_row(app: &mut FigApp, ui: &mut Ui, sel: &[NodeId], c: Option<figc
 }
 
 /// The horizontal and vertical constraint dropdowns, stacked, ending where the panel's fields do.
-fn constraint_dropdowns(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], c: Option<figcraft_doc::Constraints>) {
+fn constraint_dropdowns(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], c: SelConstraints) {
     let col = (ui.available_width() - 32.0).max(40.0);
-    let h = c.map(|c| format!("{:?}", c.horizontal)).unwrap_or_else(|| "Mixed".into());
+    let h = c.horizontal.map(|h| format!("{h:?}")).unwrap_or_else(|| "Mixed".into());
     let resp = widgets::dropdown(ui, tr(&pretty(&h)), col, None);
     menu_popup(&resp).show(|ui| {
         for (l, v) in
@@ -1095,7 +1114,7 @@ fn constraint_dropdowns(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], c: Option
         }
     });
     ui.add_space(8.0);
-    let v = c.map(|c| format!("{:?}", c.vertical)).unwrap_or_else(|| "Mixed".into());
+    let v = c.vertical.map(|v| format!("{v:?}")).unwrap_or_else(|| "Mixed".into());
     let resp = widgets::dropdown(ui, tr(&pretty(&v)), col, None);
     menu_popup(&resp).show(|ui| {
         for (l, val) in
