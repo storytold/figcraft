@@ -854,7 +854,7 @@ fn a_freehand_stroke_keeps_sparse_bends_close() {
 /// of steps when every window ran from one corner to the next, are done at once.
 #[test]
 fn a_long_freehand_stroke_is_smoothed_in_linear_time() {
-    let samples: Vec<Point> = (0..50_000).map(|i| f64::from(i)).map(|x| Point::new(x, (x / 500.0).sin() * 40.0)).collect();
+    let samples: Vec<Point> = (0..50_000).map(f64::from).map(|x| Point::new(x, (x / 500.0).sin() * 40.0)).collect();
     let started = std::time::Instant::now();
     let out = smooth_stroke(&samples, 0.0, 1.5, 0.75);
     assert!(out.segments().count() > 1);
