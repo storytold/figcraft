@@ -159,6 +159,22 @@ fn open_paths_crossing_each_other_split() {
 }
 
 #[test]
+fn an_open_path_across_a_filled_shape_splits_from_it() {
+    // With a second square or without, the line crossing the first one is a piece of its own.
+    for squares in [1, 2] {
+        let mut n = VectorNetwork::default();
+        n.vertices.extend([Vertex::new(-20.0, 25.0), Vertex::new(70.0, 25.0)]);
+        n.segments.push(Segment::line(0, 1));
+        let mut loops = vec![square(&mut n, 0.0, 0.0, 50.0)];
+        if squares == 2 {
+            loops.push(square(&mut n, 200.0, 0.0, 50.0));
+        }
+        n.regions.push(Region { loops, ..Default::default() });
+        assert_eq!(n.islands().len(), squares + 1, "{squares} square(s) and a line");
+    }
+}
+
+#[test]
 fn shapes_whose_fills_interact_stay_together() {
     // Overlapping even-odd squares leave their overlap empty; apart, each would fill it.
     let mut n = VectorNetwork::default();

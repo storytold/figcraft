@@ -3,9 +3,10 @@
 //!
 //! Points joined by a segment belong to the same piece. Pieces whose fills interact stay together,
 //! so the layers a split makes draw what the one layer drew, without filling any spot twice:
-//! - a loop that crosses or touches a segment of another piece, an open one included (two
+//! - a loop that crosses or touches a segment of another filled piece, an open one included (two
 //!   overlapping even-odd shapes, whose overlap the shared rule leaves empty; a hole with a tail
-//!   running out across the shape around it);
+//!   running out across the shape around it). A piece of open paths alone fills nothing and stays
+//!   apart whatever it crosses;
 //! - a hole and the shape around it (the counter of an "O", the inside of a ring), while a shape
 //!   drawn inside that hole is a piece of its own (a dot in a ring);
 //! - pieces that fill the same spot, in one region or in two.
@@ -153,22 +154,39 @@ impl VectorNetwork {
         }
         loop_segments.sort_unstable();
         loop_segments.dedup();
-        // Every segment, open ones too: a hole whose open tail runs out across the shape around it
-        // has points on both sides of that shape's outline.
+        // Pieces with a filled loop. Only they can change what fills: a piece of open paths alone
+        // stays apart whatever it crosses.
+        let mut fills = vec![false; nv];
+        for l in &loops {
+            if let Some(f) = fills.get_mut(sets.find(l.point)) {
+                *f = true;
+            }
+        }
+        // Every segment of those pieces, open ones too: a hole whose open tail runs out across the
+        // shape around it has points on both sides of that shape's outline.
         let curves: Vec<(usize, CubicBez, bool)> = (0..self.segments.len())
             .filter(valid)
-            .filter_map(|i| Some((self.segments.get(i)?.a, self.cubic(i)?, loop_segments.binary_search(&i).is_ok())))
+            .filter_map(|i| {
+                let a = self.segments.get(i)?.a;
+                fills.get(sets.find(a)).copied().unwrap_or(false).then_some(())?;
+                Some((a, self.cubic(i)?, loop_segments.binary_search(&i).is_ok()))
+            })
             .collect();
         join_crossings(sets, &curves);
-        // From here no loop of one piece crosses another piece, so each piece lies wholly inside or
-        // outside every loop of the others, and the pieces nest. Any point of a piece tells where.
+        // From here no piece crosses a loop of another, so each lies wholly inside or outside every
+        // loop of the others, and the pieces nest. A point on one of its loops tells where.
         for l in &mut loops {
             l.piece = sets.find(l.point);
         }
-        let mut pieces: Vec<usize> = loops.iter().map(|l| l.piece).collect();
-        pieces.sort_unstable();
-        pieces.dedup();
-        let at = |piece: usize| self.vertices.get(piece).map_or(Point::ZERO, |v| v.point());
+        let mut reps: Vec<(usize, Point)> = Vec::new();
+        for l in &loops {
+            if !reps.iter().any(|(p, _)| *p == l.piece) {
+                reps.push((l.piece, self.vertices.get(l.point).map_or(Point::ZERO, |v| v.point())));
+            }
+        }
+        reps.sort_unstable_by_key(|(p, _)| *p);
+        let pieces: Vec<usize> = reps.iter().map(|(p, _)| *p).collect();
+        let at = |piece: usize| reps.iter().find(|(p, _)| *p == piece).map_or(Point::ZERO, |(_, q)| *q);
         let around = |piece: usize, l: &FillLoop| l.piece != piece && l.bbox.contains(at(piece)) && l.path.winding(at(piece)) != 0;
         // Outermost first: a piece is inside more loops of other pieces than any piece around it.
         let mut order: Vec<(usize, usize)> = pieces.iter().map(|p| (loops.iter().filter(|l| around(*p, l)).count(), *p)).collect();
