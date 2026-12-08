@@ -11,7 +11,10 @@ pub struct Forward {
 impl Session {
     /// Explicit file or prototype selection keeps the selected tab in front after a targeted call.
     pub(super) fn command_shows_document(command: &str) -> bool {
-        matches!(command, "file.new" | "file.open" | "doc.switch" | "doc.nextTab" | "doc.previousTab" | "proto.present" | "proto.preview")
+        matches!(
+            command,
+            "file.new" | "file.open" | "file.reopenClosed" | "doc.switch" | "doc.nextTab" | "doc.previousTab" | "proto.present" | "proto.preview"
+        )
     }
 
     /// Lets the UI distinguish explicit file selection from temporary request routing.
