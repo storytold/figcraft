@@ -584,6 +584,10 @@ fn apply_geometry(
                 }
             };
             resize_node(doc, id, nw, nh)?;
+            // A height set, even to the one it has, is the one a board shape keeps.
+            if !is_w {
+                give_height(doc, id);
+            }
             // Explicit size makes text fixed in that dimension.
             if let Some(t) = doc.get_mut(id)?.kind.text_mut() {
                 t.fix_size(is_w, !is_w);
@@ -1655,6 +1659,16 @@ pub fn resize_node(doc: &mut Document, id: NodeId, w: f64, h: f64) -> Result<()>
     let (ow, oh) = (n.width, n.height);
     let group = n.kind.bounds_follow_children();
     let section = matches!(n.kind, NodeKind::Section { .. });
+    // Board shapes inside it that the scaling or its constraints resize are given their new size.
+    let inner: Vec<(NodeId, (f64, f64))> = if crate::board::is_board(doc) && !n.children.is_empty() {
+        doc.subtree(id)
+            .into_iter()
+            .filter(|c| *c != id)
+            .filter_map(|c| doc.node(c).filter(|k| matches!(k.board, Some(figcraft_doc::BoardItem::Shape { .. }))).map(|k| (c, (k.width, k.height))))
+            .collect()
+    } else {
+        Vec::new()
+    };
     figcraft_layout::set_size(doc, id, w, h);
     if section {
         // Sections have no constraints: what's in them stays as it is.
@@ -1666,7 +1680,32 @@ pub fn resize_node(doc: &mut Document, id: NodeId, w: f64, h: f64) -> Result<()>
         // In an auto layout frame this moves only the children that ignore auto layout.
         figcraft_layout::apply_constraints(doc, id, ow, oh);
     }
+    give_size(doc, id, (ow, oh), (w, h));
+    for (c, old) in inner {
+        if let Some(now) = doc.node(c).map(|k| (k.width, k.height)) {
+            give_size(doc, c, old, now);
+        }
+    }
     Ok(())
+}
+
+/// A board shape resized from `old` to `new` (width, height) remembers its new height as the one
+/// it was given, for the normalize pass to fit its text to (`board::settle_text`): a wider shape
+/// keeps its height instead of shrinking to its text.
+pub fn give_size(doc: &mut Document, id: NodeId, old: (f64, f64), new: (f64, f64)) {
+    if (new.0 - old.0).abs() > 1e-9 || (new.1 - old.1).abs() > 1e-9 {
+        give_height(doc, id);
+    }
+}
+
+/// A board shape given its height on purpose (resized, or its height set even to what it is)
+/// keeps that height as the one it was given: it shrinks back to it, never below.
+pub fn give_height(doc: &mut Document, id: NodeId) {
+    let Some(h) = doc.node(id).filter(|n| matches!(n.board, Some(figcraft_doc::BoardItem::Shape { .. }))).map(|n| n.height) else { return };
+    if let Some(figcraft_doc::BoardItem::Shape { fit, .. }) = doc.node_mut(id).and_then(|n| n.board.as_mut()) {
+        fit.set_height = Some(h);
+        fit.given = true;
+    }
 }
 
 /// The design-panel view of a node (used by the UI and inspect).

@@ -258,7 +258,7 @@ fn pick(app: &mut FigApp, ctx: &egui::Context, id: NodeId, (b, next): (figcraft_
         return;
     }
     let own = match app.session.doc().ok().and_then(|d| d.node(from)).and_then(|n| n.board.as_ref()) {
-        Some(BoardItem::Shape { shape }) => Some(*shape),
+        Some(BoardItem::Shape { shape, .. }) => Some(*shape),
         _ => None,
     };
     let centre = app.to_screen(at.0, at.1);

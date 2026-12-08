@@ -38,6 +38,7 @@ pub(crate) use rulers::{status_badge, status_label};
 pub mod board_bar;
 pub mod board_connect;
 pub mod board_facilitate;
+pub mod board_fit;
 pub mod comments;
 pub mod cursors;
 pub mod frame_labels;
@@ -648,6 +649,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     crate::stamp_wheel::emotes(app, &painter, &ctx);
     crate::board_bar::show(app, &ctx);
     crate::board_connect::show(app, &ctx);
+    crate::board_fit::show(app, &ctx);
     crate::mind_handles::show(app, &ctx);
     crate::stamp_wheel::show(app, &ctx);
     crate::board_facilitate::show(app, &ctx, rect);
