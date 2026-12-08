@@ -75,7 +75,7 @@ fn a_row_renames_its_node_and_enter_adds_the_next_topic_to_type_in() {
     assert_eq!(rows.len(), 5);
     let (new, depth) = rows[3];
     assert_eq!((rows[2].0, depth), (kids[1], 1), "a sibling right after it");
-    assert!(u.app.session.doc().unwrap().node(new).is_some_and(|n| n.board == Some(BoardItem::MindNode)));
+    assert!(u.app.session.doc().unwrap().node(new).is_some_and(|n| matches!(n.board, Some(BoardItem::MindNode { .. }))));
     assert!(editing(&u, new), "the new topic's row takes the keyboard");
 }
 
