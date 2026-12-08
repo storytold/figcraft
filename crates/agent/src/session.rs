@@ -177,7 +177,10 @@ impl Agent {
         self.look_up_limits();
         if self.budget() == 0 {
             self.messages.pop();
-            return Err("the model's context window is set to 0 tokens; set it on the connection".into());
+            return Err(format!(
+                "the model's context window ({} tokens) leaves no room for a request beside the agent's instructions and its answer; choose a model with a larger window",
+                self.context_window()
+            ));
         }
         self.trim();
         if self.messages.last().map(message_chars).unwrap_or(0) > self.budget() {
@@ -515,7 +518,8 @@ impl Agent {
         self.messages = file.messages;
         self.usage = file.usage;
         self.cli_session = file.cli_kind.zip(file.cli_session);
-        self.trim();
+        // Not trimmed here: the next request trims it once the model's own limits are known, so
+        // a conversation the model has room for keeps its older steps.
         Ok(())
     }
 
@@ -528,7 +532,13 @@ impl Agent {
 
     /// Characters of conversation the model's context window takes, with room for the answer.
     fn budget(&self) -> usize {
-        budget_chars(self.context_window(), self.output_limit())
+        budget_chars(self.context_window(), self.output_limit(), self.overhead())
+    }
+
+    /// Characters every API request carries besides the conversation: the instructions and the
+    /// tool definitions.
+    fn overhead(&self) -> usize {
+        self.system.len() + serde_json::to_string(&self.tools).map_or(0, |t| t.len())
     }
 
     /// Ask the endpoint for the selected model's limits, once per connection (dialect, endpoint,
@@ -607,13 +617,14 @@ fn connection_id(p: &Provider) -> u64 {
     h.finish()
 }
 
-/// Characters of conversation a context window of `window` tokens takes, leaving room for an
-/// answer of `output` tokens (at least 24,000 characters where the window has them, never more
-/// than half of it), up to 800,000. A window too small for any request gives 0.
-fn budget_chars(window: u32, output: u32) -> usize {
+/// Characters of conversation a context window of `window` tokens takes beside `overhead`
+/// characters every request carries (the instructions and tool definitions), leaving room for an
+/// answer of `output` tokens (and at least 24,000 characters where half the window has them), up
+/// to 800,000. A window too small for any request gives 0.
+fn budget_chars(window: u32, output: u32, overhead: usize) -> usize {
     let window = (window as usize).saturating_mul(CHARS_PER_TOKEN);
-    let room = (output as usize).saturating_mul(CHARS_PER_TOKEN).max(24_000).min(window / 2);
-    window.saturating_sub(room).min(800_000)
+    let room = (output as usize).saturating_mul(CHARS_PER_TOKEN).max(24_000.min(window / 2));
+    window.saturating_sub(room).saturating_sub(overhead).min(800_000)
 }
 
 /// The conversation without its images, for a model that reads none; each left-out image is named
@@ -1003,7 +1014,8 @@ mod tests {
         // The stored connection says 128,000 tokens and 8,192 out; the model reports far more.
         let mut agent = agent_for("https://api.deepseek.com/v1", "deepseek-flash");
         let before = agent.budget();
-        assert!((300_000..400_000).contains(&before), "the connection's window: {before}");
+        assert_eq!(before, budget_chars(128_000, 8_192, agent.overhead()), "the connection's window");
+        assert!(before > 0);
         report(&mut agent, ModelLimits { context_window: Some(1_048_576), max_output: Some(393_216) });
         assert_eq!(agent.context_window(), 1_048_576);
         assert_eq!(agent.budget(), 800_000, "the model's window reaches the cap");
@@ -1026,7 +1038,7 @@ mod tests {
         assert_eq!(agent.output_limit(), 8_192);
         report(&mut agent, ModelLimits { context_window: Some(32_000), max_output: Some(4_096) });
         assert_eq!(agent.output_limit(), 4_096, "never more than the model offers");
-        assert_eq!(agent.budget(), 32_000 * CHARS_PER_TOKEN - 24_000);
+        assert_eq!(agent.budget(), (32_000 * CHARS_PER_TOKEN - 24_000).saturating_sub(agent.overhead()));
         agent.provider.max_tokens = 64_000;
         report(&mut agent, ModelLimits { context_window: None, max_output: Some(100_000) });
         assert_eq!(agent.output_limit(), 64_000, "a higher value set on the connection is kept");
@@ -1065,21 +1077,31 @@ mod tests {
 
     #[test]
     fn a_request_never_gets_more_room_than_the_window_leaves() {
+        // Through the agent, as a request is sized: the output limit it really asks for, and the
+        // instructions and tools every request carries.
+        let mut agent = agent_for("https://example.test/v1", "m");
+        let overhead = agent.overhead();
+        assert!(overhead > 0, "the instructions and tools count");
         for window in [0, 1, 100, 8_000, 16_000, 32_000, 128_000, 1_048_576, u32::MAX] {
             for output in [1, 4_096, 8_192, 32_768, 393_216, u32::MAX] {
-                let budget = budget_chars(window, output);
+                agent.provider.max_tokens = output;
+                report(&mut agent, ModelLimits { context_window: Some(window), max_output: Some(output) });
+                let budget = agent.budget();
+                let answer = (agent.output_limit() as usize) * CHARS_PER_TOKEN;
                 let room = (window as usize) * CHARS_PER_TOKEN;
-                let answer = (output as usize).saturating_mul(CHARS_PER_TOKEN).min(room / 2);
-                assert!(budget <= room - answer, "{window}/{output}: {budget}");
+                assert!(budget == 0 || budget + answer + overhead <= room, "{window}/{output}: {budget}");
                 assert!(budget <= 800_000);
             }
         }
-        assert_eq!(budget_chars(0, 8_192), 0, "no window, no request");
-        assert_eq!(budget_chars(16_000, 8_192), 48_000 / 2, "the answer's room is at most half the window");
-        assert_eq!(budget_chars(32_000, 8_192), 96_000 - 24_576);
-        assert_eq!(budget_chars(u32::MAX, 8_192), 800_000);
-        assert_eq!(budget_chars(200_000, 32_768), 600_000 - 32_768 * CHARS_PER_TOKEN);
-        assert_eq!(budget_chars(128_000, 1_000), 384_000 - 24_000, "at least 24,000 characters stay free");
+        assert_eq!(budget_chars(0, 1, 0), 0, "no window, no request");
+        assert_eq!(budget_chars(1, 1, 0), 0, "the answer takes all of a one-token window");
+        assert_eq!(budget_chars(16_000, 8_000, 0), 24_000);
+        assert_eq!(budget_chars(32_000, 8_192, 0), 96_000 - 24_576);
+        assert_eq!(budget_chars(32_000, 8_192, 10_000), 96_000 - 24_576 - 10_000);
+        assert_eq!(budget_chars(32_000, 8_192, 200_000), 0, "the instructions alone overflow it");
+        assert_eq!(budget_chars(u32::MAX, 8_192, 50_000), 800_000);
+        assert_eq!(budget_chars(200_000, 32_768, 0), 600_000 - 32_768 * CHARS_PER_TOKEN);
+        assert_eq!(budget_chars(128_000, 1_000, 0), 384_000 - 24_000, "at least 24,000 characters stay free");
     }
 
     #[test]
@@ -1087,14 +1109,47 @@ mod tests {
         let mut agent = agent_for("https://example.test/v1", "m");
         report(&mut agent, ModelLimits { context_window: Some(16_000), max_output: Some(16_000) });
         assert_eq!(agent.output_limit(), 8_000);
-        assert_eq!(agent.budget(), 48_000 - 24_000);
-        // A window of 0 refuses the request with a reason instead of sending it.
-        agent.provider.context_window = 0;
-        report(&mut agent, ModelLimits::default());
+        assert_eq!(agent.budget(), (48_000 - 24_000usize).saturating_sub(agent.overhead()));
+    }
+
+    #[test]
+    fn a_window_without_room_for_a_request_refuses_it_before_sending() {
         let cancel = Arc::new(AtomicBool::new(false));
-        let err = agent.run_turn("hi", None, &|_| {}, &cancel).err().unwrap_or_default();
-        assert!(err.contains("context window"), "{err}");
-        assert!(agent.messages.is_empty(), "the refused request is not kept");
+        for window in [0, 1, 1_000] {
+            let mut agent = agent_for("https://example.test/v1", "m");
+            report(&mut agent, ModelLimits { context_window: Some(window), max_output: Some(1) });
+            assert_eq!(agent.budget(), 0, "{window}");
+            // A request that reached the network would fail on the unreachable test host instead.
+            let err = agent.run_turn("hi", None, &|_| {}, &cancel).err().unwrap_or_default();
+            assert!(err.contains("leaves no room for a request"), "{window}: {err}");
+            assert!(agent.messages.is_empty(), "the refused request is not kept");
+        }
+    }
+
+    #[test]
+    fn a_reopened_conversation_is_sized_by_the_models_limits_not_the_connections() {
+        let dir = std::env::temp_dir().join(format!("figcraft-conv-limits-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("chat.context.json");
+        let step = |_| Message {
+            role: Role::User,
+            blocks: vec![Block::ToolResult { id: "t".into(), name: "inspect_document".into(), ok: true, text: "x".repeat(10_000), images: vec![] }],
+        };
+        // 500,000 characters: more than the stored 128,000-token window takes, within the model's.
+        let mut agent = agent_for("https://api.deepseek.com/v1", "deepseek-flash");
+        agent.messages = (0..50).map(step).collect();
+        let total: usize = agent.messages.iter().map(message_chars).sum();
+        assert!(total > agent.budget());
+        agent.save_history(&path).expect("saved");
+
+        let mut back = agent_for("https://api.deepseek.com/v1", "deepseek-flash");
+        back.load_history(&path).expect("loaded");
+        assert_eq!(back.messages.iter().map(message_chars).sum::<usize>(), total, "nothing left out on reopening");
+        // The next request trims only after the model's limits are known.
+        report(&mut back, ModelLimits { context_window: Some(1_048_576), max_output: Some(393_216) });
+        back.trim();
+        assert_eq!(back.messages.iter().map(message_chars).sum::<usize>(), total, "the model has room for all of it");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

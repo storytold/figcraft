@@ -209,9 +209,12 @@ limit (`max_output_tokens`, `max_completion_tokens`, `top_provider.max_completio
 after a minute, and at once when the connection changes. The answer may use the reported output
 limit up to 32,768 tokens (or a higher `maxTokens` saved on the connection), never more than half
 the context window; an OpenAI-compatible request sends it as `max_tokens` only when the endpoint
-reported one. The conversation is sized at about three characters a token: the window less room
-for the answer (at least 24,000 characters, at most half the window), up to 800,000 characters.
-A request larger than that is refused before it is sent.
+reported one. The conversation is sized at about three characters a token: the window less the
+answer's output limit (and at least 24,000 characters where half the window has them) and less the
+instructions and tool definitions every request carries, up to 800,000 characters. A request
+larger than that is refused before it is sent, and a window with no room left at all refuses
+every request with a message saying so. A reopened conversation is trimmed to that size on its
+next request, once the model's limits are known, not when it is loaded.
 
 ## Tools and permissions
 
