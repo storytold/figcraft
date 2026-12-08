@@ -163,7 +163,8 @@ fn after_delays_follow_their_link_once_the_screen_has_shown() {
 /// timers past the browser's limit fire at once, hash changes arrive as tasks after the timers
 /// already due, and a new tab opened without a click is blocked. A test's scenario follows it:
 /// `step(ms, name)` runs the clock to `ms` and notes what shows as `name`, `tap(screen, layer)`
-/// clicks a layer's link, `away(ms)` leaves the page until `ms` and comes back to it.
+/// clicks a layer's link, `away(ms)` leaves the page until `ms` and comes back to it. `played`
+/// lists the transition classes that played (only with `MOTION`).
 const PAGE_HARNESS: &str = r##"
 const fs = require('fs');
 const html = fs.readFileSync(process.argv[process.argv.length - 1], 'utf8');
@@ -171,7 +172,7 @@ let now = 0, seq = 0, timers = [];
 const setTimeout = (f, d) => { d = +d; if (!(d <= 2147483647)) d = 1; const id = ++seq; timers.push({ id, at: now + Math.max(d, 0), f }); return id; };
 const clearTimeout = id => { timers = timers.filter(x => x.id !== id); };
 const advance = to => { for (;;) { timers.sort((a, b) => a.at - b.at || a.id - b.id); const n = timers[0]; if (!n || n.at > to) break; timers.shift(); now = n.at; n.f(); } now = to; };
-const hashListeners = [], clicks = [], visits = [], opened = [];
+const hashListeners = [], clicks = [], visits = [], opened = [], played = [];
 let entries = [{ hash: '', state: null }], idx = 0;
 const hashchange = () => setTimeout(() => hashListeners.forEach(f => f()), 0);
 const location = {
@@ -192,14 +193,17 @@ const history = {
 };
 const sections = [];
 for (const m of html.matchAll(/<section id="(s\d+)" class="([^"]*)"[^>]*>([\s\S]*?)<\/section>/g)) {
-  const s = { id: m[1], classList: { contains: c => m[2].split(' ').includes(c) }, anchors: [] };
+  const s = {
+    id: m[1], classList: { contains: c => m[2].split(' ').includes(c), add() {}, remove() {} }, anchors: [],
+    getBoundingClientRect: () => ({ top: 0, right: 0, bottom: 0, left: 0 }), style: { setProperty() {}, removeProperty() {} }, querySelector: () => ({}),
+  };
   for (const am of m[3].matchAll(/<a ([^>]*)>([^<]*)<\/a>/g)) {
     const at = {};
     for (const x of am[1].matchAll(/([\w-]+)(?:="([^"]*)")?/g)) at[x[1]] = x[2] ?? '';
     const href = at.href || '';
     const a = {
       text: am[2], label: at['aria-label'], href: href.startsWith('#') ? 'file:///p.html' + href : href, hash: href.startsWith('#') ? href : '',
-      target: at.target || '', hidden: 'hidden' in at, className: '', dataset: { after: at['data-after'] },
+      target: at.target || '', hidden: 'hidden' in at, className: '', dataset: { after: at['data-after'], t: at['data-t'], r: at['data-r'] },
       matches: sel => sel === '[href^="#s"]' && href.startsWith('#s'), closest: () => a,
       click() {
         let prevented = false;
@@ -220,7 +224,7 @@ const document = {
   getElementById: id => sections.find(s => s.id === id) || null,
   querySelector: sel =>
     sel === '.start' ? sections.find(s => s.classList.contains('start')) : sel === '.s:target' ? sections.find(s => '#' + s.id === location.hash) || null : null,
-  body: { classList: { add() {}, remove() {} }, offsetWidth: 0 },
+  body: { classList: { add: c => played.push(c), remove() {} }, offsetWidth: 0 },
   querySelectorAll: sel => (sel === '.late' ? all().filter(a => a.className === 'late') : []),
 };
 const open = u => { opened.push(u); return null; };
@@ -228,12 +232,13 @@ const performance = { now: () => now };
 const pageListeners = { pagehide: [], pageshow: [] };
 const addEventListener = (k, f) => { if (k === 'hashchange') hashListeners.push(f); else if (pageListeners[k]) pageListeners[k].push(f); };
 const a = html.indexOf('<script>') + 8;
-// Transitions are not played here: the viewer asks for reduced motion.
-const matchMedia = () => ({ matches: true });
-new Function('document', 'location', 'history', 'performance', 'setTimeout', 'clearTimeout', 'open', 'addEventListener', 'matchMedia', html.slice(a, html.indexOf('</' + 'script>', a)))(
-  document, location, history, performance, setTimeout, clearTimeout, open, addEventListener, matchMedia);
+// Unless the test asks for motion, the viewer asks for reduced motion and no transition plays.
+const matchMedia = () => ({ matches: !MOTION });
+const getComputedStyle = () => ({ transitionDuration: '0.3s' });
+new Function('document', 'location', 'history', 'performance', 'setTimeout', 'clearTimeout', 'open', 'addEventListener', 'matchMedia', 'getComputedStyle', html.slice(a, html.indexOf('</' + 'script>', a)))(
+  document, location, history, performance, setTimeout, clearTimeout, open, addEventListener, matchMedia, getComputedStyle);
 const out = {};
-const snap = k => { out[k] = { hash: location.hash, visits: visits.slice(), opened: opened.slice(), shown: all().filter(a => !a.hidden && a.className === 'late').map(a => a.text) }; };
+const snap = k => { out[k] = { hash: location.hash, visits: visits.slice(), played: played.slice(), opened: opened.slice(), shown: all().filter(a => !a.hidden && a.className === 'late').map(a => a.text) }; };
 const step = (to, k) => { advance(to); snap(k); };
 const tap = (id, label) => { sections.find(s => s.id === id).anchors.find(a => a.label === label).click(); };
 // The tab leaves for another page until `to`, then the browser brings this one back from its
@@ -243,6 +248,11 @@ const away = to => { pageListeners.pagehide.forEach(f => f({ persisted: true }))
 
 /// What the page's script did in `scenario` (see `PAGE_HARNESS`), or `None` without Node.js.
 fn play(html: &str, scenario: &str) -> Option<Value> {
+    play_with(html, scenario, false)
+}
+
+/// `play`, with transitions playing when `motion` is on.
+fn play_with(html: &str, scenario: &str, motion: bool) -> Option<Value> {
     use std::io::Write as _;
     use std::process::{Command, Stdio};
 
@@ -259,7 +269,7 @@ fn play(html: &str, scenario: &str) -> Option<Value> {
         }
         Err(e) => panic!("{e}"),
     };
-    let script = format!("{PAGE_HARNESS}{scenario}\nconsole.log(JSON.stringify(out));\n");
+    let script = format!("const MOTION = {motion};{PAGE_HARNESS}{scenario}\nconsole.log(JSON.stringify(out));\n");
     child.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -502,4 +512,26 @@ fn springs_play_sampled_over_their_settle_time_and_repeats_share_a_class() {
     assert!(css.contains(&format!("transition:transform {secs}s linear(0,")), "{css}");
     assert!(css.contains(".t0.from .in img{transform:translate(0%,-100%)}"), "moving in downward starts above: {css}");
     assert!(!css.contains(".t0 .out img"), "move in leaves the screen under it in place");
+}
+
+#[test]
+fn a_delayed_back_changes_screens_instantly_and_a_clicked_one_plays_the_reverse() {
+    let mut s = Session::new();
+    let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100})));
+    let b = idv(&ex(&mut s, "frame.create", json!({"x": 200, "y": 0, "width": 100, "height": 100})));
+    let go = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20, "parent": a, "name": "Go"})));
+    let back = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20, "parent": b, "name": "Back"})));
+    ex(&mut s, "proto.interaction.add", json!({"id": go, "dest": b, "transition": {"type": "push", "direction": "left"}}));
+    ex(&mut s, "proto.interaction.add", json!({"id": back, "action": {"type": "back"}}));
+    ex(&mut s, "proto.interaction.add", json!({"id": b, "trigger": {"type": "afterDelay", "ms": 1000}, "action": {"type": "back"}}));
+    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+    // In with a push and back by hand, then in again and back after the delay.
+    let scenario = "tap('s0', 'Go'); advance(100); tap('s1', 'Back'); step(500, 'byHand'); tap('s0', 'Go'); advance(600); step(2000, 'delayed');";
+    let Some(r) = play_with(&html, scenario, true) else { return };
+
+    let home = screen(&html, 0);
+    let class = |attr: &str| format!("t{}", home[home.find(&format!("data-{attr}=\"")).unwrap() + 8..].split('"').next().unwrap());
+    assert_eq!(r["byHand"]["played"], json!([class("t"), class("r")]), "a Back by hand plays the push reversed");
+    assert_eq!(r["delayed"]["hash"], "", "the delay went back: {r}");
+    assert_eq!(r["delayed"]["played"], json!([class("t"), class("r"), class("t")]), "the delayed Back plays no transition");
 }

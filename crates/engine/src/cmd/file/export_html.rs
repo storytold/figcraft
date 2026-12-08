@@ -33,17 +33,18 @@ const MAX_SIDE: f64 = 8192.0;
 /// Following a link cancels them at once (`stop`), and a timer only acts while its own screen
 /// still shows and no screen change came in between (`g`), so a timer due in the same moment
 /// can't follow a link of the screen that just went away. Long delays wait in steps the browser's
-/// timer can hold. A delayed link is followed as a click on it, and changes screens
-/// instantly (it carries no transition). A new tab the browser blocks without a click shows the link instead, for the viewer
-/// to click. A history entry the script didn't arm itself (`on` holds the one it did, none after a
+/// timer can hold. A delayed link is followed as a click on it, and changes screens instantly: a
+/// screen link carries no transition, and the screen change a delayed Back makes (`q`) skips the
+/// reverse of the entry it leaves. A new tab the browser blocks without a click shows the link
+/// instead, for the viewer to click. A history entry the script didn't arm itself (`on` holds the one it did, none after a
 /// cancel) arms its screen when it shows, also when it shows the same screen as the last, as the
 /// start screen's entries with and without a fragment do. Leaving the page (a link in the same
 /// tab) cancels the timers; when the browser brings the page back from its cache, the screen's
 /// delays count again from then.
 const NAV_SCRIPT: &str = "const R=matchMedia('(prefers-reduced-motion: reduce)'),b=document.body,shown=()=>document.querySelector('.s:target')||document.querySelector('.start');\
-let st=history.state||{i:0},cur=shown(),end,tm=[],g=0,on;\
+let st=history.state||{i:0},cur=shown(),end,tm=[],g=0,on,q=0;\
 const stop=()=>{tm.forEach(clearTimeout);tm=[];g++;on=null};\
-const fire=a=>{if(!a.target)return a.click();const w=open(a.href,'_blank');if(w)w.opener=null;else{a.hidden=false;a.className='late'}};\
+const fire=a=>{if(!a.target){q=a.href.startsWith('javascript:')&&!!history.state;return a.click()}const w=open(a.href,'_blank');if(w)w.opener=null;else{a.hidden=false;a.className='late'}};\
 const arm=()=>{stop();document.querySelectorAll('.late').forEach(a=>{a.hidden=true;a.className=''});on=location.hash;const s=shown(),k=g;\
 s.querySelectorAll('a[data-after]').forEach(a=>{const at=performance.now()+ +a.dataset.after;\
 const w=()=>{if(k!==g||shown()!==s)return;const r=at-performance.now();if(r>0)tm.push(setTimeout(w,Math.min(r,2e9)));else fire(a)};\
@@ -51,9 +52,9 @@ tm.push(setTimeout(w,Math.min(+a.dataset.after,2e9)))})};\
 document.addEventListener('click',e=>{const a=e.target.closest('a');if(!a||a.target)return;\
 if(a.matches('[href^=\"#s\"]')){e.preventDefault();if(a.hash!==location.hash){location.hash=a.hash;history.replaceState({i:st.i+1,t:a.dataset.t,r:a.dataset.r},'');arm()}}\
 else if(a.href.startsWith('javascript:')&&history.state)stop()});\
-addEventListener('hashchange',()=>{const n=history.state||{i:0},f=cur,t=shown(),k=n.i>st.i?n.t:n.i<st.i?st.r:null;st=n;cur=t;if(end)end();if(k!=null&&f&&t&&f!==t&&!R.matches)play(f,t,'t'+k);\
+addEventListener('hashchange',()=>{const n=history.state||{i:0},f=cur,t=shown(),k=q?null:n.i>st.i?n.t:n.i<st.i?st.r:null;q=0;st=n;cur=t;if(end)end();if(k!=null&&f&&t&&f!==t&&!R.matches)play(f,t,'t'+k);\
 if(location.hash!==on)arm()});\
-addEventListener('pagehide',stop);addEventListener('pageshow',e=>{if(e.persisted)arm()});arm();\
+addEventListener('pagehide',stop);addEventListener('pageshow',e=>{if(e.persisted){q=0;arm()}});arm();\
 function play(f,t,c){f.classList.add('out');t.classList.add('in');b.classList.add(c,'from');\
 const a=t.getBoundingClientRect(),o=f.getBoundingClientRect();f.style.setProperty('--clip',`inset(${a.top-o.top}px ${o.right-a.right}px ${o.bottom-a.bottom}px ${a.left-o.left}px)`);\
 b.offsetWidth;b.classList.remove('from');\
