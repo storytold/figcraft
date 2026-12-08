@@ -545,7 +545,7 @@ pub(crate) fn add_readable_image(doc: &mut Document, bytes: Vec<u8>) -> std::res
 }
 
 /// The image `cmd` was given: `data` (base64) or a `path`, whose size is capped.
-pub(super) fn image_bytes(cmd: &str, p: &Value) -> Result<Vec<u8>> {
+pub(crate) fn image_bytes(cmd: &str, p: &Value) -> Result<Vec<u8>> {
     if let Some(b64) = string(p, "data") {
         use base64::Engine as _;
         let b64 = b64.split_once(',').map(|(_, d)| d.to_string()).unwrap_or(b64);

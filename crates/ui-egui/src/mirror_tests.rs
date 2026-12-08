@@ -292,3 +292,744 @@ fn a_mirrored_header_paints_the_component_icon_right_of_its_name() {
         }
     }
 }
+
+/// The Assets panel's x range: on the left after the rail, or mirrored on the right before it.
+fn assets_panel(u: &Ui) -> (f32, f32) {
+    let w = u.app.ui.left_width;
+    if u.app.ui.mirrored { (WINDOW_W - layers::RAIL_WIDTH - w, WINDOW_W - layers::RAIL_WIDTH) } else { (layers::RAIL_WIDTH, layers::RAIL_WIDTH + w) }
+}
+
+/// A file with a component "Buttons/Primary" (a tile in the "Buttons" folder) and a paint style
+/// "Brand", its Assets panel showing, mirrored or not.
+fn assets_ui(mirrored: bool) -> Ui {
+    let mut s = Session::new();
+    let f = s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 80, "height": 40, "name": "Buttons/Primary"})).unwrap();
+    s.execute("component.create", &json!({"ids": [f["id"]]})).unwrap();
+    s.execute("style.create", &json!({"type": "paint", "name": "Brand", "value": [{"type": "solid", "color": "#0D99FF"}]})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let mut u = Ui::new(s);
+    u.app.ui.left_tab = crate::LeftTab::Assets;
+    u.app.ui.mirrored = mirrored;
+    u.frame(vec![]);
+    u.frame(vec![]);
+    u
+}
+
+/// How far in from the Assets panel's start edge (its left, or its right when mirrored) `x` is.
+fn from_start(u: &Ui, x: f32) -> f32 {
+    let (left, right) = assets_panel(u);
+    if u.app.ui.mirrored { right - x } else { x - left }
+}
+
+/// The near and far edges of `r`, measured from the panel's start edge.
+fn span(u: &Ui, r: egui::Rect) -> (f32, f32) {
+    let (a, b) = (from_start(u, r.min.x), from_start(u, r.max.x));
+    (a.min(b), a.max(b))
+}
+
+/// The shapes of one frame, flattened.
+fn painted_shapes(u: &mut Ui) -> Vec<egui::Shape> {
+    u.frame(vec![]);
+    crate::live_tests::flat(&u.frame_output(vec![]).shapes)
+}
+
+/// Where the first text `s` painted in the Assets panel starts, measured from the panel's start
+/// edge, and its rectangle.
+fn text_span(u: &Ui, shapes: &[egui::Shape], s: &str) -> (f32, egui::Rect) {
+    let (left, right) = assets_panel(u);
+    text_where(u, shapes, s, |t, r| t == s && (left..=right).contains(&r.min.x))
+}
+
+/// Where the first text `pick` accepts (given its text and rectangle) starts, measured from the
+/// left panel's start edge, and its rectangle; `s` names it when there is none. The rectangle is
+/// where the text shows, also for a right-aligned wrapped label, which hangs left of its position.
+fn text_where(u: &Ui, shapes: &[egui::Shape], s: &str, pick: impl Fn(&str, egui::Rect) -> bool) -> (f32, egui::Rect) {
+    let r = shapes
+        .iter()
+        .filter_map(|s| match s {
+            egui::Shape::Text(t) => Some((t.galley.text(), t.galley.rect.translate(t.pos.to_vec2()))),
+            _ => None,
+        })
+        .find(|(t, r)| pick(t, *r))
+        .unwrap_or_else(|| panic!("no text {s:?} in the panel"))
+        .1;
+    (from_start(u, if u.app.ui.mirrored { r.max.x } else { r.min.x }), r)
+}
+
+/// What isn't text, narrower than `narrower_than`, painted across `y` in the start half of the
+/// Assets panel (an icon, a swatch, a chevron), as one span from the panel's start edge.
+fn marks_at(u: &Ui, shapes: &[egui::Shape], y: f32, narrower_than: f32) -> (f32, f32) {
+    let (left, right) = assets_panel(u);
+    let half = (right - left) / 2.0;
+    let all = shapes
+        .iter()
+        .filter(|s| !matches!(s, egui::Shape::Text(_)))
+        .map(egui::Shape::visual_bounding_rect)
+        .filter(|r| r.is_positive() && r.y_range().contains(y) && r.width() < narrower_than && r.min.x >= left && r.max.x <= right)
+        .filter(|r| span(u, *r).1 < half)
+        .fold(egui::Rect::NOTHING, |a, r| a.union(r));
+    assert!(all.is_positive(), "nothing painted at y {y}");
+    span(u, all)
+}
+
+/// Positions in the Assets panel, each measured from the panel's start edge.
+#[derive(Debug, PartialEq)]
+struct AssetsLayout {
+    search_field: (f32, f32),
+    search_text: f32,
+    libraries_button: f32,
+    folder_chevron: (f32, f32),
+    folder_name: f32,
+    tile: (f32, f32),
+    tile_name: f32,
+    style_swatch: (f32, f32),
+    style_name: f32,
+}
+
+fn assets_layout(u: &mut Ui) -> AssetsLayout {
+    let shapes = painted_shapes(u);
+    let (search_text, hint) = text_span(u, &shapes, "Search assets");
+    let field_fill = crate::theme::Tokens::get(&u.ctx).field;
+    let rect_with = |pick: &dyn Fn(egui::Rect) -> bool| {
+        shapes.iter().find_map(|s| match s {
+            egui::Shape::Rect(r) if r.fill == field_fill && pick(r.rect) => Some(r.rect),
+            _ => None,
+        })
+    };
+    let search_field = span(u, rect_with(&|r| r.contains(hint.center())).expect("the search field"));
+    let tile = span(u, rect_with(&|r| r.width() > 40.0 && (r.width() - r.height()).abs() < 0.5).expect("the component's tile"));
+    let folder = crate::live_tests::texts(&shapes).into_iter().find(|(t, _, _)| t.ends_with("Buttons")).expect("the folder heading").0;
+    let (folder_name, folder_rect) = text_span(u, &shapes, &folder);
+    let folder_chevron = marks_at(u, &shapes, folder_rect.center().y, 20.0);
+    let (tile_name, _) = text_span(u, &shapes, "Primary");
+    let (style_name, brand) = text_span(u, &shapes, "Brand");
+    let style_swatch = marks_at(u, &shapes, brand.center().y, 30.0);
+    let libraries = crate::panel_width_tests::control(u, egui::accesskit::Role::Button, "Libraries").expect("the Libraries button");
+    AssetsLayout {
+        search_field,
+        search_text,
+        libraries_button: from_start(u, libraries.x),
+        folder_chevron,
+        folder_name,
+        tile,
+        tile_name,
+        style_swatch,
+        style_name,
+    }
+}
+
+/// The Assets panel mirrors: its rows start at the panel's right end, the search field (its
+/// magnifier and text) reads from the right with the Libraries button at the row's left end,
+/// folder chevrons, thumbnails and style swatches are on the start edge, and each is exactly as
+/// far from it as in an English panel, which is as it was.
+#[test]
+fn the_assets_panel_mirrors_from_its_right_end() {
+    let mut english = assets_ui(false);
+    let ltr = assets_layout(&mut english);
+    // English, from the panel's left edge (its 1 pt border first), as before: the search field
+    // with its magnifier and hint, the Libraries button after it, the folder's chevron and name,
+    // the first tile and its name, the style's swatch and name.
+    let english_layout = AssetsLayout {
+        search_field: (13.0, 194.0),
+        search_text: 37.0,
+        libraries_button: 212.0,
+        folder_chevron: (19.0, 25.0),
+        folder_name: 34.0,
+        tile: (17.0, 115.5),
+        tile_name: 17.0,
+        style_swatch: (16.0, 30.0),
+        style_name: 41.0,
+    };
+    assert_eq!(ltr, english_layout);
+
+    let mut arabic = assets_ui(true);
+    let rtl = assets_layout(&mut arabic);
+    assert_eq!(rtl, ltr, "mirrored, each as far from the right edge as it is from the left in English");
+}
+
+/// Dragging a tile of a mirrored Assets panel onto the canvas places an instance there, as in
+/// English.
+#[test]
+fn a_mirrored_assets_tile_drags_onto_the_canvas() {
+    for mirrored in [false, true] {
+        let mut u = assets_ui(mirrored);
+        let instances = |u: &Ui| u.app.session.doc().unwrap().nodes().filter(|n| matches!(n.kind, figcraft_doc::NodeKind::Instance { .. })).count();
+        let shapes = painted_shapes(&mut u);
+        let (_, name) = text_span(&u, &shapes, "Primary");
+        let tile = name.center() - egui::vec2(0.0, 30.0);
+        let canvas = u.app.canvas.rect.center();
+        drag(&mut u, tile, canvas);
+        assert_eq!(instances(&u), 1, "mirrored: {mirrored}, the drop places an instance");
+    }
+}
+
+/// A row's end buttons go to its left end when mirrored: the "Library updates available"
+/// banner's Update button, and in the libraries view an enabled library's Remove button (and
+/// Back at the header's start), each as far from the panel's start edge as in English.
+#[test]
+fn mirrored_assets_rows_end_on_the_left() {
+    use egui::accesskit::Role;
+    let dir = std::env::temp_dir().join(format!("figcraft-mirror-assets-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Library.figcraft");
+    let mut lib = Session::new();
+    lib.execute("style.create", &json!({"type": "paint", "name": "Brand", "value": [{"type": "solid", "color": "#0000FF"}]})).unwrap();
+    lib.execute("library.publish", &json!({})).unwrap();
+    lib.execute("file.saveAs", &json!({"path": path.to_string_lossy()})).unwrap();
+    // An English and a mirrored file using the library's style, which then gets a newer version.
+    let sessions: Vec<Session> = (0..2)
+        .map(|_| {
+            let mut s = Session::new();
+            let added = s.execute("library.add", &json!({"path": path.to_string_lossy()})).unwrap();
+            let r = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40, "height": 40})).unwrap();
+            s.execute("select.set", &json!({"ids": [r["id"]]})).unwrap();
+            s.execute("library.applyStyle", &json!({"library": added["id"], "style": "Brand"})).unwrap();
+            s
+        })
+        .collect();
+    lib.execute("style.update", &json!({"style": "Brand", "value": "#00FF00"})).unwrap();
+    lib.execute("library.publish", &json!({})).unwrap();
+    lib.execute("file.save", &json!({})).unwrap();
+    let mut placed = Vec::new();
+    for (s, mirrored) in sessions.into_iter().zip([false, true]) {
+        let mut u = Ui::new(s);
+        u.app.ui.left_tab = crate::LeftTab::Assets;
+        u.app.ui.mirrored = mirrored;
+        u.frame(vec![]);
+        let shapes = painted_shapes(&mut u);
+        let (_, update) = text_span(&u, &shapes, "Update");
+        let (title, _) = text_span(&u, &shapes, "Library updates available");
+        let (_, right) = assets_panel(&u);
+        let update_x = from_start(&u, update.center().x);
+        assert_eq!(update.center().x < right - 120.0, mirrored, "mirrored: {mirrored}, Update at the banner's end");
+        u.app.ui.libraries = true;
+        u.frame(vec![]);
+        let back = crate::panel_width_tests::control(&mut u, Role::Button, "Back to assets").expect("Back");
+        let remove = crate::panel_width_tests::control(&mut u, Role::Button, "Remove library from this file").expect("Remove");
+        let shapes = painted_shapes(&mut u);
+        let (heading, _) = text_span(&u, &shapes, "Libraries");
+        placed.push((title, update_x, from_start(&u, back.x), heading, from_start(&u, remove.x)));
+    }
+    assert_eq!(placed[1], placed[0], "mirrored, each as far from the right edge as it is from the left in English");
+    assert!(placed[0].4 > placed[0].2 + 100.0, "Remove at the row's end, Back at the header's start: {:?}", placed[0]);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir(&dir);
+}
+
+/// A file with a saved version "Kickoff" and a branch "Experiment", its version history showing
+/// in the left panel (where the Assets panel is, see [`assets_panel`]), mirrored or not; and the
+/// version's id.
+fn versions_ui(mirrored: bool) -> (Ui, String) {
+    let mut s = Session::new();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40, "height": 40})).unwrap();
+    let v = s.execute("file.saveVersion", &json!({"name": "Kickoff"})).unwrap()["id"].as_str().unwrap().to_string();
+    s.execute("branch.create", &json!({"name": "Experiment"})).unwrap();
+    s.execute("doc.switch", &json!({"index": 0})).unwrap();
+    let mut u = Ui::new(s);
+    crate::versions::open(&mut u.app);
+    u.app.ui.mirrored = mirrored;
+    u.frame(vec![]);
+    u.frame(vec![]);
+    (u, v)
+}
+
+/// Where the first text starting with `s` painted in the version history (below its title)
+/// starts, measured from the panel's start edge, and its rectangle.
+fn history_text(u: &Ui, shapes: &[egui::Shape], s: &str) -> (f32, egui::Rect) {
+    let (left, right) = assets_panel(u);
+    let (_, title) = text_span(u, shapes, "Version history");
+    text_where(u, shapes, s, |t, r| t.starts_with(s) && r.min.y > title.max.y && r.min.x >= left && r.max.x <= right)
+}
+
+/// Positions in the version history, each measured from the panel's start edge.
+#[derive(Debug, PartialEq)]
+struct VersionsLayout {
+    title: f32,
+    branch_name: f32,
+    branch_state: f32,
+    current: f32,
+    version_name: f32,
+    version_time: f32,
+    version_menu: f32,
+}
+
+fn versions_layout(u: &mut Ui, version: &str) -> VersionsLayout {
+    let shapes = painted_shapes(u);
+    let (title, _) = text_span(u, &shapes, "Version history");
+    let (version_name, name) = history_text(u, &shapes, "Kickoff");
+    // Hovered, the row shows its More button.
+    u.frame(vec![egui::Event::PointerMoved(name.center())]);
+    let shapes = painted_shapes(u);
+    let time = crate::comments::ago_long(u.app.session.ds().unwrap().versions[0].time);
+    let more = u.ctx.read_response(egui::Id::unique(("version_more", version))).expect("the version's More button").rect;
+    VersionsLayout {
+        title,
+        branch_name: history_text(u, &shapes, "Experiment").0,
+        branch_state: history_text(u, &shapes, "Active").0,
+        current: history_text(u, &shapes, "Current version").0,
+        version_name,
+        version_time: history_text(u, &shapes, &time).0,
+        version_menu: from_start(u, more.center().x),
+    }
+}
+
+/// The version history mirrors: the title, the branches' names and states, the timeline's rows
+/// (names and times) run from the panel's right end and each row's More button is at its left
+/// end, each as far from the start edge as in English; the row's menu reads from the right.
+#[test]
+fn the_version_history_mirrors_from_its_right_end() {
+    let mut placed = Vec::new();
+    for mirrored in [false, true] {
+        let (mut u, version) = versions_ui(mirrored);
+        let layout = versions_layout(&mut u, &version);
+        assert!(layout.version_menu > layout.version_name + 100.0, "mirrored: {mirrored}, the menu at the row's end: {layout:?}");
+        // The More menu's items start at the same edge: the left, or the right when mirrored.
+        let more = u.ctx.read_response(egui::Id::unique(("version_more", version.as_str()))).unwrap().rect;
+        u.button(more.center(), true);
+        u.button(more.center(), false);
+        u.frame(vec![]);
+        let shapes = painted_shapes(&mut u);
+        let item = |s: &str| {
+            let (_, p, size) = crate::live_tests::texts(&shapes).into_iter().find(|(t, _, _)| t == s).unwrap_or_else(|| panic!("no menu item {s:?}"));
+            egui::Rect::from_min_size(p, size)
+        };
+        let (restore, rename) = (item("Restore this version"), item("Rename"));
+        let (shared, other) = if mirrored {
+            ((restore.max.x - rename.max.x).abs(), rename.min.x - restore.min.x)
+        } else {
+            ((restore.min.x - rename.min.x).abs(), restore.max.x - rename.max.x)
+        };
+        assert!(shared < 0.5, "mirrored: {mirrored}, the items line up at the menu's start: {restore:?}, {rename:?}");
+        assert!(other > 10.0, "mirrored: {mirrored}, the longer item reaches further toward the end");
+        placed.push(layout);
+    }
+    assert_eq!(placed[1], placed[0], "mirrored, each as far from the right edge as it is from the left in English");
+}
+
+/// Where the version history's forms, buttons and folded lines are, each measured from the panel's
+/// start edge: the empty history's note, the folded autosaves' line, the save form's Save and
+/// Cancel, the delete confirmation's text, Delete and Cancel, and the new branch form's Create.
+fn version_forms_layout(mirrored: bool) -> Vec<f32> {
+    use egui::accesskit::Role;
+    let button = |u: &mut Ui, label: &str| {
+        let at = crate::panel_width_tests::control(u, Role::Button, label).unwrap_or_else(|| panic!("no {label} button"));
+        from_start(u, at.x)
+    };
+    let mut s = Session::new();
+    let mut u = Ui::new(Session::new());
+    crate::versions::open(&mut u.app);
+    u.app.ui.mirrored = mirrored;
+    u.frame(vec![]);
+    let shapes = painted_shapes(&mut u);
+    let mut placed = vec![history_text(&u, &shapes, "No saved versions").0];
+
+    // Two autosaves, folded into one line, under a named version.
+    for x in [0, 100] {
+        s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 40, "height": 40})).unwrap();
+        s.execute("version.autosave", &json!({})).unwrap();
+    }
+    let v = s.execute("file.saveVersion", &json!({"name": "Kickoff"})).unwrap()["id"].as_str().unwrap().to_string();
+    u = Ui::new(s);
+    crate::versions::open(&mut u.app);
+    u.app.ui.mirrored = mirrored;
+    u.frame(vec![]);
+    let shapes = painted_shapes(&mut u);
+    placed.push(history_text(&u, &shapes, "2 autosave versions").0);
+
+    crate::versions::start_save(&mut u.app);
+    placed.extend([button(&mut u, "Save"), button(&mut u, "Cancel")]);
+
+    u.app.ui.versions.form = None;
+    u.app.ui.versions.confirm_delete = Some(v);
+    let shapes = painted_shapes(&mut u);
+    placed.extend([history_text(&u, &shapes, "Delete “Kickoff”").0, button(&mut u, "Delete"), button(&mut u, "Cancel")]);
+
+    crate::versions::start_branch(&mut u.app);
+    placed.push(button(&mut u, "Create"));
+    placed
+}
+
+/// The version history's forms mirror with its rows: the empty history's note and the folded
+/// autosaves start at the panel's right end, and the forms' buttons are at their rows' left end,
+/// each as far from the right edge as in English.
+#[test]
+fn the_version_history_forms_mirror_from_its_right_end() {
+    let (ltr, rtl) = (version_forms_layout(false), version_forms_layout(true));
+    assert!(ltr[2] > ltr[3], "the primary button at the row's end, Cancel before it: {ltr:?}");
+    for (a, b) in ltr.iter().zip(&rtl) {
+        assert!((a - b).abs() < 1.0, "mirrored, each as far from the right edge as from the left in English: {ltr:?}, {rtl:?}");
+    }
+}
+
+/// A file with a red rectangle selected and one recent colour; with `image`, an image fill over
+/// it. The colour picker open on its top fill, mirrored or not.
+fn picker_ui(mirrored: bool, image: bool) -> Ui {
+    use base64::Engine as _;
+    let mut s = Session::new();
+    let r = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100, "props": {"fill": "#FF0000"}})).unwrap();
+    let id = figcraft_doc::NodeId(r["id"].as_u64().unwrap());
+    if image {
+        let png = image::RgbaImage::from_pixel(8, 4, image::Rgba([200, 0, 0, 255]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        png.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes.into_inner());
+        s.execute("image.place", &json!({"data": data, "target": id, "mode": "fit"})).unwrap();
+    }
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.recent_colors.push(figcraft_color::Color::from_hex("#00FF00").unwrap());
+    let mut u = Ui::new(s);
+    u.app.ui.mirrored = mirrored;
+    u.app.ui.picker = Some(crate::colorpicker::PickerTarget::Paint { fills: true, index: usize::from(image), ids: vec![id] });
+    for _ in 0..4 {
+        u.frame(vec![]);
+    }
+    u
+}
+
+/// One accessible control inside a popover: its role, name and value, and where it is, measured
+/// from the popover's start edge (its left, or its right when mirrored) and from its top.
+type Placed = (String, (f32, f32), (f32, f32));
+
+/// Every accessible control inside the popover `area` (bar its title row), in a stable order.
+/// Left out: the window's own buttons that happen to be under the popover, and text runs (each
+/// repeats a label's place, a fraction of a point off where it is right-aligned). A number field
+/// is placed by its field: its text box is inset 6 from the field's left in either direction, as
+/// in the Design panel's fields.
+fn placed_in(u: &mut Ui, area: egui::Id) -> (egui::Rect, Vec<Placed>) {
+    use egui::accesskit::Role;
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let out = u.frame_output(vec![]);
+    let rect = u.ctx.memory(|m| m.area_rect(area)).expect("the popover is open");
+    let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    let round = |v: f32| (v * 2.0).round() / 2.0;
+    let mut placed: Vec<Placed> = nodes
+        .iter()
+        .map(|(_, n)| n)
+        .filter_map(|n| {
+            let b = n.bounds()?;
+            let (mut x0, x1, y0, y1) = (b.x0 as f32, b.x1 as f32, b.y0 as f32, b.y1 as f32);
+            let inside = x0 >= rect.min.x && x1 <= rect.max.x && y0 >= rect.min.y + 40.0 && y1 <= rect.max.y;
+            // The popover's own frame and whatever spans it.
+            let whole = x1 - x0 >= rect.width() - 1.0;
+            let window = matches!(n.label(), Some("Help and resources" | "Inspect"));
+            if !inside || whole || window || n.role() == Role::TextRun || (n.label().is_none() && n.value().is_none()) {
+                return None;
+            }
+            if n.role() == Role::SpinButton {
+                x0 -= 6.0;
+            }
+            let (a, z) = if u.app.ui.mirrored { (rect.max.x - x1, rect.max.x - x0) } else { (x0 - rect.min.x, x1 - rect.min.x) };
+            let key = format!("{:?} {:?} {:?}", n.role(), n.label(), n.value());
+            Some((key, (round(a), round(z)), (round(y0 - rect.min.y), round(y1 - rect.min.y))))
+        })
+        .collect();
+    placed.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    (rect, placed)
+}
+
+/// The Arabic catalog's translation of `key`, or `key` itself where it has none (as the UI shows
+/// it). Read from the catalog, not by switching the UI language, which is shared by the tests that
+/// run beside this one.
+fn arabic(key: &'static str) -> &'static str {
+    use crate::i18n::{Forms, Text};
+    let ar = crate::i18n::languages().iter().find(|l| l.code == "ar").expect("the Arabic catalog");
+    ar.ui().iter().find(|(k, _)| *k == key).map_or(key, |(_, t)| match t {
+        Text::Plain(s) | Text::Plural(Forms { other: s, .. }) => s,
+    })
+}
+
+/// A context drawing the UI fonts with the built-in Noto Sans Arabic, or `None` (said, and failing
+/// where the fonts are required) in a build without craft-fonts, as the bidi tests do: a system
+/// face's widths would prove nothing about what ships.
+fn arabic_fonts() -> Option<egui::Context> {
+    if !figcraft_text::CRAFT_FONTS.iter().any(|f| f.family == "Noto Sans Arabic" && f.style == "Regular") {
+        assert!(option_env!("CRAFT_FONTS_REQUIRED").is_none(), "the required craft-fonts input must include Noto Sans Arabic Regular");
+        eprintln!("optional craft-fonts input absent: the Arabic picker labels were not measured");
+        return None;
+    }
+    let ctx = egui::Context::default();
+    crate::theme::install_fonts(&ctx, false, 0);
+    ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+    Some(ctx)
+}
+
+/// The picker's translated Arabic labels fit it: each image adjustment's label in the column the
+/// sliders line up after, with its slider still inside the picker; the Reset button beside the
+/// presets dropdown inside the picker's 8-point end margin (the dropdown elides instead); the
+/// gradient stop's buttons each on a row, wrapping when together they don't fit. English keeps its
+/// 72-point column, 152-point dropdown and one row of stop buttons.
+#[test]
+fn the_colour_pickers_arabic_labels_fit_it() {
+    use crate::colorpicker::{adjustment_label_width, buttons_fit, presets_width};
+    let Some(ctx) = arabic_fonts() else { return };
+    // The picker's rows: 240 wide, their controls 16 in from the start edge.
+    let row = 240.0 - 16.0;
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let width = |s: &str| ui.painter().layout_no_wrap(s.to_string(), crate::theme::regular(11.0), egui::Color32::WHITE).size().x;
+        let gap = ui.spacing().item_spacing.x;
+        let adjustments = ["Exposure", "Contrast", "Saturation", "Temperature", "Tint", "Highlights", "Shadows"];
+        assert_eq!(adjustment_label_width(ui, &adjustments), 72.0, "English keeps its column");
+        assert_eq!(presets_width(ui, row, "Reset"), 152.0, "English keeps its dropdown");
+        let translated: Vec<&str> = adjustments.iter().map(|k| arabic(k)).collect();
+        let column = adjustment_label_width(ui, &translated);
+        for label in &translated {
+            assert!(width(label) <= column, "{label:?} fits its column ({column})");
+        }
+        assert!(column + gap + ui.spacing().slider_width <= row - crate::widgets::PAD_RIGHT, "the sliders stay inside the picker");
+        let reset = arabic("Reset");
+        let presets = presets_width(ui, row, reset);
+        assert!(presets + gap + width(reset) + 24.0 <= row - crate::widgets::PAD_RIGHT, "{reset:?} beside a {presets}-wide dropdown");
+        // The gradient stop's buttons: on one row in English; translated, each fits a row, so
+        // when together they don't, they wrap.
+        let stops = ["Remove stop", "Flip", "Rotate 90°"];
+        assert!(buttons_fit(ui, row, &stops), "English keeps the stop's buttons on one row");
+        for k in stops {
+            assert!(buttons_fit(ui, row, &[arabic(k)]), "{:?} fits a row", arabic(k));
+        }
+    });
+    out.textures_delta.clear();
+}
+
+/// A combo box's centre, by the value it shows.
+fn combo_at(u: &mut Ui, value: &str) -> egui::Pos2 {
+    combo_rect(u, value).center()
+}
+
+/// A combo box's rectangle, by the value it shows.
+fn combo_rect(u: &mut Ui, value: &str) -> egui::Rect {
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let out = u.frame_output(vec![]);
+    let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    let n = nodes
+        .iter()
+        .map(|(_, n)| n)
+        .find(|n| n.role() == egui::accesskit::Role::ComboBox && n.value() == Some(value))
+        .unwrap_or_else(|| panic!("no dropdown showing {value:?}"));
+    let b = n.bounds().expect("bounds");
+    egui::Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32))
+}
+
+/// Inside the picker's dropdown showing `value`, measured from the dropdown's start edge (its
+/// left, or its right when mirrored): where its label starts, and the centres of its icon and
+/// chevron, nearest first.
+fn dropdown_inside(u: &mut Ui, value: &str) -> (f32, Vec<f32>) {
+    let field = combo_rect(u, value);
+    let mirrored = u.app.ui.mirrored;
+    let from_start = |x: f32| if mirrored { field.max.x - x } else { x - field.min.x };
+    let shapes = painted_shapes(u);
+    let label = shapes
+        .iter()
+        .find_map(|s| match s {
+            egui::Shape::Text(t) if t.galley.text() == value => Some(t.galley.rect.translate(t.pos.to_vec2())),
+            _ => None,
+        })
+        .filter(|r| field.contains(r.center()))
+        .unwrap_or_else(|| panic!("no label {value:?} in its dropdown"));
+    let mut marks: Vec<f32> = shapes
+        .iter()
+        .filter(|s| !matches!(s, egui::Shape::Text(_)))
+        .map(egui::Shape::visual_bounding_rect)
+        .filter(|r| r.is_positive() && r.width() < 20.0 && field.contains(r.center()))
+        .map(|r| from_start(r.center().x))
+        .collect();
+    marks.sort_by(f32::total_cmp);
+    marks.dedup_by(|a, b| (*a - *b).abs() < 1.0);
+    (from_start(if mirrored { label.max.x } else { label.min.x }), marks)
+}
+
+/// The picker's dropdowns mirror inside too: mirrored, the blend mode's icon and label and the
+/// colour model's label read from the right, with the chevron at the left end, each as far from
+/// the right edge as it is from the left in English.
+#[test]
+fn a_mirrored_pickers_dropdowns_read_from_the_right_inside() {
+    let mut measured = Vec::new();
+    for mirrored in [false, true] {
+        let mut u = picker_ui(mirrored, false);
+        measured.push([dropdown_inside(&mut u, "Normal"), dropdown_inside(&mut u, "Hex")]);
+    }
+    let (english, arabic) = (&measured[0], &measured[1]);
+    for ((label_en, marks_en), (label_ar, marks_ar)) in english.iter().zip(arabic) {
+        assert!((label_en - label_ar).abs() <= 1.0, "the label starts {label_en} in from the start edge in English, {label_ar} mirrored");
+        assert_eq!(marks_en.len(), marks_ar.len(), "the same icon and chevron: {marks_en:?} and {marks_ar:?}");
+        for (a, b) in marks_en.iter().zip(marks_ar) {
+            assert!((a - b).abs() <= 1.0, "icon and chevron as far from the start edge: {marks_en:?} and {marks_ar:?}");
+        }
+    }
+    // The blend mode's: its icon before the label, the chevron at the far end.
+    let (label, marks) = &english[0];
+    assert!(marks.len() >= 2 && marks[0] < *label && *marks.last().unwrap() > 190.0, "icon {marks:?}, label {label}");
+}
+
+/// Mirrored, the paint-type tabs are placed from the right but still read first to last: Solid,
+/// at the right end, comes before Pattern for a screen reader and the Tab key.
+#[test]
+fn mirrored_tabs_keep_their_reading_order() {
+    for mirrored in [false, true] {
+        let mut u = picker_ui(mirrored, false);
+        u.ctx.enable_accesskit();
+        u.frame(vec![]);
+        let out = u.frame_output(vec![]);
+        let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+        let id = |label: &str| nodes.iter().find(|(_, n)| n.label() == Some(label)).map(|(id, _)| *id).expect(label);
+        let (solid, pattern) = (id("Solid"), id("Pattern"));
+        let parent = nodes.iter().map(|(_, n)| n.children()).find(|c| c.contains(&solid) && c.contains(&pattern)).expect("the tabs' row");
+        let at = |id| parent.iter().position(|c| *c == id).unwrap();
+        assert!(at(solid) < at(pattern), "mirrored: {mirrored}, Solid is read before Pattern");
+        let x = |id| nodes.iter().find(|(i, _)| *i == id).and_then(|(_, n)| n.bounds()).map(|b| b.x0).unwrap();
+        assert_eq!(x(solid) > x(pattern), mirrored, "mirrored: {mirrored}, Solid at the start edge");
+    }
+}
+
+/// A saved image preset in the presets menu mirrors: its name starts as far from the row's right
+/// edge as from its left in English, and its Delete button is at the row's left end, where a click
+/// deletes it.
+#[test]
+fn a_saved_image_preset_reads_from_the_right_when_mirrored() {
+    let mut starts = Vec::new();
+    for mirrored in [false, true] {
+        let mut u = picker_ui(mirrored, true);
+        u.app.run("image.savePreset", json!({"name": "Studio look", "filters": {"temperature": 0.4}}));
+        let presets = combo_at(&mut u, "No preset");
+        crate::export_preview_tests::click(&mut u, presets);
+        // Past the menu's opening animation.
+        for t in 1..4 {
+            u.advance_clock(f64::from(t));
+            u.frame(vec![]);
+        }
+        let shapes = painted_shapes(&mut u);
+        let name = shapes
+            .iter()
+            .find_map(|s| match s {
+                egui::Shape::Text(t) if t.galley.text() == "Studio look" => Some(t.galley.rect.translate(t.pos.to_vec2())),
+                _ => None,
+            })
+            .expect("the saved preset in the menu");
+        // Hovered, the row shows its highlight (26 tall; faded while the menu opens): the row's
+        // extent.
+        u.frame(vec![egui::Event::PointerMoved(name.center())]);
+        let row = painted_shapes(&mut u)
+            .iter()
+            .find_map(|s| match s {
+                egui::Shape::Rect(r) if (r.rect.height() - 26.0).abs() < 0.5 && r.fill.a() > 0 && r.rect.contains(name.center()) => Some(r.rect),
+                _ => None,
+            })
+            .expect("the preset's row");
+        starts.push(if mirrored { row.max.x - name.max.x } else { name.min.x - row.min.x });
+        // The Delete button, 14 in from the row's end: its right, or its left when mirrored.
+        let delete = pos2(if mirrored { row.min.x + 14.0 } else { row.max.x - 14.0 }, row.center().y);
+        u.frame(vec![egui::Event::PointerMoved(delete)]);
+        crate::export_preview_tests::click(&mut u, delete);
+        u.frame(vec![]);
+        assert!(u.app.session.doc().unwrap().image_presets.is_empty(), "mirrored: {mirrored}, Delete removes the preset");
+    }
+    assert!((starts[0] - starts[1]).abs() <= 1.0, "the name as far from the row's start edge: {starts:?}");
+}
+
+/// Where the control named `label` is, from the start edge.
+fn span_of(placed: &[Placed], label: &str) -> (f32, f32) {
+    placed.iter().find(|(k, ..)| k.contains(&format!("{label:?}"))).unwrap_or_else(|| panic!("no {label:?} in {placed:#?}")).1
+}
+
+/// The same controls in `rtl` as in `ltr`, each as far from the right edge as it is from the left
+/// in English and at the same height, within a point: text widths are fractional and a control
+/// placed from the right snaps to the pixel grid from the other side.
+fn assert_mirrored(rtl: &[Placed], ltr: &[Placed]) {
+    let keys = |p: &[Placed]| p.iter().map(|(k, ..)| k.clone()).collect::<Vec<_>>();
+    assert_eq!(keys(rtl), keys(ltr), "the same controls mirrored as in English");
+    let near = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() <= 1.0 && (a.1 - b.1).abs() <= 1.0;
+    for (r, l) in rtl.iter().zip(ltr) {
+        assert!(near(r.1, l.1) && near(r.2, l.2), "{}: mirrored at {:?} {:?}, English at {:?} {:?}", l.0, r.1, r.2, l.1, l.2);
+    }
+}
+
+/// The colour picker mirrors: with the window mirrored each of its controls (the paint-type tabs,
+/// the blend mode and colour model dropdowns, the value and opacity fields, the eyedropper, the
+/// recent swatches) is as far from the picker's right edge as it is from the left in English,
+/// so the tabs read from the right (Solid first); the hue strip still runs from red on the left.
+#[test]
+fn the_colour_picker_reads_from_the_right_when_mirrored() {
+    let mut english = picker_ui(false, false);
+    let (_, ltr) = placed_in(&mut english, crate::colorpicker::window_id());
+    let mut arabic = picker_ui(true, false);
+    let (rect, rtl) = placed_in(&mut arabic, crate::colorpicker::window_id());
+    for label in ["Solid", "Pattern", "Pick color (I)", "Hex"] {
+        span_of(&ltr, label);
+    }
+    assert_mirrored(&rtl, &ltr);
+    // In English the tabs start with Solid on the left; mirrored, on the right.
+    assert!(span_of(&ltr, "Solid").0 < span_of(&ltr, "Pattern").0);
+    let eyedropper = span_of(&rtl, "Pick color (I)");
+    assert!(eyedropper.1 < rect.width() / 2.0, "the eyedropper at the right: {eyedropper:?}");
+    // The hue strip is a scale of values: red (hue 0) stays at its left end.
+    let shapes = crate::live_tests::flat(&arabic.frame_output(vec![]).shapes);
+    let hue = shapes
+        .iter()
+        .find_map(|s| match s {
+            egui::Shape::Mesh(m) if m.vertices.len() == 26 && rect.contains(m.vertices[0].pos) => Some(m.clone()),
+            _ => None,
+        })
+        .expect("the hue strip");
+    let (first, last) = (hue.vertices[0], hue.vertices[24]);
+    assert!(first.pos.x < last.pos.x, "hue 0 on the left");
+    assert!(first.color.r() > 200 && first.color.g() < 60 && first.color.b() < 60, "red at the left end: {:?}", first.color);
+}
+
+/// The Image tab's controls (Upload, the fill mode, Rotate, the presets and Reset) mirror too.
+#[test]
+fn the_colour_pickers_image_tab_reads_from_the_right_when_mirrored() {
+    let mut english = picker_ui(false, true);
+    let (_, ltr) = placed_in(&mut english, crate::colorpicker::window_id());
+    let mut arabic = picker_ui(true, true);
+    let (_, rtl) = placed_in(&mut arabic, crate::colorpicker::window_id());
+    for label in ["Upload from computer", "Rotate 90°", "Reset"] {
+        span_of(&ltr, label);
+    }
+    assert_mirrored(&rtl, &ltr);
+}
+
+/// The fill's style picker lists paint styles and colour variables from the right when mirrored:
+/// its Create button at the left end, and each folder's, style's and variable's name starting as
+/// far from the right edge as it does from the left in English.
+#[test]
+fn the_paint_style_and_variable_lists_read_from_the_right_when_mirrored() {
+    let mut measured = Vec::new();
+    for mirrored in [false, true] {
+        let mut s = Session::new();
+        let r = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
+        s.execute("select.set", &json!({"ids": [r["id"]]})).unwrap();
+        s.execute("style.create", &json!({"type": "paint", "name": "Brand/Ocean", "value": "#0D99FF"})).unwrap();
+        s.execute("variable.createCollection", &json!({"name": "Tokens"})).unwrap();
+        s.execute("variable.create", &json!({"collection": "Tokens", "name": "accent", "type": "color", "value": "#FF8800"})).unwrap();
+        let mut u = Ui::new(s);
+        u.app.ui.mirrored = mirrored;
+        crate::style_picker::open_for_selection(&mut u.app, crate::style_picker::StyleSlot::Fill, None);
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        let (rect, placed) = placed_in(&mut u, egui::Id::unique("style_picker_area"));
+        let shapes = painted_shapes(&mut u);
+        let from_start = |r: egui::Rect| if mirrored { rect.max.x - r.max.x } else { r.min.x - rect.min.x };
+        // Where the text `s` is painted (its galley's own rectangle, which a right-aligned label
+        // offsets from its position).
+        let text = |s: &str| {
+            let r = shapes
+                .iter()
+                .find_map(|shape| match shape {
+                    egui::Shape::Text(t) if t.galley.text() == s => Some(t.galley.rect.translate(t.pos.to_vec2())),
+                    _ => None,
+                })
+                .filter(|r| rect.contains(r.center()))
+                .unwrap_or_else(|| panic!("no text {s:?} in the style picker"));
+            from_start(r)
+        };
+        let create = span_of(&placed, "Create style");
+        measured.push([create.0, create.1, text("Brand"), text("Ocean"), text("Tokens"), text("accent")]);
+    }
+    let (english, arabic) = (measured[0], measured[1]);
+    // Within a point: a label's text, right-aligned, can land on a half point.
+    let same = english.iter().zip(arabic).all(|(a, b)| (a - b).abs() <= 1.0);
+    assert!(same, "mirrored, each as far from the right edge as it is from the left in English: {english:?} and {arabic:?}");
+    assert!(english[0] > english[3], "Create at the row's end, past the names: {english:?}");
+}

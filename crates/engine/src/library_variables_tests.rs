@@ -503,6 +503,53 @@ fn library_style_bindings_ignore_unrelated_local_variables() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+#[test]
+fn a_style_binds_a_library_variable_through_a_copy() {
+    let d = dir("style-bind-lib");
+    let path = path_str(&d.join("theme.figcraft"));
+    let mut lib = Session::new();
+    theme(&mut lib);
+    let lid = publish_to(&mut lib, &path);
+
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": path}));
+    let frame = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100})));
+    let r = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20, "parent": frame})));
+    ex(&mut s, "style.create", json!({"type": "paint", "name": "Brand", "value": "#123456"}));
+    ex(&mut s, "style.apply", json!({"style": "Brand", "ids": [r]}));
+    // Unknown, hidden or mistyped variables, or a missing library, change nothing.
+    for p in [
+        json!({"style": "Brand", "field": "fill", "library": lid, "variable": "base"}),
+        json!({"style": "Brand", "field": "fill", "library": lid, "variable": "nope"}),
+        json!({"style": "Brand", "field": "fill", "library": lid, "variable": "radius"}),
+        json!({"style": "Brand", "field": "fill", "library": "nope", "variable": "primary"}),
+        json!({"style": "Brand", "field": "fill", "library": lid}),
+    ] {
+        assert!(s.execute("style.bind", &p).is_err(), "{p}");
+        assert!(s.doc().unwrap().variables.variables.is_empty(), "{p}: nothing copied in");
+    }
+    ex(&mut s, "style.bind", json!({"style": "Brand", "field": "fill", "library": lid, "variable": "primary"}));
+    let local = copy_of(&s, "primary").id;
+    assert_eq!(s.doc().unwrap().style("Brand").unwrap().bound.get(&crate::style_vars::canonical("fill")), Some(&local));
+    assert_eq!(fill(&s, r), "0000FF");
+    ex(&mut s, "library.setVariableMode", json!({"library": lid, "collection": "Theme", "mode": "Dark", "ids": [frame]}));
+    assert_eq!(fill(&s, r), "FFFFFF", "the layer resolves the style in its mode");
+    // Binding again reuses the copy.
+    ex(&mut s, "style.bind", json!({"style": "Brand", "field": "fill", "library": lid, "variable": "primary"}));
+    assert_eq!(s.doc().unwrap().variables.variables.len(), 1);
+    healthy(&s);
+
+    // The library's update reaches the style's layers; the copy is kept while the style binds it.
+    ex(&mut lib, "variable.set", json!({"variable": "primary", "mode": "Dark", "value": "#222222"}));
+    republish(&mut lib);
+    ex(&mut s, "library.acceptUpdates", json!({}));
+    assert_eq!(copy_of(&s, "primary").id, local);
+    assert_eq!(s.doc().unwrap().style("Brand").unwrap().bound.get(&crate::style_vars::canonical("fill")), Some(&local));
+    assert_eq!(fill(&s, r), "222222");
+    healthy(&s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A library "Modal" holding a Button instance whose icon copy is on mode Dark: (the Button main,
 /// the icon copy in Modal).
 fn nested_mode_kit(lib: &mut Session) -> (NodeId, NodeId) {

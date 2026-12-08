@@ -59,6 +59,8 @@ mod align_grid_double_click_tests;
 #[cfg(test)]
 mod board_connect_tests;
 #[cfg(test)]
+mod board_fit_tests;
+#[cfg(test)]
 mod board_line_tests;
 #[cfg(test)]
 mod board_mind_layout_ui_tests;
@@ -90,6 +92,8 @@ mod ink_bar_pens_tests;
 mod publish_withdraw_tests;
 #[cfg(test)]
 mod scrollbar_tests;
+#[cfg(test)]
+mod stamp_wheel_tests;
 #[cfg(test)]
 mod theme_startup_tests;
 
@@ -137,6 +141,8 @@ mod component_set_narrow_tests;
 mod component_swap_default_tests;
 #[cfg(test)]
 mod component_swap_search_tests;
+#[cfg(test)]
+mod constraints_square_tests;
 #[cfg(test)]
 mod context_menu_locked_tests;
 #[cfg(test)]
@@ -190,6 +196,8 @@ mod gap_handle_tests;
 #[cfg(test)]
 mod glass_drag_tests;
 #[cfg(test)]
+mod go_to_main_shortcut_tests;
+#[cfg(test)]
 mod gradient_shorthand_tests;
 #[cfg(test)]
 mod guide_release_tests;
@@ -232,6 +240,8 @@ mod layers_rename_tests;
 #[cfg(test)]
 mod layers_wide_names_tests;
 #[cfg(test)]
+mod layout_grid_nested_tests;
+#[cfg(test)]
 mod layout_scroll_click_tests;
 #[cfg(test)]
 mod layout_settings_tests;
@@ -247,6 +257,8 @@ mod live_docs_tests;
 mod live_join_tests;
 #[cfg(test)]
 mod live_joining_tests;
+#[cfg(test)]
+mod live_layer_link_tests;
 #[cfg(test)]
 mod live_publish_to_tests;
 #[cfg(test)]
@@ -274,7 +286,11 @@ mod menu_overflow_tests;
 #[cfg(test)]
 mod menu_scroll_tests;
 #[cfg(test)]
+mod mind_image_ui_tests;
+#[cfg(test)]
 mod mind_map_handle_ui_tests;
+#[cfg(test)]
+mod mind_paste_tests;
 #[cfg(test)]
 mod mirror_tests;
 #[cfg(test)]
@@ -290,6 +306,8 @@ mod nav_bar_tests;
 #[cfg(test)]
 mod notices_tests;
 #[cfg(test)]
+mod number_format_tests;
+#[cfg(test)]
 mod online_tests;
 #[cfg(test)]
 mod open_issues_tests;
@@ -299,6 +317,8 @@ mod padding_individual_tests;
 mod page_variable_modes_tests;
 #[cfg(test)]
 mod pages_scroll_tests;
+#[cfg(test)]
+mod palette_shortcut_tests;
 #[cfg(test)]
 mod palette_tests;
 #[cfg(test)]
@@ -343,6 +363,8 @@ mod present_tests;
 #[cfg(test)]
 mod present_view_tests;
 #[cfg(test)]
+mod present_window_tests;
+#[cfg(test)]
 mod preview_window_tests;
 #[cfg(test)]
 mod property_menu_tests;
@@ -376,6 +398,8 @@ mod selection_colors_tests;
 #[cfg(test)]
 mod server_files_tests;
 #[cfg(test)]
+mod shortcut_file_tests;
+#[cfg(test)]
 mod shortcut_keys_tests;
 #[cfg(test)]
 mod shortcut_rebind_tests;
@@ -392,6 +416,8 @@ mod style_folder_rename_tests;
 #[cfg(test)]
 mod style_props_tests;
 #[cfg(test)]
+mod tab_copy_id_tests;
+#[cfg(test)]
 mod table_paste_tests;
 #[cfg(test)]
 mod text_enter_tests;
@@ -406,11 +432,15 @@ mod tidy_tests;
 #[cfg(test)]
 mod titlebar_tests;
 #[cfg(test)]
+mod toolbar_tab_mirror_tests;
+#[cfg(test)]
 mod ui_params_tests;
 #[cfg(test)]
 mod ui_scale_tests;
 #[cfg(test)]
 mod unconnected_library_tests;
+#[cfg(test)]
+mod usage_chart_tests;
 #[cfg(test)]
 mod usage_summary_tests;
 #[cfg(test)]
@@ -450,6 +480,8 @@ mod vector_tail_ui_tests;
 #[cfg(test)]
 mod vectorize_menu_tests;
 #[cfg(test)]
+mod version_compare_ui_tests;
+#[cfg(test)]
 mod video_layer_icon_tests;
 #[cfg(test)]
 mod view_only_tests;
@@ -468,6 +500,7 @@ mod windows_tests;
 pub use canvas::board_bar;
 pub use canvas::board_connect;
 pub use canvas::board_facilitate;
+pub use canvas::board_fit;
 pub use canvas::comments;
 pub use canvas::cursors;
 pub use canvas::frame_labels;
@@ -480,6 +513,7 @@ pub use canvas::mind_handles;
 pub use canvas::proto_canvas;
 pub use canvas::render_worker;
 use canvas::selection_spacing;
+pub use canvas::stamp_wheel;
 pub use canvas::variant_add;
 pub use canvas::widget_bar;
 pub use dialogs::branch_ui;
@@ -490,6 +524,7 @@ pub use dialogs::plugins_ui;
 pub use dialogs::sampled_color;
 pub use dialogs::updates_ui;
 pub use dialogs::variables_panel;
+pub use dialogs::version_compare;
 pub use home::home_recents;
 pub use home::online;
 pub use panels::assets_panel;
@@ -505,6 +540,7 @@ pub use panels::layout_panel;
 pub use panels::list_drag;
 pub use panels::mind_outline;
 pub use panels::proto_editor;
+pub use panels::proto_media;
 pub use panels::proto_panel;
 pub use panels::right;
 pub use panels::scale_panel;
@@ -674,11 +710,16 @@ pub struct UiState {
     /// The tab shown last. It is on screen while `present` has a value.
     pub present_active: Option<u64>,
     pub present_next: u64,
+    /// The field that had the keyboard when a presentation tab came to the front, and the file it
+    /// edits: it gets the keyboard back when that file does, so arrow steps carry on.
+    pub present_return: Option<tabs::FieldReturn>,
     /// The full-window presenter's options (how it sizes the prototype), kept between
     /// presentations.
     pub present_view: present::PresentView,
     /// The prototype preview pane floating over the canvas, when open.
     pub preview: Option<present::Pane>,
+    /// A presentation in an OS window of its own beside the editor, when open.
+    pub present_window: Option<present::PresentWindow>,
     /// The window only presents one file, with no editor ([`view_only`]).
     pub view_only: Option<view_only::ViewOnly>,
     pub picker: Option<colorpicker::PickerTarget>,
@@ -687,6 +728,8 @@ pub struct UiState {
     /// Crop mode (`image.crop`): the layer and the index of the image fill whose crop handles
     /// show on the canvas until Enter, Escape or a click outside the image.
     pub crop: Option<(NodeId, usize)>,
+    /// The fill picker's preview of a video fill (play, pause, scrub), drawn on the canvas only.
+    pub(crate) video_preview: Option<widgets::video_fill::VideoPreview>,
     /// The colour picker's popover while it is open (its place survives a drag).
     pub picker_popover: Option<popover::Popover>,
     /// The control that opened the picker, refreshed every frame it is drawn (the panel scrolls):
@@ -744,6 +787,9 @@ pub struct UiState {
     pub frame_ms: f64,
     pub render_ms: f64,
     pub quit: bool,
+    /// This quit went without asking about unsaved changes because their recovery copies were
+    /// written ([`FigApp::quit_keeps_unsaved`]): the desktop app keeps the copies for the next start.
+    pub kept_unsaved: bool,
     /// The Export dialog is open.
     pub export_preview: bool,
     /// The Export dialog's PDF print options (bleed, marks, CMYK).
@@ -798,6 +844,8 @@ pub struct UiState {
     pub versions: versions::VersionUi,
     /// The branch review dialog, while open.
     pub branch_review: Option<branch_ui::ReviewView>,
+    /// The window comparing two versions of the file, while open.
+    pub version_compare: Option<version_compare::CompareView>,
     /// Dev Mode: annotations on the canvas and the ready-for-dev list.
     pub dev: dev_mode::DevUi,
 
@@ -918,12 +966,15 @@ impl Default for UiState {
             presents: Vec::new(),
             present_active: None,
             present_next: 1,
+            present_return: None,
             present_view: present::PresentView::default(),
             preview: None,
+            present_window: None,
             view_only: None,
             picker: None,
             picker_context: None,
             crop: None,
+            video_preview: None,
             picker_popover: None,
             picker_button: None,
             picker_button_id: None,
@@ -954,6 +1005,7 @@ impl Default for UiState {
             frame_ms: 0.0,
             render_ms: 0.0,
             quit: false,
+            kept_unsaved: false,
             export_preview: false,
             pdf_print: figcraft_doc::PrintSettings::default(),
             color_profile: None,
@@ -983,6 +1035,7 @@ impl Default for UiState {
             comments: comments::CommentUi::default(),
             versions: versions::VersionUi::default(),
             branch_review: None,
+            version_compare: None,
             dev: dev_mode::DevUi::default(),
 
             last_copy: None,
@@ -1096,6 +1149,12 @@ pub struct FigApp {
     pub(crate) control_input_roots: Option<Arc<figcraft_engine::file_access::Roots>>,
     /// Those roots while a frame applies the batch ([`windows::guard`] confines it to them).
     pub(crate) applied_roots: Option<Arc<figcraft_engine::file_access::Roots>>,
+    /// For each viewport, the number of its frames after one that applied a control-channel pointer
+    /// press or release: egui may finish that click a frame later (a press and release in one
+    /// batch), so these frames of that viewport still count as automation ([`windows::guard`]) and
+    /// nothing only the person may choose can be ticked by it. One entry per viewport, so a
+    /// simulated click in another window neither replaces nor ends this one's.
+    pub(crate) synthetic_tails: Vec<(egui::ViewportId, u8)>,
     /// The viewport whose batch this frame took into its raw input (`applied_input`/`applied_acks`).
     pub(crate) applied_frame: Option<egui::ViewportId>,
     /// Monotonic time for background work and capture deadlines.

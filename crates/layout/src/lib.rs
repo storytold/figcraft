@@ -261,6 +261,15 @@ pub fn insets(f: &figcraft_doc::Node, al: &AutoLayout) -> (f64, f64, f64, f64) {
     (pt + st, pr + sr, pb + sb, pl + sl)
 }
 
+/// An auto layout frame's size along one axis, its own min/max applied. A hugging axis is never
+/// smaller than the padding (`pads`, an included inside stroke counted) it wraps. A fixed or
+/// filling axis keeps the size it was given whatever its padding, and content that does not fit
+/// overflows: a 37 px band with 30 px padding top and bottom stays 37 px, as a `.fig` saves it.
+fn frame_axis(v: f64, min: Option<f64>, max: Option<f64>, pads: f64, hug: bool) -> f64 {
+    let v = clamp_size(v, min, max);
+    if hug { v.max(pads) } else { v }
+}
+
 /// Where the first child starts and the step between children along the main axis, from the
 /// free space (`inner` minus the children's total size). Auto gaps share the free space and never
 /// go below 0; a single child of "space between" sits at the start.
@@ -669,10 +678,10 @@ pub fn layout_frame(doc: &mut Document, frame: NodeId, m: &dyn Measure) {
     let horizontal = matches!(al.mode, LayoutMode::Horizontal);
     let (hug_w, hug_h) = (f.child_layout.sizing_h == Sizing::Hug, f.child_layout.sizing_v == Sizing::Hug);
     let (ow, oh) = (f.width, f.height);
-    // The frame's own min/max apply whatever its sizing; it is never smaller than its padding.
+    // The frame's own min/max apply whatever its sizing (`frame_axis`).
     let fcl = f.child_layout.clone();
     let (pt, pr, pb, pl) = insets(f, &al);
-    let (fw, fh) = (clamp_size(ow, fcl.min_w, fcl.max_w).max(pl + pr), clamp_size(oh, fcl.min_h, fcl.max_h).max(pt + pb));
+    let (fw, fh) = (frame_axis(ow, fcl.min_w, fcl.max_w, pl + pr, hug_w), frame_axis(oh, fcl.min_h, fcl.max_h, pt + pb, hug_h));
     let kids = flow_children(doc, frame);
 
     // Text children refresh their natural size, then every child honours its min/max.
@@ -764,7 +773,7 @@ pub fn layout_frame(doc: &mut Document, frame: NodeId, m: &dyn Measure) {
             nw = v;
         }
     }
-    let (nw, nh) = (clamp_size(nw, fcl.min_w, fcl.max_w).max(pl + pr), clamp_size(nh, fcl.min_h, fcl.max_h).max(pt + pb));
+    let (nw, nh) = (frame_axis(nw, fcl.min_w, fcl.max_w, pl + pr, hug_w), frame_axis(nh, fcl.min_h, fcl.max_h, pt + pb, hug_h));
     set_size(doc, frame, nw, nh);
     apply_constraints(doc, frame, ow, oh);
     let inner_main = if horizontal { nw - pl - pr } else { nh - pt - pb };
@@ -1106,8 +1115,8 @@ pub fn grid_geometry(doc: &Document, frame: NodeId) -> Option<GridGeometry> {
         columns: track_ranges(pl, &col_w, gx),
         rows: track_ranges(pt, &row_h, gy),
         cells,
-        width: clamp_size(width, cl.min_w, cl.max_w).max(pl + pr),
-        height: clamp_size(height, cl.min_h, cl.max_h).max(pt + pb),
+        width: frame_axis(width, cl.min_w, cl.max_w, pl + pr, hug_w),
+        height: frame_axis(height, cl.min_h, cl.max_h, pt + pb, hug_h),
     })
 }
 
@@ -1116,11 +1125,9 @@ fn layout_grid(doc: &mut Document, frame: NodeId, al: &AutoLayout, m: &dyn Measu
     let (fw, fh) = (f.width, f.height);
     let fcl = f.child_layout.clone();
     let (hug_w, hug_h) = (fcl.sizing_h == Sizing::Hug, fcl.sizing_v == Sizing::Hug);
-    // A fixed axis takes its own min/max (and the padding floor) first, so the tracks see the
-    // final size.
-    let (pt, pr, pb, pl) = insets(f, al);
-    let w = if hug_w { fw } else { clamp_size(fw, fcl.min_w, fcl.max_w).max(pl + pr) };
-    let h = if hug_h { fh } else { clamp_size(fh, fcl.min_h, fcl.max_h).max(pt + pb) };
+    // A fixed axis takes its own min/max first, so the tracks see the final size.
+    let w = if hug_w { fw } else { clamp_size(fw, fcl.min_w, fcl.max_w) };
+    let h = if hug_h { fh } else { clamp_size(fh, fcl.min_h, fcl.max_h) };
     set_size(doc, frame, w, h);
     let Some(g) = grid_geometry(doc, frame) else { return };
     // Fill-width children take their column width before the rows are sized, so text that wraps

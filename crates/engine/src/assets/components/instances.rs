@@ -407,11 +407,14 @@ pub(super) fn sync_instance_from(doc: &mut Document, inst: NodeId, before: Optio
         main(shown).map_or(1.0, |m| drawn_scale(shown, inst, m))
     };
     let rescale = (factor - 1.0).abs() > 1e-9;
-    // `scale_node` caps glass frost, so the way back would lose a frost past the cap over `factor`.
+    // `scale_node` caps glass frost and keeps shader periods in their range, so the way back would
+    // lose a value the way down took past its limit.
     let capped = if rescale { capped_frost(doc, inst, 1.0 / factor) } else { Vec::new() };
     if rescale {
         let snapshot = was.is_none().then(|| doc.clone());
-        let _ = crate::cmd::arrange::scale_node(doc, inst, 1.0 / factor);
+        if let Err(e) = crate::cmd::arrange::scale_node(doc, inst, 1.0 / factor) {
+            log::debug!("instance {inst:?}: couldn't scale it down before the rebuild: {e}");
+        }
         if let Some(shown) = was.or(snapshot.as_ref()) {
             drop_scale_overrides(doc, inst, shown);
         }
@@ -420,16 +423,20 @@ pub(super) fn sync_instance_from(doc: &mut Document, inst: NodeId, before: Optio
     sync_instance_depth(doc, inst, 0, BTreeMap::new(), before);
     restore_slot_content(doc, kept);
     if rescale {
-        let _ = crate::cmd::arrange::scale_node(doc, inst, factor);
+        if let Err(e) = crate::cmd::arrange::scale_node(doc, inst, factor) {
+            log::debug!("instance {inst:?}: couldn't scale it back after the rebuild: {e}");
+        }
         if let Some(n) = doc.node_mut(inst) {
             n.scale_factor = stored;
         }
-        // A frost the rebuild kept (slot content put back, an override kept) comes back capped,
-        // scaled again: it takes its own value back. Effects taken from the other main stay.
-        for (i, e, frost, owned) in capped {
+        // A frost or period the rebuild kept (slot content put back, an override kept) comes back
+        // capped, scaled again: it takes its own value back. Effects taken from the other main stay.
+        for (i, e, value, owned) in capped {
             let Some(n) = doc.node_mut(i).filter(|n| owned || n.overrides.contains("effects")) else { continue };
-            if let Some(figcraft_doc::EffectKind::Glass(g)) = n.effects.get_mut(e).map(|fx| &mut fx.kind) {
-                g.frost = frost;
+            match n.effects.get_mut(e).map(|fx| &mut fx.kind) {
+                Some(figcraft_doc::EffectKind::Glass(g)) => g.frost = value,
+                Some(figcraft_doc::EffectKind::Shader(s)) => s.scale = value,
+                _ => {}
             }
         }
     }
@@ -484,8 +491,8 @@ fn drop_scale_overrides(doc: &mut Document, inst: NodeId, shown: &Document) {
     }
 }
 
-/// The glass frosts of `inst`'s own (its slot content, or overridden) that scaling by `k` would
-/// cap: each layer, effect index, frost and whether the layer is slot content.
+/// The glass frosts and shader periods of `inst`'s own (its slot content, or overridden) that
+/// scaling by `k` would cap: each layer, effect index, value and whether the layer is slot content.
 fn capped_frost(doc: &Document, inst: NodeId, k: f64) -> Vec<(NodeId, usize, f64, bool)> {
     let content: std::collections::BTreeSet<NodeId> = slot_content(doc, inst).into_iter().flat_map(|(_, nodes)| nodes).map(|n| n.id).collect();
     let mut out = Vec::new();
@@ -493,10 +500,18 @@ fn capped_frost(doc: &Document, inst: NodeId, k: f64) -> Vec<(NodeId, usize, f64
         let owned = content.contains(&i);
         let Some(n) = doc.node(i).filter(|n| owned || n.overrides.contains("effects")) else { continue };
         for (e, fx) in n.effects.iter().enumerate() {
-            if let figcraft_doc::EffectKind::Glass(g) = &fx.kind
-                && g.sanitized().frost * k > figcraft_doc::Glass::MAX_FROST * (1.0 + 1e-9)
-            {
-                out.push((i, e, g.frost, owned));
+            match &fx.kind {
+                figcraft_doc::EffectKind::Glass(g) if g.sanitized().frost * k > figcraft_doc::Glass::MAX_FROST * (1.0 + 1e-9) => {
+                    out.push((i, e, g.frost, owned));
+                }
+                figcraft_doc::EffectKind::Shader(s) => {
+                    let (lo, hi) = figcraft_doc::Shader::SCALE_RANGE;
+                    let v = s.sanitized().scale * k;
+                    if v < lo * (1.0 - 1e-9) || v > hi * (1.0 + 1e-9) {
+                        out.push((i, e, s.scale, owned));
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -555,7 +570,10 @@ fn restore_slot_content(doc: &mut Document, kept: Vec<(NodeId, Vec<Node>)>) {
         let ids: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
         for n in nodes {
             // Pre-order: every parent is back before its children.
-            let _ = insert_linked(doc, n);
+            let id = n.id;
+            if let Err(e) = insert_linked(doc, n) {
+                log::debug!("slot content {id:?} couldn't come back: {e}");
+            }
         }
         // Never leave links to a layer that couldn't come back.
         for id in ids.into_iter().chain([slot]) {

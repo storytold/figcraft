@@ -11,7 +11,7 @@
 
 mod custom;
 
-pub use custom::{MAX_KEYS, active, canonical, command_id, custom, holders, is_custom, reserved, set_custom};
+pub use custom::{MAX_FILE as MAX_SHORTCUTS_FILE, MAX_KEYS, active, canonical, command_id, custom, holders, is_custom, reserved, set_custom};
 pub(crate) use custom::{read as read_custom, specs};
 
 /// Which platform's keys to use.
@@ -176,6 +176,7 @@ pub static KEYS: &[Binding] = &[
     k(Essential, "file.saveAs", &["Shift+Cmd+S"]).both(),
     k(Essential, "file.saveVersion", &["Alt+Cmd+S"]),
     k(Essential, "file.close", &["Cmd+W"]),
+    k(Essential, "file.reopenClosed", &["Shift+Cmd+T"]),
     k(Essential, "edit.findReplace", &["Cmd+F"]),
     // In a live session.
     k(Essential, "collab.cursorChat", &["/"]),
@@ -206,7 +207,8 @@ pub static KEYS: &[Binding] = &[
     k(Tools, "tool.marker", &["M"]),
     k(Tools, "tool.highlighter", &["U"]),
     k(Tools, "tool.eraser", &["E"]),
-    k(Tools, "tool.stamp", &["W"]),
+    // Stamps have no key of their own (no free key suits them): the toolbar and Actions reach them.
+    k(Tools, "tool.tape", &["W"]),
     k(Tools, "tool.codeBlock", &["`"]),
     k(Tools, "board.nextSticky", &["Shift+Cmd+Enter"])
         .label("Board: a new sticky beside the selected one, the next shape joined to it, or a mind map node's next sibling")
@@ -368,6 +370,7 @@ pub static GESTURES: &[(Group, &str, &str, &str)] = &[
     (Transform, "Rotate a degree (Shift: 15)", "⌥⌘ ← ↑ → ↓", "Ctrl+Alt+← ↑ → ↓"),
     (Tools, "Place a shape or frame (its tool chosen)", "↵", "Enter"),
     (Tools, "Show and move the placement crosshair (its tool chosen, nothing selected)", "← ↑ → ↓", "← ↑ → ↓"),
+    (Tools, "Board: stamp and emote wheel (let go over one; a tap keeps it open)", "Hold Y", "Hold Y"),
     (Zoom, "Zoom tool: click to zoom in, drag an area", "Hold Z", "Hold Z"),
     (Zoom, "Zoom tool: zoom out", "Hold ⌥Z", "Hold Alt+Z"),
     (Zoom, "Zoom around the pointer", "⌘ scroll", "Ctrl+scroll"),
@@ -378,6 +381,7 @@ pub static GESTURES: &[(Group, &str, &str, &str)] = &[
     (Selection, "Pick select: into a layer, out to its parent", "↵ / ⇧↵", "Enter / Shift+Enter"),
     (Selection, "Pick select: select the picked layer", "Space", "Space"),
     (Text, "While editing text: next or previous text layer", "⇥ / ⇧⇥", "Tab / Shift+Tab"),
+    (Text, "Auto width", "Double-click a text layer's left or right edge", "Double-click a text layer's left or right edge"),
     (Edit, "Duplicate by dragging", "⌥ drag", "Alt+drag"),
     (Transform, "Nudge (Shift: big nudge)", "← ↑ → ↓", "← ↑ → ↓"),
     (Transform, "Resize by the nudge amount", "⌘ arrows", "Ctrl+arrows"),
@@ -390,6 +394,7 @@ pub static GESTURES: &[(Group, &str, &str, &str)] = &[
     (Transform, "Opacity 10%…90%, 0: 100%", "1…9, 0", "1…9, 0"),
     (Transform, "Exact opacity (4 then 5: 45%)", "Two digits", "Two digits"),
     (Transform, "Suspend snapping while dragging", "Hold ⌃ or ⌘", "Hold Ctrl"),
+    (Transform, "Keep moved layers out of the frame under the pointer", "Hold Space while dragging", "Hold Space while dragging"),
     (Arrange, "Edit padding on all sides", "⌘ click a padding field", "Ctrl+click a padding field"),
     (Arrange, "Set hug contents", "Double-click an edge of an auto layout frame", "Double-click an edge of an auto layout frame"),
     (Arrange, "Set fill container", "⌥ double-click an edge of an auto layout child", "Alt+double-click an edge of an auto layout child"),

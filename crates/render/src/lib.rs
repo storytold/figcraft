@@ -23,6 +23,7 @@ pub mod paint;
 pub mod pattern;
 mod resample;
 pub mod retained;
+pub mod shader;
 pub mod shadow;
 
 pub use dots::Dots;
@@ -343,6 +344,7 @@ fn render_one(doc: &Document, page: NodeId, view: &View, opts: &Options) -> Opti
         under: None,
         time: 0.0,
         casting: false,
+        masking: false,
         dark_sections: opts.dark_sections,
         bounds: &bounds,
     };
@@ -361,11 +363,12 @@ fn render_one(doc: &Document, page: NodeId, view: &View, opts: &Options) -> Opti
 
 /// Render several nodes (in z-order) into an existing pixmap through `view`.
 pub fn render_nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap) {
-    nodes_into(doc, ids, view, pix, 0.0, None);
+    nodes_into(doc, ids, view, pix, 0.0, None, false);
 }
 
 /// [`render_nodes_into`] `time` seconds into animated GIFs.
-fn nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap, time: f64, under: Option<&backdrop::Under>) {
+/// `masking`: they are part of a mask being drawn ([`draw::Ctx::masking`]).
+fn nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap, time: f64, under: Option<&backdrop::Under>, masking: bool) {
     let bounds = draw::Bounds::default();
     let ctx = draw::Ctx {
         doc,
@@ -380,6 +383,7 @@ fn nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap, tim
         under,
         time,
         casting: false,
+        masking,
         dark_sections: false,
         bounds: &bounds,
     };
@@ -406,8 +410,9 @@ pub enum Alone {
 }
 
 /// Node `id` drawn by itself into `view` (a mask layer as a plain layer), for exports that draw
-/// what vectors can't (blurs, grain, shadows) as images.
-pub fn render_alone(doc: &Document, id: NodeId, view: &View, how: Alone) -> Option<Pixmap> {
+/// what vectors can't (blurs, grain, shadows) as images. `in_mask`: it is part of a mask being
+/// drawn, where a shown mask is drawn once and masks through that drawing.
+pub fn render_alone(doc: &Document, id: NodeId, view: &View, how: Alone, in_mask: bool) -> Option<Pixmap> {
     let mut tmp = doc.clone();
     let n = tmp.node_mut(id)?;
     n.is_mask = false;
@@ -422,7 +427,7 @@ pub fn render_alone(doc: &Document, id: NodeId, view: &View, how: Alone) -> Opti
         }
     }
     let mut pix = Pixmap::new(view.width.clamp(1, 16_384), view.height.clamp(1, 16_384))?;
-    render_nodes_into(&tmp, &[id], view, &mut pix);
+    nodes_into(&tmp, &[id], view, &mut pix, 0.0, None, in_mask);
     Some(pix)
 }
 
@@ -571,7 +576,7 @@ fn area_at(doc: &Document, ids: &[NodeId], over: Option<(&[NodeId], (f64, f64))>
         _ => None,
     };
     let under = beneath.as_ref().map(|(back, m)| backdrop::Under::new(back, (*m, *m), None));
-    nodes_into(doc, ids, &view, &mut pix, time, under.as_ref());
+    nodes_into(doc, ids, &view, &mut pix, time, under.as_ref(), false);
     Some(pix)
 }
 
@@ -756,6 +761,8 @@ mod bounds_memo_tests;
 #[cfg(test)]
 mod clip_cover_tests;
 #[cfg(test)]
+mod corner_fit_tests;
+#[cfg(test)]
 mod dots_tests;
 #[cfg(test)]
 mod downscaled_image_tests;
@@ -826,7 +833,11 @@ mod rtl_list_tests;
 #[cfg(test)]
 mod section_tone_tests;
 #[cfg(test)]
+mod shader_tests;
+#[cfg(test)]
 mod shadow_silhouette_tests;
+#[cfg(test)]
+mod shown_mask_tests;
 #[cfg(test)]
 mod solo_tests;
 #[cfg(test)]

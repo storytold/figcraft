@@ -53,9 +53,13 @@ pub static MENU: &[MenuItem] = &[
     m!("File", SEP, ""),
     m!("File", "Duplicate", "file.duplicate"),
     m!("File", "Rename", "file.rename"),
+    // FigCraft's own (in `OWN`): the file's link for an agent, as a file tab's menu copies it.
+    m!("File", "Copy file ID", "file.copyId"),
     m!("File", "Color profile…", "file.colorProfile"),
     m!("File", "Revert to saved", "file.revert"),
     m!("File", "Close tab", "file.close"),
+    // FigCraft's own (in `OWN`): the last closed tabs, one at a time.
+    m!("File", "Reopen closed tab", "file.reopenClosed"),
     m!("File", "Open recent", "file.openRecent"),
     // Edit
     m!("Edit", "Undo", "edit.undo"),
@@ -183,6 +187,9 @@ pub static MENU: &[MenuItem] = &[
     m!("Object/Boolean groups", "Subtract", "bool.subtract"),
     m!("Object/Boolean groups", "Intersect", "bool.intersect"),
     m!("Object/Boolean groups", "Exclude", "bool.exclude"),
+    // FigCraft's own (in `OWN`): the top layer cuts each layer beneath it in a group of its own.
+    m!("Object/Boolean groups", "Subtract top layer from each", "bool.subtractEach"),
+    m!("Object/Boolean groups", "Intersect each with top layer", "bool.intersectEach"),
     m!("Object/Boolean groups", "Flatten", "bool.flatten"),
     m!("Object", "Rasterize selection", "object.rasterize"),
     m!("Object", SEP, ""),
@@ -316,8 +323,12 @@ pub fn items() -> impl Iterator<Item = &'static MenuItem> {
 
 /// Items the parity count leaves out (as it does the `collab.` ones): FigCraft's own, and the
 /// navigation bar's auto-hide, whose place in the reference menu isn't recorded here.
-const OWN: [&str; 12] = [
+const OWN: [&str; 16] = [
     "edit.duplicateAsInstances",
+    "bool.subtractEach",
+    "bool.intersectEach",
+    "file.reopenClosed",
+    "file.copyId",
     "file.exportPrototypeHtml",
     "file.newFromTemplate",
     "file.newBoard",

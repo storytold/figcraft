@@ -78,7 +78,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "arrange.reorder",
             "Reorder selection",
-            "{ids?, source, target, swap?, fromGesture?} (insert at target's visual slot; no hierarchy changes)",
+            "{ids?, source, target, marked?, swap?, fromGesture?} (insert at target's visual slot; marked: other layers moved with source as one block; no hierarchy changes)",
             true,
             reorder
         ),
@@ -586,6 +586,11 @@ pub fn scale_node(doc: &mut Document, id: NodeId, k: f64) -> Result<()> {
                     // From the frost it draws with (an older file's past 100 draws at 100).
                     g.frost = (g.sanitized().frost * k).min(figcraft_doc::Glass::MAX_FROST);
                 }
+                EffectKind::Shader(s) => {
+                    // From the period it draws with (a stored one past the range draws at its end).
+                    let (lo, hi) = figcraft_doc::Shader::SCALE_RANGE;
+                    s.scale = (s.sanitized().scale * k).clamp(lo, hi);
+                }
             }
         }
         if let Some(l) = n.layout.as_mut() {
@@ -722,13 +727,24 @@ fn reorder(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = req_targets(cmd, s, p)?;
     let source = req_id(cmd, p, "source")?;
     let target = req_id(cmd, p, "target")?;
+    let marked = match get(p, "marked") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|v| crate::params::id_of(v).ok_or_else(|| bad(cmd, "`marked`: every entry must be a node id")))
+            .collect::<Result<Vec<_>>>()?,
+        Some(_) => return Err(bad(cmd, "`marked` must be an array of node ids")),
+    };
+    let swap = boolean(p, "swap") == Some(true);
+    if swap && marked.iter().any(|m| *m != source) {
+        return Err(bad(cmd, "swapping moves one layer; leave out `marked`"));
+    }
     let ds = s.ds()?;
     let base = ds.interaction.as_ref().filter(|_| boolean(p, "fromGesture") == Some(true)).map(|i| i.doc.clone()).unwrap_or_else(|| ds.doc.clone());
-    let layout =
-        crate::selection_reorder::ReorderLayout::new(&base, &ids).ok_or_else(|| bad(cmd, "select a regular row, column or complete aligned grid"))?;
+    let layout = crate::selection_reorder::ReorderLayout::new(&base, &ids).ok_or_else(|| bad(cmd, "select a row, column or grid with even gaps"))?;
     let positions = layout
-        .positions(source, target, boolean(p, "swap") == Some(true))
-        .ok_or_else(|| bad(cmd, "source and target must belong to the selection"))?;
+        .block_positions(source, &marked, target, swap)
+        .ok_or_else(|| bad(cmd, "source, target and marked layers must belong to the selection"))?;
     // Validate every delta before editing; absolute targets always come from the gesture's
     // snapshot so crossing several slots and returning to the start does not accumulate edits.
     let doc = s.doc()?;

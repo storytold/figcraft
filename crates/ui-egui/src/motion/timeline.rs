@@ -188,6 +188,18 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
     let Ok(page) = app.session.page() else { return };
     let settings = page_settings(app, page);
     advance(app, ui, &settings);
+    // Count the new canvas images playback puts on screen, on the app's frame clock; a stopped
+    // timeline forgets them, so the readout hides and nothing is measured (or asked for) while idle.
+    // Only a frame's first pass looks: it runs before the canvas, so it sees the image the last
+    // frame presented, and images a rerun pass took in between were never presented on their own.
+    if app.ui.motion.playing {
+        if ui.ctx().current_pass_index() == 0 {
+            let (seq, now) = (app.canvas.tex_seq(), app.clock.now());
+            app.ui.motion.fps.tick(seq, now);
+        }
+    } else {
+        app.ui.motion.fps.reset();
+    }
 
     let full = ui.max_rect();
     app.ui.motion.scrubbing = false;
@@ -266,6 +278,16 @@ fn header_row(app: &mut FigApp, ui: &mut Ui, header: Rect, t: &Tokens, settings:
     if icon_button(ui, at(163.0, 22.0, 24.0), Icon::ChevronUp, "fold", tr("Collapse layers"), false, t).clicked() {
         acts.push(Act::FoldAll);
     }
+    // While it plays: the frames per second actually drawn, next to the page's target.
+    if playing {
+        let text = fps_text(app.ui.motion.fps.fps(), settings.fps);
+        let right = header.left() + LEFT_W - 10.0;
+        let galley = ui.painter().layout_no_wrap(text.clone(), regular(10.0), t.text_secondary);
+        let r = Rect::from_min_size(pos2(right - galley.size().x, cy - galley.size().y / 2.0), galley.size());
+        ui.painter().galley(r.min, galley, t.text_secondary);
+        let resp = ui.interact(r, ui.scope_id().with("motion_fps"), Sense::hover());
+        a11y::label(&resp, &text);
+    }
     // Collapse the whole panel.
     let cb = Rect::from_center_size(pos2(header.right() - 18.0, cy), vec2(24.0, 24.0));
     if icon_button(ui, cb, Icon::Close, "collapse", tr("Close"), false, t).clicked() {
@@ -277,6 +299,17 @@ fn header_row(app: &mut FigApp, ui: &mut Ui, header: Rect, t: &Tokens, settings:
     ui.painter()
         .line_segment([pos2(header.left() + LEFT_W, header.top()), pos2(header.left() + LEFT_W, header.bottom())], Stroke::new(1.0, t.border));
     acts
+}
+
+/// The frame-rate readout: the measured rate, rounded, over the page's target ("58 / 60 fps"), or a
+/// dash until two frames have been drawn. Under one frame a second it keeps two decimals
+/// ("0.25 / 60 fps"), so a crawl doesn't read as 0 or 1.
+fn fps_text(measured: Option<f64>, target: u32) -> String {
+    match measured {
+        Some(f) if f < 1.0 => format!("{f:.2} / {target} fps"),
+        Some(f) => format!("{:.0} / {target} fps", f.round()),
+        None => format!("– / {target} fps"),
+    }
 }
 
 /// A small editable time box (seconds). Returns the typed value on Enter or when it loses focus.
@@ -1386,7 +1419,16 @@ pub type State = MotionUi;
 
 #[cfg(test)]
 mod tests {
-    use super::{clip_dragged, layer_dragged, settings_of, tick_step};
+    use super::{clip_dragged, fps_text, layer_dragged, settings_of, tick_step};
+
+    #[test]
+    fn a_frame_rate_under_one_keeps_its_fraction() {
+        let shown = |f: f64| -> f64 { fps_text(Some(f), 24).split(" / ").next().unwrap().parse().unwrap() };
+        for f in [0.5, 0.25, 0.04] {
+            assert!((shown(f) - f).abs() < 0.01, "{f} shows as {}", fps_text(Some(f), 24));
+        }
+        assert!((shown(58.4) - 58.0).abs() < f64::EPSILON, "{}", fps_text(Some(58.4), 24));
+    }
     use crate::motion::ClipEdge;
     use figcraft_doc::Document;
     use figcraft_doc::anim::motion;

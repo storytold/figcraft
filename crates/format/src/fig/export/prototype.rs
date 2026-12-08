@@ -90,6 +90,10 @@ impl<'d> Exporter<'d> {
                 self.warn("key release triggers aren't in the format and were left out");
                 return None;
             }
+            Trigger::AfterVideoEnds | Trigger::VideoTime { .. } => {
+                self.warn("video triggers were left out");
+                return None;
+            }
         };
         // A mouse trigger's delay is the event's timeout.
         if it.delay_secs() > 0.0 {
@@ -202,6 +206,10 @@ impl<'d> Exporter<'d> {
                 Some(o(vec![("connectionType", e("CONDITIONAL")), ("conditionalActions", arr(encoded))]))
             }
             Action::Conditional { .. } => None,
+            Action::Video { .. } => {
+                self.warn("video actions were left out");
+                None
+            }
         }
     }
 

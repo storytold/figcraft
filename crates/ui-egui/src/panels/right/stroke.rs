@@ -213,18 +213,37 @@ struct BrushField {
     set: fn(&mut Brush, f64),
 }
 
-/// Dash pattern `dashes` with its first dash (`i` 0) or first gap (`i` 1) set to `v`. A lone value
-/// is both (`figcraft_pathops::width::dash_pattern` draws odd lengths repeated), so `[5]` is
-/// written out as `[5, 5]` first and only the edited entry changes.
-fn set_dash(dashes: &[f64], i: usize, v: f64) -> Vec<f64> {
+/// Dash pattern `dashes` with its first dash (`i` 0) or first gap (`i` 1) set to `v`, or both while
+/// they are `linked`. A lone value is both (`figcraft_pathops::width::dash_pattern` draws odd
+/// lengths repeated), so `[5]` is written out as `[5, 5]` first and only the edited entry changes.
+fn set_dash(dashes: &[f64], i: usize, v: f64, linked: bool) -> Vec<f64> {
     let mut d = if dashes.is_empty() { vec![4.0] } else { dashes.to_vec() };
     if d.len() % 2 == 1 {
         d = d.repeat(2);
     }
-    if let Some(x) = d.get_mut(i) {
-        *x = v.max(0.0);
+    for (j, x) in d.iter_mut().enumerate().take(2) {
+        if linked || j == i {
+            *x = v.max(0.0);
+        }
     }
     d
+}
+
+/// Whether the Dash and Gap fields edit together: as the link was last `chosen` for these layers,
+/// or, until then, while the two are equal (a new dashed stroke's are), so a pattern whose dash and
+/// gap differ keeps its proportions when one of them is typed.
+fn dash_gap_linked(chosen: Option<bool>, pair: [f64; 2]) -> bool {
+    chosen.unwrap_or(pair[0] == pair[1])
+}
+
+/// Where the link chosen for layers `ids` of document `doc` is kept. Node ids are only unique in
+/// their document, so each document and selection has its own entry; the same layers selected in
+/// another order are the same selection.
+fn dash_gap_link_id(doc: Option<u64>, ids: &[NodeId]) -> Id {
+    let mut layers = ids.to_vec();
+    layers.sort_unstable();
+    layers.dedup();
+    Id::unique("stroke_dash_gap_link").with((doc, layers))
 }
 
 /// The first dash and gap of a pattern (a lone value is both).
@@ -233,12 +252,51 @@ fn first_pair(dashes: &[f64]) -> [f64; 2] {
     [dash, dashes.get(1).copied().unwrap_or(dash)]
 }
 
-/// The Dashes field's text as a pattern: numbers of 0 or more separated by commas (`10, 20, 10`).
-/// `None` for anything else, or nothing at all.
-fn parse_dashes(text: &str) -> Option<Vec<f64>> {
-    let number = |s: &str| s.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0);
-    let values = text.split(',').map(str::trim).filter(|s| !s.is_empty()).map(number).collect::<Option<Vec<f64>>>()?;
+/// The Dashes field's text, typed with the UI in language `code`, as a pattern: numbers of 0 or
+/// more separated by commas (`10, 20, 10`), or by semicolons, where a comma is a decimal comma
+/// (`1,5; 2`, as [`dashes_text`] writes them in a language that has one). Without a semicolon, a
+/// language with a decimal comma reads a comma between digits as one (`1,5` is 1.5) and only a
+/// comma followed by a space as a separator (`10, 20`). `None` for anything else, or nothing at all.
+fn parse_dashes(text: &str, code: &str) -> Option<Vec<f64>> {
+    let number = |s: &str| s.trim().replace(',', ".").parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0);
+    let items: Vec<String> = if text.contains(';') {
+        text.split(';').map(str::to_string).collect()
+    } else if crate::i18n::decimal_separator(code) == ',' {
+        let mut items = Vec::new();
+        let mut parts = text.split(',');
+        let mut item = parts.next().unwrap_or_default().to_string();
+        for part in parts {
+            if part.is_empty() || part.starts_with(char::is_whitespace) {
+                items.push(std::mem::replace(&mut item, part.to_string()));
+            } else {
+                item.push(',');
+                item.push_str(part);
+            }
+        }
+        items.push(item);
+        items
+    } else {
+        text.split(',').map(str::to_string).collect()
+    };
+    let values = items.iter().filter(|s| !s.trim().is_empty()).map(|s| number(s)).collect::<Option<Vec<f64>>>()?;
     (!values.is_empty()).then_some(values)
+}
+
+/// What the Dashes field says (untranslated) when it can't read what was typed: the separator
+/// [`dashes_text`] writes in language `code`.
+fn dashes_hint(code: &str) -> &'static str {
+    if crate::i18n::decimal_separator(code) == ',' {
+        crate::i18n::tr_noop("Dashes take numbers separated by semicolons")
+    } else {
+        crate::i18n::tr_noop("Dashes take numbers separated by commas")
+    }
+}
+
+/// Dash pattern `d` as the Dashes field shows it in language `code`: separated by commas, or by
+/// semicolons where the language writes a decimal comma, so [`parse_dashes`] reads it back.
+fn dashes_text(d: &[f64], code: &str) -> String {
+    let list = if crate::i18n::decimal_separator(code) == ',' { "; " } else { ", " };
+    d.iter().map(|v| widgets::fmt_num_in(*v, code)).collect::<Vec<_>>().join(list)
 }
 
 /// The Stroke style menu and the fields of the style it shows: Dash and Gap, or a Custom list of
@@ -281,27 +339,42 @@ fn dash_settings(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], dashes: Option<&
     });
     let Some(d) = pattern else { return };
     if custom {
-        let text = d.iter().map(|v| widgets::fmt_num(*v)).collect::<Vec<_>>().join(", ");
+        let code = crate::i18n::current_code();
+        let text = dashes_text(d, code);
         widgets::setting_row(ui, tr("Dashes"), |ui| {
             let Some(typed) = widgets::text_field(ui, Id::unique("stroke_dashes"), &text, control, "").filter(|t| *t != text) else {
                 return;
             };
-            match parse_dashes(&typed) {
+            match parse_dashes(&typed, code) {
                 Some(list) => {
                     // It stays a list even if what's typed is a single pair.
                     ui.data_mut(|m| m.insert_temp(chosen, ids.to_vec()));
                     app.set_props(ids, json!({"dashes": list}));
                 }
-                None => app.toast(tr("Dashes take numbers separated by commas")),
+                None => app.toast(tr(dashes_hint(code))),
             }
         });
     } else {
-        let [dash, gap] = first_pair(d);
-        for (i, (id, label, v)) in [("stroke_dash", tr("Dash"), dash), ("stroke_gap", tr("Gap"), gap)].into_iter().enumerate() {
+        // The two fields leave room on their right for the link between them, centred on both rows.
+        let pair = first_pair(d);
+        let link_id = dash_gap_link_id(app.session.ds().ok().map(|d| d.uid), ids);
+        let linked = dash_gap_linked(ui.data(|m| m.get_temp::<bool>(link_id)), pair);
+        let field_w = control - 24.0 - 8.0;
+        let mut rows = [Rect::NOTHING; 2];
+        for (i, (id, label, v)) in [("stroke_dash", tr("Dash"), pair[0]), ("stroke_gap", tr("Gap"), pair[1])].into_iter().enumerate() {
             widgets::setting_row(ui, label, |ui| {
-                let e = widgets::number_field(ui, Id::unique(id), Lead::None, Some(v), "", control, 1.0);
-                app.field(ids, "dashes", e, |v| json!(set_dash(d, i, v)));
+                rows[i] = ui.max_rect();
+                let e = widgets::number_field(ui, Id::unique(id), Lead::None, Some(v), "", field_w, 1.0);
+                app.field(ids, "dashes", e, |v| json!(set_dash(d, i, v, linked)));
             });
+        }
+        let at = Rect::from_center_size(pos2(rows[0].max.x - 12.0, (rows[0].center().y + rows[1].center().y) / 2.0), egui::vec2(24.0, 24.0));
+        // A child placed over the rows, so the button takes no room of its own in the popover.
+        let mut cell = ui.new_child(egui::UiBuilder::new().max_rect(at));
+        let link = icons::button(&mut cell, if linked { Icon::LinkOn } else { Icon::LinkOff }, 24.0, linked, tr("Link dash and gap"));
+        a11y::toggle(&link, tr("Link dash and gap"), linked);
+        if link.clicked() {
+            ui.data_mut(|m| m.insert_temp(link_id, !linked));
         }
     }
 }
@@ -505,5 +578,101 @@ pub(crate) fn cap_art(p: &egui::Painter, r: Rect, col: Color32, cap: StrokeCap, 
             line(at(5.0, 0.0), 1.5);
             fill(vec![at(0.0, 0.0), at(5.0, -5.0), at(10.0, 0.0), at(5.0, 5.0)]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NodeId, dash_gap_link_id, dash_gap_linked, dashes_hint, dashes_text, parse_dashes, set_dash};
+
+    #[test]
+    fn linked_dash_and_gap_take_the_same_value() {
+        assert_eq!(set_dash(&[4.0, 4.0], 0, 10.0, true), vec![10.0, 10.0]);
+        assert_eq!(set_dash(&[4.0, 2.0], 1, 7.0, true), vec![7.0, 7.0]);
+        // A lone value is written out as a pair first; a negative value is 0.
+        assert_eq!(set_dash(&[5.0], 1, -3.0, true), vec![0.0, 0.0]);
+        assert_eq!(set_dash(&[], 0, 6.0, true), vec![6.0, 6.0]);
+    }
+
+    #[test]
+    fn unlinked_dash_and_gap_change_one_at_a_time() {
+        assert_eq!(set_dash(&[4.0, 4.0], 0, 10.0, false), vec![10.0, 4.0]);
+        assert_eq!(set_dash(&[4.0, 4.0], 1, 2.0, false), vec![4.0, 2.0]);
+        assert_eq!(set_dash(&[5.0], 1, 1.0, false), vec![5.0, 1.0]);
+    }
+
+    #[test]
+    fn dash_and_gap_link_when_equal_until_the_selection_sets_it() {
+        assert!(dash_gap_linked(None, [4.0, 4.0]), "equal: linked by default");
+        assert!(!dash_gap_linked(None, [10.0, 5.0]), "different: unlinked");
+        assert!(!dash_gap_linked(Some(false), [4.0, 4.0]), "unlinked by the button");
+        assert!(dash_gap_linked(Some(true), [10.0, 5.0]), "linked by the button");
+    }
+
+    #[test]
+    fn each_document_and_selection_keeps_its_own_link() {
+        let ids = [NodeId(1)];
+        assert_eq!(dash_gap_link_id(Some(1), &ids), dash_gap_link_id(Some(1), &[NodeId(1)]));
+        assert_ne!(dash_gap_link_id(Some(1), &ids), dash_gap_link_id(Some(2), &ids), "same ids, another document");
+        assert_ne!(dash_gap_link_id(Some(1), &ids), dash_gap_link_id(Some(1), &[NodeId(2)]), "another selection");
+        let (a, b) = (NodeId(3), NodeId(7));
+        assert_eq!(dash_gap_link_id(Some(1), &[a, b]), dash_gap_link_id(Some(1), &[b, a]), "the same layers in another order");
+        assert_ne!(dash_gap_link_id(Some(1), &[a, b]), dash_gap_link_id(Some(1), &[a]), "fewer layers");
+    }
+
+    #[test]
+    fn fractional_dashes_show_by_language_and_keep_their_pattern() {
+        let pattern = [1234.5, 2.0, 0.25, 10.0];
+        assert_eq!(dashes_text(&pattern, "en"), "1234.5, 2, 0.25, 10");
+        assert_eq!(dashes_text(&pattern, "de"), "1234,5; 2; 0,25; 10");
+        assert_eq!(dashes_text(&pattern, "fr"), "1234,5; 2; 0,25; 10");
+        for code in ["en", "de", "fr", "es-419", "pt-BR"] {
+            let shown = dashes_text(&pattern, code);
+            assert_eq!(parse_dashes(&shown, code).as_deref(), Some(&pattern[..]), "{shown} in {code}");
+        }
+    }
+
+    #[test]
+    fn a_single_dash_keeps_its_value_in_every_language() {
+        for (code, shown) in [("en", "1.5"), ("de", "1,5"), ("fr", "1,5")] {
+            assert_eq!(dashes_text(&[1.5], code), shown);
+            assert_eq!(parse_dashes(shown, code), Some(vec![1.5]), "{shown} in {code}");
+        }
+        for code in ["en", "de", "fr"] {
+            for pattern in [[1234.5], [0.25], [4.0]] {
+                let shown = dashes_text(&pattern, code);
+                assert_eq!(parse_dashes(&shown, code).as_deref(), Some(&pattern[..]), "{shown} in {code}");
+            }
+        }
+    }
+
+    #[test]
+    fn dashes_read_commas_by_the_language() {
+        // A language with a decimal point: a comma separates values.
+        assert_eq!(parse_dashes("10, 20, 10", "en"), Some(vec![10.0, 20.0, 10.0]));
+        assert_eq!(parse_dashes("10,20", "en"), Some(vec![10.0, 20.0]));
+        assert_eq!(parse_dashes("1.5, 2", "en"), Some(vec![1.5, 2.0]));
+        // A language with a decimal comma: a comma between digits is one, a comma and a space
+        // separate values.
+        assert_eq!(parse_dashes("10, 20, 10", "de"), Some(vec![10.0, 20.0, 10.0]));
+        assert_eq!(parse_dashes("1,5, 2", "de"), Some(vec![1.5, 2.0]));
+        assert_eq!(parse_dashes("1.5, 2,", "fr"), Some(vec![1.5, 2.0]));
+        assert_eq!(parse_dashes("1,5,2", "de"), None);
+        // A semicolon separates values in any language, a comma then being a decimal comma.
+        for code in ["en", "de"] {
+            assert_eq!(parse_dashes("1,5; 2", code), Some(vec![1.5, 2.0]));
+            assert_eq!(parse_dashes("1.5; 2;", code), Some(vec![1.5, 2.0]));
+            assert_eq!(parse_dashes("1,5,2; 3", code), None);
+            assert_eq!(parse_dashes("-1; 2", code), None);
+            assert_eq!(parse_dashes(" ; ", code), None);
+            assert_eq!(parse_dashes("", code), None);
+        }
+    }
+
+    #[test]
+    fn the_dashes_hint_names_the_separator_the_field_shows() {
+        assert!(dashes_hint("en").ends_with("commas"));
+        assert!(dashes_hint("de").ends_with("semicolons"));
+        assert!(dashes_hint("fr").ends_with("semicolons"));
     }
 }

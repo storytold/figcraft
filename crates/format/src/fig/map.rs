@@ -9,6 +9,9 @@ use serde_json::Value;
 
 use super::kiwi::Kv;
 
+mod board_items;
+mod mind_maps;
+
 /// FigCraft's board routing and text measure, for the mapping.
 struct FigGeometry;
 
@@ -70,10 +73,25 @@ pub(super) fn to_rest(msg: &Kv, name: &str, max_nodes: usize) -> (Value, Vec<Str
 }
 
 /// Map a FigJam whiteboard's stickies as native board items when `board` is true.
+#[cfg(test)]
 pub(super) fn to_rest_for(msg: &Kv, name: &str, max_nodes: usize, board: bool) -> (Value, Vec<String>, Vec<Option<VectorNetwork>>) {
+    to_rest_with(msg, name, max_nodes, board, [false; 2])
+}
+
+/// [`to_rest_for`] for a file whose schema has the far padding fields `sides` says
+/// ([`far_padding_fields`]): a layer that leaves such a field out has no padding on that side.
+pub(super) fn to_rest_with(
+    msg: &Kv,
+    name: &str,
+    max_nodes: usize,
+    board: bool,
+    sides: [bool; 2],
+) -> (Value, Vec<String>, Vec<Option<VectorNetwork>>) {
     let options = rest::Options { max_nodes, geometry: &FigGeometry, outlined_stroke: Some(super::export::STASH), board };
     let mut mapped = rest::to_rest(msg, name, &options);
-    snap_table_cells(msg, &mut mapped.json, &mut mapped.warnings);
+    // Before the table cells and label pills below, which set paddings of their own.
+    far_padding(msg, &mut mapped.json, sides);
+    let unsnapped = snap_table_cells(msg, &mut mapped.json, &mut mapped.warnings);
     connector_label_pills(&mut mapped.json, max_nodes, &mut mapped.warnings);
     library_keys(msg, &mut mapped.json);
     // Each network passes the importer's own checks, as the JSON's `vectorNetwork` does.
@@ -81,6 +99,9 @@ pub(super) fn to_rest_for(msg: &Kv, name: &str, max_nodes: usize, board: bool) -
         mapped.networks.into_iter().map(|n| serde_json::to_value(n?).ok().and_then(|v| crate::rest::network(&v))).collect();
     if board {
         native_board_shapes(msg, &mut mapped.json, &mut mapped.warnings);
+        board_items::native_board_items(msg, &mut mapped.json, &mut mapped.warnings, max_nodes, &unsnapped);
+        // Before the connectors: those between a node and its child give way to its branches.
+        mind_maps::native_mind_maps(msg, &mut mapped.json, &mut mapped.warnings, max_nodes);
         let native = native_board_connectors(msg, &mut mapped.json);
         uncount(&mut mapped.warnings, "connector layers import as vectors", native);
     }
@@ -93,6 +114,114 @@ pub(super) fn to_rest_for(msg: &Kv, name: &str, max_nodes: usize, board: bool) -
     // solid pill, where the dark variant lightens it.
     variant_bindings(msg, &mut mapped.json);
     (mapped.json, mapped.warnings, networks)
+}
+
+/// The far padding fields of a node and the REST fields they map to, right then bottom.
+const FAR_PADDING: [(&str, &str); 2] = [("stackPaddingRight", "paddingRight"), ("stackPaddingBottom", "paddingBottom")];
+
+/// Which far padding fields (right, bottom) file schema `schema` defines on a node. A file written
+/// before paddings were set per side has neither and stores one padding for both ends of an axis.
+pub(super) fn far_padding_fields(schema: &super::kiwi::Schema) -> [bool; 2] {
+    let node = schema.defs.iter().find(|d| d.name == "NodeChange");
+    FAR_PADDING.map(|(field, _)| node.is_some_and(|d| d.fields.iter().any(|f| f.name == field)))
+}
+
+/// The shared mapper gives a layer without `stackPaddingRight` (`stackPaddingBottom`) its left
+/// (top) padding, which is right only for a file without those fields. A file that has them leaves
+/// a side out when it is 0, so each mapped layer no file layer, main or override row gives that
+/// side a value has none there (#2914). An instance's main is the one the mapper resolved
+/// (`componentId`, after swaps), else the file's. Cached library branches are corrected too.
+/// `sides`: the fields the file's schema has.
+fn far_padding(msg: &Kv, json: &mut Value, sides: [bool; 2]) {
+    let nodes = msg.get("nodeChanges").map(Kv::list).unwrap_or_default();
+    for ((field, key), _) in FAR_PADDING.iter().zip(sides).filter(|(_, has)| *has) {
+        // Each file layer: whether it stores the side, and the main it is an instance of.
+        let mut layers: std::collections::HashMap<String, (bool, Option<String>)> = std::collections::HashMap::new();
+        // The expanded ids (`I<instance>;<path>`) an override or derived row stores the side on.
+        let mut rows: std::collections::BTreeMap<String, ()> = std::collections::BTreeMap::new();
+        for n in nodes {
+            let Some(id) = node_id(n) else { continue };
+            let main = n.get("symbolData").and_then(|d| d.get("symbolID")).and_then(origin);
+            let data = [n.get("symbolData").and_then(|d| d.get("symbolOverrides")), n.get("derivedSymbolData")];
+            for row in data.into_iter().flatten().flat_map(Kv::list) {
+                if row.get(field).is_none() {
+                    continue;
+                }
+                let path: Option<Vec<String>> =
+                    row.get("guidPath").and_then(|p| p.get("guids")).map(Kv::list).unwrap_or_default().iter().map(origin).collect();
+                if let Some(path) = path.filter(|p| !p.is_empty()) {
+                    rows.insert(format!("I{id};{}", path.join(";")), ());
+                }
+            }
+            layers.insert(id, (n.get(field).is_some(), main));
+        }
+        each_mapped_layer(json, &mut |layer| {
+            let Some(id) = layer.get("id").and_then(Value::as_str) else { return };
+            let Some((stores, main)) = layers.get(own_guid(id)) else { return };
+            let main = layer.get("componentId").and_then(Value::as_str).map(own_guid).or(main.as_deref());
+            let from_main = main.and_then(|m| layers.get(m)).is_some_and(|(s, _)| *s);
+            let bound = layer.get("boundVariables").and_then(|b| b.get(*key)).is_some();
+            if *stores || from_main || bound || glass_source(&rows, id).is_some() {
+                return;
+            }
+            if let Some(value) = layer.get_mut(*key).filter(|v| v.as_f64().is_some_and(|x| x != 0.0)) {
+                *value = serde_json::json!(0.0);
+            }
+        });
+    }
+}
+
+/// Where [`video_fills`] keeps a video paint's still frame (not a field of the format).
+const VIDEO_STILL: &str = "figcraftVideoStill";
+
+/// Turn every video paint in `msg` into an image paint of its video, before the layers are mapped:
+/// the editor keeps a video fill as an image fill whose bytes are the video, so the shared mapper
+/// then carries it like any image (scale mode, crop, styles, instances and overrides), and a video
+/// that travels inside the message is found as an embedded image is. Returns, for each video
+/// (lowercase hex hash), the still frame the file keeps with it (the paint's `image`), for a
+/// video that isn't in the file or can't play. That still frame stays in the paint, under
+/// [`VIDEO_STILL`] as an `image`, so one embedded in the message is still copied out with the
+/// others. A video paint without a video hash keeps its still frame as its image. The walk is
+/// iterative and leaves the blobs alone.
+pub(super) fn video_fills(msg: &mut Kv) -> std::collections::BTreeMap<String, String> {
+    let hex = |image: Option<&Kv>| -> String {
+        let hash = image.and_then(|i| i.get("hash")).and_then(Kv::bytes).filter(|h| h.len() <= craft_fig::MAX_IMAGE_HASH).unwrap_or_default();
+        hash.iter().map(|b| format!("{b:02x}")).collect()
+    };
+    let mut posters = std::collections::BTreeMap::new();
+    let mut pending: Vec<&mut Kv> = vec![msg];
+    while let Some(value) = pending.pop() {
+        match value {
+            Kv::Object(fields) => {
+                // A video paint names its video, its still frame, or both.
+                let video_paint = fields.iter().any(|(k, v)| *k == "type" && matches!(v, Kv::Enum("VIDEO")))
+                    && fields.iter().any(|(k, _)| *k == "video" || *k == "image");
+                if video_paint {
+                    let video = fields.iter().position(|(k, _)| *k == "video").map(|i| fields.remove(i).1);
+                    let (video_hash, poster) = (hex(video.as_ref()), hex(fields.iter().find(|(k, _)| *k == "image").map(|(_, v)| v)));
+                    for (k, v) in fields.iter_mut() {
+                        if *k == "type" {
+                            *v = Kv::Enum("IMAGE");
+                        }
+                    }
+                    if let Some(video) = video.filter(|_| !video_hash.is_empty()) {
+                        let still = fields.iter().position(|(k, _)| *k == "image").map(|i| fields.remove(i).1);
+                        fields.push(("image", video));
+                        if let Some(still) = still {
+                            fields.push((VIDEO_STILL, Kv::Object(vec![("image", still)])));
+                        }
+                        if !poster.is_empty() && poster != video_hash {
+                            posters.insert(video_hash, poster);
+                        }
+                    }
+                }
+                pending.extend(fields.iter_mut().filter(|(k, _)| *k != "blobs").map(|(_, v)| v));
+            }
+            Kv::Array(items) => pending.extend(items.iter_mut()),
+            _ => {}
+        }
+    }
+    posters
 }
 
 /// The library key of each main the file holds (a component, or a component set's frame), on its
@@ -314,6 +443,28 @@ fn each_tree_layer(json: &mut Value, f: &mut impl FnMut(&mut Value)) {
     }
 }
 
+/// [`each_tree_layer`] over the document and the cached library branches
+/// (`FIG_LIBRARY_CONTEXTS_FIELD`), which the importer builds into the library store.
+fn each_mapped_layer(json: &mut Value, f: &mut impl FnMut(&mut Value)) {
+    let Value::Object(fields) = json else { return };
+    let mut pending: Vec<&mut Value> = Vec::new();
+    for (name, value) in fields.iter_mut() {
+        if name == "document" {
+            pending.push(value);
+        } else if name == craft_fig::rest::FIG_LIBRARY_CONTEXTS_FIELD
+            && let Some(branches) = value.as_array_mut()
+        {
+            pending.extend(branches.iter_mut());
+        }
+    }
+    while let Some(layer) = pending.pop() {
+        f(layer);
+        if let Some(children) = layer.get_mut("children").and_then(Value::as_array_mut) {
+            pending.extend(children.iter_mut().rev());
+        }
+    }
+}
+
 /// How many layers the mapped REST tree holds (the document and its pages included).
 fn tree_layer_count(json: &mut Value) -> usize {
     let mut count = 0;
@@ -437,11 +588,13 @@ struct SavedCell {
 /// the furthest cell edge, else the table's own edge), and each cell takes the tracks it starts
 /// and ends on, so no two cells overlap. Fills, strokes and text stay as they were; a cell's text
 /// keeps its inset. A table this can't make sense of (a rotated or non-finite cell, two cells in
-/// one slot, more than [`MAX_TABLE_CELLS`] cells) keeps its saved bounds, with a warning.
-fn snap_table_cells(msg: &Kv, json: &mut Value, warnings: &mut Vec<String>) {
+/// one slot, more than [`MAX_TABLE_CELLS`] cells) keeps its saved bounds, with a warning; their
+/// origins are returned.
+fn snap_table_cells(msg: &Kv, json: &mut Value, warnings: &mut Vec<String>) -> std::collections::HashSet<String> {
     let (tables, cells) = table_origins(msg);
+    let mut unsnapped = std::collections::HashSet::new();
     if tables.is_empty() || cells.is_empty() {
-        return;
+        return unsnapped;
     }
     let (mut snapped, mut kept) = (0usize, 0usize);
     each_tree_layer(json, &mut |table| {
@@ -450,11 +603,15 @@ fn snap_table_cells(msg: &Kv, json: &mut Value, warnings: &mut Vec<String>) {
         }
         match snap_table(table, &cells) {
             Some(n) => snapped += n,
-            None => kept += 1,
+            None => {
+                kept += 1;
+                unsnapped.extend(layer_origin(table).map(str::to_owned));
+            }
         }
     });
     warn("table cells were snapped to their table's rows and columns", snapped, warnings);
     warn("tables whose rows and columns couldn't be told kept their cells' saved bounds", kept, warnings);
+    unsnapped
 }
 
 /// Snap `table`'s cells to its grid. Returns how many cells moved or changed size (`Some(0)` for

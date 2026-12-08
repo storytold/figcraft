@@ -19,7 +19,7 @@ pub const STROKE_SIDES: [&str; 4] = ["strokeTopWeight", "strokeRightWeight", "st
 pub const KEYS: &str = "name, visible, locked, opacity (0-1 or \"50%\"), blend, x, y (relative to the parent frame; groups don't count), width, height, rotation (degrees), absoluteRotation (degrees on the page: the layer's angle plus its parents', what the Design panel's field shows; one of the two per call), \
 fills (paints or colours; gradients as {type: linearGradient|radialGradient|angularGradient|diamondGradient, stops: [\"#hex\", ...], from?, to?} too), fill (colour, {$var: variable id or name}, or \"none\"/null: no fill), strokes, stroke (colour, {$var: variable id or name}, or \"none\"/null: no stroke), strokeWeight, strokeAlign (inside|center|outside), strokeSides [t,r,b,l], strokeTopWeight / strokeRightWeight / strokeBottomWeight / strokeLeftWeight (one side; turns on individual strokes), \
 strokeCap / startCap / endCap, strokeJoin, miterAngle (degrees: sharper joins bevel; or miterLimit as a ratio), dashes [..], dashCap (none|round|square; null: dashes take startCap and endCap), widthProfile (preset uniform|wedge|taper|eye|rounded|pinch, [[t, scale], ...] or null), brush (preset id, {preset, spacing, sizeJitter, rotationJitter, scatter, seed} or null), cornerRadius (n or [tl,tr,br,bl]), cornerStyle (round|chamfer|concave|notch), cornerSmoothing (0-1), effects, \
-clip, isMask, layout (null|horizontal|vertical|grid|{...}), gap, crossGap, padding (n or [t,r,b,l]), paddingTop/Right/Bottom/Left, \
+clip, isMask, maskType (alpha|vector|luminance), showMask (the mask draws as a layer too, under what it masks), layout (null|horizontal|vertical|grid|{...}), gap, crossGap, padding (n or [t,r,b,l]), paddingTop/Right/Bottom/Left, \
 mainAlign (min|center|max, or the auto gaps spaceBetween|spaceAround|spaceEvenly), crossAlign (min|center|max|baseline: first text baselines, horizontal layouts), contentAlign (wrapped lines: auto = packed where crossAlign says | spaceBetween), wrap (rows of a horizontal layout, columns of a vertical one), strokesIncluded (the frame's inside stroke takes up space), reverseZ (canvas stacking: true = first on top), \
 columnGap / rowGap (aliases of gap / crossGap), gridColumns, gridRows, columnTracks / rowTracks ([120 | \"1fr\" | \"auto\" | {sizing, value}]), \
 gridColumn / gridRow (0-based cell anchor, null = auto), gridColumnSpan, gridRowSpan, gridAlignH / gridAlignV (a grid child's alignment in its cell: min|center|max, auto/null = the frame's), sizingH / sizingV (fixed|hug|fill), \
@@ -584,6 +584,10 @@ fn apply_geometry(
                 }
             };
             resize_node(doc, id, nw, nh)?;
+            // A height set, even to the one it has, is the one a board shape keeps.
+            if !is_w {
+                give_height(doc, id);
+            }
             // Explicit size makes text fixed in that dimension.
             if let Some(t) = doc.get_mut(id)?.kind.text_mut() {
                 t.fix_size(is_w, !is_w);
@@ -625,7 +629,12 @@ fn apply_geometry(
 fn apply_look(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) -> Result<bool> {
     match k {
         "name" => doc.get_mut(id)?.name = string_val(v).ok_or_else(|| bad(cmd, "`name` must be a string"))?,
-        "visible" => doc.get_mut(id)?.visible = v.as_bool().ok_or_else(|| bad(cmd, "`visible` must be a boolean"))?,
+        "visible" => {
+            let visible = v.as_bool().ok_or_else(|| bad(cmd, "`visible` must be a boolean"))?;
+            doc.get(id)?;
+            // A mind map layer a fold hides keeps the wish for when the fold opens.
+            crate::board::set_visible(doc, id, visible);
+        }
         "locked" => doc.get_mut(id)?.locked = v.as_bool().ok_or_else(|| bad(cmd, "`locked` must be a boolean"))?,
         "opacity" => {
             let o = fraction_of(v).ok_or_else(|| bad(cmd, "`opacity` must be a number"))?;
@@ -741,6 +750,7 @@ fn apply_corners(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) 
         "effects" => doc.get_mut(id)?.effects = effects_from(cmd, v)?,
         "clip" | "clipsContent" => doc.get_mut(id)?.clip = v.as_bool().ok_or_else(|| bad(cmd, "`clip` must be a boolean"))?,
         "isMask" => doc.get_mut(id)?.is_mask = v.as_bool().ok_or_else(|| bad(cmd, format!("`{k}` must be a boolean")))?,
+        "showMask" => doc.get_mut(id)?.show_mask = v.as_bool().ok_or_else(|| bad(cmd, format!("`{k}` must be a boolean")))?,
         "devStatus" => {
             let st = if v.is_null() {
                 Some(DevStatus::None)
@@ -958,7 +968,7 @@ fn apply_sizing(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) -
 fn apply_meta(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) -> Result<bool> {
     match k {
         "grids" | "layoutGrids" => doc.get_mut(id)?.grids = serde_json::from_value(snake(v)).map_err(|e| bad(cmd, format!("grids: {e}")))?,
-        "exports" | "exportSettings" => doc.get_mut(id)?.exports = serde_json::from_value(snake(v)).map_err(|e| bad(cmd, format!("exports: {e}")))?,
+        "exports" | "exportSettings" => doc.get_mut(id)?.exports = exports_of(cmd, v)?,
         "interactions" => doc.get_mut(id)?.interactions = serde_json::from_value(v.clone()).map_err(|e| bad(cmd, format!("interactions: {e}")))?,
         "overflow" => doc.get_mut(id)?.overflow = enum_of(v).ok_or_else(|| bad(cmd, "overflow: none|horizontal|vertical|both"))?,
         "scrollPosition" => doc.get_mut(id)?.scroll_position = enum_of(v).ok_or_else(|| bad(cmd, "scrollPosition: scrolls|fixed|sticky"))?,
@@ -966,6 +976,22 @@ fn apply_meta(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) -> 
         _ => return Ok(false),
     }
     Ok(true)
+}
+
+/// Export settings as `exports` sets them. A PDF's `outputIntent` turns `cmyk` on, as in
+/// `export.add`; with `cmyk: false` beside it the setting is refused.
+fn exports_of(cmd: &str, v: &Value) -> Result<Vec<figcraft_doc::ExportSetting>> {
+    let mut exports: Vec<figcraft_doc::ExportSetting> = serde_json::from_value(snake(v)).map_err(|e| bad(cmd, format!("exports: {e}")))?;
+    for (setting, raw) in exports.iter_mut().zip(v.as_array().into_iter().flatten()) {
+        if !setting.print.output_intent {
+            continue;
+        }
+        if raw.get("print").and_then(|p| p.get("cmyk")) == Some(&Value::Bool(false)) {
+            return Err(bad(cmd, "exports: outputIntent needs cmyk (CMYK colour)"));
+        }
+        setting.print.cmyk = true;
+    }
+    Ok(exports)
 }
 
 /// The `text` properties of `apply`; `false` when `k` is not one of them.
@@ -1638,6 +1664,16 @@ pub fn resize_node(doc: &mut Document, id: NodeId, w: f64, h: f64) -> Result<()>
     let (ow, oh) = (n.width, n.height);
     let group = n.kind.bounds_follow_children();
     let section = matches!(n.kind, NodeKind::Section { .. });
+    // Board shapes inside it that the scaling or its constraints resize are given their new size.
+    let inner: Vec<(NodeId, (f64, f64))> = if crate::board::is_board(doc) && !n.children.is_empty() {
+        doc.subtree(id)
+            .into_iter()
+            .filter(|c| *c != id)
+            .filter_map(|c| doc.node(c).filter(|k| matches!(k.board, Some(figcraft_doc::BoardItem::Shape { .. }))).map(|k| (c, (k.width, k.height))))
+            .collect()
+    } else {
+        Vec::new()
+    };
     figcraft_layout::set_size(doc, id, w, h);
     if section {
         // Sections have no constraints: what's in them stays as it is.
@@ -1649,7 +1685,32 @@ pub fn resize_node(doc: &mut Document, id: NodeId, w: f64, h: f64) -> Result<()>
         // In an auto layout frame this moves only the children that ignore auto layout.
         figcraft_layout::apply_constraints(doc, id, ow, oh);
     }
+    give_size(doc, id, (ow, oh), (w, h));
+    for (c, old) in inner {
+        if let Some(now) = doc.node(c).map(|k| (k.width, k.height)) {
+            give_size(doc, c, old, now);
+        }
+    }
     Ok(())
+}
+
+/// A board shape resized from `old` to `new` (width, height) remembers its new height as the one
+/// it was given, for the normalize pass to fit its text to (`board::settle_text`): a wider shape
+/// keeps its height instead of shrinking to its text.
+pub fn give_size(doc: &mut Document, id: NodeId, old: (f64, f64), new: (f64, f64)) {
+    if (new.0 - old.0).abs() > 1e-9 || (new.1 - old.1).abs() > 1e-9 {
+        give_height(doc, id);
+    }
+}
+
+/// A board shape given its height on purpose (resized, or its height set even to what it is)
+/// keeps that height as the one it was given: it shrinks back to it, never below.
+pub fn give_height(doc: &mut Document, id: NodeId) {
+    let Some(h) = doc.node(id).filter(|n| matches!(n.board, Some(figcraft_doc::BoardItem::Shape { .. }))).map(|n| n.height) else { return };
+    if let Some(figcraft_doc::BoardItem::Shape { fit, .. }) = doc.node_mut(id).and_then(|n| n.board.as_mut()) {
+        fit.set_height = Some(h);
+        fit.given = true;
+    }
 }
 
 /// The design-panel view of a node (used by the UI and inspect).
