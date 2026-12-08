@@ -64,6 +64,8 @@ pub(super) struct Notes {
     pub transforms: usize,
     pub layers_cut: bool,
     pub too_deep: bool,
+    /// The page's `html` or `body` is `display: none`: nothing of it shows.
+    pub page_hidden: bool,
     pub missing_fonts: std::collections::BTreeSet<String>,
 }
 
@@ -91,6 +93,9 @@ impl Notes {
         }
         if self.too_deep {
             out.push(format!("content nested more than {MAX_NESTING} levels deep was left out"));
+        }
+        if self.page_hidden {
+            out.push("the page's html or body element is display: none, so its content was left out".into());
         }
         if !self.missing_fonts.is_empty() {
             let list: Vec<&str> = self.missing_fonts.iter().map(String::as_str).collect();
@@ -190,6 +195,8 @@ struct SpanStyle {
     case: Option<&'static str>,
     link: Option<String>,
     align: &'static str,
+    /// `visibility: hidden`: it keeps its place in the line but isn't drawn (its colour is clear).
+    hidden: bool,
 }
 
 impl SpanStyle {
@@ -331,12 +338,22 @@ impl<'a> Builder<'a> {
                 + self.len(&body_style, &format!("padding-{k}")).unwrap_or(0.0).max(0.0)
         };
         let inset = [side("top"), side("right"), side("bottom"), side("left")];
-        let fill = background(&body_style).or_else(|| background(&html_style)).unwrap_or_else(|| "#FFFFFF".into());
+        let none = |s: &Style| s.get("display").is_some_and(|d| d.split_whitespace().next().is_some_and(|d| d.eq_ignore_ascii_case("none")));
+        // A hidden root shows nothing: an empty page in the default background.
+        let hidden = none(&html_style) || none(&body_style);
+        let fill = if hidden { None } else { background(&body_style).or_else(|| background(&html_style)) };
+        let fill = fill.unwrap_or_else(|| "#FFFFFF".into());
         self.layers += 1;
         let display = body_style.get("display").map(|d| d.to_ascii_lowercase()).unwrap_or_default();
         // The page is a block, whatever level the body asks for: it keeps the viewport's width.
         let display = blockified(display.split_whitespace().next().unwrap_or("block")).to_string();
-        let items = self.gather(body, &[html], &body_style, &display, None, 1);
+        let display = if hidden { "block".to_string() } else { display };
+        let items = if hidden {
+            self.notes.page_hidden = true;
+            Vec::new()
+        } else {
+            self.gather(body, &[html], &body_style, &display, None, 1)
+        };
         let mut plan = Plan::default();
         plan.params.insert("type".into(), json!("frame"));
         plan.params.insert("name".into(), json!(name));
@@ -489,7 +506,9 @@ impl<'a> Builder<'a> {
     }
 
     fn span_style(&mut self, s: &Style, link: Option<&str>) -> SpanStyle {
-        let color = color_of(s, "color").unwrap_or(Color::BLACK).to_css_hex();
+        let hidden = s.is("visibility", "hidden") || s.is("visibility", "collapse");
+        let color = color_of(s, "color").unwrap_or(Color::BLACK);
+        let color = if hidden { color.with_alpha(0.0) } else { color }.to_css_hex();
         let weight = match s.get("font-weight").map(|w| w.to_ascii_lowercase()).as_deref() {
             Some("bold" | "bolder") => 700,
             Some("lighter") => 300,
@@ -526,7 +545,7 @@ impl<'a> Builder<'a> {
             Some("justify") => "justified",
             _ => "left",
         };
-        SpanStyle { color, size: s.font, weight, italic, family, line, spacing, decoration, case, link: link.map(str::to_string), align }
+        SpanStyle { color, size: s.font, weight, italic, family, line, spacing, decoration, case, link: link.map(str::to_string), align, hidden }
     }
 
     /// The family a `font-family` list draws with: the first one installed, else the first named
@@ -1097,6 +1116,10 @@ impl Builder<'_> {
         }
         if base.link.is_none() {
             props.remove("hyperlink");
+        }
+        // Text that is hidden throughout (a hidden flex item) is a hidden layer.
+        if spans.iter().all(|s| s.style.hidden) {
+            props.insert("visible".into(), json!(false));
         }
         let mut plan = Plan::default();
         plan.params.insert("type".into(), json!("text"));

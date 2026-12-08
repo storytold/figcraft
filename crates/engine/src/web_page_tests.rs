@@ -470,3 +470,55 @@ fn inline_svg_notes_are_reported() {
     let warnings = out["warnings"].as_array().unwrap();
     assert!(warnings.iter().any(|w| w.as_str().unwrap().starts_with("inline SVG: filter grain")), "{out}");
 }
+
+/// An `@import` with a media query is read only at a viewport it matches.
+#[test]
+fn conditional_imports_follow_the_viewport() {
+    let dir = RelDir::new("web-import-media");
+    let page = r#"<style>@import url("mobile.css") screen and (max-width: 600px); @import 'print.css' print; .hero { background: #111111 }</style><section class="hero">Hi</section>"#;
+    // `!important`: an imported rule would win over the importing sheet's own.
+    dir.write("mobile.css", ".hero { background: #ABCDEF !important }");
+    dir.write("print.css", ".hero { padding: 77px !important }");
+    let hero_at = |width: f64| {
+        let opts = crate::web_page::Options { width, ..Default::default() };
+        let (doc, _) = crate::web_page::from_source(page, crate::web_page::Origin::Folder(dir.0.clone()), &opts).unwrap();
+        let hero = named(&doc, "section.hero");
+        (fill_hex(hero), hero.layout.as_ref().map(|l| l.padding[0]))
+    };
+    let (desktop, pad) = hero_at(1440.0);
+    assert_eq!(desktop.as_deref(), Some("#111111"), "the mobile sheet stays out on a desktop width");
+    assert_ne!(pad, Some(77.0), "a print sheet is never read");
+    assert_eq!(hero_at(375.0).0.as_deref(), Some("#ABCDEF"), "the mobile sheet applies on a phone width");
+}
+
+/// Hidden inline content keeps its place in the line but isn't drawn.
+#[test]
+fn hidden_inline_text_is_not_drawn() {
+    let page = r#"<style>body { margin: 0 } .x { visibility: hidden } nav { display: flex }</style>
+        <p>Shown <span class="x">secret</span> text</p><nav><a class="x">Gone</a><a>Here</a></nav>"#;
+    let (s, _) = open(page, json!({}));
+    let doc = s.doc().unwrap();
+    let p = text_of(doc, "Shown secret text");
+    assert!(p.visible);
+    let t = p.kind.text().unwrap();
+    let clear = |i: usize| {
+        let fills = t.style_at(i).fills.as_ref().unwrap_or(&p.fills);
+        fills.iter().all(|f| f.solid_color().is_none_or(|c| c.a == 0.0))
+    };
+    assert!(clear(7), "the hidden word is clear");
+    assert!(!clear(0), "the words around it show");
+    assert!(!text_of(doc, "Gone").visible, "a hidden flex item is a hidden layer");
+    assert!(text_of(doc, "Here").visible);
+}
+
+/// A page whose `html` or `body` is `display: none` shows nothing, and says so.
+#[test]
+fn a_hidden_document_imports_empty() {
+    for page in ["<body style=\"display: none\"><h1>Hidden</h1></body>", "<html style=\"display:none\"><body><h1>Hidden</h1></body></html>"] {
+        let (s, out) = open(page, json!({}));
+        let doc = s.doc().unwrap();
+        assert!(texts(doc).is_empty(), "{page}");
+        assert!(root(doc).children.is_empty());
+        assert!(out["warnings"].to_string().contains("display: none"), "{out}");
+    }
+}

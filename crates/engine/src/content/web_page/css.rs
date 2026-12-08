@@ -90,8 +90,12 @@ fn parse_block(src: &str, vp: Viewport, notes: &mut SheetNotes, rules: &mut Vec<
         let Some(at) = find_top(rest, &['{', ';']) else { return };
         let prelude = rest[..at].trim();
         if rest.as_bytes()[at] == b';' {
-            if let Some(url) = prelude.strip_prefix("@import") {
-                notes.imports.push(import_url(url));
+            if let Some(rest) = prelude.strip_prefix("@import") {
+                // A conditional import is read only when its media query matches the viewport.
+                let (url, cond) = import_parts(rest);
+                if !url.is_empty() && media_matches(cond, vp) {
+                    notes.imports.push(url);
+                }
             }
             rest = &rest[at + 1..];
             continue;
@@ -122,11 +126,39 @@ fn parse_block(src: &str, vp: Viewport, notes: &mut SheetNotes, rules: &mut Vec<
     }
 }
 
-fn import_url(s: &str) -> String {
+/// An `@import`'s address and its media query (`""` when it has none): what follows the address,
+/// less a `layer`/`layer(…)` and a `supports(…)` condition (read as met).
+fn import_parts(s: &str) -> (String, &str) {
     let s = s.trim();
-    let s = s.strip_prefix("url(").map_or(s, |u| u.split(')').next().unwrap_or(""));
-    let s = s.split_whitespace().next().unwrap_or("");
-    s.trim_matches(|c| c == '"' || c == '\'').to_string()
+    let (url, rest) = if s.len() >= 4 && s[..4].eq_ignore_ascii_case("url(") {
+        match s.find(')') {
+            Some(end) => (&s[4..end], &s[end + 1..]),
+            None => (&s[4..], ""),
+        }
+    } else if let Some(q) = s.chars().next().filter(|c| *c == '"' || *c == '\'') {
+        match s[1..].find(q) {
+            Some(end) => (&s[..end + 2], &s[end + 2..]),
+            None => (s, ""),
+        }
+    } else {
+        s.split_once(char::is_whitespace).unwrap_or((s, ""))
+    };
+    let url = url.trim().trim_matches(|c| c == '"' || c == '\'').to_string();
+    let mut cond = rest.trim_start();
+    loop {
+        let lower = cond.to_ascii_lowercase();
+        if lower.starts_with("layer(") || lower.starts_with("supports(") {
+            let open = cond.find('(').unwrap_or(0);
+            cond = match find_top(&cond[open + 1..], &[')']) {
+                Some(end) => cond[open + 1 + end + 1..].trim_start(),
+                None => "",
+            };
+        } else if lower == "layer" || lower.starts_with("layer ") {
+            cond = cond[5..].trim_start();
+        } else {
+            return (url, cond.trim());
+        }
+    }
 }
 
 fn strip_comments(src: &str) -> String {

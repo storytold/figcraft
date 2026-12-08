@@ -211,6 +211,12 @@ exposes to agents, and exported at 2x by FigCraft's own renderer. The source fil
       Connections, triggers, actions and Smart Animate-style transitions, variables with conditionals (if / else if / else built in the interaction editor, expressions like <code>count + 1</code>), flows, a presentation view with device frames, hotspot hints and an Inspect panel, a live preview pane, and a click-through export as one HTML file that opens offline in any browser. Alt to measure distances and padding on the canvas, Inspect mode with measurements, annotations in colour-coded categories, a ready-for-dev list with a focus view and Compare changes (before / after with property-level diffs since a frame was marked ready), and code (CSS, HTML, React, Vue, Leptos, SwiftUI, Compose, ArkUI, Flutter, Uno C# Markup) where components take their properties as parameters, comment threads pinned to frames (replies, @mentions, reactions, read state) and named version history. Export any layer at any scale to PNG, JPG, WebP, SVG or PDF.
     </td>
   </tr>
+  <tr>
+    <td colspan="2" valign="top">
+      <h3>Web pages as designs</h3>
+      File ▸ Open web page… takes a web address. You can also open or import an <code>.html</code> file, or pass the page's HTML and CSS to <code>file.openWebPage</code>. The page becomes an editable file laid out at the viewport width you choose. Blocks become auto layout frames, and flex and grid containers keep their direction, gaps and alignment. Text stays editable with its fonts, sizes, colours and links. Backgrounds, borders, corner radii and shadows carry over, and inline SVG becomes vectors. The page's style sheets are read too: the linked ones, their <code>@import</code>s and media queries at that width. FigCraft reads the markup and styles without a browser engine, so scripts don't run: an app that renders in the browser needs its server-rendered HTML. Images become grey placeholders, and background images, transforms, floats and states like <code>:hover</code> are left out. The import report lists everything left out.
+    </td>
+  </tr>
 </table>
 
 <br>
