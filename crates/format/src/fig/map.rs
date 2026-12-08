@@ -224,6 +224,98 @@ pub(super) fn video_fills(msg: &mut Kv) -> std::collections::BTreeMap<String, St
     posters
 }
 
+/// Where [`video_interactions`] parks a video action for the shared mapper: an open-link action
+/// to this address followed by the action's number (no link a file holds).
+const VIDEO_ACTION: &str = "figcraft-video-action:";
+
+/// Seconds a `.fig` file stores as a 32-bit float, to the millisecond (0.2 is read as 0.2).
+fn file_secs(v: &Kv) -> Option<f64> {
+    v.f64().filter(|s| s.is_finite()).map(|s| (s * 1000.0).round() / 1000.0)
+}
+
+/// Prepare the video triggers and actions in `msg` for the shared mapper, before the layers are
+/// mapped: it drops video actions (`UPDATE_MEDIA_RUNTIME`) and a media hit trigger's time. Each
+/// video action, wherever it is (a layer's interactions, an override row, a conditional's block),
+/// becomes an open-link action to a [`VIDEO_ACTION`] address, and the action as the REST file JSON
+/// writes it (`mediaAction`, `destinationId`, `amountToSkip`, `newTimestamp`) is returned under
+/// its number. A media hit trigger's `mediaHitTime` goes in its `transitionTimeout`, which the
+/// mapper copies as `timeout` (ms). [`restore_video_interactions`] then puts both back. The walk
+/// is iterative and leaves the blobs alone.
+pub(super) fn video_interactions(msg: &mut Kv) -> Vec<Value> {
+    fn field<'a, 's>(fields: &'a [(&'s str, Kv<'s>)], k: &str) -> Option<&'a Kv<'s>> {
+        fields.iter().find(|(key, _)| *key == k).map(|(_, v)| v)
+    }
+    let mut actions = Vec::new();
+    let mut pending: Vec<&mut Kv> = vec![msg];
+    while let Some(value) = pending.pop() {
+        match value {
+            Kv::Object(fields) => {
+                let kind = |k: &str| field(fields, k).and_then(Kv::str);
+                let (video_action, media_hit) =
+                    (kind("connectionType") == Some("UPDATE_MEDIA_RUNTIME"), kind("interactionType") == Some("ON_MEDIA_HIT"));
+                if video_action {
+                    let mut a = serde_json::json!({"type": "UPDATE_MEDIA_RUNTIME"});
+                    if let Some(m) = field(fields, "mediaAction").and_then(Kv::str) {
+                        a["mediaAction"] = m.into();
+                    }
+                    if let Some(d) = field(fields, "transitionNodeID").and_then(origin) {
+                        a["destinationId"] = d.into();
+                    }
+                    if let Some(s) = field(fields, "mediaSkipByAmount").and_then(file_secs) {
+                        a["amountToSkip"] = s.into();
+                    }
+                    if let Some(s) = field(fields, "mediaSkipToTime").and_then(file_secs) {
+                        a["newTimestamp"] = s.into();
+                    }
+                    *fields = vec![("connectionType", Kv::Enum("URL")), ("connectionURL", Kv::Str(format!("{VIDEO_ACTION}{}", actions.len())))];
+                    actions.push(a);
+                    continue;
+                }
+                if media_hit {
+                    // Without a time the trigger stays without one (the importer skips it).
+                    let hit = field(fields, "mediaHitTime").and_then(Kv::f64).filter(|t| t.is_finite());
+                    fields.retain(|(k, _)| *k != "transitionTimeout");
+                    if let Some(t) = hit {
+                        fields.push(("transitionTimeout", Kv::Float(t as f32)));
+                    }
+                }
+                pending.extend(fields.iter_mut().filter(|(k, _)| *k != "blobs").map(|(_, v)| v));
+            }
+            Kv::Array(items) => pending.extend(items.iter_mut()),
+            _ => {}
+        }
+    }
+    actions
+}
+
+/// Put the video actions and media hit times [`video_interactions`] parked back into the mapped
+/// `json`, as the REST file JSON writes them.
+pub(super) fn restore_video_interactions(json: &mut Value, actions: &[Value]) {
+    let mut pending: Vec<&mut Value> = vec![json];
+    while let Some(value) = pending.pop() {
+        let parked = (value.get("type").and_then(Value::as_str) == Some("URL"))
+            .then(|| value.get("url").and_then(Value::as_str)?.strip_prefix(VIDEO_ACTION)?.parse::<usize>().ok())
+            .flatten()
+            .and_then(|i| actions.get(i));
+        if let Some(a) = parked {
+            *value = a.clone();
+            continue;
+        }
+        match value {
+            Value::Object(fields) => {
+                if fields.get("type").and_then(Value::as_str) == Some("ON_MEDIA_HIT")
+                    && let Some(ms) = fields.remove("timeout").and_then(|t| t.as_f64())
+                {
+                    fields.insert("mediaHitTime".into(), (ms / 1000.0).into());
+                }
+                pending.extend(fields.values_mut());
+            }
+            Value::Array(items) => pending.extend(items.iter_mut()),
+            _ => {}
+        }
+    }
+}
+
 /// The library key of each main the file holds (a component, or a component set's frame), on its
 /// mapped layer's source as `key`: a paste keeps it so instances pasted later find the main by it
 /// (#2022). Copies an instance expands are left alone. Walks the document and the cached library
