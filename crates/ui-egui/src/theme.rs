@@ -165,6 +165,15 @@ pub fn accent_tint(t: &Tokens, ground: Color32, k: f32) -> Color32 {
 /// How far an accent tint ([`accent_tint`]) stands off its ground, at the least (contrast ratio).
 const TINT_STEP: f32 = 1.2;
 
+/// The ink of a glyph (a "+", a "−", a count) on a canvas handle filled with `fill` (an accent
+/// shade): white while it reads there at least as well as on the built-in green (so the green's
+/// handles keep their white glyphs), else black, as on a white or near-white accent.
+pub fn ink_on(fill: Color32) -> Color32 {
+    let fill = Color32::from_rgb(fill.r(), fill.g(), fill.b());
+    let (white, black) = (Color32::WHITE, Color32::BLACK);
+    if ratio(white, fill) >= ratio(white, BRAND).min(4.5) || ratio(white, fill) >= ratio(black, fill) { white } else { black }
+}
+
 /// A progress bar's fill on its `track`: the accent's deeper shade (the darker green by default)
 /// while it shows there as well as that green does, else the shade [`accent_over`] picks.
 pub fn progress(t: &Tokens, track: Color32) -> Color32 {
@@ -1078,6 +1087,27 @@ mod tests {
                     let lit = over(accent_tint(&t, t.panel, k), t.panel);
                     let want = ratio(over(BRAND.gamma_multiply(k), t.panel), t.panel).min(TINT_STEP);
                     assert!(ratio(lit, t.panel) >= want, "accent {accent:?} at {k}: the tint {lit:?} on the panel");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn glyphs_on_accent_handles_read_whatever_the_accent_and_the_greens_stay_white() {
+        assert_eq!(ink_on(BRAND), Color32::WHITE);
+        assert_eq!(ink_on(ACCENT), Color32::WHITE);
+        let ctx = Context::default();
+        let presets = figcraft_engine::ACCENT_PRESETS.map(|(_, hex)| accent_color(hex));
+        let light = [Color32::from_rgb(0xF5, 0xF5, 0xF5), Color32::from_rgb(0xEE, 0xFF, 0xEE), Color32::from_rgb(0xFF, 0xFF, 0x00)];
+        let pages = [Color32::WHITE, Color32::from_rgb(0x50, 0x50, 0x50), Color32::from_rgb(0x1E, 0x1E, 0x1E), Color32::BLACK];
+        for base in [Tokens::light(), Tokens::dark()] {
+            for accent in presets.into_iter().chain(EDGE_ACCENTS).chain(light) {
+                apply(&ctx, base.with_accent(accent));
+                for page in pages {
+                    set_canvas_page(&ctx, page);
+                    let fill = canvas_accent(&ctx);
+                    let ink = ink_on(fill);
+                    assert!(ratio(ink, fill) >= ratio(Color32::WHITE, BRAND), "accent {accent:?} on {page:?}: {ink:?} on {fill:?}");
                 }
             }
         }

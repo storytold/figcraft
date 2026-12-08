@@ -68,3 +68,51 @@ fn a_progressive_blurs_filled_end_stands_apart_from_its_hollow_start_in_a_white_
     assert!(ends.contains(&Color32::WHITE), "the hollow start is white: {ends:?}");
     assert!(ends.iter().any(|c| ratio(*c, Color32::WHITE) >= 1.5), "the filled end is apart from white: {ends:?}");
 }
+
+/// A frame drawn on a bare context with a white accent on a #1E1E1E page: `draw` paints with the
+/// painter, the tokens and the page's accent; what it painted is returned.
+fn painted_in_white_on_a_dark_page(draw: impl FnOnce(&egui::Painter, &crate::theme::Tokens, Color32)) -> Vec<Shape> {
+    let ctx = egui::Context::default();
+    crate::theme::apply(&ctx, crate::theme::Tokens::dark().with_accent(Color32::WHITE));
+    crate::theme::set_canvas_page(&ctx, Color32::from_rgb(0x1E, 0x1E, 0x1E));
+    let accent = crate::theme::canvas_accent(&ctx);
+    assert_eq!(accent, Color32::WHITE, "a white accent stays white on the dark page");
+    let mut draw = Some(draw);
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let t = crate::theme::Tokens::get(ui.ctx());
+        if let Some(d) = draw.take() {
+            d(ui.painter(), &t, accent);
+        }
+    });
+    out.textures_delta.clear();
+    crate::live_tests::flat(&out.shapes)
+}
+
+/// The colours of the line segments drawn.
+fn lines(shapes: &[Shape]) -> Vec<Color32> {
+    shapes
+        .iter()
+        .filter_map(|s| match s {
+            Shape::LineSegment { stroke, .. } => Some(stroke.color),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_prototype_connection_handles_plus_reads_on_a_white_accent() {
+    let shapes = painted_in_white_on_a_dark_page(|p, _, _| crate::canvas::proto_canvas::plus_handle(p, egui::pos2(50.0, 50.0), true));
+    let plus = lines(&shapes);
+    assert_eq!(plus.len(), 2, "the two arms of the +");
+    assert!(plus.iter().all(|c| ratio(*c, Color32::WHITE) >= 4.5), "the + reads on the white handle: {plus:?}");
+}
+
+#[test]
+fn a_hot_board_or_mind_map_handles_glyph_reads_on_a_white_accent() {
+    let mut ink = None;
+    painted_in_white_on_a_dark_page(|p, t, accent| ink = Some(crate::canvas::board_connect::paint_disc(p, egui::pos2(50.0, 50.0), true, t, accent)));
+    let ink = ink.expect("the disc was painted").color;
+    assert!(ratio(ink, Color32::WHITE) >= 4.5, "the glyph {ink:?} reads on the white disc");
+    // The mind map's fold control takes its ink by the same rule.
+    assert_eq!(crate::theme::ink_on(Color32::WHITE), ink);
+}

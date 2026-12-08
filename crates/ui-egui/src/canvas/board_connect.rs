@@ -109,7 +109,7 @@ fn end_pick(ctx: &egui::Context) {
 pub(crate) fn paint_disc(p: &egui::Painter, c: Pos2, hot: bool, t: &Tokens, accent: Color32) -> Stroke {
     p.circle_filled(c, RADIUS, if hot { accent } else { t.panel });
     p.circle_stroke(c, RADIUS, Stroke::new(1.0, if hot { accent } else { t.border }));
-    Stroke::new(1.5, if hot { Color32::WHITE } else { t.text_secondary })
+    Stroke::new(1.5, if hot { crate::theme::ink_on(accent) } else { t.text_secondary })
 }
 
 /// A "+" with arms `arm` long centred on `c`.
