@@ -42,8 +42,11 @@ impl crate::Services for Picker {
 fn exported() -> String {
     let mut s = Session::new();
     s.execute("variable.createCollection", &json!({"name": "Theme", "modes": ["Light", "Dark"]})).unwrap();
-    s.execute("variable.create", &json!({"collection": "Theme", "name": "color/primary", "type": "color", "values": {"Light": "#0000ff", "Dark": "#ffffff"}}))
-        .unwrap();
+    s.execute(
+        "variable.create",
+        &json!({"collection": "Theme", "name": "color/primary", "type": "color", "values": {"Light": "#0000ff", "Dark": "#ffffff"}}),
+    )
+    .unwrap();
     s.execute("variable.create", &json!({"collection": "Theme", "name": "radius", "type": "number", "value": 4})).unwrap();
     s.execute("variable.export", &json!({"format": "json"})).unwrap()["text"].as_str().unwrap().to_string()
 }
