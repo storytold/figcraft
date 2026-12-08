@@ -54,7 +54,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "style.bind",
             "Bind variable in style",
-            "{style, field, variable? (id or name; none: unbind)}  bind a variable to a field of the style's value: a paint style's `fills/<i>/color` (or `fill`: its first paint) and `fills/<i>/stops/<j>/color`, an effect style's `effects/<i>/<color|radius|spread|offsetX|offsetY|startRadius>` (glass: `lightAngle|lightIntensity|refraction|depth|dispersion|radius|splay`), a grid style's `layoutGrids/<i>/<size|count|gutter|offset>`, a text style's `fontSize|lineHeight|letterSpacing|fontWeight` (numbers; line height and letter spacing in px, as the reference tool applies them; a weight picks the family's face nearest it and the `wght` axis of a variable font) and `fontFamily|fontStyle` (strings; a weight bound as a number replaces a bound style name and the reverse). Every layer using the style shows the field resolved in its own modes; the style keeps it resolved in the default modes",
+            "{style, field, variable? (id or name; none: unbind), library? (an enabled library: `variable` is one it publishes, copied in linked and read-only)}  bind a variable to a field of the style's value: a paint style's `fills/<i>/color` (or `fill`: its first paint) and `fills/<i>/stops/<j>/color`, an effect style's `effects/<i>/<color|radius|spread|offsetX|offsetY|startRadius>` (glass: `lightAngle|lightIntensity|refraction|depth|dispersion|radius|splay`), a grid style's `layoutGrids/<i>/<size|count|gutter|offset>`, a text style's `fontSize|lineHeight|letterSpacing|fontWeight` (numbers; line height and letter spacing in px, as the reference tool applies them; a weight picks the family's face nearest it and the `wght` axis of a variable font) and `fontFamily|fontStyle` (strings; a weight bound as a number replaces a bound style name and the reverse). Every layer using the style shows the field resolved in its own modes; the style keeps it resolved in the default modes",
             true,
             bind_style
         ),
@@ -559,12 +559,21 @@ fn bind_style(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "style.bind";
     let st = req_string(cmd, p, "style")?;
     let field = req_string(cmd, p, "field")?;
+    // A library's variable is copied in (linked, read-only) and the style binds the copy; a failed
+    // bind rolls the copy back with it.
+    let copied = match get(p, "library") {
+        Some(_) => {
+            let (lib, key) = super::library::variable_arg(s, cmd, p, "variable")?;
+            Some(super::library::import_variable(s, &lib, &key)?)
+        }
+        None => None,
+    };
     let doc = s.doc_mut()?;
     let idx = doc.styles.iter().position(|x| x.id == st || x.name == st).ok_or_else(|| bad(cmd, "no such style"))?;
     if doc.styles.get(idx).is_some_and(|x| crate::library::is_remote_style(doc, &x.id)) {
         return Err(EngineError::Disabled(cmd.into(), crate::library::READ_ONLY.into()));
     }
-    let var = match string(p, "variable") {
+    let var = match copied.or_else(|| string(p, "variable")) {
         Some(v) => Some(doc.variables.get(&v).map(|x| (x.id.clone(), x.kind)).ok_or_else(|| bad(cmd, "no such variable"))?),
         None => None,
     };
