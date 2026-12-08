@@ -47,6 +47,9 @@ pub(crate) struct Exporter<'a> {
     pub links: Vec<(Rect, String)>,
     /// Above zero while drawing into a soft mask (nothing there is visible or clickable).
     pub(crate) masking: usize,
+    /// [`Self::masking`] where the scene being drawn began (a pattern source is a scene of its
+    /// own): above it, a shown mask draws once and masks through that drawing.
+    pub(crate) mask_scope: usize,
     /// Above zero while drawing a pattern tile (links and backdrops belong to the page).
     pub(crate) tiling: usize,
     /// The page's frame and the bleed its fills and clip reach out to.
@@ -229,6 +232,7 @@ impl<'a> Exporter<'a> {
             page_ids: Vec::new(),
             links: Vec::new(),
             masking: 0,
+            mask_scope: 0,
             tiling: 0,
             bleed_root: None,
             fonts: HashMap::new(),
@@ -256,7 +260,7 @@ impl<'a> Exporter<'a> {
         }
         let doc = self.doc;
         let Some(n) = doc.node(id) else { return };
-        if !n.visible || !above(n.opacity, 0.0) || (n.is_mask && !as_mask) {
+        if !n.visible || !above(n.opacity, 0.0) || (n.is_mask && !n.show_mask && !as_mask) {
             return;
         }
         let xf = parent_xf * n.transform;
@@ -338,8 +342,8 @@ impl<'a> Exporter<'a> {
                     if let NodeKind::Vector { network } = &n.kind
                         && network.regions.iter().any(|r| r.fills.is_some() || r.paint_space.is_some())
                     {
-                        let rounded = network.rounded();
-                        let net = rounded.as_ref().unwrap_or(network);
+                        let drawn = figcraft_doc::geometry::drawn_network(network, n.corners.smoothing);
+                        let net = drawn.as_ref();
                         for (i, region) in net.regions.iter().enumerate() {
                             let paints = region.fills.as_deref().unwrap_or(&n.fills);
                             if let Some(mut region_path) = net.region_path(i) {
@@ -365,6 +369,22 @@ impl<'a> Exporter<'a> {
                     }
                 }
                 self.place_inner(s, inner);
+                let stroke = |this: &mut Self, s: &mut Surface| {
+                    if !n.has_visible_stroke() {
+                        return;
+                    }
+                    let geom = if is_bool { outline.as_ref().map(|(p, _)| p.clone()) } else { figcraft_doc::geometry::stroke_geometry(n) };
+                    if let Some(g) = geom {
+                        let area = figcraft_render::draw::stroke_area(n, &g, closed);
+                        for p in &n.strokes {
+                            this.fill(s, &area, stroke_rule(n, closed), p, PaintFrame { size: PaintSize { width: w, height: h }, transform: xf });
+                        }
+                    }
+                };
+                let strokes_under = n.strokes_under_children();
+                if strokes_under {
+                    stroke(self, s);
+                }
                 if !is_bool && !n.children.is_empty() {
                     if n.clip && n.kind.is_frame_like() {
                         // Clip content: children outside the frame's outline are cut off (and
@@ -383,14 +403,8 @@ impl<'a> Exporter<'a> {
                         self.children(s, n, xf, depth);
                     }
                 }
-                if n.has_visible_stroke() {
-                    let geom = if is_bool { outline.as_ref().map(|(p, _)| p.clone()) } else { figcraft_doc::geometry::stroke_geometry(n) };
-                    if let Some(g) = geom {
-                        let area = figcraft_render::draw::stroke_area(n, &g, closed);
-                        for p in &n.strokes {
-                            self.fill(s, &area, stroke_rule(n, closed), p, PaintFrame { size: PaintSize { width: w, height: h }, transform: xf });
-                        }
-                    }
+                if !strokes_under {
+                    stroke(self, s);
                 }
             }
         }
@@ -401,9 +415,15 @@ impl<'a> Exporter<'a> {
         let kids = &n.children;
         for run in doc.paint_runs(n) {
             let Some(&c) = kids.get(run.start) else { continue };
-            if doc.node(c).is_some_and(|cn| cn.is_mask && cn.visible) {
+            if let Some(cn) = doc.node(c).filter(|cn| cn.is_mask && cn.visible) {
+                // Inside a mask's own drawing, a shown alpha or luminance mask draws once and masks
+                // through that same drawing: drawn twice, nested ones would double at every level.
+                let once = cn.show_mask && self.masking > self.mask_scope && cn.mask_type != DocMaskType::Vector;
+                if cn.show_mask && !once {
+                    self.node(s, c, xf, depth + 1, false);
+                }
                 // Everything above the mask (until the next mask) shows through its alpha.
-                self.masked(s, c, kids.get(run.start + 1..run.end).unwrap_or(&[]), xf, depth);
+                self.masked(s, c, kids.get(run.start + 1..run.end).unwrap_or(&[]), xf, depth, once);
             } else {
                 self.node(s, c, xf, depth + 1, false);
             }
@@ -412,8 +432,9 @@ impl<'a> Exporter<'a> {
 
     /// `content` drawn through mask layer `mask_id`: its alpha or luminance (a soft mask drawn from
     /// the mask layer, so vector, gradient and image masks all work), or its outline (a clip path).
-    fn masked(&mut self, s: &mut Surface, mask_id: NodeId, content: &[NodeId], xf: Affine, depth: usize) {
-        let Some(m) = self.doc.node(mask_id).filter(|_| !content.is_empty()) else { return };
+    /// With `shown`, the mask's drawing is also drawn under `content`.
+    fn masked(&mut self, s: &mut Surface, mask_id: NodeId, content: &[NodeId], xf: Affine, depth: usize, shown: bool) {
+        let Some(m) = self.doc.node(mask_id).filter(|_| shown || !content.is_empty()) else { return };
         let kind = match m.mask_type {
             DocMaskType::Vector => {
                 // The outline, fully opaque; nothing shows through a mask without one.
@@ -442,6 +463,9 @@ impl<'a> Exporter<'a> {
             ms.finish();
             sb.finish()
         };
+        if shown {
+            s.draw_graphic(krilla::graphic::Graphic::new(stream.clone(), false));
+        }
         s.push_mask(Mask::new(stream, kind));
         self.draw_all(s, content, xf, depth);
         s.pop();
@@ -499,8 +523,10 @@ impl<'a> Exporter<'a> {
             let (pw, ph) = (pm.width(), pm.height());
             // Unadjusted RGB images embed their original bytes (JPEG stays JPEG).
             let original = data.filter(|_| img.filters.is_identity() && ink == Ink::Rgb).and_then(|d| {
-                let bytes = krilla::Data::from(d.bytes.clone());
-                match sniff(&d.bytes) {
+                let raw = d.bytes()?;
+                let kind = sniff(&raw);
+                let bytes = krilla::Data::from(raw);
+                match kind {
                     Sniffed::Png => Image::from_png(bytes, true).ok(),
                     Sniffed::Jpeg => Image::from_jpeg(bytes, true).ok(),
                     Sniffed::Gif => Image::from_gif(bytes, true).ok(),
@@ -567,6 +593,7 @@ impl<'a> Exporter<'a> {
             let mut ps = sb.surface();
             // Links and backdrops belong to the page, not to a tile.
             self.tiling += 1;
+            let scope = std::mem::replace(&mut self.mask_scope, self.masking);
             // The source is one level below the layer it fills.
             let depth = figcraft_render::layer_depth() + 1;
             let _ = figcraft_render::pattern::nested(|| {
@@ -575,6 +602,7 @@ impl<'a> Exporter<'a> {
                 }
                 Some(())
             });
+            self.mask_scope = scope;
             self.tiling -= 1;
             ps.finish();
             sb.finish()

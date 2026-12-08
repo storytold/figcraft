@@ -175,21 +175,37 @@ fn an_empty_sections_header_adds_its_item_but_a_full_one_only_adds_from_the_plus
     assert_eq!(u.app.session.doc().unwrap().node(r).unwrap().strokes.len(), 1);
 }
 
+/// The + of a mixed selection replaces every layer's paints with one they share, opens its picker,
+/// and one undo brings the old paints back (#2973).
 #[test]
-fn adding_a_fill_to_mixed_fills_opens_no_picker() {
-    let mut s = Session::new();
-    let a = id(s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap());
-    let b = id(s.execute("shape.rectangle", &json!({"x": 60, "y": 0, "width": 50, "height": 50})).unwrap());
-    s.execute("fill.add", &json!({"ids": [b]})).unwrap();
-    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
-    let mut u = Ui::new(s);
-    u.ctx.enable_accesskit();
+fn adding_a_paint_to_mixed_paints_replaces_them_with_one() {
+    for (fills, label) in [(true, "Add fill"), (false, "Add stroke")] {
+        let mut s = Session::new();
+        let a = id(s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap());
+        let b = id(s.execute("shape.rectangle", &json!({"x": 60, "y": 0, "width": 50, "height": 50})).unwrap());
+        let add = if fills { "fill.add" } else { "stroke.add" };
+        s.execute(add, &json!({"ids": [a], "color": "#FF0000"})).unwrap();
+        s.execute(add, &json!({"ids": [b], "color": "#00FF00"})).unwrap();
+        s.execute(add, &json!({"ids": [b], "color": "#0000FF"})).unwrap();
+        s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+        let paints = |s: &Session, n: NodeId| {
+            let n = s.doc().unwrap().node(n).unwrap();
+            if fills { n.fills.clone() } else { n.strokes.clone() }
+        };
+        let before = (paints(&s, a), paints(&s, b));
+        let mut u = Ui::new(s);
+        u.ctx.enable_accesskit();
 
-    let add_fill = button(&mut u, "Add fill");
-    click(&mut u, add_fill);
-    let doc = u.app.session.doc().unwrap();
-    assert_eq!((doc.node(a).unwrap().fills.len(), doc.node(b).unwrap().fills.len()), (2, 3));
-    assert_eq!(u.app.ui.picker, None);
+        let add_button = button(&mut u, label);
+        click(&mut u, add_button);
+        let (pa, pb) = (paints(&u.app.session, a), paints(&u.app.session, b));
+        assert_eq!(pa.len(), 1, "{label}: one paint is left");
+        assert_eq!(pa, pb, "{label}: the layers share it");
+        assert_eq!(u.app.ui.picker, Some(PickerTarget::Paint { fills, index: 0, ids: vec![a, b] }), "{label}: its picker opens");
+
+        u.app.run("edit.undo", json!({}));
+        assert_eq!((paints(&u.app.session, a), paints(&u.app.session, b)), before, "{label}: one undo restores them");
+    }
 }
 
 /// The shared popover's closing reaches the colour picker: a press on the canvas closes it.

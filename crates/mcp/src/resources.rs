@@ -40,7 +40,7 @@ pub fn read(b: &mut dyn Backend, uri: &str) -> Result<Value, ReadError> {
     if uri == COMMENTS_URI {
         return b.call("engine.execute", json!({"command": "comment.list", "params": {"page": "all", "filter": "open"}})).map_err(ReadError::Backend);
     }
-    if let Some(id) = uri.strip_prefix("figcraft://node/") {
+    if let Some(id) = uri.strip_prefix(figcraft_doc::NodeId::LINK_PREFIX) {
         let Some(id) = figcraft_engine::params::id_of(&Value::String(id.to_string())) else { return Err(ReadError::NotFound(uri.into())) };
         return match b.call("node.get", json!({"id": id.0, "depth": 2})) {
             Ok(Value::Null) => Err(ReadError::NotFound(uri.into())),

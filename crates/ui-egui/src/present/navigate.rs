@@ -42,9 +42,13 @@ impl Presenter {
         self.closing.retain(|(_, o)| doc.contains(o.id));
         // These hold states of the document before the edit.
         self.temp = None;
+        // The edit's variants replace the runtime ones: their swap times no longer apply.
+        self.swapped.clear();
         self.anim = None;
         self.scroll_anim = None;
         self.stop_scrolling();
+        // The edit's playback options replace what video actions set.
+        self.reset_media(now);
         self.scroll.retain(|f, _| doc.contains(*f));
         if let Some(laid) = self.doc.as_ref() {
             let clamped: Vec<(NodeId, (f64, f64))> = self.scroll.iter().map(|(f, s)| (*f, clamp_scroll(*s, self.range(laid, *f)))).collect();
@@ -99,9 +103,10 @@ impl Presenter {
         }
         let doc = self.doc.as_ref()?;
         let mut d = apply_scroll(doc, &self.scroll);
-        if let Some(vp) = viewport(doc, self.current) {
+        if let Some(vp) = self.screen(doc) {
             fit_viewport(&mut d, self.current, vp);
         }
+        self.apply_media(&mut d);
         self.display = Some((self.rev, d.clone()));
         Some(d)
     }
@@ -128,8 +133,10 @@ impl Presenter {
             "hotspots": self.hot.iter().map(|(id, r)| json!({"id": id, "rect": [r.min.x, r.min.y, r.max.x, r.max.y]})).collect::<Vec<_>>(),
             "hotspotFlash": self.flash_until > self.clock,
             "waiting": self.waiting.len(),
+            "videos": self.media_json(),
             "inspect": self.view.inspect,
             "inspected": self.inspected,
+            "hideUi": self.view.hide_ui,
             "deviceColor": doc.and_then(|d| page_settings(d, self.current).device_color()).map(|c| c.name),
             "responsive": self.fit.map(|f| [f.0, f.1]),
             "frameSize": doc.and_then(|d| d.node(self.current)).map(|n| [n.width, n.height]),
@@ -149,6 +156,8 @@ impl Presenter {
             overlays: self.overlays.clone(),
             history: self.history.clone(),
             scroll: self.scroll.clone(),
+            swapped: self.swapped.clone(),
+            delays_fired: self.delays_fired.clone(),
         })
     }
 
@@ -159,7 +168,7 @@ impl Presenter {
         self.anim = if matches!(transition, Transition::Instant) || dur <= 0.0 {
             None
         } else {
-            Some(Anim { from_doc, from_frame: self.current, from_tex, transition, start: now, dur, easing, follow: None })
+            Some(Anim { from_doc, from_frame: self.current, from_tex, transition, start: now, dur, easing, follow: None, shown: false })
         };
     }
 
@@ -169,6 +178,9 @@ impl Presenter {
         }
         self.arrived = now;
         self.delays_fired.clear();
+        self.media.clear();
+        self.media_seen.clear();
+        self.swapped.clear();
         self.waiting.clear();
         self.hovered.clear();
         self.rev += 1;
@@ -219,6 +231,16 @@ impl Presenter {
 
     pub(super) fn revert(&mut self, now: f64) {
         let Some(t) = self.temp.take() else { return };
+        // The delays fired during the temporary change: inside an instance it changed the variant
+        // of, a key names the temporary variant's interaction, not the restored one's, so drop it;
+        // keep the others, and put back the ones the change cleared.
+        let changed: Vec<NodeId> = self.swapped.iter().filter(|(i, at)| t.snap.swapped.get(*i) != Some(*at)).map(|(i, _)| *i).collect();
+        let restored = &t.snap.doc;
+        let during: Vec<(NodeId, usize)> = self.delays_fired.difference(&t.snap.delays_fired).copied().collect();
+        let mut fired = t.snap.delays_fired.clone();
+        fired.extend(during.into_iter().filter(|(id, _)| !changed.iter().any(|i| i == id || restored.is_ancestor(*i, *id))));
+        // A layer the temporary change added is gone again (and its id may be issued anew).
+        fired.retain(|(id, _)| restored.contains(*id));
         self.begin(t.transition.reversed(), t.dur, t.easing, now);
         self.current = t.snap.current;
         self.design = Some(t.snap.doc);
@@ -226,6 +248,8 @@ impl Presenter {
         self.overlays = t.snap.overlays;
         self.history = t.snap.history;
         self.scroll = t.snap.scroll;
+        self.swapped = t.snap.swapped;
+        self.delays_fired = fired;
         self.stop_scrolling();
         self.hovered.clear();
         self.rev += 1;
@@ -244,7 +268,9 @@ pub(crate) fn next_delay(p: &Presenter, doc: &Document, root: NodeId, now: f64) 
             if let Trigger::AfterDelay { ms } = it.trigger
                 && !p.delays_fired.contains(&(id, k))
             {
-                let due = since + f64::from(ms) / 1000.0 - now;
+                // Inside an instance that changed variant, the timer starts when it did.
+                let from = p.swapped.iter().filter(|(inst, _)| doc.is_ancestor(**inst, id)).fold(since, |a, (_, t)| a.max(*t));
+                let due = from + f64::from(ms) / 1000.0 - now;
                 if next.is_none_or(|(_, d)| due < d) {
                     next = Some(((id, k), due));
                 }

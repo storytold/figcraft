@@ -1,7 +1,7 @@
 use super::{
     Bound, ExportSize, Fields, GAMEPAD_BUTTONS, GridAlign, GridKind, KeyMods, Kv, LetterSpacing, LineHeight, MAX_NETWORK, Node, NodeKind, Paint,
-    PropDef, SCHEMA, TextCase, TextDecoration, TextStyle, VariableType, VectorNetwork, WindingRule, arr, b, color, e, face_style, fl, guid, int, o,
-    s, xy,
+    PropDef, SCHEMA, TextCase, TextDecoration, TextPosition, TextStyle, VariableType, VectorNetwork, WindingRule, arr, b, color, e, face_style, fl,
+    guid, int, o, s, u, xy,
 };
 
 /// Longest kept description of such a layer (bytes of JSON).
@@ -34,10 +34,10 @@ pub(super) fn outlined(n: &Node) -> Option<(Node, String)> {
     }
     let path = figcraft_doc::geometry::stroke_geometry(n)?;
     let net = match &n.kind {
-        NodeKind::Vector { network } => Some(network),
+        NodeKind::Vector { network } => Some(figcraft_doc::geometry::drawn_network(network, n.corners.smoothing)),
         _ => None,
     };
-    let area = figcraft_pathops::stroke_outline_of(&path, sp, figcraft_doc::geometry::is_closed(n), net);
+    let area = figcraft_pathops::stroke_outline_of(&path, sp, figcraft_doc::geometry::is_closed(n), net.as_deref());
     if area.elements().is_empty() || area.elements().len() > MAX_NETWORK / 4 {
         return None;
     }
@@ -50,7 +50,7 @@ pub(super) fn outlined(n: &Node) -> Option<(Node, String)> {
         r.winding = WindingRule::NonZero;
     }
     let mut v = n.clone();
-    v.kind = NodeKind::Vector { network };
+    v.kind = NodeKind::Vector { network: network.into() };
     v.fills = std::mem::take(&mut v.strokes);
     v.stroke = Default::default();
     v.styles.fill = v.styles.stroke.take();
@@ -111,11 +111,22 @@ pub(super) fn scaled(a: &Kv<'static>, b: &Kv<'static>, k: f64, slack: f64) -> bo
     }
 }
 
+/// A `guides` list without its guids. Every guide written has a guid of its own, so two layers' guides are the same
+/// when their axes and offsets are.
+fn bare_guides(v: &Kv<'static>) -> Vec<Kv<'static>> {
+    let bare = |g: &Kv<'static>| match g {
+        Kv::Object(f) => o(f.iter().filter(|(k, _)| *k != "guid").cloned().collect()),
+        other => other.clone(),
+    };
+    v.list().iter().map(bare).collect()
+}
+
 /// The fields of `mine` that differ from `theirs` (a layer and the main's layer it mirrors), and
 /// the ones only `theirs` has at their empty values.
 pub(super) fn changed(mine: Fields, theirs: &Fields) -> Fields {
+    let same = |k: &str, a: &Kv<'static>, b: &Kv<'static>| a == b || (k == "guides" && bare_guides(a) == bare_guides(b));
     let cleared: Fields = theirs.iter().filter(|(k, _)| !mine.iter().any(|(mk, _)| mk == k)).filter_map(|(k, _)| Some((*k, unset(k)?))).collect();
-    let mut out: Fields = mine.into_iter().filter(|(k, v)| !theirs.iter().any(|(tk, tv)| tk == k && tv == v)).collect();
+    let mut out: Fields = mine.into_iter().filter(|(k, v)| !theirs.iter().any(|(tk, tv)| tk == k && same(k, tv, v))).collect();
     out.extend(cleared);
     out
 }
@@ -181,9 +192,15 @@ fn unset(key: &str) -> Option<Kv<'static>> {
         }
         "variableConsumptionMap" | "variableModeBySetMap" | "gridColumnsSizing" | "gridRowsSizing" => o(vec![("entries", arr(Vec::new()))]),
         "mask" | "rectangleCornerRadiiIndependent" | "borderStrokeWeightsIndependent" => b(false),
-        "effects" | "dashPattern" | "layoutGrids" | "exportSettings" | "prototypeInteractions" | "fillGeometry" | "variableWidthPoints" => {
-            arr(Vec::new())
-        }
+        "effects"
+        | "dashPattern"
+        | "layoutGrids"
+        | "exportSettings"
+        | "prototypeInteractions"
+        | "fillGeometry"
+        | "variableWidthPoints"
+        | "fontVariations"
+        | "guides" => arr(Vec::new()),
         "cornerSmoothing" | "stackChildPrimaryGrow" => fl(0.0),
         "stackMode" => e("NONE"),
         "stackChildAlignSelf" | "stackPositioning" => e("AUTO"),
@@ -195,7 +212,11 @@ fn unset(key: &str) -> Option<Kv<'static>> {
         "scrollBehavior" => e("SCROLLS"),
         "parameterConsumptionMap" => o(vec![("entries", arr(Vec::new()))]),
         "textTruncation" => e("DISABLED"),
+        "listSpacing" => fl(0.0),
+        "leadingTrim" => e("NONE"),
+        "hangingPunctuation" | "hangingList" => b(false),
         "hyperlink" => o(vec![("url", s(""))]),
+        "fontVariantPosition" => position(TextPosition::None),
         _ => return None,
     })
 }
@@ -258,7 +279,8 @@ pub(super) fn prop_type(d: &PropDef) -> Option<&'static str> {
         PropDef::Boolean { .. } => Some("BOOL"),
         PropDef::Text { .. } => Some("TEXT"),
         PropDef::InstanceSwap { .. } => Some("INSTANCE_SWAP"),
-        PropDef::Variant { .. } | PropDef::Slot { .. } => None,
+        PropDef::Slot { .. } => Some("SLOT"),
+        PropDef::Variant { .. } => None,
     }
 }
 
@@ -317,9 +339,47 @@ pub(super) fn style_fields(st: &TextStyle, f: &mut Fields) {
         // the import leaves out again.
         ("textDecorationSkipInk", b(st.look().skip_ink || st.decoration != TextDecoration::Underline)),
     ]);
+    if !st.variations.is_empty() {
+        f.push(("fontVariations", arr(st.variations.iter().filter_map(|(tag, v)| font_variation(tag, *v)).collect())));
+    }
     if let Some(url) = &st.link {
         f.push(("hyperlink", o(vec![("url", s(url))])));
     }
+    // Written only when raised or lowered, as in saved design files.
+    if st.position != TextPosition::None {
+        f.push(("fontVariantPosition", position(st.position)));
+    }
+}
+
+/// One variable font axis value as a design file keeps it: the OpenType tag packed big-endian
+/// (`wght` is 0x77676874), the axis's name, and the value. Registered axes get their names; another
+/// axis is named by its tag. A tag that isn't four ASCII characters is left out.
+fn font_variation(tag: &str, value: f64) -> Option<Kv<'static>> {
+    let packed = axis_tag(tag)?;
+    let name = match tag {
+        "wght" => "Weight",
+        "wdth" => "Width",
+        "slnt" => "Slant",
+        "ital" => "Italic",
+        "opsz" => "Optical size",
+        other => other,
+    };
+    Some(o(vec![("axisTag", u(packed)), ("axisName", s(name)), ("value", fl(value))]))
+}
+
+/// Axis tag `tag` packed big-endian, when it is four printable ASCII characters.
+pub(super) fn axis_tag(tag: &str) -> Option<u32> {
+    let bytes: [u8; 4] = tag.as_bytes().try_into().ok()?;
+    bytes.iter().all(|c| (0x20..0x7f).contains(c)).then(|| u32::from_be_bytes(bytes))
+}
+
+/// Where a style's characters sit on the line.
+pub(super) fn position(p: TextPosition) -> Kv<'static> {
+    e(match p {
+        TextPosition::None => "NORMAL",
+        TextPosition::Superscript => "SUPER",
+        TextPosition::Subscript => "SUB",
+    })
 }
 
 /// Layout grid `index` of a layer, with the variables `bound` to its fields.

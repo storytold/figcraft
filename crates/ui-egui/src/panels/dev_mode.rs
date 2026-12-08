@@ -15,7 +15,7 @@ use figcraft_engine::dev_measurements::{self, Placed};
 use figcraft_engine::devinspect::{self, DevItem, Prop};
 use figcraft_engine::plugins::Access;
 use figcraft_engine::snap::Guide;
-use figcraft_engine::{components, dev_resources};
+use figcraft_engine::{components, dev_resources, responsive};
 use serde_json::json;
 
 use crate::a11y::Tip;
@@ -92,6 +92,9 @@ impl CategoryFilter {
 /// revision), the page or the choice change.
 #[derive(Default)]
 pub struct DevUi {
+    /// The layer whose new-note field takes the keyboard focus once its section draws (the
+    /// Annotation tool asked for that layer's note).
+    pub focus_new_note: Option<NodeId>,
     pub filter: usize,
     pub categories: CategoryFilter,
     pub compare: Option<crate::dev_compare::CompareView>,
@@ -401,7 +404,8 @@ pub fn playground_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: Nod
                 widgets::label(ui, name, t.text_secondary);
                 let preferred: Vec<NodeId> = p["preferred"].as_array().into_iter().flatten().filter_map(figcraft_engine::params::id_of).collect();
                 let w = ui.available_width().max(60.0);
-                if let Some(c) = crate::component_panel::swap_dropdown(ui, doc, figcraft_engine::params::id_of(value), &preferred, &comps, w, name).1
+                if let Some(c) =
+                    crate::component_panel::swap_dropdown(ui, doc, figcraft_engine::params::id_of(value), false, &preferred, &comps, w, name).1
                 {
                     set = Some((name.to_string(), json!(c.0)));
                 }
@@ -467,15 +471,29 @@ pub fn connect_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId
     let from = widgets::elide(ui, &from, r.max.x - PAD - from_x);
     ui.painter().text(pos2(from_x, r.center().y), Align2::LEFT_CENTER, from, regular(11.0), t.text_secondary);
     let mut edit: Option<(&str, String)> = None;
-    widgets::sublabels(ui, tr("Import path"), Some(tr("Name")));
+    // A raw template has no import line: its name takes the whole row.
+    let raw = lang == CodeLang::Raw;
+    widgets::sublabels(ui, if raw { tr("Name") } else { tr("Import path") }, (!raw).then(|| tr("Name")));
     let col = widgets::col_width(ui.available_width());
     row(ui, 32.0, |ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
-        if let Some(v) = widgets::text_field(ui, Id::unique(("code_connect_import", owner, lang.id())), &link.import_path, col, tr("Import path")) {
+        if !raw
+            && let Some(v) = widgets::text_field(ui, Id::unique(("code_connect_import", owner, lang.id())), &link.import_path, col, tr("Import path"))
+        {
             edit = Some(("importPath", v));
         }
-        if let Some(v) = widgets::text_field(ui, Id::unique(("code_connect_name", owner, lang.id())), &link.name, col, tr("Component name")) {
+        let width = if raw { ui.available_width() - 2.0 * PAD } else { col };
+        if let Some(v) = widgets::text_field(ui, Id::unique(("code_connect_name", owner, lang.id())), &link.name, width, tr("Component name")) {
             edit = Some(("name", v));
+        }
+    });
+    widgets::sublabels(ui, tr("Source file"), None);
+    row(ui, 32.0, |ui| {
+        let width = ui.available_width() - 2.0 * PAD;
+        if let Some(v) =
+            widgets::text_field(ui, Id::unique(("code_connect_source", owner, lang.id())), &link.source, width, "src/components/button.tsx")
+        {
+            edit = Some(("source", v));
         }
     });
     widgets::sublabels(ui, tr("Template"), None);
@@ -483,6 +501,7 @@ pub fn connect_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId
         edit = Some(("template", v));
     }
     widgets::note(ui, tr("{property} is its value; {property ? \"a\" : \"b\"} picks a string. Other {…} stays as written."), t.text_secondary);
+    variant_values(app, ui, doc, owner, lang, &link);
     if let Some((key, value)) = edit {
         let mut params = params;
         params[key] = json!(value);
@@ -494,6 +513,130 @@ pub fn connect_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId
         }
     }
     ui.add_space(4.0);
+}
+
+/// The variant values of a connected component and what code calls them: a value left empty
+/// stays as the design names it.
+fn variant_values(app: &mut FigApp, ui: &mut Ui, doc: &Document, owner: NodeId, lang: CodeLang, link: &CodeLink) {
+    let properties = code_connect::variants(doc, owner);
+    if properties.is_empty() {
+        return;
+    }
+    let mut change: Option<(String, String, String)> = None;
+    widgets::sublabels(ui, tr("Variant value"), Some(tr("In code")));
+    let col = widgets::col_width(ui.available_width());
+    for (property, options) in &properties {
+        for option in options {
+            let current = link.values.get(property).and_then(|m| m.get(option)).map_or("", String::as_str);
+            row(ui, 32.0, |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.allocate_ui_with_layout(vec2(col, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.set_min_width(col);
+                    ui.add(egui::Label::new(format!("{property}: {option}")).truncate());
+                });
+                if let Some(v) = widgets::text_field(ui, Id::unique(("code_connect_value", owner, lang.id(), property, option)), current, col, option)
+                {
+                    change = Some((property.clone(), option.clone(), v));
+                }
+            });
+        }
+    }
+    let Some((property, option, value)) = change else { return };
+    let mut values = link.values.clone();
+    let mapped = values.entry(property).or_default();
+    if value.trim().is_empty() {
+        mapped.remove(&option);
+    } else {
+        mapped.insert(option, value.trim().to_string());
+    }
+    values.retain(|_, m| !m.is_empty());
+    app.run("codeConnect.set", json!({"id": owner, "language": lang.id(), "values": values}));
+}
+
+/// Screen sizes for a frame: which version of a design it is, and rules for other sizes. What's
+/// here is the designer's word: agents read it instead of guessing.
+pub fn responsive_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId) {
+    // Screens are frames and sections: a component isn't a version of one.
+    let Some(n) = doc.node(id).filter(|n| responsive::can_mark(&n.kind)) else { return };
+    let t = Tokens::get(ui.ctx());
+    let current = responsive::viewport_of(n);
+    widgets::separator(ui);
+    widgets::section_header(ui, tr("Screen sizes"), &[], current.is_none());
+    let labels = [(tr("Mobile"), "mobile"), (tr("Tablet"), "tablet"), (tr("Desktop"), "desktop")];
+    row(ui, 32.0, |ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (label, viewport) in labels {
+            let on = current == Some(viewport);
+            if widgets::button(ui, label, on, true).clicked() {
+                app.run("responsive.set", json!({"id": id, "viewport": if on { json!(null) } else { json!(viewport) }}));
+            }
+        }
+    });
+    if current.is_some() {
+        widgets::sublabels(ui, tr("Design it's a version of"), None);
+        let group = responsive::group_of(n);
+        row(ui, 32.0, |ui| {
+            let width = ui.available_width() - 2.0 * PAD;
+            if let Some(v) = widgets::text_field(ui, group_field(app, id), group, width, tr("Design it's a version of")) {
+                // Emptied: back to the frame's name.
+                let group = if v.trim().is_empty() { json!(null) } else { json!(v) };
+                app.run("responsive.set", json!({"id": id, "viewport": current, "group": group}));
+            }
+        });
+    }
+    let (field, editor) = (rule_draft(app, id), rule_editor(app, id));
+    let mut draft = ui.data(|d| d.get_temp::<String>(field)).unwrap_or_default();
+    widgets::sublabels(ui, tr("Add a rule"), None);
+    if let Some(v) = widgets::multiline_field(ui, editor, &draft, tr("Sidebar becomes a drawer below 768 px"), 3) {
+        ui.data_mut(|d| d.insert_temp(field, v.clone()));
+        draft = v;
+    }
+    // While the field has focus, what it holds is the rule. Without focus, text it kept when the
+    // section went away mid-edit was never shown: it isn't sent, and it's dropped so the next
+    // edit starts from the draft the field shows.
+    let focused = ui.memory(|m| m.has_focus(editor.with("te")));
+    let draft = if focused {
+        ui.data(|d| d.get_temp::<String>(editor)).unwrap_or(draft)
+    } else {
+        ui.data_mut(|d| d.remove_temp::<String>(editor));
+        draft
+    };
+    row(ui, 32.0, |ui| {
+        if widgets::button(ui, tr("Add rule"), false, !draft.trim().is_empty()).clicked() {
+            add_rule(app, ui.ctx(), id, &draft);
+        }
+    });
+    widgets::note(ui, tr("Rules appear under Annotations, in the Responsive category."), t.text_secondary);
+}
+
+/// The Screen sizes section's field for the design layer `id` is a version of.
+pub(crate) fn group_field(app: &FigApp, id: NodeId) -> Id {
+    // Layer ids repeat across open documents.
+    Id::unique(("responsive_group", app.session.ds().ok().map(|d| d.uid), id))
+}
+
+/// The rule field's own editing state for layer `id`.
+pub(crate) fn rule_editor(app: &FigApp, id: NodeId) -> Id {
+    // Apart from the draft: the field drops its editing state when it loses focus.
+    rule_draft(app, id).with("editor")
+}
+
+/// Where the Screen sizes section keeps the rule being typed for layer `id`.
+pub(crate) fn rule_draft(app: &FigApp, id: NodeId) -> Id {
+    // Layer ids repeat across open documents.
+    Id::unique(("responsive_rule", app.session.ds().ok().map(|d| d.uid), id))
+}
+
+/// Add `text` as a rule on `id`. The draft stays when the rule is refused, so nothing typed is lost.
+pub(crate) fn add_rule(app: &mut FigApp, ctx: &egui::Context, id: NodeId, text: &str) {
+    let (field, editor) = (rule_draft(app, id), rule_editor(app, id));
+    if app.run("responsive.rule", json!({"id": id, "text": text})).is_some() {
+        // Both: a field that kept focus (an assistive Click doesn't move it) would bring the rule back.
+        ctx.data_mut(|d| {
+            d.remove_temp::<String>(field);
+            d.remove_temp::<String>(editor);
+        });
+    }
 }
 
 /// Dev Mode plugins: the installed plugins that only read the document, run from the Inspect tab.
@@ -617,6 +760,11 @@ pub fn annotations_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: No
             }
         }
         ui.add_space(6.0);
+    }
+    // The Annotation tool asked for this layer's note: put the caret in the new-note field, once.
+    if app.ui.dev.focus_new_note == Some(id) {
+        app.ui.dev.focus_new_note = None;
+        ui.memory_mut(|m| m.request_focus(Id::unique(("annot_new", id)).with("te")));
     }
     // A new annotation starts as a note; properties are pinned to it afterwards.
     if n.annotations.len() < annotations::MAX_PER_LAYER

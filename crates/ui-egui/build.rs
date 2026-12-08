@@ -32,10 +32,14 @@ fn main() {
     }
 }
 
-/// `pub static LANGS: &[Lang]`: every `locales/*.toml`, English first, each table sorted by key.
+/// `pub static LANGS: &[Lang]`: every `locales/*.toml`, English first. Each language's tables
+/// (sorted by key) are serialized and Brotli-compressed into OUT_DIR, and `i18n` unpacks a language
+/// only when the UI first looks a string up in it: the ~65,000 rows of 27 languages would
+/// otherwise be several megabytes of the browser build, nearly all of it never read.
 fn locales() -> String {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
     println!("cargo::rerun-if-changed={}", dir.display());
+    let out_dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap_or_default());
     let mut files: Vec<_> =
         std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "toml")).collect();
     // By code, so "es" comes before "es-419".
@@ -47,50 +51,83 @@ fn locales() -> String {
             Some((path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(), path, t))
         })
         .collect();
-    let mut o = String::from(
-        "pub static LANGS: &[Lang] = &[
-",
-    );
+    let mut o = format!("static LANG_TABLE: [Lang; {}] = [\n", langs.len());
     for (code, path, t) in &langs {
         let meta = |k: &str| t.get("meta").and_then(|m| m.get(k)).and_then(toml::Value::as_str).unwrap_or("").to_string();
         // A regional catalog ("es-419") overlays its language's ("es"), if there is one.
         let parent = code.split_once('-').and_then(|(base, _)| langs.iter().position(|(c, ..)| c == base)).unwrap_or(0);
-        let _ = writeln!(o, "    Lang {{ code: {code:?}, name: {:?}, draft: {}, parent: {parent}, ui: &[", meta("name"), !meta("status").is_empty());
-        table(&mut o, path, t.get("ui"));
-        let _ = writeln!(o, "    ], commands: &[");
-        table(&mut o, path, t.get("commands"));
-        let _ = writeln!(o, "    ], menu: &[");
-        table(&mut o, path, t.get("menu"));
-        let _ = writeln!(o, "    ] }},");
+        let mut raw = Vec::new();
+        for name in ["ui", "commands", "menu"] {
+            table(&mut raw, path, t.get(name));
+        }
+        let packed_path = out_dir.join(format!("locale-{code}.br"));
+        let packed = {
+            // Brotli's best setting packs the catalogs about a sixth smaller than zlib's (#2720).
+            let params = brotli::enc::BrotliEncoderParams { quality: 11, lgwin: 24, ..Default::default() };
+            let mut out = Vec::new();
+            brotli::BrotliCompress(&mut raw.as_slice(), &mut out, &params).map(|_| out)
+        };
+        let written = packed.map_err(|e| e.to_string()).and_then(|p| std::fs::write(&packed_path, p).map_err(|e| e.to_string()));
+        if let Err(e) = written {
+            println!("cargo::warning=packing {}: {e}; the language shows English", path.display());
+            let _ = std::fs::write(&packed_path, []);
+        }
+        let _ = writeln!(
+            o,
+            "    Lang {{ code: {code:?}, name: {:?}, draft: {}, parent: {parent}, packed: include_bytes!({:?}), unpacked_len: {}, tables: std::sync::OnceLock::new() }},",
+            meta("name"),
+            !meta("status").is_empty(),
+            packed_path.display().to_string(),
+            raw.len(),
+        );
     }
-    o.push_str(
-        "];
-",
-    );
+    o.push_str("];\npub static LANGS: &[Lang] = &LANG_TABLE;\n");
     o
 }
 
-/// The rows of one catalog table: strings or plural forms (`other` required).
-fn table(o: &mut String, path: &std::path::Path, t: Option<&toml::Value>) {
-    let Some(t) = t.and_then(toml::Value::as_table) else { return };
-    // Sorted by key (byte order), as the lookup's binary search needs.
-    let mut rows: Vec<_> = t.iter().collect();
+/// Append one catalog table: its row count, then per row the key and either a string (tag 0) or
+/// plural forms (tag 1: one, few, many, other; `other` required). Strings are a little-endian u32
+/// byte length and their UTF-8, `u32::MAX` for an absent form. Rows are sorted by key (byte
+/// order), as the lookup's binary search needs. `i18n::unpack` reads this back.
+fn table(o: &mut Vec<u8>, path: &std::path::Path, t: Option<&toml::Value>) {
+    let mut rows: Vec<_> = t.and_then(toml::Value::as_table).map(|t| t.iter().collect()).unwrap_or_default();
     rows.sort_by(|a, b| a.0.cmp(b.0));
+    let mut body = Vec::new();
+    let mut count = 0u32;
     for (k, v) in rows {
         let s = |k: &str| v.get(k).and_then(toml::Value::as_str);
-        match (v.as_str(), s("one"), s("other")) {
-            (Some(text), ..) => _ = writeln!(o, "        ({k:?}, Text::Plain({text:?})),"),
-            (None, one, Some(other)) => {
-                _ = writeln!(
-                    o,
-                    "        ({k:?}, Text::Plural(&Forms {{ one: {}, few: {}, many: {}, other: {other:?} }})),",
-                    name(one),
-                    name(s("few")),
-                    name(s("many")),
-                );
+        match (v.as_str(), s("other")) {
+            (Some(text), _) => {
+                put(&mut body, Some(k));
+                body.push(0);
+                put(&mut body, Some(text));
             }
-            _ => println!("cargo::warning={}: `{k}` is neither a string nor plural forms with `other`; left out", path.display()),
+            (None, Some(other)) => {
+                put(&mut body, Some(k));
+                body.push(1);
+                for form in [s("one"), s("few"), s("many")] {
+                    put(&mut body, form.map(str::trim).filter(|f| !f.is_empty()));
+                }
+                put(&mut body, Some(other));
+            }
+            _ => {
+                println!("cargo::warning={}: `{k}` is neither a string nor plural forms with `other`; left out", path.display());
+                continue;
+            }
         }
+        count += 1;
+    }
+    o.extend_from_slice(&count.to_le_bytes());
+    o.extend_from_slice(&body);
+}
+
+fn put(o: &mut Vec<u8>, s: Option<&str>) {
+    match s {
+        Some(s) => {
+            o.extend_from_slice(&u32::try_from(s.len()).unwrap_or(u32::MAX - 1).to_le_bytes());
+            o.extend_from_slice(s.as_bytes());
+        }
+        None => o.extend_from_slice(&u32::MAX.to_le_bytes()),
     }
 }
 

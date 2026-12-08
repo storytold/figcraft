@@ -1,15 +1,22 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::connectors::{CAPS, at_json, end_json, make, other_end, side_json};
 use super::derived::{ends_now, route};
 use super::edit::label_of;
-use super::items::edit_text;
+use super::ink::MAX_ERASE_POINTS;
+use super::ink_shape;
+use super::items::{edit_text, preview_highlighter};
+use super::mindmap::MIND_ROOT_H;
 use super::{
-    BoardItem, Connector, Document, ERASER_PX, End, EngineError, Gesture, NodeId, Point, PointerEvent, Result, SHAPE, STICKY, Session, Side, ToolId,
+    BoardItem, Connector, Document, End, EngineError, EraserMode, Gesture, NodeId, Point, PointerEvent, Result, SHAPE, STICKY, Session, Side, ToolId,
     id_of, is_board, json,
 };
+use figcraft_doc::{CODE_MIN_H, CODE_WIDTH};
 
 /// How near (screen pixels) the pointer must be to the middle of an object's side for a connector
 /// end to attach there, however small the object is on screen.
 const ATTACH_PX: f64 = 10.0;
+static NEXT_HIGHLIGHTER_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// Point `p` as fractions of box `b` (`None`: a box with no area).
 fn part_at(b: figcraft_geom::Rect, p: Point) -> Option<[f64; 2]> {
@@ -65,13 +72,36 @@ impl Session {
                 self.board_placed();
                 Ok(())
             }
+            ToolId::MindMap => {
+                // The first node's text starts at the click: its left edge there, its middle level with it.
+                let r = self.execute("board.mindMap", &json!({"x": ev.x, "y": ev.y - MIND_ROOT_H / 2.0}))?;
+                self.board_placed();
+                if let Some(id) = r.get("id").and_then(id_of) {
+                    edit_text(self, id)?;
+                }
+                Ok(())
+            }
+            ToolId::CodeBlock => {
+                let (x, y) = (ev.x - CODE_WIDTH / 2.0, ev.y - CODE_MIN_H / 2.0);
+                let r = self.execute("board.codeBlock", &json!({"x": x, "y": y}))?;
+                self.board_placed();
+                if let Some(id) = r.get("id").and_then(id_of) {
+                    edit_text(self, id)?;
+                }
+                Ok(())
+            }
             ToolId::Stamp => {
                 // Stamps go on one after another: the tool stays.
                 self.execute("board.stamp", &json!({"x": ev.x, "y": ev.y}))?;
                 Ok(())
             }
+            ToolId::Tape => self.tape_down(ev),
             ToolId::Marker | ToolId::Highlighter => {
+                if self.tool.tool == ToolId::Highlighter {
+                    self.tool.highlighter_generation = NEXT_HIGHLIGHTER_GENERATION.fetch_add(1, Ordering::Relaxed);
+                }
                 self.tool.gesture = Gesture::Pencil { points: vec![ev.p()], pressure: vec![ev.pressure] };
+                self.tool.ink_hold = Default::default();
                 Ok(())
             }
             ToolId::Connector => {
@@ -80,9 +110,14 @@ impl Session {
                 // While it is dragged the connector shows as it will be made (a preview).
                 self.begin_interaction("Connector")
             }
+            ToolId::InkLasso => {
+                self.tool.overlay.lasso = vec![[ev.x, ev.y]];
+                self.tool.gesture = Gesture::InkLasso { points: vec![ev.p()] };
+                Ok(())
+            }
             ToolId::Eraser => {
                 self.begin_interaction("Erase")?;
-                self.tool.gesture = Gesture::Erase { gone: Vec::new() };
+                self.tool.gesture = Gesture::Erase { gone: Vec::new(), path: Vec::new() };
                 self.erase_at(ev)
             }
             _ => Ok(()),
@@ -90,7 +125,7 @@ impl Session {
     }
 
     /// After placing an object: back to the Move tool unless tools stay on.
-    fn board_placed(&mut self) {
+    pub(super) fn board_placed(&mut self) {
         if !self.prefs.keep_tool {
             self.set_tool(ToolId::Move);
         }
@@ -133,13 +168,19 @@ impl Session {
         (to.node().is_none() || to.node() != from.node()).then_some(to)
     }
 
-    /// The object `end` is on (if any) outlined, with its attach points; the one the end is at
-    /// (`at`, else its named side's) lit.
+    /// The object `end` is on (if any) outlined, with its attach points (the side middles, on the
+    /// border); the one the end is at lit: the nearest to `at` (a route's end sits `END_GAP` outside
+    /// its side's middle, #1916), else its named side's.
     fn show_attach(&mut self, end: Option<End>, at: Option<Point>) {
         let attach = match end {
             Some(End::Node { node, side, .. }) => self.doc().ok().and_then(|d| d.world_bounds(node)).map(|b| {
                 let on = at.or_else(|| (side != Side::Auto).then(|| side.point(b)));
-                SIDES.map(|s| s.point(b)).map(|p| ([p.x, p.y], on.is_some_and(|o| (o - p).hypot() < 1e-6))).to_vec()
+                let pts = SIDES.map(|s| s.point(b));
+                let lit = on.and_then(|o| {
+                    let near = pts.iter().enumerate().map(|(i, p)| (i, (o - *p).hypot())).filter(|(_, d)| *d <= figcraft_doc::END_GAP + 1e-6);
+                    near.min_by(|x, y| x.1.total_cmp(&y.1)).map(|(i, _)| i)
+                });
+                pts.iter().enumerate().map(|(i, p)| ([p.x, p.y], lit == Some(i))).collect()
             }),
             _ => None,
         };
@@ -149,10 +190,10 @@ impl Session {
 
     /// A stamp among the layers `moving` (being dragged): the object it would stick to where it is
     /// now, under its centre (as [`super::settle_stamps`] decides when it is let go).
-    pub(crate) fn dragged_stamp_target(&self, moving: &[NodeId], page: NodeId) -> Option<NodeId> {
+    pub(crate) fn dragged_stamp_target(&self, moving: &[NodeId]) -> Option<NodeId> {
         let doc = self.doc().ok().filter(|d| is_board(d))?;
         let stamp = moving.iter().copied().find(|id| matches!(doc.node(*id).and_then(|n| n.board.as_ref()), Some(BoardItem::Stamp { .. })))?;
-        super::stamp_target(doc, page, doc.world_bounds(stamp)?.center(), Some(stamp))
+        figcraft_doc::stamp_target_of(doc, stamp, doc.world_bounds(stamp)?.center())
     }
 
     /// The pointer moving with the connector tool and no button down: the attach points under it.
@@ -165,7 +206,7 @@ impl Session {
     /// or free point under the pointer.
     pub(crate) fn connect_drag(&mut self, ev: &PointerEvent, from: End, start: Point) {
         self.tool.gesture = Gesture::Connect { from, start };
-        let c = self.drag_end(ev, from, start).map(|to| Connector { from, to, routing: self.tool.board.routing, path: None });
+        let c = self.drag_end(ev, from, start).map(|to| Connector { from, to, routing: self.tool.board.routing, path: None, branch: false });
         if let Ok(page) = self.page() {
             // One that can't be placed shows nothing, as none would be made.
             let _ = self.preview(|d, _| {
@@ -228,12 +269,29 @@ impl Session {
         Ok(())
     }
 
-    /// The eraser at the pointer: the marker and highlighter strokes it touches go (until the
-    /// gesture ends, which is one undo step).
+    /// The eraser at the pointer: the marker and highlighter strokes it touches go, or with the
+    /// point eraser the parts of them under it (until the gesture ends, which is one undo step).
     pub(crate) fn erase_at(&mut self, ev: &PointerEvent) -> Result<()> {
-        let Gesture::Erase { mut gone } = std::mem::take(&mut self.tool.gesture) else { return Ok(()) };
-        let tol = ERASER_PX / ev.zoom.max(1e-6);
+        let Gesture::Erase { mut gone, mut path } = std::mem::take(&mut self.tool.gesture) else { return Ok(()) };
+        let tol = self.tool.board.eraser_reach() / ev.zoom.max(1e-6);
         self.tool.overlay.brush = Some([ev.x, ev.y, tol]);
+        if self.tool.board.eraser == EraserMode::Point {
+            // Points a third of the reach apart, so a fast stroke leaves no gaps.
+            let (from, to) = (path.last().copied().unwrap_or(ev.p()), ev.p());
+            let n = ((to - from).hypot() / (tol / 3.0).max(1e-6)).ceil().min(500.0) as usize;
+            path.extend((1..=n.max(1)).map(|k| from.lerp(to, k as f64 / n.max(1) as f64)));
+            let page = self.page()?;
+            if path.len() <= MAX_ERASE_POINTS {
+                let (at, reach) = (path.clone(), tol);
+                self.preview(|d, sel| {
+                    super::ink::cut_ink(d, page, &at, reach);
+                    sel.retain(|s| d.contains(*s));
+                    Ok(())
+                })?;
+            }
+            self.tool.gesture = Gesture::Erase { gone, path };
+            return Ok(());
+        }
         let (doc, page) = (self.doc()?.clone(), self.page()?);
         if let Some(hit) =
             doc.hit_test(page, ev.p(), tol, None).filter(|h| doc.node(*h).is_some_and(|n| n.board == Some(BoardItem::Ink)) && !gone.contains(h))
@@ -248,9 +306,40 @@ impl Session {
                 Ok(())
             })?;
         }
-        self.tool.gesture = Gesture::Erase { gone };
+        self.tool.gesture = Gesture::Erase { gone, path };
         if let Ok(ds) = self.ds_mut() {
             ds.revision += 1;
+        }
+        Ok(())
+    }
+
+    /// The ink lasso moved to the pointer: the loop takes the point once it is 2 screen pixels on.
+    pub(crate) fn ink_lasso_drag(&mut self, ev: &PointerEvent, mut points: Vec<Point>) {
+        if points.last().is_none_or(|l| (*l - ev.p()).hypot() * ev.zoom >= 2.0) && points.len() < super::ink::MAX_ERASE_POINTS {
+            points.push(ev.p());
+            self.tool.overlay.lasso = points.iter().map(|p| [p.x, p.y]).collect();
+        }
+        self.tool.gesture = Gesture::InkLasso { points };
+    }
+
+    /// The ink lasso let go: the marker and highlighter strokes mostly inside the loop are selected
+    /// (Shift adds them to the selection) and the Move tool takes over, so they move, take a colour,
+    /// resize or go together. Nothing inside: the selection empties and the lasso stays.
+    pub(crate) fn ink_lasso_up(&mut self, ev: &PointerEvent, mut points: Vec<Point>) -> Result<()> {
+        self.tool.overlay.lasso.clear();
+        points.push(ev.p());
+        let page = self.page()?;
+        let doc = self.doc()?;
+        let mut picked = if ev.shift { self.selection() } else { Vec::new() };
+        for id in super::ink::inside_loop(doc, page, &points) {
+            if !picked.contains(&id) {
+                picked.push(id);
+            }
+        }
+        let found = !picked.is_empty();
+        self.set_selection(picked);
+        if found {
+            self.set_tool(ToolId::Move);
         }
         Ok(())
     }
@@ -260,12 +349,98 @@ impl Session {
         self.commit_interaction()
     }
 
+    /// Update the render-only document after the pointer extends a highlighter stroke.
+    pub(crate) fn highlighter_drag(&mut self, path: &str) -> Result<()> {
+        let ds = self.ds()?;
+        let (uid, page, source) = (ds.uid, ds.page, ds.doc.clone());
+        let mut doc = (*source).clone();
+        preview_highlighter(&mut doc, page, path, self.tool.board.ink_style(true))?;
+        self.tool.highlighter_preview = Some(crate::tools::HighlighterPreview { uid, page, source, doc: std::sync::Arc::new(doc) });
+        Ok(())
+    }
+
+    /// The canvas's preview of a live highlighter stroke on the current page and document.
+    pub fn highlighter_preview_doc(&self) -> Option<(std::sync::Arc<Document>, u64)> {
+        if self.tool.tool != ToolId::Highlighter || !matches!(&self.tool.gesture, Gesture::Pencil { points, .. } if points.len() >= 2) {
+            return None;
+        }
+        let preview = self.tool.highlighter_preview.as_ref()?;
+        let ds = self.ds().ok()?;
+        (preview.uid == ds.uid && preview.page == ds.page && std::sync::Arc::ptr_eq(&preview.source, &ds.doc))
+            .then(|| (preview.doc.clone(), self.tool.highlighter_generation))
+    }
+
     /// A finished marker or highlighter stroke (page points).
     pub(crate) fn ink_finish(&mut self, path: &str) -> Result<()> {
         let high = self.tool.tool == ToolId::Highlighter;
         self.execute("board.ink", &json!({"path": path, "highlighter": high, "select": false}))?;
         // Strokes come one after another: the selection stays as it was.
         Ok(())
+    }
+
+    /// Draw and hold (#2641): note where the marker or highlighter stroke under way is at `now`,
+    /// and once the pointer has rested there long enough turn the stroke into the clean shape it
+    /// roughly is (`ink_shape::clean_shape`), shown in its preview and made on release. A stroke
+    /// that is no shape stays as drawn and goes on.
+    pub(crate) fn ink_hold(&mut self, ev: &PointerEvent, now: web_time::Instant) -> Result<()> {
+        if !matches!(self.tool.tool, ToolId::Marker | ToolId::Highlighter) || self.tool.ink_hold.shape.is_some() {
+            return Ok(());
+        }
+        // Shift draws its own straight line: no rest counts while it is held, and one starts
+        // afresh once it is let go.
+        if ev.shift {
+            self.tool.ink_hold = Default::default();
+            return Ok(());
+        }
+        let Gesture::Pencil { points, .. } = &self.tool.gesture else { return Ok(()) };
+        let zoom = ev.zoom.max(1e-6);
+        let hold = &mut self.tool.ink_hold;
+        match hold.rest {
+            Some((at, since)) if (ev.p() - at).hypot() * zoom <= ink_shape::HOLD_SLOP_PX => {
+                if hold.tried || now.saturating_duration_since(since) < std::time::Duration::from_millis(ink_shape::HOLD_MS) {
+                    return Ok(());
+                }
+            }
+            _ => {
+                hold.rest = Some((ev.p(), now));
+                hold.tried = false;
+                return Ok(());
+            }
+        }
+        hold.tried = true;
+        let Some(shape) = ink_shape::clean_shape(points, ink_shape::MIN_SHAPE_PX / zoom) else { return Ok(()) };
+        if self.tool.tool == ToolId::Highlighter {
+            self.highlighter_drag(&shape.to_svg())?;
+        } else {
+            (self.tool.overlay.pen, self.tool.overlay.pen_breaks) = ink_shape::preview_points(&shape);
+        }
+        self.tool.ink_hold.shape = Some(shape);
+        if let Ok(ds) = self.ds_mut() {
+            ds.revision += 1;
+        }
+        Ok(())
+    }
+
+    /// The marker or highlighter stroke under way has rested long enough to be tried as a shape,
+    /// so a repeated move (a held pointer) is not to be skipped.
+    pub(crate) fn ink_hold_due(&self) -> bool {
+        self.ink_hold_wait().is_some_and(|w| w.is_zero())
+    }
+
+    /// How long until the marker or highlighter stroke under way, resting as it is, is tried as a
+    /// shape; `None` when there is no such stroke or it was tried. The canvas asks for a frame
+    /// then, so a pointer that rests still sends the move that makes the shape.
+    pub fn ink_hold_wait(&self) -> Option<std::time::Duration> {
+        let hold = &self.tool.ink_hold;
+        if !matches!(self.tool.tool, ToolId::Marker | ToolId::Highlighter)
+            || !matches!(self.tool.gesture, Gesture::Pencil { .. })
+            || hold.tried
+            || hold.shape.is_some()
+        {
+            return None;
+        }
+        let (_, since) = hold.rest?;
+        Some(std::time::Duration::from_millis(ink_shape::HOLD_MS).saturating_sub(since.elapsed()))
     }
 }
 

@@ -288,3 +288,17 @@ fn instance_properties_bind_to_boolean_and_string_variables() {
     ex(&mut s, "component.detach", json!({"ids": [i]}));
     assert!(node(&s, i).bound.is_empty());
 }
+
+#[test]
+fn binding_a_paint_through_another_key_replaces_its_binding() {
+    let mut s = Session::new();
+    vars(&mut s);
+    ex(&mut s, "variable.create", json!({"collection": "T", "name": "accent", "type": "color", "value": "#00FF00"}));
+    let r = rect(&mut s);
+    ex(&mut s, "variable.bind", json!({"ids": [r], "field": "fills/0/color", "variable": "brand"}));
+    // `fill` names the same paint: the change replaces the indexed binding, and a detach leaves none.
+    ex(&mut s, "variable.bind", json!({"ids": [r], "field": "fill", "variable": "accent"}));
+    assert_eq!(node(&s, r).bound.len(), 1);
+    ex(&mut s, "variable.bind", json!({"ids": [r], "field": "fill", "variable": null}));
+    assert!(node(&s, r).bound.is_empty(), "the old binding is gone too: {:?}", node(&s, r).bound);
+}

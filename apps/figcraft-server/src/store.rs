@@ -40,8 +40,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use figcraft_collab::message::{
-    Access, Admin, AdminReply, AssetUsage, ClientMsg, Detached, FileDetached, FileInfo, FileRow, FileUsage, HostInfo, LibraryReply, LibraryReq,
-    LinkInfo, MAX_OWNED, NewLink, OwnedFile, PluginReply, PluginReq, ReportInfo, Usage, WeekActions,
+    Access, Admin, AdminReply, AssetActions, AssetUsage, ClientMsg, Detached, FileDetached, FileInfo, FileRow, FileUsage, HostInfo, LibraryReply,
+    LibraryReq, LinkInfo, MAX_OWNED, NewLink, OwnedFile, PluginReply, PluginReq, ReportInfo, Usage, WeekActions,
 };
 use figcraft_collab::{Change, NodeId, Replica, Server, same_secret};
 use figcraft_collab_net::hub::{Admission, Backend, Closing, Handled, OpenFile, ip_blocks, ip_key};
@@ -52,7 +52,7 @@ use sha2::{Digest, Sha256};
 use crate::abuse::{Abuse, AbuseConfig, Action};
 use crate::codes::{self, Sealed};
 use crate::directory::{Directory, DirectoryConfig};
-use crate::disk::{self, ACTIONS, LIBRARY, LINKS, LOG, LOG_HEADER, META, SNAPSHOT, USAGE};
+use crate::disk::{self, ACTIONS, ASSET_ACTIONS, LIBRARY, LINKS, LOG, LOG_HEADER, META, SNAPSHOT, USAGE};
 
 mod backend;
 mod files;
@@ -103,7 +103,7 @@ pub const NO_PUBLIC_LIBRARY: &str = "on this public server only files published 
 
 /// Most files whose usage of one library is kept (the least recently changed go first), and most
 /// components one file's report keeps.
-const MAX_USERS: usize = 200;
+pub(crate) const MAX_USERS: usize = 200;
 const MAX_REPORTED: usize = 1_000;
 /// Largest `usage.json` (and `actions.json`) read.
 const MAX_USAGE_FILE: u64 = 16 << 20;
@@ -154,6 +154,9 @@ pub struct HostingConfig {
     pub abuse: AbuseConfig,
     /// The team list (`team_files`): what its links let people do; `None`: no team list.
     pub team: Option<Access>,
+    /// Everyone who reaches the server may publish to the team list without the key
+    /// (`team_publish`).
+    pub team_publish: bool,
     /// Where the browser build is served (`web_url`; empty: not said).
     pub web: String,
 }
@@ -171,6 +174,7 @@ impl Default for HostingConfig {
             max_bytes_per_ip: u64::MAX,
             abuse: AbuseConfig { open: false, connects_per_minute: 30, publishes_per_hour: 10, messages_per_second: 200 },
             team: None,
+            team_publish: false,
             web: String::new(),
         }
     }
@@ -195,6 +199,9 @@ struct Meta {
     /// When someone last opened it (seconds since 1970).
     #[serde(default)]
     opened: u64,
+    /// Published without the key for the team list (`team_publish`): on the list while it is kept.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    team: bool,
 }
 
 impl Meta {
@@ -258,6 +265,21 @@ struct Log {
     bytes: u64,
     /// Changed since the last compaction.
     dirty: bool,
+    /// Shared branch state changed since the last compaction.
+    branch_dirty: bool,
+}
+
+fn is_branch_journal(j: &figcraft_collab::Journal) -> bool {
+    matches!(
+        j,
+        figcraft_collab::Journal::BranchCreate(_)
+            | figcraft_collab::Journal::BranchEdit { .. }
+            | figcraft_collab::Journal::BranchUpdateFromMain { .. }
+            | figcraft_collab::Journal::BranchState { .. }
+            | figcraft_collab::Journal::BranchVersionSave { .. }
+            | figcraft_collab::Journal::BranchVersionRename { .. }
+            | figcraft_collab::Journal::BranchVersionDelete { .. }
+    )
 }
 
 struct Entry {
@@ -298,6 +320,8 @@ struct UsageCache {
     list: Vec<UsageEntry>,
     /// Insertions and detachments week by week, over every file (kept in `actions.json`).
     weeks: Vec<WeekActions>,
+    /// The same for styles and variables (kept in `asset-actions.json`).
+    asset_weeks: Vec<WeekActions<String>>,
     dirty: bool,
     written: u64,
 }
@@ -321,6 +345,11 @@ struct UsageEntry {
     styles: Vec<(String, u32)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     variables: Vec<(String, u32)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    asset_peaks: Vec<(String, u32, u32)>,
+    /// When this file last reported style or variable insertions or detachments (seconds since 1970, UTC).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    asset_updated: u64,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -560,7 +589,7 @@ impl Store {
     /// A file folder's description and links, after checking its snapshot and log. Leftover
     /// temporary files (writes cut short) are removed.
     fn check(&self, path: &Path) -> Result<Entry, String> {
-        for name in [SNAPSHOT, LOG, META, LINKS, USAGE, ACTIONS] {
+        for name in [SNAPSHOT, LOG, META, LINKS, USAGE, ACTIONS, ASSET_ACTIONS] {
             let tmp = disk::temp_of(&path.join(name));
             if tmp.exists() {
                 let _ = fs::remove_file(&tmp);
@@ -637,7 +666,7 @@ impl Store {
     /// When a file published without the key is deleted unless someone opens it.
     fn expires(&self, meta: &Meta) -> Option<u64> {
         let idle = self.cfg.hosting.idle_secs;
-        (meta.owner.is_some() && idle > 0).then(|| meta.used().saturating_add(idle))
+        (meta.owner.is_some() && !meta.team && idle > 0).then(|| meta.used().saturating_add(idle))
     }
 
     fn info(&self, id: &str, e: &Entry, open: Option<OpenFile>) -> FileInfo {

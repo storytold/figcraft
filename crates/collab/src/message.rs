@@ -34,9 +34,37 @@ pub const COMMENTS: &str = "comments";
 /// read it).
 pub const PACKED: &str = "packed";
 
+/// The word a client puts in its [`Hello::client_version`] when it reads [`ServerMsg::Branches`]
+/// and [`ServerMsg::Branch`]: a server syncs shared branches only with clients that say so.
+pub const BRANCHES: &str = "branches";
+
+/// The word a client puts in its [`Hello::client_version`] when it reads
+/// [`DocProp::DesignReview`](crate::DocProp::DesignReview): a server keeps review-setting changes
+/// out of the batches, catch-up deltas and snapshots it sends to clients that don't say so
+/// (older ones couldn't decode the variant at all).
+pub const DESIGN_REVIEW: &str = "design-review";
+
+/// The word a client puts in its [`Hello::client_version`] when it reads
+/// [`CatchUp::DeltaSnapshot`]: a server sends a direct value-checked mirror-delta + vector-dedup
+/// compressed snapshot instead of `Vec<Change>` (#1819, #2041).
+pub const DELTA_SNAPSHOT: &str = "delta-snapshot";
+
+/// The word a client puts in its [`Hello::client_version`] when it reads
+/// [`ServerMsg::LibraryPublished`]: a server tells only clients that say so about team libraries
+/// published while they are in a file (older ones keep asking now and then).
+pub const LIBRARY_NOTICES: &str = "library-notices";
+
+/// The word a client puts in its [`Hello::client_version`] when it reads
+/// [`ServerMsg::BranchVersion`]: a server syncs the version history of shared branches only with
+/// clients that say so (older ones keep a branch's history on their own computer).
+pub const BRANCH_VERSIONS: &str = "branch-versions";
+
 /// The `client_version` this build announces: its version, then what it reads beyond the protocol.
 pub fn client_version() -> String {
-    format!("{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED}", env!("CARGO_PKG_VERSION"))
+    format!(
+        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS}",
+        env!("CARGO_PKG_VERSION")
+    )
 }
 
 /// Whether `client_version` announces `word`.
@@ -64,8 +92,33 @@ pub fn reads_packed(client_version: &str) -> bool {
     announces(client_version, PACKED)
 }
 
+/// A [`Hello::client_version`] that announces [`DESIGN_REVIEW`].
+pub fn reads_design_review(client_version: &str) -> bool {
+    announces(client_version, DESIGN_REVIEW)
+}
+
+/// A [`Hello::client_version`] that announces [`BRANCHES`].
+pub fn reads_branches(client_version: &str) -> bool {
+    announces(client_version, BRANCHES)
+}
+
+/// A [`Hello::client_version`] that announces [`BRANCH_VERSIONS`].
+pub fn reads_branch_versions(client_version: &str) -> bool {
+    announces(client_version, BRANCH_VERSIONS)
+}
+
+/// A [`Hello::client_version`] that announces [`DELTA_SNAPSHOT`].
+pub fn reads_delta_snapshot(client_version: &str) -> bool {
+    announces(client_version, DELTA_SNAPSHOT)
+}
+
+/// A [`Hello::client_version`] that announces [`LIBRARY_NOTICES`].
+pub fn reads_library_notices(client_version: &str) -> bool {
+    announces(client_version, LIBRARY_NOTICES)
+}
+
 /// Join a file's session.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Hello {
     pub protocol: u32,
     /// The file's session id (from the invite).
@@ -80,6 +133,20 @@ pub struct Hello {
     /// Coming back after a dropped connection: who this client was and the last sequence number
     /// it applied (`None`: a new participant).
     pub resume: Option<Resume>,
+}
+
+impl std::fmt::Debug for Hello {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hello")
+            .field("protocol", &self.protocol)
+            .field("file", &self.file)
+            .field("token", &"<redacted>")
+            .field("name", &self.name)
+            .field("color", &self.color)
+            .field("client_version", &self.client_version)
+            .field("resume", &self.resume)
+            .finish()
+    }
 }
 
 /// What a participant may do: edit, only view (a view link), or view and comment (a comment
@@ -217,11 +284,11 @@ pub struct EditingText {
 /// ignored: a server drops them, a client skips them.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Signal {
-    /// [`Signal::CHAT`], [`Signal::SPOTLIGHT`], (client to server) [`Signal::NAME`] or (server to
-    /// client) [`Signal::READY`].
+    /// [`Signal::CHAT`], [`Signal::SPOTLIGHT`], [`Signal::EMOTE`], (client to server)
+    /// [`Signal::NAME`] or (server to client) [`Signal::READY`].
     pub kind: String,
     /// Chat: the message (empty: closed). Spotlight: `"on"`, or empty when it stopped. Name: the
-    /// new name.
+    /// new name. Emote: `"<kind> <page> <x> <y>"` (see [`Signal::emote`]).
     pub text: String,
 }
 
@@ -235,6 +302,10 @@ impl Signal {
     /// To the server: the client was renamed. The server keeps the new name and tells everyone,
     /// the client too, with its [`ServerMsg::PeerJoined`] (it isn't passed on as a signal).
     pub const NAME: &str = "name";
+    /// A short-lived reaction burst on a board, at a point of a page: passed on, never kept.
+    pub const EMOTE: &str = "emote";
+    /// Longest emote kind (ASCII letters; the client knows which kinds it draws).
+    pub const MAX_EMOTE_KIND: usize = 16;
     /// Longest name shown to others (characters).
     pub const MAX_NAME: usize = 64;
     /// Longest chat message (characters).
@@ -258,6 +329,25 @@ impl Signal {
         Signal { kind: Signal::NAME.into(), text: name.into() }
     }
 
+    /// A `kind` reaction at `(x, y)` on `page`.
+    pub fn emote(kind: &str, page: NodeId, x: f64, y: f64) -> Signal {
+        Signal { kind: Signal::EMOTE.into(), text: format!("{kind} {} {x} {y}", page.0) }
+    }
+
+    /// An emote's kind, page and point; `None` for anything else, a kind that isn't 1 to
+    /// [`MAX_EMOTE_KIND`](Self::MAX_EMOTE_KIND) ASCII letters, or a point that isn't finite.
+    pub fn emote_of(&self) -> Option<(&str, NodeId, f64, f64)> {
+        if self.kind != Signal::EMOTE {
+            return None;
+        }
+        let mut parts = self.text.split(' ');
+        let kind = parts.next().filter(|k| (1..=Signal::MAX_EMOTE_KIND).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_alphabetic()))?;
+        let page = NodeId(parts.next()?.parse().ok()?);
+        let mut num = || parts.next()?.parse::<f64>().ok().filter(|v| v.is_finite());
+        let (x, y) = (num()?, num()?);
+        parts.next().is_none().then_some((kind, page, x, y))
+    }
+
     /// A spotlight that is on.
     pub fn on(&self) -> bool {
         self.text == "on"
@@ -266,7 +356,9 @@ impl Signal {
     /// Untrusted input made safe to pass on or show: `None` for an unknown kind, a malformed
     /// spotlight, a blank name or anything oversized; a chat's control characters become spaces and
     /// it is cut to [`MAX_CHAT`](Self::MAX_CHAT) characters (an all-blank one is empty: closed); a
-    /// name is trimmed, loses its control characters and is cut to [`MAX_NAME`](Self::MAX_NAME).
+    /// name is trimmed, loses its control characters and is cut to [`MAX_NAME`](Self::MAX_NAME);
+    /// an emote is written again from what [`emote_of`](Self::emote_of) reads (`None` if it reads
+    /// nothing).
     pub fn clean(self) -> Option<Signal> {
         if self.kind.len() + self.text.len() > Signal::MAX_BYTES {
             return None;
@@ -278,6 +370,7 @@ impl Signal {
             }
             Signal::SPOTLIGHT if self.text.is_empty() || self.on() => Some(self),
             Signal::READY if self.text.is_empty() => Some(self),
+            Signal::EMOTE => self.emote_of().map(|(kind, page, x, y)| Signal::emote(kind, page, x, y)),
             Signal::NAME => {
                 let name: String = self.text.trim().chars().filter(|c| !c.is_control()).take(Signal::MAX_NAME).collect();
                 let name = name.trim_end();
@@ -333,6 +426,10 @@ pub enum CatchUp {
     /// [`PACKED`]: a document's changes shrink several times over. The client reads it with
     /// [`unpack`] before anything else sees the welcome.
     Packed(Vec<u8>),
+    /// A direct compressed mirror-delta & vector-deduplicated snapshot
+    /// ([`crate::delta_snapshot`]), for a client whose hello announced [`DELTA_SNAPSHOT`].
+    /// Appended last so earlier postcard discriminants remain unchanged.
+    DeltaSnapshot(Vec<u8>),
 }
 
 /// Opens a connection that manages a server's files (instead of [`Hello`]): the server's admin
@@ -453,10 +550,16 @@ pub struct LinkInfo {
 }
 
 /// A link just made, with its token: shown this once.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct NewLink {
     pub link: LinkInfo,
     pub token: String,
+}
+
+impl std::fmt::Debug for NewLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewLink").field("link", &self.link).field("token", &"<redacted>").finish()
+    }
 }
 
 impl AdminReply {
@@ -601,12 +704,23 @@ pub struct HostInfo {
 
 /// Opens a connection that uses a file's team library (instead of [`Hello`]), with one of the
 /// file's share links. Answered with [`LibraryReply::Ready`] or `Refused`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct OpenLibrary {
     pub protocol: u32,
     pub file: String,
     pub token: String,
     pub client_version: String,
+}
+
+impl std::fmt::Debug for OpenLibrary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenLibrary")
+            .field("protocol", &self.protocol)
+            .field("file", &self.file)
+            .field("token", &"<redacted>")
+            .field("client_version", &self.client_version)
+            .finish()
+    }
 }
 
 /// How one file uses a library, as its app reports it: the file's name and its instances of each
@@ -627,6 +741,15 @@ pub struct AssetUsage {
     pub file: String,
     pub styles: Vec<(String, u32)>,
     pub variables: Vec<(String, u32)>,
+}
+
+/// How many times one file has inserted and detached a library's styles and variables, as its app
+/// reports them: its name and its totals of each (by their ids in the library).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetActions {
+    pub file: String,
+    pub inserted: Vec<(String, u32)>,
+    pub detached: Vec<(String, u32)>,
 }
 
 /// A file's last usage report, with when it came (seconds since 1970, UTC).
@@ -655,9 +778,9 @@ pub struct FileDetached {
 /// 1970 UTC, a Monday at 00:00), over every file that reported it: instances inserted (placed,
 /// pasted or duplicated) and detached, counted when the server first heard of them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WeekActions {
+pub struct WeekActions<K = NodeId> {
     pub week: u64,
-    pub component: NodeId,
+    pub component: K,
     pub insertions: u32,
     pub detachments: u32,
 }
@@ -692,6 +815,12 @@ pub enum LibraryReq {
     ReportAssets(AssetUsage),
     /// The style and variable reports of the files that use the library.
     Assets,
+    /// How many times the asking file has inserted and detached the library's styles and variables
+    /// (answered with [`LibraryReply::Noted`]).
+    ReportAssetActions(AssetActions),
+    /// The library's styles' and variables' insertions and detachments week by week (answered with
+    /// [`LibraryReply::AssetActions`]).
+    AssetActions,
 }
 
 /// The answer to a [`LibraryReq`] (the first one on a connection answers [`OpenLibrary`]).
@@ -727,6 +856,7 @@ pub enum LibraryReply {
     Detached(Vec<FileDetached>),
     Actions(Vec<WeekActions>),
     Assets(Vec<AssetUsage>),
+    AssetActions(Vec<WeekActions<String>>),
 }
 
 /// Opens a connection to a server's plugin directory (instead of [`Hello`]). Anyone who can reach
@@ -805,6 +935,226 @@ pub enum PluginReply {
     },
 }
 
+/// Most shared branches one session keeps.
+pub const MAX_SHARED_BRANCHES: usize = 64;
+
+/// Where a shared branch is in its life.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BranchStatus {
+    Active,
+    Merged,
+    Archived,
+}
+
+/// A shared branch kept by the server and sent to joining clients announcing [`BRANCHES`].
+/// `base_diff` turns the server's current main document into the branch's base; `head_diff` turns
+/// that base into the branch's head.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SharedBranch {
+    pub id: String,
+    pub name: String,
+    pub time: u64,
+    pub client: u32,
+    pub status: BranchStatus,
+    pub rev: u64,
+    pub base_diff: Vec<Change>,
+    pub head_diff: Vec<Change>,
+}
+
+/// Client -> server shared branch requests.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BranchReq {
+    Create { id: String, name: String, time: u64, base_seq: u64, base_diff: Vec<Change>, head_diff: Vec<Change> },
+    Edit { id: String, changes: Vec<Change> },
+    UpdateFromMain { id: String, base_changes: Vec<Change>, head_changes: Vec<Change> },
+    SetState { id: String, status: BranchStatus },
+}
+
+impl BranchReq {
+    /// The branch id this request targets.
+    pub fn id(&self) -> &str {
+        match self {
+            BranchReq::Create { id, .. } | BranchReq::Edit { id, .. } | BranchReq::UpdateFromMain { id, .. } | BranchReq::SetState { id, .. } => id,
+        }
+    }
+}
+
+/// Server -> client shared branch updates.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BranchEvent {
+    Created {
+        author: u32,
+        branch: SharedBranch,
+    },
+    Edited {
+        id: String,
+        author: u32,
+        rev: u64,
+        changes: Vec<Change>,
+    },
+    UpdatedFromMain {
+        id: String,
+        author: u32,
+        rev: u64,
+        base_changes: Vec<Change>,
+        head_changes: Vec<Change>,
+    },
+    State {
+        id: String,
+        author: u32,
+        rev: u64,
+        status: BranchStatus,
+    },
+    /// Sent only to the sender of a refused [`BranchReq`].
+    Rejected {
+        id: String,
+        reason: String,
+    },
+}
+
+impl BranchEvent {
+    /// The branch id this event targets.
+    pub fn id(&self) -> &str {
+        match self {
+            BranchEvent::Created { branch, .. } => &branch.id,
+            BranchEvent::Edited { id, .. }
+            | BranchEvent::UpdatedFromMain { id, .. }
+            | BranchEvent::State { id, .. }
+            | BranchEvent::Rejected { id, .. } => id,
+        }
+    }
+}
+
+/// Most versions one shared branch's history keeps on the server.
+pub const MAX_SHARED_VERSIONS: usize = 100;
+
+/// Longest version name and description the server keeps, in characters.
+pub const MAX_SHARED_VERSION_NAME: usize = 200;
+pub const MAX_SHARED_VERSION_DESCRIPTION: usize = 2000;
+
+/// A version in a shared branch's history. `diff` turns the branch's base into the version's
+/// document: the base the server holds when it sends the message (the base revision a `Save`
+/// names, when the client sends it).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SharedVersion {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    /// When it was saved (Unix seconds).
+    pub time: u64,
+    /// Saved automatically (a checkpoint) rather than by someone.
+    pub auto: bool,
+    pub diff: Vec<Change>,
+}
+
+/// Client -> server changes to a shared branch's version history (only to a server that sent
+/// [`BranchVersionEvent::Ready`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BranchVersionReq {
+    /// A new version at the end of the history, diffed from the branch's base as it was at
+    /// `base_rev` (the `rev` of the branch's last update from main the sender heard of, or of its
+    /// history). The server refuses it, to be sent again, when the base changed since.
+    Save {
+        branch: String,
+        base_rev: u64,
+        version: SharedVersion,
+    },
+    /// A version's new name and description (no longer an autosave).
+    Rename {
+        branch: String,
+        id: String,
+        name: String,
+        description: String,
+    },
+    Delete {
+        branch: String,
+        id: String,
+    },
+}
+
+impl BranchVersionReq {
+    /// The branch this request targets.
+    pub fn branch(&self) -> &str {
+        match self {
+            BranchVersionReq::Save { branch, .. } | BranchVersionReq::Rename { branch, .. } | BranchVersionReq::Delete { branch, .. } => branch,
+        }
+    }
+
+    /// The version this request targets.
+    pub fn version(&self) -> &str {
+        match self {
+            BranchVersionReq::Save { version, .. } => &version.id,
+            BranchVersionReq::Rename { id, .. } | BranchVersionReq::Delete { id, .. } => id,
+        }
+    }
+}
+
+/// Server -> client updates of shared branches' version histories, sent to clients announcing
+/// [`BRANCH_VERSIONS`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BranchVersionEvent {
+    /// The server syncs branch histories: sent after [`ServerMsg::Branches`], before the
+    /// histories.
+    Ready,
+    /// A shared branch's whole history, oldest first, after `Ready`: as many messages per branch
+    /// as it takes to stay within the message size limit, the last one `done`. `base_rev`: the
+    /// revision of the base its diffs are from (what the next `Save` names). `withheld`: versions
+    /// the server keeps but can't send within the limit (it was lowered since they were saved),
+    /// listed in `versions` by id with an empty diff, no description and a name cut to fit: a
+    /// client keeps its own copy, name and description included.
+    History {
+        branch: String,
+        base_rev: u64,
+        versions: Vec<SharedVersion>,
+        withheld: Vec<String>,
+        done: bool,
+    },
+    Saved {
+        branch: String,
+        author: u32,
+        version: SharedVersion,
+    },
+    Renamed {
+        branch: String,
+        author: u32,
+        id: String,
+        name: String,
+        description: String,
+    },
+    Deleted {
+        branch: String,
+        author: u32,
+        id: String,
+    },
+    /// Sent only to the sender of a refused [`BranchVersionReq`]. `retry`: a `Save` made from an
+    /// older base, to send again from the base the sender gets next.
+    Rejected {
+        branch: String,
+        id: String,
+        reason: String,
+        retry: bool,
+    },
+}
+
+impl BranchVersionEvent {
+    /// The branch this event targets (none for `Ready`).
+    pub fn branch(&self) -> Option<&str> {
+        match self {
+            BranchVersionEvent::Ready => None,
+            BranchVersionEvent::History { branch, .. }
+            | BranchVersionEvent::Saved { branch, .. }
+            | BranchVersionEvent::Renamed { branch, .. }
+            | BranchVersionEvent::Deleted { branch, .. }
+            | BranchVersionEvent::Rejected { branch, .. } => Some(branch),
+        }
+    }
+}
+
 /// Client → server.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -850,6 +1200,11 @@ pub enum ClientMsg {
     /// Ask for the link of a file on the server's team list (the first message on a connection,
     /// instead of `Hello`).
     ResolveTeam(ResolveTeam),
+    /// Shared branch actions (only to a server that sent [`ServerMsg::Branches`]).
+    Branch(Box<BranchReq>),
+    /// Shared branch version history changes (only to a server that sent
+    /// [`BranchVersionEvent::Ready`]).
+    BranchVersion(Box<BranchVersionReq>),
 }
 
 /// Server → client.
@@ -921,6 +1276,20 @@ pub enum ServerMsg {
         file: String,
         token: String,
     },
+    /// The file's shared branches, sent right after `Welcome` to clients announcing [`BRANCHES`].
+    Branches(Vec<SharedBranch>),
+    /// A shared branch update, sent to clients announcing [`BRANCHES`].
+    Branch(Box<BranchEvent>),
+    /// A team library the file enables was published again on this server: `library` is its id
+    /// (the enabled library's, as the document names it) and `version` the one now kept. Sent at
+    /// once to clients announcing [`LIBRARY_NOTICES`], so they fetch it without waiting for their
+    /// next check.
+    LibraryPublished {
+        library: String,
+        version: u64,
+    },
+    /// A shared branch history update, sent to clients announcing [`BRANCH_VERSIONS`].
+    BranchVersion(Box<BranchVersionEvent>),
 }
 
 /// (days since 1970-01-01, seconds-of-day, nanos) → (proleptic Gregorian year, the same wall-clock
@@ -981,6 +1350,36 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8], max_bytes: usize) -> Result<T, 
     from_postcard(body)
 }
 
+/// Read a server message, including the original welcome without a reconnect secret.
+/// `serde(default)` handles absent JSON fields, but postcard reports EOF for that missing
+/// final field. Accept only a complete legacy welcome, including its explicit access level;
+/// malformed messages, partial secrets and trailing bytes still fail closed.
+pub fn decode_server(bytes: &[u8], max_bytes: usize) -> Result<ServerMsg, Error> {
+    let error = match decode(bytes, max_bytes) {
+        Ok(msg) => return Ok(msg),
+        Err(error) => error,
+    };
+    let Some(body) = bytes.strip_prefix(&[WIRE_VERSION, 0]) else { return Err(error) };
+    if bytes.len() > max_bytes {
+        return Err(error);
+    }
+    #[derive(Deserialize)]
+    struct LegacyWelcome {
+        session: u64,
+        client_id: u32,
+        seq: u64,
+        catch_up: CatchUp,
+        processed: Processed,
+        peers: Vec<Peer>,
+        access: Access,
+    }
+    let Ok(LegacyWelcome { session, client_id, seq, catch_up, processed, peers, access }) = from_postcard(body) else {
+        return Err(error);
+    };
+    // Zero is the existing sentinel for a host that supplied no reconnect credential.
+    Ok(ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret: 0 })
+}
+
 /// One postcard value that fills `body` (no trailing bytes).
 fn from_postcard<T: DeserializeOwned>(body: &[u8]) -> Result<T, Error> {
     let (msg, rest) = postcard::take_from_bytes::<T>(body).map_err(|e| Error::Decode(e.to_string()))?;
@@ -1010,19 +1409,26 @@ pub fn pack(msg: &mut ServerMsg) -> Result<(), Error> {
 /// past `max_bytes` (untrusted input: the limit an unpacked welcome would have had to fit).
 /// Anything else is left as it is.
 pub fn unpack(msg: &mut ServerMsg, max_bytes: usize) -> Result<(), Error> {
-    if let ServerMsg::Welcome { catch_up, .. } = msg
-        && let CatchUp::Packed(packed) = catch_up
-    {
-        let mut raw = Vec::new();
-        let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX).saturating_add(1);
-        flate2::read::DeflateDecoder::new(packed.as_slice())
-            .take(limit)
-            .read_to_end(&mut raw)
-            .map_err(|e| Error::Decode(format!("packed document: {e}")))?;
-        if raw.len() > max_bytes {
-            return Err(Error::TooLarge(max_bytes));
+    if let ServerMsg::Welcome { catch_up, .. } = msg {
+        match catch_up {
+            CatchUp::Packed(packed) => {
+                let _reading = crate::heap::reading();
+                let mut raw = Vec::new();
+                let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX).saturating_add(1);
+                flate2::read::DeflateDecoder::new(packed.as_slice())
+                    .take(limit)
+                    .read_to_end(&mut raw)
+                    .map_err(|e| Error::Decode(format!("packed document: {e}")))?;
+                if raw.len() > max_bytes {
+                    return Err(Error::TooLarge(max_bytes));
+                }
+                *catch_up = CatchUp::Snapshot(from_postcard(&raw)?);
+            }
+            CatchUp::DeltaSnapshot(bytes) => {
+                crate::delta_snapshot::check_header_limit(bytes, max_bytes)?;
+            }
+            CatchUp::Snapshot(_) | CatchUp::Delta(_) => {}
         }
-        *catch_up = CatchUp::Snapshot(from_postcard(&raw)?);
     }
     Ok(())
 }

@@ -70,21 +70,28 @@ impl Replica {
         Replica { doc, positions }
     }
 
-    /// Rebuild a replica from a [`snapshot`](Self::snapshot).
-    pub fn from_snapshot(changes: &[Change]) -> Result<Replica, Error> {
-        Self::from_snapshot_leaving_out(changes).map(|(r, _)| r)
+    /// Rebuild a replica from a [`snapshot`](Self::snapshot). It takes the changes, so a large
+    /// file's snapshot isn't copied on the way in (#2041): the few that need it (review settings
+    /// past the limits) are rewritten in place.
+    pub fn from_snapshot(changes: Vec<Change>) -> Result<Replica, Error> {
+        Self::from_snapshot_leaving_out(changes).map(|(r, _, _)| r)
     }
 
     /// [`from_snapshot`](Self::from_snapshot), and how many image entries it left out: a
     /// snapshot saved before the image checks may hold one they refuse, and opens without it.
-    pub(crate) fn from_snapshot_leaving_out(changes: &[Change]) -> Result<(Replica, usize), Error> {
+    /// Review settings past the current limits are clamped to them, not dropped (see
+    /// [`docprops::clamp_snapshot_design_review`]); the last value says whether that happened,
+    /// because a session whose settings had to be clamped can no longer replay its saved batches
+    /// for clients that resume (they hold the value past the limits).
+    pub(crate) fn from_snapshot_leaving_out(mut changes: Vec<Change>) -> Result<(Replica, usize, bool), Error> {
+        let _reading = crate::heap::reading();
         let mut r = Replica { doc: Document::without_pages(""), positions: Positions::new() };
-        let mut changes = changes.to_vec();
+        let clamped = docprops::clamp_snapshot_design_review(&mut changes);
         let left_out = r.apply_kept(&mut changes, Change::is_image)?;
         if r.doc.pages.is_empty() {
             return Err(Error::Invalid("a snapshot needs a page".into()));
         }
-        Ok((r, left_out))
+        Ok((r, left_out, clamped))
     }
 
     /// Apply `changes` strictly. When they don't apply together — history written under older
@@ -192,8 +199,12 @@ impl Replica {
         self.doc.take_dirty();
         let mut out = Applied::default();
         let (mut relist, mut relist_all) = (BTreeSet::new(), false);
+        let mut index = docprops::Index::default();
         for c in changes {
-            match self.apply_one(c, &mut out) {
+            // While a snapshot is applied, on the web the heap grows in large steps instead of
+            // page by page ([`crate::heap`]); a live batch doesn't reserve anything.
+            crate::heap::keep_ahead();
+            match self.apply_one(c, &mut out, &mut index) {
                 Ok(Relist::No) => {}
                 Ok(Relist::Page(p)) => {
                     relist.insert(p);
@@ -214,7 +225,7 @@ impl Replica {
     }
 
     /// Apply one change. Returns what of the page list needs rebuilding.
-    fn apply_one(&mut self, c: &Change, out: &mut Applied) -> Result<Relist, Error> {
+    fn apply_one(&mut self, c: &Change, out: &mut Applied, index: &mut docprops::Index) -> Result<Relist, Error> {
         match c {
             Change::Create { id, kind, parent, position, props } => {
                 frac::validate(position).map_err(|e| Error::Invalid(e.to_string()))?;
@@ -235,7 +246,9 @@ impl Replica {
                         self.doc.insert_page(node).map_err(doc_err)?;
                     }
                     (false, Some(p)) => {
-                        let at = self.slot(&self.doc.get(*p).map_err(doc_err)?.children, *id, position);
+                        // A new id sits in no sibling list yet: no scan for it, just the binary search.
+                        let siblings = &self.doc.get(*p).map_err(doc_err)?.children;
+                        let at = siblings.partition_point(|c| (self.key(*c), *c) < (position.as_str(), *id));
                         self.doc.insert(node, *p, Some(at)).map_err(doc_err)?;
                     }
                     _ => return Err(Error::Invalid("pages, and only pages, have no parent".into())),
@@ -297,7 +310,7 @@ impl Replica {
                 Ok(if page { Relist::Page(*id) } else { Relist::No })
             }
             Change::SetDoc { .. } | Change::Put { .. } | Change::Remove { .. } => {
-                Ok(if docprops::apply(&mut self.doc, c)? { Relist::All } else { Relist::No })
+                Ok(if docprops::apply_indexed(&mut self.doc, c, index)? { Relist::All } else { Relist::No })
             }
         }
     }
@@ -318,7 +331,7 @@ impl Replica {
     }
 
     /// The checks a server makes on what a batch touched.
-    fn check(&self, touched: &BTreeSet<NodeId>) -> Result<(), Error> {
+    pub(crate) fn check(&self, touched: &BTreeSet<NodeId>) -> Result<(), Error> {
         if self.doc.pages.is_empty() {
             return Err(Error::Invalid("a file needs at least one page".into()));
         }

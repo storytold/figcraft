@@ -1,5 +1,5 @@
 //! Component code: a component (or component set) becomes a React, Leptos, Vue, SwiftUI, Jetpack
-//! Compose, ArkUI or Flutter component whose properties are its parameters (a variant property → a
+//! Compose, ArkUI, Flutter or Uno component whose properties are its parameters (a variant property → a
 //! union or enum, boolean → a flag showing the layers bound to it, text → a string, instance swap →
 //! a view parameter, slot → optional content), and an instance becomes a call passing the values it
 //! sets. Variants of a set share one definition (the set's default variant); in React and Leptos
@@ -11,7 +11,10 @@ use figcraft_doc::{Document, NodeId, NodeKind, PropDef};
 use serde_json::{Value, json};
 
 use crate::cmd::CommandSpec;
-use crate::codegen::{CodeLang, Ctx, FLUTTER_IMPORT, Markup, Place, arkui, class_name, compose, flutter, flutter_indent, indent, literal, swift};
+use crate::codegen::{
+    CodeLang, Ctx, FLUTTER_IMPORT, Markup, Names, Place, arkui, class_name, compose, cs_literal, cs_param, flutter, flutter_indent, indent, literal,
+    swift, uno, uno_class, uno_slot,
+};
 use crate::components::{prop_default_value, slot_edited, slots_of, variant_options, variant_props, variant_set};
 use crate::params::{id_of, string, targets};
 use crate::{bad, spec};
@@ -68,14 +71,17 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![spec!(
         "inspect.componentCode",
         "Component code",
-        "{id? (component, set or instance; default the selection), language?: react|leptos|vue|swiftui|compose|arkui|flutter (default react)} → {component, name, set, properties: [{name, param, type, default, value? (instances)}], definition, usage? (instances; the connected snippet when the component is connected to code), connected: {importPath, name, template, import, code} | null}",
+        "{id? (component, set or instance; default the selection), language?: react|leptos|vue|swiftui|compose|arkui|flutter|uno (default react)} → {component, name, set, properties: [{name, param, type, default, value? (instances)}], definition, usage? (instances; the connected snippet when the component is connected to code), connected: {importPath, name, template, import, code} | null}",
         false,
         |s, p| {
             let cmd = "inspect.componentCode";
             let id = targets(s, p).first().copied().ok_or_else(|| bad(cmd, "select a component or instance"))?;
             let lang = match string(p, "language") {
-                // One list of code languages, shared with codeConnect (see `code_connect::language`).
-                Some(l) => crate::code_connect::language(&l).ok_or_else(|| bad(cmd, "language: react|leptos|vue|swiftui|compose|arkui|flutter"))?,
+                // One list of code languages, shared with codeConnect (see `code_connect::language`);
+                // a raw template has no component definition.
+                Some(l) => crate::code_connect::language(&l)
+                    .filter(|l| *l != CodeLang::Raw)
+                    .ok_or_else(|| bad(cmd, "language: react|leptos|vue|swiftui|compose|arkui|flutter|uno"))?,
                 None => CodeLang::React,
             };
             let doc = s.doc()?;
@@ -108,7 +114,7 @@ pub fn specs() -> Vec<CommandSpec> {
     )]
 }
 
-/// Code for any layer in React, Leptos, Vue, SwiftUI, Compose, ArkUI or Flutter: an instance's call
+/// Code for any layer in React, Leptos, Vue, SwiftUI, Compose, ArkUI, Flutter or Uno: an instance's call
 /// and its component's definition, a component's (or set's) definition, or the layer tree (React
 /// and Leptos wrap it in a function component), with the imports of the connected components it
 /// calls at the top.
@@ -123,8 +129,16 @@ pub fn code(doc: &Document, id: NodeId, lang: CodeLang) -> String {
             let call = usage(doc, id, lang, 0).unwrap_or_default();
             let def = definition(doc, &c, lang);
             match def.strip_prefix(FLUTTER_IMPORT) {
-                // Dart's imports come before the code that uses them.
+                // Dart's imports and C#'s usings come before the code that uses them.
                 Some(rest) if lang == CodeLang::Flutter => format!("{FLUTTER_IMPORT}{call}\n{rest}"),
+                // No statement may come before a file-scoped namespace, so the call is a comment
+                // after the usings.
+                _ if lang == CodeLang::Uno => {
+                    let at = if def.starts_with("using ") { def.find("\n\n").map_or(0, |i| i + 2) } else { 0 };
+                    let (usings, rest) = def.split_at(at);
+                    let call: String = call.lines().map(|l| format!("// {l}\n")).collect();
+                    format!("{usings}{call}\n{rest}")
+                }
                 _ => format!("{call}\n{def}"),
             }
         }
@@ -153,6 +167,7 @@ pub fn code(doc: &Document, id: NodeId, lang: CodeLang) -> String {
                 flutter(&Ctx::new(doc, id), id, 0, &mut out, Place::Flow);
                 out
             }
+            CodeLang::Uno => uno(doc, id),
             _ => {
                 let mut out = String::new();
                 compose(&Ctx::new(doc, id), id, 0, &mut out);
@@ -405,6 +420,48 @@ const TYPES: &[&str] = &[
     "ZStack",
 ];
 
+/// Types and namespaces the generated Uno code names: a component class may not hide them.
+const UNO_TYPES: &[&str] = &[
+    "AutoLayout",
+    "AutoLayoutAlignment",
+    "AutoLayoutJustify",
+    "AutoLayoutPrimaryAlignment",
+    "Canvas",
+    "CornerRadius",
+    "FontWeights",
+    "FrameworkElement",
+    "Func",
+    "Grid",
+    "HorizontalAlignment",
+    "IEnumerable",
+    "ImageBrush",
+    "LineStackingStrategy",
+    "Microsoft",
+    "MyApp",
+    "Orientation",
+    "RectangleGeometry",
+    "RotateTransform",
+    "Run",
+    "Stretch",
+    "System",
+    "TextAlignment",
+    "TextBlock",
+    "TextTrimming",
+    "TextWrapping",
+    "Thickness",
+    "Uno",
+    "UserControl",
+    "VerticalAlignment",
+    "Visibility",
+    "Windows",
+];
+
+/// A component's class name in Uno: its type name, suffixed when it would hide one of [`UNO_TYPES`]
+/// (`Grid` → `GridComponent`).
+pub(crate) fn uno_type(t: &str) -> String {
+    if UNO_TYPES.contains(&t) { format!("{t}Component") } else { t.to_string() }
+}
+
 /// A component's name in code: [`type_name`], suffixed when it would shadow one of [`TYPES`]
 /// ("Text" → `TextComponent`).
 pub fn component_type_name(name: &str) -> String {
@@ -567,6 +624,7 @@ pub(crate) fn value_expr(doc: &Document, c: &Component, p: &Param, value: &Value
         (ParamKind::Text, CodeLang::Vue) => vue_string(value.as_str().unwrap_or("")),
         (ParamKind::Text, CodeLang::React) => js_string(value.as_str().unwrap_or("")),
         (ParamKind::Text, CodeLang::Leptos) => rust_string(value.as_str().unwrap_or("")),
+        (ParamKind::Text, CodeLang::Uno) => cs_literal(value.as_str().unwrap_or("")),
         (ParamKind::Variant(opts), CodeLang::Leptos) => {
             let i = opts.iter().position(|o| Some(o.as_str()) == value.as_str()).unwrap_or(0);
             format!("{}::{}", leptos_enum(c, p), rust_cases(opts).get(i).cloned().unwrap_or_else(|| "Unknown".into()))
@@ -597,6 +655,9 @@ pub(crate) fn value_expr(doc: &Document, c: &Component, p: &Param, value: &Value
                 (None, CodeLang::Leptos) => "|| ()".into(),
                 (Some(t), CodeLang::SwiftUi) => format!("AnyView({t}())"),
                 (Some(t), CodeLang::Flutter) => format!("{t}()"),
+                (Some(t), CodeLang::Uno) => format!("new {}()", uno_type(&t)),
+                // An empty element: `null` would give the parameter its default back.
+                (None, CodeLang::Uno) => "new Border()".into(),
                 // ArkUI takes a builder: `@BuilderParam` is a `() => void`.
                 (Some(t), CodeLang::ArkUi) => format!("() => {{ {t}() }}"),
                 (None, CodeLang::ArkUi) => "() => {}".into(),
@@ -616,14 +677,14 @@ pub(crate) fn value_expr(doc: &Document, c: &Component, p: &Param, value: &Value
 /// The `<slot name="…">` of a slot parameter: unique among the component's slot parameters, unlike
 /// `class_name` called with a fresh list per parameter (two idents can lowercase alike).
 pub(crate) fn slot_name(c: &Component, p: &Param) -> String {
-    let mut used = Vec::new();
+    let mut used = Names::default();
     for q in c.params.iter().filter(|q| matches!(q.kind, ParamKind::Slot)) {
         let name = class_name(&q.ident, "slot", &mut used);
         if q.ident == p.ident {
             return name;
         }
     }
-    class_name(&p.ident, "slot", &mut Vec::new())
+    class_name(&p.ident, "slot", &mut Names::default())
 }
 
 /// The values an instance sets for `c`'s parameters, in order (`None` for other layers): variant
@@ -720,7 +781,7 @@ pub(crate) fn usage_with_styles(doc: &Document, id: NodeId, lang: CodeLang, dept
                 .filter(|(name, _, _)| is_slot(name))
                 .map(|(name, expr, _)| {
                     let slot = c.params.iter().find(|q| q.ident == *name);
-                    let name = slot.map(|p| slot_name(&c, p)).unwrap_or_else(|| class_name(name, "slot", &mut Vec::new()));
+                    let name = slot.map(|p| slot_name(&c, p)).unwrap_or_else(|| class_name(name, "slot", &mut Names::default()));
                     format!("{pad}  <template #{name}>\n{expr}{pad}  </template>\n")
                 })
                 .collect();
@@ -728,6 +789,10 @@ pub(crate) fn usage_with_styles(doc: &Document, id: NodeId, lang: CodeLang, dept
         }
         CodeLang::SwiftUi | CodeLang::Flutter => {
             format!("{pad}{t}({})\n", args.iter().map(|(n, e, _)| format!("{n}: {e}")).collect::<Vec<_>>().join(", "))
+        }
+        CodeLang::Uno => {
+            let list = args.iter().map(|(n, e, _)| format!("{}: {e}", cs_param(n))).collect::<Vec<_>>().join(", ");
+            format!("{pad}new {}({list})\n", uno_type(t))
         }
         CodeLang::ArkUi => {
             let list = args.iter().map(|(n, e, _)| format!("{n}: {e}")).collect::<Vec<_>>().join(", ");
@@ -796,6 +861,7 @@ fn slot_content(doc: &Document, slot: NodeId, lang: CodeLang, depth: usize, pref
             }
             (format!("[\n{out}{}]", flutter_indent(depth)), String::new())
         }
+        CodeLang::Uno => (uno_slot(doc, slot, depth), String::new()),
         _ => {
             let mut out = String::new();
             for k in kids {
@@ -817,13 +883,14 @@ pub fn definition(doc: &Document, c: &Component, lang: CodeLang) -> String {
         CodeLang::Leptos => leptos(doc, c),
         CodeLang::Vue => vue(doc, c),
         CodeLang::ArkUi => arkui_definition(doc, c),
+        CodeLang::Uno => uno_definition(doc, c),
         _ => react(doc, c),
     }
 }
 
 /// `data-*` attribute names for variant parameters, unique among them (in order).
 fn data_attrs(variants: &[&Param]) -> Vec<String> {
-    let mut used = Vec::new();
+    let mut used = Names::default();
     variants.iter().map(|p| format!("data-{}", class_name(&p.prop, "prop", &mut used))).collect()
 }
 
@@ -832,7 +899,7 @@ fn data_attrs(variants: &[&Param]) -> Vec<String> {
 fn web(doc: &Document, c: &Component, lang: CodeLang) -> (String, String, String) {
     let ctx = Ctx { doc, root: c.comp, comp: Some(c), base: 2 };
     let root_name = c.set.and_then(|s| doc.node(s)).or_else(|| doc.node(c.comp)).map(|n| n.name.clone()).unwrap_or_default();
-    let root_class = class_name(&root_name, "component", &mut Vec::new());
+    let root_class = class_name(&root_name, "component", &mut Names::default());
     let variants: Vec<&Param> = c.params.iter().filter(|p| matches!(p.kind, ParamKind::Variant(_))).collect();
     let attr_names = data_attrs(&variants);
     let pass = |root: NodeId| {
@@ -1170,4 +1237,35 @@ fn arkui_definition(doc: &Document, c: &Component) -> String {
     arkui(&ctx, c.comp, 2, &mut out, &[]);
     out.push_str("    }\n}\n");
     out
+}
+
+/// An Uno `UserControl` built in its constructor, whose optional named parameters are the
+/// properties: variant enums, an element for an instance swap (its component when none is
+/// passed) and a builder of elements for a slot.
+fn uno_definition(doc: &Document, c: &Component) -> String {
+    let ctx = Ctx { doc, root: c.comp, comp: Some(c), base: 0 };
+    let mut decls = String::new();
+    let (mut params, mut prologue) = (Vec::new(), Vec::new());
+    for p in &c.params {
+        let id = cs_param(&p.ident);
+        let default = value_expr(doc, c, p, &p.default, CodeLang::Uno);
+        let (ty, default) = match &p.kind {
+            ParamKind::Variant(opts) => {
+                decls.push_str(&format!("public enum {} {{ {} }}\n\n", enum_name(c, p, false), cases(opts, false).join(", ")));
+                (enum_name(c, p, false), default)
+            }
+            ParamKind::Boolean => ("bool".into(), default),
+            ParamKind::Text => ("string".into(), default),
+            // A default parameter value is a constant, so the component is made in the body.
+            ParamKind::InstanceSwap => {
+                prologue.push(format!("{id} ??= {default};"));
+                ("FrameworkElement?".into(), "null".into())
+            }
+            ParamKind::Slot => ("Func<IEnumerable<FrameworkElement>>?".into(), "null".into()),
+        };
+        params.push(format!("{ty} {id} = {default}"));
+    }
+    let name = c.set.and_then(|s| doc.node(s)).or_else(|| doc.node(c.comp)).map(|n| n.name.clone()).unwrap_or_default();
+    let t = uno_type(&c.type_name);
+    uno_class(&ctx, &name, &decls, &format!("public sealed partial class {t} : UserControl"), &t, &params, &prologue)
 }

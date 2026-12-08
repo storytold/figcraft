@@ -29,7 +29,7 @@ fn names_split_into_folders() {
     for s in [StyleSlot::Fill, StyleSlot::Stroke, StyleSlot::Effect, StyleSlot::Grid, StyleSlot::Text] {
         assert_eq!(StyleSlot::parse(s.key()), Some(s));
     }
-    assert!(StyleSlot::Text.holds(&StyleKind::Text { style: Default::default() }) && StyleSlot::Text.has_grid());
+    assert!(StyleSlot::Text.holds(&StyleKind::Text { style: Default::default(), paragraph: Default::default() }) && StyleSlot::Text.has_grid());
 }
 
 fn frame(ctx: &egui::Context, app: &mut FigApp, t: &mut f64) {
@@ -39,6 +39,7 @@ fn frame(ctx: &egui::Context, app: &mut FigApp, t: &mut f64) {
 fn frame_with(ctx: &egui::Context, app: &mut FigApp, t: &mut f64, events: Vec<egui::Event>) {
     *t += 1.0 / 60.0;
     let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0))), time: Some(*t), events, ..Default::default() };
+    app.before_input(ctx);
     let mut out = ctx.run_ui(input, |ui| app.ui(ui));
     out.textures_delta.clear();
 }
@@ -53,7 +54,7 @@ fn picker_draws_every_view_and_commits_a_typed_name_on_close() {
     s.execute("select.set", &json!({"ids": [r]})).unwrap();
     s.execute("style.apply", &json!({"ids": [r], "style": "Brand/Primary", "target": "fill"})).unwrap();
     let mut app = FigApp::new(s, Box::new(NoServices));
-    let ctx = egui::Context::default();
+    let ctx = crate::framework::headless_context();
     let mut t = 0.0;
     for slot in [StyleSlot::Fill, StyleSlot::Stroke, StyleSlot::Effect, StyleSlot::Grid, StyleSlot::Text] {
         open_for_selection(&mut app, slot, None);
@@ -101,7 +102,7 @@ fn text_session() -> (Session, figcraft_doc::NodeId) {
 fn text_styles_preview_on_hover_and_apply_on_click() {
     let (s, t) = text_session();
     let mut app = FigApp::new(s, Box::new(NoServices));
-    let ctx = egui::Context::default();
+    let ctx = crate::framework::headless_context();
     let mut time = 0.0;
     open_for_selection(&mut app, StyleSlot::Text, None);
     for _ in 0..3 {
@@ -142,6 +143,42 @@ fn text_styles_preview_on_hover_and_apply_on_click() {
     assert_eq!(doc.node(t).unwrap().styles.text.as_deref(), doc.style("Type/Heading").map(|s| s.id.as_str()));
 }
 
+/// Asserts hovering a colour style and a colour variable in a text's fill picker each previews
+/// on the text without an edit, and leaving the popover puts the fill back (#3043).
+#[test]
+fn colour_styles_and_variables_preview_on_hover() {
+    let (mut s, t) = text_session();
+    s.execute("style.create", &json!({"type": "paint", "name": "Shade/500", "value": [{"type": "solid", "color": "#0D99FF"}]})).unwrap();
+    s.execute("variable.createCollection", &json!({"name": "Theme"})).unwrap();
+    s.execute("variable.create", &json!({"collection": "Theme", "name": "accent", "type": "color", "value": "#F24822"})).unwrap();
+    let mut app = FigApp::new(s, Box::new(NoServices));
+    app.ui.style_grid = false;
+    let ctx = crate::framework::headless_context();
+    let mut time = 0.0;
+    open_for_selection(&mut app, StyleSlot::Fill, None);
+    for _ in 0..3 {
+        frame(&ctx, &mut app, &mut time);
+    }
+    let area = ctx.memory(|m| m.area_rect(Id::unique("style_picker_area"))).expect("the picker shows");
+    let fills = |app: &FigApp| format!("{:?}", app.session.doc().unwrap().node(t).unwrap().fills);
+    let (before, undo) = (fills(&app), app.session.ds().unwrap().history.undo.len());
+    // Down the popover, noting each fill a hovered row previews: the style's, then the variable's.
+    let mut previews = std::collections::BTreeSet::new();
+    for y in (area.min.y as i32..area.max.y as i32).step_by(4) {
+        frame_with(&ctx, &mut app, &mut time, vec![egui::Event::PointerMoved(Pos2::new(area.center().x - 40.0, y as f32))]);
+        frame(&ctx, &mut app, &mut time);
+        if figcraft_engine::textpreview::active(&app.session) {
+            previews.insert(fills(&app));
+        }
+    }
+    assert!(previews.len() >= 2 && !previews.contains(&before), "the style and the variable each preview: {previews:?}");
+    assert_eq!(app.session.ds().unwrap().history.undo.len(), undo, "a preview is no edit");
+    frame_with(&ctx, &mut app, &mut time, vec![egui::Event::PointerMoved(Pos2::new(600.0, 600.0))]);
+    frame(&ctx, &mut app, &mut time);
+    assert!(!figcraft_engine::textpreview::active(&app.session));
+    assert_eq!(fills(&app), before);
+}
+
 #[test]
 fn chars_linked_to_several_styles_show_mixed() {
     let (mut s, t) = text_session();
@@ -157,7 +194,7 @@ fn chars_linked_to_several_styles_show_mixed() {
     assert_eq!(text_link(&app, &doc, &[t]), Some(doc.style("Type/Heading").map(|s| s.id.clone())));
     // The panel draws the chip ("Mixed" when the edit spans both).
     figcraft_engine::textedit::set_caret(&mut app.session, 4, true).unwrap();
-    let ctx = egui::Context::default();
+    let ctx = crate::framework::headless_context();
     let mut time = 0.0;
     for _ in 0..3 {
         frame(&ctx, &mut app, &mut time);
@@ -194,6 +231,68 @@ fn a_click_in_the_colour_picker_keeps_the_style_editor_open() {
     );
 }
 
+/// #2043: the list follows its rows while the picker is open. A search that narrows it shrinks
+/// the popover, and clearing the search grows it back to the full list (egui offers an area the
+/// size it had last frame, so the list used to stay a few rows high).
+#[test]
+fn the_style_list_grows_back_after_a_search_narrows_it() {
+    use crate::layers_drag_tests::Ui;
+    let mut s = Session::new();
+    let r = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+    for i in 0..30 {
+        let name = format!("Blue/{}", 100 + 10 * i);
+        s.execute("style.create", &json!({"type": "paint", "name": name, "value": [{"type": "solid", "color": "#0D99FF"}]})).unwrap();
+    }
+    s.execute("select.set", &json!({"ids": [r]})).unwrap();
+    let mut u = Ui::new(s);
+    open_for_selection(&mut u.app, StyleSlot::Fill, None);
+    let height = |u: &mut Ui| {
+        for _ in 0..5 {
+            u.frame(vec![]);
+        }
+        u.app.ui.style_picker_popover.as_ref().expect("the style picker shows").rect.height()
+    };
+    let open = height(&mut u);
+    assert!(open > 300.0, "the picker lists the styles: {open}");
+    u.app.ui.style_picker.as_mut().expect("open").query = "Blue/100".into();
+    let narrowed = height(&mut u);
+    assert!(narrowed < open - 100.0, "a search for one style shrinks it: {open} → {narrowed}");
+    u.app.ui.style_picker.as_mut().expect("open").query.clear();
+    let again = height(&mut u);
+    assert!((again - open).abs() < 1.0, "clearing the search grows it back: {open} → {again}");
+}
+
+/// #2043: egui keeps an area's size after it closes, so a picker opened once on a short list (the
+/// effect styles, none yet) opened again on the colour styles a few rows high.
+#[test]
+fn the_style_list_opened_after_a_short_one_shows_every_style_it_fits() {
+    use crate::layers_drag_tests::Ui;
+    let mut s = Session::new();
+    let r = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+    for i in 0..30 {
+        let name = format!("Blue/{}", 100 + 10 * i);
+        s.execute("style.create", &json!({"type": "paint", "name": name, "value": [{"type": "solid", "color": "#0D99FF"}]})).unwrap();
+    }
+    s.execute("select.set", &json!({"ids": [r]})).unwrap();
+    let mut u = Ui::new(s);
+    let height = |u: &mut Ui, slot: StyleSlot| {
+        open_for_selection(&mut u.app, slot, None);
+        for _ in 0..5 {
+            u.frame(vec![]);
+        }
+        let h = u.app.ui.style_picker_popover.as_ref().expect("the style picker shows").rect.height();
+        u.app.ui.style_picker = None;
+        u.app.ui.style_picker_popover = None;
+        u.frame(vec![]);
+        h
+    };
+    let first = height(&mut u, StyleSlot::Fill);
+    let short = height(&mut u, StyleSlot::Effect);
+    assert!(short < first - 100.0, "no effect styles: {short}");
+    let again = height(&mut u, StyleSlot::Fill);
+    assert!((again - first).abs() < 1.0, "the colour styles as tall as the first time: {first} → {again}");
+}
+
 #[test]
 fn local_style_drops_move_into_the_folder_above() {
     let st = |id: &str, name: &str| Style {
@@ -223,7 +322,7 @@ fn local_styles_list_draws_by_type_and_folder() {
         s.execute("style.create", &json!({"type": ty, "name": name, "value": value})).unwrap();
     }
     let mut app = FigApp::new(s, Box::new(NoServices));
-    let ctx = egui::Context::default();
+    let ctx = crate::framework::headless_context();
     let mut t = 0.0;
     // Nothing selected: the Design panel shows the page, with Local styles; a folder rename in
     // progress draws its field.
@@ -245,7 +344,7 @@ fn edit_local_for_test(app: &mut FigApp, ctx: &egui::Context) {
 /// Commits `typed` in the text style editor's field `field` ("ts_lh" / "ts_ls") with Enter and
 /// returns the redefined style, if any.
 fn commit_text_field(def: &TextStyle, field: &str, typed: &str) -> Option<TextStyle> {
-    let ctx = egui::Context::default();
+    let ctx = crate::framework::headless_context();
     ctx.data_mut(|d| d.insert_temp(Id::unique((field, "S")).with("editing"), typed.to_string()));
     let enter = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
     let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 400.0))), events: vec![enter], ..Default::default() };
@@ -255,7 +354,7 @@ fn commit_text_field(def: &TextStyle, field: &str, typed: &str) -> Option<TextSt
         id: "S".into(),
         name: "S".into(),
         description: String::new(),
-        kind: StyleKind::Text { style: def.clone() },
+        kind: StyleKind::Text { style: def.clone(), paragraph: Default::default() },
         bound: Default::default(),
     };
     let mut out = ctx.run_ui(input, |ui| text_properties(ui, &doc, &style, def, &mut f));
@@ -300,8 +399,18 @@ fn text_variables_session(bind: bool) -> crate::layers_drag_tests::Ui {
         ("Body tracking", "number", json!(1)),
         ("Body font", "string", json!("Inter")),
         ("Body weight", "string", json!("Bold")),
+        ("Body weight number", "number", json!(700)),
     ] {
         s.execute("variable.create", &json!({"collection": "Type", "name": name, "type": ty, "values": {"Base": value}})).unwrap();
+    }
+    for (name, scope) in [
+        ("Body size", "FONT_SIZE"),
+        ("Body leading", "LINE_HEIGHT"),
+        ("Body tracking", "LETTER_SPACING"),
+        ("Body font", "FONT_FAMILY"),
+        ("Body weight number", "FONT_WEIGHT"),
+    ] {
+        s.execute("variable.update", &json!({"variable": name, "scopes": [scope]})).unwrap();
     }
     if bind {
         for (field, var) in [
@@ -393,6 +502,54 @@ fn text_style_editor_shows_bound_fields_as_variables_and_detaches_them() {
 }
 
 #[test]
+fn the_weight_menu_binds_a_number_variable_as_font_weight() {
+    let mut u = text_variables_session(false);
+    let left = editor_left(&mut u);
+    let in_editor = |u: &mut crate::layers_drag_tests::Ui| -> Vec<(String, Pos2)> {
+        drawn_texts(u).into_iter().filter(|(_, p)| p.x > left && p.x < left + W).collect()
+    };
+    let texts = in_editor(&mut u);
+    click(&mut u, text_at(&texts, "Regular"));
+    let texts = drawn_texts(&mut u);
+    click(&mut u, text_at(&texts, "Apply variable"));
+    assert!(crate::variable_ui::picker_open(&u.ctx), "the variable picker opens");
+    let texts = drawn_texts(&mut u);
+    assert!(texts.iter().any(|(t, _)| t == "Body weight"), "string variables are offered");
+    assert!(!texts.iter().any(|(t, _)| t == "Body font" || t == "Body leading"), "other fields' variables are not");
+    click(&mut u, text_at(&texts, "Body weight number"));
+    assert_eq!(bound_to(&u, "fontWeight").as_deref(), Some("Body weight number"));
+    assert_eq!(bound_to(&u, "fontStyle"), None);
+    let font_style = || {
+        let doc = u.app.session.doc().unwrap();
+        let Some(StyleKind::Text { style: def, .. }) = doc.style("Body").map(|s| s.kind.clone()) else { panic!("a text style") };
+        def.font_style
+    };
+    assert_eq!(font_style(), "Bold");
+    // The chip shows it in the style slot; clicking it lists the string variable too, and picking that
+    // replaces the number: fontStyle is bound and fontWeight is not.
+    for _ in 0..2 {
+        u.frame(vec![]);
+    }
+    let texts = in_editor(&mut u);
+    click(&mut u, text_at(&texts, "Body weight number"));
+    assert!(crate::variable_ui::picker_open(&u.ctx), "the chip opens the weight picker");
+    let texts = drawn_texts(&mut u);
+    assert!(texts.iter().any(|(t, _)| t == "Body weight"), "the string variable is offered beside the number one");
+    click(&mut u, text_at(&texts, "Body weight"));
+    assert_eq!(bound_to(&u, "fontStyle").as_deref(), Some("Body weight"));
+    assert_eq!(bound_to(&u, "fontWeight"), None, "the name replaced the number");
+    // The chip's detach button clears the binding.
+    for _ in 0..2 {
+        u.frame(vec![]);
+    }
+    let texts = in_editor(&mut u);
+    let chip = text_at(&texts, "Body weight");
+    click(&mut u, Pos2::new(left + (W - 8.0) / 2.0 - 11.0, chip.y));
+    assert_eq!(bound_to(&u, "fontStyle"), None, "the face name is detached");
+    assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
+}
+
+#[test]
 fn text_style_editor_binds_variables_from_its_fields() {
     let mut u = text_variables_session(false);
     let left = editor_left(&mut u);
@@ -401,7 +558,7 @@ fn text_style_editor_binds_variables_from_its_fields() {
     let size_row = text_at(&texts, "Size").y;
     let spacing = {
         let doc = u.app.session.doc().unwrap();
-        let Some(StyleKind::Text { style: def }) = doc.style("Body").map(|s| &s.kind) else { panic!("a text style") };
+        let Some(StyleKind::Text { style: def, .. }) = doc.style("Body").map(|s| &s.kind) else { panic!("a text style") };
         def.letter_spacing.label()
     };
     let in_editor: Vec<_> = texts.iter().filter(|(_, p)| p.x > left && p.x < left + W).cloned().collect();
@@ -415,7 +572,7 @@ fn text_style_editor_binds_variables_from_its_fields() {
         click(&mut u, Pos2::new(x, y));
         assert!(crate::variable_ui::picker_open(&u.ctx), "{field}: the variable picker opens");
         let texts = drawn_texts(&mut u);
-        assert!(!texts.iter().any(|(t, _)| t == "Body font"), "{field} offers number variables only");
+        assert!(!texts.iter().any(|(t, _)| t == "Body weight"), "{field} offers number variables only");
         click(&mut u, text_at(&texts, name));
         assert_eq!(bound_to(&u, field).as_deref(), Some(name));
     }
@@ -429,12 +586,384 @@ fn text_style_editor_binds_variables_from_its_fields() {
         assert!(crate::variable_ui::picker_open(&u.ctx), "{field}: the variable picker opens");
         let texts = drawn_texts(&mut u);
         // "Body size" shows once, on the size field's chip: the picker doesn't list it.
-        assert_eq!(texts.iter().filter(|(t, _)| t == "Body size").count(), 1, "{field} offers string variables only");
+        assert_eq!(texts.iter().filter(|(t, _)| t == "Body size").count(), 1, "{field} does not offer the size variable");
         click(&mut u, text_at(&texts, name));
         assert_eq!(bound_to(&u, field).as_deref(), Some(name));
     }
     let doc = u.app.session.doc().unwrap();
-    let Some(StyleKind::Text { style: def }) = doc.style("Body").map(|s| &s.kind) else { panic!("a text style") };
+    let Some(StyleKind::Text { style: def, .. }) = doc.style("Body").map(|s| &s.kind) else { panic!("a text style") };
     assert_eq!((def.font_size, def.font_style.as_str()), (18.0, "Bold"), "the style takes the variables' values");
     assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
+}
+
+/// A library "Type" (modes Base and Large) publishing `Lib size` (a font size: 20, 32), `Lib font`
+/// (a family) and `Lib color`, saved to `dir`; a file with the text style "Body" on a text layer
+/// inside a frame, the library enabled, saved there too. Returns (the library's session, its path,
+/// the file's path, the frame, the text layer).
+fn library_type_files(dir: &std::path::Path) -> (Session, String, String, figcraft_doc::NodeId, figcraft_doc::NodeId) {
+    let path = |n: &str| dir.join(n).to_string_lossy().into_owned();
+    let (library, file) = (path("type.figcraft"), path("site.figcraft"));
+    let mut lib = Session::new();
+    lib.execute("variable.createCollection", &json!({"name": "Type", "modes": ["Base", "Large"]})).unwrap();
+    for (name, ty, values, scope) in [
+        ("Lib size", "number", json!({"Base": 20, "Large": 32}), Some("FONT_SIZE")),
+        ("Lib font", "string", json!({"Base": "Inter", "Large": "Inter"}), Some("FONT_FAMILY")),
+        ("Lib color", "color", json!({"Base": "#FF0000", "Large": "#00FF00"}), None),
+    ] {
+        lib.execute("variable.create", &json!({"collection": "Type", "name": name, "type": ty, "values": values})).unwrap();
+        if let Some(sc) = scope {
+            lib.execute("variable.update", &json!({"variable": name, "scopes": [sc]})).unwrap();
+        }
+    }
+    lib.execute("library.publish", &json!({})).unwrap();
+    lib.execute("file.saveAs", &json!({"path": library})).unwrap();
+    let mut s = Session::new();
+    let f = s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 200})).unwrap()["id"].clone();
+    let t = s.execute("text.create", &json!({"text": "Hello", "x": 10, "y": 10, "parent": f})).unwrap()["id"].clone();
+    s.execute("style.create", &json!({"type": "text", "name": "Body", "value": {"fontFamily": "Inter", "fontStyle": "Regular", "fontSize": 14}}))
+        .unwrap();
+    s.execute("style.apply", &json!({"ids": [t], "style": "Body"})).unwrap();
+    s.execute("library.add", &json!({"path": library})).unwrap();
+    s.execute("file.saveAs", &json!({"path": file})).unwrap();
+    let id = |v: &serde_json::Value| figcraft_engine::params::id_of(v).unwrap();
+    (lib, library, file, id(&f), id(&t))
+}
+
+#[test]
+fn a_style_field_binds_a_library_variable_from_the_editor() {
+    let dir = std::env::temp_dir().join(format!("figcraft-style-library-var-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let (mut lib, library, file, frame_id, text_id) = library_type_files(&dir);
+    let mut s = Session::new();
+    s.execute("file.open", &json!({"path": file})).unwrap();
+    s.execute("select.set", &json!({"ids": [text_id]})).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    open_for_selection(&mut u.app, StyleSlot::Text, Some("Body"));
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    let left = editor_left(&mut u);
+    let size_row = text_at(&drawn_texts(&mut u), "Size").y;
+    click(&mut u, Pos2::new(left + W - 11.0, size_row));
+    assert!(crate::variable_ui::picker_open(&u.ctx), "the variable picker opens");
+    let texts = drawn_texts(&mut u);
+    let shown: Vec<&String> = texts.iter().map(|t| &t.0).collect();
+    // The library's variables, under its name, within the field's scopes.
+    assert!(texts.iter().any(|(t, _)| t.ends_with(" · Type")), "the library's collection is captioned: {shown:?}");
+    assert!(!texts.iter().any(|(t, _)| t == "Lib font" || t == "Lib color"), "other scopes and types aren't offered: {shown:?}");
+    click(&mut u, text_at(&texts, "Lib size"));
+    assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
+
+    let size_of = |s: &Session, id| s.doc().unwrap().node(id).unwrap().kind.text().unwrap().style.font_size;
+    let bound_copy = |s: &Session| -> Option<String> {
+        let doc = s.doc().unwrap();
+        let v = doc.style("Body")?.bound.get("fontSize")?;
+        figcraft_engine::library::is_remote_variable(doc, v).then(|| doc.variables.get_by_id(v).map(|x| x.name.clone())).flatten()
+    };
+    // Bound to a read-only linked copy; the style and its layer take the value.
+    assert_eq!(bound_copy(&u.app.session).as_deref(), Some("Lib size"));
+    assert_eq!(size_of(&u.app.session, text_id), 20.0);
+    // One undo step takes the binding and the copy back.
+    u.app.session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(bound_copy(&u.app.session), None);
+    assert!(u.app.session.doc().unwrap().variables.variables.is_empty(), "the copy goes with the binding");
+    u.app.session.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(bound_copy(&u.app.session).as_deref(), Some("Lib size"));
+
+    // A layer using the style resolves it in its mode.
+    let lid = u.app.session.doc().unwrap().libraries.enabled[0].id.clone();
+    u.app.session.execute("library.setVariableMode", &json!({"library": lid, "collection": "Type", "mode": "Large", "ids": [frame_id]})).unwrap();
+    assert_eq!(size_of(&u.app.session, text_id), 32.0);
+
+    // Saved and reopened, the binding stays; the library's update reaches the layer.
+    u.app.session.execute("file.save", &json!({})).unwrap();
+    let mut t = Session::new();
+    t.execute("file.open", &json!({"path": file})).unwrap();
+    assert_eq!(bound_copy(&t).as_deref(), Some("Lib size"));
+    assert_eq!(size_of(&t, text_id), 32.0);
+    lib.execute("variable.set", &json!({"variable": "Lib size", "mode": "Large", "value": 40})).unwrap();
+    lib.execute("library.publish", &json!({})).unwrap();
+    lib.execute("file.save", &json!({})).unwrap();
+    t.execute("library.acceptUpdates", &json!({})).unwrap();
+    assert_eq!(bound_copy(&t).as_deref(), Some("Lib size"), "the binding survives the update");
+    assert_eq!(size_of(&t, text_id), 40.0);
+    let _ = (std::fs::remove_dir_all(&dir), library);
+}
+
+/// The picker's 24 pt icon buttons paint their glyphs at 16 pt; a smaller button keeps a smaller one
+/// (#2238).
+#[test]
+fn style_picker_icon_buttons_paint_16pt() {
+    use crate::header_icon_size_tests::{painted_rects, paints_icon_at_button_size};
+    use crate::icons::Icon;
+    for icon in [Icon::Plus, Icon::Detach, Icon::ChevronLeft] {
+        let painted = painted_rects(None, |ui| {
+            menu_icon(ui, Rect::from_min_size(egui::pos2(20.0, 20.0), vec2(24.0, 24.0)), icon, "x", false);
+        });
+        assert!(paints_icon_at_button_size(&painted, icon), "{icon:?} is not 16 pt");
+    }
+}
+
+#[test]
+fn a_reopened_files_text_styles_picker_lists_its_librarys_styles_without_the_assets_tab() {
+    let dir = std::env::temp_dir().join(format!("figcraft-picker-library-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let (library, file) = (dir.join("ds.figcraft"), dir.join("site.figcraft"));
+    let mut publisher = Session::new();
+    publisher.execute("style.create", &json!({"type": "text", "name": "Display", "value": {"fontFamily": "Inter", "fontSize": 48}})).unwrap();
+    publisher.execute("library.publish", &json!({})).unwrap();
+    publisher.execute("file.saveAs", &json!({"path": library})).unwrap();
+    let mut site = Session::new();
+    site.execute("text.create", &json!({"text": "Hello", "x": 0, "y": 0})).unwrap();
+    site.execute("style.create", &json!({"type": "text", "name": "Body", "value": {"fontFamily": "Inter", "fontSize": 14}})).unwrap();
+    site.execute("library.add", &json!({"path": library})).unwrap();
+    site.execute("file.saveAs", &json!({"path": file})).unwrap();
+
+    let mut reopened = Session::new();
+    reopened.execute("file.open", &json!({"path": file})).unwrap();
+    let text = reopened.doc().unwrap().nodes().find(|n| matches!(n.kind, figcraft_doc::NodeKind::Text(_))).unwrap().id;
+    reopened.execute("select.set", &json!({"ids": [text]})).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(reopened);
+    open_for_selection(&mut u.app, StyleSlot::Text, None);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    let texts = drawn_texts(&mut u);
+    let _ = std::fs::remove_dir_all(&dir);
+    let (display, body) = ("48/Auto", "14/Auto");
+    let shows = |texts: &[(String, Pos2)], s: &str| texts.iter().any(|(t, _)| t == s);
+    assert!(shows(&texts, display) && shows(&texts, body), "every source by default: {:?}", texts.iter().map(|t| &t.0).collect::<Vec<_>>());
+
+    let choose = |u: &mut crate::layers_drag_tests::Ui, from: &str, to: &str| {
+        let at = text_at(&drawn_texts(u), from);
+        u.button(at, true);
+        u.button(at, false);
+        let texts = drawn_texts(u);
+        let item = texts.iter().rev().find(|(t, _)| t.trim_start_matches(['✓', ' ']) == to).unwrap_or_else(|| panic!("{to} in the menu")).1;
+        u.button(item, true);
+        u.button(item, false);
+        drawn_texts(u)
+    };
+    let texts = choose(&mut u, "All libraries", "This file");
+    assert!(shows(&texts, body) && !shows(&texts, display), "This file: its own styles only");
+    let texts = choose(&mut u, "This file", "Untitled");
+    assert!(shows(&texts, display) && !shows(&texts, body), "a library: its styles only");
+    assert!(u.app.ui.style_picker.is_some(), "choosing a source keeps the picker open");
+}
+
+#[test]
+fn a_library_that_cant_be_read_is_tried_again_only_after_the_refresh_interval() {
+    let mut s = Session::new();
+    s.doc_mut().unwrap().libraries_mut().enabled.push(figcraft_doc::LibraryLink {
+        id: "elsewhere".into(),
+        name: "Elsewhere".into(),
+        path: "file://server/share/ds.figcraft".into(),
+        relative: String::new(),
+        version: 0,
+    });
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    let checked = |u: &crate::layers_drag_tests::Ui| u.ctx.data(|d| d.get_temp::<f64>(Id::unique("asset_libraries_checked")));
+    u.frame(vec![]);
+    let first = checked(&u).expect("the first frame tries the library");
+    for _ in 0..10 {
+        u.frame(vec![]);
+    }
+    assert_eq!(checked(&u), Some(first), "a refused library doesn't make every frame read again");
+}
+
+/// A selected rectangle (a text layer for [`StyleSlot::Text`]) with `count` styles of `slot`'s
+/// kind, named "{folder}Style 00", "{folder}Style 01", …, and the one at `applied` linked to it.
+fn many_styles(slot: StyleSlot, folder: &str, count: usize, applied: Option<usize>) -> crate::layers_drag_tests::Ui {
+    let mut s = Session::new();
+    let id = if slot == StyleSlot::Text {
+        s.execute("text.create", &json!({"x": 0, "y": 0, "text": "Hello"})).unwrap()["id"].clone()
+    } else {
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone()
+    };
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    for i in 0..count {
+        let name = format!("{folder}Style {i:02}");
+        let q = if slot == StyleSlot::Text {
+            json!({"type": "text", "name": name, "from": id})
+        } else {
+            json!({"type": "paint", "name": name, "value": [{"type": "solid", "color": "#0D99FF"}]})
+        };
+        s.execute("style.create", &q).unwrap();
+    }
+    if let Some(i) = applied {
+        let mut q = json!({"ids": [id], "style": format!("{folder}Style {i:02}")});
+        if slot.paints() {
+            q["target"] = json!(slot.key());
+        }
+        s.execute("style.apply", &q).unwrap();
+    }
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    u
+}
+
+/// Open the picker for `slot` of the selection and let it settle (it lays out unseen first).
+fn open_settled(u: &mut crate::layers_drag_tests::Ui, slot: StyleSlot) {
+    open_for_selection(&mut u.app, slot, None);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+}
+
+/// The open picker's row (or tile) of the style `name`, and the bottom of the search field over
+/// its list, as `(row top, row bottom, list top)`.
+fn row_in_list(u: &mut crate::layers_drag_tests::Ui, name: &str) -> (f32, f32, f32) {
+    use egui::accesskit::Role;
+    let out = u.frame_output(vec![]);
+    let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    let row = nodes.iter().map(|(_, n)| n).find(|n| n.role() == Role::RadioButton && n.label() == Some(name));
+    let b = row.unwrap_or_else(|| panic!("no picker row {name:?}")).bounds().expect("row bounds");
+    let x = (b.x0 + b.x1) / 2.0;
+    // The search field is the text field across the list's width.
+    let search = nodes
+        .iter()
+        .map(|(_, n)| n)
+        .filter(|n| n.role() == Role::TextInput)
+        .filter_map(|n| n.bounds())
+        .find(|s| s.x0 <= x && x <= s.x1)
+        .expect("the search field over the list");
+    (b.y0 as f32, b.y1 as f32, search.y1 as f32)
+}
+
+/// Whether the open picker's row of the style `name` is marked as the one in use.
+fn marked(u: &mut crate::layers_drag_tests::Ui, name: &str) -> bool {
+    use egui::accesskit::{Role, Toggled};
+    let out = u.frame_output(vec![]);
+    let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    let row = nodes.iter().map(|(_, n)| n).find(|n| n.role() == Role::RadioButton && n.label() == Some(name));
+    row.unwrap_or_else(|| panic!("no picker row {name:?}")).toggled() == Some(Toggled::True)
+}
+
+/// The height of the list's viewport, under the search field.
+const LIST_H: f32 = 320.0;
+
+#[test]
+fn colour_and_text_style_pickers_open_with_the_applied_style_in_the_middle_of_the_list() {
+    for slot in [StyleSlot::Fill, StyleSlot::Stroke, StyleSlot::Text] {
+        for grid in [false, true] {
+            // Enough styles that the grid scrolls too.
+            let mut u = many_styles(slot, "", 160, Some(80));
+            u.app.ui.style_grid = grid;
+            open_settled(&mut u, slot);
+            let (top, bottom, list) = row_in_list(&mut u, "Style 80");
+            let middle = list + LIST_H / 2.0;
+            let off = (top + bottom) / 2.0 - middle;
+            assert!(off.abs() <= ROW_H, "{slot:?} grid={grid}: the applied style is centred in the list: {top}..{bottom}, list middle {middle}");
+            assert!(marked(&mut u, "Style 80"), "{slot:?} grid={grid}: and marked");
+        }
+    }
+}
+
+#[test]
+fn an_applied_style_near_either_end_shows_without_scrolling_past_the_list() {
+    for slot in [StyleSlot::Fill, StyleSlot::Text] {
+        // Near the top: the list can't scroll above its first row to centre it.
+        let mut u = many_styles(slot, "", 60, Some(1));
+        open_settled(&mut u, slot);
+        let (first, _, list) = row_in_list(&mut u, "Style 00");
+        let (top, bottom, _) = row_in_list(&mut u, "Style 01");
+        assert!(first >= list && first < list + ROW_H, "{slot:?}: the list starts at its first row ({first}, list top {list})");
+        assert!(top > list && bottom < list + LIST_H, "{slot:?}: the applied style is in view: {top}..{bottom}");
+        // Near the bottom: nor below its last.
+        let mut u = many_styles(slot, "", 60, Some(58));
+        open_settled(&mut u, slot);
+        let (_, last, list) = row_in_list(&mut u, "Style 59");
+        let (top, bottom, _) = row_in_list(&mut u, "Style 58");
+        assert!(
+            last > list + LIST_H - TEXT_ROW_H && last <= list + LIST_H + ROW_H,
+            "{slot:?}: the list ends at its last row ({last}, list top {list})"
+        );
+        assert!(top > list && bottom <= list + LIST_H + ROW_H, "{slot:?}: the applied style is in view: {top}..{bottom}");
+    }
+}
+
+#[test]
+fn with_no_style_applied_the_picker_opens_at_the_top_of_the_list() {
+    for slot in [StyleSlot::Fill, StyleSlot::Text] {
+        // Opened once at a style far down the list, closed, then opened with none applied.
+        let mut u = many_styles(slot, "", 60, Some(50));
+        open_settled(&mut u, slot);
+        let (top, _, list) = row_in_list(&mut u, "Style 50");
+        assert!(top > list && top < list + LIST_H, "{slot:?}: first opened at the applied style");
+        u.app.ui.style_picker = None;
+        u.frame(vec![]);
+        let ids = u.app.session.selection();
+        u.app.run("style.detach", json!({"ids": ids, "which": slot.key()}));
+        open_settled(&mut u, slot);
+        let (first, _, list) = row_in_list(&mut u, "Style 00");
+        assert!(first >= list && first < list + ROW_H, "{slot:?}: the list opens at its top, not where it was left ({first}, list top {list})");
+        assert!(!marked(&mut u, "Style 50"));
+    }
+}
+
+#[test]
+fn an_applied_style_in_a_collapsed_folder_opens_its_folder() {
+    let mut u = many_styles(StyleSlot::Fill, "Brand/", 60, Some(40));
+    u.app.ui.style_folds.insert("Brand".into());
+    open_settled(&mut u, StyleSlot::Fill);
+    assert!(!u.app.ui.style_folds.contains("Brand"), "the folder holding the applied style opens");
+    let (top, bottom, list) = row_in_list(&mut u, "Brand/Style 40");
+    assert!(top > list && bottom < list + LIST_H, "and the style is in view: {top}..{bottom}, list top {list}");
+}
+
+/// The marks (paths, meshes, lines and circles) one frame paints inside the style picker.
+fn picker_marks(u: &mut crate::layers_drag_tests::Ui) -> Vec<egui::Shape> {
+    fn walk(shape: &egui::Shape, area: Rect, out: &mut Vec<egui::Shape>) {
+        match shape {
+            egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, area, out)),
+            egui::Shape::Path(_) | egui::Shape::Mesh(_) | egui::Shape::LineSegment { .. } | egui::Shape::Circle(_)
+                if area.contains_rect(shape.visual_bounding_rect()) =>
+            {
+                out.push(shape.clone())
+            }
+            _ => {}
+        }
+    }
+    let shapes = u.frame_output(vec![]).shapes;
+    let area = u.ctx.memory(|m| m.area_rect(Id::unique("style_picker_area"))).expect("the picker shows");
+    let mut out = Vec::new();
+    shapes.iter().for_each(|c| walk(&c.shape, area, &mut out));
+    out
+}
+
+/// Asserts the applied colour style is checked in the grid view as in the list view, and that
+/// nothing is checked once the style is detached (#3112).
+#[test]
+fn the_applied_colour_style_is_checked_in_the_list_and_the_grid() {
+    let mut s = Session::new();
+    let r = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+    for (name, c) in [("Brand/Primary", "#0D99FF"), ("Brand/Accent", "#FFC700"), ("Danger", "#F24822")] {
+        s.execute("style.create", &json!({"type": "paint", "name": name, "value": [{"type": "solid", "color": c}]})).unwrap();
+    }
+    s.execute("style.apply", &json!({"ids": [r], "style": "Brand/Accent", "target": "fill"})).unwrap();
+    s.execute("select.set", &json!({"ids": [r]})).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    // The badge is the picker's only circle (its colour fades in with the popover).
+    let marks = |u: &mut crate::layers_drag_tests::Ui, grid: bool| {
+        u.app.ui.style_grid = grid;
+        open_for_selection(&mut u.app, StyleSlot::Fill, None);
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        let shapes = picker_marks(u);
+        let badges = shapes.iter().filter(|s| matches!(s, egui::Shape::Circle(_))).count();
+        (shapes.len(), badges)
+    };
+    let (list_on, _) = marks(&mut u, false);
+    let (grid_on, grid_badges) = marks(&mut u, true);
+    assert_eq!(grid_badges, 1, "the grid checks the applied swatch");
+    u.app.run("style.detach", json!({"ids": [r], "which": "fill"}));
+    let (list_off, _) = marks(&mut u, false);
+    let (grid_off, grid_badges_off) = marks(&mut u, true);
+    assert_eq!(grid_badges_off, 0, "nothing is checked without a style");
+    assert!(list_on > list_off, "the list checks the applied row: {list_on} marks, {list_off} after detaching");
+    assert!(grid_on > grid_off + 1, "the badge carries a check: {grid_on} marks, {grid_off} after detaching");
 }

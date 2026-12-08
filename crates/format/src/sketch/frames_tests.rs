@@ -366,28 +366,25 @@ fn glass_and_progressive_blurs() {
     assert_eq!((b.start_radius, b.radius), (48.0, 0.0));
 }
 
-/// Angled (2), inside-square (3) and inside-arc (4) corners make the rectangle a path of that outline.
+/// Angled (2), inside-square (3) and inside-arc (4) corners stay a rectangle with that corner
+/// style and its radii, so the corners can still be edited.
 #[test]
-fn cut_corners_become_paths() {
+fn cut_corners_stay_live() {
+    use figcraft_doc::geom::CornerStyle;
     let cut = |name: &str, style: i64| {
         let mut r = rect(name, 0.0, 0.0, 100.0, 80.0);
-        r["style"]["corners"] = json!({"_class": "MSImmutableStyleCorners", "radii": [10], "style": style, "smoothing": 0.6});
+        r["style"]["corners"] = json!({"_class": "MSImmutableStyleCorners", "radii": [10, 4], "style": style, "smoothing": 0.6});
         r
     };
-    let (doc, _) = open(vec![cut("Angled", 2), cut("Square", 3), cut("Arc", 4)]);
-    let net = |n: &str| match &node(&doc, n).kind {
-        NodeKind::Vector { network } => network.clone(),
-        other => panic!("{n}: {other:?}"),
-    };
-    let a = net("Angled");
-    assert_eq!(a.vertices.len(), 8);
-    assert!(a.vertices.iter().any(|v| (v.x, v.y) == (0.0, 10.0)) && a.vertices.iter().any(|v| (v.x, v.y) == (10.0, 0.0)));
-    let s = net("Square");
-    assert_eq!(s.vertices.len(), 12);
-    assert!(s.vertices.iter().any(|v| (v.x, v.y) == (10.0, 10.0)) && s.vertices.iter().any(|v| (v.x, v.y) == (90.0, 70.0)));
-    let arc = net("Arc");
-    assert_eq!(arc.vertices.len(), 8);
-    assert!(arc.segments.iter().any(|g| g.ta != (0.0, 0.0)), "the corners are arcs");
+    let (doc, _) = open(vec![cut("Angled", 2), cut("Square", 3), cut("Arc", 4), cut("Smooth", 1)]);
+    for (name, style) in
+        [("Angled", CornerStyle::Chamfer), ("Square", CornerStyle::Notch), ("Arc", CornerStyle::Concave), ("Smooth", CornerStyle::Round)]
+    {
+        let n = node(&doc, name);
+        assert!(matches!(n.kind, NodeKind::Rectangle), "{name}: {:?}", n.kind);
+        assert_eq!((n.corners.style, n.corners.radii), (style, [10.0, 4.0, 10.0, 4.0]), "{name}");
+    }
+    assert!(node(&doc, "Smooth").corners.smoothing > 0.0 && node(&doc, "Angled").corners.smoothing == 0.0);
 }
 
 /// Tints and colour overrides that aren't colours, and fills that aren't objects, are junk: left

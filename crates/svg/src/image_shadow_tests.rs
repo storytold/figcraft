@@ -22,7 +22,7 @@ fn scene(circle: bool, effect: EffectKind) -> (Document, NodeId) {
     // Image ids key the renderer's shared caches: fixtures running in parallel need ids of their own.
     let id = if circle { "svg-image-shadow-circle" } else { "svg-image-shadow-opaque" };
     let bytes = figcraft_render::encode_png(&pm).unwrap();
-    d.images.insert(id.into(), ImageData { bytes: std::sync::Arc::new(bytes), width: 100, height: 100 });
+    d.images.insert(id.into(), ImageData::new(std::sync::Arc::new(bytes), 100, 100));
     let n = d.create(p, NodeKind::Rectangle, "R", 10.0, 10.0, 100.0, 100.0).unwrap();
     let node = d.get_mut(n).unwrap();
     node.fills = vec![Paint::image(id, ImageScaleMode::Fill)];
@@ -56,4 +56,14 @@ fn a_transparent_images_inner_shadow_is_an_embedded_render() {
     let (d, n) = scene(false, EffectKind::InnerShadow(shadow()));
     let svg = export(&d, n);
     assert!(svg.contains("<pattern") && svg.contains("<mask"), "an opaque picture stays vector, shaded from its box: {svg}");
+}
+
+#[test]
+fn paints_of_one_image_embed_its_bytes_once() {
+    let (mut d, n) = scene(false, EffectKind::DropShadow(shadow()));
+    let node = d.get_mut(n).unwrap();
+    node.fills = vec![Paint::image("svg-image-shadow-opaque", ImageScaleMode::Fill); 3];
+    let svg = export(&d, n);
+    assert_eq!(svg.matches("<image id=").count(), 1, "{svg}");
+    assert_eq!(svg.matches("<pattern").count(), 3);
 }

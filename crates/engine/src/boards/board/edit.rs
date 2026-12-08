@@ -1,5 +1,5 @@
 use super::connectors::connector_of;
-use super::derived::ends_now;
+use super::derived::{ends_now, route_ends};
 use super::items::{add, add_text, shape_padding, text_of};
 use super::{
     Affine, AutoLayout, BTreeMap, BoardItem, BoardShape, Color, Connector, DocError, Document, End, INK, NodeId, NodeKind, Paint, Result, Routing,
@@ -83,13 +83,29 @@ pub(super) fn set_color(s: &mut Session, p: &Value) -> Result<Value> {
                 n.fills = vec![Paint::solid(color)];
                 n.strokes = vec![Paint::solid(line_shade(color))];
             }
+            BoardItem::Tape { .. } => {
+                if !super::tape::paint(doc, id, color)? {
+                    continue;
+                }
+            }
             BoardItem::Connector(_) | BoardItem::Ink => doc.get_mut(id)?.strokes = vec![Paint::solid(line_shade(color))],
-            BoardItem::Label { .. } | BoardItem::Stamp { .. } | BoardItem::Table => continue,
+            BoardItem::MindNode => {
+                let Some(text) = text_of(doc, id) else { continue };
+                let n = doc.get_mut(text)?;
+                // Characters coloured one by one follow the layer's colour.
+                crate::cmd::lists::take_character_fills(n);
+                n.fills = vec![Paint::solid(line_shade(color))];
+            }
+            BoardItem::Label { .. } | BoardItem::Stamp { .. } | BoardItem::Table | BoardItem::CodeBlock { .. } | BoardItem::Link { .. } => continue,
         }
         changed.push(id);
     }
+    for cell in crate::board_table::cells_of(doc, &ids) {
+        doc.get_mut(cell)?.fills = vec![Paint::solid(color)];
+        changed.push(cell);
+    }
     if changed.is_empty() {
-        return Err(bad(cmd, "select stickies, shapes, connectors or ink"));
+        return Err(bad(cmd, "select stickies, shapes, connectors, ink, tape, mind map nodes or table cells"));
     }
     Ok(json!({"ids": changed}))
 }
@@ -120,7 +136,7 @@ impl Restyle {
     /// Restyle board object `id` (`item`); whether anything about it changed.
     fn apply(&self, doc: &mut Document, id: NodeId, item: BoardItem) -> Result<bool> {
         let changed = match item {
-            BoardItem::Shape { shape } => match self.shape.filter(|n| *n != shape) {
+            BoardItem::Shape { shape, .. } => match self.shape.filter(|n| *n != shape) {
                 Some(new) => {
                     reshape(doc, id, new)?;
                     true
@@ -130,22 +146,26 @@ impl Restyle {
             BoardItem::Connector(ref c) => self.restyle_connector(doc, id, c.clone())?,
             _ => false,
         };
-        // Text sizes: shapes' and labels' text (stickies size theirs to fit).
+        // Text sizes: the text of stickies, shapes, labels and mind nodes (a sticky's note grows taller
+        // when its text no longer fits, by its auto layout).
         let sized = match (self.size, &item) {
-            (Some(size), BoardItem::Shape { .. } | BoardItem::Label { .. }) => resize_text(doc, id, size),
+            (Some(size), BoardItem::Sticky { .. } | BoardItem::Shape { .. } | BoardItem::Label { .. } | BoardItem::MindNode) => {
+                resize_text(doc, id, size)
+            }
             _ => false,
         };
         Ok(changed || sized)
     }
 
     fn restyle_connector(&self, doc: &mut Document, id: NodeId, mut c: Connector) -> Result<bool> {
-        let n = doc.get_mut(id)?;
         if let Some(r) = self.routing {
-            // A path shaped by hand is for the style it was shaped in.
-            c.path = c.path.filter(|_| c.routing == r);
+            // A path shaped by hand keeps its bend in the new style (#2642).
+            let ends = route_ends(doc, &c);
+            c.path = c.path.zip(ends).and_then(|(p, (from, to))| figcraft_doc::restyled(from, to, &p, r));
             c.routing = r;
-            n.board = Some(BoardItem::Connector(c));
+            doc.get_mut(id)?.board = Some(BoardItem::Connector(c));
         }
+        let n = doc.get_mut(id)?;
         if let Some(cap) = self.start {
             n.stroke.cap_start = cap;
         }
@@ -159,7 +179,9 @@ impl Restyle {
 /// Shape with text `id` takes outline `new` (its text room too).
 fn reshape(doc: &mut Document, id: NodeId, new: BoardShape) -> Result<()> {
     let n = doc.get_mut(id)?;
-    n.board = Some(BoardItem::Shape { shape: new });
+    if let Some(BoardItem::Shape { shape, .. }) = n.board.as_mut() {
+        *shape = new;
+    }
     n.name = new.label().into();
     let (w, h) = (n.width, n.height);
     if let Some(l) = n.layout.as_mut() {
@@ -168,7 +190,7 @@ fn reshape(doc: &mut Document, id: NodeId, new: BoardShape) -> Result<()> {
     if let Some(o) = doc.get(id)?.children.first().copied()
         && let Some(on) = doc.node_mut(o)
     {
-        on.kind = NodeKind::Vector { network: VectorNetwork::from_path(&new.path(w, h)) };
+        on.kind = NodeKind::Vector { network: VectorNetwork::from_path(&new.path(w, h)).into() };
         (on.width, on.height, on.transform) = (w, h, Affine::IDENTITY);
     }
     Ok(())
@@ -191,15 +213,39 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
     let restyle = Restyle::of(cmd, p)?;
     let doc = s.doc_mut()?;
     let mut changed = Vec::new();
+    let mut sticky_sized = false;
     for (id, item) in items(doc, &ids) {
+        let sticky = matches!(item, BoardItem::Sticky { .. });
         if restyle.apply(doc, id, item)? {
             changed.push(id);
+            sticky_sized |= sticky && restyle.size.is_some();
         }
     }
     if changed.is_empty() {
-        return Err(bad(cmd, "nothing selected takes these (shapes with text, connectors, labels)"));
+        return Err(bad(cmd, "nothing selected takes these (stickies, shapes with text, connectors, labels)"));
+    }
+    if let (true, Some(size)) = (sticky_sized, restyle.size) {
+        s.tool.board.sticky_size = size;
     }
     Ok(json!({"ids": changed}))
+}
+
+/// `board.fitShape`: shapes with text made shorter than their text grow to fit it again (the
+/// normalize pass fits them, as when they were typed in).
+pub(super) fn fit_shapes(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "board.fitShape";
+    require(s, cmd)?;
+    let ids = req_targets(cmd, s, p)?;
+    let doc = s.doc_mut()?;
+    if let Some(other) = ids.iter().find(|i| !doc.node(**i).is_some_and(|n| matches!(n.board, Some(BoardItem::Shape { .. })))) {
+        return Err(bad(cmd, format!("{other} isn't a shape with text")));
+    }
+    for &id in &ids {
+        if let Some(BoardItem::Shape { fit, .. }) = doc.get_mut(id)?.board.as_mut() {
+            fit.short = false;
+        }
+    }
+    Ok(json!({"ids": ids}))
 }
 
 pub(super) fn set_font_size(td: &mut TextData, size: f64) {

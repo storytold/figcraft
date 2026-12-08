@@ -128,3 +128,115 @@ fn a_press_drags_only_past_the_threshold_in_screen_pixels() {
         assert_eq!(origin(&s, r).2 != 200.0, resizes, "resize by {by}");
     }
 }
+
+/// A double-click with Alt held throughout, as the canvas sends it.
+fn alt_double_click(s: &mut Session, x: f64, y: f64, zoom: f64) {
+    for kind in [PointerKind::Down, PointerKind::Up, PointerKind::Down, PointerKind::DoubleClick] {
+        let mut ev = PointerEvent::at(kind, x, y, zoom);
+        ev.alt = true;
+        s.pointer(&ev).unwrap();
+    }
+}
+
+/// "Tip: Double-click the vertical or horizontal edge of an auto layout object's bounding box to
+/// set it to Hug contents." and "Hold ⌥ Option or Alt and double-click the vertical or horizontal
+/// edge of an auto layout object's bounding box to set it to Fill container." (Guide to auto
+/// layout): a vertical edge sizes the width, a horizontal one the height; a layer auto layout
+/// doesn't size keeps the double-click's old meaning.
+#[test]
+fn a_double_click_on_an_auto_layout_edge_hugs_and_with_alt_fills() {
+    use figcraft_doc::Sizing;
+    let mut s = Session::new();
+    let f = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 400, "height": 100}))["id"]).unwrap();
+    ex(&mut s, "node.set", json!({"id": f, "props": {"layout": "horizontal", "padding": 0, "gap": 0}}));
+    let c =
+        id_of(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 40, "parent": f, "props": {"fill": "#FF0000"}}))["id"])
+            .unwrap();
+    let sizing = |s: &Session, id: NodeId| {
+        let cl = &s.doc().unwrap().node(id).unwrap().child_layout;
+        (cl.sizing_h, cl.sizing_v)
+    };
+    let size = |s: &Session, id: NodeId| {
+        let n = s.doc().unwrap().node(id).unwrap();
+        (n.width, n.height)
+    };
+    ex(&mut s, "select.set", json!({"ids": [f]}));
+    assert_eq!((sizing(&s, f), size(&s, f)), ((Sizing::Fixed, Sizing::Fixed), (400.0, 100.0)));
+    // The frame's right edge: Hug contents horizontally, and the frame shrinks onto its child.
+    double_click(&mut s, 400.0, 50.0, 0.0, 1.0);
+    assert_eq!(sizing(&s, f), (Sizing::Hug, Sizing::Fixed));
+    assert_eq!(size(&s, f), (100.0, 100.0));
+    assert_eq!(s.selection(), [f], "still selected, not entered");
+    s.undo().unwrap();
+    assert_eq!((sizing(&s, f), size(&s, f)), ((Sizing::Fixed, Sizing::Fixed), (400.0, 100.0)), "one undo step");
+    // Its bottom edge: Hug contents vertically.
+    double_click(&mut s, 200.0, 100.0, 0.0, 1.0);
+    assert_eq!(sizing(&s, f), (Sizing::Fixed, Sizing::Hug));
+    assert_eq!(size(&s, f), (400.0, 40.0));
+    // Alt on the child's right edge: Fill container horizontally, and the child takes the width.
+    ex(&mut s, "select.set", json!({"ids": [c]}));
+    alt_double_click(&mut s, 100.0, 20.0, 1.0);
+    assert_eq!(sizing(&s, c), (Sizing::Fill, Sizing::Fixed));
+    assert_eq!(size(&s, c), (400.0, 40.0));
+    // Without Alt the child, no auto layout frame itself, keeps the old meaning (a frame's
+    // double-click: nothing to enter here), and a plain rectangle's edge still edits its points.
+    double_click(&mut s, 400.0, 20.0, 0.0, 1.0);
+    assert_eq!(sizing(&s, c), (Sizing::Fill, Sizing::Fixed));
+    // A text child of the frame: Alt+double-click on its edge sets Fill like any child's, and a
+    // plain double-click on its side edge sets it to Auto width (a_double_click_on_a_text_side_edge_sets_auto_width).
+    let x = id_of(&ex(&mut s, "text.create", json!({"text": "Hi", "x": 0, "y": 0, "parent": f, "props": {"fontSize": 16}}))["id"]).unwrap();
+    ex(&mut s, "node.set", json!({"id": x, "props": {"textAutoResize": "none", "width": 60, "height": 20}}));
+    ex(&mut s, "select.set", json!({"ids": [x]}));
+    let b = s.doc().unwrap().world_bounds(x).unwrap();
+    alt_double_click(&mut s, b.x1, (b.y0 + b.y1) / 2.0, 1.0);
+    assert_eq!(sizing(&s, x), (Sizing::Fill, Sizing::Fixed), "a text child fills too");
+    // A plain double-click on the filling text's side edge: Auto width hugs its text, so the
+    // parent stops stretching it, and one undo fills again.
+    let filled = size(&s, x);
+    let b = s.doc().unwrap().world_bounds(x).unwrap();
+    double_click(&mut s, b.x1 - 1.0, (b.y0 + b.y1) / 2.0, 0.0, 1.0);
+    assert_eq!(sizing(&s, x), (Sizing::Hug, Sizing::Hug), "a filling text hugs");
+    assert!(size(&s, x).0 < filled.0, "the text shrinks onto its contents");
+    assert_eq!(editing(&s), None, "not entered");
+    s.undo().unwrap();
+    assert_eq!(sizing(&s, x), (Sizing::Fill, Sizing::Fixed), "one undo fills again");
+    assert_eq!(size(&s, x), filled);
+    let r = id_of(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 300, "width": 100, "height": 100}))["id"]).unwrap();
+    ex(&mut s, "select.set", json!({"ids": [r]}));
+    double_click(&mut s, 99.0, 350.0, 0.0, 1.0);
+    assert_eq!(sizing(&s, r), (Sizing::Fixed, Sizing::Fixed));
+    assert!(s.ds().unwrap().vector_edit.is_some(), "a shape's double-click still edits its points");
+}
+
+/// A double-click on a fixed-width text layer's left or right edge sets it back to Auto width, in
+/// one undo step; inside the text, or on an Auto width one, it still enters the text.
+#[test]
+fn a_double_click_on_a_text_side_edge_sets_auto_width() {
+    use figcraft_doc::TextAutoResize;
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let t = id_of(&ex(&mut s, "text.create", json!({"text": "Hi", "x": 0, "y": 0, "props": {"fontSize": 16}}))["id"]).unwrap();
+    let mode = |s: &Session| s.doc().unwrap().node(t).unwrap().kind.text().unwrap().auto_resize;
+    for (fixed, right) in [("height", true), ("none", false)] {
+        ex(&mut s, "node.set", json!({"id": t, "props": {"textAutoResize": fixed, "width": 300}}));
+        ex(&mut s, "select.set", json!({"ids": [t]}));
+        let (x, y, w, h) = origin(&s, t);
+        // On the edge handle, a pixel in (the hit test's reach).
+        double_click(&mut s, if right { x + w - 1.0 } else { x + 1.0 }, y + h / 2.0, 0.0, 1.0);
+        assert_eq!(mode(&s), TextAutoResize::WidthAndHeight, "{fixed}");
+        assert!(origin(&s, t).2 < w, "the box shrinks onto the text ({fixed})");
+        assert_eq!(editing(&s), None, "not entered ({fixed})");
+        s.undo().unwrap();
+        assert_ne!(mode(&s), TextAutoResize::WidthAndHeight, "one undo step ({fixed})");
+        assert_eq!(origin(&s, t).2, w);
+    }
+    // Inside the fixed-width box, away from the edges: edit it.
+    let (x, y, w, h) = origin(&s, t);
+    double_click(&mut s, x + w / 2.0, y + h / 2.0, 0.0, 1.0);
+    assert_eq!(editing(&s), Some(t));
+    // While editing, a double-click by the side edge selects a word and keeps the width.
+    let fixed = mode(&s);
+    double_click(&mut s, x + w - 1.0, y + h / 2.0, 0.0, 1.0);
+    assert_eq!((editing(&s), mode(&s)), (Some(t), fixed), "editing keeps its mode");
+    crate::textedit::end(&mut s).unwrap();
+}

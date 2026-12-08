@@ -5,7 +5,7 @@ use figcraft_collab::Replica;
 use figcraft_collab::message::Access;
 use figcraft_doc::Document;
 
-use crate::cli::{self, Cli, Command, Sort, date, parse};
+use crate::cli::{self, Cli, Command, Sort, date, parse, parse_env};
 use crate::config::Config;
 use crate::store::Store;
 use crate::test_util::{TempDir, config};
@@ -37,6 +37,10 @@ fn parsing() {
         Command::CreateLink { file: "f1".into(), access: Access::View, label: "Client".into() }
     );
     assert_eq!(parse(&args(&["files"])).unwrap().command, Command::Files { sort: Sort::Id });
+    assert_eq!(
+        parse(&args(&["files", "add", "d.figcraft", "--name", "Home"])).unwrap().command,
+        Command::AddFile { path: "d.figcraft".into(), name: Some("Home".into()) }
+    );
     assert_eq!(parse(&args(&["key", "--rotate"])).unwrap().command, Command::Key { rotate: true });
     assert_eq!(parse(&args(&["-h"])).unwrap().command, Command::Help);
     for bad in
@@ -100,8 +104,81 @@ fn managing_through_the_running_server() {
 }
 
 #[test]
+fn adding_a_file_from_disk() {
+    let dir = TempDir::new("cli-add");
+    let design = dir.path().join("Landing page.figcraft");
+    figcraft_format::save_file(&Document::new("Landing"), &design, None).unwrap();
+    let add = |name: Option<&str>| run(dir.path(), Command::AddFile { path: design.clone(), name: name.map(str::to_string) });
+    // On the directory: named after the file.
+    let out = add(None).unwrap();
+    assert!(out.contains("Landing page") && out.contains("New edit link") && out.contains("New view link"), "{out}");
+    // Through the running server, with the name given.
+    let mut server = crate::start(&config(dir.path())).unwrap();
+    let out = add(Some("Pricing")).unwrap();
+    assert!(out.contains(&format!("host={}", server.addr())), "links name the running server: {out}");
+    let list = run(dir.path(), Command::Files { sort: Sort::Id }).unwrap();
+    assert!(list.contains("Landing page") && list.contains("Pricing"), "{list}");
+    server.stop();
+    // Not a design: refused, nothing kept.
+    std::fs::write(&design, b"not a design").unwrap();
+    assert!(add(None).unwrap_err().contains("can't open"));
+    assert_eq!(run(dir.path(), Command::Files { sort: Sort::Id }).unwrap().lines().count(), 3, "a header and two files");
+}
+
+#[test]
 fn dates() {
     assert_eq!(date(0), "1970-01-01 00:00 UTC");
     assert_eq!(date(951_782_400), "2000-02-29 00:00 UTC");
     assert_eq!(date(1_791_986_580), "2026-10-14 14:03 UTC");
+}
+
+#[test]
+fn the_environment_overrides_the_config_file_and_flags_override_it() {
+    let dir = TempDir::new("env");
+    let file = dir.path().join("server.toml");
+    std::fs::write(&file, "listen = \"127.0.0.1:1\"\npublic_url = \"wss://file.example.com/\"\nmax_files = 5\n").unwrap();
+    let file = file.to_str().unwrap();
+    let env = |name: &str| {
+        let value = match name {
+            "FIGCRAFT_SERVER_LISTEN" => "0.0.0.0:47900",
+            "FIGCRAFT_SERVER_PUBLIC_URL" => "wss://env.example.com/",
+            "FIGCRAFT_SERVER_TRUSTED_PROXY" => "10.0.0.1",
+            "FIGCRAFT_SERVER_MAX_FILE_MB" => "8",
+            "FIGCRAFT_SERVER_OPEN_PUBLISH" => "true",
+            "FIGCRAFT_SERVER_IDLE_DAYS" => "0.5",
+            // Another program's variable with the same prefix is left alone.
+            "FIGCRAFT_SERVER_KEY" => "not a setting",
+            _ => return None,
+        };
+        Some(value.to_string())
+    };
+    let c = parse_env(&args(&["--config", file]), env).unwrap().config;
+    assert_eq!((c.listen.as_str(), c.public_url.as_deref()), ("0.0.0.0:47900", Some("wss://env.example.com/")));
+    assert_eq!((c.trusted_proxy.as_deref(), c.max_file_mb, c.open_publish), (Some("10.0.0.1"), Some(8), true));
+    assert!(c.idle_days < 1.0);
+    assert_eq!(c.max_files, 5, "a key without its variable keeps the file's value");
+    assert!(c.check().is_ok());
+    let c = parse_env(&args(&["--config", file, "--listen", "127.0.0.1:2"]), env).unwrap().config;
+    assert_eq!(c.listen, "127.0.0.1:2", "flags win");
+    // Empty counts as unset.
+    let c = parse_env(&args(&["--config", file]), |name| (name == "FIGCRAFT_SERVER_LISTEN").then(|| " ".to_string())).unwrap().config;
+    assert_eq!(c.listen, "127.0.0.1:1");
+    // A value that isn't one is an error naming the variable.
+    let bad = |name: &str| (name == "FIGCRAFT_SERVER_MAX_FILES").then(|| "many".to_string());
+    let e = parse_env(&args(&[]), bad).unwrap_err();
+    assert!(e.contains("FIGCRAFT_SERVER_MAX_FILES"), "{e}");
+    // Help and version still answer.
+    assert_eq!(parse_env(&args(&["--help"]), bad).unwrap().command, Command::Help);
+    assert_eq!(parse_env(&args(&["--version"]), bad).unwrap().command, Command::Version);
+}
+
+#[test]
+fn healthcheck_needs_a_server_answering() {
+    let dir = TempDir::new("healthcheck");
+    let mut server = crate::start(&config(dir.path())).unwrap();
+    let cfg = Config { listen: server.addr().to_string(), ..config(dir.path()) };
+    let check = || cli::run(&Cli { config: cfg.clone(), command: Command::Healthcheck });
+    assert!(check().is_ok());
+    server.stop();
+    assert!(check().is_err());
 }

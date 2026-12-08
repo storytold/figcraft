@@ -105,7 +105,7 @@ impl Exporter<'_> {
         // Blurs, shadows and texture reach beyond the painted bounds.
         let Some(view) = figcraft_render::raster_bounds(doc, id).and_then(|b| self.raster_view(b)) else { return };
         // Its backdrop effects are placed separately (see `backdrop`).
-        let Some(pix) = figcraft_render::render_alone(doc, id, &view, Alone::WithEffects) else { return };
+        let Some(pix) = figcraft_render::render_alone(doc, id, &view, Alone::WithEffects, self.masking > self.mask_scope) else { return };
         // The renderer applied opacity; the blend mode applies against the PDF backdrop.
         self.place_raster(s, &Raster::new(&pix, Self::view_rect(&view), self.ink()), 1.0, n.blend);
     }
@@ -129,7 +129,10 @@ impl Exporter<'_> {
     /// The drop and inner shadows of node `id`, as images (the renderer's own shadows).
     pub(crate) fn shadows(&mut self, id: NodeId) -> Option<Shadows> {
         let doc = self.doc;
+        // As the renderer draws them: an unclipped frame's without their spread.
         let n = doc.node(id)?;
+        let cast = n.without_ignored_spread();
+        let n = cast.as_deref().unwrap_or(n);
         let world = doc.world_transform(id);
         let sc = world.determinant().abs().sqrt();
         let sc = if sc.is_finite() && sc > 0.0 { sc } else { 1.0 };
@@ -151,7 +154,7 @@ impl Exporter<'_> {
         let view = self.raster_view(b)?;
         let rect = Self::view_rect(&view);
         let (w, h) = (view.width, view.height);
-        let layer = figcraft_render::render_alone(doc, id, &view, Alone::Plain)?;
+        let layer = figcraft_render::render_alone(doc, id, &view, Alone::Plain, self.masking > self.mask_scope)?;
         let xf = view.transform() * world;
         let caster = shadow::Caster::new(doc, n, &layer, xf, view.scale);
         let shape = figcraft_render::node_outline(doc, n);

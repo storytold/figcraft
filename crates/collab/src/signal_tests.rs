@@ -83,6 +83,21 @@ fn signals_are_cleaned_and_unknown_ones_dropped() {
 }
 
 #[test]
+fn emotes_pass_on_only_when_they_read_as_a_kind_and_a_finite_point() {
+    let mut s = server();
+    let (a, _) = s.join(hello(&client_version())).unwrap();
+    let (b, _) = s.join(hello(&client_version())).unwrap();
+    let heart = Signal::emote("heart", figcraft_doc::NodeId(7), 12.5, -40.0);
+    let got = signals(&s.receive(a, ClientMsg::Signal(heart.clone())), b);
+    assert_eq!(got, vec![(a, heart)]);
+    assert_eq!(got[0].1.emote_of(), Some(("heart", figcraft_doc::NodeId(7), 12.5, -40.0)));
+    let emote = |text: &str| Signal { kind: Signal::EMOTE.into(), text: text.into() };
+    for junk in [emote("heart 7 NaN 0"), emote("heart 7 1 inf"), emote("he<3 7 1 1"), emote("heart 7 1"), emote("heart 7 1 1 1"), emote("")] {
+        assert!(s.receive(a, ClientMsg::Signal(junk.clone())).is_empty(), "{junk:?}");
+    }
+}
+
+#[test]
 fn a_newcomer_learns_who_spotlights() {
     let mut s = server();
     let (a, _) = s.join(hello(&client_version())).unwrap();

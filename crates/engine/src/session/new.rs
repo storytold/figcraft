@@ -13,10 +13,12 @@ impl Session {
         Self {
             docs: Vec::new(),
             active: 0,
+            document_selection_revision: 0,
             clipboard: Clipboard::default(),
+            default_props: Default::default(),
             prefs: Prefs::default(),
             prefs_unsaved: false,
-            tool: tools::ToolState::default(),
+            tool: tools::ToolState { scale_anchor: (1, 1), ..tools::ToolState::default() },
             ui_requests: Vec::new(),
             ui_dark: None,
             journal: Vec::new(),
@@ -29,10 +31,14 @@ impl Session {
             plugins: plugins::Runtime::default(),
             live: live::Lives::default(),
             background: background::Background::default(),
+            restore: crate::restore::State::default(),
             events: Arc::new(events::EventLog::default()),
             pending_events: Vec::new(),
+            save_gates: Vec::new(),
             agent: None,
             agent_presence: None,
+            return_point: None,
+            agent_follow: None,
         }
     }
 

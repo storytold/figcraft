@@ -101,6 +101,72 @@ fn only_authors_edit_and_delete_their_messages() {
 }
 
 #[test]
+fn a_renamed_person_sees_you_threads_as_mine_but_changes_nothing_under_you() {
+    // A shared file's "You" messages may be anyone's: the file can't say which "You" wrote them.
+    // Renaming from the default (the normal `pref.userName` path) keeps them in Mine, and nothing
+    // more: edits, deletes, reactions and read marks act under the real name only.
+    let mut s = Session::new();
+    let c = add(&mut s, 0.0, 0.0, "First", "You");
+    s.execute("comment.reply", &json!({"id": c, "text": "A reply"})).unwrap();
+    s.execute("comment.react", &json!({"id": c, "emoji": "👍"})).unwrap();
+    s.execute("pref.userName", &json!({"name": "Ada"})).unwrap();
+    assert!(s.prefs.was_default_name);
+    assert_eq!(list(&mut s, json!({"page": "all", "filter": "mine"})), vec![c], "still Mine");
+
+    assert!(s.execute("comment.edit", &json!({"id": c, "text": "No"})).is_err());
+    assert!(s.execute("comment.edit", &json!({"id": c, "reply": 0, "text": "No"})).is_err());
+    assert!(s.execute("comment.delete", &json!({"id": c, "reply": 0})).is_err());
+    assert!(s.execute("comment.delete", &json!({"id": c})).is_err());
+    assert_eq!(comment(&s, c).first.text, "First");
+
+    // A toggle adds Ada's reaction and leaves the one signed "You".
+    assert_eq!(s.execute("comment.react", &json!({"id": c, "emoji": "👍"})).unwrap()["on"], true);
+    assert_eq!(comment(&s, c).first.reactions[0].users, ["You", "Ada"]);
+    // Marking unread for Ada leaves the "You" reader alone.
+    s.execute("comment.markRead", &json!({"id": c})).unwrap();
+    s.execute("comment.markRead", &json!({"id": c, "read": false})).unwrap();
+    assert!(!comment(&s, c).is_unread("You"));
+}
+
+#[test]
+fn a_thread_mentioning_you_stays_mine_after_the_rename() {
+    let mut s = Session::new();
+    let c = add(&mut s, 0.0, 0.0, "Can @You check this?", "Sam");
+    s.execute("pref.userName", &json!({"name": "Ada"})).unwrap();
+    assert_eq!(list(&mut s, json!({"page": "all", "filter": "mine"})), [c], "@You still names the renamed person");
+    assert!(list(&mut s, json!({"page": "all", "filter": "mine", "author": "Lee"})).is_empty(), "nobody else is @You");
+}
+
+#[test]
+fn an_at_you_mention_reports_the_renamed_person_as_you() {
+    let mut s = Session::new();
+    let c = add(&mut s, 0.0, 0.0, "Can @You check this?", "You");
+    s.execute("pref.userName", &json!({"name": "Ada"})).unwrap();
+    let listed = s.execute("comment.list", &json!({"page": "all"})).unwrap();
+    assert_eq!(listed["comments"][0]["mentions"][0]["you"], true, "comment.list: @You is the renamed person");
+    let prompt = s.execute("comment.prompt", &json!({"ids": [c]})).unwrap();
+    assert_eq!(prompt["comments"][0]["mentions"][0]["you"], true, "comment.prompt: the same");
+    let other = s.execute("comment.list", &json!({"page": "all", "author": "Lee"})).unwrap();
+    assert_eq!(other["comments"][0]["mentions"][0]["you"], false, "nobody else is @You");
+}
+
+#[test]
+fn a_profile_that_always_had_a_name_has_no_claim_on_you_messages() {
+    // Opening a shared file whose comments were signed with the default: someone who never signed
+    // as "You" in this profile doesn't see them as theirs (nor edits or deletes them).
+    let mut s = Session::new();
+    let c = add(&mut s, 0.0, 0.0, "Can @You check this?", "You");
+    s.prefs.user_name = "Grace".into();
+    assert!(!s.prefs.was_default_name);
+    assert!(list(&mut s, json!({"page": "all", "filter": "mine"})).is_empty(), "not Mine");
+    assert!(s.execute("comment.edit", &json!({"id": c, "text": "No"})).is_err());
+    assert!(s.execute("comment.delete", &json!({"id": c})).is_err());
+    // A later rename keeps it that way: the profile still never was the default.
+    s.execute("pref.userName", &json!({"name": "Grace Hopper"})).unwrap();
+    assert!(s.execute("comment.edit", &json!({"id": c, "text": "No"})).is_err());
+}
+
+#[test]
 fn reactions_toggle_per_person() {
     let mut s = Session::new();
     let c = add(&mut s, 0.0, 0.0, "Ship it?", "You");
@@ -271,6 +337,21 @@ fn links_open_and_zoom_to_a_thread() {
     let z = s.execute("comment.zoom", &json!({"ids": [c, d]})).unwrap()["zoom"].as_f64().unwrap();
     assert!(z >= 0.2);
     assert!(s.execute("comment.zoom", &json!({"ids": [12345]})).is_err());
+}
+
+#[test]
+fn zoom_to_spread_out_comments_keeps_both_pins_in_view() {
+    let mut s = Session::new();
+    let a = add(&mut s, 0.0, 0.0, "Left", "Sam");
+    let b = add(&mut s, 800.0, 0.0, "Right", "Sam");
+    s.execute("view.set", &json!({"zoom": 1, "cx": 400, "cy": 0, "vw": 1200, "vh": 800})).unwrap();
+
+    s.execute("comment.zoom", &json!({"ids": [a, b]})).unwrap();
+
+    let v = &s.ds().unwrap().view;
+    let (left, _) = v.origin();
+    let right = left + v.vw / v.zoom;
+    assert!(left <= 0.0 && right >= 800.0, "both pins should fit in the visible range {left}..{right}");
 }
 
 #[test]

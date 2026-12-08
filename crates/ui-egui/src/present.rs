@@ -42,18 +42,25 @@ use crate::widgets;
 
 mod actions;
 mod chrome;
+mod detail;
 mod device;
 mod draw;
 mod input;
 mod layout;
+mod media;
 mod navigate;
 mod player;
 mod scroll;
 mod transition;
 
 #[cfg(test)]
+mod picture_tests;
+
+#[cfg(test)]
 use chrome::choose_device;
-pub use chrome::{Pane, PresentTab, pane_id, show, show_pane};
+pub use chrome::{Pane, PresentTab, PresentWindow, open_window, pane_id, show, show_pane, show_window};
+#[cfg(test)]
+pub(crate) use chrome::{own_title_bar, pane_captions, pane_title_bar, pane_window};
 pub use layout::Place;
 #[cfg(test)]
 use layout::{FULL, layout};
@@ -108,6 +115,13 @@ struct FrameTex {
     tex: egui::TextureHandle,
     /// Page-space rect the texture covers.
     bounds: figcraft_geom::Rect,
+    /// The document a whole-frame texture was drawn from: a later revision that draws the frame the
+    /// same way keeps the texture ([`same_picture`]). None for a detail.
+    doc: Option<Arc<Document>>,
+    /// The text layout generation the texture was drawn with (see [`layout_generation`]).
+    fonts: u64,
+    /// The presenter's texture counter when the texture was last drawn or kept (see [`Presenter::evict_textures`]).
+    used: u64,
 }
 
 /// A transition in progress from a captured state to the current one.
@@ -122,6 +136,8 @@ struct Anim {
     /// Started by a drag: while the pointer stays down the transition follows it (where the drag
     /// began, the unit vector it moves along and the distance that completes it, screen points).
     follow: Option<(Pos2, Vec2, f32)>,
+    /// A frame of it has been drawn (a Smart Animate's clock starts once its first frame is ready).
+    shown: bool,
 }
 
 /// What a wheel or drag scrolls: a frame with overflow (offsets in page units), or the whole view
@@ -216,11 +232,14 @@ pub struct PresentView {
     pub hotspot_hints: bool,
     /// A panel beside the prototype shows the Inspect properties of the layer under the pointer.
     pub inspect: bool,
+    /// Hide UI: the bar above the prototype and the navigation bar under it are gone, so the
+    /// prototype shows alone (Cmd/Ctrl+\, the editor's Show/Hide UI key, brings them back).
+    pub hide_ui: bool,
 }
 
 impl Default for PresentView {
     fn default() -> Self {
-        Self { scale: PresentScale::Fit, device_frame: true, comments: false, hotspot_hints: true, inspect: false }
+        Self { scale: PresentScale::Fit, device_frame: true, comments: false, hotspot_hints: true, inspect: false, hide_ui: false }
     }
 }
 
@@ -245,6 +264,12 @@ struct Snapshot {
     overlays: Vec<OverlayState>,
     history: Vec<Visit>,
     scroll: HashMap<NodeId, (f64, f64)>,
+    /// When each instance last changed variant: a temporary change that reverts restores it, so
+    /// the variant shown again keeps its After delay deadline.
+    swapped: HashMap<NodeId, f64>,
+    /// The After delays that had fired: a temporary variant change clears the swapped instance's,
+    /// and the revert puts them back so a delay that already ran doesn't run again.
+    delays_fired: HashSet<(NodeId, usize)>,
 }
 
 /// A "while hovering / while pressing" state that reverts when the pointer leaves / lifts.
@@ -281,15 +306,49 @@ pub struct Presenter {
     scroll_anim: Option<ScrollAnim>,
     anim: Option<Anim>,
     anim_tex: Option<egui::TextureHandle>,
+    /// The fraction of the device resolution smart-animate frames are rendered at, so a heavy
+    /// frame still renders within [`draw::ANIM_FRAME_MS`] and the motion keeps its in-between
+    /// frames (see [`draw::next_anim_detail`]). Kept from one transition to the next.
+    anim_detail: f64,
+    /// Tests: the milliseconds a smart-animate frame takes at a resolution, in place of the
+    /// measured time.
+    #[cfg(test)]
+    anim_cost: Option<fn(f64) -> f64>,
+    /// Tests: every image the player uploads to draw, in order: a smart-animate frame (None) or a
+    /// screen's texture.
+    #[cfg(test)]
+    uploaded: Vec<(Option<NodeId>, egui::ColorImage)>,
     temp: Option<Temp>,
     textures: HashMap<NodeId, FrameTex>,
+    /// Counts the whole-frame textures drawn or kept, for the least recently used to be let go.
+    texture_tick: u64,
+    /// The part of the presented frame in view, drawn at device scale over the (capped) whole-frame
+    /// texture; `bounds` is the page area it covers.
+    detail: Option<(NodeId, FrameTex)>,
+    /// The last detail asked of `detail_worker`. Until it arrives the capped texture shows (or the
+    /// last detail at that scale still covering the view).
+    detail_asked: Option<detail::Asked>,
+    detail_worker: Option<detail::DetailWorker>,
+    /// The page area in view and the pixel scale it was drawn at last frame: a change is motion,
+    /// which the detail waits out.
+    last_view: Option<(figcraft_geom::Rect, f64)>,
     /// Small current-screen preview in the full-window bar, cached until its content changes.
     bar_thumb: Option<(NodeId, usize, egui::TextureHandle)>,
     arrived: f64,
     delays_fired: HashSet<(NodeId, usize)>,
+    /// Video layers whose playback an action changed (videos start over when a screen shows).
+    media: HashMap<NodeId, media::Media>,
+    /// How many times each video trigger (layer, interaction) had come round at the last look.
+    media_seen: HashMap<(NodeId, usize), u64>,
+    /// When each instance last changed variant (Change to): its After delay timers count from then.
+    swapped: HashMap<NodeId, f64>,
     /// Mouse triggers waiting out their delay.
     waiting: Vec<Waiting>,
     hovered: Vec<NodeId>,
+    /// A finger drives the pointer (since the last touch, until a mouse moves).
+    touch: bool,
+    /// The pointer had a position last frame.
+    had_pointer: bool,
     press: Option<Pos2>,
     dragged: bool,
     flash_until: f64,
@@ -319,6 +378,9 @@ pub struct Presenter {
     pan: Option<(f64, f64)>,
     /// How far the view can pan, and the zoom it shows at (from the last layout).
     pan_range: (f64, f64),
+    /// Without a device, the part of the presented frame the window shows (page units) when the
+    /// frame is bigger: the window is then its screen (from the last layout).
+    window: Option<(f64, f64)>,
     zoom: f64,
     /// Scrolling that carries on after the input let go.
     fling: Option<Fling>,
@@ -362,13 +424,28 @@ impl Presenter {
             scroll_anim: None,
             anim: None,
             anim_tex: None,
+            anim_detail: 1.0,
+            #[cfg(test)]
+            anim_cost: None,
+            #[cfg(test)]
+            uploaded: Vec::new(),
             temp: None,
             textures: HashMap::new(),
+            texture_tick: 0,
+            detail: None,
+            detail_asked: None,
+            detail_worker: None,
+            last_view: None,
             bar_thumb: None,
             arrived: -1.0,
             delays_fired: HashSet::new(),
+            media: HashMap::new(),
+            media_seen: HashMap::new(),
+            swapped: HashMap::new(),
             waiting: Vec::new(),
             hovered: Vec::new(),
+            touch: false,
+            had_pointer: false,
             press: None,
             dragged: false,
             flash_until: 0.0,
@@ -382,6 +459,7 @@ impl Presenter {
             view: PresentView::default(),
             pan: None,
             pan_range: (0.0, 0.0),
+            window: None,
             zoom: 1.0,
             fling: None,
             wheel: None,
@@ -456,9 +534,17 @@ mod tail_tests;
 
 #[cfg(test)]
 mod delay_tests;
+#[cfg(test)]
+mod media_tests;
+
+#[cfg(test)]
+mod afterdelay_chain_tests;
 
 #[cfg(test)]
 mod overlay_anchor_tests;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod touch_tests;

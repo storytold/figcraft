@@ -144,7 +144,6 @@ fn instances_refuse_structure_edits() {
     let before = s.doc().unwrap().clone();
     let undo = s.ds().unwrap().history.undo.len();
     let refused = [
-        ("edit.delete", json!({"ids": [ibg]})),
         ("shape.rectangle", json!({"x": 0, "y": 0, "width": 5, "height": 5, "parent": i})),
         ("node.reorder", json!({"id": idot, "index": 0})),
         ("object.group", json!({"ids": [ibg, idot]})),
@@ -158,6 +157,11 @@ fn instances_refuse_structure_edits() {
         assert_eq!(*s.doc().unwrap(), before, "{cmd} rolled back");
     }
     assert_eq!(s.ds().unwrap().history.undo.len(), undo);
+    // Delete on a layer inside hides it instead (an override), as the reference tool does.
+    ex(&mut s, "edit.delete", json!({"ids": [ibg]}));
+    assert!(s.doc().unwrap().node(ibg).is_some_and(|n| !n.visible), "hidden, not removed");
+    assert_eq!(s.doc().unwrap().node(i).unwrap().children, before.node(i).unwrap().children, "the structure is intact");
+    healthy(&s);
     // Deleting the whole instance is fine.
     ex(&mut s, "edit.delete", json!({"ids": [i]}));
     healthy(&s);
@@ -279,6 +283,50 @@ fn variant_switch_keeps_compatible_overrides() {
 }
 
 #[test]
+fn typed_text_stays_across_variants_that_nest_it_differently() {
+    let mut s = Session::new();
+    // Each variant's Label layers, by the frames holding them.
+    let shapes: [(&str, &[&[&str]]); 4] =
+        [("Kind=Plain", &[&["text"]]), ("Kind=Boxed", &[&["div", "text"]]), ("Kind=Twice", &[&["a"], &["b"]]), ("Kind=Moved", &[&["a"], &["c"]])];
+    let mut labels = Vec::new();
+    let mut variants = Vec::new();
+    for (k, (name, paths)) in shapes.into_iter().enumerate() {
+        let v = idv(&ex(&mut s, "frame.create", json!({"x": k as f64 * 300.0, "y": 0, "width": 200, "height": 60, "name": name})));
+        for frames in paths {
+            let mut parent = v;
+            for f in *frames {
+                parent = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 60, "parent": parent, "name": f})));
+            }
+            labels.push(idv(&ex(&mut s, "text.create", json!({"text": "I agree", "x": 0, "y": 0, "parent": parent, "props": {"name": "Label"}}))));
+        }
+        variants.push(idv(&ex(&mut s, "component.create", json!({"ids": [v]}))));
+    }
+    ex(&mut s, "component.combineVariants", json!({"ids": variants.clone()}));
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": variants[0], "x": 0, "y": 300})));
+    let typed = copy_of(&s, i, labels[0]);
+    ex(&mut s, "text.set", json!({"id": typed, "characters": "Architect"}));
+
+    ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"Kind": "Boxed"}}));
+    healthy(&s);
+    assert_eq!(chars(&s, copy_of(&s, i, labels[1])), "Architect", "one frame deeper, same name");
+    ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"Kind": "Plain"}}));
+    assert_eq!(chars(&s, copy_of(&s, i, labels[0])), "Architect", "and back");
+
+    ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"Kind": "Twice"}}));
+    healthy(&s);
+    let texts: Vec<String> = labels[2..4].iter().map(|l| chars(&s, copy_of(&s, i, *l))).collect();
+    assert_eq!(texts, ["I agree", "I agree"], "two layers of that name: neither is the one typed into");
+
+    // `a › Label` matches by path; the leftover `b › Label` and `c › Label` still share a name with it.
+    let typed = copy_of(&s, i, labels[3]);
+    ex(&mut s, "text.set", json!({"id": typed, "characters": "Architect"}));
+    ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"Kind": "Moved"}}));
+    healthy(&s);
+    let texts: Vec<String> = labels[4..].iter().map(|l| chars(&s, copy_of(&s, i, *l))).collect();
+    assert_eq!(texts, ["I agree", "I agree"], "a name two layers share doesn't pair what path matching left over");
+}
+
+#[test]
 fn detach_keeps_the_look() {
     let mut s = Session::new();
     let (icon, shape, button, nested) = button(&mut s);
@@ -391,8 +439,11 @@ fn unbind_delete_and_vary(s: &mut Session, c: NodeId, i: NodeId, title: NodeId, 
     ex(s, "component.deleteProperty", json!({"id": c, "name": "Heading"}));
     assert!(node(s, title).prop_refs.is_empty());
     assert!(matches!(&node(s, i).kind, NodeKind::Instance { props, .. } if !props.contains_key("Heading")));
-    let desc = ex(s, "component.properties", json!({"id": i}));
+    // "Show dot" is still defined but no layer reads it any more: the main lists it, the instance doesn't (#2022).
+    let desc = ex(s, "component.properties", json!({"id": c}));
     assert_eq!(desc["properties"].as_array().unwrap().len(), 1);
+    let desc = ex(s, "component.properties", json!({"id": i}));
+    assert!(desc["properties"].as_array().unwrap().is_empty());
     // A variant property on a lone component makes it a component set.
     let set = idv(&ex(s, "component.addProperty", json!({"id": c, "name": "Theme", "type": "variant", "default": "Light"})));
     assert!(matches!(node(s, set).kind, NodeKind::ComponentSet { .. }));
@@ -515,6 +566,145 @@ fn boolean_property_default_follows_across_variants() {
     assert!(!node(&s, labels[0]).visible);
     let i = idv(&ex(&mut s, "instance.create", json!({"component": set, "x": 0, "y": 200})));
     assert!(!node(&s, kids(&s, i)[0]).visible);
+    healthy(&s);
+}
+
+/// The default of text or instance swap property `name` on component `c`.
+fn value_default(s: &Session, c: NodeId, name: &str) -> Value {
+    match &node(s, c).kind {
+        NodeKind::Component { props, .. } => props.get(name).map(prop_default_value).unwrap_or_default(),
+        _ => Value::Null,
+    }
+}
+
+/// The main component instance `id` shows.
+fn shows(s: &Session, id: NodeId) -> Option<NodeId> {
+    match node(s, id).kind {
+        NodeKind::Instance { component, .. } => Some(component),
+        _ => None,
+    }
+}
+
+/// A 16x16 component named `name`.
+fn icon(s: &mut Session, x: f64, name: &str) -> NodeId {
+    let f = idv(&ex(s, "frame.create", json!({"x": x, "y": 300, "width": 16, "height": 16, "name": name})));
+    idv(&ex(s, "component.create", json!({"ids": [f]})))
+}
+
+#[test]
+fn text_property_default_is_the_mains_text() {
+    // #2179: as a boolean property's default is its bound layers' visibility on the main (#993),
+    // a text property's default is its bound layer's text there, in both directions.
+    let mut s = Session::new();
+    let (c, _bg, title, _dot) = card(&mut s);
+    ex(&mut s, "component.addProperty", json!({"id": c, "name": "Title", "type": "text", "layer": title}));
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": c, "x": 300, "y": 0})));
+    let before = chars(&s, copy_of(&s, i, title));
+    ex(&mut s, "node.set", json!({"id": title, "props": {"characters": "Submit"}}));
+    assert_eq!(value_default(&s, c, "Title"), json!(chars(&s, title)));
+    let j = idv(&ex(&mut s, "instance.create", json!({"component": c, "x": 600, "y": 0})));
+    assert_eq!(chars(&s, copy_of(&s, j, title)), chars(&s, title), "a new instance shows what its main shows");
+    assert_eq!(chars(&s, copy_of(&s, i, title)), before, "an existing instance keeps its value");
+    ex(&mut s, "component.editProperty", json!({"id": c, "name": "Title", "default": "Send"}));
+    assert_eq!(json!(chars(&s, title)), value_default(&s, c, "Title"), "a new default shows on the main");
+    let k = idv(&ex(&mut s, "instance.create", json!({"component": c, "x": 900, "y": 0})));
+    assert_eq!(chars(&s, copy_of(&s, k, title)), chars(&s, title));
+    // Editing the text inside an instance is that instance's value, not a new default.
+    let kt = copy_of(&s, k, title);
+    ex(&mut s, "node.set", json!({"id": kt, "props": {"characters": "Mine"}}));
+    assert_eq!(json!(chars(&s, title)), value_default(&s, c, "Title"));
+    assert_ne!(chars(&s, title), chars(&s, kt));
+    // One undo step each puts the default and the main's text back together.
+    s.undo().unwrap();
+    s.undo().unwrap();
+    s.undo().unwrap();
+    assert_eq!(chars(&s, title), "Submit");
+    assert_eq!(value_default(&s, c, "Title"), json!("Submit"));
+    s.undo().unwrap();
+    s.undo().unwrap();
+    assert_eq!(value_default(&s, c, "Title"), json!(chars(&s, title)));
+    assert_eq!(chars(&s, title), before);
+    healthy(&s);
+}
+
+#[test]
+fn instance_swap_property_default_is_what_the_main_shows() {
+    let mut s = Session::new();
+    let (a, b) = (icon(&mut s, 0.0, "IconA"), icon(&mut s, 40.0, "IconB"));
+    let (c, _bg, _title, _dot) = card(&mut s);
+    let nested = idv(&ex(&mut s, "instance.create", json!({"component": a, "parent": c, "x": 10, "y": 60})));
+    ex(&mut s, "component.addProperty", json!({"id": c, "name": "Icon", "type": "instanceSwap", "layer": nested}));
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": c, "x": 300, "y": 0})));
+    ex(&mut s, "instance.swap", json!({"ids": [nested], "component": b}));
+    assert_eq!(value_default(&s, c, "Icon"), json!(b.0));
+    let j = idv(&ex(&mut s, "instance.create", json!({"component": c, "x": 600, "y": 0})));
+    assert_eq!(shows(&s, copy_of(&s, j, nested)), shows(&s, nested), "a new instance shows what its main shows");
+    assert_eq!(shows(&s, copy_of(&s, i, nested)), Some(a), "an existing instance keeps its value");
+    ex(&mut s, "component.editProperty", json!({"id": c, "name": "Icon", "default": a}));
+    assert_eq!(shows(&s, nested), Some(a), "a new default shows on the main");
+    // Swapping inside an instance is that instance's value, not a new default.
+    let jn = copy_of(&s, j, nested);
+    ex(&mut s, "instance.swap", json!({"ids": [jn], "component": b}));
+    assert_eq!(value_default(&s, c, "Icon"), json!(a.0));
+    assert_eq!(shows(&s, nested), Some(a));
+    s.undo().unwrap();
+    s.undo().unwrap();
+    assert_eq!(shows(&s, nested), Some(b));
+    assert_eq!(value_default(&s, c, "Icon"), json!(b.0));
+    healthy(&s);
+}
+
+#[test]
+fn text_and_instance_swap_defaults_in_a_set_keep_each_variants_value() {
+    // The variants of a set share one default, but each variant's bound layers show its own text
+    // and icon: a new instance of a variant shows that variant, and editing one variant on the main
+    // changes neither the shared default nor the other variant.
+    let mut s = Session::new();
+    let (a, b, c) = (icon(&mut s, 0.0, "IconA"), icon(&mut s, 40.0, "IconB"), icon(&mut s, 80.0, "IconC"));
+    let (mut variants, mut labels, mut icons) = (Vec::new(), Vec::new(), Vec::new());
+    for (k, (state, main)) in [("A", a), ("B", b)].into_iter().enumerate() {
+        let f =
+            idv(&ex(&mut s, "frame.create", json!({"x": k as f64 * 150.0, "y": 0, "width": 120, "height": 40, "name": format!("State={state}")})));
+        labels.push(idv(&ex(&mut s, "text.create", json!({"text": state, "x": 30, "y": 10, "parent": f, "props": {"name": "Label"}}))));
+        icons.push(idv(&ex(&mut s, "instance.create", json!({"component": main, "parent": f, "x": 4, "y": 10}))));
+        variants.push(idv(&ex(&mut s, "component.create", json!({"ids": [f]}))));
+    }
+    let set = idv(&ex(&mut s, "component.combineVariants", json!({"ids": variants.clone()})));
+    ex(&mut s, "component.addProperty", json!({"id": set, "name": "Label", "type": "text", "layer": labels[0]}));
+    ex(&mut s, "component.bindProperty", json!({"layer": labels[1], "property": "Label"}));
+    ex(&mut s, "component.addProperty", json!({"id": set, "name": "Icon", "type": "instanceSwap", "layer": icons[0]}));
+    ex(&mut s, "component.bindProperty", json!({"layer": icons[1], "property": "Icon"}));
+    let defaults = |s: &Session| variants.iter().map(|v| (value_default(s, *v, "Label"), value_default(s, *v, "Icon"))).collect::<Vec<_>>();
+    // Each new instance of a variant looks like that variant's main.
+    let looks_like_main = |s: &mut Session| {
+        for k in 0..2 {
+            let i = idv(&ex(s, "instance.create", json!({"component": variants[k], "x": 0, "y": 200})));
+            assert_eq!(chars(s, copy_of(s, i, labels[k])), chars(s, labels[k]));
+            assert_eq!(shows(s, copy_of(s, i, icons[k])), shows(s, icons[k]));
+        }
+    };
+    looks_like_main(&mut s);
+    let ia = idv(&ex(&mut s, "instance.create", json!({"component": variants[0], "x": 300, "y": 200})));
+    let (shared, a_label) = (defaults(&s), chars(&s, labels[0]));
+    ex(&mut s, "node.set", json!({"id": labels[1], "props": {"characters": "B 2"}}));
+    ex(&mut s, "instance.swap", json!({"ids": [icons[1]], "component": c}));
+    assert_eq!(defaults(&s), shared, "one variant's edit is not the set's default");
+    assert_eq!((chars(&s, labels[0]), shows(&s, icons[0])), (a_label.clone(), Some(a)), "nor the other variant's value");
+    looks_like_main(&mut s);
+    ex(&mut s, "component.resetInstance", json!({"ids": [ia]}));
+    assert_eq!(chars(&s, copy_of(&s, ia, labels[0])), a_label);
+    // A new default shows in the variants that showed the old one; a variant's own value stays.
+    ex(&mut s, "component.editProperty", json!({"id": set, "name": "Label", "default": "Send"}));
+    ex(&mut s, "component.editProperty", json!({"id": set, "name": "Icon", "default": b}));
+    assert_eq!((chars(&s, labels[0]), shows(&s, icons[0])), ("Send".to_string(), Some(b)));
+    assert_eq!((chars(&s, labels[1]), shows(&s, icons[1])), ("B 2".to_string(), Some(c)));
+    looks_like_main(&mut s);
+    // Undo the two new instances, then each new default with its layers.
+    for _ in 0..4 {
+        s.undo().unwrap();
+    }
+    assert_eq!((chars(&s, labels[0]), shows(&s, icons[0])), (a_label, Some(a)));
+    assert_eq!(defaults(&s), shared);
     healthy(&s);
 }
 
@@ -710,4 +900,215 @@ fn exposed_nested_instances_show_their_properties_on_instances() {
     assert!(s.execute("component.exposeInstance", &json!({"id": i})).is_err());
     assert!(s.execute("component.exposeInstance", &json!({"id": inested})).is_err());
     assert!(s.execute("component.exposeInstance", &json!({"id": shape})).is_err());
+}
+
+#[test]
+fn a_mains_layers_bound_to_one_text_property_follow_each_other() {
+    // #2179 review: with two layers bound to Title, editing one is the new default and the other
+    // shows it too, so a new instance (which starts from the first bound layer) shows it.
+    let mut s = Session::new();
+    let (c, _bg, title, _dot) = card(&mut s);
+    ex(&mut s, "component.addProperty", json!({"id": c, "name": "Title", "type": "text", "layer": title}));
+    let sub = idv(&ex(&mut s, "text.create", json!({"text": "Hello", "x": 10, "y": 50, "parent": c, "props": {"name": "Subtitle"}})));
+    ex(&mut s, "component.bindProperty", json!({"layer": sub, "property": "Title"}));
+    ex(&mut s, "node.set", json!({"id": sub, "props": {"characters": "Submit"}}));
+    assert_eq!(value_default(&s, c, "Title"), json!("Submit"));
+    assert_eq!(chars(&s, title), "Submit", "the other bound layer follows");
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": c, "x": 300, "y": 0})));
+    assert_eq!(chars(&s, copy_of(&s, i, title)), "Submit");
+    assert_eq!(chars(&s, copy_of(&s, i, sub)), "Submit");
+    healthy(&s);
+}
+
+#[test]
+fn a_text_default_with_crlf_is_stored_as_the_layers_hold_it() {
+    let mut s = Session::new();
+    let (c, _bg, title, _dot) = card(&mut s);
+    ex(&mut s, "component.addProperty", json!({"id": c, "name": "Title", "type": "text", "layer": title}));
+    ex(&mut s, "component.editProperty", json!({"id": c, "name": "Title", "default": "A\r\nB"}));
+    assert_eq!(value_default(&s, c, "Title"), json!(chars(&s, title)), "the default and the layer agree");
+    // So the next default still reaches the layer.
+    ex(&mut s, "component.editProperty", json!({"id": c, "name": "Title", "default": "C"}));
+    assert_eq!(chars(&s, title), "C");
+}
+
+#[test]
+fn a_second_bound_instance_shows_the_new_icons_layers() {
+    // #2179 review: the other bound instance of a lone main, swapped to follow an edited one,
+    // shows the new icon's layers, not the old one's, and copies of the main do too.
+    let mut s = Session::new();
+    let marked = |s: &mut Session, x: f64, name: &str| {
+        let f = idv(&ex(s, "frame.create", json!({"x": x, "y": 300, "width": 16, "height": 16, "name": name})));
+        ex(s, "shape.rectangle", json!({"x": x, "y": 300, "width": 8, "height": 8, "parent": f, "props": {"name": format!("{name} mark")}}));
+        idv(&ex(s, "component.create", json!({"ids": [f]})))
+    };
+    let (a, b) = (marked(&mut s, 0.0, "IconA"), marked(&mut s, 40.0, "IconB"));
+    let (c, _bg, _title, _dot) = card(&mut s);
+    let first = idv(&ex(&mut s, "instance.create", json!({"component": a, "parent": c, "x": 10, "y": 60})));
+    let second = idv(&ex(&mut s, "instance.create", json!({"component": a, "parent": c, "x": 40, "y": 60})));
+    ex(&mut s, "component.addProperty", json!({"id": c, "name": "Icon", "type": "instanceSwap", "layer": first}));
+    ex(&mut s, "component.bindProperty", json!({"layer": second, "property": "Icon"}));
+    ex(&mut s, "instance.swap", json!({"ids": [first], "component": b}));
+    assert_eq!(shows(&s, second), Some(b), "the other bound instance follows");
+    let names = |s: &Session, id: NodeId| kids(s, id).iter().map(|k| node(s, *k).name).collect::<Vec<_>>();
+    assert_eq!(names(&s, second), ["IconB mark"], "with the new icon's layers");
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": c, "x": 300, "y": 0})));
+    assert_eq!(names(&s, copy_of(&s, i, second)), ["IconB mark"]);
+    healthy(&s);
+}
+
+/// Three 24 × 24 icons in a row, combined into a set of `name=…` variants; `layout`: the set gets
+/// a horizontal auto layout too.
+fn icon_set(layout: bool) -> (Session, NodeId, Vec<NodeId>) {
+    let mut s = Session::new();
+    let mut variants = Vec::new();
+    for (i, name) in ["globe", "card", "box"].iter().enumerate() {
+        let f = idv(&ex(&mut s, "frame.create", json!({"x": i as f64 * 44.0, "y": 0, "width": 24, "height": 24})));
+        ex(&mut s, "node.set", json!({"ids": [f], "props": {"name": format!("name={name}")}}));
+        variants.push(idv(&ex(&mut s, "component.create", json!({"ids": [f]}))));
+    }
+    let set = idv(&ex(&mut s, "component.combineVariants", json!({"ids": variants.clone()})));
+    if layout {
+        ex(&mut s, "layout.add", json!({"ids": [set], "direction": "horizontal"}));
+    }
+    (s, set, variants)
+}
+
+fn world(s: &Session, id: NodeId) -> figcraft_geom::Rect {
+    s.doc().unwrap().world_bounds(id).unwrap()
+}
+
+#[test]
+fn a_variant_duplicated_beside_takes_its_value_with_copy_and_the_place_next_to_it() {
+    let (mut s, set, v) = icon_set(false);
+    // The middle icon has a neighbour on its right: the copy goes under the set instead.
+    let copy = idv(&ex(&mut s, "component.addVariant", json!({"id": v[1], "beside": true})));
+    assert_eq!(node(&s, copy).name, "name=card copy");
+    assert!(world(&s, copy).y0 > world(&s, v[1]).y1, "no room on the right: below the variants");
+    // The last one has room on its right.
+    let copy2 = idv(&ex(&mut s, "component.addVariant", json!({"id": v[2], "beside": true})));
+    assert_eq!(node(&s, copy2).name, "name=box copy");
+    let (b, c) = (world(&s, v[2]), world(&s, copy2));
+    assert_eq!((c.x0 - b.x1, c.y0), (20.0, b.y0), "20 px to its right, level with it");
+    assert!(world(&s, set).x1 >= c.x1, "the set grows around it");
+    // Again from the same variant: the name stays unique.
+    let copy3 = idv(&ex(&mut s, "component.addVariant", json!({"id": v[0], "beside": true})));
+    let again = idv(&ex(&mut s, "component.addVariant", json!({"id": v[0], "beside": true})));
+    assert_eq!((node(&s, copy3).name.as_str(), node(&s, again).name.as_str()), ("name=globe copy", "name=globe copy 2"));
+    assert_eq!(s.selection(), vec![again], "the copy is selected");
+    healthy(&s);
+}
+
+#[test]
+fn in_an_auto_layout_set_the_copy_follows_its_variant() {
+    let (mut s, set, v) = icon_set(true);
+    let copy = idv(&ex(&mut s, "component.addVariant", json!({"id": v[0], "beside": true})));
+    assert_eq!(kids(&s, set), vec![v[0], copy, v[1], v[2]], "next in the set's order");
+    assert!(world(&s, copy).x0 > world(&s, v[0]).x1 && world(&s, copy).x1 < world(&s, v[1]).x0 + 1.0, "laid out between them");
+    healthy(&s);
+}
+
+#[test]
+fn an_absolutely_positioned_variants_copy_is_placed_off_it_in_an_auto_layout_set() {
+    let (mut s, _, v) = icon_set(true);
+    ex(&mut s, "node.set", json!({"ids": [v[2]], "props": {"absolute": true}}));
+    let copy = idv(&ex(&mut s, "component.addVariant", json!({"id": v[2], "beside": true})));
+    let (b, c) = (world(&s, v[2]), world(&s, copy));
+    assert!(c.x0 >= b.x1 || c.y0 >= b.y1, "out of the flow like its variant, but not on top of it");
+    healthy(&s);
+}
+
+#[test]
+fn return_to_instance_goes_back_until_something_else_is_selected() {
+    let mut s = Session::new();
+    let f = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 60, "name": "Button"})));
+    let main = idv(&ex(&mut s, "component.create", json!({"ids": [f]})));
+    let kit = s.page().unwrap();
+    let screens = idv(&ex(&mut s, "page.add", json!({"name": "Screens"})));
+    let inst = idv(&ex(&mut s, "instance.create", json!({"component": main, "x": 900, "y": 700})));
+    let refused = |s: &mut Session| matches!(s.execute("component.returnToInstance", &json!({})), Err(EngineError::Disabled(_, _)));
+    assert!(refused(&mut s), "nothing to return to before Go to main component");
+
+    ex(&mut s, "component.goToMain", json!({"id": inst}));
+    assert_eq!((s.page().unwrap(), s.ds().unwrap().selection.clone()), (kit, vec![main]));
+    assert!(s.can_return_to_instance());
+    let r = ex(&mut s, "component.returnToInstance", json!({}));
+    assert_eq!(idv(&r), inst);
+    let ds = s.ds().unwrap();
+    assert_eq!((ds.page, ds.selection.clone()), (screens, vec![inst]), "back on the instance's page, the instance selected");
+    let shown = ds.doc.world_bounds(inst).unwrap().center();
+    assert_eq!((ds.view.cx, ds.view.cy), (shown.x, shown.y), "zoomed to the instance");
+    assert!(refused(&mut s), "the way back is used once");
+
+    // Selecting something else ends it, even when the main is selected again.
+    ex(&mut s, "component.goToMain", json!({"id": inst}));
+    ex(&mut s, "select.none", json!({}));
+    ex(&mut s, "select.set", json!({"ids": [main]}));
+    assert!(refused(&mut s), "another selection ends the way back");
+
+    // So does going to another page and coming back.
+    ex(&mut s, "component.goToMain", json!({"id": inst}));
+    ex(&mut s, "page.select", json!({"id": screens}));
+    ex(&mut s, "page.select", json!({"id": kit}));
+    ex(&mut s, "select.set", json!({"ids": [main]}));
+    assert!(refused(&mut s), "another page ends the way back");
+
+    // An instance deleted since has nowhere to go back to.
+    ex(&mut s, "component.goToMain", json!({"id": inst}));
+    ex(&mut s, "edit.delete", json!({"ids": [inst]}));
+    assert!(refused(&mut s), "the instance is gone");
+}
+
+#[test]
+fn a_canvas_selection_ends_return_to_instance_while_nothing_checks_it() {
+    // A click on the canvas selects without a command, and with the interface hidden nothing asks
+    // whether the button is on offer: picking another layer and then the main again still ends it.
+    let mut s = Session::new();
+    let f = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 60, "name": "Button"})));
+    let main = idv(&ex(&mut s, "component.create", json!({"ids": [f]})));
+    let other = idv(&ex(&mut s, "frame.create", json!({"x": 300, "y": 0, "width": 50, "height": 50})));
+    let inst = idv(&ex(&mut s, "instance.create", json!({"component": main, "x": 0, "y": 400})));
+    ex(&mut s, "component.goToMain", json!({"id": inst}));
+    s.set_selection(vec![main]);
+    assert!(s.can_return_to_instance(), "selecting the main again changes nothing");
+    s.set_selection(vec![other]);
+    s.set_selection(vec![main]);
+    assert!(!s.can_return_to_instance(), "another layer was selected in between");
+}
+
+#[test]
+fn return_to_instance_outlives_background_commands_and_failed_batches() {
+    let mut s = Session::new();
+    let f = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 60, "name": "Button"})));
+    let main = idv(&ex(&mut s, "component.create", json!({"ids": [f]})));
+    let inst = idv(&ex(&mut s, "instance.create", json!({"component": main, "x": 0, "y": 400})));
+    let shown = s.ds().unwrap().uid;
+    ex(&mut s, "file.new", json!({"name": "Other"}));
+    let other = s.ds().unwrap().uid;
+    s.active = 0;
+    ex(&mut s, "component.goToMain", json!({"id": inst}));
+
+    // A request routed to the other file, in the background, leaves the tab on screen alone.
+    let forward = s.bring_forward(&json!(other)).unwrap();
+    ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 50, "height": 50}));
+    s.put_back(forward);
+    assert_eq!(s.ds().unwrap().uid, shown);
+    assert!(s.can_return_to_instance(), "a background command keeps the way back");
+
+    // A batch that selects something else and then fails is undone, the way back with it.
+    let r = s.execute(
+        "command.batch",
+        &json!({"commands": [
+            {"command": "select.set", "params": {"ids": [inst]}},
+            {"command": "node.set", "params": {"id": 999999, "props": {"name": "must fail"}}}
+        ]}),
+    );
+    assert!(r.is_err());
+    assert_eq!(s.ds().unwrap().selection, vec![main]);
+    assert!(s.can_return_to_instance(), "a failed batch keeps the way back");
+
+    // Bringing the other file to the front is going elsewhere, even after coming back.
+    ex(&mut s, "doc.switch", json!({"index": 1}));
+    ex(&mut s, "doc.switch", json!({"index": 0}));
+    assert!(!s.can_return_to_instance(), "another tab ends the way back");
 }

@@ -1,6 +1,7 @@
 //! Plugins from a server's plugin directory (`figcraft-server`): listing it, installing and updating
-//! plugins from it, and publishing and unpublishing them with the server's key. See
-//! `docs/plugins.md` and `docs/server.md`.
+//! plugins from it, checking the directories installed plugins came from for newer versions, and
+//! publishing and unpublishing them with the server's key. See `docs/plugins.md` and
+//! `docs/server.md`.
 //!
 //! Everything a server sends is untrusted. An install needs the user's say-so (`confirm: true`,
 //! which the app passes only from its confirmation step; nothing here opens a dialog), and the
@@ -27,11 +28,15 @@ use crate::{EngineError, Result, Session, bad, spec};
 
 /// Why there's no plugin directory here (the browser build, sessions without the network).
 pub const NO_DIRECTORY: &str = "plugin directories on a server need the desktop app, figcraft-cli or the MCP server";
+/// Why a plugin that asks for network access isn't published to or installed from a directory.
+// shortcut: an entry can't carry the hosts (its postcard wire format), so the install confirmation
+// couldn't show them; allow such plugins once the directory protocol negotiates new fields.
+const NO_NETWORK: &str = "it asks for network access, which a plugin directory can't show yet: import it from its manifest instead";
 /// Largest bundle downloaded or published (a server's own cap is at most this).
 pub const MAX_BUNDLE: usize = 32 << 20;
 /// The module's file name in an installed plugin's folder, and the folder its assets go in.
 const MODULE: &str = "module.wasm";
-const ASSETS: &str = "assets";
+pub(crate) const ASSETS: &str = "assets";
 
 /// A directory as it was listed last.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -39,6 +44,46 @@ pub struct Listing {
     /// Its address (`ws://host:port/`, without a key).
     pub server: String,
     pub entries: Vec<PluginEntry>,
+}
+
+/// A newer version of an installed plugin, found by `plugin.directory.updates` in the directory the
+/// plugin was installed from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Update {
+    /// The directory (`ws://host:port/`): the installed plugin's `source`.
+    pub server: String,
+    pub entry: PluginEntry,
+    /// The newer version asks for other permissions than the installed one (or may: see
+    /// [`permissions_change`]), so updating it needs the user's confirmation again.
+    pub permissions_changed: bool,
+}
+
+/// Whether the permissions directory entry `e` shows (and the install confirmation lists) differ
+/// from those of installed plugin `m`: its access, the commands it may call, a widget, and what an
+/// entry can only say a plugin of its API may ask for (saving files, enabling its libraries), which
+/// counts as a change unless the installed plugin already has it.
+pub fn permissions_change(m: &Manifest, e: &PluginEntry) -> bool {
+    use figcraft_plugin::manifest::Access;
+    let write = e.access.trim().eq_ignore_ascii_case("write");
+    let (mut have, mut shown) = (m.permissions.commands.clone(), e.commands.clone());
+    have.sort();
+    shown.sort();
+    (m.permissions.access == Access::Write) != write
+        || have != shown
+        || m.widget != e.widget
+        || (e.api >= 4 && !m.permissions.save_file)
+        || (e.api >= 8 && write && m.permissions.libraries.is_empty())
+        || m.permissions.network.is_some()
+}
+
+/// The updates found last that are still newer than what's installed from their directory.
+pub fn pending_updates(s: &Session) -> impl Iterator<Item = &Update> {
+    s.plugins.updates.iter().filter(|u| {
+        s.prefs
+            .plugins
+            .iter()
+            .any(|p| p.manifest.id == u.entry.id && p.source.as_deref() == Some(u.server.as_str()) && newer(&u.entry.version, &p.manifest.version))
+    })
 }
 
 /// A server address without its query (the key), as it's shown and remembered.
@@ -75,6 +120,51 @@ fn request(s: &mut Session, server: &str, req: PluginReq) -> Result<PluginReply>
         NetReply::Plugins(Ok(r)) => Ok(r),
         _ => Err(EngineError::Other("the server answered something else".into())),
     }
+}
+
+/// Look for newer versions of the installed plugins in the directories they came from (only those:
+/// no other server is contacted). A directory that can't be reached is reported, not an error, and
+/// what it offered before is kept.
+fn updates(s: &mut Session, _: &Value) -> Result<Value> {
+    let mut servers: Vec<String> = Vec::new();
+    for p in &s.prefs.plugins {
+        if let Some(src) = p.source.as_ref().filter(|src| !servers.contains(src)) {
+            servers.push(src.clone());
+        }
+    }
+    let mut found: Vec<Update> = Vec::new();
+    let mut failed = Vec::new();
+    for server in &servers {
+        let why = match request(s, server, PluginReq::List { query: String::new() }) {
+            Ok(PluginReply::List(entries)) => {
+                for p in s.prefs.plugins.iter().filter(|p| p.source.as_ref() == Some(server)) {
+                    if let Some(e) = entries.iter().find(|e| e.id == p.manifest.id && newer(&e.version, &p.manifest.version)) {
+                        found.push(Update { server: server.clone(), entry: e.clone(), permissions_changed: permissions_change(&p.manifest, e) });
+                    }
+                }
+                continue;
+            }
+            Ok(_) => "the server answered something else".to_string(),
+            Err(EngineError::Waiting) => return Err(EngineError::Waiting),
+            Err(e) => e.to_string(),
+        };
+        failed.push(json!({"server": server, "reason": why}));
+        found.extend(s.plugins.updates.iter().filter(|u| u.server == *server).cloned());
+    }
+    s.plugins.updates = found;
+    let updates: Vec<Value> = pending_updates(s)
+        .map(|u| {
+            json!({
+                "id": u.entry.id,
+                "name": u.entry.name,
+                "installed": installed_version(s, &u.entry.id),
+                "version": u.entry.version,
+                "server": u.server,
+                "permissionsChanged": u.permissions_changed,
+            })
+        })
+        .collect();
+    Ok(json!({"checked": servers, "failed": failed, "updates": updates}))
 }
 
 fn unexpected(cmd: &str) -> EngineError {
@@ -127,7 +217,34 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
     if manifest.id != entry.id || manifest.version != entry.version {
         return Err(fail("its manifest doesn't match the directory's entry"));
     }
+    // What was shown and approved is the entry's access and commands: a bundle whose manifest
+    // asks for more is refused, since the manifest is what the plugin then runs under.
+    if manifest.permissions.access == figcraft_plugin::manifest::Access::Write && !entry.access.trim().eq_ignore_ascii_case("write") {
+        return Err(fail("its manifest asks to write the document, but the directory showed it as read-only"));
+    }
+    if !entry.commands.is_empty()
+        && (manifest.permissions.commands.is_empty() || manifest.permissions.commands.iter().any(|c| !entry.commands.contains(c)))
+    {
+        return Err(fail("its manifest asks for commands the directory didn't show"));
+    }
+    if manifest.permissions.network.is_some() {
+        return Err(fail(NO_NETWORK));
+    }
     let source = address(&server);
+    // An update accepted without showing the permissions again: only of a plugin still installed
+    // from this directory (one removed meanwhile isn't put back), and only while its permissions
+    // stay as they are; otherwise the next try asks first.
+    if get(p, "samePermissions") == Some(&Value::Bool(true)) {
+        let Some(have) = s.prefs.plugins.iter().find(|ip| ip.manifest.id == manifest.id && ip.source.as_deref() == Some(source.as_str())) else {
+            return Err(fail("it isn't installed from this directory any more"));
+        };
+        if have.manifest.permissions != manifest.permissions || have.manifest.widget != manifest.widget {
+            for u in s.plugins.updates.iter_mut().filter(|u| u.entry.id == manifest.id) {
+                u.permissions_changed = true;
+            }
+            return Err(fail("its new version asks for other permissions: review them and update it again"));
+        }
+    }
     let path = save(s, &mut manifest, &bundle).map_err(|e| fail(&e))?;
     let out = json!({
         "installed": manifest.id,
@@ -221,12 +338,23 @@ fn bundle_from_disk(cmd: &str, path: &str) -> Result<Bundle> {
     let wasm = module_file(&file, &m)?;
     let mut assets = Vec::new();
     let dir = file.parent().map(|d| d.join(ASSETS));
+    // Links are not followed: a folder handed to the publisher could otherwise put any file the
+    // publisher can read (a key, a token) in the bundle the directory then serves to everyone.
+    let linked = |p: &std::path::Path| crate::file_access::link_metadata(p).is_ok_and(|m| m.is_symlink());
+    if dir.as_ref().is_some_and(|d| linked(d)) {
+        return Err(bad(cmd, format!("the {ASSETS} folder is a link: only files inside the plugin's folder are published")));
+    }
     if let Some(entries) = dir.as_ref().and_then(|d| crate::file_access::read_dir(d).ok()) {
-        let mut names: Vec<(String, std::path::PathBuf)> = entries
-            .into_iter()
-            .filter(|p| crate::file_access::metadata(p).is_ok_and(|m| m.is_file()))
-            .map(|p| (p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), p))
-            .collect();
+        let mut names: Vec<(String, std::path::PathBuf)> = Vec::new();
+        for p in entries {
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if linked(&p) {
+                return Err(bad(cmd, format!("{ASSETS}/{name} is a link: only files inside the plugin's folder are published")));
+            }
+            if crate::file_access::link_metadata(&p).is_ok_and(|m| m.is_file()) {
+                names.push((name, p));
+            }
+        }
         names.sort();
         if names.len() > MAX_ASSETS {
             return Err(bad(cmd, format!("a plugin's assets folder holds at most {MAX_ASSETS} files")));
@@ -264,7 +392,9 @@ fn publish(s: &mut Session, p: &Value) -> Result<Value> {
         (None, None) => return Err(bad(cmd, "pass `path` (a plugin folder or its figcraft-plugin.json) or `plugin` (an installed plugin's id)")),
     };
     // Checked here too, for a clear message before anything is sent.
-    bundle.check().map_err(|e| bad(cmd, e))?;
+    if bundle.check().map_err(|e| bad(cmd, e))?.permissions.network.is_some() {
+        return Err(bad(cmd, NO_NETWORK));
+    }
     let bytes = bundle.encode();
     if bytes.len() > MAX_BUNDLE {
         return Err(bad(cmd, format!("the plugin is larger than {} MiB", MAX_BUNDLE >> 20)));
@@ -295,9 +425,16 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "plugin.directory.install",
             "Install plugin from directory",
-            "{id, version? (default: the latest), confirm: true (required: installing runs the plugin's code), server?, sha256? (the one shown)} downloads, checks the SHA-256 and installs or updates it → {installed, name, version, permissions, sha256, path, source, replaced}",
+            "{id, version? (default: the latest), confirm: true (required: installing runs the plugin's code), server?, sha256? (the one shown), samePermissions? (true: update only if its permissions stay as installed)} downloads, checks the SHA-256 and installs or updates it → {installed, name, version, permissions, sha256, path, source, replaced}",
             false,
             install
+        ),
+        spec!(
+            "plugin.directory.updates",
+            "Check for plugin updates",
+            "{} looks for newer versions of the installed plugins in the directories they came from → {checked: [servers], failed: [{server, reason}], updates: [{id, name, installed, version, server, permissionsChanged}]}",
+            false,
+            updates
         ),
         spec!(
             "plugin.directory.publish",

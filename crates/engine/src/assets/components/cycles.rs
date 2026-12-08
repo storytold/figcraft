@@ -169,6 +169,7 @@ fn detach_all(doc: &mut Document, top: NodeId) {
         n.overrides.clear();
         n.prop_refs.clear();
     }
+    crate::cmd::styles::bake_stale_scales(doc, top);
 }
 
 /// Break every loop of components containing each other's instances (a file from elsewhere, or
@@ -183,7 +184,7 @@ pub fn break_component_cycles(doc: &mut Document) -> Vec<String> {
         let Some(cut) = cut_point(doc, from, to) else { break };
         let name = doc.node(cut).map(|n| n.name.clone()).unwrap_or_default();
         detach_all(doc, cut);
-        rebuild_instances(doc, &BTreeSet::from([from]));
+        rebuild_instances(doc, &BTreeSet::from([from]), None);
         notes.push(format!("\"{name}\" was detached: components can't contain their own instances ({})", cycle_names(doc, &cycle)));
     }
     notes

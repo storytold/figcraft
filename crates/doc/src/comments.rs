@@ -6,6 +6,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Document, NodeId};
 
+/// Whether `name` (a message's author or an @mentioned name) is `user`, counting `legacy_user` as
+/// `user` too: the old default name the local person may have written under before their real name
+/// replaced it. For views only (Mine): a file can't say which "You" wrote a message, so the alias
+/// never grants a change.
+pub fn is_user(name: &str, user: &str, legacy_user: Option<&str>) -> bool {
+    name == user || legacy_user == Some(name)
+}
+
 /// An emoji reaction on a message and who left it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Reaction {
@@ -148,7 +156,14 @@ impl Comment {
 
     /// `user` wrote in the thread or is @mentioned in it.
     pub fn involves(&self, user: &str) -> bool {
-        self.messages().any(|m| m.author == user || !mention_ranges(&m.text, &[user]).is_empty())
+        self.involves_as(user, None)
+    }
+
+    /// [`Self::involves`], with `legacy_user` counting as `user` too ([`is_user`]), as an author and
+    /// as an @mention.
+    pub fn involves_as(&self, user: &str, legacy_user: Option<&str>) -> bool {
+        let names: Vec<&str> = std::iter::once(user).chain(legacy_user).collect();
+        self.messages().any(|m| is_user(&m.author, user, legacy_user) || !mention_ranges(&m.text, &names).is_empty())
     }
 
     /// The thread has something `user` hasn't read.

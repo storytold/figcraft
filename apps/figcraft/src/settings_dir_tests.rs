@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 use craft_settings::Probe;
 use figcraft_engine::Prefs;
 
-use crate::services::{Desktop, settings_dir, write_prefs};
+use crate::launch_profile::Profile;
+use crate::services::{Desktop, config_dir_for, settings_dir, write_prefs};
 
 /// A fresh temporary folder with an `app` folder (the executable's) and an `appdata` folder (the
 /// platform's config folder).
@@ -45,7 +46,7 @@ fn loaded_name(dir: PathBuf) -> Option<String> {
 fn without_a_marker_the_settings_stay_where_they_always_were() {
     let root = root("installed");
     let old = root.join("appdata").join("FigCraft");
-    write_prefs(&old, &prefs("Ada"));
+    write_prefs(&old, &prefs("Ada")).unwrap();
     let dir = settings_dir(&probe(&root, Some(root.join("appdata")), None));
     assert_eq!(dir, Some(old.clone()), "the folder every earlier version used");
     assert_eq!(loaded_name(old), Some("Ada".into()), "an existing user's preferences are read");
@@ -57,7 +58,7 @@ fn without_a_marker_the_settings_stay_where_they_always_were() {
 fn a_portable_marker_keeps_the_settings_next_to_the_executable_and_takes_the_old_ones() {
     let root = root("portable");
     let old = root.join("appdata").join("FigCraft");
-    write_prefs(&old, &prefs("Ada"));
+    write_prefs(&old, &prefs("Ada")).unwrap();
     std::fs::write(root.join("app").join("portable"), "").unwrap();
     let portable = root.join("app").join("config");
     let dir = settings_dir(&probe(&root, Some(root.join("appdata")), None));
@@ -65,7 +66,7 @@ fn a_portable_marker_keeps_the_settings_next_to_the_executable_and_takes_the_old
     assert_eq!(loaded_name(portable.clone()), Some("Ada".into()), "the copy starts with the settings it had");
     assert_eq!(loaded_name(old.clone()), Some("Ada".into()), "the installed app's stay where they were");
     // Later starts keep the portable copy's own settings.
-    write_prefs(&portable, &prefs("Grace"));
+    write_prefs(&portable, &prefs("Grace")).unwrap();
     assert_eq!(settings_dir(&probe(&root, Some(root.join("appdata")), None)), Some(portable.clone()));
     assert_eq!(loaded_name(portable), Some("Grace".into()), "never overwritten by the old ones again");
     let _ = std::fs::remove_dir_all(&root);
@@ -97,5 +98,26 @@ fn figcraft_config_dir_names_the_folder_and_empty_means_none() {
 fn without_a_platform_folder_there_are_no_settings() {
     let root = root("nowhere");
     assert_eq!(settings_dir(&probe(&root, None, None)), None, "not the current directory");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A Nightly keeps every part of its user state in the profile the Launcher validated, whatever
+/// the stable rules would say: the preferences, the recovery copies and the plugins all hang off
+/// this one folder (`config_dir`), so the stable app's folder is never read or written.
+#[test]
+fn a_nightly_profile_replaces_every_stable_data_root() {
+    let root = root("nightly");
+    let profile = root.join("profiles").join("figcraft");
+    let stable = root.join("appdata").join("FigCraft");
+    write_prefs(&stable, &prefs("stable user")).unwrap();
+    // The portable marker would decide for a stable start; the profile decides instead.
+    std::fs::write(root.join("app").join("portable"), "").unwrap();
+    let rules = probe(&root, Some(root.join("appdata")), None);
+    assert_eq!(config_dir_for(&Profile::Stable, &rules), Some(root.join("app").join("config")));
+    let nightly = Profile::NightlyV1(profile.clone());
+    assert_eq!(config_dir_for(&nightly, &rules), Some(profile.clone()));
+    assert_eq!(nightly.root(), Some(profile.as_path()));
+    assert_eq!(loaded_name(profile), None, "the stable preferences are not carried over");
+    assert_eq!(loaded_name(stable), Some("stable user".into()), "and they stay where they were");
     let _ = std::fs::remove_dir_all(&root);
 }

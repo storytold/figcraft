@@ -1,12 +1,13 @@
 //! Keyboard shortcuts driven through egui headless: number keys for opacity (two quick digits make
 //! an exact percentage), Shift+0/1/2 zoom, alignment and Shift+E/Shift+D panel keys, Cmd/Ctrl+K on
 //! the canvas and while editing text, text formatting keys while editing, and the hold-Z zoom tool.
-//! Modifiers are Cmd/Alt/Shift only, which mean the same on every platform.
+//! Every binding's keys also reach it as a control channel `ui.input` key on each platform. The
+//! driven modifiers are Cmd/Alt/Shift only, which mean the same on every platform.
 
 use egui::{Event, Key, Modifiers, pos2};
 use figcraft_doc::{NodeId, TextDecoration};
 use figcraft_engine::Session;
-use figcraft_engine::keymap::KEYS;
+use figcraft_engine::keymap::{self, KEYS, Platform};
 use serde_json::json;
 
 use crate::RightTab;
@@ -16,7 +17,7 @@ fn id(v: serde_json::Value) -> NodeId {
     NodeId(v["id"].as_u64().unwrap())
 }
 
-fn press(u: &mut Ui, key: Key, modifiers: Modifiers) {
+pub(crate) fn press(u: &mut Ui, key: Key, modifiers: Modifiers) {
     u.frame(vec![
         Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers },
         Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers },
@@ -51,6 +52,23 @@ fn setup() -> (Ui, NodeId, NodeId) {
 fn every_shortcut_reaches_something_the_app_runs() {
     for b in KEYS {
         assert!(crate::menus::available(b.id), "{} is bound but nothing runs it", b.id);
+    }
+}
+
+/// Every binding's own keys, sent as a control channel `ui.input` key, are keys it fires on, on
+/// each platform: on macOS a Cmd shortcut used to arrive with Ctrl held as well, which the exact
+/// comparison there never matched (#2361).
+#[test]
+fn every_shortcuts_keys_sent_as_control_input_reach_it_on_each_platform() {
+    for platform in [Platform::Mac, Platform::Other] {
+        for b in KEYS {
+            for spec in b.keys(platform) {
+                let Some((m, key)) = keymap::parse(spec) else { continue };
+                let event = json!({"key": key, "shift": m.shift, "alt": m.alt, "cmd": m.cmd, "ctrl": m.ctrl});
+                let got = crate::shortcuts::mods(crate::control::synthetic_mods(platform, &event));
+                assert!(keymap::matches(spec, platform, key, got), "{spec} ({}) sent as control input on {platform:?}", b.id);
+            }
+        }
     }
 }
 
@@ -90,7 +108,14 @@ fn shift_digits_zoom() {
     press(&mut u, Key::Num2, Modifiers::SHIFT);
     assert!(zoom(&u) > fit, "Shift+2 fits the smaller selection");
     let v = &u.app.session.ds().unwrap().view;
-    assert_eq!((v.cx, v.cy), (110.0, 40.0), "centred on it");
+    // Centred in the canvas above the bottom toolbar: the page centre sits half the toolbar's strip lower.
+    // The strip is the canvas's bottom edge less the pill's top, worked out here, not read back.
+    let strip = f64::from(u.app.canvas.rect.max.y - crate::toolbar::pill_rect(u.app.canvas.rect, 0.0).min.y);
+    assert!(strip > 20.0 && strip < 200.0, "the pill is a toolbar's height: {strip}");
+    assert!((v.bottom_inset - strip).abs() < 1e-3, "the app gives the engine the pill's strip: {} vs {strip}", v.bottom_inset);
+    let expect_cy = 40.0 + strip / 2.0 / v.zoom;
+    assert_eq!(v.cx, 110.0, "centred on it");
+    assert!((v.cy - expect_cy).abs() < 1e-9, "centred above the toolbar: {} vs {expect_cy}", v.cy);
     // `+` and `-` step the zoom.
     let z = zoom(&u);
     press(&mut u, Key::Minus, Modifiers::NONE);
@@ -124,8 +149,12 @@ fn panel_keys_and_cmd_k() {
     press(&mut u, Key::D, Modifiers::SHIFT);
     assert_eq!(u.app.ui.right_tab, RightTab::Design);
     let collapsed = u.app.ui.left_collapsed;
+    let minimized = |u: &Ui| u.app.session.ds().unwrap().view.ui_minimized;
     press(&mut u, Key::Backslash, Modifiers::SHIFT | Modifiers::COMMAND);
-    assert_eq!(u.app.ui.left_collapsed, !collapsed, "Shift+Cmd+\\ toggles the left sidebar");
+    assert!(minimized(&u), "Shift+Cmd+\\ minimizes the interface");
+    assert_eq!(u.app.ui.left_collapsed, collapsed, "without collapsing the left sidebar for good");
+    press(&mut u, Key::Backslash, Modifiers::SHIFT | Modifiers::COMMAND);
+    assert!(!minimized(&u), "and back");
     press(&mut u, Key::K, Modifiers::COMMAND);
     assert!(u.app.ui.palette.is_some(), "Cmd+K opens Actions on the canvas");
 }
@@ -196,4 +225,17 @@ fn shortcuts_panel_does_not_show_on_the_home_screen() {
     u.app.ui.shortcuts_panel = true;
     u.frame(vec![]);
     assert!(!u.app.ui.shortcuts_panel, "the panel closes on the home screen");
+}
+
+/// The strip the bottom toolbar covers is given to the engine while the toolbar shows and is zero
+/// when the interface is hidden.
+#[test]
+fn the_toolbar_strip_is_zero_when_the_interface_is_hidden() {
+    let (mut u, _, _) = setup();
+    u.frame(vec![]);
+    u.frame(vec![]);
+    assert!(u.app.session.ds().unwrap().view.bottom_inset > 0.0, "shown");
+    u.app.session.ds_mut().unwrap().view.ui_hidden = true;
+    u.frame(vec![]);
+    assert_eq!(u.app.session.ds().unwrap().view.bottom_inset, 0.0, "hidden");
 }

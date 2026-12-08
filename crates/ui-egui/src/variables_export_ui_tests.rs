@@ -77,6 +77,18 @@ fn css_export_downloads_custom_properties() {
 }
 
 #[test]
+fn an_export_that_leaves_something_out_says_what() {
+    let (mut app, got) = browser(true);
+    app.session.execute("variable.createCollection", &json!({"name": "Brand", "modes": ["Light", "Dark", "Contrast"]})).unwrap();
+    export_dialog(&mut app, "uno");
+    let got = got.lock().unwrap();
+    let [(name, _)] = got.as_slice() else { panic!("one download, got {}", got.len()) };
+    assert!(name.ends_with(".variables.cs"), "{name}");
+    let said = toast(&app);
+    assert!(said.contains(name.as_str()) && said.contains("Contrast"), "{said}");
+}
+
+#[test]
 fn a_refused_download_says_so() {
     let (mut app, got) = browser(false);
     export_dialog(&mut app, "json");

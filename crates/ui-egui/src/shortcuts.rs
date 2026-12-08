@@ -63,6 +63,13 @@ pub fn lookup(context: keymap::Context, key: Key, physical: Option<Key>, m: Modi
     keymap::lookup(platform(), context, key.name(), held)
 }
 
+/// Whether binding `b` is live for the app as it is. Cmd/Ctrl+Enter adds a mind map node's child
+/// only from a mind map node (selected, or being typed in); anywhere else the key is nobody's on
+/// the canvas and ends the edit while typing, as before the binding.
+pub(crate) fn applies(app: &FigApp, b: &keymap::Binding) -> bool {
+    b.id != "board.mindMapAdd" || figcraft_engine::board::mind_node_target(&app.session).is_some()
+}
+
 /// The key a menu shows for a command.
 pub fn shortcut(id: &str) -> Option<&'static str> {
     keymap::primary(id, platform())
@@ -165,20 +172,39 @@ pub(crate) fn handle_input(
     // An image-only clipboard brings no paste event with text: the desktop shell sends an image
     // paste event instead, and in the browser it's the key press that pastes.
     let paste_event = events.iter().any(|e| matches!(e, Event::Paste(_)));
-    let paste_key = events.iter().any(|e| matches!(e, Event::Key { key: Key::V, pressed: true, repeat: false, modifiers, .. } if modifiers.command && v_binding(*modifiers) == Some("edit.paste")));
+    let paste_key = events.iter().any(|e| matches!(e, Event::Key { key: Key::V, pressed: true, repeat: false, modifiers, .. } if modifiers.command && cmd_binding(Key::V, *modifiers) == Some("edit.paste")));
     if paste.image || (paste_key && !paste_event) {
         crate::menus::paste(app, None, None);
     }
     let now = ctx.input(|i| i.time);
+    // The modifiers held at each event, and the command the last Cmd/Ctrl+C press ran (a repeat
+    // runs none) and its copy event hasn't claimed yet.
+    let mut held = paste.held;
+    let mut c_ran = None;
     for ev in &events {
         match ev {
-            // egui-winit sends Cmd/Ctrl+C as a copy event whatever Alt does, so Copy properties
-            // (Alt+Cmd/Ctrl+C) arrives here and never as a key.
-            Event::Copy => {
-                let props = ctx.input(|i| i.modifiers.alt);
-                crate::menus::invoke(app, if props { "edit.copyProperties" } else { "edit.copy" });
+            Event::ModifiersChanged(m) => held = *m,
+            Event::WindowFocused(false) => held = Modifiers::NONE,
+            // A key carries the modifiers held at it, with or without a modifier change event.
+            Event::Key { key, pressed, repeat, modifiers, .. } => {
+                held = *modifiers;
+                if *key == Key::C && *pressed && !*repeat && modifiers.command {
+                    c_ran = cmd_binding(Key::C, *modifiers);
+                }
             }
-            Event::Cut => cut(app),
+            _ => {}
+        }
+        match ev {
+            // A copy event can come with Alt or Shift held (Copy properties, Copy as PNG/SVG): the
+            // chord held at the event picks the command, unless its key press already ran it (the
+            // key path leaves a plain Copy to the event).
+            Event::Copy => {
+                let id = cmd_binding(Key::C, held).unwrap_or("edit.copy");
+                if c_ran.take() != Some(id) || id == "edit.copy" {
+                    crate::menus::invoke(app, id);
+                }
+            }
+            Event::Cut => cut(app, ctx.input(|i| i.modifiers)),
             Event::Paste(text) if !paste.drop_text => crate::menus::paste(app, Some(text), None),
             Event::Key { key, physical_key, pressed: true, modifiers, repeat }
                 if key_event(app, *key, *physical_key, *modifiers, *repeat, now, ctx) =>
@@ -192,13 +218,18 @@ pub(crate) fn handle_input(
 
 /// Cut: usually the layers. Windows sends Shift+Delete (remove the points and heal the path)
 /// as a cut command and never as a key, so in vector edit mode the selection is points: they are
-/// removed, a heal joining the path through them.
-fn cut(app: &mut FigApp) {
+/// removed, a heal joining the path through them. Ctrl/Cmd+X is the real Cut: with points or
+/// segments selected the engine copies them and removes them, staying in edit mode (#1875).
+fn cut(app: &mut FigApp, modifiers: egui::Modifiers) {
     let Some(ve) = app.session.ds().ok().and_then(|d| d.vector_edit.clone()) else {
         crate::menus::invoke(app, "edit.cut");
         return;
     };
-    if ve.parts().iter().any(|p| !p.vertices.is_empty()) {
+    if modifiers.command {
+        if ve.parts().iter().any(|p| !p.vertices.is_empty() || !p.segments.is_empty()) {
+            crate::menus::invoke(app, "edit.cut");
+        }
+    } else if ve.parts().iter().any(|p| !p.vertices.is_empty()) {
         app.run("vector.deleteHeal", json!({}));
     } else if ve.parts().iter().any(|p| !p.segments.is_empty()) {
         app.run("vector.edit.delete", json!({}));
@@ -210,14 +241,28 @@ fn cut(app: &mut FigApp) {
 const FROM_A_FIELD: [&str; 2] = ["file.save", "file.saveAs"];
 
 /// A save deferred until its panel field commits, bound to the originating file and window.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct AfterFieldSave {
     command: &'static str,
     document: u64,
     window: u64,
+    /// The roots of the agent input that pressed it (#2740): the save runs inside them a frame
+    /// later, when that input's own confinement has ended.
+    roots: Option<std::sync::Arc<figcraft_engine::file_access::Roots>>,
 }
 
 impl AfterFieldSave {
+    /// A deferred `command` for `document` in window `window`, as a field's save chord leaves it.
+    #[cfg(test)]
+    pub(crate) fn deferred(
+        command: &'static str,
+        document: u64,
+        window: u64,
+        roots: Option<std::sync::Arc<figcraft_engine::file_access::Roots>>,
+    ) -> Self {
+        Self { command, document, window, roots }
+    }
+
     /// Run a deferred field-save binding only if the originating window still exists and owns
     /// the document; temporarily activate that document, run the binding, then restore the
     /// previously front tab.
@@ -231,7 +276,7 @@ impl AfterFieldSave {
         let front = app.session.ds().ok().map(|d| d.uid);
         app.session.active = index;
         // Save as captures this owner in PendingDialog before the visible tab is restored.
-        run_binding(app, self.command);
+        figcraft_engine::file_access::confined(self.roots.as_ref(), || run_binding(app, self.command));
         if let Some(index) = front.and_then(|uid| app.session.docs.iter().position(|d| d.uid == uid)) {
             app.session.active = index;
         }
@@ -288,7 +333,9 @@ pub(crate) fn prepare_field_save(app: &FigApp, ctx: &Context) -> Option<AfterFie
     }
     let frame = ctx.cumulative_frame_nr();
     ctx.data_mut(|d| d.insert_temp(marker, (editor, frame)));
-    Some(AfterFieldSave { command, document, window: app.windows.current })
+    // Pressed by an agent's queued input: the frame applying it is confined to these roots.
+    let roots = app.applied_frame.and(app.applied_roots.clone());
+    Some(AfterFieldSave { command, document, window: app.windows.current, roots })
 }
 
 /// Widget IDs are reused between documents. Routing may have replaced the prepared owner since
@@ -346,13 +393,14 @@ pub(crate) fn release_field_for_save(response: &egui::Response) {
     }
 }
 
-/// The command Cmd/Ctrl+V runs with `m` held too: `edit.paste`, `edit.pasteOver` (Shift),
-/// `edit.pasteProperties` (Alt), or `None` for a chord nothing is bound to. The keymap decides.
-fn v_binding(m: Modifiers) -> Option<&'static str> {
-    lookup(keymap::Context::Canvas, Key::V, Some(Key::V), Modifiers { command: true, ..m }).map(|b| b.id)
+/// The command Cmd/Ctrl+`key` runs with `m` held too (for V: `edit.paste`, `edit.pasteOver` with
+/// Shift, `edit.pasteProperties` with Alt), or `None` for a chord nothing is bound to. The keymap
+/// decides.
+fn cmd_binding(key: Key, m: Modifiers) -> Option<&'static str> {
+    lookup(keymap::Context::Canvas, key, Some(key), Modifiers { command: true, ..m }).map(|b| b.id)
 }
 
-/// What this frame's paste events ask for ([`paste_events`]).
+/// What this frame's paste and copy events ask for ([`paste_events`]).
 #[derive(Clone, Copy, Default)]
 pub struct PasteEvents {
     /// The clipboard holds an image and no text: paste it.
@@ -360,6 +408,9 @@ pub struct PasteEvents {
     /// This frame's paste event belongs to another command or an unbound chord: its text isn't
     /// pasted.
     pub drop_text: bool,
+    /// The modifiers held when this frame's events began: each copy event takes the chord held at
+    /// it from these and the modifier changes and keys before it.
+    pub held: Modifiers,
 }
 
 /// egui-winit swallows a plain Cmd/Ctrl+V, press and release, and sends a paste event for text or
@@ -370,13 +421,15 @@ pub struct PasteEvents {
 /// presenter still carry.
 pub fn paste_events(app: &mut FigApp, ctx: &Context) -> PasteEvents {
     let held = &mut app.ui.held;
-    let mut out = PasteEvents::default();
+    let mut out = PasteEvents { held: *held, ..Default::default() };
     ctx.input(|i| {
         for ev in &i.raw.events {
             match ev {
                 Event::ModifiersChanged(m) => *held = *m,
+                // A key carries the modifiers held at it, with or without a modifier change event.
+                Event::Key { modifiers, .. } => *held = *modifiers,
                 // Without Cmd/Ctrl held it's another paste key (Shift+Insert, a Paste key).
-                Event::Paste(_) if held.command => out.drop_text |= v_binding(*held) != Some("edit.paste"),
+                Event::Paste(_) if held.command => out.drop_text |= cmd_binding(Key::V, *held) != Some("edit.paste"),
                 Event::PasteImage(_) => out.image = true,
                 // Keys let go in another window never come back as releases.
                 Event::WindowFocused(false) => *held = Modifiers::NONE,
@@ -407,6 +460,9 @@ pub fn run_binding(app: &mut FigApp, id: &str) {
         "edit.delete" if app.session.tool.pen.is_some() => {
             let _ = app.session.pen_finish();
         }
+        "edit.pickColor" if app.ui.picker.is_some() => {
+            app.run("edit.pickColor", json!({"apply": false}));
+        }
         // Enter with a shape or frame tool chosen places one in the middle of the view.
         "select.children" if !dev && app.session.tool.tool.draws_shape() => {
             app.run("tool.place", json!({}));
@@ -417,6 +473,10 @@ pub fn run_binding(app: &mut FigApp, id: &str) {
 }
 
 fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, repeat: bool, now: f64, ctx: &Context) -> bool {
+    // The stamp wheel takes every key while it is open (its own: the arrows, Enter, Escape).
+    if crate::stamp_wheel::open(app) {
+        return true;
+    }
     if key == Key::Escape && crate::proto_panel::close_editor(ctx) {
         return true;
     }
@@ -428,7 +488,24 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
     if key == Key::Escape && !egui::Popup::is_any_open(ctx) && crate::colorpicker::close_if_open(app) {
         return true;
     }
-    if key_box(app, key, m) {
+    // So does a variant property's Edit property window (#2345).
+    if key == Key::Escape && !egui::Popup::is_any_open(ctx) && app.ui.prop_edit.take().is_some() {
+        return true;
+    }
+    // And the auto layout's settings popover, unless one of its dropdowns takes this Escape.
+    if key == Key::Escape && !egui::Popup::is_any_open(ctx) && crate::layout_panel::close_settings(app) {
+        return true;
+    }
+    // And the stroke's advanced settings popover, the same way.
+    if key == Key::Escape && !egui::Popup::is_any_open(ctx) && crate::right::close_stroke_settings(app) {
+        return true;
+    }
+    // A fill, stroke or effect row highlighted in the Design panel: Escape lets it go, before the
+    // binding deselects the layers.
+    if key == Key::Escape && m.is_none() && !egui::Popup::is_any_open(ctx) && crate::property_rows::escape(app) {
+        return true;
+    }
+    if key_pick(app, key, m) || key_box(app, key, m) {
         return true;
     }
     // Enter or Escape finishes crop mode (the crop is already applied).
@@ -453,7 +530,7 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
             return true;
         }
     }
-    if let Some(b) = lookup(keymap::Context::Canvas, key, physical, m) {
+    if let Some(b) = lookup(keymap::Context::Canvas, key, physical, m).filter(|b| applies(app, b)) {
         // Copy/cut/paste arrive as clipboard events on most platforms.
         if matches!(b.id, "edit.copy" | "edit.cut" | "edit.paste") {
             return true;
@@ -466,10 +543,6 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
         }
         return true;
     }
-    // Arrows move through the layers panel while it has the keyboard.
-    if app.ui.layers_focus && !m.command && !m.alt && crate::layers::key_nav(app, key, m.shift) {
-        return true;
-    }
     // Arrow nudges, Alt held too (measuring stays on while the selection moves); with nothing
     // selected the arrows pan the view.
     let (dx, dy) = match key {
@@ -480,10 +553,29 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
         _ => (0.0, 0.0),
     };
     if (dx, dy) != (0.0, 0.0) {
-        if app.session.selection().is_empty() {
+        if app.session.selection().is_empty() && app.session.tool.tool.draws_shape() && !app.session.tool.dev_mode && !m.command && !m.alt {
+            // A shape or frame tool chosen: the arrows show the placement crosshair in the middle
+            // of the view and move it; Enter places there (Accessibility at Figma).
+            app.run("tool.crosshair", json!({"dx": dx, "dy": dy, "big": m.shift}));
+        } else if app.session.selection().is_empty() {
             app.run("view.pan", json!({"dx": dx, "dy": dy, "big": m.shift}));
         } else if crate::menus::dev_mode_refuses(app, "transform.nudge") {
             // Dev Mode: said so, nothing moves.
+        } else if m.command && m.alt {
+            // Cmd/Ctrl+Alt+arrows rotate a degree at a time, 15 with Shift (Accessibility at
+            // Figma); down and right turn clockwise, up and left back (the documentation doesn't
+            // say which way). Not while points are being edited: the layer must not turn under
+            // the editor, and no key rotates points. About the selection's rotation origin (the
+            // moved one, else the centre of the rotated selection box), so repeated turns stay put.
+            if app.session.ds().is_ok_and(|d| d.vector_edit.is_some()) {
+                return true;
+            }
+            let step = if m.shift { 15.0 } else { 1.0 };
+            let origin = app.session.ds().ok().and_then(|d| d.origin_point());
+            app.run(
+                "transform.rotate",
+                json!({"degrees": if dx + dy < 0.0 { -step } else { step }, "cx": origin.map(|o| o.x), "cy": origin.map(|o| o.y)}),
+            );
         } else if m.command {
             // Cmd/Ctrl+arrows resize: right/down grow, left/up shrink.
             app.run("transform.nudgeSize", json!({"dw": dx, "dh": dy, "big": m.shift}));
@@ -492,18 +584,21 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
         }
         return true;
     }
-    if m.is_none() && !repeat && opacity_digit(app, key, now) {
-        return true;
-    }
-    false
+    m.is_none() && !repeat && opacity_digit(app, key, now)
 }
 
 /// Keys while a selection box drawn from the keyboard shows (`select.area`, Alt+Space or Ctrl+Space,
 /// F8): the arrows move it, Cmd/Ctrl+arrows or Shift+arrows move its far corner, sizing it (Shift
 /// with Cmd/Ctrl: five times as far), by 10 screen pixels; Enter selects what it covers like a
 /// marquee (Shift toggles, Cmd/Ctrl takes nested layers), Escape drops it.
-fn key_box(app: &mut FigApp, key: Key, m: Modifiers) -> bool {
+pub(crate) fn key_box(app: &mut FigApp, key: Key, m: Modifiers) -> bool {
     let Some(mut b) = app.ui.key_box else { return false };
+    // Tab: the box becomes the pick cursor.
+    if key == Key::Tab && m.is_none() {
+        app.ui.key_box = None;
+        app.start_pick_select();
+        return true;
+    }
     let size = m.shift || m.command;
     let step = if m.shift && m.command { 50.0 } else { 10.0 } / app.session.ds().map_or(1.0, |d| d.view.zoom.max(1e-6));
     let (dx, dy) = match key {
@@ -538,9 +633,86 @@ fn key_box(app: &mut FigApp, key: Key, m: Modifiers) -> bool {
     }
 }
 
+/// The sibling `dir` rows away from layer `id` in the Layers panel (down for 1, up for -1,
+/// wrapping), as `select.next` and `select.previous` walk: the list shows the last child on top.
+fn pick_sibling(doc: &figcraft_doc::Document, id: figcraft_doc::NodeId, dir: i64) -> Option<figcraft_doc::NodeId> {
+    let siblings = &doc.node(doc.node(id)?.parent?)?.children;
+    let n = i64::try_from(siblings.len()).ok()?;
+    let idx = i64::try_from(siblings.iter().position(|c| *c == id)?).ok()?;
+    siblings.get(usize::try_from((idx - dir).rem_euclid(n)).ok()?).copied()
+}
+
+/// Keys while the pick cursor shows ([`FigApp::start_pick_select`]): Tab and Shift+Tab move it between
+/// sibling layers in Layers-panel order, Enter into the top child of a frame or group, Shift+Enter
+/// out to the parent (never the page), Space selects the layer under it, Escape or a click on the canvas drops it (#1836).
+pub(crate) fn key_pick(app: &mut FigApp, key: Key, m: Modifiers) -> bool {
+    if app.ui.pick.is_none() {
+        return false;
+    }
+    // Picked in another document (one switched away from or closed since) or deleted: gone.
+    let Some(at) = app.picked() else {
+        app.ui.pick = None;
+        return false;
+    };
+    let Ok(uid) = app.session.ds().map(|d| d.uid) else { return false };
+    let Ok(doc) = app.session.doc() else { return false };
+    let Some(node) = doc.node(at) else { return false };
+    let plain = !m.command && !m.alt && !m.ctrl;
+    let next = match key {
+        Key::Tab if plain => pick_sibling(doc, at, if m.shift { -1 } else { 1 }),
+        Key::Enter if plain && m.shift => node.parent.filter(|p| doc.node(*p).is_some_and(|n| !n.is_page())),
+        Key::Enter if plain => node.children.last().copied(),
+        Key::Space if m.is_none() => {
+            app.ui.pick = None;
+            app.run("select.set", json!({"ids": [at]}));
+            return true;
+        }
+        Key::Escape => {
+            app.ui.pick = None;
+            return true;
+        }
+        _ => return false,
+    };
+    if let Some(n) = next {
+        app.ui.pick = Some((uid, n));
+    }
+    true
+}
+
 impl FigApp {
+    /// The layer the pick cursor is on, while its document is the one in front and the layer is
+    /// still there, on the page shown (#1836).
+    pub(crate) fn picked(&self) -> Option<figcraft_doc::NodeId> {
+        let (uid, id) = self.ui.pick?;
+        let ds = self.session.ds().ok()?;
+        (ds.uid == uid && ds.doc.page_of(id) == Some(ds.page)).then_some(id)
+    }
+
+    /// Pick select: the pink outline on the first selected layer, or on the page's top layer when
+    /// nothing is selected; the keys walk the
+    /// layer tree from there ([`key_pick`]).
+    pub(crate) fn start_pick_select(&mut self) {
+        let Ok(ds) = self.session.ds() else { return };
+        let top = self.session.page().ok().and_then(|p| ds.doc.node(p)).and_then(|n| n.children.last().copied());
+        let Some(at) = ds.selection.first().copied().or(top) else {
+            self.toast(crate::i18n::tr("Nothing to pick: the page is empty"));
+            return;
+        };
+        self.ui.pick = Some((ds.uid, at));
+        self.toast(crate::i18n::tr(
+            "Pick select: Tab and Shift+Tab move between layers, Enter goes into one, Shift+Enter out, Space selects, Escape cancels",
+        ));
+    }
+
     /// Show a selection box for the keyboard: around the selection, else in the middle of the view.
+    /// The chord again while the box shows switches to pick select, and while the pick cursor
+    /// shows brings the box back.
     pub(crate) fn start_key_box(&mut self) {
+        if self.ui.key_box.take().is_some() {
+            self.start_pick_select();
+            return;
+        }
+        self.ui.pick = None;
         let Ok(ds) = self.session.ds() else { return };
         let zoom = ds.view.zoom.max(1e-6);
         let around = ds.selection.iter().filter_map(|i| ds.doc.world_bounds(*i)).reduce(|a, b| a.union(b));
@@ -667,6 +839,10 @@ fn text_keys(app: &mut FigApp, ctx: &Context, events: &[Event], ime_input: Optio
     let reject_ime = ime_input.is_some_and(|baseline| baseline.interrupted(app));
     // A key that ran a shortcut swallows the text it also produced (Alt+. types "≥" on macOS).
     let mut skip_text = false;
+    let paste_in_batch = events.iter().any(|e| matches!(e, Event::Paste(_)));
+    // The browser sends Shift/Alt+Cmd/Ctrl+V's keys along with its paste event: the chord on the
+    // key, not the modifiers still held when the paste is handled, says to match the style.
+    let match_style = events.iter().any(|e| matches!(e, Event::Key { key: Key::V, pressed: true, modifiers: m, .. } if match_style_chord(*m)));
     for ev in events {
         if reject_ime && matches!(ev, Event::Ime(_)) {
             continue;
@@ -678,9 +854,23 @@ fn text_keys(app: &mut FigApp, ctx: &Context, events: &[Event], ime_input: Optio
                 }
             }
             Event::Ime(ime) => ime_event(app, ctx, ime),
-            Event::Paste(t) => insert_text(app, ctx, t),
+            Event::Paste(t) => paste_text(app, ctx, t, match_style),
+            // An image copied in another app, while typing in a mind map node: it goes on the node.
+            Event::PasteImage(_) if !paste_in_batch => {
+                crate::menus::paste_mind_image(app);
+            }
             Event::Copy => copy_or_cut(app, ctx, false),
             Event::Cut => copy_or_cut(app, ctx, true),
+            // On the desktop the chord comes without a paste event: paste the clipboard's characters.
+            Event::Key { key: Key::V, pressed: true, modifiers: m, .. } if match_style_chord(*m) => {
+                if !paste_in_batch
+                    && !app.control_synthetic
+                    && let Some(t) = app.services.clipboard_get_text()
+                {
+                    insert_text(app, ctx, &t);
+                }
+                skip_text = true;
+            }
             Event::Key { key, physical_key, pressed: true, modifiers: m, .. } if text_key_event(app, ctx, *key, *physical_key, *m) => {
                 skip_text = true;
             }
@@ -697,6 +887,33 @@ fn text_keys(app: &mut FigApp, ctx: &Context, events: &[Event], ime_input: Optio
 fn insert_text(app: &mut FigApp, ctx: &Context, t: &str) {
     let before = ime_stamp(app);
     if let Err(e) = figcraft_engine::textedit::insert(&mut app.session, t) {
+        app.toast(e.to_string());
+    }
+    if ime_stamp(app) != before {
+        note_ime_application_change(app, ctx);
+    }
+}
+
+/// Shift or Alt with Cmd/Ctrl, the Paste and match style chord with V. Shift alone is another
+/// paste key (Shift+Insert), which keeps the copied formatting.
+fn match_style_chord(m: Modifiers) -> bool {
+    m.command && (m.alt || m.shift)
+}
+
+/// Paste `t` into the edit: with the formatting it was copied with when it's the characters
+/// FigCraft last copied and `match_style` is off, otherwise in the style at the caret. In a mind
+/// map node, a list of several lines becomes topics after it instead.
+fn paste_text(app: &mut FigApp, ctx: &Context, t: &str, match_style: bool) {
+    if crate::menus::paste_mind_topics(app, t) {
+        return;
+    }
+    let pasted = t.replace("\r\n", "\n").replace('\r', "\n");
+    let Some(copied) = app.ui.text_copy.clone().filter(|c| !match_style && c.text == pasted) else {
+        insert_text(app, ctx, t);
+        return;
+    };
+    let before = ime_stamp(app);
+    if let Err(e) = figcraft_engine::textedit::insert_rich(&mut app.session, &copied) {
         app.toast(e.to_string());
     }
     if ime_stamp(app) != before {
@@ -758,6 +975,7 @@ fn copy_or_cut(app: &mut FigApp, ctx: &Context, cut: bool) {
         && let Some(text) = &selected
     {
         app.clipboard_set_text(text);
+        app.ui.text_copy = figcraft_engine::textedit::selected_rich_text(&app.session);
     }
     if cut && selected.is_some() {
         let _ = figcraft_engine::textedit::key(&mut app.session, "Delete", false, false, false);
@@ -856,7 +1074,7 @@ fn text_line_index(app: &FigApp, id: figcraft_doc::NodeId, p: figcraft_geom::Poi
 
 /// Shortcuts live while editing text (Bold, lists, alignment, size/weight/spacing steps, Save…).
 fn text_shortcut(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers) -> bool {
-    match lookup(keymap::Context::Text, key, physical, m) {
+    match lookup(keymap::Context::Text, key, physical, m).filter(|b| applies(app, b)) {
         Some(b) => {
             crate::menus::invoke(app, b.id);
             true

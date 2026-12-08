@@ -123,3 +123,15 @@ fn initialize_names_the_roots_and_no_roots_changes_nothing() {
     assert_eq!(call(&mut free, "create_node", json!({"type": "frame", "width": 4, "height": 4}))["isError"], false);
     assert_eq!(call(&mut free, "export", json!({"format": "png", "path": d.p("outside/free.png")}))["isError"], false);
 }
+
+// `agent_folders` through the server names the roots a headless session is confined to (the
+// server's agent wrapper once dropped it, so the call asked an engine that has no `agent.folders`).
+#[test]
+fn agent_folders_names_the_roots() {
+    let d = Dirs::new("folders");
+    let r = call(&mut d.server(), "agent_folders", json!({}));
+    assert_eq!(r["isError"], false, "{r}");
+    let answer: Value = serde_json::from_str(&text(&r)).unwrap();
+    assert_eq!(answer["confined"], true, "{answer}");
+    assert!(answer["write_folder"].as_str().is_some_and(|w| w.ends_with("out")), "{answer}");
+}

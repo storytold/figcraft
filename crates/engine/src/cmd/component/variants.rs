@@ -1,6 +1,6 @@
 use super::{
-    BTreeMap, BTreeSet, Document, EngineError, Node, NodeId, NodeKind, Result, Session, Value, bad, inside_instance, json, owning_instance,
-    req_targets, roots, set_name_from, string, targets, variant_name, variant_options, variant_props, variant_set, z_sorted,
+    BTreeMap, BTreeSet, Document, EngineError, Node, NodeId, NodeKind, Result, Session, Value, bad, create, id_of, inside_instance, json,
+    owning_instance, req_targets, roots, set_name_from, string, targets, variant_name, variant_options, variant_props, variant_set, z_sorted,
 };
 
 /// Wrap components in a new component set (named after the first) placed around them.
@@ -68,7 +68,8 @@ pub fn can_add_variant(doc: &Document, id: NodeId) -> bool {
 }
 
 /// Wrap `ids` (z-sorted main components) in a new component set, naming them "Property 1=Default",
-/// "Property 1=VariantN" unless already in prop=value form. Returns the set.
+/// "Property 1=VariantN" unless already in prop=value form, each with the component properties
+/// any of them has. Returns the set.
 fn make_variant_set(cmd: &str, doc: &mut Document, ids: &[NodeId]) -> Result<NodeId> {
     let set = wrap_in_set(cmd, doc, ids)?;
     for (k, i) in ids.iter().enumerate() {
@@ -77,6 +78,7 @@ fn make_variant_set(cmd: &str, doc: &mut Document, ids: &[NodeId]) -> Result<Nod
             node.name = format!("Property 1={}", if k == 0 { "Default".to_string() } else { format!("Variant{}", k + 1) });
         }
     }
+    super::props::share_props(doc, ids)?;
     Ok(set)
 }
 
@@ -94,8 +96,77 @@ pub(super) fn combine(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"id": set}))
 }
 
+/// Why `ids` (distinct) can't each become a component of a new set (`component.createSet`), or
+/// `None` when they can: layers inside an instance, library copies, instances, components and
+/// component sets, and a layer inside another one of `ids`.
+fn create_set_refusal(doc: &Document, ids: &[NodeId]) -> Option<&'static str> {
+    if ids.iter().any(|i| inside_instance(doc, *i)) {
+        Some("layers inside an instance can't become components")
+    } else if ids.iter().any(|i| doc.is_remote(*i)) {
+        Some(crate::library::READ_ONLY)
+    } else if ids.iter().any(|i| {
+        doc.node(*i).is_some_and(|n| matches!(n.kind, NodeKind::Instance { .. } | NodeKind::Component { .. } | NodeKind::ComponentSet { .. }))
+    }) {
+        Some("select layers that aren't components, component sets or instances")
+    } else if roots(doc, ids).len() != ids.len() {
+        Some("a layer can't be in a set with one inside it")
+    } else {
+        None
+    }
+}
+
+/// Whether "Create component set" is on offer for `ids`: at least one layer that
+/// [`create_set_refusal`] lets through.
+pub fn can_create_set(doc: &Document, ids: &[NodeId]) -> bool {
+    let distinct: Vec<NodeId> = ids.iter().copied().collect::<BTreeSet<_>>().into_iter().collect();
+    !distinct.is_empty() && distinct.iter().all(|i| doc.contains(*i)) && create_set_refusal(doc, &distinct).is_none()
+}
+
+/// `component.createSet`: each target becomes a component (as `component.createMultiple` makes
+/// them) and all are wrapped in place in a component set, 20 px around, named as Figma names them:
+/// variants "Property 1=<layer name>" in left-to-right order (a name holding `=` is kept); layers
+/// that all share a name give a set of that name with "Property 1=Default" variants; otherwise the
+/// set is "Component N".
+pub(super) fn create_set(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "component.createSet";
+    let mut seen = BTreeSet::new();
+    let ids: Vec<NodeId> = req_targets(cmd, s, p)?.into_iter().filter(|i| seen.insert(*i)).collect();
+    let doc = s.doc()?;
+    if let Some(why) = create_set_refusal(doc, &ids) {
+        return Err(EngineError::Disabled(cmd.into(), why.into()));
+    }
+    let mut made = Vec::new();
+    for i in roots(doc, &ids) {
+        let r = create(s, &json!({"ids": [i]}))?;
+        made.push(id_of(&r["id"]).ok_or_else(|| bad(cmd, "component creation failed"))?);
+    }
+    let doc = s.doc_mut()?;
+    // Left to right by world x, ties by y: the variants' order, and the values' order.
+    let mut by_x: Vec<(NodeId, f64, f64)> = made.iter().map(|i| doc.world_bounds(*i).map_or((*i, 0.0, 0.0), |b| (*i, b.x0, b.y0))).collect();
+    by_x.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.2.total_cmp(&b.2)));
+    let names: Vec<String> = by_x.iter().map(|(i, ..)| doc.node(*i).map(|n| n.name.clone()).unwrap_or_default()).collect();
+    let same = names.windows(2).all(|w| w.first() == w.get(1)) && names.first().is_some_and(|n| !n.is_empty() && !n.contains('='));
+    let set_name = match names.first() {
+        Some(n) if same => n.clone(),
+        _ => doc.next_name("Component"),
+    };
+    for ((i, ..), name) in by_x.iter().zip(&names) {
+        let node = doc.get_mut(*i)?;
+        if same {
+            node.name = "Property 1=Default".into();
+        } else if !name.contains('=') {
+            node.name = format!("Property 1={name}");
+        }
+    }
+    let ordered = z_sorted(doc, &made);
+    let set = wrap_in_set(cmd, doc, &ordered)?;
+    doc.get_mut(set)?.name = set_name;
+    s.set_selection(vec![set]);
+    Ok(json!({"id": set}))
+}
+
 /// Grow a component set so it wraps its variants with 20 px of padding (right and bottom).
-pub(super) fn fit_set(doc: &mut Document, set: NodeId) {
+pub(crate) fn fit_set(doc: &mut Document, set: NodeId) {
     let Some(kids) = doc.node(set).map(|n| n.children.clone()) else { return };
     let (mut w, mut h) = (0.0f64, 0.0f64);
     for c in kids {
@@ -127,6 +198,7 @@ pub(super) fn add_variant(s: &mut Session, p: &Value) -> Result<Value> {
         },
         _ => return Err(bad(cmd, "select a component set or component")),
     };
+    let beside = p.get("beside").and_then(Value::as_bool).unwrap_or(false);
     let options = variant_options(doc, set);
     let mut pairs = variant_props(&doc.get(base)?.name);
     let order: Vec<String> = options.iter().map(|(k, _)| k.clone()).collect();
@@ -147,6 +219,19 @@ pub(super) fn add_variant(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         (Some(_), None) => return Err(bad(cmd, "`value` is required with `property`")),
+        _ if beside => {
+            // The variant's first value with " copy" (" copy 2"…): the copy reads as its own.
+            let prop = order.first().cloned().unwrap_or_else(|| "Property 1".into());
+            let stem = pairs.get(&prop).filter(|v| !v.is_empty()).map_or_else(|| "Variant".to_string(), |v| format!("{v} copy"));
+            let mut k = 1;
+            loop {
+                pairs.insert(prop.clone(), if k == 1 { stem.clone() } else { format!("{stem} {k}") });
+                if !existing.contains(&pairs) || k > 10_000 {
+                    break;
+                }
+                k += 1;
+            }
+        }
         _ => {
             let prop = order.first().cloned().unwrap_or_else(|| "Property 1".into());
             let mut k = existing.len() + 1;
@@ -160,18 +245,30 @@ pub(super) fn add_variant(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let name = variant_name(&pairs, &order);
-    let bottom = doc
-        .get(set)?
-        .children
-        .iter()
-        .filter_map(|c| doc.node(*c))
-        .map(|n| figcraft_geom::transform_rect_bbox(n.transform, n.local_rect()).y1)
-        .fold(0.0f64, f64::max);
-    let dup = doc.duplicate_into(base, set, None)?;
+    let boxes: Vec<figcraft_geom::Rect> =
+        doc.get(set)?.children.iter().filter_map(|c| doc.node(*c)).map(|n| figcraft_geom::transform_rect_bbox(n.transform, n.local_rect())).collect();
+    let bottom = boxes.iter().map(|b| b.y1).fold(0.0f64, f64::max);
+    // An absolutely positioned variant stays out of the flow, and so does its copy: that one is placed.
+    let flows = doc.get(set)?.layout.is_some() && !doc.get(base)?.child_layout.absolute;
+    // Beside the variant: next in the set's order (an auto layout set places it there), and in a
+    // set without one 20 px to its right when no variant is in the way.
+    let index = if beside { doc.get(set)?.children.iter().position(|c| *c == base).map(|i| i + 1) } else { None };
+    let right = doc.node(base).map(|n| figcraft_geom::transform_rect_bbox(n.transform, n.local_rect())).and_then(|b| {
+        let shift = b.width() + 20.0;
+        let spot = figcraft_geom::Rect::new(b.x0 + shift, b.y0, b.x1 + shift, b.y1);
+        let free = !boxes.iter().any(|o| o.x0 < spot.x1 && spot.x0 < o.x1 && o.y0 < spot.y1 && spot.y0 < o.y1);
+        (beside && free).then_some(shift)
+    });
+    let dup = doc.duplicate_into(base, set, index)?;
     let n = doc.get_mut(dup)?;
     n.name = name;
     let c = n.transform.as_coeffs();
-    n.transform = figcraft_geom::Affine::new([c[0], c[1], c[2], c[3], c[4], bottom + 20.0]);
+    if !flows {
+        n.transform = match right {
+            Some(shift) => figcraft_geom::Affine::new([c[0], c[1], c[2], c[3], c[4] + shift, c[5]]),
+            None => figcraft_geom::Affine::new([c[0], c[1], c[2], c[3], c[4], bottom + 20.0]),
+        };
+    }
     fit_set(doc, set);
     s.set_selection(vec![dup]);
     Ok(json!({"id": dup}))

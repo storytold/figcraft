@@ -8,7 +8,7 @@ use figcraft_doc::{Document, NodeId, NodeKind, VariableValue, Variables};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, ok};
-use crate::params::{boolean, color, f64_of, get, id, num, parse, req_id, req_num, req_targets, string};
+use crate::params::{boolean, color, f64_of, get, id, num, opt_id, parse, req_id, req_num, req_targets, string};
 use crate::{Result, Session, bad, spec};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -16,7 +16,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "proto.interaction.add",
             "Add interaction",
-            "{id?, trigger? {type: onClick|onHover|onPress|onDrag|mouseEnter|mouseLeave|mouseDown|mouseUp|afterDelay {ms}|keyPress {key (a key or a combination: Shift+K, Ctrl+Alt+Delete; or a controller button: Gamepad A|B|X|Y|LB|RB|LT|RT|View|Menu|LS|RS|Up|Down|Left|Right|Home)}}, action {type: navigate {preserveScroll?}|back|scrollTo {offset? [x, y] (where the layer ends up from the top-left)}|openOverlay {position?, anchor? screen|triggerInside|triggerOutside (default screen; the trigger ones measure the position preset on the layer that opens the overlay: outside puts top presets above it and bottom presets below it, edges lined up), offset? [x, y] (position manual: the overlay's top-left from the top-left of the layer that opens it; without it, right below that layer), close_on_outside? (default true), background?}|swapOverlay|closeOverlay|openUrl {url, openInNewTab? (default true; false opens it in place of the prototype where the viewer's tab can go there: the web build)}|changeTo|setVariable {variable, value | expression (text, e.g. \"count + 1\")}|setVariableMode {collection, mode}|conditional {blocks [{condition? | expression? (text, e.g. \"count >= 3\"), actions}]}, dest?}, actions? [..], dest? (without action: a click-navigate to it), transition? {type: instant|dissolve|smartAnimate|moveIn|moveOut|push|slideIn|slideOut, direction?: left|right|top|bottom}, durationMs? | duration_ms?, easing? linear|easeIn|easeOut|easeInOut|easeInBack|easeOutBack|easeInOutBack|gentle|quick|bouncy|slow|{customBezier {x1, y1, x2, y2}}|{customSpring {mass, stiffness, damping}}, delayMs? | delay_ms? (mouse enter, leave, down and up: how long after the gesture the actions run, up to 600000)} — or {id, dest} for a click-navigate. Returns {index}",
+            "{id?, trigger? {type: onClick|onHover|onPress|onDrag|mouseEnter|mouseLeave|mouseDown|mouseUp|afterDelay {ms}|keyPress {key (a key or a combination: Shift+K, Ctrl+Alt+Delete; or a controller button: Gamepad A|B|X|Y|LB|RB|LT|RT|View|Menu|LS|RS|Up|Down|Left|Right|Home)}|afterVideoEnds|videoTime {secs} (both on a layer with a video fill; each time round when it loops)}, action {type: navigate {preserveScroll?}|back|scrollTo {offset? [x, y] (where the layer ends up from the top-left)}|openOverlay {position?, anchor? screen|triggerInside|triggerOutside (default screen; the trigger ones measure the position preset on the layer that opens the overlay: outside puts top presets above it and bottom presets below it, edges lined up), offset? [x, y] (position manual: the overlay's top-left from the top-left of the layer that opens it; without it, right below that layer), close_on_outside? (default true), background?}|swapOverlay|closeOverlay|openUrl {url, openInNewTab? (default true; false opens it in place of the prototype where the viewer's tab can go there: the web build)}|changeTo|setVariable {variable, value | expression (text, e.g. \"count + 1\")}|setVariableMode {collection, mode}|conditional {blocks [{condition? | expression? (text, e.g. \"count >= 3\"), actions}]}|video {dest (a layer with a video fill), op playPause|play|pause|muteUnmute|mute|unmute|skipForward|skipBackward|skipTo, secs? (how far a skip goes, or where skipTo goes; 0–86400)} (mute is state only: FigCraft plays videos without sound), dest?}, actions? [..], dest? (without action: a click-navigate to it), transition? {type: instant|dissolve|smartAnimate|moveIn|moveOut|push|slideIn|slideOut, direction?: left|right|top|bottom}, durationMs? | duration_ms?, easing? linear|easeIn|easeOut|easeInOut|easeInBack|easeOutBack|easeInOutBack|gentle|quick|bouncy|slow|{customBezier {x1, y1, x2, y2}}|{customSpring {mass, stiffness, damping}}, delayMs? | delay_ms? (mouse enter, leave, down and up: how long after the gesture the actions run, up to 600000)} — or {id, dest} for a click-navigate. Returns {index}",
             true,
             add
         ),
@@ -31,8 +31,8 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("proto.interaction.remove", "Remove interaction", "{id?, index}", true, |s, p| {
             let cmd = "proto.interaction.remove";
             let k = req_num(cmd, p, "index")?;
-            if k < 0.0 {
-                return Err(bad(cmd, "`index` must be ≥ 0"));
+            if !(0.0..1e9).contains(&k) || k.fract() != 0.0 {
+                return Err(bad(cmd, "`index` must be a whole number in 0..1e9"));
             }
             let k = k as usize;
             let mut hit = false;
@@ -112,23 +112,41 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "proto.settings",
             "Prototype settings",
-            "{device? (a device name, \"Custom size\" or \"None\"), background?, rotation? portrait|landscape (or 0|90; phones and tablets turn), color? (one of the device's colours by name), width?, height? (the custom size's screen, 1–10000 points; picks \"Custom size\"), responsive? bool (frames resize to the screen and their constraints and auto layout respond)}",
+            "{page? (page id; default: the page on screen), device? (a device name, \"Custom size\" or \"None\"; any case; another name is refused with the list), background?, rotation? portrait|landscape (or 0|90; phones and tablets turn), color? (one of the device's colours by name), width?, height? (the custom size's screen, 1–10000 points; picks \"Custom size\"), responsive? bool (frames resize to the screen and their constraints and auto layout respond)} → the page's settings after the call (none given: reads them)",
             true,
             settings
         ),
         spec!(
             "proto.present",
             "Present",
-            "{start? (frame id; default: the selected frame, else the first flow, else the first frame)}",
+            "{start? (frame id; default: the selected frame, else the first flow, else the first frame), link? (a prototype link, `figcraft://present/<frame id>` as proto.link gives it: starts at its frame), window? (true: in an OS window of its own beside the editor, which stays usable and the prototype follows its edits; closing the window ends it; where the app can't open another window it presents in a tab, and says so; default false)}",
             false,
-            |s, p| { open_player(s, p, "proto.present", "present") }
+            |s, p| {
+                let start = start_frame(s, p, "proto.present")?;
+                s.request_ui("present", json!({"start": start, "window": boolean(p, "window").unwrap_or(false)}));
+                Ok(json!({"start": start}))
+            }
+        ),
+        spec!(
+            "proto.link",
+            "Copy prototype link",
+            "{start? (frame id; default as proto.present)}  → {link, start}: a link to the prototype from that frame (`figcraft://present/<frame id>`); proto.present {link} or pasting it in the file presents from there",
+            false,
+            |s, p| {
+                let start = start_frame(s, p, "proto.link")?;
+                Ok(json!({"link": present_link(start), "start": start}))
+            }
         ),
         spec!(
             "proto.preview",
             "Open prototype preview",
-            "{start? (frame id; default as proto.present)}  a floating preview pane over the canvas that follows edits live",
+            "{start? (frame id; default as proto.present), window? (true: in an OS window of its own, for another screen, where the app can open one; default false)}  a floating preview pane over the canvas that follows edits live",
             false,
-            |s, p| open_player(s, p, "proto.preview", "preview")
+            |s, p| {
+                let start = start_frame(s, p, "proto.preview")?;
+                s.request_ui("preview", json!({"start": start, "window": boolean(p, "window").unwrap_or(false)}));
+                Ok(json!({"start": start}))
+            }
         ),
         spec!("proto.closePreview", "Close prototype preview", "{}", false, |s, _| {
             s.request_ui("preview.close", json!({}));
@@ -137,7 +155,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "proto.presentOptions",
             "Presentation options",
-            "{scale? fit|fitWidth|fill|actual, deviceFrame? bool, hotspotHints? bool, inspect? bool}  how the presenter sizes the prototype (Fit scales down to fit, Fit width fills the width, Fill covers the window, Actual shows it at 100%), whether it draws the device, whether a click where nothing reacts flashes the hotspots (on by default) and whether the Inspect panel shows the properties of the layer under the pointer; kept for later presentations",
+            "{scale? fit|fitWidth|fill|actual, deviceFrame? bool, hotspotHints? bool, inspect? bool, hideUi? bool}  how the presenter sizes the prototype (Fit scales down to fit, Fit width fills the width, Fill covers the window, Actual shows it at 100%), whether it draws the device, whether a click where nothing reacts flashes the hotspots (on by default), whether the Inspect panel shows the properties of the layer under the pointer, and whether the bars are hidden (Hide UI: the prototype alone; Cmd/Ctrl+\\ shows them again); kept for later presentations",
             false,
             |s, p| {
                 let cmd = "proto.presentOptions";
@@ -146,13 +164,13 @@ pub fn specs() -> Vec<CommandSpec> {
                     let scale = v.as_str().filter(|x| PRESENT_SCALES.contains(x)).ok_or_else(|| bad(cmd, "scale: fit|fitWidth|fill|actual"))?;
                     data.insert("scale".into(), json!(scale));
                 }
-                for key in ["deviceFrame", "hotspotHints", "inspect"] {
+                for key in ["deviceFrame", "hotspotHints", "inspect", "hideUi"] {
                     if let Some(v) = p.get(key).filter(|v| !v.is_null()) {
                         data.insert(key.into(), json!(v.as_bool().ok_or_else(|| bad(cmd, format!("{key}: true|false")))?));
                     }
                 }
                 if data.is_empty() {
-                    return Err(bad(cmd, "nothing to set: scale, deviceFrame, hotspotHints or inspect"));
+                    return Err(bad(cmd, "nothing to set: scale, deviceFrame, hotspotHints, inspect or hideUi"));
                 }
                 s.request_ui("present.options", Value::Object(data));
                 ok()
@@ -173,12 +191,56 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-/// `proto.settings`: everything is checked before anything changes.
+/// The device setting `name` stands for, as the device picker names it: "None", "Custom size" or a
+/// model of [`PrototypeSettings::DEVICES`], whatever its case and the spaces around it.
+fn known_device(name: &str) -> Option<&'static str> {
+    let name = name.trim();
+    ["None", PrototypeSettings::CUSTOM_DEVICE]
+        .into_iter()
+        .chain(PrototypeSettings::DEVICES.iter().map(|d| d.name))
+        .find(|d| d.eq_ignore_ascii_case(name))
+}
+
+/// What `proto.settings` answers: the page's prototype settings (the device as the picker names it,
+/// the colour shown, the screen as presented, `null` without a device).
+fn settings_json(ps: &PrototypeSettings) -> Value {
+    let screen = ps.device().map(|d| json!({"width": d.width, "height": d.height}));
+    json!({
+        "ok": true,
+        "device": ps.device,
+        "background": format!("#{}", ps.background.to_hex()),
+        "rotation": ps.rotation,
+        "color": ps.device_color().map(|c| c.name),
+        "screen": screen,
+        "customSize": {"width": ps.custom_size[0], "height": ps.custom_size[1]},
+        "responsive": ps.responsive,
+    })
+}
+
+/// `proto.settings`: everything is checked before anything changes; an unknown device is refused
+/// with the devices to pick from, as an unknown colour is. Answers the settings as they are after
+/// the call, so a call without parameters reads them.
 fn settings(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "proto.settings";
-    let page = s.page()?;
+    // Another page of the file than the one on screen (a presentation in a window of its own plays
+    // one) changes without the editor's page or selection moving.
+    let page = match opt_id(cmd, p, "page")? {
+        Some(page) => page,
+        None => s.page()?,
+    };
     let bg = color(p, "background");
-    let dev = string(p, "device");
+    let dev = match p.get("device") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let name = v.as_str().unwrap_or_default();
+            let found = known_device(name).ok_or_else(|| {
+                let names: Vec<&str> =
+                    ["None", PrototypeSettings::CUSTOM_DEVICE].into_iter().chain(PrototypeSettings::DEVICES.iter().map(|d| d.name)).collect();
+                bad(cmd, format!("unknown device {}: device is one of {}", figcraft_format::clip(&v.to_string(), 60), names.join("|")))
+            })?;
+            Some(found.to_string())
+        }
+    };
     let rot = match p.get("rotation") {
         None | Some(Value::Null) => None,
         Some(v) => Some(rotation_of(v).ok_or_else(|| bad(cmd, "rotation: portrait|landscape"))?),
@@ -231,12 +293,13 @@ fn settings(s: &mut Session, p: &Value) -> Result<Value> {
         None if !colors.iter().any(|x| x.name == next.color) => next.color.clear(),
         None => {}
     }
+    let answer = settings_json(&next);
     if next != *prototype
         && let NodeKind::Page { prototype, .. } = &mut s.doc_mut()?.get_mut(page)?.kind
     {
         *prototype = next;
     }
-    ok()
+    Ok(answer)
 }
 
 /// Resize top-level `frame` to a screen of `(w, h)` as a responsive prototype does: its children
@@ -270,11 +333,31 @@ fn rotation_of(v: &Value) -> Option<DeviceRotation> {
     }
 }
 
-/// Ask the UI to present (full screen or in the preview pane) from `start`, else the selected
-/// top-level frame, the page's first flow or its first frame.
-fn open_player(s: &mut Session, p: &Value, cmd: &str, ui: &str) -> Result<Value> {
+/// Links to a prototype from one of its frames: `figcraft://present/<frame id>`.
+pub const PRESENT_LINK: &str = "figcraft://present/";
+
+/// The link to the prototype from `frame` (Cmd/Ctrl+L in the presenter, `proto.link`).
+pub fn present_link(frame: NodeId) -> String {
+    format!("{PRESENT_LINK}{}", frame.0)
+}
+
+/// The frame a prototype link starts at (`None` for anything else).
+pub fn parse_present_link(s: &str) -> Option<NodeId> {
+    let digits = s.trim().strip_prefix(PRESENT_LINK)?.trim_end_matches('/');
+    // Digits only: `u64::parse` would also accept a leading '+'.
+    digits.bytes().all(|b| b.is_ascii_digit()).then_some(digits)?.parse().ok().map(NodeId)
+}
+
+/// Ask the UI to present (full screen or in the preview pane) from [`start_frame`].
+/// The frame a presentation starts at: `link`'s or `start`'s top-level frame, else the selected
+/// frame, else the page's first flow, else its first frame.
+fn start_frame(s: &Session, p: &Value, cmd: &str) -> Result<NodeId> {
     let ds = s.ds()?;
-    let start = match id(p, "start") {
+    let link = match string(p, "link") {
+        Some(l) => Some(parse_present_link(&l).ok_or_else(|| bad(cmd, "link: a prototype link, figcraft://present/<frame id>"))?),
+        None => None,
+    };
+    Ok(match link.or_else(|| id(p, "start")) {
         // A layer inside a frame presents its top-level frame.
         Some(f) => ds.doc.top_level_frame(f).ok_or_else(|| bad(cmd, "`start` isn't a frame or inside one"))?,
         None => ds
@@ -287,9 +370,7 @@ fn open_player(s: &mut Session, p: &Value, cmd: &str, ui: &str) -> Result<Value>
             })
             .or_else(|| ds.doc.top_frames(ds.page).first().copied())
             .ok_or_else(|| bad(cmd, "no frame to present"))?,
-    };
-    s.request_ui(ui, json!({"start": start}));
-    Ok(json!({"start": start}))
+    })
 }
 
 /// Every node an action points at must exist.
@@ -305,6 +386,7 @@ pub(crate) fn check_action_dests(cmd: &str, doc: &Document, actions: &[Action]) 
         {
             return Err(bad(cmd, format!("destination {d} doesn't exist")));
         }
+        super::proto_video::check_action(cmd, doc, a)?;
     }
     Ok(())
 }
@@ -395,6 +477,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     check_dests(cmd, s, &it)?;
     let mut index = 0;
     for i in req_targets(cmd, s, p)? {
+        super::proto_video::check_trigger(cmd, s.doc()?, i, &it.trigger)?;
         let n = s.doc_mut()?.get_mut(i)?;
         n.interactions.push(it.clone());
         index = n.interactions.len() - 1;
@@ -406,8 +489,8 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "proto.interaction.set";
     let p = &super::proto_actions::with_expressions(cmd, &s.doc()?.variables, p)?;
     let k = req_num(cmd, p, "index")?;
-    if k < 0.0 {
-        return Err(bad(cmd, "`index` must be ≥ 0"));
+    if !(0.0..1e9).contains(&k) || k.fract() != 0.0 {
+        return Err(bad(cmd, "`index` must be a whole number in 0..1e9"));
     }
     let k = k as usize;
     let whole: Option<Interaction> = parse(cmd, p, "interaction")?;
@@ -451,6 +534,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, "an interaction needs an action"));
         }
         check_dests(cmd, s, &it)?;
+        super::proto_video::check_trigger(cmd, s.doc()?, i, &it.trigger)?;
         if let Some(slot) = s.doc_mut()?.get_mut(i)?.interactions.get_mut(k) {
             *slot = it;
             hit = true;
@@ -537,6 +621,20 @@ mod tests {
     }
 
     #[test]
+    fn fractional_index_is_rejected() {
+        let mut s = Session::new();
+        let a = frame(&mut s, 0.0);
+        let b = frame(&mut s, 200.0);
+        s.execute("proto.interaction.add", &json!({"id": a, "dest": b})).unwrap();
+        s.execute("proto.interaction.add", &json!({"id": a, "dest": b})).unwrap();
+        assert!(s.execute("proto.interaction.remove", &json!({"id": a, "index": 0.5})).is_err());
+        assert_eq!(s.doc().unwrap().node(a).unwrap().interactions.len(), 2);
+        let before = s.doc().unwrap().node(a).unwrap().interactions[0].clone();
+        assert!(s.execute("proto.interaction.set", &json!({"id": a, "index": 0.5, "easing": "linear"})).is_err());
+        assert_eq!(s.doc().unwrap().node(a).unwrap().interactions[0], before);
+    }
+
+    #[test]
     fn flows_add_rename_remove() {
         let mut s = Session::new();
         let a = frame(&mut s, 0.0);
@@ -586,6 +684,34 @@ mod tests {
         assert!(s.execute("proto.preview", &json!({"start": 987_654})).is_err());
         s.execute("proto.closePreview", &json!({})).unwrap();
         assert_eq!(last(&mut s).0, "preview.close");
+    }
+
+    #[test]
+    fn settings_for_another_page_leave_the_page_on_screen_and_its_selection() {
+        let mut s = Session::new();
+        let first = s.page().unwrap();
+        let r = s.execute("page.add", &json!({"name": "Second"})).unwrap();
+        let second = id_of(&r["id"]).unwrap();
+        s.execute("page.select", &json!({"id": second})).unwrap();
+        let a = frame(&mut s, 0.0);
+        s.execute("select.set", &json!({"ids": [a]})).unwrap();
+        let device = |s: &Session, page| match &s.doc().unwrap().node(page).unwrap().kind {
+            NodeKind::Page { prototype, .. } => prototype.device.clone(),
+            _ => String::new(),
+        };
+        let shown = device(&s, second);
+        let r = s.execute("proto.settings", &json!({"page": first, "device": "iPhone 17"})).unwrap();
+        assert_eq!(r["device"], "iPhone 17");
+        assert_eq!(device(&s, first), "iPhone 17");
+        assert_eq!(device(&s, second), shown);
+        let editor = |s: &Session| (s.ds().unwrap().page, s.ds().unwrap().selection.clone());
+        assert_eq!(editor(&s), (second, vec![a]));
+        assert!(s.undo().unwrap());
+        assert_ne!(device(&s, first), "iPhone 17");
+        assert_eq!(editor(&s), (second, vec![a]), "undo leaves the editor where it is");
+        // Only a page takes them.
+        assert!(s.execute("proto.settings", &json!({"page": a, "device": "iPhone 17"})).is_err());
+        assert!(s.execute("proto.settings", &json!({"page": "x"})).is_err());
     }
 
     #[test]

@@ -130,7 +130,11 @@ impl Sort {
     /// The order the preferences keep (the default for anything they don't know).
     pub fn of(prefs: &Prefs) -> Sort {
         match SortKey::parse(&prefs.home_sort) {
-            Some(key) => Sort { key, descending: prefs.home_order != "asc" },
+            Some(key) => match prefs.home_order.as_str() {
+                "asc" => Sort { key, descending: false },
+                "desc" => Sort { key, descending: true },
+                _ => Sort::by(key),
+            },
             None => Sort::default(),
         }
     }
@@ -619,15 +623,15 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, t: &Tokens, query: &str) -> usize 
         Some(Action::Reveal(path)) => app.services.reveal_path(Path::new(&path)),
         Some(Action::Remove(path)) => {
             app.run("file.openRecent", json!({"remove": path}));
-            app.services.save_prefs(&app.session.prefs);
+            app.save_prefs();
         }
         Some(Action::Sort(sort)) => {
             sort.store(&mut app.session.prefs);
-            app.services.save_prefs(&app.session.prefs);
+            app.save_prefs();
         }
         Some(Action::View(view)) => {
             view.store(&mut app.session.prefs);
-            app.services.save_prefs(&app.session.prefs);
+            app.save_prefs();
         }
         None => {}
     }

@@ -16,6 +16,8 @@ const LINK: &str = "ws://tracker.example:9/?file=f&token=per-file-secret";
 #[derive(Default)]
 struct Wire {
     sent: Vec<String>,
+    /// An earlier check's requests are still out: background requests are refused.
+    busy: bool,
 }
 
 struct Link(Arc<Mutex<Wire>>);
@@ -47,10 +49,14 @@ impl LiveLink for Link {
         self.note(link);
         Ok(LibraryReply::Empty)
     }
-    fn library_background(&mut self, jobs: Vec<(String, LibraryReq)>) {
+    fn library_background(&mut self, jobs: Vec<(String, LibraryReq)>) -> bool {
+        if self.0.lock().unwrap().busy {
+            return false;
+        }
         for (link, _) in jobs {
             self.note(&link);
         }
+        true
     }
     fn background(&mut self, _: u64, _: NetRequest) -> bool {
         self.note("background");
@@ -61,7 +67,7 @@ impl LiveLink for Link {
 /// A session with `prefs` that opened a file (from disk) whose libraries include [`LINK`].
 fn opened(prefs: Prefs, tag: &str) -> (Session, Arc<Mutex<Wire>>, std::path::PathBuf) {
     let mut d = Document::new("Someone else's file");
-    d.libraries_mut().enabled.push(LibraryLink { id: "lib".into(), name: "Kit".into(), path: LINK.into(), version: 3 });
+    d.libraries_mut().enabled.push(LibraryLink { id: "lib".into(), name: "Kit".into(), path: LINK.into(), version: 3, ..Default::default() });
     let path = std::env::temp_dir().join(format!("figcraft-beacon-{}-{tag}.figcraft", std::process::id()));
     std::fs::write(&path, figcraft_format::save_bytes(&d, None).unwrap()).unwrap();
     let mut s = Session::new();
@@ -112,6 +118,22 @@ fn checking_one_team_library_by_name() {
     let (mut s, wire, path) = opened(Prefs::default(), "named");
     assert!(s.execute("library.check", &json!({"library": "Nope"})).is_err());
     assert_eq!(s.execute("library.check", &json!({"library": "Kit"})).unwrap()["checking"], 1);
+    assert_eq!(sent(&wire), vec![LINK.to_string()]);
+    let _ = std::fs::remove_file(path);
+}
+
+/// A fetch a server's library notice asked for while an earlier check was still out isn't lost:
+/// it goes with a later frame, once.
+#[test]
+fn a_notices_fetch_waits_for_the_check_before_it() {
+    let (mut s, wire, path) = opened(Prefs::default(), "notice");
+    wire.lock().unwrap().busy = true;
+    s.live.library_notices.push((LINK.into(), LibraryReq::Fetch { have: Some(3), usage: None }));
+    s.live_poll();
+    assert!(sent(&wire).is_empty());
+    wire.lock().unwrap().busy = false;
+    s.live_poll();
+    s.live_poll();
     assert_eq!(sent(&wire), vec![LINK.to_string()]);
     let _ = std::fs::remove_file(path);
 }

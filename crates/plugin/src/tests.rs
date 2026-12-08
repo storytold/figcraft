@@ -453,6 +453,10 @@ fn bad_manifests_are_refused() {
         json!({"commands": [{"id": "a", "label": "A", "params": [{"name": "n", "type": "date"}]}]}),
         json!({"commands": [{"id": "a", "label": "A", "params": [{"name": "i", "type": "image", "data": "iVBORw0KGgo="}]}]}),
         json!({"commands": "run"}),
+        json!({"icon": "../icon.svg"}),
+        json!({"icon": "icon.gif"}),
+        json!({"color": "green"}),
+        json!({"color": "#02DA9"}),
     ];
     for extra in bad {
         assert!(manifest(extra.clone()).is_err(), "accepted {extra}");
@@ -465,10 +469,23 @@ fn bad_manifests_are_refused() {
 }
 
 #[test]
+fn icon_and_color_are_kept_in_one_form() {
+    let m = manifest(json!({"icon": " assets/Logo.SVG ", "color": "#02da96"})).unwrap();
+    assert_eq!((m.icon.as_deref(), m.color.as_deref()), (Some("Logo.SVG"), Some("#02DA96")));
+}
+
+#[test]
 fn api_may_be_a_version_string() {
     assert_eq!(manifest(json!({"api": "1.0.0"})).unwrap().api, 1);
     assert_eq!(manifest(json!({"api": "2"})).unwrap().api, 2);
     assert_eq!(manifest(json!({"api": 2})).unwrap().api, 2);
     assert!(manifest(json!({"api": format!("{}.0.0", crate::API_VERSION + 1)})).is_err());
     assert!(manifest(json!({"api": "x"})).is_err());
+}
+
+#[test]
+fn api_version_string_rejects_signs() {
+    for bad in ["+2.0.0", "-1.0.0", "+2", ""] {
+        assert!(manifest(json!({"api": bad})).is_err(), "accepted {bad:?}");
+    }
 }

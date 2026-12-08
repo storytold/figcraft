@@ -82,6 +82,29 @@ impl Status {
     }
 }
 
+/// Where your changes stand on their way to the server of a session you joined or published
+/// (`collab.peers`' `upload`). Saved only once the server has confirmed them: a connection that
+/// is up, or a file saved on this computer, says nothing about it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", tag = "stage")]
+pub enum Upload {
+    /// Getting the file ready to publish.
+    Preparing,
+    /// Bytes going out: `sent` of `total` written to the connection (the desktop app and the MCP
+    /// server measure them; the browser can't, and goes straight to [`Upload::Waiting`]).
+    Uploading { sent: u64, total: u64 },
+    /// Sent; the server hasn't confirmed `changes` of your edits yet (0 for a file being
+    /// published).
+    Waiting { changes: usize },
+    /// The server has everything you did ([`Live::confirmed_at`](super::Live::confirmed_at) says
+    /// since when).
+    Saved,
+    /// The connection dropped and is being tried again; `changes` the server hasn't confirmed.
+    Retrying { attempt: u32, changes: usize },
+    /// It stopped (`reason`): what the server hadn't confirmed isn't on it.
+    Failed { reason: String },
+}
+
 /// Your part in the session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -119,9 +142,33 @@ pub struct SessionInfo {
     pub address: String,
     /// Reachable from other machines (the host listens on a network address, not loopback).
     pub network: bool,
-    /// What you may do: edit, only view (a server's view link), or view and comment (its comment
-    /// link).
+    /// What you may do: edit, only view (a view link or code), or view and comment (a server's
+    /// comment link).
     pub access: Access,
+    /// A session this app hosts with a way in for looking only ([`HostOptions::view`]): its
+    /// invite link and WebSocket URL, which carry the view secret (`None`: everyone who joins
+    /// edits, or you joined).
+    pub view: Option<WayIn>,
+}
+
+impl SessionInfo {
+    /// The invite link and WebSocket URL that let people into a session this app hosts with
+    /// `access` (its own link and URL edit). `None`: no way in gives that.
+    pub fn way_in(&self, access: Access) -> Option<(&str, &str)> {
+        match access {
+            Access::Edit => Some((&self.link, &self.url)),
+            Access::View => self.view.as_ref().map(|v| (v.link.as_str(), v.url.as_str())),
+            Access::Comment => None,
+        }
+    }
+}
+
+/// A way into a session this app hosts: an invite link and the WebSocket URL it connects to,
+/// which carry the same secret.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WayIn {
+    pub link: String,
+    pub url: String,
 }
 
 /// A file you published to a server: where, and its first share links (they carry their tokens:
@@ -272,6 +319,12 @@ pub enum Event {
     },
     /// The document is on the server (`collab.publish`); joining it follows.
     Published(Published),
+    /// Bytes of your changes (or the file being published) the connection has `sent` of the
+    /// `total` handed to it since it last had none waiting; `(0, 0)`: none waiting.
+    Upload {
+        sent: u64,
+        total: u64,
+    },
     /// The published file is shared (`collab.share`): the links and codes others join with, or
     /// why the server made none.
     Shared(std::result::Result<Shared, String>),
@@ -279,6 +332,13 @@ pub enum Event {
     Hosting(HostInfo),
     /// The server's answer to `collab.report`: kept, or why not.
     Reported(Option<String>),
+    /// The server says the team library the session's document enables as `library` (its id) was
+    /// published at `version`: when it is a library you added or checked and older here, it is
+    /// fetched at once in the background, without waiting for the next check.
+    LibraryPublished {
+        library: String,
+        version: u64,
+    },
     /// The answer to a team library request sent in the background
     /// ([`LiveLink::library_background`]) about the file behind share link `link`.
     Library {
@@ -310,6 +370,12 @@ pub enum NetRequest {
     /// Ask the server at `server` about its hosting and, with a file's owner token, manage that
     /// file ([`LiveLink::hosting`]).
     Hosting { server: String, file: String, owner: String, req: Option<Admin> },
+    /// A web page or picture at `url` (`http` or `https`), for a link card's preview
+    /// ([`LiveLink::web`]).
+    Web { url: String },
+    /// A plugin's request to an address its manifest allows (`https`, `GET` or `HEAD`), with no
+    /// redirects followed ([`LiveLink::http`]).
+    Http { url: String, method: String },
 }
 
 impl NetRequest {
@@ -319,6 +385,8 @@ impl NetRequest {
             NetRequest::Plugins { .. } => crate::plugin_directory::NO_DIRECTORY,
             NetRequest::Library { .. } | NetRequest::Upload(_) => NO_TEAM_LIBRARIES,
             NetRequest::Hosting { .. } | NetRequest::Share { .. } => NO_HOSTING,
+            NetRequest::Web { .. } => NO_WEB,
+            NetRequest::Http { .. } => NO_HTTP,
         }
     }
 
@@ -330,6 +398,8 @@ impl NetRequest {
             NetRequest::Upload(_) => |why| NetReply::Upload(Err(why)),
             NetRequest::Hosting { .. } => |why| NetReply::Hosting(Err(why)),
             NetRequest::Share { .. } => |why| NetReply::Share(Err(why)),
+            NetRequest::Web { .. } => |why| NetReply::Web(Err(why)),
+            NetRequest::Http { .. } => |why| NetReply::Http(Err(why)),
         }
     }
 
@@ -347,6 +417,8 @@ impl NetRequest {
             (NetRequest::Share { server: a, file: f, create: x, .. }, NetRequest::Share { server: b, file: g, create: y, .. }) => {
                 a == b && f == g && x == y
             }
+            (NetRequest::Web { url: a }, NetRequest::Web { url: b }) => a == b,
+            (NetRequest::Http { url: a, method: x }, NetRequest::Http { url: b, method: y }) => a == b && x == y,
             _ => false,
         }
     }
@@ -362,10 +434,39 @@ pub enum NetReply {
     Upload(std::result::Result<Published, String>),
     /// What the server says about its hosting, and its answer to the request, if one was sent.
     Hosting(std::result::Result<(HostInfo, Option<AdminReply>), String>),
+    Web(std::result::Result<WebPage, String>),
+    Http(std::result::Result<HttpResponse, String>),
 }
 
 /// What a session without the network says about servers' hosting.
 pub const NO_HOSTING: &str = "publishing to a server needs the desktop app or the MCP server";
+/// What a session that doesn't fetch web pages says (the browser build, scripts without the network).
+pub const NO_WEB: &str = "link previews need the desktop app";
+/// The most of a web page or picture [`LiveLink::web`] reads.
+pub const MAX_WEB_BYTES: usize = 4 << 20;
+
+/// What a session without plugin web requests says (the browser build, scripts without the network).
+pub const NO_HTTP: &str = "plugin web requests need the desktop app";
+
+/// A plugin's web response ([`LiveLink::http`]): its status, the content type and redirect target
+/// it names, and (at most [`MAX_WEB_BYTES`] of) its body.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub content_type: String,
+    /// The `Location` of a redirect (which isn't followed), else empty.
+    pub location: String,
+    pub body: Vec<u8>,
+}
+
+/// What [`LiveLink::web`] read: where it ended up after redirects, what it says it is and (at most
+/// [`MAX_WEB_BYTES`] of) its body.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WebPage {
+    pub url: String,
+    pub content_type: String,
+    pub body: Vec<u8>,
+}
 
 /// Which network interface a hosted session listens on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -390,6 +491,9 @@ pub struct HostOptions {
     pub doc: Arc<Document>,
     /// Shared with a join code (`collab.share`): the session's secret is short enough to type.
     pub short: bool,
+    /// Also make a second secret whose holders only look: they see every change, and the session
+    /// refuses theirs ([`SessionInfo::view`]).
+    pub view: bool,
 }
 
 /// What [`LiveLink::publish`] needs to put the open file on a server.
@@ -418,6 +522,18 @@ pub trait LiveLink: Send {
     /// Sessions can be hosted here (the browser build can only join).
     fn can_host(&self) -> bool {
         true
+    }
+    /// Whether `link` names a collaboration server in the automation allowlist.
+    ///
+    /// Implementations must parse the invite and compare its endpoint; a string-prefix check
+    /// would let a crafted invite bypass the file/network boundary.
+    fn automation_join_allowed(&self, _link: &str, _allowed_servers: &[String]) -> bool {
+        false
+    }
+    /// Whether the server address `server` (its key, if any, aside) is in the automation
+    /// allowlist, for publishing a file to it. The same parsing as joins: never a string prefix.
+    fn automation_server_allowed(&self, _server: &str, _allowed_servers: &[String]) -> bool {
+        false
     }
     /// Start hosting session `session` for `opts.doc`.
     fn host(&mut self, session: SessionId, opts: HostOptions) -> std::result::Result<SessionInfo, String>;
@@ -449,13 +565,25 @@ pub trait LiveLink: Send {
         Err(NO_TEAM_LIBRARIES.into())
     }
     /// Send library requests `(link, request)` in the background, in order; each answer arrives as
-    /// [`Event::Library`]. Ignored while an earlier call's requests are still out.
-    fn library_background(&mut self, _jobs: Vec<(String, LibraryReq)>) {}
+    /// [`Event::Library`]. Ignored while an earlier call's requests are still out: then false, and
+    /// a caller that must be answered calls again later.
+    fn library_background(&mut self, _jobs: Vec<(String, LibraryReq)>) -> bool {
+        true
+    }
     /// One request to the plugin directory of the server at `server` (`ws://host:port/`, with
     /// `?key=…` to publish); waits for the answer (a few seconds at most when it can't be
     /// reached). Errors never echo the key.
     fn plugins(&mut self, _server: &str, _req: PluginReq) -> std::result::Result<PluginReply, String> {
         Err(crate::plugin_directory::NO_DIRECTORY.into())
+    }
+    /// Read the web page or picture at `url` ([`NetRequest::Web`]); waits, a few seconds at most.
+    fn web(&mut self, _url: &str) -> std::result::Result<WebPage, String> {
+        Err(NO_WEB.into())
+    }
+    /// A plugin's `method` request to `url` ([`NetRequest::Http`]); waits, a few seconds at most.
+    /// The caller has checked both against the plugin's manifest.
+    fn http(&mut self, _url: &str, _method: &str) -> std::result::Result<HttpResponse, String> {
+        Err(NO_HTTP.into())
     }
     /// What the server at `server` says about its hosting, and with a file's owner token
     /// (`file` and `owner`) its answer to `req` about that file; waits for the server. Errors
@@ -481,6 +609,8 @@ pub trait LiveLink: Send {
             NetRequest::Library { link, req } => NetReply::Library(self.library(&link, req)),
             NetRequest::Upload(o) => NetReply::Upload(self.upload(o)),
             NetRequest::Hosting { server, file, owner, req } => NetReply::Hosting(self.hosting(&server, &file, &owner, req)),
+            NetRequest::Web { url } => NetReply::Web(self.web(&url)),
+            NetRequest::Http { url, method } => NetReply::Http(self.http(&url, &method)),
         }
     }
     /// Send `req` on a thread of its own and return at once: the answer arrives as [`Event::Net`]
@@ -496,6 +626,8 @@ pub trait LiveLink: Send {
     /// End session `session` (stop hosting or leave); the others go on. Nothing for a session
     /// that is over already.
     fn leave(&mut self, session: SessionId);
+    /// Session `session` is waiting to reconnect: try now.
+    fn retry(&mut self, _session: SessionId) {}
     /// Your latest presence in `session` (the link throttles and coalesces).
     fn presence(&mut self, session: SessionId, p: &Presence);
     /// A message for `session`'s server (document changes), sent in order.

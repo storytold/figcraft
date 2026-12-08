@@ -215,6 +215,22 @@ fn css_for_common_layers() {
     }
 }
 
+/// Mixed corner radii are written as the canvas draws them (#3144): a side too short for its two
+/// corners shrinks only those, so the browser, which would shrink all four, gets radii that fit.
+#[test]
+fn css_border_radius_is_the_drawn_radii() {
+    let mut s = Session::new();
+    let pill = rect(&mut s, 0.0, 0.0, 253.0, 37.16, None);
+    set(&mut s, &[pill], json!({"topLeftRadius": 32, "topRightRadius": 32, "bottomRightRadius": 32, "bottomLeftRadius": 4}));
+    let c = css(&mut s, pill);
+    assert!(c.contains("border-radius: 32px 18.58px 18.58px 4px;"), "{c}");
+    // Radii that fit are written as stored.
+    let card = rect(&mut s, 0.0, 100.0, 100.0, 40.0, None);
+    set(&mut s, &[card], json!({"topLeftRadius": 30, "topRightRadius": 0, "bottomRightRadius": 0, "bottomLeftRadius": 4}));
+    let c = css(&mut s, card);
+    assert!(c.contains("border-radius: 30px 0px 0px 4px;"), "{c}");
+}
+
 /// Individual stroke sides are borders on those sides only: a header with a divider under it isn't
 /// boxed in, and a side bound to a variable names it.
 #[test]
@@ -354,4 +370,36 @@ fn rem_conversion_keeps_the_original_pixels() {
     let f = crate::codegen::px_to_rem;
     assert_eq!(f("padding: 3px;", 16.0), "padding: 0.1875rem;");
     assert_eq!(f("gap: 0.5px;", 16.0), "gap: 0.03125rem;");
+}
+
+#[test]
+fn text_gradient_fill_clips_to_the_glyphs() {
+    let mut s = Session::new();
+    let fills = json!([{"type": "linearGradient", "stops": ["#D98200", "#FF6B4A"]}]);
+    let t = id(&ex(&mut s, "node.create", json!({"type": "text", "text": "Gradient", "props": {"fontSize": 48, "fills": fills}})));
+    let c = css(&mut s, t);
+    assert!(c.contains("background: linear-gradient("), "{c}");
+    assert!(c.contains("-webkit-background-clip: text;"), "{c}");
+    assert!(c.contains("\nbackground-clip: text;"), "{c}");
+    assert!(c.contains("color: transparent;"), "{c}");
+    let tw = code(&mut s, t, json!({"language": "tailwind"}));
+    assert!(tw.contains("bg-clip-text") && tw.contains("text-transparent"), "{tw}");
+    // A box keeps its gradient as a plain background.
+    let r = rect(&mut s, 0.0, 0.0, 50.0, 50.0, None);
+    let set = s.execute("node.set", &json!({"id": r, "props": {"fills": fills}}));
+    assert!(set.is_ok(), "{set:?}");
+    let box_css = css(&mut s, r);
+    assert!(box_css.contains("background: linear-gradient("), "{box_css}");
+    assert!(!box_css.contains("background-clip"), "{box_css}");
+}
+
+#[test]
+fn text_gradient_under_a_solid_fill_keeps_the_solid_ink() {
+    let mut s = Session::new();
+    let fills = json!([{"type": "linearGradient", "stops": ["#D98200", "#FF6B4A"]}, {"type": "solid", "color": "#112233"}]);
+    let t = id(&ex(&mut s, "node.create", json!({"type": "text", "text": "Gradient", "props": {"fontSize": 48, "fills": fills}})));
+    let c = css(&mut s, t);
+    assert!(!c.contains("color: transparent;"), "{c}");
+    assert!(!c.contains("background-clip"), "{c}");
+    assert!(c.contains("color: #112233;"), "{c}");
 }

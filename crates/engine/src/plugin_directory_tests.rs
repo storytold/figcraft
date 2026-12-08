@@ -212,6 +212,71 @@ fn installed_plugins_live_in_their_folder_update_and_go() {
 }
 
 #[test]
+fn update_check_asks_only_the_plugins_directories_and_keeps_permissions_as_approved() {
+    let (mut s, d) = session();
+    // Nothing installed from a directory: no server is contacted.
+    let r = s.execute("plugin.directory.updates", &json!({})).unwrap();
+    assert!(r["checked"].as_array().unwrap().is_empty() && d.lock().unwrap().requests.is_empty());
+    offer(&d, ID, "1.0.0");
+    s.execute("plugin.directory.install", &json!({"id": ID, "server": "ws://127.0.0.1:9/", "confirm": true})).unwrap();
+    // The directory browsed later is another server: it isn't checked.
+    s.prefs.plugin_directory = Some("ws://127.0.0.1:10/".into());
+    let r = s.execute("plugin.directory.updates", &json!({})).unwrap();
+    assert!(r["updates"].as_array().unwrap().is_empty(), "nothing newer yet: {r}");
+    offer(&d, ID, "1.1.0");
+    let before = d.lock().unwrap().requests.len();
+    let r = s.execute("plugin.directory.updates", &json!({})).unwrap();
+    assert_eq!(r["checked"], json!(["ws://127.0.0.1:9/"]));
+    assert!(d.lock().unwrap().requests[before..].iter().all(|(server, _)| server == "ws://127.0.0.1:9/"));
+    assert_eq!((r["updates"][0]["version"].as_str(), r["updates"][0]["permissionsChanged"].as_bool()), (Some("1.1.0"), Some(false)));
+    // The same permissions: updated from the plugin's own directory without asking again, and no
+    // longer pending.
+    let found = crate::plugin_directory::pending_updates(&s).next().unwrap().clone();
+    let install =
+        json!({"id": ID, "version": "1.1.0", "server": found.server, "sha256": found.entry.sha256, "confirm": true, "samePermissions": true});
+    let before = d.lock().unwrap().requests.len();
+    let u = s.execute("plugin.directory.install", &install).unwrap();
+    assert_eq!(u["replaced"].as_bool(), Some(true));
+    let fetched_from: Vec<String> =
+        d.lock().unwrap().requests[before..].iter().filter(|(_, r)| matches!(r, PluginReq::Fetch { .. })).map(|(server, _)| server.clone()).collect();
+    assert_eq!(fetched_from, ["ws://127.0.0.1:9/"]);
+    assert_eq!(s.prefs.plugins[0].source.as_deref(), Some("ws://127.0.0.1:9/"));
+    assert_eq!(crate::plugin_directory::pending_updates(&s).count(), 0);
+    // A newer version that asks to edit the document needs the user to see that first.
+    let b = Bundle {
+        manifest: json!({"id": ID, "name": "Tiny", "version": "2.0.0", "main": "tiny.wasm", "permissions": {"access": "write"}}).to_string(),
+        wasm: wasm(),
+        assets: Vec::new(),
+    }
+    .encode();
+    d.lock().unwrap().plugins.push((PluginEntry { access: "write".into(), ..entry(ID, "2.0.0", &b) }, b));
+    let r = s.execute("plugin.directory.updates", &json!({})).unwrap();
+    assert_eq!(r["updates"][0]["permissionsChanged"].as_bool(), Some(true), "{r}");
+    let server = "ws://127.0.0.1:9/";
+    let e = s
+        .execute("plugin.directory.install", &json!({"id": ID, "version": "2.0.0", "server": server, "confirm": true, "samePermissions": true}))
+        .unwrap_err();
+    assert!(e.to_string().contains("other permissions"), "{e}");
+    assert_eq!(s.prefs.plugins[0].manifest.version, "1.1.0", "not updated behind the user's back");
+    // A plugin removed while its update downloads isn't put back by the update.
+    offer(&d, ID, "2.1.0");
+    s.execute("plugin.remove", &json!({"id": ID})).unwrap();
+    let e = s
+        .execute("plugin.directory.install", &json!({"id": ID, "version": "2.1.0", "server": server, "confirm": true, "samePermissions": true}))
+        .unwrap_err();
+    assert!(e.to_string().contains("isn't installed"), "{e}");
+    assert!(s.prefs.plugins.is_empty(), "the removed plugin stays removed");
+    // Installed again (1.1.0) for the last check.
+    s.execute("plugin.directory.install", &json!({"id": ID, "version": "1.1.0", "server": server, "confirm": true})).unwrap();
+    d.lock().unwrap().plugins.retain(|(e, _)| e.version != "2.1.0");
+    // A server that can't be reached is reported, and what it offered is kept.
+    s.live = Default::default();
+    let r = s.execute("plugin.directory.updates", &json!({})).unwrap();
+    assert_eq!(r["failed"].as_array().map(Vec::len), Some(1));
+    assert_eq!(r["updates"][0]["version"].as_str(), Some("2.0.0"));
+}
+
+#[test]
 fn publishing_sends_a_checked_folder() {
     let (mut s, d) = session();
     let dir = temp("publish");
@@ -251,4 +316,63 @@ fn publishing_sends_a_checked_folder() {
     let r = s.execute("plugin.directory.unpublish", &json!({"id": ID, "server": "ws://127.0.0.1:9/?key=k"})).unwrap();
     assert_eq!(r["id"], ID);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn publishing_refuses_a_linked_asset_instead_of_bundling_what_it_points_at() {
+    let (mut s, d) = session();
+    let dir = temp("publish-link");
+    std::fs::create_dir_all(dir.join("build")).unwrap();
+    std::fs::create_dir_all(dir.join("assets")).unwrap();
+    std::fs::write(dir.join("build").join("tiny.wasm"), wasm()).unwrap();
+    std::fs::write(dir.join("figcraft-plugin.json"), json!({"id": ID, "name": "Tiny", "version": "1.0.0", "main": "build/tiny.wasm"}).to_string())
+        .unwrap();
+    // A private file outside the plugin folder, reached through a link in its assets.
+    let secret = temp("publish-link-secret").join("token.txt");
+    std::fs::write(&secret, b"per-user-secret").unwrap();
+    std::os::unix::fs::symlink(&secret, dir.join("assets").join("notes.txt")).unwrap();
+    let e = s.execute("plugin.directory.publish", &json!({"path": dir.to_string_lossy(), "server": "ws://h:1/"})).unwrap_err().to_string();
+    assert!(e.contains("link"), "{e}");
+    assert!(d.lock().unwrap().plugins.is_empty(), "nothing was sent");
+    // The whole assets folder as a link is refused the same way.
+    std::fs::remove_file(dir.join("assets").join("notes.txt")).unwrap();
+    std::fs::remove_dir(dir.join("assets")).unwrap();
+    std::os::unix::fs::symlink(secret.parent().unwrap(), dir.join("assets")).unwrap();
+    let e = s.execute("plugin.directory.publish", &json!({"path": dir.to_string_lossy(), "server": "ws://h:1/"})).unwrap_err().to_string();
+    assert!(e.contains("link"), "{e}");
+}
+
+#[test]
+fn a_bundle_asking_for_more_than_the_directory_showed_is_not_installed() {
+    let (mut s, d) = session();
+    // Shown as read-only with one command; the bundle's manifest asks to write, any command.
+    let text =
+        json!({"id": ID, "name": "Tiny", "version": "1.0.0", "author": "Ada", "main": "tiny.wasm", "permissions": {"access": "write"}}).to_string();
+    let b = Bundle { manifest: text, wasm: wasm(), assets: vec![] }.encode();
+    let mut e = entry(ID, "1.0.0", &b);
+    e.commands = vec!["node.get".into()];
+    d.lock().unwrap().plugins.push((e, b));
+    s.execute("plugin.directory.list", &json!({"server": "ws://127.0.0.1:9/"})).unwrap();
+    let err = s.execute("plugin.directory.install", &json!({"id": ID, "confirm": true})).unwrap_err().to_string();
+    assert!(err.contains("write"), "{err}");
+    assert!(s.prefs.plugins.is_empty(), "nothing was installed");
+    // Read-only as shown, but more commands than shown.
+    let text = json!({"id": ID, "name": "Tiny", "version": "1.0.1", "author": "Ada", "main": "tiny.wasm", "permissions": {"access": "read", "commands": ["node.get", "node.set"]}}).to_string();
+    let b = Bundle { manifest: text, wasm: wasm(), assets: vec![] }.encode();
+    let mut e = entry(ID, "1.0.1", &b);
+    e.commands = vec!["node.get".into()];
+    d.lock().unwrap().plugins.clear();
+    d.lock().unwrap().plugins.push((e, b));
+    s.execute("plugin.directory.list", &json!({"server": "ws://127.0.0.1:9/"})).unwrap();
+    let err = s.execute("plugin.directory.install", &json!({"id": ID, "confirm": true})).unwrap_err().to_string();
+    assert!(err.contains("commands"), "{err}");
+    // Network access (#1883), which an entry can't show.
+    let text = json!({"id": ID, "name": "Tiny", "version": "1.0.2", "author": "Ada", "main": "tiny.wasm", "api": 9, "permissions": {"access": "read", "network": {"allowedDomains": ["example.org"]}}}).to_string();
+    let b = Bundle { manifest: text, wasm: wasm(), assets: vec![] }.encode();
+    d.lock().unwrap().plugins = vec![(entry(ID, "1.0.2", &b), b)];
+    s.execute("plugin.directory.list", &json!({"server": "ws://127.0.0.1:9/"})).unwrap();
+    let err = s.execute("plugin.directory.install", &json!({"id": ID, "confirm": true})).unwrap_err().to_string();
+    assert!(err.contains("network"), "{err}");
+    assert!(s.prefs.plugins.is_empty(), "nothing was installed");
 }

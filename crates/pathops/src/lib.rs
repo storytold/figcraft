@@ -4,6 +4,8 @@
 //!   sweep-line topology from `linesweeper`); results use the even-odd rule.
 //! - [`stroke_outline`]: a stroke as a fill, with Figma's Inside / Center / Outside alignment,
 //!   dashes, caps, joins, arrowheads, variable width profiles ([`width`]) and brushes ([`brush`]).
+//! - [`round_corners`]: a corner radius (and smoothing) on every corner still sharp in a closed path,
+//!   as a boolean group draws its result.
 //!
 //! Every sweep is capped ([`MAX_SEGMENTS`], [`MAX_CROSSINGS`], and [`MAX_FOLD_SEGMENTS`] over a
 //! fold): past the caps an operation is refused with [`PathOpsError::TooComplex`].
@@ -20,14 +22,29 @@ mod dash_cap_tests;
 #[cfg(test)]
 mod dash_ends_tests;
 #[cfg(test)]
+mod dash_points_tests;
+#[cfg(test)]
 mod dot_dash_tests;
+mod loose;
+#[cfg(test)]
+mod loose_tests;
 #[cfg(test)]
 mod ops_tests;
+#[cfg(test)]
+mod point_width_tests;
 mod points;
+mod round;
+#[cfg(test)]
+mod round_tests;
 #[cfg(test)]
 mod rounded_side_strokes_tests;
 #[cfg(test)]
 mod sides_tests;
+#[cfg(test)]
+mod sliver_tests;
+pub mod trace;
+#[cfg(test)]
+mod trace_tests;
 pub mod width;
 #[cfg(test)]
 mod width_tests;
@@ -36,6 +53,7 @@ use figcraft_doc::{BoolOp, StrokeAlign, StrokeCap, StrokeJoin, StrokeProps, Vect
 use figcraft_geom::kurbo::{self, BezPath, Cap, Join, PathEl, PathSeg, Point, Shape, Vec2};
 
 pub use budget::{Complexity, FoldBudget, MAX_CROSSINGS, MAX_FOLD_SEGMENTS, MAX_SEGMENTS, complexity};
+pub use round::round_corners;
 
 #[derive(Debug, PartialEq)]
 pub enum PathOpsError {
@@ -57,20 +75,27 @@ impl std::fmt::Display for PathOpsError {
     }
 }
 
-/// Close every open subpath (a filled open path paints as if closed).
+/// Close every open subpath (a filled open path paints as if closed). A subpath of a lone move
+/// fills nothing and is left out.
 pub fn closed(path: &BezPath) -> BezPath {
     let mut out = BezPath::new();
     let mut open = false;
+    let mut pending: Option<PathEl> = None;
     for el in path.elements() {
         match el {
             PathEl::MoveTo(_) => {
                 if open {
                     out.close_path();
                 }
-                open = true;
+                open = false;
+                pending = Some(*el);
+                continue;
             }
             PathEl::ClosePath => open = false,
-            _ => {}
+            _ => open = true,
+        }
+        if let Some(m) = pending.take() {
+            out.push(m);
         }
         out.push(*el);
     }
@@ -97,20 +122,52 @@ fn binary(a: &BezPath, b: &BezPath, op: linesweeper::BinaryOp) -> Result<BezPath
 
 /// [`binary`] with both operands read by fill rule `rule`.
 fn binary_by(a: &BezPath, b: &BezPath, rule: linesweeper::FillRule, op: linesweeper::BinaryOp) -> Result<BezPath, PathOpsError> {
+    Ok(binary_contours(a, b, rule, op)?.map_or_else(BezPath::new, |c| solid_contours(&c)))
+}
+
+/// The sweep's contours for [`binary_by`] (`None`: both operands empty).
+fn binary_contours(
+    a: &BezPath,
+    b: &BezPath,
+    rule: linesweeper::FillRule,
+    op: linesweeper::BinaryOp,
+) -> Result<Option<linesweeper::topology::Contours>, PathOpsError> {
     if a.elements().is_empty() && b.elements().is_empty() {
-        return Ok(BezPath::new());
+        return Ok(None);
     }
     if !finite(a) || !finite(b) {
         return Err(PathOpsError::BadInput);
     }
     let (a, b) = (closed(a), closed(b));
     budget::check([&a, &b])?;
-    let contours = sweep(|| linesweeper::binary_op(&a, &b, rule, op).map_err(|_| PathOpsError::BadInput))?;
+    sweep(|| linesweeper::binary_op(&a, &b, rule, op).map_err(|_| PathOpsError::BadInput)).map(Some)
+}
+
+/// The thinnest contour (mean width, document units) kept from a sweep: narrower ones are slivers
+/// the sweep leaves where two edges nearly coincide, a stray line with nothing inside (#1572).
+const MIN_CONTOUR_WIDTH: f64 = 1e-3;
+
+/// Does contour `path` enclose more than a sliver? Its length is measured along its control
+/// points: never shorter than the curve, and far cheaper than measuring the curve itself.
+fn solid(path: &BezPath) -> bool {
+    let length: f64 = path
+        .segments()
+        .map(|s| match s {
+            PathSeg::Line(l) => l.p0.distance(l.p1),
+            PathSeg::Quad(q) => q.p0.distance(q.p1) + q.p1.distance(q.p2),
+            PathSeg::Cubic(c) => c.p0.distance(c.p1) + c.p1.distance(c.p2) + c.p2.distance(c.p3),
+        })
+        .sum();
+    2.0 * path.area().abs() > MIN_CONTOUR_WIDTH * length
+}
+
+/// The sweep's contours as one path, slivers left out.
+fn solid_contours(contours: &linesweeper::topology::Contours) -> BezPath {
     let mut out = BezPath::new();
-    for c in contours.contours() {
+    for c in contours.contours().filter(|c| solid(&c.path)) {
         out.extend(c.path.elements().iter().copied());
     }
-    Ok(out)
+    out
 }
 
 /// Normalise a single path's winding (non-zero) into simple even-odd contours.
@@ -123,6 +180,17 @@ pub fn simplify(path: &BezPath) -> Result<BezPath, PathOpsError> {
 pub fn simplify_with_rule(path: &BezPath, even_odd: bool) -> Result<BezPath, PathOpsError> {
     let rule = if even_odd { linesweeper::FillRule::EvenOdd } else { linesweeper::FillRule::NonZero };
     binary_by(path, &BezPath::new(), rule, linesweeper::BinaryOp::Union)
+}
+
+/// [`simplify_with_rule`] keeping every contour, however narrow: for a path that is scaled up
+/// before it is combined further, where a sliver here can be a visible width there.
+pub fn normalize_with_rule(path: &BezPath, even_odd: bool) -> Result<BezPath, PathOpsError> {
+    let rule = if even_odd { linesweeper::FillRule::EvenOdd } else { linesweeper::FillRule::NonZero };
+    let mut out = BezPath::new();
+    for c in binary_contours(path, &BezPath::new(), rule, linesweeper::BinaryOp::Union)?.iter().flat_map(|c| c.contours()) {
+        out.extend(c.path.elements().iter().copied());
+    }
+    Ok(out)
 }
 
 /// Combine `acc` (the operands so far) with the next operand `p` by `op`.
@@ -240,7 +308,10 @@ pub fn faces(paths: &[(BezPath, bool)]) -> Result<Vec<ArrangementFace>, PathOpsE
     // corner folds over itself and touches the shape's fill) leave the winding on each side of a
     // segment ambiguous where they touch, which made the sweep report overlapping faces. Reducing
     // every input to the simple contours of the area it fills first keeps the faces disjoint.
-    let closed_paths: Vec<BezPath> = paths.iter().map(|(p, even_odd)| plain(&closed(p), *even_odd)).collect();
+    // Closing adds edges, so what `plain` sweeps is checked first.
+    let closed_inputs: Vec<BezPath> = paths.iter().map(|(p, _)| closed(p)).collect();
+    budget::check(&closed_inputs)?;
+    let closed_paths: Vec<BezPath> = closed_inputs.iter().zip(paths).map(|(p, (_, even_odd))| plain(p, *even_odd)).collect();
     if closed_paths.iter().all(|p| p.elements().is_empty()) {
         return Ok(Vec::new());
     }
@@ -262,11 +333,7 @@ fn plain(path: &BezPath, even_odd: bool) -> BezPath {
     let rule = if even_odd { linesweeper::FillRule::EvenOdd } else { linesweeper::FillRule::NonZero };
     let swept = sweep(|| linesweeper::binary_op(path, &BezPath::new(), rule, linesweeper::BinaryOp::Union).map_err(|_| PathOpsError::BadInput));
     let Ok(contours) = swept else { return path.clone() };
-    let mut out = BezPath::new();
-    for c in contours.contours() {
-        out.extend(c.path.elements().iter().copied());
-    }
-    out
+    solid_contours(&contours)
 }
 
 /// [`faces`] of the closed, simple `paths`, swept with tolerance `eps`.
@@ -292,9 +359,9 @@ fn arrange(closed_paths: &[BezPath], eps: f64) -> Result<Vec<ArrangementFace>, P
         let all: Vec<&linesweeper::topology::Contour> = contours.contours().collect();
         // Each outer contour with its direct holes is one connected face (islands inside the
         // holes are faces of their own).
-        for (i, c) in all.iter().enumerate().filter(|(_, c)| c.outer) {
+        for (i, c) in all.iter().enumerate().filter(|(_, c)| c.outer && solid(&c.path)) {
             let mut path = c.path.clone();
-            for hole in all.iter().filter(|h| !h.outer && h.parent.map(|p| p.0) == Some(i)) {
+            for hole in all.iter().filter(|h| !h.outer && h.parent.map(|p| p.0) == Some(i) && solid(&h.path)) {
                 path.extend(hole.path.elements().iter().copied());
             }
             out.push(ArrangementFace { path, cover: cover.clone() });
@@ -347,13 +414,8 @@ pub fn stroke_center(path: &BezPath, width: f64, props: &StrokeProps) -> BezPath
         .with_miter_limit(props.miter_limit.clamp(1.0, 100.0))
         .with_start_cap(kcap(caps[0]))
         .with_end_cap(kcap(caps[1]));
-    // Each subpath restarts the pattern, so it can add up to one more pattern's worth of dashes.
-    let subpaths = path.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count() as f64;
-    // A zero-length dash is a dot of its cap, in viewers too; older squares stay undrawn here.
-    let dots = caps.into_iter().any(|c| matches!(kcap(c), Cap::Round)) || props.dash_cap == Some(StrokeCap::Square);
-    let pattern = width::dash_pattern(props).map(|p| p.into_iter().map(|d| if dots && d == 0.0 { 1e-3 } else { d }).collect::<Vec<_>>());
     let opts = kurbo::StrokeOpts::default();
-    let Some(pat) = pattern.filter(|p| width::dashes_fit(path.perimeter(1.0) + subpaths * p.iter().sum::<f64>(), p)) else {
+    let Some(pat) = stroke_dashes(path, props) else {
         return kurbo::stroke(path.iter(), &style, &opts, 0.05);
     };
     // Each subpath fits the pattern to its own length.
@@ -363,6 +425,19 @@ pub fn stroke_center(path: &BezPath, width: f64, props: &StrokeProps) -> BezPath
         out.extend(kurbo::stroke(sub.iter(), &style.clone().with_dashes(offset, dashes), &opts, 0.05));
     }
     out
+}
+
+/// The dash pattern `path` is stroked with under `props` (a zero-length dash lengthened a hair
+/// where its cap draws it as a dot), or `None` when it draws solid: no pattern, or more dashes
+/// than [`width::dashes_fit`] allows.
+pub(crate) fn stroke_dashes(path: &BezPath, props: &StrokeProps) -> Option<Vec<f64>> {
+    let caps = props.band_caps();
+    // Each subpath restarts the pattern, so it can add up to one more pattern's worth of dashes.
+    let subpaths = path.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count() as f64;
+    // A zero-length dash is a dot of its cap, in viewers too; older squares stay undrawn here.
+    let dots = caps.into_iter().any(|c| matches!(kcap(c), Cap::Round)) || props.dash_cap == Some(StrokeCap::Square);
+    let pattern = width::dash_pattern(props).map(|p| p.into_iter().map(|d| if dots && d == 0.0 { 1e-3 } else { d }).collect::<Vec<_>>());
+    pattern.filter(|p| width::dashes_fit(path.perimeter(1.0) + subpaths * p.iter().sum::<f64>(), p))
 }
 
 /// The painted stroke area of a shape as a fill path (local coordinates). `closed` says whether the
@@ -386,32 +461,39 @@ pub fn stroke_outline_of(path: &BezPath, props: &StrokeProps, closed_shape: bool
         props
     };
     let w = props.weight;
-    let styled = net.and_then(|n| points::Styled::new(n, props));
-    // Centred at `width` (twice the weight for Inside/Outside, which clip half of it away).
-    let centred = |width: f64| match (&styled, &props.brush, props.profile()) {
-        (Some(st), ..) => st.outline(width, props),
-        (None, Some(b), _) => brush::outline(path, width, props, b).unwrap_or_else(|| stroke_center(path, width, props)),
-        (None, None, Some(p)) => width::variable_outline(path, width, props, p).unwrap_or_else(|| stroke_center(path, width, props)),
-        (None, None, None) => stroke_center(path, width, props),
-    };
     let align = if closed_shape { props.align } else { StrokeAlign::Center };
+    // A brush draws the points' own caps and joins itself, an arrow cap of a point's own on any
+    // open run (also in a network with filled areas, which strokes as a closed shape).
+    let marks = net.filter(|_| props.brush.is_some()).and_then(brush::Marks::new);
+    let brush_heads = marks.as_ref().and_then(|m| m.arrowheads(w, props, !closed_shape));
+    // A network with lines that are not its fill's outline: only the outline is aligned.
+    let styled = net.and_then(|n| points::Styled::new(n, props));
+    if align != StrokeAlign::Center
+        && let Some(mut out) = net.and_then(|n| loose::outline(n, props, align))
+    {
+        // Its open runs still end at their points' own arrows (only closed shapes are aligned).
+        if let Some(st) = styled.as_ref() {
+            out = with_heads(out, st.arrowheads(w, props, false), true);
+        } else if let Some(heads) = brush_heads {
+            out = with_heads(out, heads, true);
+        }
+        return out;
+    }
+    // Centred at `width` (twice the weight for Inside/Outside, which clip half of it away).
+    let centred = |width: f64| centred(path, styled.as_ref(), marks.as_ref(), width, props);
     // Inside/Outside clip against the shape's own fill, so an even-odd shape's holes stay holes.
     let even_odd = net.is_some_and(|n| n.regions.iter().any(|r| r.winding == WindingRule::EvenOdd));
-    let clip = |s: BezPath, op: linesweeper::BinaryOp| {
-        if even_odd {
-            // The stroke overlaps itself (non-zero): flatten it to even-odd contours first.
-            simplify(&s).and_then(|s| binary_by(&s, path, linesweeper::FillRule::EvenOdd, op)).unwrap_or(s)
-        } else {
-            binary(&s, path, op).unwrap_or(s)
-        }
-    };
+    let clip = |s: BezPath, op: linesweeper::BinaryOp| clip(s, path, even_odd, op);
     let mut out = match align {
         StrokeAlign::Center => centred(w),
         StrokeAlign::Inside => clip(centred(w * 2.0), linesweeper::BinaryOp::Intersection),
         StrokeAlign::Outside => clip(centred(w * 2.0), linesweeper::BinaryOp::Difference),
     };
-    if let Some(st) = styled.as_ref().filter(|_| !closed_shape) {
-        out.extend(st.arrowheads(w, props).elements().iter().copied());
+    // A closed shape's open runs (lines beside a filled loop) still end at their points' own arrows.
+    if let Some(st) = styled.as_ref() {
+        out = with_heads(out, st.arrowheads(w, props, !closed_shape), align != StrokeAlign::Center);
+    } else if let Some(heads) = brush_heads {
+        out = with_heads(out, heads, align != StrokeAlign::Center);
     } else if !closed_shape {
         for (at_end, cap) in [(false, props.cap_start), (true, props.cap_end)] {
             if cap.is_arrow()
@@ -422,6 +504,43 @@ pub fn stroke_outline_of(path: &BezPath, props: &StrokeProps, closed_shape: bool
         }
     }
     out
+}
+
+/// Stroke area `stroke` (filled even-odd when `even_odd`, as aligned strokes of closed shapes are,
+/// else non-zero) with arrowheads `heads` joined in, so where they overlap stays filled instead of
+/// cancelling out (a head may wind against the stroke).
+fn with_heads(stroke: BezPath, heads: BezPath, even_odd: bool) -> BezPath {
+    if heads.elements().is_empty() {
+        return stroke;
+    }
+    let rule = if even_odd { linesweeper::FillRule::EvenOdd } else { linesweeper::FillRule::NonZero };
+    simplify(&heads).and_then(|h| binary_by(&stroke, &h, rule, linesweeper::BinaryOp::Union)).unwrap_or_else(|_| {
+        let mut all = stroke;
+        all.extend(heads.elements().iter().copied());
+        all
+    })
+}
+
+/// The stroke of `path` on its centre at `width`: with the points' own caps and joins (`styled`),
+/// a brush (with the points' own caps and joins, `marks`) or a width profile when it has one.
+fn centred(path: &BezPath, styled: Option<&points::Styled>, marks: Option<&brush::Marks>, width: f64, props: &StrokeProps) -> BezPath {
+    match (styled, &props.brush, props.profile()) {
+        (Some(st), ..) => st.outline(path, width, props),
+        (None, Some(b), _) => brush::outline_marked(path, width, props, b, marks).unwrap_or_else(|| stroke_center(path, width, props)),
+        (None, None, Some(p)) => width::variable_outline(path, width, props, p).unwrap_or_else(|| stroke_center(path, width, props)),
+        (None, None, None) => stroke_center(path, width, props),
+    }
+}
+
+/// Stroke area `s` cut by `fill` (`op`: what is in both, or `s` without it). `s` is read non-zero,
+/// `fill` by its own rule.
+fn clip(s: BezPath, fill: &BezPath, even_odd: bool, op: linesweeper::BinaryOp) -> BezPath {
+    if even_odd {
+        // The stroke overlaps itself (non-zero): flatten it to even-odd contours first.
+        simplify(&s).and_then(|s| binary_by(&s, fill, linesweeper::FillRule::EvenOdd, op)).unwrap_or(s)
+    } else {
+        binary(&s, fill, op).unwrap_or(s)
+    }
 }
 
 /// End point and outward direction of an open path at its start or end.
@@ -459,6 +578,8 @@ fn path_end(path: &BezPath, at_end: bool) -> Option<(Point, Vec2)> {
 
 /// The filled arrowhead shape for `cap` at one end of an open path.
 pub fn arrowhead(path: &BezPath, cap: StrokeCap, weight: f64, at_end: bool) -> Option<BezPath> {
+    // Capped like a stroke's width: the circle below is flattened at a fixed tolerance.
+    let weight = weight.min(MAX_STROKE_WIDTH);
     let (tip, dir) = path_end(path, at_end)?;
     let n = Vec2::new(-dir.y, dir.x);
     let s = (weight * 3.0).max(6.0);
@@ -544,9 +665,8 @@ pub fn rounded_side_strokes(w: f64, h: f64, radii: [f64; 4], smoothing: f64, sid
         StrokeAlign::Center => 0.5,
         StrokeAlign::Outside => 1.0,
     };
-    // Clamped like the fill: at most half the shorter side.
-    let max_r = non_negative(w.min(h)) / 2.0;
-    let radii = radii.map(|v| non_negative(v).min(max_r));
+    // Fitted like the fill.
+    let radii = figcraft_geom::fit_radii(w, h, radii);
     // Each corner's radius with the weights across and down it, clockwise from the top-left.
     let corners = [(radii[0], l, t), (radii[1], r, t), (radii[2], r, b), (radii[3], l, b)];
     let outer = if align == StrokeAlign::Inside {
@@ -617,7 +737,8 @@ fn elliptical_rect(r: figcraft_geom::Rect, [tl, tr, br, bl]: [(f64, f64); 4]) ->
         if rx > 0.0 && ry > 0.0 {
             let c = Point::new(corner.x + sx * rx, corner.y + sy * ry);
             p.line_to((c.x + rx * start.cos(), c.y + ry * start.sin()));
-            kurbo::Arc::new(c, (rx, ry), start, FRAC_PI_2, 0.0).to_cubic_beziers(0.01, |a, b, e| p.curve_to(a, b, e));
+            kurbo::Arc::new(c, (rx, ry), start, FRAC_PI_2, 0.0)
+                .to_cubic_beziers(figcraft_geom::arc_tolerance(rx.max(ry)), |a, b, e| p.curve_to(a, b, e));
         } else {
             p.line_to(corner);
         }
@@ -758,6 +879,15 @@ mod tests {
         let center = stroke_outline(&r, &StrokeProps { align: StrokeAlign::Center, ..props }, true);
         let b = center.bounding_box();
         assert!((b.x0 + 5.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn an_absurd_arrow_weight_is_capped() {
+        let mut line = BezPath::new();
+        line.move_to((0.0, 0.0));
+        line.line_to((100.0, 0.0));
+        let head = arrowhead(&line, StrokeCap::CircleFilled, 1e300, true).unwrap();
+        assert!(head.elements().len() < 10_000, "{}", head.elements().len());
     }
 
     #[test]

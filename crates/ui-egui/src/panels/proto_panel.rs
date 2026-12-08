@@ -73,7 +73,7 @@ pub fn close_editor(ctx: &egui::Context) -> bool {
     }
 }
 
-const TRIGGERS: [&str; 10] = [
+const TRIGGERS: [&str; 12] = [
     tr_noop("On click"),
     tr_noop("On drag"),
     tr_noop("While hovering"),
@@ -84,6 +84,8 @@ const TRIGGERS: [&str; 10] = [
     tr_noop("Mouse down"),
     tr_noop("Mouse up"),
     tr_noop("After delay"),
+    tr_noop("After video ends"),
+    tr_noop("Video reaches a time"),
 ];
 
 fn trigger_kind(t: &Trigger) -> &'static str {
@@ -98,6 +100,8 @@ fn trigger_kind(t: &Trigger) -> &'static str {
         Trigger::MouseDown => "Mouse down",
         Trigger::MouseUp => "Mouse up",
         Trigger::AfterDelay { .. } => "After delay",
+        Trigger::AfterVideoEnds => "After video ends",
+        Trigger::VideoTime { .. } => "Video reaches a time",
     }
 }
 
@@ -118,6 +122,11 @@ fn trigger_of(kind: &str, cur: &Trigger) -> Trigger {
             Trigger::AfterDelay { ms } => Trigger::AfterDelay { ms: *ms },
             _ => Trigger::AfterDelay { ms: 800 },
         },
+        "After video ends" => Trigger::AfterVideoEnds,
+        "Video reaches a time" => match cur {
+            Trigger::VideoTime { secs } => Trigger::VideoTime { secs: *secs },
+            _ => Trigger::VideoTime { secs: 1.0 },
+        },
         _ => Trigger::OnClick,
     }
 }
@@ -130,6 +139,7 @@ fn trigger_summary(t: &Trigger) -> String {
         Trigger::KeyPress { key } if is_gamepad_button(key) => key.clone(),
         Trigger::KeyPress { key } => trf("Key/Gamepad {key}", &[("key", key)]),
         Trigger::AfterDelay { ms } => trf("After delay {ms}ms", &[("ms", ms)]),
+        Trigger::VideoTime { secs } => trf("Video reaches {secs}s", &[("secs", secs)]),
         other => tr(trigger_kind(other)).into(),
     }
 }
@@ -280,7 +290,7 @@ pub(crate) fn action_of(label: &str, doc: &Document, page: NodeId, node: NodeId,
                 actions: vec![],
             }],
         },
-        _ => return None,
+        _ => return crate::proto_media::video_action(label, doc, node, cur),
     })
 }
 
@@ -334,6 +344,7 @@ pub fn prototype(app: &mut FigApp, ui: &mut Ui) {
     }
     widgets::separator(ui);
     scroll_section(app, ui, &doc, &sel, &node);
+    crate::proto_media::playback_section(app, ui, &doc, &sel);
 }
 
 /// Several layers with different interactions: "+" replaces them all with one click interaction
@@ -374,7 +385,7 @@ fn icon_button(ui: &mut Ui, id: Id, rect: Rect, icon: Icon, tip: &str) -> bool {
     if resp.hovered() {
         ui.painter().rect_filled(rect, CornerRadius::same(5), t.hover);
     }
-    icons::paint(ui.painter(), rect.shrink(5.0), icon, t.icon);
+    icons::paint(ui.painter(), crate::widgets::icon_glyph_rect(rect), icon, t.icon);
     resp.clicked()
 }
 
@@ -639,30 +650,33 @@ fn interactions(app: &mut FigApp, ui: &mut Ui, doc: &Document, page: NodeId, nod
         && n == id
         && let Some(it) = list.get(k)
     {
-        let panel_left = ui.clip_rect().min.x;
+        let panel = ui.clip_rect().x_range();
         let y = anchor.map(|a| a.min.y).unwrap_or(ui.clip_rect().min.y + 80.0);
-        editor_popover(app, ui.ctx(), InteractionPopover { doc, page, node: id, index: k, interaction: it, anchor: pos2(panel_left - 8.0, y) });
+        editor_popover(app, ui.ctx(), InteractionPopover { doc, page, node: id, index: k, interaction: it, panel, y });
     } else if open.is_some_and(|(n, _)| n == id) {
         open_editor(ui.ctx(), None);
     }
 }
 
-/// The interaction editor, floating left of the panel (`at` is its top-right corner).
+/// The interaction editor, floating beside the panel (`panel`, its x range) on the canvas side,
+/// its top at `y`.
 struct InteractionPopover<'a> {
     doc: &'a Document,
     page: NodeId,
     node: NodeId,
     index: usize,
     interaction: &'a Interaction,
-    anchor: Pos2,
+    panel: egui::Rangef,
+    y: f32,
 }
 
 fn editor_popover(app: &mut FigApp, ctx: &egui::Context, popover: InteractionPopover<'_>) {
-    let InteractionPopover { doc, page, node, index: k, interaction: it, anchor: at } = popover;
+    let InteractionPopover { doc, page, node, index: k, interaction: it, panel, y } = popover;
     let t = Tokens::get(ctx);
     let width = 280.0;
     let screen = ctx.content_rect();
-    let pos = pos2(at.x - width, at.y.min(screen.max.y - 420.0).max(screen.min.y + 48.0));
+    let x = crate::popover::beside_panel(panel, width, 8.0, app.ui.mirrored);
+    let pos = pos2(x, y.min(screen.max.y - 420.0).max(screen.min.y + 48.0));
     let mut close = false;
     egui::Area::new(Id::unique("proto_editor_area")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
         egui::Frame::new()
@@ -681,7 +695,7 @@ fn editor_popover(app: &mut FigApp, ctx: &egui::Context, popover: InteractionPop
                 if xr.hovered() {
                     ui.painter().rect_filled(x, CornerRadius::same(5), t.hover);
                 }
-                icons::paint(ui.painter(), x.shrink(6.0), Icon::Close, t.icon);
+                icons::paint(ui.painter(), crate::widgets::icon_glyph_rect(x), Icon::Close, t.icon);
                 if xr.clicked() {
                     close = true;
                 }
@@ -690,7 +704,7 @@ fn editor_popover(app: &mut FigApp, ctx: &egui::Context, popover: InteractionPop
                 // it was last frame: the minimum lets the list grow when an action opens.)
                 let max_h = (screen.max.y - pos.y - 64.0).max(160.0);
                 egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(max_h).min_scrolled_height(max_h).show(ui, |ui| {
-                    trigger_rows(app, ui, node, k, it);
+                    trigger_rows(app, ui, doc, node, k, it);
                     widgets::separator(ui);
                     widgets::sublabels(ui, if it.actions.len() > 1 { tr("Actions") } else { tr("Action") }, None);
                     let cx = Cx { doc, page, node, k };
@@ -727,14 +741,16 @@ fn capturing(ctx: &egui::Context) -> bool {
 
 /// Draw an interaction's trigger controls: trigger picker, mouse/delay fields, key capture
 /// and controller-button selection, patching the interaction.
-fn trigger_rows(app: &mut FigApp, ui: &mut Ui, node: NodeId, k: usize, it: &Interaction) {
+fn trigger_rows(app: &mut FigApp, ui: &mut Ui, doc: &Document, node: NodeId, k: usize, it: &Interaction) {
     let t = Tokens::get(ui.ctx());
     widgets::sublabels(ui, tr("Trigger"), None);
     row(ui, 32.0, |ui| {
         let resp = widgets::dropdown(ui, tr(trigger_kind(&it.trigger)), ui.available_width(), None);
         menu_popup(&resp).show(|ui| {
-            for (i, l) in TRIGGERS.iter().enumerate() {
-                if i == 4 || i == 5 || i == 9 {
+            // Video triggers only where there's a video.
+            let video = figcraft_engine::cmd::proto_video::has_video(doc, node);
+            for (i, l) in TRIGGERS.iter().enumerate().filter(|(i, _)| video || *i < 10) {
+                if i == 4 || i == 5 || i == 9 || i == 10 {
                     ui.separator();
                 }
                 if menu_item(ui, tr(l), "") {
@@ -769,6 +785,17 @@ fn trigger_rows(app: &mut FigApp, ui: &mut Ui, node: NodeId, k: usize, it: &Inte
                     && v.is_finite()
                 {
                     patch(app, node, k, json!({"trigger": {"type": "afterDelay", "ms": v.clamp(0.0, 600_000.0).round() as u32}}));
+                }
+            });
+        }
+        Trigger::VideoTime { secs } => {
+            row(ui, 32.0, |ui| {
+                widgets::label(ui, tr("Time"), t.text_secondary);
+                if let Some(FieldEdit::Set(v) | FieldEdit::Scrub(v, true)) =
+                    widgets::number_field(ui, Id::unique(("proto_video_time", node, k)), Lead::None, Some(*secs), "s", 96.0, 0.5)
+                    && v.is_finite()
+                {
+                    patch(app, node, k, json!({"trigger": {"type": "videoTime", "secs": v.clamp(0.0, proto::MAX_VIDEO_SECS)}}));
                 }
             });
         }
@@ -1104,6 +1131,7 @@ pub(crate) fn action_fields(app: &mut FigApp, ui: &mut Ui, doc: &Document, page:
                 });
             });
         }
+        Action::Video { dest, op, secs } => crate::proto_media::video_fields(app, ui, doc, slot, (*dest, *op, *secs)),
         // Edited by `proto_editor`; Back and Close overlay have no settings.
         Action::SetVariable { .. } | Action::Conditional { .. } | Action::Back | Action::CloseOverlay => {}
     }
@@ -1349,5 +1377,23 @@ fn scroll_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId],
                 }
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod icon_size_tests {
+    use super::*;
+    use crate::header_icon_size_tests::{painted_rects, paints_icon_at_button_size};
+
+    /// The panel's 24 pt icon buttons (flow play, preview, remove) paint their glyphs at 16 pt (#2238).
+    #[test]
+    fn prototype_icon_buttons_paint_16pt() {
+        for icon in [Icon::Play, Icon::Preview, Icon::Minus] {
+            let painted = painted_rects(None, |ui| {
+                let rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(24.0, 24.0));
+                icon_button(ui, Id::unique("proto_icon_size"), rect, icon, "x");
+            });
+            assert!(paints_icon_at_button_size(&painted, icon), "{icon:?} is not 16 pt");
+        }
     }
 }

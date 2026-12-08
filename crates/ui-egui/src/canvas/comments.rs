@@ -232,8 +232,15 @@ struct Pin {
 }
 
 impl Pin {
-    fn of(c: &Comment, me: &str, at: Pos2) -> Self {
-        Pin { id: c.id, author: c.first.author.clone(), resolved: c.resolved, unread: c.is_unread(me), mine: c.first.author == me, at }
+    fn of(c: &Comment, me: &str, legacy_user: Option<&str>, at: Pos2) -> Self {
+        Pin {
+            id: c.id,
+            author: c.first.author.clone(),
+            resolved: c.resolved,
+            unread: c.is_unread(me),
+            mine: figcraft_doc::is_user(&c.first.author, me, legacy_user),
+            at,
+        }
     }
 }
 
@@ -242,9 +249,10 @@ impl Pin {
 fn pins(app: &FigApp) -> Vec<Pin> {
     let Ok(ds) = app.session.ds() else { return Vec::new() };
     let me = me(app);
+    let legacy = cc::legacy_default(&app.session, &me);
     let cu = &app.ui.comments;
     let q = Query { page: Some(ds.page), filter: cu.filter, ..Query::default() };
-    let mut list = cc::query(&ds.doc, &q, &me);
+    let mut list = cc::query(&ds.doc, &q, &me, legacy);
     list.reverse();
     if let Some(c) = cu.open.and_then(|o| ds.doc.comment(o)).filter(|c| c.page == ds.page && !list.iter().any(|x| x.id == c.id)) {
         list.push(c);
@@ -260,7 +268,7 @@ fn pins(app: &FigApp) -> Vec<Pin> {
                     app.to_screen(x, y)
                 }
             };
-            Pin::of(c, &me, at)
+            Pin::of(c, &me, legacy, at)
         })
         .collect()
 }
@@ -573,6 +581,16 @@ fn composer(ui: &mut Ui, id: Id, text: &mut String, hint: &str, people: &[String
         }
         _ => {}
     }
+    // Tab inserts the picked name while the picker is open and moves on again when it closes. The
+    // TextEdit sets its own filter each pass, so this goes after it.
+    if pick.field == Some(id) && pick.active() {
+        let keeps = egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: false };
+        ui.memory_mut(|m| {
+            if m.has_focus(id) {
+                m.set_focus_lock_filter(id, keeps);
+            }
+        });
+    }
     if pick.field == Some(id) && pick.active() {
         ui.add_space(4.0);
         let mut chosen = None;
@@ -830,37 +848,53 @@ fn escape(app: &mut FigApp, ctx: &egui::Context) -> bool {
     true
 }
 
+/// The draft's composer next to its pin at `at` (screen), kept inside `bounds`; posting adds the
+/// comment (on `page` when given, else the current one) and shows its thread. The editor and the
+/// presenter both draw it here.
+///
+/// `target` is the page and the presented frame when called from the presenter: the comment then
+/// anchors within that frame. A comment that fails to post leaves the draft and its text.
+fn draft_composer(app: &mut FigApp, ctx: &egui::Context, at: Pos2, bounds: Rect, target: Option<(NodeId, NodeId)>) {
+    let Some((x, y, mut text)) = app.ui.comments.draft.clone() else { return };
+    let t = Tokens::get(ctx);
+    let people = app.session.doc().map(|d| d.comment_people()).unwrap_or_default();
+    let me = me(app);
+    let mut pick = std::mem::take(&mut app.ui.comments.mention);
+    let mut post = false;
+    egui::Area::new(Id::unique("comment_draft")).order(egui::Order::Foreground).fixed_pos(popover_pos(at, bounds)).show(ctx, |ui| {
+        popover_frame(&t).show(ui, |ui| {
+            ui.set_width(POPOVER_W - 24.0);
+            post = composer(ui, Id::unique("comment_draft_text"), &mut text, tr("Add a comment"), &people, &me, &mut pick);
+        });
+    });
+    app.ui.comments.mention = pick;
+    if post {
+        let mut params = json!({"x": x, "y": y, "text": text.trim(), "anchor": true});
+        if let (Some((page, frame)), Some(o)) = (target, params.as_object_mut()) {
+            o.insert("page".into(), json!(page));
+            o.insert("within".into(), json!(frame));
+        }
+        if let Some(r) = app.run("comment.add", params) {
+            app.ui.comments.draft = None;
+            if let Some(id) = r.get("id").and_then(Value::as_u64) {
+                app.ui.comments.show(id);
+            }
+        } else if let Some(d) = &mut app.ui.comments.draft {
+            d.2 = text;
+        }
+    } else if let Some(d) = &mut app.ui.comments.draft {
+        d.2 = text;
+    }
+}
+
 /// The thread popover and the draft composer, floating next to their pins on the canvas.
 pub fn popovers(app: &mut FigApp, ctx: &egui::Context) {
     if escape(app, ctx) {
         return;
     }
     let canvas = app.canvas.rect;
-    if let Some((x, y, mut text)) = app.ui.comments.draft.clone() {
-        let t = Tokens::get(ctx);
-        let people = app.session.doc().map(|d| d.comment_people()).unwrap_or_default();
-        let me = me(app);
-        let mut pick = std::mem::take(&mut app.ui.comments.mention);
-        let mut post = false;
-        egui::Area::new(Id::unique("comment_draft")).order(egui::Order::Foreground).fixed_pos(popover_pos(app.to_screen(x, y), canvas)).show(
-            ctx,
-            |ui| {
-                popover_frame(&t).show(ui, |ui| {
-                    ui.set_width(POPOVER_W - 24.0);
-                    post = composer(ui, Id::unique("comment_draft_text"), &mut text, tr("Add a comment"), &people, &me, &mut pick);
-                });
-            },
-        );
-        app.ui.comments.mention = pick;
-        if post {
-            let r = app.run("comment.add", json!({"x": x, "y": y, "text": text.trim(), "anchor": true}));
-            app.ui.comments.draft = None;
-            if let Some(id) = r.and_then(|v| v.get("id").and_then(Value::as_u64)) {
-                app.ui.comments.show(id);
-            }
-        } else if let Some(d) = &mut app.ui.comments.draft {
-            d.2 = text;
-        }
+    if let Some((x, y, _)) = app.ui.comments.draft {
+        draft_composer(app, ctx, app.to_screen(x, y), canvas, None);
         return;
     }
     let Some(open) = app.ui.comments.open else { return };
@@ -1052,6 +1086,7 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
     let page = ds.page;
     let doc = ds.doc.clone();
     let me = me(app);
+    let legacy = cc::legacy_default(&app.session, &me);
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         ui.add_space(16.0);
@@ -1110,7 +1145,7 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
     ui.add_space(8.0);
     let search = app.ui.comments.search.clone();
     let q = Query { page: None, frame: None, filter: app.ui.comments.filter, sort: app.ui.comments.sort, text: &search };
-    let list = cc::query(&doc, &q, &me);
+    let list = cc::query(&doc, &q, &me, legacy);
     if list.is_empty() {
         let (title, sub) = if doc.comments.iter().any(|c| doc.pages.contains(&c.page)) {
             (tr("No matching comments"), tr("Try another search or filter."))
@@ -1204,16 +1239,17 @@ pub fn presenter(app: &mut FigApp, ctx: &egui::Context, frame: NodeId, place: cr
     let doc = ds.doc.clone();
     let Some(fb) = doc.world_bounds(frame) else { return };
     let me = me(app);
+    let legacy = cc::legacy_default(&app.session, &me);
     let open = app.ui.comments.open;
     // The frame as designed maps onto the frame as presented.
     let to_screen = |(x, y): (f64, f64)| place.pt(place.page_min.0 + x - fb.x0, place.page_min.1 + y - fb.y0);
     let q = Query { frame: Some(frame), filter: app.ui.comments.filter, ..Query::default() };
-    let mut list = cc::query(&doc, &q, &me);
+    let mut list = cc::query(&doc, &q, &me, legacy);
     list.reverse();
     if let Some(c) = open.and_then(|o| doc.comment(o)).filter(|c| cc::frame_of(&doc, c) == Some(frame) && !list.iter().any(|x| x.id == c.id)) {
         list.push(c);
     }
-    let pins: Vec<Pin> = list.iter().map(|c| Pin::of(c, &me, to_screen(c.position(&doc)))).filter(|p| clip.contains(p.at)).collect();
+    let pins: Vec<Pin> = list.iter().map(|c| Pin::of(c, &me, legacy, to_screen(c.position(&doc)))).filter(|p| clip.contains(p.at)).collect();
     let mut clicked = None;
     for p in &pins {
         let r = pin_rect(p.at);
@@ -1227,6 +1263,34 @@ pub fn presenter(app: &mut FigApp, ctx: &egui::Context, frame: NodeId, place: cr
     }
     if let Some(id) = clicked {
         toggle(app, id);
+    }
+    // A click on the presented frame (not on a pin or a popover) starts a comment there: the
+    // presented point back to the frame as designed.
+    let frame_rect = place.rect(fb).intersect(clip);
+    let click = ctx.input(|i| if i.pointer.primary_clicked() { i.pointer.interact_pos() } else { None });
+    // The draft's own pin isn't interactable, so a click on it would start a new draft and lose
+    // the typed text: it is left alone.
+    let draft_pin = app.ui.comments.draft.as_ref().map(|(x, y, _)| pin_rect(to_screen((*x, *y))));
+    if clicked.is_none()
+        && let Some(q) = click.filter(|q| frame_rect.contains(*q) && !draft_pin.is_some_and(|r| r.contains(*q)))
+        && ctx.layer_id_at(q).is_none_or(|l| l.order == egui::Order::Background)
+    {
+        let pt = place.page(q);
+        start_draft(app, fb.x0 + (pt.x - place.page_min.0), fb.y0 + (pt.y - place.page_min.1));
+    }
+    if let Some((x, y, _)) = app.ui.comments.draft {
+        let at = to_screen((x, y));
+        let r = pin_rect(at);
+        egui::Area::new(Id::unique("present_comment_draft_pin")).order(egui::Order::Foreground).fixed_pos(r.min).interactable(false).show(
+            ctx,
+            |ui| {
+                let (rr, _) = ui.allocate_exact_size(r.size(), Sense::hover());
+                ui.painter().rect_filled(rr, BUBBLE, ACCENT);
+                ui.painter().circle_filled(rr.center(), 3.0, crate::theme::ACCENT_ON);
+            },
+        );
+        draft_composer(app, ctx, at, ctx.content_rect(), doc.page_of(frame).map(|page| (page, frame)));
+        return;
     }
     match app.ui.comments.open.and_then(|o| pins.iter().find(|p| p.id == o)) {
         Some(p) => thread(app, ctx, p.id, p.at, ctx.content_rect()),
