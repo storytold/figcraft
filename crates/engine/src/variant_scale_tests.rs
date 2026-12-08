@@ -240,6 +240,57 @@ fn slot_content_keeps_a_frost_past_the_cap_over_the_scale_in_another_variant() {
     assert!((f - 90.0).abs() < 1e-9, "the content's frost stays as it was set: {f}");
 }
 
+#[test]
+fn a_shader_period_at_either_limit_over_the_scale_survives_another_variant() {
+    // 0.75: 9000 is 12000 at the main's scale, past the largest. 2: 0.5 is 0.25, under the least.
+    for (to, period) in [(1.0, 9000.0), (8.0 / 3.0, 0.5)] {
+        let (mut s, i, _) = scaled_icon();
+        ex(&mut s, "transform.scale", json!({"ids": [i], "factor": to}));
+        ex(&mut s, "effect.add", json!({"ids": [i], "effect": {"type": "shader", "scale": period}}));
+        assert_eq!(shader_period(&s, i), Some(period));
+        ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"name": "cards"}}));
+        let p = shader_period(&s, i).expect("the instance keeps its shader");
+        assert!((p - period).abs() < 1e-9, "the period stays as it was set: {p} (was {period})");
+    }
+}
+
+#[test]
+fn slot_content_keeps_a_shader_period_past_the_limit_over_the_scale_in_another_variant() {
+    let mut s = Session::new();
+    let mut variants = Vec::new();
+    let mut slots = Vec::new();
+    for (k, state) in ["Default", "Hover"].iter().enumerate() {
+        let f = id_of(
+            &ex(&mut s, "frame.create", json!({"x": k as f64 * 400.0, "y": 0, "width": 300, "height": 200, "name": format!("State={state}")}))["id"],
+        )
+        .unwrap();
+        slots.push(
+            id_of(&ex(&mut s, "frame.create", json!({"x": 10, "y": 50, "width": 280, "height": 140, "parent": f, "name": "Content"}))["id"]).unwrap(),
+        );
+        variants.push(id_of(&ex(&mut s, "component.create", json!({"ids": [f]}))["id"]).unwrap());
+    }
+    let set = id_of(&ex(&mut s, "component.combineVariants", json!({"ids": variants}))["id"]).unwrap();
+    ex(&mut s, "component.addProperty", json!({"id": set, "name": "Body", "type": "slot", "layer": slots[0]}));
+    ex(&mut s, "component.bindProperty", json!({"layer": slots[1], "property": "Body"}));
+    let i = id_of(&ex(&mut s, "instance.create", json!({"component": variants[0], "x": 0, "y": 600}))["id"]).unwrap();
+    ex(&mut s, "transform.scale", json!({"ids": [i], "factor": 2.0}));
+    let islot = s.doc().unwrap().node(i).unwrap().children[0];
+    let r = id_of(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10, "parent": islot}))["id"]).unwrap();
+    // 0.5 at 2 is 0.25 at the main's scale, under the least period.
+    ex(&mut s, "effect.add", json!({"ids": [r], "effect": {"type": "shader", "scale": 0.5}}));
+    ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"State": "Hover"}}));
+    let p = shader_period(&s, r).expect("the slot content is put back with its shader");
+    assert!((p - 0.5).abs() < 1e-9, "the content's period stays as it was set: {p}");
+}
+
+/// The period of node `id`'s first shader effect.
+fn shader_period(s: &Session, id: NodeId) -> Option<f64> {
+    s.doc().unwrap().node(id).unwrap().effects.iter().find_map(|e| match &e.kind {
+        figcraft_doc::EffectKind::Shader(sh) => Some(sh.scale),
+        _ => None,
+    })
+}
+
 /// The frost of node `id`'s first glass effect.
 fn glass_frost(s: &Session, id: NodeId) -> Option<f64> {
     s.doc().unwrap().node(id).unwrap().effects.iter().find_map(|e| match &e.kind {

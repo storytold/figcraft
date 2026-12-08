@@ -1019,13 +1019,14 @@ impl W<'_> {
         self.image(&pix, &view, opacity, None)
     }
 
-    /// Layers whose look SVG can't build (texture scatters their pixels, a progressive blur varies
-    /// across them, noise over a blur depends on their order) are drawn by the renderer and
+    /// Layers whose look SVG can't build (texture scatters their pixels, a shader draws a generated
+    /// pattern over them, a progressive blur varies across them, noise over a blur depends on
+    /// their order) are drawn by the renderer and
     /// embedded whole, over their backdrop effects. False when the layer isn't one of them (or
     /// can't be rendered): it is written as vectors.
     fn raster_whole(&mut self, id: NodeId, n: &Node, id_val: Option<&str>) -> bool {
         let has = |f: &dyn Fn(&EffectKind) -> bool| n.effects.iter().any(|e| e.visible && f(&e.kind));
-        let whole = has(&|k| matches!(k, EffectKind::Texture(_)))
+        let whole = has(&|k| matches!(k, EffectKind::Texture(_) | EffectKind::Shader(_)))
             || has(&|k| matches!(k, EffectKind::LayerBlur(b) if b.is_progressive()))
             || (has(&|k| matches!(k, EffectKind::Noise(_))) && has(&|k| matches!(k, EffectKind::LayerBlur(_))))
             // A group's inner shadows are cast by its layers' pixels, over them; an image fill's by
@@ -1035,13 +1036,20 @@ impl W<'_> {
             return false;
         }
         let Some(view) = figcraft_render::raster_bounds(self.doc, id).and_then(|b| raster_view(b, RASTER_SCALE)) else { return false };
+        // A shader recolours the backdrop effects in the layer too, as on the canvas: they are
+        // drawn into the layer from what lies beneath, not placed apart under it.
+        let backdrop_in_layer = backdrop::has_effects(n) && has(&|k| matches!(k, EffectKind::Shader(_)));
         // The renderer applies the layer's opacity; its blend mode applies to the SVG beneath.
-        let Some(img) = figcraft_render::render_alone(self.doc, id, &view, Alone::WithEffects, self.mask.is_some())
-            .and_then(|p| self.image(&p, &view, None, None))
-        else {
+        let in_mask = self.mask.is_some();
+        let pix = if backdrop_in_layer {
+            backdrop::render_with_backdrop(self.doc, self.roots, id, &view, None, in_mask)
+        } else {
+            figcraft_render::render_alone(self.doc, id, &view, Alone::WithEffects, in_mask)
+        };
+        let Some(img) = pix.and_then(|p| self.image(&p, &view, None, None)) else {
             return false;
         };
-        let back = if backdrop::has_effects(n) { self.backdrop_image(id, Some(n.opacity.clamp(0.0, 1.0))) } else { None };
+        let back = if backdrop::has_effects(n) && !backdrop_in_layer { self.backdrop_image(id, Some(n.opacity.clamp(0.0, 1.0))) } else { None };
         let style = blend_css(n.blend).map(|b| format!("mix-blend-mode:{b}"));
         let clip = self.clip.as_deref().map(clip_url);
         self.body.tag("g").attr_opt("id", id_val).attr_opt("style", style.as_deref()).attr_opt("clip-path", clip.as_deref()).open();
