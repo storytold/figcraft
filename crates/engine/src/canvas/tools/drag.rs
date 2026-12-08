@@ -563,11 +563,16 @@ impl Session {
                     return Ok(());
                 }
                 pencil_add(&mut pts, &mut pressure, ev);
-                if self.tool.tool != ToolId::Highlighter {
+                if self.tool.tool != ToolId::Highlighter && pts.len() < 2 {
                     self.tool.overlay.pen = pts.iter().map(|p| [p.x, p.y]).collect();
                     self.tool.overlay.pen_breaks.clear();
+                } else if self.tool.tool != ToolId::Highlighter {
+                    // The preview is the smoothed stroke that letting go makes (#3224), flattened
+                    // to within a quarter of a screen pixel.
+                    let fitted = super::pen::fitted_ink_path(&pts, ev.zoom);
+                    (self.tool.overlay.pen, self.tool.overlay.pen_breaks) = crate::board::preview_points(&fitted, 0.25 / ev.zoom.max(1e-6));
                 } else if pts.len() >= 2 {
-                    self.highlighter_drag(&super::pen::fitted_ink_path(&pts).to_svg())?;
+                    self.highlighter_drag(&super::pen::fitted_ink_path(&pts, ev.zoom).to_svg())?;
                 }
                 self.tool.gesture = Gesture::Pencil { points: pts, pressure };
                 if let Ok(ds) = self.ds_mut() {
