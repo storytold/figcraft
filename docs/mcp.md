@@ -1991,10 +1991,12 @@ those `mentions` report it, combined with the other filters: `{"mentions": "Clau
 "Ada", when the file knows Ada Lovelace; a name nobody in the file has can still be several words
 (`"Zoe Smith"` finds `@Zoe Smith`). Links are
 `figcraft://comment/<id>`: `comment.link {id}` returns one, `comment.open {id | link, view?}` goes
-to its page, zooms to its frame (`fit`, the default; `center` keeps the zoom; `keep` doesn't move)
+to its page, zooms to its frame (`fit`, the default, takes an area comment's whole region in too;
+`center` keeps the zoom, centring an area comment's region and zooming out only when it doesn't
+fit; `keep` doesn't move)
 and opens it in the app, and `comment.next {id?, dir?, …list params}` (`mentions` too) steps to the
 next or previous thread of a list the same way. Both return the thread as `comment.list` lists it,
-with each message's `mentions`. `comment.zoom {ids}` zooms in on a group of pins. Comment ids made in
+with each message's `mentions`. `comment.zoom {ids}` zooms in on a group of pins (their pins only, not an area comment's region). Comment ids made in
 a live session are large numbers (their creator's id space): pass them back as given.
 
 An agent can read every open thread as one resource (`figcraft://comments`) or call

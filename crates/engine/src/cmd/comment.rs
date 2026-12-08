@@ -544,7 +544,14 @@ fn reveal(s: &mut Session, id: u64, how: &str) -> crate::Result<()> {
             ds.view.set_zoom_at(ds.view.zoom.max(1.0), (ds.view.cx, ds.view.cy));
             (ds.view.cx, ds.view.cy) = (x, y);
         }
-        ("center", _) => (ds.view.cx, ds.view.cy) = (x, y),
+        // A region too big for the view at this zoom is zoomed out to fit it; never zoomed in.
+        ("center", _) => match area {
+            Some(a) => {
+                let zoom = ds.view.zoom;
+                ds.view.fit(a, zoom);
+            }
+            None => (ds.view.cx, ds.view.cy) = (x, y),
+        },
         _ if switched => (ds.view.cx, ds.view.cy) = (x, y),
         _ => {}
     }
@@ -942,12 +949,9 @@ pub fn specs() -> Vec<CommandSpec> {
             let doc = s.doc()?;
             let page = s.page()?;
             let ids: Vec<u64> = get(p, "ids").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
-            let pts: Vec<geom::Point> = ids
-                .iter()
-                .filter_map(|i| doc.comment(*i))
-                .filter(|c| c.page == page)
-                .flat_map(|c| std::iter::once(geom::Point::from(c.position(doc))).chain(c.area_corners(doc).into_iter().flatten()))
-                .collect();
+            // The pins only, not an area comment's region: this pulls a cluster's pins apart.
+            let pts: Vec<geom::Point> =
+                ids.iter().filter_map(|i| doc.comment(*i)).filter(|c| c.page == page).map(|c| geom::Point::from(c.position(doc))).collect();
             let Some(first) = pts.first() else { return Err(bad("comment.zoom", "`ids` names no comment on this page")) };
             let r = pts.iter().fold(geom::Rect::from_points(*first, *first), |r, pt| r.union_pt(*pt));
             let v = &mut s.ds_mut()?.view;

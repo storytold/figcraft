@@ -609,6 +609,42 @@ fn an_area_keeps_its_place_on_turned_frames_when_posted_moved_and_reanchored() {
 }
 
 #[test]
+fn zooming_into_a_cluster_of_area_comments_follows_the_pins_not_the_regions() {
+    let mut s = Session::new();
+    // Two comments on one big section, their pins a few units apart.
+    let mut ids = Vec::new();
+    for x in [100, 108] {
+        let r = s.execute("comment.add", &json!({"x": x, "y": 100, "width": 3000, "height": 2000, "text": "Section"})).unwrap();
+        ids.push(r["id"].as_u64().unwrap());
+    }
+    s.execute("view.set", &json!({"zoom": 1, "cx": 104, "cy": 100})).unwrap();
+    let before = s.ds().unwrap().view.zoom;
+    let after = s.execute("comment.zoom", &json!({"ids": ids})).unwrap()["zoom"].as_f64().unwrap();
+    assert!(after > before * 2.0, "the pins come apart: {before} → {after}");
+}
+
+#[test]
+fn opening_an_area_comment_centred_zooms_out_only_as_far_as_its_region_needs() {
+    let mut s = Session::new();
+    let big = s.execute("comment.add", &json!({"x": 0, "y": 0, "width": 3000, "height": 2000, "text": "Big"})).unwrap()["id"].as_u64().unwrap();
+    let small = s.execute("comment.add", &json!({"x": 10, "y": 10, "width": 40, "height": 30, "text": "Small"})).unwrap()["id"].as_u64().unwrap();
+    let point = s.execute("comment.add", &json!({"x": 500, "y": 500, "text": "Point"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("view.set", &json!({"zoom": 4, "cx": 0, "cy": 0})).unwrap();
+    // Too big for the view at this zoom: zoomed out until the whole region shows.
+    s.execute("comment.open", &json!({"id": big, "view": "center"})).unwrap();
+    let v = s.ds().unwrap().view.clone();
+    assert!(v.zoom < 4.0 && 3000.0 * v.zoom <= v.vw && 2000.0 * v.zoom <= v.vh, "zoom {} in {}×{}", v.zoom, v.vw, v.vh);
+    assert!((v.cx - 1500.0).abs() < 1e-6 && (v.cy - 1000.0).abs() < 1e-6);
+    // A region that fits keeps the zoom; a point comment is only centred, as before.
+    s.execute("view.set", &json!({"zoom": 4})).unwrap();
+    s.execute("comment.open", &json!({"id": small, "view": "center"})).unwrap();
+    assert_eq!(s.ds().unwrap().view.zoom, 4.0);
+    s.execute("comment.open", &json!({"id": point, "view": "center"})).unwrap();
+    let v = &s.ds().unwrap().view;
+    assert_eq!((v.zoom, v.cx, v.cy), (4.0, 500.0, 500.0));
+}
+
+#[test]
 fn area_comments_follow_their_frame_and_keep_the_thread_workflow() {
     let mut s = Session::new();
     let screen = frame(&mut s, 100.0, 100.0, "Screen");
