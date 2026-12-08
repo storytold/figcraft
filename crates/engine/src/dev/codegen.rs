@@ -1190,6 +1190,112 @@ mod tests {
         assert_eq!(kt.matches(" to Color(").count(), 2, "{kt}");
     }
 
+    const ARK_GRADIENT: &str = ".linearGradient({ angle: 180, colors: [['#33000000', 0], ['#00000000', 1]] })";
+
+    #[test]
+    fn arkui_stacks_a_box_per_fill_under_the_content_bottom_first() {
+        let mut s = Session::new();
+        let f = fill_layer(&mut s, "frame", 120.0, three_fills());
+        s.execute("node.set", &json!({"id": f, "props": {"cornerRadius": 4}})).unwrap();
+        let code = code_for(s.doc().unwrap(), f, CodeLang::ArkUi);
+        let want = format!(
+            "Stack() {{
+    Column()
+        .width(200)
+        .height(120)
+        .backgroundColor('#FFFFFF')
+    Column()
+        .width(200)
+        .height(120)
+        {ARK_GRADIENT}
+    Column()
+        .width(200)
+        .height(120)
+        .backgroundColor('#80000000')
+    Stack({{ alignContent: Alignment.TopStart }}) {{
+    }}
+        .width(200)
+        .height(120)
+}}
+    .width(200)
+    .height(120)
+    .clip(true)
+    .borderRadius(4)
+"
+        );
+        assert_eq!(code, want);
+        // A rectangle stacks its fills the same way, clipped to its corners.
+        let r = fill_layer(&mut s, "rectangle", 120.0, three_fills());
+        let code = code_for(s.doc().unwrap(), r, CodeLang::ArkUi);
+        assert!(code.starts_with("Stack() {\n    Column()\n"), "{code}");
+        let (white, gradient, half) = (at(&code, "'#FFFFFF'"), at(&code, ARK_GRADIENT), at(&code, "'#80000000'"));
+        assert!(white < gradient && gradient < half, "{code}");
+        assert!(code.ends_with("}\n    .clip(true)\n    .borderRadius(8)\n    .width(200)\n    .height(120)\n"), "{code}");
+        // An ellipse clips its stack to the ellipse and draws its stroke over the fills.
+        let e = fill_layer(&mut s, "ellipse", 120.0, three_fills());
+        s.execute("node.set", &json!({"id": e, "props": {"strokes": [{"type": "solid", "color": "#FF0000"}], "strokeWeight": 2}})).unwrap();
+        let code = code_for(s.doc().unwrap(), e, CodeLang::ArkUi);
+        assert_eq!(code.matches("Column()").count(), 3, "{code}");
+        let stroke = at(&code, "    Ellipse({ width: 200, height: 120 })\n        .fill(Color.Transparent)\n        .stroke('#FF0000')");
+        assert!(at(&code, "'#80000000'") < stroke, "{code}");
+        assert!(code.contains("}\n    .width(200)\n    .height(120)\n    .clip(new Ellipse({ width: 200, height: 120 }))\n"), "{code}");
+    }
+
+    #[test]
+    fn arkui_writes_a_lone_gradient_as_a_gradient() {
+        use figcraft_color::{Gradient, GradientKind};
+        let mut s = Session::new();
+        let mut g = Gradient::default_for(GradientKind::Linear, Color::BLACK);
+        g.stops[0].color = Color::WHITE;
+        let f = one_gradient(&mut s, g.clone());
+        let code = code_for(s.doc().unwrap(), f, CodeLang::ArkUi);
+        // On the layer itself: no fill boxes, and no first-stop colour.
+        assert_eq!(
+            code,
+            "Stack({ alignContent: Alignment.TopStart }) {\n}\n    .width(200)\n    .height(120)\n    .linearGradient({ angle: 180, colors: [['#FFFFFF', 0], ['#00000000', 1]] })\n"
+        );
+        let r = fill_layer(&mut s, "rectangle", 120.0, vec![figcraft_color::Paint::gradient(g.clone())]);
+        let code = code_for(s.doc().unwrap(), r, CodeLang::ArkUi);
+        assert!(code.starts_with("Column()\n    .linearGradient({ angle: 180,"), "{code}");
+        // An ellipse can't fill its shape with a gradient: a box clipped to the ellipse carries it.
+        let e = fill_layer(&mut s, "ellipse", 120.0, vec![figcraft_color::Paint::gradient(g)]);
+        let code = code_for(s.doc().unwrap(), e, CodeLang::ArkUi);
+        assert!(code.starts_with("Stack() {\n    Column()\n        .width(200)\n        .height(120)\n        .linearGradient("), "{code}");
+        assert!(code.contains(".clip(new Ellipse({ width: 200, height: 120 }))"), "{code}");
+        assert!(!code.contains(".fill("), "{code}");
+        // Radial and angular gradients sit at their start handle, in vp from the top left.
+        let radial = one_gradient(&mut s, Gradient::default_for(GradientKind::Radial, Color::BLACK));
+        let code = code_for(s.doc().unwrap(), radial, CodeLang::ArkUi);
+        assert!(code.contains(".radialGradient({ center: [100, 60], radius: 60, colors: [['#000000', 0], ['#00000000', 1]] })"), "{code}");
+        let angular = one_gradient(&mut s, Gradient::default_for(GradientKind::Angular, Color::BLACK));
+        let code = code_for(s.doc().unwrap(), angular, CodeLang::ArkUi);
+        assert!(code.contains(".sweepGradient({ center: [100, 60], start: 0, end: 360, rotation: 90, colors: ["), "{code}");
+        // A gradient running to the right is a 90 degree one.
+        g = Gradient::default_for(GradientKind::Linear, Color::BLACK);
+        (g.from, g.to) = ((0.0, 0.5), (1.0, 0.5));
+        let right = one_gradient(&mut s, g);
+        assert!(code_for(s.doc().unwrap(), right, CodeLang::ArkUi).contains(".linearGradient({ angle: 90, "));
+    }
+
+    #[test]
+    fn arkui_one_solid_fill_is_unchanged() {
+        let mut s = Session::new();
+        let fills = || vec![figcraft_color::Paint::solid(Color::WHITE)];
+        let f = fill_layer(&mut s, "frame", 100.0, fills());
+        let r = fill_layer(&mut s, "rectangle", 100.0, fills());
+        let e = fill_layer(&mut s, "ellipse", 100.0, fills());
+        let doc = s.doc().unwrap();
+        assert_eq!(
+            code_for(doc, f, CodeLang::ArkUi),
+            "Stack({ alignContent: Alignment.TopStart }) {\n}\n    .width(200)\n    .height(100)\n    .backgroundColor('#FFFFFF')\n"
+        );
+        assert_eq!(
+            code_for(doc, r, CodeLang::ArkUi),
+            "Column()\n    .backgroundColor('#FFFFFF')\n    .borderRadius(8)\n    .width(200)\n    .height(100)\n"
+        );
+        assert_eq!(code_for(doc, e, CodeLang::ArkUi), "Ellipse({ width: 200, height: 100 })\n    .fill('#FFFFFF')\n");
+    }
+
     #[test]
     fn one_solid_fill_is_unchanged_in_native_code() {
         let mut hidden = figcraft_color::Paint::solid(Color::BLACK);
