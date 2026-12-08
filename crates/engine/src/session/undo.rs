@@ -29,6 +29,8 @@ struct GroupCheckpoint {
     last_command: Option<(String, Value)>,
     /// Closed tabs the group reopened (or closed) come back off (or on) the list on failure.
     closed_tabs: Vec<String>,
+    /// The way back to an instance: a failed group, its selection and page undone, keeps it.
+    return_point: Option<cmd::component::ReturnPoint>,
 }
 
 impl Session {
@@ -382,6 +384,7 @@ impl Session {
             document_selection_revision: self.document_selection_revision,
             last_command: self.last_command.clone(),
             closed_tabs: self.closed_tabs.clone(),
+            return_point: self.return_point.clone(),
         };
         // The steps inside are dropped again below, so they mustn't push the oldest ones out.
         for ds in &mut self.docs {
@@ -427,6 +430,7 @@ impl Session {
         self.ui_requests.truncate(before.ui_requests);
         self.document_selection_revision = before.document_selection_revision;
         self.closed_tabs = before.closed_tabs;
+        self.return_point = before.return_point;
         if restore_last_command {
             self.last_command = before.last_command;
         }

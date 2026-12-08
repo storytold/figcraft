@@ -229,6 +229,37 @@ fn reorder_ring_drag_inserts_across_grid_rows_as_one_undo_step() {
 }
 
 #[test]
+fn an_irregular_grid_ring_drag_targets_the_slot_under_the_pointer() {
+    // An incomplete grid, gaps 20: a large layer, a small one right of it and one below it.
+    let mut s = Session::new();
+    let ids: Vec<NodeId> = [(100, 100, 200), (320, 100, 50), (100, 320, 50)]
+        .into_iter()
+        .map(|(x, y, size)| NodeId(s.execute("shape.rectangle", &json!({"x":x,"y":y,"width":size,"height":size})).unwrap()["id"].as_u64().unwrap()))
+        .collect();
+    s.execute("select.set", &json!({"ids":ids})).unwrap();
+    let mut u = Ui::new(s);
+    let before = u.app.session.doc().unwrap().clone();
+    let history = u.app.session.undo_depth().0;
+    let p = centre(&u, ids[2]);
+    let output = u.frame_output(vec![Event::PointerMoved(p)]);
+    assert_eq!(output.platform_output.cursor_icon, egui::CursorIcon::Grab, "the small layer shows a ring");
+    // Inside the large layer, yet nearer the dragged layer's own centre than the large one's.
+    let target = u.app.to_screen(130., 280.);
+    assert!(target.distance(p) < target.distance(centre(&u, ids[0])));
+    drag(&mut u, p, target - p, false);
+    let (big, right, below) = (xy(&u, ids[0]), xy(&u, ids[1]), xy(&u, ids[2]));
+    assert_eq!(below, (100., 100.), "previewed in the first slot while dragging");
+    assert!(big.0 > below.0 && big.1 == below.1 && right.0 == below.0 && right.1 > below.1);
+    u.button(target, false);
+    u.frame(vec![]);
+    assert_eq!(xy(&u, ids[2]), (100., 100.));
+    assert_eq!(u.app.session.selection(), ids);
+    assert_eq!(u.app.session.undo_depth().0, history + 1);
+    u.app.run("edit.undo", json!({}));
+    assert_eq!(u.app.session.doc().unwrap(), &before);
+}
+
+#[test]
 fn a_click_on_one_of_several_selected_layers_selects_it() {
     let (mut u, ids) = scene(false);
     // The reorder ring sits at the layer's centre and takes the press; a click (no drag) on it is

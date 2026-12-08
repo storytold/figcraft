@@ -181,6 +181,7 @@ fn exports_never_use_lod() {
         under: None,
         time: 0.0,
         casting: false,
+        masking: false,
         dark_sections: false,
         bounds: &bounds,
     };

@@ -1017,3 +1017,98 @@ fn an_absolutely_positioned_variants_copy_is_placed_off_it_in_an_auto_layout_set
     assert!(c.x0 >= b.x1 || c.y0 >= b.y1, "out of the flow like its variant, but not on top of it");
     healthy(&s);
 }
+
+#[test]
+fn return_to_instance_goes_back_until_something_else_is_selected() {
+    let mut s = Session::new();
+    let f = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 60, "name": "Button"})));
+    let main = idv(&ex(&mut s, "component.create", json!({"ids": [f]})));
+    let kit = s.page().unwrap();
+    let screens = idv(&ex(&mut s, "page.add", json!({"name": "Screens"})));
+    let inst = idv(&ex(&mut s, "instance.create", json!({"component": main, "x": 900, "y": 700})));
+    let refused = |s: &mut Session| matches!(s.execute("component.returnToInstance", &json!({})), Err(EngineError::Disabled(_, _)));
+    assert!(refused(&mut s), "nothing to return to before Go to main component");
+
+    ex(&mut s, "component.goToMain", json!({"id": inst}));
+    assert_eq!((s.page().unwrap(), s.ds().unwrap().selection.clone()), (kit, vec![main]));
+    assert!(s.can_return_to_instance());
+    let r = ex(&mut s, "component.returnToInstance", json!({}));
+    assert_eq!(idv(&r), inst);
+    let ds = s.ds().unwrap();
+    assert_eq!((ds.page, ds.selection.clone()), (screens, vec![inst]), "back on the instance's page, the instance selected");
+    let shown = ds.doc.world_bounds(inst).unwrap().center();
+    assert_eq!((ds.view.cx, ds.view.cy), (shown.x, shown.y), "zoomed to the instance");
+    assert!(refused(&mut s), "the way back is used once");
+
+    // Selecting something else ends it, even when the main is selected again.
+    ex(&mut s, "component.goToMain", json!({"id": inst}));
+    ex(&mut s, "select.none", json!({}));
+    ex(&mut s, "select.set", json!({"ids": [main]}));
+    assert!(refused(&mut s), "another selection ends the way back");
+
+    // So does going to another page and coming back.
+    ex(&mut s, "component.goToMain", json!({"id": inst}));
+    ex(&mut s, "page.select", json!({"id": screens}));
+    ex(&mut s, "page.select", json!({"id": kit}));
+    ex(&mut s, "select.set", json!({"ids": [main]}));
+    assert!(refused(&mut s), "another page ends the way back");
+
+    // An instance deleted since has nowhere to go back to.
+    ex(&mut s, "component.goToMain", json!({"id": inst}));
+    ex(&mut s, "edit.delete", json!({"ids": [inst]}));
+    assert!(refused(&mut s), "the instance is gone");
+}
+
+#[test]
+fn a_canvas_selection_ends_return_to_instance_while_nothing_checks_it() {
+    // A click on the canvas selects without a command, and with the interface hidden nothing asks
+    // whether the button is on offer: picking another layer and then the main again still ends it.
+    let mut s = Session::new();
+    let f = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 60, "name": "Button"})));
+    let main = idv(&ex(&mut s, "component.create", json!({"ids": [f]})));
+    let other = idv(&ex(&mut s, "frame.create", json!({"x": 300, "y": 0, "width": 50, "height": 50})));
+    let inst = idv(&ex(&mut s, "instance.create", json!({"component": main, "x": 0, "y": 400})));
+    ex(&mut s, "component.goToMain", json!({"id": inst}));
+    s.set_selection(vec![main]);
+    assert!(s.can_return_to_instance(), "selecting the main again changes nothing");
+    s.set_selection(vec![other]);
+    s.set_selection(vec![main]);
+    assert!(!s.can_return_to_instance(), "another layer was selected in between");
+}
+
+#[test]
+fn return_to_instance_outlives_background_commands_and_failed_batches() {
+    let mut s = Session::new();
+    let f = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 60, "name": "Button"})));
+    let main = idv(&ex(&mut s, "component.create", json!({"ids": [f]})));
+    let inst = idv(&ex(&mut s, "instance.create", json!({"component": main, "x": 0, "y": 400})));
+    let shown = s.ds().unwrap().uid;
+    ex(&mut s, "file.new", json!({"name": "Other"}));
+    let other = s.ds().unwrap().uid;
+    s.active = 0;
+    ex(&mut s, "component.goToMain", json!({"id": inst}));
+
+    // A request routed to the other file, in the background, leaves the tab on screen alone.
+    let forward = s.bring_forward(&json!(other)).unwrap();
+    ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 50, "height": 50}));
+    s.put_back(forward);
+    assert_eq!(s.ds().unwrap().uid, shown);
+    assert!(s.can_return_to_instance(), "a background command keeps the way back");
+
+    // A batch that selects something else and then fails is undone, the way back with it.
+    let r = s.execute(
+        "command.batch",
+        &json!({"commands": [
+            {"command": "select.set", "params": {"ids": [inst]}},
+            {"command": "node.set", "params": {"id": 999999, "props": {"name": "must fail"}}}
+        ]}),
+    );
+    assert!(r.is_err());
+    assert_eq!(s.ds().unwrap().selection, vec![main]);
+    assert!(s.can_return_to_instance(), "a failed batch keeps the way back");
+
+    // Bringing the other file to the front is going elsewhere, even after coming back.
+    ex(&mut s, "doc.switch", json!({"index": 1}));
+    ex(&mut s, "doc.switch", json!({"index": 0}));
+    assert!(!s.can_return_to_instance(), "another tab ends the way back");
+}

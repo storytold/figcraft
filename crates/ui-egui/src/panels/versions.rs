@@ -1,6 +1,7 @@
 //! The Version history panel, shown in the left sidebar in place of Pages and Layers: save a
 //! version (title and description), the history newest first under the current version, and per
-//! version Restore, Rename, Duplicate and Delete. Clicking a version shows it on the canvas
+//! version Restore, Compare (with the current version or the one before it), Rename, Duplicate and
+//! Delete. Clicking a version shows it on the canvas
 //! (read-only, with a banner to restore it or go back); clicking Current version goes back. Above
 //! the history, the file's branches: create one, open one, review and merge, archive.
 
@@ -94,6 +95,8 @@ enum Action {
     Submit,
     CancelForm,
     Restore(String),
+    /// Compare a version (from) with a later one, or the current file (`None`).
+    Compare(String, Option<String>),
     Edit(String),
     Duplicate(String),
     AskDelete(String),
@@ -213,7 +216,8 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
             } else if let Some(f) = app.ui.versions.form.as_mut().filter(|f| f.id.as_deref() == Some(row.id.as_str())) {
                 inline_row(ui, i == last, |ui| form(ui, f, tr("Save"), TEXT_X))
             } else {
-                version_row(ui, row, i == last, previewing.as_deref() == Some(row.id.as_str()))
+                let previous = rows.get(i + 1).map(|r| r.id.as_str());
+                version_row(ui, row, previous, i == last, previewing.as_deref() == Some(row.id.as_str()))
             };
             if a.is_some() {
                 action = a;
@@ -306,6 +310,9 @@ fn act(app: &mut FigApp, a: Action, rows: &[Row]) {
             if app.run("version.restore", json!({"id": id})).is_some() {
                 app.toast(trf("Restored “{name}”", &[("name", &name_of(&id))]));
             }
+        }
+        Action::Compare(from, to) => {
+            app.run("version.compare", json!({"from": from, "to": to, "show": true}));
         }
         Action::Duplicate(id) => {
             if app.run("version.duplicate", json!({"id": id})).is_some() {
@@ -410,8 +417,9 @@ fn current_row(ui: &mut Ui, more: bool, active: bool) -> bool {
 }
 
 /// Draw one version row with timeline, name, time, up to three description lines and a
-/// more/context menu; returns the chosen preview, restore, edit, duplicate or delete action.
-fn version_row(ui: &mut Ui, row: &Row, last: bool, previewing: bool) -> Option<Action> {
+/// more/context menu; returns the chosen preview, restore, compare, edit, duplicate or delete
+/// action. `previous`: the version saved before this one, if any.
+fn version_row(ui: &mut Ui, row: &Row, previous: Option<&str>, last: bool, previewing: bool) -> Option<Action> {
     let t = Tokens::get(ui.ctx());
     let w = ui.available_width();
     let text_w = (w - TEXT_X - 36.0).max(40.0);
@@ -455,12 +463,19 @@ fn version_row(ui: &mut Ui, row: &Row, last: bool, previewing: bool) -> Option<A
     }
     let more = more.tip(tr("More"));
     let mut menu = |ui: &mut Ui| {
-        for (label, a) in [
+        let mut items = vec![
             (tr("Restore this version"), Action::Restore(row.id.clone())),
+            (tr("Compare with current version"), Action::Compare(row.id.clone(), None)),
+        ];
+        if let Some(p) = previous {
+            items.push((tr("Compare with previous version"), Action::Compare(p.to_string(), Some(row.id.clone()))));
+        }
+        items.extend([
             (tr("Rename"), Action::Edit(row.id.clone())),
             (tr("Duplicate"), Action::Duplicate(row.id.clone())),
             (tr("Delete"), Action::AskDelete(row.id.clone())),
-        ] {
+        ]);
+        for (label, a) in items {
             if crate::right::menu_item(ui, label, "") {
                 out = Some(a);
                 ui.close();
@@ -647,7 +662,7 @@ mod icon_size_tests {
         let over = Some(pos2(20.0, 20.0));
         let row = Row { id: "v".into(), name: "Draft".into(), description: String::new(), time: 0, auto: false };
         let version = painted_rects(over, |ui| {
-            version_row(ui, &row, true, false);
+            version_row(ui, &row, None, true, false);
         });
         assert!(paints_icon_at_button_size(&version, Icon::Dots), "version row menu is not 16 pt");
         let branch = BranchRow { id: "b".into(), name: "Try".into(), time: 0, state: BranchState::Active };

@@ -736,8 +736,7 @@ fn reorder(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let ds = s.ds()?;
     let base = ds.interaction.as_ref().filter(|_| boolean(p, "fromGesture") == Some(true)).map(|i| i.doc.clone()).unwrap_or_else(|| ds.doc.clone());
-    let layout =
-        crate::selection_reorder::ReorderLayout::new(&base, &ids).ok_or_else(|| bad(cmd, "select a regular row, column or complete aligned grid"))?;
+    let layout = crate::selection_reorder::ReorderLayout::new(&base, &ids).ok_or_else(|| bad(cmd, "select a row, column or grid with even gaps"))?;
     let positions = layout
         .block_positions(source, &marked, target, swap)
         .ok_or_else(|| bad(cmd, "source, target and marked layers must belong to the selection"))?;

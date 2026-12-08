@@ -183,6 +183,23 @@ fn a_published_file_shows_its_links() {
 }
 
 #[test]
+fn a_view_link_still_offers_return_to_instance() {
+    // Going back to an instance only moves around: a file you can't edit offers it too.
+    let (mut h, _) = Harness::new();
+    let id = |v: serde_json::Value| crate::present_tests::id(&v);
+    let f = id(h.app.session.execute("frame.create", &json!({"x": 0, "y": 0, "width": 100, "height": 60, "name": "Button"})).unwrap());
+    let comp = id(h.app.session.execute("component.create", &json!({"ids": [f]})).unwrap());
+    let inst = id(h.app.session.execute("instance.create", &json!({"component": comp, "x": 0, "y": 400})).unwrap());
+    joined(&mut h, Access::View);
+    h.app.session.execute("component.goToMain", &json!({"id": inst})).unwrap();
+    let shapes = h.frames(2);
+    assert!(has_text(&shapes, "View only"), "the file can't be edited");
+    h.click(text_center(&shapes, "Return to instance"));
+    h.frames(1);
+    assert_eq!(h.app.session.ds().unwrap().selection, vec![inst], "back on the instance");
+}
+
+#[test]
 fn a_view_link_shows_the_badge_and_only_the_moving_tools() {
     let (mut h, _) = Harness::new();
     h.app.session.execute("tool.set", &json!({"tool": "rectangle"})).unwrap();
