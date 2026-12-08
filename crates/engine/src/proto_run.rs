@@ -162,7 +162,7 @@ pub fn play_interactions(doc: &mut Document) {
     // remap any video target inside the owning instance's component onto its copy in the instance.
     let child_updates: Vec<(NodeId, Vec<Interaction>)> = doc
         .nodes()
-        .filter(|n| !n.interactions.is_empty() && !matches!(n.kind, NodeKind::Instance { .. }))
+        .filter(|n| !n.interactions.is_empty() && !matches!(n.kind, NodeKind::Instance { .. }) && !n.overrides.contains("interactions"))
         .filter_map(|n| {
             let inst_id = crate::components::owning_instance(doc, n.id)?;
             let NodeKind::Instance { component, .. } = &doc.node(inst_id)?.kind else { return None };
