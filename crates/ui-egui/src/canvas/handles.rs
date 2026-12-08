@@ -555,7 +555,8 @@ pub fn draw(app: &mut FigApp, painter: &egui::Painter) {
         // The start is hollow (least blur), the end filled (most blur by default).
         painter.circle_filled(a, 5.0, Color32::WHITE);
         painter.circle_stroke(a, 5.0, Stroke::new(1.5, crate::theme::canvas_accent(painter.ctx())));
-        painter.circle_filled(b, 5.0, crate::theme::canvas_accent(painter.ctx()));
+        // Filled apart from the hollow start's white, whatever the accent.
+        painter.circle_filled(b, 5.0, crate::theme::selected_point(crate::theme::canvas_accent(painter.ctx())));
         painter.circle_stroke(b, 5.0, Stroke::new(1.5, Color32::WHITE));
         return;
     }

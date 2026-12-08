@@ -487,7 +487,7 @@ fn header_cell(ui: &mut egui::Ui, t: &Tokens, label: &str, numeric: bool, sort: 
         } else {
             vec![c + egui::vec2(-h, -h * 0.6), c + egui::vec2(h, -h * 0.6), c + egui::vec2(0.0, h * 0.9)]
         };
-        ui.painter().add(egui::Shape::convex_polygon(pts, t.accent, egui::Stroke::NONE));
+        ui.painter().add(egui::Shape::convex_polygon(pts, crate::theme::accent_mark(t, t.panel), egui::Stroke::NONE));
     }
     let line = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - 1.0), rect.max);
     ui.painter().rect_filled(line, 0.0, t.border);

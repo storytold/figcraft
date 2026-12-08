@@ -672,11 +672,16 @@ fn style_grid(ui: &mut Ui, list: &[(&Style, Key)], applied: Option<&Key>, editab
                     None => preview(ui, r, s, StyleSlot::Fill),
                 }
                 if applied == Some(key) {
-                    ui.painter().rect_stroke(r.expand(2.0), CornerRadius::same(5), Stroke::new(2.0, crate::theme::ACCENT), egui::StrokeKind::Inside);
+                    ui.painter().rect_stroke(
+                        r.expand(2.0),
+                        CornerRadius::same(5),
+                        Stroke::new(2.0, crate::theme::accent_over(&t, t.panel)),
+                        egui::StrokeKind::Inside,
+                    );
                     // A check badge in the corner, as the list checks the applied style: readable
                     // over any swatch, and not only a colour.
                     let badge = pos2(r.max.x - 5.0, r.max.y - 5.0);
-                    ui.painter().circle_filled(badge, 6.0, t.accent);
+                    ui.painter().circle(badge, 6.0, t.accent, Stroke::new(1.0, t.accent_edge));
                     icons::paint(ui.painter(), Rect::from_center_size(badge, vec2(8.0, 8.0)), Icon::Check, t.accent_on);
                     crate::variable_ui::reveal_if_asked(ui, r);
                 } else if resp.hovered() && !text {

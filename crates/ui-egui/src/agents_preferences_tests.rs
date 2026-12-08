@@ -20,6 +20,16 @@ fn with_agents(h: &mut Harness, mcp_flag: bool) {
 fn agents_window(h: &mut Harness) -> Vec<Shape> {
     h.app.ui.preferences = true;
     let shapes = h.frames(3);
+    // Preferences scroll once they are taller than the window: the link is near their end.
+    let wheel = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        source: egui::MouseWheelSource::Unknown,
+        delta: egui::vec2(0.0, -2000.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: Modifiers::NONE,
+    };
+    h.frame(vec![Event::PointerMoved(text_center(&shapes, "Theme")), wheel]);
+    let shapes = h.frames(30);
     h.click(text_center(&shapes, "AI agents…"));
     h.frames(3)
 }

@@ -1,0 +1,88 @@
+//! Preferences ▸ Accent color (#1776), used the way a person does: a preset picked by its name, a
+//! hex colour typed in the field, something that isn't a colour refused, and Green back to the
+//! default.
+
+use egui::{Event, Key, Modifiers, Shape};
+
+use crate::live_tests::{Harness, text_center, texts};
+
+fn preferences(h: &mut Harness) -> Vec<Shape> {
+    h.app.ui.preferences = true;
+    h.frames(3)
+}
+
+/// Type `text` in the hex field (it shows `shown`) and press Enter.
+fn type_hex(h: &mut Harness, shown: &str, text: &str) -> Vec<Shape> {
+    let shapes = h.frames(1);
+    h.click(text_center(&shapes, shown));
+    h.frame(vec![Event::Text(text.into())]);
+    h.frame(vec![Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+    h.frames(3)
+}
+
+fn accent(h: &Harness) -> String {
+    h.app.session.prefs.accent.clone()
+}
+
+// The presets and the hex field stay inside the dialog's 360 pt width, at the usual interface size
+// and at twice it.
+#[test]
+fn the_accent_controls_fit_the_preferences_width() {
+    for scale in [1.0, 2.0] {
+        let (mut h, _) = Harness::new();
+        h.app.session.execute("pref.uiScale", &serde_json::json!({"scale": scale})).unwrap();
+        let mut shapes = preferences(&mut h);
+        // At a larger size the dialog scrolls: down, a step at a time, until the hex field shows.
+        let over = text_center(&shapes, "Keep tool selected after use");
+        for _ in 0..20 {
+            if texts(&shapes).iter().any(|(t, _, _)| t == "Accent color (hex)") {
+                break;
+            }
+            let wheel = Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                source: egui::MouseWheelSource::Unknown,
+                delta: egui::vec2(0.0, -60.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: Modifiers::NONE,
+            };
+            h.frame(vec![Event::PointerMoved(over), wheel]);
+            shapes = h.frames(5);
+        }
+        let all = texts(&shapes);
+        let at = |s: &str| all.iter().find(|(t, _, _)| t == s).unwrap_or_else(|| panic!("{s} at {scale}x")).clone();
+        let left = at("Accent color").1.x;
+        for s in ["Green", "Blue", "Purple", "Orange", "Accent color (hex)", figcraft_engine::DEFAULT_ACCENT] {
+            let (_, p, size) = at(s);
+            assert!(p.x >= left - 0.5 && p.x + size.x <= left + 360.5, "{s} at {scale}x runs out of the dialog: {p:?} {size:?}");
+        }
+    }
+}
+
+#[test]
+fn the_accent_is_picked_typed_refused_and_reset_in_preferences() {
+    let (mut h, _) = Harness::new();
+    let shapes = preferences(&mut h);
+    assert!(accent(&h).is_empty(), "the built-in green to start with");
+    assert!(texts(&shapes).iter().any(|(t, _, _)| t == figcraft_engine::DEFAULT_ACCENT), "the field shows the green in force");
+
+    // A preset by its name.
+    h.click(text_center(&shapes, "Blue"));
+    h.frames(3);
+    assert_eq!(accent(&h), "#0D99FF");
+    assert_eq!(crate::theme::Tokens::get(&h.ctx).accent, egui::Color32::from_rgb(0x0D, 0x99, 0xFF), "the interface takes it at once");
+
+    // A hex colour typed in the field.
+    type_hex(&mut h, "#0D99FF", "#C0FFEE");
+    assert_eq!(accent(&h), "#C0FFEE");
+
+    // Not a colour: refused, the accent kept, and the field shows it again.
+    let shapes = type_hex(&mut h, "#C0FFEE", "teal");
+    assert_eq!(accent(&h), "#C0FFEE", "what isn't a colour changes nothing");
+    assert!(texts(&shapes).iter().any(|(t, _, _)| t == "#C0FFEE"), "the field shows the accent in force");
+
+    // Green: back to the default, which nothing is saved for.
+    h.click(text_center(&shapes, "Green"));
+    h.frames(3);
+    assert!(accent(&h).is_empty(), "the default is not saved");
+    assert_eq!(crate::theme::Tokens::get(&h.ctx).accent, crate::theme::BRAND);
+}

@@ -339,6 +339,36 @@ fn a_click_selects_a_double_click_opens() {
 }
 
 #[test]
+fn a_dark_accent_on_the_dark_theme_still_shows_the_selected_card() {
+    // The accent is the dark panel's own colour: the border must still stand out from the card.
+    let (mut u, _, _) = home("dark_accent");
+    u.app.session.prefs.theme = "dark".into();
+    u.app.session.execute("pref.accentColor", &serde_json::json!({"color": "#2C2C2C"})).unwrap();
+    let s = settle(&mut u);
+    let at = text_center(&s, "pic");
+    click(&mut u, at);
+    assert_eq!(file(&recents(&u), "pic")["selected"], true);
+    let s = settle(&mut u);
+    let t = crate::theme::Tokens::get(&u.ctx);
+    assert!(t.dark && t.accent == egui::Color32::from_rgb(0x2C, 0x2C, 0x2C));
+    let borders: Vec<egui::Color32> = s
+        .iter()
+        .filter_map(|s| match s {
+            // The selection border, and the focus ring of the card the keyboard is on.
+            Shape::Rect(r) if r.stroke.width == 2.0 => Some(r.stroke.color),
+            _ => None,
+        })
+        .collect();
+    assert!(!borders.is_empty(), "the selected card draws its 2-point border");
+    for b in borders {
+        for ground in [t.panel, t.hover] {
+            let ratio = crate::theme::ratio(b, ground);
+            assert!(ratio >= 3.0, "the selection border {b:?} on the card {ground:?} is {ratio:.2}:1");
+        }
+    }
+}
+
+#[test]
 fn tab_reaches_the_cards_named_for_screen_readers_arrows_move_and_enter_opens() {
     let (mut u, paths, _) = home("keys");
     u.ctx.enable_accesskit();

@@ -165,6 +165,7 @@ pub fn right_panel(app: &mut FigApp, ui: &mut Ui) {
     let share = Rect::from_min_size(pos2(top.max.x - 14.0 - sw, top.center().y - 16.0), vec2(sw, 32.0));
     let sresp = ui.interact(share, ui.scope_id().with("share"), Sense::click()).tip(tr("Share: live session, export"));
     ui.painter().rect_filled(share, CornerRadius::same(6), if sresp.hovered() { t.accent_hover } else { t.accent });
+    ui.painter().rect_stroke(share, CornerRadius::same(6), egui::Stroke::new(1.0, t.accent_edge), egui::StrokeKind::Inside);
     ui.painter().galley(share.center() - label.size() / 2.0, label, t.accent_on);
     crate::live::share_popover(app, &sresp);
     // Play presents; its chevron opens the play menu (present, or preview in a pane).
@@ -1078,7 +1079,7 @@ fn pin_square(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], c: SelConstraints) 
         let name = pin.name();
         a11y::toggle(&resp, name, on);
         let stroke = if on {
-            Stroke::new(2.0, t.accent)
+            Stroke::new(2.0, crate::theme::accent_mark(&t, t.field))
         } else if resp.hovered() || resp.has_focus() {
             Stroke::new(2.0, t.text)
         } else {

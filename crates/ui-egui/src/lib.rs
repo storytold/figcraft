@@ -51,6 +51,8 @@ pub mod widgets;
 pub mod windows;
 
 #[cfg(test)]
+mod accent_preferences_tests;
+#[cfg(test)]
 mod agent_roots_tests;
 #[cfg(test)]
 mod agents_preferences_tests;
@@ -88,6 +90,8 @@ mod eraser_bar_tests;
 mod image_double_click_tests;
 #[cfg(test)]
 mod ink_bar_pens_tests;
+#[cfg(test)]
+mod point_accent_tests;
 #[cfg(test)]
 mod publish_withdraw_tests;
 #[cfg(test)]

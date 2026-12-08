@@ -768,7 +768,7 @@ fn constraint_lines(app: &FigApp, painter: &egui::Painter, ds: &figcraft_engine:
 fn pill(painter: &egui::Painter, at: Pos2, align: Align2, text: String, col: Color32) -> Rect {
     let galley = painter.layout_no_wrap(text, semibold(11.0), Color32::WHITE);
     let r = align.anchor_size(at, galley.size() + vec2(8.0, 4.0));
-    painter.rect_filled(r, CornerRadius::same(3), crate::theme::under_white(col));
+    painter.rect_filled(r, CornerRadius::same(3), crate::theme::under_white(&crate::theme::Tokens::get(painter.ctx()), col));
     painter.galley(r.min + vec2(4.0, 2.0), galley, Color32::WHITE);
     r
 }
@@ -842,7 +842,7 @@ fn width_overlay(app: &FigApp, painter: &egui::Painter, doc: &Document, ve: &fig
         let on = !ghost && ve.width_point == Some(h.index);
         let hovered = !ghost && hover == Some(WHit::Point { index: h.index });
         let r = if hovered { 5.0 } else { 4.0 };
-        painter.circle_filled(c, r, if on { accent(painter) } else { Color32::WHITE });
+        painter.circle_filled(c, r, if on { crate::theme::selected_point(accent(painter)) } else { Color32::WHITE });
         painter.circle_stroke(c, r, stroke(col, 1.0));
     };
     for h in width_handles(doc, ve, zoom) {
@@ -911,7 +911,13 @@ fn vector_overlay(
     for h in &o.handles {
         let hovered = hover == Some(VHit::Handle { seg: h.seg, start: h.start });
         let on = o.selected_handles.contains(&(h.seg, h.start));
-        bezier_handle(painter, sp(&h.vertex), sp(&h.handle), if hovered { 4.5 } else { 3.5 }, if on { accent(painter) } else { Color32::WHITE });
+        bezier_handle(
+            painter,
+            sp(&h.vertex),
+            sp(&h.handle),
+            if hovered { 4.5 } else { 3.5 },
+            if on { crate::theme::selected_point(accent(painter)) } else { Color32::WHITE },
+        );
     }
     for (i, v) in o.vertices.iter().enumerate() {
         let p = sp(v);
@@ -919,7 +925,7 @@ fn vector_overlay(
         let size = if hovered { 9.0 } else { 7.0 };
         let r = Rect::from_center_size(p, vec2(size, size));
         let on = o.selected_vertices.contains(&i);
-        painter.rect_filled(r, CornerRadius::same(5), if on { accent(painter) } else { Color32::WHITE });
+        painter.rect_filled(r, CornerRadius::same(5), if on { crate::theme::selected_point(accent(painter)) } else { Color32::WHITE });
         painter.rect_stroke(r, CornerRadius::same(5), stroke(accent(painter), 1.0), StrokeKind::Inside);
         if o.anchor == Some(i) {
             painter.circle_stroke(p, 7.5, stroke(accent(painter), 1.0));

@@ -13,8 +13,9 @@ fn preference_actions_open_preferences_without_changing_values() {
     let mut ui = Ui::new(Session::new());
     ui.app.session.prefs.language = "en".into();
     ui.app.session.prefs.publish_server = "wss://example.test/".into();
+    ui.app.session.prefs.accent = "#0D99FF".into();
     let before = ui.app.session.prefs.clone();
-    for id in ["pref.language", "pref.userName", "pref.publishServer", "pref.nudge"] {
+    for id in ["pref.language", "pref.userName", "pref.publishServer", "pref.nudge", "pref.accentColor"] {
         ui.app.ui.preferences = false;
         menus::invoke(&mut ui.app, id);
         assert!(ui.app.ui.preferences, "{id} did not open Preferences");
@@ -23,6 +24,7 @@ fn preference_actions_open_preferences_without_changing_values() {
         assert_eq!(ui.app.session.prefs.publish_server, before.publish_server);
         assert_eq!(ui.app.session.prefs.nudge_small, before.nudge_small);
         assert_eq!(ui.app.session.prefs.nudge_big, before.nudge_big);
+        assert_eq!(ui.app.session.prefs.accent, before.accent);
     }
     // Programmatic callers still need the actual argument.
     assert!(ui.app.session.execute("pref.language", &json!({})).is_err());

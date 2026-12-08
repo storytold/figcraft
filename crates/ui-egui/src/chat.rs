@@ -2165,8 +2165,12 @@ fn command_hint(ui: &mut Ui, t: &Tokens, text: &str, command: &str) {
 }
 
 fn primary_button(ui: &mut Ui, t: &Tokens, label: &str) -> bool {
-    let resp =
-        ui.add(egui::Button::new(RichText::new(label).font(semibold(10.5)).color(t.accent_on)).fill(t.accent).corner_radius(CornerRadius::same(6)));
+    let resp = ui.add(
+        egui::Button::new(RichText::new(label).font(semibold(10.5)).color(t.accent_on))
+            .fill(t.accent)
+            .stroke(egui::Stroke::new(1.0, t.accent_edge))
+            .corner_radius(CornerRadius::same(6)),
+    );
     a11y::named_button(&resp, label);
     resp.clicked()
 }
@@ -2198,7 +2202,8 @@ fn send_button(ui: &mut Ui, t: &Tokens, running: bool, enabled: bool) -> bool {
     } else {
         t.accent
     };
-    ui.painter().circle_filled(rect.center(), 13.0, fill);
+    let edge = if enabled { t.accent_edge } else { egui::Color32::TRANSPARENT };
+    ui.painter().circle(rect.center(), 13.0, fill, egui::Stroke::new(1.0, edge));
     if running {
         ui.painter().rect_filled(egui::Rect::from_center_size(rect.center(), vec2(8.0, 8.0)), CornerRadius::same(1), t.accent_on);
     } else {

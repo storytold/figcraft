@@ -790,7 +790,7 @@ pub fn with_upload(label: String, upload: Option<&(String, Option<f32>)>) -> Str
 /// stage can't be measured.
 pub fn paint_upload_bar(painter: &egui::Painter, r: Rect, done: Option<f32>, t: &Tokens) {
     painter.rect_filled(r, CornerRadius::same(2), t.hover);
-    let (w, col) = done.map_or((r.width(), t.text_secondary), |d| (r.width() * d.clamp(0.0, 1.0), ACCENT));
+    let (w, col) = done.map_or((r.width(), t.text_secondary), |d| (r.width() * d.clamp(0.0, 1.0), crate::theme::progress(t, t.hover)));
     painter.rect_filled(Rect::from_min_size(r.min, vec2(w, r.height())), CornerRadius::same(2), col);
 }
 

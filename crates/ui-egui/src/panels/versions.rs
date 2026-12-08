@@ -395,7 +395,7 @@ fn timeline(ui: &Ui, r: Rect, dot_y: f32, top: bool, bottom: bool, current: bool
         p.line_segment([pos2(x, dot_y), pos2(x, r.max.y)], line);
     }
     if current {
-        p.circle_filled(pos2(x, dot_y), 4.0, t.accent);
+        p.circle_filled(pos2(x, dot_y), 4.0, crate::theme::accent_mark(&t, t.panel));
     } else {
         p.circle(pos2(x, dot_y), 3.5, t.panel, line);
     }

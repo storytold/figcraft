@@ -175,3 +175,34 @@ fn the_layer_summary_end_stretches() {
     assert_eq!(after.0, before.0, "the start must stay put: {before:?} -> {after:?}");
     assert!(after.1 > before.1 + 100, "the end must stretch: {before:?} -> {after:?}");
 }
+
+// An accent in the panel's own colour: the layer's animation bar (row 0) still shows, as a tint off
+// the panel and an edge that reads on it.
+#[test]
+fn the_animation_bar_shows_when_the_accent_is_the_panels_colour() {
+    use crate::theme::{Tokens, over, ratio};
+    let (mut u, _) = setup();
+    for theme in ["view.themeLight", "view.themeDark"] {
+        u.app.session.execute(theme, &json!({})).unwrap();
+        u.frame(vec![]);
+        let panel = Tokens::get(&u.ctx).panel;
+        let hex = format!("#{:02X}{:02X}{:02X}", panel.r(), panel.g(), panel.b());
+        u.app.session.execute("pref.accentColor", &json!({"color": hex})).unwrap();
+        u.frame(vec![]);
+        let out = u.frame_output(vec![]);
+        let t = Tokens::get(&u.ctx);
+        assert_eq!(t.accent, panel, "{theme}: the accent is the panel's colour");
+        let top = 900.0 - crate::motion::timeline::HEIGHT + 47.0;
+        let (track_x, cy) = (297.0, top + 8.0 + 12.0);
+        let bars: Vec<_> = crate::live_tests::flat(&out.shapes)
+            .into_iter()
+            .filter_map(|s| match s {
+                egui::Shape::Rect(r) if r.rect.min.x > track_x && (r.rect.center().y - cy).abs() < 2.0 && r.rect.height() > 20.0 => Some(r),
+                _ => None,
+            })
+            .collect();
+        assert!(!bars.is_empty(), "{theme}: the animation bar is drawn");
+        assert!(bars.iter().any(|r| ratio(over(r.fill, t.panel), t.panel) >= 1.2), "{theme}: its tint shows on the panel");
+        assert!(bars.iter().any(|r| r.stroke.width > 0.0 && ratio(r.stroke.color, t.panel) >= 3.0), "{theme}: its edge reads on the panel");
+    }
+}

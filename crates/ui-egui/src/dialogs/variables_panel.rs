@@ -821,7 +821,8 @@ fn group_rows(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st:
 fn drop_on_group(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, members: &[&Variable], (onto, r): (&str, Rect), st: &mut Editor) {
     let released = ui.input(|i| i.pointer.primary_released());
     let outline = |ui: &Ui| {
-        ui.painter().rect_stroke(r, CornerRadius::same(5), Stroke::new(1.0, Tokens::get(ui.ctx()).accent), StrokeKind::Inside);
+        let t = Tokens::get(ui.ctx());
+        ui.painter().rect_stroke(r, CornerRadius::same(5), Stroke::new(1.0, crate::theme::accent_mark(&t, t.panel)), StrokeKind::Inside);
     };
     if !st.drag.is_empty() {
         let first = members.iter().copied().find(|v| group_of(&v.name) == onto);
@@ -1589,7 +1590,7 @@ fn value_cell(app: &mut FigApp, ui: &mut Ui, view: &View, v: &Variable, coll: &C
     let hovered = editable && ui.rect_contains_pointer(rect.expand2(vec2(4.0, 6.0)));
     if overridden {
         let mark = Rect::from_min_size(pos2(rect.min.x - 4.0, rect.min.y + 3.0), vec2(2.0, rect.height() - 6.0));
-        ui.painter().rect_filled(mark, CornerRadius::same(1), t.accent);
+        ui.painter().rect_filled(mark, CornerRadius::same(1), crate::theme::accent_mark(&t, t.panel));
         ui.interact(mark.expand2(vec2(2.0, 0.0)), id.with("mark"), Sense::hover())
             .tip(tr("Overridden here (the collection it extends has another value)"));
         if hovered

@@ -216,7 +216,7 @@ pub(crate) fn font_picker(
                         PickRow::Family(f) => {
                             let hovered = resp.hovered() || hi == Some(i);
                             if hovered {
-                                ui.painter().rect_filled(rect, CornerRadius::same(5), t.accent);
+                                crate::theme::accent_box(ui.painter(), &t, rect, CornerRadius::same(5), t.accent);
                             }
                             let col = if hovered { t.accent_on } else { t.text };
                             if current.is_some_and(|c| c.eq_ignore_ascii_case(f)) {
