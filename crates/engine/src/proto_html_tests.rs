@@ -1,5 +1,6 @@
 //! Prototype as one HTML file (#2886): `file.exportPrototypeHtml` makes a page whose screens are
-//! the frames and whose click interactions are links, and says what it left out.
+//! the frames and whose click interactions are links (its script plays key and controller ones),
+//! and says what it left out.
 
 use base64::Engine as _;
 use serde_json::{Value, json};
@@ -48,6 +49,88 @@ fn clicks_become_links_between_screens_and_the_rest_is_reported() {
     assert!(home.contains("data:image/png;base64,"), "the screen's image is inside the file");
     let warnings = r["warnings"].to_string();
     assert!(warnings.contains("While hovering") && warnings.contains("http") && warnings.contains("after its first"), "{warnings}");
+}
+
+fn key(s: &mut Session, id: figcraft_doc::NodeId, key: &str, action: Value) {
+    ex(s, "proto.interaction.add", json!({"id": id, "trigger": {"type": "keyPress", "key": key}, "action": action}));
+}
+
+#[test]
+fn key_triggers_follow_their_links_while_their_screen_is_shown() {
+    let mut s = Session::new();
+    let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 200, "name": "Home"})));
+    let b = idv(&ex(&mut s, "frame.create", json!({"x": 200, "y": 0, "width": 100, "height": 200})));
+    let c = idv(&ex(&mut s, "frame.create", json!({"x": 400, "y": 0, "width": 100, "height": 200})));
+    let go = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20, "parent": a, "name": "Go"})));
+    let later = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 50, "width": 20, "height": 20, "parent": a})));
+    // A layer that is clicked and has a key of its own: both play.
+    ex(&mut s, "proto.interaction.add", json!({"id": go, "dest": c}));
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": go, "trigger": {"type": "keyPress", "key": "Right"}, "dest": b, "transition": {"type": "push", "direction": "left"}}),
+    );
+    // The same key on a later layer never plays (the player takes the first), so it isn't exported.
+    key(&mut s, later, "ArrowRight", json!({"type": "navigate", "dest": c}));
+    key(&mut s, a, "Shift+K", json!({"type": "openUrl", "url": "https://example.com/?a=1&b=\"2\"", "newTab": true}));
+    key(&mut s, a, "Ctrl+O", json!({"type": "openOverlay", "dest": c}));
+    key(&mut s, b, "Space", json!({"type": "back"}));
+    key(&mut s, c, "", json!({"type": "back"}));
+
+    let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
+    let html = html_of(&r);
+    let home = screen(&html, 0);
+    assert!(home.contains("<a href=\"#s2\" aria-label=\"Go\""), "the click still links: {home}");
+    // `Right` and `ArrowRight` are the same key; the link plays its push both ways, as a click's.
+    let right = &home[home.find("<a href=\"#s1\"").unwrap()..];
+    let right = &right[..right.find("</a>").unwrap()];
+    assert!(
+        right.starts_with("<a href=\"#s1\" data-t=\"") && right.contains(" data-r=\"") && right.ends_with(" hidden data-key=\"arrowright\">"),
+        "{right}"
+    );
+    let push = class_of(right, "t").unwrap();
+    assert!(style(&html).contains(&format!("{push} .out .m{{transform:translate(-100%,0%)}}")), "{}", style(&html));
+    assert_eq!(home.matches("data-key=\"arrowright\"").count(), 1, "one link per key: {home}");
+    assert!(!home.contains("href=\"#s2\" hidden"), "the later layer's key isn't exported: {home}");
+    assert!(
+        home.contains(
+            "<a href=\"https://example.com/?a=1&amp;b=&quot;2&quot;\" target=\"_blank\" rel=\"noopener noreferrer\" hidden data-key=\"shift+k\"></a>"
+        ),
+        "{home}"
+    );
+    assert!(!home.contains("ctrl+o"), "a key whose action the page can't play has no link: {home}");
+    assert!(
+        screen(&html, 1).contains("<a href=\"javascript:if(history.state)history.back()\" hidden data-key=\"space\"></a>"),
+        "{}",
+        screen(&html, 1)
+    );
+    assert!(!screen(&html, 2).contains("data-key"), "a trigger without a key never fires: {}", screen(&html, 2));
+
+    // The script listens for keys and clicks the shown screen's link for one.
+    assert!(html.contains("addEventListener('keydown'") && html.contains("s=shown()") && html.contains("a.click()"), "{html}");
+    assert!(!html.contains("getGamepads"), "no controller polling without controller triggers");
+    let warnings = r["warnings"].to_string();
+    assert!(!warnings.contains("Key/Gamepad"), "{warnings}");
+    assert!(warnings.contains("overlays"), "what a key's action can't play is still reported: {warnings}");
+}
+
+#[test]
+fn controller_buttons_play_through_the_gamepad_api() {
+    let mut s = Session::new();
+    let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 200})));
+    let b = idv(&ex(&mut s, "frame.create", json!({"x": 200, "y": 0, "width": 100, "height": 200})));
+    key(&mut s, a, "gamepad a", json!({"type": "navigate", "dest": b}));
+    let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
+    let html = html_of(&r);
+    assert!(screen(&html, 0).contains("<a href=\"#s1\" hidden data-key=\"gamepad a\"></a>"), "{}", screen(&html, 0));
+    assert!(html.contains("const G=[\"gamepad a\",\"gamepad b\","), "buttons by their standard-layout index");
+    assert!(html.contains("navigator.getGamepads") && html.contains("g.mapping!=='standard'") && html.contains("!w[i]"), "{html}");
+    assert!(!r["warnings"].to_string().contains("Key/Gamepad"), "{}", r["warnings"]);
+
+    // A page without key or controller links has neither script.
+    ex(&mut s, "proto.interaction.remove", json!({"id": a, "index": 0}));
+    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+    assert!(!html.contains("addEventListener('keydown'") && !html.contains("getGamepads"));
 }
 
 #[test]
