@@ -1431,7 +1431,11 @@ and `{type: "videoTime", secs}` fire on a layer with a video fill as its video c
 time round when it loops). `proto.videoPlayback {ids?, autoplay?, loop?, mute?}` sets a video
 fill's playback (all on by default) and answers `{autoplay, loop, mute, sound: false, note}`:
 FigCraft plays videos without sound, so mute is state only. The presenter's `ui.inspect` lists the
-videos on screen under `videos` (`time`, `playing`, `muted`). Expressions are `{value: {type: number|string|boolean|color|alias, value}}` (`alias` reads
+videos on screen under `videos` (`time`, `playing`, `muted`). A page's Motion timeline (keyframes
+and clips, `motion.*`) plays in the presenter and the preview pane on the player's copy, from when a
+screen shows (an overlay's from when it opens), stepping at the timeline's fps and starting over
+when it loops (else holding its end); showing another screen leaves it, and the file never changes.
+`ui.inspect` lists them under `timelines` (`root`, `timeMs`, `loop`). Expressions are `{value: {type: number|string|boolean|color|alias, value}}` (`alias` reads
 a variable) or `{op: {op, args}}` with `add` (text joins when a string is involved), `subtract`,
 `multiply`, `divide`, `equals`, `notEqual`, `less`, `lessOrEqual`, `greater`, `greaterOrEqual`,
 `and`, `or`, `not` and `negate`; `{inMode: {variable, mode}}` reads a variable's value in one mode

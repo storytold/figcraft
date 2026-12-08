@@ -73,7 +73,9 @@ pub(super) fn draw(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Conte
             if changed {
                 ctx.request_repaint();
             }
-            let moving = changed || p.fling.is_some() || p.drag_scroll.is_some() || p.wheel.is_some();
+            // A Motion timeline playing is motion too: each of its frames would be stale before
+            // its detail arrived. Once it holds its end, the detail is rendered.
+            let moving = changed || p.fling.is_some() || p.drag_scroll.is_some() || p.wheel.is_some() || p.next_timeline_frame().is_some();
             detail = p.detail_texture(ctx, &l.disp, p.current, px, to.bounds, visible, moving, now);
         }
         // One shift for both, so the detail (on the frame texture's pixel grid) stays in line.

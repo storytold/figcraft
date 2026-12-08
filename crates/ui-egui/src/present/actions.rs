@@ -338,7 +338,10 @@ impl Presenter {
             self.detail_asked = Some(super::detail::Asked { seq, id, key, bounds: rect, fonts });
             self.take_detail(ctx);
         }
-        self.detail.as_ref().filter(|(did, d)| *did == id && d.key.1 == key.1 && covers(&d.bounds)).map(|(_, d)| d.clone())
+        // A detail drawn before the Motion timeline's current frame shows the layers where they
+        // were: the whole-frame texture, which is current, shows alone instead.
+        let timeline_rev = self.timeline_rev;
+        self.detail.as_ref().filter(|(did, d)| *did == id && d.key.1 == key.1 && d.key.0 >= timeline_rev && covers(&d.bounds)).map(|(_, d)| d.clone())
     }
 
     /// The worker's answer to the last detail asked, as the detail (none when it failed: the capped
