@@ -623,9 +623,10 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
     }
     // Quick actions on the right.
     let mut x = r.max.x - 8.0;
+    let (mask_label, mask_cmd) = mask_action(doc, sel);
     let actions = [
         (Icon::Component, tr("Create component"), "component.create"),
-        (Icon::Mask, tr("Use as mask"), "object.mask"),
+        (Icon::Mask, mask_label, mask_cmd),
         (Icon::Union, tr("Boolean groups"), "bool.union"),
     ];
     // Layers in boolean groups, or one boolean group: the operation they use (checked in the menu).
@@ -637,11 +638,10 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
         let dropdown = cmd == "component.create" && sel.len() > 1;
         let bw = if dropdown { 34.0 } else { 24.0 };
         let br = flip(Rect::from_min_size(pos2(x - bw, r.center().y - 12.0), vec2(bw, 24.0)));
-        let tip = if cmd == "bool.union" { label } else { crate::shortcuts::tip(label, cmd) };
+        // The release mask label already names its key (see `mask_action`).
+        let tip = if matches!(cmd, "bool.union" | "object.releaseMask") { label } else { crate::shortcuts::tip(label, cmd) };
         let bresp = ui.interact(br, ui.scope_id().with(("qa", cmd)), Sense::click()).tip(tip);
-        if bresp.hovered() {
-            ui.painter().rect_filled(br, CornerRadius::same(5), t.hover);
-        }
+        quick_action_bg(ui, br, cmd == "object.releaseMask", bresp.hovered());
         // The boolean button shows the operation in use.
         let icon = match (cmd, current) {
             ("bool.union", Some(op)) => crate::layers::op_icon(op),
@@ -723,6 +723,31 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
         x -= bw + 2.0;
     }
     crate::component_panel::instance_section(app, ui, doc, sel);
+}
+
+/// The mask quick action's label and command: Use as mask, or Release mask when every selected
+/// layer is a mask already (#3234; Use as mask on several layers would group them instead). The
+/// release label names the Use as mask key, which takes one mask off too.
+fn mask_action(doc: &Document, sel: &[NodeId]) -> (&'static str, &'static str) {
+    if !figcraft_engine::cmd::structure::releases_mask(doc, sel) {
+        return (tr("Use as mask"), "object.mask");
+    }
+    // The command's own label: the catalog's, so static (it ends in no "…" to add).
+    let label = match crate::i18n::command("object.releaseMask", "Release mask") {
+        std::borrow::Cow::Borrowed(s) => s,
+        std::borrow::Cow::Owned(_) => "Release mask",
+    };
+    (crate::shortcuts::tip(label, "object.mask"), "object.releaseMask")
+}
+
+/// A quick action's background: filled while it is on (Release mask), else on hover.
+fn quick_action_bg(ui: &Ui, r: Rect, on: bool, hovered: bool) {
+    let t = Tokens::get(ui.ctx());
+    if on {
+        ui.painter().rect_filled(r, CornerRadius::same(5), t.pressed);
+    } else if hovered {
+        ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
+    }
 }
 
 /// Whether a selected layer is an instance or in one, and whether one is inside an instance (not

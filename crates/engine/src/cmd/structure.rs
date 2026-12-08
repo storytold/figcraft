@@ -423,6 +423,12 @@ fn mask(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(r)
 }
 
+/// Whether the mask button turns into "Release mask" for `ids`: every one of them is a mask
+/// already, so the button shows as on and takes the masks off instead of masking again.
+pub fn releases_mask(doc: &Document, ids: &[NodeId]) -> bool {
+    !ids.is_empty() && ids.iter().all(|i| doc.node(*i).is_some_and(|n| n.is_mask))
+}
+
 /// The outline of a node in its parent's space (shapes, text, booleans, groups).
 pub fn outline_in_parent(doc: &Document, id: NodeId) -> Option<BezPath> {
     let n = doc.node(id)?;
