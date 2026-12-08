@@ -126,12 +126,25 @@ impl Session {
         Ok(())
     }
 
+    /// A mind map node's drag shows the node where it is let go, which may be past the last move:
+    /// whether it leaves its map is read from there.
+    fn mind_drag_to_release(&mut self, ev: &PointerEvent) -> Result<()> {
+        if let Gesture::Move { ids, moved: true, duplicate: false, .. } = &self.tool.gesture
+            && self.mind_dragged(ids).is_some()
+        {
+            self.drag(ev)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn up(&mut self, ev: &PointerEvent) -> Result<()> {
         // Alt or Space went down or up since the last move: the drop is a copy or a move, into the
         // frame under the pointer or not, as the release has it.
         if matches!(&self.tool.gesture, Gesture::Move { moved: true, duplicate, keep_parent, .. } if *duplicate != ev.alt || *keep_parent != ev.space)
         {
             self.drag(ev)?;
+        } else {
+            self.mind_drag_to_release(ev)?;
         }
         // A mind map node's drag lands on its own; nothing is left to release then.
         let g = std::mem::take(&mut self.tool.gesture);
