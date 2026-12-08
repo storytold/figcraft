@@ -78,7 +78,16 @@ pub fn paste(app: &mut FigApp, event_text: Option<&str>, at: Option<(f64, f64)>)
                 }
             }
         } else {
-            clipboard_pixels(app)
+            let pixels = clipboard_pixels(app);
+            // SVG code copied in an editor or a web page often comes with a picture of it: the
+            // code is what was copied, and it pastes as editable vectors (#2195). Markup that
+            // doesn't import leaves the picture to paste, as before.
+            if let Some(svg) = sys_text.as_deref().filter(|t| pixels.is_some() && figcraft_engine::looks_like_svg(t))
+                && (dev_mode_refuses(app, "edit.paste") || import_svg_text(app, svg, (cx, cy), at.is_none()).is_ok())
+            {
+                return;
+            }
+            pixels
         };
         if let Some((bytes, (w, h))) = image {
             if dev_mode_refuses(app, "edit.paste") {
@@ -88,6 +97,13 @@ pub fn paste(app: &mut FigApp, event_text: Option<&str>, at: Option<(f64, f64)>)
             let density = figcraft_format::pixel_density(&bytes);
             let (w, h) = figcraft_format::placed_size(w, h, density, figcraft_engine::cmd::create::PLACED_IMAGE_MAX_SIDE);
             let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+            // A mind map node selected or being typed in shows the image above its text.
+            if at.is_none()
+                && let Some(node) = mind_image_target(app)
+            {
+                app.run("board.mindMapImage", json!({"data": b64, "id": node}));
+                return;
+            }
             // One selected layer that can have fills takes the image as its top fill.
             if let [target] = app.session.selection()[..]
                 && at.is_none()
@@ -116,6 +132,40 @@ pub fn paste(app: &mut FigApp, event_text: Option<&str>, at: Option<(f64, f64)>)
     if !dev_mode_refuses(app, "edit.paste") {
         app.run("edit.paste", at.map_or(json!({}), |(x, y)| json!({"x": x, "y": y})));
     }
+}
+
+/// The mind map node a pasted image goes on: the one being typed in, else the one selected layer
+/// when it is a node (with several layers selected, none).
+fn mind_image_target(app: &FigApp) -> Option<figcraft_doc::NodeId> {
+    let editing = app.session.ds().is_ok_and(|d| d.text_edit.is_some());
+    figcraft_engine::board::mind_node_target(&app.session).filter(|_| editing || app.session.selection().len() == 1)
+}
+
+/// While typing in a mind map node, an image on the system clipboard (a copied image file, else its
+/// pixels) goes above the node's text. False when nothing was pasted: no such node, or no image.
+pub(crate) fn paste_mind_image(app: &mut FigApp) -> bool {
+    if app.control_synthetic {
+        return false;
+    }
+    let Some(node) = mind_image_target(app) else { return false };
+    let bytes = match app.services.clipboard_image_file() {
+        Some(path) => match figcraft_engine::file_access::read_capped(&path, figcraft_doc::ImageData::MAX_BYTES) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                app.toast(e.to_string());
+                return true;
+            }
+        },
+        None => {
+            let Some((bytes, _)) = clipboard_pixels(app) else { return false };
+            bytes
+        }
+    };
+    if !dev_mode_refuses(app, "edit.paste") {
+        use base64::Engine as _;
+        app.run("board.mindMapImage", json!({"data": base64::engine::general_purpose::STANDARD.encode(bytes), "id": node}));
+    }
+    true
 }
 
 /// Whether `text` is what we mirrored to the system clipboard for the engine's current copy.
@@ -180,8 +230,9 @@ fn is_clipboard_marker(text: &str) -> bool {
 }
 
 /// Paste text from another app at `(cx, cy)` (`center`: centred there): a comment's link opens its
-/// thread, a prototype's link presents it, SVG imports, spreadsheet cells on a board make a table,
-/// a web address on a board makes a link card, anything else becomes a text layer.
+/// thread, a prototype's link presents it, SVG imports (on a board too, even when tab-indented),
+/// spreadsheet cells on a board make a table, a web address on a board makes a link card,
+/// anything else becomes a text layer.
 fn paste_text(app: &mut FigApp, text: &str, (cx, cy): (f64, f64), center: bool) {
     let board = app.session.doc().is_ok_and(figcraft_engine::board::is_board);
     if text.trim().starts_with("figcraft://comment/") {
@@ -190,7 +241,55 @@ fn paste_text(app: &mut FigApp, text: &str, (cx, cy): (f64, f64), center: bool) 
         app.run("proto.present", json!({"link": text.trim()}));
     } else if dev_mode_refuses(app, "edit.paste") {
         // Dev Mode: the note says why nothing was pasted.
-    } else if let Some((cells, more)) = board.then(|| figcraft_engine::board_table::spreadsheet_cells(text)).flatten() {
+    } else if figcraft_engine::looks_like_svg(text) {
+        // Ahead of the board's table: tab-indented markup would otherwise read as cells (#2195).
+        // Markup that doesn't import still makes the table or link card it reads as there.
+        if let Err(e) = import_svg_text(app, text, (cx, cy), center)
+            && !(board && paste_on_board(app, text, (cx, cy), center))
+        {
+            app.failed("file.import", &e);
+        }
+    } else if board && center && paste_mind_topics(app, text) {
+        // A list with a mind map node selected: its lines became topics (ahead of the table, which
+        // tab-indented lines would otherwise read as).
+    } else if !(board && paste_on_board(app, text, (cx, cy), center)) {
+        app.run("text.create", json!({"text": text, "x": cx, "y": cy}));
+    }
+}
+
+/// With a mind map node selected or being typed in, a pasted list of two or more lines adds a
+/// topic per line (`board.mindMapPaste`). False when nothing was pasted: no such node, or a single
+/// line, which pastes as text.
+pub(crate) fn paste_mind_topics(app: &mut FigApp, text: &str) -> bool {
+    figcraft_engine::board::mind_node_target(&app.session).is_some() && paste_mind_list(app, text, json!({}))
+}
+
+/// `board.mindMapPaste` of `text` with `params` (a node, a relation) when `text` is a list of two
+/// or more topics, saying when some were left out. False when it isn't such a list.
+pub(crate) fn paste_mind_list(app: &mut FigApp, text: &str, mut params: Value) -> bool {
+    if figcraft_engine::board::pasted_topics(text).is_none() {
+        return false;
+    }
+    params["text"] = json!(text);
+    if app.run("board.mindMapPaste", params).is_some_and(|r| r["more"] == json!(true)) {
+        let most = figcraft_engine::board::MIND_MAX_PASTED;
+        app.toast(trf("A paste adds at most {count} topics: the rest wasn't pasted", &[("count", &most.to_string())]));
+    }
+    true
+}
+
+/// Import SVG markup at `(cx, cy)` (`center`: centred there). An error leaves nothing added and
+/// isn't shown, for the caller to fall back on what else the clipboard holds.
+fn import_svg_text(app: &mut FigApp, svg: &str, (cx, cy): (f64, f64), center: bool) -> figcraft_engine::Result<Value> {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(svg.as_bytes());
+    app.try_run_user("file.import", json!({"data": b64, "name": "Pasted SVG.svg", "x": cx, "y": cy, "center": center}))
+}
+
+/// On a board, spreadsheet cells make a table and a web address makes a link card. False when
+/// `text` is neither (nothing was pasted).
+fn paste_on_board(app: &mut FigApp, text: &str, (cx, cy): (f64, f64), center: bool) -> bool {
+    if let Some((cells, more)) = figcraft_engine::board_table::spreadsheet_cells(text) {
         // Centred in the view, or (Paste here) its top-left at the point.
         let mut params = json!({"cells": cells});
         if !center {
@@ -203,7 +302,7 @@ fn paste_text(app: &mut FigApp, text: &str, (cx, cy): (f64, f64), center: bool) 
                 &[("rows", &rows.to_string()), ("columns", &columns.to_string())],
             ));
         }
-    } else if let Some(url) = board.then(|| figcraft_engine::board::web_address(text)).flatten() {
+    } else if let Some(url) = figcraft_engine::board::web_address(text) {
         // A card at once (centred in the view, or its top-left at the point), its preview when the
         // page answers: offline it stays a card naming the address and site.
         let mut params = json!({"url": url});
@@ -216,13 +315,10 @@ fn paste_text(app: &mut FigApp, text: &str, (cx, cy): (f64, f64), center: bool) 
                 app.failed("board.linkPreview", &e);
             }
         }
-    } else if figcraft_engine::looks_like_svg(text) {
-        use base64::Engine as _;
-        let b64 = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
-        app.run_user("file.import", json!({"data": b64, "name": "Pasted SVG.svg", "x": cx, "y": cy, "center": center}));
     } else {
-        app.run("text.create", json!({"text": text, "x": cx, "y": cy}));
+        return false;
     }
+    true
 }
 
 /// The clipboard's encoded image and its pixel dimensions.

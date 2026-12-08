@@ -208,6 +208,31 @@ fn sorting_collections_leaves_library_copies_in_place() {
 }
 
 #[test]
+fn a_library_copy_is_not_moved_among_the_files_collections() {
+    let d = dir("movecolls");
+    let lib_path = path_str(&d.join("theme.figcraft"));
+    let mut lib = Session::new();
+    theme(&mut lib);
+    let lid = publish_to(&mut lib, &lib_path);
+
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": lib_path}));
+    ex(&mut s, "variable.createCollection", json!({"name": "a"}));
+    let rect = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})));
+    ex(&mut s, "library.bindVariable", json!({"library": lid, "variable": "primary", "field": "fill", "ids": [rect]}));
+    ex(&mut s, "variable.createCollection", json!({"name": "b"}));
+    assert!(s.execute("variable.moveCollection", &json!({"collection": "Theme", "before": "a"})).is_err());
+    assert!(s.execute("variable.moveCollection", &json!({"collection": "b", "before": "Theme"})).is_err());
+    let names = |s: &Session| s.doc().unwrap().variables.collections.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+    let copy_at = names(&s).iter().position(|n| n == "Theme");
+    ex(&mut s, "variable.moveCollection", json!({"collection": "b", "before": "a"}));
+    let own: Vec<_> = local_collections(s.doc().unwrap()).map(|c| c.name.clone()).collect();
+    assert_eq!(own, ["b", "a"]);
+    assert_eq!(names(&s).iter().position(|n| n == "Theme"), copy_at, "the copy keeps its place: {:?}", names(&s));
+    healthy(&s);
+}
+
+#[test]
 fn bind_alias_mode_read_only_and_updates() {
     let d = dir("flow");
     let lib_path = path_str(&d.join("theme.figcraft"));
@@ -474,6 +499,53 @@ fn library_style_bindings_ignore_unrelated_local_variables() {
     republish(&mut lib);
     ex(&mut s, "library.acceptUpdates", json!({}));
     assert_eq!(fill(&s, r), "00FFFF");
+    healthy(&s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_style_binds_a_library_variable_through_a_copy() {
+    let d = dir("style-bind-lib");
+    let path = path_str(&d.join("theme.figcraft"));
+    let mut lib = Session::new();
+    theme(&mut lib);
+    let lid = publish_to(&mut lib, &path);
+
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": path}));
+    let frame = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100})));
+    let r = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20, "parent": frame})));
+    ex(&mut s, "style.create", json!({"type": "paint", "name": "Brand", "value": "#123456"}));
+    ex(&mut s, "style.apply", json!({"style": "Brand", "ids": [r]}));
+    // Unknown, hidden or mistyped variables, or a missing library, change nothing.
+    for p in [
+        json!({"style": "Brand", "field": "fill", "library": lid, "variable": "base"}),
+        json!({"style": "Brand", "field": "fill", "library": lid, "variable": "nope"}),
+        json!({"style": "Brand", "field": "fill", "library": lid, "variable": "radius"}),
+        json!({"style": "Brand", "field": "fill", "library": "nope", "variable": "primary"}),
+        json!({"style": "Brand", "field": "fill", "library": lid}),
+    ] {
+        assert!(s.execute("style.bind", &p).is_err(), "{p}");
+        assert!(s.doc().unwrap().variables.variables.is_empty(), "{p}: nothing copied in");
+    }
+    ex(&mut s, "style.bind", json!({"style": "Brand", "field": "fill", "library": lid, "variable": "primary"}));
+    let local = copy_of(&s, "primary").id;
+    assert_eq!(s.doc().unwrap().style("Brand").unwrap().bound.get(&crate::style_vars::canonical("fill")), Some(&local));
+    assert_eq!(fill(&s, r), "0000FF");
+    ex(&mut s, "library.setVariableMode", json!({"library": lid, "collection": "Theme", "mode": "Dark", "ids": [frame]}));
+    assert_eq!(fill(&s, r), "FFFFFF", "the layer resolves the style in its mode");
+    // Binding again reuses the copy.
+    ex(&mut s, "style.bind", json!({"style": "Brand", "field": "fill", "library": lid, "variable": "primary"}));
+    assert_eq!(s.doc().unwrap().variables.variables.len(), 1);
+    healthy(&s);
+
+    // The library's update reaches the style's layers; the copy is kept while the style binds it.
+    ex(&mut lib, "variable.set", json!({"variable": "primary", "mode": "Dark", "value": "#222222"}));
+    republish(&mut lib);
+    ex(&mut s, "library.acceptUpdates", json!({}));
+    assert_eq!(copy_of(&s, "primary").id, local);
+    assert_eq!(s.doc().unwrap().style("Brand").unwrap().bound.get(&crate::style_vars::canonical("fill")), Some(&local));
+    assert_eq!(fill(&s, r), "222222");
     healthy(&s);
     let _ = std::fs::remove_dir_all(&d);
 }

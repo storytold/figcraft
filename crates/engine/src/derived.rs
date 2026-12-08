@@ -147,6 +147,8 @@ pub fn normalize(doc: &mut Document, before: &Document) {
     }
     let mut frames: Vec<NodeId> = frames.into_iter().collect();
     frames.sort_by_key(|id| std::cmp::Reverse(doc.ancestors(*id).len()));
+    // Board shapes fit their text again where the layout changes their width.
+    let shape_widths = if frames.is_empty() { Vec::new() } else { board::shape_widths(doc) };
     for f in frames {
         // Layers the layout leaves where they were stay untouched.
         let kept: Vec<(Arc<Node>, bool)> = doc
@@ -161,6 +163,7 @@ pub fn normalize(doc: &mut Document, before: &Document) {
             doc.keep_if_unchanged(a, was_dirty);
         }
     }
+    board::refit_after_layout(doc, &shape_widths, &m);
     touched.extend(doc.take_dirty());
     // 4b. Table cells are as tall as their rows. Mind maps re-flow from their first nodes; then
     // board connectors follow the layers they join and their labels sit at their middles.

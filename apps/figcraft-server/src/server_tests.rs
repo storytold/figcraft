@@ -321,3 +321,49 @@ fn shared_branches_sync_and_survive_a_server_restart() {
     assert!(same(a.doc().unwrap(), b.doc().unwrap()) && same(a.doc().unwrap(), c.doc().unwrap()));
     server.stop();
 }
+
+/// The names in branch `id`'s history as `s` has it.
+fn branch_history(s: &figcraft_engine::Session, id: &str) -> Vec<String> {
+    let Some(main) = s.docs.iter().find(|d| d.branches.iter().any(|b| b.id == id)).map(|d| d.uid) else { return Vec::new() };
+    let branches = figcraft_engine::branches::current(s, main);
+    branches.iter().find(|b| b.id == id).map(|b| b.versions.iter().map(|v| v.name.clone()).collect()).unwrap_or_default()
+}
+
+#[test]
+fn shared_branch_histories_sync_and_survive_a_server_restart() {
+    let dir = TempDir::new("branch-versions");
+    let mut cfg = config(dir.path());
+    let mut server = crate::start(&cfg).unwrap();
+    let addr = server.addr();
+    let mut a = session("Ada");
+    a.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 80, "height": 80})).unwrap();
+    let p = publish(&mut a, dir.path(), addr);
+    let mut b = join(&p.edit, "Bo");
+    pump(&mut [&mut a, &mut b], "both live with shared branch histories", |s| {
+        s.iter().all(|x| live(x) && x.live().shared_branches && x.live().shared_versions)
+    });
+    // Bo saves a version on his new branch; Ada renames it on hers.
+    let id = b.execute("branch.create", &json!({"name": "Explore"})).unwrap()["id"].as_str().unwrap().to_string();
+    b.execute("file.saveVersion", &json!({"name": "Bo's first"})).unwrap();
+    pump(&mut [&mut a, &mut b], "Ada gets Bo's versions", |s| branch_history(s[0], &id) == ["Branch created", "Bo's first"]);
+    a.execute("branch.open", &json!({"id": id})).unwrap();
+    a.execute("version.rename", &json!({"index": 1, "name": "Reviewed"})).unwrap();
+    let want = ["Branch created", "Reviewed"];
+    pump(&mut [&mut a, &mut b], "Bo gets Ada's rename", |s| branch_history(s[1], &id) == want);
+    // Back on the main tabs, whose session the status is of.
+    for s in [&mut a, &mut b] {
+        let main = figcraft_engine::branches::file_tab(s);
+        s.execute("doc.switch", &json!({"index": main})).unwrap();
+    }
+    // The server keeps them on disk.
+    server.stop();
+    pump(&mut [&mut a, &mut b], "reconnecting", |s| s.iter().all(|x| matches!(x.live().status, Status::Reconnecting { .. })));
+    cfg.listen = addr.to_string();
+    let mut server = start_again(&cfg);
+    pump(&mut [&mut a, &mut b], "back after restart", |s| s.iter().all(|x| live(x) && x.live().shared_versions));
+    let mut c = join(&p.edit, "Cy");
+    pump(&mut [&mut a, &mut b, &mut c], "Cy gets the branch's history", |s| branch_history(s[2], &id) == want);
+    assert_eq!(branch_history(&a, &id), want);
+    assert_eq!(branch_history(&b, &id), want);
+    server.stop();
+}

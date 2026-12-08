@@ -11,6 +11,8 @@
 mod align_tests;
 #[cfg(test)]
 mod alt_tests;
+#[cfg(test)]
+mod island_tests;
 pub mod ops;
 #[cfg(test)]
 mod pen_wobble_tests;
@@ -42,7 +44,7 @@ use crate::cmd::props::enum_of;
 use crate::params::{boolean, f64_of, get, id, num, num_or, req_num, string, targets};
 use crate::{EngineError, Result, Session, bad, spec};
 
-pub(crate) use pointer::VGesture;
+pub(crate) use pointer::{SplitClick, VGesture};
 pub use width::{WHit, WidthHandle, width_handles, width_hit, width_preview};
 
 /// The edit-mode tools (the toolbar shown while editing a vector).
@@ -117,6 +119,8 @@ pub struct VectorEdit {
     /// The other layers in edit mode (several vectors edited at once), each with its own points.
     pub others: Vec<EditPart>,
     pub tool: VTool,
+    /// Rotation of the selection's canvas box in page space, in counter-clockwise degrees.
+    pub(crate) box_angle: f64,
     /// Pen: the point the next click continues from.
     pub anchor: Option<usize>,
     /// Pen: the outgoing handle dragged out of `anchor`, used by the next segment.
@@ -165,6 +169,7 @@ impl VectorEdit {
             handles: vec![],
             others: vec![],
             tool: VTool::Move,
+            box_angle: 0.0,
             anchor: None,
             pen_out: None,
             width_point: None,
@@ -225,8 +230,12 @@ impl VectorEdit {
     /// longer vectors. False when the active layer is.
     pub fn clamp_doc(&mut self, doc: &Document) -> bool {
         let Some(net) = network(doc, self.id) else { return false };
+        let parts = (self.box_angle != 0.0).then(|| self.box_selection());
         self.clamp(net);
         self.others.retain_mut(|o| network(doc, o.id).map(|n| o.clamp(n)).is_some());
+        if parts.is_some_and(|parts| parts != self.box_selection()) {
+            self.box_angle = 0.0;
+        }
         true
     }
 
@@ -235,6 +244,14 @@ impl VectorEdit {
         std::iter::once(EditPart { id: self.id, vertices: self.vertices.clone(), segments: self.segments.clone() })
             .chain(self.others.clone())
             .collect()
+    }
+
+    /// The same point selection can have a different active layer.
+    fn box_selection(&self) -> Vec<EditPart> {
+        let mut parts = self.parts();
+        parts.retain(|part| !part.is_empty());
+        parts.sort_unstable_by_key(|part| part.id);
+        parts
     }
 
     /// Whether `id` is one of the edited layers.
@@ -267,6 +284,7 @@ impl VectorEdit {
 
     /// Clear the points, segments, handles and regions selected in every layer.
     pub fn clear_selection(&mut self) {
+        self.box_angle = 0.0;
         self.vertices.clear();
         self.segments.clear();
         self.handles.clear();
@@ -623,7 +641,11 @@ pub fn editing(s: &Session) -> Result<VectorEdit> {
 pub(crate) fn set_state(s: &mut Session, f: impl FnOnce(&mut VectorEdit)) -> Result<()> {
     let ds = s.ds_mut()?;
     if let Some(ve) = ds.vector_edit.as_mut() {
+        let parts = (ve.box_angle != 0.0).then(|| ve.box_selection());
         f(ve);
+        if parts.is_some_and(|parts| parts != ve.box_selection()) {
+            ve.box_angle = 0.0;
+        }
     }
     ds.revision += 1;
     Ok(())

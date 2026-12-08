@@ -482,12 +482,12 @@ impl PropEdit {
 }
 
 /// Renames property `name` of `owner`; the Edit property window follows a renamed property.
-fn rename_property(app: &mut FigApp, owner: NodeId, name: &str, new_name: &str) {
-    if app.run("component.editProperty", json!({"id": owner, "name": name, "newName": new_name})).is_some()
-        && let Some(e) = app.ui.prop_edit.as_mut().filter(|e| e.owner == owner && e.name == name)
-    {
+fn rename_property(app: &mut FigApp, owner: NodeId, name: &str, new_name: &str) -> bool {
+    let done = app.run("component.editProperty", json!({"id": owner, "name": name, "newName": new_name})).is_some();
+    if done && let Some(e) = app.ui.prop_edit.as_mut().filter(|e| e.owner == owner && e.name == name) {
         e.name = new_name.trim().to_string();
     }
+    done
 }
 
 /// The property an Edit property window shows.
@@ -641,7 +641,9 @@ pub fn prop_edit_window(app: &mut FigApp, ctx: &egui::Context) {
         app.ui.prop_edit = Some(e);
     }
     match act {
-        Some(PropAct::Rename(nn)) => rename_property(app, owner, &name, &nn),
+        Some(PropAct::Rename(nn)) => {
+            rename_property(app, owner, &name, &nn);
+        }
         Some(PropAct::Default(v)) => {
             app.run("component.editProperty", json!({"id": owner, "name": name, "default": v}));
         }
@@ -675,7 +677,7 @@ fn bind_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, n: &Node) {
     for field in bind_fields(n) {
         bind_row(app, ui, n, &defs, field);
     }
-    slot_name_row(app, ui, n);
+    slot_name_row(app, ui, doc, n);
 }
 
 /// A field of a layer a component property can control: (field, label, property type). The
@@ -726,7 +728,8 @@ fn bind_row(app: &mut FigApp, ui: &mut Ui, n: &Node, defs: &[(String, PropDef)],
 }
 
 /// The menu of a field's row ([`bind_row`]): the properties of its type, then making one (a slot
-/// is named first, in [`slot_name_row`]) and unbinding (removing the slot).
+/// is named first, in [`slot_name_row`]), renaming a slot (in the same field) and unbinding
+/// (removing the slot).
 fn bind_menu(app: &mut FigApp, ui: &mut Ui, n: &Node, defs: &[(String, PropDef)], (key, label, ty): BindField, bound: bool) {
     let fits = |d: &PropDef| {
         matches!(
@@ -746,7 +749,15 @@ fn bind_menu(app: &mut FigApp, ui: &mut Ui, n: &Node, defs: &[(String, PropDef)]
     let slot = ty == "slot";
     if slot && !bound && menu_item(ui, tr("Make slot"), "") {
         let base = if n.name.trim().is_empty() { label } else { n.name.as_str() };
-        ui.data_mut(|d| d.insert_temp(slot_naming_id(n.id), (fresh_name(base, defs), true)));
+        ui.data_mut(|d| d.insert_temp(slot_naming_id(n.id), SlotNaming { name: fresh_name(base, defs), focus: true, renaming: None }));
+        ui.close();
+    }
+    if slot
+        && bound
+        && let Some(old) = n.prop_refs.get(key)
+        && menu_item(ui, tr("Rename slot"), "")
+    {
+        ui.data_mut(|d| d.insert_temp(slot_naming_id(n.id), SlotNaming { name: old.clone(), focus: true, renaming: Some(old.clone()) }));
         ui.close();
     }
     if !slot && menu_item(ui, tr("Create property…"), "") {
@@ -763,19 +774,31 @@ fn bind_menu(app: &mut FigApp, ui: &mut Ui, n: &Node, defs: &[(String, PropDef)]
     }
 }
 
-/// Where Make slot keeps the name being typed for frame `id` (and whether its field takes the
-/// keyboard next frame).
+/// The slot name being typed for a frame, by Make slot or Rename slot.
+#[derive(Clone)]
+struct SlotNaming {
+    name: String,
+    /// The field takes the keyboard next frame.
+    focus: bool,
+    /// The slot's name before, when renaming it; `None` when making it.
+    renaming: Option<String>,
+}
+
+/// Where Make slot and Rename slot keep the name being typed for frame `id`.
 fn slot_naming_id(id: NodeId) -> Id {
     Id::unique(("make_slot_name", id))
 }
 
-/// Make slot's naming step, once it was picked for frame `n`: a name field that takes the keyboard
-/// with the suggested name selected, and a Make slot button. Enter or the button makes the slot
-/// with that name; Escape cancels.
-fn slot_name_row(app: &mut FigApp, ui: &mut Ui, n: &Node) {
+/// The naming step of Make slot or Rename slot, once picked for frame `n`: a name field that takes
+/// the keyboard with the suggested (or current) name selected, and a Make slot (or Rename) button.
+/// Enter or the button makes the slot with that name, or renames its property through
+/// [`rename_property`], which keeps its place in the list; Escape cancels.
+fn slot_name_row(app: &mut FigApp, ui: &mut Ui, doc: &Document, n: &Node) {
     let id = slot_naming_id(n.id);
-    let Some((mut name, mut focus)) = ui.data(|d| d.get_temp::<(String, bool)>(id)) else { return };
-    let mut open = !n.prop_refs.contains_key("slot");
+    let Some(SlotNaming { mut name, mut focus, renaming }) = ui.data(|d| d.get_temp::<SlotNaming>(id)) else { return };
+    // Closes once the frame is no longer what it was picked for: made a slot, or its slot removed
+    // or renamed elsewhere (undo, the Properties list).
+    let mut open = n.prop_refs.get("slot") == renaming.as_ref();
     row(ui, 32.0, |ui| {
         ui.add_space(22.0);
         let w = (ui.available_width() - 96.0).max(60.0);
@@ -790,9 +813,19 @@ fn slot_name_row(app: &mut FigApp, ui: &mut Ui, n: &Node) {
         focus &= !r.has_focus();
         let ok = !name.trim().is_empty();
         let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        let make = widgets::button(ui, tr("Make slot"), true, ok).clicked() || (enter && ok);
+        let label = if renaming.is_some() { tr("Rename") } else { tr("Make slot") };
+        let make = widgets::button(ui, label, true, ok).clicked() || (enter && ok);
         // A refused name (one taken) keeps the field open to fix it.
-        if make && app.run("component.makeSlot", json!({"id": n.id, "name": name.trim()})).is_some() {
+        let done = match &renaming {
+            _ if !make => false,
+            None => app.run("component.makeSlot", json!({"id": n.id, "name": name.trim()})).is_some(),
+            Some(old) if old == name.trim() => true,
+            Some(old) => {
+                let comp = owning_component(doc, n.id).unwrap_or(n.id);
+                rename_property(app, variant_set(doc, comp).unwrap_or(comp), old, name.trim())
+            }
+        };
+        if done {
             open = false;
         }
         if (r.has_focus() || r.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -801,9 +834,9 @@ fn slot_name_row(app: &mut FigApp, ui: &mut Ui, n: &Node) {
     });
     ui.data_mut(|d| {
         if open {
-            d.insert_temp(id, (name, focus));
+            d.insert_temp(id, SlotNaming { name, focus, renaming });
         } else {
-            d.remove::<(String, bool)>(id);
+            d.remove::<SlotNaming>(id);
         }
     });
 }
@@ -882,7 +915,7 @@ fn instance_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, n: &Node) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let more = icons::button(ui, Icon::Dots, 24.0, false, tr("More instance actions"));
             menu_popup(&more).width(220.0).show(|ui| {
-                if !missing && menu_item(ui, tr("Go to main component"), "") {
+                if !missing && menu_item(ui, tr("Go to main component"), crate::shortcuts::shortcut("component.goToMain").unwrap_or("")) {
                     app.run("component.goToMain", json!({"id": id}));
                     ui.close();
                 }
@@ -923,7 +956,7 @@ fn instance_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, n: &Node) {
             if icons::button(ui, Icon::Component, 24.0, false, tr("Restore main component")).clicked() {
                 app.run("component.restoreMain", json!({"id": id}));
             }
-        } else if icons::button(ui, Icon::Component, 24.0, false, tr("Go to main component")).clicked() {
+        } else if icons::button(ui, Icon::Component, 24.0, false, crate::shortcuts::tip(tr("Go to main component"), "component.goToMain")).clicked() {
             app.run("component.goToMain", json!({"id": id}));
         }
     });

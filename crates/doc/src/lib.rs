@@ -13,6 +13,7 @@ pub mod board;
 mod board_code;
 mod board_mindmap;
 mod board_route;
+mod board_tape;
 pub mod colors;
 pub mod comments;
 pub mod design_review;
@@ -29,6 +30,8 @@ pub mod proto;
 mod section_tone;
 pub mod shared;
 pub mod styles;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 pub mod text;
 pub mod vector;
 pub mod vector_faces;
@@ -40,6 +43,7 @@ pub use board_mindmap::{MIND_GAP_X, MIND_GAP_Y, MIND_MAX_DEPTH, MIND_MAX_NODES, 
 pub use board_route::{
     END_GAP, MAX_RUNS, RouteEnd, attach_points, attached_sides, path_handles, reshaped, restyled, route_along, route_around, route_points,
 };
+pub use board_tape::*;
 pub use colors::*;
 pub use comments::*;
 pub use design_review::{DesignPreset, DesignReview, GRID_MAX, GRID_MIN, MAX_BRAND_COLORS, MAX_DISABLED, MAX_RADII};
@@ -901,6 +905,8 @@ impl Document {
             let mask = ids.first().copied().filter(|m| self.node(*m).is_some_and(|c| c.is_mask && c.visible));
             let r = ids.iter().filter(|i| shown(i)).filter_map(|i| self.render_bounds_at(*i, depth, walk)).reduce(|a, b| a.union(b));
             let r = match mask {
+                // A shown mask draws all of itself, and what it masks only within it.
+                Some(m) if self.node(m).is_some_and(|c| c.show_mask) => self.render_bounds_at(m, depth, walk),
                 Some(m) => r.zip(self.render_bounds_at(m, depth, walk)).map(|(a, b)| a.intersect(b)).filter(|x| x.width() > 0.0 && x.height() > 0.0),
                 None => r,
             };
@@ -1424,7 +1430,7 @@ impl Document {
 fn remap_action(a: &mut proto::Action, map: &BTreeMap<NodeId, NodeId>) {
     use proto::Action::*;
     match a {
-        Navigate { dest, .. } | ScrollTo { dest, .. } | OpenOverlay { dest, .. } | SwapOverlay { dest } | ChangeTo { dest } => {
+        Navigate { dest, .. } | ScrollTo { dest, .. } | OpenOverlay { dest, .. } | SwapOverlay { dest } | ChangeTo { dest } | Video { dest, .. } => {
             if let Some(m) = map.get(dest) {
                 *dest = *m;
             }
@@ -1447,6 +1453,8 @@ mod board_route_around_tests;
 mod board_route_tests;
 #[cfg(test)]
 mod board_shape_tests;
+#[cfg(test)]
+mod board_stamp_tests;
 #[cfg(test)]
 mod boolean_hit_tests;
 #[cfg(test)]

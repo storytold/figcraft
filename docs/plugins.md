@@ -229,6 +229,7 @@ plugins: import them in the script.
 | `widget.list` | `{}` | `{widgets: [{id, plugin, name, page, state, targets, fields, menu}]}`: every widget in the file. |
 | `plugin.directory.list` | `{server?, query?}` | The plugin directory at `server` (`ws://host:port/`; default: the one browsed last): `{server, plugins: [{id, name, version, description, author, api, access, commands, widget, bytes, sha256, published, versions, installed, update}]}`, the latest version of each plugin whose id, name, description or author contains `query`. `installed` is the installed version (or null), `update` whether the listed one is newer. |
 | `plugin.directory.install` | `{id, version?, confirm, server?, sha256?}` | Downloads version `version` (default: the latest) and installs it, or updates the installed one. `confirm` must be `true` (installing runs the plugin's code: show its permissions first); without it nothing is downloaded. The download must match the SHA-256 the directory lists (and `sha256`, the one shown, when given). Returns `{installed, name, version, permissions, sha256, path, source, replaced}`. |
+| `plugin.directory.updates` | `{}` | Asks the directories the installed plugins came from (no other server) for newer versions: `{checked: [servers], failed: [{server, reason}], updates: [{id, name, installed, version, server, permissionsChanged}]}`. A server that can't be reached is in `failed`, and what it offered before stays. Update with `plugin.directory.install {id, version, server, confirm: true}`; pass `samePermissions: true` to have it refused when the permissions changed. |
 | `plugin.directory.publish` | `{path \| plugin, server}` | Publishes a plugin folder (or its `figcraft-plugin.json`), or an installed plugin, as a new version. `server` carries the server's key: `ws://host:port/?key=…`. Returns `{published, server}`. |
 | `plugin.directory.unpublish` | `{id, version?, server}` | Removes one version (default: every version) from the directory; needs the key. Returns `{id, removed}`. |
 
@@ -260,8 +261,18 @@ folder: `%APPDATA%\FigCraft` on Windows, `~/Library/Application Support/FigCraft
 module and its assets. The CLI and the MCP server install for the session only.
 
 **Updating.** When the directory has a newer version than the one installed, the plugin's row
-offers **Update**, with the same confirmation (the permissions may have changed). Browsing again is
-the update check; nothing checks in the background. **Remove** uninstalls it and deletes its folder.
+offers **Update**, with the same confirmation (the permissions may have changed). **Remove**
+uninstalls it and deletes its folder.
+
+FigCraft also looks for updates by itself: when it starts and then every hour, it asks the
+directories your installed plugins came from (only those servers, and only when some plugin came
+from one) for newer versions, without waiting for them. A plugin with a newer version says so in
+**Plugins ▸ Manage plugins… ▸ Installed** ("Version 1.2.0 is available.") and its row offers
+**Update**. When the new version asks for the same permissions, Update installs it at once;
+when they differ, the row says so and Update first shows the confirmation with the new
+permissions. A server that can't be reached is skipped until the next check, and nothing is
+downloaded until you press Update. Scripts and MCP run the same check with
+`plugin.directory.updates`.
 
 **Publishing.** A plugin folder holds `figcraft-plugin.json`, the module its `main` names and, if
 you like, an `assets/` folder of up to 32 plain files (an icon, a licence) that are installed with
@@ -317,6 +328,8 @@ does, but there is no folder to keep a plugin in, so it lasts as long as the pag
 | `version`, `description` | Optional text. A plugin published to a [directory](#plugin-directories) needs a `version` of one to four numbers (`1.2.0`), each version newer than the last. |
 | `author` | Optional: who made it, as you type it (64 characters at most); plugin directories show it. |
 | `main` | Required. The module, a `.wasm` path relative to the manifest, inside its folder. |
+| `icon` | Optional: an `.svg` or `.png` file in the plugin's `assets` folder (`"icon.svg"`; `"assets/icon.svg"` reads the same), 256 KB at most, drawn in the plugin's 18 pt tile in the Actions palette (Plugins & widgets, Recents) and Manage plugins, fitted and with rounded corners. Without one, or when it can't be read or drawn, the tile shows the name's first letter. A plugin published to a directory must ship the icon it names, within 256 KB. The browser build keeps no plugin folder, so there a plugin's tile always shows the letter (on its `color`). |
+| `color` | Optional: the tile's background, `#RRGGBB`. It shows behind the letter (in black or white, whichever reads better) and behind a transparent icon. |
 | `api` | The plugin API version the plugin was written for: `1` (the default), `2` (panels and settings), `3` (widgets), `4` (saving files, widget fields and property menus), `5` (panels from widgets), `6` (widget lines and SVG), `7` (the time), `8` (libraries it ships) or `9` (reading the web). A manifest asking for a newer one than FigCraft runs is refused, so a plugin that needs panels, widgets, `saveFile`, `libraries` or `network` fails clearly on an older FigCraft. |
 | `permissions.saveFile` | API 4: `true` lets the plugin offer a file to save (an exporter's output). FigCraft asks the user where it goes with its own Save dialog (a download in the browser); the plugin never gets a path. Manage plugins lists it ("can save files"). A plugin directory's entries don't carry it (their wire format stays as it is), so installing any API 4 plugin from one says it may offer files to save. |
 | `widget` | API 3: `true` when the plugin draws a widget (it's listed in Plugins ▸ Widgets). |
@@ -640,7 +653,7 @@ import what you need from `figcraft`.
 
 - Distribution: directories live on your own `figcraft-server`; there is no public catalogue,
   no publisher accounts or signatures (the server's key is the publisher), no ratings, reviews or
-  install counts, and updates are found when you browse, not in the background. The browser build
+  install counts, and an update is offered in Manage plugins, never installed without you. The browser build
   keeps what it installs only as long as the page.
 - Plugins written for other apps (JavaScript plugins) don't run.
 - Widgets: clicks, field edits and menu items are their only events (no hover or timers), a field

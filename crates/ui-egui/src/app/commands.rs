@@ -77,11 +77,7 @@ impl FigApp {
     pub fn run_user(&mut self, id: &str, params: Value) -> Option<Value> {
         match self.run_command(id, &params) {
             Ok(result) => {
-                import_report::capture(self, id, &params, &result);
-                missing_fonts::check_later(self, id, Some(&result));
-                if result.get("retryWithHigherFigLimits").and_then(Value::as_bool) == Some(true) {
-                    import_report::offer_retry(self, id, params, true);
-                }
+                self.user_ran(id, params, &result);
                 Some(result)
             }
             Err(error) => {
@@ -90,6 +86,23 @@ impl FigApp {
                 }
                 None
             }
+        }
+    }
+
+    /// [`run_user`](Self::run_user) that hands its error back instead of showing it, for a caller
+    /// that has something else to fall back on.
+    pub(crate) fn try_run_user(&mut self, id: &str, params: Value) -> figcraft_engine::Result<Value> {
+        let result = self.run_command(id, &params)?;
+        self.user_ran(id, params, &result);
+        Ok(result)
+    }
+
+    /// What follows a user's command that worked: the import report, missing fonts, a retry offer.
+    fn user_ran(&mut self, id: &str, params: Value, result: &Value) {
+        import_report::capture(self, id, &params, result);
+        missing_fonts::check_later(self, id, Some(result));
+        if result.get("retryWithHigherFigLimits").and_then(Value::as_bool) == Some(true) {
+            import_report::offer_retry(self, id, params, true);
         }
     }
 
@@ -203,7 +216,7 @@ impl FigApp {
                         left.unwrap_or(if reset { PANEL_DEFAULT } else { self.ui.left_width }),
                         right.unwrap_or(if reset { PANEL_DEFAULT } else { self.ui.right_width }),
                     );
-                    self.services.save_prefs(&self.session.prefs);
+                    self.save_prefs();
                 }
                 "focus.region" => self.ui.nav.step(r.data.get("step").and_then(Value::as_i64).unwrap_or(1).clamp(-4, 4) as i32),
                 "panel.layers" => self.ui.left_tab = LeftTab::File,
@@ -213,6 +226,9 @@ impl FigApp {
                     self.ui.versions = Default::default();
                 }
                 "panel.versionHistory" => versions::open(self),
+                "view.versionCompare" => {
+                    self.ui.version_compare = Some(crate::version_compare::CompareView::requested(&r.data));
+                }
                 "view.devCompare" => {
                     self.ui.dev.compare = dev_compare::CompareView::requested(&r.data);
                 }
@@ -229,13 +245,17 @@ impl FigApp {
                 "home.gettingStarted" => {
                     self.ui.home = true;
                     self.ui.home_view.section = home::Section::Recents;
-                    self.services.save_prefs(&self.session.prefs);
+                    self.save_prefs();
                 }
                 "dialog.saveAs" => self.save_as_dialog(),
                 "dialog.colorProfile" => self.ui.color_profile = self.session.doc().ok().map(|d| d.color_profile),
                 "present" => {
                     if let Some(start) = r.data.get("start").and_then(figcraft_engine::params::id_of) {
-                        tabs::open_present(self, start);
+                        if r.data.get("window").and_then(Value::as_bool) == Some(true) {
+                            present::open_window(self, start);
+                        } else {
+                            tabs::open_present(self, start);
+                        }
                     }
                 }
                 "present.options" => {
@@ -255,7 +275,9 @@ impl FigApp {
                     if let Some(h) = r.data.get("hideUi").and_then(|h| h.as_bool()) {
                         v.hide_ui = h;
                     }
-                    if let Some(p) = self.ui.present.as_mut() {
+                    // The presenter on screen and the one in a window of its own both take them.
+                    let window = self.ui.present_window.as_mut().map(|w| &mut w.pres);
+                    for p in self.ui.present.as_mut().into_iter().chain(window) {
                         p.view.device_frame = v.device_frame;
                         p.view.hotspot_hints = v.hotspot_hints;
                         p.view.inspect = v.inspect;
@@ -378,7 +400,8 @@ impl FigApp {
         // The agents link follows the launcher's switch and the agent settings without a restart.
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(agents) = self.agents.as_mut() {
-            agents.sync(&self.session.prefs.agents, &self.session.prefs.agent_servers, &craft_ui::runtime::windows::WindowHost::of(ctx));
+            let consent = figcraft_engine::agents_consent(self.session.prefs.connect_agents);
+            agents.sync(&self.session.prefs.agents, consent, &self.session.prefs.agent_servers, &craft_ui::runtime::windows::WindowHost::of(ctx));
         }
         crate::control::background(self, ctx);
         self.restore.main_was = self.session.ds().ok().map(|d| d.uid);
@@ -399,6 +422,7 @@ impl FigApp {
         self.autosave_tick(ctx, now);
         self.auto_save_tick(ctx, now);
         updates_ui::tick(self, ctx);
+        crate::plugins_ui::check_updates(self, ctx);
         crate::assets_panel::refresh_libraries(self, ctx);
         self.logic_ticked = true;
     }

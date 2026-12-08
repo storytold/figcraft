@@ -438,8 +438,9 @@ fn selection_overlay(
         // Mode: no handles either.
         // Crop mode draws its own marks on the box instead (`handles::crop_marks`).
         let cropping = app.ui.crop.is_some();
-        // A code block keeps only its width: handles on its left and right edges instead of corners.
-        let width_only = figcraft_engine::board::is_one_code_block(doc, sel);
+        // A code block keeps only its width, tape only its length: handles on its left and right
+        // edges (a strip's ends) instead of corners.
+        let width_only = figcraft_engine::board::width_only(doc, sel);
         let handles = if cropping || measuring || app.session.tool.dev_mode || connector.is_some() || geo.locked {
             0
         } else if is_line {
@@ -457,12 +458,18 @@ fn selection_overlay(
                 edge_handle(painter, a, c, col);
             }
         }
-        // Its path handles, one for each portion that can be dragged.
+        // Its path handles, one for each portion that can be dragged: a straight line's own bends
+        // are rings, like its ends but smaller.
         let paths = if app.session.tool.dev_mode { Vec::new() } else { figcraft_engine::board::selected_connector_handles(doc, sel, zoom) };
-        for (_, at) in paths {
+        for (portion, at) in paths {
             let c = app.to_screen(at.x, at.y);
-            painter.circle_filled(c, 3.5, col);
-            painter.circle_stroke(c, 3.5, stroke(Color32::WHITE, 1.0));
+            if sel.first().and_then(|id| figcraft_engine::board::bend_of(doc, *id, portion)).is_some() {
+                painter.circle_filled(c, 4.0, Color32::WHITE);
+                painter.circle_stroke(c, 4.0, stroke(col, 1.5));
+            } else {
+                painter.circle_filled(c, 3.5, col);
+                painter.circle_stroke(c, 3.5, stroke(Color32::WHITE, 1.0));
+            }
         }
         for end in connector.into_iter().flatten().filter(|_| !app.session.tool.dev_mode) {
             let c = app.to_screen(end.x, end.y);
@@ -524,6 +531,16 @@ fn crosshair_overlay(app: &FigApp, painter: &egui::Painter) {
     painter.circle_stroke(c, 3.0, stroke(col, 1.5));
 }
 
+/// `pts` cut where each later piece starts (`breaks`, indices into it, ascending): a held marker
+/// stroke turned arrow draws its head apart from its shaft (#2641).
+fn pieces<'a>(pts: &'a [Pos2], breaks: &[usize]) -> impl Iterator<Item = &'a [Pos2]> {
+    let mut cuts: Vec<usize> = breaks.iter().copied().filter(|b| *b > 0 && *b < pts.len()).collect();
+    cuts.dedup();
+    let starts = std::iter::once(0).chain(cuts.clone());
+    let ends = cuts.into_iter().chain(std::iter::once(pts.len()));
+    starts.zip(ends).filter(|(a, b)| a < b).map(move |(a, b)| &pts[a..b])
+}
+
 fn pen_overlay(app: &FigApp, painter: &egui::Painter, zoom: f64) {
     let ov = &app.session.tool.overlay;
     if !ov.pen.is_empty() {
@@ -542,7 +559,10 @@ fn pen_overlay(app: &FigApp, painter: &egui::Painter, zoom: f64) {
             let width = (weight * zoom) as f32;
             // The pencil's line is at least a point when zoomed out.
             let width = if app.session.tool.tool == ToolId::Pencil { width.max(1.0) } else { width };
-            painter.add(Shape::line(pts, stroke(doc_c32(painter.ctx(), color), width)));
+            let ink = stroke(doc_c32(painter.ctx(), color), width);
+            for piece in pieces(&pts, &ov.pen_breaks) {
+                painter.add(Shape::line(piece.to_vec(), ink));
+            }
         } else {
             for [x0, y0, x1, y1] in &ov.pen_handles {
                 bezier_handle(painter, app.to_screen(*x0, *y0), app.to_screen(*x1, *y1), 3.5, Color32::WHITE);

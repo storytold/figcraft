@@ -104,9 +104,26 @@ pub trait Services {
     }
     /// After a panic in a frame: keep recovery copies of unsaved files.
     fn emergency_save(&mut self, _session: &Session) {}
+    /// Quitting can keep recovery copies of unsaved files for the next start (the desktop app,
+    /// while its recovery folder is there): only then may a quit skip the unsaved-changes question
+    /// (Preferences ▸ Keep unsaved files when quitting).
+    fn keeps_unsaved(&self) -> bool {
+        false
+    }
+    /// Write the recovery copies of `session`'s unsaved files now, and say whether every one's
+    /// latest changes are on disk. A quit skips the unsaved-changes question only then; when a
+    /// copy can't be written it asks as usual.
+    fn copy_unsaved(&mut self, _session: &Session) -> bool {
+        false
+    }
     /// Keep the preferences now (the installed plugins or their settings changed), as the app
     /// does when it quits.
     fn save_prefs(&mut self, _prefs: &figcraft_engine::Prefs) {}
+    /// Why the last [`save_prefs`](Self::save_prefs) didn't keep the preferences, once: the app
+    /// tells the person ([`FigApp::save_prefs`](crate::FigApp::save_prefs)).
+    fn prefs_not_saved(&mut self) -> Option<String> {
+        None
+    }
     /// A restore of the last session begins (`on`) or has settled: the app keeps a mark meanwhile,
     /// so a crash on the way starts the next run without restoring.
     fn restoring(&mut self, _on: bool) {}

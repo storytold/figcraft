@@ -103,9 +103,45 @@ fn a_board_field_becomes_the_nodes_board_item() {
     assert!(!warnings.iter().any(|w| w.contains("board item")), "{warnings:?}");
 }
 
+/// A code block keeps its language, a table is a table, and a stamp sits on the layer under its
+/// middle (stamps never on each other), or on nothing.
+#[test]
+fn code_block_table_and_stamp_board_fields() {
+    let frame = |id: &str, name: &str, x: f64, size: f64, board: Value| json!({"id": id, "name": name, "type": "FRAME", "relativeTransform": at(x, 0.0), "size": {"x": size, "y": size}, "board": board});
+    let layers = json!([
+        frame("1:1", "Code", 0.0, 300.0, json!({"type": "codeBlock", "language": "rust"})),
+        frame("1:2", "Table", 400.0, 200.0, json!({"type": "table"})),
+        frame("1:3", "On code", 100.0, 40.0, json!({"type": "stamp", "stamp": "star"})),
+        frame("1:4", "On top", 110.0, 40.0, json!({"type": "stamp", "stamp": "heart"})),
+        frame("1:5", "Alone", 2000.0, 40.0, json!({"type": "stamp", "stamp": "check"})),
+    ]);
+    let (doc, warnings) = import(&file(layers), &no_images).unwrap();
+    use figcraft_doc::{BoardItem, CodeLanguage, Stamp};
+    assert_eq!(named(&doc, "Code").board, Some(BoardItem::CodeBlock { language: CodeLanguage::Rust }));
+    assert_eq!(named(&doc, "Table").board, Some(BoardItem::Table));
+    let code = Some(named(&doc, "Code").id);
+    assert_eq!(named(&doc, "On code").board, Some(BoardItem::Stamp { stamp: Stamp::Star, author: String::new(), on: code }));
+    assert_eq!(
+        named(&doc, "On top").board,
+        Some(BoardItem::Stamp { stamp: Stamp::Heart, author: String::new(), on: code }),
+        "not on the stamp under it"
+    );
+    assert!(matches!(named(&doc, "Alone").board, Some(BoardItem::Stamp { on: None, .. })));
+    assert!(!warnings.iter().any(|w| w.contains("board item")), "{warnings:?}");
+}
+
 #[test]
 fn junk_board_fields_are_ignored_with_a_warning() {
-    for junk in [json!(5), json!({"type": "nope"}), json!({"type": "shape", "shape": "blob"}), json!({"type": "connector"})] {
+    for junk in [
+        json!(5),
+        json!({"type": "nope"}),
+        json!({"type": "shape", "shape": "blob"}),
+        json!({"type": "connector"}),
+        json!({"type": "codeBlock", "language": "klingon"}),
+        json!({"type": "codeBlock"}),
+        json!({"type": "stamp", "stamp": "confetti"}),
+        json!({"type": "stamp", "stamp": 7}),
+    ] {
         let frame =
             json!({"id": "1:1", "name": "Junk", "type": "FRAME", "relativeTransform": at(0.0, 0.0), "size": {"x": 20, "y": 20}, "board": junk});
         let (doc, warnings) = import(&file(json!([frame])), &no_images).unwrap();
