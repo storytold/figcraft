@@ -280,6 +280,8 @@ mod menu_scroll_tests;
 #[cfg(test)]
 mod mind_map_handle_ui_tests;
 #[cfg(test)]
+mod mind_paste_tests;
+#[cfg(test)]
 mod mirror_tests;
 #[cfg(test)]
 mod missing_fonts_tests;

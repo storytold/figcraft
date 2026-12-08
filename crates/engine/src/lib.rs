@@ -275,6 +275,8 @@ mod board_mindmap_drag_tests;
 #[cfg(test)]
 mod board_mindmap_outline_tests;
 #[cfg(test)]
+mod board_mindmap_paste_tests;
+#[cfg(test)]
 mod board_mindmap_sides_tests;
 #[cfg(test)]
 mod board_mindmap_tests;
