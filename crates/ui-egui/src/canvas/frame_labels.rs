@@ -173,9 +173,29 @@ pub fn rename_field(app: &mut FigApp, ui: &mut egui::Ui) {
     let font = regular(11.0);
     let text_w = ui.painter().layout_no_wrap(name.clone(), font.clone(), Color32::WHITE).size().x;
     let rect = Rect::from_min_size(pos2(area.min.x, area.max.y - 16.0), vec2((text_w + 24.0).max(area.width()).clamp(80.0, 480.0), 16.0));
-    let (done, open) = crate::widgets::rename_field(ui, egui::Id::unique(("frame_label_rename", r.id)), &name, rect, font, r.start);
+    let (done, open) = crate::widgets::rename_field(ui, field_id(r.id), &name, rect, font, r.start);
     app.ui.rename_label = open.then_some(crate::layers::Rename { id: r.id, start: false });
     if let Some(new) = done {
+        app.run("object.rename", serde_json::json!({"ids": [r.id], "name": new}));
+    }
+}
+
+/// The rename field of `id`'s label.
+fn field_id(id: NodeId) -> egui::Id {
+    egui::Id::unique(("frame_label_rename", id))
+}
+
+/// A label rename that a press on the canvas took the keyboard from commits before the canvas
+/// passes the press on: the field draws after that, and a press inside the frame begins a move
+/// whose unmoved release puts back the document it began with, the old name too (#3335).
+pub fn commit_released_rename(app: &mut FigApp, ctx: &egui::Context) {
+    let Some(r) = app.ui.rename_label else { return };
+    // Escape lets go of the keyboard too, and keeps the name: the field sees to it.
+    if !ctx.input(|i| i.pointer.any_pressed() && !i.key_pressed(egui::Key::Escape)) {
+        return;
+    }
+    let Some(name) = app.session.doc().ok().and_then(|d| d.node(r.id)).map(|n| n.name.clone()) else { return };
+    if let Some(new) = crate::widgets::take_released_rename(ctx, field_id(r.id), &name) {
         app.run("object.rename", serde_json::json!({"ids": [r.id], "name": new}));
     }
 }
