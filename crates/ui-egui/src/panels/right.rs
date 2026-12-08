@@ -806,7 +806,7 @@ fn position_fields(app: &mut FigApp, ui: &mut Ui, doc: &Arc<Document>, sel: &[No
     position_row(app, ui, sel, &pv, col);
     rotation_row(app, ui, sel, pv.rot, col);
     if pv.in_frame {
-        constraints_row(app, ui, sel, pv.constraints, col);
+        constraints_row(app, ui, sel, pv.constraints);
     }
 }
 
@@ -926,35 +926,186 @@ fn rotation_row(app: &mut FigApp, ui: &mut Ui, sel: &[NodeId], rot: Option<f64>,
     });
 }
 
-/// The horizontal and vertical constraints of children of frames without auto layout.
-fn constraints_row(app: &mut FigApp, ui: &mut Ui, sel: &[NodeId], c: Option<figcraft_doc::Constraints>, col: f32) {
+/// One part of the constraints square: an edge's bar, or a centre line of the inner square.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Pin {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    /// The inner square's horizontal line: centred left to right.
+    HCenter,
+    /// The inner square's vertical line: centred top to bottom.
+    VCenter,
+}
+
+impl Pin {
+    pub(crate) const ALL: [Pin; 6] = [Pin::Left, Pin::Right, Pin::Top, Pin::Bottom, Pin::HCenter, Pin::VCenter];
+
+    /// Its name, translated: the constraint it sets.
+    fn name(self) -> &'static str {
+        match self {
+            Pin::Left => tr("Left"),
+            Pin::Right => tr("Right"),
+            Pin::Top => tr("Top"),
+            Pin::Bottom => tr("Bottom"),
+            Pin::HCenter => tr("Horizontal center"),
+            Pin::VCenter => tr("Vertical center"),
+        }
+    }
+
+    /// Whether constraints `c` light this part (scale lights none: its dropdown says so).
+    pub(crate) fn lit(self, c: figcraft_doc::Constraints) -> bool {
+        use figcraft_doc::{HConstraint as H, VConstraint as V};
+        match self {
+            Pin::Left => matches!(c.horizontal, H::Left | H::LeftRight),
+            Pin::Right => matches!(c.horizontal, H::Right | H::LeftRight),
+            Pin::Top => matches!(c.vertical, V::Top | V::TopBottom),
+            Pin::Bottom => matches!(c.vertical, V::Bottom | V::TopBottom),
+            Pin::HCenter => c.horizontal == H::Center,
+            Pin::VCenter => c.vertical == V::Center,
+        }
+    }
+
+    /// The constraint a click on this part sets, as `node.set`'s `constraints` takes it. A click
+    /// pins its side; with Shift it adds or takes away that side, keeping the opposite one (both
+    /// sides pinned stretch with the frame). `c` is the selection's constraints (`None`: mixed).
+    pub(crate) fn click(self, c: Option<figcraft_doc::Constraints>, shift: bool) -> Value {
+        use figcraft_doc::{HConstraint as H, VConstraint as V};
+        let (h, v) = (c.map(|c| c.horizontal), c.map(|c| c.vertical));
+        match self {
+            Pin::Left | Pin::Right => {
+                let (this, other) = if self == Pin::Left { ("left", "right") } else { ("right", "left") };
+                let other_on = matches!((self, h), (Pin::Left, Some(H::Right)) | (Pin::Right, Some(H::Left)));
+                let value = match h {
+                    Some(H::LeftRight) if shift => other,
+                    _ if shift && other_on => "leftRight",
+                    _ => this,
+                };
+                json!({"horizontal": value})
+            }
+            Pin::Top | Pin::Bottom => {
+                let (this, other) = if self == Pin::Top { ("top", "bottom") } else { ("bottom", "top") };
+                let other_on = matches!((self, v), (Pin::Top, Some(V::Bottom)) | (Pin::Bottom, Some(V::Top)));
+                let value = match v {
+                    Some(V::TopBottom) if shift => other,
+                    _ if shift && other_on => "topBottom",
+                    _ => this,
+                };
+                json!({"vertical": value})
+            }
+            Pin::HCenter => json!({"horizontal": "center"}),
+            Pin::VCenter => json!({"vertical": "center"}),
+        }
+    }
+}
+
+/// The side of the constraints square: as tall as its two stacked dropdowns.
+const PIN_SQUARE: f32 = 2.0 * FIELD_H + 8.0;
+
+/// The constraints square: an inner square with a bar from each of its sides to the outer edge
+/// and a centre line each way, lit where the selection is pinned. A click (or Enter on the focused
+/// part) sets that constraint; Shift adds or takes away a side.
+fn pin_square(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], c: Option<figcraft_doc::Constraints>) {
+    let t = Tokens::get(ui.ctx());
+    let (outer, _) = ui.allocate_exact_size(vec2(PIN_SQUARE, PIN_SQUARE), Sense::hover());
+    ui.painter().rect_filled(outer, CornerRadius::same(5), t.field);
+    let center = outer.center();
+    let inner = Rect::from_center_size(center, vec2(PIN_SQUARE * 0.36, PIN_SQUARE * 0.36));
+    ui.painter().rect_stroke(inner, CornerRadius::same(2), Stroke::new(1.0, t.icon_secondary), egui::StrokeKind::Inside);
+    let (inset, band) = (4.0, 4.0);
+    for pin in Pin::ALL {
+        // What the part reaches over (its pointer target) and the line drawn in it.
+        let (target, from, to) = match pin {
+            Pin::Left => (
+                Rect::from_x_y_ranges(outer.min.x..=inner.min.x, inner.y_range()),
+                pos2(outer.min.x + inset, center.y),
+                pos2(inner.min.x - inset, center.y),
+            ),
+            Pin::Right => (
+                Rect::from_x_y_ranges(inner.max.x..=outer.max.x, inner.y_range()),
+                pos2(inner.max.x + inset, center.y),
+                pos2(outer.max.x - inset, center.y),
+            ),
+            Pin::Top => (
+                Rect::from_x_y_ranges(inner.x_range(), outer.min.y..=inner.min.y),
+                pos2(center.x, outer.min.y + inset),
+                pos2(center.x, inner.min.y - inset),
+            ),
+            Pin::Bottom => (
+                Rect::from_x_y_ranges(inner.x_range(), inner.max.y..=outer.max.y),
+                pos2(center.x, inner.max.y + inset),
+                pos2(center.x, outer.max.y - inset),
+            ),
+            Pin::HCenter => (
+                Rect::from_x_y_ranges(inner.x_range(), center.y - band..=center.y + band),
+                pos2(inner.min.x + inset, center.y),
+                pos2(inner.max.x - inset, center.y),
+            ),
+            Pin::VCenter => (
+                Rect::from_x_y_ranges(center.x - band..=center.x + band, inner.y_range()),
+                pos2(center.x, inner.min.y + inset),
+                pos2(center.x, inner.max.y - inset),
+            ),
+        };
+        let resp = ui.interact(target, Id::unique(("pin_square", pin)), Sense::click());
+        let on = c.is_some_and(|c| pin.lit(c));
+        let name = pin.name();
+        a11y::toggle(&resp, name, on);
+        let stroke = if on {
+            Stroke::new(2.0, t.accent)
+        } else if resp.hovered() || resp.has_focus() {
+            Stroke::new(2.0, t.text)
+        } else {
+            Stroke::new(1.0, t.icon_secondary)
+        };
+        ui.painter().line_segment([from, to], stroke);
+        let resp = resp.on_hover_text(name);
+        if resp.clicked() {
+            let shift = ui.input(|i| i.modifiers.shift);
+            app.set_props(ids, json!({"constraints": pin.click(c, shift)}));
+        }
+    }
+}
+
+/// The horizontal and vertical constraints of children of frames without auto layout: the
+/// constraints square, with the two dropdowns stacked beside it.
+fn constraints_row(app: &mut FigApp, ui: &mut Ui, sel: &[NodeId], c: Option<figcraft_doc::Constraints>) {
     let ids = sel.to_vec();
     widgets::sublabels(ui, tr("Constraints"), None);
-    row(ui, 32.0, |ui| {
-        let h = c.map(|c| format!("{:?}", c.horizontal)).unwrap_or_else(|| "Mixed".into());
-        let resp = widgets::dropdown(ui, tr(&pretty(&h)), col, None);
-        menu_popup(&resp).show(|ui| {
-            for (l, v) in
-                [(tr("Left"), "left"), (tr("Right"), "right"), (tr("Left & right"), "leftRight"), (tr("Center"), "center"), (tr("Scale"), "scale")]
-            {
-                if menu_item(ui, l, "") {
-                    app.set_props(&ids, json!({"constraints": {"horizontal": v}}));
-                    ui.close();
-                }
+    block(ui, PIN_SQUARE + 12.0, 6.0, |ui| {
+        pin_square(app, ui, &ids, c);
+        ui.vertical(|ui| constraint_dropdowns(app, ui, &ids, c));
+    });
+}
+
+/// The horizontal and vertical constraint dropdowns, stacked, ending where the panel's fields do.
+fn constraint_dropdowns(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], c: Option<figcraft_doc::Constraints>) {
+    let col = (ui.available_width() - 32.0).max(40.0);
+    let h = c.map(|c| format!("{:?}", c.horizontal)).unwrap_or_else(|| "Mixed".into());
+    let resp = widgets::dropdown(ui, tr(&pretty(&h)), col, None);
+    menu_popup(&resp).show(|ui| {
+        for (l, v) in
+            [(tr("Left"), "left"), (tr("Right"), "right"), (tr("Left & right"), "leftRight"), (tr("Center"), "center"), (tr("Scale"), "scale")]
+        {
+            if menu_item(ui, l, "") {
+                app.set_props(ids, json!({"constraints": {"horizontal": v}}));
+                ui.close();
             }
-        });
-        let v = c.map(|c| format!("{:?}", c.vertical)).unwrap_or_else(|| "Mixed".into());
-        let resp = widgets::dropdown(ui, tr(&pretty(&v)), col, None);
-        menu_popup(&resp).show(|ui| {
-            for (l, val) in
-                [(tr("Top"), "top"), (tr("Bottom"), "bottom"), (tr("Top & bottom"), "topBottom"), (tr("Center"), "center"), (tr("Scale"), "scale")]
-            {
-                if menu_item(ui, l, "") {
-                    app.set_props(&ids, json!({"constraints": {"vertical": val}}));
-                    ui.close();
-                }
+        }
+    });
+    ui.add_space(8.0);
+    let v = c.map(|c| format!("{:?}", c.vertical)).unwrap_or_else(|| "Mixed".into());
+    let resp = widgets::dropdown(ui, tr(&pretty(&v)), col, None);
+    menu_popup(&resp).show(|ui| {
+        for (l, val) in
+            [(tr("Top"), "top"), (tr("Bottom"), "bottom"), (tr("Top & bottom"), "topBottom"), (tr("Center"), "center"), (tr("Scale"), "scale")]
+        {
+            if menu_item(ui, l, "") {
+                app.set_props(ids, json!({"constraints": {"vertical": val}}));
+                ui.close();
             }
-        });
+        }
     });
 }
 
