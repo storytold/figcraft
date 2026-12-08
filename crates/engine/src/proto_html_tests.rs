@@ -1,5 +1,6 @@
 //! Prototype as one HTML file (#2886): `file.exportPrototypeHtml` makes a page whose screens are
-//! the frames and whose click interactions are links, and says what it left out.
+//! the frames and whose click interactions are links (its script plays key and controller ones),
+//! and says what it left out.
 
 use base64::Engine as _;
 use figcraft_doc::NodeId;
@@ -376,6 +377,375 @@ fn hover_triggers_report_what_they_cannot_play() {
     for w in ["while hovering (it shows a frame)", "delays", "a mouse leave's links after its first", "pop-ups"] {
         assert!(warnings.contains(w), "{w}: {warnings}");
     }
+}
+
+fn key(s: &mut Session, id: figcraft_doc::NodeId, key: &str, action: Value) {
+    ex(s, "proto.interaction.add", json!({"id": id, "trigger": {"type": "keyPress", "key": key}, "action": action}));
+}
+
+#[test]
+fn key_triggers_follow_their_links_while_their_screen_is_shown() {
+    let mut s = Session::new();
+    let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 200, "name": "Home"})));
+    let b = idv(&ex(&mut s, "frame.create", json!({"x": 200, "y": 0, "width": 100, "height": 200})));
+    let c = idv(&ex(&mut s, "frame.create", json!({"x": 400, "y": 0, "width": 100, "height": 200})));
+    let go = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20, "parent": a, "name": "Go"})));
+    let later = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 50, "width": 20, "height": 20, "parent": a})));
+    // A layer that is clicked and has a key of its own: both play.
+    ex(&mut s, "proto.interaction.add", json!({"id": go, "dest": c}));
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": go, "trigger": {"type": "keyPress", "key": "Right"}, "dest": b, "transition": {"type": "push", "direction": "left"}}),
+    );
+    // The same key on a later layer never plays (the player takes the first), so it isn't exported.
+    key(&mut s, later, "ArrowRight", json!({"type": "navigate", "dest": c}));
+    key(&mut s, a, "Shift+K", json!({"type": "openUrl", "url": "https://example.com/?a=1&b=\"2\"", "newTab": true}));
+    key(&mut s, a, "Ctrl+O", json!({"type": "openOverlay", "dest": c}));
+    key(&mut s, b, "Space", json!({"type": "back"}));
+    key(&mut s, c, "", json!({"type": "back"}));
+
+    let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
+    let html = html_of(&r);
+    let home = screen(&html, 0);
+    assert!(home.contains("<a href=\"#s2\" aria-label=\"Go\""), "the click still links: {home}");
+    // `Right` and `ArrowRight` are the same key; the link plays its push both ways, as a click's.
+    let right = &home[home.find("<a href=\"#s1\"").unwrap()..];
+    let right = &right[..right.find("</a>").unwrap()];
+    assert!(
+        right.starts_with("<a href=\"#s1\" data-t=\"") && right.contains(" data-r=\"") && right.ends_with(" hidden data-key=\"arrowright\">"),
+        "{right}"
+    );
+    let push = class_of(right, "t").unwrap();
+    assert!(style(&html).contains(&format!("{push} .out .m{{transform:translate(-100%,0%)}}")), "{}", style(&html));
+    assert_eq!(home.matches("data-key=\"arrowright\"").count(), 1, "one link per key: {home}");
+    assert!(!home.contains("href=\"#s2\" hidden"), "the later layer's key isn't exported: {home}");
+    assert!(
+        home.contains(
+            "<a href=\"https://example.com/?a=1&amp;b=&quot;2&quot;\" target=\"_blank\" rel=\"noopener noreferrer\" hidden data-key=\"shift+k\"></a>"
+        ),
+        "{home}"
+    );
+    assert!(!home.contains("ctrl+o"), "a key whose action the page can't play has no link: {home}");
+    assert!(
+        screen(&html, 1).contains("<a href=\"javascript:if(history.state)history.back()\" hidden data-key=\"space\"></a>"),
+        "{}",
+        screen(&html, 1)
+    );
+    assert!(!screen(&html, 2).contains("data-key"), "a trigger without a key never fires: {}", screen(&html, 2));
+
+    // The script listens for keys and clicks the shown screen's link for one.
+    assert!(html.contains("addEventListener('keydown'") && html.contains("s=shown()") && html.contains("a.click()"), "{html}");
+    assert!(!html.contains("getGamepads"), "no controller polling without controller triggers");
+    let warnings = r["warnings"].to_string();
+    assert!(!warnings.contains("Key/Gamepad"), "{warnings}");
+    assert!(warnings.contains("overlays"), "what a key's action can't play is still reported: {warnings}");
+}
+
+#[test]
+fn punctuation_keys_go_by_the_character_a_browser_names() {
+    let mut s = Session::new();
+    let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 200})));
+    let b = idv(&ex(&mut s, "frame.create", json!({"x": 200, "y": 0, "width": 100, "height": 200})));
+    // The editor records keys by its toolkit's names.
+    let recorded = [
+        "OpenBracket",
+        "Ctrl+CloseBracket",
+        "Shift+Plus",
+        "Shift+Questionmark",
+        "Equals",
+        "Backslash",
+        "Quote",
+        "F5",
+        "CapsLock",
+        "NumLock",
+        "ScrollLock",
+        "Pause",
+        "Menu",
+        "Copy",
+        "NotAKey",
+    ];
+    for k in recorded {
+        key(&mut s, a, k, json!({"type": "navigate", "dest": b}));
+    }
+    let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
+    let html = html_of(&r);
+    let home = screen(&html, 0);
+    // Punctuation as its character; named keys as the browser's key values (Menu is ContextMenu).
+    let heard = ["[", "ctrl+]", "shift++", "shift+?", "=", "\\", "'", "f5", "capslock", "numlock", "scrolllock", "pause", "contextmenu", "copy"];
+    for k in heard {
+        assert!(home.contains(&format!("hidden data-key=\"{k}\"></a>")), "{k}: {home}");
+    }
+    assert!(!home.contains("data-key=\"notakey\""), "{home}");
+    let warnings = r["warnings"].to_string();
+    assert!(warnings.contains("NotAKey\u{201d} key (browsers don't report it)"), "a key the page can't hear is reported: {warnings}");
+    assert_eq!(warnings.matches("browsers don't report").count(), 1, "the keys browsers report aren't: {warnings}");
+    // The script reads punctuation keys by their place too, as the same characters.
+    assert!(html.contains("const C={BracketLeft:'[',BracketRight:']',Equal:'=',"), "{html}");
+}
+
+/// Runs the exported page's own script in Node against a stand-in for the browser's page: screens
+/// and links read from the HTML, `:target` from the URL fragment, history with its states, and the
+/// click on a link a browser makes (a `#s…` fragment, `javascript:`, or a web link opened). Presses
+/// each key of `presses` and answers the screen shown after each, the transition classes played
+/// and the web links opened.
+const PLAYER_JS: &str = r##"const fs=require('fs');
+const html=fs.readFileSync(process.argv[2],'utf8'),presses=JSON.parse(fs.readFileSync(process.argv[3],'utf8'));
+const open='<scr'+'ipt>',close='</scr'+'ipt>',js=html.slice(html.indexOf(open)+open.length,html.lastIndexOf(close));
+const played=[],opened=[],queue=[],win={};let docClick=null;
+const flush=()=>{while(queue.length){const t=queue.shift();if(win[t])win[t]()}};
+const hist={entries:[{hash:'',state:null}],i:0,get state(){return this.entries[this.i].state},replaceState(st){this.entries[this.i].state=st},back(){if(this.i>0){this.i--;loc.h=this.entries[this.i].hash;queue.push('hashchange')}}};
+const loc={h:'',get hash(){return this.h},set hash(v){if(v===this.h)return;this.h=v;hist.entries.splice(hist.i+1);hist.entries.push({hash:v,state:null});hist.i++;queue.push('hashchange')}};
+const unescape=s=>s.replace(/&quot;/g,'"').replace(/&#39;/g,"'").replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&amp;/g,'&');
+const set=()=>{const s=new Set();return{add:(...c)=>c.forEach(x=>s.add(x)),remove:(...c)=>c.forEach(x=>s.delete(x)),contains:c=>s.has(c)}};
+const screens=[...html.matchAll(/<section id="(s\d+)" class="s( start)?"[\s\S]*?<\/section>/g)].map(m=>{
+  const sc={id:m[1],start:!!m[2],classList:set(),style:{setProperty(){},removeProperty(){}},getBoundingClientRect:()=>({top:0,left:0,right:100,bottom:100})};
+  sc.links=[...m[0].matchAll(/<a ([^>]*)>/g)].map(a=>{
+    const at=k=>{const r=new RegExp('\\s'+k+'="([^"]*)"').exec(' '+a[1]);return r?unescape(r[1]):undefined};
+    const el={href:at('href'),target:at('target')||'',dataset:{t:at('data-t'),r:at('data-r')},key:at('data-key')};
+    el.hash=el.href.startsWith('#')?el.href:'';
+    const screenLink=s=>s==='a[href^="#s"]'||s==='[href^="#s"]';
+    el.closest=s=>s==='a'||(screenLink(s)&&el.href.startsWith('#s'))?el:null;
+    el.matches=s=>screenLink(s)&&el.href.startsWith('#s');
+    el.click=()=>{let no=false;if(docClick)docClick({target:el,preventDefault:()=>no=true});
+      if(!no){if(el.href.startsWith('javascript:'))new Function('history',el.href.slice(11))(hist);else if(el.href.startsWith('#'))loc.hash=el.href;else opened.push(el.href)}flush()};
+    return el});
+  sc.querySelector=s=>{if(s==='.m')return{};const k=/^a\[data-key="(.*)"\]$/.exec(s);return k?sc.links.find(l=>l.key===k[1].replace(/\\(.)/g,'$1'))||null:null};
+  sc.querySelectorAll=()=>[];
+  return sc});
+const bodyClasses=new Set();
+const document={body:{offsetWidth:0,classList:{add:(...c)=>c.forEach(x=>{bodyClasses.add(x);if(/^t\d+$/.test(x))played.push(x)}),remove:(...c)=>c.forEach(x=>bodyClasses.delete(x))}},
+  querySelector:s=>s==='.s:target'?screens.find(x=>'#'+x.id===loc.h)||null:s==='.start'?screens.find(x=>x.start)||null:null,
+  querySelectorAll:()=>[],addEventListener:(t,f)=>{if(t==='click')docClick=f},hasFocus:()=>true,documentElement:{addEventListener(){}}};
+const env={document,history:hist,location:loc,matchMedia:()=>({matches:false}),addEventListener:(t,f)=>{win[t]=f},getComputedStyle:()=>({transitionDuration:'0s'}),
+  setTimeout:()=>0,clearTimeout(){},CSS:{escape:s=>s.replace(/["\\]/g,'\\$&')},navigator:{},requestAnimationFrame(){},performance:{now:()=>0},open:()=>null};
+new Function(...Object.keys(env),js)(...Object.values(env));
+const shown=[];
+for(const p of presses){if(win.keydown)win.keydown({key:p.key,code:p.code,repeat:false,isComposing:false,ctrlKey:!!p.ctrl,altKey:!!p.alt,shiftKey:!!p.shift,metaKey:!!p.meta,preventDefault(){}});flush();
+  shown.push((document.querySelector('.s:target')||document.querySelector('.start')).id)}
+console.log(JSON.stringify({shown,played,opened}));
+"##;
+
+/// The page's script run on `presses` (see [`PLAYER_JS`]), or None without Node.
+fn play_keys(html: &str, presses: Value) -> Option<Value> {
+    if !std::process::Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("node not found: key playback not checked");
+        return None;
+    }
+    let dir = std::env::temp_dir().join(format!("figcraft-proto-html-keys-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (page, keys, player) = (dir.join("page.html"), dir.join("keys.json"), dir.join("player.js"));
+    std::fs::write(&page, html).unwrap();
+    std::fs::write(&keys, presses.to_string()).unwrap();
+    std::fs::write(&player, PLAYER_JS).unwrap();
+    let out = std::process::Command::new("node").arg(&player).arg(&page).arg(&keys).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    Some(serde_json::from_slice(&out.stdout).unwrap())
+}
+
+/// Four screens with key links: Right pushes from the first to the second, `[` (recorded as
+/// OpenBracket) goes from the first to the third, Ctrl+M on the first opens a web link, Shift+Plus
+/// dissolves from the second to the third, Space on the third goes back, and K on the fourth (never
+/// shown) goes to the second.
+fn key_prototype() -> String {
+    let mut s = Session::new();
+    let mut f = Vec::new();
+    for x in [0, 200, 400, 600] {
+        f.push(idv(&ex(&mut s, "frame.create", json!({"x": x, "y": 0, "width": 100, "height": 200}))));
+    }
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": f[0], "trigger": {"type": "keyPress", "key": "Right"}, "dest": f[1], "transition": {"type": "push", "direction": "left"}}),
+    );
+    key(&mut s, f[0], "OpenBracket", json!({"type": "navigate", "dest": f[2]}));
+    key(&mut s, f[0], "Ctrl+M", json!({"type": "openUrl", "url": "https://example.com/?a=1&b=2"}));
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": f[1], "trigger": {"type": "keyPress", "key": "Shift+Plus"}, "dest": f[2], "transition": {"type": "dissolve"}}),
+    );
+    key(&mut s, f[2], "Space", json!({"type": "back"}));
+    // A key of a screen that isn't shown does nothing.
+    key(&mut s, f[3], "K", json!({"type": "navigate", "dest": f[1]}));
+    html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})))
+}
+
+/// The keys pressed on [`key_prototype`], and the screen shown after each.
+fn key_presses() -> (Value, Value) {
+    let presses = json!([
+        {"key": "k", "code": "KeyK"},
+        {"key": " ", "code": "Space"},
+        {"key": "[", "code": "BracketLeft"},
+        {"key": " ", "code": "Space"},
+        {"key": "ArrowRight", "code": "ArrowRight", "shift": true},
+        {"key": "ArrowRight", "code": "ArrowRight"},
+        {"key": "+", "code": "Equal"},
+        {"key": "+", "code": "Equal", "shift": true},
+        {"key": " ", "code": "Space"},
+        {"key": " ", "code": "Space"},
+        {"key": "ArrowLeft", "code": "ArrowLeft"},
+    ]);
+    // K and Space belong to other screens; [ goes by its place; Space goes back; modifiers must match.
+    (presses, json!(["s0", "s0", "s2", "s0", "s0", "s1", "s1", "s2", "s1", "s1", "s1"]))
+}
+
+/// The transition classes [`key_presses`] play: the push forward, the dissolve forward and back.
+fn key_transitions(html: &str) -> Value {
+    let push = class_of(screen(html, 0), "t").unwrap();
+    let fade = class_of(screen(html, 1), "t").unwrap();
+    json!([&push[1..], &fade[1..], &fade[1..]])
+}
+
+#[test]
+fn pressing_a_key_plays_the_shown_screens_link() {
+    let html = key_prototype();
+    let (presses, shown) = key_presses();
+    let Some(r) = play_keys(&html, presses) else { return };
+    assert_eq!(r["shown"], shown, "{r}");
+    assert_eq!(r["played"], key_transitions(&html), "{r}");
+
+    // Ctrl+M on the first screen opens its web link.
+    let Some(r) = play_keys(&html, json!([{"key": "m", "code": "KeyM", "ctrl": true}])) else { return };
+    assert_eq!((r["shown"].clone(), r["opened"].clone()), (json!(["s0"]), json!(["https://example.com/?a=1&b=2"])), "{r}");
+}
+
+/// A Chromium-based browser to run exported pages in: `FIGCRAFT_BROWSER`, else Edge or Chrome
+/// where they install.
+fn browser() -> Option<std::path::PathBuf> {
+    use std::path::{Path, PathBuf};
+    if let Ok(p) = std::env::var("FIGCRAFT_BROWSER") {
+        return Some(p.into());
+    }
+    // Under coverage instrumentation (cargo llvm-cov sets this) the shared runners' browsers are
+    // left alone: they take part only when named.
+    if std::env::var_os("LLVM_PROFILE_FILE").is_some() {
+        return None;
+    }
+    let mut found: Vec<PathBuf> = Vec::new();
+    let mut roots: Vec<String> = ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"].iter().filter_map(|v| std::env::var(v).ok()).collect();
+    if cfg!(windows) {
+        roots.extend([r"C:\Program Files".to_string(), r"C:\Program Files (x86)".to_string()]);
+    }
+    for d in roots {
+        found.push(Path::new(&d).join("Microsoft").join("Edge").join("Application").join("msedge.exe"));
+        found.push(Path::new(&d).join("Google").join("Chrome").join("Application").join("chrome.exe"));
+    }
+    found.push("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into());
+    found.push("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge".into());
+    for d in ["/usr/bin", "/usr/local/bin", "/snap/bin"] {
+        // Real browser binaries first: `chromium-browser` is often a stub that asks for a snap.
+        for n in ["google-chrome", "google-chrome-stable", "microsoft-edge", "chromium", "chromium-browser"] {
+            found.push(Path::new(d).join(n));
+        }
+    }
+    found.into_iter().find(|p| p.is_file())
+}
+
+/// Presses the keys of `presses` in a real headless browser on the page `html`, as key events the
+/// page hears, waiting for each screen change and transition to end. Answers the screens displayed
+/// after each press (by the page's own CSS) and the transition classes played, or None without a
+/// browser.
+fn play_keys_in_browser(html: &str, presses: &Value) -> Option<Value> {
+    let Some(browser) = browser() else {
+        eprintln!("no Chromium-based browser found (set FIGCRAFT_BROWSER): browser playback not checked");
+        return None;
+    };
+    let driver = format!(
+        "<script>(async()=>{{const w=ms=>new Promise(r=>setTimeout(r,ms)),shown=[],played=[];let before=new Set();\
+         new MutationObserver(()=>{{const now=new Set(document.body.classList);for(const c of now)if(/^t\\d+$/.test(c)&&!before.has(c))played.push(c);before=now}})\
+         .observe(document.body,{{attributes:true,attributeFilter:['class']}});await w(200);\
+         for(const p of {presses}){{document.dispatchEvent(new KeyboardEvent('keydown',{{key:p.key,code:p.code,shiftKey:!!p.shift,ctrlKey:!!p.ctrl,bubbles:true,cancelable:true}}));await w(900);\
+         shown.push([...document.querySelectorAll('section.s')].filter(s=>getComputedStyle(s).display!=='none').map(s=>s.id).join(','))}}\
+         const o=document.createElement('pre');o.id='keys-result';o.textContent=JSON.stringify({{shown,played,reduce:matchMedia('(prefers-reduced-motion: reduce)').matches}});document.body.append(o)}})()</script></body>"
+    );
+    let dir = std::env::temp_dir().join(format!("figcraft-proto-html-browser-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let page = dir.join("page.html");
+    std::fs::write(&page, html.replace("</body>", &driver)).unwrap();
+    let url = format!("file:///{}", page.to_string_lossy().replace('\\', "/").trim_start_matches('/'));
+    let mut cmd = std::process::Command::new(&browser);
+    // Linux build machines often can't start the browser's sandbox (no user namespaces, or as
+    // root); the page is the test's own.
+    if cfg!(target_os = "linux") {
+        cmd.arg("--no-sandbox");
+    }
+    let mut child = cmd
+        .args([
+            "--headless=new",
+            "--disable-gpu",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-extensions",
+            "--virtual-time-budget=30000",
+            // The system's "reduce motion" setting would skip the transitions under test.
+            "--force-prefers-no-reduced-motion",
+        ])
+        .arg(format!("--user-data-dir={}", dir.join("profile").display()))
+        .args(["--dump-dom", &url])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    // Read on a thread: the browser's helper processes can keep the pipe open after it is stopped.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = std::io::Read::read_to_string(&mut stdout, &mut s);
+        let _ = tx.send(s);
+    });
+    let start = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > std::time::Duration::from_secs(90) {
+            let _ = child.kill();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let dom = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    // A browser that couldn't start or load the page is like none at all; one that loaded it and
+    // gave no result is a failure.
+    if !dom.contains("<section id=\"s0\"") {
+        eprintln!("{} didn't load the page: browser playback not checked", browser.display());
+        return None;
+    }
+    let at = dom.find("<pre id=\"keys-result\">").unwrap_or_else(|| panic!("{} gave no result: {dom}", browser.display())) + 22;
+    let text = &dom[at..at + dom[at..].find("</pre>").unwrap()];
+    let text = text.replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&");
+    Some(serde_json::from_str(&text).unwrap())
+}
+
+#[test]
+fn pressing_a_key_plays_the_shown_screens_link_in_a_browser() {
+    let html = key_prototype();
+    let (presses, shown) = key_presses();
+    let Some(r) = play_keys_in_browser(&html, &presses) else { return };
+    assert_eq!(r["shown"], shown, "only the screen shown is displayed, after each key: {r}");
+    // A browser that still asks for reduced motion gets instant changes, as the page means to.
+    let played = if r["reduce"] == true { json!([]) } else { key_transitions(&html) };
+    assert_eq!(r["played"], played, "{r}");
+}
+
+#[test]
+fn controller_buttons_play_through_the_gamepad_api() {
+    let mut s = Session::new();
+    let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 200})));
+    let b = idv(&ex(&mut s, "frame.create", json!({"x": 200, "y": 0, "width": 100, "height": 200})));
+    key(&mut s, a, "gamepad a", json!({"type": "navigate", "dest": b}));
+    let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
+    let html = html_of(&r);
+    assert!(screen(&html, 0).contains("<a href=\"#s1\" hidden data-key=\"gamepad a\"></a>"), "{}", screen(&html, 0));
+    assert!(html.contains("const G=[\"gamepad a\",\"gamepad b\","), "buttons by their standard-layout index");
+    assert!(html.contains("navigator.getGamepads") && html.contains("g.mapping!=='standard'") && html.contains("!w[i]"), "{html}");
+    assert!(!r["warnings"].to_string().contains("Key/Gamepad"), "{}", r["warnings"]);
+
+    // A page without key or controller links has neither script.
+    ex(&mut s, "proto.interaction.remove", json!({"id": a, "index": 0}));
+    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+    assert!(!html.contains("addEventListener('keydown'") && !html.contains("getGamepads"));
 }
 
 #[test]
