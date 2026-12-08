@@ -173,8 +173,9 @@ impl Worker {
                         if let Some(dir) = history.as_deref().and_then(std::path::Path::parent) {
                             agent.workdir = Some(dir.join("cli"));
                         }
-                        if let Some(new) = history.as_ref()
-                            && new.exists()
+                        let present = history.as_deref().is_some_and(history_present);
+                        if present
+                            && let Some(new) = history.as_ref()
                             && let Err(e) = agent.load_history(new)
                         {
                             log::warn!("{e}");
@@ -263,4 +264,37 @@ pub fn list_models(provider: &Provider) -> Result<Vec<String>, String> {
         return Err("the endpoint listed no models; type the model id instead".into());
     }
     Ok(ids)
+}
+
+/// Whether a saved conversation exists at `path`. A missing file is the normal first-chat case
+/// and stays silent; any other failure to look is logged by kind only, as the path is private.
+fn history_present(path: &std::path::Path) -> bool {
+    match std::fs::metadata(path) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            log::warn!("can't check the saved conversation: {}", e.kind());
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod history_present_tests {
+    use super::history_present;
+
+    #[test]
+    fn missing_and_unreachable_paths_are_absent_and_existing_is_present() {
+        let dir = std::env::temp_dir().join(format!("figcraft-agent-history-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("file.txt");
+        std::fs::write(&file, b"x").unwrap();
+
+        assert!(history_present(&file));
+        assert!(!history_present(&dir.join("missing.json")));
+        // A parent that is a regular file fails with a non-NotFound error (the warn arm).
+        assert!(!history_present(&file.join("child")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
