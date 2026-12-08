@@ -1598,6 +1598,27 @@ fn front_only(session: &Session, front: Option<u64>, method: &str, p: &Value) ->
     Err(format!("`{method}` acts on the tab in front: `document` can name another open file only for {}", DOCUMENT_METHODS.join(", ")))
 }
 
+/// The host file name a `file.save` with no `path` hands the file in front to, as the user's Save
+/// does ([`FigApp::host_save_name`]): in a page host a document the host opened has no path, and
+/// the Save as dialog the engine asks for is never opened for a programmatic call. Parameters
+/// `file.save` doesn't take are left to the engine, which refuses them.
+fn host_save(app: &FigApp, cmd: &str, params: &Value, p: &Value) -> Option<String> {
+    if cmd != "file.save" || params.get("path").is_some_and(|path| !path.is_null()) {
+        return None;
+    }
+    if !params.is_object() || figcraft_engine::cmd::refuse_unknown_params(cmd, params).is_err() {
+        return None;
+    }
+    // The user's Save acts on the file in front: a `document` naming another file is left to the engine.
+    if let Some(target) = document_of(p) {
+        let front = app.session.ds().ok().map(|d| d.uid);
+        if front.is_none() || app.session.document_uid(target).ok() != front {
+            return None;
+        }
+    }
+    app.host_save_name()
+}
+
 /// Handle one control method (also used by tests and the headless snapshot tool).
 pub fn handle(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Result<Value, String> {
     // The in-app agent's calls on the file its turn works in count their undo steps, so the
@@ -1624,6 +1645,9 @@ fn handle_method(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Re
         "engine.execute" => {
             let cmd = p.get("command").and_then(Value::as_str).ok_or("`command` required")?;
             let params = p.get("params").cloned().unwrap_or(json!({}));
+            if let Some(name) = host_save(app, cmd, &params, p) {
+                return app.save_download(Some(&name));
+            }
             let layers_generation = app.session.clipboard.layers_generation;
             let agent = p.get("agent").and_then(Value::as_str);
             let selection_before = app.session.document_selection_revision();

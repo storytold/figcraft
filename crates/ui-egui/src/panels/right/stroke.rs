@@ -213,18 +213,37 @@ struct BrushField {
     set: fn(&mut Brush, f64),
 }
 
-/// Dash pattern `dashes` with its first dash (`i` 0) or first gap (`i` 1) set to `v`. A lone value
-/// is both (`figcraft_pathops::width::dash_pattern` draws odd lengths repeated), so `[5]` is
-/// written out as `[5, 5]` first and only the edited entry changes.
-fn set_dash(dashes: &[f64], i: usize, v: f64) -> Vec<f64> {
+/// Dash pattern `dashes` with its first dash (`i` 0) or first gap (`i` 1) set to `v`, or both while
+/// they are `linked`. A lone value is both (`figcraft_pathops::width::dash_pattern` draws odd
+/// lengths repeated), so `[5]` is written out as `[5, 5]` first and only the edited entry changes.
+fn set_dash(dashes: &[f64], i: usize, v: f64, linked: bool) -> Vec<f64> {
     let mut d = if dashes.is_empty() { vec![4.0] } else { dashes.to_vec() };
     if d.len() % 2 == 1 {
         d = d.repeat(2);
     }
-    if let Some(x) = d.get_mut(i) {
-        *x = v.max(0.0);
+    for (j, x) in d.iter_mut().enumerate().take(2) {
+        if linked || j == i {
+            *x = v.max(0.0);
+        }
     }
     d
+}
+
+/// Whether the Dash and Gap fields edit together: as the link was last `chosen` for these layers,
+/// or, until then, while the two are equal (a new dashed stroke's are), so a pattern whose dash and
+/// gap differ keeps its proportions when one of them is typed.
+fn dash_gap_linked(chosen: Option<bool>, pair: [f64; 2]) -> bool {
+    chosen.unwrap_or(pair[0] == pair[1])
+}
+
+/// Where the link chosen for layers `ids` of document `doc` is kept. Node ids are only unique in
+/// their document, so each document and selection has its own entry; the same layers selected in
+/// another order are the same selection.
+fn dash_gap_link_id(doc: Option<u64>, ids: &[NodeId]) -> Id {
+    let mut layers = ids.to_vec();
+    layers.sort_unstable();
+    layers.dedup();
+    Id::unique("stroke_dash_gap_link").with((doc, layers))
 }
 
 /// The first dash and gap of a pattern (a lone value is both).
@@ -336,12 +355,26 @@ fn dash_settings(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], dashes: Option<&
             }
         });
     } else {
-        let [dash, gap] = first_pair(d);
-        for (i, (id, label, v)) in [("stroke_dash", tr("Dash"), dash), ("stroke_gap", tr("Gap"), gap)].into_iter().enumerate() {
+        // The two fields leave room on their right for the link between them, centred on both rows.
+        let pair = first_pair(d);
+        let link_id = dash_gap_link_id(app.session.ds().ok().map(|d| d.uid), ids);
+        let linked = dash_gap_linked(ui.data(|m| m.get_temp::<bool>(link_id)), pair);
+        let field_w = control - 24.0 - 8.0;
+        let mut rows = [Rect::NOTHING; 2];
+        for (i, (id, label, v)) in [("stroke_dash", tr("Dash"), pair[0]), ("stroke_gap", tr("Gap"), pair[1])].into_iter().enumerate() {
             widgets::setting_row(ui, label, |ui| {
-                let e = widgets::number_field(ui, Id::unique(id), Lead::None, Some(v), "", control, 1.0);
-                app.field(ids, "dashes", e, |v| json!(set_dash(d, i, v)));
+                rows[i] = ui.max_rect();
+                let e = widgets::number_field(ui, Id::unique(id), Lead::None, Some(v), "", field_w, 1.0);
+                app.field(ids, "dashes", e, |v| json!(set_dash(d, i, v, linked)));
             });
+        }
+        let at = Rect::from_center_size(pos2(rows[0].max.x - 12.0, (rows[0].center().y + rows[1].center().y) / 2.0), egui::vec2(24.0, 24.0));
+        // A child placed over the rows, so the button takes no room of its own in the popover.
+        let mut cell = ui.new_child(egui::UiBuilder::new().max_rect(at));
+        let link = icons::button(&mut cell, if linked { Icon::LinkOn } else { Icon::LinkOff }, 24.0, linked, tr("Link dash and gap"));
+        a11y::toggle(&link, tr("Link dash and gap"), linked);
+        if link.clicked() {
+            ui.data_mut(|m| m.insert_temp(link_id, !linked));
         }
     }
 }
@@ -550,7 +583,42 @@ pub(crate) fn cap_art(p: &egui::Painter, r: Rect, col: Color32, cap: StrokeCap, 
 
 #[cfg(test)]
 mod tests {
-    use super::{dashes_hint, dashes_text, parse_dashes};
+    use super::{NodeId, dash_gap_link_id, dash_gap_linked, dashes_hint, dashes_text, parse_dashes, set_dash};
+
+    #[test]
+    fn linked_dash_and_gap_take_the_same_value() {
+        assert_eq!(set_dash(&[4.0, 4.0], 0, 10.0, true), vec![10.0, 10.0]);
+        assert_eq!(set_dash(&[4.0, 2.0], 1, 7.0, true), vec![7.0, 7.0]);
+        // A lone value is written out as a pair first; a negative value is 0.
+        assert_eq!(set_dash(&[5.0], 1, -3.0, true), vec![0.0, 0.0]);
+        assert_eq!(set_dash(&[], 0, 6.0, true), vec![6.0, 6.0]);
+    }
+
+    #[test]
+    fn unlinked_dash_and_gap_change_one_at_a_time() {
+        assert_eq!(set_dash(&[4.0, 4.0], 0, 10.0, false), vec![10.0, 4.0]);
+        assert_eq!(set_dash(&[4.0, 4.0], 1, 2.0, false), vec![4.0, 2.0]);
+        assert_eq!(set_dash(&[5.0], 1, 1.0, false), vec![5.0, 1.0]);
+    }
+
+    #[test]
+    fn dash_and_gap_link_when_equal_until_the_selection_sets_it() {
+        assert!(dash_gap_linked(None, [4.0, 4.0]), "equal: linked by default");
+        assert!(!dash_gap_linked(None, [10.0, 5.0]), "different: unlinked");
+        assert!(!dash_gap_linked(Some(false), [4.0, 4.0]), "unlinked by the button");
+        assert!(dash_gap_linked(Some(true), [10.0, 5.0]), "linked by the button");
+    }
+
+    #[test]
+    fn each_document_and_selection_keeps_its_own_link() {
+        let ids = [NodeId(1)];
+        assert_eq!(dash_gap_link_id(Some(1), &ids), dash_gap_link_id(Some(1), &[NodeId(1)]));
+        assert_ne!(dash_gap_link_id(Some(1), &ids), dash_gap_link_id(Some(2), &ids), "same ids, another document");
+        assert_ne!(dash_gap_link_id(Some(1), &ids), dash_gap_link_id(Some(1), &[NodeId(2)]), "another selection");
+        let (a, b) = (NodeId(3), NodeId(7));
+        assert_eq!(dash_gap_link_id(Some(1), &[a, b]), dash_gap_link_id(Some(1), &[b, a]), "the same layers in another order");
+        assert_ne!(dash_gap_link_id(Some(1), &[a, b]), dash_gap_link_id(Some(1), &[a]), "fewer layers");
+    }
 
     #[test]
     fn fractional_dashes_show_by_language_and_keep_their_pattern() {

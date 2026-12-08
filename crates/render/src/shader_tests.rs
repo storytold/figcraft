@@ -1,0 +1,229 @@
+//! Shader effect: a generated pattern between two colours over the layer's pixels, in the layer's
+//! own coordinates (stable under pans, moving with the layer), turned by its angle.
+
+use figcraft_color::{Color, Paint};
+use figcraft_doc::{Document, Effect, EffectKind, NodeId, NodeKind, Shader, ShaderPattern};
+
+use super::*;
+
+/// A mid-grey 100 × 100 rectangle at (50, 50) with shader `s`.
+fn square(s: Shader) -> (Document, NodeId) {
+    let mut d = Document::new("shader");
+    let p = d.first_page().unwrap();
+    let r = d.create(p, NodeKind::Rectangle, "R", 50.0, 50.0, 100.0, 100.0).unwrap();
+    let n = d.get_mut(r).unwrap();
+    n.fills = vec![Paint::solid(Color::from_hex("808080").unwrap())];
+    n.effects = vec![Effect { kind: EffectKind::Shader(s), visible: true }];
+    (d, r)
+}
+
+/// Opaque red to opaque blue, so every pixel of the square shows the pattern alone.
+fn opaque(pattern: ShaderPattern) -> Shader {
+    Shader { pattern, color: Color::from_hex("FF0000").unwrap(), secondary: Color::from_hex("0000FF").unwrap(), ..Shader::default() }
+}
+
+/// The page on a transparent 200 × 200 view whose top-left is page `origin`.
+fn render_at(d: &Document, id: NodeId, origin: (f64, f64)) -> Pixmap {
+    let mut pix = Pixmap::new(200, 200).unwrap();
+    render_nodes_into(d, &[id], &View { origin, scale: 1.0, width: 200, height: 200 }, &mut pix);
+    pix
+}
+
+fn px(p: &Pixmap, x: u32, y: u32) -> [u8; 4] {
+    let i = ((y * p.width() + x) * 4) as usize;
+    [p.data()[i], p.data()[i + 1], p.data()[i + 2], p.data()[i + 3]]
+}
+
+#[test]
+fn every_pattern_spans_both_colours_on_the_layer_alone() {
+    for pattern in ShaderPattern::ALL {
+        let (d, r) = square(opaque(pattern));
+        let p = render_at(&d, r, (0.0, 0.0));
+        let inside: Vec<[u8; 4]> = (52..148).flat_map(|y| (52..148).map(move |x| (x, y))).map(|(x, y)| px(&p, x, y)).collect();
+        // Mostly red somewhere, mostly blue somewhere, and no grey left showing through.
+        assert!(inside.iter().any(|c| c[0] > 200 && c[2] < 55), "{pattern:?}: no red");
+        assert!(inside.iter().any(|c| c[2] > 200 && c[0] < 55), "{pattern:?}: no blue");
+        assert!(inside.iter().all(|c| c[1] < 10 && c[3] == 255), "{pattern:?}: grey shows");
+        // Outside the layer stays empty.
+        for (x, y) in [(40, 100), (160, 100), (100, 40), (100, 160)] {
+            assert_eq!(px(&p, x, y)[3], 0, "{pattern:?} at ({x}, {y})");
+        }
+    }
+}
+
+#[test]
+fn the_pattern_moves_with_the_layer_and_stays_put_when_panning() {
+    let (mut d, r) = square(opaque(ShaderPattern::Plasma));
+    let a = render_at(&d, r, (0.0, 0.0));
+    // Panning by whole pixels shows the same pixels, moved.
+    let b = render_at(&d, r, (7.0, 3.0));
+    for (x, y) in [(60, 60), (90, 75), (130, 131)] {
+        assert_eq!(px(&a, x, y), px(&b, x - 7, y - 3), "pan at ({x}, {y})");
+    }
+    // Moving the layer by a part of a period takes its pattern along.
+    d.get_mut(r).unwrap().transform = figcraft_geom::Affine::translate((61.0, 55.0));
+    let moved = render_at(&d, r, (0.0, 0.0));
+    for (x, y) in [(60, 60), (90, 75), (130, 131)] {
+        assert_eq!(px(&a, x, y), px(&moved, x + 11, y + 5), "move at ({x}, {y})");
+    }
+}
+
+#[test]
+fn waves_run_across_the_angle() {
+    // At 0° the bands are upright: the colour changes along a row and not down a column; at 90°
+    // the other way round.
+    let changes = |p: &Pixmap, across: bool| {
+        (60..140).filter(|&k| if across { px(p, k, 100) != px(p, k + 1, 100) } else { px(p, 100, k) != px(p, 100, k + 1) }).count()
+    };
+    let (d, r) = square(opaque(ShaderPattern::Waves));
+    let upright = render_at(&d, r, (0.0, 0.0));
+    let (d, r) = square(Shader { angle: 90.0, ..opaque(ShaderPattern::Waves) });
+    let turned = render_at(&d, r, (0.0, 0.0));
+    assert!(changes(&upright, true) > changes(&upright, false), "upright bands");
+    assert!(changes(&turned, false) > changes(&turned, true), "turned bands");
+}
+
+#[test]
+fn a_larger_scale_draws_wider_bands() {
+    let bands = |scale: f64| {
+        let (d, r) = square(Shader { scale, ..opaque(ShaderPattern::Waves) });
+        let p = render_at(&d, r, (0.0, 0.0));
+        // Flips between mostly red and mostly blue along a row.
+        let red = |x: u32| px(&p, x, 100)[0] > px(&p, x, 100)[2];
+        (52..147).filter(|&x| red(x) != red(x + 1)).count()
+    };
+    assert!(bands(10.0) > bands(40.0), "{} vs {}", bands(10.0), bands(40.0));
+}
+
+/// The alpha of every pixel of `with`, against `without`: the largest difference.
+fn coverage_change(with: &Pixmap, without: &Pixmap) -> u8 {
+    with.data().iter().zip(without.data()).skip(3).step_by(4).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0)
+}
+
+#[test]
+fn a_translucent_fill_keeps_its_opacity_and_takes_the_pattern() {
+    // A 50% fill under an opaque shader, and under a half-transparent one: still 50%.
+    for s in [opaque(ShaderPattern::Waves), Shader::default()] {
+        let (mut d, r) = square(s.clone());
+        d.get_mut(r).unwrap().fills = vec![Paint::solid(Color::from_hex("80808080").unwrap())];
+        let with = render_at(&d, r, (0.0, 0.0));
+        d.get_mut(r).unwrap().effects.clear();
+        let without = render_at(&d, r, (0.0, 0.0));
+        assert!(coverage_change(&with, &without) <= 1, "{s:?}: {}", coverage_change(&with, &without));
+        assert!((127..=129).contains(&px(&with, 100, 100)[3]), "{:?}", px(&with, 100, 100));
+        // And it is recoloured: somewhere more red or blue than the grey's green.
+        let tinted = (52..148).any(|x| {
+            let c = px(&with, x, 100);
+            c[0].max(c[2]) > c[1] + 8
+        });
+        assert!(tinted, "{s:?}");
+    }
+}
+
+#[test]
+fn antialiased_edges_stay_as_soft() {
+    // An ellipse off the pixel grid: its edge pixels are partly covered, and stay so.
+    for pattern in ShaderPattern::ALL {
+        let mut d = Document::new("shader edge");
+        let p = d.first_page().unwrap();
+        let kind = NodeKind::Ellipse { start: 0.0, sweep: std::f64::consts::TAU, inner: 0.0 };
+        let r = d.create(p, kind, "E", 50.3, 50.6, 99.4, 80.2).unwrap();
+        let n = d.get_mut(r).unwrap();
+        n.fills = vec![Paint::solid(Color::from_hex("808080").unwrap())];
+        n.effects = vec![Effect { kind: EffectKind::Shader(opaque(pattern)), visible: true }];
+        let with = render_at(&d, r, (0.0, 0.0));
+        d.get_mut(r).unwrap().effects.clear();
+        let without = render_at(&d, r, (0.0, 0.0));
+        let soft = without.data().iter().skip(3).step_by(4).filter(|a| (1..255).contains(*a)).count();
+        assert!(soft > 50, "the edge is antialiased: {soft}");
+        assert!(coverage_change(&with, &without) <= 1, "{pattern:?}: {}", coverage_change(&with, &without));
+    }
+}
+
+/// A frame of coloured stripes under a translucent white pane carrying `effects`: (document,
+/// frame, pane).
+pub(crate) fn pane_over_stripes(effects: Vec<EffectKind>) -> (Document, NodeId, NodeId) {
+    let mut d = Document::new("shaded pane");
+    let p = d.first_page().unwrap();
+    let f = d.create(p, NodeKind::Frame, "F", 0.0, 0.0, 200.0, 160.0).unwrap();
+    d.get_mut(f).unwrap().fills = vec![Paint::solid(Color::from_hex("E03030").unwrap())];
+    for (i, x) in [20.0, 80.0, 140.0].into_iter().enumerate() {
+        let s = d.create(f, NodeKind::Rectangle, "Stripe", x, 0.0, 30.0, 160.0).unwrap();
+        d.get_mut(s).unwrap().fills = vec![Paint::solid(Color::from_hex(if i % 2 == 0 { "2040E0" } else { "20C060" }).unwrap())];
+    }
+    let pane = d.create(f, NodeKind::Rectangle, "Pane", 40.0, 30.0, 120.0, 100.0).unwrap();
+    let n = d.get_mut(pane).unwrap();
+    n.fills = vec![Paint::solid(Color::from_hex("FFFFFF40").unwrap())];
+    n.effects = effects.into_iter().map(|kind| Effect { kind, visible: true }).collect();
+    (d, f, pane)
+}
+
+#[test]
+fn over_a_backdrop_effect_the_layer_drawn_alone_matches_the_canvas() {
+    // On the canvas a shader recolours the background blur or glass in its layer too. Drawn alone
+    // with its backdrop (as exports draw it) and laid over what lies beneath, it looks the same.
+    let view = View { origin: (0.0, 0.0), scale: 1.0, width: 200, height: 160 };
+    for back in [EffectKind::BackgroundBlur(figcraft_doc::Blur::uniform(8.0)), EffectKind::Glass(figcraft_doc::Glass::default())] {
+        let (d, f, pane) = pane_over_stripes(vec![back.clone(), EffectKind::Shader(Shader::default())]);
+        let mut canvas = Pixmap::new(200, 160).unwrap();
+        render_nodes_into(&d, &[f], &view, &mut canvas);
+        let mut composed = backdrop::render_beneath(&d, &[f], pane, &view).unwrap();
+        let layer = backdrop::render_with_backdrop(&d, &[f], pane, &view, None, false).unwrap();
+        crate::paint::composite(&mut composed, (0, 0), &layer, 1.0, figcraft_color::BlendMode::Normal);
+        let worst = canvas.data().iter().zip(composed.data()).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        assert!(worst <= 3, "{back:?}: {worst}");
+        // The shader shows over the backdrop: the pane differs from the same pane without it.
+        let (d, f, _) = pane_over_stripes(vec![back.clone()]);
+        let mut plain = Pixmap::new(200, 160).unwrap();
+        render_nodes_into(&d, &[f], &view, &mut plain);
+        assert_ne!(px(&plain, 100, 80), px(&canvas, 100, 80), "{back:?}");
+    }
+}
+
+#[test]
+fn the_shader_works_within_the_layer_budget() {
+    // A tall layer: the shader's scratch memory is counted in the layer budget and is a strip of
+    // it, not more copies of the whole layer.
+    let mut d = Document::new("tall shader");
+    let p = d.first_page().unwrap();
+    let r = d.create(p, NodeKind::Rectangle, "R", 10.0, 10.0, 280.0, 1250.0).unwrap();
+    // Noise that draws no grains: the layer is isolated with or without the shader.
+    let none = Effect { kind: EffectKind::Noise(figcraft_doc::Noise { density: 0.0, ..Default::default() }), visible: true };
+    let n = d.get_mut(r).unwrap();
+    n.fills = vec![Paint::solid(Color::from_hex("808080").unwrap())];
+    n.effects = vec![none.clone()];
+    let view = View { origin: (0.0, 0.0), scale: 1.0, width: 300, height: 1300 };
+    let draw = |d: &Document| {
+        let mut pix = Pixmap::new(300, 1300).unwrap();
+        render_nodes_into(d, &[r], &view, &mut pix);
+        pix
+    };
+    let (plain, without) = crate::layer_budget::within(crate::layer_budget::BUDGET, || draw(&d));
+    d.get_mut(r).unwrap().effects = vec![none, Effect { kind: EffectKind::Shader(opaque(ShaderPattern::Waves)), visible: true }];
+    let (shaded, with) = crate::layer_budget::within(crate::layer_budget::BUDGET, || draw(&d));
+    let extra = with - without;
+    assert!(extra > 0, "the shader's strips are counted");
+    assert!(extra * 4 < without, "strips, not whole copies: {extra} more over {without}");
+    // Room for the layer but not the strips: the layer is drawn, without the shader.
+    let (tight, _) = crate::layer_budget::within(without, || draw(&d));
+    assert_eq!(tight.data(), plain.data());
+    // Room for both: drawn as with the whole budget.
+    let (enough, peak) = crate::layer_budget::within(with, || draw(&d));
+    assert!(peak <= with);
+    assert_eq!(enough.data(), shaded.data());
+    assert_ne!(shaded.data(), plain.data());
+}
+
+#[test]
+fn hostile_values_draw_without_crashing() {
+    for (scale, angle) in [(f64::NAN, f64::NAN), (f64::INFINITY, 1e308), (0.0, -1e300), (-5.0, 0.0), (1e300, f64::NEG_INFINITY)] {
+        for pattern in ShaderPattern::ALL {
+            let (d, r) = square(Shader { scale, angle, ..opaque(pattern) });
+            let p = render_at(&d, r, (0.0, 0.0));
+            assert_eq!(px(&p, 100, 100)[3], 255, "{pattern:?} {scale} {angle}");
+        }
+    }
+    // Clear colours leave the layer as it was.
+    let (d, r) = square(Shader { color: Color::TRANSPARENT, secondary: Color::TRANSPARENT, ..Shader::default() });
+    assert_eq!(px(&render_at(&d, r, (0.0, 0.0)), 100, 100), [128, 128, 128, 255]);
+}

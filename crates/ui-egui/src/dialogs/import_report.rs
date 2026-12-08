@@ -209,7 +209,7 @@ pub(crate) fn offer_retry(app: &mut FigApp, command: &str, mut params: Value, pa
         ("file.open", None)
     };
     params["higherFigLimits"] = json!(true);
-    let pending = crate::pending_open::PendingOpen { label, params, command, target, read: None };
+    let pending = crate::pending_open::PendingOpen { label, params, command, target, read: None, opened: None };
     app.ui.fig_import_retries.push_back(FigRetry { pending, partial, previous_focus: None });
     true
 }
