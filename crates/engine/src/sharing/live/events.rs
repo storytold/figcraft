@@ -23,6 +23,7 @@ fn reset_for_reconnect(live: &mut Live) {
     live.sent = None;
     live.signals = false;
     live.shared_branches = false;
+    live.shared_versions = false;
     live.chats.clear();
     live.chat.clear();
     live.spotlight = None;
@@ -155,6 +156,7 @@ impl Session {
     /// Take in what happened in every session (the UI calls it every frame; the network wakes the
     /// UI when something arrives). Returns whether anything changed.
     pub fn live_poll(&mut self) -> bool {
+        self.library_notices_due();
         let Some(link) = self.live.link.as_mut() else { return false };
         let events = link.poll();
         // This pass decides afresh whether time runs out with batches left.
@@ -178,6 +180,7 @@ impl Session {
     fn live_event(&mut self, id: SessionId, e: Event) {
         let e = match e {
             Event::Library { link, reply } => return self.library_answer(&link, reply),
+            Event::LibraryPublished { library, version } => return self.library_published(id, &library, version),
             Event::Net { job, reply } => return self.background_answer(job, *reply),
             e => e,
         };
@@ -275,7 +278,7 @@ impl Session {
                     Some(error.map_or_else(|| "Your report was sent to the server's operator".into(), |e| format!("The report wasn't sent: {e}")));
             }
             // Answered above.
-            Event::Library { .. } | Event::Net { .. } => {}
+            Event::Library { .. } | Event::LibraryPublished { .. } | Event::Net { .. } => {}
         }
     }
 
@@ -301,12 +304,23 @@ impl Session {
             (Signal::CHAT, Some(_)) => {
                 live.chats.insert(peer, sig.text);
             }
+            (Signal::EMOTE, Some(name)) => {
+                let (Some((kind, page, x, y)), Some(uid)) = (sig.emote_of(), live.doc_uid) else { return };
+                let Some(emote) = crate::board::Emote::from_id(kind) else { return };
+                if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid && crate::board::is_board(&d.doc)) {
+                    crate::board::record_emote(ds, crate::board::EmoteBurst { emote, page, x, y, at: web_time::Instant::now(), by: Some(name) });
+                }
+            }
             (Signal::SPOTLIGHT, Some(name)) if sig.on() => {
                 // Theirs takes over from yours or anyone else's.
                 live.spotlight = Some(peer);
                 live.spotlighting = false;
                 live.follow = Some(peer);
                 live.followed = None;
+                // Their view takes over from an AI agent's in the same file.
+                if live.tab.is_some_and(|t| crate::agent::follows_in(self.agent_follow.as_ref(), t)) {
+                    self.agent_follow = None;
+                }
                 self.message = Some(format!("{name} is spotlighting: you follow their view (move it to stop)"));
             }
             (Signal::SPOTLIGHT, Some(name)) if live.spotlight == Some(peer) => {
@@ -371,6 +385,18 @@ impl Session {
             self.live.send(id, [ClientMsg::Signal(sig.clone())]);
         }
         Ok(sig.text)
+    }
+
+    /// Pass a `kind` emote at `(x, y)` on `page` on to the others in the active document's session.
+    /// False when nobody else gets it: no live session, a host without signals, or a tab that isn't
+    /// the session's document.
+    pub(crate) fn live_emote(&mut self, kind: &str, page: NodeId, x: f64, y: f64) -> bool {
+        if self.signal_blocker().is_some() || !self.live_shared() {
+            return false;
+        }
+        let Some(id) = self.live_mut().map(|l| l.id) else { return false };
+        self.live.send(id, [ClientMsg::Signal(Signal::emote(kind, page, x, y))]);
+        true
     }
 
     /// Start (`on`) or stop asking everyone to follow your view.

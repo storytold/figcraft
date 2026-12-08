@@ -170,7 +170,7 @@ fn load_any(
             }
             if let Some(r) = figcraft_format::rest::try_import_with(bytes, variables, images) {
                 let (mut doc, warnings) = r.map_err(|e| EngineError::Other(e.to_string()))?;
-                link_instances(&mut doc);
+                link_instances(&mut doc, false);
                 installed_fonts_first();
                 optical_size_follows_text_size(&mut doc);
                 return Ok((figcraft_format::Loaded { issues: warnings, ..doc.into() }, true, false));
@@ -199,7 +199,7 @@ fn load_sketch(bytes: &[u8], name: &str) -> Option<Result<figcraft_format::Loade
         match_font_families(&mut doc);
         platform_tracking(&mut doc);
         sketch_line_heights(&mut doc);
-        link_instances(&mut doc);
+        link_instances(&mut doc, false);
         reflow_overridden_text(&mut doc);
         figcraft_format::Loaded { issues: warnings, ..doc.into() }
     }))
@@ -486,7 +486,7 @@ pub(crate) fn load_fig(bytes: &[u8], name: &str) -> Option<Result<figcraft_forma
 pub(crate) fn load_fig_pasted(bytes: &[u8], name: &str) -> Option<Result<figcraft_format::Loaded>> {
     let r = figcraft_format::fig::try_import_pasted(bytes, name)?;
     Some(r.map_err(|e| EngineError::Other(e.to_string())).map(|(mut doc, warnings)| {
-        link_instances(&mut doc);
+        link_instances(&mut doc, true);
         installed_fonts_first();
         optical_size_follows_text_size(&mut doc);
         figcraft_format::Loaded { issues: warnings, ..doc.into() }
@@ -500,7 +500,8 @@ fn load_fig_with_budget(bytes: &[u8], name: &str, higher: bool) -> Option<Result
     let r = figcraft_format::fig::import_with_budget(bytes, name, higher);
     Some(r.map_err(|e| if e.retryable { EngineError::FigImportBudget(e.error.to_string()) } else { EngineError::Other(e.error.to_string()) }).map(
         |mut imported| {
-            link_instances(&mut imported.doc);
+            link_instances(&mut imported.doc, true);
+            crate::board::settle_imported(&mut imported.doc);
             installed_fonts_first();
             optical_size_follows_text_size(&mut imported.doc);
             (figcraft_format::Loaded { issues: imported.warnings, ..imported.doc.into() }, imported.retryable)
@@ -799,8 +800,10 @@ fn missing_penpot_font_warnings(doc: &Document, families: &[String]) -> Vec<Stri
 }
 
 /// Link imported instances to their mains (layer sources, overrides found by comparing values),
-/// innermost first so outer instances settle last.
-fn link_instances(doc: &mut Document) {
+/// innermost first so outer instances settle last. `fig`: the document is a `.fig` file's, whose
+/// instance layers carry their mains' property bindings unless the file removed them (see
+/// [`keep_unbound_edits`]).
+fn link_instances(doc: &mut Document, fig: bool) {
     crate::cmd::styles::unfold_imported_bound_alpha(doc);
     crate::style_vars::after_load(doc);
     crate::cmd::styles::apply_paint_bindings_on_load(doc);
@@ -809,10 +812,31 @@ fn link_instances(doc: &mut Document) {
     insts.sort_by_key(|a| std::cmp::Reverse(a.0));
     // Rebasing leaves the mains alone, so each main's layer paths are worked out once.
     let mut mains = crate::components::MainPaths::new();
-    for (_, i) in insts {
+    for &(_, i) in &insts {
         crate::components::rebase_instance_with(doc, i, &mut mains);
     }
+    if fig {
+        keep_unbound_edits(doc, insts.iter().map(|(_, i)| *i));
+    }
     crate::cmd::styles::apply_prop_bindings_on_load(doc);
+}
+
+/// A `.fig` instance's layer the file doesn't bind to the property its main layer's text or
+/// visibility follows shows a value of its own (an edit kept over the property's, #2045): that
+/// field is an override, so the property doesn't replace it when the instance is rebuilt. Only a
+/// `.fig` file says so by leaving the binding out: its instance layers inherit their mains'
+/// bindings unless an override removes them, while other formats may simply not list them.
+fn keep_unbound_edits(doc: &mut Document, insts: impl Iterator<Item = NodeId>) {
+    let layers: BTreeSet<NodeId> = insts.flat_map(|i| doc.subtree(i).into_iter().skip(1)).collect();
+    for id in layers {
+        let Some(n) = doc.node(id) else { continue };
+        let Some(m) = n.source.and_then(|s| doc.node(s)) else { continue };
+        let unbound: Vec<String> =
+            m.prop_refs.keys().filter(|f| matches!(f.as_str(), "characters" | "visible") && !n.prop_refs.contains_key(*f)).cloned().collect();
+        if let Some(n) = doc.node_mut(id).filter(|_| !unbound.is_empty()) {
+            n.overrides.extend(unbound);
+        }
+    }
 }
 
 /// Largest image file read for a REST API file JSON import.

@@ -76,6 +76,18 @@ pub enum BoardItem {
     /// A card for a web page: a frame holding the page's picture (when it has one), title and
     /// site, laid out top to bottom.
     Link { url: String },
+    /// A strip of washi tape: a see-through frame holding its zigzag-ended outline and its print
+    /// (vectors), turned to run from where it was started to where it was ended.
+    Tape {
+        #[serde(default)]
+        pattern: crate::TapePattern,
+        /// Its outline and print vectors (a plain strip has no print): what recolouring paints,
+        /// whatever they are named and whatever else is put inside.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outline: Option<NodeId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        print: Option<NodeId>,
+    },
 }
 
 impl BoardItem {
@@ -92,6 +104,7 @@ impl BoardItem {
                 | BoardItem::MindNode
                 | BoardItem::CodeBlock { .. }
                 | BoardItem::Link { .. }
+                | BoardItem::Tape { .. }
         )
     }
 
@@ -111,10 +124,14 @@ impl BoardItem {
         }
     }
 
-    /// Point the layers this object refers to (a connector's ends, a label's connector) at their
-    /// copies in `map`; the others stay.
+    /// Point the layers this object refers to (a connector's ends, a label's connector, the object
+    /// a stamp sits on) at their copies in `map`; a connector's or label's others stay, and a stamp
+    /// whose object wasn't copied sits on nothing (its object isn't among the copies).
     pub fn remap(&mut self, map: &std::collections::BTreeMap<NodeId, NodeId>) {
         match self {
+            BoardItem::Stamp { on, .. } => {
+                *on = on.and_then(|o| map.get(&o).copied());
+            }
             BoardItem::Connector(c) => {
                 for end in [&mut c.from, &mut c.to] {
                     if let End::Node { node, .. } = end
@@ -127,6 +144,13 @@ impl BoardItem {
             BoardItem::Label { connector } => {
                 if let Some(m) = map.get(connector) {
                     *connector = *m;
+                }
+            }
+            BoardItem::Tape { outline, print, .. } => {
+                for part in [outline, print].into_iter().flatten() {
+                    if let Some(m) = map.get(part) {
+                        *part = *m;
+                    }
                 }
             }
             _ => {}
@@ -145,6 +169,7 @@ impl BoardItem {
             BoardItem::MindNode => "mindNode",
             BoardItem::CodeBlock { .. } => "codeBlock",
             BoardItem::Link { .. } => "link",
+            BoardItem::Tape { .. } => "tape",
         }
     }
 }
@@ -576,6 +601,129 @@ pub struct MarkPart {
 
 /// A stamp badge's size.
 pub const STAMP_SIZE: f64 = 40.0;
+
+/// The object a stamp at `p` among `parent`'s layers sits on: the topmost child of `parent` whose
+/// box holds `p`, other than stamps, connectors and their labels, ink and `except`.
+pub fn stamp_target(doc: &crate::Document, parent: NodeId, p: Point, except: Option<NodeId>) -> Option<NodeId> {
+    let top = doc.node(parent)?.children.clone();
+    top.into_iter().rev().filter(|c| Some(*c) != except).find(|c| stamp_takes(doc, *c) && doc.world_bounds(*c).is_some_and(|b| b.contains(p)))
+}
+
+/// What stamp `stamp` sits on with its middle at `p`, wherever it is: in a sticky or shape, that
+/// object when `p` is on it; else the topmost layer beside it there ([`stamp_target`] among its
+/// parent's layers: the page's, or a section's or frame's for one inside it). The importer, a
+/// stamp let go after a move and the outline while it is dragged all decide by this.
+pub fn stamp_target_of(doc: &crate::Document, stamp: NodeId, p: Point) -> Option<NodeId> {
+    let parent = doc.node(stamp)?.parent?;
+    if stamp_holder(doc, parent) {
+        return doc.world_bounds(parent).is_some_and(|b| b.contains(p)).then_some(parent);
+    }
+    stamp_target(doc, parent, p, Some(stamp))
+}
+
+/// Whether a stamp inside layer `parent` sits on it: a sticky or shape holds the stamps in it.
+pub fn stamp_holder(doc: &crate::Document, parent: NodeId) -> bool {
+    doc.node(parent).and_then(|p| p.board.as_ref()).is_some_and(|b| matches!(b, BoardItem::Sticky { .. } | BoardItem::Shape { .. }))
+}
+
+/// Whether layer `id` is one a stamp may sit on: visible, and not a stamp, connector, label or ink.
+fn stamp_takes(doc: &crate::Document, id: NodeId) -> bool {
+    doc.node(id).is_some_and(|n| {
+        n.visible && !matches!(n.board, Some(BoardItem::Stamp { .. } | BoardItem::Connector(_) | BoardItem::Label { .. } | BoardItem::Ink))
+    })
+}
+
+/// What [`stamp_target`] looks through among one parent's layers, with their boxes on the page,
+/// worked out once for many stamps beside one another and filed by place: each box goes in the
+/// cells of a grid over them all that it covers, or, covering more than [`StampTargets::SPREAD`]
+/// cells, in a list looked at for every point. A point then looks only at its cell's boxes and that
+/// list, and takes the topmost that holds it, as [`stamp_target`] does.
+pub struct StampTargets {
+    /// The layers, topmost first, and their boxes.
+    targets: Vec<(NodeId, Rect)>,
+    /// Per grid cell, row by row, the indices into `targets` of the boxes covering it, in order.
+    cells: Vec<Vec<u32>>,
+    /// The boxes covering too many cells to file, in order.
+    wide: Vec<u32>,
+    /// The grid's top left corner, a cell's size and how many cells a side.
+    origin: Point,
+    cell: (f64, f64),
+    side: usize,
+}
+
+impl StampTargets {
+    /// Most cells one box is filed in.
+    pub const SPREAD: usize = 64;
+    /// Most cells the grid has a side.
+    const MAX_SIDE: usize = 256;
+
+    /// The layers of `parent` a stamp may sit on.
+    pub fn new(doc: &crate::Document, parent: NodeId) -> StampTargets {
+        let targets: Vec<(NodeId, Rect)> = doc
+            .node(parent)
+            .map(|p| p.children.iter().rev().filter(|c| stamp_takes(doc, **c)).filter_map(|c| Some((*c, doc.world_bounds(*c)?))).collect())
+            .unwrap_or_default();
+        let all = targets.iter().map(|t| t.1).reduce(|a, b| a.union(b)).filter(|r| r.width().is_finite() && r.height().is_finite());
+        let side = (targets.len() as f64).sqrt().ceil().clamp(1.0, Self::MAX_SIDE as f64) as usize;
+        let mut index = StampTargets { targets, cells: vec![Vec::new(); side * side], wide: Vec::new(), origin: Point::ZERO, cell: (1.0, 1.0), side };
+        let Some(all) = all else {
+            index.wide = (0..index.targets.len() as u32).collect();
+            return index;
+        };
+        index.origin = Point::new(all.x0, all.y0);
+        index.cell = ((all.width() / side as f64).max(f64::MIN_POSITIVE), (all.height() / side as f64).max(f64::MIN_POSITIVE));
+        for (i, (_, b)) in index.targets.iter().enumerate() {
+            let (c0, r0) = index.slot(Point::new(b.x0, b.y0));
+            let (c1, r1) = index.slot(Point::new(b.x1, b.y1));
+            if (c1 - c0 + 1) * (r1 - r0 + 1) > Self::SPREAD {
+                index.wide.push(i as u32);
+                continue;
+            }
+            for r in r0..=r1 {
+                for c in c0..=c1 {
+                    index.cells[r * side + c].push(i as u32);
+                }
+            }
+        }
+        index
+    }
+
+    /// The grid cell (column, row) `p` falls in, the edge cells taking what is beyond them.
+    fn slot(&self, p: Point) -> (usize, usize) {
+        let at = |v: f64, from: f64, size: f64| {
+            let i = ((v - from) / size).floor();
+            if i.is_nan() { 0 } else { i.clamp(0.0, (self.side - 1) as f64) as usize }
+        };
+        (at(p.x, self.origin.x, self.cell.0), at(p.y, self.origin.y, self.cell.1))
+    }
+
+    /// The topmost layer whose box holds `p`, looking at no more than `budget` boxes (it counts
+    /// down): `None` when the budget ran out before the answer was known.
+    pub fn find(&self, p: Point, budget: &mut usize) -> Option<Option<NodeId>> {
+        let (c, r) = self.slot(p);
+        let mut first = |list: &[u32]| -> Option<Option<u32>> {
+            for i in list {
+                *budget = budget.checked_sub(1)?;
+                if self.targets[*i as usize].1.contains(p) {
+                    return Some(Some(*i));
+                }
+            }
+            Some(None)
+        };
+        let filed = first(&self.cells[r * self.side + c])?;
+        let wide = first(&self.wide)?;
+        Some([filed, wide].into_iter().flatten().min().map(|i| self.targets[i as usize].0))
+    }
+}
+
+/// A board table's look: the colour of its outline and lines, its first row's tint, the line's
+/// weight, the room around a cell's text ([top, right, bottom, left]) and the least a cell is wide
+/// or tall.
+pub const TABLE_GRID: Color = Color::from_rgb8_const(0xCF, 0xCB, 0xC4);
+pub const TABLE_HEADER: Color = Color::from_rgb8_const(0xF1, 0xEF, 0xEB);
+pub const TABLE_LINE_W: f64 = 1.0;
+pub const TABLE_CELL_PAD: [f64; 4] = [10.0, 12.0, 10.0, 12.0];
+pub const TABLE_MIN_CELL: f64 = 40.0;
 
 impl Stamp {
     pub const ALL: [Stamp; 6] = [Stamp::ThumbsUp, Stamp::Heart, Stamp::PlusOne, Stamp::Star, Stamp::Question, Stamp::Check];

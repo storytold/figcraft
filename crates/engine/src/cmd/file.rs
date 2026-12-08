@@ -161,7 +161,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "file.exportPrototypeHtml",
             "Export prototype as HTML",
-            "{path?, page? (page id, default the current page)}  one self-contained HTML file that plays the page's prototype in any browser, offline: every visible top-level frame as an image (starting at the first flow, else the first frame), click interactions that navigate, go back or open a web link as links; a navigate link plays its transition (dissolve, move in/out, push, slide in/out with their direction, duration and easing; smart animate as a dissolve) and going back plays it reversed; returns {frames, warnings (what was left out: other triggers, overlays, scrolling, variables, smart animate played as dissolve)} and base64 `data` without a path",
+            "{path?, page? (page id, default the current page)}  one self-contained HTML file that plays the page's prototype in any browser, offline: every visible top-level frame as an image (starting at the first flow, else the first frame), click interactions that navigate, go back or open a web link as links, and After delay ones that do the same once their screen has shown for the delay (screens change instantly); a navigate link plays its transition (dissolve, move in/out, push, slide in/out with their direction, duration and easing; smart animate as a dissolve) and going back plays it reversed; returns {frames, warnings (what was left out: other triggers, delays on mouse triggers, overlays, scrolling, variables, smart animate played as dissolve)} and base64 `data` without a path",
             false,
             export_prototype_html
         ),
@@ -313,7 +313,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "version.autosave",
             "Autosave version",
-            "{}  save an automatic checkpoint when the document has unsaved changes since the last version (with `pref.autoSave` on: changes made since it was opened); the app does this every 30 minutes; keeps the newest 20 autosaves → {saved, version?}",
+            "{}  save an automatic checkpoint when the document has unsaved changes since the last version (with `pref.autoSave` on: changes made since it was opened); the app does this every 30 minutes; keeps the newest 20 autosaves; deferred while a vector edit click that added a point may still be a double-click's first → {saved, version?, deferred?}",
             false,
             autosave
         ),

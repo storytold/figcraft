@@ -393,6 +393,19 @@ impl Gradient {
         self.width = (self.from.0 - dy / w, self.from.1 + dx / h);
     }
 
+    /// Turn the gradient 90° clockwise in place: about the middle of its axis for a linear
+    /// gradient, about its centre (`from`) for the others, so it rotates rather than shifts.
+    pub fn rotate_90(&mut self) {
+        let (cx, cy) = match self.kind {
+            GradientKind::Linear => ((self.from.0 + self.to.0) / 2.0, (self.from.1 + self.to.1) / 2.0),
+            _ => self.from,
+        };
+        let rot = |(x, y): (f64, f64)| (cx - (y - cy), cy + (x - cx));
+        self.from = rot(self.from);
+        self.to = rot(self.to);
+        self.width = rot(self.width);
+    }
+
     /// Stops sorted by position with NaNs removed; at least one stop.
     pub fn sorted_stops(&self) -> Vec<ColorStop> {
         let mut s: Vec<ColorStop> = self
@@ -520,6 +533,53 @@ pub struct ImagePaint {
     pub crop: Option<[f64; 6]>,
     #[serde(default)]
     pub filters: ImageFilters,
+    /// How a video fill plays in a presented prototype (still images ignore it).
+    #[serde(default, skip_serializing_if = "VideoPlayback::is_default")]
+    pub video: VideoPlayback,
+}
+
+/// A video fill's playback options in a presented prototype. Saved; the playhead isn't.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VideoPlayback {
+    /// Plays from when its frame shows (else it shows its first frame until an action plays it).
+    #[serde(default = "yes")]
+    pub autoplay: bool,
+    /// Starts over at its end (else it stops on its last frame).
+    #[serde(default = "yes", rename = "loop")]
+    pub looping: bool,
+    /// Kept as set, but FigCraft plays videos without sound either way.
+    #[serde(default = "yes")]
+    pub muted: bool,
+    /// Where the presenter's own copy has the video, after an action played, paused or skipped it.
+    #[serde(skip)]
+    pub playhead: Option<Playhead>,
+}
+
+impl Default for VideoPlayback {
+    fn default() -> Self {
+        Self { autoplay: true, looping: true, muted: true, playhead: None }
+    }
+}
+
+impl VideoPlayback {
+    fn is_default(&self) -> bool {
+        self.autoplay && self.looping && self.muted
+    }
+}
+
+/// Where a video is: playing `offset` seconds ahead of the presenter's clock, or held `offset`
+/// seconds in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Playhead {
+    pub offset: f64,
+    pub playing: bool,
+}
+
+impl Playhead {
+    /// Seconds into the video at clock `t` (not wrapped or clamped to its length).
+    pub fn time(self, t: f64) -> f64 {
+        if self.playing { t + self.offset } else { self.offset }
+    }
 }
 
 impl ImagePaint {
@@ -731,6 +791,7 @@ impl Paint {
                 rotation: 0,
                 crop: None,
                 filters: ImageFilters::default(),
+                video: VideoPlayback::default(),
             }),
             opacity: 1.0,
             visible: true,

@@ -59,6 +59,7 @@ use crate::params::{get, num, req_string, string};
 use crate::tools::ToolId;
 use crate::{DocState, EngineError, Result, Session, TextEdit, ViewState, bad, spec};
 
+mod branch_versions;
 mod branches;
 mod events;
 mod host;
@@ -148,6 +149,10 @@ pub struct Live {
     pub shared_branches: bool,
     /// Synced replicas of each shared branch on this client.
     branch_replicas: BTreeMap<String, branches::SyncedBranch>,
+    /// The server syncs shared branches' version histories (it said so after the welcome).
+    pub shared_versions: bool,
+    /// What this client knows of each shared branch's history on the server.
+    branch_histories: BTreeMap<String, branch_versions::KnownHistory>,
     /// Shared-branch merges waiting for their main `ClientMsg::Changes` batch (`batch_id`) to be
     /// accepted by the server before marking the branch `Merged` (`batch_id` -> `branch_id`).
     pending_merges: BTreeMap<u64, String>,
@@ -350,6 +355,9 @@ pub struct Lives {
     /// Recovery copies of your online files waiting for their file to arrive from its server
     /// (`collab.recoverFile`).
     pub(crate) recovering: Vec<crate::online::Recovering>,
+    /// Team library fetches a server's notice asked for that waited for an earlier check to finish
+    /// (sent from [`Session::live_poll`]).
+    pub(crate) library_notices: Vec<(String, LibraryReq)>,
 }
 
 impl Lives {

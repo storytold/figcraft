@@ -66,6 +66,7 @@ impl FigApp {
             control_input_queued: false,
             control_input_roots: None,
             applied_roots: None,
+            synthetic_tails: Vec::new(),
             applied_frame: None,
             clock: FrameClock::default(),
             capture: crate::control::CaptureState::default(),
@@ -204,7 +205,7 @@ impl FigApp {
             | std::mem::take(&mut self.session.live.unsaved)
             | std::mem::take(&mut self.session.prefs_unsaved)
         {
-            self.services.save_prefs(&self.session.prefs);
+            self.save_prefs();
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -269,6 +270,8 @@ impl FigApp {
         tabs::relink_presents(self);
         // A window that only presents has no tabs to go to (crate::view_only).
         let view_only = self.ui.view_only.is_some();
+        // A presentation in a window of its own plays on whatever this window shows.
+        present::show_window(self, &ctx);
         if !view_only {
             tabs::tab_bar(self, ui);
         }
@@ -471,7 +474,7 @@ impl FigApp {
         // Kept once the drag is over (not on every pointer move).
         if self.panels_unsaved && !ctx.input(|i| i.pointer.any_down()) {
             self.panels_unsaved = false;
-            self.services.save_prefs(&self.session.prefs);
+            self.save_prefs();
         }
         // Before the shortcuts: keys the hovered pane's prototype uses don't reach the editor, and
         // the arrows step through comment threads with the Comment tool.
@@ -511,6 +514,7 @@ impl FigApp {
         // changed), from the window with its file.
         let windows = &self.windows;
         self.session.live_sync_in(|uid| uid.map_or(0, |u| windows.of(u)) == windows.current);
+        crate::live::agent::follow_check(self);
         if self.session.live_backlog() {
             ctx.request_repaint();
         }
