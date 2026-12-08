@@ -47,9 +47,11 @@ const s=parseFloat(getComputedStyle(t.querySelector('.m')).transitionDuration)||
 
 /// Key/gamepad links: a key pressed (not held) with exactly the modifiers its trigger names clicks
 /// the shown screen's hidden link for it (`data-key`, see [`key_of`]). Keys go by the character
-/// typed and by their place (`KeyK`, `Digit1`), so Shift+1 and Alt+K on a Mac still name 1 and K.
-const KEY_SCRIPT: &str = "addEventListener('keydown',e=>{if(e.repeat||e.isComposing)return;const m=(e.ctrlKey?'ctrl+':'')+(e.altKey?'alt+':'')+(e.shiftKey?'shift+':'')+(e.metaKey?'cmd+':''),s=shown();\
-if(s)for(const k of[e.key===' '?'space':e.key,e.code.replace(/^(Key|Digit)/,'')]){const a=s.querySelector(`a[data-key=\"${CSS.escape(m+k.toLowerCase())}\"]`);if(a){e.preventDefault();a.click();return}}});";
+/// typed and by their place (`KeyK`, `Digit1`, `BracketLeft` as `[`), so Shift+1 and Alt+K on a
+/// Mac still name 1 and K.
+const KEY_SCRIPT: &str = "const C={BracketLeft:'[',BracketRight:']',Equal:'=',Minus:'-',Semicolon:';',Quote:\"'\",Comma:',',Period:'.',Slash:'/',Backslash:'\\\\',Backquote:'`'};\
+addEventListener('keydown',e=>{if(e.repeat||e.isComposing)return;const m=(e.ctrlKey?'ctrl+':'')+(e.altKey?'alt+':'')+(e.shiftKey?'shift+':'')+(e.metaKey?'cmd+':''),s=shown();\
+if(s)for(const k of[e.key===' '?'space':e.key,C[e.code]||e.code.replace(/^(Key|Digit)/,'')]){const a=s.querySelector(`a[data-key=\"${CSS.escape(m+k.toLowerCase())}\"]`);if(a){e.preventDefault();a.click();return}}});";
 
 /// Controller buttons, only in pages that use them: once a standard-mapped controller connects,
 /// its buttons are read every frame; a button that goes down while the page has the focus clicks
@@ -173,6 +175,12 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
                 if !keys.insert(key.clone()) {
                     continue;
                 }
+                if !heard(&key) {
+                    if let Trigger::KeyPress { key } = &it.trigger {
+                        left_out.insert(format!("the \u{201c}{}\u{201d} key (browsers don't report it)", key.trim()));
+                    }
+                    continue;
+                }
                 let mut link = None;
                 add_links(&doc, it, &index, &mut left_out, &mut link, "a key's links after its first");
                 if let Some(link) = link {
@@ -260,12 +268,66 @@ fn anchor(link: &Link, motions: &mut Vec<(String, String)>, attrs: &str) -> Stri
 }
 
 /// The name the page's script knows a key trigger's key by: its modifiers in a fixed order and the
-/// key's own name (aliases such as `Right` as `ArrowRight`), lower case: `shift+k`, `space`,
+/// key as a browser names it (aliases such as `Right` as `ArrowRight`, the editor's punctuation
+/// names such as `OpenBracket` as the character `[`), lower case: `shift+k`, `space`, `ctrl+[`,
 /// `gamepad a`. None for other triggers and a trigger without a key (it never fires).
 fn key_of(t: &Trigger) -> Option<String> {
     let Trigger::KeyPress { key } = t else { return None };
     let (mods, k) = KeyMods::split(key);
-    (!k.is_empty()).then(|| mods.combo(key_alias(k).unwrap_or(k)).to_lowercase())
+    (!k.is_empty()).then(|| mods.combo(browser_key(k)).to_lowercase())
+}
+
+/// A key's name as a browser's key events give it: a punctuation key as its character.
+fn browser_key(k: &str) -> &str {
+    match k.to_ascii_lowercase().as_str() {
+        "plus" => "+",
+        "minus" => "-",
+        "equals" => "=",
+        "openbracket" => "[",
+        "closebracket" => "]",
+        "opencurlybracket" => "{",
+        "closecurlybracket" => "}",
+        "backslash" => "\\",
+        "pipe" => "|",
+        "slash" => "/",
+        "questionmark" => "?",
+        "exclamationmark" => "!",
+        "colon" => ":",
+        "semicolon" => ";",
+        "comma" => ",",
+        "period" => ".",
+        "quote" => "'",
+        "backtick" => "`",
+        _ => key_alias(k).unwrap_or(k),
+    }
+}
+
+/// Whether the page's script can hear the key `name` (a [`key_of`] name): a character, a key the
+/// browser names as the editor does, or a controller button.
+fn heard(name: &str) -> bool {
+    const NAMED: [&str; 16] = [
+        "space",
+        "enter",
+        "escape",
+        "tab",
+        "backspace",
+        "delete",
+        "insert",
+        "home",
+        "end",
+        "pageup",
+        "pagedown",
+        "arrowleft",
+        "arrowright",
+        "arrowup",
+        "arrowdown",
+        "contextmenu",
+    ];
+    let k = KeyMods::split(name).1;
+    k.chars().count() == 1
+        || NAMED.contains(&k)
+        || k.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()).is_some_and(|n| (1..=24).contains(&n))
+        || GAMEPAD_BUTTONS.iter().any(|b| b.eq_ignore_ascii_case(name))
 }
 
 /// The link a hotspot's click makes: its first click interaction's first navigate, back or open
