@@ -188,6 +188,8 @@ pub struct Session {
     pub agent: Option<String>,
     /// Where an attached AI agent last worked ([`Session::agent_presence_at`]): display only.
     pub agent_presence: Option<agent::AgentPresence>,
+    /// The view follows that agent (`agent.follow`, [`Session::agent_following`]).
+    pub(crate) agent_follow: Option<agent::AgentFollow>,
 }
 
 impl Default for Session {
@@ -275,6 +277,8 @@ mod board_mindmap_fold_tests;
 #[cfg(test)]
 mod board_mindmap_outline_tests;
 #[cfg(test)]
+mod board_mindmap_paste_tests;
+#[cfg(test)]
 mod board_mindmap_sides_tests;
 #[cfg(test)]
 mod board_mindmap_tests;
@@ -356,6 +360,8 @@ mod custom_keys_tests;
 mod dark_page_text_tests;
 #[cfg(test)]
 mod dash_cap_tests;
+#[cfg(test)]
+mod dash_point_styles_tests;
 #[cfg(test)]
 mod datafill_tests;
 #[cfg(test)]

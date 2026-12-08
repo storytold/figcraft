@@ -249,12 +249,16 @@ pub(crate) fn write_versions<W: Write + Seek>(
 /// Every member of a `.figcraft` archive except the ZIP trailer, in the one order both the
 /// in-memory and the streaming file save use: document, each image once (whether the document,
 /// a version or a branch uses it), thumbnail, versions, branches, published library.
+///
+/// With `beside`, the images whose keys are content hashes are not written: each goes into
+/// `beside` under its member name, to be kept outside the archive (see [`crate::images_beside`]).
 pub(crate) fn write_archive<W: Write + Seek>(
     z: &mut ZipWriter<W>,
     doc: &Document,
     thumbnail_png: Option<&[u8]>,
     versions: &[Version],
     branches: &[Branch],
+    mut beside: Option<&mut BTreeMap<String, ImageData>>,
 ) -> Result<(), FormatError> {
     let compact = crate::compact::CompactDocument::new(doc);
     let allow_compact = compact.is_compact();
@@ -263,7 +267,7 @@ pub(crate) fn write_archive<W: Write + Seek>(
     let branch_images = branches.iter().flat_map(|b| [&b.base.images, &b.head.images].into_iter().chain(b.versions.iter().map(Version::images)));
     for (hash, img) in std::iter::once(&doc.images).chain(versions.iter().map(Version::images)).chain(branch_images).flatten() {
         if written.insert(hash.clone()) {
-            write_image_stream(z, &format!("images/{hash}"), img)?;
+            write_image_or_keep(z, format!("images/{hash}"), hash, img, beside.as_deref_mut())?;
         }
     }
     if let Some(t) = thumbnail_png {
@@ -299,15 +303,34 @@ pub(crate) fn write_archive<W: Write + Seek>(
         write_deflated_bytes(z, BRANCH_INDEX, &branch_bytes)?;
     }
     if let Some(lib) = &doc.published {
-        write_library(z, lib, &written)?;
+        write_library(z, lib, &written, beside)?;
     }
     Ok(())
+}
+
+/// Write image `img` (key `hash`) as member `name`, or keep it in `beside` when given and the
+/// key is a content hash.
+fn write_image_or_keep<W: Write + Seek>(
+    z: &mut ZipWriter<W>,
+    name: String,
+    hash: &str,
+    img: &ImageData,
+    beside: Option<&mut BTreeMap<String, ImageData>>,
+) -> Result<(), FormatError> {
+    match beside {
+        Some(kept) if ImageData::claims_content_hash(hash) => {
+            kept.insert(name, img.clone());
+            Ok(())
+        }
+        _ => write_image_stream(z, &name, img),
+    }
 }
 
 pub(crate) fn write_library<W: Write + Seek>(
     writer: &mut ZipWriter<W>,
     lib: &PublishedLibrary,
     written: &BTreeSet<String>,
+    mut beside: Option<&mut BTreeMap<String, ImageData>>,
 ) -> Result<(), FormatError> {
     let manifest_bytes = craft_figcraft_format::library::write_manifest(&library::to_native_manifest(&lib.manifest)).map_err(io_err)?;
     write_deflated_bytes(writer, craft_figcraft_format::library::MANIFEST, &manifest_bytes)?;
@@ -317,7 +340,7 @@ pub(crate) fn write_library<W: Write + Seek>(
             continue;
         }
         let member = format!("{}{hash}", craft_figcraft_format::library::IMAGES_PREFIX);
-        write_image_stream(writer, &member, img)?;
+        write_image_or_keep(writer, member, hash, img, beside.as_deref_mut())?;
     }
     Ok(())
 }

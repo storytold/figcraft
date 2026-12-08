@@ -105,8 +105,8 @@ pub use items::{CONNECTED_GAP, connected_place};
 pub use items::{STICKY_TEXT_SIZE, edit_text, owner_of_text, text_of};
 use items::{add_connected, ink_cmd, next_sticky, shape_cmd, stamp_cmd, sticky_cmd};
 pub use mindmap::{
-    MindFold, MindSides, OutlineRow, OutlineStep, mind_child_sides, mind_fold, mind_folded_nodes, mind_node_target, mind_outline, mind_sibling,
-    mind_sides, outline_drop, outline_step,
+    MIND_MAX_PASTED, MindFold, MindSides, OutlineRow, OutlineStep, mind_child_sides, mind_fold, mind_folded_nodes, mind_node_target, mind_outline,
+    mind_sibling, mind_sides, outline_drop, outline_step, pasted_topics,
 };
 pub(crate) use mindmap::{set_visible, settle_mind_maps};
 pub(crate) use reshape::path_handle_at;
@@ -340,6 +340,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "{id? (a mind map node with nodes under it; default the selected or edited one), folded? (default: the other way)} → {id, folded, count (the nodes under it)}  folded, its branches and every node under them are hidden and the map lays itself out without them (the outline still lists them); unfolded, they show again; a child added under a folded node, or a node moved there, opens it",
             true,
             mindmap::mind_map_fold
+        ),
+        spec!(
+            "board.mindMapPaste",
+            "Paste topics",
+            "{id? (a mind map node; default the selected or edited one), text (one topic a line: a tab or two spaces more than the line above hangs it under that line; leading -, *, • and 1. markers and blank lines are dropped; at least two topics, at most 200, none deeper than 64 levels below the map's first node, none longer than 500 characters), relation?: child|sibling (default sibling while typing in that node, else child; the first node takes children)} → {ids, more (lines past the 200th were left out)}  the topics in order as the node's last children (on a first node with children on both sides, all on its left after them, last in outline order) or right after it, through board.mindMapAdd, one undo step; selects them",
+            false,
+            mindmap::mind_map_paste
         ),
         spec!(
             "board.codeBlock",

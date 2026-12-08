@@ -140,6 +140,8 @@ mod component_swap_default_tests;
 #[cfg(test)]
 mod component_swap_search_tests;
 #[cfg(test)]
+mod constraints_square_tests;
+#[cfg(test)]
 mod context_menu_locked_tests;
 #[cfg(test)]
 mod context_menu_tests;
@@ -191,6 +193,8 @@ mod frame_new_from_selection_tests;
 mod gap_handle_tests;
 #[cfg(test)]
 mod glass_drag_tests;
+#[cfg(test)]
+mod go_to_main_shortcut_tests;
 #[cfg(test)]
 mod gradient_shorthand_tests;
 #[cfg(test)]
@@ -279,6 +283,8 @@ mod menu_overflow_tests;
 mod menu_scroll_tests;
 #[cfg(test)]
 mod mind_map_handle_ui_tests;
+#[cfg(test)]
+mod mind_paste_tests;
 #[cfg(test)]
 mod mirror_tests;
 #[cfg(test)]

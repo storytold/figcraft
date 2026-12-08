@@ -915,7 +915,7 @@ fn instance_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, n: &Node) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let more = icons::button(ui, Icon::Dots, 24.0, false, tr("More instance actions"));
             menu_popup(&more).width(220.0).show(|ui| {
-                if !missing && menu_item(ui, tr("Go to main component"), "") {
+                if !missing && menu_item(ui, tr("Go to main component"), crate::shortcuts::shortcut("component.goToMain").unwrap_or("")) {
                     app.run("component.goToMain", json!({"id": id}));
                     ui.close();
                 }
@@ -956,7 +956,7 @@ fn instance_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, n: &Node) {
             if icons::button(ui, Icon::Component, 24.0, false, tr("Restore main component")).clicked() {
                 app.run("component.restoreMain", json!({"id": id}));
             }
-        } else if icons::button(ui, Icon::Component, 24.0, false, tr("Go to main component")).clicked() {
+        } else if icons::button(ui, Icon::Component, 24.0, false, crate::shortcuts::tip(tr("Go to main component"), "component.goToMain")).clicked() {
             app.run("component.goToMain", json!({"id": id}));
         }
     });
