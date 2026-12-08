@@ -6,10 +6,12 @@
 //! nodes all sit in one parent FigCraft's own: each node a mind map node, a frame hugging its text
 //! (its characters and colour kept, in FigCraft's node text), and each branch a board connector from
 //! the parent to the child (`branch`), growing the way the first node's children lie from it: right,
-//! left, both sides, or down as an org chart when they are all below it. The file's connectors
-//! between a parent and its child give way to those branches. The nodes are put in their order
-//! about where FigCraft's layout puts them; the editor lays the map out exactly when the file opens.
-//! A map that can't be read (a broken tree, a node without a text or turned, nodes in different
+//! left, both sides, or down as an org chart when they are all below it. For each link, the first
+//! unlabelled connector the file draws from the parent to the child gives way to its branch; any
+//! other connector between them (labelled, the other way round, one more) stays, with a note. The
+//! nodes are put in their order about where FigCraft's layout puts them; the editor lays the map out
+//! exactly when the file opens. A map that can't be read (a broken tree, a node that is its own
+//! parent, a node without a text or turned, a node holding more than its text, nodes in different
 //! parents, past the layer limit) keeps its layers, with a note.
 
 use std::collections::{HashMap, HashSet};
@@ -74,8 +76,9 @@ fn diagram_parent(node: &Kv) -> Option<(String, String)> {
     Some((parent, position))
 }
 
-/// The maps of `changes`, how many nodes hang from no map (their tree loops or names a parent that
-/// isn't in the file), and how many maps are too large or too deep to lay out.
+/// The maps of `changes`, how many nodes hang from no map (their tree loops, names a parent that
+/// isn't in the file, or a node names itself as its parent), and how many maps are too large or too
+/// deep to lay out.
 fn read_maps(changes: &[Kv]) -> (Vec<Map>, usize, usize) {
     let mut index = HashMap::new();
     let mut kids: HashMap<String, Vec<(String, usize, String)>> = HashMap::new();
@@ -83,14 +86,15 @@ fn read_maps(changes: &[Kv]) -> (Vec<Map>, usize, usize) {
     for (i, node) in changes.iter().enumerate() {
         let Some(id) = node.get("guid").and_then(origin) else { continue };
         index.entry(id.clone()).or_insert(i);
-        if let Some((parent, position)) = diagram_parent(node).filter(|(p, _)| *p != id)
-            && named.insert(id.clone())
-        {
+        let Some((parent, position)) = diagram_parent(node) else { continue };
+        // A node that is its own parent is no first node: it and everything under it hang from
+        // nothing, and keep their layers.
+        if named.insert(id.clone()) && parent != id {
             kids.entry(parent).or_default().push((position, i, id));
         }
     }
     if kids.is_empty() {
-        return (Vec::new(), 0, 0);
+        return (Vec::new(), named.len(), 0);
     }
     for list in kids.values_mut() {
         list.sort();
@@ -127,23 +131,60 @@ fn read_maps(changes: &[Kv]) -> (Vec<Map>, usize, usize) {
     (maps, named.len().saturating_sub(reached), big)
 }
 
-/// The file's connectors by the two layers they join (either way round).
-fn connectors_between(changes: &[Kv]) -> HashMap<(String, String), Vec<String>> {
+/// The file's connectors that may be a branch, by the layers they run from and to: those without a
+/// label, in the file's order. A labelled one is a connector of its own.
+fn branch_lines(changes: &[Kv]) -> HashMap<(String, String), Vec<String>> {
     let mut out: HashMap<(String, String), Vec<String>> = HashMap::new();
     for node in changes {
         if node.get("type").and_then(Kv::str) != Some("CONNECTOR") {
             continue;
         }
+        let labelled = node.get("textData").and_then(|t| t.get("characters")).and_then(Kv::str).is_some_and(|t| !t.trim().is_empty());
         let end = |key: &str| node.get(key)?.get("endpointNodeID").and_then(origin);
-        if let (Some(id), Some(a), Some(b)) = (node.get("guid").and_then(origin), end("connectorStart"), end("connectorEnd")) {
-            out.entry(pair(a, b)).or_default().push(id);
+        if let (false, Some(id), Some(a), Some(b)) = (labelled, node.get("guid").and_then(origin), end("connectorStart"), end("connectorEnd")) {
+            out.entry((a, b)).or_default().push(id);
         }
     }
     out
 }
 
-fn pair(a: String, b: String) -> (String, String) {
-    if a <= b { (a, b) } else { (b, a) }
+/// How many of the file's connectors join each two layers (either way round, labelled or not).
+fn connector_counts(changes: &[Kv]) -> HashMap<(String, String), usize> {
+    let mut out = HashMap::new();
+    for node in changes.iter().filter(|n| n.get("type").and_then(Kv::str) == Some("CONNECTOR")) {
+        let end = |key: &str| node.get(key)?.get("endpointNodeID").and_then(origin);
+        if let (Some(a), Some(b)) = (end("connectorStart"), end("connectorEnd")) {
+            *out.entry(if a <= b { (a, b) } else { (b, a) }).or_default() += 1;
+        }
+    }
+    out
+}
+
+/// For each link of a native map (`links`: the unlabelled connectors running from its parent to its
+/// child), the first one drawn as a plain line gives way to the branch. Any other connector between
+/// the two (labelled, the other way round, or one more) stays a connector of its own. Returns how
+/// many gave way.
+fn replace_branch_lines(json: &mut Value, links: &[Vec<String>], warnings: &mut Vec<String>) -> usize {
+    if links.is_empty() {
+        return 0;
+    }
+    let by_line: HashMap<&str, usize> = links.iter().enumerate().flat_map(|(l, ids)| ids.iter().map(move |id| (id.as_str(), l))).collect();
+    let mut claimed = vec![false; links.len()];
+    let mut removed = 0;
+    each_tree_layer(json, &mut |layer| {
+        let Some(children) = layer.get_mut("children").and_then(Value::as_array_mut) else { return };
+        children.retain(|c| {
+            let Some(&l) = layer_origin(c).and_then(|o| by_line.get(o)) else { return true };
+            if c["type"] != "VECTOR" || claimed[l] {
+                return true;
+            }
+            claimed[l] = true;
+            removed += 1;
+            false
+        });
+    });
+    uncount(warnings, "connector layers import as vectors", removed);
+    removed
 }
 
 /// Make the file's mind maps native mind maps. The layers that adds come out of what is left of the
@@ -157,10 +198,13 @@ pub(super) fn native_mind_maps(msg: &Kv, json: &mut Value, warnings: &mut Vec<St
     if maps.is_empty() {
         return;
     }
-    let lines = connectors_between(changes);
+    let lines = branch_lines(changes);
+    let counts = connector_counts(changes);
+    let mut between = 0;
     let mut room = max_nodes.saturating_sub(tree_layer_count(json));
-    let (mut done, mut native, mut damaged, mut over) = (vec![false; maps.len()], 0, 0, 0);
-    let mut gone: HashSet<String> = HashSet::new();
+    let (mut done, mut native, mut damaged, mut rich, mut over) = (vec![false; maps.len()], 0, 0, 0, 0);
+    // The connectors that may be each native map's branches, by link.
+    let mut links: Vec<Vec<String>> = Vec::new();
     each_tree_layer(json, &mut |container| {
         let Some(children) = container.get_mut("children").and_then(Value::as_array_mut) else { return };
         let at: HashMap<&str, usize> = children.iter().enumerate().filter_map(|(i, c)| Some((layer_origin(c)?, i))).collect();
@@ -175,9 +219,16 @@ pub(super) fn native_mind_maps(msg: &Kv, json: &mut Value, warnings: &mut Vec<St
                 damaged += 1;
                 continue;
             };
-            let Some((nodes, branches)) = build(children, map, &slots) else {
-                damaged += 1;
-                continue;
+            let (nodes, branches) = match build(children, map, &slots) {
+                Ok(made) => made,
+                Err(Fault::Damaged) => {
+                    damaged += 1;
+                    continue;
+                }
+                Err(Fault::Rich) => {
+                    rich += 1;
+                    continue;
+                }
             };
             let was: usize = slots.iter().map(|&i| layer_count(&children[i])).sum();
             let is: usize = nodes.iter().map(layer_count).sum::<usize>() + branches.len();
@@ -188,8 +239,11 @@ pub(super) fn native_mind_maps(msg: &Kv, json: &mut Value, warnings: &mut Vec<St
             room = (room + was).saturating_sub(is);
             made.push((slots, nodes, branches));
             for (k, parent) in map.parents.iter().enumerate() {
-                if let Some(p) = parent {
-                    gone.extend(lines.get(&pair(map.nodes[*p].clone(), map.nodes[k].clone())).into_iter().flatten().cloned());
+                let Some(p) = parent else { continue };
+                let (a, b) = (map.nodes[*p].clone(), map.nodes[k].clone());
+                between += counts.get(&if a <= b { (a.clone(), b.clone()) } else { (b.clone(), a.clone()) }).copied().unwrap_or(0);
+                if let Some(found) = lines.get(&(a, b)) {
+                    links.push(found.clone());
                 }
             }
             native += 1;
@@ -202,17 +256,10 @@ pub(super) fn native_mind_maps(msg: &Kv, json: &mut Value, warnings: &mut Vec<St
         }
     });
     damaged += done.iter().filter(|d| !**d).count();
-    if !gone.is_empty() {
-        let mut removed = 0;
-        each_tree_layer(json, &mut |layer| {
-            let Some(children) = layer.get_mut("children").and_then(Value::as_array_mut) else { return };
-            let before = children.len();
-            children.retain(|c| !layer_origin(c).is_some_and(|o| gone.contains(o)));
-            removed += before - children.len();
-        });
-        uncount(warnings, "connector layers import as vectors", removed);
-    }
+    let replaced = replace_branch_lines(json, &links, warnings);
+    warn("connectors beside a mind map's branch stay connectors of their own", between.saturating_sub(replaced), warnings);
     warn("mind maps whose layers are damaged or in different frames import as frames with their text", damaged, warnings);
+    warn("mind maps whose nodes hold more than their text import as frames with their layers", rich, warnings);
     warn("mind maps past the file's layer limit import as frames with their layers", over, warnings);
     warn("mind maps take FigCraft's node text sizes and branch lines", native, warnings);
 }
@@ -228,20 +275,42 @@ struct Saved {
     chars: String,
 }
 
-/// A node's layer: an unturned text, or an unturned layer holding one (the first, depth first).
-fn saved(layer: &Value) -> Option<Saved> {
-    let (x, y) = translation(layer)?;
-    let (w, h) = size_of(layer).unwrap_or((0.0, 0.0));
-    let mut pending = vec![layer];
-    let text = loop {
-        let l = pending.pop()?;
-        if l["type"] == "TEXT" {
-            break l;
-        }
-        pending.extend(l.get("children").and_then(Value::as_array).into_iter().flatten().rev());
+/// Why a map keeps its layers.
+enum Fault {
+    /// A node's layer is turned, has no text, or the layout leaves a node out.
+    Damaged,
+    /// A node holds more than its text (another layer, or a box drawn around it), which a mind map
+    /// node can't: it would be lost.
+    Rich,
+}
+
+/// Whether a layer that holds a node's text draws anything itself.
+fn draws(layer: &Value) -> bool {
+    let shown = |key: &str| {
+        layer.get(key).and_then(Value::as_array).is_some_and(|list| list.iter().any(|p| p.get("visible").and_then(Value::as_bool) != Some(false)))
     };
-    let chars = text.get("characters")?.as_str()?.to_owned();
-    Some(Saved {
+    shown("fills") || shown("strokes") || shown("effects")
+}
+
+/// A node's layer: an unturned text, or an unturned layer holding only that text and drawing
+/// nothing itself.
+fn saved(layer: &Value) -> Result<Saved, Fault> {
+    let (x, y) = translation(layer).ok_or(Fault::Damaged)?;
+    let (w, h) = size_of(layer).unwrap_or((0.0, 0.0));
+    let text = if layer["type"] == "TEXT" {
+        if layer.get("children").and_then(Value::as_array).is_some_and(|c| !c.is_empty()) {
+            return Err(Fault::Rich);
+        }
+        layer
+    } else {
+        match layer.get("children").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default() {
+            [] => return Err(Fault::Damaged),
+            [only] if only["type"] == "TEXT" && layer_count(only) == 1 && !draws(layer) => only,
+            _ => return Err(Fault::Rich),
+        }
+    };
+    let chars = text.get("characters").and_then(Value::as_str).ok_or(Fault::Damaged)?.to_owned();
+    Ok(Saved {
         layer: layer.clone(),
         text: text.clone(),
         bare: layer["type"] == "TEXT",
@@ -259,10 +328,15 @@ fn estimate(chars: &str, size: f64) -> (f64, f64) {
 }
 
 /// The map's nodes in FigCraft's form (one for each of `slots`, the nodes' places in `children`)
-/// and its branches; `None` when a node's layer isn't one [`saved`] reads, or the layout leaves a
+/// and its branches; an error when a node's layer isn't one [`saved`] reads, or the layout leaves a
 /// node out.
-fn build(children: &[Value], map: &Map, slots: &[usize]) -> Option<(Vec<Value>, Vec<Value>)> {
-    let read: Vec<Saved> = slots.iter().map(|&i| saved(&children[i])).collect::<Option<_>>()?;
+fn build(children: &[Value], map: &Map, slots: &[usize]) -> Result<(Vec<Value>, Vec<Value>), Fault> {
+    let read: Vec<Saved> = slots.iter().map(|&i| saved(&children[i])).collect::<Result<_, _>>()?;
+    lay_out(map, &read).ok_or(Fault::Damaged)
+}
+
+/// [`build`] once every node is read.
+fn lay_out(map: &Map, read: &[Saved]) -> Option<(Vec<Value>, Vec<Value>)> {
     let n = read.len();
     let root = read[0].centre;
     // Down as an org chart when the first node's children all lie below it; else each of them

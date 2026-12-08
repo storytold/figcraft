@@ -200,6 +200,104 @@ fn damaged_maps_keep_their_layers_with_a_note() {
     assert!(branches(&doc).is_empty());
 }
 
+/// A node that names itself as its parent is a broken tree, alone or with nodes under it: they all
+/// keep their layers, with a note.
+#[test]
+fn a_node_that_is_its_own_parent_keeps_its_layers() {
+    let mind_nodes = |doc: &Document| doc.nodes().filter(|n| n.board == Some(BoardItem::MindNode)).count();
+    let (doc, warnings) = jam(vec![topic(10, 1, "Alone", (0.0, 0.0), Some((10, "!")), INK)]);
+    assert_eq!(mind_nodes(&doc), 0);
+    assert!(warnings.iter().any(|w| w == "mind map nodes whose tree is broken import as frames with their text"), "{warnings:?}");
+
+    let (doc, warnings) = jam(vec![
+        topic(10, 1, "Self", (0.0, 0.0), Some((10, "!")), INK),
+        topic(11, 1, "Child", (200.0, 0.0), Some((10, "!")), INK),
+        topic(12, 1, "Grandchild", (400.0, 0.0), Some((11, "!")), INK),
+    ]);
+    assert_eq!(mind_nodes(&doc), 0, "not made the first node of a map");
+    assert!(branches(&doc).is_empty());
+    assert_eq!(doc.nodes().filter(|n| n.kind.text().is_some()).count(), 3);
+    assert!(warnings.iter().any(|w| w == "mind map nodes whose tree is broken import as frames with their text (×3)"), "{warnings:?}");
+}
+
+/// A node holding more than its text (another layer beside it, or a box drawn around it) would lose
+/// it as a mind map node: its map keeps its layers, with a note. A frame holding only the text is
+/// a node.
+#[test]
+fn a_node_holding_more_than_its_text_keeps_its_map_as_it_was() {
+    let mind_nodes = |doc: &Document| doc.nodes().filter(|n| n.board == Some(BoardItem::MindNode)).count();
+    let holder = |fills: Vec<Kv<'static>>| {
+        node(
+            11,
+            Some((1, "\"")),
+            "FRAME",
+            "Holder",
+            vec![
+                ("size", xy(120.0, 40.0)),
+                ("transform", at(300.0, 100.0)),
+                ("fillPaints", arr(fills)),
+                ("diagramParentIndex", o(vec![("guid", g(10)), ("position", s("!"))])),
+            ],
+        )
+    };
+    let inner = || {
+        let mut t = topic(12, 11, "Inner", (0.0, 0.0), None, INK);
+        if let Kv::Object(fields) = &mut t {
+            fields.retain(|(k, _)| *k != "diagramParentIndex");
+        }
+        t
+    };
+    let mark = node(13, Some((11, "\"")), "RECTANGLE", "Mark", vec![("size", xy(10.0, 10.0)), ("transform", at(100.0, 0.0))]);
+
+    // Another layer beside the text.
+    let (doc, warnings) = jam(vec![topic(10, 1, "Root", (0.0, 100.0), None, INK), holder(vec![]), inner(), mark]);
+    assert_eq!(mind_nodes(&doc), 0);
+    assert!(doc.nodes().any(|n| n.name == "Mark"), "nothing is lost");
+    assert!(warnings.iter().any(|w| w.starts_with("mind maps whose nodes hold more than their text")), "{warnings:?}");
+
+    // A box drawn around the text.
+    let (doc, warnings) = jam(vec![topic(10, 1, "Root", (0.0, 100.0), None, INK), holder(vec![solid(1.0, 0.9, 0.2)]), inner()]);
+    assert_eq!(mind_nodes(&doc), 0);
+    assert!(doc.nodes().any(|n| n.name == "Holder" && !n.fills.is_empty()), "its box is kept");
+    assert!(warnings.iter().any(|w| w.starts_with("mind maps whose nodes hold more than their text")), "{warnings:?}");
+
+    // Only the text, drawing nothing itself: a node.
+    let (doc, warnings) = jam(vec![topic(10, 1, "Root", (0.0, 100.0), None, INK), holder(vec![]), inner()]);
+    assert_eq!(mind_nodes(&doc), 2, "{warnings:?}");
+    assert_eq!(parent_of(&doc, topic_node(&doc, "Inner").id), Some(topic_node(&doc, "Root").id));
+}
+
+/// A connector between `from` and `to`, with a label when `label` is given.
+fn line(id: u64, from: u64, to: u64, label: Option<&str>) -> Kv<'static> {
+    let on = |node| o(vec![("endpointNodeID", g(node)), ("magnet", e("AUTO"))]);
+    let mut more = vec![
+        ("strokePaints", arr(vec![solid(0.0, 0.0, 0.0)])),
+        ("connectorStart", on(from)),
+        ("connectorEnd", on(to)),
+        ("connectorLineStyle", e("CURVED")),
+    ];
+    if let Some(label) = label {
+        more.push(("textData", o(vec![("characters", s(label))])));
+    }
+    node(id, Some((1, "+")), "CONNECTOR", "Line", more)
+}
+
+/// Only the first unlabelled connector from a parent to its child gives way to the branch: a
+/// labelled one, one more beside it and one the other way round stay connectors, the label kept,
+/// with a note.
+#[test]
+fn only_a_plain_connector_from_parent_to_child_gives_way_to_its_branch() {
+    let mut layers = three_levels();
+    layers.extend([line(21, 10, 11, Some("depends on")), line(22, 10, 11, None), line(23, 12, 10, None)]);
+    let (doc, warnings) = jam(layers);
+    assert_eq!(branches(&doc).len(), 5);
+    let others = doc.nodes().filter(|n| matches!(&n.board, Some(BoardItem::Connector(c)) if !c.branch)).count();
+    assert_eq!(others, 3, "the labelled, the second and the reversed connector stay");
+    let label = doc.nodes().any(|n| matches!(n.board, Some(BoardItem::Label { .. })) || n.kind.text().is_some_and(|t| t.characters == "depends on"));
+    assert!(label, "the label is kept");
+    assert!(warnings.iter().any(|w| w == "connectors beside a mind map's branch stay connectors of their own (×3)"), "{warnings:?}");
+}
+
 /// A `.fig` design file with the same records is not a board: its texts stay texts.
 #[test]
 fn a_design_file_is_unchanged() {
