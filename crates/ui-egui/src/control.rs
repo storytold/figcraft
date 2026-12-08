@@ -1600,9 +1600,13 @@ fn front_only(session: &Session, front: Option<u64>, method: &str, p: &Value) ->
 
 /// The host file name a `file.save` with no `path` hands the file in front to, as the user's Save
 /// does ([`FigApp::host_save_name`]): in a page host a document the host opened has no path, and
-/// the Save as dialog the engine asks for is never opened for a programmatic call.
+/// the Save as dialog the engine asks for is never opened for a programmatic call. Parameters
+/// `file.save` doesn't take are left to the engine, which refuses them.
 fn host_save(app: &FigApp, cmd: &str, params: &Value, p: &Value) -> Option<String> {
     if cmd != "file.save" || params.get("path").is_some_and(|path| !path.is_null()) {
+        return None;
+    }
+    if !params.is_object() || figcraft_engine::cmd::refuse_unknown_params(cmd, params).is_err() {
         return None;
     }
     // The user's Save acts on the file in front: a `document` naming another file is left to the engine.

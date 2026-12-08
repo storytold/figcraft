@@ -159,7 +159,8 @@ impl Bridge {
                     break;
                 }
                 FromHost::Open(name, bytes) => {
-                    let forgotten = self.saves.borrow_mut().opened(&name);
+                    let open_tabs = fig.session.docs.iter().map(|d| d.uid).collect();
+                    let forgotten = self.saves.borrow_mut().opened(&name, open_tabs);
                     if let Some(save) = forgotten {
                         fig.document_not_stored(&save.name, &figcraft_ui_egui::save_forgotten_on_open());
                     }
@@ -175,6 +176,9 @@ impl Bridge {
                 FromHost::Publish(name) => self.start_publish(fig, &name),
             }
         }
+        // The file the host sent is its own once it opened: the tab it opened as, in front.
+        let front = fig.session.ds().ok().map(|d| d.uid);
+        self.saves.borrow_mut().settle(fig.ui.pending_opens.is_empty(), front);
         // Answer the publish once the user and the server are done with it.
         let answer = {
             let mut publishing = self.publishing.borrow_mut();
@@ -244,23 +248,25 @@ impl Bridge {
         let _ = self.host.post_failed(error, None);
     }
 
-    /// The document file the host opened or the last Save As made, if any.
-    pub fn host_file(&self) -> Option<String> {
-        self.saves.borrow().host_file().map(str::to_string)
+    /// The document file the host opened or the last Save As made, when it is the file of the tab
+    /// `doc` (a document uid).
+    pub fn host_file(&self, doc: u64) -> Option<String> {
+        self.saves.borrow().file_of(doc).map(str::to_string)
     }
 
     /// Hand a file the app would otherwise download to the host, without an `id`; `false` when
     /// nothing was delivered. To a host that confirms saves only copies and exports come this way
     /// (the document's own file goes through [`post_document`](Self::post_document)), so they are
     /// `saveAs: false`; to one that doesn't, the `saveAs` rule is this module's documentation's.
-    pub fn post_save(&self, path: &str, bytes: &[u8]) -> bool {
+    /// `doc`: the tab whose own file this is, if it is one.
+    pub fn post_save(&self, path: &str, bytes: &[u8], doc: Option<u64>) -> bool {
         let name = file_name(path);
         let save_as = !self.confirms_saves && self.saves.borrow().save_as(&name);
         let sent = self.host.post_save(&name, bytes, None, save_as).is_ok();
         // After a Save As hand-over the host has the new file: the next Save of it sends its name
         // with `saveAs: false`. A failed send changes nothing, so a retry is still a Save As.
         if sent && save_as {
-            self.saves.borrow_mut().adopt(&name);
+            self.saves.borrow_mut().adopt(&name, doc);
         }
         sent
     }
@@ -270,13 +276,13 @@ impl Bridge {
     /// otherwise as [`post_save`](Self::post_save).
     pub fn post_document(&self, path: &str, bytes: &[u8], file: FileSnapshot, now_ms: u64, ctx: &egui::Context) -> Delivery {
         if !self.confirms_saves {
-            return if self.post_save(path, bytes) { Delivery::Saved } else { Delivery::Refused };
+            return if self.post_save(path, bytes, Some(file.uid())) { Delivery::Saved } else { Delivery::Refused };
         }
         let name = file_name(path);
         // Recorded before the post: a page host can answer while it is still dispatching.
         let (started, timeout_ms) = {
             let mut saves = self.saves.borrow_mut();
-            (saves.start(&name, file, now_ms), saves.timeout_ms())
+            (saves.start(&name, file.uid(), file, now_ms), saves.timeout_ms())
         };
         match self.host.post_save(&name, bytes, Some(&started.id), started.save_as) {
             Ok(()) => {

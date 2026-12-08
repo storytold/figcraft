@@ -77,13 +77,15 @@ impl FigApp {
     }
 
     /// The name a Save of the file in front hands it to the host under, instead of writing a file:
-    /// the host opened a document file ([`Services::host_file`]) and the file in front has no
-    /// native path of its own to save to (as for [`save`](Self::save)).
+    /// the host opened a document file as that file ([`Services::host_file`]) and the file in
+    /// front has no native path of its own to save to (as for [`save`](Self::save)). Another tab,
+    /// a new file or one opened since, never goes out under the host's file.
     pub(crate) fn host_save_name(&self) -> Option<String> {
         if self.has_native_path() {
             return None;
         }
-        self.services.host_file().filter(|n| is_document_file(n))
+        let uid = self.session.docs.get(figcraft_engine::branches::file_tab(&self.session))?.uid;
+        self.services.host_file(uid).filter(|n| is_document_file(n))
     }
 
     /// The file in front (a branch tab: its main file) has a path a Save writes to. A path ending
