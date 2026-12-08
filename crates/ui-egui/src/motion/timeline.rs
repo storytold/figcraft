@@ -188,11 +188,11 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
     let Ok(page) = app.session.page() else { return };
     let settings = page_settings(app, page);
     advance(app, ui, &settings);
-    // Count the frames playback draws on the app's frame clock; a stopped timeline forgets them,
-    // so the readout hides and nothing is measured (or asked for) while idle.
+    // Count the new canvas images playback puts on screen, on the app's frame clock; a stopped
+    // timeline forgets them, so the readout hides and nothing is measured (or asked for) while idle.
     if app.ui.motion.playing {
-        let now = app.clock.now();
-        app.ui.motion.fps.tick(now);
+        let (seq, now) = (app.canvas.tex_seq(), app.clock.now());
+        app.ui.motion.fps.tick(seq, now);
     } else {
         app.ui.motion.fps.reset();
     }

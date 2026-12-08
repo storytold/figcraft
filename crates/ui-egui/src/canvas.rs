@@ -259,6 +259,11 @@ fn put_patch(image: &mut egui::ColorImage, at: [usize; 2], part: &egui::ColorIma
 }
 
 impl CanvasState {
+    /// The render request the texture answers: it changes each time a newer image goes on screen.
+    pub(crate) fn tex_seq(&self) -> u64 {
+        self.tex_seq
+    }
+
     fn requested_highlighter(&self) -> Option<u64> {
         self.submitted.as_ref().and_then(|job| job.highlighter_generation)
     }

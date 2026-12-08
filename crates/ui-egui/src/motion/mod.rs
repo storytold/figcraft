@@ -208,12 +208,16 @@ pub struct MotionUi {
     pub fps: FpsMeter,
 }
 
-/// The frame rate playback actually draws at: the times (on the app's frame clock, seconds) of the
-/// frames drawn in the last [`FpsMeter::WINDOW`]. It only records the frames playback asks for, so
-/// it never asks for one itself.
+/// The frame rate playback actually draws at: the times (on the app's frame clock, seconds) at
+/// which a new canvas image went on screen, over the last [`FpsMeter::WINDOW`]. An image is told
+/// apart by the render request it answers, so UI passes that show the same image (a slow render, or
+/// a pass egui reruns) count once. It only watches the frames playback asks for, so it never asks
+/// for one itself.
 #[derive(Default)]
 pub struct FpsMeter {
     frames: VecDeque<f64>,
+    /// The render request of the image last seen.
+    seen: Option<u64>,
 }
 
 impl FpsMeter {
@@ -221,24 +225,28 @@ impl FpsMeter {
     /// follow a slowdown within a second.
     pub const WINDOW: f64 = 1.0;
 
-    /// Records a frame drawn at `now`. A second pass at the same time (egui may rerun a frame) is
-    /// not another frame, and a clock that went back starts the count again.
-    pub fn tick(&mut self, now: f64) {
+    /// Notes that the canvas shows the image of render request `seq` at `now`. Another request
+    /// than last time is a new frame; the first one seen (the image playback started from) is
+    /// not. A clock that went back starts the count again.
+    pub fn tick(&mut self, seq: u64, now: f64) {
         if !now.is_finite() {
             return;
         }
-        match self.frames.back() {
-            Some(&last) if now == last => return,
-            Some(&last) if now < last => self.frames.clear(),
-            _ => {}
+        let Some(last) = self.seen.replace(seq) else { return };
+        if last == seq {
+            return;
+        }
+        if self.frames.back().is_some_and(|&t| now < t) {
+            self.frames.clear();
         }
         self.frames.push_back(now);
-        while self.frames.front().is_some_and(|&t| now - t > Self::WINDOW) {
+        // The last two frames stay however far apart they are, so a slow rate still reads.
+        while self.frames.len() > 2 && self.frames.front().is_some_and(|&t| now - t > Self::WINDOW) {
             self.frames.pop_front();
         }
     }
 
-    /// Frames per second over the window, once two frames have been drawn.
+    /// Frames per second over the window, once two new images have been shown.
     pub fn fps(&self) -> Option<f64> {
         let (first, last) = (*self.frames.front()?, *self.frames.back()?);
         let span = last - first;
@@ -248,5 +256,6 @@ impl FpsMeter {
     /// Forgets every frame: playback stopped.
     pub fn reset(&mut self) {
         self.frames.clear();
+        self.seen = None;
     }
 }
