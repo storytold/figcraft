@@ -138,7 +138,10 @@ fn a_vertically_scrolling_frame_scrolls_in_a_box_with_its_links() {
         feed.contains("style=\"width:min(100.00px,100vw,calc(100vh*100.00/100.00));aspect-ratio:100.00/100.00\""),
         "the screen keeps the frame's size: {feed}"
     );
-    assert!(feed.contains("<div class=\"v m\" style=\"overflow:hidden auto\">"), "a scroll container, vertical only: {feed}");
+    assert!(
+        feed.contains("<div class=\"v m\" tabindex=\"0\" role=\"region\" aria-label=\"Feed\" style=\"overflow:hidden auto\">"),
+        "a scroll container, vertical only, that keyboards can focus: {feed}"
+    );
     assert!(feed.contains("<div class=\"c\" style=\"width:100%;aspect-ratio:100.00/300.00\"><img"), "the content is as tall as what scrolls: {feed}");
     // The link sits in the content, at its place in it, so it scrolls with the image.
     let link = &feed[feed.find("<a href=\"#s1\"").unwrap()..];
@@ -147,7 +150,8 @@ fn a_vertically_scrolling_frame_scrolls_in_a_box_with_its_links() {
     // Transitions move the scroll container, keeping its scroll position.
     let push = class_of(feed, "t").unwrap();
     assert!(style(&html).contains(&format!("{push} .out .m{{transform:translate(-100%,0%)}}")), "{}", style(&html));
-    assert!(style(&html).contains(".v{width:100%;height:100%;"));
+    assert!(style(&html).contains(".v{width:100%;height:100%}") && style(&html).contains(".v:focus-visible{outline:"), "{}", style(&html));
+    assert!(!style(&html).contains("scrollbar"), "the browser's scrollbars stay: {}", style(&html));
     assert!(screen(&html, 1).contains("<img alt=\"Frame") && screen(&html, 1).contains("\" class=\"m\">"), "{}", screen(&html, 1));
     let warnings = r["warnings"].to_string();
     assert!(warnings.contains("fixed and sticky layers"), "{warnings}");
@@ -168,6 +172,35 @@ fn a_frame_set_to_no_scrolling_exports_without_a_scroll_container() {
 }
 
 #[test]
+fn links_of_a_frame_that_does_not_clip_stay_inside_its_image() {
+    let mut s = Session::new();
+    let a = tall_content(&mut s);
+    ex(&mut s, "node.set", json!({"ids": [a], "props": {"overflow": "vertical", "clip": false}}));
+    let b = idv(&ex(&mut s, "frame.create", json!({"x": 400, "y": 0, "width": 100, "height": 100})));
+    // One link hangs past the right edge (the frame scrolls only vertically), one lies wholly past it.
+    let half = idv(&ex(&mut s, "shape.rectangle", json!({"x": 80, "y": 30, "width": 100, "height": 30, "parent": a})));
+    let out = idv(&ex(&mut s, "shape.rectangle", json!({"x": 150, "y": 60, "width": 40, "height": 30, "parent": a})));
+    for id in [half, out] {
+        ex(&mut s, "proto.interaction.add", json!({"id": id, "dest": b}));
+    }
+    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+    let feed = screen(&html, 0);
+    assert!(feed.contains("<div class=\"c\" style=\"width:100%;aspect-ratio:100.00/300.00\">"), "{feed}");
+    assert!(feed.contains("left:80.000%;top:10.000%;width:20.000%;height:10.000%"), "cut to the image: {feed}");
+    assert_eq!(feed.matches("<a href=\"#s2\"").count(), 1, "the link past the image is dropped: {feed}");
+    for (at, _) in feed.match_indices("style=\"left:") {
+        let at = at + "style=\"".len();
+        let rest = &feed[at..at + feed[at..].find('"').unwrap()];
+        let n = |key: &str| -> f64 {
+            let i = rest.find(key).unwrap() + key.len();
+            rest[i..i + rest[i..].find('%').unwrap()].parse().unwrap()
+        };
+        assert!(n("left:") >= 0.0 && n("left:") + n("width:") <= 100.0 + 1e-9, "{rest}");
+        assert!(n("top:") >= 0.0 && n("top:") + n("height:") <= 100.0 + 1e-9, "{rest}");
+    }
+}
+
+#[test]
 fn a_frame_bigger_than_the_device_scrolls_through_its_whole_size() {
     let mut s = Session::new();
     let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 393, "height": 1704})));
@@ -175,7 +208,8 @@ fn a_frame_bigger_than_the_device_scrolls_through_its_whole_size() {
     ex(&mut s, "proto.settings", json!({"device": "iPhone 16"}));
     let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
     let feed = screen(&html_of(&r), 0).to_string();
-    assert!(feed.contains("aspect-ratio:393.00/852.00\"><div class=\"v m\" style=\"overflow:hidden auto\">"), "the device's screen shows: {feed}");
+    assert!(feed.contains("aspect-ratio:393.00/852.00\"><div class=\"v m\" tabindex=\"0\""), "the device's screen shows: {feed}");
+    assert!(feed.contains("style=\"overflow:hidden auto\">"), "{feed}");
     assert!(feed.contains("<div class=\"c\" style=\"width:100%;aspect-ratio:393.00/1704.00\">"), "{feed}");
     assert!(!r["warnings"].to_string().contains("scrolling"), "{}", r["warnings"]);
 

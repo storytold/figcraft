@@ -105,10 +105,12 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
         );
         if scroll.is_some() {
             // The content scales with the screen; links sit in it, so they scroll with the image.
+            // The box keeps the browser's scrollbars and takes keyboard focus, so arrow keys and
+            // page keys scroll it too.
             let axis = |content: f64, view: f64| if content > view { "auto" } else { "hidden" };
             let _ = write!(
                 s,
-                "<div class=\"v m\" style=\"overflow:{} {}\"><div class=\"c\" style=\"width:{}%;aspect-ratio:{w:.2}/{h:.2}\">{img}>",
+                "<div class=\"v m\" tabindex=\"0\" role=\"region\" aria-label=\"{name}\" style=\"overflow:{} {}\"><div class=\"c\" style=\"width:{}%;aspect-ratio:{w:.2}/{h:.2}\">{img}>",
                 axis(w, vw),
                 axis(h, vh),
                 num(w / vw * 100.0)
@@ -117,6 +119,12 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
             let _ = write!(s, "{img} class=\"m\">");
         }
         for (node, r) in crate::proto_run::hotspots(&doc, frame) {
+            // Layers past the image (a frame that doesn't clip its content) have nothing drawn
+            // there: their links stay inside the image, so they don't stretch what scrolls.
+            let r = r.intersect(area);
+            if !(r.width() > 0.0 && r.height() > 0.0) {
+                continue;
+            }
             let Some(link) = link_of(&doc, node, &index, &mut left_out) else { continue };
             let mut data = String::new();
             if let Link::Screen(_, (tr, ms, easing)) = link {
@@ -159,7 +167,7 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
          html,body{{margin:0;height:100%}}body{{display:flex;align-items:center;justify-content:center;overflow:hidden;background:{}}}\
          .s{{display:none;position:relative;flex:none}}.s:target,.start{{display:block}}.s:target~.start{{display:none}}\
          .s img{{display:block;width:100%;height:100%}}.s a{{position:absolute}}\
-         .v{{width:100%;height:100%;scrollbar-width:none}}.v::-webkit-scrollbar{{display:none}}.c{{position:relative}}.s a:focus-visible{{outline:2px solid #0d99ff;outline-offset:2px}}\
+         .v{{width:100%;height:100%}}.c{{position:relative}}.s a:focus-visible{{outline:2px solid #0d99ff;outline-offset:2px}}.v:focus-visible{{outline:2px solid #0d99ff;outline-offset:-2px}}\
          .s.out{{display:block!important;position:absolute;pointer-events:none;clip-path:var(--clip,none)}}.s.in{{overflow:hidden;z-index:1}}\
          .s.in a,.s.out a{{visibility:hidden;pointer-events:none}}{motion_css}\
          </style></head><body>{body}<script>{NAV_SCRIPT}</script></body></html>",
