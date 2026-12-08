@@ -66,6 +66,7 @@ impl FigApp {
             control_input_queued: false,
             control_input_roots: None,
             applied_roots: None,
+            synthetic_tails: Vec::new(),
             applied_frame: None,
             clock: FrameClock::default(),
             capture: crate::control::CaptureState::default(),
@@ -204,7 +205,7 @@ impl FigApp {
             | std::mem::take(&mut self.session.live.unsaved)
             | std::mem::take(&mut self.session.prefs_unsaved)
         {
-            self.services.save_prefs(&self.session.prefs);
+            self.save_prefs();
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -269,6 +270,8 @@ impl FigApp {
         tabs::relink_presents(self);
         // A window that only presents has no tabs to go to (crate::view_only).
         let view_only = self.ui.view_only.is_some();
+        // A presentation in a window of its own plays on whatever this window shows.
+        present::show_window(self, &ctx);
         if !view_only {
             tabs::tab_bar(self, ui);
         }
@@ -433,13 +436,15 @@ impl FigApp {
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.canvas)).show(ui, |ui| {
             let worker = self.worker.take();
             let mut worker = worker.unwrap_or_else(|| render_worker::Worker::new(ctx.clone()));
-            canvas::show(self, ui, &mut worker);
-            // The strip the floating bottom toolbar covers, for Zoom to selection (0 when it's hidden).
-            let inset =
-                if !hidden && mobile.is_none() { f64::from(self.canvas.rect.max.y - toolbar::pill_rect(self.canvas.rect, 0.0).min.y) } else { 0.0 };
+            // The strip the floating bottom toolbar covers (Draw mode's standing tools included), for
+            // Zoom to selection (0 when it's hidden), in the canvas's rect: set first, as the canvas's
+            // first sizing may fit a join link's layer.
+            let rect = ui.max_rect();
+            let inset = if !hidden && mobile.is_none() { f64::from(rect.max.y - toolbar::covered_top(self, rect)) } else { 0.0 };
             if let Ok(ds) = self.session.ds_mut() {
                 ds.view.bottom_inset = inset;
             }
+            canvas::show(self, ui, &mut worker);
             self.worker = Some(worker);
             if !hidden && mobile.is_none() {
                 ui.scope_builder(egui::UiBuilder::new().id_salt("toolbar"), |ui| {
@@ -469,7 +474,7 @@ impl FigApp {
         // Kept once the drag is over (not on every pointer move).
         if self.panels_unsaved && !ctx.input(|i| i.pointer.any_down()) {
             self.panels_unsaved = false;
-            self.services.save_prefs(&self.session.prefs);
+            self.save_prefs();
         }
         // Before the shortcuts: keys the hovered pane's prototype uses don't reach the editor, and
         // the arrows step through comment threads with the Comment tool.

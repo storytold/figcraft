@@ -702,7 +702,7 @@ fn alpha_slider(ui: &mut Ui, rect: Rect, color: Color) -> Option<(f32, bool)> {
 }
 
 /// The image files the picker offers.
-const IMAGE_FILES: [&str; 10] = ["png", "jpg", "jpeg", "webp", "gif", "tif", "tiff", "heic", "heif", "avif"];
+pub(crate) const IMAGE_FILES: [&str; 10] = ["png", "jpg", "jpeg", "webp", "gif", "tif", "tiff", "heic", "heif", "avif"];
 
 fn image_pending_id() -> Id {
     Id::unique("cp_image_pending")
@@ -723,9 +723,8 @@ fn set_image_pending(ctx: &egui::Context, target: Option<&PickerTarget>) {
     });
 }
 
-/// `image.replace`'s parameters for layers' paint `index`.
 /// Whether `target` is a paint of the regions selected in vector edit mode (#1875): the picker
-/// shows the regions' own fills, which the image commands (layer paints only) don't reach, so
+/// shows the regions' own fills, which the image commands don't reach, so
 /// their image edits are written as paints like any other.
 fn region_backed(app: &FigApp, target: &PickerTarget) -> bool {
     match target {
@@ -736,26 +735,37 @@ fn region_backed(app: &FigApp, target: &PickerTarget) -> bool {
     }
 }
 
-fn image_params(fills: bool, index: usize, ids: &[NodeId]) -> serde_json::Value {
-    json!({"ids": ids, "target": if fills { "fill" } else { "stroke" }, "index": index})
+/// `image.replace`'s parameters (without the file) for the paint `target` edits: layers' fills
+/// and strokes, a text range's fill, a colour style's paint or a Selection colors row's slots.
+/// `None` for a target the command doesn't reach (a region's own paint, a page background...).
+fn image_params(app: &FigApp, target: &PickerTarget) -> Option<serde_json::Value> {
+    Some(match target {
+        PickerTarget::Paint { .. } if region_backed(app, target) => return None,
+        PickerTarget::Paint { fills, index, ids } => json!({"ids": ids, "target": if *fills { "fill" } else { "stroke" }, "index": index}),
+        // The picker edits the range's first fill.
+        PickerTarget::TextRange { id, start, end } => {
+            let slot = figcraft_engine::selection_colors::PaintTarget { id: *id, fills: true, index: 0, range: Some((*start, *end)) };
+            json!({"slots": [slot]})
+        }
+        PickerTarget::Style { id, index } => json!({"style": id, "index": index}),
+        PickerTarget::SelectionColor { targets, .. } => json!({"slots": targets}),
+        _ => return None,
+    })
 }
 
 /// Where a file dragged over the window would become the open picker's image, and the parameters
-/// that does it: the picker, while it shows layers' image paint or the Image tab's placeholder. A
+/// that does it: the picker, while it shows an image paint or the Image tab's placeholder. A
 /// platform doesn't say where a dragged file is until it can: an unknown position is the picker's.
 pub(crate) fn image_drop_target(app: &FigApp, ctx: &egui::Context) -> Option<(Rect, serde_json::Value)> {
     let target = app.ui.picker.as_ref()?;
-    let PickerTarget::Paint { fills, index, ids } = target else { return None };
-    // A region's own paint takes no drop (`image.replace` edits layer paints); the file goes to
-    // the canvas as it would without the picker.
-    if region_backed(app, target) {
-        return None;
-    }
+    // A paint `image.replace` doesn't reach (a region's own) takes no drop; the file goes to the
+    // canvas as it would without the picker.
+    let params = image_params(app, target)?;
     if !image_pending(ctx, target) && !matches!(current_paint(app, target)?.kind, PaintKind::Image(_)) {
         return None;
     }
     let rect = ctx.memory(|m| m.area_rect(window_id()))?;
-    ctx.input(|i| i.pointer.hover_pos()).is_none_or(|p| rect.contains(p)).then(|| (rect, image_params(*fills, *index, ids)))
+    ctx.input(|i| i.pointer.hover_pos()).is_none_or(|p| rect.contains(p)).then_some((rect, params))
 }
 
 /// The bytes of a picked `file`: its `path`, or its base64 `data` where there are no paths.
@@ -767,17 +777,15 @@ fn picked_bytes(file: &serde_json::Value) -> Option<Vec<u8>> {
     }
 }
 
-/// Ask for an image file for `target`: layers' paints keep their fill mode, crop and position.
+/// Ask for an image file for `target`: an image paint keeps its fill mode, crop, position and
+/// adjustments.
 fn upload_image(app: &mut FigApp, target: &PickerTarget) {
     let target = target.clone();
     // Camera raw files fill as the image they develop to; a video fills as a video.
     let files: Vec<&str> =
         IMAGE_FILES.iter().chain(figcraft_format::raw::openable_extensions()).chain(&figcraft_format::video::EXTENSIONS).copied().collect();
     app.pick_file(tr("Choose image"), &files, true, move |app, file| {
-        if let PickerTarget::Paint { fills, index, ids } = &target
-            && !region_backed(app, &target)
-        {
-            let mut params = image_params(*fills, *index, ids);
+        if let Some(mut params) = image_params(app, &target) {
             for key in ["path", "data"] {
                 if let Some(v) = file.get(key) {
                     params[key] = v.clone();
@@ -1070,10 +1078,7 @@ fn gradient_controls(
             write(app, target, paint, false);
         }
         if ui.small_button(tr("Rotate 90°")).clicked() {
-            let (fx, fy) = g.from;
-            let rot = |(x, y): (f64, f64)| (fx - (y - fy), fy + (x - fx));
-            g.to = rot(g.to);
-            g.width = rot(g.width);
+            g.rotate_90();
             paint.kind = PaintKind::Gradient(g.clone());
             write(app, target, paint, false);
         }
@@ -1459,7 +1464,7 @@ fn contrast_row(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Option<usize>, t:
     });
     if let Some(aaa) = chosen {
         app.session.prefs.contrast_aaa = aaa;
-        app.services.save_prefs(&app.session.prefs);
+        app.save_prefs();
     }
 }
 

@@ -1068,7 +1068,6 @@ status = "draft — needs native review"
 "Recent" = "최근"
 "Recent files" = "최근 파일"
 "Recents" = "최근 항목"
-"Recovered {n} unsaved files after the app quit unexpectedly: save them to keep them" = { other = "앱이 예기치 않게 종료되어 저장되지 않은 파일 {n}개를 복구함: 유지하려면 저장하세요" }
 "Rectangle" = "사각형"
 "Rectangles" = "사각형"
 "Red" = "빨강"

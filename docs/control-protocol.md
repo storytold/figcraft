@@ -25,16 +25,22 @@ before anything is queued; so does a connection that sends nothing for 5 s. The 
 the file is written, so a second launch on a taken port leaves the running app's token alone, and an
 app that can't write the file doesn't listen.
 
-**The agents channel.** While the ArtCraft Launcher's agents switch names FigCraft, the window also
-serves the same methods on a second loopback port, the suite's agents channel (craft-libs
-`craft_automation::agents::AgentLink`, the same in every Craft app): the port and the token file
-(`<settings folder>/agent-control.token`, kept across launches) are named in
-`<settings folder>/agent-connection.json`. A connection there signs in first, within 10 s: with the
-challenge handshake (`auth.challenge {clientNonce}` answered with `{serverNonce, serverProof}`, then
-`auth {proof}`; the token never crosses the wire, and the client checks the window's proof before it
-sends its own), or with `auth {token}`. Requests are the lines above without `"token"`, at most
-1 MiB; replies at most 8 MiB. Each request runs confined to the agent folders (see *Confining file
-access*); `agent.folders {}` answers which. A window started with `--control` has no agents channel.
+**The agents channel.** While the person lets agents use FigCraft, the window also serves the same
+methods on a loopback port of the suite's agents channel (craft-libs
+`craft_automation::agents::AgentLink`, the same in every Craft app). The consent is the person's
+own: Preferences › AI agents… › Let AI agents use this window (`connectAgents` in the preferences,
+off by default, as PhotoCraft saves it; a saved Control Port alone is no consent). Allow Agent Control off refuses agents either way. With the Craft suite's `AI-MCP` flag, the
+ArtCraft Launcher's agents switch decides instead. Only the person changes these: `pref.agents`
+refuses a change from any control-channel request (the agents channel, `--control`, the in-app
+agent) and from a frame applying `ui.input`, so an agent can't let itself in. The port is
+any free one unless Control Port names one. The port and the token file (`<settings
+folder>/agent-control.token`, kept across launches) are named in `<settings
+folder>/agent-connection.json`. A connection there signs in first, within 10 s: with the challenge
+handshake (`auth.challenge {clientNonce}` answered with `{serverNonce, serverProof}`, then `auth
+{proof}`; the token never crosses the wire, and the client checks the window's proof before it sends
+its own), or with `auth {token}`. Requests are the lines above without `"token"`, at most 1 MiB;
+replies at most 8 MiB. Each request runs confined to the agent folders (see *Confining file access*);
+`agent.folders {}` answers which. A window started with `--control` has no agents channel. Plain
 `figcraft-cli mcp` is its client (`docs/mcp.md`).
 
 Requests are queued and run on the UI thread at the start of the next frame, so replies reflect the
@@ -342,12 +348,13 @@ confirmed or renamed (`confirmRemove`, `rename`; Escape closes them); the list i
 them: `[{name, live}]`, `live` being `"shared"` (in a live session others get into), `"private"`
 (a file of yours on a server, open only to you) or null.
 
-### `ui.pointer {kind, x, y | sx, sy, to?, steps?, shift?, alt?, cmd?, ctrl?, pressure?, pressureTo?}`
+### `ui.pointer {kind, x, y | sx, sy, to?, steps?, shift?, alt?, cmd?, ctrl?, space?, pressure?, pressureTo?}`
 
 A mouse gesture with the current tool. `kind`: `down`, `move`, `up`, `click`, `double`, `hover`,
 `drag` (needs `to: [x, y]`; `steps` intermediate moves, default 8). Position in page coordinates
 (`x`, `y`) or screen pixels (`sx`, `sy`). `pressure` (0–1) is pen pressure (the Pencil records
-it); a drag's pressure goes from `pressure` to `pressureTo`. Returns `{selection, tool}`. With the Move and Scale
+it); a drag's pressure goes from `pressure` to `pressureTo`. `space` is Space held: layers moved
+with it keep their parent instead of going into the frame under the pointer. Returns `{selection, tool}`. With the Move and Scale
 tools, a press on a frame's or section's name label (as the canvas last drew it, along a rotated
 frame's top edge) selects and drags that frame; a double-click there renames the frame in place in
 the desktop app (the name field opens over the label).
@@ -427,7 +434,9 @@ layers tree), `exportPreview` (bool: the Design panel Export section's preview),
 frame id: open the prototype preview pane like `proto.preview`; false or `null` closes it),
 `previewWindow` (bool: show the open preview pane in an OS window of its own, or back over the
 canvas; a one-window build and a running screen reader keep it over the canvas; `ui.inspect`
-reports it as `previewWindow`), `presentScroll` (`[x, y]`: scroll the presented screen, the full window's else the pane's, clamped
+reports it as `previewWindow`), `presentWindow` (false or `null`: close the presentation in an OS
+window of its own, which `proto.present {window: true}` opens, ending it; `ui.inspect` reports its
+player as `presentWindow`, `null` without one), `presentScroll` (`[x, y]`: scroll the presented screen, the full window's else the pane's, clamped
 to what it can scroll), `colorProfileDialog` (`srgb|displayP3`: open File ▸ Color profile with that
 profile chosen; `null` closes it), `stylePicker` (`fill|stroke|effect|grid|text`: open the style
 picker for the selection, `text` being the text style browser of the Typography section; `null`
@@ -506,13 +515,27 @@ closing while others are open takes over one of them, and closing the last windo
 ### `agent.folders {}`
 
 The folders this connection's requests may open files from and save them to:
-`{read_folder, write_folder, confined}`. On the agents channel these are the agent folders; on
-`--control` the app's own automation roots, or `confined: false` (and `null` folders) for an app
-started without any. `figcraft-cli mcp`'s `agent_folders` tool asks this.
+`{read_folder, write_folder, confined, roots}`. On the agents channel these are the agent folders,
+or the app's own automation roots when it was started with any; on `--control` the app's own
+automation roots, or `confined: false` (and `null` folders and `roots`) for an app started without
+any. `roots` lists every folder that may be read (`read`) and written (`write`), as the app applies
+them now. `figcraft-cli mcp`'s `agent_folders` tool asks this.
+
+On the agents channel, `figcraft-cli mcp` sends each request's parameters as
+`{"automationWithin": {read, write}, "automationParams": params}`, `automationWithin` being the
+roots it was given. The window takes them apart, and runs the request with `automationParams` only
+while every folder the request is confined to lies inside `automationWithin` (checked with the
+roots it then runs under); otherwise it answers with an error and runs nothing. Right after
+signing in, before the first such request, `figcraft-cli mcp` sends `agent.within {}`, which the
+agents channel answers with `{"within": true}`. A window from before this check doesn't know the
+request, and `figcraft-cli mcp` sends it nothing else: the call fails and says to update FigCraft.
 
 ### `app.quit {}`
 
-Close the app (every window, without asking about unsaved changes).
+Close the app (every window, without asking about unsaved changes). Their changes are lost,
+unless Preferences ▸ Keep unsaved files when quitting (`pref.keepUnsaved`) is on and their recovery
+copies could be written: then they open again, unsaved, at the next start. With that preference
+on, a copy that can't be written refuses the quit with an error and leaves the files open.
 
 ### Session restore
 
@@ -548,8 +571,9 @@ echo '{"id":2,"method":"ui.screenshot","params":{"path":"/tmp/figcraft.png"}}' >
 read -r reply <&3; echo "$reply"
 ```
 
-For agents, prefer the MCP server (plain `figcraft-cli mcp` with the ArtCraft Launcher's agents
-switch on, see `docs/mcp.md`): it wraps these methods in documented tools and returns images inline.
+For agents, prefer the MCP server (`figcraft-cli mcp --automation-read-root DIR
+--automation-write-root DIR` with agents turned on in FigCraft for the open window, or `figcraft-cli mcp --headless --automation-read-root DIR --automation-write-root
+DIR` without one, see `docs/mcp.md`): it wraps these methods in documented tools and returns images inline.
 
 ## In the browser: `window.figcraft`
 

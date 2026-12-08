@@ -49,9 +49,14 @@ pub const DESIGN_REVIEW: &str = "design-review";
 /// compressed snapshot instead of `Vec<Change>` (#1819, #2041).
 pub const DELTA_SNAPSHOT: &str = "delta-snapshot";
 
+/// The word a client puts in its [`Hello::client_version`] when it reads
+/// [`ServerMsg::LibraryPublished`]: a server tells only clients that say so about team libraries
+/// published while they are in a file (older ones keep asking now and then).
+pub const LIBRARY_NOTICES: &str = "library-notices";
+
 /// The `client_version` this build announces: its version, then what it reads beyond the protocol.
 pub fn client_version() -> String {
-    format!("{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT}", env!("CARGO_PKG_VERSION"))
+    format!("{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES}", env!("CARGO_PKG_VERSION"))
 }
 
 /// Whether `client_version` announces `word`.
@@ -92,6 +97,11 @@ pub fn reads_branches(client_version: &str) -> bool {
 /// A [`Hello::client_version`] that announces [`DELTA_SNAPSHOT`].
 pub fn reads_delta_snapshot(client_version: &str) -> bool {
     announces(client_version, DELTA_SNAPSHOT)
+}
+
+/// A [`Hello::client_version`] that announces [`LIBRARY_NOTICES`].
+pub fn reads_library_notices(client_version: &str) -> bool {
+    announces(client_version, LIBRARY_NOTICES)
 }
 
 /// Join a file's session.
@@ -261,11 +271,11 @@ pub struct EditingText {
 /// ignored: a server drops them, a client skips them.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Signal {
-    /// [`Signal::CHAT`], [`Signal::SPOTLIGHT`], (client to server) [`Signal::NAME`] or (server to
-    /// client) [`Signal::READY`].
+    /// [`Signal::CHAT`], [`Signal::SPOTLIGHT`], [`Signal::EMOTE`], (client to server)
+    /// [`Signal::NAME`] or (server to client) [`Signal::READY`].
     pub kind: String,
     /// Chat: the message (empty: closed). Spotlight: `"on"`, or empty when it stopped. Name: the
-    /// new name.
+    /// new name. Emote: `"<kind> <page> <x> <y>"` (see [`Signal::emote`]).
     pub text: String,
 }
 
@@ -279,6 +289,10 @@ impl Signal {
     /// To the server: the client was renamed. The server keeps the new name and tells everyone,
     /// the client too, with its [`ServerMsg::PeerJoined`] (it isn't passed on as a signal).
     pub const NAME: &str = "name";
+    /// A short-lived reaction burst on a board, at a point of a page: passed on, never kept.
+    pub const EMOTE: &str = "emote";
+    /// Longest emote kind (ASCII letters; the client knows which kinds it draws).
+    pub const MAX_EMOTE_KIND: usize = 16;
     /// Longest name shown to others (characters).
     pub const MAX_NAME: usize = 64;
     /// Longest chat message (characters).
@@ -302,6 +316,25 @@ impl Signal {
         Signal { kind: Signal::NAME.into(), text: name.into() }
     }
 
+    /// A `kind` reaction at `(x, y)` on `page`.
+    pub fn emote(kind: &str, page: NodeId, x: f64, y: f64) -> Signal {
+        Signal { kind: Signal::EMOTE.into(), text: format!("{kind} {} {x} {y}", page.0) }
+    }
+
+    /// An emote's kind, page and point; `None` for anything else, a kind that isn't 1 to
+    /// [`MAX_EMOTE_KIND`](Self::MAX_EMOTE_KIND) ASCII letters, or a point that isn't finite.
+    pub fn emote_of(&self) -> Option<(&str, NodeId, f64, f64)> {
+        if self.kind != Signal::EMOTE {
+            return None;
+        }
+        let mut parts = self.text.split(' ');
+        let kind = parts.next().filter(|k| (1..=Signal::MAX_EMOTE_KIND).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_alphabetic()))?;
+        let page = NodeId(parts.next()?.parse().ok()?);
+        let mut num = || parts.next()?.parse::<f64>().ok().filter(|v| v.is_finite());
+        let (x, y) = (num()?, num()?);
+        parts.next().is_none().then_some((kind, page, x, y))
+    }
+
     /// A spotlight that is on.
     pub fn on(&self) -> bool {
         self.text == "on"
@@ -310,7 +343,9 @@ impl Signal {
     /// Untrusted input made safe to pass on or show: `None` for an unknown kind, a malformed
     /// spotlight, a blank name or anything oversized; a chat's control characters become spaces and
     /// it is cut to [`MAX_CHAT`](Self::MAX_CHAT) characters (an all-blank one is empty: closed); a
-    /// name is trimmed, loses its control characters and is cut to [`MAX_NAME`](Self::MAX_NAME).
+    /// name is trimmed, loses its control characters and is cut to [`MAX_NAME`](Self::MAX_NAME);
+    /// an emote is written again from what [`emote_of`](Self::emote_of) reads (`None` if it reads
+    /// nothing).
     pub fn clean(self) -> Option<Signal> {
         if self.kind.len() + self.text.len() > Signal::MAX_BYTES {
             return None;
@@ -322,6 +357,7 @@ impl Signal {
             }
             Signal::SPOTLIGHT if self.text.is_empty() || self.on() => Some(self),
             Signal::READY if self.text.is_empty() => Some(self),
+            Signal::EMOTE => self.emote_of().map(|(kind, page, x, y)| Signal::emote(kind, page, x, y)),
             Signal::NAME => {
                 let name: String = self.text.trim().chars().filter(|c| !c.is_control()).take(Signal::MAX_NAME).collect();
                 let name = name.trim_end();
@@ -1101,6 +1137,14 @@ pub enum ServerMsg {
     Branches(Vec<SharedBranch>),
     /// A shared branch update, sent to clients announcing [`BRANCHES`].
     Branch(Box<BranchEvent>),
+    /// A team library the file enables was published again on this server: `library` is its id
+    /// (the enabled library's, as the document names it) and `version` the one now kept. Sent at
+    /// once to clients announcing [`LIBRARY_NOTICES`], so they fetch it without waiting for their
+    /// next check.
+    LibraryPublished {
+        library: String,
+        version: u64,
+    },
 }
 
 /// (days since 1970-01-01, seconds-of-day, nanos) → (proleptic Gregorian year, the same wall-clock

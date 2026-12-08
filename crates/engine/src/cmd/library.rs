@@ -16,7 +16,7 @@ use crate::library::{
     is_remote_variable, pending, prune, publish, publishable, published_collections, published_variables,
 };
 use crate::library_relink::{matches, relink, unlinked};
-use crate::library_server::{archive, is_server_link, read_archive, shown_path};
+use crate::library_server::{archive, is_mode_key, is_server_link, mode_key, read_archive, shown_path};
 use crate::live::{NetReply, NetRequest, PublishOptions};
 use crate::params::{boolean, get, id_of, num, req_string, string};
 use crate::{EngineError, Result, Session, bad, spec};
@@ -61,7 +61,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.usage",
             "Library usage",
-            "{library? (an enabled team library: id, name or link; omit for this file's library on its server), days? (the period insertions and detachments are counted over: 1–365, default 30)}  → what files report: {id, name, instances, detached, detachesKnown (false: the server keeps no detaches), days, insertions, detachments, actionsKnown (false: the server keeps no weekly counts), weeks: [{week (its Monday, seconds since 1970 UTC), insertions, detachments}], files: [{name, updated, instances, detached}], components: [{id, name, instances, files, detached, insertions, detachments}]}; `detached` is every instance a file has detached, `insertions` and `detachments` those of the weeks in the period (an insertion is an instance placed, pasted or duplicated)",
+            "{library? (an enabled team library: id, name or link; omit for this file's library on its server), days? (the period insertions and detachments are counted over: 1–365, default 30)}  → what files report: {id, name, instances, detached, detachesKnown (false: the server keeps no detaches), days, insertions, detachments, actionsKnown (false: the server keeps no weekly counts), weeks: [{week (its Monday, seconds since 1970 UTC), insertions, detachments}], periodWeeks: [the Monday of every week the period overlaps, ascending], files: [{name, updated, instances, detached}], components: [{id, name, instances, files, detached, insertions, detachments, weeks}], assetsKnown, assetActionsKnown, styles: [{id, name, type, layers, files, insertions, detachments, weeks}], variables: [{id, name, collection, layers, files, insertions, detachments, weeks}], modes: [{id, name, collection, layers, files, insertions}]}; `detached` is every instance a file has detached, `insertions` and `detachments` those of the weeks in the period, `weeks` one row's week by week (an insertion is an instance placed, pasted or duplicated; a style or variable applied, or a variable mode set, on a layer, or content using it pasted or duplicated); a mode's `layers` are those that set it",
             false,
             usage_cmd
         ),
@@ -486,7 +486,11 @@ fn usage_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let asset_weeks = asset_week_rows(s, &link, since)?;
     let asset_actions = asset_period(asset_weeks.as_deref().unwrap_or_default());
+    let asset_by_week = weeks_by_row(asset_weeks.iter().flatten().map(|w| (w.component.as_str(), w.week, w.insertions, w.detachments)));
     let m = &lib.manifest;
+    let modes = snapshot_modes(&lib);
+    // The variables' reports, or (`modes`) their variable modes'.
+    let reported = |modes: bool| assets.iter().flatten().flat_map(|a| &a.variables).filter(move |(id, _)| is_mode_key(id) == modes);
     // Component → (instances, files using it, instances detached).
     let mut per: std::collections::BTreeMap<NodeId, (u64, u64, u64)> = std::collections::BTreeMap::new();
     let mut rows = Vec::new();
@@ -505,6 +509,7 @@ fn usage_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         per.entry(*c).or_default().2 += u64::from(*k);
     }
     let actions = period_actions(weeks.as_deref().unwrap_or_default());
+    let by_week = weeks_by_row(weeks.iter().flatten().map(|w| (w.component, w.week, w.insertions, w.detachments)));
     for c in actions.per.keys() {
         per.entry(*c).or_default();
     }
@@ -514,7 +519,8 @@ fn usage_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         .iter()
         .map(|(c, (n, f, d))| {
             let (ins, det) = actions.per.get(c).copied().unwrap_or_default();
-            json!({"id": c, "name": m.component(*c).map(|a| a.name.clone()), "instances": n, "files": f, "detached": d, "insertions": ins, "detachments": det})
+            let w = by_week.get(c).cloned().unwrap_or_default();
+            json!({"id": c, "name": m.component(*c).map(|a| a.name.clone()), "instances": n, "files": f, "detached": d, "insertions": ins, "detachments": det, "weeks": w})
         })
         .collect();
     Ok(json!({
@@ -528,17 +534,19 @@ fn usage_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         "detachments": actions.detachments,
         "actionsKnown": weeks.is_some(),
         "weeks": actions.weeks,
+        "periodWeeks": period_weeks(since, crate::cmd::comment::now_secs()),
         "files": rows,
         "components": components,
         "assetsKnown": assets.is_some(),
         "assetActionsKnown": asset_weeks.is_some(),
-        "styles": asset_rows(assets.iter().flatten().map(|a| &a.styles), &asset_actions, |id| {
+        "styles": asset_rows(assets.iter().flatten().flat_map(|a| &a.styles), (&asset_actions, &asset_by_week), |id| {
             m.style(id).map(|x| json!({"name": x.name, "type": x.kind}))
         }),
-        "variables": asset_rows(assets.iter().flatten().map(|a| &a.variables), &asset_actions, |id| {
+        "variables": asset_rows(reported(false), (&asset_actions, &asset_by_week), |id| {
             let v = m.variable(id)?;
             Some(json!({"name": v.name, "collection": m.collection(&v.collection).map(|c| c.name.clone())}))
         }),
+        "modes": mode_rows(asset_rows(reported(true), (&asset_actions, &asset_by_week), |id| modes.get(id).cloned())),
     }))
 }
 
@@ -563,16 +571,70 @@ fn asset_period(weeks: &[WeekActions<String>]) -> std::collections::BTreeMap<&st
     per
 }
 
-/// The style or variable reports' totals, the most used first: each one's `id`, `layers`, `files`,
-/// `insertions` and `detachments` in the period, with what `describe` says of it (nothing for one
-/// no longer published). One only inserted or detached is listed too, when it's of this kind.
+/// Each component's, style's or variable's insertions and detachments week by week (ascending),
+/// from `(key, week, insertions, detachments)` rows; only the weeks with any.
+fn weeks_by_row<K: Ord>(rows: impl Iterator<Item = (K, u64, u32, u32)>) -> std::collections::BTreeMap<K, Vec<Value>> {
+    let mut per = std::collections::BTreeMap::<K, std::collections::BTreeMap<u64, (u64, u64)>>::new();
+    for (key, week, ins, det) in rows {
+        let e = per.entry(key).or_default().entry(week).or_default();
+        e.0 += u64::from(ins);
+        e.1 += u64::from(det);
+    }
+    let weeks = |w: std::collections::BTreeMap<u64, (u64, u64)>| -> Vec<Value> {
+        w.into_iter().map(|(week, (i, d))| json!({"week": week, "insertions": i, "detachments": d})).collect()
+    };
+    per.into_iter().map(|(k, w)| (k, weeks(w))).collect()
+}
+
+/// The start of the week `t` falls in (seconds since 1970 UTC, a Monday at 00:00), as the server
+/// keeps weeks.
+fn week_of(t: u64) -> u64 {
+    let Some(at) = i64::try_from(t).ok().and_then(|t| chrono::DateTime::from_timestamp(t, 0)) else {
+        return t;
+    };
+    let monday = at.date_naive().week(chrono::Weekday::Mon).first_day();
+    monday.and_time(chrono::NaiveTime::MIN).and_utc().timestamp().try_into().unwrap_or(0)
+}
+
+/// The Mondays of the weeks a period from `since` to `now` overlaps, ascending: the weeks a chart
+/// of it shows, those without counts too.
+fn period_weeks(since: u64, now: u64) -> Vec<u64> {
+    let (first, last) = (week_of(since), week_of(now));
+    (0..=54u64).map(|i| first + i * 7 * 86_400).take_while(|w| *w <= last).collect()
+}
+
+/// Each style's, variable's or variable mode's period totals and its weeks ([`asset_period`],
+/// [`weeks_by_row`]).
+type AssetActions<'a, 'b> = (&'b std::collections::BTreeMap<&'a str, (u64, u64)>, &'b std::collections::BTreeMap<&'a str, Vec<Value>>);
+
+/// The variable modes of library `lib`'s collections by their reported keys
+/// ([`mode_key`]), each with its name and its collection's.
+fn snapshot_modes(lib: &PublishedLibrary) -> std::collections::HashMap<String, Value> {
+    let collections = lib.doc.variables.collections.iter().filter_map(|c| Some((c, lib.manifest.collection(&c.id)?)));
+    collections.flat_map(|(c, named)| c.modes.iter().map(|x| (mode_key(&c.id, &x.id), json!({"name": x.name, "collection": named.name})))).collect()
+}
+
+/// Variable mode rows of [`asset_rows`]: a mode is set, never detached, so they have no
+/// detachments (nor the weeks charted for styles and variables).
+fn mode_rows(mut rows: Vec<Value>) -> Vec<Value> {
+    for r in rows.iter_mut().filter_map(Value::as_object_mut) {
+        r.remove("detachments");
+        r.remove("weeks");
+    }
+    rows
+}
+
+/// The style, variable or variable mode reports' totals (each file's count of one), the most used
+/// first: each one's `id`, `layers`, `files`, `insertions` and `detachments` in the period and
+/// their `weeks`, with what `describe` says of it (nothing for one no longer published). One only
+/// inserted or detached is listed too, when it's of this kind.
 fn asset_rows<'a>(
-    reports: impl Iterator<Item = &'a Vec<(String, u32)>>,
-    actions: &std::collections::BTreeMap<&str, (u64, u64)>,
+    reports: impl Iterator<Item = &'a (String, u32)>,
+    (actions, weeks): AssetActions<'_, '_>,
     describe: impl Fn(&str) -> Option<Value>,
 ) -> Vec<Value> {
     let mut per = std::collections::BTreeMap::<&str, (u64, u64)>::new();
-    for (id, n) in reports.flatten() {
+    for (id, n) in reports {
         let e = per.entry(id).or_default();
         e.0 += u64::from(*n);
         e.1 += 1;
@@ -587,6 +649,7 @@ fn asset_rows<'a>(
         let (insertions, detachments) = actions.get(id).copied().unwrap_or_default();
         (r["id"], r["layers"], r["files"]) = (json!(id), json!(layers), json!(files));
         (r["insertions"], r["detachments"]) = (json!(insertions), json!(detachments));
+        r["weeks"] = json!(weeks.get(id).cloned().unwrap_or_default());
         r
     };
     rows.into_iter().map(row).collect()

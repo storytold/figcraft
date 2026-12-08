@@ -227,7 +227,7 @@ fn branch_commands_survive_junk_params_in_a_live_session() {
             for j in &junk {
                 let s = room.s(0);
                 if s.docs.len() > tab {
-                    let _ = s.execute("doc.switch", &json!({"index": tab}));
+                    s.execute("doc.switch", &json!({"index": tab})).unwrap();
                 }
                 if let Err(crate::EngineError::Internal { cmd, msg }) = s.execute(id, j) {
                     panic!("{cmd} panicked on {j}: {msg}");

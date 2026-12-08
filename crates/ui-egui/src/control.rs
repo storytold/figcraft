@@ -603,7 +603,9 @@ pub fn background(app: &mut FigApp, ctx: &Context) {
             let before = app.control_synthetic;
             app.control_synthetic = true;
             crate::windows::guard(app, ctx, |app| {
-                res = figcraft_engine::file_access::confined(r.roots.as_ref(), || handle(app, ctx, &r.method, &r.params));
+                res = figcraft_engine::file_access::from_automation(|| {
+                    figcraft_engine::file_access::confined(r.roots.as_ref(), || handle(app, ctx, &r.method, &r.params))
+                });
             });
             app.control_synthetic = before;
             res
@@ -844,7 +846,9 @@ fn route_queued(app: &mut FigApp, ctx: &Context, viewport: egui::ViewportId, now
     // restored so a batch already in a frame's raw input keeps its own provenance).
     let before = app.control_synthetic;
     app.control_synthetic = true;
-    let res = figcraft_engine::file_access::confined(r.roots.as_ref(), || handle(app, ctx, &r.method, &r.params));
+    let res = figcraft_engine::file_access::from_automation(|| {
+        figcraft_engine::file_access::confined(r.roots.as_ref(), || handle(app, ctx, &r.method, &r.params))
+    });
     app.control_synthetic = before;
     if r.method == "ui.input" && std::mem::take(&mut app.control_input_queued) {
         // The frame that applies the batch runs confined to its roots: a queued shortcut (Save)
@@ -1234,10 +1238,11 @@ fn ui_input(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String>
     }
     // Controller buttons go straight to the prototype playing (its next frame takes them).
     if !pads.is_empty() {
-        match (app.ui.present.as_mut(), app.ui.preview.as_mut()) {
-            (Some(p), _) => p.pads.extend(pads),
-            (None, Some(pane)) => pane.player.pads.extend(pads),
-            (None, None) => return Err("controller buttons go to a prototype that is playing: run proto.present or proto.preview".into()),
+        match (app.ui.present.as_mut(), app.ui.preview.as_mut(), app.ui.present_window.as_mut()) {
+            (Some(p), _, _) => p.pads.extend(pads),
+            (None, Some(pane), _) => pane.player.pads.extend(pads),
+            (None, None, Some(w)) => w.pres.pads.extend(pads),
+            (None, None, None) => return Err("controller buttons go to a prototype that is playing: run proto.present or proto.preview".into()),
         }
     }
     app.control_input_queued = app.push_control_input(events);
@@ -1469,6 +1474,10 @@ fn ui_set_panels(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), Strin
     // The preview pane in an OS window of its own (true) or over the canvas (false).
     if let Some(on) = p.get("previewWindow").and_then(Value::as_bool) {
         app.ui.preview.as_mut().ok_or("no preview is open")?.window = on;
+    }
+    // The presentation in a window of its own: false or null closes the window, ending it.
+    if matches!(p.get("presentWindow"), Some(Value::Bool(false) | Value::Null)) {
+        app.ui.present_window = None;
     }
     // Scroll the presented screen (the full-window player, else the preview pane) to [x, y].
     if let Some(s) = p.get("presentScroll").and_then(Value::as_array) {
@@ -1703,6 +1712,13 @@ fn handle_method(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Re
             in_document(app, p, |s| s.execute("file.export", &params).map_err(|e| e.to_string()))
         }
         "app.quit" => {
+            // With Keep unsaved files when quitting on, unsaved files are kept for the next start
+            // only when their copies were written: when one can't be, the quit is refused and the
+            // files stay open, rather than going without them.
+            let unsaved = app.session.docs.iter().any(|d| figcraft_engine::branches::needs_copy(&app.session, d));
+            if unsaved && app.session.prefs.keep_unsaved && !app.quit_keeps_unsaved() {
+                return Err("app.quit: unsaved files couldn't be kept for the next start (a recovery copy couldn't be written): save them or close them, or turn off pref.keepUnsaved to quit without them".into());
+            }
             app.ui.quit = true;
             ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
             Ok(json!({"ok": true}))
@@ -1736,6 +1752,7 @@ fn pointer(app: &mut FigApp, p: &Value) -> Result<Value, String> {
         alt: b(p, "alt"),
         cmd: b(p, "cmd"),
         ctrl: b(p, "ctrl"),
+        space: b(p, "space"),
         zoom,
         pressure: pressure("pressure"),
     };
