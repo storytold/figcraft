@@ -1539,7 +1539,6 @@ status = "draft — needs native review"
 "Recent" = "हाल के"
 "Recent files" = "हाल की फ़ाइलें"
 "Recents" = "हाल के"
-"Recovered {n} unsaved files after the app quit unexpectedly: save them to keep them" = { one = "ऐप के अचानक बंद होने के बाद एक बिना सहेजी फ़ाइल वापस मिली: उसे रखने के लिए सहेजें", other = "ऐप के अचानक बंद होने के बाद {n} बिना सहेजी फ़ाइलें वापस मिलीं: उन्हें रखने के लिए सहेजें" }
 "Rectangle" = "आयत"
 "Rectangles" = "आयत"
 "Red" = "लाल"
