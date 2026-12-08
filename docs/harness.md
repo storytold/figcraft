@@ -215,7 +215,8 @@ instructions and tool definitions every request carries, up to 800,000 character
 larger than that is refused before it is sent, and a window with no room left at all refuses
 every request with a message saying so. Older tool output is left out of the conversation to fit,
 the last eight messages stay whole, and a conversation that still does not fit is refused before
-it is sent. The conversation itself is shortened only once the model's limits are known: a
+it is sent. The check runs on a shortened copy, so a refused request leaves the conversation as it
+was. The conversation itself is shortened only once the model's limits are known: a
 reopened one is not trimmed when it is loaded, and while a lookup has failed each request sends a
 shortened copy, so the conversation keeps every step for when the lookup succeeds. A failed lookup
 is logged without the endpoint's answer.

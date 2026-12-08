@@ -182,7 +182,7 @@ impl Agent {
                 self.context_window()
             ));
         }
-        self.trim();
+        // Checked on a shortened copy first: a refused request leaves the conversation as it was.
         if self.messages.last().map(message_chars).unwrap_or(0) > self.budget() {
             self.messages.pop();
             return Err("this request is too large for the model's context window; attach fewer or smaller images, or shorten it".into());
@@ -191,6 +191,7 @@ impl Agent {
             self.messages.pop();
             return Err(e);
         }
+        self.trim();
 
         for _step in 0..MAX_STEPS {
             if cancel.load(Ordering::Relaxed) {
@@ -532,13 +533,13 @@ impl Agent {
         }
     }
 
-    /// The conversation as the next request sends it: within the budget, without images for a
-    /// model that reads none. Refused when even the shortened conversation does not fit (the last
-    /// steps are kept whole).
+    /// The conversation as the next request sends it: within the budget (shortened on a copy, the
+    /// conversation itself is not changed), without images for a model that reads none. Refused
+    /// when even the shortened conversation does not fit (the last steps are kept whole).
     fn sendable(&self) -> Result<std::borrow::Cow<'_, [Message]>, String> {
         let budget = self.budget();
         let mut messages = std::borrow::Cow::Borrowed(self.messages.as_slice());
-        if !self.limits_confirmed() {
+        if messages.iter().map(message_chars).sum::<usize>() > budget {
             trim_messages(messages.to_mut(), budget);
         }
         // A model that reads no images gets none, also from earlier in the conversation (a chat
@@ -1207,16 +1208,41 @@ mod tests {
                 images: vec![],
             }],
         };
-        agent.messages = (0..6).map(step).collect();
-        agent.trim();
+        // Older steps trimming would shorten, then six recent ones that never fit together.
+        agent.messages = (0..10).map(step).collect();
+        let before = agent.messages.clone();
         let err = agent.sendable().err().unwrap_or_default();
         assert!(err.contains("too large for the model's context window"), "{err}");
-        // Through a request: refused before reaching the (unreachable) endpoint, and the new
-        // message is not kept.
+        // Through a request: refused before reaching the (unreachable) endpoint, the new message
+        // is not kept, and the older steps keep their output.
         let cancel = Arc::new(AtomicBool::new(false));
         let err = agent.run_turn("hi", None, &|_| {}, &cancel).err().unwrap_or_default();
         assert!(err.contains("even with older tool output left out"), "{err}");
-        assert_eq!(agent.messages.len(), 6);
+        assert_eq!(serde_json::to_value(&agent.messages).ok(), serde_json::to_value(&before).ok(), "the conversation is unchanged");
+    }
+
+    #[test]
+    fn a_request_too_large_on_its_own_leaves_the_conversation_unchanged() {
+        let mut agent = agent_for("https://example.test/v1", "m");
+        report(&mut agent, ModelLimits::default());
+        let budget = agent.budget();
+        let step = |_| Message {
+            role: Role::User,
+            blocks: vec![Block::ToolResult {
+                id: "t".into(),
+                name: "inspect_document".into(),
+                ok: true,
+                text: "x".repeat(budget / 10),
+                images: vec![],
+            }],
+        };
+        // Older output that a sent request would shorten, with room left for a small request.
+        agent.messages = (0..12).map(step).collect();
+        let before = agent.messages.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let err = agent.run_turn(&"y".repeat(budget + 1), None, &|_| {}, &cancel).err().unwrap_or_default();
+        assert!(err.contains("this request is too large"), "{err}");
+        assert_eq!(serde_json::to_value(&agent.messages).ok(), serde_json::to_value(&before).ok(), "the conversation is unchanged");
     }
 
     #[test]
