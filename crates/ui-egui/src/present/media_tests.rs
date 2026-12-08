@@ -249,6 +249,12 @@ fn each_video_fill_of_a_layer_plays_by_its_own_options() {
     doc.get_mut(v).unwrap().fills = vec![Paint::image(first, ImageScaleMode::Fill), Paint::image(second, ImageScaleMode::Fill)];
     ex(&mut s, "proto.videoPlayback", json!({"id": v, "index": 0, "loop": false}));
     ex(&mut s, "proto.videoPlayback", json!({"id": v, "index": 1, "autoplay": false, "mute": false}));
+    let skip = json!({"type": "video", "dest": v, "op": "skipTo", "secs": 0.1});
+    for (k, action) in
+        [("L", json!({"type": "video", "dest": v, "op": "play"})), ("P", json!({"type": "video", "dest": v, "op": "pause"})), ("F", skip)]
+    {
+        ex(&mut s, "proto.interaction.add", json!({"id": v, "trigger": key(k), "action": action, "transition": {"type": "instant"}}));
+    }
     let mut u = Harness::new(s);
     u.run("proto.present", json!({"start": a}));
     let fill = |u: &Harness, k: usize| {
@@ -264,6 +270,13 @@ fn each_video_fill_of_a_layer_plays_by_its_own_options() {
     let (at, playing, _) = fill(&u, 0);
     assert!(!playing && at > 0.2 && at < 0.3, "fill 0 doesn't loop: it holds its last frame: {at}");
     assert_eq!(fill(&u, 1), (0.0, false, false), "fill 1 still waits");
+    // Play, pause and skip move the layer's playback, but each fill keeps its own Mute.
+    for (k, playing) in [(Key::L, true), (Key::P, false), (Key::F, false)] {
+        press(&mut u, k);
+        let (first, second) = (fill(&u, 0), fill(&u, 1));
+        assert_eq!((first.1, second.1), (playing, playing), "{k:?} plays or holds the layer's videos");
+        assert!(first.2 && !second.2, "{k:?} leaves fill 0 muted and fill 1 unmuted: {first:?} {second:?}");
+    }
 }
 
 #[test]

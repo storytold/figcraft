@@ -9,12 +9,12 @@ use figcraft_doc::proto::{MAX_VIDEO_SECS, VideoOp};
 use super::{Document, NodeId, OverlayState, Presenter, Trigger, Value, json};
 
 /// A video layer's playback after an action changed it. `playhead` is `None` until an action
-/// moves, plays or pauses the video (a mute leaves it so): until then each video fill plays by
-/// its own options.
-#[derive(Clone, Copy, Debug)]
+/// moves, plays or pauses the video, and `muted` until one mutes or unmutes it: until then each
+/// video fill keeps its own options for that.
+#[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Media {
     pub(super) playhead: Option<Playhead>,
-    pub(super) muted: bool,
+    pub(super) muted: Option<bool>,
 }
 
 /// Layer `id`'s first video fill, with its length and the seconds a frame shows.
@@ -88,7 +88,7 @@ impl Presenter {
     fn media_of(&self, img: &ImagePaint, id: NodeId) -> (Playhead, bool) {
         let m = self.media.get(&id);
         let playhead = m.and_then(|m| m.playhead).unwrap_or(Playhead { offset: 0.0, playing: img.video.autoplay });
-        (playhead, m.map_or(img.video.muted, |m| m.muted))
+        (playhead, m.and_then(|m| m.muted).unwrap_or(img.video.muted))
     }
 
     /// Run video action `op` on layer `dest`'s video (`n`: the seconds a skip takes). False when
@@ -97,7 +97,7 @@ impl Presenter {
         let Some((img, total, _)) = video(doc, dest) else { return false };
         let t = self.media_clock(doc, dest, now);
         let (playhead, muted) = self.media_of(img, dest);
-        let mut m = Media { playhead: self.media.get(&dest).and_then(|m| m.playhead), muted };
+        let mut m = self.media.get(&dest).copied().unwrap_or_default();
         // It ran to its end and stopped there (it doesn't loop).
         let ended = !img.video.looping && playhead.time(t) >= total;
         let mut shown = img.clone();
@@ -115,11 +115,11 @@ impl Presenter {
             VideoOp::SkipBackward => (seek(at - n), playing),
             VideoOp::SkipTo => (seek(n), playing),
             VideoOp::MuteUnmute | VideoOp::Mute | VideoOp::Unmute => {
-                m.muted = match op {
+                m.muted = Some(match op {
                     VideoOp::Mute => true,
                     VideoOp::Unmute => false,
-                    _ => !m.muted,
-                };
+                    _ => !muted,
+                });
                 self.media.insert(dest, m);
                 return true;
             }
