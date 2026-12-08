@@ -360,7 +360,7 @@ impl Services for WebServices {
             return true;
         }
         if let Some(bridge) = &self.host {
-            return bridge.post_save(name, bytes);
+            return bridge.post_save(name, bytes, None);
         }
         match download(name, bytes) {
             Ok(()) => true,
@@ -382,8 +382,8 @@ impl Services for WebServices {
         }
         if self.download(name, bytes) { Delivery::Saved } else { Delivery::Refused }
     }
-    fn host_file(&self) -> Option<String> {
-        self.host.as_ref()?.host_file()
+    fn host_file(&self, doc: u64) -> Option<String> {
+        self.host.as_ref()?.host_file(doc)
     }
     fn clipboard_set_text(&mut self, s: &str) {
         figcraft_ui_egui::egui_copy_text(&self.ctx, s);

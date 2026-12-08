@@ -76,6 +76,11 @@ impl FileSnapshot {
         }
     }
 
+    /// The uid of the tab the snapshot was taken of.
+    pub fn uid(&self) -> u64 {
+        self.uid
+    }
+
     /// The file's bytes: content, thumbnail and version history.
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.encode_at(self.path.as_deref())

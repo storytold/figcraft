@@ -24,7 +24,13 @@ pub struct PendingOpen {
     pub target: Option<ImportTarget>,
     /// The file's contents still on their way; they go into `params` as `data` once read.
     pub read: Option<ReadFuture>,
+    /// Told, once a `file.open` ran, the tab (document uid) it opened as, or `None` when it opened
+    /// none: whoever queued the file learns which tab is that file's.
+    pub opened: Option<Opened>,
 }
+
+/// [`PendingOpen::opened`].
+pub type Opened = Box<dyn FnOnce(&mut FigApp, Option<u64>)>;
 
 pub struct ImportTarget {
     pub uid: u64,
@@ -39,7 +45,7 @@ pub(crate) fn open_dropped(app: &mut FigApp, f: &egui::DroppedFileHandle) {
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let (params, read) =
         if path.exists() { (json!({"path": path.to_string_lossy()}), None) } else { (json!({"name": name}), Some(crate::dropped_bytes(f, &name))) };
-    app.ui.pending_opens.push(PendingOpen { label: name, params, command: "file.open", target: None, read });
+    app.ui.pending_opens.push(PendingOpen { label: name, params, command: "file.open", target: None, read, opened: None });
 }
 
 fn run_pending(app: &mut FigApp, pending: PendingOpen) -> Option<Value> {
@@ -148,9 +154,15 @@ pub fn pending_opens(app: &mut FigApp, ctx: &egui::Context) {
                 pending.params["x"] = json!(x);
             }
             let page = pending.target.as_ref().map(|t| (t.uid, t.page));
+            let opened = pending.opened.take();
             let result = run_pending(app, pending);
             if result.is_some() && command == "file.open" {
                 app.ui.home = false;
+            }
+            if let Some(opened) = opened {
+                let index = result.as_ref().filter(|_| command == "file.open").and_then(|r| r.get("index")?.as_u64());
+                let uid = index.and_then(|i| app.session.docs.get(usize::try_from(i).ok()?)).map(|d| d.uid);
+                opened(app, uid);
             }
             if canvas {
                 let right = result.as_ref().and_then(|r| r.get("id")?.as_u64()).and_then(|id| {
