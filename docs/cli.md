@@ -370,7 +370,10 @@ The one-shot `run` has no network link.
 The desktop app's own command line is `figcraft [--control PORT] [--fresh] [files…]
 [figcraft://join?…]`: files and an invite link open in front of the windows and tabs from last
 time, which open again by themselves (unless Preferences ▸ Start on the Home screen); `--fresh`
-starts without them once (`session.restore` still brings them back in that run).
+starts without them once (`session.restore` still brings them back in that run). Holding Shift
+while the app starts does the same as `--fresh`: the Home screen opens, with Restore last session
+on offer. The key is read on Windows, macOS and X11; on Wayland the app can't tell whether it is
+held and starts as usual.
 
 ### `plugin publish <folder> --server ws://host:port/[?key=KEY] [--key KEY]`
 

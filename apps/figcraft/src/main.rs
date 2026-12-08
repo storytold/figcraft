@@ -3,8 +3,8 @@
 //! Usage: `figcraft [--control <port>] [--fresh] [files…] [figcraft://join?…]` (an invite link
 //! joins that live session; the app registers itself as the opener of such links:
 //! `collab.registerLinks`). The windows and tabs from last time open again (unless Preferences ▸
-//! Start on the Home screen; `--fresh` starts without them once), and files and links given here
-//! open in front of them.
+//! Start on the Home screen; `--fresh`, or Shift held as the app starts, starts without them
+//! once), and files and links given here open in front of them.
 //!
 //! `--control <port>` (or `FIGCRAFT_CONTROL_PORT`) starts a localhost JSON-lines control server:
 //! `{"id":1,"method":"engine.execute","params":{"command":"shape.rectangle","params":{"x":0,"y":0,"width":100,"height":100}}}`
@@ -44,6 +44,7 @@ mod process_identity;
 mod profile_root;
 mod recovery;
 mod services;
+mod start_shift;
 mod startup;
 mod user_name;
 mod window_frame;
@@ -415,6 +416,8 @@ fn main() -> eframe::Result {
             std::process::exit(2);
         }
     };
+    // Shift held as the app starts does what `--fresh` does, read once before any window opens.
+    let fresh = start_shift::starts_fresh(args.fresh, start_shift::shift_held);
     // The control channel is the stable app's (agents, automation): a Nightly never opens one,
     // and never inherits the environment variable that would.
     let port = if nightly { None } else { args.control.or_else(|| std::env::var("FIGCRAFT_CONTROL_PORT").ok().and_then(|p| p.parse().ok())) };
@@ -494,9 +497,9 @@ fn main() -> eframe::Result {
     let saved_main = session.prefs.session.windows.first().cloned();
     let before: Vec<u64> = session.docs.iter().map(|d| d.uid).collect();
     let start = if saved_main.is_some() {
-        services::start_session(services::config_dir().as_deref(), session, args.fresh)
+        services::start_session(services::config_dir().as_deref(), session, fresh)
     } else {
-        if reopens_files(first_run, session.prefs.start_on_home || args.fresh) {
+        if reopens_files(first_run, session.prefs.start_on_home || fresh) {
             for (path, e) in session.reopen_files() {
                 log::error!("{path}: {e}");
                 let name = std::path::Path::new(&path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());

@@ -541,15 +541,15 @@ on, a copy that can't be written refuses the quit with an error and leaves the f
 ### Session restore
 
 The desktop app keeps its windows and tabs with the preferences as they change and opens them
-again at the next start (see [ui-parity.md](ui-parity.md)); `figcraft --fresh` starts without
-them. `ui.inspect` reports it as `session`:
+again at the next start (see [ui-parity.md](ui-parity.md)); `figcraft --fresh`, or holding
+Shift as the app starts (Windows, macOS, X11), starts without them. `ui.inspect` reports it as `session`:
 
 - `saved`: the session kept now, `{windows: [{rect, maximized, fullscreen, monitor, tabs: [{path}
   | {server, file}, page, view: [cx, cy, zoom]], front, leftTab, rightTab, leftCollapsed,
   panelWidths}]}`, the main window first. Tabs are saved files and your online files (their
   server and id, never a token); documents never saved aren't in it.
 - `startOnHome`: the preference that starts on the Home screen instead (`pref.startOnHome {on?}`).
-- `offered`: this run started without the last run's session (that preference, `--fresh`, or the
+- `offered`: this run started without the last run's session (that preference, `--fresh`, Shift held at start, or the
   last run never got through restoring), and `session.restore` brings it back.
 - `joining`: restored online files still on their way from their servers.
 - `monitors`: the screens the app knows, `[[x, y, width, height]]`.
