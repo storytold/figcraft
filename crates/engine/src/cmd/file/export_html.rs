@@ -66,7 +66,7 @@ const MAX_SIDE: f64 = 8192.0;
 ///
 /// Screens list the sections around them (`data-g`), and `last` keeps the screen shown last in each
 /// section: a link to a section (its `data-g`, `data-enter-g` and so on) opens that screen, else
-/// the section's first (the link's own screen).
+/// the section's first (the link's own screen). A hover screen counts as shown, as in the player.
 const NAV_SCRIPT: &str = concat!(
     "const R=matchMedia('(prefers-reduced-motion: reduce)'),b=document.body;",
     "const under=()=>document.querySelector('.s:target')||document.querySelector('.start'),shown=()=>h?h.s:under();",
@@ -98,8 +98,10 @@ const NAV_SCRIPT: &str = concat!(
     "return x>=r.left&&x<r.right&&y>=r.top&&y<r.bottom}).reverse();",
     "const left=inside.filter(a=>!hits.includes(a)),entered=hits.filter(a=>!inside.includes(a));inside=hits;",
     "for(const a of left)if(act(a,'leave'))return;for(const a of entered)if(act(a,'enter'))return;",
-    "const top=hits.find(a=>a.dataset.hover),s=top&&!h&&entered.includes(top)&&document.querySelector(top.dataset.hover);",
-    "if(s){h={a:top,r:clip(top.getBoundingClientRect(),v),s};s.classList.add('hov');b.classList.add('h');inside=[]}};",
+    // A hover to a section shows the screen shown last in it; the screen it shows counts as shown.
+    "const top=hits.find(a=>a.dataset.hover),d=top&&top.dataset,to=d&&(d.hoverG&&last[d.hoverG]?'#'+last[d.hoverG]:d.hover);",
+    "const s=to&&!h&&entered.includes(top)&&to!=='#'+under().id&&document.querySelector(to);",
+    "if(s){h={a:top,r:clip(top.getBoundingClientRect(),v),s};seen(s);s.classList.add('hov');b.classList.add('h');inside=[]}};",
     "document.addEventListener('pointermove',e=>{if(e.pointerType!=='touch')track(e.clientX,e.clientY)});",
     // Scrolling moves hotspots under a pointer that stays still.
     "document.addEventListener('scroll',()=>{if(px!=null)track(px,py)},true);",
@@ -282,11 +284,13 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
                 // A pointer link's transition and its reverse: `data-enter-t` and so on. While
                 // hovering shows at once.
                 if let Link::Screen(_, (tr, ms, easing), section) = *link
-                    && matches!(on, On::Enter | On::Leave)
+                    && *on != On::Click
                 {
-                    for (attr, tr) in [("t", tr), ("r", tr.reversed())] {
-                        if tr != Transition::Instant {
-                            let _ = write!(attrs, " data-{name}-{attr}=\"{}\"", motion_class(&mut motions, tr, ms, easing));
+                    if matches!(on, On::Enter | On::Leave) {
+                        for (attr, tr) in [("t", tr), ("r", tr.reversed())] {
+                            if tr != Transition::Instant {
+                                let _ = write!(attrs, " data-{name}-{attr}=\"{}\"", motion_class(&mut motions, tr, ms, easing));
+                            }
                         }
                     }
                     // The section it goes to, as a click's `data-g`.
