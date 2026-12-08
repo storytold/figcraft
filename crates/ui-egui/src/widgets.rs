@@ -271,7 +271,8 @@ pub(crate) struct Jump {
 /// An axis has landed when the pointer is nearer where it was sent than where it was and got
 /// there in one go: this frame's move has the jump in it (more than half of it, which no hand
 /// moves in a frame), or, having left the window (no continuous move to tell by), the pointer is
-/// back right where it was sent (within [`WRAP_NEAR`]), not just on that side. So a hand that
+/// back right where it was sent (within [`WRAP_NEAR`]) in the frame it comes back, not just on
+/// that side nor there only later. So a hand that
 /// moves back past the middle after a jump that never happened, in the window or out of it and
 /// back, isn't taken for it. The move it lands with is the jump and the hand's (none of the
 /// hand's where egui saw no continuous move). A jump that hasn't landed within [`WRAP_WAIT`] (the
@@ -283,7 +284,8 @@ pub(crate) fn land(jump: Option<Jump>, at: Option<egui::Pos2>, delta: egui::Vec2
         jump.gone = true;
         return (hand, landed, Some(jump));
     };
-    let back_there = jump.gone && at.distance(jump.to) <= WRAP_NEAR;
+    // Only the frame it comes back in tells by where it is: after that it is the hand's again.
+    let back_there = std::mem::take(&mut jump.gone) && at.distance(jump.to) <= WRAP_NEAR;
     for a in 0..2 {
         let j = jump.to[a] - jump.from[a];
         let in_move = (delta[a] - j).abs() < delta[a].abs();

@@ -453,12 +453,13 @@ fn a_scrubbed_pointer_wraps_at_the_screen_edge_it_moves_towards() {
         // Out of the window: still waiting; back in where it was sent (egui sees no continuous move): landed.
         (jump, None, none, 1.02, (none, none, Some(gone))),
         (gone, Some(pos2(16.0, 300.0)), none, 1.02, (none, vec2(-1432.0, 0.0), None)),
-        (gone, Some(pos2(1430.0, 300.0)), none, 1.02, (none, none, Some(gone))),
+        (gone, Some(pos2(1430.0, 300.0)), none, 1.02, (none, none, Some(jump))),
         // A jump that never happened, the pointer out of the window and back in on the side it
-        // was sent to but not where: no landing (a hand's own way back).
-        (gone, Some(pos2(600.0, 300.0)), none, 1.2, (none, none, Some(gone))),
-        (gone, Some(pos2(30.0, 300.0)), none, 1.2, (none, none, Some(gone))),
-        (gone, Some(pos2(6.0, 500.0)), none, 1.2, (none, none, Some(gone))),
+        // was sent to but not where: no landing (a hand's own way back), and from then on only a
+        // move with the jump in it lands it.
+        (gone, Some(pos2(600.0, 300.0)), none, 1.2, (none, none, Some(jump))),
+        (gone, Some(pos2(30.0, 300.0)), none, 1.2, (none, none, Some(jump))),
+        (gone, Some(pos2(6.0, 500.0)), none, 1.2, (none, none, Some(jump))),
         // Not landed in time: given up, and a move that would have landed it is the hand's.
         (jump, Some(pos2(1438.0, 302.0)), vec2(0.0, 2.0), 1.0 + WRAP_WAIT, (vec2(0.0, 2.0), none, None)),
         (jump, Some(pos2(16.0, 300.0)), vec2(-1422.0, 0.0), 1.0 + WRAP_WAIT, (vec2(-1422.0, 0.0), none, None)),
@@ -468,7 +469,18 @@ fn a_scrubbed_pointer_wraps_at_the_screen_edge_it_moves_towards() {
     // Up from the bottom edge, never happened; out and back in high on the screen: not the jump,
     // so no height is taken for it (the speed stays by where the pointer really is).
     let up = Jump { from: pos2(700.0, 898.0), to: pos2(700.0, 6.0), asked: 1.0, gone: true };
-    assert_eq!(land(Some(up), Some(pos2(700.0, 200.0)), none, 1.2), (none, none, Some(up)));
+    let back_in = Jump { gone: false, ..up };
+    assert_eq!(land(Some(up), Some(pos2(700.0, 200.0)), none, 1.2), (none, none, Some(back_in)));
+    // Then the hand moves up to where it was sent: its own move, no landing, no height for it.
+    let (mut at, mut jump) = (pos2(700.0, 200.0), Some(back_in));
+    for k in 1..=24 {
+        let step = vec2(0.0, -8.0);
+        at += step;
+        let (hand, landed, still) = land(jump, Some(at), step, 1.2 + 0.01 * f64::from(k));
+        assert_eq!((hand, landed), (step, none), "the hand's move at {at:?}");
+        jump = still;
+    }
+    assert!(at.distance(up.to) <= crate::widgets::WRAP_NEAR, "ended up next to where it was sent ({at:?})");
     assert_eq!(land(Some(up), Some(pos2(704.0, 12.0)), none, 1.2), (none, vec2(0.0, -892.0), None), "back where it was sent");
     let corner = Jump { from: pos2(1438.0, 898.0), to: pos2(6.0, 6.0), asked: 1.0, gone: false };
     let half = Jump { from: pos2(6.0, 898.0), ..corner };
@@ -528,6 +540,36 @@ fn a_failed_jump_then_the_pointer_back_in_elsewhere_is_no_jump() {
     screen_frame(&mut u, vec![press(false, end)]);
     screen_frame(&mut u, vec![]);
     let (speed, _) = crate::widgets::scrub_speed(f64::from(from.y - back.y));
+    assert_eq!(geom(&u, a).0 - x0, (20.0 * speed).round(), "40 points at the speed of where the pointer is");
+}
+
+/// The same failed jump up from the bottom edge, the pointer back in away from where it was sent,
+/// then moved by the hand right up to there: still no jump, so no height is taken for it.
+#[test]
+fn a_failed_jump_isnt_landed_by_the_hand_moving_to_its_target_after_coming_back() {
+    let (mut u, a, _) = setup();
+    let press = |pressed, pos| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let from = label(&mut u, "X");
+    let bottom = pos2(from.x, u.screen.y - 1.0);
+    screen_frame(&mut u, vec![Event::PointerMoved(from), press(true, from)]);
+    screen_frame(&mut u, vec![Event::PointerMoved(pos2(from.x, (from.y + bottom.y) / 2.0))]);
+    let to = moved_pointer(&screen_frame(&mut u, vec![Event::PointerMoved(bottom)])).expect("a wrap at the bottom edge");
+    screen_frame(&mut u, vec![Event::PointerGone]);
+    let mut at = pos2(from.x, to.y + 60.0);
+    screen_frame(&mut u, vec![Event::PointerMoved(at)]);
+    while at.y > to.y + 4.0 {
+        at.y = (at.y - 8.0).max(to.y + 4.0);
+        screen_frame(&mut u, vec![Event::PointerMoved(at)]);
+    }
+    let x0 = geom(&u, a).0;
+    for k in 1..=4 {
+        screen_frame(&mut u, vec![Event::PointerMoved(pos2(at.x + 10.0 * k as f32, at.y))]);
+    }
+    let end = pos2(at.x + 40.0, at.y);
+    screen_frame(&mut u, vec![press(false, end)]);
+    screen_frame(&mut u, vec![]);
+    let (speed, _) = crate::widgets::scrub_speed(f64::from(from.y - at.y));
+    assert_ne!(speed, 0.25, "not the speed of a pointer wrapped from far below");
     assert_eq!(geom(&u, a).0 - x0, (20.0 * speed).round(), "40 points at the speed of where the pointer is");
 }
 
