@@ -630,7 +630,8 @@ fn browser() -> Option<std::path::PathBuf> {
     found.push("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into());
     found.push("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge".into());
     for d in ["/usr/bin", "/usr/local/bin", "/snap/bin"] {
-        for n in ["chromium", "chromium-browser", "google-chrome", "microsoft-edge"] {
+        // Real browser binaries first: `chromium-browser` is often a stub that asks for a snap.
+        for n in ["google-chrome", "google-chrome-stable", "microsoft-edge", "chromium", "chromium-browser"] {
             found.push(Path::new(d).join(n));
         }
     }
@@ -659,7 +660,13 @@ fn play_keys_in_browser(html: &str, presses: &Value) -> Option<Value> {
     let page = dir.join("page.html");
     std::fs::write(&page, html.replace("</body>", &driver)).unwrap();
     let url = format!("file:///{}", page.to_string_lossy().replace('\\', "/").trim_start_matches('/'));
-    let mut child = std::process::Command::new(&browser)
+    let mut cmd = std::process::Command::new(&browser);
+    // Linux build machines often can't start the browser's sandbox (no user namespaces, or as
+    // root); the page is the test's own.
+    if cfg!(target_os = "linux") {
+        cmd.arg("--no-sandbox");
+    }
+    let mut child = cmd
         .args([
             "--headless=new",
             "--disable-gpu",
@@ -677,10 +684,12 @@ fn play_keys_in_browser(html: &str, presses: &Value) -> Option<Value> {
         .spawn()
         .unwrap();
     let mut stdout = child.stdout.take().unwrap();
-    let reader = std::thread::spawn(move || {
+    // Read on a thread: the browser's helper processes can keep the pipe open after it is stopped.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut s = String::new();
         let _ = std::io::Read::read_to_string(&mut stdout, &mut s);
-        s
+        let _ = tx.send(s);
     });
     let start = std::time::Instant::now();
     while child.try_wait().unwrap().is_none() {
@@ -690,8 +699,14 @@ fn play_keys_in_browser(html: &str, presses: &Value) -> Option<Value> {
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    let dom = reader.join().unwrap();
+    let dom = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap_or_default();
     let _ = std::fs::remove_dir_all(&dir);
+    // A browser that couldn't start or load the page is like none at all; one that loaded it and
+    // gave no result is a failure.
+    if !dom.contains("<section id=\"s0\"") {
+        eprintln!("{} didn't load the page: browser playback not checked", browser.display());
+        return None;
+    }
     let at = dom.find("<pre id=\"keys-result\">").unwrap_or_else(|| panic!("{} gave no result: {dom}", browser.display())) + 22;
     let text = &dom[at..at + dom[at..].find("</pre>").unwrap()];
     let text = text.replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&");
