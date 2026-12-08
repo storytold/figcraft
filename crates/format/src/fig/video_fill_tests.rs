@@ -244,7 +244,7 @@ fn media_schema() -> Schema {
         .replace("message Event InteractionType interactionType\n", "message Event InteractionType interactionType, float mediaHitTime\n")
         .replace(
             "ConditionalActions[] conditionalActions\n",
-            "ConditionalActions[] conditionalActions, MediaAction mediaAction, float mediaSkipToTime, float mediaSkipByAmount\nenum MediaAction PLAY PAUSE TOGGLE_PLAY_PAUSE MUTE UNMUTE TOGGLE_MUTE_UNMUTE SKIP_FORWARD SKIP_BACKWARD SKIP_TO\n",
+            "ConditionalActions[] conditionalActions, string connectionURL, MediaAction mediaAction, float mediaSkipToTime, float mediaSkipByAmount\nenum MediaAction PLAY PAUSE TOGGLE_PLAY_PAUSE MUTE UNMUTE TOGGLE_MUTE_UNMUTE SKIP_FORWARD SKIP_BACKWARD SKIP_TO\n",
         );
     Schema::parse(&text).unwrap()
 }
@@ -324,6 +324,30 @@ fn video_triggers_and_actions_come_in_from_fig_files() {
     assert!(warnings.iter().any(|w| w.contains("on layers without a video fill were imported")), "{warnings:?}");
     let links = doc.nodes().flat_map(|n| &n.interactions).flat_map(|i| &i.actions).filter(|a| matches!(a, Action::OpenUrl { .. })).count();
     assert_eq!(links, 0, "nothing parked is left");
+}
+
+#[test]
+fn a_link_that_looks_like_a_parked_video_action_stays_a_link() {
+    use figcraft_doc::proto::{Action, VideoOp};
+    // Links shaped as the first address a video action would be parked under, and the next.
+    let urls = ["figcraft-video-action-0:0", "figcraft-video-action-1:0", "figcraft-video-action-0:1"];
+    let link = |url: &str| o(vec![("connectionType", e("URL")), ("connectionURL", Kv::Str(url.into()))]);
+    let play = o(vec![("connectionType", e("UPDATE_MEDIA_RUNTIME")), ("mediaAction", e("PLAY"))]);
+    let actions = vec![link(urls[0]), play, link(urls[1]), link(urls[2])];
+    let click = o(vec![("event", o(vec![("interactionType", e("ON_CLICK"))])), ("actions", arr(actions))]);
+    let layer =
+        vec![("size", xy(64.0, 64.0)), ("fillPaints", arr(vec![paint(Some((&VIDEO, Some(0))), None)])), ("prototypeInteractions", arr(vec![click]))];
+    let nodes = vec![
+        node(0, None, "DOCUMENT", "Document", vec![]),
+        node(1, Some((0, "!")), "CANVAS", "Page", vec![]),
+        node(10, Some((1, "!")), "RECTANGLE", "Clip", layer),
+    ];
+    let message = o(vec![("nodeChanges", arr(nodes)), ("blobs", arr(vec![o(vec![("bytes", Kv::Bytes(clip()))])]))]);
+    let (doc, warnings) = try_import(&canvas(&media_schema(), &message), "Pasted").unwrap().unwrap();
+    let clip_layer = doc.nodes().find(|n| n.name == "Clip").unwrap();
+    let url = |u: &str| Action::OpenUrl { url: u.into(), new_tab: true };
+    let want = [url(urls[0]), Action::Video { dest: clip_layer.id, op: VideoOp::Play, secs: 0.0 }, url(urls[1]), url(urls[2])];
+    assert_eq!(clip_layer.interactions[0].actions, want, "{warnings:?}");
 }
 
 #[test]

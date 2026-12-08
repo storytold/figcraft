@@ -225,8 +225,39 @@ pub(super) fn video_fills(msg: &mut Kv) -> std::collections::BTreeMap<String, St
 }
 
 /// Where [`video_interactions`] parks a video action for the shared mapper: an open-link action
-/// to this address followed by the action's number (no link a file holds).
-const VIDEO_ACTION: &str = "figcraft-video-action:";
+/// to this address, a number that makes it one no link of the file starts with, `:` and the
+/// action's number.
+const VIDEO_ACTION: &str = "figcraft-video-action-";
+
+/// The video actions [`video_interactions`] parked, and the address prefix it parked them under.
+pub(super) struct ParkedVideoActions {
+    prefix: String,
+    actions: Vec<Value>,
+}
+
+/// An address prefix for parked video actions that no link in `msg` starts with, so restoring
+/// them can't replace a link of the file.
+fn video_action_prefix(msg: &Kv) -> String {
+    let mut links = std::collections::BTreeSet::new();
+    let mut pending: Vec<&Kv> = vec![msg];
+    while let Some(value) = pending.pop() {
+        match value {
+            Kv::Object(fields) => {
+                for (k, v) in fields.iter().filter(|(k, _)| *k != "blobs") {
+                    match v {
+                        Kv::Str(url) if *k == "connectionURL" && url.starts_with(VIDEO_ACTION) => {
+                            links.insert(url.as_str());
+                        }
+                        _ => pending.push(v),
+                    }
+                }
+            }
+            Kv::Array(items) => pending.extend(items.iter()),
+            _ => {}
+        }
+    }
+    (0u64..).map(|n| format!("{VIDEO_ACTION}{n}:")).find(|prefix| !links.iter().any(|l| l.starts_with(prefix.as_str()))).unwrap_or_default()
+}
 
 /// Seconds a `.fig` file stores as a 32-bit float, to the millisecond (0.2 is read as 0.2).
 fn file_secs(v: &Kv) -> Option<f64> {
@@ -236,15 +267,16 @@ fn file_secs(v: &Kv) -> Option<f64> {
 /// Prepare the video triggers and actions in `msg` for the shared mapper, before the layers are
 /// mapped: it drops video actions (`UPDATE_MEDIA_RUNTIME`) and a media hit trigger's time. Each
 /// video action, wherever it is (a layer's interactions, an override row, a conditional's block),
-/// becomes an open-link action to a [`VIDEO_ACTION`] address, and the action as the REST file JSON
-/// writes it (`mediaAction`, `destinationId`, `amountToSkip`, `newTimestamp`) is returned under
-/// its number. A media hit trigger's `mediaHitTime` goes in its `transitionTimeout`, which the
+/// becomes an open-link action to an address under a prefix no link of the file uses
+/// ([`video_action_prefix`]), and the action as the REST file JSON writes it (`mediaAction`,
+/// `destinationId`, `amountToSkip`, `newTimestamp`) is returned under its number. A media hit trigger's `mediaHitTime` goes in its `transitionTimeout`, which the
 /// mapper copies as `timeout` (ms). [`restore_video_interactions`] then puts both back. The walk
 /// is iterative and leaves the blobs alone.
-pub(super) fn video_interactions(msg: &mut Kv) -> Vec<Value> {
+pub(super) fn video_interactions(msg: &mut Kv) -> ParkedVideoActions {
     fn field<'a, 's>(fields: &'a [(&'s str, Kv<'s>)], k: &str) -> Option<&'a Kv<'s>> {
         fields.iter().find(|(key, _)| *key == k).map(|(_, v)| v)
     }
+    let prefix = video_action_prefix(msg);
     let mut actions = Vec::new();
     let mut pending: Vec<&mut Kv> = vec![msg];
     while let Some(value) = pending.pop() {
@@ -267,7 +299,7 @@ pub(super) fn video_interactions(msg: &mut Kv) -> Vec<Value> {
                     if let Some(s) = field(fields, "mediaSkipToTime").and_then(file_secs) {
                         a["newTimestamp"] = s.into();
                     }
-                    *fields = vec![("connectionType", Kv::Enum("URL")), ("connectionURL", Kv::Str(format!("{VIDEO_ACTION}{}", actions.len())))];
+                    *fields = vec![("connectionType", Kv::Enum("URL")), ("connectionURL", Kv::Str(format!("{prefix}{}", actions.len())))];
                     actions.push(a);
                     continue;
                 }
@@ -285,16 +317,17 @@ pub(super) fn video_interactions(msg: &mut Kv) -> Vec<Value> {
             _ => {}
         }
     }
-    actions
+    ParkedVideoActions { prefix, actions }
 }
 
 /// Put the video actions and media hit times [`video_interactions`] parked back into the mapped
 /// `json`, as the REST file JSON writes them.
-pub(super) fn restore_video_interactions(json: &mut Value, actions: &[Value]) {
+pub(super) fn restore_video_interactions(json: &mut Value, parked: &ParkedVideoActions) {
+    let ParkedVideoActions { prefix, actions } = parked;
     let mut pending: Vec<&mut Value> = vec![json];
     while let Some(value) = pending.pop() {
         let parked = (value.get("type").and_then(Value::as_str) == Some("URL"))
-            .then(|| value.get("url").and_then(Value::as_str)?.strip_prefix(VIDEO_ACTION)?.parse::<usize>().ok())
+            .then(|| value.get("url").and_then(Value::as_str)?.strip_prefix(prefix.as_str())?.parse::<usize>().ok())
             .flatten()
             .and_then(|i| actions.get(i));
         if let Some(a) = parked {
