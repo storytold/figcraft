@@ -137,6 +137,54 @@ fn a_dash_and_gap_that_differ_start_unlinked() {
     assert_eq!(dashes_of(&h, rect), vec![10.0, 3.0], "the dash keeps its length");
 }
 
+/// Clicks the link between the Dash and Gap fields of the open stroke settings.
+fn click_link(h: &mut Harness) {
+    let dash = h.ctx.read_response(egui::Id::unique("stroke_dash").with("field")).expect("the dash field is drawn").rect;
+    let gap = h.ctx.read_response(egui::Id::unique("stroke_gap").with("field")).expect("the gap field is drawn").rect;
+    h.click(egui::pos2(dash.max.x + 8.0 + 12.0, (dash.center().y + gap.center().y) / 2.0));
+    h.frames(2);
+}
+
+/// Adds a rectangle dashed `dashes` to the current document, selects it and opens its stroke settings.
+fn select_dashed(h: &mut Harness, dashes: &[f64]) -> figcraft_doc::NodeId {
+    let rect = id(h.app.session.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap());
+    h.app.session.execute("node.set", &json!({"ids": [rect], "props": {"strokes": ["#000000"], "dashes": dashes}})).unwrap();
+    reselect(h, rect);
+    rect
+}
+
+/// Selects `rect` and opens its stroke settings.
+fn reselect(h: &mut Harness, rect: figcraft_doc::NodeId) {
+    h.app.session.execute("select.set", &json!({"ids": [rect]})).unwrap();
+    h.frames(2);
+    h.app.ui.stroke_settings = crate::right::open_stroke_settings(&h.app);
+    h.frames(3);
+}
+
+#[test]
+fn the_link_belongs_to_its_document_and_selection() {
+    let (mut h, a) = dashed(&[4.0, 4.0]);
+    let first = h.app.session.ds().unwrap().uid;
+    click_link(&mut h);
+    // Another layer's choice doesn't replace this one's.
+    let b = select_dashed(&mut h, &[10.0, 5.0]);
+    click_link(&mut h);
+    type_into(&mut h, "stroke_dash", "8");
+    assert_eq!(dashes_of(&h, b), vec![8.0, 8.0], "linked by its button");
+    // A new document's layer with the same id starts linked.
+    h.app.session.execute("file.new", &json!({"name": "Other"})).unwrap();
+    let other = (0..10).map(|_| select_dashed(&mut h, &[4.0, 4.0])).find(|r| r.0 >= a.0).unwrap();
+    assert_eq!(other, a, "node ids repeat across documents");
+    type_into(&mut h, "stroke_dash", "10");
+    assert_eq!(dashes_of(&h, other), vec![10.0, 10.0], "linked by default in the other document");
+    // Back in the first document, the layer unlinked there still is.
+    let index = h.app.session.docs.iter().position(|d| d.uid == first).unwrap();
+    h.app.session.execute("doc.switch", &json!({"index": index})).unwrap();
+    reselect(&mut h, a);
+    type_into(&mut h, "stroke_dash", "10");
+    assert_eq!(dashes_of(&h, a), vec![10.0, 4.0], "still unlinked");
+}
+
 #[test]
 fn the_width_profile_dropdown_shows_its_shape_with_nothing_drawn_over_it() {
     let (mut h, _) = Harness::new();

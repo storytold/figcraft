@@ -229,14 +229,17 @@ fn set_dash(dashes: &[f64], i: usize, v: f64, linked: bool) -> Vec<f64> {
     d
 }
 
-/// Whether the Dash and Gap fields edit together: as the selection `ids` last set the link, or,
-/// until then, while the two are equal (a new dashed stroke's are), so a pattern whose dash and gap
-/// differ keeps its proportions when one of them is typed.
-fn dash_gap_linked(chosen: Option<(Vec<NodeId>, bool)>, ids: &[NodeId], pair: [f64; 2]) -> bool {
-    match chosen {
-        Some((for_ids, linked)) if for_ids == ids => linked,
-        _ => pair[0] == pair[1],
-    }
+/// Whether the Dash and Gap fields edit together: as the link was last `chosen` for these layers,
+/// or, until then, while the two are equal (a new dashed stroke's are), so a pattern whose dash and
+/// gap differ keeps its proportions when one of them is typed.
+fn dash_gap_linked(chosen: Option<bool>, pair: [f64; 2]) -> bool {
+    chosen.unwrap_or(pair[0] == pair[1])
+}
+
+/// Where the link chosen for layers `ids` of document `doc` is kept. Node ids are only unique in
+/// their document, so each document and selection has its own entry.
+fn dash_gap_link_id(doc: Option<u64>, ids: &[NodeId]) -> Id {
+    Id::unique("stroke_dash_gap_link").with((doc, ids))
 }
 
 /// The first dash and gap of a pattern (a lone value is both).
@@ -350,8 +353,8 @@ fn dash_settings(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], dashes: Option<&
     } else {
         // The two fields leave room on their right for the link between them, centred on both rows.
         let pair = first_pair(d);
-        let link_id = Id::unique("stroke_dash_gap_link");
-        let linked = dash_gap_linked(ui.data(|m| m.get_temp::<(Vec<NodeId>, bool)>(link_id)), ids, pair);
+        let link_id = dash_gap_link_id(app.session.ds().ok().map(|d| d.uid), ids);
+        let linked = dash_gap_linked(ui.data(|m| m.get_temp::<bool>(link_id)), pair);
         let field_w = control - 24.0 - 8.0;
         let mut rows = [Rect::NOTHING; 2];
         for (i, (id, label, v)) in [("stroke_dash", tr("Dash"), pair[0]), ("stroke_gap", tr("Gap"), pair[1])].into_iter().enumerate() {
@@ -367,7 +370,7 @@ fn dash_settings(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], dashes: Option<&
         let link = icons::button(&mut cell, if linked { Icon::LinkOn } else { Icon::LinkOff }, 24.0, linked, tr("Link dash and gap"));
         a11y::toggle(&link, tr("Link dash and gap"), linked);
         if link.clicked() {
-            ui.data_mut(|m| m.insert_temp(link_id, (ids.to_vec(), !linked)));
+            ui.data_mut(|m| m.insert_temp(link_id, !linked));
         }
     }
 }
@@ -576,7 +579,7 @@ pub(crate) fn cap_art(p: &egui::Painter, r: Rect, col: Color32, cap: StrokeCap, 
 
 #[cfg(test)]
 mod tests {
-    use super::{NodeId, dash_gap_linked, dashes_hint, dashes_text, parse_dashes, set_dash};
+    use super::{NodeId, dash_gap_link_id, dash_gap_linked, dashes_hint, dashes_text, parse_dashes, set_dash};
 
     #[test]
     fn linked_dash_and_gap_take_the_same_value() {
@@ -596,12 +599,18 @@ mod tests {
 
     #[test]
     fn dash_and_gap_link_when_equal_until_the_selection_sets_it() {
+        assert!(dash_gap_linked(None, [4.0, 4.0]), "equal: linked by default");
+        assert!(!dash_gap_linked(None, [10.0, 5.0]), "different: unlinked");
+        assert!(!dash_gap_linked(Some(false), [4.0, 4.0]), "unlinked by the button");
+        assert!(dash_gap_linked(Some(true), [10.0, 5.0]), "linked by the button");
+    }
+
+    #[test]
+    fn each_document_and_selection_keeps_its_own_link() {
         let ids = [NodeId(1)];
-        assert!(dash_gap_linked(None, &ids, [4.0, 4.0]), "equal: linked by default");
-        assert!(!dash_gap_linked(None, &ids, [10.0, 5.0]), "different: unlinked");
-        assert!(!dash_gap_linked(Some((ids.to_vec(), false)), &ids, [4.0, 4.0]), "unlinked by the button");
-        assert!(dash_gap_linked(Some((ids.to_vec(), true)), &ids, [10.0, 5.0]), "linked by the button");
-        assert!(dash_gap_linked(Some((vec![NodeId(2)], false)), &ids, [4.0, 4.0]), "another selection's choice doesn't apply");
+        assert_eq!(dash_gap_link_id(Some(1), &ids), dash_gap_link_id(Some(1), &[NodeId(1)]));
+        assert_ne!(dash_gap_link_id(Some(1), &ids), dash_gap_link_id(Some(2), &ids), "same ids, another document");
+        assert_ne!(dash_gap_link_id(Some(1), &ids), dash_gap_link_id(Some(1), &[NodeId(2)]), "another selection");
     }
 
     #[test]
