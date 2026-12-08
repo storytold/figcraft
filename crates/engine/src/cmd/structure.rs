@@ -75,7 +75,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "vector.split",
             "Split vector",
-            "{ids?}  each vector made of pieces that share no point becomes one vector layer per piece, in its place and drawn as it was; a hole stays with the shape around it. Returns the resulting `ids`; refused when no selected vector has more than one piece. Layers inside instances are left alone",
+            "{ids?}  each vector made of pieces that share no point becomes one vector layer per piece, in its place and drawn as it was, gradient and image fills included; a hole stays with the shape around it (a shape inside the hole is a piece of its own), and pieces whose fills overlap or cross stay one. Returns the resulting `ids`; refused when no selected vector has more than one piece. Layers inside instances are left alone",
             true,
             split_vector
         ),
@@ -595,7 +595,9 @@ fn split_vector(s: &mut Session, p: &Value) -> Result<Value> {
     for id in ids {
         let n = doc.get(id)?.clone();
         let pieces = match &n.kind {
-            NodeKind::Vector { network } if !crate::assets::components::inside_instance(doc, id) => network.islands(),
+            NodeKind::Vector { network } if !crate::assets::components::inside_instance(doc, id) => {
+                in_layer_paint_frame(network, n.width, n.height).islands()
+            }
             _ => Vec::new(),
         };
         let Some(parent) = n.parent.filter(|_| pieces.len() > 1) else {
@@ -621,6 +623,24 @@ fn split_vector(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.set_selection(out.clone());
     Ok(json!({"ids": out}))
+}
+
+/// `network` drawn the same, with every region painted in the frame of its layer's box
+/// (`width` × `height`), so a gradient or image fill stays where it was when a piece's box is fitted
+/// to it. Regions without paints or a frame of their own fill as one, with one rule (even-odd when
+/// any asks for it); they become that one region first, as a region with a frame fills on its own.
+fn in_layer_paint_frame(network: &VectorNetwork, width: f64, height: f64) -> VectorNetwork {
+    let mut net = network.clone();
+    if !net.regions.is_empty() && net.regions.iter().all(|r| r.fills.is_none() && r.paint_space.is_none()) {
+        let winding = if net.regions.iter().any(|r| r.winding == WindingRule::EvenOdd) { WindingRule::EvenOdd } else { WindingRule::NonZero };
+        let loops = std::mem::take(&mut net.regions).into_iter().flat_map(|r| r.loops).collect();
+        net.regions = vec![Region { loops, winding, ..Default::default() }];
+    }
+    for region in &mut net.regions {
+        let (width, height, transform) = region.paint_frame(width, height);
+        region.paint_space = Some(RegionPaintSpace { width, height, transform });
+    }
+    net
 }
 
 fn outline_stroke(s: &mut Session, p: &Value) -> Result<Value> {

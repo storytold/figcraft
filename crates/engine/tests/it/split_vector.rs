@@ -70,6 +70,43 @@ fn split_draws_the_same_with_a_layer_per_piece_in_one_undo_step() {
     assert!(doc.node(v).is_some() && ids.iter().all(|i| doc.node(*i).is_none()));
 }
 
+/// A PNG that changes colour across its width and height, base64 for `image.place`.
+fn varied_png() -> String {
+    use base64::Engine as _;
+    let img = image::RgbImage::from_fn(32, 16, |x, y| image::Rgb([x as u8 * 8, y as u8 * 16, 90]));
+    let mut out = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+    base64::engine::general_purpose::STANDARD.encode(out)
+}
+
+#[test]
+fn gradient_and_image_fills_stay_where_they_were() {
+    let mut failures = Vec::new();
+    for fill in ["gradient", "image"] {
+        let mut s = Session::new();
+        // Path data gives one region and no paint frame: the fill spans the whole layer's box.
+        let props = if fill == "gradient" {
+            // Corner to corner, so a gradient started over on each piece shows across and down.
+            json!({"fills": [{"type": "linearGradient", "stops": ["#FF0000", "#0000FF"], "from": [0, 0], "to": [1, 1]}]})
+        } else {
+            json!({"fill": "#FFFFFF"})
+        };
+        let v = id(&run(&mut s, "vector.create", json!({"path": "M0 0H60V80H0Z M100 0H160V80H100Z", "x": 30, "y": 40, "props": props}))["id"]);
+        if fill == "image" {
+            run(&mut s, "image.place", json!({"data": varied_png(), "target": v, "mode": "fill"}));
+        }
+        let expected = pixels(s.doc().unwrap());
+        let out = run(&mut s, "vector.split", json!({"ids": [v]}));
+        assert_eq!(out["ids"].as_array().unwrap().len(), 2, "{fill}");
+        let after = pixels(s.doc().unwrap());
+        let changed = after.iter().zip(&expected).filter(|(a, b)| a.abs_diff(**b) > 8).count();
+        if changed * 1000 >= expected.len() {
+            failures.push(format!("{fill}: {changed} channels changed"));
+        }
+    }
+    assert!(failures.is_empty(), "the fill moved when the pieces' boxes were fitted: {failures:?}");
+}
+
 #[test]
 fn nothing_to_split_is_refused_and_changes_nothing() {
     let mut s = Session::new();
