@@ -209,8 +209,23 @@ pub fn gradient_dragging(ctx: &egui::Context) -> bool {
 /// Whether the open image fill's crop (its handles, or a drag on the image) is being dragged, the
 /// press that starts it included: the open colour picker holds that paint in Crop mode, so the
 /// press is its own control, not one outside it that would close it and commit the drag (#2307).
+/// So is a press on the layer's own resize handles, which crop it as they do in crop mode (#3347).
 pub fn crop_dragging(ctx: &egui::Context) -> bool {
     matches!(ctx.data(|d| d.get_temp::<Drag>(drag_id())), Some(Drag::Crop { .. }))
+        || (ctx.data(|d| d.get_temp::<bool>(crop_resize_id())).unwrap_or(false) && ctx.input(|i| i.pointer.primary_down()))
+}
+
+/// Set while a press on the layer's resize handles, with its image fill's crop handles on the
+/// canvas, is held: the tool resizes (crops) the layer, and the colour picker stays open.
+fn crop_resize_id() -> Id {
+    Id::unique("figcraft_crop_resize")
+}
+
+/// Whether the canvas shows an image fill's crop handles, in crop mode or for the Crop image fill
+/// open in the colour picker: resizing the layer then crops it with the picture held still, as
+/// Cmd/Ctrl-resizing does (#3347). Only a layer's fills crop so; a stroke's image only shows them.
+pub fn cropping(app: &FigApp) -> bool {
+    crop_target(app).is_some_and(|(_, fills, ..)| fills)
 }
 
 /// Whether the document has a gesture open: a handle drag edits only inside its own.
@@ -224,6 +239,11 @@ fn gesture_open(app: &FigApp) -> bool {
 /// presses. So does one whose gesture Escape or Undo closed under the held button: it stops there
 /// rather than editing on with no gesture open, an undo step a frame. True when a drag ended.
 pub fn end_released_drag(app: &mut FigApp, ctx: &egui::Context) -> bool {
+    // A press on the layer's resize handles under the crop handles is over once its button is up,
+    // wherever it went up.
+    if !ctx.input(|i| i.pointer.primary_down()) {
+        ctx.data_mut(|d| d.remove::<bool>(crop_resize_id()));
+    }
     let stashed = ctx.data(|d| d.get_temp::<Drag>(drag_id())).is_some();
     if !stashed || (ctx.input(|i| i.pointer.primary_down()) && gesture_open(app)) {
         return false;
@@ -706,8 +726,12 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> Input {
         }
     }
     if let Some((id, fills, index, _, rect)) = crop_target(app) {
-        // The layer's own resize handles resize/crop the layer, not the crop handles.
+        // The layer's own resize handles go to the tool, which crops the layer with them (see
+        // [`cropping`]); a press on them doesn't close the colour picker that shows the crop.
         if on_resize_handle(app, pos) {
+            if pressed && fills {
+                ctx.data_mut(|d| d.insert_temp(crop_resize_id(), true));
+            }
             return Input::Ignored;
         }
         let Some(c) = crop_corners(app, id, rect) else { return Input::Ignored };
