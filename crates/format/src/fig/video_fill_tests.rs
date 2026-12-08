@@ -231,6 +231,50 @@ fn a_video_named_by_two_hashes_keeps_its_still_frame() {
     assert_eq!(fills(&doc, "Clip"), vec![still]);
 }
 
+/// The fixture schema with video paints and the video trigger and action types.
+fn media_schema() -> Schema {
+    let text = SCHEMA
+        .replace("enum PaintType SOLID GRADIENT_LINEAR IMAGE EMOJI\n", "enum PaintType SOLID GRADIENT_LINEAR IMAGE EMOJI VIDEO\n")
+        .replace(
+            "ImageScaleMode imageScaleMode\n",
+            "ImageScaleMode imageScaleMode, Video video\nmessage Video byte[] hash, string name, uint dataBlob\n",
+        )
+        .replace("enum InteractionType ON_CLICK ON_HOVER\n", "enum InteractionType ON_CLICK ON_HOVER ON_MEDIA_HIT ON_MEDIA_END\n")
+        .replace("CONDITIONAL SET_VARIABLE_MODE\n", "CONDITIONAL SET_VARIABLE_MODE UPDATE_MEDIA_RUNTIME\n")
+        .replace("message Event InteractionType interactionType\n", "message Event InteractionType interactionType, float mediaHitTime\n");
+    Schema::parse(&text).unwrap()
+}
+
+#[test]
+fn video_triggers_come_in_from_fig_files_through_the_rest_importer() {
+    use figcraft_doc::proto::{Action, Trigger};
+    let on = |event: Vec<(&'static str, Kv<'static>)>, action: Kv<'static>| o(vec![("event", o(event)), ("actions", arr(vec![action]))]);
+    let back = || o(vec![("connectionType", e("BACK"))]);
+    let interactions = arr(vec![
+        on(vec![("interactionType", e("ON_MEDIA_END"))], back()),
+        on(vec![("interactionType", e("ON_MEDIA_HIT")), ("mediaHitTime", super::tests::f(0.2))], back()),
+        on(vec![("interactionType", e("ON_CLICK"))], o(vec![("connectionType", e("UPDATE_MEDIA_RUNTIME")), ("transitionNodeID", g(10))])),
+    ]);
+    let layer =
+        vec![("size", xy(64.0, 64.0)), ("fillPaints", arr(vec![paint(Some((&VIDEO, Some(0))), None)])), ("prototypeInteractions", interactions)];
+    let nodes = vec![
+        node(0, None, "DOCUMENT", "Document", vec![]),
+        node(1, Some((0, "!")), "CANVAS", "Page", vec![]),
+        node(10, Some((1, "!")), "RECTANGLE", "Clip", layer),
+    ];
+    let message = o(vec![("nodeChanges", arr(nodes)), ("blobs", arr(vec![o(vec![("bytes", Kv::Bytes(clip()))])]))]);
+    let (doc, warnings) = try_import(&canvas(&media_schema(), &message), "Pasted").unwrap().unwrap();
+    assert_eq!(fills(&doc, "Clip"), vec![clip()], "the layer holds the video");
+    let its = &doc.nodes().find(|n| n.name == "Clip").unwrap().interactions;
+    assert_eq!(its.iter().map(|i| i.trigger.clone()).collect::<Vec<_>>(), [Trigger::AfterVideoEnds], "{warnings:?}");
+    assert_eq!(its[0].actions, [Action::Back]);
+    assert!(!warnings.iter().any(|w| w.contains("not supported")), "{warnings:?}");
+    // The pinned shared `.fig` mapper passes on neither a hit time nor video actions: both are
+    // reported, not guessed.
+    assert!(warnings.iter().any(|w| w.contains("video time triggers without a time")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.contains("update media runtime")), "{warnings:?}");
+}
+
 #[test]
 fn a_video_paint_with_only_its_still_frame_shows_it() {
     let still = png();

@@ -357,7 +357,8 @@ fn assert_interactions(doc: &Document, warnings: &[String]) {
     assert_eq!(its[7].actions, [Action::ScrollTo { dest: id("Home"), offset: [0.0, 0.0] }], "unresolved destinations are dropped");
 
     assert!(!has(warnings, "modifier keys"), "{warnings:?}");
-    for w in ["video triggers", "without a destination"] {
+    // The button has no video fill.
+    for w in ["video triggers on layers without a video fill", "without a destination"] {
         assert!(has(warnings, w), "{w}: {warnings:?}");
     }
 }

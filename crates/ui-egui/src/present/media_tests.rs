@@ -164,6 +164,82 @@ fn pausing_an_ended_video_keeps_it_ended() {
     assert!(playing && at < 0.1, "Play after the pause starts it over: {at}");
 }
 
+/// Screen A holding a video layer with REST file JSON `interactions` on it, and screen B, imported
+/// from REST file JSON (B is `1:3`); A presented.
+fn imported(interactions: Value) -> Harness {
+    let at = |x: f64| json!([[1, 0, x], [0, 1, 0]]);
+    let file = json!({"name": "Videos", "document": {"id": "0:0", "type": "DOCUMENT", "children": [
+        {"id": "0:1", "name": "Page", "type": "CANVAS", "children": [
+            {"id": "1:1", "name": "A", "type": "FRAME", "relativeTransform": at(0.0), "size": {"x": 300, "y": 400}, "children": [
+                {"id": "1:2", "name": "Video", "type": "RECTANGLE", "relativeTransform": at(20.0), "size": {"x": 64, "y": 64},
+                 "fills": [{"type": "IMAGE", "imageRef": "clip", "scaleMode": "FILL"}], "interactions": interactions}
+            ]},
+            {"id": "1:3", "name": "B", "type": "FRAME", "relativeTransform": at(400.0), "size": {"x": 300, "y": 400}}
+        ]}
+    ]}});
+    let images = |r: &str| if r == "clip" { figcraft_format::video::test_clip(&[30, 220, 120]) } else { None };
+    let (doc, warnings) = figcraft_format::rest::import(&file, &images).unwrap();
+    assert!(!warnings.iter().any(|w| w.contains("video")), "{warnings:?}");
+    let a = doc.nodes().find(|n| n.name == "A").unwrap().id;
+    let mut u = Harness::new(Session::with_document(doc));
+    u.run("proto.present", json!({"start": a}));
+    u
+}
+
+fn rest_key(code: u32, action: Value) -> Value {
+    json!({"trigger": {"type": "ON_KEY_DOWN", "device": "KEYBOARD", "keyCodes": [code]}, "actions": [action]})
+}
+
+fn rest_media(media: &str) -> Value {
+    json!({"type": "UPDATE_MEDIA_RUNTIME", "destinationId": null, "mediaAction": media})
+}
+
+fn rest_to_b() -> Value {
+    json!({"type": "NODE", "destinationId": "1:3", "navigation": "NAVIGATE"})
+}
+
+#[test]
+fn imported_video_actions_play_as_made_ones_do() {
+    let skip = json!({"type": "UPDATE_MEDIA_RUNTIME", "destinationId": "1:2", "mediaAction": "SKIP_TO", "amountToSkip": 0, "newTimestamp": 0.25});
+    let mut u = imported(json!([
+        rest_key(80, rest_media("PAUSE")),
+        rest_key(76, rest_media("PLAY")),
+        rest_key(77, rest_media("TOGGLE_MUTE_UNMUTE")),
+        rest_key(84, skip)
+    ]));
+    u.frames(6, Vec::new);
+    press(&mut u, Key::P);
+    let (held, playing, muted) = video(&u);
+    assert!(held > 0.0 && !playing && muted, "it played until paused: {held}");
+    u.frames(8, Vec::new);
+    assert_eq!(video(&u).0, held, "a paused video stays where it is");
+    press(&mut u, Key::L);
+    u.frames(2, Vec::new);
+    let (moved, playing, _) = video(&u);
+    assert!(playing && moved > held, "played again it moves on: {held} → {moved}");
+    press(&mut u, Key::M);
+    assert!(!video(&u).2, "mute/unmute flips the state");
+    press(&mut u, Key::T);
+    let at = video(&u).0;
+    assert!((0.25..0.3).contains(&at), "skip to goes to the new timestamp: {at}");
+}
+
+#[test]
+fn imported_video_triggers_fire_as_made_ones_do() {
+    let mut u = imported(json!([{"trigger": {"type": "ON_MEDIA_HIT", "mediaHitTime": 0.2}, "actions": [rest_to_b()]}]));
+    u.frames(6, Vec::new);
+    assert_eq!(screen(&u), json!("A"), "not before the time");
+    u.frames(12, Vec::new);
+    assert_eq!(screen(&u), json!("B"), "playing through the time fires it");
+
+    // The import keeps the default playback (looping): the video ends each time round.
+    let mut u = imported(json!([{"trigger": {"type": "ON_MEDIA_END"}, "actions": [rest_to_b()]}]));
+    u.frames(8, Vec::new);
+    assert_eq!(screen(&u), json!("A"), "not before its end");
+    u.frames(20, Vec::new);
+    assert_eq!(screen(&u), json!("B"), "after its end");
+}
+
 /// Screen A holding a video layer that doesn't loop, overlay O holding one too, and screen B; A
 /// presented, with `on_a` and `on_o` (trigger, action) on the two videos. An action's `dest` is
 /// "O" or "B". Gives the harness and O's video.
