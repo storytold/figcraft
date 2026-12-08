@@ -401,7 +401,8 @@ fn command_resize_crops_in_auto_layout_against_the_box_layout_leaves() {
         set(&mut s, &[frame], json!({"layout": "horizontal", "padding": 20}));
         let (layer, to_x, width) = match case {
             "auto layout frame" => {
-                set(&mut s, &[frame], json!({"fills": fills}));
+                // A fixed frame may be narrower than its padding (#3245); its minimum width stops it.
+                set(&mut s, &[frame], json!({"fills": fills, "minWidth": 40}));
                 (frame, 10.0, 40.0)
             }
             _ => {
