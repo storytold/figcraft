@@ -100,7 +100,7 @@ fn a_mind_map_is_a_first_node_with_three_children_on_branches() {
     let before = s.doc().unwrap().ids().count();
     let depth = s.undo_depth().0;
     let (root, kids, lines) = map(&mut s);
-    assert_eq!(node(&s, root).board, Some(BoardItem::MindNode { folded: false }));
+    assert_eq!(node(&s, root).board, Some(BoardItem::MindNode { folded: false, kept_hidden: Default::default() }));
     assert!(node(&s, root).is_board_atom());
     let r = bx(&s, root);
     assert_eq!((r.x0, r.y0), (100.0, 200.0));

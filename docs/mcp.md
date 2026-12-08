@@ -930,7 +930,10 @@ one undo step and returns the ids it made:
   under them are hidden, and the map lays itself out without them; `count` is how many nodes hang
   under it. Unfolded, they show again where the layout puts them, and a fold made further down
   stays. The flag is the node's own (`mindNode` with `folded: true`), so it is saved with the board
-  and synced in live sessions. The outline still lists folded nodes and moves them. A child added
+  and synced in live sessions. A layer already hidden by hand when a fold reaches it is recorded on
+  the folded node (`keptHidden`) and stays hidden when it unfolds; one shown while folded away stays
+  hidden until the fold opens. A folded node left with nothing under it (its last branch deleted)
+  unfolds, and what it hid shows. The outline still lists folded nodes and moves them. A child added
   under a folded node, or a node in sight moved there, unfolds it; a selection inside what folds
   away moves to the node. One undo step. With the Move tool a selected node with nodes under it
   shows a fold toggle at the edge its branches leave from, and a folded node shows its count there,

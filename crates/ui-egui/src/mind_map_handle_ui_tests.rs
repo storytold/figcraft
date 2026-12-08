@@ -164,7 +164,7 @@ fn clicking_the_fold_toggle_folds_a_branch_and_its_count_unfolds_it() {
     assert!(!toggle.intersects(handle(&u, "right").unwrap()), "clear of the + handle");
     let visible = |u: &Ui, n: NodeId| u.app.session.doc().unwrap().node(n).unwrap().visible;
     click(&mut u, toggle.center());
-    assert!(matches!(u.app.session.doc().unwrap().node(kids[1]).unwrap().board, Some(BoardItem::MindNode { folded: true })));
+    assert!(matches!(u.app.session.doc().unwrap().node(kids[1]).unwrap().board, Some(BoardItem::MindNode { folded: true, .. })));
     assert!(under.iter().all(|n| !visible(&u, *n)), "its children are hidden");
     // Its count shows with nothing selected, and says what it does.
     select(&mut u, &[]);

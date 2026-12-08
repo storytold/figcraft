@@ -31,7 +31,7 @@ fn visible(s: &Session, n: NodeId) -> bool {
 }
 
 fn folded(s: &Session, n: NodeId) -> bool {
-    matches!(node(s, n).board, Some(BoardItem::MindNode { folded: true }))
+    matches!(node(s, n).board, Some(BoardItem::MindNode { folded: true, .. }))
 }
 
 /// The branch arriving at `n`.
@@ -104,7 +104,7 @@ fn folding_is_one_undo_step_and_saved_with_the_board() {
     // Saved and read back: still folded, still hidden.
     let text = figcraft_format::to_json(s.doc().unwrap()).unwrap().to_string();
     let (back, _) = figcraft_format::from_json(&text).unwrap();
-    assert_eq!(back.node(b).unwrap().board, Some(BoardItem::MindNode { folded: true }));
+    assert!(matches!(back.node(b).unwrap().board, Some(BoardItem::MindNode { folded: true, .. })));
     assert!(under.iter().all(|n| !back.node(*n).unwrap().visible));
     // An unfolded node writes nothing more than before.
     fold(&mut s, b, false);
@@ -174,6 +174,64 @@ fn a_fold_in_a_live_session_reaches_everyone() {
     room.settle();
     room.check();
     let doc = room.server.document();
-    assert_eq!(doc.node(b).unwrap().board, Some(BoardItem::MindNode { folded: true }));
+    assert!(matches!(doc.node(b).unwrap().board, Some(BoardItem::MindNode { folded: true, .. })));
     assert!(under.iter().all(|n| !doc.node(*n).unwrap().visible));
+}
+
+fn show(s: &mut Session, n: NodeId, visible: bool) {
+    s.execute("object.toggleVisible", &json!({"ids": [n], "visible": visible})).unwrap();
+}
+
+#[test]
+fn a_layer_hidden_by_hand_stays_hidden_when_the_fold_opens() {
+    let mut s = board();
+    let (_, [_, b, _], under, deep) = deep_map(&mut s);
+    show(&mut s, under[1], false);
+    fold(&mut s, b, true);
+    assert!(under.iter().all(|n| !visible(&s, *n)));
+    // Saved and read back, the fold still knows which one was hidden by hand.
+    let text = figcraft_format::to_json(s.doc().unwrap()).unwrap().to_string();
+    let (back, _) = figcraft_format::from_json(&text).unwrap();
+    assert!(matches!(&back.node(b).unwrap().board, Some(BoardItem::MindNode { kept_hidden, .. }) if kept_hidden.contains(&under[1])));
+    fold(&mut s, b, false);
+    assert!(!visible(&s, under[1]), "hidden by hand before the fold: still hidden");
+    assert!(visible(&s, under[0]) && visible(&s, under[2]) && visible(&s, deep), "the rest shows");
+    assert!(matches!(&node(&s, b).board, Some(BoardItem::MindNode { kept_hidden, .. }) if kept_hidden.is_empty()), "nothing left recorded");
+    // Inside a fold within a fold, the record follows the fold that still hides it.
+    show(&mut s, deep, false);
+    fold(&mut s, under[0], true);
+    fold(&mut s, b, true);
+    fold(&mut s, under[0], false);
+    assert!(!visible(&s, deep), "b still folds it away");
+    fold(&mut s, b, false);
+    assert!(!visible(&s, deep), "and it was hidden by hand");
+    assert!(visible(&s, under[0]) && visible(&s, under[2]));
+}
+
+#[test]
+fn showing_a_folded_away_layer_waits_for_the_fold_to_open() {
+    let mut s = board();
+    let (_, [_, b, _], under, _) = deep_map(&mut s);
+    show(&mut s, under[1], false);
+    fold(&mut s, b, true);
+    // Shown by hand while folded: the fold still hides it, so the map matches its count.
+    show(&mut s, under[1], true);
+    assert!(!visible(&s, under[1]) && folded(&s, b));
+    assert!(under.iter().all(|n| !visible(&s, *n)));
+    fold(&mut s, b, false);
+    assert!(visible(&s, under[1]), "shown once the fold opens, as asked");
+}
+
+#[test]
+fn deleting_the_last_branch_of_a_folded_map_shows_what_it_hid() {
+    let mut s = board();
+    let (root, [a, b, c], lines) = map(&mut s);
+    s.execute("edit.delete", &json!({"ids": [b, c]})).unwrap();
+    fold(&mut s, root, true);
+    assert!(!visible(&s, a));
+    s.execute("edit.delete", &json!({"ids": [lines[0]]})).unwrap();
+    assert!(visible(&s, a), "the child left without its branch shows");
+    assert!(!folded(&s, root), "a folded node with nothing under it opens");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(folded(&s, root) && !visible(&s, a), "one undo folds it again");
 }

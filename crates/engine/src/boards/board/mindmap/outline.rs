@@ -182,7 +182,7 @@ pub(in super::super) fn mind_map_move(s: &mut Session, p: &Value) -> Result<Valu
     let below: Vec<NodeId> = under(doc, &kids, node, a.grow, &mut BTreeSet::from([node])).into_iter().map(|(k, _)| k.line).collect();
     let (root, turn) = (map_root(&bs, parent), (a.grow == Grow::Down) != (grow == Grow::Down));
     // A node in sight moved under a folded one opens it; one a fold hides moves among the hidden.
-    let in_sight = !super::fold::folded_away(doc, &bs).contains(&node);
+    let in_sight = !super::fold::folded_away(doc, &bs).contains_key(&node);
     let doc = s.doc_mut()?;
     if in_sight {
         super::fold::unfold_to(doc, &bs, parent);

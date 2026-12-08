@@ -63,7 +63,7 @@ fn make_node(doc: &mut Document, parent: NodeId, at: (f64, f64), text: &str, roo
         n.child_layout.sizing_v = Sizing::Hug;
         n.child_layout.min_w = Some(MIND_MIN_W);
         n.child_layout.min_h = Some(line);
-        n.board = Some(BoardItem::MindNode { folded: false });
+        n.board = Some(BoardItem::MindNode { folded: false, kept_hidden: BTreeSet::new() });
     })?;
     let label = add_text(doc, frame, text, size, INK, TextAlignH::Left, 1.0)?;
     if let Some(n) = doc.node_mut(label) {
@@ -750,8 +750,10 @@ pub(crate) fn settle_mind_maps(doc: &mut Document, before: &Document, touched: &
     if !is_board(doc) || touched.is_empty() {
         return;
     }
-    // One look at every layer: a board without a branch (nearly all) goes no further.
-    if !doc.nodes().any(|n| matches!(&n.board, Some(BoardItem::Connector(c)) if c.branch)) {
+    // One look at every layer: a board without a branch, before or after the edit (nearly all),
+    // goes no further. One whose last branch just went still shows what a fold hid.
+    let has_branch = |d: &Document| d.nodes().any(|n| matches!(&n.board, Some(BoardItem::Connector(c)) if c.branch));
+    if !has_branch(doc) && !has_branch(before) {
         return;
     }
     let mut stirred = prune_branches(doc, before, touched);
