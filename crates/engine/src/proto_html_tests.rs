@@ -710,7 +710,7 @@ const order = [];
 for (const list of [visits, opened]) { const push = list.push.bind(list); list.push = (...v) => { order.push(...v); return push(...v); }; }
 // The viewer's own click lets the page open new tabs; the page's link for a blocked one.
 let tapping = false;
-const lateLink = { hidden: true, href: '', textContent: '' };
+const lateLink = { hidden: true, links: [], append(a) { this.links.push(a); }, replaceChildren() { this.links = []; }, contains(a) { return this.links.includes(a); } };
 let entries = [{ hash: '', state: null }], idx = 0;
 const hashchange = () => setTimeout(() => hashListeners.forEach(f => f()), 0);
 const location = {
@@ -755,7 +755,8 @@ for (const m of html.matchAll(/<section id="(s\d+)" class="([^"]*)"(?: data-g="(
       matches: sel => sel === '[href^="#s"]' && href.startsWith('#s'), closest: () => a,
       click() {
         let prevented = false;
-        clicks.forEach(l => l({ target: a, preventDefault() { prevented = true; } }));
+        // Only the viewer's own taps are trusted; the page's script clicks a delay's link itself.
+        clicks.forEach(l => l({ target: a, isTrusted: tapping, preventDefault() { prevented = true; } }));
         if (prevented) return;
         if (href.startsWith('javascript:')) new Function('history', href.slice(11))(history);
         else if (href.startsWith('#')) location.hash = href;
@@ -775,6 +776,7 @@ const document = {
   addEventListener: (k, f) => { if (k === 'click') clicks.push(f); else if (k === 'pointermove') moves.push(f); },
   documentElement: { addEventListener() {} },
   getElementById: id => (id === 'late' ? lateLink : sections.find(s => s.id === id) || null),
+  createElement: () => ({ dataset: {} }),
   querySelector: sel =>
     sel === '.start' ? sections.find(s => s.classList.contains('start')) : sel === '.s:target' ? sections.find(s => '#' + s.id === location.hash) || null
     : sections.find(s => '#' + s.id === sel) || null,
@@ -793,7 +795,7 @@ const getComputedStyle = () => ({ transitionDuration: '0.3s' });
 new Function('document', 'location', 'history', 'performance', 'setTimeout', 'clearTimeout', 'open', 'addEventListener', 'matchMedia', 'getComputedStyle', html.slice(a, html.indexOf('</' + 'script>', a)))(
   document, location, history, performance, setTimeout, clearTimeout, open, addEventListener, matchMedia, getComputedStyle);
 const out = {};
-const snap = k => { out[k] = { hash: location.hash, hover: (sections.find(s => s.classList.contains('hov')) || {}).id ?? null, visits: visits.slice(), played: played.slice(), opened: opened.slice(), shown: all().filter(a => !a.hidden && a.className === 'late').map(a => a.text), tab: lateLink.hidden ? null : lateLink.href, order: order.slice() }; };
+const snap = k => { out[k] = { hash: location.hash, hover: (sections.find(s => s.classList.contains('hov')) || {}).id ?? null, visits: visits.slice(), played: played.slice(), opened: opened.slice(), shown: all().filter(a => !a.hidden && a.className === 'late').map(a => a.text), tabs: lateLink.hidden ? [] : lateLink.links.map(a => a.href), order: order.slice() }; };
 const step = (to, k) => { advance(to); snap(k); };
 const tap = (id, label) => { tapping = true; sections.find(s => s.id === id).anchors.find(a => a.label === label).click(); tapping = false; };
 // The mouse moves to the middle of a layer's hotspot, or out of the window without `id`.
@@ -1186,10 +1188,13 @@ fn every_link_of_an_interaction_plays_in_order() {
     // An open link in the same tab leaves the page: what came after it is left out.
     assert_eq!(r["leave"]["opened"], json!(["tab:https://example.com", "here:https://example.com/here"]), "{r}");
     assert_eq!(r["leave"]["hash"], format!("#{o}"), "{r}");
-    // A delay opens its new tab, and its screen change still plays.
+    // A delay opens its new tab, and its screen change still plays; the tab the browser blocked
+    // shows its link on the screen it changed to, not on the one it left.
     assert_eq!(r["beforeDelay"]["hash"], format!("#{t}"), "{r}");
     assert_eq!(r["delay"]["hash"], format!("#{h}"), "{r}");
     assert_eq!(r["delay"]["opened"].as_array().unwrap().last(), Some(&json!("https://example.com")), "{r}");
+    assert_eq!(r["delay"]["tabs"], json!(["https://example.com"]), "{r}");
+    assert_eq!(r["delay"]["shown"], json!([]), "{r}");
 }
 
 #[test]
@@ -1203,24 +1208,34 @@ fn a_blocked_new_tab_inside_an_interaction_shows_its_link_and_section_links_coun
     // To the section's second screen, then to the section: it stays on the screen just shown.
     let peek = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20, "parent": home, "name": "Peek"})));
     ex(&mut s, "proto.interaction.add", json!({"id": peek, "actions": [{"type": "navigate", "dest": two}, {"type": "navigate", "dest": section}]}));
-    // After a delay, a new tab between two screen changes: the browser blocks it without a click.
+    // After a delay, two new tabs between two screen changes: the browser blocks them without a click.
     let url = json!({"type": "openUrl", "url": "https://example.com", "newTab": true});
+    let url2 = json!({"type": "openUrl", "url": "https://example.com/2", "newTab": true});
     ex(
         &mut s,
         "proto.interaction.add",
-        json!({"id": two, "trigger": {"type": "afterDelay", "ms": 1000}, "actions": [{"type": "navigate", "dest": home}, url, {"type": "navigate", "dest": one}]}),
+        json!({"id": two, "trigger": {"type": "afterDelay", "ms": 1000}, "actions": [{"type": "navigate", "dest": home}, url, url2, {"type": "navigate", "dest": one}]}),
     );
     ex(&mut s, "proto.flow.add", json!({"start": home}));
 
     let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
-    assert!(html.contains("<a id=\"late\" hidden target=\"_blank\" rel=\"noopener noreferrer\"></a><script>"), "the link for a blocked tab");
+    assert!(html.contains("<div id=\"late\" hidden></div><script>"), "the place for blocked tabs' links");
     let id = |name: &str| format!("s{}", (0..3).find(|i| screen(&html, *i).contains(&format!("aria-label=\"{name}\""))).unwrap());
     let (h, o, t) = (id("Home"), id("One"), id("Two"));
-    let scenario = format!("tap('{h}', 'Peek'); step(10, 'peek'); step(999, 'beforeDelay'); step(1010, 'delay');");
+    // The viewer clicks the first blocked tab's link, then the screen.
+    let scenario = format!(
+        "tap('{h}', 'Peek'); step(10, 'peek'); step(999, 'beforeDelay'); step(1010, 'delay'); \
+         const press = a => clicks.forEach(l => l({{ target: {{ closest: () => a }}, isTrusted: true, preventDefault() {{}} }})); \
+         press(lateLink.links[0]); step(1020, 'clickedTab'); press(null); step(1030, 'away');"
+    );
     let Some(r) = play(&html, &scenario) else { return };
     assert_eq!(r["peek"]["hash"], format!("#{t}"), "the section link opens the screen shown just before it: {r}");
     assert_eq!(r["beforeDelay"]["hash"], format!("#{t}"), "{r}");
-    assert_eq!(r["delay"]["hash"], format!("#{o}"), "the blocked tab doesn't end the interaction: {r}");
-    assert_eq!(r["delay"]["order"], json!([format!("#{t}"), format!("#{h}"), "https://example.com", format!("#{o}")]), "{r}");
-    assert_eq!(r["delay"]["tab"], "https://example.com", "the blocked tab's link shows to click: {r}");
+    assert_eq!(r["delay"]["hash"], format!("#{o}"), "the blocked tabs don't end the interaction: {r}");
+    let order = json!([format!("#{t}"), format!("#{h}"), "https://example.com", "https://example.com/2", format!("#{o}")]);
+    assert_eq!(r["delay"]["order"], order, "{r}");
+    let both = json!(["https://example.com", "https://example.com/2"]);
+    assert_eq!(r["delay"]["tabs"], both, "each blocked tab's link shows to click: {r}");
+    assert_eq!(r["clickedTab"]["tabs"], both, "clicking one keeps the others: {r}");
+    assert_eq!(r["away"]["tabs"], json!([]), "a click elsewhere puts them away: {r}");
 }

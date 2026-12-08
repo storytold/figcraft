@@ -78,12 +78,13 @@ const NAV_SCRIPT: &str = concat!(
     "const under=()=>document.querySelector('.s:target')||document.querySelector('.start'),shown=()=>h?h.s:under();",
     "const last={},seen=t=>{const s=t?.dataset?.g;if(s)for(const d of s.split(' '))last[d]=t.id};",
     "let h=null,inside=[],st=history.state||{i:0},cur=shown(),end,tm=[],g=0,on,q=0,rest,bi,lt;seen(cur);",
-    // A new tab the browser blocked in the middle of an interaction: its link shows for the viewer
-    // to click (`#late`, until the next click), and the interaction goes on.
-    "const tab=u=>{lt=document.getElementById('late');lt.href=u;lt.textContent=u;lt.hidden=false};",
+    // A new tab the browser blocked in an interaction that goes on: its link shows for the viewer to
+    // click, one for each (`#late`, on whatever screen shows, until the viewer clicks elsewhere).
+    "const tab=u=>{lt=document.getElementById('late');const a=document.createElement('a');a.href=u;a.target='_blank';a.rel='noopener noreferrer';",
+    "a.textContent=u;lt.append(a);lt.hidden=false};",
     "const stop=()=>{tm.forEach(clearTimeout);tm=[];g++;on=null};",
     "const fire=a=>{if(h)unhover();if(!a.target){q=a.href.startsWith('javascript:')&&!!history.state;return a.click()}",
-    "const w=open(a.href,'_blank');if(w)w.opener=null;else{a.hidden=false;a.className='late'}rest=null;then(a,'',1)};",
+    "const w=open(a.href,'_blank');if(w)w.opener=null;else if(more(a,'').length)tab(a.href);else{a.hidden=false;a.className='late'}rest=null;then(a,'',1)};",
     "const arm=()=>{stop();document.querySelectorAll('.late').forEach(a=>{a.hidden=true;a.className=''});on=location.hash;const s=under(),k=g;",
     "s.querySelectorAll('a[data-after]').forEach(a=>{const at=performance.now()+ +a.dataset.after;",
     "const w=()=>{if(k!==g||under()!==s)return;const r=at-performance.now();if(r>0)tm.push(setTimeout(w,Math.min(r,2e9)));else fire(a)};",
@@ -102,9 +103,10 @@ const NAV_SCRIPT: &str = concat!(
     "const then=(a,k,r)=>{const s=more(a,k);if(r===3)rest={i:bi,s};return r===3||r===2?r:run(s,r)};",
     "const act=(a,k)=>{const d=a.dataset;if(!d[k])return;rest=null;return then(a,k,go(d[k],k+'Blank'in d,{t:d[k+'T'],r:d[k+'R'],g:d[k+'G']}))};",
     // A clicked new tab with links after it opens here, before them (else the browser opens it by
-    // its own click); a delay's (shown when it was blocked) played its other links already. Back
+    // its own click); a delay's (shown when it was blocked) played its other links already. A
+    // click by the viewer outside the blocked tabs' links (not the page's own) puts them away. Back
     // is the only `javascript:` link.
-    "document.addEventListener('click',e=>{const a=e.target.closest('a');if(lt){lt.hidden=true;lt=null}if(!a)return;rest=null;",
+    "document.addEventListener('click',e=>{const a=e.target.closest('a');if(lt&&e.isTrusted!==false&&!(a&&lt.contains(a))){lt.hidden=true;lt.replaceChildren();lt=null}if(!a)return;rest=null;",
     "if(a.target){const s='after'in a.dataset?[]:more(a,'');if(s.length){e.preventDefault();const w=open(a.href,'_blank');if(w)w.opener=null;else tab(a.href);run(s,1)}return}",
     "const back=a.href.startsWith('javascript:');if(back||a.matches('[href^=\"#s\"]')){e.preventDefault();then(a,'',go(back?'back':a.hash,0,a.dataset))}});",
     "const unhover=left=>{if(h){const a=h.a;h.s.classList.remove('hov');b.classList.remove('h');h=null;inside=[];",
@@ -328,11 +330,12 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
          .s{{display:none;position:relative;flex:none}}.s:target,.start{{display:block}}.s:target~.start{{display:none}}\
          .s img{{display:block;width:100%;height:100%}}body.h .s{{display:none!important}}body.h .s.hov{{display:block!important}}.s a{{position:absolute}}.s a:not([href]){{pointer-events:none}}\
          .v{{width:100%;height:100%}}.c{{position:relative}}.s a:focus-visible{{outline:2px solid #0d99ff;outline-offset:2px}}.v:focus-visible{{outline:2px solid #0d99ff;outline-offset:-2px}}\
-         #late{{position:fixed;z-index:3}}.s a.late,#late{{left:50%;bottom:12px;transform:translateX(-50%);max-width:90%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;\
+         #late{{position:fixed;z-index:3;display:flex;flex-direction:column;gap:6px}}#late[hidden]{{display:none}}\
+         .s a.late,#late{{left:50%;bottom:12px;transform:translateX(-50%);max-width:90%}}.s a.late,#late a{{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;\
          padding:8px 12px;border-radius:6px;background:#fff;color:#000;box-shadow:0 1px 4px #0006;font:13px system-ui,sans-serif}}\
          .s.out{{display:block!important;position:absolute;pointer-events:none;clip-path:var(--clip,none)}}.s.in{{overflow:hidden;z-index:1}}\
          .s.in a,.s.out a{{visibility:hidden;pointer-events:none}}{motion_css}\
-         </style></head><body>{body}<a id=\"late\" hidden target=\"_blank\" rel=\"noopener noreferrer\"></a><script>{NAV_SCRIPT}</script></body></html>",
+         </style></head><body>{body}<div id=\"late\" hidden></div><script>{NAV_SCRIPT}</script></body></html>",
         attr_escape(&doc.name),
         background.to_css_hex()
     );
