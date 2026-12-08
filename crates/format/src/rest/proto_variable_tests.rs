@@ -527,12 +527,19 @@ fn media_triggers_and_actions_import() {
             media("SKIP_FORWARD", json!({"amountToSkip": 10.0, "destinationId": "1:20"})),
             media("SKIP_BACKWARD", json!({"amountToSkip": 5.0})),
             media("SKIP_TO", json!({"newTimestamp": 120.0})),
-            {"type": "CONDITIONAL", "conditionalBlocks": [{"actions": [media("PAUSE", json!({"destinationId": "1:20"}))]}]},
+            {"type": "CONDITIONAL", "conditionalBlocks": [
+                {"condition": {"type": "BOOLEAN", "value": true}, "actions": [media("PAUSE", json!({"destinationId": "1:20"}))]},
+                {"actions": [media("PLAY", json!({}))]},
+            ]},
+        ]},
+        {"trigger": {"type": "ON_MEDIA_HIT", "mediaHitTime": 100_000.0}, "actions": [
+            media("SKIP_TO", json!({"newTimestamp": 100_000.0})),
         ]},
         {"trigger": {"type": "ON_MEDIA_HIT", "mediaHitTime": -1.0}, "actions": [media("PLAY", json!({}))]},
         {"trigger": {"type": "ON_MEDIA_HIT"}, "actions": [media("PLAY", json!({}))]},
         {"trigger": {"type": "ON_CLICK"}, "actions": [
             media("PLAY", json!({"destinationId": "gone"})),
+            media("PLAY", json!({"destinationId": 123})),
             media("UNKNOWN", json!({})),
             media("SKIP_FORWARD", json!({"amountToSkip": -2.0})),
             media("SKIP_TO", json!({})),
@@ -558,7 +565,7 @@ fn media_triggers_and_actions_import() {
     let (doc, warnings) = import(&doc_json, &no_images).unwrap();
     let player = named(&doc, "Player");
     let other = named(&doc, "OtherVideo").id;
-    assert_eq!(player.interactions.len(), 2, "{:#?}", player.interactions);
+    assert_eq!(player.interactions.len(), 3, "{:#?}", player.interactions);
 
     assert_eq!(player.interactions[0].trigger, Trigger::AfterVideoEnds);
     assert_eq!(
@@ -579,10 +586,24 @@ fn media_triggers_and_actions_import() {
         [
             Action::Video { dest: other, op: VideoOp::SkipForward, secs: 10.0 },
             Action::Video { dest: player.id, op: VideoOp::SkipBackward, secs: 5.0 },
-            Action::Video { dest: player.id, op: VideoOp::SkipTo, secs: 120.0_f64.min(MAX_VIDEO_SECS) },
-            Action::Video { dest: other, op: VideoOp::Pause, secs: 0.0 },
+            Action::Video { dest: player.id, op: VideoOp::SkipTo, secs: 120.0 },
+            Action::Conditional {
+                blocks: vec![
+                    figcraft_doc::proto::ConditionalBlock {
+                        condition: Some(figcraft_doc::proto::Expr::Value(VariableValue::Boolean(true))),
+                        actions: vec![Action::Video { dest: other, op: VideoOp::Pause, secs: 0.0 }],
+                    },
+                    figcraft_doc::proto::ConditionalBlock {
+                        condition: None,
+                        actions: vec![Action::Video { dest: player.id, op: VideoOp::Play, secs: 0.0 }],
+                    },
+                ],
+            },
         ]
     );
+
+    assert_eq!(player.interactions[2].trigger, Trigger::VideoTime { secs: MAX_VIDEO_SECS });
+    assert_eq!(player.interactions[2].actions, [Action::Video { dest: player.id, op: VideoOp::SkipTo, secs: MAX_VIDEO_SECS }]);
 
     for needle in ["mediaHitTime", "without a destination", "unknown mediaAction", "amountToSkip", "newTimestamp"] {
         assert!(has(&warnings, needle), "expected warning '{needle}' in {warnings:?}");

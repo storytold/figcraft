@@ -270,15 +270,19 @@ impl Ctx<'_> {
     }
 
     fn video_action(&mut self, current: NodeId, a: &Value) -> Option<Action> {
-        let dest = match text(a, "destinationId") {
-            Some(d) => match self.dest(d) {
+        let dest = match a.get("destinationId") {
+            None | Some(Value::Null) => current,
+            Some(Value::String(d)) => match self.dest(d) {
                 Some(id) => id,
                 None => {
                     self.warn("prototype actions without a destination in the file were skipped");
                     return None;
                 }
             },
-            None => current,
+            Some(_) => {
+                self.warn("prototype actions without a destination in the file were skipped");
+                return None;
+            }
         };
         let op = match text(a, "mediaAction") {
             Some("PLAY") => VideoOp::Play,

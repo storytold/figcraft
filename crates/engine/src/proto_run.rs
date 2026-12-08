@@ -158,6 +158,40 @@ pub fn play_interactions(doc: &mut Document) {
             n.interactions = its;
         }
     }
+    // Ordinary child layers cloned into an instance keep the main's interactions and video targets;
+    // remap any video target inside the owning instance's component onto its copy in the instance.
+    let child_updates: Vec<(NodeId, Vec<Interaction>)> = doc
+        .nodes()
+        .filter(|n| !n.interactions.is_empty())
+        .filter_map(|n| {
+            let inst_id = crate::components::owning_instance(doc, n.id)?;
+            let NodeKind::Instance { component, .. } = &doc.node(inst_id)?.kind else { return None };
+            let mut its = n.interactions.clone();
+            for it in &mut its {
+                for a in &mut it.actions {
+                    remap_inherited_video_dest(doc, inst_id, *component, a);
+                }
+            }
+            (its != n.interactions).then_some((n.id, its))
+        })
+        .collect();
+    for (id, its) in child_updates {
+        if let Some(n) = doc.node_mut(id) {
+            n.interactions = its;
+        }
+    }
+}
+
+/// Whether `cur` or any node along its `source` chain equals `target`.
+fn matches_source_chain(doc: &Document, mut cur: NodeId, target: NodeId) -> bool {
+    for _ in 0..64 {
+        if cur == target {
+            return true;
+        }
+        let Some(next) = doc.node(cur).and_then(|n| n.source) else { return false };
+        cur = next;
+    }
+    false
 }
 
 /// Remap a video action inherited from `component_id` onto `instance_id` when it targets the
@@ -168,7 +202,7 @@ fn remap_inherited_video_dest(doc: &Document, instance_id: NodeId, component_id:
             if *dest == component_id {
                 *dest = instance_id;
             } else if doc.ancestors(*dest).contains(&component_id)
-                && let Some(mapped) = doc.subtree(instance_id).into_iter().find(|id| doc.node(*id).and_then(|n| n.source) == Some(*dest))
+                && let Some(mapped) = doc.subtree(instance_id).into_iter().find(|id| matches_source_chain(doc, *id, *dest))
             {
                 *dest = mapped;
             }
