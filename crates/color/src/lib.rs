@@ -367,21 +367,31 @@ pub struct Gradient {
 }
 
 impl Gradient {
-    /// Figma's default gradient for `kind`: black → transparent black? No: the default stop pair is
-    /// the current colour at 100% → the same at 0% opacity. We use black→white for a visible default.
+    /// The default gradient for `kind` made from the colour `base` (a solid fill switched to a
+    /// gradient): `base` at full opacity → [`Gradient::default_end`] of it, both opaque.
     pub fn default_for(kind: GradientKind, base: Color) -> Self {
         let (from, to, width) = match kind {
             // The width handle square to the axis from the start (colour bands across the axis).
             GradientKind::Linear => ((0.5, 0.0), (0.5, 1.0), (-0.5, 0.0)),
             _ => ((0.5, 0.5), (0.5, 1.0), (1.0, 0.5)),
         };
+        let start = base.sanitized().with_alpha(1.0);
         Self {
             kind,
-            stops: vec![ColorStop { position: 0.0, color: base.with_alpha(1.0) }, ColorStop { position: 1.0, color: base.with_alpha(0.0) }],
+            stops: vec![ColorStop { position: 0.0, color: start }, ColorStop { position: 1.0, color: Self::default_end(start) }],
             from,
             to,
             width,
         }
+    }
+
+    /// The end stop of the default gradient from `start`: the same hue and saturation with the
+    /// HSB brightness 40 points lower when it is above 50%, else 40 points higher, so the default
+    /// gradient is opaque and still visibly changes. The opacity is `start`'s.
+    pub fn default_end(start: Color) -> Color {
+        let mut hsb = Hsb::from_color(start.sanitized());
+        hsb.b = if hsb.b > 0.5 { hsb.b - 0.4 } else { hsb.b + 0.4 }.clamp(0.0, 1.0);
+        hsb.to_color().with_alpha(start.sanitized().a)
     }
 
     /// Put a linear gradient's width handle square to its axis in a `w`×`h` box, so its colour
