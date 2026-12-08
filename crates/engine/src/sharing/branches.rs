@@ -486,6 +486,9 @@ fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
     // now on it makes its ids in your own space above the window, as a branch made here does, so
     // nothing it makes (or made outside the session, renamed above) can take an id main used.
     let adopted = own.filter(|_| from == Side::Main);
+    // Its saved versions follow, so one saved before this update and restored after it brings
+    // back what it added as additions, never as edits of what main has under the same ids.
+    let mut versions = None;
     if let Some(client) = adopted {
         doc.set_client_id(client);
         if doc.next_id().0 < main.next_id().0.saturating_add(WINDOW)
@@ -493,6 +496,16 @@ fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
         {
             doc.reserve_ids(NodeId(start.0 - 1));
         }
+        let saved = match tab_of(s, main_uid, &id).and_then(|t| s.docs.get(t)) {
+            Some(t) => &t.versions,
+            None => s.docs.get(mi).and_then(|m| m.branches.get(bi)).map(|b| &b.versions).ok_or(EngineError::NoDocument)?,
+        };
+        let in_session = s.live_branch_in_session(main_uid, &id);
+        let (renamed, last) = super::branch_ids::versions(&base, &main, client, in_session, saved, doc.next_id()).map_err(no_ids)?;
+        if let Some(last) = last {
+            doc.reserve_ids(last);
+        }
+        versions = Some(renamed);
     }
     let doc = Arc::new(doc);
     let mut out = json!({"changes": plan.changes(from).len(), "conflicts": plan.conflicts.len()});
@@ -529,6 +542,9 @@ fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
     } else {
         if let Some(t) = tab_of(s, main_uid, &id).and_then(|t| s.docs.get_mut(t)) {
             show(t, doc.clone());
+            if let Some(v) = &versions {
+                t.versions = v.clone();
+            }
             // Undo can't step back past the new base: that would undo main's changes on the branch.
             t.history.undo.clear();
             t.history.redo.clear();
@@ -539,6 +555,9 @@ fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
             // Reopened, its tab makes ids in your space too.
             if let Some(client) = adopted {
                 b.client = client;
+            }
+            if let Some(v) = versions {
+                b.versions = v;
             }
         }
         if live.is_some() {

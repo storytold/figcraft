@@ -327,14 +327,18 @@ fn renaming_an_offline_branchs_ids_leaves_names_text_comments_variables_and_plug
 #[test]
 fn an_offline_branch_in_the_merging_persons_own_space_takes_ids_above_the_window() {
     // Merged as it is, or first updated from main in the session (which takes its base from the
-    // session) and edited further.
-    for update in [false, true] {
+    // session) and edited further; with the layer main made under the same id deleted, or kept.
+    for (update, keep) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut room = Room::new(base(), 2, 19);
         room.settle();
         let you = me(room.s(0));
-        // You make a layer on main and delete it: its id was used in the session.
-        let gone = NodeId(ok(room.s(0), "shape.rectangle", json!({"x": 700, "y": 700, "width": 10, "height": 10}))["id"].as_u64().unwrap());
-        ok(room.s(0), "edit.delete", json!({"ids": [gone]}));
+        // You make a layer on main (and delete it): its id was used in the session.
+        let gone = NodeId(
+            ok(room.s(0), "shape.rectangle", json!({"x": 700, "y": 700, "width": 10, "height": 10, "name": "On main"}))["id"].as_u64().unwrap(),
+        );
+        if !keep {
+            ok(room.s(0), "edit.delete", json!({"ids": [gone]}));
+        }
         room.settle();
         // A branch made outside the session from the file as it was, in the same id space as
         // yours: its first layer and style take the very numbers main used.
@@ -359,13 +363,23 @@ fn an_offline_branch_in_the_merging_persons_own_space_takes_ids_above_the_window
                 ok(room.s(0), "shape.rectangle", json!({"x": 0, "y": 800, "width": 10, "height": 10, "name": "Later"}))["id"].as_u64().unwrap(),
             );
             assert!(space_of(later.0) == you && later.0 >= floor, "the branch goes on above the window: {later}");
-            // Restoring the version saved before the update brings the ids from outside the
-            // session back into the branch.
+            // Restoring the version saved before the update brings back what the branch added
+            // as additions, never under the id main used (and may still have).
             let versions = ok(room.s(0), "version.list", json!({}));
             let saved = versions.as_array().unwrap().iter().find(|v| v["name"] == "As made offline").unwrap()["id"].clone();
             ok(room.s(0), "version.restore", json!({"id": saved}));
             let restored = room.s(0).doc().unwrap().nodes().find(|n| n.name == "Same space").unwrap().id;
-            assert_eq!(restored, gone, "the version holds the id main deleted");
+            assert!(restored != gone && restored.0 >= floor, "keep {keep}: the restored layer is above the window: {restored}");
+            let after = NodeId(ok(room.s(0), "shape.rectangle", json!({"x": 0, "y": 850, "width": 10, "height": 10}))["id"].as_u64().unwrap());
+            assert!(after.0 > restored.0, "keep {keep}: the restored branch goes on above it: {after}");
+            // The version predates main's layer: review shows the branch without it (as with
+            // anything the update brought in) and the restored layer as one of its own, never
+            // as an edit of main's.
+            let review = ok(room.s(0), "branch.review", json!({"id": id}));
+            let layers = review["branch"]["layers"].as_array().unwrap();
+            let change = |n: NodeId| layers.iter().find(|l| l["id"] == json!(n.0)).map(|l| l["change"].as_str().unwrap().to_string());
+            assert_eq!(change(gone).as_deref(), keep.then_some("removed"), "keep {keep}: {layers:?}");
+            assert_eq!(change(restored).as_deref(), Some("added"), "keep {keep}: {layers:?}");
         }
         let before = room.server.document().clone();
         ok(room.s(0), "branch.merge", json!({"id": id}));
@@ -375,6 +389,14 @@ fn an_offline_branch_in_the_merging_persons_own_space_takes_ids_above_the_window
         let ellipse = doc.nodes().find(|n| n.name == "Same space").unwrap();
         assert_ne!(ellipse.id, gone);
         assert!(ellipse.id.0 >= floor, "update {update}: {} is above the window", ellipse.id);
+        // Main's own layer under that id stays as it was, apart from the branch's (unless the
+        // restored version, which predates it, removed it).
+        let on_main = doc.node(gone);
+        assert_eq!(on_main.is_some(), keep && !update, "update {update} keep {keep}");
+        if let Some(n) = on_main {
+            assert_eq!(n, before.node(gone).unwrap(), "update {update}: main's layer stays as it was");
+            assert_eq!(n.name, "On main");
+        }
         let style = doc.styles.iter().find(|st| st.name == "Same space").unwrap();
         assert!(id_number(&style.id, STYLE_ID_PREFIX).is_some_and(|n| n >= floor), "update {update}: {}", style.id);
         for n in doc.ids().filter(|n| !before.contains(*n)) {
@@ -387,7 +409,7 @@ fn an_offline_branch_in_the_merging_persons_own_space_takes_ids_above_the_window
         room.settle();
         ok(room.s(0), "branch.create", json!({}));
         let next = NodeId(ok(room.s(0), "shape.rectangle", json!({"x": 0, "y": 900, "width": 10, "height": 10}))["id"].as_u64().unwrap());
-        assert!(next.0 > ellipse.id.0, "update {update}: {next} is above {}", ellipse.id);
+        assert!(next.0 > ellipse.id.0, "update {update} keep {keep}: {next} is above {}", ellipse.id);
     }
 }
 

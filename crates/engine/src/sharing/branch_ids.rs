@@ -87,6 +87,54 @@ pub(crate) fn added(
     want.rename(head, main, client, start)
 }
 
+/// The saved `versions` of a branch of `base`, as it is updated from `main` and moves into client
+/// space `client`: what each version adds renamed as [`added`] renames it (from `start` up), and
+/// each version making its ids in `client`. A version saved before the update and restored after it
+/// then brings back what it added as additions of its own, never under an id the new base (`main`)
+/// gives another layer, style, variable or comment. Also the highest id given (`None`: none).
+/// Versions that can't be read stay as they are.
+pub(crate) fn versions(
+    base: &Document,
+    main: &Document,
+    client: u32,
+    in_session: bool,
+    versions: &[figcraft_format::Version],
+    start: NodeId,
+) -> Result<(Vec<figcraft_format::Version>, Option<NodeId>), String> {
+    let mut last: Option<NodeId> = None;
+    let mut docs = Vec::with_capacity(versions.len());
+    for v in versions {
+        let Ok(doc) = v.document() else {
+            docs.push(None);
+            continue;
+        };
+        let from = last.map_or(Some(start), |l| l.0.checked_add(1).map(NodeId));
+        let renamed = added(base, &doc, main, client, in_session, from)?;
+        if let Some(r) = &renamed {
+            last = Some(r.last);
+        }
+        let moves = renamed.is_some() || doc.client_id() != client;
+        docs.push(moves.then(|| renamed.map_or_else(|| (*doc).clone(), |r| r.doc)));
+    }
+    // Restored, a version makes ids above everything given here.
+    let top = last.unwrap_or(NodeId(start.0.saturating_sub(1)));
+    let out = versions
+        .iter()
+        .zip(docs)
+        .map(|(v, doc)| match doc {
+            Some(mut doc) => {
+                doc.set_client_id(client);
+                doc.reserve_ids(top);
+                let mut out = figcraft_format::Version::new(v.id.clone(), &v.name, &v.description, v.time, Arc::new(doc));
+                out.auto = v.auto;
+                out
+            }
+            None => v.clone(),
+        })
+        .collect();
+    Ok((out, last))
+}
+
 /// `merged` (the main file `main` with a branch made outside the session merged into it) with
 /// the layers it has that main doesn't and that lie outside client space `client` (layers of the
 /// branch's base that main deleted and the merge brings back) under new ids in that space, from
