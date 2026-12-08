@@ -103,7 +103,13 @@ const STUB: &str = r#"
 const listeners = (o) => { o.l = {}; o.addEventListener = (t, f) => (o.l[t] = o.l[t] || []).push(f); o.fire = (t, e) => (o.l[t] || []).forEach((f) => f(e)); return o; };
 const classes = (init) => { const s = new Set(init); return { add: (c) => s.add(c), remove: (c) => s.delete(c), contains: (c) => s.has(c) }; };
 const sections = {};
+const screenBox = () => ({ left: 0, top: 0, right: 100, bottom: 100 });
 for (const m of PAGE.matchAll(/<section id="(s\d+)" class="([^"]*)"(.*?)<\/section>/g)) {
+  // A scrolling screen: its box is the screen, its content as wide and as tall as its aspect ratio
+  // says, moved up by the box's `scrollTop`.
+  const c = m[3].match(/<div class="c" style="[^"]*aspect-ratio:([\d.]+)\/([\d.]+)/);
+  const box = c && { scrollTop: 0, getBoundingClientRect: screenBox };
+  const tall = c ? (100 * +c[2]) / +c[1] : 100;
   const anchors = [...m[3].matchAll(/<a([^>]*)>/g)].map((t) => {
     const attr = (n) => { const v = t[1].match(new RegExp(' ' + n + '="([^"]*)"')); return v && v[1].replace(/&amp;/g, '&'); };
     const pc = (n) => +t[1].match(new RegExp(n + ':([\\d.]+)%'))[1];
@@ -112,10 +118,18 @@ for (const m of PAGE.matchAll(/<section id="(s\d+)" class="([^"]*)"(.*?)<\/secti
     a.hash = a.href;
     a.closest = () => ((a.href && a.href.startsWith('#s')) || 'back' in a.dataset ? a : null);
     const [x, y, w, h] = [pc('left'), pc('top'), pc('width'), pc('height')];
-    a.getBoundingClientRect = () => ({ left: x, top: y, right: x + w, bottom: y + h });
+    const top = () => (y * tall) / 100 - (box ? box.scrollTop : 0);
+    a.getBoundingClientRect = () => ({ left: x, top: top(), right: x + w, bottom: top() + (h * tall) / 100 });
     return a;
   });
-  sections[m[1]] = { id: m[1], classList: classes(m[2].split(' ')), querySelectorAll: () => anchors };
+  sections[m[1]] = {
+    id: m[1],
+    classList: classes(m[2].split(' ')),
+    querySelectorAll: () => anchors,
+    querySelector: (s) => (s === '.v' ? box : null),
+    getBoundingClientRect: screenBox,
+    box,
+  };
 }
 const opened = [];
 let entries = [{ hash: '', state: null }], at = 0;
@@ -249,6 +263,17 @@ move(16, 4);
 move(16, 5);
 check('a mouse enter Back on a hover screen returns to the screen under it', shown(), '#s0');
 check('and stays on its entry', at, 1);
+
+// `s3` scrolls: 170 tall in a box 100 tall, a hover hotspot at 150 to 170, below the box.
+restart('#s3');
+move(50, 160);
+check('a hotspot scrolled out of view does not hover where it would be', shown(), '#s3');
+move(50, 60);
+sections.s3.box.scrollTop = 100;
+document.fire('scroll', {});
+check('scrolling it under a still pointer hovers it', shown(), 's0 (hover)');
+move(50, 95);
+check('its hover ends where it leaves the box, not where the hotspot would go on', shown(), '#s3');
 console.log('ok');
 "#;
 
@@ -261,6 +286,11 @@ fn hover_triggers_play_in_the_page_script() {
     let layer = |s: &mut Session, parent: NodeId, x: i64, y: i64, name: &str| {
         idv(&ex(s, "shape.rectangle", json!({"x": x, "y": y, "width": 20, "height": 20, "parent": parent, "name": name})))
     };
+    // A screen that scrolls down to a hover hotspot below its edge.
+    let d = idv(&ex(&mut s, "frame.create", json!({"x": 600, "y": 0, "width": 100, "height": 100})));
+    ex(&mut s, "node.set", json!({"ids": [d], "props": {"overflow": "vertical"}}));
+    let below = layer(&mut s, d, 40, 150, "below");
+    ex(&mut s, "proto.interaction.add", json!({"id": below, "trigger": {"type": "onHover"}, "dest": a}));
     let (hover, enter, tap) = (layer(&mut s, a, 0, 0, "hover"), layer(&mut s, a, 40, 0, "enter"), layer(&mut s, a, 0, 40, "tap"));
     // Above the clicking `tap`, a layer that only leaves.
     let cover = layer(&mut s, a, 10, 50, "cover");

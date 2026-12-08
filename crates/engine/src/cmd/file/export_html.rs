@@ -46,7 +46,9 @@ const MAX_SIDE: f64 = 8192.0;
 /// a transition plays. `go` says whether it did anything: a Back with nowhere to go doesn't stop
 /// the pointer's other triggers, as in the player. A link to the screen under a hover screen just
 /// ends the hover, and Back on a hover screen (clicked or not) returns to the screen it was shown
-/// over, as the player does; a screen change from a hover screen plays from it.
+/// over, as the player does; a screen change from a hover screen plays from it. On a scrolling
+/// screen a hotspot counts only where it is in view, and scrolling under a still pointer enters
+/// and leaves hotspots as moving it would.
 const NAV_SCRIPT: &str = concat!(
     "const R=matchMedia('(prefers-reduced-motion: reduce)'),b=document.body;",
     "const under=()=>(/^#s\\d+$/.test(location.hash)&&document.querySelector(location.hash))||document.querySelector('.start'),shown=()=>h?h.s:under();",
@@ -61,14 +63,19 @@ const NAV_SCRIPT: &str = concat!(
     "if(a){e.preventDefault();go('back'in a.dataset?'back':a.hash,0,a.dataset)}});",
     "const unhover=left=>{if(h){const a=h.a;h.s.classList.remove('hov');b.classList.remove('h');h=null;inside=[];",
     "return left&&act(a,'leave')}};",
-    "const track=(x,y)=>{if(end)return;if(h&&!(x>=h.r.left&&x<h.r.right&&y>=h.r.top&&y<h.r.bottom)&&unhover(1))return;",
-    "const hits=x==null?[]:[...shown().querySelectorAll('a')].filter(a=>{const r=a.getBoundingClientRect();",
+    // A hotspot counts only where it shows: inside the box its screen scrolls in, if it has one.
+    "const clip=(r,v)=>({left:Math.max(r.left,v.left),top:Math.max(r.top,v.top),right:Math.min(r.right,v.right),bottom:Math.min(r.bottom,v.bottom)});",
+    "let px,py;const track=(x,y)=>{if(end)return;px=x;py=y;if(h&&!(x>=h.r.left&&x<h.r.right&&y>=h.r.top&&y<h.r.bottom)&&unhover(1))return;",
+    "const sh=shown(),v=(sh.querySelector('.v')||sh).getBoundingClientRect();",
+    "const hits=x==null?[]:[...sh.querySelectorAll('a')].filter(a=>{const r=clip(a.getBoundingClientRect(),v);",
     "return x>=r.left&&x<r.right&&y>=r.top&&y<r.bottom}).reverse();",
     "const left=inside.filter(a=>!hits.includes(a)),entered=hits.filter(a=>!inside.includes(a));inside=hits;",
     "for(const a of left)if(act(a,'leave'))return;for(const a of entered)if(act(a,'enter'))return;",
     "const top=hits.find(a=>a.dataset.hover),s=top&&!h&&entered.includes(top)&&document.querySelector(top.dataset.hover);",
-    "if(s){h={a:top,r:top.getBoundingClientRect(),s};s.classList.add('hov');b.classList.add('h');inside=[]}};",
+    "if(s){h={a:top,r:clip(top.getBoundingClientRect(),v),s};s.classList.add('hov');b.classList.add('h');inside=[]}};",
     "document.addEventListener('pointermove',e=>{if(e.pointerType!=='touch')track(e.clientX,e.clientY)});",
+    // Scrolling moves hotspots under a pointer that stays still.
+    "document.addEventListener('scroll',()=>{if(px!=null)track(px,py)},true);",
     "document.documentElement.addEventListener('pointerleave',e=>{if(e.pointerType!=='touch')track()});",
     "addEventListener('hashchange',()=>{const f=h?h.s:cur;unhover();inside=[];",
     "const n=history.state||{i:0},t=shown(),k=n.i>st.i?n.t:n.i<st.i?st.r:null;st=n;cur=t;if(end)end();if(k!=null&&f&&t&&f!==t&&!R.matches)play(f,t,'t'+k)});",
