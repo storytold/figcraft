@@ -1429,7 +1429,12 @@ Alt, Shift and Cmd, all held and no others) or a controller button (`key: "Gamep
 followed by `A`, `B`, `X`, `Y`, `LB`, `RB`, `LT`, `RT`, `View`, `Menu`, `LS`, `RS`, `Up`, `Down`,
 `Left`, `Right` or `Home`: the standard layout, face buttons by position), which the player reads
 from controllers on Windows and in the browser and which the control channel presses with
-`ui.input {events: [{gamepad: "A"}]}`. Widgets react to clicks in the player, on its own copy of
+`ui.input {events: [{gamepad: "A"}]}`. `{type: "keyRelease", key}` takes the same keys and fires
+as the key or button comes back up. On either, `delayMs` is a hold time (up to 600000): a press
+fires once the key has been held that long (letting go sooner cancels it) and a release only when
+it was held at least that long; without one, a press fires as the key goes down and a release
+whenever it comes up. `ui.input` holds a key or button down with `pressed: true` and lets it go
+with `pressed: false` (`{gamepad: "A", pressed: true}`). Widgets react to clicks in the player, on its own copy of
 the file (see [plugins.md](plugins.md)). In the player, an "on drag" trigger with a move, push
 or slide animation starts only for a drag that way, and the animation follows the pointer until it
 lets go; spring easings play until they settle (their duration follows from the spring, not
