@@ -466,6 +466,19 @@ pub fn is_video(hash: &str, data: Option<&ImageData>) -> bool {
     v
 }
 
+/// Whether image `hash` can show other pixels than its first frame: a video, or a GIF (which can
+/// animate). `true` while its first bytes can't be read. Only those bytes are read.
+pub(crate) fn may_move(hash: &str, data: Option<&ImageData>) -> bool {
+    let Some(d) = data else { return true };
+    if is_video(hash, data) {
+        return true;
+    }
+    let mut head = Head(Vec::with_capacity(HEAD_BYTES));
+    let read = d.stream_to(&mut head);
+    let whole = head.0.len() == HEAD_BYTES || matches!(read, Ok(true));
+    !whole || head.0.starts_with(b"GIF8")
+}
+
 fn profile_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
     static C: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
     C.get_or_init(|| Mutex::new(HashMap::new()))
