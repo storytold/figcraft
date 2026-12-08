@@ -87,8 +87,13 @@ impl<F> HostSaves<F> {
     }
 
     /// Whether a file named `name` goes out as `saveAs: true` now ([`crate::hostmode::save_as`]).
-    pub fn save_as(&self, name: &str) -> bool {
-        crate::hostmode::save_as(name, self.host_file.as_deref())
+    /// `doc`: the tab whose own file it is, if it is one. Only the tab the host's file belongs to
+    /// saves that file (`saveAs: false`): another document under the same name (a document named
+    /// like it, or a file handed over for no tab) is a new file, so it never silently replaces
+    /// the host's.
+    pub fn save_as(&self, name: &str, doc: Option<u64>) -> bool {
+        let own = doc.is_some() && doc == self.host_doc;
+        crate::hostmode::save_as(name, self.host_file.as_deref().filter(|_| own))
     }
 
     /// A Save As went to a host that doesn't confirm saves: `name` is the file of the tab `doc`
@@ -132,7 +137,7 @@ impl<F> HostSaves<F> {
     pub fn start(&mut self, name: &str, doc: u64, file: F, now_ms: u64) -> Started {
         let id = format!("save-{}", self.next_id);
         self.next_id += 1;
-        let save_as = self.save_as(name);
+        let save_as = self.save_as(name, Some(doc));
         self.pending = Some(PendingSave { id: id.clone(), name: name.to_string(), doc, save_as, started_at_ms: now_ms, file });
         Started { id, save_as }
     }
@@ -295,11 +300,35 @@ mod tests {
     #[test]
     fn without_confirmation_a_save_as_is_the_document_s_file_once_posted() {
         let mut saves = Saves::default();
-        assert!(saves.save_as("Untitled.figcraft"), "the host never sent a file");
+        assert!(saves.save_as("Untitled.figcraft", Some(1)), "the host never sent a file");
         saves.adopt("Untitled.figcraft", Some(1));
-        assert!(!saves.save_as("Untitled.figcraft"));
-        assert!(!saves.save_as("Untitled.png"), "an export is never the document's file");
+        assert!(!saves.save_as("Untitled.figcraft", Some(1)));
+        assert!(!saves.save_as("Untitled.png", Some(1)), "an export is never the document's file");
         assert_eq!(saves.file_of(1), Some("Untitled.figcraft"));
+    }
+
+    /// Another document whose own name matches the host's file (a new file named like it) is a
+    /// new file to the host, never a Save of the host's: with or without confirmed saves.
+    #[test]
+    fn another_document_under_the_host_s_file_name_is_a_new_file() {
+        let mut saves = opened("Poster.figcraft");
+        assert!(!saves.save_as("Poster.figcraft", Some(1)), "the host's own tab saves its file");
+        assert!(saves.save_as("Poster.figcraft", Some(2)), "without confirmation: another tab");
+        assert!(saves.save_as("poster.FIGCRAFT", Some(2)), "names compare without case");
+        assert!(saves.save_as("Poster.figcraft", None), "a file handed over for no tab");
+        assert!(!saves.save_as("Poster.png", Some(2)), "an export is still no document file");
+        let started = saves.start("Poster.figcraft", 2, "other", 0);
+        assert!(started.save_as, "with confirmation: another tab");
+        assert_eq!(saves.file_of(1), Some("Poster.figcraft"), "the host's tab keeps its file until the host stores the new one");
+        saves.saved(&started.id);
+        assert_eq!((saves.file_of(2), saves.file_of(1)), (Some("Poster.figcraft"), None), "stored, the new file is that tab's");
+    }
+
+    #[test]
+    fn a_host_file_still_opening_is_saved_by_no_tab() {
+        let mut saves = Saves::default();
+        saves.opened("Poster.figcraft");
+        assert!(saves.save_as("Poster.figcraft", Some(1)), "no tab has it yet");
     }
 
     #[test]

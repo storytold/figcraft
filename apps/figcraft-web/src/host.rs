@@ -16,10 +16,11 @@
 //! - `figcraft:save` (to the host): `{ name, saveAs, bytes }` for every file the app hands its
 //!   download service; in host mode nothing reaches the browser's downloads. `saveAs` says whether
 //!   the file becomes the document's file ([`crate::hostmode::save_as`]):
-//!   - A Save of the file the host opened, under its own name: `false`.
+//!   - A Save of the file the host opened, by the document it opened as, under its own name:
+//!     `false`.
 //!   - A document file (`.figcraft` or `.json`, the formats `file.save` and `file.saveAs` write)
 //!     under a name the host didn't open — Save As, or a Save of a document the host never sent
-//!     (an untitled one): `true`. It becomes the document's file; the next Save sends its name
+//!     (an untitled one) — or of another document under the host's file name: `true`. It becomes the document's file; the next Save sends its name
 //!     with `false`. Names compare without case.
 //!   - Everything else is a copy or export that never becomes the document: `false` — rendered
 //!     images, SVG and PDF, `.fig` copies, and the variables exports (a `.variables.json`
@@ -264,10 +265,11 @@ impl Bridge {
     /// nothing was delivered. To a host that confirms saves only copies and exports come this way
     /// (the document's own file goes through [`post_document`](Self::post_document)), so they are
     /// `saveAs: false`; to one that doesn't, the `saveAs` rule is this module's documentation's.
-    /// `doc`: the tab whose own file this is, if it is one.
+    /// `doc`: the tab whose own file this is, if it is one; only the tab the host's file belongs
+    /// to sends that file's name with `saveAs: false`.
     pub fn post_save(&self, path: &str, bytes: &[u8], doc: Option<u64>) -> bool {
         let name = file_name(path);
-        let save_as = !self.confirms_saves && self.saves.borrow().save_as(&name);
+        let save_as = !self.confirms_saves && self.saves.borrow().save_as(&name, doc);
         let sent = self.host.post_save(&name, bytes, None, save_as).is_ok();
         // After a Save As hand-over the host has the new file: the next Save of it sends its name
         // with `saveAs: false`. A failed send changes nothing, so a retry is still a Save As.
