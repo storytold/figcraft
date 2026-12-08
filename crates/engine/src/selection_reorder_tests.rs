@@ -355,3 +355,28 @@ fn diagonal_layers_are_no_grid() {
     assert!(ReorderLayout::new(s.doc().unwrap(), &[a, b, c]).is_none());
     assert!(ReorderLayout::new(s.doc().unwrap(), &[a, b]).is_none());
 }
+
+#[test]
+fn rows_and_columns_with_offsets_across_them_keep_their_offsets_and_gaps() {
+    for vertical in [false, true] {
+        let mut s = Session::new();
+        // Along: 0, 70 and 140, 20 apart; across: offsets 0, 10 and 5 that share no edge or centre.
+        let ids: Vec<_> = [(0., 0., 50.), (70., 10., 50.), (140., 5., 30.)]
+            .into_iter()
+            .map(
+                |(along, across, size)| {
+                    if vertical { rect(&mut s, across, along, 40., size, None) } else { rect(&mut s, along, across, size, 40., None) }
+                },
+            )
+            .collect();
+        let at = |s: &Session, id| if vertical { (xy(s, id).1, xy(s, id).0) } else { xy(s, id) };
+        assert!(ReorderLayout::new(s.doc().unwrap(), &ids).is_some(), "rings show");
+        let before = s.doc().unwrap().clone();
+        s.execute("arrange.reorder", &json!({"ids":ids,"source":ids[0],"target":ids[2]})).unwrap();
+        assert_eq!([at(&s, ids[1]), at(&s, ids[2]), at(&s, ids[0])], [(0., 10.), (70., 5.), (120., 0.)]);
+        s.undo().unwrap();
+        assert_eq!(s.doc().unwrap(), &before, "one undo step");
+        s.execute("arrange.reorder", &json!({"ids":ids,"source":ids[0],"target":ids[1],"swap":true})).unwrap();
+        assert_eq!([at(&s, ids[1]), at(&s, ids[0]), at(&s, ids[2])], [(0., 10.), (70., 0.), (140., 5.)]);
+    }
+}

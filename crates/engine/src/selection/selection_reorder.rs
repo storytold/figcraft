@@ -6,7 +6,7 @@
 use figcraft_doc::{Document, NodeId};
 use figcraft_geom::{Point, Rect};
 
-use crate::selection_spacing::{Axis, spacing_items, tracks};
+use crate::selection_spacing::{Axis, selection_spacing, spacing_items, tracks};
 
 const EPS: f64 = 0.01;
 
@@ -58,12 +58,21 @@ pub struct ReorderLayout {
 
 impl ReorderLayout {
     pub fn new(doc: &Document, ids: &[NodeId]) -> Option<Self> {
-        // The tracks of an incomplete grid need not overlap across their axis (a staircase does
-        // not), so they come from the layers themselves; a single track is a row or column.
-        let items = spacing_items(doc, ids)?;
-        let axis = |vertical: bool| Some(tracks(&items, vertical)).filter(|a| a.tracks.len() > 1);
-        let (h, v) = (axis(false), axis(true));
-        let (h, v) = (h.as_ref(), v.as_ref());
+        // Rows, columns and grids whose tracks overlap across their axis are what the spacing
+        // handles see; a row keeps its layers' offsets across it there.
+        let spacing = selection_spacing(doc, ids);
+        Self::from_axes(doc, ids, spacing.horizontal.as_ref(), spacing.vertical.as_ref()).or_else(|| {
+            // The tracks of an incomplete grid need not overlap across their axis (a staircase
+            // does not), so they come from the layers themselves.
+            let items = spacing_items(doc, ids)?;
+            let axis = |vertical: bool| Some(tracks(&items, vertical)).filter(|a| a.tracks.len() > 1);
+            let (h, v) = (axis(false), axis(true));
+            Self::from_axes(doc, ids, h.as_ref(), v.as_ref())
+        })
+    }
+
+    /// The slots of `ids` laid out in the columns `h` and rows `v`, a missing axis being one track.
+    fn from_axes(doc: &Document, ids: &[NodeId], h: Option<&Axis>, v: Option<&Axis>) -> Option<Self> {
         let gap = |axis: Option<&Axis>| match axis {
             Some(a) => a.value.filter(|v| *v >= 0.0),
             None => Some(0.0),
