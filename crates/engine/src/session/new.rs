@@ -24,6 +24,7 @@ impl Session {
             journal: Vec::new(),
             group_depth: 0,
             closed_in_group: Vec::new(),
+            closed_tabs: Vec::new(),
             recent_colors: Vec::new(),
             last_command: None,
             message: None,

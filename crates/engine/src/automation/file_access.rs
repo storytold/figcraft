@@ -709,6 +709,12 @@ pub fn exists(path: impl AsRef<Path>) -> bool {
     metadata(path).is_ok()
 }
 
+/// Whether the file system says `path` isn't there: not when it may not be read, or when looking
+/// fails another way (no permission now, a drive not ready), which may pass.
+pub fn is_gone(path: impl AsRef<Path>) -> bool {
+    allow(path.as_ref(), Access::Read).is_ok_and(|p| std::fs::metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
+}
+
 /// The paths of the entries of folder `path`.
 pub fn read_dir(path: impl AsRef<Path>) -> Result<Vec<PathBuf>> {
     let path = path.as_ref();
