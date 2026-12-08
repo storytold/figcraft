@@ -504,3 +504,97 @@ fn mirrored_assets_rows_end_on_the_left() {
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_dir(&dir);
 }
+
+/// A file with a saved version "Kickoff" and a branch "Experiment", its version history showing
+/// in the left panel (where the Assets panel is, see [`assets_panel`]), mirrored or not; and the
+/// version's id.
+fn versions_ui(mirrored: bool) -> (Ui, String) {
+    let mut s = Session::new();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40, "height": 40})).unwrap();
+    let v = s.execute("file.saveVersion", &json!({"name": "Kickoff"})).unwrap()["id"].as_str().unwrap().to_string();
+    s.execute("branch.create", &json!({"name": "Experiment"})).unwrap();
+    s.execute("doc.switch", &json!({"index": 0})).unwrap();
+    let mut u = Ui::new(s);
+    crate::versions::open(&mut u.app);
+    u.app.ui.mirrored = mirrored;
+    u.frame(vec![]);
+    u.frame(vec![]);
+    (u, v)
+}
+
+/// Where the first text starting with `s` painted in the version history (below its title)
+/// starts, measured from the panel's start edge, and its rectangle.
+fn history_text(u: &Ui, shapes: &[egui::Shape], s: &str) -> (f32, egui::Rect) {
+    let (left, right) = assets_panel(u);
+    let (_, title) = text_span(u, shapes, "Version history");
+    let (_, p, size) = crate::live_tests::texts(shapes)
+        .into_iter()
+        .find(|(t, p, size)| t.starts_with(s) && p.y > title.max.y && (left..=right).contains(&p.x) && (left..=right).contains(&(p.x + size.x)))
+        .unwrap_or_else(|| panic!("no text {s:?} in the version history"));
+    let r = egui::Rect::from_min_size(p, size);
+    (from_start(u, if u.app.ui.mirrored { r.max.x } else { r.min.x }), r)
+}
+
+/// Positions in the version history, each measured from the panel's start edge.
+#[derive(Debug, PartialEq)]
+struct VersionsLayout {
+    title: f32,
+    branch_name: f32,
+    branch_state: f32,
+    current: f32,
+    version_name: f32,
+    version_time: f32,
+    version_menu: f32,
+}
+
+fn versions_layout(u: &mut Ui, version: &str) -> VersionsLayout {
+    let shapes = painted_shapes(u);
+    let (title, _) = text_span(u, &shapes, "Version history");
+    let (version_name, name) = history_text(u, &shapes, "Kickoff");
+    // Hovered, the row shows its More button.
+    u.frame(vec![egui::Event::PointerMoved(name.center())]);
+    let shapes = painted_shapes(u);
+    let time = crate::comments::ago_long(u.app.session.ds().unwrap().versions[0].time);
+    let more = u.ctx.read_response(egui::Id::unique(("version_more", version))).expect("the version's More button").rect;
+    VersionsLayout {
+        title,
+        branch_name: history_text(u, &shapes, "Experiment").0,
+        branch_state: history_text(u, &shapes, "Active").0,
+        current: history_text(u, &shapes, "Current version").0,
+        version_name,
+        version_time: history_text(u, &shapes, &time).0,
+        version_menu: from_start(u, more.center().x),
+    }
+}
+
+/// The version history mirrors: the title, the branches' names and states, the timeline's rows
+/// (names and times) run from the panel's right end and each row's More button is at its left
+/// end, each as far from the start edge as in English; the row's menu reads from the right.
+#[test]
+fn the_version_history_mirrors_from_its_right_end() {
+    let mut placed = Vec::new();
+    for mirrored in [false, true] {
+        let (mut u, version) = versions_ui(mirrored);
+        let layout = versions_layout(&mut u, &version);
+        assert!(layout.version_menu > layout.version_name + 100.0, "mirrored: {mirrored}, the menu at the row's end: {layout:?}");
+        // The More menu's items start at the same edge: the left, or the right when mirrored.
+        let more = u.ctx.read_response(egui::Id::unique(("version_more", version.as_str()))).unwrap().rect;
+        u.button(more.center(), true);
+        u.button(more.center(), false);
+        u.frame(vec![]);
+        let shapes = painted_shapes(&mut u);
+        let item = |s: &str| {
+            let (_, p, size) = crate::live_tests::texts(&shapes).into_iter().find(|(t, _, _)| t == s).unwrap_or_else(|| panic!("no menu item {s:?}"));
+            egui::Rect::from_min_size(p, size)
+        };
+        let (restore, rename) = (item("Restore this version"), item("Rename"));
+        if mirrored {
+            assert_eq!(restore.max.x, rename.max.x, "mirrored, the items end at the menu's right");
+            assert!(restore.min.x < rename.min.x);
+        } else {
+            assert_eq!(restore.min.x, rename.min.x, "the items start at the menu's left");
+        }
+        placed.push(layout);
+    }
+    assert_eq!(placed[1], placed[0], "mirrored, each as far from the right edge as it is from the left in English");
+}
