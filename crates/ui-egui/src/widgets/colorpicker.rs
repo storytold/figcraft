@@ -97,10 +97,7 @@ fn current_paint(app: &FigApp, target: &PickerTarget) -> Option<Paint> {
         PickerTarget::Paint { fills, index, ids } => {
             let n = doc.node(*ids.first()?)?;
             // Regions selected in vector edit mode: the picker edits their own fills (#1875).
-            if *fills
-                && ids.len() == 1
-                && let Some(Some(list)) = figcraft_engine::vectoredit::selected_region_fills(&app.session, n.id)
-            {
+            if *fills && let Some(Some(list)) = figcraft_engine::vectoredit::selected_regions_fills(&app.session, ids) {
                 return list.get(*index).cloned();
             }
             // A text's fills are its characters' (none to pick while they differ, #1856).
@@ -727,9 +724,7 @@ fn set_image_pending(ctx: &egui::Context, target: Option<&PickerTarget>) {
 /// their image edits are written as paints like any other.
 fn region_backed(app: &FigApp, target: &PickerTarget) -> bool {
     match target {
-        PickerTarget::Paint { fills: true, ids, .. } => {
-            matches!(ids.as_slice(), [id] if figcraft_engine::vectoredit::selected_region_fills(&app.session, *id).is_some())
-        }
+        PickerTarget::Paint { fills: true, ids, .. } => figcraft_engine::vectoredit::selected_regions_fills(&app.session, ids).is_some(),
         _ => false,
     }
 }
