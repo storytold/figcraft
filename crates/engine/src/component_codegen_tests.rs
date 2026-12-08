@@ -209,6 +209,27 @@ fn instances_are_calls_passing_the_values_they_set() {
 }
 
 #[test]
+fn a_shader_override_on_a_nested_instance_is_said_to_be_left_out() {
+    // The call carries no effects: a shader set on the instance, or on a layer in it, is noted.
+    for on_layer in [false, true] {
+        let mut s = Session::new();
+        let (c, _, _) = card(&mut s);
+        let screen = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 500, "width": 400, "height": 300, "name": "Home screen"})));
+        let i = idv(&ex(&mut s, "instance.create", json!({"component": c, "x": 20, "y": 30, "parent": screen})));
+        for lang in ["react", "vue", "leptos"] {
+            assert!(!code(&mut s, screen, lang).contains("left out"), "{lang}");
+        }
+        let target = if on_layer { s.doc().unwrap().node(i).unwrap().children[0] } else { i };
+        ex(&mut s, "effect.add", json!({"ids": [target], "type": "shader"}));
+        let name = s.doc().unwrap().node(target).unwrap().name.clone();
+        for lang in ["react", "vue", "leptos"] {
+            let code = code(&mut s, screen, lang);
+            assert!(code.contains(&format!("/* {name}: */\n/* Shader effect left out")), "{lang} (on a layer: {on_layer}):\n{code}");
+        }
+    }
+}
+
+#[test]
 fn nested_instances_in_a_layer_tree_are_calls() {
     let mut s = Session::new();
     let (c, _, _) = card(&mut s);

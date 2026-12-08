@@ -295,6 +295,24 @@ impl<'c, 'a> Markup<'c, 'a> {
         }
     }
 
+    /// What CSS can't draw that instance `n`, written as a call, sets over its component's own (a
+    /// shader added as an override, on it or a layer in it): the call carries none of it, and the
+    /// component's code has only its main's. Said in the stylesheet, each under its layer's name.
+    fn left_out_overrides(&mut self, path: &str, n: &Node) {
+        let doc = self.ctx.doc;
+        for id in doc.subtree(n.id) {
+            let Some(c) = doc.node(id).filter(|c| c.overrides.contains("effects") && !matches!(c.kind, NodeKind::Vector { .. })) else {
+                continue;
+            };
+            let note = super::css::left_out(c);
+            if !note.is_empty() {
+                let note = format!("/* {}: */\n{note}", c.name.replace("*/", "* /"));
+                self.styles.push_str(&note);
+                self.left_out.push((path.to_string(), note));
+            }
+        }
+    }
+
     /// An instance as a call to its component (see `element`); true when it was written.
     fn instance_call(&mut self, n: &Node, depth: usize, path: &str, class: &str, decls: &str, root: bool) -> bool {
         let pad = self.pad(depth);
@@ -319,6 +337,7 @@ impl<'c, 'a> Markup<'c, 'a> {
                     self.markup.push_str(&format!("{pad}<div {attr}=\"{class}\"{guard}>\n{inner}{pad}</div>\n"));
                     self.rule(path, class, decls.to_string());
                 }
+                self.left_out_overrides(path, n);
                 return true;
             }
         }
