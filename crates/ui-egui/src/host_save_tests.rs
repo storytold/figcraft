@@ -280,6 +280,46 @@ fn a_save_of_another_document_in_front_never_replaces_the_host_file() {
     assert_eq!(got.lock().unwrap().last().map(String::as_str), Some("client.figcraft"));
 }
 
+/// A queued file (as a page host queues the file it sends) learns the tab its own open made, and
+/// only that: a file dropped behind it in the same queue, or a host file that fails to open, never
+/// hands its tab to another.
+#[test]
+fn a_queued_open_learns_the_tab_it_made_and_no_other() {
+    type Learned = std::rc::Rc<std::cell::RefCell<Vec<(&'static str, Option<u64>)>>>;
+    fn svg(width: u32) -> Vec<u8> {
+        format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="20"><rect width="{width}" height="20"/></svg>"#).into_bytes()
+    }
+    fn queue(u: &mut crate::layers_drag_tests::Ui, name: &str, bytes: Vec<u8>, learned: Option<(&'static str, &Learned)>) {
+        let opened = learned.map(|(tag, learned)| {
+            let learned = learned.clone();
+            Box::new(move |_: &mut FigApp, doc: Option<u64>| learned.borrow_mut().push((tag, doc))) as crate::pending_open::Opened
+        });
+        u.app.ui.pending_opens.push(crate::pending_open::PendingOpen {
+            label: name.into(),
+            params: json!({"name": name}),
+            command: "file.open",
+            target: None,
+            read: Some(Box::pin(std::future::ready(Ok(bytes)))),
+            opened,
+        });
+    }
+    let learned = Learned::default();
+    let mut u = crate::layers_drag_tests::Ui::new(Session::new());
+    let before: Vec<u64> = u.app.session.docs.iter().map(|d| d.uid).collect();
+    queue(&mut u, "Host.svg", svg(40), Some(("host", &learned)));
+    queue(&mut u, "Dropped.svg", svg(80), None);
+    queue(&mut u, "Broken.figcraft", b"not a document".to_vec(), Some(("broken", &learned)));
+    for _ in 0..6 {
+        u.frame(vec![]);
+    }
+    assert!(u.app.ui.pending_opens.is_empty());
+    let made: Vec<u64> = u.app.session.docs.iter().map(|d| d.uid).filter(|uid| !before.contains(uid)).collect();
+    assert_eq!(made.len(), 2, "the two SVGs opened");
+    assert_eq!(learned.borrow().as_slice(), [("host", Some(made[0])), ("broken", None)]);
+    let host = u.app.session.docs.iter().find(|d| d.uid == made[0]).unwrap();
+    assert!(host.doc.nodes().any(|n| matches!(n.kind, figcraft_doc::NodeKind::Rectangle) && (n.width - 40.0).abs() < 0.5), "the host's own file");
+}
+
 /// Parameters `file.save` doesn't take are refused as the engine refuses them, before anything
 /// is handed to the host.
 #[test]

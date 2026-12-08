@@ -159,12 +159,21 @@ impl Bridge {
                     break;
                 }
                 FromHost::Open(name, bytes) => {
-                    let open_tabs = fig.session.docs.iter().map(|d| d.uid).collect();
-                    let forgotten = self.saves.borrow_mut().opened(&name, open_tabs);
+                    let (forgotten, ticket) = {
+                        let mut saves = self.saves.borrow_mut();
+                        (saves.opened(&name), saves.opening())
+                    };
                     if let Some(save) = forgotten {
                         fig.document_not_stored(&save.name, &figcraft_ui_egui::save_forgotten_on_open());
                     }
-                    queue_open(fig, name, bytes);
+                    // The tab this open makes, and no other, is the host's file's.
+                    let saves = self.saves.clone();
+                    let opened: figcraft_ui_egui::pending_open::Opened = Box::new(move |_, doc| {
+                        if let Some(ticket) = ticket {
+                            saves.borrow_mut().open_done(ticket, doc);
+                        }
+                    });
+                    queue_open(fig, name, bytes, opened);
                 }
                 FromHost::Saved(id) => {
                     let confirmed = self.saves.borrow_mut().saved(&id);
@@ -176,9 +185,6 @@ impl Bridge {
                 FromHost::Publish(name) => self.start_publish(fig, &name),
             }
         }
-        // The file the host sent is its own once it opened: the tab it opened as, in front.
-        let front = fig.session.ds().ok().map(|d| d.uid);
-        self.saves.borrow_mut().settle(fig.ui.pending_opens.is_empty(), front);
         // Answer the publish once the user and the server are done with it.
         let answer = {
             let mut publishing = self.publishing.borrow_mut();
@@ -391,8 +397,8 @@ fn field(data: &JsValue, key: &str) -> JsValue {
 }
 
 /// The app's own open queue gets a file the host sent: the same "Opening as a new file" card as a
-/// dropped file, and `file.open` with the contents once read.
-fn queue_open(fig: &mut FigApp, name: String, bytes: Vec<u8>) {
+/// dropped file, and `file.open` with the contents once read. `opened` is told the tab it made.
+fn queue_open(fig: &mut FigApp, name: String, bytes: Vec<u8>, opened: figcraft_ui_egui::pending_open::Opened) {
     let read: figcraft_ui_egui::ReadFuture = Box::pin(std::future::ready(Ok(bytes)));
     fig.ui.pending_opens.push(figcraft_ui_egui::pending_open::PendingOpen {
         label: name.clone(),
@@ -400,6 +406,7 @@ fn queue_open(fig: &mut FigApp, name: String, bytes: Vec<u8>) {
         command: "file.open",
         target: None,
         read: Some(read),
+        opened: Some(opened),
     });
 }
 
