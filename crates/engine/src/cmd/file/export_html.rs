@@ -46,11 +46,13 @@ const MAX_SIDE: f64 = 8192.0;
 /// over, as the player does; a screen change from a hover screen plays from it.
 const NAV_SCRIPT: &str = concat!(
     "const R=matchMedia('(prefers-reduced-motion: reduce)'),b=document.body;",
-    "const shown=()=>h?h.s:(/^#s\\d+$/.test(location.hash)&&document.querySelector(location.hash))||document.querySelector('.start');",
+    "const under=()=>(/^#s\\d+$/.test(location.hash)&&document.querySelector(location.hash))||document.querySelector('.start'),shown=()=>h?h.s:under();",
     "let h=null,inside=[],st=history.state||{i:0},cur=shown(),end;",
     "const go=(t,nt,m)=>{if(t==='back'){if(h)unhover();else if(!history.state)return;else history.back()}",
-    "else if(t[0]==='#'){if(t!==location.hash){inside=[];location.hash=t;history.replaceState({i:st.i+1,t:m.t,r:m.r},'')}else if(h)unhover();else return}",
-    "else if(nt)window.open(t,'_blank','noopener');else location.href=t;return 1};",
+    "else if(t[0]==='#'){if(h&&t==='#'+under().id)unhover();",
+    "else if(t!==location.hash){inside=[];location.hash=t;history.replaceState({i:st.i+1,t:m.t,r:m.r},'')}else return}",
+    // Without a click a browser may block the new tab as a pop-up: then the link opens here.
+    "else{const w=nt&&window.open(t,'_blank');if(w)w.opener=null;else location.href=t}return 1};",
     "const act=(a,k)=>{const d=a.dataset;return d[k]&&go(d[k],k+'Blank'in d,{t:d[k+'T'],r:d[k+'R']})};",
     "document.addEventListener('click',e=>{const a=e.target.closest('a[href^=\"#s\"],a[data-back]');",
     "if(a){e.preventDefault();go('back'in a.dataset?'back':a.hash,0,a.dataset)}});",
@@ -258,7 +260,9 @@ fn links_of(doc: &Document, node: NodeId, index: &HashMap<NodeId, usize>, left_o
                                 left_out.insert("transitions while hovering (its frame shows at once)".into());
                             }
                             let tr = if it.transition == Transition::SmartAnimate {
-                                left_out.insert("smart animate (plays as dissolve)".into());
+                                if on != On::Hover {
+                                    left_out.insert("smart animate (plays as dissolve)".into());
+                                }
                                 Transition::Dissolve
                             } else {
                                 it.transition
@@ -277,7 +281,9 @@ fn links_of(doc: &Document, node: NodeId, index: &HashMap<NodeId, usize>, left_o
                 }
                 Action::Back => Some(Link::Back),
                 Action::OpenUrl { url, new_tab: true } if is_web_link(url) && on != On::Click => {
-                    left_out.insert("new tabs from mouse enter or leave (browsers may block them as pop-ups)".into());
+                    left_out.insert(
+                        "new tabs from mouse enter or leave (where browsers block them as pop-ups, the link opens in the prototype's tab)".into(),
+                    );
                     Some(Link::Url { url: url.clone(), new_tab: true })
                 }
                 Action::OpenUrl { url, new_tab } if is_web_link(url) => Some(Link::Url { url: url.clone(), new_tab: *new_tab }),

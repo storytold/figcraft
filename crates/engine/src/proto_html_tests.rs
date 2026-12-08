@@ -131,7 +131,9 @@ global.location = {
   set href(v) { opened.push(v); },
 };
 global.history = { get state() { return entries[at].state; }, replaceState: (s) => (entries[at].state = s), back: () => { if (at > 0) { at--; changed++; } } };
-global.window = { open: (u) => opened.push('tab:' + u) };
+// A new tab without a click: the browser opens it, or blocks it as a pop-up and returns null.
+let blocked = false;
+global.window = { open: (u) => (blocked ? null : (opened.push('tab:' + u), {})) };
 global.matchMedia = () => ({ matches: false });
 const all = Object.values(sections);
 global.document = listeners({
@@ -217,6 +219,21 @@ move(5, 5);
 check('a link to the screen under the hover screen shows it', shown(), '#s0');
 check('without a second entry for it', entries.length, 1);
 
+restart('');
+move(15, 15);
+move(5, 5);
+check('a link to the start screen under a hover screen, opened without a fragment, shows it', shown(), 'start');
+check('without an entry for it', entries.length, 1);
+
+for (const block of [false, true]) {
+  restart('');
+  opened.length = 0;
+  blocked = block;
+  move(80, 20);
+  check(block ? 'a blocked new tab opens the link here' : 'a new tab on mouse enter', opened.join(), block ? 'https://example.com/new' : 'tab:https://example.com/new');
+}
+blocked = false;
+
 const withHistory = () => { restart(''); entries.push({ hash: '#s0', state: { i: 1 } }); at = 1; changed = 1; settle(); };
 for (const before of [restart, withHistory]) {
   before('');
@@ -249,6 +266,12 @@ fn hover_triggers_play_in_the_page_script() {
     let cover = layer(&mut s, a, 10, 50, "cover");
     let (web, bounce) = (layer(&mut s, a, 70, 70, "web"), layer(&mut s, a, 40, 70, "bounce"));
     let noback = layer(&mut s, a, 20, 0, "noback");
+    let newtab = layer(&mut s, a, 70, 10, "newtab");
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": newtab, "trigger": {"type": "mouseEnter"}, "action": {"type": "openUrl", "url": "https://example.com/new"}}),
+    );
     let (leave, back) = (layer(&mut s, b, 0, 0, "leave"), layer(&mut s, b, 40, 40, "back"));
     // Inside where `hover` is, on its hover screen: a link back to the screen under it.
     let home = idv(&ex(&mut s, "shape.rectangle", json!({"x": 2, "y": 2, "width": 6, "height": 6, "parent": b, "name": "home"})));
@@ -570,4 +593,11 @@ fn pointer_links_play_their_transitions_and_hovering_shows_at_once() {
     assert!(home.contains("<a data-enter=\"#s1\" data-enter-t=\"0\" data-enter-r=\"1\""), "{home}");
     assert!(home.contains("<a data-hover=\"#s1\" aria-label"), "while hovering carries no transition: {home}");
     assert!(r["warnings"].to_string().contains("transitions while hovering"), "{}", r["warnings"]);
+
+    // Smart animate on while hovering shows at once too: it is not said to play as a dissolve.
+    ex(&mut s, "proto.interaction.remove", json!({"id": enter, "index": 0}));
+    ex(&mut s, "proto.interaction.remove", json!({"id": hover, "index": 0}));
+    ex(&mut s, "proto.interaction.add", json!({"id": hover, "trigger": {"type": "onHover"}, "dest": b, "transition": {"type": "smartAnimate"}}));
+    let warnings = ex(&mut s, "file.exportPrototypeHtml", json!({}))["warnings"].to_string();
+    assert!(warnings.contains("transitions while hovering") && !warnings.contains("smart animate"), "{warnings}");
 }
