@@ -81,9 +81,9 @@ pub struct Agent {
     cli_edited: Arc<AtomicBool>,
     /// The skills `load_skill` answers from.
     pub skills: crate::skills::SkillBook,
-    /// The limits the endpoint reports for the selected model, and the endpoint and model they
-    /// were looked up for; the stored connection's values stand in where it reports none.
-    limits: Option<(String, ModelLimits)>,
+    /// The limits the endpoint reports for the selected model, and the connection they were
+    /// looked up for; the stored connection's values stand in where it reports none.
+    limits: Option<LimitsLookup>,
 }
 
 impl Agent {
@@ -175,6 +175,10 @@ impl Agent {
         self.did_edit = false;
         self.reviewed = false;
         self.look_up_limits();
+        if self.budget() == 0 {
+            self.messages.pop();
+            return Err("the model's context window is set to 0 tokens; set it on the connection".into());
+        }
         self.trim();
         if self.messages.last().map(message_chars).unwrap_or(0) > self.budget() {
             self.messages.pop();
@@ -358,9 +362,7 @@ impl Agent {
             &filtered
         };
         // Sized by the model's own limits where its endpoint reports them.
-        let mut provider = self.provider.clone();
-        provider.context_window = self.context_window();
-        provider.max_tokens = self.output_limit();
+        let provider = self.sized_provider();
         let result = match self.provider.kind {
             ApiKind::OpenAiCompletions => {
                 crate::openai::stream(&self.http, &provider, &self.system, messages, &self.tools, &self.session, &mut on_text, cancel)
@@ -529,25 +531,34 @@ impl Agent {
         budget_chars(self.context_window(), self.output_limit())
     }
 
-    /// Ask the endpoint for the selected model's limits, once per endpoint and model. A failed
-    /// lookup is not retried for them and leaves the stored connection's values in use.
+    /// Ask the endpoint for the selected model's limits, once per connection (dialect, endpoint,
+    /// key and model). A failed lookup leaves the stored connection's values in use and is tried
+    /// again after [`LIMITS_RETRY`].
     fn look_up_limits(&mut self) {
-        let key = format!("{}\n{}", self.provider.base_url.trim_end_matches('/'), self.provider.model.trim());
-        if self.limits.as_ref().is_some_and(|(k, _)| *k == key) {
-            return;
-        }
-        let limits = crate::model_limits(&self.http, &self.provider).unwrap_or_else(|e| {
-            log::info!("the model's limits are not listed by its endpoint ({e}); using the connection's");
-            ModelLimits::default()
-        });
-        self.limits = Some((key, limits));
+        self.look_up_limits_with(std::time::Instant::now(), crate::model_limits);
     }
 
-    /// The limits looked up for the current endpoint and model, if any.
+    fn look_up_limits_with(&mut self, now: std::time::Instant, fetch: impl FnOnce(&Http, &Provider) -> Result<ModelLimits, String>) {
+        let connection = connection_id(&self.provider);
+        if let Some(known) = &self.limits
+            && known.connection == connection
+            && known.failed_at.is_none_or(|at| now.saturating_duration_since(at) < LIMITS_RETRY)
+        {
+            return;
+        }
+        self.limits = Some(match fetch(&self.http, &self.provider) {
+            Ok(limits) => LimitsLookup { connection, limits, failed_at: None },
+            Err(e) => {
+                log::info!("the model's limits could not be read from its endpoint ({e}); using the connection's for now");
+                LimitsLookup { connection, limits: ModelLimits::default(), failed_at: Some(now) }
+            }
+        });
+    }
+
+    /// The limits looked up for the current connection, if any.
     fn reported(&self) -> ModelLimits {
-        let key = format!("{}\n{}", self.provider.base_url.trim_end_matches('/'), self.provider.model.trim());
         match &self.limits {
-            Some((k, limits)) if *k == key => *limits,
+            Some(known) if known.connection == connection_id(&self.provider) => known.limits,
             _ => ModelLimits::default(),
         }
     }
@@ -558,20 +569,51 @@ impl Agent {
     }
 
     /// The most output tokens a request asks for: the model's reported limit up to
-    /// [`OUTPUT_CAP`] (or the connection's value where that is set higher), else the connection's.
+    /// [`OUTPUT_CAP`] (or the connection's value where that is set higher), else the connection's;
+    /// never more than half the context window, so the request keeps the other half.
     fn output_limit(&self) -> u32 {
-        match self.reported().max_output {
+        let wanted = match self.reported().max_output {
             Some(reported) => reported.min(self.provider.max_tokens.max(OUTPUT_CAP)),
             None => self.provider.max_tokens,
-        }
+        };
+        wanted.min(self.context_window() / 2).max(1)
+    }
+
+    /// The connection with the limits a request is sized by.
+    fn sized_provider(&self) -> Provider {
+        let mut provider = self.provider.clone();
+        provider.context_window = self.context_window();
+        provider.max_tokens = self.output_limit();
+        provider.output_limit = self.reported().max_output.map(|_| provider.max_tokens);
+        provider
     }
 }
 
+/// How long a failed lookup of the model's limits stands before the next request tries again.
+const LIMITS_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What the endpoint reported for one connection, or when asking it failed.
+struct LimitsLookup {
+    connection: u64,
+    limits: ModelLimits,
+    failed_at: Option<std::time::Instant>,
+}
+
+/// Names a connection for [`LimitsLookup`] without keeping a second copy of its key.
+fn connection_id(p: &Provider) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (p.kind as u8, p.base_url.trim_end_matches('/'), p.api_key.trim(), p.model.trim()).hash(&mut h);
+    h.finish()
+}
+
 /// Characters of conversation a context window of `window` tokens takes, leaving room for an
-/// answer of `output` tokens.
+/// answer of `output` tokens (at least 24,000 characters where the window has them, never more
+/// than half of it), up to 800,000. A window too small for any request gives 0.
 fn budget_chars(window: u32, output: u32) -> usize {
-    let room = (output as usize).saturating_mul(CHARS_PER_TOKEN).max(24_000);
-    (window as usize).saturating_mul(CHARS_PER_TOKEN).saturating_sub(room).clamp(60_000, 800_000)
+    let window = (window as usize).saturating_mul(CHARS_PER_TOKEN);
+    let room = (output as usize).saturating_mul(CHARS_PER_TOKEN).max(24_000).min(window / 2);
+    window.saturating_sub(room).min(800_000)
 }
 
 /// The conversation without its images, for a model that reads none; each left-out image is named
@@ -950,44 +992,109 @@ mod tests {
         Agent::new(p, remote)
     }
 
+    // The endpoint reporting `limits` for the agent's current connection.
+    fn report(agent: &mut Agent, limits: ModelLimits) {
+        agent.limits = None;
+        agent.look_up_limits_with(std::time::Instant::now(), |_, _| Ok(limits));
+    }
+
     #[test]
     fn the_budget_follows_the_window_the_model_reports() {
         // The stored connection says 128,000 tokens and 8,192 out; the model reports far more.
         let mut agent = agent_for("https://api.deepseek.com/v1", "deepseek-flash");
         let before = agent.budget();
         assert!((300_000..400_000).contains(&before), "the connection's window: {before}");
-        let key = "https://api.deepseek.com/v1\ndeepseek-flash".to_string();
-        agent.limits = Some((key, ModelLimits { context_window: Some(1_048_576), max_output: Some(393_216) }));
+        report(&mut agent, ModelLimits { context_window: Some(1_048_576), max_output: Some(393_216) });
         assert_eq!(agent.context_window(), 1_048_576);
         assert_eq!(agent.budget(), 800_000, "the model's window reaches the cap");
         assert_eq!(agent.output_limit(), OUTPUT_CAP, "a long answer fits, within the cap");
+        let sized = agent.sized_provider();
+        assert_eq!(sized.output_limit, Some(OUTPUT_CAP), "the request asks for it");
+        assert_eq!(crate::openai::payload(&sized, "s", &[Message::user_text("hi")], &[])["max_tokens"], OUTPUT_CAP);
         // Another model on the same endpoint is not sized by this one's limits.
         agent.provider.model = "deepseek-chat".into();
         assert_eq!(agent.budget(), before);
         assert_eq!(agent.output_limit(), 8_192);
+        assert_eq!(agent.sized_provider().output_limit, None, "nothing reported, nothing sent");
     }
 
     #[test]
     fn the_connections_limits_stand_where_the_model_reports_none_or_less() {
         let mut agent = agent_for("https://example.test/v1", "m");
-        agent.limits = Some(("https://example.test/v1\nm".into(), ModelLimits::default()));
+        report(&mut agent, ModelLimits::default());
         assert_eq!(agent.context_window(), 128_000);
         assert_eq!(agent.output_limit(), 8_192);
-        agent.limits = Some(("https://example.test/v1\nm".into(), ModelLimits { context_window: Some(32_000), max_output: Some(4_096) }));
+        report(&mut agent, ModelLimits { context_window: Some(32_000), max_output: Some(4_096) });
         assert_eq!(agent.output_limit(), 4_096, "never more than the model offers");
         assert_eq!(agent.budget(), 32_000 * CHARS_PER_TOKEN - 24_000);
         agent.provider.max_tokens = 64_000;
-        agent.limits = Some(("https://example.test/v1\nm".into(), ModelLimits { context_window: None, max_output: Some(100_000) }));
+        report(&mut agent, ModelLimits { context_window: None, max_output: Some(100_000) });
         assert_eq!(agent.output_limit(), 64_000, "a higher value set on the connection is kept");
     }
 
     #[test]
-    fn the_budget_leaves_room_for_the_answer_within_its_bounds() {
-        assert_eq!(budget_chars(1, 1), 60_000);
-        assert_eq!(budget_chars(u32::MAX, u32::MAX), 60_000, "an answer as large as the window leaves the floor");
+    fn a_failed_lookup_is_tried_again_later_and_for_a_changed_connection() {
+        let mut agent = agent_for("https://api.deepseek.com/v1", "deepseek-flash");
+        let start = std::time::Instant::now();
+        let flash = ModelLimits { context_window: Some(1_048_576), max_output: Some(393_216) };
+        agent.look_up_limits_with(start, |_, _| Err("unreachable".into()));
+        assert_eq!(agent.context_window(), 128_000, "the connection's values meanwhile");
+        let mut asked = false;
+        agent.look_up_limits_with(start + std::time::Duration::from_secs(5), |_, _| {
+            asked = true;
+            Ok(flash)
+        });
+        assert!(!asked, "not again at once");
+        agent.look_up_limits_with(start + LIMITS_RETRY, |_, _| Ok(flash));
+        assert_eq!(agent.context_window(), 1_048_576, "the endpoint recovered");
+        // A successful lookup stands for that connection.
+        agent.look_up_limits_with(start + LIMITS_RETRY * 10, |_, _| {
+            asked = true;
+            Ok(ModelLimits::default())
+        });
+        assert!(!asked);
+
+        // A refused key, then a corrected one: the new key is asked at once.
+        agent.provider.api_key = "wrong".into();
+        agent.look_up_limits_with(start, |_, _| Err("401".into()));
+        assert_eq!(agent.context_window(), 128_000);
+        agent.provider.api_key = "right".into();
+        agent.look_up_limits_with(start, |_, _| Ok(flash));
+        assert_eq!(agent.context_window(), 1_048_576);
+    }
+
+    #[test]
+    fn a_request_never_gets_more_room_than_the_window_leaves() {
+        for window in [0, 1, 100, 8_000, 16_000, 32_000, 128_000, 1_048_576, u32::MAX] {
+            for output in [1, 4_096, 8_192, 32_768, 393_216, u32::MAX] {
+                let budget = budget_chars(window, output);
+                let room = (window as usize) * CHARS_PER_TOKEN;
+                let answer = (output as usize).saturating_mul(CHARS_PER_TOKEN).min(room / 2);
+                assert!(budget <= room - answer, "{window}/{output}: {budget}");
+                assert!(budget <= 800_000);
+            }
+        }
+        assert_eq!(budget_chars(0, 8_192), 0, "no window, no request");
+        assert_eq!(budget_chars(16_000, 8_192), 48_000 / 2, "the answer's room is at most half the window");
+        assert_eq!(budget_chars(32_000, 8_192), 96_000 - 24_576);
         assert_eq!(budget_chars(u32::MAX, 8_192), 800_000);
         assert_eq!(budget_chars(200_000, 32_768), 600_000 - 32_768 * CHARS_PER_TOKEN);
         assert_eq!(budget_chars(128_000, 1_000), 384_000 - 24_000, "at least 24,000 characters stay free");
+    }
+
+    #[test]
+    fn the_answer_gets_at_most_half_of_a_small_window() {
+        let mut agent = agent_for("https://example.test/v1", "m");
+        report(&mut agent, ModelLimits { context_window: Some(16_000), max_output: Some(16_000) });
+        assert_eq!(agent.output_limit(), 8_000);
+        assert_eq!(agent.budget(), 48_000 - 24_000);
+        // A window of 0 refuses the request with a reason instead of sending it.
+        agent.provider.context_window = 0;
+        report(&mut agent, ModelLimits::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let err = agent.run_turn("hi", None, &|_| {}, &cancel).err().unwrap_or_default();
+        assert!(err.contains("context window"), "{err}");
+        assert!(agent.messages.is_empty(), "the refused request is not kept");
     }
 
     #[test]

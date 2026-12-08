@@ -200,6 +200,19 @@ by `ureq` as usual.
 A provider is ready when it has a base URL and a model id; a subscription is always ready (an
 empty model means the program's default).
 
+**Model limits.** On the first request to a connection (dialect, endpoint, key and model), the
+agent reads the selected model's entry from `GET {base}/models`: its context window
+(`context_window`, `context_length`, `max_input_tokens` or `max_context_length`) and its output
+limit (`max_output_tokens`, `max_completion_tokens`, `top_provider.max_completion_tokens` or
+`max_tokens`). Where the endpoint lists neither, or the lookup fails, the connection's stored
+`contextWindow` / `maxTokens` (128,000 / 8,192 by default) apply; a failed lookup is tried again
+after a minute, and at once when the connection changes. The answer may use the reported output
+limit up to 32,768 tokens (or a higher `maxTokens` saved on the connection), never more than half
+the context window; an OpenAI-compatible request sends it as `max_tokens` only when the endpoint
+reported one. The conversation is sized at about three characters a token: the window less room
+for the answer (at least 24,000 characters, at most half the window), up to 800,000 characters.
+A request larger than that is refused before it is sent.
+
 ## Tools and permissions
 
 The tool set is `figcraft_mcp::tool_definitions()` — `run_command`, `batch`, `create_node`,
