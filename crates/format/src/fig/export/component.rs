@@ -421,7 +421,9 @@ impl<'d> Exporter<'d> {
                 self.bound(&sample)
             };
             let target = match (&style.kind, field) {
-                (StyleKind::Effect { effects }, "effects") => arr(effects.iter().enumerate().map(|(i, e)| self.effect(e, i, &bound)).collect()),
+                (StyleKind::Effect { effects }, "effects") => {
+                    arr(effects.iter().enumerate().filter_map(|(i, e)| self.effect(e, i, &bound)).collect())
+                }
                 (StyleKind::Grid { grids }, "layoutGrids") => arr(grids.iter().enumerate().map(|(i, g)| layout_grid(g, i, &bound)).collect()),
                 _ => continue,
             };

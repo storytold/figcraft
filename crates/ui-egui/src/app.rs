@@ -94,6 +94,8 @@ impl FigApp {
     /// only runs while the root is minimised still gets theme switches, CJK faces for its own
     /// document, and the right `ui.dark` for its tabs and dialogs.
     pub(crate) fn viewport_setup(&mut self, ctx: &egui::Context) {
+        // The screens a scrubbed field's pointer wraps on (desktop).
+        widgets::set_screens(ctx, &self.monitors);
         if self.language.as_ref() != Some(&self.session.prefs.language) {
             i18n::set(&self.session.prefs.language, self.services.system_language().as_deref());
             self.language = Some(self.session.prefs.language.clone());
@@ -306,10 +308,8 @@ impl FigApp {
             // The shortcuts panel belongs to the canvas; it doesn't hang over the home screen
             // (cleared after the home widgets, which may have just asked for it).
             self.ui.shortcuts_panel = false;
-            // The keymap runs with the canvas; here the one shortcut that still applies is read directly.
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
-                self.run("app.preferences", serde_json::json!({}));
-            }
+            // The keymap runs with the canvas; here only the shortcuts that still apply are read.
+            shortcuts::home_keys(self, &ctx);
             dialogs::keys(self, &ctx);
             dialogs::show(self, &ctx);
             updates_ui::show(self, ui);

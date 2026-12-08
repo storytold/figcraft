@@ -200,7 +200,8 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
   anywhere else in the engine, so a command added later is covered too. That is `open_file` (and the
   `variables` file it may name), `save_file`, `export {path}`, and through `run_command` / `batch`
   every command that names a file: `file.open`, `file.openRecent` (recent files outside the roots
-  are never listed, opened, removed or named: `index` counts the files listed), `file.import`,
+  are never listed, opened, removed or named: `index` counts the files listed), `file.reopenClosed`
+  (closed files outside the roots are passed over, never opened or named), `file.import`,
   `file.placeImage`, `image.place`, `file.save`, `file.saveAs`, `file.revert`, `file.recover`,
   `file.export`, `file.exportSvg`, `file.exportLayers` (and the folders it makes), `file.exportFramesPdf`, `file.exportPrototypeHtml`, the images and variables JSON read next to an imported REST API
   file, `library.add` and the library files open documents link to, `variable.import` /
@@ -972,6 +973,17 @@ one undo step and returns the ids it made:
   they come last in outline order, in order.
   The new topics are selected. One undo step. Pasting a list while a mind map node is selected or
   being typed in runs it.
+- `board.mindMapImage {id?, data | path | image}` → `{id, image, hash, width, height}`: the given (or
+  selected, or edited) node shows a picture above its text, both centred, 8 apart, the picture's
+  corners rounded 8: `data` (base64) or `path` of an image file, or `image`, the hash of an image the
+  file already holds. Its longest side is at most 240 (a smaller picture keeps its size). It takes
+  the place of a picture the node had (`image` is the picture's layer, a rectangle filled with it).
+  The node grows to hold the picture (keeping its middle where the map grows sideways, so its
+  siblings keep their order), and the map lays itself out around it in every layout. One undo step. Pasting an image while a node is selected or being typed in, or
+  letting an image file go on the selected node, runs it; so does the node bar's Layout ▸ Image….
+- `board.mindMapRemoveImage {id?}` → `{id, removed}`: the node's picture goes and the node is its text
+  alone again (keeping its middle where the map grows sideways); the map lays itself out again. A node with no picture is refused.
+  One undo step (the node bar's Layout ▸ Remove image).
 - `board.codeBlock {x?, y?, language?, text?, width?, parent?, edit?}` → `{id, text, language}`: a code
   block (`codeBlock` with its `language`): a dark panel holding monospace text (Liberation Mono 16 on a
   24 line where it is embedded or installed). `language` is `bash cpp css go graphql html javascript json
@@ -993,6 +1005,12 @@ one undo step and returns the ids it made:
 - `board.openLink {id?}` → `{id, url}`: asks the app to open the card's page in the browser.
 - `board.shape {shape, x, y, width?, height?, text?, color?, parent?}` → `{id, text}`: a shape with centred,
   wrapping text: `rectangle roundedRectangle ellipse diamond triangle triangleDown parallelogramRight parallelogramLeft trapezoid pentagon hexagon octagon star plus arrowLeft arrowRight chevron speechBubble database queue document multipleDocuments file folder predefinedProcess manualInput internalStorage shield summingJunction or`.
+  It grows taller to fit its text (downwards; both ways about its centre for `ellipse diamond hexagon octagon summingJunction or`)
+  and shrinks back to the height it was given. A height given shorter than the text is kept, the text
+  cut off with an ellipsis, and typing doesn't grow it. Text set to
+  truncate (`textAutoResize`) is left as it is.
+- `board.fitShape {ids?}` → `{ids}`: shapes with text (default the selection) made shorter than their
+  text fit it again and go on growing as they are typed in; anything that isn't a shape with text refuses.
 - `board.connector {from, to, fromSide?, toSide?, fromAt?, toAt?, style?: straight|elbow|curved, startCap?, endCap?, label?}`
   → `{id, label?}`: `from`/`to` are layer ids or `{x, y}` page points; sides are `auto` (the side
   facing the other end) or `top right bottom left`; `fromAt`/`toAt` are `[x, y]` fractions of the
@@ -2656,10 +2674,10 @@ field in its own modes and stays linked; `style.list` gives a style's `bound` ma
 read-only copy and the style binds that copy, in one step.
 
 `effect.add {ids?, type? | effect?}` adds an effect (`dropShadow`, `innerShadow`, `layerBlur`,
-`backgroundBlur`, `noise`, `texture`, `glass`) with its defaults, or the full `effect` object;
+`backgroundBlur`, `noise`, `texture`, `glass`, `shader`) with its defaults, or the full `effect` object;
 `effect.set {ids?, index, effect}` replaces one. A layer paints its drop shadows first, then its
 fills, inner shadows, children and strokes (strokes draw over inner shadows), with layer blur,
-noise and texture over the result. A group has no outline of its own: its inner shadows are cast
+noise, texture and shader over the result. A group has no outline of its own: its inner shadows are cast
 from around what its layers draw together, over them, and its background blur and glass show
 through the outlines of its layers.
 
@@ -2671,10 +2689,21 @@ through the outlines of its layers.
   10,000. In the app, the Design panel's blur row picks Uniform or Progressive, and while a
   progressive blur's settings are open its start and end points are handles on the canvas.
   Generated CSS leaves progressive blurs out (CSS blurs are uniform); Inspect lists the ramp.
+- **Shader** (`shader`) draws a generated pattern over the layer's pixels, from `color` to
+  `secondary` (each with its opacity) with the shader's `blend` mode, within the layer's own
+  coverage (it changes colours, not opacity: a translucent fill or a soft edge stays as it was): `pattern` is `waves`
+  (parallel bands), `rings` (around the layer's centre), `swirl` (three arms turning round the
+  centre) or `plasma` (overlapping waves); `scale` is one period in document units (0.5–10,000)
+  and `angle` turns the pattern clockwise in degrees. The pattern is in the layer's own
+  coordinates: it moves, turns and scales with the layer, and scaling the layer scales `scale`.
+  For example `{"type": "shader", "pattern": "rings", "scale": 24, "color": "#3366FF80",
+  "secondary": "#FF5A9980"}`. Over a background blur or glass in the same layer it recolours them
+  too; PDF and SVG then embed the layer with them in it, as one image. Generated CSS and `.fig`
+  export leave it out with a note.
 - **Exports:** PNG, PDF and SVG draw the same pixels as the canvas. PDF and SVG keep layers vector
   and embed images for what vectors can't show: background blur and glass (from what lies under
-  the layer: on the page in PDF, among the exported layers in SVG), layer blur, noise and texture
-  in PDF; noise grains (an image over the vector layer), texture and progressive layer blur (the
+  the layer: on the page in PDF, among the exported layers in SVG), layer blur, noise, texture and shader
+  in PDF; noise grains (an image over the vector layer), texture, shader and progressive layer blur (the
   layer whole) in SVG, where uniform layer blur and shadows stay SVG filters.
 - **PDF for print:** a bleed grows each page by that much on every side and shows what lies past
   the frame there (the frame's fills reach out to the bleed edge with gradients and images in

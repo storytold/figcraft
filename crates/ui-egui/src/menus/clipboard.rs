@@ -97,6 +97,13 @@ pub fn paste(app: &mut FigApp, event_text: Option<&str>, at: Option<(f64, f64)>)
             let density = figcraft_format::pixel_density(&bytes);
             let (w, h) = figcraft_format::placed_size(w, h, density, figcraft_engine::cmd::create::PLACED_IMAGE_MAX_SIDE);
             let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+            // A mind map node selected or being typed in shows the image above its text.
+            if at.is_none()
+                && let Some(node) = mind_image_target(app)
+            {
+                app.run("board.mindMapImage", json!({"data": b64, "id": node}));
+                return;
+            }
             // One selected layer that can have fills takes the image as its top fill.
             if let [target] = app.session.selection()[..]
                 && at.is_none()
@@ -125,6 +132,40 @@ pub fn paste(app: &mut FigApp, event_text: Option<&str>, at: Option<(f64, f64)>)
     if !dev_mode_refuses(app, "edit.paste") {
         app.run("edit.paste", at.map_or(json!({}), |(x, y)| json!({"x": x, "y": y})));
     }
+}
+
+/// The mind map node a pasted image goes on: the one being typed in, else the one selected layer
+/// when it is a node (with several layers selected, none).
+fn mind_image_target(app: &FigApp) -> Option<figcraft_doc::NodeId> {
+    let editing = app.session.ds().is_ok_and(|d| d.text_edit.is_some());
+    figcraft_engine::board::mind_node_target(&app.session).filter(|_| editing || app.session.selection().len() == 1)
+}
+
+/// While typing in a mind map node, an image on the system clipboard (a copied image file, else its
+/// pixels) goes above the node's text. False when nothing was pasted: no such node, or no image.
+pub(crate) fn paste_mind_image(app: &mut FigApp) -> bool {
+    if app.control_synthetic {
+        return false;
+    }
+    let Some(node) = mind_image_target(app) else { return false };
+    let bytes = match app.services.clipboard_image_file() {
+        Some(path) => match figcraft_engine::file_access::read_capped(&path, figcraft_doc::ImageData::MAX_BYTES) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                app.toast(e.to_string());
+                return true;
+            }
+        },
+        None => {
+            let Some((bytes, _)) = clipboard_pixels(app) else { return false };
+            bytes
+        }
+    };
+    if !dev_mode_refuses(app, "edit.paste") {
+        use base64::Engine as _;
+        app.run("board.mindMapImage", json!({"data": base64::engine::general_purpose::STANDARD.encode(bytes), "id": node}));
+    }
+    true
 }
 
 /// Whether `text` is what we mirrored to the system clipboard for the engine's current copy.

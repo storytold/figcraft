@@ -59,6 +59,8 @@ mod align_grid_double_click_tests;
 #[cfg(test)]
 mod board_connect_tests;
 #[cfg(test)]
+mod board_fit_tests;
+#[cfg(test)]
 mod board_line_tests;
 #[cfg(test)]
 mod board_mind_layout_ui_tests;
@@ -282,6 +284,8 @@ mod menu_overflow_tests;
 #[cfg(test)]
 mod menu_scroll_tests;
 #[cfg(test)]
+mod mind_image_ui_tests;
+#[cfg(test)]
 mod mind_map_handle_ui_tests;
 #[cfg(test)]
 mod mind_paste_tests;
@@ -494,6 +498,7 @@ mod windows_tests;
 pub use canvas::board_bar;
 pub use canvas::board_connect;
 pub use canvas::board_facilitate;
+pub use canvas::board_fit;
 pub use canvas::comments;
 pub use canvas::cursors;
 pub use canvas::frame_labels;

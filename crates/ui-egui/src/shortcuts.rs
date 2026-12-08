@@ -70,6 +70,28 @@ pub(crate) fn applies(app: &FigApp, b: &keymap::Binding) -> bool {
     b.id != "board.mindMapAdd" || figcraft_engine::board::mind_node_target(&app.session).is_some()
 }
 
+/// The commands whose shortcuts still apply on the home screen, where the keymap doesn't run.
+const HOME_COMMANDS: &[&str] = &["app.preferences", "file.reopenClosed"];
+
+/// The home screen's share of the keymap: a key bound (by default or by the user) to one of
+/// [`HOME_COMMANDS`] runs it, unless a field has the keyboard.
+pub(crate) fn home_keys(app: &mut FigApp, ctx: &Context) {
+    // Keys are handled in the first pass only, as on the canvas: a rerun of a discarded pass must
+    // not take them again.
+    if ctx.current_pass_index() > 0 || crate::a11y::field_focused(ctx) {
+        return;
+    }
+    let events: Vec<Event> = ctx.input(|i| i.events.clone());
+    for ev in events {
+        if let Event::Key { key, physical_key, pressed: true, repeat: false, modifiers } = ev
+            && let Some(b) = lookup(keymap::Context::Canvas, key, physical_key, modifiers).filter(|b| HOME_COMMANDS.contains(&b.id))
+        {
+            ctx.input_mut(|i| i.consume_key(modifiers, key));
+            crate::menus::invoke(app, b.id);
+        }
+    }
+}
+
 /// The key a menu shows for a command.
 pub fn shortcut(id: &str) -> Option<&'static str> {
     keymap::primary(id, platform())
@@ -855,6 +877,10 @@ fn text_keys(app: &mut FigApp, ctx: &Context, events: &[Event], ime_input: Optio
             }
             Event::Ime(ime) => ime_event(app, ctx, ime),
             Event::Paste(t) => paste_text(app, ctx, t, match_style),
+            // An image copied in another app, while typing in a mind map node: it goes on the node.
+            Event::PasteImage(_) if !paste_in_batch => {
+                crate::menus::paste_mind_image(app);
+            }
             Event::Copy => copy_or_cut(app, ctx, false),
             Event::Cut => copy_or_cut(app, ctx, true),
             // On the desktop the chord comes without a paste event: paste the clipboard's characters.

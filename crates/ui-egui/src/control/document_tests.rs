@@ -62,6 +62,23 @@ fn a_command_that_opens_a_file_still_brings_it_to_the_front() {
 }
 
 #[test]
+fn reopening_a_closed_tab_brings_it_into_view_from_the_home_screen() {
+    let dir = std::env::temp_dir().join(format!("figcraft-control-reopen-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("closed.figcraft").to_string_lossy().into_owned();
+    let mut app = FigApp::new(Session::new(), Box::new(NoServices));
+    handle(&mut app, "engine.execute", json!({"command": "file.save", "params": {"path": path}})).unwrap();
+    handle(&mut app, "engine.execute", json!({"command": "file.close"})).unwrap();
+    app.ui.home = true;
+
+    let reopened = handle(&mut app, "engine.execute", json!({"command": "file.reopenClosed"}));
+    let _ = std::fs::remove_dir_all(&dir);
+    reopened.unwrap();
+    assert_eq!(app.session.ds().unwrap().path.as_deref(), Some(path.as_str()));
+    assert!(!app.ui.home, "the reopened file is shown, not left behind the home screen");
+}
+
+#[test]
 fn explicitly_switching_to_the_named_document_keeps_it_in_front() {
     // Selecting a file temporarily brought forward still counts as an explicit switch.
     let (mut app, back) = two_files();

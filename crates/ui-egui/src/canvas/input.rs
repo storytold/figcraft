@@ -124,6 +124,8 @@ fn import_dropped(app: &mut FigApp, ctx: &egui::Context, hover_pos: Option<egui:
     let mut refused = false;
     // The first image goes to the colour picker that shows an image; the rest to the canvas.
     let mut well = crate::colorpicker::image_drop_target(app, ctx).map(|(_, params)| params);
+    // Else the first picture let go on the selected mind map node goes above its text.
+    let mut node = mind_drop_target(app, hover_pos);
     for f in dropped {
         let path = f.path().to_path_buf();
         if crate::is_document(&path) {
@@ -138,9 +140,17 @@ fn import_dropped(app: &mut FigApp, ctx: &egui::Context, hover_pos: Option<egui:
         // comes with no position: the file then lands in the middle of the view, not at 0, 0.
         let pt = app.to_page(hover_pos.unwrap_or_else(|| app.canvas.rect.center()));
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "dropped.png".into());
-        let (command, mut params) = match well.take() {
-            Some(params) => ("image.replace", params),
-            None => ("file.import", json!({"name": name, "x": pt.x, "y": pt.y})),
+        let picture = std::path::Path::new(&name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| crate::colorpicker::IMAGE_FILES.contains(&e.to_ascii_lowercase().as_str()));
+        let (command, mut params) = match (well.take(), node.filter(|_| picture)) {
+            (Some(params), _) => ("image.replace", params),
+            (None, Some(n)) => {
+                node = None;
+                ("board.mindMapImage", json!({"id": n}))
+            }
+            (None, None) => ("file.import", json!({"name": name, "x": pt.x, "y": pt.y})),
         };
         let read = if path.exists() {
             params["path"] = json!(path.to_string_lossy());
@@ -156,6 +166,18 @@ fn import_dropped(app: &mut FigApp, ctx: &egui::Context, hover_pos: Option<egui:
         };
         app.ui.pending_opens.push(crate::pending_open::PendingOpen { label: name, params, command, target: Some(target), read });
     }
+}
+
+/// The one selected layer, when it is a mind map node on a board and a drop at `hover` (the screen
+/// point) lands on it.
+pub(crate) fn mind_drop_target(app: &FigApp, hover: Option<Pos2>) -> Option<figcraft_engine::doc::NodeId> {
+    let at = app.to_page(hover?);
+    let ds = app.session.ds().ok()?;
+    let [node] = ds.selection[..] else { return None };
+    if !figcraft_engine::board::is_board(&ds.doc) || !matches!(ds.doc.node(node)?.board, Some(figcraft_engine::doc::BoardItem::MindNode { .. })) {
+        return None;
+    }
+    ds.doc.world_bounds(node)?.contains(at).then_some(node)
 }
 
 /// A press ends the keyboard selection box and pick select.

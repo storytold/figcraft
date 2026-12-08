@@ -7,6 +7,49 @@ use super::*;
 /// How many files File ▸ Open recent keeps.
 pub const MAX_RECENT: usize = 20;
 
+/// How many closed tabs File ▸ Reopen closed tab can bring back.
+pub(crate) const MAX_CLOSED_TABS: usize = 25;
+
+/// Note that the tab of `path` was closed, the last on the list.
+pub(super) fn remember_closed(s: &mut Session, path: String) {
+    let closed = &mut s.closed_tabs;
+    closed.retain(|c| *c != path);
+    closed.push(path);
+    let over = closed.len().saturating_sub(MAX_CLOSED_TABS);
+    closed.drain(..over);
+}
+
+/// `file.reopenClosed`: the file of the last closed tab that isn't open again, on the page and at
+/// the view it was left at (`file.open` restores them). Confined to automation roots, files outside
+/// them are neither opened nor named, and stay on the list.
+pub(super) fn reopen_closed(s: &mut Session, _: &Value) -> Result<Value> {
+    use crate::file_access::{Access, allowed, is_gone, same_file};
+    const CMD: &str = "file.reopenClosed";
+    let mut outside = Vec::new();
+    let mut next = None;
+    while let Some(path) = s.closed_tabs.pop() {
+        if !allowed(&path, Access::Read) {
+            outside.push(path);
+        } else if !s.docs.iter().any(|d| d.path.as_deref().is_some_and(|p| same_file(p, &path))) {
+            next = Some(path);
+            break;
+        }
+        // Open again since it was closed: reopening it would only switch tabs, so it is dropped.
+    }
+    s.closed_tabs.extend(outside.into_iter().rev());
+    let path = next.ok_or_else(|| EngineError::Disabled(CMD.into(), "no closed tab to reopen".into()))?;
+    if is_gone(&path) {
+        return Err(bad(CMD, format!("{path} no longer exists")));
+    }
+    // A file that can't be reached or read now (no permission, locked, damaged, too large) stays on
+    // the list, to try again.
+    let opened = open(s, &json!({"path": path}));
+    if opened.is_err() {
+        s.closed_tabs.push(path);
+    }
+    opened
+}
+
 /// Put `path` at the top of the recent files.
 pub(super) fn remember(s: &mut Session, path: &str) {
     let r = &mut s.prefs.recent_files;
