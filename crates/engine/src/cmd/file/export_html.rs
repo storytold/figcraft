@@ -31,10 +31,13 @@ const MAX_SIDE: f64 = 8192.0;
 /// Both screens' hotspots are hidden while it plays (no click or focus on a link that isn't
 /// where it is drawn), and come back when it ends or another change cuts it short. Viewers who ask
 /// for reduced motion get instant changes.
-const NAV_SCRIPT: &str = "const R=matchMedia('(prefers-reduced-motion: reduce)'),b=document.body,shown=()=>document.querySelector('.s:target')||document.querySelector('.start');\
-let st=history.state||{i:0},cur=shown(),end;\
-document.addEventListener('click',e=>{const a=e.target.closest('a[href^=\"#s\"]');if(a){e.preventDefault();if(a.hash!==location.hash){location.hash=a.hash;history.replaceState({i:st.i+1,t:a.dataset.t,r:a.dataset.r},'')}}});\
-addEventListener('hashchange',()=>{const n=history.state||{i:0},f=cur,t=shown(),k=n.i>st.i?n.t:n.i<st.i?st.r:null;st=n;cur=t;if(end)end();if(k!=null&&f&&t&&f!==t&&!R.matches)play(f,t,'t'+k)});\
+/// Screens list the sections around them (`data-g`), and `last` keeps the screen shown last in each
+/// section: a link to a section (its `data-g`) opens that screen, else the section's first (`href`).
+const NAV_SCRIPT: &str = "const R=matchMedia('(prefers-reduced-motion: reduce)'),b=document.body,shown=()=>document.querySelector('.s:target')||document.querySelector('.start'),\
+last={},seen=t=>{if(t&&t.dataset.g)for(const g of t.dataset.g.split(' '))last[g]=t.id};\
+let st=history.state||{i:0},cur=shown(),end;seen(cur);\
+document.addEventListener('click',e=>{const a=e.target.closest('a[href^=\"#s\"]');if(a){e.preventDefault();const g=a.dataset.g,h=g&&last[g]?'#'+last[g]:a.hash;if(h!==location.hash){location.hash=h;history.replaceState({i:st.i+1,t:a.dataset.t,r:a.dataset.r},'')}}});\
+addEventListener('hashchange',()=>{const n=history.state||{i:0},f=cur,t=shown(),k=n.i>st.i?n.t:n.i<st.i?st.r:null;st=n;cur=t;seen(t);if(end)end();if(k!=null&&f&&t&&f!==t&&!R.matches)play(f,t,'t'+k)});\
 function play(f,t,c){f.classList.add('out');t.classList.add('in');b.classList.add(c,'from');\
 const a=t.getBoundingClientRect(),o=f.getBoundingClientRect();f.style.setProperty('--clip',`inset(${a.top-o.top}px ${o.right-a.right}px ${o.bottom-a.bottom}px ${a.left-o.left}px)`);\
 b.offsetWidth;b.classList.remove('from');\
@@ -43,9 +46,10 @@ const s=parseFloat(getComputedStyle(t.querySelector('.m')).transitionDuration)||
 /// How a navigate link changes screens: its transition, duration (ms) and easing.
 type Motion = (Transition, u32, Easing);
 
-/// What one hotspot does in the exported page.
+/// What one hotspot does in the exported page. A link to a screen keeps how it plays and the
+/// section it goes to, if any (which may open another of that section's screens).
 enum Link {
-    Screen(usize, Motion),
+    Screen(usize, Motion, Option<NodeId>),
     Back,
     Url { url: String, new_tab: bool },
 }
@@ -73,6 +77,22 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
         _ => return Err(bad(cmd, "`page` is not a page")),
     };
     let start = flows.iter().find_map(|f| doc.top_level_frame(f.start).and_then(|t| index.get(&t).copied())).unwrap_or(0);
+    // The sections around each screen, numbered in the order they're met; the page's script keeps
+    // the screen shown last in each of them.
+    let mut groups: HashMap<NodeId, usize> = HashMap::new();
+    let screen_groups: Vec<Vec<usize>> = frames
+        .iter()
+        .map(|(f, _)| {
+            doc.ancestors(*f)
+                .into_iter()
+                .filter(|a| doc.node(*a).is_some_and(|n| matches!(n.kind, NodeKind::Section { .. })))
+                .map(|a| {
+                    let next = groups.len();
+                    *groups.entry(a).or_insert(next)
+                })
+                .collect()
+        })
+        .collect();
     let mut left_out = BTreeSet::new();
     let mut screens = Vec::with_capacity(frames.len());
     // Each transition the links play: the key that tells it apart, and its CSS rules.
@@ -99,8 +119,12 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
         let (w, h) = (area.width(), area.height());
         let (vw, vh) = scroll.map_or((w, h), |(view, _)| view);
         let img = format!("<img alt=\"{name}\" src=\"data:image/png;base64,{}\"", base64::engine::general_purpose::STANDARD.encode(png));
+        let in_groups = match screen_groups[i].as_slice() {
+            [] => String::new(),
+            g => format!(" data-g=\"{}\"", g.iter().map(usize::to_string).collect::<Vec<_>>().join(" ")),
+        };
         let mut s = format!(
-            "<section id=\"s{i}\" class=\"s{}\" aria-label=\"{name}\" style=\"width:min({vw:.2}px,100vw,calc(100vh*{vw:.2}/{vh:.2}));aspect-ratio:{vw:.2}/{vh:.2}\">",
+            "<section id=\"s{i}\" class=\"s{}\"{in_groups} aria-label=\"{name}\" style=\"width:min({vw:.2}px,100vw,calc(100vh*{vw:.2}/{vh:.2}));aspect-ratio:{vw:.2}/{vh:.2}\">",
             if i == start { " start" } else { "" },
         );
         if scroll.is_some() {
@@ -130,15 +154,18 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
             }
             let Some(link) = link_of(&doc, node, &index, &mut left_out) else { continue };
             let mut data = String::new();
-            if let Link::Screen(_, (tr, ms, easing)) = link {
+            if let Link::Screen(_, (tr, ms, easing), section) = link {
                 for (attr, tr) in [("t", tr), ("r", tr.reversed())] {
                     if tr != Transition::Instant {
                         let _ = write!(data, " data-{attr}=\"{}\"", motion_class(&mut motions, tr, ms, easing));
                     }
                 }
+                if let Some(g) = section.and_then(|g| groups.get(&g)) {
+                    let _ = write!(data, " data-g=\"{g}\"");
+                }
             }
             let href = match &link {
-                Link::Screen(j, _) => format!("#s{j}"),
+                Link::Screen(j, ..) => format!("#s{j}"),
                 // Only entries the page's own links made (see the script) go back to another screen.
                 Link::Back => "javascript:if(history.state)history.back()".into(),
                 Link::Url { url, .. } => attr_escape(url),
@@ -223,9 +250,7 @@ fn link_of(doc: &Document, node: NodeId, index: &HashMap<NodeId, usize>, left_ou
         for a in &it.actions {
             let found = match a {
                 Action::Navigate { dest, .. } => {
-                    if doc.node(*dest).is_some_and(|n| matches!(n.kind, NodeKind::Section { .. })) {
-                        left_out.insert("returning to a section's last shown frame (links open its first)".into());
-                    }
+                    let section = doc.node(*dest).is_some_and(|n| matches!(n.kind, NodeKind::Section { .. })).then_some(*dest);
                     match crate::proto_run::navigate_target(doc, *dest, &HashMap::new()).and_then(|f| index.get(&f)) {
                         Some(j) => {
                             let tr = if it.transition == Transition::SmartAnimate {
@@ -234,7 +259,7 @@ fn link_of(doc: &Document, node: NodeId, index: &HashMap<NodeId, usize>, left_ou
                             } else {
                                 it.transition
                             };
-                            Some(Link::Screen(*j, (tr, it.duration_ms, it.easing)))
+                            Some(Link::Screen(*j, (tr, it.duration_ms, it.easing), section))
                         }
                         None => {
                             left_out.insert("links to frames on other pages or hidden frames".into());

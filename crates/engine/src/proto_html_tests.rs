@@ -109,9 +109,44 @@ fn hidden_sections_hide_their_frames_and_unplayed_link_details_are_reported() {
     assert!(screen(&html, 0).contains("class=\"s start\""), "a flow starting in a hidden section falls back to the first screen");
     assert!(screen(&html, 0).contains("href=\"#s1\""), "the section link opens its frame");
     let warnings = r["warnings"].to_string();
-    for w in ["after its first", "delays", "section"] {
+    for w in ["after its first", "delays"] {
         assert!(warnings.contains(w), "{w}: {warnings}");
     }
+    assert!(!warnings.contains("section"), "section links are played: {warnings}");
+}
+
+#[test]
+fn section_links_reopen_the_screen_shown_last_in_the_section() {
+    let mut s = Session::new();
+    let home = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100, "name": "Home"})));
+    let one = idv(&ex(&mut s, "frame.create", json!({"x": 1000, "y": 0, "width": 100, "height": 100, "name": "One"})));
+    let two = idv(&ex(&mut s, "frame.create", json!({"x": 1200, "y": 0, "width": 100, "height": 100, "name": "Two"})));
+    let section = idv(&ex(&mut s, "node.create", json!({"type": "section", "x": 900, "y": -100, "width": 500, "height": 400})));
+    ex(&mut s, "node.reparent", json!({"ids": [one, two], "parent": section}));
+    let to_section = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20, "parent": home})));
+    let to_frame = idv(&ex(&mut s, "shape.rectangle", json!({"x": 50, "y": 0, "width": 20, "height": 20, "parent": home})));
+    ex(&mut s, "proto.interaction.add", json!({"id": to_section, "action": {"type": "navigate", "dest": section}}));
+    ex(&mut s, "proto.interaction.add", json!({"id": to_frame, "action": {"type": "navigate", "dest": one}}));
+    ex(&mut s, "proto.flow.add", json!({"start": home}));
+
+    let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
+    assert_eq!(r["frames"], 3);
+    assert!(!r["warnings"].to_string().contains("section"), "{}", r["warnings"]);
+    let html = html_of(&r);
+    let ids: Vec<usize> =
+        ["One", "Two"].iter().map(|n| (0..3).find(|i| screen(&html, *i).contains(&format!("aria-label=\"{n}\""))).unwrap()).collect();
+    for i in &ids {
+        assert!(screen(&html, *i).contains(" data-g=\"0\""), "both frames of the section say they're in it");
+    }
+    let start = (0..3).find(|i| screen(&html, *i).contains("class=\"s start\"")).unwrap();
+    let home_screen = screen(&html, start);
+    assert!(!home_screen[..home_screen.find('>').unwrap()].contains("data-g"), "the home screen is in no section");
+    // The section link opens the section's first frame until the script knows one shown in it.
+    let first = ids.iter().min().unwrap();
+    assert!(home_screen.contains(&format!("href=\"#s{first}\" data-g=\"0\"")), "{home_screen}");
+    assert!(home_screen.contains(&format!("href=\"#s{}\" aria-label", ids[0])), "a link to a frame stays a link to that frame");
+    // The script remembers the screen shown in each of its sections and links to it.
+    assert!(html.contains("last[g]=t.id") && html.contains("h=g&&last[g]?'#'+last[g]:a.hash"), "the page returns to the screen shown last");
 }
 
 /// A 100 by 100 frame whose content reaches 300 down, with a link at the bottom and a fixed header.
