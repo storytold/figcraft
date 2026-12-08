@@ -174,7 +174,7 @@ pub(crate) fn mind_drop_target(app: &FigApp, hover: Option<Pos2>) -> Option<figc
     let at = app.to_page(hover?);
     let ds = app.session.ds().ok()?;
     let [node] = ds.selection[..] else { return None };
-    if !figcraft_engine::board::is_board(&ds.doc) || ds.doc.node(node)?.board != Some(figcraft_engine::doc::BoardItem::MindNode) {
+    if !figcraft_engine::board::is_board(&ds.doc) || !matches!(ds.doc.node(node)?.board, Some(figcraft_engine::doc::BoardItem::MindNode { .. })) {
         return None;
     }
     ds.doc.world_bounds(node)?.contains(at).then_some(node)

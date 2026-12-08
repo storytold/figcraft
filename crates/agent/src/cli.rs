@@ -5,12 +5,13 @@
 //! ([`crate::mcp_http`]) and its own built-in tools left out, and reads its JSON event stream. The
 //! program keeps the conversation; the next turn resumes it by the session id it reported.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -92,7 +93,7 @@ fn stop(child: &mut Child, program: &Path) {
         let taskkill = std::env::var_os("SystemRoot")
             .map(|r| PathBuf::from(r).join("System32").join("taskkill.exe"))
             .unwrap_or_else(|| PathBuf::from("taskkill.exe"));
-        let _ = Command::new(taskkill)
+        let _ = hidden(&mut Command::new(taskkill))
             .args(["/T", "/F", "/PID"])
             .arg(child.id().to_string())
             .stdin(Stdio::null())
@@ -102,6 +103,18 @@ fn stop(child: &mut Child, program: &Path) {
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// Keep a console program from opening a console window of its own: FigCraft is a windowed app,
+/// and on Windows every console program it starts would otherwise show one while it runs.
+fn hidden(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
 }
 
 fn home() -> Option<PathBuf> {
@@ -138,7 +151,13 @@ pub fn models(kind: ApiKind) -> Option<Vec<String>> {
 
 /// Run `program args`, giving up after 20 seconds; its standard output, or `None`.
 fn output(program: &Path, args: &[&str]) -> Option<String> {
-    let mut child = Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
+    finished(program, args, None).map(|(_, s)| s)
+}
+
+/// Run `program args`: whether it exited successfully, and its standard output and error. `None`
+/// when it couldn't start, took longer than 20 seconds, or `cancel` was set while it ran.
+fn finished(program: &Path, args: &[&str], cancel: Option<&AtomicBool>) -> Option<(bool, String)> {
+    let mut child = hidden(&mut Command::new(program)).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
     let mut stdout = child.stdout.take()?;
     let mut stderr = child.stderr.take()?;
     let (tx, rx) = channel();
@@ -149,16 +168,26 @@ fn output(program: &Path, args: &[&str]) -> Option<String> {
         let _ = stderr.read_to_string(&mut e);
         let _ = tx.send(format!("{s}\n{e}"));
     });
-    match rx.recv_timeout(Duration::from_secs(20)) {
-        Ok(s) => {
-            let _ = child.wait();
-            Some(s)
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            break;
         }
-        Err(_) => {
-            stop(&mut child, program);
-            None
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(left.min(Duration::from_millis(100))) {
+            Ok(s) => {
+                let ok = child.wait().is_ok_and(|s| s.success());
+                return Some((ok, s));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
+    stop(&mut child, program);
+    None
 }
 
 /// Everything one turn needs to start the program.
@@ -182,11 +211,39 @@ pub struct Turn<'a> {
 /// The token's environment variable for Codex, which reads a bearer token from one.
 const TOKEN_ENV: &str = "FIGCRAFT_MCP_TOKEN";
 
+/// Whether this OpenCode can run a turn on a server of its own (`run --standalone`, OpenCode 2).
+/// Without it, `run` joins the background service when one is running, and that service never sees
+/// the agent and MCP server FigCraft hands over in `OPENCODE_CONFIG_CONTENT`: the turn fails with
+/// "Agent not found". Asked once per program (`run --help`), because an OpenCode that doesn't know
+/// the flag refuses it as an unknown argument. Stop (`cancel`) ends the question early.
+fn opencode_standalone(program: &Path, cancel: &AtomicBool) -> bool {
+    static KNOWN: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
+    let known = KNOWN.get_or_init(Mutex::default);
+    if let Some(s) = known.lock().ok().and_then(|k| k.get(program).copied()) {
+        return s;
+    }
+    let Some((ok, help)) = finished(program, &["run", "--help"], Some(cancel)) else { return false };
+    let standalone = lists_standalone(&help);
+    // Remembered only when the program answered: one that failed to start (or was stopped) is
+    // asked again on the next turn, instead of losing the flag until FigCraft restarts.
+    if ok && let Ok(mut k) = known.lock() {
+        k.insert(program.to_path_buf(), standalone);
+    }
+    standalone
+}
+
+/// Whether `opencode run --help` lists the `--standalone` option.
+fn lists_standalone(help: &str) -> bool {
+    help.split(|c: char| c.is_whitespace() || c == ',').any(|w| w == "--standalone")
+}
+
 /// The command for one turn. `files` are the attached images written to disk, for the programs
 /// that take images as files (Codex, OpenCode); Claude Code reads them from its input instead
-/// ([`stdin_message`]).
-pub fn command(turn: &Turn<'_>, files: &[PathBuf]) -> Command {
+/// ([`stdin_message`]). `standalone` runs an OpenCode turn on a server of its own
+/// ([`opencode_standalone`]).
+pub fn command(turn: &Turn<'_>, files: &[PathBuf], standalone: bool) -> Command {
     let mut cmd = Command::new(turn.program);
+    hidden(&mut cmd);
     let piped = (turn.kind == ApiKind::ClaudeCode && !turn.images.is_empty()) || prompt_on_stdin(turn);
     cmd.current_dir(turn.workdir).stdin(if piped { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
     match turn.kind {
@@ -251,7 +308,13 @@ pub fn command(turn: &Turn<'_>, files: &[PathBuf]) -> Command {
                 }},
             });
             cmd.env("OPENCODE_CONFIG_CONTENT", config.to_string());
-            cmd.args(["run", "--format", "json", "--agent", "figcraft"]);
+            cmd.arg("run");
+            if standalone {
+                // A server of the turn's own, started with FigCraft's config. The conversation
+                // still resumes: sessions are kept in OpenCode's shared data folder.
+                cmd.arg("--standalone");
+            }
+            cmd.args(["--format", "json", "--agent", "figcraft"]);
             if !turn.model.trim().is_empty() {
                 cmd.arg("--model").arg(turn.model.trim());
             }
@@ -482,7 +545,13 @@ pub fn run(turn: &Turn<'_>, on_text: &mut dyn FnMut(&str), cancel: &Arc<AtomicBo
             return outcome;
         }
     };
-    let mut child = match command(turn, &files).spawn() {
+    let standalone = turn.kind == ApiKind::OpenCode && opencode_standalone(turn.program, cancel);
+    // Stop pressed while OpenCode was asked: the turn doesn't start.
+    if cancel.load(Ordering::Relaxed) {
+        outcome.stopped = true;
+        return outcome;
+    }
+    let mut child = match command(turn, &files, standalone).spawn() {
         Ok(c) => c,
         Err(e) => {
             outcome.error = Some(format!("can't start {name}: {}", e.kind()));
@@ -673,7 +742,7 @@ mod tests {
             workdir: &dir,
             images: &[],
         };
-        let cmd = command(&turn, &[]);
+        let cmd = command(&turn, &[], false);
         let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         let at = |flag: &str| args.iter().position(|a| a == flag).map(|i| args[i + 1].clone());
         assert_eq!(at("--tools").as_deref(), Some(""), "no built-in tools");
@@ -699,7 +768,7 @@ mod tests {
             workdir: &dir,
             images: &[],
         };
-        let args: Vec<String> = command(&turn, &[]).get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let args: Vec<String> = command(&turn, &[], false).get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         let at = |a: &str| args.iter().position(|x| x == a);
         let resume = at("resume").expect("resumes");
         assert!(at("--sandbox").is_some_and(|i| i < resume && args[i + 1] == "read-only"), "{args:?}");
@@ -723,16 +792,133 @@ mod tests {
             images: &images,
         };
         let args = |c: &Command| c.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
-        let claude = args(&command(&turn, &[]));
+        let claude = args(&command(&turn, &[], false));
         assert!(claude.windows(2).any(|w| w == ["--input-format", "stream-json"]), "Claude Code reads the request from its input");
         assert!(!claude.contains(&"like this".to_string()), "the prompt is in the message, not an argument");
         let message: Value = serde_json::from_str(&stdin_message(&turn)).expect("json");
         assert_eq!(message.pointer("/message/content/1/type").and_then(Value::as_str), Some("image"));
         turn.kind = ApiKind::OpenCode;
         let file = PathBuf::from("/tmp/a.png");
-        assert!(args(&command(&turn, std::slice::from_ref(&file))).windows(2).any(|w| w == ["--file", "/tmp/a.png"]));
+        assert!(args(&command(&turn, std::slice::from_ref(&file), false)).windows(2).any(|w| w == ["--file", "/tmp/a.png"]));
         turn.kind = ApiKind::Codex;
-        assert!(args(&command(&turn, std::slice::from_ref(&file))).windows(2).any(|w| w == ["--image", "/tmp/a.png"]));
+        assert!(args(&command(&turn, std::slice::from_ref(&file), false)).windows(2).any(|w| w == ["--image", "/tmp/a.png"]));
+    }
+
+    #[test]
+    fn opencode_runs_on_a_server_of_its_own_when_it_can() {
+        let dir = std::env::temp_dir();
+        let turn = Turn {
+            kind: ApiKind::OpenCode,
+            program: Path::new("opencode"),
+            model: "deepseek/deepseek-flash",
+            session: Some("ses_1"),
+            prompt: "hi",
+            system: "rules",
+            mcp_url: "http://127.0.0.1:1/mcp",
+            mcp_token: "t",
+            workdir: &dir,
+            images: &[],
+        };
+        let args = |standalone: bool| command(&turn, &[], standalone).get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let own = args(true);
+        assert_eq!(own[..2], ["run", "--standalone"], "{own:?}");
+        assert!(own.windows(2).any(|w| w == ["--agent", "figcraft"]));
+        assert!(own.windows(2).any(|w| w == ["--session", "ses_1"]), "the conversation still resumes");
+        assert!(own.ends_with(&["--".to_string(), "hi".to_string()]));
+        let shared = args(false);
+        assert!(!shared.contains(&"--standalone".to_string()), "an OpenCode without the flag would refuse it");
+        assert_eq!(shared, own.iter().filter(|a| *a != "--standalone").cloned().collect::<Vec<_>>());
+        let config = command(&turn, &[], true)
+            .get_envs()
+            .find(|(k, _)| *k == "OPENCODE_CONFIG_CONTENT")
+            .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+            .expect("the config goes with the turn");
+        let config: Value = serde_json::from_str(&config).expect("json");
+        assert!(config.pointer("/agent/figcraft").is_some() && config.pointer("/mcp/figcraft/url").is_some());
+    }
+
+    #[test]
+    fn the_standalone_flag_is_read_from_opencodes_help() {
+        let v2 = "opencode run [message..]\n\nOptions:\n      --standalone  run on a server of its own  [boolean]\n      --server      server URL  [string]";
+        assert!(lists_standalone(v2));
+        assert!(lists_standalone("  -s, --standalone  [boolean]"));
+        let v1 = "opencode run [message..]\n\nOptions:\n      --share   share the session  [boolean]\n      --attach  attach to a running server  [string]";
+        assert!(!lists_standalone(v1));
+        assert!(!lists_standalone("--standalone-ish"));
+        assert!(!lists_standalone(""));
+    }
+
+    #[test]
+    fn a_failed_standalone_question_is_asked_again() {
+        // The first `run --help` fails (as when OpenCode couldn't start); the next one answers.
+        let dir = std::env::temp_dir().join(format!("figcraft-cli-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        #[cfg(windows)]
+        let program = {
+            let p = dir.join("opencode.cmd");
+            let body = "@echo off\nif not exist \"%~dp0asked\" (\n  type nul > \"%~dp0asked\"\n  exit /b 1\n)\necho       --standalone  run on a server of its own\n";
+            std::fs::write(&p, body.replace('\n', "\r\n")).expect("write");
+            p
+        };
+        #[cfg(not(windows))]
+        let program = {
+            use std::os::unix::fs::PermissionsExt as _;
+            let p = dir.join("opencode");
+            let body = "#!/bin/sh\nd=$(dirname \"$0\")\nif [ ! -e \"$d/asked\" ]; then : > \"$d/asked\"; exit 1; fi\necho '      --standalone  run on a server of its own'\n";
+            std::fs::write(&p, body).expect("write");
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+            p
+        };
+        let cancel = AtomicBool::new(false);
+        assert!(!opencode_standalone(&program, &cancel), "the failed question");
+        assert!(opencode_standalone(&program, &cancel), "asked again, not remembered as missing");
+        std::fs::remove_file(&program).expect("remove");
+        assert!(opencode_standalone(&program, &cancel), "an answer is remembered");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_before_the_turn_starts_starts_nothing() {
+        let dir = std::env::temp_dir().join(format!("figcraft-cli-stopped-{}", std::process::id()));
+        let turn = Turn {
+            kind: ApiKind::OpenCode,
+            program: &dir.join("missing-opencode"),
+            model: "",
+            session: None,
+            prompt: "hi",
+            system: "rules",
+            mcp_url: "http://127.0.0.1:1/mcp",
+            mcp_token: "t",
+            workdir: &dir,
+            images: &[],
+        };
+        let outcome = run(&turn, &mut |_| {}, &Arc::new(AtomicBool::new(true)));
+        assert!(outcome.stopped, "stopped, not started");
+        assert_eq!(outcome.error, None, "the missing program was never started");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn programs_start_without_a_console_window() {
+        // `Command` can't report its creation flags, so the program tells whether its console has a
+        // window on screen. Started as usual from a terminal it would share that terminal's visible
+        // window, or get a new visible one when there is no terminal.
+        let program =
+            launcher_named("hidden", "probe.cmd", "@powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%~dp0probe.ps1\"\n");
+        let dir = program.parent().expect("dir").to_path_buf();
+        let script = dir.join("probe.ps1");
+        let body = r#"Add-Type -Name W -Namespace N -MemberDefinition '
+[DllImport("kernel32.dll")] public static extern System.IntPtr GetConsoleWindow();
+[DllImport("user32.dll")] public static extern bool IsWindowVisible(System.IntPtr h);'
+$w = [N.W]::GetConsoleWindow()
+"console=$w visible=$([N.W]::IsWindowVisible($w))"
+"#;
+        std::fs::write(&script, body.replace('\n', "\r\n")).expect("write");
+        let out = output(&program, &[]).expect("the launcher ran");
+        assert!(out.contains("console=") && out.contains("visible=False"), "no window on screen: {out}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -773,7 +959,7 @@ mod tests {
             workdir: &dir,
             images: &[],
         };
-        let args = |t: &Turn<'_>| command(t, &[]).get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let args = |t: &Turn<'_>| command(t, &[], false).get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
         assert!(!args(&turn).iter().any(|a| a.contains('\n')), "a batch launcher can't pass a line break");
         turn.prompt = &long;
         assert!(!args(&turn).iter().any(|a| a.len() >= long.len()), "nor a command line that long");
@@ -796,7 +982,7 @@ mod tests {
             workdir: &dir,
             images: &[],
         };
-        let args = |t: &Turn<'_>| command(t, &[]).get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let args = |t: &Turn<'_>| command(t, &[], false).get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
         let first = args(&turn);
         assert!(!first.iter().any(|a| a.contains('\n')), "a batch launcher can't pass a line break");
         assert!(first.ends_with(&["--".to_string(), "-".to_string()]), "{first:?}");
@@ -820,10 +1006,11 @@ mod tests {
         path
     }
 
-    /// A launcher named like OpenCode's, in a folder of its own, written from `body`.
+    /// A launcher named like OpenCode's, in a folder of its own, written from `body`. It answers
+    /// the `run --help` question a turn asks first ([`opencode_standalone`]) without running `body`.
     #[cfg(windows)]
     fn launcher(name: &str, body: &str) -> PathBuf {
-        launcher_named(name, "opencode.cmd", body)
+        launcher_named(name, "opencode.cmd", &format!("@if \"%2\"==\"--help\" exit /b 0\n{body}"))
     }
 
     #[cfg(windows)]

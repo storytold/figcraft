@@ -538,7 +538,7 @@ fn parent(u: &Ui, n: NodeId) -> Option<NodeId> {
 }
 
 fn mind_nodes(u: &Ui) -> usize {
-    u.app.session.doc().unwrap().nodes().filter(|n| n.board == Some(BoardItem::MindNode)).count()
+    u.app.session.doc().unwrap().nodes().filter(|n| matches!(n.board, Some(BoardItem::MindNode { .. }))).count()
 }
 
 fn middle(u: &Ui, n: NodeId) -> f64 {
@@ -579,7 +579,7 @@ fn the_shapes_flyout_ends_in_a_mind_map_that_a_click_places_and_types_in() {
     u.frame(vec![Event::Text("Plan".into())]);
     assert_eq!(text_of_node(&u, root), "Plan");
     let x1 = u.app.session.doc().unwrap().world_bounds(root).unwrap().x1;
-    for n in u.app.session.doc().unwrap().nodes().filter(|n| n.board == Some(BoardItem::MindNode) && n.id != root) {
+    for n in u.app.session.doc().unwrap().nodes().filter(|n| matches!(n.board, Some(BoardItem::MindNode { .. })) && n.id != root) {
         let k = u.app.session.doc().unwrap().world_bounds(n.id).unwrap();
         assert!((k.x0 - (x1 + 88.0)).abs() < 1e-6, "the map followed the typing");
     }
