@@ -659,7 +659,7 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   branch's own base, and conflicts with them resolve as offline (a layer a peer deleted comes back
   with its id when the branch's edits win). A view link still refuses merging, and merging a branch
   made outside the session that adds layers, styles, variables or comments (ids in another space)
-  is refused with a reason instead of being sent for the server to refuse. A branch's history gets
+  was refused with a reason (since 2026-12-09 it merges, below). A branch's history gets
   entries for its creation and each update from main. Engine tests through a session server with
   several people, a fuzz test with random real commands (export settings and guides included,
   offline and live) and a junk-parameter sweep of the branch commands in a session.
@@ -669,9 +669,22 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   for existing snapshots). Any editor can open, co-edit, review, archive and merge a peer's branch;
   remote merges and archives close open branch tabs on peers; view and comment links cannot mutate
   shared branches; older clients and servers fall back to local-only branches.
+- **Landed (2026-12-09):** a branch made outside a session (offline, or in an earlier session) that
+  adds layers, styles, variables, collections or comments merges in a live session: what it adds
+  gets new ids in the merging person's own client space, starting where a branch made in the
+  session would (2^24 above every id made there on the main file, and above anything an earlier
+  merge brought in), and every reference follows (parents, instances' mains, variable bindings and
+  aliases, style links, modes, prototype destinations, comment pins, list order). The merge is one
+  edit everyone gets and one step of the author's undo history; view and comment links still
+  refuse it. A layer the main file deleted after such a branch was made, brought back by the merge
+  (a conflict resolved for the branch), comes back under a new id in that space too. Engine tests
+  through a session server (an offline branch adding layers, a component and instance, a
+  collection and variable bound to a layer, a style, a prototype link and a pinned comment; peers
+  converge; undo takes it back), and the live fuzz test merges branches made outside the session
+  by whoever brings them.
 - **Missing:** text runs still conflict as a whole (runs are character ranges into the text, so
   lining them up item by item would need a text diff, not positions); a branch's own version history
-  stays local; a branch made offline that adds layers merges only outside a session.
+  stays local.
 - **Estimate:** 1–2 h.
 
 ### 18. Display P3 on screen (several windows landed)

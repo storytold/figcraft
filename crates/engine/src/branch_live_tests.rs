@@ -2,11 +2,12 @@
 //! own client space; merging is one synced edit (and one step of the author's undo history) that
 //! everyone receives; peers' edits on main while the branch is open merge against the branch's own
 //! base, and conflicts with them resolve as offline; update from main takes them in; a view link
-//! still refuses merging; a branch made outside the session that adds layers is refused instead
-//! of being sent for the server to refuse. Plus a fuzz test with random real commands.
+//! and a comment link still refuse merging; a branch made outside the session that adds layers,
+//! styles, variables or comments merges under new ids in the merging person's own space. Plus a
+//! fuzz test with random real commands, on branches made in and outside the session.
 
 use figcraft_collab::sim::Rng;
-use figcraft_doc::ids::space_of;
+use figcraft_doc::ids::{COLLECTION_ID_PREFIX, STYLE_ID_PREFIX, VARIABLE_ID_PREFIX, id_space, space_of};
 use figcraft_doc::{Document, NodeId};
 use serde_json::{Map, Value, json};
 
@@ -14,7 +15,7 @@ use crate::Session;
 use crate::branch_tests::{base_with_lists, random_edit};
 use crate::collab_live_tests::{Room, frame_and_rect};
 use crate::collab_tests::base;
-use crate::live::{Access, Event, Role, VIEW_ONLY};
+use crate::live::{Access, COMMENT_ONLY, Event, Role, VIEW_ONLY};
 use crate::live_tests::{info, push, relay, serve_as, session};
 
 fn ok(s: &mut Session, cmd: &str, p: Value) -> Value {
@@ -120,91 +121,235 @@ fn update_from_main_takes_in_peers_edits_and_shows_in_the_branch_history() {
 }
 
 #[test]
-fn a_view_link_still_refuses_merging() {
-    let (mut s, script) = session();
-    s.execute("collab.join", &json!({"link": "figcraft://join?host=a:1&file=f&token=t"})).unwrap();
-    let mut doc = Document::new("Shared");
-    let page = doc.first_page().unwrap();
-    let card = doc.create(page, figcraft_doc::NodeKind::Rectangle, "Card", 0.0, 0.0, 10.0, 10.0).unwrap();
-    let (_server, id, welcome) = serve_as(&doc, Access::View);
-    let mut you = info(Role::Guest, id);
-    you.access = Access::View;
-    push(&script, vec![Event::Welcome { info: you, peers: vec![] }, welcome]);
-    s.live_poll();
-    assert_eq!(s.active_read_only(), Some(VIEW_ONLY));
-    // The branch is yours to edit; merging it would edit the file you may only view.
-    ok(&mut s, "branch.create", json!({}));
-    ok(&mut s, "node.set", json!({"id": card, "props": {"name": "Mine"}}));
-    ok(&mut s, "branch.updateFromMain", json!({}));
-    match s.execute("branch.merge", &json!({})) {
-        Err(crate::EngineError::Disabled(_, why)) => assert_eq!(why, VIEW_ONLY),
-        other => panic!("expected a refusal, got {other:?}"),
+fn view_and_comment_links_still_refuse_merging() {
+    for (access, reason) in [(Access::View, VIEW_ONLY), (Access::Comment, COMMENT_ONLY)] {
+        let (mut s, script) = session();
+        s.execute("collab.join", &json!({"link": "figcraft://join?host=a:1&file=f&token=t"})).unwrap();
+        let mut doc = Document::new("Shared");
+        let page = doc.first_page().unwrap();
+        let card = doc.create(page, figcraft_doc::NodeKind::Rectangle, "Card", 0.0, 0.0, 10.0, 10.0).unwrap();
+        let (_server, id, welcome) = serve_as(&doc, access);
+        let mut you = info(Role::Guest, id);
+        you.access = access;
+        push(&script, vec![Event::Welcome { info: you, peers: vec![] }, welcome]);
+        s.live_poll();
+        assert_eq!(s.active_read_only(), Some(reason));
+        // The branch is yours to edit; merging it would edit the file you may only view or
+        // comment on.
+        ok(&mut s, "branch.create", json!({}));
+        ok(&mut s, "node.set", json!({"id": card, "props": {"name": "Mine"}}));
+        ok(&mut s, "branch.updateFromMain", json!({}));
+        match s.execute("branch.merge", &json!({})) {
+            Err(crate::EngineError::Disabled(_, why)) => assert_eq!(why, reason),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert!(script.lock().unwrap().msgs.is_empty(), "nothing was sent");
     }
-    assert!(script.lock().unwrap().msgs.is_empty(), "nothing was sent");
 }
 
 #[test]
-fn a_branch_made_outside_the_session_merges_edits_but_not_new_layers() {
+fn a_branch_made_outside_the_session_merges_its_edits_and_new_layers() {
     let (mut s, script) = session();
     let r = NodeId(ok(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50}))["id"].as_u64().unwrap());
     let edits = ok(&mut s, "branch.create", json!({"name": "Edits"}))["id"].as_str().unwrap().to_string();
     ok(&mut s, "node.set", json!({"id": r, "props": {"name": "Edited before the session"}}));
     ok(&mut s, "doc.switch", json!({"index": 0}));
     let adds = ok(&mut s, "branch.create", json!({"name": "Adds"}))["id"].as_str().unwrap().to_string();
-    ok(&mut s, "shape.ellipse", json!({"x": 90, "y": 0, "width": 20, "height": 20}));
+    let offline = NodeId(ok(&mut s, "shape.ellipse", json!({"x": 90, "y": 0, "width": 20, "height": 20}))["id"].as_u64().unwrap());
     ok(&mut s, "doc.switch", json!({"index": 0}));
     s.execute("collab.host", &json!({})).unwrap();
     let (mut server, id, welcome) = serve_as(s.doc().unwrap(), Access::Edit);
     push(&script, vec![welcome]);
     s.live_poll();
     assert!(s.live().syncing());
-    // Its new layer is in another id space: refused here rather than by the server.
-    match s.execute("branch.merge", &json!({"id": adds})) {
-        Err(crate::EngineError::Disabled(_, why)) => assert!(why.contains("outside this live session"), "{why}"),
-        other => panic!("expected a refusal, got {other:?}"),
-    }
-    assert_eq!(s.doc().unwrap().node_count(), server.document().node_count(), "nothing merged");
-    // Edits of layers everyone has go through.
+    assert_ne!(space_of(offline.0), me(&s), "the branch made its layer in another id space");
+    // Edits of layers everyone has go through, and so does the new layer: under an id in your
+    // own space, which the server takes.
     ok(&mut s, "branch.merge", json!({"id": edits}));
+    ok(&mut s, "branch.merge", json!({"id": adds}));
     let answers = relay(&script, &mut server, id);
     push(&script, answers);
     s.live_poll();
-    assert_eq!(server.document().node(r).unwrap().name, "Edited before the session");
-    assert!(*s.doc().unwrap() == *server.document());
+    let doc = server.document();
+    assert_eq!(doc.node(r).unwrap().name, "Edited before the session");
+    assert!(!doc.contains(offline));
+    let ellipse = doc.nodes().find(|n| matches!(n.kind, figcraft_doc::NodeKind::Ellipse { .. })).expect("the ellipse merged");
+    assert_eq!(space_of(ellipse.id.0), me(&s));
+    assert!(*s.doc().unwrap() == *doc);
+}
+
+/// A branch of `main` made outside any session: a frame with a pinned comment and a prototype
+/// link to it, a component and an instance of it, a new variable collection with a variable bound
+/// to a new layer, and a style from that layer.
+fn offline_branch_that_adds_everything(main: &Document) -> figcraft_format::Branch {
+    let (mut o, uid) = offline_branch_session(main);
+    ok(&mut o, "doc.switch", json!({"index": 0}));
+    crate::branches::current(&o, uid).remove(0)
+}
+
+/// [`offline_branch_that_adds_everything`] in a session of its own, its tab shown: (the session,
+/// the main file's tab uid).
+fn offline_branch_session(main: &Document) -> (Session, u64) {
+    let mut o = Session::with_document(main.clone());
+    let uid = o.ds().unwrap().uid;
+    ok(&mut o, "branch.create", json!({"name": "Made offline"}));
+    let frame = ok(&mut o, "frame.create", json!({"x": 900, "y": 0, "width": 200, "height": 160, "name": "Offline screen"}))["id"].clone();
+    let card =
+        ok(&mut o, "shape.rectangle", json!({"x": 920, "y": 20, "width": 60, "height": 40, "parent": frame, "name": "Offline card"}))["id"].clone();
+    ok(&mut o, "variable.createCollection", json!({"name": "Offline brand"}));
+    ok(&mut o, "variable.create", json!({"collection": "Offline brand", "name": "accent", "type": "color", "value": "#AA3355"}));
+    ok(&mut o, "style.create", json!({"type": "paint", "name": "Offline accent", "from": card}));
+    let swatch =
+        ok(&mut o, "shape.rectangle", json!({"x": 1000, "y": 20, "width": 40, "height": 40, "parent": frame, "name": "Offline swatch"}))["id"]
+            .clone();
+    ok(&mut o, "variable.bind", json!({"ids": [swatch], "field": "fill", "variable": "accent"}));
+    let tile = ok(&mut o, "frame.create", json!({"x": 900, "y": 300, "width": 80, "height": 80, "name": "Offline tile"}))["id"].clone();
+    let comp = ok(&mut o, "component.create", json!({"ids": [tile]}))["id"].clone();
+    ok(&mut o, "instance.create", json!({"component": comp, "x": 1100, "y": 300}));
+    let link = ok(&mut o, "shape.rectangle", json!({"x": 1100, "y": 0, "width": 40, "height": 40, "name": "Offline link"}))["id"].clone();
+    ok(&mut o, "proto.interaction.add", json!({"id": link, "dest": frame}));
+    ok(&mut o, "comment.add", json!({"x": 950, "y": 100, "text": "Made offline", "anchor": frame}));
+    (o, uid)
+}
+
+#[test]
+fn an_offline_branch_that_adds_layers_styles_variables_and_comments_merges_into_a_session() {
+    let mut room = Room::new(base(), 3, 13);
+    room.settle();
+    // Person 1 brings a branch made while the file was outside the session.
+    let branch = offline_branch_that_adds_everything(room.s(1).doc().unwrap());
+    let (id, theirs) = (branch.id.clone(), branch.client);
+    room.s(1).ds_mut().unwrap().branches_mut().push(branch);
+    let you = me(room.s(1));
+    assert_ne!(theirs, you, "the branch's ids are in another space");
+    // Someone edits main meanwhile.
+    let (f, _) = frame_and_rect(room.server.document());
+    ok(room.s(2), "node.set", json!({"id": f, "props": {"name": "Renamed by a peer"}}));
+    room.settle();
+    let before = room.server.document().clone();
+    assert_eq!(ok(room.s(1), "branch.merge", json!({"id": id}))["merged"], true);
+    room.settle();
+    room.check();
+    let doc = room.server.document().clone();
+    let named = |name: &str| doc.nodes().find(|n| n.name == name).unwrap_or_else(|| panic!("{name} merged"));
+    let (screen, card, link, tile) = (named("Offline screen"), named("Offline card"), named("Offline link"), named("Offline tile"));
+    for n in doc.nodes().filter(|n| !before.contains(n.id)) {
+        assert_eq!(space_of(n.id.0), you, "{} has an id in the merging person's space", n.name);
+    }
+    // Parents, the instance's main, the binding, the style, the prototype link and the comment
+    // follow the new ids.
+    assert_eq!(card.parent, Some(screen.id));
+    assert!(doc.nodes().any(|n| matches!(&n.kind, figcraft_doc::NodeKind::Instance { component, .. } if *component == tile.id)));
+    let var = doc.variables.variables.iter().find(|v| v.name == "accent").expect("the variable merged");
+    let coll = doc.variables.collections.iter().find(|c| c.name == "Offline brand").expect("the collection merged");
+    assert_eq!(id_space(&var.id, VARIABLE_ID_PREFIX), you);
+    assert_eq!(id_space(&coll.id, COLLECTION_ID_PREFIX), you);
+    assert_eq!(var.collection, coll.id);
+    assert!(coll.modes.iter().all(|m| m.id.starts_with(&format!("{}/", coll.id))), "{:?}", coll.modes);
+    assert!(var.values.keys().all(|m| coll.modes.iter().any(|cm| cm.id == *m)), "the values follow the collection's modes");
+    let swatch = serde_json::to_string(named("Offline swatch")).unwrap();
+    assert!(swatch.contains(&format!("\"{}\"", var.id)), "the binding follows: {swatch}");
+    let style = doc.styles.iter().find(|st| st.name == "Offline accent").expect("the style merged");
+    assert_eq!(id_space(&style.id, STYLE_ID_PREFIX), you);
+    assert_eq!(card.styles.fill.as_deref(), Some(style.id.as_str()), "the style link follows");
+    let actions = serde_json::to_string(&link.interactions).unwrap();
+    assert!(actions.contains(&screen.id.0.to_string()), "{actions}");
+    let comment = doc.comments.iter().find(|c| c.first.text == "Made offline").expect("the comment merged");
+    assert_eq!(space_of(comment.id), you);
+    assert_eq!(comment.anchor, Some(screen.id));
+    assert_eq!(doc.node(f).unwrap().name, "Renamed by a peer", "the peer's edit stays");
+    assert!(doc.validate().is_empty(), "{:?}", doc.validate());
+    // One step of the author's undo history takes it back, for everyone.
+    ok(room.s(1), "edit.undo", json!({}));
+    room.settle();
+    room.check();
+    let undone = room.server.document();
+    assert!(!undone.contains(screen.id) && !undone.contains(card.id));
+    assert!(undone.styles.iter().all(|st| st.name != "Offline accent"));
+    assert!(undone.variables.variables.iter().all(|v| v.name != "accent"));
+    assert!(undone.comments.iter().all(|c| c.first.text != "Made offline"));
+    assert_eq!(undone.node(f).unwrap().name, "Renamed by a peer");
 }
 
 /// The live fuzz test: three people edit with random real commands (export settings and guides
-/// included) while one of them works on a branch; every conflict resolved for a random side, the
-/// merge goes through the server as it is and everyone converges on it.
+/// included) while one of them works on a branch, made in the session or (every other seed) made
+/// outside it with new layers, styles, variables and comments of its own; every conflict resolved
+/// for a random side, the merge goes through the server as it is and everyone converges on it.
 #[test]
 fn random_edits_on_a_branch_merge_into_a_live_session() {
-    let (mut created, mut conflicted) = (0, 0);
-    for seed in 0..8 {
+    let (mut created, mut conflicted, mut offline_merges) = (0, 0, 0);
+    for seed in 0..12 {
         let mut room = Room::new(base_with_lists(), 3, seed);
         let mut rng = Rng::new(seed + 50);
-        let id = ok(room.s(0), "branch.create", json!({}))["id"].as_str().unwrap().to_string();
+        // A branch made outside the session is brought by a random person: its id space may be
+        // theirs or another's.
+        let offline = seed % 2 == 1;
+        let who = if offline { rng.below(3) } else { 0 };
+        let mut away = offline.then(|| offline_branch_session(room.s(who).doc().unwrap()));
+        let id = match &away {
+            Some((o, uid)) => crate::branches::current(o, *uid)[0].id.clone(),
+            None => ok(room.s(0), "branch.create", json!({}))["id"].as_str().unwrap().to_string(),
+        };
         for _ in 0..30 {
             let i = rng.below(3);
-            let (cmd, params) = random_edit(room.s(i).doc().unwrap(), &mut rng, true);
-            let _ = room.s(i).execute(cmd, &params);
+            // The branch's author edits the branch: on its own tab, in the session or outside it.
+            let s = match &mut away {
+                Some((o, _)) if i == who => o,
+                _ => room.s(i),
+            };
+            let (cmd, params) = random_edit(s.doc().unwrap(), &mut rng, true);
+            let _ = s.execute(cmd, &params);
             if rng.chance(0.3) {
                 room.settle();
             }
         }
         room.settle();
-        let keys = conflict_keys(room.s(0), &id);
+        if let Some((o, uid)) = &away {
+            let branch = crate::branches::current(o, *uid).remove(0);
+            room.s(who).ds_mut().unwrap().branches_mut().push(branch);
+        }
+        let keys = conflict_keys(room.s(who), &id);
         conflicted += usize::from(!keys.is_empty());
         let picks: Map<String, Value> = keys.into_iter().map(|k| (k, json!(if rng.chance(0.5) { "branch" } else { "main" }))).collect();
         let before = room.server.document().clone();
-        ok(room.s(0), "branch.merge", json!({"id": id, "resolutions": picks}));
-        let merged = room.s(0).doc().unwrap().clone();
+        let s = room.s(who);
+        let main_uid = s.docs[crate::branches::file_tab(s)].uid;
+        let branch_base = crate::branches::current(s, main_uid).into_iter().find(|b| b.id == id).unwrap().base;
+        if let Err(e) = room.s(who).execute("branch.merge", &json!({"id": id, "resolutions": picks})) {
+            panic!("seed {seed}: {e}");
+        }
+        let merged = room.s(who).doc().unwrap().clone();
         assert!(merged.validate().is_empty(), "seed {seed}: {:?}", merged.validate());
         created += usize::from(merged.ids().any(|n| !before.contains(n)));
+        offline_merges += usize::from(offline);
         room.settle();
         room.check();
         assert!(*room.server.document() == merged, "seed {seed}: the server took the merge as it is");
+        // What the branch made (not what it brought back from its base) is in the merging
+        // person's space.
+        let you = me(room.s(who));
+        // (Outside the session, what it brings back from its base too.)
+        let in_base = |n: NodeId| !offline && branch_base.contains(n);
+        for n in merged.ids().filter(|n| !before.contains(*n) && !in_base(*n)) {
+            assert_eq!(space_of(n.0), you, "seed {seed}: layer {n} is in the merging person's space");
+        }
+        let had = |d: &Document, st: &str| d.styles.iter().any(|x| x.id == st);
+        for st in merged.styles.iter().filter(|st| !had(&before, &st.id) && !had(&branch_base, &st.id)) {
+            assert!([0, you].contains(&id_space(&st.id, STYLE_ID_PREFIX)), "seed {seed}: style {}", st.id);
+        }
+        let new_var = |id: &str| before.variables.get_by_id(id).is_none() && branch_base.variables.get_by_id(id).is_none();
+        for v in merged.variables.variables.iter().filter(|v| new_var(&v.id)) {
+            assert!([0, you].contains(&id_space(&v.id, VARIABLE_ID_PREFIX)), "seed {seed}: variable {}", v.id);
+        }
+        let commented = |d: &Document, n: u64| d.comments.iter().any(|c| c.id == n);
+        for c in merged.comments.iter().filter(|c| !commented(&before, c.id) && !commented(&branch_base, c.id)) {
+            assert!([0, you].contains(&space_of(c.id)), "seed {seed}: comment {}", c.id);
+        }
     }
-    assert!(created >= 3 && conflicted >= 2, "{created} merges added layers, {conflicted} had conflicts");
+    assert!(
+        created >= 5 && conflicted >= 2 && offline_merges == 6,
+        "{created} merges added layers, {conflicted} had conflicts, {offline_merges} offline"
+    );
 }
 
 /// No branch command panics on junk parameters in a live session, from the main file's tab or

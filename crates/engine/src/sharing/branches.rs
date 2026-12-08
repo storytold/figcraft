@@ -10,8 +10,9 @@
 //! review and merge a peer's branch. On older servers without shared branches a branch stays with
 //! the person who made it. Merging is one edit of the session document, which syncs to everyone
 //! like any other. Each editor allocates new branch ids in their own client space, far above the
-//! ids the main file makes there ([`WINDOW`]). Merging a branch made outside the session is refused
-//! when it adds layers, styles, variables or comments (their ids are in another space).
+//! ids the main file makes there ([`WINDOW`]). What a branch made outside the session adds (layers,
+//! styles, variables, comments, in another id space) gets new ids there as it merges
+//! ([`super::branch_ids`]).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -271,26 +272,6 @@ fn live_window(s: &Session, main: u64, client: u32) -> Option<NodeId> {
     (space_of(start) == client).then_some(NodeId(start))
 }
 
-/// What merging into a live session's document would add that its server won't take from client
-/// `client`: a new layer outside your id space (unless it is a layer of a base taken in this
-/// session, `in_session`, that main deleted since: the server takes those back), or a new style,
-/// variable, collection or comment in another client's space. `None`: everything goes through.
-fn foreign(plan: &Plan, base: &Document, main: &Document, merged: &Document, client: u32, in_session: bool) -> Option<String> {
-    let outside = |n: NodeId| space_of(n.0) != client && !(in_session && base.contains(n));
-    if let Some(n) = merged.nodes().find(|n| !main.contains(n.id) && outside(n.id)) {
-        return Some(format!("layer “{}”", n.name));
-    }
-    plan.changes(Side::Branch).iter().find_map(|c| match c {
-        Change::Put { entry, .. }
-            if entry.id_space().is_some_and(|sp| sp != 0 && sp != client)
-                && plan.base().value(&Target::Entry(entry.clone())).ok().flatten().is_none() =>
-        {
-            Some(entry.describe())
-        }
-        _ => None,
-    })
-}
-
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "branch.create";
     let ds = s.ds()?;
@@ -443,7 +424,19 @@ fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
     if from == Side::Branch {
         s.live_branch_edit(main_uid, &id);
     }
-    let (base, head, main) = documents(s, mi, bi).ok_or(EngineError::NoDocument)?;
+    let (base, mut head, main) = documents(s, mi, bi).ok_or(EngineError::NoDocument)?;
+    // A branch of yours that the session doesn't share and that adds layers, styles, variables or
+    // comments in another id space (made outside the session): merged under new ids in your own
+    // client space, where a branch made in the session would make them.
+    let unshared = live.filter(|_| from == Side::Branch && !s.live_branch_shared(main_uid, &id));
+    let no_ids = |why: String| disabled(cmd, format!("can't give what the branch adds ids in this live session: {why}"));
+    let mut reserve = None;
+    if let Some(client) = unshared
+        && let Some(r) = super::branch_ids::added(&base, &head, &main, client, live_window(s, main_uid, client)).map_err(no_ids)?
+    {
+        head = Arc::new(r.doc);
+        reserve = Some(r.last);
+    }
     let plan = merge::plan(&base, &head, &main).map_err(|e| EngineError::Other(e.to_string()))?;
     let pick = |k: &Key| picks.get(&k.to_string()).copied();
     let open: Vec<String> = plan.unresolved(&pick).iter().map(|c| c.key.to_string()).collect();
@@ -452,13 +445,22 @@ fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
     }
     let into = if from == Side::Branch { &main } else { &head };
     let (mut doc, touched) = plan.merge(into, from, &pick).map_err(|e| EngineError::Other(format!("can't merge: {e}")))?;
-    if let Some(client) = live.filter(|_| from == Side::Branch && !s.live_branch_shared(main_uid, &id))
-        && let Some(what) = foreign(&plan, &base, &main, &doc, client, s.live_branch_in_session(main_uid, &id))
-    {
-        let why = format!(
-            "the branch adds {what}, made outside this live session, which the session can't take: merge it once the file has left the session"
-        );
-        return Err(disabled(cmd, why));
+    // Layers of the branch's base that main deleted since and the branch brings back: under new ids
+    // too, unless the base was taken in this session (the server saw them deleted and takes them
+    // back under their own).
+    if let Some(client) = unshared {
+        let kept = s.live_branch_in_session(main_uid, &id).then_some(&*base);
+        let start = reserve.map_or_else(|| live_window(s, main_uid, client), |l: NodeId| l.0.checked_add(1).map(NodeId));
+        if let Some(r) = super::branch_ids::restored(&main, &doc, client, start, kept).map_err(no_ids)? {
+            doc = r.doc;
+            let fresh: Vec<NodeId> = doc.ids().filter(|n| !main.contains(*n)).collect();
+            doc.mark_dirty(fresh);
+            reserve = Some(r.last);
+        }
+    }
+    // The main file goes on making ids above what the merge brought in.
+    if let Some(last) = reserve {
+        doc.reserve_ids(last);
     }
     doc.mark_dirty(touched);
     normalize(&mut doc, into);
