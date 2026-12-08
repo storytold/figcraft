@@ -91,6 +91,8 @@ mod image_double_click_tests;
 #[cfg(test)]
 mod ink_bar_pens_tests;
 #[cfg(test)]
+mod point_accent_tests;
+#[cfg(test)]
 mod publish_withdraw_tests;
 #[cfg(test)]
 mod scrollbar_tests;
