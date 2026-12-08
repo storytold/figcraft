@@ -945,11 +945,17 @@ fn axis_edit(p: &Value, key: &str) -> Result<AxisEdit> {
     }
 }
 
-/// The selected points in the parent's coordinates (what the X/Y fields show).
+/// The selected points (and selected segments' ends) of every edited layer, each in its own
+/// layer's parent's coordinates (what the X/Y fields show), the active layer's first.
 pub fn selected_parent_points(doc: &Document, ve: &VectorEdit) -> Vec<Point> {
-    let Some(net) = network(doc, ve.id) else { return Vec::new() };
-    let t = doc.node(ve.id).map(|n| n.transform).unwrap_or_default();
-    selected_points(net, ve).into_iter().filter_map(|v| net.vertices.get(v)).map(|v| t * v.point()).collect()
+    ve.parts()
+        .into_iter()
+        .flat_map(|part| {
+            let Some(net) = network(doc, part.id) else { return Vec::new() };
+            let t = doc.node(part.id).map(|n| n.transform).unwrap_or_default();
+            points_of(net, &part.vertices, &part.segments).into_iter().filter_map(|v| net.vertices.get(v)).map(|v| t * v.point()).collect()
+        })
+        .collect()
 }
 
 /// Selection bounds' top-left in the parent's coordinates (the `x` and `y` of `vector.edit.bounds`).
@@ -1191,44 +1197,54 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "vector.edit.position",
             "Point position",
-            "{x?, y?}: each a number (every selected point's own coordinate becomes it) or {add: n}, {mul: n} or {div: n} (applied to each selected point's own coordinate); in the parent's coordinates",
+            "{x?, y?}: each a number (every selected point's own coordinate becomes it) or {add: n}, {mul: n} or {div: n} (applied to each selected point's own coordinate); in the parent's coordinates; the selected points of every edited layer",
             true,
             |s, p| {
-                let ve = editing(s)?;
-                let doc = s.doc()?;
                 let (ax, ay) = (axis_edit(p, "x")?, axis_edit(p, "y")?);
-                let t = doc.node(ve.id).map(|n| n.transform).unwrap_or_default();
-                let inv = t.inverse();
-                let net = network(doc, ve.id).ok_or_else(|| bad("vector.edit.position", "select points"))?;
-                let mut moves: Vec<(usize, Vec2)> = Vec::new();
-                for i in selected_points(net, &ve) {
-                    let Some(v) = net.vertices.get(i) else { continue };
-                    let cur = t * v.point();
-                    let target = Point::new(ax.apply(cur.x)?, ay.apply(cur.y)?);
-                    let d = inv * target - v.point();
-                    if !(d.x.is_finite() && d.y.is_finite()) {
-                        return Err(bad("vector.edit.position", "the result is not a number"));
+                let doc = s.doc()?;
+                // Work out every layer's moves before changing any, so a refused value changes nothing.
+                let mut layers: Vec<(NodeId, Vec<(usize, Vec2)>)> = Vec::new();
+                for (id, pts) in point_sets(s, &json!({}), true)? {
+                    let Some(net) = network(doc, id) else { continue };
+                    let t = doc.node(id).map(|n| n.transform).unwrap_or_default();
+                    let inv = t.inverse();
+                    let mut moves: Vec<(usize, Vec2)> = Vec::new();
+                    for i in pts {
+                        let Some(v) = net.vertices.get(i) else { continue };
+                        let cur = t * v.point();
+                        let target = Point::new(ax.apply(cur.x)?, ay.apply(cur.y)?);
+                        let d = inv * target - v.point();
+                        if !(d.x.is_finite() && d.y.is_finite()) {
+                            return Err(bad("vector.edit.position", "the result is not a number"));
+                        }
+                        moves.push((i, d));
                     }
-                    moves.push((i, d));
+                    if !moves.is_empty() {
+                        layers.push((id, moves));
+                    }
                 }
-                if moves.is_empty() {
+                if layers.is_empty() {
                     return Err(bad("vector.edit.position", "select points"));
                 }
-                // Points that all share one offset move as one, so moving every point of a layer
-                // by one offset still carries the regions' paint frames, as a drag of all of them
-                // does. Otherwise no one move covers every point, so each point moves alone.
-                let d0 = moves[0].1;
-                let uniform = moves.iter().all(|(_, d)| (*d - d0).hypot() < 1e-9);
-                edit(s.doc_mut()?, ve.id, |net| {
-                    if uniform {
-                        let all: Vec<usize> = moves.iter().map(|(i, _)| *i).collect();
-                        ops::move_vertices(net, &all, d0);
-                    } else {
-                        for (i, d) in &moves {
-                            ops::move_vertices(net, &[*i], *d);
+                let doc = s.doc_mut()?;
+                for (id, moves) in layers {
+                    // Points of a layer that all share one offset move as one, so moving every
+                    // point of a layer by one offset still carries the regions' paint frames, as a
+                    // drag of all of them does. Otherwise no one move covers every point, so each
+                    // point moves alone.
+                    let d0 = moves[0].1;
+                    let uniform = moves.iter().all(|(_, d)| (*d - d0).hypot() < 1e-9);
+                    edit(doc, id, |net| {
+                        if uniform {
+                            let all: Vec<usize> = moves.iter().map(|(i, _)| *i).collect();
+                            ops::move_vertices(net, &all, d0);
+                        } else {
+                            for (i, d) in &moves {
+                                ops::move_vertices(net, &[*i], *d);
+                            }
                         }
-                    }
-                })?;
+                    })?;
+                }
                 Ok(json!({"ok": true}))
             }
         ),

@@ -1247,7 +1247,7 @@ impl<'a> Ctx<'a> {
         }
         self.rename_props();
         for (id, j) in std::mem::take(&mut self.protos) {
-            let list = self.interactions(j);
+            let list = self.interactions(id, j);
             if let Some(n) = self.doc.node_mut(id) {
                 n.interactions = list;
             }
