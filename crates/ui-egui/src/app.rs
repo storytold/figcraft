@@ -482,6 +482,7 @@ impl FigApp {
         comments::keys(self, &ctx);
         dev_compare::keys(self, &ctx);
         branch_ui::keys(self, &ctx);
+        crate::version_compare::keys(self, &ctx);
         live::dialog_keys(self, &ctx);
         super::shortcuts_panel::keys(self, &ctx);
         dialogs::keys(self, &ctx);

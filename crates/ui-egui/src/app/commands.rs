@@ -226,6 +226,9 @@ impl FigApp {
                     self.ui.versions = Default::default();
                 }
                 "panel.versionHistory" => versions::open(self),
+                "view.versionCompare" => {
+                    self.ui.version_compare = Some(crate::version_compare::CompareView::requested(&r.data));
+                }
                 "view.devCompare" => {
                     self.ui.dev.compare = dev_compare::CompareView::requested(&r.data);
                 }

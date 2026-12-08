@@ -51,7 +51,7 @@ pub use save::{FileSnapshot, file_bytes, file_bytes_at, thumbnail};
 use save::{cancel_saves, color_profile, mark_saved, save, save_as};
 pub use version::MAX_AUTOSAVES;
 pub(crate) use version::{add_version, keep_in_history, read_version, unique_id};
-use version::{autosave, restore_version, save_version, version_index, version_json, version_list};
+use version::{autosave, compare_versions, restore_version, save_version, version_index, version_json, version_list};
 
 /// A new file of `kind` in a tab of its own.
 fn new_file(s: &mut Session, p: &Value, kind: FileKind) -> Result<Value> {
@@ -309,6 +309,13 @@ pub fn specs() -> Vec<CommandSpec> {
                 ds.start_preview(&id, &name, time, doc);
                 Ok(out)
             }
+        ),
+        spec!(
+            "version.compare",
+            "Compare versions",
+            "{from (a version id or index from version.list, or \"current\"), to? (the same; default \"current\": the file as it is now, also while a version is shown), show? (open the compare view in the app)} → {name, from: {id, index, name, description, time, auto?} | null (the current file), to: the same, changed, added, removed, modified, truncated, changes: [{id, name, type, change: added|removed|changed, depth (0: a page), layers, properties?: [{section, property, before, after, text}]}]}  every layer that changed from one version to the other, page by page (read-only: nothing is edited)",
+            false,
+            compare_versions
         ),
         spec!(
             "version.autosave",
