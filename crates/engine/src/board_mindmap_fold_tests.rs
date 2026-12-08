@@ -262,6 +262,43 @@ fn deleting_a_folded_node_keeps_what_was_hidden_by_hand_hidden() {
 }
 
 #[test]
+fn a_duplicated_page_unfolds_its_copy_as_the_original_does() {
+    let mut s = board();
+    let (_, [_, b, _], under, _) = deep_map(&mut s);
+    show(&mut s, under[1], false);
+    fold(&mut s, b, true);
+    let page = id(&s.execute("page.duplicate", &json!({})).unwrap(), "id");
+    let doc = s.doc().unwrap();
+    let on_copy = |doc: &figcraft_doc::Document| -> Vec<NodeId> { doc.nodes().filter(|n| doc.page_of(n.id) == Some(page)).map(|n| n.id).collect() };
+    let copy = on_copy(doc).into_iter().find(|n| folded(&s, *n)).expect("the folded node is copied folded");
+    let kids = |s: &Session| -> Vec<NodeId> {
+        let doc = s.doc().unwrap();
+        let mut v: Vec<NodeId> = doc
+            .nodes()
+            .filter_map(|l| match &l.board {
+                Some(BoardItem::Connector(c)) if c.branch && c.from.node() == Some(copy) => c.to.node(),
+                _ => None,
+            })
+            .collect();
+        v.sort_by(|x, y| bx(s, *x).y0.total_cmp(&bx(s, *y).y0));
+        v
+    };
+    assert_eq!(kids(&s).len(), 3);
+    assert!(kids(&s).iter().all(|k| !visible(&s, *k)), "folded away in the copy too");
+    fold(&mut s, copy, false);
+    let shown: Vec<bool> = kids(&s).iter().map(|k| visible(&s, *k)).collect();
+    assert_eq!(shown.iter().filter(|v| !**v).count(), 1, "only the copy of the one hidden by hand stays hidden: {shown:?}");
+    let lines_shown = s.doc().unwrap().nodes().filter(|l| on_copy(s.doc().unwrap()).contains(&l.id)).all(|l| match &l.board {
+        Some(BoardItem::Connector(c)) if c.branch => l.visible,
+        _ => true,
+    });
+    assert!(lines_shown, "every branch of the copy shows");
+    // The original is unchanged and unfolds the same way.
+    fold(&mut s, b, false);
+    assert!(!visible(&s, under[1]) && visible(&s, under[0]) && visible(&s, under[2]));
+}
+
+#[test]
 fn deleting_the_last_branch_of_a_folded_map_shows_what_it_hid() {
     let mut s = board();
     let (root, [a, b, c], lines) = map(&mut s);

@@ -130,8 +130,10 @@ pub(super) fn sync_folds(doc: &mut Document, before: &Document, bs: &[Branch]) -
     for &id in now.keys() {
         let Some(n) = doc.node(id) else { continue };
         if !was.contains_key(&id) {
-            // Reached by a fold just now: hidden already means hidden by hand.
-            if !n.visible {
+            // Reached by a fold just now: hidden already means hidden by hand. A layer made by this
+            // edit (a copy, a paste) is hidden by the fold it came with, whose own record (copied
+            // with it) says what was hidden by hand.
+            if !n.visible && before.contains(id) {
                 kept.insert(id);
             }
         } else if n.visible && before.node(id).is_some_and(|b| !b.visible) {
