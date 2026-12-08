@@ -395,7 +395,7 @@ fn create_merged(doc: &mut Document, style: Part, area: &BezPath) -> Result<Node
     v.stroke = src.stroke;
     v.effects = src.effects;
     v.opacity = src.opacity;
-    v.blend = if matches!(src.blend, figcraft_color::BlendMode::PassThrough) { figcraft_color::BlendMode::Normal } else { src.blend };
+    v.blend = src.blend;
     // In an auto layout frame the new shape stays over its region instead of joining the flow.
     v.child_layout.absolute = doc.get(parent)?.layout.is_some();
     let index = doc.index_in_parent(style).map(|i| i + 1);
