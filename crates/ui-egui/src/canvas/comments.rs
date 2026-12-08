@@ -49,7 +49,7 @@ pub struct CommentUi {
     /// Scroll the panel to the open thread (after keyboard navigation).
     scroll_to_open: bool,
     /// The thread whose row the pointer is over in the Comments panel (its area shows).
-    panel_hover: Option<u64>,
+    pub(crate) panel_hover: Option<u64>,
 }
 
 impl Default for CommentUi {
@@ -409,25 +409,41 @@ fn box_corners(app: &FigApp, [x0, y0, x1, y1]: [f64; 4]) -> [Pos2; 4] {
     [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| app.to_screen(x, y))
 }
 
-/// The regions that show now: the one a Comment tool drag is marking out, the draft's, and those
-/// of the open thread, the pin under the pointer and the thread under the pointer in the panel.
-fn draw_areas(app: &FigApp, painter: &egui::Painter, hover: Option<Pos2>) {
+/// The regions that show now (screen corners), with the pointer at `hover`: the one a Comment tool
+/// drag is marking out, the draft's, and those of the open thread, the pin under the pointer and
+/// the thread under the pointer in the Comments panel (also when its pin is in a cluster).
+pub(crate) fn shown_areas(app: &FigApp, hover: Option<Pos2>) -> Vec<[Pos2; 4]> {
+    areas_with(app, &spots(app), hover)
+}
+
+/// [`shown_areas`] for the `spots` the canvas draws.
+fn areas_with(app: &FigApp, spots: &[Spot], hover: Option<Pos2>) -> Vec<[Pos2; 4]> {
     let cu = &app.ui.comments;
+    let mut out = Vec::new();
     if let Some(b) = app.session.tool.overlay.comment_area {
-        paint_area(painter, box_corners(app, b));
+        out.push(box_corners(app, b));
     }
     if let (Some((x, y, _)), Some([w, h])) = (&cu.draft, cu.draft_area) {
-        paint_area(painter, box_corners(app, [*x, *y, x + w, y + h]));
+        out.push(box_corners(app, [*x, *y, x + w, y + h]));
     }
-    let panel = cu.panel_hover.filter(|_| app.session.tool.tool == ToolId::Comment);
-    for spot in spots(app) {
+    let mut shown = Vec::new();
+    for spot in spots {
         if let Spot::One(p) = spot
             && let Some(q) = p.area
-            && (cu.open == Some(p.id) || panel == Some(p.id) || hover.is_some_and(|h| pin_rect(p.at).contains(h)))
+            && (cu.open == Some(p.id) || hover.is_some_and(|h| pin_rect(p.at).contains(h)))
         {
-            paint_area(painter, q);
+            out.push(q);
+            shown.push(p.id);
         }
     }
+    // The panel's row is the thread itself, wherever its pin is drawn.
+    if let Some(id) = cu.panel_hover.filter(|i| app.session.tool.tool == ToolId::Comment && !shown.contains(i))
+        && let Ok(ds) = app.session.ds()
+        && let Some(q) = ds.doc.comment(id).filter(|c| c.page == ds.page).and_then(|c| c.area_corners(&ds.doc))
+    {
+        out.push(q.map(|p| app.to_screen(p.x, p.y)));
+    }
+    out
 }
 
 /// Draw the pins, clusters and the draft pin.
@@ -437,8 +453,11 @@ pub fn draw(app: &FigApp, painter: &egui::Painter) {
     }
     let hover = painter.ctx().input(|i| i.pointer.hover_pos());
     let hot = |r: Rect| hover.is_some_and(|h| r.contains(h));
-    draw_areas(app, painter, hover);
-    for spot in spots(app) {
+    let spots = spots(app);
+    for q in areas_with(app, &spots, hover) {
+        paint_area(painter, q);
+    }
+    for spot in spots {
         match spot {
             Spot::One(p) => {
                 let r = pin_rect(p.at);

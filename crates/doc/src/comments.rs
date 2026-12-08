@@ -92,10 +92,12 @@ pub struct Comment {
     pub y: f64,
     #[serde(default)]
     pub anchor: Option<NodeId>,
-    /// An area comment: the width and height of the region it is about, whose top-left corner is
-    /// the pin's point (in the same space as `x` and `y`). `None`: a comment on a point.
+    /// An area comment: the region it is about, a parallelogram with a corner at the pin, given as
+    /// its two edges from the pin (`[ux, uy, vx, vy]`) in the same space as `x` and `y`. On a page,
+    /// or in an anchor that isn't turned or scaled, that is `[width, 0, 0, height]`; in a turned
+    /// anchor the edges keep the region where it was drawn on the page. `None`: a comment on a point.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub area: Option<[f64; 2]>,
+    pub area: Option<[f64; 4]>,
     /// The message that starts the thread (its fields sit on the comment itself in the file).
     #[serde(flatten)]
     pub first: Message,
@@ -121,16 +123,29 @@ impl Comment {
         (self.x, self.y)
     }
 
-    /// An area comment's region on its page: its four corners clockwise from the pin's (the
-    /// anchor's rotation turns it with the anchor). `None` for a comment on a point.
+    /// An area comment's region on its page: its four corners in order from the pin's (it turns
+    /// and moves with its anchor). `None` for a comment on a point.
     pub fn area_corners(&self, doc: &Document) -> Option<[crate::geom::Point; 4]> {
-        let [w, h] = self.area?;
-        let t = match self.anchor.filter(|a| doc.node(*a).is_some()) {
-            Some(a) => doc.world_transform(a),
-            None => crate::geom::Affine::IDENTITY,
-        };
+        let [ux, uy, vx, vy] = self.area?;
+        let t = anchor_transform(doc, self.anchor);
         let (x, y) = (self.x, self.y);
-        Some([(x, y), (x + w, y), (x + w, y + h), (x, y + h)].map(|(px, py)| t * crate::geom::Point::new(px, py)))
+        Some([(x, y), (x + ux, y + uy), (x + ux + vx, y + uy + vy), (x + vx, y + vy)].map(|(px, py)| t * crate::geom::Point::new(px, py)))
+    }
+
+    /// Put the pin and the region on `anchor` (None: the page) where `corners` (page points, from
+    /// the pin's, as [`Self::area_corners`] gives them) are, so the region keeps its place and
+    /// shape on the page whatever the anchor's rotation or scale. The anchor is set too.
+    pub fn place_area(&mut self, doc: &Document, anchor: Option<NodeId>, corners: [crate::geom::Point; 4]) {
+        let inv = anchor_transform(doc, anchor).inverse();
+        let [p, u, _, v] = corners.map(|c| inv * c);
+        (self.x, self.y, self.anchor) = (p.x, p.y, anchor);
+        self.area = Some([u.x - p.x, u.y - p.y, v.x - p.x, v.y - p.y]);
+    }
+
+    /// An area comment's region size on its page: the lengths of its edges from the pin.
+    pub fn area_size(&self, doc: &Document) -> Option<(f64, f64)> {
+        let [p, u, _, v] = self.area_corners(doc)?;
+        Some(((u - p).hypot(), (v - p).hypot()))
     }
 
     /// The page box an area comment's region covers (`None` for a comment on a point).
@@ -217,6 +232,14 @@ impl Comment {
     /// A new message from `user`: the thread is unread for everyone else.
     pub fn touched_by(&mut self, user: &str) {
         self.read_by = Some(vec![user.to_string()]);
+    }
+}
+
+/// The page transform of a comment's anchor (the identity for none, or one that is gone).
+fn anchor_transform(doc: &Document, anchor: Option<NodeId>) -> crate::geom::Affine {
+    match anchor.filter(|a| doc.node(*a).is_some()) {
+        Some(a) => doc.world_transform(a),
+        None => crate::geom::Affine::IDENTITY,
     }
 }
 

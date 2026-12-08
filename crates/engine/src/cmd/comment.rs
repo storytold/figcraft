@@ -235,6 +235,10 @@ pub fn follow_anchors(doc: &mut Document, before: &Document) {
             let parent = before.ancestors(a).into_iter().find(|p| doc.node(*p).is_some_and(|n| !n.is_page()) && doc.page_of(*p) == Some(c.page));
             let (x, y) = local(doc, parent, pt.x, pt.y);
             (next.x, next.y, next.anchor) = (x, y, parent);
+            // An area stays where it was on the page, in the parent's space.
+            if let Some(q) = c.area_corners(before) {
+                next.place_area(doc, parent, q);
+            }
         }
         moves.push((i, next));
     }
@@ -441,9 +445,13 @@ fn message_json(m: &Message, people: &[&str], user: &str, legacy_user: Option<&s
     })
 }
 
-/// An area comment's region size as JSON (`{width, height}`), or null for a comment on a point.
-fn area_json(c: &Comment) -> Value {
-    c.area.map_or(Value::Null, |[w, h]| json!({"width": w, "height": h}))
+/// An area comment's region on its page as JSON (`{width, height, corners}`: its edge lengths
+/// from the pin and its four corners from the pin's, page units), or null for a comment on a point.
+fn area_json(doc: &Document, c: &Comment) -> Value {
+    match (c.area_size(doc), c.area_corners(doc)) {
+        (Some((w, h)), Some(q)) => json!({"width": w, "height": h, "corners": q.map(|p| [p.x, p.y])}),
+        _ => Value::Null,
+    }
 }
 
 /// The size of the region `comment.add` is given (`width` and `height`, both or neither), or none.
@@ -468,7 +476,7 @@ pub fn comment_json(doc: &Document, c: &Comment, user: &str, people: &[&str], le
     let mut v = message_json(&c.first, people, user, legacy_user);
     let extra = json!({
         "id": c.id, "page": c.page, "pageName": doc.node(c.page).map(|n| n.name.as_str()),
-        "x": x, "y": y, "anchor": c.anchor, "area": area_json(c),
+        "x": x, "y": y, "anchor": c.anchor, "area": area_json(doc, c),
         "frame": frame, "frameName": frame.and_then(|f| doc.node(f)).map(|n| n.name.as_str()),
         "resolved": c.resolved, "unread": c.is_unread(user), "link": link(c.id),
         "replies": c.replies.iter().map(|m| message_json(m, people, user, legacy_user)).collect::<Vec<_>>(),
@@ -501,7 +509,7 @@ fn comment_brief_json(doc: &Document, c: &Comment, user: &str, people: &[&str], 
     json!({
         "id": c.id, "page": c.page,
         "pageName": doc.node(c.page).map(|n| clip_chars(&n.name, 80)),
-        "x": x, "y": y, "anchor": c.anchor, "area": area_json(c),
+        "x": x, "y": y, "anchor": c.anchor, "area": area_json(doc, c),
         "frame": frame, "frameName": frame.and_then(|f| doc.node(f)).map(|n| clip_chars(&n.name, 80)),
         "resolved": c.resolved, "unread": c.is_unread(user), "link": link(c.id),
         "author": clip_chars(&c.first.author, 80), "agent": c.first.agent, "preview": clip_chars(&c.first.text, 160),
@@ -621,7 +629,7 @@ fn thread_section(doc: &Document, c: &Comment, room: usize) -> (String, bool) {
         let _ = writeln!(section, "- Anchor: page point");
     }
     let _ = writeln!(section, "- Point: x {x:.1}, y {y:.1} (page units)");
-    if let Some([w, h]) = c.area {
+    if let Some((w, h)) = c.area_size(doc) {
         let _ = writeln!(section, "- Area: {w:.1} × {h:.1} from the point (the region the comment is about)");
     }
     let _ = writeln!(section, "- Author: {}", single_line(&c.first.author));
@@ -737,17 +745,23 @@ pub fn specs() -> Vec<CommandSpec> {
                 let anchor = anchor_at(doc, page, ax, ay, get(p, "anchor"), id(p, "within"));
                 let (lx, ly) = local(doc, anchor, x, y);
                 let mut c = Comment {
-                    id: s.doc_mut()?.new_comment_id(),
+                    id: 0,
                     page,
                     x: lx,
                     y: ly,
                     anchor,
-                    area,
+                    area: None,
                     first: new_message(s, who.clone(), text),
                     resolved: false,
                     replies: Vec::new(),
                     read_by: None,
                 };
+                // The region drawn on the page, kept there in the anchor's own space.
+                if let Some([w, h]) = area {
+                    let pt = geom::Point::new;
+                    c.place_area(doc, anchor, [pt(x, y), pt(x + w, y), pt(x + w, y + h), pt(x, y + h)]);
+                }
+                c.id = s.doc_mut()?.new_comment_id();
                 c.touched_by(&who);
                 let id = c.id;
                 s.doc_mut()?.comments.push(c);
@@ -827,8 +841,19 @@ pub fn specs() -> Vec<CommandSpec> {
                 let page = doc.comment(id).map(|c| c.page).ok_or_else(|| bad("comment.move", "no comment"))?;
                 let anchor = anchor_at(doc, page, x, y, Some(get(p, "anchor").unwrap_or(&Value::Bool(true))), None);
                 let (lx, ly) = local(doc, anchor, x, y);
+                // An area goes along with its pin, keeping its shape on the page on the new anchor.
+                let mut moved = doc.comment(id).cloned().ok_or_else(|| bad("comment.move", "no comment"))?;
+                let corners = moved.area_corners(doc).map(|q| {
+                    let (px, py) = moved.position(doc);
+                    let d = geom::Vec2::new(x - px, y - py);
+                    q.map(|c| c + d)
+                });
+                (moved.x, moved.y, moved.anchor) = (lx, ly, anchor);
+                if let Some(q) = corners {
+                    moved.place_area(doc, anchor, q);
+                }
                 if let Some(c) = s.doc_mut()?.comment_mut(id) {
-                    (c.x, c.y, c.anchor) = (lx, ly, anchor);
+                    *c = moved;
                 }
                 ok()
             }

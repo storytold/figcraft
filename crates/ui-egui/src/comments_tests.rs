@@ -207,6 +207,27 @@ fn a_comment_tool_drag_posts_an_area_comment_and_a_click_a_point_one() {
 }
 
 #[test]
+fn hovering_a_panel_row_shows_its_area_when_its_pin_is_in_a_cluster() {
+    let mut s = Session::new();
+    // Two area comments whose pins sit a few points apart: they draw as one cluster.
+    let area = |s: &mut Session, x: f64, text: &str| {
+        s.execute("comment.add", &json!({"x": x, "y": 100, "width": 120, "height": 80, "text": text})).unwrap()["id"].as_u64().unwrap()
+    };
+    let a = area(&mut s, 100.0, "First");
+    area(&mut s, 104.0, "Second");
+    let mut u = Ui::new(s);
+    u.run("view.set", json!({"zoom": 1, "cx": 150, "cy": 150}));
+    u.app.run("tool.set", json!({"tool": "comment"}));
+    u.frame(vec![]);
+    assert!(crate::comments::shown_areas(&u.app, None).is_empty(), "no region shows unasked");
+    u.app.ui.comments.panel_hover = Some(a);
+    let shown = crate::comments::shown_areas(&u.app, None);
+    assert_eq!(shown.len(), 1, "the hovered row's region shows: {shown:?}");
+    let first = shown[0][0];
+    assert!(first.distance(u.app.to_screen(100.0, 100.0)) < 0.5 && shown[0][2].distance(u.app.to_screen(220.0, 180.0)) < 0.5, "{shown:?}");
+}
+
+#[test]
 fn shift_c_hides_the_pins_and_escape_closes_a_thread() {
     let mut s = Session::new();
     let c = add(&mut s, 100.0, 100.0, "Hello", "Sam");

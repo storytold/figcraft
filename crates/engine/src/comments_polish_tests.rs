@@ -570,6 +570,44 @@ fn comment_tool_click_asks_for_a_point_and_drag_for_an_area() {
     assert!(last(&s).unwrap().get("width").is_none());
 }
 
+/// Whether two regions' corners (page points, from the pin's) are the same.
+fn same_corners(a: [figcraft_doc::geom::Point; 4], b: [figcraft_doc::geom::Point; 4]) -> bool {
+    a.iter().zip(b.iter()).all(|(p, q)| (*p - *q).hypot() < 1e-6)
+}
+
+#[test]
+fn an_area_keeps_its_place_on_turned_frames_when_posted_moved_and_reanchored() {
+    use figcraft_doc::geom::{Point, Vec2};
+    let mut s = Session::new();
+    let turned = frame(&mut s, 0.0, 0.0, "Turned");
+    s.execute("node.set", &json!({"id": turned, "props": {"rotation": 30}})).unwrap();
+    let other = frame(&mut s, 600.0, 0.0, "Other");
+    s.execute("node.set", &json!({"id": other, "props": {"rotation": -45}})).unwrap();
+    // Somewhere well inside the turned frame, found from its own space.
+    let mid = s.doc().unwrap().world_transform(turned) * Point::new(100.0, 100.0);
+    let (x, y, w, h) = (mid.x - 30.0, mid.y - 20.0, 60.0, 40.0);
+    let drawn = [Point::new(x, y), Point::new(x + w, y), Point::new(x + w, y + h), Point::new(x, y + h)];
+    let id =
+        s.execute("comment.add", &json!({"x": x, "y": y, "width": w, "height": h, "text": "Here", "anchor": true})).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(comment(&s, id).anchor, Some(turned));
+    let at = |s: &Session| comment(s, id).area_corners(s.doc().unwrap()).unwrap();
+    assert!(same_corners(at(&s), drawn), "posted where it was drawn: {:?}", at(&s));
+    let listed = s.execute("comment.list", &json!({})).unwrap();
+    let size = &listed["comments"][0]["area"];
+    assert!((size["width"].as_f64().unwrap() - w).abs() < 1e-6 && (size["height"].as_f64().unwrap() - h).abs() < 1e-6, "{size}");
+    // Moved onto a frame turned the other way, the region goes along with the pin unchanged.
+    let to = s.doc().unwrap().world_transform(other) * Point::new(100.0, 100.0);
+    s.execute("comment.move", &json!({"id": id, "x": to.x, "y": to.y})).unwrap();
+    assert_eq!(comment(&s, id).anchor, Some(other));
+    let d = Vec2::new(to.x - x, to.y - y);
+    assert!(same_corners(at(&s), drawn.map(|p| p + d)), "moved as previewed: {:?}", at(&s));
+    // Its frame deleted, it stays where it was on the page.
+    let before = at(&s);
+    s.execute("edit.delete", &json!({"ids": [other]})).unwrap();
+    assert_eq!(comment(&s, id).anchor, None);
+    assert!(same_corners(at(&s), before), "kept in place: {:?}", at(&s));
+}
+
 #[test]
 fn area_comments_follow_their_frame_and_keep_the_thread_workflow() {
     let mut s = Session::new();
