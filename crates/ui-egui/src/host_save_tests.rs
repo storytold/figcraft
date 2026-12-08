@@ -80,6 +80,9 @@ impl Services for Confirming {
         self.documents.borrow_mut().push((name.to_string(), file));
         crate::Delivery::Pending
     }
+    fn host_file(&self) -> Option<String> {
+        Some("client.figcraft".into())
+    }
 }
 
 type Documents = std::rc::Rc<std::cell::RefCell<Vec<(String, figcraft_engine::cmd::file::FileSnapshot)>>>;
@@ -161,4 +164,84 @@ fn a_host_confirmed_save_says_when_its_font_record_may_be_incomplete() {
     let (name, file) = documents.borrow_mut().remove(0);
     app.document_stored(&name, file);
     assert!(toast(&app).starts_with("Saved Original.figcraft. Some fonts may be missing"), "{}", toast(&app));
+}
+
+/// `file.save` with no `path` sent over the control channel, as a page host's script sends it.
+fn control_save(app: &mut FigApp, params: serde_json::Value) -> Result<serde_json::Value, String> {
+    crate::control::handle(app, &egui::Context::default(), "engine.execute", &json!({"command": "file.save", "params": params}))
+}
+
+/// #3195: a programmatic Save of the document the host opened hands it to the host as the user's
+/// Save does, instead of asking for a path no browser has.
+#[test]
+fn a_programmatic_save_hands_the_host_opened_document_to_the_host() {
+    let (mut app, got) = app(Some("client.figcraft"));
+    app.session.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    let r = control_save(&mut app, json!({})).unwrap();
+    assert_eq!(got.lock().unwrap().as_slice(), ["client.figcraft"]);
+    assert_eq!(r["name"], "client.figcraft");
+    assert_eq!(r["saved"], true);
+    assert!(r.get("data").is_none(), "the file's bytes went to the host, not back to the caller");
+    assert!(!app.session.ds().unwrap().is_dirty());
+}
+
+#[test]
+fn a_programmatic_save_the_host_must_confirm_is_pending() {
+    let (mut app, documents, downloads) = confirming();
+    let r = control_save(&mut app, json!({})).unwrap();
+    assert_eq!((r["saved"].clone(), r["pending"].clone()), (json!(false), json!(true)));
+    assert_eq!(documents.borrow().len(), 1);
+    assert_eq!(documents.borrow()[0].0, "client.figcraft");
+    assert!(downloads.lock().unwrap().is_empty());
+    assert!(app.session.ds().unwrap().is_dirty(), "nothing is saved until the host says so");
+    let (name, file) = documents.borrow_mut().remove(0);
+    app.document_stored(&name, file);
+    assert!(!app.session.ds().unwrap().is_dirty());
+}
+
+/// A host that takes no file.
+struct Refusing;
+
+impl Services for Refusing {
+    fn downloads(&self) -> bool {
+        true
+    }
+    fn host_file(&self) -> Option<String> {
+        Some("client.figcraft".into())
+    }
+}
+
+#[test]
+fn a_programmatic_save_the_host_did_not_take_says_so() {
+    let mut app = FigApp::new(Session::empty(), Box::new(Refusing));
+    app.session.execute("file.new", &json!({"name": "Original"})).unwrap();
+    app.session.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    let error = control_save(&mut app, json!({})).unwrap_err();
+    assert!(error.contains("client.figcraft") && error.contains("wasn't saved"), "{error}");
+    assert!(app.session.ds().unwrap().is_dirty());
+}
+
+#[test]
+fn without_a_host_file_a_programmatic_save_still_needs_a_path() {
+    for file in [None, Some("export.fig")] {
+        let (mut app, got) = app(file);
+        let error = control_save(&mut app, json!({})).unwrap_err();
+        assert!(error.contains("no path yet"), "{file:?}: {error}");
+        assert!(got.lock().unwrap().is_empty(), "{file:?}");
+    }
+}
+
+#[test]
+fn a_programmatic_save_of_another_tab_is_not_the_host_file() {
+    let (mut app, got) = app(Some("client.figcraft"));
+    let first = app.session.ds().unwrap().uid;
+    app.session.execute("file.new", &json!({"name": "Second"})).unwrap();
+    let r = crate::control::handle(
+        &mut app,
+        &egui::Context::default(),
+        "engine.execute",
+        &json!({"command": "file.save", "params": {}, "document": first}),
+    );
+    assert!(r.is_err(), "{r:?}");
+    assert!(got.lock().unwrap().is_empty());
 }

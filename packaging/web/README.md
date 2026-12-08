@@ -180,7 +180,11 @@ unsaved changes. Two opt-in transports carry the same messages:
 Files reach the page through the app's download service, the path this web build saves by: Save As
 (and a Save of a document with no file yet), the `.fig` copy, the export panel and its dialog,
 Export frames as PDF, plugin output and the variables export (Variables panel ▸ Export…). In host
-mode each arrives as `figcraft:save` instead of a download.
+mode each arrives as `figcraft:save` instead of a download. With `control` on as well
+(`window.figcraft`, see `docs/control-protocol.md`), a script's `figcraft.execute("file.save")` with
+no `path` saves a document the page opened as the user's Save does: `figcraft:save` under the page's file name, answered with the save's `name` and
+`saved` (`pending: true` while a confirmed save waits for the page), or an error when it wasn't
+handed over.
 
 In host mode the app starts with no document (the home screen), so the page sends the file to edit
 and guards leaving the page while changes are unsaved. `&author=` on the URL names the user for
