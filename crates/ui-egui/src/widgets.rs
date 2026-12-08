@@ -189,26 +189,45 @@ fn screens_id() -> Id {
     Id::unique("scrub_wrap_screens")
 }
 
-/// The screens there are (`[x, y, width, height]` in screen points, as the app looks them up)
-/// for this frame's scrubs to wrap the pointer on (desktop); with none (the browser, headless)
-/// nothing wraps.
+/// The screens there are for the scrubs to wrap the pointer on (desktop), from `screens`
+/// (`[x, y, width, height]`, as the app looks them up: in the main window's points); with none
+/// (the browser, headless) nothing wraps. Kept in pixels, so each window measures them with its
+/// own scale (a window on a screen of another scale than the main one's); only the main window's
+/// frame sets them, its scale being the one they were measured with.
 pub(crate) fn set_screens(ctx: &egui::Context, screens: &[[f32; 4]]) {
+    if ctx.viewport_id() != egui::ViewportId::ROOT {
+        return;
+    }
+    let ppp = ctx.pixels_per_point();
     let rects: Vec<Rect> = screens
         .iter()
-        .map(|&[x, y, w, h]| Rect::from_min_size(pos2(x, y), vec2(w, h)))
-        .filter(|r| r.is_finite() && r.width() > 2.0 * WRAP_LAND && r.height() > 2.0 * WRAP_LAND)
+        .map(|&[x, y, w, h]| Rect::from_min_size(pos2(x * ppp, y * ppp), vec2(w * ppp, h * ppp)))
+        .filter(|r| r.is_finite() && r.width() > 0.0 && r.height() > 0.0)
         .collect();
     if ctx.data(|d| d.get_temp::<Vec<Rect>>(screens_id())).as_ref() != Some(&rects) {
         ctx.data_mut(|d| d.insert_temp(screens_id(), rects));
     }
 }
 
-/// The screen of `screens` (screen points) that the pointer at `at` (in the window whose inside
-/// is `inner`, screen points) is on, in the window's points: the one it is in, else the one the
-/// window's middle is in. None when there is no such screen.
-pub(crate) fn screen_of(screens: &[Rect], inner: Rect, at: egui::Pos2) -> Option<Rect> {
-    let on = |p: egui::Pos2| screens.iter().find(|s| s.contains(p)).copied();
-    on(at + inner.min.to_vec2()).or_else(|| on(inner.center())).map(|s| s.translate(-inner.min.to_vec2()))
+/// The screens the scrubs wrap the pointer on, in pixels ([`set_screens`]).
+pub(crate) fn screens(ctx: &egui::Context) -> Vec<Rect> {
+    ctx.data(|d| d.get_temp(screens_id())).unwrap_or_default()
+}
+
+/// The screen of `screens` (pixels) that the pointer at `at` (in the window whose inside is
+/// `inner`, both in that window's points at `ppp` pixels a point) is on, in the window's points:
+/// the one it is in, else the one the window's middle is in. None when there is no such screen
+/// (or it is too small to wrap on).
+pub(crate) fn screen_of(screens: &[Rect], ppp: f32, inner: Rect, at: egui::Pos2) -> Option<Rect> {
+    if !(ppp.is_finite() && ppp > 0.0) {
+        return None;
+    }
+    let points = |s: &Rect| Rect::from_min_max(pos2(s.min.x / ppp, s.min.y / ppp), pos2(s.max.x / ppp, s.max.y / ppp));
+    let on = |p: egui::Pos2| screens.iter().map(points).find(|s| s.contains(p));
+    on(at + inner.min.to_vec2())
+        .or_else(|| on(inner.center()))
+        .filter(|s| s.width() > 2.0 * WRAP_LAND && s.height() > 2.0 * WRAP_LAND)
+        .map(|s| s.translate(-inner.min.to_vec2()))
 }
 
 /// Where the pointer at `at`, moving by `dir`, is wrapped to on `screen`: to the opposite side
@@ -228,12 +247,14 @@ pub(crate) fn wrap_target(screen: Rect, at: egui::Pos2, dir: egui::Vec2) -> Opti
 }
 
 /// A jump of the pointer a scrub asked for: from `from` to `to` (window points), asked at `asked`
-/// (seconds). An axis it has landed on has `from` equal to `to`.
+/// (seconds); `gone`: the pointer has left the window since. An axis it has landed on has `from`
+/// equal to `to`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Jump {
     pub from: egui::Pos2,
     pub to: egui::Pos2,
     pub asked: f64,
+    pub gone: bool,
 }
 
 /// A frame of a scrub that asked for `jump`, the pointer now at `at` (None: not in the window),
@@ -241,23 +262,30 @@ pub(crate) struct Jump {
 /// of the hand, how far the jump moved the pointer on the axes it landed on this frame, and what
 /// of the jump is still to land.
 ///
-/// An axis has landed once the pointer is nearer where it was sent than where it was, so no move
-/// of the hand is taken for the jump; the move it lands with is the jump and the hand's (none of
-/// the hand's where egui saw no continuous move). A jump that hasn't landed within [`WRAP_WAIT`]
-/// (the platform didn't move the pointer) is given up.
+/// An axis has landed when the pointer is nearer where it was sent than where it was and got
+/// there in one go: this frame's move has the jump in it (more than half of it, which no hand
+/// moves in a frame), or the pointer left the window and came back (no continuous move to tell
+/// by). So a hand that moves back past the middle after a jump that never happened isn't taken
+/// for it. The move it lands with is the jump and the hand's (none of the hand's where egui saw no
+/// continuous move). A jump that hasn't landed within [`WRAP_WAIT`] (the platform didn't move the
+/// pointer) is given up, and no move after that is taken for it.
 pub(crate) fn land(jump: Option<Jump>, at: Option<egui::Pos2>, delta: egui::Vec2, now: f64) -> (egui::Vec2, egui::Vec2, Option<Jump>) {
-    let Some(mut jump) = jump else { return (delta, egui::Vec2::ZERO, None) };
+    let Some(mut jump) = jump.filter(|j| now - j.asked < WRAP_WAIT) else { return (delta, egui::Vec2::ZERO, None) };
     let (mut hand, mut landed) = (delta, egui::Vec2::ZERO);
+    let Some(at) = at else {
+        jump.gone = true;
+        return (hand, landed, Some(jump));
+    };
     for a in 0..2 {
         let j = jump.to[a] - jump.from[a];
-        if j != 0.0 && at.is_some_and(|p| (p[a] - jump.to[a]).abs() < (p[a] - jump.from[a]).abs()) {
+        let in_move = (delta[a] - j).abs() < delta[a].abs();
+        if j != 0.0 && (at[a] - jump.to[a]).abs() < (at[a] - jump.from[a]).abs() && (in_move || jump.gone) {
             landed[a] = j;
-            hand[a] = if (delta[a] - j).abs() < delta[a].abs() { delta[a] - j } else { 0.0 };
+            hand[a] = if in_move { delta[a] - j } else { 0.0 };
             jump.from[a] = jump.to[a];
         }
     }
-    let waiting = jump.from != jump.to && now - jump.asked < WRAP_WAIT;
-    (hand, landed, waiting.then_some(jump))
+    (hand, landed, (jump.from != jump.to).then_some(jump))
 }
 
 /// The shared label-scrub gesture, including changing modifier rates and raw edge motion.
@@ -282,7 +310,7 @@ fn scrub_mixed(ui: &Ui, id: Id, response: &Response, value: Option<f64>, step: f
         // has been moved by the jumps that landed, and a jump asked for that hasn't yet.
         let wrap_id = id.with("scrub_wrap");
         let (mut offset, pending): (egui::Vec2, Option<Jump>) = ui.data(|d| d.get_temp(wrap_id)).filter(|_| !began).unwrap_or_default();
-        let screens = ui.data(|d| d.get_temp::<Vec<Rect>>(screens_id())).unwrap_or_default();
+        let screens = screens(ui.ctx());
         let (dx, rise, shift, alt, pending, wrap, now) = ui.input(|i| {
             let p = &i.pointer;
             // The move of the hand this frame: a jump of the pointer to the other side is no move.
@@ -307,7 +335,7 @@ fn scrub_mixed(ui: &Ui, id: Id, response: &Response, value: Option<f64>, step: f
             let wrap = (!cfg!(target_arch = "wasm32") && still.is_none() && !began)
                 .then(|| {
                     let (inner, at) = (i.viewport().inner_rect?, p.hover_pos()?);
-                    wrap_target(screen_of(&screens, inner, at)?, at, dir).map(|to| (at, to))
+                    wrap_target(screen_of(&screens, i.pixels_per_point, inner, at)?, at, dir).map(|to| (at, to))
                 })
                 .flatten();
             (f64::from(dx), rise, i.modifiers.shift, i.modifiers.alt && fine_on_alt, still, wrap, i.time)
@@ -315,7 +343,7 @@ fn scrub_mixed(ui: &Ui, id: Id, response: &Response, value: Option<f64>, step: f
         let pending = match wrap {
             Some((from, to)) if response.dragged() => {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::CursorPosition(to));
-                Some(Jump { from, to, asked: now })
+                Some(Jump { from, to, asked: now, gone: false })
             }
             _ => pending,
         };

@@ -422,33 +422,67 @@ fn a_scrubbed_pointer_wraps_at_the_screen_edge_it_moves_towards() {
     ];
     let inner = Rect::from_min_size(pos2(2000.0, 100.0), vec2(1440.0, 900.0));
     let window = |r: Rect| Some(r.translate(-inner.min.to_vec2()));
-    assert_eq!(screen_of(&screens, inner, pos2(10.0, 10.0)), window(screens[1]));
-    assert_eq!(screen_of(&screens, inner, pos2(-100.0, 10.0)), window(screens[0]), "the part of the window on the left screen");
-    assert_eq!(screen_of(&screens, inner, pos2(-1500.0, -150.0)), window(screens[2]));
-    assert_eq!(screen_of(&screens, inner, pos2(-2500.0, 2000.0)), window(screens[1]), "on none: the window's own");
-    assert_eq!(screen_of(&[], inner, pos2(10.0, 10.0)), None, "no screens known: no wrap");
+    assert_eq!(screen_of(&screens, 1.0, inner, pos2(10.0, 10.0)), window(screens[1]));
+    assert_eq!(screen_of(&screens, 1.0, inner, pos2(-100.0, 10.0)), window(screens[0]), "the part of the window on the left screen");
+    assert_eq!(screen_of(&screens, 1.0, inner, pos2(-1500.0, -150.0)), window(screens[2]));
+    assert_eq!(screen_of(&screens, 1.0, inner, pos2(-2500.0, 2000.0)), window(screens[1]), "on none: the window's own");
+    assert_eq!(screen_of(&[], 1.0, inner, pos2(10.0, 10.0)), None, "no screens known: no wrap");
     let at_right = pos2(4479.0, 300.0) - inner.min.to_vec2();
     assert_eq!(wrap_target(window(screens[1]).unwrap(), at_right, vec2(5.0, 0.0)), Some(pos2(1926.0 - 2000.0, 200.0)));
+    // Screens of different scales (pixels): a 1x 1920 x 1080 one and a 2x 3840 x 2160 one to its
+    // right. A window on the second, at 2 pixels a point, its inside at (1000, 50) points, sees
+    // that screen from 960 to 2880 points across, 1080 down.
+    let px = [Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0)), Rect::from_min_size(pos2(1920.0, 0.0), vec2(3840.0, 2160.0))];
+    let inner2 = Rect::from_min_size(pos2(1000.0, 50.0), vec2(1440.0, 900.0));
+    let on2 = Rect::from_min_max(pos2(-40.0, -50.0), pos2(1880.0, 1030.0));
+    assert_eq!(screen_of(&px, 2.0, inner2, pos2(100.0, 100.0)), Some(on2));
+    assert_eq!(wrap_target(on2, pos2(1879.0, 100.0), vec2(5.0, 0.0)), Some(pos2(-34.0, 100.0)), "the screen's own left edge");
+    assert_eq!(screen_of(&px, 0.0, inner2, pos2(100.0, 100.0)), None);
     // (the pointer now, its move, the time) → (the hand's move, the jump landed, still to land)
-    let jump = Jump { from: pos2(1438.0, 300.0), to: pos2(6.0, 300.0), asked: 1.0 };
+    let jump = Jump { from: pos2(1438.0, 300.0), to: pos2(6.0, 300.0), asked: 1.0, gone: false };
+    let gone = Jump { gone: true, ..jump };
     let none = Vec2::ZERO;
-    for (at, delta, now, want) in [
-        (Some(pos2(16.0, 300.0)), vec2(-1422.0, 0.0), 1.02, (vec2(10.0, 0.0), vec2(-1432.0, 0.0), None)),
+    for (jump, at, delta, now, want) in [
+        (jump, Some(pos2(16.0, 300.0)), vec2(-1422.0, 0.0), 1.02, (vec2(10.0, 0.0), vec2(-1432.0, 0.0), None)),
         // An ordinary move, even a quick one, isn't the jump.
-        (Some(pos2(1430.0, 300.0)), vec2(-8.0, 0.0), 1.02, (vec2(-8.0, 0.0), none, Some(jump))),
-        (Some(pos2(938.0, 300.0)), vec2(-500.0, 0.0), 1.02, (vec2(-500.0, 0.0), none, Some(jump))),
-        // Landed where egui saw no continuous move (the pointer came back into the window there).
-        (Some(pos2(16.0, 300.0)), none, 1.02, (none, vec2(-1432.0, 0.0), None)),
-        // Out of the window: still waiting; never landed: given up.
-        (None, none, 1.02, (none, none, Some(jump))),
-        (Some(pos2(1438.0, 302.0)), vec2(0.0, 2.0), 1.0 + WRAP_WAIT, (vec2(0.0, 2.0), none, None)),
+        (jump, Some(pos2(1430.0, 300.0)), vec2(-8.0, 0.0), 1.02, (vec2(-8.0, 0.0), none, Some(jump))),
+        (jump, Some(pos2(938.0, 300.0)), vec2(-500.0, 0.0), 1.02, (vec2(-500.0, 0.0), none, Some(jump))),
+        // Nor is one past the middle, after a jump that never happened, nor no move there.
+        (jump, Some(pos2(700.0, 300.0)), vec2(-40.0, 0.0), 1.2, (vec2(-40.0, 0.0), none, Some(jump))),
+        (jump, Some(pos2(700.0, 300.0)), vec2(0.0, 3.0), 1.2, (vec2(0.0, 3.0), none, Some(jump))),
+        // Out of the window: still waiting; back in where it was sent (egui sees no continuous move): landed.
+        (jump, None, none, 1.02, (none, none, Some(gone))),
+        (gone, Some(pos2(16.0, 300.0)), none, 1.02, (none, vec2(-1432.0, 0.0), None)),
+        (gone, Some(pos2(1430.0, 300.0)), none, 1.02, (none, none, Some(gone))),
+        // Not landed in time: given up, and a move that would have landed it is the hand's.
+        (jump, Some(pos2(1438.0, 302.0)), vec2(0.0, 2.0), 1.0 + WRAP_WAIT, (vec2(0.0, 2.0), none, None)),
+        (jump, Some(pos2(16.0, 300.0)), vec2(-1422.0, 0.0), 1.0 + WRAP_WAIT, (vec2(-1422.0, 0.0), none, None)),
     ] {
-        assert_eq!(land(Some(jump), at, delta, now), want, "at {at:?} moved {delta:?} at {now}");
+        assert_eq!(land(Some(jump), at, delta, now), want, "{jump:?}: at {at:?} moved {delta:?} at {now}");
     }
-    let corner = Jump { from: pos2(1438.0, 898.0), to: pos2(6.0, 6.0), asked: 1.0 };
+    let corner = Jump { from: pos2(1438.0, 898.0), to: pos2(6.0, 6.0), asked: 1.0, gone: false };
     let half = Jump { from: pos2(6.0, 898.0), ..corner };
     assert_eq!(land(Some(corner), Some(pos2(9.0, 897.0)), vec2(-1429.0, -1.0), 1.02), (vec2(3.0, -1.0), vec2(-1432.0, 0.0), Some(half)));
     assert_eq!(land(None, Some(pos2(3.0, 2.0)), vec2(3.0, 2.0), 1.0), (vec2(3.0, 2.0), none, None));
+}
+
+/// The screens the app gives (in the main window's points) are kept in pixels, by the main
+/// window's scale; another window's frame doesn't set them with its own.
+#[test]
+fn the_screens_to_wrap_on_are_kept_in_pixels_by_the_main_windows_scale() {
+    use crate::widgets::{screens, set_screens};
+    use egui::{Rect, vec2};
+    let ctx = egui::Context::default();
+    let frame = |viewport: egui::ViewportId, ppp: f32, list: Vec<[f32; 4]>| {
+        let mut raw = egui::RawInput { viewport_id: viewport, ..Default::default() };
+        raw.viewports.insert(viewport, egui::ViewportInfo { native_pixels_per_point: Some(ppp), ..Default::default() });
+        ctx.run_ui(raw, |ui| set_screens(ui.ctx(), &list)).textures_delta.clear();
+    };
+    frame(egui::ViewportId::ROOT, 2.0, vec![[0.0, 0.0, 960.0, 540.0], [960.0, 0.0, 1920.0, 1080.0]]);
+    let px = vec![Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0)), Rect::from_min_size(pos2(1920.0, 0.0), vec2(3840.0, 2160.0))];
+    assert_eq!(screens(&ctx), px);
+    frame(egui::ViewportId::from_hash_of("child"), 1.0, vec![[0.0, 0.0, 960.0, 540.0]]);
+    assert_eq!(screens(&ctx), px, "a child window at another scale leaves them");
 }
 
 /// On a 2560-point screen to the right of a 1920-point one, a window at its right edge wraps the
