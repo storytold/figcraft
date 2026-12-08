@@ -223,8 +223,9 @@ fn row(ui: &mut egui::Ui, t: &Tokens, m: &Missing, job: Option<&Download>) -> bo
             ui.label(RichText::new(source).color(t.text_tertiary).font(regular(11.0)));
         });
     });
-    if let Some(stand_in) = &m.stand_in {
-        ui.label(RichText::new(trf("Shown in {family}", &[("family", stand_in)])).color(t.text_tertiary).font(regular(11.0)));
+    if !m.shown_in.is_empty() {
+        let families = m.shown_in.join(", ");
+        ui.label(RichText::new(trf("Shown in {family}", &[("family", &families)])).color(t.text_tertiary).font(regular(11.0)));
     }
     if let Some(Download::Failed(error)) = job {
         ui.add(egui::Label::new(RichText::new(error).color(t.danger).font(regular(11.0))).wrap());

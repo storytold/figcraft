@@ -79,13 +79,14 @@ fn info_lists_the_fonts_a_file_uses_that_are_missing() {
     let out = cli().arg("info").arg(&file).arg("--json").output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    let stand_in = v["missingFonts"][0]["standIn"].clone();
-    assert_eq!(v["missingFonts"], json!([{"family": "FigCraft Missing CLI", "layers": 2, "standIn": stand_in}]));
+    let shown_in: Vec<String> = serde_json::from_value(v["missingFonts"][0]["shownIn"].clone()).unwrap();
+    assert_eq!(v["missingFonts"], json!([{"family": "FigCraft Missing CLI", "layers": 2, "shownIn": shown_in}]));
+    assert!(shown_in.len() <= 1, "one style, one family: {shown_in:?}");
 
     let out = cli().arg("info").arg(&file).output().unwrap();
     let shown = String::from_utf8_lossy(&out.stdout);
     // The line names the family its text is shown in: the default face's, here.
-    let shown_in = stand_in.as_str().unwrap_or("a fallback font");
+    let shown_in = shown_in.first().map_or("a fallback font", String::as_str);
     assert!(shown.contains(&format!("missing font \"FigCraft Missing CLI\": 2 text layers (shown in {shown_in})")), "{shown}");
 }
 

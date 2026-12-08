@@ -150,17 +150,29 @@ fn a_missing_family_names_the_family_that_draws_it() {
     }
     let mut s = Session::new();
     text(&mut s, "SF Pro");
+    let bold = text(&mut s, "SF Pro");
+    if let NodeKind::Text(t) = &mut s.doc_mut().unwrap().get_mut(bold).unwrap().kind {
+        t.style.font_style = "Bold".into();
+    }
     text(&mut s, "FigCraft Missing Stand-in");
     let r = s.execute("text.missingFonts", &json!({})).unwrap();
-    let stand_in = |family: &str| r["families"].as_array().unwrap().iter().find(|f| f["family"] == family).unwrap()["standIn"].clone();
-    // What it names is what draws its text.
-    let drawn = |family: &str| json!(figcraft_text::find_face(family, "Regular").map(|f| f.family.clone()));
-    assert_eq!(stand_in("SF Pro"), drawn("SF Pro"));
-    assert_eq!(stand_in("FigCraft Missing Stand-in"), drawn("FigCraft Missing Stand-in"), "other families: the default face's");
+    let shown_in = |family: &str| r["families"].as_array().unwrap().iter().find(|f| f["family"] == family).unwrap()["shownIn"].clone();
+    // What it names is what draws its text, in each style it is set in, each family once.
+    let drawn = |family: &str, styles: &[&str]| {
+        let families: BTreeSet<String> = styles.iter().filter_map(|st| figcraft_text::find_face(family, st).map(|f| f.family.clone())).collect();
+        json!(families)
+    };
+    let regular =
+        s.doc().unwrap().nodes().find_map(|n| if let NodeKind::Text(t) = &n.kind { Some(t.style.font_style.clone()) } else { None }).unwrap();
+    assert_eq!(shown_in("SF Pro"), drawn("SF Pro", &[&regular, "Bold"]));
+    assert_eq!(shown_in("FigCraft Missing Stand-in"), drawn("FigCraft Missing Stand-in", &[&regular]), "other families: the default face's");
     if figcraft_text::has_family("Inter") {
-        assert_eq!(stand_in("SF Pro"), "Inter");
+        assert_eq!(shown_in("SF Pro"), json!(["Inter"]));
     }
-    assert_eq!(missing(s.doc().unwrap())[0].stand_in, stand_in("SF Pro").as_str().map(String::from));
+    // The same by name, whatever the order of the list.
+    for m in missing(s.doc().unwrap()) {
+        assert_eq!(json!(m.shown_in), shown_in(&m.family), "{}", m.family);
+    }
 }
 
 #[test]

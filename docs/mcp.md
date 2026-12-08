@@ -529,8 +529,9 @@ whatever FigCraft's settings say, as above.
   undo step; it returns `{calculated: [{id, text}], skipped: [{id, reason}]}` and is refused when
   none of the text is an expression.
   `text.missingFonts` lists the families the document names that aren't installed
-  (`{families: [{family, layers, source, standIn}]}`); their text draws in a fallback font, the
-  family `standIn` names (a close stand-in such as Inter for SF Pro, else the default face's).
+  (`{families: [{family, layers, source, shownIn}]}`); their text draws in a fallback font, the
+  families `shownIn` names in the styles the text is set in (a close stand-in such as Inter for
+  SF Pro, else the default face's; usually one).
   `text.usedFonts` lists each family and style the text is set in (a layer or text style
   bound to font family, style or weight variables in each of their modes), with what the file recorded
   about it, as the file was when it was opened (`recorded: {postscript, version, source}`), the face here (`here`,

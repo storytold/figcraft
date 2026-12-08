@@ -1134,10 +1134,12 @@ impl FontDb {
         stand_ins(&family.trim().to_lowercase()).iter().find_map(|f| self.find(f, style)).or_else(|| self.default_face())
     }
 
-    /// The family whose faces draw `family` when it isn't installed ([`stand_in`](Self::stand_in)),
-    /// so the user can be told what they see; `None` with no face at all.
-    pub fn stand_in_family(&mut self, family: &str) -> Option<String> {
-        self.stand_in(family, "Regular").map(|f| f.family.clone())
+    /// The family of the face that draws `family` + `style` when the family isn't installed
+    /// ([`stand_in`](Self::stand_in)), so the user can be told what they see; `None` with no face
+    /// at all. Styles of one family can come from different families: a weight installed as a
+    /// family of its own ("Roboto Medium") stands in for that weight only.
+    pub fn stand_in_family(&mut self, family: &str, style: &str) -> Option<String> {
+        self.stand_in(family, style).map(|f| f.family.clone())
     }
 
     /// The default face (Inter Regular if embedded, else any system sans).
@@ -1675,9 +1677,9 @@ pub fn face_identity(family: &str, style: &str) -> Option<FaceIdentity> {
     db().write().unwrap_or_else(std::sync::PoisonError::into_inner).identity(family, style)
 }
 
-/// [`FontDb::stand_in_family`] with the global db: the family a missing `family`'s text draws in.
-pub fn stand_in_family(family: &str) -> Option<String> {
-    db().write().unwrap_or_else(std::sync::PoisonError::into_inner).stand_in_family(family)
+/// [`FontDb::stand_in_family`] with the global db: the family missing `family` + `style` draws in.
+pub fn stand_in_family(family: &str, style: &str) -> Option<String> {
+    db().write().unwrap_or_else(std::sync::PoisonError::into_inner).stand_in_family(family, style)
 }
 
 /// All family names known to the global db.
