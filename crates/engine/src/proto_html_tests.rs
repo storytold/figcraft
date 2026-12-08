@@ -123,30 +123,74 @@ fn section_links_reopen_the_screen_shown_last_in_the_section() {
     let two = idv(&ex(&mut s, "frame.create", json!({"x": 1200, "y": 0, "width": 100, "height": 100, "name": "Two"})));
     let section = idv(&ex(&mut s, "node.create", json!({"type": "section", "x": 900, "y": -100, "width": 500, "height": 400})));
     ex(&mut s, "node.reparent", json!({"ids": [one, two], "parent": section}));
-    let to_section = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20, "parent": home})));
-    let to_frame = idv(&ex(&mut s, "shape.rectangle", json!({"x": 50, "y": 0, "width": 20, "height": 20, "parent": home})));
-    ex(&mut s, "proto.interaction.add", json!({"id": to_section, "action": {"type": "navigate", "dest": section}}));
-    ex(&mut s, "proto.interaction.add", json!({"id": to_frame, "action": {"type": "navigate", "dest": one}}));
+    let link = |s: &mut Session, parent, name: &str, dest| {
+        let id = idv(&ex(s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20, "parent": parent, "name": name})));
+        ex(s, "proto.interaction.add", json!({"id": id, "action": {"type": "navigate", "dest": dest}}));
+    };
+    link(&mut s, home, "To section", section);
+    link(&mut s, home, "To one", one);
+    link(&mut s, one, "Next", two);
+    link(&mut s, two, "Home", home);
     ex(&mut s, "proto.flow.add", json!({"start": home}));
 
     let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
     assert_eq!(r["frames"], 3);
     assert!(!r["warnings"].to_string().contains("section"), "{}", r["warnings"]);
     let html = html_of(&r);
-    let ids: Vec<usize> =
-        ["One", "Two"].iter().map(|n| (0..3).find(|i| screen(&html, *i).contains(&format!("aria-label=\"{n}\""))).unwrap()).collect();
-    for i in &ids {
-        assert!(screen(&html, *i).contains(" data-g=\"0\""), "both frames of the section say they're in it");
-    }
-    let start = (0..3).find(|i| screen(&html, *i).contains("class=\"s start\"")).unwrap();
-    let home_screen = screen(&html, start);
-    assert!(!home_screen[..home_screen.find('>').unwrap()].contains("data-g"), "the home screen is in no section");
-    // The section link opens the section's first frame until the script knows one shown in it.
-    let first = ids.iter().min().unwrap();
-    assert!(home_screen.contains(&format!("href=\"#s{first}\" data-g=\"0\"")), "{home_screen}");
-    assert!(home_screen.contains(&format!("href=\"#s{}\" aria-label", ids[0])), "a link to a frame stays a link to that frame");
-    // The script remembers the screen shown in each of its sections and links to it.
-    assert!(html.contains("last[g]=t.id") && html.contains("h=g&&last[g]?'#'+last[g]:a.hash"), "the page returns to the screen shown last");
+
+    // Played: the section opens its first frame, then the one shown last in it; a link to one of
+    // the section's frames still opens that frame.
+    let Some(shown) = play_clicks(&html, &["To section", "Next", "Home", "To section", "Home", "To one"]) else {
+        eprintln!("skipped: no `node` to play the exported page with");
+        return;
+    };
+    assert_eq!(shown, ["One", "Two", "Home", "Two", "Home", "One"]);
+}
+
+/// Plays the script of an exported page in Node, with a small stand-in for the browser: the screens
+/// and their links are read from `html`, each of `clicks` follows the link of that name on the
+/// screen shown, and the name of the screen shown after each click is returned. `None` when there
+/// is no `node` to play it with.
+fn play_clicks(html: &str, clicks: &[&str]) -> Option<Vec<String>> {
+    const HARNESS: &str = r#"
+const html=require('fs').readFileSync(0,'utf8'),clicks=process.argv.slice(1);
+const attr=(tag,n)=>{const m=tag.match(new RegExp(' '+n+'="([^"]*)"'));return m?m[1]:undefined};
+const data=tag=>attr(tag,'data-g')===undefined?{}:{g:attr(tag,'data-g')};
+const quiet={add(){},remove(){}},screens=[];
+for(const m of html.matchAll(/<section id="(s\d+)"[^>]*>([\s\S]*?)<\/section>/g)){
+  const tag=m[0].slice(0,m[0].indexOf('>'));
+  screens.push({id:m[1],label:attr(tag,'aria-label'),dataset:data(tag),start:/class="s start"/.test(tag),classList:quiet,style:{setProperty(){}},
+    links:[...m[2].matchAll(/<a [^>]*>/g)].map(a=>({hash:attr(a[0],'href'),label:attr(a[0],'aria-label'),dataset:data(a[0])}))});
+}
+const script=html.slice(html.lastIndexOf('<script>')+8,html.lastIndexOf('</script>'));
+const loc={hash:''},history={state:null,replaceState(s){this.state=s},back(){}};
+let onHash,onClick;
+const location=new Proxy(loc,{set(o,k,v){if(k==='hash'&&v!==o.hash){o.hash=v;history.state=null;setTimeout(()=>onHash(),0)}return true}});
+const document={body:{classList:quiet,offsetWidth:0},
+  querySelector:q=>q==='.start'?screens.find(s=>s.start):screens.find(s=>'#'+s.id===loc.hash)||null,
+  addEventListener:(e,f)=>{if(e==='click')onClick=f}};
+new Function('matchMedia','document','addEventListener','history','location',script)(
+  ()=>({matches:true}),document,(e,f)=>{if(e==='hashchange')onHash=f},history,location);
+const shown=()=>document.querySelector('.s:target')||document.querySelector('.start');
+(async()=>{const out=[];for(const c of clicks){const a=shown().links.find(l=>l.label===c);
+  if(!a)throw new Error('no link '+c+' on '+shown().label);
+  onClick({target:{closest:()=>a.hash.startsWith('#s')?a:null},preventDefault(){}});
+  await new Promise(r=>setTimeout(r,5));out.push(shown().label)}
+  console.log(JSON.stringify(out))})();
+"#;
+    use std::io::Write as _;
+    let mut child = std::process::Command::new("node")
+        .args(["-e", HARNESS, "--"])
+        .args(clicks)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .ok()?;
+    child.stdin.take().unwrap().write_all(html.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    Some(serde_json::from_slice(&out.stdout).unwrap())
 }
 
 /// A 100 by 100 frame whose content reaches 300 down, with a link at the bottom and a fixed header.
