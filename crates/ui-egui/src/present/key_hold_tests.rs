@@ -333,3 +333,43 @@ fn a_key_left_to_the_editor_as_it_arrives_never_plays_in_the_prototype() {
     u.frames(2, Vec::new);
     assert_eq!(u.preview()["name"], "C", "pressed while B shows, it plays B's interaction");
 }
+
+#[test]
+fn a_key_held_as_the_editors_never_times_a_prototype_hold() {
+    // In the preview pane, A doesn't use ArrowDown; K on A goes to B, where holding ArrowDown
+    // 500 ms goes to C. ArrowDown goes down on A (the editor's: it nudges the selection), then K
+    // goes to B while ArrowDown stays held: that press must not time B's hold. A fresh press on
+    // B is the prototype's.
+    let mut s = Session::new();
+    let a = frame(&mut s, "A", 0.0);
+    let b = frame(&mut s, "B", 400.0);
+    let c = frame(&mut s, "C", 800.0);
+    let on_a = id(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 30, "parent": a})));
+    let on_b = id(&ex(&mut s, "shape.rectangle", json!({"x": 410, "y": 10, "width": 30, "height": 30, "parent": b})));
+    on(&mut s, on_a, "keyPress", "K", 0, json!({"type": "navigate", "dest": b}));
+    on(&mut s, on_b, "keyPress", "ArrowDown", 500, json!({"type": "navigate", "dest": c}));
+    let loose = id(&ex(&mut s, "shape.rectangle", json!({"x": 1300, "y": 0, "width": 40, "height": 40})));
+    ex(&mut s, "select.set", json!({"ids": [loose]}));
+    let y = |u: &Harness| u.app.session.doc().unwrap().node(loose).unwrap().transform;
+    let mut u = Harness::new(s);
+    u.run("proto.preview", json!({"start": a}));
+    let over = Event::PointerMoved(u.pane().center());
+    u.frame(vec![over.clone()]);
+    let before = y(&u);
+    u.frame(vec![over.clone(), key(Key::ArrowDown, true)]);
+    u.frames(2, || vec![over.clone()]);
+    assert_ne!(y(&u), before, "on A the editor took ArrowDown");
+    u.frame(vec![over.clone(), key(Key::K, true)]);
+    u.frame(vec![over.clone(), key(Key::K, false)]);
+    assert_eq!(u.preview()["name"], "B");
+    // Held well past B's hold time, still the editor's press.
+    u.frames(60, || vec![over.clone()]);
+    assert_eq!(u.preview()["name"], "B", "the editor's ArrowDown didn't time B's hold");
+    u.frame(vec![over.clone(), key(Key::ArrowDown, false)]);
+    u.frames(2, || vec![over.clone()]);
+    assert_eq!(u.preview()["name"], "B", "nor did letting it go play anything");
+    // Pressed again while B shows, it is B's: held 500 ms, it goes to C.
+    u.frame(vec![over.clone(), key(Key::ArrowDown, true)]);
+    u.frames(40, || vec![over.clone()]);
+    assert_eq!(u.preview()["name"], "C", "a fresh press on B times B's hold");
+}

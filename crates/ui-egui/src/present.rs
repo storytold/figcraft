@@ -90,7 +90,9 @@ struct Held {
     mods: KeyMods,
     since: f64,
     fired: Vec<(NodeId, usize)>,
-    /// The prototype has a press or release on it: its repeats are the player's too.
+    /// The prototype took it as it went down (it has a press or release on it then; a controller
+    /// button always): only then do its hold times and release play, and its repeats are the
+    /// player's too. One that went down as the editor's stays the editor's until let go of.
     owned: bool,
 }
 

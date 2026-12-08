@@ -295,11 +295,14 @@ fn key_down(p: &mut Presenter, doc: &Document, root: NodeId, name: &str, key: Op
 
 /// The held key or controller button `name` came back up at `at`: of the key/gamepad releases on
 /// it that it was held long enough for, the one asking the longest hold fires (so a long hold
-/// doesn't also play a short one's). One the player didn't see go down is let go of silently.
-/// True when one fired.
+/// doesn't also play a short one's). One the player didn't see go down, or that went down as the
+/// editor's, is let go of silently. True when one fired.
 fn key_up(p: &mut Presenter, doc: &Document, root: NodeId, name: &str, at: f64, now: f64) -> bool {
     let Some(i) = p.held.iter().position(|h| h.name == name) else { return false };
     let h = p.held.remove(i);
+    if !h.owned {
+        return false;
+    }
     let held_for = at - h.since + HOLD_SLACK;
     let mut best: Option<(NodeId, usize, f64)> = None;
     for id in doc.subtree(root) {
@@ -314,14 +317,15 @@ fn key_up(p: &mut Presenter, doc: &Document, root: NodeId, name: &str, at: f64, 
 }
 
 /// The soonest key/gamepad press with a hold time that a held key hasn't fired yet: which held
-/// key, the layer and interaction, and how long until it is due (seconds; 0 or less: due).
+/// key, the layer and interaction, and how long until it is due (seconds; 0 or less: due). A key
+/// that went down as the editor's never times a hold, even on a frame that binds it.
 pub(super) fn next_hold(p: &Presenter, doc: &Document, root: NodeId, now: f64) -> Option<(usize, NodeId, usize, f64)> {
-    if p.held.is_empty() {
+    if !p.held.iter().any(|h| h.owned) {
         return None;
     }
     let layers = doc.subtree(root);
     let mut best: Option<(usize, NodeId, usize, f64)> = None;
-    for (i, h) in p.held.iter().enumerate() {
+    for (i, h) in p.held.iter().enumerate().filter(|(_, h)| h.owned) {
         for &id in &layers {
             for (k, it) in doc.node(id).map_or(&[][..], |n| &n.interactions[..]).iter().enumerate() {
                 let hold = it.hold_secs();
@@ -362,6 +366,13 @@ fn play_keys(p: &mut Presenter, ctx: &egui::Context, l: &Layout, root: NodeId, p
         }
         let mods = e.key.map_or(KeyMods::default(), |(_, m)| KeyMods { ctrl: m.ctrl, alt: m.alt, shift: m.shift, cmd: m.mac_cmd });
         let (fired, used) = key_down(p, doc, root, &e.name, e.key.map(|(k, _)| k), mods, e.at);
+        // Whose it is was decided as it arrived: a key the prototype took is its own for the whole
+        // hold, wherever it plays (a controller button always is).
+        if e.claimed
+            && let Some(h) = p.held.last_mut()
+        {
+            h.owned = true;
+        }
         if let Some((key, _)) = e.key
             && (fired || used)
         {
