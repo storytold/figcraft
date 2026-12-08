@@ -1,10 +1,11 @@
 //! Brushes: stretch shapes bend along the path, scatter copies are spaced, capped and repeatable,
-//! and a width profile (pen pressure) scales them.
+//! and a width profile (pen pressure) scales them. Points' own caps and joins: stretch brushes take
+//! both, scatter brushes the caps only.
 
-use figcraft_doc::{Brush, StrokeAlign, StrokeProps, WidthProfile};
-use figcraft_geom::kurbo::{BezPath, Point, Shape};
+use figcraft_doc::{Brush, StrokeAlign, StrokeCap, StrokeJoin, StrokeProps, VectorNetwork, WidthProfile};
+use figcraft_geom::kurbo::{BezPath, Point, Shape, Vec2};
 
-use crate::brush::{MAX_COPIES, PRESETS, outline};
+use crate::brush::{BrushKind, MAX_COPIES, PRESETS, outline};
 
 fn line(len: f64) -> BezPath {
     let mut p = BezPath::new();
@@ -93,4 +94,187 @@ fn an_unsanitized_profile_is_bounded_before_sampling() {
     p.width_profile = Some(raw);
     let out = outline(&line(50.0), 1.0, &p, &b).unwrap();
     assert!(out.bounding_box().height() <= 2.0 * WidthProfile::MAX_SCALE);
+}
+
+/// A bend and two open ends: 50 along (0.6, 0.8), then 100 along x, so the bend sits a third of
+/// the way along, where every stretch preset is wide.
+fn bent(cap: Option<StrokeCap>, join: Option<StrokeJoin>) -> (BezPath, VectorNetwork) {
+    let mut net = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(30.0, 40.0), Point::new(130.0, 40.0)], false);
+    for (i, v) in net.vertices.iter_mut().enumerate() {
+        v.cap = cap.filter(|_| i != 1);
+        v.join = join.filter(|_| i == 1);
+    }
+    (net.stroke_path(), net)
+}
+
+fn brushed(b: &Brush, cap: Option<StrokeCap>, join: Option<StrokeJoin>) -> BezPath {
+    let (path, net) = bent(cap, join);
+    crate::stroke_outline_of(&path, &props(10.0, b), false, Some(&net))
+}
+
+#[test]
+fn without_point_styles_a_brush_draws_as_before() {
+    for p in PRESETS {
+        let b = brush(p.id);
+        let (path, net) = bent(None, None);
+        assert_eq!(
+            crate::stroke_outline_of(&path, &props(10.0, &b), false, Some(&net)),
+            outline(&path, 10.0, &props(10.0, &b), &b).unwrap(),
+            "{}",
+            p.id
+        );
+    }
+}
+
+#[test]
+fn stretch_brushes_join_where_a_point_says_so() {
+    let (corner, out_dir) = (Point::new(30.0, 40.0), Vec2::new(-1.0, 2.0).normalize());
+    // How far the stroke reaches out of the bend, along the middle of its outer side.
+    let far = |s: &BezPath| s.elements().iter().filter_map(|e| e.end_point()).map(|q| (q - corner).dot(out_dir)).fold(f64::MIN, f64::max);
+    for p in PRESETS.iter().filter(|p| p.kind == BrushKind::Stretch) {
+        let b = brush(p.id);
+        let plain = brushed(&b, None, None);
+        let [miter, round, bevel] = [StrokeJoin::Miter, StrokeJoin::Round, StrokeJoin::Bevel].map(|j| brushed(&b, None, Some(j)));
+        // Without a join the two halves meet in a straight cut across the bend, as a bevel does.
+        assert!(far(&bevel) <= far(&plain) + 0.05, "{}", p.id);
+        assert!(far(&miter) > far(&round) && far(&round) > far(&plain) + 0.1, "{}", p.id);
+        // Between the cut and the round join's edge: filled by the round and mitred joins only.
+        let between = corner + out_dir * ((far(&plain) + far(&round)) / 2.0);
+        assert_eq!(plain.winding(between), 0, "{}", p.id);
+        assert_eq!(bevel.winding(between), 0, "{}", p.id);
+        assert_ne!(round.winding(between), 0, "{}", p.id);
+        assert_ne!(miter.winding(between), 0, "{}", p.id);
+    }
+}
+
+#[test]
+fn stretch_brushes_cap_their_ends_as_wide_as_they_are_there() {
+    // The ribbon is a full weight wide at its ends: a cap shows past the start.
+    let b = brush("ribbon");
+    let past = Point::new(0.0, 0.0) - Vec2::new(0.6, 0.8) * 2.0;
+    let corner = Point::new(0.0, 0.0) - Vec2::new(0.6, 0.8) * 4.0 + Vec2::new(-0.8, 0.6) * 4.0;
+    assert_eq!(brushed(&b, None, None).winding(past), 0);
+    let round = brushed(&b, Some(StrokeCap::Round), None);
+    let square = brushed(&b, Some(StrokeCap::Square), None);
+    assert!(round.winding(past) != 0 && square.winding(past) != 0);
+    assert!(round.winding(corner) == 0 && square.winding(corner) != 0, "a square cap fills the corner a round one leaves");
+    // An arrow cap of its own puts an arrowhead there.
+    assert_ne!(brushed(&b, Some(StrokeCap::TriangleArrow), None), brushed(&b, None, None));
+    // The taper comes to a point at its ends, and stays pointed.
+    let taper = brush("taper");
+    let (capped, bare) = (brushed(&taper, Some(StrokeCap::Round), None).bounding_box(), brushed(&taper, None, None).bounding_box());
+    assert!((capped.area() - bare.area()).abs() < 1.0, "{capped:?} {bare:?}");
+}
+
+#[test]
+fn scatter_brushes_take_point_caps_but_no_joins() {
+    for p in PRESETS.iter().filter(|p| p.kind == BrushKind::Scatter) {
+        let b = brush(p.id);
+        let plain = brushed(&b, None, None);
+        assert_eq!(brushed(&b, None, Some(StrokeJoin::Round)), plain, "{}: copies have no edges to join", p.id);
+        // The cap is a whole mark centred on the end: it reaches past it and back over it, where
+        // the last copy stops short.
+        let capped = brushed(&b, Some(StrokeCap::Round), None);
+        for q in [Point::new(132.0, 40.0), Point::new(128.0, 40.0)] {
+            assert_eq!(plain.winding(q), 0, "{} {q:?}", p.id);
+            assert_ne!(capped.winding(q), 0, "{} {q:?}", p.id);
+        }
+    }
+}
+
+/// How far `s` reaches from `from` along `dir`.
+fn reach(s: &BezPath, from: Point, dir: Vec2) -> f64 {
+    s.elements().iter().filter_map(|e| e.end_point()).map(|q| (q - from).dot(dir)).fold(f64::MIN, f64::max)
+}
+
+#[test]
+fn a_closed_path_joins_at_its_first_point_too() {
+    // A square drawn from (0, 0): the ribbon ends and starts again at that corner.
+    let b = brush("ribbon");
+    let stroke = |join_at: Option<usize>| {
+        let mut net =
+            VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(100.0, 100.0), Point::new(0.0, 100.0)], true);
+        if let Some(v) = join_at {
+            net.vertices[v].join = Some(StrokeJoin::Round);
+        }
+        crate::stroke_outline_of(&net.stroke_path(), &props(10.0, &b), true, Some(&net))
+    };
+    let (corner, out) = (Point::new(0.0, 0.0), Vec2::new(-1.0, -1.0).normalize());
+    let (plain, first, second) = (stroke(None), stroke(Some(0)), stroke(Some(1)));
+    assert!(reach(&first, corner, out) > reach(&plain, corner, out) + 0.5, "the first point's join is drawn");
+    let inside = corner + out * 4.0;
+    assert_eq!(plain.winding(inside), 0);
+    assert_ne!(first.winding(inside), 0);
+    assert_eq!(second.winding(inside), 0, "another point's join stays at that point");
+}
+
+#[test]
+fn points_sharing_a_place_keep_their_own_caps() {
+    // Two separate lines meeting end to start at (100, 0), on points of their own.
+    let b = brush("ribbon");
+    let stroke = |caps: [Option<StrokeCap>; 2]| {
+        let mut net = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(100.0, 0.0)], false);
+        let other = VectorNetwork::from_points(&[Point::new(100.0, 0.0), Point::new(100.0, 100.0)], false);
+        net.vertices.extend(other.vertices);
+        net.segments.push(figcraft_doc::Segment::line(2, 3));
+        (net.vertices[1].cap, net.vertices[2].cap) = (caps[0], caps[1]);
+        crate::stroke_outline_of(&net.stroke_path(), &props(10.0, &b), false, Some(&net))
+    };
+    let moves = |p: &BezPath| p.elements().iter().filter(|e| matches!(e, figcraft_geom::kurbo::PathEl::MoveTo(_))).count();
+    let (round, square) = (Some(StrokeCap::Round), Some(StrokeCap::Square));
+    // One cap of one point: one shape more, at that line's end only.
+    assert_eq!(moves(&stroke([round, None])), moves(&stroke([None, None])) + 1);
+    assert_ne!(stroke([round, None]), stroke([None, round]), "each point caps its own line");
+    assert_ne!(stroke([round, square]), stroke([square, round]), "different caps on points in one place stay apart");
+}
+
+#[test]
+fn a_points_arrow_cap_shows_on_an_open_line_in_a_filled_network() {
+    // A filled square and a separate open line whose end has an arrow cap of its own.
+    let b = brush("ribbon");
+    for align in [StrokeAlign::Center, StrokeAlign::Inside] {
+        let stroke = |arrow: bool| {
+            let mut net =
+                VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(100.0, 100.0), Point::new(0.0, 100.0)], true);
+            net.vertices.extend([figcraft_doc::Vertex::new(50.0, 50.0), figcraft_doc::Vertex::new(200.0, 50.0)]);
+            net.segments.push(figcraft_doc::Segment::line(4, 5));
+            if arrow {
+                net.vertices[5].cap = Some(StrokeCap::TriangleArrow);
+            }
+            crate::stroke_outline_of(&net.stroke_path(), &StrokeProps { align, ..props(10.0, &b) }, true, Some(&net))
+        };
+        let (with, without) = (stroke(true), stroke(false));
+        // The arrowhead's tip stands past the line's end, where the brush alone draws nothing.
+        let past = Point::new(202.0, 50.0);
+        assert_eq!(without.winding(past), 0, "{align:?}");
+        assert_ne!(with.winding(past), 0, "{align:?}: the arrowhead is drawn");
+    }
+}
+
+/// A ribbon along `points` (open), with a round join of its own at point `join_at`.
+fn ribbon_through(points: &[Point], join_at: Option<usize>) -> BezPath {
+    let b = brush("ribbon");
+    let mut net = VectorNetwork::from_points(points, false);
+    if let Some(v) = join_at {
+        net.vertices[v].join = Some(StrokeJoin::Round);
+    }
+    crate::stroke_outline_of(&net.stroke_path(), &props(10.0, &b), false, Some(&net))
+}
+
+#[test]
+fn nearby_points_in_one_line_keep_their_own_joins() {
+    // Two bends 0.00005 apart: a right angle at (100, 0), then a turn back left at the next point.
+    let pts = [Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(100.0, 5e-5), Point::new(0.0, 100.0)];
+    assert_ne!(ribbon_through(&pts, Some(1)), ribbon_through(&pts, Some(2)), "each bend is joined as its own point says");
+    assert_ne!(ribbon_through(&pts, Some(2)), ribbon_through(&pts, None));
+}
+
+#[test]
+fn a_segment_with_no_length_before_a_bend_keeps_its_join() {
+    // The line starts with a segment that has no length, then bends at (100, 0), a third of the
+    // way along (where the ribbon is wide).
+    let pts = [Point::new(0.0, 0.0), Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(100.0, 200.0)];
+    let (corner, out) = (Point::new(100.0, 0.0), Vec2::new(1.0, -1.0).normalize());
+    let (plain, joined) = (ribbon_through(&pts, None), ribbon_through(&pts, Some(2)));
+    assert!(reach(&joined, corner, out) > reach(&plain, corner, out) + 0.5);
 }

@@ -140,6 +140,8 @@ mod component_swap_default_tests;
 #[cfg(test)]
 mod component_swap_search_tests;
 #[cfg(test)]
+mod constraints_square_tests;
+#[cfg(test)]
 mod context_menu_locked_tests;
 #[cfg(test)]
 mod context_menu_tests;

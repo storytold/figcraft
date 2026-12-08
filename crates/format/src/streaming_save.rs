@@ -127,7 +127,7 @@ pub fn save_file_with_history<Held>(
     let (tmp, file) = create_staging(path).map_err(|e| FormatError::Io(format!("{}: {e}", path.display())))?;
     let write_result = (|| -> Result<u64, FormatError> {
         let mut z = zip::ZipWriter::new(BufWriter::with_capacity(256 * 1024, file));
-        version_store::write_archive(&mut z, doc, thumbnail_png, versions, branches)?;
+        version_store::write_archive(&mut z, doc, thumbnail_png, versions, branches, None)?;
         let mut buf = z.finish().map_err(io_err)?;
         buf.flush().map_err(io_err)?;
         let file = buf.into_inner().map_err(|e| io_err(e.into_error()))?;

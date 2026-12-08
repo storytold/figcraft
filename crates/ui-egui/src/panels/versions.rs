@@ -4,7 +4,7 @@
 //! (read-only, with a banner to restore it or go back); clicking Current version goes back. Above
 //! the history, the file's branches: create one, open one, review and merge, archive.
 
-use egui::{Align2, CornerRadius, Id, Rect, Sense, Stroke, Ui, pos2, vec2};
+use egui::{CornerRadius, Id, Rect, Sense, Stroke, Ui, pos2, vec2};
 use figcraft_engine::branches::BranchState;
 use serde_json::json;
 
@@ -13,7 +13,7 @@ use crate::a11y::Tip;
 use crate::i18n::{tr, trf, trn};
 use crate::icons::{self, Icon};
 use crate::theme::{Tokens, regular, semibold};
-use crate::widgets;
+use crate::widgets::{self, flip_rect, flip_x, rtl, start_align};
 
 /// Version panel state.
 #[derive(Default)]
@@ -113,11 +113,13 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
     let w = ui.available_width();
     let mut action = None;
 
-    // Header: title, save, close.
+    // Header: title, save, close (mirrored: the title on the right, the buttons on the left).
     let (head, _) = ui.allocate_exact_size(vec2(w, 48.0), Sense::hover());
-    ui.painter().text(pos2(head.min.x + 16.0, head.center().y), Align2::LEFT_CENTER, tr("Version history"), semibold(13.0), t.text);
-    let mut bar =
-        ui.new_child(egui::UiBuilder::new().max_rect(head.shrink2(vec2(12.0, 12.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
+    let rtl = rtl(ui);
+    let title_at = pos2(flip_x(rtl, head, head.min.x + 16.0), head.center().y);
+    ui.painter().text(title_at, start_align(rtl), tr("Version history"), semibold(13.0), t.text);
+    let end = if rtl { egui::Layout::left_to_right(egui::Align::Center) } else { egui::Layout::right_to_left(egui::Align::Center) };
+    let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(head.shrink2(vec2(12.0, 12.0))).layout(end));
     if icons::button(&mut bar, Icon::Close, 24.0, false, tr("Close version history")).clicked() {
         action = Some(Action::Close);
     }
@@ -220,7 +222,7 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
         }
         if rows.is_empty() {
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
+            start_row(ui, |ui| {
                 ui.add_space(16.0);
                 ui.add(
                     egui::Label::new(
@@ -313,17 +315,20 @@ fn act(app: &mut FigApp, a: Action, rows: &[Row]) {
     }
 }
 
-/// Title and description fields with Cancel / `submit` buttons, `indent` from the left.
+/// Title and description fields with Cancel / `submit` buttons, `indent` from the panel's start
+/// edge (its left, or its right when mirrored).
 fn form(ui: &mut Ui, f: &mut Form, submit: &str, indent: f32) -> Option<Action> {
     let t = Tokens::get(ui.ctx());
     let mut out = None;
     let field = |ui: &mut Ui, add: &mut dyn FnMut(&mut Ui) -> egui::Response| {
         egui::Frame::NONE.fill(t.field).corner_radius(CornerRadius::same(5)).inner_margin(egui::Margin::symmetric(8, 5)).show(ui, add).inner
     };
+    // Mirrored, the indent is on the right and the 16 pt end margin on the left.
+    let (left, right) = if rtl(ui) { (16.0, indent) } else { (indent, 16.0) };
     ui.horizontal(|ui| {
-        ui.add_space(indent);
+        ui.add_space(left);
         ui.vertical(|ui| {
-            ui.set_width(ui.available_width() - 16.0);
+            ui.set_width(ui.available_width() - right);
             let w = ui.available_width() - 16.0;
             let hint = if f.branch { tr("Branch name") } else { tr("Title") };
             let title = field(ui, &mut |ui| {
@@ -373,7 +378,7 @@ fn form(ui: &mut Ui, f: &mut Form, submit: &str, indent: f32) -> Option<Action> 
 /// The timeline's line and dot for a row (`top`/`bottom`: the line continues above/below).
 fn timeline(ui: &Ui, r: Rect, dot_y: f32, top: bool, bottom: bool, current: bool) {
     let t = Tokens::get(ui.ctx());
-    let x = r.min.x + DOT_X;
+    let x = flip_x(rtl(ui), r, r.min.x + DOT_X);
     let p = ui.painter();
     let line = Stroke::new(1.0, t.border_strong);
     if top {
@@ -399,7 +404,8 @@ fn current_row(ui: &mut Ui, more: bool, active: bool) -> bool {
         ui.painter().rect_filled(r, CornerRadius::ZERO, t.hover);
     }
     timeline(ui, r, r.center().y, false, more, true);
-    ui.painter().text(pos2(r.min.x + TEXT_X, r.center().y), Align2::LEFT_CENTER, tr("Current version"), semibold(11.0), t.text);
+    let rtl = rtl(ui);
+    ui.painter().text(pos2(flip_x(rtl, r, r.min.x + TEXT_X), r.center().y), start_align(rtl), tr("Current version"), semibold(11.0), t.text);
     !active && resp.on_hover_text(tr("Back to the current version")).clicked()
 }
 
@@ -425,16 +431,20 @@ fn version_row(ui: &mut Ui, row: &Row, last: bool, previewing: bool) -> Option<A
     }
     let name_y = r.min.y + 17.0;
     timeline(ui, r, name_y, true, !last, false);
-    let clip = Rect::from_min_max(pos2(r.min.x + TEXT_X, r.min.y), pos2(r.min.x + TEXT_X + text_w, r.max.y));
+    // Mirrored, the name, time and description run from the right and the menu is on the left.
+    let rtl = rtl(ui);
+    let clip = flip_rect(rtl, r, Rect::from_min_max(pos2(r.min.x + TEXT_X, r.min.y), pos2(r.min.x + TEXT_X + text_w, r.max.y)));
+    let start = if rtl { clip.max.x } else { clip.min.x };
     let p = ui.painter().with_clip_rect(clip);
-    p.text(pos2(clip.min.x, name_y), Align2::LEFT_CENTER, &row.name, semibold(11.0), t.text);
-    p.text(pos2(clip.min.x, name_y + 16.0), Align2::LEFT_CENTER, crate::comments::ago_long(row.time), regular(11.0), t.text_secondary);
+    crate::bidi::paint_name_from(&p, pos2(start, name_y), rtl, &row.name, semibold(11.0), t.text, text_w);
+    p.text(pos2(start, name_y + 16.0), start_align(rtl), crate::comments::ago_long(row.time), regular(11.0), t.text_secondary);
     if let Some(g) = desc {
-        p.galley(pos2(clip.min.x, name_y + 26.0), g, t.text);
+        let x = if rtl { start - g.size().x } else { start };
+        p.galley(pos2(x, name_y + 26.0), g, t.text);
     }
     let mut out = None;
     // More menu (on hover), also on right-click.
-    let br = Rect::from_center_size(pos2(r.max.x - 22.0, name_y), vec2(24.0, 24.0));
+    let br = Rect::from_center_size(pos2(flip_x(rtl, r, r.max.x - 22.0), name_y), vec2(24.0, 24.0));
     let more = ui.interact(br, Id::unique(("version_more", &row.id)), Sense::click());
     let menu_open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&more));
     if hovered || menu_open {
@@ -483,13 +493,17 @@ fn branch_row(ui: &mut Ui, b: &BranchRow) -> Option<Action> {
         BranchState::Merged => tr("Merged"),
         BranchState::Archived => tr("Archived"),
     };
-    let clip = Rect::from_min_max(pos2(r.min.x + 16.0, r.min.y), pos2(r.max.x - 40.0, r.max.y));
+    // Mirrored, the name and state run from the right and the menu is on the left.
+    let rtl = rtl(ui);
+    let clip = flip_rect(rtl, r, Rect::from_min_max(pos2(r.min.x + 16.0, r.min.y), pos2(r.max.x - 40.0, r.max.y)));
+    let start = if rtl { clip.max.x } else { clip.min.x };
     let p = ui.painter().with_clip_rect(clip);
-    p.text(pos2(clip.min.x, r.min.y + 15.0), Align2::LEFT_CENTER, &b.name, semibold(11.0), if active { t.text } else { t.text_secondary });
+    let name_colour = if active { t.text } else { t.text_secondary };
+    crate::bidi::paint_name_from(&p, pos2(start, r.min.y + 15.0), rtl, &b.name, semibold(11.0), name_colour, clip.width());
     let sub = format!("{state} · {}", crate::comments::ago_long(b.time));
-    p.text(pos2(clip.min.x, r.min.y + 31.0), Align2::LEFT_CENTER, sub, regular(11.0), t.text_secondary);
+    p.text(pos2(start, r.min.y + 31.0), start_align(rtl), sub, regular(11.0), t.text_secondary);
     let mut out = None;
-    let br = Rect::from_center_size(pos2(r.max.x - 22.0, r.min.y + 15.0), vec2(24.0, 24.0));
+    let br = Rect::from_center_size(pos2(flip_x(rtl, r, r.max.x - 22.0), r.min.y + 15.0), vec2(24.0, 24.0));
     let more = ui.interact(br, Id::unique(("branch_more", &b.id)), Sense::click());
     let menu_open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&more));
     if hovered || menu_open {
@@ -561,10 +575,12 @@ fn autosave_group(ui: &mut Ui, n: usize, open: bool, last: bool) -> bool {
         ui.painter().rect_filled(r, CornerRadius::ZERO, t.hover);
     }
     timeline(ui, r, r.center().y, true, !last, false);
-    let chevron = Rect::from_center_size(pos2(r.min.x + TEXT_X + 6.0, r.center().y), vec2(12.0, 12.0));
-    icons::paint(ui.painter(), chevron, if open { Icon::Chevron } else { Icon::ChevronRight }, t.icon_secondary);
+    let rtl = rtl(ui);
+    let chevron = Rect::from_center_size(pos2(flip_x(rtl, r, r.min.x + TEXT_X + 6.0), r.center().y), vec2(12.0, 12.0));
+    icons::paint(ui.painter(), chevron, widgets::disclosure_icon(open, rtl), t.icon_secondary);
     let label = trn("{n} autosave versions", n, &[]);
-    ui.painter().text(pos2(chevron.max.x + 6.0, r.center().y), Align2::LEFT_CENTER, label, regular(11.0), t.text_secondary);
+    let x = if rtl { chevron.min.x - 6.0 } else { chevron.max.x + 6.0 };
+    ui.painter().text(pos2(x, r.center().y), start_align(rtl), label, regular(11.0), t.text_secondary);
     resp.on_hover_text(if open { tr("Fold autosaves") } else { tr("Show autosaves") }).clicked()
 }
 
@@ -582,30 +598,42 @@ fn inline_row(ui: &mut Ui, last: bool, add: impl FnOnce(&mut Ui) -> Option<Actio
 fn confirm_row(ui: &mut Ui, row: &Row) -> Option<Action> {
     let t = Tokens::get(ui.ctx());
     let mut out = None;
-    egui::Frame::NONE.inner_margin(egui::Margin { left: TEXT_X as i8, right: 16, top: 4, bottom: 0 }).show(ui, |ui| {
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(trf("Delete “{name}”? This can't be undone.", &[("name", &row.name)])).font(regular(11.0)).color(t.text),
+    let rtl = rtl(ui);
+    let (left, right) = if rtl { (16, TEXT_X as i8) } else { (TEXT_X as i8, 16) };
+    egui::Frame::NONE.inner_margin(egui::Margin { left, right, top: 4, bottom: 0 }).show(ui, |ui| {
+        // Mirrored, the question's lines end at the right, where the row starts.
+        let align = if rtl { egui::Align::Max } else { egui::Align::Min };
+        ui.with_layout(egui::Layout::top_down(align), |ui| {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(trf("Delete “{name}”? This can't be undone.", &[("name", &row.name)])).font(regular(11.0)).color(t.text),
+                )
+                .wrap(),
             )
-            .wrap(),
-        );
+        });
         ui.add_space(8.0);
         out = buttons(ui, tr("Delete"), true).map(|delete| if delete { Action::Delete(row.id.clone()) } else { Action::CancelDelete });
     });
     out
 }
 
-/// Right-aligned Cancel and `primary` buttons: `Some(true)` for the primary one, `Some(false)` for
-/// Cancel.
+/// Cancel and `primary` buttons at the row's end (its right, or its left when mirrored):
+/// `Some(true)` for the primary one, `Some(false)` for Cancel.
 fn buttons(ui: &mut Ui, primary: &str, enabled: bool) -> Option<bool> {
     let size = vec2(ui.available_width(), widgets::FIELD_H);
-    ui.allocate_ui_with_layout(size, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    let end = if rtl(ui) { egui::Layout::left_to_right(egui::Align::Center) } else { egui::Layout::right_to_left(egui::Align::Center) };
+    ui.allocate_ui_with_layout(size, end, |ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         let ok = widgets::button(ui, primary, true, enabled).clicked();
         let cancel = widgets::button(ui, tr("Cancel"), false, true).clicked();
         if ok { Some(true) } else { cancel.then_some(false) }
     })
     .inner
+}
+
+/// A row laid out from the panel's start edge: from the left, or from the right when mirrored.
+fn start_row<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    if rtl(ui) { ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), add).inner } else { ui.horizontal(add).inner }
 }
 
 #[cfg(test)]
