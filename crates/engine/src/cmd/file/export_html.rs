@@ -26,7 +26,9 @@ const MAX_SIDE: f64 = 8192.0;
 /// timer can hold. A new tab the browser blocks without a click shows the link instead, for the
 /// viewer to click. A history entry the script didn't arm itself (`on` holds the one it did, none
 /// after a cancel) arms its screen when it shows, also when it shows the same screen as the last,
-/// as the start screen's entries with and without a fragment do.
+/// as the start screen's entries with and without a fragment do. Leaving the page (a link in the
+/// same tab) cancels the timers; when the browser brings the page back from its cache, the screen's
+/// delays count again from then.
 const NAV_SCRIPT: &str = "let t=[],g=0,on;\
 const cur=()=>{const s=location.hash&&document.getElementById(location.hash.slice(1));return s&&s.classList.contains('s')?s:document.querySelector('.start')};\
 const stop=()=>{t.forEach(clearTimeout);t=[];g++;on=null};\
@@ -38,7 +40,8 @@ t.push(setTimeout(w,Math.min(+a.dataset.after,2e9)))})};\
 document.addEventListener('click',e=>{const a=e.target.closest('a');if(!a||a.target)return;\
 if(a.matches('[href^=\"#s\"]')){e.preventDefault();if(a.hash!==location.hash){location.hash=a.hash;history.replaceState(1,'');arm()}}\
 else if(a.href.startsWith('javascript:')&&history.state)stop()});\
-addEventListener('hashchange',()=>{if(location.hash!==on)arm()});arm()";
+addEventListener('hashchange',()=>{if(location.hash!==on)arm()});\
+addEventListener('pagehide',stop);addEventListener('pageshow',e=>{if(e.persisted)arm()});arm()";
 
 /// What one hotspot does in the exported page.
 enum Link {

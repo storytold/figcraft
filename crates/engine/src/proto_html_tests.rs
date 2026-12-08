@@ -158,7 +158,7 @@ fn after_delays_follow_their_link_once_the_screen_has_shown() {
 /// timers past the browser's limit fire at once, hash changes arrive as tasks after the timers
 /// already due, and a new tab opened without a click is blocked. A test's scenario follows it:
 /// `step(ms, name)` runs the clock to `ms` and notes what shows as `name`, `tap(screen, layer)`
-/// clicks a layer's link.
+/// clicks a layer's link, `away(ms)` leaves the page until `ms` and comes back to it.
 const PAGE_HARNESS: &str = r##"
 const fs = require('fs');
 const html = fs.readFileSync(process.argv[process.argv.length - 1], 'utf8');
@@ -218,7 +218,8 @@ const document = {
 };
 const open = u => { opened.push(u); return null; };
 const performance = { now: () => now };
-const addEventListener = (k, f) => { if (k === 'hashchange') hashListeners.push(f); };
+const pageListeners = { pagehide: [], pageshow: [] };
+const addEventListener = (k, f) => { if (k === 'hashchange') hashListeners.push(f); else if (pageListeners[k]) pageListeners[k].push(f); };
 const a = html.indexOf('<script>') + 8;
 new Function('document', 'location', 'history', 'performance', 'setTimeout', 'clearTimeout', 'open', 'addEventListener', html.slice(a, html.indexOf('</' + 'script>', a)))(
   document, location, history, performance, setTimeout, clearTimeout, open, addEventListener);
@@ -226,6 +227,9 @@ const out = {};
 const snap = k => { out[k] = { hash: location.hash, visits: visits.slice(), opened: opened.slice(), shown: all().filter(a => !a.hidden && a.className === 'late').map(a => a.text) }; };
 const step = (to, k) => { advance(to); snap(k); };
 const tap = (id, label) => { sections.find(s => s.id === id).anchors.find(a => a.label === label).click(); };
+// The tab leaves for another page until `to`, then the browser brings this one back from its
+// cache: the page's timers stand still meanwhile, and those still set run on return.
+const away = to => { pageListeners.pagehide.forEach(f => f({ persisted: true })); now = to; pageListeners.pageshow.forEach(f => f({ persisted: true })); };
 "##;
 
 /// What the page's script did in `scenario` (see `PAGE_HARNESS`), or `None` without Node.js.
@@ -315,4 +319,22 @@ fn going_back_shows_a_screen_whose_delays_count_again() {
     assert_eq!(r["delayedBack"]["hash"], "", "B's delay goes back");
     assert_eq!(r["beforeAgain"]["hash"], "", "A's delay counts from when the delayed Back showed it");
     assert_eq!(r["again"]["visits"], json!(["#s0", "", "#s1", "", "#s1"]), "{r}");
+}
+
+#[test]
+fn coming_back_from_a_link_in_the_same_tab_counts_the_delay_again() {
+    let mut s = Session::new();
+    let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100})));
+    ex(&mut s, "frame.create", json!({"x": 200, "y": 0, "width": 100, "height": 100}));
+    let b = idv(&ex(&mut s, "frame.create", json!({"x": 400, "y": 0, "width": 100, "height": 100})));
+    let leave = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20, "parent": a, "name": "Leave"})));
+    ex(&mut s, "proto.interaction.add", json!({"id": leave, "action": {"type": "openUrl", "url": "https://example.com", "openInNewTab": false}}));
+    ex(&mut s, "proto.interaction.add", json!({"id": a, "trigger": {"type": "afterDelay", "ms": 1000}, "action": {"type": "navigate", "dest": b}}));
+    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+    let scenario = "advance(500); tap('s0', 'Leave'); away(5000); step(5000, 'returned'); step(5999, 'beforeDue'); step(6000, 'due');";
+    let Some(r) = play(&html, scenario) else { return };
+
+    assert_eq!(r["returned"]["hash"], "", "the delay didn't run out while the viewer was away");
+    assert_eq!(r["beforeDue"]["hash"], "", "it counts from the return");
+    assert_eq!(r["due"]["hash"], "#s2");
 }
