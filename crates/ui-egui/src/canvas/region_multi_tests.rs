@@ -54,6 +54,20 @@ fn page_points(u: &Ui, id: NodeId) -> Vec<Point> {
     figcraft_engine::vectoredit::network(doc, id).unwrap().vertices.iter().map(|v| w * v.point()).collect()
 }
 
+/// The middle of the Design panel's hex field showing `hex` (AccessKit must be on).
+fn hex_field(u: &mut Ui, hex: &str) -> Pos2 {
+    u.frame(vec![]);
+    let out = u.frame_output(vec![]);
+    let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    let n = nodes
+        .iter()
+        .map(|(_, n)| n)
+        .find(|n| n.role() == egui::accesskit::Role::TextInput && n.value().is_some_and(|v| v.eq_ignore_ascii_case(hex.trim_start_matches('#'))))
+        .unwrap_or_else(|| panic!("no hex field showing {hex}"));
+    let b = n.bounds().expect("bounds");
+    egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
+}
+
 fn region_fill(u: &Ui, id: NodeId, r: usize) -> Option<Vec<figcraft_color::Paint>> {
     figcraft_engine::vectoredit::network(u.app.session.doc().unwrap(), id).unwrap().regions[r].fills.clone()
 }
@@ -93,12 +107,18 @@ fn areas_of_two_edited_vectors_are_selected_dragged_and_filled_together() {
     }
     u.app.session.undo().unwrap();
     assert_eq!((page_points(&u, a), page_points(&u, b)), (before_a, before_b), "the drag is one undo step");
-    // The Fill section edits both areas' own fills (its rows write `fill.set` on the selection).
-    let ids = u.app.session.selection();
+    // The Fill section shows the two areas' shared fill; typing a colour into its row edits both
+    // areas' own fills.
     let layer_fills = |u: &Ui, id: NodeId| u.app.session.doc().unwrap().node(id).unwrap().fills.clone();
     let (layer_a, layer_b) = (layer_fills(&u, a), layer_fills(&u, b));
-    assert!(figcraft_engine::vectoredit::selected_regions_fills(&u.app.session, &ids).is_some());
-    u.app.run("fill.set", json!({"ids": ids, "color": "#FF0000"}));
+    u.ctx.enable_accesskit();
+    let field = hex_field(&mut u, &figcraft_color::Color::DEFAULT_SHAPE.to_hex());
+    u.frame(vec![Event::PointerMoved(field)]);
+    press(&mut u, field, true, Modifiers::NONE);
+    press(&mut u, field, false, Modifiers::NONE);
+    u.frame(vec![Event::Text("FF0000".into())]);
+    u.frame(vec![Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+    u.frame(vec![]);
     let red = figcraft_color::Color::from_hex("#FF0000").unwrap();
     for id in [a, b] {
         let own = region_fill(&u, id, 0).expect("the area has its own fill");

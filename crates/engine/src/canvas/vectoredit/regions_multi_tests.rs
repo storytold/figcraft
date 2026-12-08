@@ -166,3 +166,56 @@ fn the_fill_commands_edit_the_regions_selected_in_every_layer_in_one_undo_step()
     set_state(&mut s, |e| e.drop_regions()).unwrap();
     assert_eq!(selected_regions_fills(&s, &ids), None);
 }
+
+/// Near another layer's outline, hover and press judge its area alike: the press makes that layer
+/// active and takes the area outside the region clearances, so the hover hatches it there too.
+#[test]
+fn near_another_layers_outline_hover_and_press_agree() {
+    let mut s = Session::new();
+    let (a, b) = two_edited(&mut s);
+    // 1 px from the second layer's left edge: its segment, no area.
+    s.pointer(&ev(PointerKind::Hover, 301.0, 100.0, false)).unwrap();
+    assert_eq!(ve(&s).others[0].region_hover, None);
+    assert_eq!(s.tool.overlay.vector_hover_on, Some(b), "the segment lights up");
+    // 4 px in: inside the hit radius but clear of the segment's region clearance, the area.
+    s.pointer(&ev(PointerKind::Hover, 304.0, 100.0, false)).unwrap();
+    assert_eq!(ve(&s).id, a, "hovering keeps the active layer");
+    assert_eq!(ve(&s).others[0].region_hover, Some(0), "hatched as a press would take it");
+    assert_eq!(s.tool.overlay.vector_hover, None);
+    click(&mut s, 304.0, 100.0, false);
+    assert_eq!(ve(&s).id, b);
+    assert_eq!(regions(&s, b), vec![0], "the press takes the area the hover showed");
+    // And 1 px in, the press takes no area, as the hover showed none.
+    click(&mut s, 301.0, 100.0, false);
+    assert!(regions(&s, b).is_empty() && regions(&s, a).is_empty());
+}
+
+/// A change of topology in one edited layer drops only that layer's regions.
+#[test]
+fn a_topology_change_in_one_layer_keeps_the_other_layers_regions() {
+    let mut s = Session::new();
+    let (a, b) = two_edited(&mut s);
+    ex(&mut s, "vector.edit.select", json!({"id": a, "regions": [1]}));
+    ex(&mut s, "vector.edit.select", json!({"id": b, "regions": [0], "add": true}));
+    assert_eq!(ve(&s).id, b);
+    ex(&mut s, "vector.edit.connect", json!({"a": 0, "b": 4}));
+    assert!(regions(&s, b).is_empty(), "the changed layer's region indexes no longer hold");
+    assert_eq!(regions(&s, a), vec![1], "the other layer's still do");
+    let ids = s.selection();
+    ex(&mut s, "fill.set", json!({"ids": ids, "color": "#FF0000"}));
+    assert!(net(&s, a).regions[1].fills.is_some(), "the fill still reaches the other layer's area");
+    assert!(net(&s, a).regions[0].fills.is_none());
+    assert!(s.doc().unwrap().node(a).unwrap().fills.iter().all(|f| f.solid_color().is_some_and(|c| !c.to_css_hex().eq_ignore_ascii_case("#FF0000"))));
+}
+
+/// Switching away from the Move tool drops the hover hatch in every layer.
+#[test]
+fn switching_tools_drops_another_layers_hover_hatch() {
+    let mut s = Session::new();
+    two_edited(&mut s);
+    s.pointer(&ev(PointerKind::Hover, 400.0, 100.0, false)).unwrap();
+    assert_eq!(ve(&s).others[0].region_hover, Some(1));
+    ex(&mut s, "vector.edit.tool", json!({"tool": "pen"}));
+    assert_eq!(ve(&s).others[0].region_hover, None);
+    assert!(s.vector_region_hatch(Affine::IDENTITY, None).is_empty());
+}

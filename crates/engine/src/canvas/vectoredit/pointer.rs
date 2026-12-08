@@ -564,8 +564,8 @@ impl Session {
                     self.tool.overlay.cursor = crate::tools::handle_cursor(&b.corners(), handle);
                     self.tool.overlay.vector_hover = None;
                     self.tool.overlay.vector_add = None;
-                } else if shown.is_none_or(|(on, h)| on == ve.id && !matches!(h, VHit::Handle { .. })) {
-                    region = Self::region_under(&doc, ve, h, ev);
+                } else if shown.is_none_or(|(_, h)| !matches!(h, VHit::Handle { .. })) {
+                    region = Self::region_hovered(&doc, ve, h, shown, ev);
                     if region.is_some() {
                         self.tool.overlay.vector_hover = None;
                         self.tool.overlay.vector_hover_on = None;
@@ -622,6 +622,20 @@ impl Session {
             ds.revision += 1;
         }
         Ok(())
+    }
+
+    /// The region to hatch under the pointer: the one a press there would take. A press on another
+    /// layer's point or segment (`shown`) makes that layer active first (see `vector_down`), so
+    /// its region is judged the same way, with the region clearances rather than the hit radius.
+    fn region_hovered(doc: &Document, ve: &VectorEdit, h: Option<VHit>, shown: Option<(NodeId, VHit)>, ev: &PointerEvent) -> Option<(NodeId, usize)> {
+        match shown {
+            Some((on, sh)) if on != ve.id => {
+                let mut active = ve.clone();
+                active.activate(on);
+                Self::region_under(doc, &active, Some(sh), ev)
+            }
+            _ => Self::region_under(doc, ve, h, ev),
+        }
     }
 
     /// The region a press at `ev` would take (Move tool, `h` the active layer's part there): the

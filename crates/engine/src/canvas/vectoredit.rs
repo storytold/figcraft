@@ -289,9 +289,12 @@ impl VectorEdit {
             self.anchor = None;
             self.pen_out = None;
         }
-        // Region indexes don't survive a change of topology (moving points keeps them).
+        // Region indexes don't survive a change of topology (moving points keeps them). Only this
+        // layer's: the other edited layers' regions are checked against their own networks.
         if (!self.regions.is_empty() || self.region_hover.is_some()) && net.topology_key() != self.region_topo {
-            self.clear_regions();
+            self.regions.clear();
+            self.region_vertices.clear();
+            self.region_hover = None;
         }
         let vertices = &self.vertices;
         self.region_vertices.retain(|v| vertices.contains(v));
@@ -749,7 +752,8 @@ pub fn set_tool(s: &mut Session, tool: VTool) -> Result<()> {
     s.tool.overlay = Default::default();
     set_state(s, |ve| {
         ve.tool = tool;
-        ve.region_hover = None;
+        // Hovering areas belongs to the Move tool: no layer's hover hatch stays.
+        ve.set_region_hover(None, 0);
         if tool != VTool::Pen {
             ve.anchor = None;
             ve.pen_out = None;
