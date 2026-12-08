@@ -849,9 +849,8 @@ fn break_lines(
         let line_indent = line_indent_of(para, para_first_line, it.char_start);
         let w = it.adv;
         // Hanging punctuation takes no room inside the box.
-        let (hang_start, hang_end) = hang.edges(rtl_para_at(it.char_start));
-        let hung =
-            items.get(line_start).filter(|f| hang_start && opens(f.ch)).map_or(0.0, |f| f.adv) + if hang_end && closes(it.ch) { w } else { 0.0 };
+        let rtl = rtl_para_at(it.char_start);
+        let hung = items.get(line_start).filter(|f| hang.opens(f, rtl)).map_or(0.0, |f| f.adv) + if hang.closes(it, rtl) { w } else { 0.0 };
         if let Some(maxw) = wrap_of(para, line_in_para)
             && i > line_start
             && !it.is_space()
@@ -939,9 +938,9 @@ fn emergency_breaks(items: &[Item], policy: BreakPolicy, lines: &[LineRange]) ->
 /// at the start, its closing one at the end), so Pretty narrows a line by its text as the breaker
 /// measures it.
 fn hung_width(items: &[Item], (s, e, _, _): LineRange, hang: Hang, rtl_para_at: &dyn Fn(usize) -> bool) -> f64 {
-    let (hang_start, hang_end) = hang.edges(items.get(s).is_some_and(|it| rtl_para_at(it.char_start)));
-    let first = items.get(s).filter(|it| hang_start && opens(it.ch)).map_or(0.0, |it| it.adv);
-    let last = e.checked_sub(1).filter(|k| *k > s).and_then(|k| items.get(k)).filter(|it| hang_end && closes(it.ch)).map_or(0.0, |it| it.adv);
+    let rtl = items.get(s).is_some_and(|it| rtl_para_at(it.char_start));
+    let first = items.get(s).filter(|it| hang.opens(it, rtl)).map_or(0.0, |it| it.adv);
+    let last = e.checked_sub(1).filter(|k| *k > s).and_then(|k| items.get(k)).filter(|it| hang.closes(it, rtl)).map_or(0.0, |it| it.adv);
     first + last
 }
 
@@ -964,12 +963,24 @@ impl Hang {
         (self.on && (both || self.align == start), self.on && (both || self.align == end))
     }
 
+    /// Whether `it`, a line's first item, hangs at the line's start edge: an opening mark at the
+    /// paragraph's own bidi level, which the visual order keeps at that edge (one inside a run of
+    /// the other direction is drawn inside the line).
+    fn opens(self, it: &Item, rtl: bool) -> bool {
+        self.edges(rtl).0 && opens(it.ch) && it.level == u8::from(rtl)
+    }
+
+    /// Whether `it`, a line's last visible item, hangs at the line's end edge: a closing mark at
+    /// the paragraph's own bidi level.
+    fn closes(self, it: &Item, rtl: bool) -> bool {
+        self.edges(rtl).1 && closes(it.ch) && it.level == u8::from(rtl)
+    }
+
     /// How far a line's punctuation hangs past its visual left and right edges: its visible text
     /// is items `s..vis_end`, its first an opening mark, its last a closing one.
     fn sides(self, items: &[Item], s: usize, vis_end: usize, rtl: bool) -> (f64, f64) {
-        let (hang_start, hang_end) = self.edges(rtl);
-        let start = items.get(s).filter(|it| hang_start && vis_end > s && opens(it.ch)).map_or(0.0, |it| it.adv);
-        let end = items.get(vis_end.wrapping_sub(1)).filter(|it| hang_end && vis_end > s + 1 && closes(it.ch)).map_or(0.0, |it| it.adv);
+        let start = items.get(s).filter(|it| vis_end > s && self.opens(it, rtl)).map_or(0.0, |it| it.adv);
+        let end = items.get(vis_end.wrapping_sub(1)).filter(|it| vis_end > s + 1 && self.closes(it, rtl)).map_or(0.0, |it| it.adv);
         if rtl { (end, start) } else { (start, end) }
     }
 }
@@ -1584,12 +1595,14 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
         let line_indent = line_indent_of(*para, para_start_line, first_char);
         // Hanging punctuation at the line's edges (the visible text's first and last chars), on
         // the visual left and right: a right-to-left line starts on the right.
-        let (hang_l, hang_r) = hang.sides(&items, *s, vis_end, rtl_line);
+        let (hung_l, hung_r) = hang.sides(&items, *s, vis_end, rtl_line);
         // A stand-in keeps the file's saved lines however wide it sets them ([`SavedStarts`]); a
         // line wider than the box the file's own font fitted it in is condensed to the box, so
-        // the text keeps the file's bounds instead of running over the layers beside it.
-        let condense = condense_factor(width, condense_to.map(|maxw| maxw - line_indent + hang_l + hang_r));
+        // the text keeps the file's bounds instead of running over the layers beside it. Its
+        // letters fill the box; the hanging marks, condensed with them, hang outside it.
+        let condense = condense_factor(width - hung_l - hung_r, condense_to.map(|maxw| maxw - line_indent));
         width *= condense;
+        let (hang_l, hang_r) = (hung_l * condense, hung_r * condense);
         let gstart = out.glyphs.len();
         // Justify: extra space per gap (a space, or between ideographs, whose text has no spaces;
         // never inside a grapheme cluster, so a mark stays on its base).
@@ -1623,7 +1636,10 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
             .filter(|it| !is_line_break(it.ch))
             .map(|it| it.adv + if it.stretches() { justify_extra } else { 0.0 })
             .sum();
-        let mut pen = if rtl_line { -trailing - hang_l } else { line_indent - hang_l };
+        // The letters start at the indent (at 0 right to left); the glyphs are placed as shaped
+        // and condensed from there.
+        let letters_x = if rtl_line { 0.0 } else { line_indent };
+        let mut pen = if rtl_line { -trailing } else { line_indent } - hung_l;
         // Right to left, where the letters end (the hanging start mark aside): the gutter and
         // indent come after it.
         let text_end = if rtl_line { text_end - hang_l - hang_r } else { text_end };
@@ -1708,7 +1724,7 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
                 pen += justify_extra;
             }
         }
-        condense_glyphs(out.glyphs.get_mut(text_start..).unwrap_or(&mut []), if rtl_line { -hang_l } else { line_indent - hang_l }, condense);
+        condense_glyphs(out.glyphs.get_mut(text_start..).unwrap_or(&mut []), letters_x, condense);
         let char_start = items.get(*s).map(|it| it.char_start).unwrap_or_else(|| chars.len());
         let char_end = items.get(e.saturating_sub(1)).map(|it| it.char_end).unwrap_or(char_start).max(char_start);
         out.lines.push(Line {

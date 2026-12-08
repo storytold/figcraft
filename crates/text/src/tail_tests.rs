@@ -248,6 +248,23 @@ fn hanging_punctuation_follows_direction_and_centring() {
     assert_eq!(layout(&t, Some(room), None).lines.len(), 2, "RTL without hanging it wraps");
     t.hanging_punctuation = true;
     assert_eq!(layout(&t, Some(room), None).lines.len(), 1, "RTL with hanging it fits");
+    // A mark inside a run of the other direction is drawn inside the line, not at its edge: a
+    // wrapped right-to-left line starting with a quote inside a left-to-right run hangs nothing
+    // (the bidi rules give the quote between two Latin letters the run's direction).
+    let mut t = text("ab \u{201C}cd ef").unwrap();
+    (t.auto_resize, t.align_h, t.paragraphs) = (TextAutoResize::Height, TextAlignH::Right, vec![rtl]);
+    let second = TextData { characters: "\u{201C}cd ef".into(), ..t.clone() };
+    let room = layout(&second, None, None).width + 1.0;
+    let flush = layout(&t, Some(room), None);
+    assert_eq!(flush.lines.len(), 2, "the quote starts the second line");
+    t.hanging_punctuation = true;
+    let l = layout(&t, Some(room), None);
+    assert_eq!(l.lines.len(), 2);
+    assert!(moved(&l, &flush, 0.0), "the quote inside the Latin run doesn't hang");
+    let ln = &l.lines[1];
+    let gl = &l.glyphs[ln.glyph_start..ln.glyph_end];
+    let quote = gl.iter().find(|g| g.char_start == 3).unwrap();
+    assert!(gl.iter().any(|g| g.x > quote.x), "the quote is drawn left of its letters, inside the line");
     // A paragraph detected right to left by its Hebrew letters hangs the same way.
     let mut t = text("\u{201C}\u{05E9}\u{05DC}\u{05D5}\u{05DD}.").unwrap();
     (t.auto_resize, t.align_h) = (TextAutoResize::Height, TextAlignH::Right);
@@ -260,6 +277,47 @@ fn hanging_punctuation_follows_direction_and_centring() {
     let open = flush.glyphs.iter().find(|g| g.char_start == 0).unwrap().advance;
     t.hanging_punctuation = true;
     assert!(moved(&laid(&t).unwrap(), &flush, open), "detected RTL start-aligned: the quote hangs right");
+}
+
+#[test]
+fn hanging_punctuation_condenses_with_a_stand_ins_saved_line() {
+    // A file's saved line drawn with a wider stand-in font is condensed to the box: its letters
+    // fill the box exactly and its hanging marks, condensed with them, hang outside it, in either
+    // direction and whatever the alignment.
+    let Some(mut t) = text("\u{201C}Lorem ipsum.") else { return };
+    t.style.font_family = "Figcraft Missing Test Family".into();
+    (t.auto_resize, t.hanging_punctuation) = (TextAutoResize::Height, true);
+    let letters = layout(&TextData { characters: "Lorem ipsum".into(), auto_resize: TextAutoResize::WidthAndHeight, ..t.clone() }, None, None);
+    let w = letters.width * 0.9;
+    let rtl = ParaList { direction: TextDirection::Rtl, ..ParaList::default() };
+    for para in [None, Some(rtl)] {
+        for align in [TextAlignH::Left, TextAlignH::Center, TextAlignH::Right] {
+            (t.paragraphs, t.align_h) = (para.into_iter().collect(), align);
+            // The file saved one line for this text (its settings are part of what it saved).
+            t.save_breaks(vec![], w);
+            let l = layout(&t, Some(w), None);
+            let why = format!("{align:?}, rtl {}", para.is_some());
+            assert_eq!(l.lines.len(), 1, "{why}");
+            let ln = &l.lines[0];
+            assert!(ln.x.abs() < EPS && (ln.width - w).abs() < EPS, "{why}: line {}..{}", ln.x, ln.x + ln.width);
+            let quote = l.glyphs.iter().find(|g| g.char_start == 0).unwrap();
+            let stop = l.glyphs.iter().find(|g| g.char_start == 12).unwrap();
+            // The quote is on the start side (left, or right right to left), the stop on the
+            // end side. A hanging mark sits just outside the box edge; one that doesn't hang
+            // (the aligned edge is the other one) reaches it from inside.
+            let rtl_line = para.is_some();
+            let start_hangs = align == TextAlignH::Center || align == if rtl_line { TextAlignH::Right } else { TextAlignH::Left };
+            let end_hangs = align == TextAlignH::Center || align == if rtl_line { TextAlignH::Left } else { TextAlignH::Right };
+            // (the mark's left and right, the box edge on its side, whether it hangs)
+            let (start_edge, end_edge) = if rtl_line { (w, 0.0) } else { (0.0, w) };
+            for (g, edge, hangs, mark) in [(quote, start_edge, start_hangs, "quote"), (stop, end_edge, end_hangs, "stop")] {
+                let outside_left = edge < w / 2.0;
+                // The side of the mark that touches the box edge.
+                let x = if outside_left == hangs { g.x + g.advance } else { g.x };
+                assert!((x - edge).abs() < 0.01, "{why}: the {mark} (hangs: {hangs}) touches {edge} at {x}");
+            }
+        }
+    }
 }
 
 /// (decoration, look change, top edge, height, derivation)
