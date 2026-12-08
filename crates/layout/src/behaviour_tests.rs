@@ -805,6 +805,14 @@ fn grid_rules() {
             rects: &[(10.0, 0.0, 100.0, 20.0), (120.0, 0.0, 170.0, 20.0)],
         },
         Case {
+            rule: "a fixed grid keeps its size when its padding is larger; its fill row gets nothing, never less (#3245)",
+            // 40 tall, 30 + 30 padding: the row is max(0, 40 - 60) = 0 tall at y 30; 100 - 2×10 = 80 wide.
+            frame: Frame { mode: Grid, size: (100.0, 40.0), pad: [30.0, 10.0, 30.0, 10.0], columns: &[fr(1.0)], rows: &[fr(1.0)], ..FRAME },
+            kids: &[Kid { sizing: (Fill, Fill), ..KID }],
+            want: (100.0, 40.0),
+            rects: &[(10.0, 30.0, 80.0, 0.0)],
+        },
+        Case {
             rule: "hug tracks keep the smallest size around their children",
             frame: Frame { mode: Grid, size: (300.0, 50.0), columns: &[HUG, fr(1.0)], ..FRAME },
             kids: &[kid(60.0, 20.0), Kid { sizing: (Fill, Fixed), ..KID }],
