@@ -344,6 +344,8 @@ fn an_offline_branch_in_the_merging_persons_own_space_takes_ids_above_the_window
         ok(&mut o, "style.create", json!({"type": "paint", "name": "Same space", "from": made}));
         assert_eq!(space_of(made.0), you, "the branch made its ids in your space");
         assert_eq!(made, gone, "and the same id main deleted");
+        // A version of the branch as it was made, with those ids.
+        ok(&mut o, "file.saveVersion", json!({"name": "As made offline"}));
         ok(&mut o, "doc.switch", json!({"index": 0}));
         let id = bring(&mut room, 0, &o, uid);
         let floor = gone.0 + (1 << 24);
@@ -357,6 +359,13 @@ fn an_offline_branch_in_the_merging_persons_own_space_takes_ids_above_the_window
                 ok(room.s(0), "shape.rectangle", json!({"x": 0, "y": 800, "width": 10, "height": 10, "name": "Later"}))["id"].as_u64().unwrap(),
             );
             assert!(space_of(later.0) == you && later.0 >= floor, "the branch goes on above the window: {later}");
+            // Restoring the version saved before the update brings the ids from outside the
+            // session back into the branch.
+            let versions = ok(room.s(0), "version.list", json!({}));
+            let saved = versions.as_array().unwrap().iter().find(|v| v["name"] == "As made offline").unwrap()["id"].clone();
+            ok(room.s(0), "version.restore", json!({"id": saved}));
+            let restored = room.s(0).doc().unwrap().nodes().find(|n| n.name == "Same space").unwrap().id;
+            assert_eq!(restored, gone, "the version holds the id main deleted");
         }
         let before = room.server.document().clone();
         ok(room.s(0), "branch.merge", json!({"id": id}));
@@ -380,6 +389,43 @@ fn an_offline_branch_in_the_merging_persons_own_space_takes_ids_above_the_window
         let next = NodeId(ok(room.s(0), "shape.rectangle", json!({"x": 0, "y": 900, "width": 10, "height": 10}))["id"].as_u64().unwrap());
         assert!(next.0 > ellipse.id.0, "update {update}: {next} is above {}", ellipse.id);
     }
+}
+
+#[test]
+fn a_pattern_fill_on_a_text_range_follows_its_source_layers_new_id() {
+    let mut room = Room::new(base(), 2, 31);
+    room.settle();
+    let (mut o, uid) = offline_session(&base());
+    let tile = NodeId(ok(&mut o, "shape.ellipse", json!({"x": 900, "y": 0, "width": 20, "height": 20, "name": "Tile"}))["id"].as_u64().unwrap());
+    let text = NodeId(ok(&mut o, "text.create", json!({"text": "Tiled words", "x": 900, "y": 100}))["id"].as_u64().unwrap());
+    // The first five characters filled with a pattern of the new layer.
+    if let figcraft_doc::NodeKind::Text(t) = &mut o.doc_mut().unwrap().node_mut(text).unwrap().kind {
+        let mut style = t.style.clone();
+        style.fills = Some(vec![figcraft_color::Paint::pattern(tile.0)]);
+        t.runs = vec![figcraft_doc::StyleRun { start: 0, end: 5, style }];
+    }
+    ok(&mut o, "doc.switch", json!({"index": 0}));
+    let id = bring(&mut room, 1, &o, uid);
+    ok(room.s(1), "branch.merge", json!({"id": id}));
+    room.settle();
+    room.check();
+    let doc = room.server.document();
+    let merged = doc.nodes().find(|n| n.name == "Tile").unwrap().id;
+    assert_ne!(merged, tile, "the source layer has a new id");
+    let t = doc
+        .nodes()
+        .find_map(|n| match &n.kind {
+            figcraft_doc::NodeKind::Text(t) if t.characters == "Tiled words" => Some(t),
+            _ => None,
+        })
+        .unwrap();
+    let sources: Vec<u64> = t
+        .runs
+        .iter()
+        .flat_map(|r| r.style.fills.iter().flatten())
+        .filter_map(|p| if let figcraft_color::PaintKind::Pattern(pt) = &p.kind { Some(pt.source) } else { None })
+        .collect();
+    assert_eq!(sources, [merged.0], "the range's pattern tiles the merged layer");
 }
 
 #[test]

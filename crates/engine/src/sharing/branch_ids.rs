@@ -7,16 +7,18 @@
 //! merging, everything such a branch adds gets a new id in the merging person's own client space,
 //! starting where a branch made in the session would start (far above the main file's ids there),
 //! and every reference to it follows. A branch made in the session (its base taken in this
-//! session) already makes its ids there: only what it adds outside the space, or under an id main
-//! has, is renamed.
+//! session) already makes its ids there, above the window: only what it adds outside the space,
+//! under an id main has, or under a number below that window, is renamed. That catches ids
+//! from outside the session however they come back into such a branch (a version of it saved
+//! before it was updated from main, restored).
 //!
 //! References are renamed field by field, never by matching text: styles, variables, collections
 //! and their modes as a file being imported renames them ([`Renames`]); layers in what names a
 //! layer (its parent and children, an instance's main and instance-swap values, component property
 //! defaults, prototype destinations and flow starts, measurements, board connectors, labels,
-//! stamps and mind map nodes, pattern sources (in layers and paint styles), pages, comment pins, dev snapshots, timelines,
-//! votes and library copies); comment threads by their id. Names, text, plugin data and every
-//! other value stay as they are.
+//! stamps and mind map nodes, pattern sources (in layers, text ranges, paint and text styles),
+//! pages, comment pins, dev snapshots, timelines, votes and library copies); comment threads by
+//! their id. Names, text, plugin data and every other value stay as they are.
 //!
 //! A layer of the branch's base that the main file deleted since and the merge brings back (a
 //! conflict resolved for the branch) comes back under a new id the same way, after the merge
@@ -32,6 +34,7 @@ use figcraft_doc::proto::{self, Action};
 use figcraft_doc::{BoardItem, Document, Node, NodeId, NodeKind, PropDef};
 use serde_json::Value;
 
+use super::branches::WINDOW;
 use crate::cmd::file::import_ids::Renames;
 
 /// What [`added`] and [`restored`] give: the document with its new ids, and the highest of them.
@@ -46,8 +49,12 @@ const FULL: &str = "no id space is left for what the branch adds";
 /// `start` up and above every id `main` has there. A branch made outside the session
 /// (`in_session` false) renames every layer, numbered style, variable or collection
 /// (`S:<n>`, `VariableID:<n>`, `VariableCollectionId:<n>`; library copies keep their ids) and
-/// comment thread it adds; one made in the session only those outside the space or whose id main
-/// already uses. `Ok(None)`: nothing to rename. `Err`: the space has no room (`start` is `None`).
+/// comment thread it adds; one made in the session only those outside the space, whose id main
+/// already uses, or whose number lies below the window above main's next id there (where the
+/// session makes the branch's own ids): one main made and deleted, or one made outside the
+/// session that a branch can still hold, through a version saved before it was updated from main
+/// for instance.
+/// `Ok(None)`: nothing to rename. `Err`: the space has no room (`start` is `None`).
 pub(crate) fn added(
     base: &Document,
     head: &Document,
@@ -56,7 +63,12 @@ pub(crate) fn added(
     in_session: bool,
     start: Option<NodeId>,
 ) -> Result<Option<Rekeyed>, String> {
-    let renamed = |n: u64, on_main: bool| !in_session || space_of(n) != client || on_main;
+    // Every number main may have handed out in the space lies below `handed`; a branch made in the
+    // session makes its own from the window above it, so anything under that came from elsewhere.
+    let next = main.next_id().0;
+    let handed = highest_in(main, client).map_or(0, |h| h.saturating_add(1)).max(if space_of(next) == client { next } else { 0 });
+    let floor = handed.saturating_add(WINDOW);
+    let renamed = |n: u64, on_main: bool| !in_session || space_of(n) != client || on_main || n < floor;
     let numbered = |id: &str, prefix: &str, on_main: bool| id_number(id, prefix).is_some_and(|n| renamed(n, on_main));
     let styles = head.styles.iter().filter(|st| base.style(&st.id).is_none());
     let vars = head.variables.variables.iter().filter(|v| base.variables.get_by_id(&v.id).is_none());
@@ -248,10 +260,12 @@ fn rename_layers(doc: &mut Document, map: &BTreeMap<NodeId, NodeId>) {
         to(&mut c.root);
         c.ids.values_mut().for_each(to);
     }
-    // A paint style keeps paints of its own: a pattern in one tiles a layer too.
+    // Paint and text styles keep paints of their own: a pattern in one tiles a layer too.
     for st in &mut doc.styles {
-        if let figcraft_doc::StyleKind::Paint { paints } = &mut st.kind {
-            paints.iter_mut().for_each(|p| rename_pattern(&mut p.kind, map));
+        match &mut st.kind {
+            figcraft_doc::StyleKind::Paint { paints } => paints.iter_mut().for_each(|p| rename_pattern(&mut p.kind, map)),
+            figcraft_doc::StyleKind::Text { style, .. } => rename_text_paints(style, map),
+            _ => {}
         }
     }
     let renamed: Vec<NodeId> = map.values().copied().collect();
@@ -295,6 +309,15 @@ fn rename_in_node(n: &mut Node, map: &BTreeMap<NodeId, NodeId>, swaps: &[String]
             }
         }
         NodeKind::Page { flows, .. } => flows.iter_mut().for_each(|f| to(&mut f.start)),
+        // Characters carry paints of their own: the text's style and each range's.
+        NodeKind::Text(t) => {
+            let styles = std::iter::once(&t.style).chain(t.runs.iter().map(|r| &r.style));
+            if styles.flat_map(|s| s.fills.iter().flatten()).any(|p| names_pattern(&p.kind, map)) {
+                let t = &mut **t;
+                rename_text_paints(&mut t.style, map);
+                t.runs.iter_mut().for_each(|r| rename_text_paints(&mut r.style, map));
+            }
+        }
         NodeKind::Vector { network } => {
             let named = |p: &figcraft_color::Paint| matches!(&p.kind, PaintKind::Pattern(pt) if map.contains_key(&NodeId(pt.source)));
             if network.regions.iter().filter_map(|r| r.fills.as_deref()).flatten().any(named) {
@@ -351,6 +374,16 @@ fn rename_in_node(n: &mut Node, map: &BTreeMap<NodeId, NodeId>, swaps: &[String]
         }
         _ => {}
     }
+}
+
+/// Whether `kind` is a pattern tiling a layer `map` renames.
+fn names_pattern(kind: &PaintKind, map: &BTreeMap<NodeId, NodeId>) -> bool {
+    matches!(kind, PaintKind::Pattern(pt) if map.contains_key(&NodeId(pt.source)))
+}
+
+/// Rename the pattern sources among the fills of characters styled `style`.
+fn rename_text_paints(style: &mut figcraft_doc::TextStyle, map: &BTreeMap<NodeId, NodeId>) {
+    style.fills.iter_mut().flatten().for_each(|p| rename_pattern(&mut p.kind, map));
 }
 
 fn rename_pattern(kind: &mut PaintKind, map: &BTreeMap<NodeId, NodeId>) {

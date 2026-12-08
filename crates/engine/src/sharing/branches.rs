@@ -284,7 +284,7 @@ fn disabled(cmd: &str, why: impl Into<String>) -> EngineError {
 /// above every id made there on the main file or its other branches, so neither side makes the
 /// other's ids before the merge unless one makes 16 million first; have the server hand out
 /// branch id spaces if that ever matters.
-const WINDOW: u64 = 1 << 24;
+pub(super) const WINDOW: u64 = 1 << 24;
 
 /// Where a new branch of the file in tab `main` starts making ids in your live session's client
 /// space `client`: [`WINDOW`] above the main file's and every branch's next id there (`None`: the
