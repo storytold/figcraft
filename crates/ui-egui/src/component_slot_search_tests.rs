@@ -123,6 +123,56 @@ fn the_slot_menu_steps_to_a_match_and_escape_closes_it_when_empty() {
     assert_eq!(slot_content(&u, inst), ["Glyph 10"], "the second of Glyph 1, Glyph 10…");
 }
 
+/// The label of the widget that has the keyboard.
+fn focused(u: &mut Ui) -> Option<String> {
+    let update = u.frame_output(vec![]).platform_output.accesskit_update?;
+    update.nodes.iter().find(|(k, _)| *k == update.focus).and_then(|(_, n)| n.label().map(str::to_string))
+}
+
+/// With Heart filling the slot and "star" typed in its menu (Enter on the search would insert
+/// Star), Tab to the command `name` and press Enter. Returns (ui, instance, slot).
+fn enter_on_slot_command(name: &str) -> (Ui, NodeId, NodeId) {
+    let (mut s, _, inst, _) = setup();
+    let slot = {
+        let doc = s.doc().unwrap();
+        doc.subtree(inst).into_iter().find(|d| doc.node(*d).is_some_and(|n| n.name == "Content")).unwrap()
+    };
+    let heart = s.doc().unwrap().nodes().find(|n| n.name == "Heart").unwrap().id;
+    s.execute("instance.slotInsert", &json!({"id": slot.0, "component": heart.0})).unwrap();
+    s.execute("select.set", &json!({"ids": [inst.0]})).unwrap();
+    let mut u = ui(s);
+    let combo = tree(&mut u)
+        .into_iter()
+        .find(|n| n.role() == Role::ComboBox && n.value().is_some_and(|v| v.contains("layer")) && n.bounds().is_some())
+        .expect("the filled slot's menu");
+    click(&mut u, centre(&combo));
+    typed(&mut u, "star");
+    for _ in 0..20 {
+        if focused(&mut u).as_deref() == Some(name) {
+            break;
+        }
+        key(&mut u, Key::Tab);
+    }
+    assert_eq!(focused(&mut u).as_deref(), Some(name), "Tab reaches {name}");
+    key(&mut u, Key::Enter);
+    u.frame(vec![]);
+    assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
+    (u, inst, slot)
+}
+
+#[test]
+fn enter_on_select_slot_selects_the_slot_instead_of_inserting_a_match() {
+    let (u, inst, slot) = enter_on_slot_command("Select slot");
+    assert_eq!(slot_content(&u, inst), ["Heart"], "nothing inserted");
+    assert_eq!(u.app.session.selection(), [slot]);
+}
+
+#[test]
+fn enter_on_reset_slot_resets_the_slot_instead_of_inserting_a_match() {
+    let (u, inst, _) = enter_on_slot_command("Reset slot");
+    assert!(slot_content(&u, inst).is_empty(), "back to the main's (empty) content, nothing inserted");
+}
+
 fn preferred(u: &Ui, card: NodeId) -> Vec<NodeId> {
     match u.app.session.doc().unwrap().node(card).map(|n| &n.kind) {
         Some(NodeKind::Component { props, .. }) => match props.get("Content") {
@@ -149,6 +199,8 @@ fn open_preferred(s: Session, card: NodeId) -> (Ui, Vec<Pos2>) {
         .expect("the preferred menu");
     let before = labelled(&mut u);
     click(&mut u, centre(&menu));
+    // The frame the app draws after a menu opens: the search field holds on to the arrows from then on.
+    u.frame(vec![]);
     (u, before)
 }
 

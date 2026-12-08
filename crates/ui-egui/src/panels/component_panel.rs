@@ -1276,15 +1276,21 @@ fn comp_search<'a>(ui: &mut Ui, field: Id, width: f32, opened: bool, keep_open: 
     let state = field.with("comp_search");
     let (mut q, mut hi): (String, Option<usize>) = if opened { Default::default() } else { ui.data(|d| d.get_temp(state)).unwrap_or_default() };
     let before = q.clone();
+    let query = field.with("comp_query");
+    // Only while the search has the keyboard (or nothing has): a row such as Select slot that has
+    // it keeps its own Enter.
+    let searching = opened || ui.memory(|m| m.focused().is_none_or(|f| f == query));
     // Taken before the search field sees them (it would move its cursor, or give up the keyboard).
     let (step, enter) = ui.input_mut(|i| {
+        if !searching {
+            return (0, false);
+        }
         if !q.is_empty() && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
             q.clear();
         }
         let down = i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) as i64;
         (down - i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) as i64, i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
     });
-    let query = field.with("comp_query");
     let r = ui.add(
         egui::TextEdit::singleline(&mut q)
             .id(query)
