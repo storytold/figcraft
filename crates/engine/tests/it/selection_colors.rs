@@ -733,3 +733,159 @@ fn a_row_binds_a_published_library_color_variable_copied_in_in_one_undo_step() {
     assert_eq!(s.undo_depth(), before);
     assert!(s.doc().unwrap().node(a).unwrap().bound.is_empty());
 }
+
+#[test]
+fn a_variable_created_from_a_row_binds_its_fills_and_strokes_in_one_undo_step() {
+    let mut s = Session::new();
+    let a = rectangle(&mut s, "#ff0000");
+    let b = rectangle(&mut s, "#0000ff");
+    run(&mut s, "stroke.add", json!({"id":b,"color":"#ff0000"}));
+    theme_variable(&mut s, "Color 1", "#123456");
+    let red = group(&s, &[a, b], "FF0000");
+    let before = s.undo_depth();
+    let made = run(&mut s, "selection.createColorVariable", json!({"targets":red.targets}));
+    let doc = s.doc().unwrap();
+    let v = doc.variables.get_by_id(made["id"].as_str().unwrap()).unwrap();
+    assert_eq!(v.kind, figcraft_doc::VariableType::Color);
+    assert_eq!(doc.variables.collection("Theme").map(|c| c.id.as_str()), made["collection"].as_str(), "the first local collection");
+    assert_eq!(v.name, "Color 2", "the next free name in the collection");
+    assert_eq!(doc.node(a).unwrap().bound.get("fills/0/color").map(String::as_str), made["id"].as_str());
+    assert_eq!(doc.node(b).unwrap().bound.get("strokes/0/color").map(String::as_str), made["id"].as_str());
+    assert!(!doc.node(b).unwrap().bound.contains_key("fills/0/color"));
+    assert_eq!(fill(&s, a), "FF0000");
+    assert_eq!(s.undo_depth().0, before.0 + 1);
+    run(&mut s, "variable.set", json!({"variable":made["id"],"value":"#00ff00"}));
+    assert_eq!(fill(&s, a), "00FF00");
+    assert_eq!(s.doc().unwrap().node(b).unwrap().strokes[0].solid_color().unwrap().to_hex(), "00FF00");
+    assert_eq!(fill(&s, b), "0000FF");
+    s.undo().unwrap();
+    s.undo().unwrap();
+    let doc = s.doc().unwrap();
+    assert!(doc.variables.get_by_id(made["id"].as_str().unwrap()).is_none());
+    assert!(doc.node(a).unwrap().bound.is_empty() && doc.node(b).unwrap().bound.is_empty());
+    s.redo().unwrap();
+    assert_eq!(s.doc().unwrap().node(a).unwrap().bound.get("fills/0/color").map(String::as_str), made["id"].as_str());
+}
+
+#[test]
+fn a_created_variable_takes_a_typed_colors_alpha_and_the_layer_looks_the_same() {
+    let mut s = Session::new();
+    let a = rectangle(&mut s, "#ff000080");
+    let b = rectangle(&mut s, "#0000ff");
+    let shown = |s: &Session| s.doc().unwrap().node(a).unwrap().fills[0].clone();
+    let before = shown(&s);
+    let row = collect(s.doc().unwrap(), &[a, b]).into_iter().find(|g| g.paint == before).unwrap();
+    run(&mut s, "selection.createColorVariable", json!({"targets":row.targets}));
+    let after = shown(&s);
+    let (was, now) = (before.solid_color().unwrap(), after.solid_color().unwrap());
+    assert!((was.a - now.a).abs() < 1e-3 && was.to_hex() == now.to_hex(), "the layer looks the same: {was:?} vs {now:?}");
+    let doc = s.doc().unwrap();
+    let id = doc.node(a).unwrap().bound.get("fills/0/color").cloned().unwrap();
+    let Some(figcraft_doc::VariableValue::Color(c)) = doc.variables.get_by_id(&id).unwrap().values.values().next().cloned() else { panic!() };
+    assert!(c.a < 1.0, "the typed alpha is the variable's");
+}
+
+#[test]
+fn a_created_variable_goes_in_a_chosen_or_a_new_collection_with_a_value_in_every_mode() {
+    let mut s = Session::new();
+    let a = rectangle(&mut s, "#ff0000");
+    let b = rectangle(&mut s, "#0000ff");
+    let red = group(&s, &[a, b], "FF0000");
+    // No collection yet: one is made, in the same undo step.
+    let before = s.undo_depth();
+    let made = run(&mut s, "selection.createColorVariable", json!({"targets":red.targets,"name":"Brand/Red"}));
+    assert_eq!(s.undo_depth().0, before.0 + 1);
+    assert_eq!(s.doc().unwrap().variables.collections.len(), 1);
+    assert_eq!(s.doc().unwrap().variables.get_by_id(made["id"].as_str().unwrap()).unwrap().name, "Brand/Red");
+    s.undo().unwrap();
+    assert!(s.doc().unwrap().variables.collections.is_empty());
+    run(&mut s, "variable.createCollection", json!({"name":"First"}));
+    run(&mut s, "variable.createCollection", json!({"name":"Theme","modes":["Light","Dark"]}));
+    let blue = group(&s, &[a, b], "0000FF");
+    let made = run(&mut s, "selection.createColorVariable", json!({"targets":blue.targets,"collection":"Theme"}));
+    let doc = s.doc().unwrap();
+    let theme = doc.variables.collection("Theme").unwrap();
+    assert_eq!(made["collection"].as_str(), Some(theme.id.as_str()));
+    let v = doc.variables.get_by_id(made["id"].as_str().unwrap()).unwrap();
+    assert_eq!(v.values.len(), 2);
+    assert!(v.values.values().all(|x| matches!(x, figcraft_doc::VariableValue::Color(c) if c.to_hex() == "0000FF")));
+}
+
+#[test]
+fn creating_a_variable_refuses_gradients_stale_rows_taken_names_and_unknown_collections() {
+    use figcraft_color::{Color, Gradient, GradientKind};
+    let mut s = Session::new();
+    let a = rectangle(&mut s, "#ff0000");
+    let b = rectangle(&mut s, "#ff0000");
+    let c = rectangle(&mut s, "#00ff00");
+    let ramp = Paint::gradient(Gradient::default_for(GradientKind::Linear, Color::BLACK));
+    run(&mut s, "fill.set", json!({"id":c,"paint":ramp}));
+    theme_variable(&mut s, "Taken", "#000000");
+    let doc = s.doc().unwrap();
+    let gradient = collect(doc, &[c]).into_iter().next().unwrap();
+    let red = group(&s, &[a, b], "FF0000");
+    assert!(selection_colors::create_variable_refusal(s.doc().unwrap(), &gradient.targets).is_some());
+    assert!(selection_colors::create_variable_refusal(s.doc().unwrap(), &red.targets).is_none());
+    let before = s.undo_depth();
+    let variables = s.doc().unwrap().variables.variables.len();
+    let refused = [
+        json!({"targets":gradient.targets}),
+        json!({"targets":red.targets,"name":"Taken"}),
+        json!({"targets":red.targets,"name":"  "}),
+        json!({"targets":red.targets,"collection":"Missing"}),
+        json!({"targets":[]}),
+    ];
+    for p in &refused {
+        assert!(s.execute("selection.createColorVariable", p).is_err(), "{p}");
+    }
+    run(&mut s, "fill.set", json!({"id":b,"color":"#0000ff"}));
+    let before_stale = s.undo_depth();
+    assert!(s.execute("selection.createColorVariable", &json!({"targets":red.targets})).is_err());
+    assert_eq!(s.undo_depth(), before_stale);
+    assert_eq!(s.undo_depth().0, before.0 + 1);
+    let doc = s.doc().unwrap();
+    assert_eq!(doc.variables.variables.len(), variables);
+    assert!([a, b, c].iter().all(|id| doc.node(*id).unwrap().bound.is_empty()));
+}
+
+#[test]
+fn a_variable_created_from_a_translucent_bound_row_keeps_its_alpha() {
+    let mut s = Session::new();
+    let a = rectangle(&mut s, "#ff0000");
+    let b = rectangle(&mut s, "#0000ff");
+    let old = theme_variable(&mut s, "Glass", "#00ff0080");
+    run(&mut s, "variable.bind", json!({"id":a,"field":"fill","variable":old}));
+    let shown = |s: &Session| s.doc().unwrap().node(a).unwrap().fills[0].solid_color().unwrap();
+    let before = shown(&s);
+    assert!(before.a < 1.0);
+    let row = collect(s.doc().unwrap(), &[a, b]).into_iter().find(|g| g.variable.is_some()).unwrap();
+    let made = run(&mut s, "selection.createColorVariable", json!({"targets":row.targets}));
+    let doc = s.doc().unwrap();
+    assert_eq!(doc.node(a).unwrap().bound.get("fills/0/color").map(String::as_str), made["id"].as_str());
+    let Some(figcraft_doc::VariableValue::Color(c)) = doc.variables.get_by_id(made["id"].as_str().unwrap()).unwrap().values.values().next().cloned()
+    else {
+        panic!("a color value")
+    };
+    assert!((c.a - before.a).abs() < 1e-3, "the variable keeps the bound color's alpha: {c:?} vs {before:?}");
+    let after = shown(&s);
+    assert!((after.a - before.a).abs() < 1e-3 && after.to_hex() == before.to_hex(), "the layer looks the same: {before:?} vs {after:?}");
+}
+
+#[test]
+fn a_text_range_with_its_own_fills_is_refused_and_one_inheriting_the_layers_fills_is_bound() {
+    let mut s = Session::new();
+    let id = NodeId(run(&mut s, "text.create", json!({"text":"abc","props":{"fill":"#ff0000"}}))["id"].as_u64().unwrap());
+    run(&mut s, "text.style", json!({"id":id,"start":1,"end":2,"textFills":["#0000ff"]}));
+    let blue = group(&s, &[id], "0000FF");
+    assert!(blue.targets.iter().all(|t| t.range.is_some()));
+    assert!(selection_colors::create_variable_refusal(s.doc().unwrap(), &blue.targets).is_some());
+    let before = s.undo_depth();
+    assert!(s.execute("selection.createColorVariable", &json!({"targets":blue.targets})).is_err());
+    assert_eq!(s.undo_depth(), before);
+    assert!(s.doc().unwrap().variables.variables.is_empty(), "no unused variable is left behind");
+    // The ranges showing the layer's own fills hold its binding.
+    let red = group(&s, &[id], "FF0000");
+    assert!(selection_colors::create_variable_refusal(s.doc().unwrap(), &red.targets).is_none());
+    let made = run(&mut s, "selection.createColorVariable", json!({"targets":red.targets}));
+    assert_eq!(s.doc().unwrap().node(id).unwrap().bound.get("fills/0/color").map(String::as_str), made["id"].as_str());
+}

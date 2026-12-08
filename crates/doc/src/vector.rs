@@ -183,9 +183,9 @@ pub struct StrokeRun {
     pub start: usize,
     pub end: usize,
     pub closed: bool,
-    /// Every point it passes in order: `points[i]` starts its `i`th segment and the last ends it
-    /// (`start` again when it is closed). Points on top of each other stay apart here, as the path
-    /// alone can't keep them.
+    /// The points it passes through in order, from `start` to `end` (a closed run's `start` again
+    /// at the end): `points[i]` starts its `i`th segment. Points on top of each other stay apart
+    /// here, as the path alone can't keep them.
     pub points: Vec<usize>,
 }
 
@@ -723,15 +723,6 @@ impl VectorNetwork {
         path
     }
 
-    /// The runs [`Self::stroke_path`] is made of, in its order: one per subpath (rounded points
-    /// drawn in).
-    pub fn stroke_path_runs(&self) -> Vec<StrokeRun> {
-        if let Some(r) = self.rounded() {
-            return r.stroke_path_runs();
-        }
-        self.runs(&|_| false)
-    }
-
     /// The stroke as runs for points with caps and joins of their own (rounded points drawn in):
     /// like [`Self::stroke_path`], but a run also breaks at a point with a join of its own (left
     /// open there, so the join can be drawn on its own).
@@ -740,6 +731,15 @@ impl VectorNetwork {
             return r.stroke_runs();
         }
         self.runs(&|v| self.vertices.get(v).is_some_and(|x| x.join.is_some()))
+    }
+
+    /// The runs of [`Self::stroke_path`], one per subpath in the same order (rounded points drawn
+    /// in), with the points each passes through.
+    pub fn stroke_path_runs(&self) -> Vec<StrokeRun> {
+        if let Some(r) = self.rounded() {
+            return r.stroke_path_runs();
+        }
+        self.runs(&|_| false)
     }
 
     /// Segments chained into runs: a run goes on through points of degree 2 unless `breaks` says

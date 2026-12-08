@@ -204,3 +204,135 @@ fn damaged_and_hostile_files_fail_cleanly() {
     assert!(warnings.iter().any(|w| w.contains("anything but shapes")), "{warnings:?}");
     assert!(doc.nodes().any(|n| n.is_mask), "the clip path's own shape still clips");
 }
+
+/// An asset panel (`documentLibrary`) holding `elements`, as the resources' `meta`.
+fn library(elements: Value) -> Value {
+    json!({"meta": {"ux": {"colorSwatches": [], "documentLibrary": {"version": 1, "elements": elements}}}})
+}
+
+fn style<'d>(doc: &'d Document, id: &str) -> &'d figcraft_doc::Style {
+    doc.styles.iter().find(|s| s.id == id).unwrap_or_else(|| panic!("no style {id}"))
+}
+
+/// Bold `family` text at `size` with text attributes `attrs` and styled ranges `ranges`.
+fn text_layer(name: &str, family: &str, size: f64, attrs: Value, ranges: Value) -> Value {
+    json!({"type": "text", "name": name, "transform": at(10.0, 10.0), "meta": {"ux": {"rangedStyles": ranges}},
+        "style": {"fill": solid(0, 0, 0), "font": {"family": family, "style": "Bold", "postscriptName": "Sans-Bold", "size": size},
+                  "textAttributes": attrs},
+        "text": {"frame": {"type": "area", "width": 200, "height": 40}, "paragraphs": [], "rawText": "Heading"}})
+}
+
+#[test]
+fn asset_colours_and_character_styles_become_styles() {
+    use figcraft_doc::StyleKind;
+    use figcraft_doc::color::PaintKind;
+    let elements = json!([
+        {"id": "c1", "name": "Brand blue", "type": "application/vnd.adobe.element.color+dcx",
+         "content": {"data": {"mode": "RGB", "value": {"r": 0, "g": 102, "b": 255}, "type": "process"}}},
+        {"id": "c2", "type": "application/vnd.adobe.element.color+dcx",
+         "content": {"data": {"mode": "RGB", "value": {"r": 255, "g": 0, "b": 16}, "alpha": 0.5}}},
+        {"id": "t1", "name": "Heading", "type": "application/vnd.adobe.element.characterstyle+dcx",
+         "content": {"data": {"characterStyle": {"fontFamily": "Sans", "fontStyle": "Bold", "postscriptName": "Sans-Bold",
+             "fontSize": 24, "charSpacing": 20, "lineSpacing": 32}}}},
+        {"id": "t2", "type": "application/vnd.adobe.element.characterstyle+dcx",
+         "content": {"data": {"characterStyle": {"fontFamily": "Sans", "fontStyle": "Regular", "fontSize": 14}}}},
+        {"id": "g1", "type": "application/vnd.adobe.element.gradient+dcx", "content": {"data": {}}}
+    ]);
+    let attrs = json!({"letterSpacing": 20, "lineHeight": 32});
+    let layers = json!([
+        text_layer(
+            "Linked",
+            "Sans",
+            24.0,
+            attrs.clone(),
+            json!([{"length": 7, "fontFamily": "Sans", "fontStyle": "Bold", "fontSize": 24,
+            "charSpacing": 20, "fill": {"value": 4278190335_u64}}])
+        ),
+        text_layer("Bigger", "Sans", 30.0, attrs.clone(), json!([])),
+        text_layer("Mixed", "Sans", 24.0, attrs, json!([{"length": 3, "fontSize": 24}, {"length": 4, "fontSize": 12}])),
+        text_layer("Loose", "Sans", 24.0, json!({"letterSpacing": 0}), json!([]))
+    ]);
+    let (doc, warnings) = import(&one_board(0.0, 0.0, layers, library(elements)), "Assets").unwrap();
+    assert!(warnings.iter().any(|w| w.contains("gradient assets")), "{warnings:?}");
+    let names: Vec<&str> = doc.styles.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["Brand blue", "#FF0010", "Heading", "Sans Regular 14"], "the panel's order, unnamed ones named by value");
+    let StyleKind::Paint { paints } = &style(&doc, "xd-color-0").kind else { panic!("not a colour style") };
+    let PaintKind::Solid { color: c } = &paints[0].kind else { panic!("not solid: {paints:?}") };
+    assert!(c.r.abs() < 1e-6 && (c.g - 0.4).abs() < 1e-6 && (c.b - 1.0).abs() < 1e-6, "{c:?}");
+    let StyleKind::Text { style: heading, .. } = &style(&doc, "xd-text-2").kind else { panic!("not a text style") };
+    assert_eq!((heading.font_family.as_str(), heading.font_style.as_str(), heading.font_size), ("Sans", "Bold", 24.0));
+    assert!((heading.letter_spacing.resolve(24.0) - 0.48).abs() < 1e-6, "character spacing is a share of the size");
+    assert_eq!(heading.line_height, figcraft_doc::LineHeight::Pixels(32.0), "line spacing in pixels");
+    // Text with the style's typography uses it; other sizes, mixed ranges and other spacing don't.
+    assert_eq!(named(&doc, "Linked").styles.text.as_deref(), Some("xd-text-2"));
+    for other in ["Bigger", "Mixed", "Loose"] {
+        assert_eq!(named(&doc, other).styles.text, None, "{other}");
+    }
+}
+
+#[test]
+fn legacy_swatches_and_odd_assets() {
+    let resources = json!({"meta": {"ux": {"colorSwatches": [
+        {"mode": "RGB", "value": {"r": 0, "g": 0, "b": 0}},
+        {"color": {"mode": "RGB", "value": {"r": 255, "g": 255, "b": 255}}},
+        {"value": 7}
+    ]}}});
+    let (doc, warnings) = import(&one_board(0.0, 0.0, json!([]), resources), "x").unwrap();
+    let names: Vec<&str> = doc.styles.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["#000000", "#FFFFFF"]);
+    assert!(warnings.iter().any(|w| w.contains("readable value")), "{warnings:?}");
+    // Wrong types and missing or out-of-range values never fail the import.
+    let elements = json!([
+        null, 3, {"type": 5},
+        {"type": "application/vnd.adobe.element.characterstyle+dcx", "content": {"data": {"fontFamily": "Sans", "fontSize": -1}}},
+        {"type": "application/vnd.adobe.element.characterstyle+dcx", "content": {"data": {"fontFamily": "Sans", "fontSize": 1e300, "charSpacing": 1e300}}},
+        {"type": "application/vnd.adobe.element.color+dcx", "name": 4, "content": "red"},
+        // Colours without all three channels, or in another mode, don't turn into black.
+        {"type": "application/vnd.adobe.element.color+dcx", "content": {"data": {"mode": "RGB", "value": {}}}},
+        {"type": "application/vnd.adobe.element.color+dcx", "content": {"data": {"mode": "RGB", "value": {"r": "x", "g": 0, "b": 0}}}},
+        {"type": "application/vnd.adobe.element.color+dcx", "content": {"data": {"mode": "CMYK", "value": {"r": 0, "g": 0, "b": 0}}}}
+    ]);
+    let (doc, warnings) = import(&one_board(0.0, 0.0, json!([]), library(elements)), "x").unwrap();
+    assert_eq!(doc.styles.len(), 1, "{:?}", doc.styles);
+    assert!(warnings.iter().any(|w| w.contains("readable value")), "{warnings:?}");
+}
+
+#[test]
+fn styles_sharing_typography_leave_text_unlinked() {
+    let heading = |name: &str| {
+        json!({"name": name, "type": "application/vnd.adobe.element.characterstyle+dcx",
+            "content": {"data": {"characterStyle": {"fontFamily": "Sans", "fontStyle": "Bold", "fontSize": 24}}}})
+    };
+    let layers = json!([text_layer("Title", "Sans", 24.0, json!({}), json!([]))]);
+    let (doc, _) = import(&one_board(0.0, 0.0, layers, library(json!([heading("Heading"), heading("Title copy")]))), "x").unwrap();
+    assert_eq!(doc.styles.len(), 2, "both styles come in");
+    assert_eq!(named(&doc, "Title").styles.text, None, "which of the two the text uses can't be told");
+}
+
+#[test]
+fn assets_past_the_limit_are_reported() {
+    let swatch = json!({"mode": "RGB", "value": {"r": 1, "g": 2, "b": 3}});
+    let resources = json!({"meta": {"ux": {"colorSwatches": vec![swatch; super::MAX_ASSETS + 1]}}});
+    let (doc, warnings) = import(&one_board(0.0, 0.0, json!([]), resources), "x").unwrap();
+    assert_eq!(doc.styles.len(), super::MAX_ASSETS);
+    assert!(warnings.iter().any(|w| w.contains("more than")), "{warnings:?}");
+}
+
+#[test]
+fn a_skipped_twin_past_the_limit_still_leaves_text_unlinked() {
+    let heading = |name: &str, size: f64| {
+        json!({"name": name, "type": "application/vnd.adobe.element.characterstyle+dcx",
+            "content": {"data": {"characterStyle": {"fontFamily": "Sans", "fontStyle": "Bold", "fontSize": size}}}})
+    };
+    let colour = json!({"type": "application/vnd.adobe.element.color+dcx", "content": {"data": {"mode": "RGB", "value": {"r": 1, "g": 2, "b": 3}}}});
+    // Two styles within the limit (one used by "Body"), colours up to it, then a twin of "Heading".
+    let mut elements = vec![heading("Heading", 24.0), heading("Body", 14.0)];
+    elements.extend(std::iter::repeat_n(colour, super::MAX_ASSETS - 2));
+    elements.push(heading("Heading copy", 24.0));
+    let layers = json!([text_layer("Title", "Sans", 24.0, json!({}), json!([])), text_layer("Text", "Sans", 14.0, json!({}), json!([]))]);
+    let (doc, warnings) = import(&one_board(0.0, 0.0, layers, library(Value::Array(elements))), "x").unwrap();
+    assert_eq!(doc.styles.len(), super::MAX_ASSETS);
+    assert!(warnings.iter().any(|w| w.contains("more than")), "{warnings:?}");
+    assert_eq!(named(&doc, "Title").styles.text, None, "the skipped twin makes the match ambiguous");
+    assert_eq!(named(&doc, "Text").styles.text.as_deref(), Some("xd-text-1"), "unique matches still link");
+}

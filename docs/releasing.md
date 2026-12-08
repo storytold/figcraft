@@ -242,10 +242,9 @@ adds the repo to the org's Default runner group so `macos-15-xlarge` can pick up
 
 ## Checks
 
-- `.github/workflows/ci.yml` (started by hand: `gh workflow run ci.yml --ref <branch>`; Linux
-  only): fmt, clippy `-D warnings`, tests, layering, asset attribution, wasm32 check. No macOS in
-  CI (playbook).
-- `.github/workflows/packaging-lint.yml` (started by hand for changes to `packaging/` or
-  workflows): actionlint, shellcheck, the AppRun test, a PowerShell parse, the MSI icon check,
-  the FreeBSD dry run, a grep for other products' names, xmllint, `desktop-file-validate`,
-  `appstreamcli validate` and the Flatpak manifest agreement check.
+- `.github/workflows/ci.yml` (PRs and `main`, Linux only): fmt, clippy `-D warnings`, tests,
+  layering, asset attribution, wasm32 check. No macOS in CI (playbook).
+- `.github/workflows/packaging-lint.yml` (changes to `packaging/` or workflows): actionlint,
+  shellcheck, the AppRun test, a PowerShell parse, the MSI icon check, the FreeBSD dry run, a
+  grep for other products' names, xmllint, `desktop-file-validate`, `appstreamcli validate` and
+  the Flatpak manifest agreement check.
