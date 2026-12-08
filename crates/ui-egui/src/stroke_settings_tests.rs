@@ -162,6 +162,25 @@ fn reselect(h: &mut Harness, rect: figcraft_doc::NodeId) {
 }
 
 #[test]
+fn the_link_holds_for_the_same_layers_selected_in_another_order() {
+    let (mut h, a) = dashed(&[4.0, 4.0]);
+    let b = select_dashed(&mut h, &[4.0, 4.0]);
+    let select = |h: &mut Harness, ids: [figcraft_doc::NodeId; 2]| {
+        h.app.session.execute("select.set", &json!({"ids": ids})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.session.selection(), ids.to_vec(), "the selection keeps its order");
+        h.app.ui.stroke_settings = crate::right::open_stroke_settings(&h.app);
+        h.frames(3);
+    };
+    select(&mut h, [a, b]);
+    click_link(&mut h);
+    select(&mut h, [b, a]);
+    type_into(&mut h, "stroke_dash", "10");
+    assert_eq!(dashes_of(&h, a), vec![10.0, 4.0], "still unlinked");
+    assert_eq!(dashes_of(&h, b), vec![10.0, 4.0], "still unlinked");
+}
+
+#[test]
 fn the_link_belongs_to_its_document_and_selection() {
     let (mut h, a) = dashed(&[4.0, 4.0]);
     let first = h.app.session.ds().unwrap().uid;

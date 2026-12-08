@@ -237,9 +237,13 @@ fn dash_gap_linked(chosen: Option<bool>, pair: [f64; 2]) -> bool {
 }
 
 /// Where the link chosen for layers `ids` of document `doc` is kept. Node ids are only unique in
-/// their document, so each document and selection has its own entry.
+/// their document, so each document and selection has its own entry; the same layers selected in
+/// another order are the same selection.
 fn dash_gap_link_id(doc: Option<u64>, ids: &[NodeId]) -> Id {
-    Id::unique("stroke_dash_gap_link").with((doc, ids))
+    let mut layers = ids.to_vec();
+    layers.sort_unstable();
+    layers.dedup();
+    Id::unique("stroke_dash_gap_link").with((doc, layers))
 }
 
 /// The first dash and gap of a pattern (a lone value is both).
@@ -611,6 +615,9 @@ mod tests {
         assert_eq!(dash_gap_link_id(Some(1), &ids), dash_gap_link_id(Some(1), &[NodeId(1)]));
         assert_ne!(dash_gap_link_id(Some(1), &ids), dash_gap_link_id(Some(2), &ids), "same ids, another document");
         assert_ne!(dash_gap_link_id(Some(1), &ids), dash_gap_link_id(Some(1), &[NodeId(2)]), "another selection");
+        let (a, b) = (NodeId(3), NodeId(7));
+        assert_eq!(dash_gap_link_id(Some(1), &[a, b]), dash_gap_link_id(Some(1), &[b, a]), "the same layers in another order");
+        assert_ne!(dash_gap_link_id(Some(1), &[a, b]), dash_gap_link_id(Some(1), &[a]), "fewer layers");
     }
 
     #[test]
