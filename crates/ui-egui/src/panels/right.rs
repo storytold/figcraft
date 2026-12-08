@@ -1079,7 +1079,7 @@ fn pin_square(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], c: SelConstraints) 
         let name = pin.name();
         a11y::toggle(&resp, name, on);
         let stroke = if on {
-            Stroke::new(2.0, t.accent)
+            Stroke::new(2.0, crate::theme::accent_mark(&t, t.field))
         } else if resp.hovered() || resp.has_focus() {
             Stroke::new(2.0, t.text)
         } else {

@@ -132,6 +132,36 @@ fn an_axis_the_layers_share_shows_and_adds_to_their_constraint_when_the_other_di
     }
 }
 
+#[test]
+fn a_pinned_side_still_shows_when_the_accent_is_the_fields_colour() {
+    use crate::theme::{BRAND, Tokens, ratio};
+    let (mut u, _) = child();
+    for theme in ["view.themeLight", "view.themeDark"] {
+        u.app.session.execute(theme, &json!({})).unwrap();
+        u.frame(vec![]);
+        let field = Tokens::get(&u.ctx).field;
+        let hex = format!("#{:02X}{:02X}{:02X}", field.r(), field.g(), field.b());
+        u.app.session.execute("pref.accentColor", &json!({"color": hex})).unwrap();
+        u.frame(vec![]);
+        let out = u.frame_output(vec![]);
+        let t = Tokens::get(&u.ctx);
+        assert_eq!(t.accent, field, "{theme}: the accent is the field's colour");
+        // The rectangle is pinned left and top: those bars are lit.
+        let left = part(&u, Pin::Left);
+        let lit: Vec<_> = crate::live_tests::flat(&out.shapes)
+            .into_iter()
+            .filter_map(|s| match s {
+                egui::Shape::LineSegment { points, stroke } if stroke.width >= 2.0 && left.contains(points[0]) => Some(stroke.color),
+                _ => None,
+            })
+            .collect();
+        assert!(!lit.is_empty(), "{theme}: the pinned side is drawn");
+        for c in lit {
+            assert!(ratio(c, t.field) >= ratio(BRAND, t.field).min(3.0), "{theme}: the pinned side {c:?} on the field {:?}", t.field);
+        }
+    }
+}
+
 fn key(u: &mut Ui, key: egui::Key, modifiers: Modifiers) {
     for pressed in [true, false] {
         u.frame_with(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }], modifiers);

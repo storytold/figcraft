@@ -150,6 +150,24 @@ pub fn accent_mark(t: &Tokens, ground: Color32) -> Color32 {
     if ratio(t.accent, ground) >= ratio(BRAND, ground).min(MARK_CONTRAST) { t.accent } else { accent_over(t, ground) }
 }
 
+/// A progress bar's fill on its `track`: the accent's deeper shade (the darker green by default)
+/// while it shows there as well as that green does, else the shade [`accent_over`] picks.
+pub fn progress(t: &Tokens, track: Color32) -> Color32 {
+    if ratio(t.accent_strong, track) >= ratio(ACCENT, track).min(MARK_CONTRAST) { t.accent_strong } else { accent_over(t, track) }
+}
+
+/// The fill of a selected vector point or handle, drawn in the canvas accent `col` beside the white
+/// fill of the unselected ones: `col` while it stands apart from white (the greens do), else a
+/// deeper shade of it at 3:1 on white, so a white or near-white accent still tells them apart.
+pub fn selected_point(col: Color32) -> Color32 {
+    let col = Color32::from_rgb(col.r(), col.g(), col.b());
+    if ratio(col, Color32::WHITE) >= POINT_STEP { col } else { shade(col, Color32::BLACK, |x| ratio(x, Color32::WHITE) >= MARK_CONTRAST) }
+}
+
+/// How far a selected point's fill stands from the white of an unselected one, at the least (the
+/// bright green is 1.8:1).
+const POINT_STEP: f32 = 1.5;
+
 /// An accent fill that marks a state (an active tool, a checked box, a toggle that is on) or a
 /// primary button at `r`, with [`Tokens::accent_edge`] around it so it keeps its shape when the
 /// accent is the panel's own colour.
@@ -1003,6 +1021,46 @@ mod tests {
                     let m = accent_mark(&t, g);
                     assert!(ratio(m, g) >= ratio(BRAND, g).min(MARK_CONTRAST), "accent {accent:?}: the mark {m:?} on {g:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn selected_vector_points_stand_apart_from_the_white_ones_whatever_the_accent() {
+        // The greens draw as before.
+        assert_eq!(selected_point(BRAND), BRAND);
+        assert_eq!(selected_point(ACCENT), ACCENT);
+        let ctx = Context::default();
+        let presets = figcraft_engine::ACCENT_PRESETS.map(|(_, hex)| accent_color(hex));
+        let near_white = [Color32::from_rgb(0xF5, 0xF5, 0xF5), Color32::from_rgb(0xEE, 0xFF, 0xEE)];
+        let pages = [
+            Color32::WHITE,
+            Color32::from_rgb(0xF5, 0xF5, 0xF5),
+            Color32::from_rgb(0x50, 0x50, 0x50),
+            Color32::from_rgb(0x1E, 0x1E, 0x1E),
+            Color32::BLACK,
+        ];
+        for base in [Tokens::light(), Tokens::dark()] {
+            for accent in presets.into_iter().chain(EDGE_ACCENTS).chain(near_white) {
+                apply(&ctx, base.with_accent(accent));
+                for page in pages {
+                    set_canvas_page(&ctx, page);
+                    let on = selected_point(canvas_accent(&ctx));
+                    assert!(ratio(on, Color32::WHITE) >= POINT_STEP, "accent {accent:?} on {page:?}: a selected point {on:?} beside a white one");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_progress_bar_shows_on_its_track_and_the_green_keeps_its_shade() {
+        for base in [Tokens::light(), Tokens::dark()] {
+            assert_eq!(progress(&base, base.hover), ACCENT, "the darker green as before");
+            let presets = figcraft_engine::ACCENT_PRESETS.map(|(_, hex)| accent_color(hex));
+            for accent in presets.into_iter().chain(EDGE_ACCENTS).chain([base.hover, base.panel]) {
+                let t = base.with_accent(accent);
+                let p = progress(&t, t.hover);
+                assert!(ratio(p, t.hover) >= ratio(ACCENT, t.hover).min(MARK_CONTRAST), "accent {accent:?}: the bar {p:?} on its track");
             }
         }
     }

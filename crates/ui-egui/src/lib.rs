@@ -51,6 +51,8 @@ pub mod widgets;
 pub mod windows;
 
 #[cfg(test)]
+mod accent_preferences_tests;
+#[cfg(test)]
 mod agent_roots_tests;
 #[cfg(test)]
 mod agents_preferences_tests;
