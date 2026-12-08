@@ -970,3 +970,30 @@ fn the_reopen_closed_tab_shortcut_works_on_the_home_screen() {
     assert_eq!(reopened, vec![Some(path)]);
     assert!(!u.app.ui.home, "the reopened file is in front");
 }
+
+/// One press is one step back through the closed tabs, also when egui reruns the frame: with the
+/// last closed file gone, the press only reports it and the file closed before stays closed.
+#[test]
+fn a_discarded_pass_does_not_reopen_a_second_tab_on_the_home_screen() {
+    let dir = std::env::temp_dir().join(format!("figcraft-home-reopen-discard-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let first = dir.join("first.figcraft").to_string_lossy().into_owned();
+    let gone = dir.join("gone.figcraft").to_string_lossy().into_owned();
+    let mut u = Ui::new(Session::new());
+    u.app.run("file.save", json!({"path": first})).unwrap();
+    u.app.run("file.new", json!({})).unwrap();
+    u.app.run("file.save", json!({"path": gone})).unwrap();
+    // First, then the one that will be gone: that is the last closed.
+    u.app.run("file.close", json!({"index": 0})).unwrap();
+    u.app.run("file.close", json!({"index": 0})).unwrap();
+    std::fs::remove_file(&gone).unwrap();
+    u.frame(vec![]);
+    assert!(u.app.session.docs.is_empty(), "the home screen, nothing open");
+
+    let t = |pressed| Event::Key { key: Key::T, physical_key: None, pressed, repeat: false, modifiers: Modifiers::SHIFT | Modifiers::COMMAND };
+    u.frame_raw_with_discard(egui::RawInput { events: vec![t(true), t(false)], ..Default::default() });
+    u.frame(vec![]);
+    let opened = u.app.session.docs.len();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(opened, 0, "the missing file is reported; the one closed before it waits for the next press");
+}

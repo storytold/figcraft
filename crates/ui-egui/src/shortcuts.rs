@@ -76,7 +76,9 @@ const HOME_COMMANDS: &[&str] = &["file.reopenClosed"];
 /// The home screen's share of the keymap: a key bound (by default or by the user) to one of
 /// [`HOME_COMMANDS`] runs it, unless a field has the keyboard.
 pub(crate) fn home_keys(app: &mut FigApp, ctx: &Context) {
-    if crate::a11y::field_focused(ctx) {
+    // Keys are handled in the first pass only, as on the canvas: a rerun of a discarded pass must
+    // not take them again.
+    if ctx.current_pass_index() > 0 || crate::a11y::field_focused(ctx) {
         return;
     }
     let events: Vec<Event> = ctx.input(|i| i.events.clone());
