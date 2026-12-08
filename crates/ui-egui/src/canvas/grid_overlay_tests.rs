@@ -1,8 +1,9 @@
 //! Layout grids show on every frame that has them, not only on the page's top-level frames
 //! (#3221): a frame nested in another frame or in a group draws its grids, a hidden container or
-//! grid hides them, and a frame that clips its content cuts its nested frames' grids to its box.
+//! grid hides them, and a frame that clips its content cuts its nested frames' grids to its
+//! outline, rounded corners included.
 
-use egui::{Color32, Context, LayerId, Rect, pos2, vec2};
+use egui::{Color32, Context, LayerId, Pos2, Rect, Shape, pos2, vec2};
 use figcraft_doc::NodeId;
 use figcraft_engine::Session;
 use serde_json::{Value, json};
@@ -99,13 +100,32 @@ fn a_frame_in_a_group_draws_its_grids_and_a_hidden_container_hides_them() {
     assert!(drawn(&app, &ctx) < grouped, "a hidden group hides its frame's grids");
 }
 
-/// How many shapes the canvas overlays draw clipped to inside `r` (screen points).
-fn drawn_within(app: &FigApp, ctx: &Context, r: Rect) -> usize {
+/// The points of every line and filled shape one frame of the canvas overlays draws, a list per
+/// shape (screen points).
+fn drawn_points(app: &FigApp, ctx: &Context) -> Vec<Vec<Pos2>> {
     let mut out = ctx.run_ui(Default::default(), |ui| {
         overlays(app, &ui.ctx().layer_painter(LayerId::background()), &Tokens::light());
     });
     out.textures_delta.clear();
-    out.shapes.iter().filter(|s| r.expand(0.5).contains_rect(s.clip_rect)).count()
+    out.shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            Shape::LineSegment { points, .. } => Some(points.to_vec()),
+            Shape::Path(p) => Some(p.points.clone()),
+            Shape::Rect(r) => Some(vec![r.rect.left_top(), r.rect.right_top(), r.rect.right_bottom(), r.rect.left_bottom()]),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The shapes `after` draws that `before` didn't.
+fn added(before: &[Vec<Pos2>], after: Vec<Vec<Pos2>>) -> Vec<Vec<Pos2>> {
+    after.into_iter().filter(|s| !before.contains(s)).collect()
+}
+
+/// How many shapes the canvas overlays draw inside `r` (screen points).
+fn drawn_within(app: &FigApp, ctx: &Context, r: Rect) -> usize {
+    drawn_points(app, ctx).iter().filter(|s| s.iter().all(|p| r.expand(0.5).contains(*p))).count()
 }
 
 #[test]
@@ -137,4 +157,55 @@ fn a_clipping_frame_cuts_its_nested_frames_grids_to_its_box() {
     assert!(layers.iter().any(|(c, k)| *c == partly && k.is_none()));
     assert!(drawn(&app, &ctx) > all, "the frame outside draws its grids too");
     assert_eq!(drawn_within(&app, &ctx, outer_on_screen), within_before, "nothing is cut to the outer frame");
+}
+
+#[test]
+fn a_clipping_frames_rounded_corners_cut_its_nested_frames_grids() {
+    for kind in ["grid", "columns", "rows"] {
+        let mut s = Session::new();
+        // A circle: a 100 × 100 frame rounded by half its side.
+        let outer = frame_at(&mut s, None, 0, 0);
+        s.execute("node.set", &json!({"id": outer, "props": {"cornerRadius": 50}})).unwrap();
+        // In its top-left corner, mostly outside the circle.
+        let corner = id(s.execute("node.create", &json!({"type": "frame", "x": 0, "y": 0, "width": 40, "height": 40, "parent": outer})).unwrap());
+        let (mut app, ctx) = app(s);
+        let before = drawn_points(&app, &ctx);
+        app.session.execute("grid.add", &json!({"ids": [corner], "grid": {"kind": kind}})).unwrap();
+        let grid = added(&before, drawn_points(&app, &ctx));
+        assert!(!grid.is_empty(), "{kind}: the part inside the circle shows");
+        let (centre, edge) = (app.to_screen(50.0, 50.0), app.to_screen(100.0, 50.0));
+        let radius = (edge - centre).length();
+        for p in grid.iter().flatten() {
+            assert!((*p - centre).length() <= radius + 0.5, "{kind}: {p:?} is outside the rounded corner");
+        }
+        // Square corners leave the frame's own corner showing.
+        app.session.execute("node.set", &json!({"id": outer, "props": {"cornerRadius": 0}})).unwrap();
+        let square = added(&before, drawn_points(&app, &ctx));
+        assert!(square.iter().flatten().any(|p| (*p - centre).length() > radius + 1.0), "{kind}: the square corner shows the grid");
+    }
+}
+
+#[test]
+fn a_concave_outline_cuts_a_line_into_the_parts_inside_it() {
+    use figcraft_geom::{BezPath, Point};
+    // A U: a 30 × 30 square with a 10 × 20 notch cut from the middle of its top.
+    let mut u = BezPath::new();
+    u.move_to((0.0, 0.0));
+    for p in [(10.0, 0.0), (10.0, 20.0), (20.0, 20.0), (20.0, 0.0), (30.0, 0.0), (30.0, 30.0), (0.0, 30.0)] {
+        u.line_to(p);
+    }
+    u.close_path();
+    let area = super::grid_clip::ClipArea::of(&u, 0.1);
+    let across = area.segment(Point::new(-5.0, 10.0), Point::new(35.0, 10.0));
+    assert_eq!(across.len(), 2, "both arms, not the notch: {across:?}");
+    assert!(across.iter().all(|(a, b)| a.x.max(b.x) <= 10.0 + 1e-9 || a.x.min(b.x) >= 20.0 - 1e-9));
+    let length: f64 = across.iter().map(|(a, b)| (*b - *a).hypot()).sum();
+    assert!((length - 20.0).abs() < 1e-9, "the arms' width: {length}");
+    // A band over the notch keeps the two arms' parts.
+    let band = [Point::new(5.0, 5.0), Point::new(25.0, 5.0), Point::new(25.0, 15.0), Point::new(5.0, 15.0)];
+    let parts = area.polygon(&band);
+    // Shoelace areas of the parts.
+    let area_of = |p: &Vec<Point>| (0..p.len()).map(|i| p[i].to_vec2().cross(p[(i + 1) % p.len()].to_vec2())).sum::<f64>().abs() / 2.0;
+    let covered: f64 = parts.iter().map(area_of).sum();
+    assert!((covered - 100.0).abs() < 1e-6, "two 5 × 10 parts: {covered}");
 }

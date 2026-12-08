@@ -18,6 +18,7 @@ mod autopan;
 mod background;
 mod builder;
 mod drag_sprite;
+mod grid_clip;
 pub(crate) mod input;
 pub(crate) use input::release_fields_for_press;
 mod outline;

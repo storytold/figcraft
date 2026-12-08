@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use super::builder::{builder_overlay, hatched, region_hatch};
+use super::grid_clip::ClipArea;
 use super::outline::{TextOnScreen, draw_outline, node_quad, outline_colour, outline_shapes, quad, slot_badges, stroke, swap_highlight};
 use super::rulers::{boards, fmt, grid_layers, rulers};
 use super::{
@@ -26,7 +27,7 @@ pub(super) fn overlays(app: &FigApp, painter: &egui::Painter, t: &Tokens) -> Vec
     // Layout grids of every frame that shows, nested ones too; the focus view's of its frame.
     let focus = ds.focused();
     if view.layout_grids {
-        all_layout_grids(app, painter, &doc, focus.unwrap_or(page));
+        all_layout_grids(app, painter, &doc, focus.unwrap_or(page), zoom);
     }
     // Frame labels for top-level frames (also those in sections); the focus view labels only its
     // frame.
@@ -201,35 +202,62 @@ fn pixel_grid(app: &FigApp, painter: &egui::Painter) {
 }
 
 /// The layout grids of `root` and of every frame under it that shows ([`grid_layers`]), nested
-/// ones included, each cut to what its clipping frames show; off-screen and rotated frames draw
-/// none.
-fn all_layout_grids(app: &FigApp, painter: &egui::Painter, doc: &Document, root: NodeId) {
+/// ones included, each cut to the outlines of the frames that clip it (rounded corners and all);
+/// off-screen and rotated frames draw none.
+fn all_layout_grids(app: &FigApp, painter: &egui::Painter, doc: &Document, root: NodeId, zoom: f64) {
     let screen = |r: figcraft_geom::Rect| Rect::from_two_pos(app.to_screen(r.x0, r.y0), app.to_screen(r.x1, r.y1));
+    // Outlines are followed to within a quarter of a screen point.
+    let tolerance = if zoom.is_finite() && zoom > 0.0 { (0.25 / zoom).max(1e-6) } else { 0.25 };
     for (c, clip) in grid_layers(doc, root) {
         let (Some(n), Some(b)) = (doc.node(c), doc.world_bounds(c)) else { continue };
         if !screen(b).intersects(app.canvas.rect) || !figcraft_layout::grids_shown(doc, c) {
             continue;
         }
-        match clip {
-            Some(k) => layout_grids(app, &painter.with_clip_rect(painter.clip_rect().intersect(screen(k))), doc, c, n),
-            None => layout_grids(app, painter, doc, c, n),
-        }
+        let areas: Vec<ClipArea> = match clip {
+            Some(_) => doc
+                .ancestors(c)
+                .into_iter()
+                .filter_map(|a| doc.node(a))
+                .filter(|a| a.clip && a.kind.is_frame_like())
+                .filter_map(|a| {
+                    let mut p = figcraft_doc::geometry::shape_path(a)?;
+                    p.apply_affine(doc.world_transform(a.id));
+                    Some(ClipArea::of(&p, tolerance))
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        layout_grids(app, painter, doc, c, n, &areas);
     }
 }
 
-/// The layout grids of frame `c` (`n`).
-fn layout_grids(app: &FigApp, painter: &egui::Painter, doc: &Document, c: NodeId, n: &figcraft_doc::Node) {
+/// The layout grids of frame `c` (`n`), cut to every area in `clip`.
+fn layout_grids(app: &FigApp, painter: &egui::Painter, doc: &Document, c: NodeId, n: &figcraft_doc::Node, clip: &[ClipArea]) {
     let w = doc.world_transform(c);
+    let on_screen = |p: Point| app.to_screen(p.x, p.y);
     for g in n.grids.iter().filter(|g| g.visible) {
         let col = doc_c32(painter.ctx(), g.color);
         for r in figcraft_layout::grid_lines(g, n.width, n.height) {
-            let a = w * Point::new(r.x0, r.y0);
-            let b = w * Point::new(r.x1, r.y1);
-            let (sa, sb) = (app.to_screen(a.x, a.y), app.to_screen(b.x, b.y));
             if g.kind == figcraft_doc::GridKind::Grid {
-                painter.line_segment([sa, sb], stroke(col, 1.0));
+                let mut parts = vec![(w * Point::new(r.x0, r.y0), w * Point::new(r.x1, r.y1))];
+                for area in clip {
+                    parts = parts.into_iter().flat_map(|(a, b)| area.segment(a, b)).collect();
+                }
+                for (a, b) in parts {
+                    painter.line_segment([on_screen(a), on_screen(b)], stroke(col, 1.0));
+                }
+            } else if clip.is_empty() {
+                let (a, b) = (w * Point::new(r.x0, r.y0), w * Point::new(r.x1, r.y1));
+                painter.rect_filled(Rect::from_two_pos(on_screen(a), on_screen(b)), CornerRadius::ZERO, col);
             } else {
-                painter.rect_filled(Rect::from_two_pos(sa, sb), CornerRadius::ZERO, col);
+                let corners = [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)];
+                let mut parts = vec![corners.iter().map(|(x, y)| w * Point::new(*x, *y)).collect::<Vec<_>>()];
+                for area in clip {
+                    parts = parts.iter().flat_map(|p| area.polygon(p)).collect();
+                }
+                for p in parts {
+                    painter.add(Shape::convex_polygon(p.into_iter().map(on_screen).collect(), col, Stroke::NONE));
+                }
             }
         }
     }

@@ -29,7 +29,7 @@ pub(super) fn boards(doc: &Document, page: NodeId) -> Vec<NodeId> {
 /// under it that has grids and shows (it and its containers visible, not in a section whose
 /// contents are hidden), at any depth, so a frame nested in another shows its grids too. Each
 /// comes with the page area its clipping frames leave it (`None`: unclipped), the box around each
-/// such frame; a layer clipped away entirely is left out.
+/// such frame, which drawing then cuts to their outlines; a layer clipped away entirely is left out.
 pub(super) fn grid_layers(doc: &Document, root: NodeId) -> Vec<(NodeId, Option<figcraft_geom::Rect>)> {
     let clip_of = |clip: Option<figcraft_geom::Rect>, n: &figcraft_doc::Node| {
         if n.clip
