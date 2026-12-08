@@ -161,16 +161,18 @@ fn borders_of_different_widths_become_stroked_copies() {
     );
     card = styled(card, "shadows", json!([shadow]));
     card = styled(card, "contextSettings", json!({"_class": "graphicsContextSettings", "blendMode": 2, "opacity": 0.5}));
+    card = styled(card, "blur", json!({"_class": "blur", "isEnabled": true, "radius": 2, "type": 0}));
     let after = r("After");
     let (doc, warnings) = open(vec![card, after]);
     let board = node(&doc, "Board");
     let names: Vec<&str> = board.children.iter().map(|c| doc.node(*c).unwrap().name.as_str()).collect();
     assert_eq!(names, ["Card", "After"]);
-    // One frame in the layer's place holds the layer and its copies, and fades and blends them
-    // together.
+    // One frame in the layer's place holds the layer and its copies, and fades, blends and blurs
+    // them together.
     let group = doc.node(board.children[0]).unwrap();
     assert_eq!(group.kind, NodeKind::Frame);
     assert!((group.opacity - 0.5).abs() < 1e-6 && group.blend == BlendMode::Multiply, "{group:?}");
+    assert!(group.effects.len() == 1 && matches!(group.effects[0].kind, EffectKind::LayerBlur(_)), "{:?}", group.effects);
     let names: Vec<&str> = group.children.iter().map(|c| doc.node(*c).unwrap().name.as_str()).collect();
     assert_eq!(names, ["Card", "Card (border)", "Card (border)"], "copies right above the layer, bottom to top");
     let kids: Vec<&figcraft_doc::Node> = group.children.iter().map(|c| doc.node(*c).unwrap()).collect();
@@ -191,7 +193,8 @@ fn borders_of_different_widths_become_stroked_copies() {
     assert_eq!(red(kids[0]), [1.0, 2.0]);
     assert_eq!(kids[0].strokes.len(), 3);
     assert_eq!((kids[0].stroke.align, kids[0].stroke.weight), (StrokeAlign::Inside, 1.0));
-    assert!(!kids[0].fills.is_empty() && !kids[0].effects.is_empty());
+    assert!(!kids[0].fills.is_empty());
+    assert!(kids[0].effects.len() == 1 && matches!(kids[0].effects[0].kind, EffectKind::DropShadow(_)), "{:?}", kids[0].effects);
     // The copies: one per later run, with nothing but their borders, in the layer's place.
     assert_eq!(red(kids[1]), [3.0, 4.0]);
     assert_eq!((kids[1].stroke.align, kids[1].stroke.weight), (StrokeAlign::Outside, 4.0));

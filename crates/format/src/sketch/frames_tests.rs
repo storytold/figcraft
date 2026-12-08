@@ -212,6 +212,43 @@ fn masters_and_instances_keep_frame_styles_and_stacks() {
     }
 }
 
+/// A master with borders of different widths stays the component its instances link to: its
+/// borders are drawn by copies over its layers, outside its stack, in its own place.
+#[test]
+fn masters_with_borders_of_different_widths_stay_live() {
+    let border = |pos: i64, t: f64| json!({"_class": "border", "isEnabled": true, "fillType": 0, "color": color(0.0, 0.0, 0.0, 1.0), "position": pos, "thickness": t});
+    let mut m = master("M", "S", "Button", 120.0, 44.0, vec![rect("Label", 0.0, 0.0, 60.0, 20.0)]);
+    m["groupBehavior"] = json!(1);
+    m["style"]["borders"] = json!([border(1, 1.0), border(2, 4.0)]);
+    let m = stack(m, 0, 1, 1, 10.0, [0.0; 4]);
+    let z = sketch_zip(
+        "2026.3.1",
+        196,
+        document(&["P", "S"]),
+        &[page("P", "Page", vec![instance("I", "S", 0.0, 0.0, 120.0, 44.0, &[])]), page("S", "Symbols", vec![m])],
+        &[],
+    );
+    let (doc, _) = import(&z, "f").unwrap();
+    let main = doc.nodes().find(|n| matches!(n.kind, NodeKind::Component { .. })).expect("the master is a component");
+    let inst = doc.nodes().find(|n| matches!(n.kind, NodeKind::Instance { .. })).expect("the instance stays an instance");
+    let NodeKind::Instance { component, .. } = inst.kind else { panic!("not an instance") };
+    assert_eq!(component, main.id, "the instance links to the master");
+    assert_eq!(main.name, "Button");
+    for n in [main, inst] {
+        assert!(n.strokes.is_empty(), "{}: its borders are all copies, in order", n.name);
+        let kids: Vec<&Node> = n.children.iter().map(|c| doc.node(*c).unwrap()).collect();
+        let copies: Vec<&&Node> = kids.iter().filter(|k| k.name.ends_with("(border)")).collect();
+        assert_eq!(copies.len(), 2, "{}", n.name);
+        // Stretched over it, out of its stack, the first border at the bottom.
+        let weights: Vec<f64> = copies.iter().rev().map(|c| c.stroke.weight).collect();
+        assert_eq!(weights, [1.0, 4.0], "{}: the stack draws its first layer on top", n.name);
+        for c in copies {
+            assert!(c.child_layout.absolute && (c.width, c.height) == (120.0, 44.0), "{}: {c:?}", n.name);
+        }
+        assert!(kids.iter().any(|k| k.name == "Label" && !k.child_layout.absolute));
+    }
+}
+
 fn solid_of(n: &Node) -> Option<[f32; 3]> {
     n.fills.iter().find_map(|p| match &p.kind {
         figcraft_doc::color::PaintKind::Solid { color } => Some([color.r, color.g, color.b]),

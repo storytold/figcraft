@@ -211,6 +211,39 @@ fn sketch_translucent_layers_fade_their_borders_together() {
     assert!(c.green() > 100 && c.blue() > 200 && (i32::from(c.red()) - i32::from(c.green())).abs() < 20, "overlap: {c:?}");
 }
 
+/// A blurred layer's borders are blurred as one, as Sketch blurs the drawn layer: a red border
+/// wholly under a wider blue one never shows, even at the soft edges of the blur.
+#[test]
+fn sketch_blurred_layers_blur_their_borders_together() {
+    let border = |pos: i64, t: f64, rgb: [f64; 3]| {
+        json!({"isEnabled": true, "fillType": 0, "position": pos, "thickness": t,
+            "color": {"red": rgb[0], "green": rgb[1], "blue": rgb[2], "alpha": 1}})
+    };
+    let card = shape(
+        "rectangle",
+        "Card",
+        [20.0, 20.0, 40.0, 40.0],
+        json!({"style": {"fills": [], "borders": [border(1, 2.0, [1.0, 0.0, 0.0]), border(0, 8.0, [0.0, 0.0, 1.0])],
+            "blur": {"isEnabled": true, "radius": 3, "type": 0}}}),
+    );
+    let board = shape("artboard", "Board", [0.0, 0.0, 80.0, 80.0], json!({"layers": [card]}));
+    let data = base64::engine::general_purpose::STANDARD.encode(sketch_with("50.2", &[("A", "Page")], &[board]));
+    let mut s = Session::new();
+    s.execute("file.open", &json!({"data": data, "name": "x.sketch"})).unwrap();
+    let doc = s.doc().unwrap();
+    let board = doc.nodes().find(|n| n.name == "Board").unwrap().id;
+    let pix = figcraft_render::render_node(doc, board, 1.0).unwrap();
+    // Blue over white has as much red as green; red blurred on its own would show through the
+    // blurred blue's soft edges.
+    let mut bluest = 255;
+    for x in 0..40 {
+        let c = pix.pixel(x, 40).unwrap();
+        assert!(i32::from(c.red()) - i32::from(c.green()) < 8, "x {x}: {c:?}");
+        bluest = bluest.min(c.red());
+    }
+    assert!(bluest < 100, "the border draws");
+}
+
 /// Border copies of a stack item move and resize with it when the stack lays an instance out
 /// again for its size.
 #[test]

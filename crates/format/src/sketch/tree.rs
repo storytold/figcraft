@@ -448,6 +448,10 @@ const NOT_COPIED: [&str; 35] = [
 /// it, so they move, resize and fade as one: an auto layout lays the frame out as the item and
 /// its constraints resize the layer and copies together. The frame takes the layer's id (stacks,
 /// links and overrides find it), place, visibility, opacity and blend mode, the layer a new id.
+/// Its layer blurs go on the frame too, blurring the layer and its borders as one.
+/// A component or instance keeps its place and identity (instances link to their component by
+/// it): all its borders, its own strokes the bottom run, become copies over its layers, outside
+/// its auto layout (see [`bordered_in_place`]).
 /// Other layers, and masks (a frame would stop them masking the layers above; see [`children`]),
 /// as they are.
 fn bordered(mut node: JsonMap<String, Value>) -> JsonMap<String, Value> {
@@ -470,7 +474,22 @@ fn bordered(mut node: JsonMap<String, Value>) -> JsonMap<String, Value> {
         let bb = world.transform_rect_bbox(Rect::new(0.0, 0.0, n("x"), n("y")));
         json!({"x": bb.x0, "y": bb.y0, "width": bb.width(), "height": bb.height()})
     });
+    if matches!(node.get("type").and_then(Value::as_str), Some("COMPONENT" | "INSTANCE")) {
+        bordered_in_place(&mut node, abs);
+        return node;
+    }
+    // Layer blurs: of the whole, on the frame.
+    let mut blurs = Vec::new();
+    if let Some(Value::Array(effects)) = node.get_mut("effects") {
+        let (blur, rest): (Vec<Value>, Vec<Value>) =
+            std::mem::take(effects).into_iter().partition(|e| e.get("type").and_then(Value::as_str) == Some("LAYER_BLUR"));
+        *effects = rest;
+        blurs = blur;
+    }
     let mut group = JsonMap::new();
+    if !blurs.is_empty() {
+        group.insert("effects".into(), Value::Array(blurs));
+    }
     group.insert("type".into(), json!("FRAME"));
     for k in ["id", "name", "relativeTransform", "constraints", "visible", "locked", "opacity", "blendMode"] {
         if let Some(v) = node.remove(k) {
@@ -495,9 +514,55 @@ fn bordered(mut node: JsonMap<String, Value>) -> JsonMap<String, Value> {
     group
 }
 
+/// [`bordered`] for a component or instance `node` (placed at `abs`): its own strokes and the
+/// borders it can't carry as stroked copies stretched over its layers, above them, out of its auto
+/// layout; it composites, fades and blurs them with its layers.
+fn bordered_in_place(node: &mut JsonMap<String, Value>, abs: Value) {
+    let mut own = JsonMap::new();
+    for k in ["strokes", "strokeWeight", "strokeAlign", "individualStrokeWeights"] {
+        if let Some(v) = node.remove(k) {
+            own.insert(k.into(), v);
+        }
+    }
+    if let Some(Value::Array(runs)) = node.get_mut(super::style::MORE_BORDERS) {
+        runs.insert(0, Value::Object(own));
+    }
+    let stacked = node.contains_key("layoutMode");
+    let copies: Vec<Value> = border_copies(node)
+        .into_iter()
+        .map(|mut c| {
+            if let Some(m) = c.as_object_mut() {
+                for k in ["opacity", "blendMode", "locked"] {
+                    m.remove(k);
+                }
+                m.insert("visible".into(), json!(true));
+                m.insert("relativeTransform".into(), json!([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]));
+                m.insert("absoluteBoundingBox".into(), abs.clone());
+                m.insert("constraints".into(), json!({"horizontal": "LEFT_RIGHT", "vertical": "TOP_BOTTOM"}));
+                if stacked {
+                    m.insert("layoutPositioning".into(), json!("ABSOLUTE"));
+                }
+            }
+            c
+        })
+        .collect();
+    let first_on_top = node.get("itemReverseZIndex").and_then(Value::as_bool) == Some(true);
+    let kids = node.entry("children").or_insert_with(|| json!([]));
+    if let Value::Array(kids) = kids {
+        if first_on_top {
+            // The first layer draws on top: the copies go first, the topmost first.
+            let old = std::mem::take(kids);
+            kids.extend(copies.into_iter().rev());
+            kids.extend(old);
+        } else {
+            kids.extend(copies);
+        }
+    }
+}
+
 /// The borders of `node` its own strokes can't carry (other widths or positions, see
 /// `style::MORE_BORDERS`), taken out of it, as stroked copies of it to draw right above it, bottom
-/// to top: same place, shape, dashes and ends, no fills and no effects but layer blurs.
+/// to top: same place, shape, dashes and ends, no fills and no effects.
 /// Each is named after the layer with " (border)"; a frame's, component's or instance's is an
 /// empty frame.
 pub(crate) fn border_copies(node: &mut JsonMap<String, Value>) -> Vec<Value> {
@@ -529,18 +594,6 @@ pub(crate) fn border_copies(node: &mut JsonMap<String, Value>) -> Vec<Value> {
         }
     }
     base.insert("fills".into(), json!([]));
-    let blurs: Vec<Value> = node
-        .get("effects")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
-        .iter()
-        .filter(|e| e.get("type").and_then(Value::as_str) == Some("LAYER_BLUR"))
-        .cloned()
-        .collect();
-    if !blurs.is_empty() {
-        base.insert("effects".into(), Value::Array(blurs));
-    }
     runs.into_iter()
         .filter_map(|r| match r {
             Value::Object(r) => {
