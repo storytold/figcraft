@@ -181,3 +181,73 @@ fn scatter_brushes_take_point_caps_but_no_joins() {
         }
     }
 }
+
+/// How far `s` reaches from `from` along `dir`.
+fn reach(s: &BezPath, from: Point, dir: Vec2) -> f64 {
+    s.elements().iter().filter_map(|e| e.end_point()).map(|q| (q - from).dot(dir)).fold(f64::MIN, f64::max)
+}
+
+#[test]
+fn a_closed_path_joins_at_its_first_point_too() {
+    // A square drawn from (0, 0): the ribbon ends and starts again at that corner.
+    let b = brush("ribbon");
+    let stroke = |join_at: Option<usize>| {
+        let mut net =
+            VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(100.0, 100.0), Point::new(0.0, 100.0)], true);
+        if let Some(v) = join_at {
+            net.vertices[v].join = Some(StrokeJoin::Round);
+        }
+        crate::stroke_outline_of(&net.stroke_path(), &props(10.0, &b), true, Some(&net))
+    };
+    let (corner, out) = (Point::new(0.0, 0.0), Vec2::new(-1.0, -1.0).normalize());
+    let (plain, first, second) = (stroke(None), stroke(Some(0)), stroke(Some(1)));
+    assert!(reach(&first, corner, out) > reach(&plain, corner, out) + 0.5, "the first point's join is drawn");
+    let inside = corner + out * 4.0;
+    assert_eq!(plain.winding(inside), 0);
+    assert_ne!(first.winding(inside), 0);
+    assert_eq!(second.winding(inside), 0, "another point's join stays at that point");
+}
+
+#[test]
+fn points_sharing_a_place_keep_their_own_caps() {
+    // Two separate lines meeting end to start at (100, 0), on points of their own.
+    let b = brush("ribbon");
+    let stroke = |caps: [Option<StrokeCap>; 2]| {
+        let mut net = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(100.0, 0.0)], false);
+        let other = VectorNetwork::from_points(&[Point::new(100.0, 0.0), Point::new(100.0, 100.0)], false);
+        net.vertices.extend(other.vertices);
+        net.segments.push(figcraft_doc::Segment::line(2, 3));
+        (net.vertices[1].cap, net.vertices[2].cap) = (caps[0], caps[1]);
+        crate::stroke_outline_of(&net.stroke_path(), &props(10.0, &b), false, Some(&net))
+    };
+    let moves = |p: &BezPath| p.elements().iter().filter(|e| matches!(e, figcraft_geom::kurbo::PathEl::MoveTo(_))).count();
+    let (round, square) = (Some(StrokeCap::Round), Some(StrokeCap::Square));
+    // One cap of one point: one shape more, at that line's end only.
+    assert_eq!(moves(&stroke([round, None])), moves(&stroke([None, None])) + 1);
+    assert_ne!(stroke([round, None]), stroke([None, round]), "each point caps its own line");
+    assert_ne!(stroke([round, square]), stroke([square, round]), "different caps on points in one place stay apart");
+}
+
+#[test]
+fn a_points_arrow_cap_shows_on_an_open_line_in_a_filled_network() {
+    // A filled square and a separate open line whose end has an arrow cap of its own.
+    let b = brush("ribbon");
+    for align in [StrokeAlign::Center, StrokeAlign::Inside] {
+        let stroke = |arrow: bool| {
+            let mut net =
+                VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(100.0, 100.0), Point::new(0.0, 100.0)], true);
+            net.vertices.extend([figcraft_doc::Vertex::new(50.0, 50.0), figcraft_doc::Vertex::new(200.0, 50.0)]);
+            net.segments.push(figcraft_doc::Segment::line(4, 5));
+            if arrow {
+                net.vertices[5].cap = Some(StrokeCap::TriangleArrow);
+            }
+            crate::stroke_outline_of(&net.stroke_path(), &StrokeProps { align, ..props(10.0, &b) }, true, Some(&net))
+        };
+        let (with, without) = (stroke(true), stroke(false));
+        assert_ne!(with, without, "{align:?}: the arrowhead is drawn");
+        // What it adds lies at the line's end.
+        let added = BezPath::from_vec(with.elements()[without.elements().len().min(with.elements().len())..].to_vec());
+        let bb = added.bounding_box();
+        assert!(bb.width() > 0.0 && bb.x1 >= 199.0 && (bb.center().y - 50.0).abs() < 1.0, "{align:?}: {bb:?}");
+    }
+}

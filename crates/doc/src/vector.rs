@@ -183,6 +183,9 @@ pub struct StrokeRun {
     pub start: usize,
     pub end: usize,
     pub closed: bool,
+    /// The points the run passes, in order: its start, then the end of each segment (a closed
+    /// run ends on its start again).
+    pub points: Vec<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
@@ -722,6 +725,15 @@ impl VectorNetwork {
         path
     }
 
+    /// The runs [`Self::stroke_path`] is made of, in its order (rounded points drawn in, with the
+    /// points of the rounded network).
+    pub fn stroke_path_runs(&self) -> Vec<StrokeRun> {
+        if let Some(r) = self.rounded() {
+            return r.stroke_path_runs();
+        }
+        self.runs(&|_| false)
+    }
+
     /// The stroke as runs for points with caps and joins of their own (rounded points drawn in):
     /// like [`Self::stroke_path`], but a run also breaks at a point with a join of its own (left
     /// open there, so the join can be drawn on its own).
@@ -786,6 +798,7 @@ impl VectorNetwork {
                 path.move_to(start.point());
                 let mut cur = v0;
                 let mut closed = false;
+                let mut points = vec![v0];
                 let mut seg = Some((si, rev));
                 while let Some((i, r)) = seg {
                     if let Some(u) = used.get_mut(i)
@@ -797,6 +810,7 @@ impl VectorNetwork {
                     let Some(s) = self.segments.get(i) else { break };
                     self.push_seg(&mut path, s, r);
                     cur = if r { s.a } else { s.b };
+                    points.push(cur);
                     if cur == v0 && !breaks(v0) {
                         path.close_path();
                         closed = true;
@@ -804,7 +818,7 @@ impl VectorNetwork {
                     }
                     seg = if stop(cur) { None } else { next_from(cur, &used) };
                 }
-                out.push(StrokeRun { path, start: v0, end: cur, closed });
+                out.push(StrokeRun { path, start: v0, end: cur, closed, points });
             }
         }
         out
