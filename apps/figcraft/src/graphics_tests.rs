@@ -10,7 +10,10 @@ use eframe::egui_wgpu::{WgpuConfiguration, WgpuError, WgpuSetup, WgpuSetupCreate
 use eframe::wgpu::{AdapterInfo, Backend, Backends, DeviceType, Dx12Compiler, Dx12SwapchainKind, InstanceFlags, PowerPreference};
 
 use crate::control_server::bind;
-use crate::graphics::{ATTEMPT_ENV, Attempt, Plan, STARTUP_FRAMES, WARP_ENV, apply, attempts, current, names, next, port_wait, restart_command};
+use crate::graphics::{
+    ATTEMPT_ENV, Attempt, Plan, STARTUP_FRAMES, WARP_ENV, apply, attempts, choose, current, follow_monitors, monitor_gpu, names, next, port_wait,
+    restart_command,
+};
 
 /// What eframe offers when `WGPU_BACKEND` isn't set.
 const DEFAULTS: Backends = Backends::PRIMARY.union(Backends::GL);
@@ -242,6 +245,87 @@ fn a_window_on_warp_starts_again_with_opengl_offered_or_says_why_it_ended() {
 fn a_graphics_failure_while_starting_up_starts_the_next_attempt() {
     let plan = Plan::new(None, false, false, DEFAULTS, None, false);
     assert_eq!(finish(&plan, eframe::Error::Wgpu(WgpuError::NoSurfaceFormatsAvailable)), (true, vec![(1, false)]));
+}
+
+const NVIDIA: (u32, u32) = (0x10de, 0x1c03);
+const AMD: (u32, u32) = (0x1002, 0x1636);
+
+/// A `/sys/class/drm` with `cards` (name, PCI ids or none) and `connectors` (name, status).
+fn drm(name: &str, cards: &[(&str, Option<(u32, u32)>)], connectors: &[(&str, &str)]) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("figcraft-drm-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for (card, ids) in cards {
+        let device = dir.join(card).join("device");
+        std::fs::create_dir_all(&device).expect("card");
+        if let Some((vendor, id)) = ids {
+            std::fs::write(device.join("vendor"), format!("0x{vendor:04x}\n")).expect("vendor");
+            std::fs::write(device.join("device"), format!("0x{id:04x}\n")).expect("device");
+        }
+    }
+    for (connector, status) in connectors {
+        std::fs::create_dir_all(dir.join(connector)).expect("connector");
+        std::fs::write(dir.join(connector).join("status"), format!("{status}\n")).expect("status");
+    }
+    std::fs::create_dir_all(dir.join("renderD128")).expect("render node");
+    dir
+}
+
+#[test]
+fn the_monitor_gpu_is_the_one_card_with_a_monitor_connected() {
+    let cards = [("card0", Some(NVIDIA)), ("card1", Some(AMD))];
+    // A desktop whose NVIDIA card drives the monitors and whose processor's graphics drive none (#3265).
+    let desktop = drm("desktop", &cards, &[("card0-DP-1", "connected"), ("card0-HDMI-A-1", "connected"), ("card1-HDMI-A-2", "disconnected")]);
+    assert_eq!(monitor_gpu(&desktop), Some(NVIDIA));
+    // A laptop whose panel hangs off the power-saving GPU (#316).
+    let laptop = drm("laptop", &cards, &[("card0-HDMI-A-1", "disconnected"), ("card1-eDP-1", "connected")]);
+    assert_eq!(monitor_gpu(&laptop), Some(AMD));
+    let both = drm("both", &cards, &[("card0-DP-1", "connected"), ("card1-eDP-1", "connected")]);
+    assert_eq!(monitor_gpu(&both), None, "monitors on two GPUs choose neither");
+    let none = drm("none", &cards, &[("card0-DP-1", "disconnected"), ("card1-eDP-1", "unknown")]);
+    assert_eq!(monitor_gpu(&none), None);
+    // A USB dock's card has no PCI device: it doesn't make the monitors ambiguous.
+    let dock = drm("dock", &[("card0", Some(NVIDIA)), ("card2", None)], &[("card0-DP-1", "connected"), ("card2-DVI-I-1", "connected")]);
+    assert_eq!(monitor_gpu(&dock), Some(NVIDIA));
+    assert_eq!(monitor_gpu(&desktop.join("missing")), None, "no DRM devices");
+    for dir in [desktop, laptop, both, none, dock] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+fn adapter(device_type: DeviceType, backend: Backend, (vendor, device): (u32, u32)) -> AdapterInfo {
+    AdapterInfo { vendor, device, ..AdapterInfo::new(device_type, backend) }
+}
+
+#[test]
+fn the_window_draws_on_the_gpu_that_drives_the_monitors() {
+    let adapters = [
+        adapter(DeviceType::IntegratedGpu, Backend::Vulkan, AMD),
+        adapter(DeviceType::DiscreteGpu, Backend::Vulkan, NVIDIA),
+        adapter(DeviceType::Cpu, Backend::Vulkan, (0x10005, 0)),
+        adapter(DeviceType::DiscreteGpu, Backend::Gl, (0x10de, 0)),
+    ];
+    let low = PowerPreference::LowPower;
+    assert_eq!(choose(&adapters, Some(NVIDIA), low), Some(1), "the compositor's GPU, not the power-saving one (#3265)");
+    assert_eq!(choose(&adapters, Some(AMD), low), Some(0), "a laptop's panel on the power-saving GPU keeps it (#316)");
+    assert_eq!(choose(&adapters, None, low), Some(0), "unknown monitors: the power-saving GPU");
+    assert_eq!(choose(&adapters, Some((0x8086, 0x9a49)), low), Some(0), "no adapter on the monitors' GPU");
+    assert_eq!(choose(&adapters, None, PowerPreference::HighPerformance), Some(1));
+    // An OpenGL adapter without a device id never counts as the monitors' GPU.
+    assert_eq!(choose(&adapters[2..], Some((0x10de, 0)), low), Some(1), "ranked by kind instead");
+    assert_eq!(choose(&adapters[2..3], Some(NVIDIA), low), Some(0), "the processor when nothing else can show the window");
+    assert_eq!(choose(&[], Some(NVIDIA), low), None);
+}
+
+#[test]
+fn following_the_monitors_keeps_the_power_preference_for_the_rest() {
+    let mut options = WgpuConfiguration::default();
+    apply(&mut options, normal(Backends::VULKAN));
+    follow_monitors(&mut options, NVIDIA);
+    let create = create_new(&options).expect("eframe creates the instance");
+    assert!(create.native_adapter_selector.is_some(), "the adapter is chosen among those that show the window");
+    if std::env::var_os("WGPU_POWER_PREF").is_none() {
+        assert_eq!(create.power_preference, PowerPreference::LowPower);
+    }
 }
 
 fn env(command: &Command, key: &str) -> Option<String> {

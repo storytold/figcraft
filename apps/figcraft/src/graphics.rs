@@ -48,17 +48,26 @@
 //! took the discrete GPU of a laptop with two, and its driver (nouveau on Linux) covered the
 //! window in repeated patterns (#316).
 //!
+//! On Linux the window draws on the GPU that drives the monitors when one GPU drives them all,
+//! whichever it is ([`monitor_gpu`], [`choose`]). The compositor composites there, and buffers drawn
+//! on another GPU have to be handed to it: KWin on a desktop whose NVIDIA card drives the monitors
+//! refused those of the processor's AMD graphics, the window's surface was lost and the app ended
+//! before any fallback could run (#3265). A laptop whose panel hangs off its power-saving GPU still
+//! draws there (#316). With monitors on several GPUs, or none found, the power-saving GPU draws.
+//!
 //! `WGPU_BACKEND` (`dx12`, `vulkan`, `gl`, `metal`) still names the backend on every system, and
 //! is then the one attempt. `WGPU_DX12_COMPILER`, `WGPU_DX12_PRESENTATION_SYSTEM`,
 //! `WGPU_VALIDATION_INDIRECT_CALL` and `WGPU_POWER_PREF` still choose the compiler, the
-//! presentation, the validation and the GPU.
+//! presentation, the validation and the GPU; with `WGPU_POWER_PREF` set the monitors don't choose.
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup};
-use eframe::wgpu::{self, Backends, Dx12Compiler, Dx12SwapchainKind, InstanceFlags, Limits, PowerPreference};
+use eframe::wgpu::{self, AdapterInfo, Backends, DeviceType, Dx12Compiler, Dx12SwapchainKind, InstanceFlags, Limits, PowerPreference};
 
 /// Which of the [`attempts`] this start is: set by the app itself when it starts again.
 pub const ATTEMPT_ENV: &str = "FIGCRAFT_GRAPHICS_ATTEMPT";
@@ -73,6 +82,12 @@ pub const STARTUP_FRAMES: u64 = 2;
 /// Direct3D 12 alone: an OpenGL instance beside it hangs the window on an input language change
 /// (see the module docs).
 const WINDOWS: Backends = Backends::DX12;
+
+/// Where Linux lists its graphics cards and their monitor connectors.
+const DRM: &str = "/sys/class/drm";
+
+/// A GPU by its PCI vendor and device ids, as wgpu reports them for Vulkan.
+pub type PciId = (u32, u32);
 
 /// The graphics APIs by name, in the order the startup message lists them.
 const NAMES: [(Backends, &str); 4] =
@@ -159,6 +174,71 @@ pub fn apply(options: &mut WgpuConfiguration, attempt: Attempt) {
     }
 }
 
+/// The one GPU that drives the connected monitors, from the DRM devices under `drm`
+/// (`/sys/class/drm`): each connector (`card1-DP-2`) says whether a monitor is connected, and its
+/// card's PCI device names the GPU. None when no GPU or several do; cards that aren't PCI devices
+/// (USB docks, the firmware's frame buffer) are left out.
+pub fn monitor_gpu(drm: &Path) -> Option<PciId> {
+    let hex = |path: &Path| {
+        let text = std::fs::read_to_string(path).ok()?;
+        u32::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok()
+    };
+    let mut gpus = BTreeSet::new();
+    for entry in std::fs::read_dir(drm).ok()?.flatten() {
+        let name = entry.file_name();
+        let Some((card, _connector)) = name.to_str().and_then(|n| n.split_once('-')) else { continue };
+        if !card.starts_with("card") {
+            continue;
+        }
+        let connected = std::fs::read_to_string(entry.path().join("status")).is_ok_and(|s| s.trim() == "connected");
+        if !connected {
+            continue;
+        }
+        let device = drm.join(card).join("device");
+        if let (Some(vendor), Some(id)) = (hex(&device.join("vendor")), hex(&device.join("device"))) {
+            gpus.insert((vendor, id));
+        }
+    }
+    let mut gpus = gpus.into_iter();
+    match (gpus.next(), gpus.next()) {
+        (Some(gpu), None) => Some(gpu),
+        _ => None,
+    }
+}
+
+/// Which of `adapters` draws the window: the first on the GPU that drives the monitors
+/// (`monitors`, [`monitor_gpu`]), otherwise the first of the kind `preference` asks for, ranked as
+/// wgpu ranks them. None when there are no adapters.
+pub fn choose(adapters: &[AdapterInfo], monitors: Option<PciId>, preference: PowerPreference) -> Option<usize> {
+    let on_monitors = |a: &AdapterInfo| monitors.is_some_and(|(vendor, device)| device != 0 && a.vendor == vendor && a.device == device);
+    if let Some(i) = adapters.iter().position(on_monitors) {
+        return Some(i);
+    }
+    let rank = |a: &AdapterInfo| match (a.device_type, preference) {
+        (DeviceType::DiscreteGpu, PowerPreference::HighPerformance) => 0,
+        (DeviceType::IntegratedGpu, PowerPreference::HighPerformance) => 1,
+        (DeviceType::IntegratedGpu, _) => 0,
+        (DeviceType::DiscreteGpu, _) => 1,
+        (DeviceType::Other, _) => 2,
+        (DeviceType::VirtualGpu, _) => 3,
+        (DeviceType::Cpu, _) => 4,
+    };
+    adapters.iter().enumerate().min_by_key(|(_, a)| rank(a)).map(|(i, _)| i)
+}
+
+/// Draw on `monitors`, the GPU that drives the monitors ([`monitor_gpu`]), among the adapters that
+/// can show the window's surface; on the GPU the power preference names when none is on it.
+pub fn follow_monitors(options: &mut WgpuConfiguration, monitors: PciId) {
+    let WgpuSetup::CreateNew(create) = &mut options.wgpu_setup else { return };
+    let preference = create.power_preference;
+    create.native_adapter_selector = Some(Arc::new(move |adapters: &[wgpu::Adapter], surface: Option<&wgpu::Surface<'_>>| {
+        let usable: Vec<&wgpu::Adapter> = adapters.iter().filter(|a| surface.is_none_or(|s| a.is_surface_supported(s))).collect();
+        let infos: Vec<AdapterInfo> = usable.iter().map(|a| a.get_info()).collect();
+        let chosen = choose(&infos, Some(monitors), preference).ok_or_else(|| "no GPU can show the window".to_owned())?;
+        Ok(usable[chosen].clone())
+    }));
+}
+
 /// The attempts of this run and which one it is.
 pub struct Plan {
     attempts: Vec<Attempt>,
@@ -188,6 +268,16 @@ impl Plan {
         );
         if let Some(attempt) = plan.attempt() {
             apply(options, attempt);
+            // The high-performance attempt tries the other GPU on purpose, and `WGPU_POWER_PREF` wins.
+            if cfg!(target_os = "linux") && !attempt.fast && std::env::var_os("WGPU_POWER_PREF").is_none() {
+                match monitor_gpu(Path::new(DRM)) {
+                    Some(gpu @ (vendor, device)) => {
+                        log::info!("graphics: the monitors are on {vendor:04x}:{device:04x}");
+                        follow_monitors(options, gpu);
+                    }
+                    None => log::info!("graphics: no one GPU drives the monitors; drawing on the power-saving one"),
+                }
+            }
         }
         plan
     }
