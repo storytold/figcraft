@@ -275,6 +275,38 @@ pub fn effects_beneath(doc: &Document, roots: &[NodeId], id: NodeId, view: &View
     )
 }
 
+/// Node `id` drawn by itself into `view` with all its effects, its backdrop effects in it too:
+/// they read what lies under it from a render of `roots` beneath it ([`render_beneath`]), as the
+/// canvas reads its own pixels, so the layer effects drawn after them (a shader) work on them as
+/// on the canvas. Only the layer's pixels are in the result, with its opacity but not its blend
+/// mode: an export places it over its own drawing of what lies under it. Nothing lies outside
+/// `keep` (page coordinates), when given. `in_mask`: as for [`crate::render_alone`].
+pub fn render_with_backdrop(doc: &Document, roots: &[NodeId], id: NodeId, view: &View, keep: Option<Rect>, in_mask: bool) -> Option<Pixmap> {
+    let n = doc.node(id)?;
+    let pad = pad(n, view.scale);
+    let p = f64::from(pad) / view.scale.max(1e-9);
+    let around = View {
+        origin: (view.origin.0 - p, view.origin.1 - p),
+        scale: view.scale,
+        width: view.width.saturating_add(pad * 2),
+        height: view.height.saturating_add(pad * 2),
+    };
+    let mut back = render_beneath(doc, roots, id, &around)?;
+    if let Some(k) = keep {
+        let s = view.scale;
+        let (ox, oy) = around.origin;
+        keep_inside(&mut back, Rect::new((k.x0 - ox) * s, (k.y0 - oy) * s, (k.x1 - ox) * s, (k.y1 - oy) * s));
+    }
+    let mut tmp = doc.clone();
+    tmp.node_mut(id)?.is_mask = false;
+    let mut pix = Pixmap::new(view.width.clamp(1, 16_384), view.height.clamp(1, 16_384))?;
+    // The layer's top-left pixel is `pad` pixels into what lies beneath.
+    let at = i32::try_from(pad).ok()?;
+    let under = Under::new(&back, (at, at), None);
+    crate::nodes_into(&tmp, &[id], view, &mut pix, 0.0, Some(&under), in_mask);
+    Some(pix)
+}
+
 /// Clear the pixels of `p` outside `r` (pixel coordinates).
 fn keep_inside(p: &mut Pixmap, r: Rect) {
     let w = p.width() as usize;
