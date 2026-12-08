@@ -369,11 +369,19 @@ fn moving_up_or_down_while_scrubbing_changes_the_speed_and_says_so() {
 }
 
 /// One frame of `events` on a window that fills its screen (1440 x 900), as the desktop reports it.
-fn screen_frame(u: &mut Ui, mut events: Vec<Event>) -> egui::FullOutput {
+fn screen_frame(u: &mut Ui, events: Vec<Event>) -> egui::FullOutput {
+    screen_frame_at(u, Pos2::ZERO, events)
+}
+
+/// One frame of `events` on a window whose inside begins at `origin` (screen points), on the
+/// screens of `u.app.monitors` (the window's own screen when none is set).
+fn screen_frame_at(u: &mut Ui, origin: Pos2, mut events: Vec<Event>) -> egui::FullOutput {
+    if u.app.monitors.is_empty() {
+        u.app.monitors = vec![[0.0, 0.0, u.screen.x, u.screen.y]];
+    }
     events.insert(0, Event::ModifiersChanged(Modifiers::NONE));
     let mut raw = egui::RawInput { events, ..Default::default() };
-    let info =
-        egui::ViewportInfo { inner_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, u.screen)), monitor_size: Some(u.screen), ..Default::default() };
+    let info = egui::ViewportInfo { inner_rect: Some(egui::Rect::from_min_size(origin, u.screen)), ..Default::default() };
     raw.viewports.insert(egui::ViewportId::ROOT, info);
     u.frame_raw(raw)
 }
@@ -386,12 +394,13 @@ fn moved_pointer(out: &egui::FullOutput) -> Option<Pos2> {
     })
 }
 
-/// The pointer wraps to the other side of the screen at an edge it moves towards, and a jump that
-/// lands is taken out of the hand's move, on each axis on its own.
+/// The pointer wraps to the other side of the screen at an edge it moves towards, on the screen
+/// it is on (screens of different sizes side by side), and a jump is taken out of the hand's move
+/// once the pointer is nearer where it was sent than where it was, on each axis on its own.
 #[test]
 fn a_scrubbed_pointer_wraps_at_the_screen_edge_it_moves_towards() {
-    use crate::widgets::{unwrap_delta, wrap_target};
-    use egui::{Rect, vec2};
+    use crate::widgets::{Jump, WRAP_WAIT, land, screen_of, wrap_target};
+    use egui::{Rect, Vec2, vec2};
     let screen = Rect::from_min_max(pos2(-40.0, 0.0), pos2(1400.0, 900.0));
     for (at, dir, want) in [
         (pos2(1399.0, 300.0), vec2(5.0, 0.0), Some(pos2(-34.0, 300.0))),
@@ -404,15 +413,100 @@ fn a_scrubbed_pointer_wraps_at_the_screen_edge_it_moves_towards() {
     ] {
         assert_eq!(wrap_target(screen, at, dir), want, "at {at:?} moving {dir:?}");
     }
-    // (the pointer's move, the jump pending) → (the hand's move, still pending)
-    for (delta, pending, want) in [
-        (vec2(-1420.0, 0.0), vec2(-1433.0, 0.0), (vec2(13.0, 0.0), vec2(0.0, 0.0))),
-        (vec2(4.0, 0.0), vec2(-1433.0, 0.0), (vec2(4.0, 0.0), vec2(-1433.0, 0.0))),
-        (vec2(3.0, 890.0), vec2(0.0, 893.0), (vec2(3.0, -3.0), vec2(0.0, 0.0))),
-        (vec2(3.0, 2.0), vec2(0.0, 0.0), (vec2(3.0, 2.0), vec2(0.0, 0.0))),
+    // A 1920 x 1080 screen with a 2560 x 1440 one to its right (at 1920, not 2560) and a
+    // 1280 x 1024 one above, offset: the window (inside at 2000, 100) sees each where it is.
+    let screens = [
+        Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0)),
+        Rect::from_min_size(pos2(1920.0, 0.0), vec2(2560.0, 1440.0)),
+        Rect::from_min_size(pos2(300.0, -1024.0), vec2(1280.0, 1024.0)),
+    ];
+    let inner = Rect::from_min_size(pos2(2000.0, 100.0), vec2(1440.0, 900.0));
+    let window = |r: Rect| Some(r.translate(-inner.min.to_vec2()));
+    assert_eq!(screen_of(&screens, inner, pos2(10.0, 10.0)), window(screens[1]));
+    assert_eq!(screen_of(&screens, inner, pos2(-100.0, 10.0)), window(screens[0]), "the part of the window on the left screen");
+    assert_eq!(screen_of(&screens, inner, pos2(-1500.0, -150.0)), window(screens[2]));
+    assert_eq!(screen_of(&screens, inner, pos2(-2500.0, 2000.0)), window(screens[1]), "on none: the window's own");
+    assert_eq!(screen_of(&[], inner, pos2(10.0, 10.0)), None, "no screens known: no wrap");
+    let at_right = pos2(4479.0, 300.0) - inner.min.to_vec2();
+    assert_eq!(wrap_target(window(screens[1]).unwrap(), at_right, vec2(5.0, 0.0)), Some(pos2(1926.0 - 2000.0, 200.0)));
+    // (the pointer now, its move, the time) → (the hand's move, the jump landed, still to land)
+    let jump = Jump { from: pos2(1438.0, 300.0), to: pos2(6.0, 300.0), asked: 1.0 };
+    let none = Vec2::ZERO;
+    for (at, delta, now, want) in [
+        (Some(pos2(16.0, 300.0)), vec2(-1422.0, 0.0), 1.02, (vec2(10.0, 0.0), vec2(-1432.0, 0.0), None)),
+        // An ordinary move, even a quick one, isn't the jump.
+        (Some(pos2(1430.0, 300.0)), vec2(-8.0, 0.0), 1.02, (vec2(-8.0, 0.0), none, Some(jump))),
+        (Some(pos2(938.0, 300.0)), vec2(-500.0, 0.0), 1.02, (vec2(-500.0, 0.0), none, Some(jump))),
+        // Landed where egui saw no continuous move (the pointer came back into the window there).
+        (Some(pos2(16.0, 300.0)), none, 1.02, (none, vec2(-1432.0, 0.0), None)),
+        // Out of the window: still waiting; never landed: given up.
+        (None, none, 1.02, (none, none, Some(jump))),
+        (Some(pos2(1438.0, 302.0)), vec2(0.0, 2.0), 1.0 + WRAP_WAIT, (vec2(0.0, 2.0), none, None)),
     ] {
-        assert_eq!(unwrap_delta(delta, pending), want, "{delta:?} with {pending:?} pending");
+        assert_eq!(land(Some(jump), at, delta, now), want, "at {at:?} moved {delta:?} at {now}");
     }
+    let corner = Jump { from: pos2(1438.0, 898.0), to: pos2(6.0, 6.0), asked: 1.0 };
+    let half = Jump { from: pos2(6.0, 898.0), ..corner };
+    assert_eq!(land(Some(corner), Some(pos2(9.0, 897.0)), vec2(-1429.0, -1.0), 1.02), (vec2(3.0, -1.0), vec2(-1432.0, 0.0), Some(half)));
+    assert_eq!(land(None, Some(pos2(3.0, 2.0)), vec2(3.0, 2.0), 1.0), (vec2(3.0, 2.0), none, None));
+}
+
+/// On a 2560-point screen to the right of a 1920-point one, a window at its right edge wraps the
+/// scrubbed pointer at that screen's own edges.
+#[test]
+fn a_scrub_wraps_on_the_screen_the_window_is_on() {
+    let (mut u, _, _) = setup();
+    let press = |pressed, pos| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    u.app.monitors = vec![[0.0, 0.0, 1920.0, 1080.0], [1920.0, 0.0, 2560.0, 1440.0]];
+    let origin = pos2(1920.0 + 2560.0 - u.screen.x, 0.0);
+    let from = label(&mut u, "X");
+    screen_frame_at(&mut u, origin, vec![Event::PointerMoved(from), press(true, from)]);
+    let edge = u.screen.x - 1.0;
+    let mut out = None;
+    for x in [from.x + 20.0, edge] {
+        out = Some(screen_frame_at(&mut u, origin, vec![Event::PointerMoved(pos2(x, from.y))]));
+    }
+    assert_eq!(moved_pointer(&out.unwrap()), Some(pos2(1920.0 + 6.0 - origin.x, from.y)), "to the left edge of the same screen");
+    screen_frame_at(&mut u, origin, vec![press(false, pos2(edge, from.y))]);
+}
+
+/// A jump the platform never makes is given up after a while: the scrub goes on by the mouse's own
+/// motion meanwhile, takes no move for the jump, and asks again. A pointer that leaves the window
+/// and comes back where it was sent lands the jump without moving the value by it, and the scrub
+/// can wrap again after.
+#[test]
+fn a_jump_that_does_not_land_or_lands_out_of_sight_keeps_the_scrub_going() {
+    let (mut u, a, _) = setup();
+    let press = |pressed, pos| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let from = label(&mut u, "X");
+    let edge = pos2(u.screen.x - 1.0, from.y);
+    screen_frame(&mut u, vec![Event::PointerMoved(from), press(true, from)]);
+    screen_frame(&mut u, vec![Event::PointerMoved(pos2(from.x + 20.0, from.y))]);
+    let to = moved_pointer(&screen_frame(&mut u, vec![Event::PointerMoved(edge)])).expect("a wrap at the edge");
+    // The pointer stays at the edge: the mouse goes on (raw motion), the value with it.
+    let before = geom(&u, a).0;
+    let mut asked = 0;
+    for _ in 0..40 {
+        let o = screen_frame(&mut u, vec![Event::MouseMoved(egui::vec2(2.0, 0.0)), Event::PointerMoved(edge)]);
+        asked += usize::from(moved_pointer(&o).is_some());
+    }
+    assert_eq!(asked, 1, "asked again once the first jump was given up (40 frames, 2/3 s)");
+    assert_eq!(geom(&u, a).0 - before, 40.0, "80 points of the mouse's own motion");
+    // That jump lands with the pointer out of the window, which it comes back into where it was sent.
+    let before = geom(&u, a).0;
+    screen_frame(&mut u, vec![Event::PointerGone]);
+    screen_frame(&mut u, vec![Event::PointerMoved(pos2(to.x, to.y))]);
+    let moved = geom(&u, a).0 - before;
+    assert!(moved.abs() < 1.0, "the jump doesn't move the value ({moved})");
+    let before = geom(&u, a).0;
+    for k in 1..=2 {
+        screen_frame(&mut u, vec![Event::PointerMoved(pos2(to.x + 10.0 * k as f32, to.y))]);
+    }
+    assert_eq!(geom(&u, a).0 - before, 10.0, "20 points of the hand after it");
+    // And to the edge once more: wraps again.
+    screen_frame(&mut u, vec![Event::PointerMoved(pos2(700.0, to.y))]);
+    assert!(moved_pointer(&screen_frame(&mut u, vec![Event::PointerMoved(edge)])).is_some(), "wraps again");
+    screen_frame(&mut u, vec![press(false, edge)]);
 }
 
 /// A long scrub moves the pointer to the opposite edge of the screen when it reaches one, and the

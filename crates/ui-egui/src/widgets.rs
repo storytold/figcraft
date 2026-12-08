@@ -180,19 +180,35 @@ pub fn scrubbed(from: f64, amount: f64, quantum: f64) -> f64 {
 /// scrubbing, and how far inside that edge it lands (so it isn't at the edge again at once).
 const WRAP_EDGE: f32 = 2.0;
 const WRAP_LAND: f32 = 6.0;
+/// How long (seconds) a jump of the pointer the scrub asked for may take to land: one that hasn't
+/// by then (the platform didn't move the pointer) is given up, and the scrub may ask again.
+pub(crate) const WRAP_WAIT: f64 = 0.5;
 
-/// The screen the window is on, in the window's points; None where the platform doesn't say (the
-/// browser, headless). Its origin is taken as a whole number of monitor sizes away from the
-/// primary one's, the monitor the window's middle is on.
-fn screen_rect(i: &egui::InputState) -> Option<Rect> {
-    let v = i.viewport();
-    let (inner, size) = (v.inner_rect?, v.monitor_size?);
-    if !(size.x > 2.0 * WRAP_LAND && size.y > 2.0 * WRAP_LAND && size.is_finite() && inner.is_finite()) {
-        return None;
+/// Where the screens there are, for the scrubs of the frame to wrap the pointer on, are kept.
+fn screens_id() -> Id {
+    Id::unique("scrub_wrap_screens")
+}
+
+/// The screens there are (`[x, y, width, height]` in screen points, as the app looks them up)
+/// for this frame's scrubs to wrap the pointer on (desktop); with none (the browser, headless)
+/// nothing wraps.
+pub(crate) fn set_screens(ctx: &egui::Context, screens: &[[f32; 4]]) {
+    let rects: Vec<Rect> = screens
+        .iter()
+        .map(|&[x, y, w, h]| Rect::from_min_size(pos2(x, y), vec2(w, h)))
+        .filter(|r| r.is_finite() && r.width() > 2.0 * WRAP_LAND && r.height() > 2.0 * WRAP_LAND)
+        .collect();
+    if ctx.data(|d| d.get_temp::<Vec<Rect>>(screens_id())).as_ref() != Some(&rects) {
+        ctx.data_mut(|d| d.insert_temp(screens_id(), rects));
     }
-    let c = inner.center();
-    let origin = pos2((c.x / size.x).floor() * size.x, (c.y / size.y).floor() * size.y);
-    Some(Rect::from_min_size(origin - inner.min.to_vec2(), size))
+}
+
+/// The screen of `screens` (screen points) that the pointer at `at` (in the window whose inside
+/// is `inner`, screen points) is on, in the window's points: the one it is in, else the one the
+/// window's middle is in. None when there is no such screen.
+pub(crate) fn screen_of(screens: &[Rect], inner: Rect, at: egui::Pos2) -> Option<Rect> {
+    let on = |p: egui::Pos2| screens.iter().find(|s| s.contains(p)).copied();
+    on(at + inner.min.to_vec2()).or_else(|| on(inner.center())).map(|s| s.translate(-inner.min.to_vec2()))
 }
 
 /// Where the pointer at `at`, moving by `dir`, is wrapped to on `screen`: to the opposite side
@@ -211,13 +227,37 @@ pub(crate) fn wrap_target(screen: Rect, at: egui::Pos2, dir: egui::Vec2) -> Opti
     (to != at).then_some(to)
 }
 
-/// The pointer's move `delta` with a jump the scrub asked for (`pending`) taken out of each axis
-/// it has landed on (a move nearer the jump than none): the move of the hand, and what is still
-/// pending.
-pub(crate) fn unwrap_delta(delta: egui::Vec2, pending: egui::Vec2) -> (egui::Vec2, egui::Vec2) {
-    let axis = |d: f32, j: f32| if j != 0.0 && (d - j).abs() < d.abs() { (d - j, 0.0) } else { (d, j) };
-    let ((x, jx), (y, jy)) = (axis(delta.x, pending.x), axis(delta.y, pending.y));
-    (vec2(x, y), vec2(jx, jy))
+/// A jump of the pointer a scrub asked for: from `from` to `to` (window points), asked at `asked`
+/// (seconds). An axis it has landed on has `from` equal to `to`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Jump {
+    pub from: egui::Pos2,
+    pub to: egui::Pos2,
+    pub asked: f64,
+}
+
+/// A frame of a scrub that asked for `jump`, the pointer now at `at` (None: not in the window),
+/// moved by `delta` (egui's, zero where the move isn't continuous), at `now` (seconds): the move
+/// of the hand, how far the jump moved the pointer on the axes it landed on this frame, and what
+/// of the jump is still to land.
+///
+/// An axis has landed once the pointer is nearer where it was sent than where it was, so no move
+/// of the hand is taken for the jump; the move it lands with is the jump and the hand's (none of
+/// the hand's where egui saw no continuous move). A jump that hasn't landed within [`WRAP_WAIT`]
+/// (the platform didn't move the pointer) is given up.
+pub(crate) fn land(jump: Option<Jump>, at: Option<egui::Pos2>, delta: egui::Vec2, now: f64) -> (egui::Vec2, egui::Vec2, Option<Jump>) {
+    let Some(mut jump) = jump else { return (delta, egui::Vec2::ZERO, None) };
+    let (mut hand, mut landed) = (delta, egui::Vec2::ZERO);
+    for a in 0..2 {
+        let j = jump.to[a] - jump.from[a];
+        if j != 0.0 && at.is_some_and(|p| (p[a] - jump.to[a]).abs() < (p[a] - jump.from[a]).abs()) {
+            landed[a] = j;
+            hand[a] = if (delta[a] - j).abs() < delta[a].abs() { delta[a] - j } else { 0.0 };
+            jump.from[a] = jump.to[a];
+        }
+    }
+    let waiting = jump.from != jump.to && now - jump.asked < WRAP_WAIT;
+    (hand, landed, waiting.then_some(jump))
 }
 
 /// The shared label-scrub gesture, including changing modifier rates and raw edge motion.
@@ -241,12 +281,13 @@ fn scrub_mixed(ui: &Ui, id: Id, response: &Response, value: Option<f64>, step: f
         // The pointer wrapped to the other side of the screen on the way (desktop): how far it
         // has been moved by the jumps that landed, and a jump asked for that hasn't yet.
         let wrap_id = id.with("scrub_wrap");
-        let (mut offset, pending): (egui::Vec2, egui::Vec2) = ui.data(|d| d.get_temp(wrap_id)).filter(|_| !began).unwrap_or_default();
-        let (dx, rise, shift, alt, pending, wrap) = ui.input(|i| {
+        let (mut offset, pending): (egui::Vec2, Option<Jump>) = ui.data(|d| d.get_temp(wrap_id)).filter(|_| !began).unwrap_or_default();
+        let screens = ui.data(|d| d.get_temp::<Vec<Rect>>(screens_id())).unwrap_or_default();
+        let (dx, rise, shift, alt, pending, wrap, now) = ui.input(|i| {
             let p = &i.pointer;
             // The move of the hand this frame: a jump of the pointer to the other side is no move.
-            let (delta, still) = unwrap_delta(p.delta(), pending);
-            offset += pending - still;
+            let (delta, landed, still) = land(pending, p.hover_pos(), p.delta(), i.time);
+            offset += landed;
             // As it begins: all the way from the press (a drag is one only after a few points).
             let moved = if began { p.hover_pos().zip(p.press_origin()).map_or(0.0, |(at, from)| at.x - from.x) } else { delta.x };
             // With the pointer stopped at the edge of the screen (or of a window that fills
@@ -263,15 +304,18 @@ fn scrub_mixed(ui: &Ui, id: Id, response: &Response, value: Option<f64>, step: f
             // opposite edge, so the scrub goes on and the pointer stays in sight (the browser
             // can't move it).
             let dir = vec2(dx, if delta.y == 0.0 { raw.y } else { delta.y });
-            let wrap = (!cfg!(target_arch = "wasm32") && still == egui::Vec2::ZERO && !began)
-                .then(|| screen_rect(i).zip(p.hover_pos()).and_then(|(screen, at)| wrap_target(screen, at, dir).map(|to| (at, to))))
+            let wrap = (!cfg!(target_arch = "wasm32") && still.is_none() && !began)
+                .then(|| {
+                    let (inner, at) = (i.viewport().inner_rect?, p.hover_pos()?);
+                    wrap_target(screen_of(&screens, inner, at)?, at, dir).map(|to| (at, to))
+                })
                 .flatten();
-            (f64::from(dx), rise, i.modifiers.shift, i.modifiers.alt && fine_on_alt, still, wrap)
+            (f64::from(dx), rise, i.modifiers.shift, i.modifiers.alt && fine_on_alt, still, wrap, i.time)
         });
         let pending = match wrap {
-            Some((at, to)) if response.dragged() => {
+            Some((from, to)) if response.dragged() => {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::CursorPosition(to));
-                to - at
+                Some(Jump { from, to, asked: now })
             }
             _ => pending,
         };

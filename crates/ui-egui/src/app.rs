@@ -94,6 +94,8 @@ impl FigApp {
     /// only runs while the root is minimised still gets theme switches, CJK faces for its own
     /// document, and the right `ui.dark` for its tabs and dialogs.
     pub(crate) fn viewport_setup(&mut self, ctx: &egui::Context) {
+        // The screens a scrubbed field's pointer wraps on (desktop).
+        widgets::set_screens(ctx, &self.monitors);
         if self.language.as_ref() != Some(&self.session.prefs.language) {
             i18n::set(&self.session.prefs.language, self.services.system_language().as_deref());
             self.language = Some(self.session.prefs.language.clone());
