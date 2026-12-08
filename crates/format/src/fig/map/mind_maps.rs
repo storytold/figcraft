@@ -68,17 +68,27 @@ impl Way {
     }
 }
 
+/// What a record says of its place in a mind map.
+enum Place {
+    /// It names no parent: a first node, if anything hangs from it.
+    Free,
+    /// It names a parent, but not one that can be read (no GUID, or a damaged one).
+    Damaged,
+    /// Its parent and its place among its siblings.
+    Under(String, String),
+}
+
 /// The parent a record names as a mind map node, and its place among its siblings.
-fn diagram_parent(node: &Kv) -> Option<(String, String)> {
-    let index = node.get("diagramParentIndex")?;
-    let parent = index.get("guid").and_then(origin)?;
+fn diagram_parent(node: &Kv) -> Place {
+    let Some(index) = node.get("diagramParentIndex") else { return Place::Free };
+    let Some(parent) = index.get("guid").and_then(origin) else { return Place::Damaged };
     let position = index.get("position").and_then(Kv::str).unwrap_or_default().to_owned();
-    Some((parent, position))
+    Place::Under(parent, position)
 }
 
 /// The maps of `changes`, how many nodes hang from no map (their tree loops, names a parent that
-/// isn't in the file, or a node names itself as its parent), and how many maps are too large or too
-/// deep to lay out.
+/// isn't in the file, or a node names itself or a parent that can't be read as its parent), and how
+/// many maps are too large or too deep to lay out.
 fn read_maps(changes: &[Kv]) -> (Vec<Map>, usize, usize) {
     let mut index = HashMap::new();
     let mut kids: HashMap<String, Vec<(String, usize, String)>> = HashMap::new();
@@ -86,11 +96,18 @@ fn read_maps(changes: &[Kv]) -> (Vec<Map>, usize, usize) {
     for (i, node) in changes.iter().enumerate() {
         let Some(id) = node.get("guid").and_then(origin) else { continue };
         index.entry(id.clone()).or_insert(i);
-        let Some((parent, position)) = diagram_parent(node) else { continue };
-        // A node that is its own parent is no first node: it and everything under it hang from
-        // nothing, and keep their layers.
-        if named.insert(id.clone()) && parent != id {
-            kids.entry(parent).or_default().push((position, i, id));
+        // A node that is its own parent, or whose parent can't be read, is no first node: it and
+        // everything under it hang from nothing, and keep their layers.
+        match diagram_parent(node) {
+            Place::Free => {}
+            Place::Damaged => {
+                named.insert(id);
+            }
+            Place::Under(parent, position) => {
+                if named.insert(id.clone()) && parent != id {
+                    kids.entry(parent).or_default().push((position, i, id));
+                }
+            }
         }
     }
     if kids.is_empty() {
@@ -158,12 +175,20 @@ pub(super) fn native_mind_maps(msg: &Kv, json: &mut Value, warnings: &mut Vec<St
     let mut between = 0;
     let mut room = max_nodes.saturating_sub(tree_layer_count(json));
     let (mut done, mut native, mut damaged, mut rich, mut over) = (vec![false; maps.len()], 0, 0, 0, 0);
+    // Each map by its first node, so a container looks up only the maps its own layers start: the
+    // walk stays linear however many maps the board holds.
+    let by_root: HashMap<&str, usize> = maps.iter().enumerate().map(|(m, map)| (map.nodes[0].as_str(), m)).collect();
     each_tree_layer(json, &mut |container| {
         let Some(children) = container.get_mut("children").and_then(Value::as_array_mut) else { return };
+        let starts: Vec<usize> = children.iter().filter_map(|c| by_root.get(layer_origin(c)?).copied()).filter(|m| !done[*m]).collect();
+        if starts.is_empty() {
+            return;
+        }
         let at: HashMap<&str, usize> = children.iter().enumerate().filter_map(|(i, c)| Some((layer_origin(c)?, i))).collect();
         let mut made = Vec::new();
-        for (m, map) in maps.iter().enumerate() {
-            if done[m] || !at.contains_key(map.nodes[0].as_str()) {
+        for m in starts {
+            let map = &maps[m];
+            if done[m] {
                 continue;
             }
             done[m] = true;

@@ -330,6 +330,49 @@ fn connectors_between_nodes_stay_as_they_are_beside_the_branches() {
     assert!(warnings.iter().any(|w| w == "connectors between mind map nodes stay connectors of their own beside the branches (×4)"), "{warnings:?}");
 }
 
+/// A node whose parent index can't be read (no GUID) is no first node: it and the nodes under it
+/// keep their layers with the broken-tree note, while a sound map beside them is still made.
+#[test]
+fn a_node_with_a_damaged_parent_index_keeps_its_branch_as_it_was() {
+    let mut damaged = topic(11, 1, "Damaged", (0.0, 300.0), None, INK);
+    if let Kv::Object(fields) = &mut damaged {
+        fields.push(("diagramParentIndex", o(vec![("position", s("!"))])));
+    }
+    let (doc, warnings) = jam(vec![
+        topic(10, 1, "Root", (0.0, 0.0), None, INK),
+        topic(14, 1, "Sound", (200.0, 0.0), Some((10, "!")), INK),
+        damaged,
+        topic(12, 1, "Under", (200.0, 300.0), Some((11, "!")), INK),
+        topic(13, 1, "Deeper", (400.0, 300.0), Some((12, "!")), INK),
+    ]);
+    let mind: Vec<String> = doc
+        .nodes()
+        .filter(|n| n.board == Some(BoardItem::MindNode))
+        .filter_map(|n| doc.node(n.children[0])?.kind.text().map(|t| t.characters.clone()))
+        .collect();
+    assert_eq!(mind.len(), 2, "only the sound map: {mind:?}");
+    assert!(mind.iter().all(|t| t == "Root" || t == "Sound"), "{mind:?}");
+    assert_eq!(branches(&doc).len(), 1);
+    assert_eq!(doc.nodes().filter(|n| n.kind.text().is_some()).count(), 5, "every text is kept");
+    assert!(warnings.iter().any(|w| w == "mind map nodes whose tree is broken import as frames with their text (×3)"), "{warnings:?}");
+}
+
+/// A board with many small maps makes each of them a native map.
+#[test]
+fn many_independent_maps_each_become_native() {
+    const MAPS: u64 = 300;
+    let mut layers = Vec::new();
+    for m in 0..MAPS {
+        let (root, kid, y) = (100 + 2 * m, 101 + 2 * m, m as f64 * 100.0);
+        layers.push(topic(root, 1, &format!("Root {m}"), (0.0, y), None, INK));
+        layers.push(topic(kid, 1, &format!("Kid {m}"), (200.0, y), Some((root, "!")), INK));
+    }
+    let (doc, warnings) = jam(layers);
+    assert_eq!(doc.nodes().filter(|n| n.board == Some(BoardItem::MindNode)).count(), 2 * MAPS as usize);
+    assert_eq!(branches(&doc).len(), MAPS as usize);
+    assert!(warnings.iter().any(|w| w == &format!("mind maps take FigCraft's node text sizes and branch lines (×{MAPS})")), "{warnings:?}");
+}
+
 /// A `.fig` design file with the same records is not a board: its texts stay texts.
 #[test]
 fn a_design_file_is_unchanged() {
