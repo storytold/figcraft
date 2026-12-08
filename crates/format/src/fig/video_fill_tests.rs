@@ -231,6 +231,125 @@ fn a_video_named_by_two_hashes_keeps_its_still_frame() {
     assert_eq!(fills(&doc, "Clip"), vec![still]);
 }
 
+/// The fixture schema with video paints and the video trigger and action types.
+fn media_schema() -> Schema {
+    let text = SCHEMA
+        .replace("enum PaintType SOLID GRADIENT_LINEAR IMAGE EMOJI\n", "enum PaintType SOLID GRADIENT_LINEAR IMAGE EMOJI VIDEO\n")
+        .replace(
+            "ImageScaleMode imageScaleMode\n",
+            "ImageScaleMode imageScaleMode, Video video\nmessage Video byte[] hash, string name, uint dataBlob\n",
+        )
+        .replace("enum InteractionType ON_CLICK ON_HOVER\n", "enum InteractionType ON_CLICK ON_HOVER ON_MEDIA_HIT ON_MEDIA_END\n")
+        .replace("CONDITIONAL SET_VARIABLE_MODE\n", "CONDITIONAL SET_VARIABLE_MODE UPDATE_MEDIA_RUNTIME\n")
+        .replace("message Event InteractionType interactionType\n", "message Event InteractionType interactionType, float mediaHitTime\n")
+        .replace(
+            "ConditionalActions[] conditionalActions\n",
+            "ConditionalActions[] conditionalActions, string connectionURL, MediaAction mediaAction, float mediaSkipToTime, float mediaSkipByAmount\nenum MediaAction PLAY PAUSE TOGGLE_PLAY_PAUSE MUTE UNMUTE TOGGLE_MUTE_UNMUTE SKIP_FORWARD SKIP_BACKWARD SKIP_TO\n",
+        );
+    Schema::parse(&text).unwrap()
+}
+
+#[test]
+fn video_triggers_and_actions_come_in_from_fig_files() {
+    use figcraft_doc::proto::{Action, Trigger, VideoOp};
+    let on = |event: Vec<(&'static str, Kv<'static>)>, actions: Vec<Kv<'static>>| o(vec![("event", o(event)), ("actions", arr(actions))]);
+    let back = || vec![o(vec![("connectionType", e("BACK"))])];
+    // A video action on layer `dest` (`None`: on its own layer), and how far it skips.
+    let video = |media: &'static str, dest: Option<u64>, by: Option<f64>, to: Option<f64>| {
+        let mut fields = vec![("connectionType", e("UPDATE_MEDIA_RUNTIME")), ("mediaAction", e(media))];
+        fields.extend(dest.map(|d| ("transitionNodeID", g(d))));
+        fields.extend(by.map(|s| ("mediaSkipByAmount", super::tests::f(s))));
+        fields.extend(to.map(|s| ("mediaSkipToTime", super::tests::f(s))));
+        o(fields)
+    };
+    let interactions = arr(vec![
+        on(vec![("interactionType", e("ON_MEDIA_END"))], back()),
+        on(vec![("interactionType", e("ON_MEDIA_HIT")), ("mediaHitTime", super::tests::f(0.2))], back()),
+        on(vec![("interactionType", e("ON_MEDIA_HIT"))], back()),
+        on(
+            vec![("interactionType", e("ON_CLICK"))],
+            vec![
+                video("PLAY", None, None, None),
+                video("PAUSE", Some(11), None, None),
+                video("TOGGLE_PLAY_PAUSE", Some(11), None, None),
+                video("MUTE", Some(11), None, None),
+                video("UNMUTE", Some(11), None, None),
+                video("TOGGLE_MUTE_UNMUTE", Some(11), None, None),
+                video("SKIP_FORWARD", Some(11), Some(5.0), None),
+                video("SKIP_BACKWARD", Some(11), Some(2.5), None),
+                video("SKIP_TO", None, Some(3.0), Some(0.1)),
+            ],
+        ),
+        on(vec![("interactionType", e("ON_CLICK"))], vec![video("PLAY", Some(12), None, None)]),
+    ]);
+    let filled = |interactions: Option<Kv<'static>>| {
+        let mut fields = vec![("size", xy(64.0, 64.0)), ("fillPaints", arr(vec![paint(Some((&VIDEO, Some(0))), None)]))];
+        fields.extend(interactions.map(|i| ("prototypeInteractions", i)));
+        fields
+    };
+    let nodes = vec![
+        node(0, None, "DOCUMENT", "Document", vec![]),
+        node(1, Some((0, "!")), "CANVAS", "Page", vec![]),
+        node(10, Some((1, "!")), "RECTANGLE", "Clip", filled(Some(interactions))),
+        node(11, Some((1, "\"")), "RECTANGLE", "Other", filled(None)),
+        node(12, Some((1, "#")), "RECTANGLE", "Plain", vec![("size", xy(64.0, 64.0))]),
+    ];
+    let message = o(vec![("nodeChanges", arr(nodes)), ("blobs", arr(vec![o(vec![("bytes", Kv::Bytes(clip()))])]))]);
+    let (doc, warnings) = try_import(&canvas(&media_schema(), &message), "Pasted").unwrap().unwrap();
+    assert_eq!(fills(&doc, "Clip"), vec![clip()], "the layer holds the video");
+    let id = |name: &str| doc.nodes().find(|n| n.name == name).unwrap().id;
+    let (clip_layer, other) = (id("Clip"), id("Other"));
+    let its = &doc.node(clip_layer).unwrap().interactions;
+    let triggers: Vec<Trigger> = its.iter().map(|i| i.trigger.clone()).collect();
+    assert_eq!(triggers, [Trigger::AfterVideoEnds, Trigger::VideoTime { secs: 0.2 }, Trigger::OnClick, Trigger::OnClick], "{warnings:?}");
+    assert_eq!((&its[0].actions[..], &its[1].actions[..]), (&[Action::Back][..], &[Action::Back][..]));
+    let v = |dest, op, secs| Action::Video { dest, op, secs };
+    let all = [
+        v(clip_layer, VideoOp::Play, 0.0),
+        v(other, VideoOp::Pause, 0.0),
+        v(other, VideoOp::PlayPause, 0.0),
+        v(other, VideoOp::Mute, 0.0),
+        v(other, VideoOp::Unmute, 0.0),
+        v(other, VideoOp::MuteUnmute, 0.0),
+        v(other, VideoOp::SkipForward, 5.0),
+        v(other, VideoOp::SkipBackward, 2.5),
+        v(clip_layer, VideoOp::SkipTo, 0.1),
+    ];
+    assert_eq!(its[2].actions, all, "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("not supported") || w.contains("media runtime")), "{warnings:?}");
+    // A time trigger without its time is skipped and reported; an action on a layer without a
+    // video fill is kept, with a note.
+    assert!(warnings.iter().any(|w| w.contains("mediaHitTime")), "{warnings:?}");
+    assert_eq!(its[3].actions, [v(id("Plain"), VideoOp::Play, 0.0)]);
+    assert!(warnings.iter().any(|w| w.contains("on layers without a video fill were imported")), "{warnings:?}");
+    let links = doc.nodes().flat_map(|n| &n.interactions).flat_map(|i| &i.actions).filter(|a| matches!(a, Action::OpenUrl { .. })).count();
+    assert_eq!(links, 0, "nothing parked is left");
+}
+
+#[test]
+fn a_link_that_looks_like_a_parked_video_action_stays_a_link() {
+    use figcraft_doc::proto::{Action, VideoOp};
+    // Links shaped as the first address a video action would be parked under, and the next.
+    let urls = ["figcraft-video-action-0:0", "figcraft-video-action-1:0", "figcraft-video-action-0:1"];
+    let link = |url: &str| o(vec![("connectionType", e("URL")), ("connectionURL", Kv::Str(url.into()))]);
+    let play = o(vec![("connectionType", e("UPDATE_MEDIA_RUNTIME")), ("mediaAction", e("PLAY"))]);
+    let actions = vec![link(urls[0]), play, link(urls[1]), link(urls[2])];
+    let click = o(vec![("event", o(vec![("interactionType", e("ON_CLICK"))])), ("actions", arr(actions))]);
+    let layer =
+        vec![("size", xy(64.0, 64.0)), ("fillPaints", arr(vec![paint(Some((&VIDEO, Some(0))), None)])), ("prototypeInteractions", arr(vec![click]))];
+    let nodes = vec![
+        node(0, None, "DOCUMENT", "Document", vec![]),
+        node(1, Some((0, "!")), "CANVAS", "Page", vec![]),
+        node(10, Some((1, "!")), "RECTANGLE", "Clip", layer),
+    ];
+    let message = o(vec![("nodeChanges", arr(nodes)), ("blobs", arr(vec![o(vec![("bytes", Kv::Bytes(clip()))])]))]);
+    let (doc, warnings) = try_import(&canvas(&media_schema(), &message), "Pasted").unwrap().unwrap();
+    let clip_layer = doc.nodes().find(|n| n.name == "Clip").unwrap();
+    let url = |u: &str| Action::OpenUrl { url: u.into(), new_tab: true };
+    let want = [url(urls[0]), Action::Video { dest: clip_layer.id, op: VideoOp::Play, secs: 0.0 }, url(urls[1]), url(urls[2])];
+    assert_eq!(clip_layer.interactions[0].actions, want, "{warnings:?}");
+}
+
 #[test]
 fn a_video_paint_with_only_its_still_frame_shows_it() {
     let still = png();
