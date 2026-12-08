@@ -20,8 +20,11 @@ use crate::EngineError;
 
 mod drag;
 mod outline;
+mod paste;
 pub use outline::{OutlineRow, OutlineStep, mind_outline, outline_drop, outline_step};
 pub(super) use outline::{mind_map_move, mind_map_outline};
+pub(super) use paste::mind_map_paste;
+pub use paste::{MIND_MAX_PASTED, pasted_topics};
 
 /// The first node's text size and the other nodes'.
 const MIND_ROOT_SIZE: f64 = 24.0;
