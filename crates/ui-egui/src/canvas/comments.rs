@@ -412,6 +412,7 @@ fn box_corners(app: &FigApp, [x0, y0, x1, y1]: [f64; 4]) -> [Pos2; 4] {
 /// The regions that show now (screen corners), with the pointer at `hover`: the one a Comment tool
 /// drag is marking out, the draft's, and those of the open thread, the pin under the pointer and
 /// the thread under the pointer in the Comments panel (also when its pin is in a cluster).
+#[cfg(test)]
 pub(crate) fn shown_areas(app: &FigApp, hover: Option<Pos2>) -> Vec<[Pos2; 4]> {
     areas_with(app, &spots(app), hover)
 }
