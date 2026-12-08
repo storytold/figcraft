@@ -174,7 +174,9 @@ impl Session {
         }
         // The right button only drags out copies (`pref.duplicateDrag`); its click is the UI's.
         // Its moves and release reach only a copy drag it started; its double-click does nothing.
-        if ev.kind == PointerKind::Down {
+        // A left press starts something of its own: a right copy drag it cut into is no longer
+        // the right button's. (A second right press is ignored and leaves that drag running.)
+        if ev.kind == PointerKind::Down && !ev.secondary {
             self.tool.secondary_drag = false;
         }
         if ev.secondary {

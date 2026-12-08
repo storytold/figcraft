@@ -188,3 +188,21 @@ fn a_right_drag_on_a_frames_background_keeps_the_selection() {
     assert_eq!(s.selection(), vec![a], "the selection stays");
     assert_eq!(layers(&s), before);
 }
+
+#[test]
+fn a_second_right_press_during_a_right_copy_drag_leaves_it_to_finish() {
+    let (mut s, a) = scene();
+    ex(&mut s, "pref.duplicateDrag", json!({"by": "right"}));
+    let right = |kind, x| PointerEvent { secondary: true, ..PointerEvent::at(kind, x, 50.0, 1.0) };
+    s.pointer(&right(PointerKind::Down, 50.0)).unwrap();
+    s.pointer(&right(PointerKind::Move, 120.0)).unwrap();
+    s.pointer(&right(PointerKind::Down, 120.0)).unwrap();
+    s.pointer(&right(PointerKind::Move, 250.0)).unwrap();
+    s.pointer(&right(PointerKind::Up, 250.0)).unwrap();
+    assert!(!s.tool.busy(), "the drag ended");
+    assert_eq!(layers(&s), 2, "with its copy dropped");
+    let copy = s.selection()[0];
+    assert!(x_of(&s, copy) > 150.0, "where the drag went on to");
+    assert!(x_of(&s, a).abs() < 1e-9, "the original stays");
+    assert!(s.ds().unwrap().interaction.is_none(), "nothing left unfinished");
+}
