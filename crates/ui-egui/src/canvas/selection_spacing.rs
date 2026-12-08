@@ -89,11 +89,17 @@ fn marks_id() -> Id {
 }
 
 /// The layers marked in the current selection, in no particular order; empty when none are.
+/// Marks of another document, page or selection are dropped here, so coming back to the same
+/// selection later does not bring them back.
 fn marked(app: &FigApp, ctx: &egui::Context) -> Vec<NodeId> {
-    let Ok(ds) = app.session.ds() else { return vec![] };
-    ctx.data(|d| d.get_temp::<Marks>(marks_id()))
-        .filter(|m| m.uid == ds.uid && m.page == ds.page && m.ids == ds.selection)
-        .map_or_else(Vec::new, |m| m.marked)
+    let Some(marks) = ctx.data(|d| d.get_temp::<Marks>(marks_id())) else { return vec![] };
+    let current = app.session.ds().is_ok_and(|ds| marks.uid == ds.uid && marks.page == ds.page && marks.ids == ds.selection);
+    if current {
+        marks.marked
+    } else {
+        ctx.data_mut(|d| d.remove::<Marks>(marks_id()));
+        vec![]
+    }
 }
 
 /// Mark `id`, or unmark it when it is marked already.
@@ -247,6 +253,8 @@ pub fn cancel(app: &mut FigApp, ctx: &egui::Context) -> bool {
 
 /// Retire handles when another document, page, tool or editing context takes over.
 pub fn sync(app: &mut FigApp, ctx: &egui::Context) {
+    // Every frame: marks lapse as soon as their document, page or selection is left.
+    marked(app, ctx);
     if let Some(drag) = ctx.data(|d| d.get_temp::<Drag>(drag_id())) {
         let same = app.session.ds().is_ok_and(|d| d.uid == drag.uid && d.page == drag.page && d.selection == drag.ids && d.interaction.is_some());
         if !same || !available(app) {

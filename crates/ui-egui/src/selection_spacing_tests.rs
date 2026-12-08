@@ -505,3 +505,27 @@ fn unmarked_rings_and_swapping_still_move_one_layer() {
         assert_eq!(u.app.session.selection(), ids);
     }
 }
+
+#[test]
+fn marks_lapse_when_the_selection_or_document_changes_and_do_not_come_back() {
+    for leave in ["selection", "document"] {
+        let (mut u, ids) = line(false);
+        let (first, second, last) = (centre(&u, ids[0]), centre(&u, ids[1]), centre(&u, ids[2]));
+        shift_click(&mut u, first);
+        shift_click(&mut u, second);
+        if leave == "selection" {
+            u.app.session.execute("select.set", &json!({"ids":[ids[2]]})).unwrap();
+            u.frame(vec![]);
+            u.app.session.execute("select.set", &json!({"ids":ids})).unwrap();
+        } else {
+            u.app.run("file.new", json!({}));
+            u.frame(vec![]);
+            u.app.session.active = 0;
+        }
+        u.frame(vec![]);
+        assert_eq!(u.app.session.selection(), ids);
+        // Back on the same selection, the first ring drags its layer alone.
+        drag(&mut u, first, last - first, true);
+        assert_eq!([xy(&u, ids[1]).0, xy(&u, ids[2]).0, xy(&u, ids[0]).0], [100., 180., 260.], "after leaving the {leave}");
+    }
+}
