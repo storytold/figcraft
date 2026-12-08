@@ -46,10 +46,12 @@ pub(super) fn commit_spacing(
 }
 
 /// The original text editor plus the same leading-icon scrub gesture as ordinary number fields.
-/// Auto and Mixed have no numeric starting value and remain unchanged by dragging.
+/// Auto and Mixed have no numeric starting value and remain unchanged by dragging. `value` is
+/// written with a decimal point; the field shows it the UI language's way (the parsers read
+/// either separator back), and a scrub starts from `value` itself.
 pub(super) fn spacing_input(ui: &mut Ui, field: &SpacingField, value: &str, width: f32) -> Option<SpacingEdit> {
     let rect = Rect::from_min_size(ui.cursor().min, vec2(24.0, FIELD_H));
-    let typed = lead_field(ui, field.id, field.glyph, value, width, field.tip);
+    let typed = lead_field(ui, field.id, field.glyph, &crate::i18n::local_numbers(value), width, field.tip);
     if ui.data(|d| d.get_temp::<String>(field.id.with("editing")).is_some()) {
         return typed.map(SpacingEdit::Typed);
     }
@@ -234,5 +236,31 @@ mod tests {
         let pct = Some(LetterSpacing::Percent(10.0));
         assert_eq!(parse_letter_spacing("+1%", pct), parse_letter_spacing("+1", pct));
         assert_eq!(parse_letter_spacing("+1%", pct), Some(json!("11%")));
+    }
+
+    #[test]
+    fn spacing_shown_with_a_decimal_comma_keeps_its_value() {
+        use crate::i18n::local_numbers_in;
+        for code in ["en", "de", "fr"] {
+            let lh = LineHeight::Percent(12.5);
+            let shown = local_numbers_in(&lh.label(), code);
+            assert_eq!(shown, if code == "en" { "12.5%" } else { "12,5%" });
+            assert_eq!(parse_line_height(&shown, Some(lh)), Some(json!("12.5%")), "{shown} in {code}");
+            let lh = LineHeight::Pixels(1234.5);
+            let shown = local_numbers_in(&lh.label(), code);
+            assert_eq!(shown, if code == "en" { "1234.5" } else { "1234,5" });
+            assert_eq!(parse_line_height(&shown, Some(lh)), Some(json!(1234.5)), "{shown} in {code}");
+            let ls = LetterSpacing::Percent(-2.5);
+            let shown = local_numbers_in(&ls.label(), code);
+            assert_eq!(parse_letter_spacing(&shown, Some(ls)), Some(json!("-2.5%")), "{shown} in {code}");
+            let ls = LetterSpacing::Pixels(0.75);
+            let shown = local_numbers_in(&ls.label(), code);
+            assert_eq!(shown, if code == "en" { "0.75" } else { "0,75" });
+            assert_eq!(parse_letter_spacing(&shown, Some(ls)), Some(json!(0.75)), "{shown} in {code}");
+            // Paragraph spacing reads its text the number fields' way.
+            assert_eq!(widgets::eval(&local_numbers_in(&trim_num(8.5), code), None), Some(8.5));
+        }
+        // Auto and Mixed have no number to change.
+        assert_eq!(local_numbers_in(&LineHeight::Auto.label(), "de"), LineHeight::Auto.label());
     }
 }

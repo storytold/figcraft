@@ -1,10 +1,16 @@
 //! Strokes of vector networks whose points have caps and joins of their own: the stroke is drawn
 //! run by run (a run ends at end points, junctions and points with a join of their own), each run
 //! taking the caps of the points it ends at, and each point's own join is drawn over the break.
+//!
+//! A dashed stroke keeps the dashes it has without point styles: a dash that runs through a point
+//! with a join of its own is cut there and that join drawn over the cut, and a dash at the start or
+//! end of an open line takes the cap of the point there, if it has one. Every other dash end keeps
+//! the dash cap.
 
-use figcraft_doc::{StrokeCap, StrokeProps, StrokeRun, VectorNetwork};
-use figcraft_geom::kurbo::{self, BezPath, Cap};
+use figcraft_doc::{StrokeCap, StrokeProps, StrokeRun, VectorNetwork, WidthProfile};
+use figcraft_geom::kurbo::{self, BezPath, Cap, ParamCurve as _, ParamCurveArclen as _, PathEl, PathSeg, Point};
 
+use crate::width::{StyledRun, variable_outline_runs};
 use crate::{kcap, kjoin};
 
 /// A network ready to stroke with its points' styles: rounded points drawn in, its runs and each
@@ -13,14 +19,126 @@ pub(crate) struct Styled {
     net: VectorNetwork,
     runs: Vec<StrokeRun>,
     degrees: Vec<usize>,
+    /// The runs of the network's stroke path ([`VectorNetwork::stroke_path_runs`]), in its order,
+    /// with the points each passes: unbroken by points' joins.
+    plain: Vec<StrokeRun>,
+}
+
+/// How exactly dashes are measured along their segments.
+const ARCLEN_ACCURACY: f64 = 1e-6;
+
+/// A subpath of the stroke path with the points it passes: `verts[i]` starts `segs[i]` and the
+/// last ends it (the first again when `closed`), `lens` their lengths, `starts` how far along
+/// each starts, `total` all of it.
+struct Traced {
+    segs: Vec<PathSeg>,
+    lens: Vec<f64>,
+    starts: Vec<f64>,
+    verts: Vec<usize>,
+    closed: bool,
+    total: f64,
+    /// How near along the line counts as at a place.
+    eps: f64,
+}
+
+impl Traced {
+    /// Subpath `sub` with the points of `run`, the run of the network that drew it; `None` when
+    /// they don't match (a path that isn't the network's stroke path).
+    fn of(sub: &BezPath, run: &StrokeRun, net: &VectorNetwork) -> Option<Traced> {
+        let segs: Vec<PathSeg> = sub.segments().collect();
+        let closed = matches!(sub.elements().last(), Some(PathEl::ClosePath));
+        if segs.len() + 1 != run.points.len() || closed != run.closed {
+            return None;
+        }
+        let at = |p: Point, v: usize| net.vertices.get(v).is_some_and(|x| (x.point() - p).hypot() <= 1e-9 * (1.0 + p.x.abs().max(p.y.abs())));
+        let ends = segs.iter().zip(run.points.windows(2));
+        if !ends.into_iter().all(|(s, w)| at(s.start(), w[0]) && at(s.end(), w[1])) {
+            return None;
+        }
+        let lens: Vec<f64> = segs.iter().map(|s| s.arclen(ARCLEN_ACCURACY)).collect();
+        let starts: Vec<f64> = lens.iter().scan(0.0, |c, l| Some(std::mem::replace(c, *c + l))).collect();
+        let total = lens.iter().sum();
+        let eps = 1e-9 * (1.0 + f64::abs(total));
+        Some(Traced { segs, lens, starts, verts: run.points.clone(), closed, total, eps })
+    }
+
+    /// Whether a point on it has a style of its own: a join where it goes on, a cap at an open end.
+    fn styled(&self, st: &Styled) -> bool {
+        let cap = |v: Option<&usize>| v.and_then(|v| st.net.vertices.get(*v)).is_some_and(|x| x.cap.is_some());
+        self.verts.iter().any(|v| st.breaks(*v)) || (!self.closed && (cap(self.verts.first()) || cap(self.verts.last())))
+    }
+
+    /// The index in `verts` of the first point with a join of its own (0 when none).
+    fn ring_start(&self, st: &Styled) -> usize {
+        self.verts.iter().position(|v| st.breaks(*v)).unwrap_or(0)
+    }
+
+    /// Where the dashes of `dashes` (alternating dash and gap lengths, `offset` into them at the
+    /// start) lie along it, as `kurbo::dash` places them: `(from, to, ring)`. On a closed line the
+    /// dash over its start runs on from the last one into the first (`to` past `total`), and a dash
+    /// all the way round is a ring from `verts[ring_at]`.
+    fn intervals(&self, dashes: &[f64], offset: f64, ring_at: usize) -> Vec<(f64, f64, bool)> {
+        let period: f64 = dashes.iter().sum();
+        let mut out: Vec<(f64, f64, bool)> = Vec::new();
+        if !(period > 0.0 && period.is_finite() && self.total > 0.0 && dashes.iter().all(|d| d.is_finite() && *d >= 0.0)) {
+            return out;
+        }
+        let (mut idx, mut on) = (0usize, true);
+        let mut left = dashes.first().copied().unwrap_or(0.0);
+        let mut skip = if offset.is_finite() { offset.rem_euclid(period) } else { 0.0 };
+        while skip > 0.0 {
+            if skip >= left {
+                skip -= left;
+                idx = (idx + 1) % dashes.len();
+                on = !on;
+                left = dashes.get(idx).copied().unwrap_or(0.0);
+            } else {
+                left -= skip;
+                skip = 0.0;
+            }
+        }
+        let mut pos = 0.0;
+        // Bounded: the pattern was checked to make few enough dashes ([`crate::stroke_dashes`]).
+        let mut steps = 0usize;
+        while pos < self.total && steps < 1_000_000 {
+            steps += 1;
+            let end = (pos + left).min(self.total);
+            if on && end > pos {
+                out.push((pos, end, false));
+            }
+            pos = end;
+            idx = (idx + 1) % dashes.len();
+            on = !on;
+            left = dashes.get(idx).copied().unwrap_or(0.0);
+        }
+        if self.closed
+            && let (Some(&(a0, b0, _)), Some(&(an, bn, _))) = (out.first(), out.last())
+        {
+            if out.len() == 1 && a0 <= self.eps && b0 >= self.total - self.eps {
+                // All the way round: from a point with a join of its own back to it.
+                let c = self.starts.get(ring_at).copied().unwrap_or(0.0);
+                return vec![(c, c + self.total, true)];
+            }
+            if out.len() > 1 && a0 <= self.eps && bn >= self.total - self.eps {
+                out.remove(0);
+                if let Some(last) = out.last_mut() {
+                    *last = (an, b0 + self.total, false);
+                }
+            }
+        }
+        out
+    }
 }
 
 impl Styled {
-    /// `None` when no point has a style of its own, or the stroke is dashed, variable or a brush.
-    /// shortcut: dashed, variable-width and brush strokes keep the layer's caps and joins at every point; stroke them run by run too if asked for.
+    /// `None` when no point has a style of its own, or the stroke is a brush, or dashed and
+    /// variable-width at once.
+    /// shortcut: dashed variable-width strokes keep the layer's caps and joins at every point; stroke them run by run too if asked for.
+    /// A brush draws the points' own caps and joins itself (`brush::Marks`).
     /// Joins equal to the layer do not require styled runs; stored overrides remain unchanged.
     pub(crate) fn new(net: &VectorNetwork, props: &StrokeProps) -> Option<Styled> {
-        if !net.has_point_styles(props.join) || !props.dashes.is_empty() || props.profile().is_some() || props.brush.is_some() {
+        let dashed_variable = !props.dashes.is_empty() && props.profile().is_some();
+        if !net.has_point_styles(props.join) || dashed_variable || props.brush.is_some() {
             return None;
         }
         let mut net = net.rounded().unwrap_or_else(|| net.clone());
@@ -38,7 +156,8 @@ impl Styled {
                 }
             }
         }
-        Some(Styled { net, runs, degrees })
+        let plain = net.stroke_path_runs();
+        Some(Styled { net, runs, degrees, plain })
     }
 
     /// Whether point `v` breaks a run to draw its own join.
@@ -52,24 +171,153 @@ impl Styled {
         if self.breaks(v) { StrokeCap::None } else { self.net.vertices.get(v).and_then(|x| x.cap).unwrap_or(layer) }
     }
 
-    /// The stroke centred at `width`.
-    pub(crate) fn outline(&self, width: f64, props: &StrokeProps) -> BezPath {
+    /// The stroke of `path` (the network's stroke path) centred at `width`.
+    pub(crate) fn outline(&self, path: &BezPath, width: f64, props: &StrokeProps) -> BezPath {
+        if let Some(out) = props.profile().and_then(|p| self.variable(width, props, p)) {
+            return out;
+        }
+        if !props.dashes.is_empty() {
+            // Too many dashes draws solid, as without point styles.
+            if let Some(pattern) = crate::stroke_dashes(path, props) {
+                return self.dashed(path, width, props, &pattern);
+            }
+        }
         let mut out = BezPath::new();
         let miter = props.miter_limit.clamp(1.0, 100.0);
+        // The band's caps where a point has none of its own: a dashed stroke drawn solid (too many
+        // dashes) keeps its Dash cap, as it does without point styles.
+        let [layer_start, layer_end] = props.band_caps();
         for run in &self.runs {
             let style = kurbo::Stroke::new(width)
                 .with_join(kjoin(props.join))
                 .with_miter_limit(miter)
-                .with_start_cap(kcap(self.cap_at(run.start, props.cap_start)))
-                .with_end_cap(kcap(self.cap_at(run.end, props.cap_end)));
+                .with_start_cap(kcap(self.cap_at(run.start, layer_start)))
+                .with_end_cap(kcap(self.cap_at(run.end, layer_end)));
             out.extend(kurbo::stroke(run.path.iter(), &style, &kurbo::StrokeOpts::default(), 0.05).elements().iter().copied());
         }
-        // Each point's own join: a short corner along its two segments stroked with that join.
-        let reach = (width * 0.05).max(0.2);
+        let all: Vec<Option<f64>> = (0..self.net.vertices.len()).map(|v| self.breaks(v).then_some(f64::INFINITY)).collect();
+        out.extend(self.joins(width, miter, &all).elements().iter().copied());
+        out
+    }
+
+    /// The dashed stroke of `path` centred at `width`: dashed with `pattern` as
+    /// [`crate::stroke_center`] dashes it, each dash cut at the points with a join of their own it
+    /// runs through, and a point's own cap where an open line starts or ends at it in a dash.
+    fn dashed(&self, path: &BezPath, width: f64, props: &StrokeProps, pattern: &[f64]) -> BezPath {
+        let caps = props.band_caps();
+        let miter = props.miter_limit.clamp(1.0, 100.0);
+        let style = kurbo::Stroke::new(width).with_join(kjoin(props.join)).with_miter_limit(miter);
+        let opts = kurbo::StrokeOpts::default();
+        let mut out = BezPath::new();
+        // How far the dashes reach on either side of each point they run through, which draws its
+        // own join no further than that.
+        let mut through: Vec<Option<f64>> = vec![None; self.net.vertices.len()];
+        let subs = figcraft_geom::split_subpaths(path);
+        // Each subpath is a run of the network, in order, unless `path` isn't its stroke path.
+        let runs = Some(&self.plain).filter(|r| r.len() == subs.len());
+        for (k, sub) in subs.iter().enumerate() {
+            let (dashes, offset) = crate::width::subpath_dashes(sub, pattern);
+            let traced = runs.and_then(|r| r.get(k)).and_then(|run| Traced::of(sub, run, &self.net));
+            let Some(t) = traced.filter(|t| t.styled(self)) else {
+                // No point of its own on this subpath (or a path that isn't the network's):
+                // dashed as without point styles.
+                let style = style.clone().with_start_cap(kcap(caps[0])).with_end_cap(kcap(caps[1])).with_dashes(offset, dashes);
+                out.extend(kurbo::stroke(sub.iter(), &style, &opts, 0.05).elements().iter().copied());
+                continue;
+            };
+            for (a, b, ring) in t.intervals(&dashes, offset, t.ring_start(self)) {
+                let (pieces, cuts) = self.pieces(&t, a, b, ring);
+                for (v, reach) in cuts {
+                    if let Some(r) = through.get_mut(v) {
+                        *r = Some(r.map_or(reach, |x| x.min(reach)));
+                    }
+                }
+                let n = pieces.len();
+                for (i, piece) in pieces.into_iter().enumerate() {
+                    let cap_of = |at_end: bool| -> StrokeCap {
+                        // Ends cut at a point's join are drawn by the join.
+                        if ring || (if at_end { i + 1 < n } else { i > 0 }) {
+                            return StrokeCap::None;
+                        }
+                        // An open line's own start or end: the cap of the point there, if it has one.
+                        let end = if at_end { (b >= t.total - t.eps).then(|| t.verts.last()) } else { (a <= t.eps).then(|| t.verts.first()) };
+                        let own = end.flatten().filter(|_| !t.closed).and_then(|v| self.net.vertices.get(*v)).and_then(|x| x.cap);
+                        own.unwrap_or(caps[usize::from(at_end)])
+                    };
+                    let style = style.clone().with_start_cap(kcap(cap_of(false))).with_end_cap(kcap(cap_of(true)));
+                    let piece = BezPath::from_path_segments(piece.into_iter());
+                    out.extend(kurbo::stroke(piece.iter(), &style, &opts, 0.05).elements().iter().copied());
+                }
+            }
+        }
+        out.extend(self.joins(width, miter, &through).elements().iter().copied());
+        out
+    }
+
+    /// The dash from `a` to `b` along `t` (past its length on a closed line: on through its start)
+    /// cut at the points with a join of their own it runs through, with each such point and how far
+    /// the dash reaches on its shorter side. A `ring` goes all the way round from one such point
+    /// back to it.
+    fn pieces(&self, t: &Traced, a: f64, b: f64, ring: bool) -> (Vec<Vec<PathSeg>>, Vec<(usize, f64)>) {
+        let n = t.segs.len();
+        let mut pieces: Vec<Vec<PathSeg>> = vec![Vec::new()];
+        // Where the pieces start and end, along the line.
+        let mut bounds = vec![a];
+        let mut cut_at = Vec::new();
+        // From the segment the dash starts on (`a` is within the line), not the line's start.
+        let first = t.starts.partition_point(|s| *s <= a).saturating_sub(1);
+        let mut c = t.starts.get(first).copied().unwrap_or(0.0);
+        for k in first..if t.closed { 2 * n } else { n } {
+            let (Some(seg), Some(len)) = (t.segs.get(k % n), t.lens.get(k % n)) else { break };
+            let (s, e) = (a.max(c), b.min(c + len));
+            if e > s {
+                let at = |d: f64| if *len > 0.0 { seg.inv_arclen(d, ARCLEN_ACCURACY) } else { 0.0 };
+                let (t0, t1) = (if s <= c { 0.0 } else { at(s - c) }, if e >= c + len { 1.0 } else { at(e - c) });
+                if let Some(p) = pieces.last_mut() {
+                    p.push(if t0 == 0.0 && t1 == 1.0 { *seg } else { seg.subsegment(t0..t1) });
+                }
+            }
+            c += len;
+            // The point this segment ends at, when the dash goes on past it.
+            if c > a + t.eps
+                && c < b - t.eps
+                && let Some(&v) = t.verts.get(k % n + 1)
+                && self.breaks(v)
+            {
+                bounds.push(c);
+                cut_at.push(v);
+                pieces.push(Vec::new());
+            }
+            if c >= b {
+                break;
+            }
+        }
+        bounds.push(b);
+        let lens: Vec<f64> = bounds.windows(2).map(|w| w[1] - w[0]).collect();
+        let mut cuts: Vec<(usize, f64)> = cut_at
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| (v, lens.get(i).copied().unwrap_or(0.0).min(lens.get(i + 1).copied().unwrap_or(0.0))))
+            .collect();
+        if ring && let (Some(v), Some(first), Some(last)) = (t.verts.get(t.ring_start(self) % n), lens.first(), lens.last()) {
+            cuts.push((*v, first.min(*last)));
+        }
+        pieces.retain(|p| !p.is_empty());
+        (pieces, cuts)
+    }
+
+    /// The joins of the points `drawn` gives a reach for that have one of their own: a short corner
+    /// along its two segments, no longer than that reach nor than either segment, stroked with that
+    /// join.
+    fn joins(&self, width: f64, miter: f64, drawn: &[Option<f64>]) -> BezPath {
+        let mut out = BezPath::new();
+        let limit = |v: usize| drawn.get(v).copied().flatten().filter(|_| self.breaks(v));
+        let draws = |v: usize| limit(v).is_some();
+        let base = (width * 0.05).max(0.2);
         // Segments per point, built once (a scan of every segment per point is quadratic); like `incident`, a loop segment counts at its `a` end only.
         // Only points that draw a join of their own get a list.
         let mut incident: std::collections::HashMap<usize, Vec<(usize, bool)>> =
-            (0..self.net.vertices.len()).filter(|v| self.breaks(*v)).map(|v| (v, Vec::new())).collect();
+            (0..self.net.vertices.len()).filter(|v| draws(*v)).map(|v| (v, Vec::new())).collect();
         for (i, s) in self.net.segments.iter().enumerate() {
             if let Some(list) = incident.get_mut(&s.a) {
                 list.push((i, true));
@@ -81,8 +329,14 @@ impl Styled {
             }
         }
         for (v, x) in self.net.vertices.iter().enumerate() {
-            let Some(join) = x.join.filter(|_| self.breaks(v)) else { continue };
+            let Some((join, reach)) = x.join.zip(limit(v)) else { continue };
             let Some([(s1, a1), (s2, a2)]) = incident.get(&v).map(Vec::as_slice) else { continue };
+            // Past a short segment the stroke turns at the next point: the corner stays on it.
+            let length = |s: usize| self.net.cubic(s).map_or(0.0, |c| c.arclen(ARCLEN_ACCURACY));
+            let reach = base.min(reach).min(length(*s1)).min(length(*s2));
+            if reach.is_nan() || reach <= 0.0 {
+                continue;
+            }
             let (Some(d1), Some(d2)) = (self.net.tangent_out(*s1, *a1), self.net.tangent_out(*s2, *a2)) else { continue };
             let p = x.point();
             let mut corner = BezPath::new();
@@ -95,14 +349,38 @@ impl Styled {
         out
     }
 
+    /// The stroke with its width following `profile` along each subpath of the stroke path, as
+    /// without point styles, each run capped with its end points' caps and each point with a join
+    /// of its own turning with it. `None` when the path is too long (stroked uniformly instead).
+    fn variable(&self, width: f64, props: &StrokeProps, profile: &WidthProfile) -> Option<BezPath> {
+        let runs = self.net.stroke_path_runs();
+        let styled: Vec<StyledRun> = runs
+            .iter()
+            .map(|run| StyledRun {
+                path: &run.path,
+                caps: if run.closed { [StrokeCap::None; 2] } else { [self.cap_at(run.start, props.cap_start), self.cap_at(run.end, props.cap_end)] },
+                joins: run.points.iter().map(|v| self.net.vertices.get(*v).and_then(|x| x.join)).collect(),
+            })
+            .collect();
+        variable_outline_runs(&styled, width, props, profile)
+    }
+
     /// Arrowheads at run ends: a point's own arrow cap, and the layer's at the stroke's first start
-    /// and last end (as without point styles).
-    pub(crate) fn arrowheads(&self, weight: f64, props: &StrokeProps) -> BezPath {
+    /// and last end (as without point styles). With a width profile a point's own arrowhead is
+    /// sized to the width at its end and centred on the middle of that end. Without `layer_ends`
+    /// (a closed shape, whose open runs still end at points) only the points' own are drawn.
+    pub(crate) fn arrowheads(&self, weight: f64, props: &StrokeProps, layer_ends: bool) -> BezPath {
+        if let Some(profile) = props.profile() {
+            return self.variable_arrowheads(weight, props, &profile.sanitized(), layer_ends);
+        }
         let mut out = BezPath::new();
-        let last = self.runs.iter().filter(|r| !r.closed).count().saturating_sub(1);
-        for (k, run) in self.runs.iter().filter(|r| !r.closed).enumerate() {
-            let start = self.cap_at(run.start, if k == 0 { props.cap_start } else { StrokeCap::None });
-            let end = self.cap_at(run.end, if k == last { props.cap_end } else { StrokeCap::None });
+        // By the stroke path's own runs: a point's join breaks a run to draw it, which mustn't
+        // move the stroke's first start or last end (a point added in the middle of a line comes
+        // after both its ends).
+        let last = self.plain.iter().filter(|r| !r.closed).count().saturating_sub(1);
+        for (k, run) in self.plain.iter().filter(|r| !r.closed).enumerate() {
+            let start = self.cap_at(run.start, if k == 0 && layer_ends { props.cap_start } else { StrokeCap::None });
+            let end = self.cap_at(run.end, if k == last && layer_ends { props.cap_end } else { StrokeCap::None });
             for (at_end, cap) in [(false, start), (true, end)] {
                 if cap.is_arrow()
                     && let Some(head) = crate::arrowhead(&run.path, cap, weight, at_end)
@@ -113,4 +391,45 @@ impl Styled {
         }
         out
     }
+
+    /// [`Self::arrowheads`] of a stroke whose width follows `profile` along each subpath of the
+    /// stroke path: the layer's at the first start and last end as without point styles, a point's
+    /// own at the width of the stroke there.
+    fn variable_arrowheads(&self, weight: f64, props: &StrokeProps, profile: &WidthProfile, layer_ends: bool) -> BezPath {
+        let mut out = BezPath::new();
+        let runs: Vec<StrokeRun> = self.net.stroke_path_runs().into_iter().filter(|r| !r.closed).collect();
+        let last = runs.len().saturating_sub(1);
+        for (k, run) in runs.iter().enumerate() {
+            let (first, final_) = (layer_ends && k == 0, layer_ends && k == last);
+            for (at_end, v, layer) in [(false, run.start, first.then_some(props.cap_start)), (true, run.end, final_.then_some(props.cap_end))] {
+                let own = self.net.vertices.get(v).and_then(|x| x.cap).filter(|_| !self.breaks(v));
+                let head = match (own, layer) {
+                    (Some(cap), _) if cap.is_arrow() => scaled_arrowhead(&run.path, cap, weight, at_end, profile),
+                    (None, Some(cap)) if cap.is_arrow() => crate::arrowhead(&run.path, cap, weight, at_end),
+                    _ => None,
+                };
+                if let Some(head) = head {
+                    out.extend(head.elements().iter().copied());
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The arrowhead for `cap` at one end of `path` (one subpath), sized to the stroke's width there
+/// (`weight` scaled by `profile`) and centred on the middle of that end, as the band's own cap is.
+fn scaled_arrowhead(path: &BezPath, cap: StrokeCap, weight: f64, at_end: bool, profile: &WidthProfile) -> Option<BezPath> {
+    let (left, right) = profile.sides_at(if at_end { 1.0 } else { 0.0 });
+    let w = weight * (left + right) / 2.0;
+    if !(w.is_finite() && w > 0.0) {
+        return None;
+    }
+    let (_, outward) = crate::path_end(path, at_end)?;
+    // The right side (looking along the path) is `right` wide, the left `left`: the middle of the
+    // end is off the path towards the wider one.
+    let along = if at_end { outward } else { -outward };
+    let shift = along.turn_90() * (weight * (right - left) / 4.0);
+    let head = crate::arrowhead(path, cap, w, at_end)?;
+    Some(kurbo::Affine::translate(shift) * head)
 }

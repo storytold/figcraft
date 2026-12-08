@@ -73,6 +73,44 @@ fn the_context_menu_offers_go_to_main_for_an_instance() {
 }
 
 #[test]
+fn return_to_instance_shows_after_go_to_main_and_goes_back() {
+    // After Go to main component a button above the toolbar goes back to the instance; it is
+    // gone once something else is selected.
+    let mut s = Session::new();
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 100, "height": 60, "name": "Button"})).unwrap());
+    let comp = id(&s.execute("component.create", &json!({"ids": [f]})).unwrap());
+    let inst = id(&s.execute("instance.create", &json!({"component": comp, "x": 0, "y": 400})).unwrap());
+    let mut u = Ui::new(s);
+    u.frame(vec![]);
+    assert!(!has_text(&flat(&u.frame_output(vec![]).shapes), "Return to instance"), "not before Go to main component");
+    u.app.run("component.goToMain", json!({"id": inst}));
+    u.frame(vec![]);
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    let at = text_center(&shapes, "Return to instance");
+    u.button(at, true);
+    u.button(at, false);
+    assert_eq!(u.app.session.ds().unwrap().selection, vec![inst], "the instance is selected again");
+    u.frame(vec![]);
+    assert!(!has_text(&flat(&u.frame_output(vec![]).shapes), "Return to instance"), "gone once used");
+
+    u.app.run("component.goToMain", json!({"id": inst}));
+    u.app.run("select.set", json!({"ids": [inst]}));
+    u.frame(vec![]);
+    assert!(!has_text(&flat(&u.frame_output(vec![]).shapes), "Return to instance"), "gone once something else is selected");
+
+    // Going Home and back to the file, the main still selected, doesn't bring it back.
+    u.app.run("component.goToMain", json!({"id": inst}));
+    u.frame(vec![]);
+    assert!(has_text(&flat(&u.frame_output(vec![]).shapes), "Return to instance"));
+    u.app.ui.home = true;
+    u.frame(vec![]);
+    u.app.ui.home = false;
+    u.frame(vec![]);
+    assert_eq!(u.app.session.ds().unwrap().selection, vec![comp], "the main is still selected");
+    assert!(!has_text(&flat(&u.frame_output(vec![]).shapes), "Return to instance"), "gone once Home was shown");
+}
+
+#[test]
 fn the_context_menu_leaves_out_create_component_for_a_component_or_set() {
     // A component, component set or variant has nothing to create (#892); a plain layer still does.
     let mut s = Session::new();
@@ -273,4 +311,28 @@ fn cmd_l_copies_the_link_of_the_selected_frame() {
     u.frame(vec![]);
     cmd_l(&mut u);
     assert_eq!(copied.lock().unwrap().last().cloned(), Some(format!("figcraft://node/{}", frame.0)));
+}
+
+#[test]
+fn the_inspect_header_copies_the_selected_layers_link() {
+    use crate::component_swap_default_tests::{centre, click, tree};
+    let mut s = Session::new();
+    let frame = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 200, "name": "specs"})).unwrap());
+    let rect = id(&s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 80, "height": 40, "parent": frame})).unwrap());
+    s.set_selection(vec![rect]);
+    let copied = Arc::new(Mutex::new(Vec::new()));
+    let mut u = Ui::new(s);
+    u.app.services = Box::new(Copied(copied.clone()));
+    u.app.ui.right_tab = crate::RightTab::Inspect;
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let button = tree(&mut u)
+        .into_iter()
+        .find(|n| n.role() == egui::accesskit::Role::Button && n.label() == Some("Copy link to selection"))
+        .expect("a Copy link button in the Inspect header");
+    click(&mut u, centre(&button));
+    // The selected layer's link, not its parent's; the same text every agent id parameter takes.
+    assert_eq!(*copied.lock().unwrap(), vec![rect.link()]);
+    assert_eq!(rect.link().parse::<figcraft_doc::NodeId>(), Ok(rect));
+    assert_eq!(u.app.ui.toast.as_ref().map(|t| t.0.as_str()), Some("Link copied"));
 }

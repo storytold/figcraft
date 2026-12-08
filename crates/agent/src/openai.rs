@@ -207,7 +207,10 @@ fn parse_args(raw: &str) -> Value {
     if raw.trim().is_empty() {
         return json!({});
     }
-    serde_json::from_str(raw).unwrap_or(Value::Null)
+    serde_json::from_str(raw).unwrap_or_else(|e| {
+        log::warn!("tool call arguments are not JSON: {e}");
+        Value::Null
+    })
 }
 
 #[cfg(test)]

@@ -32,3 +32,5 @@ rayon = "1"
 [dev-dependencies]
 # Video fills' tests play clips made by `video::test_clip`.
 figcraft-format = { workspace = true, features = ["test-support"] }
+# Mask tests share scenes with the SVG and PDF exporters'.
+figcraft-doc = { workspace = true, features = ["test-support"] }

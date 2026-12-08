@@ -154,7 +154,17 @@ fn css_decls_impl(doc: &Document, n: &Node, t: &mut Tokens, hug: (bool, bool), v
         put("border-radius", tok(doc, n, &["cornerRadius"], px(r), t));
     } else if n.corners.radii.iter().any(|r| *r > 0.0) {
         let fields = ["topLeftRadius", "topRightRadius", "bottomRightRadius", "bottomLeftRadius"];
-        let corners: Vec<String> = n.corners.radii.iter().zip(fields).map(|(r, f)| tok(doc, n, &[f, "cornerRadius"], px(*r), t)).collect();
+        // The radii as drawn: a side too short for its two corners shrinks only those two, where
+        // CSS would shrink all four. Fitted, every side holds its corners and CSS keeps them.
+        let fitted = figcraft_geom::fit_radii(n.width, n.height, n.corners.radii);
+        let corners: Vec<String> = n
+            .corners
+            .radii
+            .iter()
+            .zip(fitted)
+            .zip(fields)
+            .map(|((r, drawn), f)| if (r - drawn).abs() > 1e-9 { px(drawn) } else { tok(doc, n, &[f, "cornerRadius"], px(*r), t) })
+            .collect();
         put("border-radius", corners.join(" "));
     }
     if n.opacity < 1.0 {

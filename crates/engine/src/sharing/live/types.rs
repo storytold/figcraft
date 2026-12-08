@@ -332,6 +332,13 @@ pub enum Event {
     Hosting(HostInfo),
     /// The server's answer to `collab.report`: kept, or why not.
     Reported(Option<String>),
+    /// The server says the team library the session's document enables as `library` (its id) was
+    /// published at `version`: when it is a library you added or checked and older here, it is
+    /// fetched at once in the background, without waiting for the next check.
+    LibraryPublished {
+        library: String,
+        version: u64,
+    },
     /// The answer to a team library request sent in the background
     /// ([`LiveLink::library_background`]) about the file behind share link `link`.
     Library {
@@ -558,8 +565,11 @@ pub trait LiveLink: Send {
         Err(NO_TEAM_LIBRARIES.into())
     }
     /// Send library requests `(link, request)` in the background, in order; each answer arrives as
-    /// [`Event::Library`]. Ignored while an earlier call's requests are still out.
-    fn library_background(&mut self, _jobs: Vec<(String, LibraryReq)>) {}
+    /// [`Event::Library`]. Ignored while an earlier call's requests are still out: then false, and
+    /// a caller that must be answered calls again later.
+    fn library_background(&mut self, _jobs: Vec<(String, LibraryReq)>) -> bool {
+        true
+    }
     /// One request to the plugin directory of the server at `server` (`ws://host:port/`, with
     /// `?key=…` to publish); waits for the answer (a few seconds at most when it can't be
     /// reached). Errors never echo the key.

@@ -11,7 +11,8 @@
 //! (`{"branches": [{id, name, time, client, state, baseImages, headImages}]}`) plus
 //! `branches/<id>/base.json` and `branches/<id>/head.json`; a branch's own version history is
 //! kept like the file's, under `branches/<id>/versions/`. A published file also holds its
-//! library (see [`library`]). Readers that don't know about versions, branches or libraries
+//! library (see [`library`]). A copy that keeps its images beside it lists them in
+//! `recovery/images.json` (see [`images_beside`]). Readers that don't know about versions, branches or libraries
 //! ignore those entries. Plain
 //! JSON (the `document.json` alone) also opens. Reading is lenient: structural problems are
 //! repaired (see [`Document::repair`]) and reported, damaged versions and libraries are skipped.
@@ -23,6 +24,8 @@ pub mod dtcg;
 pub mod fig;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod image_store;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod images_beside;
 pub mod jpeg;
 pub mod library;
 mod movie;
@@ -44,6 +47,8 @@ pub mod xd;
 pub use density::{pixel_density, placed_size};
 #[cfg(not(target_arch = "wasm32"))]
 pub use image_store::{DEFAULT_ENCODED_CACHE_BYTES, ZipImageStore};
+#[cfg(not(target_arch = "wasm32"))]
+pub use images_beside::{IMAGES_BESIDE, ImagesBeside, join_images_beside, save_bytes_images_beside};
 pub use library::{is_valid_library_id, read_library, read_library_within};
 #[cfg(not(target_arch = "wasm32"))]
 pub use streaming_save::{collect_live_images, save_file_with_history};
@@ -562,7 +567,7 @@ pub fn save_bytes_with_history(
     branches: &[Branch],
 ) -> Result<Vec<u8>, FormatError> {
     let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    version_store::write_archive(&mut z, doc, thumbnail_png, versions, branches)?;
+    version_store::write_archive(&mut z, doc, thumbnail_png, versions, branches, None)?;
     Ok(z.finish().map_err(io_err)?.into_inner())
 }
 
@@ -1276,6 +1281,8 @@ mod guides_tests;
 mod image_budget_tests;
 #[cfg(test)]
 mod image_tests;
+#[cfg(test)]
+mod images_beside_tests;
 #[cfg(test)]
 mod jpeg_tests;
 #[cfg(test)]
