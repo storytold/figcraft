@@ -142,37 +142,73 @@ fn an_exported_fit_image_passes_by_the_border_the_canvas_padded() {
 
 #[test]
 fn dragging_an_adjustment_on_the_canvas_decodes_the_image_once() {
-    // Each step of a slider being dragged is a new set of filters (#3330).
-    // A photo: smooth gradients with a little grain. The canvas adjusts its averaged copy, which
-    // fine high-contrast detail (as in `striped`) would set apart from the image adjusted in full.
+    // Each step of a slider being dragged is a new set of filters (#3330). Fine high-contrast
+    // stripes and strong adjustments: adjusting a copy averaged down first would show them brighter
+    // and flatter than the image adjusted in full.
     let hash = "reuse-dragged";
-    let (w, h) = (1200, 800);
-    let mut seed = 1u32;
-    let img = image::RgbaImage::from_fn(w, h, |x, y| {
-        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        let grain = (seed >> 28) as u8;
-        image::Rgba([(x * 230 / w) as u8 + grain, (y * 230 / h) as u8 + grain, ((x + y) * 115 / w) as u8 + grain, 255])
-    });
-    let mut png = Vec::new();
-    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
-    let data = ImageData::new(Arc::new(png.clone()), w, h);
+    let (png, data) = striped(1200, 800);
     let mut shown = Vec::new();
     for step in 1..=4 {
-        let f = ImageFilters { exposure: 0.1 * step as f32, contrast: 0.2, ..ImageFilters::default() };
+        let f = ImageFilters { exposure: 0.25 * step as f32, contrast: 0.6, ..ImageFilters::default() };
         shown.push((f, images::shown(hash, Some(&data), &f, ColorProfile::Srgb, 300.0).unwrap()));
     }
     assert_eq!(crate::image_stats::decodes_of(hash), 1, "a new step of the adjustment decoded the image again");
     assert_ne!(shown[0].1.data(), shown[3].1.data(), "the steps all look the same");
 
-    // A step looks like the image adjusted in full and then averaged down, as an export draws it.
-    let (f, last) = &shown[3];
+    // Each step is the image adjusted in full and then averaged down, as an export draws it.
+    for (f, step) in &shown {
+        let (mut direct, _) = images::decode_within(&png, ColorProfile::Srgb, 16_384, u64::MAX).unwrap();
+        images::apply_filters(&mut direct, f);
+        let (dw, dh) = images::thumbnail_size(direct.width(), direct.height(), step.width().max(step.height())).unwrap();
+        assert_eq!((step.width(), step.height()), (dw, dh));
+        let direct = images::thumbnail_u8((direct.width(), direct.height()), (dw, dh), false, direct.data().to_vec()).unwrap();
+        assert_eq!(step.data(), &direct[..], "the canvas shows {f:?} unlike an export");
+    }
+}
+
+#[test]
+fn dragging_an_adjustment_on_a_tiled_image_decodes_it_once() {
+    // Tiles draw the image at its own size.
+    let hash = "reuse-dragged-tile";
+    let (png, data) = striped(300, 200);
+    let mut d = figcraft_doc::Document::new("tiled");
+    d.images.insert(hash.into(), data);
+    let mut paint = Paint::image(hash, ImageScaleMode::Tile);
+    let mut last = None;
+    for step in 1..=4 {
+        let f = ImageFilters { exposure: -0.2 * step as f32, saturation: 0.5, ..ImageFilters::default() };
+        if let PaintKind::Image(img) = &mut paint.kind {
+            img.filters = f;
+        }
+        match paint::prepare_at(&paint, 600.0, 400.0, 1.0, &d, 0.0, true) {
+            Some(paint::Prepared::Pattern { pixmap, .. }) => last = Some((f, pixmap)),
+            _ => panic!("the tile didn't draw as a pattern"),
+        }
+    }
+    assert_eq!(crate::image_stats::decodes_of(hash), 1, "a new step of the adjustment decoded the tiled image again");
+    let (f, tile) = last.unwrap();
     let (mut direct, _) = images::decode_within(&png, ColorProfile::Srgb, 16_384, u64::MAX).unwrap();
-    images::apply_filters(&mut direct, f);
-    let (dw, dh) = images::thumbnail_size(direct.width(), direct.height(), last.width().max(last.height())).unwrap();
-    assert_eq!((last.width(), last.height()), (dw, dh));
-    let direct = images::thumbnail_u8((direct.width(), direct.height()), (dw, dh), false, direct.data().to_vec()).unwrap();
-    let mean = last.data().iter().zip(&direct).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / direct.len() as f64;
-    assert!(mean <= 4.0, "the canvas copy is {mean:.2} levels off the adjusted image on average");
+    images::apply_filters(&mut direct, &f);
+    assert_eq!(tile.data(), direct.data(), "the tile isn't the image adjusted");
+}
+
+#[test]
+fn bands_asking_for_a_new_adjustment_at_once_decode_the_image_once() {
+    // The bands of a render ask for an image at the same moment, each step a new set of filters.
+    let hash = "reuse-together";
+    let (_, data) = striped(1200, 800);
+    let start = std::sync::Barrier::new(8);
+    std::thread::scope(|s| {
+        for i in 0..8 {
+            let (data, start) = (&data, &start);
+            s.spawn(move || {
+                let f = ImageFilters { exposure: 0.1 * (i % 2 + 1) as f32, ..ImageFilters::default() };
+                start.wait();
+                assert!(images::shown(hash, Some(data), &f, ColorProfile::Srgb, 300.0).is_some());
+            });
+        }
+    });
+    assert_eq!(crate::image_stats::decodes_of(hash), 1, "bands asking at once each decoded the image");
 }
 
 #[test]

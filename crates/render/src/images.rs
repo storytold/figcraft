@@ -592,18 +592,20 @@ fn get_from(hash: &str, data: Option<&ImageData>, filters: &ImageFilters, profil
         cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert_for(key, p.clone(), from);
         return Some(p);
     }
-    // The canvas adjusts its copy kept unadjusted: each step of an adjustment being dragged is a
-    // new set of filters, and decoding the image and adjusting it in full at every step lagged.
-    if from == Reuse::AnyLarger && !filters.is_identity() {
-        let (base, srgb) = unadjusted(hash, data, profile, max_side)?;
-        let _adjusting = Adjusting::begin(&key);
+    // Each step of an adjustment being dragged is a new set of filters, and decoding the image
+    // again at every step lagged (#3330): the image is decoded once and kept unadjusted, and each
+    // step adjusts a copy of it, then averages it down, exactly as decoding it would.
+    if !filters.is_identity()
+        && let Some((base, srgb)) = unadjusted(hash, data, profile)
+    {
+        let _adjusting = OneAtATime::begin(adjusting(), &key);
         if let Some(p) = cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_for(&key, from) {
             return Some(p);
         }
         let mut p = Pixmap::clone(&base);
         image_stats::time(Step::Finish, || finish(&mut p, filters, if srgb { profile } else { ColorProfile::Srgb }));
-        let p = Arc::new(p);
-        cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert_for(key, p.clone(), from);
+        let p = Arc::new(image_stats::time(Step::Shrink, || shrink(p, max_side))?);
+        cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, p.clone(), MAX_CACHED_BYTES);
         return Some(p);
     }
     let bytes = data?.bytes()?;
@@ -618,15 +620,16 @@ fn get_from(hash: &str, data: Option<&ImageData>, filters: &ImageFilters, profil
     Some(p)
 }
 
-/// The most bytes of pixels the canvas's unadjusted copies ([`unadjusted`]) take together.
-const MAX_UNADJUSTED_BYTES: u64 = 128 << 20;
+/// The most bytes of pixels the unadjusted decodes ([`unadjusted`]) take together: an image whose
+/// decode takes more is decoded again for each set of filters instead.
+const MAX_UNADJUSTED_BYTES: u64 = 256 << 20;
 
-/// The canvas's copies of images decoded and averaged down, before their adjustments and colour
-/// conversion, and per image and profile whether it is still sRGB (see [`decode_in`]).
+/// Images decoded in full before their adjustments and colour conversion, and whether each one's
+/// sRGB → profile conversion is still to do (see [`decode_in`]), kept for the same entries.
 #[derive(Default)]
 struct Unadjusted {
     pixmaps: PixmapCache,
-    srgb: HashMap<(String, ColorProfile), bool>,
+    srgb: HashMap<Key, bool>,
 }
 
 fn unadjusted_cache() -> &'static Mutex<Unadjusted> {
@@ -634,61 +637,97 @@ fn unadjusted_cache() -> &'static Mutex<Unadjusted> {
     C.get_or_init(|| Mutex::new(Unadjusted::default()))
 }
 
-/// Image `hash` in `profile`, averaged down to at most `max_side` wide and tall but not adjusted
-/// yet, and whether its sRGB → `profile` conversion is still to do: decoded once, then cached, so
-/// the canvas adjusts a copy of the size it shows for each new set of filters. Adjusting after
-/// averaging is close to, not exactly, what the image adjusted in full and then averaged gives:
-/// exports adjust the image itself ([`get`]).
-fn unadjusted(hash: &str, data: Option<&ImageData>, profile: ColorProfile, max_side: u32) -> Option<(Arc<Pixmap>, bool)> {
-    let key = (hash.to_string(), fkey(&ImageFilters::default()), profile, max_side);
-    let named = (hash.to_string(), profile);
-    {
-        let mut c = unadjusted_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(srgb) = c.srgb.get(&named).copied()
-            && let Some(p) = c.pixmaps.get(&key)
-        {
-            return Some((p, srgb));
-        }
+/// Image `hash` decoded in full in `profile` but not adjusted yet, and whether its sRGB →
+/// `profile` conversion is still to do: decoded once, by one thread while others wait for it, then
+/// cached. `None` when its decode would take more than [`MAX_UNADJUSTED_BYTES`].
+fn unadjusted(hash: &str, data: Option<&ImageData>, profile: ColorProfile) -> Option<(Arc<Pixmap>, bool)> {
+    let d = data?;
+    let (w, h) = thumbnail_size(d.width, d.height, MAX_SIDE)?;
+    if u64::from(w) * u64::from(h) * 4 > MAX_UNADJUSTED_BYTES {
+        return None;
     }
-    let bytes = data?.bytes()?;
-    let (p, srgb) = image_stats::time(Step::Decode, || decode_within(&bytes, profile, MAX_SIDE, MAX_DECODED_BYTES))?;
+    let key = (hash.to_string(), fkey(&ImageFilters::default()), profile, MAX_SIDE);
+    let cached = || {
+        let mut c = unadjusted_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let srgb = c.srgb.get(&key).copied()?;
+        c.pixmaps.get(&key).map(|p| (p, srgb))
+    };
+    if let Some(found) = cached() {
+        return Some(found);
+    }
+    let _decoding = OneAtATime::begin(decoding(), &key);
+    if let Some(found) = cached() {
+        return Some(found);
+    }
+    let bytes = d.bytes()?;
+    let (p, srgb) = image_stats::time(Step::Decode, || apart(|| decode_within(&bytes, profile, MAX_SIDE, MAX_DECODED_BYTES)))??;
     image_stats::decoded(hash);
-    let p = Arc::new(image_stats::time(Step::Shrink, || shrink(p, max_side))?);
+    let p = Arc::new(p);
     let mut c = unadjusted_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    c.pixmaps.insert(key, p.clone(), MAX_UNADJUSTED_BYTES);
-    c.srgb.insert(named, srgb);
+    let Unadjusted { pixmaps, srgb: conversions } = &mut *c;
+    pixmaps.insert(key.clone(), p.clone(), MAX_UNADJUSTED_BYTES);
+    conversions.insert(key, srgb);
+    conversions.retain(|k, _| pixmaps.map.contains_key(k));
     Some((p, srgb))
 }
 
-/// The canvas copies being adjusted ([`Adjusting`]).
+/// `f` on a thread of its own (`None` when it can't start or `f` panics). A decode may run rayon
+/// jobs, and a band of a render waiting on rayon jobs runs other bands' work meanwhile, which
+/// could wait for this very decode ([`OneAtATime`]). Rayon's own pool, which the thread started
+/// here waits on, never asks for an image.
+fn apart<T: Send>(f: impl FnOnce() -> T + Send) -> Option<T> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::thread::scope(|s| match std::thread::Builder::new().name("figcraft-decode".into()).spawn_scoped(s, f) {
+            Ok(t) => t.join().ok(),
+            Err(e) => {
+                log::warn!("image decode: a thread didn't start: {e}");
+                None
+            }
+        })
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        Some(f())
+    }
+}
+
+/// The unadjusted decodes being made ([`unadjusted`]).
+fn decoding() -> &'static Mutex<HashSet<Key>> {
+    static D: OnceLock<Mutex<HashSet<Key>>> = OnceLock::new();
+    D.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// The adjusted copies being made from an unadjusted decode ([`get_from`]).
 fn adjusting() -> &'static Mutex<HashSet<Key>> {
     static A: OnceLock<Mutex<HashSet<Key>>> = OnceLock::new();
     A.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-/// A canvas copy being adjusted, while this lives: the bands of a render that draw the same image
-/// ask for its copy at once, and the others wait for this one's instead of each adjusting it too.
-/// Whoever holds it only adjusts pixels ([`apply_filters`], no rayon jobs), so waiting can't
-/// close a circle.
-struct Adjusting(Key);
+/// Work on a key that one thread does at a time, while this lives: the bands of a render that
+/// draw the same image ask for it at once, and the others wait for this one's result instead of
+/// each doing it too. Whoever holds a key waits for no other and runs no rayon jobs on its own
+/// thread (adjusting uses threads of its own, decoding goes [`apart`]), so waiting can't close a
+/// circle.
+struct OneAtATime(&'static Mutex<HashSet<Key>>, Key);
 
-impl Adjusting {
-    /// Wait while another thread adjusts `key`'s copy, then mark it as this one's to adjust.
-    fn begin(key: &Key) -> Self {
+impl OneAtATime {
+    /// Wait while another thread works on `key` in `busy`, then mark it as this one's.
+    fn begin(busy: &'static Mutex<HashSet<Key>>, key: &Key) -> Self {
         loop {
-            if adjusting().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key.clone()) {
-                return Self(key.clone());
+            if busy.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key.clone()) {
+                return Self(busy, key.clone());
             }
-            // The browser draws on one thread: nothing else holds a copy there.
+            // The browser draws on one thread: nothing else holds a key there.
             #[cfg(not(target_arch = "wasm32"))]
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
 }
 
-impl Drop for Adjusting {
+impl Drop for OneAtATime {
     fn drop(&mut self) {
-        adjusting().lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.0);
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.1);
     }
 }
 
@@ -991,7 +1030,7 @@ impl ExposureCurve {
 /// meets few colours twice: on desktop a large image is adjusted in parallel runs of
 /// [`PIXELS_PER_JOB`] pixels or more, each with its own table. The results are the same either way.
 /// The runs are threads of their own, not rayon jobs: a band of a canvas render adjusts them while
-/// other bands wait for its copy ([`Adjusting`]), and waiting on rayon jobs runs other bands' work
+/// other bands wait for its copy ([`OneAtATime`]), and waiting on rayon jobs runs other bands' work
 /// meanwhile, which could wait for this copy in turn.
 pub fn apply_filters(p: &mut Pixmap, f: &ImageFilters) {
     let adjust = Adjust::new(f);
