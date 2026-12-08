@@ -4,6 +4,7 @@ use super::connectors::{CAPS, at_json, end_json, make, other_end, side_json};
 use super::derived::{ends_now, route};
 use super::edit::label_of;
 use super::ink::MAX_ERASE_POINTS;
+use super::ink_shape;
 use super::items::{edit_text, preview_highlighter};
 use super::mindmap::MIND_ROOT_H;
 use super::{
@@ -94,11 +95,13 @@ impl Session {
                 self.execute("board.stamp", &json!({"x": ev.x, "y": ev.y}))?;
                 Ok(())
             }
+            ToolId::Tape => self.tape_down(ev),
             ToolId::Marker | ToolId::Highlighter => {
                 if self.tool.tool == ToolId::Highlighter {
                     self.tool.highlighter_generation = NEXT_HIGHLIGHTER_GENERATION.fetch_add(1, Ordering::Relaxed);
                 }
                 self.tool.gesture = Gesture::Pencil { points: vec![ev.p()], pressure: vec![ev.pressure] };
+                self.tool.ink_hold = Default::default();
                 Ok(())
             }
             ToolId::Connector => {
@@ -122,7 +125,7 @@ impl Session {
     }
 
     /// After placing an object: back to the Move tool unless tools stay on.
-    fn board_placed(&mut self) {
+    pub(super) fn board_placed(&mut self) {
         if !self.prefs.keep_tool {
             self.set_tool(ToolId::Move);
         }
@@ -187,10 +190,10 @@ impl Session {
 
     /// A stamp among the layers `moving` (being dragged): the object it would stick to where it is
     /// now, under its centre (as [`super::settle_stamps`] decides when it is let go).
-    pub(crate) fn dragged_stamp_target(&self, moving: &[NodeId], page: NodeId) -> Option<NodeId> {
+    pub(crate) fn dragged_stamp_target(&self, moving: &[NodeId]) -> Option<NodeId> {
         let doc = self.doc().ok().filter(|d| is_board(d))?;
         let stamp = moving.iter().copied().find(|id| matches!(doc.node(*id).and_then(|n| n.board.as_ref()), Some(BoardItem::Stamp { .. })))?;
-        super::stamp_target(doc, page, doc.world_bounds(stamp)?.center(), Some(stamp))
+        figcraft_doc::stamp_target_of(doc, stamp, doc.world_bounds(stamp)?.center())
     }
 
     /// The pointer moving with the connector tool and no button down: the attach points under it.
@@ -373,6 +376,71 @@ impl Session {
         self.execute("board.ink", &json!({"path": path, "highlighter": high, "select": false}))?;
         // Strokes come one after another: the selection stays as it was.
         Ok(())
+    }
+
+    /// Draw and hold (#2641): note where the marker or highlighter stroke under way is at `now`,
+    /// and once the pointer has rested there long enough turn the stroke into the clean shape it
+    /// roughly is (`ink_shape::clean_shape`), shown in its preview and made on release. A stroke
+    /// that is no shape stays as drawn and goes on.
+    pub(crate) fn ink_hold(&mut self, ev: &PointerEvent, now: web_time::Instant) -> Result<()> {
+        if !matches!(self.tool.tool, ToolId::Marker | ToolId::Highlighter) || self.tool.ink_hold.shape.is_some() {
+            return Ok(());
+        }
+        // Shift draws its own straight line: no rest counts while it is held, and one starts
+        // afresh once it is let go.
+        if ev.shift {
+            self.tool.ink_hold = Default::default();
+            return Ok(());
+        }
+        let Gesture::Pencil { points, .. } = &self.tool.gesture else { return Ok(()) };
+        let zoom = ev.zoom.max(1e-6);
+        let hold = &mut self.tool.ink_hold;
+        match hold.rest {
+            Some((at, since)) if (ev.p() - at).hypot() * zoom <= ink_shape::HOLD_SLOP_PX => {
+                if hold.tried || now.saturating_duration_since(since) < std::time::Duration::from_millis(ink_shape::HOLD_MS) {
+                    return Ok(());
+                }
+            }
+            _ => {
+                hold.rest = Some((ev.p(), now));
+                hold.tried = false;
+                return Ok(());
+            }
+        }
+        hold.tried = true;
+        let Some(shape) = ink_shape::clean_shape(points, ink_shape::MIN_SHAPE_PX / zoom) else { return Ok(()) };
+        if self.tool.tool == ToolId::Highlighter {
+            self.highlighter_drag(&shape.to_svg())?;
+        } else {
+            (self.tool.overlay.pen, self.tool.overlay.pen_breaks) = ink_shape::preview_points(&shape);
+        }
+        self.tool.ink_hold.shape = Some(shape);
+        if let Ok(ds) = self.ds_mut() {
+            ds.revision += 1;
+        }
+        Ok(())
+    }
+
+    /// The marker or highlighter stroke under way has rested long enough to be tried as a shape,
+    /// so a repeated move (a held pointer) is not to be skipped.
+    pub(crate) fn ink_hold_due(&self) -> bool {
+        self.ink_hold_wait().is_some_and(|w| w.is_zero())
+    }
+
+    /// How long until the marker or highlighter stroke under way, resting as it is, is tried as a
+    /// shape; `None` when there is no such stroke or it was tried. The canvas asks for a frame
+    /// then, so a pointer that rests still sends the move that makes the shape.
+    pub fn ink_hold_wait(&self) -> Option<std::time::Duration> {
+        let hold = &self.tool.ink_hold;
+        if !matches!(self.tool.tool, ToolId::Marker | ToolId::Highlighter)
+            || !matches!(self.tool.gesture, Gesture::Pencil { .. })
+            || hold.tried
+            || hold.shape.is_some()
+        {
+            return None;
+        }
+        let (_, since) = hold.rest?;
+        Some(std::time::Duration::from_millis(ink_shape::HOLD_MS).saturating_sub(since.elapsed()))
     }
 }
 

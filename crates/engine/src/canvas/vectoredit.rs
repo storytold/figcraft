@@ -11,6 +11,8 @@
 mod align_tests;
 #[cfg(test)]
 mod alt_tests;
+#[cfg(test)]
+mod island_tests;
 pub mod ops;
 #[cfg(test)]
 mod pen_wobble_tests;
@@ -42,7 +44,7 @@ use crate::cmd::props::enum_of;
 use crate::params::{boolean, f64_of, get, id, num, num_or, req_num, string, targets};
 use crate::{EngineError, Result, Session, bad, spec};
 
-pub(crate) use pointer::VGesture;
+pub(crate) use pointer::{SplitClick, VGesture};
 pub use width::{WHit, WidthHandle, width_handles, width_hit, width_preview};
 
 /// The edit-mode tools (the toolbar shown while editing a vector).

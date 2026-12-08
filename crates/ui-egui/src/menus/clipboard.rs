@@ -208,9 +208,33 @@ fn paste_text(app: &mut FigApp, text: &str, (cx, cy): (f64, f64), center: bool) 
         {
             app.failed("file.import", &e);
         }
+    } else if board && center && paste_mind_topics(app, text) {
+        // A list with a mind map node selected: its lines became topics (ahead of the table, which
+        // tab-indented lines would otherwise read as).
     } else if !(board && paste_on_board(app, text, (cx, cy), center)) {
         app.run("text.create", json!({"text": text, "x": cx, "y": cy}));
     }
+}
+
+/// With a mind map node selected or being typed in, a pasted list of two or more lines adds a
+/// topic per line (`board.mindMapPaste`). False when nothing was pasted: no such node, or a single
+/// line, which pastes as text.
+pub(crate) fn paste_mind_topics(app: &mut FigApp, text: &str) -> bool {
+    figcraft_engine::board::mind_node_target(&app.session).is_some() && paste_mind_list(app, text, json!({}))
+}
+
+/// `board.mindMapPaste` of `text` with `params` (a node, a relation) when `text` is a list of two
+/// or more topics, saying when some were left out. False when it isn't such a list.
+pub(crate) fn paste_mind_list(app: &mut FigApp, text: &str, mut params: Value) -> bool {
+    if figcraft_engine::board::pasted_topics(text).is_none() {
+        return false;
+    }
+    params["text"] = json!(text);
+    if app.run("board.mindMapPaste", params).is_some_and(|r| r["more"] == json!(true)) {
+        let most = figcraft_engine::board::MIND_MAX_PASTED;
+        app.toast(trf("A paste adds at most {count} topics: the rest wasn't pasted", &[("count", &most.to_string())]));
+    }
+    true
 }
 
 /// Import SVG markup at `(cx, cy)` (`center`: centred there). An error leaves nothing added and

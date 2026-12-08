@@ -16,6 +16,7 @@ pub mod page;
 pub mod props;
 pub mod proto;
 pub mod proto_actions;
+pub mod proto_video;
 pub mod section;
 pub mod structure;
 pub mod styles;
@@ -99,6 +100,7 @@ fn registry() -> &'static Registry {
         list.extend(library::specs());
         list.extend(proto::specs());
         list.extend(proto_actions::specs());
+        list.extend(proto_video::specs());
         list.extend(animation::specs());
         list.extend(comment::specs());
         list.extend(crate::vectoredit::specs());
@@ -107,6 +109,7 @@ fn registry() -> &'static Registry {
         list.extend(crate::devinspect::specs());
         list.extend(crate::design_context::specs());
         list.extend(crate::asset_handoff::specs());
+        list.extend(crate::uno_export::specs());
         list.extend(crate::responsive::specs());
         list.extend(crate::visual_compare::specs());
         list.extend(crate::component_codegen::specs());
@@ -123,6 +126,7 @@ fn registry() -> &'static Registry {
         list.extend(crate::plugin_directory::specs());
         list.extend(crate::widgets::specs());
         list.extend(crate::live::specs());
+        list.extend(crate::agent::specs());
         list.extend(crate::online::specs());
         list.extend(crate::invite_links::specs());
         list.extend(crate::templates::specs());
@@ -130,6 +134,7 @@ fn registry() -> &'static Registry {
         list.extend(crate::datafill::specs());
         list.extend(crate::textfit::specs());
         list.extend(crate::board::specs());
+        list.extend(crate::board::tape_specs());
         list.extend(facilitate::specs());
         list.extend(crate::board_grid::specs());
         list.extend(crate::board_table::specs());

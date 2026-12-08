@@ -233,12 +233,51 @@ fn first_pair(dashes: &[f64]) -> [f64; 2] {
     [dash, dashes.get(1).copied().unwrap_or(dash)]
 }
 
-/// The Dashes field's text as a pattern: numbers of 0 or more separated by commas (`10, 20, 10`).
-/// `None` for anything else, or nothing at all.
-fn parse_dashes(text: &str) -> Option<Vec<f64>> {
-    let number = |s: &str| s.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0);
-    let values = text.split(',').map(str::trim).filter(|s| !s.is_empty()).map(number).collect::<Option<Vec<f64>>>()?;
+/// The Dashes field's text, typed with the UI in language `code`, as a pattern: numbers of 0 or
+/// more separated by commas (`10, 20, 10`), or by semicolons, where a comma is a decimal comma
+/// (`1,5; 2`, as [`dashes_text`] writes them in a language that has one). Without a semicolon, a
+/// language with a decimal comma reads a comma between digits as one (`1,5` is 1.5) and only a
+/// comma followed by a space as a separator (`10, 20`). `None` for anything else, or nothing at all.
+fn parse_dashes(text: &str, code: &str) -> Option<Vec<f64>> {
+    let number = |s: &str| s.trim().replace(',', ".").parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0);
+    let items: Vec<String> = if text.contains(';') {
+        text.split(';').map(str::to_string).collect()
+    } else if crate::i18n::decimal_separator(code) == ',' {
+        let mut items = Vec::new();
+        let mut parts = text.split(',');
+        let mut item = parts.next().unwrap_or_default().to_string();
+        for part in parts {
+            if part.is_empty() || part.starts_with(char::is_whitespace) {
+                items.push(std::mem::replace(&mut item, part.to_string()));
+            } else {
+                item.push(',');
+                item.push_str(part);
+            }
+        }
+        items.push(item);
+        items
+    } else {
+        text.split(',').map(str::to_string).collect()
+    };
+    let values = items.iter().filter(|s| !s.trim().is_empty()).map(|s| number(s)).collect::<Option<Vec<f64>>>()?;
     (!values.is_empty()).then_some(values)
+}
+
+/// What the Dashes field says (untranslated) when it can't read what was typed: the separator
+/// [`dashes_text`] writes in language `code`.
+fn dashes_hint(code: &str) -> &'static str {
+    if crate::i18n::decimal_separator(code) == ',' {
+        crate::i18n::tr_noop("Dashes take numbers separated by semicolons")
+    } else {
+        crate::i18n::tr_noop("Dashes take numbers separated by commas")
+    }
+}
+
+/// Dash pattern `d` as the Dashes field shows it in language `code`: separated by commas, or by
+/// semicolons where the language writes a decimal comma, so [`parse_dashes`] reads it back.
+fn dashes_text(d: &[f64], code: &str) -> String {
+    let list = if crate::i18n::decimal_separator(code) == ',' { "; " } else { ", " };
+    d.iter().map(|v| widgets::fmt_num_in(*v, code)).collect::<Vec<_>>().join(list)
 }
 
 /// The Stroke style menu and the fields of the style it shows: Dash and Gap, or a Custom list of
@@ -281,18 +320,19 @@ fn dash_settings(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], dashes: Option<&
     });
     let Some(d) = pattern else { return };
     if custom {
-        let text = d.iter().map(|v| widgets::fmt_num(*v)).collect::<Vec<_>>().join(", ");
+        let code = crate::i18n::current_code();
+        let text = dashes_text(d, code);
         widgets::setting_row(ui, tr("Dashes"), |ui| {
             let Some(typed) = widgets::text_field(ui, Id::unique("stroke_dashes"), &text, control, "").filter(|t| *t != text) else {
                 return;
             };
-            match parse_dashes(&typed) {
+            match parse_dashes(&typed, code) {
                 Some(list) => {
                     // It stays a list even if what's typed is a single pair.
                     ui.data_mut(|m| m.insert_temp(chosen, ids.to_vec()));
                     app.set_props(ids, json!({"dashes": list}));
                 }
-                None => app.toast(tr("Dashes take numbers separated by commas")),
+                None => app.toast(tr(dashes_hint(code))),
             }
         });
     } else {
@@ -505,5 +545,66 @@ pub(crate) fn cap_art(p: &egui::Painter, r: Rect, col: Color32, cap: StrokeCap, 
             line(at(5.0, 0.0), 1.5);
             fill(vec![at(0.0, 0.0), at(5.0, -5.0), at(10.0, 0.0), at(5.0, 5.0)]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{dashes_hint, dashes_text, parse_dashes};
+
+    #[test]
+    fn fractional_dashes_show_by_language_and_keep_their_pattern() {
+        let pattern = [1234.5, 2.0, 0.25, 10.0];
+        assert_eq!(dashes_text(&pattern, "en"), "1234.5, 2, 0.25, 10");
+        assert_eq!(dashes_text(&pattern, "de"), "1234,5; 2; 0,25; 10");
+        assert_eq!(dashes_text(&pattern, "fr"), "1234,5; 2; 0,25; 10");
+        for code in ["en", "de", "fr", "es-419", "pt-BR"] {
+            let shown = dashes_text(&pattern, code);
+            assert_eq!(parse_dashes(&shown, code).as_deref(), Some(&pattern[..]), "{shown} in {code}");
+        }
+    }
+
+    #[test]
+    fn a_single_dash_keeps_its_value_in_every_language() {
+        for (code, shown) in [("en", "1.5"), ("de", "1,5"), ("fr", "1,5")] {
+            assert_eq!(dashes_text(&[1.5], code), shown);
+            assert_eq!(parse_dashes(shown, code), Some(vec![1.5]), "{shown} in {code}");
+        }
+        for code in ["en", "de", "fr"] {
+            for pattern in [[1234.5], [0.25], [4.0]] {
+                let shown = dashes_text(&pattern, code);
+                assert_eq!(parse_dashes(&shown, code).as_deref(), Some(&pattern[..]), "{shown} in {code}");
+            }
+        }
+    }
+
+    #[test]
+    fn dashes_read_commas_by_the_language() {
+        // A language with a decimal point: a comma separates values.
+        assert_eq!(parse_dashes("10, 20, 10", "en"), Some(vec![10.0, 20.0, 10.0]));
+        assert_eq!(parse_dashes("10,20", "en"), Some(vec![10.0, 20.0]));
+        assert_eq!(parse_dashes("1.5, 2", "en"), Some(vec![1.5, 2.0]));
+        // A language with a decimal comma: a comma between digits is one, a comma and a space
+        // separate values.
+        assert_eq!(parse_dashes("10, 20, 10", "de"), Some(vec![10.0, 20.0, 10.0]));
+        assert_eq!(parse_dashes("1,5, 2", "de"), Some(vec![1.5, 2.0]));
+        assert_eq!(parse_dashes("1.5, 2,", "fr"), Some(vec![1.5, 2.0]));
+        assert_eq!(parse_dashes("1,5,2", "de"), None);
+        // A semicolon separates values in any language, a comma then being a decimal comma.
+        for code in ["en", "de"] {
+            assert_eq!(parse_dashes("1,5; 2", code), Some(vec![1.5, 2.0]));
+            assert_eq!(parse_dashes("1.5; 2;", code), Some(vec![1.5, 2.0]));
+            assert_eq!(parse_dashes("1,5,2; 3", code), None);
+            assert_eq!(parse_dashes("-1; 2", code), None);
+            assert_eq!(parse_dashes(" ; ", code), None);
+            assert_eq!(parse_dashes("", code), None);
+        }
+    }
+
+    #[test]
+    fn the_dashes_hint_names_the_separator_the_field_shows() {
+        assert!(dashes_hint("en").ends_with("commas"));
+        assert!(dashes_hint("de").ends_with("semicolons"));
+        assert!(dashes_hint("fr").ends_with("semicolons"));
     }
 }

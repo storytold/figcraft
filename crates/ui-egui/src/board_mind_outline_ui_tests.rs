@@ -80,6 +80,36 @@ fn a_row_renames_its_node_and_enter_adds_the_next_topic_to_type_in() {
 }
 
 #[test]
+fn a_list_pasted_in_a_row_adds_the_next_topics_and_one_line_pastes_into_it() {
+    let (mut u, root, kids) = open();
+    let at = field(&u, kids[1]);
+    click(&mut u, at);
+    assert!(editing(&u, kids[1]));
+    u.frame(vec![Event::Paste("- One\n\t- One a\n- Two".into())]);
+    u.frame(vec![]);
+    let rows = order(&u, root);
+    let texts: Vec<(String, usize)> = rows.iter().map(|(n, d)| (text(&u, *n), *d)).collect();
+    let want = [("Topic", 0), ("Idea 1", 1), ("Idea 2", 1), ("One", 1), ("One a", 2), ("Two", 1), ("Idea 3", 1)];
+    assert_eq!(texts, want.map(|(t, d)| (t.to_string(), d)), "siblings right after the row, in order");
+    assert_eq!(text(&u, kids[1]), "Idea 2", "the row's own text is untouched");
+    assert_eq!(u.app.session.selection().len(), 3, "the new topics are selected");
+    assert!(!editing(&u, kids[1]));
+    // One line pastes into the row being edited, as before.
+    select(&mut u, &[kids[2]]);
+    let at = field(&u, kids[2]);
+    click(&mut u, at);
+    assert!(editing(&u, kids[2]));
+    let before = order(&u, root).len();
+    u.frame(vec![Event::Paste("Renamed".into())]);
+    press(&mut u, Key::Enter, Modifiers::NONE);
+    u.frame(vec![]);
+    u.frame(vec![]);
+    assert_eq!(text(&u, kids[2]), "Renamed");
+    assert_eq!(order(&u, root).len(), before + 1, "only Enter's new topic");
+    assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
+}
+
+#[test]
 fn tab_indents_shift_tab_outdents_and_alt_arrows_reorder() {
     let (mut u, root, kids) = open();
     let at = field(&u, kids[1]);

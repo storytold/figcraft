@@ -150,3 +150,88 @@ fn reordering_children_of_a_rotated_parent_uses_page_coordinates() {
     assert!((qa.0 - pb.0).abs() < 1e-7 && (qa.1 - pb.1).abs() < 1e-7);
     assert!((qb.0 - pa.0).abs() < 1e-7 && (qb.1 - pa.1).abs() < 1e-7);
 }
+
+#[test]
+fn marked_layers_move_together_along_a_row_and_a_column_with_the_gaps_kept() {
+    for vertical in [false, true] {
+        let mut s = Session::new();
+        // Five layers 70 apart, the third one wider/taller, so the reflow has to keep gaps.
+        let ids: Vec<_> = (0..5)
+            .map(|i| {
+                let at = i as f64 * 70. + if i > 2 { 30. } else { 0. };
+                let size = if i == 2 { 80. } else { 50. };
+                if vertical { rect(&mut s, 0., at, 40., size, None) } else { rect(&mut s, at, 0., size, 40., None) }
+            })
+            .collect();
+        let along = |s: &Session, id| if vertical { xy(s, id).1 } else { xy(s, id).0 };
+        let before = s.doc().unwrap().clone();
+        // Mark the first two and drag the second onto the fourth slot: the block lands there.
+        s.execute("arrange.reorder", &json!({"ids":ids,"source":ids[1],"target":ids[3],"marked":[ids[0],ids[1]]})).unwrap();
+        let order = [ids[2], ids[3], ids[0], ids[1], ids[4]];
+        for pair in order.windows(2) {
+            let end = |id| {
+                let b = s.doc().unwrap().world_bounds(id).unwrap();
+                if vertical { b.y1 } else { b.x1 }
+            };
+            assert!((along(&s, pair[1]) - end(pair[0]) - 20.).abs() < 1e-9, "gaps kept in the new order {order:?}");
+        }
+        assert_eq!(along(&s, ids[2]), 0., "the first unmarked layer closes up to the start");
+        for id in &ids {
+            let cross = if vertical { xy(&s, *id).0 } else { xy(&s, *id).1 };
+            assert_eq!(cross, 0., "nothing leaves the row or column");
+        }
+        s.undo().unwrap();
+        assert_eq!(s.doc().unwrap(), &before, "one undo step");
+        // Moving back towards the start, the block keeps its order and the rest make room.
+        s.execute("arrange.reorder", &json!({"ids":ids,"source":ids[3],"target":ids[0],"marked":[ids[4],ids[3]]})).unwrap();
+        let start = |id| along(&s, id);
+        assert!(start(ids[3]) < start(ids[4]) && start(ids[4]) < start(ids[0]) && start(ids[0]) < start(ids[1]));
+        assert_eq!(start(ids[3]), 0.);
+    }
+}
+
+#[test]
+fn a_single_mark_matches_a_plain_reorder_and_swapping_stays_one_layer() {
+    let mut s = Session::new();
+    let ids: Vec<_> = (0..4).map(|i| rect(&mut s, i as f64 * 70., 0., 50., 40., None)).collect();
+    let layout = ReorderLayout::new(s.doc().unwrap(), &ids).unwrap();
+    for (source, target) in [(0, 3), (3, 1), (2, 2)] {
+        assert_eq!(layout.block_positions(ids[source], &[ids[source]], ids[target], false), layout.positions(ids[source], ids[target], false));
+    }
+    let before = s.doc().unwrap().clone();
+    for args in [
+        json!({"ids":ids,"source":ids[0],"target":ids[2],"marked":[ids[0],ids[1]],"swap":true}),
+        json!({"ids":ids[..3],"source":ids[0],"target":ids[2],"marked":[ids[3]]}),
+        json!({"ids":ids,"source":ids[0],"target":ids[2],"marked":ids[0]}),
+        json!({"ids":ids,"source":ids[0],"target":ids[2],"marked":["x"]}),
+    ] {
+        assert!(s.execute("arrange.reorder", &args).is_err(), "{args}");
+        assert_eq!(s.doc().unwrap(), &before);
+    }
+}
+
+#[test]
+fn a_cancelled_block_preview_leaves_the_document_and_history_alone() {
+    let mut s = Session::new();
+    let ids: Vec<_> = (0..4).map(|i| rect(&mut s, 0., i as f64 * 60., 50., 40., None)).collect();
+    s.execute("select.set", &json!({"ids":ids})).unwrap();
+    let before = s.doc().unwrap().clone();
+    let history = s.undo_depth().0;
+    s.begin_interaction("Reorder selection").unwrap();
+    for target in [ids[2], ids[3]] {
+        s.execute("arrange.reorder", &json!({"ids":ids,"source":ids[0],"target":target,"marked":[ids[1]],"fromGesture":true})).unwrap();
+    }
+    assert_eq!(xy(&s, ids[0]), (0., 120.));
+    assert_eq!(xy(&s, ids[1]), (0., 180.));
+    s.cancel_interaction().unwrap();
+    assert_eq!(s.doc().unwrap(), &before);
+    assert_eq!(s.undo_depth().0, history);
+    // Returning the block to where it started is no edit at all.
+    s.begin_interaction("Reorder selection").unwrap();
+    for target in [ids[3], ids[0]] {
+        s.execute("arrange.reorder", &json!({"ids":ids,"source":ids[0],"target":target,"marked":[ids[1]],"fromGesture":true})).unwrap();
+    }
+    s.commit_interaction().unwrap();
+    assert_eq!(s.doc().unwrap(), &before);
+    assert_eq!(s.undo_depth().0, history);
+}

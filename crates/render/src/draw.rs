@@ -301,11 +301,27 @@ fn ring_stroke(n: &Node, closed: bool) -> bool {
     plain_stroke(n) && closed && props.align != StrokeAlign::Center
         // An outside ring grows square corners as miters; other joins take the generic outline.
         && !(props.align == StrokeAlign::Outside && props.join != StrokeJoin::Miter && n.corners.radii.contains(&0.0))
+        // Inside, the corners moved in by the weight must still fit the box moved in, or the ring
+        // would refit them and its band would narrow round the corner. (Outside they always fit,
+        // and a weight that fits also fits at half.)
+        && (props.align != StrokeAlign::Inside || offset_corners_fit(n, props.weight))
+}
+
+/// Whether `n`'s drawn corner radii, moved `inset` inwards, still fit its box moved in as much, so
+/// [`ring`] offsets them as they are. True for a shape [`ring`] doesn't draw as a rounded box, or
+/// one inset to nothing.
+fn offset_corners_fit(n: &Node, inset: f64) -> bool {
+    let (ww, hh) = (n.width - 2.0 * inset, n.height - 2.0 * inset);
+    if !(ww > 0.0 && hh > 0.0 && n.corners.style.is_round() && n.corners.smoothing == 0.0) {
+        return true;
+    }
+    let moved = figcraft_geom::fit_radii(n.width, n.height, n.corners.radii).map(|r| if r > 0.0 { (r - inset).max(0.0) } else { 0.0 });
+    figcraft_geom::fit_radii(ww, hh, moved).iter().zip(moved).all(|(a, b)| (a - b).abs() <= 1e-9 * b.max(1.0))
 }
 
 /// A rect's or full ellipse's outline moved `inset` inwards (outwards when negative), `None` for
 /// other shapes or one inset to nothing.
-fn ring(n: &Node, inset: f64) -> Option<BezPath> {
+pub(crate) fn ring(n: &Node, inset: f64) -> Option<BezPath> {
     let (x0, y0, ww, hh) = (inset, inset, n.width - 2.0 * inset, n.height - 2.0 * inset);
     if ww <= 0.0 || hh <= 0.0 {
         return None;
@@ -319,7 +335,8 @@ fn ring(n: &Node, inset: f64) -> Option<BezPath> {
         | NodeKind::Section { .. }
             if n.corners.style.is_round() && n.corners.smoothing == 0.0 =>
         {
-            let radii = n.corners.radii.map(|r| if r > 0.0 { (r - inset).max(0.0) } else { 0.0 });
+            // The drawn (fitted) radii, offset: a constant-width band round the corner as drawn.
+            let radii = figcraft_geom::fit_radii(n.width, n.height, n.corners.radii).map(|r| if r > 0.0 { (r - inset).max(0.0) } else { 0.0 });
             let mut p = figcraft_geom::rounded_rect(ww, hh, radii, 0.0);
             p.apply_affine(Affine::translate((x0, y0)));
             Some(p)
@@ -1287,6 +1304,12 @@ fn snapping_box(n: &Node) -> Option<Rect> {
     (b.width() > 1e-3 && b.height() > 1e-3).then_some(b)
 }
 
+/// What `n` lends a sibling's edge when the sibling snaps to it: its box and whether it is opaque
+/// (see [`snapped_box`]); None when it has no box to meet along an edge.
+pub(crate) fn snap_edge(n: &Node) -> Option<(Rect, bool)> {
+    snapping_box(n).map(|b| (b, opaque_box(n)))
+}
+
 /// Whether `n` covers its box at full alpha, normally blended: drawn twice over a strip, it looks
 /// the same.
 fn opaque_box(n: &Node) -> bool {
@@ -1766,11 +1789,11 @@ pub(crate) fn clip_covers(n: &Node, xf: Affine, size: (u32, u32)) -> bool {
     if !(det.is_finite() && det.abs() > 1e-12 && w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
         return false;
     }
-    let max_r = w.min(h) / 2.0;
     // Only a plain round corner is tested as its arc: every other kind cuts off more.
     let smooth = if n.corners.smoothing > 0.0 || !n.corners.smoothing.is_finite() || !n.corners.style.is_round() { 1.0 } else { 0.0 };
-    // Top-left, top-right, bottom-right, bottom-left: the corner and its radius.
-    let r = n.corners.radii.map(|r| if r.is_finite() { r.clamp(0.0, max_r) } else { max_r });
+    // Top-left, top-right, bottom-right, bottom-left: the corner and its radius, fitted as the
+    // shape fits them (a non-finite one counts as large, erring towards cutting off more).
+    let r = figcraft_geom::fit_radii(w, h, n.corners.radii.map(|r| if r.is_finite() { r } else { w.max(h) }));
     let corners = [(0.0, 0.0, r[0]), (w, 0.0, r[1]), (w, h, r[2]), (0.0, h, r[3])];
     let inside = |p: figcraft_geom::Point| {
         if !(p.x >= 0.0 && p.y >= 0.0 && p.x <= w && p.y <= h) {
@@ -1795,11 +1818,11 @@ pub(crate) fn in_box(n: &Node, p: figcraft_geom::Point) -> bool {
     if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 && p.x >= 0.0 && p.y >= 0.0 && p.x <= w && p.y <= h) {
         return false;
     }
-    let max_r = w.min(h) / 2.0;
     // Only a plain round corner is tested as its arc: every other kind cuts off more.
     let smooth = if n.corners.smoothing > 0.0 || !n.corners.smoothing.is_finite() || !n.corners.style.is_round() { 1.0 } else { 0.0 };
-    // Top-left, top-right, bottom-right, bottom-left: the corner and its radius.
-    let r = n.corners.radii.map(|r| if r.is_finite() { r.clamp(0.0, max_r) } else { max_r });
+    // Top-left, top-right, bottom-right, bottom-left: the corner and its radius, fitted as the
+    // shape fits them (a non-finite one counts as large, erring towards cutting off more).
+    let r = figcraft_geom::fit_radii(w, h, n.corners.radii.map(|r| if r.is_finite() { r } else { w.max(h) }));
     [(0.0, 0.0, r[0]), (w, 0.0, r[1]), (w, h, r[2]), (0.0, h, r[3])].iter().all(|(cx, cy, r)| {
         let (dx, dy) = ((p.x - cx).abs(), (p.y - cy).abs());
         let zone = r * (1.0 + smooth);
