@@ -13,7 +13,7 @@ use serde_json::json;
 
 use super::super::{Result, Session, is_board};
 use super::outline::GROWS;
-use super::{Grow, arriving, branches, children_of, map_children, map_root};
+use super::{Branch, Grow, arriving, branches, children_of, map_children, map_root};
 use crate::cmd::arrange::move_world;
 use crate::tools::Gesture;
 
@@ -32,17 +32,7 @@ struct Landing {
 /// nowhere.
 fn landing(doc: &Document, root: NodeId, p: Point) -> Option<Landing> {
     let bs = branches(doc);
-    let (_, kids) = children_of(&bs);
-    let (mut nodes, mut seen) = (vec![root], BTreeSet::from([root]));
-    let mut at = 0;
-    while let Some(n) = nodes.get(at).copied() {
-        for k in kids.get(&n).into_iter().flatten() {
-            if nodes.len() < MIND_MAX_NODES && seen.insert(k.child) {
-                nodes.push(k.child);
-            }
-        }
-        at += 1;
-    }
+    let nodes = map_nodes(&bs, root);
     let on_node = |t: &NodeId| doc.node(*t).is_some_and(|n| n.board == Some(BoardItem::MindNode));
     if let Some(t) = nodes.iter().copied().filter(on_node).find(|t| doc.world_bounds(*t).is_some_and(|r| r.contains(p))) {
         return Some(Landing { parent: t, index: None, line: None });
@@ -147,21 +137,25 @@ impl Session {
 /// The bounds of every node of the map of first node `root` in `doc`: `None` when one has no
 /// place.
 fn map_bounds(doc: &Document, root: NodeId) -> Option<Rect> {
-    let bs = branches(doc);
-    let (_, kids) = children_of(&bs);
+    let nodes = map_nodes(&branches(doc), root);
+    nodes.iter().try_fold(doc.world_bounds(root)?, |b, n| Some(b.union(doc.world_bounds(*n)?)))
+}
+
+/// The map of first node `root` on branches `bs`, breadth first from it, at most
+/// [`MIND_MAX_NODES`] nodes.
+fn map_nodes(bs: &[Branch], root: NodeId) -> Vec<NodeId> {
+    let (_, kids) = children_of(bs);
     let (mut nodes, mut seen) = (vec![root], BTreeSet::from([root]));
-    let mut bounds = doc.world_bounds(root)?;
     let mut at = 0;
     while let Some(n) = nodes.get(at).copied() {
         for k in kids.get(&n).into_iter().flatten() {
             if nodes.len() < MIND_MAX_NODES && seen.insert(k.child) {
-                bounds = bounds.union(doc.world_bounds(k.child)?);
                 nodes.push(k.child);
             }
         }
         at += 1;
     }
-    Some(bounds)
+    nodes
 }
 
 /// Whether `a` and `b` share some area (touching edges don't).

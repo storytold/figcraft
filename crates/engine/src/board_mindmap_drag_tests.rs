@@ -160,6 +160,28 @@ fn a_subtree_dropped_clear_of_the_map_becomes_a_map_of_its_own() {
 }
 
 #[test]
+fn where_it_is_let_go_decides_not_the_last_move() {
+    let mut s = board();
+    let (root, [a, b, c], _) = map(&mut s);
+    let (was, depth) = (places(&s), s.undo_depth().0);
+    let inside = Point::new((bx(&s, root).x1 + bx(&s, a).x0) / 2.0, bx(&s, b).center().y);
+    let far = bx(&s, root).center() + Vec2::new(0.0, 2000.0);
+    // Last shown inside the map, let go clear of it: it leaves where it was let go.
+    hold(&mut s, c, |_| inside);
+    at(&mut s, PointerKind::Up, far);
+    assert_eq!(parent(&s, c), None, "it leaves the map");
+    assert!(bx(&s, c).contains(far), "where it was let go");
+    assert_eq!(s.undo_depth().0, depth + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(places(&s), was);
+    // Last shown clear of the map, let go inside it: it goes back.
+    hold(&mut s, c, |_| far);
+    at(&mut s, PointerKind::Up, inside);
+    assert_eq!((parent(&s, c), places(&s)), (Some(root), was), "it goes back");
+    assert_eq!(s.undo_depth().0, depth, "nothing changed");
+}
+
+#[test]
 fn a_node_detached_in_a_live_session_reaches_everyone() {
     let mut s = board();
     let (root, [_, _, c], _) = map(&mut s);
