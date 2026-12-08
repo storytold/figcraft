@@ -6,7 +6,8 @@ use figcraft_doc::{BoardItem, MIND_MAX_DEPTH, NodeId};
 use serde_json::{Value, json};
 
 use super::super::{Result, Session, bad, id, require, string};
-use super::{Branch, arriving, branches, child_side, owner_of_text, target};
+use super::outline::GROWS;
+use super::{Branch, MIND_MAX_TEXT, arriving, branches, child_side, map_children, owner_of_text, target};
 use crate::EngineError;
 use crate::params::id_of;
 
@@ -101,9 +102,16 @@ pub(in super::super) fn mind_map_paste(s: &mut Session, p: &Value) -> Result<Val
     if deepest > MIND_MAX_DEPTH {
         return Err(bad(cmd, format!("the list nests too deep: a mind map goes {MIND_MAX_DEPTH} levels down from its first node")));
     }
-    // Every top-level child goes the same way, so on a map with both sides the list stays together
-    // in its order rather than each topic taking the side with fewer children.
-    let way = child_side(&bs, from).id();
+    // A topic holds at most as much text as `board.mindMapAdd` keeps: a longer line is refused
+    // rather than cut short.
+    if let Some(i) = topics.iter().position(|t| t.1.chars().count() > MIND_MAX_TEXT) {
+        return Err(bad(cmd, format!("topic {} is longer than {MIND_MAX_TEXT} characters, the most a topic holds: shorten it", i + 1)));
+    }
+    // Every top-level child goes the same way: the last one in outline order (right, then left,
+    // then down) that already has children, so the list lands after all of them, in its order. A
+    // node without children grows its usual way.
+    let doc = s.doc()?;
+    let way = GROWS.into_iter().rev().find(|g| !map_children(doc, &bs, from, *g).is_empty()).unwrap_or_else(|| child_side(&bs, from)).id();
     let made = s.grouped("Paste topics", |s| {
         let mut made = Vec::with_capacity(topics.len());
         // The topic last added at each depth: a deeper line hangs under the one above it.

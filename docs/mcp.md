@@ -931,8 +931,10 @@ one undo step and returns the ids it made:
   further than the line above it (a tab or two spaces a step) hangs under that line; leading `-`,
   `*`, `•`, `1.` and `1)` markers and blank lines are dropped. Text with fewer than two topics is
   refused (it pastes as text), and so is a list that would nest deeper than 64 levels below the
-  map's first node; at most 200 topics are added, `more` saying the rest was left out. On a first
-  node with children on both sides, all the top-level topics go on one side, in order.
+  map's first node or with a line longer than the 500 characters a topic holds (nothing is cut
+  short); at most 200 topics are added, `more` saying the rest was left out. On a first node with
+  children on both sides, all the top-level topics go on its left after the children there, so
+  they come last in outline order, in order.
   The new topics are selected. One undo step. Pasting a list while a mind map node is selected or
   being typed in runs it.
 - `board.codeBlock {x?, y?, language?, text?, width?, parent?, edit?}` → `{id, text, language}`: a code

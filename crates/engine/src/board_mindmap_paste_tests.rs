@@ -180,16 +180,37 @@ fn junk_never_panics() {
 }
 
 #[test]
-fn a_list_pasted_on_a_two_sided_maps_first_node_stays_in_order_on_one_side() {
+fn a_list_pasted_on_a_two_sided_maps_first_node_comes_last_in_order() {
+    // Both sides from three children: two on the right and one on the left; then as many on each
+    // side; then fewer on the right.
+    for more_left in 0..3 {
+        let mut s = board();
+        let (root, _, _) = map(&mut s);
+        s.execute("board.mindMapLayout", &json!({"id": root, "layout": "both"})).unwrap();
+        for i in 0..more_left {
+            s.execute("board.mindMapAdd", &json!({"id": root, "side": "left", "text": format!("Left {i}")})).unwrap();
+        }
+        let before = shape(&s, root);
+        s.execute("select.set", &json!({"ids": [root]})).unwrap();
+        s.execute("board.mindMapPaste", &json!({"text": "A\n\tA1\nB\nC\nD"})).unwrap();
+        let rows = shape(&s, root);
+        assert_eq!(rows[..before.len()], before[..], "the map's own topics keep their order ({more_left} more on the left)");
+        assert_eq!(rows[before.len()..], owned(&[("A", 1), ("A1", 2), ("B", 1), ("C", 1), ("D", 1)])[..], "{rows:?}");
+    }
+}
+
+#[test]
+fn a_line_longer_than_a_topic_holds_is_refused() {
     let mut s = board();
-    let (root, _, _) = map(&mut s);
-    s.execute("board.mindMapLayout", &json!({"id": root, "layout": "both"})).unwrap();
-    s.execute("select.set", &json!({"ids": [root]})).unwrap();
-    s.execute("board.mindMapPaste", &json!({"text": "A\n\tA1\nB\nC\nD"})).unwrap();
-    let rows = shape(&s, root);
-    let at = rows.iter().position(|r| r.0 == "A").unwrap();
-    assert_eq!(rows[at..at + 5], owned(&[("A", 1), ("A1", 2), ("B", 1), ("C", 1), ("D", 1)])[..], "{rows:?}");
-    assert_eq!(rows.len(), 9, "{rows:?}");
+    let (_, [c0, _, _], _) = map(&mut s);
+    let (count, depth) = (s.doc().unwrap().ids().count(), s.undo_depth().0);
+    let long = "x".repeat(501);
+    let err = s.execute("board.mindMapPaste", &json!({"id": c0, "text": format!("Short\n{long}")})).unwrap_err().to_string();
+    assert!(err.contains("topic 2") && err.contains("500"), "{err}");
+    assert_eq!((s.doc().unwrap().ids().count(), s.undo_depth().0), (count, depth), "nothing added, nothing cut short");
+    // As long as a topic holds is fine.
+    let r = s.execute("board.mindMapPaste", &json!({"id": c0, "text": format!("Short\n{}", "x".repeat(500))})).unwrap();
+    assert_eq!(r["ids"].as_array().map(Vec::len), Some(2));
 }
 
 #[test]
