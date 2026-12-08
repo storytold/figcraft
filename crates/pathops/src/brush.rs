@@ -7,6 +7,7 @@
 use crate::width::{Polyline, polylines};
 use figcraft_doc::{Brush, StrokeCap, StrokeJoin, StrokeProps, StrokeRun, VectorNetwork};
 use figcraft_geom::kurbo::{self, Affine, BezPath, PathEl, Point, Shape as _, Vec2};
+use figcraft_geom::measure::{SubpathEnds, polylines_with_ends};
 
 /// What a preset does with its shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,12 +139,18 @@ pub fn outline(path: &BezPath, width: f64, props: &StrokeProps, brush: &Brush) -
 pub(crate) fn outline_marked(path: &BezPath, width: f64, props: &StrokeProps, brush: &Brush, marks: Option<&Marks>) -> Option<BezPath> {
     let p = preset(&brush.preset)?;
     let unit = shape(p.id)?;
-    let lines = polylines(path)?;
+    // Each line's own caps and joins (none when `marks` doesn't describe this path).
+    let (lines, marked) = match marks {
+        Some(m) => {
+            let (tracked, subpaths) = polylines_with_ends(path)?;
+            let marked = m.on(&tracked, subpaths);
+            (tracked.into_iter().map(|(line, _)| line).collect(), marked)
+        }
+        None => (polylines(path)?, Vec::new()),
+    };
     // Sanitized once: at most 64 points, so each sample's symmetry scan stays cheap.
     let profile = props.profile().map(|pr| pr.sanitized());
     let scale = |t: f64| width * profile.as_ref().map_or(1.0, |pr| pr.scale_at(t));
-    // Each line's own caps and joins (none when `marks` doesn't describe this path).
-    let marked = marks.map(|m| m.on(&lines)).unwrap_or_default();
     let mut out = BezPath::new();
     match p.kind {
         BrushKind::Stretch => {
@@ -185,9 +192,9 @@ const THINNEST: f64 = 1e-6;
 /// many other points share its place.
 pub(crate) struct Marks {
     runs: Vec<StrokeRun>,
-    /// Per point of the (rounded) network: where it is, its cap, and its join where it has two
-    /// segments (where the stroke can bend).
-    points: Vec<(Point, Option<StrokeCap>, Option<StrokeJoin>)>,
+    /// Per point of the (rounded) network: its cap, and its join where it has two segments (where
+    /// the stroke can bend).
+    points: Vec<(Option<StrokeCap>, Option<StrokeJoin>)>,
     caps: bool,
 }
 
@@ -222,49 +229,48 @@ impl Marks {
                 }
             }
         }
-        let points = drawn.vertices.iter().zip(&degrees).map(|(x, d)| (x.point(), x.cap, x.join.filter(|_| *d == 2))).collect();
+        let points = drawn.vertices.iter().zip(&degrees).map(|(x, d)| (x.cap, x.join.filter(|_| *d == 2))).collect();
         let caps = drawn.vertices.iter().any(|v| v.cap.is_some());
         Some(Marks { runs: drawn.stroke_path_runs(), points, caps })
     }
 
     fn cap(&self, v: usize) -> Option<StrokeCap> {
-        self.points.get(v).and_then(|x| x.1)
+        self.points.get(v).and_then(|x| x.0)
     }
 
     fn join(&self, v: usize) -> Option<StrokeJoin> {
-        self.points.get(v).and_then(|x| x.2)
+        self.points.get(v).and_then(|x| x.1)
     }
 
-    /// The caps and joins of each of `lines` (the stroke path's polylines), or none at all when
-    /// they are not this network's stroke path.
-    pub(crate) fn on(&self, lines: &[Polyline]) -> Vec<LineMarks> {
-        // A run with no length draws no line.
-        let drawn: Vec<&StrokeRun> = self.runs.iter().filter(|r| polylines(&r.path).is_some_and(|l| !l.is_empty())).collect();
-        if drawn.len() != lines.len() {
+    /// The caps and joins of each of `lines` (the stroke path's polylines, with where their
+    /// elements end, out of `subpaths` subpaths), or none at all when they are not this network's
+    /// stroke path.
+    pub(crate) fn on(&self, lines: &[(Polyline, SubpathEnds)], subpaths: usize) -> Vec<LineMarks> {
+        if subpaths != self.runs.len() {
             return Vec::new();
         }
-        lines.iter().zip(drawn).map(|(line, run)| self.line(line, run)).collect()
+        lines.iter().map(|(line, ends)| self.runs.get(ends.subpath).map(|run| self.line(line, ends, run)).unwrap_or_default()).collect()
     }
 
-    /// The caps and joins of `run` on its polyline `line`: its points found in order along it.
-    fn line(&self, line: &Polyline, run: &StrokeRun) -> LineMarks {
-        let near = |a: Point, b: Point| (a - b).hypot() <= 1e-6 * (1.0 + a.to_vec2().hypot());
-        let at = |v: usize, q: Point| self.points.get(v).is_some_and(|x| near(x.0, q));
+    /// The caps and joins of `run` on its polyline `line`: each segment of the run is one element
+    /// of its subpath, so the point it ends on is the polyline point that element ends on.
+    fn line(&self, line: &Polyline, ends: &SubpathEnds, run: &StrokeRun) -> LineMarks {
         let mut lm = LineMarks::default();
-        if !line.points.first().is_some_and(|q| at(run.start, *q)) {
+        // One element per segment, and a closing one for a closed run; otherwise the run is not
+        // this subpath.
+        let segments = run.points.len().saturating_sub(1);
+        if ends.ends.len() != segments + usize::from(run.closed) {
             return lm;
         }
-        let mut k = 1;
-        for (i, &q) in line.points.iter().enumerate().skip(1) {
-            while let Some(&v) = run.points.get(k)
-                && at(v, q)
-            {
-                if i + 1 < line.points.len()
-                    && let Some(j) = self.join(v)
-                {
-                    lm.joins.push((i, j));
-                }
-                k += 1;
+        let last = line.points.len().saturating_sub(1);
+        for (&v, &i) in run.points.iter().skip(1).zip(&ends.ends) {
+            // Points on no bend: the start or end of the line (a segment with no length before
+            // or after it), or one already joined (a point with no length to the next).
+            if i == 0 || i >= last || lm.joins.last().is_some_and(|(j, _)| *j == i) {
+                continue;
+            }
+            if let Some(j) = self.join(v) {
+                lm.joins.push((i, j));
             }
         }
         if line.closed {

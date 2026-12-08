@@ -251,3 +251,31 @@ fn a_points_arrow_cap_shows_on_an_open_line_in_a_filled_network() {
         assert!(bb.width() > 0.0 && bb.x1 >= 199.0 && (bb.center().y - 50.0).abs() < 1.0, "{align:?}: {bb:?}");
     }
 }
+
+/// A ribbon along `points` (open), with a round join of its own at point `join_at`.
+fn ribbon_through(points: &[Point], join_at: Option<usize>) -> BezPath {
+    let b = brush("ribbon");
+    let mut net = VectorNetwork::from_points(points, false);
+    if let Some(v) = join_at {
+        net.vertices[v].join = Some(StrokeJoin::Round);
+    }
+    crate::stroke_outline_of(&net.stroke_path(), &props(10.0, &b), false, Some(&net))
+}
+
+#[test]
+fn nearby_points_in_one_line_keep_their_own_joins() {
+    // Two bends 0.00005 apart: a right angle at (100, 0), then a turn back left at the next point.
+    let pts = [Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(100.0, 5e-5), Point::new(0.0, 100.0)];
+    assert_ne!(ribbon_through(&pts, Some(1)), ribbon_through(&pts, Some(2)), "each bend is joined as its own point says");
+    assert_ne!(ribbon_through(&pts, Some(2)), ribbon_through(&pts, None));
+}
+
+#[test]
+fn a_segment_with_no_length_before_a_bend_keeps_its_join() {
+    // The line starts with a segment that has no length, then bends at (100, 0), a third of the
+    // way along (where the ribbon is wide).
+    let pts = [Point::new(0.0, 0.0), Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(100.0, 200.0)];
+    let (corner, out) = (Point::new(100.0, 0.0), Vec2::new(1.0, -1.0).normalize());
+    let (plain, joined) = (ribbon_through(&pts, None), ribbon_through(&pts, Some(2)));
+    assert!(reach(&joined, corner, out) > reach(&plain, corner, out) + 0.5);
+}
