@@ -641,7 +641,7 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
         // The release mask label already names its key (see `mask_action`).
         let tip = if matches!(cmd, "bool.union" | "object.releaseMask") { label } else { crate::shortcuts::tip(label, cmd) };
         let bresp = ui.interact(br, ui.scope_id().with(("qa", cmd)), Sense::click()).tip(tip);
-        quick_action_bg(ui, br, cmd == "object.releaseMask", bresp.hovered());
+        quick_action_state(ui, &bresp, cmd, tip);
         // The boolean button shows the operation in use.
         let icon = match (cmd, current) {
             ("bool.union", Some(op)) => crate::layers::op_icon(op),
@@ -726,8 +726,8 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
 }
 
 /// The mask quick action's label and command: Use as mask, or Release mask when every selected
-/// layer is a mask already (#3234; Use as mask on several layers would group them instead). The
-/// release label names the Use as mask key, which takes one mask off too.
+/// layer is a mask already (#3234). The release label names the Use as mask key, which takes
+/// the masks off too when they are all that is selected.
 fn mask_action(doc: &Document, sel: &[NodeId]) -> (&'static str, &'static str) {
     if !figcraft_engine::cmd::structure::releases_mask(doc, sel) {
         return (tr("Use as mask"), "object.mask");
@@ -740,13 +740,18 @@ fn mask_action(doc: &Document, sel: &[NodeId]) -> (&'static str, &'static str) {
     (crate::shortcuts::tip(label, "object.mask"), "object.releaseMask")
 }
 
-/// A quick action's background: filled while it is on (Release mask), else on hover.
-fn quick_action_bg(ui: &Ui, r: Rect, on: bool, hovered: bool) {
+/// A quick action's background: filled while it is on (Release mask), else on hover. The mask
+/// button is a toggle for screen readers too, pressed while it releases.
+fn quick_action_state(ui: &Ui, resp: &egui::Response, cmd: &str, tip: &str) {
     let t = Tokens::get(ui.ctx());
+    let on = cmd == "object.releaseMask";
+    if on || cmd == "object.mask" {
+        crate::a11y::toggle(resp, tip, on);
+    }
     if on {
-        ui.painter().rect_filled(r, CornerRadius::same(5), t.pressed);
-    } else if hovered {
-        ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
+        ui.painter().rect_filled(resp.rect, CornerRadius::same(5), t.pressed);
+    } else if resp.hovered() {
+        ui.painter().rect_filled(resp.rect, CornerRadius::same(5), t.hover);
     }
 }
 
