@@ -355,6 +355,45 @@ fn a_large_pixel_grid_leaves_a_nearby_layer_edge_in_reach() {
 }
 
 #[test]
+fn a_grid_cell_larger_than_a_new_shape_never_leaves_it_without_a_size() {
+    let on_cells = |v: f64| near(v / 256.0, (v / 256.0).round());
+    let session = || {
+        let mut s = Session::new();
+        ex(&mut s, "view.snapObjects", json!({"on": false}));
+        ex(&mut s, "view.pixelGridSize", json!({"size": 256}));
+        s
+    };
+    let drawn = |s: &Session| s.doc().unwrap().world_bounds(s.selection()[0]).unwrap();
+
+    // A click makes the tool's default size; only its origin goes on the grid.
+    for (tool, at) in [("tool.rectangle", (10.0, 10.0)), ("tool.frame", (300.0, -200.0))] {
+        let mut s = session();
+        ex(&mut s, tool, json!({}));
+        click(&mut s, at.0, at.1);
+        let b = drawn(&s);
+        assert!(near(b.width(), 100.0) && near(b.height(), 100.0), "{tool}: a click keeps the default size: {b:?}");
+        assert!(on_cells(b.x0) && on_cells(b.y0), "{tool}: its origin is on the grid: {b:?}");
+    }
+
+    // A short drag inside one cell takes a cell in the direction it went, either way.
+    for (to, x_after) in [((60.0, 40.0), true), ((-40.0, -30.0), false)] {
+        let mut s = session();
+        ex(&mut s, "tool.rectangle", json!({}));
+        drag(&mut s, (10.0, 10.0), to);
+        let b = drawn(&s);
+        assert!(near(b.width(), 256.0) && near(b.height(), 256.0), "a short drag makes one cell: {b:?}");
+        assert_eq!(near(b.x0, 0.0), x_after, "the cell lies the way the pointer went: {b:?}");
+    }
+
+    // A short line keeps a length along the way it was dragged.
+    let mut s = session();
+    ex(&mut s, "tool.line", json!({}));
+    drag(&mut s, (10.0, 10.0), (70.0, 15.0));
+    let b = drawn(&s);
+    assert!(near(b.width(), 256.0) && near(b.height(), 0.0), "a short line takes one cell across: {b:?}");
+}
+
+#[test]
 fn a_custom_pixel_grid_size_draws_and_snaps_on_its_cells() {
     let mut s = Session::new();
     ex(&mut s, "view.snapObjects", json!({"on": false}));
