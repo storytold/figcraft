@@ -1227,7 +1227,6 @@ status = "draft — needs native review"
 "Recent" = "சமீபத்தியவை"
 "Recent files" = "சமீபத்திய கோப்புகள்"
 "Recents" = "சமீபத்தியவை"
-"Recovered {n} unsaved files after the app quit unexpectedly: save them to keep them" = { one = "ஆப் எதிர்பாராமல் மூடியதால் சேமிக்காத ஒரு கோப்பு மீட்கப்பட்டது: அதை வைத்திருக்கச் சேமிக்கவும்", other = "ஆப் எதிர்பாராமல் மூடியதால் சேமிக்காத {n} கோப்புகள் மீட்கப்பட்டன: அவற்றை வைத்திருக்கச் சேமிக்கவும்" }
 "Rectangle" = "செவ்வகம்"
 "Rectangles" = "செவ்வகங்கள்"
 "Red" = "சிவப்பு"

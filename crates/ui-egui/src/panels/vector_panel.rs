@@ -44,7 +44,8 @@ fn point_edit(app: &mut FigApp, axis: &'static str, edit: Option<Edit>) {
             };
             app.run("vector.edit.position", json!({ axis: op }));
         }
-        None => {}
+        // Points showing Mixed don't scrub (yet): there is no value of each to start from here.
+        Some(Edit::EachScrub(..)) | None => {}
     }
 }
 

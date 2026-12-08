@@ -577,6 +577,89 @@ fn a_quit_with_unsaved_changes_waits_for_the_answer() {
     assert!(app.ui.quit && sent.contains(&egui::ViewportCommand::Close), "Don't Save quits: {sent:?}");
 }
 
+/// The desktop app, which keeps recovery copies; `writes`: whether writing them now succeeds
+/// (a full disk or a folder it can't write to: not).
+struct KeepsCopies {
+    writes: bool,
+}
+
+impl crate::Services for KeepsCopies {
+    fn keeps_unsaved(&self) -> bool {
+        true
+    }
+    fn copy_unsaved(&mut self, _session: &Session) -> bool {
+        self.writes
+    }
+}
+
+/// Preferences ▸ Keep unsaved files when quitting: the quit doesn't ask, and the unsaved file is
+/// left as it is for the copies the next start reopens. Closing a window that isn't the last
+/// still asks (its files close), and so does a quit where no copies can be kept or a copy can't
+/// be written: then nothing is lost without the person's answer.
+#[test]
+fn keeping_unsaved_files_quits_without_asking() {
+    let unsaved = |services: Box<dyn crate::Services>| {
+        let mut s = Session::new();
+        s.execute("pref.keepUnsaved", &json!({"on": true})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        let ctx = crate::framework::headless_context();
+        ctx.set_embed_viewports(false);
+        let mut app = FigApp::new(s, services);
+        frame(&ctx, &mut app, false);
+        (ctx, app)
+    };
+    let (ctx, mut app) = unsaved(Box::new(KeepsCopies { writes: true }));
+    let sent = frame(&ctx, &mut app, true);
+    assert!(!app.ui.confirm_close, "not asked");
+    assert!(app.ui.quit && sent.contains(&egui::ViewportCommand::Close), "quits: {sent:?}");
+    assert!(app.ui.kept_unsaved, "and the copies are kept");
+    assert!(app.session.ds().unwrap().is_dirty(), "the changes stay for the recovery copy");
+
+    // Without the preference, or where copies can't be kept, the quit asks.
+    let (ctx, mut app) = unsaved(Box::new(NoServices));
+    frame(&ctx, &mut app, true);
+    assert!(app.ui.confirm_close && !app.ui.quit, "no copies: asked");
+    let (ctx, mut app) = unsaved(Box::new(KeepsCopies { writes: false }));
+    frame(&ctx, &mut app, true);
+    assert!(app.ui.confirm_close && !app.ui.quit && !app.ui.kept_unsaved, "a copy couldn't be written: asked");
+    let (ctx, mut app) = unsaved(Box::new(KeepsCopies { writes: true }));
+    app.session.execute("pref.keepUnsaved", &json!({"on": false})).unwrap();
+    frame(&ctx, &mut app, true);
+    assert!(app.ui.confirm_close && !app.ui.quit, "preference off: asked");
+
+    // With another window open, closing the main window closes its files: asked.
+    let (ctx, mut app) = unsaved(Box::new(KeepsCopies { writes: true }));
+    app.session.execute("file.new", &json!({"name": "Other"})).unwrap();
+    let other = app.session.active;
+    crate::control::handle(&mut app, &ctx, "window.new", &json!({"index": other})).unwrap();
+    frame(&ctx, &mut app, false);
+    assert!(!app.windows.list.is_empty());
+    frame(&ctx, &mut app, true);
+    assert!(app.ui.confirm_close && !app.ui.quit, "not the last window: asked");
+}
+
+/// The control channel's `app.quit` with Keep unsaved files when quitting on: a copy that can't be
+/// written refuses the quit and leaves the files open; once it can be, the quit goes and keeps
+/// the copies.
+#[test]
+fn app_quit_refuses_when_unsaved_files_cant_be_kept() {
+    let ctx = crate::framework::headless_context();
+    let quit_with = |writes: bool| {
+        let mut s = Session::new();
+        s.execute("pref.keepUnsaved", &json!({"on": true})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        let mut app = FigApp::new(s, Box::new(KeepsCopies { writes }));
+        let out = crate::control::handle(&mut app, &ctx, "app.quit", &json!({}));
+        (app, out)
+    };
+    let (app, out) = quit_with(false);
+    assert!(out.is_err(), "refused: {out:?}");
+    assert!(!app.ui.quit && !app.ui.kept_unsaved, "the app stays open");
+    assert!(app.session.ds().unwrap().is_dirty(), "with its unsaved changes");
+    let (app, out) = quit_with(true);
+    assert!(out.is_ok() && app.ui.quit && app.ui.kept_unsaved, "copied: quits and keeps them: {out:?}");
+}
+
 /// A quit while the main window is hidden reaches only the app's logic, which runs without the
 /// frame that acts on it; a second quit before the window draws again must not count twice. The
 /// main window has no unsaved changes and another window has: one quit lets the main window take

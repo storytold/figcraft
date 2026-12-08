@@ -55,16 +55,15 @@ pub(super) fn text_data(cx: &mut Ctx, v: &Value) -> TextData {
     {
         td.save_size(w, h);
     }
-    // The line breaks the .fig file saved, for the box width the layer imports with.
-    let width = size.map(|(w, _)| w);
+    // The line breaks the .fig file saved, for the box the layer imports with.
     if cx.fig_sources.is_some()
         && td.path.is_none()
         && td.auto_resize != TextAutoResize::WidthAndHeight
-        && let (Some(starts), Some(width)) = (v.get("_figLineStarts").and_then(Value::as_array), width)
+        && let (Some(starts), Some((width, height))) = (v.get("_figLineStarts").and_then(Value::as_array), size)
     {
         let n = td.char_count();
         let starts = starts.iter().filter_map(Value::as_u64).filter_map(|s| usize::try_from(s).ok()).filter(|s| *s < n).collect();
-        td.save_breaks(starts, width);
+        td.save_breaks_in(starts, width, height);
     }
     td
 }
@@ -92,8 +91,10 @@ fn paragraph(s: &Value, td: &mut TextData) {
     // A line limit applies only while truncation is on; a leftover `maxLines` is ignored.
     let ending = text(s, "textTruncation") == Some("ENDING");
     td.max_lines = num(s, "maxLines").filter(|n| ending && *n >= 1.0).map_or(0, |n| n.min(10_000.0) as u32);
-    // Auto height with a line limit keeps hugging its lines up to the limit.
-    if ending && !td.truncates() {
+    // A fixed box with truncation on cuts what runs past it. Auto height and auto width keep
+    // hugging their lines (up to the line limit, if any): with no limit there is nothing to cut,
+    // so a font that sets the text a little wider grows the box instead of ending it in an ellipsis.
+    if ending && td.auto_resize == TextAutoResize::None {
         td.auto_resize = TextAutoResize::Truncate;
     }
     td.paragraph_spacing = len(s, "paragraphSpacing").unwrap_or(0.0);

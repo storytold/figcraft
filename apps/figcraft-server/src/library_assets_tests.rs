@@ -178,6 +178,10 @@ fn inserts_and_detaches_count_per_style_and_variable_in_the_period() {
     assert_eq!(u["styles"][0]["detachments"], 1, "{u}");
     assert_eq!(u["variables"][0]["detachments"], 0, "{u}");
     assert_eq!(u["insertions"], 0, "components count on their own: {u}");
+    // Each style and variable has its own weeks, for a chart of them.
+    let brand = &u["styles"][0]["weeks"];
+    assert_eq!((brand[0]["insertions"].clone(), brand[0]["detachments"].clone()), (json!(2), json!(1)), "{u}");
+    assert_eq!(u["variables"][0]["weeks"][0]["insertions"], 1, "{u}");
 
     // An undo and a redo count once, and a style no layer uses any more stays listed.
     ex(&mut b, "edit.undo", json!({}));
