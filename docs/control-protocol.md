@@ -434,7 +434,9 @@ layers tree), `exportPreview` (bool: the Design panel Export section's preview),
 frame id: open the prototype preview pane like `proto.preview`; false or `null` closes it),
 `previewWindow` (bool: show the open preview pane in an OS window of its own, or back over the
 canvas; a one-window build and a running screen reader keep it over the canvas; `ui.inspect`
-reports it as `previewWindow`), `presentScroll` (`[x, y]`: scroll the presented screen, the full window's else the pane's, clamped
+reports it as `previewWindow`), `presentWindow` (false or `null`: close the presentation in an OS
+window of its own, which `proto.present {window: true}` opens, ending it; `ui.inspect` reports its
+player as `presentWindow`, `null` without one), `presentScroll` (`[x, y]`: scroll the presented screen, the full window's else the pane's, clamped
 to what it can scroll), `colorProfileDialog` (`srgb|displayP3`: open File ▸ Color profile with that
 profile chosen; `null` closes it), `stylePicker` (`fill|stroke|effect|grid|text`: open the style
 picker for the selection, `text` being the text style browser of the Typography section; `null`
