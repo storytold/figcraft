@@ -275,6 +275,8 @@ mod board_mindmap_drag_tests;
 #[cfg(test)]
 mod board_mindmap_outline_tests;
 #[cfg(test)]
+mod board_mindmap_paste_tests;
+#[cfg(test)]
 mod board_mindmap_sides_tests;
 #[cfg(test)]
 mod board_mindmap_tests;
@@ -356,6 +358,8 @@ mod custom_keys_tests;
 mod dark_page_text_tests;
 #[cfg(test)]
 mod dash_cap_tests;
+#[cfg(test)]
+mod dash_point_styles_tests;
 #[cfg(test)]
 mod datafill_tests;
 #[cfg(test)]

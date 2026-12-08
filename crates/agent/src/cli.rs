@@ -284,8 +284,10 @@ struct Staged(Option<PathBuf>);
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        if let Some(dir) = self.0.take() {
-            let _ = std::fs::remove_dir_all(dir);
+        if let Some(dir) = self.0.take()
+            && let Err(e) = std::fs::remove_dir_all(&dir)
+        {
+            log::warn!("can't remove the staged images: {}", e.kind());
         }
     }
 }
@@ -299,7 +301,7 @@ fn write_images(turn: &Turn<'_>, staged: &mut Staged) -> Result<Vec<PathBuf>, St
     use base64::Engine as _;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let dir = turn.workdir.join("attachments").join(format!("{stamp}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).map_err(|e| format!("can't make {}: {e}", dir.display()))?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("can't make the image folder: {}", e.kind()))?;
     staged.0 = Some(dir.clone());
     let mut out = Vec::new();
     for (n, i) in turn.images.iter().enumerate() {
@@ -311,7 +313,7 @@ fn write_images(turn: &Turn<'_>, staged: &mut Staged) -> Result<Vec<PathBuf>, St
         };
         let bytes = base64::engine::general_purpose::STANDARD.decode(i.data.as_bytes()).map_err(|e| format!("an attached image is damaged: {e}"))?;
         let path = dir.join(format!("{n}.{ext}"));
-        std::fs::write(&path, bytes).map_err(|e| format!("can't write {}: {e}", path.display()))?;
+        std::fs::write(&path, bytes).map_err(|e| format!("can't write an attached image: {}", e.kind()))?;
         out.push(path);
     }
     Ok(out)
@@ -467,7 +469,9 @@ pub struct Outcome {
 /// Run one turn to the end, streaming text through `on_text`; Stop kills the program.
 pub fn run(turn: &Turn<'_>, on_text: &mut dyn FnMut(&str), cancel: &Arc<AtomicBool>) -> Outcome {
     let mut outcome = Outcome { session: turn.session.map(str::to_string), usage: Usage::default(), stopped: false, error: None };
-    let _ = std::fs::create_dir_all(turn.workdir);
+    if let Err(e) = std::fs::create_dir_all(turn.workdir) {
+        log::warn!("can't create the working folder: {}", e.kind());
+    }
     let name = turn.kind.label();
     // Declared before the child, so the copies outlive it: removed after it has exited.
     let mut staged = Staged(None);
@@ -481,7 +485,7 @@ pub fn run(turn: &Turn<'_>, on_text: &mut dyn FnMut(&str), cancel: &Arc<AtomicBo
     let mut child = match command(turn, &files).spawn() {
         Ok(c) => c,
         Err(e) => {
-            outcome.error = Some(format!("can't start {name} ({}): {e}", turn.program.display()));
+            outcome.error = Some(format!("can't start {name}: {}", e.kind()));
             return outcome;
         }
     };
@@ -490,15 +494,22 @@ pub fn run(turn: &Turn<'_>, on_text: &mut dyn FnMut(&str), cancel: &Arc<AtomicBo
         let message = if prompt_on_stdin(turn) { request(turn) } else { stdin_message(turn) };
         // Closing standard input after the message ends the request.
         std::thread::spawn(move || {
-            let _ = stdin.write_all(message.as_bytes());
-            let _ = stdin.write_all(b"\n");
+            if let Err(e) = stdin.write_all(message.as_bytes()).and_then(|()| stdin.write_all(b"\n")) {
+                log::warn!("can't send the message to the program: {e}");
+            }
         });
     }
     let (tx, rx) = channel::<String>();
     if let Some(stdout) = child.stdout.take() {
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
+                let line = match line {
+                    Ok(l) => l,
+                    Err(e) => {
+                        log::warn!("can't read the program's output: {e}");
+                        break;
+                    }
+                };
                 if tx.send(line).is_err() {
                     break;
                 }
@@ -554,7 +565,10 @@ pub fn run(turn: &Turn<'_>, on_text: &mut dyn FnMut(&str), cancel: &Arc<AtomicBo
             Err(e) => break Err(e),
         }
     };
-    let stderr = erx.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
+    let stderr = erx.recv_timeout(Duration::from_secs(2)).unwrap_or_else(|e| {
+        log::debug!("no stderr text from the program: {e}");
+        String::new()
+    });
     if !failed.is_empty() {
         outcome.error = Some(format!("{name}: {}", failed.join("; ")));
     } else if let Ok(s) = status
