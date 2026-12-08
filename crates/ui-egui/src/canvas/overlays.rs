@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use super::builder::{builder_overlay, hatched, region_hatch};
-use super::grid_clip::ClipArea;
+use super::grid_clip::{ClipArea, band_mesh};
 use super::outline::{TextOnScreen, draw_outline, node_quad, outline_colour, outline_shapes, quad, slot_badges, stroke, swap_highlight};
 use super::rulers::{boards, fmt, grid_layers, rulers};
 use super::{
@@ -255,8 +255,10 @@ fn layout_grids(app: &FigApp, painter: &egui::Painter, doc: &Document, c: NodeId
                 for area in clip {
                     parts = parts.iter().flat_map(|p| area.polygon(p)).collect();
                 }
-                for p in parts {
-                    painter.add(Shape::convex_polygon(p.into_iter().map(on_screen).collect(), col, Stroke::NONE));
+                // One mesh for the band, smoothed along its outside only (no seams between pieces).
+                let pieces: Vec<Vec<Pos2>> = parts.into_iter().map(|p| p.into_iter().map(on_screen).collect()).collect();
+                if !pieces.is_empty() {
+                    painter.add(Shape::mesh(band_mesh(&pieces, col, 1.0 / painter.pixels_per_point())));
                 }
             }
         }

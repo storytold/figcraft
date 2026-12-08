@@ -2,8 +2,9 @@
 //! is drawn: rounded, bevelled, concave and notched corners and rotated frames included. Egui
 //! clips only to rectangles and fills only convex shapes, so an outline is split into convex
 //! pieces (horizontal trapezoids between its vertices) and each grid line and band is cut against
-//! them.
+//! them. A cut band is filled as one mesh, so the pieces show no seams where they meet.
 
+use egui::{Color32, Mesh, Pos2, Vec2, pos2, vec2};
 use figcraft_geom::kurbo::PathEl;
 use figcraft_geom::{BezPath, Point};
 
@@ -143,4 +144,87 @@ fn orientation(poly: &[Point]) -> f64 {
 
 fn overlaps(a: figcraft_geom::Rect, b: figcraft_geom::Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
+}
+
+/// How close two screen coordinates are to count as one (points).
+const SAME: f32 = 1e-3;
+
+/// One fill of colour `col` over the convex `pieces` of a cut band (screen points), smoothed only
+/// along its outside: a strip `feather` wide fades out past every edge except where two pieces
+/// meet. The pieces only meet along horizontal lines (the clip areas' strips), and each filled as a
+/// shape of its own would fade there too and show a seam across the band.
+pub(super) fn band_mesh(pieces: &[Vec<Pos2>], col: Color32, feather: f32) -> Mesh {
+    let pieces: Vec<&Vec<Pos2>> = pieces.iter().filter(|p| p.len() >= 3).collect();
+    let centre = |p: &[Pos2]| p.iter().fold(Vec2::ZERO, |s, q| s + q.to_vec2()) / p.len() as f32;
+    let centres: Vec<Vec2> = pieces.iter().map(|p| centre(p)).collect();
+    let mut mesh = Mesh::default();
+    for p in &pieces {
+        let base = mesh.vertices.len() as u32;
+        p.iter().for_each(|q| mesh.colored_vertex(*q, col));
+        for i in 1..p.len() as u32 - 1 {
+            mesh.add_triangle(base, base + i, base + i + 1);
+        }
+    }
+    for (k, p) in pieces.iter().enumerate() {
+        for i in 0..p.len() {
+            let (a, b) = (p[i], p[(i + 1) % p.len()]);
+            let d = b - a;
+            if d.length() < SAME {
+                continue;
+            }
+            // Outward: away from the piece's centre.
+            let mut n = vec2(d.y, -d.x).normalized();
+            if n.dot(centres[k] - a.to_vec2()) > 0.0 {
+                n = -n;
+            }
+            if d.y.abs() >= SAME {
+                fade(&mut mesh, a, b, n * feather, col);
+                continue;
+            }
+            // A horizontal side fades only where no piece on its other side meets it.
+            let above = centres[k].y < a.y;
+            let met: Vec<(f32, f32)> = pieces
+                .iter()
+                .zip(&centres)
+                .filter(|(_, c)| (c.y < a.y) != above)
+                .flat_map(|(q, _)| {
+                    (0..q.len()).map(|j| (q[j], q[(j + 1) % q.len()])).filter(|(s, t)| (s.y - a.y).abs() < SAME && (t.y - a.y).abs() < SAME)
+                })
+                .map(|(s, t)| (s.x.min(t.x), s.x.max(t.x)))
+                .collect();
+            for (x0, x1) in uncovered((a.x.min(b.x), a.x.max(b.x)), &met) {
+                fade(&mut mesh, pos2(x0, a.y), pos2(x1, a.y), n * feather, col);
+            }
+        }
+    }
+    mesh
+}
+
+/// A strip from side `a`–`b` (colour `col`) out by `out`, fading to clear.
+fn fade(mesh: &mut Mesh, a: Pos2, b: Pos2, out: Vec2, col: Color32) {
+    let base = mesh.vertices.len() as u32;
+    mesh.colored_vertex(a, col);
+    mesh.colored_vertex(b, col);
+    mesh.colored_vertex(b + out, Color32::TRANSPARENT);
+    mesh.colored_vertex(a + out, Color32::TRANSPARENT);
+    mesh.add_triangle(base, base + 1, base + 2);
+    mesh.add_triangle(base, base + 2, base + 3);
+}
+
+/// The parts of span `s` that none of `cover` covers.
+fn uncovered(s: (f32, f32), cover: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    let mut cover: Vec<(f32, f32)> = cover.iter().filter(|c| c.1 > s.0 && c.0 < s.1).copied().collect();
+    cover.sort_by(|p, q| p.0.total_cmp(&q.0));
+    let mut out = Vec::new();
+    let mut at = s.0;
+    for (c0, c1) in cover {
+        if c0 > at + SAME {
+            out.push((at, c0));
+        }
+        at = at.max(c1);
+    }
+    if s.1 > at + SAME {
+        out.push((at, s.1));
+    }
+    out
 }

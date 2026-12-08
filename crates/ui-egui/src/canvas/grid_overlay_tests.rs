@@ -113,6 +113,8 @@ fn drawn_points(app: &FigApp, ctx: &Context) -> Vec<Vec<Pos2>> {
             Shape::LineSegment { points, .. } => Some(points.to_vec()),
             Shape::Path(p) => Some(p.points.clone()),
             Shape::Rect(r) => Some(vec![r.rect.left_top(), r.rect.right_top(), r.rect.right_bottom(), r.rect.left_bottom()]),
+            // What a mesh fills (its smoothing fades out past that).
+            Shape::Mesh(m) => Some(m.vertices.iter().filter(|v| v.color.a() > 0).map(|v| v.pos).collect()),
             _ => None,
         })
         .collect()
@@ -182,6 +184,46 @@ fn a_clipping_frames_rounded_corners_cut_its_nested_frames_grids() {
         app.session.execute("node.set", &json!({"id": outer, "props": {"cornerRadius": 0}})).unwrap();
         let square = added(&before, drawn_points(&app, &ctx));
         assert!(square.iter().flatten().any(|p| (*p - centre).length() > radius + 1.0), "{kind}: the square corner shows the grid");
+    }
+}
+
+#[test]
+fn a_band_cut_by_rounded_corners_fills_evenly_and_fades_only_at_its_edge() {
+    for kind in ["columns", "rows"] {
+        let mut s = Session::new();
+        // A circle, filled by one band of a frame as large.
+        let outer = frame_at(&mut s, None, 0, 0);
+        s.execute("node.set", &json!({"id": outer, "props": {"cornerRadius": 50}})).unwrap();
+        let inner = frame_at(&mut s, Some(outer), 0, 0);
+        let (mut app, ctx) = app(s);
+        let shapes = |app: &FigApp| {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                overlays(app, &ui.ctx().layer_painter(LayerId::background()), &Tokens::light());
+            });
+            out.textures_delta.clear();
+            out.shapes
+        };
+        let before: Vec<Shape> = shapes(&app).into_iter().map(|s| s.shape).collect();
+        let band = json!({"kind": kind, "count": 1, "gutter": 0, "offset": 0});
+        app.session.execute("grid.add", &json!({"ids": [inner], "grid": band})).unwrap();
+        let new: Vec<_> = shapes(&app).into_iter().filter(|s| !before.contains(&s.shape)).collect();
+        // The triangles as the screen gets them, edge smoothing included.
+        let vertices: Vec<egui::epaint::Vertex> = ctx
+            .tessellate(new, 1.0)
+            .into_iter()
+            .flat_map(|p| match p.primitive {
+                egui::epaint::Primitive::Mesh(m) => m.vertices,
+                _ => Vec::new(),
+            })
+            .collect();
+        let full = vertices.iter().map(|v| v.color.a()).max().unwrap_or(0);
+        assert!(full > 0, "{kind}: the band fills");
+        let (centre, edge) = (app.to_screen(50.0, 50.0), app.to_screen(100.0, 50.0));
+        let radius = (edge - centre).length();
+        for v in vertices.iter().filter(|v| v.color.a() < full) {
+            let off = ((v.pos - centre).length() - radius).abs();
+            assert!(off <= 1.5, "{kind}: a fade at {:?}, {off} points from the outline, would show a seam", v.pos);
+        }
     }
 }
 
