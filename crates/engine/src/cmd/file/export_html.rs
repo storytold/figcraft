@@ -106,14 +106,17 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
         if scroll.is_some() {
             // The content scales with the screen; links sit in it, so they scroll with the image.
             // The box keeps the browser's scrollbars and takes keyboard focus, so arrow keys and
-            // page keys scroll it too.
+            // page keys scroll it too. A scrollbar takes room from the box: the content is sized
+            // along an axis that scrolls only when the other one doesn't, so it shrinks a little to
+            // fit the room left on the axis that can't scroll rather than hide its edge there
+            // (a frame that scrolls only sideways takes the box's height, not its width).
             let axis = |content: f64, view: f64| if content > view { "auto" } else { "hidden" };
+            let size = if h > vh { format!("width:{}%", num(w / vw * 100.0)) } else { "height:100%".into() };
             let _ = write!(
                 s,
-                "<div class=\"v m\" tabindex=\"0\" role=\"region\" aria-label=\"{name}\" style=\"overflow:{} {}\"><div class=\"c\" style=\"width:{}%;aspect-ratio:{w:.2}/{h:.2}\">{img}>",
+                "<div class=\"v m\" tabindex=\"0\" role=\"region\" aria-label=\"{name}\" style=\"overflow:{} {}\"><div class=\"c\" style=\"{size};aspect-ratio:{w:.2}/{h:.2}\">{img}>",
                 axis(w, vw),
                 axis(h, vh),
-                num(w / vw * 100.0)
             );
         } else {
             let _ = write!(s, "{img} class=\"m\">");

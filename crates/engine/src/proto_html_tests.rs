@@ -172,6 +172,25 @@ fn a_frame_set_to_no_scrolling_exports_without_a_scroll_container() {
 }
 
 #[test]
+fn a_horizontally_scrolling_frame_fits_its_height_to_the_box() {
+    let mut s = Session::new();
+    let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100, "name": "Row"})));
+    let b = idv(&ex(&mut s, "frame.create", json!({"x": 400, "y": 0, "width": 100, "height": 100})));
+    ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 300, "height": 100, "parent": a}));
+    let go = idv(&ex(&mut s, "shape.rectangle", json!({"x": 250, "y": 80, "width": 30, "height": 20, "parent": a})));
+    ex(&mut s, "proto.interaction.add", json!({"id": go, "dest": b}));
+    ex(&mut s, "node.set", json!({"ids": [a], "props": {"overflow": "horizontal"}}));
+    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+    let row = screen(&html, 0);
+    assert!(row.contains("aspect-ratio:100.00/100.00\"><div class=\"v m\""), "{row}");
+    assert!(row.contains("style=\"overflow:auto hidden\">"), "sideways only: {row}");
+    // Sized by the box's height, a horizontal scrollbar shrinks the content instead of hiding
+    // its bottom (and the link there) on the axis that can't scroll.
+    assert!(row.contains("<div class=\"c\" style=\"height:100%;aspect-ratio:300.00/100.00\"><img"), "{row}");
+    assert!(row.contains("left:83.333%;top:80.000%;width:10.000%;height:20.000%"), "{row}");
+}
+
+#[test]
 fn links_of_a_frame_that_does_not_clip_stay_inside_its_image() {
     let mut s = Session::new();
     let a = tall_content(&mut s);
