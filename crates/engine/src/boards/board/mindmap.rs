@@ -19,8 +19,11 @@ use super::{INK, Result, Session, bad, boolean, get, id, is_board, num_or, paren
 use crate::EngineError;
 
 mod drag;
+mod image;
 mod outline;
 mod paste;
+pub use image::{MIND_IMAGE_MAX, mind_has_image, mind_image_of};
+pub(super) use image::{mind_map_image, mind_map_remove_image};
 pub use outline::{OutlineRow, OutlineStep, mind_outline, outline_drop, outline_step};
 pub(super) use outline::{mind_map_move, mind_map_outline};
 pub(super) use paste::mind_map_paste;

@@ -97,6 +97,13 @@ pub fn paste(app: &mut FigApp, event_text: Option<&str>, at: Option<(f64, f64)>)
             let density = figcraft_format::pixel_density(&bytes);
             let (w, h) = figcraft_format::placed_size(w, h, density, figcraft_engine::cmd::create::PLACED_IMAGE_MAX_SIDE);
             let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+            // A mind map node selected or being typed in shows the image above its text.
+            if at.is_none()
+                && let Some(node) = figcraft_engine::board::mind_node_target(&app.session)
+            {
+                app.run("board.mindMapImage", json!({"data": b64, "id": node}));
+                return;
+            }
             // One selected layer that can have fills takes the image as its top fill.
             if let [target] = app.session.selection()[..]
                 && at.is_none()

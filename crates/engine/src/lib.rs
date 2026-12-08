@@ -273,6 +273,8 @@ mod board_mindmap_down_tests;
 #[cfg(test)]
 mod board_mindmap_drag_tests;
 #[cfg(test)]
+mod board_mindmap_image_tests;
+#[cfg(test)]
 mod board_mindmap_outline_tests;
 #[cfg(test)]
 mod board_mindmap_paste_tests;

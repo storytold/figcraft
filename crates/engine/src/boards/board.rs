@@ -106,8 +106,8 @@ pub use items::{STICKY_TEXT_SIZE, edit_text, owner_of_text, text_of};
 use items::{add_connected, ink_cmd, next_sticky, shape_cmd, stamp_cmd, sticky_cmd};
 pub(crate) use mindmap::settle_mind_maps;
 pub use mindmap::{
-    MIND_MAX_PASTED, MindSides, OutlineRow, OutlineStep, mind_child_sides, mind_node_target, mind_outline, mind_sibling, mind_sides, outline_drop,
-    outline_step, pasted_topics,
+    MIND_IMAGE_MAX, MIND_MAX_PASTED, MindSides, OutlineRow, OutlineStep, mind_child_sides, mind_has_image, mind_image_of, mind_node_target,
+    mind_outline, mind_sibling, mind_sides, outline_drop, outline_step, pasted_topics,
 };
 pub(crate) use reshape::path_handle_at;
 pub use reshape::{bend_of, selected_connector_handles};
@@ -340,6 +340,20 @@ pub fn specs() -> Vec<CommandSpec> {
             "{id? (a mind map node; default the selected or edited one), text (one topic a line: a tab or two spaces more than the line above hangs it under that line; leading -, *, • and 1. markers and blank lines are dropped; at least two topics, at most 200, none deeper than 64 levels below the map's first node, none longer than 500 characters), relation?: child|sibling (default sibling while typing in that node, else child; the first node takes children)} → {ids, more (lines past the 200th were left out)}  the topics in order as the node's last children (on a first node with children on both sides, all on its left after them, last in outline order) or right after it, through board.mindMapAdd, one undo step; selects them",
             false,
             mindmap::mind_map_paste
+        ),
+        spec!(
+            "board.mindMapImage",
+            "Add image to mind map node",
+            "{id? (a mind map node; default the selected or edited one), data (base64) | path | image (the hash of an image already in the file)} → {id, image (the picture's layer), hash, width, height}  the node shows the picture above its text, centred, its longest side at most 240 (a smaller one keeps its size), in place of any picture it had; the node grows to hold it and the map lays itself out again",
+            true,
+            mindmap::mind_map_image
+        ),
+        spec!(
+            "board.mindMapRemoveImage",
+            "Remove image from mind map node",
+            "{id? (a mind map node; default the selected or edited one)} → {id, removed (the picture's layer)}  the node is its text alone again and the map lays itself out again",
+            true,
+            mindmap::mind_map_remove_image
         ),
         spec!(
             "board.codeBlock",
