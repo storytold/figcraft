@@ -13,11 +13,12 @@
 //! by id (gradients, clip paths) and `resources/<uid>` the image files. Layers are `shape` (a
 //! `rect`, `circle`, `line` or SVG `path`), `text` and `group`, each with a 2D affine
 //! `transform` into its parent's space; an artboard's layers are in document coordinates.
+//! Components, their states and their uses are read by [`components`].
 //!
 //! The layers map onto the REST API file JSON shape and the REST importer builds the document,
 //! as for `.sketch` files, so the import shares its budgets and import report. All artboards land
-//! on one page, as frames. Anything not understood is skipped with a warning; malformed input
-//! never panics.
+//! on one page, as frames; mains of components that aren't on the canvas on a second page.
+//! Anything not understood is skipped with a warning; malformed input never panics.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -28,6 +29,9 @@ use serde_json::{Map, Value, json};
 
 use crate::FormatError;
 
+mod components;
+#[cfg(test)]
+mod components_tests;
 #[cfg(test)]
 mod tests;
 
@@ -55,29 +59,37 @@ pub fn import(bytes: &[u8], name: &str) -> Result<(Document, Vec<String>), Forma
     let manifest = read_json(&mut zip, "manifest")?.ok_or_else(|| corrupt("the file has no `manifest`"))?;
     let resources = read_json(&mut zip, "resources/graphics/graphicContent.agc").ok().flatten().unwrap_or(Value::Null);
     let max_nodes = crate::fig::layer_budget(bytes.len());
-    let mut cx = Cx { resources: &resources, warnings: Vec::new(), seen: BTreeSet::new(), ids: 0, nodes: 0, max_nodes };
     let artwork = list(&manifest, "children").iter().find(|c| str_of(c, "path") == Some("artwork"));
-    let mut layers = Vec::new();
+    // Every artboard's layers first: component uses may come before their main on the canvas.
+    let mut notes = Vec::new();
+    let mut boards = Vec::new();
     for entry in artwork.map_or(&[][..], |a| list(a, "children")) {
         let Some(folder) = str_of(entry, "path").filter(|p| is_safe_name(p)) else {
-            cx.warn("artboards with an unreadable folder name were skipped");
+            notes.push("artboards with an unreadable folder name were skipped");
             continue;
         };
-        let agc = match read_json(&mut zip, &format!("artwork/{folder}/graphics/graphicContent.agc")) {
-            Ok(Some(agc)) => agc,
-            _ => {
-                cx.warn("artboards whose layers are missing or damaged were skipped");
-                continue;
-            }
-        };
-        if folder == "pasteboard" {
-            layers.extend(list(&agc, "children").iter().filter_map(|c| cx.node(c, Affine::IDENTITY)));
-        } else {
-            layers.extend(cx.artboard(entry, &agc));
+        match read_json(&mut zip, &format!("artwork/{folder}/graphics/graphicContent.agc")) {
+            Ok(Some(agc)) => boards.push((entry, folder == "pasteboard", agc)),
+            _ => notes.push("artboards whose layers are missing or damaged were skipped"),
         }
     }
-    let page = json!({"id": "0:1", "name": "Page 1", "type": "CANVAS", "children": layers});
-    let json = json!({"name": name, "document": {"id": "0:0", "type": "DOCUMENT", "children": [page]}});
+    let canvas: Vec<&Value> = boards.iter().map(|(_, _, agc)| agc).collect();
+    let components = components::Components::read(&resources, &canvas);
+    let mut cx = Cx { resources: &resources, components, warnings: Vec::new(), seen: BTreeSet::new(), ids: 0, nodes: 0, max_nodes };
+    for n in notes {
+        cx.warn(n);
+    }
+    let mut layers = Vec::new();
+    for (entry, pasteboard, agc) in &boards {
+        if *pasteboard {
+            layers.extend(list(agc, "children").iter().filter_map(|c| cx.node(c, Affine::IDENTITY)));
+        } else {
+            layers.extend(cx.artboard(entry, agc));
+        }
+    }
+    let mut pages = vec![json!({"id": "0:1", "name": "Page 1", "type": "CANVAS", "children": layers})];
+    pages.extend(cx.components_page());
+    let json = json!({"name": name, "document": {"id": "0:0", "type": "DOCUMENT", "children": pages}});
     let zip = RefCell::new(zip);
     let image_max = figcraft_doc::ImageData::MAX_BYTES;
     let images = |uid: &str| is_safe_name(uid).then(|| zip.borrow_mut().read(&format!("resources/{uid}"), image_max).ok().flatten()).flatten();
@@ -91,6 +103,7 @@ pub fn import(bytes: &[u8], name: &str) -> Result<(Document, Vec<String>), Forma
 struct Cx<'a> {
     /// `resources/graphics/graphicContent.agc`: gradients and clip paths by id.
     resources: &'a Value,
+    components: components::Components<'a>,
     warnings: Vec<String>,
     seen: BTreeSet<String>,
     /// REST ids handed out, and layers mapped so far against the most the file may give.
@@ -99,7 +112,7 @@ struct Cx<'a> {
     max_nodes: usize,
 }
 
-impl Cx<'_> {
+impl<'a> Cx<'a> {
     fn warn(&mut self, msg: impl Into<String>) {
         let msg = msg.into();
         if self.seen.len() <= MAX_NOTES && self.seen.insert(msg.clone()) {
@@ -150,16 +163,24 @@ impl Cx<'_> {
         self.nodes += 1;
         let m = parent * transform(j.get("transform"));
         let mut out = match str_of(j, "type")? {
+            _ if components::use_of(j).is_some() => self.component_use(j, components::use_of(j)?, m)?,
             "shape" => self.shape(j, m)?,
             "text" => self.text(j, m)?,
             "group" => self.group(j, m)?,
+            "syncRef" => {
+                self.warn("components whose definition isn't in the file were imported as groups");
+                self.group(j, m)?
+            }
             other => {
                 self.warn(format!("{} layers are not supported and were skipped", clip(other)));
                 return None;
             }
         };
         let style = j.get("style");
-        out.insert("id".into(), self.id().into());
+        // A main keeps the id its uses name it by.
+        if !out.contains_key("id") {
+            out.insert("id".into(), self.id().into());
+        }
         if let Some(n) = str_of(j, "name") {
             out.insert("name".into(), clip(n).into());
         }

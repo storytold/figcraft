@@ -148,6 +148,8 @@ fn load_any(
             figcraft_text::fontdb::scan_system_fonts();
             match_font_families(&mut doc);
             xd_point_text(&mut doc);
+            // Instance layers mirror their main's, and what differs is an override.
+            link_instances(&mut doc, false);
             Ok((figcraft_format::Loaded { issues: notes, ..doc.into() }, true, false))
         }
         e if matches!(e, "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "heic" | "heif" | "avif")
