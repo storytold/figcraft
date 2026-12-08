@@ -32,12 +32,14 @@ struct Landing {
 /// nowhere.
 fn landing(doc: &Document, root: NodeId, p: Point) -> Option<Landing> {
     let bs = branches(doc);
-    let nodes = map_nodes(&bs, root);
-    let on_node = |t: &NodeId| doc.node(*t).is_some_and(|n| n.board == Some(BoardItem::MindNode));
+    let mut nodes = map_nodes(&bs, root);
+    // What a fold hides is not there to land on, nor are the gaps between its nodes.
+    nodes.retain(|t| doc.node(*t).is_some_and(|n| n.visible));
+    let on_node = |t: &NodeId| doc.node(*t).is_some_and(|n| matches!(n.board, Some(BoardItem::MindNode { .. })));
     if let Some(t) = nodes.iter().copied().filter(on_node).find(|t| doc.world_bounds(*t).is_some_and(|r| r.contains(p))) {
         return Some(Landing { parent: t, index: None, line: None });
     }
-    for &parent in &nodes {
+    for &parent in nodes.iter().filter(|n| !super::fold::is_folded(doc, **n)) {
         // The siblings that grow the ways before this one come first in outline order.
         let mut before = 0;
         for g in GROWS {
@@ -76,7 +78,7 @@ impl Session {
     pub(crate) fn mind_dragged(&self, ids: &[NodeId]) -> Option<(NodeId, NodeId)> {
         let [node] = ids else { return None };
         let doc = &self.ds().ok()?.interaction.as_ref()?.doc;
-        if !is_board(doc) || doc.node(*node)?.board != Some(BoardItem::MindNode) {
+        if !is_board(doc) || !matches!(doc.node(*node)?.board, Some(BoardItem::MindNode { .. })) {
             return None;
         }
         let bs = branches(doc);
@@ -134,11 +136,13 @@ impl Session {
     }
 }
 
-/// The bounds of every node of the map of first node `root` in `doc`: `None` when one has no
-/// place.
+/// The bounds of every node of the map of first node `root` in `doc` that a fold doesn't hide:
+/// `None` when one has no place.
 fn map_bounds(doc: &Document, root: NodeId) -> Option<Rect> {
-    let nodes = map_nodes(&branches(doc), root);
-    nodes.iter().try_fold(doc.world_bounds(root)?, |b, n| Some(b.union(doc.world_bounds(*n)?)))
+    let bs = branches(doc);
+    let away = super::fold::folded_away(doc, &bs);
+    let nodes = map_nodes(&bs, root);
+    nodes.iter().filter(|n| !away.contains_key(n)).try_fold(doc.world_bounds(root)?, |b, n| Some(b.union(doc.world_bounds(*n)?)))
 }
 
 /// The map of first node `root` on branches `bs`, breadth first from it, at most

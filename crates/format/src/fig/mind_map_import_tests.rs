@@ -74,7 +74,7 @@ fn three_levels() -> Vec<Kv<'static>> {
 fn topic_node<'d>(doc: &'d Document, text: &str) -> &'d Node {
     doc.nodes()
         .find(|n| {
-            n.board == Some(BoardItem::MindNode)
+            matches!(n.board, Some(BoardItem::MindNode { .. }))
                 && n.children.first().and_then(|c| doc.node(*c)).and_then(|c| c.kind.text()).is_some_and(|t| t.characters == text)
         })
         .unwrap_or_else(|| panic!("no mind map node {text}"))
@@ -104,7 +104,7 @@ fn middle_y(doc: &Document, id: NodeId) -> f64 {
 #[test]
 fn a_three_level_map_is_one_native_mind_map() {
     let (doc, warnings) = jam(three_levels());
-    let nodes: Vec<&Node> = doc.nodes().filter(|n| n.board == Some(BoardItem::MindNode)).collect();
+    let nodes: Vec<&Node> = doc.nodes().filter(|n| matches!(n.board, Some(BoardItem::MindNode { .. }))).collect();
     assert_eq!(nodes.len(), 6, "every topic is a mind map node");
     let id = |t| topic_node(&doc, t).id;
     let (plan, design, build) = (id("Plan"), id("Design"), id("Build"));
@@ -168,7 +168,7 @@ fn a_map_grows_the_way_its_first_nodes_children_lie() {
 /// A record the map can't be read from keeps today's layers, with a note, and nothing panics.
 #[test]
 fn damaged_maps_keep_their_layers_with_a_note() {
-    let mind_nodes = |doc: &Document| doc.nodes().filter(|n| n.board == Some(BoardItem::MindNode)).count();
+    let mind_nodes = |doc: &Document| doc.nodes().filter(|n| matches!(n.board, Some(BoardItem::MindNode { .. }))).count();
     let texts = |doc: &Document| doc.nodes().filter(|n| n.kind.text().is_some()).count();
 
     // A loop: no first node.
@@ -206,7 +206,7 @@ fn damaged_maps_keep_their_layers_with_a_note() {
 /// keep their layers, with a note.
 #[test]
 fn a_node_that_is_its_own_parent_keeps_its_layers() {
-    let mind_nodes = |doc: &Document| doc.nodes().filter(|n| n.board == Some(BoardItem::MindNode)).count();
+    let mind_nodes = |doc: &Document| doc.nodes().filter(|n| matches!(n.board, Some(BoardItem::MindNode { .. }))).count();
     let (doc, warnings) = jam(vec![topic(10, 1, "Alone", (0.0, 0.0), Some((10, "!")), INK)]);
     assert_eq!(mind_nodes(&doc), 0);
     assert!(warnings.iter().any(|w| w == "mind map nodes whose tree is broken import as frames with their text"), "{warnings:?}");
@@ -227,7 +227,7 @@ fn a_node_that_is_its_own_parent_keeps_its_layers() {
 /// a node.
 #[test]
 fn a_node_holding_more_than_its_text_keeps_its_map_as_it_was() {
-    let mind_nodes = |doc: &Document| doc.nodes().filter(|n| n.board == Some(BoardItem::MindNode)).count();
+    let mind_nodes = |doc: &Document| doc.nodes().filter(|n| matches!(n.board, Some(BoardItem::MindNode { .. }))).count();
     let holder = |fills: Vec<Kv<'static>>| {
         node(
             11,
@@ -347,7 +347,7 @@ fn a_node_with_a_damaged_parent_index_keeps_its_branch_as_it_was() {
     ]);
     let mind: Vec<String> = doc
         .nodes()
-        .filter(|n| n.board == Some(BoardItem::MindNode))
+        .filter(|n| matches!(n.board, Some(BoardItem::MindNode { .. })))
         .filter_map(|n| doc.node(n.children[0])?.kind.text().map(|t| t.characters.clone()))
         .collect();
     assert_eq!(mind.len(), 2, "only the sound map: {mind:?}");
@@ -368,7 +368,7 @@ fn many_independent_maps_each_become_native() {
         layers.push(topic(kid, 1, &format!("Kid {m}"), (200.0, y), Some((root, "!")), INK));
     }
     let (doc, warnings) = jam(layers);
-    assert_eq!(doc.nodes().filter(|n| n.board == Some(BoardItem::MindNode)).count(), 2 * MAPS as usize);
+    assert_eq!(doc.nodes().filter(|n| matches!(n.board, Some(BoardItem::MindNode { .. }))).count(), 2 * MAPS as usize);
     assert_eq!(branches(&doc).len(), MAPS as usize);
     assert!(warnings.iter().any(|w| w == &format!("mind maps take FigCraft's node text sizes and branch lines (×{MAPS})")), "{warnings:?}");
 }
@@ -380,5 +380,5 @@ fn a_design_file_is_unchanged() {
     nodes.extend(three_levels());
     let msg = o(vec![("nodeChanges", arr(nodes)), ("blobs", arr(vec![]))]);
     let (doc, _) = import(&canvas(&mind_schema(), &msg), "Synthetic").unwrap();
-    assert!(!doc.nodes().any(|n| n.board == Some(BoardItem::MindNode)));
+    assert!(!doc.nodes().any(|n| matches!(n.board, Some(BoardItem::MindNode { .. }))));
 }
