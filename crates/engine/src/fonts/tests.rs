@@ -142,6 +142,28 @@ fn branching_alias_chains_are_walked_once_per_variable() {
 }
 
 #[test]
+fn a_missing_family_names_the_family_that_draws_it() {
+    figcraft_text::scan_system_fonts();
+    if figcraft_text::has_family("SF Pro") {
+        eprintln!("skipped: SF Pro is installed");
+        return;
+    }
+    let mut s = Session::new();
+    text(&mut s, "SF Pro");
+    text(&mut s, "FigCraft Missing Stand-in");
+    let r = s.execute("text.missingFonts", &json!({})).unwrap();
+    let stand_in = |family: &str| r["families"].as_array().unwrap().iter().find(|f| f["family"] == family).unwrap()["standIn"].clone();
+    // What it names is what draws its text.
+    let drawn = |family: &str| json!(figcraft_text::find_face(family, "Regular").map(|f| f.family.clone()));
+    assert_eq!(stand_in("SF Pro"), drawn("SF Pro"));
+    assert_eq!(stand_in("FigCraft Missing Stand-in"), drawn("FigCraft Missing Stand-in"), "other families: the default face's");
+    if figcraft_text::has_family("Inter") {
+        assert_eq!(stand_in("SF Pro"), "Inter");
+    }
+    assert_eq!(missing(s.doc().unwrap())[0].stand_in, stand_in("SF Pro").as_str().map(String::from));
+}
+
+#[test]
 fn needs_an_open_document() {
     let mut s = Session::empty();
     assert!(s.execute("text.missingFonts", &json!({})).is_err());

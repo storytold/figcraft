@@ -166,6 +166,22 @@ fn a_well_known_family_that_isnt_installed_draws_with_a_close_stand_in_in_its_st
 }
 
 #[test]
+fn a_missing_family_names_the_family_that_stands_in_for_it() {
+    let Some(f) = CRAFT_FONTS.first() else { return };
+    let face = |family: &str| Face::from_bytes(FontBytes::Static(f.bytes), 0, Some(family), Some("Regular")).unwrap();
+    let mut db = FontDb::default();
+    assert_eq!(db.stand_in_family("SF Pro"), None, "no font at all");
+    db.add(face("Pretendard"));
+    assert_eq!(db.stand_in_family("SF Pro").as_deref(), Some("Pretendard"));
+    db.add(face("Inter"));
+    db.add(face("Consolas"));
+    assert_eq!(db.stand_in_family("SF Pro").as_deref(), Some("Inter"), "the first one installed");
+    assert_eq!(db.stand_in_family("SF Pro Display").as_deref(), Some("Inter"));
+    assert_eq!(db.stand_in_family("Menlo").as_deref(), Some("Consolas"));
+    assert_eq!(db.stand_in_family("Synthetic Unknown").as_deref(), Some("Inter"), "others: the default face");
+}
+
+#[test]
 fn a_missing_cjk_family_draws_with_an_installed_one_of_its_language() {
     // #1223: Noto Sans SC missing drew Latin in the default face and each ideograph from the first
     // fallback with it, a Japanese design before a Chinese one.

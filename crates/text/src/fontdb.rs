@@ -1134,6 +1134,12 @@ impl FontDb {
         stand_ins(&family.trim().to_lowercase()).iter().find_map(|f| self.find(f, style)).or_else(|| self.default_face())
     }
 
+    /// The family whose faces draw `family` when it isn't installed ([`stand_in`](Self::stand_in)),
+    /// so the user can be told what they see; `None` with no face at all.
+    pub fn stand_in_family(&mut self, family: &str) -> Option<String> {
+        self.stand_in(family, "Regular").map(|f| f.family.clone())
+    }
+
     /// The default face (Inter Regular if embedded, else any system sans).
     pub fn default_face(&mut self) -> Option<Arc<Face>> {
         for fam in ["Inter", "Helvetica Neue", "Helvetica", "Arial", "Segoe UI", "Roboto", "DejaVu Sans", "Liberation Sans", "Noto Sans"] {
@@ -1667,6 +1673,11 @@ pub fn find_face(family: &str, style: &str) -> Option<Arc<Face>> {
 /// [`FontDb::identity`] with the global db.
 pub fn face_identity(family: &str, style: &str) -> Option<FaceIdentity> {
     db().write().unwrap_or_else(std::sync::PoisonError::into_inner).identity(family, style)
+}
+
+/// [`FontDb::stand_in_family`] with the global db: the family a missing `family`'s text draws in.
+pub fn stand_in_family(family: &str) -> Option<String> {
+    db().write().unwrap_or_else(std::sync::PoisonError::into_inner).stand_in_family(family)
 }
 
 /// All family names known to the global db.

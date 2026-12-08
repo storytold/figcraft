@@ -21,6 +21,16 @@ pub struct Missing {
     pub layers: usize,
     /// The font store source it can be downloaded from (`Google Fonts`, `Noto`; desktop only).
     pub source: Option<String>,
+    /// The installed or built-in family its text draws in meanwhile: a close stand-in for a
+    /// well-known family (SF Pro: Inter), else the default face's (`None` with no font at all).
+    pub stand_in: Option<String>,
+}
+
+impl Missing {
+    /// As `text.missingFonts` and the Missing fonts window's state report it.
+    pub fn to_json(&self) -> Value {
+        json!({"family": self.family, "layers": self.layers, "source": self.source, "standIn": self.stand_in})
+    }
 }
 
 /// The families `doc` names that the font database doesn't have, by name. On the desktop the
@@ -35,7 +45,7 @@ pub fn missing(doc: &Document) -> Vec<Missing> {
     });
     used.into_values()
         .filter(|(family, _)| !figcraft_text::has_family(family))
-        .map(|(family, layers)| Missing { source: source(&family), family, layers: layers.len() })
+        .map(|(family, layers)| Missing { source: source(&family), stand_in: figcraft_text::stand_in_family(&family), family, layers: layers.len() })
         .collect()
 }
 
@@ -297,7 +307,7 @@ fn refit_text(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn missing_fonts(s: &mut Session, _: &Value) -> Result<Value> {
-    let families: Vec<Value> = missing(s.doc()?).into_iter().map(|m| json!({"family": m.family, "layers": m.layers, "source": m.source})).collect();
+    let families: Vec<Value> = missing(s.doc()?).iter().map(Missing::to_json).collect();
     s.request_ui("dialog.missingFonts", json!({}));
     Ok(json!({"families": families}))
 }
@@ -309,7 +319,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "text.missingFonts",
             "Missing fonts",
-            "{}  fonts the open document names that aren't installed (text layers, styled ranges, text styles, font family variables); the app shows them → {families: [{family, layers, source (the font store source font.download gets it from, or null)}]}",
+            "{}  fonts the open document names that aren't installed (text layers, styled ranges, text styles, font family variables); the app shows them → {families: [{family, layers, source (the font store source font.download gets it from, or null), standIn (the family its text draws in meanwhile: a close stand-in such as Inter for SF Pro, else the default face's; null with no font)}]}",
             false,
             missing_fonts
         ),
