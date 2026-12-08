@@ -618,6 +618,11 @@ fn browser() -> Option<std::path::PathBuf> {
     if let Ok(p) = std::env::var("FIGCRAFT_BROWSER") {
         return Some(p.into());
     }
+    // Under coverage instrumentation (cargo llvm-cov sets this) the shared runners' browsers are
+    // left alone: they take part only when named.
+    if std::env::var_os("LLVM_PROFILE_FILE").is_some() {
+        return None;
+    }
     let mut found: Vec<PathBuf> = Vec::new();
     let mut roots: Vec<String> = ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"].iter().filter_map(|v| std::env::var(v).ok()).collect();
     if cfg!(windows) {
