@@ -8,19 +8,20 @@ use std::collections::{BTreeMap, HashMap};
 use figcraft_doc::Guide;
 use serde_json::{Value, json};
 
-use super::{Kv, each_mapped_layer, glass_source, node_id, origin, own_guid};
+use super::{Kv, each_mapped_layer, glass_source, node_id, origin, own_guid, warn};
 
 /// Where a mapped layer hands its ruler guides to the importer (not a field of the format).
 pub(crate) const GUIDES_FIELD: &str = "figcraftGuides";
-/// Most ruler guides read on one layer; a file with more is hostile or broken, and the rest are skipped. Like a guide
-/// that can't be read, they are left out without a note.
-pub(crate) const MAX_GUIDES: usize = 1024;
+/// Most ruler guides read on one layer: as many as the editor lets a page or frame hold (`guide.add`), so every
+/// document FigCraft writes comes back whole. A file with more is hostile or broken; the rest are skipped with a note.
+pub(crate) const MAX_GUIDES: usize = 10_000;
 
 /// Copy each record's ruler guides onto its mapped layers. An expanded copy shows its component layer's guides, unless
 /// an instance it is in overrides them (the outermost one wins, as for any override); an instance shows its own
 /// override, else its own record's guides, else its main's. Guides whose axis or offset can't be read are skipped. The
-/// cached library branches are covered too: a library component keeps its guides as a local one does.
-pub(super) fn ruler_guides(msg: &Kv, json: &mut Value) {
+/// cached library branches are covered too: a library component keeps its guides as a local one does. Layers that had
+/// more than [`MAX_GUIDES`] are noted in `warnings`.
+pub(super) fn ruler_guides(msg: &Kv, json: &mut Value, warnings: &mut Vec<String>) {
     // Each record's own guides, and the main it is an instance of.
     let mut own: HashMap<String, &Kv> = HashMap::new();
     let mut mains: HashMap<String, String> = HashMap::new();
@@ -47,6 +48,7 @@ pub(super) fn ruler_guides(msg: &Kv, json: &mut Value) {
     if own.is_empty() && rows.is_empty() {
         return;
     }
+    let mut capped = 0;
     each_mapped_layer(json, &mut |layer| {
         let Some(id) = layer.get("id").and_then(Value::as_str) else { return };
         let instance = layer.get("type").and_then(Value::as_str) == Some("INSTANCE");
@@ -61,17 +63,20 @@ pub(super) fn ruler_guides(msg: &Kv, json: &mut Value) {
         let Some(guides) = glass_source(&rows, id).or(root_row).or_else(|| own.get(own_guid(id))).or_else(|| main.and_then(|m| own.get(&m))) else {
             return;
         };
-        let list = read(guides);
+        let (list, more) = read(guides);
+        capped += usize::from(more);
         if let Some(object) = layer.as_object_mut().filter(|_| !list.is_empty()) {
             let list: Vec<Value> = list.iter().map(|g| json!({"vertical": g.vertical, "offset": g.offset})).collect();
             object.insert(GUIDES_FIELD.to_string(), Value::Array(list));
         }
     });
+    // The number is MAX_GUIDES: the note is a key of the UI's catalogs, so it is written out.
+    warn("ruler guides past 10000 on one layer were skipped", capped, warnings);
 }
 
-/// The guides of a record's `guides` list, at most [`MAX_GUIDES`]. A guide without an X or Y axis or a finite offset is
-/// skipped.
-fn read(guides: &Kv) -> Vec<Guide> {
+/// The guides of a record's `guides` list, at most [`MAX_GUIDES`], and whether it held more. A guide without an X or Y
+/// axis or a finite offset is skipped.
+fn read(guides: &Kv) -> (Vec<Guide>, bool) {
     let mut out = Vec::new();
     for g in guides.list() {
         let vertical = match g.get("axis").and_then(Kv::str) {
@@ -81,11 +86,11 @@ fn read(guides: &Kv) -> Vec<Guide> {
         };
         let Some(offset) = g.get("offset").and_then(Kv::f64).filter(|o| o.is_finite()) else { continue };
         if out.len() == MAX_GUIDES {
-            break;
+            return (out, true);
         }
         out.push(Guide { vertical, offset });
     }
-    out
+    (out, false)
 }
 
 /// The ruler guides [`ruler_guides`] left on mapped layer `j`, checked again: at most [`MAX_GUIDES`], each with a

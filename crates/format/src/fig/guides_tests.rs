@@ -257,16 +257,31 @@ fn with_guides<R>(page: Vec<Kv<'static>>, frame: Vec<Kv<'static>>, then: impl Fn
 
 #[test]
 fn a_file_with_more_guides_than_a_layer_keeps_and_guides_missing_fields_opens() {
-    // Far more guides than a layer keeps on the page; guides missing their axis, their offset or both on the frame.
-    let page = (0..5000).map(|i| guide_kv(Some("Y"), Some(i as f32))).collect();
+    // More guides than a layer keeps (the editor's limit) on the page; guides missing their axis, their offset or both
+    // on the frame.
+    let page = (0..12_000).map(|i| guide_kv(Some("Y"), Some(i as f32))).collect();
     let frame = vec![guide_kv(None, Some(5.0)), guide_kv(Some("Y"), None), guide_kv(None, None), guide_kv(Some("X"), Some(3.0))];
     let canvas = with_guides(page, frame, |msg| pack_canvas(EXPORT_SCHEMA, msg).unwrap());
     let (back, warnings) = import(&canvas, "t").unwrap();
     assert_eq!(guides_of(&back, "Frame 1"), [vertical(3.0)]);
     let page = guides_of(&back, "Page 1");
-    assert_eq!(page.len(), 1024);
+    assert_eq!(page.len(), 10_000);
     assert_eq!(page[..2], [horizontal(0.0), horizontal(1.0)]);
-    // The rest are left out without a note, as an unreadable guide is.
+    assert_eq!(page[9_999], horizontal(9_999.0));
+    // The rest are noted, once.
+    let notes: Vec<&String> = warnings.iter().filter(|w| w.contains("guides")).collect();
+    assert_eq!(notes, ["ruler guides past 10000 on one layer were skipped"], "{warnings:?}");
+}
+
+#[test]
+fn a_document_with_as_many_guides_as_the_editor_allows_survives_export_and_import() {
+    // Thousands of guides on a page and on a frame, the page's up to the editor's limit, come back whole and unnoted.
+    let page: Vec<Guide> = (0..10_000).map(|i| if i % 2 == 0 { vertical(f64::from(i)) } else { horizontal(-f64::from(i)) }).collect();
+    let frame: Vec<Guide> = (0..1_500).map(|i| vertical(f64::from(i) + 0.5)).collect();
+    let (doc, _) = doc_with(&page, &frame);
+    let (back, warnings) = round_trip(&doc);
+    assert_eq!(guides_of(&back, "Page 1"), page);
+    assert_eq!(guides_of(&back, "Frame 1"), frame);
     assert!(warnings.iter().all(|w| !w.contains("guides")), "{warnings:?}");
 }
 
