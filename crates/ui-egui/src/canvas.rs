@@ -134,6 +134,11 @@ pub struct CanvasState {
 
 #[cfg(test)]
 impl CanvasState {
+    /// Stand in for a finished render of request `seq` going on screen.
+    pub(crate) fn set_tex_seq(&mut self, seq: u64) {
+        self.tex_seq = seq;
+    }
+
     /// The layers the last submitted canvas job leaves out.
     pub(crate) fn submitted_skip(&self) -> Option<&[NodeId]> {
         self.submitted.as_ref().map(|k| k.skip.as_slice())
@@ -259,6 +264,11 @@ fn put_patch(image: &mut egui::ColorImage, at: [usize; 2], part: &egui::ColorIma
 }
 
 impl CanvasState {
+    /// The render request the texture answers: it changes each time a newer image goes on screen.
+    pub(crate) fn tex_seq(&self) -> u64 {
+        self.tex_seq
+    }
+
     fn requested_highlighter(&self) -> Option<u64> {
         self.submitted.as_ref().and_then(|job| job.highlighter_generation)
     }
