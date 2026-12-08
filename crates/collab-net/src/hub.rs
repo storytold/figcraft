@@ -69,8 +69,9 @@ const BURST: usize = 256;
 
 /// What a connection is for.
 enum Kind {
-    /// In `file`'s session as client `id`, through link `link`.
-    Joined { file: String, id: u32, link: Option<String> },
+    /// In `file`'s session as client `id`, through link `link`; `notices`: its client reads
+    /// [`ServerMsg::LibraryPublished`].
+    Joined { file: String, id: u32, link: Option<String>, notices: bool },
     /// Managing the server's files; `comments`: its client reads comment links.
     Managing { comments: bool },
     /// Using `file`'s team library through link `link` of `access` (revoking it disconnects).
@@ -315,6 +316,9 @@ impl<B: Backend> Hub<B> {
                 ClientMsg::Library(req) => {
                     let (file, access) = (file.clone(), *access);
                     let reply = self.backend.library(ip, &file, access, req);
+                    if let LibraryReply::Published { version } = reply {
+                        self.library_published(&file, version);
+                    }
                     self.answer(conn, &ServerMsg::Library(Box::new(reply)));
                 }
                 ClientMsg::Ping => self.answer(conn, &ServerMsg::Pong),
@@ -381,6 +385,7 @@ impl<B: Backend> Hub<B> {
             return refuse(&c.out, BARRED);
         }
         let hosting = reads_hosting(&hello.client_version);
+        let notices = message::reads_library_notices(&hello.client_version);
         let packed = message::reads_packed(&hello.client_version);
         // The backend checked the secret: the sessions don't keep it.
         hello.token.clear();
@@ -424,8 +429,10 @@ impl<B: Backend> Hub<B> {
                     shutdown(&c.sock);
                 }
                 let _ = c.admitted.try_send(());
-                self.conns
-                    .insert(conn, Conn { out: c.out, sock: c.sock, kind: Kind::Joined { file: file.clone(), id, link: admission.link }, ip: c.ip });
+                self.conns.insert(
+                    conn,
+                    Conn { out: c.out, sock: c.sock, kind: Kind::Joined { file: file.clone(), id, link: admission.link, notices }, ip: c.ip },
+                );
                 self.queue(&file, more);
             }
             Err(ServerMsg::Refused { reason }) => {
@@ -467,6 +474,36 @@ impl<B: Backend> Hub<B> {
             Ok(()) => AdminReply::Done,
             Err(reason) => AdminReply::Failed { reason },
         }
+    }
+
+    /// `file`'s team library is now at `version`: everyone in an open file that enables it, whose
+    /// client reads the notice, is told at once (the others find out at their next check). A
+    /// library is matched by the file its link names; the notice names it by the id the document
+    /// gives it.
+    fn library_published(&mut self, file: &str, version: u64) {
+        let mut outs = Vec::new();
+        for (open, room) in &self.rooms {
+            let ids: Vec<&str> = room
+                .server
+                .document()
+                .libraries
+                .enabled
+                .iter()
+                .filter(|l| crate::Invite::parse_library(&l.path).is_ok_and(|(i, _)| i.file == file))
+                .map(|l| l.id.as_str())
+                .collect();
+            if ids.is_empty() {
+                continue;
+            }
+            let reads = |conn: &u64| self.conns.get(conn).is_some_and(|c| matches!(&c.kind, Kind::Joined { notices: true, .. }));
+            for (&id, _) in room.ids.iter().filter(|(_, conn)| reads(conn)) {
+                for library in &ids {
+                    let notice = ServerMsg::LibraryPublished { library: (*library).to_string(), version };
+                    outs.push((open.clone(), Outgoing::To(id, notice)));
+                }
+            }
+        }
+        self.outbox.extend(outs);
     }
 
     /// Take in connection `c` as `kind` and send it `first`.

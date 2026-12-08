@@ -105,6 +105,7 @@ impl FigApp {
             "importReport": self.ui.import_report.as_ref().map(import_report::Report::inspect),
         });
         state["previewWindow"] = json!(self.ui.preview.as_ref().map(|p| p.window));
+        state["presentWindow"] = json!(self.ui.present_window.as_ref().map(|w| w.pres.inspect()));
         state["homeSearch"] = json!(self.ui.home_view.file_query);
         state["session"] = self.inspect_session();
         state["panels"]["minimized"] = json!(self.session.ds().is_ok_and(|d| d.view.ui_minimized));

@@ -292,3 +292,215 @@ fn a_mirrored_header_paints_the_component_icon_right_of_its_name() {
         }
     }
 }
+
+/// The Assets panel's x range: on the left after the rail, or mirrored on the right before it.
+fn assets_panel(u: &Ui) -> (f32, f32) {
+    let w = u.app.ui.left_width;
+    if u.app.ui.mirrored { (WINDOW_W - layers::RAIL_WIDTH - w, WINDOW_W - layers::RAIL_WIDTH) } else { (layers::RAIL_WIDTH, layers::RAIL_WIDTH + w) }
+}
+
+/// A file with a component "Buttons/Primary" (a tile in the "Buttons" folder) and a paint style
+/// "Brand", its Assets panel showing, mirrored or not.
+fn assets_ui(mirrored: bool) -> Ui {
+    let mut s = Session::new();
+    let f = s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 80, "height": 40, "name": "Buttons/Primary"})).unwrap();
+    s.execute("component.create", &json!({"ids": [f["id"]]})).unwrap();
+    s.execute("style.create", &json!({"type": "paint", "name": "Brand", "value": [{"type": "solid", "color": "#0D99FF"}]})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let mut u = Ui::new(s);
+    u.app.ui.left_tab = crate::LeftTab::Assets;
+    u.app.ui.mirrored = mirrored;
+    u.frame(vec![]);
+    u.frame(vec![]);
+    u
+}
+
+/// How far in from the Assets panel's start edge (its left, or its right when mirrored) `x` is.
+fn from_start(u: &Ui, x: f32) -> f32 {
+    let (left, right) = assets_panel(u);
+    if u.app.ui.mirrored { right - x } else { x - left }
+}
+
+/// The near and far edges of `r`, measured from the panel's start edge.
+fn span(u: &Ui, r: egui::Rect) -> (f32, f32) {
+    let (a, b) = (from_start(u, r.min.x), from_start(u, r.max.x));
+    (a.min(b), a.max(b))
+}
+
+/// The shapes of one frame, flattened.
+fn painted_shapes(u: &mut Ui) -> Vec<egui::Shape> {
+    u.frame(vec![]);
+    crate::live_tests::flat(&u.frame_output(vec![]).shapes)
+}
+
+/// Where the first text `s` painted in the Assets panel starts, measured from the panel's start
+/// edge, and its rectangle.
+fn text_span(u: &Ui, shapes: &[egui::Shape], s: &str) -> (f32, egui::Rect) {
+    let (left, right) = assets_panel(u);
+    let (_, p, size) = crate::live_tests::texts(shapes)
+        .into_iter()
+        .find(|(t, p, _)| t == s && (left..=right).contains(&p.x))
+        .unwrap_or_else(|| panic!("no text {s:?} in the panel"));
+    let r = egui::Rect::from_min_size(p, size);
+    (from_start(u, if u.app.ui.mirrored { r.max.x } else { r.min.x }), r)
+}
+
+/// What isn't text, narrower than `narrower_than`, painted across `y` in the start half of the
+/// Assets panel (an icon, a swatch, a chevron), as one span from the panel's start edge.
+fn marks_at(u: &Ui, shapes: &[egui::Shape], y: f32, narrower_than: f32) -> (f32, f32) {
+    let (left, right) = assets_panel(u);
+    let half = (right - left) / 2.0;
+    let all = shapes
+        .iter()
+        .filter(|s| !matches!(s, egui::Shape::Text(_)))
+        .map(egui::Shape::visual_bounding_rect)
+        .filter(|r| r.is_positive() && r.y_range().contains(y) && r.width() < narrower_than && r.min.x >= left && r.max.x <= right)
+        .filter(|r| span(u, *r).1 < half)
+        .fold(egui::Rect::NOTHING, |a, r| a.union(r));
+    assert!(all.is_positive(), "nothing painted at y {y}");
+    span(u, all)
+}
+
+/// Positions in the Assets panel, each measured from the panel's start edge.
+#[derive(Debug, PartialEq)]
+struct AssetsLayout {
+    search_field: (f32, f32),
+    search_text: f32,
+    libraries_button: f32,
+    folder_chevron: (f32, f32),
+    folder_name: f32,
+    tile: (f32, f32),
+    tile_name: f32,
+    style_swatch: (f32, f32),
+    style_name: f32,
+}
+
+fn assets_layout(u: &mut Ui) -> AssetsLayout {
+    let shapes = painted_shapes(u);
+    let (search_text, hint) = text_span(u, &shapes, "Search assets");
+    let field_fill = crate::theme::Tokens::get(&u.ctx).field;
+    let rect_with = |pick: &dyn Fn(egui::Rect) -> bool| {
+        shapes.iter().find_map(|s| match s {
+            egui::Shape::Rect(r) if r.fill == field_fill && pick(r.rect) => Some(r.rect),
+            _ => None,
+        })
+    };
+    let search_field = span(u, rect_with(&|r| r.contains(hint.center())).expect("the search field"));
+    let tile = span(u, rect_with(&|r| r.width() > 40.0 && (r.width() - r.height()).abs() < 0.5).expect("the component's tile"));
+    let folder = crate::live_tests::texts(&shapes).into_iter().find(|(t, _, _)| t.ends_with("Buttons")).expect("the folder heading").0;
+    let (folder_name, folder_rect) = text_span(u, &shapes, &folder);
+    let folder_chevron = marks_at(u, &shapes, folder_rect.center().y, 20.0);
+    let (tile_name, _) = text_span(u, &shapes, "Primary");
+    let (style_name, brand) = text_span(u, &shapes, "Brand");
+    let style_swatch = marks_at(u, &shapes, brand.center().y, 30.0);
+    let libraries = crate::panel_width_tests::control(u, egui::accesskit::Role::Button, "Libraries").expect("the Libraries button");
+    AssetsLayout {
+        search_field,
+        search_text,
+        libraries_button: from_start(u, libraries.x),
+        folder_chevron,
+        folder_name,
+        tile,
+        tile_name,
+        style_swatch,
+        style_name,
+    }
+}
+
+/// The Assets panel mirrors: its rows start at the panel's right end, the search field (its
+/// magnifier and text) reads from the right with the Libraries button at the row's left end,
+/// folder chevrons, thumbnails and style swatches are on the start edge, and each is exactly as
+/// far from it as in an English panel, which is as it was.
+#[test]
+fn the_assets_panel_mirrors_from_its_right_end() {
+    let mut english = assets_ui(false);
+    let ltr = assets_layout(&mut english);
+    // English, from the panel's left edge (its 1 pt border first), as before: the search field
+    // with its magnifier and hint, the Libraries button after it, the folder's chevron and name,
+    // the first tile and its name, the style's swatch and name.
+    let english_layout = AssetsLayout {
+        search_field: (13.0, 194.0),
+        search_text: 37.0,
+        libraries_button: 212.0,
+        folder_chevron: (19.0, 25.0),
+        folder_name: 34.0,
+        tile: (17.0, 115.5),
+        tile_name: 17.0,
+        style_swatch: (16.0, 30.0),
+        style_name: 41.0,
+    };
+    assert_eq!(ltr, english_layout);
+
+    let mut arabic = assets_ui(true);
+    let rtl = assets_layout(&mut arabic);
+    assert_eq!(rtl, ltr, "mirrored, each as far from the right edge as it is from the left in English");
+}
+
+/// Dragging a tile of a mirrored Assets panel onto the canvas places an instance there, as in
+/// English.
+#[test]
+fn a_mirrored_assets_tile_drags_onto_the_canvas() {
+    for mirrored in [false, true] {
+        let mut u = assets_ui(mirrored);
+        let instances = |u: &Ui| u.app.session.doc().unwrap().nodes().filter(|n| matches!(n.kind, figcraft_doc::NodeKind::Instance { .. })).count();
+        let shapes = painted_shapes(&mut u);
+        let (_, name) = text_span(&u, &shapes, "Primary");
+        let tile = name.center() - egui::vec2(0.0, 30.0);
+        let canvas = u.app.canvas.rect.center();
+        drag(&mut u, tile, canvas);
+        assert_eq!(instances(&u), 1, "mirrored: {mirrored}, the drop places an instance");
+    }
+}
+
+/// A row's end buttons go to its left end when mirrored: the "Library updates available"
+/// banner's Update button, and in the libraries view an enabled library's Remove button (and
+/// Back at the header's start), each as far from the panel's start edge as in English.
+#[test]
+fn mirrored_assets_rows_end_on_the_left() {
+    use egui::accesskit::Role;
+    let dir = std::env::temp_dir().join(format!("figcraft-mirror-assets-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Library.figcraft");
+    let mut lib = Session::new();
+    lib.execute("style.create", &json!({"type": "paint", "name": "Brand", "value": [{"type": "solid", "color": "#0000FF"}]})).unwrap();
+    lib.execute("library.publish", &json!({})).unwrap();
+    lib.execute("file.saveAs", &json!({"path": path.to_string_lossy()})).unwrap();
+    // An English and a mirrored file using the library's style, which then gets a newer version.
+    let sessions: Vec<Session> = (0..2)
+        .map(|_| {
+            let mut s = Session::new();
+            let added = s.execute("library.add", &json!({"path": path.to_string_lossy()})).unwrap();
+            let r = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40, "height": 40})).unwrap();
+            s.execute("select.set", &json!({"ids": [r["id"]]})).unwrap();
+            s.execute("library.applyStyle", &json!({"library": added["id"], "style": "Brand"})).unwrap();
+            s
+        })
+        .collect();
+    lib.execute("style.update", &json!({"style": "Brand", "value": "#00FF00"})).unwrap();
+    lib.execute("library.publish", &json!({})).unwrap();
+    lib.execute("file.save", &json!({})).unwrap();
+    let mut placed = Vec::new();
+    for (s, mirrored) in sessions.into_iter().zip([false, true]) {
+        let mut u = Ui::new(s);
+        u.app.ui.left_tab = crate::LeftTab::Assets;
+        u.app.ui.mirrored = mirrored;
+        u.frame(vec![]);
+        let shapes = painted_shapes(&mut u);
+        let (_, update) = text_span(&u, &shapes, "Update");
+        let (title, _) = text_span(&u, &shapes, "Library updates available");
+        let (_, right) = assets_panel(&u);
+        let update_x = from_start(&u, update.center().x);
+        assert_eq!(update.center().x < right - 120.0, mirrored, "mirrored: {mirrored}, Update at the banner's end");
+        u.app.ui.libraries = true;
+        u.frame(vec![]);
+        let back = crate::panel_width_tests::control(&mut u, Role::Button, "Back to assets").expect("Back");
+        let remove = crate::panel_width_tests::control(&mut u, Role::Button, "Remove library from this file").expect("Remove");
+        let shapes = painted_shapes(&mut u);
+        let (heading, _) = text_span(&u, &shapes, "Libraries");
+        placed.push((title, update_x, from_start(&u, back.x), heading, from_start(&u, remove.x)));
+    }
+    assert_eq!(placed[1], placed[0], "mirrored, each as far from the right edge as it is from the left in English");
+    assert!(placed[0].4 > placed[0].2 + 100.0, "Remove at the row's end, Back at the header's start: {:?}", placed[0]);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir(&dir);
+}

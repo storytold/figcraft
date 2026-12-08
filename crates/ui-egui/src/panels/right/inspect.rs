@@ -60,7 +60,11 @@ pub(crate) fn prop_row(app: &mut FigApp, ui: &mut Ui, p: &figcraft_engine::devin
         x += 18.0;
     }
     let value_r = Rect::from_min_max(pos2(x, r.min.y), pos2(right.max(x + 10.0), r.max.y));
-    painter.with_clip_rect(value_r).text(pos2(x, r.center().y), Align2::LEFT_CENTER, &p.value, regular(11.0), t.text);
+    // Numbers read with the UI language's decimal separator; names and text are shown as written,
+    // and a click copies the value as the engine gives it.
+    let shown =
+        if matches!(p.label.as_str(), "Font" | "Style" | "Font style" | "Content") { p.value.clone() } else { crate::i18n::local_numbers(&p.value) };
+    painter.with_clip_rect(value_r).text(pos2(x, r.center().y), Align2::LEFT_CENTER, shown, regular(11.0), t.text);
     if resp.clicked() {
         app.clipboard_set_text(&p.value);
         app.toast(trf("Copied {value}", &[("value", &label.to_lowercase())]));
@@ -182,6 +186,35 @@ fn inspect_assets(app: &mut FigApp, ui: &mut Ui, doc: &Document, assets: &[figcr
 
 /// The Inspect tab (Dev Mode): the handoff status, annotations, properties, assets and code of
 /// the selected layer, or the list of what's ready for dev.
+/// Write layer `id`'s Uno code and the PNG assets it refers to into a folder the user picks
+/// (`inspect.exportUno`); in the browser, which has no folders, as one zip download.
+pub(crate) fn export_uno(app: &mut FigApp, id: NodeId) {
+    let done = |app: &mut FigApp, r: &serde_json::Value| {
+        let files = r["files"].as_array().map_or(0, Vec::len);
+        let skipped = r["skipped"].as_array().map_or(0, Vec::len);
+        app.toast(if skipped > 0 {
+            crate::i18n::trn("{n} assets couldn't be exported", skipped, &[])
+        } else {
+            crate::i18n::trn("Exported {n} files", files, &[])
+        });
+    };
+    if app.services.downloads() {
+        let name = format!("{}.zip", app.session.doc().ok().and_then(|d| d.node(id)).map_or("Uno", |n| n.name.as_str()));
+        let name = figcraft_engine::cmd::file::safe_file_name(&name);
+        if let Some(r) = app.run("inspect.exportUno", serde_json::json!({"id": id, "zip": true}))
+            && app.download(&name, &r)
+        {
+            done(app, &r);
+        }
+        return;
+    }
+    app.pick_folder(tr("Export to folder…"), move |app, dir| {
+        if let Some(r) = app.run("inspect.exportUno", serde_json::json!({"id": id, "dir": dir.to_string_lossy()})) {
+            done(app, &r);
+        }
+    });
+}
+
 pub(super) fn inspect(app: &mut FigApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     let Ok(ds) = app.session.ds() else { return };
@@ -198,11 +231,16 @@ pub(super) fn inspect(app: &mut FigApp, ui: &mut Ui) {
         return;
     };
     // The layer's name on one line: a long one ends with an ellipsis and shows in full on hover (#1650).
+    // Its button copies the layer's link (`figcraft://node/<id>`), which an agent takes as its id.
     let name = doc.node(first).map(|n| n.name.replace(['\r', '\n'], " ")).unwrap_or_default();
-    let shown = widgets::elide_font(ui, &name, ui.available_width() - PAD - widgets::PAD_RIGHT, semibold(11.0));
-    let (_, header) = widgets::section_header_resp(ui, &shown, &[], false);
+    let copy_link = crate::i18n::command("edit.copyLink", "Copy link to selection");
+    let shown = widgets::elide_font(ui, &name, ui.available_width() - PAD - widgets::PAD_RIGHT - 28.0, semibold(11.0));
+    let (clicked, header) = widgets::section_header_resp(ui, &shown, &[(Icon::Link, &copy_link)], false);
     if shown != name {
         header.on_hover_text(name);
+    }
+    if clicked.is_some() {
+        crate::menus::copy_link(app, first);
     }
     crate::dev_mode::status(app, ui, &doc, &sel);
     crate::dev_mode::annotations_section(app, ui, &doc, first);
@@ -261,6 +299,8 @@ pub(super) fn inspect(app: &mut FigApp, ui: &mut Ui) {
             });
         }
     });
+    // A component tried with other values isn't what the folder export writes.
+    let exportable = lang == CodeLang::Uno && played.is_none();
     let code = played.unwrap_or_else(|| crate::dev_mode::code(app, ui, first, lang));
     let code = if rem { figcraft_engine::codegen::px_to_rem(&code, 16.0) } else { code };
     egui::Frame::NONE
@@ -273,12 +313,20 @@ pub(super) fn inspect(app: &mut FigApp, ui: &mut Ui) {
         });
     ui.add_space(8.0);
     let mut copy_clicked = copy;
+    let mut export_clicked = false;
     row(ui, 32.0, |ui| {
         copy_clicked |= ui.button(trf("Copy {value}", &[("value", &lang.label())])).clicked();
+        // Uno code refers to PNG assets: the folder export writes them beside it.
+        if exportable {
+            export_clicked = ui.button(tr("Export to folder…")).clicked();
+        }
     });
     if copy_clicked {
         app.clipboard_set_text(&code);
         app.toast(trf("Copied {value}", &[("value", &lang.label())]));
+    }
+    if export_clicked {
+        export_uno(app, first);
     }
     crate::dev_mode::connect_section(app, ui, &doc, first, lang);
     crate::dev_mode::plugins_section(app, ui);

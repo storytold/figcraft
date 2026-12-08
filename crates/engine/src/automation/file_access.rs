@@ -125,7 +125,8 @@ impl Roots {
 
 /// The `agent_folders` answer (`agent.folders`) for requests confined to `roots`: the suite's
 /// `{read_folder, write_folder}` (`null` for a direction they may not use) with `confined`
-/// (`false`: not confined, as on the `--control` channel of an app started without roots).
+/// (`false`: not confined, as on the `--control` channel of an app started without roots) and
+/// `roots`, every folder they may read and write ([`Roots::to_json`], `null` when not confined).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn folders_answer(roots: Option<&Roots>) -> serde_json::Value {
     let mut folders = craft_control::agents::AgentFolders::default();
@@ -136,7 +137,79 @@ pub fn folders_answer(roots: Option<&Roots>) -> serde_json::Value {
     }
     let mut answer = craft_control::agents::folders_answer(&folders);
     answer["confined"] = serde_json::json!(roots.is_some());
+    answer["roots"] = roots.map_or(serde_json::Value::Null, Roots::to_json);
     answer
+}
+
+/// The key under which `figcraft-cli mcp` sends the open window the roots it was given, with the
+/// request's own parameters under [`WITHIN_PARAMS`]: only `method` and `params` reach the window's
+/// agents forwarder, which takes them apart again ([`unwrap_within`]).
+pub const WITHIN: &str = "automationWithin";
+/// The request's own parameters beside [`WITHIN`].
+pub const WITHIN_PARAMS: &str = "automationParams";
+/// What `figcraft-cli mcp` asks the open window right after signing in, before it sends a call
+/// with its roots ([`wrap_within`]): only a window whose agents forwarder checks them
+/// ([`lies_within`]) answers `{"within": true}`. An older one doesn't know the request, and gets no
+/// call, as it would run the wrapped parameters as they are and confine nothing to the roots.
+pub const WITHIN_PROBE: &str = "agent.within";
+
+/// `params` sent with `within` (a [`Roots::to_json`]): the window runs the request only while the
+/// folders it confines the request to lie inside them ([`lies_within`]).
+pub fn wrap_within(params: serde_json::Value, within: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({ WITHIN: within, WITHIN_PARAMS: params })
+}
+
+/// `params` as [`wrap_within`] sent them, and the roots they came with; anything else as it is.
+pub fn unwrap_within(params: serde_json::Value) -> (serde_json::Value, Option<serde_json::Value>) {
+    match params {
+        serde_json::Value::Object(mut fields) if fields.len() == 2 && fields.contains_key(WITHIN) && fields.contains_key(WITHIN_PARAMS) => {
+            let within = fields.remove(WITHIN);
+            (fields.remove(WITHIN_PARAMS).unwrap_or_default(), within)
+        }
+        other => (other, None),
+    }
+}
+
+/// Whether a request confined to `roots` (`None`: not confined) stays inside `within`, the roots
+/// the sender was given ([`wrap_within`]): every folder it may read inside one `within` may read,
+/// every folder it may write inside one `within` may write. Checked with the very roots the request
+/// then runs under, so nothing can change them between the check and the run (rule 18). The folders
+/// in `within` come with the request, so they are compared by name and never looked up on disk
+/// (a lookup of a network path would contact that computer, #1094): each must be absolute, without
+/// `.` or `..`, as the sender's own resolved roots are, and anything else is refused.
+pub fn lies_within(roots: Option<&Roots>, within: &serde_json::Value) -> std::result::Result<(), String> {
+    let refuse = |why: String| Err(format!("this request may reach files outside the folders `figcraft-cli mcp` was given: {why}"));
+    let Some(roots) = roots else {
+        return refuse("the window doesn't confine it to any folder".into());
+    };
+    let list = |key: &str| -> Option<Vec<String>> { within.get(key)?.as_array()?.iter().map(|p| p.as_str().map(str::to_string)).collect() };
+    let (Some(read), Some(write)) = (list("read"), list("write")) else {
+        return refuse(format!("no folders came with it ({within})"));
+    };
+    let named = |dirs: Vec<String>| -> std::result::Result<Vec<PathBuf>, String> {
+        dirs.into_iter()
+            .map(|d| {
+                let path = PathBuf::from(&d);
+                let plain = path.is_absolute() && path.components().all(|c| !matches!(c, Component::CurDir | Component::ParentDir));
+                if plain { Ok(path) } else { Err(format!("{d}: not an absolute folder")) }
+            })
+            .collect()
+    };
+    let (given_read, given_write) = match (named(read), named(write)) {
+        (Ok(read), Ok(write)) => (read, write),
+        (Err(e), _) | (_, Err(e)) => return refuse(e),
+    };
+    let given_any = [given_read.as_slice(), given_write.as_slice()].concat();
+    let inside = |folder: &Path, given: &[PathBuf]| given.iter().any(|g| Path::new(&shown(folder)).starts_with(g));
+    let reads = roots.read.iter().chain(&roots.write).all(|f| inside(f, &given_any));
+    let writes = roots.write.iter().all(|f| inside(f, &given_write));
+    if reads && writes {
+        return Ok(());
+    }
+    refuse(format!(
+        "the window's folders are {}, those it was given {within}; give it automation roots that hold FigCraft's agent folders (Preferences › AI agents), or the roots FigCraft was started with",
+        roots.to_json()
+    ))
 }
 
 /// `path` as a refusal names it. A relative path also says what it was taken as: it is made absolute
@@ -443,7 +516,7 @@ fn plain_name(name: &OsStr) -> std::result::Result<(), String> {
 /// Whether Windows opens a device for file or folder name `n`: `CON`, `PRN`, `AUX`, `NUL`,
 /// `CONIN$`, `CONOUT$`, `COM1`…`COM9` and `LPT1`…`LPT9` (also with `¹`, `²` or `³`), in any case,
 /// and with anything after a dot or a colon or trailing spaces (`nul.txt`, `COM1 .png`, `con:x`).
-fn device_name(n: &str) -> bool {
+pub(crate) fn device_name(n: &str) -> bool {
     let stem = n.split(['.', ':']).next().unwrap_or_default().trim_end().to_ascii_uppercase();
     matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
         || ((stem.starts_with("COM") || stem.starts_with("LPT"))
@@ -492,6 +565,45 @@ fn scoped<R>(roots: Option<Arc<Roots>>, f: impl FnOnce() -> R) -> R {
 /// The roots this thread's file access is confined to now, if any.
 pub fn current() -> Option<Arc<Roots>> {
     ROOTS.with(|r| r.borrow().clone())
+}
+
+thread_local! {
+    static AUTOMATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BY_PERSON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with the thread-local `flag` set, putting the outer value back, also when `f` panics.
+fn with_flag<R>(flag: &'static std::thread::LocalKey<std::cell::Cell<bool>>, f: impl FnOnce() -> R) -> R {
+    struct Restore(&'static std::thread::LocalKey<std::cell::Cell<bool>>, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            self.0.with(|a| a.set(self.1));
+        }
+    }
+    let _restore = Restore(flag, flag.with(|a| a.replace(true)));
+    f()
+}
+
+/// Run `f` as a request from outside the person's own hands: the control channel (`--control`,
+/// `--attach`), an agent in the open window, the in-app agent. What only the person may choose
+/// ([`automated`]) is refused inside it, with or without automation roots, also within
+/// [`by_person`].
+pub fn from_automation<R>(f: impl FnOnce() -> R) -> R {
+    with_flag(&AUTOMATED, f)
+}
+
+/// Run `f` as the person's own input in the window (their pointer and keys), which a window
+/// started with automation roots confines too: there the roots alone don't make it automation, so
+/// the person still changes what only they may choose. [`from_automation`] inside it still counts.
+pub fn by_person<R>(f: impl FnOnce() -> R) -> R {
+    with_flag(&BY_PERSON, f)
+}
+
+/// Whether this thread runs a request from automation now ([`from_automation`]) or confined to
+/// automation roots outside the person's own input ([`by_person`]): then nothing may grant agents
+/// more, such as letting them into the window.
+pub fn automated() -> bool {
+    AUTOMATED.with(std::cell::Cell::get) || (current().is_some() && !BY_PERSON.with(std::cell::Cell::get))
 }
 
 /// Why this thread's work may not reach the network now, if it may not (#1095): the automation
