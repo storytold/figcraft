@@ -23,7 +23,7 @@ pub(super) fn remember_closed(s: &mut Session, path: String) {
 /// the view it was left at (`file.open` restores them). Confined to automation roots, files outside
 /// them are neither opened nor named, and stay on the list.
 pub(super) fn reopen_closed(s: &mut Session, _: &Value) -> Result<Value> {
-    use crate::file_access::{Access, allowed, exists, same_file};
+    use crate::file_access::{Access, allowed, is_gone, same_file};
     const CMD: &str = "file.reopenClosed";
     let mut outside = Vec::new();
     let mut next = None;
@@ -38,10 +38,11 @@ pub(super) fn reopen_closed(s: &mut Session, _: &Value) -> Result<Value> {
     }
     s.closed_tabs.extend(outside.into_iter().rev());
     let path = next.ok_or_else(|| EngineError::Disabled(CMD.into(), "no closed tab to reopen".into()))?;
-    if !exists(&path) {
+    if is_gone(&path) {
         return Err(bad(CMD, format!("{path} no longer exists")));
     }
-    // A file there that can't be read now (locked, damaged, too large) stays on the list, to try again.
+    // A file that can't be reached or read now (no permission, locked, damaged, too large) stays on
+    // the list, to try again.
     let opened = open(s, &json!({"path": path}));
     if opened.is_err() {
         s.closed_tabs.push(path);

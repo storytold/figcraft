@@ -121,3 +121,15 @@ fn a_file_that_cannot_be_read_now_can_be_reopened_once_it_can() {
     ex(&mut s, "file.reopenClosed", json!({}));
     assert_eq!(front(&s), Some(a), "still on the list, and it opens once it can be read");
 }
+
+/// Only a file the file system says isn't there is dropped: one it can't even look at (here a path
+/// it refuses outright, standing in for no permission or a drive not ready) stays on the list.
+#[test]
+fn a_file_that_cannot_be_looked_at_now_stays_on_the_list() {
+    let mut s = Session::empty();
+    let odd = "unreachable\0now.figcraft".to_string();
+    s.closed_tabs.push(odd.clone());
+    let e = s.execute("file.reopenClosed", &json!({})).unwrap_err().to_string();
+    assert!(!e.contains("no longer exists"), "{e}");
+    assert_eq!(s.closed_tabs, vec![odd], "kept, to try again");
+}
