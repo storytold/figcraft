@@ -61,6 +61,22 @@ fn a_shader_on_another_variant_alone_is_said_to_be_left_out() {
 }
 
 #[test]
+fn a_shader_on_a_layer_only_another_variant_has_is_said_to_be_left_out() {
+    // Hover gains a "Glow" layer of its own, shaded: no default class matches it, and the note
+    // still names the variant and the layer.
+    let mut s = Session::new();
+    let (set, _, hover) = button_set(&mut s);
+    let glow = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20, "parent": hover, "props": {"name": "Glow"}})));
+    ex(&mut s, "effect.add", json!({"ids": [glow], "type": "shader"}));
+    for lang in ["react", "vue", "leptos"] {
+        let code = code(&mut s, set, lang);
+        let note = code.find("Shader effect left out").unwrap_or_else(|| panic!("{lang}:\n{code}"));
+        let sel = code[..note].rfind("/* .").unwrap_or_else(|| panic!("{lang}:\n{code}"));
+        assert!(code[sel..note].contains("Hover") && code[sel..note].contains("Glow"), "{lang}:\n{code}");
+    }
+}
+
+#[test]
 fn strict_mode_reserved_words_are_not_parameter_names() {
     let mut s = Session::new();
     let (c, title, _) = card(&mut s);

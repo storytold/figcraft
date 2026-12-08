@@ -936,8 +936,12 @@ fn web(doc: &Document, c: &Component, lang: CodeLang) -> (String, String, String
         // What CSS can't draw in this variant and not in the default one is said too: it may be
         // the only difference, with no declaration to show it.
         for (path, note) in notes.iter().filter(|n| !m.left_out.contains(n)) {
-            let Some((_, class, _)) = m.rules.iter().find(|(p, _, _)| p == path) else { continue };
-            let sel = if path.is_empty() { format!(".{root_class}{attrs}") } else { format!(".{root_class}{attrs} .{class}") };
+            let sel = match m.rules.iter().find(|(p, _, _)| p == path) {
+                _ if path.is_empty() => format!(".{root_class}{attrs}"),
+                Some((_, class, _)) => format!(".{root_class}{attrs} .{class}"),
+                // A layer only this variant has: no class to name, so its place in the tree.
+                None => format!(".{root_class}{attrs}, layer {}", path.replace("*/", "* /")),
+            };
             variant_rules.push_str(&format!("/* {sel}: */\n{note}"));
         }
         for (path, _, decls) in rules {
