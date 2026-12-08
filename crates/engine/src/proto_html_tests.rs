@@ -550,7 +550,7 @@ fn a_vertically_scrolling_frame_scrolls_in_a_box_with_its_links() {
     // The link sits in the content, at its place in it, so it scrolls with the image.
     let link = &feed[feed.find("<a href=\"#s1\"").unwrap()..];
     assert!(link.contains("left:10.000%;top:83.333%;width:20.000%;height:10.000%"), "{link}");
-    assert!(feed.find("<a ").unwrap() > feed.find("class=\"c\"").unwrap() && feed.ends_with("</a></div></div>"), "{feed}");
+    assert!(feed.find("<a ").unwrap() > feed.find("class=\"c\"").unwrap() && feed.contains("</a></div></div><div class=\"f m\">"), "{feed}");
     // Transitions move the scroll container, keeping its scroll position.
     let push = class_of(feed, "t").unwrap();
     assert!(style(&html).contains(&format!("{push} .out .m{{transform:translate(-100%,0%)}}")), "{}", style(&html));
@@ -558,8 +558,94 @@ fn a_vertically_scrolling_frame_scrolls_in_a_box_with_its_links() {
     assert!(!style(&html).contains("scrollbar"), "the browser's scrollbars stay: {}", style(&html));
     assert!(screen(&html, 1).contains("<img alt=\"Frame") && screen(&html, 1).contains("\" class=\"m\">"), "{}", screen(&html, 1));
     let warnings = r["warnings"].to_string();
-    assert!(warnings.contains("fixed and sticky layers"), "{warnings}");
-    assert!(!warnings.contains("scrolling"), "{warnings}");
+    assert!(!warnings.contains("fixed and sticky") && !warnings.contains("scrolling"), "{warnings}");
+}
+
+/// The pixel at `(x, y)` of the `n`th embedded image in `html`.
+fn pixel(html: &str, n: usize, x: u32, y: u32) -> [u8; 4] {
+    let key = "src=\"data:image/png;base64,";
+    let at = html.match_indices(key).nth(n).unwrap().0 + key.len();
+    let png = base64::engine::general_purpose::STANDARD.decode(&html[at..at + html[at..].find('"').unwrap()]).unwrap();
+    image::load_from_memory(&png).unwrap().to_rgba8().get_pixel(x, y).0
+}
+
+#[test]
+fn fixed_and_sticky_layers_are_images_of_their_own_over_the_scrolling_box() {
+    let mut s = Session::new();
+    let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100, "name": "Feed"})));
+    let b = idv(&ex(&mut s, "frame.create", json!({"x": 200, "y": 0, "width": 100, "height": 100})));
+    ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 300, "parent": a, "props": {"fill": "#ffffff"}}));
+    let row = idv(&ex(
+        &mut s,
+        "shape.rectangle",
+        json!({"x": 0, "y": 40, "width": 100, "height": 20, "parent": a, "props": {"name": "Row", "fill": "#00ff00"}}),
+    ));
+    let header = idv(&ex(
+        &mut s,
+        "shape.rectangle",
+        json!({"x": 0, "y": 0, "width": 100, "height": 10, "parent": a, "props": {"name": "Header", "fill": "#ff0000"}}),
+    ));
+    ex(&mut s, "node.set", json!({"ids": [header], "props": {"scrollPosition": "fixed"}}));
+    ex(&mut s, "node.set", json!({"ids": [row], "props": {"scrollPosition": "sticky"}}));
+    ex(&mut s, "node.set", json!({"ids": [a], "props": {"overflow": "vertical"}}));
+    for id in [header, row] {
+        ex(&mut s, "proto.interaction.add", json!({"id": id, "dest": b}));
+    }
+    let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
+    assert!(!r["warnings"].to_string().contains("fixed and sticky"), "{}", r["warnings"]);
+    let html = html_of(&r);
+    let feed = screen(&html, 0);
+
+    // The sticky row sits in the content, in a box reaching from its place to the content's end,
+    // and sticks to the top of the scrolling box; its link goes with it.
+    let content = &feed[feed.find("<div class=\"c\"").unwrap()..feed.find("</div></div><div class=\"f m\">").unwrap()];
+    let sticky = &content[content.find("<div class=\"k\"").expect(feed)..];
+    assert!(
+        sticky.starts_with("<div class=\"k\" style=\"left:0%;top:13.333%;width:100%;bottom:0\"><div style=\"top:0;width:100%;aspect-ratio:100.00/20.00\"><img alt=\"Row\""),
+        "{sticky}"
+    );
+    assert!(
+        sticky.contains("<a href=\"#s1\" aria-label=\"Row\" style=\"left:0.000%;top:0.000%;width:100.000%;height:100.000%\"></a></div></div>"),
+        "{sticky}"
+    );
+    // The fixed header is over the box, outside what scrolls, at its place on the screen.
+    let fixed = &feed[feed.find("<div class=\"f m\">").unwrap()..];
+    assert!(
+        fixed.starts_with("<div class=\"f m\"><div style=\"left:0.000%;top:0.000%;width:100.000%;height:10.000%\"><img alt=\"Header\""),
+        "{fixed}"
+    );
+    assert!(
+        fixed.contains("<a href=\"#s1\" aria-label=\"Header\" style=\"left:0.000%;top:0.000%;width:100.000%;height:100.000%\"></a></div></div>"),
+        "{fixed}"
+    );
+    assert_eq!(feed.matches("<a href=\"#s1\"").count(), 2, "each link once: {feed}");
+    // Fixed layers draw above sticky ones, both above the content; their links come later, so the
+    // pointer finds them first.
+    assert!(feed.find("<img alt=\"Feed\"").unwrap() < feed.find("<img alt=\"Row\"").unwrap());
+    assert!(feed.find("<img alt=\"Row\"").unwrap() < feed.find("<img alt=\"Header\"").unwrap());
+    let css = style(&html);
+    assert!(css.contains(".k>div{position:sticky}") && css.contains(".f{inset:0;overflow:hidden}"), "{css}");
+
+    // The content is drawn without them, so they don't show twice; each layer is its own image.
+    // At 2x: the content is 200 by 600 pixels.
+    let at = html.find("<section id=\"s0\"").unwrap();
+    let before = html[..at].matches("src=\"data:image/png;base64,").count();
+    assert_eq!(pixel(&html, before, 50, 5), [255, 255, 255, 255], "no header in the content");
+    assert_eq!(pixel(&html, before, 50, 100), [255, 255, 255, 255], "no row in the content");
+    assert_eq!(pixel(&html, before + 1, 50, 10), [0, 255, 0, 255], "the row's image");
+    assert_eq!(pixel(&html, before + 2, 50, 5), [255, 0, 0, 255], "the header's image");
+}
+
+#[test]
+fn a_fixed_bar_keeps_to_the_bottom_of_the_devices_screen() {
+    let mut s = Session::new();
+    let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 393, "height": 1704})));
+    let bar = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 1644, "width": 393, "height": 60, "parent": a, "props": {"name": "Tab bar"}})));
+    ex(&mut s, "node.set", json!({"ids": [bar], "props": {"scrollPosition": "fixed", "constraints": {"vertical": "bottom"}}}));
+    ex(&mut s, "proto.settings", json!({"device": "iPhone 16"}));
+    let feed = screen(&html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({}))), 0).to_string();
+    // 852 high: the bar's top is 60 above the screen's bottom.
+    assert!(feed.contains("<div class=\"f m\"><div style=\"left:0.000%;top:92.958%;width:100.000%;height:7.042%\"><img alt=\"Tab bar\""), "{feed}");
 }
 
 #[test]
