@@ -385,12 +385,25 @@ fn a_grid_cell_larger_than_a_new_shape_never_leaves_it_without_a_size() {
         assert_eq!(near(b.x0, 0.0), x_after, "the cell lies the way the pointer went: {b:?}");
     }
 
-    // A short line keeps a length along the way it was dragged.
-    let mut s = session();
-    ex(&mut s, "tool.line", json!({}));
-    drag(&mut s, (10.0, 10.0), (70.0, 15.0));
-    let b = drawn(&s);
-    assert!(near(b.width(), 256.0) && near(b.height(), 0.0), "a short line takes one cell across: {b:?}");
+    // A straight horizontal or vertical drag: the side the pointer didn't move along gets a cell
+    // too (right or down), so the shape is never zero wide or tall.
+    for (to, up) in [((60.0, 10.0), false), ((10.0, -40.0), true)] {
+        let mut s = session();
+        ex(&mut s, "tool.rectangle", json!({}));
+        drag(&mut s, (10.0, 10.0), to);
+        let b = drawn(&s);
+        assert!(near(b.width(), 256.0) && near(b.height(), 256.0), "a straight drag to {to:?} makes one cell: {b:?}");
+        assert!(near(b.x0, 0.0) && near(b.y0, if up { -256.0 } else { 0.0 }), "the cell lies the way the pointer went: {b:?}");
+    }
+
+    // A short line keeps a length along the way it was dragged, and stays flat.
+    for to in [(70.0, 15.0), (70.0, 10.0)] {
+        let mut s = session();
+        ex(&mut s, "tool.line", json!({}));
+        drag(&mut s, (10.0, 10.0), to);
+        let b = drawn(&s);
+        assert!(near(b.width(), 256.0) && near(b.height(), 0.0), "a short line to {to:?} takes one cell across: {b:?}");
+    }
 }
 
 #[test]

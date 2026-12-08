@@ -312,19 +312,20 @@ impl Session {
 
 /// The far corner of a shape drawn from `a` to `b` (both snapped), where the pointer moved by
 /// `dragged` from where it was pressed. A pixel grid cell (`grid`) larger than a pixel can put both
-/// corners on the same grid line although the pointer moved: that side then takes one cell, in the
-/// direction dragged, so the shape never ends up zero in size. A line (`line`) only needs a length,
-/// so it gets a cell along the way it was dragged further only when both its ends meet.
+/// corners on the same grid line: that side then takes one cell, in the direction dragged (right
+/// or down when the pointer didn't move that way, as in a straight horizontal or vertical drag), so
+/// the shape never ends up zero in width or height. A line (`line`) only needs a length, so it gets
+/// a cell along the way it was dragged further only when both its ends meet after the pointer
+/// moved.
 pub(crate) fn keep_size(a: Point, b: Point, dragged: Vec2, grid: Option<f64>, line: bool) -> Point {
     let Some(k) = grid.filter(|k| k.is_finite() && *k > 1.0) else { return b };
     let cell = |v: f64| if v < 0.0 { -k } else { k };
-    let collapsed = |b: f64, a: f64, d: f64| (b - a).abs() < 1e-9 && d.abs() > 1e-9;
-    let (cx, cy) = (collapsed(b.x, a.x, dragged.x), collapsed(b.y, a.y, dragged.y));
+    let met = |b: f64, a: f64| (b - a).abs() < 1e-9;
     if line {
-        if (b - a).hypot() > 1e-9 || !(cx || cy) {
+        if (b - a).hypot() > 1e-9 || dragged.hypot() <= 1e-9 {
             return b;
         }
         return if dragged.x.abs() >= dragged.y.abs() { Point::new(a.x + cell(dragged.x), b.y) } else { Point::new(b.x, a.y + cell(dragged.y)) };
     }
-    Point::new(if cx { a.x + cell(dragged.x) } else { b.x }, if cy { a.y + cell(dragged.y) } else { b.y })
+    Point::new(if met(b.x, a.x) { a.x + cell(dragged.x) } else { b.x }, if met(b.y, a.y) { a.y + cell(dragged.y) } else { b.y })
 }
