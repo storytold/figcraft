@@ -323,10 +323,12 @@ fn form(ui: &mut Ui, f: &mut Form, submit: &str, indent: f32) -> Option<Action> 
     let field = |ui: &mut Ui, add: &mut dyn FnMut(&mut Ui) -> egui::Response| {
         egui::Frame::NONE.fill(t.field).corner_radius(CornerRadius::same(5)).inner_margin(egui::Margin::symmetric(8, 5)).show(ui, add).inner
     };
-    start_row(ui, |ui| {
-        ui.add_space(indent);
+    // Mirrored, the indent is on the right and the 16 pt end margin on the left.
+    let (left, right) = if rtl(ui) { (16.0, indent) } else { (indent, 16.0) };
+    ui.horizontal(|ui| {
+        ui.add_space(left);
         ui.vertical(|ui| {
-            ui.set_width(ui.available_width() - 16.0);
+            ui.set_width(ui.available_width() - right);
             let w = ui.available_width() - 16.0;
             let hint = if f.branch { tr("Branch name") } else { tr("Title") };
             let title = field(ui, &mut |ui| {
@@ -596,14 +598,19 @@ fn inline_row(ui: &mut Ui, last: bool, add: impl FnOnce(&mut Ui) -> Option<Actio
 fn confirm_row(ui: &mut Ui, row: &Row) -> Option<Action> {
     let t = Tokens::get(ui.ctx());
     let mut out = None;
-    let (left, right) = if rtl(ui) { (16, TEXT_X as i8) } else { (TEXT_X as i8, 16) };
+    let rtl = rtl(ui);
+    let (left, right) = if rtl { (16, TEXT_X as i8) } else { (TEXT_X as i8, 16) };
     egui::Frame::NONE.inner_margin(egui::Margin { left, right, top: 4, bottom: 0 }).show(ui, |ui| {
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(trf("Delete “{name}”? This can't be undone.", &[("name", &row.name)])).font(regular(11.0)).color(t.text),
+        // Mirrored, the question's lines end at the right, where the row starts.
+        let align = if rtl { egui::Align::Max } else { egui::Align::Min };
+        ui.with_layout(egui::Layout::top_down(align), |ui| {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(trf("Delete “{name}”? This can't be undone.", &[("name", &row.name)])).font(regular(11.0)).color(t.text),
+                )
+                .wrap(),
             )
-            .wrap(),
-        );
+        });
         ui.add_space(8.0);
         out = buttons(ui, tr("Delete"), true).map(|delete| if delete { Action::Delete(row.id.clone()) } else { Action::CancelDelete });
     });

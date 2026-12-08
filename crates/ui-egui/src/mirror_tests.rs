@@ -341,11 +341,15 @@ fn text_span(u: &Ui, shapes: &[egui::Shape], s: &str) -> (f32, egui::Rect) {
 }
 
 /// Where the first text `pick` accepts (given its text and rectangle) starts, measured from the
-/// left panel's start edge, and its rectangle; `s` names it when there is none.
+/// left panel's start edge, and its rectangle; `s` names it when there is none. The rectangle is
+/// where the text shows, also for a right-aligned wrapped label, which hangs left of its position.
 fn text_where(u: &Ui, shapes: &[egui::Shape], s: &str, pick: impl Fn(&str, egui::Rect) -> bool) -> (f32, egui::Rect) {
-    let r = crate::live_tests::texts(shapes)
-        .into_iter()
-        .map(|(t, p, size)| (t, egui::Rect::from_min_size(p, size)))
+    let r = shapes
+        .iter()
+        .filter_map(|s| match s {
+            egui::Shape::Text(t) => Some((t.galley.text(), t.galley.rect.translate(t.pos.to_vec2()))),
+            _ => None,
+        })
         .find(|(t, r)| pick(t, *r))
         .unwrap_or_else(|| panic!("no text {s:?} in the panel"))
         .1;
@@ -600,4 +604,59 @@ fn the_version_history_mirrors_from_its_right_end() {
         placed.push(layout);
     }
     assert_eq!(placed[1], placed[0], "mirrored, each as far from the right edge as it is from the left in English");
+}
+
+/// Where the version history's forms, buttons and folded lines are, each measured from the panel's
+/// start edge: the empty history's note, the folded autosaves' line, the save form's Save and
+/// Cancel, the delete confirmation's text, Delete and Cancel, and the new branch form's Create.
+fn version_forms_layout(mirrored: bool) -> Vec<f32> {
+    use egui::accesskit::Role;
+    let button = |u: &mut Ui, label: &str| {
+        let at = crate::panel_width_tests::control(u, Role::Button, label).unwrap_or_else(|| panic!("no {label} button"));
+        from_start(u, at.x)
+    };
+    let mut s = Session::new();
+    let mut u = Ui::new(Session::new());
+    crate::versions::open(&mut u.app);
+    u.app.ui.mirrored = mirrored;
+    u.frame(vec![]);
+    let shapes = painted_shapes(&mut u);
+    let mut placed = vec![history_text(&u, &shapes, "No saved versions").0];
+
+    // Two autosaves, folded into one line, under a named version.
+    for x in [0, 100] {
+        s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 40, "height": 40})).unwrap();
+        s.execute("version.autosave", &json!({})).unwrap();
+    }
+    let v = s.execute("file.saveVersion", &json!({"name": "Kickoff"})).unwrap()["id"].as_str().unwrap().to_string();
+    u = Ui::new(s);
+    crate::versions::open(&mut u.app);
+    u.app.ui.mirrored = mirrored;
+    u.frame(vec![]);
+    let shapes = painted_shapes(&mut u);
+    placed.push(history_text(&u, &shapes, "2 autosave versions").0);
+
+    crate::versions::start_save(&mut u.app);
+    placed.extend([button(&mut u, "Save"), button(&mut u, "Cancel")]);
+
+    u.app.ui.versions.form = None;
+    u.app.ui.versions.confirm_delete = Some(v);
+    let shapes = painted_shapes(&mut u);
+    placed.extend([history_text(&u, &shapes, "Delete “Kickoff”").0, button(&mut u, "Delete"), button(&mut u, "Cancel")]);
+
+    crate::versions::start_branch(&mut u.app);
+    placed.push(button(&mut u, "Create"));
+    placed
+}
+
+/// The version history's forms mirror with its rows: the empty history's note and the folded
+/// autosaves start at the panel's right end, and the forms' buttons are at their rows' left end,
+/// each as far from the right edge as in English.
+#[test]
+fn the_version_history_forms_mirror_from_its_right_end() {
+    let (ltr, rtl) = (version_forms_layout(false), version_forms_layout(true));
+    assert!(ltr[2] > ltr[3], "the primary button at the row's end, Cancel before it: {ltr:?}");
+    for (a, b) in ltr.iter().zip(&rtl) {
+        assert!((a - b).abs() < 1.0, "mirrored, each as far from the right edge as from the left in English: {ltr:?}, {rtl:?}");
+    }
 }
