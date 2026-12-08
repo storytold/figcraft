@@ -2498,6 +2498,8 @@ name = "English"
 "Shortcuts loaded; {n} entries were left out (listed in the notifications)" = { one = "Shortcuts loaded; {n} entry was left out (listed in the notifications)", other = "Shortcuts loaded; {n} entries were left out (listed in the notifications)" }
 "Left out of the shortcuts loaded: {warning}" = "Left out of the shortcuts loaded: {warning}"
 "{name} is too large to be a shortcuts file." = "{name} is too large to be a shortcuts file."
+"{name} is too large to be a variables file (over 256 MB)." = "{name} is too large to be a variables file (over 256 MB)."
+"{name} is not a variables JSON or design tokens file." = "{name} is not a variables JSON or design tokens file."
 "That key can't be a shortcut." = "That key can't be a shortcut."
 "Without Cmd, Ctrl or Alt that key stays with the canvas." = "Without Cmd, Ctrl or Alt that key stays with the canvas."
 "{key} is the shortcut of {commands}." = "{key} is the shortcut of {commands}."
