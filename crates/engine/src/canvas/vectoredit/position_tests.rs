@@ -216,6 +216,11 @@ fn only_another_layers_points_are_still_set() {
     let (a, b) = two_layers(&mut s);
     ex(&mut s, "vector.edit.select", json!({"id": a, "vertices": []}));
     ex(&mut s, "vector.edit.select", json!({"id": b, "vertices": [1], "add": true}));
+    // Make a active again, keeping b's selection: only the layer that isn't active has points.
+    ex(&mut s, "vector.edit.select", json!({"id": a, "add": true}));
+    let ve = s.ds().unwrap().vector_edit.clone().unwrap();
+    assert!(ve.id == a && ve.vertices.is_empty() && ve.segments.is_empty(), "a is active with nothing selected");
+    assert_eq!(parent_xy(&s), vec![(400.0, 90.0)], "b's point is read");
     ex(&mut s, "vector.edit.position", json!({"y": 70}));
     assert!(near(xs(&s, b)[1].1, 70.0));
     assert_eq!(xs(&s, a), vec![(0.0, 50.0), (100.0, 80.0)]);
@@ -225,6 +230,9 @@ fn only_another_layers_points_are_still_set() {
 fn a_value_refused_in_one_layer_changes_no_layer() {
     let mut s = Session::new();
     let (a, b) = two_layers(&mut s);
+    // Make a active (keeping both selections) so its valid point is worked out before b's.
+    ex(&mut s, "vector.edit.select", json!({"id": a, "add": true}));
+    assert_eq!(s.ds().unwrap().vector_edit.as_ref().unwrap().id, a);
     let (ba, bb, steps) = (xs(&s, a), xs(&s, b), undo_steps(&s));
     // Layer b's x of 300 overflows; layer a's 0 alone would not.
     assert!(s.execute("vector.edit.position", &json!({"x": {"mul": 1e308}})).is_err());

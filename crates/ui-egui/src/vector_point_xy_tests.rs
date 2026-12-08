@@ -120,6 +120,10 @@ fn the_fields_show_when_only_another_edited_layer_has_points_selected() {
     let (mut u, a, b) = two_layers();
     u.app.session.execute("vector.edit.select", &json!({"id": a, "vertices": []})).unwrap();
     u.app.session.execute("vector.edit.select", &json!({"id": b, "vertices": [1], "add": true})).unwrap();
+    // Make a active again, keeping b's selection: only the layer that isn't active has points.
+    u.app.session.execute("vector.edit.select", &json!({"id": a, "add": true})).unwrap();
+    let ve = u.app.session.ds().unwrap().vector_edit.clone().unwrap();
+    assert!(ve.id == a && ve.vertices.is_empty() && ve.segments.is_empty(), "a is active with nothing selected");
     assert_eq!(field(&mut u, "X").1, "400");
     assert_eq!(field(&mut u, "Y").1, "90");
     type_into(&mut u, "Y", "70", Key::Enter);
