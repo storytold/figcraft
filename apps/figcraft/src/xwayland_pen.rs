@@ -367,12 +367,24 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn shift_is_read_from_the_pointers_modifier_state() -> std::io::Result<()> {
-        use x11rb_protocol::protocol::xproto::{KeyButMask, QueryPointerReply};
+    /// A `QueryPointer` reply as the server sends it: x11rb-protocol serializes its fields only
+    /// (28 bytes), and the wire reply is padded to an X reply's 32.
+    fn query_pointer_reply(mask: x11rb_protocol::protocol::xproto::KeyButMask) -> Vec<u8> {
+        use x11rb_protocol::protocol::xproto::QueryPointerReply;
         use x11rb_protocol::x11_utils::Serialize as _;
 
-        let reply = |mask: KeyButMask| QueryPointerReply { same_screen: true, sequence: 1, mask, ..Default::default() }.serialize().to_vec();
+        const REPLY_BYTES: usize = 32;
+        let mut reply = QueryPointerReply { same_screen: true, sequence: 1, mask, ..Default::default() }.serialize().to_vec();
+        reply.resize(REPLY_BYTES.max(reply.len()), 0);
+        reply
+    }
+
+    #[test]
+    fn shift_is_read_from_the_pointers_modifier_state() -> std::io::Result<()> {
+        use x11rb_protocol::protocol::xproto::KeyButMask;
+
+        let reply = query_pointer_reply;
+        assert_eq!(reply(KeyButMask::SHIFT).len(), 32, "a full wire reply");
         let mut error = reply(KeyButMask::SHIFT);
         error[0] = 0;
         // (what the server answers, Shift held)
@@ -398,8 +410,7 @@ mod tests {
     fn the_shift_query_reaches_an_x_server_on_the_display_socket() -> std::io::Result<()> {
         use std::os::linux::net::SocketAddrExt as _;
         use std::os::unix::net::{SocketAddr, UnixListener};
-        use x11rb_protocol::protocol::xproto::{KeyButMask, QueryPointerReply};
-        use x11rb_protocol::x11_utils::Serialize as _;
+        use x11rb_protocol::protocol::xproto::KeyButMask;
 
         // Away from the displays the pen probe's test binds and asks (4000 to 5999).
         let display = 7000 + u16::try_from(std::process::id() % 1000).unwrap_or(0);
@@ -407,7 +418,7 @@ mod tests {
         let server = std::thread::spawn(move || -> std::io::Result<()> {
             let (mut client, _) = listener.accept()?;
             client.write_all(&accepted_setup())?;
-            client.write_all(&QueryPointerReply { sequence: 1, mask: KeyButMask::SHIFT, ..Default::default() }.serialize())?;
+            client.write_all(&query_pointer_reply(KeyButMask::SHIFT))?;
             std::io::copy(&mut client, &mut std::io::sink()).map(drop)
         });
         assert_eq!(x11_shift_held(&format!(":{display}")), Some(true));
