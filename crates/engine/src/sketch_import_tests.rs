@@ -244,6 +244,66 @@ fn sketch_blurred_layers_blur_their_borders_together() {
     assert!(bluest < 100, "the border draws");
 }
 
+/// A symbol that clips its layers still draws its borders in full, the one outside its edge too,
+/// in the master and in its instances.
+#[test]
+fn sketch_clipped_symbols_draw_all_their_borders() {
+    let border = |pos: i64, t: f64, rgb: [f64; 3]| {
+        json!({"isEnabled": true, "fillType": 0, "position": pos, "thickness": t,
+            "color": {"red": rgb[0], "green": rgb[1], "blue": rgb[2], "alpha": 1}})
+    };
+    let dot = shape("rectangle", "Dot", [10.0, 10.0, 20.0, 20.0], json!({"points": []}));
+    let master = shape(
+        "symbolMaster",
+        "Badge",
+        [0.0, 0.0, 40.0, 40.0],
+        json!({"symbolID": "S", "groupBehavior": 1, "clippingBehavior": 1, "layers": [dot],
+            "style": {"fills": [], "borders": [border(1, 2.0, [1.0, 0.0, 0.0]), border(2, 6.0, [0.0, 0.0, 1.0])]}}),
+    );
+    let inst = shape("symbolInstance", "Copy", [100.0, 100.0, 40.0, 40.0], json!({"symbolID": "S", "overrideValues": []}));
+    // The instance on one page, the master on a page of its own.
+    let data = {
+        let refs = [("A", "Page"), ("B", "Symbols")];
+        let mut out = Vec::new();
+        {
+            let mut z = zip::ZipWriter::new(std::io::Cursor::new(&mut out));
+            let o = zip::write::SimpleFileOptions::default();
+            let pages: Vec<Value> = refs.iter().map(|(id, _)| json!({"_class": "MSJSONFileReference", "_ref": format!("pages/{id}")})).collect();
+            z.start_file("document.json", o).unwrap();
+            z.write_all(json!({"_class": "document", "pages": pages}).to_string().as_bytes()).unwrap();
+            z.start_file("meta.json", o).unwrap();
+            z.write_all(json!({"app": "com.bohemiancoding.sketch3", "appVersion": "2026.3.1", "version": 196}).to_string().as_bytes()).unwrap();
+            for ((id, name), layers) in refs.iter().zip([vec![inst], vec![master]]) {
+                z.start_file(format!("pages/{id}.json"), o).unwrap();
+                z.write_all(json!({"_class": "page", "do_objectID": id, "name": name, "layers": layers}).to_string().as_bytes()).unwrap();
+            }
+            z.finish().unwrap();
+        }
+        base64::engine::general_purpose::STANDARD.encode(out)
+    };
+    let mut s = Session::new();
+    s.execute("file.open", &json!({"data": data, "name": "x.sketch"})).unwrap();
+    let doc = s.doc().unwrap();
+    for kind in ["component", "instance"] {
+        let n = doc
+            .nodes()
+            .find(|n| match kind {
+                "component" => matches!(n.kind, NodeKind::Component { .. }),
+                _ => matches!(n.kind, NodeKind::Instance { .. }),
+            })
+            .unwrap_or_else(|| panic!("no {kind}"));
+        assert!(n.clip, "{kind} clips");
+        let b = doc.world_bounds(n.id).unwrap();
+        let area = figcraft_doc::geom::Rect::new(b.x0 - 20.0, b.y0 - 20.0, b.x1 + 20.0, b.y1 + 20.0);
+        let pix = figcraft_render::render_area(doc, &[n.id], area, 1.0).unwrap();
+        // The edge is 20 px into the area: the inside border at 20–22, the outside one at 14–20.
+        let inside = pix.pixel(21, 40).unwrap();
+        assert!(inside.red() > 200 && inside.blue() < 60 && inside.alpha() > 200, "{kind} inside border: {inside:?}");
+        let outside = pix.pixel(16, 40).unwrap();
+        assert!(outside.blue() > 200 && outside.red() < 60 && outside.alpha() > 200, "{kind} outside border: {outside:?}");
+    }
+}
+
 /// Border copies of a stack item move and resize with it when the stack lays an instance out
 /// again for its size.
 #[test]

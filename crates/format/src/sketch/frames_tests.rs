@@ -249,6 +249,36 @@ fn masters_with_borders_of_different_widths_stay_live() {
     }
 }
 
+/// A master that clips its layers would clip copies of its borders too: its topmost border
+/// reaching outside its edge stays its own stroke (drawn outside the clip), the ones inside its
+/// edge are copies. More than one reaching outside is noted.
+#[test]
+fn clipping_masters_keep_their_outer_border_as_their_stroke() {
+    let border = |pos: i64, t: f64| json!({"_class": "border", "isEnabled": true, "fillType": 0, "color": color(0.0, 0.0, 0.0, 1.0), "position": pos, "thickness": t});
+    let make = |id: &str, sid: &str, borders: Value| {
+        let mut m = master(id, sid, id, 40.0, 40.0, vec![rect(&format!("{id} dot"), 10.0, 10.0, 20.0, 20.0)]);
+        m["groupBehavior"] = json!(1);
+        m["clippingBehavior"] = json!(1);
+        m["style"]["borders"] = borders;
+        m
+    };
+    let one = make("One", "S1", json!([border(1, 1.0), border(2, 4.0), border(1, 2.0)]));
+    let two = make("Two", "S2", json!([border(2, 1.0), border(0, 4.0)]));
+    let z = sketch_zip("2026.3.1", 196, document(&["S"]), &[page("S", "Symbols", vec![one, two])], &[]);
+    let (doc, warnings) = import(&z, "f").unwrap();
+    let copies = |n: &Node| -> Vec<f64> {
+        n.children.iter().filter_map(|c| doc.node(*c)).filter(|k| k.name.ends_with("(border)")).map(|k| k.stroke.weight).collect()
+    };
+    let one = node(&doc, "One");
+    assert!(one.clip);
+    assert_eq!((one.stroke.align, one.stroke.weight), (figcraft_doc::StrokeAlign::Outside, 4.0));
+    assert_eq!(copies(one), [1.0, 2.0], "the inside borders are copies");
+    let two = node(&doc, "Two");
+    assert_eq!((two.stroke.align, two.stroke.weight), (figcraft_doc::StrokeAlign::Center, 4.0), "the topmost one");
+    assert_eq!(copies(two), [1.0]);
+    assert!(warnings.iter().any(|w| w.contains("clip")), "{warnings:?}");
+}
+
 fn solid_of(n: &Node) -> Option<[f32; 3]> {
     n.fills.iter().find_map(|p| match &p.kind {
         figcraft_doc::color::PaintKind::Solid { color } => Some([color.r, color.g, color.b]),
