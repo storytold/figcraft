@@ -206,9 +206,9 @@ pub fn unreadable(name: &str) -> String {
 }
 
 /// Why a document handed to a page hosting the browser build counts as not saved when the page
-/// never answered: it waited `secs` seconds.
-pub fn save_unconfirmed(secs: usize) -> String {
-    i18n::trn("the page hosting FigCraft didn't confirm it within {n} seconds", secs, &[])
+/// never answered: it waited `ms` milliseconds (shown in seconds to a tenth: "1.5 seconds").
+pub fn save_unconfirmed(ms: u64) -> String {
+    i18n::trn_decimal("the page hosting FigCraft didn't confirm it within {n} seconds", ms as f64 / 1000.0, 1, &[])
 }
 
 /// Why a document handed to a page hosting the browser build counts as not saved when the page

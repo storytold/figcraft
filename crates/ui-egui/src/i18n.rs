@@ -293,14 +293,37 @@ pub fn trn(key: &str, n: usize, args: &[(&str, &dyn Display)]) -> String {
     fill(text, &all)
 }
 
+/// [`trn`] for a decimal count, written with at most `decimals` fraction digits and no trailing
+/// zeros ("1.5 seconds", "30 seconds") in the UI language's decimal separator. The plural form
+/// follows CLDR's rule for the number as written: 1.5 takes Czech's `many`, Russian's `other` and
+/// French's `one`; a count written without a fraction takes the integer rule of [`trn`].
+pub fn trn_decimal(key: &str, n: f64, decimals: usize, args: &[(&str, &dyn Display)]) -> String {
+    decimal_in(CURRENT.load(Ordering::Relaxed), key, n, decimals, args)
+}
+
+/// [`trn_decimal`] in language `lang` (an index into [`LANGS`]).
+fn decimal_in(lang: usize, key: &str, n: f64, decimals: usize, args: &[(&str, &dyn Display)]) -> String {
+    let count = Decimal::new(n, decimals);
+    let text = counted_by(lang, key, |code| count.plural(code));
+    let shown = local_numbers_in(&count.text, LANGS.get(lang).map_or("en", |l| l.code));
+    let mut all: Vec<(&str, &dyn Display)> = vec![("n", &shown)];
+    all.extend_from_slice(args);
+    fill(text, &all)
+}
+
 /// Pick a plural using the catalog that supplies the text: an English fallback keeps English's
 /// rule, even when the selected language is Russian.
 fn counted(lang: usize, key: &str, n: usize) -> &str {
+    counted_by(lang, key, |code| plural(code, n))
+}
+
+/// [`counted`] with the plural category `rule` gives for the supplying catalog's language code.
+fn counted_by(lang: usize, key: &str, rule: impl Fn(&str) -> Plural) -> &str {
     chain(lang)
         .find_map(|l| {
             find(l.ui(), key).map(|text| match text {
                 Text::Plain(s) => *s,
-                Text::Plural(Forms { one, few, many, other }) => match plural(l.code, n) {
+                Text::Plural(Forms { one, few, many, other }) => match rule(l.code) {
                     Plural::One => one.unwrap_or(other),
                     Plural::Few => few.unwrap_or(other),
                     Plural::Many => many.unwrap_or(other),
@@ -335,6 +358,59 @@ fn plural(code: &str, n: usize) -> Plural {
         "ja" | "ko" | "th" | "zh-Hans" | "zh-Hant" | "vi" => Plural::Other,
         "fr" | "pt-BR" | "hi" if n <= 1 => Plural::One,
         _ if n == 1 => Plural::One,
+        _ => Plural::Other,
+    }
+}
+
+/// A decimal count as [`trn_decimal`] writes it, with CLDR's plural operands: `i` the integer
+/// digits, `v` how many fraction digits are written, `f` those digits as a number (1.25: 1, 2, 25).
+#[derive(Debug)]
+struct Decimal {
+    text: String,
+    /// `(i, v, f)`, or `None` for a count that isn't a number (NaN, infinity).
+    operands: Option<(u64, usize, u64)>,
+}
+
+impl Decimal {
+    /// `n` rounded to `decimals` fraction digits (at most 9), trailing zeros dropped.
+    fn new(n: f64, decimals: usize) -> Self {
+        if !n.is_finite() {
+            return Self { text: n.to_string(), operands: None };
+        }
+        let mut text = format!("{n:.*}", decimals.min(9));
+        if text.contains('.') {
+            text.truncate(text.trim_end_matches('0').trim_end_matches('.').len());
+        }
+        if text == "-0" {
+            text = "0".into();
+        }
+        let digits = text.trim_start_matches('-');
+        let (int, frac) = digits.split_once('.').unwrap_or((digits, ""));
+        let i = int.parse().unwrap_or(u64::MAX);
+        let f = frac.parse().unwrap_or(0);
+        Self { operands: Some((i, frac.len(), f)), text }
+    }
+
+    fn plural(&self, code: &str) -> Plural {
+        self.operands.map_or(Plural::Other, |(i, v, f)| decimal_plural(code, i, v, f))
+    }
+}
+
+/// CLDR rules for a count written with `v` fraction digits (operands as in [`Decimal`]). Without a
+/// fraction it is [`plural`]'s integer rule. With one: Czech takes `many`; Bosnian picks by the
+/// fraction digits (1.1 one, 1.2 few, 1.5 other); French and Brazilian Portuguese take `one` below
+/// 2; Hindi, Bengali and Hebrew take `one` below 1; everything else, Russian and Polish included,
+/// takes `other`.
+fn decimal_plural(code: &str, i: u64, v: usize, f: u64) -> Plural {
+    if v == 0 {
+        return plural(code, usize::try_from(i).unwrap_or(usize::MAX));
+    }
+    match code {
+        "cs" => Plural::Many,
+        "bs" if f % 10 == 1 && f % 100 != 11 => Plural::One,
+        "bs" if (2..=4).contains(&(f % 10)) && !(12..=14).contains(&(f % 100)) => Plural::Few,
+        "fr" | "pt-BR" if i <= 1 => Plural::One,
+        "hi" | "bn" | "he" if i == 0 => Plural::One,
         _ => Plural::Other,
     }
 }
