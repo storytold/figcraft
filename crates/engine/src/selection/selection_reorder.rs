@@ -6,7 +6,7 @@
 use figcraft_doc::{Document, NodeId};
 use figcraft_geom::{Point, Rect};
 
-use crate::selection_spacing::{Axis, selection_spacing};
+use crate::selection_spacing::{Axis, spacing_items, tracks};
 
 const EPS: f64 = 0.01;
 
@@ -58,9 +58,12 @@ pub struct ReorderLayout {
 
 impl ReorderLayout {
     pub fn new(doc: &Document, ids: &[NodeId]) -> Option<Self> {
-        let layout = selection_spacing(doc, ids);
-        let h = layout.horizontal.as_ref();
-        let v = layout.vertical.as_ref();
+        // The tracks of an incomplete grid need not overlap across their axis (a staircase does
+        // not), so they come from the layers themselves; a single track is a row or column.
+        let items = spacing_items(doc, ids)?;
+        let axis = |vertical: bool| Some(tracks(&items, vertical)).filter(|a| a.tracks.len() > 1);
+        let (h, v) = (axis(false), axis(true));
+        let (h, v) = (h.as_ref(), v.as_ref());
         let gap = |axis: Option<&Axis>| match axis {
             Some(a) => a.value.filter(|v| *v >= 0.0),
             None => Some(0.0),
@@ -79,6 +82,24 @@ impl ReorderLayout {
             if cells.insert((row, col), (*id, doc.world_bounds(*id)?)).is_some() {
                 return None;
             }
+        }
+        // The occupied cells must connect through shared rows and columns: a diagonal is no grid.
+        let mut rows_in = std::collections::BTreeSet::from([cells.keys().next()?.0]);
+        let mut cols_in = std::collections::BTreeSet::new();
+        loop {
+            let reached = rows_in.len() + cols_in.len();
+            for (row, col) in cells.keys() {
+                if rows_in.contains(row) || cols_in.contains(col) {
+                    rows_in.insert(*row);
+                    cols_in.insert(*col);
+                }
+            }
+            if rows_in.len() + cols_in.len() == reached {
+                break;
+            }
+        }
+        if cells.keys().any(|(row, _)| !rows_in.contains(row)) {
+            return None;
         }
         // A row keeps each layer's Y and a column each layer's X, so only a grid's tracks need
         // an alignment; one whose layers share no edge or centre has no single place to fill.

@@ -318,3 +318,40 @@ fn a_track_whose_layers_share_no_edge_or_centre_has_no_slots() {
     assert!(s.execute("arrange.reorder", &json!({"ids":[a,b,c,d],"source":a,"target":d})).is_err());
     assert_eq!(s.doc().unwrap(), &before);
 }
+
+#[test]
+fn a_staircase_grid_whose_columns_share_no_row_reorders_with_its_gaps_kept() {
+    let mut s = Session::new();
+    // Two rows 60 apart, three columns 20 apart; the first and last columns share no row.
+    let a = rect(&mut s, 0., 0., 50., 40., None);
+    let b = rect(&mut s, 70., 0., 80., 40., None);
+    let c = rect(&mut s, 70., 60., 80., 40., None);
+    let d = rect(&mut s, 170., 60., 50., 40., None);
+    let ids = [a, b, c, d];
+    assert!(crate::selection_spacing::selection_spacing(s.doc().unwrap(), &ids).horizontal.is_none(), "the columns don't overlap");
+    let layout = ReorderLayout::new(s.doc().unwrap(), &ids).expect("a staircase grid has slots");
+    assert_eq!(layout.slots.iter().map(|(id, _)| *id).collect::<Vec<_>>(), ids, "slots in reading order");
+    let before = s.doc().unwrap().clone();
+    let history = s.undo_depth().0;
+    s.execute("arrange.reorder", &json!({"ids":ids,"source":a,"target":d})).unwrap();
+    // Order b, c, d, a over the same cells: the columns are 80, 80 and 50 wide, still 20 apart.
+    assert_eq!([xy(&s, b), xy(&s, c), xy(&s, d), xy(&s, a)], [(0., 0.), (100., 0.), (100., 60.), (200., 60.)]);
+    assert_eq!(s.undo_depth().0, history + 1);
+    s.undo().unwrap();
+    assert_eq!(s.doc().unwrap(), &before, "one undo step");
+    s.execute("arrange.reorder", &json!({"ids":ids,"source":d,"target":a,"swap":true})).unwrap();
+    assert_eq!([xy(&s, d), xy(&s, a)], [(0., 0.), (170., 60.)]);
+    for id in [b, c] {
+        assert_eq!(s.doc().unwrap().node(id), before.node(id), "a swap leaves the others alone");
+    }
+}
+
+#[test]
+fn diagonal_layers_are_no_grid() {
+    let mut s = Session::new();
+    let a = rect(&mut s, 0., 0., 50., 40., None);
+    let b = rect(&mut s, 70., 60., 50., 40., None);
+    let c = rect(&mut s, 140., 120., 50., 40., None);
+    assert!(ReorderLayout::new(s.doc().unwrap(), &[a, b, c]).is_none());
+    assert!(ReorderLayout::new(s.doc().unwrap(), &[a, b]).is_none());
+}
