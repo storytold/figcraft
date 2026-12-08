@@ -596,6 +596,12 @@ app. It is opt-in: the page installs `window.figcraft` only when its URL has a `
 | `figcraft.captureDownloads(on)` | while on, a save or export is kept in the page instead of downloaded |
 | `figcraft.files()` / `figcraft.readFile(name)` | the kept files (`{path, size}`) / one of them as a `Uint8Array` |
 
+A document a host page opened (`?host=parent` or `data-host="page"`, see `packaging/web/README.md`)
+has no path in the browser: `file.save` with no `path` then saves it as the user's Save does, handing
+it to the page as `figcraft:save` under the page's file name. It resolves with the save's `name` and
+`saved` (`pending: true` while a confirmed save waits for the page), or rejects when it wasn't handed
+over.
+
 Errors reject with an `Error` carrying the method's message. Requests run on the UI's next frame, so a
 hidden tab (whose frames the browser pauses) answers when it is shown again.
 

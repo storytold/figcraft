@@ -944,6 +944,22 @@ one undo step and returns the ids it made:
   in that order at once. Another map's node, a node under it and an index out of range are refused.
   One undo step. The outline's Tab, Shift+Tab, Alt+Up, Alt+Down and row drags run it, and so does
   a node dragged onto another node or between two siblings on the canvas.
+- `board.mindMapFold {id?, folded?}` → `{id, folded, count}`: folds the branches of the given (or
+  selected, or edited) node, which must have nodes under it, or unfolds them with `folded: false`
+  (no `folded`: the other way). Folded, the branches leaving the node and every node and branch
+  under them are hidden, and the map lays itself out without them; `count` is how many nodes hang
+  under it. Unfolded, they show again where the layout puts them, and a fold made further down
+  stays. The flag is the node's own (`mindNode` with `folded: true`), so it is saved with the board
+  and synced in live sessions. A layer already hidden by hand when a fold reaches it is recorded on
+  the folded node (`keptHidden`) and stays hidden when it unfolds. A folded-away layer shown or
+  hidden while folded (`object.toggleVisible`, `object.hideOthers`, `node.set {visible}`) stays
+  hidden until the fold opens, then shows or stays hidden as asked. Deleting a folded node shows
+  what hung under it, except what was hidden by hand. A folded node left with nothing under it (its
+  last branch deleted) unfolds, and what it hid shows. The outline still lists folded nodes and moves them. A child added
+  under a folded node, or a node in sight moved there, unfolds it; a selection inside what folds
+  away moves to the node. One undo step. With the Move tool a selected node with nodes under it
+  shows a fold toggle at the edge its branches leave from, and a folded node shows its count there,
+  which unfolds it.
 - `board.mindMapPaste {id?, text, relation?}` → `{ids, more}`: one topic per non-empty line of
   `text`, in order, added through `board.mindMapAdd` to the given (or selected, or edited) node: as
   its last children (`relation: child`, the default for a selected node and always for a first
@@ -2665,10 +2681,10 @@ field in its own modes and stays linked; `style.list` gives a style's `bound` ma
 read-only copy and the style binds that copy, in one step.
 
 `effect.add {ids?, type? | effect?}` adds an effect (`dropShadow`, `innerShadow`, `layerBlur`,
-`backgroundBlur`, `noise`, `texture`, `glass`) with its defaults, or the full `effect` object;
+`backgroundBlur`, `noise`, `texture`, `glass`, `shader`) with its defaults, or the full `effect` object;
 `effect.set {ids?, index, effect}` replaces one. A layer paints its drop shadows first, then its
 fills, inner shadows, children and strokes (strokes draw over inner shadows), with layer blur,
-noise and texture over the result. A group has no outline of its own: its inner shadows are cast
+noise, texture and shader over the result. A group has no outline of its own: its inner shadows are cast
 from around what its layers draw together, over them, and its background blur and glass show
 through the outlines of its layers.
 
@@ -2680,10 +2696,21 @@ through the outlines of its layers.
   10,000. In the app, the Design panel's blur row picks Uniform or Progressive, and while a
   progressive blur's settings are open its start and end points are handles on the canvas.
   Generated CSS leaves progressive blurs out (CSS blurs are uniform); Inspect lists the ramp.
+- **Shader** (`shader`) draws a generated pattern over the layer's pixels, from `color` to
+  `secondary` (each with its opacity) with the shader's `blend` mode, within the layer's own
+  coverage (it changes colours, not opacity: a translucent fill or a soft edge stays as it was): `pattern` is `waves`
+  (parallel bands), `rings` (around the layer's centre), `swirl` (three arms turning round the
+  centre) or `plasma` (overlapping waves); `scale` is one period in document units (0.5–10,000)
+  and `angle` turns the pattern clockwise in degrees. The pattern is in the layer's own
+  coordinates: it moves, turns and scales with the layer, and scaling the layer scales `scale`.
+  For example `{"type": "shader", "pattern": "rings", "scale": 24, "color": "#3366FF80",
+  "secondary": "#FF5A9980"}`. Over a background blur or glass in the same layer it recolours them
+  too; PDF and SVG then embed the layer with them in it, as one image. Generated CSS and `.fig`
+  export leave it out with a note.
 - **Exports:** PNG, PDF and SVG draw the same pixels as the canvas. PDF and SVG keep layers vector
   and embed images for what vectors can't show: background blur and glass (from what lies under
-  the layer: on the page in PDF, among the exported layers in SVG), layer blur, noise and texture
-  in PDF; noise grains (an image over the vector layer), texture and progressive layer blur (the
+  the layer: on the page in PDF, among the exported layers in SVG), layer blur, noise, texture and shader
+  in PDF; noise grains (an image over the vector layer), texture, shader and progressive layer blur (the
   layer whole) in SVG, where uniform layer blur and shadows stay SVG filters.
 - **PDF for print:** a bleed grows each page by that much on every side and shows what lies past
   the frame there (the frame's fills reach out to the bleed edge with gradients and images in

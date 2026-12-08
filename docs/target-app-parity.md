@@ -614,10 +614,12 @@ Carried over from the ROADMAP's "Shipped so far" (2026-10-10). The test count th
   that sees the whole backdrop, inside clipping frames, faded groups and masks too; both blurs
   uniform or progressive (the radius ramps between two points, dragged on the canvas); noise in
   mono, duo and multi colour with grain size, density and blend mode; texture with clip to shape;
+  shader (a generated pattern over the layer: waves, rings, swirl or plasma between two colours,
+  with scale and angle, in the layer's own coordinates);
   glass with light angle and intensity, refraction, depth, dispersion, frost and splay (a thick lens
   bending towards the shape's core, its light a line on the bevel, matched to the reference tool on
   synthetic files); the same in
-  PNG, PDF and SVG exports, SVG embedding renders of noise grains, texture, progressive and
+  PNG, PDF and SVG exports, SVG embedding renders of noise grains, texture, shader, progressive and
   background blur and glass); corner radii with
   smoothing; constraints; auto layout (horizontal, vertical, wrap, grid; hug/fill/fixed; min/max;
   absolute children); layout grids; export settings; prototype interactions, flows and transitions;
@@ -669,6 +671,7 @@ Carried over from the ROADMAP's "Shipped so far" (2026-10-10). The test count th
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-07 | minor | #860: Effects gain a Shader: a generated pattern (waves, rings, swirl or plasma) between two colours over the layer's pixels, with scale and angle, in the layer's own coordinates so it moves, turns and scales with the layer. Picked from the effect type menu in the Design panel and set through `effect.add` / `effect.set`; drawn on the canvas and in PNG, PDF and SVG exports; Inspect lists it; generated CSS and `.fig` export leave it out with a note. Custom shader code is not supported. Numbers unchanged. Tests: `shader_tests`, `effects_tests`. |
 | 2026-12-06 | minor | M3, #3061: a mask can stay visible. A mask only masked, so keeping its shape on screen took a copy of it. **Show mask** under the Mask dropdown in Appearance (`showMask` in `node.set` and `node.get`) draws the mask as a layer under what it masks while it still masks them, on the canvas and in SVG, PDF and Vector Drawable export; its colours appear in Selection colors. `.fig` and Penpot exports have no such property and keep it a plain mask (in Penpot only a mask at the bottom of its group; another is written as a plain layer, with a warning, as before). A shown mask inside another mask's drawing shows there too, so the outer mask takes in its area; an alpha or luminance one is drawn once and that drawing both shows and masks, so nesting costs one drawing per level. Clicks follow what the outer mask reveals, and not what a mask nested in it hides. |
 | 2026-12-06 | patch | M4, #3062: a copy event took its command from the keys still held when the frame ended, so letting go of Alt or Shift in the same frame swapped Copy as SVG or PNG for a plain Copy, and a held key's repeat or another copy chord in that frame could stop it copying at all; each copy event now runs the chord held at that event, and is skipped only when its own key press already ran that command. Numbers unchanged. Tests: `web_clipboard_tests`. |
 | 2026-12-06 | patch | M2, #3081: a double-click on the left or right edge of a selected text layer with a fixed width sets it back to Auto width, so the box shrinks onto the text, in one undo step; a double-click inside the text, or on an Auto width one, still edits it. The Keyboard shortcuts panel lists the gesture under Text. Numbers unchanged. Tests: `double_click_tests`. |
