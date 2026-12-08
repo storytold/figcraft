@@ -18,10 +18,17 @@ const MIND_IMAGE_GAP: f64 = 8.0;
 /// The rounding of a picture's corners.
 const MIND_IMAGE_RADIUS: f64 = 8.0;
 
-/// The picture on mind map node `node`: the layer in its frame that is not its text.
+/// What marks the rectangle `board.mindMapImage` made as its node's picture (saved and synced with
+/// the layer), so a layer someone put in the node's frame is never taken for it.
+const MIND_IMAGE_KEY: &str = "figcraft.mindImage";
+
+/// The picture on mind map node `node`: the marked rectangle in its frame.
 pub fn mind_image_of(doc: &Document, node: NodeId) -> Option<NodeId> {
     let n = doc.node(node).filter(|n| n.board == Some(BoardItem::MindNode))?;
-    n.children.iter().copied().find(|c| doc.node(*c).is_some_and(|k| !matches!(k.kind, NodeKind::Text(_))))
+    n.children
+        .iter()
+        .copied()
+        .find(|c| doc.node(*c).is_some_and(|k| matches!(k.kind, NodeKind::Rectangle) && k.plugin_data.contains_key(MIND_IMAGE_KEY)))
 }
 
 /// The mind map node a command works on: `id`, else the selected or edited one.
@@ -75,6 +82,7 @@ pub(in crate::boards::board) fn mind_map_image(s: &mut Session, p: &Value) -> Re
             let mut n = Node::new(pic, NodeKind::Rectangle, "Image", w, h);
             n.fills = vec![Paint::image(hash.clone(), ImageScaleMode::Fill)];
             n.corners.radii = [MIND_IMAGE_RADIUS; 4];
+            n.plugin_data.insert(MIND_IMAGE_KEY.into(), "1".into());
             doc.insert(n, node, Some(0))?;
             pic
         }

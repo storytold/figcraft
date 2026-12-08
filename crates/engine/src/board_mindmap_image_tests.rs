@@ -165,6 +165,31 @@ fn a_new_picture_added_in_a_live_session_reaches_the_others_with_its_bytes() {
 }
 
 #[test]
+fn a_layer_put_in_a_node_is_never_taken_for_its_picture() {
+    let mut s = board();
+    let (_, kids, _) = map(&mut s);
+    // Another layer moved into the node's frame, an image-filled rectangle at that.
+    let other = id(&s.execute("shape.rectangle", &json!({"x": 900, "y": 900, "width": 50, "height": 30})).unwrap(), "id");
+    s.execute("image.place", &json!({"data": png(10, 10), "target": other})).unwrap();
+    s.execute("node.reparent", &json!({"ids": [other], "parent": kids[1], "index": 0})).unwrap();
+    let kept = |s: &Session| s.doc().unwrap().node(other).map(|n| (n.fills.clone(), n.width, n.height, n.parent));
+    let was = kept(&s);
+    assert!(was.is_some());
+    assert_eq!(mind_image_of(s.doc().unwrap(), kids[1]), None, "not the node's picture");
+    assert!(s.execute("board.mindMapRemoveImage", &json!({"id": kids[1]})).is_err(), "nothing to remove");
+    // Adding, replacing and removing the picture leave the other layer as it was.
+    let first = id(&picture(&mut s, kids[1], 300, 100), "image");
+    assert_ne!(first, other);
+    assert_eq!(kept(&s), was);
+    assert_eq!(id(&picture(&mut s, kids[1], 40, 80), "image"), first, "the picture is replaced in place");
+    assert_eq!(kept(&s), was);
+    let out = s.execute("board.mindMapRemoveImage", &json!({"id": kids[1]})).unwrap();
+    assert_eq!(id(&out, "removed"), first);
+    assert_eq!(kept(&s), was, "the other layer is still there");
+    assert_eq!(mind_image_of(s.doc().unwrap(), kids[1]), None);
+}
+
+#[test]
 fn a_picture_needs_a_mind_map_node_and_a_readable_image() {
     let mut s = board();
     let (_, _, lines) = map(&mut s);
