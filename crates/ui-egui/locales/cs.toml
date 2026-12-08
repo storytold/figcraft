@@ -2274,7 +2274,7 @@ status = "draft — needs native review"
 "⌥⌘ ← ↑ → ↓" = "⌥⌘ ← ↑ → ↓"
 "Ctrl+Alt+← ↑ → ↓" = "Ctrl+Alt+← ↑ → ↓"
 "Opening the file…" = "Otevírání souboru…"
-"Opening {n} files as new files" = { one = "Otevírání jako nový soubor", few = "Otevírání {n} souborů jako nových souborů", other = "Otevírání {n} souborů jako nových souborů" }
+"Opening {n} files as new files" = { one = "Otevírání {n} souboru jako nového souboru", few = "Otevírání {n} souborů jako nových souborů", other = "Otevírání {n} souborů jako nových souborů" }
 "Add a subtopic on the right" = "Přidat podtéma vpravo"
 "Add a subtopic on the left" = "Přidat podtéma vlevo"
 "Add a subtopic below" = "Přidat podtéma pod"
@@ -2294,7 +2294,7 @@ status = "draft — needs native review"
 "Plugins & widgets" = "Pluginy a widgety"
 "Python" = "Python"
 "Quality" = "Kvalita"
-"Reopened {n} unsaved files from the app's last run: save them to keep them" = { one = "Znovu otevřen neuložený soubor z posledního spuštění aplikace: uložte ho, chcete-li ho zachovat", few = "Znovu otevřeny {n} neuložené soubory z posledního spuštění aplikace: uložte je, chcete-li je zachovat", other = "Znovu otevřeno {n} neuložených souborů z posledního spuštění aplikace: uložte je, chcete-li je zachovat" }
+"Reopened {n} unsaved files from the app's last run: save them to keep them" = { one = "Znovu otevřen {n} neuložený soubor z posledního spuštění aplikace: uložte ho, chcete-li ho zachovat", few = "Znovu otevřeny {n} neuložené soubory z posledního spuštění aplikace: uložte je, chcete-li je zachovat", other = "Znovu otevřeno {n} neuložených souborů z posledního spuštění aplikace: uložte je, chcete-li je zachovat" }
 "Redraw layers while dragging" = "Překreslovat vrstvy při tažení"
 "Redraw layers while dragging off: only the outline moves" = "Překreslování vrstev při tažení vypnuto: pohybuje se jen obrys"
 "Redraw layers while dragging on" = "Překreslování vrstev při tažení zapnuto"
