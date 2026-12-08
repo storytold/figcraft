@@ -73,3 +73,13 @@ pub fn control(search: &str, data_control: bool) -> bool {
 pub fn confirms_saves(search: &str, data_save: Option<&str>) -> bool {
     search.strip_prefix('?').unwrap_or(search).split('&').any(|entry| entry == "save=managed") || data_save == Some("managed")
 }
+
+/// File identifiers accepted by the team list, without URL or invite-link delimiters.
+pub fn valid_file(file: &str) -> bool {
+    (1..=64).contains(&file.len()) && file.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Keep a direct address while its join is unresolved and its starting tab is still in front.
+pub fn keep_pending_address(origin: Option<u64>, active: Option<u64>, synced: bool) -> bool {
+    !synced && origin == active
+}

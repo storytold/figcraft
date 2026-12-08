@@ -514,3 +514,40 @@ fn a_server_without_a_team_list_shows_none_and_the_shipped_public_server_isnt_as
     open(&mut h);
     assert!(script.lock().unwrap().asked.is_empty());
 }
+
+#[test]
+fn owner_open_keeps_its_authority_and_waits_for_the_team_catalog() {
+    use figcraft_engine::team::{Team, TeamFile as ListedFile, TeamList};
+
+    let (mut h, script) = harness(vec![record(SERVER, "a", true), record(SERVER, "b", false)]);
+    h.app.session.prefs.publish_server = SERVER.into();
+    h.app.session.live.team = Some(Team {
+        server: SERVER.into(),
+        list: TeamList::Files {
+            web: String::new(),
+            files: vec![ListedFile { file: "a".into(), name: "File a".into(), updated: 0, people: 0, access: Access::Edit }],
+        },
+    });
+    let a = h.app.session.prefs.online_files.iter().find(|f| f.file == "a").unwrap().clone();
+    crate::online::open(&mut h.app, &a);
+    assert_eq!(script.lock().unwrap().joined.last(), Some(&edit_link(SERVER, "a")), "owner opens through the existing owner link");
+    assert!(matches!(&h.app.ui.online.browser_join, Some((_, server, file, true)) if server == SERVER && file == "a"));
+
+    let b = h.app.session.prefs.online_files.iter().find(|f| f.file == "b").unwrap().clone();
+    crate::online::open(&mut h.app, &b);
+    assert_eq!(script.lock().unwrap().joined.last(), Some(&edit_link(SERVER, "b")), "private owner access is unchanged");
+    assert!(matches!(&h.app.ui.online.browser_join, Some((_, server, file, true)) if server == SERVER && file == "b"));
+}
+
+#[test]
+fn owner_file_becomes_addressable_only_when_listed() {
+    use figcraft_engine::team::{TeamFile as ListedFile, TeamList};
+    assert!(!crate::online::team_lists_file(None, "a"), "a pending catalog grants no address");
+    assert!(!crate::online::team_lists_file(Some(&TeamList::Offline("offline".into())), "a"));
+    let list = TeamList::Files {
+        web: String::new(),
+        files: vec![ListedFile { file: "a".into(), name: "Same name".into(), updated: 0, people: 0, access: Access::Edit }],
+    };
+    assert!(crate::online::team_lists_file(Some(&list), "a"), "the later catalog grants a team address");
+    assert!(!crate::online::team_lists_file(Some(&list), "b"), "a private owner file stays unaddressed");
+}

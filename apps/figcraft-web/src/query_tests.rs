@@ -96,3 +96,23 @@ fn confirmed_saves_are_opt_in() {
     }
     assert!(!confirms_saves("?host=parent", Some("auto")));
 }
+
+#[test]
+fn file_ids_cannot_carry_url_or_link_syntax() {
+    use crate::query::valid_file;
+    assert!(valid_file("abc-123_X"));
+    for id in ["", "../file", "file&team=1", "https://example.test", "a b", &"x".repeat(65)] {
+        assert!(!valid_file(id), "{id:?}");
+    }
+}
+
+#[test]
+fn pending_file_address_belongs_to_its_starting_tab() {
+    use crate::query::keep_pending_address;
+    assert!(keep_pending_address(Some(1), Some(1), false));
+    assert!(keep_pending_address(None, None, false), "an empty workspace can wait for its join");
+    assert!(!keep_pending_address(Some(1), Some(2), false), "switching tabs retires the pending address");
+    assert!(!keep_pending_address(Some(1), None, false), "closing the starting tab retires it");
+    assert!(!keep_pending_address(None, Some(2), false), "a new workspace document is unrelated");
+    assert!(!keep_pending_address(Some(1), Some(1), true), "a successful join is followed by its synced tab");
+}
