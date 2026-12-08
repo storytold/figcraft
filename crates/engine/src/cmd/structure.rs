@@ -413,6 +413,14 @@ fn mask(s: &mut Session, p: &Value) -> Result<Value> {
         n.is_mask = !n.is_mask;
         return ok();
     }
+    // Every layer a mask already: the toggle takes them all off (the button's Release mask, #3234).
+    if releases_mask(s.doc()?, &ids) {
+        let doc = s.doc_mut()?;
+        for i in ids {
+            doc.get_mut(i)?.is_mask = false;
+        }
+        return ok();
+    }
     // Group, then the bottom-most child is the mask.
     let r = wrap(s, &json!({"ids": ids, "name": "Mask group"}), "object.mask", Wrap::Group)?;
     let gid = id_of(&r["id"]).ok_or_else(|| EngineError::Other("group failed".into()))?;
@@ -421,6 +429,12 @@ fn mask(s: &mut Session, p: &Value) -> Result<Value> {
         doc.get_mut(first)?.is_mask = true;
     }
     Ok(r)
+}
+
+/// Whether the mask button turns into "Release mask" for `ids`: every one of them is a mask
+/// already, so the button shows as on and takes the masks off instead of masking again.
+pub fn releases_mask(doc: &Document, ids: &[NodeId]) -> bool {
+    !ids.is_empty() && ids.iter().all(|i| doc.node(*i).is_some_and(|n| n.is_mask))
 }
 
 /// The outline of a node in its parent's space (shapes, text, booleans, groups).
