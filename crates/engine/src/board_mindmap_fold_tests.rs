@@ -1,0 +1,179 @@
+//! Folding a mind map's branches (`board.mindMapFold`): a folded node hides its branches and
+//! everything under them, the map lays itself out without them, and unfolding brings them back;
+//! one undo step, saved with the board and synced in live sessions.
+
+use figcraft_doc::{BoardItem, NodeId};
+use figcraft_geom::Rect;
+use serde_json::{Value, json};
+
+use crate::Session;
+use crate::board::{mind_fold, mind_folded_nodes, mind_outline};
+use crate::board_mindmap_tests::{bx, map};
+use crate::board_tests::{board, id, node};
+use crate::collab_live_tests::Room;
+
+/// A map with three children `a`, `b`, `c` of the first node, and three children of `b` (the
+/// first of which has one of its own): `(root, [a, b, c], b's children, the grandchild)`.
+fn deep_map(s: &mut Session) -> (NodeId, [NodeId; 3], Vec<NodeId>, NodeId) {
+    let (root, kids, _) = map(s);
+    let add = |s: &mut Session, to: NodeId| id(&s.execute("board.mindMapAdd", &json!({"id": to, "text": "x"})).unwrap(), "id");
+    let under: Vec<NodeId> = (0..3).map(|_| add(s, kids[1])).collect();
+    let deep = add(s, under[0]);
+    (root, kids, under, deep)
+}
+
+fn fold(s: &mut Session, n: NodeId, folded: bool) -> Value {
+    s.execute("board.mindMapFold", &json!({"id": n, "folded": folded})).unwrap()
+}
+
+fn visible(s: &Session, n: NodeId) -> bool {
+    node(s, n).visible
+}
+
+fn folded(s: &Session, n: NodeId) -> bool {
+    matches!(node(s, n).board, Some(BoardItem::MindNode { folded: true }))
+}
+
+/// The branch arriving at `n`.
+fn branch_to(s: &Session, n: NodeId) -> NodeId {
+    s.doc().unwrap().nodes().find(|l| matches!(&l.board, Some(BoardItem::Connector(c)) if c.branch && c.to.node() == Some(n))).map(|l| l.id).unwrap()
+}
+
+fn places(s: &Session, ids: &[NodeId]) -> Vec<Rect> {
+    ids.iter().map(|i| bx(s, *i)).collect()
+}
+
+#[test]
+fn folding_hides_whats_under_a_node_and_the_map_closes_up() {
+    let mut s = board();
+    let (root, [a, b, c], under, deep) = deep_map(&mut s);
+    let open = places(&s, &[root, a, b, c]);
+    let gap = |s: &Session| bx(s, c).y0 - bx(s, a).y1;
+    let spread = gap(&s);
+    let out = fold(&mut s, b, true);
+    assert_eq!((out["folded"].as_bool(), out["count"].as_u64()), (Some(true), Some(4)), "{out}");
+    assert!(folded(&s, b));
+    for n in under.iter().copied().chain([deep]) {
+        assert!(!visible(&s, n), "node {n:?} hidden");
+        assert!(!visible(&s, branch_to(&s, n)), "its branch hidden");
+    }
+    assert!([root, a, b, c].iter().all(|n| visible(&s, *n)), "the rest stays");
+    assert!(visible(&s, branch_to(&s, b)), "the folded node's own branch stays");
+    // Laid out without them: the first node's children stand as close as three nodes alone do.
+    let mut plain = board();
+    let (_, [pa, _, pc], _) = map(&mut plain);
+    assert!((gap(&s) - (bx(&plain, pc).y0 - bx(&plain, pa).y1)).abs() < 1e-6, "{} closed up to {}", spread, gap(&s));
+    assert!(gap(&s) < spread);
+    assert_eq!(mind_fold(s.doc().unwrap(), b).map(|f| (f.folded, f.count, f.side)), Some((true, 4, "right")));
+    assert_eq!(mind_folded_nodes(s.doc().unwrap(), s.page().unwrap()), vec![b]);
+    // Unfolded, all of it comes back where it was.
+    let out = fold(&mut s, b, false);
+    assert_eq!(out["folded"].as_bool(), Some(false));
+    assert!(under.iter().chain([&deep]).all(|n| visible(&s, *n) && visible(&s, branch_to(&s, *n))));
+    assert_eq!(places(&s, &[root, a, b, c]), open);
+    assert!(mind_folded_nodes(s.doc().unwrap(), s.page().unwrap()).is_empty());
+}
+
+#[test]
+fn with_no_folded_flag_it_toggles_and_a_fold_inside_a_fold_stays() {
+    let mut s = board();
+    let (_, [_, b, _], under, deep) = deep_map(&mut s);
+    // The node under `b` with a child of its own folds first, then `b`.
+    s.execute("board.mindMapFold", &json!({"id": under[0]})).unwrap();
+    assert!(folded(&s, under[0]) && !visible(&s, deep));
+    s.execute("board.mindMapFold", &json!({"id": b})).unwrap();
+    assert!(under.iter().all(|n| !visible(&s, *n)));
+    s.execute("board.mindMapFold", &json!({"id": b})).unwrap();
+    assert!(!folded(&s, b) && under.iter().all(|n| visible(&s, *n)), "b's children show again");
+    assert!(folded(&s, under[0]) && !visible(&s, deep), "the one folded inside stays folded");
+}
+
+#[test]
+fn folding_is_one_undo_step_and_saved_with_the_board() {
+    let mut s = board();
+    let (_, [a, b, c], under, _) = deep_map(&mut s);
+    let open = places(&s, &[a, b, c]);
+    fold(&mut s, b, true);
+    let shut = places(&s, &[a, b, c]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(!folded(&s, b) && under.iter().all(|n| visible(&s, *n)));
+    assert_eq!(places(&s, &[a, b, c]), open);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(folded(&s, b) && under.iter().all(|n| !visible(&s, *n)));
+    assert_eq!(places(&s, &[a, b, c]), shut);
+    // Saved and read back: still folded, still hidden.
+    let text = figcraft_format::to_json(s.doc().unwrap()).unwrap().to_string();
+    let (back, _) = figcraft_format::from_json(&text).unwrap();
+    assert_eq!(back.node(b).unwrap().board, Some(BoardItem::MindNode { folded: true }));
+    assert!(under.iter().all(|n| !back.node(*n).unwrap().visible));
+    // An unfolded node writes nothing more than before.
+    fold(&mut s, b, false);
+    let text = figcraft_format::to_json(s.doc().unwrap()).unwrap().to_string();
+    assert!(!text.contains("\"folded\""));
+}
+
+#[test]
+fn the_outline_still_lists_folded_nodes_and_moves_them() {
+    let mut s = board();
+    let (root, [_, b, _], under, deep) = deep_map(&mut s);
+    let before: Vec<NodeId> = mind_outline(s.doc().unwrap(), root).iter().map(|r| r.id).collect();
+    fold(&mut s, b, true);
+    let rows: Vec<NodeId> = mind_outline(s.doc().unwrap(), root).iter().map(|r| r.id).collect();
+    assert_eq!(rows, before, "every node is still a row");
+    assert!(rows.contains(&deep));
+    // A hidden node reordered among hidden siblings stays hidden and keeps its new place.
+    s.execute("board.mindMapMove", &json!({"id": under[2], "parent": b, "index": 0})).unwrap();
+    assert!(folded(&s, b) && !visible(&s, under[2]));
+    fold(&mut s, b, false);
+    let first = under.iter().copied().min_by(|x, y| bx(&s, *x).y0.total_cmp(&bx(&s, *y).y0));
+    assert_eq!(first, Some(under[2]), "first among them once shown");
+}
+
+#[test]
+fn adding_or_moving_a_node_under_a_folded_node_opens_it() {
+    let mut s = board();
+    let (_, [a, b, c], under, _) = deep_map(&mut s);
+    fold(&mut s, b, true);
+    let new = id(&s.execute("board.mindMapAdd", &json!({"id": b})).unwrap(), "id");
+    assert!(!folded(&s, b) && visible(&s, new) && under.iter().all(|n| visible(&s, *n)));
+    fold(&mut s, b, true);
+    s.execute("board.mindMapMove", &json!({"id": c, "parent": b})).unwrap();
+    assert!(!folded(&s, b) && visible(&s, c), "moved there in sight");
+    // A node selected inside what folds away: the selection moves to the folded node.
+    s.set_selection(vec![under[1]]);
+    fold(&mut s, b, true);
+    assert_eq!(s.selection(), vec![b]);
+    let _ = a;
+}
+
+#[test]
+fn folding_refuses_a_node_with_nothing_under_it_and_bad_params() {
+    let mut s = board();
+    let (root, [a, ..], _) = map(&mut s);
+    assert!(s.execute("board.mindMapFold", &json!({"id": a})).is_err(), "nothing to fold");
+    assert!(s.execute("board.mindMapFold", &json!({"id": root, "folded": "yes"})).is_err());
+    let sticky = id(&s.execute("board.sticky", &json!({"x": 900, "y": 0})).unwrap(), "id");
+    assert!(s.execute("board.mindMapFold", &json!({"id": sticky})).is_err());
+    assert!(mind_fold(s.doc().unwrap(), a).is_none() && mind_fold(s.doc().unwrap(), sticky).is_none());
+    // The first node folds its whole map.
+    s.set_selection(vec![root]);
+    let out = s.execute("board.mindMapFold", &json!({})).unwrap();
+    assert_eq!(out["count"].as_u64(), Some(3));
+    assert!(!visible(&s, a));
+    let mut d = Session::new();
+    d.execute("file.new", &json!({})).unwrap();
+    assert!(matches!(d.execute("board.mindMapFold", &json!({"id": root})), Err(crate::EngineError::Disabled(..))));
+}
+
+#[test]
+fn a_fold_in_a_live_session_reaches_everyone() {
+    let mut s = board();
+    let (_, [_, b, _], under, _) = deep_map(&mut s);
+    let mut room = Room::new(s.doc().unwrap().clone(), 2, 13);
+    fold(room.s(0), b, true);
+    room.settle();
+    room.check();
+    let doc = room.server.document();
+    assert_eq!(doc.node(b).unwrap().board, Some(BoardItem::MindNode { folded: true }));
+    assert!(under.iter().all(|n| !doc.node(*n).unwrap().visible));
+}

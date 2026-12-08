@@ -924,6 +924,17 @@ one undo step and returns the ids it made:
   in that order at once. Another map's node, a node under it and an index out of range are refused.
   One undo step. The outline's Tab, Shift+Tab, Alt+Up, Alt+Down and row drags run it, and so does
   a node dragged onto another node or between two siblings on the canvas.
+- `board.mindMapFold {id?, folded?}` → `{id, folded, count}`: folds the branches of the given (or
+  selected, or edited) node, which must have nodes under it, or unfolds them with `folded: false`
+  (no `folded`: the other way). Folded, the branches leaving the node and every node and branch
+  under them are hidden, and the map lays itself out without them; `count` is how many nodes hang
+  under it. Unfolded, they show again where the layout puts them, and a fold made further down
+  stays. The flag is the node's own (`mindNode` with `folded: true`), so it is saved with the board
+  and synced in live sessions. The outline still lists folded nodes and moves them. A child added
+  under a folded node, or a node in sight moved there, unfolds it; a selection inside what folds
+  away moves to the node. One undo step. With the Move tool a selected node with nodes under it
+  shows a fold toggle at the edge its branches leave from, and a folded node shows its count there,
+  which unfolds it.
 - `board.codeBlock {x?, y?, language?, text?, width?, parent?, edit?}` → `{id, text, language}`: a code
   block (`codeBlock` with its `language`): a dark panel holding monospace text (Liberation Mono 16 on a
   24 line where it is embedded or installed). `language` is `bash cpp css go graphql html javascript json

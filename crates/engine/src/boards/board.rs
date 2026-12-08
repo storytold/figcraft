@@ -106,7 +106,8 @@ pub use items::{STICKY_TEXT_SIZE, edit_text, owner_of_text, text_of};
 use items::{add_connected, ink_cmd, next_sticky, shape_cmd, stamp_cmd, sticky_cmd};
 pub(crate) use mindmap::settle_mind_maps;
 pub use mindmap::{
-    MindSides, OutlineRow, OutlineStep, mind_child_sides, mind_node_target, mind_outline, mind_sibling, mind_sides, outline_drop, outline_step,
+    MindFold, MindSides, OutlineRow, OutlineStep, mind_child_sides, mind_fold, mind_folded_nodes, mind_node_target, mind_outline, mind_sibling,
+    mind_sides, outline_drop, outline_step,
 };
 pub(crate) use reshape::path_handle_at;
 pub use reshape::{bend_of, selected_connector_handles};
@@ -332,6 +333,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "{id (a mind map node, not a first one), parent? (a node of the same map, not under it; default its own), index? (its place among the parent's other children in outline order, a whole number from 0 to their count; default the end)} → {id, parent, index}  the node and everything under it hang from that parent there, growing the way of the sibling it lands next to, and the map lays itself out again in that order; a node dragged onto another node or between two siblings on the canvas runs it",
             true,
             mindmap::mind_map_move
+        ),
+        spec!(
+            "board.mindMapFold",
+            "Fold mind map branch",
+            "{id? (a mind map node with nodes under it; default the selected or edited one), folded? (default: the other way)} → {id, folded, count (the nodes under it)}  folded, its branches and every node under them are hidden and the map lays itself out without them (the outline still lists them); unfolded, they show again; a child added under a folded node, or a node moved there, opens it",
+            true,
+            mindmap::mind_map_fold
         ),
         spec!(
             "board.codeBlock",

@@ -629,6 +629,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     crate::board_bar::show(app, &ctx);
     crate::board_connect::show(app, &ctx);
     crate::mind_handles::show(app, &ctx);
+    crate::mind_handles::show_folds(app, &ctx);
     crate::stamp_wheel::show(app, &ctx);
     crate::board_facilitate::show(app, &ctx, rect);
     crate::widget_bar::show(app, &ctx);

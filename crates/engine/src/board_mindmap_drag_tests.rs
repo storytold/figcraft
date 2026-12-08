@@ -71,7 +71,7 @@ fn between(a: NodeId, b: NodeId) -> impl Fn(&Session) -> Point {
 fn places(s: &Session) -> Vec<(NodeId, [f64; 4])> {
     let doc = s.doc().unwrap();
     doc.nodes()
-        .filter(|n| n.board == Some(BoardItem::MindNode))
+        .filter(|n| matches!(n.board, Some(BoardItem::MindNode { .. })))
         .map(|n| (n.id, doc.world_bounds(n.id).unwrap()))
         .map(|(i, r)| (i, [r.x0, r.y0, r.x1, r.y1]))
         .collect()
