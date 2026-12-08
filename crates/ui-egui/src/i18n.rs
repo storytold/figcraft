@@ -298,10 +298,14 @@ pub fn trn(key: &str, n: usize, args: &[(&str, &dyn Display)]) -> String {
 /// follows CLDR's rule for the number as written: 1.5 takes Czech's `many`, Russian's `other` and
 /// French's `one`; a count written without a fraction takes the integer rule of [`trn`].
 pub fn trn_decimal(key: &str, n: f64, decimals: usize, args: &[(&str, &dyn Display)]) -> String {
-    let lang = CURRENT.load(Ordering::Relaxed);
+    decimal_in(CURRENT.load(Ordering::Relaxed), key, n, decimals, args)
+}
+
+/// [`trn_decimal`] in language `lang` (an index into [`LANGS`]).
+fn decimal_in(lang: usize, key: &str, n: f64, decimals: usize, args: &[(&str, &dyn Display)]) -> String {
     let count = Decimal::new(n, decimals);
     let text = counted_by(lang, key, |code| count.plural(code));
-    let shown = local_numbers_in(&count.text, current_code());
+    let shown = local_numbers_in(&count.text, LANGS.get(lang).map_or("en", |l| l.code));
     let mut all: Vec<(&str, &dyn Display)> = vec![("n", &shown)];
     all.extend_from_slice(args);
     fill(text, &all)
