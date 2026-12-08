@@ -40,15 +40,20 @@ fn labelled(u: &mut Ui) -> Vec<Pos2> {
 /// A "Card" component with a slot "Content" that prefers "Star", components "Heart", "Star" and
 /// "Glyph 1" to "Glyph 12", and an instance of Card. Returns (session, card, instance, star).
 fn setup() -> (Session, NodeId, NodeId, NodeId) {
+    setup_with(12)
+}
+
+/// [`setup`] with "Glyph 1" to "Glyph `glyphs`".
+fn setup_with(glyphs: usize) -> (Session, NodeId, NodeId, NodeId) {
     let mut s = Session::new();
-    let mut comp = |s: &mut Session, name: &str, k: usize| {
+    let comp = |s: &mut Session, name: &str, k: usize| {
         let f =
             id(s.execute("frame.create", &json!({"x": 400 + (k % 10) * 40, "y": (k / 10) * 40, "width": 24, "height": 24, "name": name})).unwrap());
         id(s.execute("component.create", &json!({"ids": [f]})).unwrap())
     };
     comp(&mut s, "Heart", 0);
     let star = comp(&mut s, "Star", 1);
-    for k in 1..=12 {
+    for k in 1..=glyphs {
         comp(&mut s, &format!("Glyph {k}"), k + 1);
     }
     let card = id(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 200, "height": 120, "name": "Card"})).unwrap());
@@ -150,9 +155,10 @@ fn component(u: &Ui, name: &str) -> NodeId {
     doc.nodes().find(|n| n.name == name && matches!(n.kind, NodeKind::Component { .. })).unwrap().id
 }
 
-#[test]
-fn the_preferred_menu_filters_and_toggles_with_the_keyboard_staying_open() {
-    let (mut s, card, _, star) = setup();
+/// Selects `card`, opens its slot's Edit property window and the Preferred components menu in it;
+/// returns what was on screen before the menu opened.
+fn open_preferred(s: Session, card: NodeId) -> (Ui, Vec<Pos2>) {
+    let mut s = s;
     s.execute("select.set", &json!({"ids": [card.0]})).unwrap();
     let mut u = ui(s);
     let edit = tree(&mut u).into_iter().find(|n| n.label() == Some("Edit property") && n.bounds().is_some()).expect("the slot's edit button");
@@ -165,6 +171,18 @@ fn the_preferred_menu_filters_and_toggles_with_the_keyboard_staying_open() {
         .expect("the preferred menu");
     let before = labelled(&mut u);
     click(&mut u, centre(&menu));
+    (u, before)
+}
+
+/// Where the menu's row `name` is on screen.
+fn row_at(u: &mut Ui, before: &[Pos2], name: &str) -> Option<Pos2> {
+    tree(u).iter().find(|n| n.label() == Some(name) && n.bounds().is_some() && !before.contains(&centre(n))).map(centre)
+}
+
+#[test]
+fn the_preferred_menu_filters_and_toggles_with_the_keyboard_staying_open() {
+    let (s, card, _, star) = setup();
+    let (mut u, before) = open_preferred(s, card);
     assert!(shown(&mut u, &before, "✓ Star") && shown(&mut u, &before, "Heart"), "ticked and unticked components");
     typed(&mut u, "GLYPH 1");
     assert!(shown(&mut u, &before, "Glyph 1") && shown(&mut u, &before, "Glyph 11"));
@@ -192,4 +210,55 @@ fn the_preferred_menu_filters_and_toggles_with_the_keyboard_staying_open() {
     key(&mut u, Key::Escape);
     assert!(!shown(&mut u, &before, "Heart"), "closed");
     assert_eq!(u.app.ui.prop_edit.as_ref().map(|e| e.name.as_str()), Some("Content"), "the window stays");
+}
+
+#[test]
+fn ticking_with_enter_far_down_the_list_keeps_it_scrolled_there() {
+    let (s, card, _, star) = setup_with(60);
+    let (mut u, before) = open_preferred(s, card);
+    // Step far past the rows that fit, and tick that one: the list scrolls to it.
+    for _ in 0..40 {
+        key(&mut u, Key::ArrowDown);
+    }
+    key(&mut u, Key::Enter);
+    u.frame(vec![]);
+    let ticked = *preferred(&u, card).last().unwrap();
+    assert_ne!(ticked, star);
+    let name = u.app.session.doc().unwrap().node(ticked).unwrap().name.clone();
+    let at = row_at(&mut u, &before, &format!("✓ {name}")).expect("still open, the row ticked");
+    // Scrolled back to the top, the 41st row would be far below the menu, off the screen.
+    let search = tree(&mut u).into_iter().find(|n| n.role() == Role::TextInput && !before.contains(&centre(n))).map(|n| centre(&n)).unwrap();
+    assert!(at.y > search.y && at.y - search.y < 400.0, "the row ticked stays in view in the menu: {search:?} → {at:?}");
+    // Enter again unticks it, where it is.
+    key(&mut u, Key::Enter);
+    u.frame(vec![]);
+    assert_eq!(preferred(&u, card), [star]);
+    assert_eq!(row_at(&mut u, &before, &name), Some(at), "the list stays where it was");
+    // The next one down ticks as well.
+    key(&mut u, Key::ArrowDown);
+    key(&mut u, Key::Enter);
+    u.frame(vec![]);
+    let next = *preferred(&u, card).last().unwrap();
+    assert_ne!(next, ticked, "another one ticked");
+    let next = u.app.session.doc().unwrap().node(next).unwrap().name.clone();
+    let below = row_at(&mut u, &before, &format!("✓ {next}")).expect("the second one ticked, on screen");
+    assert!(below.y > search.y && below.y - search.y < 400.0, "in view in the menu: {search:?} → {below:?}");
+}
+
+#[test]
+fn after_a_click_on_a_preferred_component_typing_searches_again() {
+    let (s, card, _, star) = setup();
+    let (mut u, before) = open_preferred(s, card);
+    let heart = row_at(&mut u, &before, "Heart").expect("Heart in the menu");
+    click(&mut u, heart);
+    u.frame(vec![]);
+    assert_eq!(preferred(&u, card), [star, component(&u, "Heart")]);
+    assert!(shown(&mut u, &before, "✓ Heart"), "still open, Heart ticked");
+    // The search has the keyboard again: typing filters straight away.
+    typed(&mut u, "glyph 3");
+    assert!(shown(&mut u, &before, "Glyph 3"));
+    assert!(!shown(&mut u, &before, "✓ Heart") && !shown(&mut u, &before, "✓ Star"), "the rest are filtered out");
+    key(&mut u, Key::Enter);
+    u.frame(vec![]);
+    assert_eq!(preferred(&u, card), [star, component(&u, "Heart"), component(&u, "Glyph 3")]);
 }

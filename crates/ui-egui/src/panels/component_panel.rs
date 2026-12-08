@@ -1220,6 +1220,8 @@ struct CompSearch<'a> {
     moved: bool,
     /// The component Enter picked.
     entered: Option<NodeId>,
+    /// The search field, which takes the keyboard back after a click on a row of a menu that stays open.
+    query: Id,
 }
 
 /// The menu `field` opens, at least `width` wide, listing `groups` (made only while it is open)
@@ -1255,7 +1257,12 @@ fn component_menu_with<'a>(
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .style(crate::right::menu_style);
     let header = |ui: &mut Ui| comp_search(ui, field.id, width, opened, keep_open, groups());
-    let list = |ui: &mut Ui, found: CompSearch| found.entered.or_else(|| comp_rows(ui, &found, &checked, keep_open));
+    let list = |ui: &mut Ui, found: CompSearch| match found.entered {
+        // A menu that stays open keeps its rows (and so where its list is scrolled to) on that frame.
+        Some(c) if keep_open => comp_rows(ui, &found, &checked, keep_open).or(Some(c)),
+        Some(c) => Some(c),
+        None => comp_rows(ui, &found, &checked, keep_open),
+    };
     match footer {
         Some(footer) => menu.show_ui_with_header_and_footer(header, list, footer).and_then(|(picked, ())| picked),
         None => menu.show_ui_with_header(header, list).flatten(),
@@ -1277,9 +1284,10 @@ fn comp_search<'a>(ui: &mut Ui, field: Id, width: f32, opened: bool, keep_open: 
         let down = i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) as i64;
         (down - i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) as i64, i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
     });
+    let query = field.with("comp_query");
     let r = ui.add(
         egui::TextEdit::singleline(&mut q)
-            .id(field.with("comp_query"))
+            .id(query)
             // Escape clears the search (above) and keeps the keyboard here; with nothing to clear it closes the menu.
             .event_filter(egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, tab: false, escape: true })
             .hint_text(tr("Search"))
@@ -1311,7 +1319,7 @@ fn comp_search<'a>(ui: &mut Ui, field: Id, width: f32, opened: bool, keep_open: 
         ui.close();
     }
     ui.data_mut(|d| d.insert_temp(state, (q, hi)));
-    CompSearch { groups, hi, moved, entered }
+    CompSearch { groups, hi, moved, entered, query }
 }
 
 /// A component menu's rows for what its search `found` (the one Up and Down are on lit); the
@@ -1338,7 +1346,10 @@ fn comp_rows(ui: &mut Ui, found: &CompSearch, checked: &impl Fn(NodeId) -> bool,
             }
             if resp.clicked() {
                 picked = Some(*c);
-                if !keep_open {
+                if keep_open {
+                    // The click took the keyboard from the search: give it back, to type the next one.
+                    ui.memory_mut(|m| m.request_focus(found.query));
+                } else {
                     ui.close();
                 }
             }
