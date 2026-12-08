@@ -183,12 +183,15 @@ impl Styled {
         }
         let mut out = BezPath::new();
         let miter = props.miter_limit.clamp(1.0, 100.0);
+        // The band's caps where a point has none of its own: a dashed stroke drawn solid (too many
+        // dashes) keeps its Dash cap, as it does without point styles.
+        let [layer_start, layer_end] = props.band_caps();
         for run in &self.runs {
             let style = kurbo::Stroke::new(width)
                 .with_join(kjoin(props.join))
                 .with_miter_limit(miter)
-                .with_start_cap(kcap(self.cap_at(run.start, props.cap_start)))
-                .with_end_cap(kcap(self.cap_at(run.end, props.cap_end)));
+                .with_start_cap(kcap(self.cap_at(run.start, layer_start)))
+                .with_end_cap(kcap(self.cap_at(run.end, layer_end)));
             out.extend(kurbo::stroke(run.path.iter(), &style, &kurbo::StrokeOpts::default(), 0.05).elements().iter().copied());
         }
         let all: Vec<Option<f64>> = (0..self.net.vertices.len()).map(|v| self.breaks(v).then_some(f64::INFINITY)).collect();

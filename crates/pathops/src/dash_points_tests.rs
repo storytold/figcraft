@@ -304,3 +304,18 @@ fn a_join_on_a_point_added_mid_line_keeps_the_layers_end_arrow() {
         same_in(&with, &without, (80.0, 115.0), (-15.0, 20.0)).unwrap_or_else(|p| panic!("{dashes:?}: the end arrow differs at {p:?}"));
     }
 }
+
+#[test]
+fn a_pattern_too_dense_to_dash_keeps_the_dash_cap_at_unset_ends() {
+    // `0.001, 0.001` makes far more dashes than a stroke draws (about 120,000 on the L): it draws
+    // solid. Its unset ends keep the square Dash cap, with or without the corner's round join.
+    let net = VectorNetwork { vertices: styled_ell().vertices.iter().map(|v| Vertex { cap: None, ..*v }).collect(), ..styled_ell() };
+    let plain = VectorNetwork { vertices: net.vertices.iter().map(|v| Vertex::new(v.x, v.y)).collect(), ..net.clone() };
+    let props = StrokeProps { dash_cap: Some(StrokeCap::Square), ..dashed(&[0.001, 0.001]) };
+    let styled = stroke_outline_of(&ell(), &props, false, Some(&net));
+    let before = stroke_outline_of(&ell(), &props, false, Some(&plain));
+    assert!(covers(&before, -3.0, 0.0) && covers(&before, 60.0, 63.0), "without the join both ends are square");
+    same_in(&styled, &before, (-8.0, 8.0), (-8.0, 8.0)).unwrap_or_else(|p| panic!("the start differs at {p:?}"));
+    same_in(&styled, &before, (52.0, 68.0), (52.0, 68.0)).unwrap_or_else(|p| panic!("the end differs at {p:?}"));
+    assert!(covers(&before, 64.5, -4.5) && !covers(&styled, 64.5, -4.5), "the corner's own round join still replaces the miter");
+}
