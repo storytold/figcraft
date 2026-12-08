@@ -208,9 +208,26 @@ fn paste_text(app: &mut FigApp, text: &str, (cx, cy): (f64, f64), center: bool) 
         {
             app.failed("file.import", &e);
         }
+    } else if board && center && paste_mind_topics(app, text) {
+        // A list with a mind map node selected: its lines became topics (ahead of the table, which
+        // tab-indented lines would otherwise read as).
     } else if !(board && paste_on_board(app, text, (cx, cy), center)) {
         app.run("text.create", json!({"text": text, "x": cx, "y": cy}));
     }
+}
+
+/// With a mind map node selected or being typed in, a pasted list of two or more lines adds a
+/// topic per line (`board.mindMapPaste`). False when nothing was pasted: no such node, or a single
+/// line, which pastes as text.
+pub(crate) fn paste_mind_topics(app: &mut FigApp, text: &str) -> bool {
+    if figcraft_engine::board::mind_node_target(&app.session).is_none() || figcraft_engine::board::pasted_topics(text).is_none() {
+        return false;
+    }
+    if app.run("board.mindMapPaste", json!({"text": text})).is_some_and(|r| r["more"] == json!(true)) {
+        let most = figcraft_engine::board::MIND_MAX_PASTED;
+        app.toast(trf("A paste adds at most {count} topics: the rest wasn't pasted", &[("count", &most.to_string())]));
+    }
+    true
 }
 
 /// Import SVG markup at `(cx, cy)` (`center`: centred there). An error leaves nothing added and

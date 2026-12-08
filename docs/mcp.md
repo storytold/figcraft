@@ -924,6 +924,15 @@ one undo step and returns the ids it made:
   in that order at once. Another map's node, a node under it and an index out of range are refused.
   One undo step. The outline's Tab, Shift+Tab, Alt+Up, Alt+Down and row drags run it, and so does
   a node dragged onto another node or between two siblings on the canvas.
+- `board.mindMapPaste {id?, text, relation?}` → `{ids, more}`: one topic per non-empty line of
+  `text`, in order, added through `board.mindMapAdd` to the given (or selected, or edited) node: as
+  its last children (`relation: child`, the default for a selected node and always for a first
+  node) or right after it (`relation: sibling`, the default while typing in it). A line indented
+  further than the line above it (a tab or two spaces a step) hangs under that line; leading `-`,
+  `*`, `•`, `1.` and `1)` markers and blank lines are dropped. Text with fewer than two topics is
+  refused (it pastes as text); at most 200 topics are added, `more` saying the rest was left out.
+  The new topics are selected. One undo step. Pasting a list while a mind map node is selected or
+  being typed in runs it.
 - `board.codeBlock {x?, y?, language?, text?, width?, parent?, edit?}` → `{id, text, language}`: a code
   block (`codeBlock` with its `language`): a dark panel holding monospace text (Liberation Mono 16 on a
   24 line where it is embedded or installed). `language` is `bash cpp css go graphql html javascript json

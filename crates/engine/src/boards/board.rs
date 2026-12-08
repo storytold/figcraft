@@ -106,7 +106,8 @@ pub use items::{STICKY_TEXT_SIZE, edit_text, owner_of_text, text_of};
 use items::{add_connected, ink_cmd, next_sticky, shape_cmd, stamp_cmd, sticky_cmd};
 pub(crate) use mindmap::settle_mind_maps;
 pub use mindmap::{
-    MindSides, OutlineRow, OutlineStep, mind_child_sides, mind_node_target, mind_outline, mind_sibling, mind_sides, outline_drop, outline_step,
+    MIND_MAX_PASTED, MindSides, OutlineRow, OutlineStep, mind_child_sides, mind_node_target, mind_outline, mind_sibling, mind_sides, outline_drop,
+    outline_step, pasted_topics,
 };
 pub(crate) use reshape::path_handle_at;
 pub use reshape::{bend_of, selected_connector_handles};
@@ -332,6 +333,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "{id (a mind map node, not a first one), parent? (a node of the same map, not under it; default its own), index? (its place among the parent's other children in outline order, a whole number from 0 to their count; default the end)} → {id, parent, index}  the node and everything under it hang from that parent there, growing the way of the sibling it lands next to, and the map lays itself out again in that order; a node dragged onto another node or between two siblings on the canvas runs it",
             true,
             mindmap::mind_map_move
+        ),
+        spec!(
+            "board.mindMapPaste",
+            "Paste topics",
+            "{id? (a mind map node; default the selected or edited one), text (one topic a line: a tab or two spaces more than the line above hangs it under that line; leading -, *, • and 1. markers and blank lines are dropped; at least two topics, at most 200), relation?: child|sibling (default sibling while typing in that node, else child; the first node takes children)} → {ids, more (lines past the 200th were left out)}  the topics in order as the node's last children or right after it, through board.mindMapAdd, one undo step; selects them",
+            false,
+            mindmap::mind_map_paste
         ),
         spec!(
             "board.codeBlock",

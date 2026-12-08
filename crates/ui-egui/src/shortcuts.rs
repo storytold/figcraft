@@ -897,8 +897,12 @@ fn match_style_chord(m: Modifiers) -> bool {
 }
 
 /// Paste `t` into the edit: with the formatting it was copied with when it's the characters
-/// FigCraft last copied and `match_style` is off, otherwise in the style at the caret.
+/// FigCraft last copied and `match_style` is off, otherwise in the style at the caret. In a mind
+/// map node, a list of several lines becomes topics after it instead.
 fn paste_text(app: &mut FigApp, ctx: &Context, t: &str, match_style: bool) {
+    if crate::menus::paste_mind_topics(app, t) {
+        return;
+    }
     let pasted = t.replace("\r\n", "\n").replace('\r', "\n");
     let Some(copied) = app.ui.text_copy.clone().filter(|c| !match_style && c.text == pasted) else {
         insert_text(app, ctx, t);

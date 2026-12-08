@@ -18,6 +18,7 @@ mod select_layer;
 mod tree;
 
 pub use clipboard::paste;
+pub(crate) use clipboard::paste_mind_topics;
 use clipboard::{figcraft_svg_export, text_layers_text};
 use palette::palette;
 #[cfg(test)]
