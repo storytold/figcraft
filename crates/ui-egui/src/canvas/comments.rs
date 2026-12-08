@@ -1160,7 +1160,6 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
     let doc = ds.doc.clone();
     let me = me(app);
     let legacy = cc::legacy_default(&app.session, &me);
-    app.ui.comments.panel_hover = None;
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         ui.add_space(16.0);
@@ -1326,7 +1325,25 @@ pub fn presenter(app: &mut FigApp, ctx: &egui::Context, frame: NodeId, place: cr
     if let Some(c) = open.and_then(|o| doc.comment(o)).filter(|c| cc::frame_of(&doc, c) == Some(frame) && !list.iter().any(|x| x.id == c.id)) {
         list.push(c);
     }
-    let pins: Vec<Pin> = list.iter().map(|c| Pin::of(c, &me, legacy, to_screen(c.position(&doc)))).filter(|p| clip.contains(p.at)).collect();
+    let pins: Vec<Pin> = list
+        .iter()
+        .map(|c| {
+            let area = c.area_corners(&doc).map(|q| q.map(|p| to_screen((p.x, p.y))));
+            Pin { area, ..Pin::of(c, &me, legacy, to_screen(c.position(&doc))) }
+        })
+        .filter(|p| clip.contains(p.at))
+        .collect();
+    // An area comment's region shows while its pin is hovered or its thread is open, over the
+    // presented frame and under the pins.
+    let hover = ctx.input(|i| i.pointer.hover_pos());
+    let areas = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, Id::unique("present_comment_areas"))).with_clip_rect(clip);
+    for p in &pins {
+        if let Some(q) = p.area
+            && (open == Some(p.id) || hover.is_some_and(|h| pin_rect(p.at).contains(h)))
+        {
+            paint_area(&areas, q);
+        }
+    }
     let mut clicked = None;
     for p in &pins {
         let r = pin_rect(p.at);
