@@ -188,6 +188,9 @@ pub struct Session {
     pub agent: Option<String>,
     /// Where an attached AI agent last worked ([`Session::agent_presence_at`]): display only.
     pub agent_presence: Option<agent::AgentPresence>,
+    /// The instance "Go to main component" came from, while the main it went to is still the
+    /// selection there (`component.returnToInstance`).
+    pub(crate) return_point: Option<cmd::component::ReturnPoint>,
     /// The view follows that agent (`agent.follow`, [`Session::agent_following`]).
     pub(crate) agent_follow: Option<agent::AgentFollow>,
 }
@@ -304,6 +307,8 @@ mod board_widgets_tests;
 mod boolean_cap_tests;
 #[cfg(test)]
 mod boolean_radius_tests;
+#[cfg(test)]
+mod booleans_each_tests;
 #[cfg(test)]
 mod booleans_tests;
 #[cfg(test)]
@@ -858,6 +863,8 @@ mod vector_multi_behaviour_tests;
 mod vector_offset_tests;
 #[cfg(test)]
 mod vector_path_set_tests;
+#[cfg(test)]
+mod version_compare_tests;
 #[cfg(test)]
 mod version_preview_tests;
 #[cfg(test)]

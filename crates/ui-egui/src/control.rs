@@ -1532,6 +1532,19 @@ fn ui_set_styles(app: &mut FigApp, p: &Value) -> Result<(), String> {
             c.split = x.clamp(0.0, 1.0) as f32;
         }
     }
+    // The window comparing two versions: {from, to} (version ids; null or left out: the current
+    // file) opens it, null closes it; `versionCompareMode` is sideBySide or overlay.
+    if let Some(v) = p.get("versionCompare") {
+        app.ui.version_compare = (!v.is_null()).then(|| crate::version_compare::CompareView::requested(v));
+    }
+    if let Some(c) = app.ui.version_compare.as_mut() {
+        match p.get("versionCompareMode").and_then(Value::as_str) {
+            Some("overlay") => c.mode = crate::dev_compare::Mode::Overlay,
+            Some("sideBySide") => c.mode = crate::dev_compare::Mode::SideBySide,
+            Some(_) => return Err("versionCompareMode: sideBySide|overlay".into()),
+            None => {}
+        }
+    }
     // The branch review dialog: a branch id opens it, null closes it; `branchReviewPicks`
     // chooses sides ({<conflict key>: "branch" | "main"}).
     if let Some(v) = p.get("branchReview") {

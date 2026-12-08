@@ -63,7 +63,7 @@ pub fn collect(doc: &Document, ids: &[NodeId]) -> Vec<SelectionColor> {
             continue;
         }
         let Some(n) = doc.node(id) else { continue };
-        if n.is_mask {
+        if n.is_mask && !n.show_mask {
             continue;
         }
         if !matches!(n.kind, NodeKind::BooleanOp { .. }) {

@@ -5,6 +5,9 @@
 //! transition plays as CSS transitions on the two screens' images; going back plays it reversed.
 //! A screen bigger than its device's screen, or with content past its edges on an axis its
 //! overflow scrolls, scrolls inside a box the size of what the player shows of it.
+//! Mouse enter and mouse leave follow their link when the pointer enters or leaves the hotspot;
+//! while hovering shows its screen over the current one until the pointer leaves the hotspot's
+//! place, without a history entry.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -45,27 +48,111 @@ const MAX_SIDE: f64 = 8192.0;
 /// tab) cancels the timers; when the browser brings the page back from its cache, the screen's
 /// delays count again from then.
 ///
+/// Hotspots' `data-enter` and `data-leave` links (`#s…`, `back` or a web link, `-blank` for a new
+/// tab, `-t` and `-r` for a screen link's transition classes) and `data-hover` screens follow the
+/// pointer by position, as in the player: every hotspot of the screen shown under the pointer
+/// (`inside`, top-most first) enters and leaves, and the top-most one that hovers shows its screen
+/// (class `hov`) while the pointer stays where it was. They take no clicks (see the style), so a
+/// click reaches the top-most clicking hotspot below them. A screen change forgets what the pointer
+/// was over without leaving it; only a hotspot hidden under its own hover screen leaves, once the
+/// pointer leaves its place or the window. Touch can't hover, and the pointer acts on nothing while
+/// a transition plays. `go` says whether it did anything: a Back with nowhere to go doesn't stop
+/// the pointer's other triggers, as in the player. A link to the screen under a hover screen just
+/// ends the hover, and Back on a hover screen (clicked or not) returns to the screen it was shown
+/// over, as the player does; a screen change from a hover screen plays from it. On a scrolling
+/// screen a hotspot counts only where it is in view, and scrolling under a still pointer enters
+/// and leaves hotspots as moving it would. A hover screen is no screen change: the delays of the
+/// screen under it keep counting, and one that runs out ends the hover first.
+///
 /// Screens list the sections around them (`data-g`), and `last` keeps the screen shown last in each
-/// section: a link to a section (its `data-g`) opens that screen, else the section's first (`href`).
-const NAV_SCRIPT: &str = "const R=matchMedia('(prefers-reduced-motion: reduce)'),b=document.body,shown=()=>document.querySelector('.s:target')||document.querySelector('.start'),\
-last={},seen=t=>{if(t&&t.dataset.g)for(const g of t.dataset.g.split(' '))last[g]=t.id};\
-let st=history.state||{i:0},cur=shown(),end,tm=[],g=0,on,q=0;seen(cur);\
-const stop=()=>{tm.forEach(clearTimeout);tm=[];g++;on=null};\
-const fire=a=>{if(!a.target){q=a.href.startsWith('javascript:')&&!!history.state;return a.click()}const w=open(a.href,'_blank');if(w)w.opener=null;else{a.hidden=false;a.className='late'}};\
-const arm=()=>{stop();document.querySelectorAll('.late').forEach(a=>{a.hidden=true;a.className=''});on=location.hash;const s=shown(),k=g;\
-s.querySelectorAll('a[data-after]').forEach(a=>{const at=performance.now()+ +a.dataset.after;\
-const w=()=>{if(k!==g||shown()!==s)return;const r=at-performance.now();if(r>0)tm.push(setTimeout(w,Math.min(r,2e9)));else fire(a)};\
-tm.push(setTimeout(w,Math.min(+a.dataset.after,2e9)))})};\
-document.addEventListener('click',e=>{const a=e.target.closest('a');if(!a||a.target)return;\
-if(a.matches('[href^=\"#s\"]')){e.preventDefault();const d=a.dataset.g,h=d&&last[d]?'#'+last[d]:a.hash;if(h!==location.hash){location.hash=h;history.replaceState({i:st.i+1,t:a.dataset.t,r:a.dataset.r},'');arm()}}\
-else if(a.href.startsWith('javascript:')&&history.state)stop()});\
-addEventListener('hashchange',()=>{const n=history.state||{i:0},f=cur,t=shown(),k=q?null:n.i>st.i?n.t:n.i<st.i?st.r:null;q=0;st=n;cur=t;seen(t);if(end)end();if(k!=null&&f&&t&&f!==t&&!R.matches)play(f,t,'t'+k);\
-if(location.hash!==on)arm()});\
-addEventListener('pagehide',stop);addEventListener('pageshow',e=>{if(e.persisted){q=0;arm()}});arm();\
-function play(f,t,c){f.classList.add('out');t.classList.add('in');b.classList.add(c,'from');\
-const a=t.getBoundingClientRect(),o=f.getBoundingClientRect();f.style.setProperty('--clip',`inset(${a.top-o.top}px ${o.right-a.right}px ${o.bottom-a.bottom}px ${a.left-o.left}px)`);\
-b.offsetWidth;b.classList.remove('from');\
-const s=parseFloat(getComputedStyle(t.querySelector('.m')).transitionDuration)||0,h=setTimeout(end=()=>{clearTimeout(h);end=null;f.style.removeProperty('--clip');f.classList.remove('out');t.classList.remove('in');b.classList.remove(c)},s*1000+50)}";
+/// section: a link to a section (its `data-g`, `data-enter-g` and so on) opens that screen, else
+/// the section's first (the link's own screen).
+const NAV_SCRIPT: &str = concat!(
+    "const R=matchMedia('(prefers-reduced-motion: reduce)'),b=document.body;",
+    "const under=()=>document.querySelector('.s:target')||document.querySelector('.start'),shown=()=>h?h.s:under();",
+    "const last={},seen=t=>{const s=t?.dataset?.g;if(s)for(const d of s.split(' '))last[d]=t.id};",
+    "let h=null,inside=[],st=history.state||{i:0},cur=shown(),end,tm=[],g=0,on,q=0;seen(cur);",
+    "const stop=()=>{tm.forEach(clearTimeout);tm=[];g++;on=null};",
+    "const fire=a=>{if(h)unhover();if(!a.target){q=a.href.startsWith('javascript:')&&!!history.state;return a.click()}",
+    "const w=open(a.href,'_blank');if(w)w.opener=null;else{a.hidden=false;a.className='late'}};",
+    "const arm=()=>{stop();document.querySelectorAll('.late').forEach(a=>{a.hidden=true;a.className=''});on=location.hash;const s=under(),k=g;",
+    "s.querySelectorAll('a[data-after]').forEach(a=>{const at=performance.now()+ +a.dataset.after;",
+    "const w=()=>{if(k!==g||under()!==s)return;const r=at-performance.now();if(r>0)tm.push(setTimeout(w,Math.min(r,2e9)));else fire(a)};",
+    "tm.push(setTimeout(w,Math.min(+a.dataset.after,2e9)))})};",
+    "const go=(t,nt,m)=>{if(t==='back'){if(h)unhover();else if(!history.state)return;else{stop();history.back()}}",
+    "else if(t[0]==='#'){if(m.g&&last[m.g])t='#'+last[m.g];if(h&&t==='#'+under().id)unhover();",
+    "else if(t!==location.hash){inside=[];location.hash=t;history.replaceState({i:st.i+1,t:m.t,r:m.r},'');arm()}else return}",
+    // Without a click a browser may block the new tab as a pop-up: then the link opens here.
+    "else{const w=nt&&open(t,'_blank');if(w)w.opener=null;else location.href=t}return 1};",
+    "const act=(a,k)=>{const d=a.dataset;return d[k]&&go(d[k],k+'Blank'in d,{t:d[k+'T'],r:d[k+'R'],g:d[k+'G']})};",
+    // Back is the only `javascript:` link.
+    "document.addEventListener('click',e=>{const a=e.target.closest('a');if(!a||a.target)return;",
+    "const back=a.href.startsWith('javascript:');if(back||a.matches('[href^=\"#s\"]')){e.preventDefault();go(back?'back':a.hash,0,a.dataset)}});",
+    "const unhover=left=>{if(h){const a=h.a;h.s.classList.remove('hov');b.classList.remove('h');h=null;inside=[];",
+    "return left&&act(a,'leave')}};",
+    // A hotspot counts only where it shows: inside the box its screen scrolls in, if it has one.
+    "const clip=(r,v)=>({left:Math.max(r.left,v.left),top:Math.max(r.top,v.top),right:Math.min(r.right,v.right),bottom:Math.min(r.bottom,v.bottom)});",
+    "let px,py;const track=(x,y)=>{if(end)return;px=x;py=y;if(h&&!(x>=h.r.left&&x<h.r.right&&y>=h.r.top&&y<h.r.bottom)&&unhover(1))return;",
+    "const sh=shown(),v=(sh.querySelector('.v')||sh).getBoundingClientRect();",
+    "const hits=x==null?[]:[...sh.querySelectorAll('a:not([data-after])')].filter(a=>{const r=clip(a.getBoundingClientRect(),v);",
+    "return x>=r.left&&x<r.right&&y>=r.top&&y<r.bottom}).reverse();",
+    "const left=inside.filter(a=>!hits.includes(a)),entered=hits.filter(a=>!inside.includes(a));inside=hits;",
+    "for(const a of left)if(act(a,'leave'))return;for(const a of entered)if(act(a,'enter'))return;",
+    "const top=hits.find(a=>a.dataset.hover),s=top&&!h&&entered.includes(top)&&document.querySelector(top.dataset.hover);",
+    "if(s){h={a:top,r:clip(top.getBoundingClientRect(),v),s};s.classList.add('hov');b.classList.add('h');inside=[]}};",
+    "document.addEventListener('pointermove',e=>{if(e.pointerType!=='touch')track(e.clientX,e.clientY)});",
+    // Scrolling moves hotspots under a pointer that stays still.
+    "document.addEventListener('scroll',()=>{if(px!=null)track(px,py)},true);",
+    "document.documentElement.addEventListener('pointerleave',e=>{if(e.pointerType!=='touch')track()});",
+    "addEventListener('hashchange',()=>{const f=h?h.s:cur;unhover();inside=[];",
+    "const n=history.state||{i:0},t=shown(),k=q?null:n.i>st.i?n.t:n.i<st.i?st.r:null;q=0;st=n;cur=t;seen(t);if(end)end();if(k!=null&&f&&t&&f!==t&&!R.matches)play(f,t,'t'+k);",
+    "if(location.hash!==on)arm()});",
+    "addEventListener('pagehide',stop);addEventListener('pageshow',e=>{if(e.persisted){q=0;arm()}});arm();",
+    "function play(f,t,c){f.classList.add('out');t.classList.add('in');b.classList.add(c,'from');",
+    "const a=t.getBoundingClientRect(),o=f.getBoundingClientRect();f.style.setProperty('--clip',`inset(${a.top-o.top}px ${o.right-a.right}px ${o.bottom-a.bottom}px ${a.left-o.left}px)`);",
+    "b.offsetWidth;b.classList.remove('from');",
+    "const s=parseFloat(getComputedStyle(t.querySelector('.m')).transitionDuration)||0,w=setTimeout(end=()=>{clearTimeout(w);end=null;f.style.removeProperty('--clip');f.classList.remove('out');t.classList.remove('in');b.classList.remove(c)},s*1000+50)}"
+);
+
+/// The trigger a hotspot's link answers to in the exported page.
+#[derive(Clone, Copy, PartialEq)]
+enum On {
+    Click,
+    Enter,
+    Leave,
+    Hover,
+}
+
+impl On {
+    fn of(t: &Trigger) -> Option<On> {
+        match t {
+            Trigger::OnClick | Trigger::MouseDown | Trigger::MouseUp => Some(On::Click),
+            Trigger::MouseEnter => Some(On::Enter),
+            Trigger::MouseLeave => Some(On::Leave),
+            Trigger::OnHover => Some(On::Hover),
+            _ => None,
+        }
+    }
+
+    /// The name of the `data-` attribute holding the link (clicks use `href`).
+    fn attr(self) -> &'static str {
+        match self {
+            On::Click => "href",
+            On::Enter => "enter",
+            On::Leave => "leave",
+            On::Hover => "hover",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            On::Click => "a click",
+            On::Enter => "a mouse enter",
+            On::Leave => "a mouse leave",
+            On::Hover => "a while hovering",
+        }
+    }
+}
 
 /// How a navigate link changes screens: its transition, duration (ms) and easing.
 type Motion = (Transition, u32, Easing);
@@ -176,12 +263,42 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
             if !(r.width() > 0.0 && r.height() > 0.0) {
                 continue;
             }
-            let Some(link) = link_of(&doc, node, &index, &mut left_out) else { continue };
+            let links = links_of(&doc, node, &index, &mut left_out);
+            if links.is_empty() {
+                continue;
+            }
+            let mut attrs = String::new();
+            for (on, link) in &links {
+                let name = on.attr();
+                let _ = match (on, link) {
+                    // A click is a link, with its transition classes.
+                    (On::Click, link) => write!(attrs, " {}", link_attrs(link, &groups, &mut motions)),
+                    (_, Link::Screen(j, ..)) => write!(attrs, " data-{name}=\"#s{j}\""),
+                    (_, Link::Back) => write!(attrs, " data-{name}=\"back\""),
+                    (_, Link::Url { url, new_tab }) => {
+                        write!(attrs, " data-{name}=\"{}\"{}", attr_escape(url), if *new_tab { format!(" data-{name}-blank") } else { String::new() })
+                    }
+                };
+                // A pointer link's transition and its reverse: `data-enter-t` and so on. While
+                // hovering shows at once.
+                if let Link::Screen(_, (tr, ms, easing), section) = *link
+                    && matches!(on, On::Enter | On::Leave)
+                {
+                    for (attr, tr) in [("t", tr), ("r", tr.reversed())] {
+                        if tr != Transition::Instant {
+                            let _ = write!(attrs, " data-{name}-{attr}=\"{}\"", motion_class(&mut motions, tr, ms, easing));
+                        }
+                    }
+                    // The section it goes to, as a click's `data-g`.
+                    if let Some(g) = section.and_then(|g| groups.get(&g)) {
+                        let _ = write!(attrs, " data-{name}-g=\"{g}\"");
+                    }
+                }
+            }
             let pct = |v: f64, of: f64| v / of * 100.0;
             let _ = write!(
                 s,
-                "<a {} aria-label=\"{}\" style=\"left:{:.3}%;top:{:.3}%;width:{:.3}%;height:{:.3}%\"></a>",
-                link_attrs(&link, &groups, &mut motions),
+                "<a{attrs} aria-label=\"{}\" style=\"left:{:.3}%;top:{:.3}%;width:{:.3}%;height:{:.3}%\"></a>",
                 attr_escape(&doc.get(node)?.name),
                 pct(r.x0 - area.x0, w),
                 pct(r.y0 - area.y0, h),
@@ -213,7 +330,7 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
         "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><style>\
          html,body{{margin:0;height:100%}}body{{display:flex;align-items:center;justify-content:center;overflow:hidden;background:{}}}\
          .s{{display:none;position:relative;flex:none}}.s:target,.start{{display:block}}.s:target~.start{{display:none}}\
-         .s img{{display:block;width:100%;height:100%}}.s a{{position:absolute}}\
+         .s img{{display:block;width:100%;height:100%}}body.h .s{{display:none!important}}body.h .s.hov{{display:block!important}}.s a{{position:absolute}}.s a:not([href]){{pointer-events:none}}\
          .v{{width:100%;height:100%}}.c{{position:relative}}.s a:focus-visible{{outline:2px solid #0d99ff;outline-offset:2px}}.v:focus-visible{{outline:2px solid #0d99ff;outline-offset:-2px}}\
          .s a.late{{left:50%;bottom:12px;transform:translateX(-50%);max-width:90%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;\
          padding:8px 12px;border-radius:6px;background:#fff;color:#000;box-shadow:0 1px 4px #0006;font:13px system-ui,sans-serif}}\
@@ -278,32 +395,54 @@ fn scroll_area(doc: &Document, frame: NodeId, device: Option<&Device>) -> Option
     (view.0 > 0.0 && view.1 > 0.0 && (content.0 > view.0 || content.1 > view.1)).then_some((view, content))
 }
 
-/// The link a hotspot's click makes: its first click interaction's first navigate, back or open
-/// link action. What the page can't play goes into `left_out`; After delay is `delayed_links`'.
-fn link_of(doc: &Document, node: NodeId, index: &HashMap<NodeId, usize>, left_out: &mut BTreeSet<String>) -> Option<Link> {
-    let mut link = None;
-    for it in &doc.node(node)?.interactions {
+/// The links a hotspot makes, at most one per trigger: for each of click (or mouse down / up),
+/// mouse enter, mouse leave and while hovering, its first interaction's first navigate, back or
+/// open link action (while hovering: navigate only). What the page can't play goes into
+/// `left_out`; After delay is `delayed_links`'.
+fn links_of(doc: &Document, node: NodeId, index: &HashMap<NodeId, usize>, left_out: &mut BTreeSet<String>) -> Vec<(On, Link)> {
+    let mut links: Vec<(On, Link)> = Vec::new();
+    let Some(n) = doc.node(node) else { return links };
+    for it in &n.interactions {
         if matches!(it.trigger, Trigger::AfterDelay { .. }) {
             continue;
         }
-        if !matches!(it.trigger, Trigger::OnClick | Trigger::MouseDown | Trigger::MouseUp) {
+        let Some(on) = On::of(&it.trigger) else {
             left_out.insert(format!("\u{201c}{}\u{201d} interactions", trigger_kind(&it.trigger)));
             continue;
-        }
+        };
         if it.delay_secs() > 0.0 {
             left_out.insert("delays (links act at once)".into());
         }
         for a in &it.actions {
-            match (&link, action_link(doc, it, a, index, left_out)) {
-                (None, found) => link = found,
-                (Some(_), Some(_)) => {
-                    left_out.insert("a click's links after its first".into());
+            let found = match a {
+                Action::Back | Action::OpenUrl { .. } if on == On::Hover => {
+                    left_out.insert("back and open link while hovering (it shows a frame)".into());
+                    None
                 }
-                (Some(_), None) => {}
+                // While hovering shows its frame at once.
+                Action::Navigate { .. } if on == On::Hover => {
+                    if it.transition != Transition::Instant {
+                        left_out.insert("transitions while hovering (its frame shows at once)".into());
+                    }
+                    action_link(doc, &Interaction { transition: Transition::Instant, ..it.clone() }, a, index, left_out)
+                }
+                Action::OpenUrl { url, new_tab: true } if is_web_link(url) && on != On::Click => {
+                    left_out.insert(
+                        "new tabs from mouse enter or leave (where browsers block them as pop-ups, the link opens in the prototype's tab)".into(),
+                    );
+                    action_link(doc, it, a, index, left_out)
+                }
+                _ => action_link(doc, it, a, index, left_out),
+            };
+            let Some(found) = found else { continue };
+            if links.iter().any(|(o, _)| *o == on) {
+                left_out.insert(format!("{}'s links after its first", on.name()));
+            } else {
+                links.push((on, found));
             }
         }
     }
-    link
+    links
 }
 
 /// The After delay interactions in `frame`, on it or any layer in it (the player times them all
