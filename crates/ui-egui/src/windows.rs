@@ -35,7 +35,8 @@ pub struct Window {
     /// Where it was opened: the only place and size its viewport asks for ([`show`]). Never the
     /// tracked `geo`, which is a frame old and in the points of the screen it was on: egui turns a
     /// change there into a move and resize, which fought a drag, and between screens of different
-    /// scales threw the window back onto the screen it left, over and over (#1318).
+    /// scales threw the window back onto the screen it left, over and over (#1318). Full screen
+    /// is not asked of the viewport: [`enter_full_screen`] enters it on the first frame.
     place: Geometry,
     /// Which window of the restored session it is: online files still on their way open in it
     /// (and keep it open until they arrive, or can't).
@@ -875,7 +876,6 @@ pub(crate) fn show(app: &FigApp, ctx: &Context) {
             .with_inner_size(w.place.size)
             .with_min_inner_size([800.0, 500.0])
             .with_maximized(w.place.maximized)
-            .with_fullscreen(w.place.fullscreen)
             .with_drag_and_drop(true);
         if let Some(p) = w.place.pos {
             b = b.with_position(p);
@@ -968,11 +968,22 @@ pub(crate) fn as_window<R>(app: &mut FigApp, id: u64, f: impl FnOnce(&mut FigApp
     Some(r)
 }
 
+/// A window placed full screen enters it on its first frame, once it is open where [`show`] put it.
+/// Opened full screen, it kept that place on Windows with the desktop showing around it (#3141).
+pub(crate) fn enter_full_screen(app: &mut FigApp, id: u64, ctx: &Context) {
+    if let Some(w) = app.windows.list.iter_mut().find(|w| w.id == id)
+        && std::mem::take(&mut w.place.fullscreen)
+    {
+        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+    }
+}
+
 /// One frame of window `id`, with its state swapped in.
 fn draw(app: &mut FigApp, id: u64, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let files_before = app.session.docs.len();
     let prefs = app.session.prefs.clone();
+    enter_full_screen(app, id, &ctx);
     let Some(e) = enter(app, id) else { return };
     if ctx.input(|i| i.viewport().focused == Some(true)) {
         app.windows.focused = id;

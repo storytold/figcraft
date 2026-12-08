@@ -160,6 +160,40 @@ fn another_window_moved_by_the_person_gets_no_move_or_resize_back() {
     assert_eq!(rect, json!([-1500.0, 400.0, 1200.0, 800.0]));
 }
 
+/// Asserts another window placed full screen opens at its place and enters full screen on its
+/// first frame, once: opened full screen, it kept its windowed place on Windows, with the desktop
+/// showing above and left of it (#3141).
+#[test]
+fn another_window_placed_full_screen_enters_it_once_it_is_open() {
+    use egui::{ViewportCommand, pos2, vec2};
+    let mut s = Session::empty();
+    for n in ["A", "B"] {
+        s.execute("file.new", &json!({"name": n})).unwrap();
+    }
+    let ctx = crate::framework::headless_context();
+    ctx.set_embed_viewports(false);
+    let mut app = FigApp::new(s, Box::new(NoServices));
+    frame(&ctx, &mut app, false);
+    let a = app.session.docs[0].uid;
+    let at = crate::restore::Geometry { pos: Some(pos2(300.0, 200.0)), size: vec2(1000.0, 700.0), maximized: false, fullscreen: true };
+    let w = crate::windows::push(&mut app, crate::UiState::default(), at);
+    crate::windows::take_tabs(&mut app, w, &[a], Some(a));
+    let opened = builder_of(&ctx, &mut app, w);
+    assert_ne!(opened.fullscreen, Some(true), "not opened full screen");
+    assert_eq!(opened.position, at.pos, "opened at its place");
+    // The window's frames: the first enters full screen, later ones leave it be.
+    let mut first_frame = || {
+        let mut out = ctx.run_ui(RawInput::default(), |ui| crate::windows::enter_full_screen(&mut app, w, ui.ctx()));
+        out.textures_delta.clear();
+        out.viewport_output.remove(&ViewportId::ROOT).map(|v| v.commands).unwrap_or_default()
+    };
+    assert!(first_frame().contains(&ViewportCommand::Fullscreen(true)), "full screen once open");
+    assert!(!first_frame().iter().any(|c| matches!(c, ViewportCommand::Fullscreen(_))), "asked once");
+    // Nor does a later main-window frame ask the open window for full screen.
+    let (sent, _) = opened.clone().patch(builder_of(&ctx, &mut app, w));
+    assert!(!sent.iter().any(|c| matches!(c, ViewportCommand::Fullscreen(_))), "{sent:?}");
+}
+
 /// Asserts a hidden other window answers edits and inspection in its own file while the main
 /// window keeps its file, and a capture parks with a deadline and times out once.
 #[test]
