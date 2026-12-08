@@ -266,7 +266,8 @@ fn a_file_with_more_guides_than_a_layer_keeps_and_guides_missing_fields_opens() 
     let page = guides_of(&back, "Page 1");
     assert_eq!(page.len(), 1024);
     assert_eq!(page[..2], [horizontal(0.0), horizontal(1.0)]);
-    assert!(warnings.iter().any(|w| w.contains("ruler guides past 1024")), "{warnings:?}");
+    // The rest are left out without a note, as an unreadable guide is.
+    assert!(warnings.iter().all(|w| !w.contains("guides")), "{warnings:?}");
 }
 
 #[test]

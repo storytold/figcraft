@@ -8,18 +8,19 @@ use std::collections::{BTreeMap, HashMap};
 use figcraft_doc::Guide;
 use serde_json::{Value, json};
 
-use super::{Kv, each_mapped_layer, glass_source, node_id, origin, own_guid, warn};
+use super::{Kv, each_mapped_layer, glass_source, node_id, origin, own_guid};
 
 /// Where a mapped layer hands its ruler guides to the importer (not a field of the format).
 pub(crate) const GUIDES_FIELD: &str = "figcraftGuides";
-/// Most ruler guides read on one layer; a file with more is hostile or broken, and the rest are skipped.
+/// Most ruler guides read on one layer; a file with more is hostile or broken, and the rest are skipped. Like a guide
+/// that can't be read, they are left out without a note.
 pub(crate) const MAX_GUIDES: usize = 1024;
 
 /// Copy each record's ruler guides onto its mapped layers. An expanded copy shows its component layer's guides, unless
 /// an instance it is in overrides them (the outermost one wins, as for any override); an instance shows its own
 /// override, else its own record's guides, else its main's. Guides whose axis or offset can't be read are skipped. The
 /// cached library branches are covered too: a library component keeps its guides as a local one does.
-pub(super) fn ruler_guides(msg: &Kv, json: &mut Value, warnings: &mut Vec<String>) {
+pub(super) fn ruler_guides(msg: &Kv, json: &mut Value) {
     // Each record's own guides, and the main it is an instance of.
     let mut own: HashMap<String, &Kv> = HashMap::new();
     let mut mains: HashMap<String, String> = HashMap::new();
@@ -46,7 +47,6 @@ pub(super) fn ruler_guides(msg: &Kv, json: &mut Value, warnings: &mut Vec<String
     if own.is_empty() && rows.is_empty() {
         return;
     }
-    let mut capped = 0;
     each_mapped_layer(json, &mut |layer| {
         let Some(id) = layer.get("id").and_then(Value::as_str) else { return };
         let instance = layer.get("type").and_then(Value::as_str) == Some("INSTANCE");
@@ -61,19 +61,17 @@ pub(super) fn ruler_guides(msg: &Kv, json: &mut Value, warnings: &mut Vec<String
         let Some(guides) = glass_source(&rows, id).or(root_row).or_else(|| own.get(own_guid(id))).or_else(|| main.and_then(|m| own.get(&m))) else {
             return;
         };
-        let (list, more) = read(guides);
-        capped += usize::from(more);
+        let list = read(guides);
         if let Some(object) = layer.as_object_mut().filter(|_| !list.is_empty()) {
             let list: Vec<Value> = list.iter().map(|g| json!({"vertical": g.vertical, "offset": g.offset})).collect();
             object.insert(GUIDES_FIELD.to_string(), Value::Array(list));
         }
     });
-    warn("ruler guides past 1024 on one layer were skipped", capped, warnings);
 }
 
-/// The guides of a record's `guides` list, at most [`MAX_GUIDES`], and whether there were more. A guide without an X or
-/// Y axis or a finite offset is skipped.
-fn read(guides: &Kv) -> (Vec<Guide>, bool) {
+/// The guides of a record's `guides` list, at most [`MAX_GUIDES`]. A guide without an X or Y axis or a finite offset is
+/// skipped.
+fn read(guides: &Kv) -> Vec<Guide> {
     let mut out = Vec::new();
     for g in guides.list() {
         let vertical = match g.get("axis").and_then(Kv::str) {
@@ -83,11 +81,11 @@ fn read(guides: &Kv) -> (Vec<Guide>, bool) {
         };
         let Some(offset) = g.get("offset").and_then(Kv::f64).filter(|o| o.is_finite()) else { continue };
         if out.len() == MAX_GUIDES {
-            return (out, true);
+            break;
         }
         out.push(Guide { vertical, offset });
     }
-    (out, false)
+    out
 }
 
 /// The ruler guides [`ruler_guides`] left on mapped layer `j`, checked again: at most [`MAX_GUIDES`], each with a
