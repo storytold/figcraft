@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use super::builder::{builder_overlay, hatched, region_hatch};
 use super::outline::{TextOnScreen, draw_outline, node_quad, outline_colour, outline_shapes, quad, slot_badges, stroke, swap_highlight};
-use super::rulers::{boards, fmt, rulers};
+use super::rulers::{boards, fmt, grid_layers, rulers};
 use super::{
     Align2, COMPONENT, Color32, CornerRadius, Document, FigApp, NodeId, NodeKind, Point, Pos2, Rect, Shape, Stroke, StrokeKind, Tokens, ToolId,
     doc_c32, pos2, selection_box, selection_frame, semibold, tr, vec2,
@@ -23,19 +23,20 @@ pub(super) fn overlays(app: &FigApp, painter: &egui::Painter, t: &Tokens) -> Vec
     if view.pixel_grid_shown() {
         pixel_grid(app, painter);
     }
-    // Layout grids and frame labels for top-level frames (also those in sections); the focus view
-    // labels only its frame.
+    // Layout grids of every frame that shows, nested ones too; the focus view's of its frame.
     let focus = ds.focused();
+    if view.layout_grids {
+        all_layout_grids(app, painter, &doc, focus.unwrap_or(page));
+    }
+    // Frame labels for top-level frames (also those in sections); the focus view labels only its
+    // frame.
     for c in boards(&doc, page).iter().filter(|c| focus.is_none_or(|f| f == **c)) {
         let Some(n) = doc.node(*c) else { continue };
         let Some(b) = doc.world_bounds(*c) else { continue };
-        // Off-screen frames draw neither grids nor a label (labels sit just outside the frame).
+        // Off-screen frames draw no label (labels sit just outside the frame).
         let on_screen = Rect::from_two_pos(app.to_screen(b.x0, b.y0), app.to_screen(b.x1, b.y1)).expand(20.0);
         if !on_screen.intersects(app.canvas.rect) {
             continue;
-        }
-        if view.layout_grids && !n.grids.is_empty() && figcraft_layout::grids_shown(&doc, *c) {
-            layout_grids(app, painter, &doc, *c, n);
         }
         // The focus view's bar names its frame.
         // Board objects (stickies, shapes with text, stamps) are frames without a name label.
@@ -196,6 +197,18 @@ fn pixel_grid(app: &FigApp, painter: &egui::Painter) {
         let s = painter.round_to_pixel_center(app.to_screen(0.0, y).y);
         painter.line_segment([pos2(r.min.x, s), pos2(r.max.x, s)], line);
         y += 1.0;
+    }
+}
+
+/// The layout grids of `root` and of every frame under it that shows ([`grid_layers`]), nested
+/// ones included; off-screen and rotated frames draw none.
+fn all_layout_grids(app: &FigApp, painter: &egui::Painter, doc: &Document, root: NodeId) {
+    for c in grid_layers(doc, root) {
+        let (Some(n), Some(b)) = (doc.node(c), doc.world_bounds(c)) else { continue };
+        let on_screen = Rect::from_two_pos(app.to_screen(b.x0, b.y0), app.to_screen(b.x1, b.y1));
+        if on_screen.intersects(app.canvas.rect) && figcraft_layout::grids_shown(doc, c) {
+            layout_grids(app, painter, doc, c, n);
+        }
     }
 }
 

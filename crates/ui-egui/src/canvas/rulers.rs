@@ -2,7 +2,7 @@ use super::outline::stroke;
 use super::overlays::accent;
 use super::{Align2, Color32, CornerRadius, Document, FigApp, NodeId, NodeKind, Pos2, Rect, Tokens, pos2, regular, semibold, tr, vec2};
 
-/// The layers that get canvas labels and layout grids, in z-order: the page's visible top-level
+/// The layers that get canvas labels, in z-order: the page's visible top-level
 /// layers and, inside sections whose contents show, their visible children (sections nest). A
 /// section comes after its children, so its title pill draws over (and takes clicks from) the
 /// labels of frames near its top-left (#1150).
@@ -22,6 +22,27 @@ pub(super) fn boards(doc: &Document, page: NodeId) -> Vec<NodeId> {
     }
     let mut out = Vec::new();
     walk(doc, page, 0, &mut out);
+    out
+}
+
+/// The layers that draw layout grids, parents before their children: `root` and every layer
+/// under it that has grids and shows (it and its containers visible, not in a section whose
+/// contents are hidden), at any depth, so a frame nested in another shows its grids too.
+pub(super) fn grid_layers(doc: &Document, root: NodeId) -> Vec<NodeId> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        let Some(n) = doc.node(id) else { continue };
+        if !n.visible {
+            continue;
+        }
+        if !n.grids.is_empty() {
+            out.push(id);
+        }
+        if !matches!(n.kind, NodeKind::Section { contents_hidden: true }) {
+            stack.extend(n.children.iter().rev());
+        }
+    }
     out
 }
 
