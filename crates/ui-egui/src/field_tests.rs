@@ -368,6 +368,106 @@ fn moving_up_or_down_while_scrubbing_changes_the_speed_and_says_so() {
     assert_eq!(geom(&u, a).0 - x0, 20.0, "ten points before and ten after the pointer was gone, at 2x both");
 }
 
+/// One frame of `events` on a window that fills its screen (1440 x 900), as the desktop reports it.
+fn screen_frame(u: &mut Ui, mut events: Vec<Event>) -> egui::FullOutput {
+    events.insert(0, Event::ModifiersChanged(Modifiers::NONE));
+    let mut raw = egui::RawInput { events, ..Default::default() };
+    let info =
+        egui::ViewportInfo { inner_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, u.screen)), monitor_size: Some(u.screen), ..Default::default() };
+    raw.viewports.insert(egui::ViewportId::ROOT, info);
+    u.frame_raw(raw)
+}
+
+/// Where a frame asked the pointer to be moved to, if it did.
+fn moved_pointer(out: &egui::FullOutput) -> Option<Pos2> {
+    out.viewport_output.get(&egui::ViewportId::ROOT)?.commands.iter().find_map(|c| match c {
+        egui::ViewportCommand::CursorPosition(p) => Some(*p),
+        _ => None,
+    })
+}
+
+/// The pointer wraps to the other side of the screen at an edge it moves towards, and a jump that
+/// lands is taken out of the hand's move, on each axis on its own.
+#[test]
+fn a_scrubbed_pointer_wraps_at_the_screen_edge_it_moves_towards() {
+    use crate::widgets::{unwrap_delta, wrap_target};
+    use egui::{Rect, vec2};
+    let screen = Rect::from_min_max(pos2(-40.0, 0.0), pos2(1400.0, 900.0));
+    for (at, dir, want) in [
+        (pos2(1399.0, 300.0), vec2(5.0, 0.0), Some(pos2(-34.0, 300.0))),
+        (pos2(-39.0, 300.0), vec2(-5.0, 0.0), Some(pos2(1394.0, 300.0))),
+        (pos2(-39.0, 300.0), vec2(5.0, 0.0), None),
+        (pos2(700.0, 899.0), vec2(0.0, 3.0), Some(pos2(700.0, 6.0))),
+        (pos2(700.0, 1.0), vec2(2.0, -3.0), Some(pos2(700.0, 894.0))),
+        (pos2(700.0, 300.0), vec2(5.0, 5.0), None),
+        (pos2(700.0, 300.0), vec2(0.0, 0.0), None),
+    ] {
+        assert_eq!(wrap_target(screen, at, dir), want, "at {at:?} moving {dir:?}");
+    }
+    // (the pointer's move, the jump pending) → (the hand's move, still pending)
+    for (delta, pending, want) in [
+        (vec2(-1420.0, 0.0), vec2(-1433.0, 0.0), (vec2(13.0, 0.0), vec2(0.0, 0.0))),
+        (vec2(4.0, 0.0), vec2(-1433.0, 0.0), (vec2(4.0, 0.0), vec2(-1433.0, 0.0))),
+        (vec2(3.0, 890.0), vec2(0.0, 893.0), (vec2(3.0, -3.0), vec2(0.0, 0.0))),
+        (vec2(3.0, 2.0), vec2(0.0, 0.0), (vec2(3.0, 2.0), vec2(0.0, 0.0))),
+    ] {
+        assert_eq!(unwrap_delta(delta, pending), want, "{delta:?} with {pending:?} pending");
+    }
+}
+
+/// A long scrub moves the pointer to the opposite edge of the screen when it reaches one, and the
+/// value goes on from where it was, the jump moving it not at all; the speed by height counts from
+/// where the pointer would be had it not wrapped.
+#[test]
+fn a_scrub_past_the_screen_edge_wraps_the_pointer_and_the_value_goes_on() {
+    let (mut u, a, _) = setup();
+    let press = |pressed, pos| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let x0 = geom(&u, a).0;
+    let from = label(&mut u, "X");
+    let edge = u.screen.x - 1.0;
+    screen_frame(&mut u, vec![Event::PointerMoved(from), press(true, from)]);
+    let mut x = from.x;
+    let mut out = None;
+    while x < edge {
+        x = (x + 20.0).min(edge);
+        let o = screen_frame(&mut u, vec![Event::PointerMoved(pos2(x, from.y))]);
+        assert!(x == edge || moved_pointer(&o).is_none(), "no wrap before the edge (at {x})");
+        out = Some(o);
+    }
+    let to = moved_pointer(&out.unwrap()).expect("the pointer is moved at the screen's right edge");
+    assert_eq!(to, pos2(6.0, from.y), "to the left edge, at the same height");
+    let before = geom(&u, a).0;
+    assert_eq!(before - x0, ((edge - from.x) * 0.5).round() as f64);
+    // The jump lands with ten more points of the hand in it, then ten more.
+    let o = screen_frame(&mut u, vec![Event::PointerMoved(pos2(to.x + 10.0, to.y))]);
+    assert!(moved_pointer(&o).is_none(), "no second wrap as it lands");
+    assert_eq!(geom(&u, a).0 - before, 5.0, "the jump itself doesn't move the value");
+    let end = pos2(to.x + 20.0, to.y);
+    screen_frame(&mut u, vec![Event::PointerMoved(end)]);
+    screen_frame(&mut u, vec![press(false, end)]);
+    screen_frame(&mut u, vec![]);
+    assert_eq!(geom(&u, a).0 - x0, ((edge - from.x + 20.0) * 0.5).round() as f64, "as one scrub of the whole distance");
+    // Down to the bottom edge and over to the top: still far below where it began (1/4), not the
+    // 1x or 2x of where the pointer now is.
+    let x0 = geom(&u, a).0;
+    let bottom = u.screen.y - 1.0;
+    screen_frame(&mut u, vec![Event::PointerMoved(from), press(true, from)]);
+    screen_frame(&mut u, vec![Event::PointerMoved(pos2(from.x, (from.y + bottom) / 2.0))]);
+    let o = screen_frame(&mut u, vec![Event::PointerMoved(pos2(from.x, bottom))]);
+    let to = moved_pointer(&o).expect("the pointer is moved at the screen's bottom edge");
+    assert_eq!(to, pos2(from.x, 6.0));
+    u.app.ui.toast = None;
+    screen_frame(&mut u, vec![Event::PointerMoved(to)]);
+    for k in 1..=4 {
+        screen_frame(&mut u, vec![Event::PointerMoved(pos2(to.x + 10.0 * k as f32, to.y))]);
+    }
+    let end = pos2(to.x + 40.0, to.y);
+    screen_frame(&mut u, vec![Event::PointerMoved(end), press(false, end)]);
+    screen_frame(&mut u, vec![]);
+    assert_eq!(geom(&u, a).0 - x0, 5.0, "40 points at 1/4");
+    assert!(u.app.ui.toast.is_none(), "no change of speed across the jump");
+}
+
 #[test]
 fn scrubbing_the_label_moves_the_value_and_is_one_undo_step() {
     let (mut u, a, _) = setup();
