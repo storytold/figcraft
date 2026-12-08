@@ -266,12 +266,21 @@ fn an_open_line_beside_a_filled_loop_ends_at_its_points_own_arrow() {
     let widths = [props(WidthProfile::new([(0.0, 1.0), (1.0, 1.0)])), StrokeProps { width_profile: None, ..props(WidthProfile::uniform()) }];
     for (base, align) in widths.iter().flat_map(|p| [StrokeAlign::Center, StrokeAlign::Inside, StrokeAlign::Outside].map(|a| (p, a))) {
         let p = StrokeProps { align, ..base.clone() };
+        // Filled as the renderer fills it: aligned strokes of closed shapes even-odd.
+        let filled = |o: &BezPath, x: f64, y: f64| {
+            let w = o.winding(Point::new(x, y));
+            if align == StrokeAlign::Center { w != 0 } else { w % 2 != 0 }
+        };
         let s = stroke_outline_of(&path, &p, true, Some(&n));
-        assert!(covers(&s, 250.0, 0.0), "{align:?}: the line is drawn");
-        assert!(covers(&s, beside.0, beside.1), "{align:?} {:?}", p.width_profile);
-        assert!(!covers(&stroke_outline_of(&path, &p, true, Some(&plain)), beside.0, beside.1), "{align:?}");
+        assert!(filled(&s, 250.0, 0.0), "{align:?}: the line is drawn");
+        assert!(filled(&s, beside.0, beside.1), "{align:?} {:?}", p.width_profile);
+        // Where the arrowhead lies over the line, both drawn.
+        for (x, y) in [(285.0, 0.0), (290.0, 2.0), (298.0, -1.0), (275.0, -3.0)] {
+            assert!(filled(&s, x, y), "{align:?} {:?}: filled at ({x}, {y})", p.width_profile);
+        }
+        assert!(!filled(&stroke_outline_of(&path, &p, true, Some(&plain)), beside.0, beside.1), "{align:?}");
         // The layer's own arrow caps stay off a closed shape.
         let layer = StrokeProps { cap_end: StrokeCap::TriangleArrow, ..p.clone() };
-        assert!(!covers(&stroke_outline_of(&path, &layer, true, Some(&plain)), beside.0, beside.1), "{align:?}");
+        assert!(!filled(&stroke_outline_of(&path, &layer, true, Some(&plain)), beside.0, beside.1), "{align:?}");
     }
 }

@@ -459,7 +459,7 @@ pub fn stroke_outline_of(path: &BezPath, props: &StrokeProps, closed_shape: bool
     {
         // Its open runs still end at their points' own arrows (only closed shapes are aligned).
         if let Some(st) = styled.as_ref() {
-            out.extend(st.arrowheads(w, props, false).elements().iter().copied());
+            out = with_heads(out, st.arrowheads(w, props, false), true);
         }
         return out;
     }
@@ -475,7 +475,7 @@ pub fn stroke_outline_of(path: &BezPath, props: &StrokeProps, closed_shape: bool
     };
     // A closed shape's open runs (lines beside a filled loop) still end at their points' own arrows.
     if let Some(st) = styled.as_ref() {
-        out.extend(st.arrowheads(w, props, !closed_shape).elements().iter().copied());
+        out = with_heads(out, st.arrowheads(w, props, !closed_shape), align != StrokeAlign::Center);
     } else if !closed_shape {
         for (at_end, cap) in [(false, props.cap_start), (true, props.cap_end)] {
             if cap.is_arrow()
@@ -486,6 +486,21 @@ pub fn stroke_outline_of(path: &BezPath, props: &StrokeProps, closed_shape: bool
         }
     }
     out
+}
+
+/// Stroke area `stroke` (filled even-odd when `even_odd`, as aligned strokes of closed shapes are,
+/// else non-zero) with arrowheads `heads` joined in, so where they overlap stays filled instead of
+/// cancelling out (a head may wind against the stroke).
+fn with_heads(stroke: BezPath, heads: BezPath, even_odd: bool) -> BezPath {
+    if heads.elements().is_empty() {
+        return stroke;
+    }
+    let rule = if even_odd { linesweeper::FillRule::EvenOdd } else { linesweeper::FillRule::NonZero };
+    simplify(&heads).and_then(|h| binary_by(&stroke, &h, rule, linesweeper::BinaryOp::Union)).unwrap_or_else(|_| {
+        let mut all = stroke;
+        all.extend(heads.elements().iter().copied());
+        all
+    })
 }
 
 /// The stroke of `path` on its centre at `width`: with the points' own caps and joins (`styled`),
