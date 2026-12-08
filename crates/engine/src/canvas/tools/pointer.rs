@@ -175,6 +175,7 @@ impl Session {
         self.tool.gesture = Gesture::None;
         self.tool.highlighter_preview = None;
         self.tool.ink_hold = Default::default();
+        self.tool.overlay.comment_area = None;
         self.cancel_interaction()
     }
 
@@ -244,7 +245,9 @@ impl Session {
                     Ok(())
                 }
                 ToolId::Comment => {
-                    self.request_ui("comment.new", json!({"x": ev.x, "y": ev.y}));
+                    // The release says whether it was a click (a point) or a drag (an area).
+                    self.tool.gesture = Gesture::CommentArea { start: ev.p() };
+                    self.tool.overlay.comment_area = None;
                     Ok(())
                 }
                 ToolId::Annotation => self.annotation_down(ev),
@@ -276,6 +279,16 @@ impl Session {
         }
         self.tool.overlay.cursor = Cursor::Move;
         Ok(true)
+    }
+
+    /// The Comment tool's release: a click asks the UI for a comment on the point pressed, a drag
+    /// for one on the region it marked out (from its top-left corner).
+    pub(super) fn comment_area_up(&mut self, ev: &PointerEvent, start: figcraft_geom::Point) {
+        self.tool.overlay.comment_area = None;
+        match super::comment_area(ev, start) {
+            Some([x0, y0, x1, y1]) => self.request_ui("comment.new", json!({"x": x0, "y": y0, "width": x1 - x0, "height": y1 - y0})),
+            None => self.request_ui("comment.new", json!({"x": start.x, "y": start.y})),
+        }
     }
 
     /// The Annotation tool's press: the layer under the pointer is selected and the UI is asked

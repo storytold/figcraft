@@ -400,6 +400,12 @@ pub(crate) fn take_field_save_cancellation(ctx: &Context, editor: egui::Id) -> b
     })
 }
 
+/// Whether a rejected field save waits for `editor` to drop its draft, left for it to take.
+pub(crate) fn field_save_cancelled(ctx: &Context, editor: egui::Id) -> bool {
+    let cancelled = field_save_cancellation(ctx, editor);
+    ctx.data(|d| d.get_temp::<bool>(cancelled).unwrap_or(false))
+}
+
 /// A shared custom field calls this after its TextEdit has consumed the current events, before
 /// its existing lost-focus commit branch. Only the original editor can consume the request.
 pub(crate) fn release_field_for_save(response: &egui::Response) {
