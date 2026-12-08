@@ -619,7 +619,9 @@ fn the_mask_button_is_a_toggle_pressed_while_it_releases_masks() {
     let nodes = tree(&mut u);
     let on = find(&nodes, Role::Button, "Release mask");
     assert_eq!(on.toggled(), Some(Toggled::True));
-    assert_eq!(on.keyboard_shortcut(), crate::shortcuts::shortcut("object.mask"));
+    // The key as the tooltip shows it on this platform (modifier glyphs on macOS).
+    let key = crate::shortcuts::shortcut("object.mask").map(|k| figcraft_engine::keymap::display(k, crate::shortcuts::platform()));
+    assert_eq!(on.keyboard_shortcut(), key.as_deref());
     let page = u.app.session.page().unwrap();
     let before = u.app.session.doc().unwrap().node(page).unwrap().children.clone();
     crate::shortcuts::run_binding(&mut u.app, "object.mask");
