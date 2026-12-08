@@ -411,7 +411,7 @@ file; a batch whose file changed before a frame took it is not applied, and its 
 
 Invoke a menu item exactly like clicking it (this may open a dialog). Returns `{ok, lastError}`.
 
-### `ui.set {rightTab?, leftTab?, theme?, home?, homeSection?, homeSearch?, homeRecentsView?, homeRecentsSort?, homeRecentsOrder?, palette?, mainMenu?, focusRegion?, colorPicker?, variables?, layerFilter?, collapseLayers?, exportPreview?, preview?, previewWindow?, presentScroll?, colorProfileDialog?, stylePicker?, stylePickerEdit?, stylePickerView?, iconGallery?, protoEditor?, contextMenu?, contextSelectLayer?, commentOpen?, commentDraft?, commentFilter?, commentSort?, commentSearch?, commentReply?, commentEdit?, presentComments?, devCompare?, devCompareMode?, devCompareSplit?, annotationFilter?, resetFrameStats?, pluginsWindow?, pluginsTab?, pluginConfirm?, pluginForm?, devCompareVersion?, notices?}`
+### `ui.set {rightTab?, leftTab?, theme?, home?, homeSection?, homeSearch?, homeRecentsView?, homeRecentsSort?, homeRecentsOrder?, palette?, mainMenu?, focusRegion?, colorPicker?, variables?, layerFilter?, collapseLayers?, exportPreview?, preview?, previewWindow?, presentScroll?, colorProfileDialog?, stylePicker?, stylePickerEdit?, stylePickerView?, iconGallery?, protoEditor?, contextMenu?, contextSelectLayer?, commentOpen?, commentDraft?, commentFilter?, commentSort?, commentSearch?, commentReply?, commentEdit?, presentComments?, devCompare?, devCompareMode?, devCompareSplit?, annotationFilter?, resetFrameStats?, pluginsWindow?, pluginsTab?, pluginConfirm?, pluginForm?, devCompareVersion?, versionCompare?, versionCompareMode?, notices?}`
 
 Switch panels and modes: `rightTab` `design|prototype|inspect`, `leftTab` `file|assets|plugins`, `theme`,
 `home` (bool), `homeSection` (`recents`, `online` or `templates`: which section the home screen shows, as `ui.inspect` reports it; opening
@@ -434,7 +434,9 @@ layers tree), `exportPreview` (bool: the Design panel Export section's preview),
 frame id: open the prototype preview pane like `proto.preview`; false or `null` closes it),
 `previewWindow` (bool: show the open preview pane in an OS window of its own, or back over the
 canvas; a one-window build and a running screen reader keep it over the canvas; `ui.inspect`
-reports it as `previewWindow`), `presentScroll` (`[x, y]`: scroll the presented screen, the full window's else the pane's, clamped
+reports it as `previewWindow`), `presentWindow` (false or `null`: close the presentation in an OS
+window of its own, which `proto.present {window: true}` opens, ending it; `ui.inspect` reports its
+player as `presentWindow`, `null` without one), `presentScroll` (`[x, y]`: scroll the presented screen, the full window's else the pane's, clamped
 to what it can scroll), `colorProfileDialog` (`srgb|displayP3`: open File ▸ Color profile with that
 profile chosen; `null` closes it), `stylePicker` (`fill|stroke|effect|grid|text`: open the style
 picker for the selection, `text` being the text style browser of the Typography section; `null`
@@ -454,7 +456,7 @@ frame or section id opens the Compare changes view, like `dev.compare {id, show:
 true}`; `null` closes it) with `devCompareVersion` (a version id to compare with; `null`: when it
 was marked ready for dev), `devCompareMode` (`sideBySide|overlay`) and `devCompareSplit` (the
 overlay slider, 0–1), `annotationFilter` (`all`, `none` for uncategorised, or a category id or name:
-the annotations the canvas shows). `resetFrameStats` (true: start `framesDrawn`,
+the annotations the canvas shows). `versionCompare` (`{from?, to?}`, version ids, left out or `null` for the current file, opens the window comparing two versions, like `version.compare {from, to, show: true}`; `null` closes it) with `versionCompareMode` (`sideBySide|overlay`). `resetFrameStats` (true: start `framesDrawn`,
 `frameTimes` and `repaintCauses` over). `notices` (true opens the tab bar's notifications list,
 refused in a view-only window, which has no tab bar; false closes it and marks every message read,
 `"clear"` empties it). Returns `ui.inspect` (which reports `stylePicker`,
@@ -530,7 +532,10 @@ request, and `figcraft-cli mcp` sends it nothing else: the call fails and says t
 
 ### `app.quit {}`
 
-Close the app (every window, without asking about unsaved changes).
+Close the app (every window, without asking about unsaved changes). Their changes are lost,
+unless Preferences ▸ Keep unsaved files when quitting (`pref.keepUnsaved`) is on and their recovery
+copies could be written: then they open again, unsaved, at the next start. With that preference
+on, a copy that can't be written refuses the quit with an error and leaves the files open.
 
 ### Session restore
 

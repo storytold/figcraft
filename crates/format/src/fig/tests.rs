@@ -1596,6 +1596,9 @@ mod board;
 #[path = "board_items_tests.rs"]
 mod board_items;
 
+#[path = "mind_map_import_tests.rs"]
+mod mind_maps;
+
 /// A file that took several updates of a library holds a copy of its collection and of each of
 /// its variables per version it met (same asset key, another version). Layers and modes name any
 /// of them by asset, never by guid: they all become the newest copy, which has every mode — a page

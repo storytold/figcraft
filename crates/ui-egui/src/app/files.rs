@@ -288,6 +288,12 @@ impl FigApp {
             repaint_in(ctx, self.ui.next_autosave - now);
             return;
         }
+        // A vector edit click whose point may not stay (a double-click's first): checkpoint once
+        // it is settled, a moment later.
+        if self.ui.next_autosave > 0.0 && self.session.click_pending() {
+            repaint_in(ctx, 0.1);
+            return;
+        }
         if self.ui.next_autosave > 0.0 {
             let active = self.session.active;
             for i in 0..self.session.docs.len() {

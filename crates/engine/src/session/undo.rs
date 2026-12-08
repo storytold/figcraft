@@ -27,6 +27,8 @@ struct GroupCheckpoint {
     ui_requests: usize,
     document_selection_revision: u64,
     last_command: Option<(String, Value)>,
+    /// The way back to an instance: a failed group, its selection and page undone, keeps it.
+    return_point: Option<cmd::component::ReturnPoint>,
 }
 
 impl Session {
@@ -52,6 +54,8 @@ impl Session {
 
     /// Start a gesture: later [`preview`](Self::preview) calls re-apply edits to this snapshot.
     pub fn begin_interaction(&mut self, label: &str) -> Result<()> {
+        // A waiting click's edit (vector edit mode) is kept, not joined.
+        self.settle_click()?;
         textpreview::end(self);
         if let Some(why) = self.active_read_only() {
             return Err(EngineError::Disabled(label.to_string(), why.into()));
@@ -123,6 +127,8 @@ impl Session {
     }
 
     pub fn undo(&mut self) -> Result<bool> {
+        // A waiting click's point (vector edit mode) is the step to undo.
+        self.settle_click()?;
         textpreview::end(self);
         // A strip of tape being dragged out ends first: its strip goes, edits made meanwhile are
         // a step of their own, and undo goes back from there.
@@ -175,6 +181,7 @@ impl Session {
     }
 
     pub fn redo(&mut self) -> Result<bool> {
+        self.settle_click()?;
         textpreview::end(self);
         // As for undo: a strip of tape being dragged out ends first.
         self.tape_before_history()?;
@@ -374,6 +381,7 @@ impl Session {
             ui_requests: self.ui_requests.len(),
             document_selection_revision: self.document_selection_revision,
             last_command: self.last_command.clone(),
+            return_point: self.return_point.clone(),
         };
         // The steps inside are dropped again below, so they mustn't push the oldest ones out.
         for ds in &mut self.docs {
@@ -418,6 +426,7 @@ impl Session {
         // UI requests are deferred group effects, just like collaboration events.
         self.ui_requests.truncate(before.ui_requests);
         self.document_selection_revision = before.document_selection_revision;
+        self.return_point = before.return_point;
         if restore_last_command {
             self.last_command = before.last_command;
         }

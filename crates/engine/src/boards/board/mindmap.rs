@@ -19,9 +19,14 @@ use super::{INK, Result, Session, bad, boolean, get, id, is_board, num_or, paren
 use crate::EngineError;
 
 mod drag;
+#[cfg(test)]
+mod import_tests;
 mod outline;
+mod paste;
 pub use outline::{OutlineRow, OutlineStep, mind_outline, outline_drop, outline_step};
 pub(super) use outline::{mind_map_move, mind_map_outline};
+pub(super) use paste::mind_map_paste;
+pub use paste::{MIND_MAX_PASTED, pasted_topics};
 
 /// The first node's text size and the other nodes'.
 const MIND_ROOT_SIZE: f64 = 24.0;
@@ -755,6 +760,30 @@ pub(crate) fn settle_mind_maps(doc: &mut Document, before: &Document, touched: &
             place(doc, &boxes, child_side(&bs, root) == Grow::Down);
         }
     }
+}
+
+/// A file's mind maps as it opens (a `.jam` import): every node's text measured and its frame
+/// hugging it, then each map laid out from its first node and its branches routed, as the
+/// normalize pass does after an edit.
+pub(crate) fn settle_imported_maps(doc: &mut Document, nodes: &BTreeSet<NodeId>) {
+    if !is_board(doc) || nodes.is_empty() {
+        return;
+    }
+    for &id in nodes {
+        let Some(label) = doc.node(id).and_then(|n| n.children.first().copied()) else { continue };
+        let Some(n) = doc.node(label).filter(|n| matches!(n.kind, NodeKind::Text(_))) else { continue };
+        let Some((w, h)) = figcraft_text::auto_size(n).filter(|(w, h)| w.is_finite() && h.is_finite()) else { continue };
+        if let Some(n) = doc.node_mut(label) {
+            (n.width, n.height) = (w, h);
+        }
+        if let Some(n) = doc.node_mut(id) {
+            let min_h = n.child_layout.min_h.unwrap_or(0.0);
+            (n.width, n.height) = (w.max(MIND_MIN_W), h.max(min_h));
+        }
+    }
+    let before = doc.clone();
+    settle_mind_maps(doc, &before, nodes);
+    super::settle_routes(doc, &before, nodes);
 }
 
 /// Whether a map's boxes can be laid out: all finite, and none inside another (a map holding a

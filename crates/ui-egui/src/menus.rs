@@ -19,9 +19,10 @@ mod tree;
 
 pub use clipboard::paste;
 use clipboard::{figcraft_svg_export, text_layers_text};
+pub(crate) use clipboard::{paste_mind_list, paste_mind_topics};
 use palette::palette;
 #[cfg(test)]
-pub(crate) use palette::{ActionRow, command_sections, palette_sections, recent_row, run_action};
+pub(crate) use palette::{ActionRow, ShortcutAction, command_sections, palette_sections, recent_row, run_action, shortcut_action};
 pub use palette::{PaletteTab, set_palette, toggle_palette};
 pub use select_layer::open_select_layer;
 use select_layer::{SELECT_LAYER, select_layer_ask_id, select_layer_menu};

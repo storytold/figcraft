@@ -171,8 +171,9 @@ fn top_bar(p: &mut Presenter, ui: &mut Ui, bar: Rect, now: f64, chrome: Chrome) 
             (BarAction::Inspect, tr_noop("Inspect"), Icon::Code),
         ]
     };
-    // The pane's pop-out button sits next to Close (where the build can open another window).
-    let pop = chrome.pop.map(|windowed| {
+    // The pane's pop-out button sits next to Close (where the build can open another window); the
+    // full presenter has it in its Options menu.
+    let pop = chrome.pop.filter(|_| chrome.pane).map(|windowed| {
         let label = if windowed { tr_noop("Return preview to the editor") } else { tr_noop("Open preview in a new window") };
         (BarAction::PopOut, label, if windowed { Icon::PopIn } else { Icon::PopOut })
     });
@@ -205,8 +206,10 @@ fn top_bar(p: &mut Presenter, ui: &mut Ui, bar: Rect, now: f64, chrome: Chrome) 
             ui.painter().text(br.center(), Align2::CENTER_CENTER, shown, regular(11.5), if on { t.accent_on } else { text });
         }
         if act == BarAction::Options {
-            let menu =
-                crate::right::menu_popup(&resp).width(220.0).show(|ui| options_menu(p, ui, device, settings.responsive, !chrome.view_only, now));
+            let pop_out = chrome.pop == Some(false);
+            let menu = crate::right::menu_popup(&resp)
+                .width(220.0)
+                .show(|ui| options_menu(p, ui, device, settings.responsive, !chrome.view_only, pop_out, now));
             action = action.or(menu.and_then(|m| m.inner));
         } else if resp.clicked() {
             action = Some(act);
@@ -268,8 +271,17 @@ fn top_bar(p: &mut Presenter, ui: &mut Ui, bar: Rect, now: f64, chrome: Chrome) 
 /// The full-window presenter's options menu: how the prototype is sized (Z cycles them), whether
 /// the frame is responsive (a file setting: the frame takes the window's size, or on a device the
 /// screen's, instead of being scaled or shown at a fixed size; only with `changes`: the file may
-/// change), the device's body, hotspot hints, restart (R).
-fn options_menu(p: &mut Presenter, ui: &mut Ui, device: Option<Device>, responsive: bool, changes: bool, now: f64) -> Option<BarAction> {
+/// change), the device's body, hotspot hints, restart (R), and with `pop_out` moving the
+/// presentation into a window of its own beside the editor.
+fn options_menu(
+    p: &mut Presenter,
+    ui: &mut Ui,
+    device: Option<Device>,
+    responsive: bool,
+    changes: bool,
+    pop_out: bool,
+    now: f64,
+) -> Option<BarAction> {
     use crate::right::menu_check;
     let mut action = None;
     let on_device = device.is_some();
@@ -319,6 +331,13 @@ fn options_menu(p: &mut Presenter, ui: &mut Ui, device: Option<Device>, responsi
     if menu_check(ui, false, tr("Restart"), "R") {
         p.restart(p.start, now);
         ui.close();
+    }
+    if pop_out {
+        ui.separator();
+        if menu_check(ui, false, tr("Open in new window"), "") {
+            action = Some(BarAction::PopOut);
+            ui.close();
+        }
     }
     action
 }

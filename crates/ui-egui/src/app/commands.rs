@@ -226,6 +226,9 @@ impl FigApp {
                     self.ui.versions = Default::default();
                 }
                 "panel.versionHistory" => versions::open(self),
+                "view.versionCompare" => {
+                    self.ui.version_compare = Some(crate::version_compare::CompareView::requested(&r.data));
+                }
                 "view.devCompare" => {
                     self.ui.dev.compare = dev_compare::CompareView::requested(&r.data);
                 }
@@ -248,7 +251,11 @@ impl FigApp {
                 "dialog.colorProfile" => self.ui.color_profile = self.session.doc().ok().map(|d| d.color_profile),
                 "present" => {
                     if let Some(start) = r.data.get("start").and_then(figcraft_engine::params::id_of) {
-                        tabs::open_present(self, start);
+                        if r.data.get("window").and_then(Value::as_bool) == Some(true) {
+                            present::open_window(self, start);
+                        } else {
+                            tabs::open_present(self, start);
+                        }
                     }
                 }
                 "present.options" => {
@@ -268,7 +275,9 @@ impl FigApp {
                     if let Some(h) = r.data.get("hideUi").and_then(|h| h.as_bool()) {
                         v.hide_ui = h;
                     }
-                    if let Some(p) = self.ui.present.as_mut() {
+                    // The presenter on screen and the one in a window of its own both take them.
+                    let window = self.ui.present_window.as_mut().map(|w| &mut w.pres);
+                    for p in self.ui.present.as_mut().into_iter().chain(window) {
                         p.view.device_frame = v.device_frame;
                         p.view.hotspot_hints = v.hotspot_hints;
                         p.view.inspect = v.inspect;
@@ -413,6 +422,7 @@ impl FigApp {
         self.autosave_tick(ctx, now);
         self.auto_save_tick(ctx, now);
         updates_ui::tick(self, ctx);
+        crate::plugins_ui::check_updates(self, ctx);
         crate::assets_panel::refresh_libraries(self, ctx);
         self.logic_ticked = true;
     }

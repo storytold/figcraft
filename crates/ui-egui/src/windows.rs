@@ -268,6 +268,17 @@ impl FigApp {
         self.session.docs.iter().filter(|d| self.shows(d.uid) && needs_copy(&self.session, d))
     }
 
+    /// Whether this quit may go without asking about unsaved changes: Preferences ▸ Keep unsaved
+    /// files when quitting is on and every unsaved file's recovery copy was just written, so they
+    /// open again at the next start. Marks the quit ([`UiState::kept_unsaved`](crate::UiState)) so
+    /// the desktop app keeps the copies instead of removing them. A copy that can't be written
+    /// answers `false`: the quit asks, and nothing is lost without the person's answer.
+    pub fn quit_keeps_unsaved(&mut self) -> bool {
+        let kept = self.session.prefs.keep_unsaved && self.services.copy_unsaved(&self.session);
+        self.ui.kept_unsaved = kept;
+        kept
+    }
+
     /// The names of [`Self::unsaved_files`].
     fn unsaved(&self) -> Vec<String> {
         self.unsaved_files().map(|d| d.doc.name.clone()).collect()
@@ -296,6 +307,9 @@ fn exchange(app: &mut FigApp, p: &mut Pane) {
     std::mem::swap(&mut app.ui.property_copy, &mut p.ui.property_copy);
     std::mem::swap(&mut app.ui.quit, &mut p.ui.quit);
     std::mem::swap(&mut app.ui.dark, &mut p.ui.dark);
+    // The UI language is the app's: every window, a new one too, mirrors while it reads right to
+    // left, and all of them follow a change of language made in any one.
+    std::mem::swap(&mut app.ui.mirrored, &mut p.ui.mirrored);
     std::mem::swap(&mut app.canvas, &mut p.canvas);
     std::mem::swap(&mut app.worker, &mut p.worker);
     std::mem::swap(&mut app.field_focus, &mut p.field_focus);
@@ -513,8 +527,13 @@ pub(crate) fn close_decision(app: &mut FigApp, ctx: &Context) -> CloseDecision {
 }
 
 /// The custom title bar's Close button uses the same unsaved-file check as a system close event.
+/// Closing the last window quits without asking when quitting keeps the unsaved files
+/// ([`FigApp::quit_keeps_unsaved`]).
 pub(crate) fn request_close(app: &mut FigApp, ctx: &Context) {
-    if !app.unsaved().is_empty() {
+    let quits = app.windows.current == 0 && app.windows.list.is_empty();
+    let unsaved = !app.unsaved().is_empty();
+    let keeps = unsaved && quits && app.quit_keeps_unsaved();
+    if unsaved && !keeps {
         app.ui.confirm_close = true;
         ctx.request_repaint();
     } else {

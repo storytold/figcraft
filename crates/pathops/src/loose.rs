@@ -136,7 +136,8 @@ pub(crate) fn outline(net: &VectorNetwork, props: &StrokeProps, align: StrokeAli
             return BezPath::new();
         }
         let styled = crate::points::Styled::new(net, props);
-        crate::centred(&net.stroke_path(), styled.as_ref(), width, props)
+        let marks = props.brush.as_ref().and_then(|_| crate::brush::Marks::new(net));
+        crate::centred(&net.stroke_path(), styled.as_ref(), marks.as_ref(), width, props)
     };
     let op = if align == StrokeAlign::Inside { linesweeper::BinaryOp::Intersection } else { linesweeper::BinaryOp::Difference };
     let aligned = match &merged {

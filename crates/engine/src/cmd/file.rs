@@ -51,7 +51,7 @@ pub use save::{FileSnapshot, file_bytes, file_bytes_at, thumbnail};
 use save::{cancel_saves, color_profile, mark_saved, save, save_as};
 pub use version::MAX_AUTOSAVES;
 pub(crate) use version::{add_version, keep_in_history, read_version, unique_id};
-use version::{autosave, restore_version, save_version, version_index, version_json, version_list};
+use version::{autosave, compare_versions, restore_version, save_version, version_index, version_json, version_list};
 
 /// A new file of `kind` in a tab of its own.
 fn new_file(s: &mut Session, p: &Value, kind: FileKind) -> Result<Value> {
@@ -161,7 +161,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "file.exportPrototypeHtml",
             "Export prototype as HTML",
-            "{path?, page? (page id, default the current page)}  one self-contained HTML file that plays the page's prototype in any browser, offline: every visible top-level frame as an image (starting at the first flow, else the first frame), click interactions that navigate, go back or open a web link as links; a navigate link plays its transition (dissolve, move in/out, push, slide in/out with their direction, duration and easing; smart animate as a dissolve) and going back plays it reversed; returns {frames, warnings (what was left out: other triggers, overlays, scrolling, variables, smart animate played as dissolve)} and base64 `data` without a path",
+            "{path?, page? (page id, default the current page)}  one self-contained HTML file that plays the page's prototype in any browser, offline: every visible top-level frame as an image (starting at the first flow, else the first frame), click (mouse down / up), mouse enter and mouse leave interactions that navigate, go back or open a web link, while hovering that shows a frame until the pointer leaves (mouse and pen, not touch), and After delay ones that navigate, go back or open a web link once their screen has shown for the delay (screens change instantly); a navigate link plays its transition (dissolve, move in/out, push, slide in/out with their direction, duration and easing; smart animate as a dissolve; while hovering shows at once) and going back plays it reversed; returns {frames, warnings (what was left out: other triggers, delays on mouse triggers, overlays, scrolling, variables, smart animate played as dissolve)} and base64 `data` without a path",
             false,
             export_prototype_html
         ),
@@ -311,9 +311,16 @@ pub fn specs() -> Vec<CommandSpec> {
             }
         ),
         spec!(
+            "version.compare",
+            "Compare versions",
+            "{from (a version id or index from version.list, or \"current\"), to? (the same; default \"current\": the file as it is now, also while a version is shown), show? (open the compare view in the app)} → {name, from: {id, index, name, description, time, auto?} | null (the current file), to: the same, changed, added, removed, modified, truncated, changes: [{id, name, type, change: added|removed|changed, depth (0: a page), layers, properties?: [{section, property, before, after, text}]}]}  every layer that changed from one version to the other, page by page (read-only: nothing is edited)",
+            false,
+            compare_versions
+        ),
+        spec!(
             "version.autosave",
             "Autosave version",
-            "{}  save an automatic checkpoint when the document has unsaved changes since the last version (with `pref.autoSave` on: changes made since it was opened); the app does this every 30 minutes; keeps the newest 20 autosaves → {saved, version?}",
+            "{}  save an automatic checkpoint when the document has unsaved changes since the last version (with `pref.autoSave` on: changes made since it was opened); the app does this every 30 minutes; keeps the newest 20 autosaves; deferred while a vector edit click that added a point may still be a double-click's first → {saved, version?, deferred?}",
             false,
             autosave
         ),

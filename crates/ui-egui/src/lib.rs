@@ -142,6 +142,8 @@ mod component_swap_default_tests;
 #[cfg(test)]
 mod component_swap_search_tests;
 #[cfg(test)]
+mod constraints_square_tests;
+#[cfg(test)]
 mod context_menu_locked_tests;
 #[cfg(test)]
 mod context_menu_tests;
@@ -193,6 +195,8 @@ mod frame_new_from_selection_tests;
 mod gap_handle_tests;
 #[cfg(test)]
 mod glass_drag_tests;
+#[cfg(test)]
+mod go_to_main_shortcut_tests;
 #[cfg(test)]
 mod gradient_shorthand_tests;
 #[cfg(test)]
@@ -282,6 +286,8 @@ mod menu_scroll_tests;
 #[cfg(test)]
 mod mind_map_handle_ui_tests;
 #[cfg(test)]
+mod mind_paste_tests;
+#[cfg(test)]
 mod mirror_tests;
 #[cfg(test)]
 mod missing_fonts_tests;
@@ -296,6 +302,8 @@ mod nav_bar_tests;
 #[cfg(test)]
 mod notices_tests;
 #[cfg(test)]
+mod number_format_tests;
+#[cfg(test)]
 mod online_tests;
 #[cfg(test)]
 mod open_issues_tests;
@@ -305,6 +313,8 @@ mod padding_individual_tests;
 mod page_variable_modes_tests;
 #[cfg(test)]
 mod pages_scroll_tests;
+#[cfg(test)]
+mod palette_shortcut_tests;
 #[cfg(test)]
 mod palette_tests;
 #[cfg(test)]
@@ -348,6 +358,8 @@ mod present_tab_tests;
 mod present_tests;
 #[cfg(test)]
 mod present_view_tests;
+#[cfg(test)]
+mod present_window_tests;
 #[cfg(test)]
 mod preview_window_tests;
 #[cfg(test)]
@@ -416,11 +428,15 @@ mod tidy_tests;
 #[cfg(test)]
 mod titlebar_tests;
 #[cfg(test)]
+mod toolbar_tab_mirror_tests;
+#[cfg(test)]
 mod ui_params_tests;
 #[cfg(test)]
 mod ui_scale_tests;
 #[cfg(test)]
 mod unconnected_library_tests;
+#[cfg(test)]
+mod usage_chart_tests;
 #[cfg(test)]
 mod usage_summary_tests;
 #[cfg(test)]
@@ -459,6 +475,8 @@ mod vector_point_xy_tests;
 mod vector_tail_ui_tests;
 #[cfg(test)]
 mod vectorize_menu_tests;
+#[cfg(test)]
+mod version_compare_ui_tests;
 #[cfg(test)]
 mod video_layer_icon_tests;
 #[cfg(test)]
@@ -502,6 +520,7 @@ pub use dialogs::plugins_ui;
 pub use dialogs::sampled_color;
 pub use dialogs::updates_ui;
 pub use dialogs::variables_panel;
+pub use dialogs::version_compare;
 pub use home::home_recents;
 pub use home::online;
 pub use panels::assets_panel;
@@ -687,11 +706,16 @@ pub struct UiState {
     /// The tab shown last. It is on screen while `present` has a value.
     pub present_active: Option<u64>,
     pub present_next: u64,
+    /// The field that had the keyboard when a presentation tab came to the front, and the file it
+    /// edits: it gets the keyboard back when that file does, so arrow steps carry on.
+    pub present_return: Option<tabs::FieldReturn>,
     /// The full-window presenter's options (how it sizes the prototype), kept between
     /// presentations.
     pub present_view: present::PresentView,
     /// The prototype preview pane floating over the canvas, when open.
     pub preview: Option<present::Pane>,
+    /// A presentation in an OS window of its own beside the editor, when open.
+    pub present_window: Option<present::PresentWindow>,
     /// The window only presents one file, with no editor ([`view_only`]).
     pub view_only: Option<view_only::ViewOnly>,
     pub picker: Option<colorpicker::PickerTarget>,
@@ -757,6 +781,9 @@ pub struct UiState {
     pub frame_ms: f64,
     pub render_ms: f64,
     pub quit: bool,
+    /// This quit went without asking about unsaved changes because their recovery copies were
+    /// written ([`FigApp::quit_keeps_unsaved`]): the desktop app keeps the copies for the next start.
+    pub kept_unsaved: bool,
     /// The Export dialog is open.
     pub export_preview: bool,
     /// The Export dialog's PDF print options (bleed, marks, CMYK).
@@ -811,6 +838,8 @@ pub struct UiState {
     pub versions: versions::VersionUi,
     /// The branch review dialog, while open.
     pub branch_review: Option<branch_ui::ReviewView>,
+    /// The window comparing two versions of the file, while open.
+    pub version_compare: Option<version_compare::CompareView>,
     /// Dev Mode: annotations on the canvas and the ready-for-dev list.
     pub dev: dev_mode::DevUi,
 
@@ -931,8 +960,10 @@ impl Default for UiState {
             presents: Vec::new(),
             present_active: None,
             present_next: 1,
+            present_return: None,
             present_view: present::PresentView::default(),
             preview: None,
+            present_window: None,
             view_only: None,
             picker: None,
             picker_context: None,
@@ -967,6 +998,7 @@ impl Default for UiState {
             frame_ms: 0.0,
             render_ms: 0.0,
             quit: false,
+            kept_unsaved: false,
             export_preview: false,
             pdf_print: figcraft_doc::PrintSettings::default(),
             color_profile: None,
@@ -996,6 +1028,7 @@ impl Default for UiState {
             comments: comments::CommentUi::default(),
             versions: versions::VersionUi::default(),
             branch_review: None,
+            version_compare: None,
             dev: dev_mode::DevUi::default(),
 
             last_copy: None,

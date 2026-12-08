@@ -49,9 +49,22 @@ pub const DESIGN_REVIEW: &str = "design-review";
 /// compressed snapshot instead of `Vec<Change>` (#1819, #2041).
 pub const DELTA_SNAPSHOT: &str = "delta-snapshot";
 
+/// The word a client puts in its [`Hello::client_version`] when it reads
+/// [`ServerMsg::LibraryPublished`]: a server tells only clients that say so about team libraries
+/// published while they are in a file (older ones keep asking now and then).
+pub const LIBRARY_NOTICES: &str = "library-notices";
+
+/// The word a client puts in its [`Hello::client_version`] when it reads
+/// [`ServerMsg::BranchVersion`]: a server syncs the version history of shared branches only with
+/// clients that say so (older ones keep a branch's history on their own computer).
+pub const BRANCH_VERSIONS: &str = "branch-versions";
+
 /// The `client_version` this build announces: its version, then what it reads beyond the protocol.
 pub fn client_version() -> String {
-    format!("{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT}", env!("CARGO_PKG_VERSION"))
+    format!(
+        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS}",
+        env!("CARGO_PKG_VERSION")
+    )
 }
 
 /// Whether `client_version` announces `word`.
@@ -89,9 +102,19 @@ pub fn reads_branches(client_version: &str) -> bool {
     announces(client_version, BRANCHES)
 }
 
+/// A [`Hello::client_version`] that announces [`BRANCH_VERSIONS`].
+pub fn reads_branch_versions(client_version: &str) -> bool {
+    announces(client_version, BRANCH_VERSIONS)
+}
+
 /// A [`Hello::client_version`] that announces [`DELTA_SNAPSHOT`].
 pub fn reads_delta_snapshot(client_version: &str) -> bool {
     announces(client_version, DELTA_SNAPSHOT)
+}
+
+/// A [`Hello::client_version`] that announces [`LIBRARY_NOTICES`].
+pub fn reads_library_notices(client_version: &str) -> bool {
+    announces(client_version, LIBRARY_NOTICES)
 }
 
 /// Join a file's session.
@@ -1005,6 +1028,133 @@ impl BranchEvent {
     }
 }
 
+/// Most versions one shared branch's history keeps on the server.
+pub const MAX_SHARED_VERSIONS: usize = 100;
+
+/// Longest version name and description the server keeps, in characters.
+pub const MAX_SHARED_VERSION_NAME: usize = 200;
+pub const MAX_SHARED_VERSION_DESCRIPTION: usize = 2000;
+
+/// A version in a shared branch's history. `diff` turns the branch's base into the version's
+/// document: the base the server holds when it sends the message (the base revision a `Save`
+/// names, when the client sends it).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SharedVersion {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    /// When it was saved (Unix seconds).
+    pub time: u64,
+    /// Saved automatically (a checkpoint) rather than by someone.
+    pub auto: bool,
+    pub diff: Vec<Change>,
+}
+
+/// Client -> server changes to a shared branch's version history (only to a server that sent
+/// [`BranchVersionEvent::Ready`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BranchVersionReq {
+    /// A new version at the end of the history, diffed from the branch's base as it was at
+    /// `base_rev` (the `rev` of the branch's last update from main the sender heard of, or of its
+    /// history). The server refuses it, to be sent again, when the base changed since.
+    Save {
+        branch: String,
+        base_rev: u64,
+        version: SharedVersion,
+    },
+    /// A version's new name and description (no longer an autosave).
+    Rename {
+        branch: String,
+        id: String,
+        name: String,
+        description: String,
+    },
+    Delete {
+        branch: String,
+        id: String,
+    },
+}
+
+impl BranchVersionReq {
+    /// The branch this request targets.
+    pub fn branch(&self) -> &str {
+        match self {
+            BranchVersionReq::Save { branch, .. } | BranchVersionReq::Rename { branch, .. } | BranchVersionReq::Delete { branch, .. } => branch,
+        }
+    }
+
+    /// The version this request targets.
+    pub fn version(&self) -> &str {
+        match self {
+            BranchVersionReq::Save { version, .. } => &version.id,
+            BranchVersionReq::Rename { id, .. } | BranchVersionReq::Delete { id, .. } => id,
+        }
+    }
+}
+
+/// Server -> client updates of shared branches' version histories, sent to clients announcing
+/// [`BRANCH_VERSIONS`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BranchVersionEvent {
+    /// The server syncs branch histories: sent after [`ServerMsg::Branches`], before the
+    /// histories.
+    Ready,
+    /// A shared branch's whole history, oldest first, after `Ready`: as many messages per branch
+    /// as it takes to stay within the message size limit, the last one `done`. `base_rev`: the
+    /// revision of the base its diffs are from (what the next `Save` names). `withheld`: versions
+    /// the server keeps but can't send within the limit (it was lowered since they were saved),
+    /// listed in `versions` by id with an empty diff, no description and a name cut to fit: a
+    /// client keeps its own copy, name and description included.
+    History {
+        branch: String,
+        base_rev: u64,
+        versions: Vec<SharedVersion>,
+        withheld: Vec<String>,
+        done: bool,
+    },
+    Saved {
+        branch: String,
+        author: u32,
+        version: SharedVersion,
+    },
+    Renamed {
+        branch: String,
+        author: u32,
+        id: String,
+        name: String,
+        description: String,
+    },
+    Deleted {
+        branch: String,
+        author: u32,
+        id: String,
+    },
+    /// Sent only to the sender of a refused [`BranchVersionReq`]. `retry`: a `Save` made from an
+    /// older base, to send again from the base the sender gets next.
+    Rejected {
+        branch: String,
+        id: String,
+        reason: String,
+        retry: bool,
+    },
+}
+
+impl BranchVersionEvent {
+    /// The branch this event targets (none for `Ready`).
+    pub fn branch(&self) -> Option<&str> {
+        match self {
+            BranchVersionEvent::Ready => None,
+            BranchVersionEvent::History { branch, .. }
+            | BranchVersionEvent::Saved { branch, .. }
+            | BranchVersionEvent::Renamed { branch, .. }
+            | BranchVersionEvent::Deleted { branch, .. }
+            | BranchVersionEvent::Rejected { branch, .. } => Some(branch),
+        }
+    }
+}
+
 /// Client → server.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1052,6 +1202,9 @@ pub enum ClientMsg {
     ResolveTeam(ResolveTeam),
     /// Shared branch actions (only to a server that sent [`ServerMsg::Branches`]).
     Branch(Box<BranchReq>),
+    /// Shared branch version history changes (only to a server that sent
+    /// [`BranchVersionEvent::Ready`]).
+    BranchVersion(Box<BranchVersionReq>),
 }
 
 /// Server → client.
@@ -1127,6 +1280,16 @@ pub enum ServerMsg {
     Branches(Vec<SharedBranch>),
     /// A shared branch update, sent to clients announcing [`BRANCHES`].
     Branch(Box<BranchEvent>),
+    /// A team library the file enables was published again on this server: `library` is its id
+    /// (the enabled library's, as the document names it) and `version` the one now kept. Sent at
+    /// once to clients announcing [`LIBRARY_NOTICES`], so they fetch it without waiting for their
+    /// next check.
+    LibraryPublished {
+        library: String,
+        version: u64,
+    },
+    /// A shared branch history update, sent to clients announcing [`BRANCH_VERSIONS`].
+    BranchVersion(Box<BranchVersionEvent>),
 }
 
 /// (days since 1970-01-01, seconds-of-day, nanos) → (proleptic Gregorian year, the same wall-clock

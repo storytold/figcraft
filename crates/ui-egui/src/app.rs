@@ -270,6 +270,8 @@ impl FigApp {
         tabs::relink_presents(self);
         // A window that only presents has no tabs to go to (crate::view_only).
         let view_only = self.ui.view_only.is_some();
+        // A presentation in a window of its own plays on whatever this window shows.
+        present::show_window(self, &ctx);
         if !view_only {
             tabs::tab_bar(self, ui);
         }
@@ -277,6 +279,8 @@ impl FigApp {
         // A shared field ID in that replacement must never consume the old commit marker.
         let field_save = shortcuts::revalidate_field_save(self, &ctx, field_save);
         if self.ui.present.is_some() || view_only {
+            // Leaving the editor ends the way back from a main component to its instance.
+            self.leave_return_to_instance();
             // A close request can arrive while the presenter fills the window. Let its unsaved
             // changes dialog take Escape and draw above the player just as it does in the editor.
             dialogs::keys(self, &ctx);
@@ -295,6 +299,7 @@ impl FigApp {
             return;
         }
         if !self.has_files() || self.ui.home {
+            self.leave_return_to_instance();
             let docs = &self.session.docs;
             self.canvas.drop_closed(|uid| docs.iter().any(|d| d.uid == uid));
             home::show(self, ui);
@@ -480,6 +485,7 @@ impl FigApp {
         comments::keys(self, &ctx);
         dev_compare::keys(self, &ctx);
         branch_ui::keys(self, &ctx);
+        crate::version_compare::keys(self, &ctx);
         live::dialog_keys(self, &ctx);
         super::shortcuts_panel::keys(self, &ctx);
         dialogs::keys(self, &ctx);
@@ -512,6 +518,7 @@ impl FigApp {
         // changed), from the window with its file.
         let windows = &self.windows;
         self.session.live_sync_in(|uid| uid.map_or(0, |u| windows.of(u)) == windows.current);
+        crate::live::agent::follow_check(self);
         if self.session.live_backlog() {
             ctx.request_repaint();
         }
