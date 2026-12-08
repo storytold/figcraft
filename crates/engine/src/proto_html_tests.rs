@@ -47,8 +47,12 @@ fn clicks_become_links_between_screens_and_the_rest_is_reported() {
     assert!(details.contains("class=\"s start\""), "the flow's start shows first");
     assert!(html.find("id=\"s1\"").unwrap() > html.find("id=\"s0\"").unwrap(), "the start screen comes last, after the screens that hide it");
     assert!(home.contains("data:image/png;base64,"), "the screen's image is inside the file");
+    assert!(
+        home.contains("href=\"#s1\" data-more=\"[{&quot;blank&quot;:1,&quot;to&quot;:&quot;https://example.com&quot;}]\""),
+        "the click's next link plays after it: {home}"
+    );
     let warnings = r["warnings"].to_string();
-    assert!(warnings.contains("While pressing") && warnings.contains("http") && warnings.contains("after its first"), "{warnings}");
+    assert!(warnings.contains("While pressing") && warnings.contains("http") && !warnings.contains("after its first"), "{warnings}");
 }
 
 #[test]
@@ -370,12 +374,16 @@ fn hover_triggers_report_what_they_cannot_play() {
     let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
     let home = screen(&html_of(&r), 0).to_string();
     assert!(!home.contains("data-hover"), "while hovering only shows frames");
-    assert!(home.contains("<a data-leave=\"#s1\""), "a delayed mouse leave acts at once");
+    assert!(
+        home.contains("<a data-leave=\"#s1\" data-leave-more=\"[{&quot;to&quot;:&quot;back&quot;}]\""),
+        "a delayed mouse leave acts at once, both its links: {home}"
+    );
     assert!(home.contains("data-enter=\"https://example.com\" data-enter-blank"), "a new tab stays a new tab");
     let warnings = r["warnings"].to_string();
-    for w in ["while hovering (it shows a frame)", "delays", "a mouse leave's links after its first", "pop-ups"] {
+    for w in ["while hovering (it shows a frame)", "delays", "pop-ups"] {
         assert!(warnings.contains(w), "{w}: {warnings}");
     }
+    assert!(!warnings.contains("after its first"), "{warnings}");
 }
 
 #[test]
@@ -437,9 +445,7 @@ fn hidden_sections_hide_their_frames_and_unplayed_link_details_are_reported() {
     assert!(screen(&html, 0).contains("class=\"s start\""), "a flow starting in a hidden section falls back to the first screen");
     assert!(screen(&html, 0).contains("href=\"#s1\""), "the section link opens its frame");
     let warnings = r["warnings"].to_string();
-    for w in ["after its first", "delays"] {
-        assert!(warnings.contains(w), "{w}: {warnings}");
-    }
+    assert!(warnings.contains("delays") && !warnings.contains("after its first"), "{warnings}");
     assert!(!warnings.contains("section"), "section links are played: {warnings}");
 }
 
@@ -671,13 +677,17 @@ fn after_delays_follow_their_link_once_the_screen_has_shown() {
     let (splash, home) = (screen(&html, 0), screen(&html, 1));
     assert!(splash.contains("<a hidden data-after=\"1500\" href=\"#s1\">"), "the delay's link changes screens instantly: {splash}");
     assert!(r["warnings"].to_string().contains("transitions after a delay"), "{}", r["warnings"]);
-    assert!(home.contains("<a hidden data-after=\"3000\" href=\"javascript:if(history.state)history.back()\">"), "a layer's delay counts too");
+    assert!(home.contains("<a hidden data-after=\"3000\" href=\"javascript:if(history.state)history.back()\""), "a layer's delay counts too");
     assert!(home.contains("data-after=\"9000\" href=\"https://example.com/x\" target=\"_blank\""), "open link in a new tab");
     assert_eq!(splash.matches("<a ").count(), 1, "a delay alone makes no click area");
     assert!(!html.contains("http://") && !html.contains("@font-face") && !html.contains(" src=\"http"), "no network or fonts");
     let warnings = r["warnings"].to_string();
     assert!(!warnings.contains("After delay"), "{warnings}");
-    assert!(warnings.contains("a delay's links after its first"), "{warnings}");
+    assert!(!warnings.contains("after its first"), "{warnings}");
+    assert!(
+        home.contains("history.back()\" data-more=\"[{&quot;blank&quot;:1,&quot;to&quot;:&quot;https://example.com&quot;}]\">"),
+        "the delay's Back is followed by its open link: {home}"
+    );
 }
 
 /// Plays an exported page's script against a small stand-in for a browser on a clock of its own:
@@ -700,6 +710,8 @@ const hashchange = () => setTimeout(() => hashListeners.forEach(f => f()), 0);
 const location = {
   get hash() { return entries[idx].hash; },
   set hash(v) { if (v === entries[idx].hash) return; entries = entries.slice(0, idx + 1); entries.push({ hash: v, state: null }); idx++; visits.push(v); hashchange(); },
+  // Leaving the page in its own tab.
+  set href(v) { opened.push('here:' + v); },
 };
 const history = {
   get state() { return entries[idx].state; },
@@ -724,7 +736,8 @@ for (const m of html.matchAll(/<section id="(s\d+)" class="([^"]*)"(?: data-g="(
   };
   for (const am of m[4].matchAll(/<a ([^>]*)>([^<]*)<\/a>/g)) {
     const at = {};
-    for (const x of am[1].matchAll(/([\w-]+)(?:="([^"]*)")?/g)) at[x[1]] = x[2] ?? '';
+    for (const x of am[1].matchAll(/([\w-]+)(?:="([^"]*)")?/g))
+      at[x[1]] = (x[2] ?? '').replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
     const href = at.href || '';
     const pc = n => +((at.style || '').match(new RegExp(n + ':([\\d.]+)%')) || [0, 0])[1];
     const dataset = {};
@@ -740,6 +753,9 @@ for (const m of html.matchAll(/<section id="(s\d+)" class="([^"]*)"(?: data-g="(
         if (prevented) return;
         if (href.startsWith('javascript:')) new Function('history', href.slice(11))(history);
         else if (href.startsWith('#')) location.hash = href;
+        // A click opens a new tab: the browser doesn't block it.
+        else if (this.target) opened.push('tab:' + href);
+        else if (href) location.href = href;
       },
     };
     s.anchors.push(a);
@@ -981,7 +997,7 @@ fn navigate_transitions_play_as_css_and_back_plays_them_reversed() {
     assert!(!r["warnings"].to_string().contains("transitions"), "{}", r["warnings"]);
     // The script plays the reached entry's transition forward and the left entry's reverse back.
     assert!(
-        html.contains("history.replaceState({i:st.i+1,t:m.t,r:m.r},'')")
+        html.contains("history.replaceState({i,t:m.t,r:m.r},'')")
             && html.contains("go(back?'back':a.hash,0,a.dataset)")
             && html.contains("n.i<st.i?st.r")
     );
@@ -1101,4 +1117,70 @@ fn a_delayed_back_changes_screens_instantly_and_a_clicked_one_plays_the_reverse(
     assert_eq!(r["byHand"]["played"], json!([class("t"), class("r")]), "a Back by hand plays the push reversed");
     assert_eq!(r["delayed"]["hash"], "", "the delay went back: {r}");
     assert_eq!(r["delayed"]["played"], json!([class("t"), class("r"), class("t")]), "the delayed Back plays no transition");
+}
+
+#[test]
+fn every_link_of_an_interaction_plays_in_order() {
+    let mut s = Session::new();
+    let mut frames = Vec::new();
+    for (x, name) in [(0, "Home"), (200, "One"), (400, "Two")] {
+        frames.push(idv(&ex(&mut s, "frame.create", json!({"x": x, "y": 0, "width": 100, "height": 100, "name": name}))));
+    }
+    let (home, one, two) = (frames[0], frames[1], frames[2]);
+    let layer = |s: &mut Session, parent: NodeId, x: i64, name: &str, actions: Value| {
+        let id = idv(&ex(s, "shape.rectangle", json!({"x": x, "y": 0, "width": 20, "height": 20, "parent": parent, "name": name})));
+        ex(s, "proto.interaction.add", json!({"id": id, "actions": actions}));
+    };
+    let url = json!({"type": "openUrl", "url": "https://example.com", "newTab": true});
+    layer(&mut s, home, 0, "Visit", json!([url, {"type": "navigate", "dest": one}]));
+    layer(&mut s, home, 30, "Twice", json!([{"type": "navigate", "dest": one}, {"type": "navigate", "dest": two}]));
+    layer(&mut s, one, 0, "Swap", json!([{"type": "back"}, {"type": "navigate", "dest": two}]));
+    layer(
+        &mut s,
+        one,
+        30,
+        "Leave",
+        json!([{"type": "openUrl", "url": "https://example.com/here", "newTab": false}, {"type": "navigate", "dest": two}]),
+    );
+    layer(&mut s, two, 0, "Back", json!([{"type": "back"}]));
+    // After a delay: a new tab (blocked without a click) and a screen change.
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": two, "trigger": {"type": "afterDelay", "ms": 5000}, "actions": [url, {"type": "navigate", "dest": home}]}),
+    );
+    ex(&mut s, "proto.flow.add", json!({"start": home}));
+
+    let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
+    let warnings = r["warnings"].to_string();
+    assert!(!warnings.contains("after its first"), "{warnings}");
+    assert!(warnings.contains("links after an open link in the same tab"), "{warnings}");
+    let html = html_of(&r);
+    let id = |name: &str| format!("s{}", (0..3).find(|i| screen(&html, *i).contains(&format!("aria-label=\"{name}\""))).unwrap());
+    let (h, o, t) = (id("Home"), id("One"), id("Two"));
+    let leave = screen(&html, o[1..].parse().unwrap());
+    assert!(leave.contains("<a href=\"https://example.com/here\" aria-label=\"Leave\""), "nothing after leaving the page: {leave}");
+
+    let scenario = format!(
+        "tap('{h}', 'Visit'); step(10, 'visit'); tap('{o}', 'Swap'); step(20, 'swap'); tap('{t}', 'Back'); step(30, 'swapBack'); \
+         tap('{h}', 'Twice'); step(40, 'twice'); tap('{t}', 'Back'); step(50, 'twiceBack'); \
+         tap('{o}', 'Leave'); step(60, 'leave'); tap('{o}', 'Swap'); step(5059, 'beforeDelay'); step(5070, 'delay');"
+    );
+    let Some(r) = play(&html, &scenario) else { return };
+    // Open link, then navigate: both.
+    assert_eq!(r["visit"]["opened"], json!(["tab:https://example.com"]), "{r}");
+    assert_eq!(r["visit"]["hash"], format!("#{o}"), "{r}");
+    // Back, then navigate: the screen it went back from is no longer in its history.
+    assert_eq!(r["swap"]["hash"], format!("#{t}"), "{r}");
+    assert_eq!(r["swapBack"]["hash"], "", "Back from the second screen returns to the first: {r}");
+    // Two screen changes: Back walks them in turn.
+    assert_eq!(r["twice"]["hash"], format!("#{t}"), "{r}");
+    assert_eq!(r["twiceBack"]["hash"], format!("#{o}"), "{r}");
+    // An open link in the same tab leaves the page: what came after it is left out.
+    assert_eq!(r["leave"]["opened"], json!(["tab:https://example.com", "here:https://example.com/here"]), "{r}");
+    assert_eq!(r["leave"]["hash"], format!("#{o}"), "{r}");
+    // A delay opens its new tab, and its screen change still plays.
+    assert_eq!(r["beforeDelay"]["hash"], format!("#{t}"), "{r}");
+    assert_eq!(r["delay"]["hash"], format!("#{h}"), "{r}");
+    assert_eq!(r["delay"]["opened"].as_array().unwrap().last(), Some(&json!("https://example.com")), "{r}");
 }

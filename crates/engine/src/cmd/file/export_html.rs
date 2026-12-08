@@ -1,5 +1,5 @@
 //! A prototype as one self-contained HTML file (#2886): every visible top-level frame of a page as
-//! an embedded image, its click interactions as links. It opens from a local or network folder in
+//! an embedded image, its click interactions as links (each one's links in order). It opens from a local or network folder in
 //! any browser, offline. Screens switch through the URL fragment (`:target`), so the browser's
 //! own back and forward buttons and the "Back" action walk the screens shown. A navigate link's
 //! transition plays as CSS transitions on the two screens' images; going back plays it reversed.
@@ -67,27 +67,39 @@ const MAX_SIDE: f64 = 8192.0;
 /// Screens list the sections around them (`data-g`), and `last` keeps the screen shown last in each
 /// section: a link to a section (its `data-g`, `data-enter-g` and so on) opens that screen, else
 /// the section's first (the link's own screen). A hover screen counts as shown, as in the player.
+///
+/// An interaction with several links plays them in order, as the player does: the first is the
+/// hotspot's own link, the rest a JSON list (`data-more`, `data-enter-more`, `data-leave-more`)
+/// played after it. Screen links follow at once (each entry counts from the one before it, so Back
+/// walks them in turn); after a Back, the rest waits until the screen it returns to shows (`rest`,
+/// with that entry's count `bi`). A link that leaves the page ends the list.
 const NAV_SCRIPT: &str = concat!(
     "const R=matchMedia('(prefers-reduced-motion: reduce)'),b=document.body;",
     "const under=()=>document.querySelector('.s:target')||document.querySelector('.start'),shown=()=>h?h.s:under();",
     "const last={},seen=t=>{const s=t?.dataset?.g;if(s)for(const d of s.split(' '))last[d]=t.id};",
-    "let h=null,inside=[],st=history.state||{i:0},cur=shown(),end,tm=[],g=0,on,q=0;seen(cur);",
+    "let h=null,inside=[],st=history.state||{i:0},cur=shown(),end,tm=[],g=0,on,q=0,rest,bi;seen(cur);",
     "const stop=()=>{tm.forEach(clearTimeout);tm=[];g++;on=null};",
     "const fire=a=>{if(h)unhover();if(!a.target){q=a.href.startsWith('javascript:')&&!!history.state;return a.click()}",
-    "const w=open(a.href,'_blank');if(w)w.opener=null;else{a.hidden=false;a.className='late'}};",
+    "const w=open(a.href,'_blank');if(w)w.opener=null;else{a.hidden=false;a.className='late'}rest=null;then(a,'',1)};",
     "const arm=()=>{stop();document.querySelectorAll('.late').forEach(a=>{a.hidden=true;a.className=''});on=location.hash;const s=under(),k=g;",
     "s.querySelectorAll('a[data-after]').forEach(a=>{const at=performance.now()+ +a.dataset.after;",
     "const w=()=>{if(k!==g||under()!==s)return;const r=at-performance.now();if(r>0)tm.push(setTimeout(w,Math.min(r,2e9)));else fire(a)};",
     "tm.push(setTimeout(w,Math.min(+a.dataset.after,2e9)))})};",
-    "const go=(t,nt,m)=>{if(t==='back'){if(h)unhover();else if(!history.state)return;else{stop();history.back()}}",
+    "const go=(t,nt,m)=>{if(t==='back'){if(h)unhover();else if(!history.state)return;else{stop();bi=history.state.i-1;history.back();return 3}}",
     "else if(t[0]==='#'){if(m.g&&last[m.g])t='#'+last[m.g];if(h&&t==='#'+under().id)unhover();",
-    "else if(t!==location.hash){inside=[];location.hash=t;history.replaceState({i:st.i+1,t:m.t,r:m.r},'');arm()}else return}",
+    "else if(t!==location.hash){const i=(history.state||{i:0}).i+1;inside=[];location.hash=t;history.replaceState({i,t:m.t,r:m.r},'');arm()}else return}",
     // Without a click a browser may block the new tab as a pop-up: then the link opens here.
-    "else{const w=nt&&open(t,'_blank');if(w)w.opener=null;else location.href=t}return 1};",
-    "const act=(a,k)=>{const d=a.dataset;return d[k]&&go(d[k],k+'Blank'in d,{t:d[k+'T'],r:d[k+'R'],g:d[k+'G']})};",
-    // Back is the only `javascript:` link.
-    "document.addEventListener('click',e=>{const a=e.target.closest('a');if(!a||a.target)return;",
-    "const back=a.href.startsWith('javascript:');if(back||a.matches('[href^=\"#s\"]')){e.preventDefault();go(back?'back':a.hash,0,a.dataset)}});",
+    "else{const w=nt&&open(t,'_blank');if(w)w.opener=null;else{location.href=t;return 2}}return 1};",
+    // An interaction's links after its first (`data-more` and so on) play in order: after a Back
+    // once it has shown its screen (`rest`), and none after the page is left (`go` answers 2).
+    "const run=(s,did)=>{for(let i=0;i<s.length;i++){const d=s[i];q=!!d.q;const k=go(d.to,d.blank,d);if(k!==3)q=0;",
+    "if(k===3){rest={i:bi,s:s.slice(i+1)};return k}if(k===2)return k;did=did||k}return did};",
+    "const then=(a,k,r)=>{const s=JSON.parse(a.dataset[k?k+'More':'more']||'[]');if(r===3)rest={i:bi,s};return r===3||r===2?r:run(s,r)};",
+    "const act=(a,k)=>{const d=a.dataset;if(!d[k])return;rest=null;return then(a,k,go(d[k],k+'Blank'in d,{t:d[k+'T'],r:d[k+'R'],g:d[k+'G']}))};",
+    // The browser opens a new tab by its own click; a delay's (shown when it was blocked) played its
+    // other links already. Back is the only `javascript:` link.
+    "document.addEventListener('click',e=>{const a=e.target.closest('a');if(!a)return;rest=null;if(a.target){if(!('after'in a.dataset))then(a,'',1);return}",
+    "const back=a.href.startsWith('javascript:');if(back||a.matches('[href^=\"#s\"]')){e.preventDefault();then(a,'',go(back?'back':a.hash,0,a.dataset))}});",
     "const unhover=left=>{if(h){const a=h.a;h.s.classList.remove('hov');b.classList.remove('h');h=null;inside=[];",
     "return left&&act(a,'leave')}};",
     // A hotspot counts only where it shows: inside the box its screen scrolls in, if it has one.
@@ -107,8 +119,8 @@ const NAV_SCRIPT: &str = concat!(
     "document.addEventListener('scroll',()=>{if(px!=null)track(px,py)},true);",
     "document.documentElement.addEventListener('pointerleave',e=>{if(e.pointerType!=='touch')track()});",
     "addEventListener('hashchange',()=>{const f=h?h.s:cur;unhover();inside=[];",
-    "const n=history.state||{i:0},t=shown(),k=q?null:n.i>st.i?n.t:n.i<st.i?st.r:null;q=0;st=n;cur=t;seen(t);if(end)end();if(k!=null&&f&&t&&f!==t&&!R.matches)play(f,t,'t'+k);",
-    "if(location.hash!==on)arm()});",
+    "const n=history.state||{i:0},r=rest&&rest.i===n.i?rest.s:null,t=shown(),k=q?null:n.i>st.i?n.t:n.i<st.i?st.r:null;if(r)rest=null;q=0;st=n;cur=t;seen(t);if(end)end();if(k!=null&&f&&t&&f!==t&&!R.matches)play(f,t,'t'+k);",
+    "if(location.hash!==on)arm();if(r)run(r)});",
     "addEventListener('pagehide',stop);addEventListener('pageshow',e=>{if(e.persisted){q=0;arm()}});arm();",
     "function play(f,t,c){f.classList.add('out');t.classList.add('in');b.classList.add(c,'from');",
     "const a=t.getBoundingClientRect(),o=f.getBoundingClientRect();f.style.setProperty('--clip',`inset(${a.top-o.top}px ${o.right-a.right}px ${o.bottom-a.bottom}px ${a.left-o.left}px)`);",
@@ -148,10 +160,10 @@ impl On {
 
     fn name(self) -> &'static str {
         match self {
-            On::Click => "a click",
-            On::Enter => "a mouse enter",
-            On::Leave => "a mouse leave",
-            On::Hover => "a while hovering",
+            On::Click => "click (and mouse down / up)",
+            On::Enter => "mouse enter",
+            On::Leave => "mouse leave",
+            On::Hover => "while hovering",
         }
     }
 }
@@ -269,36 +281,7 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
             if links.is_empty() {
                 continue;
             }
-            let mut attrs = String::new();
-            for (on, link) in &links {
-                let name = on.attr();
-                let _ = match (on, link) {
-                    // A click is a link, with its transition classes.
-                    (On::Click, link) => write!(attrs, " {}", link_attrs(link, &groups, &mut motions)),
-                    (_, Link::Screen(j, ..)) => write!(attrs, " data-{name}=\"#s{j}\""),
-                    (_, Link::Back) => write!(attrs, " data-{name}=\"back\""),
-                    (_, Link::Url { url, new_tab }) => {
-                        write!(attrs, " data-{name}=\"{}\"{}", attr_escape(url), if *new_tab { format!(" data-{name}-blank") } else { String::new() })
-                    }
-                };
-                // A pointer link's transition and its reverse: `data-enter-t` and so on. While
-                // hovering shows at once.
-                if let Link::Screen(_, (tr, ms, easing), section) = *link
-                    && *on != On::Click
-                {
-                    if matches!(on, On::Enter | On::Leave) {
-                        for (attr, tr) in [("t", tr), ("r", tr.reversed())] {
-                            if tr != Transition::Instant {
-                                let _ = write!(attrs, " data-{name}-{attr}=\"{}\"", motion_class(&mut motions, tr, ms, easing));
-                            }
-                        }
-                    }
-                    // The section it goes to, as a click's `data-g`.
-                    if let Some(g) = section.and_then(|g| groups.get(&g)) {
-                        let _ = write!(attrs, " data-{name}-g=\"{g}\"");
-                    }
-                }
-            }
+            let attrs = hotspot_attrs(&links, &groups, &mut motions);
             let pct = |v: f64, of: f64| v / of * 100.0;
             let _ = write!(
                 s,
@@ -316,12 +299,14 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
         // After delay: a hidden link the script follows once the screen has shown for its delay. A
         // web link carries its address, shown when the browser blocks the tab the delay opens (on
         // the screen, outside what scrolls).
-        for (ms, link) in delayed_links(&doc, frame, &index, &mut left_out) {
-            let text = match &link {
+        for (ms, steps) in delayed_links(&doc, frame, &index, &mut left_out) {
+            let Some((link, more)) = steps.split_first() else { continue };
+            let text = match link {
                 Link::Url { url, .. } => attr_escape(url),
                 _ => String::new(),
             };
-            let _ = write!(s, "<a hidden data-after=\"{ms}\" {}>{text}</a>", link_attrs(&link, &groups, &mut motions));
+            let more = if more.is_empty() { String::new() } else { format!(" data-more=\"{}\"", more_steps(more, true, &groups, &mut motions)) };
+            let _ = write!(s, "<a hidden data-after=\"{ms}\" {}{more}>{text}</a>", link_attrs(link, &groups, &mut motions));
         }
         s.push_str("</section>");
         screens.push((i, s));
@@ -345,6 +330,50 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
         background.to_css_hex()
     );
     Ok((html, frames.len(), left_out.into_iter().collect()))
+}
+
+/// The attributes of a hotspot's `<a>` for its `links`: a click's as a link, the pointer
+/// triggers' as `data-` attributes, and each trigger's links after its first as a list to play
+/// after it.
+fn hotspot_attrs(links: &[(On, Vec<Link>)], groups: &HashMap<NodeId, usize>, motions: &mut Vec<(String, String)>) -> String {
+    let mut attrs = String::new();
+    for (on, steps) in links {
+        let name = on.attr();
+        let Some((link, more)) = steps.split_first() else { continue };
+        let _ = match (on, link) {
+            // A click is a link, with its transition classes.
+            (On::Click, link) => write!(attrs, " {}", link_attrs(link, groups, motions)),
+            (_, Link::Screen(j, ..)) => write!(attrs, " data-{name}=\"#s{j}\""),
+            (_, Link::Back) => write!(attrs, " data-{name}=\"back\""),
+            (_, Link::Url { url, new_tab }) => {
+                write!(attrs, " data-{name}=\"{}\"{}", attr_escape(url), if *new_tab { format!(" data-{name}-blank") } else { String::new() })
+            }
+        };
+        // A pointer link's transition and its reverse: `data-enter-t` and so on. While
+        // hovering shows at once.
+        if let Link::Screen(_, (tr, ms, easing), section) = *link
+            && *on != On::Click
+        {
+            if matches!(on, On::Enter | On::Leave) {
+                for (attr, tr) in [("t", tr), ("r", tr.reversed())] {
+                    if tr != Transition::Instant {
+                        let _ = write!(attrs, " data-{name}-{attr}=\"{}\"", motion_class(motions, tr, ms, easing));
+                    }
+                }
+            }
+            // The section it goes to, as a click's `data-g`.
+            if let Some(g) = section.and_then(|g| groups.get(&g)) {
+                let _ = write!(attrs, " data-{name}-g=\"{g}\"");
+            }
+        }
+        // The interaction's other links, played after this one: `data-more` for a click,
+        // `data-enter-more` and so on.
+        if !more.is_empty() {
+            let key = if *on == On::Click { "more".to_string() } else { format!("{name}-more") };
+            let _ = write!(attrs, " data-{key}=\"{}\"", more_steps(more, false, groups, motions));
+        }
+    }
+    attrs
 }
 
 /// The `href` (and `target`) attributes of a link, and a screen link's transition classes forward
@@ -399,12 +428,12 @@ fn scroll_area(doc: &Document, frame: NodeId, device: Option<&Device>) -> Option
     (view.0 > 0.0 && view.1 > 0.0 && (content.0 > view.0 || content.1 > view.1)).then_some((view, content))
 }
 
-/// The links a hotspot makes, at most one per trigger: for each of click (or mouse down / up),
-/// mouse enter, mouse leave and while hovering, its first interaction's first navigate, back or
-/// open link action (while hovering: navigate only). What the page can't play goes into
-/// `left_out`; After delay is `delayed_links`'.
-fn links_of(doc: &Document, node: NodeId, index: &HashMap<NodeId, usize>, left_out: &mut BTreeSet<String>) -> Vec<(On, Link)> {
-    let mut links: Vec<(On, Link)> = Vec::new();
+/// The links a hotspot makes, one list per trigger: for each of click (or mouse down / up), mouse
+/// enter, mouse leave and while hovering, the navigate, back and open link actions of its first
+/// interaction that has any, in order (while hovering: its first navigate only, the frame it
+/// shows). What the page can't play goes into `left_out`; After delay is `delayed_links`'.
+fn links_of(doc: &Document, node: NodeId, index: &HashMap<NodeId, usize>, left_out: &mut BTreeSet<String>) -> Vec<(On, Vec<Link>)> {
+    let mut links: Vec<(On, Vec<Link>)> = Vec::new();
     let Some(n) = doc.node(node) else { return links };
     for it in &n.interactions {
         if matches!(it.trigger, Trigger::AfterDelay { .. }) {
@@ -417,6 +446,7 @@ fn links_of(doc: &Document, node: NodeId, index: &HashMap<NodeId, usize>, left_o
         if it.delay_secs() > 0.0 {
             left_out.insert("delays (links act at once)".into());
         }
+        let mut steps = Vec::new();
         for a in &it.actions {
             let found = match a {
                 Action::Back | Action::OpenUrl { .. } if on == On::Hover => {
@@ -438,21 +468,69 @@ fn links_of(doc: &Document, node: NodeId, index: &HashMap<NodeId, usize>, left_o
                 }
                 _ => action_link(doc, it, a, index, left_out),
             };
-            let Some(found) = found else { continue };
-            if links.iter().any(|(o, _)| *o == on) {
-                left_out.insert(format!("{}'s links after its first", on.name()));
-            } else {
-                links.push((on, found));
-            }
+            steps.extend(found);
         }
+        if steps.is_empty() {
+            continue;
+        }
+        if links.iter().any(|(o, _)| *o == on) {
+            left_out.insert(format!("{} interactions on a layer after its first", on.name()));
+            continue;
+        }
+        if on == On::Hover && steps.len() > 1 {
+            left_out.insert("while hovering's frames after its first (it shows one)".into());
+            steps.truncate(1);
+        }
+        links.push((on, in_order(steps, left_out)));
     }
     links
 }
 
+/// The links of one interaction, played in order up to an open link in the same tab: the page
+/// leaves the prototype there, so what comes after it can't play.
+fn in_order(mut steps: Vec<Link>, left_out: &mut BTreeSet<String>) -> Vec<Link> {
+    if let Some(i) = steps.iter().position(|l| matches!(l, Link::Url { new_tab: false, .. }))
+        && i + 1 < steps.len()
+    {
+        left_out.insert("links after an open link in the same tab (the prototype's page is left)".into());
+        steps.truncate(i + 1);
+    }
+    steps
+}
+
+/// The links after a hotspot's first, as the JSON list the page's script plays after it (see
+/// `NAV_SCRIPT`): each one's target as `to` (`#s…`, `back` or a web link), `blank` for a new tab,
+/// a screen link's transition classes `t` and `r` and section `g`, and `q` on a delay's Back (it
+/// plays no reverse).
+fn more_steps(steps: &[Link], delayed: bool, groups: &HashMap<NodeId, usize>, motions: &mut Vec<(String, String)>) -> String {
+    let list: Vec<Value> = steps
+        .iter()
+        .map(|link| match link {
+            Link::Screen(j, (tr, ms, easing), section) => {
+                let mut step = json!({"to": format!("#s{j}")});
+                for (key, tr) in [("t", *tr), ("r", tr.reversed())] {
+                    if tr != Transition::Instant {
+                        step[key] = json!(motion_class(motions, tr, *ms, *easing));
+                    }
+                }
+                if let Some(g) = section.and_then(|g| groups.get(&g)) {
+                    step["g"] = json!(g);
+                }
+                step
+            }
+            Link::Back if delayed => json!({"to": "back", "q": 1}),
+            Link::Back => json!({"to": "back"}),
+            Link::Url { url, new_tab: true } => json!({"to": url, "blank": 1}),
+            Link::Url { url, new_tab: false } => json!({"to": url}),
+        })
+        .collect();
+    attr_escape(&Value::Array(list).to_string())
+}
+
 /// The After delay interactions in `frame`, on it or any layer in it (the player times them all
-/// from when the screen shows): each one's delay in milliseconds and its first navigate, back or
-/// open link action.
-fn delayed_links(doc: &Document, frame: NodeId, index: &HashMap<NodeId, usize>, left_out: &mut BTreeSet<String>) -> Vec<(u32, Link)> {
+/// from when the screen shows): each one's delay in milliseconds and its navigate, back and open
+/// link actions, in order.
+fn delayed_links(doc: &Document, frame: NodeId, index: &HashMap<NodeId, usize>, left_out: &mut BTreeSet<String>) -> Vec<(u32, Vec<Link>)> {
     let mut out = Vec::new();
     for node in doc.subtree(frame) {
         let Some(n) = doc.node(node) else { continue };
@@ -463,17 +541,10 @@ fn delayed_links(doc: &Document, frame: NodeId, index: &HashMap<NodeId, usize>, 
                 left_out.insert("transitions after a delay (screens change instantly)".into());
             }
             let it = &Interaction { transition: Transition::Instant, ..it.clone() };
-            let mut link = None;
-            for a in &it.actions {
-                match (&link, action_link(doc, it, a, index, left_out)) {
-                    (None, found) => link = found,
-                    (Some(_), Some(_)) => {
-                        left_out.insert("a delay's links after its first".into());
-                    }
-                    (Some(_), None) => {}
-                }
+            let steps: Vec<Link> = it.actions.iter().filter_map(|a| action_link(doc, it, a, index, left_out)).collect();
+            if !steps.is_empty() {
+                out.push((ms, in_order(steps, left_out)));
             }
-            out.extend(link.map(|l| (ms, l)));
         }
     }
     out
