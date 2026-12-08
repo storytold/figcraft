@@ -10,10 +10,13 @@
 //! - pieces that fill the same spot, in one region or in two.
 //!
 //! Each region is taken as filled on its own by its own rule, as the renderer fills a vector whose
-//! regions have paints or a paint frame of their own. The check samples the fill on both sides of
-//! every loop segment, so it is exact for loops that don't cross themselves.
+//! regions have paints or a paint frame of their own. Once pieces with crossing loops are joined,
+//! the rest nest: each lies wholly inside or outside every loop of the others. They are placed
+//! outermost first, each read at one of its own points, so neither the order of the loops nor the
+//! size of the shapes changes the result. The reading is exact for loops that don't cross
+//! themselves; crossings are found on the curves cut into short straight lines.
 
-use figcraft_geom::kurbo::{CubicBez, ParamCurve, ParamCurveDeriv};
+use figcraft_geom::kurbo::{CubicBez, ParamCurve};
 use figcraft_geom::{BezPath, Point, Rect, Shape};
 
 use crate::vector::{Region, Segment, VectorNetwork, WindingRule};
@@ -126,8 +129,8 @@ impl VectorNetwork {
     }
 
     /// Join the pieces whose fills interact (see the module notes): pieces with crossing or
-    /// touching loops, then, until the fill agrees everywhere it is sampled, the pieces around a
-    /// spot that drawn apart would fill it differently than together, or fill it twice.
+    /// touching loops, then, outermost first, each piece and the group that fills the spot it lies
+    /// in. A piece in an empty spot stands alone: drawn apart, every group fills there as before.
     fn join_fill_interactions(&self, sets: &mut Islands) {
         let nv = self.vertices.len();
         let valid = |i: &usize| self.segments.get(*i).is_some_and(|s| s.a < nv && s.b < nv);
@@ -140,7 +143,7 @@ impl VectorNetwork {
                     continue;
                 }
                 let path = self.loop_path(lp);
-                loops.push(FillLoop { bbox: path.bounding_box(), path, even_odd: r.winding == WindingRule::EvenOdd, region, point });
+                loops.push(FillLoop { bbox: path.bounding_box(), path, region, point, piece: point });
                 loop_segments.extend(lp.iter().copied());
             }
         }
@@ -151,93 +154,68 @@ impl VectorNetwork {
         loop_segments.dedup();
         let curves: Vec<(usize, CubicBez)> = loop_segments.iter().filter_map(|i| Some((self.segments.get(*i)?.a, self.cubic(*i)?))).collect();
         join_crossings(sets, &curves);
-        let scale = loops.iter().map(|l| l.bbox).reduce(|a, b| a.union(b)).map_or(1.0, |b| b.width().max(b.height()).max(1.0));
-        let samples = fill_samples(&curves, scale * 1e-4);
-        loop {
-            let mut joined = false;
-            for x in &samples {
-                let mut fillers: Vec<usize> = Vec::new();
-                for region in 0..self.regions.len() {
-                    let (mut total, mut even_odd) = (0, false);
-                    let mut by_piece: Vec<(usize, i32)> = Vec::new();
-                    for l in loops.iter().filter(|l| l.region == region && l.bbox.contains(*x)) {
-                        even_odd = l.even_odd;
-                        let w = l.path.winding(*x);
-                        if w == 0 {
-                            continue;
-                        }
-                        total += w;
-                        let piece = sets.find(l.point);
-                        match by_piece.iter_mut().find(|(p, _)| *p == piece) {
-                            Some(entry) => entry.1 += w,
-                            None => by_piece.push((piece, w)),
-                        }
+        // From here no loop of one piece crosses another piece, so each piece lies wholly inside or
+        // outside every loop of the others, and the pieces nest. A point of a piece tells where.
+        for l in &mut loops {
+            l.piece = sets.find(l.point);
+        }
+        let mut pieces: Vec<usize> = loops.iter().map(|l| l.piece).collect();
+        pieces.sort_unstable();
+        pieces.dedup();
+        let at = |piece: usize| self.vertices.get(piece).map_or(Point::ZERO, |v| v.point());
+        let around = |piece: usize, l: &FillLoop| l.piece != piece && l.bbox.contains(at(piece)) && l.path.winding(at(piece)) != 0;
+        // Outermost first: a piece is inside more loops of other pieces than any piece around it.
+        let mut order: Vec<(usize, usize)> = pieces.iter().map(|p| (loops.iter().filter(|l| around(*p, l)).count(), *p)).collect();
+        order.sort_unstable();
+        let mut placed: Vec<usize> = Vec::new();
+        for (_, piece) in order {
+            let q = at(piece);
+            // The groups placed so far that fill the spot where this piece lies, in any region.
+            let mut filling: Vec<usize> = Vec::new();
+            for (region, r) in self.regions.iter().enumerate() {
+                let mut by_group: Vec<(usize, i32)> = Vec::new();
+                for l in loops.iter().filter(|l| l.region == region && placed.contains(&l.piece) && l.bbox.contains(q)) {
+                    let w = l.path.winding(q);
+                    if w == 0 {
+                        continue;
                     }
-                    let fills = |w: i32| if even_odd { w % 2 != 0 } else { w != 0 };
-                    let filling: Vec<usize> = by_piece.iter().filter(|(_, w)| fills(*w)).map(|(p, _)| *p).collect();
-                    if filling.len() == usize::from(fills(total)) {
-                        fillers.extend(filling);
-                    } else {
-                        // Only the pieces winding around the spot decide it: together they fill it
-                        // as the whole network does.
-                        joined |= join_all(sets, by_piece.iter().map(|(p, _)| *p));
+                    let group = sets.find(l.piece);
+                    match by_group.iter_mut().find(|(g, _)| *g == group) {
+                        Some(entry) => entry.1 += w,
+                        None => by_group.push((group, w)),
                     }
                 }
-                fillers.sort_unstable();
-                fillers.dedup();
-                joined |= join_all(sets, fillers.into_iter());
+                let even_odd = r.winding == WindingRule::EvenOdd;
+                filling.extend(by_group.into_iter().filter(|(_, w)| if even_odd { w % 2 != 0 } else { *w != 0 }).map(|(g, _)| g));
             }
-            if !joined {
-                return;
-            }
+            // None: the piece is drawn in an empty spot and stands alone. One: it is a hole in that
+            // group's fill or lies on it, and only together do they draw the same. (Placed groups
+            // never fill a spot twice, so there is no more than one.)
+            join_all(sets, std::iter::once(piece).chain(filling));
+            placed.push(piece);
         }
     }
 }
 
-/// A loop the fill check reads: its outline and box, its region and that region's rule, and a
-/// point of its piece.
+/// A loop the fill check reads: its outline and box, its region, a point of its piece, and its
+/// piece once crossing pieces are joined.
 struct FillLoop {
     path: BezPath,
     bbox: Rect,
-    even_odd: bool,
     region: usize,
     point: usize,
+    piece: usize,
 }
 
 /// Straight lines each segment is cut into for the crossing test.
 const CROSS_STEPS: usize = 16;
 
-/// Where along each loop segment the fill is sampled, on both sides.
-const SAMPLE_AT: [f64; 4] = [0.125, 0.375, 0.625, 0.875];
-
-/// Join every piece in `pieces` into one; whether that joined any two.
-fn join_all(sets: &mut Islands, mut pieces: impl Iterator<Item = usize>) -> bool {
-    let Some(first) = pieces.next() else { return false };
-    let mut joined = false;
+/// Join every piece in `pieces` into one.
+fn join_all(sets: &mut Islands, mut pieces: impl Iterator<Item = usize>) {
+    let Some(first) = pieces.next() else { return };
     for p in pieces {
-        if sets.find(p) != sets.find(first) {
-            sets.join(p, first);
-            joined = true;
-        }
+        sets.join(p, first);
     }
-    joined
-}
-
-/// Points just off each curve, `eps` to either side, along it.
-fn fill_samples(curves: &[(usize, CubicBez)], eps: f64) -> Vec<Point> {
-    let mut out = Vec::new();
-    for (_, c) in curves {
-        for t in SAMPLE_AT {
-            let d = c.deriv().eval(t).to_vec2();
-            let len = d.hypot();
-            if len > 1e-12 {
-                let n = figcraft_geom::Vec2::new(-d.y, d.x) * (eps / len);
-                let p = c.eval(t);
-                out.extend([p + n, p - n]);
-            }
-        }
-    }
-    out
 }
 
 /// Join the pieces of curves that cross or touch (`curves`: a point of each curve's piece and the

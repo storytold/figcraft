@@ -89,20 +89,43 @@ fn square_reversed(n: &mut VectorNetwork, x0: f64, y0: f64, size: f64) -> Vec<us
 
 #[test]
 fn a_shape_inside_a_hole_is_a_piece_of_its_own() {
-    for winding in [WindingRule::EvenOdd, WindingRule::NonZero] {
+    // Either rule, and the dot drawn first or last: the order of the loops changes nothing.
+    for (winding, dot_first) in
+        [(WindingRule::EvenOdd, false), (WindingRule::NonZero, false), (WindingRule::EvenOdd, true), (WindingRule::NonZero, true)]
+    {
         let mut n = VectorNetwork::default();
+        let early_dot = dot_first.then(|| square(&mut n, 120.0, 120.0, 60.0));
         let outer = square(&mut n, 0.0, 0.0, 300.0);
         // A non-zero hole runs the other way round.
         let hole = if winding == WindingRule::EvenOdd { square(&mut n, 50.0, 50.0, 200.0) } else { square_reversed(&mut n, 50.0, 50.0, 200.0) };
-        let dot = square(&mut n, 120.0, 120.0, 60.0);
-        n.regions.push(Region { loops: vec![outer, hole, dot], winding, ..Default::default() });
+        let dot = early_dot.unwrap_or_else(|| square(&mut n, 120.0, 120.0, 60.0));
+        let loops = if dot_first { vec![dot, outer, hole] } else { vec![outer, hole, dot] };
+        n.regions.push(Region { loops, winding, ..Default::default() });
         assert!(n.fill_contains(Point::new(150.0, 150.0)) && !n.fill_contains(Point::new(80.0, 80.0)), "{winding:?}: a dot in a ring");
 
-        let pieces = n.islands();
+        let mut pieces = n.islands();
+        assert_eq!(pieces.len(), 2, "{winding:?}, dot first {dot_first}: the ring and the dot: {pieces:?}");
+        // Pieces come in the order of their first point.
+        if dot_first {
+            pieces.reverse();
+        }
         let [ring, dot] = pieces.as_slice() else { panic!("{winding:?}: the ring and the dot: {pieces:?}") };
         assert!(ring.fill_contains(Point::new(20.0, 20.0)), "{winding:?}");
         assert!(!ring.fill_contains(Point::new(80.0, 80.0)) && !ring.fill_contains(Point::new(150.0, 150.0)), "{winding:?}: the ring keeps its hole");
         assert!(dot.fill_contains(Point::new(150.0, 150.0)) && !dot.fill_contains(Point::new(80.0, 80.0)), "{winding:?}");
+    }
+}
+
+#[test]
+fn a_tiny_hole_in_a_huge_shape_stays_a_hole() {
+    for winding in [WindingRule::EvenOdd, WindingRule::NonZero] {
+        let mut n = VectorNetwork::default();
+        let outer = square(&mut n, 0.0, 0.0, 10_000.0);
+        let hole = if winding == WindingRule::EvenOdd { square(&mut n, 5000.0, 5000.0, 0.5) } else { square_reversed(&mut n, 5000.0, 5000.0, 0.5) };
+        n.regions.push(Region { loops: vec![hole, outer], winding, ..Default::default() });
+        let pieces = n.islands();
+        let [piece] = pieces.as_slice() else { panic!("{winding:?}: the hole stays with its shape: {pieces:?}") };
+        assert!(!piece.fill_contains(Point::new(5000.25, 5000.25)) && piece.fill_contains(Point::new(4999.0, 4999.0)), "{winding:?}");
     }
 }
 
