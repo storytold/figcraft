@@ -317,3 +317,22 @@ fn assets_past_the_limit_are_reported() {
     assert_eq!(doc.styles.len(), super::MAX_ASSETS);
     assert!(warnings.iter().any(|w| w.contains("more than")), "{warnings:?}");
 }
+
+#[test]
+fn a_skipped_twin_past_the_limit_still_leaves_text_unlinked() {
+    let heading = |name: &str, size: f64| {
+        json!({"name": name, "type": "application/vnd.adobe.element.characterstyle+dcx",
+            "content": {"data": {"characterStyle": {"fontFamily": "Sans", "fontStyle": "Bold", "fontSize": size}}}})
+    };
+    let colour = json!({"type": "application/vnd.adobe.element.color+dcx", "content": {"data": {"mode": "RGB", "value": {"r": 1, "g": 2, "b": 3}}}});
+    // Two styles within the limit (one used by "Body"), colours up to it, then a twin of "Heading".
+    let mut elements = vec![heading("Heading", 24.0), heading("Body", 14.0)];
+    elements.extend(std::iter::repeat_n(colour, super::MAX_ASSETS - 2));
+    elements.push(heading("Heading copy", 24.0));
+    let layers = json!([text_layer("Title", "Sans", 24.0, json!({}), json!([])), text_layer("Text", "Sans", 14.0, json!({}), json!([]))]);
+    let (doc, warnings) = import(&one_board(0.0, 0.0, layers, library(Value::Array(elements))), "x").unwrap();
+    assert_eq!(doc.styles.len(), super::MAX_ASSETS);
+    assert!(warnings.iter().any(|w| w.contains("more than")), "{warnings:?}");
+    assert_eq!(named(&doc, "Title").styles.text, None, "the skipped twin makes the match ambiguous");
+    assert_eq!(named(&doc, "Text").styles.text.as_deref(), Some("xd-text-1"), "unique matches still link");
+}

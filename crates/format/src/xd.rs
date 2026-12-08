@@ -48,8 +48,10 @@ const MAX_JSON: u64 = 256 << 20;
 const MAX_NOTES: usize = 100;
 /// Longest SVG path data read for one shape.
 const MAX_PATH: usize = 4 << 20;
-/// Most colours and character styles imported: as many style definitions as the REST importer
-/// reads (it reads at most this many entries of a list).
+/// Most colours and character styles imported. The styles reach the REST importer as its
+/// `styleDefinitions` list, and its list reader (`rest::props::list`, `MAX_LIST`) takes at most
+/// 256 entries of any list, below its own `MAX_STYLES`; stopping here instead lets the import
+/// say that styles were left out.
 const MAX_ASSETS: usize = 256;
 const COLOR_ASSET: &str = "application/vnd.adobe.element.color+dcx";
 const TEXT_ASSET: &str = "application/vnd.adobe.element.characterstyle+dcx";
@@ -164,11 +166,17 @@ impl Cx<'_> {
         let too_many = format!("the asset panel has more than {MAX_ASSETS} colours and character styles; the rest were skipped");
         for (i, e) in library.iter().enumerate() {
             let kind = str_of(e, "type");
+            let data = e.get("content").map(|c| c.get("data").unwrap_or(c)).unwrap_or(&Value::Null);
             if matches!(kind, Some(COLOR_ASSET | TEXT_ASSET)) && out.len() == MAX_ASSETS {
                 self.warn(too_many.as_str());
-                break;
+                // A skipped character style still makes an imported one with its typography
+                // ambiguous: a text with that typography may use either.
+                let typo = (kind == Some(TEXT_ASSET)).then(|| text_typography(data)).flatten();
+                if let Some(id) = typo.and_then(|(t, _)| self.text_styles.get_mut(&t)) {
+                    *id = None;
+                }
+                continue;
             }
-            let data = e.get("content").map(|c| c.get("data").unwrap_or(c)).unwrap_or(&Value::Null);
             let name = str_of(e, "name").map(str::trim).filter(|n| !n.is_empty()).map(clip);
             let def = match kind {
                 Some(COLOR_ASSET) => color_asset(&format!("xd-color-{i}"), name, data),
@@ -207,9 +215,9 @@ impl Cx<'_> {
     /// A character style asset as a text style definition (its colour, if any, is left to the
     /// layers, as text styles hold none).
     fn text_asset(&mut self, id: &str, name: Option<String>, data: &Value) -> Option<Value> {
-        let d = data.get("characterStyle").unwrap_or(data);
-        let family = str_of(d, "fontFamily").filter(|f| !f.is_empty())?;
-        let size = num(d, "fontSize").filter(|s| *s > 0.0)?;
+        let (typo, d) = text_typography(data)?;
+        let family = str_of(d, "fontFamily")?;
+        let size = num(d, "fontSize")?;
         let style = str_of(d, "fontStyle");
         let (spacing, line) = (num(d, "charSpacing"), num(d, "lineSpacing"));
         let mut s = Map::new();
@@ -222,7 +230,6 @@ impl Cx<'_> {
         }
         s.insert("fontSize".into(), size.into());
         spacing_style(&mut s, size, spacing, line);
-        let typo = Typography::new(family, style, size, spacing, line);
         let name = name.unwrap_or_else(|| format!("{} {} {}", typo.family, typo.style, size));
         self.text_styles.entry(typo).and_modify(|e| *e = None).or_insert_with(|| Some(id.to_string()));
         Some(json!({"id": id, "name": name, "styleType": "TEXT", "node": {"type": "TEXT", "characters": "", "style": s}}))
@@ -632,6 +639,15 @@ fn color(c: &Value) -> Value {
     let v = c.get("value").unwrap_or(&Value::Null);
     let ch = |k: &str| (num(v, k).unwrap_or(0.0) / 255.0).clamp(0.0, 1.0);
     json!({"r": ch("r"), "g": ch("g"), "b": ch("b"), "a": num(c, "alpha").unwrap_or(1.0).clamp(0.0, 1.0)})
+}
+
+/// A character style asset's typography and the object holding its values, if it names a family
+/// and a positive size.
+fn text_typography(data: &Value) -> Option<(Typography, &Value)> {
+    let d = data.get("characterStyle").unwrap_or(data);
+    let family = str_of(d, "fontFamily").filter(|f| !f.is_empty())?;
+    let size = num(d, "fontSize").filter(|s| *s > 0.0)?;
+    Some((Typography::new(family, str_of(d, "fontStyle"), size, num(d, "charSpacing"), num(d, "lineSpacing")), d))
 }
 
 /// A colour asset (an XD colour) as a colour style definition, named by its hex value when the
