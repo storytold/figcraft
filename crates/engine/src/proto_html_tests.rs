@@ -110,7 +110,7 @@ for (const m of PAGE.matchAll(/<section id="(s\d+)" class="([^"]*)"(.*?)<\/secti
     const a = { href: attr('href'), name: attr('aria-label'), dataset: {} };
     for (const d of t[1].matchAll(/ data-([a-z-]+)(?:="([^"]*)")?/g)) a.dataset[d[1].replace(/-(\w)/g, (_, c) => c.toUpperCase())] = d[2] === undefined ? '' : d[2].replace(/&amp;/g, '&');
     a.hash = a.href;
-    a.closest = () => (a.href && a.href.startsWith('#s') ? a : null);
+    a.closest = () => ((a.href && a.href.startsWith('#s')) || 'back' in a.dataset ? a : null);
     const [x, y, w, h] = [pc('left'), pc('top'), pc('width'), pc('height')];
     a.getBoundingClientRect = () => ({ left: x, top: y, right: x + w, bottom: y + h });
     return a;
@@ -215,6 +215,22 @@ check('hovering over a screen the history is on', shown(), 's1 (hover)');
 move(5, 5);
 check('a link to the screen under the hover screen shows it', shown(), '#s0');
 check('without a second entry for it', entries.length, 1);
+
+const withHistory = () => { restart(''); entries.push({ hash: '#s0', state: 1 }); at = 1; changed = 1; settle(); };
+for (const before of [restart, withHistory]) {
+  before('');
+  const was = shown();
+  move(15, 15);
+  check('hovering', shown(), 's1 (hover)');
+  clickAt(15, 15);
+  check('a clicked Back on a hover screen returns to the screen under it', shown(), was);
+  check('without leaving it in history', at, entries.length - 1);
+}
+withHistory();
+move(16, 4);
+move(16, 5);
+check('a mouse enter Back on a hover screen returns to the screen under it', shown(), '#s0');
+check('and stays on its entry', at, 1);
 console.log('ok');
 "#;
 
@@ -251,6 +267,11 @@ fn hover_triggers_play_in_the_page_script() {
     add(&mut s, back, "mouseEnter", json!({"type": "back"}));
     add(&mut s, noback, "mouseLeave", json!({"type": "back"}));
     add(&mut s, home, "mouseEnter", json!({"type": "navigate", "dest": a}));
+    // Back on the hover screen, within where `hover` is: clicked, and on mouse enter.
+    let clickback = idv(&ex(&mut s, "shape.rectangle", json!({"x": 12, "y": 12, "width": 6, "height": 6, "parent": b})));
+    let enterback = idv(&ex(&mut s, "shape.rectangle", json!({"x": 14, "y": 2, "width": 4, "height": 4, "parent": b})));
+    add(&mut s, clickback, "onClick", json!({"type": "back"}));
+    add(&mut s, enterback, "mouseEnter", json!({"type": "back"}));
 
     let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
     let script = &html[html.find("<script>").unwrap() + 8..html.find("</script>").unwrap()];

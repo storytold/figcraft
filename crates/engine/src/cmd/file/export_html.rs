@@ -28,14 +28,16 @@ const MAX_SIDE: f64 = 8192.0;
 /// change forgets what the pointer was over without leaving it; only a hotspot hidden under its own
 /// hover screen leaves, once the pointer leaves its place or the window. Touch can't hover. `go`
 /// says whether it did anything: a Back with nowhere to go doesn't stop the pointer's other
-/// triggers, as in the player. A link to the screen under a hover screen just ends the hover.
+/// triggers, as in the player. A link to the screen under a hover screen just ends the hover, and
+/// Back on a hover screen (clicked or not) returns to the screen it was shown over, as the player does.
 const NAV_SCRIPT: &str = concat!(
     "let h=null,inside=[];",
-    "const go=(t,b)=>{if(t==='back'){if(!history.state)return;history.back()}",
+    "const go=(t,b)=>{if(t==='back'){if(h)unhover();else if(!history.state)return;else history.back()}",
     "else if(t[0]==='#'){if(t!==location.hash){inside=[];location.hash=t;history.replaceState(1,'')}else if(h)unhover();else return}",
     "else if(b)window.open(t,'_blank','noopener');else location.href=t;return 1};",
     "const act=(a,k)=>{const d=a.dataset;return d[k]&&go(d[k],k+'Blank'in d)};",
-    "document.addEventListener('click',e=>{const a=e.target.closest('a[href^=\"#s\"]');if(a){e.preventDefault();go(a.hash)}});",
+    "document.addEventListener('click',e=>{const a=e.target.closest('a[href^=\"#s\"],a[data-back]');",
+    "if(a){e.preventDefault();go('back'in a.dataset?'back':a.hash)}});",
     "const shown=()=>h?h.s:(/^#s\\d+$/.test(location.hash)&&document.querySelector(location.hash))||document.querySelector('.start');",
     "const unhover=left=>{if(h){const a=h.a;h.s.classList.remove('hov');document.body.classList.remove('h');h=null;inside=[];",
     "return left&&act(a,'leave')}};",
@@ -147,7 +149,7 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
                 let _ = match (on, link) {
                     (On::Click, Link::Screen(j)) => write!(attrs, " href=\"#s{j}\""),
                     // Only entries the page's own links made (see the script) go back to another screen.
-                    (On::Click, Link::Back) => write!(attrs, " href=\"javascript:if(history.state)history.back()\""),
+                    (On::Click, Link::Back) => write!(attrs, " href=\"javascript:if(history.state)history.back()\" data-back"),
                     (On::Click, Link::Url { url, new_tab }) => write!(
                         attrs,
                         " href=\"{}\"{}",
