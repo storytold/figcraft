@@ -187,8 +187,17 @@ in the composer.
 
 Connections are stored in `<settings folder>/agents.json`, mode `0600` on Unix because the file
 holds API keys. A connection left with neither a key nor a model (an older, half-finished setup)
-is dropped when the file is read. Env vars are not read; a proxy environment variable is honoured
-by `ureq` as usual.
+is dropped when the file is read. Connections are not read from environment variables; a proxy
+environment variable is honoured by `ureq` as usual.
+
+## Step limit
+
+Through an API-key connection, one request may take up to 60 model steps (each step may run
+tools); a turn that reaches the limit ends with *the agent stopped after N steps without
+finishing; ask it to continue*. Set `FIGCRAFT_AGENT_MAX_STEPS` before starting the app to change
+it: a whole number from 1 up, capped at 10,000. Anything else (empty, `0`, not a number) keeps 60.
+The value is read when the panel starts its agent, so restart the app after changing it.
+Command-line agents (Claude Code, Codex, OpenCode) run their own loop and are not affected.
 
 ### API-key dialects
 
