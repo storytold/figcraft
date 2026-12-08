@@ -142,7 +142,13 @@ pub fn play_interactions(doc: &mut Document) {
             let plays: Vec<Interaction> = own
                 .iter()
                 .map(|it| (*it).clone())
-                .chain(main.interactions.iter().filter(|it| own.iter().all(|o| o.trigger != it.trigger)).cloned())
+                .chain(main.interactions.iter().filter(|it| own.iter().all(|o| o.trigger != it.trigger)).map(|it| {
+                    let mut cloned = it.clone();
+                    for a in &mut cloned.actions {
+                        remap_inherited_video_dest(doc, n.id, *component, a);
+                    }
+                    cloned
+                }))
                 .collect();
             (plays != n.interactions).then_some((n.id, plays))
         })
@@ -151,6 +157,30 @@ pub fn play_interactions(doc: &mut Document) {
         if let Some(n) = doc.node_mut(id) {
             n.interactions = its;
         }
+    }
+}
+
+/// Remap a video action inherited from `component_id` onto `instance_id` when it targets the
+/// component root or one of its layers; external targets stay unchanged.
+fn remap_inherited_video_dest(doc: &Document, instance_id: NodeId, component_id: NodeId, action: &mut Action) {
+    match action {
+        Action::Video { dest, .. } => {
+            if *dest == component_id {
+                *dest = instance_id;
+            } else if doc.ancestors(*dest).contains(&component_id)
+                && let Some(mapped) = doc.subtree(instance_id).into_iter().find(|id| doc.node(*id).and_then(|n| n.source) == Some(*dest))
+            {
+                *dest = mapped;
+            }
+        }
+        Action::Conditional { blocks } => {
+            for b in blocks {
+                for inner in &mut b.actions {
+                    remap_inherited_video_dest(doc, instance_id, component_id, inner);
+                }
+            }
+        }
+        _ => {}
     }
 }
 

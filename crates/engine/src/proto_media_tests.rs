@@ -89,3 +89,44 @@ fn reading_playback_options_leaves_the_document_and_its_history_alone() {
     assert_eq!(ex(&mut s, "edit.undo", json!({}))["undone"], json!(true), "and reads added no undo step of their own");
     assert_eq!(ex(&mut s, "proto.videoPlayback", json!({"id": video}))["loop"], json!(true));
 }
+
+#[test]
+fn inherited_video_actions_target_the_instance_not_the_component() {
+    use figcraft_doc::proto::{Action, ConditionalBlock, Easing, Interaction, Transition, Trigger, VideoOp};
+
+    let (mut s, comp_video, external_video) = setup();
+    let bytes = figcraft_format::video::test_clip(&[200, 80, 40]).unwrap();
+    let doc = s.doc_mut().unwrap();
+    let (ext_hash, ..) = figcraft_format::add_image(doc, bytes).unwrap();
+    doc.get_mut(external_video).unwrap().fills = vec![Paint::image(ext_hash, ImageScaleMode::Fill)];
+
+    let comp = id_of(&ex(&mut s, "component.create", json!({"ids": [comp_video]}))["id"]).unwrap();
+    let inst = id_of(&ex(&mut s, "instance.create", json!({"component": comp, "x": 200, "y": 0}))["id"]).unwrap();
+
+    let mut doc = s.doc().unwrap().clone();
+    doc.get_mut(comp).unwrap().interactions = vec![Interaction {
+        trigger: Trigger::OnClick,
+        actions: vec![
+            Action::Video { dest: comp, op: VideoOp::Pause, secs: 0.0 },
+            Action::Video { dest: external_video, op: VideoOp::Mute, secs: 0.0 },
+            Action::Conditional {
+                blocks: vec![ConditionalBlock { condition: None, actions: vec![Action::Video { dest: comp, op: VideoOp::Play, secs: 0.0 }] }],
+            },
+        ],
+        transition: Transition::Instant,
+        duration_ms: 0,
+        easing: Easing::default(),
+        delay_ms: 0,
+    }];
+    crate::proto_run::play_interactions(&mut doc);
+
+    let inherited = &doc.node(inst).unwrap().interactions[0].actions;
+    assert_eq!(inherited[0], Action::Video { dest: inst, op: VideoOp::Pause, secs: 0.0 });
+    assert_eq!(inherited[1], Action::Video { dest: external_video, op: VideoOp::Mute, secs: 0.0 });
+    assert_eq!(
+        inherited[2],
+        Action::Conditional {
+            blocks: vec![ConditionalBlock { condition: None, actions: vec![Action::Video { dest: inst, op: VideoOp::Play, secs: 0.0 }] }],
+        }
+    );
+}
