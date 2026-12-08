@@ -4,34 +4,14 @@
 //! open) and Escape clears the search, then closes the menu.
 
 use egui::accesskit::{Node, Role};
-use egui::{Event, Key, Modifiers, Pos2};
+use egui::{Key, Pos2};
 use figcraft_doc::{NodeId, NodeKind, PropDef};
 use figcraft_engine::Session;
 use serde_json::json;
 
-use crate::component_swap_default_tests::{centre, click, tree};
+use crate::component_swap_default_tests::{centre, click, id, tree};
+use crate::component_swap_search_tests::{component, key, shown, typed};
 use crate::layers_drag_tests::Ui;
-
-fn id(v: serde_json::Value) -> NodeId {
-    NodeId(v["id"].as_u64().unwrap())
-}
-
-fn key(u: &mut Ui, key: Key) {
-    for pressed in [true, false] {
-        u.frame(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }]);
-    }
-}
-
-fn typed(u: &mut Ui, text: &str) {
-    u.frame(vec![Event::Text(text.into())]);
-    u.frame(vec![]);
-}
-
-/// Whether the menu shows a row or text `name` (one that wasn't on screen, at `before`, before it
-/// opened).
-fn shown(u: &mut Ui, before: &[Pos2], name: &str) -> bool {
-    tree(u).iter().any(|n| n.label().or(n.value()) == Some(name) && n.bounds().is_some() && !before.contains(&centre(n)))
-}
 
 fn labelled(u: &mut Ui) -> Vec<Pos2> {
     tree(u).iter().filter(|n| n.label().is_some() && n.bounds().is_some()).map(centre).collect()
@@ -85,17 +65,25 @@ fn slot_content(u: &Ui, inst: NodeId) -> Vec<String> {
         .collect()
 }
 
-#[test]
-fn the_slot_menu_filters_both_groups_and_fills_the_slot_with_the_keyboard() {
+/// Selects the instance and opens its Content slot's fill menu. Returns (ui, instance, the menu's
+/// field, what was on screen before the menu opened).
+fn open_slot_menu() -> (Ui, NodeId, Pos2, Vec<Pos2>) {
     let (mut s, _, inst, _) = setup();
     s.execute("select.set", &json!({"ids": [inst.0]})).unwrap();
     let mut u = ui(s);
     let combo = tree(&mut u)
         .into_iter()
         .find(|n| n.role() == Role::ComboBox && n.value() == Some("Empty") && n.bounds().is_some())
+        .map(|n| centre(&n))
         .expect("the instance's Content slot has a fill menu");
     let before = labelled(&mut u);
-    click(&mut u, centre(&combo));
+    click(&mut u, combo);
+    (u, inst, combo, before)
+}
+
+#[test]
+fn the_slot_menu_filters_both_groups_and_fills_the_slot_with_the_keyboard() {
+    let (mut u, inst, _, before) = open_slot_menu();
     for name in ["Preferred", "All components", "Heart", "Glyph 1", "Select slot"] {
         assert!(shown(&mut u, &before, name), "{name} in the open menu");
     }
@@ -122,16 +110,11 @@ fn the_slot_menu_filters_both_groups_and_fills_the_slot_with_the_keyboard() {
 
 #[test]
 fn the_slot_menu_steps_to_a_match_and_escape_closes_it_when_empty() {
-    let (mut s, _, inst, _) = setup();
-    s.execute("select.set", &json!({"ids": [inst.0]})).unwrap();
-    let mut u = ui(s);
-    let combo = tree(&mut u).into_iter().find(|n| n.role() == Role::ComboBox && n.value() == Some("Empty")).unwrap();
-    let before = labelled(&mut u);
-    click(&mut u, centre(&combo));
+    let (mut u, inst, combo, before) = open_slot_menu();
     key(&mut u, Key::Escape);
     assert!(!shown(&mut u, &before, "Select slot"), "with nothing to clear Escape closes the menu");
     assert!(slot_content(&u, inst).is_empty());
-    click(&mut u, centre(&combo));
+    click(&mut u, combo);
     typed(&mut u, "glyph 1");
     key(&mut u, Key::ArrowDown);
     key(&mut u, Key::ArrowDown);
@@ -148,11 +131,6 @@ fn preferred(u: &Ui, card: NodeId) -> Vec<NodeId> {
         },
         _ => panic!("not a component"),
     }
-}
-
-fn component(u: &Ui, name: &str) -> NodeId {
-    let doc = u.app.session.doc().unwrap();
-    doc.nodes().find(|n| n.name == name && matches!(n.kind, NodeKind::Component { .. })).unwrap().id
 }
 
 /// Selects `card`, opens its slot's Edit property window and the Preferred components menu in it;
