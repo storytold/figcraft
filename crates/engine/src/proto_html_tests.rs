@@ -601,7 +601,7 @@ fn fixed_and_sticky_layers_are_images_of_their_own_over_the_scrolling_box() {
     let content = &feed[feed.find("<div class=\"c\"").unwrap()..feed.find("</div></div><div class=\"f m\">").unwrap()];
     let sticky = &content[content.find("<div class=\"k\"").expect(feed)..];
     assert!(
-        sticky.starts_with("<div class=\"k\" style=\"left:0%;top:13.333%;width:100%;bottom:0\"><div style=\"top:0;width:100%;aspect-ratio:100.00/20.00\"><img alt=\"Row\""),
+        sticky.starts_with("<div class=\"k\" style=\"left:0%;top:13.333%;width:100%;bottom:0\"><div style=\"top:0%;width:100%;aspect-ratio:100.00/20.00\"><img alt=\"Row\""),
         "{sticky}"
     );
     assert!(
@@ -634,6 +634,73 @@ fn fixed_and_sticky_layers_are_images_of_their_own_over_the_scrolling_box() {
     assert_eq!(pixel(&html, before, 50, 100), [255, 255, 255, 255], "no row in the content");
     assert_eq!(pixel(&html, before + 1, 50, 10), [0, 255, 0, 255], "the row's image");
     assert_eq!(pixel(&html, before + 2, 50, 5), [255, 0, 0, 255], "the header's image");
+}
+
+#[test]
+fn a_fixed_layers_image_keeps_its_shadow() {
+    let mut s = Session::new();
+    let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100})));
+    ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 300, "parent": a, "props": {"fill": "#ffffff"}}));
+    let header = idv(&ex(
+        &mut s,
+        "shape.rectangle",
+        json!({"x": 0, "y": 0, "width": 100, "height": 10, "parent": a, "props": {"name": "Header", "fill": "#ff0000"}}),
+    ));
+    let shadow = json!([{"type": "dropShadow", "color": "#000000", "offset": [0, 10], "radius": 0, "spread": 0}]);
+    ex(&mut s, "node.set", json!({"ids": [header], "props": {"scrollPosition": "fixed", "effects": shadow}}));
+    ex(&mut s, "node.set", json!({"ids": [a], "props": {"overflow": "vertical"}}));
+    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+    let feed = screen(&html, 0);
+    // The image covers the header and its shadow below it: 20 of the screen's 100 high.
+    assert!(feed.contains("<div class=\"f m\"><div style=\"left:0.000%;top:0.000%;width:100.000%;height:20.000%\"><img alt=\"Header\""), "{feed}");
+    // At 2x: the header's image is 200 by 40 pixels, red over black.
+    assert_eq!(pixel(&html, 1, 50, 5), [255, 0, 0, 255], "the header");
+    assert_eq!(pixel(&html, 1, 50, 30), [0, 0, 0, 255], "its shadow");
+    assert_eq!(pixel(&html, 0, 50, 30), [255, 255, 255, 255], "neither in the content");
+}
+
+#[test]
+fn layers_above_a_sticky_one_still_draw_and_take_the_pointer_over_it() {
+    let mut s = Session::new();
+    let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100})));
+    let b = idv(&ex(&mut s, "frame.create", json!({"x": 200, "y": 0, "width": 100, "height": 100})));
+    ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 300, "parent": a, "props": {"fill": "#ffffff"}}));
+    let row = idv(&ex(
+        &mut s,
+        "shape.rectangle",
+        json!({"x": 0, "y": 40, "width": 100, "height": 20, "parent": a, "props": {"name": "Row", "fill": "#00ff00"}}),
+    ));
+    // Above the row in the frame, overlapping it.
+    let card = idv(&ex(
+        &mut s,
+        "shape.rectangle",
+        json!({"x": 0, "y": 50, "width": 100, "height": 30, "parent": a, "props": {"name": "Card", "fill": "#0000ff"}}),
+    ));
+    ex(&mut s, "node.set", json!({"ids": [row], "props": {"scrollPosition": "sticky"}}));
+    ex(&mut s, "node.set", json!({"ids": [a], "props": {"overflow": "vertical"}}));
+    for id in [row, card] {
+        ex(&mut s, "proto.interaction.add", json!({"id": id, "dest": b}));
+    }
+    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+    let feed = screen(&html, 0);
+    // The card follows the row as an image over the whole content, its link after the row's, so
+    // it draws over the row and the pointer finds it first where they overlap.
+    let (row_at, card_img, card_link) =
+        (feed.find("aria-label=\"Row\"").unwrap(), feed.find("<img class=\"o\" alt=\"\"").expect(feed), feed.find("aria-label=\"Card\"").unwrap());
+    assert!(row_at < card_img && card_img < card_link, "{feed}");
+    assert!(feed[card_img..].starts_with("<img class=\"o\" alt=\"\" src=\"data:image/png;base64,"), "{feed}");
+    assert!(
+        feed[card_link..].starts_with("aria-label=\"Card\" style=\"left:0.000%;top:16.667%;width:100.000%;height:10.000%\"></a></div></div>"),
+        "{feed}"
+    );
+    assert!(style(&html).contains(".c>.o{position:absolute;left:0;top:0;pointer-events:none}"), "{}", style(&html));
+    // At 2x, 200 by 600 pixels: the content has neither, the overlay only the card.
+    let n = html[..html.find("<section id=\"s0\"").unwrap()].matches("src=\"data:image/png;base64,").count();
+    assert_eq!(pixel(&html, n, 50, 140), [255, 255, 255, 255], "no card in the content");
+    assert_eq!(pixel(&html, n, 50, 90), [255, 255, 255, 255], "no row in the content");
+    assert_eq!(pixel(&html, n + 1, 50, 10), [0, 255, 0, 255], "the row's image");
+    assert_eq!(pixel(&html, n + 2, 50, 130), [0, 0, 255, 255], "the card over it");
+    assert_eq!(pixel(&html, n + 2, 50, 20)[3], 0, "the overlay has nothing else");
 }
 
 #[test]
