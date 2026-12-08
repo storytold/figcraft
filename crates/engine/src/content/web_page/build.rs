@@ -1117,9 +1117,10 @@ impl Builder<'_> {
         if base.link.is_none() {
             props.remove("hyperlink");
         }
-        // Text that is hidden throughout (a hidden flex item) is a hidden layer.
+        // Text that is hidden throughout (a hidden flex item) is fully transparent but stays
+        // visible to auto layout, which skips hidden layers: `visibility: hidden` keeps its space.
         if spans.iter().all(|s| s.style.hidden) {
-            props.insert("visible".into(), json!(false));
+            props.insert("opacity".into(), json!(0));
         }
         let mut plan = Plan::default();
         plan.params.insert("type".into(), json!("text"));

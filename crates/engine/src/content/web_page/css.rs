@@ -130,7 +130,7 @@ fn parse_block(src: &str, vp: Viewport, notes: &mut SheetNotes, rules: &mut Vec<
 /// less a `layer`/`layer(…)` and a `supports(…)` condition (read as met).
 fn import_parts(s: &str) -> (String, &str) {
     let s = s.trim();
-    let (url, rest) = if s.len() >= 4 && s[..4].eq_ignore_ascii_case("url(") {
+    let (url, rest) = if s.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("url(")) {
         match s.find(')') {
             Some(end) => (&s[4..end], &s[end + 1..]),
             None => (&s[4..], ""),
@@ -149,9 +149,10 @@ fn import_parts(s: &str) -> (String, &str) {
         let lower = cond.to_ascii_lowercase();
         if lower.starts_with("layer(") || lower.starts_with("supports(") {
             let open = cond.find('(').unwrap_or(0);
-            cond = match find_top(&cond[open + 1..], &[')']) {
-                Some(end) => cond[open + 1 + end + 1..].trim_start(),
-                None => "",
+            cond = match closing_paren(cond, open) {
+                Some(close) => cond[close + 1..].trim_start(),
+                // Unclosed: the import is malformed, and browsers ignore it.
+                None => return (String::new(), ""),
             };
         } else if lower == "layer" || lower.starts_with("layer ") {
             cond = cond[5..].trim_start();
@@ -159,6 +160,34 @@ fn import_parts(s: &str) -> (String, &str) {
             return (url, cond.trim());
         }
     }
+}
+
+/// The `)` that closes the `(` at byte `open` of `s`, past nested brackets and quoted text.
+fn closing_paren(s: &str, open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (i, c) in s.get(open..)?.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (quote, c) {
+            (_, '\\') => escaped = true,
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(open + i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn strip_comments(src: &str) -> String {

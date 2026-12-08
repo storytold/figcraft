@@ -507,8 +507,46 @@ fn hidden_inline_text_is_not_drawn() {
     };
     assert!(clear(7), "the hidden word is clear");
     assert!(!clear(0), "the words around it show");
-    assert!(!text_of(doc, "Gone").visible, "a hidden flex item is a hidden layer");
+    let gone = text_of(doc, "Gone");
+    assert!(gone.visible && gone.opacity == 0.0, "a hidden flex item is transparent, still in the layout");
     assert!(text_of(doc, "Here").visible);
+    // It keeps its space: the visible item sits where it would if the first one showed.
+    let shown = "<style>body { margin: 0 } nav { display: flex }</style><nav><a>Gone</a><a>Here</a></nav>";
+    let (s2, _) = open(shown, json!({}));
+    let x = |d: &Document| d.world_bounds(text_of(d, "Here").id).unwrap().x0;
+    assert!(x(doc) > 0.0);
+    assert!((x(doc) - x(s2.doc().unwrap())).abs() < 0.5, "hidden {} vs shown {}", x(doc), x(s2.doc().unwrap()));
+}
+
+/// `@import` addresses with layers, `supports()` and nested parentheses keep their media query,
+/// and malformed ones (non-ASCII, unclosed) are skipped without a panic.
+#[test]
+fn import_qualifiers_keep_the_media_query() {
+    let dir = RelDir::new("web-import-layer");
+    dir.write("mobile.css", ".hero { background: #ABCDEF !important }");
+    let fill_at = |page: &str, width: f64| {
+        let opts = crate::web_page::Options { width, ..Default::default() };
+        let (doc, _) = crate::web_page::from_source(page, crate::web_page::Origin::Folder(dir.0.clone()), &opts).unwrap();
+        fill_hex(named(&doc, "section.hero"))
+    };
+    for import in [
+        r#"@import "mobile.css" layer(theme) screen and (max-width: 600px);"#,
+        r#"@import url(mobile.css) layer supports(display: grid) (max-width: 600px);"#,
+        r#"@import 'mobile.css' supports((display: flex) and (not (display: grid))) screen and (max-width: 600px);"#,
+    ] {
+        let page = format!("<style>{import} .hero {{ background: #111111 }}</style><section class=\"hero\">Hi</section>");
+        assert_eq!(fill_at(&page, 1440.0).as_deref(), Some("#111111"), "desktop: {import}");
+        assert_eq!(fill_at(&page, 375.0).as_deref(), Some("#ABCDEF"), "phone: {import}");
+    }
+    // An unclosed `(` runs to the end of the sheet (as CSS reads it): no styles, and no panic.
+    for unclosed in ["@import ü(;", "@import url(é;"] {
+        let page = format!("<style>{unclosed} .hero {{ background: #111111 }}</style><section class=\"hero\">Hi</section>");
+        assert_eq!(fill_at(&page, 375.0), None, "{unclosed}");
+    }
+    for bad in ["@import é€😀x;", "@import ü€x screen;", "@import 'é€😀' layer;"] {
+        let page = format!("<style>{bad} .hero {{ background: #111111 }}</style><section class=\"hero\">Hi</section>");
+        assert_eq!(fill_at(&page, 375.0).as_deref(), Some("#111111"), "{bad}");
+    }
 }
 
 /// A page whose `html` or `body` is `display: none` shows nothing, and says so.
