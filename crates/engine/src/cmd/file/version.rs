@@ -1,4 +1,4 @@
-use super::{Arc, DocState, Document, EngineError, Result, Session, Value, Version, bad, get, json, req_index, string};
+use super::{Arc, DocState, Document, EngineError, Result, Session, Value, Version, bad, boolean, get, json, req_index, string};
 
 pub(super) fn version_json(index: usize, v: &Version) -> Value {
     let mut j = json!({"id": v.id, "index": index, "name": v.name, "description": v.description, "time": v.time});
@@ -140,6 +140,54 @@ pub(super) fn save_version(s: &mut Session, p: &Value) -> Result<Value> {
             format!("the version history is full ({} versions): delete old versions first", figcraft_format::MAX_VERSIONS),
         )
     })
+}
+
+/// One side of `version.compare`: the version `p[key]` names (an id or an index), or the current
+/// file (`None`) when it is left out, null or `"current"`.
+fn compare_side(cmd: &str, ds: &DocState, p: &Value, key: &str) -> Result<Option<usize>> {
+    match get(p, key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s == "current" => Ok(None),
+        Some(Value::String(id)) => ds.versions.iter().position(|v| v.id == *id).map(Some).ok_or_else(|| bad(cmd, format!("no version `{id}`"))),
+        Some(Value::Number(_)) => {
+            let i = req_index(cmd, p, key)?;
+            if i < ds.versions.len() { Ok(Some(i)) } else { Err(bad(cmd, format!("{key}: no version at index {i}"))) }
+        }
+        Some(_) => Err(bad(cmd, format!("{key}: a version id or index (version.list), or \"current\""))),
+    }
+}
+
+/// `version.compare`: every layer that changed between two saved versions, or between a version
+/// and the file as it is now (the document itself, also while another version is shown). Reads only.
+pub(super) fn compare_versions(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "version.compare";
+    let ds = s.ds()?;
+    if get(p, "from").is_none() {
+        return Err(bad(CMD, "pass `from`: the version id or index to compare from (version.list)"));
+    }
+    let (from, to) = (compare_side(CMD, ds, p, "from")?, compare_side(CMD, ds, p, "to")?);
+    let side = |i: Option<usize>| -> Result<(Arc<Document>, Value)> {
+        match i.and_then(|i| ds.versions.get(i).map(|v| (i, v))) {
+            Some((i, v)) => Ok((read_version(v)?, version_json(i, v))),
+            None => Ok((ds.document_itself().clone(), Value::Null)),
+        }
+    };
+    let ((before, from_json), (after, to_json)) = (side(from)?, side(to)?);
+    let cmp = crate::devcompare::compare_docs(&before, &after);
+    let mut out = serde_json::to_value(cmp).unwrap_or(Value::Null);
+    if let Some(o) = out.as_object_mut() {
+        // Whole documents: no compared layer, and both sides are always known.
+        o.remove("id");
+        o.remove("snapshot");
+    }
+    out["from"] = from_json;
+    out["to"] = to_json;
+    if boolean(p, "show") == Some(true) {
+        let id = |i: Option<usize>| i.and_then(|i| ds.versions.get(i)).map_or(Value::Null, |v| json!(v.id));
+        let data = json!({"from": id(from), "to": id(to)});
+        s.request_ui("view.versionCompare", data);
+    }
+    Ok(out)
 }
 
 pub(super) fn restore_version(s: &mut Session, p: &Value) -> Result<Value> {
