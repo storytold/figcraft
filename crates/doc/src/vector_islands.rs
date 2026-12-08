@@ -3,8 +3,9 @@
 //!
 //! Points joined by a segment belong to the same piece. Pieces whose fills interact stay together,
 //! so the layers a split makes draw what the one layer drew, without filling any spot twice:
-//! - a loop that crosses or touches a loop of another piece (two overlapping even-odd shapes,
-//!   whose overlap the shared rule leaves empty);
+//! - a loop that crosses or touches a segment of another piece, an open one included (two
+//!   overlapping even-odd shapes, whose overlap the shared rule leaves empty; a hole with a tail
+//!   running out across the shape around it);
 //! - a hole and the shape around it (the counter of an "O", the inside of a ring), while a shape
 //!   drawn inside that hole is a piece of its own (a dot in a ring);
 //! - pieces that fill the same spot, in one region or in two.
@@ -152,10 +153,15 @@ impl VectorNetwork {
         }
         loop_segments.sort_unstable();
         loop_segments.dedup();
-        let curves: Vec<(usize, CubicBez)> = loop_segments.iter().filter_map(|i| Some((self.segments.get(*i)?.a, self.cubic(*i)?))).collect();
+        // Every segment, open ones too: a hole whose open tail runs out across the shape around it
+        // has points on both sides of that shape's outline.
+        let curves: Vec<(usize, CubicBez, bool)> = (0..self.segments.len())
+            .filter(valid)
+            .filter_map(|i| Some((self.segments.get(i)?.a, self.cubic(i)?, loop_segments.binary_search(&i).is_ok())))
+            .collect();
         join_crossings(sets, &curves);
         // From here no loop of one piece crosses another piece, so each piece lies wholly inside or
-        // outside every loop of the others, and the pieces nest. A point of a piece tells where.
+        // outside every loop of the others, and the pieces nest. Any point of a piece tells where.
         for l in &mut loops {
             l.piece = sets.find(l.point);
         }
@@ -218,15 +224,16 @@ fn join_all(sets: &mut Islands, mut pieces: impl Iterator<Item = usize>) {
     }
 }
 
-/// Join the pieces of curves that cross or touch (`curves`: a point of each curve's piece and the
-/// curve), sweeping their boxes left to right.
-fn join_crossings(sets: &mut Islands, curves: &[(usize, CubicBez)]) {
-    let lines: Vec<(usize, Vec<Point>, Rect)> = curves
+/// Join the pieces of curves that cross or touch where at least one of the two is part of a loop
+/// (`curves`: a point of each curve's piece, the curve, and whether it is in a loop), sweeping their
+/// boxes left to right. Two open curves crossing fill nothing, so they leave the pieces apart.
+fn join_crossings(sets: &mut Islands, curves: &[(usize, CubicBez, bool)]) {
+    let lines: Vec<(usize, Vec<Point>, Rect, bool)> = curves
         .iter()
-        .map(|(v, c)| {
+        .map(|(v, c, in_loop)| {
             let points: Vec<Point> = (0..=CROSS_STEPS).map(|k| c.eval(k as f64 / CROSS_STEPS as f64)).collect();
             let bbox = points.iter().fold(Rect::from_points(c.p0, c.p0), |b, p| b.union_pt(*p));
-            (*v, points, bbox)
+            (*v, points, bbox, *in_loop)
         })
         .collect();
     let mut order: Vec<usize> = (0..lines.len()).collect();
@@ -235,13 +242,13 @@ fn join_crossings(sets: &mut Islands, curves: &[(usize, CubicBez)]) {
         x(a).total_cmp(&x(b))
     });
     for (k, i) in order.iter().enumerate() {
-        let Some((vi, pi, bi)) = lines.get(*i) else { continue };
+        let Some((vi, pi, bi, li)) = lines.get(*i) else { continue };
         for j in order.iter().skip(k + 1) {
-            let Some((vj, pj, bj)) = lines.get(*j) else { continue };
+            let Some((vj, pj, bj, lj)) = lines.get(*j) else { continue };
             if bj.x0 > bi.x1 {
                 break;
             }
-            if bj.y0 <= bi.y1 && bi.y0 <= bj.y1 && sets.find(*vi) != sets.find(*vj) && polylines_touch(pi, pj) {
+            if (*li || *lj) && bj.y0 <= bi.y1 && bi.y0 <= bj.y1 && sets.find(*vi) != sets.find(*vj) && polylines_touch(pi, pj) {
                 sets.join(*vi, *vj);
             }
         }

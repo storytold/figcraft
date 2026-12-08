@@ -130,6 +130,35 @@ fn a_tiny_hole_in_a_huge_shape_stays_a_hole() {
 }
 
 #[test]
+fn a_hole_with_a_tail_out_across_its_shape_stays_a_hole() {
+    for winding in [WindingRule::EvenOdd, WindingRule::NonZero] {
+        let mut n = VectorNetwork::default();
+        // The tail's far end comes first, so it is the first point of the hole's piece, and it lies
+        // outside the shape around the hole.
+        n.vertices.push(Vertex::new(300.0, 100.0));
+        let hole = if winding == WindingRule::EvenOdd { square(&mut n, 50.0, 50.0, 100.0) } else { square_reversed(&mut n, 50.0, 50.0, 100.0) };
+        n.segments.push(Segment::line(0, 1));
+        let outer = square(&mut n, 0.0, 0.0, 200.0);
+        n.regions.push(Region { loops: vec![hole, outer], winding, ..Default::default() });
+        assert!(!n.fill_contains(Point::new(100.0, 100.0)) && n.fill_contains(Point::new(20.0, 20.0)), "{winding:?}");
+
+        let pieces = n.islands();
+        let [piece] = pieces.as_slice() else { panic!("{winding:?}: the hole stays with its shape: {pieces:?}") };
+        assert!(!piece.fill_contains(Point::new(100.0, 100.0)) && piece.fill_contains(Point::new(20.0, 20.0)), "{winding:?}");
+    }
+}
+
+#[test]
+fn open_paths_crossing_each_other_split() {
+    let mut n = VectorNetwork::default();
+    n.vertices.extend([Vertex::new(0.0, 0.0), Vertex::new(100.0, 100.0), Vertex::new(0.0, 100.0), Vertex::new(100.0, 0.0)]);
+    n.segments.extend([Segment::line(0, 1), Segment::line(2, 3)]);
+    let filled = square(&mut n, 300.0, 0.0, 50.0);
+    n.regions.push(Region { loops: vec![filled], ..Default::default() });
+    assert_eq!(n.islands().len(), 3, "open paths fill nothing, so their crossing keeps nothing together");
+}
+
+#[test]
 fn shapes_whose_fills_interact_stay_together() {
     // Overlapping even-odd squares leave their overlap empty; apart, each would fill it.
     let mut n = VectorNetwork::default();
