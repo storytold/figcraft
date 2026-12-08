@@ -307,7 +307,7 @@ fn actions_button(app: &mut FigApp, ui: &mut Ui, x: f32, cy: f32, t: &Tokens) ->
     // The Actions button reads on while its panel is open; clicking it again closes it.
     let open = app.ui.palette.is_some();
     if open {
-        ui.painter().rect_filled(r, CornerRadius::same(5), t.accent);
+        crate::theme::accent_box(ui.painter(), t, r, CornerRadius::same(5), t.accent);
     } else if resp.hovered() {
         ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
     }
@@ -587,14 +587,11 @@ pub(crate) fn tool_cell(ui: &mut Ui, t: &Tokens, r: Rect, id: impl egui::AsIdSal
         ui.label(tip);
     });
     a11y::toggle(&resp, tip, active);
-    let bg = if active {
-        t.accent
+    if active {
+        crate::theme::accent_box(ui.painter(), t, r, CornerRadius::same(5), t.accent);
     } else if resp.hovered() {
-        t.hover
-    } else {
-        Color32::TRANSPARENT
-    };
-    ui.painter().rect_filled(r, CornerRadius::same(5), bg);
+        ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
+    }
     icons::paint(ui.painter(), glyph_rect(r), icon, if active { t.accent_on } else { t.icon });
     resp
 }
@@ -612,8 +609,7 @@ fn done_button(ui: &mut Ui, t: &Tokens, x: f32, cy: f32, tip: &str) -> bool {
     divider(ui, t, x, cy);
     let done = Rect::from_min_size(pos2(x + DIVIDER + GAP, cy - 14.0), vec2(DONE_W, 28.0));
     let resp = ui.interact(done, ui.scope_id().with("tool_done"), Sense::click()).tip(tip);
-    ui.painter().rect_filled(done, CornerRadius::same(6), if resp.hovered() { t.accent_hover } else { t.accent });
-    ui.painter().rect_stroke(done, CornerRadius::same(6), egui::Stroke::new(1.0, t.accent_edge), egui::StrokeKind::Inside);
+    crate::theme::accent_box(ui.painter(), t, done, CornerRadius::same(6), if resp.hovered() { t.accent_hover } else { t.accent });
     ui.painter().text(done.center(), Align2::CENTER_CENTER, tr("Done"), crate::theme::semibold(11.5), t.accent_on);
     resp.clicked()
 }

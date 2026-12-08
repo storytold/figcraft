@@ -1547,7 +1547,7 @@ pub fn checkbox_tri(ui: &mut Ui, state: Option<bool>, label: &str) -> bool {
     let rtl = rtl(ui);
     let b = flip_rect(rtl, rect, Rect::from_min_size(pos2(rect.min.x, rect.center().y - 7.0), vec2(14.0, 14.0)));
     if state != Some(false) {
-        ui.painter().rect_filled(b, CornerRadius::same(3), t.accent);
+        crate::theme::accent_box(ui.painter(), &t, b, CornerRadius::same(3), t.accent);
         icons::paint(ui.painter(), b.shrink(1.5), if state.is_some() { Icon::Check } else { Icon::Minus }, t.accent_on);
     } else {
         ui.painter().rect_stroke(b, CornerRadius::same(3), Stroke::new(1.0, t.border_strong), StrokeKind::Inside);
@@ -1565,7 +1565,7 @@ pub fn radio(ui: &mut Ui, on: bool, label: &str) -> bool {
     let rtl = rtl(ui);
     let c = pos2(flip_x(rtl, rect, rect.min.x + 7.0), rect.center().y);
     if on {
-        ui.painter().circle_filled(c, 7.0, t.accent);
+        ui.painter().circle(c, 7.0, t.accent, Stroke::new(1.0, t.accent_edge));
         ui.painter().circle_filled(c, 2.5, t.accent_on);
     } else {
         ui.painter().circle_stroke(c, 6.5, Stroke::new(1.0, if resp.hovered() { crate::theme::accent_over(&t, t.panel) } else { t.border_strong }));

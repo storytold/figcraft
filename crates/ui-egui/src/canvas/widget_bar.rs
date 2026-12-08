@@ -100,14 +100,11 @@ fn item(ui: &mut Ui, t: &Tokens, m: &MenuItem, x: f32, cy: f32, wd: f32) -> Opti
     } else {
         a11y::button(&resp, &m.label);
     }
-    let bg = if on {
-        t.accent
+    if on {
+        crate::theme::accent_box(ui.painter(), t, r, CornerRadius::same(5), t.accent);
     } else if resp.hovered() {
-        t.hover
-    } else {
-        egui::Color32::TRANSPARENT
-    };
-    ui.painter().rect_filled(r, CornerRadius::same(5), bg);
+        ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
+    }
     ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, &m.label, semibold(11.0), if on { t.accent_on } else { t.text });
     resp.clicked().then(|| if m.kind == MenuKind::Toggle { json!(!m.checked) } else { serde_json::Value::Null })
 }

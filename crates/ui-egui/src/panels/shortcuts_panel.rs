@@ -136,13 +136,13 @@ fn row(ui: &mut Ui, t: &Tokens, row: &Row, width: f32, rebind: Option<&Rebind>) 
     let cy = r.center().y;
     let mut right = r.max.x - 6.0;
     if recording {
-        right = keycap(ui, t, tr("Press keys…"), right, cy, t.accent);
+        right = keycap(ui, t, tr("Press keys…"), right, cy, crate::theme::accent_mark(t, t.field));
     } else if row.keys.is_empty() && row.id.is_some() && (resp.hovered() || resp.has_focus()) {
         let none = ui.painter().layout_no_wrap(tr("No shortcut").into(), regular(11.0), t.text_secondary);
         right -= none.size().x;
         ui.painter().galley(pos2(right, cy - none.size().y / 2.0), none, t.text_secondary);
     }
-    let edge = if row.custom { t.accent } else { t.border };
+    let edge = if row.custom { crate::theme::accent_mark(t, t.field) } else { t.border };
     for (i, k) in row.keys.iter().enumerate().rev().filter(|_| !recording) {
         right = keycap(ui, t, k, right, cy, edge);
         if i > 0 {
@@ -155,7 +155,7 @@ fn row(ui: &mut Ui, t: &Tokens, row: &Row, width: f32, rebind: Option<&Rebind>) 
     // Not by colour alone: a dot before the keys the user chose.
     if row.custom && !recording {
         right -= 8.0;
-        ui.painter().circle_filled(pos2(right, cy), 2.5, t.accent);
+        ui.painter().circle_filled(pos2(right, cy), 2.5, crate::theme::accent_mark(t, t.panel));
         right -= 2.0;
     }
     let label_w = (right - r.min.x - 14.0).max(20.0);

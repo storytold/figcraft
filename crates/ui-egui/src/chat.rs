@@ -2202,7 +2202,8 @@ fn send_button(ui: &mut Ui, t: &Tokens, running: bool, enabled: bool) -> bool {
     } else {
         t.accent
     };
-    ui.painter().circle_filled(rect.center(), 13.0, fill);
+    let edge = if enabled { t.accent_edge } else { egui::Color32::TRANSPARENT };
+    ui.painter().circle(rect.center(), 13.0, fill, egui::Stroke::new(1.0, edge));
     if running {
         ui.painter().rect_filled(egui::Rect::from_center_size(rect.center(), vec2(8.0, 8.0)), CornerRadius::same(1), t.accent_on);
     } else {

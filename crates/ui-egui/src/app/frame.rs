@@ -289,7 +289,9 @@ impl FigApp {
                 let (r, resp) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
                 let resp = resp.tip(name);
                 let fill = if open { t.accent } else { t.panel };
-                ui.painter().rect(r, 8.0, fill, egui::Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+                // Open, an accent in the panel's own colour takes its edge in place of the border.
+                let edge = if open && t.accent_edge != egui::Color32::TRANSPARENT { t.accent_edge } else { t.border };
+                ui.painter().rect(r, 8.0, fill, egui::Stroke::new(1.0, edge), egui::StrokeKind::Inside);
                 icons::paint(ui.painter(), r.shrink(10.0), icon, if open { t.accent_on } else { t.icon });
                 if resp.clicked() {
                     if side == MobilePanel::Left && !open {

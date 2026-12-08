@@ -17,7 +17,7 @@ use crate::board_bar::{GAP, Mark, SWATCH, bar, color_label, divider, paint_choic
 use crate::colorpicker::PickerTarget;
 use crate::i18n::{tr, tr_noop, trf};
 use crate::icons::Icon;
-use crate::theme::Tokens;
+use crate::theme::{Tokens, accent_mark};
 use crate::toolbar::tool_cell;
 use crate::widgets::{self, Lead};
 
@@ -70,7 +70,7 @@ pub(crate) fn show(app: &mut FigApp, ui: &Ui, pill: Rect) {
             let resp = ui.interact(r, ui.scope_id().with(("ink", key)), Sense::click()).on_hover_text(label);
             a11y::toggle(&resp, label, on);
             if on {
-                ui.painter().rect_stroke(r.expand(3.0), CornerRadius::same(7), Stroke::new(2.0, t.accent), StrokeKind::Inside);
+                ui.painter().rect_stroke(r.expand(3.0), CornerRadius::same(7), Stroke::new(2.0, accent_mark(&t, t.panel)), StrokeKind::Inside);
             } else if resp.hovered() {
                 ui.painter().rect_filled(r.expand(2.0), CornerRadius::same(6), t.hover);
             }
@@ -181,7 +181,7 @@ fn choice(ui: &mut Ui, t: &Tokens, r: Rect, salt: impl egui::AsIdSalt, label: &s
     let resp = ui.interact(r, ui.scope_id().with(salt), Sense::click()).on_hover_text(label);
     a11y::toggle(&resp, label, on);
     if on {
-        ui.painter().rect_stroke(r.shrink(1.0), CornerRadius::same(6), Stroke::new(2.0, t.accent), StrokeKind::Inside);
+        ui.painter().rect_stroke(r.shrink(1.0), CornerRadius::same(6), Stroke::new(2.0, accent_mark(t, t.panel)), StrokeKind::Inside);
     } else if resp.hovered() {
         ui.painter().rect_filled(r, CornerRadius::same(6), t.hover);
     }
@@ -297,5 +297,31 @@ fn size_label(name: &str) -> &'static str {
         "small" => tr_noop("Small"),
         "large" => tr_noop("Large"),
         _ => tr_noop("Medium"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::ratio;
+
+    #[test]
+    fn the_chosen_width_stays_ringed_when_the_accent_is_the_bars_colour() {
+        for base in [Tokens::light(), Tokens::dark()] {
+            let t = base.with_accent(base.panel);
+            let ctx = egui::Context::default();
+            crate::theme::apply(&ctx, t);
+            let r = Rect::from_min_size(pos2(10.0, 10.0), vec2(28.0, 28.0));
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                choice(ui, &t, r, "width", "Thin", true);
+            });
+            out.textures_delta.clear();
+            let ring = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Rect(x) if x.stroke.width >= 2.0 => Some(x.stroke.color),
+                _ => None,
+            });
+            let ring = ring.expect("the chosen cell is ringed");
+            assert!(ratio(ring, t.panel) >= 3.0, "dark {}: the ring {ring:?} on the bar {:?}", t.dark, t.panel);
+        }
     }
 }

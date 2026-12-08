@@ -302,8 +302,9 @@ fn diamond(app: &mut FigApp, ui: &mut Ui, layer: NodeId, prop: AnimProperty, t: 
     } else if resp.hovered() {
         ui.painter().rect_filled(rect, CornerRadius::same(5), t.hover);
     }
+    let mark = crate::theme::accent_mark(t, t.selected_row);
     let col = if on {
-        t.accent
+        mark
     } else if resp.hovered() {
         t.text
     } else {
@@ -311,7 +312,7 @@ fn diamond(app: &mut FigApp, ui: &mut Ui, layer: NodeId, prop: AnimProperty, t: 
     };
     ui.painter().add(Shape::convex_polygon(
         vec![c + vec2(0.0, -4.5), c + vec2(4.5, 0.0), c + vec2(0.0, 4.5), c + vec2(-4.5, 0.0)],
-        if on { t.accent } else { egui::Color32::TRANSPARENT },
+        if on { mark } else { egui::Color32::TRANSPARENT },
         Stroke::new(1.25, col),
     ));
     if resp.clicked() {

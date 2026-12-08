@@ -551,8 +551,9 @@ fn draw_rows(
     // The head sits on the ruler's tick line (bottom of the header) so the axis reads against the
     // time scale instead of floating at the top of the band.
     let y0 = header_top + HEADER_H - 6.0;
-    ui.painter().line_segment([pos2(px, y0), pos2(px, body.max.y)], Stroke::new(1.0, t.accent));
-    ui.painter().circle_filled(pos2(px, y0 + 1.0), 5.5, t.accent);
+    let head = crate::theme::accent_mark(t, t.panel);
+    ui.painter().line_segment([pos2(px, y0), pos2(px, body.max.y)], Stroke::new(1.0, head));
+    ui.painter().circle_filled(pos2(px, y0 + 1.0), 5.5, head);
     acts
 }
 
@@ -688,8 +689,9 @@ fn draw_property_keys(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: 
     // Lit whenever the track already has a keyframe (it is animated); the diamond is solid only while
     // the playhead is parked on one.
     let has_keys = !keys.is_empty();
+    let mark = crate::theme::accent_mark(t, t.panel);
     let dcol = if has_keys {
-        t.accent
+        mark
     } else if dresp.hovered() {
         t.icon
     } else {
@@ -697,7 +699,7 @@ fn draw_property_keys(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: 
     };
     ui.painter().add(Shape::convex_polygon(
         vec![dr.center() + vec2(0.0, -3.5), dr.center() + vec2(3.5, 0.0), dr.center() + vec2(0.0, 3.5), dr.center() + vec2(-3.5, 0.0)],
-        if on_key { t.accent } else { egui::Color32::TRANSPARENT },
+        if on_key { mark } else { egui::Color32::TRANSPARENT },
         Stroke::new(1.0, dcol),
     ));
     if dresp.clicked() {
@@ -775,7 +777,8 @@ fn draw_property_track(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f:
         let seg_sel = seg_starts.contains(&w[0]);
         // The link between two keys is always there — only its weight and the mid-point curve badge
         // change with the selection.
-        let line = if seg_sel { Stroke::new(2.0, t.accent) } else { Stroke::new(1.0, t.accent.gamma_multiply(0.35 * alpha)) };
+        let mark = crate::theme::accent_mark(t, t.panel);
+        let line = if seg_sel { Stroke::new(2.0, mark) } else { Stroke::new(1.0, t.accent.gamma_multiply(0.35 * alpha)) };
         // Run from the diamonds' left/right tips, not their centres, so a hollow key's interior is not
         // crossed by the line.
         let off = KF_R.min((xb - xa) / 2.0);
@@ -785,7 +788,7 @@ fn draw_property_track(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f:
             let c = pos2((xa + xb) / 2.0, cy);
             let gr = Rect::from_center_size(c, vec2(16.0, 16.0));
             ui.painter().rect_filled(gr, CornerRadius::same(3), t.panel);
-            ui.painter().rect_stroke(gr, CornerRadius::same(3), Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+            ui.painter().rect_stroke(gr, CornerRadius::same(3), Stroke::new(1.0, mark), egui::StrokeKind::Inside);
             if let Some(ease) = seg_easing(app, row.node, prop, w[0]) {
                 mini_curve(ui.painter(), c, ease, t.text);
             }
@@ -804,8 +807,9 @@ fn draw_property_track(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f:
         let selected = lit.contains(&time);
         // Two states: selected is a solid accent diamond; every other key is a hollow one with the same
         // accent outline — green either way, never a dim grey.
-        let fill = if selected { t.accent.gamma_multiply(alpha) } else { egui::Color32::TRANSPARENT };
-        let edge = Stroke::new(1.0, t.accent.gamma_multiply(alpha));
+        let mark = crate::theme::accent_mark(t, t.panel);
+        let fill = if selected { mark.gamma_multiply(alpha) } else { egui::Color32::TRANSPARENT };
+        let edge = Stroke::new(1.0, mark.gamma_multiply(alpha));
         ui.painter().add(Shape::convex_polygon(
             vec![c + vec2(0.0, -KF_R), c + vec2(KF_R, 0.0), c + vec2(0.0, KF_R), c + vec2(-KF_R, 0.0)],
             fill,
@@ -842,7 +846,7 @@ fn draw_clip_row(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: &RowF
     let b = x_of(end as f64).max(a + 6.0);
     let r = Rect::from_min_max(pos2(a, cy - 11.0), pos2(b, cy + 11.0));
     ui.painter().rect_filled(r, CornerRadius::same(4), t.accent.gamma_multiply(0.36));
-    ui.painter().rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+    ui.painter().rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, crate::theme::accent_mark(t, t.panel)), egui::StrokeKind::Inside);
     // The grips: 4 pt in from each end, 2 wide, the 22 pt bar less 8 (14) tall, rounded.
     if b - a >= 20.0 {
         for gx in [a + 4.0, b - 6.0] {

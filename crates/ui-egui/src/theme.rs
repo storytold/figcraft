@@ -142,6 +142,22 @@ pub fn accent_over(t: &Tokens, ground: Color32) -> Color32 {
     })
 }
 
+/// The accent for a mark that alone shows a state (a selection ring, a current-item dot, a
+/// selected keyframe) on `ground`: the accent itself while it stands out there as well as the
+/// built-in green does (the green always does), else the shade [`accent_over`] picks, so an
+/// accent in the panel's own colour still shows.
+pub fn accent_mark(t: &Tokens, ground: Color32) -> Color32 {
+    if ratio(t.accent, ground) >= ratio(BRAND, ground).min(MARK_CONTRAST) { t.accent } else { accent_over(t, ground) }
+}
+
+/// An accent fill that marks a state (an active tool, a checked box, a toggle that is on) or a
+/// primary button at `r`, with [`Tokens::accent_edge`] around it so it keeps its shape when the
+/// accent is the panel's own colour.
+pub fn accent_box(painter: &egui::Painter, t: &Tokens, r: egui::Rect, corner: egui::CornerRadius, fill: Color32) {
+    painter.rect_filled(r, corner, fill);
+    painter.rect_stroke(r, corner, egui::Stroke::new(1.0, t.accent_edge), egui::StrokeKind::Inside);
+}
+
 /// `x` (opaque) as a document colour, for its contrast with another.
 fn c(x: Color32) -> figcraft_color::Color {
     figcraft_color::Color::new(f32::from(x.r()) / 255.0, f32::from(x.g()) / 255.0, f32::from(x.b()) / 255.0, 1.0)
@@ -153,9 +169,12 @@ pub fn canvas_accent(ctx: &Context) -> Color32 {
     ctx.data(|d| d.get_temp(egui::Id::unique(CANVAS_ACCENT))).unwrap_or_else(|| Tokens::get(ctx).accent_strong)
 }
 
-/// A fill under white text: the accent's deeper shade stands in for the bright one.
+/// A fill under white text: the accent's deeper shade stands in for the bright one, and any other
+/// colour (the canvas accent lightened to show on a dark page) is deepened until white reads on
+/// it at 4.5:1.
 pub fn under_white(t: &Tokens, c: Color32) -> Color32 {
-    if c == t.accent { t.accent_strong } else { c }
+    let c = Color32::from_rgb(c.r(), c.g(), c.b());
+    if c == t.accent { t.accent_strong } else { shade(c, Color32::BLACK, |x| ratio(Color32::WHITE, x) >= 4.5) }
 }
 
 /// The accent the preferences keep (`#RRGGBB`, `pref.accentColor`); empty or anything else: the
@@ -913,6 +932,96 @@ mod tests {
                 let fill_shows = ratio(t.accent, t.panel) >= ratio(BRAND, t.panel).min(MARK_CONTRAST);
                 assert!(fill_shows || ratio(t.accent_edge, t.panel) >= MARK_CONTRAST, "{what}: the button's edge {:?}", t.accent_edge);
                 assert!(ratio(t.accent_on, t.accent) >= 4.5 || accent == BRAND, "{what}: the button's label");
+            }
+        }
+    }
+
+    #[test]
+    fn a_canvas_readout_keeps_white_text_readable_whatever_the_accent_and_page() {
+        // A black accent on a mid-grey page: the outline is lightened to show on the page, the
+        // readout under it is not.
+        let ctx = Context::default();
+        apply(&ctx, Tokens::light().with_accent(Color32::BLACK));
+        let t = Tokens::get(&ctx);
+        set_canvas_page(&ctx, Color32::from_rgb(0x50, 0x50, 0x50));
+        let outline = canvas_accent(&ctx);
+        assert!(ratio(outline, Color32::from_rgb(0x50, 0x50, 0x50)) >= MARK_CONTRAST, "the outline shows on the page");
+        let fill = under_white(&t, outline);
+        assert!(ratio(Color32::WHITE, fill) >= 4.5, "white on the readout {fill:?}");
+        // Any accent, any page.
+        let presets = figcraft_engine::ACCENT_PRESETS.map(|(_, hex)| accent_color(hex));
+        let pages = [
+            Color32::WHITE,
+            Color32::from_rgb(0xF5, 0xF5, 0xF5),
+            Color32::from_rgb(0x50, 0x50, 0x50),
+            Color32::from_rgb(0x1E, 0x1E, 0x1E),
+            Color32::BLACK,
+        ];
+        for base in [Tokens::light(), Tokens::dark()] {
+            for accent in presets.into_iter().chain(EDGE_ACCENTS) {
+                apply(&ctx, base.with_accent(accent));
+                let t = Tokens::get(&ctx);
+                for page in pages {
+                    set_canvas_page(&ctx, page);
+                    let fill = under_white(&t, canvas_accent(&ctx));
+                    assert!(ratio(Color32::WHITE, fill) >= 4.5, "accent {accent:?} on {page:?}: white on {fill:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn state_marks_show_on_their_ground_and_the_green_keeps_its_own() {
+        let presets = figcraft_engine::ACCENT_PRESETS.map(|(_, hex)| accent_color(hex));
+        for base in [Tokens::light(), Tokens::dark()] {
+            for g in [base.panel, base.field, base.selected_row] {
+                assert_eq!(accent_mark(&base, g), BRAND, "the built-in green draws its marks as before");
+            }
+            let matching = [base.panel, base.field, base.hover, base.bg];
+            for accent in presets.into_iter().chain(EDGE_ACCENTS).chain(matching) {
+                let t = base.with_accent(accent);
+                for g in [t.panel, t.field, t.selected_row] {
+                    let m = accent_mark(&t, g);
+                    assert!(ratio(m, g) >= ratio(BRAND, g).min(MARK_CONTRAST), "accent {accent:?}: the mark {m:?} on {g:?}");
+                }
+            }
+        }
+    }
+
+    /// The strokes of the shapes a frame drew.
+    fn strokes(out: &egui::FullOutput) -> Vec<Color32> {
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.stroke.width > 0.0 => Some(r.stroke.color),
+                egui::Shape::Circle(c) if c.stroke.width > 0.0 => Some(c.stroke.color),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_active_tool_and_checked_controls_in_the_panel_colour_keep_an_edge_that_reads() {
+        for base in [Tokens::light(), Tokens::dark()] {
+            let t = base.with_accent(base.panel);
+            let ctx = Context::default();
+            ctx.data_mut(|d| d.insert_temp(tokens_id(), t));
+            let r = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(32.0, 32.0));
+            for control in 0..3 {
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| match control {
+                    0 => {
+                        crate::toolbar::tool_cell(ui, &t, r, "tool", crate::icons::Icon::Frame, true, "Frame");
+                    }
+                    1 => {
+                        crate::widgets::checkbox_tri(ui, Some(true), "Clip content");
+                    }
+                    _ => {
+                        crate::widgets::radio(ui, true, "Fixed");
+                    }
+                });
+                out.textures_delta.clear();
+                let what = format!("{} theme, control {control}", if t.dark { "dark" } else { "light" });
+                assert!(strokes(&out).iter().any(|e| ratio(*e, t.panel) >= MARK_CONTRAST), "{what}: no edge reads on the panel");
             }
         }
     }
