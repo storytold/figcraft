@@ -190,9 +190,13 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
     advance(app, ui, &settings);
     // Count the new canvas images playback puts on screen, on the app's frame clock; a stopped
     // timeline forgets them, so the readout hides and nothing is measured (or asked for) while idle.
+    // Only a frame's first pass looks: it runs before the canvas, so it sees the image the last
+    // frame presented, and images a rerun pass took in between were never presented on their own.
     if app.ui.motion.playing {
-        let (seq, now) = (app.canvas.tex_seq(), app.clock.now());
-        app.ui.motion.fps.tick(seq, now);
+        if ui.ctx().current_pass_index() == 0 {
+            let (seq, now) = (app.canvas.tex_seq(), app.clock.now());
+            app.ui.motion.fps.tick(seq, now);
+        }
     } else {
         app.ui.motion.fps.reset();
     }
@@ -298,9 +302,11 @@ fn header_row(app: &mut FigApp, ui: &mut Ui, header: Rect, t: &Tokens, settings:
 }
 
 /// The frame-rate readout: the measured rate, rounded, over the page's target ("58 / 60 fps"), or a
-/// dash until two frames have been drawn.
+/// dash until two frames have been drawn. Under one frame a second it keeps two decimals
+/// ("0.25 / 60 fps"), so a crawl doesn't read as 0 or 1.
 fn fps_text(measured: Option<f64>, target: u32) -> String {
     match measured {
+        Some(f) if f < 1.0 => format!("{f:.2} / {target} fps"),
         Some(f) => format!("{:.0} / {target} fps", f.round()),
         None => format!("– / {target} fps"),
     }
@@ -1413,7 +1419,16 @@ pub type State = MotionUi;
 
 #[cfg(test)]
 mod tests {
-    use super::{clip_dragged, layer_dragged, settings_of, tick_step};
+    use super::{clip_dragged, fps_text, layer_dragged, settings_of, tick_step};
+
+    #[test]
+    fn a_frame_rate_under_one_keeps_its_fraction() {
+        let shown = |f: f64| -> f64 { fps_text(Some(f), 24).split(" / ").next().unwrap().parse().unwrap() };
+        for f in [0.5, 0.25, 0.04] {
+            assert!((shown(f) - f).abs() < 0.01, "{f} shows as {}", fps_text(Some(f), 24));
+        }
+        assert!((shown(58.4) - 58.0).abs() < f64::EPSILON, "{}", fps_text(Some(58.4), 24));
+    }
     use crate::motion::ClipEdge;
     use figcraft_doc::Document;
     use figcraft_doc::anim::motion;

@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, ViewportId, pos2};
+use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, ViewportId, pos2, vec2};
 use figcraft_doc::NodeId;
 use figcraft_doc::anim::motion::{Clip, ClipKind, ClipMode};
 use figcraft_engine::Session;
@@ -38,6 +38,27 @@ fn a_rate_slower_than_the_window_still_reads() {
     }
     let fps = m.fps().expect("a rate with frames 2 s apart");
     assert!((fps - 0.5).abs() < 0.01, "{fps}");
+}
+
+#[test]
+fn the_rate_falls_while_no_new_image_comes() {
+    let mut m = FpsMeter::default();
+    let mut t = 0.0;
+    for i in 0..60u64 {
+        t = i as f64 / 60.0;
+        m.tick(i, t);
+    }
+    let before = m.fps().expect("a rate");
+    // The UI keeps drawing, but the canvas keeps showing the same image.
+    let mut readings = Vec::new();
+    for _ in 0..120 {
+        t += 1.0 / 60.0;
+        m.tick(59, t);
+        readings.push(m.fps().expect("a rate"));
+    }
+    assert!(readings.windows(2).all(|w| w[1] <= w[0]), "a stall never reads higher: {readings:?}");
+    let after = *readings.last().unwrap();
+    assert!(after < 1.0 && after < before, "two seconds without an image: {before} -> {after}");
 }
 
 /// A rectangle sliding in over the whole timeline, selected, with the timeline open on a 1440×900
@@ -124,6 +145,51 @@ fn play_at(u: &mut Ui, step: f64, n: usize, discard: bool) -> (f64, u32) {
     }
     let (measured, target) = last.expect("a frame-rate readout while the animation plays");
     (measured.expect("a measured rate"), target)
+}
+
+/// One frame `1/60 s` after the last, which egui runs twice (the first pass discarded), with a new
+/// image going on screen in each pass: only the second is ever presented.
+fn frame_with_two_images(u: &mut Ui, next: &mut u64) -> egui::FullOutput {
+    let t = u.app.clock.now() + 1.0 / 60.0;
+    u.advance_clock(t);
+    let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0))), time: Some(t), ..Default::default() };
+    let Ui { ctx, app, .. } = u;
+    app.before_input(ctx);
+    let mut out = ctx.run_ui(input, |ui| {
+        app.ui(ui);
+        *next += 1;
+        app.canvas.set_tex_seq(*next);
+        if ui.ctx().current_pass_index() == 0 {
+            ui.ctx().request_discard("a render arrives in each pass");
+        }
+    });
+    out.textures_delta.clear();
+    out
+}
+
+#[test]
+fn images_taken_in_a_discarded_pass_are_not_frames() {
+    let mut u = setup();
+    play_pause(&mut u);
+    assert!(u.app.ui.motion.playing);
+    // Far above any request the real renders number, so every image is new.
+    let mut next = 1 << 40;
+    let mut last = None;
+    for _ in 0..90 {
+        last = read(&frame_with_two_images(&mut u, &mut next)).0;
+    }
+    let measured = last.and_then(|(m, _)| m).expect("a measured rate");
+    assert!((55.0..=65.0).contains(&measured), "one presented image a frame at 60 Hz reads about 60: {measured}");
+}
+
+#[test]
+fn closing_motion_forgets_the_last_playback() {
+    let mut u = setup();
+    play_pause(&mut u);
+    play_at(&mut u, 1.0 / 60.0, 30, false);
+    crate::motion::set_open(&mut u.app, false);
+    crate::motion::set_open(&mut u.app, true);
+    assert!(u.app.ui.motion.fps.fps().is_none(), "a reopened timeline starts its count again");
 }
 
 #[test]

@@ -49,6 +49,8 @@ pub fn set_open(app: &mut FigApp, open: bool) {
     if open == app.ui.motion_open {
         return;
     }
+    // A closed timeline never runs, so it cannot forget the last playback's frames itself.
+    app.ui.motion.fps.reset();
     if open {
         app.ui.motion_right_width = Some(app.ui.right_width);
         app.ui.right_width = inspector::WIDTH;
@@ -218,6 +220,8 @@ pub struct FpsMeter {
     frames: VecDeque<f64>,
     /// The render request of the image last seen.
     seen: Option<u64>,
+    /// When the canvas was last looked at, new image or not: a stall reads from here.
+    now: f64,
 }
 
 impl FpsMeter {
@@ -232,6 +236,7 @@ impl FpsMeter {
         if !now.is_finite() {
             return;
         }
+        self.now = now;
         let Some(last) = self.seen.replace(seq) else { return };
         if last == seq {
             return;
@@ -246,16 +251,18 @@ impl FpsMeter {
         }
     }
 
-    /// Frames per second over the window, once two new images have been shown.
+    /// Frames per second over the window, once two new images have been shown. While no new image
+    /// comes, the rate falls: it is never more than one frame over the time since the last one.
     pub fn fps(&self) -> Option<f64> {
         let (first, last) = (*self.frames.front()?, *self.frames.back()?);
         let span = last - first;
-        (span > 0.0).then(|| (self.frames.len() - 1) as f64 / span)
+        let rate = (span > 0.0).then(|| (self.frames.len() - 1) as f64 / span)?;
+        let since = self.now - last;
+        Some(if since > 0.0 { rate.min(1.0 / since) } else { rate })
     }
 
-    /// Forgets every frame: playback stopped.
+    /// Forgets every frame: playback stopped, or Motion opened or closed.
     pub fn reset(&mut self) {
-        self.frames.clear();
-        self.seen = None;
+        *self = Self::default();
     }
 }
