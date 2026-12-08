@@ -128,7 +128,9 @@ const NAV_SCRIPT: &str = concat!(
     "document.addEventListener('scroll',()=>{if(px!=null)track(px,py)},true);",
     "document.documentElement.addEventListener('pointerleave',e=>{if(e.pointerType!=='touch')track()});",
     "addEventListener('hashchange',()=>{const f=h?h.s:cur;unhover();inside=[];",
-    "const n=history.state||{i:0},r=rest&&rest.i===n.i?rest.s:null,t=shown(),k=q?null:n.i>st.i?n.t:n.i<st.i?st.r:null;if(r)rest=null;q=0;st=n;cur=t;seen(t);if(end)end();if(k!=null&&f&&t&&f!==t&&!R.matches)play(f,t,'t'+k);",
+    // Several screen links in one interaction queue a `hashchange` each; the first already shows
+    // the last screen, and the rest, with nothing new, leave its transition playing.
+    "const n=history.state||{i:0},r=rest&&rest.i===n.i?rest.s:null,t=shown(),k=q?null:n.i>st.i?n.t:n.i<st.i?st.r:null,same=f===t&&n.i===st.i;if(r)rest=null;q=0;st=n;cur=t;seen(t);if(end&&!same)end();if(k!=null&&f&&t&&f!==t&&!R.matches)play(f,t,'t'+k);",
     "if(location.hash!==on)arm();if(r)run(r)});",
     "addEventListener('pagehide',stop);addEventListener('pageshow',e=>{if(e.persisted){q=0;arm()}});arm();",
     "function play(f,t,c){f.classList.add('out');t.classList.add('in');b.classList.add(c,'from');",
@@ -470,12 +472,6 @@ fn links_of(doc: &Document, node: NodeId, index: &HashMap<NodeId, usize>, left_o
                     }
                     action_link(doc, &Interaction { transition: Transition::Instant, ..it.clone() }, a, index, left_out)
                 }
-                Action::OpenUrl { url, new_tab: true } if is_web_link(url) && on != On::Click => {
-                    left_out.insert(
-                        "new tabs from mouse enter or leave (where browsers block them as pop-ups, the link opens in the prototype's tab)".into(),
-                    );
-                    action_link(doc, it, a, index, left_out)
-                }
                 _ => action_link(doc, it, a, index, left_out),
             };
             steps.extend(found);
@@ -491,7 +487,20 @@ fn links_of(doc: &Document, node: NodeId, index: &HashMap<NodeId, usize>, left_o
             left_out.insert("while hovering's frames after its first (it shows one)".into());
             steps.truncate(1);
         }
-        links.push((on, in_order(steps, left_out)));
+        let steps = in_order(steps, left_out);
+        // Without a click a browser may block a new tab as a pop-up: alone, its link then opens in
+        // the prototype's tab; with other actions, it shows for the viewer to click and they play.
+        if matches!(on, On::Enter | On::Leave) && steps.iter().any(|l| matches!(l, Link::Url { new_tab: true, .. })) {
+            left_out.insert(
+                if steps.len() == 1 {
+                    "new tabs from mouse enter or leave (where browsers block them as pop-ups, the link opens in the prototype's tab)"
+                } else {
+                    "new tabs from mouse enter or leave with other actions (where browsers block them as pop-ups, their links show to click and the other actions play)"
+                }
+                .into(),
+            );
+        }
+        links.push((on, steps));
     }
     links
 }

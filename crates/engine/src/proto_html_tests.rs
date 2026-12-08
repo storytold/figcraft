@@ -380,7 +380,7 @@ fn hover_triggers_report_what_they_cannot_play() {
     );
     assert!(home.contains("data-enter=\"https://example.com\" data-enter-blank"), "a new tab stays a new tab");
     let warnings = r["warnings"].to_string();
-    for w in ["while hovering (it shows a frame)", "delays", "pop-ups"] {
+    for w in ["while hovering (it shows a frame)", "delays", "pop-ups, the link opens in the prototype's tab"] {
         assert!(warnings.contains(w), "{w}: {warnings}");
     }
     assert!(!warnings.contains("after its first"), "{warnings}");
@@ -706,7 +706,7 @@ const clearTimeout = id => { timers = timers.filter(x => x.id !== id); };
 const advance = to => { for (;;) { timers.sort((a, b) => a.at - b.at || a.id - b.id); const n = timers[0]; if (!n || n.at > to) break; timers.shift(); now = n.at; n.f(); } now = to; };
 const hashListeners = [], clicks = [], moves = [], visits = [], opened = [], played = [];
 // Screens shown and links opened, in the order they happened.
-const order = [];
+const order = [], ended = [];
 for (const list of [visits, opened]) { const push = list.push.bind(list); list.push = (...v) => { order.push(...v); return push(...v); }; }
 // The viewer's own click lets the page open new tabs; the page's link for a blocked one.
 let tapping = false;
@@ -781,7 +781,8 @@ const document = {
     sel === '.start' ? sections.find(s => s.classList.contains('start')) : sel === '.s:target' ? sections.find(s => '#' + s.id === location.hash) || null
     : sections.find(s => '#' + s.id === sel) || null,
   // `h` marks a hover screen, no transition.
-  body: { classList: { add: c => { if (c !== 'h') played.push(c); }, remove() {} }, offsetWidth: 0 },
+  // `ended` notes when each transition ended, by running out or cut short.
+  body: { classList: { add: c => { if (c !== 'h') played.push(c); }, remove: c => { if (/^t\d+$/.test(c)) ended.push(now); } }, offsetWidth: 0 },
   querySelectorAll: sel => (sel === '.late' ? all().filter(a => a.className === 'late') : []),
 };
 const open = u => { opened.push(tapping ? 'tab:' + u : u); return tapping ? {} : null; };
@@ -795,7 +796,7 @@ const getComputedStyle = () => ({ transitionDuration: '0.3s' });
 new Function('document', 'location', 'history', 'performance', 'setTimeout', 'clearTimeout', 'open', 'addEventListener', 'matchMedia', 'getComputedStyle', html.slice(a, html.indexOf('</' + 'script>', a)))(
   document, location, history, performance, setTimeout, clearTimeout, open, addEventListener, matchMedia, getComputedStyle);
 const out = {};
-const snap = k => { out[k] = { hash: location.hash, hover: (sections.find(s => s.classList.contains('hov')) || {}).id ?? null, visits: visits.slice(), played: played.slice(), opened: opened.slice(), shown: all().filter(a => !a.hidden && a.className === 'late').map(a => a.text), tabs: lateLink.hidden ? [] : lateLink.links.map(a => a.href), order: order.slice() }; };
+const snap = k => { out[k] = { hash: location.hash, hover: (sections.find(s => s.classList.contains('hov')) || {}).id ?? null, visits: visits.slice(), played: played.slice(), ended: ended.slice(), opened: opened.slice(), shown: all().filter(a => !a.hidden && a.className === 'late').map(a => a.text), tabs: lateLink.hidden ? [] : lateLink.links.map(a => a.href), order: order.slice() }; };
 const step = (to, k) => { advance(to); snap(k); };
 const tap = (id, label) => { tapping = true; sections.find(s => s.id === id).anchors.find(a => a.label === label).click(); tapping = false; };
 // The mouse moves to the middle of a layer's hotspot, or out of the window without `id`.
@@ -1012,7 +1013,7 @@ fn navigate_transitions_play_as_css_and_back_plays_them_reversed() {
     // While a transition plays, neither screen's hotspots can be clicked or focused; the classes
     // that hide them go when it ends or is cut short.
     assert!(css.contains(".s.in a,.s.out a{visibility:hidden;pointer-events:none}"), "{css}");
-    assert!(html.contains("if(end)end();") && html.contains("f.classList.remove('out');t.classList.remove('in')"));
+    assert!(html.contains("if(end&&!same)end();") && html.contains("f.classList.remove('out');t.classList.remove('in')"));
 }
 
 #[test]
@@ -1198,6 +1199,30 @@ fn every_link_of_an_interaction_plays_in_order() {
 }
 
 #[test]
+fn two_screen_links_in_one_click_play_the_last_ones_transition_to_its_end() {
+    let mut s = Session::new();
+    let mut frames = Vec::new();
+    for x in [0, 200, 400] {
+        frames.push(idv(&ex(&mut s, "frame.create", json!({"x": x, "y": 0, "width": 100, "height": 100}))));
+    }
+    let go = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20, "parent": frames[0], "name": "Go"})));
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": go, "actions": [{"type": "navigate", "dest": frames[1]}, {"type": "navigate", "dest": frames[2]}], "transition": {"type": "push", "direction": "left"}}),
+    );
+    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+    // The stand-in's transitions take 0.3 s and end 50 ms after that.
+    let Some(r) = play_with(&html, "tap('s0', 'Go'); step(100, 'playing'); step(1000, 'done');", true) else { return };
+    assert_eq!(r["playing"]["hash"], "#s2", "{r}");
+    let home = screen(&html, 0);
+    let push = format!("t{}", home[home.find("data-t=\"").unwrap() + 8..].split('"').next().unwrap());
+    assert_eq!(r["playing"]["played"], json!([push]), "one transition, to the last screen: {r}");
+    assert_eq!(r["playing"]["ended"], json!([]), "the second screen link doesn't cut it short: {r}");
+    assert_eq!(r["done"]["ended"], json!([350]), "it plays to its end: {r}");
+}
+
+#[test]
 fn a_blocked_new_tab_on_mouse_enter_or_leave_does_not_end_the_interaction() {
     let mut s = Session::new();
     let mut frames = Vec::new();
@@ -1214,7 +1239,11 @@ fn a_blocked_new_tab_on_mouse_enter_or_leave_does_not_end_the_interaction() {
     layer(&mut s, one, "Leave", "mouseLeave", "https://example.com/leave", two);
     ex(&mut s, "proto.flow.add", json!({"start": home}));
 
-    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+    let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
+    let warnings = r["warnings"].to_string();
+    assert!(warnings.contains("with other actions (where browsers block them as pop-ups, their links show to click"), "{warnings}");
+    assert!(!warnings.contains("the link opens in the prototype's tab"), "no pointer link here is alone: {warnings}");
+    let html = html_of(&r);
     let id = |name: &str| format!("s{}", (0..3).find(|i| screen(&html, *i).contains(&format!("aria-label=\"{name}\""))).unwrap());
     let (h, o, t) = (id("Home"), id("One"), id("Two"));
     // The pointer enters Home's layer, then One's in the same place, then leaves the window. The
