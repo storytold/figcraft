@@ -298,14 +298,17 @@ fn browser_key(k: &str) -> &str {
         "period" => ".",
         "quote" => "'",
         "backtick" => "`",
+        // The toolkit's Menu key is the browser's ContextMenu.
+        "menu" => "ContextMenu",
         _ => key_alias(k).unwrap_or(k),
     }
 }
 
 /// Whether the page's script can hear the key `name` (a [`key_of`] name): a character, a key the
-/// browser names as the editor does, or a controller button.
+/// browser's key events name as the editor records it (the UI Events key values), or a controller
+/// button.
 fn heard(name: &str) -> bool {
-    const NAMED: [&str; 16] = [
+    const NAMED: [&str; 28] = [
         "space",
         "enter",
         "escape",
@@ -322,11 +325,23 @@ fn heard(name: &str) -> bool {
         "arrowup",
         "arrowdown",
         "contextmenu",
+        "capslock",
+        "numlock",
+        "scrolllock",
+        "pause",
+        "printscreen",
+        "clear",
+        "copy",
+        "cut",
+        "paste",
+        "browserback",
+        "browserforward",
+        "browserrefresh",
     ];
     let k = KeyMods::split(name).1;
     k.chars().count() == 1
         || NAMED.contains(&k)
-        || k.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()).is_some_and(|n| (1..=24).contains(&n))
+        || k.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()).is_some_and(|n| (1..=35).contains(&n))
         || GAMEPAD_BUTTONS.iter().any(|b| b.eq_ignore_ascii_case(name))
 }
 

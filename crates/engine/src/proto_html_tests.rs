@@ -120,21 +120,38 @@ fn punctuation_keys_go_by_the_character_a_browser_names() {
     let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 200})));
     let b = idv(&ex(&mut s, "frame.create", json!({"x": 200, "y": 0, "width": 100, "height": 200})));
     // The editor records keys by its toolkit's names.
-    for k in ["OpenBracket", "Ctrl+CloseBracket", "Shift+Plus", "Shift+Questionmark", "Equals", "Backslash", "Quote", "F5", "Copy"] {
+    let recorded = [
+        "OpenBracket",
+        "Ctrl+CloseBracket",
+        "Shift+Plus",
+        "Shift+Questionmark",
+        "Equals",
+        "Backslash",
+        "Quote",
+        "F5",
+        "CapsLock",
+        "NumLock",
+        "ScrollLock",
+        "Pause",
+        "Menu",
+        "Copy",
+        "NotAKey",
+    ];
+    for k in recorded {
         key(&mut s, a, k, json!({"type": "navigate", "dest": b}));
     }
     let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
     let html = html_of(&r);
     let home = screen(&html, 0);
-    for k in ["[", "ctrl+]", "shift++", "shift+?", "=", "\\", "'", "f5"] {
+    // Punctuation as its character; named keys as the browser's key values (Menu is ContextMenu).
+    let heard = ["[", "ctrl+]", "shift++", "shift+?", "=", "\\", "'", "f5", "capslock", "numlock", "scrolllock", "pause", "contextmenu", "copy"];
+    for k in heard {
         assert!(home.contains(&format!("hidden data-key=\"{k}\"></a>")), "{k}: {home}");
     }
-    assert!(!home.contains("data-key=\"copy\""), "{home}");
-    assert!(
-        r["warnings"].to_string().contains("Copy\u{201d} key (browsers don't report it)"),
-        "a key the page can't hear is reported: {}",
-        r["warnings"]
-    );
+    assert!(!home.contains("data-key=\"notakey\""), "{home}");
+    let warnings = r["warnings"].to_string();
+    assert!(warnings.contains("NotAKey\u{201d} key (browsers don't report it)"), "a key the page can't hear is reported: {warnings}");
+    assert_eq!(warnings.matches("browsers don't report").count(), 1, "the keys browsers report aren't: {warnings}");
     // The script reads punctuation keys by their place too, as the same characters.
     assert!(html.contains("const C={BracketLeft:'[',BracketRight:']',Equal:'=',"), "{html}");
 }
@@ -196,8 +213,11 @@ fn play_keys(html: &str, presses: Value) -> Option<Value> {
     Some(serde_json::from_slice(&out.stdout).unwrap())
 }
 
-#[test]
-fn pressing_a_key_plays_the_shown_screens_link() {
+/// Four screens with key links: Right pushes from the first to the second, `[` (recorded as
+/// OpenBracket) goes from the first to the third, Ctrl+M on the first opens a web link, Shift+Plus
+/// dissolves from the second to the third, Space on the third goes back, and K on the fourth (never
+/// shown) goes to the second.
+fn key_prototype() -> String {
     let mut s = Session::new();
     let mut f = Vec::new();
     for x in [0, 200, 400, 600] {
@@ -218,8 +238,11 @@ fn pressing_a_key_plays_the_shown_screens_link() {
     key(&mut s, f[2], "Space", json!({"type": "back"}));
     // A key of a screen that isn't shown does nothing.
     key(&mut s, f[3], "K", json!({"type": "navigate", "dest": f[1]}));
-    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+    html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})))
+}
 
+/// The keys pressed on [`key_prototype`], and the screen shown after each.
+fn key_presses() -> (Value, Value) {
     let presses = json!([
         {"key": "k", "code": "KeyK"},
         {"key": " ", "code": "Space"},
@@ -233,19 +256,122 @@ fn pressing_a_key_plays_the_shown_screens_link() {
         {"key": " ", "code": "Space"},
         {"key": "ArrowLeft", "code": "ArrowLeft"},
     ]);
+    // K and Space belong to other screens; [ goes by its place; Space goes back; modifiers must match.
+    (presses, json!(["s0", "s0", "s2", "s0", "s0", "s1", "s1", "s2", "s1", "s1", "s1"]))
+}
+
+/// The transition classes [`key_presses`] play: the push forward, the dissolve forward and back.
+fn key_transitions(html: &str) -> Value {
+    let push = class_of(screen(html, 0), "t").unwrap();
+    let fade = class_of(screen(html, 1), "t").unwrap();
+    json!([&push[1..], &fade[1..], &fade[1..]])
+}
+
+#[test]
+fn pressing_a_key_plays_the_shown_screens_link() {
+    let html = key_prototype();
+    let (presses, shown) = key_presses();
     let Some(r) = play_keys(&html, presses) else { return };
-    assert_eq!(
-        r["shown"],
-        json!(["s0", "s0", "s2", "s0", "s0", "s1", "s1", "s2", "s1", "s1", "s1"]),
-        "K and Space belong to other screens; [ goes by its place; Space goes back; modifiers must match: {r}"
-    );
-    let push = class_of(screen(&html, 0), "t").unwrap();
-    let fade = class_of(screen(&html, 1), "t").unwrap();
-    assert_eq!(r["played"], json!([&push[1..], &fade[1..], &fade[1..]]), "the push forward, the dissolve forward and back: {r}");
+    assert_eq!(r["shown"], shown, "{r}");
+    assert_eq!(r["played"], key_transitions(&html), "{r}");
 
     // Ctrl+M on the first screen opens its web link.
     let Some(r) = play_keys(&html, json!([{"key": "m", "code": "KeyM", "ctrl": true}])) else { return };
     assert_eq!((r["shown"].clone(), r["opened"].clone()), (json!(["s0"]), json!(["https://example.com/?a=1&b=2"])), "{r}");
+}
+
+/// A Chromium-based browser to run exported pages in: `FIGCRAFT_BROWSER`, else Edge or Chrome
+/// where they install.
+fn browser() -> Option<std::path::PathBuf> {
+    use std::path::{Path, PathBuf};
+    if let Ok(p) = std::env::var("FIGCRAFT_BROWSER") {
+        return Some(p.into());
+    }
+    let mut found: Vec<PathBuf> = Vec::new();
+    let mut roots: Vec<String> = ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"].iter().filter_map(|v| std::env::var(v).ok()).collect();
+    if cfg!(windows) {
+        roots.extend([r"C:\Program Files".to_string(), r"C:\Program Files (x86)".to_string()]);
+    }
+    for d in roots {
+        found.push(Path::new(&d).join("Microsoft").join("Edge").join("Application").join("msedge.exe"));
+        found.push(Path::new(&d).join("Google").join("Chrome").join("Application").join("chrome.exe"));
+    }
+    found.push("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into());
+    found.push("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge".into());
+    for d in ["/usr/bin", "/usr/local/bin", "/snap/bin"] {
+        for n in ["chromium", "chromium-browser", "google-chrome", "microsoft-edge"] {
+            found.push(Path::new(d).join(n));
+        }
+    }
+    found.into_iter().find(|p| p.is_file())
+}
+
+/// Presses the keys of `presses` in a real headless browser on the page `html`, as key events the
+/// page hears, waiting for each screen change and transition to end. Answers the screens displayed
+/// after each press (by the page's own CSS) and the transition classes played, or None without a
+/// browser.
+fn play_keys_in_browser(html: &str, presses: &Value) -> Option<Value> {
+    let Some(browser) = browser() else {
+        eprintln!("no Chromium-based browser found (set FIGCRAFT_BROWSER): browser playback not checked");
+        return None;
+    };
+    let driver = format!(
+        "<script>(async()=>{{const w=ms=>new Promise(r=>setTimeout(r,ms)),shown=[],played=[];let before=new Set();\
+         new MutationObserver(()=>{{const now=new Set(document.body.classList);for(const c of now)if(/^t\\d+$/.test(c)&&!before.has(c))played.push(c);before=now}})\
+         .observe(document.body,{{attributes:true,attributeFilter:['class']}});await w(200);\
+         for(const p of {presses}){{document.dispatchEvent(new KeyboardEvent('keydown',{{key:p.key,code:p.code,shiftKey:!!p.shift,ctrlKey:!!p.ctrl,bubbles:true,cancelable:true}}));await w(900);\
+         shown.push([...document.querySelectorAll('section.s')].filter(s=>getComputedStyle(s).display!=='none').map(s=>s.id).join(','))}}\
+         const o=document.createElement('pre');o.id='keys-result';o.textContent=JSON.stringify({{shown,played}});document.body.append(o)}})()</script></body>"
+    );
+    let dir = std::env::temp_dir().join(format!("figcraft-proto-html-browser-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let page = dir.join("page.html");
+    std::fs::write(&page, html.replace("</body>", &driver)).unwrap();
+    let url = format!("file:///{}", page.to_string_lossy().replace('\\', "/").trim_start_matches('/'));
+    let mut child = std::process::Command::new(&browser)
+        .args([
+            "--headless=new",
+            "--disable-gpu",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-extensions",
+            "--virtual-time-budget=30000",
+        ])
+        .arg(format!("--user-data-dir={}", dir.join("profile").display()))
+        .args(["--dump-dom", &url])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = std::io::Read::read_to_string(&mut stdout, &mut s);
+        s
+    });
+    let start = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > std::time::Duration::from_secs(90) {
+            let _ = child.kill();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let dom = reader.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let at = dom.find("<pre id=\"keys-result\">").unwrap_or_else(|| panic!("{} gave no result: {dom}", browser.display())) + 22;
+    let text = &dom[at..at + dom[at..].find("</pre>").unwrap()];
+    let text = text.replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&");
+    Some(serde_json::from_str(&text).unwrap())
+}
+
+#[test]
+fn pressing_a_key_plays_the_shown_screens_link_in_a_browser() {
+    let html = key_prototype();
+    let (presses, shown) = key_presses();
+    let Some(r) = play_keys_in_browser(&html, &presses) else { return };
+    assert_eq!(r["shown"], shown, "only the screen shown is displayed, after each key: {r}");
+    assert_eq!(r["played"], key_transitions(&html), "{r}");
 }
 
 #[test]
