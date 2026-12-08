@@ -251,18 +251,33 @@ fn owns_key(doc: &Document, root: NodeId, name: &str, mods: KeyMods) -> bool {
 /// they arrive, even when playing them waits for a later frame: those going down and up this frame
 /// (`now`), and the keyboard's repeats of one held or waiting its turn (repeats neither fire again
 /// nor restart a hold time). An arrow key the prototype uses never nudges the selection.
-fn claim_keys(p: &Presenter, ctx: &egui::Context, doc: &Document, root: NodeId, repeats: &[egui::Key], now: f64) {
+/// The decision is the one the prototype keeps: an event claimed here plays on whatever shows when
+/// its turn comes, and one left to the editor never plays.
+fn claim_keys(p: &mut Presenter, ctx: &egui::Context, doc: &Document, root: NodeId, repeats: &[egui::Key], now: f64) {
     let owned_down = |e: &KeyEvent| {
-        e.down && e.key.is_some_and(|(k, m)| owns_key(doc, root, k.name(), KeyMods { ctrl: m.ctrl, alt: m.alt, shift: m.shift, cmd: m.mac_cmd }))
+        e.down
+            && (e.claimed
+                || e.key.is_some_and(|(k, m)| owns_key(doc, root, k.name(), KeyMods { ctrl: m.ctrl, alt: m.alt, shift: m.shift, cmd: m.mac_cmd })))
     };
     // Held, or going down in the queue, as the prototype's.
-    let owned = |key: egui::Key| {
-        p.held.iter().any(|h| h.owned && h.key == Some(key)) || p.key_queue.iter().any(|e| owned_down(e) && e.key.is_some_and(|(k, _)| k == key))
-    };
-    let arrived = p.key_queue.iter().filter(|e| e.at == now).filter_map(|e| e.key.map(|(k, _)| k));
-    for key in arrived.chain(repeats.iter().copied()) {
-        if owned(key) {
+    let owned: Vec<egui::Key> = p
+        .held
+        .iter()
+        .filter(|h| h.owned)
+        .filter_map(|h| h.key)
+        .chain(p.key_queue.iter().filter(|e| owned_down(e)).filter_map(|e| e.key.map(|(k, _)| k)))
+        .collect();
+    for e in p.key_queue.iter_mut().filter(|e| e.at == now) {
+        if let Some((key, _)) = e.key
+            && owned.contains(&key)
+        {
+            e.claimed = true;
             consume_key(ctx, key);
+        }
+    }
+    for key in repeats {
+        if owned.contains(key) {
+            consume_key(ctx, *key);
         }
     }
 }
@@ -335,6 +350,10 @@ fn play_keys(p: &mut Presenter, ctx: &egui::Context, l: &Layout, root: NodeId, p
             return true;
         }
         let e = p.key_queue.remove(0);
+        // A key left to the editor as it arrived, on an earlier frame: the editor has had it.
+        if !e.claimed && e.at != now {
+            continue;
+        }
         if !e.down {
             if key_up(p, doc, root, &e.name, e.at, now) {
                 return true;
@@ -434,8 +453,8 @@ pub(super) fn input(p: &mut Presenter, ctx: &egui::Context, l: &Layout, mode: In
         drop_pads(p);
     }
     // Controller buttons, then keys, wait their turn in the order they went down and up.
-    let pads = std::mem::take(&mut p.pads).into_iter().map(|(name, down)| KeyEvent { name, key: None, down, at: now });
-    let keys = keys.into_iter().map(|(key, m, down)| KeyEvent { name: key.name().to_string(), key: Some((key, m)), down, at: now });
+    let pads = std::mem::take(&mut p.pads).into_iter().map(|(name, down)| KeyEvent { name, key: None, down, at: now, claimed: true });
+    let keys = keys.into_iter().map(|(key, m, down)| KeyEvent { name: key.name().to_string(), key: Some((key, m)), down, at: now, claimed: false });
     p.key_queue.extend(pads.chain(keys));
     // A key let go of without its release reaching the player is no longer held (silently).
     p.held.retain(|h| h.key.is_none_or(|k| keys_down.contains(&k) || p.key_queue.iter().any(|e| e.name == h.name)));

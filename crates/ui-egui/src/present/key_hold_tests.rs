@@ -300,3 +300,36 @@ fn keys_left_waiting_ask_for_the_next_frame() {
     u.frame(Vec::new());
     assert_eq!(screen(&u), "B", "J played on the next frame");
 }
+
+#[test]
+fn a_key_left_to_the_editor_as_it_arrives_never_plays_in_the_prototype() {
+    // In the preview pane, K on A goes to B, and ArrowRight is bound only on B (to C). Both go
+    // down in one frame while A shows: A doesn't use ArrowRight, so the editor gets it and nudges
+    // the layer selected outside the prototype. Once B shows, that same ArrowRight must not go
+    // on to C as well.
+    let mut s = Session::new();
+    let a = frame(&mut s, "A", 0.0);
+    let b = frame(&mut s, "B", 400.0);
+    let c = frame(&mut s, "C", 800.0);
+    let on_a = id(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 30, "parent": a})));
+    let on_b = id(&ex(&mut s, "shape.rectangle", json!({"x": 410, "y": 10, "width": 30, "height": 30, "parent": b})));
+    on(&mut s, on_a, "keyPress", "K", 0, json!({"type": "navigate", "dest": b}));
+    on(&mut s, on_b, "keyPress", "ArrowRight", 0, json!({"type": "navigate", "dest": c}));
+    let loose = id(&ex(&mut s, "shape.rectangle", json!({"x": 1300, "y": 0, "width": 40, "height": 40})));
+    ex(&mut s, "select.set", json!({"ids": [loose]}));
+    let x = |u: &Harness| u.app.session.doc().unwrap().node(loose).unwrap().transform;
+    let mut u = Harness::new(s);
+    u.run("proto.preview", json!({"start": a}));
+    let over = Event::PointerMoved(u.pane().center());
+    u.frame(vec![over.clone()]);
+    let before = x(&u);
+    u.frame(vec![over.clone(), key(Key::K, true), key(Key::ArrowRight, true)]);
+    u.frames(3, Vec::new);
+    let nudged = x(&u) != before;
+    assert_eq!(u.preview()["name"], "B", "the ArrowRight that went to the editor didn't play B's interaction (nudged: {nudged})");
+    // A later ArrowRight, pressed while B shows, is B's.
+    u.frame(vec![over.clone(), key(Key::ArrowRight, false)]);
+    u.frame(vec![over.clone(), key(Key::ArrowRight, true)]);
+    u.frames(2, Vec::new);
+    assert_eq!(u.preview()["name"], "C", "pressed while B shows, it plays B's interaction");
+}

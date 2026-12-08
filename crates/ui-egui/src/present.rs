@@ -102,6 +102,9 @@ struct KeyEvent {
     key: Option<(egui::Key, egui::Modifiers)>,
     down: bool,
     at: f64,
+    /// The prototype took it from the editor as it arrived (a controller button always is). One
+    /// left to the editor then is never played by the prototype later, so a key can't act twice.
+    claimed: bool,
 }
 
 /// A page in the player's history (what Back returns to, and how).
