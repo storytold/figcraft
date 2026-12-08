@@ -40,8 +40,8 @@ pub use code::is_code_text;
 pub(crate) use connectors::end_handle_at;
 pub use connectors::{END_HANDLE_PX, selected_connector_ends};
 use connectors::{connector_cmd, reattach};
-pub use derived::route;
-pub(crate) use derived::{settle_routes, settle_stamps, settle_text};
+pub use derived::{cuts_text, route};
+pub(crate) use derived::{refit_after_layout, settle_routes, settle_stamps, settle_text, shape_widths};
 pub(crate) use emote::record as record_emote;
 pub use emote::{EMOTE_SECS, Emote, EmoteBurst};
 pub(crate) use figcraft_doc::stamp_target;
@@ -66,7 +66,7 @@ pub(crate) fn settle_imported(doc: &mut Document) {
     if !blocks.is_empty() {
         code::settle_code(doc, &blocks);
     }
-    let nodes: BTreeSet<NodeId> = doc.nodes().filter(|n| n.board == Some(BoardItem::MindNode)).map(|n| n.id).collect();
+    let nodes: BTreeSet<NodeId> = doc.nodes().filter(|n| matches!(n.board, Some(BoardItem::MindNode { .. }))).map(|n| n.id).collect();
     mindmap::settle_imported_maps(doc, &nodes);
 }
 
@@ -101,16 +101,16 @@ pub fn sticky_or_shape_at(doc: &Document, page: NodeId, p: Point, except: Option
 }
 pub use edit::label_of;
 pub(crate) use edit::{copied_items, copy_map, rejoin};
-use edit::{label_cmd, set_color, set_style};
+use edit::{fit_shapes, label_cmd, set_color, set_style};
 pub(crate) use items::add_text;
 pub use items::{CONNECTED_GAP, connected_place};
 pub use items::{STICKY_TEXT_SIZE, edit_text, owner_of_text, text_of};
 use items::{add_connected, ink_cmd, next_sticky, shape_cmd, stamp_cmd, sticky_cmd};
-pub(crate) use mindmap::settle_mind_maps;
 pub use mindmap::{
-    MIND_MAX_PASTED, MindSides, OutlineRow, OutlineStep, mind_child_sides, mind_node_target, mind_outline, mind_sibling, mind_sides, outline_drop,
-    outline_step, pasted_topics,
+    MIND_IMAGE_MAX, MIND_MAX_PASTED, MindFold, MindSides, OutlineRow, OutlineStep, mind_child_sides, mind_fold, mind_folded_nodes, mind_has_image,
+    mind_image_of, mind_node_target, mind_outline, mind_sibling, mind_sides, outline_drop, outline_step, pasted_topics,
 };
+pub(crate) use mindmap::{hidden_by_fold, set_visible, settle_mind_maps};
 pub(crate) use reshape::path_handle_at;
 pub use reshape::{bend_of, selected_connector_handles};
 
@@ -337,11 +337,32 @@ pub fn specs() -> Vec<CommandSpec> {
             mindmap::mind_map_move
         ),
         spec!(
+            "board.mindMapFold",
+            "Fold mind map branch",
+            "{id? (a mind map node with nodes under it; default the selected or edited one), folded? (default: the other way)} → {id, folded, count (the nodes under it)}  folded, its branches and every node under them are hidden and the map lays itself out without them (the outline still lists them); unfolded, they show again; a child added under a folded node, or a node moved there, opens it",
+            true,
+            mindmap::mind_map_fold
+        ),
+        spec!(
             "board.mindMapPaste",
             "Paste topics",
             "{id? (a mind map node; default the selected or edited one), text (one topic a line: a tab or two spaces more than the line above hangs it under that line; leading -, *, • and 1. markers and blank lines are dropped; at least two topics, at most 200, none deeper than 64 levels below the map's first node, none longer than 500 characters), relation?: child|sibling (default sibling while typing in that node, else child; the first node takes children)} → {ids, more (lines past the 200th were left out)}  the topics in order as the node's last children (on a first node with children on both sides, all on its left after them, last in outline order) or right after it, through board.mindMapAdd, one undo step; selects them",
             false,
             mindmap::mind_map_paste
+        ),
+        spec!(
+            "board.mindMapImage",
+            "Add image to mind map node",
+            "{id? (a mind map node; default the selected or edited one), data (base64) | path | image (the hash of an image already in the file)} → {id, image (the picture's layer), hash, width, height}  the node shows the picture above its text, centred, its longest side at most 240 (a smaller one keeps its size), in place of any picture it had; the node grows to hold it and the map lays itself out again",
+            true,
+            mindmap::mind_map_image
+        ),
+        spec!(
+            "board.mindMapRemoveImage",
+            "Remove image from mind map node",
+            "{id? (a mind map node; default the selected or edited one)} → {id, removed (the picture's layer)}  the node is its text alone again and the map lays itself out again",
+            true,
+            mindmap::mind_map_remove_image
         ),
         spec!(
             "board.codeBlock",
@@ -385,6 +406,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "{x, y (its centre on the page), stamp: thumbsUp|heart|plusOne|star|question|check} → {id}  a badge with your name on hover",
             true,
             stamp_cmd
+        ),
+        spec!(
+            "board.fitShape",
+            "Fit to text",
+            "{ids? (shapes with text; default the selection)} → {ids}  a shape made shorter than its text grows to fit it again (downwards, or both ways for round and diamond-like outlines) and goes on growing as it is typed in",
+            true,
+            fit_shapes
         ),
         spec!(
             "board.emote",

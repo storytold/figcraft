@@ -598,6 +598,7 @@ fn a_dropped_file_whose_contents_arrive_later_opens_once_they_do() {
         command: "file.open",
         target: None,
         read: Some(later(&arrived)),
+        opened: None,
     });
     // egui lays a new card out invisibly on its first frame.
     u.frame(vec![]);
@@ -629,6 +630,7 @@ fn a_dropped_file_that_cannot_be_read_says_so_and_opens_nothing() {
         command: "file.open",
         target: None,
         read: Some(later(&arrived)),
+        opened: None,
     });
     for _ in 0..3 {
         u.frame(vec![]);
@@ -922,6 +924,7 @@ fn a_jam_file_is_a_document_open_and_drops_take() {
 /// the `Cmd/Ctrl + ,` shortcut as well as by clicking Preferences in the sidebar.
 #[test]
 fn home_screen_preferences_shortcut_and_sidebar_access() {
+    let _keys = COMMA_KEY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut u = first_run();
     u.app.ui.home = true;
     u.frame(vec![]);
@@ -947,4 +950,96 @@ fn home_screen_preferences_shortcut_and_sidebar_access() {
     let s = shapes(&mut u);
     click(&mut u, text_center(&s, "Preferences"));
     assert!(!u.app.ui.preferences, "Clicking Preferences in sidebar again should close it");
+}
+
+/// Closing the only tab shows the home screen; Shift+Cmd/Ctrl+T there opens its file again, in
+/// front of the home screen.
+#[test]
+fn the_reopen_closed_tab_shortcut_works_on_the_home_screen() {
+    let _keys = COMMA_KEY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = std::env::temp_dir().join(format!("figcraft-home-reopen-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("only.figcraft").to_string_lossy().into_owned();
+    let mut u = Ui::new(Session::new());
+    u.app.run("file.save", json!({"path": path})).unwrap();
+    u.app.run("file.close", json!({})).unwrap();
+    u.frame(vec![]);
+    assert!(u.app.session.docs.is_empty(), "the home screen, nothing open");
+
+    let t = |pressed| Event::Key { key: Key::T, physical_key: None, pressed, repeat: false, modifiers: Modifiers::SHIFT | Modifiers::COMMAND };
+    u.frame(vec![t(true), t(false)]);
+    u.frame(vec![]);
+    let reopened: Vec<_> = u.app.session.docs.iter().map(|d| d.path.clone()).collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(reopened, vec![Some(path)]);
+    assert!(!u.app.ui.home, "the reopened file is in front");
+}
+
+/// The tests that press Cmd/Ctrl+, or Shift+Cmd/Ctrl+T take turns: one of them changes those keys, and
+/// the keys the user chose are the whole app's here, not each test's.
+static COMMA_KEY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Puts the default keys of these commands back when the test ends, a failing one too.
+struct DefaultKeys<'a>(&'a mut Ui, &'static [&'static str]);
+
+impl Drop for DefaultKeys<'_> {
+    fn drop(&mut self) {
+        for id in self.1 {
+            self.0.app.run("pref.shortcut", json!({"id": id, "reset": true}));
+        }
+    }
+}
+
+/// Cmd/Ctrl+, given to Reopen closed tab (taken from Preferences) reopens the closed file on the
+/// home screen too, instead of opening Preferences.
+#[test]
+fn a_key_taken_from_preferences_runs_its_new_command_on_the_home_screen() {
+    let _keys = COMMA_KEY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = std::env::temp_dir().join(format!("figcraft-home-reopen-comma-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("only.figcraft").to_string_lossy().into_owned();
+    let mut u = Ui::new(Session::new());
+    let u = DefaultKeys(&mut u, &["file.reopenClosed", "app.preferences"]);
+    u.0.app.run("pref.shortcut", json!({"id": "file.reopenClosed", "keys": ["Shift+Cmd+T", "Cmd+,"], "replace": true})).unwrap();
+    u.0.app.run("file.save", json!({"path": path})).unwrap();
+    u.0.app.run("file.close", json!({})).unwrap();
+    u.0.frame(vec![]);
+    assert!(u.0.app.session.docs.is_empty(), "the home screen, nothing open");
+
+    let comma = |pressed| Event::Key { key: Key::Comma, physical_key: None, pressed, repeat: false, modifiers: Modifiers::COMMAND };
+    u.0.frame(vec![comma(true), comma(false)]);
+    u.0.frame(vec![]);
+    let reopened: Vec<_> = u.0.app.session.docs.iter().map(|d| d.path.clone()).collect();
+    let preferences = u.0.app.ui.preferences;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(reopened, vec![Some(path)], "the key's new command ran");
+    assert!(!preferences, "Preferences no longer has the key");
+}
+
+/// One press is one step back through the closed tabs, also when egui reruns the frame: with the
+/// last closed file gone, the press only reports it and the file closed before stays closed.
+#[test]
+fn a_discarded_pass_does_not_reopen_a_second_tab_on_the_home_screen() {
+    let _keys = COMMA_KEY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = std::env::temp_dir().join(format!("figcraft-home-reopen-discard-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let first = dir.join("first.figcraft").to_string_lossy().into_owned();
+    let gone = dir.join("gone.figcraft").to_string_lossy().into_owned();
+    let mut u = Ui::new(Session::new());
+    u.app.run("file.save", json!({"path": first})).unwrap();
+    u.app.run("file.new", json!({})).unwrap();
+    u.app.run("file.save", json!({"path": gone})).unwrap();
+    // First, then the one that will be gone: that is the last closed.
+    u.app.run("file.close", json!({"index": 0})).unwrap();
+    u.app.run("file.close", json!({"index": 0})).unwrap();
+    std::fs::remove_file(&gone).unwrap();
+    u.frame(vec![]);
+    assert!(u.app.session.docs.is_empty(), "the home screen, nothing open");
+
+    let t = |pressed| Event::Key { key: Key::T, physical_key: None, pressed, repeat: false, modifiers: Modifiers::SHIFT | Modifiers::COMMAND };
+    u.frame_raw_with_discard(egui::RawInput { events: vec![t(true), t(false)], ..Default::default() });
+    u.frame(vec![]);
+    let opened = u.app.session.docs.len();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(opened, 0, "the missing file is reported; the one closed before it waits for the next press");
 }

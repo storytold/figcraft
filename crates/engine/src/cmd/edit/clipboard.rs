@@ -48,9 +48,12 @@ fn copied(doc: &Document, ids: &[NodeId]) -> Copied {
     let ids = z_sorted(doc, &roots(doc, ids));
     let mut nodes = Vec::new();
     let mut images = BTreeMap::new();
+    // A mind map layer hidden only by a fold is copied shown: a fold pasted with it hides it again.
+    let away = crate::board::hidden_by_fold(doc);
     for i in &ids {
         let world = doc.world_transform(*i);
         let mut sub: Vec<Node> = doc.subtree(*i).into_iter().filter_map(|x| doc.node(x).cloned()).collect();
+        sub.iter_mut().filter(|n| away.contains(&n.id)).for_each(|n| n.visible = true);
         // Store the root's transform in page space so pastes land where it was.
         if let Some(r) = sub.first_mut() {
             r.transform = world;

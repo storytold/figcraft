@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use super::builder::{builder_overlay, hatched, region_hatch};
-use super::grid_clip::{ClipArea, band_mesh};
+use super::grid_clip::{ClipArea, area, band_mesh};
 use super::outline::{TextOnScreen, draw_outline, node_quad, outline_colour, outline_shapes, quad, slot_badges, stroke, swap_highlight};
-use super::rulers::{boards, fmt, grid_layers, rulers};
+use super::rulers::{boards, fmt, rulers};
 use super::{
     Align2, COMPONENT, Color32, CornerRadius, Document, FigApp, NodeId, NodeKind, Point, Pos2, Rect, Shape, Stroke, StrokeKind, Tokens, ToolId,
     doc_c32, pos2, selection_box, selection_frame, semibold, tr, vec2,
@@ -24,14 +24,14 @@ pub(super) fn overlays(app: &FigApp, painter: &egui::Painter, t: &Tokens) -> Vec
     if view.pixel_grid_shown() {
         pixel_grid(app, painter);
     }
-    // Layout grids of every frame that shows, nested ones too; the focus view's of its frame.
+    // Frame labels for top-level frames (also those in sections), layout grids for them and the
+    // frames nested inside; the focus view shows only its frame.
     let focus = ds.focused();
+    let shown = boards(&doc, page).into_iter().filter(|c| focus.is_none_or(|f| f == *c)).collect::<Vec<_>>();
     if view.layout_grids {
-        all_layout_grids(app, painter, &doc, focus.unwrap_or(page), zoom);
+        all_layout_grids(app, painter, &doc, &shown, zoom);
     }
-    // Frame labels for top-level frames (also those in sections); the focus view labels only its
-    // frame.
-    for c in boards(&doc, page).iter().filter(|c| focus.is_none_or(|f| f == **c)) {
+    for c in &shown {
         let Some(n) = doc.node(*c) else { continue };
         let Some(b) = doc.world_bounds(*c) else { continue };
         // Off-screen frames draw no label (labels sit just outside the frame).
@@ -201,34 +201,68 @@ fn pixel_grid(app: &FigApp, painter: &egui::Painter) {
     }
 }
 
-/// The layout grids of `root` and of every frame under it that shows ([`grid_layers`]), nested
-/// ones included, each cut to the outlines of the frames that clip it (rounded corners and all);
-/// off-screen and rotated frames draw none.
-fn all_layout_grids(app: &FigApp, painter: &egui::Painter, doc: &Document, root: NodeId, zoom: f64) {
-    let screen = |r: figcraft_geom::Rect| Rect::from_two_pos(app.to_screen(r.x0, r.y0), app.to_screen(r.x1, r.y1));
-    // Outlines are followed to within a quarter of a screen point.
-    let tolerance = if zoom.is_finite() && zoom > 0.0 { (0.25 / zoom).max(1e-6) } else { 0.25 };
-    for (c, clip) in grid_layers(doc, root) {
-        let (Some(n), Some(b)) = (doc.node(c), doc.world_bounds(c)) else { continue };
-        if !screen(b).intersects(app.canvas.rect) || !figcraft_layout::grids_shown(doc, c) {
+/// The layers whose layout grids draw: those of `boards` with grids and every visible layer with
+/// grids inside them, nested at any depth, parents before their children so a child's grid draws
+/// over its parent's. A section's children are boards of their own, so a section isn't entered;
+/// a hidden layer hides its whole branch.
+pub(crate) fn grid_frames(doc: &Document, boards: &[NodeId]) -> Vec<NodeId> {
+    let mut out = Vec::new();
+    let mut stack: Vec<(NodeId, usize)> = boards.iter().rev().map(|b| (*b, 0)).collect();
+    while let Some((id, depth)) = stack.pop() {
+        let Some(n) = doc.node(id) else { continue };
+        if !n.visible {
             continue;
         }
-        let areas: Vec<ClipArea> = match clip {
-            Some(_) => doc
-                .ancestors(c)
-                .into_iter()
-                .filter_map(|a| doc.node(a))
-                .filter(|a| a.clip && a.kind.is_frame_like())
-                .filter_map(|a| {
-                    let mut p = figcraft_doc::geometry::shape_path(a)?;
-                    p.apply_affine(doc.world_transform(a.id));
-                    Some(ClipArea::of(&p, tolerance))
-                })
-                .collect(),
-            None => Vec::new(),
-        };
-        layout_grids(app, painter, doc, c, n, &areas);
+        if !n.grids.is_empty() {
+            out.push(id);
+        }
+        if !matches!(n.kind, NodeKind::Section { .. }) && depth < 256 {
+            stack.extend(n.children.iter().rev().map(|c| (*c, depth + 1)));
+        }
     }
+    out
+}
+
+/// The layout grids of every visible frame in `boards`, nested ones too (#3259), each cut to the
+/// outlines of the frames that clip it (rounded corners and all); off-screen frames, frames
+/// turned off 0° and frames clipped away entirely draw none.
+fn all_layout_grids(app: &FigApp, painter: &egui::Painter, doc: &Document, boards: &[NodeId], zoom: f64) {
+    // Outlines are followed to within a quarter of a screen point.
+    let tolerance = if zoom.is_finite() && zoom > 0.0 { (0.25 / zoom).max(1e-6) } else { 0.25 };
+    for c in grid_frames(doc, boards) {
+        let Some(n) = doc.node(c) else { continue };
+        let Some(b) = doc.world_bounds(c) else { continue };
+        let on_screen = Rect::from_two_pos(app.to_screen(b.x0, b.y0), app.to_screen(b.x1, b.y1));
+        if !on_screen.intersects(app.canvas.rect) || !figcraft_layout::grids_shown(doc, c) {
+            continue;
+        }
+        if let Some(areas) = clip_areas(doc, c, tolerance) {
+            layout_grids(app, painter, doc, c, n, &areas);
+        }
+    }
+}
+
+/// The outlines of the frames above layer `c` that clip its content and cut into its box (one
+/// that holds the box whole changes nothing and is left out); `None` when one leaves it nothing.
+fn clip_areas(doc: &Document, c: NodeId, tolerance: f64) -> Option<Vec<ClipArea>> {
+    let n = doc.node(c)?;
+    let w = doc.world_transform(c);
+    let quad: Vec<Point> = [(0.0, 0.0), (n.width, 0.0), (n.width, n.height), (0.0, n.height)].iter().map(|(x, y)| w * Point::new(*x, *y)).collect();
+    let whole = area(&quad);
+    let mut out = Vec::new();
+    for a in doc.ancestors(c).into_iter().filter_map(|a| doc.node(a)).filter(|a| a.clip && a.kind.is_frame_like()) {
+        let Some(mut p) = figcraft_doc::geometry::shape_path(a) else { continue };
+        p.apply_affine(doc.world_transform(a.id));
+        let outline = ClipArea::of(&p, tolerance);
+        let kept: f64 = outline.polygon(&quad).iter().map(|q| area(q)).sum();
+        if whole > 0.0 && kept <= 0.0 {
+            return None;
+        }
+        if kept < whole * (1.0 - 1e-9) {
+            out.push(outline);
+        }
+    }
+    Some(out)
 }
 
 /// The layout grids of frame `c` (`n`), cut to every area in `clip`.

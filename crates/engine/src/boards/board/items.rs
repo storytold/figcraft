@@ -147,7 +147,7 @@ pub(super) fn next_sticky(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(BoardItem::CodeBlock { language }) = n.board {
         return super::code::next_block(s, from, language, p);
     }
-    if n.board == Some(BoardItem::MindNode) {
+    if matches!(n.board, Some(BoardItem::MindNode { .. })) {
         // A mind map node gets its next sibling (#2226), as a shape gets the next shape joined to it.
         return super::mindmap::mind_map_add(s, &json!({"id": from, "relation": "sibling", "edit": boolean(p, "edit").unwrap_or(false)}));
     }
@@ -214,7 +214,7 @@ pub(super) fn add_connected(s: &mut Session, p: &Value) -> Result<Value> {
     let n = doc.get(from)?;
     let source = match &n.board {
         Some(BoardItem::Sticky { .. }) => None,
-        Some(BoardItem::Shape { shape }) => Some(*shape),
+        Some(BoardItem::Shape { shape, .. }) => Some(*shape),
         _ => return Err(bad(cmd, "that isn't a sticky or a shape")),
     };
     // The next one is of the same kind unless another is asked for (the picker on a drop, #1919).
@@ -308,7 +308,7 @@ fn make_shape(
             cross_align: CrossAlign::Center,
             ..AutoLayout::default()
         });
-        n.board = Some(BoardItem::Shape { shape });
+        n.board = Some(BoardItem::Shape { shape, fit: Default::default() });
     })?;
     add(doc, id, NodeKind::Vector { network: VectorNetwork::from_path(&shape.path(w, h)).into() }, "Outline", (0.0, 0.0), size, |n| {
         n.fills = vec![Paint::solid(color)];

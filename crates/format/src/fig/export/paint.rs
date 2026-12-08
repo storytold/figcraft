@@ -191,8 +191,9 @@ impl<'d> Exporter<'d> {
         }
     }
 
-    /// Effect `index` of a layer, with the variables `bound` to its fields.
-    pub(super) fn effect(&mut self, x: &figcraft_doc::Effect, index: usize, bound: &Bound) -> Kv<'static> {
+    /// Effect `index` of a layer, with the variables `bound` to its fields; `None` (with a
+    /// warning) for an effect the format can't hold.
+    pub(super) fn effect(&mut self, x: &figcraft_doc::Effect, index: usize, bound: &Bound) -> Option<Kv<'static>> {
         let mut f: Fields = vec![("visible", b(x.visible))];
         let vars = [
             ("color", "colorVar"),
@@ -277,7 +278,11 @@ impl<'d> Exporter<'d> {
                 }
                 f.extend(glass);
             }
+            EffectKind::Shader(_) => {
+                self.warn("shader effects are left out: the format has none");
+                return None;
+            }
         }
-        o(f)
+        Some(o(f))
     }
 }

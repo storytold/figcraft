@@ -479,6 +479,11 @@ pub fn properties_with(doc: &Document, id: NodeId, fmt: ColorFormat) -> Vec<Sect
                     pct(g.splay)
                 ),
             ),
+            EffectKind::Shader(s) => prop(
+                "Shader",
+                format!("{} {} {}° {} {}", s.pattern.label(), num(s.scale), num(s.angle), color_text(s.color), color_text(s.secondary)),
+            )
+            .color(s.color),
         })
         .collect();
     if !effects.is_empty() {

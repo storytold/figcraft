@@ -45,8 +45,13 @@ pub enum BoardItem {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         author: String,
     },
-    /// A shape with text: a frame holding the outline (a vector) and a centred text.
-    Shape { shape: BoardShape },
+    /// A shape with text: a frame holding the outline (a vector) and a centred text. It grows
+    /// taller to fit its text and shrinks back, never below the height it was last given ([`ShapeFit`]).
+    Shape {
+        shape: BoardShape,
+        #[serde(default, skip_serializing_if = "ShapeFit::is_unset")]
+        fit: ShapeFit,
+    },
     /// A line between two objects or points (a vector, re-routed when they move).
     Connector(Connector),
     /// The label in the middle of connector `connector` (a frame holding its text).
@@ -65,8 +70,15 @@ pub enum BoardItem {
     /// rectangles laid over it).
     Table,
     /// A mind map's node: a frame hugging its text, with no outline. What it hangs from is the
-    /// branch (a connector with `branch`) arriving at it.
-    MindNode,
+    /// branch (a connector with `branch`) arriving at it. `folded`: the branches leaving it and
+    /// every node under them are hidden, and the map is laid out without them. `kept_hidden`: the
+    /// layers under it a fold hides that were hidden by hand, so they stay hidden when it unfolds.
+    MindNode {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        folded: bool,
+        #[serde(default, rename = "keptHidden", skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+        kept_hidden: std::collections::BTreeSet<NodeId>,
+    },
     /// A code block: a dark panel holding one monospace text (its first text layer), as wide as
     /// it was made and as tall as its lines. `language` picks the highlighting.
     CodeBlock {
@@ -101,7 +113,7 @@ impl BoardItem {
                 | BoardItem::Label { .. }
                 | BoardItem::Stamp { .. }
                 | BoardItem::Table
-                | BoardItem::MindNode
+                | BoardItem::MindNode { .. }
                 | BoardItem::CodeBlock { .. }
                 | BoardItem::Link { .. }
                 | BoardItem::Tape { .. }
@@ -112,7 +124,7 @@ impl BoardItem {
     pub fn has_text(&self) -> bool {
         matches!(
             self,
-            BoardItem::Sticky { .. } | BoardItem::Shape { .. } | BoardItem::Label { .. } | BoardItem::MindNode | BoardItem::CodeBlock { .. }
+            BoardItem::Sticky { .. } | BoardItem::Shape { .. } | BoardItem::Label { .. } | BoardItem::MindNode { .. } | BoardItem::CodeBlock { .. }
         )
     }
 
@@ -146,6 +158,9 @@ impl BoardItem {
                     *connector = *m;
                 }
             }
+            BoardItem::MindNode { kept_hidden, .. } => {
+                *kept_hidden = kept_hidden.iter().filter_map(|k| map.get(k).copied()).collect();
+            }
             BoardItem::Tape { outline, print, .. } => {
                 for part in [outline, print].into_iter().flatten() {
                     if let Some(m) = map.get(part) {
@@ -166,7 +181,7 @@ impl BoardItem {
             BoardItem::Stamp { .. } => "stamp",
             BoardItem::Ink => "ink",
             BoardItem::Table => "table",
-            BoardItem::MindNode => "mindNode",
+            BoardItem::MindNode { .. } => "mindNode",
             BoardItem::CodeBlock { .. } => "codeBlock",
             BoardItem::Link { .. } => "link",
             BoardItem::Tape { .. } => "tape",
@@ -194,6 +209,42 @@ pub fn board_color(s: &str) -> Option<Color> {
 
 /// The page colour boards start with: a warm light grey the colours stand out on.
 pub const BOARD_PAGE: Color = Color::from_rgb8_const(0xF4, 0xF3, 0xF0);
+
+/// How a shape with text fits its text, kept by the normalize pass. Old files have none: a shape
+/// then takes its height as the one it was given.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShapeFit {
+    /// The height it was last given, as a number of its own (not as "the height it has"), so it
+    /// survives a live session's edits merging another person's height with this item: it is at
+    /// least that tall, growing taller for its text and shrinking back to it, never below.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_height: Option<f64>,
+    /// Where its box was as given (its transform's translation), while it is grown: it shrinks
+    /// back to exactly there, whichever way its outline grows ([`BoardShape::grows_both_ways`]),
+    /// also after its outline changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_at: Option<[f64; 2]>,
+    /// Made shorter than its text by hand: it keeps that height, its text cut off with an
+    /// ellipsis, until it is fitted again (`board.fitShape`) or given another height.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub short: bool,
+    /// Its text was made a truncating box to cut it off ([`ShapeFit::short`]), and grows with its
+    /// lines again once it fits. Text set to truncate otherwise (`textAutoResize`) is left as it is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
+    /// Its height was given on purpose by the edit being normalized (a resize, `node.set`): the
+    /// normalize pass takes it as the height it keeps and clears this. Never saved or sent to a
+    /// live session, so a height arriving from elsewhere is never taken for one given here.
+    #[serde(skip)]
+    pub given: bool,
+}
+
+impl ShapeFit {
+    pub fn is_unset(&self) -> bool {
+        *self == ShapeFit::default()
+    }
+}
 
 /// The outlines shapes with text come in: the basic ones, then arrows and flowchart symbols.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -426,6 +477,15 @@ impl BoardShape {
                 p
             }
         }
+    }
+
+    /// Whether it grows taller to fit its text both ways, its centre staying put (round and
+    /// diamond-like outlines); the others grow downwards, their top staying put.
+    pub fn grows_both_ways(self) -> bool {
+        matches!(
+            self,
+            BoardShape::Ellipse | BoardShape::Diamond | BoardShape::Hexagon | BoardShape::Octagon | BoardShape::SummingJunction | BoardShape::Or
+        )
     }
 
     /// Where the text goes, as insets of the box (top, right, bottom, left, in fractions of its

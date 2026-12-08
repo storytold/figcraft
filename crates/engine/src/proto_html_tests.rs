@@ -437,9 +437,85 @@ fn hidden_sections_hide_their_frames_and_unplayed_link_details_are_reported() {
     assert!(screen(&html, 0).contains("class=\"s start\""), "a flow starting in a hidden section falls back to the first screen");
     assert!(screen(&html, 0).contains("href=\"#s1\""), "the section link opens its frame");
     let warnings = r["warnings"].to_string();
-    for w in ["after its first", "delays", "section"] {
+    for w in ["after its first", "delays"] {
         assert!(warnings.contains(w), "{w}: {warnings}");
     }
+    assert!(!warnings.contains("section"), "section links are played: {warnings}");
+}
+
+#[test]
+fn section_links_reopen_the_screen_shown_last_in_the_section() {
+    let mut s = Session::new();
+    let home = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100, "name": "Home"})));
+    let one = idv(&ex(&mut s, "frame.create", json!({"x": 1000, "y": 0, "width": 100, "height": 100, "name": "One"})));
+    let two = idv(&ex(&mut s, "frame.create", json!({"x": 1200, "y": 0, "width": 100, "height": 100, "name": "Two"})));
+    let section = idv(&ex(&mut s, "node.create", json!({"type": "section", "x": 900, "y": -100, "width": 500, "height": 400})));
+    ex(&mut s, "node.reparent", json!({"ids": [one, two], "parent": section}));
+    let link = |s: &mut Session, parent, name: &str, dest| {
+        let id = idv(&ex(s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20, "parent": parent, "name": name})));
+        ex(s, "proto.interaction.add", json!({"id": id, "action": {"type": "navigate", "dest": dest}}));
+    };
+    link(&mut s, home, "To section", section);
+    link(&mut s, home, "To one", one);
+    link(&mut s, one, "Next", two);
+    link(&mut s, two, "Home", home);
+    ex(&mut s, "proto.flow.add", json!({"start": home}));
+
+    let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
+    assert_eq!(r["frames"], 3);
+    assert!(!r["warnings"].to_string().contains("section"), "{}", r["warnings"]);
+    let html = html_of(&r);
+
+    let id = |name: &str| format!("s{}", (0..3).find(|i| screen(&html, *i).contains(&format!("aria-label=\"{name}\""))).unwrap());
+    let (h, o, t) = (id("Home"), id("One"), id("Two"));
+
+    // Played: the section opens its first frame, then the one shown last in it; a link to one of
+    // the section's frames still opens that frame.
+    let scenario = format!(
+        "tap('{h}', 'To section'); step(10, 'first'); tap('{o}', 'Next'); step(20, 'second'); tap('{t}', 'Home'); step(30, 'home'); \
+         tap('{h}', 'To section'); step(40, 'again'); tap('{t}', 'Home'); step(50, 'homeAgain'); tap('{h}', 'To one'); step(60, 'toOne');"
+    );
+    let Some(r) = play(&html, &scenario) else { return };
+    for (step, shown) in [("first", &o), ("second", &t), ("home", &h), ("again", &t), ("homeAgain", &h), ("toOne", &o)] {
+        assert_eq!(r[step]["hash"], format!("#{shown}"), "{step}: {r}");
+    }
+}
+
+#[test]
+fn hovering_over_a_section_link_shows_the_screen_shown_last_in_it() {
+    let mut s = Session::new();
+    let home = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100, "name": "Home"})));
+    let one = idv(&ex(&mut s, "frame.create", json!({"x": 1000, "y": 0, "width": 100, "height": 100, "name": "One"})));
+    let two = idv(&ex(&mut s, "frame.create", json!({"x": 1200, "y": 0, "width": 100, "height": 100, "name": "Two"})));
+    let section = idv(&ex(&mut s, "node.create", json!({"type": "section", "x": 900, "y": -100, "width": 500, "height": 400})));
+    ex(&mut s, "node.reparent", json!({"ids": [one, two], "parent": section}));
+    let link = |s: &mut Session, parent, (x, y): (i64, i64), name: &str, trigger: &str, dest| {
+        let id = idv(&ex(s, "shape.rectangle", json!({"x": x, "y": y, "width": 20, "height": 20, "parent": parent, "name": name})));
+        ex(s, "proto.interaction.add", json!({"id": id, "trigger": {"type": trigger}, "action": {"type": "navigate", "dest": dest}}));
+    };
+    link(&mut s, home, (0, 0), "To section", "onClick", section);
+    link(&mut s, home, (50, 0), "Peek two", "onHover", two);
+    link(&mut s, home, (50, 50), "Peek section", "onHover", section);
+    link(&mut s, two, (0, 0), "Home", "onClick", home);
+    ex(&mut s, "proto.flow.add", json!({"start": home}));
+
+    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+    let id = |name: &str| format!("s{}", (0..3).find(|i| screen(&html, *i).contains(&format!("aria-label=\"{name}\""))).unwrap());
+    let (h, t) = (id("Home"), id("Two"));
+    assert!(screen(&html, h[1..].parse().unwrap()).contains("data-hover-g=\"0\""), "the hover link names its section");
+
+    // A screen a hover shows counts as shown in its section, as in the player; a hover to the
+    // section then shows the screen shown last in it, not its first.
+    let scenario = format!(
+        "point('{h}', 'Peek two'); step(10, 'peek'); point(); step(20, 'left'); tap('{h}', 'To section'); step(30, 'section'); \
+         tap('{t}', 'Home'); step(40, 'home'); point('{h}', 'Peek section'); step(50, 'hover');"
+    );
+    let Some(r) = play(&html, &scenario) else { return };
+    assert_eq!(r["peek"]["hover"], t, "{r}");
+    assert_eq!(r["left"]["hover"], Value::Null, "{r}");
+    assert_eq!(r["section"]["hash"], format!("#{t}"), "the hover screen is the section's last shown: {r}");
+    assert_eq!(r["home"]["hash"], format!("#{h}"), "{r}");
+    assert_eq!(r["hover"]["hover"], t, "hovering the section link shows its last shown screen: {r}");
 }
 
 /// A 100 by 100 frame whose content reaches 300 down, with a link at the bottom and a fixed header.
@@ -608,7 +684,8 @@ fn after_delays_follow_their_link_once_the_screen_has_shown() {
 /// timers past the browser's limit fire at once, hash changes arrive as tasks after the timers
 /// already due, and a new tab opened without a click is blocked. A test's scenario follows it:
 /// `step(ms, name)` runs the clock to `ms` and notes what shows as `name`, `tap(screen, layer)`
-/// clicks a layer's link, `away(ms)` leaves the page until `ms` and comes back to it. `played`
+/// clicks a layer's link, `point(screen, layer)` moves the mouse onto it (`point()` out of the
+/// window) and `hover` notes the hover screen shown, `away(ms)` leaves the page until `ms` and comes back to it. `played`
 /// lists the transition classes that played (only with `MOTION`).
 const PAGE_HARNESS: &str = r##"
 const fs = require('fs');
@@ -617,7 +694,7 @@ let now = 0, seq = 0, timers = [];
 const setTimeout = (f, d) => { d = +d; if (!(d <= 2147483647)) d = 1; const id = ++seq; timers.push({ id, at: now + Math.max(d, 0), f }); return id; };
 const clearTimeout = id => { timers = timers.filter(x => x.id !== id); };
 const advance = to => { for (;;) { timers.sort((a, b) => a.at - b.at || a.id - b.id); const n = timers[0]; if (!n || n.at > to) break; timers.shift(); now = n.at; n.f(); } now = to; };
-const hashListeners = [], clicks = [], visits = [], opened = [], played = [];
+const hashListeners = [], clicks = [], moves = [], visits = [], opened = [], played = [];
 let entries = [{ hash: '', state: null }], idx = 0;
 const hashchange = () => setTimeout(() => hashListeners.forEach(f => f()), 0);
 const location = {
@@ -637,18 +714,25 @@ const history = {
   },
 };
 const sections = [];
-for (const m of html.matchAll(/<section id="(s\d+)" class="([^"]*)"[^>]*>([\s\S]*?)<\/section>/g)) {
+for (const m of html.matchAll(/<section id="(s\d+)" class="([^"]*)"(?: data-g="([^"]*)")?[^>]*>([\s\S]*?)<\/section>/g)) {
+  const cls = new Set(m[2].split(' '));
   const s = {
-    id: m[1], classList: { contains: c => m[2].split(' ').includes(c), add() {}, remove() {} }, anchors: [],
-    getBoundingClientRect: () => ({ top: 0, right: 0, bottom: 0, left: 0 }), style: { setProperty() {}, removeProperty() {} }, querySelector: () => ({}),
+    id: m[1], classList: { contains: c => cls.has(c), add: c => cls.add(c), remove: c => cls.delete(c) }, anchors: [], dataset: { g: m[3] },
+    // Each screen fills a 100 by 100 window.
+    getBoundingClientRect: () => ({ top: 0, right: 100, bottom: 100, left: 0 }), style: { setProperty() {}, removeProperty() {} },
+    querySelector: sel => (sel === '.v' ? null : {}),
   };
-  for (const am of m[3].matchAll(/<a ([^>]*)>([^<]*)<\/a>/g)) {
+  for (const am of m[4].matchAll(/<a ([^>]*)>([^<]*)<\/a>/g)) {
     const at = {};
     for (const x of am[1].matchAll(/([\w-]+)(?:="([^"]*)")?/g)) at[x[1]] = x[2] ?? '';
     const href = at.href || '';
+    const pc = n => +((at.style || '').match(new RegExp(n + ':([\\d.]+)%')) || [0, 0])[1];
+    const dataset = {};
+    for (const k in at) if (k.startsWith('data-')) dataset[k.slice(5).replace(/-(\w)/g, (_, c) => c.toUpperCase())] = at[k];
     const a = {
+      getBoundingClientRect: () => ({ left: pc('left'), top: pc('top'), right: pc('left') + pc('width'), bottom: pc('top') + pc('height') }),
       text: am[2], label: at['aria-label'], href: href.startsWith('#') ? 'file:///p.html' + href : href, hash: href.startsWith('#') ? href : '',
-      target: at.target || '', hidden: 'hidden' in at, className: '', dataset: { after: at['data-after'], t: at['data-t'], r: at['data-r'] },
+      target: at.target || '', hidden: 'hidden' in at, className: '', dataset,
       matches: sel => sel === '[href^="#s"]' && href.startsWith('#s'), closest: () => a,
       click() {
         let prevented = false;
@@ -660,18 +744,20 @@ for (const m of html.matchAll(/<section id="(s\d+)" class="([^"]*)"[^>]*>([\s\S]
     };
     s.anchors.push(a);
   }
-  s.querySelectorAll = sel => (sel === 'a[data-after]' ? s.anchors.filter(a => a.dataset.after !== undefined) : []);
+  s.querySelectorAll = sel =>
+    sel === 'a[data-after]' ? s.anchors.filter(a => a.dataset.after !== undefined) : sel === 'a:not([data-after])' ? s.anchors.filter(a => a.dataset.after === undefined) : [];
   sections.push(s);
 }
 const all = () => sections.flatMap(s => s.anchors);
 const document = {
-  // No pointer here: only clicks reach the page.
-  addEventListener: (k, f) => { if (k === 'click') clicks.push(f); },
+  addEventListener: (k, f) => { if (k === 'click') clicks.push(f); else if (k === 'pointermove') moves.push(f); },
   documentElement: { addEventListener() {} },
   getElementById: id => sections.find(s => s.id === id) || null,
   querySelector: sel =>
-    sel === '.start' ? sections.find(s => s.classList.contains('start')) : sel === '.s:target' ? sections.find(s => '#' + s.id === location.hash) || null : null,
-  body: { classList: { add: c => played.push(c), remove() {} }, offsetWidth: 0 },
+    sel === '.start' ? sections.find(s => s.classList.contains('start')) : sel === '.s:target' ? sections.find(s => '#' + s.id === location.hash) || null
+    : sections.find(s => '#' + s.id === sel) || null,
+  // `h` marks a hover screen, no transition.
+  body: { classList: { add: c => { if (c !== 'h') played.push(c); }, remove() {} }, offsetWidth: 0 },
   querySelectorAll: sel => (sel === '.late' ? all().filter(a => a.className === 'late') : []),
 };
 const open = u => { opened.push(u); return null; };
@@ -685,9 +771,14 @@ const getComputedStyle = () => ({ transitionDuration: '0.3s' });
 new Function('document', 'location', 'history', 'performance', 'setTimeout', 'clearTimeout', 'open', 'addEventListener', 'matchMedia', 'getComputedStyle', html.slice(a, html.indexOf('</' + 'script>', a)))(
   document, location, history, performance, setTimeout, clearTimeout, open, addEventListener, matchMedia, getComputedStyle);
 const out = {};
-const snap = k => { out[k] = { hash: location.hash, visits: visits.slice(), played: played.slice(), opened: opened.slice(), shown: all().filter(a => !a.hidden && a.className === 'late').map(a => a.text) }; };
+const snap = k => { out[k] = { hash: location.hash, hover: (sections.find(s => s.classList.contains('hov')) || {}).id ?? null, visits: visits.slice(), played: played.slice(), opened: opened.slice(), shown: all().filter(a => !a.hidden && a.className === 'late').map(a => a.text) }; };
 const step = (to, k) => { advance(to); snap(k); };
 const tap = (id, label) => { sections.find(s => s.id === id).anchors.find(a => a.label === label).click(); };
+// The mouse moves to the middle of a layer's hotspot, or out of the window without `id`.
+const point = (id, label) => {
+  const r = id ? sections.find(s => s.id === id).anchors.find(a => a.label === label).getBoundingClientRect() : { left: -10, right: -10, top: -10, bottom: -10 };
+  moves.forEach(f => f({ pointerType: 'mouse', clientX: (r.left + r.right) / 2, clientY: (r.top + r.bottom) / 2 }));
+};
 // The tab leaves for another page until `to`, then the browser brings this one back from its
 // cache: the page's timers stand still meanwhile, and those still set run on return.
 const away = to => { pageListeners.pagehide.forEach(f => f({ persisted: true })); out.timersWhileAway = timers.length; now = to; pageListeners.pageshow.forEach(f => f({ persisted: true })); };

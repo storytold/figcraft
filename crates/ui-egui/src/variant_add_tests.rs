@@ -29,7 +29,7 @@ fn icons() -> (Ui, Vec<NodeId>) {
 }
 
 /// The middle of each accessible node with `role` whose label (or value) is `text`.
-fn find(u: &mut Ui, role: Role, text: &str) -> Vec<Pos2> {
+pub(crate) fn find(u: &mut Ui, role: Role, text: &str) -> Vec<Pos2> {
     let out = u.frame_output(vec![]);
     let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
     nodes

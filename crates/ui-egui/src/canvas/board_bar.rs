@@ -187,7 +187,7 @@ fn has(app: &FigApp) -> Option<Has> {
                 h.sticky.get_or_insert(size);
             }
             Some(BoardItem::Ink) => h.color = true,
-            Some(BoardItem::Shape { shape }) => {
+            Some(BoardItem::Shape { shape, .. }) => {
                 h.color = true;
                 h.text = true;
                 h.shape = Some(*shape);
@@ -208,7 +208,7 @@ fn has(app: &FigApp) -> Option<Has> {
                 line.branch &= c.branch;
                 line.ids.push(n.id);
             }
-            Some(BoardItem::MindNode) => {
+            Some(BoardItem::MindNode { .. }) => {
                 // A node's text takes the board colours as its colour.
                 h.color = true;
                 h.text = true;
@@ -597,8 +597,33 @@ fn mind_part(app: &mut FigApp, ui: &mut Ui, sides: MindSides, at: Pos2, t: &Toke
             app.run("view.design", json!({}));
             ui.close();
         }
+        mind_image_items(app, ui);
     });
     divider(at.x + MIND_W)
+}
+
+/// The layout menu's picture entries for the selected mind map node: a picture from a file above
+/// its text (`board.mindMapImage`, in place of the one it has), and Remove image when it has one.
+fn mind_image_items(app: &mut FigApp, ui: &mut Ui) {
+    let Some(node) = figcraft_engine::board::mind_node_target(&app.session) else { return };
+    let has = app.session.doc().is_ok_and(|d| figcraft_engine::board::mind_has_image(d, node));
+    ui.separator();
+    if crate::right::menu_check(ui, false, tr("Image…"), "") {
+        app.pick_file(tr("Choose image"), &crate::colorpicker::IMAGE_FILES, true, move |app, file| {
+            let mut params = json!({"id": node});
+            for key in ["path", "data"] {
+                if let Some(v) = file.get(key) {
+                    params[key] = v.clone();
+                }
+            }
+            app.run("board.mindMapImage", params);
+        });
+        ui.close();
+    }
+    if has && crate::right::menu_check(ui, false, tr("Remove image"), "") {
+        app.run("board.mindMapRemoveImage", json!({"id": node}));
+        ui.close();
+    }
 }
 
 /// A menu button of the bar at `at` (its left edge and middle) and that wide, named `tip` on hover

@@ -822,14 +822,14 @@ impl<'a> Ctx<'a> {
                 let author = text(b, "author").unwrap_or("").trim();
                 Some(figcraft_doc::BoardItem::Sticky { author: author.chars().filter(|c| !c.is_control()).take(64).collect() })
             }
-            Some("shape") if frame => {
-                text(b, "shape").and_then(figcraft_doc::BoardShape::from_id).map(|shape| figcraft_doc::BoardItem::Shape { shape })
-            }
+            Some("shape") if frame => text(b, "shape")
+                .and_then(figcraft_doc::BoardShape::from_id)
+                .map(|shape| figcraft_doc::BoardItem::Shape { shape, fit: Default::default() }),
             Some("codeBlock") if frame => {
                 text(b, "language").and_then(figcraft_doc::CodeLanguage::from_id).map(|language| figcraft_doc::BoardItem::CodeBlock { language })
             }
             Some("table") if frame => Some(figcraft_doc::BoardItem::Table),
-            Some("mindNode") if frame => Some(figcraft_doc::BoardItem::MindNode),
+            Some("mindNode") if frame => Some(figcraft_doc::BoardItem::MindNode { folded: false, kept_hidden: Default::default() }),
             _ => None,
         };
         match item {

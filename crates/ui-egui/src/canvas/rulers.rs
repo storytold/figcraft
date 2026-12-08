@@ -2,7 +2,7 @@ use super::outline::stroke;
 use super::overlays::accent;
 use super::{Align2, Color32, CornerRadius, Document, FigApp, NodeId, NodeKind, Pos2, Rect, Tokens, pos2, regular, semibold, tr, vec2};
 
-/// The layers that get canvas labels, in z-order: the page's visible top-level
+/// The layers that get canvas labels and layout grids, in z-order: the page's visible top-level
 /// layers and, inside sections whose contents show, their visible children (sections nest). A
 /// section comes after its children, so its title pill draws over (and takes clicks from) the
 /// labels of frames near its top-left (#1150).
@@ -23,47 +23,6 @@ pub(super) fn boards(doc: &Document, page: NodeId) -> Vec<NodeId> {
     let mut out = Vec::new();
     walk(doc, page, 0, &mut out);
     out
-}
-
-/// The layers that draw layout grids, parents before their children: `root` and every layer
-/// under it that has grids and shows (it and its containers visible, not in a section whose
-/// contents are hidden), at any depth, so a frame nested in another shows its grids too. Each
-/// comes with the page area its clipping frames leave it (`None`: unclipped), the box around each
-/// such frame, which drawing then cuts to their outlines; a layer clipped away entirely is left out.
-pub(super) fn grid_layers(doc: &Document, root: NodeId) -> Vec<(NodeId, Option<figcraft_geom::Rect>)> {
-    let clip_of = |clip: Option<figcraft_geom::Rect>, n: &figcraft_doc::Node| {
-        if n.clip
-            && n.kind.is_frame_like()
-            && let Some(b) = doc.world_bounds(n.id)
-        {
-            Some(clip.map_or(b, |c| c.intersect(b)))
-        } else {
-            clip
-        }
-    };
-    let outer = doc.ancestors(root).iter().rev().filter_map(|a| doc.node(*a)).fold(None, clip_of);
-    let mut out = Vec::new();
-    let mut stack = vec![(root, outer)];
-    while let Some((id, clip)) = stack.pop() {
-        let Some(n) = doc.node(id) else { continue };
-        if !n.visible || clip.is_some_and(|c| c.width() <= 0.0 || c.height() <= 0.0) {
-            continue;
-        }
-        if !n.grids.is_empty() && clip.is_none_or(|c| doc.world_bounds(id).is_some_and(|b| shows_in(b, c))) {
-            out.push((id, clip));
-        }
-        if !matches!(n.kind, NodeKind::Section { contents_hidden: true }) {
-            let inner = clip_of(clip, n);
-            stack.extend(n.children.iter().rev().map(|c| (*c, inner)));
-        }
-    }
-    out
-}
-
-/// Whether box `b` shows any area through clip `c`.
-fn shows_in(b: figcraft_geom::Rect, c: figcraft_geom::Rect) -> bool {
-    let i = b.intersect(c);
-    i.width() > 0.0 && i.height() > 0.0
 }
 
 /// A frame's or section's handoff status as its badge says it, with the badge colour ("Changed"

@@ -176,6 +176,7 @@ pub static KEYS: &[Binding] = &[
     k(Essential, "file.saveAs", &["Shift+Cmd+S"]).both(),
     k(Essential, "file.saveVersion", &["Alt+Cmd+S"]),
     k(Essential, "file.close", &["Cmd+W"]),
+    k(Essential, "file.reopenClosed", &["Shift+Cmd+T"]),
     k(Essential, "edit.findReplace", &["Cmd+F"]),
     // In a live session.
     k(Essential, "collab.cursorChat", &["/"]),

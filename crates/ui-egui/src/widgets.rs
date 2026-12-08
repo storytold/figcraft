@@ -177,6 +177,128 @@ pub fn scrubbed(from: f64, amount: f64, quantum: f64) -> f64 {
     if quantum > 0.0 && quantum.is_finite() { stepped(from, (amount / quantum).round(), quantum) } else { from }
 }
 
+/// How near an edge of the screen (points) the pointer is wrapped to the opposite one while
+/// scrubbing, and how far inside that edge it lands (so it isn't at the edge again at once).
+const WRAP_EDGE: f32 = 2.0;
+const WRAP_LAND: f32 = 6.0;
+/// How long (seconds) a jump of the pointer the scrub asked for may take to land: one that hasn't
+/// by then (the platform didn't move the pointer) is given up, and the scrub may ask again.
+pub(crate) const WRAP_WAIT: f64 = 0.5;
+/// How near where a jump sent it (points) a pointer that left the window has to come back for the
+/// jump to have landed: a hand's move in the frame it lands, no more.
+pub(crate) const WRAP_NEAR: f32 = 16.0;
+
+/// Where the screens there are, for the scrubs of the frame to wrap the pointer on, are kept.
+fn screens_id() -> Id {
+    Id::unique("scrub_wrap_screens")
+}
+
+/// The screens there are for the scrubs to wrap the pointer on (desktop), from `screens`
+/// (`[x, y, width, height]`, as the app looks them up: in the main window's points); with none
+/// (the browser, headless) nothing wraps. Kept in pixels, so each window measures them with its
+/// own scale (a window on a screen of another scale than the main one's). Only the main window's
+/// frame sets them, and only as a new list comes (the app looks the screens up in that same frame,
+/// with the main window's scale then): a list kept from an earlier look-up keeps the pixels it was
+/// measured in, though the main window's scale has changed since.
+pub(crate) fn set_screens(ctx: &egui::Context, screens: &[[f32; 4]]) {
+    if ctx.viewport_id() != egui::ViewportId::ROOT {
+        return;
+    }
+    if ctx.data(|d| d.get_temp::<(Vec<[f32; 4]>, Vec<Rect>)>(screens_id())).is_some_and(|(list, _)| list == screens) {
+        return;
+    }
+    let ppp = ctx.pixels_per_point();
+    let rects: Vec<Rect> = screens
+        .iter()
+        .map(|&[x, y, w, h]| Rect::from_min_size(pos2(x * ppp, y * ppp), vec2(w * ppp, h * ppp)))
+        .filter(|r| r.is_finite() && r.width() > 0.0 && r.height() > 0.0)
+        .collect();
+    ctx.data_mut(|d| d.insert_temp(screens_id(), (screens.to_vec(), rects)));
+}
+
+/// The screens the scrubs wrap the pointer on, in pixels ([`set_screens`]).
+pub(crate) fn screens(ctx: &egui::Context) -> Vec<Rect> {
+    ctx.data(|d| d.get_temp::<(Vec<[f32; 4]>, Vec<Rect>)>(screens_id())).map(|(_, rects)| rects).unwrap_or_default()
+}
+
+/// The screen of `screens` (pixels) that the pointer at `at` (in the window whose inside is
+/// `inner`, both in that window's points at `ppp` pixels a point) is on, in the window's points:
+/// the one it is in, else the one the window's middle is in. None when there is no such screen
+/// (or it is too small to wrap on).
+pub(crate) fn screen_of(screens: &[Rect], ppp: f32, inner: Rect, at: egui::Pos2) -> Option<Rect> {
+    if !(ppp.is_finite() && ppp > 0.0) {
+        return None;
+    }
+    let points = |s: &Rect| Rect::from_min_max(pos2(s.min.x / ppp, s.min.y / ppp), pos2(s.max.x / ppp, s.max.y / ppp));
+    let on = |p: egui::Pos2| screens.iter().map(points).find(|s| s.contains(p));
+    on(at + inner.min.to_vec2())
+        .or_else(|| on(inner.center()))
+        .filter(|s| s.width() > 2.0 * WRAP_LAND && s.height() > 2.0 * WRAP_LAND)
+        .map(|s| s.translate(-inner.min.to_vec2()))
+}
+
+/// Where the pointer at `at`, moving by `dir`, is wrapped to on `screen`: to the opposite side
+/// of each edge it is at and moving towards. None when it is at no such edge.
+pub(crate) fn wrap_target(screen: Rect, at: egui::Pos2, dir: egui::Vec2) -> Option<egui::Pos2> {
+    let axis = |at: f32, dir: f32, min: f32, max: f32| {
+        if dir < 0.0 && at <= min + WRAP_EDGE {
+            max - WRAP_LAND
+        } else if dir > 0.0 && at >= max - WRAP_EDGE {
+            min + WRAP_LAND
+        } else {
+            at
+        }
+    };
+    let to = pos2(axis(at.x, dir.x, screen.min.x, screen.max.x), axis(at.y, dir.y, screen.min.y, screen.max.y));
+    (to != at).then_some(to)
+}
+
+/// A jump of the pointer a scrub asked for: from `from` to `to` (window points), asked at `asked`
+/// (seconds); `gone`: the pointer has left the window since. An axis it has landed on has `from`
+/// equal to `to`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Jump {
+    pub from: egui::Pos2,
+    pub to: egui::Pos2,
+    pub asked: f64,
+    pub gone: bool,
+}
+
+/// A frame of a scrub that asked for `jump`, the pointer now at `at` (None: not in the window),
+/// moved by `delta` (egui's, zero where the move isn't continuous), at `now` (seconds): the move
+/// of the hand, how far the jump moved the pointer on the axes it landed on this frame, and what
+/// of the jump is still to land.
+///
+/// An axis has landed when the pointer is nearer where it was sent than where it was and got
+/// there in one go: this frame's move has the jump in it (more than half of it, which no hand
+/// moves in a frame), or, having left the window (no continuous move to tell by), the pointer is
+/// back right where it was sent (within [`WRAP_NEAR`]) in the frame it comes back, not just on
+/// that side nor there only later. So a hand that
+/// moves back past the middle after a jump that never happened, in the window or out of it and
+/// back, isn't taken for it. The move it lands with is the jump and the hand's (none of the
+/// hand's where egui saw no continuous move). A jump that hasn't landed within [`WRAP_WAIT`] (the
+/// platform didn't move the pointer) is given up, and no move after that is taken for it.
+pub(crate) fn land(jump: Option<Jump>, at: Option<egui::Pos2>, delta: egui::Vec2, now: f64) -> (egui::Vec2, egui::Vec2, Option<Jump>) {
+    let Some(mut jump) = jump.filter(|j| now - j.asked < WRAP_WAIT) else { return (delta, egui::Vec2::ZERO, None) };
+    let (mut hand, mut landed) = (delta, egui::Vec2::ZERO);
+    let Some(at) = at else {
+        jump.gone = true;
+        return (hand, landed, Some(jump));
+    };
+    // Only the frame it comes back in tells by where it is: after that it is the hand's again.
+    let back_there = std::mem::take(&mut jump.gone) && at.distance(jump.to) <= WRAP_NEAR;
+    for a in 0..2 {
+        let j = jump.to[a] - jump.from[a];
+        let in_move = (delta[a] - j).abs() < delta[a].abs();
+        if j != 0.0 && (at[a] - jump.to[a]).abs() < (at[a] - jump.from[a]).abs() && (in_move || back_there) {
+            landed[a] = j;
+            hand[a] = if in_move { delta[a] - j } else { 0.0 };
+            jump.from[a] = jump.to[a];
+        }
+    }
+    (hand, landed, (jump.from != jump.to).then_some(jump))
+}
+
 /// The shared label-scrub gesture, including changing modifier rates and raw edge motion.
 /// Callers supply the hit area and apply live values until the final `Scrub(_, true)`. `fine_on_alt`:
 /// Alt gives tenths (off where Alt is what makes the drag a scrub at all).
@@ -195,21 +317,48 @@ fn scrub_mixed(ui: &Ui, id: Id, response: &Response, value: Option<f64>, step: f
         let began = response.drag_started();
         let (v0, mut amount, last_speed, last_rise, mixed): (f64, f64, &'static str, f64, bool) =
             ui.data(|d| d.get_temp(scrub_id)).filter(|_| !began).unwrap_or((value.unwrap_or(0.0), 0.0, "", 0.0, value.is_none()));
-        let (dx, rise, shift, alt) = ui.input(|i| {
+        // The pointer wrapped to the other side of the screen on the way (desktop): how far it
+        // has been moved by the jumps that landed, and a jump asked for that hasn't yet.
+        let wrap_id = id.with("scrub_wrap");
+        let (mut offset, pending): (egui::Vec2, Option<Jump>) = ui.data(|d| d.get_temp(wrap_id)).filter(|_| !began).unwrap_or_default();
+        let screens = screens(ui.ctx());
+        let (dx, rise, shift, alt, pending, wrap, now) = ui.input(|i| {
             let p = &i.pointer;
+            // The move of the hand this frame: a jump of the pointer to the other side is no move.
+            let (delta, landed, still) = land(pending, p.hover_pos(), p.delta(), i.time);
+            offset += landed;
             // As it begins: all the way from the press (a drag is one only after a few points).
-            let moved = if began { p.hover_pos().zip(p.press_origin()).map_or(0.0, |(at, from)| at.x - from.x) } else { p.delta().x };
+            let moved = if began { p.hover_pos().zip(p.press_origin()).map_or(0.0, |(at, from)| at.x - from.x) } else { delta.x };
             // With the pointer stopped at the edge of the screen (or of a window that fills
             // it) the mouse's own motion goes on, where the platform reports it: the scrub
             // does too. Elsewhere the scrub just stops there.
-            let raw = p.motion().map_or(0.0, |m| m.x / i.pixels_per_point);
+            let raw = p.motion().map_or(egui::Vec2::ZERO, |m| m / i.pixels_per_point);
             let at_edge = moved == 0.0 && p.hover_pos().is_none_or(|at| at.x <= 1.0 || at.x >= i.content_rect().max.x - 1.0);
-            // How far above where the scrub began the pointer is: the speed (`scrub_speed`). Gone
-            // from the window this frame, the pointer's last position still counts (a move and
-            // the leaving in one frame); None once egui has no position for it.
-            let rise = p.hover_pos().or(p.interact_pos()).zip(p.press_origin()).map(|(at, from)| f64::from(from.y - at.y));
-            (f64::from(if at_edge { raw } else { moved }), rise, i.modifiers.shift, i.modifiers.alt && fine_on_alt)
+            let dx = if at_edge { raw.x } else { moved };
+            // How far above where the scrub began the pointer is, as if it had never wrapped: the
+            // speed (`scrub_speed`). Gone from the window this frame, the pointer's last position
+            // still counts (a move and the leaving in one frame); None once egui has no position for it.
+            let rise = p.hover_pos().or(p.interact_pos()).zip(p.press_origin()).map(|(at, from)| f64::from(from.y - (at.y - offset.y)));
+            // On the desktop, a pointer at an edge of the screen it moves towards goes over to the
+            // opposite edge, so the scrub goes on and the pointer stays in sight (the browser
+            // can't move it).
+            let dir = vec2(dx, if delta.y == 0.0 { raw.y } else { delta.y });
+            let wrap = (!cfg!(target_arch = "wasm32") && still.is_none() && !began)
+                .then(|| {
+                    let (inner, at) = (i.viewport().inner_rect?, p.hover_pos()?);
+                    wrap_target(screen_of(&screens, i.pixels_per_point, inner, at)?, at, dir).map(|to| (at, to))
+                })
+                .flatten();
+            (f64::from(dx), rise, i.modifiers.shift, i.modifiers.alt && fine_on_alt, still, wrap, i.time)
         });
+        let pending = match wrap {
+            Some((from, to)) if response.dragged() => {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::CursorPosition(to));
+                Some(Jump { from, to, asked: now, gone: false })
+            }
+            _ => pending,
+        };
+        ui.data_mut(|d| d.insert_temp(wrap_id, (offset, pending)));
         // Gone from the window (egui says so, the button still down), the pointer keeps the speed
         // it had rather than falling back to the usual one.
         let rise = rise.unwrap_or(last_rise);

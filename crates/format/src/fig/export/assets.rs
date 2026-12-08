@@ -212,7 +212,7 @@ impl<'d> Exporter<'d> {
             match &st.kind {
                 StyleKind::Paint { paints } => f.push(("fillPaints", self.paints(paints, true, &none))),
                 StyleKind::Effect { effects } => {
-                    let list = effects.iter().enumerate().map(|(i, x)| self.effect(x, i, &none)).collect();
+                    let list = effects.iter().enumerate().filter_map(|(i, x)| self.effect(x, i, &none)).collect();
                     f.extend([("fillPaints", arr(Vec::new())), ("effects", arr(list))]);
                 }
                 StyleKind::Grid { grids } => {

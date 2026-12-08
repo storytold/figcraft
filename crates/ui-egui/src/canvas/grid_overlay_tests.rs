@@ -9,7 +9,6 @@ use figcraft_engine::Session;
 use serde_json::{Value, json};
 
 use super::overlays::overlays;
-use super::rulers::grid_layers;
 use super::selection_cache_tests::drawn;
 use crate::theme::{Tokens, set_canvas_page};
 use crate::{FigApp, NoServices};
@@ -145,7 +144,6 @@ fn a_clipping_frame_cuts_its_nested_frames_grids_to_its_box() {
 
     app.session.execute("grid.add", &json!({"ids": [outside]})).unwrap();
     assert_eq!(drawn(&app, &ctx), before, "a frame clipped away entirely draws no grids");
-    assert!(grid_layers(&doc(&app), app.session.page().unwrap()).iter().all(|(c, _)| *c != outside));
 
     app.session.execute("grid.add", &json!({"ids": [partly]})).unwrap();
     let all = drawn(&app, &ctx);
@@ -154,9 +152,6 @@ fn a_clipping_frame_cuts_its_nested_frames_grids_to_its_box() {
 
     // The outer frame no longer clips: the nested grids are not cut, and the one outside shows.
     app.session.execute("node.set", &json!({"id": outer, "props": {"clip": false}})).unwrap();
-    let layers = grid_layers(&doc(&app), app.session.page().unwrap());
-    assert!(layers.iter().any(|(c, k)| *c == outside && k.is_none()));
-    assert!(layers.iter().any(|(c, k)| *c == partly && k.is_none()));
     assert!(drawn(&app, &ctx) > all, "the frame outside draws its grids too");
     assert_eq!(drawn_within(&app, &ctx, outer_on_screen), within_before, "nothing is cut to the outer frame");
 }

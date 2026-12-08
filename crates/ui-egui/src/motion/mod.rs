@@ -5,12 +5,14 @@
 
 pub mod clip_popover;
 pub mod easing;
+#[cfg(test)]
+mod fps_tests;
 pub mod inspector;
 pub mod timeline;
 
 use figcraft_doc::NodeId;
 use figcraft_doc::anim::motion::AnimProperty;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 use crate::FigApp;
 
@@ -47,6 +49,8 @@ pub fn set_open(app: &mut FigApp, open: bool) {
     if open == app.ui.motion_open {
         return;
     }
+    // A closed timeline never runs, so it cannot forget the last playback's frames itself.
+    app.ui.motion.fps.reset();
     if open {
         app.ui.motion_right_width = Some(app.ui.right_width);
         app.ui.right_width = inspector::WIDTH;
@@ -202,4 +206,63 @@ pub struct MotionUi {
     pub edit_blocked: bool,
     /// The page evaluated at the playhead and what it was built from.
     pub preview: Option<(Preview, std::sync::Arc<figcraft_doc::Document>)>,
+    /// The frames playback has drawn, for the timeline's frame-rate readout.
+    pub fps: FpsMeter,
+}
+
+/// The frame rate playback actually draws at: the times (on the app's frame clock, seconds) at
+/// which a new canvas image went on screen, over the last [`FpsMeter::WINDOW`]. An image is told
+/// apart by the render request it answers, so UI passes that show the same image (a slow render, or
+/// a pass egui reruns) count once. It only watches the frames playback asks for, so it never asks
+/// for one itself.
+#[derive(Default)]
+pub struct FpsMeter {
+    frames: VecDeque<f64>,
+    /// The render request of the image last seen.
+    seen: Option<u64>,
+    /// When the canvas was last looked at, new image or not: a stall reads from here.
+    now: f64,
+}
+
+impl FpsMeter {
+    /// How far back the rate is averaged (seconds): long enough to read steadily, short enough to
+    /// follow a slowdown within a second.
+    pub const WINDOW: f64 = 1.0;
+
+    /// Notes that the canvas shows the image of render request `seq` at `now`. Another request
+    /// than last time is a new frame; the first one seen (the image playback started from) is
+    /// not. A clock that went back starts the count again.
+    pub fn tick(&mut self, seq: u64, now: f64) {
+        if !now.is_finite() {
+            return;
+        }
+        self.now = now;
+        let Some(last) = self.seen.replace(seq) else { return };
+        if last == seq {
+            return;
+        }
+        if self.frames.back().is_some_and(|&t| now < t) {
+            self.frames.clear();
+        }
+        self.frames.push_back(now);
+        // The last two frames stay however far apart they are, so a slow rate still reads.
+        while self.frames.len() > 2 && self.frames.front().is_some_and(|&t| now - t > Self::WINDOW) {
+            self.frames.pop_front();
+        }
+    }
+
+    /// Frames per second over the window, once two new images have been shown. While no new image
+    /// comes, the rate falls: it is never more than one frame over the time since the last one.
+    pub fn fps(&self) -> Option<f64> {
+        let (first, last) = (*self.frames.front()?, *self.frames.back()?);
+        let span = last - first;
+        let rate = (span > 0.0).then(|| (self.frames.len() - 1) as f64 / span)?;
+        let since = self.now - last;
+        Some(if since > 0.0 { rate.min(1.0 / since) } else { rate })
+    }
+
+    /// Forgets every frame: playback stopped, or Motion opened or closed.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
 }

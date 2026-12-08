@@ -38,9 +38,10 @@ pub trait Services {
     fn deliver_document(&mut self, name: &str, bytes: &[u8], _file: FileSnapshot) -> Delivery {
         if self.download(name, bytes) { Delivery::Saved } else { Delivery::Refused }
     }
-    /// The document file a host page opened, where the app runs inside one (the browser's host
-    /// mode): a Save of that document keeps this name instead of the document's own.
-    fn host_file(&self) -> Option<String> {
+    /// The document file a host page opened as the tab `doc` (a document uid), where the app runs
+    /// inside one (the browser's host mode): a Save of that document keeps this name instead of
+    /// the document's own. Any other tab has none, so it never goes out under the host's file.
+    fn host_file(&self, _doc: u64) -> Option<String> {
         None
     }
     /// A folder to write several files into.

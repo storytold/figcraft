@@ -159,6 +159,9 @@ pub struct Session {
     /// `closed_in_group` so a failed group can bring them back.
     group_depth: usize,
     closed_in_group: Vec<DocState>,
+    /// The files of the tabs closed in this session, the last closed last, for
+    /// `file.reopenClosed` (at most `MAX_CLOSED_TABS`).
+    pub(crate) closed_tabs: Vec<String>,
     /// Recently used colours.
     pub recent_colors: Vec<figcraft_color::Color>,
     /// The last undoable command executed through [`Session::execute`], excluding "Repeat".
@@ -276,6 +279,10 @@ mod board_mindmap_down_tests;
 #[cfg(test)]
 mod board_mindmap_drag_tests;
 #[cfg(test)]
+mod board_mindmap_fold_tests;
+#[cfg(test)]
+mod board_mindmap_image_tests;
+#[cfg(test)]
 mod board_mindmap_outline_tests;
 #[cfg(test)]
 mod board_mindmap_paste_tests;
@@ -287,6 +294,8 @@ mod board_mindmap_tests;
 mod board_reshape_tests;
 #[cfg(test)]
 mod board_route_around_tests;
+#[cfg(test)]
+mod board_shape_fit_tests;
 #[cfg(test)]
 mod board_table_columns_tests;
 #[cfg(test)]

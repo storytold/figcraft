@@ -3,7 +3,7 @@
 //! over the fills and under the strokes. Every export stays valid SVG and is deterministic.
 
 use figcraft_color::{BlendMode, Color, Paint};
-use figcraft_doc::{Blur, BlurType, Document, Effect, EffectKind, NodeId, NodeKind, Noise, Shadow, StrokeAlign, Texture};
+use figcraft_doc::{Blur, BlurType, Document, Effect, EffectKind, NodeId, NodeKind, Noise, Shader, Shadow, StrokeAlign, Texture};
 
 use super::*;
 
@@ -63,6 +63,54 @@ fn texture_and_progressive_layer_blur_embed_the_layer_whole() {
     let (d, n) = layer(vec![EffectKind::LayerBlur(Blur::uniform(6.0))]);
     let svg = export(&d, &[n]);
     assert!(svg.contains("<feGaussianBlur in=\"SourceGraphic\" stdDeviation=\"3\"") && !svg.contains("<image"), "{svg}");
+}
+
+#[test]
+fn a_shader_embeds_the_layer_whole_as_the_renderer_draws_it() {
+    let red_to_blue = Shader { color: Color::from_hex("FF0000").unwrap(), secondary: Color::from_hex("0000FF").unwrap(), ..Shader::default() };
+    let (mut d, n) = layer(vec![EffectKind::Shader(red_to_blue)]);
+    // Half transparent: the image keeps the layer's coverage.
+    d.get_mut(n).unwrap().fills = vec![Paint::solid(Color::from_hex("3366CC80").unwrap())];
+    let svg = export(&d, &[n]);
+    assert!(!svg.contains("<path"), "{svg}");
+    assert_eq!(svg.matches("<image").count(), 1, "{svg}");
+    assert_eq!(svg, export(&d, &[n]), "deterministic");
+    // The embedded image holds the renderer's pixels for the layer.
+    let b64 = svg.split("data:image/png;base64,").nth(1).and_then(|s| s.split('"').next()).unwrap();
+    let img = Pixmap::decode_png(&base64::engine::general_purpose::STANDARD.decode(b64).unwrap()).unwrap();
+    let view = figcraft_render::raster_bounds(&d, n).and_then(|b| raster_view(b, RASTER_SCALE)).unwrap();
+    let want = figcraft_render::render_alone(&d, n, &view, Alone::WithEffects, false).unwrap();
+    assert_eq!((img.width(), img.height()), (want.width(), want.height()));
+    let worst = img.data().iter().zip(want.data()).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+    assert!(worst <= 2, "{worst}");
+    // Still half transparent in the middle, and recoloured from the fill.
+    let mid = ((img.height() / 2 * img.width() + img.width() / 2) * 4) as usize;
+    let px = &img.data()[mid..mid + 4];
+    assert!((126..=130).contains(&px[3]), "{px:?}");
+    assert!(px[1] < px[0].max(px[2]), "the pattern's red or blue, not the fill's: {px:?}");
+}
+
+#[test]
+fn a_shader_over_a_backdrop_effect_is_one_image_with_the_backdrop_in_it() {
+    // On the canvas the shader recolours the blur or glass in its layer: the export draws them
+    // together, not the backdrop apart under a shaded layer.
+    for back in [EffectKind::BackgroundBlur(Blur::uniform(8.0)), EffectKind::Glass(figcraft_doc::Glass::default())] {
+        let (mut d, under) = layer(vec![]);
+        let p = d.first_page().unwrap();
+        let pane = d.create(p, NodeKind::Rectangle, "Pane", 40.0, 30.0, 100.0, 60.0).unwrap();
+        let n = d.get_mut(pane).unwrap();
+        n.fills = vec![Paint::solid(Color::from_hex("FFFFFF40").unwrap())];
+        n.effects = [back.clone(), EffectKind::Shader(Shader::default())].into_iter().map(|kind| Effect { kind, visible: true }).collect();
+        let svg = export(&d, &[under, pane]);
+        assert_eq!(svg.matches("<image").count(), 1, "{back:?}: {svg}");
+        let b64 = svg.split("data:image/png;base64,").nth(1).and_then(|s| s.split('"').next()).unwrap();
+        let img = Pixmap::decode_png(&base64::engine::general_purpose::STANDARD.decode(b64).unwrap()).unwrap();
+        let view = figcraft_render::raster_bounds(&d, pane).and_then(|b| raster_view(b, RASTER_SCALE)).unwrap();
+        let want = backdrop::render_with_backdrop(&d, &[under, pane], pane, &view, None, false).unwrap();
+        assert_eq!((img.width(), img.height()), (want.width(), want.height()));
+        let worst = img.data().iter().zip(want.data()).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        assert!(worst <= 2, "{back:?}: {worst}");
+    }
 }
 
 #[test]
