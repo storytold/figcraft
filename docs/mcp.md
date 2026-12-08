@@ -115,7 +115,10 @@ saved, nothing sent to a live session's other people, and nothing changes in wha
 do. The avatar's menu offers **Follow agent** (`agent.follow {on?}`, `on` omitted toggles; it
 answers `{following, agent?}`): the view goes to the page of the layers the agent works on and
 fits them when they aren't all in view, after each of its commands, while a frame around the
-canvas says so; when the agent goes to another page itself, the view stays there with it.
+canvas says so; when the agent goes to another page itself, the view stays there with it, and
+starting to follow with none of its layers to show goes to the page it last worked on. The view
+follows one at a time: following the agent stops following a person in a live session
+(`collab.follow`), and following a person, or their spotlight, stops following the agent.
 **Stop following**, Escape, moving the view yourself or putting another tab in front stops it
 (a request that only names another file's `document` doesn't), and it ends when the avatar goes
 or another agent starts working in the file; with no agent at work in the open file

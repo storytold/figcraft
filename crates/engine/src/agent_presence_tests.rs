@@ -212,6 +212,24 @@ fn a_batch_that_edits_then_goes_to_another_page_is_followed_there() {
 }
 
 #[test]
+fn following_finds_the_agent_on_the_page_it_went_to_with_no_layers_there() {
+    let mut s = Session::new();
+    let other = id(&s.execute("page.add", &json!({"name": "Other"})).unwrap());
+    s.execute("view.prevPage", &json!({})).unwrap();
+    let first = s.ds().unwrap().page;
+    let a = json!({"x": 0, "y": 0, "width": 40, "height": 40, "select": false});
+    s.execute_as(Some("Claude"), "shape.rectangle", &a).unwrap();
+    s.execute_as(Some("Claude"), "view.nextPage", &json!({})).unwrap();
+    assert!(s.agent_presence.as_ref().unwrap().layers.is_empty());
+    // The user goes back, then follows: the view goes to the agent's page.
+    s.execute("view.prevPage", &json!({})).unwrap();
+    assert_eq!(s.ds().unwrap().page, first);
+    s.execute("agent.follow", &json!({"on": true})).unwrap();
+    assert_eq!(s.ds().unwrap().page, other);
+    assert!(s.agent_following());
+}
+
+#[test]
 fn another_agent_at_work_ends_following_the_first() {
     let mut s = Session::new();
     rect(&mut s, Some("Claude"), 0);

@@ -388,6 +388,28 @@ fn following_shows_their_viewport_and_page() {
     assert_eq!(s.execute("collab.follow", &json!({})).unwrap()["follow"], serde_json::Value::Null);
 }
 
+/// #3148: one view follows a person or an AI agent, never both.
+#[test]
+fn following_a_person_and_following_an_agent_take_over_from_each_other() {
+    let (mut s, script) = session();
+    s.execute("collab.host", &json!({})).unwrap();
+    let page = s.ds().unwrap().page;
+    push(&script, vec![Event::PeerJoined(peer(5, "Ada")), Event::Presence(5, viewport(page, 100.0, 200.0, 600.0, 400.0))]);
+    s.live_poll();
+    s.execute_as(Some("Claude"), "shape.rectangle", &json!({"x": 0, "y": 0, "width": 40, "height": 40})).unwrap();
+    s.execute("collab.follow", &json!({"client": 5})).unwrap();
+    assert_eq!(s.execute("agent.follow", &json!({"on": true})).unwrap()["following"], true);
+    assert_eq!(s.live().follow, None, "following the agent stops following Ada");
+    s.execute("collab.follow", &json!({"client": 5})).unwrap();
+    assert!(!s.agent_following(), "following Ada stops following the agent");
+    // Should both be on, Escape stops both.
+    s.execute("agent.follow", &json!({"on": true})).unwrap();
+    s.live_mut().unwrap().follow = Some(5);
+    s.escape().unwrap();
+    assert_eq!(s.live().follow, None);
+    assert!(!s.agent_following());
+}
+
 #[test]
 fn the_host_ending_resets_everything() {
     let (mut s, script) = session();

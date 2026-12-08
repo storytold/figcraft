@@ -34,6 +34,9 @@ pub struct AgentPresence {
     pub doc: u64,
     /// The layers its last edit changed (the innermost), or that it last selected.
     pub layers: Vec<NodeId>,
+    /// The page its last command left the file on: where following finds it when it has no
+    /// layers there.
+    pub page: NodeId,
     /// When its last command ran.
     pub at: Instant,
 }
@@ -54,6 +57,11 @@ pub struct AgentFollow {
     doc: u64,
     shown: (NodeId, f64, f64, f64),
     chosen: u64,
+}
+
+/// Whether `follow` follows an agent in file `doc`.
+pub(crate) fn follows_in(follow: Option<&AgentFollow>, doc: u64) -> bool {
+    follow.is_some_and(|f| f.doc == doc)
 }
 
 /// Whether two view numbers are the same view.
@@ -96,7 +104,7 @@ impl Session {
         let now = if moved { Some(now.unwrap_or_default().into_iter().filter(|n| ds.doc.page_of(*n) == Some(page)).collect()) } else { now };
         let kept = self.agent_presence.take().filter(|p| p.doc == uid && p.name == name && !moved).map(|p| p.layers);
         let layers = now.or(kept).unwrap_or_default();
-        self.agent_presence = Some(AgentPresence { name, doc: uid, layers, at: Instant::now() });
+        self.agent_presence = Some(AgentPresence { name, doc: uid, layers, page, at: Instant::now() });
         self.agent_follow_apply();
     }
 
@@ -154,14 +162,20 @@ impl Session {
     pub(crate) fn agent_follow_apply(&mut self) {
         let Some(f) = self.agent_follow.take() else { return };
         // Another agent at work, or in another file: the one followed is gone, so following ends.
-        let Some(layers) = self.agent_presence.as_ref().filter(|p| p.doc == f.doc && p.name == f.name).map(|p| p.layers.clone()) else {
+        let Some((layers, last)) = self.agent_presence.as_ref().filter(|p| p.doc == f.doc && p.name == f.name).map(|p| (p.layers.clone(), p.page))
+        else {
             return;
         };
         let chosen = self.document_selection_revision;
         let Some(ds) = self.docs.iter_mut().find(|d| d.uid == f.doc) else { return };
         let doc = ds.doc.clone();
         let was = (ds.page, ds.view.cx, ds.view.cy, ds.view.zoom);
-        if let Some(page) = layers.iter().find_map(|n| doc.page_of(*n).filter(|p| p != n)) {
+        // Its layers' page, else (none left there) the page it last worked on.
+        let page = layers
+            .iter()
+            .find_map(|n| doc.page_of(*n).filter(|p| p != n))
+            .or_else(|| (doc.pages.contains(&last) && !doc.is_divider(last)).then_some(last));
+        if let Some(page) = page {
             if page != ds.page {
                 ds.open_page(page);
                 ds.selection.clear();
@@ -205,6 +219,8 @@ fn follow(s: &mut Session, p: &Value) -> Result<Value> {
     let Some((doc, name)) = s.agent_here(Instant::now()).map(|p| (p.doc, p.name.clone())) else {
         return Err(bad("agent.follow", "no AI agent is at work in this file"));
     };
+    // One view follows one at a time: following the agent stops following a person.
+    s.live_unfollow();
     let ds = s.ds()?;
     let shown = (ds.page, ds.view.cx, ds.view.cy, ds.view.zoom);
     s.agent_follow = Some(AgentFollow { name: name.clone(), doc, shown, chosen: s.document_selection_revision });
