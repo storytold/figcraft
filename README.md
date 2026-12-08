@@ -184,7 +184,7 @@ exposes to agents, and exported at 2x by FigCraft's own renderer. The source fil
   <tr>
     <td width="50%" valign="top">
       <h3>Layouts that build themselves</h3>
-      Auto layout in both directions, with wrap and grid (fixed, hug and `fr` tracks, cells that span), padding, gaps, alignment including text baselines, Hug / Fill / Fixed sizing, min and max sizes, absolute positioning, drag handles for padding and spacing right on the canvas, and arrow keys that move children through the flow, grid cells and nested frames. Constraints and layout grids for everything else.
+      Auto layout in both directions, with wrap and grid (fixed, hug and `fr` tracks, cells that span), padding, gaps, alignment including text baselines, Hug / Fill / Fixed sizing, min and max sizes, absolute positioning, drag handles for padding and spacing right on the canvas, and arrow keys that move children through the flow, grid cells and nested frames. Constraints and layout grids for everything else. Select layers in a regular row, column or grid and drag the ring at a layer's centre to move it to another place, the others closing up with their gaps kept (Cmd/Ctrl swaps the two instead); Shift-click rings to mark several layers (a marked ring is filled, Shift-click again to unmark) and drag any marked one to move them all together. Escape cancels the drag, and each move is one undo step.
     </td>
     <td width="50%" valign="top">
       <h3>Components that scale</h3>

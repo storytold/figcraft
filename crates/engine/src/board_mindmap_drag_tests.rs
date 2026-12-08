@@ -1,6 +1,7 @@
 //! Dragging a mind map node on the canvas (#2226): let go on a node of its map it becomes that
-//! node's last child with everything under it, in a gap between two siblings it goes there, and
-//! anywhere else it goes back; `board.mindMapMove` refuses what such a drop can't do.
+//! node's last child with everything under it, in a gap between two siblings it goes there, clear
+//! of the map it leaves it as a map of its own, and anywhere else it goes back;
+//! `board.mindMapMove` refuses what such a drop can't do.
 
 use figcraft_doc::{BoardItem, Document, NodeId};
 use figcraft_geom::{Point, Vec2};
@@ -101,9 +102,9 @@ fn a_node_dragged_onto_another_becomes_its_last_child_with_its_own_in_one_step()
 }
 
 #[test]
-fn a_drop_on_its_own_child_or_away_from_the_map_goes_back() {
+fn a_drop_on_its_own_child_or_elsewhere_in_the_map_goes_back() {
     let mut s = board();
-    let (root, [_, _, c], _) = map(&mut s);
+    let (root, [a, b, c], _) = map(&mut s);
     let deep = add(&mut s, c);
     let (was, depth) = (places(&s), s.undo_depth().0);
     // Its child moves with it, so the pointer is never on it: let go where it was.
@@ -112,10 +113,85 @@ fn a_drop_on_its_own_child_or_away_from_the_map_goes_back() {
     assert_eq!((s.tool.overlay.drop_target, s.tool.overlay.insert_line), (None, None), "nothing there to land on");
     at(&mut s, PointerKind::Up, at_child);
     assert_eq!(places(&s), was, "it goes back");
+    // Between the first node and its children: inside the map, on nothing.
+    let inside = Point::new((bx(&s, root).x1 + bx(&s, a).x0) / 2.0, bx(&s, b).center().y);
+    drag(&mut s, c, |_| inside);
+    assert_eq!(places(&s), was, "it goes back");
+    assert_eq!((parent(&s, c), parent(&s, deep), s.undo_depth().0), (Some(root), Some(c), depth), "nothing changed");
+}
+
+#[test]
+fn a_leaf_dropped_clear_of_the_map_leaves_it_in_one_step() {
+    let mut s = board();
+    let (root, [a, b, c], _) = map(&mut s);
+    let (was, depth) = (places(&s), s.undo_depth().0);
     let far = bx(&s, root).center() + Vec2::new(0.0, 2000.0);
     drag(&mut s, c, |_| far);
-    assert_eq!(places(&s), was, "it goes back");
-    assert_eq!((parent(&s, c), s.undo_depth().0), (Some(root), depth), "nothing changed");
+    assert_eq!(parent(&s, c), None, "its branch is gone");
+    assert!(bx(&s, c).contains(far), "it stays where it was let go");
+    assert_eq!(column(&s, root), [a, b], "the map closes up without it");
+    assert_eq!(s.selection(), vec![c]);
+    assert_eq!(s.undo_depth().0, depth + 1, "one undo step");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((parent(&s, c), places(&s)), (Some(root), was), "undo brings the map back as it was");
+}
+
+#[test]
+fn a_subtree_dropped_clear_of_the_map_becomes_a_map_of_its_own() {
+    let mut s = board();
+    let (root, [a, b, c], _) = map(&mut s);
+    let (d1, d2) = (add(&mut s, c), add(&mut s, c));
+    let leaf = add(&mut s, d2);
+    let (was, depth) = (places(&s), s.undo_depth().0);
+    let far = bx(&s, root).center() + Vec2::new(3000.0, -2000.0);
+    drag(&mut s, c, |_| far);
+    assert_eq!(parent(&s, c), None, "c is a first node now");
+    assert_eq!((parent(&s, d1), parent(&s, d2), parent(&s, leaf)), (Some(c), Some(c), Some(d2)), "with everything under it");
+    assert!(bx(&s, c).contains(far), "where it was let go");
+    assert_eq!(column(&s, c), [d1, d2]);
+    assert!(bx(&s, d1).x0 > bx(&s, c).x1 && bx(&s, leaf).x0 > bx(&s, d2).x1, "laid out from it");
+    let mid = |n: NodeId| bx(&s, n).center().y;
+    assert!(((mid(d1) + mid(d2)) / 2.0 - mid(c)).abs() < 1e-6, "its children centred on it");
+    assert_eq!(column(&s, root), [a, b], "the old map closes up");
+    assert_eq!(s.undo_depth().0, depth + 1, "one undo step");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(places(&s), was, "undo brings the map back as it was");
+    assert_eq!((parent(&s, c), parent(&s, d1), parent(&s, leaf)), (Some(root), Some(c), Some(d2)));
+}
+
+#[test]
+fn where_it_is_let_go_decides_not_the_last_move() {
+    let mut s = board();
+    let (root, [a, b, c], _) = map(&mut s);
+    let (was, depth) = (places(&s), s.undo_depth().0);
+    let inside = Point::new((bx(&s, root).x1 + bx(&s, a).x0) / 2.0, bx(&s, b).center().y);
+    let far = bx(&s, root).center() + Vec2::new(0.0, 2000.0);
+    // Last shown inside the map, let go clear of it: it leaves where it was let go.
+    hold(&mut s, c, |_| inside);
+    at(&mut s, PointerKind::Up, far);
+    assert_eq!(parent(&s, c), None, "it leaves the map");
+    assert!(bx(&s, c).contains(far), "where it was let go");
+    assert_eq!(s.undo_depth().0, depth + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(places(&s), was);
+    // Last shown clear of the map, let go inside it: it goes back.
+    hold(&mut s, c, |_| far);
+    at(&mut s, PointerKind::Up, inside);
+    assert_eq!((parent(&s, c), places(&s)), (Some(root), was), "it goes back");
+    assert_eq!(s.undo_depth().0, depth, "nothing changed");
+}
+
+#[test]
+fn a_node_detached_in_a_live_session_reaches_everyone() {
+    let mut s = board();
+    let (root, [_, _, c], _) = map(&mut s);
+    let deep = add(&mut s, c);
+    let far = bx(&s, root).center() + Vec2::new(0.0, 2000.0);
+    let mut room = Room::new(s.doc().unwrap().clone(), 2, 12);
+    drag(room.s(0), c, |_| far);
+    room.settle();
+    room.check();
+    assert_eq!((parent_in(room.server.document(), c), parent_in(room.server.document(), deep)), (None, Some(c)));
 }
 
 #[test]

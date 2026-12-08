@@ -192,6 +192,8 @@ mod gap_handle_tests;
 #[cfg(test)]
 mod glass_drag_tests;
 #[cfg(test)]
+mod go_to_main_shortcut_tests;
+#[cfg(test)]
 mod gradient_shorthand_tests;
 #[cfg(test)]
 mod guide_release_tests;
@@ -279,6 +281,8 @@ mod menu_overflow_tests;
 mod menu_scroll_tests;
 #[cfg(test)]
 mod mind_map_handle_ui_tests;
+#[cfg(test)]
+mod mind_paste_tests;
 #[cfg(test)]
 mod mirror_tests;
 #[cfg(test)]

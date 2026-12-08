@@ -474,6 +474,65 @@ fn a_whole_ellipse_drawn_backwards_keeps_its_simple_stroke() {
     }
 }
 
+/// A simplified inside or outside stroke on a rectangle whose large corner reaches past half its
+/// shorter side (#3144) follows the corner the fill draws, shifted by half the weight, rather than
+/// one cut to half the side.
+#[test]
+fn a_simple_stroke_follows_a_corner_past_half_the_side() {
+    // 100 × 40 with top-left 30 draws 30, past the half height of 20. The stroke is drawn centred
+    // on the box grown (outside) or shrunk (inside) by 2, so its corner is 32 or 28; cut to half
+    // the side it was 22 or 18.
+    for (align, d, radius) in [(figcraft_doc::StrokeAlign::Outside, 2.0, 32.0), (figcraft_doc::StrokeAlign::Inside, -2.0, 28.0)] {
+        let mut doc = Document::new("corner");
+        let p = doc.first_page().unwrap();
+        let n = doc.create(p, NodeKind::Rectangle, "R", 0.0, 0.0, 100.0, 40.0).unwrap();
+        let node = doc.get_mut(n).unwrap();
+        node.fills.clear();
+        node.strokes = vec![Paint::solid(Color::from_hex("000000").unwrap())];
+        (node.stroke.weight, node.stroke.align, node.corners.radii) = (4.0, align, [30.0, 0.0, 0.0, 0.0]);
+        let svg = export_svg(&doc, &[n], &SvgOptions { simplify_stroke: true, ..SvgOptions::default() }).unwrap();
+        assert!(svg.contains("stroke-width=\"4\""), "{align:?}: a simple stroke\n{svg}");
+        let path = svg.split("<path").find(|t| t.contains("stroke-width")).unwrap();
+        let data = path.split(" d=\"").nth(1).and_then(|s| s.split('"').next()).unwrap();
+        let bez = BezPath::from_svg(data).unwrap();
+        // The corner's arc passes 45° round, `radius` out from its centre (x0 + radius, y0 + radius).
+        let (x0, y0) = (-d, -d);
+        let (cx, cy) = (x0 + radius, y0 + radius);
+        use figcraft_geom::kurbo::ParamCurveNearest;
+        let mid = figcraft_geom::Point::new(cx - radius * std::f64::consts::FRAC_1_SQRT_2, cy - radius * std::f64::consts::FRAC_1_SQRT_2);
+        let near = bez.segments().map(|s| s.nearest(mid, 1e-6).distance_sq.sqrt()).fold(f64::INFINITY, f64::min);
+        assert!(near < 0.05, "{align:?}: the stroke passes {near} from the {radius} corner's middle\n{data}");
+    }
+}
+
+/// A corner that fills its whole side, beside a sharp one: an inside stroke's middle line, moved
+/// in by half the weight, no longer fits the box moved in, and refitted it would leave the corner.
+/// It exports as the stroke's outline instead, whose band keeps its width round the corner.
+#[test]
+fn an_inside_stroke_on_a_corner_that_fills_its_side_exports_as_an_outline() {
+    let mut doc = Document::new("corner");
+    let p = doc.first_page().unwrap();
+    let n = doc.create(p, NodeKind::Rectangle, "R", 0.0, 0.0, 100.0, 40.0).unwrap();
+    let node = doc.get_mut(n).unwrap();
+    node.fills.clear();
+    node.strokes = vec![Paint::solid(Color::from_hex("000000").unwrap())];
+    (node.stroke.weight, node.stroke.align, node.corners.radii) = (10.0, figcraft_doc::StrokeAlign::Inside, [40.0, 0.0, 0.0, 0.0]);
+    let svg = export_svg(&doc, &[n], &SvgOptions { simplify_stroke: true, ..SvgOptions::default() }).unwrap();
+    assert!(!svg.contains("stroke-width"), "not a simple stroke\n{svg}");
+    let path = svg.split("<path").nth(1).unwrap();
+    let data = path.split(" d=\"").nth(1).and_then(|s| s.split('"').next()).unwrap();
+    let bez = BezPath::from_svg(data).unwrap();
+    let even_odd = path.contains("evenodd");
+    let inside = |x: f64, y: f64| {
+        let w = figcraft_geom::Shape::winding(&bez, figcraft_geom::Point::new(x, y));
+        if even_odd { w % 2 != 0 } else { w != 0 }
+    };
+    // 31.8 from the corner's centre (40, 40): in the band; 20.6 from it: in the hole.
+    assert!(inside(12.0, 25.0), "in the band round the corner\n{data}");
+    assert!(!inside(35.0, 20.0), "in the hole\n{data}");
+    assert!(inside(70.0, 5.0) && !inside(70.0, 15.0), "the top band is the weight\n{data}");
+}
+
 #[test]
 fn shared_xml_escaping_keeps_markup_controls_and_attribute_whitespace() {
     let input = "A<&\"'\t\n\r\u{1}\u{fffe}🦊";

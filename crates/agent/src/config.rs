@@ -97,7 +97,7 @@ pub enum Permission {
 }
 
 /// One connected model endpoint.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Provider {
     pub name: String,
@@ -141,6 +141,25 @@ fn default_max_tokens() -> u32 {
 
 fn default_true() -> bool {
     true
+}
+
+impl std::fmt::Debug for Provider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Provider")
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("base_url", &self.base_url)
+            .field("api_key", &if self.api_key.is_empty() { "" } else { "<hidden>" })
+            .field("model", &self.model)
+            .field("models", &self.models)
+            .field("context_window", &self.context_window)
+            .field("max_tokens", &self.max_tokens)
+            .field("vision", &self.vision)
+            .field("reasoning", &self.reasoning)
+            .field("price_in", &self.price_in)
+            .field("price_out", &self.price_out)
+            .finish()
+    }
 }
 
 impl Provider {
@@ -412,7 +431,7 @@ impl AgentsFile {
     pub fn save(&self, path: Option<&Path>) -> Result<(), String> {
         let Some(path) = path else { return Err("this build has no settings folder to keep providers in".into()) };
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("can't make {}: {e}", dir.display()))?;
+            std::fs::create_dir_all(dir).map_err(|e| format!("can't make the settings folder: {}", e.kind()))?;
         }
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| format!("can't encode the agent settings: {e}"))?;
         write_private(path, &bytes)
@@ -423,7 +442,7 @@ impl AgentsFile {
 /// platform has permissions.
 pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("can't make {}: {e}", dir.display()))?;
+        std::fs::create_dir_all(dir).map_err(|e| format!("can't make the settings folder: {}", e.kind()))?;
     }
     let mut tmp = path.to_path_buf();
     tmp.set_extension("json.tmp");
@@ -435,17 +454,31 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
             use std::os::unix::fs::OpenOptionsExt as _;
             opts.mode(0o600);
         }
-        let mut file = opts.open(&tmp).map_err(|e| format!("can't write {}: {e}", tmp.display()))?;
+        let mut file = opts.open(&tmp).map_err(|e| format!("can't write the file: {}", e.kind()))?;
         use std::io::Write as _;
-        file.write_all(bytes).map_err(|e| format!("can't write {}: {e}", tmp.display()))?;
-        file.flush().map_err(|e| format!("can't write {}: {e}", tmp.display()))?;
+        file.write_all(bytes).map_err(|e| format!("can't write the file: {}", e.kind()))?;
+        file.flush().map_err(|e| format!("can't write the file: {}", e.kind()))?;
     }
-    std::fs::rename(&tmp, path).map_err(|e| format!("can't replace {}: {e}", path.display()))
+    std::fs::rename(&tmp, path).map_err(|e| format!("can't replace the file: {}", e.kind()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_hides_the_api_key() {
+        let mut p = Provider::new("Mine", ApiKind::OpenAiCompletions, "https://example.invalid");
+        p.api_key = "sk-secret-value".into();
+        let shown = format!("{p:?}");
+        assert!(shown.contains("<hidden>"));
+        assert!(!shown.contains("sk-secret-value"));
+        // No key is shown as empty, so the panel can tell it from a stored one.
+        p.api_key.clear();
+        let shown = format!("{p:?}");
+        assert!(!shown.contains("<hidden>"));
+        assert!(shown.contains("api_key: \"\""));
+    }
 
     #[test]
     fn endpoints_follow_the_dialect() {

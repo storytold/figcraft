@@ -112,7 +112,17 @@ Comments), joins the people row at the top of the right panel, and the canvas ou
 its last edit changed, or that it last selected, with its name. Both go 8 seconds after its last
 command, and only the file it works in shows them. This is display only: no undo step, nothing
 saved, nothing sent to a live session's other people, and nothing changes in what the agent may
-do.
+do. The avatar's menu offers **Follow agent** (`agent.follow {on?}`, `on` omitted toggles; it
+answers `{following, agent?}`): the view goes to the page of the layers the agent works on and
+fits them when they aren't all in view, after each of its commands, while a frame around the
+canvas says so; when the agent goes to another page itself, the view stays there with it, and
+starting to follow with none of its layers to show goes to the page it last worked on. The view
+follows one at a time: following the agent stops following a person in a live session
+(`collab.follow`), and following a person, or their spotlight, stops following the agent.
+**Stop following**, Escape, moving the view yourself or putting another tab in front stops it
+(a request that only names another file's `document` doesn't), and it ends when the avatar goes
+or another agent starts working in the file; with no agent at work in the open file
+`agent.follow` is refused.
 
 An attached agent's copies stay inside FigCraft: `edit.copy` and `edit.cut` fill the app's own
 clipboard, which the agent's `edit.paste` uses, but never the system clipboard, so nothing the
@@ -924,6 +934,19 @@ one undo step and returns the ids it made:
   in that order at once. Another map's node, a node under it and an index out of range are refused.
   One undo step. The outline's Tab, Shift+Tab, Alt+Up, Alt+Down and row drags run it, and so does
   a node dragged onto another node or between two siblings on the canvas.
+- `board.mindMapPaste {id?, text, relation?}` → `{ids, more}`: one topic per non-empty line of
+  `text`, in order, added through `board.mindMapAdd` to the given (or selected, or edited) node: as
+  its last children (`relation: child`, the default for a selected node and always for a first
+  node) or right after it (`relation: sibling`, the default while typing in it). A line indented
+  further than the line above it (a tab or two spaces a step) hangs under that line; leading `-`,
+  `*`, `•`, `1.` and `1)` markers and blank lines are dropped. Text with fewer than two topics is
+  refused (it pastes as text), and so is a list that would nest deeper than 64 levels below the
+  map's first node or with a line longer than the 500 characters a topic holds (nothing is cut
+  short); at most 200 topics are added, `more` saying the rest was left out. On a first node with
+  children on both sides, all the top-level topics go on its left after the children there, so
+  they come last in outline order, in order.
+  The new topics are selected. One undo step. Pasting a list while a mind map node is selected or
+  being typed in runs it.
 - `board.codeBlock {x?, y?, language?, text?, width?, parent?, edit?}` → `{id, text, language}`: a code
   block (`codeBlock` with its `language`): a dark panel holding monospace text (Liberation Mono 16 on a
   24 line where it is embedded or installed). `language` is `bash cpp css go graphql html javascript json
@@ -1288,7 +1311,9 @@ page line crosses; parts that come apart move to layers of their own above, list
 curve is cut where the arc meets it and keeps the rest of its shape; drawn and exported;
 `node.set {cornerRadius}` on a vector rounds every point, and on a boolean group every sharp corner of its result, while its layers keep their own radius), `vector.edit.strokeCap {cap, vertices?}`
 and `vector.edit.strokeJoin {join, vertices?}` (the stroke's cap where it ends at these points and
-its join where it turns there, `null` for the layer's; drawn, exported and outlined),
+its join where it turns there, `null` for the layer's; drawn, exported and outlined, on
+variable-width strokes too, scaled to the width at the point; dashed and brush strokes keep the
+layer's),
 `vector.edit.moveHandles {dx, dy, handles?}` (moves the selected handles by a page offset),
 `vector.edit.end`. Point indices refer to `network.vertices` in `vector.edit.state`; local
 coordinates are the layer's own.
@@ -1323,6 +1348,9 @@ held while dragging turns the object snapping off.
 
 Dash caps: `node.set {dashCap}` takes `none`, `round` or `square` for both ends of every dash of a
 dashed stroke, and `null` clears it (dashes then take `startCap` and `endCap`, the default).
+Points' own caps and joins (`vector.edit.strokeCap`, `vector.edit.strokeJoin`) apply to dashed
+strokes too: a dash running through a point draws that point's join there, and a dash at the start
+or end of an open path takes that point's cap; every other dash end keeps the dash cap.
 
 Variable width strokes: `stroke.widthProfile {ids?, preset?: uniform|wedge|taper|eye|rounded|pinch,
 points?: [[t, scale], ...]}` (also `node.set {widthProfile}`; `t` runs 0–1 along each subpath by

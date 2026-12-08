@@ -36,6 +36,8 @@ pub(crate) struct Room {
     pub(crate) server: Server,
     people: Vec<Person>,
     rng: Rng,
+    /// What the server runs with (a [`restart`](Self::restart) takes changes to it).
+    pub(crate) limits: Limits,
 }
 
 fn welcome_of(out: &[Outgoing], id: u32) -> ServerMsg {
@@ -48,7 +50,7 @@ impl Room {
     }
 
     pub(crate) fn new_with_limits(doc: Document, n: usize, seed: u64, limits: Limits) -> Room {
-        let mut room = Room { server: Server::new(doc, "t", limits), people: Vec::new(), rng: Rng::new(seed) };
+        let mut room = Room { server: Server::new(doc, "t", limits), people: Vec::new(), rng: Rng::new(seed), limits };
         for _ in 0..n {
             let mut s = Session::new();
             let script = Arc::new(Mutex::new(Script::default()));
@@ -79,7 +81,12 @@ impl Room {
             };
             if !matches!(
                 msg,
-                ServerMsg::Changes(_) | ServerMsg::Reject { .. } | ServerMsg::Welcome { .. } | ServerMsg::Branches(_) | ServerMsg::Branch(_)
+                ServerMsg::Changes(_)
+                    | ServerMsg::Reject { .. }
+                    | ServerMsg::Welcome { .. }
+                    | ServerMsg::Branches(_)
+                    | ServerMsg::Branch(_)
+                    | ServerMsg::BranchVersion(_)
             ) {
                 continue;
             }
@@ -156,6 +163,28 @@ impl Room {
         p.online = true;
         p.down.push_back(Event::Welcome { info: info(Role::Guest, id), peers: vec![] });
         self.route(out);
+    }
+
+    /// The server takes everything person `i` sent so far (what it answers waits to be delivered).
+    pub(crate) fn send_up(&mut self, i: usize) {
+        self.pump();
+        while let Some(msg) = self.people[i].up.pop_front() {
+            let out = self.server.receive(self.people[i].id, msg);
+            self.route(out);
+        }
+    }
+
+    /// The server restarts from its saved state (what is in flight is lost) and everyone comes
+    /// back.
+    pub(crate) fn restart(&mut self) {
+        for i in 0..self.people.len() {
+            self.disconnect(i);
+        }
+        let state = self.server.state().unwrap();
+        self.server = Server::restore(state, "t", self.limits).unwrap();
+        for i in 0..self.people.len() {
+            self.reconnect(i);
+        }
     }
 
     /// Everyone holds the server's document, in the session and on the canvas.

@@ -244,11 +244,10 @@ fn a_points_arrow_cap_shows_on_an_open_line_in_a_filled_network() {
             crate::stroke_outline_of(&net.stroke_path(), &StrokeProps { align, ..props(10.0, &b) }, true, Some(&net))
         };
         let (with, without) = (stroke(true), stroke(false));
-        assert_ne!(with, without, "{align:?}: the arrowhead is drawn");
-        // What it adds lies at the line's end.
-        let added = BezPath::from_vec(with.elements()[without.elements().len().min(with.elements().len())..].to_vec());
-        let bb = added.bounding_box();
-        assert!(bb.width() > 0.0 && bb.x1 >= 199.0 && (bb.center().y - 50.0).abs() < 1.0, "{align:?}: {bb:?}");
+        // The arrowhead's tip stands past the line's end, where the brush alone draws nothing.
+        let past = Point::new(202.0, 50.0);
+        assert_eq!(without.winding(past), 0, "{align:?}");
+        assert_ne!(with.winding(past), 0, "{align:?}: the arrowhead is drawn");
     }
 }
 

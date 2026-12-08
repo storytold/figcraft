@@ -183,8 +183,9 @@ pub struct StrokeRun {
     pub start: usize,
     pub end: usize,
     pub closed: bool,
-    /// The points the run passes, in order: its start, then the end of each segment (a closed
-    /// run ends on its start again).
+    /// The points it passes through in order, from `start` to `end` (a closed run's `start` again
+    /// at the end): `points[i]` starts its `i`th segment. Points on top of each other stay apart
+    /// here, as the path alone can't keep them.
     pub points: Vec<usize>,
 }
 
@@ -715,23 +716,11 @@ impl VectorNetwork {
     /// The stroke path: segments chained into maximal open runs (vertices of degree 2 continue a
     /// run); closed loops come out closed.
     pub fn stroke_path(&self) -> BezPath {
-        if let Some(r) = self.rounded() {
-            return r.stroke_path();
-        }
         let mut path = BezPath::new();
-        for run in self.runs(&|_| false) {
+        for run in self.stroke_path_runs() {
             path.extend(run.path.elements().iter().copied());
         }
         path
-    }
-
-    /// The runs [`Self::stroke_path`] is made of, in its order (rounded points drawn in, with the
-    /// points of the rounded network).
-    pub fn stroke_path_runs(&self) -> Vec<StrokeRun> {
-        if let Some(r) = self.rounded() {
-            return r.stroke_path_runs();
-        }
-        self.runs(&|_| false)
     }
 
     /// The stroke as runs for points with caps and joins of their own (rounded points drawn in):
@@ -742,6 +731,15 @@ impl VectorNetwork {
             return r.stroke_runs();
         }
         self.runs(&|v| self.vertices.get(v).is_some_and(|x| x.join.is_some()))
+    }
+
+    /// The runs of [`Self::stroke_path`], one per subpath in the same order (rounded points drawn
+    /// in), with the points each passes through.
+    pub fn stroke_path_runs(&self) -> Vec<StrokeRun> {
+        if let Some(r) = self.rounded() {
+            return r.stroke_path_runs();
+        }
+        self.runs(&|_| false)
     }
 
     /// Segments chained into runs: a run goes on through points of degree 2 unless `breaks` says
@@ -797,8 +795,8 @@ impl VectorNetwork {
                 let mut path = BezPath::new();
                 path.move_to(start.point());
                 let mut cur = v0;
-                let mut closed = false;
                 let mut points = vec![v0];
+                let mut closed = false;
                 let mut seg = Some((si, rev));
                 while let Some((i, r)) = seg {
                     if let Some(u) = used.get_mut(i)
