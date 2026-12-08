@@ -534,3 +534,86 @@ fn prompt_normalizes_carriage_returns_in_messages() {
     assert!(quoted.contains(&"> First") && quoted.contains(&"> Second") && quoted.contains(&"> Third"), "{text}");
     assert!(text.contains("- Sam: A B"), "{text}");
 }
+
+#[test]
+fn comment_tool_click_asks_for_a_point_and_drag_for_an_area() {
+    use crate::tools::{PointerEvent, PointerKind, ToolId};
+    let at = |kind, x, y| PointerEvent::at(kind, x, y, 1.0);
+    let mut s = Session::new();
+    s.set_tool(ToolId::Comment);
+    let last = |s: &Session| s.ui_requests.iter().rev().find(|r| r.kind == "comment.new").map(|r| r.data.clone());
+    // A press asks for nothing yet: the release says what it was.
+    s.pointer(&at(PointerKind::Down, 300.0, 200.0)).unwrap();
+    assert!(last(&s).is_none());
+    // A drag up and to the left marks out a region, shown while it goes on.
+    s.pointer(&at(PointerKind::Move, 180.0, 120.0)).unwrap();
+    let shown = s.tool.overlay.comment_area.expect("the region shows while dragging");
+    assert!(shown[0] < shown[2] && shown[1] < shown[3]);
+    s.pointer(&at(PointerKind::Up, 180.0, 120.0)).unwrap();
+    assert!(s.tool.overlay.comment_area.is_none(), "it goes when let go");
+    let req = last(&s).expect("an area comment is asked for");
+    assert_eq!((req["x"].as_f64(), req["y"].as_f64()), (Some(180.0), Some(120.0)), "from its top-left corner");
+    assert!(req["width"].as_f64().unwrap() > 0.0 && req["height"].as_f64().unwrap() > 0.0, "{req}");
+    // A click (a wobble inside the slop) asks for a comment on the point pressed.
+    s.ui_requests.clear();
+    s.pointer(&at(PointerKind::Down, 50.0, 60.0)).unwrap();
+    s.pointer(&at(PointerKind::Move, 51.0, 61.0)).unwrap();
+    assert!(s.tool.overlay.comment_area.is_none());
+    s.pointer(&at(PointerKind::Up, 51.0, 61.0)).unwrap();
+    let req = last(&s).expect("a point comment is asked for");
+    assert_eq!((req["x"].as_f64(), req["y"].as_f64()), (Some(50.0), Some(60.0)));
+    assert!(req.get("width").is_none(), "{req}");
+    // A flat drag (no height) is a click too.
+    s.ui_requests.clear();
+    s.pointer(&at(PointerKind::Down, 50.0, 60.0)).unwrap();
+    s.pointer(&at(PointerKind::Up, 150.0, 60.0)).unwrap();
+    assert!(last(&s).unwrap().get("width").is_none());
+}
+
+#[test]
+fn area_comments_follow_their_frame_and_keep_the_thread_workflow() {
+    let mut s = Session::new();
+    let screen = frame(&mut s, 100.0, 100.0, "Screen");
+    // The region pokes out of the frame at the top-left, but its middle is inside: it pins there.
+    let r = s.execute("comment.add", &json!({"x": 90, "y": 90, "width": 80, "height": 60, "text": "Spacing here", "anchor": true})).unwrap();
+    let id = r["id"].as_u64().unwrap();
+    assert_eq!(comment(&s, id).anchor, Some(screen));
+    let doc = s.doc().unwrap();
+    let b = comment(&s, id).area_bounds(doc).unwrap();
+    assert!(b.width() > 0.0 && b.height() > b.width() / 2.0 && b.x0 < 100.0);
+    // It moves with its frame, and the list reports its region.
+    s.execute("node.set", &json!({"id": screen, "props": {"x": 400}})).unwrap();
+    let listed = s.execute("comment.list", &json!({})).unwrap();
+    let c = &listed["comments"][0];
+    assert!(c["x"].as_f64().unwrap() > 300.0);
+    assert!(c["area"]["width"].as_f64().unwrap() > c["area"]["height"].as_f64().unwrap());
+    let moved = comment(&s, id).area_bounds(s.doc().unwrap()).unwrap();
+    assert!(moved.x0 > b.x0 && (moved.width() - b.width()).abs() < 1e-9);
+    // Replies and resolve work as on any thread; a reply reopens it.
+    s.execute("comment.resolve", &json!({"id": id})).unwrap();
+    s.execute("comment.reply", &json!({"id": id, "text": "Fixed?", "author": "Sam"})).unwrap();
+    assert!(!comment(&s, id).resolved && comment(&s, id).area.is_some());
+    // Opening it centred puts the region's middle, not its pin, in the middle of the view.
+    s.execute("comment.open", &json!({"id": id, "view": "center"})).unwrap();
+    let v = &s.ds().unwrap().view;
+    let mid = comment(&s, id).area_bounds(s.doc().unwrap()).unwrap().center();
+    assert!((v.cx - mid.x).abs() < 1e-6 && (v.cy - mid.y).abs() < 1e-6, "{} {}", v.cx, v.cy);
+    // The brief for an AI agent says it is about a region.
+    let p = s.execute("comment.prompt", &json!({"ids": [id]})).unwrap();
+    assert!(p["text"].as_str().unwrap().contains("- Area:"), "{p}");
+    // A point comment reports no region; a region needs both sides, each positive.
+    let point = add(&mut s, 10.0, 10.0, "Point", "You");
+    assert!(comment(&s, point).area.is_none());
+    for bad in [json!({"width": 10}), json!({"width": 0, "height": 5}), json!({"width": -4, "height": 5}), json!({"width": "x", "height": 5})] {
+        let mut p = json!({"x": 0, "y": 0, "text": "t"});
+        p.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+        assert!(s.execute("comment.add", &p).is_err(), "{p}");
+    }
+    // The region survives a save and a load.
+    let saved = serde_json::to_string(&comment(&s, id)).unwrap();
+    let back: Comment = serde_json::from_str(&saved).unwrap();
+    assert_eq!(back.area, comment(&s, id).area);
+    // Files from before area comments read as point comments.
+    let old: Comment = serde_json::from_str(&serde_json::to_string(&comment(&s, point)).unwrap()).unwrap();
+    assert!(old.area.is_none() && !serde_json::to_string(&old).unwrap().contains("area"));
+}

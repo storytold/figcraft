@@ -175,6 +175,38 @@ fn your_pins_drag_onto_another_frame() {
 }
 
 #[test]
+fn a_comment_tool_drag_posts_an_area_comment_and_a_click_a_point_one() {
+    let mut s = Session::new();
+    let f = id(&s.execute("node.create", &json!({"type": "frame", "x": 0, "y": 0, "width": 400, "height": 300})).unwrap());
+    let mut u = Ui::new(s);
+    u.run("view.set", json!({"zoom": 1, "cx": 200, "cy": 150}));
+    u.app.run("tool.set", json!({"tool": "comment"}));
+    let (from, to) = (u.app.to_screen(40.0, 30.0), u.app.to_screen(160.0, 110.0));
+    u.button(from, true);
+    for k in 1..=4 {
+        u.frame(vec![Event::PointerMoved(from + (to - from) * (k as f32 / 4.0))]);
+    }
+    assert!(u.app.session.tool.overlay.comment_area.is_some(), "the region shows while dragging");
+    u.button(to, false);
+    u.frame(vec![]);
+    let area = comments(&u)["draftArea"].clone();
+    assert!(area[0].as_f64().unwrap() > 0.0 && area[1].as_f64().unwrap() > 0.0, "the draft is about a region: {area}");
+    u.frame(vec![Event::Text("Tighten this group".into())]);
+    key(&mut u, Key::Enter, Modifiers::NONE);
+    let doc = u.app.session.doc().unwrap();
+    let c = doc.comments.last().expect("posted").clone();
+    assert_eq!(c.anchor, Some(f));
+    let b = c.area_bounds(doc).expect("an area comment");
+    assert!(b.x0 < 45.0 && b.y0 < 35.0 && b.x1 > 155.0 && b.y1 > 105.0, "the region dragged: {b:?}");
+    assert_eq!(comments(&u)["open"], c.id, "its thread opens");
+    // A click is a comment on a point, as before.
+    key(&mut u, Key::Escape, Modifiers::NONE);
+    let p = u.app.to_screen(300.0, 200.0);
+    click(&mut u, p);
+    assert!(comments(&u)["draft"].is_array() && comments(&u)["draftArea"].is_null());
+}
+
+#[test]
 fn shift_c_hides_the_pins_and_escape_closes_a_thread() {
     let mut s = Session::new();
     let c = add(&mut s, 100.0, 100.0, "Hello", "Sam");

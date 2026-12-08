@@ -92,6 +92,10 @@ pub struct Comment {
     pub y: f64,
     #[serde(default)]
     pub anchor: Option<NodeId>,
+    /// An area comment: the width and height of the region it is about, whose top-left corner is
+    /// the pin's point (in the same space as `x` and `y`). `None`: a comment on a point.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area: Option<[f64; 2]>,
     /// The message that starts the thread (its fields sit on the comment itself in the file).
     #[serde(flatten)]
     pub first: Message,
@@ -115,6 +119,24 @@ impl Comment {
             return (p.x, p.y);
         }
         (self.x, self.y)
+    }
+
+    /// An area comment's region on its page: its four corners clockwise from the pin's (the
+    /// anchor's rotation turns it with the anchor). `None` for a comment on a point.
+    pub fn area_corners(&self, doc: &Document) -> Option<[crate::geom::Point; 4]> {
+        let [w, h] = self.area?;
+        let t = match self.anchor.filter(|a| doc.node(*a).is_some()) {
+            Some(a) => doc.world_transform(a),
+            None => crate::geom::Affine::IDENTITY,
+        };
+        let (x, y) = (self.x, self.y);
+        Some([(x, y), (x + w, y), (x + w, y + h), (x, y + h)].map(|(px, py)| t * crate::geom::Point::new(px, py)))
+    }
+
+    /// The page box an area comment's region covers (`None` for a comment on a point).
+    pub fn area_bounds(&self, doc: &Document) -> Option<crate::geom::Rect> {
+        let [a, b, c, d] = self.area_corners(doc)?;
+        Some(crate::geom::Rect::from_points(a, c).union_pt(b).union_pt(d))
     }
 
     /// The messages in order: the first one, then the replies.

@@ -314,6 +314,7 @@ fn full_metadata_and_design_review_roundtrip_matches_legacy_json() {
         x: 10.0,
         y: 20.0,
         anchor: None,
+        area: None,
         first: figcraft_doc::Message::new("Alice", "Check contrast", 1_700_000_000),
         resolved: false,
         replies: Vec::new(),

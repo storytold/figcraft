@@ -441,6 +441,25 @@ fn message_json(m: &Message, people: &[&str], user: &str, legacy_user: Option<&s
     })
 }
 
+/// An area comment's region size as JSON (`{width, height}`), or null for a comment on a point.
+fn area_json(c: &Comment) -> Value {
+    c.area.map_or(Value::Null, |[w, h]| json!({"width": w, "height": h}))
+}
+
+/// The size of the region `comment.add` is given (`width` and `height`, both or neither), or none.
+fn area_param(cmd: &str, p: &Value) -> crate::Result<Option<[f64; 2]>> {
+    match (get(p, "width"), get(p, "height")) {
+        (None | Some(Value::Null), None | Some(Value::Null)) => Ok(None),
+        _ => {
+            let (w, h) = (req_num(cmd, p, "width")?, req_num(cmd, p, "height")?);
+            if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
+                return Err(bad(cmd, "`width` and `height` must be positive numbers"));
+            }
+            Ok(Some([w, h]))
+        }
+    }
+}
+
 /// JSON view of a comment as `user` sees it: its page position, frame, read state and link, the
 /// first message's fields, and the replies; mentions resolve against `people` (`mentionable`).
 pub fn comment_json(doc: &Document, c: &Comment, user: &str, people: &[&str], legacy_user: Option<&str>) -> Value {
@@ -449,7 +468,7 @@ pub fn comment_json(doc: &Document, c: &Comment, user: &str, people: &[&str], le
     let mut v = message_json(&c.first, people, user, legacy_user);
     let extra = json!({
         "id": c.id, "page": c.page, "pageName": doc.node(c.page).map(|n| n.name.as_str()),
-        "x": x, "y": y, "anchor": c.anchor,
+        "x": x, "y": y, "anchor": c.anchor, "area": area_json(c),
         "frame": frame, "frameName": frame.and_then(|f| doc.node(f)).map(|n| n.name.as_str()),
         "resolved": c.resolved, "unread": c.is_unread(user), "link": link(c.id),
         "replies": c.replies.iter().map(|m| message_json(m, people, user, legacy_user)).collect::<Vec<_>>(),
@@ -482,7 +501,7 @@ fn comment_brief_json(doc: &Document, c: &Comment, user: &str, people: &[&str], 
     json!({
         "id": c.id, "page": c.page,
         "pageName": doc.node(c.page).map(|n| clip_chars(&n.name, 80)),
-        "x": x, "y": y, "anchor": c.anchor,
+        "x": x, "y": y, "anchor": c.anchor, "area": area_json(c),
         "frame": frame, "frameName": frame.and_then(|f| doc.node(f)).map(|n| clip_chars(&n.name, 80)),
         "resolved": c.resolved, "unread": c.is_unread(user), "link": link(c.id),
         "author": clip_chars(&c.first.author, 80), "agent": c.first.agent, "preview": clip_chars(&c.first.text, 160),
@@ -498,7 +517,10 @@ fn reveal(s: &mut Session, id: u64, how: &str) -> crate::Result<()> {
         return Err(bad("comment.open", format!("comment {id} is on a deleted page")));
     }
     let (x, y) = c.position(doc);
-    let frame = frame_of(doc, c).and_then(|f| doc.world_bounds(f));
+    let area = c.area_bounds(doc);
+    let frame = frame_of(doc, c).and_then(|f| doc.world_bounds(f)).map(|b| area.map_or(b, |a| b.union(a))).or(area);
+    // An area comment centres on its region.
+    let (x, y) = area.map_or((x, y), |a| (a.center().x, a.center().y));
     let page = c.page;
     let ds = s.ds_mut()?;
     let switched = ds.page != page;
@@ -599,6 +621,9 @@ fn thread_section(doc: &Document, c: &Comment, room: usize) -> (String, bool) {
         let _ = writeln!(section, "- Anchor: page point");
     }
     let _ = writeln!(section, "- Point: x {x:.1}, y {y:.1} (page units)");
+    if let Some([w, h]) = c.area {
+        let _ = writeln!(section, "- Area: {w:.1} × {h:.1} from the point (the region the comment is about)");
+    }
     let _ = writeln!(section, "- Author: {}", single_line(&c.first.author));
     let _ = writeln!(section, "- Link: {}", link(c.id));
     let _ = writeln!(section, "- Status: {}\n", if c.resolved { "resolved" } else { "open" });
@@ -694,19 +719,22 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "comment.add",
             "Add comment",
-            "{x, y, text, page?, author?, anchor? (node id to pin to; true = innermost frame under the point), within? (with anchor true: search only inside this frame on the page, which is the anchor when no child holds the point)}",
+            "{x, y, text, page?, author?, width?, height? (both: an area comment on the region of that size from x, y, its top-left corner, where the pin sits), anchor? (node id to pin to; true = innermost frame under the point, or under an area's middle), within? (with anchor true: search only inside this frame on the page, which is the anchor when no child holds the point)}",
             true,
             |s, p| {
                 let x = req_num("comment.add", p, "x")?;
                 let y = req_num("comment.add", p, "y")?;
                 let text = text("comment.add", p)?;
+                let area = area_param("comment.add", p)?;
                 let who = author(s, p);
                 let page = id(p, "page").unwrap_or(s.page()?);
                 let doc = s.doc()?;
                 if !doc.pages.contains(&page) {
                     return Err(bad("comment.add", format!("{page} is not a page")));
                 }
-                let anchor = anchor_at(doc, page, x, y, get(p, "anchor"), id(p, "within"));
+                // An area goes with the frame that holds its middle.
+                let (ax, ay) = area.map_or((x, y), |[w, h]| (x + w / 2.0, y + h / 2.0));
+                let anchor = anchor_at(doc, page, ax, ay, get(p, "anchor"), id(p, "within"));
                 let (lx, ly) = local(doc, anchor, x, y);
                 let mut c = Comment {
                     id: s.doc_mut()?.new_comment_id(),
@@ -714,6 +742,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     x: lx,
                     y: ly,
                     anchor,
+                    area,
                     first: new_message(s, who.clone(), text),
                     resolved: false,
                     replies: Vec::new(),
@@ -888,8 +917,12 @@ pub fn specs() -> Vec<CommandSpec> {
             let doc = s.doc()?;
             let page = s.page()?;
             let ids: Vec<u64> = get(p, "ids").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
-            let pts: Vec<geom::Point> =
-                ids.iter().filter_map(|i| doc.comment(*i)).filter(|c| c.page == page).map(|c| geom::Point::from(c.position(doc))).collect();
+            let pts: Vec<geom::Point> = ids
+                .iter()
+                .filter_map(|i| doc.comment(*i))
+                .filter(|c| c.page == page)
+                .flat_map(|c| std::iter::once(geom::Point::from(c.position(doc))).chain(c.area_corners(doc).into_iter().flatten()))
+                .collect();
             let Some(first) = pts.first() else { return Err(bad("comment.zoom", "`ids` names no comment on this page")) };
             let r = pts.iter().fold(geom::Rect::from_points(*first, *first), |r, pt| r.union_pt(*pt));
             let v = &mut s.ds_mut()?.view;

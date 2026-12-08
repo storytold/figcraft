@@ -582,6 +582,10 @@ impl Session {
                 Ok(())
             }
             Gesture::Vector(_) | Gesture::ShapeBuild { .. } | Gesture::Origin => Ok(()),
+            Gesture::CommentArea { start } => {
+                self.tool.overlay.comment_area = super::comment_area(ev, *start);
+                Ok(())
+            }
             Gesture::Connect { from, start } => {
                 let (from, start) = (*from, *start);
                 self.connect_drag(ev, from, start);

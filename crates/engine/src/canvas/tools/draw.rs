@@ -284,6 +284,7 @@ impl Session {
             Gesture::TextSelect { .. } | Gesture::TextBox { .. } | Gesture::Marquee { .. } | Gesture::None => {}
             Gesture::PenDrag { .. } | Gesture::ShapeBuild { .. } | Gesture::Origin => {}
             Gesture::Vector(_) => self.commit_interaction()?,
+            Gesture::CommentArea { start } => self.comment_area_up(ev, start),
         }
         if let Ok(ds) = self.ds_mut() {
             ds.revision += 1;
