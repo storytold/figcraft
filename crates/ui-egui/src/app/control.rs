@@ -118,6 +118,7 @@ impl FigApp {
         state["viewOnly"] = json!(self.ui.view_only.as_ref().map(crate::view_only::ViewOnly::inspect));
         state["frameTimes"] = self.frame_stats.times();
         state["notices"] = self.ui.notices.inspect();
+        state["versionCompare"] = json!(self.ui.version_compare.as_ref().map(|c| json!({"from": c.from, "to": c.to, "mode": if c.mode == dev_compare::Mode::Overlay { "overlay" } else { "sideBySide" }, "split": c.split})));
         state
     }
 }
