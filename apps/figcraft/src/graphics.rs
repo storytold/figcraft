@@ -53,7 +53,9 @@
 //! on another GPU have to be handed to it: KWin on a desktop whose NVIDIA card drives the monitors
 //! refused those of the processor's AMD graphics, the window's surface was lost and the app ended
 //! before any fallback could run (#3265). A laptop whose panel hangs off its power-saving GPU still
-//! draws there (#316). With monitors on several GPUs, or none found, the power-saving GPU draws.
+//! draws there (#316). With monitors on several GPUs, on two cards of the same model, or none
+//! found, the power-saving GPU draws. When one GPU drives them, the high-performance start after a
+//! failure takes another GPU than that one, so it still tries the GPU the first start didn't.
 //!
 //! `WGPU_BACKEND` (`dx12`, `vulkan`, `gl`, `metal`) still names the backend on every system, and
 //! is then the one attempt. `WGPU_DX12_COMPILER`, `WGPU_DX12_PRESENTATION_SYSTEM`,
@@ -61,7 +63,7 @@
 //! presentation, the validation and the GPU; with `WGPU_POWER_PREF` set the monitors don't choose.
 
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -183,35 +185,44 @@ pub fn monitor_gpu(drm: &Path) -> Option<PciId> {
         let text = std::fs::read_to_string(path).ok()?;
         u32::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok()
     };
-    let mut gpus = BTreeSet::new();
+    // Every PCI card by name, and the cards with a monitor connected.
+    let mut cards = BTreeMap::new();
+    let mut connected = BTreeSet::new();
     for entry in std::fs::read_dir(drm).ok()?.flatten() {
         let name = entry.file_name();
-        let Some((card, _connector)) = name.to_str().and_then(|n| n.split_once('-')) else { continue };
-        if !card.starts_with("card") {
-            continue;
-        }
-        let connected = std::fs::read_to_string(entry.path().join("status")).is_ok_and(|s| s.trim() == "connected");
-        if !connected {
-            continue;
-        }
-        let device = drm.join(card).join("device");
-        if let (Some(vendor), Some(id)) = (hex(&device.join("vendor")), hex(&device.join("device"))) {
-            gpus.insert((vendor, id));
+        let Some(name) = name.to_str().filter(|n| n.starts_with("card")) else { continue };
+        match name.split_once('-') {
+            Some((card, _connector)) => {
+                if std::fs::read_to_string(entry.path().join("status")).is_ok_and(|s| s.trim() == "connected") {
+                    connected.insert(card.to_owned());
+                }
+            }
+            None => {
+                let device = entry.path().join("device");
+                if let (Some(vendor), Some(id)) = (hex(&device.join("vendor")), hex(&device.join("device"))) {
+                    cards.insert(name.to_owned(), (vendor, id));
+                }
+            }
         }
     }
-    let mut gpus = gpus.into_iter();
-    match (gpus.next(), gpus.next()) {
-        (Some(gpu), None) => Some(gpu),
-        _ => None,
-    }
+    let mut driving = connected.iter().filter_map(|card| cards.get(card));
+    let gpu = match (driving.next(), driving.next()) {
+        (Some(&gpu), None) => gpu,
+        _ => return None,
+    };
+    // Two cards of the same model can't be told apart among wgpu's adapters.
+    (cards.values().filter(|&&ids| ids == gpu).count() == 1).then_some(gpu)
 }
 
 /// Which of `adapters` draws the window: the first on the GPU that drives the monitors
 /// (`monitors`, [`monitor_gpu`]), otherwise the first of the kind `preference` asks for, ranked as
-/// wgpu ranks them. None when there are no adapters.
-pub fn choose(adapters: &[AdapterInfo], monitors: Option<PciId>, preference: PowerPreference) -> Option<usize> {
+/// wgpu ranks them. With `other` (the high-performance start after one failed) the first of that
+/// kind that isn't on the monitors' GPU, so the start after a failure tries the other GPU whichever
+/// drives the monitors; the monitors' GPU when there is no other. None when there are no adapters.
+pub fn choose(adapters: &[AdapterInfo], monitors: Option<PciId>, preference: PowerPreference, other: bool) -> Option<usize> {
     let on_monitors = |a: &AdapterInfo| monitors.is_some_and(|(vendor, device)| device != 0 && a.vendor == vendor && a.device == device);
-    if let Some(i) = adapters.iter().position(on_monitors) {
+    let others = adapters.iter().any(|a| !on_monitors(a));
+    if !other && let Some(i) = adapters.iter().position(on_monitors) {
         return Some(i);
     }
     let rank = |a: &AdapterInfo| match (a.device_type, preference) {
@@ -223,18 +234,19 @@ pub fn choose(adapters: &[AdapterInfo], monitors: Option<PciId>, preference: Pow
         (DeviceType::VirtualGpu, _) => 3,
         (DeviceType::Cpu, _) => 4,
     };
-    adapters.iter().enumerate().min_by_key(|(_, a)| rank(a)).map(|(i, _)| i)
+    adapters.iter().enumerate().filter(|(_, a)| !(other && others && on_monitors(a))).min_by_key(|(_, a)| rank(a)).map(|(i, _)| i)
 }
 
 /// Draw on `monitors`, the GPU that drives the monitors ([`monitor_gpu`]), among the adapters that
-/// can show the window's surface; on the GPU the power preference names when none is on it.
-pub fn follow_monitors(options: &mut WgpuConfiguration, monitors: PciId) {
+/// can show the window's surface; on the GPU the power preference names when none is on it. With
+/// `other` (the high-performance start after one failed) on another GPU than the monitors' one.
+pub fn follow_monitors(options: &mut WgpuConfiguration, monitors: PciId, other: bool) {
     let WgpuSetup::CreateNew(create) = &mut options.wgpu_setup else { return };
     let preference = create.power_preference;
     create.native_adapter_selector = Some(Arc::new(move |adapters: &[wgpu::Adapter], surface: Option<&wgpu::Surface<'_>>| {
         let usable: Vec<&wgpu::Adapter> = adapters.iter().filter(|a| surface.is_none_or(|s| a.is_surface_supported(s))).collect();
         let infos: Vec<AdapterInfo> = usable.iter().map(|a| a.get_info()).collect();
-        let chosen = choose(&infos, Some(monitors), preference).ok_or_else(|| "no GPU can show the window".to_owned())?;
+        let chosen = choose(&infos, Some(monitors), preference, other).ok_or_else(|| "no GPU can show the window".to_owned())?;
         Ok(usable[chosen].clone())
     }));
 }
@@ -268,12 +280,12 @@ impl Plan {
         );
         if let Some(attempt) = plan.attempt() {
             apply(options, attempt);
-            // The high-performance attempt tries the other GPU on purpose, and `WGPU_POWER_PREF` wins.
-            if cfg!(target_os = "linux") && !attempt.fast && std::env::var_os("WGPU_POWER_PREF").is_none() {
+            // `WGPU_POWER_PREF` wins; the high-performance attempt tries the GPU the first didn't.
+            if cfg!(target_os = "linux") && std::env::var_os("WGPU_POWER_PREF").is_none() {
                 match monitor_gpu(Path::new(DRM)) {
                     Some(gpu @ (vendor, device)) => {
                         log::info!("graphics: the monitors are on {vendor:04x}:{device:04x}");
-                        follow_monitors(options, gpu);
+                        follow_monitors(options, gpu, attempt.fast);
                     }
                     None => log::info!("graphics: no one GPU drives the monitors; drawing on the power-saving one"),
                 }

@@ -286,8 +286,14 @@ fn the_monitor_gpu_is_the_one_card_with_a_monitor_connected() {
     // A USB dock's card has no PCI device: it doesn't make the monitors ambiguous.
     let dock = drm("dock", &[("card0", Some(NVIDIA)), ("card2", None)], &[("card0-DP-1", "connected"), ("card2-DVI-I-1", "connected")]);
     assert_eq!(monitor_gpu(&dock), Some(NVIDIA));
+    // Two cards of one model can't be told apart among the adapters, whichever drives the monitors.
+    let twins = [("card0", Some(NVIDIA)), ("card1", Some(NVIDIA))];
+    let twin_monitors = drm("twins", &twins, &[("card0-DP-1", "connected"), ("card1-DP-2", "connected")]);
+    assert_eq!(monitor_gpu(&twin_monitors), None, "two identical cards with monitors");
+    let one_twin = drm("one-twin", &twins, &[("card0-DP-1", "connected"), ("card1-DP-2", "disconnected")]);
+    assert_eq!(monitor_gpu(&one_twin), None, "monitors on one of two identical cards");
     assert_eq!(monitor_gpu(&desktop.join("missing")), None, "no DRM devices");
-    for dir in [desktop, laptop, both, none, dock] {
+    for dir in [desktop, laptop, both, none, dock, twin_monitors, one_twin] {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
@@ -305,26 +311,43 @@ fn the_window_draws_on_the_gpu_that_drives_the_monitors() {
         adapter(DeviceType::DiscreteGpu, Backend::Gl, (0x10de, 0)),
     ];
     let low = PowerPreference::LowPower;
-    assert_eq!(choose(&adapters, Some(NVIDIA), low), Some(1), "the compositor's GPU, not the power-saving one (#3265)");
-    assert_eq!(choose(&adapters, Some(AMD), low), Some(0), "a laptop's panel on the power-saving GPU keeps it (#316)");
-    assert_eq!(choose(&adapters, None, low), Some(0), "unknown monitors: the power-saving GPU");
-    assert_eq!(choose(&adapters, Some((0x8086, 0x9a49)), low), Some(0), "no adapter on the monitors' GPU");
-    assert_eq!(choose(&adapters, None, PowerPreference::HighPerformance), Some(1));
+    assert_eq!(choose(&adapters, Some(NVIDIA), low, false), Some(1), "the compositor's GPU, not the power-saving one (#3265)");
+    assert_eq!(choose(&adapters, Some(AMD), low, false), Some(0), "a laptop's panel on the power-saving GPU keeps it (#316)");
+    assert_eq!(choose(&adapters, None, low, false), Some(0), "unknown monitors: the power-saving GPU");
+    assert_eq!(choose(&adapters, Some((0x8086, 0x9a49)), low, false), Some(0), "no adapter on the monitors' GPU");
+    assert_eq!(choose(&adapters, None, PowerPreference::HighPerformance, false), Some(1));
     // An OpenGL adapter without a device id never counts as the monitors' GPU.
-    assert_eq!(choose(&adapters[2..], Some((0x10de, 0)), low), Some(1), "ranked by kind instead");
-    assert_eq!(choose(&adapters[2..3], Some(NVIDIA), low), Some(0), "the processor when nothing else can show the window");
-    assert_eq!(choose(&[], Some(NVIDIA), low), None);
+    assert_eq!(choose(&adapters[2..], Some((0x10de, 0)), low, false), Some(1), "ranked by kind instead");
+    assert_eq!(choose(&adapters[2..3], Some(NVIDIA), low, false), Some(0), "the processor when nothing else can show the window");
+    assert_eq!(choose(&[], Some(NVIDIA), low, false), None);
+}
+
+#[test]
+fn the_start_after_a_failure_tries_the_gpu_the_first_start_did_not() {
+    let adapters = [adapter(DeviceType::IntegratedGpu, Backend::Vulkan, AMD), adapter(DeviceType::DiscreteGpu, Backend::Vulkan, NVIDIA)];
+    let high = PowerPreference::HighPerformance;
+    // The discrete GPU drives the monitors: the first start took it, the next takes the integrated one.
+    assert_eq!(choose(&adapters, Some(NVIDIA), PowerPreference::LowPower, false), Some(1));
+    assert_eq!(choose(&adapters, Some(NVIDIA), high, true), Some(0), "not the discrete GPU that just failed");
+    // The integrated GPU drives the monitors (#316): the first start took it, the next the discrete one.
+    assert_eq!(choose(&adapters, Some(AMD), PowerPreference::LowPower, false), Some(0));
+    assert_eq!(choose(&adapters, Some(AMD), high, true), Some(1), "not the integrated GPU that just failed");
+    // With only the monitors' GPU it is tried again rather than nothing.
+    assert_eq!(choose(&adapters[1..], Some(NVIDIA), high, true), Some(0));
 }
 
 #[test]
 fn following_the_monitors_keeps_the_power_preference_for_the_rest() {
-    let mut options = WgpuConfiguration::default();
-    apply(&mut options, normal(Backends::VULKAN));
-    follow_monitors(&mut options, NVIDIA);
-    let create = create_new(&options).expect("eframe creates the instance");
-    assert!(create.native_adapter_selector.is_some(), "the adapter is chosen among those that show the window");
-    if std::env::var_os("WGPU_POWER_PREF").is_none() {
-        assert_eq!(create.power_preference, PowerPreference::LowPower);
+    for attempt in [normal(Backends::VULKAN), fast(Backends::VULKAN)] {
+        let mut options = WgpuConfiguration::default();
+        apply(&mut options, attempt);
+        follow_monitors(&mut options, NVIDIA, attempt.fast);
+        let create = create_new(&options).expect("eframe creates the instance");
+        assert!(create.native_adapter_selector.is_some(), "the adapter is chosen among those that show the window");
+        if std::env::var_os("WGPU_POWER_PREF").is_none() {
+            let want = if attempt.fast { PowerPreference::HighPerformance } else { PowerPreference::LowPower };
+            assert_eq!(create.power_preference, want);
+        }
     }
 }
 
