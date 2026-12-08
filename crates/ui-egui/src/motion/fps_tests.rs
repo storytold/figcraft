@@ -129,37 +129,23 @@ fn play_pause(u: &mut Ui) {
     }
 }
 
-/// Plays `n` frames `step` seconds apart on the app's frame clock, each with the render it asked
-/// for finished before the next (egui reruns each pass when `discard`); the last readout.
-fn play_at(u: &mut Ui, step: f64, n: usize, discard: bool) -> (f64, u32) {
-    let mut last = None;
-    for _ in 0..n {
-        wait_for_render(&u.app);
-        // The harness adds 1/60 s itself; move the clock so the frames land `step` apart.
-        let now = u.app.clock.now();
-        u.advance_clock(now + step - 1.0 / 60.0);
-        let out = if discard { u.frame_raw_with_discard(RawInput::default()) } else { u.frame_raw(RawInput::default()) };
-        let (readout, delay) = read(&out);
-        assert!(delay < Duration::from_secs(1), "playback must keep the frames coming: {delay:?}");
-        last = readout;
-    }
-    let (measured, target) = last.expect("a frame-rate readout while the animation plays");
-    (measured.expect("a measured rate"), target)
-}
-
-/// One frame `1/60 s` after the last, which egui runs twice (the first pass discarded), with a new
-/// image going on screen in each pass: only the second is ever presented.
-fn frame_with_two_images(u: &mut Ui, next: &mut u64) -> egui::FullOutput {
-    let t = u.app.clock.now() + 1.0 / 60.0;
+/// One playback frame `step` seconds after the last on the app's frame clock, with a new image
+/// going on screen in it: a stand-in for a finished render, so the rate doesn't hang on how fast the
+/// machine renders. With `rerun`, egui runs the frame twice (the first pass discarded) and an image
+/// arrives in each pass; only the second is ever presented.
+fn frame_with_image(u: &mut Ui, step: f64, next: &mut u64, rerun: bool) -> egui::FullOutput {
+    let t = u.app.clock.now() + step;
     u.advance_clock(t);
     let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0))), time: Some(t), ..Default::default() };
     let Ui { ctx, app, .. } = u;
     app.before_input(ctx);
     let mut out = ctx.run_ui(input, |ui| {
         app.ui(ui);
-        *next += 1;
+        // Far above any request the real renders number, so every image is new and the last one a
+        // frame takes is the one on screen.
+        *next = (*next).max(1 << 40) + 1;
         app.canvas.set_tex_seq(*next);
-        if ui.ctx().current_pass_index() == 0 {
+        if rerun && ui.ctx().current_pass_index() == 0 {
             ui.ctx().request_discard("a render arrives in each pass");
         }
     });
@@ -167,18 +153,25 @@ fn frame_with_two_images(u: &mut Ui, next: &mut u64) -> egui::FullOutput {
     out
 }
 
+/// Plays `n` frames `step` seconds apart, a new image in each; the last readout.
+fn play_at(u: &mut Ui, step: f64, n: usize, rerun: bool) -> (f64, u32) {
+    let mut next = 0;
+    let mut last = None;
+    for _ in 0..n {
+        let (readout, delay) = read(&frame_with_image(u, step, &mut next, rerun));
+        assert!(delay < Duration::from_secs(1), "playback must keep the frames coming: {delay:?}");
+        last = readout;
+    }
+    let (measured, target) = last.expect("a frame-rate readout while the animation plays");
+    (measured.expect("a measured rate"), target)
+}
+
 #[test]
 fn images_taken_in_a_discarded_pass_are_not_frames() {
     let mut u = setup();
     play_pause(&mut u);
     assert!(u.app.ui.motion.playing);
-    // Far above any request the real renders number, so every image is new.
-    let mut next = 1 << 40;
-    let mut last = None;
-    for _ in 0..90 {
-        last = read(&frame_with_two_images(&mut u, &mut next)).0;
-    }
-    let measured = last.and_then(|(m, _)| m).expect("a measured rate");
+    let (measured, _) = play_at(&mut u, 1.0 / 60.0, 90, true);
     assert!((55.0..=65.0).contains(&measured), "one presented image a frame at 60 Hz reads about 60: {measured}");
 }
 
@@ -209,9 +202,6 @@ fn the_readout_shows_while_playing_and_the_idle_timeline_draws_nothing() {
     assert!((55.0..=65.0).contains(&fast), "a new image every 1/60 s reads about 60: {fast}");
     let (slow, _) = play_at(&mut u, 1.0 / 20.0, 60, false);
     assert!((17.0..=23.0).contains(&slow), "a new image every 1/20 s reads about 20: {slow}");
-    // A pass egui reruns shows the same image: it is not another frame.
-    let (rerun, _) = play_at(&mut u, 1.0 / 60.0, 90, true);
-    assert!((55.0..=65.0).contains(&rerun), "rerun passes must not count twice: {rerun}");
 
     play_pause(&mut u);
     assert!(!u.app.ui.motion.playing, "the pause button stops playback");
