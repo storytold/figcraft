@@ -42,6 +42,27 @@ fn where_and_how_big_a_sketch_is_drawn_doesnt_change_its_shape() {
     assert!(small.similarity(&big) > small.similarity(&circle));
 }
 
+/// Coordinates at the ends of what a number can hold, huge or tiny, keep their shape: nothing
+/// overflows on the way to the grid.
+#[test]
+fn extreme_coordinates_keep_their_shape() {
+    let square = sketch_shape(&[square_stroke(0.0, 0.0, 10.0)]).unwrap();
+    let circle = sketch_shape(&[circle_stroke(0.0, 0.0, 10.0, 64)]).unwrap();
+    let m = f64::MAX;
+    let corners = |lo: f64, hi: f64| vec![(lo, lo), (hi, lo), (hi, hi), (lo, hi), (lo, lo)];
+    for (what, strokes) in [
+        ("the widest box", vec![corners(-m, m)]),
+        ("far from the origin", vec![corners(m * 0.5, m)]),
+        ("a tiny box", vec![corners(0.0, 1e-300)]),
+        ("a box of subnormals", vec![corners(0.0, 1e-310)]),
+    ] {
+        let shape = sketch_shape(&strokes).unwrap();
+        let d = shape.distance(&square);
+        assert!(d.is_finite() && d < shape.distance(&circle), "{what}: {d} vs {}", shape.distance(&circle));
+        assert!(shape.ink_cells() > square.ink_cells() / 2, "{what}: the outline is drawn, not one cell");
+    }
+}
+
 #[test]
 fn a_drawing_finds_the_icon_of_its_shape_first_even_a_filled_one() {
     let icons = vec![("bar".to_string(), bar()), ("circle".to_string(), filled_disc()), ("square".to_string(), filled_square())];

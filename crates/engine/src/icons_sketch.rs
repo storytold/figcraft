@@ -116,28 +116,50 @@ fn distance_map(cells: &[bool]) -> Vec<u16> {
     d
 }
 
+/// Cells between the first and last row or column the ink spans.
+const SPAN: f64 = GRID as f64 - 1.0 - 2.0 * MARGIN;
+
 /// Maps points inside a box onto the grid: the longer side fills it, the shorter is centred.
+///
+/// Any finite points map to finite grid positions: distances are taken between halves (half of
+/// `f64::MAX` minus half of `-f64::MAX` is still finite), and a point's place in the box is a
+/// fraction of its side rather than a span times a scale that a tiny side would make infinite.
 struct Fit {
-    min: (f64, f64),
-    scale: f64,
+    /// Half the box's top-left corner.
+    half_min: (f64, f64),
+    /// Half the box's longer side; 0 for a box of no size.
+    half_side: f64,
     offset: (f64, f64),
 }
 
 impl Fit {
     fn new(min: (f64, f64), max: (f64, f64)) -> Self {
-        let span = GRID as f64 - 1.0 - 2.0 * MARGIN;
-        let (w, h) = (max.0 - min.0, max.1 - min.1);
-        let side = w.max(h);
-        let scale = if side > 0.0 { span / side } else { 0.0 };
-        let offset = (MARGIN + (span - w * scale) / 2.0, MARGIN + (span - h * scale) / 2.0);
-        Self { min, scale, offset }
+        let half_min = (min.0 / 2.0, min.1 / 2.0);
+        let (half_w, half_h) = (max.0 / 2.0 - half_min.0, max.1 / 2.0 - half_min.1);
+        let half_side = half_w.max(half_h);
+        let used = |half: f64| if half_side > 0.0 { half / half_side * SPAN } else { 0.0 };
+        let offset = (MARGIN + (SPAN - used(half_w)) / 2.0, MARGIN + (SPAN - used(half_h)) / 2.0);
+        Self { half_min, half_side, offset }
+    }
+
+    /// Where `p` falls on the grid, in cells (fractions between them).
+    fn pos(&self, p: (f64, f64)) -> (f64, f64) {
+        let to = |v: f64, half_min: f64, off: f64| {
+            if self.half_side > 0.0 { (v / 2.0 - half_min) / self.half_side * SPAN + off } else { off }
+        };
+        (to(p.0, self.half_min.0, self.offset.0), to(p.1, self.half_min.1, self.offset.1))
     }
 
     /// The cell `p` falls in.
     fn cell(&self, p: (f64, f64)) -> usize {
-        let to = |v: f64, min: f64, off: f64| ((v - min) * self.scale + off).round().clamp(0.0, GRID as f64 - 1.0) as usize;
-        to(p.1, self.min.1, self.offset.1) * GRID + to(p.0, self.min.0, self.offset.0)
+        cell_at(self.pos(p))
     }
+}
+
+/// The cell at grid position `g`.
+fn cell_at(g: (f64, f64)) -> usize {
+    let to = |v: f64| v.round().clamp(0.0, GRID as f64 - 1.0) as usize;
+    to(g.1) * GRID + to(g.0)
 }
 
 /// Why a sketch has no shape to search with. Its text is for automation; the interface words each
@@ -190,13 +212,14 @@ pub fn sketch_shape(strokes: &[Vec<(f64, f64)>]) -> std::result::Result<Shape, S
             cells[fit.cell(*only)] = true;
         }
         for pair in stroke.windows(2) {
-            let (a, b) = (pair[0], pair[1]);
+            // On the grid, where every distance is a few cells at most.
+            let (a, b) = (fit.pos(pair[0]), fit.pos(pair[1]));
             // Steps of under half a cell leave no gaps in the line.
-            let len = (b.0 - a.0).hypot(b.1 - a.1) * fit.scale;
+            let len = (b.0 - a.0).hypot(b.1 - a.1);
             let steps = (len * 2.0).ceil().clamp(1.0, (GRID * 4) as f64) as usize;
             for k in 0..=steps {
                 let t = k as f64 / steps as f64;
-                cells[fit.cell((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t))] = true;
+                cells[cell_at((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t))] = true;
             }
         }
     }
@@ -277,8 +300,9 @@ pub fn shapes(lib: &'static Library, variant: &str) -> Arc<[(String, Shape)]> {
         parts.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
     });
     let built: Arc<[(String, Shape)]> = built.into();
-    // An empty list isn't kept: the library may be installing.
-    if !built.is_empty() {
+    // Kept once there were icons to build from, even when none of them rendered: building again
+    // would give the same. Without icons it isn't kept: the library may be installing.
+    if !all.is_empty() {
         SHAPES.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(HashMap::new).insert(key, built.clone());
     }
     built

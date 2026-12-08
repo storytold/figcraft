@@ -153,3 +153,28 @@ fn a_drawing_finds_the_downloaded_icon_of_its_shape() {
     assert_eq!(found["icons"][0]["name"], "square", "{found}");
     assert!(found["icons"][0]["score"].as_f64().is_some_and(|v| v > 0.0 && v <= 1.0), "{found}");
 }
+
+/// A variant whose icons all fail to render is built once and comes back empty, rather than being
+/// built again every time the interface asks.
+#[test]
+fn icons_that_dont_render_are_shaped_once_not_forever() {
+    let _one = PHOSPHOR.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let blank = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"></svg>"#;
+    let archive = tgz(&[
+        ("package/assets/regular/star.svg", SQUARE),
+        ("package/assets/thin/blank-thin.svg", blank),
+        ("package/assets/thin/broken-thin.svg", "<svg"),
+    ]);
+    assert_eq!(unpack(&LIBRARIES[0], &archive, &dir().unwrap()), Ok(3));
+    let ready = || super::sketch::shapes_ready(&LIBRARIES[0], "thin");
+    let started = std::time::Instant::now();
+    let built = loop {
+        if let Some(built) = ready() {
+            break built;
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(60), "the shapes kept being built");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert!(built.is_empty(), "no icon had a shape");
+    assert!(ready().is_some_and(|s| s.is_empty()), "the empty result is kept");
+}

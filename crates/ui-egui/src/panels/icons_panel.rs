@@ -275,17 +275,15 @@ fn sketch_pad(ui: &mut Ui, c: &mut Choice) {
             c.drawing = add_point(&mut c.strokes, local(pad.clamp(p)), true);
         }
     }
-    if resp.dragged()
+    // The frame the button comes up on can also carry the last move: its point ends the stroke.
+    let stopped = resp.drag_stopped();
+    if (resp.dragged() || stopped)
         && c.drawing
-        && let Some(p) = resp.interact_pointer_pos()
+        && let Some(p) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos()))
     {
-        let p = local(pad.clamp(p));
-        // Points closer than a point and a half add nothing to the shape.
-        if c.strokes.last().and_then(|s| s.last()).is_none_or(|q| (p.0 - q.0).hypot(p.1 - q.1) >= 1.5) {
-            c.drawing = add_point(&mut c.strokes, p, false);
-        }
+        c.drawing = extend_stroke(&mut c.strokes, local(pad.clamp(p)));
     }
-    if resp.drag_stopped() {
+    if stopped {
         c.drawing = false;
     }
     if resp.clicked()
@@ -326,6 +324,15 @@ fn add_point(strokes: &mut Vec<Vec<(f64, f64)>>, p: (f64, f64), new_stroke: bool
     true
 }
 
+/// Carry the stroke being drawn on to `p`, unless `p` is too near its last point to add anything
+/// (under a point and a half); false once the drawing is full.
+fn extend_stroke(strokes: &mut Vec<Vec<(f64, f64)>>, p: (f64, f64)) -> bool {
+    if strokes.last().and_then(|s| s.last()).is_some_and(|q| (p.0 - q.0).hypot(p.1 - q.1) < 1.5) {
+        return true;
+    }
+    add_point(strokes, p, false)
+}
+
 /// What's wrong with the drawing, in the user's language.
 fn sketch_problem(e: SketchError) -> &'static str {
     match e {
@@ -359,7 +366,11 @@ fn sketch_hits(ui: &Ui, lib: &'static Library, c: &Choice) -> (Option<Ranking>, 
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
                 return (Some(Err(tr("Getting the icons ready to compare with your drawing…").to_string())), false);
             };
-            Ok(icons::sketch::rank(&shape, &shapes, &c.query).into_iter().map(|(n, _)| n.to_string()).collect::<Arc<[String]>>())
+            if shapes.is_empty() {
+                Err(tr("None of these icons could be compared with a drawing. Search them by name instead.").to_string())
+            } else {
+                Ok(icons::sketch::rank(&shape, &shapes, &c.query).into_iter().map(|(n, _)| n.to_string()).collect::<Arc<[String]>>())
+            }
         }
     };
     ui.data_mut(|d| d.insert_temp(id, SketchHits { key, hits: hits.clone() }));
@@ -458,6 +469,34 @@ mod tests {
         c.strokes.clear();
         c.strokes.push(vec![(0.0, 40.0), (20.0, 0.0), (40.0, 40.0)]);
         assert!(square != sketch_key("phosphor", &c), "a new drawing isn't the old one");
+    }
+
+    /// A stroke whose last move comes in the same frame as the release still ends where the
+    /// pointer came up.
+    #[test]
+    fn a_stroke_ends_at_the_point_it_was_released() {
+        use egui::{Event, PointerButton, RawInput};
+        let ctx = egui::Context::default();
+        let mut c = Choice { sketching: true, ..Choice::default() };
+        let (a, b, end) = (pos2(80.0, 80.0), pos2(120.0, 90.0), pos2(170.0, 130.0));
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        // The first frame lays the area out: a press is hit-tested against the frame before it.
+        let frames = [
+            vec![],
+            vec![Event::PointerMoved(a), button(a, true)],
+            vec![Event::PointerMoved(b)],
+            vec![Event::PointerMoved(end), button(end, false)],
+            vec![],
+        ];
+        for events in frames {
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 600.0))), events, ..RawInput::default() };
+            let mut out = ctx.run_ui(input, |ui| sketch_pad(ui, &mut c));
+            out.textures_delta.clear();
+        }
+        assert!(!c.drawing, "the stroke ended");
+        let stroke = c.strokes.last().expect("a stroke was drawn");
+        let (first, last) = (stroke[0], stroke[stroke.len() - 1]);
+        assert_eq!((last.0 - first.0, last.1 - first.1), (f64::from(end.x - a.x), f64::from(end.y - a.y)), "{stroke:?}");
     }
 
     /// A drawing one point short of the limit takes one more point, whether it starts a stroke or
