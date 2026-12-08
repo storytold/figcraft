@@ -4,7 +4,7 @@
 //! (read-only, with a banner to restore it or go back); clicking Current version goes back. Above
 //! the history, the file's branches: create one, open one, review and merge, archive.
 
-use egui::{Align2, CornerRadius, Id, Rect, Sense, Stroke, Ui, pos2, vec2};
+use egui::{CornerRadius, Id, Rect, Sense, Stroke, Ui, pos2, vec2};
 use figcraft_engine::branches::BranchState;
 use serde_json::json;
 
@@ -13,7 +13,7 @@ use crate::a11y::Tip;
 use crate::i18n::{tr, trf, trn};
 use crate::icons::{self, Icon};
 use crate::theme::{Tokens, regular, semibold};
-use crate::widgets::{self, flip_rect, flip_x, rtl};
+use crate::widgets::{self, flip_rect, flip_x, rtl, start_align};
 
 /// Version panel state.
 #[derive(Default)]
@@ -622,12 +622,6 @@ fn buttons(ui: &mut Ui, primary: &str, enabled: bool) -> Option<bool> {
         if ok { Some(true) } else { cancel.then_some(false) }
     })
     .inner
-}
-
-/// Where a line of text is anchored at its row's start: its left end, or its right end when the
-/// panel is mirrored.
-fn start_align(rtl: bool) -> Align2 {
-    if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER }
 }
 
 /// A row laid out from the panel's start edge: from the left, or from the right when mirrored.

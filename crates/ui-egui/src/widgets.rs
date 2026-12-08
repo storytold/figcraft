@@ -1313,6 +1313,12 @@ pub fn flip_rect(rtl: bool, within: Rect, r: Rect) -> Rect {
     if rtl { Rect::from_x_y_ranges(flip_x(true, within, r.max.x)..=flip_x(true, within, r.min.x), r.y_range()) } else { r }
 }
 
+/// Where a line of text is anchored at its row's start: its left end, or its right end when the
+/// panel is mirrored.
+pub fn start_align(rtl: bool) -> Align2 {
+    if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER }
+}
+
 /// A section header ("Fill", "Stroke"…) with optional right-side icon buttons; returns which
 /// button was clicked. `dim` greys the title (empty sections).
 pub fn section_header(ui: &mut Ui, title: &str, buttons: &[(Icon, &str)], dim: bool) -> Option<usize> {

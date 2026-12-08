@@ -337,11 +337,18 @@ fn painted_shapes(u: &mut Ui) -> Vec<egui::Shape> {
 /// edge, and its rectangle.
 fn text_span(u: &Ui, shapes: &[egui::Shape], s: &str) -> (f32, egui::Rect) {
     let (left, right) = assets_panel(u);
-    let (_, p, size) = crate::live_tests::texts(shapes)
+    text_where(u, shapes, s, |t, r| t == s && (left..=right).contains(&r.min.x))
+}
+
+/// Where the first text `pick` accepts (given its text and rectangle) starts, measured from the
+/// left panel's start edge, and its rectangle; `s` names it when there is none.
+fn text_where(u: &Ui, shapes: &[egui::Shape], s: &str, pick: impl Fn(&str, egui::Rect) -> bool) -> (f32, egui::Rect) {
+    let r = crate::live_tests::texts(shapes)
         .into_iter()
-        .find(|(t, p, _)| t == s && (left..=right).contains(&p.x))
-        .unwrap_or_else(|| panic!("no text {s:?} in the panel"));
-    let r = egui::Rect::from_min_size(p, size);
+        .map(|(t, p, size)| (t, egui::Rect::from_min_size(p, size)))
+        .find(|(t, r)| pick(t, *r))
+        .unwrap_or_else(|| panic!("no text {s:?} in the panel"))
+        .1;
     (from_start(u, if u.app.ui.mirrored { r.max.x } else { r.min.x }), r)
 }
 
@@ -527,12 +534,7 @@ fn versions_ui(mirrored: bool) -> (Ui, String) {
 fn history_text(u: &Ui, shapes: &[egui::Shape], s: &str) -> (f32, egui::Rect) {
     let (left, right) = assets_panel(u);
     let (_, title) = text_span(u, shapes, "Version history");
-    let (_, p, size) = crate::live_tests::texts(shapes)
-        .into_iter()
-        .find(|(t, p, size)| t.starts_with(s) && p.y > title.max.y && (left..=right).contains(&p.x) && (left..=right).contains(&(p.x + size.x)))
-        .unwrap_or_else(|| panic!("no text {s:?} in the version history"));
-    let r = egui::Rect::from_min_size(p, size);
-    (from_start(u, if u.app.ui.mirrored { r.max.x } else { r.min.x }), r)
+    text_where(u, shapes, s, |t, r| t.starts_with(s) && r.min.y > title.max.y && r.min.x >= left && r.max.x <= right)
 }
 
 /// Positions in the version history, each measured from the panel's start edge.
@@ -588,12 +590,13 @@ fn the_version_history_mirrors_from_its_right_end() {
             egui::Rect::from_min_size(p, size)
         };
         let (restore, rename) = (item("Restore this version"), item("Rename"));
-        if mirrored {
-            assert_eq!(restore.max.x, rename.max.x, "mirrored, the items end at the menu's right");
-            assert!(restore.min.x < rename.min.x);
+        let (shared, other) = if mirrored {
+            ((restore.max.x - rename.max.x).abs(), rename.min.x - restore.min.x)
         } else {
-            assert_eq!(restore.min.x, rename.min.x, "the items start at the menu's left");
-        }
+            ((restore.min.x - rename.min.x).abs(), restore.max.x - rename.max.x)
+        };
+        assert!(shared < 0.5, "mirrored: {mirrored}, the items line up at the menu's start: {restore:?}, {rename:?}");
+        assert!(other > 10.0, "mirrored: {mirrored}, the longer item reaches further toward the end");
         placed.push(layout);
     }
     assert_eq!(placed[1], placed[0], "mirrored, each as far from the right edge as it is from the left in English");

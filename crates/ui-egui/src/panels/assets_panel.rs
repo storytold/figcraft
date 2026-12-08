@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use egui::{Align2, Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
+use egui::{Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use figcraft_doc::{Document, NodeId, NodeKind, Style, StyleKind};
 use figcraft_engine::library;
 use figcraft_engine::library_server::{is_server_link, shown_path};
@@ -26,7 +26,7 @@ use crate::a11y::Tip;
 use crate::i18n::{tr, tr_noop, trf, trn};
 use crate::icons::{self, Icon};
 use crate::theme::{COMPONENT, Tokens, regular, semibold};
-use crate::widgets::{flip_rect, flip_x, rtl};
+use crate::widgets::{flip_rect, flip_x, rtl, start_align};
 
 const TILE_LABEL: f32 = 22.0;
 const TILE_GAP: f32 = 8.0;
@@ -402,12 +402,6 @@ fn title(ui: &mut Ui, w: f32, text: &str) {
     let (hr, _) = ui.allocate_exact_size(vec2(w, 32.0), Sense::hover());
     let rtl = rtl(ui);
     ui.painter().text(pos2(flip_x(rtl, hr, hr.min.x + PAD), hr.center().y), start_align(rtl), text, semibold(11.0), t.text);
-}
-
-/// Where a line of text is anchored at its row's start: its left end, or its right end when the
-/// panel is mirrored.
-fn start_align(rtl: bool) -> Align2 {
-    if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER }
 }
 
 /// A row of controls `PAD` in from the panel's start edge, running from it (from right to left
