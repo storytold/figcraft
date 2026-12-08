@@ -1242,6 +1242,62 @@ mod tests {
     }
 
     #[test]
+    fn arkui_writes_a_frames_and_a_groups_children_above_their_fills() {
+        let mut s = Session::new();
+        let f = fill_layer(&mut s, "frame", 120.0, three_fills());
+        let a = id_of(&s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 30, "height": 40, "parent": f})).unwrap()["id"]).unwrap();
+        let b = id_of(&s.execute("shape.ellipse", &json!({"x": 50, "y": 60, "width": 24, "height": 24, "parent": f})).unwrap()["id"]).unwrap();
+        let code = code_for(s.doc().unwrap(), f, CodeLang::ArkUi);
+        // The fills, bottom first, then the content container with the children in order, each at
+        // its position, one step inside the fill Stack.
+        let half = at(&code, "'#80000000'");
+        let content = at(&code, "\n    Stack({ alignContent: Alignment.TopStart }) {\n");
+        let (rect, ellipse) = (at(&code, "\n        Column()\n"), at(&code, "\n        Ellipse({ width: 24, height: 24 })\n"));
+        assert!(at(&code, "'#FFFFFF'") < at(&code, ARK_GRADIENT) && half < content, "{code}");
+        assert!(content < rect && rect < ellipse, "{code}");
+        assert!(code.contains("            .position({ x: 10, y: 20 })\n"), "{code}");
+        assert!(code.contains("            .position({ x: 50, y: 60 })\n"), "{code}");
+        assert!(code.ends_with("    }\n        .width(200)\n        .height(120)\n}\n    .width(200)\n    .height(120)\n"), "{code}");
+        // A group stacks its fills under its children the same way.
+        let g = id_of(&s.execute("object.group", &json!({"ids": [a, b]})).unwrap()["id"]).unwrap();
+        s.doc_mut().unwrap().get_mut(g).unwrap().fills = three_fills();
+        let code = code_for(s.doc().unwrap(), g, CodeLang::ArkUi);
+        assert!(code.starts_with("Stack() {\n    Column()\n"), "{code}");
+        assert_eq!(code.matches("\n    Column()\n").count(), 3, "{code}");
+        let content = at(&code, "\n    Stack({ alignContent: Alignment.TopStart }) {\n");
+        assert!(at(&code, "'#80000000'") < content && content < at(&code, "Ellipse({ width: 24, height: 24 })"), "{code}");
+        assert_eq!(code.matches(".position({").count(), 2, "{code}");
+    }
+
+    #[test]
+    fn arkui_fill_stacks_keep_every_nested_layer() {
+        // Fourteen nested frames: the fill Stacks around them cost none of the depth limit.
+        let mut s = Session::new();
+        let nest = |s: &mut Session, fills: fn() -> Vec<figcraft_color::Paint>| {
+            let root = fill_layer(s, "frame", 120.0, fills());
+            let mut parent = root;
+            for i in 0..14 {
+                parent = id_of(
+                    &s.execute("frame.create", &json!({"x": 1, "y": 1, "width": 40, "height": 40, "parent": parent, "name": format!("level {i}")}))
+                        .unwrap()["id"],
+                )
+                .unwrap();
+                s.doc_mut().unwrap().get_mut(parent).unwrap().fills = fills();
+            }
+            root
+        };
+        let one = nest(&mut s, || vec![figcraft_color::Paint::solid(Color::WHITE)]);
+        let many = nest(&mut s, three_fills);
+        let doc = s.doc().unwrap();
+        let (one, many) = (code_for(doc, one, CodeLang::ArkUi), code_for(doc, many, CodeLang::ArkUi));
+        let cut = |code: &str| code.lines().map(str::trim).find(|l| l.starts_with("// level")).map(str::to_string);
+        assert!(cut(&one).is_some(), "{one}");
+        assert_eq!(cut(&many), cut(&one), "{many}");
+        let containers = |code: &str| code.matches("Stack({ alignContent: Alignment.TopStart })").count();
+        assert_eq!(containers(&many), containers(&one), "{many}");
+    }
+
+    #[test]
     fn arkui_writes_a_lone_gradient_as_a_gradient() {
         use figcraft_color::{Gradient, GradientKind};
         let mut s = Session::new();

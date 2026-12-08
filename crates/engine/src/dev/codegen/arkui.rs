@@ -136,10 +136,15 @@ fn frame_layer(ctx: &Ctx, n: &Node, depth: usize, pad: &str, out: &mut String, m
         out.push_str(&format!("{pad}Stack() {{\n"));
         let inner = indent(depth + 1);
         fill_boxes(n, &fills, &inner, out);
-        let mut content = Vec::new();
-        frame_content(ctx, n, depth + 1, &inner, out, &mut content);
-        for m in content {
-            out.push_str(&format!("{inner}    {m}\n"));
+        // The content is written at the layer's own depth, so the extra Stack costs none of the
+        // depth limit, and then indented one step into the Stack.
+        let (mut content, mut attrs) = (String::new(), Vec::new());
+        frame_content(ctx, n, depth, pad, &mut content, &mut attrs);
+        for m in attrs {
+            content.push_str(&format!("{pad}    {m}\n"));
+        }
+        for line in content.lines() {
+            out.push_str(&format!("    {line}\n"));
         }
         out.push_str(&format!("{pad}}}\n"));
         mods.push(format!(".width({})", num(n.width)));
