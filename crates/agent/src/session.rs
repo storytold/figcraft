@@ -12,13 +12,16 @@ use serde_json::{Value, json};
 use crate::config::{ApiKind, Permission, Provider};
 use crate::http::Http;
 use crate::neutral::{Block, Message, Role};
-use crate::{Invocation, Step, Usage};
+use crate::{Invocation, ModelLimits, Step, Usage};
 
 /// How many model steps one request may take before the loop stops (each step may run tools).
 const MAX_STEPS: usize = 60;
 /// Characters of conversation kept before the oldest tool output is shortened, per the model's
 /// context window (about three characters a token, with room for the answer).
 const CHARS_PER_TOKEN: usize = 3;
+/// The most output a request asks for when the model reports a larger limit: room for a long
+/// answer without giving most of the context window to it.
+const OUTPUT_CAP: u32 = 32_768;
 /// Tool output longer than this is clipped before the model sees it.
 const TOOL_TEXT_MAX: usize = 60_000;
 /// The name every command runs as in the app (its avatar, its comment signature).
@@ -78,6 +81,9 @@ pub struct Agent {
     cli_edited: Arc<AtomicBool>,
     /// The skills `load_skill` answers from.
     pub skills: crate::skills::SkillBook,
+    /// The limits the endpoint reports for the selected model, and the endpoint and model they
+    /// were looked up for; the stored connection's values stand in where it reports none.
+    limits: Option<(String, ModelLimits)>,
 }
 
 impl Agent {
@@ -105,6 +111,7 @@ impl Agent {
             endpoint: None,
             cli_edited: Arc::new(AtomicBool::new(false)),
             skills: Arc::new(std::sync::RwLock::new(crate::skills::builtins())),
+            limits: None,
         }
     }
 
@@ -167,6 +174,7 @@ impl Agent {
         self.messages.push(message);
         self.did_edit = false;
         self.reviewed = false;
+        self.look_up_limits();
         self.trim();
         if self.messages.last().map(message_chars).unwrap_or(0) > self.budget() {
             self.messages.pop();
@@ -349,12 +357,16 @@ impl Agent {
             filtered = without_images(&self.messages);
             &filtered
         };
+        // Sized by the model's own limits where its endpoint reports them.
+        let mut provider = self.provider.clone();
+        provider.context_window = self.context_window();
+        provider.max_tokens = self.output_limit();
         let result = match self.provider.kind {
             ApiKind::OpenAiCompletions => {
-                crate::openai::stream(&self.http, &self.provider, &self.system, messages, &self.tools, &self.session, &mut on_text, cancel)
+                crate::openai::stream(&self.http, &provider, &self.system, messages, &self.tools, &self.session, &mut on_text, cancel)
             }
             ApiKind::AnthropicMessages => {
-                crate::anthropic::stream(&self.http, &self.provider, &self.system, messages, &self.tools, &self.session, &mut on_text, cancel)
+                crate::anthropic::stream(&self.http, &provider, &self.system, messages, &self.tools, &self.session, &mut on_text, cancel)
             }
             ApiKind::ClaudeCode | ApiKind::Codex | ApiKind::OpenCode => Err("a command-line agent runs its own loop".to_string()),
         };
@@ -514,8 +526,52 @@ impl Agent {
 
     /// Characters of conversation the model's context window takes, with room for the answer.
     fn budget(&self) -> usize {
-        (self.provider.context_window as usize).saturating_mul(CHARS_PER_TOKEN).saturating_sub(24_000).clamp(60_000, 800_000)
+        budget_chars(self.context_window(), self.output_limit())
     }
+
+    /// Ask the endpoint for the selected model's limits, once per endpoint and model. A failed
+    /// lookup is not retried for them and leaves the stored connection's values in use.
+    fn look_up_limits(&mut self) {
+        let key = format!("{}\n{}", self.provider.base_url.trim_end_matches('/'), self.provider.model.trim());
+        if self.limits.as_ref().is_some_and(|(k, _)| *k == key) {
+            return;
+        }
+        let limits = crate::model_limits(&self.http, &self.provider).unwrap_or_else(|e| {
+            log::info!("the model's limits are not listed by its endpoint ({e}); using the connection's");
+            ModelLimits::default()
+        });
+        self.limits = Some((key, limits));
+    }
+
+    /// The limits looked up for the current endpoint and model, if any.
+    fn reported(&self) -> ModelLimits {
+        let key = format!("{}\n{}", self.provider.base_url.trim_end_matches('/'), self.provider.model.trim());
+        match &self.limits {
+            Some((k, limits)) if *k == key => *limits,
+            _ => ModelLimits::default(),
+        }
+    }
+
+    /// The model's context window in tokens: what its endpoint reports, else the connection's.
+    fn context_window(&self) -> u32 {
+        self.reported().context_window.unwrap_or(self.provider.context_window)
+    }
+
+    /// The most output tokens a request asks for: the model's reported limit up to
+    /// [`OUTPUT_CAP`] (or the connection's value where that is set higher), else the connection's.
+    fn output_limit(&self) -> u32 {
+        match self.reported().max_output {
+            Some(reported) => reported.min(self.provider.max_tokens.max(OUTPUT_CAP)),
+            None => self.provider.max_tokens,
+        }
+    }
+}
+
+/// Characters of conversation a context window of `window` tokens takes, leaving room for an
+/// answer of `output` tokens.
+fn budget_chars(window: u32, output: u32) -> usize {
+    let room = (output as usize).saturating_mul(CHARS_PER_TOKEN).max(24_000);
+    (window as usize).saturating_mul(CHARS_PER_TOKEN).saturating_sub(room).clamp(60_000, 800_000)
 }
 
 /// The conversation without its images, for a model that reads none; each left-out image is named
@@ -884,6 +940,54 @@ mod tests {
         assert_eq!(back.messages.len(), 1);
         assert_eq!(back.usage.input, 12);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn agent_for(base: &str, model: &str) -> Agent {
+        let mut p = Provider::new("DeepSeek", ApiKind::OpenAiCompletions, base);
+        p.model = model.into();
+        let (bridge, remote) = crate::bridge::pair("Test", Arc::new(|| {}));
+        drop(bridge);
+        Agent::new(p, remote)
+    }
+
+    #[test]
+    fn the_budget_follows_the_window_the_model_reports() {
+        // The stored connection says 128,000 tokens and 8,192 out; the model reports far more.
+        let mut agent = agent_for("https://api.deepseek.com/v1", "deepseek-flash");
+        let before = agent.budget();
+        assert!((300_000..400_000).contains(&before), "the connection's window: {before}");
+        let key = "https://api.deepseek.com/v1\ndeepseek-flash".to_string();
+        agent.limits = Some((key, ModelLimits { context_window: Some(1_048_576), max_output: Some(393_216) }));
+        assert_eq!(agent.context_window(), 1_048_576);
+        assert_eq!(agent.budget(), 800_000, "the model's window reaches the cap");
+        assert_eq!(agent.output_limit(), OUTPUT_CAP, "a long answer fits, within the cap");
+        // Another model on the same endpoint is not sized by this one's limits.
+        agent.provider.model = "deepseek-chat".into();
+        assert_eq!(agent.budget(), before);
+        assert_eq!(agent.output_limit(), 8_192);
+    }
+
+    #[test]
+    fn the_connections_limits_stand_where_the_model_reports_none_or_less() {
+        let mut agent = agent_for("https://example.test/v1", "m");
+        agent.limits = Some(("https://example.test/v1\nm".into(), ModelLimits::default()));
+        assert_eq!(agent.context_window(), 128_000);
+        assert_eq!(agent.output_limit(), 8_192);
+        agent.limits = Some(("https://example.test/v1\nm".into(), ModelLimits { context_window: Some(32_000), max_output: Some(4_096) }));
+        assert_eq!(agent.output_limit(), 4_096, "never more than the model offers");
+        assert_eq!(agent.budget(), 32_000 * CHARS_PER_TOKEN - 24_000);
+        agent.provider.max_tokens = 64_000;
+        agent.limits = Some(("https://example.test/v1\nm".into(), ModelLimits { context_window: None, max_output: Some(100_000) }));
+        assert_eq!(agent.output_limit(), 64_000, "a higher value set on the connection is kept");
+    }
+
+    #[test]
+    fn the_budget_leaves_room_for_the_answer_within_its_bounds() {
+        assert_eq!(budget_chars(1, 1), 60_000);
+        assert_eq!(budget_chars(u32::MAX, u32::MAX), 60_000, "an answer as large as the window leaves the floor");
+        assert_eq!(budget_chars(u32::MAX, 8_192), 800_000);
+        assert_eq!(budget_chars(200_000, 32_768), 600_000 - 32_768 * CHARS_PER_TOKEN);
+        assert_eq!(budget_chars(128_000, 1_000), 384_000 - 24_000, "at least 24,000 characters stay free");
     }
 
     #[test]
