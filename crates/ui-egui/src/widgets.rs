@@ -183,6 +183,9 @@ const WRAP_LAND: f32 = 6.0;
 /// How long (seconds) a jump of the pointer the scrub asked for may take to land: one that hasn't
 /// by then (the platform didn't move the pointer) is given up, and the scrub may ask again.
 pub(crate) const WRAP_WAIT: f64 = 0.5;
+/// How near where a jump sent it (points) a pointer that left the window has to come back for the
+/// jump to have landed: a hand's move in the frame it lands, no more.
+pub(crate) const WRAP_NEAR: f32 = 16.0;
 
 /// Where the screens there are, for the scrubs of the frame to wrap the pointer on, are kept.
 fn screens_id() -> Id {
@@ -192,10 +195,15 @@ fn screens_id() -> Id {
 /// The screens there are for the scrubs to wrap the pointer on (desktop), from `screens`
 /// (`[x, y, width, height]`, as the app looks them up: in the main window's points); with none
 /// (the browser, headless) nothing wraps. Kept in pixels, so each window measures them with its
-/// own scale (a window on a screen of another scale than the main one's); only the main window's
-/// frame sets them, its scale being the one they were measured with.
+/// own scale (a window on a screen of another scale than the main one's). Only the main window's
+/// frame sets them, and only as a new list comes (the app looks the screens up in that same frame,
+/// with the main window's scale then): a list kept from an earlier look-up keeps the pixels it was
+/// measured in, though the main window's scale has changed since.
 pub(crate) fn set_screens(ctx: &egui::Context, screens: &[[f32; 4]]) {
     if ctx.viewport_id() != egui::ViewportId::ROOT {
+        return;
+    }
+    if ctx.data(|d| d.get_temp::<(Vec<[f32; 4]>, Vec<Rect>)>(screens_id())).is_some_and(|(list, _)| list == screens) {
         return;
     }
     let ppp = ctx.pixels_per_point();
@@ -204,14 +212,12 @@ pub(crate) fn set_screens(ctx: &egui::Context, screens: &[[f32; 4]]) {
         .map(|&[x, y, w, h]| Rect::from_min_size(pos2(x * ppp, y * ppp), vec2(w * ppp, h * ppp)))
         .filter(|r| r.is_finite() && r.width() > 0.0 && r.height() > 0.0)
         .collect();
-    if ctx.data(|d| d.get_temp::<Vec<Rect>>(screens_id())).as_ref() != Some(&rects) {
-        ctx.data_mut(|d| d.insert_temp(screens_id(), rects));
-    }
+    ctx.data_mut(|d| d.insert_temp(screens_id(), (screens.to_vec(), rects)));
 }
 
 /// The screens the scrubs wrap the pointer on, in pixels ([`set_screens`]).
 pub(crate) fn screens(ctx: &egui::Context) -> Vec<Rect> {
-    ctx.data(|d| d.get_temp(screens_id())).unwrap_or_default()
+    ctx.data(|d| d.get_temp::<(Vec<[f32; 4]>, Vec<Rect>)>(screens_id())).map(|(_, rects)| rects).unwrap_or_default()
 }
 
 /// The screen of `screens` (pixels) that the pointer at `at` (in the window whose inside is
@@ -264,11 +270,12 @@ pub(crate) struct Jump {
 ///
 /// An axis has landed when the pointer is nearer where it was sent than where it was and got
 /// there in one go: this frame's move has the jump in it (more than half of it, which no hand
-/// moves in a frame), or the pointer left the window and came back (no continuous move to tell
-/// by). So a hand that moves back past the middle after a jump that never happened isn't taken
-/// for it. The move it lands with is the jump and the hand's (none of the hand's where egui saw no
-/// continuous move). A jump that hasn't landed within [`WRAP_WAIT`] (the platform didn't move the
-/// pointer) is given up, and no move after that is taken for it.
+/// moves in a frame), or, having left the window (no continuous move to tell by), the pointer is
+/// back right where it was sent (within [`WRAP_NEAR`]), not just on that side. So a hand that
+/// moves back past the middle after a jump that never happened, in the window or out of it and
+/// back, isn't taken for it. The move it lands with is the jump and the hand's (none of the
+/// hand's where egui saw no continuous move). A jump that hasn't landed within [`WRAP_WAIT`] (the
+/// platform didn't move the pointer) is given up, and no move after that is taken for it.
 pub(crate) fn land(jump: Option<Jump>, at: Option<egui::Pos2>, delta: egui::Vec2, now: f64) -> (egui::Vec2, egui::Vec2, Option<Jump>) {
     let Some(mut jump) = jump.filter(|j| now - j.asked < WRAP_WAIT) else { return (delta, egui::Vec2::ZERO, None) };
     let (mut hand, mut landed) = (delta, egui::Vec2::ZERO);
@@ -276,10 +283,11 @@ pub(crate) fn land(jump: Option<Jump>, at: Option<egui::Pos2>, delta: egui::Vec2
         jump.gone = true;
         return (hand, landed, Some(jump));
     };
+    let back_there = jump.gone && at.distance(jump.to) <= WRAP_NEAR;
     for a in 0..2 {
         let j = jump.to[a] - jump.from[a];
         let in_move = (delta[a] - j).abs() < delta[a].abs();
-        if j != 0.0 && (at[a] - jump.to[a]).abs() < (at[a] - jump.from[a]).abs() && (in_move || jump.gone) {
+        if j != 0.0 && (at[a] - jump.to[a]).abs() < (at[a] - jump.from[a]).abs() && (in_move || back_there) {
             landed[a] = j;
             hand[a] = if in_move { delta[a] - j } else { 0.0 };
             jump.from[a] = jump.to[a];

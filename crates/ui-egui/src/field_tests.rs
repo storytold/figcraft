@@ -454,12 +454,22 @@ fn a_scrubbed_pointer_wraps_at_the_screen_edge_it_moves_towards() {
         (jump, None, none, 1.02, (none, none, Some(gone))),
         (gone, Some(pos2(16.0, 300.0)), none, 1.02, (none, vec2(-1432.0, 0.0), None)),
         (gone, Some(pos2(1430.0, 300.0)), none, 1.02, (none, none, Some(gone))),
+        // A jump that never happened, the pointer out of the window and back in on the side it
+        // was sent to but not where: no landing (a hand's own way back).
+        (gone, Some(pos2(600.0, 300.0)), none, 1.2, (none, none, Some(gone))),
+        (gone, Some(pos2(30.0, 300.0)), none, 1.2, (none, none, Some(gone))),
+        (gone, Some(pos2(6.0, 500.0)), none, 1.2, (none, none, Some(gone))),
         // Not landed in time: given up, and a move that would have landed it is the hand's.
         (jump, Some(pos2(1438.0, 302.0)), vec2(0.0, 2.0), 1.0 + WRAP_WAIT, (vec2(0.0, 2.0), none, None)),
         (jump, Some(pos2(16.0, 300.0)), vec2(-1422.0, 0.0), 1.0 + WRAP_WAIT, (vec2(-1422.0, 0.0), none, None)),
     ] {
         assert_eq!(land(Some(jump), at, delta, now), want, "{jump:?}: at {at:?} moved {delta:?} at {now}");
     }
+    // Up from the bottom edge, never happened; out and back in high on the screen: not the jump,
+    // so no height is taken for it (the speed stays by where the pointer really is).
+    let up = Jump { from: pos2(700.0, 898.0), to: pos2(700.0, 6.0), asked: 1.0, gone: true };
+    assert_eq!(land(Some(up), Some(pos2(700.0, 200.0)), none, 1.2), (none, none, Some(up)));
+    assert_eq!(land(Some(up), Some(pos2(704.0, 12.0)), none, 1.2), (none, vec2(0.0, -892.0), None), "back where it was sent");
     let corner = Jump { from: pos2(1438.0, 898.0), to: pos2(6.0, 6.0), asked: 1.0, gone: false };
     let half = Jump { from: pos2(6.0, 898.0), ..corner };
     assert_eq!(land(Some(corner), Some(pos2(9.0, 897.0)), vec2(-1429.0, -1.0), 1.02), (vec2(3.0, -1.0), vec2(-1432.0, 0.0), Some(half)));
@@ -483,6 +493,42 @@ fn the_screens_to_wrap_on_are_kept_in_pixels_by_the_main_windows_scale() {
     assert_eq!(screens(&ctx), px);
     frame(egui::ViewportId::from_hash_of("child"), 1.0, vec![[0.0, 0.0, 960.0, 540.0]]);
     assert_eq!(screens(&ctx), px, "a child window at another scale leaves them");
+    // The main window's scale changes before the screens are looked up again: the list it has is
+    // still in the old scale's points, and keeps the pixels it was measured in.
+    frame(egui::ViewportId::ROOT, 1.0, vec![[0.0, 0.0, 960.0, 540.0], [960.0, 0.0, 1920.0, 1080.0]]);
+    assert_eq!(screens(&ctx), px, "the same list at a new scale: the same pixels");
+    // Looked up again, at the new scale.
+    frame(egui::ViewportId::ROOT, 1.0, vec![[0.0, 0.0, 1920.0, 1080.0], [1920.0, 0.0, 3840.0, 2160.0]]);
+    assert_eq!(screens(&ctx), px, "the new list, measured at 1 pixel a point");
+    frame(egui::ViewportId::ROOT, 1.0, vec![[0.0, 0.0, 1920.0, 1080.0]]);
+    assert_eq!(screens(&ctx), px[..1], "a screen gone");
+}
+
+/// A jump down to up the screen that the platform never makes, then the hand takes the pointer
+/// out of the window and back in high on the screen (not where it was sent): that isn't the jump,
+/// so the scrub's speed goes by where the pointer really is.
+#[test]
+fn a_failed_jump_then_the_pointer_back_in_elsewhere_is_no_jump() {
+    let (mut u, a, _) = setup();
+    let press = |pressed, pos| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let from = label(&mut u, "X");
+    let bottom = pos2(from.x, u.screen.y - 1.0);
+    screen_frame(&mut u, vec![Event::PointerMoved(from), press(true, from)]);
+    screen_frame(&mut u, vec![Event::PointerMoved(pos2(from.x, (from.y + bottom.y) / 2.0))]);
+    let to = moved_pointer(&screen_frame(&mut u, vec![Event::PointerMoved(bottom)])).expect("a wrap at the bottom edge");
+    // Not moved there; out of the window and back in 30 points below where it was sent.
+    screen_frame(&mut u, vec![Event::PointerGone]);
+    let back = pos2(from.x, to.y + 30.0);
+    screen_frame(&mut u, vec![Event::PointerMoved(back)]);
+    let x0 = geom(&u, a).0;
+    for k in 1..=4 {
+        screen_frame(&mut u, vec![Event::PointerMoved(pos2(back.x + 10.0 * k as f32, back.y))]);
+    }
+    let end = pos2(back.x + 40.0, back.y);
+    screen_frame(&mut u, vec![press(false, end)]);
+    screen_frame(&mut u, vec![]);
+    let (speed, _) = crate::widgets::scrub_speed(f64::from(from.y - back.y));
+    assert_eq!(geom(&u, a).0 - x0, (20.0 * speed).round(), "40 points at the speed of where the pointer is");
 }
 
 /// On a 2560-point screen to the right of a 1920-point one, a window at its right edge wraps the
