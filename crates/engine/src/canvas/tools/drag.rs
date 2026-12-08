@@ -567,7 +567,7 @@ impl Session {
                     self.tool.overlay.pen = pts.iter().map(|p| [p.x, p.y]).collect();
                     self.tool.overlay.pen_breaks.clear();
                 } else if pts.len() >= 2 {
-                    self.highlighter_drag(&super::pen::fitted_ink_path(&pts).to_svg())?;
+                    self.highlighter_drag(&super::pen::fitted_ink_path(&pts, ev.zoom).to_svg())?;
                 }
                 self.tool.gesture = Gesture::Pencil { points: pts, pressure };
                 if let Ok(ds) = self.ds_mut() {

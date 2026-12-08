@@ -304,6 +304,6 @@ impl Session {
         }
         // The stroke ends where the button came up, even without a move to get there.
         pencil_add(&mut points, &mut pressure, ev);
-        self.pencil_finish(&points, &pressure)
+        self.pencil_finish(&points, &pressure, ev.zoom)
     }
 }
