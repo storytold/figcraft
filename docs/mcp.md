@@ -2114,7 +2114,9 @@ space as they merge (where a branch made in the session would make them), and ev
 names them follows: parents, instances' mains, variable bindings, style links, prototype
 destinations and comment pins. A layer the main file deleted after such a branch was made, which
 the merge brings back (a conflict resolved for the branch), comes back under a new id in your space
-too. While a session is still starting, branch commands that need your
+too. `branch.review` shows such a branch with those new ids, and `branch.updateFromMain` in the
+session gives them to it for good: from then on the branch makes its ids in your space like one
+made in the session. While a session is still starting, branch commands that need your
 client id wait for it.
 
 ### Collaboration changes

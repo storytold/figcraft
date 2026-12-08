@@ -14,7 +14,7 @@
 //! and their modes as a file being imported renames them ([`Renames`]); layers in what names a
 //! layer (its parent and children, an instance's main and instance-swap values, component property
 //! defaults, prototype destinations and flow starts, measurements, board connectors, labels,
-//! stamps and mind map nodes, pattern sources, pages, comment pins, dev snapshots, timelines,
+//! stamps and mind map nodes, pattern sources (in layers and paint styles), pages, comment pins, dev snapshots, timelines,
 //! votes and library copies); comment threads by their id. Names, text, plugin data and every
 //! other value stay as they are.
 //!
@@ -247,6 +247,12 @@ fn rename_layers(doc: &mut Document, map: &BTreeMap<NodeId, NodeId>) {
     for c in &mut libs.components {
         to(&mut c.root);
         c.ids.values_mut().for_each(to);
+    }
+    // A paint style keeps paints of its own: a pattern in one tiles a layer too.
+    for st in &mut doc.styles {
+        if let figcraft_doc::StyleKind::Paint { paints } = &mut st.kind {
+            paints.iter_mut().for_each(|p| rename_pattern(&mut p.kind, map));
+        }
     }
     let renamed: Vec<NodeId> = map.values().copied().collect();
     doc.mark_dirty(renamed);

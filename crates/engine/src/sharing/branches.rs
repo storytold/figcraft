@@ -451,14 +451,11 @@ fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
         s.live_branch_edit(main_uid, &id);
     }
     let no_ids = |why: String| disabled(cmd, format!("can't give what the branch adds ids in this live session: {why}"));
-    // Merging: the branch as Review and merge shows it ([`for_merge`]).
-    let (base, head, main, mut reserve) = if from == Side::Branch {
-        for_merge(s, mi, bi, live).map_err(no_ids)?.ok_or(EngineError::NoDocument)?
-    } else {
-        let (base, head, main) = documents(s, mi, bi).ok_or(EngineError::NoDocument)?;
-        (base, head, main, None)
-    };
-    let unshared = live.filter(|_| from == Side::Branch && !s.live_branch_shared(main_uid, &id));
+    // The branch as Review and merge shows it ([`for_merge`]), merging or updating from main.
+    let (base, head, main, mut reserve) = for_merge(s, mi, bi, live).map_err(no_ids)?.ok_or(EngineError::NoDocument)?;
+    // A branch of yours the session doesn't share.
+    let own = live.filter(|_| !s.live_branch_shared(main_uid, &id));
+    let unshared = own.filter(|_| from == Side::Branch);
     let plan = merge::plan(&base, &head, &main).map_err(|e| EngineError::Other(e.to_string()))?;
     let pick = |k: &Key| picks.get(&k.to_string()).copied();
     let open: Vec<String> = plan.unresolved(&pick).iter().map(|c| c.key.to_string()).collect();
@@ -485,6 +482,18 @@ fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
     }
     doc.mark_dirty(touched);
     normalize(&mut doc, into);
+    // Updated from main in the session, a branch of yours takes its base from the session: from
+    // now on it makes its ids in your own space above the window, as a branch made here does, so
+    // nothing it makes (or made outside the session, renamed above) can take an id main used.
+    let adopted = own.filter(|_| from == Side::Main);
+    if let Some(client) = adopted {
+        doc.set_client_id(client);
+        if doc.next_id().0 < main.next_id().0.saturating_add(WINDOW)
+            && let Some(start) = live_window(s, main_uid, client)
+        {
+            doc.reserve_ids(NodeId(start.0 - 1));
+        }
+    }
     let doc = Arc::new(doc);
     let mut out = json!({"changes": plan.changes(from).len(), "conflicts": plan.conflicts.len()});
     if from == Side::Branch {
@@ -527,6 +536,10 @@ fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
         if let Some(b) = s.docs.get_mut(mi).and_then(|m| m.branches_mut().get_mut(bi)) {
             b.base = main.clone();
             b.head = doc.clone();
+            // Reopened, its tab makes ids in your space too.
+            if let Some(client) = adopted {
+                b.client = client;
+            }
         }
         if live.is_some() {
             s.live_branch_base(main_uid, &id);
@@ -579,6 +592,13 @@ pub fn review(s: &Session, id: Option<&str>) -> Result<Review> {
 
 /// [`review`] of branch `bi` of the file in tab `mi`.
 pub fn review_at(s: &Session, mi: usize, bi: usize) -> Result<Review> {
+    review_with_documents(s, mi, bi).map(|(r, _, _)| r)
+}
+
+/// [`review_at`], with the branch and main file it was worked out from, for showing them: the
+/// layer ids it names are theirs (a branch made outside a live session shows what it adds under
+/// the ids merging gives it).
+pub fn review_with_documents(s: &Session, mi: usize, bi: usize) -> Result<(Review, Arc<Document>, Arc<Document>)> {
     let b = s.docs.get(mi).and_then(|m| m.branches.get(bi)).ok_or(EngineError::NoDocument)?;
     // What merging would go by; when your id space is full the merge says so, and the review shows
     // the branch as it is.
@@ -588,14 +608,15 @@ pub fn review_at(s: &Session, mi: usize, bi: usize) -> Result<Review> {
         _ => documents(s, mi, bi).ok_or(EngineError::NoDocument)?,
     };
     let plan = merge::plan(&base, &head, &main).map_err(|e| EngineError::Other(e.to_string()))?;
-    Ok(Review {
+    let review = Review {
         id: b.id.clone(),
         name: b.name.clone(),
         state: b.state,
         branch: side_changes(&plan, Side::Branch, &base, &head),
         main: side_changes(&plan, Side::Main, &base, &main),
         conflicts: plan.conflicts.iter().map(|c| conflict_row(&plan, c, &base, &head, &main)).collect(),
-    })
+    };
+    Ok((review, head, main))
 }
 
 fn side_changes(plan: &Plan, side: Side, base: &Document, doc: &Document) -> SideChanges {
