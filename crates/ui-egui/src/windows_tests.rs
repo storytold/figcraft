@@ -726,3 +726,47 @@ fn ctrl_q_in_another_window_asks_about_its_own_files_and_closes_only_it() {
         assert!(!app.ui.quit);
     });
 }
+
+/// Asserts another window drawing its own file, or showing Home, leaves "Return to instance"
+/// on offer in the window that holds the main.
+#[test]
+fn another_window_drawing_keeps_return_to_instance() {
+    let mut s = Session::empty();
+    for n in ["A", "B"] {
+        s.execute("file.new", &json!({"name": n})).unwrap();
+    }
+    s.active = 0;
+    let id = |v: Value| crate::present_tests::id(&v);
+    let f = id(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 100, "height": 60, "name": "Button"})).unwrap());
+    let comp = id(s.execute("component.create", &json!({"ids": [f]})).unwrap());
+    let inst = id(s.execute("instance.create", &json!({"component": comp, "x": 0, "y": 400})).unwrap());
+    let ctx = crate::framework::headless_context();
+    ctx.set_embed_viewports(false);
+    let mut app = FigApp::new(s, Box::new(NoServices));
+    frame(&ctx, &mut app, false);
+    let w = crate::control::handle(&mut app, &ctx, "window.new", &json!({"index": 1})).unwrap()["window"].as_u64().unwrap();
+    frame(&ctx, &mut app, false);
+    let a = app.session.docs[0].uid;
+    assert_eq!(app.session.ds().unwrap().uid, a, "the main window shows A");
+    app.run("component.goToMain", json!({"id": inst}));
+    frame(&ctx, &mut app, false);
+    assert!(app.session.can_return_to_instance());
+
+    // The other window draws B, then shows Home: neither is the main window going anywhere.
+    let other = crate::framework::headless_context();
+    for home in [false, true] {
+        crate::windows::as_window(&mut app, w, |app| {
+            app.ui.home = home;
+            let mut out = other.run_ui(egui::RawInput::default(), |ui| {
+                app.viewport_setup(ui.ctx());
+                app.frame(ui);
+            });
+            out.textures_delta.clear();
+        });
+        frame(&ctx, &mut app, false);
+        assert_eq!(app.session.ds().unwrap().uid, a);
+        assert!(app.session.can_return_to_instance(), "the way back stands after the other window drew (home: {home})");
+    }
+    app.run("component.returnToInstance", json!({}));
+    assert_eq!(app.session.ds().unwrap().selection, vec![inst]);
+}

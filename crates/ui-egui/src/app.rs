@@ -277,7 +277,7 @@ impl FigApp {
         let field_save = shortcuts::revalidate_field_save(self, &ctx, field_save);
         if self.ui.present.is_some() || view_only {
             // Leaving the editor ends the way back from a main component to its instance.
-            self.session.forget_return_to_instance();
+            self.leave_return_to_instance();
             // A close request can arrive while the presenter fills the window. Let its unsaved
             // changes dialog take Escape and draw above the player just as it does in the editor.
             dialogs::keys(self, &ctx);
@@ -296,7 +296,7 @@ impl FigApp {
             return;
         }
         if !self.has_files() || self.ui.home {
-            self.session.forget_return_to_instance();
+            self.leave_return_to_instance();
             let docs = &self.session.docs;
             self.canvas.drop_closed(|uid| docs.iter().any(|d| d.uid == uid));
             home::show(self, ui);

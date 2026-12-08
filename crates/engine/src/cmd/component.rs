@@ -337,13 +337,24 @@ impl Session {
     /// Whether "Return to instance" is on offer: the main Go to main component went to is still
     /// the only selection, on its page of its tab, and the instance is still in its own tab.
     /// Once the user selects something else or goes elsewhere the way back is gone for good.
+    /// With another tab in front it is only not on offer there: that is a window showing one of
+    /// its own files while it draws ([`Session::active`] is swapped per window), not navigation,
+    /// which the command that switched tabs already ended it for.
     pub fn can_return_to_instance(&mut self) -> bool {
-        let shown = self.ds().ok().map(|d| d.uid);
-        let stands = self.return_point.as_ref().is_some_and(|r| shown == Some(r.main_tab) && self.return_point_holds(r));
+        let Some(r) = &self.return_point else { return false };
+        if self.ds().ok().map(|d| d.uid) != Some(r.main_tab) {
+            return false;
+        }
+        let stands = self.return_point_holds(r);
         if !stands {
             self.return_point = None;
         }
         stands
+    }
+
+    /// The tab (its uid) whose main "Return to instance" is offered on, while there is a way back.
+    pub fn return_to_instance_tab(&self) -> Option<u64> {
+        self.return_point.as_ref().map(|r| r.main_tab)
     }
 
     /// After a command that ran with the tab with uid `tab_before` in front: the way back ends
