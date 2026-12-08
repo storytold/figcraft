@@ -601,10 +601,11 @@ fn arabic_fonts() -> Option<egui::Context> {
 /// The picker's translated Arabic labels fit it: each image adjustment's label in the column the
 /// sliders line up after, with its slider still inside the picker; the Reset button beside the
 /// presets dropdown inside the picker's 8-point end margin (the dropdown elides instead); the
-/// gradient stop's buttons on their row. English keeps its 72-point column and 152-point dropdown.
+/// gradient stop's buttons each on a row, wrapping when together they don't fit. English keeps its
+/// 72-point column, 152-point dropdown and one row of stop buttons.
 #[test]
 fn the_colour_pickers_arabic_labels_fit_it() {
-    use crate::colorpicker::{adjustment_label_width, presets_width};
+    use crate::colorpicker::{adjustment_label_width, buttons_fit, presets_width};
     let Some(ctx) = arabic_fonts() else { return };
     // The picker's rows: 240 wide, their controls 16 in from the start edge.
     let row = 240.0 - 16.0;
@@ -623,9 +624,13 @@ fn the_colour_pickers_arabic_labels_fit_it() {
         let reset = arabic("Reset");
         let presets = presets_width(ui, row, reset);
         assert!(presets + gap + width(reset) + 24.0 <= row - crate::widgets::PAD_RIGHT, "{reset:?} beside a {presets}-wide dropdown");
-        let pad = 2.0 * ui.spacing().button_padding.x;
-        let stops: f32 = ["Remove stop", "Flip", "Rotate 90°"].iter().map(|k| width(arabic(k)) + pad).sum::<f32>() + 2.0 * gap;
-        assert!(stops <= row - crate::widgets::PAD_RIGHT, "the gradient stop's buttons fit their row: {stops}");
+        // The gradient stop's buttons: on one row in English; translated, each fits a row, so
+        // when together they don't, they wrap.
+        let stops = ["Remove stop", "Flip", "Rotate 90°"];
+        assert!(buttons_fit(ui, row, &stops), "English keeps the stop's buttons on one row");
+        for k in stops {
+            assert!(buttons_fit(ui, row, &[arabic(k)]), "{:?} fits a row", arabic(k));
+        }
     });
     out.textures_delta.clear();
 }
@@ -695,6 +700,18 @@ fn span_of(placed: &[Placed], label: &str) -> (f32, f32) {
     placed.iter().find(|(k, ..)| k.contains(&format!("{label:?}"))).unwrap_or_else(|| panic!("no {label:?} in {placed:#?}")).1
 }
 
+/// The same controls in `rtl` as in `ltr`, each as far from the right edge as it is from the left
+/// in English and at the same height, within a point: text widths are fractional and a control
+/// placed from the right snaps to the pixel grid from the other side.
+fn assert_mirrored(rtl: &[Placed], ltr: &[Placed]) {
+    let keys = |p: &[Placed]| p.iter().map(|(k, ..)| k.clone()).collect::<Vec<_>>();
+    assert_eq!(keys(rtl), keys(ltr), "the same controls mirrored as in English");
+    let near = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() <= 1.0 && (a.1 - b.1).abs() <= 1.0;
+    for (r, l) in rtl.iter().zip(ltr) {
+        assert!(near(r.1, l.1) && near(r.2, l.2), "{}: mirrored at {:?} {:?}, English at {:?} {:?}", l.0, r.1, r.2, l.1, l.2);
+    }
+}
+
 /// The colour picker mirrors: with the window mirrored each of its controls (the paint-type tabs,
 /// the blend mode and colour model dropdowns, the value and opacity fields, the eyedropper, the
 /// recent swatches) is as far from the picker's right edge as it is from the left in English,
@@ -708,7 +725,7 @@ fn the_colour_picker_reads_from_the_right_when_mirrored() {
     for label in ["Solid", "Pattern", "Pick color (I)", "Hex"] {
         span_of(&ltr, label);
     }
-    assert_eq!(rtl, ltr, "mirrored, each control as far from the right edge as it is from the left in English");
+    assert_mirrored(&rtl, &ltr);
     // In English the tabs start with Solid on the left; mirrored, on the right.
     assert!(span_of(&ltr, "Solid").0 < span_of(&ltr, "Pattern").0);
     let eyedropper = span_of(&rtl, "Pick color (I)");
@@ -737,7 +754,7 @@ fn the_colour_pickers_image_tab_reads_from_the_right_when_mirrored() {
     for label in ["Upload from computer", "Rotate 90°", "Reset"] {
         span_of(&ltr, label);
     }
-    assert_eq!(rtl, ltr, "mirrored, each control as far from the right edge as it is from the left in English");
+    assert_mirrored(&rtl, &ltr);
 }
 
 /// The fill's style picker lists paint styles and colour variables from the right when mirrored:

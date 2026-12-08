@@ -1064,7 +1064,9 @@ fn gradient_controls(
         finish(app);
     }
     let edit_color = g.stops.get(sel).map(|s| s.color);
-    widgets::start_row(ui, 16.0, |ui| {
+    let labels = [tr("Remove stop"), tr("Flip"), tr("Rotate 90°")];
+    let one_row = buttons_fit(ui, ui.available_width() - 16.0, &labels);
+    let actions = |ui: &mut Ui| {
         if ui.small_button(tr("Remove stop")).clicked() && g.stops.len() > 2 {
             g.stops.remove(sel);
             ui.data_mut(|d| d.insert_temp(sel_stop_id, 0usize));
@@ -1083,7 +1085,13 @@ fn gradient_controls(
             paint.kind = PaintKind::Gradient(g.clone());
             write(app, target, paint, false);
         }
-    });
+    };
+    // A translation too long for one row wraps, from the start edge.
+    if one_row {
+        widgets::start_row(ui, 16.0, actions);
+    } else {
+        inset(ui, actions);
+    }
     // The selected stop's colour can come from a colour variable.
     if let PickerTarget::Paint { fills, index, ids } = target {
         let field = format!("{}/{index}/stops/{sel}/color", if *fills { "fills" } else { "strokes" });
@@ -1605,9 +1613,19 @@ fn pattern_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint:
 }
 
 /// The column the image adjustments' `labels` share: 72 points, wider when a translation needs it
-/// (the labels are painted, not elided, so a long one would run under its slider).
+/// (the labels are painted, not elided, so a long one would run under its slider; the row's gap
+/// keeps them apart).
 pub(crate) fn adjustment_label_width(ui: &Ui, labels: &[&str]) -> f32 {
-    labels.iter().map(|l| ui.painter().layout_no_wrap((*l).to_string(), regular(11.0), Color32::WHITE).size().x + 6.0).fold(72.0, f32::max)
+    labels.iter().map(|l| ui.painter().layout_no_wrap((*l).to_string(), regular(11.0), Color32::WHITE).size().x.ceil()).fold(72.0, f32::max)
+}
+
+/// Whether small buttons labelled `labels` fit one picker row `avail` wide, within its 8-point end
+/// margin (a long translation of the gradient stop's buttons wraps them onto a second row).
+pub(crate) fn buttons_fit(ui: &Ui, avail: f32, labels: &[&str]) -> bool {
+    let pad = 2.0 * ui.spacing().button_padding.x;
+    let gaps = ui.spacing().item_spacing.x * labels.len().saturating_sub(1) as f32;
+    let total: f32 = labels.iter().map(|l| ui.painter().layout_no_wrap((*l).to_string(), regular(11.0), Color32::WHITE).size().x + pad).sum();
+    total + gaps <= avail - widgets::PAD_RIGHT
 }
 
 /// The adjustment presets dropdown's width in a row `avail` wide that ends with the Reset button
