@@ -3,11 +3,13 @@
 //! any browser, offline. Screens switch through the URL fragment (`:target`), so the browser's
 //! own back and forward buttons and the "Back" action walk the screens shown. A navigate link's
 //! transition plays as CSS transitions on the two screens' images; going back plays it reversed.
+//! A screen bigger than its device's screen, or with content past its edges on an axis its
+//! overflow scrolls, scrolls inside a box the size of what the player shows of it.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 
-use figcraft_doc::proto::{Action, Direction, Easing, Overflow, Transition, Trigger};
+use figcraft_doc::proto::{Action, Device, Direction, Easing, Overflow, ScrollPosition, Transition, Trigger};
 use figcraft_geom::Rect;
 
 use super::export::export_bytes_with;
@@ -23,8 +25,9 @@ const MAX_SIDE: f64 = 8192.0;
 /// a screen change to a later entry plays the transition of the entry reached, to an earlier one
 /// the reverse of the entry left. While one plays, the body has the transition's class (`t3`), the
 /// screen left is `out` and the screen shown `in`; `from` puts them where it starts for one style
-/// pass. As in the player, both screens move inside the box of the screen shown: it clips its own
-/// image, and the screen left is clipped to that box through `--clip` (a dissolve shows both whole).
+/// pass. What moves is each screen's `.m`: its image, or the box a scrolling screen scrolls in
+/// (keeping its scroll position). As in the player, both screens move inside the box of the
+/// screen shown: it clips its own image, and the screen left is clipped to that box through `--clip` (a dissolve shows both whole).
 /// Both screens' hotspots are hidden while it plays (no click or focus on a link that isn't
 /// where it is drawn), and come back when it ends or another change cuts it short. Viewers who ask
 /// for reduced motion get instant changes.
@@ -35,7 +38,7 @@ addEventListener('hashchange',()=>{const n=history.state||{i:0},f=cur,t=shown(),
 function play(f,t,c){f.classList.add('out');t.classList.add('in');b.classList.add(c,'from');\
 const a=t.getBoundingClientRect(),o=f.getBoundingClientRect();f.style.setProperty('--clip',`inset(${a.top-o.top}px ${o.right-a.right}px ${o.bottom-a.bottom}px ${a.left-o.left}px)`);\
 b.offsetWidth;b.classList.remove('from');\
-const s=parseFloat(getComputedStyle(t.querySelector('img')).transitionDuration)||0,h=setTimeout(end=()=>{clearTimeout(h);end=null;f.style.removeProperty('--clip');f.classList.remove('out');t.classList.remove('in');b.classList.remove(c)},s*1000+50)}";
+const s=parseFloat(getComputedStyle(t.querySelector('.m')).transitionDuration)||0,h=setTimeout(end=()=>{clearTimeout(h);end=null;f.style.removeProperty('--clip');f.classList.remove('out');t.classList.remove('in');b.classList.remove(c)},s*1000+50)}";
 
 /// How a navigate link changes screens: its transition, duration (ms) and easing.
 type Motion = (Transition, u32, Easing);
@@ -65,8 +68,8 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
         return Err(EngineError::Disabled(cmd.into(), "the page has no visible frames with a size".into()));
     }
     let index: HashMap<NodeId, usize> = frames.iter().enumerate().map(|(i, (f, _))| (*f, i)).collect();
-    let (background, flows) = match &doc.get(page)?.kind {
-        NodeKind::Page { prototype, flows, .. } => (prototype.background, flows.clone()),
+    let (background, flows, device) = match &doc.get(page)?.kind {
+        NodeKind::Page { prototype, flows, .. } => (prototype.background, flows.clone(), prototype.device()),
         _ => return Err(bad(cmd, "`page` is not a page")),
     };
     let start = flows.iter().find_map(|f| doc.top_level_frame(f.start).and_then(|t| index.get(&t).copied())).unwrap_or(0);
@@ -74,20 +77,57 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
     let mut screens = Vec::with_capacity(frames.len());
     // Each transition the links play: the key that tells it apart, and its CSS rules.
     let mut motions: Vec<(String, String)> = Vec::new();
-    for (i, &(frame, area)) in frames.iter().enumerate() {
-        if doc.subtree(frame).iter().any(|n| doc.node(*n).is_some_and(|n| n.overflow != Overflow::None)) {
-            left_out.insert("scrolling (screens show at their own size)".into());
+    for (i, &(frame, mut area)) in frames.iter().enumerate() {
+        if doc.subtree(frame).iter().any(|n| *n != frame && doc.node(*n).is_some_and(|n| n.overflow != Overflow::None)) {
+            left_out.insert("scrolling inside screens (those frames show as they are)".into());
+        }
+        // A scrolling screen shows `view` of its content: the frame grows to the content, so its
+        // image and hotspots cover all of it, and the box it scrolls in has the size of `view`.
+        let scroll = scroll_area(&doc, frame, device.as_ref());
+        if let Some((_, (cw, ch))) = scroll {
+            let pinned = |c: &NodeId| doc.node(*c).is_some_and(|c| c.visible && c.scroll_position != ScrollPosition::Scrolls);
+            if doc.get(frame)?.children.iter().any(pinned) {
+                left_out.insert("fixed and sticky layers (they scroll with the screen)".into());
+            }
+            let n = doc.get_mut(frame)?;
+            (n.width, n.height) = (cw, ch);
+            area = doc.world_bounds(frame).unwrap_or(area);
         }
         let setting = ExportSetting { format: ExportFormat::Png, include_bounding_box: true, ..Default::default() };
         let png = export_bytes_with(&doc, &[frame], &setting, (MAX_SIDE / area.width().max(area.height())).min(2.0))?;
         let name = attr_escape(&doc.get(frame)?.name);
         let (w, h) = (area.width(), area.height());
+        let (vw, vh) = scroll.map_or((w, h), |(view, _)| view);
+        let img = format!("<img alt=\"{name}\" src=\"data:image/png;base64,{}\"", base64::engine::general_purpose::STANDARD.encode(png));
         let mut s = format!(
-            "<section id=\"s{i}\" class=\"s{}\" aria-label=\"{name}\" style=\"width:min({w:.2}px,100vw,calc(100vh*{w:.2}/{h:.2}));aspect-ratio:{w:.2}/{h:.2}\"><img alt=\"{name}\" src=\"data:image/png;base64,{}\">",
+            "<section id=\"s{i}\" class=\"s{}\" aria-label=\"{name}\" style=\"width:min({vw:.2}px,100vw,calc(100vh*{vw:.2}/{vh:.2}));aspect-ratio:{vw:.2}/{vh:.2}\">",
             if i == start { " start" } else { "" },
-            base64::engine::general_purpose::STANDARD.encode(png)
         );
+        if scroll.is_some() {
+            // The content scales with the screen; links sit in it, so they scroll with the image.
+            // The box keeps the browser's scrollbars and takes keyboard focus, so arrow keys and
+            // page keys scroll it too. A scrollbar takes room from the box: the content is sized
+            // along an axis that scrolls only when the other one doesn't, so it shrinks a little to
+            // fit the room left on the axis that can't scroll rather than hide its edge there
+            // (a frame that scrolls only sideways takes the box's height, not its width).
+            let axis = |content: f64, view: f64| if content > view { "auto" } else { "hidden" };
+            let size = if h > vh { format!("width:{}%", num(w / vw * 100.0)) } else { "height:100%".into() };
+            let _ = write!(
+                s,
+                "<div class=\"v m\" tabindex=\"0\" role=\"region\" aria-label=\"{name}\" style=\"overflow:{} {}\"><div class=\"c\" style=\"{size};aspect-ratio:{w:.2}/{h:.2}\">{img}>",
+                axis(w, vw),
+                axis(h, vh),
+            );
+        } else {
+            let _ = write!(s, "{img} class=\"m\">");
+        }
         for (node, r) in crate::proto_run::hotspots(&doc, frame) {
+            // Layers past the image (a frame that doesn't clip its content) have nothing drawn
+            // there: their links stay inside the image, so they don't stretch what scrolls.
+            let r = r.intersect(area);
+            if !(r.width() > 0.0 && r.height() > 0.0) {
+                continue;
+            }
             let Some(link) = link_of(&doc, node, &index, &mut left_out) else { continue };
             let mut data = String::new();
             if let Link::Screen(_, (tr, ms, easing)) = link {
@@ -115,6 +155,9 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
                 pct(r.height(), h)
             );
         }
+        if scroll.is_some() {
+            s.push_str("</div></div>");
+        }
         s.push_str("</section>");
         screens.push((i, s));
     }
@@ -126,7 +169,8 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
         "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><style>\
          html,body{{margin:0;height:100%}}body{{display:flex;align-items:center;justify-content:center;overflow:hidden;background:{}}}\
          .s{{display:none;position:relative;flex:none}}.s:target,.start{{display:block}}.s:target~.start{{display:none}}\
-         .s img{{display:block;width:100%;height:100%}}.s a{{position:absolute}}.s a:focus-visible{{outline:2px solid #0d99ff;outline-offset:2px}}\
+         .s img{{display:block;width:100%;height:100%}}.s a{{position:absolute}}\
+         .v{{width:100%;height:100%}}.c{{position:relative}}.s a:focus-visible{{outline:2px solid #0d99ff;outline-offset:2px}}.v:focus-visible{{outline:2px solid #0d99ff;outline-offset:-2px}}\
          .s.out{{display:block!important;position:absolute;pointer-events:none;clip-path:var(--clip,none)}}.s.in{{overflow:hidden;z-index:1}}\
          .s.in a,.s.out a{{visibility:hidden;pointer-events:none}}{motion_css}\
          </style></head><body>{body}<script>{NAV_SCRIPT}</script></body></html>",
@@ -134,6 +178,34 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
         background.to_css_hex()
     );
     Ok((html, frames.len(), left_out.into_iter().collect()))
+}
+
+/// The part of top-level `frame` a screen shows and the content it scrolls through, `(view,
+/// content)` in page units, as the player has it: with a `device`, a frame bigger than its screen
+/// scrolls through its whole size whatever its overflow; content past the frame's own edges
+/// scrolls on the axes its overflow allows. Fixed layers take no room. None when nothing scrolls.
+fn scroll_area(doc: &Document, frame: NodeId, device: Option<&Device>) -> Option<((f64, f64), (f64, f64))> {
+    let n = doc.node(frame)?;
+    if n.overflow == Overflow::None && device.is_none() {
+        return None;
+    }
+    let (mut x1, mut y1) = (0.0f64, 0.0f64);
+    for c in n.children.iter().filter_map(|c| doc.node(*c)) {
+        if c.visible && c.scroll_position != ScrollPosition::Fixed {
+            let b = figcraft_geom::transform_rect_bbox(c.transform, c.local_rect());
+            (x1, y1) = (x1.max(b.x1), y1.max(b.y1));
+        }
+    }
+    if let Some(l) = &n.layout {
+        x1 += l.padding[1];
+        y1 += l.padding[2];
+    }
+    let fin = |v: f64| if v.is_finite() { v } else { 0.0 };
+    let x1 = if matches!(n.overflow, Overflow::Horizontal | Overflow::Both) { fin(x1) } else { 0.0 };
+    let y1 = if matches!(n.overflow, Overflow::Vertical | Overflow::Both) { fin(y1) } else { 0.0 };
+    let content = (x1.max(n.width), y1.max(n.height));
+    let view = device.map_or((n.width, n.height), |d| (n.width.min(d.width), n.height.min(d.height)));
+    (view.0 > 0.0 && view.1 > 0.0 && (content.0 > view.0 || content.1 > view.1)).then_some((view, content))
 }
 
 /// The link a hotspot's click makes: its first click interaction's first navigate, back or open
@@ -230,15 +302,15 @@ fn motion_css(k: usize, tr: Transition, ms: u32, easing: Easing) -> String {
     let t = format!(".t{k}");
     let secs = num(easing.seconds(ms));
     let curve = easing_css(easing);
-    let mut css = format!("{t}:not(.from) .in img,{t}:not(.from) .out img{{");
+    let mut css = format!("{t}:not(.from) .in .m,{t}:not(.from) .out .m{{");
     if curve.starts_with("linear(") {
         // Browsers without `linear()` drop the declaration after this one and keep this.
         let _ = write!(css, "transition:transform {secs}s ease-out,opacity {secs}s ease-out;");
     }
     let _ = write!(css, "transition:transform {secs}s {curve},opacity {secs}s {curve}}}");
-    let _ = write!(css, "{t}.from .in img{{transform:{}{}}}", translate(to), if fade { ";opacity:0" } else { "" });
+    let _ = write!(css, "{t}.from .in .m{{transform:{}{}}}", translate(to), if fade { ";opacity:0" } else { "" });
     if from != (0.0, 0.0) {
-        let _ = write!(css, "{t} .out img{{transform:{}}}{t}.from .out img{{transform:none}}", translate(from));
+        let _ = write!(css, "{t} .out .m{{transform:{}}}{t}.from .out .m{{transform:none}}", translate(from));
     }
     if from_on_top {
         let _ = write!(css, "{t} .out{{z-index:2}}");
