@@ -104,6 +104,21 @@ fn blend_modes_and_effects_through_commands() {
 }
 
 #[test]
+fn a_new_boolean_groups_blended_fill_reaches_the_layers_under_it() {
+    // A cyan Multiply fill on a fresh union over yellow multiplies to green, as on any new shape.
+    let mut s = Session::new();
+    let under = rect(&mut s, None, (0.0, 0.0, 100.0, 100.0), "#FFFF00");
+    let a = rect(&mut s, None, (20.0, 20.0, 40.0, 60.0), "#00FFFF");
+    let b = rect(&mut s, None, (40.0, 20.0, 40.0, 60.0), "#00FFFF");
+    let u = id(s.execute("bool.union", &json!({"ids": [a, b]})).unwrap());
+    s.execute("fill.set", &json!({"ids": [u], "index": 0, "blend": "multiply"})).unwrap();
+    let area = figcraft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
+    let pix = figcraft_render::render_area(s.doc().unwrap(), &[under, u], area, 1.0).unwrap();
+    let c = pix.pixel(50, 50).unwrap();
+    assert!(c.red() < 8 && c.green() > 247 && c.blue() < 8, "{:?}", (c.red(), c.green(), c.blue()));
+}
+
+#[test]
 fn exports_isolate_normal_groups_and_hide_shadows_behind_their_layer() {
     let mut s = Session::new();
     let g = id(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap());

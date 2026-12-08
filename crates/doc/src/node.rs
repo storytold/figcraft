@@ -750,7 +750,9 @@ impl Node {
             NodeKind::ComponentSet { .. } => StrokeProps { dashes: vec![10.0, 5.0], ..Default::default() },
             _ => StrokeProps::default(),
         };
-        let blend = if kind.is_container() { BlendMode::PassThrough } else { BlendMode::Normal };
+        // Every layer starts pass-through, shapes and text too, so a paint's own blend mode reaches
+        // the layers under it; Normal makes a layer blend its paints among themselves first.
+        let blend = BlendMode::PassThrough;
         let clip = matches!(kind, NodeKind::Frame | NodeKind::Component { .. } | NodeKind::ComponentSet { .. } | NodeKind::Instance { .. });
         let corners = match &kind {
             NodeKind::ComponentSet { .. } => Corners { radii: [5.0; 4], ..Corners::default() },

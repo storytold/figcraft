@@ -253,7 +253,6 @@ fn wrap(s: &mut Session, p: &Value, cmd: &str, w: Wrap) -> Result<Value> {
         if let Some(first) = source.and_then(|i| doc.node(*i)) {
             take_look(&mut g, first);
         }
-        g.blend = figcraft_color::BlendMode::Normal;
     }
     if let Wrap::Frame = w {
         g.clip = true;
