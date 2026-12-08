@@ -249,13 +249,14 @@ pub(in super::super) fn mind_map_fold(s: &mut Session, p: &Value) -> Result<Valu
     };
     let bs = branches(doc);
     let (_, kids) = children_of(&bs);
-    let (nodes, _) = below(&kids, node);
+    let (nodes, lines) = below(&kids, node);
     if nodes.is_empty() {
         return Err(bad(cmd, "that node has no branches to fold"));
     }
     let folded = boolean(p, "folded").unwrap_or(!was);
     if folded {
-        let hidden: BTreeSet<NodeId> = nodes.iter().copied().collect();
+        // The nodes and the branches the fold hides.
+        let hidden: BTreeSet<NodeId> = nodes.iter().chain(&lines).copied().collect();
         let inside = |i: &NodeId| hidden.contains(&owner_of_text(doc, *i).unwrap_or(*i));
         let editing = s.ds()?.text_edit.as_ref().map(|t| t.id);
         let (typing, picked) = (editing.is_some_and(|t| inside(&t)), s.selection().iter().any(inside));

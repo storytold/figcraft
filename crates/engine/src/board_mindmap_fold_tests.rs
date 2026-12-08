@@ -178,6 +178,44 @@ fn a_fold_in_a_live_session_reaches_everyone() {
     assert!(under.iter().all(|n| !doc.node(*n).unwrap().visible));
 }
 
+#[test]
+fn a_duplicated_folded_map_unfolds_its_copy_as_the_original_does() {
+    let mut s = board();
+    let (_, [_, b, _], under, _) = deep_map(&mut s);
+    show(&mut s, under[1], false);
+    fold(&mut s, b, true);
+    let before: std::collections::BTreeSet<NodeId> = s.doc().unwrap().ids().collect();
+    // The whole map selected, as a drag around it does, and duplicated: each layer copied apart.
+    let page = s.page().unwrap();
+    let all: Vec<NodeId> = s.doc().unwrap().get(page).unwrap().children.clone();
+    s.set_selection(all);
+    s.execute("edit.duplicate", &json!({})).unwrap();
+    let new: Vec<NodeId> = s.doc().unwrap().ids().filter(|i| !before.contains(i)).collect();
+    let copy = new.iter().copied().find(|n| folded(&s, *n)).expect("the folded node is copied folded");
+    let kept = match &node(&s, copy).board {
+        Some(BoardItem::MindNode { kept_hidden, .. }) => kept_hidden.clone(),
+        _ => Default::default(),
+    };
+    assert_eq!(kept.len(), 1, "the record names one layer: {kept:?}");
+    let hand = kept.into_iter().next().unwrap();
+    assert!(new.contains(&hand), "the copy of the one hidden by hand, not the original");
+    fold(&mut s, copy, false);
+    assert!(!visible(&s, hand), "the copy hidden by hand stays hidden");
+    let nodes = |s: &Session| new.iter().copied().filter(|n| matches!(node(s, *n).board, Some(BoardItem::MindNode { .. }))).collect::<Vec<_>>();
+    let hidden: Vec<NodeId> = nodes(&s).into_iter().filter(|n| !visible(&s, *n)).collect();
+    assert_eq!(hidden, vec![hand], "the rest of the copied map shows");
+}
+
+#[test]
+fn folding_lets_go_of_a_branch_it_hides() {
+    let mut s = board();
+    let (_, [_, b, _], under, _) = deep_map(&mut s);
+    let line = branch_to(&s, under[0]);
+    s.set_selection(vec![line]);
+    fold(&mut s, b, true);
+    assert_eq!(s.selection(), vec![b], "the selection moves to the folded node");
+}
+
 fn show(s: &mut Session, n: NodeId, visible: bool) {
     s.execute("object.toggleVisible", &json!({"ids": [n], "visible": visible})).unwrap();
 }

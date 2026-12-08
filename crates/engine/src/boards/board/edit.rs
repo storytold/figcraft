@@ -281,7 +281,9 @@ pub(crate) fn rejoin(doc: &mut Document, originals: &[(NodeId, BoardItem)], map:
                 let _ = doc.remove(*copy);
                 continue;
             }
-            BoardItem::Connector(_) | BoardItem::Label { .. } => {}
+            // A folded mind map node's record of layers hidden by hand names the copies of those
+            // layers, which may have been copied apart from it.
+            BoardItem::Connector(_) | BoardItem::Label { .. } | BoardItem::MindNode { .. } => {}
             _ => continue,
         }
         item.remap(map);
