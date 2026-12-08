@@ -114,13 +114,130 @@ fn hidden_sections_hide_their_frames_and_unplayed_link_details_are_reported() {
     }
 }
 
+/// A 100 by 100 frame whose content reaches 300 down, with a link at the bottom and a fixed header.
+fn tall_content(s: &mut Session) -> figcraft_doc::NodeId {
+    let a = idv(&ex(s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100, "name": "Feed"})));
+    let b = idv(&ex(s, "frame.create", json!({"x": 200, "y": 0, "width": 100, "height": 100})));
+    ex(s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 300, "parent": a}));
+    let go = idv(&ex(s, "shape.rectangle", json!({"x": 10, "y": 250, "width": 20, "height": 30, "parent": a})));
+    ex(s, "proto.interaction.add", json!({"id": go, "dest": b, "transition": {"type": "push", "direction": "left"}}));
+    let header = idv(&ex(s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 10, "parent": a})));
+    ex(s, "node.set", json!({"ids": [header], "props": {"scrollPosition": "fixed"}}));
+    a
+}
+
 #[test]
-fn scrolling_frames_are_reported() {
+fn a_vertically_scrolling_frame_scrolls_in_a_box_with_its_links() {
     let mut s = Session::new();
-    let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100})));
-    assert!(!ex(&mut s, "file.exportPrototypeHtml", json!({}))["warnings"].to_string().contains("scrolling"));
+    let a = tall_content(&mut s);
     ex(&mut s, "node.set", json!({"ids": [a], "props": {"overflow": "vertical"}}));
-    assert!(ex(&mut s, "file.exportPrototypeHtml", json!({}))["warnings"].to_string().contains("scrolling"));
+    let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
+    let html = html_of(&r);
+    let feed = screen(&html, 0);
+    assert!(
+        feed.contains("style=\"width:min(100.00px,100vw,calc(100vh*100.00/100.00));aspect-ratio:100.00/100.00\""),
+        "the screen keeps the frame's size: {feed}"
+    );
+    assert!(
+        feed.contains("<div class=\"v m\" tabindex=\"0\" role=\"region\" aria-label=\"Feed\" style=\"overflow:hidden auto\">"),
+        "a scroll container, vertical only, that keyboards can focus: {feed}"
+    );
+    assert!(feed.contains("<div class=\"c\" style=\"width:100%;aspect-ratio:100.00/300.00\"><img"), "the content is as tall as what scrolls: {feed}");
+    // The link sits in the content, at its place in it, so it scrolls with the image.
+    let link = &feed[feed.find("<a href=\"#s1\"").unwrap()..];
+    assert!(link.contains("left:10.000%;top:83.333%;width:20.000%;height:10.000%"), "{link}");
+    assert!(feed.find("<a ").unwrap() > feed.find("class=\"c\"").unwrap() && feed.ends_with("</a></div></div>"), "{feed}");
+    // Transitions move the scroll container, keeping its scroll position.
+    let push = class_of(feed, "t").unwrap();
+    assert!(style(&html).contains(&format!("{push} .out .m{{transform:translate(-100%,0%)}}")), "{}", style(&html));
+    assert!(style(&html).contains(".v{width:100%;height:100%}") && style(&html).contains(".v:focus-visible{outline:"), "{}", style(&html));
+    assert!(!style(&html).contains("scrollbar"), "the browser's scrollbars stay: {}", style(&html));
+    assert!(screen(&html, 1).contains("<img alt=\"Frame") && screen(&html, 1).contains("\" class=\"m\">"), "{}", screen(&html, 1));
+    let warnings = r["warnings"].to_string();
+    assert!(warnings.contains("fixed and sticky layers"), "{warnings}");
+    assert!(!warnings.contains("scrolling"), "{warnings}");
+}
+
+#[test]
+fn a_frame_set_to_no_scrolling_exports_without_a_scroll_container() {
+    let mut s = Session::new();
+    tall_content(&mut s);
+    let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
+    let html = html_of(&r);
+    let feed = screen(&html, 0);
+    assert!(!html.contains("class=\"v") && !html.contains("class=\"c\""), "{feed}");
+    assert!(feed.contains("aspect-ratio:100.00/100.00\"><img alt=\"Feed\"") && feed.contains("\" class=\"m\">"), "{feed}");
+    assert!(!feed.contains("<a href"), "the link past the frame's edge is clipped away: {feed}");
+    assert!(!r["warnings"].to_string().contains("fixed and sticky"), "{}", r["warnings"]);
+}
+
+#[test]
+fn a_horizontally_scrolling_frame_fits_its_height_to_the_box() {
+    let mut s = Session::new();
+    let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100, "name": "Row"})));
+    let b = idv(&ex(&mut s, "frame.create", json!({"x": 400, "y": 0, "width": 100, "height": 100})));
+    ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 300, "height": 100, "parent": a}));
+    let go = idv(&ex(&mut s, "shape.rectangle", json!({"x": 250, "y": 80, "width": 30, "height": 20, "parent": a})));
+    ex(&mut s, "proto.interaction.add", json!({"id": go, "dest": b}));
+    ex(&mut s, "node.set", json!({"ids": [a], "props": {"overflow": "horizontal"}}));
+    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+    let row = screen(&html, 0);
+    assert!(row.contains("aspect-ratio:100.00/100.00\"><div class=\"v m\""), "{row}");
+    assert!(row.contains("style=\"overflow:auto hidden\">"), "sideways only: {row}");
+    // Sized by the box's height, a horizontal scrollbar shrinks the content instead of hiding
+    // its bottom (and the link there) on the axis that can't scroll.
+    assert!(row.contains("<div class=\"c\" style=\"height:100%;aspect-ratio:300.00/100.00\"><img"), "{row}");
+    assert!(row.contains("left:83.333%;top:80.000%;width:10.000%;height:20.000%"), "{row}");
+}
+
+#[test]
+fn links_of_a_frame_that_does_not_clip_stay_inside_its_image() {
+    let mut s = Session::new();
+    let a = tall_content(&mut s);
+    ex(&mut s, "node.set", json!({"ids": [a], "props": {"overflow": "vertical", "clip": false}}));
+    let b = idv(&ex(&mut s, "frame.create", json!({"x": 400, "y": 0, "width": 100, "height": 100})));
+    // One link hangs past the right edge (the frame scrolls only vertically), one lies wholly past it.
+    let half = idv(&ex(&mut s, "shape.rectangle", json!({"x": 80, "y": 30, "width": 100, "height": 30, "parent": a})));
+    let out = idv(&ex(&mut s, "shape.rectangle", json!({"x": 150, "y": 60, "width": 40, "height": 30, "parent": a})));
+    for id in [half, out] {
+        ex(&mut s, "proto.interaction.add", json!({"id": id, "dest": b}));
+    }
+    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+    let feed = screen(&html, 0);
+    assert!(feed.contains("<div class=\"c\" style=\"width:100%;aspect-ratio:100.00/300.00\">"), "{feed}");
+    assert!(feed.contains("left:80.000%;top:10.000%;width:20.000%;height:10.000%"), "cut to the image: {feed}");
+    assert_eq!(feed.matches("<a href=\"#s2\"").count(), 1, "the link past the image is dropped: {feed}");
+    for (at, _) in feed.match_indices("style=\"left:") {
+        let at = at + "style=\"".len();
+        let rest = &feed[at..at + feed[at..].find('"').unwrap()];
+        let n = |key: &str| -> f64 {
+            let i = rest.find(key).unwrap() + key.len();
+            rest[i..i + rest[i..].find('%').unwrap()].parse().unwrap()
+        };
+        assert!(n("left:") >= 0.0 && n("left:") + n("width:") <= 100.0 + 1e-9, "{rest}");
+        assert!(n("top:") >= 0.0 && n("top:") + n("height:") <= 100.0 + 1e-9, "{rest}");
+    }
+}
+
+#[test]
+fn a_frame_bigger_than_the_device_scrolls_through_its_whole_size() {
+    let mut s = Session::new();
+    let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 393, "height": 1704})));
+    let inner = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100, "parent": a})));
+    ex(&mut s, "proto.settings", json!({"device": "iPhone 16"}));
+    let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
+    let feed = screen(&html_of(&r), 0).to_string();
+    assert!(feed.contains("aspect-ratio:393.00/852.00\"><div class=\"v m\" tabindex=\"0\""), "the device's screen shows: {feed}");
+    assert!(feed.contains("style=\"overflow:hidden auto\">"), "{feed}");
+    assert!(feed.contains("<div class=\"c\" style=\"width:100%;aspect-ratio:393.00/1704.00\">"), "{feed}");
+    assert!(!r["warnings"].to_string().contains("scrolling"), "{}", r["warnings"]);
+
+    // A frame that fits the screen doesn't scroll; one that scrolls inside a screen is reported.
+    ex(&mut s, "node.set", json!({"ids": [a], "props": {"height": 800}}));
+    ex(&mut s, "node.set", json!({"ids": [inner], "props": {"overflow": "both"}}));
+    let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
+    assert!(!html_of(&r).contains("class=\"v"));
+    assert!(r["warnings"].to_string().contains("scrolling inside screens"), "{}", r["warnings"]);
 }
 
 #[test]
@@ -403,13 +520,13 @@ fn navigate_transitions_play_as_css_and_back_plays_them_reversed() {
     assert_ne!(push, push_back);
     let ease_in = "cubic-bezier(0.32,0,0.67,0)";
     for rule in [
-        format!("{push}:not(.from) .in img,{push}:not(.from) .out img{{transition:transform 0.45s {ease_in},opacity 0.45s {ease_in}}}"),
-        format!("{push}.from .in img{{transform:translate(100%,0%)}}"),
-        format!("{push} .out img{{transform:translate(-100%,0%)}}{push}.from .out img{{transform:none}}"),
+        format!("{push}:not(.from) .in .m,{push}:not(.from) .out .m{{transition:transform 0.45s {ease_in},opacity 0.45s {ease_in}}}"),
+        format!("{push}.from .in .m{{transform:translate(100%,0%)}}"),
+        format!("{push} .out .m{{transform:translate(-100%,0%)}}{push}.from .out .m{{transform:none}}"),
         // Back plays the push the other way, as long and with the same easing.
-        format!("{push_back}:not(.from) .in img,{push_back}:not(.from) .out img{{transition:transform 0.45s {ease_in}"),
-        format!("{push_back}.from .in img{{transform:translate(-100%,0%)}}"),
-        format!("{push_back} .out img{{transform:translate(100%,0%)}}"),
+        format!("{push_back}:not(.from) .in .m,{push_back}:not(.from) .out .m{{transition:transform 0.45s {ease_in}"),
+        format!("{push_back}.from .in .m{{transform:translate(-100%,0%)}}"),
+        format!("{push_back} .out .m{{transform:translate(100%,0%)}}"),
     ] {
         assert!(css.contains(&rule), "{rule}\n{css}");
     }
@@ -417,12 +534,12 @@ fn navigate_transitions_play_as_css_and_back_plays_them_reversed() {
     // Slide out up: the current screen leaves upward on top, the next one rises 30% under it.
     let (slide, slide_back) = (class_of(screen(&html, 1), "t").unwrap(), class_of(screen(&html, 1), "r").unwrap());
     for rule in [
-        format!("transition:transform 0.2s linear,opacity 0.2s linear}}{slide}.from .in img{{transform:translate(0%,30%)}}"),
-        format!("{slide} .out img{{transform:translate(0%,-100%)}}"),
+        format!("transition:transform 0.2s linear,opacity 0.2s linear}}{slide}.from .in .m{{transform:translate(0%,30%)}}"),
+        format!("{slide} .out .m{{transform:translate(0%,-100%)}}"),
         format!("{slide} .out{{z-index:2}}"),
         // Reversed it is a slide in down: the screen shown comes down over the one left.
-        format!("{slide_back}.from .in img{{transform:translate(0%,-100%)}}"),
-        format!("{slide_back} .out img{{transform:translate(0%,30%)}}"),
+        format!("{slide_back}.from .in .m{{transform:translate(0%,-100%)}}"),
+        format!("{slide_back} .out .m{{transform:translate(0%,30%)}}"),
     ] {
         assert!(css.contains(&rule), "{rule}\n{css}");
     }
@@ -432,10 +549,10 @@ fn navigate_transitions_play_as_css_and_back_plays_them_reversed() {
     let fade = class_of(screen(&html, 2), "t").unwrap();
     assert_eq!(class_of(screen(&html, 2), "r"), Some(fade.clone()), "a dissolve back is the same class");
     assert!(
-        css.contains(&format!("{fade}:not(.from) .in img,{fade}:not(.from) .out img{{transition:transform 0.3s cubic-bezier(0.1,0.2,0.3,1.4)")),
+        css.contains(&format!("{fade}:not(.from) .in .m,{fade}:not(.from) .out .m{{transition:transform 0.3s cubic-bezier(0.1,0.2,0.3,1.4)")),
         "{css}"
     );
-    assert!(css.contains(&format!("{fade}.from .in img{{transform:translate(0%,0%);opacity:0}}")), "{css}");
+    assert!(css.contains(&format!("{fade}.from .in .m{{transform:translate(0%,0%);opacity:0}}")), "{css}");
     assert!(r["warnings"].to_string().contains("smart animate (plays as dissolve)"), "{}", r["warnings"]);
 
     // Instant links carry no transition; no transition is reported as left out.
@@ -510,8 +627,8 @@ fn springs_play_sampled_over_their_settle_time_and_repeats_share_a_class() {
     let secs = (figcraft_doc::proto::Easing::Bouncy.seconds(300) * 1000.0).round() / 1000.0;
     assert!(css.contains(&format!("transition:transform {secs}s ease-out,")), "a fallback for browsers without linear(): {css}");
     assert!(css.contains(&format!("transition:transform {secs}s linear(0,")), "{css}");
-    assert!(css.contains(".t0.from .in img{transform:translate(0%,-100%)}"), "moving in downward starts above: {css}");
-    assert!(!css.contains(".t0 .out img"), "move in leaves the screen under it in place");
+    assert!(css.contains(".t0.from .in .m{transform:translate(0%,-100%)}"), "moving in downward starts above: {css}");
+    assert!(!css.contains(".t0 .out .m"), "move in leaves the screen under it in place");
 }
 
 #[test]

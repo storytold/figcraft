@@ -317,6 +317,10 @@ impl Session {
                 live.spotlighting = false;
                 live.follow = Some(peer);
                 live.followed = None;
+                // Their view takes over from an AI agent's in the same file.
+                if live.tab.is_some_and(|t| crate::agent::follows_in(self.agent_follow.as_ref(), t)) {
+                    self.agent_follow = None;
+                }
                 self.message = Some(format!("{name} is spotlighting: you follow their view (move it to stop)"));
             }
             (Signal::SPOTLIGHT, Some(name)) if live.spotlight == Some(peer) => {

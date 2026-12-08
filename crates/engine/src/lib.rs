@@ -188,6 +188,8 @@ pub struct Session {
     pub agent: Option<String>,
     /// Where an attached AI agent last worked ([`Session::agent_presence_at`]): display only.
     pub agent_presence: Option<agent::AgentPresence>,
+    /// The view follows that agent (`agent.follow`, [`Session::agent_following`]).
+    pub(crate) agent_follow: Option<agent::AgentFollow>,
 }
 
 impl Default for Session {
