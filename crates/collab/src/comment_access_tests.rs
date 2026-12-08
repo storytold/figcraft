@@ -57,7 +57,18 @@ fn refused(out: &[Outgoing]) -> bool {
 
 fn comment(id: u64, d: &Document, text: &str) -> Comment {
     let page = d.first_page().unwrap();
-    Comment { id, page, x: 10.0, y: 20.0, anchor: None, first: Message::new("Cy", text, 0), resolved: false, replies: vec![], read_by: None }
+    Comment {
+        id,
+        page,
+        x: 10.0,
+        y: 20.0,
+        anchor: None,
+        area: None,
+        first: Message::new("Cy", text, 0),
+        resolved: false,
+        replies: vec![],
+        read_by: None,
+    }
 }
 
 #[test]

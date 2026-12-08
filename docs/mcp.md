@@ -1951,11 +1951,16 @@ string variable.
 Comment threads live in the file, pinned to a page point or to a layer (`anchor`: a node id, or
 `true` for the innermost frame under the point) so they move with it; when the layer is deleted the
 pin stays where it was, on the nearest surviving parent. Driven with `run_command`:
-`comment.add {x, y, text, page?, anchor?}` (returns `{id, link}`), `comment.reply {id, text}`,
+`comment.add {x, y, text, page?, anchor?, width?, height?}` (returns `{id, link}`; with `width` and
+`height`, both positive and given together, an area comment on the page rectangle from `x, y`, its
+top-left corner and where the pin sits, that size; `anchor: true` then pins it to the innermost frame
+under the rectangle's middle, and the rectangle keeps its place and shape on the page whatever that
+frame's rotation or scale), `comment.reply {id, text}`,
 `comment.edit {id, text, reply?}` and `comment.delete {id, reply?}` (a message is the thread's
 first one, or `reply`: an index into its replies; deleting the first message deletes the thread),
 `comment.react {id, emoji, reply?, on?}` (toggles your reaction), `comment.resolve {id, resolved?}`,
-`comment.move {id, x, y, anchor?}` (pins it to the frame under the new point unless `anchor: false`).
+`comment.move {id, x, y, anchor?}` (pins it to the frame under the new point unless `anchor: false`;
+an area comment's rectangle moves along with its pin, unchanged on the page).
 An agent comments under its own name, never the user's: every command an MCP client runs acts as
 that client's name from `initialize` (`clientInfo.title`, else `clientInfo.name`) with " (agent)"
 after it, e.g. "Claude (agent)", or "AI agent" when the client gave none. Its messages, reactions
@@ -1976,7 +1981,9 @@ reacted, and every name a message @mentions, once each in any case; and, as `you
 Read state is kept per name: a new message is unread for everyone but its author;
 `comment.markRead {id? | link?, read?}` marks one thread (or, without `id`, all of them) read or
 unread (not an undo step). `comment.list {page? | "all", filter? (all|open|resolved|mine|unread),
-sort? (date|page), query?, frame?, mentions?}` returns the threads with their position, `frame`/`frameName`,
+sort? (date|page), query?, frame?, mentions?}` returns the threads with their position, `area`
+(an area comment's `{width, height, corners}`: its side lengths and its four corners from the pin's,
+page units; null for a comment on a point), `frame`/`frameName`,
 `pageName`, `unread`, `link` and replies (with `edited` times and `reactions`). Each message, the
 first and every reply, has `mentions`: the names it @mentions by the rule the app highlights them
 with, `{name, known, you}` each. `known` means the file's people (`comment.people`, or you) have
@@ -1989,10 +1996,12 @@ those `mentions` report it, combined with the other filters: `{"mentions": "Clau
 "Ada", when the file knows Ada Lovelace; a name nobody in the file has can still be several words
 (`"Zoe Smith"` finds `@Zoe Smith`). Links are
 `figcraft://comment/<id>`: `comment.link {id}` returns one, `comment.open {id | link, view?}` goes
-to its page, zooms to its frame (`fit`, the default; `center` keeps the zoom; `keep` doesn't move)
+to its page, zooms to its frame (`fit`, the default, takes an area comment's whole region in too;
+`center` keeps the zoom, centring an area comment's region and zooming out only when it doesn't
+fit; `keep` doesn't move)
 and opens it in the app, and `comment.next {id?, dir?, …list params}` (`mentions` too) steps to the
 next or previous thread of a list the same way. Both return the thread as `comment.list` lists it,
-with each message's `mentions`. `comment.zoom {ids}` zooms in on a group of pins. Comment ids made in
+with each message's `mentions`. `comment.zoom {ids}` zooms in on a group of pins (their pins only, not an area comment's region). Comment ids made in
 a live session are large numbers (their creator's id space): pass them back as given.
 
 An agent can read every open thread as one resource (`figcraft://comments`) or call

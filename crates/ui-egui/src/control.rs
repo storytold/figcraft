@@ -1382,7 +1382,10 @@ fn ui_set_comments(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), Str
     }
     if let Some(v) = p.get("commentDraft") {
         match (v.get("x").and_then(Value::as_f64), v.get("y").and_then(Value::as_f64)) {
-            (Some(x), Some(y)) => crate::comments::start_draft(app, x, y),
+            (Some(x), Some(y)) => {
+                let area = v.get("width").and_then(Value::as_f64).zip(v.get("height").and_then(Value::as_f64)).map(|(w, h)| [w, h]);
+                crate::comments::start_draft_on(app, x, y, area);
+            }
             _ => app.ui.comments.draft = None,
         }
     }

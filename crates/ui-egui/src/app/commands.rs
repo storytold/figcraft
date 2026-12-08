@@ -371,7 +371,9 @@ impl FigApp {
                 "comment.new" => {
                     let x = r.data.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
                     let y = r.data.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    comments::start_draft(self, x, y);
+                    // A drag with the Comment tool marked out a region.
+                    let area = r.data.get("width").and_then(Value::as_f64).zip(r.data.get("height").and_then(Value::as_f64)).map(|(w, h)| [w, h]);
+                    comments::start_draft_on(self, x, y, area);
                 }
                 "dialog.unsaved" => {
                     // `file.close` refused a file with unsaved changes: ask about it.
