@@ -159,6 +159,9 @@ pub struct Session {
     /// `closed_in_group` so a failed group can bring them back.
     group_depth: usize,
     closed_in_group: Vec<DocState>,
+    /// The files of the tabs closed in this session, the last closed last, for
+    /// `file.reopenClosed` (at most `MAX_CLOSED_TABS`).
+    pub(crate) closed_tabs: Vec<String>,
     /// Recently used colours.
     pub recent_colors: Vec<figcraft_color::Color>,
     /// The last undoable command executed through [`Session::execute`], excluding "Repeat".

@@ -63,10 +63,15 @@ const MAX_SIDE: f64 = 8192.0;
 /// screen a hotspot counts only where it is in view, and scrolling under a still pointer enters
 /// and leaves hotspots as moving it would. A hover screen is no screen change: the delays of the
 /// screen under it keep counting, and one that runs out ends the hover first.
+///
+/// Screens list the sections around them (`data-g`), and `last` keeps the screen shown last in each
+/// section: a link to a section (its `data-g`, `data-enter-g` and so on) opens that screen, else
+/// the section's first (the link's own screen). A hover screen counts as shown, as in the player.
 const NAV_SCRIPT: &str = concat!(
     "const R=matchMedia('(prefers-reduced-motion: reduce)'),b=document.body;",
     "const under=()=>document.querySelector('.s:target')||document.querySelector('.start'),shown=()=>h?h.s:under();",
-    "let h=null,inside=[],st=history.state||{i:0},cur=shown(),end,tm=[],g=0,on,q=0;",
+    "const last={},seen=t=>{const s=t?.dataset?.g;if(s)for(const d of s.split(' '))last[d]=t.id};",
+    "let h=null,inside=[],st=history.state||{i:0},cur=shown(),end,tm=[],g=0,on,q=0;seen(cur);",
     "const stop=()=>{tm.forEach(clearTimeout);tm=[];g++;on=null};",
     "const fire=a=>{if(h)unhover();if(!a.target){q=a.href.startsWith('javascript:')&&!!history.state;return a.click()}",
     "const w=open(a.href,'_blank');if(w)w.opener=null;else{a.hidden=false;a.className='late'}};",
@@ -75,11 +80,11 @@ const NAV_SCRIPT: &str = concat!(
     "const w=()=>{if(k!==g||under()!==s)return;const r=at-performance.now();if(r>0)tm.push(setTimeout(w,Math.min(r,2e9)));else fire(a)};",
     "tm.push(setTimeout(w,Math.min(+a.dataset.after,2e9)))})};",
     "const go=(t,nt,m)=>{if(t==='back'){if(h)unhover();else if(!history.state)return;else{stop();history.back()}}",
-    "else if(t[0]==='#'){if(h&&t==='#'+under().id)unhover();",
+    "else if(t[0]==='#'){if(m.g&&last[m.g])t='#'+last[m.g];if(h&&t==='#'+under().id)unhover();",
     "else if(t!==location.hash){inside=[];location.hash=t;history.replaceState({i:st.i+1,t:m.t,r:m.r},'');arm()}else return}",
     // Without a click a browser may block the new tab as a pop-up: then the link opens here.
     "else{const w=nt&&open(t,'_blank');if(w)w.opener=null;else location.href=t}return 1};",
-    "const act=(a,k)=>{const d=a.dataset;return d[k]&&go(d[k],k+'Blank'in d,{t:d[k+'T'],r:d[k+'R']})};",
+    "const act=(a,k)=>{const d=a.dataset;return d[k]&&go(d[k],k+'Blank'in d,{t:d[k+'T'],r:d[k+'R'],g:d[k+'G']})};",
     // Back is the only `javascript:` link.
     "document.addEventListener('click',e=>{const a=e.target.closest('a');if(!a||a.target)return;",
     "const back=a.href.startsWith('javascript:');if(back||a.matches('[href^=\"#s\"]')){e.preventDefault();go(back?'back':a.hash,0,a.dataset)}});",
@@ -93,14 +98,16 @@ const NAV_SCRIPT: &str = concat!(
     "return x>=r.left&&x<r.right&&y>=r.top&&y<r.bottom}).reverse();",
     "const left=inside.filter(a=>!hits.includes(a)),entered=hits.filter(a=>!inside.includes(a));inside=hits;",
     "for(const a of left)if(act(a,'leave'))return;for(const a of entered)if(act(a,'enter'))return;",
-    "const top=hits.find(a=>a.dataset.hover),s=top&&!h&&entered.includes(top)&&document.querySelector(top.dataset.hover);",
-    "if(s){h={a:top,r:clip(top.getBoundingClientRect(),v),s};s.classList.add('hov');b.classList.add('h');inside=[]}};",
+    // A hover to a section shows the screen shown last in it; the screen it shows counts as shown.
+    "const top=hits.find(a=>a.dataset.hover),d=top&&top.dataset,to=d&&(d.hoverG&&last[d.hoverG]?'#'+last[d.hoverG]:d.hover);",
+    "const s=to&&!h&&entered.includes(top)&&to!=='#'+under().id&&document.querySelector(to);",
+    "if(s){h={a:top,r:clip(top.getBoundingClientRect(),v),s};seen(s);s.classList.add('hov');b.classList.add('h');inside=[]}};",
     "document.addEventListener('pointermove',e=>{if(e.pointerType!=='touch')track(e.clientX,e.clientY)});",
     // Scrolling moves hotspots under a pointer that stays still.
     "document.addEventListener('scroll',()=>{if(px!=null)track(px,py)},true);",
     "document.documentElement.addEventListener('pointerleave',e=>{if(e.pointerType!=='touch')track()});",
     "addEventListener('hashchange',()=>{const f=h?h.s:cur;unhover();inside=[];",
-    "const n=history.state||{i:0},t=shown(),k=q?null:n.i>st.i?n.t:n.i<st.i?st.r:null;q=0;st=n;cur=t;if(end)end();if(k!=null&&f&&t&&f!==t&&!R.matches)play(f,t,'t'+k);",
+    "const n=history.state||{i:0},t=shown(),k=q?null:n.i>st.i?n.t:n.i<st.i?st.r:null;q=0;st=n;cur=t;seen(t);if(end)end();if(k!=null&&f&&t&&f!==t&&!R.matches)play(f,t,'t'+k);",
     "if(location.hash!==on)arm()});",
     "addEventListener('pagehide',stop);addEventListener('pageshow',e=>{if(e.persisted){q=0;arm()}});arm();",
     "function play(f,t,c){f.classList.add('out');t.classList.add('in');b.classList.add(c,'from');",
@@ -152,9 +159,10 @@ impl On {
 /// How a navigate link changes screens: its transition, duration (ms) and easing.
 type Motion = (Transition, u32, Easing);
 
-/// What one hotspot does in the exported page.
+/// What one hotspot does in the exported page. A link to a screen keeps how it plays and the
+/// section it goes to, if any (which may open another of that section's screens).
 enum Link {
-    Screen(usize, Motion),
+    Screen(usize, Motion, Option<NodeId>),
     Back,
     Url { url: String, new_tab: bool },
 }
@@ -182,6 +190,22 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
         _ => return Err(bad(cmd, "`page` is not a page")),
     };
     let start = flows.iter().find_map(|f| doc.top_level_frame(f.start).and_then(|t| index.get(&t).copied())).unwrap_or(0);
+    // The sections around each screen, numbered in the order they're met; the page's script keeps
+    // the screen shown last in each of them.
+    let mut groups: HashMap<NodeId, usize> = HashMap::new();
+    let screen_groups: Vec<Vec<usize>> = frames
+        .iter()
+        .map(|(f, _)| {
+            doc.ancestors(*f)
+                .into_iter()
+                .filter(|a| doc.node(*a).is_some_and(|n| matches!(n.kind, NodeKind::Section { .. })))
+                .map(|a| {
+                    let next = groups.len();
+                    *groups.entry(a).or_insert(next)
+                })
+                .collect()
+        })
+        .collect();
     let mut left_out = BTreeSet::new();
     let mut screens = Vec::with_capacity(frames.len());
     // Each transition the links play: the key that tells it apart, and its CSS rules.
@@ -208,8 +232,12 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
         let (w, h) = (area.width(), area.height());
         let (vw, vh) = scroll.map_or((w, h), |(view, _)| view);
         let img = format!("<img alt=\"{name}\" src=\"data:image/png;base64,{}\"", base64::engine::general_purpose::STANDARD.encode(png));
+        let in_groups = match screen_groups[i].as_slice() {
+            [] => String::new(),
+            g => format!(" data-g=\"{}\"", g.iter().map(usize::to_string).collect::<Vec<_>>().join(" ")),
+        };
         let mut s = format!(
-            "<section id=\"s{i}\" class=\"s{}\" aria-label=\"{name}\" style=\"width:min({vw:.2}px,100vw,calc(100vh*{vw:.2}/{vh:.2}));aspect-ratio:{vw:.2}/{vh:.2}\">",
+            "<section id=\"s{i}\" class=\"s{}\"{in_groups} aria-label=\"{name}\" style=\"width:min({vw:.2}px,100vw,calc(100vh*{vw:.2}/{vh:.2}));aspect-ratio:{vw:.2}/{vh:.2}\">",
             if i == start { " start" } else { "" },
         );
         if scroll.is_some() {
@@ -246,8 +274,8 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
                 let name = on.attr();
                 let _ = match (on, link) {
                     // A click is a link, with its transition classes.
-                    (On::Click, link) => write!(attrs, " {}", link_attrs(link, &mut motions)),
-                    (_, Link::Screen(j, _)) => write!(attrs, " data-{name}=\"#s{j}\""),
+                    (On::Click, link) => write!(attrs, " {}", link_attrs(link, &groups, &mut motions)),
+                    (_, Link::Screen(j, ..)) => write!(attrs, " data-{name}=\"#s{j}\""),
                     (_, Link::Back) => write!(attrs, " data-{name}=\"back\""),
                     (_, Link::Url { url, new_tab }) => {
                         write!(attrs, " data-{name}=\"{}\"{}", attr_escape(url), if *new_tab { format!(" data-{name}-blank") } else { String::new() })
@@ -255,13 +283,19 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
                 };
                 // A pointer link's transition and its reverse: `data-enter-t` and so on. While
                 // hovering shows at once.
-                if let Link::Screen(_, (tr, ms, easing)) = *link
-                    && matches!(on, On::Enter | On::Leave)
+                if let Link::Screen(_, (tr, ms, easing), section) = *link
+                    && *on != On::Click
                 {
-                    for (attr, tr) in [("t", tr), ("r", tr.reversed())] {
-                        if tr != Transition::Instant {
-                            let _ = write!(attrs, " data-{name}-{attr}=\"{}\"", motion_class(&mut motions, tr, ms, easing));
+                    if matches!(on, On::Enter | On::Leave) {
+                        for (attr, tr) in [("t", tr), ("r", tr.reversed())] {
+                            if tr != Transition::Instant {
+                                let _ = write!(attrs, " data-{name}-{attr}=\"{}\"", motion_class(&mut motions, tr, ms, easing));
+                            }
                         }
+                    }
+                    // The section it goes to, as a click's `data-g`.
+                    if let Some(g) = section.and_then(|g| groups.get(&g)) {
+                        let _ = write!(attrs, " data-{name}-g=\"{g}\"");
                     }
                 }
             }
@@ -287,7 +321,7 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
                 Link::Url { url, .. } => attr_escape(url),
                 _ => String::new(),
             };
-            let _ = write!(s, "<a hidden data-after=\"{ms}\" {}>{text}</a>", link_attrs(&link, &mut motions));
+            let _ = write!(s, "<a hidden data-after=\"{ms}\" {}>{text}</a>", link_attrs(&link, &groups, &mut motions));
         }
         s.push_str("</section>");
         screens.push((i, s));
@@ -314,20 +348,24 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
 }
 
 /// The `href` (and `target`) attributes of a link, and a screen link's transition classes forward
-/// (`data-t`) and back (`data-r`).
-fn link_attrs(link: &Link, motions: &mut Vec<(String, String)>) -> String {
+/// (`data-t`) and back (`data-r`), and the number of the section a link to a section goes to
+/// (`data-g`, see the script).
+fn link_attrs(link: &Link, groups: &HashMap<NodeId, usize>, motions: &mut Vec<(String, String)>) -> String {
     let mut attrs = match link {
-        Link::Screen(j, _) => format!("href=\"#s{j}\""),
+        Link::Screen(j, ..) => format!("href=\"#s{j}\""),
         // Only entries the page's own links made (see the script) go back to another screen.
         Link::Back => "href=\"javascript:if(history.state)history.back()\"".into(),
         Link::Url { url, new_tab: true } => format!("href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\"", attr_escape(url)),
         Link::Url { url, new_tab: false } => format!("href=\"{}\"", attr_escape(url)),
     };
-    if let Link::Screen(_, (tr, ms, easing)) = *link {
+    if let Link::Screen(_, (tr, ms, easing), section) = *link {
         for (attr, tr) in [("t", tr), ("r", tr.reversed())] {
             if tr != Transition::Instant {
                 let _ = write!(attrs, " data-{attr}=\"{}\"", motion_class(motions, tr, ms, easing));
             }
+        }
+        if let Some(g) = section.and_then(|g| groups.get(&g)) {
+            let _ = write!(attrs, " data-g=\"{g}\"");
         }
     }
     attrs
@@ -446,9 +484,7 @@ fn delayed_links(doc: &Document, frame: NodeId, index: &HashMap<NodeId, usize>, 
 fn action_link(doc: &Document, it: &Interaction, a: &Action, index: &HashMap<NodeId, usize>, left_out: &mut BTreeSet<String>) -> Option<Link> {
     match a {
         Action::Navigate { dest, .. } => {
-            if doc.node(*dest).is_some_and(|n| matches!(n.kind, NodeKind::Section { .. })) {
-                left_out.insert("returning to a section's last shown frame (links open its first)".into());
-            }
+            let section = doc.node(*dest).is_some_and(|n| matches!(n.kind, NodeKind::Section { .. })).then_some(*dest);
             match crate::proto_run::navigate_target(doc, *dest, &HashMap::new()).and_then(|f| index.get(&f)) {
                 Some(j) => {
                     let tr = if it.transition == Transition::SmartAnimate {
@@ -457,7 +493,7 @@ fn action_link(doc: &Document, it: &Interaction, a: &Action, index: &HashMap<Nod
                     } else {
                         it.transition
                     };
-                    Some(Link::Screen(*j, (tr, it.duration_ms, it.easing)))
+                    Some(Link::Screen(*j, (tr, it.duration_ms, it.easing), section))
                 }
                 None => {
                     left_out.insert("links to frames on other pages or hidden frames".into());
