@@ -279,3 +279,60 @@ fn a_guide_whose_offset_is_not_finite_is_not_imported() {
     assert_eq!(guides_of(&back, "Page 1"), [horizontal(-8.0)]);
     assert_eq!(guides_of(&back, "Frame 1"), [vertical(3.0)]);
 }
+
+/// A schema with what [`a_cached_library_component_and_its_placed_instance_keep_their_guides`] writes.
+const LIBRARY_SCHEMA: &str = "
+enum NodeType NONE DOCUMENT CANVAS FRAME SYMBOL INSTANCE
+enum Axis X Y
+struct GUID uint sessionID, uint localID
+struct Vector float x, float y
+struct Matrix float m00, float m01, float m02, float m10, float m11, float m12
+message ParentIndex GUID guid, string position
+message GUIDPath GUID[] guids
+message Guide Axis axis, float offset, GUID guid
+message SymbolData GUID symbolID, NodeChange[] symbolOverrides
+message NodeChange GUID guid, ParentIndex parentIndex, NodeType type, string name, bool internalOnly, Vector size, Matrix transform, SymbolData symbolData, Guide[] guides, GUIDPath guidPath
+message Message NodeChange[] nodeChanges
+";
+
+/// A cached library component (on an internal-only page) with a vertical guide at 24 holding a frame with a horizontal
+/// guide at 7, and an instance of it placed on the page.
+#[test]
+fn a_cached_library_component_and_its_placed_instance_keep_their_guides() {
+    use super::tests::{arr, at, canvas, g, node, o, xy};
+    let guide = |axis: &'static str, offset: f32| o(vec![("axis", Kv::Enum(axis)), ("offset", Kv::Float(offset)), ("guid", g(90))]);
+    let nodes = vec![
+        node(0, None, "DOCUMENT", "D", vec![]),
+        node(1, Some((0, "!")), "CANVAS", "P", vec![]),
+        node(2, Some((0, "~")), "CANVAS", "Internal", vec![("internalOnly", Kv::Bool(true))]),
+        node(
+            5,
+            Some((2, "!")),
+            "SYMBOL",
+            "Library card",
+            vec![("size", xy(200.0, 100.0)), ("transform", at(0.0, 0.0)), ("guides", arr(vec![guide("X", 24.0)]))],
+        ),
+        node(
+            6,
+            Some((5, "!")),
+            "FRAME",
+            "Library inner",
+            vec![("size", xy(100.0, 50.0)), ("transform", at(20.0, 30.0)), ("guides", arr(vec![guide("Y", 7.0)]))],
+        ),
+        node(
+            20,
+            Some((1, "!")),
+            "INSTANCE",
+            "Placed",
+            vec![("size", xy(200.0, 100.0)), ("transform", at(300.0, 0.0)), ("symbolData", o(vec![("symbolID", g(5))]))],
+        ),
+    ];
+    let schema = super::kiwi::Schema::parse(LIBRARY_SCHEMA).unwrap();
+    let (doc, _) = import(&canvas(&schema, &o(vec![("nodeChanges", arr(nodes))])), "x").unwrap();
+    let card = doc.nodes().find(|n| n.name == "Library card").unwrap();
+    assert!(doc.is_remote(card.id), "the main is a cached library component");
+    assert_eq!(card.guides(), [vertical(24.0)]);
+    let inner: Vec<&[Guide]> = doc.nodes().filter(|n| n.name == "Library inner").map(|n| n.guides()).collect();
+    assert!(!inner.is_empty() && inner.iter().all(|g| *g == [horizontal(7.0)]), "{inner:?}");
+    assert_eq!(guides_of(&doc, "Placed"), [vertical(24.0)]);
+}

@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use figcraft_doc::Guide;
 use serde_json::{Value, json};
 
-use super::{Kv, each_tree_layer, glass_source, node_id, origin, own_guid, warn};
+use super::{Kv, each_mapped_layer, glass_source, node_id, origin, own_guid, warn};
 
 /// Where a mapped layer hands its ruler guides to the importer (not a field of the format).
 pub(crate) const GUIDES_FIELD: &str = "figcraftGuides";
@@ -17,7 +17,8 @@ pub(crate) const MAX_GUIDES: usize = 1024;
 
 /// Copy each record's ruler guides onto its mapped layers. An expanded copy shows its component layer's guides, unless
 /// an instance it is in overrides them (the outermost one wins, as for any override); an instance shows its own
-/// override, else its own record's guides, else its main's. Guides whose axis or offset can't be read are skipped.
+/// override, else its own record's guides, else its main's. Guides whose axis or offset can't be read are skipped. The
+/// cached library branches are covered too: a library component keeps its guides as a local one does.
 pub(super) fn ruler_guides(msg: &Kv, json: &mut Value, warnings: &mut Vec<String>) {
     // Each record's own guides, and the main it is an instance of.
     let mut own: HashMap<String, &Kv> = HashMap::new();
@@ -46,7 +47,7 @@ pub(super) fn ruler_guides(msg: &Kv, json: &mut Value, warnings: &mut Vec<String
         return;
     }
     let mut capped = 0;
-    each_tree_layer(json, &mut |layer| {
+    each_mapped_layer(json, &mut |layer| {
         let Some(id) = layer.get("id").and_then(Value::as_str) else { return };
         let instance = layer.get("type").and_then(Value::as_str) == Some("INSTANCE");
         // The main this instance shows: the one the mapper resolved (after swaps), else the file's.
