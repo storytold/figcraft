@@ -247,21 +247,21 @@ fn owns_key(doc: &Document, root: NodeId, name: &str, mods: KeyMods) -> bool {
     find_key(doc, root, |it| it.trigger.fires_on_key(name, mods) || it.trigger.fires_on_key_release(name, mods)).is_some()
 }
 
-/// The keyboard's repeats of a key the prototype has a press or release on, while it is held (or
-/// its press waits its turn), are kept from the editor's shortcuts: they neither fire again nor
-/// restart its hold time, and an arrow key held for a hold time doesn't nudge the selection.
-fn consume_owned_repeats(p: &Presenter, ctx: &egui::Context, doc: &Document, root: NodeId, repeats: &[egui::Key]) {
-    for &key in repeats {
-        let held = p.held.iter().any(|h| h.owned && h.key == Some(key));
-        let waiting = || {
-            p.key_queue.iter().any(|e| {
-                e.down
-                    && e.key.is_some_and(|(k, m)| {
-                        k == key && owns_key(doc, root, k.name(), KeyMods { ctrl: m.ctrl, alt: m.alt, shift: m.shift, cmd: m.mac_cmd })
-                    })
-            })
-        };
-        if held || waiting() {
+/// Keys the prototype has a press or release on are kept from the editor's shortcuts in the frame
+/// they arrive, even when playing them waits for a later frame: those going down and up this frame
+/// (`now`), and the keyboard's repeats of one held or waiting its turn (repeats neither fire again
+/// nor restart a hold time). An arrow key the prototype uses never nudges the selection.
+fn claim_keys(p: &Presenter, ctx: &egui::Context, doc: &Document, root: NodeId, repeats: &[egui::Key], now: f64) {
+    let owned_down = |e: &KeyEvent| {
+        e.down && e.key.is_some_and(|(k, m)| owns_key(doc, root, k.name(), KeyMods { ctrl: m.ctrl, alt: m.alt, shift: m.shift, cmd: m.mac_cmd }))
+    };
+    // Held, or going down in the queue, as the prototype's.
+    let owned = |key: egui::Key| {
+        p.held.iter().any(|h| h.owned && h.key == Some(key)) || p.key_queue.iter().any(|e| owned_down(e) && e.key.is_some_and(|(k, _)| k == key))
+    };
+    let arrived = p.key_queue.iter().filter(|e| e.at == now).filter_map(|e| e.key.map(|(k, _)| k));
+    for key in arrived.chain(repeats.iter().copied()) {
+        if owned(key) {
             consume_key(ctx, key);
         }
     }
@@ -352,8 +352,11 @@ fn play_keys(p: &mut Presenter, ctx: &egui::Context, l: &Layout, root: NodeId, p
         if fired {
             return true;
         }
+        // A key the prototype doesn't use goes to the player's own keys in the frame it arrives;
+        // played later, the editor has already had it.
         if let Some((key, m)) = e.key
             && !used
+            && e.at == now
             && (player_key(p, ctx, l, &key, &m, pane, now) || step_frames(p, ctx, &key, &m, now))
         {
             return true;
@@ -445,7 +448,7 @@ pub(super) fn input(p: &mut Presenter, ctx: &egui::Context, l: &Layout, mode: In
     let hot = hotspots(doc, root, &place, clip);
     p.hot.clone_from(&hot);
     if keys_on {
-        consume_owned_repeats(p, ctx, doc, root, &repeats);
+        claim_keys(p, ctx, doc, root, &repeats, now);
     }
     if p.fire_waiting(root, now) {
         return;

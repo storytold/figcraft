@@ -241,3 +241,62 @@ fn repeats_of_a_held_prototype_key_reach_neither_the_editor_nor_its_hold_time() 
     assert_eq!(u.preview()["name"], "B", "the repeats didn't restart the hold time: the release fires");
     assert_eq!(x(&u), before);
 }
+
+#[test]
+fn a_prototype_key_waiting_its_turn_is_kept_from_the_editor() {
+    // In the preview pane, K goes to B and ArrowRight to C, both on A. Both go down in one
+    // frame: K fires, so ArrowRight waits for the next frame, and meanwhile the editor's
+    // ArrowRight must not nudge the layer selected outside the prototype.
+    let mut s = Session::new();
+    let a = frame(&mut s, "A", 0.0);
+    let b = frame(&mut s, "B", 400.0);
+    let c = frame(&mut s, "C", 800.0);
+    let hot = id(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 30, "parent": a})));
+    on(&mut s, hot, "keyPress", "K", 0, json!({"type": "navigate", "dest": b}));
+    on(&mut s, hot, "keyPress", "ArrowRight", 0, json!({"type": "navigate", "dest": c}));
+    let loose = id(&ex(&mut s, "shape.rectangle", json!({"x": 1300, "y": 0, "width": 40, "height": 40})));
+    ex(&mut s, "select.set", json!({"ids": [loose]}));
+    let x = |u: &Harness| u.app.session.doc().unwrap().node(loose).unwrap().transform;
+    let mut u = Harness::new(s);
+    u.run("proto.preview", json!({"start": a}));
+    let over = Event::PointerMoved(u.pane().center());
+    u.frame(vec![over.clone()]);
+    let before = x(&u);
+    u.frame(vec![over.clone(), key(Key::K, true), key(Key::ArrowRight, true)]);
+    u.frames(3, Vec::new);
+    assert_eq!(u.preview()["name"], "B", "K fired first");
+    assert_eq!(x(&u), before, "the prototype's ArrowRight didn't nudge the editor's selection");
+}
+
+#[test]
+fn keys_left_waiting_ask_for_the_next_frame() {
+    // On A, K and L count up a variable (nothing on screen changes) and J goes to B. All three
+    // pressed in one frame: K fires and the rest wait. The next frame, which had no input of its
+    // own, plays L and leaves J waiting: it must ask to be followed at once, so J plays without
+    // further input on a still prototype.
+    let mut s = Session::new();
+    let a = frame(&mut s, "A", 0.0);
+    let b = frame(&mut s, "B", 400.0);
+    ex(&mut s, "variable.createCollection", json!({"name": "Run", "modes": ["Default"]}));
+    ex(&mut s, "variable.create", json!({"collection": "Run", "name": "count", "type": "number", "value": 0}));
+    let count = s.doc().unwrap().variables.get("count").map(|v| v.id.clone()).unwrap();
+    let inc = json!({"op": {"op": "add", "args": [{"value": {"type": "alias", "value": count}}, {"value": {"type": "number", "value": 1}}]}});
+    let on_a = id(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 30, "parent": a})));
+    for k in ["K", "L"] {
+        on(&mut s, on_a, "keyPress", k, 0, json!({"type": "setVariable", "variable": count, "value": null, "expr": inc}));
+    }
+    on(&mut s, on_a, "keyPress", "J", 0, json!({"type": "navigate", "dest": b}));
+    let mut u = Harness::new(s);
+    u.run("proto.present", json!({"start": a}));
+    // Left alone, the player settles: it no longer asks for a frame at once.
+    let delay = |out: &egui::FullOutput| out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+    let idle = (0..600).map(|_| delay(&u.frame_output(Vec::new()))).find(|d| !d.is_zero());
+    let idle = idle.unwrap_or_else(|| panic!("the player never settles"));
+    u.frame(vec![key(Key::K, true), key(Key::L, true), key(Key::J, true)]);
+    let out = u.frame_output(Vec::new());
+    assert_eq!(screen(&u), "A", "K and L fired; J waits");
+    let waiting = delay(&out);
+    assert!(waiting < idle && waiting.is_zero(), "J waiting asks for the next frame at once: {waiting:?} (idle {idle:?})");
+    u.frame(Vec::new());
+    assert_eq!(screen(&u), "B", "J played on the next frame");
+}

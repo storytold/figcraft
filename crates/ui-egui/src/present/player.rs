@@ -110,6 +110,11 @@ pub(super) fn player(p: &mut Presenter, ui: &mut Ui, rect: Rect, now: f64, chrom
     if let Some((.., due)) = super::input::next_hold(p, &l.disp, l.active(p.current).0, now) {
         crate::repaint_in(&ctx, due.clamp(0.0, 60.0));
     }
+    // And at once for keys and controller buttons still waiting their turn (one interaction
+    // fires a frame), so they play without further input.
+    if !p.key_queue.is_empty() {
+        ctx.request_repaint();
+    }
     action
 }
 
