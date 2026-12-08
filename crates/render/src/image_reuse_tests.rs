@@ -139,3 +139,63 @@ fn an_exported_fit_image_passes_by_the_border_the_canvas_padded() {
     assert_ne!(shown.data(), direct.data(), "the canvas copy is exact: this test shows nothing");
     assert_eq!(exported.data(), direct.data(), "an export drew the border the canvas padded");
 }
+
+#[test]
+fn dragging_an_adjustment_on_the_canvas_decodes_the_image_once() {
+    // Each step of a slider being dragged is a new set of filters (#3330).
+    // A photo: smooth gradients with a little grain. The canvas adjusts its averaged copy, which
+    // fine high-contrast detail (as in `striped`) would set apart from the image adjusted in full.
+    let hash = "reuse-dragged";
+    let (w, h) = (1200, 800);
+    let mut seed = 1u32;
+    let img = image::RgbaImage::from_fn(w, h, |x, y| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let grain = (seed >> 28) as u8;
+        image::Rgba([(x * 230 / w) as u8 + grain, (y * 230 / h) as u8 + grain, ((x + y) * 115 / w) as u8 + grain, 255])
+    });
+    let mut png = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let data = ImageData::new(Arc::new(png.clone()), w, h);
+    let mut shown = Vec::new();
+    for step in 1..=4 {
+        let f = ImageFilters { exposure: 0.1 * step as f32, contrast: 0.2, ..ImageFilters::default() };
+        shown.push((f, images::shown(hash, Some(&data), &f, ColorProfile::Srgb, 300.0).unwrap()));
+    }
+    assert_eq!(crate::image_stats::decodes_of(hash), 1, "a new step of the adjustment decoded the image again");
+    assert_ne!(shown[0].1.data(), shown[3].1.data(), "the steps all look the same");
+
+    // A step looks like the image adjusted in full and then averaged down, as an export draws it.
+    let (f, last) = &shown[3];
+    let (mut direct, _) = images::decode_within(&png, ColorProfile::Srgb, 16_384, u64::MAX).unwrap();
+    images::apply_filters(&mut direct, f);
+    let (dw, dh) = images::thumbnail_size(direct.width(), direct.height(), last.width().max(last.height())).unwrap();
+    assert_eq!((last.width(), last.height()), (dw, dh));
+    let direct = images::thumbnail_u8((direct.width(), direct.height()), (dw, dh), false, direct.data().to_vec()).unwrap();
+    let mean = last.data().iter().zip(&direct).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / direct.len() as f64;
+    assert!(mean <= 4.0, "the canvas copy is {mean:.2} levels off the adjusted image on average");
+}
+
+#[test]
+fn exposure_from_samples_of_its_curve_is_the_one_computed() {
+    // Every 5th level of each channel, so greys, saturated colours and near-whites all show.
+    let levels: Vec<u8> = (0..=255).step_by(5).collect();
+    let levels = levels.as_slice();
+    let colours: Vec<[u8; 3]> = levels.iter().flat_map(|&r| levels.iter().flat_map(move |&g| levels.iter().map(move |&b| [r, g, b]))).collect();
+    let mut base = Pixmap::new(colours.len() as u32, 1).unwrap();
+    for (px, c) in base.data_mut().as_chunks_mut::<4>().0.iter_mut().zip(&colours) {
+        *px = [c[0], c[1], c[2], 255];
+    }
+    for exposure in [-1.0, -0.37, 0.05, 0.5, 1.0] {
+        let mut p = base.clone();
+        images::apply_filters(&mut p, &ImageFilters { exposure, ..ImageFilters::default() });
+        let mut changed = false;
+        for (px, c) in p.data().as_chunks::<4>().0.iter().zip(&colours) {
+            let want = images::exposed(c.map(|v| f32::from(v) / 255.0), exposure).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+            changed |= px[..3] != c[..];
+            for k in 0..3 {
+                assert!(px[k].abs_diff(want[k]) <= 1, "{c:?} at exposure {exposure}: {:?}, computed {want:?}", &px[..3]);
+            }
+        }
+        assert!(changed, "exposure {exposure} changed nothing");
+    }
+}
