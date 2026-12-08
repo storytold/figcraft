@@ -283,3 +283,24 @@ fn a_join_stays_on_a_short_segment_before_the_next_corner() {
     assert!(!covers(&s, 56.0, 0.8), "the round join doesn't reach down past the short segment");
     assert!(covers(&s, 57.0, -7.0) && !covers(&s, 58.0, -8.0), "the first corner is round");
 }
+
+#[test]
+fn a_join_on_a_point_added_mid_line_keeps_the_layers_end_arrow() {
+    // A line from (0, 0) to (100, 0) split at (50, 50): the new point comes after both ends, as a
+    // split adds it. Its round join breaks the stroke there, but the layer's end arrow stays at
+    // (100, 0), drawn as without the join.
+    let net = |join: Option<StrokeJoin>| VectorNetwork {
+        vertices: vec![Vertex::new(0.0, 0.0), Vertex::new(100.0, 0.0), Vertex { join, ..Vertex::new(50.0, 50.0) }],
+        segments: vec![Segment::line(0, 2), Segment::line(2, 1)],
+        ..Default::default()
+    };
+    let (joined, plain) = (net(Some(StrokeJoin::Round)), net(None));
+    for dashes in [vec![10.0, 10.0], vec![]] {
+        let props = StrokeProps { weight: 4.0, cap_end: StrokeCap::TriangleArrow, ..dashed(&dashes) };
+        let with = stroke_outline_of(&joined.stroke_path(), &props, false, Some(&joined));
+        let without = stroke_outline_of(&plain.stroke_path(), &props, false, Some(&plain));
+        // 10 back from the tip and 4 to the side: inside the arrowhead, off the 4 wide line.
+        assert!(covers(&without, 95.8, 9.9), "{dashes:?}: the arrowhead is drawn without the join");
+        same_in(&with, &without, (80.0, 115.0), (-15.0, 20.0)).unwrap_or_else(|p| panic!("{dashes:?}: the end arrow differs at {p:?}"));
+    }
+}

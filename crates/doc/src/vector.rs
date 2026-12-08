@@ -183,6 +183,10 @@ pub struct StrokeRun {
     pub start: usize,
     pub end: usize,
     pub closed: bool,
+    /// Every point it passes in order: `points[i]` starts its `i`th segment and the last ends it
+    /// (`start` again when it is closed). Points on top of each other stay apart here, as the path
+    /// alone can't keep them.
+    pub points: Vec<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
@@ -712,14 +716,20 @@ impl VectorNetwork {
     /// The stroke path: segments chained into maximal open runs (vertices of degree 2 continue a
     /// run); closed loops come out closed.
     pub fn stroke_path(&self) -> BezPath {
-        if let Some(r) = self.rounded() {
-            return r.stroke_path();
-        }
         let mut path = BezPath::new();
-        for run in self.runs(&|_| false) {
+        for run in self.stroke_path_runs() {
             path.extend(run.path.elements().iter().copied());
         }
         path
+    }
+
+    /// The runs [`Self::stroke_path`] is made of, in its order: one per subpath (rounded points
+    /// drawn in).
+    pub fn stroke_path_runs(&self) -> Vec<StrokeRun> {
+        if let Some(r) = self.rounded() {
+            return r.stroke_path_runs();
+        }
+        self.runs(&|_| false)
     }
 
     /// The stroke as runs for points with caps and joins of their own (rounded points drawn in):
@@ -785,6 +795,7 @@ impl VectorNetwork {
                 let mut path = BezPath::new();
                 path.move_to(start.point());
                 let mut cur = v0;
+                let mut points = vec![v0];
                 let mut closed = false;
                 let mut seg = Some((si, rev));
                 while let Some((i, r)) = seg {
@@ -797,6 +808,7 @@ impl VectorNetwork {
                     let Some(s) = self.segments.get(i) else { break };
                     self.push_seg(&mut path, s, r);
                     cur = if r { s.a } else { s.b };
+                    points.push(cur);
                     if cur == v0 && !breaks(v0) {
                         path.close_path();
                         closed = true;
@@ -804,7 +816,7 @@ impl VectorNetwork {
                     }
                     seg = if stop(cur) { None } else { next_from(cur, &used) };
                 }
-                out.push(StrokeRun { path, start: v0, end: cur, closed });
+                out.push(StrokeRun { path, start: v0, end: cur, closed, points });
             }
         }
         out

@@ -18,83 +18,9 @@ pub(crate) struct Styled {
     net: VectorNetwork,
     runs: Vec<StrokeRun>,
     degrees: Vec<usize>,
-    /// The runs of the network's stroke path, in its order, with the points each passes.
-    plain: Vec<Run>,
-}
-
-/// One run of [`VectorNetwork::stroke_path`] (one subpath of it): the points it passes in order
-/// (`verts[i]` starts its `i`th segment; the last ends it, the first again when `closed`).
-struct Run {
-    verts: Vec<usize>,
-    closed: bool,
-}
-
-/// The runs [`VectorNetwork::stroke_path`] draws (with no point breaking one), in the same order,
-/// each with the points it passes: segments chained through points with two of them, starting
-/// at end points and junctions, then loops. The path alone can't tell points apart that lie on
-/// top of each other.
-fn plain_runs(net: &VectorNetwork, degrees: &[usize]) -> Vec<Run> {
-    // Each point's segments in segment order (a loop segment at its `a` end only), and how far
-    // down that list the used ones reach.
-    let mut adjacent: Vec<Vec<(usize, bool)>> = vec![Vec::new(); net.vertices.len()];
-    for (i, s) in net.segments.iter().enumerate() {
-        if let Some(l) = adjacent.get_mut(s.a) {
-            l.push((i, false));
-        }
-        if s.b != s.a
-            && let Some(l) = adjacent.get_mut(s.b)
-        {
-            l.push((i, true));
-        }
-    }
-    let mut cursor = vec![0usize; net.vertices.len()];
-    let mut next_from = |v: usize, used: &[bool]| -> Option<(usize, bool)> {
-        let list = adjacent.get(v)?;
-        let at = cursor.get_mut(v)?;
-        while let Some(&(i, rev)) = list.get(*at) {
-            if !used.get(i).copied().unwrap_or(true) {
-                return Some((i, rev));
-            }
-            *at += 1;
-        }
-        None
-    };
-    let stop = |v: usize| degrees.get(v).copied().unwrap_or(0) != 2;
-    let mut starts: Vec<usize> = (0..net.vertices.len()).filter(|v| stop(*v)).collect();
-    starts.extend((0..net.vertices.len()).filter(|v| !stop(*v)));
-    let mut used = vec![false; net.segments.len()];
-    let mut remaining = net.segments.len();
-    let mut out = Vec::new();
-    for v0 in starts {
-        if remaining == 0 {
-            break;
-        }
-        while let Some(first) = next_from(v0, &used) {
-            if net.vertices.get(v0).is_none() {
-                break;
-            }
-            let mut run = Run { verts: vec![v0], closed: false };
-            let mut seg = Some(first);
-            while let Some((i, rev)) = seg {
-                if let Some(u) = used.get_mut(i)
-                    && !*u
-                {
-                    *u = true;
-                    remaining = remaining.saturating_sub(1);
-                }
-                let Some(s) = net.segments.get(i) else { break };
-                let cur = if rev { s.a } else { s.b };
-                run.verts.push(cur);
-                if cur == v0 {
-                    run.closed = true;
-                    break;
-                }
-                seg = if stop(cur) { None } else { next_from(cur, &used) };
-            }
-            out.push(run);
-        }
-    }
-    out
+    /// The runs of the network's stroke path ([`VectorNetwork::stroke_path_runs`]), in its order,
+    /// with the points each passes: unbroken by points' joins.
+    plain: Vec<StrokeRun>,
 }
 
 /// How exactly dashes are measured along their segments.
@@ -117,14 +43,14 @@ struct Traced {
 impl Traced {
     /// Subpath `sub` with the points of `run`, the run of the network that drew it; `None` when
     /// they don't match (a path that isn't the network's stroke path).
-    fn of(sub: &BezPath, run: &Run, net: &VectorNetwork) -> Option<Traced> {
+    fn of(sub: &BezPath, run: &StrokeRun, net: &VectorNetwork) -> Option<Traced> {
         let segs: Vec<PathSeg> = sub.segments().collect();
         let closed = matches!(sub.elements().last(), Some(PathEl::ClosePath));
-        if segs.len() + 1 != run.verts.len() || closed != run.closed {
+        if segs.len() + 1 != run.points.len() || closed != run.closed {
             return None;
         }
         let at = |p: Point, v: usize| net.vertices.get(v).is_some_and(|x| (x.point() - p).hypot() <= 1e-9 * (1.0 + p.x.abs().max(p.y.abs())));
-        let ends = segs.iter().zip(run.verts.windows(2));
+        let ends = segs.iter().zip(run.points.windows(2));
         if !ends.into_iter().all(|(s, w)| at(s.start(), w[0]) && at(s.end(), w[1])) {
             return None;
         }
@@ -132,7 +58,7 @@ impl Traced {
         let starts: Vec<f64> = lens.iter().scan(0.0, |c, l| Some(std::mem::replace(c, *c + l))).collect();
         let total = lens.iter().sum();
         let eps = 1e-9 * (1.0 + f64::abs(total));
-        Some(Traced { segs, lens, starts, verts: run.verts.clone(), closed, total, eps })
+        Some(Traced { segs, lens, starts, verts: run.points.clone(), closed, total, eps })
     }
 
     /// Whether a point on it has a style of its own: a join where it goes on, a cap at an open end.
@@ -226,7 +152,7 @@ impl Styled {
                 }
             }
         }
-        let plain = plain_runs(&net, &degrees);
+        let plain = net.stroke_path_runs();
         Some(Styled { net, runs, degrees, plain })
     }
 
@@ -417,8 +343,11 @@ impl Styled {
     /// and last end (as without point styles).
     pub(crate) fn arrowheads(&self, weight: f64, props: &StrokeProps) -> BezPath {
         let mut out = BezPath::new();
-        let last = self.runs.iter().filter(|r| !r.closed).count().saturating_sub(1);
-        for (k, run) in self.runs.iter().filter(|r| !r.closed).enumerate() {
+        // By the stroke path's own runs: a point's join breaks a run to draw it, which mustn't
+        // move the stroke's first start or last end (a point added in the middle of a line comes
+        // after both its ends).
+        let last = self.plain.iter().filter(|r| !r.closed).count().saturating_sub(1);
+        for (k, run) in self.plain.iter().filter(|r| !r.closed).enumerate() {
             let start = self.cap_at(run.start, if k == 0 { props.cap_start } else { StrokeCap::None });
             let end = self.cap_at(run.end, if k == last { props.cap_end } else { StrokeCap::None });
             for (at_end, cap) in [(false, start), (true, end)] {
