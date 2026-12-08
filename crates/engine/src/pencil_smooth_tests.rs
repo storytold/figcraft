@@ -155,6 +155,13 @@ fn a_short_pencil_stroke_out_and_back_is_made() {
     let path = draw("pencil", &samples, 1.0);
     let far = path.segments().map(|s| (s.end() - samples[0]).hypot()).fold(0.0, f64::max);
     assert!((far - 1.0).abs() < 1e-9, "the stroke reaches {far} out: {}", path.to_svg());
+    // Two pixels out, far enough to keep the turn, and back to a tenth of a pixel from the start:
+    // the end took the turn's place, and the stroke was a 0.1 px line.
+    let samples = [Point::new(10.0, 10.0), Point::new(12.0, 10.0), Point::new(10.1, 10.0)];
+    let path = draw("pencil", &samples, 1.0);
+    let far = path.segments().map(|s| (s.end() - samples[0]).hypot()).fold(0.0, f64::max);
+    assert!((far - 2.0).abs() < 1e-9, "the stroke reaches {far} out: {}", path.to_svg());
+    assert_eq!(path.segments().last().map(|s| s.end()), Some(samples[2]), "{}", path.to_svg());
 }
 
 /// A sharp bend drawn fast, three samples far apart, stays a bend: the stroke keeps within the

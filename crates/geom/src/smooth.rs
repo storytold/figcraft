@@ -60,9 +60,16 @@ fn thin(points: &[Point], spacing: f64) -> Vec<Point> {
         }
         return out;
     }
-    // The stroke ends where it was let go, in place of a kept sample too close to it.
+    // The stroke ends where it was let go, in place of a kept sample too close to it, unless the
+    // stroke turns back there: then the turn stays, and the end is added after it, so a stroke out
+    // and back to near where it started doesn't become a short line.
     if out.last() != Some(&last) {
-        if out.len() > 1 {
+        let n = out.len();
+        let turns_back = match (n.checked_sub(2).and_then(|k| out.get(k)), out.last()) {
+            (Some(prev), Some(kept)) => (*kept - *prev).dot(last - *kept) < 0.0,
+            _ => true,
+        };
+        if !turns_back {
             out.pop();
         }
         out.push(last);

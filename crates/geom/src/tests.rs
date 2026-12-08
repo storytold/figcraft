@@ -869,6 +869,20 @@ fn a_short_freehand_stroke_is_kept() {
     let back = [Point::new(0.0, 0.0), Point::new(1.0, 0.0), Point::new(0.0, 0.0)];
     let out = smooth_stroke(&back, 2.0, 1.5, 0.75);
     assert_eq!(out.segments().map(|s| s.end()).collect::<Vec<_>>(), back[1..], "{}", out.to_svg());
+    // Far enough out to keep its turn, then back to near the start: the end, too close to the
+    // turn to be kept beside it, used to take the turn's place and left a 0.1-unit line.
+    let back = [Point::new(0.0, 0.0), Point::new(2.0, 0.0), Point::new(0.1, 0.0)];
+    let out = smooth_stroke(&back, 2.0, 1.5, 0.75);
+    assert_eq!(out.segments().map(|s| s.end()).collect::<Vec<_>>(), back[1..], "{}", out.to_svg());
+    let back = [Point::new(0.0, 0.0), Point::new(1.0, 0.0), Point::new(2.0, 0.0), Point::new(2.5, 0.0), Point::new(1.0, 0.0), Point::new(0.5, 0.0)];
+    let out = smooth_stroke(&back, 2.0, 1.5, 0.75);
+    let ends: Vec<Point> = out.segments().map(|s| s.end()).collect();
+    assert_eq!(ends, [Point::new(2.0, 0.0), Point::new(0.5, 0.0)], "{}", out.to_svg());
+    // A stroke that carries on the same way still ends at its last sample in place of the one
+    // kept just before it.
+    let on = [Point::new(0.0, 0.0), Point::new(2.0, 0.0), Point::new(3.0, 0.0)];
+    let out = smooth_stroke(&on, 2.0, 1.5, 0.75);
+    assert_eq!(out.segments().map(|s| s.end()).collect::<Vec<_>>(), [Point::new(3.0, 0.0)], "{}", out.to_svg());
     let short = [Point::new(0.0, 0.0), Point::new(0.6, 0.2), Point::new(1.2, 0.1)];
     let out = smooth_stroke(&short, 2.0, 1.5, 0.75);
     assert_eq!(out.segments().last().map(|s| s.end()), Some(Point::new(1.2, 0.1)), "{}", out.to_svg());
