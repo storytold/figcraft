@@ -412,7 +412,7 @@ impl Session {
         if self.tool.tool == ToolId::Highlighter {
             self.highlighter_drag(&shape.to_svg())?;
         } else {
-            (self.tool.overlay.pen, self.tool.overlay.pen_breaks) = ink_shape::preview_points(&shape);
+            (self.tool.overlay.pen, self.tool.overlay.pen_breaks) = ink_shape::preview_points(&shape, 0.25);
         }
         self.tool.ink_hold.shape = Some(shape);
         if let Ok(ds) = self.ds_mut() {

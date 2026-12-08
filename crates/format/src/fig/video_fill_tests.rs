@@ -301,7 +301,7 @@ fn video_triggers_and_actions_come_in_from_fig_files() {
     let (clip_layer, other) = (id("Clip"), id("Other"));
     let its = &doc.node(clip_layer).unwrap().interactions;
     let triggers: Vec<Trigger> = its.iter().map(|i| i.trigger.clone()).collect();
-    assert_eq!(triggers, [Trigger::AfterVideoEnds, Trigger::VideoTime { secs: 0.2 }, Trigger::OnClick], "{warnings:?}");
+    assert_eq!(triggers, [Trigger::AfterVideoEnds, Trigger::VideoTime { secs: 0.2 }, Trigger::OnClick, Trigger::OnClick], "{warnings:?}");
     assert_eq!((&its[0].actions[..], &its[1].actions[..]), (&[Action::Back][..], &[Action::Back][..]));
     let v = |dest, op, secs| Action::Video { dest, op, secs };
     let all = [
@@ -317,10 +317,11 @@ fn video_triggers_and_actions_come_in_from_fig_files() {
     ];
     assert_eq!(its[2].actions, all, "{warnings:?}");
     assert!(!warnings.iter().any(|w| w.contains("not supported") || w.contains("media runtime")), "{warnings:?}");
-    // What can't be mapped is still reported: a time trigger without its time, and an action on a
-    // layer without a video fill.
-    assert!(warnings.iter().any(|w| w.contains("video time triggers without a time")), "{warnings:?}");
-    assert!(warnings.iter().any(|w| w.contains("video actions on layers without a video fill")), "{warnings:?}");
+    // A time trigger without its time is skipped and reported; an action on a layer without a
+    // video fill is kept, with a note.
+    assert!(warnings.iter().any(|w| w.contains("mediaHitTime")), "{warnings:?}");
+    assert_eq!(its[3].actions, [v(id("Plain"), VideoOp::Play, 0.0)]);
+    assert!(warnings.iter().any(|w| w.contains("on layers without a video fill were imported")), "{warnings:?}");
     let links = doc.nodes().flat_map(|n| &n.interactions).flat_map(|i| &i.actions).filter(|a| matches!(a, Action::OpenUrl { .. })).count();
     assert_eq!(links, 0, "nothing parked is left");
 }

@@ -119,14 +119,14 @@ fn device_name(d: &Value) -> &'static str {
 }
 
 impl Ctx<'_> {
-    /// The interactions of layer `at` (imported from `j`): `interactions`, else the legacy
-    /// `transitionNodeID`, with destinations resolved to imported layers.
-    pub(super) fn interactions(&mut self, at: NodeId, j: &Value) -> Vec<Interaction> {
+    /// The layer's interactions (`interactions`, else the legacy `transitionNodeID`), with
+    /// destinations resolved to imported layers.
+    pub(super) fn interactions(&mut self, current: NodeId, j: &Value) -> Vec<Interaction> {
         let list_ = list(j, "interactions");
         if list_.is_empty() {
             return self.legacy_transition(j).into_iter().collect();
         }
-        list_.iter().filter_map(|it| self.interaction(at, it)).collect()
+        list_.iter().filter_map(|it| self.interaction(current, it)).collect()
     }
 
     fn legacy_transition(&mut self, j: &Value) -> Option<Interaction> {
@@ -142,15 +142,15 @@ impl Ctx<'_> {
         })
     }
 
-    fn interaction(&mut self, at: NodeId, it: &Value) -> Option<Interaction> {
+    fn interaction(&mut self, current: NodeId, it: &Value) -> Option<Interaction> {
         let t = it.get("trigger").filter(|t| t.is_object())?;
-        let trigger = self.trigger(at, t)?;
+        let trigger = self.trigger(current, t)?;
         // Mouse enter, leave, down and up wait before they act (`.fig` files name it `timeout`).
         let delay_ms = num(t, "delay").or_else(|| num(t, "timeout")).filter(|d| d.is_finite()).map_or(0, |d| d.clamp(0.0, MAX_MS) as u32);
         let mut actions = Vec::new();
         let mut transition: Option<&Value> = None;
         for a in list(it, "actions") {
-            self.action(at, a, &mut actions, &mut transition, 0);
+            self.action(current, a, &mut actions, &mut transition, 0);
         }
         if actions.is_empty() {
             self.warn("prototype interactions without supported actions were skipped");
@@ -167,7 +167,7 @@ impl Ctx<'_> {
         Some(it)
     }
 
-    fn trigger(&mut self, at: NodeId, t: &Value) -> Option<Trigger> {
+    fn trigger(&mut self, current: NodeId, t: &Value) -> Option<Trigger> {
         match text(t, "type") {
             Some("ON_CLICK") => Some(Trigger::OnClick),
             Some("ON_HOVER") => Some(Trigger::OnHover),
@@ -213,22 +213,18 @@ impl Ctx<'_> {
                 }
                 Some(Trigger::KeyPress { key })
             }
-            Some(ty @ ("ON_MEDIA_HIT" | "ON_MEDIA_END")) => {
-                let trigger = if ty == "ON_MEDIA_END" {
-                    Trigger::AfterVideoEnds
-                } else {
-                    let Some(secs) = video_secs(t, "mediaHitTime") else {
-                        self.warn("video time triggers without a time were skipped");
-                        return None;
-                    };
-                    Trigger::VideoTime { secs }
-                };
-                // The layer's own video ends or reaches the time.
-                if !self.has_video(at) {
-                    self.warn("video triggers on layers without a video fill were skipped");
+            Some("ON_MEDIA_END") => {
+                // The layer's own video ends.
+                self.note_video_layer(current);
+                Some(Trigger::AfterVideoEnds)
+            }
+            Some("ON_MEDIA_HIT") => {
+                let Some(secs) = num(t, "mediaHitTime").filter(|s| s.is_finite() && *s >= 0.0) else {
+                    self.warn("media hit triggers without a valid mediaHitTime were skipped");
                     return None;
-                }
-                Some(trigger)
+                };
+                self.note_video_layer(current);
+                Some(Trigger::VideoTime { secs: secs.min(MAX_VIDEO_SECS) })
             }
             _ => {
                 self.warn("prototype triggers of unknown types were skipped");
@@ -237,9 +233,8 @@ impl Ctx<'_> {
         }
     }
 
-    /// Append the action `a` of layer `at` maps to (a lone conditional block without a condition
-    /// is inlined).
-    fn action<'v>(&mut self, at: NodeId, a: &'v Value, out: &mut Vec<Action>, transition: &mut Option<&'v Value>, depth: usize) {
+    /// Append the action `a` maps to (a lone conditional block without a condition is inlined).
+    fn action<'v>(&mut self, current: NodeId, a: &'v Value, out: &mut Vec<Action>, transition: &mut Option<&'v Value>, depth: usize) {
         let mapped = match text(a, "type") {
             Some("BACK") => Some(Action::Back),
             Some("CLOSE") => Some(Action::CloseOverlay),
@@ -265,13 +260,13 @@ impl Ctx<'_> {
                 // A lone block without a condition always runs.
                 [only] if only.get("condition").is_none_or(Value::is_null) => {
                     for inner in list(only, "actions") {
-                        self.action(at, inner, out, transition, depth + 1);
+                        self.action(current, inner, out, transition, depth + 1);
                     }
                     None
                 }
-                blocks => self.conditional(at, blocks, transition, depth),
+                blocks => self.conditional(current, blocks, transition, depth),
             },
-            Some("UPDATE_MEDIA_RUNTIME") => self.video_action(at, a),
+            Some("UPDATE_MEDIA_RUNTIME") => self.video_action(current, a),
             _ => {
                 self.warn("prototype actions of unknown types were skipped");
                 None
@@ -280,9 +275,60 @@ impl Ctx<'_> {
         out.extend(mapped);
     }
 
+    fn video_action(&mut self, current: NodeId, a: &Value) -> Option<Action> {
+        let dest = match a.get("destinationId") {
+            None | Some(Value::Null) => current,
+            Some(Value::String(d)) => match self.dest(d) {
+                Some(id) => id,
+                None => {
+                    self.warn("prototype actions without a destination in the file were skipped");
+                    return None;
+                }
+            },
+            Some(_) => {
+                self.warn("prototype actions without a destination in the file were skipped");
+                return None;
+            }
+        };
+        let op = match text(a, "mediaAction") {
+            Some("PLAY") => VideoOp::Play,
+            Some("PAUSE") => VideoOp::Pause,
+            Some("TOGGLE_PLAY_PAUSE") => VideoOp::PlayPause,
+            Some("MUTE") => VideoOp::Mute,
+            Some("UNMUTE") => VideoOp::Unmute,
+            Some("TOGGLE_MUTE_UNMUTE") => VideoOp::MuteUnmute,
+            Some("SKIP_FORWARD") => VideoOp::SkipForward,
+            Some("SKIP_BACKWARD") => VideoOp::SkipBackward,
+            Some("SKIP_TO") => VideoOp::SkipTo,
+            _ => {
+                self.warn("video actions with an unknown mediaAction were skipped");
+                return None;
+            }
+        };
+        let secs = match op {
+            VideoOp::SkipForward | VideoOp::SkipBackward => {
+                let Some(s) = num(a, "amountToSkip").filter(|s| s.is_finite() && *s >= 0.0) else {
+                    self.warn("video skip actions without a valid amountToSkip were skipped");
+                    return None;
+                };
+                s.min(MAX_VIDEO_SECS)
+            }
+            VideoOp::SkipTo => {
+                let Some(s) = num(a, "newTimestamp").filter(|s| s.is_finite() && *s >= 0.0) else {
+                    self.warn("video skip-to actions without a valid newTimestamp were skipped");
+                    return None;
+                };
+                s.min(MAX_VIDEO_SECS)
+            }
+            _ => 0.0,
+        };
+        self.note_video_layer(dest);
+        Some(Action::Video { dest, op, secs })
+    }
+
     /// If / else if / else blocks; skipped whole when a condition can't be imported (running the
     /// wrong branch would be worse than none).
-    fn conditional<'v>(&mut self, at: NodeId, blocks: &'v [Value], transition: &mut Option<&'v Value>, depth: usize) -> Option<Action> {
+    fn conditional<'v>(&mut self, current: NodeId, blocks: &'v [Value], transition: &mut Option<&'v Value>, depth: usize) -> Option<Action> {
         let mut out = Vec::new();
         for b in blocks.iter().take(MAX_BLOCKS) {
             let condition = match b.get("condition").filter(|c| !c.is_null()) {
@@ -297,7 +343,7 @@ impl Ctx<'_> {
             };
             let mut actions = Vec::new();
             for inner in list(b, "actions") {
-                self.action(at, inner, &mut actions, transition, depth + 1);
+                self.action(current, inner, &mut actions, transition, depth + 1);
             }
             let otherwise = condition.is_none();
             out.push(ConditionalBlock { condition, actions });
@@ -347,46 +393,12 @@ impl Ctx<'_> {
         })
     }
 
-    /// Play, pause, mute or skip the video of the layer the action names, else of layer `at`.
-    fn video_action(&mut self, at: NodeId, a: &Value) -> Option<Action> {
-        let op = match text(a, "mediaAction") {
-            Some("PLAY") => VideoOp::Play,
-            Some("PAUSE") => VideoOp::Pause,
-            Some("TOGGLE_PLAY_PAUSE") => VideoOp::PlayPause,
-            Some("MUTE") => VideoOp::Mute,
-            Some("UNMUTE") => VideoOp::Unmute,
-            Some("TOGGLE_MUTE_UNMUTE") => VideoOp::MuteUnmute,
-            Some("SKIP_FORWARD") => VideoOp::SkipForward,
-            Some("SKIP_BACKWARD") => VideoOp::SkipBackward,
-            Some("SKIP_TO") => VideoOp::SkipTo,
-            _ => {
-                self.warn("video actions of unknown types were skipped");
-                return None;
-            }
-        };
-        // A skip goes by `amountToSkip`, Skip to goes to `newTimestamp`.
-        let secs = match op {
-            VideoOp::SkipForward | VideoOp::SkipBackward => video_secs(a, "amountToSkip"),
-            VideoOp::SkipTo => video_secs(a, "newTimestamp"),
-            _ => Some(0.0),
-        };
-        let Some(secs) = secs else {
-            self.warn("video skip actions without a time were skipped");
-            return None;
-        };
-        let dest = match a.get("destinationId").filter(|d| !d.is_null()) {
-            None => Some(at),
-            Some(d) => d.as_str().and_then(|d| self.dest(d)),
-        };
-        let Some(dest) = dest else {
-            self.warn("video actions on layers that aren't in the file were skipped");
-            return None;
-        };
-        if !self.has_video(dest) {
-            self.warn("video actions on layers without a video fill were skipped");
-            return None;
+    /// Note when a video trigger or action is on layer `id` without a video fill: it is kept (the
+    /// layer may get one), but nothing plays there until then.
+    fn note_video_layer(&mut self, id: NodeId) {
+        if !self.has_video(id) {
+            self.warn("video triggers and actions on layers without a video fill were imported, but play nothing until the layer has one");
         }
-        Some(Action::Video { dest, op, secs })
     }
 
     /// Whether imported layer `id` has a video fill (an image fill whose image is a video).
@@ -552,11 +564,6 @@ impl Ctx<'_> {
         let e = t.get("easing");
         (tr, ms, easing_type(e.and_then(|e| text(e, "type")), e))
     }
-}
-
-/// The seconds field `k` of a video trigger or action gives, within what one can name.
-fn video_secs(v: &Value, k: &str) -> Option<f64> {
-    num(v, k).filter(|s| s.is_finite()).map(|s| s.clamp(0.0, MAX_VIDEO_SECS))
 }
 
 /// The function name and arguments of an `EXPRESSION` value.

@@ -71,6 +71,7 @@ impl FigApp {
             "comments": {
                 "open": self.ui.comments.open,
                 "draft": self.ui.comments.draft.as_ref().map(|d| [d.0, d.1]),
+                "draftArea": self.ui.comments.draft.as_ref().and(self.ui.comments.draft_area),
                 "filter": self.ui.comments.filter.id(),
                 "sort": self.ui.comments.sort.id(),
                 "search": self.ui.comments.search,

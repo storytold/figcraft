@@ -58,7 +58,7 @@ fn interactions(doc: &Document) -> Vec<figcraft_doc::proto::Interaction> {
 }
 
 fn not_skipped(warnings: &[String]) {
-    assert!(!warnings.iter().any(|w| w.contains("video") || w.contains("not supported")), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("video") || w.contains("media") || w.contains("not supported")), "{warnings:?}");
 }
 
 fn has(warnings: &[String], s: &str) -> bool {
@@ -136,21 +136,32 @@ fn what_cant_be_mapped_is_skipped_with_a_warning() {
     };
     // (interactions, warning)
     let cases = [
-        (video(json!({"mediaAction": "REWIND"})), "video actions of unknown types"),
-        (video(json!({})), "video actions of unknown types"),
-        (video(json!({"mediaAction": "PLAY", "destinationId": "9:9"})), "video actions on layers that aren't in the file"),
-        (video(json!({"mediaAction": "PLAY", "destinationId": 7})), "video actions on layers that aren't in the file"),
-        (video(json!({"mediaAction": "PLAY", "destinationId": "1:4"})), "video actions on layers without a video fill"),
-        (video(json!({"mediaAction": "PLAY", "destinationId": "1:1"})), "video actions on layers without a video fill"),
-        (video(json!({"mediaAction": "SKIP_FORWARD", "destinationId": "1:3"})), "video skip actions without a time"),
-        (video(json!({"mediaAction": "SKIP_TO", "destinationId": "1:3", "amountToSkip": 2})), "video skip actions without a time"),
-        (json!([{"trigger": {"type": "ON_MEDIA_HIT"}, "actions": [{"type": "BACK"}]}]), "video time triggers without a time"),
-        (json!([{"trigger": {"type": "ON_MEDIA_HIT", "mediaHitTime": "soon"}, "actions": [{"type": "BACK"}]}]), "video time triggers without a time"),
+        (video(json!({"mediaAction": "REWIND"})), "unknown mediaAction"),
+        (video(json!({})), "unknown mediaAction"),
+        (video(json!({"mediaAction": "PLAY", "destinationId": "9:9"})), "without a destination in the file"),
+        (video(json!({"mediaAction": "PLAY", "destinationId": 7})), "without a destination in the file"),
+        (video(json!({"mediaAction": "SKIP_FORWARD", "destinationId": "1:3"})), "amountToSkip"),
+        (video(json!({"mediaAction": "SKIP_TO", "destinationId": "1:3", "amountToSkip": 2})), "newTimestamp"),
+        (json!([{"trigger": {"type": "ON_MEDIA_HIT"}, "actions": [{"type": "BACK"}]}]), "mediaHitTime"),
+        (json!([{"trigger": {"type": "ON_MEDIA_HIT", "mediaHitTime": "soon"}, "actions": [{"type": "BACK"}]}]), "mediaHitTime"),
+        (json!([{"trigger": {"type": "ON_MEDIA_HIT", "mediaHitTime": -3}, "actions": [{"type": "BACK"}]}]), "mediaHitTime"),
     ];
     for (its, warning) in cases {
         let (doc, warnings) = import_video(its.clone());
         assert!(interactions(&doc).is_empty(), "{its}");
         assert!(has(&warnings, warning), "{its}: {warnings:?}");
+    }
+}
+
+#[test]
+fn video_interactions_on_layers_without_a_video_fill_are_kept_with_a_note() {
+    const NOTE: &str = "on layers without a video fill were imported";
+    // Actions aimed at a still picture and at a frame.
+    for dest in ["1:4", "1:1"] {
+        let action = json!({"type": "UPDATE_MEDIA_RUNTIME", "mediaAction": "PLAY", "destinationId": dest});
+        let (doc, warnings) = import_video(json!([{"trigger": {"type": "ON_CLICK"}, "actions": [action]}]));
+        assert_eq!(interactions(&doc).len(), 1, "{dest}");
+        assert!(has(&warnings, NOTE), "{dest}: {warnings:?}");
     }
     // A video trigger on a layer without a video fill.
     let file = json!({"name": "Videos", "document": {"id": "0:0", "type": "DOCUMENT", "children": [
@@ -159,19 +170,19 @@ fn what_cant_be_mapped_is_skipped_with_a_warning() {
         ]}
     ]}});
     let (doc, warnings) = import_with(&file, None, &images).unwrap();
-    assert!(doc.node(layer(&doc, "Picture")).unwrap().interactions.is_empty());
-    assert!(has(&warnings, "video triggers on layers without a video fill"), "{warnings:?}");
+    assert_eq!(doc.node(layer(&doc, "Picture")).unwrap().interactions[0].trigger, Trigger::AfterVideoEnds);
+    assert!(has(&warnings, NOTE), "{warnings:?}");
 }
 
 #[test]
 fn seconds_are_kept_within_a_day() {
     let (doc, _) = import_video(json!([
-        {"trigger": {"type": "ON_MEDIA_HIT", "mediaHitTime": -3}, "actions": [
+        {"trigger": {"type": "ON_MEDIA_HIT", "mediaHitTime": 1e9}, "actions": [
             {"type": "UPDATE_MEDIA_RUNTIME", "mediaAction": "SKIP_TO", "newTimestamp": 1e12}
         ]}
     ]));
     let its = interactions(&doc);
-    assert_eq!(its[0].trigger, Trigger::VideoTime { secs: 0.0 });
-    let dest = layer(&doc, "Video");
-    assert_eq!(its[0].actions, [Action::Video { dest, op: VideoOp::SkipTo, secs: figcraft_doc::proto::MAX_VIDEO_SECS }]);
+    let day = figcraft_doc::proto::MAX_VIDEO_SECS;
+    assert_eq!(its[0].trigger, Trigger::VideoTime { secs: day });
+    assert_eq!(its[0].actions, [Action::Video { dest: layer(&doc, "Video"), op: VideoOp::SkipTo, secs: day }]);
 }

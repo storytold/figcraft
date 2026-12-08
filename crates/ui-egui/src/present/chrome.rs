@@ -490,11 +490,11 @@ fn poll_pads(app: &mut FigApp, p: &mut Presenter, ctx: &egui::Context) {
         return;
     }
     let held = app.services.gamepad_held();
-    let down = held & !p.pads_held;
+    let (down, up) = (held & !p.pads_held, p.pads_held & !held);
     p.pads_held = held;
-    // Each press once, in layout order.
-    let pressed = (0..u32::BITS as usize).filter(|i| down & (1 << i) != 0).filter_map(figcraft_doc::proto::gamepad_button);
-    p.pads.extend(pressed.map(str::to_string));
+    // Each release, then each press, once, in layout order.
+    let buttons = |bits: u32| (0..u32::BITS as usize).filter(move |i| bits & (1 << i) != 0).filter_map(figcraft_doc::proto::gamepad_button);
+    p.pads.extend(buttons(up).map(|b| (b.to_string(), false)).chain(buttons(down).map(|b| (b.to_string(), true))));
     crate::repaint_in(ctx, PAD_POLL_SECS);
 }
 
