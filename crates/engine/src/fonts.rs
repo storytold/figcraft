@@ -35,7 +35,8 @@ impl Missing {
     }
 }
 
-/// The families that draw missing `family` in each of `styles` (Regular when none is named).
+/// The families that draw missing `family` in each of `styles`, an empty style too (Regular when
+/// only a variable names the family, with no style).
 fn shown_in(family: &str, styles: &BTreeSet<String>) -> Vec<String> {
     let regular = BTreeSet::from(["Regular".to_string()]);
     let styles = if styles.is_empty() { &regular } else { styles };
@@ -52,7 +53,8 @@ pub fn missing(doc: &Document) -> Vec<Missing> {
     each_font(doc, |family, style, layer| {
         let e = used.entry(family.to_lowercase()).or_insert_with(|| (family.to_string(), BTreeSet::new(), BTreeSet::new()));
         e.1.extend(layer);
-        e.2.extend(style.filter(|s| !s.is_empty()).map(str::to_string));
+        // An empty style draws too (in the face nearest Regular); a family-only variable has none.
+        e.2.extend(style.map(str::to_string));
     });
     used.into_values()
         .filter(|(family, ..)| !figcraft_text::has_family(family))

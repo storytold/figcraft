@@ -187,6 +187,8 @@ fn a_missing_family_names_the_family_that_stands_in_for_it() {
     assert!(Arc::ptr_eq(&db.find_or_stand_in("Google Sans", "Medium").unwrap(), &medium));
     assert_eq!(db.stand_in_family("Google Sans", "Medium").as_deref(), Some("Roboto Medium"));
     assert_eq!(db.stand_in_family("Google Sans", "Regular").as_deref(), Some("Inter"));
+    // A text whose style is empty draws in the face nearest Regular, not in the Medium family.
+    assert_eq!(db.stand_in_family("Google Sans", "").as_deref(), Some("Inter"));
 }
 
 #[test]

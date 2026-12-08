@@ -150,9 +150,12 @@ fn a_missing_family_names_the_family_that_draws_it() {
     }
     let mut s = Session::new();
     text(&mut s, "SF Pro");
-    let bold = text(&mut s, "SF Pro");
-    if let NodeKind::Text(t) = &mut s.doc_mut().unwrap().get_mut(bold).unwrap().kind {
-        t.style.font_style = "Bold".into();
+    // Named and empty styles side by side: each is looked up as it draws.
+    for style in ["Bold", ""] {
+        let id = text(&mut s, "SF Pro");
+        if let NodeKind::Text(t) = &mut s.doc_mut().unwrap().get_mut(id).unwrap().kind {
+            t.style.font_style = style.into();
+        }
     }
     text(&mut s, "FigCraft Missing Stand-in");
     let r = s.execute("text.missingFonts", &json!({})).unwrap();
@@ -164,9 +167,11 @@ fn a_missing_family_names_the_family_that_draws_it() {
     };
     let regular =
         s.doc().unwrap().nodes().find_map(|n| if let NodeKind::Text(t) = &n.kind { Some(t.style.font_style.clone()) } else { None }).unwrap();
-    assert_eq!(shown_in("SF Pro"), drawn("SF Pro", &[&regular, "Bold"]));
+    assert_eq!(shown_in("SF Pro"), drawn("SF Pro", &[&regular, "Bold", ""]));
     assert_eq!(shown_in("FigCraft Missing Stand-in"), drawn("FigCraft Missing Stand-in", &[&regular]), "other families: the default face's");
-    if figcraft_text::has_family("Inter") {
+    // Where Inter draws all three styles from one family, that is the one named. (A weight
+    // installed as a family of its own, "Inter Bold", is named as well: see the text crate's test.)
+    if drawn("Inter", &[&regular, "Bold", ""]) == json!(["Inter"]) {
         assert_eq!(shown_in("SF Pro"), json!(["Inter"]));
     }
     // The same by name, whatever the order of the list.
