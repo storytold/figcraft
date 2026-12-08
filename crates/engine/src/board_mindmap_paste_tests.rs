@@ -178,3 +178,31 @@ fn junk_never_panics() {
         seed = seed.wrapping_add(1);
     }
 }
+
+#[test]
+fn a_list_pasted_on_a_two_sided_maps_first_node_stays_in_order_on_one_side() {
+    let mut s = board();
+    let (root, _, _) = map(&mut s);
+    s.execute("board.mindMapLayout", &json!({"id": root, "layout": "both"})).unwrap();
+    s.execute("select.set", &json!({"ids": [root]})).unwrap();
+    s.execute("board.mindMapPaste", &json!({"text": "A\n\tA1\nB\nC\nD"})).unwrap();
+    let rows = shape(&s, root);
+    let at = rows.iter().position(|r| r.0 == "A").unwrap();
+    assert_eq!(rows[at..at + 5], owned(&[("A", 1), ("A1", 2), ("B", 1), ("C", 1), ("D", 1)])[..], "{rows:?}");
+    assert_eq!(rows.len(), 9, "{rows:?}");
+}
+
+#[test]
+fn a_list_nesting_deeper_than_a_map_is_laid_out_is_refused() {
+    let mut s = board();
+    let (root, [c0, _, _], _) = map(&mut s);
+    let (count, depth) = (s.doc().unwrap().ids().count(), s.undo_depth().0);
+    let deep = |levels: usize| (0..levels).map(|i| format!("{}T{i}", "\t".repeat(i))).collect::<Vec<_>>().join("\n");
+    // Under the first node's child (depth 1), topics land at depths 2 to 65: one too many.
+    let err = s.execute("board.mindMapPaste", &json!({"id": c0, "text": deep(64)})).unwrap_err().to_string();
+    assert!(err.contains("too deep"), "{err}");
+    assert_eq!((s.doc().unwrap().ids().count(), s.undo_depth().0), (count, depth), "nothing added");
+    // As siblings of that child they land at depths 1 to 64: the deepest the layout goes.
+    s.execute("board.mindMapPaste", &json!({"id": c0, "relation": "sibling", "text": deep(64)})).unwrap();
+    assert_eq!(shape(&s, root).iter().map(|r| r.1).max(), Some(figcraft_doc::MIND_MAX_DEPTH));
+}

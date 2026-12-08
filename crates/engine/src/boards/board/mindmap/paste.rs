@@ -2,11 +2,11 @@
 //! becomes a topic, a line indented further than the one above it hangs under that one, and list
 //! markers are dropped. The topics are added through `board.mindMapAdd`, as one undo step.
 
-use figcraft_doc::{BoardItem, NodeId};
+use figcraft_doc::{BoardItem, MIND_MAX_DEPTH, NodeId};
 use serde_json::{Value, json};
 
 use super::super::{Result, Session, bad, id, require, string};
-use super::{arriving, branches, owner_of_text, target};
+use super::{Branch, arriving, branches, child_side, owner_of_text, target};
 use crate::EngineError;
 use crate::params::id_of;
 
@@ -82,7 +82,8 @@ pub(in super::super) fn mind_map_paste(s: &mut Session, p: &Value) -> Result<Val
     if doc.get(from)?.board != Some(BoardItem::MindNode) {
         return Err(bad(cmd, "that isn't a mind map node"));
     }
-    let first = arriving(&branches(doc), from).is_none();
+    let bs = branches(doc);
+    let first = arriving(&bs, from).is_none();
     let editing = s.ds()?.text_edit.as_ref().and_then(|t| owner_of_text(doc, t.id)) == Some(from);
     // While typing in a node the list goes on after it, as Enter does in the outline; a first node
     // has no siblings, so it takes the list as children.
@@ -94,18 +95,27 @@ pub(in super::super) fn mind_map_paste(s: &mut Session, p: &Value) -> Result<Val
         Some(other) => return Err(bad(cmd, format!("`relation` is child or sibling, not `{other}`"))),
     };
     let (topics, more) = pasted_topics(&text).ok_or_else(|| bad(cmd, "`text` holds fewer than two topics: paste it as text"))?;
+    // The deepest topic must stay within the depth a map is laid out to.
+    let top = depth_of(&bs, from) + usize::from(!sibling);
+    let deepest = top + topics.iter().map(|t| t.0).max().unwrap_or(0);
+    if deepest > MIND_MAX_DEPTH {
+        return Err(bad(cmd, format!("the list nests too deep: a mind map goes {MIND_MAX_DEPTH} levels down from its first node")));
+    }
+    // Every top-level child goes the same way, so on a map with both sides the list stays together
+    // in its order rather than each topic taking the side with fewer children.
+    let way = child_side(&bs, from).id();
     let made = s.grouped("Paste topics", |s| {
         let mut made = Vec::with_capacity(topics.len());
         // The topic last added at each depth: a deeper line hangs under the one above it.
         let mut path: Vec<NodeId> = Vec::new();
         for (depth, text) in &topics {
             path.truncate(*depth);
-            let (at, relation) = match path.last() {
-                Some(parent) => (*parent, "child"),
-                None if sibling => (made_top(&made, &topics).unwrap_or(from), "sibling"),
-                None => (from, "child"),
+            let params = match path.last() {
+                Some(parent) => json!({"id": parent, "relation": "child", "text": text}),
+                None if sibling => json!({"id": made_top(&made, &topics).unwrap_or(from), "relation": "sibling", "text": text}),
+                None => json!({"id": from, "relation": "child", "side": way, "text": text}),
             };
-            let r = s.execute("board.mindMapAdd", &json!({"id": at, "relation": relation, "text": text}))?;
+            let r = s.execute("board.mindMapAdd", &params)?;
             let node = id_of(&r["id"]).ok_or_else(|| EngineError::Other("the pasted topic wasn't made".into()))?;
             path.push(node);
             made.push(node);
@@ -119,4 +129,14 @@ pub(in super::super) fn mind_map_paste(s: &mut Session, p: &Value) -> Result<Val
 /// The last top-level topic among those `made` so far (they follow `topics` in order).
 fn made_top(made: &[NodeId], topics: &[(usize, String)]) -> Option<NodeId> {
     made.iter().zip(topics).rev().find(|(_, (depth, _))| *depth == 0).map(|(n, _)| *n)
+}
+
+/// How many branches `node` hangs below its map's first node (a loop of branches stops the count).
+fn depth_of(bs: &[Branch], node: NodeId) -> usize {
+    let (mut at, mut depth) = (node, 0);
+    while depth <= bs.len() {
+        let Some(b) = arriving(bs, at) else { break };
+        (at, depth) = (b.parent, depth + 1);
+    }
+    depth
 }

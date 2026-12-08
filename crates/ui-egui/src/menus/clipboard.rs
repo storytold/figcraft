@@ -220,10 +220,17 @@ fn paste_text(app: &mut FigApp, text: &str, (cx, cy): (f64, f64), center: bool) 
 /// topic per line (`board.mindMapPaste`). False when nothing was pasted: no such node, or a single
 /// line, which pastes as text.
 pub(crate) fn paste_mind_topics(app: &mut FigApp, text: &str) -> bool {
-    if figcraft_engine::board::mind_node_target(&app.session).is_none() || figcraft_engine::board::pasted_topics(text).is_none() {
+    figcraft_engine::board::mind_node_target(&app.session).is_some() && paste_mind_list(app, text, json!({}))
+}
+
+/// `board.mindMapPaste` of `text` with `params` (a node, a relation) when `text` is a list of two
+/// or more topics, saying when some were left out. False when it isn't such a list.
+pub(crate) fn paste_mind_list(app: &mut FigApp, text: &str, mut params: Value) -> bool {
+    if figcraft_engine::board::pasted_topics(text).is_none() {
         return false;
     }
-    if app.run("board.mindMapPaste", json!({"text": text})).is_some_and(|r| r["more"] == json!(true)) {
+    params["text"] = json!(text);
+    if app.run("board.mindMapPaste", params).is_some_and(|r| r["more"] == json!(true)) {
         let most = figcraft_engine::board::MIND_MAX_PASTED;
         app.toast(trf("A paste adds at most {count} topics: the rest wasn't pasted", &[("count", &most.to_string())]));
     }

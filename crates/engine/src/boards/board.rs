@@ -337,7 +337,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "board.mindMapPaste",
             "Paste topics",
-            "{id? (a mind map node; default the selected or edited one), text (one topic a line: a tab or two spaces more than the line above hangs it under that line; leading -, *, • and 1. markers and blank lines are dropped; at least two topics, at most 200), relation?: child|sibling (default sibling while typing in that node, else child; the first node takes children)} → {ids, more (lines past the 200th were left out)}  the topics in order as the node's last children or right after it, through board.mindMapAdd, one undo step; selects them",
+            "{id? (a mind map node; default the selected or edited one), text (one topic a line: a tab or two spaces more than the line above hangs it under that line; leading -, *, • and 1. markers and blank lines are dropped; at least two topics, at most 200, none deeper than 64 levels below the map's first node), relation?: child|sibling (default sibling while typing in that node, else child; the first node takes children)} → {ids, more (lines past the 200th were left out)}  the topics in order as the node's last children (all on one side of a first node with children on both) or right after it, through board.mindMapAdd, one undo step; selects them",
             false,
             mindmap::mind_map_paste
         ),
