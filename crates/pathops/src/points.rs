@@ -117,16 +117,17 @@ impl Styled {
 
     /// Arrowheads at run ends: a point's own arrow cap, and the layer's at the stroke's first start
     /// and last end (as without point styles). With a width profile a point's own arrowhead is
-    /// sized to the width at its end and centred on the middle of that end.
-    pub(crate) fn arrowheads(&self, weight: f64, props: &StrokeProps) -> BezPath {
+    /// sized to the width at its end and centred on the middle of that end. Without `layer_ends`
+    /// (a closed shape, whose open runs still end at points) only the points' own are drawn.
+    pub(crate) fn arrowheads(&self, weight: f64, props: &StrokeProps, layer_ends: bool) -> BezPath {
         if let Some(profile) = props.profile() {
-            return self.variable_arrowheads(weight, props, &profile.sanitized());
+            return self.variable_arrowheads(weight, props, &profile.sanitized(), layer_ends);
         }
         let mut out = BezPath::new();
         let last = self.runs.iter().filter(|r| !r.closed).count().saturating_sub(1);
         for (k, run) in self.runs.iter().filter(|r| !r.closed).enumerate() {
-            let start = self.cap_at(run.start, if k == 0 { props.cap_start } else { StrokeCap::None });
-            let end = self.cap_at(run.end, if k == last { props.cap_end } else { StrokeCap::None });
+            let start = self.cap_at(run.start, if k == 0 && layer_ends { props.cap_start } else { StrokeCap::None });
+            let end = self.cap_at(run.end, if k == last && layer_ends { props.cap_end } else { StrokeCap::None });
             for (at_end, cap) in [(false, start), (true, end)] {
                 if cap.is_arrow()
                     && let Some(head) = crate::arrowhead(&run.path, cap, weight, at_end)
@@ -141,13 +142,13 @@ impl Styled {
     /// [`Self::arrowheads`] of a stroke whose width follows `profile` along each subpath of the
     /// stroke path: the layer's at the first start and last end as without point styles, a point's
     /// own at the width of the stroke there.
-    fn variable_arrowheads(&self, weight: f64, props: &StrokeProps, profile: &WidthProfile) -> BezPath {
+    fn variable_arrowheads(&self, weight: f64, props: &StrokeProps, profile: &WidthProfile, layer_ends: bool) -> BezPath {
         let mut out = BezPath::new();
         let runs: Vec<StrokeRun> = self.net.stroke_path_runs().into_iter().filter(|r| !r.closed).collect();
         let last = runs.len().saturating_sub(1);
         for (k, run) in runs.iter().enumerate() {
-            for (at_end, v, layer) in [(false, run.start, (k == 0).then_some(props.cap_start)), (true, run.end, (k == last).then_some(props.cap_end))]
-            {
+            let (first, final_) = (layer_ends && k == 0, layer_ends && k == last);
+            for (at_end, v, layer) in [(false, run.start, first.then_some(props.cap_start)), (true, run.end, final_.then_some(props.cap_end))] {
                 let own = self.net.vertices.get(v).and_then(|x| x.cap).filter(|_| !self.breaks(v));
                 let head = match (own, layer) {
                     (Some(cap), _) if cap.is_arrow() => scaled_arrowhead(&run.path, cap, weight, at_end, profile),

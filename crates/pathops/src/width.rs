@@ -338,14 +338,18 @@ pub(crate) fn variable_outline_runs(runs: &[StyledRun], width: f64, props: &Stro
     }
     let mut outliner = Outliner::new(width, props, profile);
     let mut out = BezPath::new();
+    // One flattening budget for the whole path, as `polylines` has for an unstyled one.
+    let mut flat = MAX_WIDTH_SAMPLES;
     for run in runs {
         let [cap_start, cap_end] = run.caps;
         let style = Style { cap_start, cap_end, ..outliner.style };
-        match run_line(run.path, &run.joins) {
+        match run_line(run.path, &run.joins, &mut flat)? {
             Some((line, joins)) => outliner.line(&mut out, &line, style, &joins)?,
-            // Not one subpath with a point per segment end: the layer's joins.
+            // Not one subpath: the layer's joins, its samples taken from the same budget.
             None => {
-                for line in &polylines(run.path)? {
+                let lines = polylines(run.path)?;
+                flat = flat.checked_sub(lines.iter().map(|l| l.points.len()).sum())?;
+                for line in &lines {
                     outliner.line(&mut out, line, style, &[])?;
                 }
             }
@@ -354,22 +358,23 @@ pub(crate) fn variable_outline_runs(runs: &[StyledRun], width: f64, props: &Stro
     Some(out)
 }
 
+/// A run's flattened line and the joins of its points of their own by index into the line.
+pub(crate) type RunLine = (Polyline, Vec<(usize, StrokeJoin)>);
+
 /// A run's path (one subpath) flattened, with the joins of its points of their own by index into
 /// the line: each point is where its segment of the path ends, so points that share a position
-/// keep their own joins. `None` when the path is not one subpath ending a segment at each of
-/// `joins`' points, or too long.
-fn run_line(path: &BezPath, joins: &[Option<StrokeJoin>]) -> Option<(Polyline, Vec<(usize, StrokeJoin)>)> {
-    run_line_with_limit(path, joins, MAX_WIDTH_SAMPLES)
-}
-
-/// [`run_line`] with at most `limit` samples, as [`polylines`] bounds them: a path with more
-/// elements than that is refused before anything is flattened, and a curve stops flattening as
-/// soon as the samples pass it.
-pub(crate) fn run_line_with_limit(path: &BezPath, joins: &[Option<StrokeJoin>], limit: usize) -> Option<(Polyline, Vec<(usize, StrokeJoin)>)> {
+/// keep their own joins (none when the segments and `joins` don't match up). `Some(None)` when the
+/// path is not one subpath.
+///
+/// Its samples come out of `budget`, as [`polylines`] bounds them: every sample counts, also
+/// those too close to the last one to keep; a path with more elements than is left is refused
+/// before anything is flattened, and a curve stops flattening as soon as the samples pass it.
+/// `None` past the budget.
+pub(crate) fn run_line(path: &BezPath, joins: &[Option<StrokeJoin>], budget: &mut usize) -> Option<Option<RunLine>> {
+    let limit = *budget;
     if !figcraft_geom::measure::finite_path(path) || path.elements().len() > limit {
         return None;
     }
-    // Every sample counts, also those too close to the last one to keep.
     let mut count = 0usize;
     let mut line = Polyline::default();
     let push = |line: &mut Polyline, p: Point| match (line.points.last(), line.lengths.last()) {
@@ -398,7 +403,10 @@ pub(crate) fn run_line_with_limit(path: &BezPath, joins: &[Option<StrokeJoin>], 
                 (start, pen) = (p, p);
                 push(&mut line, p);
             }
-            PathEl::MoveTo(_) => return None,
+            PathEl::MoveTo(_) => {
+                *budget -= count;
+                return Some(None);
+            }
             PathEl::LineTo(p) => {
                 push(&mut line, p);
                 pen = p;
@@ -433,13 +441,14 @@ pub(crate) fn run_line_with_limit(path: &BezPath, joins: &[Option<StrokeJoin>], 
         }
         ends.push(line.points.len().saturating_sub(1));
     }
+    *budget -= count;
     if ends.len() != joins.len() {
-        return None;
+        return Some(Some((line, Vec::new())));
     }
     // A closed line turns at its first point too; an open one only between its ends.
     let corners = if line.closed { 0..ends.len().saturating_sub(1) } else { 1..ends.len().saturating_sub(1) };
     let at: Vec<(usize, StrokeJoin)> = corners.filter_map(|k| Some((*ends.get(k)?, (*joins.get(k)?)?))).collect();
-    Some((line, at))
+    Some(Some((line, at)))
 }
 
 /// Outlines polylines one at a time, within the sample and dash budgets of a whole stroke.

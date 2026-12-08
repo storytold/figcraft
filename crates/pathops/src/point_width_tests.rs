@@ -192,21 +192,35 @@ fn a_one_sided_corner_turns_with_its_points_join_at_that_sides_width() {
 
 #[test]
 fn a_styled_path_past_the_sample_budget_is_refused_before_flattening_it_all() {
-    use crate::width::{StyledRun, run_line_with_limit, variable_outline_runs};
+    use crate::width::{StyledRun, run_line, variable_outline_runs};
     // One big curve flattens to far more than 8 samples: refused while flattening.
     let mut curve = BezPath::new();
     curve.move_to((0.0, 0.0));
     curve.curve_to((0.0, 1_000.0), (1_000.0, 1_000.0), (1_000.0, 0.0));
     let joins = [None, Some(StrokeJoin::Round)];
-    assert!(run_line_with_limit(&curve, &joins, 8).is_none());
-    assert!(run_line_with_limit(&curve, &joins, 40_000).is_some());
+    assert!(run_line(&curve, &joins, &mut 8).is_none());
+    assert!(run_line(&curve, &joins, &mut 40_000).is_some());
     // More elements than the budget: refused up front.
     let mut long = BezPath::new();
     long.move_to((0.0, 0.0));
     for i in 1..=50 {
         long.line_to((i as f64, (i % 2) as f64));
     }
-    assert!(run_line_with_limit(&long, &[Some(StrokeJoin::Bevel); 51], 10).is_none());
+    assert!(run_line(&long, &[Some(StrokeJoin::Bevel); 51], &mut 10).is_none());
+    // The budget is shared: runs that fit one by one are refused once together they don't.
+    let mut left = 80;
+    assert!(run_line(&long, &[None; 51], &mut left).is_some_and(|l| l.is_some()));
+    assert!(run_line(&long, &[None; 51], &mut left).is_none(), "{left} left");
+    // Also by samples that are dropped: runs of one repeated point, none drawn, but flattened.
+    let mut dot = BezPath::new();
+    dot.move_to((5.0, 5.0));
+    for _ in 0..25_000 {
+        dot.line_to((5.0, 5.0));
+    }
+    let run = || StyledRun { path: &dot, caps: [StrokeCap::None; 2], joins: vec![None; 25_001] };
+    let p = props(WidthProfile::uniform());
+    assert!(variable_outline_runs(&[run()], 10.0, &p, &WidthProfile::uniform()).is_some(), "one fits");
+    assert!(variable_outline_runs(&[run(), run()], 10.0, &p, &WidthProfile::uniform()).is_none(), "two don't");
     // A styled run longer than the stroke's budget gives no outline (the caller strokes it
     // uniformly), as without point styles.
     let mut huge = BezPath::new();
@@ -235,4 +249,26 @@ fn a_points_own_arrowhead_follows_the_width_at_its_end() {
     let plain = stroke_outline(&bent.stroke_path(), &layer, false).bounding_box();
     let styled = stroke_outline_of(&bent.stroke_path(), &layer, false, Some(&bent)).bounding_box();
     assert!((plain.y0 + 18.0).abs() < 0.5 && (styled.y0 - plain.y0).abs() < 1e-9 && (styled.x1 - plain.x1).abs() < 1e-9, "{plain:?} {styled:?}");
+}
+
+#[test]
+fn an_open_line_beside_a_filled_loop_ends_at_its_points_own_arrow() {
+    // A filled square and, apart from it, an open line from (200, 0) to (300, 0).
+    let mut n = net(&[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)], true);
+    n.vertices.push(figcraft_doc::Vertex::new(200.0, 0.0));
+    n.vertices.push(figcraft_doc::Vertex::new(300.0, 0.0));
+    n.segments.push(figcraft_doc::Segment::line(4, 5));
+    let plain = n.clone();
+    n.vertices[5].cap = Some(StrokeCap::TriangleArrow);
+    let path = n.stroke_path();
+    // Beside the arrowhead's base, off the 10 wide band.
+    let beside = (280.0, 12.0);
+    for p in [props(WidthProfile::new([(0.0, 1.0), (1.0, 1.0)])), StrokeProps { width_profile: None, ..props(WidthProfile::uniform()) }] {
+        let s = stroke_outline_of(&path, &p, true, Some(&n));
+        assert!(covers(&s, beside.0, beside.1), "{:?}", p.width_profile);
+        assert!(!covers(&stroke_outline_of(&path, &p, true, Some(&plain)), beside.0, beside.1));
+        // The layer's own arrow caps stay off a closed shape.
+        let layer = StrokeProps { cap_end: StrokeCap::TriangleArrow, ..p.clone() };
+        assert!(!covers(&stroke_outline_of(&path, &layer, true, Some(&plain)), beside.0, beside.1));
+    }
 }

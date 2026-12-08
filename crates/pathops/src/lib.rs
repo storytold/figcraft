@@ -469,8 +469,9 @@ pub fn stroke_outline_of(path: &BezPath, props: &StrokeProps, closed_shape: bool
         StrokeAlign::Inside => clip(centred(w * 2.0), linesweeper::BinaryOp::Intersection),
         StrokeAlign::Outside => clip(centred(w * 2.0), linesweeper::BinaryOp::Difference),
     };
-    if let Some(st) = styled.as_ref().filter(|_| !closed_shape) {
-        out.extend(st.arrowheads(w, props).elements().iter().copied());
+    // A closed shape's open runs (lines beside a filled loop) still end at their points' own arrows.
+    if let Some(st) = styled.as_ref() {
+        out.extend(st.arrowheads(w, props, !closed_shape).elements().iter().copied());
     } else if !closed_shape {
         for (at_end, cap) in [(false, props.cap_start), (true, props.cap_end)] {
             if cap.is_arrow()
