@@ -172,7 +172,9 @@ fn a_clipping_frames_rounded_corners_cut_its_nested_frames_grids() {
         let corner = id(s.execute("node.create", &json!({"type": "frame", "x": 0, "y": 0, "width": 40, "height": 40, "parent": outer})).unwrap());
         let (mut app, ctx) = app(s);
         let before = drawn_points(&app, &ctx);
-        app.session.execute("grid.add", &json!({"ids": [corner], "grid": {"kind": kind}})).unwrap();
+        // Two bands 15 wide (the default five with their gutters leave a 40-wide frame none).
+        let grid = json!({"kind": kind, "count": 2, "gutter": 10, "offset": 0});
+        app.session.execute("grid.add", &json!({"ids": [corner], "grid": grid})).unwrap();
         let grid = added(&before, drawn_points(&app, &ctx));
         assert!(!grid.is_empty(), "{kind}: the part inside the circle shows");
         let (centre, edge) = (app.to_screen(50.0, 50.0), app.to_screen(100.0, 50.0));
@@ -225,6 +227,72 @@ fn a_band_cut_by_rounded_corners_fills_evenly_and_fades_only_at_its_edge() {
             assert!(off <= 1.5, "{kind}: a fade at {:?}, {off} points from the outline, would show a seam", v.pos);
         }
     }
+}
+
+#[test]
+fn rows_meeting_where_a_rounded_outline_bends_fade_only_outside_themselves() {
+    let mut s = Session::new();
+    // A circle; two equal rows without a gutter meet across its middle, where its outline has a
+    // vertex and so its strips divide.
+    let outer = frame_at(&mut s, None, 0, 0);
+    s.execute("node.set", &json!({"id": outer, "props": {"cornerRadius": 50}})).unwrap();
+    let inner = frame_at(&mut s, Some(outer), 0, 0);
+    let (mut app, ctx) = app(s);
+    let shapes = |app: &FigApp| {
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            overlays(app, &ui.ctx().layer_painter(LayerId::background()), &Tokens::light());
+        });
+        out.textures_delta.clear();
+        out.shapes
+    };
+    let before: Vec<Shape> = shapes(&app).into_iter().map(|s| s.shape).collect();
+    let rows = json!({"kind": "rows", "count": 2, "gutter": 0, "offset": 0});
+    app.session.execute("grid.add", &json!({"ids": [inner], "grid": rows})).unwrap();
+    let new: Vec<_> = shapes(&app).into_iter().filter(|s| !before.contains(&s.shape)).collect();
+    assert_eq!(new.len(), 2, "a mesh per row");
+    let (centre, edge) = (app.to_screen(50.0, 50.0), app.to_screen(100.0, 50.0));
+    let radius = (edge - centre).length();
+    for row in new {
+        // Each row as the screen gets it, edge smoothing included.
+        let vertices: Vec<egui::epaint::Vertex> = ctx
+            .tessellate(vec![row], 1.0)
+            .into_iter()
+            .flat_map(|p| match p.primitive {
+                egui::epaint::Primitive::Mesh(m) => m.vertices,
+                _ => Vec::new(),
+            })
+            .collect();
+        let filled: Vec<Pos2> = vertices.iter().filter(|v| v.color.a() > 0).map(|v| v.pos).collect();
+        let (y0, y1) = filled.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), p| (a.min(p.y), b.max(p.y)));
+        assert!(y1 - y0 > 10.0, "the row fills");
+        // A fade's clear edge lies outside the row: past the circle or past the row's top or bottom.
+        for v in vertices.iter().filter(|v| v.color.a() == 0) {
+            let in_circle = (v.pos - centre).length() < radius - 0.5;
+            let in_rows_span = v.pos.y > y0 + 0.5 && v.pos.y < y1 - 0.5;
+            assert!(!(in_circle && in_rows_span), "a fade into the row's own fill at {:?} ({y0}–{y1})", v.pos);
+        }
+    }
+}
+
+#[test]
+fn rows_cut_by_a_circle_split_into_parts_that_each_fill_and_together_cover_it() {
+    use super::grid_clip::{ClipArea, area};
+    use figcraft_geom::Point;
+    let circle = figcraft_geom::rounded_rect(100.0, 100.0, [50.0; 4], 0.0);
+    let clip = ClipArea::of(&circle, 0.25);
+    let mut total = 0.0;
+    // Two equal rows meeting across the middle, where the outline has a vertex.
+    for (y0, y1) in [(0.0, 50.0), (50.0, 100.0)] {
+        let band = [Point::new(0.0, y0), Point::new(100.0, y0), Point::new(100.0, y1), Point::new(0.0, y1)];
+        for p in clip.polygon(&band) {
+            let a = area(&p);
+            assert!(a > 1e-6, "rows {y0}–{y1}: a part with no area, {p:?}");
+            assert!(p.iter().all(|q| q.y >= y0 - 1e-9 && q.y <= y1 + 1e-9), "rows {y0}–{y1}: a part outside the row, {p:?}");
+            total += a;
+        }
+    }
+    let disc = std::f64::consts::PI * 50.0 * 50.0;
+    assert!((total - disc).abs() < disc * 0.01, "the parts cover the circle: {total} of {disc}");
 }
 
 #[test]

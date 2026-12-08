@@ -24,7 +24,10 @@ impl ClipArea {
         }
         let mut ys: Vec<f64> = edges.iter().flat_map(|(a, b)| [a.y, b.y]).filter(|y| y.is_finite()).collect();
         ys.sort_by(f64::total_cmp);
-        ys.dedup();
+        // Heights apart by rounding only (a circle's flattened points) are one: a strip between
+        // them would have no area.
+        let same = tolerance.abs() * 1e-3;
+        ys.dedup_by(|b, a| *b - *a <= same);
         let mut pieces = Vec::new();
         for w in ys.windows(2) {
             let (y0, y1) = (w[0], w[1]);
@@ -97,10 +100,18 @@ impl ClipArea {
                     }
                     out = next;
                 }
-                (out.len() >= 3).then_some(out)
+                // A part with no area (where the polygon's side runs along a strip's) has nothing
+                // to fill, and its edges would be smoothed across the parts beside it.
+                let size = pb.width() + pb.height();
+                (out.len() >= 3 && area(&out) > 1e-9 * size * size).then_some(out)
             })
             .collect()
     }
+}
+
+/// A polygon's area, whichever way it winds.
+pub(super) fn area(poly: &[Point]) -> f64 {
+    sides(poly).map(|(a, b)| a.to_vec2().cross(b.to_vec2())).sum::<f64>().abs() / 2.0
 }
 
 /// The outline's straight edges (closed per subpath), horizontal ones left out.
@@ -154,7 +165,9 @@ const SAME: f32 = 1e-3;
 /// meet. The pieces only meet along horizontal lines (the clip areas' strips), and each filled as a
 /// shape of its own would fade there too and show a seam across the band.
 pub(super) fn band_mesh(pieces: &[Vec<Pos2>], col: Color32, feather: f32) -> Mesh {
-    let pieces: Vec<&Vec<Pos2>> = pieces.iter().filter(|p| p.len() >= 3).collect();
+    // Pieces with no area fill nothing and would only add smoothing across their neighbours.
+    let screen_area = |p: &[Pos2]| (0..p.len()).map(|i| (p[i], p[(i + 1) % p.len()])).map(|(a, b)| a.x * b.y - a.y * b.x).sum::<f32>().abs() / 2.0;
+    let pieces: Vec<&Vec<Pos2>> = pieces.iter().filter(|p| p.len() >= 3 && screen_area(p) > SAME * SAME).collect();
     let centre = |p: &[Pos2]| p.iter().fold(Vec2::ZERO, |s, q| s + q.to_vec2()) / p.len() as f32;
     let centres: Vec<Vec2> = pieces.iter().map(|p| centre(p)).collect();
     let mut mesh = Mesh::default();
