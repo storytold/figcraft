@@ -269,11 +269,12 @@ pub(super) fn toggle(s: &mut Session, p: &Value, what: &str) -> Result<Value> {
     let skip: Vec<NodeId> =
         if what == "locked" && explicit.is_none() { ids.iter().copied().filter(|i| under_lock(*i)).collect() } else { Vec::new() };
     for i in ids.iter().filter(|i| !skip.contains(i)) {
-        let n = doc.get_mut(*i)?;
         if what == "visible" {
-            n.visible = value;
+            doc.get(*i)?;
+            // A mind map layer a fold hides keeps the wish for when the fold opens.
+            crate::board::set_visible(doc, *i, value);
         } else {
-            n.locked = value;
+            doc.get_mut(*i)?.locked = value;
         }
     }
     Ok(json!({what: value}))
@@ -308,7 +309,8 @@ pub(super) fn hide_others(s: &mut Session, _p: &Value) -> Result<Value> {
     let tops: Vec<NodeId> = doc.get(page)?.children.clone();
     for t in tops {
         if !keep.contains(&t) {
-            doc.get_mut(t)?.visible = false;
+            doc.get(t)?;
+            crate::board::set_visible(doc, t, false);
         }
     }
     ok()

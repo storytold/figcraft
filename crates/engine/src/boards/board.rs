@@ -104,11 +104,11 @@ pub(crate) use items::add_text;
 pub use items::{CONNECTED_GAP, connected_place};
 pub use items::{STICKY_TEXT_SIZE, edit_text, owner_of_text, text_of};
 use items::{add_connected, ink_cmd, next_sticky, shape_cmd, stamp_cmd, sticky_cmd};
-pub(crate) use mindmap::settle_mind_maps;
 pub use mindmap::{
     MindFold, MindSides, OutlineRow, OutlineStep, mind_child_sides, mind_fold, mind_folded_nodes, mind_node_target, mind_outline, mind_sibling,
     mind_sides, outline_drop, outline_step,
 };
+pub(crate) use mindmap::{set_visible, settle_mind_maps};
 pub(crate) use reshape::path_handle_at;
 pub use reshape::{bend_of, selected_connector_handles};
 

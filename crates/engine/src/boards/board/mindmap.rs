@@ -22,6 +22,7 @@ mod drag;
 mod fold;
 mod outline;
 pub(super) use fold::mind_map_fold;
+pub(crate) use fold::set_visible;
 pub use fold::{MindFold, mind_fold, mind_folded_nodes};
 pub use outline::{OutlineRow, OutlineStep, mind_outline, outline_drop, outline_step};
 pub(super) use outline::{mind_map_move, mind_map_outline};

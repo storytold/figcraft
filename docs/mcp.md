@@ -931,9 +931,11 @@ one undo step and returns the ids it made:
   under it. Unfolded, they show again where the layout puts them, and a fold made further down
   stays. The flag is the node's own (`mindNode` with `folded: true`), so it is saved with the board
   and synced in live sessions. A layer already hidden by hand when a fold reaches it is recorded on
-  the folded node (`keptHidden`) and stays hidden when it unfolds; one shown while folded away stays
-  hidden until the fold opens. A folded node left with nothing under it (its last branch deleted)
-  unfolds, and what it hid shows. The outline still lists folded nodes and moves them. A child added
+  the folded node (`keptHidden`) and stays hidden when it unfolds. A folded-away layer shown or
+  hidden while folded (`object.toggleVisible`, `object.hideOthers`, `node.set {visible}`) stays
+  hidden until the fold opens, then shows or stays hidden as asked. Deleting a folded node shows
+  what hung under it, except what was hidden by hand. A folded node left with nothing under it (its
+  last branch deleted) unfolds, and what it hid shows. The outline still lists folded nodes and moves them. A child added
   under a folded node, or a node in sight moved there, unfolds it; a selection inside what folds
   away moves to the node. One undo step. With the Move tool a selected node with nodes under it
   shows a fold toggle at the edge its branches leave from, and a folded node shows its count there,

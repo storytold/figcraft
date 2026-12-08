@@ -625,7 +625,12 @@ fn apply_geometry(
 fn apply_look(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) -> Result<bool> {
     match k {
         "name" => doc.get_mut(id)?.name = string_val(v).ok_or_else(|| bad(cmd, "`name` must be a string"))?,
-        "visible" => doc.get_mut(id)?.visible = v.as_bool().ok_or_else(|| bad(cmd, "`visible` must be a boolean"))?,
+        "visible" => {
+            let visible = v.as_bool().ok_or_else(|| bad(cmd, "`visible` must be a boolean"))?;
+            doc.get(id)?;
+            // A mind map layer a fold hides keeps the wish for when the fold opens.
+            crate::board::set_visible(doc, id, visible);
+        }
         "locked" => doc.get_mut(id)?.locked = v.as_bool().ok_or_else(|| bad(cmd, "`locked` must be a boolean"))?,
         "opacity" => {
             let o = fraction_of(v).ok_or_else(|| bad(cmd, "`opacity` must be a number"))?;

@@ -59,15 +59,47 @@ pub(super) fn folded_away(doc: &Document, bs: &[Branch]) -> BTreeMap<NodeId, Nod
     away
 }
 
-/// The layers recorded as hidden by hand under a fold (`kept_hidden`) in `doc`.
-fn kept_hidden(doc: &Document) -> BTreeSet<NodeId> {
+/// The layers recorded as hidden by hand under a fold (`kept_hidden`) on the mind map nodes of
+/// `doc` that `with` picks.
+fn kept_hidden(doc: &Document, with: impl Fn(NodeId) -> bool) -> BTreeSet<NodeId> {
     doc.nodes()
+        .filter(|n| with(n.id))
         .filter_map(|n| match &n.board {
             Some(BoardItem::MindNode { kept_hidden, .. }) => Some(kept_hidden.iter().copied()),
             _ => None,
         })
         .flatten()
         .collect()
+}
+
+/// The folded node that hides layer `id` (a mind map node or branch), if a fold hides it.
+fn folding(doc: &Document, id: NodeId) -> Option<NodeId> {
+    let n = doc.node(id)?;
+    let part = matches!(n.board, Some(BoardItem::MindNode { .. })) || matches!(&n.board, Some(BoardItem::Connector(c)) if c.branch);
+    // A layer a fold hides is always hidden, so a shown one needs no look at the map.
+    if !part || n.visible || !is_board(doc) {
+        return None;
+    }
+    folded_away(doc, &branches(doc)).get(&id).copied()
+}
+
+/// Layer `id` shown or hidden by hand (Show/Hide, Hide others, its `visible` property). A layer a
+/// fold hides stays hidden while it does: the fold records the wish (`kept_hidden`), so it shows
+/// or stays hidden when the fold opens. Any other layer takes `visible` as it is.
+pub(crate) fn set_visible(doc: &mut Document, id: NodeId, visible: bool) {
+    if let Some(top) = folding(doc, id) {
+        if let Some(BoardItem::MindNode { kept_hidden, .. }) = doc.node_mut(top).and_then(|n| n.board.as_mut()) {
+            if visible {
+                kept_hidden.remove(&id);
+            } else {
+                kept_hidden.insert(id);
+            }
+        }
+        return;
+    }
+    if let Some(n) = doc.node_mut(id) {
+        n.visible = visible;
+    }
 }
 
 /// After an edit, every layer a fold hides is hidden, and one it no longer hides shows again unless
@@ -83,7 +115,9 @@ pub(super) fn sync_folds(doc: &mut Document, before: &Document, bs: &[Branch]) -
     }
     let now = folded_away(doc, bs);
     let was = folded_away(before, &branches(before));
-    let mut kept = kept_hidden(doc);
+    // A folded node deleted by this edit takes no record with it: what it kept hidden stays hidden.
+    let mut kept = kept_hidden(doc, |_| true);
+    kept.extend(kept_hidden(before, |id| !doc.contains(id)));
     let mut changed = BTreeSet::new();
     let mut set = |doc: &mut Document, id: NodeId, show: bool| {
         if let Some(n) = doc.node_mut(id)

@@ -223,6 +223,45 @@ fn showing_a_folded_away_layer_waits_for_the_fold_to_open() {
 }
 
 #[test]
+fn hiding_a_folded_away_layer_keeps_it_hidden_when_the_fold_opens() {
+    let mut s = board();
+    let (_, [_, b, _], under, _) = deep_map(&mut s);
+    fold(&mut s, b, true);
+    // Hidden while the fold already hides it, by Show/Hide and by its property.
+    show(&mut s, under[1], false);
+    s.execute("node.set", &json!({"ids": [under[2]], "props": {"visible": false}})).unwrap();
+    assert!(under.iter().all(|n| !visible(&s, *n)) && folded(&s, b));
+    fold(&mut s, b, false);
+    assert!(!visible(&s, under[1]) && !visible(&s, under[2]), "hidden as asked");
+    assert!(visible(&s, under[0]), "the other one shows");
+    // Hidden, then shown again, while folded: it shows when the fold opens.
+    fold(&mut s, b, true);
+    show(&mut s, under[0], false);
+    show(&mut s, under[0], true);
+    assert!(!visible(&s, under[0]));
+    fold(&mut s, b, false);
+    assert!(visible(&s, under[0]));
+    // Undo takes the wish back with the step that made it.
+    fold(&mut s, b, true);
+    show(&mut s, under[0], false);
+    s.execute("edit.undo", &json!({})).unwrap();
+    fold(&mut s, b, false);
+    assert!(visible(&s, under[0]));
+}
+
+#[test]
+fn deleting_a_folded_node_keeps_what_was_hidden_by_hand_hidden() {
+    let mut s = board();
+    let (_, [_, b, _], under, deep) = deep_map(&mut s);
+    show(&mut s, under[1], false);
+    fold(&mut s, b, true);
+    show(&mut s, deep, false);
+    s.execute("edit.delete", &json!({"ids": [b]})).unwrap();
+    assert!(!visible(&s, under[1]) && !visible(&s, deep), "hidden by hand, before or during the fold");
+    assert!(visible(&s, under[0]) && visible(&s, under[2]), "the others float free in sight");
+}
+
+#[test]
 fn deleting_the_last_branch_of_a_folded_map_shows_what_it_hid() {
     let mut s = board();
     let (root, [a, b, c], lines) = map(&mut s);
