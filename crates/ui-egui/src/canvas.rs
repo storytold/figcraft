@@ -430,6 +430,13 @@ impl FigApp {
             (ds.doc.clone(), None)
         }
     }
+
+    /// Motion's page at the playhead, which the renderer draws instead of
+    /// [`Self::canvas_document`], with the fill picker's video preview shown on it too.
+    pub(crate) fn render_preview(&mut self) -> Option<Arc<Document>> {
+        let motion = self.preview_document()?;
+        Some(crate::widgets::video_fill::over_motion(self, motion))
+    }
 }
 
 impl FigApp {
@@ -549,7 +556,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     let dots = crate::board_bar::dots(app, bg, &t);
     // Motion previews the page at the playhead for the renderer alone: what the canvas hit-tests,
     // edits and records in undo is the real document.
-    let preview = app.preview_document();
+    let preview = app.render_preview();
     reflow::step(app, &ctx, web_time::Instant::now());
     request_render(app, worker, &ctx, ppp, max_texture_side, dots, preview);
     drag_sprite::drop_orphan(&mut app.canvas);

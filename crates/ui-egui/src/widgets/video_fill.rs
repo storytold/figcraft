@@ -31,13 +31,16 @@ pub struct VideoPreview {
     since: Option<f64>,
     /// The display copy showing: the document it was made from, the seconds it shows and the copy.
     shown: Option<(Arc<Document>, f64, Arc<Document>)>,
+    /// The same for Motion's evaluated page, kept so an unchanged frame hands the renderer the
+    /// same document.
+    over_motion: Option<(Arc<Document>, f64, Arc<Document>)>,
     /// Drawn by the picker this frame; one it didn't draw has ended.
     pub(crate) seen: bool,
 }
 
 impl VideoPreview {
     fn new(ids: &[NodeId], fills: bool, index: usize, image: &str) -> Self {
-        Self { ids: ids.to_vec(), fills, index, image: image.to_string(), at: 0.0, since: None, shown: None, seen: true }
+        Self { ids: ids.to_vec(), fills, index, image: image.to_string(), at: 0.0, since: None, shown: None, over_motion: None, seen: true }
     }
 
     fn previews(&self, ids: &[NodeId], fills: bool, index: usize, image: &str) -> bool {
@@ -88,11 +91,39 @@ pub(crate) fn canvas_doc(app: &FigApp, base: &Arc<Document>) -> Option<Arc<Docum
     Some(if Arc::ptr_eq(made_from, base) { shown.clone() } else { display(base, p, *secs) })
 }
 
-/// `m:ss` (`h:mm:ss` from an hour), whole seconds.
-pub(crate) fn clock_text(secs: f64) -> String {
-    let s = if secs.is_finite() { secs.max(0.0).floor() as u64 } else { 0 };
+/// Motion's page evaluated at its playhead (`motion`) with the video preview's frame on it, when
+/// the preview shows a frame other than the still one; else `motion` as it is.
+pub(crate) fn over_motion(app: &mut FigApp, motion: Arc<Document>) -> Arc<Document> {
+    let Some(p) = app.ui.video_preview.as_mut() else { return motion };
+    let Some(secs) = p.shown.as_ref().map(|s| s.1) else {
+        p.over_motion = None;
+        return motion;
+    };
+    if let Some((from, at, doc)) = &p.over_motion
+        && Arc::ptr_eq(from, &motion)
+        && *at == secs
+    {
+        return doc.clone();
+    }
+    let doc = display(&motion, p, secs);
+    p.over_motion = Some((motion, secs, doc.clone()));
+    doc
+}
+
+/// Below this length, the readout shows tenths of a second, or a short clip reads `0:00 / 0:00`.
+const TENTHS_BELOW: f64 = 10.0;
+
+/// `m:ss` (`h:mm:ss` from an hour), whole seconds; `m:ss.t` with `tenths`. Rounded down, so the
+/// time never reads past the frame showing.
+pub(crate) fn clock_text(secs: f64, tenths: bool) -> String {
+    let t = if secs.is_finite() { (secs.max(0.0) * 10.0).floor() as u64 } else { 0 };
+    let (s, d) = (t / 10, t % 10);
     let (h, m, s) = (s / 3600, s / 60 % 60, s % 60);
-    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+    match () {
+        _ if h > 0 => format!("{h}:{m:02}:{s:02}"),
+        _ if tenths => format!("{m}:{s:02}.{d}"),
+        _ => format!("{m}:{s:02}"),
+    }
 }
 
 /// The play/pause button, the scrubber and the time readout for video fill `img`, when the picker
@@ -126,7 +157,8 @@ pub(crate) fn controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, img
             playing = !playing;
             (at, _) = p.time(now, total, img.video.looping);
         }
-        let readout = trf("{time} / {duration}", &[("time", &clock_text(at)), ("duration", &clock_text(total))]);
+        let tenths = total < TENTHS_BELOW;
+        let readout = trf("{time} / {duration}", &[("time", &clock_text(at, tenths)), ("duration", &clock_text(total, tenths))]);
         let font = regular(11.0);
         let text_w = ui.fonts_mut(|f| f.layout_no_wrap(readout.clone(), font.clone(), t.text).size().x);
         ui.spacing_mut().slider_width = (ui.available_width() - text_w - 16.0 - ui.spacing().item_spacing.x * 2.0).max(40.0);
