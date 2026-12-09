@@ -62,7 +62,7 @@ craft-font-catalog = { git = "https://github.com/storytold/craft-libs", rev = "d
 # Pen tablet input on every desktop (`craft_tablet::egui::Tablet`): pressure on X11, Xwayland and macOS, the pen as
 # pointer input on native Wayland. DRAFT: pinned to storytold/craft-libs#6999 (on #6783 and #6780) until it merges,
 # then moved to the one craft-libs rev with the rest.
-craft-tablet = { git = "https://github.com/storytold/craft-libs", rev = "22145698bd491aa5a5af75d373e064313cdae030", features = ["egui", "wayland"] }
+craft-tablet = { git = "https://github.com/storytold/craft-libs", rev = "ee27755c611b25c4ff7087a386780a3e27d31989", features = ["egui", "wayland"] }
 # The UI runtime FigCraft's egui UI is hosted by (`crates/ui-egui/src/framework.rs`) and the
 # framework dialogs on it (craft-libs): who the app is to those dialogs, the runtime's key
 # bindings, the theme mode and the interface direction.

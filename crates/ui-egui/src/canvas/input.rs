@@ -456,15 +456,17 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
         }
         None
     };
-    // Pen pressure comes with touch events: a Windows Ink pen, a stylus in a browser, and on the
-    // desktop app the pen craft-tablet reads (X11, Xwayland, Wayland, macOS); a mouse reports none
-    // and draws at the stroke weight.
+    // Pen pressure comes with touch events (a Windows Ink pen, a stylus in a browser) or, on the
+    // desktop app, as the pen force craft-tablet's adapter reads (X11, Xwayland, Wayland, macOS);
+    // a mouse reports none and draws at the stroke weight.
     let force = ctx.input(|i| {
         i.events.iter().rev().find_map(|e| match e {
             egui::Event::Touch { force: Some(f), .. } if f.is_finite() && *f > 0.0 => Some(f.clamp(0.0, 1.0)),
             _ => None,
         })
     });
+    #[cfg(not(target_arch = "wasm32"))]
+    let force = force.or_else(|| craft_tablet::egui::pen_force(&ctx).filter(|f| *f > 0.0));
     if force.is_some() {
         app.canvas.pressure = force;
     }

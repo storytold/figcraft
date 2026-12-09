@@ -229,29 +229,23 @@ fn a_selected_layer_shows_its_constraint_guides_in_its_frame() {
     assert!(guide(&mut u) > 0, "an absolute child is pinned by its constraints again");
 }
 
-/// A pen's pressure arrives as the frame's touch force, a move of a touch that never started (how
-/// craft-tablet hands it over from X11, Wayland and macOS), and the Pencil's stroke records it.
+/// A pen's pressure arrives as the frame's pen force (how craft-tablet's adapter hands it over from
+/// X11, Wayland and macOS), and the Pencil's stroke records it.
 #[test]
-fn a_pens_touch_force_reaches_the_pencils_stroke() {
+fn a_pens_force_reaches_the_pencils_stroke() {
     let mut u = Ui::new(Session::new());
     u.app.run("tool.set", json!({"tool": "pencil"}));
-    let pen = |pos: Pos2, force: f32| Event::Touch {
-        device_id: egui::TouchDeviceId(7),
-        id: egui::TouchId(0),
-        phase: egui::TouchPhase::Move,
-        pos,
-        force: Some(force),
-    };
     let start = u.app.to_screen(10.0, 50.0);
+    craft_tablet::egui::set_pen_force(&u.ctx, Some(0.1));
     u.frame(vec![
         Event::PointerMoved(start),
         Event::PointerButton { pos: start, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
-        pen(start, 0.1),
     ]);
     let mut end = start;
     for i in 1..=20 {
         end = u.app.to_screen(10.0 + 10.0 * f64::from(i), 50.0 + 8.0 * f64::from(i % 2));
-        u.frame(vec![Event::PointerMoved(end), pen(end, 0.1 + 0.045 * i as f32)]);
+        craft_tablet::egui::set_pen_force(&u.ctx, Some(0.1 + 0.045 * i as f32));
+        u.frame(vec![Event::PointerMoved(end)]);
     }
     u.frame(vec![Event::PointerButton { pos: end, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
     let doc = u.app.session.doc().unwrap();
