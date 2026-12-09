@@ -159,6 +159,30 @@ mod tests {
         assert!(!keymap::is_custom("view.rulers"));
     }
 
+    /// A command that gave one of its default keys away keeps the others after a reload, a
+    /// default the canvas otherwise keeps (Shift+0 of Zoom to 100%) among them.
+    #[test]
+    fn a_reserved_default_left_behind_survives_a_reload() {
+        let _turn = keymap_lock();
+        keymap::set_custom(&Default::default());
+        let mut before = Session::new();
+        let defaults = before.execute("pref.shortcut", &json!({"id": "view.zoom100"})).unwrap()["default"].clone();
+        let taken = defaults.as_array().unwrap().iter().filter_map(|k| k.as_str()).find(|k| !keymap::reserved(k)).unwrap().to_string();
+        before.execute("pref.shortcut", &json!({"id": "file.versionHistory", "keys": [taken], "replace": true})).unwrap();
+        let left = before.prefs.shortcuts["view.zoom100"].clone();
+        assert!(left.iter().any(|k| keymap::reserved(k)), "a reserved default is what it has left: {left:?}");
+        keymap::set_custom(&Default::default());
+        let mut after = Session::new();
+        let left_out = restore_shortcuts(&mut after, shortcuts(&before.prefs));
+        assert!(left_out.is_empty(), "{left_out:?}");
+        assert_eq!(after.prefs.shortcuts, before.prefs.shortcuts);
+        // A reserved key that isn't the command's own default is still left out.
+        let mut fresh = Session::new();
+        let file = r#"{"format": "figcraft.shortcuts", "version": 1, "shortcuts": {"file.versionHistory": ["Shift+0"]}}"#;
+        assert_eq!(restore_shortcuts(&mut fresh, Some(file.to_string())).len(), 1);
+        assert!(fresh.prefs.shortcuts.is_empty());
+    }
+
     /// A page saves its shortcuts only when they changed there: keeping another preference from a
     /// page opened before another tab chose keys leaves that tab's keys in the storage.
     #[test]

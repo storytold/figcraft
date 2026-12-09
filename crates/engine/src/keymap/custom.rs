@@ -347,7 +347,7 @@ pub fn read_kept(text: &str) -> std::result::Result<(Keys, Vec<String>), String>
 }
 
 /// A shortcuts file's entries, checked: each a command this version knows, with keys that parse
-/// and aren't kept by the canvas, at most `MAX_KEYS` of them, and no key two commands share.
+/// and aren't kept by the canvas (unless one of the command's own defaults), at most `MAX_KEYS` of them, and no key two commands share.
 /// What is left out is said in the warnings. `Err`: not a shortcuts file at all.
 fn read_file(v: &Value) -> std::result::Result<(Keys, Vec<String>), String> {
     let Some(file) = v.as_object() else { return Err("not a shortcuts file: expected a JSON object".into()) };
@@ -378,6 +378,9 @@ fn read_file(v: &Value) -> std::result::Result<(Keys, Vec<String>), String> {
             continue;
         };
         let context = KEYS.iter().find(|b| b.id == id).map_or(Context::Canvas, |b| b.context);
+        // A key the canvas keeps is still the command's own when it is one of its defaults (Shift+0
+        // of Zoom to 100% once Cmd+0 went to another command): kept, as the panel keeps it.
+        let own_defaults = defaults(id, platform);
         let mut own: Vec<String> = Vec::new();
         for k in list {
             let text = k.as_str().unwrap_or_default();
@@ -385,7 +388,7 @@ fn read_file(v: &Value) -> std::result::Result<(Keys, Vec<String>), String> {
                 warnings.push(format!("`{id}`: `{text}` is not a key; left out"));
                 continue;
             };
-            if reserved(&key) {
+            if reserved(&key) && !own_defaults.iter().any(|d| same_chord(d, &key, platform)) {
                 warnings.push(format!("`{id}`: `{key}` stays with the canvas and the panels; left out"));
                 continue;
             }
