@@ -152,9 +152,11 @@ const DENIED: &[&str] = &[
 const ALLOWED: &[&str] = &["doc.list", "version.list"];
 
 /// Why a plugin may not call `command` with `params` (before running it), if it may not. A plugin
-/// with `permissions.libraries` may call `library.add`, whose `path` [`shipped_library`] replaces.
+/// with `permissions.libraries` or `permissions.teamLibraries` may call `library.add`, whose `path`
+/// [`library_to_add`] checks.
 fn refusal(m: &Manifest, command: &str, params: &Value) -> Option<String> {
-    let ships_libraries = command == "library.add" && !m.permissions.libraries.is_empty();
+    let p = &m.permissions;
+    let ships_libraries = command == "library.add" && !(p.libraries.is_empty() && p.team_libraries.is_empty());
     if DENIED.iter().any(|p| command.starts_with(p)) && !ALLOWED.contains(&command) && !ships_libraries {
         return Some(format!("`{command}` isn't available to plugins"));
     }
@@ -207,13 +209,41 @@ fn refusal(m: &Manifest, command: &str, params: &Value) -> Option<String> {
     None
 }
 
-/// `library.add`'s parameters for a plugin: `path` must name one of the libraries its manifest
+/// What a plugin's `library.add` enables.
+enum Adding {
+    /// One of the library files it ships ([`shipped_library`]): the parameters naming that file,
+    /// and whether it is in the app's own install folder.
+    Shipped(Value, bool),
+    /// A team library, by a share link its manifest's `permissions.teamLibraries` admits.
+    Team(Value),
+}
+
+/// `library.add`'s parameters for a plugin: a team library's share link, kept as it is, or else
+/// one of the library files it ships.
+fn library_to_add(s: &mut Session, m: &Manifest, params: &Value) -> std::result::Result<Adding, String> {
+    let path = string(params, "path").unwrap_or_default();
+    if !crate::library_server::is_server_link(&path) {
+        return shipped_library(s, m, path.trim()).map(|(params, own)| Adding::Shipped(params, own));
+    }
+    if let Some(why) = crate::plugin_team::refusal(m, &path) {
+        return Err(why);
+    }
+    // Sessions that reach no server say why, before anything is asked (automation roots; the
+    // browser build without a server, or the CLI, have no network link).
+    if let Some(why) = crate::file_access::network_refused() {
+        return Err(why);
+    }
+    if s.live.link().is_none() {
+        return Err(crate::live::NO_TEAM_LIBRARIES.into());
+    }
+    Ok(Adding::Team(json!({"path": path.trim()})))
+}
+
+/// A shipped library for `library.add`: `name` must name one of the libraries its manifest
 /// declares, and becomes that file in the plugin's own `assets` folder (never any other file, nor
 /// one a link there points at). Also whether the file is in the app's own install folder, which is
 /// read past automation roots as the plugin's module is.
-fn shipped_library(s: &Session, m: &Manifest, params: &Value) -> std::result::Result<(Value, bool), String> {
-    let name = string(params, "path").unwrap_or_default();
-    let name = name.trim();
+fn shipped_library(s: &Session, m: &Manifest, name: &str) -> std::result::Result<(Value, bool), String> {
     if !m.permissions.libraries.iter().any(|l| l == name) {
         return Err(format!("`{name}` isn't one of the libraries {} asked permission to enable (`permissions.libraries`)", m.name));
     }
@@ -352,7 +382,13 @@ impl figcraft_plugin::Host for EngineHost<'_> {
                 }
             }
         }
-        let (params, own) = if command == "library.add" { shipped_library(self.s, self.manifest, &params)? } else { (params, false) };
+        let (params, own, team) = match command {
+            "library.add" => match library_to_add(self.s, self.manifest, &params)? {
+                Adding::Shipped(params, own) => (params, own, false),
+                Adding::Team(params) => (params, false, true),
+            },
+            _ => (params, false, false),
+        };
         let read_only = self.manifest.permissions.access == Access::Read;
         let ui_before = self.s.ui_requests.len();
         let r = as_app(own, || {
@@ -399,7 +435,10 @@ impl figcraft_plugin::Host for EngineHost<'_> {
         })
         // A failure's text may quote the file's path in the plugin's folder: a fixed message instead.
         .map_err(|e| {
-            if command == "library.add" {
+            // A server's reason may quote the link and its token.
+            if team {
+                "the team library could not be enabled: its server can't be reached, or the link holds no published library".into()
+            } else if command == "library.add" {
                 "the library could not be enabled: it is missing or isn't a published library".into()
             } else {
                 e.to_string()
@@ -624,30 +663,63 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         (None, None) => return Err(bad(cmd, "pass `path` (a figcraft-plugin.json or its folder), or `manifest` and `wasm`")),
     };
     figcraft_plugin::check_module(&wasm, &Limits::default()).map_err(|e| plugin_error(&manifest.name, e))?;
+    crate::plugin_team::check_manifest(&manifest).map_err(|e| bad(cmd, format!("manifest: {e}")))?;
     let mut out = describe(s, &InstalledPlugin { manifest: manifest.clone(), path: path.clone(), source: None });
+    if let Some(shown) = approval(&manifest) {
+        out["approval"] = shown;
+    }
     if get(p, "check") == Some(&Value::Bool(true)) {
         out["loaded"] = json!(false);
         out["imported"] = json!(false);
         return Ok(out);
     }
-    if let Some(net) = &manifest.permissions.network {
-        // `true`, or the network permission that was shown: a manifest changed since then asks again.
+    if let Some(asked) = approval(&manifest) {
+        // `true`, or what was shown: a manifest changed since then asks again.
         let confirmed = match get(p, "confirm") {
             Some(Value::Bool(true)) => true,
-            Some(shown @ Value::Object(_)) => serde_json::to_value(net).ok().as_ref() == Some(shown),
+            Some(shown @ Value::Object(_)) => &asked == shown,
             _ => false,
         };
         if !confirmed {
-            let (hosts, methods) = (net.allowed_domains.join(", "), net.methods.join(", "));
-            return Err(bad(
-                cmd,
-                format!("{} asks to reach {hosts} ({methods}): check that (`check: true`) and pass `confirm: true`", manifest.name),
-            ));
+            return Err(bad(cmd, format!("{} asks to {}: check that (`check: true`) and pass `confirm: true`", manifest.name, asks(&manifest))));
         }
     }
     out["replaced"] = json!(register(s, InstalledPlugin { manifest, path, source: None }, wasm));
     out["loaded"] = json!(true);
     Ok(out)
+}
+
+/// What the user approves before plugin `m` is installed, as `plugin.import` takes it back in
+/// `confirm`: its `permissions.network` when that is all, else `{network?, teamLibraries}` (links
+/// as they are shown, without their tokens). `None` when it needs no approval.
+pub fn approval(m: &Manifest) -> Option<Value> {
+    let p = &m.permissions;
+    match (&p.network, p.team_libraries.is_empty()) {
+        (None, true) => None,
+        (Some(net), true) => serde_json::to_value(net).ok(),
+        (net, false) => {
+            let teams: Vec<String> = p.team_libraries.iter().map(|l| crate::library_server::shown_path(l)).collect();
+            let mut v = json!({"teamLibraries": teams});
+            if let Some(net) = net {
+                v["network"] = serde_json::to_value(net).ok()?;
+            }
+            Some(v)
+        }
+    }
+}
+
+/// What plugin `m` asks to reach, for a refusal: "reach hosts (methods)", "enable team libraries …".
+fn asks(m: &Manifest) -> String {
+    let p = &m.permissions;
+    let mut parts = Vec::new();
+    if let Some(net) = &p.network {
+        parts.push(format!("reach {} ({})", net.allowed_domains.join(", "), net.methods.join(", ")));
+    }
+    if !p.team_libraries.is_empty() {
+        let shown: Vec<String> = p.team_libraries.iter().map(|l| crate::library_server::shown_path(l)).collect();
+        parts.push(format!("enable team libraries from {}", shown.join(", ")));
+    }
+    parts.join(" and ")
 }
 
 /// Install `entry` (its module `wasm` is kept in the session when it has no manifest file),
@@ -872,7 +944,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "plugin.import",
             "Import plugin from manifest…",
-            "{path (figcraft-plugin.json or its folder) | manifest (object or JSON text), wasm (base64), check? (true: only report what it asks for), confirm? (true, or the `permissions.network` shown: required when it asks for network access)} replaces a plugin with the same id",
+            "{path (figcraft-plugin.json or its folder) | manifest (object or JSON text), wasm (base64), check? (true: only report what it asks for), confirm? (true, or the `approval` that `check: true` reported: required when it asks for network access or team libraries)} replaces a plugin with the same id",
             false,
             import
         ),

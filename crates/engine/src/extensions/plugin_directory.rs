@@ -28,10 +28,12 @@ use crate::{EngineError, Result, Session, bad, spec};
 
 /// Why there's no plugin directory here (the browser build, sessions without the network).
 pub const NO_DIRECTORY: &str = "plugin directories on a server need the desktop app, figcraft-cli or the MCP server";
-/// Why a plugin that asks for network access isn't published to or installed from a directory.
-// shortcut: an entry can't carry the hosts (its postcard wire format), so the install confirmation
-// couldn't show them; allow such plugins once the directory protocol negotiates new fields.
-const NO_NETWORK: &str = "it asks for network access, which a plugin directory can't show yet: import it from its manifest instead";
+/// Why a plugin that asks for network access or team libraries isn't published to or installed
+/// from a directory.
+// shortcut: an entry can't carry the hosts or team libraries (its postcard wire format), so the
+// install confirmation couldn't show them; allow such plugins once the directory protocol
+// negotiates new fields.
+const NO_NETWORK: &str = "it asks for network access or team libraries, which a plugin directory can't show yet: import it from its manifest instead";
 /// Largest bundle downloaded or published (a server's own cap is at most this).
 pub const MAX_BUNDLE: usize = 32 << 20;
 /// The module's file name in an installed plugin's folder, and the folder its assets go in.
@@ -73,7 +75,7 @@ pub fn permissions_change(m: &Manifest, e: &PluginEntry) -> bool {
         || m.widget != e.widget
         || (e.api >= 4 && !m.permissions.save_file)
         || (e.api >= 8 && write && m.permissions.libraries.is_empty())
-        || m.permissions.network.is_some()
+        || m.permissions.needs_approval()
 }
 
 /// The updates found last that are still newer than what's installed from their directory.
@@ -227,7 +229,7 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return Err(fail("its manifest asks for commands the directory didn't show"));
     }
-    if manifest.permissions.network.is_some() {
+    if manifest.permissions.needs_approval() {
         return Err(fail(NO_NETWORK));
     }
     let source = address(&server);
@@ -392,7 +394,7 @@ fn publish(s: &mut Session, p: &Value) -> Result<Value> {
         (None, None) => return Err(bad(cmd, "pass `path` (a plugin folder or its figcraft-plugin.json) or `plugin` (an installed plugin's id)")),
     };
     // Checked here too, for a clear message before anything is sent.
-    if bundle.check().map_err(|e| bad(cmd, e))?.permissions.network.is_some() {
+    if bundle.check().map_err(|e| bad(cmd, e))?.permissions.needs_approval() {
         return Err(bad(cmd, NO_NETWORK));
     }
     let bytes = bundle.encode();
