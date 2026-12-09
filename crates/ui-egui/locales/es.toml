@@ -562,6 +562,9 @@ status = "draft — needs native review"
 "False" = "Falso"
 "Feb" = "feb"
 "Fetching from the server…" = "Obteniendo del servidor…"
+"Rate {n} stars" = { one = "Valorar con {n} estrella", many = "Valorar con {n} de estrellas", other = "Valorar con {n} estrellas" }
+"Rated {name} {n} stars" = { one = "{name} valorado con {n} estrella", many = "{name} valorado con {n} de estrellas", other = "{name} valorado con {n} estrellas" }
+"{average} ({n} ratings)" = { one = "{average} ({n} valoración)", many = "{average} ({n} de valoraciones)", other = "{average} ({n} valoraciones)" }
 "FigCraft couldn't open its window: {error}" = "FigCraft no pudo abrir su ventana: {error}"
 "FigCraft doesn't support every feature of these files yet. The notes list what was left out or changed in the imported copy; the original file is unchanged." = "FigCraft aún no admite todas las funciones de estos archivos. Las notas indican qué se omitió o cambió en la copia importada; el archivo original no se modifica."
 "File" = "Archivo"

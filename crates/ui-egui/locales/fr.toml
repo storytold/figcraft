@@ -524,6 +524,9 @@ status = "draft — needs native review"
 "False" = "Faux"
 "Feb" = "févr."
 "Fetching from the server…" = "Récupération depuis le serveur…"
+"Rate {n} stars" = { one = "Noter {n} étoile", many = "Noter {n} d’étoiles", other = "Noter {n} étoiles" }
+"Rated {name} {n} stars" = { one = "{name} noté {n} étoile", many = "{name} noté {n} d’étoiles", other = "{name} noté {n} étoiles" }
+"{average} ({n} ratings)" = { one = "{average} ({n} note)", many = "{average} ({n} de notes)", other = "{average} ({n} notes)" }
 "FigCraft couldn't open its window: {error}" = "FigCraft n’a pas pu ouvrir sa fenêtre : {error}"
 "FigCraft doesn't support every feature of these files yet. The notes list what was left out or changed in the imported copy; the original file is unchanged." = "FigCraft ne prend pas encore en charge toutes les fonctionnalités de ces fichiers. Les notes indiquent ce qui a été omis ou modifié dans la copie importée ; le fichier d’origine reste inchangé."
 "File" = "Fichier"
