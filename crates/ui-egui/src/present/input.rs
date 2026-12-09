@@ -408,9 +408,15 @@ fn widget_click(p: &mut Presenter, doc: &Document, root: NodeId, place: &Place, 
     }
     let Some(f) = figcraft_engine::widgets::field_at(doc, hit, at) else { return false };
     // The field already typed in keeps its typing; another one's value is handed on first.
+    // Behind values still to reach their widgets, it opens once they did: their redraw may replace
+    // the field's layer.
     if p.field_edit.as_ref().is_none_or(|e| e.layer != f) {
         p.end_field_edit();
-        p.field_edit = Some(super::FieldEdit::new(doc, f));
+        if p.widget_events.is_empty() {
+            p.field_edit = Some(super::FieldEdit::new(doc, f));
+        } else if let Some((w, field, nth)) = figcraft_engine::widgets::field_place(doc, f) {
+            p.widget_events.push(super::WidgetEvent::Edit(w, field, nth));
+        }
     }
     true
 }

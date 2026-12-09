@@ -235,9 +235,17 @@ fn a_widget_without_its_plugin_says_so_and_stays() {
 fn field_module() -> Vec<u8> {
     let look = json!({"root": {"type": "frame", "name": "Form", "layout": "vertical", "padding": 10, "fill": "#FFFFFF", "children": [
         {"type": "text", "name": "Name", "field": "name", "text": "", "placeholder": "Your name", "maxLength": 5, "singleLine": true, "size": 14, "width": 160},
-        {"type": "rectangle", "name": "Go", "target": "go", "width": 20, "height": 20, "fill": "#0D99FF"}]}})
-    .to_string();
-    // A field edit when the input holds `"fie` (the event's field), read as one little-endian i32.
+        {"type": "rectangle", "name": "Go", "target": "go", "width": 20, "height": 20, "fill": "#0D99FF"}]}});
+    form_module(&look, false)
+}
+
+/// A widget plugin drawing `look` when inserted or clicked, and after a field edit only when
+/// `redraws` (a redraw makes new layers).
+fn form_module(look: &Value, redraws: bool) -> Vec<u8> {
+    let look = look.to_string();
+    // A field edit, which draws nothing, when the input holds `"fie` (the event's field), read as
+    // one little-endian i32; bytes JSON never holds when every edit redraws.
+    let edits = if redraws { 0x7fff_ffff } else { 0x6569_6622 };
     let wat = format!(
         r#"(module
           (import "figcraft" "reply_read" (func $reply_read (param i32 i32) (result i32)))
@@ -248,13 +256,14 @@ fn field_module() -> Vec<u8> {
             (drop (call $reply_read (i32.const 20000) (local.get $n)))
             (block $done (loop $scan
               (br_if $done (i32.gt_s (i32.add (local.get $i) (i32.const 4)) (local.get $n)))
-              (if (i32.eq (i32.load (i32.add (i32.const 20000) (local.get $i))) (i32.const 0x65696622))
+              (if (i32.eq (i32.load (i32.add (i32.const 20000) (local.get $i))) (i32.const {}))
                 (then (return (i32.const 0))))
               (local.set $i (i32.add (local.get $i) (i32.const 1)))
               (br $scan)))
             (drop (call $render (i32.const 1000) (i32.const {})))
             (i32.const 0)))"#,
         look.replace('"', "\\\""),
+        edits,
         look.len()
     );
     wat::parse_str(&wat).unwrap()
@@ -262,19 +271,35 @@ fn field_module() -> Vec<u8> {
 
 /// Screen A (presented) holding the form widget; the widget and its field.
 fn field_setup() -> (Harness, NodeId, NodeId) {
+    let (u, w) = form_setup(field_module());
+    let field = u.app.session.doc().unwrap().node(w).unwrap().children[0];
+    (u, w, field)
+}
+
+/// Screen A (presented) holding a widget of plugin `module`; the widget.
+fn form_setup(module: Vec<u8>) -> (Harness, NodeId) {
     let mut s = Session::new();
     let manifest = json!({"id": "org.test.form", "name": "Form", "version": "1.0.0", "main": "w.wasm", "api": 10, "widget": true, "permissions": {"access": "read"}});
-    ex(&mut s, "plugin.import", json!({"manifest": manifest, "wasm": base64::engine::general_purpose::STANDARD.encode(field_module())}));
+    ex(&mut s, "plugin.import", json!({"manifest": manifest, "wasm": base64::engine::general_purpose::STANDARD.encode(module)}));
     let a = frame(&mut s, "A", 0.0);
     let w = id(&ex(&mut s, "widget.insert", json!({"plugin": "org.test.form", "x": 40, "y": 40})));
     ex(&mut s, "node.reparent", json!({"ids": [w], "parent": a}));
-    let field = s.doc().unwrap().node(w).unwrap().children[0];
-    // A fixed size, so the field has an area to click on even where no font lays its text out.
-    ex(&mut s, "node.set", json!({"id": field, "props": {"textAutoResize": "none", "width": 160, "height": 20}}));
+    // A fixed size, so each field has an area to click on even where no font lays its text out.
+    let fields: Vec<NodeId> = s.doc().unwrap().node(w).unwrap().children.iter().copied().filter(|c| figcraft_engine::widgets::field_of(s.doc().unwrap(), *c).is_some()).collect();
+    for field in fields {
+        ex(&mut s, "node.set", json!({"id": field, "props": {"textAutoResize": "none", "width": 160, "height": 20}}));
+    }
     let mut u = Harness::new(s);
     u.run("proto.present", json!({"start": a}));
     u.frames(2, Vec::new);
-    (u, w, field)
+    (u, w)
+}
+
+/// A click at `at` pressed and released in one frame, as a quick tap can arrive.
+fn tap(u: &mut Harness, at: egui::Pos2) {
+    let b = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+    u.frame(vec![Event::PointerMoved(at), b(true), b(false)]);
+    u.frames(2, Vec::new);
 }
 
 fn key(key: egui::Key) -> Vec<Event> {
@@ -352,6 +377,53 @@ fn a_click_on_the_widget_comes_after_the_typing_it_ends() {
     let at = on_screen(&u, go).center();
     click(&mut u, at);
     assert_eq!(state(u.app.ui.present.as_ref().unwrap().doc.as_ref().unwrap(), w), r#"{"name":"Ada"}"#);
+    assert_eq!((toast(&u), editing(&u)), (None, false));
+}
+
+#[test]
+fn a_tap_on_the_widget_in_one_frame_comes_after_the_typing_it_ends() {
+    let (mut u, w, field) = field_setup();
+    let at = on_screen(&u, field).center();
+    tap(&mut u, at);
+    assert!(editing(&u), "a tap opens the field");
+    u.frame(vec![Event::Text("Ada".into())]);
+    // Pressed and released in one frame, the tap on the square still hands the value on first.
+    let go = u.app.ui.present.as_ref().unwrap().doc.as_ref().unwrap().node(w).unwrap().children[1];
+    let at = on_screen(&u, go).center();
+    tap(&mut u, at);
+    assert_eq!(state(u.app.ui.present.as_ref().unwrap().doc.as_ref().unwrap(), w), r#"{"name":"Ada"}"#);
+    assert_eq!((toast(&u), editing(&u)), (None, false));
+}
+
+#[test]
+fn moving_to_another_field_of_a_widget_that_redraws_keeps_typing() {
+    // Two fields; the widget redraws after each edit, which replaces their layers.
+    let look = json!({"root": {"type": "frame", "name": "Form", "layout": "vertical", "padding": 10, "gap": 10, "fill": "#FFFFFF", "children": [
+        {"type": "text", "name": "Name", "field": "name", "text": "", "size": 14, "width": 160},
+        {"type": "text", "name": "City", "field": "city", "text": "", "maxLength": 3, "size": 14, "width": 160}]}});
+    let (mut u, w) = form_setup(form_module(&look, true));
+    let child = |u: &Harness, i: usize| u.app.ui.present.as_ref().unwrap().doc.as_ref().unwrap().node(w).unwrap().children[i];
+    let (name, city) = (child(&u, 0), child(&u, 1));
+    let at = on_screen(&u, name).center();
+    tap(&mut u, at);
+    u.frame(vec![Event::Text("Ada".into())]);
+    // A tap on the other field in one frame: the name reaches the plugin, which redraws, and the
+    // box opens on the city as it is now.
+    let at = on_screen(&u, city).center();
+    tap(&mut u, at);
+    let p = u.app.ui.present.as_ref().unwrap();
+    let new_city = child(&u, 1);
+    assert_ne!(new_city, city, "the redraw made new layers");
+    assert_eq!(p.field_edit.as_ref().map(|e| e.layer), Some(new_city), "typing goes on in the city");
+    assert!(crate::a11y::field_focused(&u.ctx), "the box has the keyboard");
+    // Its settings came with it: three characters at most.
+    u.frame(vec![Event::Text("Rome".into())]);
+    // A tap beside the widget ends it.
+    let at = on_screen(&u, w).max + egui::vec2(30.0, 30.0);
+    tap(&mut u, at);
+    let doc = u.app.ui.present.as_ref().unwrap().doc.as_ref().unwrap();
+    let saved: Value = serde_json::from_str(&state(doc, w)).unwrap();
+    assert_eq!((saved["name"].as_str(), saved["city"].as_str()), (Some("Ada"), Some("Rom")));
     assert_eq!((toast(&u), editing(&u)), (None, false));
 }
 

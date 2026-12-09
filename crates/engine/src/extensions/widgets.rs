@@ -111,6 +111,20 @@ fn field_layers(doc: &Document, w: NodeId, field: &str) -> Vec<NodeId> {
         .collect()
 }
 
+/// Where editable field `id` (a text layer) is in its widget: the widget, the field's name and
+/// which of the layers showing that field it is. It names the field across a redraw, which makes
+/// new layers.
+pub fn field_place(doc: &Document, id: NodeId) -> Option<(NodeId, String, usize)> {
+    let (w, field) = field_of(doc, id)?;
+    let nth = field_layers(doc, w, &field).iter().position(|l| *l == id)?;
+    Some((w, field, nth))
+}
+
+/// The text layer at `place` (see [`field_place`]) as widget `w` is now.
+pub fn field_layer(doc: &Document, (w, field, nth): (NodeId, &str, usize)) -> Option<NodeId> {
+    field_layers(doc, w, field).get(nth).copied().filter(|l| field_of(doc, *l).is_some())
+}
+
 /// The settings layers `layers` of one field take a value under: a single line when any of them is
 /// one and the shortest `maxLength` of them, so no layer gets a value its own settings refuse (a
 /// plugin can't describe a field whose layers differ, but a file can carry anything). The

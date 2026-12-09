@@ -101,6 +101,15 @@ impl Presenter {
             let done = match &ev {
                 super::WidgetEvent::Click(id, target) => figcraft_engine::widgets::click_on(s, doc, *id, target),
                 super::WidgetEvent::Text(layer, value) => figcraft_engine::widgets::set_text_on(s, doc, *layer, value),
+                super::WidgetEvent::Edit(w, field, nth) => {
+                    // The field as its widget is now: typing in what an earlier callback removed
+                    // starts nowhere.
+                    let shown = self.doc.as_ref();
+                    if let Some((d, layer)) = shown.and_then(|d| Some((d, figcraft_engine::widgets::field_layer(d, (*w, field, *nth))?))) {
+                        self.field_edit = Some(super::FieldEdit::new(d, layer));
+                    }
+                    continue;
+                }
             };
             match done {
                 Ok((d, _)) => {

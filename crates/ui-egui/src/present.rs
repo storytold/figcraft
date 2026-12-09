@@ -445,6 +445,10 @@ enum WidgetEvent {
     Click(NodeId, String),
     /// A value typed into a field: the field's text layer and the value.
     Text(NodeId, String),
+    /// Typing starts in a field once what came before it ran: the widget, the field's name and
+    /// which of its layers (see [`figcraft_engine::widgets::field_place`]), found again in the
+    /// widget as those callbacks redrew it.
+    Edit(NodeId, String, usize),
 }
 
 /// A widget's editable field typed in in the prototype: a text box over it, with the field's
@@ -478,8 +482,10 @@ impl FieldEdit {
 
 impl Presenter {
     /// End typing in a widget's field: its value, when it changed, goes to the plugin after
-    /// what happened before it and before what comes after.
+    /// what happened before it and before what comes after. Typing still waiting to start (see
+    /// [`WidgetEvent::Edit`]) ends unstarted.
     fn end_field_edit(&mut self) {
+        self.widget_events.retain(|e| !matches!(e, WidgetEvent::Edit(..)));
         if let Some(ended) = self.field_edit.take().and_then(FieldEdit::ended) {
             self.widget_events.push(ended);
         }
