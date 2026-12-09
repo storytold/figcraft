@@ -246,6 +246,8 @@ mod layers_wide_names_tests;
 #[cfg(test)]
 mod layout_grid_nested_tests;
 #[cfg(test)]
+mod layout_grid_opaque_tests;
+#[cfg(test)]
 mod layout_scroll_click_tests;
 #[cfg(test)]
 mod layout_settings_tests;

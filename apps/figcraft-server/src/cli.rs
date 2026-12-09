@@ -37,6 +37,7 @@ Usage:
   figcraft-server links revoke FILE LINK         revoke a link (whoever joined with it is disconnected)
   figcraft-server plugins [list]                 the plugin directory: every plugin and its versions
   figcraft-server plugins remove ID [--version V]  unpublish a plugin (every version, or one)
+  figcraft-server plugins clear-ratings ID       forget every rating of a plugin
   figcraft-server reports                        what people reported about files
   figcraft-server block-ip IP                    refuse an address (an IPv6 address: its /64) and drop its connections
   figcraft-server unblock-ip IP                  accept an address again
@@ -88,6 +89,7 @@ pub enum Command {
     Revoke { file: String, link: String },
     Plugins,
     RemovePlugin { id: String, version: Option<String> },
+    ClearRatings { id: String },
     Reports,
     Check,
     Healthcheck,
@@ -171,6 +173,7 @@ pub fn parse_env(args: &[String], var: impl Fn(&str) -> Option<String>) -> Resul
         ["links", "revoke", file, link] => Command::Revoke { file: file.to_string(), link: link.to_string() },
         ["plugins"] | ["plugins", "list"] => Command::Plugins,
         ["plugins", "remove", id] => Command::RemovePlugin { id: id.to_string(), version },
+        ["plugins", "clear-ratings", id] => Command::ClearRatings { id: id.to_string() },
         ["reports"] => Command::Reports,
         ["check"] => Command::Check,
         ["healthcheck"] => Command::Healthcheck,
@@ -268,12 +271,19 @@ pub fn run(cli: &Cli) -> Result<String, String> {
             AdminReply::Done => Ok(format!("Revoked link {link}: it no longer joins, and whoever was in the file with it was disconnected.\n")),
             other => unexpected(other),
         },
-        Command::Plugins => match directory(cfg, PluginReq::List { query: String::new() })? {
-            PluginReply::List(entries) => Ok(plugins_table(&entries)),
-            other => unexpected_plugins(other),
-        },
+        Command::Plugins => {
+            let reply = directory(cfg, PluginReq::List { query: String::new() })?;
+            match reply.clone().listing() {
+                Some((entries, _)) => Ok(plugins_table(&entries)),
+                None => unexpected_plugins(reply),
+            }
+        }
         Command::RemovePlugin { id, version } => match directory(cfg, PluginReq::Unpublish { id: id.clone(), version: version.clone() })? {
             PluginReply::Removed(versions) => Ok(format!("Unpublished {id} {}.\n", versions.join(", "))),
+            other => unexpected_plugins(other),
+        },
+        Command::ClearRatings { id } => match directory(cfg, PluginReq::ClearRatings { id: id.clone() })? {
+            PluginReply::RatingsCleared(n) => Ok(format!("Cleared {n} rating{} of {id}.\n", if n == 1 { "" } else { "s" })),
             other => unexpected_plugins(other),
         },
     }
@@ -290,7 +300,7 @@ fn unexpected_plugins(reply: PluginReply) -> Result<String, String> {
 /// data directory.
 fn directory(cfg: &Config, req: PluginReq) -> Result<PluginReply, String> {
     match Store::try_open(&cfg.data, cfg.store())? {
-        Some(mut store) => Ok(store.directory().handle(true, req)),
+        Some(mut store) => Ok(store.directory().handle(true, req).plain()),
         None => {
             let addr = running(&cfg.data)?;
             let key = std::fs::read_to_string(cfg.data.join(KEY)).map_err(|e| format!("can't read the server key: {e}"))?;
@@ -303,18 +313,24 @@ fn plugins_table(entries: &[PluginEntry]) -> String {
     if entries.is_empty() {
         return "No plugins yet (publish one with `figcraft-cli plugin publish FOLDER --server ws://host:port/?key=KEY`).\n".into();
     }
-    let mut out =
-        String::from("ID                                VERSIONS            NAME                  AUTHOR            ACCESS  SIZE       SHA-256\n");
+    let mut out = String::from(
+        "ID                                VERSIONS            NAME                  AUTHOR            ACCESS  SIZE       RATING      SHA-256\n",
+    );
     for e in entries {
+        let rating = match e.rating.and_then(|r| Some((r.average()?, r.count))) {
+            Some((average, count)) => format!("{average:.1} ({count})"),
+            None => "-".into(),
+        };
         let _ = writeln!(
             out,
-            "{:<32}  {:<18}  {:<20}  {:<16}  {:<6}  {:<9}  {}",
+            "{:<32}  {:<18}  {:<20}  {:<16}  {:<6}  {:<9}  {:<10}  {}",
             elide(&e.id, 32),
             elide(&e.versions.join(","), 18),
             elide(&e.name, 20),
             elide(&e.author, 16),
             e.access,
             size(e.bytes),
+            rating,
             e.sha256.get(..16).unwrap_or_default()
         );
     }

@@ -25,7 +25,7 @@ use figcraft_geom::{Affine, BezPath};
 use serde_json::{Value, json};
 
 use crate::cmd::edit::{roots, z_sorted};
-use crate::cmd::structure::{take_look, wrap_boolean};
+use crate::cmd::structure::{keep_images_in_place, take_look, wrap_boolean};
 use crate::params::{id_of, req_targets};
 use crate::{Result, Session, bad};
 
@@ -195,6 +195,7 @@ pub(crate) fn apply_each(s: &mut Session, cmd: &str, p: &Value, op: BoolOp) -> R
             let c = doc.get_mut(c)?;
             (c.bool_op, c.is_mask) = (None, false);
         }
+        keep_images_in_place(doc, g, item)?;
         groups.push(g);
     }
     if groups.is_empty() {

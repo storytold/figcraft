@@ -108,6 +108,8 @@ struct App {
     nightly_notice_pending: bool,
     /// When (app clock) the screens are looked up next.
     monitors_at: f64,
+    /// The pen's reader for the main window; `ui` hands its pressure to the canvas.
+    tablet: craft_tablet::egui::Tablet,
 }
 
 /// How often the screens are looked up, in frames drawn anyway (seconds).
@@ -195,6 +197,8 @@ impl eframe::App for App {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // First, so the pen's input is in the frame before anything reads or adds to it.
+        self.tablet.raw_input_hook(ctx, raw_input);
         // winit gives an undecorated window its caption back when it changes the window's flags
         // (maximize, restore, ...): take it off again before the frame is laid out (#1343).
         self.window_frame.run();
@@ -217,7 +221,13 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         figcraft_ui_egui::framework::before_ui(&ctx, &*frame);
-        services::parented(frame, || with_app(|fig| figcraft_ui_egui::windows::guard(fig, &ctx, |fig| fig.ui(ui))));
+        services::parented(frame, || {
+            with_app(|fig| {
+                // The pen's pressure from craft-tablet's adapter, through the seam the web shell uses.
+                fig.canvas.set_pen_pressure(craft_tablet::egui::pen_force(&ctx));
+                figcraft_ui_egui::windows::guard(fig, &ctx, |fig| fig.ui(ui))
+            })
+        });
         // This frame drew the queued interrupted-session notice: the interruption is now reported.
         if self.nightly_notice_pending {
             self.nightly_notice_pending = false;
@@ -450,7 +460,9 @@ fn main() -> eframe::Result {
     // The preferences first: a file named on the command line opens where it was left and goes to
     // the top of the recent files, and they hold the online files a recovered document may be one of.
     let recovery = recovery::Shared::default();
-    // A pen reaches the window only through XWayland while winit has no Wayland tablet input (#1180).
+    // A pen attached at start still opens the window through XWayland (#1180), where craft-tablet's
+    // XInput2 reader gives it pressure. craft-tablet's native Wayland reader runs only with
+    // `FIGCRAFT_NATIVE_WAYLAND=1` until it has been tried with a pen on GNOME and KDE.
     #[cfg(target_os = "linux")]
     let xwayland = xwayland_pen::opens_through_xwayland();
     #[cfg(not(target_os = "linux"))]
@@ -490,6 +502,11 @@ fn main() -> eframe::Result {
     *recovery::lock(&recovery) = copies;
     // Plugins installed from a server's plugin directory live with the user's settings.
     session.plugins.install_dir = services::config_dir().map(|d| d.join("Plugins"));
+    // Every window rates plugins as the installation's one rater id, kept with the preferences.
+    if let Some(dir) = services::config_dir() {
+        session.plugins.rater_store =
+            figcraft_engine::plugin_directory::SharedRater(Some(std::sync::Arc::new(move |mine: &str| services::keep_rater(&dir, mine))));
+    }
     // Invite links open this app (Windows registers per user at run time; installed builds by
     // default, never a build from source unless asked). Registering is the stable app's, so a
     // Nightly links nothing and never touches the registration.
@@ -679,6 +696,7 @@ fn main() -> eframe::Result {
             // (Fn+Ctrl+Arrow window tiling) and the live window list.
             #[cfg(target_os = "macos")]
             let native_menu = install_macos_menu(&cc.egui_ctx);
+            let tablet = craft_tablet::egui::Tablet::start(&cc.egui_ctx, cc.winit_window().cloned(), craft_tablet::egui::Options::new("figcraft"));
             Ok(Box::new(App {
                 queue,
                 control,
@@ -690,6 +708,7 @@ fn main() -> eframe::Result {
                 nightly_notice: exit_notice,
                 nightly_notice_pending,
                 monitors_at: 0.0,
+                tablet,
                 // The custom title bar's undecorated window must stay borderless, or its caption
                 // and border offset the content and the pointer on some Windows systems (#1343).
                 window_frame: window_frame::WindowFrame::new(custom_titlebar),

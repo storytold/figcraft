@@ -25,6 +25,33 @@ pub struct Track {
     /// by evaluation, playback and export.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub visible: bool,
+    /// The unit of a line height or letter spacing track's values: the unit the layer set them
+    /// in when the track was made. It keeps it, so the keys lay out the same however the layer's
+    /// own unit changes later. Other tracks ignore it.
+    #[serde(default, skip_serializing_if = "TextUnit::is_percent")]
+    pub unit: TextUnit,
+}
+
+/// The unit of a text track's values ([`Track::unit`]): % of the font size, or px.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TextUnit {
+    #[default]
+    Percent,
+    Pixels,
+}
+
+impl TextUnit {
+    pub fn is_percent(&self) -> bool {
+        *self == TextUnit::Percent
+    }
+
+    /// The suffix its values show with.
+    pub fn suffix(&self) -> &'static str {
+        match self {
+            TextUnit::Percent => "%",
+            TextUnit::Pixels => "px",
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -37,7 +64,7 @@ fn is_true(v: &bool) -> bool {
 
 impl Track {
     pub fn new(property: AnimProperty) -> Self {
-        Self { property, keys: Vec::new(), visible: true }
+        Self { property, keys: Vec::new(), visible: true, unit: TextUnit::Percent }
     }
 
     /// Sorts keys by time, dropping all but the last of keys sharing a time, and drops keys whose
@@ -340,6 +367,7 @@ mod tests {
                 Keyframe { time_ms: 700, value: AnimValue::Vec2(figcraft_geom::Vec2::ZERO), easing: Ease::Linear },
             ],
             visible: true,
+            unit: Default::default(),
         });
         m.tracks.push(Track::new(AnimProperty::Width));
         m.normalize();

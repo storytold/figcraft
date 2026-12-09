@@ -81,10 +81,21 @@ pub const PLUGIN_TEAM_LIBRARIES: &str = "plugin-team-libraries";
 /// server, which couldn't show the team libraries the plugin enables.
 pub const NO_PLUGIN_TEAM_LIBRARIES: &str = "this server's plugin directory can't show the team libraries a plugin enables";
 
+/// The word a client puts in its [`OpenPlugins::client_version`] (beside [`PLUGIN_TEAM_LIBRARIES`])
+/// when it reads plugin ratings: a server that keeps them opens its directory with
+/// [`PluginReply::ReadyWithRatings`], lists with [`PluginReply::ListWithRatings`] and takes
+/// [`PluginReq::Rate`] only from clients that say so.
+pub const PLUGIN_RATINGS: &str = "plugin-ratings";
+
+/// What a client answers itself, without sending it, to a [`PluginReq::Rate`] or
+/// [`PluginReq::ClearRatings`] when the server didn't open its directory with
+/// [`PluginReply::ReadyWithRatings`]: an older server, which keeps no ratings.
+pub const NO_PLUGIN_RATINGS: &str = "this server's plugin directory doesn't keep ratings";
+
 /// The `client_version` this build announces: its version, then what it reads beyond the protocol.
 pub fn client_version() -> String {
     format!(
-        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {PLUGIN_HOSTS} {PLUGIN_TEAM_LIBRARIES}",
+        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {PLUGIN_HOSTS} {PLUGIN_TEAM_LIBRARIES} {PLUGIN_RATINGS}",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -149,17 +160,25 @@ pub enum PluginReads {
     Hosts,
     /// Its hosts and the team libraries it enables ([`PLUGIN_TEAM_LIBRARIES`]).
     TeamLibraries,
+    /// All of that and the plugins' ratings ([`PLUGIN_RATINGS`] beside [`PLUGIN_TEAM_LIBRARIES`]).
+    Ratings,
 }
 
 /// What a client whose [`OpenPlugins::client_version`] is `client_version` reads of an entry.
 pub fn plugin_reads(client_version: &str) -> PluginReads {
     if announces(client_version, PLUGIN_TEAM_LIBRARIES) {
-        PluginReads::TeamLibraries
+        if announces(client_version, PLUGIN_RATINGS) { PluginReads::Ratings } else { PluginReads::TeamLibraries }
     } else if reads_plugin_hosts(client_version) {
         PluginReads::Hosts
     } else {
         PluginReads::Plain
     }
+}
+
+/// An [`OpenPlugins::client_version`] that announces [`PLUGIN_RATINGS`] (and
+/// [`PLUGIN_TEAM_LIBRARIES`], which the replies carrying ratings carry too).
+pub fn reads_plugin_ratings(client_version: &str) -> bool {
+    plugin_reads(client_version) == PluginReads::Ratings
 }
 
 /// A [`Hello::client_version`] that announces [`LIBRARY_NOTICES`].
@@ -955,6 +974,26 @@ pub struct PluginEntry {
     /// clients before [`PLUGIN_TEAM_LIBRARIES`] encode an entry.
     #[serde(rename = "teamLibraries")]
     pub team_libraries: Vec<crate::address::TeamLibrary>,
+    /// In listings from a server that keeps ratings: its ratings (`None` from an older server).
+    /// Never encoded with the entry: [`PluginReply::ListWithRatings`] carries it beside it.
+    #[serde(skip)]
+    pub rating: Option<PluginRating>,
+}
+
+/// A plugin's ratings in a directory: how many raters rated it and their stars together (each
+/// rated 1–5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PluginRating {
+    pub count: u64,
+    pub stars: u64,
+}
+
+impl PluginRating {
+    /// The average stars, when someone rated it.
+    pub fn average(&self) -> Option<f64> {
+        (self.count > 0).then(|| self.stars as f64 / self.count as f64)
+    }
 }
 
 /// A serde adapter (`serde(with)`) that encodes a [`PluginEntry`] as an older plugin reply does:
@@ -1075,15 +1114,28 @@ pub enum PluginReq {
     /// which lists the plugin with its team libraries and hosts; a client answers itself
     /// [`NO_PLUGIN_TEAM_LIBRARIES`] otherwise. Needs the key.
     PublishWithTeamLibraries { bundle: Vec<u8> },
+    /// Rate plugin `id` 1–5 `stars` as `rater` (a random id the app keeps; a later rating from it
+    /// replaces its earlier one). Sent only to a server that opened with
+    /// [`PluginReply::ReadyWithRatings`]; a client answers itself [`NO_PLUGIN_RATINGS`] otherwise.
+    Rate { id: String, rater: String, stars: u8 },
+    /// Forget every rating of plugin `id` (moderation). Needs the key; sent as [`Rate`](Self::Rate).
+    ClearRatings { id: String },
 }
 
 impl PluginReq {
+    /// The request needs a server that keeps ratings ([`PLUGIN_RATINGS`]).
+    pub fn needs_ratings(&self) -> bool {
+        matches!(self, PluginReq::Rate { .. } | PluginReq::ClearRatings { .. })
+    }
+
     /// Why this request isn't sent to a directory that lists `lists` of an entry, if it isn't: a
-    /// publish whose plugin it couldn't show as it is (the client answers it itself).
+    /// publish whose plugin it couldn't show as it is, or a rating for a directory that keeps none
+    /// (the client answers it itself).
     pub fn unshown_by(&self, lists: PluginReads) -> Option<&'static str> {
         match self {
             PluginReq::PublishWithHosts { .. } if lists < PluginReads::Hosts => Some(NO_PLUGIN_HOSTS),
             PluginReq::PublishWithTeamLibraries { .. } if lists < PluginReads::TeamLibraries => Some(NO_PLUGIN_TEAM_LIBRARIES),
+            _ if self.needs_ratings() && lists < PluginReads::Ratings => Some(NO_PLUGIN_RATINGS),
             _ => None,
         }
     }
@@ -1137,35 +1189,57 @@ pub enum PluginReply {
         bundle: Vec<u8>,
     },
     PublishedWithTeamLibraries(PluginEntry),
+    // Newer, sent only to clients announcing [`PLUGIN_RATINGS`] (see [`PluginReply::for_client`]).
+    /// [`ReadyWithTeamLibraries`](Self::ReadyWithTeamLibraries), from a server that keeps ratings too.
+    ReadyWithRatings {
+        publisher: bool,
+    },
+    /// [`ListWithTeamLibraries`](Self::ListWithTeamLibraries) with each plugin's ratings.
+    ListWithRatings(Vec<(PluginEntry, PluginRating)>),
+    /// Rated: the plugin's ratings now.
+    Rated(PluginRating),
+    /// The ratings cleared: how many there were.
+    RatingsCleared(u64),
 }
 
 impl PluginReply {
     /// The reply as a server sends it to a client that reads `reads` of an entry: the older
-    /// replies leave out what that client can't read.
+    /// replies leave out what that client can't read (the ratings too).
     pub fn for_client(self, reads: PluginReads) -> Self {
         let publisher = match self {
-            PluginReply::Ready { publisher } | PluginReply::ReadyWithHosts { publisher } | PluginReply::ReadyWithTeamLibraries { publisher } => {
-                Some(publisher)
-            }
+            PluginReply::Ready { publisher }
+            | PluginReply::ReadyWithHosts { publisher }
+            | PluginReply::ReadyWithTeamLibraries { publisher }
+            | PluginReply::ReadyWithRatings { publisher } => Some(publisher),
             _ => None,
         };
-        match (reads, publisher, self.plain()) {
+        let reply = match self.plain() {
+            PluginReply::ListWithRatings(rated) if reads < PluginReads::Ratings => PluginReply::List(rated.into_iter().map(|(e, _)| e).collect()),
+            other => other,
+        };
+        match (reads, publisher, reply) {
             (PluginReads::Plain, Some(publisher), _) => PluginReply::Ready { publisher },
             (PluginReads::Hosts, Some(publisher), _) => PluginReply::ReadyWithHosts { publisher },
             (PluginReads::TeamLibraries, Some(publisher), _) => PluginReply::ReadyWithTeamLibraries { publisher },
+            (PluginReads::Ratings, Some(publisher), _) => PluginReply::ReadyWithRatings { publisher },
             (PluginReads::Hosts, None, PluginReply::List(entries)) => PluginReply::ListWithHosts(entries),
             (PluginReads::Hosts, None, PluginReply::Bundle { entry, bundle }) => PluginReply::BundleWithHosts { entry, bundle },
             (PluginReads::Hosts, None, PluginReply::Published(entry)) => PluginReply::PublishedWithHosts(entry),
-            (PluginReads::TeamLibraries, None, PluginReply::List(entries)) => PluginReply::ListWithTeamLibraries(entries),
-            (PluginReads::TeamLibraries, None, PluginReply::Bundle { entry, bundle }) => PluginReply::BundleWithTeamLibraries { entry, bundle },
-            (PluginReads::TeamLibraries, None, PluginReply::Published(entry)) => PluginReply::PublishedWithTeamLibraries(entry),
+            (PluginReads::TeamLibraries | PluginReads::Ratings, None, PluginReply::List(entries)) => PluginReply::ListWithTeamLibraries(entries),
+            (PluginReads::TeamLibraries | PluginReads::Ratings, None, PluginReply::Bundle { entry, bundle }) => {
+                PluginReply::BundleWithTeamLibraries { entry, bundle }
+            }
+            (PluginReads::TeamLibraries | PluginReads::Ratings, None, PluginReply::Published(entry)) => {
+                PluginReply::PublishedWithTeamLibraries(entry)
+            }
             (_, _, other) => other,
         }
     }
 
     /// The reply as a client handles it: the `…WithHosts` and `…WithTeamLibraries` answers as the
-    /// older ones, their entries keeping what they carry (`ReadyWithHosts` and
-    /// `ReadyWithTeamLibraries` stay: they say what the server lists).
+    /// older ones, their entries keeping what they carry (`ReadyWithHosts`,
+    /// `ReadyWithTeamLibraries`, `ReadyWithRatings` and `ListWithRatings` stay: they say what the
+    /// server lists and keeps; read a listing with [`listing`](Self::listing)).
     pub fn plain(self) -> Self {
         match self {
             PluginReply::ListWithHosts(entries) | PluginReply::ListWithTeamLibraries(entries) => PluginReply::List(entries),
@@ -1184,6 +1258,26 @@ impl PluginReply {
             PluginReply::Ready { .. } => Some(PluginReads::Plain),
             PluginReply::ReadyWithHosts { .. } => Some(PluginReads::Hosts),
             PluginReply::ReadyWithTeamLibraries { .. } => Some(PluginReads::TeamLibraries),
+            PluginReply::ReadyWithRatings { .. } => Some(PluginReads::Ratings),
+            _ => None,
+        }
+    }
+
+    /// A listing's entries, each carrying its ratings ([`PluginEntry::rating`]) when the server
+    /// keeps them, and whether it does (also when it lists nothing); `None` for other replies.
+    pub fn listing(self) -> Option<(Vec<PluginEntry>, bool)> {
+        match self.plain() {
+            PluginReply::List(entries) => Some((entries, false)),
+            PluginReply::ListWithRatings(rated) => Some((
+                rated
+                    .into_iter()
+                    .map(|(mut e, r)| {
+                        e.rating = Some(r);
+                        e
+                    })
+                    .collect(),
+                true,
+            )),
             _ => None,
         }
     }

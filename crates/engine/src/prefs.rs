@@ -98,6 +98,10 @@ pub struct Prefs {
     /// The plugin directory browsed last (`ws://host:port/`, never with a key).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plugin_directory: Option<String>,
+    /// The random id this app rates plugins in directories as (`plugin.directory.rate`): one
+    /// rating per plugin from it, a later one replacing the earlier. Made at the first rating.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugin_rater: Option<String>,
     /// The server files are shared through online (Share ▸ Online, join codes; Publish to server
     /// suggests it too): `wss://host/`, never with a key. [`live::DEFAULT_SERVER`] unless the user
     /// chose another; empty: online sharing is off (saved as empty, so it stays off).
@@ -269,6 +273,7 @@ impl Default for Prefs {
             plugins: Vec::new(),
             plugin_settings: BTreeMap::new(),
             plugin_directory: None,
+            plugin_rater: None,
             publish_server: live::DEFAULT_SERVER.into(),
             recent_files: Vec::new(),
             forgotten_recents: Vec::new(),

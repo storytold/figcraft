@@ -164,7 +164,8 @@ pub fn plugins(server: &Endpoint, key: &str, req: PluginReq, limits: &NetLimits,
         ServerMsg::Plugins(r) => Some(*r),
         _ => None,
     };
-    let client_version = format!("{} {} {}", env!("CARGO_PKG_VERSION"), message::PLUGIN_HOSTS, message::PLUGIN_TEAM_LIBRARIES);
+    let client_version =
+        format!("{} {} {} {}", env!("CARGO_PKG_VERSION"), message::PLUGIN_HOSTS, message::PLUGIN_TEAM_LIBRARIES, message::PLUGIN_RATINGS);
     let open = OpenPlugins { protocol: PROTOCOL, key: key.to_string(), client_version };
     let mut ws = connect(server, limits, timeout)?;
     send(&mut ws, &ClientMsg::OpenPlugins(open))?;
@@ -177,7 +178,7 @@ pub fn plugins(server: &Endpoint, key: &str, req: PluginReq, limits: &NetLimits,
         Err(e) => return Err(directory_error(server, e)),
     };
     // A plugin that reads from the web or enables team libraries isn't published where those
-    // couldn't be shown.
+    // couldn't be shown, and an older server can't read a rating.
     if let Some(why) = req.unshown_by(lists) {
         close(ws);
         return Ok(PluginReply::Failed { reason: why.into() });

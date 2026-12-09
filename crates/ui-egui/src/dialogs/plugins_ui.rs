@@ -5,14 +5,14 @@
 //! engine's `plugin.*`, `plugin.directory.*` and `widget.*` commands.
 
 use egui::{Align2, Context, Id, RichText, Ui};
-use figcraft_engine::plugin_directory::{PluginEntry, installed_version, newer_version, pending_updates, team_libraries_change};
+use figcraft_engine::plugin_directory::{PluginEntry, PluginRating, installed_version, newer_version, pending_updates, team_libraries_change};
 use figcraft_engine::plugins::{Access, InstalledPlugin, OpenPanel, Param, ParamKind, Placement};
 use serde_json::{Map, Value, json};
 
 use crate::FigApp;
 use crate::colorpicker::PickerTarget;
 use crate::dialogs::{floating, tab_strip, window};
-use crate::i18n::{tr, trf};
+use crate::i18n::{tr, trf, trn};
 use crate::theme::{Tokens, regular, semibold};
 use crate::widgets::plugin_tile::{TILE, plugin_tile};
 use crate::widgets::{self, FieldEdit, Lead};
@@ -65,6 +65,8 @@ pub struct PluginsWindow {
     /// A manifest picked to import whose network access the user hasn't approved yet (checked, not
     /// installed).
     pub import: Option<InstalledPlugin>,
+    /// The Browse row whose stars to rate it with are shown (a plugin id).
+    pub rating: Option<String>,
 }
 
 /// Width of the plugin windows' fields.
@@ -422,12 +424,21 @@ enum Manage {
     Update(String),
     /// Stop waiting for the directory's listing.
     StopBrowsing,
+    /// Show or hide the stars to rate a plugin with.
+    ShowRating(String),
+    /// Rate a plugin this many stars in the directory listed when the star was picked.
+    Rate {
+        id: String,
+        stars: u8,
+        server: String,
+    },
 }
 
 /// The directory requests the window sends without waiting (the server answers later).
 const LIST: &str = "plugin.directory.list";
 const INSTALL: &str = "plugin.directory.install";
 const UPDATES: &str = "plugin.directory.updates";
+const RATE: &str = "plugin.directory.rate";
 
 /// How often the directories installed plugins came from are checked for newer versions (seconds).
 pub(crate) const UPDATE_CHECK_SECS: f64 = 60.0 * 60.0;
@@ -528,6 +539,16 @@ fn manage_window(app: &mut FigApp, ctx: &Context) {
         }
         Some(Manage::Update(id)) => update(app, ctx, &id),
         Some(Manage::StopBrowsing) => app.cancel_background(LIST),
+        Some(Manage::ShowRating(id)) => {
+            let m = &mut app.ui.plugins_manage;
+            m.rating = if m.rating.as_deref() == Some(id.as_str()) { None } else { Some(id) };
+        }
+        Some(Manage::Rate { id, stars, server }) => {
+            app.ui.plugins_manage.rating = None;
+            // The directory is named, not left to "the one browsed last": browsing another while
+            // the rating is on its way must not send it there.
+            app.run_background(ctx, RATE, json!({"plugin": id, "stars": stars, "server": server}), Box::new(rated));
+        }
         None => {}
     }
     if !open {
@@ -535,6 +556,7 @@ fn manage_window(app: &mut FigApp, ctx: &Context) {
         app.cancel_background(LIST);
         app.cancel_background(INSTALL);
         app.ui.plugins_manage.confirm = None;
+        app.ui.plugins_manage.rating = None;
     }
     if app.ui.plugins_manage.confirm.is_some() {
         confirm_window(app, ctx, &t);
@@ -637,18 +659,40 @@ fn browse_tab(app: &mut FigApp, ui: &mut Ui, t: &Tokens) -> Option<Manage> {
     if shown.is_empty() {
         widgets::label(ui, &trf("No plugins on {server}.", &[("server", &listing.server)]), t.text_secondary);
     }
+    if !listing.ratings() {
+        widgets::label(ui, tr("Ratings aren't available: this server is older than this app."), t.text_secondary);
+        ui.add_space(8.0);
+    }
     // One install at a time: the rows wait for it.
     let installing = app.session.waiting_for(INSTALL);
+    let rating_now = app.session.waiting_for(RATE);
     egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
         for (i, e) in shown.iter().enumerate() {
             if i > 0 {
                 ui.add_space(10.0);
             }
+            // An installed plugin is rated in the directory it came from: this one, here.
+            let rateable =
+                app.session.prefs.plugins.iter().any(|p| p.manifest.id == e.id && p.source.as_deref().is_none_or(|src| src == listing.server));
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.set_width(ROW_TEXT_W);
                     ui.label(RichText::new(&e.name).font(semibold(12.0)).color(t.text));
                     widgets::label(ui, &entry_summary(e), t.text_secondary);
+                    if let Some(r) = e.rating {
+                        ui.horizontal(|ui| {
+                            rating_stars(ui, t, &r);
+                            if rateable && widgets::button(ui, tr("Rate"), false, !rating_now).clicked() {
+                                asked = Some(Manage::ShowRating(e.id.clone()));
+                            }
+                        });
+                        if rateable
+                            && app.ui.plugins_manage.rating.as_deref() == Some(e.id.as_str())
+                            && let Some(stars) = star_picker(ui, t)
+                        {
+                            asked = Some(Manage::Rate { id: e.id.clone(), stars, server: listing.server.clone() });
+                        }
+                    }
                     if !e.description.is_empty() {
                         ui.add(egui::Label::new(RichText::new(&e.description).font(regular(11.0)).color(t.text)).wrap());
                     }
@@ -667,6 +711,89 @@ fn browse_tab(app: &mut FigApp, ui: &mut Ui, t: &Tokens) -> Option<Manage> {
         }
     });
     asked
+}
+
+/// A plugin was rated: say so (the listing shows its ratings now).
+fn rated(app: &mut FigApp, _: &Context, v: Value) {
+    let id = v["plugin"].as_str().unwrap_or_default();
+    let name = app.session.prefs.plugins.iter().find(|p| p.manifest.id == id).map_or(id, |p| p.manifest.name.as_str()).to_string();
+    let stars = v["stars"].as_u64().unwrap_or_default() as usize;
+    app.toast(trn("Rated {name} {n} stars", stars, &[("name", &name)]));
+}
+
+/// Side of a star in a plugin's ratings, and of the stars to rate it with.
+const STAR: f32 = 12.0;
+const PICK_STAR: f32 = 18.0;
+
+/// A five-pointed star filling `rect`: filled, or outlined.
+fn paint_star(painter: &egui::Painter, rect: egui::Rect, filled: bool, color: egui::Color32) {
+    let (c, outer) = (rect.center() + egui::vec2(0.0, rect.height() * 0.04), rect.width().min(rect.height()) * 0.5);
+    let points: Vec<egui::Pos2> = (0..10)
+        .map(|i| {
+            let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * i as f32 / 5.0;
+            let r = if i % 2 == 0 { outer } else { outer * 0.45 };
+            c + egui::vec2(a.cos(), a.sin()) * r
+        })
+        .collect();
+    if filled {
+        // A star isn't convex: a fan of triangles from its centre fills it.
+        let mut mesh = egui::Mesh::default();
+        mesh.colored_vertex(c, color);
+        for p in &points {
+            mesh.colored_vertex(*p, color);
+        }
+        for i in 0..10u32 {
+            mesh.add_triangle(0, 1 + i, 1 + (i + 1) % 10);
+        }
+        painter.add(egui::Shape::mesh(mesh));
+    } else {
+        painter.add(egui::Shape::closed_line(points, egui::Stroke::new(1.0, color)));
+    }
+}
+
+/// A plugin's ratings in its Browse row: five stars filled to its average (rounded), then the
+/// average and how many rated it, or that nobody has yet.
+fn rating_stars(ui: &mut Ui, t: &Tokens, r: &PluginRating) {
+    let Some(average) = r.average() else {
+        widgets::label(ui, tr("No ratings yet"), t.text_secondary);
+        return;
+    };
+    let full = average.round() as usize;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(STAR * 5.0 + 4.0 * 2.0, STAR), egui::Sense::hover());
+    for i in 0..5 {
+        let star = egui::Rect::from_min_size(rect.min + egui::vec2(i as f32 * (STAR + 2.0), 0.0), egui::Vec2::splat(STAR));
+        paint_star(ui.painter(), star, i < full, if i < full { t.text } else { t.text_secondary });
+    }
+    let average = format!("{average:.1}");
+    let said = trf("Rated {average} out of 5", &[("average", &average)]);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, said.clone()));
+    let count = usize::try_from(r.count).unwrap_or(usize::MAX);
+    widgets::label(ui, &trn("{average} ({n} ratings)", count, &[("average", &average)]), t.text_secondary);
+}
+
+/// The stars to rate a plugin with, filled up to the one hovered; the stars clicked.
+fn star_picker(ui: &mut Ui, t: &Tokens) -> Option<u8> {
+    let mut picked = None;
+    ui.horizontal(|ui| {
+        widgets::label(ui, tr("Your rating:"), t.text_secondary);
+        let rects: Vec<(egui::Rect, egui::Response)> = (1..=5usize)
+            .map(|n| {
+                let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(PICK_STAR), egui::Sense::click());
+                let label = trn("Rate {n} stars", n, &[]);
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label.clone()));
+                (rect, resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(label))
+            })
+            .collect();
+        let hovered = rects.iter().rposition(|(_, r)| r.hovered()).map(|i| i + 1);
+        for (i, (rect, resp)) in rects.iter().enumerate() {
+            let on = hovered.is_some_and(|h| i < h);
+            paint_star(ui.painter(), *rect, on, if on { t.text } else { t.text_secondary });
+            if resp.clicked() {
+                picked = Some(i as u8 + 1);
+            }
+        }
+    });
+    picked
 }
 
 /// "1.2.0 · by Ada · 54 KB · can edit the document · reads from the web: api.example.org" under a

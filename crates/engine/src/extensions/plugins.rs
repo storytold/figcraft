@@ -64,6 +64,9 @@ pub struct Runtime {
     /// Plugins installed or replaced this session: what was drawn from a plugin's files (its icon)
     /// is drawn again when it changes.
     pub installs: u64,
+    /// Where the installation's plugin rater id is kept across the app's windows (the desktop app
+    /// sets it; see [`crate::plugin_directory::RaterStore`]).
+    pub rater_store: crate::plugin_directory::SharedRater,
 }
 
 impl Runtime {

@@ -10,6 +10,7 @@ use crate::message::{
     Peer, PluginEntry, PluginReads, PluginReply, PluginReq, Presence, Processed, ReportInfo, Resume, ServerMsg, Signal, Usage, WIRE_VERSION,
     WeekActions, client_version, decode, decode_json, encode, encode_json, plugin_reads, reads_plugin_hosts,
 };
+use crate::message::{NO_PLUGIN_RATINGS, PLUGIN_RATINGS, PluginRating, reads_plugin_ratings};
 use crate::sim::Rng;
 use crate::{Error, Replica, diff};
 
@@ -77,7 +78,7 @@ fn plugin_entries_carry_their_team_libraries_only_in_the_newest_answers() {
     assert_eq!(PluginReply::ReadyWithTeamLibraries { publisher: false }.for_client(PluginReads::Plain), PluginReply::Ready { publisher: false });
     assert_eq!(PluginReply::PublishedWithTeamLibraries(entry.clone()).for_client(PluginReads::Hosts), PluginReply::PublishedWithHosts(entry));
     // What a client announces, and what an opening says the server lists.
-    assert_eq!(plugin_reads(&client_version()), PluginReads::TeamLibraries);
+    assert_eq!(plugin_reads("0.21.0 plugin-hosts plugin-team-libraries"), PluginReads::TeamLibraries);
     assert_eq!(plugin_reads("0.20.0 plugin-hosts"), PluginReads::Hosts);
     assert_eq!(plugin_reads("0.19.0"), PluginReads::Plain);
     assert_eq!(PluginReply::ReadyWithHosts { publisher: true }.lists(), Some(PluginReads::Hosts));
@@ -87,6 +88,47 @@ fn plugin_entries_carry_their_team_libraries_only_in_the_newest_answers() {
     assert_eq!(publish.unshown_by(PluginReads::Hosts), Some(NO_PLUGIN_TEAM_LIBRARIES));
     assert_eq!(publish.unshown_by(PluginReads::TeamLibraries), None);
     assert_eq!(PluginReq::PublishWithHosts { bundle: vec![1] }.unshown_by(PluginReads::Plain), Some(NO_PLUGIN_HOSTS));
+}
+
+/// Ratings go only to clients that read them: older ones get the listing they read, without them,
+/// and a client reads a rated listing as entries carrying their ratings, and whether the server
+/// keeps them even when it lists nothing.
+#[test]
+fn plugin_ratings_go_only_to_clients_that_read_them() {
+    let entry = PluginEntry { id: "org.example.tiny".into(), version: "1.0.0".into(), ..PluginEntry::default() };
+    let rating = PluginRating { count: 2, stars: 7 };
+    let rated = PluginReply::ListWithRatings(vec![(entry.clone(), rating)]);
+    assert_eq!(rated.clone().for_client(PluginReads::Ratings), rated);
+    assert_eq!(rated.clone().for_client(PluginReads::TeamLibraries), PluginReply::ListWithTeamLibraries(vec![entry.clone()]));
+    assert_eq!(rated.clone().for_client(PluginReads::Hosts), PluginReply::ListWithHosts(vec![entry.clone()]));
+    assert_eq!(rated.clone().for_client(PluginReads::Plain), PluginReply::List(vec![entry.clone()]));
+    assert_eq!(PluginReply::Ready { publisher: false }.for_client(PluginReads::Ratings), PluginReply::ReadyWithRatings { publisher: false });
+    assert_eq!(PluginReply::ReadyWithRatings { publisher: true }.for_client(PluginReads::Hosts), PluginReply::ReadyWithHosts { publisher: true });
+    assert_eq!(PluginReply::ReadyWithRatings { publisher: true }.lists(), Some(PluginReads::Ratings));
+    let back = match decode::<ServerMsg>(&encode(&ServerMsg::Plugins(Box::new(rated))).unwrap(), 1 << 20).unwrap() {
+        ServerMsg::Plugins(r) => r.listing(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(back, Some((vec![PluginEntry { rating: Some(rating), ..entry.clone() }], true)));
+    // Whether the server keeps ratings doesn't hang on its entries: an empty listing says so too.
+    assert_eq!(PluginReply::ListWithRatings(Vec::new()).listing(), Some((Vec::new(), true)));
+    assert_eq!(PluginReply::ListWithHosts(Vec::new()).listing(), Some((Vec::new(), false)));
+    assert_eq!(PluginReply::List(vec![entry.clone()]).listing(), Some((vec![entry], false)));
+    assert_eq!(PluginReply::Removed(Vec::new()).listing(), None);
+    assert_eq!(rating.average(), Some(3.5));
+    assert_eq!(PluginRating::default().average(), None);
+    assert_eq!(plugin_reads(&client_version()), PluginReads::Ratings);
+    assert!(
+        reads_plugin_ratings(&client_version()) && !reads_plugin_ratings(&format!("0.20.0 plugin-hosts {PLUGIN_RATINGS}")),
+        "only beside the team libraries"
+    );
+    let rate = PluginReq::Rate { id: String::new(), rater: String::new(), stars: 1 };
+    assert!(rate.needs_ratings());
+    assert!(!PluginReq::List { query: String::new() }.needs_ratings());
+    // A rating for a directory that keeps none isn't sent there.
+    assert_eq!(rate.unshown_by(PluginReads::TeamLibraries), Some(NO_PLUGIN_RATINGS));
+    assert_eq!(PluginReq::ClearRatings { id: String::new() }.unshown_by(PluginReads::Hosts), Some(NO_PLUGIN_RATINGS));
+    assert_eq!(rate.unshown_by(PluginReads::Ratings), None);
 }
 
 #[test]
