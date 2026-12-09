@@ -192,6 +192,60 @@ fn plus_darker_in_a_group_with_a_background_blur_matches_the_png() {
 }
 
 #[test]
+fn a_blurring_plus_darker_layer_in_a_translucent_group_matches_the_png() {
+    // The pane's background blur reads the stripes under the group, not only the group's yellow.
+    let (mut d, f, g, pane) = scene(true);
+    d.get_mut(g.unwrap()).unwrap().opacity = 0.5;
+    let back = d.node(g.unwrap()).unwrap().children[0];
+    d.get_mut(back).unwrap().fills[0].opacity = 0.5;
+    let n = d.get_mut(pane).unwrap();
+    n.fills[0].opacity = 0.6;
+    n.effects = vec![Effect { kind: EffectKind::BackgroundBlur(Blur::uniform(8.0)), visible: true }];
+    let (normal, _) = pdf_vs_png(&d, f);
+    d.get_mut(pane).unwrap().blend = BlendMode::PlusDarker;
+    let (diff, _) = pdf_vs_png(&d, f);
+    assert!(diff <= 3, "{diff} (normal: {normal})");
+}
+
+#[test]
+fn plus_darker_over_a_blurring_layer_in_a_translucent_group_matches_the_png() {
+    // A half-clear blurring panel under the pane in the group: what the pane blends with is the
+    // panel's blur of the stripes under the group.
+    let (mut d, f, g, pane) = scene(true);
+    let g = g.unwrap();
+    d.get_mut(g).unwrap().opacity = 0.5;
+    let back = d.node(g).unwrap().children[0];
+    let b = d.get_mut(back).unwrap();
+    b.fills[0].opacity = 0.5;
+    b.effects = vec![Effect { kind: EffectKind::BackgroundBlur(Blur::uniform(8.0)), visible: true }];
+    let (normal, _) = pdf_vs_png(&d, f);
+    d.get_mut(pane).unwrap().blend = BlendMode::PlusDarker;
+    let (diff, _) = pdf_vs_png(&d, f);
+    assert!(diff <= 3, "{diff} (normal: {normal})");
+}
+
+#[test]
+fn plus_darker_over_a_blurring_layer_under_a_mask_matches_the_png() {
+    // The mask's layers: a half-clear blurring panel and the pane over it.
+    let (mut d, f, _, pane) = scene(false);
+    let mask = d.create(f, NodeKind::Rectangle, "Mask", 70.0, 30.0, 140.0, 100.0).unwrap();
+    solid(&mut d, mask, "000000");
+    d.get_mut(mask).unwrap().is_mask = true;
+    let back = d.create(f, NodeKind::Rectangle, "Back", 60.0, 30.0, 160.0, 100.0).unwrap();
+    solid(&mut d, back, "F0C040");
+    let b = d.get_mut(back).unwrap();
+    b.fills[0].opacity = 0.5;
+    b.effects = vec![Effect { kind: EffectKind::BackgroundBlur(Blur::uniform(8.0)), visible: true }];
+    let kids = &mut d.get_mut(f).unwrap().children;
+    kids.retain(|c| *c != pane);
+    kids.push(pane);
+    let (normal, _) = pdf_vs_png(&d, f);
+    d.get_mut(pane).unwrap().blend = BlendMode::PlusDarker;
+    let (diff, _) = pdf_vs_png(&d, f);
+    assert!(diff <= 3, "{diff} (normal: {normal})");
+}
+
+#[test]
 fn plus_darker_under_a_mask_matches_the_png() {
     // A mask with a yellow rectangle and the pane over it: the pane blends with the rectangle only
     // (the mask's layers are drawn by themselves first).

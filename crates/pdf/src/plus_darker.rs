@@ -122,11 +122,18 @@ impl Exporter<'_> {
     pub(crate) fn plus_darker_renders(&self, id: NodeId) -> Option<(Pixmap, Pixmap, View)> {
         let doc = self.doc;
         let view = self.raster_view(figcraft_render::raster_bounds(doc, id)?)?;
-        let (roots, root_layer) = match self.scopes.last() {
+        let (mut roots, root_layer) = match self.scopes.last() {
             None => (self.page_ids.clone(), None),
             Some(Scope::Layer(a)) => (vec![*a], Some(*a)),
             Some(Scope::Run(ids)) => (ids.clone(), None),
         };
+        // In a scope, a background blur or glass reads what lies under the scope on the page, as
+        // the PDF draws it (not in soft masks or pattern tiles).
+        let scoped = self.scopes.last().is_some();
+        let reads_outside = scoped
+            && self.masking == 0
+            && self.tiling == 0
+            && roots.iter().any(|r| doc.subtree(*r).iter().filter_map(|i| doc.node(*i)).any(|n| n.visible && backdrop::has_effects(n)));
         let mut scene = doc.clone();
         // A mask drawn as one (its soft mask's drawing) is drawn as a plain layer.
         for r in &roots {
@@ -134,30 +141,26 @@ impl Exporter<'_> {
                 n.is_mask = false;
             }
         }
-        let mut base = Pixmap::new(view.width.clamp(1, 16_384), view.height.clamp(1, 16_384))?;
         if let Some(a) = root_layer {
             // What the PDF draws inside its group for the layer: its background blur and glass
             // (an image of what lies outside the group, see `Exporter::backdrop`) and its content
             // with its inner shadows, but not its drop shadows, opacity or blend (the group's): its
-            // content goes straight onto these pixels, which stand for the group.
+            // content goes straight onto these pixels, which stand for the group. Blurs and glass
+            // in it read it with its opacity and blend over what lies under it: it keeps them
+            // then, and its opacity comes out of the pixels afterwards.
             let n = scene.node_mut(a)?;
-            n.opacity = 1.0;
-            n.blend = BlendMode::PassThrough;
-            n.effects.retain(|e| !matches!(e.kind, EffectKind::DropShadow(_) | EffectKind::BackgroundBlur(_) | EffectKind::Glass(_)));
-            let shown = self.masking == 0 && self.tiling == 0 && doc.node(a).is_some_and(backdrop::has_effects);
-            if shown && let Some((fx, at)) = self.backdrop_pixels(a) {
-                // From the backdrop's pixels to this view's.
-                let k = view.scale / at.scale.max(1e-9);
-                let t = tiny_skia::Transform::from_row(
-                    k as f32,
-                    0.0,
-                    0.0,
-                    k as f32,
-                    ((at.origin.0 - view.origin.0) * view.scale) as f32,
-                    ((at.origin.1 - view.origin.1) * view.scale) as f32,
-                );
-                base.draw_pixmap(0, 0, fx.as_ref(), &tiny_skia::PixmapPaint::default(), t, None);
+            if !reads_outside {
+                n.opacity = 1.0;
+                n.blend = BlendMode::PassThrough;
             }
+            n.effects.retain(|e| match e.kind {
+                EffectKind::DropShadow(_) => false,
+                EffectKind::BackgroundBlur(_) | EffectKind::Glass(_) => reads_outside,
+                _ => true,
+            });
+        } else if reads_outside && let Some(run) = gather(&mut scene, &roots) {
+            // A mask's layers drawn as one, as the renderer draws them, over what lies under them.
+            roots = vec![run];
         }
         backdrop::hide_above(&mut scene, id, &roots);
         // The strokes its frames draw under their children lie under it; the inner shadows its
@@ -167,7 +170,7 @@ impl Exporter<'_> {
             if roots.contains(&cur) {
                 break;
             }
-            let Some(parent) = doc.node(cur).and_then(|n| n.parent) else { break };
+            let Some(parent) = scene.node(cur).and_then(|n| n.parent) else { break };
             if let (Some(p), Some(sp)) = (doc.node(parent), scene.node_mut(parent)) {
                 if p.strokes_under_children() {
                     sp.strokes.clone_from(&p.strokes);
@@ -178,22 +181,75 @@ impl Exporter<'_> {
             }
             cur = parent;
         }
-        // The scope's layers count their depth from the page, as the export's own walk does.
+        // The scope's layers count their depth from the page, as the export's own walk does. A
+        // scope whose blurs and glass read outside it is drawn over what lies under it on the page.
+        let page = self.page_ids.clone();
+        let keep = self.page_rect;
+        // The scope's opacity, which the pixels drawn over what lies under it have.
+        let op = root_layer.filter(|_| reads_outside).and_then(|a| doc.node(a)).map_or(1.0, |n| n.opacity.clamp(1e-3, 1.0));
+        // Blurs and glass near the area's edges read beyond it: drawn over a larger one, cut back.
+        let pad = roots
+            .iter()
+            .flat_map(|r| scene.subtree(*r))
+            .filter_map(|i| scene.node(i))
+            .filter(|n| backdrop::has_effects(n))
+            .map(|n| backdrop::pad(n, view.scale))
+            .max()
+            .unwrap_or(0)
+            .min(4096);
         let render = |scene: &Document| {
-            let mut pix = base.clone();
-            figcraft_render::at_layer_depth(0, || figcraft_render::render_nodes_into(scene, &roots, &view, &mut pix));
-            pix
+            figcraft_render::at_layer_depth(0, || match roots.as_slice() {
+                [root] if reads_outside => {
+                    let p = f64::from(pad) / view.scale.max(1e-9);
+                    let around = View {
+                        origin: (view.origin.0 - p, view.origin.1 - p),
+                        scale: view.scale,
+                        width: view.width.saturating_add(pad * 2),
+                        height: view.height.saturating_add(pad * 2),
+                    };
+                    let pix = backdrop::render_with_backdrop(scene, &page, *root, &around, Some(keep), false)?;
+                    let area = tiny_skia::IntRect::from_xywh(i32::try_from(pad).ok()?, i32::try_from(pad).ok()?, view.width, view.height)?;
+                    let mut pix = pix.clone_rect(area)?;
+                    if op < 1.0 {
+                        for v in pix.data_mut() {
+                            *v = (f32::from(*v) / op).round().min(255.0) as u8;
+                        }
+                    }
+                    Some(pix)
+                }
+                _ => {
+                    let mut pix = Pixmap::new(view.width.clamp(1, 16_384), view.height.clamp(1, 16_384))?;
+                    figcraft_render::render_nodes_into(scene, &roots, &view, &mut pix);
+                    Some(pix)
+                }
+            })
         };
         // Without the layer, though there for what depends on it (the shadows its ancestors cast
         // from what they hold).
         let n = scene.node_mut(id)?;
         let opacity = n.opacity;
         (n.visible, n.opacity) = (true, 0.0);
-        let under = render(&scene);
+        let under = render(&scene)?;
         scene.node_mut(id)?.opacity = opacity;
-        let with = render(&scene);
+        let with = render(&scene)?;
         Some((under, with, view))
     }
+}
+
+/// `run` (siblings, in z-order) moved into a new pass-through group in their place, which draws
+/// them as they were; the group.
+fn gather(scene: &mut Document, run: &[NodeId]) -> Option<NodeId> {
+    let first = *run.first()?;
+    let parent = scene.node(first)?.parent?;
+    let at = scene.node(parent)?.children.iter().position(|c| *c == first)?;
+    let group = scene.create(parent, NodeKind::Group, "", 0.0, 0.0, 0.0, 0.0).ok()?;
+    // In the parent's own space, before the first of the run.
+    scene.reparent(group, parent, Some(at)).ok()?;
+    scene.node_mut(group)?.blend = BlendMode::PassThrough;
+    for id in run {
+        scene.reparent(*id, group, None).ok()?;
+    }
+    Some(group)
 }
 
 /// The image `s` that, drawn normally over `under`, gives `with` (premultiplied pixmaps of one
