@@ -185,7 +185,14 @@ fn stickers_refuse_bad_input_and_design_files() {
     assert!(stickers(&s).is_empty());
     // A refused tool call keeps what was picked.
     s.execute("tool.stamp", &json!({"sticker": "sun"})).unwrap();
-    for p in [json!({"sticker": "skull"}), json!({"sticker": "sun", "stamp": "heart"}), json!({"stamp": "skull"})] {
+    for p in [
+        json!({"sticker": "skull"}),
+        json!({"sticker": {"name": "rocket"}}),
+        json!({"sticker": ["rocket"]}),
+        json!({"sticker": 3}),
+        json!({"sticker": "sun", "stamp": "heart"}),
+        json!({"stamp": "skull"}),
+    ] {
         assert!(s.execute("tool.stamp", &p).is_err(), "{p}");
     }
     assert_eq!(s.tool.board.sticker, Some(Sticker::Sun));

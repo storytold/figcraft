@@ -8,7 +8,7 @@ use super::code::coord;
 use super::items::{add, soft_shadow};
 use super::{
     BoardItem, Constraints, EngineError, HConstraint, NodeKind, Paint, Result, Session, VConstraint, Value, VectorNetwork, author, bad, get, json,
-    require, string,
+    require,
 };
 use crate::cmd::CommandSpec;
 use crate::spec;
@@ -74,7 +74,12 @@ fn sticker_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"id": id, "name": sticker.id()}))
 }
 
-/// `tool.stamp`'s `sticker`: the sticker its clicks place instead of a stamp.
+/// `tool.stamp`'s `sticker`: the sticker its clicks place instead of a stamp (`None` when it isn't
+/// given). Anything but a sticker's id or name is refused.
 pub(super) fn tool_sticker(p: &Value) -> Result<Option<Sticker>> {
-    string(p, "sticker").map(|v| sticker_of("tool.stamp", &v)).transpose()
+    match get(p, "sticker") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(v)) => sticker_of("tool.stamp", v).map(Some),
+        Some(_) => Err(bad("tool.stamp", "`sticker` is a sticker id from board.stickers")),
+    }
 }
