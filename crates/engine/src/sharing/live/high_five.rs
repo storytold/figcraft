@@ -225,16 +225,16 @@ impl Session {
     }
 
     /// Someone's raised hand in the session (`from`, already known to be in it), checked again:
-    /// raised to someone else in it (you included), and not sooner than the host allows.
+    /// raised to someone else in it (you included). The one-second gap is the host's to keep, on
+    /// its own clock: hands it passed on a second apart can arrive here together (a busy network,
+    /// a window in the background), and measuring the gap again here would drop the later one,
+    /// which everyone else shows.
     pub(super) fn live_hand_in(live: &mut super::Live, from: u32, to: u32) {
         let me = live.info.as_ref().map(|i| i.me);
         if to == from || !(live.peers.contains_key(&to) || me == Some(to)) {
             return;
         }
-        let now = Instant::now();
-        if live.hands.may_raise(from, now) {
-            live.hands.raise(from, to, now);
-        }
+        live.hands.raise(from, to, Instant::now());
     }
 
     /// Your cursor in the active document's session is at `at` (page coordinates; `None`: off the

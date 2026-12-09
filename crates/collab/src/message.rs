@@ -335,7 +335,8 @@ impl Signal {
     /// Passed on, never kept.
     pub const HIGH_FIVE: &str = "highFive";
     /// The shortest time between two high-fives from one person (milliseconds): the server drops
-    /// the ones that come sooner, and so does every client.
+    /// the ones that come sooner (on its clock), and a client doesn't send its own sooner. A client
+    /// takes the server's spacing of others' high-fives as it is: they may arrive together.
     pub const HIGH_FIVE_GAP_MS: u64 = 1000;
     /// Longest emote kind (ASCII letters; the client knows which kinds it draws).
     pub const MAX_EMOTE_KIND: usize = 16;

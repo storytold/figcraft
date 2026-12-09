@@ -257,8 +257,9 @@ fn others_high_fives_are_checked_again() {
     );
     s.live_poll();
     assert_eq!(s.live().hands.showing(Instant::now()).count(), 0);
-    // Too frequent: the second, right after the first, is ignored.
-    push(&script, vec![Event::Signal(3, Signal::high_five(1)), Event::Signal(3, Signal::high_five(2))]);
+    // Two hands the host passed on arriving together (delivery held them back): both count, the
+    // later one shows. The gap is the host's to keep, on its clock, not this app's.
+    push(&script, vec![Event::Signal(3, Signal::high_five(2)), Event::Signal(3, Signal::high_five(1))]);
     s.live_poll();
     assert_eq!(hand(&s, 3), Some(1));
     // Hana leaving takes her hand and the ones raised to her.
@@ -270,6 +271,32 @@ fn others_high_fives_are_checked_again() {
     push(&script, vec![Event::Status(crate::live::Status::Reconnecting { attempt: 1 })]);
     s.live_poll();
     assert_eq!(s.live().hands.showing(Instant::now()).count(), 0);
+}
+
+#[test]
+fn hands_arriving_together_end_as_everyone_sees_them() {
+    // Hana raised a hand to Ada, then a second later one to you; Ada raised hers back to Hana in
+    // between. Delivered late, all at once, here: the high-five with Ada still happened, and
+    // Hana's hand to you is up, as on every other screen.
+    let (mut s, script) = joined(true);
+    let now = Instant::now;
+    push(&script, vec![Event::Signal(1, Signal::high_five(3)), Event::Signal(3, Signal::high_five(1)), Event::Signal(1, Signal::high_five(2))]);
+    s.live_poll();
+    assert!(s.live().hands.get(3, now()).is_some_and(|h| h.to == 1 && h.clap.is_some()), "Ada's high-five with Hana");
+    assert!(s.live().hands.get(1, now()).is_some_and(|h| h.to == 2 && h.clap.is_none()), "Hana's later hand, to you");
+    // You raise yours back: the high-five with Hana, at once.
+    assert_eq!(s.execute("collab.highFive", &json!({"peer": 1})).unwrap()["clapped"], true);
+    // The same two hands from Hana arriving one poll apart end the same way.
+    let (mut t, script) = joined(true);
+    for e in [Event::Signal(1, Signal::high_five(3)), Event::Signal(3, Signal::high_five(1)), Event::Signal(1, Signal::high_five(2))] {
+        push(&script, vec![e]);
+        t.live_poll();
+    }
+    for who in [1, 3] {
+        let (a, b) = (s.live().hands.get(who, now()).map(|h| h.to), t.live().hands.get(who, now()).map(|h| h.to));
+        assert_eq!(a, b, "client {who}'s hand");
+    }
+    assert_eq!(t.execute("collab.highFive", &json!({"peer": 1})).unwrap()["clapped"], true);
 }
 
 #[test]

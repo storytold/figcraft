@@ -534,7 +534,10 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   lean toward each other with a burst around them), then fade over half a second; a hand nobody
   answers fades after its 4 seconds. Reduced motion keeps the hands still, without the burst, and
   makes them vanish without fading. A hand goes up at most once a second per person: the host
-  drops the ones that come sooner, and so does each app. Agents use `collab.highFive {peer}`;
+  drops the ones that come sooner, on its own clock, and each app keeps to it for its own hands
+  (raising again sooner is refused before anything is sent). An app doesn't measure the gap again
+  for others' hands: the ones the host passed on can arrive together after a delay, and each
+  shows as it does for everyone else. Agents use `collab.highFive {peer}`;
   `collab.peers` shows each hand that is up (`highFive: {to, clapped}`). Only the pointer's own
   movement on the screen counts: the view panning or zooming under a still pointer never makes a
   wave, and neither does moving with a button held or during a drag; a held button, a drag or
