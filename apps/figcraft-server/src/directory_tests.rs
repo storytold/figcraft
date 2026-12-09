@@ -469,32 +469,46 @@ fn publish_browse_install_and_update_a_plugin_that_reads_the_web_over_the_networ
     server.stop();
 }
 
+/// The directory's next answer on a raw connection.
+fn answer(raw: &mut Raw) -> PluginReply {
+    match raw.next() {
+        ServerMsg::Plugins(r) => *r,
+        other => panic!("not a directory answer: {other:?}"),
+    }
+}
+
+/// Opening a directory connection without the key, as a client announcing `client_version`.
+fn open(client_version: &str) -> ClientMsg {
+    ClientMsg::OpenPlugins(OpenPlugins { protocol: PROTOCOL, key: String::new(), client_version: client_version.into() })
+}
+
+/// A raw connection to the directory at `addr` as a client announcing `client_version`, its
+/// opening answer, and the answer to listing every plugin.
+fn browse_raw(addr: std::net::SocketAddr, client_version: &str) -> (Raw, PluginReply, PluginReply) {
+    let mut raw = Raw::connect(addr);
+    raw.send(&open(client_version));
+    let ready = answer(&mut raw);
+    raw.send(&ClientMsg::Plugins(PluginReq::List { query: String::new() }));
+    let listed = answer(&mut raw);
+    (raw, ready, listed)
+}
+
 #[test]
 fn hosts_go_only_to_clients_that_read_them() {
     let dir = TempDir::new("plugins-web-raw");
     Store::open(dir.path(), config(dir.path()).store()).unwrap().directory().publish(&web_bundle(WEB, "1.0.0", &["api.example.org"])).unwrap();
     let mut server = crate::start(&config(dir.path())).unwrap();
     let addr = server.addr();
-    let answer = |raw: &mut Raw| match raw.next() {
-        ServerMsg::Plugins(r) => *r,
-        other => panic!("not a directory answer: {other:?}"),
-    };
-    let open =
-        |client_version: &str| ClientMsg::OpenPlugins(OpenPlugins { protocol: PROTOCOL, key: String::new(), client_version: client_version.into() });
     // An older client: the older answers, whose entries carry no hosts.
-    let mut raw = Raw::connect(addr);
-    raw.send(&open("0.19.0"));
-    assert_eq!(answer(&mut raw), PluginReply::Ready { publisher: false });
-    raw.send(&ClientMsg::Plugins(PluginReq::List { query: String::new() }));
-    assert!(matches!(answer(&mut raw), PluginReply::List(l) if l.len() == 1 && l[0].hosts.is_empty()));
+    let (mut raw, ready, listed) = browse_raw(addr, "0.19.0");
+    assert_eq!(ready, PluginReply::Ready { publisher: false });
+    assert!(matches!(listed, PluginReply::List(l) if l.len() == 1 && l[0].hosts.is_empty()));
     raw.send(&ClientMsg::Plugins(PluginReq::Fetch { id: WEB.into(), version: None }));
     assert!(matches!(answer(&mut raw), PluginReply::Bundle { entry, .. } if entry.hosts.is_empty()));
     // A client that reads them.
-    let mut raw = Raw::connect(addr);
-    raw.send(&open(&format!("0.20.0 {PLUGIN_HOSTS}")));
-    assert_eq!(answer(&mut raw), PluginReply::ReadyWithHosts { publisher: false });
-    raw.send(&ClientMsg::Plugins(PluginReq::List { query: String::new() }));
-    assert!(matches!(answer(&mut raw), PluginReply::ListWithHosts(l) if l[0].hosts == ["api.example.org"]));
+    let (mut raw, ready, listed) = browse_raw(addr, &format!("0.20.0 {PLUGIN_HOSTS}"));
+    assert_eq!(ready, PluginReply::ReadyWithHosts { publisher: false });
+    assert!(matches!(listed, PluginReply::ListWithHosts(l) if l[0].hosts == ["api.example.org"]));
     raw.send(&ClientMsg::Plugins(PluginReq::Fetch { id: WEB.into(), version: None }));
     assert!(matches!(answer(&mut raw), PluginReply::BundleWithHosts { entry, .. } if entry.hosts == ["api.example.org"]));
     server.stop();
@@ -506,24 +520,14 @@ fn team_libraries_go_only_to_clients_that_read_them() {
     Store::open(dir.path(), config(dir.path()).store()).unwrap().directory().publish(&team_bundle("1.0.0", &[KIT_LINK])).unwrap();
     let mut server = crate::start(&config(dir.path())).unwrap();
     let addr = server.addr();
-    let answer = |raw: &mut Raw| match raw.next() {
-        ServerMsg::Plugins(r) => *r,
-        other => panic!("not a directory answer: {other:?}"),
-    };
-    let open =
-        |client_version: &str| ClientMsg::OpenPlugins(OpenPlugins { protocol: PROTOCOL, key: String::new(), client_version: client_version.into() });
     // A client that reads hosts only: the entries carry no team libraries (and it refuses the plugin).
-    let mut raw = Raw::connect(addr);
-    raw.send(&open(&format!("0.20.0 {PLUGIN_HOSTS}")));
-    assert_eq!(answer(&mut raw), PluginReply::ReadyWithHosts { publisher: false });
-    raw.send(&ClientMsg::Plugins(PluginReq::List { query: String::new() }));
-    assert!(matches!(answer(&mut raw), PluginReply::ListWithHosts(l) if l.len() == 1 && l[0].team_libraries.is_empty()));
+    let (_, ready, listed) = browse_raw(addr, &format!("0.20.0 {PLUGIN_HOSTS}"));
+    assert_eq!(ready, PluginReply::ReadyWithHosts { publisher: false });
+    assert!(matches!(listed, PluginReply::ListWithHosts(l) if l.len() == 1 && l[0].team_libraries.is_empty()));
     // A client that reads them.
-    let mut raw = Raw::connect(addr);
-    raw.send(&open(&format!("0.21.0 {PLUGIN_HOSTS} {PLUGIN_TEAM_LIBRARIES}")));
-    assert_eq!(answer(&mut raw), PluginReply::ReadyWithTeamLibraries { publisher: false });
-    raw.send(&ClientMsg::Plugins(PluginReq::List { query: String::new() }));
-    assert!(matches!(answer(&mut raw), PluginReply::ListWithTeamLibraries(l) if l[0].team_libraries[0].file.as_deref() == Some("f1")));
+    let (mut raw, ready, listed) = browse_raw(addr, &format!("0.21.0 {PLUGIN_HOSTS} {PLUGIN_TEAM_LIBRARIES}"));
+    assert_eq!(ready, PluginReply::ReadyWithTeamLibraries { publisher: false });
+    assert!(matches!(listed, PluginReply::ListWithTeamLibraries(l) if l[0].team_libraries[0].file.as_deref() == Some("f1")));
     raw.send(&ClientMsg::Plugins(PluginReq::Fetch { id: TEAM.into(), version: None }));
     assert!(matches!(answer(&mut raw), PluginReply::BundleWithTeamLibraries { entry, .. } if entry.team_libraries.len() == 1));
     server.stop();

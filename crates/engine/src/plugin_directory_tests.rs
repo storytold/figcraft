@@ -392,19 +392,30 @@ fn a_bundle_asking_for_more_than_the_directory_showed_is_not_installed() {
 
 /// A plugin folder whose plugin reads from `hosts`.
 fn web_folder(tag: &str, version: &str, hosts: &[&str]) -> PathBuf {
+    folder_with(
+        tag,
+        &json!({"id": ID, "name": "Tiny", "version": version, "main": "tiny.wasm", "api": 9,
+                "permissions": {"access": "read", "saveFile": true, "network": {"allowedDomains": hosts}}}),
+    )
+}
+
+/// A plugin folder holding `manifest` and the module it names.
+fn folder_with(tag: &str, manifest: &Value) -> PathBuf {
     let dir = temp(tag);
     std::fs::write(dir.join("tiny.wasm"), wasm()).unwrap();
-    let text = json!({"id": ID, "name": "Tiny", "version": version, "main": "tiny.wasm", "api": 9,
-                      "permissions": {"access": "read", "saveFile": true, "network": {"allowedDomains": hosts}}});
-    std::fs::write(dir.join("figcraft-plugin.json"), text.to_string()).unwrap();
+    std::fs::write(dir.join("figcraft-plugin.json"), manifest.to_string()).unwrap();
     dir
 }
 
-fn publish_web(s: &mut Session, tag: &str, version: &str, hosts: &[&str]) -> Value {
-    let dir = web_folder(tag, version, hosts);
+/// Publish plugin folder `dir` to the scripted directory with its key, then delete the folder.
+fn publish_folder(s: &mut Session, dir: PathBuf) -> crate::Result<Value> {
     let r = s.execute("plugin.directory.publish", &json!({"path": dir.to_string_lossy(), "server": "ws://127.0.0.1:9/?key=k"}));
     let _ = std::fs::remove_dir_all(&dir);
-    r.unwrap()
+    r
+}
+
+fn publish_web(s: &mut Session, tag: &str, version: &str, hosts: &[&str]) -> Value {
+    publish_folder(s, web_folder(tag, version, hosts)).unwrap()
 }
 
 #[test]
@@ -461,21 +472,11 @@ fn a_plugin_that_reads_the_web_is_listed_with_its_hosts_and_installs_once_they_a
     assert_eq!(r["updates"][0]["permissionsChanged"], json!(true), "{r}");
 }
 
-/// A plugin folder whose plugin enables the team libraries `links` (plugin API 11).
-fn team_folder(tag: &str, version: &str, links: &[&str]) -> PathBuf {
-    let dir = temp(tag);
-    std::fs::write(dir.join("tiny.wasm"), wasm()).unwrap();
-    let text = json!({"id": ID, "name": "Tiny", "version": version, "main": "tiny.wasm", "api": 11,
-                      "permissions": {"access": "write", "teamLibraries": links}});
-    std::fs::write(dir.join("figcraft-plugin.json"), text.to_string()).unwrap();
-    dir
-}
-
+/// Publish a plugin that enables the team libraries `links` (plugin API 11).
 fn publish_team(s: &mut Session, tag: &str, version: &str, links: &[&str]) -> crate::Result<Value> {
-    let dir = team_folder(tag, version, links);
-    let r = s.execute("plugin.directory.publish", &json!({"path": dir.to_string_lossy(), "server": "ws://127.0.0.1:9/?key=k"}));
-    let _ = std::fs::remove_dir_all(&dir);
-    r
+    let manifest = json!({"id": ID, "name": "Tiny", "version": version, "main": "tiny.wasm", "api": 11,
+                          "permissions": {"access": "write", "teamLibraries": links}});
+    publish_folder(s, folder_with(tag, &manifest))
 }
 
 /// The team-list link of file `f1` (it holds no token).

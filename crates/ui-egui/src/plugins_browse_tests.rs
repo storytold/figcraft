@@ -213,13 +213,15 @@ fn install_asks_first_and_then_installs() {
     assert!(named(&mut u, "Install").is_empty() && !named(&mut u, "Remove").is_empty(), "the row now offers Remove");
 }
 
-#[test]
-fn a_plugin_that_reads_the_web_shows_its_hosts_before_it_installs() {
+/// A bundle of the do-nothing module with `manifest`.
+fn bundle_with(manifest: &serde_json::Value) -> Vec<u8> {
     let wasm =
         wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "figcraft_run") (param i32) (result i32) i32.const 0))"#).unwrap();
-    let manifest = json!({"id": ID, "name": "Grid maker", "version": "1.0.0", "main": "g.wasm", "api": 9,
-                          "permissions": {"access": "write", "commands": ["shape.rectangle"], "network": {"allowedDomains": ["api.example.org"]}}});
-    let bytes = Bundle { manifest: manifest.to_string(), wasm, assets: Vec::new() }.encode();
+    Bundle { manifest: manifest.to_string(), wasm, assets: Vec::new() }.encode()
+}
+
+/// The Browse tab listing a directory that offers `bytes`, and the count of its downloads.
+fn browsing(bytes: Vec<u8>) -> (Ui, Arc<Mutex<usize>>) {
     let fetched = Arc::new(Mutex::new(0));
     let mut s = Session::new();
     s.live.install(Box::new(Link(fetched.clone(), bytes)));
@@ -229,66 +231,59 @@ fn a_plugin_that_reads_the_web_shows_its_hosts_before_it_installs() {
     u.app.ui.plugins_manage.tab = PluginsTab::Browse;
     u.ctx.enable_accesskit();
     u.frame(vec![]);
-    assert!(shows(&mut u, "reads from the web: api.example.org"), "the row shows the hosts");
-    let row_at = centre(&named(&mut u, "Install")[0]);
-    click(&mut u, row_at);
+    (u, fetched)
+}
+
+/// Press the row's Install (at `row_at`), check the confirmation shows each of `shown` and that
+/// nothing was downloaded yet, then press the confirmation's Install.
+fn confirm_install(u: &mut Ui, fetched: &Mutex<usize>, shown: &[&str]) {
+    let row_at = centre(&named(u, "Install")[0]);
+    click(u, row_at);
     u.frame(vec![]);
-    for shown in ["It asks permission to read from the web:", "https://api.example.org", "without your cookies or sign-ins"] {
-        assert!(shows(&mut u, shown), "the confirmation shows {shown:?}");
+    for text in shown {
+        assert!(shows(u, text), "the confirmation shows {text:?}");
     }
-    assert!(!shows(&mut u, "without files, network or clock"));
+    assert!(!shows(u, "without files, network or clock"));
     assert_eq!(*fetched.lock().unwrap(), 0, "nothing is downloaded before the user confirms");
-    let confirm = named(&mut u, "Install").into_iter().map(|n| centre(&n)).find(|p| p.distance(row_at) > 4.0).unwrap();
-    click(&mut u, confirm);
+    let confirm = named(u, "Install").into_iter().map(|n| centre(&n)).find(|p| p.distance(row_at) > 4.0).unwrap();
+    click(u, confirm);
     assert_eq!(u.app.session.prefs.plugins.len(), 1, "installed once approved");
+}
+
+#[test]
+fn a_plugin_that_reads_the_web_shows_its_hosts_before_it_installs() {
+    let (mut u, fetched) = browsing(bundle_with(&json!({"id": ID, "name": "Grid maker", "version": "1.0.0", "main": "g.wasm", "api": 9,
+        "permissions": {"access": "write", "commands": ["shape.rectangle"], "network": {"allowedDomains": ["api.example.org"]}}})));
+    assert!(shows(&mut u, "reads from the web: api.example.org"), "the row shows the hosts");
+    confirm_install(&mut u, &fetched, &["It asks permission to read from the web:", "https://api.example.org", "without your cookies or sign-ins"]);
     assert_eq!(u.app.session.prefs.plugins[0].manifest.permissions.network.as_ref().unwrap().allowed_domains, ["api.example.org"]);
 }
 
 /// Version `version` of a plugin that enables the team libraries `links` (plugin API 11).
 fn team_bundle(version: &str, links: &[&str]) -> Vec<u8> {
-    let wasm =
-        wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "figcraft_run") (param i32) (result i32) i32.const 0))"#).unwrap();
-    let manifest = json!({"id": ID, "name": "Grid maker", "version": version, "main": "g.wasm", "api": 11,
-                          "permissions": {"access": "write", "commands": ["library.place"], "teamLibraries": links}});
-    Bundle { manifest: manifest.to_string(), wasm, assets: Vec::new() }.encode()
+    bundle_with(&json!({"id": ID, "name": "Grid maker", "version": version, "main": "g.wasm", "api": 11,
+                        "permissions": {"access": "write", "commands": ["library.place"], "teamLibraries": links}}))
 }
 
-const KIT: &str = "figcraft://join?host=127.0.0.1:7878&file=f1&token=0123456789abcdef";
+/// The team-list link of file `f1` (it holds no token).
+const KIT: &str = "figcraft://join?host=127.0.0.1:7878&file=f1&team=1";
 
 #[test]
 fn a_plugin_that_enables_team_libraries_shows_them_before_it_installs() {
-    let bytes = team_bundle("1.0.0", &[KIT, "127.0.0.1:7879"]);
-    let fetched = Arc::new(Mutex::new(0));
-    let mut s = Session::new();
-    s.live.install(Box::new(Link(fetched.clone(), bytes)));
-    s.execute("plugin.directory.list", &json!({"server": "ws://127.0.0.1:9/"})).unwrap();
-    let mut u = Ui::new(s);
-    u.app.ui.plugins_window = true;
-    u.app.ui.plugins_manage.tab = PluginsTab::Browse;
-    u.ctx.enable_accesskit();
-    u.frame(vec![]);
+    let (mut u, fetched) = browsing(team_bundle("1.0.0", &[KIT, "127.0.0.1:7879"]));
     assert!(
         shows(&mut u, "can enable team libraries: ws://127.0.0.1:7878/, file f1; any library on ws://127.0.0.1:7879/"),
         "the row shows the libraries"
     );
-    let row_at = centre(&named(&mut u, "Install")[0]);
-    click(&mut u, row_at);
-    u.frame(vec![]);
-    for shown in [
+    let shown = [
         "It asks permission to enable team libraries from:",
         "ws://127.0.0.1:7878/, file f1",
         "any library on ws://127.0.0.1:7879/",
         "FigCraft connects to these servers for it",
         "SHA-256:",
         "From ws://127.0.0.1:9/",
-    ] {
-        assert!(shows(&mut u, shown), "the confirmation shows {shown:?}");
-    }
-    assert!(!shows(&mut u, "without files, network or clock") && !shows(&mut u, "0123456789abcdef"));
-    assert_eq!(*fetched.lock().unwrap(), 0, "nothing is downloaded before the user confirms");
-    let confirm = named(&mut u, "Install").into_iter().map(|n| centre(&n)).find(|p| p.distance(row_at) > 4.0).unwrap();
-    click(&mut u, confirm);
-    assert_eq!(u.app.session.prefs.plugins.len(), 1, "installed once approved");
+    ];
+    confirm_install(&mut u, &fetched, &shown);
     assert_eq!(u.app.session.prefs.plugins[0].manifest.permissions.team_libraries, [KIT, "127.0.0.1:7879"]);
 }
 
