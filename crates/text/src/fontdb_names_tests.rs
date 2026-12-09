@@ -277,13 +277,15 @@ fn invalid_stand_ins_are_refused_with_a_reason() {
 #[test]
 fn the_environment_variable_sets_stand_ins_and_notes_what_it_ignores() {
     let mut db = FontDb::default();
-    db.load_stand_ins(" SF Pro = Pretendard , Inter ; Menlo=JetBrains Mono;;junk; =Inter; Euclid= ;Google Sans=Google Sans");
+    db.load_stand_ins(" SF Pro = Pretendard , Inter ; Menlo=JetBrains Mono;;junk; =Inter; Euclid= ;Google Sans=Google Sans;SF Mono=Consolas,,Menlo");
     let set = db.user_stand_ins();
     let got: Vec<(&str, Vec<&str>, bool)> =
         set.iter().map(|s| (s.family.as_str(), s.uses.iter().map(String::as_str).collect(), s.from_env)).collect();
     assert_eq!(got, vec![("Menlo", vec!["JetBrains Mono"], true), ("SF Pro", vec!["Pretendard", "Inter"], true)]);
-    // `junk`, the empty family, Euclid with nothing to draw it with, Google Sans for itself.
-    assert_eq!(db.stand_in_notes().len(), 4, "{:?}", db.stand_in_notes());
+    // `junk`, the empty family, Euclid with nothing to draw it with, Google Sans for itself, and
+    // SF Mono with an empty name among its families, as `set_stand_in` refuses it.
+    assert_eq!(db.stand_in_notes().len(), 5, "{:?}", db.stand_in_notes());
+    assert!(db.stand_in_notes().iter().any(|n| n.contains("empty")), "{:?}", db.stand_in_notes());
     assert!(db.stand_in_notes().iter().all(|n| n.starts_with(super::STAND_INS_ENV)));
     // Nothing at all, or only separators: nothing set, nothing to note.
     let mut db = FontDb::default();

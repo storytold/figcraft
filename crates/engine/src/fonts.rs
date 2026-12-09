@@ -9,7 +9,7 @@ use figcraft_doc::{Collection, Document, NodeId, NodeKind, StyleKind, TextStyle,
 use serde_json::{Value, json};
 
 use crate::cmd::CommandSpec;
-use crate::params::{boolean, get, req_string, req_targets, string};
+use crate::params::{get, req_targets};
 use crate::{Result, Session, bad, spec};
 
 /// A family the document names that no installed or built-in font provides.
@@ -274,9 +274,10 @@ fn string_values(vars: &Variables, id: &str) -> Vec<String> {
 /// Auto-sizing text layers measure their boxes again: a box measured while its family was missing
 /// (in a fallback font) follows the real face once that's installed or loaded. Only layers under
 /// `under` (every layer: `None`) that use one of `families` (any family: `None`). Returns the
-/// layers whose size changed.
+/// layers whose size changed. Families match however they are spelt (case, spaces, hyphens), as
+/// they do when text draws ([`figcraft_text::stand_in_key`]).
 pub fn refit(doc: &mut Document, under: Option<&[NodeId]>, families: Option<&[String]>) -> Vec<NodeId> {
-    let want: Option<BTreeSet<String>> = families.map(|f| f.iter().map(|x| x.trim().to_lowercase()).collect());
+    let want: Option<BTreeSet<String>> = families.map(|f| f.iter().map(|x| figcraft_text::stand_in_key(x)).collect());
     let scope: Option<BTreeSet<NodeId>> = under.map(|ids| ids.iter().flat_map(|i| doc.subtree(*i)).collect());
     let ids: Vec<NodeId> = doc
         .nodes()
@@ -284,8 +285,8 @@ pub fn refit(doc: &mut Document, under: Option<&[NodeId]>, families: Option<&[St
         .filter(|n| {
             let NodeKind::Text(t) = &n.kind else { return false };
             let uses = |w: &BTreeSet<String>| {
-                w.contains(&t.style.font_family.trim().to_lowercase())
-                    || t.spans().iter().any(|(_, _, st)| w.contains(&st.font_family.trim().to_lowercase()))
+                w.contains(&figcraft_text::stand_in_key(&t.style.font_family))
+                    || t.spans().iter().any(|(_, _, st)| w.contains(&figcraft_text::stand_in_key(&st.font_family)))
             };
             want.as_ref().is_none_or(uses)
                 && figcraft_text::auto_size(n).is_some_and(|(w, h)| (w - n.width).abs() > 1e-6 || (h - n.height).abs() > 1e-6)
@@ -335,7 +336,9 @@ fn stand_in_json(s: &figcraft_text::StandIn) -> Value {
 /// `text.standIn`: draw missing `family` with the first installed one of `use`.
 fn set_stand_in(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "text.standIn";
-    let family = req_string(cmd, p, "family")?;
+    let Some(Value::String(family)) = get(p, "family").cloned() else {
+        return Err(bad(cmd, "`family` must be a family name"));
+    };
     let uses: Vec<String> = match get(p, "use") {
         Some(Value::Array(a)) => {
             a.iter().map(|v| v.as_str().map(str::to_string)).collect::<Option<_>>().ok_or_else(|| bad(cmd, "`use` must be a list of family names"))?
@@ -368,8 +371,17 @@ fn stand_ins(_: &mut Session, _: &Value) -> Result<Value> {
 /// `text.clearStandIn`: `family`'s stand-ins, or with `all` every one.
 fn clear_stand_in(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "text.clearStandIn";
-    let all = boolean(p, "all").unwrap_or(false);
-    let family = string(p, "family").filter(|f| !f.trim().is_empty());
+    let all = match get(p, "all") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad(cmd, "`all` must be true or false")),
+    };
+    let family = match get(p, "family") {
+        None => None,
+        Some(Value::String(f)) if f.trim().is_empty() => return Err(bad(cmd, "`family` is empty")),
+        Some(Value::String(f)) => Some(f.clone()),
+        Some(_) => return Err(bad(cmd, "`family` must be a family name")),
+    };
     let cleared = match (family, all) {
         (Some(_), true) => return Err(bad(cmd, "pass `family` or `all`, not both")),
         (Some(f), false) => {

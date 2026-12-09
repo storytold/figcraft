@@ -713,22 +713,20 @@ fn family_name(name: &str) -> Result<String, String> {
 }
 
 /// The key a user's stand-in is kept under: the family in lower case, without spaces, hyphens and
-/// underscores, so "SF Pro" and "sf-pro" are one entry.
-fn stand_in_key(family: &str) -> String {
+/// underscores, so "SF Pro" and "sf-pro" are one entry, as they are one family when text draws.
+pub fn stand_in_key(family: &str) -> String {
     squash(&family.trim().to_lowercase())
 }
 
 /// The entries of a [`STAND_INS_ENV`] value: (missing family, families to draw it with), and why
-/// the parts that aren't `Family=A,B` were ignored. Names aren't checked here
-/// ([`FontDb::set_stand_in`] does).
+/// the parts that aren't `Family=A,B` were ignored. Names aren't checked here, empty ones are kept
+/// so that [`FontDb::set_stand_in`] refuses them with a note.
 pub fn parse_stand_ins(text: &str) -> (Vec<(String, Vec<String>)>, Vec<String>) {
     let mut entries = Vec::new();
     let mut notes = Vec::new();
     for part in text.split(';').map(str::trim).filter(|p| !p.is_empty()) {
         match part.split_once('=') {
-            Some((family, uses)) => {
-                entries.push((family.trim().to_string(), uses.split(',').map(|u| u.trim().to_string()).filter(|u| !u.is_empty()).collect()))
-            }
+            Some((family, uses)) => entries.push((family.trim().to_string(), uses.split(',').map(|u| u.trim().to_string()).collect())),
             None => notes
                 .push(format!("{STAND_INS_ENV}: {:?} isn't `Missing Family=Installed Family,…`, ignored", part.chars().take(64).collect::<String>())),
         }

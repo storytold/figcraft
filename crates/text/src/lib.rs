@@ -21,7 +21,7 @@ pub use fontdb::{
     Axis, CRAFT_FONTS, Coords, EMOJI_FAMILIES, Face, FaceIdentity, FontDb, LocalFont, NamedInstance, Rescan, StandIn, add_local_fonts, axis_label,
     clear_stand_ins, db, face_identity, face_with_char, family_names, family_style_weights, family_styles, find_face, has_family,
     installed_fonts_known, load_font_bytes, load_local_font, local_only, no_coords, opt_out_of_system_fonts, rescan_system_fonts, scan_system_fonts,
-    scan_system_fonts_on_demand, set_stand_in, stand_in_family, system_fonts_scanned, take_wanted_local_fonts, user_stand_ins,
+    scan_system_fonts_on_demand, set_stand_in, stand_in_family, stand_in_key, system_fonts_scanned, take_wanted_local_fonts, user_stand_ins,
 };
 pub use layout::{Decoration, Glyph, Line, TextLayout, layout};
 pub use onpath::OnPath;

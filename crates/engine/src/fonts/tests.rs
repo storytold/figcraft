@@ -346,3 +346,49 @@ fn a_stand_in_set_by_command_draws_a_missing_family_that_stays_missing() {
     let shown = shown_in(&mut s).expect("still listed as missing");
     assert!(!shown.as_array().unwrap().contains(&json!(target)), "{shown}");
 }
+
+/// A stand-in set or cleared under another spelling of the layer's family (case, spaces, hyphens,
+/// underscores) changes how the layer draws, so its auto-sizing box follows.
+#[test]
+fn a_stand_in_spelt_otherwise_refits_the_text_it_draws() {
+    let mut s = Session::new();
+    use base64::Engine as _;
+    let load = |s: &mut Session, family: &str, advance: u16| {
+        let bytes = crate::text_behaviour_tests::synthetic_mono_font_with_advance(family, advance);
+        s.execute("text.loadFont", &json!({"data": base64::engine::general_purpose::STANDARD.encode(bytes)})).unwrap();
+    };
+    load(&mut s, "FigCraft Spelt Baseline", 500);
+    let target = "FigCraft Spelt Target";
+    load(&mut s, target, 777);
+    let id = text(&mut s, "figcraft-missing-spelt otherwise");
+    s.execute("text.refit", &json!({})).unwrap();
+    let before = width(&s, id);
+    let measured = |s: &Session| figcraft_text::auto_size(s.doc().unwrap().node(id).unwrap()).unwrap().0;
+
+    let r = s.execute("text.standIn", &json!({"family": "FigCraft Missing Spelt Otherwise", "use": [target]})).unwrap();
+    assert_eq!(refitted(&r), vec![id.0]);
+    assert_ne!(width(&s, id), before, "it draws wider in the stand-in");
+    assert_eq!(width(&s, id), measured(&s));
+
+    let r = s.execute("text.clearStandIn", &json!({"family": "figcraft_missing_spelt_otherwise"})).unwrap();
+    assert_eq!(r["cleared"], json!(["FigCraft Missing Spelt Otherwise"]));
+    assert_eq!(refitted(&r), vec![id.0]);
+    assert_eq!(width(&s, id), measured(&s));
+}
+
+/// Parameters of the wrong type are refused, not read as text or as a yes.
+#[test]
+fn stand_in_commands_refuse_parameters_of_the_wrong_type() {
+    let mut s = Session::new();
+    for family in [json!(3), json!(true), json!({"name": "SF Pro"}), json!(["SF Pro"])] {
+        let p = json!({"family": family, "use": ["Inter"]});
+        assert!(s.execute("text.standIn", &p).is_err(), "{p}");
+        assert!(s.execute("text.clearStandIn", &json!({"family": family})).is_err(), "{family}");
+    }
+    for all in [json!(1), json!("yes"), json!({})] {
+        assert!(s.execute("text.clearStandIn", &json!({"all": all})).is_err(), "{all}");
+    }
+    assert!(s.execute("text.clearStandIn", &json!({"family": "  "})).is_err());
+    let set = figcraft_text::user_stand_ins().0;
+    assert!(!set.iter().any(|e| ["3", "true"].contains(&e.family.as_str())), "nothing set under a number or a boolean");
+}
