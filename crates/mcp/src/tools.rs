@@ -759,8 +759,9 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
         "screenshot" => screenshot(b, &a),
         "open_file" => open_file(b, &a),
         "save_file" => save_file(b, &a),
-        "undo" => exec(b, "edit.undo", json!({})).map(|v| ToolResult::json(&v)),
-        "redo" => exec(b, "edit.redo", json!({})).map(|v| ToolResult::json(&v)),
+        // An agent's last change, on whichever page it was made: the file's history.
+        "undo" => exec(b, "edit.undo", json!({"scope": "file"})).map(|v| ToolResult::json(&v)),
+        "redo" => exec(b, "edit.redo", json!({"scope": "file"})).map(|v| ToolResult::json(&v)),
         "pointer" => pointer(b, &a),
         "key" => key(b, &a),
         "type_text" => type_text(b, &a),

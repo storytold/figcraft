@@ -3484,8 +3484,9 @@ fn undo_changes(app: &mut FigApp, i: usize, undo: bool) {
     let Some(Entry::Changes { steps, .. }) = app.chat.entries.get(i) else { return };
     let steps = *steps;
     let id = if undo { "edit.undo" } else { "edit.redo" };
+    // The answer's steps may be on several pages: take them all back, wherever they were made.
     for _ in 0..steps {
-        app.run(id, json!({}));
+        app.run(id, json!({"scope": "file"}));
     }
     let depth = app.session.undo_depth().0;
     app.chat.answer_doc = doc_of(&app.session, app.chat.document).map(|d| (i, d));

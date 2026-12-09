@@ -29,6 +29,7 @@ impl FigApp {
         if let Ok(v) = &r {
             self.note_toggle(id, v);
             self.note_skipped(id, v);
+            self.note_elsewhere(id, v);
         }
         r
     }
@@ -54,6 +55,18 @@ impl FigApp {
         if id == "text.calculate" && n > 0 {
             self.toast(crate::i18n::trn("{n} text layers aren't math and stayed as they were", n, &[]));
         }
+    }
+
+    /// Undo and redo take back only steps made on the page shown: when the file's next one was
+    /// made on another page, say which, so the step isn't taken for lost (#3421).
+    fn note_elsewhere(&mut self, id: &str, result: &Value) {
+        let Some(name) = result.get("elsewhere").and_then(|e| e.get("name")).and_then(Value::as_str) else { return };
+        let msg = match id {
+            "edit.undo" => crate::i18n::trf("Nothing to undo on this page. The last change was made on {page}.", &[("page", &name)]),
+            "edit.redo" => crate::i18n::trf("Nothing to redo on this page. The next change was made on {page}.", &[("page", &name)]),
+            _ => return,
+        };
+        self.toast(msg);
     }
 
     /// A programmatic command that changed the engine clipboard never wrote the system clipboard:

@@ -630,6 +630,8 @@ mod page_opening_tests;
 #[cfg(test)]
 mod page_target_tests;
 #[cfg(test)]
+mod page_undo_tests;
+#[cfg(test)]
 mod paint_index_tests;
 #[cfg(test)]
 mod paint_reorder_tests;

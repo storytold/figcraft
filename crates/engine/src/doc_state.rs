@@ -10,6 +10,17 @@ pub struct HistoryEntry {
     pub doc: Arc<Document>,
     pub selection: Vec<NodeId>,
     pub page: NodeId,
+    /// The pages the step was made on: the one shown before it and the one shown after it (the
+    /// same page unless the step moved to another, as adding a page does). Undo and redo of the
+    /// current page take back only steps made on it.
+    pub shown_on: [NodeId; 2],
+}
+
+impl HistoryEntry {
+    /// Whether the step was made on `page`.
+    pub fn made_on(&self, page: NodeId) -> bool {
+        self.shown_on.contains(&page)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -349,7 +360,8 @@ impl DocState {
 
     /// Push a snapshot undo step: the document was `before` (shown with `selection` on `page`).
     pub(crate) fn push_undo(&mut self, label: &str, before: Arc<Document>, selection: Vec<NodeId>, page: NodeId) {
-        self.history.undo.push(HistoryEntry { label: label.to_string(), doc: before, selection, page });
+        let shown_on = [page, self.page];
+        self.history.undo.push(HistoryEntry { label: label.to_string(), doc: before, selection, page, shown_on });
         if self.history.undo.len() > self.history.limit.max(1) {
             self.history.undo.remove(0);
         }

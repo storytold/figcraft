@@ -128,7 +128,13 @@ impl Session {
         Ok(())
     }
 
+    /// Undo the file's last step, on whichever page it was made (and go there).
     pub fn undo(&mut self) -> Result<bool> {
+        self.undo_scoped(false)
+    }
+
+    /// Undo; with `page_only` only a step made on the page shown, staying on that page (#3421).
+    pub(crate) fn undo_scoped(&mut self, page_only: bool) -> Result<bool> {
         // A waiting click's point (vector edit mode) is the step to undo.
         self.settle_click()?;
         textpreview::end(self);
@@ -158,18 +164,19 @@ impl Session {
             }
             return Ok(changed);
         }
+        if page_only && ds.history.undo.last().is_some_and(|e| !e.made_on(ds.page)) {
+            return Ok(false);
+        }
         let Some(e) = ds.history.undo.pop() else { return Ok(false) };
         if let Some(ve) = &mut ds.vector_edit {
             ve.box_angle = 0.0;
         }
-        let redo = HistoryEntry { label: e.label.clone(), doc: ds.doc.clone(), selection: ds.selection.clone(), page: ds.page };
+        let redo = HistoryEntry { label: e.label.clone(), doc: ds.doc.clone(), selection: ds.selection.clone(), page: ds.page, shown_on: e.shown_on };
         ds.doc = e.doc;
         cmd::facilitate::keep(&redo.doc, &mut ds.doc);
         ds.history.redo.push(redo);
         ds.selection = e.selection;
-        if ds.doc.pages.contains(&e.page) {
-            ds.page = e.page;
-        }
+        ds.page = page_after_travel(&ds.doc, ds.page, (e.page, e.shown_on), page_only);
         ds.clean_selection();
         ds.revision += 1;
         let (uid, doc) = (ds.uid, ds.doc.clone());
@@ -182,7 +189,13 @@ impl Session {
         Ok(true)
     }
 
+    /// Redo the file's next step, on whichever page it was made (and go there).
     pub fn redo(&mut self) -> Result<bool> {
+        self.redo_scoped(false)
+    }
+
+    /// Redo; with `page_only` only a step made on the page shown, staying on that page (#3421).
+    pub(crate) fn redo_scoped(&mut self, page_only: bool) -> Result<bool> {
         self.settle_click()?;
         textpreview::end(self);
         // As for undo: a strip of tape being dragged out ends first.
@@ -209,21 +222,37 @@ impl Session {
             }
             return Ok(changed);
         }
+        if page_only && ds.history.redo.last().is_some_and(|e| !e.made_on(ds.page)) {
+            return Ok(false);
+        }
         let Some(e) = ds.history.redo.pop() else { return Ok(false) };
         if let Some(ve) = &mut ds.vector_edit {
             ve.box_angle = 0.0;
         }
-        let undo = HistoryEntry { label: e.label.clone(), doc: ds.doc.clone(), selection: ds.selection.clone(), page: ds.page };
+        let undo = HistoryEntry { label: e.label.clone(), doc: ds.doc.clone(), selection: ds.selection.clone(), page: ds.page, shown_on: e.shown_on };
         ds.doc = e.doc;
         cmd::facilitate::keep(&undo.doc, &mut ds.doc);
         ds.history.undo.push(undo);
         ds.selection = e.selection;
-        if ds.doc.pages.contains(&e.page) {
-            ds.page = e.page;
-        }
+        ds.page = page_after_travel(&ds.doc, ds.page, (e.page, e.shown_on), page_only);
         ds.clean_selection();
         ds.revision += 1;
         Ok(true)
+    }
+
+    /// The page the next undo (`redo`: redo) step of the file shown was made on, when that isn't
+    /// the page shown: undo and redo of the page then have nothing to take back there.
+    pub fn next_step_elsewhere(&self, redo: bool) -> Option<NodeId> {
+        let ds = self.ds().ok()?;
+        if self.live_doc(ds.uid) {
+            return None;
+        }
+        let e = if redo { ds.history.redo.last() } else { ds.history.undo.last() }?;
+        if e.made_on(ds.page) {
+            return None;
+        }
+        // The page the step ended on, else the one it began on: whichever is still in the file.
+        e.shown_on.iter().rev().copied().find(|p| ds.doc.pages.contains(p))
     }
 
     /// Queue a UI request (dialogs etc.).
@@ -435,4 +464,15 @@ impl Session {
             self.last_command = before.last_command;
         }
     }
+}
+
+/// The page to show after undoing or redoing a step (its `page` and `shown_on`): the file's
+/// history goes to the step's page; the page's own history stays on `shown` (only a step made on
+/// it was taken back) unless that step took the page away, as undoing an added page does.
+fn page_after_travel(doc: &Document, shown: NodeId, (page, shown_on): (NodeId, [NodeId; 2]), page_only: bool) -> NodeId {
+    let exists = |p: &NodeId| doc.pages.contains(p);
+    if !page_only {
+        return Some(page).filter(exists).unwrap_or(shown);
+    }
+    [shown, page, shown_on[0], shown_on[1]].into_iter().find(exists).unwrap_or(shown)
 }
