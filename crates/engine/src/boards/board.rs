@@ -33,6 +33,7 @@ mod link;
 mod mindmap;
 mod pens;
 mod reshape;
+mod sticker;
 mod tape;
 mod tools;
 
@@ -42,13 +43,14 @@ pub use connectors::{END_HANDLE_PX, selected_connector_ends};
 use connectors::{connector_cmd, reattach};
 pub use derived::{cuts_text, route};
 pub(crate) use derived::{refit_after_layout, settle_routes, settle_stamps, settle_text, shape_widths};
-pub(crate) use emote::record as record_emote;
 pub use emote::{EMOTE_SECS, Emote, EmoteBurst};
+pub(crate) use emote::{record as record_emote, session_emote_cmd};
 pub(crate) use figcraft_doc::stamp_target;
 pub(crate) use ink_shape::{InkHold, preview_points};
 pub use link::web_address;
 pub(crate) use pens::read as read_pens;
 pub use pens::{InkPen, MAX_PENS, active_pen};
+pub use sticker::specs as sticker_specs;
 pub use tape::{TAPE_OPACITY, specs as tape_specs};
 
 /// Whether the selection `sel` is one code block (only its width is kept) or one strip of washi
@@ -191,6 +193,8 @@ pub struct BoardTool {
     pub sticky_size: f64,
     pub shape: BoardShape,
     pub stamp: Stamp,
+    /// The sticker the Stamp tool places instead of a stamp, when one was picked.
+    pub sticker: Option<figcraft_doc::Sticker>,
     pub routing: Routing,
     pub marker: Color,
     pub highlighter: Color,
@@ -230,6 +234,7 @@ impl Default for BoardTool {
             sticky_size: STICKY_TEXT_SIZE,
             shape: BoardShape::Rectangle,
             stamp: Stamp::ThumbsUp,
+            sticker: None,
             routing: Routing::Elbow,
             marker: INK,
             highlighter: Color::from_rgb8_const(0xFF, 0xD2, 0x1F),
@@ -510,12 +515,28 @@ pub fn specs() -> Vec<CommandSpec> {
             false,
             tool_eraser
         ),
-        spec!("tool.stamp", "Stamp", "{stamp?} (a click places the stamp)", false, |s, p| {
-            if let Some(v) = string(p, "stamp") {
-                s.tool.board.stamp = stamp_of("tool.stamp", &v)?;
+        spec!(
+            "tool.stamp",
+            "Stamp",
+            "{stamp? | sticker? (a sticker id from board.stickers)} (a click places the stamp, or the sticker when one was picked; picking a stamp goes back to stamps)",
+            false,
+            |s, p| {
+                // Everything is checked before the tool keeps a choice, so a refused call changes nothing.
+                let stamp = string(p, "stamp").map(|v| stamp_of("tool.stamp", &v)).transpose()?;
+                let sticker = sticker::tool_sticker(p)?;
+                if stamp.is_some() && sticker.is_some() {
+                    return Err(bad("tool.stamp", "give `stamp` or `sticker`, not both"));
+                }
+                let r = board_tool(s, ToolId::Stamp)?;
+                if let Some(v) = stamp {
+                    (s.tool.board.stamp, s.tool.board.sticker) = (v, None);
+                }
+                if sticker.is_some() {
+                    s.tool.board.sticker = sticker;
+                }
+                Ok(r)
             }
-            board_tool(s, ToolId::Stamp)
-        }),
+        ),
     ]
 }
 

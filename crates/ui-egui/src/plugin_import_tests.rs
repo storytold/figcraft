@@ -48,3 +48,25 @@ fn a_plugin_that_reads_the_web_is_imported_only_once_its_hosts_are_approved() {
     assert_eq!(u.app.ui.plugins_manage.import, None);
     let _ = std::fs::remove_dir_all(std::path::Path::new(&plain).parent().unwrap());
 }
+
+/// A plugin that enables team libraries waits for approval too, and the confirmation names the
+/// library's server without the link's token.
+#[test]
+fn a_plugin_that_enables_team_libraries_is_imported_only_once_approved() {
+    let mut u = Ui::new(Session::new());
+    u.ctx.enable_accesskit();
+    let path = folder("team", json!({}));
+    let link = "figcraft://join?host=design.example.org:47900&file=f1&token=0123456789abcdef";
+    let manifest = json!({"id": "org.test.team", "name": "Team kit", "version": "1.0.0", "main": "p.wasm", "api": 11,
+                          "permissions": {"access": "write", "teamLibraries": [link]}});
+    std::fs::write(&path, manifest.to_string()).unwrap();
+    crate::plugins_ui::picked(&mut u.app, path.clone());
+    assert!(u.app.session.prefs.plugins.is_empty(), "nothing is installed before the user approves");
+    u.frame(vec![]);
+    assert!(shows(&mut u, "design.example.org:47900"), "the confirmation names the server");
+    assert!(!shows(&mut u, "0123456789abcdef"), "but not the token");
+    let import = named(&mut u, "Import");
+    click(&mut u, centre(&import[0]));
+    assert_eq!(u.app.session.prefs.plugins.len(), 1);
+    let _ = std::fs::remove_dir_all(std::path::Path::new(&path).parent().unwrap());
+}

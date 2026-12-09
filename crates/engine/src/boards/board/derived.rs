@@ -276,13 +276,8 @@ pub(crate) fn settle_stamps(doc: &mut Document, before: &Document, touched: &BTr
         return;
     }
     let hit = |doc: &Document, id: NodeId| touched.contains(&id) || doc.ancestors(id).iter().any(|a| touched.contains(a));
-    let stamps: Vec<(NodeId, Option<NodeId>)> = doc
-        .nodes()
-        .filter_map(|n| match &n.board {
-            Some(BoardItem::Stamp { on, .. }) => Some((n.id, *on)),
-            _ => None,
-        })
-        .collect();
+    // Stickers stick by the same rules as stamps.
+    let stamps: Vec<(NodeId, Option<NodeId>)> = doc.nodes().filter_map(|n| Some((n.id, n.board.as_ref()?.stuck_on()?))).collect();
     for (id, on) in stamps {
         let moved_itself = touched.contains(&id) && before.node(id).zip(doc.node(id)).is_some_and(|(b, n)| b.transform != n.transform);
         let gone = on.is_some_and(|t| !doc.contains(t) || doc.page_of(t) != doc.page_of(id));
@@ -297,7 +292,7 @@ pub(crate) fn settle_stamps(doc: &mut Document, before: &Document, touched: &BTr
             on
         };
         if now != on
-            && let Some(BoardItem::Stamp { on: slot, .. }) = doc.node_mut(id).and_then(|n| n.board.as_mut())
+            && let Some(slot) = doc.node_mut(id).and_then(|n| n.board.as_mut()).and_then(BoardItem::stuck_on_mut)
         {
             *slot = now;
         }

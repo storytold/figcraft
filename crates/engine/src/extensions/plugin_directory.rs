@@ -32,6 +32,10 @@ pub const NO_DIRECTORY: &str = "plugin directories on a server need the desktop 
 /// an older server, whose entries can't carry the hosts it reads from the web (see
 /// `figcraft_collab::message::PLUGIN_HOSTS`).
 const NO_NETWORK: &str = "it asks for network access, which a plugin directory can't show yet: import it from its manifest instead";
+/// Why a plugin that asks for team libraries isn't published to or installed from a directory.
+// shortcut: an entry can't carry the team libraries, so the install confirmation couldn't show
+// them; allow such plugins once directory entries carry them, as they carry hosts.
+const NO_TEAM_LIBRARIES: &str = "it asks for team libraries, which a plugin directory can't show yet: import it from its manifest instead";
 /// Largest bundle downloaded or published (a server's own cap is at most this).
 pub const MAX_BUNDLE: usize = 32 << 20;
 /// The module's file name in an installed plugin's folder, and the folder its assets go in.
@@ -62,7 +66,7 @@ pub struct Update {
 /// from those of installed plugin `m`: its access, the commands it may call, a widget, the hosts it
 /// reads from the web, and what an entry can only say a plugin of its API may ask for (saving
 /// files, enabling its libraries), which counts as a change unless the installed plugin already
-/// has it.
+/// has it. An installed plugin with team libraries, which no entry shows, always counts as changed.
 pub fn permissions_change(m: &Manifest, e: &PluginEntry) -> bool {
     use figcraft_plugin::manifest::Access;
     let write = e.access.trim().eq_ignore_ascii_case("write");
@@ -77,6 +81,7 @@ pub fn permissions_change(m: &Manifest, e: &PluginEntry) -> bool {
         || (e.api >= 4 && !m.permissions.save_file)
         || (e.api >= 8 && write && m.permissions.libraries.is_empty())
         || !same_hosts(m, e)
+        || !m.permissions.team_libraries.is_empty()
 }
 
 /// Whether the hosts directory entry `e` shows are those manifest `m` asks to read from the web
@@ -241,6 +246,9 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
         && (manifest.permissions.commands.is_empty() || manifest.permissions.commands.iter().any(|c| !entry.commands.contains(c)))
     {
         return Err(fail("its manifest asks for commands the directory didn't show"));
+    }
+    if !manifest.permissions.team_libraries.is_empty() {
+        return Err(fail(NO_TEAM_LIBRARIES));
     }
     // Its hosts: shown with the entry (an older server's carry none) and approved by the caller,
     // who passes the hosts it showed (`hosts`), as an import's `permissions.network`. Only an
@@ -429,7 +437,11 @@ fn publish(s: &mut Session, p: &Value) -> Result<Value> {
         (None, None) => return Err(bad(cmd, "pass `path` (a plugin folder or its figcraft-plugin.json) or `plugin` (an installed plugin's id)")),
     };
     // Checked here too, for a clear message before anything is sent.
-    let network = bundle.check().map_err(|e| bad(cmd, e))?.permissions.network.is_some();
+    let permissions = bundle.check().map_err(|e| bad(cmd, e))?.permissions;
+    if !permissions.team_libraries.is_empty() {
+        return Err(bad(cmd, NO_TEAM_LIBRARIES));
+    }
+    let network = permissions.network.is_some();
     let bytes = bundle.encode();
     if bytes.len() > MAX_BUNDLE {
         return Err(bad(cmd, format!("the plugin is larger than {} MiB", MAX_BUNDLE >> 20)));

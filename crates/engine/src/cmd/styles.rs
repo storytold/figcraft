@@ -550,6 +550,11 @@ fn apply_style(s: &mut Session, p: &Value) -> Result<Value> {
         (StyleKind::Grid { .. }, _) => "gridStyle",
     };
     for i in ids {
+        // A fill style is a layer-level fill edit: a text's characters' own fills go first, so
+        // they show the style (as `fill.*` and `variable.bind` on a fill do).
+        if field == "fillStyle" {
+            super::lists::take_character_fills(doc.get_mut(i)?);
+        }
         apply_style_ref(doc, i, field, Some(&style.id))?;
     }
     ok()
@@ -943,6 +948,11 @@ pub(crate) fn bind_variable(cmd: &str, doc: &mut Document, ids: &[NodeId], field
     };
     for i in ids {
         let n = doc.get_mut(*i)?;
+        // A fill binding is a layer-level fill edit: a text's characters' own fills go first (the
+        // list they shared becomes the layer's), so the bound paint is the one they show.
+        if vid.is_some() && matches!(slot, Some((true, _))) {
+            super::lists::take_character_fills(n);
+        }
         let prev = match slot {
             Some((fills, idx)) => paint_binding_key(n, fills, idx).and_then(|k| n.bound.get(k)).cloned(),
             None => n.bound.get(field).cloned(),

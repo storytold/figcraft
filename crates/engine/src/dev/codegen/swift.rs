@@ -1,7 +1,7 @@
 use super::{
     CodeLang, Color, Ctx, Document, GradientKind, ImageScaleMode, LayoutMode, Node, NodeId, NodeKind, PADDING, Paint, PaintKind, drop_shadow,
     first_fill, gradient_axis, gradient_stops, image_asset, indent, literal, named, native_gradient_kind, num, paints_a_box, pattern_notes, radius,
-    stroke_color, visible_fills,
+    stroke_color, text_paints, visible_fills,
 };
 
 // ------------------------------------------------------------------ SwiftUI
@@ -77,6 +77,22 @@ fn swift_shape_fills(doc: &Document, n: &Node, shape: &str) -> Vec<String> {
     mods
 }
 
+/// The modifiers colouring a text layer's glyphs: the bottom fill as its foreground style, and each
+/// fill above it laid over the text as that paint masked by `same` (the same text and font). One
+/// colour stays the `foregroundColor` it always was: `fill`, the bottom one under its variable's name.
+fn swift_text_fills(doc: &Document, n: &Node, fill: Option<&str>, same: &str) -> Vec<String> {
+    let paints = text_paints(n);
+    match paints.as_slice() {
+        [] => Vec::new(),
+        [(_, p)] if matches!(p.kind, PaintKind::Solid { .. }) => fill.map(|c| format!(".foregroundColor({c})")).into_iter().collect(),
+        [(i, bottom), above @ ..] => {
+            let bottom = swift_paint(doc, n, *i, bottom).map(|(c, _)| format!(".foregroundStyle({c})"));
+            let above = above.iter().filter_map(|(i, p)| swift_paint(doc, n, *i, p)).map(|(c, _)| format!(".overlay({c}.mask({same}))"));
+            bottom.into_iter().chain(above).collect()
+        }
+    }
+}
+
 fn swift_weight(w: u16) -> &'static str {
     match w {
         0..=150 => ".thin",
@@ -144,15 +160,14 @@ fn swift_layer(ctx: &Ctx, n: &Node, depth: usize, out: &mut String, extra: &[Str
         NodeKind::Text(t) => {
             let text = ctx.param(n, "characters").map_or_else(|| bound(&["characters"], literal(&t.characters, false)), |p| p.ident.clone());
             out.push_str(&format!("{pad}Text({text})\n"));
-            mods.push(format!(
+            let font = format!(
                 ".font(.custom({}, size: {}).weight({}))",
                 bound(&["fontFamily"], literal(&t.style.font_family, false)),
                 bound(&["fontSize"], num(t.style.font_size)),
                 swift_weight(t.style.weight())
-            ));
-            if let Some(c) = &fill {
-                mods.push(format!(".foregroundColor({c})"));
-            }
+            );
+            mods.push(font.clone());
+            mods.extend(swift_text_fills(doc, n, fill.as_deref(), &format!("Text({text}){font}")));
         }
         NodeKind::Ellipse { .. } => {
             out.push_str(&format!("{pad}Ellipse()\n"));

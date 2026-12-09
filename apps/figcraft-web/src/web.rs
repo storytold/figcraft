@@ -13,6 +13,9 @@ const STOPPED_ID: &str = "figcraft_stopped";
 const NAME_KEY: &str = "figcraft.userName";
 /// The local storage key the board timer's music settings are kept under ([`crate::kept`]).
 const MUSIC_KEY: &str = "figcraft.timerMusic";
+/// The local storage key your own keyboard shortcuts are kept under ([`crate::kept`]): a shortcuts
+/// file, as Save… in the Keyboard shortcuts panel writes it.
+const SHORTCUTS_KEY: &str = "figcraft.shortcuts";
 /// The local storage key the recovery copies are kept under ([`crate::recovery`]): a JSON list of
 /// base64 `.figcraft` files.
 const RECOVERY_KEY: &str = "figcraft.recovery";
@@ -96,6 +99,9 @@ pub fn start() {
                     }
                     crate::kept::restore_name(&mut session, local_storage().and_then(|s| s.get_item(NAME_KEY).ok().flatten()));
                     crate::kept::restore_timer_music(&mut session, local_storage().and_then(|s| s.get_item(MUSIC_KEY).ok().flatten()));
+                    // Before the app is made, so the menus and the canvas start with your keys.
+                    let shortcuts_left_out =
+                        crate::kept::restore_shortcuts(&mut session, local_storage().and_then(|s| s.get_item(SHORTCUTS_KEY).ok().flatten()));
                     // A page that only presents leaves the files the last page kept for the editor, and so
                     // does a host's page: the host keeps its files, and the copies are the origin's.
                     let recovered = crate::recovery::reopen(&mut session, app_bridge.is_none() && present.is_none(), take_unsaved);
@@ -103,16 +109,19 @@ pub fn start() {
                     // whatever arrives on the socket wakes the page for a frame.
                     let ctx = cc.egui_ctx.clone();
                     session.live.install(Box::new(figcraft_collab_net::NetLink::new(std::sync::Arc::new(move || ctx.request_repaint()))));
+                    let shortcuts = crate::kept::KeptShortcuts::new(&session.prefs);
                     let mut fig = FigApp::new(
                         session,
                         Box::new(WebServices {
                             reduce_motion,
                             ctx: cc.egui_ctx.clone(),
                             host: app_bridge.clone(),
+                            shortcuts,
                             sound: crate::sound::WebSound::new(),
                         }),
                     );
                     fig.note_recovered(recovered);
+                    fig.note_shortcuts_left_out(&shortcuts_left_out);
                     // A workspace opens on its files: Home ▸ Online lists the team's.
                     if workspace.is_some() {
                         fig.ui.home_view.section = figcraft_ui_egui::home::Section::Online;
@@ -354,6 +363,8 @@ struct WebServices {
     ctx: egui::Context,
     /// The host bridge in host mode: files are handed over instead of downloaded ([`crate::host`]).
     host: Option<crate::host::Bridge>,
+    /// The shortcuts the storage holds as far as this page knows: only a change here is written.
+    shortcuts: crate::kept::KeptShortcuts,
     /// The board timer's music ([`crate::sound`]).
     sound: crate::sound::WebSound,
 }
@@ -438,14 +449,25 @@ impl Services for WebServices {
     fn reduce_motion(&self) -> bool {
         self.reduce_motion.as_ref().is_some_and(web_sys::MediaQueryList::matches)
     }
-    /// Only your name and timer music are kept ([`crate::kept`]): the rest starts afresh with each
-    /// page.
+    /// Only your name, your timer music and your own shortcuts are kept ([`crate::kept`]): the rest
+    /// starts afresh with each page.
     fn save_prefs(&mut self, prefs: &figcraft_engine::Prefs) {
-        if let Some(Err(e)) = local_storage().map(|s| s.set_item(NAME_KEY, &prefs.user_name)) {
+        let Some(storage) = local_storage() else { return };
+        if let Err(e) = storage.set_item(NAME_KEY, &prefs.user_name) {
             log::warn!("couldn't keep your name: {e:?}");
         }
-        if let Some(Err(e)) = local_storage().map(|s| s.set_item(MUSIC_KEY, &crate::kept::timer_music(&prefs.timer_music))) {
+        if let Err(e) = storage.set_item(MUSIC_KEY, &crate::kept::timer_music(&prefs.timer_music)) {
             log::warn!("couldn't keep the timer music: {e:?}");
+        }
+        // Only when they changed in this page: another tab may have kept newer ones.
+        let Some(now) = self.shortcuts.changed(prefs) else { return };
+        let kept = match &now {
+            Some(file) => storage.set_item(SHORTCUTS_KEY, file),
+            None => storage.remove_item(SHORTCUTS_KEY),
+        };
+        match kept {
+            Ok(()) => self.shortcuts.written(now),
+            Err(e) => log::warn!("couldn't keep your shortcuts: {e:?}"),
         }
     }
     /// Web Audio, where the browser has it.

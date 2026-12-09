@@ -134,7 +134,7 @@ pub struct DocState {
     /// When it does, the canvas fits the selection rather than the page: a join link named a layer
     /// to open on (`&node=`), selected before the canvas had its size.
     pub fit_selection_when_sized: bool,
-    /// Emotes showing on the board, yours and others' in its live session (not saved).
+    /// Emotes showing on the board or file, yours and others' in its live session (not saved).
     pub emotes: Vec<crate::board::EmoteBurst>,
 }
 

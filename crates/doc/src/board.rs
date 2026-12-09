@@ -3,7 +3,7 @@
 //! Board objects are ordinary nodes (frames, vectors, text) with a [`BoardItem`] on them, so
 //! rendering, hit testing, undo, saving, export, copy and paste and live sessions treat them like
 //! any other layer. The metadata says what the object is for: which text a sticky note fits, what
-//! a connector joins, who placed a stamp.
+//! a connector joins, who placed a stamp or sticker.
 
 use std::f64::consts::FRAC_1_SQRT_2;
 
@@ -64,6 +64,15 @@ pub enum BoardItem {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         on: Option<NodeId>,
     },
+    /// A sticker: a frame holding its picture's parts (vectors scaled with it), who placed it, and
+    /// the object it sits on, as a stamp's (it moves with it).
+    Sticker {
+        sticker: crate::Sticker,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        author: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on: Option<NodeId>,
+    },
     /// A marker or highlighter stroke (what the eraser takes).
     Ink,
     /// A table: a frame of row frames holding cell frames with text (its column lines are thin
@@ -112,6 +121,7 @@ impl BoardItem {
                 | BoardItem::Shape { .. }
                 | BoardItem::Label { .. }
                 | BoardItem::Stamp { .. }
+                | BoardItem::Sticker { .. }
                 | BoardItem::Table
                 | BoardItem::MindNode { .. }
                 | BoardItem::CodeBlock { .. }
@@ -128,20 +138,37 @@ impl BoardItem {
         )
     }
 
-    /// Who made it (stickies and stamps; empty when unknown).
+    /// Who made it (stickies, stamps and stickers; empty when unknown).
     pub fn author(&self) -> &str {
         match self {
-            BoardItem::Sticky { author } | BoardItem::Stamp { author, .. } => author,
+            BoardItem::Sticky { author } | BoardItem::Stamp { author, .. } | BoardItem::Sticker { author, .. } => author,
             _ => "",
         }
     }
 
+    /// What a stamp or sticker sits on (`Some(None)`: nothing); `None` for other objects.
+    pub fn stuck_on(&self) -> Option<Option<NodeId>> {
+        match self {
+            BoardItem::Stamp { on, .. } | BoardItem::Sticker { on, .. } => Some(*on),
+            _ => None,
+        }
+    }
+
+    /// What a stamp or sticker sits on, to change; `None` for other objects.
+    pub fn stuck_on_mut(&mut self) -> Option<&mut Option<NodeId>> {
+        match self {
+            BoardItem::Stamp { on, .. } | BoardItem::Sticker { on, .. } => Some(on),
+            _ => None,
+        }
+    }
+
     /// Point the layers this object refers to (a connector's ends, a label's connector, the object
-    /// a stamp sits on) at their copies in `map`; a connector's or label's others stay, and a stamp
-    /// whose object wasn't copied sits on nothing (its object isn't among the copies).
+    /// a stamp or sticker sits on) at their copies in `map`; a connector's or label's others stay,
+    /// and a stamp or sticker whose object wasn't copied sits on nothing (its object isn't among
+    /// the copies).
     pub fn remap(&mut self, map: &std::collections::BTreeMap<NodeId, NodeId>) {
         match self {
-            BoardItem::Stamp { on, .. } => {
+            BoardItem::Stamp { on, .. } | BoardItem::Sticker { on, .. } => {
                 *on = on.and_then(|o| map.get(&o).copied());
             }
             BoardItem::Connector(c) => {
@@ -179,6 +206,7 @@ impl BoardItem {
             BoardItem::Connector(_) => "connector",
             BoardItem::Label { .. } => "label",
             BoardItem::Stamp { .. } => "stamp",
+            BoardItem::Sticker { .. } => "sticker",
             BoardItem::Ink => "ink",
             BoardItem::Table => "table",
             BoardItem::MindNode { .. } => "mindNode",
@@ -663,7 +691,8 @@ pub struct MarkPart {
 pub const STAMP_SIZE: f64 = 40.0;
 
 /// The object a stamp at `p` among `parent`'s layers sits on: the topmost child of `parent` whose
-/// box holds `p`, other than stamps, connectors and their labels, ink and `except`.
+/// box holds `p`, other than stamps, stickers, connectors and their labels, ink and `except`.
+/// Stickers sit on objects by the same rules.
 pub fn stamp_target(doc: &crate::Document, parent: NodeId, p: Point, except: Option<NodeId>) -> Option<NodeId> {
     let top = doc.node(parent)?.children.clone();
     top.into_iter().rev().filter(|c| Some(*c) != except).find(|c| stamp_takes(doc, *c) && doc.world_bounds(*c).is_some_and(|b| b.contains(p)))
@@ -686,10 +715,15 @@ pub fn stamp_holder(doc: &crate::Document, parent: NodeId) -> bool {
     doc.node(parent).and_then(|p| p.board.as_ref()).is_some_and(|b| matches!(b, BoardItem::Sticky { .. } | BoardItem::Shape { .. }))
 }
 
-/// Whether layer `id` is one a stamp may sit on: visible, and not a stamp, connector, label or ink.
+/// Whether layer `id` is one a stamp may sit on: visible, and not a stamp, sticker, connector,
+/// label or ink.
 fn stamp_takes(doc: &crate::Document, id: NodeId) -> bool {
     doc.node(id).is_some_and(|n| {
-        n.visible && !matches!(n.board, Some(BoardItem::Stamp { .. } | BoardItem::Connector(_) | BoardItem::Label { .. } | BoardItem::Ink))
+        n.visible
+            && !matches!(
+                n.board,
+                Some(BoardItem::Stamp { .. } | BoardItem::Sticker { .. } | BoardItem::Connector(_) | BoardItem::Label { .. } | BoardItem::Ink)
+            )
     })
 }
 

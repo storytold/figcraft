@@ -146,6 +146,9 @@ pub struct Prefs {
     pub home_order: String,
     /// The colour picker's contrast row judges at AAA instead of AA.
     pub contrast_aaa: bool,
+    /// The colour picker's contrast section is open: its level choice shows, and lines on the
+    /// colour area part the colours that pass from those that fail.
+    pub contrast_open: bool,
     /// The View menu's toggles turned on or off (rulers, pixel grid, snapping…), by command id:
     /// files opened or made later start with them. Missing: the toggle's default.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -283,6 +286,7 @@ impl Default for Prefs {
             home_sort: "modified".into(),
             home_order: "desc".into(),
             contrast_aaa: false,
+            contrast_open: false,
             view: BTreeMap::new(),
             design_review_ignored: BTreeMap::new(),
             board_grid: Default::default(),

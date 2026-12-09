@@ -84,6 +84,7 @@ pub use dev::tailwind;
 pub use dev::uno_export;
 pub use dev::visual_compare;
 pub use extensions::plugin_directory;
+pub(crate) use extensions::plugin_team;
 pub use extensions::plugins;
 pub use extensions::widgets;
 pub use selection::rename;
@@ -297,6 +298,8 @@ mod board_reshape_tests;
 mod board_route_around_tests;
 #[cfg(test)]
 mod board_shape_fit_tests;
+#[cfg(test)]
+mod board_sticker_tests;
 #[cfg(test)]
 mod board_table_columns_tests;
 #[cfg(test)]
@@ -686,6 +689,8 @@ mod plugin_network_tests;
 #[cfg(test)]
 mod plugin_panels_tests;
 #[cfg(test)]
+mod plugin_team_libraries_tests;
+#[cfg(test)]
 pub(crate) mod plugins_tests;
 #[cfg(test)]
 mod progressive_blur_tests;
@@ -891,6 +896,8 @@ mod view_behaviour_tests;
 mod vote_history_tests;
 #[cfg(test)]
 mod vue_codegen_tests;
+#[cfg(test)]
+mod webm_import_tests;
 #[cfg(test)]
 mod widget_hover_tests;
 #[cfg(test)]
