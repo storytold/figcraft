@@ -151,6 +151,38 @@ fn concurrent_opening_page_choices_open_on_the_one_the_session_took_last() {
     assert!(both_flagged > 0, "the race leaves both pages flagged");
 }
 
+/// One person chooses the page the file already opens on as published (so its `current_page`
+/// doesn't change), the other another page, at once: in either order the choice that reaches the
+/// server last is where a joiner lands, and a save by either of them reopens on it.
+#[test]
+fn choosing_the_published_page_against_another_wins_when_it_arrives_last() {
+    for (last, label) in [(1usize, "the published page last"), (0, "the other page last")] {
+        let mut room = Room::new(base(), 2, 3);
+        let published = room.server.document().current_page.unwrap();
+        let other = id_of(&ex(room.s(0), "page.add", json!({"name": "Other"})));
+        room.settle();
+        assert_eq!(room.server.document().current_page, Some(published), "{label}: unchanged by page.add");
+        ex(room.s(0), "page.setOpening", json!({"id": other}));
+        ex(room.s(1), "page.setOpening", json!({"id": published}));
+        room.send_up(1 - last);
+        room.send_up(last);
+        room.settle();
+        room.check();
+        let want = if last == 1 { published } else { other };
+        let doc = room.server.document().clone();
+        let flagged = |p: NodeId| matches!(doc.node(p).map(|n| &n.kind), Some(NodeKind::Page { opening: true, .. }));
+        assert!(flagged(published) && flagged(other), "{label}: the race leaves both flagged");
+        assert_eq!(joined(&doc, LINK).page().unwrap(), want, "{label}: a joiner lands on the last choice");
+        for i in 0..2 {
+            assert_eq!(Session::with_document(saved(room.s(i))).page().unwrap(), want, "{label}: person {i}'s save reopens on it");
+        }
+        // The clearing on the way is no step of its own: one undo takes the choice back.
+        let depth = room.s(1).undo_depth().0;
+        assert_eq!(room.s(1).execute("edit.undo", &json!({})).unwrap()["undone"], true);
+        assert_eq!(room.s(1).undo_depth().0 + 1, depth, "{label}: one step");
+    }
+}
+
 #[test]
 fn a_spotlight_still_takes_a_joiner_to_the_presenter_s_page() {
     let (mut s, [_, two, three], _) = three_pages();
