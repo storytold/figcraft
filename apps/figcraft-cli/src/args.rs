@@ -198,9 +198,14 @@ pub struct ConvertArgs {
     #[arg(long)]
     pub in_place: bool,
     /// Write nothing and fail (exit 1, listing why) when OUT would leave out or change content.
-    /// For .fig and .penpot, which report what they can't hold, and .figcraft, which holds everything
+    /// For .fig and .penpot, which report what they can't hold, and .figcraft, which holds everything.
+    /// With --library, also when frames stay unlinked
     #[arg(long)]
     pub strict: bool,
+    /// Enable this .figcraft library and link the frames a REST JSON import made of its components'
+    /// instances back into instances, before writing OUT (repeatable)
+    #[arg(long, value_name = "PATH")]
+    pub library: Vec<String>,
     #[command(flatten)]
     pub roots: RootArgs,
 }
@@ -551,6 +556,11 @@ mod tests {
     fn convert_render_run_commands_perf() {
         let Command::Convert(a) = ok(&["convert", "in.svg", "out.figcraft"]) else { panic!("convert") };
         assert_eq!((a.input.as_str(), a.output.as_str()), ("in.svg", "out.figcraft"));
+        assert!(a.library.is_empty());
+        let Command::Convert(a) = ok(&["convert", "screen.json", "out.figcraft", "--library", "kit.figcraft", "--library=icons.figcraft"]) else {
+            panic!("convert")
+        };
+        assert_eq!(a.library, ["kit.figcraft", "icons.figcraft"]);
         let Command::Render(a) = ok(&["render", "doc.figcraft", "--out", "doc.png", "--scale=0.5", "--page", "P"]) else { panic!("render") };
         assert_eq!((a.out.as_str(), a.scale.scale, a.page.as_deref()), ("doc.png", 0.5, Some("P")));
         let Command::Run(a) = ok(&["run", "s.jsonl", "--in", "a.figcraft", "--out", "b.figcraft", "--automation-write-root", "."]) else {

@@ -12,7 +12,7 @@ the flags; this page explains what they do.
 0. So does `--help` or `-h` after a subcommand (`figcraft-cli mcp --help`), even after a mistake on
 the same line. `--version` (or `-V`, also after a subcommand) prints the version. Bad arguments are usage errors, caught
 before any work starts: an option the subcommand doesn't take, an option given twice (only the
-automation roots repeat), a missing or bad value (`--scale 0`, `--format bmp`, `--attach nope`)
+automation roots and `convert --library` repeat), a missing or bad value (`--scale 0`, `--format bmp`, `--attach nope`)
 and `mcp --attach` with automation roots. They print `error: …` on stderr and exit with code 2.
 Failures exit with 1. The CLI never panics on input.
 
@@ -224,7 +224,7 @@ figcraft-cli export app.figcraft -o poster.pdf --node "Poster" --bleed 3mm --cro
 figcraft-cli export app.figcraft -o handoff.fig
 ```
 
-### `convert <in> <out> [--in-place] [--strict]`
+### `convert <in> <out> [--in-place] [--strict] [--library <path>]…`
 
 By extension. Inputs: `.figcraft`, `.json` (FigCraft or REST API file JSON), `.fig` (best effort), `.sketch` (Sketch 48 or newer, best effort),
 `.xd` (Adobe XD, best effort), `.penpot` (Penpot 2.x archive, best effort), `.svg` (an editable frame: groups,
@@ -238,7 +238,22 @@ frames, one page each), `.fig` (the whole file, experimental, as `export --forma
 
 When converting from a `.penpot` file, import warnings are printed to stderr as `note:` lines.
 `--strict` refuses to write a `.fig` or `.penpot` `<out>` that would leave out or change content,
-as for `export` (a `.figcraft` `<out>` keeps everything); with other outputs it is a usage error.
+as for `export` (a `.figcraft` `<out>` keeps everything); with other outputs it is a usage error,
+unless `--library` is given.
+
+`--library <path>` (repeatable) links a REST JSON import to its libraries. A REST import brings an
+instance of a library component in as a frame that keeps the component's key; for each `.figcraft`
+library file given, `convert` enables it as `library.add {path}` does, then runs `library.relink`
+(Link instances to library) on it, so the frames whose key the library publishes become instances of
+the library's component before `<out>` is written. stderr says how many frames were linked and how
+many stayed frames, for example `library: linked 12 frame(s), 1 unlinked`. A library that can't be
+read (missing, not a `.figcraft` file, or not a published library) is a usage error, exit 2, and
+nothing is written. With `--strict`, a frame left unlinked fails the conversion (exit 1) and nothing
+is written, whatever the output format.
+
+```sh
+figcraft-cli convert screen.json screen.figcraft --library kit.figcraft --library icons.figcraft
+```
 
 ### `render <file> -o <out.png> [--scale N] [--page NAME]`
 
