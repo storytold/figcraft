@@ -284,14 +284,16 @@ The list shows each plugin's latest version, author (as the publisher typed it),
 access it asks for and, for a plugin that [reads the web](#using-plugins), the hosts it reads
 from; the search filters it. **Install** opens a confirmation that lists what the plugin asks
 permission to do (read or edit the document, the commands it may call, whether it draws a widget,
-the hosts it may read from the web), the server it comes from and its SHA-256; only its
+the hosts it may read from the web), the server it comes from, who signed it (its publisher key's
+short fingerprint, or "Unsigned", see [Signing](#signing-plugins)) and its SHA-256; only its
 **Install** button downloads and installs it. A plugin whose manifest asks for other hosts than
 the directory showed is refused (`plugin.directory.install` installs a plugin that reads from the
 web only with the hosts shown passed as `hosts`, and refuses one that reads from others). The app never waits for the server: while the listing or the download is on its way,
 Browse shows "Fetching from the server…" and the confirmation "Installing…", each with **Cancel**,
 and the rest of the app keeps working (closing the window cancels too). The window is drawn again
 only when the answer arrives. Scripts, the CLI, the control channel and the MCP server get their
-answer from the same commands as before, waiting for it. The download must match the SHA-256 the directory lists, and the bundle is then
+answer from the same commands as before, waiting for it. The download must match the SHA-256 the directory lists, a signed one must carry a
+signature by the publisher key shown that verifies over that SHA-256, and the bundle is then
 checked like an imported plugin (manifest, plugin API version, the module compiled but not run,
 asset names) before anything is written. A plugin installed this way runs in the same sandbox,
 with the same limits and its manifest's permissions, as any other.
@@ -313,7 +315,9 @@ from one) for newer versions, without waiting for them. A plugin with a newer ve
 when they differ (a web host added or changed counts), the row says so and Update first shows the
 confirmation with the new permissions. A server that can't be reached is skipped until the next check, and nothing is
 downloaded until you press Update. Scripts and MCP run the same check with
-`plugin.directory.updates`.
+`plugin.directory.updates`. An update signed by another publisher key than the installed version,
+or an unsigned update to a signed plugin, is never installed: its row says why and offers no
+Update (remove the plugin first if you trust the new publisher).
 
 **Publishing.** A plugin folder holds `figcraft-plugin.json`, the module its `main` names and, if
 you like, an `assets/` folder of up to 32 plain files (an icon, a licence) that are installed with
@@ -331,6 +335,24 @@ than that can't show them, so the app doesn't publish such a plugin there, and i
 from it is refused ("it asks for network access, which a plugin directory can't show yet").
 `plugin.directory.unpublish` (or the operator's `figcraft-server plugins
 remove`) takes a version, or the whole plugin, down; installed copies keep working.
+
+<a id="signing-plugins"></a>**Signing.** The server's key says who may publish to a directory, not
+who made a plugin. To let people tell, sign your plugins with a publisher key of your own:
+
+```sh
+figcraft-cli plugin keygen ~/figcraft-publisher.key
+FIGCRAFT_SERVER_KEY=<key> figcraft-cli plugin publish target/plugins/dist/counter --server ws://host:47900/ --sign-key ~/figcraft-publisher.key
+```
+
+`keygen` writes a new Ed25519 key pair to a file (never over an existing one) and prints its
+fingerprint; keep the file private and backed up, since whoever has it signs as you and updates to
+your plugins must be signed with it. `publish --sign-key` (or `signKey` with
+`plugin.directory.publish`) signs the bundle's SHA-256 and sends the signature with the public key;
+the server keeps them, only when the signature verifies, and lists them with the plugin. The app
+checks the signature when it downloads the bundle and refuses one that doesn't verify; the install
+confirmation shows the key's fingerprint, and the installed plugin remembers the key so that only
+updates signed with it are installed. Unsigned plugins publish and install as before. A server
+older than signatures can't keep them, so the app doesn't publish a signed plugin there.
 
 **In the browser** Manage plugins browses a directory and installs from it as the desktop app
 does, but there is no folder to keep a plugin in, so it lasts as long as the page. Scripts through

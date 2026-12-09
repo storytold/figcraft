@@ -118,7 +118,8 @@ fn dispatch(cli: Cli, io: &mut Io) -> CliResult<i32> {
         }
         // `--attach` conflicts with the roots: the app runs the commands, only its own roots can confine them.
         Command::Mcp(_) => mcp(mcp_plan.ok_or_else(|| CliError::Failed("no MCP plan".into()))?, io),
-        Command::Plugin { command: PluginCommand::Publish(a) } => publish_plugin(&a.folder, &a.server, a.key.as_deref(), io),
+        Command::Plugin { command: PluginCommand::Publish(a) } => publish_plugin(&a.folder, &a.server, a.key.as_deref(), a.sign_key.as_deref(), io),
+        Command::Plugin { command: PluginCommand::Keygen(a) } => plugin_keygen(std::path::Path::new(&a.file), io),
         Command::Connect { command: ConnectCommand::Publish(a) } => {
             confined(&a.roots, || files::connect_publish(&a.file, &a.mappings, a.dry_run, io))
         }
@@ -152,8 +153,9 @@ fn commands(as_json: bool, filter: Option<&str>, io: &mut Io) {
 }
 
 /// Publish the plugin folder `folder` to the plugin directory at `server` (the key from the address
-/// or `FIGCRAFT_SERVER_KEY`); never prints the key.
-fn publish_plugin(folder: &str, server: &str, key: Option<&str>, io: &mut Io) -> CliResult<i32> {
+/// or `FIGCRAFT_SERVER_KEY`), signed with the publisher key file `sign_key` if given; never prints
+/// the key.
+fn publish_plugin(folder: &str, server: &str, key: Option<&str>, sign_key: Option<&str>, io: &mut Io) -> CliResult<i32> {
     let address = server.split('?').next().unwrap_or_default().to_string();
     let server = match key.map(str::trim) {
         Some(key) if !server.contains("key=") && !key.is_empty() => format!("{address}?key={key}"),
@@ -161,18 +163,63 @@ fn publish_plugin(folder: &str, server: &str, key: Option<&str>, io: &mut Io) ->
     };
     let mut h = figcraft_mcp::Headless::new();
     use figcraft_mcp::Backend as _;
-    let r = h.call("engine.execute", json!({"command": "plugin.directory.publish", "params": {"path": folder, "server": server}}))?;
+    let mut params = json!({"path": folder, "server": server});
+    if let Some(file) = sign_key {
+        params["signKey"] = json!(file);
+    }
+    let r = h.call("engine.execute", json!({"command": "plugin.directory.publish", "params": params}))?;
     let e = &r["published"];
     outln!(
         io,
-        "Published {} {} ({}) to {address}: {} bytes, SHA-256 {}",
+        "Published {} {} ({}) to {address}: {} bytes, SHA-256 {}, {}",
         e["name"].as_str().unwrap_or_default(),
         e["version"].as_str().unwrap_or_default(),
         e["id"].as_str().unwrap_or_default(),
         e["bytes"],
-        e["sha256"].as_str().unwrap_or_default()
+        e["sha256"].as_str().unwrap_or_default(),
+        match r["fingerprint"].as_str() {
+            Some(f) => format!("signed by publisher key {f}"),
+            None => "unsigned".to_string(),
+        }
     );
     Ok(0)
+}
+
+/// Write a new publisher key to `file` (never over an existing file; readable only by its owner
+/// where the system has such permissions) and print its fingerprint.
+fn plugin_keygen(file: &std::path::Path, io: &mut Io) -> CliResult<i32> {
+    use figcraft_plugin::signing::{PublisherKey, fingerprint};
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).map_err(|e| CliError::Failed(format!("no secure random numbers: {e}")))?;
+    let key = PublisherKey::from_seed(seed);
+    write_new(file, key.to_file().as_bytes()).map_err(|e| {
+        CliError::Failed(match e.kind() {
+            std::io::ErrorKind::AlreadyExists => format!("{} already exists: keygen never writes over a key", file.display()),
+            _ => format!("couldn't write {}: {e}", file.display()),
+        })
+    })?;
+    outln!(io, "Wrote a publisher key to {}.", file.display());
+    outln!(io, "Fingerprint: {}", fingerprint(&key.public_hex()));
+    outln!(
+        io,
+        "Keep the file private and backed up: whoever has it can sign plugins as you, and updates to plugins you sign must be signed with it."
+    );
+    Ok(0)
+}
+
+/// Write `bytes` to a new file at `path`, readable and writable only by its owner on Unix.
+fn write_new(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut f = options.open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()
 }
 
 /// How `figcraft-cli mcp` serves.

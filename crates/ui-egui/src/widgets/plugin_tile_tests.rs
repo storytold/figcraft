@@ -94,7 +94,12 @@ fn the_palette_and_the_plugins_window_draw_each_plugins_tile() {
         json!({"id": "org.test.plain", "name": "Plain", "main": "p.wasm"}),
     ] {
         let manifest = figcraft_engine::plugins::Manifest::from_value(&manifest).unwrap();
-        s.prefs.plugins.push(InstalledPlugin { manifest, path: Some(dir.join("figcraft-plugin.json").to_string_lossy().into()), source: None });
+        s.prefs.plugins.push(InstalledPlugin {
+            manifest,
+            path: Some(dir.join("figcraft-plugin.json").to_string_lossy().into()),
+            source: None,
+            publisher: None,
+        });
     }
     let mut u = crate::layers_drag_tests::Ui::new(s);
     // One surface at a time: the palette and the Plugins window overlap.

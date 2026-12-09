@@ -149,6 +149,7 @@ fn help_after_a_subcommand_prints_the_usage() {
         &["run", "--help"],
         &["commands", "--help"],
         &["plugin", "publish", "--help"],
+        &["plugin", "keygen", "--help"],
         &["perf", "--help"],
         &["mcp", "--attach", "notaport", "--help"],
         &["mcp", "--bogus", "--help"],
@@ -163,6 +164,49 @@ fn help_after_a_subcommand_prints_the_usage() {
     let out = bin().args(["commands", "--filter=--help"]).output().unwrap();
     assert_eq!(out.status.code(), Some(0));
     assert!(!String::from_utf8_lossy(&out.stdout).contains("Usage:"), "--filter took `--help` as its text");
+}
+
+/// `plugin keygen` writes a new key that `plugin publish --sign-key` reads, and never writes over
+/// a key; publishing refuses a file that isn't one before anything is sent.
+#[test]
+fn plugin_keygen_makes_a_key_that_publish_signs_with() {
+    use figcraft_plugin::signing::{PublisherKey, fingerprint};
+    let d = tmp("keygen");
+    let (a, b) = (d.join("a.key"), d.join("b.key"));
+    let _ = std::fs::remove_file(&a);
+    let _ = std::fs::remove_file(&b);
+    let out = bin().args(["plugin", "keygen"]).arg(&a).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let key = PublisherKey::from_file(&std::fs::read_to_string(&a).unwrap()).unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains(&fingerprint(&key.public_hex())), "it prints the fingerprint");
+    assert!(bin().args(["plugin", "keygen"]).arg(&b).output().unwrap().status.success());
+    let other = PublisherKey::from_file(&std::fs::read_to_string(&b).unwrap()).unwrap();
+    assert_ne!(key.public_hex(), other.public_hex(), "every key is new");
+    // Never over an existing file.
+    let before = std::fs::read(&a).unwrap();
+    let out = bin().args(["plugin", "keygen"]).arg(&a).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("already exists"));
+    assert_eq!(std::fs::read(&a).unwrap(), before);
+    // A file that isn't a key is refused before the server is asked (there is none here).
+    let plugin = d.join("tiny");
+    std::fs::create_dir_all(&plugin).unwrap();
+    let wasm =
+        wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "figcraft_run") (param i32) (result i32) i32.const 0))"#).unwrap();
+    std::fs::write(plugin.join("tiny.wasm"), wasm).unwrap();
+    let manifest = r#"{"id": "org.example.tiny", "name": "Tiny", "version": "1.0.0", "main": "tiny.wasm", "permissions": {"access": "read"}}"#;
+    std::fs::write(plugin.join("figcraft-plugin.json"), manifest).unwrap();
+    std::fs::write(d.join("not.key"), "hello").unwrap();
+    let out = bin()
+        .args(["plugin", "publish"])
+        .arg(&plugin)
+        .args(["--server", "ws://127.0.0.1:9/", "--key", "k", "--sign-key"])
+        .arg(d.join("not.key"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("publisher key file"), "{}", String::from_utf8_lossy(&out.stderr));
+    let _ = std::fs::remove_dir_all(d);
 }
 
 #[test]

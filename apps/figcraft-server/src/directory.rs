@@ -25,6 +25,7 @@ use figcraft_collab::message::{PluginEntry, PluginReply, PluginReq};
 use figcraft_collab_net::net::Bucket;
 use figcraft_plugin::bundle::{Bundle, compare_versions, parse_version, sha256_hex};
 use figcraft_plugin::manifest::Access;
+use figcraft_plugin::signing;
 
 use crate::disk;
 use crate::store::now;
@@ -142,9 +143,16 @@ impl Directory {
                 Ok((entry, bundle)) => PluginReply::Bundle { entry, bundle },
                 Err(e) => failed(e),
             },
-            PluginReq::Publish { .. } | PluginReq::PublishWithHosts { .. } | PluginReq::Unpublish { .. } if !publisher => needs_key(),
+            PluginReq::Publish { .. } | PluginReq::PublishWithHosts { .. } | PluginReq::PublishSigned { .. } | PluginReq::Unpublish { .. }
+                if !publisher =>
+            {
+                needs_key()
+            }
             PluginReq::Publish { bundle } | PluginReq::PublishWithHosts { bundle } => {
                 self.publish(&bundle).map_or_else(failed, PluginReply::Published)
+            }
+            PluginReq::PublishSigned { bundle, publisher, signature } => {
+                self.publish_signed(&bundle, Some((&publisher, &signature))).map_or_else(failed, PluginReply::Published)
             }
             PluginReq::Unpublish { id, version } => self.unpublish(&id, version.as_deref()).map_or_else(failed, PluginReply::Removed),
         }
@@ -172,7 +180,13 @@ impl Directory {
         // A listing stays well within a message.
         let mut size = 0;
         out.retain(|e| {
-            size += 256 + e.name.len() + e.description.len() + e.author.len() + e.commands.iter().chain(&e.hosts).map(|c| c.len() + 8).sum::<usize>();
+            size += 256
+                + e.publisher.len()
+                + e.signature.len()
+                + e.name.len()
+                + e.description.len()
+                + e.author.len()
+                + e.commands.iter().chain(&e.hosts).map(|c| c.len() + 8).sum::<usize>();
             size <= MAX_LISTING
         });
         out
@@ -211,10 +225,16 @@ impl Directory {
         Ok((entry, bytes))
     }
 
-    /// Keep a bundle as a new version of its plugin, after checking all of it.
+    /// Keep an unsigned bundle as a new version of its plugin, after checking all of it.
+    pub fn publish(&mut self, bytes: &[u8]) -> Result<PluginEntry, String> {
+        self.publish_signed(bytes, None)
+    }
+
+    /// [`publish`](Self::publish), with its publisher's key and signature (`signed`: both hex),
+    /// which must verify.
     // shortcut: the bundle is checked (its module compiled) on the hub thread, like team libraries;
     // move it to a worker if large plugins make other sessions wait noticeably.
-    pub fn publish(&mut self, bytes: &[u8]) -> Result<PluginEntry, String> {
+    pub fn publish_signed(&mut self, bytes: &[u8], signed: Option<(&str, &str)>) -> Result<PluginEntry, String> {
         let max = self.cfg.max_plugin_bytes;
         if bytes.len() as u64 > max {
             return Err(format!("the plugin is {} KiB; this server keeps plugins up to {} KiB", bytes.len() >> 10, max >> 10));
@@ -235,6 +255,15 @@ impl Directory {
             return Err(format!("the directory keeps at most {} plugin versions: unpublish some first", self.cfg.max_plugins));
         }
         let sha = sha256_hex(bytes);
+        // A signature is kept only when it is the key's over this bundle, so a listed one always
+        // verifies (the app checks it again when it downloads the bundle).
+        let (publisher, signature) = match signed {
+            Some((key, sig)) => {
+                signing::verify(key, &sha, sig).map_err(|e| format!("not published: {e}"))?;
+                (key.trim().to_ascii_lowercase(), sig.trim().to_ascii_lowercase())
+            }
+            None => (String::new(), String::new()),
+        };
         let known = self.entries.iter().any(|e| e.sha256 == sha);
         if !known && self.total_bytes() + bytes.len() as u64 > self.cfg.max_total_bytes {
             return Err(format!("the directory is full ({} MiB): unpublish some plugins first", self.cfg.max_total_bytes >> 20));
@@ -257,6 +286,8 @@ impl Directory {
             published: now(),
             versions: Vec::new(),
             hosts: m.permissions.network.as_ref().map(|n| n.allowed_domains.clone()).unwrap_or_default(),
+            publisher,
+            signature,
         };
         fs::create_dir_all(&self.dir).map_err(|e| format!("couldn't keep the plugin: {e}"))?;
         let file = self.file(&sha);

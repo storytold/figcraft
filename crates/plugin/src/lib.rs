@@ -7,6 +7,7 @@
 pub mod bundle;
 pub mod manifest;
 mod sandbox;
+pub mod signing;
 pub mod widget;
 
 pub use manifest::{API_VERSION, Access, MANIFEST_FILE, Manifest, Network, Panel, Param, ParamKind, Permissions, Placement, PluginCommand};
@@ -23,6 +24,8 @@ mod network_tests;
 mod placement_tests;
 #[cfg(test)]
 mod save_file_tests;
+#[cfg(test)]
+mod signing_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

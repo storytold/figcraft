@@ -5,7 +5,7 @@
 //! engine's `plugin.*`, `plugin.directory.*` and `widget.*` commands.
 
 use egui::{Align2, Context, Id, RichText, Ui};
-use figcraft_engine::plugin_directory::{PluginEntry, installed_version, newer_version, pending_updates};
+use figcraft_engine::plugin_directory::{PluginEntry, entry_publisher, install_refusal, installed_version, newer_version, pending_updates, signing};
 use figcraft_engine::plugins::{Access, InstalledPlugin, OpenPanel, Param, ParamKind, Placement};
 use serde_json::{Map, Value, json};
 
@@ -181,7 +181,7 @@ pub(crate) fn picked(app: &mut FigApp, path: String) {
     let Some(v) = app.run("plugin.import", json!({"path": path, "check": true})) else { return };
     match serde_json::from_value::<figcraft_engine::plugins::Manifest>(v) {
         Ok(manifest) if manifest.permissions.needs_approval() => {
-            app.ui.plugins_manage.import = Some(InstalledPlugin { manifest, path: Some(path), source: None });
+            app.ui.plugins_manage.import = Some(InstalledPlugin { manifest, path: Some(path), source: None, publisher: None });
         }
         _ => import(app, &path, Value::Bool(false)),
     }
@@ -459,6 +459,9 @@ pub(crate) fn check_updates(app: &mut FigApp, ctx: &Context) {
 /// permissions turn out to differ, and the next try asks first.
 fn update(app: &mut FigApp, ctx: &Context, id: &str) {
     let Some(u) = pending_updates(&app.session).find(|u| u.entry.id == id).cloned() else { return };
+    if u.refused.is_some() {
+        return;
+    }
     if u.permissions_changed {
         app.ui.plugins_manage.confirm = Some(u.entry.id);
         app.ui.plugins_manage.confirm_update = true;
@@ -468,6 +471,7 @@ fn update(app: &mut FigApp, ctx: &Context, id: &str) {
         "id": u.entry.id,
         "version": u.entry.version,
         "sha256": u.entry.sha256,
+        "publisher": u.entry.publisher,
         "server": u.server,
         "confirm": true,
         "samePermissions": true,
@@ -562,7 +566,9 @@ fn installed_tab(app: &FigApp, ui: &mut Ui, t: &Tokens) -> Option<Manage> {
                 ui.label(RichText::new(&p.manifest.name).font(semibold(12.0)).color(t.text));
                 widgets::label(ui, &summary(p), t.text_secondary);
                 if let Some(u) = update {
-                    let notice = if u.permissions_changed {
+                    let notice = if u.refused.is_some() {
+                        publisher_notice(&app.session, &u.entry)
+                    } else if u.permissions_changed {
                         trf("Version {version} is available. It asks for other permissions.", &[("version", &u.entry.version)])
                     } else {
                         trf("Version {version} is available.", &[("version", &u.entry.version)])
@@ -574,7 +580,7 @@ fn installed_tab(app: &FigApp, ui: &mut Ui, t: &Tokens) -> Option<Manage> {
                 if widgets::button(ui, tr("Remove"), false, true).clicked() {
                     asked = Some(Manage::Remove(p.manifest.id.clone()));
                 }
-                if update.is_some() && widgets::button(ui, tr("Update"), true, !installing).clicked() {
+                if update.is_some_and(|u| u.refused.is_none()) && widgets::button(ui, tr("Update"), true, !installing).clicked() {
                     asked = Some(Manage::Update(p.manifest.id.clone()));
                 }
             });
@@ -709,6 +715,8 @@ fn confirm_window(app: &mut FigApp, ctx: &Context, t: &Tokens) {
         return;
     };
     let update = installed_version(&app.session, &e.id).is_some();
+    // Signed by another publisher key than the installed version (or unsigned): refused.
+    let refused = install_refusal(&app.session, &e).is_some();
     let installing = app.session.waiting_for(INSTALL);
     let title = if update { tr("Update plugin") } else { tr("Install plugin") };
     let (mut open, mut install, mut cancel) = (true, false, false);
@@ -765,12 +773,21 @@ fn confirm_window(app: &mut FigApp, ctx: &Context, t: &Tokens) {
                 t.text_secondary,
             );
             ui.add_space(4.0);
+            // Who signed it: the same key on every version means the same publisher.
+            match entry_publisher(&e) {
+                Some(key) => widgets::label(ui, &trf("Publisher key: {fingerprint}", &[("fingerprint", &signing::fingerprint(key))]), t.text),
+                None => widgets::label(ui, tr("Unsigned: nothing shows who published it."), t.text),
+            }
             widgets::label(ui, &trf("SHA-256: {sha}…", &[("sha", &e.sha256.get(..16).unwrap_or_default())]), t.text_secondary);
+            if refused {
+                ui.add_space(8.0);
+                ui.add(egui::Label::new(RichText::new(publisher_notice(&app.session, &e)).font(semibold(11.0)).color(t.text)).wrap());
+            }
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 if installing {
                     widgets::label(ui, tr("Installing…"), t.text_secondary);
-                } else {
+                } else if !refused {
                     install = widgets::button(ui, if update { tr("Update") } else { tr("Install") }, true, true).clicked();
                 }
                 cancel = widgets::button(ui, tr("Cancel"), false, true).clicked();
@@ -783,7 +800,7 @@ fn confirm_window(app: &mut FigApp, ctx: &Context, t: &Tokens) {
     }
     if install {
         // The window stays open (Installing…) until the download is in; an error leaves it open.
-        let params = json!({"id": e.id, "version": e.version, "sha256": e.sha256, "hosts": e.hosts, "server": server, "confirm": true});
+        let params = json!({"id": e.id, "version": e.version, "sha256": e.sha256, "hosts": e.hosts, "publisher": e.publisher, "server": server, "confirm": true});
         app.ui.plugins_manage.updating = app.ui.plugins_manage.confirm_update.then(|| e.id.clone());
         app.run_background(
             ctx,
@@ -797,6 +814,23 @@ fn confirm_window(app: &mut FigApp, ctx: &Context, t: &Tokens) {
                 app.toast(if update { trf("Updated {name}", args) } else { trf("Installed {name}", args) });
             }),
         );
+    }
+}
+
+/// Why version `e` can't replace the installed version of its plugin (see
+/// `plugin_directory::publisher_change`), with both keys' fingerprints.
+fn publisher_notice(s: &figcraft_engine::Session, e: &PluginEntry) -> String {
+    let have = s.prefs.plugins.iter().find(|p| p.manifest.id == e.id).and_then(|p| p.publisher.as_deref()).unwrap_or_default();
+    let have = signing::fingerprint(have);
+    match entry_publisher(e) {
+        Some(key) => trf(
+            "Version {version} is signed by another publisher key ({new}) than the installed version ({installed}), so it can't update it. Remove the plugin first if you trust the new publisher.",
+            &[("version", &e.version), ("new", &signing::fingerprint(key)), ("installed", &have)],
+        ),
+        None => trf(
+            "Version {version} isn't signed, but the installed version is signed by publisher key {installed}, so it can't update it. Remove the plugin first if you trust it unsigned.",
+            &[("version", &e.version), ("installed", &have)],
+        ),
     }
 }
 

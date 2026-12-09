@@ -77,8 +77,9 @@ enum Kind {
     /// Using `file`'s team library through link `link` of `access` (revoking it disconnects).
     Library { file: String, access: Access, link: Option<String> },
     /// Using the plugin directory; `publisher`: with the server's key; `hosts`: its client reads the
-    /// hosts plugins read from the web (`message::PLUGIN_HOSTS`).
-    Plugins { publisher: bool, hosts: bool },
+    /// hosts plugins read from the web (`message::PLUGIN_HOSTS`); `signatures`: and publisher
+    /// signatures (`message::PLUGIN_SIGNATURES`).
+    Plugins { publisher: bool, hosts: bool, signatures: bool },
     /// Publishing without the key, or managing the file `owns` with its owner token; `comments`:
     /// its client reads comment links.
     Hosting { owns: Option<String>, comments: bool },
@@ -325,9 +326,9 @@ impl<B: Backend> Hub<B> {
                 ClientMsg::Ping => self.answer(conn, &ServerMsg::Pong),
                 _ => self.kick(&[conn], "only library requests are spoken on this connection"),
             },
-            Some(Kind::Plugins { publisher, hosts }) => match msg {
+            Some(Kind::Plugins { publisher, hosts, signatures }) => match msg {
                 ClientMsg::Plugins(req) => {
-                    let reply = self.backend.plugins(ip, *publisher, req).for_client(*hosts);
+                    let reply = self.backend.plugins(ip, *publisher, req).for_client(*hosts, *signatures);
                     self.answer(conn, &ServerMsg::Plugins(Box::new(reply)));
                 }
                 ClientMsg::Ping => self.answer(conn, &ServerMsg::Pong),
@@ -560,8 +561,9 @@ impl<B: Backend> Hub<B> {
             return refuse(&c.out, &why);
         }
         let hosts = message::reads_plugin_hosts(&o.client_version);
-        let ready = PluginReply::Ready { publisher }.for_client(hosts);
-        self.take_in(conn, c, Kind::Plugins { publisher, hosts }, &ServerMsg::Plugins(Box::new(ready)));
+        let signatures = message::reads_plugin_signatures(&o.client_version);
+        let ready = PluginReply::Ready { publisher }.for_client(hosts, signatures);
+        self.take_in(conn, c, Kind::Plugins { publisher, hosts, signatures }, &ServerMsg::Plugins(Box::new(ready)));
     }
 
     /// An open hosting connection: what the server says about its hosting, then publishing (when

@@ -34,6 +34,10 @@ pub struct InstalledPlugin {
     /// The plugin directory it was installed from (`ws://host:port/`), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// The publisher key (Ed25519, hex) whose signature the installed version carried, when it
+    /// was signed; an update must be signed by the same key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher: Option<String>,
 }
 
 /// Saves only the plugins imported from a manifest file (the others can't be loaded again).
@@ -629,6 +633,7 @@ fn describe(s: &Session, p: &InstalledPlugin) -> Value {
     let mut v = serde_json::to_value(&p.manifest).unwrap_or_else(|_| json!({"id": p.manifest.id}));
     v["path"] = json!(p.path);
     v["source"] = json!(p.source);
+    v["publisher"] = json!(p.publisher.as_deref().map(figcraft_plugin::signing::fingerprint));
     v["loaded"] = json!(p.path.is_some() || s.plugins.modules.contains_key(&p.manifest.id));
     v
 }
@@ -664,7 +669,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     };
     figcraft_plugin::check_module(&wasm, &Limits::default()).map_err(|e| plugin_error(&manifest.name, e))?;
     crate::plugin_team::check_manifest(&manifest).map_err(|e| bad(cmd, format!("manifest: {e}")))?;
-    let mut out = describe(s, &InstalledPlugin { manifest: manifest.clone(), path: path.clone(), source: None });
+    let mut out = describe(s, &InstalledPlugin { manifest: manifest.clone(), path: path.clone(), source: None, publisher: None });
     if let Some(shown) = approval(&manifest) {
         out["approval"] = shown;
     }
@@ -684,7 +689,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, format!("{} asks to {}: check that (`check: true`) and pass `confirm: true`", manifest.name, asks(&manifest))));
         }
     }
-    out["replaced"] = json!(register(s, InstalledPlugin { manifest, path, source: None }, wasm));
+    out["replaced"] = json!(register(s, InstalledPlugin { manifest, path, source: None, publisher: None }, wasm));
     out["loaded"] = json!(true);
     Ok(out)
 }
