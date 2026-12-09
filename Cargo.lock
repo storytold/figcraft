@@ -3285,7 +3285,6 @@ dependencies = [
  "craft-host",
  "craft-i18n",
  "craft-keymap",
- "craft-tablet",
  "craft-theme",
  "craft-ui",
  "craft-update",
@@ -8909,6 +8908,7 @@ checksum = "9440ea3e5aeabb0ac63af70daf835274065238cdd0cec83418f417eae38bacee"
 name = "xtask"
 version = "0.20.0"
 dependencies = [
+ "base64 0.22.1",
  "figcraft-engine",
  "serde_json",
 ]

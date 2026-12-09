@@ -92,6 +92,8 @@ pub use craft_fig::{JAM_HEADER, is_fig, kiwi};
 #[cfg(test)]
 use craft_fig::{MAX_CANVAS, chunks, network};
 pub(crate) use craft_figma_rest::style_name;
+/// The ruler guides the `.fig` mapping left on a mapped layer, for the importer.
+pub(crate) use map::layer_guides;
 
 /// Largest image member read.
 const MAX_IMAGE: u64 = figcraft_doc::ImageData::MAX_BYTES;
@@ -185,8 +187,11 @@ fn import_inner(bytes: &[u8], name: &str, image_limit: u64, higher: bool, identi
     let sides = map::far_padding_fields(&schema);
     // Video fills come in as image fills of their video, which the editor plays (#856).
     let mut posters = map::video_fills(&mut msg);
+    // Video triggers and actions pass the shared mapper parked, and are put back after it.
+    let video_actions = map::video_interactions(&mut msg);
     let file_name = archive.file_name.as_deref().filter(|n| !n.trim().is_empty()).unwrap_or(name);
     let (mut json, mut warnings, networks) = map::to_rest_with(&msg, file_name, max_nodes, board, sides);
+    map::restore_video_interactions(&mut json, &video_actions);
     // The message goes before the layers are built, so the images it carries are copied out first.
     let embedded = embedded_copies(&msg, MAX_IMAGE);
     drop(msg);

@@ -161,7 +161,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "file.exportPrototypeHtml",
             "Export prototype as HTML",
-            "{path?, page? (page id, default the current page)}  one self-contained HTML file that plays the page's prototype in any browser, offline: every visible top-level frame as an image (starting at the first flow, else the first frame), click (mouse down / up), mouse enter and mouse leave interactions that navigate, go back or open a web link, while hovering that shows a frame until the pointer leaves (mouse and pen, not touch), and After delay ones that navigate, go back or open a web link once their screen has shown for the delay (screens change instantly); a navigate link plays its transition (dissolve, move in/out, push, slide in/out with their direction, duration and easing; smart animate as a dissolve; while hovering shows at once) and going back plays it reversed; returns {frames, warnings (what was left out: other triggers, delays on mouse triggers, overlays, scrolling, variables, smart animate played as dissolve)} and base64 `data` without a path",
+            "{path?, page? (page id, default the current page)}  one self-contained HTML file that plays the page's prototype in any browser, offline: every visible top-level frame as an image (starting at the first flow, else the first frame), click (mouse down / up), mouse enter and mouse leave interactions that navigate, go back or open a web link, while hovering that shows a frame until the pointer leaves (mouse and pen, not touch), and After delay ones that navigate, go back or open a web link once their screen has shown for the delay (screens change instantly); those of these triggers that set a variable, set a variable mode or have a conditional run all their actions in the page: number, string and boolean variables start at their values in the frame's modes, a conditional runs the first block whose condition holds (the operators of `proto.evaluate`), and the first of its links that acts is followed (mouse down on the press, mouse up on the release, the click only when mouse up did nothing, and from the keyboard all three in that order; while hovering shows the screen its first navigate goes to, and the variables it changed go back when the pointer leaves, but stay when a screen change ends it); a navigate link plays its transition (dissolve, move in/out, push, slide in/out with their direction, duration and easing; smart animate as a dissolve; while hovering shows at once) and going back plays it reversed; returns {frames, warnings (what was left out: other triggers, delays on mouse triggers, overlays, scrolling, colour variables, layers bound to variables keeping their exported look, smart animate played as dissolve)} and base64 `data` without a path",
             false,
             export_prototype_html
         ),
@@ -512,6 +512,7 @@ fn close(s: &mut Session, p: &Value) -> Result<Value> {
     let active_uid = s.docs.get(s.active).map(|d| d.uid);
     s.remember_view(i);
     s.remove_tabs(|d| d.uid == uid);
+    s.restore_closed(uid);
     if let Some(path) = reopenable {
         remember_closed(s, path);
     }

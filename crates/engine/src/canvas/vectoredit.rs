@@ -22,6 +22,8 @@ mod pointer;
 mod position_tests;
 pub mod regions;
 #[cfg(test)]
+mod regions_multi_tests;
+#[cfg(test)]
 mod regions_tests;
 #[cfg(test)]
 mod tests;
@@ -140,19 +142,55 @@ pub struct VectorEdit {
     pub region_topo: u64,
 }
 
-/// A layer in edit mode with its selected points and segments.
+/// A layer in edit mode with its selected points and segments, and its selected and hovered
+/// regions (as [`VectorEdit`] keeps them for the active layer).
 #[derive(Clone, Debug, PartialEq)]
 pub struct EditPart {
     pub id: NodeId,
     pub vertices: Vec<usize>,
     pub segments: Vec<usize>,
+    /// Selected regions (their points are in `vertices`).
+    pub regions: Vec<usize>,
+    /// The points in `vertices` selected only through `regions`.
+    pub region_vertices: Vec<usize>,
+    /// The region under the pointer (drawn hatched).
+    pub region_hover: Option<usize>,
+    /// The layer's [`VectorNetwork::topology_key`] the region indexes refer to.
+    pub region_topo: u64,
 }
 
 impl EditPart {
+    /// Layer `id` with points `vertices` and segments `segments` selected, no regions.
+    pub fn new(id: NodeId, vertices: Vec<usize>, segments: Vec<usize>) -> Self {
+        Self { id, vertices, segments, regions: vec![], region_vertices: vec![], region_hover: None, region_topo: 0 }
+    }
+
     fn clamp(&mut self, net: &VectorNetwork) {
         let (nv, ns) = (net.vertices.len(), net.segments.len());
         self.vertices.retain(|v| *v < nv);
         self.segments.retain(|s| *s < ns);
+        // Region indexes don't survive a change of topology (moving points keeps them).
+        if (!self.regions.is_empty() || self.region_hover.is_some()) && net.topology_key() != self.region_topo {
+            self.clear_regions();
+        }
+        let vertices = &self.vertices;
+        self.region_vertices.retain(|v| vertices.contains(v));
+        if self.regions.is_empty() {
+            self.region_vertices.clear();
+        }
+    }
+
+    fn clear_regions(&mut self) {
+        self.regions.clear();
+        self.region_vertices.clear();
+        self.region_hover = None;
+    }
+
+    /// Deselect the selected regions and the points selected only through them.
+    fn drop_regions(&mut self) {
+        let gone = std::mem::take(&mut self.region_vertices);
+        self.vertices.retain(|v| !gone.contains(v));
+        self.regions.clear();
     }
 
     fn is_empty(&self) -> bool {
@@ -180,18 +218,54 @@ impl VectorEdit {
         }
     }
 
-    /// Clear the selected and hovered regions (points selected through them stay selected).
+    /// Clear the selected and hovered regions of every edited layer (points selected through them
+    /// stay selected).
     pub fn clear_regions(&mut self) {
         self.regions.clear();
         self.region_vertices.clear();
         self.region_hover = None;
+        for o in &mut self.others {
+            o.clear_regions();
+        }
     }
 
-    /// Deselect the selected regions and the points selected only through them.
+    /// Deselect the selected regions of every edited layer and the points selected only through
+    /// them.
     pub fn drop_regions(&mut self) {
         let gone = std::mem::take(&mut self.region_vertices);
         self.vertices.retain(|v| !gone.contains(v));
         self.regions.clear();
+        for o in &mut self.others {
+            o.drop_regions();
+        }
+    }
+
+    /// Whether a region of any edited layer is selected.
+    pub fn any_regions(&self) -> bool {
+        !self.regions.is_empty() || self.others.iter().any(|o| !o.regions.is_empty())
+    }
+
+    /// The selected regions of edited layer `id` (empty for a layer not edited).
+    pub fn regions_of(&self, id: NodeId) -> &[usize] {
+        if id == self.id { &self.regions } else { self.others.iter().find(|o| o.id == id).map_or(&[], |o| &o.regions) }
+    }
+
+    /// Hover region `hover` (a layer and one of its regions, whose topology is `topo`), or none:
+    /// no other layer's region stays hovered. Whether anything changed.
+    pub fn set_region_hover(&mut self, hover: Option<(NodeId, usize)>, topo: u64) -> bool {
+        let before = (self.region_hover, self.others.iter().map(|o| o.region_hover).collect::<Vec<_>>());
+        let own = |id: NodeId| hover.filter(|(on, _)| *on == id).map(|(_, r)| r);
+        self.region_hover = own(self.id);
+        if self.region_hover.is_some() {
+            self.region_topo = topo;
+        }
+        for o in &mut self.others {
+            o.region_hover = own(o.id);
+            if o.region_hover.is_some() {
+                o.region_topo = topo;
+            }
+        }
+        before != (self.region_hover, self.others.iter().map(|o| o.region_hover).collect::<Vec<_>>())
     }
 
     /// The selected points drawn as selected (and showing their handles): not those selected only
@@ -215,9 +289,12 @@ impl VectorEdit {
             self.anchor = None;
             self.pen_out = None;
         }
-        // Region indexes don't survive a change of topology (moving points keeps them).
+        // Region indexes don't survive a change of topology (moving points keeps them). Only this
+        // layer's: the other edited layers' regions are checked against their own networks.
         if (!self.regions.is_empty() || self.region_hover.is_some()) && net.topology_key() != self.region_topo {
-            self.clear_regions();
+            self.regions.clear();
+            self.region_vertices.clear();
+            self.region_hover = None;
         }
         let vertices = &self.vertices;
         self.region_vertices.retain(|v| vertices.contains(v));
@@ -241,9 +318,14 @@ impl VectorEdit {
 
     /// Every edited layer with its selection, the active one first.
     pub fn parts(&self) -> Vec<EditPart> {
-        std::iter::once(EditPart { id: self.id, vertices: self.vertices.clone(), segments: self.segments.clone() })
-            .chain(self.others.clone())
-            .collect()
+        let active = EditPart {
+            regions: self.regions.clone(),
+            region_vertices: self.region_vertices.clone(),
+            region_hover: self.region_hover,
+            region_topo: self.region_topo,
+            ..EditPart::new(self.id, self.vertices.clone(), self.segments.clone())
+        };
+        std::iter::once(active).chain(self.others.clone()).collect()
     }
 
     /// The same point selection can have a different active layer.
@@ -264,8 +346,9 @@ impl VectorEdit {
         self.others.iter().any(|o| !o.is_empty())
     }
 
-    /// Make edited layer `id` the active one, keeping every layer's selection (the pen's open end
-    /// and the handle selection belong to the layer left). False when `id` isn't edited.
+    /// Make edited layer `id` the active one, keeping every layer's selection, its regions
+    /// included (the pen's open end and the handle selection belong to the layer left). False when
+    /// `id` isn't edited.
     pub fn activate(&mut self, id: NodeId) -> bool {
         if id == self.id {
             return true;
@@ -274,11 +357,14 @@ impl VectorEdit {
         std::mem::swap(&mut o.id, &mut self.id);
         std::mem::swap(&mut o.vertices, &mut self.vertices);
         std::mem::swap(&mut o.segments, &mut self.segments);
+        std::mem::swap(&mut o.regions, &mut self.regions);
+        std::mem::swap(&mut o.region_vertices, &mut self.region_vertices);
+        std::mem::swap(&mut o.region_hover, &mut self.region_hover);
+        std::mem::swap(&mut o.region_topo, &mut self.region_topo);
         self.handles.clear();
         self.anchor = None;
         self.pen_out = None;
         self.width_point = None;
-        self.clear_regions();
         true
     }
 
@@ -293,12 +379,23 @@ impl VectorEdit {
         for o in &mut self.others {
             o.vertices.clear();
             o.segments.clear();
+            o.regions.clear();
+            o.region_vertices.clear();
         }
     }
 
     /// The edit state of another edited layer, for drawing its overlay.
     pub fn view(&self, part: &EditPart) -> VectorEdit {
-        VectorEdit { vertices: part.vertices.clone(), segments: part.segments.clone(), tool: self.tool, ..VectorEdit::new(part.id) }
+        VectorEdit {
+            vertices: part.vertices.clone(),
+            segments: part.segments.clone(),
+            tool: self.tool,
+            regions: part.regions.clone(),
+            region_vertices: part.region_vertices.clone(),
+            region_hover: part.region_hover,
+            region_topo: part.region_topo,
+            ..VectorEdit::new(part.id)
+        }
     }
 }
 
@@ -592,7 +689,7 @@ pub fn begin_many(s: &mut Session, ids: &[NodeId]) -> Result<()> {
     let ds = s.ds_mut()?;
     let converted = (!std::sync::Arc::ptr_eq(&before, &ds.doc)).then(|| (ds.uid, ds.selection.clone(), ds.page));
     let mut ve = VectorEdit::new(id);
-    ve.others = rest.iter().map(|o| EditPart { id: *o, vertices: vec![], segments: vec![] }).collect();
+    ve.others = rest.iter().map(|o| EditPart::new(*o, vec![], vec![])).collect();
     ds.vector_edit = Some(ve);
     ds.selection = edited.clone();
     ds.text_edit = None;
@@ -655,7 +752,8 @@ pub fn set_tool(s: &mut Session, tool: VTool) -> Result<()> {
     s.tool.overlay = Default::default();
     set_state(s, |ve| {
         ve.tool = tool;
-        ve.region_hover = None;
+        // Hovering areas belongs to the Move tool: no layer's hover hatch stays.
+        ve.set_region_hover(None, 0);
         if tool != VTool::Pen {
             ve.anchor = None;
             ve.pen_out = None;
@@ -696,7 +794,7 @@ fn index(cmd: &str, p: &Value, key: &str) -> Result<usize> {
 pub(crate) fn delete_selection(s: &mut Session, parts: Vec<EditPart>, heal: bool, then_select_next: bool) -> Result<()> {
     let doc = s.doc_mut()?;
     let mut next = Vec::new();
-    for EditPart { id, vertices: verts, segments: segs } in parts {
+    for EditPart { id, vertices: verts, segments: segs, .. } in parts {
         let following = edit(doc, id, |net| {
             let following = if then_select_next { points_following(net, &verts) } else { Vec::new() };
             // Segments first (their indices refer to the network before points go).
@@ -847,11 +945,17 @@ fn axis_edit(p: &Value, key: &str) -> Result<AxisEdit> {
     }
 }
 
-/// The selected points in the parent's coordinates (what the X/Y fields show).
+/// The selected points (and selected segments' ends) of every edited layer, each in its own
+/// layer's parent's coordinates (what the X/Y fields show), the active layer's first.
 pub fn selected_parent_points(doc: &Document, ve: &VectorEdit) -> Vec<Point> {
-    let Some(net) = network(doc, ve.id) else { return Vec::new() };
-    let t = doc.node(ve.id).map(|n| n.transform).unwrap_or_default();
-    selected_points(net, ve).into_iter().filter_map(|v| net.vertices.get(v)).map(|v| t * v.point()).collect()
+    ve.parts()
+        .into_iter()
+        .flat_map(|part| {
+            let Some(net) = network(doc, part.id) else { return Vec::new() };
+            let t = doc.node(part.id).map(|n| n.transform).unwrap_or_default();
+            points_of(net, &part.vertices, &part.segments).into_iter().filter_map(|v| net.vertices.get(v)).map(|v| t * v.point()).collect()
+        })
+        .collect()
 }
 
 /// Selection bounds' top-left in the parent's coordinates (the `x` and `y` of `vector.edit.bounds`).
@@ -984,7 +1088,14 @@ pub fn specs() -> Vec<CommandSpec> {
             let net = network(doc, ve.id).map(|n| serde_json::to_value(n).unwrap_or(Value::Null)).unwrap_or(Value::Null);
             let mirroring: Vec<&str> = network(doc, ve.id).map(|n| (0..n.vertices.len()).map(|v| n.mirroring(v).id()).collect()).unwrap_or_default();
             let layers: Vec<NodeId> = ve.parts().iter().map(|p| p.id).collect();
-            let others: Vec<Value> = ve.others.iter().map(|o| json!({"id": o.id, "vertices": o.vertices, "segments": o.segments})).collect();
+            let others: Vec<Value> = ve
+                .others
+                .iter()
+                .map(|o| {
+                    json!({"id": o.id, "vertices": o.vertices, "segments": o.segments, "regions": o.regions,
+                        "regionVertices": o.region_vertices, "regionHover": o.region_hover})
+                })
+                .collect();
             Ok(json!({"id": ve.id, "tool": ve.tool.id(), "overlay": o, "network": net, "mirroring": mirroring,
                 "widthPoints": width_handles(doc, &ve, 1.0), "widthPoint": ve.width_point, "layers": layers, "others": others,
                 "handles": ve.handles, "regions": ve.regions, "regionVertices": ve.region_vertices, "regionHover": ve.region_hover}))
@@ -998,7 +1109,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "vector.edit.select",
             "Select points",
-            "{vertices?: [i, ...], segments?: [i, ...], handles?: [[segment, start], ...], regions?: [i, ...] (filled regions, with their points), id? (an edited layer, made active), add?}",
+            "{vertices?: [i, ...], segments?: [i, ...], handles?: [[segment, start], ...], regions?: [i, ...] (filled regions, with their points), id? (an edited layer, made active), add? (keeps the selection, other edited layers' regions included)}",
             false,
             |s, p| {
             let ve = editing(s)?;
@@ -1086,44 +1197,54 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "vector.edit.position",
             "Point position",
-            "{x?, y?}: each a number (every selected point's own coordinate becomes it) or {add: n}, {mul: n} or {div: n} (applied to each selected point's own coordinate); in the parent's coordinates",
+            "{x?, y?}: each a number (every selected point's own coordinate becomes it) or {add: n}, {mul: n} or {div: n} (applied to each selected point's own coordinate); in the parent's coordinates; the selected points of every edited layer",
             true,
             |s, p| {
-                let ve = editing(s)?;
-                let doc = s.doc()?;
                 let (ax, ay) = (axis_edit(p, "x")?, axis_edit(p, "y")?);
-                let t = doc.node(ve.id).map(|n| n.transform).unwrap_or_default();
-                let inv = t.inverse();
-                let net = network(doc, ve.id).ok_or_else(|| bad("vector.edit.position", "select points"))?;
-                let mut moves: Vec<(usize, Vec2)> = Vec::new();
-                for i in selected_points(net, &ve) {
-                    let Some(v) = net.vertices.get(i) else { continue };
-                    let cur = t * v.point();
-                    let target = Point::new(ax.apply(cur.x)?, ay.apply(cur.y)?);
-                    let d = inv * target - v.point();
-                    if !(d.x.is_finite() && d.y.is_finite()) {
-                        return Err(bad("vector.edit.position", "the result is not a number"));
+                let doc = s.doc()?;
+                // Work out every layer's moves before changing any, so a refused value changes nothing.
+                let mut layers: Vec<(NodeId, Vec<(usize, Vec2)>)> = Vec::new();
+                for (id, pts) in point_sets(s, &json!({}), true)? {
+                    let Some(net) = network(doc, id) else { continue };
+                    let t = doc.node(id).map(|n| n.transform).unwrap_or_default();
+                    let inv = t.inverse();
+                    let mut moves: Vec<(usize, Vec2)> = Vec::new();
+                    for i in pts {
+                        let Some(v) = net.vertices.get(i) else { continue };
+                        let cur = t * v.point();
+                        let target = Point::new(ax.apply(cur.x)?, ay.apply(cur.y)?);
+                        let d = inv * target - v.point();
+                        if !(d.x.is_finite() && d.y.is_finite()) {
+                            return Err(bad("vector.edit.position", "the result is not a number"));
+                        }
+                        moves.push((i, d));
                     }
-                    moves.push((i, d));
+                    if !moves.is_empty() {
+                        layers.push((id, moves));
+                    }
                 }
-                if moves.is_empty() {
+                if layers.is_empty() {
                     return Err(bad("vector.edit.position", "select points"));
                 }
-                // Points that all share one offset move as one, so moving every point of a layer
-                // by one offset still carries the regions' paint frames, as a drag of all of them
-                // does. Otherwise no one move covers every point, so each point moves alone.
-                let d0 = moves[0].1;
-                let uniform = moves.iter().all(|(_, d)| (*d - d0).hypot() < 1e-9);
-                edit(s.doc_mut()?, ve.id, |net| {
-                    if uniform {
-                        let all: Vec<usize> = moves.iter().map(|(i, _)| *i).collect();
-                        ops::move_vertices(net, &all, d0);
-                    } else {
-                        for (i, d) in &moves {
-                            ops::move_vertices(net, &[*i], *d);
+                let doc = s.doc_mut()?;
+                for (id, moves) in layers {
+                    // Points of a layer that all share one offset move as one, so moving every
+                    // point of a layer by one offset still carries the regions' paint frames, as a
+                    // drag of all of them does. Otherwise no one move covers every point, so each
+                    // point moves alone.
+                    let d0 = moves[0].1;
+                    let uniform = moves.iter().all(|(_, d)| (*d - d0).hypot() < 1e-9);
+                    edit(doc, id, |net| {
+                        if uniform {
+                            let all: Vec<usize> = moves.iter().map(|(i, _)| *i).collect();
+                            ops::move_vertices(net, &all, d0);
+                        } else {
+                            for (i, d) in &moves {
+                                ops::move_vertices(net, &[*i], *d);
+                            }
                         }
-                    }
-                })?;
+                    })?;
+                }
                 Ok(json!({"ok": true}))
             }
         ),
@@ -1201,7 +1322,7 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(json!({"vertex": v}))
         }),
         spec!("vector.deleteHeal", "Delete and heal selection", "{vertices?} (default the selected points of every edited layer)", true, |s, p| {
-            let parts = point_sets(s, p, false)?.into_iter().map(|(id, vertices)| EditPart { id, vertices, segments: vec![] }).collect();
+            let parts = point_sets(s, p, false)?.into_iter().map(|(id, vertices)| EditPart::new(id, vertices, vec![])).collect();
             delete_selection(s, parts, true, true)?;
             Ok(json!({"ok": true}))
         }),
@@ -1209,7 +1330,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let ve = editing(s)?;
             let parts = match (indices(p, "vertices"), indices(p, "segments")) {
                 (None, None) => ve.parts(),
-                (v, sg) => vec![EditPart { id: ve.id, vertices: v.unwrap_or_default(), segments: sg.unwrap_or_default() }],
+                (v, sg) => vec![EditPart::new(ve.id, v.unwrap_or_default(), sg.unwrap_or_default())],
             };
             delete_selection(s, parts, false, true)?;
             Ok(json!({"ok": true}))
@@ -1442,17 +1563,50 @@ pub fn paint_all(doc: &mut Document, id: NodeId, pts: &[Point]) -> Result<bool> 
 }
 
 /// The fills the Fill section shows for layer `id` while regions of it are selected in edit
-/// mode: the stack those regions share (their own, else the layer's), `Some(None)` when they
-/// differ (mixed), `None` when no region of that layer is selected (the layer's fills show). The
-/// fill commands edit the same regions then (#1875).
+/// mode: see [`selected_regions_fills`].
 pub fn selected_region_fills(s: &Session, id: NodeId) -> Option<Option<Vec<figcraft_color::Paint>>> {
-    let ve = s.ds().ok()?.vector_edit.as_ref().filter(|ve| ve.id == id && !ve.regions.is_empty())?;
+    selected_regions_fills(s, &[id])
+}
+
+/// The fills the Fill section shows for layers `ids` while regions of them are selected in edit
+/// mode (in one edited layer or several): the stack those regions share (their own, else their
+/// layer's), `Some(None)` when they differ (mixed), `None` when none of them is selected (the
+/// layers' fills show). The fill commands edit the same regions then (#1875).
+pub fn selected_regions_fills(s: &Session, ids: &[NodeId]) -> Option<Option<Vec<figcraft_color::Paint>>> {
     let doc = s.doc().ok()?;
-    let node = doc.node(id)?;
-    let net = network(doc, id)?;
-    let mut stacks = ve.regions.iter().filter_map(|r| net.regions.get(*r)).map(|r| r.fills.clone().unwrap_or_else(|| node.fills.clone()));
+    let mut stacks = selected_regions(s, ids)?.into_iter().flat_map(|(id, regions)| {
+        let (node, net) = (doc.node(id), network(doc, id));
+        regions
+            .into_iter()
+            .filter_map(move |r| Some(net?.regions.get(r)?.fills.clone().unwrap_or_else(|| node.map(|n| n.fills.clone()).unwrap_or_default())))
+    });
     let first = stacks.next()?;
     Some(stacks.all(|st| st == first).then_some(first))
+}
+
+/// Regions of several vectors: each layer with the indexes of its regions.
+pub type RegionSets = Vec<(NodeId, Vec<usize>)>;
+
+/// The regions selected in vector edit mode in each of layers `ids` that has some (sorted, each
+/// once, in the order of `ids`), when every one of `ids` is being edited and a region of one of
+/// them is selected; `None` otherwise (the layers' own fills are edited then).
+pub fn selected_regions(s: &Session, ids: &[NodeId]) -> Option<RegionSets> {
+    let ds = s.ds().ok()?;
+    let ve = ds.vector_edit.as_ref().filter(|ve| ve.any_regions())?;
+    if ids.is_empty() || !ids.iter().all(|id| ve.edits(*id)) {
+        return None;
+    }
+    let mut out: Vec<(NodeId, Vec<usize>)> = Vec::new();
+    for &id in ids {
+        let count = network(&ds.doc, id).map_or(0, |n| n.regions.len());
+        let mut regions: Vec<usize> = ve.regions_of(id).iter().copied().filter(|r| *r < count).collect();
+        regions.sort_unstable();
+        regions.dedup();
+        if !regions.is_empty() && !out.iter().any(|(o, _)| *o == id) {
+            out.push((id, regions));
+        }
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// Add points `vs` of edited layer `id` to its selection.

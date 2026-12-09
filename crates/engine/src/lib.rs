@@ -297,6 +297,8 @@ mod board_route_around_tests;
 #[cfg(test)]
 mod board_shape_fit_tests;
 #[cfg(test)]
+mod board_sticker_tests;
+#[cfg(test)]
 mod board_table_columns_tests;
 #[cfg(test)]
 mod board_table_paste_tests;
@@ -656,6 +658,8 @@ mod pen_undo_tests;
 mod pen_vector_edit_tests;
 #[cfg(test)]
 mod pencil_shift_tests;
+#[cfg(test)]
+mod pencil_smooth_tests;
 #[cfg(test)]
 mod penpot_export_tests;
 #[cfg(test)]

@@ -139,3 +139,99 @@ fn an_exported_fit_image_passes_by_the_border_the_canvas_padded() {
     assert_ne!(shown.data(), direct.data(), "the canvas copy is exact: this test shows nothing");
     assert_eq!(exported.data(), direct.data(), "an export drew the border the canvas padded");
 }
+
+#[test]
+fn dragging_an_adjustment_on_the_canvas_decodes_the_image_once() {
+    // Each step of a slider being dragged is a new set of filters (#3330). Fine high-contrast
+    // stripes and strong adjustments: adjusting a copy averaged down first would show them brighter
+    // and flatter than the image adjusted in full.
+    let hash = "reuse-dragged";
+    let (png, data) = striped(1200, 800);
+    let mut shown = Vec::new();
+    for step in 1..=4 {
+        let f = ImageFilters { exposure: 0.25 * step as f32, contrast: 0.6, ..ImageFilters::default() };
+        shown.push((f, images::shown(hash, Some(&data), &f, ColorProfile::Srgb, 300.0).unwrap()));
+    }
+    assert_eq!(crate::image_stats::decodes_of(hash), 1, "a new step of the adjustment decoded the image again");
+    assert_ne!(shown[0].1.data(), shown[3].1.data(), "the steps all look the same");
+
+    // Each step is the image adjusted in full and then averaged down, as an export draws it.
+    for (f, step) in &shown {
+        let (mut direct, _) = images::decode_within(&png, ColorProfile::Srgb, 16_384, u64::MAX).unwrap();
+        images::apply_filters(&mut direct, f);
+        let (dw, dh) = images::thumbnail_size(direct.width(), direct.height(), step.width().max(step.height())).unwrap();
+        assert_eq!((step.width(), step.height()), (dw, dh));
+        let direct = images::thumbnail_u8((direct.width(), direct.height()), (dw, dh), false, direct.data().to_vec()).unwrap();
+        assert_eq!(step.data(), &direct[..], "the canvas shows {f:?} unlike an export");
+    }
+}
+
+#[test]
+fn dragging_an_adjustment_on_a_tiled_image_decodes_it_once() {
+    // Tiles draw the image at its own size.
+    let hash = "reuse-dragged-tile";
+    let (png, data) = striped(300, 200);
+    let mut d = figcraft_doc::Document::new("tiled");
+    d.images.insert(hash.into(), data);
+    let mut paint = Paint::image(hash, ImageScaleMode::Tile);
+    let mut last = None;
+    for step in 1..=4 {
+        let f = ImageFilters { exposure: -0.2 * step as f32, saturation: 0.5, ..ImageFilters::default() };
+        if let PaintKind::Image(img) = &mut paint.kind {
+            img.filters = f;
+        }
+        match paint::prepare_at(&paint, 600.0, 400.0, 1.0, &d, 0.0, true) {
+            Some(paint::Prepared::Pattern { pixmap, .. }) => last = Some((f, pixmap)),
+            _ => panic!("the tile didn't draw as a pattern"),
+        }
+    }
+    assert_eq!(crate::image_stats::decodes_of(hash), 1, "a new step of the adjustment decoded the tiled image again");
+    let (f, tile) = last.unwrap();
+    let (mut direct, _) = images::decode_within(&png, ColorProfile::Srgb, 16_384, u64::MAX).unwrap();
+    images::apply_filters(&mut direct, &f);
+    assert_eq!(tile.data(), direct.data(), "the tile isn't the image adjusted");
+}
+
+#[test]
+fn bands_asking_for_a_new_adjustment_at_once_decode_the_image_once() {
+    // The bands of a render ask for an image at the same moment, each step a new set of filters.
+    let hash = "reuse-together";
+    let (_, data) = striped(1200, 800);
+    let start = std::sync::Barrier::new(8);
+    std::thread::scope(|s| {
+        for i in 0..8 {
+            let (data, start) = (&data, &start);
+            s.spawn(move || {
+                let f = ImageFilters { exposure: 0.1 * (i % 2 + 1) as f32, ..ImageFilters::default() };
+                start.wait();
+                assert!(images::shown(hash, Some(data), &f, ColorProfile::Srgb, 300.0).is_some());
+            });
+        }
+    });
+    assert_eq!(crate::image_stats::decodes_of(hash), 1, "bands asking at once each decoded the image");
+}
+
+#[test]
+fn exposure_from_samples_of_its_curve_is_the_one_computed() {
+    // Every 5th level of each channel, so greys, saturated colours and near-whites all show.
+    let levels: Vec<u8> = (0..=255).step_by(5).collect();
+    let levels = levels.as_slice();
+    let colours: Vec<[u8; 3]> = levels.iter().flat_map(|&r| levels.iter().flat_map(move |&g| levels.iter().map(move |&b| [r, g, b]))).collect();
+    let mut base = Pixmap::new(colours.len() as u32, 1).unwrap();
+    for (px, c) in base.data_mut().as_chunks_mut::<4>().0.iter_mut().zip(&colours) {
+        *px = [c[0], c[1], c[2], 255];
+    }
+    for exposure in [-1.0, -0.37, 0.05, 0.5, 1.0] {
+        let mut p = base.clone();
+        images::apply_filters(&mut p, &ImageFilters { exposure, ..ImageFilters::default() });
+        let mut changed = false;
+        for (px, c) in p.data().as_chunks::<4>().0.iter().zip(&colours) {
+            let want = images::exposed(c.map(|v| f32::from(v) / 255.0), exposure).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+            changed |= px[..3] != c[..];
+            for k in 0..3 {
+                assert!(px[k].abs_diff(want[k]) <= 1, "{c:?} at exposure {exposure}: {:?}, computed {want:?}", &px[..3]);
+            }
+        }
+        assert!(changed, "exposure {exposure} changed nothing");
+    }
+}

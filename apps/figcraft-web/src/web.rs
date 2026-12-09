@@ -63,6 +63,7 @@ pub fn start() {
         {
             create.instance_descriptor.backends = eframe::wgpu::Backends::GL;
         }
+        let pen_canvas = canvas.clone();
         let result = eframe::WebRunner::new()
             .start(
                 canvas,
@@ -107,6 +108,9 @@ pub fn start() {
                     }
                     if let Err(e) = crate::pasted::install(cc.egui_ctx.clone()) {
                         log::error!("couldn't listen for pasted images: {e:?}");
+                    }
+                    if let Err(e) = crate::pen::install(&pen_canvas) {
+                        log::error!("couldn't listen for pen pressure: {e:?}");
                     }
                     // `?author=`: the host's name for the user signs this visit's comments and board
                     // notes (nothing is stored in the browser, so nothing needs keeping).
@@ -312,6 +316,8 @@ impl eframe::App for WebShell {
         let events = figcraft_ui_egui::windows::take_input(&mut self.fig, raw_input.viewport_id);
         raw_input.events.extend(events);
         crate::pasted::begin_frame(&mut self.fig, raw_input, ctx);
+        // A pen's pressure from the page's pointer events, which egui's events don't carry (crate::pen).
+        self.fig.canvas.set_pen_pressure(crate::pen::take());
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {

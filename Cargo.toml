@@ -59,7 +59,7 @@ craft-update = { git = "https://github.com/storytold/craft-libs", version = "=0.
 # indexes, and checksum-verified installs into the one folder every Craft app reads (craft-libs).
 craft-font-store = { git = "https://github.com/storytold/craft-libs", rev = "d45308b704a4c60e3538c38294b911ba6fa514f0" }
 craft-font-catalog = { git = "https://github.com/storytold/craft-libs", rev = "d45308b704a4c60e3538c38294b911ba6fa514f0" }
-# Pen tablet input on every desktop (`craft_tablet::egui::Tablet`): pressure on X11, Xwayland and macOS, the pen as
+# Pen tablet input on every desktop (`craft_tablet::egui::Tablet`): pressure on X11, Xwayland, macOS and Windows, the pen as
 # pointer input on native Wayland. DRAFT: pinned to storytold/craft-libs#6999 (on #6783 and #6780) until it merges,
 # then moved to the one craft-libs rev with the rest.
 craft-tablet = { git = "https://github.com/storytold/craft-libs", rev = "ee27755c611b25c4ff7087a386780a3e27d31989", features = ["egui", "wayland"] }

@@ -94,7 +94,7 @@ fn trigger_kind(t: &Trigger) -> &'static str {
         Trigger::OnDrag => "On drag",
         Trigger::OnHover => "While hovering",
         Trigger::OnPress => "While pressing",
-        Trigger::KeyPress { .. } => "Key/Gamepad",
+        Trigger::KeyPress { .. } | Trigger::KeyRelease { .. } => "Key/Gamepad",
         Trigger::MouseEnter => "Mouse enter",
         Trigger::MouseLeave => "Mouse leave",
         Trigger::MouseDown => "Mouse down",
@@ -111,7 +111,7 @@ fn trigger_of(kind: &str, cur: &Trigger) -> Trigger {
         "While hovering" => Trigger::OnHover,
         "While pressing" => Trigger::OnPress,
         "Key/Gamepad" => match cur {
-            Trigger::KeyPress { key } => Trigger::KeyPress { key: key.clone() },
+            Trigger::KeyPress { .. } | Trigger::KeyRelease { .. } => cur.clone(),
             _ => Trigger::KeyPress { key: String::new() },
         },
         "Mouse enter" => Trigger::MouseEnter,
@@ -138,6 +138,9 @@ fn trigger_summary(t: &Trigger) -> String {
         // A controller button names itself ("Gamepad A").
         Trigger::KeyPress { key } if is_gamepad_button(key) => key.clone(),
         Trigger::KeyPress { key } => trf("Key/Gamepad {key}", &[("key", key)]),
+        Trigger::KeyRelease { key } if key.is_empty() => tr("Key/Gamepad release").into(),
+        Trigger::KeyRelease { key } if is_gamepad_button(key) => trf("{key} release", &[("key", key)]),
+        Trigger::KeyRelease { key } => trf("Key/Gamepad release {key}", &[("key", key)]),
         Trigger::AfterDelay { ms } => trf("After delay {ms}ms", &[("ms", ms)]),
         Trigger::VideoTime { secs } => trf("Video reaches {secs}s", &[("secs", secs)]),
         other => tr(trigger_kind(other)).into(),
@@ -799,7 +802,9 @@ fn trigger_rows(app: &mut FigApp, ui: &mut Ui, doc: &Document, node: NodeId, k: 
                 }
             });
         }
-        Trigger::KeyPress { key } => {
+        Trigger::KeyPress { key } | Trigger::KeyRelease { key } => {
+            let release = matches!(it.trigger, Trigger::KeyRelease { .. });
+            let ty = if release { "keyRelease" } else { "keyPress" };
             row(ui, 32.0, |ui| {
                 let cap = capturing(ui.ctx());
                 let label = if cap {
@@ -830,7 +835,7 @@ fn trigger_rows(app: &mut FigApp, ui: &mut Ui, doc: &Document, node: NodeId, k: 
                         if kk != egui::Key::Escape || key.is_empty() {
                             // Held modifiers make it a combination (`Shift+K`).
                             let combo = KeyMods { ctrl: m.ctrl, alt: m.alt, shift: m.shift, cmd: m.mac_cmd }.combo(kk.name());
-                            patch(app, node, k, json!({"trigger": {"type": "keyPress", "key": combo}}));
+                            patch(app, node, k, json!({"trigger": {"type": ty, "key": combo}}));
                         }
                     }
                 } else if resp.hovered() {
@@ -858,18 +863,41 @@ fn trigger_rows(app: &mut FigApp, ui: &mut Ui, doc: &Document, node: NodeId, k: 
                             };
                             if crate::right::menu_item_with(ui, &mark, "", PAD_NAMES_W, names) {
                                 ui.ctx().data_mut(|d| d.remove::<bool>(capture_id()));
-                                patch(app, node, k, json!({"trigger": {"type": "keyPress", "key": b}}));
+                                patch(app, node, k, json!({"trigger": {"type": ty, "key": b}}));
                                 ui.close();
                             }
                         }
                     });
                 });
             });
+            // When it fires (as the key goes down or comes up), and how long it is held first.
+            row(ui, 32.0, |ui| {
+                let resp = widgets::dropdown(ui, tr(if release { "On release" } else { "On press" }), KEY_PHASE_W, None);
+                menu_popup(&resp).show(|ui| {
+                    for (l, next) in [(tr_noop("On press"), "keyPress"), (tr_noop("On release"), "keyRelease")] {
+                        let mark = if next == ty { format!("✓ {}", tr(l)) } else { tr(l).to_string() };
+                        if menu_item(ui, &mark, "") {
+                            patch(app, node, k, json!({"trigger": {"type": next, "key": key}}));
+                            ui.close();
+                        }
+                    }
+                });
+                widgets::label(ui, tr("Hold"), t.text_secondary);
+                let id = Id::unique(("proto_key_hold", node, k));
+                if let Some(FieldEdit::Set(v) | FieldEdit::Scrub(v, true)) =
+                    widgets::number_field(ui, id, Lead::None, Some(f64::from(it.delay_ms)), "ms", 72.0, 10.0)
+                    && v.is_finite()
+                {
+                    patch(app, node, k, json!({"delayMs": v.clamp(0.0, 600_000.0).round()}));
+                }
+            });
         }
         _ => {}
     }
 }
 
+/// The width of the On press / On release menu under a key trigger's key.
+const KEY_PHASE_W: f32 = 104.0;
 /// The width of the controller button menu beside a key trigger's key.
 const PAD_MENU_W: f32 = 92.0;
 /// The room in a row of that menu for what other controllers call the button, and its inset.

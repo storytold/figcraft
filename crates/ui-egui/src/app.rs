@@ -52,6 +52,8 @@ impl FigApp {
             window_requests: Vec::new(),
             waiting: Vec::new(),
             monitors: Vec::new(),
+            monitor_scales: Vec::new(),
+            monitors_ppp: None,
             restore: crate::restore::Restore::default(),
             pending_dialog: None,
             ui_context: None,
@@ -186,6 +188,8 @@ impl FigApp {
         }
         windows::begin(self, &ctx);
         let (files, prefs) = (self.session.docs.len(), self.session.prefs.clone());
+        // The Comments panel says again which row the pointer is over, if it shows at all.
+        self.ui.comments.panel_hover = None;
         self.frame(ui);
         windows::quit_key(&ctx);
         windows::settle(self, &ctx, files);

@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use figcraft_collab::message::{ClientMsg, PluginEntry, PluginReply, PluginReq};
+use figcraft_collab::message::{ClientMsg, NO_PLUGIN_HOSTS, PluginEntry, PluginReply, PluginReq};
 use figcraft_plugin::bundle::{Asset, Bundle, sha256_hex};
 use serde_json::{Value, json};
 
@@ -23,6 +23,8 @@ struct Dir {
     tamper: bool,
     /// Send this id's bundle whatever was asked for.
     swap: Option<String>,
+    /// An older server, whose entries carry no hosts: a plugin that reads the web isn't sent to it.
+    old: bool,
 }
 
 struct Link(Arc<Mutex<Dir>>);
@@ -59,10 +61,12 @@ impl LiveLink for Link {
                     None => PluginReply::Failed { reason: "no such plugin".into() },
                 }
             }
-            PluginReq::Publish { bundle } => {
+            PluginReq::PublishWithHosts { .. } if d.old => PluginReply::Failed { reason: NO_PLUGIN_HOSTS.into() },
+            PluginReq::Publish { bundle } | PluginReq::PublishWithHosts { bundle } => {
                 let b = Bundle::decode(&bundle, usize::MAX).map_err(|e| e.to_string())?;
                 let m = b.check()?;
-                let e = entry(&m.id, &m.version, &bundle);
+                let mut e = entry(&m.id, &m.version, &bundle);
+                e.hosts = m.permissions.network.map(|n| n.allowed_domains).unwrap_or_default();
                 d.plugins.push((e.clone(), bundle));
                 PluginReply::Published(e)
             }
@@ -367,12 +371,109 @@ fn a_bundle_asking_for_more_than_the_directory_showed_is_not_installed() {
     s.execute("plugin.directory.list", &json!({"server": "ws://127.0.0.1:9/"})).unwrap();
     let err = s.execute("plugin.directory.install", &json!({"id": ID, "confirm": true})).unwrap_err().to_string();
     assert!(err.contains("commands"), "{err}");
-    // Network access (#1883), which an entry can't show.
+    // Network access (#1883) from a directory whose entry shows no hosts (an older server's).
     let text = json!({"id": ID, "name": "Tiny", "version": "1.0.2", "author": "Ada", "main": "tiny.wasm", "api": 9, "permissions": {"access": "read", "network": {"allowedDomains": ["example.org"]}}}).to_string();
     let b = Bundle { manifest: text, wasm: wasm(), assets: vec![] }.encode();
     d.lock().unwrap().plugins = vec![(entry(ID, "1.0.2", &b), b)];
     s.execute("plugin.directory.list", &json!({"server": "ws://127.0.0.1:9/"})).unwrap();
     let err = s.execute("plugin.directory.install", &json!({"id": ID, "confirm": true})).unwrap_err().to_string();
-    assert!(err.contains("network"), "{err}");
+    assert!(err.contains("network access, which a plugin directory can't show yet"), "{err}");
+    // Or shows other hosts than the manifest asks for.
+    d.lock().unwrap().plugins[0].0.hosts = vec!["example.com".into()];
+    s.execute("plugin.directory.list", &json!({"server": "ws://127.0.0.1:9/"})).unwrap();
+    let err = s.execute("plugin.directory.install", &json!({"id": ID, "confirm": true})).unwrap_err().to_string();
+    assert!(err.contains("other hosts"), "{err}");
     assert!(s.prefs.plugins.is_empty(), "nothing was installed");
+}
+
+/// A plugin folder whose plugin reads from `hosts`.
+fn web_folder(tag: &str, version: &str, hosts: &[&str]) -> PathBuf {
+    let dir = temp(tag);
+    std::fs::write(dir.join("tiny.wasm"), wasm()).unwrap();
+    let text = json!({"id": ID, "name": "Tiny", "version": version, "main": "tiny.wasm", "api": 9,
+                      "permissions": {"access": "read", "saveFile": true, "network": {"allowedDomains": hosts}}});
+    std::fs::write(dir.join("figcraft-plugin.json"), text.to_string()).unwrap();
+    dir
+}
+
+fn publish_web(s: &mut Session, tag: &str, version: &str, hosts: &[&str]) -> Value {
+    let dir = web_folder(tag, version, hosts);
+    let r = s.execute("plugin.directory.publish", &json!({"path": dir.to_string_lossy(), "server": "ws://127.0.0.1:9/?key=k"}));
+    let _ = std::fs::remove_dir_all(&dir);
+    r.unwrap()
+}
+
+#[test]
+fn a_plugin_that_reads_the_web_is_listed_with_its_hosts_and_installs_once_they_are_approved() {
+    let (mut s, d) = session();
+    let server = "ws://127.0.0.1:9/";
+    // Published with its hosts.
+    let r = publish_web(&mut s, "web-1", "1.0.0", &["api.example.org"]);
+    assert_eq!(r["published"]["hosts"], json!(["api.example.org"]));
+    assert!(matches!(d.lock().unwrap().requests.last(), Some((_, PluginReq::PublishWithHosts { .. }))));
+    // Browsing shows them.
+    let listed = s.execute("plugin.directory.list", &json!({"server": server})).unwrap();
+    assert_eq!(listed["plugins"][0]["hosts"], json!(["api.example.org"]));
+    // Installed with the hosts shown approved; a manifest reading from others than shown is refused.
+    let err = s.execute("plugin.directory.install", &json!({"id": ID, "confirm": true, "hosts": ["other.example"]})).unwrap_err().to_string();
+    assert!(err.contains("other hosts"), "{err}");
+    // `confirm` alone doesn't approve the hosts.
+    let err = s.execute("plugin.directory.install", &json!({"id": ID, "confirm": true})).unwrap_err().to_string();
+    assert!(err.contains("`hosts`") && err.contains("api.example.org"), "{err}");
+    assert!(s.prefs.plugins.is_empty());
+    let r = s.execute("plugin.directory.install", &json!({"id": ID, "confirm": true, "hosts": ["api.example.org"]})).unwrap();
+    assert_eq!(r["permissions"]["network"]["allowedDomains"], json!(["api.example.org"]));
+    assert_eq!(s.prefs.plugins[0].manifest.permissions.network.as_ref().unwrap().allowed_domains, ["api.example.org"]);
+    // An update that reads from the same hosts installs without asking again.
+    publish_web(&mut s, "web-2", "1.0.1", &["api.example.org"]);
+    let r = s.execute("plugin.directory.updates", &json!({})).unwrap();
+    assert_eq!(r["updates"][0]["permissionsChanged"], json!(false), "{r}");
+    s.execute("plugin.directory.install", &json!({"id": ID, "version": "1.0.1", "server": server, "confirm": true, "samePermissions": true}))
+        .unwrap();
+    // One that adds a host asks again before it installs.
+    publish_web(&mut s, "web-3", "1.1.0", &["api.example.org", "cdn.example.org"]);
+    let r = s.execute("plugin.directory.updates", &json!({})).unwrap();
+    assert_eq!(r["updates"][0]["permissionsChanged"], json!(true), "{r}");
+    assert_eq!(r["updates"][0]["hosts"], json!(["api.example.org", "cdn.example.org"]), "the update check shows the new hosts");
+    let e = s
+        .execute("plugin.directory.install", &json!({"id": ID, "version": "1.1.0", "server": server, "confirm": true, "samePermissions": true}))
+        .unwrap_err();
+    assert!(e.to_string().contains("other permissions"), "{e}");
+    // Nor does `confirm` alone, or the hosts approved before.
+    let e = s.execute("plugin.directory.install", &json!({"id": ID, "version": "1.1.0", "server": server, "confirm": true})).unwrap_err();
+    assert!(e.to_string().contains("`hosts`"), "{e}");
+    let e = s
+        .execute("plugin.directory.install", &json!({"id": ID, "version": "1.1.0", "server": server, "confirm": true, "hosts": ["api.example.org"]}))
+        .unwrap_err();
+    assert!(e.to_string().contains("other hosts"), "{e}");
+    assert_eq!(s.prefs.plugins[0].manifest.version, "1.0.1", "not updated behind the user's back");
+    let hosts = crate::plugin_directory::pending_updates(&s).next().unwrap().entry.hosts.clone();
+    assert_eq!(hosts, ["api.example.org", "cdn.example.org"]);
+    s.execute("plugin.directory.install", &json!({"id": ID, "version": "1.1.0", "server": server, "confirm": true, "hosts": hosts})).unwrap();
+    assert_eq!(s.prefs.plugins[0].manifest.version, "1.1.0");
+    // One that changes a host asks again too.
+    publish_web(&mut s, "web-4", "1.2.0", &["api.example.org", "img.example.org"]);
+    let r = s.execute("plugin.directory.updates", &json!({})).unwrap();
+    assert_eq!(r["updates"][0]["permissionsChanged"], json!(true), "{r}");
+}
+
+#[test]
+fn an_older_directory_neither_publishes_nor_installs_a_plugin_that_reads_the_web() {
+    let (mut s, d) = session();
+    d.lock().unwrap().old = true;
+    let dir = web_folder("web-old", "1.0.0", &["api.example.org"]);
+    let e = s.execute("plugin.directory.publish", &json!({"path": dir.to_string_lossy(), "server": "ws://127.0.0.1:9/?key=k"})).unwrap_err();
+    assert!(
+        e.to_string().contains("it asks for network access, which a plugin directory can't show yet: import it from its manifest instead"),
+        "{e}"
+    );
+    assert!(d.lock().unwrap().plugins.is_empty(), "nothing was kept");
+    // A plugin without network access still publishes there.
+    let plain = temp("web-old-plain");
+    std::fs::write(plain.join("tiny.wasm"), wasm()).unwrap();
+    std::fs::write(plain.join("figcraft-plugin.json"), manifest(ID, "1.0.0")).unwrap();
+    s.execute("plugin.directory.publish", &json!({"path": plain.to_string_lossy(), "server": "ws://127.0.0.1:9/?key=k"})).unwrap();
+    assert!(matches!(d.lock().unwrap().requests.last(), Some((_, PluginReq::Publish { .. }))));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&plain);
 }

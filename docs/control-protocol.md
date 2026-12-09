@@ -386,13 +386,14 @@ popovers and fields (`ui.pointer` and `ui.key` drive the canvas tools and shortc
 `events` is a list of `{move: [x, y]}`, `{down: [x, y], button?: "secondary"}`,
 `{up: [x, y], button?}`, `{touch: [x, y], phase: "start" | "move" | "end", finger?}` (a finger on
 a touch screen, 0 by default; finger 0 also moves, presses and lifts the pointer, which then goes
-away, as a touch screen does), `{key, shift?, alt?, cmd?, ctrl?}` (pressed and released; egui key names
-such as `ArrowLeft`, `Escape`, `A`), `{text}` (typed text), `{scroll: [dx, dy], shift?, alt?, cmd?, ctrl?}`
+away, as a touch screen does), `{key, shift?, alt?, cmd?, ctrl?, pressed?}` (pressed and released; egui key names
+such as `ArrowLeft`, `Escape`, `A`; `pressed: true` only puts the key down and `pressed: false` only
+lets it go, to hold it for a key/gamepad trigger's hold time), `{text}` (typed text), `{scroll: [dx, dy], shift?, alt?, cmd?, ctrl?}`
 (a mouse wheel at the pointer: the content moves by that many points, so a negative `dy` scrolls down)
 `{leave: true}` (the pointer left the window), `{hold: {alt?, shift?, cmd?, ctrl?}}` (keep those modifier
 keys down for the frames that follow, e.g. Alt while dragging a component from the Assets panel onto
-an instance to swap it; all false releases them) and `{gamepad: "A" | "Gamepad A" | 0}` (a
-controller button pressed in the prototype playing, the presenter's or else the preview pane's: a
+an instance to swap it; all false releases them) and `{gamepad: "A" | "Gamepad A" | 0, pressed?}` (a
+controller button pressed and released in the prototype playing (`pressed` as for keys), the presenter's or else the preview pane's: a
 short name, a key/gamepad trigger's name or a standard layout index 0–16; an error when no prototype
 plays); positions are window points. As for `ui.key`, `cmd` is Cmd on macOS and Ctrl elsewhere, and
 on macOS `ctrl` is the separate Control key. Events of one call
@@ -446,7 +447,7 @@ Prototype panel; `null` closes it), `contextMenu` (`[sx, sy]`: right-click the c
 point, selecting what is under it (with `cmd: true`, the nested layer) and opening the context menu;
 `null` closes it), `contextSelectLayer` (bool: open the context menu's Select layer submenu, which
 lists every layer under the click). Comments: `commentOpen` (a thread id opens its popover, `null`
-closes it), `commentDraft` (`{x, y}`: start a new comment there), `commentFilter`
+closes it), `commentDraft` (`{x, y, width?, height?}`: start a new comment there; with `width` and `height`, both positive, on the page rectangle from `x, y`, its top-left corner, as a drag with the Comment tool does; `ui.inspect` reports the open draft's region as `comments.draftArea`, `[width, height]` or null), `commentFilter`
 (`open|resolved|mine|unread|all`: what the Comments panel and the pins show), `commentSort`
 (`date|page`), `commentSearch` (the panel's search text), `commentReply` (the open thread's reply
 text, focused with the cursor at its end: an `@` there shows the mention picker), `commentEdit` (a
@@ -540,22 +541,40 @@ on, a copy that can't be written refuses the quit with an error and leaves the f
 ### Session restore
 
 The desktop app keeps its windows and tabs with the preferences as they change and opens them
-again at the next start (see [ui-parity.md](ui-parity.md)); `figcraft --fresh` starts without
-them. `ui.inspect` reports it as `session`:
+again at the next start (see [ui-parity.md](ui-parity.md)); `figcraft --fresh`, or holding
+Shift as the app starts (Windows, macOS, X11), starts without them. `ui.inspect` reports it as `session`:
 
-- `saved`: the session kept now, `{windows: [{rect, maximized, fullscreen, monitor, tabs: [{path}
+- `saved`: the session kept now, `{windows: [{rect, scale, maximized, fullscreen, monitor, tabs: [{path}
   | {server, file}, page, view: [cx, cy, zoom]], front, leftTab, rightTab, leftCollapsed,
   panelWidths}]}`, the main window first. Tabs are saved files and your online files (their
   server and id, never a token); documents never saved aren't in it.
+  `rect` and `monitor` are in the points of the screen the window was on, and `scale` is that
+  screen's pixels a point, so a window comes back at the same place and size in pixels on a
+  screen of another scale than the main window's. A session kept without `scale` is read in
+  the main window's points.
 - `startOnHome`: the preference that starts on the Home screen instead (`pref.startOnHome {on?}`).
-- `offered`: this run started without the last run's session (that preference, `--fresh`, or the
+- `offered`: this run started without the last run's session (that preference, `--fresh`, Shift held at start, or the
   last run never got through restoring), and `session.restore` brings it back.
 - `joining`: restored online files still on their way from their servers.
-- `monitors`: the screens the app knows, `[[x, y, width, height]]`.
+- `unreachable`: open tabs of restored online files whose server couldn't be reached.
+- `monitors`: the screens the app knows, `[[x, y, width, height]]` in the main window's points,
+  and `monitorScales`: each one's own scale (the system's pixels a point there).
 
 `engine.execute {command: "session.restore", params: {session?}}` restores the session on offer
-(else the one kept), or the saved session given: it returns `{windows, opened, joining, missing}`
-and the windows are placed at the main window's next frame (`window.list` shows them).
+(else the one kept), or the saved session given: it returns `{windows, opened, joining,
+unreachable, missing}` and the windows are placed at the main window's next frame (`window.list`
+shows them). `unreachable` names the online files whose join was refused at once; one whose
+server fails the join later becomes such a tab too.
+
+An online file whose server can't be reached (it is down, or the computer is offline) still comes
+back as a tab in its saved place: an empty document named after the file that can't be edited,
+whose canvas says why, with Try again. `engine.execute {command: "session.retry", params:
+{index?}}` (the tab in front by default) joins it again from its record on this computer, never
+with a token kept anywhere else, and returns `{session, status}`; when the file arrives it takes
+the tab's place, on the page and at the view it was left at. When the server still can't be
+reached, the tab stays and says why. Closing the tab forgets it and calls off a retry on its way.
+Saved files that are gone are different: they are skipped and named in `missing`, as are online
+files no longer recorded on this computer or removed from their server.
 
 ## Example session (shell)
 

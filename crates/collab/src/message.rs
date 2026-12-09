@@ -59,10 +59,21 @@ pub const LIBRARY_NOTICES: &str = "library-notices";
 /// clients that say so (older ones keep a branch's history on their own computer).
 pub const BRANCH_VERSIONS: &str = "branch-versions";
 
+/// The word a client puts in its [`OpenPlugins::client_version`] when it reads the hosts a plugin
+/// reads from the web ([`PluginEntry::hosts`]): a server that keeps them opens its directory with
+/// [`PluginReply::ReadyWithHosts`] and answers with the `…WithHosts` replies only to clients that
+/// say so (older ones get entries without hosts, and refuse such plugins when installing).
+pub const PLUGIN_HOSTS: &str = "plugin-hosts";
+
+/// What a client answers itself, without sending it, to a [`PluginReq::PublishWithHosts`] when the
+/// server opened its directory with [`PluginReply::Ready`]: an older server, which couldn't show the
+/// hosts the plugin reads from the web.
+pub const NO_PLUGIN_HOSTS: &str = "this server's plugin directory can't show the hosts a plugin reads from the web";
+
 /// The `client_version` this build announces: its version, then what it reads beyond the protocol.
 pub fn client_version() -> String {
     format!(
-        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS}",
+        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {PLUGIN_HOSTS}",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -110,6 +121,11 @@ pub fn reads_branch_versions(client_version: &str) -> bool {
 /// A [`Hello::client_version`] that announces [`DELTA_SNAPSHOT`].
 pub fn reads_delta_snapshot(client_version: &str) -> bool {
     announces(client_version, DELTA_SNAPSHOT)
+}
+
+/// An [`OpenPlugins::client_version`] that announces [`PLUGIN_HOSTS`].
+pub fn reads_plugin_hosts(client_version: &str) -> bool {
+    announces(client_version, PLUGIN_HOSTS)
 }
 
 /// A [`Hello::client_version`] that announces [`LIBRARY_NOTICES`].
@@ -895,6 +911,100 @@ pub struct PluginEntry {
     pub published: u64,
     /// In listings: every version the directory keeps of it, newest first.
     pub versions: Vec<String>,
+    /// The hosts it reads from the web (its manifest's `permissions.network`), empty when it
+    /// doesn't. Only the `…WithHosts` replies carry them: the older ones leave them out, as
+    /// servers and clients before [`PLUGIN_HOSTS`] encode an entry.
+    pub hosts: Vec<String>,
+}
+
+/// An entry as the older plugin replies encode it: without [`PluginEntry::hosts`] (`serde(with)`).
+mod entry_without_hosts {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::PluginEntry;
+
+    #[derive(Default, Serialize, Deserialize)]
+    #[serde(default)]
+    struct Entry {
+        id: String,
+        name: String,
+        version: String,
+        description: String,
+        author: String,
+        api: u32,
+        access: String,
+        commands: Vec<String>,
+        widget: bool,
+        bytes: u64,
+        sha256: String,
+        published: u64,
+        versions: Vec<String>,
+    }
+
+    impl From<&PluginEntry> for Entry {
+        fn from(e: &PluginEntry) -> Self {
+            let e = e.clone();
+            Entry {
+                id: e.id,
+                name: e.name,
+                version: e.version,
+                description: e.description,
+                author: e.author,
+                api: e.api,
+                access: e.access,
+                commands: e.commands,
+                widget: e.widget,
+                bytes: e.bytes,
+                sha256: e.sha256,
+                published: e.published,
+                versions: e.versions,
+            }
+        }
+    }
+
+    impl From<Entry> for PluginEntry {
+        fn from(e: Entry) -> Self {
+            PluginEntry {
+                id: e.id,
+                name: e.name,
+                version: e.version,
+                description: e.description,
+                author: e.author,
+                api: e.api,
+                access: e.access,
+                commands: e.commands,
+                widget: e.widget,
+                bytes: e.bytes,
+                sha256: e.sha256,
+                published: e.published,
+                versions: e.versions,
+                hosts: Vec::new(),
+            }
+        }
+    }
+
+    pub fn serialize<S: Serializer>(e: &PluginEntry, s: S) -> Result<S::Ok, S::Error> {
+        Entry::from(e).serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<PluginEntry, D::Error> {
+        Entry::deserialize(d).map(PluginEntry::from)
+    }
+
+    /// A list of them.
+    pub mod list {
+        use serde::{Deserialize, Deserializer, Serializer};
+
+        use super::{Entry, PluginEntry};
+
+        pub fn serialize<S: Serializer>(list: &[PluginEntry], s: S) -> Result<S::Ok, S::Error> {
+            s.collect_seq(list.iter().map(Entry::from))
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<PluginEntry>, D::Error> {
+            Vec::<Entry>::deserialize(d).map(|list| list.into_iter().map(PluginEntry::from).collect())
+        }
+    }
 }
 
 /// A request on a plugin directory connection; each gets one [`PluginReply`], in order.
@@ -910,6 +1020,11 @@ pub enum PluginReq {
     Publish { bundle: Vec<u8> },
     /// Remove version `version` of a plugin, or all of them. Needs the key.
     Unpublish { id: String, version: Option<String> },
+    // Newer, appended so the earlier postcard discriminants stay as they are.
+    /// [`Publish`](Self::Publish) a bundle whose plugin reads from the web. Sent only to a server
+    /// that opened with [`PluginReply::ReadyWithHosts`], which lists the plugin with its hosts; a
+    /// client answers itself [`NO_PLUGIN_HOSTS`] otherwise. Needs the key.
+    PublishWithHosts { bundle: Vec<u8> },
 }
 
 /// The answer to a [`PluginReq`] (the first one on a connection answers [`OpenPlugins`]).
@@ -920,19 +1035,60 @@ pub enum PluginReply {
     Ready {
         publisher: bool,
     },
-    List(Vec<PluginEntry>),
+    /// The entries, without their hosts (see [`PluginEntry::hosts`]).
+    List(#[serde(with = "entry_without_hosts::list")] Vec<PluginEntry>),
     /// A plugin's entry and its bundle's bytes (their SHA-256 is the entry's).
     Bundle {
+        #[serde(with = "entry_without_hosts")]
         entry: PluginEntry,
         bundle: Vec<u8>,
     },
-    Published(PluginEntry),
+    Published(#[serde(with = "entry_without_hosts")] PluginEntry),
     /// Unpublished: the versions removed.
     Removed(Vec<String>),
     /// The request couldn't be done (the connection stays open).
     Failed {
         reason: String,
     },
+    // Newer, sent only to clients announcing [`PLUGIN_HOSTS`] (see [`PluginReply::for_client`]):
+    // the replies above with each entry's hosts.
+    /// [`Ready`](Self::Ready), from a server that lists the hosts plugins read from the web.
+    ReadyWithHosts {
+        publisher: bool,
+    },
+    ListWithHosts(Vec<PluginEntry>),
+    BundleWithHosts {
+        entry: PluginEntry,
+        bundle: Vec<u8>,
+    },
+    PublishedWithHosts(PluginEntry),
+}
+
+impl PluginReply {
+    /// The reply as a server sends it to a client that announces [`PLUGIN_HOSTS`] (`hosts`) or
+    /// doesn't: the older replies leave the hosts out.
+    pub fn for_client(self, hosts: bool) -> Self {
+        match self {
+            PluginReply::Ready { publisher } if hosts => PluginReply::ReadyWithHosts { publisher },
+            PluginReply::List(entries) if hosts => PluginReply::ListWithHosts(entries),
+            PluginReply::Bundle { entry, bundle } if hosts => PluginReply::BundleWithHosts { entry, bundle },
+            PluginReply::Published(entry) if hosts => PluginReply::PublishedWithHosts(entry),
+            PluginReply::ReadyWithHosts { publisher } if !hosts => PluginReply::Ready { publisher },
+            other if !hosts => other.plain(),
+            other => other,
+        }
+    }
+
+    /// The reply as a client handles it: the `…WithHosts` answers as the older ones, their
+    /// entries keeping their hosts (`ReadyWithHosts` stays: it says the server lists hosts).
+    pub fn plain(self) -> Self {
+        match self {
+            PluginReply::ListWithHosts(entries) => PluginReply::List(entries),
+            PluginReply::BundleWithHosts { entry, bundle } => PluginReply::Bundle { entry, bundle },
+            PluginReply::PublishedWithHosts(entry) => PluginReply::Published(entry),
+            other => other,
+        }
+    }
 }
 
 /// Most shared branches one session keeps.

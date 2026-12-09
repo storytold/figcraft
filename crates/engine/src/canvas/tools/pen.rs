@@ -309,11 +309,15 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn pencil_finish(&mut self, points: &[Point], pressure: &[Option<f32>]) -> Result<()> {
+    pub(super) fn pencil_finish(&mut self, points: &[Point], pressure: &[Option<f32>], zoom: f64) -> Result<()> {
         if points.len() < 2 {
             return Ok(());
         }
-        let fitted = fitted_ink_path(points);
+        let fitted = fitted_ink_path(points, zoom);
+        // Samples all on one point make no stroke.
+        if fitted.segments().next().is_none() {
+            return Ok(());
+        }
         let d = fitted.to_svg();
         if matches!(self.tool.tool, ToolId::Marker | ToolId::Highlighter) {
             return self.ink_finish(&d);
@@ -368,15 +372,18 @@ impl Session {
     }
 }
 
-/// Fit a curve through the samples without overshooting when a stroke turns back or nearly
-/// follows a straight line (#1741).
-pub(super) fn fitted_ink_path(points: &[Point]) -> figcraft_geom::BezPath {
-    let mut poly = figcraft_geom::BezPath::new();
-    if let Some((first, rest)) = points.split_first() {
-        poly.move_to(*first);
-        for point in rest {
-            poly.line_to(*point);
-        }
-    }
-    figcraft_geom::simplify_path(&poly, 0.75)
+/// How far apart, in screen pixels, the samples of an ink stroke are kept before it is smoothed.
+const INK_SPACING_PX: f64 = 2.0;
+/// How far along an ink stroke, in screen pixels, its smoothing reaches (the Gaussian's sigma).
+const INK_SMOOTHING_PX: f64 = 1.5;
+
+/// How closely, in screen pixels, the points an ink stroke keeps follow its smoothed samples.
+const INK_ACCURACY_PX: f64 = 0.75;
+
+/// A smooth curve through the samples of an ink stroke drawn at `zoom` (screen pixels per page
+/// unit), the hand's tremor and the pixel grid taken out so they leave no kinks (#3224), its sharp
+/// turns kept and nothing shooting off where the stroke turns back or runs nearly straight (#1741).
+pub(super) fn fitted_ink_path(points: &[Point], zoom: f64) -> figcraft_geom::BezPath {
+    let px = 1.0 / if zoom.is_finite() && zoom > 1e-6 { zoom } else { 1.0 };
+    figcraft_geom::smooth_stroke(points, INK_SPACING_PX * px, INK_SMOOTHING_PX * px, INK_ACCURACY_PX * px)
 }

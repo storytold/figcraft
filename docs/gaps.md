@@ -460,8 +460,8 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   as text on a path), pattern fills (`PaintKind::Pattern`, `fill.pattern`, the colour picker's
   Pattern tab; SVG `<pattern>`, PDF tiling patterns), stretch and scatter brushes (`stroke.brush`,
   eight presets drawn in code; canvas, PNG, SVG, PDF and outline stroke) and pen pressure for the
-  Pencil (Windows pens and browser styluses; recorded as the stroke's width profile, which brushes
-  follow).
+  Pencil (Windows pens, and in the browser pens sending pointer events with a pressure and styluses
+  sending touch events with a force; recorded as the stroke's width profile, which brushes follow).
 - **Evidence:** winit reports no pressure on macOS and Linux tablets.
 - **Impact:** illustration-flavoured work moved into Figma Draw in 2025.
 - **Estimate:** 1–3 h once winit (or a platform tablet API behind it) reports pressure there.
@@ -562,13 +562,12 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   After video ends and Video reaches a time triggers; play/pause, play, pause, mute/unmute, mute,
   unmute, skip forward, skip backward and skip to a time actions, run on the presenter's copy
   (`crates/engine/src/proto_media_tests.rs`, `crates/ui-egui/src/present/media_tests.rs`).
-- **Missing:** sound (videos play silent; Mute is state only, as the panel and command say); the
-  REST importer still warns and skips media triggers and actions (`crates/format/src/rest/proto.rs`),
-  and `.fig` and Penpot export leave them out with a warning; one set of options per layer (a
-  layer with several video fills gets them all); controllers on macOS, Linux and FreeBSD (the usual
-  Rust controller library links libudev on Linux; a pure-Rust reader per platform, or an owner
-  decision on that dependency).
-- **Estimate:** 1–3 h (REST import of media triggers and actions, controllers).
+- **Missing:** sound (videos play silent; Mute is state only, as the panel and command say); `.fig`
+  and Penpot export leave video triggers and actions out with a warning; one set of options per
+  layer (a layer with several video fills gets them all); controllers on macOS, Linux and FreeBSD
+  (the usual Rust controller library links libudev on Linux; a pure-Rust reader per platform, or an
+  owner decision on that dependency).
+- **Estimate:** 1–3 h (controllers).
 
 ### 16. Dev Mode: the tail after dev resources
 - **Landed (2026-10-11):** code connect: a component or set links to its code component per

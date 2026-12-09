@@ -163,9 +163,10 @@ fn the_pencil_previews_its_stroke_in_its_colour_and_weight() {
     let mut u = Ui::new(Session::new());
     u.app.run("tool.set", json!({"tool": "pencil"}));
     let (color, weight) = figcraft_engine::tools::PENCIL_STROKE;
-    let preview = |shapes: &[Shape]| {
+    // The preview's line, of at least `min` points.
+    let preview = |shapes: &[Shape], min: usize| {
         shapes.iter().find_map(|s| match s {
-            Shape::Path(p) if !p.closed && p.points.len() >= 3 && p.stroke.color == egui::epaint::ColorMode::Solid(crate::theme::c32(color)) => {
+            Shape::Path(p) if !p.closed && p.points.len() >= min && p.stroke.color == egui::epaint::ColorMode::Solid(crate::theme::c32(color)) => {
                 Some(p.stroke.width)
             }
             _ => None,
@@ -179,12 +180,14 @@ fn the_pencil_previews_its_stroke_in_its_colour_and_weight() {
         u.frame(vec![egui::Event::PointerMoved(p)]);
     }
     let zoom = u.app.session.ds().unwrap().view.zoom;
-    let w = preview(&flat(&u.frame_output(vec![]).shapes)).expect("a preview while drawing");
+    let w = preview(&flat(&u.frame_output(vec![]).shapes), 3).expect("a preview while drawing");
     assert!((w - (weight * zoom) as f32).abs() < 0.01, "{w} for {weight} at {zoom}");
-    // Zoomed far out it stays visible.
+    // Zoomed far out it stays visible. The whole stroke is then a few screen pixels long and its
+    // 6-unit zigzag under a third of a pixel, so the smoothed stroke previewed (#3224) may be one
+    // straight piece, two points.
     u.app.session.ds_mut().unwrap().view.zoom = 0.05;
     let p = at(&u, 120.0, 40.0);
-    let w = preview(&flat(&u.frame_output(vec![egui::Event::PointerMoved(p)]).shapes)).expect("still previewing");
+    let w = preview(&flat(&u.frame_output(vec![egui::Event::PointerMoved(p)]).shapes), 2).expect("still previewing");
     assert!((w - 1.0).abs() < 0.01, "at least a point: {w}");
 }
 
@@ -227,29 +230,4 @@ fn a_selected_layer_shows_its_constraint_guides_in_its_frame() {
     assert_eq!(guide(&mut u), 0, "auto layout places the child: no constraint guide");
     u.app.run("node.set", json!({"id": c, "props": {"absolute": true}}));
     assert!(guide(&mut u) > 0, "an absolute child is pinned by its constraints again");
-}
-
-/// A pen's pressure arrives as the frame's pen force (how craft-tablet's adapter hands it over from
-/// X11, Wayland and macOS), and the Pencil's stroke records it.
-#[test]
-fn a_pens_force_reaches_the_pencils_stroke() {
-    let mut u = Ui::new(Session::new());
-    u.app.run("tool.set", json!({"tool": "pencil"}));
-    let start = u.app.to_screen(10.0, 50.0);
-    craft_tablet::egui::set_pen_force(&u.ctx, Some(0.1));
-    u.frame(vec![
-        Event::PointerMoved(start),
-        Event::PointerButton { pos: start, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
-    ]);
-    let mut end = start;
-    for i in 1..=20 {
-        end = u.app.to_screen(10.0 + 10.0 * f64::from(i), 50.0 + 8.0 * f64::from(i % 2));
-        craft_tablet::egui::set_pen_force(&u.ctx, Some(0.1 + 0.045 * i as f32));
-        u.frame(vec![Event::PointerMoved(end)]);
-    }
-    u.frame(vec![Event::PointerButton { pos: end, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
-    let doc = u.app.session.doc().unwrap();
-    let stroke = doc.nodes().find(|n| matches!(n.kind, figcraft_doc::NodeKind::Vector { .. })).expect("a pencil stroke");
-    let profile = stroke.stroke.profile().expect("the pen's pressure recorded");
-    assert!(profile.scale_at(0.0) < profile.scale_at(1.0), "light to hard: {profile:?}");
 }

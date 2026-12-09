@@ -16,8 +16,8 @@ permissions its manifest asks for, and nothing more.
   returns an error, traps, panics or runs out of fuel or memory), the document, selection and page
   are put back as they were.
 - **Panels and settings (API 2).** A plugin can show a small panel of its own while it runs: FigCraft
-  draws its fields and buttons with its own widgets and calls the plugin back when one is used. A
-  plugin can also keep settings from one run to the next.
+  draws its fields and buttons with its own widgets and calls the plugin back when one is used
+  (since API 10 a named picture in it too). A plugin can also keep settings from one run to the next.
 - **Widgets (API 3).** A plugin can put a layer of its own on the canvas: it describes the layer
   (frames with auto layout, text, shapes, images), FigCraft builds it, and a click on one of its
   parts calls the plugin back to redraw it from its state, which is kept in the document. Since
@@ -82,7 +82,9 @@ pictures, fields (text, number, slider, checkbox, menu, list, colour) and button
 and named for screen readers. A colour field's swatch opens FigCraft's colour picker (the plugin hears
 of the colour when a drag in the picker ends); its hex can also be typed. Pressing a button or
 changing a field calls the plugin back with every field's value; what that callback does is one
-undo step (none when it changes nothing), and the plugin can update the panel or close it. The
+undo step (none when it changes nothing), and the plugin can update the panel or close it. In a
+plugin written for API 10, a picture the plugin named works like a button: click it, or Tab to it
+and press Enter or Space (screen readers call it a button, by its label); other pictures only show. The
 module stays loaded while its panel is open, so the plugin keeps its state between callbacks.
 Closing the window ends the plugin's session. Each plugin has at most one panel, and the panels of
 different plugins open side by side (leftwards from the first, three to a row);
@@ -142,8 +144,9 @@ directories) stay closed to plugins.
 - Importing such a plugin asks first: Plugins ▸ Import plugin from manifest shows the hosts and
   **Import** installs it if the manifest still asks for exactly those hosts (`plugin.import` needs
   `confirm: true`, or the `permissions.network` that was shown; `check: true` reports what a
-  manifest asks for without installing it). Manage plugins lists the hosts under the plugin. A plugin
-  directory can't show the hosts yet, so it neither publishes nor installs such plugins.
+  manifest asks for without installing it). Manage plugins lists the hosts under the plugin.
+  Installing one from a [plugin directory](#plugin-directories) asks the same way: the directory
+  lists its hosts, and the install confirmation shows them before anything is downloaded.
 - A session confined to automation roots (`figcraft-cli mcp`) makes no requests, as it reaches no
   server. The browser build runs no plugins.
 
@@ -227,9 +230,9 @@ plugins: import them in the script.
 | `widget.menu` | `{id, item, value?, fuel?}` | Uses item `item` of widget `id`'s property menu, as its bar would: an action takes no `value`; a toggle takes `true` or `false` (default: the opposite of now); a colour takes one of its options (hex, any case). The plugin is called back. One undo step; returns like `widget.insert`. |
 | `widget.hover` | `{ids?}` | Shows the hover styles of widget layers `ids`, as the canvas does while the pointer is over them: a live preview with no undo step, which the next command (or no `ids`) ends. Returns `{hovering}`. |
 | `widget.list` | `{}` | `{widgets: [{id, plugin, name, page, state, targets, fields, menu}]}`: every widget in the file. |
-| `plugin.directory.list` | `{server?, query?}` | The plugin directory at `server` (`ws://host:port/`; default: the one browsed last): `{server, plugins: [{id, name, version, description, author, api, access, commands, widget, bytes, sha256, published, versions, installed, update}]}`, the latest version of each plugin whose id, name, description or author contains `query`. `installed` is the installed version (or null), `update` whether the listed one is newer. |
-| `plugin.directory.install` | `{id, version?, confirm, server?, sha256?}` | Downloads version `version` (default: the latest) and installs it, or updates the installed one. `confirm` must be `true` (installing runs the plugin's code: show its permissions first); without it nothing is downloaded. The download must match the SHA-256 the directory lists (and `sha256`, the one shown, when given). Returns `{installed, name, version, permissions, sha256, path, source, replaced}`. |
-| `plugin.directory.updates` | `{}` | Asks the directories the installed plugins came from (no other server) for newer versions: `{checked: [servers], failed: [{server, reason}], updates: [{id, name, installed, version, server, permissionsChanged}]}`. A server that can't be reached is in `failed`, and what it offered before stays. Update with `plugin.directory.install {id, version, server, confirm: true}`; pass `samePermissions: true` to have it refused when the permissions changed. |
+| `plugin.directory.list` | `{server?, query?}` | The plugin directory at `server` (`ws://host:port/`; default: the one browsed last): `{server, plugins: [{id, name, version, description, author, api, access, commands, widget, bytes, sha256, published, versions, hosts, installed, update}]}`, the latest version of each plugin whose id, name, description or author contains `query`. `hosts` are those it reads from the web (empty when it doesn't, and from a server too old to list them). `installed` is the installed version (or null), `update` whether the listed one is newer. |
+| `plugin.directory.install` | `{id, version?, confirm, server?, sha256?, hosts?}` | Downloads version `version` (default: the latest) and installs it, or updates the installed one. `confirm` must be `true` (installing runs the plugin's code: show its permissions and the hosts it reads from the web first); without it nothing is downloaded. The download must match the SHA-256 the directory lists (and `sha256`, the one shown, when given), and its manifest must ask for exactly the hosts the directory lists. A plugin that reads from the web also needs `hosts`, the hosts shown to the user, which approves them (as `confirm` does for an import); only an update with `samePermissions: true` whose permissions stay as installed goes without. Returns `{installed, name, version, permissions, sha256, path, source, replaced}`. |
+| `plugin.directory.updates` | `{}` | Asks the directories the installed plugins came from (no other server) for newer versions: `{checked: [servers], failed: [{server, reason}], updates: [{id, name, installed, version, server, hosts, permissionsChanged}]}`. A server that can't be reached is in `failed`, and what it offered before stays. Update with `plugin.directory.install {id, version, server, confirm: true}` (with `hosts` once shown, for a plugin that reads from the web); pass `samePermissions: true` to have it refused when the permissions changed. |
 | `plugin.directory.publish` | `{path \| plugin, server}` | Publishes a plugin folder (or its `figcraft-plugin.json`), or an installed plugin, as a new version. `server` carries the server's key: `ws://host:port/?key=…`. Returns `{published, server}`. |
 | `plugin.directory.unpublish` | `{id, version?, server}` | Removes one version (default: every version) from the directory; needs the key. Returns `{id, removed}`. |
 
@@ -242,11 +245,14 @@ decides who gets the key and moderates what's there.
 
 **Installing.** In **Plugins ▸ Manage plugins… ▸ Browse**, type the server's address
 (`ws://host:47900/`, or `wss://…` behind TLS) and press **Browse**: nothing is fetched before that.
-The list shows each plugin's latest version, author (as the publisher typed it), size and the
-access it asks for; the search filters it. **Install** opens a confirmation that lists what the
-plugin asks permission to do (read or edit the document, the commands it may call, whether it draws
-a widget), the server it comes from and its SHA-256; only its **Install** button downloads and
-installs it. The app never waits for the server: while the listing or the download is on its way,
+The list shows each plugin's latest version, author (as the publisher typed it), size, the
+access it asks for and, for a plugin that [reads the web](#using-plugins), the hosts it reads
+from; the search filters it. **Install** opens a confirmation that lists what the plugin asks
+permission to do (read or edit the document, the commands it may call, whether it draws a widget,
+the hosts it may read from the web), the server it comes from and its SHA-256; only its
+**Install** button downloads and installs it. A plugin whose manifest asks for other hosts than
+the directory showed is refused (`plugin.directory.install` installs a plugin that reads from the
+web only with the hosts shown passed as `hosts`, and refuses one that reads from others). The app never waits for the server: while the listing or the download is on its way,
 Browse shows "Fetching from the server…" and the confirmation "Installing…", each with **Cancel**,
 and the rest of the app keeps working (closing the window cancels too). The window is drawn again
 only when the answer arrives. Scripts, the CLI, the control channel and the MCP server get their
@@ -269,8 +275,8 @@ directories your installed plugins came from (only those servers, and only when 
 from one) for newer versions, without waiting for them. A plugin with a newer version says so in
 **Plugins ▸ Manage plugins… ▸ Installed** ("Version 1.2.0 is available.") and its row offers
 **Update**. When the new version asks for the same permissions, Update installs it at once;
-when they differ, the row says so and Update first shows the confirmation with the new
-permissions. A server that can't be reached is skipped until the next check, and nothing is
+when they differ (a web host added or changed counts), the row says so and Update first shows the
+confirmation with the new permissions. A server that can't be reached is skipped until the next check, and nothing is
 downloaded until you press Update. Scripts and MCP run the same check with
 `plugin.directory.updates`.
 
@@ -285,7 +291,10 @@ FIGCRAFT_SERVER_KEY=<key> figcraft-cli plugin publish target/plugins/dist/counte
 (the key may also be in the address, `?key=…`, but the environment keeps it out of your shell
 history), or `plugin.directory.publish {path, server}` from a script or MCP. The server checks the
 whole bundle before keeping it, refuses a version that isn't newer than the one it has, and lists
-the new version at once. `plugin.directory.unpublish` (or the operator's `figcraft-server plugins
+the new version at once. A plugin that reads the web is listed with its hosts; a server older
+than that can't show them, so the app doesn't publish such a plugin there, and installing one
+from it is refused ("it asks for network access, which a plugin directory can't show yet").
+`plugin.directory.unpublish` (or the operator's `figcraft-server plugins
 remove`) takes a version, or the whole plugin, down; installed copies keep working.
 
 **In the browser** Manage plugins browses a directory and installs from it as the desktop app
@@ -330,13 +339,13 @@ does, but there is no folder to keep a plugin in, so it lasts as long as the pag
 | `main` | Required. The module, a `.wasm` path relative to the manifest, inside its folder. |
 | `icon` | Optional: an `.svg` or `.png` file in the plugin's `assets` folder (`"icon.svg"`; `"assets/icon.svg"` reads the same), 256 KB at most, drawn in the plugin's 18 pt tile in the Actions palette (Plugins & widgets, Recents) and Manage plugins, fitted and with rounded corners. Without one, or when it can't be read or drawn, the tile shows the name's first letter. A plugin published to a directory must ship the icon it names, within 256 KB. The browser build keeps no plugin folder, so there a plugin's tile always shows the letter (on its `color`). |
 | `color` | Optional: the tile's background, `#RRGGBB`. It shows behind the letter (in black or white, whichever reads better) and behind a transparent icon. |
-| `api` | The plugin API version the plugin was written for: `1` (the default), `2` (panels and settings), `3` (widgets), `4` (saving files, widget fields and property menus), `5` (panels from widgets), `6` (widget lines and SVG), `7` (the time), `8` (libraries it ships) or `9` (reading the web). A manifest asking for a newer one than FigCraft runs is refused, so a plugin that needs panels, widgets, `saveFile`, `libraries` or `network` fails clearly on an older FigCraft. |
+| `api` | The plugin API version the plugin was written for: `1` (the default), `2` (panels and settings), `3` (widgets), `4` (saving files, widget fields and property menus), `5` (panels from widgets), `6` (widget lines and SVG), `7` (the time), `8` (libraries it ships), `9` (reading the web) or `10` (clickable panel images). A manifest asking for a newer one than FigCraft runs is refused, so a plugin that needs panels, widgets, `saveFile`, `libraries` or `network` fails clearly on an older FigCraft. |
 | `permissions.saveFile` | API 4: `true` lets the plugin offer a file to save (an exporter's output). FigCraft asks the user where it goes with its own Save dialog (a download in the browser); the plugin never gets a path. Manage plugins lists it ("can save files"). A plugin directory's entries don't carry it (their wire format stays as it is), so installing any API 4 plugin from one says it may offer files to save. |
 | `widget` | API 3: `true` when the plugin draws a widget (it's listed in Plugins ▸ Widgets). |
 | `permissions.access` | `read` (the default): commands that leave the document as it is; such plugins also run from Developer Mode's Inspect tab. `write`: edits too. |
 | `permissions.commands` | Optional allowlist: exact command ids or prefixes ending in `*` (`node.*`). Empty: any command the access allows. |
 | `permissions.libraries` | API 8, with `write` access: up to 32 `.figcraft` file names in the plugin's `assets` folder (plain names, no folders) that it may enable with `library.add` (see [Libraries a plugin ships](#using-plugins)). |
-| `permissions.network` | API 9: `{allowedDomains, methods?}`, the exact hosts (1–16) the plugin may read from over HTTPS and the methods it uses (`GET`, `HEAD`; `GET` by default). Importing it needs the user's approval (see [Reading the web](#using-plugins)). |
+| `permissions.network` | API 9: `{allowedDomains, methods?}`, the exact hosts (1–16) the plugin may read from over HTTPS and the methods it uses (`GET`, `HEAD`; `GET` by default). Importing it, or installing it from a [directory](#plugin-directories), needs the user's approval (see [Reading the web](#using-plugins)). |
 | `commands` | The menu commands, each `{id, label, params?}`. Without any, the plugin has one, `run`, unless it's a widget (a widget needs no command). |
 | `params[]` | `{name, label?, type, default?, options?, min?, max?}`; `type` is `text`, `number` (clamped to `min`/`max`), `boolean`, `select` (one of `options`, a menu), `list` (one of `options`, shown as a list), `slider` (a number between `min` and `max`, both required, shown as a slider with its value beside it) or `color` (hex, `#RRGGBB` or `#RRGGBBAA`). A default that doesn't fit is dropped. |
 
@@ -392,11 +401,11 @@ allocation or copy. This also applies when the configured per-call overhead is z
 read is charged for the bytes actually returned, not the requested buffer size. `calls` counts
 every ABI import, including calls which only query the reply length.
 
-## ABI (version 9)
+## ABI (version 10)
 
 Version 2 adds panels and settings to version 1, version 3 adds widgets, version 4 adds
 `save_file` and widget fields and property menus (new keys in the widget description and new
-widget events), version 5 lets a widget open its plugin's panel (no new imports), and version 6 adds lines and SVG to the widget description, version 9 adds `http_request`; a module written for an older version runs unchanged and gets the input it always
+widget events), version 5 lets a widget open its plugin's panel (no new imports), and version 6 adds lines and SVG to the widget description, version 9 adds `http_request`, version 10 makes a panel's named images call the plugin back (no new imports or keys); a module written for an older version runs unchanged and gets the input it always
 got. A widget description with a field or a menu from a plugin whose manifest says `3` is refused, as
 is one with a line or an SVG from a manifest that says less than `6`,
 and a FigCraft that runs an older API refuses a manifest that asks for `4` when it's imported. Strings are UTF-8 `(ptr, len)` pairs in the plugin's linear memory; all values
@@ -503,6 +512,16 @@ field without one keeps what the user entered before the panel was updated, so a
 a note without resetting the other fields. Buttons next to each other share a row; the first button
 is the primary one. FigCraft checks the whole spec (sizes, kinds, options, bounds) and drops values
 that don't fit their field.
+
+With API 10 an image that has a `name` is pressed like a button: a click on it (on its label when
+the picture can't be shown), or Enter or Space while it has the keyboard (Tab reaches it), calls
+the plugin back with `{"control": name, "value": null}` as the event, and `plugin.event` presses it
+the same way. Screen readers call it a button, named by its `label` (by its `name` without one).
+An image without a name, or in a plugin written for an older API, only shows.
+
+```json
+{"type": "image", "name": "pick-sunset", "label": "Sunset palette", "data": "iVBORw0KGgo…"}
+```
 
 ### Widget description
 
@@ -659,12 +678,11 @@ import what you need from `figcraft`.
 - Widgets: clicks, field edits and menu items are their only events (no hover or timers), a field
   is plain text (no placeholder, length or single-line setting), and their layers are frames, text, rectangles, ellipses and images only (no
   vectors, components or variables).
-- Panels: no free layout inside a panel; images can't be clicked.
+- Panels: no free layout inside a panel.
 - Libraries: a plugin enables only library files it ships; it can't enable a team library on a
   server.
 - The web: only `GET` and `HEAD` without a body or headers of the plugin's own, one request at a
-  time while the app waits, and no plugin that reads the web in a plugin directory yet (an entry
-  can't show its hosts).
+  time while the app waits.
 - Data in the document: plugins keep data on layers (pages included) with `node.set {props:
   {pluginData: {key: value}}}` (a `null` value removes a key) and read it back with `node.get`, which
   reports `pluginData: {key: value}` (values as strings) when a layer has any; there is no separate

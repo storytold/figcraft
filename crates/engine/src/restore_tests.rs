@@ -2,7 +2,8 @@
 //! other preferences, nor a panic); `session.restore` opens the tabs again in their order with
 //! their page and view and the one in front, skips files that are gone and says which, joins
 //! your online files again through their records (a scripted link) and puts each in its place
-//! when it arrives; windows keep their own tabs; the last run's session on offer is restored
+//! when it arrives, or, when its server can't be reached, comes back as a tab in its place that
+//! joins it with Try again; windows keep their own tabs; the last run's session on offer is restored
 //! once; junk parameters are refused or ignored.
 
 use std::sync::{Arc, Mutex};
@@ -65,6 +66,7 @@ fn a_saved_session_survives_the_preferences_file() {
                 maximized: true,
                 fullscreen: false,
                 monitor: Some([0.0, 0.0, 1920.0, 1080.0]),
+                scale: Some(2.0),
                 tabs: vec![
                     SavedTab { path: Some("C:/work/a.figcraft".into()), page: 2, view: Some([10.5, -4.0, 2.0]), ..SavedTab::default() },
                     SavedTab { server: Some(SERVER.into()), file: Some("f1".into()), ..SavedTab::default() },
@@ -100,6 +102,7 @@ fn junk_in_a_saved_session_never_panics_or_costs_the_other_preferences() {
         json!({"windows": [{"front": -4, "maximized": "yes", "fullscreen": 1, "leftTab": 9, "rightTab": "x".repeat(5000), "panelWidths": [1e300, -1e300], "tabs": [{"path": "a", "page": -1, "view": [0, 0]}, {"path": "b", "page": 1e99, "view": [1e308, -1e308, 0]}]}]}),
         json!({"windows": [{"tabs": [{"path": "a\u{0}b"}, {"path": "p".repeat(100_000)}, {"server": "wss://x/", "file": "bad id"}, {"server": "wss://x/", "file": "i".repeat(65)}]}]}),
         json!({"windows": deep}),
+        json!({"windows": [{"scale": 0}, {"scale": -2}, {"scale": "2"}, {"scale": 1e9}, {"scale": 1e-9}, {"scale": null}]}),
     ];
     for j in &junk {
         let read = SavedSession::read(j);
@@ -107,6 +110,7 @@ fn junk_in_a_saved_session_never_panics_or_costs_the_other_preferences() {
         for w in &read.windows {
             assert!(w.tabs.is_empty() || w.front < w.tabs.len(), "{j}");
             assert!(w.rect.is_none_or(|r| r.iter().all(|n| n.is_finite()) && r[2] >= 100.0 && r[3] >= 100.0 && r[2] <= 16_384.0), "{j}");
+            assert!(w.scale.is_none(), "a scale no screen has: {j}");
             for t in &w.tabs {
                 assert!(t.path.is_some() || (t.server.is_some() && t.file.is_some()), "{j}");
                 assert!(t.view.is_none_or(|v| v.iter().all(|n| n.is_finite()) && v[2] > 0.0), "{j}");
@@ -143,7 +147,7 @@ fn tabs_come_back_in_order_with_their_page_view_and_the_one_in_front() {
     };
     let mut s = run_with(saved);
     let r = s.execute("session.restore", &json!({})).unwrap();
-    assert_eq!(r, json!({"windows": 1, "opened": 3, "joining": 0, "missing": []}));
+    assert_eq!(r, json!({"windows": 1, "opened": 3, "joining": 0, "unreachable": [], "missing": []}));
     assert_eq!(names(&s), ["C", "A", "B"]);
     let front = s.ds().unwrap();
     assert_eq!(front.doc.name, "A", "the tab in front");
@@ -180,7 +184,7 @@ fn files_that_are_gone_are_skipped_and_named() {
     let saved = SavedSession { windows: vec![window(paths.iter().map(|p| tab(p)).collect(), 0)] };
     let mut s = run_with(saved);
     let r = s.execute("session.restore", &json!({})).unwrap();
-    assert_eq!(r, json!({"windows": 1, "opened": 1, "joining": 0, "missing": ["A.figcraft", "C.figcraft"]}));
+    assert_eq!(r, json!({"windows": 1, "opened": 1, "joining": 0, "unreachable": [], "missing": ["A.figcraft", "C.figcraft"]}));
     assert_eq!(names(&s), ["B"]);
     assert_eq!(s.restore.placing.as_ref().map(|p| p.1), Some(2), "the interface says how many");
     // The tab in front was gone: the first one that opened shows.
@@ -243,7 +247,10 @@ fn junk_parameters_are_refused_or_ignored() {
     assert!(s.docs.is_empty());
     // Nothing saved: nothing to do, and nothing asked of the interface.
     let mut empty = Session::empty();
-    assert_eq!(empty.execute("session.restore", &json!(null)).unwrap(), json!({"windows": 0, "opened": 0, "joining": 0, "missing": []}));
+    assert_eq!(
+        empty.execute("session.restore", &json!(null)).unwrap(),
+        json!({"windows": 0, "opened": 0, "joining": 0, "unreachable": [], "missing": []})
+    );
     assert!(empty.ui_requests.is_empty());
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -253,6 +260,8 @@ fn junk_parameters_are_refused_or_ignored() {
 struct Script {
     joined: Vec<(u64, String)>,
     events: Vec<(u64, Event)>,
+    /// The server refuses every connection at once, with this.
+    refuse: Option<String>,
 }
 
 struct Link(Arc<Mutex<Script>>);
@@ -262,7 +271,11 @@ impl LiveLink for Link {
         Err("not in this test".into())
     }
     fn join(&mut self, session: u64, link: &str, _: &str) -> Result<(), String> {
-        self.0.lock().unwrap().joined.push((session, link.to_string()));
+        let mut script = self.0.lock().unwrap();
+        if let Some(why) = &script.refuse {
+            return Err(why.clone());
+        }
+        script.joined.push((session, link.to_string()));
         Ok(())
     }
     fn publish(&mut self, _: u64, _: PublishOptions) -> Result<(), String> {
@@ -307,7 +320,10 @@ fn arrive(script: &Arc<Mutex<Script>>, session: u64, file: &str) {
         access: Access::Edit,
         view: None,
     };
-    let (_, _, sync) = crate::live_tests::serve(&Session::new().doc().unwrap().clone());
+    // Two pages: a tab comes back on the second.
+    let mut file = Session::new();
+    file.execute("page.add", &json!({"name": "Second"})).unwrap();
+    let (_, _, sync) = crate::live_tests::serve(&file.doc().unwrap().clone());
     script.lock().unwrap().events.extend([(session, Event::Welcome { info, peers: vec![] }), (session, sync)]);
 }
 
@@ -324,7 +340,7 @@ fn online_files_are_joined_again_and_take_their_place_when_they_arrive() {
     s.live.install(Box::new(Link(script.clone())));
     let r = s.execute("session.restore", &json!({})).unwrap();
     // The one no longer recorded on this computer counts as gone.
-    assert_eq!(r, json!({"windows": 2, "opened": 2, "joining": 2, "missing": ["gone"]}));
+    assert_eq!(r, json!({"windows": 2, "opened": 2, "joining": 2, "unreachable": [], "missing": ["gone"]}));
     assert!(!r.to_string().contains("Secret"));
     let joined = script.lock().unwrap().joined.clone();
     assert_eq!(joined.iter().map(|j| j.1.clone()).collect::<Vec<_>>(), [edit_link("f1"), edit_link("f2")], "as their owner, with the recorded links");
@@ -344,20 +360,184 @@ fn online_files_are_joined_again_and_take_their_place_when_they_arrive() {
     s.live_poll();
     let arrived = s.restore_arrivals();
     let uid = s.docs.iter().find(|d| d.path.is_none()).unwrap().uid;
-    assert_eq!(arrived, [Arrival { uid, window: 0, front: true }]);
+    assert_eq!(arrived, [Arrival { uid, window: 0, front: true, replaces: None }]);
     assert_eq!(s.docs.iter().map(|d| d.path.is_some()).collect::<Vec<_>>(), [true, false, true]);
     let ds = s.docs.iter().find(|d| d.uid == uid).unwrap();
     assert_eq!((ds.view.cx, ds.view.cy, ds.view.zoom), (5.0, 6.0, 1.5));
     assert_eq!(s.saved_tab(ds).map(|t| (t.server, t.file)), Some((Some(SERVER.into()), Some("f1".into()))), "a tab of the next saved session");
     assert_eq!(s.restore.joining().count(), 1);
 
-    // The other's server can't be reached: it is skipped, and the message says so.
+    // The other's server can't be reached: it comes back as a tab of its window all the same, in
+    // front there, saying why.
     script.lock().unwrap().events.push((joined[1].0, Event::Status(Status::Failed { reason: "no answer from the server (timed out)".into() })));
     s.live_poll();
-    assert!(s.restore_arrivals().is_empty());
+    let arrived = s.restore_arrivals();
+    let tab = s.docs.iter().find(|d| d.doc.name == "Online f2").unwrap().uid;
+    assert_eq!(arrived, [Arrival { uid: tab, window: 1, front: true, replaces: None }]);
     assert_eq!(s.restore.joining().count(), 0);
-    assert_eq!(s.message.as_deref(), Some("f2 couldn't be reopened from its server: no answer from the server (timed out)"));
-    assert_eq!(s.docs.len(), 3);
+    let u = s.restore.unreachable(tab).unwrap();
+    assert_eq!((u.name.as_str(), u.reason.as_str()), ("Online f2", "no answer from the server (timed out)"));
+    assert_eq!(s.docs.len(), 4);
+    assert!(s.live.get(joined[1].0).is_none(), "the failed join is over: the tab tries again");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What `s` would save of its tabs: each one's file name, or its online file's id.
+fn saved(s: &Session) -> Vec<String> {
+    s.docs
+        .iter()
+        .filter_map(|d| s.saved_tab(d))
+        .map(|t| t.file.or(t.path.map(|p| p.rsplit(['/', '\\']).next().unwrap().to_string())).unwrap())
+        .collect()
+}
+
+/// The server refuses the last connection asked of it.
+fn refuse(script: &Arc<Mutex<Script>>) {
+    let session = script.lock().unwrap().joined.last().unwrap().0;
+    script.lock().unwrap().events.push((session, Event::Status(Status::Failed { reason: "the server refused the connection".into() })));
+}
+
+/// The online file f1, left between the saved files A and B, in front, on its second page.
+fn f1_between() -> SavedTab {
+    SavedTab { server: Some(SERVER.into()), file: Some("f1".into()), page: 1, view: Some([5.0, 6.0, 1.5]), ..SavedTab::default() }
+}
+
+/// A run restoring A, f1 and B whose server refuses f1's connection: the folder, the session, the
+/// scripted server and f1's tab.
+fn refused_restore(test: &str) -> (std::path::PathBuf, Session, Arc<Mutex<Script>>, u64) {
+    let (dir, paths) = files(test, &["A", "B"]);
+    let mut s = run_with(SavedSession { windows: vec![window(vec![tab(&paths[0]), f1_between(), tab(&paths[1])], 1)] });
+    s.prefs.online_files = serde_json::from_value::<Prefs>(json!({"online_files": [record("f1")]})).unwrap().online_files;
+    let script = Arc::new(Mutex::new(Script::default()));
+    s.live.install(Box::new(Link(script.clone())));
+    s.execute("session.restore", &json!({})).unwrap();
+    refuse(&script);
+    s.live_poll();
+    let arrived = s.restore_arrivals();
+    let tab = s.docs[1].uid;
+    assert_eq!(arrived, [Arrival { uid: tab, window: 0, front: true, replaces: None }]);
+    (dir, s, script, tab)
+}
+
+#[test]
+fn an_online_tab_whose_server_refuses_comes_back_in_its_place() {
+    // The file comes back as a tab between A and B, in front, named after it, and the next saved
+    // session keeps it there.
+    let (dir, mut s, script, tab) = refused_restore("refused");
+    assert_eq!(names(&s), ["A", "Online f1", "B"]);
+    assert_eq!(saved(&s), ["A.figcraft", "f1", "B.figcraft"]);
+    assert_eq!(s.saved_tab(&s.docs[1]), Some(f1_between()), "with its saved page and view");
+    assert_eq!(s.restore.unreachable(tab).map(|u| u.reason.as_str()), Some("the server refused the connection"));
+    // Its tab is empty and can't be edited.
+    s.active = 1;
+    assert!(s.execute("page.add", &json!({"name": "Mine"})).is_err());
+    assert_eq!(s.ds().unwrap().doc.pages.len(), 1);
+    assert!(!s.ds().unwrap().is_dirty());
+
+    // Try again while the server is still down: the record's link again, and the tab says why.
+    let r = s.execute("session.retry", &json!({})).unwrap();
+    assert_eq!(r["status"], "connecting");
+    assert!(!r.to_string().contains("Secret"));
+    assert!(s.restore.retrying());
+    refuse(&script);
+    s.live_poll();
+    assert!(s.restore_arrivals().is_empty());
+    assert!(!s.restore.retrying());
+    assert_eq!(s.restore.unreachable(tab).map(|u| u.reason.as_str()), Some("the server refused the connection"));
+    assert_eq!(names(&s), ["A", "Online f1", "B"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn try_again_joins_an_unreachable_online_tab_once_the_server_is_up() {
+    let (dir, mut s, script, tab) = refused_restore("refused-retry");
+    // The server is up: Try again joins, and the file takes the tab's place on its page and view.
+    s.execute("doc.switch", &json!({"index": 0})).unwrap();
+    s.execute("session.retry", &json!({"index": 1})).unwrap();
+    assert_eq!(s.ds().unwrap().uid, tab, "the tab comes to the front");
+    let joined = script.lock().unwrap().joined.clone();
+    assert_eq!(joined.iter().map(|j| j.1.clone()).collect::<Vec<_>>(), [edit_link("f1"), edit_link("f1")], "from its record each time");
+    arrive(&script, joined[1].0, "f1");
+    s.live_poll();
+    let arrived = s.restore_arrivals();
+    let uid = s.docs[1].uid;
+    assert_ne!(uid, tab);
+    assert_eq!(arrived, [Arrival { uid, window: 0, front: false, replaces: Some(tab) }]);
+    assert_eq!(s.docs.iter().map(|d| d.path.is_some()).collect::<Vec<_>>(), [true, false, true], "in the tab's place");
+    assert_eq!(s.ds().unwrap().uid, uid, "in front, as its tab was");
+    let ds = &s.docs[1];
+    assert_eq!(ds.doc.pages.iter().position(|p| *p == ds.page), Some(1), "on its saved page");
+    assert_eq!((ds.view.cx, ds.view.cy, ds.view.zoom), (5.0, 6.0, 1.5));
+    assert!(s.restore.unreachable(tab).is_none() && s.restore.unreachable(uid).is_none());
+    assert_eq!(saved(&s), ["A.figcraft", "f1", "B.figcraft"]);
+    assert!(s.execute("session.retry", &json!({"index": 1})).is_err(), "only a tab that couldn't be reached tries again");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn closing_an_unreachable_tab_forgets_it_and_calls_off_its_join() {
+    let f1 = SavedTab { server: Some(SERVER.into()), file: Some("f1".into()), ..SavedTab::default() };
+    let mut s = run_with(SavedSession { windows: vec![window(vec![f1], 0)] });
+    s.prefs.online_files = serde_json::from_value::<Prefs>(json!({"online_files": [record("f1")]})).unwrap().online_files;
+    let script = Arc::new(Mutex::new(Script { refuse: Some("the server refused the connection".into()), ..Script::default() }));
+    s.live.install(Box::new(Link(script.clone())));
+    // A join refused at once: the tab is there straight away.
+    let r = s.execute("session.restore", &json!({})).unwrap();
+    assert_eq!(r, json!({"windows": 1, "opened": 0, "joining": 0, "unreachable": ["f1"], "missing": []}));
+    assert_eq!(names(&s), ["Online f1"]);
+    let tab = s.docs[0].uid;
+    assert_eq!(s.restore.unreachable(tab).map(|u| u.reason.as_str()), Some("the server refused the connection"));
+    assert!(s.execute("session.retry", &json!({})).is_err(), "still refused");
+
+    // Try again is on its way when the tab closes: the join is called off, and nothing is kept.
+    script.lock().unwrap().refuse = None;
+    let session = s.execute("session.retry", &json!({})).unwrap()["session"].as_u64().unwrap();
+    s.execute("file.close", &json!({"index": 0})).unwrap();
+    assert!(s.live.get(session).is_none(), "called off as the tab closes");
+    assert_eq!(s.restore.unreachable_tabs().count(), 0);
+    // The server answers that join before anything else looks at the restore: the file doesn't open.
+    arrive(&script, session, "f1");
+    s.live_poll();
+    assert!(s.restore_arrivals().is_empty());
+    assert!(s.docs.is_empty(), "closing the tab forgot it");
+    assert!(saved(&s).is_empty());
+}
+
+#[test]
+fn a_file_try_again_joins_keeps_the_restored_files_after_it_in_their_places() {
+    // A, f1, f2, B: f1's server refuses, and f2 is still on its way when Try again brings f1.
+    let (dir, paths) = files("retry-order", &["A", "B"]);
+    let online = |file: &str| SavedTab { server: Some(SERVER.into()), file: Some(file.into()), ..SavedTab::default() };
+    let mut s = run_with(SavedSession { windows: vec![window(vec![tab(&paths[0]), online("f1"), online("f2"), tab(&paths[1])], 0)] });
+    s.prefs.online_files = serde_json::from_value::<Prefs>(json!({"online_files": [record("f1"), record("f2")]})).unwrap().online_files;
+    let script = Arc::new(Mutex::new(Script::default()));
+    s.live.install(Box::new(Link(script.clone())));
+    s.execute("session.restore", &json!({})).unwrap();
+    let f2 = script.lock().unwrap().joined[1].0;
+    let first = script.lock().unwrap().joined[0].0;
+    script.lock().unwrap().events.push((first, Event::Status(Status::Failed { reason: "the server refused the connection".into() })));
+    s.live_poll();
+    assert_eq!(s.restore_arrivals().len(), 1);
+    let name = |t: SavedTab| t.file.or(t.path.map(|p| p.rsplit(['/', '\\']).next().unwrap().to_string())).unwrap();
+    // The session saved meanwhile: the open tabs with those on their way in their places.
+    let snapshot = |s: &Session| {
+        let open = s.docs.iter().map(|d| (d.uid, s.saved_tab(d).unwrap())).collect();
+        s.restore.with_joining(open, |k| k == 0).0.into_iter().map(name).collect::<Vec<_>>()
+    };
+    assert_eq!(snapshot(&s), ["A.figcraft", "f1", "f2", "B.figcraft"]);
+
+    // Try again brings f1 while f2 is still on its way: f2 keeps its place after it.
+    let i = s.docs.iter().position(|d| s.restore.unreachable(d.uid).is_some()).unwrap();
+    let retry = s.execute("session.retry", &json!({"index": i})).unwrap()["session"].as_u64().unwrap();
+    arrive(&script, retry, "f1");
+    s.live_poll();
+    assert_eq!(s.restore_arrivals().len(), 1);
+    assert_eq!(saved(&s), ["A.figcraft", "f1", "B.figcraft"]);
+    assert_eq!(snapshot(&s), ["A.figcraft", "f1", "f2", "B.figcraft"], "in a session saved meanwhile");
+    arrive(&script, f2, "f2");
+    s.live_poll();
+    assert_eq!(s.restore_arrivals().len(), 1);
+    assert_eq!(saved(&s), ["A.figcraft", "f1", "f2", "B.figcraft"], "where it was left");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -408,7 +588,7 @@ fn a_branch_tab_comes_back_after_a_restart() {
     // The next run: the file and its branch, in their tabs, the branch in front on its page.
     let mut s = run_with(SavedSession { windows: vec![window(tabs, 1)] });
     let r = s.execute("session.restore", &json!({})).unwrap();
-    assert_eq!(r, json!({"windows": 1, "opened": 2, "joining": 0, "missing": []}));
+    assert_eq!(r, json!({"windows": 1, "opened": 2, "joining": 0, "unreachable": [], "missing": []}));
     let main = s.docs[0].uid;
     assert_eq!(s.docs.iter().map(|d| d.branch_of.clone()).collect::<Vec<_>>(), [None, Some((main, id.clone()))]);
     let front = s.ds().unwrap();

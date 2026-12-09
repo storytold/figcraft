@@ -91,6 +91,7 @@ fn the_dev_mode_canvas_selects_and_pans_but_never_edits() {
     assert_ne!(s.ds().unwrap().view.cx, cx, "panned");
     s.set_tool(ToolId::Comment);
     s.pointer(&ev(PointerKind::Down, 500.0, 500.0)).unwrap();
+    s.pointer(&ev(PointerKind::Up, 500.0, 500.0)).unwrap();
     assert!(s.ui_requests.iter().any(|u| u.kind == "comment.new"));
     // Back in the design: the same drag moves.
     s.tool.dev_mode = false;
