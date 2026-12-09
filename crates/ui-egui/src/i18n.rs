@@ -314,7 +314,7 @@ fn decimal_in(lang: usize, key: &str, n: f64, decimals: usize, args: &[(&str, &d
 /// Pick a plural using the catalog that supplies the text: an English fallback keeps English's
 /// rule, even when the selected language is Russian.
 fn counted(lang: usize, key: &str, n: usize) -> &str {
-    counted_by(lang, key, |code| plural(code, n))
+    counted_by(lang, key, |code| plural(code, n as u64))
 }
 
 /// [`counted`] with the plural category `rule` gives for the supplying catalog's language code.
@@ -343,7 +343,7 @@ enum Plural {
 }
 
 /// CLDR integer rules. Existing one/other catalogs may omit the extra forms.
-fn plural(code: &str, n: usize) -> Plural {
+fn plural(code: &str, n: u64) -> Plural {
     match code {
         "cs" if n == 1 => Plural::One,
         "cs" if (2..=4).contains(&n) => Plural::Few,
@@ -404,7 +404,7 @@ impl Decimal {
 /// `one` below 1; everything else, Russian and Polish included, takes `other`.
 fn decimal_plural(code: &str, i: u64, v: usize, f: u64) -> Plural {
     if v == 0 {
-        return plural(code, usize::try_from(i).unwrap_or(usize::MAX));
+        return plural(code, i);
     }
     match code {
         "cs" => Plural::Many,
@@ -424,7 +424,7 @@ fn decimal_plural(code: &str, i: u64, v: usize, f: u64) -> Plural {
 /// Japanese, Korean, Thai, Chinese and Vietnamese (no plural forms: always "other"), 1 elsewhere (CLDR's integer rules).
 #[cfg(test)]
 fn plural_one(lang: usize, n: usize) -> bool {
-    plural(LANGS.get(lang).map_or("en", |l| l.code), n) == Plural::One
+    plural(LANGS.get(lang).map_or("en", |l| l.code), n as u64) == Plural::One
 }
 
 /// Replace each `{name}` in `text` with its argument, in one pass (an argument's own braces stay).

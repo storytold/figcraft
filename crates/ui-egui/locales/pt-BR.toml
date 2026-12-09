@@ -2397,6 +2397,7 @@ status = "draft — needs native review"
 "This server doesn't count detached instances" = "Este servidor não conta instâncias desvinculadas"
 "Select a row, a column or a full grid of three or more layers, outside an auto layout flow" = "Selecione uma linha, uma coluna ou uma grade completa de três ou mais camadas, fora de um fluxo de layout automático"
 "TypeScript" = "TypeScript"
+"Unfold {n} topics" = { one = "Expandir {n} tópico", many = "Expandir {n} de tópicos", other = "Expandir {n} tópicos" }
 "Unlock all" = "Desbloquear tudo"
 "Unsaved changes were not kept. Reload the page to start again." = "As alterações não salvas não foram mantidas. Recarregue a página para começar de novo."
 "Unsaved files can't be kept on this computer right now: quitting asks to save them." = "Os arquivos não salvos não podem ser mantidos neste computador agora: sair pede para salvá-los."

@@ -2394,6 +2394,7 @@ status = "draft — needs native review"
 "Top padding" = "Marge intérieure haute"
 "Try another search, or browse templates." = "Essayez une autre recherche ou parcourez les modèles."
 "TypeScript" = "TypeScript"
+"Unfold {n} topics" = { one = "Déplier {n} sujet", many = "Déplier {n} de sujets", other = "Déplier {n} sujets" }
 "Unlock all" = "Tout déverrouiller"
 "Unsaved changes were not kept. Reload the page to start again." = "Les modifications non enregistrées n’ont pas été conservées. Rechargez la page pour recommencer."
 "Unsaved files can't be kept on this computer right now: quitting asks to save them." = "Les fichiers non enregistrés ne peuvent pas être conservés sur cet ordinateur pour le moment : quitter demande de les enregistrer."

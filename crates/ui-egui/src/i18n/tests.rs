@@ -807,12 +807,15 @@ fn polish_integer_plurals() {
 fn french_spanish_and_portuguese_take_many_for_whole_millions() {
     let at = |code: &str| LANGS.iter().position(|l| l.code == code).unwrap();
     for code in ["fr", "es", "es-419", "pt-BR"] {
-        for n in [1_000_000, 2_000_000, 7_000_000, 1_000_000_000] {
+        // Whole millions past the 32-bit range too (a `usize` count on the web).
+        for n in [1_000_000, 2_000_000, 7_000_000, 1_000_000_000, 5_000_000_000, 1_000_000_000_000] {
             assert_eq!(plural(code, n), Plural::Many, "{code}: {n}");
+            assert_eq!(decimal_plural(code, n, 0, 0), Plural::Many, "{code}: {n}");
             assert_eq!(Decimal::new(n as f64, 1).plural(code), Plural::Many, "{code}: {n}");
         }
-        for n in [2, 5, 999_999, 1_000_001, 1_500_000, 2_000_001] {
+        for n in [2, 5, 999_999, 1_000_001, 1_500_000, 2_000_001, 5_000_000_001] {
             assert_eq!(plural(code, n), Plural::Other, "{code}: {n}");
+            assert_eq!(Decimal::new(n as f64, 1).plural(code), Plural::Other, "{code}: {n}");
         }
         // 1,000,000.5 has a fraction: not `many`.
         assert_ne!(decimal_plural(code, 1_000_000, 1, 5), Plural::Many, "{code}");
@@ -823,13 +826,16 @@ fn french_spanish_and_portuguese_take_many_for_whole_millions() {
     }
     assert_eq!(plural("es", 0), Plural::Other);
     assert_eq!(plural("es", 1), Plural::One);
-    // Their catalogs give every plural entry a `many` form, and 1,000,000 picks it.
+    // Their catalogs translate every English plural with a `many` form, and 1,000,000 picks it.
+    let english_plurals: Vec<_> = LANGS[0].ui().iter().filter(|(_, t)| matches!(t, Text::Plural(_))).map(|(k, _)| *k).collect();
+    assert!(!english_plurals.is_empty());
     for code in ["fr", "es", "pt-BR"] {
-        for (key, text) in LANGS[at(code)].ui() {
-            if let Text::Plural(Forms { many, .. }) = text {
-                let many = (*many).unwrap_or_else(|| panic!("{code}: {key:?} has no `many` form"));
-                assert_eq!(counted(at(code), key, 1_000_000), many, "{code}: {key}");
-            }
+        for key in &english_plurals {
+            let many = match find(LANGS[at(code)].ui(), key) {
+                Some(Text::Plural(Forms { many: Some(many), .. })) => *many,
+                _ => panic!("{code}: {key:?} has no plural entry with a `many` form"),
+            };
+            assert_eq!(counted(at(code), key, 1_000_000), many, "{code}: {key}");
         }
     }
     let layers = |code: &str| [0, 1, 2, 1_000_000, 1_000_001].map(|n| counted(at(code), "{n} layers", n));
@@ -925,7 +931,7 @@ fn every_catalog_language_has_its_decimal_plural_rule() {
 fn decimal_counts_without_a_fraction_keep_the_integer_rule() {
     for lang in LANGS {
         for n in (0..=200).chain([1_000, 1_000_000]) {
-            assert_eq!(decimal_plural(lang.code, n as u64, 0, 0), plural(lang.code, n), "{}: {n}", lang.code);
+            assert_eq!(decimal_plural(lang.code, n, 0, 0), plural(lang.code, n), "{}: {n}", lang.code);
             assert_eq!(Decimal::new(n as f64, 1).plural(lang.code), plural(lang.code, n), "{}: {n}", lang.code);
         }
     }
