@@ -74,6 +74,10 @@ fn crop_target(app: &FigApp) -> Option<(NodeId, bool, usize, ImagePaint, UnitRec
     }
     let data = doc.images.get(&img.image)?;
     let crop = img.effective_crop(f64::from(data.width), f64::from(data.height), n.width, n.height);
+    // The handles edit an upright crop only; `image.crop` refuses a turned one.
+    if !ImagePaint::is_axis_aligned(crop) {
+        return None;
+    }
     Some((id, fills, index, img.clone(), ImagePaint::crop_rect(crop)))
 }
 

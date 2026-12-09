@@ -236,16 +236,41 @@ fn colours_at(s: &Session, ids: &[NodeId], points: &[(f64, f64)]) -> Vec<[u8; 4]
 #[derive(Clone, Copy, Debug)]
 enum Picture {
     Plain,
-    /// Turned a quarter: its crop in the group has nothing on its diagonal.
+    /// Turned a quarter: the group turns the image itself, and its crop stays upright.
     Turned,
     /// Tiled at half size: the grid starts at the layer's corner.
     Tiled,
+    /// Turned a quarter and tiled at half size.
+    TurnedTiled,
+    /// Turned 30°: the group's crop turns the image, which crop mode can't edit.
+    Tilted,
+}
+
+impl Picture {
+    /// Turn and tile `image` as the case asks.
+    fn apply(self, s: &mut Session, image: NodeId) {
+        let turn = match self {
+            Picture::Turned | Picture::TurnedTiled => 90,
+            Picture::Tilted => 30,
+            Picture::Plain | Picture::Tiled => 0,
+        };
+        if turn != 0 {
+            ex(s, "node.set", json!({"ids": [image], "props": {"rotation": turn}}));
+        }
+        if matches!(self, Picture::Tiled | Picture::TurnedTiled) {
+            let mut fills = s.doc().unwrap().node(image).unwrap().fills.clone();
+            let figcraft_doc::color::PaintKind::Image(img) = &mut fills[0].kind else { panic!("an image fill") };
+            (img.scale_mode, img.scale) = (figcraft_doc::color::ImageScaleMode::Tile, 0.5);
+            ex(s, "node.set", json!({"ids": [image], "props": {"fills": fills}}));
+        }
+    }
 }
 
 /// #3423: a boolean group that takes an image layer's look keeps the picture where it was on the
 /// page, though its box grows to cover a shape reaching past the image: subtracting a shape from
-/// the image (also as a cut of each layer, a turned image and a tiled one whose group starts above
-/// and left of it) and intersecting the image above a shape.
+/// the image (also as a cut of each layer, an image turned a quarter or 30°, and a tiled one,
+/// turned or not, whose group starts elsewhere) and intersecting the image above a shape. Crop
+/// mode then edits the quarter-turned image and refuses the one turned at an angle.
 #[test]
 fn boolean_groups_keep_an_image_where_it_was() {
     // (command, image on top of the shape, picture, the ellipse's x, y, width and height and the
@@ -257,6 +282,8 @@ fn boolean_groups_keep_an_image_where_it_was() {
         ("bool.subtractEach", false, Picture::Plain, [150.0, 20.0, 100.0, 60.0], plain_cut),
         ("bool.subtract", false, Picture::Turned, [50.0, 20.0, 100.0, 60.0], [(10.0, 40.0), (50.0, 120.0), (30.0, 160.0)]),
         ("bool.subtract", false, Picture::Tiled, [-50.0, -20.0, 100.0, 60.0], [(120.0, 50.0), (180.0, 20.0), (100.0, 85.0)]),
+        ("bool.subtract", false, Picture::TurnedTiled, [-50.0, -20.0, 100.0, 60.0], [(80.0, 60.0), (20.0, 120.0), (60.0, 170.0)]),
+        ("bool.subtract", false, Picture::Tilted, [180.0, 120.0, 100.0, 60.0], [(111.0, 93.0), (90.0, 90.0), (130.0, 100.0)]),
     ];
     for (cmd, image_on_top, picture, [x, y, w, h], points) in cases {
         let why = format!("{cmd} on a {picture:?} image");
@@ -267,18 +294,7 @@ fn boolean_groups_keep_an_image_where_it_was() {
         };
         let under = image_on_top.then(|| ellipse(&mut s, (0.0, 0.0)));
         let image = image_layer(&mut s);
-        match picture {
-            Picture::Plain => {}
-            Picture::Turned => {
-                ex(&mut s, "node.set", json!({"ids": [image], "props": {"rotation": 90}}));
-            }
-            Picture::Tiled => {
-                let mut fills = s.doc().unwrap().node(image).unwrap().fills.clone();
-                let figcraft_doc::color::PaintKind::Image(img) = &mut fills[0].kind else { panic!("an image fill") };
-                (img.scale_mode, img.scale) = (figcraft_doc::color::ImageScaleMode::Tile, 0.5);
-                ex(&mut s, "node.set", json!({"ids": [image], "props": {"fills": fills}}));
-            }
-        }
+        picture.apply(&mut s, image);
         let corner = s.doc().unwrap().world_bounds(image).unwrap().origin();
         let shape = under.unwrap_or_else(|| ellipse(&mut s, (corner.x, corner.y)));
         let points: Vec<(f64, f64)> = points.iter().map(|(px, py)| (corner.x + px, corner.y + py)).collect();
@@ -290,6 +306,22 @@ fn boolean_groups_keep_an_image_where_it_was() {
         for ((p, b), a) in points.iter().zip(&before).zip(&after) {
             let close = b.iter().zip(a).all(|(b, a)| b.abs_diff(*a) <= 3);
             assert!(close, "{why}: at {p:?} the result shows the picture as it was: {b:?} became {a:?}");
+        }
+        let crop = s.execute("image.crop", &json!({"ids": [g]}));
+        match picture {
+            Picture::Turned => {
+                assert!(crop.is_ok(), "{why}: crop mode edits the group's image: {crop:?}");
+                let doc = s.doc().unwrap();
+                let n = doc.node(g).unwrap();
+                let figcraft_doc::color::PaintKind::Image(img) = &n.fills[0].kind else { panic!("an image fill") };
+                let data = doc.images.get(&img.image).unwrap();
+                let c = img.effective_crop(f64::from(data.width), f64::from(data.height), n.width, n.height);
+                let (x0, y0, x1, y1) = figcraft_doc::color::ImagePaint::crop_rect(c);
+                assert!(figcraft_doc::color::ImagePaint::is_axis_aligned(c), "{why}: an upright crop for the handles: {c:?}");
+                assert!(x0 < x1 && y0 < y1 && x1 - x0 <= 1.0 + 1e-9 && y1 - y0 <= 1.0 + 1e-9, "{why}: the handles' box is inside the group's");
+            }
+            Picture::Tilted => assert!(crop.is_err(), "{why}: crop mode can't edit an image turned at an angle"),
+            _ => {}
         }
     }
 }

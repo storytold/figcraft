@@ -848,7 +848,8 @@ impl Session {
             PaintKind::Image(img) if img.scale_mode != ImageScaleMode::Tile => {
                 let data = snapshot.images.get(&img.image)?;
                 let crop = img.effective_crop(f64::from(data.width), f64::from(data.height), n.width, n.height);
-                let (x0, y0, x1, y1) = figcraft_doc::color::ImagePaint::crop_rect(crop);
+                // A turned image (a boolean group's) stops the crop at the box around it.
+                let (x0, y0, x1, y1) = figcraft_doc::color::ImagePaint::image_bounds(crop)?;
                 Some((x0 * n.width, y0 * n.height, x1 * n.width, y1 * n.height))
             }
             _ => None,

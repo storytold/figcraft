@@ -604,10 +604,10 @@ impl ImagePaint {
     /// The crop transform in effect: the stored one, or (when unset) the Fill placement so that
     /// switching to Crop keeps the picture where it was.
     pub fn effective_crop(&self, iw: f64, ih: f64, w: f64, h: f64) -> [f64; 6] {
-        // Any crop that can be inverted holds, also one turned a quarter (zero on its diagonal).
         if let Some(c) = self.crop
             && c.iter().all(|v| v.is_finite())
-            && (c[0] * c[3] - c[1] * c[2]).abs() > 1e-18
+            && c[0].abs() > 1e-9
+            && c[3].abs() > 1e-9
         {
             return c;
         }
@@ -636,6 +636,49 @@ impl ImagePaint {
     pub fn crop_rect(crop: [f64; 6]) -> (f64, f64, f64, f64) {
         let (a, d, e, f) = (crop[0], crop[3], crop[4], crop[5]);
         (-e / a, -f / d, (1.0 - e) / a, (1.0 - f) / d)
+    }
+
+    /// Whether `crop` keeps the image upright in the node's box: not turned or sheared, so
+    /// [`Self::crop_rect`] says all there is to say about it.
+    pub fn is_axis_aligned(crop: [f64; 6]) -> bool {
+        let size = crop[0].abs().max(crop[3].abs());
+        size > 0.0 && crop[1].abs() <= 1e-9 * size && crop[2].abs() <= 1e-9 * size
+    }
+
+    /// The box `(x0, y0, x1, y1)` the image covers in the node's unit box, also for a crop that
+    /// turns it (the box around its corners); `None` when the crop can't be inverted.
+    pub fn image_bounds(crop: [f64; 6]) -> Option<(f64, f64, f64, f64)> {
+        let [a, b, c, d, e, f] = crop;
+        let det = a * d - b * c;
+        if !det.is_finite() || det.abs() < 1e-18 {
+            return None;
+        }
+        // The inverse maps image uv back to the unit box.
+        let unit = |u: f64, v: f64| ((d * (u - e) - c * (v - f)) / det, (a * (v - f) - b * (u - e)) / det);
+        let corners = [unit(0.0, 0.0), unit(1.0, 0.0), unit(0.0, 1.0), unit(1.0, 1.0)];
+        let (xs, ys) = (corners.map(|p| p.0), corners.map(|p| p.1));
+        let lo = |v: [f64; 4]| v.into_iter().fold(f64::INFINITY, f64::min);
+        let hi = |v: [f64; 4]| v.into_iter().fold(f64::NEG_INFINITY, f64::max);
+        Some((lo(xs), lo(ys), hi(xs), hi(ys)))
+    }
+
+    /// Takes whole quarter turns out of the crop into the image's own [`Self::rotation`], so a
+    /// crop that turns the picture by a quarter (or about one) becomes an upright one that the
+    /// crop handles can edit. The picture stays where it was.
+    pub fn fold_quarter_turns(&mut self) {
+        let Some(mut c) = self.crop else { return };
+        // How near the crop is to upright: the cosine of its turn on each axis.
+        let upright = |c: [f64; 6]| c[0] / c[0].hypot(c[1]).max(1e-300) + c[3] / c[2].hypot(c[3]).max(1e-300);
+        let (mut best, mut turns) = (c, 0);
+        for q in 1..4 {
+            // One more clockwise quarter turn of the image moves its uv (u, v) to (1 - v, u).
+            c = [-c[1], c[0], -c[3], c[2], 1.0 - c[5], c[4]];
+            if upright(c) > upright(best) + 1e-12 {
+                (best, turns) = (c, q);
+            }
+        }
+        self.crop = Some(best);
+        self.rotation = (self.rotation + turns).rem_euclid(4);
     }
 
     /// The crop transform that places the image at `(x0, y0, x1, y1)` in the unit box.
