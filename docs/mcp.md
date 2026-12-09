@@ -529,7 +529,9 @@ whatever FigCraft's settings say, as above.
   undo step; it returns `{calculated: [{id, text}], skipped: [{id, reason}]}` and is refused when
   none of the text is an expression.
   `text.missingFonts` lists the families the document names that aren't installed
-  (`{families: [{family, layers, source}]}`); their text draws in a fallback font.
+  (`{families: [{family, layers, source, shownIn}]}`); their text draws in a fallback font, the
+  families `shownIn` names in the styles the text is set in (a close stand-in such as Inter for
+  SF Pro, else the default face's; usually one).
   `font.replace {"from": {"family": "Helvetica Neue"}, "to": {"family": "Inter"}}` sets every text
   layer (instance layers included), styled range and text style in `from` in the installed family
   `to`, in one undo step (`edit.undo` takes it all back); auto-sizing text then fits the new font.

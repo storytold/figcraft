@@ -22,6 +22,12 @@ fn fonts_indexed() -> bool {
     figcraft_text::installed_fonts_known()
 }
 
+/// The families a missing family's text in Regular draws in here (the default face's for
+/// made-up names).
+fn stand_in(family: &str) -> Value {
+    json!(figcraft_text::stand_in_family(family, "Regular").into_iter().collect::<Vec<_>>())
+}
+
 fn listed(u: &Ui) -> Value {
     u.app.inspect()["missingFonts"].clone()
 }
@@ -46,7 +52,8 @@ fn opening_a_file_lists_its_missing_fonts_and_not_the_installed_ones() {
     u.app.run_user("file.open", json!({"path": path}));
     std::fs::remove_file(&path).unwrap();
     u.frame(vec![]);
-    assert_eq!(listed(&u), json!({"families": [{"family": "FigCraft Missing UI", "layers": 2, "source": null}], "indexing": false, "consent": null}));
+    let family = json!({"family": "FigCraft Missing UI", "layers": 2, "source": null, "shownIn": stand_in("FigCraft Missing UI")});
+    assert_eq!(listed(&u), json!({"families": [family], "indexing": false, "consent": null}));
     u.frame(vec![]);
     let shown = u.frame_output(vec![]).shapes;
     assert!(crate::import_report_tests::shown_texts(shown).iter().any(|t| t == "2 text layers"));
@@ -55,6 +62,34 @@ fn opening_a_file_lists_its_missing_fonts_and_not_the_installed_ones() {
     u.app.run("file.close", json!({}));
     u.frame(vec![]);
     assert_eq!(listed(&u), Value::Null);
+}
+
+#[test]
+fn a_missing_family_names_the_family_its_text_is_shown_in() {
+    if !fonts_indexed() {
+        eprintln!("skipped: system fonts opted out");
+        return;
+    }
+    if figcraft_text::has_family("SF Pro") {
+        eprintln!("skipped: SF Pro is installed");
+        return;
+    }
+    let Some(shown_in) = figcraft_text::stand_in_family("SF Pro", "Regular") else {
+        eprintln!("skipped: no fonts on this machine");
+        return;
+    };
+    if figcraft_text::has_family("Inter") {
+        assert_eq!(shown_in, "Inter", "SF Pro draws in Inter when it is there");
+    }
+    let path = saved("stand-in", &["SF Pro"]);
+    let mut u = Ui::new(Session::new());
+    u.app.run_user("file.open", json!({"path": path}));
+    std::fs::remove_file(&path).unwrap();
+    u.frame(vec![]);
+    assert_eq!(listed(&u)["families"][0]["shownIn"], json!([shown_in]));
+    u.frame(vec![]);
+    let shown = crate::import_report_tests::shown_texts(u.frame_output(vec![]).shapes);
+    assert!(shown.iter().any(|t| *t == format!("Shown in {shown_in}")), "{shown:?}");
 }
 
 #[test]
@@ -123,10 +158,8 @@ fn asked_for_before_the_fonts_are_indexed_it_lists_them_once_they_are() {
     let uid = u.app.session.ds().unwrap().uid;
     u.app.ui.missing_fonts = Some(crate::missing_fonts::Shown::new(uid, Vec::new(), true));
     u.frame(vec![]);
-    assert_eq!(
-        listed(&u),
-        json!({"families": [{"family": "FigCraft Missing Indexing", "layers": 2, "source": null}], "indexing": false, "consent": null})
-    );
+    let family = json!({"family": "FigCraft Missing Indexing", "layers": 2, "source": null, "shownIn": stand_in("FigCraft Missing Indexing")});
+    assert_eq!(listed(&u), json!({"families": [family], "indexing": false, "consent": null}));
 }
 
 #[test]
@@ -180,7 +213,10 @@ fn a_family_the_font_store_has_offers_download_and_asks_before_any_download() {
     u.frame(vec![]);
     assert_eq!(
         listed(&u)["families"],
-        json!([{"family": "FigCraft Missing Download", "layers": 2, "source": null}, {"family": store, "layers": 1, "source": "Google Fonts"}])
+        json!([
+            {"family": "FigCraft Missing Download", "layers": 2, "source": null, "shownIn": stand_in("FigCraft Missing Download")},
+            {"family": store, "layers": 1, "source": "Google Fonts", "shownIn": stand_in(store)}
+        ])
     );
     let shown = crate::import_report_tests::shown_texts(u.frame_output(vec![]).shapes);
     assert_eq!(shown.iter().filter(|t| *t == "Download").count(), 1, "only the family the store has: {shown:?}");

@@ -46,7 +46,7 @@ impl Shown {
 
     pub fn inspect(&self) -> Value {
         let mut shown = json!({
-            "families": self.families.iter().map(|m| json!({"family": m.family, "layers": m.layers, "source": m.source})).collect::<Vec<_>>(),
+            "families": self.families.iter().map(Missing::to_json).collect::<Vec<_>>(),
             "indexing": self.indexing,
             "consent": self.consent,
         });
@@ -236,9 +236,10 @@ struct RowClicks {
     replace: Option<String>,
 }
 
-/// One missing family: its name, where the file uses it, its Replace button (a menu of the
-/// installed fonts), and for a family the font store has, where it comes from and its Download
-/// button (its progress while it downloads, and why it failed).
+/// One missing family: its name, where the file uses it, the family its text is shown in
+/// meanwhile, its Replace button (a menu of the installed fonts), and for a family the font store
+/// has, where it comes from and its Download button (its progress while it downloads, and why it
+/// failed).
 fn row(ui: &mut egui::Ui, t: &Tokens, m: &Missing, job: Option<&Download>) -> RowClicks {
     let mut clicked = RowClicks::default();
     ui.horizontal(|ui| {
@@ -263,6 +264,10 @@ fn row(ui: &mut egui::Ui, t: &Tokens, m: &Missing, job: Option<&Download>) -> Ro
             ui.label(RichText::new(source).color(t.text_tertiary).font(regular(11.0)));
         });
     });
+    if !m.shown_in.is_empty() {
+        let families = m.shown_in.join(", ");
+        ui.label(RichText::new(trf("Shown in {family}", &[("family", &families)])).color(t.text_tertiary).font(regular(11.0)));
+    }
     if let Some(Download::Failed(error)) = job {
         ui.add(egui::Label::new(RichText::new(error).color(t.danger).font(regular(11.0))).wrap());
     }
