@@ -169,6 +169,9 @@ pub struct Picker {
     colors: Option<Vec<PaintTarget>>,
     /// Just opened: the next list scrolls the style or variable in use into view.
     reveal: bool,
+    /// The paint of a Fill or Stroke slot a colour variable binds to: the colour picker's paint
+    /// when Libraries opened it, else the first (a style still goes on the whole slot).
+    paint: usize,
 }
 
 /// The source menu's choice: every source, this file's styles, or one enabled library's (by
@@ -212,7 +215,7 @@ pub fn open(app: &mut FigApp, ui: &Ui, ids: &[NodeId], slot: StyleSlot) {
     crate::colorpicker::close(app);
     app.ui.style_picker_popover = None;
     app.ui.style_picker =
-        Some(Picker { slot, ids: ids.to_vec(), y, query: String::new(), edit: None, source: Source::All, colors: None, reveal: true });
+        Some(Picker { slot, ids: ids.to_vec(), y, query: String::new(), edit: None, source: Source::All, colors: None, reveal: true, paint: 0 });
 }
 
 /// Open the picker for a Selection colors row, level with the pointer: the style or colour
@@ -225,13 +228,28 @@ pub fn open_for_colors(app: &mut FigApp, ui: &Ui, targets: &[PaintTarget]) {
     }
 }
 
+/// Open the picker in the colour picker's place (its top at `y`) for the paints the colour picker
+/// edits: a layer's fills or strokes, or a Selection colors row. The colour picker closes. False,
+/// opening nothing, for a paint no style can be applied to (a page background, an effect...).
+pub fn open_for_paint(app: &mut FigApp, target: &PickerTarget, y: f32) -> bool {
+    let (slot, ids, colors, paint) = match target {
+        PickerTarget::Paint { fills, ids, index } => (if *fills { StyleSlot::Fill } else { StyleSlot::Stroke }, ids.clone(), None, *index),
+        PickerTarget::SelectionColor { targets, .. } => (StyleSlot::Fill, app.session.selection(), Some(targets.clone()), 0),
+        _ => return false,
+    };
+    crate::colorpicker::close(app);
+    app.ui.style_picker_popover = None;
+    app.ui.style_picker = Some(Picker { slot, ids, y, query: String::new(), edit: None, source: Source::All, colors, reveal: true, paint });
+    true
+}
+
 /// Open the picker for `slot` of the selection (the control channel), optionally editing `style`.
 pub fn open_for_selection(app: &mut FigApp, slot: StyleSlot, style: Option<&str>) {
     let ids = app.session.selection();
     let edit = style.and_then(|s| app.session.doc().ok()?.style(s).map(editing));
     crate::colorpicker::close(app);
     app.ui.style_picker_popover = None;
-    app.ui.style_picker = Some(Picker { slot, ids, y: 140.0, query: String::new(), edit, source: Source::All, colors: None, reveal: true });
+    app.ui.style_picker = Some(Picker { slot, ids, y: 140.0, query: String::new(), edit, source: Source::All, colors: None, reveal: true, paint: 0 });
 }
 
 fn editing(s: &Style) -> Editing {
@@ -245,8 +263,8 @@ fn colors_link(doc: &Document, ids: &[NodeId], targets: &[PaintTarget]) -> Optio
 }
 
 /// The colour variable the picker's paints use now (its id in this document): a Selection colors
-/// row's `colors`, else the first paint of `slot` of `ids` when they all use the same one.
-fn bound_variable(doc: &Document, ids: &[NodeId], slot: StyleSlot, colors: Option<&[PaintTarget]>) -> Option<String> {
+/// row's `colors`, else paint `paint` of `slot` of `ids` when they all use the same one.
+fn bound_variable(doc: &Document, ids: &[NodeId], slot: StyleSlot, paint: usize, colors: Option<&[PaintTarget]>) -> Option<String> {
     if let Some(targets) = colors {
         return selection_colors::collect(doc, ids).into_iter().find(|c| c.targets == targets).and_then(|c| c.variable);
     }
@@ -256,7 +274,7 @@ fn bound_variable(doc: &Document, ids: &[NodeId], slot: StyleSlot, colors: Optio
     let fills = slot == StyleSlot::Fill;
     let mut it = ids
         .iter()
-        .map(|id| doc.node(*id).and_then(|n| figcraft_engine::cmd::lists::paint_binding_key(n, fills, 0).and_then(|k| n.bound.get(k).cloned())));
+        .map(|id| doc.node(*id).and_then(|n| figcraft_engine::cmd::lists::paint_binding_key(n, fills, paint).and_then(|k| n.bound.get(k).cloned())));
     let first = it.next().flatten()?;
     it.all(|v| v.as_ref() == Some(&first)).then_some(first)
 }
@@ -410,8 +428,9 @@ impl Key {
 }
 
 /// The command (and its params) picking a style ([`Act::Apply`]) or colour variable ([`Act::Bind`])
-/// runs on `ids`' `slot`, or on a Selection colors row's paints `colors`; None for other acts.
-fn pick_command(act: &Act, ids: &[NodeId], slot: StyleSlot, colors: Option<&[PaintTarget]>) -> Option<(&'static str, Value)> {
+/// runs on `ids`' `slot` (a variable on its paint `paint`), or on a Selection colors row's paints
+/// `colors`; None for other acts.
+fn pick_command(act: &Act, ids: &[NodeId], slot: StyleSlot, paint: usize, colors: Option<&[PaintTarget]>) -> Option<(&'static str, Value)> {
     Some(match (act, colors) {
         (Act::Apply(key), Some(targets)) => key.apply_to_colors(targets),
         (Act::Apply(key), None) => key.apply(ids, slot),
@@ -422,9 +441,20 @@ fn pick_command(act: &Act, ids: &[NodeId], slot: StyleSlot, colors: Option<&[Pai
             }
             ("selection.bindColorVariable", q)
         }
-        (Act::Bind(pick), None) => crate::variable_ui::bind_command(ids, slot.key(), pick),
+        (Act::Bind(pick), None) => crate::variable_ui::bind_command(ids, &paint_field(slot, paint), pick),
         _ => return None,
     })
+}
+
+/// The binding field of paint `paint` of a Fill or Stroke `slot` (`fills/2/color`); the slot's own
+/// key (its first paint's colour) for the first paint and other slots.
+fn paint_field(slot: StyleSlot, paint: usize) -> String {
+    use figcraft_engine::cmd::lists::BoundList;
+    match slot {
+        StyleSlot::Fill if paint > 0 => BoundList::Fills.key(paint, "color"),
+        StyleSlot::Stroke if paint > 0 => BoundList::Strokes.key(paint, "color"),
+        _ => slot.key().to_string(),
+    }
 }
 
 /// What the user asked the picker to do this frame.
@@ -734,7 +764,7 @@ fn listing(app: &FigApp, ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut 
     let slot = p.slot;
     let link = picker_link(app, doc, p);
     let applied = link.clone().flatten().map(|id| Key::of_local(doc, &id));
-    let current = bound_variable(doc, &p.ids, slot, p.colors.as_deref());
+    let current = bound_variable(doc, &p.ids, slot, p.paint, p.colors.as_deref());
     let grid = slot.has_grid() && app.ui.style_grid;
     // The title is the popover's; this row keeps the view toggle, detach and create.
     let (hr, _) = ui.allocate_exact_size(vec2(W, 24.0), Sense::hover());
@@ -1444,17 +1474,18 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     let mut close = closed;
     let ids = p.ids.clone();
     let slot = p.slot;
+    let paint = p.paint;
     let colors = p.colors.clone();
     // The canvas shows the style or colour variable under the pointer on what the picker acts on.
     if !close
         && out.act.is_none()
-        && let Some((cmd, params)) = out.hover.as_ref().and_then(|h| pick_command(h, &ids, slot, colors.as_deref()))
+        && let Some((cmd, params)) = out.hover.as_ref().and_then(|h| pick_command(h, &ids, slot, paint, colors.as_deref()))
     {
         app.preview_text(ctx, cmd, params);
     }
     match out.act {
         Some(pick @ (Act::Apply(_) | Act::Bind(_))) => {
-            if let Some((cmd, params)) = pick_command(&pick, &ids, slot, colors.as_deref()) {
+            if let Some((cmd, params)) = pick_command(&pick, &ids, slot, paint, colors.as_deref()) {
                 app.run(cmd, params);
             }
             close = true;
@@ -1547,7 +1578,7 @@ fn edit_local(app: &mut FigApp, ui: &Ui, slot: StyleSlot, id: &str) {
     crate::colorpicker::close(app);
     app.ui.style_picker_popover = None;
     app.ui.style_picker =
-        Some(Picker { slot, ids: app.session.selection(), y, query: String::new(), edit, source: Source::All, colors: None, reveal: true });
+        Some(Picker { slot, ids: app.session.selection(), y, query: String::new(), edit, source: Source::All, colors: None, reveal: true, paint: 0 });
 }
 
 /// `style.move` for the shown style `from` dropped at shown position `to` (`shown` in display
