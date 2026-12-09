@@ -522,10 +522,11 @@ fn only_downloads_that_arrive_in_full_count() {
     server.stop();
 }
 
-/// The listing's count once it is `want`, asked for up to two seconds (a download from an app that
-/// doesn't confirm it counts when the server's writer has sent it, a moment after the answer).
+/// The listing's count once it is `want`, asked for up to thirty seconds (a download from an app
+/// that doesn't confirm it counts when the server's writer has sent it, a moment after the answer:
+/// a moment that can grow long on a loaded or instrumented test run).
 fn listed_installs_by(raw: &mut Raw, want: Option<u64>) -> Option<u64> {
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         let n = listed_installs(raw);
         if n == want || std::time::Instant::now() > until {
