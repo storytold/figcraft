@@ -587,7 +587,7 @@ Hours in this narrative are the builders' estimates; the tables above supersede 
     so a drag is one undo step and a read-only document refuses it. Animation sits beside Prototype
     in the mode switcher and opens the Motion timeline. *Left:* exporting the animation (the
     Export button is left out until it works), animation in the prototype player and on
-    interactions, animating effects, gradients and text properties, Smart Animate produced from two
+    interactions, animating text by character, word or line, audio, saved animation styles, Smart Animate produced from two
     states, and a frame-rate readout. Editing a layer's base values while the canvas shows the
     animated pose edits the base: where a keyframe sits at the playhead, that keyframe still wins on
     screen until the playhead moves.
@@ -659,9 +659,9 @@ listed once at the end.
 | 24 Aug | Vector eraser and drag to fill | present (vector edit mode's eraser and paint bucket drag) |
 | 3 Sep | Opacity variables applied over any colour | present (opacity bindings and colours calculated with a variable's alpha) |
 | 14 Oct | Design-language documents in Markdown on the canvas, which agents follow | missing: [31](gaps.md#31-design-language-documents) |
-| 30 Sep | The keyframe timeline gains audio tracks (an audio file dropped on the timeline, trimmed and moved against keyframes, exported with MP4 and WebM), text animated by character, word or line while staying editable, saved animation styles, and Lottie export | missing: [33](gaps.md#33-timeline-audio-and-text-animation) for audio and text; saved styles and Lottie tracked with the timeline's export ([prototyping-parity](prototyping-parity.md)) |
+| 30 Sep | The keyframe timeline gains audio tracks (an audio file dropped on the timeline, trimmed and moved against keyframes, exported with MP4 and WebM), text animated by character, word or line while staying editable, saved animation styles, and Lottie export | text size, line height and letter spacing present as whole-layer tracks; missing: audio and text by character, word or line ([33](gaps.md#33-timeline-audio-and-text-animation)), saved styles ([34](gaps.md#34-saved-animation-styles)); Lottie export tracked with the timeline's export ([prototyping-parity](prototyping-parity.md)) |
 | 14 Oct, 19 Nov, 5 Nov, 4 Dec | More tools for outside agents; the assistant in the handoff mode (comparing versions, code snippets, downloading assets in bulk); editable generated vectors and icons; videos attached to the assistant | outside agents present (MCP, [mcp](mcp.md)); the in-app agent takes images, not videos; the rest listed as missing in [19](gaps.md#19-ai-features) |
-| 10 Nov | Springs with mass, stiffness and damping for the timeline, saved to a design system, style previews, Lottie preview | springs present in prototypes; saving them and Lottie tracked with the timeline's export ([prototyping-parity](prototyping-parity.md)) |
+| 10 Nov | Springs with mass, stiffness and damping for the timeline, saved to a design system, style previews, Lottie preview | springs present in prototypes and the timeline; saving them with style previews missing ([34](gaps.md#34-saved-animation-styles)); Lottie preview tracked with the timeline's export ([prototyping-parity](prototyping-parity.md)) |
 | 20 Nov | Whiteboard improvements on phones | tracked: mobile ([20](gaps.md#20-mobile-apps)) |
 | 23 Nov | The assistant on whiteboards: boards from connected tools, stickies to a design-language document | tracked: board AI ([24](gaps.md#24-boards-the-whiteboard-tail)) |
 | 3 Dec | Editing a canvas together inside an outside chat assistant | out of scope (another company's product) |

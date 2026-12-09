@@ -47,6 +47,7 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 | 31 | Design-language documents on the canvas (M3) | Feature | 4–8 | [components-parity](components-parity.md) |
 | 32 | Live code on the canvas (M6, **owner decision**) | Feature | 20–40 | [dev-mode-parity](dev-mode-parity.md) |
 | 33 | Timeline audio and text animated by character, word or line (M5) | Feature | 5–10 | [prototyping-parity](prototyping-parity.md) |
+| 34 | Saved animation styles with previews (M5) | Feature | 2–4 | [prototyping-parity](prototyping-parity.md) |
 
 ## Entries
 
@@ -904,10 +905,13 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 - **Estimate:** 20–40 h after the decision. M6.
 
 ### 33. Timeline audio and text animation
-- **Missing:** the Motion timeline keys position, scale, rotation, size and opacity, and leaves
-  text properties out. The reference tool's timeline (30 September 2026) also takes audio tracks,
-  trimmed and moved against the keyframes and exported with the video, and animates a text layer
-  by character, word or line while the text stays editable.
+- **Present:** the Motion timeline keys position, scale, rotation, width, height, opacity and corner radius; a text layer's font size, line height and letter spacing; the first fill's colour and gradient (stops, handles, width); stroke colour and weight; shadow offset, blur and colour; and blur radius (`AnimProperty` in
+  `crates/doc/src/anim/motion/value.rs`), so a text layer's size and spacing already animate as a
+  whole.
+- **Missing:** the reference tool's timeline (30 September 2026) also takes audio tracks, trimmed
+  and moved against the keyframes and exported with the video, and animates a text layer's
+  characters, words or lines one after another while the text stays editable. FigCraft animates a
+  text layer only as one block.
 - **Build:** in `figcraft_doc::anim::motion`, an audio track per page (the file kept as is, with
   start, trim in and out, and volume) and a text clip whose unit is character, word or line, with
   a stagger and the existing clip kinds (slide, fade, scale, rotate) applied to each unit; edited
@@ -921,10 +925,24 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 - **Estimate:** 5–10 h. M5; audio export waits on the timeline's export (tracked in
   [prototyping-parity](prototyping-parity.md)).
 
+### 34. Saved animation styles
+- **Missing:** a clip's kind, duration, easing and spring are set on each clip. The reference
+  tool (30 September and 10 November 2026) saves them as named animation styles, springs with
+  mass, stiffness and damping included, kept in a design system and shown as previews to pick
+  from.
+- **Build:** an animation style in `crates/doc` beside the other styles (clip kind, duration,
+  delay, easing or spring), created from a clip and applied to others through `style.*` and new
+  `motion.*` parameters, published and updated through libraries as styles are; a picker in the
+  Motion inspector that plays each style on a small sample.
+- **Done when:** a style made from a clip applies to another clip, editing the style changes every
+  clip using it, it comes from a library into another file, and the picker's previews play.
+- **Estimate:** 2–4 h. M5; builds on nothing else.
+
 ## Revision history
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-10 | minor | Gap 33 names the timeline's existing text, fill, stroke, shadow and blur tracks and keeps only animation by character, word or line and audio as missing; gap 34 (saved animation styles with previews). Numbers unchanged. |
 | 2026-12-10 | minor | Gap 33 (timeline audio and text animation, from the 30 September 2026 release); gap 19 lists the AI releases of June to December 2026. Numbers unchanged. |
 | 2026-12-10 | minor | Gaps 29–32 added from the reference tool's public release notes of 23 June to 4 December 2026: 3D rotation of layers, shaders written as code, design-language documents and live code on the canvas (owner decision). Numbers unchanged. |
 | 2026-12-09 | minor | Gaps 25–28 added from a review of the reference tool's current features against the code: checking designs against the design system, UIKit and Android view code, embeds, and passwords and expiry on share links (replacing a missing font, `font.replace`, and choosing which nested instances expose their properties, `component.exposeInstance`, were checked and already exist). Gap 19 brought up to date with the in-app agent. Numbers unchanged. |
