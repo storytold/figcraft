@@ -148,6 +148,31 @@ fn a_variable_from_libraries_binds_the_paint_the_picker_edited() {
     assert!(bound(0).is_none(), "the first fill is left alone: {:?}", n.bound);
 }
 
+// A text whose characters all share fills of their own: the picker edits those, so a variable
+// picked in Libraries binds the paint the characters show, not one the layer doesn't have.
+#[test]
+fn a_variable_from_libraries_binds_a_texts_character_fill() {
+    use figcraft_engine::cmd::lists::{character_fills, paint_binding_key};
+    let mut s = Session::new();
+    let t = id(s.execute("text.create", &json!({"text": "Grey", "x": 20, "y": 20, "props": {"fill": "#777777"}})).unwrap());
+    s.execute("text.style", &json!({"id": t, "start": 0, "end": 4, "textFills": ["#FF0000", "#0000FF"]})).unwrap();
+    s.execute("variable.createCollection", &json!({"name": "Theme"})).unwrap();
+    s.execute("variable.create", &json!({"collection": "Theme", "name": "accent", "type": "color", "value": "#F24822"})).unwrap();
+    s.execute("select.set", &json!({"ids": [t]})).unwrap();
+    let mut u = Ui::new(s);
+    u.app.ui.style_grid = false;
+    u.app.ui.picker = Some(PickerTarget::Paint { fills: true, index: 1, ids: vec![t] });
+    click(&mut u, "Libraries");
+    nodes(&mut u);
+    click(&mut u, "accent");
+    let doc = u.app.session.doc().unwrap();
+    let n = doc.node(t).unwrap();
+    assert_eq!(character_fills(n).as_ref(), Some(&n.fills), "the characters show the layer's fills, the bound ones");
+    assert_eq!(n.fills.len(), 2, "the two paints the characters showed: {:?}", n.fills);
+    assert!(paint_binding_key(n, true, 1).and_then(|k| n.bound.get(k)).is_some(), "the second paint is bound: {:?}", n.bound);
+    assert!(paint_binding_key(n, true, 0).is_none(), "the first is left alone: {:?}", n.bound);
+}
+
 /// Swatches drawn in the picker: 14 pt squares with a 1 pt outline.
 fn swatches(u: &mut Ui) -> usize {
     let picker = u.ctx.memory(|m| m.area_rect(crate::colorpicker::window_id())).expect("the picker is open");
