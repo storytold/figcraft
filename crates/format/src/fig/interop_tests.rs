@@ -723,12 +723,32 @@ fn instance_overrides_of_positions_add_up_through_nested_instances() {
                 ],
             )],
         ),
+        // An instance of the card that only raises the whole text, without repeating its runs.
+        node(60, "INSTANCE", "Raised", 2, vec![symbol(40, vec![o(vec![path(&[41, 21]), ("fontVariantPosition", Kv::Enum("SUPER"))])])]),
+        // An instance of the component lowering the text in its own row; a later row restating a
+        // nested level (`overrideLevel`) raises it and loses to the own row.
+        node(
+            70,
+            "INSTANCE",
+            "Lowered",
+            2,
+            vec![symbol(
+                20,
+                vec![
+                    o(vec![path(&[21]), ("fontVariantPosition", Kv::Enum("SUB"))]),
+                    o(vec![path(&[21]), ("fontVariantPosition", Kv::Enum("SUPER")), ("overrideLevel", Kv::Int(1))]),
+                ],
+            )],
+        ),
     ];
     let (json, _, _) = super::map::to_rest(&o(vec![("nodeChanges", Kv::Array(nodes))]), "Instances", crate::rest::MAX_NODES);
     let (doc, _) = crate::rest::import_fig(&json, &|_| None).unwrap();
     let positions: Vec<_> = doc.nodes().filter_map(|n| n.kind.text()).map(|td| (td.characters.clone(), positions_of(td))).collect();
+    let count = |chars: &str, expected: &[TextPosition]| positions.iter().filter(|(c, p)| c == chars && p == expected).count();
     let (none, sup, sub) = (TextPosition::None, TextPosition::Superscript, TextPosition::Subscript);
-    assert!(positions.contains(&("abcd".into(), vec![none, none, none, sup])), "the component's own: {positions:?}");
-    assert!(positions.contains(&("wxyz".into(), vec![none, sub, none, none])), "the card's copy: {positions:?}");
-    assert!(positions.contains(&("wxyz".into(), vec![sup, sub, sup, sup])), "the outer copy keeps the card's runs: {positions:?}");
+    assert_eq!(positions.len(), 5, "{positions:?}");
+    assert_eq!(count("abcd", &[none, none, none, sup]), 1, "the component's own: {positions:?}");
+    assert_eq!(count("wxyz", &[none, sub, none, none]), 1, "the card's copy: {positions:?}");
+    assert_eq!(count("wxyz", &[sup, sub, sup, sup]), 2, "both outer copies keep the card's runs: {positions:?}");
+    assert_eq!(count("abcd", &[sub, sub, sub, sup]), 1, "the instance's own row wins: {positions:?}");
 }
