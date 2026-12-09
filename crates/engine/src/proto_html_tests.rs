@@ -1102,3 +1102,160 @@ fn a_delayed_back_changes_screens_instantly_and_a_clicked_one_plays_the_reverse(
     assert_eq!(r["delayed"]["hash"], "", "the delay went back: {r}");
     assert_eq!(r["delayed"]["played"], json!([class("t"), class("r"), class("t")]), "the delayed Back plays no transition");
 }
+
+/// Home (`s0`) with buttons that set and toggle the boolean `open` and one that goes to On (`s1`)
+/// if it holds, else to Off (`s2`); On and Off each have a Back button. Returns Home and the Set,
+/// Toggle and Go buttons.
+fn if_else_prototype(s: &mut Session) -> (NodeId, [NodeId; 3]) {
+    let home = idv(&ex(s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100, "name": "Home"})));
+    let on = idv(&ex(s, "frame.create", json!({"x": 200, "y": 0, "width": 100, "height": 100, "name": "On"})));
+    let off = idv(&ex(s, "frame.create", json!({"x": 400, "y": 0, "width": 100, "height": 100, "name": "Off"})));
+    ex(s, "variable.createCollection", json!({"name": "State"}));
+    ex(s, "variable.create", json!({"collection": "State", "name": "open", "type": "boolean", "value": false}));
+    let button = |s: &mut Session, parent: NodeId, x: i64, name: &str| {
+        idv(&ex(s, "shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20, "parent": parent, "name": name})))
+    };
+    let (set, toggle, go) = (button(s, home, 10, "Set"), button(s, home, 40, "Toggle"), button(s, home, 70, "Go"));
+    ex(s, "proto.interaction.add", json!({"id": set, "action": {"type": "setVariable", "variable": "open", "value": true}}));
+    ex(s, "proto.interaction.add", json!({"id": toggle, "action": {"type": "setVariable", "variable": "open", "expression": "not open"}}));
+    ex(
+        s,
+        "proto.interaction.add",
+        json!({"id": go, "action": {"type": "conditional", "blocks": [
+            {"expression": "open == true", "actions": [{"type": "navigate", "dest": on}]},
+            {"actions": [{"type": "navigate", "dest": off}]},
+        ]}}),
+    );
+    for f in [on, off] {
+        let back = idv(&ex(s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20, "parent": f, "name": "Back"})));
+        ex(s, "proto.interaction.add", json!({"id": back, "action": {"type": "back"}}));
+    }
+    (home, [set, toggle, go])
+}
+
+/// The frame the presenter's actions navigate to when `node` is clicked, run on `doc` as the
+/// presenter runs them on its copy.
+fn presenter_click(doc: &mut figcraft_doc::Document, node: NodeId) -> Option<NodeId> {
+    use figcraft_doc::proto::Action;
+    let mut to = None;
+    for a in doc.node(node).unwrap().interactions[0].actions.clone() {
+        match a {
+            Action::SetVariable { variable, value, expr } => assert!(crate::proto_run::set_variable(doc, node, &variable, &value, expr.as_ref())),
+            Action::Conditional { blocks } => {
+                for b in crate::proto_run::branch(doc, node, &blocks) {
+                    if let Action::Navigate { dest, .. } = b {
+                        to = Some(dest);
+                    }
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    to
+}
+
+#[test]
+fn set_variable_and_conditionals_run_in_the_page_script() {
+    let mut s = Session::new();
+    let (_, [set, toggle, go]) = if_else_prototype(&mut s);
+    // The presenter: Off, then On after a toggle, Off after another, On after setting it twice.
+    let mut doc = s.doc().unwrap().clone();
+    let screens: Vec<_> = s.doc().unwrap().top_frames(s.page().unwrap());
+    let mut seen = Vec::new();
+    for clicks in [&[go][..], &[toggle, go], &[toggle, go], &[set, set, go]] {
+        let to = clicks.iter().fold(None, |_, n| presenter_click(&mut doc, *n));
+        seen.push(screens.iter().position(|f| Some(*f) == to).map(|i| format!("#s{i}")));
+    }
+    assert_eq!(seen, ["#s2", "#s1", "#s2", "#s1"].map(|h| Some(h.to_string())), "the presenter's branches");
+    let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
+    let html = html_of(&r);
+    let home = screen(&html, 0);
+    assert!(home.contains("href=\"#\" role=\"button\" data-run=\""), "the buttons run their actions: {home}");
+    assert!(!html.contains("http://") && !html.contains("https://") && !html.contains("@font-face"), "no network or fonts");
+    let warnings = r["warnings"].to_string();
+    assert!(!warnings.contains("variables and conditionals"), "{warnings}");
+    assert!(warnings.contains("bound to variables"), "bound layers keep their exported values: {warnings}");
+
+    let scenario = "tap('s0', 'Go'); step(10, 'elseBranch'); tap('s2', 'Back'); advance(20); \
+                    tap('s0', 'Toggle'); tap('s0', 'Go'); step(30, 'toggledOn'); tap('s1', 'Back'); advance(40); \
+                    tap('s0', 'Toggle'); tap('s0', 'Go'); step(50, 'toggledOff'); tap('s2', 'Back'); advance(60); \
+                    tap('s0', 'Set'); tap('s0', 'Set'); tap('s0', 'Go'); step(70, 'set');";
+    let Some(r) = play(&html, scenario) else { return };
+    assert_eq!(r["elseBranch"]["hash"], "#s2", "open starts false: the else branch runs: {r}");
+    assert_eq!(r["toggledOn"]["hash"], "#s1", "toggled on, the if branch runs: {r}");
+    assert_eq!(r["toggledOff"]["hash"], "#s2", "toggled off again: {r}");
+    assert_eq!(r["set"]["hash"], "#s1", "set to true stays true: {r}");
+    assert_eq!(r["set"]["visits"], json!(["#s2", "", "#s1", "", "#s2", "", "#s1"]), "one screen change a click: {r}");
+    let page: Vec<Value> = ["elseBranch", "toggledOn", "toggledOff", "set"].iter().map(|k| r[*k]["hash"].clone()).collect();
+    assert_eq!(page, seen.iter().map(|h| json!(h)).collect::<Vec<_>>(), "the page takes the presenter's branches");
+}
+
+#[test]
+fn variables_start_in_the_frames_modes_and_set_variable_mode_switches_them() {
+    let mut s = Session::new();
+    let home = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100, "name": "Home"})));
+    let dark = idv(&ex(&mut s, "frame.create", json!({"x": 200, "y": 0, "width": 100, "height": 100, "name": "Dark"})));
+    let light = idv(&ex(&mut s, "frame.create", json!({"x": 400, "y": 0, "width": 100, "height": 100, "name": "Light"})));
+    ex(&mut s, "variable.createCollection", json!({"name": "Theme", "modes": ["Light", "Dark"]}));
+    ex(&mut s, "variable.create", json!({"collection": "Theme", "name": "level", "type": "number", "value": 1}));
+    ex(&mut s, "variable.set", json!({"variable": "level", "mode": "Dark", "value": 2}));
+    ex(&mut s, "variable.create", json!({"collection": "Theme", "name": "title", "type": "string", "value": "Day"}));
+    ex(&mut s, "variable.setMode", json!({"ids": [home], "collection": "Theme", "mode": "Dark"}));
+    let theme = s.doc().unwrap().variables.collections[0].clone();
+    let light_mode = theme.modes.iter().find(|m| m.name == "Light").unwrap().id.clone();
+    let button = |s: &mut Session, x: i64, name: &str| {
+        idv(&ex(s, "shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20, "parent": home, "name": name})))
+    };
+    let (check, to_light, name) = (button(&mut s, 10, "Check"), button(&mut s, 40, "To light"), button(&mut s, 70, "Name"));
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": check, "action": {"type": "conditional", "blocks": [
+            {"expression": "level == 2 and mode(Theme) == \"Dark\"", "actions": [{"type": "navigate", "dest": dark}]},
+            {"expression": "title == \"Day 1\"", "actions": [{"type": "navigate", "dest": light}]},
+        ]}}),
+    );
+    ex(&mut s, "proto.interaction.add", json!({"id": to_light, "action": {"type": "setVariableMode", "collection": theme.id, "mode": light_mode}}));
+    // A number joins the text as the presenter writes it.
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": name, "action": {"type": "setVariable", "variable": "title", "expression": "\"Day \" + level"}}),
+    );
+    for f in [dark, light] {
+        let back = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20, "parent": f, "name": "Back"})));
+        ex(&mut s, "proto.interaction.add", json!({"id": back, "action": {"type": "back"}}));
+    }
+    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+    let scenario = "tap('s0', 'Check'); step(10, 'dark'); tap('s1', 'Back'); advance(20); \
+                    tap('s0', 'To light'); tap('s0', 'Check'); step(30, 'light'); \
+                    tap('s0', 'Name'); tap('s0', 'Check'); step(40, 'named');";
+    let Some(r) = play(&html, scenario) else { return };
+    assert_eq!(r["dark"]["hash"], "#s1", "the frame's mode gives the starting values: {r}");
+    assert_eq!(r["light"]["hash"], "", "in Light no block holds: {r}");
+    assert_eq!(r["named"]["hash"], "#s2", "the text was set from the number in Light: {r}");
+}
+
+#[test]
+fn mouse_enter_and_delays_run_their_variables_and_colours_are_reported() {
+    let mut s = Session::new();
+    let (home, [.., go]) = if_else_prototype(&mut s);
+    let hot = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 60, "width": 20, "height": 20, "parent": home, "name": "Hot"})));
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": hot, "trigger": {"type": "mouseEnter"}, "action": {"type": "setVariable", "variable": "open", "value": true}}),
+    );
+    // After a delay on Home, the conditional of the Go button runs by itself.
+    let actions = s.doc().unwrap().node(go).unwrap().interactions[0].actions.clone();
+    ex(&mut s, "proto.interaction.add", json!({"id": home, "trigger": {"type": "afterDelay", "ms": 1000}, "actions": actions}));
+    ex(&mut s, "variable.create", json!({"collection": "State", "name": "tint", "type": "color", "value": "#ff0000"}));
+    ex(&mut s, "proto.interaction.add", json!({"id": hot, "action": {"type": "setVariable", "variable": "tint", "value": "#00ff00"}}));
+    let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
+    let html = html_of(&r);
+    assert!(screen(&html, 0).contains("<a hidden data-after=\"1000\" href=\"#\" role=\"button\" data-run=\""), "{html}");
+    assert!(r["warnings"].to_string().contains("colour variables"), "{}", r["warnings"]);
+
+    let Some(r) = play(&html, "point('s0', 'Hot'); step(1000, 'delayed');") else { return };
+    assert_eq!(r["delayed"]["hash"], "#s1", "mouse enter set the variable the delay's conditional reads: {r}");
+}
