@@ -137,7 +137,12 @@ impl Host {
             token: String::new(),
             name,
             color: PEOPLE[0].to_string(),
-            client_version: figcraft_collab::message::client_version(),
+            // The local client receives Rust handles directly, not an inline byte snapshot.
+            client_version: figcraft_collab::message::client_version()
+                .split_whitespace()
+                .filter(|word| *word != figcraft_collab::message::DELTA_SNAPSHOT)
+                .collect::<Vec<_>>()
+                .join(" "),
             resume: None,
         };
         let (me, outs) = server.join(hello).map_err(|r| io::Error::other(format!("{r:?}")))?;
