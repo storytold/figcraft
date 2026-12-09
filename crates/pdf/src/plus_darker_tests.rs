@@ -1,13 +1,10 @@
-//! Plus darker in the PDF: the layer and what lies under it are one image with the PNG export's
-//! pixels; every other blend mode stays a PDF blend mode.
+//! Plus darker in the PDF: exported files, rendered back, have the PNG export's pixels; every
+//! other blend mode stays a PDF blend mode.
 
 use figcraft_color::{BlendMode, Color, Paint};
-use figcraft_doc::{Document, NodeId, NodeKind};
-use figcraft_geom::Affine;
-use figcraft_render::{Alone, Pixmap, View};
+use figcraft_doc::{Blur, Document, Effect, EffectKind, MaskType, NodeId, NodeKind};
 
-use crate::draw::Exporter;
-use crate::plus_darker::{Scope, own_layer};
+use crate::plus_darker::{own_layer, unblend};
 use crate::{PdfOptions, export_pdf};
 
 fn solid(d: &mut Document, id: NodeId, hex: &str) {
@@ -15,7 +12,7 @@ fn solid(d: &mut Document, id: NodeId, hex: &str) {
 }
 
 /// A red frame with blue and green stripes, and a grey ellipse pane (80..200 × 40..120) over them;
-/// with `group`, the pane is in a group over a yellow rectangle.
+/// with `group`, the pane is in a group over a yellow rectangle (60..220 × 30..130).
 fn scene(group: bool) -> (Document, NodeId, Option<NodeId>, NodeId) {
     let mut d = Document::new("pdf plus darker");
     let p = d.first_page().unwrap();
@@ -37,45 +34,65 @@ fn scene(group: bool) -> (Document, NodeId, Option<NodeId>, NodeId) {
     (d, f, g, pane)
 }
 
-fn exporter<'a>(d: &'a Document, opts: &'a PdfOptions, frame: NodeId) -> Exporter<'a> {
-    let mut ex = Exporter::new(d, opts);
-    let b = figcraft_render::export_bounds(d, frame).unwrap();
-    ex.page_origin = Affine::translate((-b.x0, -b.y0));
-    ex.page_rect = b;
-    ex.page_ids = vec![frame];
-    ex
+/// Premultiplied RGBA8 pixels.
+struct Pixels {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
 }
 
-/// The largest channel difference between `pix` (covering `view`) and the same area of `png`
-/// (the frame's export, its origin at the page's).
-fn diff(pix: &Pixmap, view: &View, png: &Pixmap) -> u8 {
-    let (ox, oy) = ((view.origin.0 * view.scale).round() as u32, (view.origin.1 * view.scale).round() as u32);
-    let mut worst = 0;
-    for y in 0..pix.height().min(png.height() - oy) {
-        for x in 0..pix.width().min(png.width() - ox) {
-            let i = (((y + oy) * png.width() + x + ox) * 4) as usize;
-            let j = ((y * pix.width() + x) * 4) as usize;
-            for c in 0..4 {
-                worst = worst.max(png.data()[i + c].abs_diff(pix.data()[j + c]));
+impl Pixels {
+    fn at(&self, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * self.width + x) * 4) as usize;
+        [self.rgba[i], self.rgba[i + 1], self.rgba[i + 2], self.rgba[i + 3]]
+    }
+}
+
+/// The first page of `pdf` rendered back at `scale` pixels per point, over nothing.
+fn rendered_back(pdf: &[u8], scale: f32) -> Pixels {
+    use craft_pdf::raster::{Options, RenderCache, render};
+    let file = craft_pdf::open_slice(pdf, None).unwrap();
+    let options = Options { scale: [scale, scale], background: [0; 4], ..Default::default() };
+    let r = render(&file.pages()[0], &RenderCache::new(), &Default::default(), &options).unwrap();
+    assert!(r.diagnostics.is_empty(), "{:?}", r.diagnostics);
+    Pixels { width: r.width, height: r.height, rgba: r.bytes().to_vec() }
+}
+
+/// `frame` exported to PDF and rendered back against its PNG export at the PDF's raster scale:
+/// the largest channel difference over the pixels away from edges (where the PNG's neighbours
+/// are within 2 of it: the two rasterisers smooth edges differently), and the PNG.
+fn pdf_vs_png(d: &Document, frame: NodeId) -> (u8, Pixels) {
+    let opts = PdfOptions::default();
+    let scale = opts.raster_scale;
+    let pdf = export_pdf(d, &[frame], &opts).unwrap();
+    let back = rendered_back(&pdf, scale as f32);
+    let png = figcraft_render::render_node(d, frame, scale).unwrap();
+    let png = Pixels { width: png.width(), height: png.height(), rgba: png.data().to_vec() };
+    assert_eq!((back.width, back.height), (png.width, png.height));
+    let (mut worst, mut compared) = (0, 0);
+    for y in 1..png.height - 1 {
+        for x in 1..png.width - 1 {
+            let p = png.at(x, y);
+            let smooth = (0..9).all(|k| {
+                let q = png.at(x + k % 3 - 1, y + k / 3 - 1);
+                (0..4).all(|c| p[c].abs_diff(q[c]) <= 2)
+            });
+            if smooth {
+                compared += 1;
+                let b = back.at(x, y);
+                worst = (0..4).fold(worst, |w, c| w.max(p[c].abs_diff(b[c])));
             }
         }
     }
-    worst
+    // Most of the page is compared: only edges are left out.
+    assert!(compared * 10 > (png.width * png.height) as usize * 8, "{compared}");
+    (worst, png)
 }
 
-/// The PDF's image of the pane against the PNG export of the frame: what the PDF shows over the
-/// pane's bounds (an opaque image over vectors) against the PNG's pixels there. `green`: the most
-/// green the PNG keeps at the pane's middle (grey over red; multiply keeps more than plus darker).
-fn pdf_vs_png(d: &Document, frame: NodeId, pane: NodeId, green: u8) -> u8 {
-    let opts = PdfOptions::default();
-    let ex = exporter(d, &opts, frame);
-    let (pix, view) = ex.plus_darker_pixels(pane).unwrap();
-    let png = figcraft_render::render_node(d, frame, view.scale).unwrap();
-    assert!(pix.pixels().iter().all(|p| p.alpha() == 255), "the image covers what lies under it");
-    // Plus darker, not multiply: grey over red takes the green out (multiply leaves 24).
-    let mid = ((80.0 * view.scale) as u32 * png.width() + (140.0 * view.scale) as u32) as usize * 4;
-    assert!(png.data()[mid + 1] <= green, "{:?}", &png.data()[mid..mid + 4]);
-    diff(&pix, &view, &png)
+/// The PNG's pixel at page point (x, y).
+fn png_at(png: &Pixels, x: f64, y: f64) -> [u8; 4] {
+    let k = PdfOptions::default().raster_scale;
+    png.at((x * k) as u32, (y * k) as u32)
 }
 
 fn images(pdf: &[u8]) -> usize {
@@ -86,16 +103,19 @@ fn images(pdf: &[u8]) -> usize {
 fn a_plus_darker_layer_matches_the_png() {
     let (mut d, f, _, pane) = scene(false);
     d.get_mut(pane).unwrap().blend = BlendMode::PlusDarker;
-    let diff = pdf_vs_png(&d, f, pane, 2);
+    let (diff, png) = pdf_vs_png(&d, f);
     assert!(diff <= 3, "{diff}");
+    // Plus darker, not multiply: grey over red takes the green out (multiply leaves 24).
+    assert!(png_at(&png, 140.0, 80.0)[1] <= 2, "{:?}", png_at(&png, 140.0, 80.0));
 }
 
 #[test]
 fn a_plus_darker_paint_matches_the_png() {
     let (mut d, f, _, pane) = scene(false);
     d.get_mut(pane).unwrap().fills[0].blend = BlendMode::PlusDarker;
-    let diff = pdf_vs_png(&d, f, pane, 2);
+    let (diff, png) = pdf_vs_png(&d, f);
     assert!(diff <= 3, "{diff}");
+    assert!(png_at(&png, 140.0, 80.0)[1] <= 2);
 }
 
 #[test]
@@ -104,72 +124,159 @@ fn a_translucent_plus_darker_layer_with_a_shadow_matches_the_png() {
     let n = d.get_mut(pane).unwrap();
     n.blend = BlendMode::PlusDarker;
     n.opacity = 0.6;
-    n.effects = vec![figcraft_doc::Effect::drop_shadow()];
-    // 40% of the red's green shows through (multiply would leave 34).
-    let diff = pdf_vs_png(&d, f, pane, 21);
+    n.effects = vec![Effect::drop_shadow()];
+    let (diff, _) = pdf_vs_png(&d, f);
     assert!(diff <= 3, "{diff}");
 }
 
 #[test]
-fn plus_darker_inside_a_layer_of_its_own_blends_with_its_content() {
-    // A group at half opacity: the pane blends with the group's yellow, and the group's image goes
-    // into the PDF's group, which then goes on at half opacity.
-    let (mut d, f, g, pane) = scene(true);
-    let g = g.unwrap();
-    d.get_mut(g).unwrap().opacity = 0.5;
+fn plus_darker_over_a_translucent_backdrop_matches_the_png() {
+    // Half-transparent frame and stripes: what lies under the pane is drawn once, not again
+    // under the pane's image (where the ellipse leaves its box's corners, they stay half clear).
+    let (mut d, f, _, pane) = scene(false);
+    for id in std::iter::once(f).chain(d.node(f).unwrap().children.clone()) {
+        let p = &mut d.get_mut(id).unwrap().fills[0];
+        p.opacity = 0.5;
+    }
     d.get_mut(pane).unwrap().blend = BlendMode::PlusDarker;
-    let opts = PdfOptions::default();
-    let mut ex = exporter(&d, &opts, f);
-    ex.scopes.push(Scope::Layer(g));
-    let (pix, view) = ex.plus_darker_pixels(pane).unwrap();
-    let mut plain = d.clone();
-    plain.get_mut(g).unwrap().opacity = 1.0;
-    let content = figcraft_render::render_alone(&plain, g, &view, Alone::Plain, false).unwrap();
-    assert!(
-        diff(&pix, &view, &{
-            // `diff` reads the PNG from the page's origin: put the content there.
-            let s = view.scale;
-            let mut page = Pixmap::new(pix.width() + (view.origin.0 * s).round() as u32, pix.height() + (view.origin.1 * s).round() as u32).unwrap();
-            page.draw_pixmap(
-                (view.origin.0 * s).round() as i32,
-                (view.origin.1 * s).round() as i32,
-                content.as_ref(),
-                &Default::default(),
-                Default::default(),
-                None,
-            );
-            page
-        }) <= 1
-    );
-    // The whole export draws it as an image too.
-    let pdf = export_pdf(&d, &[f], &opts).unwrap();
-    assert_eq!(images(&pdf), 1);
+    d.get_mut(pane).unwrap().opacity = 0.8;
+    let (diff, png) = pdf_vs_png(&d, f);
+    assert!(diff <= 3, "{diff}");
+    assert!(png_at(&png, 82.0, 42.0)[3] < 200, "the corner is translucent: {:?}", png_at(&png, 82.0, 42.0));
 }
 
 #[test]
-fn plus_darker_under_a_mask_blends_with_the_masked_layers() {
+fn plus_darker_inside_a_layer_of_its_own_matches_the_png() {
+    // A group at half opacity: the pane blends with the group's yellow, and the group goes on at
+    // half opacity over the stripes.
+    let (mut d, f, g, pane) = scene(true);
+    d.get_mut(g.unwrap()).unwrap().opacity = 0.5;
+    d.get_mut(pane).unwrap().blend = BlendMode::PlusDarker;
+    let (diff, _) = pdf_vs_png(&d, f);
+    assert!(diff <= 3, "{diff}");
+}
+
+#[test]
+fn plus_darker_in_a_pass_through_group_with_shadows_matches_the_png() {
+    // Shadows alone don't make a pass-through group a layer of its own: the pane blends with what
+    // lies under the group (through the yellow, when `clear`).
+    for (effect, clear) in [(Effect::drop_shadow(), false), (Effect::inner_shadow(), false), (Effect::inner_shadow(), true)] {
+        let (mut d, f, g, pane) = scene(true);
+        let g = g.unwrap();
+        d.get_mut(g).unwrap().effects = vec![effect];
+        let back = d.node(g).unwrap().children[0];
+        if clear {
+            d.get_mut(back).unwrap().fills[0].opacity = 0.5;
+        }
+        // A group's inner shadow is some levels off in the PDF with a normal pane already: plus
+        // darker adds nothing to that.
+        let (without, _) = pdf_vs_png(&d, f);
+        d.get_mut(pane).unwrap().blend = BlendMode::PlusDarker;
+        let (diff, _) = pdf_vs_png(&d, f);
+        assert!(diff <= without.max(3), "{diff} (normal: {without}) {:?} {clear}", d.node(g).unwrap().effects);
+    }
+}
+
+#[test]
+fn plus_darker_in_a_group_with_a_background_blur_matches_the_png() {
+    let (mut d, f, g, pane) = scene(true);
+    let g = g.unwrap();
+    // The yellow half clear, so the blurred stripes show through it.
+    d.get_mut(g).unwrap().effects = vec![Effect { kind: EffectKind::BackgroundBlur(Blur::uniform(8.0)), visible: true }];
+    let back = d.node(g).unwrap().children[0];
+    d.get_mut(back).unwrap().fills[0].opacity = 0.5;
+    let (without, _) = pdf_vs_png(&d, f);
+    d.get_mut(pane).unwrap().blend = BlendMode::PlusDarker;
+    let (diff, _) = pdf_vs_png(&d, f);
+    assert!(diff <= 3, "{diff} (without plus darker: {without})");
+}
+
+#[test]
+fn plus_darker_under_a_mask_matches_the_png() {
     // A mask with a yellow rectangle and the pane over it: the pane blends with the rectangle only
-    // (the renderer draws the mask's layers by themselves first).
+    // (the mask's layers are drawn by themselves first).
     let (mut d, f, _, pane) = scene(false);
     let mask = d.create(f, NodeKind::Rectangle, "Mask", 70.0, 30.0, 140.0, 100.0).unwrap();
     solid(&mut d, mask, "000000");
     d.get_mut(mask).unwrap().is_mask = true;
-    let back = d.create(f, NodeKind::Rectangle, "Back", 60.0, 30.0, 160.0, 100.0).unwrap();
+    let back = d.create(f, NodeKind::Rectangle, "Back", 100.0, 30.0, 120.0, 100.0).unwrap();
     solid(&mut d, back, "F0C040");
     let kids = &mut d.get_mut(f).unwrap().children;
     kids.retain(|c| *c != pane);
     kids.push(pane);
     d.get_mut(pane).unwrap().blend = BlendMode::PlusDarker;
+    let (diff, _) = pdf_vs_png(&d, f);
+    assert!(diff <= 3, "{diff}");
+}
+
+#[test]
+fn plus_darker_in_a_luminance_mask_matches_the_png() {
+    // The mask's second fill darkens its first by plus darker: its luminance, and so how much of
+    // the yellow shows, is the renderer's.
+    let (mut d, f, _, pane) = scene(false);
+    let mask = d.create(f, NodeKind::Rectangle, "Mask", 70.0, 30.0, 140.0, 100.0).unwrap();
+    let n = d.get_mut(mask).unwrap();
+    n.fills = vec![Paint::solid(Color::from_hex("E0E0E0").unwrap()), Paint::solid(Color::from_hex("A0A0A0").unwrap())];
+    n.fills[1].blend = BlendMode::PlusDarker;
+    n.is_mask = true;
+    n.mask_type = MaskType::Luminance;
+    let back = d.create(f, NodeKind::Rectangle, "Back", 60.0, 30.0, 160.0, 100.0).unwrap();
+    solid(&mut d, back, "F0C040");
+    d.get_mut(f).unwrap().children.retain(|c| *c != pane);
+    let (diff, _) = pdf_vs_png(&d, f);
+    assert!(diff <= 3, "{diff}");
+}
+
+#[test]
+fn a_pattern_with_plus_darker_in_its_source_matches_the_png() {
+    // The source: a yellow tile with a grey dot over it by plus darker, on another page. The
+    // renderer draws the pattern (an image), not a PDF tiling pattern of its vectors.
+    use figcraft_color::{PaintKind, PatternPaint};
+    let (mut d, f, _, pane) = scene(false);
+    let sources = d.add_page("Sources");
+    let tile = d.create(sources, NodeKind::Frame, "Tile", 0.0, 0.0, 20.0, 20.0).unwrap();
+    solid(&mut d, tile, "F0C040");
+    let dot = d.create(tile, NodeKind::Ellipse { start: 0.0, sweep: std::f64::consts::TAU, inner: 0.0 }, "Dot", 2.0, 2.0, 16.0, 16.0).unwrap();
+    solid(&mut d, dot, "909090");
+    d.get_mut(dot).unwrap().blend = BlendMode::PlusDarker;
+    d.get_mut(pane).unwrap().fills = vec![Paint { kind: PaintKind::Pattern(PatternPaint::new(tile.0)), ..Paint::solid(Color::WHITE) }];
+    let pdf = export_pdf(&d, &[f], &PdfOptions::default()).unwrap();
+    assert!(!String::from_utf8_lossy(&pdf).contains("PatternType"));
+    // Only away from the dots' edges, which are many and small here.
     let opts = PdfOptions::default();
-    let mut ex = exporter(&d, &opts, f);
-    ex.scopes.push(Scope::Run(vec![back, pane]));
-    let (pix, view) = ex.plus_darker_pixels(pane).unwrap();
-    let mut alone = d.clone();
-    alone.get_mut(mask).unwrap().visible = false;
-    let mut run = Pixmap::new(view.width, view.height).unwrap();
-    figcraft_render::render_nodes_into(&alone, &[back, pane], &view, &mut run);
-    assert_eq!(pix.data(), run.data());
-    assert_eq!(images(&export_pdf(&d, &[f], &opts).unwrap()), 1);
+    let back = rendered_back(&pdf, opts.raster_scale as f32);
+    let png = figcraft_render::render_node(&d, f, opts.raster_scale).unwrap();
+    let k = opts.raster_scale;
+    // Middles of a dot and of a tile corner (yellow), well inside the pane.
+    for (x, y) in [(150.0, 70.0), (141.0, 61.0)] {
+        let (px, py) = ((x * k) as u32, (y * k) as u32);
+        let i = ((py * png.width() + px) * 4) as usize;
+        let p = &png.data()[i..i + 4];
+        let b = back.at(px, py);
+        assert!((0..4).all(|c| p[c].abs_diff(b[c]) <= 3), "({x}, {y}): {p:?} / {b:?}");
+    }
+}
+
+#[test]
+fn the_image_is_what_the_layer_changes() {
+    let px = |c: [u8; 4]| {
+        let mut p = figcraft_render::Pixmap::new(1, 1).unwrap();
+        p.data_mut().copy_from_slice(&c);
+        p
+    };
+    let s = |under: [u8; 4], with: [u8; 4]| -> [u8; 4] { unblend(&px(under), &px(with)).unwrap().data().try_into().unwrap() };
+    // Unchanged: nothing.
+    assert_eq!(s([100, 50, 20, 128], [100, 50, 20, 128]), [0; 4]);
+    // Over a translucent pixel, the opacity the alpha asks for: drawn normally over it, the image
+    // gives what was asked.
+    let (b, r) = ([60, 60, 60, 128], [100, 40, 40, 192]);
+    let o = s(b, r);
+    let back = |c: usize| u32::from(o[c]) + (u32::from(b[c]) * (255 - u32::from(o[3])) + 127) / 255;
+    for c in 0..4 {
+        assert!(back(c).abs_diff(u32::from(r[c])) <= 1, "{o:?}");
+    }
+    // Over an opaque pixel: as little as the colours ask for.
+    assert_eq!(s([200, 200, 200, 255], [100, 100, 100, 255])[3], 128);
 }
 
 #[test]
@@ -183,6 +290,20 @@ fn layers_of_their_own_are_the_renderers() {
     assert!(own_layer(&d, d.node(g).unwrap()));
     d.get_mut(g).unwrap().blend = BlendMode::PassThrough;
     d.get_mut(g).unwrap().opacity = 0.5;
+    assert!(own_layer(&d, d.node(g).unwrap()));
+    // Shadows only (one blending by a mode of its own, so not cast straight onto the canvas):
+    // with something blending inside, drawn straight onto what lies under it.
+    d.get_mut(g).unwrap().opacity = 1.0;
+    let mut shadow = Effect::drop_shadow();
+    if let EffectKind::DropShadow(s) = &mut shadow.kind {
+        s.blend = BlendMode::Multiply;
+    }
+    d.get_mut(g).unwrap().effects = vec![shadow];
+    assert!(own_layer(&d, d.node(g).unwrap()));
+    d.get_mut(pane).unwrap().blend = BlendMode::PlusDarker;
+    assert!(!own_layer(&d, d.node(g).unwrap()));
+    // A group's inner shadow is cast from its layers' pixels: it keeps its layer.
+    d.get_mut(g).unwrap().effects = vec![Effect::inner_shadow()];
     assert!(own_layer(&d, d.node(g).unwrap()));
 }
 
@@ -207,6 +328,6 @@ fn plus_darker_is_an_image_and_other_blend_modes_stay_vector() {
     }
     d.get_mut(pane).unwrap().blend = BlendMode::PlusDarker;
     let pdf = export(&d);
-    assert_eq!(images(&pdf), 1);
+    assert!(images(&pdf) >= 1);
     assert!(!String::from_utf8_lossy(&pdf).contains("/BM"));
 }

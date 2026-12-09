@@ -27,10 +27,10 @@
 //!   on the page (its ancestors' fills included), placed under the node's content;
 //! - layer blur, noise and texture: the whole node is rendered by `figcraft_render` and placed as
 //!   one image;
-//! - plus darker (a layer's, a paint's or a shadow's blend; PDF has no such mode): the layer is
-//!   rendered together with what lies under it within its bounds and placed as one image, so it
-//!   matches the PNG export. Other blend modes stay PDF blend modes. Inside soft masks and pattern
-//!   tiles it draws as multiply.
+//! - plus darker (a layer's, a paint's or a shadow's blend; PDF has no such mode): the renderer
+//!   draws the layer over what lies under it within its bounds, and an image of what that changes
+//!   goes over the PDF's own drawing there, so it matches the PNG export (patterns whose source
+//!   has it are drawn by the renderer). Other blend modes stay PDF blend modes.
 //!
 //! Pages are sized in points, one point per pixel of the document. For print ([`PdfOptions::print`],
 //! see [`print`]): a bleed around each page, crop and bleed marks, MediaBox / BleedBox / TrimBox,

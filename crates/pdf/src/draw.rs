@@ -272,9 +272,9 @@ impl<'a> Exporter<'a> {
         if !affine_ok(xf) {
             return;
         }
-        // Plus darker: an image of the layer over what lies under it (nothing in a soft mask or a
-        // pattern tile is drawn over the page's pixels).
-        if !as_mask && self.masking == 0 && self.tiling == 0 && uses_plus_darker(n) && self.place_plus_darker(s, id) {
+        // Plus darker: an image of what the layer does to what lies under it (a pattern whose
+        // source has plus darker is drawn by the renderer, see `pattern_fill`).
+        if self.tiling == 0 && uses_plus_darker(n) && self.place_plus_darker(s, id) {
             return;
         }
         let fx: Vec<&EffectKind> = n.effects.iter().filter(|e| e.visible).map(|e| &e.kind).collect();
@@ -480,7 +480,10 @@ impl<'a> Exporter<'a> {
             let mut sb = s.stream_builder();
             let mut ms = sb.surface();
             self.masking += 1;
+            // The mask is drawn by itself: a blend in it reaches only the mask.
+            self.scopes.push(Scope::Run(vec![mask_id]));
             self.node(&mut ms, mask_id, xf, depth + 1, true);
+            self.scopes.pop();
             self.masking -= 1;
             ms.finish();
             sb.finish()
@@ -603,12 +606,13 @@ impl<'a> Exporter<'a> {
     }
 
     /// A pattern fill as a PDF tiling pattern of the source's vectors; false (draw it as an image
-    /// instead) when the source has effects, which the PDF draws as page-placed images.
+    /// instead) when the source has effects or plus darker, which the PDF draws as page-placed
+    /// images.
     fn pattern_fill(&mut self, s: &mut Surface, kp: &Path, r: FillRule, pt: &PatternPaint, op: f32, size: PaintSize) -> bool {
         let PaintSize { width: w, height: h } = size;
         let doc = self.doc;
         let Some(src) = doc.node(NodeId(pt.source)).filter(|n| !n.is_page()) else { return true };
-        if doc.subtree(src.id).iter().filter_map(|i| doc.node(*i)).any(|n| n.effects.iter().any(|e| e.visible)) {
+        if doc.subtree(src.id).iter().filter_map(|i| doc.node(*i)).any(|n| n.effects.iter().any(|e| e.visible) || uses_plus_darker(n)) {
             return false;
         }
         let Some(cell) = pt.cell(src.width, src.height, w, h) else { return true };
