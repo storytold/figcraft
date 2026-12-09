@@ -541,9 +541,11 @@ pub struct ImagePaint {
     /// Crop transform (Crop mode): the unit-box → image-uv mapping as a 2×3 matrix.
     #[serde(default)]
     pub crop: Option<[f64; 6]>,
-    /// Where the tile grid starts (Tile mode), in the node's units from its top-left corner.
-    #[serde(default, skip_serializing_if = "is_origin")]
-    pub tile_offset: (f64, f64),
+    /// Where the tile grid lies in the node (Tile mode): the 2×3 matrix from the grid's own axes
+    /// (the image's pixels at the tile scale) to the node's. Identity: upright, starting at the
+    /// node's top-left corner.
+    #[serde(default = "identity6", skip_serializing_if = "is_identity6")]
+    pub tile_transform: [f64; 6],
     #[serde(default)]
     pub filters: ImageFilters,
     /// How a video fill plays in a presented prototype (still images ignore it).
@@ -638,10 +640,10 @@ impl ImagePaint {
         (-e / a, -f / d, (1.0 - e) / a, (1.0 - f) / d)
     }
 
-    /// Whether `crop` keeps the image upright in the node's box: not turned or sheared, so
-    /// [`Self::crop_rect`] says all there is to say about it.
-    pub fn is_axis_aligned(crop: [f64; 6]) -> bool {
-        let size = crop[0].abs().max(crop[3].abs());
+    /// Whether `crop` keeps the image upright in the node's box: not turned, sheared or mirrored,
+    /// so [`Self::crop_rect`] and [`Self::crop_from_rect`] say all there is to say about it.
+    pub fn is_upright(crop: [f64; 6]) -> bool {
+        let size = crop[0].min(crop[3]);
         size > 0.0 && crop[1].abs() <= 1e-9 * size && crop[2].abs() <= 1e-9 * size
     }
 
@@ -694,8 +696,15 @@ fn one64() -> f64 {
     1.0
 }
 
-fn is_origin(p: &(f64, f64)) -> bool {
-    *p == (0.0, 0.0)
+/// The 2×3 identity matrix.
+pub const IDENTITY6: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+fn identity6() -> [f64; 6] {
+    IDENTITY6
+}
+
+fn is_identity6(m: &[f64; 6]) -> bool {
+    *m == IDENTITY6
 }
 
 /// How pattern tiles are laid out.
@@ -850,7 +859,7 @@ impl Paint {
                 scale: 1.0,
                 rotation: 0,
                 crop: None,
-                tile_offset: (0.0, 0.0),
+                tile_transform: IDENTITY6,
                 filters: ImageFilters::default(),
                 video: VideoPlayback::default(),
             }),

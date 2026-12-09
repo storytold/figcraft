@@ -244,20 +244,27 @@ enum Picture {
     TurnedTiled,
     /// Turned 30°: the group's crop turns the image, which crop mode can't edit.
     Tilted,
+    /// Turned 30° and tiled at half size.
+    TiltedTiled,
+    /// Flipped horizontally: the group's crop mirrors the image, which crop mode can't edit.
+    Mirrored,
 }
 
 impl Picture {
-    /// Turn and tile `image` as the case asks.
+    /// Turn, flip and tile `image` as the case asks.
     fn apply(self, s: &mut Session, image: NodeId) {
         let turn = match self {
             Picture::Turned | Picture::TurnedTiled => 90,
-            Picture::Tilted => 30,
-            Picture::Plain | Picture::Tiled => 0,
+            Picture::Tilted | Picture::TiltedTiled => 30,
+            Picture::Plain | Picture::Tiled | Picture::Mirrored => 0,
         };
         if turn != 0 {
             ex(s, "node.set", json!({"ids": [image], "props": {"rotation": turn}}));
         }
-        if matches!(self, Picture::Tiled | Picture::TurnedTiled) {
+        if matches!(self, Picture::Mirrored) {
+            ex(s, "object.flipH", json!({"ids": [image]}));
+        }
+        if matches!(self, Picture::Tiled | Picture::TurnedTiled | Picture::TiltedTiled) {
             let mut fills = s.doc().unwrap().node(image).unwrap().fills.clone();
             let figcraft_doc::color::PaintKind::Image(img) = &mut fills[0].kind else { panic!("an image fill") };
             (img.scale_mode, img.scale) = (figcraft_doc::color::ImageScaleMode::Tile, 0.5);
@@ -268,9 +275,9 @@ impl Picture {
 
 /// #3423: a boolean group that takes an image layer's look keeps the picture where it was on the
 /// page, though its box grows to cover a shape reaching past the image: subtracting a shape from
-/// the image (also as a cut of each layer, an image turned a quarter or 30°, and a tiled one,
-/// turned or not, whose group starts elsewhere) and intersecting the image above a shape. Crop
-/// mode then edits the quarter-turned image and refuses the one turned at an angle.
+/// the image (also as a cut of each layer, an image turned a quarter or 30° or flipped, and a tiled
+/// one, turned or not, whose group starts elsewhere) and intersecting the image above a shape. Crop
+/// mode then edits the quarter-turned image and refuses the ones turned at an angle or mirrored.
 #[test]
 fn boolean_groups_keep_an_image_where_it_was() {
     // (command, image on top of the shape, picture, the ellipse's x, y, width and height and the
@@ -284,6 +291,8 @@ fn boolean_groups_keep_an_image_where_it_was() {
         ("bool.subtract", false, Picture::Tiled, [-50.0, -20.0, 100.0, 60.0], [(120.0, 50.0), (180.0, 20.0), (100.0, 85.0)]),
         ("bool.subtract", false, Picture::TurnedTiled, [-50.0, -20.0, 100.0, 60.0], [(80.0, 60.0), (20.0, 120.0), (60.0, 170.0)]),
         ("bool.subtract", false, Picture::Tilted, [180.0, 120.0, 100.0, 60.0], [(111.0, 93.0), (90.0, 90.0), (130.0, 100.0)]),
+        ("bool.subtract", false, Picture::TiltedTiled, [180.0, 120.0, 100.0, 60.0], [(111.0, 93.0), (90.0, 90.0), (130.0, 100.0)]),
+        ("bool.subtract", false, Picture::Mirrored, [150.0, 20.0, 100.0, 60.0], plain_cut),
     ];
     for (cmd, image_on_top, picture, [x, y, w, h], points) in cases {
         let why = format!("{cmd} on a {picture:?} image");
@@ -317,10 +326,10 @@ fn boolean_groups_keep_an_image_where_it_was() {
                 let data = doc.images.get(&img.image).unwrap();
                 let c = img.effective_crop(f64::from(data.width), f64::from(data.height), n.width, n.height);
                 let (x0, y0, x1, y1) = figcraft_doc::color::ImagePaint::crop_rect(c);
-                assert!(figcraft_doc::color::ImagePaint::is_axis_aligned(c), "{why}: an upright crop for the handles: {c:?}");
+                assert!(figcraft_doc::color::ImagePaint::is_upright(c), "{why}: an upright crop for the handles: {c:?}");
                 assert!(x0 < x1 && y0 < y1 && x1 - x0 <= 1.0 + 1e-9 && y1 - y0 <= 1.0 + 1e-9, "{why}: the handles' box is inside the group's");
             }
-            Picture::Tilted => assert!(crop.is_err(), "{why}: crop mode can't edit an image turned at an angle"),
+            Picture::Tilted | Picture::Mirrored => assert!(crop.is_err(), "{why}: crop mode would lose the turn or the reflection"),
             _ => {}
         }
     }

@@ -139,7 +139,7 @@ fn crop_defaults_to_fill_and_roundtrips() {
         scale: 1.0,
         rotation: 0,
         crop: None,
-        tile_offset: (0.0, 0.0),
+        tile_transform: IDENTITY6,
         filters: ImageFilters::default(),
         video: Default::default(),
     };
@@ -315,15 +315,15 @@ fn a_quarter_turned_crop_folds_into_the_images_rotation() {
         scale: 1.0,
         rotation: 0,
         crop: Some(turned),
-        tile_offset: (0.0, 0.0),
+        tile_transform: IDENTITY6,
         filters: ImageFilters::default(),
         video: Default::default(),
     };
-    assert!(!ImagePaint::is_axis_aligned(turned));
+    assert!(!ImagePaint::is_upright(turned));
     let covered = ImagePaint::image_bounds(turned);
     img.fold_quarter_turns();
     let upright = img.crop.unwrap_or_default();
-    assert!(ImagePaint::is_axis_aligned(upright), "{upright:?}");
+    assert!(ImagePaint::is_upright(upright), "{upright:?}");
     assert_ne!(img.rotation, 0, "the turn is the image's own now");
     let near = |a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)| [a.0 - b.0, a.1 - b.1, a.2 - b.2, a.3 - b.3].iter().all(|d| d.abs() < 1e-9);
     let rect = ImagePaint::crop_rect(upright);

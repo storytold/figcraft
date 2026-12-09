@@ -207,8 +207,8 @@ pub(crate) fn take_look(g: &mut Node, source: &Node) {
 /// out in its own box, which covers every operand: each image fill is cropped to that box so its
 /// pixels stay where `source` showed them on the page (#3423). Whole quarter turns of `source`
 /// against the group go into the image's own rotation, so the crop stays upright and editable. A
-/// tiled image keeps its grid: it turns by those quarter turns, scales and starts where it did
-/// ([`keep_tiles_in_place`]). Call it once the box is fitted.
+/// tiled image keeps its grid: its placement follows `source`'s box into the group's, at any angle,
+/// scale or flip ([`keep_tiles_in_place`]). Call it once the box is fitted.
 pub(crate) fn keep_images_in_place(doc: &mut Document, g: NodeId, source: NodeId) -> Result<()> {
     use figcraft_color::{ImageScaleMode, PaintKind};
     let (Some(gn), Some(sn)) = (doc.node(g), doc.node(source)) else { return Ok(()) };
@@ -221,7 +221,7 @@ pub(crate) fn keep_images_in_place(doc: &mut Document, g: NodeId, source: NodeId
     for paint in &mut fills {
         let PaintKind::Image(img) = &mut paint.kind else { continue };
         match img.scale_mode {
-            ImageScaleMode::Tile => keep_tiles_in_place(doc, img, to_group),
+            ImageScaleMode::Tile => keep_tiles_in_place(img, to_group),
             ImageScaleMode::Crop => img.fold_quarter_turns(),
             _ => {}
         }
@@ -231,44 +231,13 @@ pub(crate) fn keep_images_in_place(doc: &mut Document, g: NodeId, source: NodeId
 }
 
 /// Tiled image `img` of a layer, drawn instead in a box whose axes `to_group` maps the layer's
-/// into: its grid turns by the quarter turns, scales by the uniform scale and moves by the shift
-/// between the two, so every tile stays where it was. A tile has no turn but whole quarter turns,
-/// so between boxes turned by any other angle, or flipped, its grid stays upright in the new box.
-fn keep_tiles_in_place(doc: &Document, img: &mut figcraft_color::ImagePaint, to_group: Affine) {
-    let [a, b, c, d, e, f] = to_group.as_coeffs();
-    let k = a.hypot(b);
-    // A turn by a whole number of quarters, scaled the same on both axes, not flipped.
-    let quarters = (b.atan2(a) / std::f64::consts::FRAC_PI_2).round();
-    let (cos, sin) = ((quarters * std::f64::consts::FRAC_PI_2).cos().round(), (quarters * std::f64::consts::FRAC_PI_2).sin().round());
-    let near = |x: f64, y: f64| (x - y).abs() <= 1e-9 * k.max(1.0);
-    if !(k.is_finite()
-        && k > 1e-12
-        && near(a, k * cos)
-        && near(b, k * sin)
-        && near(c, -k * sin)
-        && near(d, k * cos)
-        && e.is_finite()
-        && f.is_finite())
-    {
-        return;
+/// into: its grid's placement goes along with the layer's box, shifted, turned, scaled or flipped,
+/// so every tile stays where it was.
+fn keep_tiles_in_place(img: &mut figcraft_color::ImagePaint, to_group: Affine) {
+    let placed = (to_group * Affine::new(img.tile_transform)).as_coeffs();
+    if placed.iter().all(|v| v.is_finite()) && Affine::new(placed).determinant().abs() > 1e-12 {
+        img.tile_transform = placed;
     }
-    let Some(data) = doc.images.get(&img.image) else { return };
-    let (iw, ih) = (f64::from(data.width), f64::from(data.height));
-    // Where one tile's pixel (0, 0) lands at scale 1 and no offset, turned `rotation` quarters.
-    let corner = |rotation: i32| {
-        let one = figcraft_color::ImagePaint { rotation, scale: 1.0, tile_offset: (0.0, 0.0), ..img.clone() };
-        let t = figcraft_render::paint::image_transform(&one, iw, ih, 1.0, 1.0);
-        (f64::from(t.tx), f64::from(t.ty))
-    };
-    let turns = quarters as i32;
-    let linear = |(x, y): (f64, f64)| (a * x + c * y, b * x + d * y);
-    // The old tile's corner turned along with the box, against where the turned tile puts it.
-    let (old, new) = (linear(corner(img.rotation)), corner((img.rotation + turns).rem_euclid(4)));
-    let s = if img.scale.is_finite() && img.scale > 0.0 { img.scale } else { 1.0 };
-    let shift = linear(img.tile_offset);
-    img.tile_offset = (old.0 * s - new.0 * s * k + shift.0 + e, old.1 * s - new.1 * s * k + shift.1 + f);
-    img.rotation = (img.rotation + turns).rem_euclid(4);
-    img.scale = s * k;
 }
 
 /// Wrap the selection in a new container at the topmost selected layer's place. Errors name `cmd`,

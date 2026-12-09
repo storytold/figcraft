@@ -656,13 +656,13 @@ fn crop(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mut paint = shown.get(index).cloned().ok_or_else(|| bad(cmd, "no fill at that index"))?;
     let PaintKind::Image(img) = &mut paint.kind else { return Err(bad(cmd, "that fill is not an image")) };
-    // The crop handles move the sides of an upright image; one turned at an angle in its layer (a
-    // boolean group of a layer turned against it) has no such sides.
+    // The crop handles move the sides of an upright image; one turned at an angle or mirrored in its
+    // layer (a boolean group of a layer turned or flipped against it) would lose that on an edit.
     if img.scale_mode == ImageScaleMode::Crop
         && let Some(data) = doc.images.get(&img.image)
-        && !ImagePaint::is_axis_aligned(img.effective_crop(f64::from(data.width), f64::from(data.height), n.width, n.height))
+        && !ImagePaint::is_upright(img.effective_crop(f64::from(data.width), f64::from(data.height), n.width, n.height))
     {
-        return Err(refuse("the image is turned at an angle in its layer, and crop mode only edits an upright image"));
+        return Err(refuse("the image is turned at an angle or mirrored in its layer, and crop mode only edits an upright image"));
     }
     // An image already in Crop mode only enters crop mode: no edit, no undo step.
     if img.scale_mode != ImageScaleMode::Crop {
