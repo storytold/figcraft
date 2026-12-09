@@ -433,21 +433,10 @@ fn sharing_on_the_local_network_shows_a_code_that_carries_the_address() {
     assert_eq!(script.lock().unwrap().hosted.len(), 1);
     assert_eq!(ex(&mut s, "collab.stop", json!({}))["ended"], true);
     assert!(script.lock().unwrap().asked.is_empty(), "no server to tell");
-    // Shared for looking only from the start: the edit code isn't the one shown.
-    let r = ex(&mut s, "collab.share", json!({"via": "local", "access": "view"}));
-    assert_eq!((&r["code"], &r["share"]["access"]), (&json!(view), &json!("view")));
-    assert_eq!((&r["link"], &r["url"]), (&json!(VIEW.link()), &json!(mock_url(&VIEW.link()))), "the edit link and URL aren't handed out");
-    assert_eq!(r["sessions"][0]["link"], json!(VIEW.link()));
-    ex(&mut s, "collab.stop", json!({}));
-    // Shared for commenting from the start: the comment code, link and URL are the ones shown.
-    let r = ex(&mut s, "collab.share", json!({"via": "local", "access": "comment"}));
-    assert_eq!((&r["code"], &r["share"]["access"]), (&json!(comment), &json!("comment")));
-    assert_eq!((&r["link"], &r["url"]), (&json!(COMMENT.link()), &json!(mock_url(&COMMENT.link()))), "the edit link and URL aren't handed out");
-    ex(&mut s, "collab.stop", json!({}));
     // Where to listen is the advanced part.
     ex(&mut s, "collab.share", json!({"via": "local", "bind": "local", "port": 5000}));
     let sc = script.lock().unwrap();
-    assert!(sc.hosted[3].bind == Bind::Local && sc.hosted[3].port == Some(5000));
+    assert!(sc.hosted[1].bind == Bind::Local && sc.hosted[1].port == Some(5000));
     drop(sc);
     ex(&mut s, "collab.stop", json!({}));
     for bad in [json!({"via": "post"}), json!({"via": "local", "port": 70000}), json!({"via": "local", "bind": "everywhere"})] {
@@ -456,8 +445,22 @@ fn sharing_on_the_local_network_shows_a_code_that_carries_the_address() {
     // A plain `collab.host` session has an invite link, not a code, and everyone in it edits.
     let r = ex(&mut s, "collab.host", json!({}));
     assert_eq!((&r["code"], &r["share"]), (&Value::Null, &Value::Null));
-    let h = &script.lock().unwrap().hosted[4];
+    let h = &script.lock().unwrap().hosted[2];
     assert!(!h.short && !h.view && !h.comment);
+}
+
+/// A local network share started for looking only, or for commenting, shows that code from the
+/// start: its link and URL are the ones handed out, never the edit ones.
+#[test]
+fn a_local_share_can_start_with_its_view_or_comment_code() {
+    let (mut s, _) = session();
+    for (access, way) in [("view", VIEW), ("comment", COMMENT)] {
+        let r = ex(&mut s, "collab.share", json!({"via": "local", "access": access}));
+        assert_eq!((&r["code"], &r["share"]["access"]), (&json!(code::grouped(&way.code())), &json!(access)));
+        assert_eq!((&r["link"], &r["url"]), (&json!(way.link()), &json!(mock_url(&way.link()))), "the edit link and URL aren't handed out");
+        assert_eq!(r["sessions"][0]["link"], json!(way.link()));
+        ex(&mut s, "collab.stop", json!({}));
+    }
 }
 
 #[test]
