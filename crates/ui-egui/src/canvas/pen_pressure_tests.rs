@@ -89,9 +89,36 @@ fn without_pen_pressure_the_width_stays_constant() {
     let mut c = Canvas::new();
     c.stroke(|_| None, |_| None);
     assert_eq!(c.last_profile(), None, "a mouse: a plain stroke");
-    // Zero, or a value that is not a number, reports no pressure either.
-    c.stroke(|i| Some(if i % 2 == 0 { 0.0 } else { f32::NAN }), |_| None);
+    // A negative value, or one that is not a number, reports no pressure either.
+    c.stroke(|i| Some(if i % 2 == 0 { -0.3 } else { f32::NAN }), |_| None);
     assert_eq!(c.last_profile(), None);
+}
+
+#[test]
+fn a_pen_lifting_to_zero_tapers_to_a_hairline() {
+    let mut c = Canvas::new();
+    // Hard, then as light as the pen senses for the last stretch.
+    c.stroke(|i| Some(if i < 15 { 0.8 } else { 0.0 }), |_| None);
+    let s = c.scales(&[0.25, 1.0]).expect("pressure recorded");
+    assert!(s[0] > 1.5 && s[1] < 0.2, "hard, then a hairline: {s:?}");
+}
+
+#[test]
+fn a_move_and_the_release_in_one_frame_end_at_the_moves_pressure() {
+    let mut c = Canvas::new();
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let p0 = c.at(0.0);
+    c.frame(vec![Event::PointerMoved(p0), button(p0, true)], Some(0.2));
+    for i in 1..20 {
+        let p = c.at(i as f32 * 10.0);
+        c.frame(vec![Event::PointerMoved(p)], Some(0.2));
+    }
+    // The last move presses hard and the pen lifts before the next frame.
+    let end = c.at(200.0);
+    c.frame(vec![Event::PointerMoved(end), button(end, false)], Some(1.0));
+    c.frame(vec![], None);
+    let (start, end) = c.last_profile().expect("pressure recorded");
+    assert!(start < 0.5 && end > 1.5, "light, then the last move's hard end: {start} → {end}");
 }
 
 #[test]

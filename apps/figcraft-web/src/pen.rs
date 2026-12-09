@@ -19,8 +19,10 @@ pub enum Phase {
 /// The pressure of a pen's press, read from its pointer events one at a time, and what is waiting
 /// for the next frame. A pen that can't sense pressure reports a constant 0.5 while pressed, so 0.5
 /// counts only once the press has reported something else: a pressure-sensitive pen passing
-/// through 0.5 keeps that value. A press of any pointer, and the end of one, drop what is waiting,
-/// so a mouse press never draws with a pen's pressure.
+/// through 0.5 keeps that value, and one that has shown its pressure tapers down to 0 while still
+/// pressed. A press of any pointer, and any other pointer's event, drop what is waiting, so a mouse
+/// press never draws with a pen's pressure; the end of the pen's own press keeps it for the frame
+/// that ends the stroke.
 #[derive(Debug, Default)]
 pub struct PenPressure {
     /// The press under way has reported a pressure other than 0.5.
@@ -32,17 +34,22 @@ pub struct PenPressure {
 impl PenPressure {
     /// Read a pointer event: the pressure (0–1) it reports when it is a pen's own, which then waits
     /// for the next frame. A mouse and a finger report none (a finger's force comes with its touch
-    /// event), and neither does a pen in the air (0), nor one reporting only 0.5 since its press
-    /// began.
+    /// event), and neither does a pen in the air (0 outside a press), nor one reporting only 0.5 or
+    /// 0 since its press began.
     pub fn event(&mut self, pointer_type: &str, phase: Phase, pressure: f32) -> Option<f32> {
-        if phase != Phase::Move || pointer_type != "pen" {
+        if pointer_type != "pen" || phase == Phase::Down {
             self.sensitive = false;
             self.pending = None;
         }
-        if phase == Phase::End || pointer_type != "pen" || !pressure.is_finite() || pressure <= 0.0 {
+        if phase == Phase::End {
+            // The release's frame still takes the last pressure of the press.
+            self.sensitive = false;
             return None;
         }
-        if pressure != 0.5 {
+        if pointer_type != "pen" || !pressure.is_finite() || pressure < 0.0 {
+            return None;
+        }
+        if pressure > 0.0 && pressure != 0.5 {
             self.sensitive = true;
         }
         let p = self.sensitive.then(|| pressure.min(1.0));

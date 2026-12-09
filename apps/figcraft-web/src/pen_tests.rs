@@ -43,7 +43,23 @@ fn a_pressure_sensitive_pen_keeps_0_5_along_its_press() {
 fn a_pen_with_no_real_pressure_reports_none() {
     assert_eq!(run(&[("pen", Move, 0.0)]), [None], "in the air");
     assert_eq!(run(&[("pen", Down, 0.5), ("pen", Move, 0.5), ("pen", Move, 0.5)]), [None, None, None], "pressed, without a pressure sensor");
+    assert_eq!(run(&[("pen", Down, 0.5), ("pen", Move, 0.0), ("pen", Move, 0.5)]), [None, None, None], "0 before any real pressure");
     assert_eq!(run(&[("pen", Down, -0.2), ("pen", Move, f32::NAN), ("pen", Move, f32::INFINITY)]), [None, None, None]);
+}
+
+#[test]
+fn a_pressure_sensitive_pen_tapers_to_zero_while_pressed() {
+    assert_eq!(run(&[("pen", Down, 0.6), ("pen", Move, 0.2), ("pen", Move, 0.0)]), [Some(0.6), Some(0.2), Some(0.0)]);
+    assert_eq!(pending(&[("pen", Down, 0.6), ("pen", Move, 0.0)]), Some(0.0), "a real zero waits for the frame");
+    // Once the pen lifts, 0 is the air again.
+    assert_eq!(run(&[("pen", Down, 0.6), ("pen", End, 0.0), ("pen", Move, 0.0)]), [Some(0.6), None, None]);
+}
+
+#[test]
+fn the_release_keeps_the_last_pressure_for_its_frame() {
+    // A move and the release between two frames: the frame that ends the stroke takes the move's.
+    assert_eq!(pending(&[("pen", Down, 0.2), ("pen", Move, 0.9), ("pen", End, 0.0)]), Some(0.9));
+    assert_eq!(pending(&[("pen", Down, 0.8), ("pen", End, 0.0)]), Some(0.8), "cancelled or released");
 }
 
 #[test]
@@ -60,8 +76,8 @@ fn pen_pressure_waiting_for_a_frame_never_reaches_a_mouse_press() {
     assert_eq!(pending(&[("pen", Down, 0.8), ("mouse", Down, 0.5)]), None);
     assert_eq!(pending(&[("pen", Down, 0.8), ("pen", Move, 0.9), ("mouse", Down, 0.5), ("mouse", Move, 0.5)]), None);
     // Nor a press after the pen's press was cancelled or ended.
-    assert_eq!(pending(&[("pen", Down, 0.8), ("pen", End, 0.0)]), None, "cancelled or released");
     assert_eq!(pending(&[("pen", Down, 0.8), ("pen", End, 0.0), ("mouse", Down, 0.5)]), None);
+    assert_eq!(pending(&[("pen", Down, 0.8), ("pen", End, 0.0), ("pen", Down, 0.5)]), None, "a new pen press");
     // A finger's press clears it too: its force comes with its touch.
     assert_eq!(pending(&[("pen", Down, 0.8), ("touch", Down, 0.3)]), None);
 }

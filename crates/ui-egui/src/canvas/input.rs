@@ -488,7 +488,8 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
 /// shell (`CanvasState::set_pen_pressure`); a touch force wins, so a stylus sending both is counted
 /// once. A mouse, macOS and Linux tablets report none and draw at the stroke weight. A press starts
 /// afresh (a mouse press after a pen that hovered, or pressed something other than the canvas, has
-/// none), its moves update it, and its release clears it (`send`).
+/// none), its moves update it, and so does its release (a move and the release in one frame end the
+/// stroke at the move's pressure), which then clears it (`send`).
 fn note_pressure(app: &mut FigApp, ctx: &egui::Context, kind: Option<PointerKind>) {
     let force = ctx.input(|i| {
         i.events.iter().rev().find_map(|e| match e {
@@ -499,7 +500,7 @@ fn note_pressure(app: &mut FigApp, ctx: &egui::Context, kind: Option<PointerKind
     let force = force.or(app.canvas.pen_force.take());
     match kind {
         Some(PointerKind::Down) => app.canvas.pressure = force,
-        Some(PointerKind::Move) if force.is_some() => app.canvas.pressure = force,
+        Some(PointerKind::Move | PointerKind::Up) if force.is_some() => app.canvas.pressure = force,
         _ => {}
     }
 }

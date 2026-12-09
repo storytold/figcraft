@@ -276,10 +276,11 @@ impl CanvasState {
     /// The pressure (0–1) of a pen in the pointer events of the frame about to draw, for a shell
     /// that reads it where egui's events don't carry it (the browser's pointer events); `None` when
     /// no pen pressed this frame. Set it every frame: it counts for that frame only. A touch force
-    /// in the same frame wins, so a stylus sending both is counted once; zero, or a value that is
-    /// not a number, reports none.
+    /// in the same frame wins, so a stylus sending both is counted once. Zero is a pen pressed as
+    /// lightly as it senses (the stroke tapers to a hairline); a negative value, or one that is not
+    /// a number, reports none.
     pub fn set_pen_pressure(&mut self, force: Option<f32>) {
-        self.pen_force = force.filter(|f| f.is_finite() && *f > 0.0).map(|f| f.clamp(0.0, 1.0));
+        self.pen_force = force.filter(|f| f.is_finite() && *f >= 0.0).map(|f| f.min(1.0));
     }
 
     /// The render request the texture answers: it changes each time a newer image goes on screen.
