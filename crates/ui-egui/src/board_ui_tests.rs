@@ -80,7 +80,8 @@ fn the_board_toolbar_picks_tools_with_their_colours_shapes_and_stamps() {
     let star = BoardShape::ALL.iter().position(|b| *b == BoardShape::Star).unwrap();
     pick_option(&mut u, 3, star, BoardShape::ALL.len());
     assert_eq!(u.app.session.tool.board.shape, BoardShape::Star);
-    pick_option(&mut u, 7, 1, Stamp::ALL.len());
+    let stamps = Stamp::ALL.len() + figcraft_doc::Sticker::ALL.len();
+    pick_option(&mut u, 7, 1, stamps);
     assert_eq!((u.app.session.tool.tool, u.app.session.tool.board.stamp), (ToolId::Stamp, Stamp::Heart));
     // The connector's button picks it; the ink group's flyout lists the marker's siblings.
     let connector = pos2(group_x(&u, 4) + 16.0, pill(&u).center().y);
@@ -89,6 +90,36 @@ fn the_board_toolbar_picks_tools_with_their_colours_shapes_and_stamps() {
     let ink_caret = pos2(group_x(&u, 1) + 42.0, pill(&u).center().y);
     click(&mut u, ink_caret);
     assert_eq!(u.app.ui.tool_flyout, Some("ink"));
+}
+
+/// The Stamp flyout offers the stickers after the stamps, each named for screen readers; one
+/// picked, a click on the board places it there, stuck to the sticky under it.
+#[test]
+fn the_stamp_flyout_picks_a_sticker_that_a_click_places() {
+    use figcraft_doc::Sticker;
+    let mut u = board();
+    let sticky = id(&u.app.session.execute("board.sticky", &json!({"x": 0, "y": 0})).unwrap());
+    u.ctx.enable_accesskit();
+    let of = Stamp::ALL.len() + Sticker::ALL.len();
+    let rocket = Stamp::ALL.len() + Sticker::ALL.iter().position(|k| *k == Sticker::Rocket).unwrap();
+    pick_option(&mut u, 7, rocket, of);
+    assert_eq!((u.app.session.tool.tool, u.app.session.tool.board.sticker), (ToolId::Stamp, Some(Sticker::Rocket)));
+    // Opened again, it lists every sticker by name, the picked one on.
+    let caret = pos2(group_x(&u, 7) + 42.0, pill(&u).center().y);
+    click(&mut u, caret);
+    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
+    for k in Sticker::ALL {
+        assert!(nodes.iter().any(|(_, n)| n.label() == Some(k.label())), "{} in the flyout", k.label());
+    }
+    u.app.ui.tool_flyout = None;
+    u.frame(vec![]);
+    let at = u.app.to_screen(100.0, 100.0);
+    click(&mut u, at);
+    let doc = u.app.session.doc().unwrap();
+    let placed = doc.nodes().find(|n| matches!(n.board, Some(BoardItem::Sticker { .. }))).expect("a sticker placed");
+    assert!(matches!(placed.board, Some(BoardItem::Sticker { sticker: Sticker::Rocket, on: Some(o), .. }) if o == sticky));
+    let c = doc.world_bounds(placed.id).unwrap().center();
+    assert!((c.x - 100.0).abs() < 1.0 && (c.y - 100.0).abs() < 1.0, "at the click: {c:?}");
 }
 
 #[test]
