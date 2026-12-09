@@ -356,6 +356,7 @@ fn plural(code: &str, n: usize) -> Plural {
         "bs" if (2..=4).contains(&(n % 10)) && !(12..=14).contains(&(n % 100)) => Plural::Few,
         "bs" => Plural::Other,
         "ja" | "ko" | "th" | "zh-Hans" | "zh-Hant" | "vi" => Plural::Other,
+        "fr" | "es" | "es-419" | "pt-BR" if n != 0 && n.is_multiple_of(1_000_000) => Plural::Many,
         "fr" | "pt-BR" | "hi" if n <= 1 => Plural::One,
         _ if n == 1 => Plural::One,
         _ => Plural::Other,
@@ -397,10 +398,10 @@ impl Decimal {
 }
 
 /// CLDR rules for a count written with `v` fraction digits (operands as in [`Decimal`]). Without a
-/// fraction it is [`plural`]'s integer rule. With one: Czech takes `many`; Bosnian picks by the
-/// fraction digits (1.1 one, 1.2 few, 1.5 other); French and Brazilian Portuguese take `one` below
-/// 2; Hindi, Bengali and Hebrew take `one` below 1; everything else, Russian and Polish included,
-/// takes `other`.
+/// fraction it is [`plural`]'s integer rule, whole millions taking French, Spanish and Portuguese
+/// `many`. With one: Czech takes `many`; Bosnian picks by the fraction digits (1.1 one, 1.2 few,
+/// 1.5 other); French and Brazilian Portuguese take `one` below 2; Hindi, Bengali and Hebrew take
+/// `one` below 1; everything else, Russian and Polish included, takes `other`.
 fn decimal_plural(code: &str, i: u64, v: usize, f: u64) -> Plural {
     if v == 0 {
         return plural(code, usize::try_from(i).unwrap_or(usize::MAX));
@@ -415,8 +416,8 @@ fn decimal_plural(code: &str, i: u64, v: usize, f: u64) -> Plural {
     }
 }
 
-// CLDR's million-count "many" in French, Spanish and Portuguese still reads their existing
-// "other" wording. Czech supplies separate few forms; Russian and Polish supply few/many forms;
+// French, Spanish (es-419 too) and Brazilian Portuguese take CLDR's `many` for whole millions
+// (1,000,000, 2,000,000; not 1,000,001), where their catalogs write "{n} de …". Czech supplies separate few forms; Russian and Polish supply few/many forms;
 // Bosnian takes Russian's one and few and reads "other" for the rest (CLDR has no "many" there).
 
 /// Whether count `n` takes the "one" form: 0 and 1 in French, Brazilian Portuguese and Hindi, never in
