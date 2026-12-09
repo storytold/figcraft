@@ -221,6 +221,11 @@ impl Directory {
         }
         let bundle = Bundle::decode(bytes, usize::try_from(max).unwrap_or(usize::MAX))?;
         let m = bundle.check()?;
+        // An entry can't show the team libraries a plugin may enable, so the app couldn't ask
+        // before installing one: such plugins are imported from their manifest instead.
+        if !m.permissions.team_libraries.is_empty() {
+            return Err("it asks for team libraries, which a plugin directory can't show yet: import it from its manifest instead".into());
+        }
         if let Some(latest) = self.entries.iter().filter(|e| e.id == m.id).min_by(|a, b| by_version(a, b))
             && compare_versions(&m.version, &latest.version) != Some(Ordering::Greater)
         {

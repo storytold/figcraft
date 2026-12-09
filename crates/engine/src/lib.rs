@@ -83,6 +83,7 @@ pub use dev::tailwind;
 pub use dev::uno_export;
 pub use dev::visual_compare;
 pub use extensions::plugin_directory;
+pub(crate) use extensions::plugin_team;
 pub use extensions::plugins;
 pub use extensions::widgets;
 pub use selection::rename;
@@ -684,6 +685,8 @@ mod plugin_libraries_tests;
 mod plugin_network_tests;
 #[cfg(test)]
 mod plugin_panels_tests;
+#[cfg(test)]
+mod plugin_team_libraries_tests;
 #[cfg(test)]
 pub(crate) mod plugins_tests;
 #[cfg(test)]

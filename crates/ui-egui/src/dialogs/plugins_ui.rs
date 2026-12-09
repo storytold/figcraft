@@ -45,7 +45,8 @@ impl PluginsTab {
 }
 
 /// The Manage plugins window's state: its tab, the Browse tab's fields, the plugin waiting for the
-/// user to confirm its install (by id) and the imported one that asks for network access.
+/// user to confirm its install (by id) and the imported one that asks for network access or team
+/// libraries.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PluginsWindow {
     pub tab: PluginsTab,
@@ -170,7 +171,7 @@ fn run(app: &mut FigApp, cmd: &str, params: Value) {
 }
 
 /// Plugins ▸ Development ▸ Import plugin from manifest…: pick a `figcraft-plugin.json`. One that
-/// asks for network access is checked first and waits for the user's approval.
+/// asks for network access or team libraries is checked first and waits for the user's approval.
 pub fn import_dialog(app: &mut FigApp) {
     app.pick_open(tr("Import plugin from manifest"), &["json"], |app, p| picked(app, p.to_string_lossy().into_owned()));
 }
@@ -179,46 +180,66 @@ pub fn import_dialog(app: &mut FigApp) {
 pub(crate) fn picked(app: &mut FigApp, path: String) {
     let Some(v) = app.run("plugin.import", json!({"path": path, "check": true})) else { return };
     match serde_json::from_value::<figcraft_engine::plugins::Manifest>(v) {
-        Ok(manifest) if manifest.permissions.network.is_some() => {
+        Ok(manifest) if manifest.permissions.needs_approval() => {
             app.ui.plugins_manage.import = Some(InstalledPlugin { manifest, path: Some(path), source: None });
         }
         _ => import(app, &path, Value::Bool(false)),
     }
 }
 
-/// Import the plugin whose manifest is at `path`; `confirm` is the network access the user approved
-/// (the engine refuses a manifest that now asks for other access).
+/// Import the plugin whose manifest is at `path`; `confirm` is the access the user approved (the
+/// engine refuses a manifest that now asks for other access).
 fn import(app: &mut FigApp, path: &str, confirm: Value) {
     if let Some(v) = app.run("plugin.import", json!({"path": path, "confirm": confirm})) {
         app.toast(trf("Imported {name}", &[("name", &v["name"].as_str().unwrap_or(tr("the plugin")))]));
     }
 }
 
-/// The approval an imported plugin that asks for network access needs: the hosts it may read from
-/// and its other permissions, then Import or Cancel.
+/// The approval an imported plugin that asks for network access or team libraries needs: the hosts
+/// it may read from, the team libraries it may enable and its other permissions, then Import or
+/// Cancel.
 fn import_confirm_window(app: &mut FigApp, ctx: &Context) {
     let Some(p) = app.ui.plugins_manage.import.clone() else { return };
-    let Some(net) = &p.manifest.permissions.network else { return };
+    let Some(approval) = figcraft_engine::plugins::approval(&p.manifest) else { return };
+    let perms = &p.manifest.permissions;
     let t = Tokens::get(ctx);
     let (mut open, mut import_it, mut cancel) = (true, false, false);
     window(tr("Import plugin"), ctx).id(Id::unique("plugin_import_confirm")).open(&mut open).show(ctx, |ui| {
         ui.set_width(340.0);
         ui.label(RichText::new(&p.manifest.name).font(semibold(13.0)).color(t.text));
         widgets::label(ui, &summary(&p), t.text_secondary);
-        ui.add_space(10.0);
-        ui.label(RichText::new(tr("It asks permission to read from the web:")).font(semibold(11.0)).color(t.text));
-        for host in &net.allowed_domains {
-            ui.add(egui::Label::new(RichText::new(format!("•  https://{host}")).font(regular(11.0)).color(t.text)).wrap());
+        let item = |ui: &mut Ui, text: String| {
+            ui.add(egui::Label::new(RichText::new(format!("•  {text}")).font(regular(11.0)).color(t.text)).wrap());
+        };
+        if let Some(net) = &perms.network {
+            ui.add_space(10.0);
+            ui.label(RichText::new(tr("It asks permission to read from the web:")).font(semibold(11.0)).color(t.text));
+            for host in &net.allowed_domains {
+                item(ui, format!("https://{host}"));
+            }
+            ui.add_space(8.0);
+            widgets::label(
+                ui,
+                &trf(
+                    "FigCraft makes each request for it ({methods}), without your cookies or sign-ins, and follows no redirects. What it reads can reach your document. Import only plugins you trust.",
+                    &[("methods", &net.methods.join(", "))],
+                ),
+                t.text_secondary,
+            );
         }
-        ui.add_space(8.0);
-        widgets::label(
-            ui,
-            &trf(
-                "FigCraft makes each request for it ({methods}), without your cookies or sign-ins, and follows no redirects. What it reads can reach your document. Import only plugins you trust.",
-                &[("methods", &net.methods.join(", "))],
-            ),
-            t.text_secondary,
-        );
+        if !perms.team_libraries.is_empty() {
+            ui.add_space(10.0);
+            ui.label(RichText::new(tr("It asks permission to enable team libraries from:")).font(semibold(11.0)).color(t.text));
+            for link in &perms.team_libraries {
+                item(ui, figcraft_engine::library_server::shown_path(link));
+            }
+            ui.add_space(8.0);
+            widgets::label(
+                ui,
+                tr("A server address alone lets it enable any library on that server. FigCraft connects to the server for it, and the library's components, styles and variables can reach your document. Import only plugins you trust."),
+                t.text_secondary,
+            );
+        }
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             import_it = widgets::button(ui, tr("Import"), true, true).clicked();
@@ -229,7 +250,7 @@ fn import_confirm_window(app: &mut FigApp, ctx: &Context) {
         app.ui.plugins_manage.import = None;
     }
     if import_it && let Some(path) = &p.path {
-        import(app, path, json!(net));
+        import(app, path, approval);
     }
 }
 
@@ -799,6 +820,10 @@ fn summary(p: &InstalledPlugin) -> String {
     }
     if let Some(net) = &m.permissions.network {
         parts.push(trf("reads from the web: {hosts}", &[("hosts", &net.allowed_domains.join(", "))]));
+    }
+    if !m.permissions.team_libraries.is_empty() {
+        let shown: Vec<String> = m.permissions.team_libraries.iter().map(|l| figcraft_engine::library_server::shown_path(l)).collect();
+        parts.push(trf("can enable team libraries: {libraries}", &[("libraries", &shown.join(", "))]));
     }
     parts.push(match (&p.source, &p.path) {
         (Some(server), _) => trf("from {server}", &[("server", server)]),
