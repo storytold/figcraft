@@ -1,8 +1,8 @@
 use super::common::{export_setting, layout_grid, outlined, prop_type, variant_pairs};
 use super::{
     AUX, AutoLayout, BoolOp, Bound, ContentAlign, CrossAlign, Exporter, Fields, HConstraint, Kv, LAYERS, LayoutMode, MAX_DEPTH, MainAlign, MaskType,
-    Node, NodeId, NodeKind, PropDef, STASH, Sizing, TextData, TextStyle, VConstraint, WindingRule, arr, b, blend_name, color, e, fl, grid_sizing,
-    guid, int, matrix, o, position, root_fields, s, u, xy,
+    Node, NodeId, NodeKind, STASH, Sizing, VConstraint, WindingRule, arr, b, blend_name, color, e, fl, grid_sizing, guid, int, matrix, o, position,
+    root_fields, s, u, xy,
 };
 
 impl<'d> Exporter<'d> {
@@ -14,6 +14,10 @@ impl<'d> Exporter<'d> {
             self.warn("layers nested deeper than 256 levels were left out");
             return;
         }
+        // On a whiteboard a connector's label is its connector's text.
+        if self.board && self.is_carried_label(n) {
+            return;
+        }
         let mut f: Fields = vec![
             ("guid", guid(LAYERS, local)),
             ("phase", e("CREATED")),
@@ -23,9 +27,7 @@ impl<'d> Exporter<'d> {
             f.extend([("type", e("CANVAS")), ("name", s(&n.name))]);
             f.extend(root_fields());
             f.extend([("backgroundColor", color(*background)), ("backgroundOpacity", fl(background.a.into())), ("backgroundEnabled", b(true))]);
-            if !n.guides.is_empty() {
-                self.warn("ruler guides were left out");
-            }
+            self.guides(&n.guides, &mut f);
             let defaults = figcraft_doc::proto::PrototypeSettings::default();
             // Every page writes its colour, so Figma shows the same one (a page without the field shows Figma's own default).
             // The colour is written opaque: the record measured has alpha 1, and the import reads the colour as opaque and
@@ -55,6 +57,13 @@ impl<'d> Exporter<'d> {
     /// layers (an instance's come from its main).
     pub(super) fn layer(&mut self, n: &Node, parent: Option<&Node>, f: &mut Fields, nested: bool) -> bool {
         let doc = self.doc;
+        // On a whiteboard a sticky or a shape with text is the whiteboard's own record.
+        if self.board
+            && !nested
+            && let Some(children) = self.board_record(n, parent, f)
+        {
+            return children;
+        }
         if let Some((outline, original)) = outlined(n) {
             // The format's variable width is the same on both sides of the path: a stroke wider on
             // one side is written as the area it paints, with the stroke itself kept as plugin data
@@ -171,9 +180,6 @@ impl<'d> Exporter<'d> {
                         f.push(("componentPropDefs", arr(defs)));
                     }
                 }
-                if props.values().any(|d| matches!(d, PropDef::Slot { .. })) {
-                    self.warn("slot properties were left out");
-                }
                 if !description.is_empty() {
                     f.push(("symbolDescription", s(description)));
                 }
@@ -193,6 +199,9 @@ impl<'d> Exporter<'d> {
             _ => {}
         }
         let boxy = n.kind.is_frame_like() || matches!(n.kind, NodeKind::Rectangle | NodeKind::Section { .. });
+        if boxy && !n.corners.style.is_round() {
+            self.warn("chamfered and concave corners use outline geometry; .fig has no editable corner style");
+        }
         if (boxy || matches!(n.kind, NodeKind::Ellipse { .. } | NodeKind::Polygon { .. } | NodeKind::Star { .. }))
             && let Some(p) = figcraft_doc::geometry::shape_path(n)
         {
@@ -203,7 +212,7 @@ impl<'d> Exporter<'d> {
     }
 
     /// Fields every layer kind shares.
-    fn common(&mut self, n: &Node, parent: Option<&Node>, f: &mut Fields) {
+    pub(super) fn common(&mut self, n: &Node, parent: Option<&Node>, f: &mut Fields) {
         f.extend([
             ("visible", b(n.visible)),
             ("locked", b(n.locked)),
@@ -224,14 +233,20 @@ impl<'d> Exporter<'d> {
         // Text whose own style sets fills paints with them (the layer's fills only show through
         // runs); a variable bound to the layer's fill colours the layer's.
         let fills = match &n.kind {
-            NodeKind::Text(TextData { style: TextStyle { fills: Some(own), .. }, .. }) => self.paints(own, true, &Bound::default()),
+            NodeKind::Text(t) if t.style.fills.is_some() => {
+                if let Some(own) = &t.style.fills {
+                    self.paints(own, true, &Bound::default())
+                } else {
+                    self.paints(&n.fills, true, &bound)
+                }
+            }
             _ => self.paints(&n.fills, true, &bound),
         };
         let strokes = self.paints(&n.strokes, false, &bound);
         f.extend([("fillPaints", fills), ("strokePaints", strokes)]);
         self.stroke(n, f);
         if !n.effects.is_empty() {
-            let effects = n.effects.iter().enumerate().map(|(i, x)| self.effect(x, i, &bound)).collect();
+            let effects = n.effects.iter().enumerate().filter_map(|(i, x)| self.effect(x, i, &bound)).collect();
             f.push(("effects", arr(effects)));
         }
         if n.kind.has_corner_radius() {
@@ -318,9 +333,7 @@ impl<'d> Exporter<'d> {
             f.push(("variableConsumptionMap", o(vec![("entries", arr(bound.entries))])));
         }
         self.modes(n, f);
-        if !n.guides.is_empty() {
-            self.warn("ruler guides were left out");
-        }
+        self.guides(&n.guides, f);
         if !n.annotations.is_empty()
             || !n.dev_resources.is_empty()
             || !n.code_links.is_empty()
@@ -329,7 +342,12 @@ impl<'d> Exporter<'d> {
         {
             self.warn("Developer Mode annotations, statuses, resources, measurements and code links were left out");
         }
-        if !n.plugin_data.is_empty() {
+        // The identity a paste records (#2022) and the library key an import leaves on an unlinked
+        // instance (#2442) are FigCraft's own bookkeeping, not plugin data.
+        let own = |k: &str| {
+            matches!(k, "fig.main" | figcraft_doc::FIGMA_MAIN_KEY | figcraft_doc::FIGMA_MAIN_PROPS) || figcraft_doc::FIGMA_IDENTITY_KEYS.contains(&k)
+        };
+        if n.plugin_data.keys().any(|k| !own(k)) {
             self.warn("plugin data was left out");
         }
     }

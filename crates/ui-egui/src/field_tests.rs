@@ -46,6 +46,15 @@ fn typed_text_is_a_number_arithmetic_or_an_edit_relative_to_the_value() {
         ("*2", false, Some(R(Rel::Mul(2.0)))),
         ("/4", false, Some(R(Rel::Div(4.0)))),
         ("*(1+1)", false, Some(R(Rel::Mul(2.0)))),
+        ("x2", false, Some(R(Rel::Mul(2.0)))),
+        ("X1.5", false, Some(R(Rel::Mul(1.5)))),
+        ("x 1,5", false, Some(R(Rel::Mul(1.5)))),
+        ("×2", false, Some(R(Rel::Mul(2.0)))),
+        ("x2", true, Some(R(Rel::Mul(2.0)))),
+        ("x", false, None),
+        ("xx2", false, None),
+        ("x*2", false, None),
+        ("2xx2", false, None),
         ("50%", false, Some(R(Rel::Mul(0.5)))),
         ("+10%", false, Some(R(Rel::Mul(1.1)))),
         ("-10%", false, Some(R(Rel::Mul(0.9)))),
@@ -111,17 +120,17 @@ fn typed_text_is_a_number_arithmetic_or_an_edit_relative_to_the_value() {
 }
 
 #[test]
-fn a_scrub_moves_a_step_a_point_ten_with_shift_and_a_tenth_with_alt() {
+fn a_scrub_moves_half_a_step_a_point_ten_times_that_with_shift_and_a_tenth_with_alt() {
     // (points dragged, the field's step, Shift, Alt) → how far the value moves
     let rows = [
-        ((25.0, 1.0, false, false), 25.0),
-        ((-25.0, 1.0, false, false), -25.0),
-        ((10.0, 1.0, true, false), 100.0),
-        ((20.0, 1.0, false, true), 2.0),
-        ((20.0, 1.0, true, true), 20.0),
-        ((10.0, 0.1, false, false), 1.0),
-        ((10.0, 0.1, true, false), 10.0),
-        ((10.0, 10.0, false, false), 100.0),
+        ((25.0, 1.0, false, false), 12.5),
+        ((-25.0, 1.0, false, false), -12.5),
+        ((10.0, 1.0, true, false), 50.0),
+        ((20.0, 1.0, false, true), 1.0),
+        ((20.0, 1.0, true, true), 10.0),
+        ((10.0, 0.1, false, false), 0.5),
+        ((10.0, 0.1, true, false), 5.0),
+        ((10.0, 10.0, false, false), 50.0),
         ((0.0, 1.0, true, false), 0.0),
     ];
     for ((dx, step, shift, alt), want) in rows {
@@ -176,7 +185,7 @@ fn layout_add_button_requires_every_selected_container_to_have_no_layout() {
 }
 
 /// Rectangles A (10, 20, 40×30) and B (100, 50, 20×20); A is selected.
-fn setup() -> (Ui, NodeId, NodeId) {
+pub(crate) fn setup() -> (Ui, NodeId, NodeId) {
     let mut s = Session::new();
     let a = id(s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 40, "height": 30})).unwrap());
     let b = id(s.execute("shape.rectangle", &json!({"x": 100, "y": 50, "width": 20, "height": 20})).unwrap());
@@ -204,7 +213,7 @@ pub(crate) fn field(u: &mut Ui, name: &str) -> (Pos2, String) {
 }
 
 /// The middle of field `name`'s label (what scrubs): just left of its value.
-fn label(u: &mut Ui, name: &str) -> Pos2 {
+pub(crate) fn label(u: &mut Ui, name: &str) -> Pos2 {
     u.frame(vec![]);
     let out = u.frame_output(vec![]);
     let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
@@ -228,7 +237,7 @@ fn paint_opacity_has_an_accessible_name() {
     assert_eq!(opacity_fields, 2, "both layer and fill opacity must have an accessible name");
 }
 
-fn geom(u: &Ui, n: NodeId) -> (f64, f64, f64, f64) {
+pub(crate) fn geom(u: &Ui, n: NodeId) -> (f64, f64, f64, f64) {
     let doc = u.app.session.doc().unwrap();
     let b = doc.world_bounds(n).unwrap();
     (b.x0, b.y0, b.width(), b.height())
@@ -245,7 +254,7 @@ fn key(u: &mut Ui, key: Key, modifiers: Modifiers) {
     u.frame(vec![]);
 }
 
-fn click(u: &mut Ui, p: Pos2) {
+pub(crate) fn click(u: &mut Ui, p: Pos2) {
     u.button(p, true);
     u.button(p, false);
     u.frame(vec![]);
@@ -308,7 +317,7 @@ fn moving_up_or_down_while_scrubbing_changes_the_speed_and_says_so() {
     let (mut u, a, _) = setup();
     let toast = |u: &Ui| u.app.ui.toast.clone().map(|t| t.0).unwrap_or_default();
     // (rise in points, how far 40 points of scrub move X, the notice)
-    for (rise, want, notice) in [(150.0, 80.0, "2x"), (0.0, 40.0, ""), (-150.0, 20.0, "1/2"), (-300.0, 10.0, "1/4"), (40.0, 40.0, "")] {
+    for (rise, want, notice) in [(150.0, 40.0, "2x"), (0.0, 20.0, ""), (-150.0, 10.0, "1/2"), (-300.0, 5.0, "1/4"), (40.0, 20.0, "")] {
         let x0 = geom(&u, a).0;
         u.app.ui.toast = None;
         scrub_at_height(&mut u, "X", rise, 40.0);
@@ -319,7 +328,7 @@ fn moving_up_or_down_while_scrubbing_changes_the_speed_and_says_so() {
             assert!(toast(&u).contains(notice), "rise {rise}: the notice says {}", toast(&u));
         }
     }
-    // Speeds compose with the modifiers' rates: 2x with Shift is twenty steps a point.
+    // Speeds compose with the modifiers' rates: 2x with Shift is ten steps a point.
     let x0 = geom(&u, a).0;
     let from = label(&mut u, "X");
     let shift = Modifiers { shift: true, ..Modifiers::NONE };
@@ -333,7 +342,7 @@ fn moving_up_or_down_while_scrubbing_changes_the_speed_and_says_so() {
     let to = pos2(up.x + 10.0, up.y);
     u.frame_with(vec![Event::PointerMoved(to), press(false, to)], shift);
     u.frame(vec![]);
-    assert_eq!(geom(&u, a).0 - x0, 200.0, "ten points at 2x with Shift");
+    assert_eq!(geom(&u, a).0 - x0, 100.0, "ten points at 2x with Shift");
     // The pointer reported gone from the window (egui's PointerGone) with the button still down
     // keeps the speed it had: no notice of 1x, and the scrub goes on at 2x once it is back.
     let x0 = geom(&u, a).0;
@@ -356,7 +365,323 @@ fn moving_up_or_down_while_scrubbing_changes_the_speed_and_says_so() {
     let to = pos2(up.x + 30.0, up.y);
     u.frame_with(vec![Event::PointerMoved(to), press(false, to)], m);
     u.frame(vec![]);
-    assert_eq!(geom(&u, a).0 - x0, 40.0, "ten points before and ten after the pointer was gone, at 2x both");
+    assert_eq!(geom(&u, a).0 - x0, 20.0, "ten points before and ten after the pointer was gone, at 2x both");
+}
+
+/// One frame of `events` on a window that fills its screen (1440 x 900), as the desktop reports it.
+fn screen_frame(u: &mut Ui, events: Vec<Event>) -> egui::FullOutput {
+    screen_frame_at(u, Pos2::ZERO, events)
+}
+
+/// One frame of `events` on a window whose inside begins at `origin` (screen points), on the
+/// screens of `u.app.monitors` (the window's own screen when none is set).
+fn screen_frame_at(u: &mut Ui, origin: Pos2, mut events: Vec<Event>) -> egui::FullOutput {
+    if u.app.monitors.is_empty() {
+        u.app.monitors = vec![[0.0, 0.0, u.screen.x, u.screen.y]];
+    }
+    events.insert(0, Event::ModifiersChanged(Modifiers::NONE));
+    let mut raw = egui::RawInput { events, ..Default::default() };
+    let info = egui::ViewportInfo { inner_rect: Some(egui::Rect::from_min_size(origin, u.screen)), ..Default::default() };
+    raw.viewports.insert(egui::ViewportId::ROOT, info);
+    u.frame_raw(raw)
+}
+
+/// Where a frame asked the pointer to be moved to, if it did.
+fn moved_pointer(out: &egui::FullOutput) -> Option<Pos2> {
+    out.viewport_output.get(&egui::ViewportId::ROOT)?.commands.iter().find_map(|c| match c {
+        egui::ViewportCommand::CursorPosition(p) => Some(*p),
+        _ => None,
+    })
+}
+
+/// The pointer wraps to the other side of the screen at an edge it moves towards, on the screen
+/// it is on (screens of different sizes side by side), and a jump is taken out of the hand's move
+/// once the pointer is nearer where it was sent than where it was, on each axis on its own.
+#[test]
+fn a_scrubbed_pointer_wraps_at_the_screen_edge_it_moves_towards() {
+    use crate::widgets::{Jump, WRAP_WAIT, land, screen_of, wrap_target};
+    use egui::{Rect, Vec2, vec2};
+    let screen = Rect::from_min_max(pos2(-40.0, 0.0), pos2(1400.0, 900.0));
+    for (at, dir, want) in [
+        (pos2(1399.0, 300.0), vec2(5.0, 0.0), Some(pos2(-34.0, 300.0))),
+        (pos2(-39.0, 300.0), vec2(-5.0, 0.0), Some(pos2(1394.0, 300.0))),
+        (pos2(-39.0, 300.0), vec2(5.0, 0.0), None),
+        (pos2(700.0, 899.0), vec2(0.0, 3.0), Some(pos2(700.0, 6.0))),
+        (pos2(700.0, 1.0), vec2(2.0, -3.0), Some(pos2(700.0, 894.0))),
+        (pos2(700.0, 300.0), vec2(5.0, 5.0), None),
+        (pos2(700.0, 300.0), vec2(0.0, 0.0), None),
+    ] {
+        assert_eq!(wrap_target(screen, at, dir), want, "at {at:?} moving {dir:?}");
+    }
+    // A 1920 x 1080 screen with a 2560 x 1440 one to its right (at 1920, not 2560) and a
+    // 1280 x 1024 one above, offset: the window (inside at 2000, 100) sees each where it is.
+    let screens = [
+        Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0)),
+        Rect::from_min_size(pos2(1920.0, 0.0), vec2(2560.0, 1440.0)),
+        Rect::from_min_size(pos2(300.0, -1024.0), vec2(1280.0, 1024.0)),
+    ];
+    let inner = Rect::from_min_size(pos2(2000.0, 100.0), vec2(1440.0, 900.0));
+    let window = |r: Rect| Some(r.translate(-inner.min.to_vec2()));
+    assert_eq!(screen_of(&screens, 1.0, inner, pos2(10.0, 10.0)), window(screens[1]));
+    assert_eq!(screen_of(&screens, 1.0, inner, pos2(-100.0, 10.0)), window(screens[0]), "the part of the window on the left screen");
+    assert_eq!(screen_of(&screens, 1.0, inner, pos2(-1500.0, -150.0)), window(screens[2]));
+    assert_eq!(screen_of(&screens, 1.0, inner, pos2(-2500.0, 2000.0)), window(screens[1]), "on none: the window's own");
+    assert_eq!(screen_of(&[], 1.0, inner, pos2(10.0, 10.0)), None, "no screens known: no wrap");
+    let at_right = pos2(4479.0, 300.0) - inner.min.to_vec2();
+    assert_eq!(wrap_target(window(screens[1]).unwrap(), at_right, vec2(5.0, 0.0)), Some(pos2(1926.0 - 2000.0, 200.0)));
+    // Screens of different scales (pixels): a 1x 1920 x 1080 one and a 2x 3840 x 2160 one to its
+    // right. A window on the second, at 2 pixels a point, its inside at (1000, 50) points, sees
+    // that screen from 960 to 2880 points across, 1080 down.
+    let px = [Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0)), Rect::from_min_size(pos2(1920.0, 0.0), vec2(3840.0, 2160.0))];
+    let inner2 = Rect::from_min_size(pos2(1000.0, 50.0), vec2(1440.0, 900.0));
+    let on2 = Rect::from_min_max(pos2(-40.0, -50.0), pos2(1880.0, 1030.0));
+    assert_eq!(screen_of(&px, 2.0, inner2, pos2(100.0, 100.0)), Some(on2));
+    assert_eq!(wrap_target(on2, pos2(1879.0, 100.0), vec2(5.0, 0.0)), Some(pos2(-34.0, 100.0)), "the screen's own left edge");
+    assert_eq!(screen_of(&px, 0.0, inner2, pos2(100.0, 100.0)), None);
+    // (the pointer now, its move, the time) → (the hand's move, the jump landed, still to land)
+    let jump = Jump { from: pos2(1438.0, 300.0), to: pos2(6.0, 300.0), asked: 1.0, gone: false };
+    let gone = Jump { gone: true, ..jump };
+    let none = Vec2::ZERO;
+    for (jump, at, delta, now, want) in [
+        (jump, Some(pos2(16.0, 300.0)), vec2(-1422.0, 0.0), 1.02, (vec2(10.0, 0.0), vec2(-1432.0, 0.0), None)),
+        // An ordinary move, even a quick one, isn't the jump.
+        (jump, Some(pos2(1430.0, 300.0)), vec2(-8.0, 0.0), 1.02, (vec2(-8.0, 0.0), none, Some(jump))),
+        (jump, Some(pos2(938.0, 300.0)), vec2(-500.0, 0.0), 1.02, (vec2(-500.0, 0.0), none, Some(jump))),
+        // Nor is one past the middle, after a jump that never happened, nor no move there.
+        (jump, Some(pos2(700.0, 300.0)), vec2(-40.0, 0.0), 1.2, (vec2(-40.0, 0.0), none, Some(jump))),
+        (jump, Some(pos2(700.0, 300.0)), vec2(0.0, 3.0), 1.2, (vec2(0.0, 3.0), none, Some(jump))),
+        // Out of the window: still waiting; back in where it was sent (egui sees no continuous move): landed.
+        (jump, None, none, 1.02, (none, none, Some(gone))),
+        (gone, Some(pos2(16.0, 300.0)), none, 1.02, (none, vec2(-1432.0, 0.0), None)),
+        (gone, Some(pos2(1430.0, 300.0)), none, 1.02, (none, none, Some(jump))),
+        // A jump that never happened, the pointer out of the window and back in on the side it
+        // was sent to but not where: no landing (a hand's own way back), and from then on only a
+        // move with the jump in it lands it.
+        (gone, Some(pos2(600.0, 300.0)), none, 1.2, (none, none, Some(jump))),
+        (gone, Some(pos2(30.0, 300.0)), none, 1.2, (none, none, Some(jump))),
+        (gone, Some(pos2(6.0, 500.0)), none, 1.2, (none, none, Some(jump))),
+        // Not landed in time: given up, and a move that would have landed it is the hand's.
+        (jump, Some(pos2(1438.0, 302.0)), vec2(0.0, 2.0), 1.0 + WRAP_WAIT, (vec2(0.0, 2.0), none, None)),
+        (jump, Some(pos2(16.0, 300.0)), vec2(-1422.0, 0.0), 1.0 + WRAP_WAIT, (vec2(-1422.0, 0.0), none, None)),
+    ] {
+        assert_eq!(land(Some(jump), at, delta, now), want, "{jump:?}: at {at:?} moved {delta:?} at {now}");
+    }
+    // Up from the bottom edge, never happened; out and back in high on the screen: not the jump,
+    // so no height is taken for it (the speed stays by where the pointer really is).
+    let up = Jump { from: pos2(700.0, 898.0), to: pos2(700.0, 6.0), asked: 1.0, gone: true };
+    let back_in = Jump { gone: false, ..up };
+    assert_eq!(land(Some(up), Some(pos2(700.0, 200.0)), none, 1.2), (none, none, Some(back_in)));
+    // Then the hand moves up to where it was sent: its own move, no landing, no height for it.
+    let (mut at, mut jump) = (pos2(700.0, 200.0), Some(back_in));
+    for k in 1..=24 {
+        let step = vec2(0.0, -8.0);
+        at += step;
+        let (hand, landed, still) = land(jump, Some(at), step, 1.2 + 0.01 * f64::from(k));
+        assert_eq!((hand, landed), (step, none), "the hand's move at {at:?}");
+        jump = still;
+    }
+    assert!(at.distance(up.to) <= crate::widgets::WRAP_NEAR, "ended up next to where it was sent ({at:?})");
+    assert_eq!(land(Some(up), Some(pos2(704.0, 12.0)), none, 1.2), (none, vec2(0.0, -892.0), None), "back where it was sent");
+    let corner = Jump { from: pos2(1438.0, 898.0), to: pos2(6.0, 6.0), asked: 1.0, gone: false };
+    let half = Jump { from: pos2(6.0, 898.0), ..corner };
+    assert_eq!(land(Some(corner), Some(pos2(9.0, 897.0)), vec2(-1429.0, -1.0), 1.02), (vec2(3.0, -1.0), vec2(-1432.0, 0.0), Some(half)));
+    assert_eq!(land(None, Some(pos2(3.0, 2.0)), vec2(3.0, 2.0), 1.0), (vec2(3.0, 2.0), none, None));
+}
+
+/// The screens the app gives (in the main window's points) are kept in pixels, by the main
+/// window's scale; another window's frame doesn't set them with its own.
+#[test]
+fn the_screens_to_wrap_on_are_kept_in_pixels_by_the_main_windows_scale() {
+    use crate::widgets::{screens, set_screens};
+    use egui::{Rect, vec2};
+    let ctx = egui::Context::default();
+    let frame = |viewport: egui::ViewportId, ppp: f32, list: Vec<[f32; 4]>| {
+        let mut raw = egui::RawInput { viewport_id: viewport, ..Default::default() };
+        raw.viewports.insert(viewport, egui::ViewportInfo { native_pixels_per_point: Some(ppp), ..Default::default() });
+        ctx.run_ui(raw, |ui| set_screens(ui.ctx(), &list)).textures_delta.clear();
+    };
+    frame(egui::ViewportId::ROOT, 2.0, vec![[0.0, 0.0, 960.0, 540.0], [960.0, 0.0, 1920.0, 1080.0]]);
+    let px = vec![Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0)), Rect::from_min_size(pos2(1920.0, 0.0), vec2(3840.0, 2160.0))];
+    assert_eq!(screens(&ctx), px);
+    frame(egui::ViewportId::from_hash_of("child"), 1.0, vec![[0.0, 0.0, 960.0, 540.0]]);
+    assert_eq!(screens(&ctx), px, "a child window at another scale leaves them");
+    // The main window's scale changes before the screens are looked up again: the list it has is
+    // still in the old scale's points, and keeps the pixels it was measured in.
+    frame(egui::ViewportId::ROOT, 1.0, vec![[0.0, 0.0, 960.0, 540.0], [960.0, 0.0, 1920.0, 1080.0]]);
+    assert_eq!(screens(&ctx), px, "the same list at a new scale: the same pixels");
+    // Looked up again, at the new scale.
+    frame(egui::ViewportId::ROOT, 1.0, vec![[0.0, 0.0, 1920.0, 1080.0], [1920.0, 0.0, 3840.0, 2160.0]]);
+    assert_eq!(screens(&ctx), px, "the new list, measured at 1 pixel a point");
+    frame(egui::ViewportId::ROOT, 1.0, vec![[0.0, 0.0, 1920.0, 1080.0]]);
+    assert_eq!(screens(&ctx), px[..1], "a screen gone");
+}
+
+/// A jump down to up the screen that the platform never makes, then the hand takes the pointer
+/// out of the window and back in high on the screen (not where it was sent): that isn't the jump,
+/// so the scrub's speed goes by where the pointer really is.
+#[test]
+fn a_failed_jump_then_the_pointer_back_in_elsewhere_is_no_jump() {
+    let (mut u, a, _) = setup();
+    let press = |pressed, pos| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let from = label(&mut u, "X");
+    let bottom = pos2(from.x, u.screen.y - 1.0);
+    screen_frame(&mut u, vec![Event::PointerMoved(from), press(true, from)]);
+    screen_frame(&mut u, vec![Event::PointerMoved(pos2(from.x, (from.y + bottom.y) / 2.0))]);
+    let to = moved_pointer(&screen_frame(&mut u, vec![Event::PointerMoved(bottom)])).expect("a wrap at the bottom edge");
+    // Not moved there; out of the window and back in 30 points below where it was sent.
+    screen_frame(&mut u, vec![Event::PointerGone]);
+    let back = pos2(from.x, to.y + 30.0);
+    screen_frame(&mut u, vec![Event::PointerMoved(back)]);
+    let x0 = geom(&u, a).0;
+    for k in 1..=4 {
+        screen_frame(&mut u, vec![Event::PointerMoved(pos2(back.x + 10.0 * k as f32, back.y))]);
+    }
+    let end = pos2(back.x + 40.0, back.y);
+    screen_frame(&mut u, vec![press(false, end)]);
+    screen_frame(&mut u, vec![]);
+    let (speed, _) = crate::widgets::scrub_speed(f64::from(from.y - back.y));
+    assert_eq!(geom(&u, a).0 - x0, (20.0 * speed).round(), "40 points at the speed of where the pointer is");
+}
+
+/// The same failed jump up from the bottom edge, the pointer back in away from where it was sent,
+/// then moved by the hand right up to there: still no jump, so no height is taken for it.
+#[test]
+fn a_failed_jump_isnt_landed_by_the_hand_moving_to_its_target_after_coming_back() {
+    let (mut u, a, _) = setup();
+    let press = |pressed, pos| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let from = label(&mut u, "X");
+    let bottom = pos2(from.x, u.screen.y - 1.0);
+    screen_frame(&mut u, vec![Event::PointerMoved(from), press(true, from)]);
+    screen_frame(&mut u, vec![Event::PointerMoved(pos2(from.x, (from.y + bottom.y) / 2.0))]);
+    let to = moved_pointer(&screen_frame(&mut u, vec![Event::PointerMoved(bottom)])).expect("a wrap at the bottom edge");
+    screen_frame(&mut u, vec![Event::PointerGone]);
+    let mut at = pos2(from.x, to.y + 60.0);
+    screen_frame(&mut u, vec![Event::PointerMoved(at)]);
+    while at.y > to.y + 4.0 {
+        at.y = (at.y - 8.0).max(to.y + 4.0);
+        screen_frame(&mut u, vec![Event::PointerMoved(at)]);
+    }
+    let x0 = geom(&u, a).0;
+    for k in 1..=4 {
+        screen_frame(&mut u, vec![Event::PointerMoved(pos2(at.x + 10.0 * k as f32, at.y))]);
+    }
+    let end = pos2(at.x + 40.0, at.y);
+    screen_frame(&mut u, vec![press(false, end)]);
+    screen_frame(&mut u, vec![]);
+    let (speed, _) = crate::widgets::scrub_speed(f64::from(from.y - at.y));
+    assert_ne!(speed, 0.25, "not the speed of a pointer wrapped from far below");
+    assert_eq!(geom(&u, a).0 - x0, (20.0 * speed).round(), "40 points at the speed of where the pointer is");
+}
+
+/// On a 2560-point screen to the right of a 1920-point one, a window at its right edge wraps the
+/// scrubbed pointer at that screen's own edges.
+#[test]
+fn a_scrub_wraps_on_the_screen_the_window_is_on() {
+    let (mut u, _, _) = setup();
+    let press = |pressed, pos| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    u.app.monitors = vec![[0.0, 0.0, 1920.0, 1080.0], [1920.0, 0.0, 2560.0, 1440.0]];
+    let origin = pos2(1920.0 + 2560.0 - u.screen.x, 0.0);
+    let from = label(&mut u, "X");
+    screen_frame_at(&mut u, origin, vec![Event::PointerMoved(from), press(true, from)]);
+    let edge = u.screen.x - 1.0;
+    let mut out = None;
+    for x in [from.x + 20.0, edge] {
+        out = Some(screen_frame_at(&mut u, origin, vec![Event::PointerMoved(pos2(x, from.y))]));
+    }
+    assert_eq!(moved_pointer(&out.unwrap()), Some(pos2(1920.0 + 6.0 - origin.x, from.y)), "to the left edge of the same screen");
+    screen_frame_at(&mut u, origin, vec![press(false, pos2(edge, from.y))]);
+}
+
+/// A jump the platform never makes is given up after a while: the scrub goes on by the mouse's own
+/// motion meanwhile, takes no move for the jump, and asks again. A pointer that leaves the window
+/// and comes back where it was sent lands the jump without moving the value by it, and the scrub
+/// can wrap again after.
+#[test]
+fn a_jump_that_does_not_land_or_lands_out_of_sight_keeps_the_scrub_going() {
+    let (mut u, a, _) = setup();
+    let press = |pressed, pos| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let from = label(&mut u, "X");
+    let edge = pos2(u.screen.x - 1.0, from.y);
+    screen_frame(&mut u, vec![Event::PointerMoved(from), press(true, from)]);
+    screen_frame(&mut u, vec![Event::PointerMoved(pos2(from.x + 20.0, from.y))]);
+    let to = moved_pointer(&screen_frame(&mut u, vec![Event::PointerMoved(edge)])).expect("a wrap at the edge");
+    // The pointer stays at the edge: the mouse goes on (raw motion), the value with it.
+    let before = geom(&u, a).0;
+    let mut asked = 0;
+    for _ in 0..40 {
+        let o = screen_frame(&mut u, vec![Event::MouseMoved(egui::vec2(2.0, 0.0)), Event::PointerMoved(edge)]);
+        asked += usize::from(moved_pointer(&o).is_some());
+    }
+    assert_eq!(asked, 1, "asked again once the first jump was given up (40 frames, 2/3 s)");
+    assert_eq!(geom(&u, a).0 - before, 40.0, "80 points of the mouse's own motion");
+    // That jump lands with the pointer out of the window, which it comes back into where it was sent.
+    let before = geom(&u, a).0;
+    screen_frame(&mut u, vec![Event::PointerGone]);
+    screen_frame(&mut u, vec![Event::PointerMoved(pos2(to.x, to.y))]);
+    let moved = geom(&u, a).0 - before;
+    assert!(moved.abs() < 1.0, "the jump doesn't move the value ({moved})");
+    let before = geom(&u, a).0;
+    for k in 1..=2 {
+        screen_frame(&mut u, vec![Event::PointerMoved(pos2(to.x + 10.0 * k as f32, to.y))]);
+    }
+    assert_eq!(geom(&u, a).0 - before, 10.0, "20 points of the hand after it");
+    // And to the edge once more: wraps again.
+    screen_frame(&mut u, vec![Event::PointerMoved(pos2(700.0, to.y))]);
+    assert!(moved_pointer(&screen_frame(&mut u, vec![Event::PointerMoved(edge)])).is_some(), "wraps again");
+    screen_frame(&mut u, vec![press(false, edge)]);
+}
+
+/// A long scrub moves the pointer to the opposite edge of the screen when it reaches one, and the
+/// value goes on from where it was, the jump moving it not at all; the speed by height counts from
+/// where the pointer would be had it not wrapped.
+#[test]
+fn a_scrub_past_the_screen_edge_wraps_the_pointer_and_the_value_goes_on() {
+    let (mut u, a, _) = setup();
+    let press = |pressed, pos| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let x0 = geom(&u, a).0;
+    let from = label(&mut u, "X");
+    let edge = u.screen.x - 1.0;
+    screen_frame(&mut u, vec![Event::PointerMoved(from), press(true, from)]);
+    let mut x = from.x;
+    let mut out = None;
+    while x < edge {
+        x = (x + 20.0).min(edge);
+        let o = screen_frame(&mut u, vec![Event::PointerMoved(pos2(x, from.y))]);
+        assert!(x == edge || moved_pointer(&o).is_none(), "no wrap before the edge (at {x})");
+        out = Some(o);
+    }
+    let to = moved_pointer(&out.unwrap()).expect("the pointer is moved at the screen's right edge");
+    assert_eq!(to, pos2(6.0, from.y), "to the left edge, at the same height");
+    let before = geom(&u, a).0;
+    assert_eq!(before - x0, ((edge - from.x) * 0.5).round() as f64);
+    // The jump lands with ten more points of the hand in it, then ten more.
+    let o = screen_frame(&mut u, vec![Event::PointerMoved(pos2(to.x + 10.0, to.y))]);
+    assert!(moved_pointer(&o).is_none(), "no second wrap as it lands");
+    assert_eq!(geom(&u, a).0 - before, 5.0, "the jump itself doesn't move the value");
+    let end = pos2(to.x + 20.0, to.y);
+    screen_frame(&mut u, vec![Event::PointerMoved(end)]);
+    screen_frame(&mut u, vec![press(false, end)]);
+    screen_frame(&mut u, vec![]);
+    assert_eq!(geom(&u, a).0 - x0, ((edge - from.x + 20.0) * 0.5).round() as f64, "as one scrub of the whole distance");
+    // Down to the bottom edge and over to the top: still far below where it began (1/4), not the
+    // 1x or 2x of where the pointer now is.
+    let x0 = geom(&u, a).0;
+    let bottom = u.screen.y - 1.0;
+    screen_frame(&mut u, vec![Event::PointerMoved(from), press(true, from)]);
+    screen_frame(&mut u, vec![Event::PointerMoved(pos2(from.x, (from.y + bottom) / 2.0))]);
+    let o = screen_frame(&mut u, vec![Event::PointerMoved(pos2(from.x, bottom))]);
+    let to = moved_pointer(&o).expect("the pointer is moved at the screen's bottom edge");
+    assert_eq!(to, pos2(from.x, 6.0));
+    u.app.ui.toast = None;
+    screen_frame(&mut u, vec![Event::PointerMoved(to)]);
+    for k in 1..=4 {
+        screen_frame(&mut u, vec![Event::PointerMoved(pos2(to.x + 10.0 * k as f32, to.y))]);
+    }
+    let end = pos2(to.x + 40.0, to.y);
+    screen_frame(&mut u, vec![Event::PointerMoved(end), press(false, end)]);
+    screen_frame(&mut u, vec![]);
+    assert_eq!(geom(&u, a).0 - x0, 5.0, "40 points at 1/4");
+    assert!(u.app.ui.toast.is_none(), "no change of speed across the jump");
 }
 
 #[test]
@@ -366,11 +691,11 @@ fn scrubbing_the_label_moves_the_value_and_is_one_undo_step() {
     let alt = Modifiers { alt: true, ..Modifiers::NONE };
     // (field, points, modifiers, x after): X starts at 10.
     let rows = [
-        ("X", 25.0, Modifiers::NONE, 35.0),
-        ("X", 10.0, shift, 135.0),
-        ("X", 20.0, alt, 137.0),
-        ("X", -37.0, Modifiers::NONE, 100.0),
-        ("X", -8.0, shift, 20.0),
+        ("X", 24.0, Modifiers::NONE, 22.0),
+        ("X", 10.0, shift, 72.0),
+        ("X", 20.0, alt, 73.0),
+        ("X", -36.0, Modifiers::NONE, 55.0),
+        ("X", -8.0, shift, 15.0),
     ];
     for (name, dx, m, want) in rows {
         let steps = undo_steps(&u);
@@ -379,18 +704,18 @@ fn scrubbing_the_label_moves_the_value_and_is_one_undo_step() {
         assert_eq!(undo_steps(&u), steps + 1, "one undo step for the whole scrub");
     }
     u.app.run("edit.undo", json!({}));
-    assert_eq!(geom(&u, a).0, 100.0, "undo takes back the last scrub alone");
+    assert_eq!(geom(&u, a).0, 55.0, "undo takes back the last scrub alone");
     // A few points aren't a drag yet (a click on the label), then it counts from the press.
     // Alt gives tenths (the field shows them); the fraction stays under a plain scrub.
     let width = |u: &Ui| u.app.session.doc().unwrap().node(a).unwrap().width;
-    scrub(&mut u, "Width", 7.0, alt);
-    assert_eq!(width(&u), 40.7);
+    scrub(&mut u, "Width", 8.0, alt);
+    assert_eq!(width(&u), 40.4);
     scrub(&mut u, "Width", 8.0, Modifiers::NONE);
-    assert_eq!(width(&u), 48.7);
-    // Fractional fields: opacity moves a percent a point, rotation a degree.
-    scrub(&mut u, "Opacity", -30.0, Modifiers::NONE);
+    assert_eq!(width(&u), 44.4);
+    // Fractional fields: opacity moves half a percent a point, rotation half a degree.
+    scrub(&mut u, "Opacity", -60.0, Modifiers::NONE);
     assert_eq!(u.app.session.doc().unwrap().node(a).unwrap().opacity, 0.7);
-    scrub(&mut u, "Rotation", 15.0, Modifiers::NONE);
+    scrub(&mut u, "Rotation", 30.0, Modifiers::NONE);
     let rot = figcraft_geom::rotation_degrees(u.app.session.doc().unwrap().node(a).unwrap().transform);
     assert!((rot.abs() - 15.0).abs() < 1e-6, "rotation {rot}");
     // A press on the label that doesn't move changes nothing.
@@ -442,6 +767,83 @@ fn the_arrow_keys_step_by_the_nudge_amounts_and_fractional_fields_by_their_own()
 }
 
 #[test]
+fn arrow_steps_on_a_fill_opacity_keep_the_field_editing() {
+    // A paint keeps its opacity in single precision and within 0–100%, so the value read back can
+    // differ from the one stepped to; that is not an outside change that ends the edit (#3048).
+    let (mut u, a, _) = setup();
+    u.frame(vec![]);
+    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    // The fill's opacity is below the layer's.
+    let b = nodes
+        .iter()
+        .map(|(_, n)| n)
+        .filter(|n| n.role() == Role::SpinButton && n.label() == Some("Opacity"))
+        .filter_map(|n| n.bounds())
+        .max_by(|a, b| a.y0.total_cmp(&b.y0))
+        .expect("the fill's opacity field");
+    click(&mut u, pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32));
+    let shift = Modifiers { shift: true, ..Modifiers::NONE };
+    let fill = |u: &Ui| u.app.session.doc().unwrap().node(a).unwrap().fills[0].opacity;
+    // Up at 100% and Down at 0% stay at the limit, and the next step goes from the limit, not from
+    // past it.
+    let (up, down) = (Key::ArrowUp, Key::ArrowDown);
+    let mut steps = vec![(up, 1.0), (down, 0.9)];
+    steps.extend((0..=8u8).rev().map(|tenths| (down, f32::from(tenths) / 10.0)));
+    steps.extend([(down, 0.0), (up, 0.1)]);
+    for (k, want) in steps {
+        key(&mut u, k, shift);
+        assert!((fill(&u) - want).abs() < 1e-6, "fill opacity {} (wanted {want} after {k:?})", fill(&u));
+        assert!(u.ctx.text_edit_focused(), "the opacity field keeps the keyboard after {k:?} to {want}");
+    }
+    assert!(geom(&u, a).1 == 20.0, "the layer did not move");
+}
+
+#[test]
+fn an_outside_change_right_after_an_arrow_step_ends_the_edit() {
+    let (mut u, a, _) = setup();
+    let (h_pos, _) = field(&mut u, "Height");
+    click(&mut u, h_pos);
+    let up = |pressed| Event::Key { key: Key::ArrowUp, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    u.frame(vec![up(true), up(false)]);
+    assert_eq!(geom(&u, a).3, 31.0, "the step applied");
+    // Before the field sees the stepped value back, the height changes elsewhere.
+    u.app.session.execute("node.set", &json!({"id": a, "props": {"height": 75.0}})).unwrap();
+    u.frame(vec![]);
+    let h_editing = u.ctx.data(|d| d.get_temp::<String>(Id::unique("lay_h").with("editing")));
+    assert_eq!(h_editing, None, "the draft of the stepped height is dropped");
+    assert_eq!(field(&mut u, "Height").1, "75", "the field shows the height set elsewhere");
+}
+
+#[test]
+fn an_outside_change_a_step_could_explain_is_shown_and_not_overwritten() {
+    let (mut u, a, _) = setup();
+    let (h_pos, _) = field(&mut u, "Height");
+    click(&mut u, h_pos);
+    let up = |pressed| Event::Key { key: Key::ArrowUp, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    u.frame(vec![up(true), up(false)]);
+    // Between the height before the step (30) and after it (31): a clamp could have left it there.
+    u.app.session.execute("node.set", &json!({"id": a, "props": {"height": 30.5}})).unwrap();
+    u.frame(vec![]);
+    let h_editing = u.ctx.data(|d| d.get_temp::<String>(Id::unique("lay_h").with("editing")));
+    assert_eq!(h_editing.as_deref(), Some("30.5"), "the field's draft is the height set elsewhere, not the stepped one");
+    key(&mut u, Key::Enter, Modifiers::NONE);
+    assert_eq!(geom(&u, a).3, 30.5, "committing the field leaves the height set elsewhere");
+}
+
+#[test]
+fn a_small_outside_change_to_a_large_value_ends_the_edit() {
+    let (mut u, a, _) = setup();
+    u.app.session.execute("node.set", &json!({"id": a, "props": {"height": 1e9}})).unwrap();
+    let (h_pos, _) = field(&mut u, "Height");
+    click(&mut u, h_pos);
+    assert!(u.ctx.text_edit_focused(), "the Height field is editing");
+    u.app.session.execute("node.set", &json!({"id": a, "props": {"height": 1e9 + 100.0}})).unwrap();
+    u.frame(vec![]);
+    let h_editing = u.ctx.data(|d| d.get_temp::<String>(Id::unique("lay_h").with("editing")));
+    assert_eq!(h_editing, None, "the draft of the old height is dropped, so it can't overwrite the new one");
+}
+
+#[test]
 fn the_rotation_field_shows_and_sets_the_rotation_on_the_page() {
     let mut s = Session::new();
     let f = id(s.execute("frame.create", &json!({"x": 0, "y": 100, "width": 400, "height": 400})).unwrap());
@@ -470,7 +872,7 @@ fn the_rotation_field_shows_and_sets_the_rotation_on_the_page() {
     assert_eq!(field(&mut u, "Rotation").1, "18°");
     // Scrubbing is one undo step.
     let steps = undo_steps(&u);
-    scrub(&mut u, "Rotation", 15.0, Modifiers::NONE);
+    scrub(&mut u, "Rotation", 30.0, Modifiers::NONE);
     assert!((page(&u, r) - 33.0).abs() < 1e-6, "{}", page(&u, r));
     assert_eq!(undo_steps(&u), steps + 1);
     // Mixed: layers in differently turned parents agree when their page angles do.
@@ -512,6 +914,10 @@ fn arithmetic_commits_tab_moves_on_and_escape_restores() {
         ("X", "*2", (60.0, 20.0, 40.0, 30.0)),
         ("X", "+15", (75.0, 20.0, 40.0, 30.0)),
         ("X", "/3", (25.0, 20.0, 40.0, 30.0)),
+        ("Width", "x2", (25.0, 20.0, 80.0, 30.0)),
+        ("Width", "×0.5", (25.0, 20.0, 40.0, 30.0)),
+        ("Width", "x", (25.0, 20.0, 40.0, 30.0)),
+        ("Width", "xx2", (25.0, 20.0, 40.0, 30.0)),
         ("Y", "-8", (25.0, -8.0, 40.0, 30.0)),
         ("Width", "50%", (25.0, -8.0, 20.0, 30.0)),
         ("Height", "30px + 12", (25.0, -8.0, 20.0, 42.0)),
@@ -554,6 +960,14 @@ fn arithmetic_commits_tab_moves_on_and_escape_restores() {
     // With the keyboard on a field and nothing typed, the arrows step it.
     key(&mut u, Key::ArrowUp, Modifiers::NONE);
     assert_eq!(geom(&u, a).0, 78.0);
+    // An editor opened from the keyboard is the same one Tab stop in both directions.
+    for (first, mods) in [("X", Modifiers::NONE), ("Y", Modifiers::SHIFT)] {
+        assert_eq!(focused_name(&u.ctx), first);
+        key(&mut u, Key::Enter, Modifiers::NONE);
+        assert!(u.ctx.text_edit_focused(), "Enter opens the editor of {first}");
+        key(&mut u, Key::Tab, mods);
+        assert_eq!(focused_name(&u.ctx), if first == "X" { "Y" } else { "X" }, "one Tab from the editor of {first}");
+    }
 }
 
 /// Answers a Save as dialog with `path`, once, and counts the dialogs asked for.
@@ -598,6 +1012,7 @@ fn the_save_shortcut_saves_from_a_field_with_what_was_typed() {
         for _ in 0..3 {
             u.frame(vec![]);
         }
+        crate::control_async::finish_saves(&mut u.app);
         assert_eq!(geom(&u, a).0, x, "{shortcut}: what was typed is committed");
         assert!(!crate::a11y::field_focused(&u.ctx), "{shortcut}: the field let go");
         assert!(!u.app.session.ds().unwrap().is_dirty(), "{shortcut}: saved");
@@ -619,7 +1034,10 @@ fn mixed_values_take_edits_relative_to_each_layer() {
     let rows = [
         ("X", "+10", (20.0, 20.0, 40.0, 30.0), (110.0, 50.0, 20.0, 20.0)),
         ("Width", "*2", (20.0, 20.0, 80.0, 30.0), (110.0, 50.0, 40.0, 20.0)),
-        ("Width", "/4", (20.0, 20.0, 20.0, 30.0), (110.0, 50.0, 10.0, 20.0)),
+        ("Width", "x1.5", (20.0, 20.0, 120.0, 30.0), (110.0, 50.0, 60.0, 20.0)),
+        ("Width", "xx2", (20.0, 20.0, 120.0, 30.0), (110.0, 50.0, 60.0, 20.0)),
+        ("Width", "x", (20.0, 20.0, 120.0, 30.0), (110.0, 50.0, 60.0, 20.0)),
+        ("Width", "/6", (20.0, 20.0, 20.0, 30.0), (110.0, 50.0, 10.0, 20.0)),
         ("Height", "50%", (20.0, 20.0, 20.0, 15.0), (110.0, 50.0, 10.0, 10.0)),
         ("Y", "+ (2*3)", (20.0, 26.0, 20.0, 15.0), (110.0, 56.0, 10.0, 10.0)),
         ("Y", "/0", (20.0, 26.0, 20.0, 15.0), (110.0, 56.0, 10.0, 10.0)),
@@ -648,6 +1066,104 @@ fn mixed_values_take_edits_relative_to_each_layer() {
     assert_eq!(field(&mut u, "X").1, "64");
 }
 
+/// Scrubbing a field showing Mixed moves each layer by the scrubbed amount from its own value, at
+/// the rates of a single value's scrub, live, in one undo step when let go.
+#[test]
+fn scrubbing_a_mixed_field_moves_each_layer_from_its_own_value() {
+    let (mut u, a, b) = setup();
+    u.app.run("select.set", json!({"ids": [a, b]}));
+    assert_eq!(field(&mut u, "X").1, "Mixed");
+    let shift = Modifiers { shift: true, ..Modifiers::NONE };
+    let alt = Modifiers { alt: true, ..Modifiers::NONE };
+    // (points, modifiers, how far each layer moves): half a pixel a point, Shift ×10, Alt ×0.1.
+    for (dx, m, by) in [(24.0, Modifiers::NONE, 12.0), (-8.0, shift, -40.0), (20.0, alt, 1.0)] {
+        let (xa, xb) = (geom(&u, a).0, geom(&u, b).0);
+        let steps = undo_steps(&u);
+        scrub(&mut u, "X", dx, m);
+        let (na, nb) = (geom(&u, a).0, geom(&u, b).0);
+        assert!((na - xa - by).abs() < 1e-9 && (nb - xb - by).abs() < 1e-9, "{dx} points with {m:?}: A {xa} → {na}, B {xb} → {nb}");
+        assert_eq!(undo_steps(&u), steps + 1, "one undo step for the whole scrub");
+        assert_eq!(field(&mut u, "X").1, "Mixed");
+    }
+    // Live: the layers follow the pointer while the button is down, each from its own X.
+    let (xa, xb) = (geom(&u, a).0, geom(&u, b).0);
+    let from = label(&mut u, "X");
+    let m = Modifiers::NONE;
+    let press = |pressed, pos| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: m };
+    u.frame_with(vec![Event::PointerMoved(from), press(true, from)], m);
+    for k in 1..=10 {
+        u.frame_with(vec![Event::PointerMoved(pos2(from.x + 2.0 * k as f32, from.y))], m);
+    }
+    assert_eq!((geom(&u, a).0, geom(&u, b).0), (xa + 10.0, xb + 10.0), "twenty points move both by ten while still held");
+    let to = pos2(from.x + 20.0, from.y);
+    u.frame_with(vec![Event::PointerMoved(to), press(false, to)], m);
+    u.frame(vec![]);
+    assert_eq!((geom(&u, a).0, geom(&u, b).0), (xa + 10.0, xb + 10.0));
+    // One undo takes the scrub back from both layers.
+    u.app.run("edit.undo", json!({}));
+    assert_eq!((geom(&u, a).0, geom(&u, b).0), (xa, xb));
+    // Width too, from each layer's own: A is 40 wide, B 20.
+    let (wa, wb) = (geom(&u, a).2, geom(&u, b).2);
+    scrub(&mut u, "Width", 16.0, Modifiers::NONE);
+    assert_eq!((geom(&u, a).2, geom(&u, b).2), (wa + 8.0, wb + 8.0));
+}
+
+/// A scrub of a Mixed field that ends where it began, or only moved up or down, changes nothing:
+/// a rectangle's unequal corners stay as they were, and there is no undo step.
+#[test]
+fn a_mixed_scrub_with_no_distance_changes_nothing() {
+    let (mut u, a, b) = setup();
+    let radii = json!({"topLeftRadius": 0, "topRightRadius": 60, "bottomRightRadius": 20, "bottomLeftRadius": 43});
+    u.app.run("node.set", json!({"ids": [a], "props": radii}));
+    u.app.run("node.set", json!({"ids": [b], "props": {"cornerRadius": 8}}));
+    u.app.run("select.set", json!({"ids": [a, b]}));
+    assert_eq!(field(&mut u, "Corner radius").1, "Mixed");
+    let corners = |u: &Ui| {
+        let doc = u.app.session.doc().unwrap();
+        (doc.node(a).unwrap().corners.radii, doc.node(b).unwrap().corners.radii)
+    };
+    let before = (corners(&u), undo_steps(&u));
+    let from = label(&mut u, "Corner radius");
+    let m = Modifiers::NONE;
+    let press = |pressed, pos| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: m };
+    // Out and back to where it began.
+    u.frame_with(vec![Event::PointerMoved(from), press(true, from)], m);
+    for x in [5.0, 10.0, 20.0, 10.0, 5.0, 0.0] {
+        u.frame_with(vec![Event::PointerMoved(pos2(from.x + x, from.y))], m);
+    }
+    assert_eq!(corners(&u), before.0, "back where it began, the corners are as they were while still held");
+    u.frame_with(vec![press(false, from)], m);
+    u.frame(vec![]);
+    assert_eq!((corners(&u), undo_steps(&u)), before, "out and back");
+    // Only up and down.
+    u.frame_with(vec![Event::PointerMoved(from), press(true, from)], m);
+    for y in [10.0, 20.0, 30.0] {
+        u.frame_with(vec![Event::PointerMoved(pos2(from.x, from.y + y))], m);
+    }
+    let to = pos2(from.x, from.y + 30.0);
+    u.frame_with(vec![press(false, to)], m);
+    u.frame(vec![]);
+    assert_eq!((corners(&u), undo_steps(&u)), before, "only down");
+}
+
+/// A Mixed opacity scrub moves each layer from its own opacity, fraction and all, not from the
+/// whole percent the field would show for it.
+#[test]
+fn a_mixed_opacity_scrub_keeps_each_layers_fraction() {
+    let (mut u, a, b) = setup();
+    u.app.run("node.set", json!({"ids": [a], "props": {"opacity": 0.404}}));
+    u.app.run("node.set", json!({"ids": [b], "props": {"opacity": 0.706}}));
+    u.app.run("select.set", json!({"ids": [a, b]}));
+    assert_eq!(field(&mut u, "Opacity").1, "Mixed");
+    let steps = undo_steps(&u);
+    // Twenty points: ten percent.
+    scrub(&mut u, "Opacity", 20.0, Modifiers::NONE);
+    let doc = u.app.session.doc().unwrap();
+    let (oa, ob) = (f64::from(doc.node(a).unwrap().opacity), f64::from(doc.node(b).unwrap().opacity));
+    assert!((oa - 0.504).abs() < 1e-6 && (ob - 0.806).abs() < 1e-6, "A 40.4% → {oa}, B 70.6% → {ob}");
+    assert_eq!(undo_steps(&u), steps + 1);
+}
+
 /// The middle of the label (what scrubs) of the field with id `id`, as last painted.
 fn lead(u: &Ui, id: Id) -> Pos2 {
     u.ctx.read_response(id.with("lead")).unwrap_or_else(|| panic!("no field {id:?}")).rect.center()
@@ -669,7 +1185,7 @@ fn scrubbing_colour_picker_fields_is_live_and_one_undo_step() {
     let steps = undo_steps(&u);
     let from = lead(&u, Id::unique(("cp_f", "r")));
     drag(&mut u, from, -20.0, Modifiers::NONE);
-    assert_eq!((rgba(&u)[0], undo_steps(&u)), (r0 - 20, steps + 1), "R");
+    assert_eq!((rgba(&u)[0], undo_steps(&u)), (r0 - 10, steps + 1), "R");
     // Committing adds a recent colour row and can lift the anchored picker. Settle its layout.
     for _ in 0..3 {
         u.frame(vec![]);
@@ -783,7 +1299,7 @@ fn scrubbing_a_prototype_delay_sets_it_once_when_let_go() {
         figcraft_doc::proto::Trigger::AfterDelay { ms } => ms,
         _ => panic!("still after a delay"),
     };
-    assert_eq!((ms, undo_steps(&u)), (800, steps + 1));
+    assert_eq!((ms, undo_steps(&u)), (650, steps + 1));
 }
 
 /// Asserts scrubbing the scale panel's width scales the layer live in one undo step.
@@ -796,7 +1312,7 @@ fn scrubbing_the_scale_panel_width_scales_live_in_one_undo_step() {
     let from = lead(&u, Id::unique("scale_w"));
     drag(&mut u, from, 20.0, Modifiers::NONE);
     let (_, _, w, h) = geom(&u, a);
-    assert_eq!((w, h, undo_steps(&u)), (60.0, 45.0, steps + 1), "40×30 scaled to a width of 60");
+    assert_eq!((w, h, undo_steps(&u)), (50.0, 37.5, steps + 1), "40×30 scaled to a width of 50");
 }
 
 /// A 100 x 100 rectangle at the origin, selected, in a Ui with the Move tool.
@@ -1043,7 +1559,7 @@ fn the_intensity_label_fits_whole_beside_its_value() {
         let width = |s: &str| ui.painter().layout_no_wrap(s.to_string(), crate::theme::regular(11.0), egui::Color32::WHITE).size().x;
         let mut english = 0.0;
         for lang in i18n::languages() {
-            let label = lang.ui.iter().find(|(k, _)| *k == "Intensity").map_or("Intensity", |(_, t)| match t {
+            let label = lang.ui().iter().find(|(k, _)| *k == "Intensity").map_or("Intensity", |(_, t)| match t {
                 Text::Plain(s) | Text::Plural(Forms { other: s, .. }) => s,
             });
             // The test's context has only egui's own font: a label it can't draw (Vietnamese
@@ -1251,6 +1767,7 @@ fn a_deferred_field_save_keeps_its_document_when_the_next_input_switches_tabs() 
         for _ in 0..3 {
             u.frame(vec![]);
         }
+        crate::control_async::finish_saves(&mut u.app);
         assert_eq!(u.app.session.ds().unwrap().uid, other_uid, "saving A restores the front tab B");
         assert!(u.app.session.ds().unwrap().is_dirty(), "B was not saved");
         assert_eq!(std::fs::read(&other).unwrap(), other_bytes, "B's file was not overwritten");
@@ -1350,43 +1867,37 @@ fn a_deferred_field_save_does_not_retarget_a_closed_moved_or_foreign_owner() {
 }
 
 /// A save prepared for A must not force its cached X editor into B when routing changes the
-/// presented document before the fields draw, even though both panels use the same widget ID.
+/// presented document before the fields draw, even though both panels use the same widget ID. The
+/// control channel is the route that presents B in the save's pass: a click on B's tab cannot, as
+/// the runtime ends a pass at a pointer press and the click lands in the next one.
 #[test]
 fn a_prepared_field_save_cannot_commit_into_a_same_pass_replacement_document() {
-    for route in ["control", "tab"] {
-        for save_as in [false, true] {
-            for discard in [false, true] {
-                prepared_save_cannot_enter_a_replacement(route, save_as, discard);
-            }
+    for save_as in [false, true] {
+        for discard in [false, true] {
+            prepared_save_cannot_enter_a_replacement(save_as, discard);
         }
     }
 }
 
-/// The save shortcut's key events (and, routing by tab, a click on the tab at `tab_at`), with the modifiers held.
-fn save_events(route: &str, save_as: bool, tab_at: egui::Pos2) -> (Vec<Event>, Modifiers) {
+/// The save shortcut's key events, with the modifiers held.
+fn save_events(save_as: bool) -> (Vec<Event>, Modifiers) {
     let mut modifiers = if cfg!(target_os = "macos") { Modifiers::COMMAND } else { Modifiers::COMMAND.plus(Modifiers::CTRL) };
     if save_as {
         modifiers = modifiers.plus(Modifiers::SHIFT);
     }
-    let mut events = vec![
+    let events = vec![
         Event::Key { key: Key::S, physical_key: Some(Key::S), pressed: true, repeat: false, modifiers },
         Event::Key { key: Key::S, physical_key: Some(Key::S), pressed: false, repeat: false, modifiers },
     ];
-    if route == "tab" {
-        events.push(Event::PointerMoved(tab_at));
-        for pressed in [true, false] {
-            events.push(Event::PointerButton { pos: tab_at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
-        }
-    }
     (events, modifiers)
 }
 
-/// One route/save-as/discard combination of the same-pass replacement test: a save prepared for A
-/// must not commit A's cached X editor into B when routing presents B before the fields draw,
-/// even though both panels use the same widget ID.
-fn prepared_save_cannot_enter_a_replacement(route: &str, save_as: bool, discard: bool) {
+/// One save-as/discard combination of the same-pass replacement test: a save prepared for A must
+/// not commit A's cached X editor into B when routing presents B before the fields draw, even
+/// though both panels use the same widget ID.
+fn prepared_save_cannot_enter_a_replacement(save_as: bool, discard: bool) {
     let (mut u, a, _) = setup();
-    let dir = std::env::temp_dir().join(format!("figcraft-field-save-owner-{}-{route}-{save_as}-{discard}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("figcraft-field-save-owner-{}-{save_as}-{discard}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let (path, other, copy) = (dir.join("a.figcraft"), dir.join("b.figcraft"), dir.join("copy.figcraft"));
     u.app.session.execute("file.saveAs", &json!({"path": path.to_string_lossy()})).unwrap();
@@ -1399,7 +1910,6 @@ fn prepared_save_cannot_enter_a_replacement(route: &str, save_as: bool, discard:
     u.app.session.execute("select.set", &json!({"ids": [b]})).unwrap();
     let other_index = u.app.session.active;
     let other_uid = u.app.session.ds().unwrap().uid;
-    let other_name = u.app.session.doc().unwrap().name.clone();
     let other_model = u.app.session.ds().unwrap().doc.clone();
     let before_switch_revision = u.app.session.ds().unwrap().revision;
     let other_history = u.app.session.undo_depth();
@@ -1414,15 +1924,7 @@ fn prepared_save_cannot_enter_a_replacement(route: &str, save_as: bool, discard:
     assert_eq!(other_revision, before_switch_revision + 1, "the setup switch advances only B's command revision");
     let asked = std::rc::Rc::new(std::cell::Cell::new(0));
     u.app.services = Box::new(SaveAsPicker { path: Some(copy.clone()), asked: asked.clone() });
-    let output = u.frame_output(vec![]);
-    let nodes = output.platform_output.accesskit_update.unwrap().nodes;
-    let tab = nodes
-        .iter()
-        .map(|(_, node)| node)
-        .find(|node| node.role() == Role::Tab && node.label() == Some(other_name.as_str()))
-        .expect("the actual B tab");
-    let bounds = tab.bounds().unwrap();
-    let tab_at = pos2(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32);
+    u.frame(vec![]);
     let (at, _) = field(&mut u, "X");
     click(&mut u, at);
     assert_eq!(u.ctx.memory(|m| m.focused()), Some(Id::unique("pos_x").with("te")));
@@ -1431,20 +1933,16 @@ fn prepared_save_cannot_enter_a_replacement(route: &str, save_as: bool, discard:
     assert_eq!(u.ctx.data(|d| d.get_temp::<String>(Id::unique("pos_x").with("editing"))), Some("77".into()));
     assert_eq!(geom(&u, a).0, 10.0, "A's raw draft is not committed yet");
     assert_eq!(u.app.session.ds().unwrap().uid, owner, "the save begins with A presented");
-    let reply = if route == "control" {
-        let (reply, rx) = std::sync::mpsc::channel();
-        u.app.control_queue.push(crate::ControlRequest {
-            id: json!("same-pass-switch"),
-            method: "engine.execute".into(),
-            params: json!({"command": "doc.switch", "params": {"index": other_index}, "window": 0}),
-            reply,
-            state: Default::default(),
-        });
-        Some(rx)
-    } else {
-        None
-    };
-    let (events, modifiers) = save_events(route, save_as, tab_at);
+    let (reply, rx) = std::sync::mpsc::channel();
+    u.app.control_queue.push(crate::ControlRequest {
+        roots: None,
+        id: json!("same-pass-switch"),
+        method: "engine.execute".into(),
+        params: json!({"command": "doc.switch", "params": {"index": other_index}, "window": 0}),
+        reply,
+        state: Default::default(),
+    });
+    let (events, modifiers) = save_events(save_as);
     if discard {
         let mut events = events;
         events.insert(0, Event::ModifiersChanged(modifiers));
@@ -1452,13 +1950,11 @@ fn prepared_save_cannot_enter_a_replacement(route: &str, save_as: bool, discard:
     } else {
         u.frame_with(events, modifiers);
     }
-    if let Some(reply) = reply {
-        let reply = reply.try_recv().expect("real control::drain acknowledged doc.switch in this pass");
-        assert!(reply.result.is_ok(), "{:?}", reply.result);
-    }
+    let reply = rx.try_recv().expect("real control::drain acknowledged doc.switch in this pass");
+    assert!(reply.result.is_ok(), "{:?}", reply.result);
     let unchanged = |u: &Ui| {
         assert_eq!(u.app.session.ds().unwrap().uid, other_uid, "the real same-pass route presents B");
-        assert_eq!(geom(u, b), (200.0, 40.0, 30.0, 30.0), "A's draft cannot enter B's field: route={route}, save_as={save_as}, discard={discard}");
+        assert_eq!(geom(u, b), (200.0, 40.0, 30.0, 30.0), "A's draft cannot enter B's field: save_as={save_as}, discard={discard}");
         assert!(std::sync::Arc::ptr_eq(&u.app.session.ds().unwrap().doc, &other_model), "B's model is untouched");
         assert_eq!(u.app.session.ds().unwrap().revision, other_revision);
         assert_eq!(u.app.session.undo_depth(), other_history, "B's undo/redo history is unchanged");
@@ -1496,6 +1992,7 @@ fn prepared_save_cannot_enter_a_replacement(route: &str, save_as: bool, discard:
     for _ in 0..3 {
         u.frame(vec![]);
     }
+    crate::control_async::finish_saves(&mut u.app);
     assert_eq!(u.app.session.ds().unwrap().uid, other_uid);
     assert_eq!(saved_x(if save_as { &copy } else { &other }, b), 88.0, "a later valid save belongs to B");
     if save_as {
@@ -1644,10 +2141,10 @@ fn the_page_background_opacity_field_sets_the_page_colour_alpha() {
     type_into(&mut u, "Opacity", "50", Key::Enter);
     assert!(near(page_bg(&u).a, 0.5), "{:?}", page_bg(&u));
     assert_eq!(undo_steps(&u), steps + 1, "one undo step for the commit");
-    // No label is drawn, so the field's leading strip scrubs it: a percent a point, live, and one
+    // No label is drawn, so the field's leading strip scrubs it: half a percent a point, live, and one
     // undo step for the whole drag.
     let edge = lead(&u, Id::unique("pagebg_a"));
-    drag(&mut u, edge, -25.0, Modifiers::NONE);
+    drag(&mut u, edge, -50.0, Modifiers::NONE);
     assert!(near(page_bg(&u).a, 0.25), "{:?}", page_bg(&u));
     assert_eq!(undo_steps(&u), steps + 2, "one undo step for the whole scrub");
     u.app.run("edit.undo", json!({}));
@@ -1680,7 +2177,7 @@ fn the_page_background_opacity_field_sets_the_page_colour_alpha() {
 
 /// "You can also hover the input field itself and hold down the modifier key: Mac: ⌥ Option
 /// Windows: Alt" to scrub it (Adjust alignment, rotation, position, and dimensions). Alt is what
-/// makes the drag a scrub there, not the fine rate: a point moves a step, as on the label. Without
+/// makes the drag a scrub there, not the fine rate: a point moves half a step, as on the label. Without
 /// Alt a drag on the field is no click, so it neither edits nor moves anything.
 #[test]
 fn alt_held_over_a_field_scrubs_it() {
@@ -1691,13 +2188,13 @@ fn alt_held_over_a_field_scrubs_it() {
     // a drag only once it has seen Alt; egui assigns a press by the frame before it).
     let alt = Modifiers { alt: true, ..Modifiers::NONE };
     u.frame_with(vec![Event::PointerMoved(at)], alt);
-    drag(&mut u, at, 25.0, alt);
-    assert_eq!(geom(&u, a).0, 35.0, "a step a point: X from 10");
+    drag(&mut u, at, 24.0, alt);
+    assert_eq!(geom(&u, a).0, 22.0, "half a step a point: X from 10");
     assert_eq!(undo_steps(&u), steps + 1, "one undo step for the whole scrub");
-    assert_eq!(field(&mut u, "X").1, "35", "the field shows it and isn't editing");
+    assert_eq!(field(&mut u, "X").1, "22", "the field shows it and isn't editing");
     let (at, _) = field(&mut u, "X");
     drag(&mut u, at, 25.0, Modifiers::NONE);
-    assert_eq!(geom(&u, a).0, 35.0, "without Alt the field doesn't scrub");
+    assert_eq!(geom(&u, a).0, 22.0, "without Alt the field doesn't scrub");
     assert_eq!(undo_steps(&u), steps + 1);
     // Alt let go before the button still ends the scrub with its undo step.
     let (at, _) = field(&mut u, "X");
@@ -1710,7 +2207,7 @@ fn alt_held_over_a_field_scrubs_it() {
     let to = pos2(at.x + 20.0, at.y);
     u.frame_with(vec![Event::PointerMoved(to), press(false, Modifiers::NONE, to)], Modifiers::NONE);
     u.frame(vec![]);
-    assert_eq!(geom(&u, a).0, 55.0, "twenty more");
+    assert_eq!(geom(&u, a).0, 32.0, "ten more");
     assert_eq!(undo_steps(&u), steps + 2, "committed when the button went up, without Alt");
     // Without Alt the field doesn't take the drag at all (a touch swipe over it is the panel's to
     // scroll): the press is a click of the field's, not a drag.
@@ -1722,7 +2219,7 @@ fn alt_held_over_a_field_scrubs_it() {
     assert!(!u.ctx.is_being_dragged(field_id), "a plain press on the field isn't a drag of the field's");
     u.frame_with(vec![Event::PointerMoved(pos2(at.x + 10.0, at.y)), press(false, Modifiers::NONE, pos2(at.x + 10.0, at.y))], Modifiers::NONE);
     u.frame(vec![]);
-    assert_eq!(geom(&u, a).0, 55.0, "nothing scrubbed");
+    assert_eq!(geom(&u, a).0, 32.0, "nothing scrubbed");
     // With Alt held over it, the field does take the drag.
     let (at, _) = field(&mut u, "X");
     u.frame_with(vec![Event::PointerMoved(at)], alt);
@@ -1731,7 +2228,7 @@ fn alt_held_over_a_field_scrubs_it() {
     assert!(u.ctx.is_being_dragged(field_id), "with Alt the drag is the field's");
     u.frame_with(vec![Event::PointerMoved(pos2(at.x + 10.0, at.y)), press(false, alt, pos2(at.x + 10.0, at.y))], alt);
     u.frame(vec![]);
-    assert_eq!(geom(&u, a).0, 65.0, "ten more");
+    assert_eq!(geom(&u, a).0, 37.0, "five more");
 }
 
 #[test]
@@ -1764,4 +2261,122 @@ fn a_boolean_groups_field_shows_the_radius_it_draws() {
     assert_eq!(field(&mut u, "Corner radius").1, "0", "the radius it draws");
     type_into(&mut u, "Corner radius", "+10", Key::Enter);
     assert_eq!(u.app.session.doc().unwrap().node(g).unwrap().corners.radii, [10.0; 4], "0 + 10, not 30 + 10");
+}
+
+#[test]
+fn a_draft_is_dropped_when_the_selection_changes() {
+    let (mut u, _a, b) = setup();
+    let (h_pos, _) = field(&mut u, "Height");
+    click(&mut u, h_pos);
+    u.frame(vec![Event::Text("23".into())]);
+
+    // Deselect (clear selection) while field is in editing state
+    u.app.run("select.clear", json!({}));
+    u.frame(vec![]);
+
+    // Now select b (which has height 20)
+    u.app.run("select.set", json!({"ids": [b]}));
+    u.frame(vec![]);
+
+    // Verify height field does NOT stay stuck in editing state
+    let h_editing = u.ctx.data(|d| d.get_temp::<String>(Id::unique("lay_h").with("editing")));
+    assert_eq!(h_editing, None, "Height field must not be stuck in editing state after deselect and reselect");
+    assert_eq!(field(&mut u, "Height").1, "20", "Height field must show layer b's height");
+}
+
+#[test]
+fn clicking_canvas_while_editing_number_field_commits_value() {
+    let (mut u, a, _) = setup();
+    let (h_pos, _) = field(&mut u, "Height");
+    click(&mut u, h_pos);
+    u.frame(vec![Event::Text("50".into())]);
+
+    // Click on empty canvas (outside the layers and panels)
+    let canvas_click = pos2(500.0, 500.0);
+    click(&mut u, canvas_click);
+
+    let doc = u.app.session.doc().unwrap();
+    assert_eq!(doc.node(a).unwrap().height, 50.0, "Clicking canvas must commit the edited field value");
+}
+
+#[test]
+fn field_draft_is_retained_when_window_loses_focus() {
+    let (mut u, _a, _) = setup();
+    let (h_pos, _) = field(&mut u, "Height");
+    click(&mut u, h_pos);
+    u.frame(vec![Event::Text("55".into())]);
+
+    // Simulate window deactivation (e.g. user switching windows/applications)
+    u.frame_raw(egui::RawInput { focused: false, ..Default::default() });
+
+    // Verify draft is still present
+    let h_editing = u.ctx.data(|d| d.get_temp::<String>(Id::unique("lay_h").with("editing")));
+    assert_eq!(h_editing.as_deref(), Some("55"), "field draft must be retained when window loses focus");
+}
+
+#[test]
+fn selecting_different_layer_in_layers_panel_drops_draft() {
+    let (mut u, a, b) = setup();
+    let (h_pos, _) = field(&mut u, "Height");
+    click(&mut u, h_pos);
+    u.frame(vec![Event::Text("99".into())]);
+
+    // Click layer B in the Layers panel with press and release in the same frame
+    let b_row = u.row_at(b);
+    u.frame(vec![
+        Event::PointerButton { pos: b_row, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+        Event::PointerButton { pos: b_row, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+    ]);
+    u.frame(vec![]);
+
+    // Verify draft was dropped, A was not committed with 99, and B retains its height
+    let doc = u.app.session.doc().unwrap();
+    assert_eq!(doc.node(a).unwrap().height, 30.0, "Layer A must retain its original height and not commit the draft");
+    assert_eq!(doc.node(b).unwrap().height, 20.0, "Layer B must retain its original height");
+    let h_editing = u.ctx.data(|d| d.get_temp::<String>(Id::unique("lay_h").with("editing")));
+    assert_eq!(h_editing, None, "stale draft must not leak into newly selected layer");
+    assert_eq!(field(&mut u, "Height").1, "20", "Height field must show layer b's height");
+}
+
+#[test]
+fn draft_is_dropped_across_empty_selection_transition() {
+    let (mut u, a, _) = setup();
+    let (h_pos, _) = field(&mut u, "Height");
+    click(&mut u, h_pos);
+    u.frame(vec![Event::Text("23".into())]);
+
+    // Clear selection for one frame (Design panel will not render Height during this frame)
+    u.app.session.execute("select.set", &json!({"ids": []})).unwrap();
+    u.frame(vec![]);
+
+    // Update A's height externally while deselected
+    u.app.session.execute("node.set", &json!({"id": a, "props": {"height": 60.0}})).unwrap();
+
+    // Reselect A
+    u.app.session.execute("select.set", &json!({"ids": [a]})).unwrap();
+    u.frame(vec![]);
+
+    // Draft must have been invalidated across the hidden selection transition
+    let h_editing = u.ctx.data(|d| d.get_temp::<String>(Id::unique("lay_h").with("editing")));
+    assert_eq!(h_editing, None, "draft must be invalidated across empty selection transition");
+    assert_eq!(field(&mut u, "Height").1, "60", "Height field must display A's updated height");
+    let doc = u.app.session.doc().unwrap();
+    assert_eq!(doc.node(a).unwrap().height, 60.0, "Layer A height must remain 60");
+}
+
+#[test]
+fn draft_is_dropped_when_layer_value_changes_externally() {
+    let (mut u, a, _) = setup();
+    let (h_pos, _) = field(&mut u, "Height");
+    click(&mut u, h_pos);
+    u.frame(vec![Event::Text("23".into())]);
+
+    // Change A's height externally through node.set while selection remains unchanged
+    u.app.session.execute("node.set", &json!({"id": a, "props": {"height": 75.0}})).unwrap();
+    u.frame(vec![]);
+
+    // Draft must be dropped and field must show the new size 75
+    let h_editing = u.ctx.data(|d| d.get_temp::<String>(Id::unique("lay_h").with("editing")));
+    assert_eq!(h_editing, None, "draft must be dropped when layer size changes");
+    assert_eq!(field(&mut u, "Height").1, "75", "Height field must show the new layer size");
 }

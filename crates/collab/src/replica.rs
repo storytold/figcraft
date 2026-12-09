@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use figcraft_doc::{Document, Node, NodeId, NodeKind};
+use figcraft_doc::{Document, ImageData, Node, NodeId, NodeKind};
 
 use crate::change::{Change, Json, Prop, Target};
 use crate::frac::{self, FIRST_KEY};
@@ -24,7 +24,7 @@ pub struct Replica {
     positions: Positions,
     /// Raw payloads for small, recent image undo steps. This is not synced state. Lazy images
     /// stay in the disk cache instead; cloning a replica only clones persistent-map pointers.
-    assets: imbl::OrdMap<figcraft_assets::AssetRef, std::sync::Arc<Vec<u8>>>,
+    assets: imbl::OrdMap<figcraft_assets::AssetRef, ImageData>,
 }
 
 impl PartialEq for Replica {
@@ -81,21 +81,28 @@ impl Replica {
         replica
     }
 
-    /// Rebuild a replica from a [`snapshot`](Self::snapshot).
-    pub fn from_snapshot(changes: &[Change]) -> Result<Replica, Error> {
-        Self::from_snapshot_leaving_out(changes).map(|(r, _)| r)
+    /// Rebuild a replica from a [`snapshot`](Self::snapshot). It takes the changes, so a large
+    /// file's snapshot isn't copied on the way in (#2041): the few that need it (review settings
+    /// past the limits) are rewritten in place.
+    pub fn from_snapshot(changes: Vec<Change>) -> Result<Replica, Error> {
+        Self::from_snapshot_leaving_out(changes).map(|(r, _, _)| r)
     }
 
     /// [`from_snapshot`](Self::from_snapshot), and how many image entries it left out: a
     /// snapshot saved before the image checks may hold one they refuse, and opens without it.
-    pub(crate) fn from_snapshot_leaving_out(changes: &[Change]) -> Result<(Replica, usize), Error> {
+    /// Review settings past the current limits are clamped to them, not dropped (see
+    /// [`docprops::clamp_snapshot_design_review`]); the last value says whether that happened,
+    /// because a session whose settings had to be clamped can no longer replay its saved batches
+    /// for clients that resume (they hold the value past the limits).
+    pub(crate) fn from_snapshot_leaving_out(mut changes: Vec<Change>) -> Result<(Replica, usize, bool), Error> {
+        let _reading = crate::heap::reading();
         let mut r = Replica { doc: Document::without_pages(""), positions: Positions::new(), assets: imbl::OrdMap::new() };
-        let mut changes = changes.to_vec();
+        let clamped = docprops::clamp_snapshot_design_review(&mut changes);
         let left_out = r.apply_kept(&mut changes, Change::is_image)?;
         if r.doc.pages.is_empty() {
             return Err(Error::Invalid("a snapshot needs a page".into()));
         }
-        Ok((r, left_out))
+        Ok((r, left_out, clamped))
     }
 
     /// Apply `changes` strictly. When they don't apply together — history written under older
@@ -149,6 +156,11 @@ impl Replica {
     }
 
     pub fn asset_payload(&self, asset: &figcraft_assets::AssetRef) -> Option<std::sync::Arc<Vec<u8>>> {
+        self.assets.get(asset).and_then(|image| image.as_in_memory().cloned())
+    }
+
+    /// Immutable lazy backing for an authorized original, cloned without reading it.
+    pub fn asset_image(&self, asset: &figcraft_assets::AssetRef) -> Option<ImageData> {
         self.assets.get(asset).cloned()
     }
 
@@ -202,12 +214,9 @@ impl Replica {
         for image in self.doc.images.values() {
             let reference = image.reference();
             current.insert(reference.clone());
-            if image.asset.is_none() {
-                self.assets.insert(reference, image.bytes.clone());
-            }
+            self.assets.insert(reference, image.clone());
         }
-        let old: Vec<_> =
-            self.assets.iter().filter(|(key, _)| !current.contains(*key)).map(|(key, bytes)| (key.clone(), bytes.len() as u64)).collect();
+        let old: Vec<_> = self.assets.iter().filter(|(key, _)| !current.contains(*key)).map(|(key, bytes)| (key.clone(), bytes.byte_len())).collect();
         let mut held: u64 = old.iter().map(|(_, size)| *size).sum();
         for (key, size) in old {
             if held <= 128 << 20 {
@@ -238,18 +247,9 @@ impl Replica {
         let (mut relist, mut relist_all) = (BTreeSet::new(), false);
         let mut index = docprops::Index::default();
         for c in changes {
-            let new_image = match c {
-                Change::Image(image) => Some(&image.key),
-                Change::Put { entry: crate::Entry::Image(key), .. } => Some(key),
-                _ => None,
-            };
-            if new_image.is_some_and(|key| !self.doc.images.contains_key(key)) && self.doc.images.len() >= 20_000 {
-                if mode == Mode::Strict {
-                    return Err(Error::Invalid("too many images in the document (at most 20000)".into()));
-                }
-                out.skipped += 1;
-                continue;
-            }
+            // While a snapshot is applied, on the web the heap grows in large steps instead of
+            // page by page ([`crate::heap`]); a live batch doesn't reserve anything.
+            crate::heap::keep_ahead();
             match self.apply_one(c, &mut out, &mut index) {
                 Ok(Relist::No) => {}
                 Ok(Relist::Page(p)) => {
@@ -364,15 +364,14 @@ impl Replica {
                 if self.doc.images.get(&image.key).is_some_and(|old| !old.reference().same_content(&data.reference())) {
                     return Err(Error::Invalid("an image key already holds other bytes".into()));
                 }
-                if data.asset.is_some()
-                    && let Some(bytes) = self.assets.get(&image.asset)
+                if data.remote_reference().is_some()
+                    && let Some(bytes) = self.assets.get(&image.asset).and_then(ImageData::as_in_memory)
                 {
-                    data.bytes = bytes.clone();
-                    data.asset = None;
+                    data = ImageData::new(bytes.clone(), data.width, data.height);
                 }
                 self.doc.images.insert(image.key.clone(), data);
                 if let Some(bytes) = &image.bytes {
-                    self.assets.insert(image.asset.clone(), bytes.0.clone());
+                    self.assets.insert(image.asset.clone(), ImageData::new(bytes.0.clone(), image.width, image.height));
                 }
                 Ok(Relist::No)
             }
@@ -380,15 +379,14 @@ impl Replica {
                 let all = docprops::apply_indexed(&mut self.doc, c, index)?;
                 if let Change::Put { entry: crate::Entry::Image(key), .. } = c {
                     if let Some(image) = self.doc.images.get_mut(key)
-                        && let Some(bytes) = self.assets.get(&image.reference())
+                        && image.remote_reference().is_some()
+                        && let Some(bytes) = self.assets.get(&image.reference()).and_then(ImageData::as_in_memory)
                     {
-                        image.bytes = bytes.clone();
-                        image.asset = None;
+                        // Never replace a new resident undo payload with an old archive handle.
+                        *image = ImageData::new(bytes.clone(), image.width, image.height);
                     }
-                    if let Some(image) = self.doc.images.get(key)
-                        && image.asset.is_none()
-                    {
-                        self.assets.insert(image.reference(), image.bytes.clone());
+                    if let Some(image) = self.doc.images.get(key) {
+                        self.assets.insert(image.reference(), image.clone());
                     }
                 }
                 Ok(if all { Relist::All } else { Relist::No })
@@ -412,7 +410,7 @@ impl Replica {
     }
 
     /// The checks a server makes on what a batch touched.
-    fn check(&self, touched: &BTreeSet<NodeId>) -> Result<(), Error> {
+    pub(crate) fn check(&self, touched: &BTreeSet<NodeId>) -> Result<(), Error> {
         if self.doc.pages.is_empty() {
             return Err(Error::Invalid("a file needs at least one page".into()));
         }

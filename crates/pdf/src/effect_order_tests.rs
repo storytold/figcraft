@@ -63,6 +63,43 @@ fn progressive_layer_blur_is_rasterised() {
     assert!(images(&d, f) > plain);
 }
 
+#[test]
+fn a_shader_layer_is_the_renderers_image_with_its_transparency() {
+    // A half-transparent blue rectangle: vector without the shader, the renderer's image with it
+    // (the pixels the PNG export draws), its coverage kept as the image's soft mask.
+    let mut d = Document::new("pdf shader");
+    let p = d.first_page().unwrap();
+    let r = d.create(p, NodeKind::Rectangle, "R", 0.0, 0.0, 100.0, 100.0).unwrap();
+    d.get_mut(r).unwrap().fills = vec![Paint::solid(Color::from_hex("3366CC80").unwrap())];
+    let plain = export_pdf(&d, &[r], &PdfOptions::default()).unwrap();
+    d.get_mut(r).unwrap().effects = vec![Effect { kind: EffectKind::Shader(figcraft_doc::Shader::default()), visible: true }];
+    let shaded = export_pdf(&d, &[r], &PdfOptions::default()).unwrap();
+    assert!(inflated(&plain).contains(FILL), "the plain layer is vector");
+    assert!(!inflated(&shaded).contains(FILL), "the shaded layer isn't drawn as vector too");
+    // The colour image and its soft mask (an image of its own).
+    assert_eq!(count_images(&shaded), count_images(&plain) + 2);
+    assert!(String::from_utf8_lossy(&shaded).contains("/SMask"), "the image keeps the layer's transparency");
+}
+
+#[test]
+fn a_shader_over_a_backdrop_effect_is_one_image_with_the_backdrop_in_it() {
+    // On the canvas the shader recolours the blur or glass in its layer: the PDF holds the pane
+    // as one image (and its soft mask), as many as a shaded pane alone, with no backdrop apart.
+    let images = |back: Option<EffectKind>| {
+        let (mut d, f, pane) = scene(EffectKind::Shader(figcraft_doc::Shader::default()));
+        let n = d.get_mut(pane).unwrap();
+        n.fills = vec![Paint::solid(Color::from_hex("FFFFFF40").unwrap())];
+        if let Some(b) = back {
+            n.effects.insert(0, Effect { kind: b, visible: true });
+        }
+        count_images(&export_pdf(&d, &[f], &PdfOptions::default()).unwrap())
+    };
+    let alone = images(None);
+    for back in [EffectKind::BackgroundBlur(Blur::uniform(8.0)), EffectKind::Glass(figcraft_doc::Glass::default())] {
+        assert_eq!(images(Some(back.clone())), alone, "{back:?}");
+    }
+}
+
 fn count_images(pdf: &[u8]) -> usize {
     String::from_utf8_lossy(pdf).matches("/Subtype/Image").count()
 }

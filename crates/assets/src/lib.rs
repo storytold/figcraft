@@ -161,6 +161,11 @@ pub fn resolve(bytes: &Arc<Vec<u8>>, asset: Option<&AssetRef>) -> Option<Arc<Vec
         return Some(bytes.clone());
     }
     let asset = asset?;
+    resolve_reference(asset)
+}
+
+/// Resolve a network resource for paint without allocating an empty placeholder buffer.
+pub fn resolve_reference(asset: &AssetRef) -> Option<Arc<Vec<u8>>> {
     if BLOCKING.get() { cache::require(asset).ok() } else { cache::display(asset) }
 }
 

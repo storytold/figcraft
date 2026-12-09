@@ -2,7 +2,7 @@
 //! small canvas that unpacks past the floor (tens of millions of values) must stay refused. The dense ones take seconds and gigabytes:
 //! `cargo test -p figcraft-format --release --lib value_budget -- --ignored --test-threads=1`.
 
-use super::kiwi::{Kv, Schema, encode};
+use super::kiwi::{Field, Kv, Schema, Type, encode};
 use super::tests::{Lcg, arr, at, f, g, node, o, s, schema, solid, u, xy};
 use super::{decode_canvas, import};
 
@@ -157,9 +157,37 @@ fn a_canvas_budgeted_at_the_ceiling_opens_whole() {
 /// However far a small canvas inflates, the floor bounds what it may decode.
 #[test]
 fn a_small_canvas_that_unpacks_to_millions_of_values_is_refused() {
-    let n = 30_000_000;
-    let file = one_list_canvas(&Schema::parse("message Message uint[] xs").unwrap(), n, std::iter::repeat_n(0, n as usize));
+    let n = craft_fig::value_budget(0) + 1;
+    let mut sc = schema();
+    let root = sc.find("Message").unwrap();
+    let fields = &mut sc.defs[root].fields;
+    let padding = fields.iter().map(|field| field.value).max().unwrap() + 1;
+    fields.push(Field { name: "padding".into(), ty: Some(Type::Uint), array: true, value: padding });
+    let fixture = o(vec![(
+        "nodeChanges",
+        arr(vec![
+            node(0, None, "DOCUMENT", "Fixture", vec![]),
+            node(1, Some((0, "A")), "CANVAS", "Dense page", vec![]),
+            node(2, Some((1, "A")), "RECTANGLE", "Recovered rectangle", vec![("size", xy(24.0, 24.0))]),
+        ]),
+    )]);
+    let mut message = encode::Writer(encode::message(&sc, root, &fixture).unwrap());
+    assert_eq!(message.0.pop(), Some(0));
+    // Append the ignored list directly so constructing the fixture does not allocate a tree.
+    message.var_uint(padding);
+    message.var_uint(u32::try_from(n).unwrap());
+    message.0.extend(std::iter::repeat_n(0, n));
+    message.0.push(0);
+    let file = craft_fig::encode_canvas(&encode::schema(&sc), &message.0).unwrap();
     assert!(file.len() < 100_000, "{} bytes", file.len());
-    let Err(e) = import(&file, "x") else { panic!("a {} byte canvas holding {n} values opened", file.len()) };
-    assert_eq!(e.to_string(), "not a valid FigCraft file: .fig file: message: too many values");
+    let Err(failure) = super::import_with_budget(&file, "x", false) else { panic!("a {} byte canvas holding {n} values opened", file.len()) };
+    assert_eq!(failure.error.to_string(), "not a valid FigCraft file: .fig file: message: too many values");
+    assert_eq!(failure.retryable, cfg!(target_pointer_width = "64"));
+    if failure.retryable {
+        let recovered = super::import_with_budget(&file, "x", true).expect("retry opens the document");
+        let page = recovered.doc.node(recovered.doc.first_page().expect("the imported page")).unwrap();
+        assert_eq!(page.name, "Dense page");
+        assert!(page.children.iter().any(|id| recovered.doc.node(*id).is_some_and(|node| node.name == "Recovered rectangle")));
+        assert!(!recovered.retryable);
+    }
 }

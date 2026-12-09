@@ -19,7 +19,8 @@
 //! ```
 //!
 //! A plugin can also show a panel ([`show_ui`]): FigCraft draws its controls and calls the plugin
-//! again for each button press or changed value, with [`Input::event`] set. The module stays
+//! again for each button press or changed value, with [`Input::event`] set; with API 10 an image
+//! control with a `name` is pressed like a button (a click, or Enter or Space). The module stays
 //! loaded while the panel is open, so statics keep their values between those calls. Settings
 //! ([`setting`], [`set_setting`]) last from one run to the next.
 //!
@@ -63,6 +64,10 @@ pub struct Input {
     pub event: Option<Event>,
     /// Set when the plugin's widget is inserted or clicked.
     pub widget: Option<Widget>,
+    /// API 7: the time of the call in Unix milliseconds (UTC).
+    pub now_ms: Option<i64>,
+    /// API 7: the user's offset from UTC in minutes east (`-180` for UTC-3) at that time.
+    pub utc_offset_min: Option<i32>,
 }
 
 /// A widget being inserted (no `target`, `field` or `menu`), clicked, edited or given a menu item.
@@ -83,12 +88,12 @@ pub struct Widget {
     pub value: Value,
 }
 
-/// A button pressed or a value changed in the plugin's panel.
+/// A button pressed, a value changed or (API 10) a named image clicked in the plugin's panel.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Event {
     /// The control's name.
     pub control: String,
-    /// A field's new value (null for a button).
+    /// A field's new value (null for a button or an image).
     pub value: Value,
     /// Every field's value, by name.
     pub values: Value,
@@ -119,6 +124,8 @@ impl Input {
                     value: event("value").cloned().unwrap_or(Value::Null),
                 }
             }),
+            now_ms: v.get("nowMs").and_then(Value::as_i64),
+            utc_offset_min: v.get("utcOffsetMin").and_then(Value::as_i64).and_then(|m| i32::try_from(m).ok()),
         })
     }
 
@@ -169,7 +176,8 @@ pub fn notify(message: &str) {
 }
 
 /// Show the plugin's panel, or replace the one showing: `{"title", "controls": [...]}` (see
-/// `docs/plugins.md`). An invalid panel is an error.
+/// `docs/plugins.md`). An invalid panel is an error. With `"api": 10` in the manifest, an image
+/// control with a `name` calls the plugin back with that name as [`Event::control`] when clicked.
 pub fn show_ui(panel: &Value) -> Result<()> {
     let spec = serde_json::to_string(panel).map_err(|e| e.to_string())?;
     if host::ui_show(spec.as_bytes()) == 0 { Ok(()) } else { Err(String::from_utf8_lossy(&host::reply()).into_owned()) }
@@ -213,6 +221,21 @@ pub fn delete_setting(key: &str) {
 /// a bad name, too much data, a second file in one run) is an error.
 pub fn save_file(name: &str, mime: &str, data: &[u8]) -> Result<()> {
     if host::save_file(name.as_bytes(), mime.as_bytes(), data) == 0 { Ok(()) } else { Err(String::from_utf8_lossy(&host::reply()).into_owned()) }
+}
+
+/// Read `url` with `method` (`GET` or `HEAD`): `{status, url, contentType, location?, body |
+/// bodyBase64}` (`body` when it's text). FigCraft makes the request; redirects aren't followed
+/// (`location` says where to). Needs `"api": 9` and the address's host and method in
+/// `permissions.network`. A refusal (another host or method, not HTTPS, too many requests in one
+/// run, a confined session) or a failure (unreachable, over 4 MB) is an error.
+pub fn http_request(method: &str, url: &str) -> Result<Value> {
+    let req = serde_json::to_string(&serde_json::json!({"method": method, "url": url})).map_err(|e| e.to_string())?;
+    let status = host::http_request(req.as_bytes());
+    let reply = String::from_utf8(host::reply()).map_err(|_| "the reply isn't UTF-8".to_string())?;
+    if status != 0 {
+        return Err(reply);
+    }
+    serde_json::from_str(&reply).map_err(|e| e.to_string())
 }
 
 /// The body of `figcraft_run` (use [`entry!`]): read the input, run `f`, hand back its output.
@@ -267,6 +290,7 @@ mod host {
             pub fn setting_delete(key: *const u8, key_len: usize);
             pub fn widget_render(ptr: *const u8, len: usize) -> i32;
             pub fn save_file(name: *const u8, name_len: usize, mime: *const u8, mime_len: usize, data: *const u8, data_len: usize) -> i32;
+            pub fn http_request(ptr: *const u8, len: usize) -> i32;
         }
     }
 
@@ -315,6 +339,9 @@ mod host {
     pub fn save_file(name: &[u8], mime: &[u8], data: &[u8]) -> i32 {
         unsafe { sys::save_file(name.as_ptr(), name.len(), mime.as_ptr(), mime.len(), data.as_ptr(), data.len()) }
     }
+    pub fn http_request(s: &[u8]) -> i32 {
+        unsafe { sys::http_request(s.as_ptr(), s.len()) }
+    }
 }
 
 /// Outside WebAssembly (a plugin's own unit tests) every host call fails.
@@ -351,6 +378,9 @@ mod host {
     pub fn save_file(_name: &[u8], _mime: &[u8], _data: &[u8]) -> i32 {
         1
     }
+    pub fn http_request(_s: &[u8]) -> i32 {
+        1
+    }
 }
 
 #[cfg(test)]
@@ -372,6 +402,11 @@ mod tests {
             .event
             .unwrap_or_default();
         assert_eq!((e.control.as_str(), &e.value, &e.values), ("go", &Value::Null, &json!({"n": 2})));
+        let clicked = Input::parse(r#"{"api":10,"command":"panel","event":{"control":"logo","value":null},"values":{}}"#)
+            .unwrap_or_default()
+            .event
+            .unwrap_or_default();
+        assert_eq!((clicked.control.as_str(), &clicked.value), ("logo", &Value::Null), "a named image clicked");
         assert!(show_ui(&json!({})).is_err() && setting("k").is_none() && set_setting("k", &json!(1)).is_err());
         assert!(render_widget(&json!({})).is_err() && i.widget.is_none());
         assert!(save_file("a.txt", "text/plain", b"x").is_err());

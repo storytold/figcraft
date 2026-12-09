@@ -83,3 +83,10 @@ pub fn restore(s: &mut Session, kept: Option<String>) -> usize {
     let files: Vec<String> = kept.and_then(|k| serde_json::from_str(&k).ok()).unwrap_or_default();
     files.iter().filter(|f| s.execute("file.recover", &json!({"data": f})).is_ok()).count()
 }
+
+/// At start, open the copies the last page kept when this page `opens` them: `take` reads them and
+/// removes them from the storage. A page that doesn't (a host's page, one that only presents)
+/// leaves them in place for the editor page they belong to. Returns how many came back.
+pub fn reopen(s: &mut Session, opens: bool, take: impl FnOnce() -> Option<String>) -> usize {
+    if opens { restore(s, take()) } else { 0 }
+}

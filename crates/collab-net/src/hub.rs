@@ -70,14 +70,16 @@ const BURST: usize = 256;
 
 /// What a connection is for.
 enum Kind {
-    /// In `file`'s session as client `id`, through link `link`.
-    Joined { file: String, id: u32, link: Option<String> },
+    /// In `file`'s session as client `id`, through link `link`; `notices`: its client reads
+    /// [`ServerMsg::LibraryPublished`].
+    Joined { file: String, id: u32, link: Option<String>, notices: bool },
     /// Managing the server's files; `comments`: its client reads comment links.
     Managing { comments: bool },
     /// Using `file`'s team library through link `link` of `access` (revoking it disconnects).
     Library { file: String, access: Access, link: Option<String> },
-    /// Using the plugin directory; `publisher`: with the server's key.
-    Plugins { publisher: bool },
+    /// Using the plugin directory; `publisher`: with the server's key; `reads`: what its client
+    /// reads of an entry (`message::PLUGIN_HOSTS`, `message::PLUGIN_TEAM_LIBRARIES`).
+    Plugins { publisher: bool, reads: message::PluginReads },
     /// Publishing without the key, or managing the file `owns` with its owner token; `comments`:
     /// its client reads comment links.
     Hosting { owns: Option<String>, comments: bool },
@@ -194,7 +196,9 @@ struct Hub<B> {
 impl<B: Backend> Hub<B> {
     fn run(mut self, rx: &Receiver<HubIn>) {
         'run: loop {
-            let due = earliest(self.rooms.values().flat_map(|r| r.throttles.values().map(Throttle::due)));
+            // Presence held back, and whatever the backend does on its own (letting go of a file
+            // everyone left): both come due without anyone connecting.
+            let due = earliest(self.rooms.values().flat_map(|r| r.throttles.values().map(Throttle::due)).chain([self.backend.wake_at()]));
             let first = match due {
                 Some(d) => match rx.recv_timeout(d.saturating_duration_since(Instant::now())) {
                     Ok(m) => Some(m),
@@ -217,6 +221,9 @@ impl<B: Backend> Hub<B> {
                 }
             }
             self.flush_due(Instant::now());
+            if self.backend.wake_at().is_some_and(|t| t <= Instant::now()) {
+                self.backend.wake();
+            }
             self.send_out();
         }
         self.send_out();
@@ -322,12 +329,15 @@ impl<B: Backend> Hub<B> {
                 return self.answer(conn, &ServerMsg::Preview { request, bytes: Some(figcraft_assets::Blob(bytes)), error: None });
             }
             let reply = reads::Reply::new(&c.out, &c.sock);
-            match self.rooms.get(file).and_then(|room| room.server.replica().asset_payload(&known)) {
-                Some(source) => preview(&reply, request, Ok(source)),
-                // Not resident: the disk read (up to the largest image) runs on a reader.
+            let source = self.rooms.get(file).and_then(|room| room.server.asset_image(&known));
+            match source.as_ref().and_then(|image| image.as_in_memory().cloned()) {
+                Some(bytes) => preview(&reply, request, Ok(bytes)),
                 None => {
                     let asked = request.clone();
-                    if !reads::submit(Box::new(move || preview(&reply, asked, figcraft_assets::cache::load(&known)))) {
+                    if !reads::submit(Box::new(move || {
+                        let bytes = source.and_then(|image| image.bytes()).map(Ok).unwrap_or_else(|| figcraft_assets::cache::load(&known));
+                        preview(&reply, asked, bytes);
+                    })) {
                         self.answer(conn, &ServerMsg::Preview { request, bytes: None, error: Some("image preview queue is busy".into()) });
                     }
                 }
@@ -340,22 +350,34 @@ impl<B: Backend> Hub<B> {
             if !c.out.assets {
                 return self.kick(&[conn], "binary assets were not negotiated");
             }
-            let found = self.rooms.get(file).and_then(|room| asset.valid().then_some(room)).and_then(|room| {
-                room.assets.iter().find(|known| known.same_content(asset)).map(|known| (known.clone(), room.server.replica().asset_payload(known)))
-            });
-            let reply = match found {
-                None => original(asset.clone(), Err("this image is not part of the joined file".into())),
-                Some((_, Some(bytes))) => original(asset.clone(), Ok(bytes)),
-                // Not resident: the disk read (up to the largest image) runs on a reader.
-                Some((known, None)) => {
-                    let (to, asked) = (reads::Reply::new(&c.out, &c.sock), asset.clone());
-                    if reads::submit(Box::new(move || to.send(&original(asked, figcraft_assets::cache::load(&known))))) {
-                        return;
-                    }
-                    original(asset.clone(), Err(crate::assets_wire::BUSY.into()))
-                }
+            let known = self
+                .rooms
+                .get(file)
+                .and_then(|room| asset.valid().then_some(room))
+                .and_then(|room| room.assets.iter().find(|known| known.same_content(asset)).cloned());
+            let Some(known) = known else {
+                return self.answer(
+                    conn,
+                    &ServerMsg::Asset { asset: asset.clone(), bytes: None, error: Some("this image is not part of the joined file".into()) },
+                );
             };
-            return self.answer(conn, &reply);
+            let source = self.rooms.get(file).and_then(|room| room.server.asset_image(&known));
+            if let Some(bytes) = source.as_ref().and_then(|image| image.as_in_memory().cloned()) {
+                return self.answer(conn, &ServerMsg::Asset { asset: asset.clone(), bytes: Some(figcraft_assets::Blob(bytes)), error: None });
+            }
+            let reply = reads::Reply::new(&c.out, &c.sock);
+            let asked = asset.clone();
+            if !reads::submit(Box::new(move || {
+                let result = source.and_then(|image| image.bytes()).map(Ok).unwrap_or_else(|| figcraft_assets::cache::load(&known));
+                let (bytes, error) = match result {
+                    Ok(bytes) => (Some(figcraft_assets::Blob(bytes)), None),
+                    Err(error) => (None, Some(error)),
+                };
+                reply.send(&ServerMsg::Asset { asset: asked, bytes, error });
+            })) {
+                self.answer(conn, &ServerMsg::Asset { asset: asset.clone(), bytes: None, error: Some(crate::assets_wire::READ_BUSY.into()) });
+            }
+            return;
         }
         match self.conns.get(&conn).map(|c| &c.kind) {
             Some(Kind::Joined { file, link, .. }) if matches!(msg, ClientMsg::Report { .. }) => {
@@ -400,14 +422,17 @@ impl<B: Backend> Hub<B> {
                 ClientMsg::Library(req) => {
                     let (file, access) = (file.clone(), *access);
                     let reply = self.backend.library(ip, &file, access, req);
+                    if let LibraryReply::Published { version } = reply {
+                        self.library_published(&file, version);
+                    }
                     self.answer(conn, &ServerMsg::Library(Box::new(reply)));
                 }
                 ClientMsg::Ping => self.answer(conn, &ServerMsg::Pong),
                 _ => self.kick(&[conn], "only library requests are spoken on this connection"),
             },
-            Some(Kind::Plugins { publisher }) => match msg {
+            Some(Kind::Plugins { publisher, reads }) => match msg {
                 ClientMsg::Plugins(req) => {
-                    let reply = self.backend.plugins(ip, *publisher, req);
+                    let reply = self.backend.plugins(ip, *publisher, req).for_client(*reads);
                     self.answer(conn, &ServerMsg::Plugins(Box::new(reply)));
                 }
                 ClientMsg::Ping => self.answer(conn, &ServerMsg::Pong),
@@ -439,6 +464,25 @@ impl<B: Backend> Hub<B> {
             let reject = ServerMsg::Reject { batch_id: *batch_id, reason, fixes: Vec::new() };
             return self.queue(file, vec![Outgoing::To(id, reject)]);
         }
+        if let (ClientMsg::Branch(req), Some(n)) = (&msg, bytes)
+            && let Some(room) = self.rooms.get(file)
+            && let Err(reason) = self.backend.room(file, &room.server, n)
+        {
+            let reject = ServerMsg::Branch(Box::new(figcraft_collab::BranchEvent::Rejected { id: req.id().to_string(), reason }));
+            return self.queue(file, vec![Outgoing::To(id, reject)]);
+        }
+        if let (ClientMsg::BranchVersion(req), Some(n)) = (&msg, bytes)
+            && let Some(room) = self.rooms.get(file)
+            && let Err(reason) = self.backend.room(file, &room.server, n)
+        {
+            let ev = figcraft_collab::BranchVersionEvent::Rejected {
+                branch: req.branch().to_string(),
+                id: req.version().to_string(),
+                reason,
+                retry: false,
+            };
+            return self.queue(file, vec![Outgoing::To(id, ServerMsg::BranchVersion(Box::new(ev)))]);
+        }
         let Some(room) = self.rooms.get_mut(file) else { return };
         let outs = room.server.receive(id, msg);
         self.backend.changed(file, &mut room.server);
@@ -450,6 +494,10 @@ impl<B: Backend> Hub<B> {
     }
 
     fn join(&mut self, conn: u64, mut hello: Hello, c: Pending) {
+        if c.out.assets {
+            hello.client_version =
+                hello.client_version.split_whitespace().filter(|word| *word != message::DELTA_SNAPSHOT).collect::<Vec<_>>().join(" ");
+        }
         let admission = match self.backend.admit(&hello.file, &hello.token) {
             Ok(a) => a,
             Err(why) => return refuse(&c.out, &why),
@@ -459,6 +507,7 @@ impl<B: Backend> Hub<B> {
             return refuse(&c.out, BARRED);
         }
         let hosting = reads_hosting(&hello.client_version);
+        let notices = message::reads_library_notices(&hello.client_version);
         let packed = message::reads_packed(&hello.client_version);
         // The backend checked the secret: the sessions don't keep it.
         hello.token.clear();
@@ -518,7 +567,7 @@ impl<B: Backend> Hub<B> {
                 let _ = c.admitted.try_send(());
                 self.conns.insert(
                     conn,
-                    Conn { out: c.out, sock: c.sock, kind: Kind::Joined { file: file.clone(), id, link: admission.link }, ip: c.ip, packed },
+                    Conn { out: c.out, sock: c.sock, kind: Kind::Joined { file: file.clone(), id, link: admission.link, notices }, ip: c.ip, packed },
                 );
                 self.queue(&file, more);
             }
@@ -563,6 +612,36 @@ impl<B: Backend> Hub<B> {
         }
     }
 
+    /// `file`'s team library is now at `version`: everyone in an open file that enables it, whose
+    /// client reads the notice, is told at once (the others find out at their next check). A
+    /// library is matched by the file its link names; the notice names it by the id the document
+    /// gives it.
+    fn library_published(&mut self, file: &str, version: u64) {
+        let mut outs = Vec::new();
+        for (open, room) in &self.rooms {
+            let ids: Vec<&str> = room
+                .server
+                .document()
+                .libraries
+                .enabled
+                .iter()
+                .filter(|l| crate::Invite::parse_library(&l.path).is_ok_and(|(i, _)| i.file == file))
+                .map(|l| l.id.as_str())
+                .collect();
+            if ids.is_empty() {
+                continue;
+            }
+            let reads = |conn: &u64| self.conns.get(conn).is_some_and(|c| matches!(&c.kind, Kind::Joined { notices: true, .. }));
+            for (&id, _) in room.ids.iter().filter(|(_, conn)| reads(conn)) {
+                for library in &ids {
+                    let notice = ServerMsg::LibraryPublished { library: (*library).to_string(), version };
+                    outs.push((open.clone(), Outgoing::To(id, notice)));
+                }
+            }
+        }
+        self.outbox.extend(outs);
+    }
+
     /// Take in connection `c` as `kind` and send it `first`.
     fn take_in(&mut self, conn: u64, c: Pending, kind: Kind, first: &ServerMsg) {
         let _ = c.admitted.try_send(());
@@ -603,7 +682,9 @@ impl<B: Backend> Hub<B> {
         if publisher && let Err(why) = self.backend.manage(&o.key) {
             return refuse(&c.out, &why);
         }
-        self.take_in(conn, c, Kind::Plugins { publisher }, &ServerMsg::Plugins(Box::new(PluginReply::Ready { publisher })));
+        let reads = message::plugin_reads(&o.client_version);
+        let ready = PluginReply::Ready { publisher }.for_client(reads);
+        self.take_in(conn, c, Kind::Plugins { publisher, reads }, &ServerMsg::Plugins(Box::new(ready)));
     }
 
     /// An open hosting connection: what the server says about its hosting, then publishing (when
@@ -876,10 +957,6 @@ impl<B: Backend> Hub<B> {
     }
 }
 
-/// Queue `b` for connection `conn`: false when it must be dropped (it can't keep up, or it is
-/// gone). When the server's budget for queued bytes is used up, the connection holding the most
-/// queued bytes is shed (added to `shed`) to make room, unless that is `conn` itself: whoever
-/// hogs the budget goes, not the next client that happens to need a little of it.
 /// Make (or, with no source, refuse) the preview `request` asks for and send it through `reply`.
 /// Runs on the hub thread for a resident source, on a reader after a disk read.
 fn preview(reply: &reads::Reply, request: figcraft_assets::preview::Request, source: Result<Arc<Vec<u8>>, String>) {
@@ -907,15 +984,10 @@ fn preview(reply: &reads::Reply, request: figcraft_assets::preview::Request, sou
     reply.send(&ServerMsg::Preview { request, bytes: None, error: Some(error) });
 }
 
-/// The answer to a request for an original image.
-fn original(asset: figcraft_assets::AssetRef, bytes: Result<Arc<Vec<u8>>, String>) -> ServerMsg {
-    let (bytes, error) = match bytes {
-        Ok(bytes) => (Some(figcraft_assets::Blob(bytes)), None),
-        Err(why) => (None, Some(why)),
-    };
-    ServerMsg::Asset { asset, bytes, error }
-}
-
+/// Queue `b` for connection `conn`: false when it must be dropped (it can't keep up, or it is
+/// gone). When the server's budget for queued bytes is used up, the connection holding the most
+/// queued bytes is shed (added to `shed`) to make room, unless that is `conn` itself: whoever
+/// hogs the budget goes, not the next client that happens to need a little of it.
 fn deliver(conns: &HashMap<u64, Conn>, conn: u64, b: &Bytes, held: &mut Charges, shed: &mut Vec<u64>) -> bool {
     let Some(c) = conns.get(&conn) else { return true };
     match c.out.push(b, held, false) {
@@ -948,7 +1020,9 @@ pub(crate) fn to_local(inbox: &Inbox, local: u32, msg: &ServerMsg) {
         ServerMsg::PeerJoined(p) if p.client_id != local => inbox.push(Event::PeerJoined(p.clone())),
         ServerMsg::PeerLeft { client_id } => inbox.push(Event::PeerLeft(*client_id)),
         ServerMsg::Presence { client_id, presence } => inbox.presence(*client_id, presence.clone()),
-        ServerMsg::Changes { .. } | ServerMsg::Reject { .. } => inbox.push(Event::Sync(msg.clone())),
+        ServerMsg::Changes { .. } | ServerMsg::Reject { .. } | ServerMsg::Branches(_) | ServerMsg::Branch(_) | ServerMsg::BranchVersion(_) => {
+            inbox.push(Event::Sync(msg.clone()))
+        }
         ServerMsg::Signal { client_id, signal } => inbox.push(Event::Signal(*client_id, signal.clone())),
         _ => {}
     }
@@ -962,3 +1036,6 @@ mod barred_tests;
 
 #[cfg(test)]
 mod preauth_tests;
+
+#[cfg(test)]
+mod wake_tests;

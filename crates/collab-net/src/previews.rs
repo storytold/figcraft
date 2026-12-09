@@ -6,7 +6,7 @@ use std::sync::{
     mpsc::{SyncSender, sync_channel},
 };
 
-pub(crate) const PROTOCOL: &str = "figcraft.previews.v1";
+pub(crate) const PROTOCOL: &str = "figcraft.previews.v2";
 type Done = Box<dyn FnOnce(Result<Arc<Vec<u8>>, String>) + Send>;
 struct Job {
     request: Request,

@@ -550,6 +550,14 @@ impl Default for Shadow {
 /// meet in a mitre up to this many times the spread from the corner, then bevel.
 pub const SPREAD_MITER_LIMIT: f64 = 4.0;
 
+impl Shadow {
+    /// How far outside its layer's bounds this drop shadow can paint when it grows by `spread`
+    /// (see [`Effect::reach`]).
+    pub fn reach(&self, spread: f64) -> f64 {
+        self.radius.abs() * 1.5 + spread.max(0.0) + self.offset.0.abs().max(self.offset.1.abs())
+    }
+}
+
 /// How many colours noise grains take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -647,6 +655,83 @@ impl Texture {
     /// Grain size across and down (document units, sanitised).
     pub fn grain(&self) -> (f64, f64) {
         grain_of(self.size, self.size_y)
+    }
+}
+
+/// The pattern a shader effect draws: a smooth value between its two colours at every point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ShaderPattern {
+    /// Parallel bands, across the layer at the shader's angle.
+    #[default]
+    Waves,
+    /// Rings around the layer's centre.
+    Rings,
+    /// Arms turning round the layer's centre.
+    Swirl,
+    /// Overlapping waves in several directions.
+    Plasma,
+}
+
+impl ShaderPattern {
+    pub const ALL: [ShaderPattern; 4] = [ShaderPattern::Waves, ShaderPattern::Rings, ShaderPattern::Swirl, ShaderPattern::Plasma];
+    pub fn label(self) -> &'static str {
+        match self {
+            ShaderPattern::Waves => "Waves",
+            ShaderPattern::Rings => "Rings",
+            ShaderPattern::Swirl => "Swirl",
+            ShaderPattern::Plasma => "Plasma",
+        }
+    }
+}
+
+/// A generated pattern over the layer's pixels, from `color` to `secondary`, in the layer's own
+/// coordinates: it moves, turns and scales with the layer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Shader {
+    pub pattern: ShaderPattern,
+    /// One period of the pattern (document units).
+    pub scale: f64,
+    /// The pattern's turn about the layer's centre, in degrees clockwise.
+    pub angle: f64,
+    /// Where the pattern is lowest, with its opacity.
+    pub color: Color,
+    /// Where the pattern is highest, with its opacity.
+    pub secondary: Color,
+    pub blend: BlendMode,
+}
+
+impl Default for Shader {
+    fn default() -> Self {
+        Self {
+            pattern: ShaderPattern::Waves,
+            scale: 32.0,
+            angle: 0.0,
+            color: Color::new(0.2, 0.3, 1.0, 0.5),
+            secondary: Color::new(1.0, 0.35, 0.6, 0.5),
+            blend: BlendMode::Normal,
+        }
+    }
+}
+
+impl Shader {
+    /// The smallest and largest period drawn (document units).
+    pub const SCALE_RANGE: (f64, f64) = (0.5, 10_000.0);
+
+    /// The values made safe to draw: the scale within [`Self::SCALE_RANGE`], the angle turned
+    /// into -180–180 and colours sanitised (non-finite numbers at their defaults).
+    pub fn sanitized(&self) -> Shader {
+        let d = Shader::default();
+        let (lo, hi) = Self::SCALE_RANGE;
+        Shader {
+            pattern: self.pattern,
+            scale: if self.scale.is_finite() { self.scale.clamp(lo, hi) } else { d.scale },
+            angle: if self.angle.is_finite() { wrap_degrees(self.angle) } else { d.angle },
+            color: self.color.sanitized(),
+            secondary: self.secondary.sanitized(),
+            blend: self.blend,
+        }
     }
 }
 
@@ -855,6 +940,8 @@ pub enum EffectKind {
     Texture(Texture),
     /// The backdrop through curved glass.
     Glass(Glass),
+    /// A generated pattern over the layer.
+    Shader(Shader),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -871,7 +958,7 @@ fn yes() -> bool {
 
 impl Effect {
     /// Effect types in the order the Design panel lists them: (label, type name).
-    pub const TYPES: [(&str, &str); 7] = [
+    pub const TYPES: [(&str, &str); 8] = [
         ("Drop shadow", "dropShadow"),
         ("Inner shadow", "innerShadow"),
         ("Layer blur", "layerBlur"),
@@ -879,6 +966,7 @@ impl Effect {
         ("Noise", "noise"),
         ("Texture", "texture"),
         ("Glass", "glass"),
+        ("Shader", "shader"),
     ];
 
     fn of(kind: EffectKind) -> Self {
@@ -905,6 +993,9 @@ impl Effect {
     pub fn glass() -> Self {
         Self::of(EffectKind::Glass(Glass::default()))
     }
+    pub fn shader() -> Self {
+        Self::of(EffectKind::Shader(Shader::default()))
+    }
 
     /// A new effect of a type named like `dropShadow`, `drop shadow` or `DROP_SHADOW` (`blur` is
     /// a layer blur), with its defaults.
@@ -917,6 +1008,7 @@ impl Effect {
             "noise" => Self::noise(),
             "texture" => Self::texture(),
             "glass" => Self::glass(),
+            "shader" => Self::shader(),
             _ => return None,
         })
     }
@@ -930,6 +1022,7 @@ impl Effect {
             EffectKind::Noise(_) => "Noise",
             EffectKind::Texture(_) => "Texture",
             EffectKind::Glass(_) => "Glass",
+            EffectKind::Shader(_) => "Shader",
         }
     }
     /// How far outside the node's bounds this effect can paint (a shadow's spread at a sharp
@@ -939,7 +1032,7 @@ impl Effect {
             return 0.0;
         }
         match &self.kind {
-            EffectKind::DropShadow(s) => s.radius.abs() * 1.5 + s.spread.max(0.0) + s.offset.0.abs().max(s.offset.1.abs()),
+            EffectKind::DropShadow(s) => s.reach(s.spread),
             EffectKind::LayerBlur(b) => b.max_radius() * 1.5,
             EffectKind::Texture(t) if !t.clip_to_shape => t.radius.abs(),
             _ => 0.0,
@@ -964,12 +1057,14 @@ impl Effect {
             _ => None,
         }
     }
-    /// The effect's colour (`secondary`: a duo noise's second colour), if it has one.
+    /// The effect's colour (`secondary`: a duo noise's or a shader's second colour), if it has one.
     pub fn color(&self, secondary: bool) -> Option<Color> {
         match (&self.kind, secondary) {
             (EffectKind::DropShadow(s) | EffectKind::InnerShadow(s), false) => Some(s.color),
             (EffectKind::Noise(n), false) => Some(n.color),
             (EffectKind::Noise(n), true) => Some(n.secondary),
+            (EffectKind::Shader(s), false) => Some(s.color),
+            (EffectKind::Shader(s), true) => Some(s.secondary),
             _ => None,
         }
     }
@@ -979,6 +1074,8 @@ impl Effect {
             (EffectKind::DropShadow(s) | EffectKind::InnerShadow(s), false) => Some(&mut s.color),
             (EffectKind::Noise(n), false) => Some(&mut n.color),
             (EffectKind::Noise(n), true) => Some(&mut n.secondary),
+            (EffectKind::Shader(s), false) => Some(&mut s.color),
+            (EffectKind::Shader(s), true) => Some(&mut s.secondary),
             _ => None,
         }
     }
@@ -1004,6 +1101,8 @@ impl Effect {
 pub struct Corners {
     pub radii: [f64; 4],
     pub smoothing: f64,
+    #[serde(skip_serializing_if = "figcraft_geom::CornerStyle::is_round")]
+    pub style: figcraft_geom::CornerStyle,
 }
 
 impl Corners {
@@ -1445,7 +1544,7 @@ impl ExportSize {
     }
 }
 
-/// Print settings of a PDF export: bleed, printer's marks and CMYK colour.
+/// Print settings of a PDF export: bleed, printer's marks, CMYK colour and its output intent.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PrintSettings {
@@ -1460,6 +1559,9 @@ pub struct PrintSettings {
     pub bleed_marks: bool,
     /// CMYK colour (converted from RGB) instead of RGB.
     pub cmyk: bool,
+    /// With `cmyk`: name the profile of the CMYK conversion as the file's output intent.
+    #[serde(alias = "output_intent")]
+    pub output_intent: bool,
 }
 
 impl PrintSettings {
@@ -1473,6 +1575,11 @@ impl PrintSettings {
     /// The bleed made safe: finite, within `0..=MAX_BLEED`.
     pub fn bleed(&self) -> f64 {
         if self.bleed.is_finite() { self.bleed.clamp(0.0, Self::MAX_BLEED) } else { 0.0 }
+    }
+
+    /// Whether the file gets an output intent: CMYK colour with the option on.
+    pub fn writes_output_intent(&self) -> bool {
+        self.cmyk && self.output_intent
     }
 
     pub fn marks(&self) -> bool {

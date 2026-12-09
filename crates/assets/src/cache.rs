@@ -39,7 +39,7 @@ pub fn generation() -> u64 {
 pub const DISK_BUDGET: u64 = 512 << 20;
 const MEMORY_BUDGET: usize = 64 << 20;
 
-/// Already resident encoded bytes only: no disk lookup and no download request.
+/// Encoded bytes already in memory, without disk IO or download admission.
 pub fn peek(asset: &AssetRef) -> Option<Arc<Vec<u8>>> {
     let mut s = state().0.lock().unwrap_or_else(PoisonError::into_inner);
     s.tick = s.tick.wrapping_add(1);
@@ -397,7 +397,7 @@ pub fn store_resident(asset: &AssetRef, bytes: &Arc<Vec<u8>>) -> Result<(), Stri
     }
     match disk().write_arc(asset, bytes) {
         Ok(true) => ready(asset),
-        Ok(false) => {}
+        Ok(false) => ready(asset),
         Err(_) => {
             remember(asset, bytes.clone());
             ready(asset);

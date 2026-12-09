@@ -1,9 +1,9 @@
 use super::cycles::{contains_itself_error, would_contain_itself};
-use super::diff::{binding_group, bindings_of};
+use super::diff::{VALUE_FIELDS, binding_group, bindings_of, own_layers, shown_value};
 use super::sync::{insert_linked, sync_instance_depth};
 use super::{
-    Affine, BTreeMap, ChildLayout, DocError, Document, Node, NodeId, NodeKind, Value, default_instance_name, default_props, holds_content, is_slot,
-    slot_edited,
+    Affine, BTreeMap, ChildLayout, DocError, Document, Node, NodeId, NodeKind, Sizing, Value, default_instance_name, default_props, holds_content,
+    is_slot, slot_edited,
 };
 
 /// Create an instance of `component` under `parent` at `(x, y)` (parent space).
@@ -24,7 +24,7 @@ pub fn create_instance_at(doc: &mut Document, component: NodeId, parent: NodeId,
     let mut root = comp.clone();
     root.id = id;
     root.name = default_instance_name(doc, component);
-    root.kind = NodeKind::Instance { component, props: default_props(&comp) };
+    root.kind = NodeKind::Instance { component, props: start_props(doc, &comp) };
     root.children.clear();
     root.parent = None;
     root.source = Some(component);
@@ -41,9 +41,34 @@ pub fn create_instance_at(doc: &mut Document, component: NodeId, parent: NodeId,
     root.interactions.clear();
     // So do the variable modes the main sets (see `Document::inherited_modes`).
     root.var_modes.clear();
+    // The instance is not the main the file's pasted layers were matched to.
+    root.drop_figma_identity();
     doc.insert(root, parent, index)?;
     sync_instance(doc, id);
     Ok(id)
+}
+
+/// The property values a new instance of main `comp` starts with: what the main shows. That is
+/// the defaults, except that a text or instance swap property takes what `comp`'s own layer bound
+/// to it shows (the first, in layer order): a set's variants share one default, but each can show
+/// its own text or icon.
+fn start_props(doc: &Document, comp: &Node) -> BTreeMap<String, Value> {
+    let mut out = default_props(comp);
+    let mut taken = Vec::new();
+    for d in own_layers(doc, comp.id) {
+        let Some(n) = doc.node(d) else { continue };
+        for f in VALUE_FIELDS {
+            if let Some(name) = n.prop_refs.get(f)
+                && out.contains_key(name)
+                && !taken.contains(name)
+                && let Some(v) = shown_value(doc, n, f)
+            {
+                out.insert(name.clone(), v);
+                taken.push(name.clone());
+            }
+        }
+    }
+    out
 }
 
 /// Copy `id` within its own file under `parent` (at `index`), keeping its local transform. A file
@@ -59,6 +84,59 @@ pub fn copy_in_file(doc: &mut Document, id: NodeId, parent: NodeId, index: Optio
     let instance = create_instance_at(doc, id, parent, 0.0, 0.0, index)?;
     doc.get_mut(instance)?.transform = transform;
     Ok(instance)
+}
+
+/// After a copy within the file (`map`: each copied layer → its copy), each main component or
+/// component set copied among the layers becomes an instance of the main it was copied from (a
+/// set: of its default variant); a variant copied into a set stays a variant. Copied instances that
+/// showed those copies show the originals again. Returns each replaced copy with its instance.
+pub fn mains_to_instances(doc: &mut Document, map: &BTreeMap<NodeId, NodeId>) -> Result<Vec<(NodeId, NodeId)>, DocError> {
+    let mut replace: Vec<(NodeId, NodeId)> = Vec::new();
+    for (&orig, &copy) in map {
+        let (Some(o), Some(c)) = (doc.node(orig), doc.node(copy)) else { continue };
+        let in_set = c.parent.and_then(|p| doc.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::ComponentSet { .. }));
+        let main = match (&o.kind, &c.kind) {
+            (NodeKind::Component { .. }, NodeKind::Component { .. }) if !in_set => Some(orig),
+            (NodeKind::ComponentSet { .. }, NodeKind::ComponentSet { .. }) => super::default_variant(doc, orig),
+            _ => None,
+        };
+        if let Some(m) = main {
+            replace.push((copy, m));
+        }
+    }
+    let copies: Vec<NodeId> = replace.iter().map(|(c, _)| *c).collect();
+    replace.retain(|(c, _)| !copies.iter().any(|a| a != c && doc.is_ancestor(*a, *c)));
+    let replaced = |d: &Document, i: NodeId| replace.iter().any(|(c, _)| d.is_ancestor(*c, i));
+    // Each layer of a copy about to go → its original, so instances of it can show the original.
+    let back: BTreeMap<NodeId, NodeId> = map.iter().filter(|(_, c)| replaced(doc, **c)).map(|(o, c)| (*c, *o)).collect();
+    let kept: Vec<NodeId> = map.values().copied().filter(|c| !replaced(doc, *c)).collect();
+    let mut relinked = Vec::new();
+    for copy in kept {
+        let Some(n) = doc.node_mut(copy) else { continue };
+        if let Some(s) = n.source.and_then(|s| back.get(&s)) {
+            n.source = Some(*s);
+        }
+        if let NodeKind::Instance { component, .. } = &mut n.kind
+            && let Some(o) = back.get(component)
+        {
+            *component = *o;
+            relinked.push(copy);
+        }
+    }
+    for i in relinked {
+        sync_instance(doc, i);
+    }
+    let mut out = Vec::new();
+    for (copy, main) in replace {
+        let n = doc.get(copy)?;
+        let (parent, transform) = (n.parent.ok_or(DocError::NoNode(copy))?, n.transform);
+        let index = doc.index_in_parent(copy);
+        doc.remove(copy)?;
+        let instance = create_instance_at(doc, main, parent, 0.0, 0.0, index)?;
+        doc.get_mut(instance)?.transform = transform;
+        out.push((copy, instance));
+    }
+    Ok(out)
 }
 
 /// Which part of the carried overrides to apply.
@@ -135,6 +213,7 @@ pub(crate) fn copy_group(from: &Node, to: &mut Node, g: &str) {
             to.blend = from.blend;
         }
         "visible" => to.visible = from.visible,
+        "locked" => to.locked = from.locked,
         "name" => to.name = from.name.clone(),
         "corners" => to.corners = from.corners,
         "characters" => {
@@ -160,6 +239,7 @@ pub(crate) fn copy_group(from: &Node, to: &mut Node, g: &str) {
                 b.hanging_list = a.hanging_list;
                 b.max_lines = a.max_lines;
                 b.features = a.features.clone();
+                b.word_break = a.word_break;
                 b.wrap_style = a.wrap_style;
             }
             to.styles.text = from.styles.text.clone();
@@ -180,8 +260,18 @@ pub(crate) fn copy_group(from: &Node, to: &mut Node, g: &str) {
         "exports" => to.exports = from.exports.clone(),
         "interactions" => to.interactions = from.interactions.clone(),
         "size" => {
+            // An axis whose placed size differs from the main's stays Fixed. The rebuild has
+            // already given `to` the main's Hug, which would drop that size on the next layout.
+            let keep = |placed: f64, main: f64| (placed - main).abs() > 1e-6;
+            let (keep_w, keep_h) = (keep(from.width, to.width), keep(from.height, to.height));
             to.width = from.width;
             to.height = from.height;
+            if keep_w && from.child_layout.sizing_h == Sizing::Fixed {
+                to.child_layout.sizing_h = Sizing::Fixed;
+            }
+            if keep_h && from.child_layout.sizing_v == Sizing::Fixed {
+                to.child_layout.sizing_v = Sizing::Fixed;
+            }
             if let (NodeKind::Text(a), NodeKind::Text(b)) = (&from.kind, &mut to.kind) {
                 b.auto_resize = a.auto_resize;
             }
@@ -210,7 +300,7 @@ pub(crate) fn copy_group(from: &Node, to: &mut Node, g: &str) {
 /// Layer name paths below `root` ("Frame/Label", with `#n` for same-named siblings). With
 /// `src_names` (an instance's layers), layers are named after the main layer they mirror (renames
 /// don't break matching), and the content of slots holding the instance's own is left out.
-pub(super) fn path_map(doc: &Document, root: NodeId, src_names: bool) -> BTreeMap<NodeId, String> {
+pub(crate) fn path_map(doc: &Document, root: NodeId, src_names: bool) -> BTreeMap<NodeId, String> {
     let mut out = BTreeMap::new();
     let mut stack = vec![(root, String::new())];
     while let Some((id, prefix)) = stack.pop() {
@@ -291,15 +381,164 @@ pub(super) fn apply_prop(doc: &Document, n: &mut Node, field: &str, val: &Value)
 /// Rebuild instance `inst` from its main component, keeping ids, overrides and the content of its
 /// slots. An instance whose main component was deleted keeps its layers as they are.
 pub fn sync_instance(doc: &mut Document, inst: NodeId) {
+    sync_instance_from(doc, inst, None);
+}
+
+/// [`sync_instance`], with `before` the document before this edit so a nested instance that still
+/// has its main's previous size follows the main instead of keeping that size.
+pub(super) fn sync_instance_from(doc: &mut Document, inst: NodeId, before: Option<&Document>) {
     // Layers the rebuild leaves as they were keep their shared snapshot (and aren't edits).
     let old: Vec<(std::sync::Arc<Node>, bool)> =
         doc.subtree(inst).into_iter().filter_map(|i| doc.node_arc(i).map(|a| (a.clone(), doc.dirty().contains(&i)))).collect();
+    // A scaled instance carries its scale in its layers as overrides, which the main's layers
+    // don't have: a layer the main gained, or every layer of another main (a variant, a swap),
+    // would show at the main's scale in the scaled box, and a layer the main resized would keep
+    // its old size. It is rebuilt at its main's scale, slot content included, with the overrides
+    // only the scale made dropped, then scaled again about its top-left corner, as the Scale tool
+    // scales it.
+    let main = |d: &Document| match d.node(inst).map(|n| &n.kind) {
+        Some(NodeKind::Instance { component, .. }) => Some(*component),
+        _ => None,
+    };
+    let was = before.filter(|b| b.contains(inst));
+    let stored = doc.node(inst).map_or(1.0, |n| n.scale_factor);
+    let factor = {
+        let shown = was.unwrap_or(doc);
+        main(shown).map_or(1.0, |m| drawn_scale(shown, inst, m))
+    };
+    let rescale = (factor - 1.0).abs() > 1e-9;
+    // `scale_node` caps glass frost and keeps shader periods in their range, so the way back would
+    // lose a value the way down took past its limit.
+    let capped = if rescale { capped_frost(doc, inst, 1.0 / factor) } else { Vec::new() };
+    if rescale {
+        let snapshot = was.is_none().then(|| doc.clone());
+        if let Err(e) = crate::cmd::arrange::scale_node(doc, inst, 1.0 / factor) {
+            log::debug!("instance {inst:?}: couldn't scale it down before the rebuild: {e}");
+        }
+        if let Some(shown) = was.or(snapshot.as_ref()) {
+            drop_scale_overrides(doc, inst, shown);
+        }
+    }
     let kept = slot_content(doc, inst);
-    sync_instance_depth(doc, inst, 0, BTreeMap::new());
+    sync_instance_depth(doc, inst, 0, BTreeMap::new(), before);
     restore_slot_content(doc, kept);
+    if rescale {
+        if let Err(e) = crate::cmd::arrange::scale_node(doc, inst, factor) {
+            log::debug!("instance {inst:?}: couldn't scale it back after the rebuild: {e}");
+        }
+        if let Some(n) = doc.node_mut(inst) {
+            n.scale_factor = stored;
+        }
+        // A frost or period the rebuild kept (slot content put back, an override kept) comes back
+        // capped, scaled again: it takes its own value back. Effects taken from the other main stay.
+        for (i, e, value, owned) in capped {
+            let Some(n) = doc.node_mut(i).filter(|n| owned || n.overrides.contains("effects")) else { continue };
+            match n.effects.get_mut(e).map(|fx| &mut fx.kind) {
+                Some(figcraft_doc::EffectKind::Glass(g)) => g.frost = value,
+                Some(figcraft_doc::EffectKind::Shader(s)) => s.scale = value,
+                _ => {}
+            }
+        }
+    }
     for (a, was_dirty) in old {
         doc.keep_if_unchanged(a, was_dirty);
     }
+}
+
+/// Drop the overrides of instance `inst`'s layers, back at their main's scale, that only the
+/// scale made: sizes, places, stroke weights and corner radii equal to their main layer's in
+/// `shown` (the document the instance was scaled in).
+fn drop_scale_overrides(doc: &mut Document, inst: NodeId, shown: &Document) {
+    let near = |a: f64, b: f64| (a - b).abs() <= 1e-6 * b.abs().max(1.0);
+    let all_near = |a: &[f64], b: &[f64]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| near(*x, *y));
+    for id in doc.subtree(inst).into_iter().skip(1) {
+        let Some(l) = doc.node(id) else { continue };
+        let Some(src) = l.source.and_then(|s| shown.node(s)) else { continue };
+        let mut drop = Vec::new();
+        if near(l.width, src.width) && near(l.height, src.height) {
+            drop.push("size");
+        }
+        if all_near(&l.transform.as_coeffs(), &src.transform.as_coeffs()) {
+            drop.push("position");
+        }
+        let sides = match (&l.stroke.sides, &src.stroke.sides) {
+            (Some(a), Some(b)) => all_near(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        let mut stroke = l.stroke.clone();
+        stroke.weight = src.stroke.weight;
+        stroke.sides = src.stroke.sides;
+        stroke.dashes = src.stroke.dashes.clone();
+        if l.strokes == src.strokes
+            && stroke == src.stroke
+            && near(l.stroke.weight, src.stroke.weight)
+            && sides
+            && all_near(&l.stroke.dashes, &src.stroke.dashes)
+        {
+            drop.push("strokes");
+        }
+        let mut corners = l.corners;
+        corners.radii = src.corners.radii;
+        if corners == src.corners && all_near(&l.corners.radii, &src.corners.radii) {
+            drop.push("corners");
+        }
+        if let Some(n) = doc.node_mut(id) {
+            for g in drop {
+                n.overrides.remove(g);
+            }
+        }
+    }
+}
+
+/// The glass frosts and shader periods of `inst`'s own (its slot content, or overridden) that
+/// scaling by `k` would cap: each layer, effect index, value and whether the layer is slot content.
+fn capped_frost(doc: &Document, inst: NodeId, k: f64) -> Vec<(NodeId, usize, f64, bool)> {
+    let content: std::collections::BTreeSet<NodeId> = slot_content(doc, inst).into_iter().flat_map(|(_, nodes)| nodes).map(|n| n.id).collect();
+    let mut out = Vec::new();
+    for i in doc.subtree(inst) {
+        let owned = content.contains(&i);
+        let Some(n) = doc.node(i).filter(|n| owned || n.overrides.contains("effects")) else { continue };
+        for (e, fx) in n.effects.iter().enumerate() {
+            match &fx.kind {
+                figcraft_doc::EffectKind::Glass(g) if g.sanitized().frost * k > figcraft_doc::Glass::MAX_FROST * (1.0 + 1e-9) => {
+                    out.push((i, e, g.frost, owned));
+                }
+                figcraft_doc::EffectKind::Shader(s) => {
+                    let (lo, hi) = figcraft_doc::Shader::SCALE_RANGE;
+                    let v = s.sanitized().scale * k;
+                    if v < lo * (1.0 - 1e-9) || v > hi * (1.0 + 1e-9) {
+                        out.push((i, e, s.scale, owned));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// The scale instance `inst` shows main `main` at: its scale factor, or, for a scaled instance
+/// whose factor stayed 1 (scaled in a file from Figma, or before instances kept one), the one
+/// factor its box and every layer of it share against the main's layers.
+pub(super) fn drawn_scale(doc: &Document, inst: NodeId, main: NodeId) -> f64 {
+    let Some(n) = doc.node(inst) else { return 1.0 };
+    if (n.scale_factor - 1.0).abs() > 1e-9 {
+        return n.scale_factor;
+    }
+    let Some(m) = doc.node(main) else { return 1.0 };
+    if m.width <= 1e-9 || m.height <= 1e-9 {
+        return 1.0;
+    }
+    let k = n.width / m.width;
+    let same = |a: f64, b: f64| (a - b).abs() <= 1e-3 * b.abs().max(1.0);
+    if (k - 1.0).abs() <= 1e-6 || !same(n.height, k * m.height) {
+        return 1.0;
+    }
+    let layers: Vec<(&Node, &Node)> =
+        doc.subtree(inst).into_iter().skip(1).filter_map(|i| doc.node(i)).filter_map(|l| Some((l, doc.node(l.source?)?))).collect();
+    let scaled = !layers.is_empty() && layers.iter().all(|(l, s)| same(l.width, k * s.width) && same(l.height, k * s.height));
+    if scaled { k } else { 1.0 }
 }
 
 /// The slots in instance `inst` (nested instances included) holding the instance's own content:
@@ -331,7 +570,10 @@ fn restore_slot_content(doc: &mut Document, kept: Vec<(NodeId, Vec<Node>)>) {
         let ids: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
         for n in nodes {
             // Pre-order: every parent is back before its children.
-            let _ = insert_linked(doc, n);
+            let id = n.id;
+            if let Err(e) = insert_linked(doc, n) {
+                log::debug!("slot content {id:?} couldn't come back: {e}");
+            }
         }
         // Never leave links to a layer that couldn't come back.
         for id in ids.into_iter().chain([slot]) {

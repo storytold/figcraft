@@ -1,8 +1,8 @@
-use super::common::{style_fields, unsupported_decoration_look};
+use super::common::{axis_tag, position, style_fields, unsupported_decoration_look};
 use super::{
-    Affine, BezPath, Bound, Exporter, Fields, Kv, ListStyle, MAX_CANVAS, MAX_CHARS, MAX_NETWORK, Node, NodeKind, Paint, StrokeAlign, StrokeCap,
-    StrokeJoin, TextAlignH, TextAlignV, TextAutoResize, TextData, TextDirection, TextStyle, VectorNetwork, WindingRule, arr, b, cap_name, e, finite,
-    fl, int, join_name, network, o, path_blob, s, u, xy,
+    Affine, BezPath, Bound, Exporter, Fields, Kv, LAYERS, ListStyle, MAX_CANVAS, MAX_CHARS, MAX_NETWORK, Node, NodeKind, Paint, StrokeAlign,
+    StrokeCap, StrokeJoin, TextAlignH, TextAlignV, TextAutoResize, TextData, TextDirection, TextPosition, TextStyle, VectorNetwork, WindingRule, arr,
+    b, cap_name, e, finite, fl, guid, int, join_name, network, o, path_blob, s, u, xy,
 };
 
 impl<'d> Exporter<'d> {
@@ -117,6 +117,15 @@ impl<'d> Exporter<'d> {
                     if st.link.is_none() && td.style.link.is_some() {
                         ef.push(("hyperlink", o(vec![("url", s(""))])));
                     }
+                    // Likewise a run at its font's named instance under a text with axis values
+                    // (a missing list would inherit the text's).
+                    if st.variations.is_empty() && !td.style.variations.is_empty() {
+                        ef.push(("fontVariations", arr(Vec::new())));
+                    }
+                    // Likewise a run back on the line under a raised or lowered text says so.
+                    if st.position == TextPosition::None && td.style.position != TextPosition::None {
+                        ef.push(("fontVariantPosition", position(TextPosition::None)));
+                    }
                     if let Some(p) = st.fills.as_deref().or(td.style.fills.as_ref().map(|_| fills)) {
                         ef.push(("fillPaints", self.paints(p, true, &Bound::default())));
                     }
@@ -169,9 +178,12 @@ impl<'d> Exporter<'d> {
         if (0..td.paragraph_count()).any(|p| td.para_list(p).indent > 0) {
             self.warn("nested list levels were written as the first level");
         }
-        let styles = std::iter::once(&td.style).chain(td.runs.iter().map(|r| &r.style));
-        if styles.clone().any(|st| unsupported_decoration_look(st) || !st.variations.is_empty()) {
-            self.warn("text decoration looks and variable font settings were left out");
+        let mut styles = std::iter::once(&td.style).chain(td.runs.iter().map(|r| &r.style));
+        if styles.clone().any(unsupported_decoration_look) {
+            self.warn("text decoration looks were left out");
+        }
+        if styles.any(|st| st.variations.keys().any(|tag| axis_tag(tag).is_none())) {
+            self.warn("variable font axes whose tags aren't four ASCII characters were left out");
         }
         if !td.features.is_empty() {
             self.warn("OpenType features were left out");
@@ -261,13 +273,22 @@ impl<'d> Exporter<'d> {
                 })
                 .collect();
             // A region with paints of its own (an empty list included) names a style entry that
-            // holds them; one without writes style 0 and shows the layer's fills.
+            // holds them, with the variables they follow and the shared style they come from (the
+            // paints are what a reader without that style shows); one without writes style 0 and
+            // shows the layer's fills.
             let mut regions = Vec::with_capacity(net.regions.len());
             for r in &net.regions {
                 let style = match &r.fills {
                     Some(paints) => {
-                        let list = self.paints(paints, true, &Bound::default());
-                        style_of(vec![("fillPaints", list)])
+                        let bound = self.region_bound(&r.bound);
+                        let mut st = vec![("fillPaints", self.paints(paints, true, &bound))];
+                        if let Some(id) = &r.fill_style {
+                            match self.style_ids.get(id.as_str()) {
+                                Some(local) => st.push(("styleIdForFill", o(vec![("guid", guid(LAYERS, *local))]))),
+                                None => self.warn("links to shared styles that aren't in the document were left out (their layers keep the values)"),
+                            }
+                        }
+                        style_of(st)
                     }
                     None => 0,
                 };
@@ -286,23 +307,44 @@ impl<'d> Exporter<'d> {
                 ));
             }
         }
-        if !net.regions.is_empty() {
-            let winding = net.regions.first().map(|r| r.winding).unwrap_or_default();
-            if net.regions.iter().any(|r| r.winding != winding) {
-                self.warn("vectors whose filled areas use different winding rules use the first one's in their outline");
+        if let Some(first) = net.regions.first().map(|r| r.winding) {
+            let drawn = figcraft_doc::geometry::drawn_network(net, n.corners.smoothing);
+            if net.regions.iter().all(|r| r.winding == first) {
+                self.geometry("fillGeometry", &drawn.fill_path(), first, f);
+            } else {
+                // One outline per winding rule, the first area's rule first: each is filled with its own rule.
+                let second = if first == WindingRule::NonZero { WindingRule::EvenOdd } else { WindingRule::NonZero };
+                let parts: Vec<(BezPath, WindingRule)> = [first, second]
+                    .into_iter()
+                    .map(|rule| {
+                        let mut part = drawn.clone().into_owned();
+                        part.regions.retain(|r| r.winding == rule);
+                        (part.fill_path(), rule)
+                    })
+                    .collect();
+                let parts: Vec<(&BezPath, WindingRule)> = parts.iter().map(|(p, rule)| (p, *rule)).collect();
+                self.geometries("fillGeometry", &parts, f);
             }
-            self.geometry("fillGeometry", &figcraft_doc::geometry::drawn_network(net, n.corners.smoothing).fill_path(), winding, f);
         }
     }
 
     /// `fillGeometry` or `strokeGeometry` (`key`) from a local path.
     pub(super) fn geometry(&mut self, key: &'static str, p: &BezPath, winding: WindingRule, f: &mut Fields) {
-        if p.elements().is_empty() {
-            return;
+        self.geometries(key, &[(p, winding)], f);
+    }
+
+    /// `fillGeometry` or `strokeGeometry` (`key`) from local paths, each filled with its own winding rule (empty paths
+    /// are left out, and the field with them).
+    fn geometries(&mut self, key: &'static str, parts: &[(&BezPath, WindingRule)], f: &mut Fields) {
+        let mut list = Vec::new();
+        for (p, winding) in parts.iter().filter(|(p, _)| !p.elements().is_empty()) {
+            if let Some(i) = self.blob(path_blob(p)) {
+                let rule = if *winding == WindingRule::EvenOdd { "ODD" } else { "NONZERO" };
+                list.push(o(vec![("windingRule", e(rule)), ("commandsBlob", u(i)), ("styleID", u(0))]));
+            }
         }
-        if let Some(i) = self.blob(path_blob(p)) {
-            let rule = if winding == WindingRule::EvenOdd { "ODD" } else { "NONZERO" };
-            f.push((key, arr(vec![o(vec![("windingRule", e(rule)), ("commandsBlob", u(i)), ("styleID", u(0))])])));
+        if !list.is_empty() {
+            f.push((key, arr(list)));
         }
     }
 
@@ -317,7 +359,12 @@ impl<'d> Exporter<'d> {
             return;
         }
         let whole = matches!(n.kind, NodeKind::Ellipse { sweep, inner, .. } if inner == 0.0 && figcraft_doc::geom::full_sweep(sweep));
-        if boxy || whole {
+        if boxy && !n.corners.style.is_round() {
+            if let Some(path) = figcraft_doc::geometry::shape_path(n) {
+                let outline = figcraft_pathops::stroke_outline(&path, sp, true);
+                self.geometry("strokeGeometry", &outline, WindingRule::NonZero, f);
+            }
+        } else if boxy || whole {
             let (out, inset) = match sp.align {
                 StrokeAlign::Inside => (0.0, weight),
                 StrokeAlign::Center => (weight / 2.0, weight / 2.0),

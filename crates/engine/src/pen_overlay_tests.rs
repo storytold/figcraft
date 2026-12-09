@@ -65,22 +65,71 @@ fn finishing_the_path_clears_its_handles_and_band() {
 }
 
 #[test]
-fn shift_keeps_the_band_and_the_next_point_at_45_degree_steps() {
-    // #970: with Shift the band shows where the point will land, at a 45° step from the last
-    // anchor (the same length as the pointer is away), not under the pointer.
+fn shift_keeps_the_band_and_the_next_point_at_15_degree_steps() {
+    // #970: with Shift the band shows where the point will land, at a 15° step from the last
+    // anchor (six in a quarter turn; the same length as the pointer is away), not under the pointer.
     let mut s = Session::new();
     s.set_tool(ToolId::Pen);
     at(&mut s, PointerKind::Down, 100.0, 100.0);
     at(&mut s, PointerKind::Up, 100.0, 100.0);
     let shifted = |kind, x, y| PointerEvent { shift: true, ..PointerEvent::at(kind, x, y, 1.0) };
-    s.pointer(&shifted(PointerKind::Hover, 300.0, 120.0)).unwrap();
+    let angle = |b: [f64; 4]| (b[3] - b[1]).atan2(b[2] - b[0]).to_degrees();
+    s.pointer(&shifted(PointerKind::Hover, 300.0, 110.0)).unwrap();
     let [x0, y0, x1, y1] = s.tool.overlay.rubber.unwrap();
-    assert_eq!([x0, y0, y1], [100.0, 100.0, 100.0], "level with the last anchor");
-    assert!((x1 - (100.0 + 200f64.hypot(20.0))).abs() < 1e-9, "{x1}");
-    s.pointer(&shifted(PointerKind::Down, 300.0, 120.0)).unwrap();
-    s.pointer(&shifted(PointerKind::Up, 300.0, 120.0)).unwrap();
+    assert_eq!([x0, y0, y1], [100.0, 100.0, 100.0], "about 3°: level with the last anchor");
+    assert!((x1 - (100.0 + 200f64.hypot(10.0))).abs() < 1e-9, "{x1}");
+    s.pointer(&shifted(PointerKind::Hover, 300.0, 140.0)).unwrap();
+    assert!((angle(s.tool.overlay.rubber.unwrap()) - 15.0).abs() < 1e-9, "about 11°: at 15°");
+    s.pointer(&shifted(PointerKind::Hover, 300.0, 110.0)).unwrap();
+    s.pointer(&shifted(PointerKind::Down, 300.0, 110.0)).unwrap();
+    s.pointer(&shifted(PointerKind::Up, 300.0, 110.0)).unwrap();
     s.pointer(&shifted(PointerKind::Hover, 400.0, 230.0)).unwrap();
-    let [x0, y0, x1, y1] = s.tool.overlay.rubber.unwrap();
-    assert_eq!(y0, 100.0, "the point landed on the band");
-    assert!((x1 - x0 - (y1 - y0)).abs() < 1e-9, "45° down to the right: {:?}", [x0, y0, x1, y1]);
+    let rubber = s.tool.overlay.rubber.unwrap();
+    assert_eq!(rubber[1], 100.0, "the point landed on the band");
+    assert!((angle(rubber) - 60.0).abs() < 1e-9, "about 53° down to the right: at 60°: {rubber:?}");
+}
+
+#[test]
+fn the_pen_in_vector_edit_mode_takes_15_degree_steps_with_shift() {
+    let mut s = Session::new();
+    let r = s.execute("vector.create", &serde_json::json!({"points": [[0, 0], [100, 0]], "closed": false})).unwrap();
+    let id = crate::params::id_of(&r["id"]).unwrap();
+    s.execute("vector.edit.begin", &serde_json::json!({"id": id})).unwrap();
+    s.execute("vector.edit.tool", &serde_json::json!({"tool": "pen"})).unwrap();
+    let w = s.doc().unwrap().world_transform(id);
+    let end = |s: &Session| {
+        let figcraft_doc::NodeKind::Vector { network } = &s.doc().unwrap().node(id).unwrap().kind else { panic!("vector") };
+        network.vertices.iter().map(|v| w * v.point()).collect::<Vec<_>>()
+    };
+    let last = *end(&s).iter().max_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
+    // Go on from the right end, then Shift-click at about 11° from it.
+    at(&mut s, PointerKind::Down, last.x, last.y);
+    at(&mut s, PointerKind::Up, last.x, last.y);
+    let shifted = |kind, x, y| PointerEvent { shift: true, ..PointerEvent::at(kind, x, y, 1.0) };
+    s.pointer(&shifted(PointerKind::Down, last.x + 200.0, last.y + 40.0)).unwrap();
+    s.pointer(&shifted(PointerKind::Up, last.x + 200.0, last.y + 40.0)).unwrap();
+    let points = end(&s);
+    assert_eq!(points.len(), 3, "{points:?}");
+    let new = points.iter().find(|p| p.x > last.x + 1.0).copied().unwrap();
+    let deg = (new.y - last.y).atan2(new.x - last.x).to_degrees();
+    assert!((deg - 15.0).abs() < 1e-6, "at 15° from the end: {deg}");
+}
+
+#[test]
+fn in_vector_edit_mode_the_pens_band_shows_the_shift_step_too() {
+    let mut s = Session::new();
+    let r = s.execute("vector.create", &serde_json::json!({"points": [[0, 0], [100, 0]], "closed": false})).unwrap();
+    let id = crate::params::id_of(&r["id"]).unwrap();
+    s.execute("vector.edit.begin", &serde_json::json!({"id": id})).unwrap();
+    s.execute("vector.edit.tool", &serde_json::json!({"tool": "pen"})).unwrap();
+    let w = s.doc().unwrap().world_transform(id);
+    let figcraft_doc::NodeKind::Vector { network } = &s.doc().unwrap().node(id).unwrap().kind else { panic!("vector") };
+    let last = network.vertices.iter().map(|v| w * v.point()).max_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
+    at(&mut s, PointerKind::Down, last.x, last.y);
+    at(&mut s, PointerKind::Up, last.x, last.y);
+    let shifted = PointerEvent { shift: true, ..PointerEvent::at(PointerKind::Hover, last.x + 200.0, last.y + 40.0, 1.0) };
+    s.pointer(&shifted).unwrap();
+    let b = s.tool.overlay.rubber.expect("the band from the open end");
+    let deg = (b[3] - b[1]).atan2(b[2] - b[0]).to_degrees();
+    assert!((deg - 15.0).abs() < 1e-6, "the band at 15°, where the click lands: {deg}");
 }

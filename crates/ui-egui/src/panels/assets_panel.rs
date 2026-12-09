@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use egui::{Align2, Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
+use egui::{Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use figcraft_doc::{Document, NodeId, NodeKind, Style, StyleKind};
 use figcraft_engine::library;
 use figcraft_engine::library_server::{is_server_link, shown_path};
@@ -26,6 +26,7 @@ use crate::a11y::Tip;
 use crate::i18n::{tr, tr_noop, trf, trn};
 use crate::icons::{self, Icon};
 use crate::theme::{COMPONENT, Tokens, regular, semibold};
+use crate::widgets::{flip_rect, flip_x, rtl, start_align};
 
 const TILE_LABEL: f32 = 22.0;
 const TILE_GAP: f32 = 8.0;
@@ -37,9 +38,9 @@ const MAX_THUMBS: usize = 600;
 const THUMBS_PER_FRAME: usize = 8;
 /// Layers compared per component when checking whether its thumbnail is stale.
 const MAX_COMPARED: usize = 20_000;
-/// Look for changed library files this often (seconds) while the panel shows.
+/// Look for changed library files this often (seconds).
 const LIBRARY_REFRESH: f64 = 2.0;
-/// Ask team libraries' servers for newer versions this often (seconds) while the panel shows.
+/// Ask team libraries' servers for newer versions this often (seconds).
 // shortcut: polled (a few bytes when nothing changed); a server push needs a connection per
 // library, worth it once libraries are used beyond the Assets panel.
 const SERVER_REFRESH: f64 = 30.0;
@@ -198,26 +199,52 @@ pub(crate) fn same_layers(a: &Document, b: &Document, id: NodeId) -> bool {
     true
 }
 
+/// The export setting a thumbnail draws `id` with: a slice paints nothing itself, so it shows what
+/// its first export setting writes; any other layer shows just itself, whatever it exports as.
+fn thumbnail_setting(doc: &Document, id: NodeId) -> figcraft_doc::ExportSetting {
+    doc.node(id).filter(|n| matches!(n.kind, NodeKind::Slice)).and_then(|n| n.exports.first()).cloned().unwrap_or_default()
+}
+
 pub(crate) fn thumbnail(ctx: &egui::Context, doc: &Document, id: NodeId, px: f32) -> Option<egui::TextureHandle> {
-    let pix = thumbnail_pixmap(doc, id, px)?;
+    thumbnail_for_setting(ctx, doc, id, &thumbnail_setting(doc, id), px)
+}
+
+/// Texture thumbnail for `id` rendered as `setting` exports it.
+pub(crate) fn thumbnail_for_setting(
+    ctx: &egui::Context,
+    doc: &Document,
+    id: NodeId,
+    setting: &figcraft_doc::ExportSetting,
+    px: f32,
+) -> Option<egui::TextureHandle> {
+    let pix = thumbnail_pixmap_for_setting(doc, id, setting, px)?;
     let img = crate::render_worker::screen_image(&pix, doc.color_profile);
     Some(ctx.load_texture(format!("asset-thumb-{}", id.0), img, egui::TextureOptions::LINEAR))
 }
 
-/// The pixels a thumbnail shows. A slice paints nothing itself, so it shows the content under it
-/// that exporting it with its first export setting writes (`figcraft_engine::cmd::file::drawn_layers`):
-/// without this a slice's preview is a blank checkerboard next to a correct export.
+/// The pixels [`thumbnail`] shows.
+#[cfg(test)]
 pub(crate) fn thumbnail_pixmap(doc: &Document, id: NodeId, px: f32) -> Option<figcraft_render::Pixmap> {
-    let slice = doc.node(id).filter(|n| matches!(n.kind, NodeKind::Slice));
-    let b = if slice.is_some() { doc.world_bounds(id)? } else { figcraft_render::export_bounds(doc, id)? };
+    thumbnail_pixmap_for_setting(doc, id, &thumbnail_setting(doc, id), px)
+}
+
+/// The pixels a thumbnail shows as `setting` exports `id`: a slice, a layer with "Ignore
+/// overlapping layers" off, or a layer with "Include bounding box" on renders the exported area.
+pub(crate) fn thumbnail_pixmap_for_setting(
+    doc: &Document,
+    id: NodeId,
+    setting: &figcraft_doc::ExportSetting,
+    px: f32,
+) -> Option<figcraft_render::Pixmap> {
+    let is_slice = doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Slice));
+    let b = figcraft_engine::cmd::file::export_area(doc, &[id], setting)?;
     let side = b.width().max(b.height());
     if !(side.is_finite() && side > 0.0) {
         return None;
     }
     let scale = (f64::from(px) / side).min(2.0);
-    if let Some(n) = slice {
-        let setting = n.exports.first().cloned().unwrap_or_default();
-        let layers = figcraft_engine::cmd::file::drawn_layers(doc, &[id], &setting);
+    if is_slice || !setting.contents_only || setting.include_bounding_box {
+        let layers = figcraft_engine::cmd::file::drawn_layers(doc, &[id], setting);
         return figcraft_render::render_area(doc, &layers, b, scale);
     }
     figcraft_render::render_node(doc, id, scale)
@@ -278,33 +305,42 @@ fn build_listing(app: &FigApp, doc: &Document, q: &str, key: (u64, String, u64))
     Listing { key, local: foldered("", local), local_styles, libraries, updates }
 }
 
-/// Re-read enabled library files that changed on disk (throttled).
-fn refresh_libraries(app: &mut FigApp, ui: &Ui) {
+/// Re-read enabled library files that changed on disk (throttled), every logic tick whether or not
+/// the Assets panel shows, so the style pickers list library styles too. A library this file
+/// hasn't tried to read yet (just opened or added) is read at once.
+pub(crate) fn refresh_libraries(app: &mut FigApp, ctx: &egui::Context) {
     let Ok(doc) = app.session.doc() else { return };
     if doc.libraries.enabled.is_empty() {
         return;
     }
     let paths: Vec<String> = doc.libraries.enabled.iter().map(|l| l.path.clone()).collect();
     let id = Id::unique("asset_libraries_checked");
-    let now = ui.input(|i| i.time);
-    let last: Option<f64> = ui.data(|d| d.get_temp(id));
-    if last.is_none_or(|l| now - l >= LIBRARY_REFRESH) {
+    // The paths the last read tried: one that was refused (too large, not on this computer) is
+    // never cached, and would otherwise be tried again every frame.
+    let tried_id = Id::unique("asset_libraries_tried");
+    let now = ctx.input(|i| i.time);
+    let last: Option<f64> = ctx.data(|d| d.get_temp(id));
+    let tried: Vec<String> = ctx.data(|d| d.get_temp(tried_id)).unwrap_or_default();
+    let unread_here = paths.iter().any(|p| !is_server_link(p) && app.session.libraries.cached(p).is_none() && !tried.contains(p));
+    if unread_here || last.is_none_or(|l| now - l >= LIBRARY_REFRESH) {
         for p in &paths {
             let _ = app.session.libraries.load(p);
         }
-        ui.data_mut(|d| d.insert_temp(id, now));
+        ctx.data_mut(|d| {
+            d.insert_temp(id, now);
+            d.insert_temp(tried_id, paths.clone());
+        });
         // Team libraries: in the background, at once for one not fetched yet.
         let sid = Id::unique("asset_server_libraries_checked");
-        let fetched: Option<f64> = ui.data(|d| d.get_temp(sid));
+        let fetched: Option<f64> = ctx.data(|d| d.get_temp(sid));
         // Only the ones you added or checked: a file can't make the app contact a server (#1097).
         let team: Vec<&String> = paths.iter().filter(|p| is_server_link(p) && app.session.library_allowed(p)).collect();
         let unread = team.iter().any(|p| app.session.libraries.cached(p).is_none());
         if !team.is_empty() && (unread || fetched.is_none_or(|l| now - l >= SERVER_REFRESH)) {
             app.session.refresh_server_libraries();
-            ui.data_mut(|d| d.insert_temp(sid, now));
+            ctx.data_mut(|d| d.insert_temp(sid, now));
         }
     }
-    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(LIBRARY_REFRESH));
 }
 
 /// The search field with the libraries button; returns the lowercase query.
@@ -313,13 +349,15 @@ fn search_row(app: &mut FigApp, ui: &mut Ui, w: f32) -> String {
     let filter_id = Id::unique("asset_filter");
     let mut filter: String = ui.data(|d| d.get_temp(filter_id)).unwrap_or_default();
     let (fr, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
-    let field = Rect::from_min_max(pos2(fr.min.x + 12.0, fr.min.y + 8.0), pos2(fr.max.x - 44.0, fr.max.y - 4.0));
+    // Mirrored, the field starts at the row's right end and the Libraries button ends it on the left.
+    let rtl = rtl(ui);
+    let field = flip_rect(rtl, fr, Rect::from_min_max(pos2(fr.min.x + 12.0, fr.min.y + 8.0), pos2(fr.max.x - 44.0, fr.max.y - 4.0)));
     let r = crate::widgets::search_box(ui, field, Id::unique("asset_filter_field"), &mut filter, tr("Search assets"));
     if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         filter.clear();
     }
     ui.data_mut(|d| d.insert_temp(filter_id, filter.clone()));
-    let br = Rect::from_center_size(pos2(fr.max.x - 26.0, field.center().y), vec2(24.0, 24.0));
+    let br = Rect::from_center_size(pos2(flip_x(rtl, fr, fr.max.x - 26.0), field.center().y), vec2(24.0, 24.0));
     let bresp = ui.interact(br, Id::unique("asset_libraries_btn"), Sense::click()).tip(tr("Libraries"));
     if bresp.hovered() {
         ui.painter().rect_filled(br, CornerRadius::same(5), t.hover);
@@ -339,9 +377,15 @@ fn updates_banner(app: &mut FigApp, ui: &mut Ui, w: f32, count: usize) {
     ui.painter().rect_filled(r, CornerRadius::same(6), t.selected_row);
     let what = trn("{n} components and styles have newer versions", count, &[]);
     ui.interact(r, Id::unique("asset_updates"), Sense::hover()).on_hover_text(what);
-    ui.painter().text(pos2(r.min.x + 10.0, r.center().y), Align2::LEFT_CENTER, tr("Library updates available"), semibold(11.0), t.text);
-    let mut child =
-        ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(r.max.x - 70.0, r.min.y + 6.0), pos2(r.max.x - 6.0, r.max.y))));
+    let rtl = rtl(ui);
+    ui.painter().text(pos2(flip_x(rtl, r, r.min.x + 10.0), r.center().y), start_align(rtl), tr("Library updates available"), semibold(11.0), t.text);
+    // The Update button at the banner's end: its left end when mirrored.
+    let end = flip_rect(rtl, r, Rect::from_min_max(pos2(r.max.x - 70.0, r.min.y + 6.0), pos2(r.max.x - 6.0, r.max.y)));
+    let mut builder = egui::UiBuilder::new().max_rect(end);
+    if rtl {
+        builder = builder.layout(egui::Layout::right_to_left(egui::Align::Min));
+    }
+    let mut child = ui.new_child(builder);
     if crate::widgets::button(&mut child, tr("Update"), true, true).clicked()
         && !crate::menus::dev_mode_refuses(app, "library.acceptUpdates")
         && let Some(v) = app.run("library.acceptUpdates", json!({}))
@@ -356,7 +400,23 @@ fn updates_banner(app: &mut FigApp, ui: &mut Ui, w: f32, count: usize) {
 fn title(ui: &mut Ui, w: f32, text: &str) {
     let t = Tokens::get(ui.ctx());
     let (hr, _) = ui.allocate_exact_size(vec2(w, 32.0), Sense::hover());
-    ui.painter().text(pos2(hr.min.x + PAD, hr.center().y), Align2::LEFT_CENTER, text, semibold(11.0), t.text);
+    let rtl = rtl(ui);
+    ui.painter().text(pos2(flip_x(rtl, hr, hr.min.x + PAD), hr.center().y), start_align(rtl), text, semibold(11.0), t.text);
+}
+
+/// A row of controls `PAD` in from the panel's start edge, running from it (from right to left
+/// when mirrored), as `ui.horizontal` lays them out from the left.
+fn start_row<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let body = |ui: &mut Ui| {
+        ui.add_space(PAD);
+        add(ui)
+    };
+    if rtl(ui) {
+        let size = vec2(ui.available_size_before_wrap().x, ui.spacing().interact_size.y);
+        ui.allocate_ui_with_layout(size, egui::Layout::right_to_left(egui::Align::Center), body).inner
+    } else {
+        ui.horizontal(body).inner
+    }
 }
 
 /// A library's (or, with `folder`, a folder's) title row with its open/closed chevron; returns
@@ -364,10 +424,15 @@ fn title(ui: &mut Ui, w: f32, text: &str) {
 fn fold_title(ui: &mut Ui, w: f32, name: &str, open: bool, folder: bool) -> bool {
     let t = Tokens::get(ui.ctx());
     let (hr, resp) = ui.allocate_exact_size(vec2(w, if folder { 26.0 } else { 32.0 }), Sense::click());
+    // At the row's start: its right end when mirrored, with a closed chevron pointing left.
+    let rtl = rtl(ui);
     let chevron = Rect::from_center_size(pos2(hr.min.x + PAD + 5.0, hr.center().y), vec2(12.0, 12.0));
-    icons::paint(ui.painter(), chevron, if open { Icon::Chevron } else { Icon::ChevronRight }, t.icon_secondary);
+    let name_x = chevron.max.x + 6.0;
+    let chevron = flip_rect(rtl, hr, chevron);
+    icons::paint(ui.painter(), chevron, crate::widgets::disclosure_icon(open, rtl), t.icon_secondary);
     let (font, col) = if folder { (regular(11.0), t.text_secondary) } else { (semibold(11.0), t.text) };
-    crate::bidi::paint_name(ui.painter(), pos2(chevron.max.x + 6.0, hr.center().y), name, font, col, hr.max.x - chevron.max.x - 6.0 - PAD);
+    let at = pos2(flip_x(rtl, hr, name_x), hr.center().y);
+    crate::bidi::paint_name_from(ui.painter(), at, rtl, name, font, col, hr.max.x - name_x - PAD);
     let tip = match (folder, open) {
         (false, true) => tr("Library: click to collapse"),
         (false, false) => tr("Library: click to expand"),
@@ -410,13 +475,17 @@ fn hint(ui: &mut Ui, text: &str) {
     let w = ui.available_width();
     let galley = ui.painter().layout(text.to_string(), regular(11.0), t.text_secondary, (w - PAD * 2.0).max(40.0));
     let (r, _) = ui.allocate_exact_size(vec2(w, galley.size().y + 12.0), Sense::hover());
-    ui.painter().galley(pos2(r.min.x + PAD, r.min.y + 2.0), galley, t.text_secondary);
+    // Mirrored, the text ends `PAD` in from the right edge, where its lines start.
+    let x = if rtl(ui) { r.max.x - PAD - galley.size().x } else { r.min.x + PAD };
+    ui.painter().galley(pos2(x, r.min.y + 2.0), galley, t.text_secondary);
 }
 
 /// Two-column thumbnail tiles; only the rows in view are laid out. The tiles in (and next to) the
 /// view go to `wanted` for their thumbnails.
 fn tiles(ui: &mut Ui, w: f32, src: &Source, list: &[Tile], thumbs: &Thumbs, wanted: &mut Vec<(Source, NodeId)>, act: &mut Option<Act>) {
     let t = Tokens::get(ui.ctx());
+    // Mirrored, a row's first tile is on the right.
+    let rtl = rtl(ui);
     let tile = ((w - PAD * 2.0 - TILE_GAP) / 2.0).max(40.0);
     let row_h = tile + TILE_LABEL + TILE_GAP;
     let rows = list.len().div_ceil(2);
@@ -430,8 +499,8 @@ fn tiles(ui: &mut Ui, w: f32, src: &Source, list: &[Tile], thumbs: &Thumbs, want
     for row in first..last {
         let y = all.min.y + row as f32 * row_h;
         for (k, item) in list.iter().skip(row * 2).take(2).enumerate() {
-            let x = all.min.x + PAD + k as f32 * (tile + TILE_GAP);
-            let r = Rect::from_min_size(pos2(x, y), vec2(tile, tile));
+            let r = flip_rect(rtl, all, Rect::from_min_size(pos2(all.min.x + PAD + k as f32 * (tile + TILE_GAP), y), vec2(tile, tile)));
+            let x = r.min.x;
             let resp = ui.interact(
                 r.union(Rect::from_min_size(r.left_bottom(), vec2(tile, TILE_LABEL))),
                 Id::unique(("asset", src, item.id.0)),
@@ -461,11 +530,12 @@ fn tiles(ui: &mut Ui, w: f32, src: &Source, list: &[Tile], thumbs: &Thumbs, want
             // Hidden when publishing: a crossed eye on the tile and a dimmer name.
             let own_hidden = *src == Source::Local && item.hidden;
             if own_hidden {
-                let badge = Rect::from_min_size(r.right_top() + vec2(-22.0, 6.0), vec2(16.0, 16.0));
+                let badge = flip_rect(rtl, r, Rect::from_min_size(r.right_top() + vec2(-22.0, 6.0), vec2(16.0, 16.0)));
                 icons::paint(ui.painter(), badge, Icon::EyeOff, t.icon_secondary);
             }
             let name_colour = if own_hidden { t.text_secondary } else { t.text };
-            crate::bidi::paint_name(ui.painter(), pos2(x, label.center().y), &item.label, regular(11.0), name_colour, tile);
+            let name_at = pos2(if rtl { r.max.x } else { x }, label.center().y);
+            crate::bidi::paint_name_from(ui.painter(), name_at, rtl, &item.label, regular(11.0), name_colour, tile);
             if *src == Source::Local {
                 crate::right::context_popup(&resp).show(|ui| {
                     if crate::right::menu_check(ui, item.hidden, tr("Hide when publishing"), "") {
@@ -491,12 +561,13 @@ fn tiles(ui: &mut Ui, w: f32, src: &Source, list: &[Tile], thumbs: &Thumbs, want
 /// Style rows (a swatch for paint styles); a click applies the style to the selection.
 fn style_rows(ui: &mut Ui, w: f32, src: &Source, list: &[StyleRow], act: &mut Option<Act>) {
     let t = Tokens::get(ui.ctx());
+    let rtl = rtl(ui);
     for s in list {
         let (r, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
         if resp.hovered() {
             ui.painter().rect_filled(r.shrink2(vec2(8.0, 1.0)), CornerRadius::same(5), t.hover);
         }
-        let icon_rect = Rect::from_center_size(pos2(r.min.x + 22.0, r.center().y), vec2(14.0, 14.0));
+        let icon_rect = Rect::from_center_size(pos2(flip_x(rtl, r, r.min.x + 22.0), r.center().y), vec2(14.0, 14.0));
         let icon = match &s.kind {
             StyleKind::Paint { paints } => {
                 if let Some(p) = paints.first() {
@@ -511,7 +582,8 @@ fn style_rows(ui: &mut Ui, w: f32, src: &Source, list: &[StyleRow], act: &mut Op
         if let Some(i) = icon {
             icons::paint(ui.painter(), icon_rect, i, t.icon_secondary);
         }
-        crate::bidi::paint_name(ui.painter(), pos2(r.min.x + 40.0, r.center().y), &s.name, regular(11.0), t.text, w - 40.0 - PAD);
+        let at = pos2(flip_x(rtl, r, r.min.x + 40.0), r.center().y);
+        crate::bidi::paint_name_from(ui.painter(), at, rtl, &s.name, regular(11.0), t.text, w - 40.0 - PAD);
         if resp.on_hover_text(trf("{name}\nClick to apply to the selection", &[("name", &s.name)])).clicked() {
             *act = Some(Act::Style(src.clone(), s.id.clone()));
         }
@@ -577,12 +649,15 @@ fn render_thumbs(ui: &Ui, w: f32, thumbs: &mut Thumbs, wanted: &[(Source, NodeId
     }
 }
 
-/// Draw the Assets panel: refresh libraries, switch to the libraries view when asked,
-/// otherwise cache a listing keyed by revision, query and library state, render local and
+/// Draw the Assets panel: repaint every `LIBRARY_REFRESH` while the file has libraries (so a
+/// library changed on disk shows; the app's tick reads it), switch to the libraries view when
+/// asked, otherwise cache a listing keyed by revision, query and library state, render local and
 /// enabled-library assets with reused thumbnails, and dispatch place, style, hide, toggle
 /// and drag actions.
 pub fn show(app: &mut FigApp, ui: &mut Ui) {
-    refresh_libraries(app, ui);
+    if app.session.doc().is_ok_and(|d| !d.libraries.enabled.is_empty()) {
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(LIBRARY_REFRESH));
+    }
     if app.ui.libraries {
         libraries_view(app, ui);
         return;
@@ -813,13 +888,16 @@ fn libraries_view(app: &mut FigApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     let w = ui.available_width();
     let (hr, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
-    let back = Rect::from_center_size(pos2(hr.min.x + 24.0, hr.center().y), vec2(24.0, 24.0));
+    // Mirrored, Back is at the header's right end and points right.
+    let rtl = rtl(ui);
+    let back = Rect::from_center_size(pos2(flip_x(rtl, hr, hr.min.x + 24.0), hr.center().y), vec2(24.0, 24.0));
     let bresp = ui.interact(back, Id::unique("asset_libraries_back"), Sense::click()).tip(tr("Back to assets"));
     if bresp.hovered() {
         ui.painter().rect_filled(back, CornerRadius::same(5), t.hover);
     }
-    icons::paint(ui.painter(), crate::widgets::icon_glyph_rect(back), Icon::ChevronLeft, t.icon);
-    ui.painter().text(pos2(back.max.x + 6.0, hr.center().y), Align2::LEFT_CENTER, tr("Libraries"), semibold(12.0), t.text);
+    icons::paint(ui.painter(), crate::widgets::icon_glyph_rect(back), if rtl { Icon::ChevronRight } else { Icon::ChevronLeft }, t.icon);
+    let title_x = if rtl { back.min.x - 6.0 } else { back.max.x + 6.0 };
+    ui.painter().text(pos2(title_x, hr.center().y), start_align(rtl), tr("Libraries"), semibold(12.0), t.text);
     if bresp.clicked() {
         app.ui.libraries = false;
         return;
@@ -862,11 +940,14 @@ fn publish_form(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
     }
     let def = library::default_selection(doc, m);
     let mut include: Vec<Value> = Vec::new();
+    // What is unchecked: withdrawn on purpose, which the publish is told, as it refuses to drop
+    // an asset the last version offered that `include` merely leaves out. That version is the
+    // server's for Publish to server, so every unchecked asset goes, offered or not.
+    let mut exclude: Vec<Value> = Vec::new();
     let mut check = |ui: &mut Ui, key: String, default: bool, label: &str| -> bool {
         let on = form.picked.get(&key).copied().unwrap_or(default);
         let mut clicked = false;
-        ui.horizontal(|ui| {
-            ui.add_space(PAD);
+        start_row(ui, |ui| {
             clicked = crate::widgets::checkbox(ui, on, label);
         });
         let on = if clicked { !on } else { on };
@@ -881,6 +962,8 @@ fn publish_form(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
             let name = doc.node(*c).map(|n| n.name.as_str()).unwrap_or_default();
             if check(ui, format!("c{}", c.0), def.components.contains(c), name) {
                 include.push(json!(c.0));
+            } else {
+                exclude.push(json!(c.0));
             }
         }
     }
@@ -890,6 +973,8 @@ fn publish_form(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
             let name = doc.style(s).map(|x| x.name.as_str()).unwrap_or_default();
             if check(ui, format!("s{s}"), def.styles.contains(s), name) {
                 include.push(json!(s));
+            } else {
+                exclude.push(json!(s));
             }
         }
     }
@@ -899,13 +984,14 @@ fn publish_form(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
             let name = doc.variables.collection_by_id(c).map(|x| x.name.as_str()).unwrap_or_default();
             if check(ui, format!("v{c}"), def.collections.contains(c), name) {
                 include.push(json!(c));
+            } else {
+                exclude.push(json!(c));
             }
         }
     }
     ui.add_space(8.0);
     let description = form.description.clone().unwrap_or_else(|| m.map(|m| m.description.clone()).unwrap_or_default());
-    ui.horizontal(|ui| {
-        ui.add_space(PAD);
+    start_row(ui, |ui| {
         if let Some(d) =
             crate::widgets::text_field(ui, Id::unique("asset_publish_description"), &description, w - PAD * 2.0, tr("Description (optional)"))
         {
@@ -915,8 +1001,7 @@ fn publish_form(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
     ui.add_space(8.0);
     let any = !include.is_empty();
     let (mut publish, mut to_server) = (false, false);
-    ui.horizontal(|ui| {
-        ui.add_space(PAD);
+    start_row(ui, |ui| {
         if server.is_some() && app.session.waiting_for(TO_SERVER) {
             crate::widgets::label(ui, tr("Publishing…"), Tokens::get(ui.ctx()).text_secondary);
             if crate::widgets::button(ui, tr("Cancel"), false, true).clicked() {
@@ -941,7 +1026,8 @@ fn publish_form(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
         }
         None => {}
     }
-    let params = (publish || to_server).then(|| json!({"description": form.description.clone().unwrap_or(description), "include": include}));
+    let params = (publish || to_server)
+        .then(|| json!({"description": form.description.clone().unwrap_or(description), "include": include, "exclude": exclude}));
     if publish
         && !crate::menus::dev_mode_refuses(app, "library.publish")
         && let Some(r) = params.clone().and_then(|p| app.run("library.publish", p))
@@ -983,8 +1069,7 @@ fn usage(app: &mut FigApp, ui: &mut Ui, w: f32, link: &str) {
     let usage_id = Id::unique(("asset_library_usage", link));
     let loading = app.session.waiting_for(USAGE);
     let (mut ask, mut stop) = (false, false);
-    ui.horizontal(|ui| {
-        ui.add_space(PAD);
+    start_row(ui, |ui| {
         if loading {
             stop = crate::widgets::button(ui, tr("Cancel"), false, true).clicked();
         } else {
@@ -1008,78 +1093,163 @@ fn usage(app: &mut FigApp, ui: &mut Ui, w: f32, link: &str) {
         });
         app.run_background(&ui.ctx().clone(), USAGE, json!({"days": period.unwrap_or(days)}), done);
     }
-    let Some(v) = shown else {
-        ui.add_space(8.0);
-        return;
-    };
+    match shown {
+        Some(v) => usage_answer(ui, w, usage_id, &v),
+        None => ui.add_space(8.0),
+    }
+}
+
+/// Show usage's answer `v`: what uses the library, the period's insertions and detachments and
+/// the rows of the list chosen (the choice kept with `id`).
+pub(crate) fn usage_answer(ui: &mut Ui, w: f32, id: Id, v: &Value) {
+    let days = v["days"].as_u64().unwrap_or(USAGE_PERIODS[0].0);
     let files = v["files"].as_array().map_or(0, Vec::len);
     let instances = v["instances"].as_u64().unwrap_or(0);
-    let files_n = |n: u64| trn("{n} files", n as usize, &[]);
-    let instances_n = |n: u64| trn("{n} instances", n as usize, &[]);
-    // Detached instances, beside what they are counted with (a server from before them keeps none).
     let known = v["detachesKnown"].as_bool().unwrap_or(false);
-    let with_detached = |used: String, n: u64| {
-        if known && n > 0 { trf("{used} · {detached}", &[("used", &used), ("detached", &trn("{n} detached", n as usize, &[]))]) } else { used }
-    };
     let used = trf("Used in {files} · {instances}", &[("files", &files_n(files as u64)), ("instances", &instances_n(instances))]);
-    hint(ui, &with_detached(used, v["detached"].as_u64().unwrap_or(0)));
+    hint(ui, &with_detached(known, used, v["detached"].as_u64().unwrap_or(0)));
     if !known {
         hint(ui, tr("This server doesn't count detached instances"));
     }
-    let actions = v["actionsKnown"].as_bool().unwrap_or(false);
-    let inserted_n = |n: u64| trn("{n} inserted", n as usize, &[]);
-    if actions {
+    let Some(kind) = usage_kind(ui, w, id, v) else {
+        ui.add_space(8.0);
+        return;
+    };
+    if let Some((i, d)) = period_totals(v, kind) {
         let label = USAGE_PERIODS.iter().find(|p| p.0 == days).map_or(USAGE_PERIODS[0].2, |p| p.2);
-        let (i, d) = (v["insertions"].as_u64().unwrap_or(0), v["detachments"].as_u64().unwrap_or(0));
-        let counts = trf("{insertions} · {detachments}", &[("insertions", &inserted_n(i)), ("detachments", &trn("{n} detached", d as usize, &[]))]);
+        // A variable mode is set, never detached: its period counts insertions alone.
+        let counts = if kind == "modes" {
+            inserted_n(i)
+        } else {
+            trf("{insertions} · {detachments}", &[("insertions", &inserted_n(i)), ("detachments", &detached_n(d))])
+        };
         hint(ui, &trf("{period}: {counts}", &[("period", &tr(label)), ("counts", &counts)]));
     } else {
         hint(ui, tr("This server doesn't count insertions"));
     }
-    let Some(kind) = usage_kind(ui, w, usage_id, &v) else {
-        ui.add_space(8.0);
-        return;
-    };
-    if kind != "components" {
-        for a in v[kind].as_array().into_iter().flatten().take(USAGE_ROWS) {
-            let (n, f) = (a["layers"].as_u64().unwrap_or(0), a["files"].as_u64().unwrap_or(0));
-            let counts = trf("{instances} in {files}", &[("instances", &trn("{n} layers", n as usize, &[])), ("files", &files_n(f))]);
-            usage_row(ui, w, a["name"].as_str().unwrap_or(tr("(no longer published)")), &counts);
-        }
-        ui.add_space(8.0);
-        return;
+    if v["assetsKnown"].as_bool() == Some(true) && v[kind].as_array().is_none_or(Vec::is_empty) {
+        hint(ui, tr("Nothing counted yet"));
     }
-    for c in v["components"].as_array().into_iter().flatten().take(USAGE_ROWS) {
+    let all_id = id.with(("all", kind));
+    let all = ui.data(|d| d.get_temp::<bool>(all_id)).unwrap_or(false);
+    let rows = if all { usize::MAX } else { USAGE_ROWS };
+    if kind == "components" {
+        component_rows(ui, w, id, v, known, rows);
+    } else {
+        asset_rows(ui, w, id, v, kind, rows);
+    }
+    // A longer list shows its first rows until asked for the rest.
+    if v[kind].as_array().map_or(0, Vec::len) > USAGE_ROWS {
+        let mut clicked = false;
+        ui.horizontal(|ui| {
+            ui.add_space(PAD);
+            clicked = crate::widgets::button(ui, if all { tr("Show fewer") } else { tr("Show all") }, false, true).clicked();
+        });
+        if clicked {
+            ui.data_mut(|d| d.insert_temp(all_id, !all));
+        }
+    }
+    ui.add_space(8.0);
+}
+
+fn files_n(n: u64) -> String {
+    trn("{n} files", n as usize, &[])
+}
+
+fn instances_n(n: u64) -> String {
+    trn("{n} instances", n as usize, &[])
+}
+
+fn inserted_n(n: u64) -> String {
+    trn("{n} inserted", n as usize, &[])
+}
+
+fn detached_n(n: u64) -> String {
+    trn("{n} detached", n as usize, &[])
+}
+
+/// `used`, with the detached instances beside it (a server from before them keeps none: `known`).
+fn with_detached(known: bool, used: String, n: u64) -> String {
+    if known && n > 0 { trf("{used} · {detached}", &[("used", &used), ("detached", &detached_n(n))]) } else { used }
+}
+
+/// `used`, with the insertions counted in the period after it.
+fn with_inserted(used: String, n: u64) -> String {
+    if n > 0 { trf("{used} · {inserted}", &[("used", &used), ("inserted", &inserted_n(n))]) } else { used }
+}
+
+/// Show usage's first `rows` rows for a style, variable or variable mode list (a mode named with
+/// its collection, as two collections often share mode names), each with its weeks' chart when
+/// the server counts them.
+fn asset_rows(ui: &mut Ui, w: f32, id: Id, v: &Value, kind: &str, rows: usize) {
+    let actions = v["assetActionsKnown"].as_bool().unwrap_or(false);
+    for (i, a) in v[kind].as_array().into_iter().flatten().take(rows).enumerate() {
+        let (n, f) = (a["layers"].as_u64().unwrap_or(0), a["files"].as_u64().unwrap_or(0));
+        let counts = trf("{instances} in {files}", &[("instances", &trn("{n} layers", n as usize, &[])), ("files", &files_n(f))]);
+        let counts = with_detached(true, with_inserted(counts, a["insertions"].as_u64().unwrap_or(0)), a["detachments"].as_u64().unwrap_or(0));
+        let name = match (a["name"].as_str(), a["collection"].as_str()) {
+            (Some(mode), Some(collection)) if kind == "modes" => trf("{collection} · {mode}", &[("collection", &collection), ("mode", &mode)]),
+            (name, _) => name.unwrap_or(tr("(no longer published)")).to_string(),
+        };
+        usage_row(ui, w, &name, &counts);
+        // A variable mode is set, never detached: its list keeps its counts alone, uncharted.
+        if actions && kind != "modes" {
+            usage_chart(ui, w, id.with((kind, i)), &name, v, a);
+        }
+    }
+}
+
+/// The chart of the row `row` of the answer `v`, week by week over its period.
+fn usage_chart(ui: &mut Ui, w: f32, id: Id, name: &str, v: &Value, row: &Value) {
+    let weeks = super::usage_chart::series(&v["periodWeeks"], row);
+    super::usage_chart::chart(ui, w, id, name, &weeks);
+}
+
+/// Show usage's first `rows` rows for the components, each with its weeks' chart when the server
+/// counts them; `known`: the server counts detached instances.
+fn component_rows(ui: &mut Ui, w: f32, id: Id, v: &Value, known: bool, rows: usize) {
+    let actions = v["actionsKnown"].as_bool().unwrap_or(false);
+    for (i, c) in v["components"].as_array().into_iter().flatten().take(rows).enumerate() {
         let name = c["name"].as_str().unwrap_or(tr("(no longer published)"));
         let (n, f) = (c["instances"].as_u64().unwrap_or(0), c["files"].as_u64().unwrap_or(0));
         let gone = c["detached"].as_u64().unwrap_or(0);
         // A component only detached (no instances left anywhere) says just that.
         let right = if n == 0 && known && gone > 0 {
-            trn("{n} detached", gone as usize, &[])
+            detached_n(gone)
         } else {
-            with_detached(trf("{instances} in {files}", &[("instances", &instances_n(n)), ("files", &files_n(f))]), gone)
+            with_detached(known, trf("{instances} in {files}", &[("instances", &instances_n(n)), ("files", &files_n(f))]), gone)
         };
-        // Inserted in the period, after what the component counts in all.
-        let added = c["insertions"].as_u64().unwrap_or(0);
-        let right = if actions && added > 0 { trf("{used} · {inserted}", &[("used", &right), ("inserted", &inserted_n(added))]) } else { right };
-        usage_row(ui, w, name, &right);
+        let added = if actions { c["insertions"].as_u64().unwrap_or(0) } else { 0 };
+        usage_row(ui, w, name, &with_inserted(right, added));
+        if actions {
+            usage_chart(ui, w, id.with(("components", i)), name, v, c);
+        }
     }
-    ui.add_space(8.0);
 }
 
-/// Which list Show usage shows: `components`, `styles` or `variables` (a choice kept with the
-/// answer's `id`), `None` for nothing to list. A server from before style and variable reports
+/// What the `kind` list of a Show usage answer adds up to in its period: insertions and
+/// detachments, `None` from a server that doesn't count them for that kind.
+pub(crate) fn period_totals(v: &Value, kind: &str) -> Option<(u64, u64)> {
+    let known = if kind == "components" { "actionsKnown" } else { "assetActionsKnown" };
+    (v[known].as_bool() == Some(true)).then(|| {
+        let rows = v[kind].as_array().map_or(&[][..], Vec::as_slice);
+        let sum = |key: &str| rows.iter().filter_map(|r| r[key].as_u64()).sum();
+        (sum("insertions"), sum("detachments"))
+    })
+}
+
+/// Which list Show usage shows: `components`, `styles`, `variables` or `modes` (a choice kept with
+/// the answer's `id`), `None` for nothing to list. A server from before style and variable reports
 /// shows just components, and says so.
 fn usage_kind(ui: &mut Ui, w: f32, id: Id, v: &Value) -> Option<&'static str> {
-    const KINDS: [(&str, &str); 3] = [("components", "Components"), ("styles", "Styles"), ("variables", "Variables")];
+    const KINDS: [(&str, &str); 4] = [("components", "Components"), ("styles", "Styles"), ("variables", "Variables"), ("modes", "Variable modes")];
     if v["assetsKnown"].as_bool() != Some(true) {
         hint(ui, tr("This server doesn't count styles and variables"));
         return Some(KINDS[0].0);
     }
     let id = id.with("kind");
     let mut at = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0);
-    ui.horizontal(|ui| {
-        ui.add_space(PAD);
+    start_row(ui, |ui| {
         let chosen = KINDS.get(at).map_or("", |k| tr(k.1));
         let resp = crate::widgets::dropdown(ui, chosen, w - PAD * 2.0, None);
         crate::right::menu_popup(&resp).width(w - PAD * 2.0).show(|ui| {
@@ -1092,20 +1262,18 @@ fn usage_kind(ui: &mut Ui, w: f32, id: Id, v: &Value) -> Option<&'static str> {
         });
     });
     ui.data_mut(|d| d.insert_temp(id, at));
-    let kind = KINDS.get(at)?.0;
-    if v[kind].as_array().is_none_or(Vec::is_empty) {
-        hint(ui, tr("Nothing counted yet"));
-    }
-    Some(kind)
+    Some(KINDS.get(at)?.0)
 }
 
 /// A Show usage row: two lines, as the counts don't leave a name room on one.
 fn usage_row(ui: &mut Ui, w: f32, name: &str, counts: &str) {
     let t = Tokens::get(ui.ctx());
     let (r, _) = ui.allocate_exact_size(vec2(w, 34.0), Sense::hover());
-    crate::bidi::paint_name(ui.painter(), pos2(r.min.x + PAD, r.min.y + 10.0), name, regular(11.0), t.text, w - PAD * 2.0);
+    let rtl = rtl(ui);
+    let x = flip_x(rtl, r, r.min.x + PAD);
+    crate::bidi::paint_name_from(ui.painter(), pos2(x, r.min.y + 10.0), rtl, name, regular(11.0), t.text, w - PAD * 2.0);
     let counts = crate::widgets::elide_font(ui, counts, w - PAD * 2.0, regular(10.0));
-    ui.painter().text(pos2(r.min.x + PAD, r.min.y + 25.0), Align2::LEFT_CENTER, counts, regular(10.0), t.text_secondary);
+    ui.painter().text(pos2(x, r.min.y + 25.0), start_align(rtl), counts, regular(10.0), t.text_secondary);
 }
 
 /// Draw the libraries enabled in this file with version/count/status, remove and swap
@@ -1118,6 +1286,7 @@ fn enabled_libraries(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
     }
     let (mut remove, mut swap) = (None, None);
     let swappable = doc.libraries.enabled.len() > 1;
+    let rtl = rtl(ui);
     for l in &doc.libraries.enabled {
         let (r, _) = ui.allocate_exact_size(vec2(w, 44.0), Sense::hover());
         let status = match app.session.libraries.cached(&l.path) {
@@ -1148,11 +1317,14 @@ fn enabled_libraries(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
         let text_w = w - PAD - if swappable { 72.0 } else { 44.0 };
         let name = ui.painter().layout_no_wrap(l.name.clone(), semibold(11.0), t.text);
         let line = ui.painter().layout(status.0, regular(10.0), status.1, text_w);
-        let clip = Rect::from_min_size(pos2(r.min.x + PAD, r.min.y), vec2(text_w, r.height()));
-        ui.painter().with_clip_rect(clip).galley(pos2(r.min.x + PAD, r.min.y + 6.0), name, t.text);
-        ui.painter().with_clip_rect(clip).galley(pos2(r.min.x + PAD, r.min.y + 23.0), line, t.text_secondary);
+        // Mirrored, the name and status start at the row's right end and its buttons end it on the left.
+        let clip = flip_rect(rtl, r, Rect::from_min_size(pos2(r.min.x + PAD, r.min.y), vec2(text_w, r.height())));
+        let x = |g: &egui::Galley| if rtl { clip.max.x - g.size().x } else { clip.min.x };
+        let (name_x, line_x) = (x(&name), x(&line));
+        ui.painter().with_clip_rect(clip).galley(pos2(name_x, r.min.y + 6.0), name, t.text);
+        ui.painter().with_clip_rect(clip).galley(pos2(line_x, r.min.y + 23.0), line, t.text_secondary);
         ui.interact(clip, Id::unique(("asset_lib_row", &l.id)), Sense::hover()).on_hover_text(shown_path(&l.path));
-        let x = Rect::from_center_size(pos2(r.max.x - 24.0, r.center().y), vec2(24.0, 24.0));
+        let x = Rect::from_center_size(pos2(flip_x(rtl, r, r.max.x - 24.0), r.center().y), vec2(24.0, 24.0));
         let xr = ui.interact(x, Id::unique(("asset_lib_remove", &l.id)), Sense::click()).tip(tr("Remove library from this file"));
         if xr.hovered() {
             ui.painter().rect_filled(x, CornerRadius::same(5), t.hover);
@@ -1162,7 +1334,7 @@ fn enabled_libraries(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
             remove = Some(l.id.clone());
         }
         if swappable {
-            let sw = Rect::from_center_size(pos2(r.max.x - 52.0, r.center().y), vec2(24.0, 24.0));
+            let sw = Rect::from_center_size(pos2(flip_x(rtl, r, r.max.x - 52.0), r.center().y), vec2(24.0, 24.0));
             let sr = ui
                 .interact(sw, Id::unique(("asset_lib_swap", &l.id)), Sense::click())
                 .tip(tr("Swap library: use another library's assets of the same names"));
@@ -1184,8 +1356,7 @@ fn enabled_libraries(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
     let unchecked = doc.libraries.enabled.iter().any(|l| is_server_link(&l.path) && !app.session.library_allowed(&l.path));
     if unchecked {
         hint(ui, tr("This file uses team libraries on servers you haven't used here. They aren't contacted until you check them."));
-        ui.horizontal(|ui| {
-            ui.add_space(PAD);
+        start_row(ui, |ui| {
             if crate::widgets::button(ui, tr("Check for updates"), false, true).clicked() && !crate::menus::dev_mode_refuses(app, CHECK) {
                 app.run(CHECK, json!({}));
             }
@@ -1193,17 +1364,13 @@ fn enabled_libraries(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
     }
     ui.add_space(4.0);
     let mut add = false;
-    ui.horizontal(|ui| {
-        ui.add_space(PAD);
+    start_row(ui, |ui| {
         add = crate::widgets::button(ui, tr("Add library file…"), false, true).clicked();
     });
     ui.add_space(4.0);
-    let pasted = ui
-        .horizontal(|ui| {
-            ui.add_space(PAD);
-            crate::widgets::text_field(ui, Id::unique("asset_add_link"), "", w - PAD * 2.0, tr("Paste a team library link (a view link)"))
-        })
-        .inner;
+    let pasted = start_row(ui, |ui| {
+        crate::widgets::text_field(ui, Id::unique("asset_add_link"), "", w - PAD * 2.0, tr("Paste a team library link (a view link)"))
+    });
     if let Some(link) = pasted.map(|l| l.trim().to_string()).filter(|l| !l.is_empty())
         && !crate::menus::dev_mode_refuses(app, ADD)
     {
@@ -1211,8 +1378,7 @@ fn enabled_libraries(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
     }
     if app.session.waiting_for(ADD) {
         hint(ui, tr("Fetching from the server…"));
-        ui.horizontal(|ui| {
-            ui.add_space(PAD);
+        start_row(ui, |ui| {
             if crate::widgets::button(ui, tr("Cancel"), false, true).clicked() {
                 app.cancel_background(ADD);
             }

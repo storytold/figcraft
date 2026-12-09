@@ -42,18 +42,25 @@ use crate::widgets;
 
 mod actions;
 mod chrome;
+mod detail;
 mod device;
 mod draw;
 mod input;
 mod layout;
+mod media;
 mod navigate;
 mod player;
 mod scroll;
 mod transition;
 
 #[cfg(test)]
+mod picture_tests;
+
+#[cfg(test)]
 use chrome::choose_device;
-pub use chrome::{Pane, PresentTab, pane_id, show, show_pane};
+pub use chrome::{Pane, PresentTab, PresentWindow, open_window, pane_id, show, show_pane, show_window};
+#[cfg(test)]
+pub(crate) use chrome::{own_title_bar, pane_captions, pane_title_bar, pane_window};
 pub use layout::Place;
 #[cfg(test)]
 use layout::{FULL, layout};
@@ -71,6 +78,35 @@ struct Waiting {
     rect: Option<Rect>,
     root: NodeId,
     due: f64,
+}
+
+/// A key or controller button held down in the player: its name (and the keyboard's key, none for
+/// a controller button), the modifiers held as it went down, since when (the player's clock), and
+/// the key/gamepad presses with a hold time it has fired.
+#[derive(Clone, Debug)]
+struct Held {
+    name: String,
+    key: Option<egui::Key>,
+    mods: KeyMods,
+    since: f64,
+    fired: Vec<(NodeId, usize)>,
+    /// The prototype took it as it went down (it has a press or release on it then; a controller
+    /// button always): only then do its hold times and release play, and its repeats are the
+    /// player's too. One that went down as the editor's stays the editor's until let go of.
+    owned: bool,
+}
+
+/// A key or controller button going down or up in the player: its name, the keyboard's key and
+/// modifiers (none for a controller button), and when (the player's clock).
+#[derive(Clone, Debug)]
+struct KeyEvent {
+    name: String,
+    key: Option<(egui::Key, egui::Modifiers)>,
+    down: bool,
+    at: f64,
+    /// The prototype took it from the editor as it arrived (a controller button always is). One
+    /// left to the editor then is never played by the prototype later, so a key can't act twice.
+    claimed: bool,
 }
 
 /// A page in the player's history (what Back returns to, and how).
@@ -108,6 +144,13 @@ struct FrameTex {
     tex: egui::TextureHandle,
     /// Page-space rect the texture covers.
     bounds: figcraft_geom::Rect,
+    /// The document a whole-frame texture was drawn from: a later revision that draws the frame the
+    /// same way keeps the texture ([`same_picture`]). None for a detail.
+    doc: Option<Arc<Document>>,
+    /// The text layout generation the texture was drawn with (see [`layout_generation`]).
+    fonts: u64,
+    /// The presenter's texture counter when the texture was last drawn or kept (see [`Presenter::evict_textures`]).
+    used: u64,
 }
 
 /// A transition in progress from a captured state to the current one.
@@ -122,6 +165,8 @@ struct Anim {
     /// Started by a drag: while the pointer stays down the transition follows it (where the drag
     /// began, the unit vector it moves along and the distance that completes it, screen points).
     follow: Option<(Pos2, Vec2, f32)>,
+    /// A frame of it has been drawn (a Smart Animate's clock starts once its first frame is ready).
+    shown: bool,
 }
 
 /// What a wheel or drag scrolls: a frame with overflow (offsets in page units), or the whole view
@@ -290,17 +335,49 @@ pub struct Presenter {
     scroll_anim: Option<ScrollAnim>,
     anim: Option<Anim>,
     anim_tex: Option<egui::TextureHandle>,
+    /// The fraction of the device resolution smart-animate frames are rendered at, so a heavy
+    /// frame still renders within [`draw::ANIM_FRAME_MS`] and the motion keeps its in-between
+    /// frames (see [`draw::next_anim_detail`]). Kept from one transition to the next.
+    anim_detail: f64,
+    /// Tests: the milliseconds a smart-animate frame takes at a resolution, in place of the
+    /// measured time.
+    #[cfg(test)]
+    anim_cost: Option<fn(f64) -> f64>,
+    /// Tests: every image the player uploads to draw, in order: a smart-animate frame (None) or a
+    /// screen's texture.
+    #[cfg(test)]
+    uploaded: Vec<(Option<NodeId>, egui::ColorImage)>,
     temp: Option<Temp>,
     textures: HashMap<NodeId, FrameTex>,
+    /// Counts the whole-frame textures drawn or kept, for the least recently used to be let go.
+    texture_tick: u64,
+    /// The part of the presented frame in view, drawn at device scale over the (capped) whole-frame
+    /// texture; `bounds` is the page area it covers.
+    detail: Option<(NodeId, FrameTex)>,
+    /// The last detail asked of `detail_worker`. Until it arrives the capped texture shows (or the
+    /// last detail at that scale still covering the view).
+    detail_asked: Option<detail::Asked>,
+    detail_worker: Option<detail::DetailWorker>,
+    /// The page area in view and the pixel scale it was drawn at last frame: a change is motion,
+    /// which the detail waits out.
+    last_view: Option<(figcraft_geom::Rect, f64)>,
     /// Small current-screen preview in the full-window bar, cached until its content changes.
     bar_thumb: Option<(NodeId, usize, egui::TextureHandle)>,
     arrived: f64,
     delays_fired: HashSet<(NodeId, usize)>,
+    /// Video layers whose playback an action changed (videos start over when a screen shows).
+    media: HashMap<NodeId, media::Media>,
+    /// How many times each video trigger (layer, interaction) had come round at the last look.
+    media_seen: HashMap<(NodeId, usize), u64>,
     /// When each instance last changed variant (Change to): its After delay timers count from then.
     swapped: HashMap<NodeId, f64>,
     /// Mouse triggers waiting out their delay.
     waiting: Vec<Waiting>,
     hovered: Vec<NodeId>,
+    /// A finger drives the pointer (since the last touch, until a mouse moves).
+    touch: bool,
+    /// The pointer had a position last frame.
+    had_pointer: bool,
     press: Option<Pos2>,
     dragged: bool,
     flash_until: f64,
@@ -330,6 +407,9 @@ pub struct Presenter {
     pan: Option<(f64, f64)>,
     /// How far the view can pan, and the zoom it shows at (from the last layout).
     pan_range: (f64, f64),
+    /// Without a device, the part of the presented frame the window shows (page units) when the
+    /// frame is bigger: the window is then its screen (from the last layout).
+    window: Option<(f64, f64)>,
     zoom: f64,
     /// Scrolling that carries on after the input let go.
     fling: Option<Fling>,
@@ -339,8 +419,14 @@ pub struct Presenter {
     sections: HashMap<NodeId, NodeId>,
     /// The frame shown last, where it was placed and what it could draw into (comment pins go there).
     shown: Option<(NodeId, Place, Rect)>,
-    /// Controller buttons pressed since the last frame (as key trigger names), for the next frame.
-    pub pads: Vec<String>,
+    /// Controller buttons pressed (true) and let go of (false) since the last frame, in order (as
+    /// key trigger names), for the next frame.
+    pub pads: Vec<(String, bool)>,
+    /// Keys and controller buttons going down and up, in order, that the player hasn't played yet
+    /// (one interaction fires a frame: the rest wait for the next).
+    key_queue: Vec<KeyEvent>,
+    /// The keys and controller buttons held down, for key/gamepad hold times and releases.
+    held: Vec<Held>,
     /// The prototype has gamepad triggers: the player polls the controllers.
     uses_pads: bool,
     /// The controller buttons held at the last poll (bit i: standard layout index i).
@@ -373,14 +459,28 @@ impl Presenter {
             scroll_anim: None,
             anim: None,
             anim_tex: None,
+            anim_detail: 1.0,
+            #[cfg(test)]
+            anim_cost: None,
+            #[cfg(test)]
+            uploaded: Vec::new(),
             temp: None,
             textures: HashMap::new(),
+            texture_tick: 0,
+            detail: None,
+            detail_asked: None,
+            detail_worker: None,
+            last_view: None,
             bar_thumb: None,
             arrived: -1.0,
             delays_fired: HashSet::new(),
+            media: HashMap::new(),
+            media_seen: HashMap::new(),
             swapped: HashMap::new(),
             waiting: Vec::new(),
             hovered: Vec::new(),
+            touch: false,
+            had_pointer: false,
             press: None,
             dragged: false,
             flash_until: 0.0,
@@ -394,12 +494,15 @@ impl Presenter {
             view: PresentView::default(),
             pan: None,
             pan_range: (0.0, 0.0),
+            window: None,
             zoom: 1.0,
             fling: None,
             wheel: None,
             sections: HashMap::new(),
             shown: None,
             pads: Vec::new(),
+            key_queue: Vec::new(),
+            held: Vec::new(),
             uses_pads: false,
             pads_held: 0,
             widget_clicks: Vec::new(),
@@ -468,6 +571,11 @@ mod tail_tests;
 
 #[cfg(test)]
 mod delay_tests;
+#[cfg(test)]
+mod media_tests;
+
+#[cfg(test)]
+mod key_hold_tests;
 
 #[cfg(test)]
 mod afterdelay_chain_tests;
@@ -477,3 +585,6 @@ mod overlay_anchor_tests;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod touch_tests;

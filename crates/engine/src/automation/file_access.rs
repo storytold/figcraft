@@ -40,6 +40,7 @@ pub enum Access {
 pub struct Roots {
     read: Vec<PathBuf>,
     write: Vec<PathBuf>,
+    allowed_servers: Vec<String>,
 }
 
 impl Roots {
@@ -55,12 +56,28 @@ impl Roots {
                 })
                 .collect::<std::result::Result<Vec<_>, String>>()
         };
-        Ok(Self { read: resolve("--automation-read-root", read)?, write: resolve("--automation-write-root", write)? })
+        Ok(Self { read: resolve("--automation-read-root", read)?, write: resolve("--automation-write-root", write)?, allowed_servers: Vec::new() })
+    }
+
+    /// Roots that let nothing be read or written: for agents whose folders couldn't be opened.
+    pub fn none() -> Self {
+        Self { read: Vec::new(), write: Vec::new(), allowed_servers: Vec::new() }
+    }
+
+    /// Also allow headless collaboration joins to explicitly approved servers.
+    pub fn with_allowed_servers(mut self, servers: Vec<String>) -> Self {
+        self.allowed_servers = servers;
+        self
+    }
+
+    /// Servers an automation session may join through its collaboration link.
+    pub fn allowed_servers(&self) -> &[String] {
+        &self.allowed_servers
     }
 
     /// The resolved path to use for `access` to `path`, or why it is refused.
     pub fn check(&self, path: &Path, access: Access) -> std::result::Result<PathBuf, String> {
-        let asked = path.display();
+        let asked = taken_as(path);
         let (roots, what) = match access {
             Access::Read => ([self.read.as_slice(), self.write.as_slice()].concat(), "read"),
             Access::Write => (self.write.clone(), "written"),
@@ -74,7 +91,7 @@ impl Roots {
                 }
                 Some(Unresolved::Spelled(_)) => return Err(format!("automation path rejected: {asked} names a device, not a file")),
                 // Where a link leads is only told by the usual message: it would say what is there.
-                Some(Unresolved::Linked) => return Err(outside(asked, &roots, what)),
+                Some(Unresolved::Linked) => return Err(outside(&asked, &roots, what)),
                 None => {}
             }
         }
@@ -85,20 +102,130 @@ impl Roots {
             Err(why) if inside_as_far_as_it_exists(path, &roots) => return Err(format!("automation path rejected: {asked}: {why}")),
             Err(_) => {}
         }
-        Err(outside(asked, &roots, what))
+        Err(outside(&asked, &roots, what))
     }
 
     /// The folders as JSON, resolved: `{read: [every folder that may be read], write: [the write roots]}`.
     pub fn to_json(&self) -> serde_json::Value {
         let list = |v: &[PathBuf]| v.iter().map(|p| shown(p)).collect::<Vec<_>>();
-        serde_json::json!({"read": list(&[self.read.as_slice(), self.write.as_slice()].concat()), "write": list(&self.write)})
+        serde_json::json!({
+            "read": list(&[self.read.as_slice(), self.write.as_slice()].concat()),
+            "write": list(&self.write),
+            "allowedServers": self.allowed_servers
+        })
+    }
+
+    /// The folder files may be opened from (the first read root, else the first write root) and
+    /// the one they may be saved to (the first write root): what `agent_folders` names.
+    pub fn folders(&self) -> (Option<&Path>, Option<&Path>) {
+        let write = self.write.first().map(PathBuf::as_path);
+        (self.read.first().map(PathBuf::as_path).or(write), write)
+    }
+}
+
+/// The `agent_folders` answer (`agent.folders`) for requests confined to `roots`: the suite's
+/// `{read_folder, write_folder}` (`null` for a direction they may not use) with `confined`
+/// (`false`: not confined, as on the `--control` channel of an app started without roots) and
+/// `roots`, every folder they may read and write ([`Roots::to_json`], `null` when not confined).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn folders_answer(roots: Option<&Roots>) -> serde_json::Value {
+    let mut folders = craft_control::agents::AgentFolders::default();
+    // As the person typed them, without the `\\?\` a resolved Windows path carries.
+    if let Some((read, write)) = roots.map(Roots::folders) {
+        folders.read = read.map(|p| PathBuf::from(shown(p)));
+        folders.write = write.map(|p| PathBuf::from(shown(p)));
+    }
+    let mut answer = craft_control::agents::folders_answer(&folders);
+    answer["confined"] = serde_json::json!(roots.is_some());
+    answer["roots"] = roots.map_or(serde_json::Value::Null, Roots::to_json);
+    answer
+}
+
+/// The key under which `figcraft-cli mcp` sends the open window the roots it was given, with the
+/// request's own parameters under [`WITHIN_PARAMS`]: only `method` and `params` reach the window's
+/// agents forwarder, which takes them apart again ([`unwrap_within`]).
+pub const WITHIN: &str = "automationWithin";
+/// The request's own parameters beside [`WITHIN`].
+pub const WITHIN_PARAMS: &str = "automationParams";
+/// What `figcraft-cli mcp` asks the open window right after signing in, before it sends a call
+/// with its roots ([`wrap_within`]): only a window whose agents forwarder checks them
+/// ([`lies_within`]) answers `{"within": true}`. An older one doesn't know the request, and gets no
+/// call, as it would run the wrapped parameters as they are and confine nothing to the roots.
+pub const WITHIN_PROBE: &str = "agent.within";
+
+/// `params` sent with `within` (a [`Roots::to_json`]): the window runs the request only while the
+/// folders it confines the request to lie inside them ([`lies_within`]).
+pub fn wrap_within(params: serde_json::Value, within: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({ WITHIN: within, WITHIN_PARAMS: params })
+}
+
+/// `params` as [`wrap_within`] sent them, and the roots they came with; anything else as it is.
+pub fn unwrap_within(params: serde_json::Value) -> (serde_json::Value, Option<serde_json::Value>) {
+    match params {
+        serde_json::Value::Object(mut fields) if fields.len() == 2 && fields.contains_key(WITHIN) && fields.contains_key(WITHIN_PARAMS) => {
+            let within = fields.remove(WITHIN);
+            (fields.remove(WITHIN_PARAMS).unwrap_or_default(), within)
+        }
+        other => (other, None),
+    }
+}
+
+/// Whether a request confined to `roots` (`None`: not confined) stays inside `within`, the roots
+/// the sender was given ([`wrap_within`]): every folder it may read inside one `within` may read,
+/// every folder it may write inside one `within` may write. Checked with the very roots the request
+/// then runs under, so nothing can change them between the check and the run (rule 18). The folders
+/// in `within` come with the request, so they are compared by name and never looked up on disk
+/// (a lookup of a network path would contact that computer, #1094): each must be absolute, without
+/// `.` or `..`, as the sender's own resolved roots are, and anything else is refused.
+pub fn lies_within(roots: Option<&Roots>, within: &serde_json::Value) -> std::result::Result<(), String> {
+    let refuse = |why: String| Err(format!("this request may reach files outside the folders `figcraft-cli mcp` was given: {why}"));
+    let Some(roots) = roots else {
+        return refuse("the window doesn't confine it to any folder".into());
+    };
+    let list = |key: &str| -> Option<Vec<String>> { within.get(key)?.as_array()?.iter().map(|p| p.as_str().map(str::to_string)).collect() };
+    let (Some(read), Some(write)) = (list("read"), list("write")) else {
+        return refuse(format!("no folders came with it ({within})"));
+    };
+    let named = |dirs: Vec<String>| -> std::result::Result<Vec<PathBuf>, String> {
+        dirs.into_iter()
+            .map(|d| {
+                let path = PathBuf::from(&d);
+                let plain = path.is_absolute() && path.components().all(|c| !matches!(c, Component::CurDir | Component::ParentDir));
+                if plain { Ok(path) } else { Err(format!("{d}: not an absolute folder")) }
+            })
+            .collect()
+    };
+    let (given_read, given_write) = match (named(read), named(write)) {
+        (Ok(read), Ok(write)) => (read, write),
+        (Err(e), _) | (_, Err(e)) => return refuse(e),
+    };
+    let given_any = [given_read.as_slice(), given_write.as_slice()].concat();
+    let inside = |folder: &Path, given: &[PathBuf]| given.iter().any(|g| Path::new(&shown(folder)).starts_with(g));
+    let reads = roots.read.iter().chain(&roots.write).all(|f| inside(f, &given_any));
+    let writes = roots.write.iter().all(|f| inside(f, &given_write));
+    if reads && writes {
+        return Ok(());
+    }
+    refuse(format!(
+        "the window's folders are {}, those it was given {within}; give it automation roots that hold FigCraft's agent folders (Preferences › AI agents), or the roots FigCraft was started with",
+        roots.to_json()
+    ))
+}
+
+/// `path` as a refusal names it. A relative path also says what it was taken as: it is made absolute
+/// against the working folder, which differs between a headless server and an app it attaches to.
+/// That is done by name, so it tells nothing about what is on disk.
+fn taken_as(path: &Path) -> String {
+    match std::path::absolute(path) {
+        Ok(abs) if path.is_relative() => format!("{} (taken as {})", path.display(), shown(&abs)),
+        _ => path.display().to_string(),
     }
 }
 
 /// Why `asked` is refused: it is outside every one of `roots`, the folders that may be `what`
 /// ("read" or "written"). The message lists those folders, or says that no folder may be `what`
 /// when `roots` is empty.
-fn outside(asked: std::path::Display<'_>, roots: &[PathBuf], what: &str) -> String {
+fn outside(asked: &str, roots: &[PathBuf], what: &str) -> String {
     if roots.is_empty() {
         return format!("automation path rejected: no folder may be {what} (no root for it was given): {asked}");
     }
@@ -389,7 +516,7 @@ fn plain_name(name: &OsStr) -> std::result::Result<(), String> {
 /// Whether Windows opens a device for file or folder name `n`: `CON`, `PRN`, `AUX`, `NUL`,
 /// `CONIN$`, `CONOUT$`, `COM1`…`COM9` and `LPT1`…`LPT9` (also with `¹`, `²` or `³`), in any case,
 /// and with anything after a dot or a colon or trailing spaces (`nul.txt`, `COM1 .png`, `con:x`).
-fn device_name(n: &str) -> bool {
+pub(crate) fn device_name(n: &str) -> bool {
     let stem = n.split(['.', ':']).next().unwrap_or_default().trim_end().to_ascii_uppercase();
     matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
         || ((stem.starts_with("COM") || stem.starts_with("LPT"))
@@ -440,6 +567,45 @@ pub fn current() -> Option<Arc<Roots>> {
     ROOTS.with(|r| r.borrow().clone())
 }
 
+thread_local! {
+    static AUTOMATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BY_PERSON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with the thread-local `flag` set, putting the outer value back, also when `f` panics.
+fn with_flag<R>(flag: &'static std::thread::LocalKey<std::cell::Cell<bool>>, f: impl FnOnce() -> R) -> R {
+    struct Restore(&'static std::thread::LocalKey<std::cell::Cell<bool>>, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            self.0.with(|a| a.set(self.1));
+        }
+    }
+    let _restore = Restore(flag, flag.with(|a| a.replace(true)));
+    f()
+}
+
+/// Run `f` as a request from outside the person's own hands: the control channel (`--control`,
+/// `--attach`), an agent in the open window, the in-app agent. What only the person may choose
+/// ([`automated`]) is refused inside it, with or without automation roots, also within
+/// [`by_person`].
+pub fn from_automation<R>(f: impl FnOnce() -> R) -> R {
+    with_flag(&AUTOMATED, f)
+}
+
+/// Run `f` as the person's own input in the window (their pointer and keys), which a window
+/// started with automation roots confines too: there the roots alone don't make it automation, so
+/// the person still changes what only they may choose. [`from_automation`] inside it still counts.
+pub fn by_person<R>(f: impl FnOnce() -> R) -> R {
+    with_flag(&BY_PERSON, f)
+}
+
+/// Whether this thread runs a request from automation now ([`from_automation`]) or confined to
+/// automation roots outside the person's own input ([`by_person`]): then nothing may grant agents
+/// more, such as letting them into the window.
+pub fn automated() -> bool {
+    AUTOMATED.with(std::cell::Cell::get) || (current().is_some() && !BY_PERSON.with(std::cell::Cell::get))
+}
+
 /// Why this thread's work may not reach the network now, if it may not (#1095): the automation
 /// roots keep an agent to the folders it was given, so while they confine it nothing is published,
 /// hosted, joined or fetched from a server either. The engine reaches the network only through the
@@ -449,8 +615,7 @@ pub fn network_refused() -> Option<String> {
 }
 
 /// What a confined command that would reach the network says.
-pub const NETWORK_REFUSED: &str =
-    "automation roots are set: commands don't reach the network (publishing, live sessions, team libraries and plugin directories are off)";
+pub const NETWORK_REFUSED: &str = "automation roots are set: commands don't reach the network (publishing, live sessions, team libraries, plugin directories, link previews and plugin web requests are off)";
 
 /// The path to use for `access` to `path`: resolved when confined, else as given.
 pub fn allow(path: impl AsRef<Path>, access: Access) -> Result<PathBuf> {
@@ -544,11 +709,89 @@ pub fn exists(path: impl AsRef<Path>) -> bool {
     metadata(path).is_ok()
 }
 
+/// Whether the file system says `path` isn't there: not when it may not be read, or when looking
+/// fails another way (no permission now, a drive not ready), which may pass.
+pub fn is_gone(path: impl AsRef<Path>) -> bool {
+    allow(path.as_ref(), Access::Read).is_ok_and(|p| std::fs::metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
+}
+
 /// The paths of the entries of folder `path`.
 pub fn read_dir(path: impl AsRef<Path>) -> Result<Vec<PathBuf>> {
     let path = path.as_ref();
     let dir = allow(path, Access::Read)?;
     Ok(std::fs::read_dir(&dir).map_err(io(path))?.flatten().map(|e| e.path()).collect())
+}
+
+/// Open a regular file at `path` for reading after checking automation roots and size cap `max`,
+/// returning the resolved path, open file handle, and byte length (#1114, #1313).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_capped(path: impl AsRef<Path>, max: u64) -> Result<(PathBuf, std::fs::File, u64)> {
+    let path = path.as_ref();
+    let p = allow(path, Access::Read)?;
+    let refuse = |why: String| EngineError::Other(format!("{}: {why}", path.display()));
+    let meta = std::fs::metadata(&p).map_err(io(path))?;
+    if meta.is_dir() {
+        return Err(refuse("is a folder, not a file".into()));
+    }
+    if !meta.is_file() {
+        return Err(refuse("isn't a regular file (a device or a pipe?), so it isn't read".into()));
+    }
+    if meta.len() > max {
+        return Err(refuse(format!("is {}, more than the {} allowed here", size(meta.len()), size(max))));
+    }
+    let f = std::fs::File::open(&p).map_err(io(path))?;
+    let meta = f.metadata().map_err(io(path))?;
+    if !meta.is_file() {
+        return Err(refuse("isn't a regular file (a device or a pipe?), so it isn't read".into()));
+    }
+    if meta.len() > max {
+        return Err(refuse(format!("is {}, more than the {} allowed here", size(meta.len()), size(max))));
+    }
+    Ok((p, f, meta.len()))
+}
+
+/// If `path` is a native `.figcraft` ZIP archive on disk, open it directly through the seekable
+/// lazy-image reader without copying the whole file into memory (#1313). Returns `Ok(None)` if
+/// the file is not a native `.figcraft` ZIP (e.g. bare JSON, `.fig`, `.sketch`), leaving the
+/// caller to fall back to the byte-buffer loader.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_native_file(path: impl AsRef<Path>, max: u64) -> Result<Option<figcraft_format::Loaded>> {
+    let (resolved, mut file, len) = open_capped(path, max)?;
+    if !figcraft_format::is_native_archive_file(&mut file).map_err(|e| EngineError::Other(e.to_string()))? {
+        return Ok(None);
+    }
+    figcraft_format::load_file_from(&resolved, file, len, figcraft_format::DEFAULT_ENCODED_CACHE_BYTES)
+        .map(Some)
+        .map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// Stream a `.figcraft` archive with history and branches directly to `path` through a sibling
+/// staging file and atomic rename, enforcing automation write roots (#1313). `before_replace` runs
+/// right before the rename and can still refuse it; what it returns is held until the rename is
+/// done. Returns bytes written.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_native_file<Held>(
+    path: impl AsRef<Path>,
+    doc: &figcraft_doc::Document,
+    thumbnail_png: Option<&[u8]>,
+    versions: &[figcraft_format::Version],
+    branches: &[figcraft_format::Branch],
+    extra_stores: &[Arc<dyn figcraft_doc::ImageLoader>],
+    before_replace: impl FnOnce() -> Result<Held>,
+) -> Result<u64> {
+    let path = path.as_ref();
+    let dest = allow(path, Access::Write)?;
+    let mut refused = None;
+    let check = || {
+        before_replace().map_err(|e| {
+            let format_error = figcraft_format::FormatError::Io(e.to_string());
+            refused = Some(e);
+            format_error
+        })
+    };
+    let written = figcraft_format::save_file_with_history(doc, &dest, thumbnail_png, versions, branches, extra_stores, check);
+    // The refusal keeps its own error, not the format crate's wording of it.
+    refused.map_or_else(|| written.map_err(|e| EngineError::Other(e.to_string())), Err)
 }
 
 /// Write `bytes` to `path` through a uniquely named staging file and one atomic rename (see
@@ -568,10 +811,51 @@ fn write_atomic(_: &Path, _: &[u8]) -> std::io::Result<()> {
     Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "no file system in the browser"))
 }
 
+/// A file's saved generation. Identity distinguishes atomic replacements made within the same
+/// filesystem timestamp tick, even when the encoded files have the same length (#1388).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stamp {
+    pub(crate) len: u64,
+    pub(crate) modified: Option<std::time::SystemTime>,
+    pub(crate) identity: Option<u64>,
+}
+
+/// Read a confined file's size, modification time and native identity without retaining an open
+/// descriptor. Non-files and paths outside the active read roots are refused.
+pub fn stamp(path: impl AsRef<Path>) -> Result<Stamp> {
+    use std::hash::{Hash, Hasher};
+
+    let path = allow(path, Access::Read)?;
+    let metadata = std::fs::metadata(&path).map_err(io(&path))?;
+    if !metadata.is_file() {
+        return Err(EngineError::Other(format!("{} is not a file", path.display())));
+    }
+    // same-file hashes its platform's file identity (device/inode or volume/file index). Drop
+    // the handle here: watching many files must not keep one descriptor open for each of them.
+    let identity = same_file::Handle::from_path(&path).ok().map(|handle| {
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        handle.hash(&mut hash);
+        hash.finish()
+    });
+    Ok(Stamp { len: metadata.len(), modified: metadata.modified().ok(), identity })
+}
+
 /// Create folder `path` and the folders above it that are missing.
 pub fn create_dir_all(path: impl AsRef<Path>) -> Result<()> {
     let path = path.as_ref();
     std::fs::create_dir_all(allow(path, Access::Write)?).map_err(io(path))
+}
+
+/// Remove folder `path` and everything in it.
+pub fn remove_dir_all(path: impl AsRef<Path>) -> Result<()> {
+    let path = path.as_ref();
+    std::fs::remove_dir_all(allow(path, Access::Write)?).map_err(io(path))
+}
+
+/// Rename `from` to `to` (both written).
+pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
+    let from = from.as_ref();
+    std::fs::rename(allow(from, Access::Write)?, allow(to, Access::Write)?).map_err(io(from))
 }
 
 #[cfg(test)]

@@ -333,9 +333,10 @@ fn a_rescan_offers_fonts_installed_since() {
 }
 
 /// #1246: the first scan offers the installed styles an embedded family lacks (release builds embed
-/// Poppins Regular, Italic and Bold; an installed SemiBold and Medium went unseen). Embedded styles win.
+/// Poppins Regular, Italic and Bold; an installed SemiBold and Medium went unseen), and #2092 those
+/// it has, which win once read.
 #[test]
-fn the_scan_offers_installed_styles_an_embedded_family_lacks() {
+fn the_scan_offers_an_embedded_familys_installed_styles() {
     // Any embedded or installed font stands in for the embedded face (none without craft-fonts on CI).
     let stand_in = CRAFT_FONTS.first().map(|f| f.bytes.to_vec()).or_else(|| {
         let mut installed = BTreeMap::new();
@@ -355,11 +356,9 @@ fn the_scan_offers_installed_styles_an_embedded_family_lacks() {
     let entry = |s: &str| Pending { path: format!("no-such-dir/{s}.ttf").into(), index: 0, style: s.into(), postscript: None, local: None };
     let found =
         |family: &str, styles: &[&str]| BTreeMap::from([(family.to_lowercase(), (family.to_string(), styles.iter().map(|s| entry(s)).collect()))]);
-    db.merge_scan(found("Brand Sans", &["Regular"]));
-    assert!(!db.pending.contains_key("brand sans"), "an embedded style isn't read from disk again");
     db.merge_scan(found("Brand Sans", &["Regular", "SemiBold", "Medium"]));
     let waiting: Vec<String> = db.pending.get("brand sans").map(|(_, v)| v.iter().map(|e| e.style.clone()).collect()).unwrap_or_default();
-    assert_eq!(waiting, ["SemiBold", "Medium"]);
+    assert_eq!(waiting, ["Regular", "SemiBold", "Medium"]);
     assert_eq!(db.families(), ["Brand Sans"]);
     db.merge_scan(found("CJK UI", &["Regular", "Bold"]));
     assert_eq!(left(&db), ["Regular", "Bold"]);
@@ -461,8 +460,29 @@ fn hidden_apple_families_take_public_names() {
     assert_eq!(public_family(".SF Compact").as_deref(), Some("SF Compact"));
     assert_eq!(public_family(".SF Compact Rounded").as_deref(), Some("SF Compact Rounded"));
     assert_eq!(public_family(".SF NS Rounded").as_deref(), Some("SF Pro Rounded"));
+    assert_eq!(public_family(".New York").as_deref(), Some("New York"));
     assert_eq!(public_family(".Keyboard"), None);
     assert_eq!(public_family("Inter").as_deref(), Some("Inter"));
+}
+
+#[test]
+fn new_york_is_found_under_its_public_name() {
+    // macOS installs New York as `.New York` (a dot keeps it out of font menus): it used to be
+    // skipped, so "New York" was a missing font. Only on a Mac that has the files.
+    let dir = std::path::Path::new("/System/Library/Fonts");
+    if !dir.join("NewYork.ttf").is_file() || !dir.join("NewYorkItalic.ttf").is_file() {
+        return;
+    }
+    let mut pending = BTreeMap::new();
+    scan_dir(dir, 0, &mut pending);
+    let mut db = FontDb { pending, ..FontDb::default() };
+    let families = db.families();
+    assert!(families.iter().any(|f| f == "New York"), "{families:?}");
+    assert!(families.iter().all(|f| !f.starts_with('.')), "dot names stay out of the list: {families:?}");
+    for (style, italic) in [("Regular", false), ("Italic", true)] {
+        let face = db.find("New York", style).expect("New York loads");
+        assert_eq!((face.family.as_str(), face.italic), ("New York", italic), "{style}");
+    }
 }
 
 /// A named style keeps its own optical size whatever the text size (existing documents render as

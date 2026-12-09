@@ -17,7 +17,7 @@ use figcraft_doc::{
     ImageData, LibraryAsset, LibraryCollection, LibraryManifest, LibraryStyle, LibraryVariable, NodeId, NodeKind, PublishedLibrary, used_images,
 };
 
-use crate::{FormatError, MAX_MEMBER, Unpacked, from_json, image_data, io_err};
+use crate::{FormatError, MAX_MEMBER, Unpacked, from_json, image_data};
 
 use craft_figcraft_format::library as native;
 
@@ -36,7 +36,7 @@ pub fn is_valid_library_id(id: &str) -> bool {
     native::is_valid_id(id)
 }
 
-fn to_native_manifest(m: &LibraryManifest) -> native::Manifest {
+pub(crate) fn to_native_manifest(m: &LibraryManifest) -> native::Manifest {
     native::Manifest {
         id: m.id.clone(),
         name: m.name.clone(),
@@ -103,29 +103,6 @@ fn from_native_manifest(m: native::Manifest) -> LibraryManifest {
     }
 }
 
-/// Write the published library's entries. `written` are the images already in `images/`.
-pub(crate) fn write(z: &mut craft_figcraft_format::ArchiveWriter, lib: &PublishedLibrary, written: &BTreeSet<&String>) -> Result<(), FormatError> {
-    let already_written = written.iter().map(|hash| (*hash).clone()).collect();
-    native::write_members(
-        z,
-        &to_native_manifest(&lib.manifest),
-        &crate::FiniteValue(&crate::DocumentJson::new(&lib.doc, false)),
-        &crate::native_image_index(&lib.doc),
-        &already_written,
-        std::iter::empty(),
-    )
-    .map_err(io_err)?;
-    // Resolve/write one original at a time; retaining all deferred library images here
-    // would turn a self-contained save into an unbounded cache-sized allocation.
-    for (hash, image) in &lib.doc.images {
-        if !written.contains(hash) && ImageData::is_valid_key(hash) {
-            let bytes = figcraft_assets::require(&image.bytes, image.asset.as_ref()).map_err(FormatError::Io)?;
-            crate::put(z, &format!("{}{hash}", native::IMAGES_PREFIX), craft_figcraft_format::Compression::Stored, &bytes)?;
-        }
-    }
-    Ok(())
-}
-
 /// The published library in an archive (`None` when the file was never published). `own` are
 /// the images already read from `images/`; what it unpacks comes out of `unpacked` (beyond the
 /// per-part caps).
@@ -146,19 +123,15 @@ pub(crate) fn read(
     let (mut doc, _) = from_json(&text)?;
     // The archive itself may not introduce external cache capabilities. App-owned recovery
     // images merged below are already authorized by the containing document.
-    if doc.images.values().any(|image| image.asset.is_some()) {
+    if doc.images.values().any(|image| image.remote_reference().is_some()) {
         return Err(crate::external_images());
     }
-    let available: BTreeSet<String> = own.keys().cloned().collect();
+    let available: BTreeSet<String> = own.iter().filter(|(_, image)| image.remote_reference().is_none()).map(|(key, _)| key.clone()).collect();
     let images = native::read_image_resources(z, used_images(&doc), &available, unpacked);
     for (hash, data) in images {
         doc.images.insert(hash, image_data(data));
     }
-    for hash in used_images(&doc) {
-        if let Some(image) = own.get(&hash) {
-            doc.images.insert(hash, image.clone());
-        }
-    }
+    crate::restore_image_dimensions(&text, &mut doc.images)?;
     // Keep what the snapshot really holds; clip what people see.
     manifest.components.retain(|a| doc.node(a.id).is_some_and(|n| matches!(n.kind, NodeKind::Component { .. } | NodeKind::ComponentSet { .. })));
     // Membership by set lookups: a long manifest against a large snapshot stays linear (#1078).

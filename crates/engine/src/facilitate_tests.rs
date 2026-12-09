@@ -175,6 +175,38 @@ fn a_vote_on_the_selection_takes_only_those() {
 }
 
 #[test]
+fn a_vote_shows_its_prompt_while_it_runs_and_in_its_results() {
+    let mut s = board();
+    let a = sticky(&mut s, 0.0, "A");
+    // Without one: none, running or ended.
+    let r = ex(&mut s, "board.vote", json!({"action": "start"}));
+    assert!(r["prompt"].is_null(), "{r}");
+    ex(&mut s, "board.vote", json!({"action": "end"}));
+    assert!(ex(&mut s, "board.voteResults", json!({}))["prompt"].is_null());
+    // With one: kept as one clean line, for everyone while it runs and in its results.
+    let r = ex(&mut s, "board.vote", json!({"action": "start", "prompt": "  Which idea\n\tgoes  first?\u{7} "}));
+    assert_eq!(r["prompt"], "Which idea goes first?");
+    ex(&mut s, "board.vote", json!({"action": "cast", "id": a, "voter": "Ada"}));
+    assert_eq!(ex(&mut s, "board.voteResults", json!({"voter": "Bo"}))["prompt"], "Which idea goes first?", "everyone sees it");
+    ex(&mut s, "board.vote", json!({"action": "end"}));
+    let r = ex(&mut s, "board.voteResults", json!({}));
+    assert_eq!((r["state"].as_str(), r["prompt"].as_str()), (Some("ended"), Some("Which idea goes first?")));
+    assert_eq!(r["results"][0]["id"], a.0);
+    // Blank text is no prompt; a long one is cut; anything but text is refused.
+    ex(&mut s, "board.vote", json!({"action": "start", "prompt": " \n "}));
+    assert!(s.doc().unwrap().vote.as_ref().unwrap().prompt.is_empty());
+    ex(&mut s, "board.vote", json!({"action": "clear"}));
+    ex(&mut s, "board.vote", json!({"action": "start", "prompt": "Why? ".repeat(500)}));
+    let kept = s.doc().unwrap().vote.as_ref().unwrap().prompt.clone();
+    assert!(kept.chars().count() <= figcraft_doc::VOTE_PROMPT_MAX && kept.starts_with("Why? Why?") && !kept.ends_with(' '), "{kept}");
+    ex(&mut s, "board.vote", json!({"action": "clear"}));
+    for p in [json!(5), json!(["a"]), json!({"a": 1})] {
+        assert!(s.execute("board.vote", &json!({"action": "start", "prompt": p})).is_err(), "{p}");
+    }
+    assert!(s.doc().unwrap().vote.is_none(), "a refused start starts nothing");
+}
+
+#[test]
 fn undo_leaves_the_timer_and_the_vote_alone() {
     let mut s = board();
     let a = sticky(&mut s, 0.0, "A");
@@ -199,14 +231,20 @@ fn the_timer_and_votes_save_and_old_files_open() {
     let a = sticky(&mut s, 0.0, "A");
     ex(&mut s, "board.timer", json!({"action": "start"}));
     ex(&mut s, "board.timer", json!({"action": "pause"}));
-    ex(&mut s, "board.vote", json!({"action": "start", "on": "stickies"}));
+    ex(&mut s, "board.vote", json!({"action": "start", "on": "stickies", "prompt": "Lunch?"}));
     ex(&mut s, "board.vote", json!({"action": "cast", "id": a}));
     let doc = s.doc().unwrap().clone();
     let bytes = figcraft_format::save_bytes(&doc, None).unwrap();
     let (back, _) = figcraft_format::load_bytes(&bytes).unwrap();
     assert_eq!((back.timer, &back.vote, &back.votes), (doc.timer, &doc.vote, &doc.votes));
-    // A file from before: none of the fields.
+    assert_eq!(back.vote.as_ref().map(|v| v.prompt.as_str()), Some("Lunch?"), "the prompt is saved");
     let mut v = figcraft_format::to_json(&doc).unwrap();
+    // A vote from before prompts: it opens with none.
+    let mut no_prompt = v.clone();
+    assert!(no_prompt["vote"].as_object_mut().unwrap().remove("prompt").is_some(), "saved as prompt");
+    let (old, _) = figcraft_format::from_json(&no_prompt.to_string()).unwrap();
+    assert!(old.vote.as_ref().is_some_and(|v| v.prompt.is_empty() && v.per_person == 3));
+    // A file from before: none of the fields.
     for k in ["timer", "vote", "votes"] {
         assert!(v.as_object_mut().unwrap().remove(k).is_some(), "{k} is saved");
     }
@@ -228,10 +266,11 @@ fn everyone_in_a_live_session_shares_the_timer_and_the_vote() {
     let t0 = room.s(0).doc().unwrap().timer;
     assert_eq!(room.s(1).doc().unwrap().timer, t0);
     ex(room.s(1), "board.timer", json!({"action": "pause"}));
-    ex(room.s(0), "board.vote", json!({"action": "start", "votes": 2}));
+    ex(room.s(0), "board.vote", json!({"action": "start", "votes": 2, "prompt": "Next step?"}));
     room.settle();
     room.check();
     assert!(matches!(room.s(0).doc().unwrap().timer, Some(BoardTimer::Paused { .. })), "a pause reaches everyone");
+    assert_eq!(ex(room.s(1), "board.voteResults", json!({}))["prompt"], "Next step?", "the prompt reaches everyone");
     // Both vote at once: each ballot is its own entry, so neither is lost.
     ex(room.s(0), "board.vote", json!({"action": "cast", "id": a}));
     ex(room.s(1), "board.vote", json!({"action": "cast", "id": a}));
@@ -304,6 +343,8 @@ fn facilitation_commands_survive_junk() {
         json!([1]),
         json!({"action": 5, "minutes": "NaN", "votes": -1, "on": [1], "id": "x", "voter": {"a": 1}}),
         json!({"action": "start", "minutes": 1e308, "votes": 1e308, "on": "selection", "ids": ["x", -1]}),
+        json!({"action": "start", "prompt": {"a": 1}}),
+        json!({"action": "start", "prompt": "\u{0}\u{202e}".repeat(10_000)}),
         json!({"action": "add", "minutes": -1e308}),
         json!({"action": "cast", "id": 99_999, "voter": "\u{0}\u{7}"}),
         json!({"action": "retract", "id": -1, "voter": "x".repeat(10_000)}),

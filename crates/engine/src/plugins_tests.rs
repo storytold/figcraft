@@ -90,7 +90,7 @@ pub(crate) fn undo_len(s: &Session) -> usize {
     s.ds().unwrap().history.undo.len()
 }
 
-fn run_err(s: &mut Session, id: &str) -> String {
+pub(crate) fn run_err(s: &mut Session, id: &str) -> String {
     match s.execute("plugin.run", &json!({"id": id, "fuel": 2_000_000})) {
         Ok(v) => panic!("ran: {v}"),
         Err(e) => {
@@ -358,7 +358,7 @@ fn junk_manifests_and_modules_are_refused() {
 }
 
 /// A temporary folder removed when dropped (also when a test fails).
-struct TempDir(std::path::PathBuf);
+pub(crate) struct TempDir(pub(crate) std::path::PathBuf);
 
 impl Drop for TempDir {
     fn drop(&mut self) {

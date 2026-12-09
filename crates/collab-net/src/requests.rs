@@ -32,6 +32,12 @@ pub(crate) fn server_key(given: Option<String>, query: Vec<(String, String)>) ->
     given.or_else(|| query.into_iter().find(|(k, _)| k == "key").map(|(_, v)| v)).filter(|k| !k.trim().is_empty())
 }
 
+/// The server's key to manage a file with as its operator: a request (`req`) without an owner
+/// token whose address (`query`) carries the key.
+pub(crate) fn operator_key(owner: &str, req: Option<&Admin>, query: Vec<(String, String)>) -> Option<String> {
+    server_key(None, query).filter(|_| owner.is_empty() && req.is_some())
+}
+
 /// Refuse to send the server's key (its whole administrative authority, reusable) in the clear:
 /// `ws://` is only for a server on this machine; anywhere else needs `wss://`.
 pub(crate) fn key_over_tls(server: &Endpoint, key: Option<&str>) -> Result<(), String> {
@@ -43,6 +49,12 @@ pub(crate) fn key_over_tls(server: &Endpoint, key: Option<&str>) -> Result<(), S
 
 /// Why asking `server` about its hosting failed with `e`: a server older than open hosting can't
 /// read the question.
+/// Why opening `server`'s plugin directory failed with `e`: a server from before directories can't
+/// read the opening.
+pub(crate) fn directory_error(server: &Endpoint, e: String) -> String {
+    if e.contains("couldn't be read") { format!("{} has no plugin directory (update the server)", server.display()) } else { e }
+}
+
 pub(crate) fn hosting_error(server: &Endpoint, e: String) -> String {
     if e.contains("couldn't be read") {
         format!("{} takes files only with its key (it is older than this app): add ?key=… to the address", server.display())

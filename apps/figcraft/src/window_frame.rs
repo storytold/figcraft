@@ -10,15 +10,21 @@
 //! restores that: it strips `WS_CAPTION` and `WS_BORDER` from every window of this process that
 //! draws its own title bar, and has Windows recalculate the frame. winit puts the styles back
 //! whenever it changes the window flags (maximize, restore, ...), so the step runs every frame; it
-//! reads each style and writes only when it differs, so it costs next to nothing.
+//! reads each style and writes only when it differs, so it costs next to nothing. Without the
+//! caption Windows maximizes a window over the whole monitor, taskbar included, so the step also
+//! moves a maximized window back into the monitor's work area (#2782), its invisible sizing border
+//! past the area's edges so that what is seen of it fills the area (#3350). A window that goes full
+//! screen while maximized stays maximized, and winit then keeps its client area inside the work
+//! area, leaving a black band where the taskbar was; the step un-maximizes it (#2941).
 //!
 //! The same fix is in DesignCraft (#2139) and PhotoCraft (#2401). The long-term fix is in winit
 //! (storytold/winit#17); this module goes when the pinned winit has it.
 //!
 //! The Windows calls go through safe `winsafe` wrappers (the workspace forbids `unsafe`). Which
-//! windows are ours is found by enumerating this process's top-level windows of winit's window
-//! class, so the main window and every other window opened later are covered alike, and a file
-//! dialog or message box of the same process is left alone.
+//! windows are ours is found by enumerating the UI thread's top-level windows of winit's window
+//! class: winit creates every window on its event-loop thread, the one that runs the step, so the
+//! main window and every other window opened later are covered alike, a file dialog or message box
+//! is left alone, and the rest of the desktop's windows are never visited (#2778).
 
 /// `WS_BORDER`.
 #[cfg(any(windows, test))]
@@ -26,13 +32,47 @@ const WS_BORDER: u32 = 0x0080_0000;
 /// `WS_CAPTION`, which already includes `WS_BORDER`.
 #[cfg(any(windows, test))]
 const WS_CAPTION: u32 = 0x00C0_0000;
+/// `WS_SYSMENU`, which winit gives every window but a full-screen one.
+#[cfg(any(windows, test))]
+const WS_SYSMENU: u32 = 0x0008_0000;
+/// `WS_MAXIMIZE`.
+#[cfg(any(windows, test))]
+const WS_MAXIMIZE: u32 = 0x0100_0000;
 
 /// `style` without the OS title bar and frame (`WS_CAPTION`, `WS_BORDER`). The sizing border
 /// (`WS_THICKFRAME`) and the window buttons stay, so edge resizing, Aero snap and the system menu
-/// keep working, as they did with winit 0.27's undecorated windows.
+/// keep working, as they did with winit 0.27's undecorated windows. A full-screen window (no
+/// `WS_SYSMENU`) also loses `WS_MAXIMIZE`: winit fits a maximized window's client area to the
+/// monitor's work area, so one that went full screen while maximized left the taskbar's strip
+/// black (#2941). Leaving full screen restores the placement winit saved, maximized again.
 #[cfg(any(windows, test))]
 pub fn borderless_style(style: u32) -> u32 {
-    style & !(WS_CAPTION | WS_BORDER)
+    let full_screen = style & WS_SYSMENU == 0;
+    style & !(WS_CAPTION | WS_BORDER | if full_screen { WS_MAXIMIZE } else { 0 })
+}
+
+/// The thickest invisible sizing border taken as real (pixels a side); a larger or negative
+/// reading is a window in mid-change, and none is used.
+#[cfg(any(windows, test))]
+const MAX_BORDER: i32 = 64;
+
+/// Where a maximized borderless window goes on a monitor, as `[left, top, right, bottom]`, so
+/// that what can be seen of it fills the work area and the taskbar stays visible. Windows
+/// maximizes a window without `WS_CAPTION` over the whole monitor instead, covering the taskbar
+/// (#2782). The window keeps its sizing border (`WS_THICKFRAME`), which the compositor leaves
+/// invisible: `border` is how thick it is on each side (`[left, top, right, bottom]`), and the
+/// window reaches that far past the work area, as a maximized window with the system's frame
+/// does, or its visible part would stop that far short of the screen's edges (#3350). When the
+/// work area is the whole monitor (an auto-hidden taskbar), the window's bottom stays a row above
+/// the monitor's: the shell takes a window without a caption whose rect covers the whole monitor
+/// for a full-screen one and then won't bring the hidden taskbar up. It compares the window's rect,
+/// invisible border included, so that border can't reach past the bottom there, and the visible
+/// part ends the border and a row above the screen's bottom edge, as it did before (#2782).
+#[cfg(any(windows, test))]
+pub fn maximized_rect(monitor: [i32; 4], work: [i32; 4], border: [i32; 4]) -> [i32; 4] {
+    let [bl, bt, br, bb] = border.map(|b| if (0..=MAX_BORDER).contains(&b) { b } else { 0 });
+    let [l, t, r, b] = work;
+    if work == monitor { [l - bl, t - bt, r + br, b - 1] } else { [l - bl, t - bt, r + br, b + bb] }
 }
 
 /// The per-frame step that keeps the windows borderless; a no-op where the OS draws the frame
@@ -62,50 +102,79 @@ impl WindowFrame {
 
 #[cfg(windows)]
 mod platform {
-    use winsafe::{HWND, HwndPlace, POINT, SIZE, co};
+    use winsafe::{HWND, HwndPlace, POINT, RECT, SIZE, co};
 
     /// winit's window class (`WindowAttributes`' default `class_name`).
     const WINIT_CLASS: &str = "Window Class";
 
-    /// A step that strips the frame styles from this process's windows each call, or `None` when
-    /// the app uses the system title bar (the windows are decorated).
+    /// A step that strips the frame styles from the calling thread's winit windows each call, or
+    /// `None` when the app uses the system title bar (the windows are decorated).
     pub fn step(custom_titlebar: bool) -> Option<Box<dyn FnMut()>> {
         if !custom_titlebar {
             return None;
         }
-        let pid = std::process::id();
-        Some(Box::new(move || {
-            // The windows are handed over as real `HWND`s; nothing is wrapped from a raw handle.
-            let _ = winsafe::EnumWindows(|hwnd| {
-                strip_if_ours(&hwnd, pid);
+        Some(Box::new(|| {
+            // Only this thread's windows: enumerating the whole desktop each frame cost several
+            // percent of the UI thread (#2778). The windows are handed over as real `HWND`s.
+            let _ = winsafe::EnumThreadWindows(winsafe::GetCurrentThreadId(), |hwnd| {
+                if matches!(hwnd.GetClassName().as_deref(), Ok(WINIT_CLASS)) {
+                    strip(&hwnd);
+                }
                 true
             });
         }))
     }
 
-    /// Strip `hwnd` when it is one of this process's winit windows.
-    fn strip_if_ours(hwnd: &HWND, pid: u32) {
-        if hwnd.GetWindowThreadProcessId().1 != pid || !matches!(hwnd.GetClassName().as_deref(), Ok(WINIT_CLASS)) {
-            return;
-        }
-        strip(hwnd);
-    }
-
-    /// Removes `WS_CAPTION`/`WS_BORDER` and has Windows recalculate the frame; a no-op once they
-    /// are gone.
+    /// Removes the styles [`super::borderless_style`] drops and has Windows recalculate the frame;
+    /// a no-op once they are gone.
     fn strip(hwnd: &HWND) {
+        fit_maximized(hwnd);
         let style = hwnd.style();
         // The decision is the tested arithmetic; the write uses the same bits as winsafe's flags.
         if super::borderless_style(style.raw()) == style.raw() {
             return;
         }
-        hwnd.set_style(style & !(co::WS::CAPTION | co::WS::BORDER));
+        let mut drop = co::WS::CAPTION | co::WS::BORDER;
+        if !style.has(co::WS::SYSMENU) {
+            drop |= co::WS::MAXIMIZE;
+        }
+        hwnd.set_style(style & !drop);
         let _ = hwnd.SetWindowPos(
             HwndPlace::None,
             POINT::new(),
             SIZE::new(),
             co::SWP::FRAMECHANGED | co::SWP::NOMOVE | co::SWP::NOSIZE | co::SWP::NOZORDER | co::SWP::NOACTIVATE,
         );
+    }
+
+    /// Moves a maximized window into its monitor's work area ([`super::maximized_rect`]); a no-op
+    /// once it is there. A full-screen window has no sizing border and keeps the whole monitor.
+    fn fit_maximized(hwnd: &HWND) {
+        if !hwnd.IsZoomed() || !hwnd.style().has(co::WS::THICKFRAME) {
+            return;
+        }
+        let Ok(info) = hwnd.MonitorFromWindow(co::MONITOR::DEFAULTTONEAREST).GetMonitorInfo() else {
+            return;
+        };
+        let edges = |r: RECT| [r.left, r.top, r.right, r.bottom];
+        let Ok(window) = hwnd.GetWindowRect().map(edges) else {
+            return;
+        };
+        let fit = super::maximized_rect(edges(info.rcMonitor), edges(info.rcWork), invisible_border(hwnd, window));
+        if window == fit {
+            return;
+        }
+        let [l, t, r, b] = fit;
+        let _ = hwnd.SetWindowPos(HwndPlace::None, POINT::with(l, t), SIZE::with(r - l, b - t), co::SWP::NOZORDER | co::SWP::NOACTIVATE);
+    }
+
+    /// How far the compositor draws the window inside its `window` rect on each side
+    /// (`[left, top, right, bottom]`): its invisible sizing border. None when it can't be read.
+    fn invisible_border(hwnd: &HWND, window: [i32; 4]) -> [i32; 4] {
+        match hwnd.DwmGetWindowAttribute(co::DWMWA::EXTENDED_FRAME_BOUNDS) {
+            Ok(winsafe::DwmAttr::ExtendedFrameBounds(v)) => [v.left - window[0], v.top - window[1], window[2] - v.right, window[3] - v.bottom],
+            _ => [0; 4],
+        }
     }
 }
 
@@ -121,7 +190,7 @@ mod window_frame_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::{WS_BORDER, WS_CAPTION, WindowFrame, borderless_style};
+    use super::{WS_BORDER, WS_CAPTION, WS_MAXIMIZE, WS_SYSMENU, WindowFrame, borderless_style, maximized_rect};
 
     #[cfg(windows)]
     #[test]
@@ -129,9 +198,10 @@ mod window_frame_tests {
         use winsafe::co;
         assert_eq!(co::WS::CAPTION.raw(), WS_CAPTION);
         assert_eq!(co::WS::BORDER.raw(), WS_BORDER);
+        assert_eq!(co::WS::SYSMENU.raw(), WS_SYSMENU);
+        assert_eq!(co::WS::MAXIMIZE.raw(), WS_MAXIMIZE);
     }
 
-    const WS_SYSMENU: u32 = 0x0008_0000;
     const WS_THICKFRAME: u32 = 0x0004_0000;
     const WS_MINIMIZEBOX: u32 = 0x0002_0000;
     const WS_MAXIMIZEBOX: u32 = 0x0001_0000;
@@ -153,6 +223,58 @@ mod window_frame_tests {
         let bare = WS_THICKFRAME | WS_SYSMENU | WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_VISIBLE;
         assert_eq!(borderless_style(bare), bare);
         assert_eq!(borderless_style(borderless_style(bare | WS_CAPTION)), bare);
+    }
+
+    #[test]
+    fn a_full_screen_window_is_not_kept_maximized() {
+        let windowed = WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_VISIBLE | WS_MAXIMIZE;
+        assert_eq!(borderless_style(windowed) & WS_MAXIMIZE, WS_MAXIMIZE, "a maximized window stays maximized");
+        // winit's full-screen styles: the overlapped-window bits (system menu included) are gone.
+        let full = WS_CAPTION | WS_BORDER | WS_VISIBLE | WS_MAXIMIZE;
+        assert_eq!(borderless_style(full) & WS_MAXIMIZE, 0, "full screen from maximized: client fills the monitor");
+        assert_eq!(borderless_style(full) & WS_VISIBLE, WS_VISIBLE, "unrelated bits kept");
+    }
+
+    #[test]
+    fn a_maximized_window_leaves_the_taskbar_uncovered() {
+        // A 1440-pixel-high monitor with a 48-pixel taskbar along the bottom.
+        let (monitor, work) = ([0, 0, 2560, 1440], [0, 0, 2560, 1392]);
+        assert_eq!(maximized_rect(monitor, work, [0; 4]), work, "fills the work area, not the monitor");
+        // An auto-hidden taskbar: the work area is the whole monitor, which must not be covered whole.
+        let [l, t, r, b] = maximized_rect(monitor, monitor, [0; 4]);
+        assert!(l >= 0 && t >= 0 && r <= 2560 && b <= 1440, "inside the monitor");
+        assert!((r - l) * (b - t) < 2560 * 1440, "smaller than the monitor");
+    }
+
+    #[test]
+    fn a_maximized_window_shows_no_gap_at_the_screens_edges() {
+        // A 1920x1080 monitor with a 40-pixel taskbar, and a 7-pixel invisible sizing border.
+        let (monitor, work, border) = ([0, 0, 1920, 1080], [0, 0, 1920, 1040], [7; 4]);
+        let [l, t, r, b] = maximized_rect(monitor, work, border);
+        assert_eq!([l, t, r, b], [-7, -7, 1927, 1047], "the border reaches past the work area");
+        // What is seen of it (inside the border) is the work area exactly.
+        assert_eq!([l + 7, t + 7, r - 7, b - 7], work);
+        // On a second monitor to the left, the same.
+        let (monitor, work) = ([-1920, 183, 0, 1263], [-1920, 183, 0, 1215]);
+        assert_eq!(maximized_rect(monitor, work, [6, 6, 6, 6]), [-1926, 177, 6, 1221]);
+    }
+
+    #[test]
+    fn with_an_auto_hidden_taskbar_the_window_never_covers_the_monitor() {
+        let monitor = [0, 0, 1920, 1080];
+        let [l, t, r, b] = maximized_rect(monitor, monitor, [7; 4]);
+        assert_eq!([l, t, r], [-7, -7, 1927], "no gap at the left, top and right");
+        assert_eq!(b, 1079, "the window's rect leaves the bottom row uncovered, so the taskbar can come up");
+        // Its visible part: the work area but the border and that row at the bottom.
+        assert_eq!([l + 7, t + 7, r - 7, b - 7], [0, 0, 1920, 1072]);
+        // Without a border reading, only the row.
+        assert_eq!(maximized_rect(monitor, monitor, [0; 4]), [0, 0, 1920, 1079]);
+    }
+
+    #[test]
+    fn an_unlikely_border_reading_is_ignored() {
+        let (monitor, work) = ([0, 0, 2560, 1440], [0, 0, 2560, 1392]);
+        assert_eq!(maximized_rect(monitor, work, [-7, 500, 0, 7]), [0, 0, 2560, 1399]);
     }
 
     #[test]

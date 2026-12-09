@@ -17,7 +17,7 @@ use crate::invite::{Endpoint, Invite, Lookup};
 use crate::join::ask;
 use crate::net::{Duplex, NetLimits, config, open};
 pub(crate) use crate::requests::REFUSED;
-use crate::requests::{code_requests, comment_request, hosting_error, link_requests, made_comment, made_links, shared};
+use crate::requests::{code_requests, comment_request, directory_error, hosting_error, link_requests, made_comment, made_links, shared};
 
 type Ws = WebSocket<Duplex>;
 
@@ -128,15 +128,20 @@ pub fn share(
     Ok(Some(shared(server, file, links, codes)))
 }
 
-/// Send one library request about the file behind share link `link`; the reply. Fails when the
-/// link isn't one, the server can't be reached or refuses the link (a request it can't do is a
+/// Send one library request about the file behind share link `link` (or a file of a server's team
+/// list: the server is asked for its link first); the reply. Fails when the link isn't one, the
+/// server can't be reached or refuses the link (a request it can't do is a
 /// [`LibraryReply::Failed`] reply). Never echoes the link.
 pub fn library(link: &str, req: LibraryReq, limits: &NetLimits, timeout: Duration) -> Result<LibraryReply, String> {
     let lib = |m: ServerMsg| match m {
         ServerMsg::Library(r) => Some(*r),
         _ => None,
     };
-    let invite = Invite::parse(link)?;
+    let (mut invite, team) = Invite::parse_library(link)?;
+    if team {
+        let (file, token) = resolve(&invite, &Lookup::Team, limits, timeout)?;
+        invite = invite.with_team_token(&file, token)?;
+    }
     let open = OpenLibrary { protocol: PROTOCOL, file: invite.file, token: invite.token, client_version: message::client_version() };
     let mut ws = connect(&invite.server, limits, timeout)?;
     send(&mut ws, &ClientMsg::OpenLibrary(open))?;
@@ -159,20 +164,29 @@ pub fn plugins(server: &Endpoint, key: &str, req: PluginReq, limits: &NetLimits,
         ServerMsg::Plugins(r) => Some(*r),
         _ => None,
     };
-    let open = OpenPlugins { protocol: PROTOCOL, key: key.to_string(), client_version: env!("CARGO_PKG_VERSION").to_string() };
+    let client_version =
+        format!("{} {} {} {}", env!("CARGO_PKG_VERSION"), message::PLUGIN_HOSTS, message::PLUGIN_TEAM_LIBRARIES, message::PLUGIN_RATINGS);
+    let open = OpenPlugins { protocol: PROTOCOL, key: key.to_string(), client_version };
     let mut ws = connect(server, limits, timeout)?;
     send(&mut ws, &ClientMsg::OpenPlugins(open))?;
-    match reply(&mut ws, limits, pick) {
-        Ok(PluginReply::Ready { .. }) => {}
+    let lists = match reply(&mut ws, limits, pick) {
+        Ok(r) => match r.lists() {
+            Some(lists) => lists,
+            None => return Err(format!("the server answered {r:?} instead of opening its plugin directory")),
+        },
         // An older server can't read the request at all.
-        Err(e) if e.contains("couldn't be read") => return Err(format!("{} has no plugin directory (update the server)", server.display())),
-        Err(e) => return Err(e),
-        Ok(other) => return Err(format!("the server answered {other:?} instead of opening its plugin directory")),
+        Err(e) => return Err(directory_error(server, e)),
+    };
+    // A plugin that reads from the web or enables team libraries isn't published where those
+    // couldn't be shown, and an older server can't read a rating.
+    if let Some(why) = req.unshown_by(lists) {
+        close(ws);
+        return Ok(PluginReply::Failed { reason: why.into() });
     }
     send(&mut ws, &ClientMsg::Plugins(req))?;
     let r = reply(&mut ws, limits, pick)?;
     close(ws);
-    Ok(r)
+    Ok(r.plain())
 }
 
 /// A WebSocket to `server` that waits for answers up to the request-reply timeout (a large upload
@@ -201,7 +215,8 @@ fn close(mut ws: Ws) {
 
 fn send(ws: &mut Ws, msg: &ClientMsg) -> Result<(), String> {
     let bytes = crate::assets_wire::client(msg, ws.get_ref().assets)?;
-    crate::net::send_binary(ws, &bytes).map_err(|e| format!("the connection to the server dropped ({e})"))
+    crate::net::queued(bytes.len());
+    ws.send(Message::Binary(bytes.into())).map_err(|e| format!("the connection to the server dropped ({e})"))
 }
 
 /// The next answer `pick` takes, or why there is none.
@@ -252,7 +267,7 @@ mod tests {
             }
         });
         let limits = NetLimits { idle_timeout: idle, ..NetLimits::default() };
-        let server = Endpoint { host: addr.to_string(), path: "/".into(), secure: false };
+        let server = Endpoint { host: addr.to_string(), path: "/".into(), secure: false, cert: None };
         let ws = connect(&server, &limits, Duration::from_secs(2)).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -276,7 +291,7 @@ mod tests {
             }
         });
         let limits = NetLimits { request_reply_timeout: Duration::from_millis(400), ..NetLimits::default() };
-        let server = Endpoint { host: addr.to_string(), path: "/".into(), secure: false };
+        let server = Endpoint { host: addr.to_string(), path: "/".into(), secure: false, cert: None };
         let mut ws = connect(&server, &limits, Duration::from_secs(2)).unwrap();
         let started = std::time::Instant::now();
         assert!(reply::<()>(&mut ws, &limits, |_| None).is_err());

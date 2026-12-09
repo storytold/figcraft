@@ -78,20 +78,20 @@ fn differently_coloured_characters_show_as_mixed_content_and_plus_replaces_them(
     let (rows, note, plus) = fill_section(&c);
     assert!(note, "the Fill section shows the note: {c:?}");
     assert!(rows.is_empty(), "no row for the layer's own red: {rows:?}");
-    // + adds a fill on top of the layer's: every character shows the layer's fills now.
+    // + replaces the mixed fills with one the layer and every character share (#2973).
     let steps = u.app.session.ds().unwrap().history.undo.len();
     u.button(plus, true);
     u.button(plus, false);
     u.frame(vec![]);
     let n = u.app.session.doc().unwrap().node(t).unwrap().clone();
-    assert_eq!(n.fills.len(), 2, "the new fill on the layer's: {:?}", n.fills);
+    assert_eq!(n.fills.len(), 1, "one fill replaces them: {:?}", n.fills);
     assert!(n.kind.text().unwrap().runs.is_empty(), "no character keeps fills of its own");
-    assert!(fills_shown(&u, t).iter().all(|f| f == "FF0000+D9D9D9"), "{:?}", fills_shown(&u, t));
+    assert!(fills_shown(&u, t).iter().all(|f| f == "D9D9D9"), "{:?}", fills_shown(&u, t));
     assert_eq!(u.app.session.ds().unwrap().history.undo.len(), steps + 1, "one undo step");
     let c = controls(&mut u);
     let (rows, note, _) = fill_section(&c);
     assert!(!note, "no note once the characters agree: {c:?}");
-    assert_eq!(rows, ["D9D9D9", "FF0000"], "the new fill above the layer's red: {c:?}");
+    assert_eq!(rows, ["D9D9D9"], "only the new fill: {c:?}");
 }
 
 #[test]

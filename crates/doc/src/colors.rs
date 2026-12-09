@@ -27,6 +27,10 @@ impl Effect {
                 f(&mut n.color);
                 f(&mut n.secondary);
             }
+            EffectKind::Shader(s) => {
+                f(&mut s.color);
+                f(&mut s.secondary);
+            }
             EffectKind::LayerBlur { .. } | EffectKind::BackgroundBlur { .. } | EffectKind::Texture(_) | EffectKind::Glass(_) => {}
         }
     }

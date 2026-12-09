@@ -52,13 +52,20 @@ pub struct SelectionSpacing {
 /// Available only for movable, visible siblings outside normal auto-layout flow. Parent/child
 /// selections, instance internals and locked layers must not be moved indirectly by a gap edit.
 pub fn selection_spacing(doc: &Document, ids: &[NodeId]) -> SelectionSpacing {
-    let Some(first) = ids.first().and_then(|id| doc.node(*id)) else { return SelectionSpacing::default() };
+    let Some(items) = spacing_items(doc, ids) else { return SelectionSpacing::default() };
+    SelectionSpacing { horizontal: axis(&items, false), vertical: axis(&items, true) }
+}
+
+/// The distinct layers of a selection whose spacing may be edited, with their page bounds;
+/// `None` when any of them may not be moved (see [`selection_spacing`]).
+pub(crate) fn spacing_items(doc: &Document, ids: &[NodeId]) -> Option<Vec<(NodeId, Rect)>> {
+    let first = ids.first().and_then(|id| doc.node(*id))?;
     if ids.len() < 2 || ids.len() > 2000 {
-        return SelectionSpacing::default();
+        return None;
     }
     let mut items = Vec::new();
     for id in ids {
-        let Some(n) = doc.node(*id) else { return SelectionSpacing::default() };
+        let n = doc.node(*id)?;
         if n.parent != first.parent
             || !n.visible
             || doc.ancestors(*id).into_iter().any(|a| doc.node(a).is_some_and(|n| !n.visible))
@@ -67,24 +74,42 @@ pub fn selection_spacing(doc: &Document, ids: &[NodeId]) -> SelectionSpacing {
             || matches!(n.kind, NodeKind::Page { .. })
             || n.parent.and_then(|p| doc.node(p)).is_some_and(|p| p.layout.is_some() && !n.child_layout.absolute)
         {
-            return SelectionSpacing::default();
+            return None;
         }
         let determinant = n.parent.map(|p| doc.world_transform(p).determinant()).unwrap_or(1.0);
         if !determinant.is_finite() || determinant.abs() < 1e-12 {
-            return SelectionSpacing::default();
+            return None;
         }
-        let Some(b) = doc.world_bounds(*id) else { return SelectionSpacing::default() };
+        let b = doc.world_bounds(*id)?;
         if ![b.x0, b.y0, b.x1, b.y1].into_iter().all(f64::is_finite) || b.width() <= EPS || b.height() <= EPS {
-            return SelectionSpacing::default();
+            return None;
         }
         if !items.iter().any(|(i, _)| i == id) {
             items.push((*id, b));
         }
     }
-    SelectionSpacing { horizontal: axis(&items, false), vertical: axis(&items, true) }
+    Some(items)
 }
 
 fn axis(items: &[(NodeId, Rect)], vertical: bool) -> Option<Axis> {
+    let result = tracks(items, vertical);
+    if result.tracks.len() < 2 {
+        return None;
+    }
+    // Diagonally scattered layers aren't a row/column/grid selection.
+    let cross = |b: Rect| if vertical { (b.x0, b.x1) } else { (b.y0, b.y1) };
+    let low = result.tracks.iter().map(|t| cross(t.bounds).0).fold(f64::NEG_INFINITY, f64::max);
+    let high = result.tracks.iter().map(|t| cross(t.bounds).1).fold(f64::INFINITY, f64::min);
+    if high - low <= EPS {
+        return None;
+    }
+    Some(result)
+}
+
+/// Group layers into tracks along one axis (columns for horizontal, rows for vertical) by a
+/// shared start, end or centre, in order along it, with the gap between them if it is uniform.
+/// Unlike [`selection_spacing`], tracks need not overlap across the axis.
+pub(crate) fn tracks(items: &[(NodeId, Rect)], vertical: bool) -> Axis {
     let edges = |b: Rect| if vertical { (b.y0, b.y1) } else { (b.x0, b.x1) };
     let mut items = items.to_vec();
     items.sort_by(|a, b| edges(a.1).0.total_cmp(&edges(b.1).0).then(a.0.cmp(&b.0)));
@@ -102,21 +127,11 @@ fn axis(items: &[(NodeId, Rect)], vertical: bool) -> Option<Axis> {
             tracks.push(Track { ids: vec![id], bounds: b, anchor: b });
         }
     }
-    if tracks.len() < 2 {
-        return None;
-    }
     tracks.sort_by(|a, b| edges(a.bounds).0.total_cmp(&edges(b.bounds).0));
-    // Diagonally scattered layers aren't a row/column/grid selection.
-    let cross = |b: Rect| if vertical { (b.x0, b.x1) } else { (b.y0, b.y1) };
-    let low = tracks.iter().map(|t| cross(t.bounds).0).fold(f64::NEG_INFINITY, f64::max);
-    let high = tracks.iter().map(|t| cross(t.bounds).1).fold(f64::INFINITY, f64::min);
-    if high - low <= EPS {
-        return None;
-    }
     let mut result = Axis { tracks, vertical, value: None };
     let gaps: Vec<f64> = result.tracks.windows(2).filter_map(|p| p.first().zip(p.get(1)).map(|(a, b)| result.gap(a, b))).collect();
     result.value = gaps.first().copied().filter(|v| gaps.iter().all(|g| (g - v).abs() <= EPS));
-    Some(result)
+    result
 }
 
 /// A spacing gesture never changes selection. Roll it back in its owning document, preserving

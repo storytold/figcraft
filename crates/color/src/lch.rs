@@ -94,6 +94,18 @@ fn oklab_from_color(c: Color) -> V3 {
     mul(&LMS_TO_OKLAB, [lms[0].cbrt(), lms[1].cbrt(), lms[2].cbrt()])
 }
 
+/// An sRGB colour's (0–1 channels) cone responses in the OKLab model, cube-rooted: the space
+/// OKLab's Lab matrix starts from, in which grey has three equal responses.
+pub fn oklab_cones(rgb: [f32; 3]) -> [f64; 3] {
+    mul(&SRGB_TO_LMS, rgb.map(decode)).map(|c| c.max(0.0).cbrt())
+}
+
+/// The sRGB colour (0–1 channels, clipped) of cube-rooted OKLab cone responses
+/// ([`oklab_cones`]).
+pub fn srgb_from_oklab_cones(cones: [f64; 3]) -> [f32; 3] {
+    mul(&LMS_TO_SRGB, cones.map(|c| c.powi(3))).map(encode)
+}
+
 fn linear_from_oklab(lab: V3) -> V3 {
     let lms = mul(&OKLAB_TO_LMS, lab);
     mul(&LMS_TO_SRGB, [lms[0].powi(3), lms[1].powi(3), lms[2].powi(3)])

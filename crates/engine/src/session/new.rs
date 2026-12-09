@@ -13,6 +13,7 @@ impl Session {
         Self {
             docs: Vec::new(),
             active: 0,
+            document_selection_revision: 0,
             clipboard: Clipboard::default(),
             default_props: Default::default(),
             prefs: Prefs::default(),
@@ -23,6 +24,7 @@ impl Session {
             journal: Vec::new(),
             group_depth: 0,
             closed_in_group: Vec::new(),
+            closed_tabs: Vec::new(),
             recent_colors: Vec::new(),
             last_command: None,
             message: None,
@@ -30,10 +32,14 @@ impl Session {
             plugins: plugins::Runtime::default(),
             live: live::Lives::default(),
             background: background::Background::default(),
+            restore: crate::restore::State::default(),
             events: Arc::new(events::EventLog::default()),
             pending_events: Vec::new(),
+            save_gates: Vec::new(),
             agent: None,
             agent_presence: None,
+            return_point: None,
+            agent_follow: None,
         }
     }
 

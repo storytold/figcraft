@@ -27,7 +27,8 @@ mod keys;
 mod pen;
 mod pointer;
 
-use handles::DRAG_SLOP_PX;
+pub(crate) use drag::cropped_image_fills;
+pub(crate) use handles::DRAG_SLOP_PX;
 #[cfg(test)]
 pub(crate) use handles::scale_factor;
 pub use handles::{
@@ -69,10 +70,14 @@ pub enum ToolId {
     Highlighter,
     Eraser,
     Stamp,
+    MindMap,
+    CodeBlock,
+    InkLasso,
+    Tape,
 }
 
 impl ToolId {
-    pub const ALL: [ToolId; 27] = [
+    pub const ALL: [ToolId; 31] = [
         ToolId::Move,
         ToolId::Scale,
         ToolId::Hand,
@@ -100,6 +105,10 @@ impl ToolId {
         ToolId::Highlighter,
         ToolId::Eraser,
         ToolId::Stamp,
+        ToolId::MindMap,
+        ToolId::CodeBlock,
+        ToolId::InkLasso,
+        ToolId::Tape,
     ];
     pub fn id(self) -> &'static str {
         match self {
@@ -130,6 +139,10 @@ impl ToolId {
             ToolId::Highlighter => "highlighter",
             ToolId::Eraser => "eraser",
             ToolId::Stamp => "stamp",
+            ToolId::MindMap => "mindMap",
+            ToolId::CodeBlock => "codeBlock",
+            ToolId::InkLasso => "inkLasso",
+            ToolId::Tape => "tape",
         }
     }
     /// Whether Developer Mode keeps this tool: it only inspects, so the tools that edit leave it.
@@ -169,6 +182,10 @@ impl ToolId {
             ToolId::Highlighter => "Highlighter",
             ToolId::Eraser => "Eraser",
             ToolId::Stamp => "Stamp",
+            ToolId::MindMap => "Mind map",
+            ToolId::CodeBlock => "Code block",
+            ToolId::InkLasso => "Lasso select",
+            ToolId::Tape => "Washi tape",
         }
     }
 
@@ -176,14 +193,24 @@ impl ToolId {
     pub fn on_boards(self) -> bool {
         matches!(
             self,
-            ToolId::Sticky | ToolId::BoardShape | ToolId::Connector | ToolId::Marker | ToolId::Highlighter | ToolId::Eraser | ToolId::Stamp
+            ToolId::Sticky
+                | ToolId::BoardShape
+                | ToolId::Connector
+                | ToolId::Marker
+                | ToolId::Highlighter
+                | ToolId::Eraser
+                | ToolId::InkLasso
+                | ToolId::Stamp
+                | ToolId::MindMap
+                | ToolId::CodeBlock
+                | ToolId::Tape
         )
     }
-    /// The tool's key (from [`crate::keymap`]; empty when it has none).
+    /// The tool's key (from [`crate::keymap`], the user's own if they chose one; empty when it has
+    /// none).
     pub fn shortcut(self) -> &'static str {
         let id = self.id();
-        crate::keymap::KEYS
-            .iter()
+        crate::keymap::active()
             .find(|b| if self == ToolId::Eyedropper { b.id == "edit.pickColor" } else { b.id.strip_prefix("tool.") == Some(id) })
             .and_then(|b| b.keys(crate::keymap::Platform::current()).first().copied())
             .unwrap_or("")
@@ -239,6 +266,9 @@ pub struct PointerEvent {
     /// Cmd on macOS, Ctrl elsewhere.
     pub cmd: bool,
     pub ctrl: bool,
+    /// Space held: layers being moved keep their parent (they don't go into the frame under the
+    /// pointer).
+    pub space: bool,
     /// Screen pixels per page unit.
     pub zoom: f64,
     /// Pen pressure, 0..1, where the device reports it (`None`: a mouse, or a platform that doesn't).
@@ -250,9 +280,16 @@ pub(crate) fn within_slop(ev: &PointerEvent, start: Point) -> bool {
     (ev.p() - start).hypot() * ev.zoom.max(1e-6) < DRAG_SLOP_PX
 }
 
+/// The region a Comment tool drag from `start` marks out (x0, y0, x1, y1), or None while it is
+/// still a click (within the slop, or with no width or height).
+pub(crate) fn comment_area(ev: &PointerEvent, start: Point) -> Option<[f64; 4]> {
+    let r = Rect::from_points(start, ev.p());
+    (!within_slop(ev, start) && r.width() > 0.0 && r.height() > 0.0).then_some([r.x0, r.y0, r.x1, r.y1])
+}
+
 impl PointerEvent {
     pub fn at(kind: PointerKind, x: f64, y: f64, zoom: f64) -> Self {
-        Self { kind, x, y, sx: x * zoom, sy: y * zoom, shift: false, alt: false, cmd: false, ctrl: false, zoom, pressure: None }
+        Self { kind, x, y, sx: x * zoom, sy: y * zoom, shift: false, alt: false, cmd: false, ctrl: false, space: false, zoom, pressure: None }
     }
     pub(crate) fn p(&self) -> Point {
         Point::new(self.x, self.y)
@@ -284,9 +321,19 @@ pub enum Cursor {
     Pointer,
     Eyedropper,
     Comment,
+    /// The Pencil, Marker, Highlighter and Eraser: a round tip the canvas draws in the ink's colour
+    /// and width (`Session::ink_tip`).
+    Ink,
     /// What the gesture is doing will be undone when it ends (an edit only a main component can
     /// make).
     NotAllowed,
+    /// Over a Bezier handle in vector edit mode: a drag moves it with the handle across its point
+    /// as the point's mirroring keeps them (a filled arrow), or with `one` (Alt, or a point
+    /// without mirroring) this handle alone (an outlined arrow). A drag of several selected handles
+    /// is never `one`.
+    Handle {
+        one: bool,
+    },
 }
 
 /// What a click with the pen would do.
@@ -301,6 +348,8 @@ pub enum PenCursor {
     Add,
     /// Bends the segment or the point's handles (the Bend tool; Cmd/Ctrl in vector edit mode).
     Bend,
+    /// On a point with Alt: deletes it, its neighbours joined.
+    Delete,
 }
 
 impl ToolId {
@@ -311,10 +360,11 @@ impl ToolId {
             ToolId::Pen => Cursor::Pen(PenCursor::New),
             ToolId::Comment => Cursor::Comment,
             ToolId::Eyedropper => Cursor::Eyedropper,
+            ToolId::Pencil | ToolId::Marker | ToolId::Highlighter | ToolId::Eraser => Cursor::Ink,
             // Text on a path acts only over a path, where it shows the I-beam.
             ToolId::Move | ToolId::Scale | ToolId::TextOnPath => Cursor::Default,
-            // The other tools make something where they are pressed: shapes, frames, slices, pencil
-            // strokes, a new text (over a text the Text tool shows the I-beam instead).
+            // The other tools make something where they are pressed: shapes, frames, slices, a new
+            // text (over a text the Text tool shows the I-beam instead).
             _ => Cursor::Crosshair,
         }
     }
@@ -333,10 +383,15 @@ pub enum Handle {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Overlay {
     pub marquee: Option<[f64; 4]>,
+    /// Comment tool: the region a drag is marking out for an area comment (x0, y0, x1, y1).
+    pub comment_area: Option<[f64; 4]>,
     pub guides: Vec<Guide>,
     pub cursor: Cursor,
     /// Pen tool: the in-progress path's anchor points and the rubber band to the pointer.
     pub pen: Vec<[f64; 2]>,
+    /// Marker: where each piece of its preview after the first starts in `pen` (a held stroke
+    /// turned arrow draws its head apart from its shaft); empty for one piece.
+    pub pen_breaks: Vec<usize>,
     /// Pencil: the colour of the stroke in progress, for its preview (white over a dark page or
     /// frame); None outside a Pencil stroke.
     pub pen_color: Option<figcraft_color::Color>,
@@ -431,6 +486,10 @@ pub(crate) enum Gesture {
         additive: bool,
         base: Vec<NodeId>,
         within: Option<NodeId>,
+        /// A click stepping out of a selected descendant picks its frame, and a Cmd/Ctrl click on
+        /// a board's background or on a layer that isn't selected picks it. Wait for a real drag
+        /// before replacing that selection with the marquee's contents.
+        pending_click: bool,
     },
     Move {
         start: Point,
@@ -441,9 +500,11 @@ pub(crate) enum Gesture {
         /// A Shift-press on this selected layer: it leaves the selection on release, unless the
         /// press became a drag.
         deselect: Option<NodeId>,
-        /// A press on one layer of a multi-selection that keeps the selection to drag it all: a
-        /// release without a drag selects just this layer.
+        /// A press on one layer of a multi-selection, or on a layer inside a selected one, that
+        /// keeps the selection to drag it all: a release without a drag selects just this layer.
         keep: Option<NodeId>,
+        /// Space was held at the last move: the layers keep their parent.
+        keep_parent: bool,
     },
     Resize {
         start: Point,
@@ -487,6 +548,8 @@ pub(crate) enum Gesture {
     },
     PenDrag {
         anchor: Point,
+        /// Where the pointer went down: the anchor may have snapped away from it.
+        press: Point,
     },
     /// Vector edit mode gestures (handled in `vectoredit`).
     Vector(crate::vectoredit::VGesture),
@@ -500,9 +563,23 @@ pub(crate) enum Gesture {
     Shape {
         id: NodeId,
         handle: ShapeHandle,
+        /// Where it was pressed (page point).
+        start: Point,
     },
     /// Dragging the rotation origin handle (see [`crate::rotation_origin`]).
     Origin,
+    /// The Comment tool, pressed at `start`: a click starts a comment on that point, a drag one on
+    /// the region it marks out.
+    CommentArea {
+        start: Point,
+    },
+    /// The tape tool: laying a strip from `start` in document `doc` (its uid), shown as `preview`
+    /// (the strip's id there) meanwhile.
+    Tape {
+        start: Point,
+        preview: Option<NodeId>,
+        doc: u64,
+    },
     /// The connector tool: dragging from `from` (pressed at `start`).
     Connect {
         from: figcraft_doc::End,
@@ -515,15 +592,22 @@ pub(crate) enum Gesture {
         from: bool,
         start: Point,
     },
+    /// Dragging the border between two columns or two rows of the selected table (pressed at the point).
+    TableBorder(crate::board_table::Border, Point),
     /// Dragging the selected connector `id`'s path handle for `portion` (pressed at `start`).
     Reshape {
         id: NodeId,
         portion: usize,
         start: Point,
     },
-    /// The eraser: the strokes it took so far.
+    /// The lasso for ink (#2641): the loop drawn so far, page points.
+    InkLasso {
+        points: Vec<Point>,
+    },
+    /// The eraser: the strokes it took so far, or (the point eraser) where it went, page points.
     Erase {
         gone: Vec<NodeId>,
+        path: Vec<Point>,
     },
     /// Shape builder: regions collected so far (handled in `shapebuilder`).
     ShapeBuild {
@@ -534,11 +618,36 @@ pub(crate) enum Gesture {
     },
 }
 
-/// Where Shift puts the Pen's next point: as far from `last` as `p` is, at the nearest 45° step.
-fn at_45_degrees(last: Point, p: Point) -> Point {
+/// The angle step Shift keeps the Pen's segments to: 15°, six in a quarter turn.
+pub(crate) const PEN_STEP: f64 = std::f64::consts::PI / 12.0;
+
+/// Where Shift puts the next point: as far from `last` as `p` is, at the nearest multiple of
+/// `step` (radians).
+pub(crate) fn at_angle_step(last: Point, p: Point, step: f64) -> Point {
     let v = p - last;
-    let ang = (v.atan2() / (std::f64::consts::PI / 4.0)).round() * std::f64::consts::PI / 4.0;
+    let ang = (v.atan2() / step).round() * step;
     last + Vec2::from_angle(ang) * v.hypot()
+}
+
+/// Add where the pointer is to a Pencil (Marker, Highlighter) stroke: a sample once it has moved
+/// half a screen pixel, or with Shift one straight segment from where the stroke started, at the
+/// nearest 45° step, as the Line tool and the Pen keep theirs (#2447).
+fn pencil_add(points: &mut Vec<Point>, pressure: &mut Vec<Option<f32>>, ev: &PointerEvent) {
+    let min = 0.5 / ev.zoom.max(1e-6);
+    if ev.shift
+        && let (Some(&start), Some(&first)) = (points.first(), pressure.first())
+    {
+        let end = at_angle_step(start, ev.p(), std::f64::consts::FRAC_PI_4);
+        points.truncate(1);
+        pressure.truncate(1);
+        if (end - start).hypot() > min {
+            points.push(end);
+            pressure.push(ev.pressure.or(first));
+        }
+    } else if points.last().is_none_or(|l| (*l - ev.p()).hypot() > min) {
+        points.push(ev.p());
+        pressure.push(ev.pressure);
+    }
 }
 
 /// The handles a pen path shows while it is drawn ([`Overlay::pen_handles`]): the last anchor's in
@@ -563,10 +672,21 @@ pub struct PenPath {
     pub undone: Vec<(Point, Vec2, Vec2)>,
 }
 
+/// A stroke composited by the canvas renderer while the real document stays unchanged.
+#[derive(Clone, Debug)]
+pub(crate) struct HighlighterPreview {
+    pub uid: u64,
+    pub page: NodeId,
+    pub source: std::sync::Arc<Document>,
+    pub doc: std::sync::Arc<Document>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ToolState {
     pub tool: ToolId,
     pub(crate) gesture: Gesture,
+    pub(crate) highlighter_generation: u64,
+    pub(crate) highlighter_preview: Option<HighlighterPreview>,
     pub overlay: Overlay,
     pub pen: Option<PenPath>,
     /// Tool to return to after a temporary tool (space → hand).
@@ -586,20 +706,30 @@ pub struct ToolState {
     /// Vector edit mode's pen: where the last press that started something new (no path being
     /// drawn) was, and the undo depth before it, so a double-click there takes that edit back.
     pub(crate) pen_press: Option<(Point, usize)>,
+    /// Vector edit mode's Move tool: a click that added a point at a segment's midpoint, kept
+    /// uncommitted until it is known not to be a double-click's first.
+    pub(crate) split_click: Option<crate::vectoredit::SplitClick>,
     /// The Scale tool's origin: column and row (0 start, 1 middle, 2 end) of the point of the
     /// selection box that stays put when the Scale field sets a factor (`tool.scaleAnchor`; the
     /// centre, `(1, 1)`, until set). Handle drags ignore it and pivot on the opposite handle.
     pub scale_anchor: (u8, u8),
     /// The last drag move handled (a held button repeats it every frame).
     pub(crate) last_move: Option<PointerEvent>,
+    /// The marker or highlighter stroke under way resting to become a clean shape (#2641).
+    pub(crate) ink_hold: crate::board::InkHold,
     /// The name labels of top-level frames and sections as the canvas last drew them (each label's
     /// corners on the page, turned with its frame): the Move and Scale tools treat a press or
     /// hover on one as on its frame.
     pub labels: Vec<(NodeId, [Point; 4])>,
     /// The brush the Pencil draws with (`tool.pencilBrush`; `None`: a plain stroke).
     pub pencil_brush: Option<figcraft_doc::Brush>,
+    /// The ink new Pencil strokes get (`tool.ink`).
+    pub pencil_ink: Ink,
     /// The board tools' colours and choices.
     pub board: crate::board::BoardTool,
+    /// The table cell colours apply to, and where the press that may pick another one was.
+    pub(crate) table_cell: Option<NodeId>,
+    pub(crate) table_press: Option<Point>,
     /// The eyedropper samples for a colour picker (`edit.pickColor` with `apply: false`): the
     /// colour goes to `picked`, for the picker to write to the paint it edits, not to the fill.
     pub pick_only: bool,
@@ -614,10 +744,59 @@ pub struct ToolState {
     pub place_at: Option<Point>,
     /// The document (uid) and page the crosshair was shown on.
     pub(crate) place_on: Option<(u64, NodeId)>,
+    /// The last two Move or Scale presses, oldest first: where each was and the selection just
+    /// before it. A Shift double-click works from the selection its first click found. A press
+    /// with another tool clears them, and so does the double-click that uses them.
+    pub(crate) selections_before_last_two_presses: [Option<(Point, Vec<NodeId>)>; 2],
+}
+
+/// A drawing tool's ink (`tool.ink`): the colour and stroke weight its new strokes get. A colour
+/// of `None` is the Pencil's own: black, or white on a dark page or frame (#1741).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Ink {
+    pub color: Option<figcraft_color::Color>,
+    pub weight: f64,
+}
+
+impl Default for Ink {
+    fn default() -> Self {
+        Ink { color: None, weight: PENCIL_STROKE.1 }
+    }
 }
 
 impl ToolState {
+    /// The ink `tool` draws with now; `None` for a tool that draws no ink.
+    pub fn ink(&self, tool: ToolId) -> Option<Ink> {
+        let b = &self.board;
+        match tool {
+            ToolId::Pencil => Some(self.pencil_ink),
+            ToolId::Marker => Some(Ink { color: Some(b.marker), weight: b.marker_weight }),
+            ToolId::Highlighter => Some(Ink { color: Some(b.highlighter), weight: b.highlighter_weight }),
+            _ => None,
+        }
+    }
+
     pub fn busy(&self) -> bool {
         !matches!(self.gesture, Gesture::None)
+    }
+
+    /// Whether layers are being moved (pressed on, dragged or not yet): Space then keeps them in
+    /// their parent instead of panning.
+    pub fn moves_layers(&self) -> bool {
+        matches!(self.gesture, Gesture::Move { .. })
+    }
+
+    /// Whether the gesture under way pans the canvas when the pointer holds near the viewport's
+    /// edge (#2015): moving layers once past the drag slop, the selection box once it has grown
+    /// past it, and drawing a shape once it exists. Resizing, rotating, panning, text and vector
+    /// edits don't. `zoom`: screen px per page unit.
+    pub fn autopans(&self, zoom: f64) -> bool {
+        match &self.gesture {
+            Gesture::Move { moved, .. } => *moved,
+            Gesture::Marquee { .. } => self.overlay.marquee.is_some_and(|[x0, y0, x1, y1]| ((x1 - x0).hypot(y1 - y0) * zoom) >= DRAG_SLOP_PX),
+            Gesture::Draw { id, .. } => id.is_some(),
+            Gesture::CommentArea { .. } => self.overlay.comment_area.is_some(),
+            _ => false,
+        }
     }
 }

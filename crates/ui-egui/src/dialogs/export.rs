@@ -1,12 +1,19 @@
 use super::{
-    Align2, Context, CornerRadius, ExportFormat, ExportSetting, ExportSize, FigApp, Path, RichText, Sense, Stroke, Tokens, Value, export_jobs,
-    export_layers, exportable_layers, json, regular, save_one, suggested_name, tr, trf, trn, vec2, window,
+    Align2, Context, CornerRadius, ExportFormat, ExportSetting, ExportSize, FigApp, Path, RichText, Sense, Stroke, Tokens, Value, export_files,
+    export_jobs, export_layers, exportable_layers, json, regular, save_one, suggested_name, tr, tr_noop, trf, trn, vec2, window,
 };
 
-/// A `.fig` Save as result is an export; only native saves report that the document was saved.
+/// A `.fig` Save as result is an export; only native saves report that the document was saved
+/// (and when its font record may be incomplete).
 pub(crate) fn file_saved(app: &mut FigApp, result: &Value) {
     if result["format"] == "fig" {
         fig_exported(app, result);
+    } else if result["warnings"].as_array().is_some_and(|w| !w.is_empty()) {
+        // A native save warns only that its font record may be incomplete (#1025).
+        app.toast(trf(
+            "Saved {name}. Some fonts may be missing from the file's font record: text is bound to font variables in too many mode combinations.",
+            &[("name", &result_file_name(result))],
+        ));
     } else {
         app.toast(trf("Saved {name}", &[("name", &result_file_name(result))]));
     }
@@ -20,7 +27,8 @@ fn result_file_name(result: &Value) -> String {
     }
 }
 
-/// The `.fig` result stays an export: native save state is unchanged, and omissions are reported.
+/// The `.fig` result stays an export: native save state is unchanged, and omissions are reported
+/// (also for the page exports: frames to PDF, prototype as HTML).
 pub(crate) fn fig_exported(app: &mut FigApp, result: &Value) {
     let file = result_file_name(result);
     let left_out = result["warnings"].as_array().map_or(0, Vec::len);
@@ -30,11 +38,12 @@ pub(crate) fn fig_exported(app: &mut FigApp, result: &Value) {
     });
 }
 
-/// Save the whole file as `.fig`; the toast says how much was left out.
-fn save_fig(app: &mut FigApp, name: &str) {
-    let filename = format!("{name}.fig");
+/// Save the whole file as `.fig`, or a board as `.jam` (`format`); the toast says how much was left
+/// out.
+fn save_fig(app: &mut FigApp, name: &str, format: &'static str) {
+    let filename = format!("{name}.{format}");
     if app.services.downloads() {
-        if let Some(mut r) = app.run("file.export", json!({"format": "fig"}))
+        if let Some(mut r) = app.run("file.export", json!({"format": format}))
             && app.download(&filename, &r)
         {
             r["name"] = json!(filename);
@@ -42,8 +51,8 @@ fn save_fig(app: &mut FigApp, name: &str) {
         }
         return;
     }
-    app.pick_save(tr("Export"), &filename, &["fig"], |app, p| {
-        if let Some(r) = app.run("file.export", json!({"format": "fig", "path": p.to_string_lossy()})) {
+    app.pick_save(tr("Export"), &filename, &[format], move |app, p| {
+        if let Some(r) = app.run("file.export", json!({"format": format, "path": p.to_string_lossy()})) {
             fig_exported(app, &r);
         }
     });
@@ -55,9 +64,20 @@ enum ExportChoice {
     Layers,
     /// The layers together as one file.
     Once(ExportSetting),
+    /// The layers as PNGs in an app project's folders (`file.exportLayers {layout}`, #1689).
+    App(&'static str),
     /// The whole file as `.fig` (experimental).
     Fig,
+    /// A board as FigJam's `.jam` (experimental).
+    Jam,
 }
+
+/// The app project layouts the Export dialog offers: `layout`, its row and the files it writes.
+const APP_LAYOUTS: [(&str, &str, &str); 3] = [
+    ("flutter", tr_noop("Flutter: 1x, 2x and 3x"), tr_noop("name.png, 2.0x/name.png and 3.0x/name.png")),
+    ("ios", tr_noop("iOS image set: 1x, 2x and 3x"), tr_noop("name.imageset/ with name.png, name@2x.png, name@3x.png and Contents.json")),
+    ("android", tr_noop("Android: mdpi to xxxhdpi"), tr_noop("drawable-mdpi/ to drawable-xxxhdpi/, at 1x, 1.5x, 2x, 3x and 4x")),
+];
 
 /// The Export dialog: the layers' own export settings when they have some, and one-off presets for
 /// the selection (or the page) as one file.
@@ -70,6 +90,7 @@ pub(super) fn export_dialog(app: &mut FigApp, ctx: &Context) {
         return;
     };
     let (doc, page) = (ds.doc.clone(), ds.page);
+    let board = figcraft_engine::board::is_board(&doc);
     let ids = if sel.is_empty() { doc.node(page).map(|p| p.children.clone()).unwrap_or_default() } else { sel.clone() };
     // With nothing selected, every layer on the page that has export settings.
     let with_settings = if sel.is_empty() { exportable_layers(&doc, page) } else { sel };
@@ -142,19 +163,40 @@ pub(super) fn export_dialog(app: &mut FigApp, ctx: &Context) {
             app.ui.pdf_print = next;
         }
         divider(ui);
+        caption(ui, &trn("{n} layers as PNGs in an app project's folders", ids.len(), &[]));
+        ui.add_space(4.0);
+        for (layout, label, tip) in APP_LAYOUTS {
+            if row_tip(ui, tr(label), Some(tr(tip))) {
+                choice = Some(ExportChoice::App(layout));
+            }
+        }
+        divider(ui);
         caption(ui, tr("The whole file"));
         ui.add_space(4.0);
         if row(ui, tr(".fig (experimental)")) {
             choice = Some(ExportChoice::Fig);
         }
-        caption(ui, tr("Other apps may not open every .fig file exported here."));
+        // A board also writes the whiteboard's own file, its stickies and shapes as FigJam's.
+        if board && row(ui, tr(".jam (experimental)")) {
+            choice = Some(ExportChoice::Jam);
+        }
+        caption(
+            ui,
+            if board {
+                tr("Other apps may not open every .jam file exported here.")
+            } else {
+                tr("Other apps may not open every .fig file exported here.")
+            },
+        );
     });
     let close = choice.is_some() || !open;
     match choice {
         Some(ExportChoice::Layers) => export_layers(app, &with_settings, false),
         Some(ExportChoice::Once(s)) if !ids.is_empty() => save_one(app, &ids, &s, &suggested_name(&doc, &ids, &s, "Export")),
-        Some(ExportChoice::Once(_)) => app.toast(tr("Nothing to export")),
-        Some(ExportChoice::Fig) => save_fig(app, &doc.name),
+        Some(ExportChoice::App(layout)) if !ids.is_empty() => export_files(app, json!({"ids": ids, "layout": layout})),
+        Some(ExportChoice::Once(_) | ExportChoice::App(_)) => app.toast(tr("Nothing to export")),
+        Some(ExportChoice::Fig) => save_fig(app, &doc.name, "fig"),
+        Some(ExportChoice::Jam) => save_fig(app, &doc.name, "jam"),
         None => {}
     }
     if close {

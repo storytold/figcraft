@@ -1,0 +1,706 @@
+//! Import of Adobe XD (`.xd`) files (best effort).
+//!
+//! Adobe publishes no specification of the file. This reader is written from what XD files
+//! published under open licences show (the MIT-licensed design files in public repositories,
+//! unpacked and read as data) and from the public XD plug-in API reference
+//! (developer.adobe.com/xd/uxp/develop/reference: Text, Rectangle, ImageFill, Shadow, Blur,
+//! Color, Group, Matrix) for what the values mean. No other implementation was read.
+//!
+//! An `.xd` file is a ZIP archive. `mimetype` names the project type, `manifest` (JSON) lists the
+//! artboards under `artwork` with their bounds (`uxdesign#bounds`) and the folder each one's
+//! layers are in (`artwork/<folder>/graphics/graphicContent.agc`, JSON); `pasteboard` holds the
+//! layers outside artboards. `resources/graphics/graphicContent.agc` holds what layers refer to
+//! by id (gradients, clip paths) and `resources/<uid>` the image files. Layers are `shape` (a
+//! `rect`, `circle`, `line` or SVG `path`), `text` and `group`, each with a 2D affine
+//! `transform` into its parent's space; an artboard's layers are in document coordinates.
+//!
+//! The asset panel is `resources.meta.ux.documentLibrary.elements` in the resources member: each
+//! element has an `id`, an optional `name`, a `type` (`application/vnd.adobe.element.color+dcx`,
+//! `…characterstyle+dcx`, …) and its value under `content.data`. Older files list colours alone
+//! under `resources.meta.ux.colorSwatches`. Colours become colour styles and character styles
+//! text styles. XD keeps no reference from a text layer to a character style: a text uses the
+//! style whose font, size, character spacing and line spacing it has, as XD's own panel shows
+//! it, so such texts are linked to the style, unless several styles share those values.
+//!
+//! The layers map onto the REST API file JSON shape and the REST importer builds the document,
+//! as for `.sketch` files, so the import shares its budgets and import report. All artboards land
+//! on one page, as frames. Anything not understood is skipped with a warning; malformed input
+//! never panics.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+
+use figcraft_doc::Document;
+use figcraft_doc::geom::{Affine, Shape};
+use serde_json::{Map, Value, json};
+
+use crate::FormatError;
+
+#[cfg(test)]
+mod tests;
+
+/// What `mimetype` starts with in an XD file.
+const MIME: &[u8] = b"application/vnd.adobe.sparkler.project";
+const MAX_ENTRIES: u64 = 100_000;
+/// Most bytes all members read may expand to together, and most one JSON member may.
+const MAX_TOTAL: u64 = 1 << 30;
+const MAX_JSON: u64 = 256 << 20;
+const MAX_NOTES: usize = 100;
+/// Longest SVG path data read for one shape.
+const MAX_PATH: usize = 4 << 20;
+/// Most colours and character styles imported. The styles reach the REST importer as its
+/// `styleDefinitions` list, and its list reader (`rest::props::list`, `MAX_LIST`) takes at most
+/// 256 entries of any list, below its own `MAX_STYLES`; stopping here instead lets the import
+/// say that styles were left out.
+const MAX_ASSETS: usize = 256;
+const COLOR_ASSET: &str = "application/vnd.adobe.element.color+dcx";
+const TEXT_ASSET: &str = "application/vnd.adobe.element.characterstyle+dcx";
+/// Point text is anchored at its first baseline; the import places its top this share of the font
+/// size above it. The editor measures the real ascent when fonts are at hand and moves the text by
+/// the difference (`figcraft_engine`'s XD load).
+pub const POINT_ASCENT: f64 = 0.8;
+
+/// Read the `.xd` file `bytes` into a document named `name`, with notes on what was left out.
+pub fn import(bytes: &[u8], name: &str) -> Result<(Document, Vec<String>), FormatError> {
+    let limits = craft_zip::Limits { max_entries: MAX_ENTRIES, max_total_bytes: MAX_TOTAL };
+    let mut zip = craft_zip::Archive::open(bytes, limits).map_err(|e| corrupt(format!("not an XD file ({e})")))?;
+    if !zip.read("mimetype", 256).ok().flatten().is_some_and(|m| m.starts_with(MIME)) {
+        return Err(corrupt("not an XD file (no XD project type in `mimetype`)"));
+    }
+    let manifest = read_json(&mut zip, "manifest")?.ok_or_else(|| corrupt("the file has no `manifest`"))?;
+    let resources = read_json(&mut zip, "resources/graphics/graphicContent.agc").ok().flatten().unwrap_or(Value::Null);
+    let max_nodes = crate::fig::layer_budget(bytes.len());
+    let mut cx = Cx { resources: &resources, warnings: Vec::new(), seen: BTreeSet::new(), ids: 0, nodes: 0, max_nodes, text_styles: BTreeMap::new() };
+    let definitions = cx.assets();
+    let artwork = list(&manifest, "children").iter().find(|c| str_of(c, "path") == Some("artwork"));
+    let mut layers = Vec::new();
+    for entry in artwork.map_or(&[][..], |a| list(a, "children")) {
+        let Some(folder) = str_of(entry, "path").filter(|p| is_safe_name(p)) else {
+            cx.warn("artboards with an unreadable folder name were skipped");
+            continue;
+        };
+        let agc = match read_json(&mut zip, &format!("artwork/{folder}/graphics/graphicContent.agc")) {
+            Ok(Some(agc)) => agc,
+            _ => {
+                cx.warn("artboards whose layers are missing or damaged were skipped");
+                continue;
+            }
+        };
+        if folder == "pasteboard" {
+            layers.extend(list(&agc, "children").iter().filter_map(|c| cx.node(c, Affine::IDENTITY)));
+        } else {
+            layers.extend(cx.artboard(entry, &agc));
+        }
+    }
+    let page = json!({"id": "0:1", "name": "Page 1", "type": "CANVAS", "children": layers});
+    let json = json!({"name": name, "document": {"id": "0:0", "type": "DOCUMENT", "children": [page]}, "styleDefinitions": definitions});
+    let zip = RefCell::new(zip);
+    let image_max = figcraft_doc::ImageData::MAX_BYTES;
+    let images = |uid: &str| is_safe_name(uid).then(|| zip.borrow_mut().read(&format!("resources/{uid}"), image_max).ok().flatten()).flatten();
+    let (doc, more) = crate::rest::import_with_networks_plain(&json, &images, Vec::new(), max_nodes)?;
+    let mut warnings = cx.warnings;
+    warnings.extend(more);
+    Ok((doc, warnings))
+}
+
+/// The mapping's state while walking the file.
+struct Cx<'a> {
+    /// `resources/graphics/graphicContent.agc`: gradients and clip paths by id.
+    resources: &'a Value,
+    warnings: Vec<String>,
+    seen: BTreeSet<String>,
+    /// REST ids handed out, and layers mapped so far against the most the file may give.
+    ids: u64,
+    nodes: usize,
+    max_nodes: usize,
+    /// The character styles' ids by their typography; `None` where several styles share it, as
+    /// which of them a text uses can't be told.
+    text_styles: BTreeMap<Typography, Option<String>>,
+}
+
+/// What a character style sets and a text layer is matched on: family, style, size, character
+/// spacing (thousandths of the size) and line spacing (pixels, 0 the font's own), the numbers in
+/// thousandths so equal values compare equal.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Typography {
+    family: String,
+    style: String,
+    size: i64,
+    spacing: i64,
+    line: i64,
+}
+
+impl Typography {
+    fn new(family: &str, style: Option<&str>, size: f64, spacing: Option<f64>, line: Option<f64>) -> Self {
+        let milli = |v: f64| (v * 1000.0).round().clamp(-1e15, 1e15) as i64;
+        Typography {
+            family: clip(family),
+            style: clip(style.unwrap_or("Regular")),
+            size: milli(size),
+            spacing: milli(spacing.unwrap_or(0.0)),
+            line: milli(line.filter(|l| *l > 0.0).unwrap_or(0.0)),
+        }
+    }
+}
+
+impl Cx<'_> {
+    fn warn(&mut self, msg: impl Into<String>) {
+        let msg = msg.into();
+        if self.seen.len() <= MAX_NOTES && self.seen.insert(msg.clone()) {
+            self.warnings.push(if self.seen.len() > MAX_NOTES { "more notes were left out".into() } else { msg });
+        }
+    }
+
+    fn id(&mut self) -> String {
+        self.ids += 1;
+        format!("1:{}", self.ids)
+    }
+
+    /// The REST `styleDefinitions` of the asset panel's colours and character styles, in its
+    /// order, noting each character style's typography for the text layers that use it.
+    fn assets(&mut self) -> Vec<Value> {
+        let ux = self.resources.get("resources").and_then(|r| r.get("meta")).and_then(|m| m.get("ux")).unwrap_or(&Value::Null);
+        let library = ux.get("documentLibrary").map_or(&[][..], |l| list(l, "elements"));
+        let mut out = Vec::new();
+        let mut skipped = BTreeSet::new();
+        let too_many = format!("the asset panel has more than {MAX_ASSETS} colours and character styles; the rest were skipped");
+        for (i, e) in library.iter().enumerate() {
+            let kind = str_of(e, "type");
+            let data = e.get("content").map(|c| c.get("data").unwrap_or(c)).unwrap_or(&Value::Null);
+            if matches!(kind, Some(COLOR_ASSET | TEXT_ASSET)) && out.len() == MAX_ASSETS {
+                self.warn(too_many.as_str());
+                // A skipped character style still makes an imported one with its typography
+                // ambiguous: a text with that typography may use either.
+                let typo = (kind == Some(TEXT_ASSET)).then(|| text_typography(data)).flatten();
+                if let Some(id) = typo.and_then(|(t, _)| self.text_styles.get_mut(&t)) {
+                    *id = None;
+                }
+                continue;
+            }
+            let name = str_of(e, "name").map(str::trim).filter(|n| !n.is_empty()).map(clip);
+            let def = match kind {
+                Some(COLOR_ASSET) => color_asset(&format!("xd-color-{i}"), name, data),
+                Some(TEXT_ASSET) => self.text_asset(&format!("xd-text-{i}"), name, data),
+                Some(other) => {
+                    let kind = other.trim_start_matches("application/vnd.adobe.element.").trim_end_matches("+dcx");
+                    skipped.insert(clip(kind));
+                    continue;
+                }
+                None => None,
+            };
+            match def {
+                Some(d) => out.push(d),
+                None => self.warn("asset panel entries without a readable value were skipped"),
+            }
+        }
+        // Files from before the document library list their colours alone.
+        let swatches = if library.is_empty() { list(ux, "colorSwatches") } else { &[] };
+        for (i, c) in swatches.iter().enumerate() {
+            if out.len() == MAX_ASSETS {
+                self.warn(too_many.as_str());
+                break;
+            }
+            let c = c.get("color").unwrap_or(c);
+            match color_asset(&format!("xd-swatch-{i}"), None, c) {
+                Some(d) => out.push(d),
+                None => self.warn("asset panel entries without a readable value were skipped"),
+            }
+        }
+        for kind in skipped {
+            self.warn(format!("{kind} assets are not supported and were skipped"));
+        }
+        out
+    }
+
+    /// A character style asset as a text style definition (its colour, if any, is left to the
+    /// layers, as text styles hold none).
+    fn text_asset(&mut self, id: &str, name: Option<String>, data: &Value) -> Option<Value> {
+        let (typo, d) = text_typography(data)?;
+        let family = str_of(d, "fontFamily")?;
+        let size = num(d, "fontSize")?;
+        let style = str_of(d, "fontStyle");
+        let (spacing, line) = (num(d, "charSpacing"), num(d, "lineSpacing"));
+        let mut s = Map::new();
+        s.insert("fontFamily".into(), clip(family).into());
+        if let Some(v) = style {
+            s.insert("fontStyle".into(), clip(v).into());
+        }
+        if let Some(v) = str_of(d, "postscriptName").or_else(|| str_of(d, "postScriptName")) {
+            s.insert("fontPostScriptName".into(), clip(v).into());
+        }
+        s.insert("fontSize".into(), size.into());
+        spacing_style(&mut s, size, spacing, line);
+        let name = name.unwrap_or_else(|| format!("{} {} {}", typo.family, typo.style, size));
+        self.text_styles.entry(typo).and_modify(|e| *e = None).or_insert_with(|| Some(id.to_string()));
+        Some(json!({"id": id, "name": name, "styleType": "TEXT", "node": {"type": "TEXT", "characters": "", "style": s}}))
+    }
+
+    /// The frame of an artboard: its bounds from the manifest entry, its layers from `agc`.
+    fn artboard(&mut self, entry: &Value, agc: &Value) -> Option<Value> {
+        let board = list(agc, "children").iter().find(|c| str_of(c, "type") == Some("artboard"))?;
+        let bounds = entry.get("uxdesign#bounds").or_else(|| {
+            let id = board.get("artboard").and_then(|a| str_of(a, "ref"))?;
+            self.resources.get("artboards")?.get(id)
+        });
+        let Some((x, y, w, h)) = bounds.and_then(|b| Some((num(b, "x")?, num(b, "y")?, num(b, "width")?, num(b, "height")?))) else {
+            self.warn("artboards without bounds were skipped");
+            return None;
+        };
+        // An artboard's layers are in document coordinates; the frame's children are in its own.
+        let inside = Affine::translate((-x, -y));
+        let kids = board.get("artboard").map_or(&[][..], |a| list(a, "children"));
+        let children: Vec<Value> = kids.iter().filter_map(|c| self.node(c, inside)).collect();
+        let style = board.get("style");
+        Some(json!({
+            "id": self.id(),
+            "name": str_of(entry, "name").unwrap_or("Artboard"),
+            "type": "FRAME",
+            "relativeTransform": rows(Affine::translate((x, y))),
+            "size": {"x": w, "y": h},
+            "fills": style.and_then(|s| s.get("fill")).and_then(|f| self.paint(f)).into_iter().collect::<Vec<_>>(),
+            "clipsContent": true,
+            "children": children,
+        }))
+    }
+
+    /// One layer, with `parent` taking its parent's space to the enclosing frame's. (Nesting is
+    /// bounded by the JSON reader's own depth limit: clip paths add only shapes.)
+    fn node(&mut self, j: &Value, parent: Affine) -> Option<Value> {
+        if self.nodes >= self.max_nodes {
+            self.warn("the file has more layers than the import handles; the rest were skipped");
+            return None;
+        }
+        self.nodes += 1;
+        let m = parent * transform(j.get("transform"));
+        let mut out = match str_of(j, "type")? {
+            "shape" => self.shape(j, m)?,
+            "text" => self.text(j, m)?,
+            "group" => self.group(j, m)?,
+            other => {
+                self.warn(format!("{} layers are not supported and were skipped", clip(other)));
+                return None;
+            }
+        };
+        let style = j.get("style");
+        out.insert("id".into(), self.id().into());
+        if let Some(n) = str_of(j, "name") {
+            out.insert("name".into(), clip(n).into());
+        }
+        if let Some(o) = style.and_then(|s| num(s, "opacity")) {
+            out.insert("opacity".into(), o.clamp(0.0, 1.0).into());
+        }
+        if j.get("visible").and_then(Value::as_bool) == Some(false) {
+            out.insert("visible".into(), false.into());
+        }
+        self.effects(style, &mut out);
+        Some(Value::Object(out))
+    }
+
+    fn shape(&mut self, j: &Value, m: Affine) -> Option<Map<String, Value>> {
+        let s = j.get("shape")?;
+        let mut out = match str_of(s, "type")? {
+            "rect" => {
+                let (x, y) = (num(s, "x").unwrap_or(0.0), num(s, "y").unwrap_or(0.0));
+                let mut o = placed("RECTANGLE", m * Affine::translate((x, y)), num(s, "width")?, num(s, "height")?);
+                // The radii are top left, top right, bottom right, bottom left, as REST lists them.
+                match s.get("r") {
+                    Some(Value::Array(r)) if r.len() == 4 => {
+                        o.insert("rectangleCornerRadii".into(), r.iter().map(|v| v.as_f64().unwrap_or(0.0).max(0.0)).collect::<Vec<_>>().into());
+                    }
+                    Some(r) if r.is_number() => {
+                        o.insert("cornerRadius".into(), r.clone());
+                    }
+                    _ => {}
+                }
+                o
+            }
+            "circle" => {
+                let r = num(s, "r")?.max(0.0);
+                let (cx, cy) = (num(s, "cx").unwrap_or(r), num(s, "cy").unwrap_or(r));
+                placed("ELLIPSE", m * Affine::translate((cx - r, cy - r)), 2.0 * r, 2.0 * r)
+            }
+            "line" => {
+                let p = |k: &str| num(s, k).unwrap_or(0.0);
+                self.vector(&format!("M{} {}L{} {}", p("x1"), p("y1"), p("x2"), p("y2")), m)?
+            }
+            "path" => self.vector(str_of(s, "path")?, m)?,
+            other => {
+                self.warn(format!("{} shapes are not supported and were skipped", clip(other)));
+                return None;
+            }
+        };
+        self.paints(j.get("style"), &mut out);
+        Some(out)
+    }
+
+    /// A vector layer from SVG path data in the layer's space, its box fitted to the path.
+    fn vector(&mut self, d: &str, m: Affine) -> Option<Map<String, Value>> {
+        let path = (d.len() <= MAX_PATH).then(|| figcraft_doc::geom::svg_path(d).ok()).flatten();
+        let Some(mut path) = path.filter(|p| !p.elements().is_empty()) else {
+            self.warn("shapes with invalid or oversized path data were skipped");
+            return None;
+        };
+        let b = path.bounding_box();
+        if ![b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite()) {
+            self.warn("shapes with invalid or oversized path data were skipped");
+            return None;
+        }
+        path.apply_affine(Affine::translate((-b.x0, -b.y0)));
+        let mut o = placed("VECTOR", m * Affine::translate((b.x0, b.y0)), b.width(), b.height());
+        o.insert("fillGeometry".into(), json!([{"path": path.to_svg(), "windingRule": "NONZERO"}]));
+        Some(o)
+    }
+
+    fn group(&mut self, j: &Value, m: Affine) -> Option<Map<String, Value>> {
+        let kids = j.get("group").map_or(&[][..], |g| list(g, "children"));
+        let mut children: Vec<Value> = kids.iter().filter_map(|c| self.node(c, m)).collect();
+        // A clip path masks the group: the mask goes first, under the layers it shows.
+        let clip_ref = j.get("style").and_then(|s| s.get("clipPath")).and_then(|c| str_of(c, "ref"));
+        if let Some(r) = clip_ref {
+            let resources = self.resources;
+            let shapes = resources.get("resources").and_then(|r| r.get("clipPaths")).and_then(|c| c.get(r)).map_or(&[][..], |c| list(c, "children"));
+            // Only plain shapes clip, so a clip path naming itself (or another one) can't recurse.
+            if shapes.iter().any(|s| str_of(s, "type") != Some("shape")) {
+                self.warn("clip paths made of anything but shapes were skipped");
+            }
+            let masks: Vec<Value> = shapes
+                .iter()
+                .filter(|s| str_of(s, "type") == Some("shape"))
+                .filter_map(|s| self.node(s, m))
+                .map(|mut s| {
+                    // Only the outline clips: opaque, whatever the clip shape's own fill.
+                    s["isMask"] = true.into();
+                    s["name"] = "Clip".into();
+                    s["fills"] = json!([{"type": "SOLID", "color": {"r": 0, "g": 0, "b": 0, "a": 1}}]);
+                    s
+                })
+                .collect();
+            if masks.is_empty() {
+                self.warn("clipped groups whose clip shape is missing show unclipped");
+            }
+            children.splice(0..0, masks);
+        }
+        if children.is_empty() {
+            return None;
+        }
+        let mut o = placed("GROUP", m, 0.0, 0.0);
+        o.insert("children".into(), children.into());
+        Some(o)
+    }
+
+    fn text(&mut self, j: &Value, m: Affine) -> Option<Map<String, Value>> {
+        let t = j.get("text")?;
+        let raw = str_of(t, "rawText").unwrap_or("");
+        // The last paragraph ends with a line break the text doesn't show.
+        let characters = raw.strip_suffix('\n').unwrap_or(raw);
+        let style = j.get("style");
+        let font = style.and_then(|s| s.get("font"));
+        let attrs = style.and_then(|s| s.get("textAttributes"));
+        let size = font.and_then(|f| num(f, "size")).filter(|s| *s > 0.0).unwrap_or(12.0);
+        let align = match attrs.and_then(|a| str_of(a, "paragraphAlign")) {
+            Some("center") => "CENTER",
+            Some("right") => "RIGHT",
+            _ => "LEFT",
+        };
+        let frame = t.get("frame");
+        let area = frame.and_then(|f| Some((num(f, "width")?, num(f, "height")?)));
+        let (at, w, h, resize) = match area {
+            Some((w, h)) => (m, w, h, "NONE"),
+            None => {
+                // Point text: the origin is the first baseline at the aligned edge. Its width is
+                // what centred and right-aligned lines start left of that edge.
+                let lines: Vec<&Value> = list(t, "paragraphs").iter().flat_map(|p| list(p, "lines")).collect();
+                let start = lines.iter().filter_map(|l| l.get(0)).filter_map(|s| num(s, "x")).fold(0.0_f64, f64::min);
+                let baseline = lines.first().and_then(|l| l.get(0)).and_then(|s| num(s, "y")).unwrap_or(0.0);
+                let guess = characters.lines().map(|l| l.chars().count()).max().unwrap_or(0) as f64 * size * 0.55;
+                let w = match align {
+                    "CENTER" if start < 0.0 => -2.0 * start,
+                    "RIGHT" if start < 0.0 => -start,
+                    _ => guess,
+                }
+                .max(1.0);
+                let left = match align {
+                    "CENTER" => -w / 2.0,
+                    "RIGHT" => -w,
+                    _ => 0.0,
+                };
+                let h = lines.len().max(1) as f64 * size * 1.2;
+                (m * Affine::translate((left, baseline - POINT_ASCENT * size)), w, h, "WIDTH_AND_HEIGHT")
+            }
+        };
+        let mut s = Map::new();
+        if let Some(f) = font {
+            for (from, to) in [("family", "fontFamily"), ("postscriptName", "fontPostScriptName"), ("style", "fontStyle")] {
+                if let Some(v) = str_of(f, from) {
+                    s.insert(to.into(), clip(v).into());
+                }
+            }
+        }
+        s.insert("fontSize".into(), size.into());
+        s.insert("textAlignHorizontal".into(), align.into());
+        s.insert("textAutoResize".into(), resize.into());
+        let (spacing, line) = (attrs.and_then(|a| num(a, "letterSpacing")), attrs.and_then(|a| num(a, "lineHeight")));
+        spacing_style(&mut s, size, spacing, line);
+        let mut o = placed("TEXT", at, w, h);
+        o.insert("characters".into(), characters.into());
+        o.insert("style".into(), Value::Object(s));
+        let ranges = j.get("meta").and_then(|m| m.get("ux")).map_or(&[][..], |u| list(u, "rangedStyles"));
+        if !ranges.is_empty() {
+            self.ranges(ranges, characters, size, &mut o);
+        }
+        // The character style with this text's typography, unless ranges set another.
+        let family = font.and_then(|f| str_of(f, "family"));
+        if let Some(family) = family.filter(|_| !self.text_styles.is_empty()) {
+            let style = font.and_then(|f| str_of(f, "style"));
+            let typo = Typography::new(family, style, size, spacing, line);
+            let same = |r: &Value| {
+                let size = num(r, "fontSize").filter(|s| *s > 0.0).unwrap_or(size);
+                let spacing = num(r, "charSpacing").or(spacing);
+                Typography::new(str_of(r, "fontFamily").unwrap_or(family), str_of(r, "fontStyle").or(style), size, spacing, line) == typo
+            };
+            if let Some(id) = self.text_styles.get(&typo).and_then(Option::as_ref).filter(|_| ranges.iter().all(same)) {
+                o.insert("styles".into(), json!({"text": id}));
+            }
+        }
+        self.paints(style, &mut o);
+        Some(o)
+    }
+
+    /// Styled ranges of a text, as per-character style overrides (ranges count UTF-16 units).
+    fn ranges(&mut self, ranges: &[Value], characters: &str, base_size: f64, o: &mut Map<String, Value>) {
+        let units = characters.encode_utf16().count();
+        let mut per_unit: Vec<u64> = Vec::with_capacity(units);
+        let mut table = Map::new();
+        for (i, r) in ranges.iter().enumerate() {
+            let len = r.get("length").and_then(Value::as_u64).and_then(|l| usize::try_from(l).ok()).unwrap_or(0);
+            let take = len.min(units - per_unit.len());
+            let key = i as u64 + 1;
+            per_unit.extend(std::iter::repeat_n(key, take));
+            let mut s = Map::new();
+            for (from, to) in [("fontFamily", "fontFamily"), ("fontStyle", "fontStyle"), ("postscriptName", "fontPostScriptName")] {
+                if let Some(v) = str_of(r, from) {
+                    s.insert(to.into(), clip(v).into());
+                }
+            }
+            let size = num(r, "fontSize").filter(|s| *s > 0.0);
+            if let Some(size) = size {
+                s.insert("fontSize".into(), size.into());
+            }
+            if let Some(cs) = num(r, "charSpacing") {
+                s.insert("letterSpacing".into(), (cs * size.unwrap_or(base_size) / 1000.0).into());
+            }
+            if let Some(argb) = r.get("fill").and_then(|f| f.get("value")).and_then(Value::as_u64) {
+                s.insert("fills".into(), json!([{"type": "SOLID", "color": argb_color(argb)}]));
+            }
+            if r.get("underline").and_then(Value::as_bool) == Some(true) {
+                s.insert("textDecoration".into(), "UNDERLINE".into());
+            } else if r.get("strikethrough").and_then(Value::as_bool) == Some(true) {
+                s.insert("textDecoration".into(), "STRIKETHROUGH".into());
+            }
+            table.insert(key.to_string(), Value::Object(s));
+            if per_unit.len() == units {
+                break;
+            }
+        }
+        o.insert("characterStyleOverrides".into(), per_unit.into());
+        o.insert("styleOverrideTable".into(), Value::Object(table));
+    }
+
+    /// The layer's fill and stroke.
+    fn paints(&mut self, style: Option<&Value>, o: &mut Map<String, Value>) {
+        let fill = style.and_then(|s| s.get("fill")).and_then(|f| self.paint(f));
+        o.insert("fills".into(), fill.into_iter().collect::<Vec<_>>().into());
+        let stroke = style.and_then(|s| s.get("stroke"));
+        if let Some(p) = stroke.and_then(|s| self.paint(s)) {
+            let s = stroke.unwrap_or(&Value::Null);
+            o.insert("strokes".into(), json!([p]));
+            o.insert("strokeWeight".into(), num(s, "width").unwrap_or(1.0).max(0.0).into());
+            let align = match str_of(s, "align") {
+                Some("inside") => "INSIDE",
+                Some("outside") => "OUTSIDE",
+                _ => "CENTER",
+            };
+            o.insert("strokeAlign".into(), align.into());
+        }
+    }
+
+    fn paint(&mut self, p: &Value) -> Option<Value> {
+        match str_of(p, "type")? {
+            "none" => None,
+            "solid" => Some(json!({"type": "SOLID", "color": color(p.get("color")?)})),
+            "gradient" => {
+                let g = p.get("gradient")?;
+                let def = str_of(g, "ref").and_then(|r| self.resources.get("resources")?.get("gradients")?.get(r));
+                if def.and_then(|d| str_of(d, "type")) != Some("linear") {
+                    self.warn("gradients other than linear ones were skipped");
+                    return None;
+                }
+                let stops: Vec<Value> = def
+                    .map_or(&[][..], |d| list(d, "stops"))
+                    .iter()
+                    .filter_map(|s| Some(json!({"position": num(s, "offset")?.clamp(0.0, 1.0), "color": color(s.get("color")?)})))
+                    .collect();
+                // The ends are shares of the layer's box, as REST handles are.
+                let at = |x: &str, y: &str| json!({"x": num(g, x).unwrap_or(0.0), "y": num(g, y).unwrap_or(0.0)});
+                Some(json!({"type": "GRADIENT_LINEAR", "gradientHandlePositions": [at("x1", "y1"), at("x2", "y2")], "gradientStops": stops}))
+            }
+            "pattern" => {
+                let uid = p.get("pattern").and_then(|p| p.get("meta")).and_then(|m| m.get("ux")).and_then(|u| str_of(u, "uid"));
+                let Some(uid) = uid.filter(|u| is_safe_name(u)) else {
+                    self.warn("image fills without an image in the file were skipped");
+                    return None;
+                };
+                Some(json!({"type": "IMAGE", "imageRef": uid, "scaleMode": "FILL"}))
+            }
+            other => {
+                self.warn(format!("{} fills are not supported and were skipped", clip(other)));
+                None
+            }
+        }
+    }
+
+    /// The layer's shadows and blurs (a background blur's fill opacity scales the fills).
+    fn effects(&mut self, style: Option<&Value>, o: &mut Map<String, Value>) {
+        let mut out = Vec::new();
+        for f in style.map_or(&[][..], |s| list(s, "filters")) {
+            let params = f.get("params").unwrap_or(&Value::Null);
+            match str_of(f, "type") {
+                Some("dropShadow") => out.extend(list(params, "dropShadows").iter().map(|d| {
+                    json!({
+                        "type": "DROP_SHADOW",
+                        "offset": {"x": num(d, "dx").unwrap_or(0.0), "y": num(d, "dy").unwrap_or(0.0)},
+                        "radius": num(d, "r").unwrap_or(0.0).max(0.0),
+                        "color": d.get("color").map_or_else(|| json!({"r": 0, "g": 0, "b": 0, "a": 0.25}), color),
+                    })
+                })),
+                Some("uxdesign#blur") => {
+                    let background = params.get("backgroundEffect").and_then(Value::as_bool) == Some(true);
+                    if background {
+                        if num(params, "brightnessAmount").unwrap_or(0.0) != 0.0 {
+                            self.warn("background blur brightness was not imported");
+                        }
+                        let opacity = num(params, "fillOpacity").unwrap_or(1.0).clamp(0.0, 1.0);
+                        for fill in o.get_mut("fills").and_then(Value::as_array_mut).into_iter().flatten() {
+                            fill["opacity"] = opacity.into();
+                        }
+                    }
+                    let kind = if background { "BACKGROUND_BLUR" } else { "LAYER_BLUR" };
+                    out.push(json!({"type": kind, "radius": num(params, "blurAmount").unwrap_or(0.0).max(0.0)}));
+                }
+                Some(other) => self.warn(format!("{} effects are not supported and were skipped", clip(other))),
+                None => {}
+            }
+        }
+        if !out.is_empty() {
+            o.insert("effects".into(), out.into());
+        }
+    }
+}
+
+/// Character spacing `spacing` (in thousandths of the font size) and line spacing `line` (the
+/// distance between baselines in pixels; 0 is the font's own) into the REST type style `s`.
+fn spacing_style(s: &mut Map<String, Value>, size: f64, spacing: Option<f64>, line: Option<f64>) {
+    if let Some(ls) = spacing {
+        s.insert("letterSpacing".into(), (ls * size / 1000.0).into());
+    }
+    if let Some(lh) = line.filter(|l| *l > 0.0) {
+        s.insert("lineHeightPx".into(), lh.into());
+        s.insert("lineHeightUnit".into(), "PIXELS".into());
+    }
+}
+
+/// A REST layer of type `ty` at `at` (into the enclosing frame) with size `w` × `h`.
+fn placed(ty: &str, at: Affine, w: f64, h: f64) -> Map<String, Value> {
+    let mut o = Map::new();
+    o.insert("type".into(), ty.into());
+    o.insert("relativeTransform".into(), rows(at));
+    o.insert("size".into(), json!({"x": w.max(0.0), "y": h.max(0.0)}));
+    o
+}
+
+/// REST's `[[a, c, e], [b, d, f]]`.
+fn rows(t: Affine) -> Value {
+    let [a, b, c, d, e, f] = t.as_coeffs();
+    json!([[a, c, e], [b, d, f]])
+}
+
+/// An XD `{a, b, c, d, tx, ty}` matrix; anything missing or not finite reads as no transform.
+fn transform(t: Option<&Value>) -> Affine {
+    let Some(t) = t else { return Affine::IDENTITY };
+    let k = |key: &str, default: f64| t.get(key).map_or(Some(default), |v| v.as_f64().filter(|x| x.is_finite()));
+    match (k("a", 1.0), k("b", 0.0), k("c", 0.0), k("d", 1.0), k("tx", 0.0), k("ty", 0.0)) {
+        (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)) => Affine::new([a, b, c, d, e, f]),
+        _ => Affine::IDENTITY,
+    }
+}
+
+/// An XD colour (`{mode, value: {r, g, b}, alpha?}`, channels 0–255) as a REST colour.
+fn color(c: &Value) -> Value {
+    let v = c.get("value").unwrap_or(&Value::Null);
+    let ch = |k: &str| (num(v, k).unwrap_or(0.0) / 255.0).clamp(0.0, 1.0);
+    json!({"r": ch("r"), "g": ch("g"), "b": ch("b"), "a": num(c, "alpha").unwrap_or(1.0).clamp(0.0, 1.0)})
+}
+
+/// A character style asset's typography and the object holding its values, if it names a family
+/// and a positive size.
+fn text_typography(data: &Value) -> Option<(Typography, &Value)> {
+    let d = data.get("characterStyle").unwrap_or(data);
+    let family = str_of(d, "fontFamily").filter(|f| !f.is_empty())?;
+    let size = num(d, "fontSize").filter(|s| *s > 0.0)?;
+    Some((Typography::new(family, str_of(d, "fontStyle"), size, num(d, "charSpacing"), num(d, "lineSpacing")), d))
+}
+
+/// A colour asset (an XD colour) as a colour style definition, named by its hex value when the
+/// file gives it no name. Only RGB colours with all three channels are read.
+fn color_asset(id: &str, name: Option<String>, c: &Value) -> Option<Value> {
+    if c.get("mode").is_some_and(|m| m.as_str() != Some("RGB")) {
+        return None;
+    }
+    let v = c.get("value")?;
+    if !["r", "g", "b"].iter().all(|k| num(v, k).is_some()) || c.get("alpha").is_some_and(|a| a.as_f64().is_none()) {
+        return None;
+    }
+    let rest = color(c);
+    let name = name.unwrap_or_else(|| {
+        let ch = |k: &str| (rest[k].as_f64().unwrap_or(0.0) * 255.0).round() as u8;
+        format!("#{:02X}{:02X}{:02X}", ch("r"), ch("g"), ch("b"))
+    });
+    Some(json!({"id": id, "name": name, "styleType": "FILL", "node": {"fills": [{"type": "SOLID", "color": rest}]}}))
+}
+
+/// A colour packed as an ARGB integer (alpha in the high byte).
+fn argb_color(v: u64) -> Value {
+    let ch = |shift: u32| ((v >> shift) & 0xff) as f64 / 255.0;
+    json!({"r": ch(16), "g": ch(8), "b": ch(0), "a": ch(24)})
+}
+
+fn read_json(zip: &mut craft_zip::Archive<'_>, name: &str) -> Result<Option<Value>, FormatError> {
+    let Some(bytes) = zip.read(name, MAX_JSON).map_err(|e| corrupt(e.to_string()))? else { return Ok(None) };
+    serde_json::from_slice(&bytes).map(Some).map_err(|e| corrupt(format!("{name}: {e}")))
+}
+
+/// A member or folder name made only of letters, digits, `-` and `_` (no path of its own).
+fn is_safe_name(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn corrupt(msg: impl Into<String>) -> FormatError {
+    FormatError::Corrupt(msg.into())
+}
+
+fn list<'v>(v: &'v Value, key: &str) -> &'v [Value] {
+    v.get(key).and_then(Value::as_array).map_or(&[], Vec::as_slice)
+}
+
+fn str_of<'v>(v: &'v Value, key: &str) -> Option<&'v str> {
+    v.get(key).and_then(Value::as_str)
+}
+
+fn num(v: &Value, key: &str) -> Option<f64> {
+    v.get(key).and_then(Value::as_f64).filter(|x| x.is_finite())
+}
+
+/// Names and kinds from the file, cut to a length a note or layer name can hold.
+fn clip(s: &str) -> String {
+    s.chars().take(200).collect()
+}

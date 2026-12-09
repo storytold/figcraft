@@ -1,15 +1,15 @@
 //! Code for a layer, as shown by the Inspect panel and returned by `inspect.code`: CSS for the
-//! layer itself, HTML or React for its subtree, and SwiftUI, Jetpack Compose, ArkUI (HarmonyOS) or
-//! Flutter (stacks for auto layout, absolute offsets otherwise). Components become components
-//! whose properties are parameters and instances become calls passing their values (see
+//! layer itself, HTML or React for its subtree, and SwiftUI, Jetpack Compose, ArkUI (HarmonyOS),
+//! Flutter (stacks for auto layout, absolute offsets otherwise) or Uno Platform C# Markup.
+//! Components become components whose properties are parameters and instances become calls passing their values (see
 //! [`crate::component_codegen`]); variables bound to a layer become CSS custom properties, and
 //! their iOS and Android code syntax in SwiftUI and Compose. The output is a starting point, not a
 //! pixel-exact translation.
 
-use figcraft_color::{Color, Gradient, GradientKind, Paint, PaintKind};
+use figcraft_color::{Color, Gradient, GradientKind, ImagePaint, ImageScaleMode, Paint, PaintKind};
 use figcraft_doc::{
     ContentAlign, CrossAlign, Document, EffectKind, LayoutMode, LetterSpacing, LineHeight, MainAlign, Node, NodeId, NodeKind, Shadow, Sizing,
-    TextAlignH, TextCase, TextDecoration, Variable,
+    TextAlignH, TextCase, TextDecoration, Variable, WordBreak,
 };
 use serde_json::json;
 
@@ -22,8 +22,9 @@ mod arkui;
 mod compose;
 mod css;
 mod flutter;
-mod html;
+pub(crate) mod html;
 mod swift;
+mod uno;
 
 pub(crate) use arkui::arkui;
 pub(crate) use compose::{compose, kotlin_color};
@@ -36,20 +37,25 @@ pub(crate) use flutter::{FLUTTER_IMPORT, Place, flutter, flutter_indent};
 use html::html;
 pub(crate) use html::{Markup, Names, class_name};
 pub(crate) use swift::swift;
+pub(crate) use uno::{
+    MAX_LITERAL, UnoAsset, UnoAssetSource, comment_name, cs_color, cs_ident, cs_literal, cs_param, cs_qualified, cs_unique, uno, uno_class, uno_slot,
+    with_assets,
+};
+#[cfg(test)]
+pub(crate) use uno::{asset_name, path_data};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![spec!(
         "inspect.code",
         "Code for layer",
-        "{id?, language?: css|html|react|leptos|vue|tailwind|swiftui|compose|arkui|flutter (default css; html, react, leptos and vue are the whole layer tree; components take their properties as parameters, instances pass their values; a component connected to code (codeConnect.set) gives its import and snippet instead; tailwind is React with Tailwind CSS v4 utilities for pages: fluid auto layout boxes, instances inlined with their overrides, bound variables as theme utilities), mobile? (tailwind: a mobile frame with the same layer names; the code is mobile first with the desktop layer's classes behind lg:), unit?: px|rem (CSS, HTML, React, Leptos and Vue; default px), rootFontSize? (rem: pixels per rem, default 16)} → {code, language, connected}",
+        "{id?, language?: css|html|react|leptos|vue|tailwind|swiftui|compose|arkui|flutter|uno|raw (default css; raw is a component's code connect template as written, other layers HTML; html, react, leptos and vue are the whole layer tree; components take their properties as parameters, instances pass their values; a component connected to code (codeConnect.set) gives its import and snippet instead; tailwind is React with Tailwind CSS v4 utilities for pages: fluid auto layout boxes, instances inlined with their overrides, bound variables as theme utilities), mobile? (tailwind: a mobile frame with the same layer names; the code is mobile first with the desktop layer's classes behind lg:), unit?: px|rem (CSS, HTML, React, Leptos and Vue; default px), rootFontSize? (rem: pixels per rem, default 16)} → {code, language, connected}",
         false,
         |s, p| {
             let cmd = "inspect.code";
             let id = targets(s, p).first().copied().ok_or_else(|| bad(cmd, "select a layer"))?;
             let lang = match string(p, "language") {
-                Some(l) => {
-                    CodeLang::from_id(&l).ok_or_else(|| bad(cmd, "language: css|html|react|leptos|vue|tailwind|swiftui|compose|arkui|flutter"))?
-                }
+                Some(l) => CodeLang::from_id(&l)
+                    .ok_or_else(|| bad(cmd, "language: css|html|react|leptos|vue|tailwind|swiftui|compose|arkui|flutter|uno|raw"))?,
                 None => CodeLang::Css,
             };
             let rem = match string(p, "unit").map(|u| u.to_ascii_lowercase()).as_deref() {
@@ -103,10 +109,15 @@ pub enum CodeLang {
     ArkUi,
     /// A Flutter `StatelessWidget` (Dart) with its widget tree.
     Flutter,
+    /// Uno Platform C# Markup (.NET): a fluent C# expression tree of WinUI elements.
+    Uno,
+    /// A code connect template written out as is (Blade, Django, ERB, Twig…): no import line and
+    /// no escaping. A layer not connected in it is HTML + CSS.
+    Raw,
 }
 
 impl CodeLang {
-    pub const ALL: [CodeLang; 10] = [
+    pub const ALL: [CodeLang; 12] = [
         CodeLang::Css,
         CodeLang::Html,
         CodeLang::React,
@@ -117,6 +128,8 @@ impl CodeLang {
         CodeLang::Compose,
         CodeLang::ArkUi,
         CodeLang::Flutter,
+        CodeLang::Uno,
+        CodeLang::Raw,
     ];
     pub fn id(self) -> &'static str {
         match self {
@@ -130,6 +143,8 @@ impl CodeLang {
             CodeLang::Compose => "compose",
             CodeLang::ArkUi => "arkui",
             CodeLang::Flutter => "flutter",
+            CodeLang::Uno => "uno",
+            CodeLang::Raw => "raw",
         }
     }
     pub fn label(self) -> &'static str {
@@ -144,6 +159,8 @@ impl CodeLang {
             CodeLang::Compose => "Compose",
             CodeLang::ArkUi => "ArkUI",
             CodeLang::Flutter => "Flutter",
+            CodeLang::Uno => "Uno C# Markup",
+            CodeLang::Raw => "Raw template",
         }
     }
     /// Languages whose lengths are CSS pixels that can be shown in rem (not Tailwind: its lengths
@@ -168,6 +185,9 @@ impl CodeLang {
         }
         if s.eq_ignore_ascii_case("dart") {
             return Some(CodeLang::Flutter);
+        }
+        if ["csharp-markup", "cs-markup"].iter().any(|a| s.eq_ignore_ascii_case(a)) {
+            return Some(CodeLang::Uno);
         }
         CodeLang::ALL.into_iter().find(|l| l.id().eq_ignore_ascii_case(s) || l.label().eq_ignore_ascii_case(s))
     }
@@ -283,10 +303,18 @@ pub fn code_for(doc: &Document, id: NodeId, lang: CodeLang) -> String {
     match lang {
         CodeLang::Css => css(doc, id),
         CodeLang::Html => html(doc, id),
+        CodeLang::Raw => crate::code_connect::link(doc, id, lang)
+            .and_then(|l| crate::code_connect::connected_code(doc, id, lang, l))
+            .unwrap_or_else(|| html(doc, id)),
         CodeLang::Tailwind => crate::tailwind::code(doc, id, None),
-        CodeLang::React | CodeLang::Leptos | CodeLang::Vue | CodeLang::SwiftUi | CodeLang::Compose | CodeLang::ArkUi | CodeLang::Flutter => {
-            crate::component_codegen::code(doc, id, lang)
-        }
+        CodeLang::React
+        | CodeLang::Leptos
+        | CodeLang::Vue
+        | CodeLang::SwiftUi
+        | CodeLang::Compose
+        | CodeLang::ArkUi
+        | CodeLang::Flutter
+        | CodeLang::Uno => crate::component_codegen::code(doc, id, lang),
     }
 }
 
@@ -351,6 +379,34 @@ fn visible_fills(n: &Node) -> impl DoubleEndedIterator<Item = (usize, &Paint)> {
     n.fills.iter().enumerate().filter(|(_, p)| p.visible)
 }
 
+/// A text layer's visible colour and gradient fills, bottom first: the paints native targets can
+/// colour glyphs with.
+fn text_paints(n: &Node) -> Vec<(usize, &Paint)> {
+    visible_fills(n).filter(|(_, p)| matches!(p.kind, PaintKind::Solid { .. } | PaintKind::Gradient(_))).collect()
+}
+
+/// The file an image fill's picture is handed over as by `file.exportAssets`, as its name without
+/// extension (the start of its content hash) and its extension; `image.png` when the file doesn't
+/// hold the picture, as CSS writes it.
+fn image_asset(doc: &Document, image: &ImagePaint) -> (String, &'static str) {
+    crate::asset_handoff::image_file(doc, &image.image)
+        .map_or_else(|_| ("image".to_string(), "png"), |h| (crate::asset_handoff::file_stem(&h.hash).to_string(), h.ext))
+}
+
+/// A `//` line at `pad` for each visible pattern fill: a pattern's cells are layers, which no native
+/// paint can repeat, so the code leaves it out and says so.
+fn pattern_notes(n: &Node, pad: &str) -> String {
+    visible_fills(n)
+        .filter(|(_, p)| matches!(p.kind, PaintKind::Pattern(_)))
+        .map(|_| format!("{pad}// pattern fill left out: export the layer as an image for it\n"))
+        .collect()
+}
+
+/// Whether a layer's fills paint a box of its own: the layers the native targets give fills.
+fn paints_a_box(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Ellipse { .. } | NodeKind::Rectangle | NodeKind::Group) || n.kind.is_frame_like()
+}
+
 /// A gradient's sorted stops as (position, colour), the paint's opacity folded into each colour.
 /// A lone stop is written twice (at 1 as well), since Android and Flutter need two colours.
 fn gradient_stops(g: &Gradient, opacity: f32) -> Vec<(f64, Color)> {
@@ -384,6 +440,10 @@ fn stroke_color(n: &Node) -> Option<Color> {
 /// The CSS borders a solid stroke makes: one `border`, or with individual stroke sides a border
 /// on each side that has a weight.
 fn css_borders(doc: &Document, n: &Node, t: &mut Tokens) -> Vec<(String, String)> {
+    // A vector's stroke belongs to its path, not to a rectangle around its bounding box.
+    if matches!(n.kind, NodeKind::Vector { .. }) {
+        return Vec::new();
+    }
     let Some(c) = stroke_color(n) else { return Vec::new() };
     let Some(sides) = n.stroke.sides else {
         let weight = tok(doc, n, &["strokeWeight"], format!("{}px", num(n.stroke.weight)), t);
@@ -491,6 +551,13 @@ mod tests {
     use crate::params::id_of;
     use serde_json::json;
 
+    /// A gradient from opaque black to transparent black, the ramp the expected code is written for.
+    fn fade(kind: figcraft_color::GradientKind) -> figcraft_color::Gradient {
+        let mut g = figcraft_color::Gradient::default_for(kind, Color::BLACK);
+        g.stops[1].color = Color::BLACK.with_alpha(0.0);
+        g
+    }
+
     #[test]
     fn num_keeps_finite_values_past_the_x100_overflow() {
         for v in [1e307, -1e307, f64::MAX] {
@@ -527,7 +594,7 @@ mod tests {
     fn css_gradient_folds_in_paint_opacity() {
         let mut s = Session::new();
         let f = id_of(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 200, "height": 100})).unwrap()["id"]).unwrap();
-        let mut p = figcraft_color::Paint::gradient(figcraft_color::Gradient::default_for(figcraft_color::GradientKind::Linear, Color::BLACK));
+        let mut p = figcraft_color::Paint::gradient(fade(figcraft_color::GradientKind::Linear));
         p.opacity = 0.5;
         s.doc_mut().unwrap().get_mut(f).unwrap().fills = vec![p];
         let css = code_for(s.doc().unwrap(), f, CodeLang::Css);
@@ -538,7 +605,7 @@ mod tests {
     /// The measured frame: white at the bottom, a 20% gradient above it, 50% black on top.
     fn layered_frame(s: &mut Session) -> figcraft_doc::NodeId {
         let f = id_of(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 200, "height": 120})).unwrap()["id"]).unwrap();
-        let mut g = figcraft_color::Paint::gradient(figcraft_color::Gradient::default_for(figcraft_color::GradientKind::Linear, Color::BLACK));
+        let mut g = figcraft_color::Paint::gradient(fade(figcraft_color::GradientKind::Linear));
         g.opacity = 0.2;
         let mut top = figcraft_color::Paint::solid(Color::BLACK);
         top.opacity = 0.5;
@@ -573,6 +640,126 @@ mod tests {
         assert!(!css.contains("gradient"), "{css}");
     }
 
+    fn embedded_svgs(code: &str) -> Vec<String> {
+        use base64::Engine as _;
+        code.split("data:image/svg+xml;base64,")
+            .skip(1)
+            .map(|rest| {
+                let b64 = rest.split('"').next().unwrap();
+                String::from_utf8(base64::engine::general_purpose::STANDARD.decode(b64).unwrap()).unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn vector_code_uses_its_svg_asset_not_a_box_border() {
+        let mut s = Session::new();
+        let icon =
+            id_of(&s.execute("frame.create", &json!({"name": "icon", "width": 24, "height": 24, "props": {"fill": "none"}})).unwrap()["id"]).unwrap();
+        let check = id_of(&s.execute("vector.create", &json!({"path": "M4 12 L10 18 L20 6", "parent": icon, "name": "check", "props": {"fill": "none", "stroke": "#1F3A68", "strokeWeight": 2}})).unwrap()["id"]).unwrap();
+        s.doc_mut().unwrap().get_mut(check).unwrap().fills = vec![Paint::solid(Color::WHITE)];
+        let doc = s.doc().unwrap();
+        let html = code_for(doc, icon, CodeLang::Html);
+        assert!(html.contains("<div class=\"check\">"), "node wrapper: {html}");
+        assert!(html.contains("<img class=\"check-asset\" src=\"data:image/svg+xml;base64,"), "{html}");
+        assert!(html.contains("alt=\"check\""), "{html}");
+        assert!(!html.contains("border: 2px solid"), "{html}");
+        assert!(!html.contains("background:"), "the vector's fill belongs to its SVG, not its box: {html}");
+        let opaque = embedded_svgs(&html);
+        assert_eq!(opaque.len(), 1, "{html}");
+        assert!(opaque[0].contains("<path") && opaque[0].contains("#1F3A68"), "{:?}", opaque[0]);
+        for lang in [CodeLang::React, CodeLang::Vue, CodeLang::Leptos, CodeLang::Tailwind] {
+            let code = code_for(doc, icon, lang);
+            assert!(code.contains("<img") && code.contains("src=\"data:image/svg+xml;base64,"), "{}: {code}", lang.id());
+            assert!(!code.contains("border: 2px solid") && !code.contains("border-[2px]"), "{}: {code}", lang.id());
+        }
+        let css = code_for(doc, icon, CodeLang::Css);
+        assert!(!css.contains("border: 2px solid"), "{css}");
+        let swift = code_for(doc, icon, CodeLang::SwiftUi);
+        assert!(swift.contains("Image(\"check\")"), "{swift}");
+        assert!(!swift.contains(".overlay(RoundedRectangle"), "{swift}");
+        let ark = code_for(doc, icon, CodeLang::ArkUi);
+        assert!(!ark.contains(".border({"), "{ark}");
+
+        // CSS owns the node's rotation and opacity, so the embedded asset must not bake them in.
+        s.doc_mut().unwrap().get_mut(check).unwrap().opacity = 0.5;
+        s.doc_mut().unwrap().get_mut(check).unwrap().transform = figcraft_geom::Affine::rotate(30f64.to_radians());
+        let transformed = code_for(s.doc().unwrap(), icon, CodeLang::Html);
+        assert!(transformed.contains("opacity: 0.5;"), "{transformed}");
+        assert!(transformed.contains("transform: rotate("), "{transformed}");
+        assert_eq!(embedded_svgs(&transformed), opaque, "the asset stays node-local and opaque: {transformed}");
+
+        let rectangle =
+            id_of(&s.execute("shape.rectangle", &json!({"parent": icon, "props": {"stroke": "#1F3A68", "strokeWeight": 2}})).unwrap()["id"]).unwrap();
+        assert!(code_for(s.doc().unwrap(), rectangle, CodeLang::Css).contains("border: 2px solid"), "box strokes remain");
+    }
+
+    #[test]
+    fn vector_assets_are_self_contained_and_leptos_literals_escape() {
+        let mut s = Session::new();
+        let icon = id_of(&s.execute("frame.create", &json!({"name": "Icons", "width": 24, "height": 24})).unwrap()["id"]).unwrap();
+        for name in ["Check Icon", "Check Icon", r"icon\q", "check#dark"] {
+            s.execute("vector.create", &json!({"path": "M4 12 L10 18 L20 6", "parent": icon, "name": name, "props": {"fill": "none"}})).unwrap();
+        }
+        let html = code_for(s.doc().unwrap(), icon, CodeLang::Html);
+        assert_eq!(embedded_svgs(&html).len(), 4, "nested vectors need no separate filesystem export: {html}");
+        assert!(!html.contains("src=\"check#dark.svg\""), "{html}");
+        let leptos = code_for(s.doc().unwrap(), icon, CodeLang::Leptos);
+        assert!(leptos.contains("alt=\"icon\\\\q\""), "{leptos}");
+    }
+
+    #[test]
+    fn vector_asset_keeps_stroke_overflow_inside_a_node_sized_wrapper() {
+        let mut s = Session::new();
+        let badge = id_of(
+            &s.execute(
+                "vector.create",
+                &json!({"path": "M0 0 H24 V24 H0 Z", "name": "badge", "props": {"fill": "none", "stroke": "#1F3A68", "strokeWeight": 4}}),
+            )
+            .unwrap()["id"],
+        )
+        .unwrap();
+        s.doc_mut().unwrap().get_mut(badge).unwrap().stroke.miter_limit = 1.0;
+        let html = code_for(s.doc().unwrap(), badge, CodeLang::Html);
+        assert!(html.contains("<div class=\"badge\">"), "node-sized wrapper: {html}");
+        assert!(html.contains("<img class=\"badge-asset\""), "inner asset: {html}");
+        assert!(html.contains("overflow: visible;"), "stroke is not clipped: {html}");
+        assert!(html.contains("left: -2px;") && html.contains("top: -2px;"), "asset offset: {html}");
+        assert!(html.contains("width: 28px;") && html.contains("height: 28px;"), "asset keeps its bounds: {html}");
+        assert!(html.contains("max-width: none;"), "the wrapper cannot shrink the asset: {html}");
+        let svg = embedded_svgs(&html);
+        assert_eq!(svg.len(), 1, "{html}");
+        assert!(svg[0].contains("width=\"28\" height=\"28\""), "{}", svg[0]);
+        let tailwind = code_for(s.doc().unwrap(), badge, CodeLang::Tailwind);
+        assert!(tailwind.contains("overflow-visible") && tailwind.contains("max-w-none"), "{tailwind}");
+        assert!(tailwind.contains("w-7") && tailwind.contains("h-7"), "28px on the spacing scale: {tailwind}");
+    }
+
+    #[test]
+    fn vector_markup_does_not_duplicate_svg_effects() {
+        let mut s = Session::new();
+        let vector = id_of(
+            &s.execute("vector.create", &json!({"path": "M0 0 H24 V24 H0 Z", "name": "effect icon", "props": {"fill": "#FFFFFF"}})).unwrap()["id"],
+        )
+        .unwrap();
+        s.doc_mut().unwrap().get_mut(vector).unwrap().effects = vec![
+            figcraft_doc::Effect { kind: EffectKind::LayerBlur(figcraft_doc::Blur::uniform(8.0)), visible: true },
+            figcraft_doc::Effect { kind: EffectKind::DropShadow(Shadow { radius: 4.0, offset: (3.0, 4.0), ..Default::default() }), visible: true },
+        ];
+        let html = code_for(s.doc().unwrap(), vector, CodeLang::Html);
+        assert!(!html.contains("filter: blur(") && !html.contains("box-shadow:"), "the SVG owns these effects: {html}");
+        let svg = embedded_svgs(&html);
+        assert_eq!(svg.len(), 1, "{html}");
+        assert!(svg[0].contains("feGaussianBlur") && svg[0].contains("feOffset"), "{}", svg[0]);
+        let standalone = code_for(s.doc().unwrap(), vector, CodeLang::Css);
+        assert!(standalone.contains("filter: blur(4px)") && standalone.contains("box-shadow:"), "standalone CSS is unchanged: {standalone}");
+
+        let rectangle = id_of(&s.execute("shape.rectangle", &json!({"name": "ordinary", "width": 24, "height": 24})).unwrap()["id"]).unwrap();
+        s.doc_mut().unwrap().get_mut(rectangle).unwrap().effects = s.doc().unwrap().node(vector).unwrap().effects.clone();
+        let ordinary = code_for(s.doc().unwrap(), rectangle, CodeLang::Html);
+        assert!(ordinary.contains("filter: blur(4px)") && ordinary.contains("box-shadow:"), "ordinary shapes keep CSS effects: {ordinary}");
+    }
+
     #[test]
     fn swiftui_and_compose_for_an_auto_layout_card() {
         let mut s = Session::new();
@@ -601,6 +788,8 @@ mod tests {
         let mut s = Session::new();
         let f = card(&mut s);
         let doc = s.doc().unwrap();
+        // Add auto layout hugs the height: the taller of the 24 ellipse and the text line (30).
+        assert_eq!(doc.node(f).map(|n| n.height), Some(30.0));
         let ark = code_for(doc, f, CodeLang::ArkUi);
         for want in [
             "Row({ space: ",
@@ -611,7 +800,7 @@ mod tests {
             ".backgroundColor('#FFFFFF')",
             ".borderRadius(12)",
             ".width(",
-            ".height(100)",
+            ".height(30)",
             ".clip(true)",
         ] {
             assert!(ark.contains(want), "ArkUI has {want:?}:\n{ark}");
@@ -694,7 +883,8 @@ mod tests {
         let dart = code_for(doc, f, CodeLang::Flutter);
         // The card hugs its content, so its width is the layout's, not the 200 it was created with.
         let w = doc.node(f).map(|n| n.width).unwrap_or_default();
-        assert!(dart.starts_with(&format!("Container(\n  width: {},\n  height: 100,\n", num(w))), "{dart}");
+        assert_eq!(doc.node(f).map(|n| n.height), Some(30.0), "hugs the taller of the ellipse and the text line");
+        assert!(dart.starts_with(&format!("Container(\n  width: {},\n  height: 30,\n", num(w))), "{dart}");
         assert!(dart.contains("borderRadius: BorderRadius.circular(12)"), "{dart}");
         assert!(dart.contains("child: Row(\n"), "{dart}");
         assert!(dart.contains("      Text(\n        \"Say \\\"hi\\\" \\$5\\nnow\",\n"), "escaped: {dart}");
@@ -854,9 +1044,9 @@ mod tests {
         }
     }
 
-    /// White, a 20% default linear gradient of black, then 50% black: bottom to top.
+    /// White, a 20% linear fade of black, then 50% black: bottom to top.
     fn three_fills() -> Vec<figcraft_color::Paint> {
-        let mut gradient = figcraft_color::Paint::gradient(figcraft_color::Gradient::default_for(figcraft_color::GradientKind::Linear, Color::BLACK));
+        let mut gradient = figcraft_color::Paint::gradient(fade(figcraft_color::GradientKind::Linear));
         gradient.opacity = 0.2;
         let mut top = figcraft_color::Paint::solid(Color::BLACK);
         top.opacity = 0.5;
@@ -971,9 +1161,9 @@ mod tests {
 
     #[test]
     fn native_gradients_are_written_as_gradients() {
-        use figcraft_color::{Gradient, GradientKind};
+        use figcraft_color::GradientKind;
         let mut s = Session::new();
-        let radial = one_gradient(&mut s, Gradient::default_for(GradientKind::Radial, Color::BLACK));
+        let radial = one_gradient(&mut s, fade(GradientKind::Radial));
         let doc = s.doc().unwrap();
         let sw = code_for(doc, radial, CodeLang::SwiftUi);
         assert!(sw.contains("RadialGradient(stops: ["), "{sw}");
@@ -987,14 +1177,14 @@ mod tests {
             ),
             "{dart}"
         );
-        let angular = one_gradient(&mut s, Gradient::default_for(GradientKind::Angular, Color::BLACK));
+        let angular = one_gradient(&mut s, fade(GradientKind::Angular));
         let doc = s.doc().unwrap();
         assert!(code_for(doc, angular, CodeLang::SwiftUi).contains("angle: .degrees(90))"));
         assert!(code_for(doc, angular, CodeLang::Compose).contains("Brush.sweepGradient("));
         assert!(code_for(doc, angular, CodeLang::Flutter).contains("transform: GradientRotation(1.57))"));
         // Compose snaps a linear gradient to one of eight directions.
         let mut directed = |from: (f64, f64), to: (f64, f64)| {
-            let mut g = Gradient::default_for(GradientKind::Linear, Color::BLACK);
+            let mut g = fade(GradientKind::Linear);
             (g.from, g.to) = (from, to);
             let id = one_gradient(&mut s, g);
             code_for(s.doc().unwrap(), id, CodeLang::Compose)
@@ -1006,11 +1196,173 @@ mod tests {
         let corner = directed((0.0, 0.0), (1.0, 1.0));
         assert!(corner.contains("end = Offset(Float.POSITIVE_INFINITY, Float.POSITIVE_INFINITY)"), "{corner}");
         // A single stop is written twice, since a brush needs two colours.
-        let mut one = Gradient::default_for(GradientKind::Linear, Color::BLACK);
+        let mut one = fade(GradientKind::Linear);
         one.stops.truncate(1);
         let id = one_gradient(&mut s, one);
         let kt = code_for(s.doc().unwrap(), id, CodeLang::Compose);
         assert_eq!(kt.matches(" to Color(").count(), 2, "{kt}");
+    }
+
+    const ARK_GRADIENT: &str = ".linearGradient({ angle: 180, colors: [['#33000000', 0], ['#00000000', 1]] })";
+
+    #[test]
+    fn arkui_stacks_a_box_per_fill_under_the_content_bottom_first() {
+        let mut s = Session::new();
+        let f = fill_layer(&mut s, "frame", 120.0, three_fills());
+        s.execute("node.set", &json!({"id": f, "props": {"cornerRadius": 4}})).unwrap();
+        let code = code_for(s.doc().unwrap(), f, CodeLang::ArkUi);
+        let want = format!(
+            "Stack() {{
+    Column()
+        .width(200)
+        .height(120)
+        .backgroundColor('#FFFFFF')
+    Column()
+        .width(200)
+        .height(120)
+        {ARK_GRADIENT}
+    Column()
+        .width(200)
+        .height(120)
+        .backgroundColor('#80000000')
+    Stack({{ alignContent: Alignment.TopStart }}) {{
+    }}
+        .width(200)
+        .height(120)
+}}
+    .width(200)
+    .height(120)
+    .clip(true)
+    .borderRadius(4)
+"
+        );
+        assert_eq!(code, want);
+        // A rectangle stacks its fills the same way, clipped to its corners.
+        let r = fill_layer(&mut s, "rectangle", 120.0, three_fills());
+        let code = code_for(s.doc().unwrap(), r, CodeLang::ArkUi);
+        assert!(code.starts_with("Stack() {\n    Column()\n"), "{code}");
+        let (white, gradient, half) = (at(&code, "'#FFFFFF'"), at(&code, ARK_GRADIENT), at(&code, "'#80000000'"));
+        assert!(white < gradient && gradient < half, "{code}");
+        assert!(code.ends_with("}\n    .clip(true)\n    .borderRadius(8)\n    .width(200)\n    .height(120)\n"), "{code}");
+        // An ellipse clips its stack to the ellipse and draws its stroke over the fills.
+        let e = fill_layer(&mut s, "ellipse", 120.0, three_fills());
+        s.execute("node.set", &json!({"id": e, "props": {"strokes": [{"type": "solid", "color": "#FF0000"}], "strokeWeight": 2}})).unwrap();
+        let code = code_for(s.doc().unwrap(), e, CodeLang::ArkUi);
+        assert_eq!(code.matches("Column()").count(), 3, "{code}");
+        let stroke = at(&code, "    Ellipse({ width: 200, height: 120 })\n        .fill(Color.Transparent)\n        .stroke('#FF0000')");
+        assert!(at(&code, "'#80000000'") < stroke, "{code}");
+        assert!(code.contains("}\n    .width(200)\n    .height(120)\n    .clip(new Ellipse({ width: 200, height: 120 }))\n"), "{code}");
+    }
+
+    #[test]
+    fn arkui_writes_a_frames_and_a_groups_children_above_their_fills() {
+        let mut s = Session::new();
+        let f = fill_layer(&mut s, "frame", 120.0, three_fills());
+        let a = id_of(&s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 30, "height": 40, "parent": f})).unwrap()["id"]).unwrap();
+        let b = id_of(&s.execute("shape.ellipse", &json!({"x": 50, "y": 60, "width": 24, "height": 24, "parent": f})).unwrap()["id"]).unwrap();
+        let code = code_for(s.doc().unwrap(), f, CodeLang::ArkUi);
+        // The fills, bottom first, then the content container with the children in order, each at
+        // its position, one step inside the fill Stack.
+        let half = at(&code, "'#80000000'");
+        let content = at(&code, "\n    Stack({ alignContent: Alignment.TopStart }) {\n");
+        let (rect, ellipse) = (at(&code, "\n        Column()\n"), at(&code, "\n        Ellipse({ width: 24, height: 24 })\n"));
+        assert!(at(&code, "'#FFFFFF'") < at(&code, ARK_GRADIENT) && half < content, "{code}");
+        assert!(content < rect && rect < ellipse, "{code}");
+        assert!(code.contains("            .position({ x: 10, y: 20 })\n"), "{code}");
+        assert!(code.contains("            .position({ x: 50, y: 60 })\n"), "{code}");
+        assert!(code.ends_with("    }\n        .width(200)\n        .height(120)\n}\n    .width(200)\n    .height(120)\n"), "{code}");
+        // A group stacks its fills under its children the same way.
+        let g = id_of(&s.execute("object.group", &json!({"ids": [a, b]})).unwrap()["id"]).unwrap();
+        s.doc_mut().unwrap().get_mut(g).unwrap().fills = three_fills();
+        let code = code_for(s.doc().unwrap(), g, CodeLang::ArkUi);
+        assert!(code.starts_with("Stack() {\n    Column()\n"), "{code}");
+        assert_eq!(code.matches("\n    Column()\n").count(), 3, "{code}");
+        let content = at(&code, "\n    Stack({ alignContent: Alignment.TopStart }) {\n");
+        assert!(at(&code, "'#80000000'") < content && content < at(&code, "Ellipse({ width: 24, height: 24 })"), "{code}");
+        assert_eq!(code.matches(".position({").count(), 2, "{code}");
+    }
+
+    #[test]
+    fn arkui_fill_stacks_keep_every_nested_layer() {
+        // Fourteen nested frames: the fill Stacks around them cost none of the depth limit.
+        let mut s = Session::new();
+        let nest = |s: &mut Session, fills: fn() -> Vec<figcraft_color::Paint>| {
+            let root = fill_layer(s, "frame", 120.0, fills());
+            let mut parent = root;
+            for i in 0..14 {
+                parent = id_of(
+                    &s.execute("frame.create", &json!({"x": 1, "y": 1, "width": 40, "height": 40, "parent": parent, "name": format!("level {i}")}))
+                        .unwrap()["id"],
+                )
+                .unwrap();
+                s.doc_mut().unwrap().get_mut(parent).unwrap().fills = fills();
+            }
+            root
+        };
+        let one = nest(&mut s, || vec![figcraft_color::Paint::solid(Color::WHITE)]);
+        let many = nest(&mut s, three_fills);
+        let doc = s.doc().unwrap();
+        let (one, many) = (code_for(doc, one, CodeLang::ArkUi), code_for(doc, many, CodeLang::ArkUi));
+        let cut = |code: &str| code.lines().map(str::trim).find(|l| l.starts_with("// level")).map(str::to_string);
+        assert!(cut(&one).is_some(), "{one}");
+        assert_eq!(cut(&many), cut(&one), "{many}");
+        let containers = |code: &str| code.matches("Stack({ alignContent: Alignment.TopStart })").count();
+        assert_eq!(containers(&many), containers(&one), "{many}");
+    }
+
+    #[test]
+    fn arkui_writes_a_lone_gradient_as_a_gradient() {
+        use figcraft_color::GradientKind;
+        let mut s = Session::new();
+        let mut g = fade(GradientKind::Linear);
+        g.stops[0].color = Color::WHITE;
+        let f = one_gradient(&mut s, g.clone());
+        let code = code_for(s.doc().unwrap(), f, CodeLang::ArkUi);
+        // On the layer itself: no fill boxes, and no first-stop colour.
+        assert_eq!(
+            code,
+            "Stack({ alignContent: Alignment.TopStart }) {\n}\n    .width(200)\n    .height(120)\n    .linearGradient({ angle: 180, colors: [['#FFFFFF', 0], ['#00000000', 1]] })\n"
+        );
+        let r = fill_layer(&mut s, "rectangle", 120.0, vec![figcraft_color::Paint::gradient(g.clone())]);
+        let code = code_for(s.doc().unwrap(), r, CodeLang::ArkUi);
+        assert!(code.starts_with("Column()\n    .linearGradient({ angle: 180,"), "{code}");
+        // An ellipse can't fill its shape with a gradient: a box clipped to the ellipse carries it.
+        let e = fill_layer(&mut s, "ellipse", 120.0, vec![figcraft_color::Paint::gradient(g)]);
+        let code = code_for(s.doc().unwrap(), e, CodeLang::ArkUi);
+        assert!(code.starts_with("Stack() {\n    Column()\n        .width(200)\n        .height(120)\n        .linearGradient("), "{code}");
+        assert!(code.contains(".clip(new Ellipse({ width: 200, height: 120 }))"), "{code}");
+        assert!(!code.contains(".fill("), "{code}");
+        // Radial and angular gradients sit at their start handle, in vp from the top left.
+        let radial = one_gradient(&mut s, fade(GradientKind::Radial));
+        let code = code_for(s.doc().unwrap(), radial, CodeLang::ArkUi);
+        assert!(code.contains(".radialGradient({ center: [100, 60], radius: 60, colors: [['#000000', 0], ['#00000000', 1]] })"), "{code}");
+        let angular = one_gradient(&mut s, fade(GradientKind::Angular));
+        let code = code_for(s.doc().unwrap(), angular, CodeLang::ArkUi);
+        assert!(code.contains(".sweepGradient({ center: [100, 60], start: 0, end: 360, rotation: 90, colors: ["), "{code}");
+        // A gradient running to the right is a 90 degree one.
+        g = fade(GradientKind::Linear);
+        (g.from, g.to) = ((0.0, 0.5), (1.0, 0.5));
+        let right = one_gradient(&mut s, g);
+        assert!(code_for(s.doc().unwrap(), right, CodeLang::ArkUi).contains(".linearGradient({ angle: 90, "));
+    }
+
+    #[test]
+    fn arkui_one_solid_fill_is_unchanged() {
+        let mut s = Session::new();
+        let fills = || vec![figcraft_color::Paint::solid(Color::WHITE)];
+        let f = fill_layer(&mut s, "frame", 100.0, fills());
+        let r = fill_layer(&mut s, "rectangle", 100.0, fills());
+        let e = fill_layer(&mut s, "ellipse", 100.0, fills());
+        let doc = s.doc().unwrap();
+        assert_eq!(
+            code_for(doc, f, CodeLang::ArkUi),
+            "Stack({ alignContent: Alignment.TopStart }) {\n}\n    .width(200)\n    .height(100)\n    .backgroundColor('#FFFFFF')\n"
+        );
+        assert_eq!(
+            code_for(doc, r, CodeLang::ArkUi),
+            "Column()\n    .backgroundColor('#FFFFFF')\n    .borderRadius(8)\n    .width(200)\n    .height(100)\n"
+        );
+        assert_eq!(code_for(doc, e, CodeLang::ArkUi), "Ellipse({ width: 200, height: 100 })\n    .fill('#FFFFFF')\n");
     }
 
     #[test]
@@ -1035,6 +1387,179 @@ mod tests {
             );
             assert!(!dart.contains("DecoratedBox"), "{dart}");
             assert!(code_for(doc, f, CodeLang::ArkUi).contains(".backgroundColor('#FFFFFF')"));
+        }
+    }
+
+    /// White, a photo, then 50% black (bottom to top) on a layer of `kind`, and the name the photo's
+    /// file goes by in the asset handoff.
+    fn photo_under_overlay(s: &mut Session, kind: &str, mode: figcraft_color::ImageScaleMode) -> (NodeId, String) {
+        let bytes = b"\x89PNG\r\n\x1a\nphoto".to_vec();
+        let hash = figcraft_format::image_hash(&bytes);
+        let data = figcraft_doc::ImageData::new(std::sync::Arc::new(bytes), 4, 3);
+        s.doc_mut().unwrap().images.insert(hash.clone(), data);
+        let mut overlay = figcraft_color::Paint::solid(Color::BLACK);
+        overlay.opacity = 0.5;
+        let fills = vec![figcraft_color::Paint::solid(Color::WHITE), figcraft_color::Paint::image(hash.clone(), mode), overlay];
+        (fill_layer(s, kind, 120.0, fills), crate::asset_handoff::file_stem(&hash).to_string())
+    }
+
+    /// Where `needle` first appears in `code`, failing when it doesn't.
+    fn at(code: &str, needle: &str) -> usize {
+        code.find(needle).unwrap_or_else(|| panic!("no {needle} in:\n{code}"))
+    }
+
+    #[test]
+    fn native_code_keeps_an_image_fill_between_the_fills_around_it() {
+        use figcraft_color::ImageScaleMode;
+        let mut s = Session::new();
+        for kind in ["frame", "rectangle"] {
+            let (id, stem) = photo_under_overlay(&mut s, kind, ImageScaleMode::Fill);
+            let doc = s.doc().unwrap();
+            // SwiftUI writes backgrounds top first and overlays bottom first.
+            let sw = code_for(doc, id, CodeLang::SwiftUi);
+            let (white, photo, half) = (at(&sw, SWIFT_WHITE), at(&sw, &format!("Image(\"{stem}\").resizable().scaledToFill()")), at(&sw, SWIFT_HALF));
+            if kind == "frame" {
+                assert!(half < photo && photo < white, "{sw}");
+            } else {
+                assert!(white < photo && photo < half, "{sw}");
+            }
+            assert!(sw.contains(".clip"), "the photo is clipped to the layer: {sw}");
+            // Compose and Flutter paint bottom first.
+            let kt = code_for(doc, id, CodeLang::Compose);
+            let photo = at(&kt, &format!("painterResource(R.drawable.image_{stem}), contentScale = ContentScale.Crop"));
+            assert!(at(&kt, "Color(0xFFFFFFFF)") < photo && photo < at(&kt, "Color(0x80000000)"), "{kt}");
+            let dart = code_for(doc, id, CodeLang::Flutter);
+            let photo = at(&dart, &format!("image: DecorationImage(image: AssetImage(\"{stem}.png\"), fit: BoxFit.cover)"));
+            assert!(at(&dart, "color: Color(0xFFFFFFFF)") < photo && photo < at(&dart, "color: Color(0x80000000)"), "{dart}");
+        }
+    }
+
+    #[test]
+    fn native_image_fills_follow_their_scale_mode_and_opacity() {
+        use figcraft_color::ImageScaleMode;
+        let mut s = Session::new();
+        let (fit, stem) = photo_under_overlay(&mut s, "frame", ImageScaleMode::Fit);
+        let (tile, _) = photo_under_overlay(&mut s, "frame", ImageScaleMode::Tile);
+        s.doc_mut().unwrap().get_mut(tile).unwrap().fills[1].opacity = 0.25;
+        let doc = s.doc().unwrap();
+        assert!(code_for(doc, fit, CodeLang::SwiftUi).contains(".scaledToFit()"));
+        assert!(code_for(doc, fit, CodeLang::Compose).contains("ContentScale.Fit"));
+        assert!(code_for(doc, fit, CodeLang::Flutter).contains("BoxFit.contain"));
+        let sw = code_for(doc, tile, CodeLang::SwiftUi);
+        assert!(sw.contains(&format!("Image(\"{stem}\").resizable(resizingMode: .tile).opacity(0.25)")), "{sw}");
+        let kt = code_for(doc, tile, CodeLang::Compose);
+        assert!(kt.contains("TileMode.Repeated") && kt.contains("alpha = 0.25f"), "{kt}");
+        let dart = code_for(doc, tile, CodeLang::Flutter);
+        assert!(dart.contains("repeat: ImageRepeat.repeat, opacity: 0.25"), "{dart}");
+    }
+
+    /// A text layer "Hi" with exactly `fills`.
+    fn text_with(s: &mut Session, fills: Vec<figcraft_color::Paint>) -> NodeId {
+        let t = id_of(&s.execute("text.create", &json!({"text": "Hi", "x": 0, "y": 0})).unwrap()["id"]).unwrap();
+        s.doc_mut().unwrap().get_mut(t).unwrap().fills = fills;
+        t
+    }
+
+    /// White under a 20% linear fade of black, bottom to top.
+    fn white_under_fade() -> Vec<figcraft_color::Paint> {
+        let mut fills = three_fills();
+        fills.truncate(2);
+        fills
+    }
+
+    #[test]
+    fn native_code_keeps_every_fill_of_a_text() {
+        let mut s = Session::new();
+        let t = text_with(&mut s, white_under_fade());
+        let doc = s.doc().unwrap();
+        let (w, h) = doc.node(t).map(|n| (num(n.width), num(n.height))).unwrap();
+        // SwiftUI colours the text with the bottom fill and lays the gradient, masked by the text, over it.
+        let sw = code_for(doc, t, CodeLang::SwiftUi);
+        let font = ".font(.custom(";
+        let mods: Vec<&str> = sw.lines().map(str::trim).filter(|l| l.starts_with('.')).collect();
+        assert_eq!(mods.len(), 3, "{sw}");
+        assert!(mods[0].starts_with(font), "{sw}");
+        assert_eq!(mods[1], format!(".foregroundStyle({SWIFT_WHITE})"), "{sw}");
+        assert_eq!(mods[2], format!(".overlay({SWIFT_GRADIENT}.mask(Text(\"Hi\"){}))", mods[0]), "{sw}");
+        assert!(!sw.contains(".foregroundColor("), "{sw}");
+        // Compose stacks the same text in a Box, bottom first, the gradient as a brush in the
+        // inherited style, and reads out only the bottom copy.
+        let kt = code_for(doc, t, CodeLang::Compose);
+        assert!(kt.starts_with("Box {\n    Text(\n        text = \"Hi\",\n"), "{kt}");
+        assert_eq!(kt.matches("Text(").count(), 2, "{kt}");
+        assert!(!kt.contains("TextStyle("), "no fresh style that drops the inherited typography: {kt}");
+        let semantics = "modifier = Modifier.clearAndSetSemantics {},";
+        assert_eq!(kt.matches(semantics).count(), 1, "{kt}");
+        // Apart from their paint and semantics, both copies are the same text.
+        let copies: Vec<Vec<&str>> = kt
+            .split("    Text(\n")
+            .skip(1)
+            .map(|c| c.lines().map(str::trim).filter(|l| !l.starts_with("color =") && !l.starts_with("style =") && *l != semantics).collect())
+            .collect();
+        assert_eq!(copies.len(), 2, "{kt}");
+        assert_eq!(copies[0][..4], copies[1][..4], "{kt}");
+        let brush = "style = LocalTextStyle.current.copy(brush = Brush.linearGradient(0f to Color(0x33000000), 1f to Color(0x00000000), start = Offset(0f, 0f), end = Offset(0f, Float.POSITIVE_INFINITY))),";
+        assert!(at(&kt, "color = Color(0xFFFFFFFF),") < at(&kt, semantics) && at(&kt, semantics) < at(&kt, brush), "{kt}");
+        assert!(kt.ends_with("    )\n}\n"), "{kt}");
+        // Flutter stacks the same text, bottom first, the gradient as a foreground shader over the
+        // layer's box, and leaves the copy above the bottom out of the semantics tree.
+        let dart = code_for(doc, t, CodeLang::Flutter);
+        assert!(dart.starts_with("Stack(\n  children: [\n    Text(\n      \"Hi\",\n"), "{dart}");
+        assert_eq!(dart.matches("Text(").count(), 2, "{dart}");
+        let shader = format!(
+            "foreground: Paint()..shader = LinearGradient(begin: Alignment(0, -1), end: Alignment(0, 1), colors: [Color(0x33000000), Color(0x00000000)], stops: [0, 1]).createShader(Rect.fromLTWH(0, 0, {w}, {h})),"
+        );
+        assert_eq!(dart.matches("ExcludeSemantics(").count(), 1, "{dart}");
+        let quiet = at(&dart, "    ExcludeSemantics(\n      child: Text(\n        \"Hi\",\n");
+        assert!(at(&dart, "color: Color(0xFFFFFFFF),") < quiet && quiet < at(&dart, &shader), "{dart}");
+        assert!(dart.ends_with("      ),\n    ),\n  ],\n)"), "{dart}");
+    }
+
+    #[test]
+    fn native_code_writes_a_lone_text_gradient_as_a_gradient() {
+        let mut s = Session::new();
+        let t = text_with(&mut s, three_fills().into_iter().skip(1).take(1).collect());
+        let doc = s.doc().unwrap();
+        let sw = code_for(doc, t, CodeLang::SwiftUi);
+        assert!(sw.contains(&format!(".foregroundStyle({SWIFT_GRADIENT})")), "{sw}");
+        assert!(!sw.contains(".overlay(") && !sw.contains(".foregroundColor("), "{sw}");
+        let kt = code_for(doc, t, CodeLang::Compose);
+        assert!(kt.starts_with("Text(\n") && kt.contains("    style = LocalTextStyle.current.copy(brush = Brush.linearGradient("), "{kt}");
+        assert!(!kt.contains("Box") && !kt.contains("color =") && !kt.contains("Semantics"), "{kt}");
+        let dart = code_for(doc, t, CodeLang::Flutter);
+        assert!(dart.starts_with("Text(\n") && dart.contains("foreground: Paint()..shader = LinearGradient("), "{dart}");
+        assert!(!dart.contains("Stack") && !dart.contains("color:") && !dart.contains("Semantics"), "{dart}");
+    }
+
+    #[test]
+    fn native_code_for_a_text_with_one_solid_fill_is_unchanged() {
+        let mut hidden = figcraft_color::Paint::solid(Color::BLACK);
+        hidden.visible = false;
+        let mut s = Session::new();
+        for fills in [vec![figcraft_color::Paint::solid(Color::WHITE)], vec![figcraft_color::Paint::solid(Color::WHITE), hidden]] {
+            let t = text_with(&mut s, fills);
+            let doc = s.doc().unwrap();
+            let sw = code_for(doc, t, CodeLang::SwiftUi);
+            assert!(sw.contains(&format!("\n    .foregroundColor({SWIFT_WHITE})\n")), "{sw}");
+            assert!(!sw.contains(".foregroundStyle(") && !sw.contains(".overlay("), "{sw}");
+            let kt = code_for(doc, t, CodeLang::Compose);
+            assert!(kt.starts_with("Text(\n    text = \"Hi\",\n") && kt.contains("    color = Color(0xFFFFFFFF),\n)\n"), "{kt}");
+            assert!(!kt.contains("Box") && !kt.contains("Brush"), "{kt}");
+            let dart = code_for(doc, t, CodeLang::Flutter);
+            assert!(dart.starts_with("Text(\n  \"Hi\",\n") && dart.contains("    color: Color(0xFFFFFFFF),\n"), "{dart}");
+            assert!(!dart.contains("Stack") && !dart.contains("foreground:"), "{dart}");
+        }
+    }
+
+    #[test]
+    fn native_code_says_a_pattern_fill_is_left_out() {
+        let mut s = Session::new();
+        let f = fill_layer(&mut s, "frame", 120.0, vec![figcraft_color::Paint::solid(Color::WHITE), figcraft_color::Paint::pattern(1)]);
+        let doc = s.doc().unwrap();
+        for lang in [CodeLang::SwiftUi, CodeLang::Compose, CodeLang::Flutter] {
+            let code = code_for(doc, f, lang);
+            assert_eq!(code.matches("// pattern fill left out").count(), 1, "{code}");
+            assert!(code.contains("FFFFFF") || code.contains("red: 1"), "the other fill stays: {code}");
         }
     }
 }

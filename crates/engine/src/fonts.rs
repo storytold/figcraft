@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use figcraft_doc::{Document, NodeId, NodeKind, StyleKind, VariableValue, Variables};
+use figcraft_doc::{Collection, Document, NodeId, NodeKind, StyleKind, TextStyle, VariableId, VariableValue, Variables};
 use serde_json::{Value, json};
 
 use crate::cmd::CommandSpec;
@@ -21,52 +21,197 @@ pub struct Missing {
     pub layers: usize,
     /// The font store source it can be downloaded from (`Google Fonts`, `Noto`; desktop only).
     pub source: Option<String>,
+    /// The installed or built-in families its text draws in meanwhile, each once, by name: a
+    /// close stand-in for a well-known family (SF Pro: Inter), else the default face's. Usually
+    /// one; more when the styles it is set in draw in different families (a weight installed as
+    /// a family of its own, "Roboto Medium"). Empty with no font at all.
+    pub shown_in: Vec<String>,
+}
+
+impl Missing {
+    /// As `text.missingFonts` and the Missing fonts window's state report it.
+    pub fn to_json(&self) -> Value {
+        json!({"family": self.family, "layers": self.layers, "source": self.source, "shownIn": self.shown_in})
+    }
+}
+
+/// The families that draw missing `family` in each of `styles`, an empty style too (Regular when
+/// only a variable names the family, with no style).
+fn shown_in(family: &str, styles: &BTreeSet<String>) -> Vec<String> {
+    let regular = BTreeSet::from(["Regular".to_string()]);
+    let styles = if styles.is_empty() { &regular } else { styles };
+    let found: BTreeSet<String> = styles.iter().filter_map(|style| figcraft_text::stand_in_family(family, style)).collect();
+    found.into_iter().collect()
 }
 
 /// The families `doc` names that the font database doesn't have, by name. On the desktop the
 /// installed fonts are indexed in the background: ask once that's done
 /// (`figcraft_text::installed_fonts_known`), or every installed family counts as missing.
 pub fn missing(doc: &Document) -> Vec<Missing> {
-    // Lower-case family → (spelling, layers).
-    let mut used: BTreeMap<String, (String, usize)> = BTreeMap::new();
-    let mut add = |family: &str, layer: bool| {
+    // Lower-case family → (spelling, the text layers that use it, the styles it is set in).
+    let mut used: BTreeMap<String, (String, BTreeSet<NodeId>, BTreeSet<String>)> = BTreeMap::new();
+    each_font(doc, |family, style, layer| {
+        let e = used.entry(family.to_lowercase()).or_insert_with(|| (family.to_string(), BTreeSet::new(), BTreeSet::new()));
+        e.1.extend(layer);
+        // An empty style draws too (in the face nearest Regular); a family-only variable has none.
+        e.2.extend(style.map(str::to_string));
+    });
+    used.into_values()
+        .filter(|(family, ..)| !figcraft_text::has_family(family))
+        .map(|(family, layers, styles)| Missing { source: source(&family), shown_in: shown_in(&family, &styles), family, layers: layers.len() })
+        .collect()
+}
+
+/// Calls `f` with each font `doc` names, family trimmed and not empty: text layers and their
+/// styled ranges (with their style and layer), text styles (with their style), the string values
+/// of variables bound to a font family (family only), and the family and style a layer or text
+/// style bound to font variables is set in, in each of their modes. False when a binding had more
+/// mode combinations than are tried ([`MODE_COMBINATIONS`]), so some of those weren't named.
+fn each_font(doc: &Document, mut f: impl FnMut(&str, Option<&str>, Option<NodeId>)) -> bool {
+    let mut named = |family: &str, style: Option<&str>, layer: Option<NodeId>| {
         let family = family.trim();
-        if family.is_empty() {
-            return;
+        if !family.is_empty() {
+            f(family, style.map(str::trim), layer);
         }
-        let e = used.entry(family.to_lowercase()).or_insert_with(|| (family.to_string(), 0));
-        e.1 += usize::from(layer);
+    };
+    let bound_families =
+        |bound: &BTreeMap<String, VariableId>| bound.get("fontFamily").map(|var| string_values(&doc.variables, var)).unwrap_or_default();
+    // Layers usually share their bindings: each distinct set is resolved once.
+    // The key holds all a binding reads of the style: a weight keeps it italic or not (#1025).
+    let mut resolved: BTreeMap<(Bindings, String, String, bool), (Fonts, bool)> = BTreeMap::new();
+    let mut complete = true;
+    let mut moded = |style: &TextStyle, bound: &BTreeMap<String, VariableId>| -> Fonts {
+        let fonts = font_bindings(bound);
+        if fonts.is_empty() {
+            return Vec::new();
+        }
+        let key = (fonts, style.font_family.clone(), style.font_style.clone(), style.italic());
+        let (pairs, all) = resolved.entry(key).or_insert_with_key(|(fonts, ..)| in_each_mode(&doc.variables, style, fonts));
+        complete &= *all;
+        pairs.clone()
     };
     for n in doc.nodes() {
         if let NodeKind::Text(t) = &n.kind {
-            let mut families: Vec<&str> = t.spans().into_iter().map(|(_, _, st)| st.font_family.as_str()).collect();
-            families.push(&t.style.font_family);
-            families.sort_by_key(|f| f.trim().to_lowercase());
-            families.dedup_by_key(|f| f.trim().to_lowercase());
-            for f in families {
-                add(f, true);
+            named(&t.style.font_family, Some(&t.style.font_style), Some(n.id));
+            for (_, _, st) in t.spans() {
+                named(&st.font_family, Some(&st.font_style), Some(n.id));
+            }
+            for (family, style) in moded(&t.style, &n.bound) {
+                named(&family, Some(&style), None);
             }
         }
-        if let Some(var) = n.bound.get("fontFamily") {
-            for f in string_values(&doc.variables, var) {
-                add(&f, false);
-            }
+        for family in bound_families(&n.bound) {
+            named(&family, None, None);
         }
     }
     for st in &doc.styles {
         if let StyleKind::Text { style, .. } = &st.kind {
-            add(&style.font_family, false);
-        }
-        if let Some(var) = st.bound.get("fontFamily") {
-            for f in string_values(&doc.variables, var) {
-                add(&f, false);
+            named(&style.font_family, Some(&style.font_style), None);
+            for (family, s) in moded(style, &st.bound) {
+                named(&family, Some(&s), None);
             }
         }
+        for family in bound_families(&st.bound) {
+            named(&family, None, None);
+        }
     }
-    used.into_values()
-        .filter(|(family, _)| !figcraft_text::has_family(family))
-        .map(|(family, layers)| Missing { source: source(&family), family, layers })
-        .collect()
+    complete
+}
+
+/// What to tell a script that set `family` when no installed or built-in font provides it (#2935):
+/// its text draws in a fallback font, and where to get the font, if the font store has it. `None`
+/// while the installed fonts aren't indexed yet, so an installed family never counts as missing.
+pub fn missing_warning(family: &str) -> Option<String> {
+    let family = family.trim();
+    if family.is_empty() || figcraft_text::has_family(family) || !figcraft_text::installed_fonts_known() {
+        return None;
+    }
+    let next = match source(family) {
+        Some(src) if downloads_allowed() => format!("It is on {src}: `font.download {{\"family\": \"{family}\"}}` installs it"),
+        Some(src) => format!(
+            "It is on {src}, but downloading fonts is off: ask the user to allow downloads in Text ▸ Missing fonts, then run `font.download {{\"family\": \"{family}\"}}`"
+        ),
+        None => "No font source has it: install it on this computer, or check the name".to_string(),
+    };
+    Some(format!("{family} isn't installed: its text draws in a fallback font. {next}"))
+}
+
+/// A layer's or text style's font bindings, by field.
+type Bindings = Vec<(String, VariableId)>;
+
+/// Families and styles, each with its style.
+type Fonts = Vec<(String, String)>;
+
+/// Mode combinations [`in_each_mode`] tries at most for one set of bindings: 64 modes in each of
+/// two collections. It bounds the work a file with many collections and modes can cause.
+const MODE_COMBINATIONS: usize = 4096;
+
+/// The font bindings (`fontFamily`, `fontStyle`, `fontWeight`) of a layer's or text style's `bound`.
+fn font_bindings(bound: &BTreeMap<String, VariableId>) -> Bindings {
+    bound.iter().filter(|(k, _)| matches!(k.as_str(), "fontFamily" | "fontStyle" | "fontWeight")).map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
+/// The collections the variables of `fonts` read, aliases included.
+fn collections_read<'a>(vars: &'a Variables, fonts: &[(String, VariableId)]) -> Vec<&'a Collection> {
+    let mut collections = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut todo: Vec<String> = fonts.iter().map(|(_, v)| v.to_string()).collect();
+    while let Some(id) = todo.pop() {
+        let Some(var) = vars.get_by_id(&id).filter(|_| seen.insert(id.clone())) else { continue };
+        collections.insert(var.collection.clone());
+        todo.extend(var.values.values().filter_map(|v| if let VariableValue::Alias(a) = v { Some(a.clone()) } else { None }));
+    }
+    collections.iter().filter_map(|c| vars.collection_by_id(c)).collect()
+}
+
+/// Whether the modes of `collections` combine in at most [`MODE_COMBINATIONS`] ways.
+fn tries_all(collections: &[&Collection]) -> bool {
+    collections.iter().try_fold(1usize, |n, c| n.checked_mul(c.modes.len().max(1))).is_some_and(|n| n <= MODE_COMBINATIONS)
+}
+
+/// Whether a save records every font `doc`'s text uses: false when a layer or text style is bound
+/// to font variables in more mode combinations than are tried. It only counts them.
+pub fn records_every_font(doc: &Document) -> bool {
+    let tried = |bound: &BTreeMap<String, VariableId>| {
+        let fonts = font_bindings(bound);
+        fonts.is_empty() || tries_all(&collections_read(&doc.variables, &fonts))
+    };
+    doc.nodes().filter(|n| matches!(n.kind, NodeKind::Text(_))).all(|n| tried(&n.bound))
+        && doc.styles.iter().filter(|st| matches!(st.kind, StyleKind::Text { .. })).all(|st| tried(&st.bound))
+}
+
+/// Each family and style (once) that `style` with its font bindings `fonts` (`fontFamily`,
+/// `fontStyle`, `fontWeight`) resolves to in each combination of the modes of the collections
+/// they read, aliases included. False when there were more than [`MODE_COMBINATIONS`]
+/// combinations: only that many were tried.
+fn in_each_mode(vars: &Variables, style: &TextStyle, fonts: &[(String, VariableId)]) -> (Fonts, bool) {
+    let collections = collections_read(vars, fonts);
+    let all = tries_all(&collections);
+    let mut combos = vec![BTreeMap::new()];
+    for coll in collections {
+        combos = combos
+            .iter()
+            .flat_map(|m| {
+                coll.modes.iter().map(move |mode| {
+                    let mut m = m.clone();
+                    m.insert(coll.id.clone(), mode.id.clone());
+                    m
+                })
+            })
+            .take(MODE_COMBINATIONS)
+            .collect();
+    }
+    let mut pairs = BTreeSet::new();
+    for modes in &combos {
+        let mut s = style.clone();
+        for (key, var) in fonts {
+            if let Some(val) = vars.resolve(var, modes) {
+                crate::style_vars::set_text_field(&mut s, key, &val);
+            }
+        }
+        pairs.insert((s.font_family, s.font_style));
+    }
+    (pairs.into_iter().collect(), all)
 }
 
 /// A family's download ([`downloads`]).
@@ -81,13 +226,16 @@ pub enum Download {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use download::{allow_downloads, downloads, downloads_allowed, source};
+pub use download::{allow_downloads, downloadable, downloads, downloads_allowed, source};
 
 /// The browser keeps its built-in fonts: nothing is downloaded there.
 #[cfg(target_arch = "wasm32")]
 mod no_download {
     pub fn source(_: &str) -> Option<String> {
         None
+    }
+    pub fn downloadable(_: &str) -> Vec<String> {
+        Vec::new()
     }
     pub fn downloads() -> Vec<(String, super::Download)> {
         Vec::new()
@@ -100,7 +248,7 @@ mod no_download {
     }
 }
 #[cfg(target_arch = "wasm32")]
-pub use no_download::{allow_downloads, downloads, downloads_allowed, source};
+pub use no_download::{allow_downloads, downloadable, downloads, downloads_allowed, source};
 
 /// Every string value of variable `id` in any mode, following aliases (each variable once).
 fn string_values(vars: &Variables, id: &str) -> Vec<String> {
@@ -172,21 +320,28 @@ fn refit_text(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn missing_fonts(s: &mut Session, _: &Value) -> Result<Value> {
-    let families: Vec<Value> = missing(s.doc()?).into_iter().map(|m| json!({"family": m.family, "layers": m.layers, "source": m.source})).collect();
+    let families: Vec<Value> = missing(s.doc()?).iter().map(Missing::to_json).collect();
     s.request_ui("dialog.missingFonts", json!({}));
     Ok(json!({"families": families}))
 }
 
-/// The font commands: `text.missingFonts`, `text.refit`, and on the desktop [`download`]'s.
+/// The font commands: `text.missingFonts`, `text.refit`, `font.replace`, and on the desktop [`download`]'s.
 pub fn specs() -> Vec<CommandSpec> {
     #[allow(unused_mut)]
     let mut list = vec![
         spec!(
             "text.missingFonts",
             "Missing fonts",
-            "{}  fonts the open document names that aren't installed (text layers, styled ranges, text styles, font family variables); the app shows them → {families: [{family, layers, source (the font store source font.download gets it from, or null)}]}",
+            "{}  fonts the open document names that aren't installed (text layers, styled ranges, text styles, font family variables); the app shows them → {families: [{family, layers, source (the font store source font.download gets it from, or null), shownIn (the families its text draws in meanwhile, in the styles it is set in: a close stand-in such as Inter for SF Pro, else the default face's; usually one, empty with no font)}]}",
             false,
             missing_fonts
+        ),
+        spec!(
+            "text.usedFonts",
+            "Used fonts",
+            "{}  each family and style the open document's text is set in, with what the file recorded about it when it was opened (the face it was saved with and where to download it; saving writes a new record to the file, not to the open document) and how the face here compares → {fonts: [{family, style, recorded: {postscript, version, source}, here: {postscript, version} or null, match: exact|otherVersion|installed (nothing recorded to compare)|missing}], complete: false when bindings had too many mode combinations to try them all}",
+            false,
+            record::used_fonts
         ),
         spec!(
             "text.refit",
@@ -194,6 +349,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "{ids? (these layers and the text in them; default: the whole document)}  auto-sizing text measures its box again, e.g. a box measured in a fallback font while its family was missing → {refitted: [ids whose size changed]}",
             true,
             refit_text
+        ),
+        spec!(
+            "font.replace",
+            "Replace font",
+            "{from: {family, style?} | family, to: {family, style?} | family}  sets every text layer (instance layers included), styled range and text style set in `from` (only its `style` when given; typically a missing family, see text.missingFonts) in the installed family `to`: in `to.style` when given, else in the style of `to` closest to each one's (same name, else same slant and nearest weight), in one undo step; auto-sizing text then fits the new font. Font family variables (those bound to `fontFamily`) holding `from` in a mode hold `to` instead, so the layers and text styles bound to them follow; with `from.style` they keep it, since a family variable sets every style. A mode an extended collection's variable inherits changes in the variable it inherits from (an override of the mode when that one is a read-only library copy). Where a `fontStyle` or `fontWeight` variable sets the style, it stays the variable's: those whose style `to` lacks (or that differs from `to.style`) are listed under `styleFromVariable`. Read-only library copies (layers of library components, library text styles and variables) keep `from` and are reported under `kept`. Refused when `to` isn't installed or lacks `to.style`, or when nothing that can change is set in `from` → {family, layers: [ids], styles: [text style ids], variables: [variable ids], kept?: {layers, styles, variables, why}, styleFromVariable?: {layers, styles, why}}",
+            true,
+            replace::replace
         ),
     ];
     #[cfg(not(target_arch = "wasm32"))]
@@ -203,6 +365,13 @@ pub fn specs() -> Vec<CommandSpec> {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod download;
+pub mod record;
+pub mod replace;
+pub use record::{FontMatch, UsedFont, record, used};
 
+#[cfg(test)]
+mod record_tests;
+#[cfg(test)]
+mod replace_tests;
 #[cfg(test)]
 mod tests;

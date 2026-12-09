@@ -5,10 +5,11 @@ use super::{
     moved_index, remove_flags, removed_index, style_picker, tr, trf, trn, vec2, widgets,
 };
 use crate::property_rows::PropertyKind;
+use figcraft_doc::{Shader, ShaderPattern};
 
 /// Draw the effect list with add/style/type/toggle/remove/reorder, open settings, and keep an
 /// open picker and settings flags aligned when rows move or are removed.
-pub(super) fn effects(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
+pub(crate) fn effects(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
     let ids = sel.to_vec();
     let list = common(doc, sel, |n| n.effects.clone());
     let empty = list.as_ref().is_none_or(|l| l.is_empty());
@@ -136,7 +137,7 @@ fn fx_field_in(
     crate::variable_ui::number_field(app, ui, ids, &format!("effects/{i}/{prop}"), Id::unique(("fx", prop, i)), lead, value, suffix, width)
 }
 
-/// Draw type-specific effect fields for shadows, blurs, noise, texture and glass, using live
+/// Draw type-specific effect fields for shadows, blurs, noise, texture, glass and shader, using live
 /// scrub edits that stay one undo step and bindable colour fields.
 fn effect_settings(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, e: &Effect) {
     let half = widgets::col_width(ui.available_width());
@@ -160,7 +161,7 @@ fn effect_settings(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, e: &
         Some(FieldEdit::Scrub(v, d)) => set(app, f(v), Some(d)),
         None => {}
     };
-    // A new colour for the effect (`secondary`: a duo noise's second colour).
+    // A new colour for the effect (`secondary`: a duo noise's or a shader's second colour).
     let edit_color = |app: &mut FigApp, secondary: bool, c: figcraft_color::Color, scrub: Option<bool>| {
         let mut e2 = e.clone();
         if let Some(slot) = e2.color_mut(secondary) {
@@ -341,6 +342,35 @@ fn effect_settings(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, e: &
                 let ed = fx_field_in(app, ui, ids, i, "splay", Lead::Text(tr("Splay")), pct(g.splay), "%", half);
                 edit(app, ed, &|v| with(&|gl| gl.splay = unit(v)));
             });
+        }
+        EffectKind::Shader(sh) => {
+            let with = |f: &dyn Fn(&mut Shader)| {
+                tweaked(e, |k| {
+                    if let EffectKind::Shader(s) = k {
+                        f(s);
+                    }
+                })
+            };
+            row(ui, 32.0, |ui| {
+                let resp = widgets::dropdown(ui, tr(sh.pattern.label()), ui.available_width(), None);
+                menu_popup(&resp).show(|ui| {
+                    for p in ShaderPattern::ALL {
+                        if menu_check(ui, p == sh.pattern, tr(p.label()), "") {
+                            set(app, with(&|s| s.pattern = p), None);
+                            ui.close();
+                        }
+                    }
+                });
+            });
+            row(ui, 32.0, |ui| {
+                let (lo, hi) = Shader::SCALE_RANGE;
+                let ed = widgets::number_field(ui, Id::unique(("fx_ss", i)), Lead::Text(tr("Scale")), Some(sh.scale), "", half, 1.0);
+                edit(app, ed, &|v| with(&|s| s.scale = v.clamp(lo, hi)));
+                let ed = widgets::number_field(ui, Id::unique(("fx_sa", i)), Lead::Text(tr("Angle")), Some(sh.angle.round()), "°", half, 1.0);
+                edit(app, ed, &|v| with(&|s| s.angle = v.clamp(-180.0, 180.0)));
+            });
+            row(ui, 32.0, |ui| fx_color(app, ui, ids, i, e, false, &edit_color));
+            row(ui, 32.0, |ui| fx_color(app, ui, ids, i, e, true, &edit_color));
         }
     }
 }

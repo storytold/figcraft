@@ -331,10 +331,10 @@ impl Gen {
                 id
             }
             8 => {
-                let id = self.node(parent, NodeKind::Vector { network: VectorNetwork::default() }, "Vector");
+                let id = self.node(parent, NodeKind::Vector { network: VectorNetwork::default().into() }, "Vector");
                 let n = self.doc.node_mut(id).unwrap();
                 let net = network(&mut self.r, n.width, n.height);
-                n.kind = NodeKind::Vector { network: net };
+                n.kind = NodeKind::Vector { network: net.into() };
                 if self.r.chance(40) {
                     (n.stroke.cap_start, n.stroke.cap_end) = (StrokeCap::None, StrokeCap::LineArrow);
                 }
@@ -342,7 +342,7 @@ impl Gen {
             }
             9 => {
                 let td = text_data(&mut self.r);
-                self.node(parent, NodeKind::Text(td), "Text")
+                self.node(parent, NodeKind::Text(td.into()), "Text")
             }
             10 if on_page => {
                 let id = self.doc.alloc_id();
@@ -412,7 +412,7 @@ impl Gen {
     fn components(&mut self, page: NodeId) {
         let comp = self.node(page, NodeKind::Component { description: "A button".into(), props: BTreeMap::new(), prop_order: Vec::new() }, "Button");
         let icon = self.node(comp, NodeKind::Rectangle, "Icon");
-        let label = self.node(comp, NodeKind::Text(TextData::new("Label")), "Label");
+        let label = self.node(comp, NodeKind::Text(TextData::new("Label").into()), "Label");
         {
             let n = self.doc.node_mut(comp).unwrap();
             if let NodeKind::Component { props, .. } = &mut n.kind {
@@ -557,7 +557,7 @@ impl Gen {
 
 /// A random document: one or two pages of random layers, components and instances, flows and
 /// interactions.
-fn generate(seed: u64) -> Document {
+pub(super) fn generate(seed: u64) -> Document {
     let mut doc = Document::new(format!("Generated {seed}"));
     let (image, _, _) = crate::add_image(&mut doc, super::tests::png()).unwrap();
     let mut g = Gen { r: Lcg(seed.wrapping_mul(0x9E37_79B9).wrapping_add(17)), doc, image, frames: Vec::new(), layers: Vec::new() };
@@ -600,7 +600,9 @@ fn normalize(n: &mut Node, ix: &dyn Fn(NodeId) -> NodeId) {
     n.constrain_proportions = false;
     // A text's resize mode is its sizing (the editor keeps them together; generated documents
     // don't): auto width hugs both axes, auto height its height.
-    if let NodeKind::Text(t) = &n.kind {
+    if let NodeKind::Text(t) = &mut n.kind {
+        // The size an opened file keeps for auto-size text is the layer's size, compared as that.
+        t.saved_size = None;
         let cl = &mut n.child_layout;
         let hug = |s: &mut Sizing| *s = if *s == Sizing::Fixed { Sizing::Hug } else { *s };
         match t.auto_resize {
@@ -727,7 +729,8 @@ fn normalize(n: &mut Node, ix: &dyn Fn(NodeId) -> NodeId) {
             | Action::OpenOverlay { dest, .. }
             | Action::SwapOverlay { dest }
             | Action::ChangeTo { dest }
-            | Action::ScrollTo { dest, .. } => *dest = ix(*dest),
+            | Action::ScrollTo { dest, .. }
+            | Action::Video { dest, .. } => *dest = ix(*dest),
             _ => {}
         });
         let animated = it.actions.iter().any(|a| {
@@ -819,11 +822,45 @@ fn a_boolean_groups_corner_radius_round_trips() {
     doc.create(g, NodeKind::Rectangle, "A", 0.0, 0.0, 200.0, 100.0).unwrap();
     doc.create(g, NodeKind::Rectangle, "B", 150.0, 0.0, 100.0, 200.0).unwrap();
     doc.fit_to_children(g).unwrap();
-    doc.get_mut(g).unwrap().corners = Corners { radii: [20.0; 4], smoothing: 0.6 };
+    doc.get_mut(g).unwrap().corners = Corners { radii: [20.0; 4], smoothing: 0.6, ..Corners::default() };
     let (back, _) = round_trip(&doc, "boolean radius");
     let n = back.nodes().find(|n| matches!(n.kind, NodeKind::BooleanOp { .. })).unwrap();
     assert!(n.corners.radii.iter().all(|r| (r - 20.0).abs() < 1e-4), "{:?}", n.corners);
     assert!((n.corners.smoothing - 0.6).abs() < 1e-4, "{:?}", n.corners);
+}
+
+#[test]
+fn a_shader_effect_is_left_out_with_a_warning_and_the_others_kept() {
+    let mut doc = Document::new("t");
+    let page = doc.first_page().unwrap();
+    let r = doc.create(page, NodeKind::Rectangle, "R", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let (shadow, blur) = (Effect::drop_shadow(), Effect::of_type("layerBlur").unwrap());
+    doc.get_mut(r).unwrap().effects = vec![shadow.clone(), Effect::shader(), blur.clone()];
+    let (bytes, warnings) = export(&doc, None).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("shader")), "{warnings:?}");
+    let (back, _) = import(&bytes, "x").unwrap();
+    let n = back.nodes().find(|n| n.name == "R").unwrap();
+    let kinds: Vec<&str> = n.effects.iter().map(Effect::label).collect();
+    assert_eq!(kinds, vec![shadow.label(), blur.label()], "the rest keep their order");
+}
+
+/// A tile grid placed away from its layer's corner (a boolean group's, #3423) has no field in the
+/// file: the export says so, and an upright grid at the corner says nothing.
+#[test]
+fn a_tile_grid_placed_in_its_layer_is_a_warning() {
+    use figcraft_doc::color::{ImageScaleMode, Paint, PaintKind};
+    for (placement, warns) in [([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], false), ([0.0, 1.0, -1.0, 0.0, 30.0, -12.0], true)] {
+        let mut doc = Document::new("t");
+        let page = doc.first_page().unwrap();
+        let r = doc.create(page, NodeKind::Rectangle, "R", 0.0, 0.0, 100.0, 100.0).unwrap();
+        let mut paint = Paint::image("tiles", ImageScaleMode::Tile);
+        if let PaintKind::Image(img) = &mut paint.kind {
+            img.tile_transform = placement;
+        }
+        doc.get_mut(r).unwrap().fills = vec![paint];
+        let (_, warnings) = export(&doc, None).unwrap();
+        assert_eq!(warnings.iter().any(|w| w.contains("tiled images")), warns, "{placement:?}: {warnings:?}");
+    }
 }
 
 #[test]
@@ -855,10 +892,10 @@ fn vector_region_paints_round_trip() {
     let gradient = Paint::gradient(Gradient::default_for(GradientKind::Linear, Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }));
     two.regions[0].fills = Some(vec![half, gradient]);
     two.regions[1].fills = Some(Vec::new());
-    let id = doc.create(page, NodeKind::Vector { network: two }, "Painted", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let id = doc.create(page, NodeKind::Vector { network: two.into() }, "Painted", 0.0, 0.0, 100.0, 100.0).unwrap();
     doc.node_mut(id).unwrap().fills = vec![Paint::solid(Color::BLACK)];
     let inherit = VectorNetwork::from_points(&square, true);
-    let id2 = doc.create(page, NodeKind::Vector { network: inherit }, "Inherits", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let id2 = doc.create(page, NodeKind::Vector { network: inherit.into() }, "Inherits", 0.0, 0.0, 100.0, 100.0).unwrap();
     doc.node_mut(id2).unwrap().fills = vec![Paint::solid(Color::BLACK)];
 
     let (back, warnings) = round_trip(&doc, "region paints");
@@ -956,7 +993,7 @@ fn closed_vector_geometry_is_written_with_its_corner_smoothing() {
     for (v, r) in network.vertices.iter_mut().zip([20.0, 0.0, 10.0, 0.0]) {
         v.radius = r;
     }
-    let id = doc.create(page, NodeKind::Vector { network }, "V", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let id = doc.create(page, NodeKind::Vector { network: network.into() }, "V", 0.0, 0.0, 100.0, 100.0).unwrap();
     doc.node_mut(id).unwrap().strokes = vec![Paint::solid(Color::BLACK)];
     // The vector's written fill and stroke outlines.
     let outlines = |doc: &Document| -> Vec<Vec<u8>> {
@@ -999,7 +1036,7 @@ fn sharp_points_on_a_rounded_vector_stay_sharp() {
     for (v, r) in network.vertices.iter_mut().zip([8.0, 0.0, 8.0, 0.0]) {
         v.radius = r;
     }
-    let id = doc.create(page, NodeKind::Vector { network }, "V", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let id = doc.create(page, NodeKind::Vector { network: network.into() }, "V", 0.0, 0.0, 100.0, 100.0).unwrap();
     doc.node_mut(id).unwrap().corners.radii = [8.0; 4];
     let (back, _) = round_trip(&doc, "sharp point");
     let v = back.nodes().find(|n| matches!(n.kind, NodeKind::Vector { .. })).unwrap();
@@ -1380,7 +1417,8 @@ fn images_are_named_by_the_sha1_of_their_bytes() {
     assert_eq!(export::sha1_hex(&vec![b'a'; 1_000_000]), "34aa973cd4c4daa4f61eeb2bdbad27316534016f");
     let (bytes, _) = export(&generate(3), None).unwrap();
     let mut z = zip::ZipArchive::new(std::io::Cursor::new(&bytes[..])).unwrap();
-    let names: Vec<String> = z.file_names().filter(|n| n.starts_with("images/")).map(str::to_string).collect();
+    let names: Vec<String> =
+        z.file_names().map(|name| name.expect("ZIP member name")).filter(|n| n.starts_with("images/")).map(std::borrow::Cow::into_owned).collect();
     assert!(!names.is_empty());
     for name in names {
         let data = crate::read_member(&mut z, &name, 1 << 26).unwrap();
@@ -1474,7 +1512,7 @@ fn set_with_properties() -> (Document, NodeId) {
         let v = doc
             .create(set, NodeKind::Component { description: String::new(), props, prop_order: Vec::new() }, name, 0.0, 60.0 * i as f64, 120.0, 40.0)
             .unwrap();
-        let label = doc.create(v, NodeKind::Text(TextData::new("Button")), "Label", 0.0, 0.0, 60.0, 20.0).unwrap();
+        let label = doc.create(v, NodeKind::Text(TextData::new("Button").into()), "Label", 0.0, 0.0, 60.0, 20.0).unwrap();
         doc.node_mut(label).unwrap().prop_refs.insert("characters".into(), "Label".into());
         // The icon is an instance placed in the variant: like the editor's, its `source` is its
         // main, which the binding doesn't belong to.
@@ -1594,6 +1632,50 @@ fn set_properties_round_trip() {
     }
     let name = &doc.node(inst).unwrap().name;
     let i = back.nodes().find(|n| &n.name == name && matches!(n.kind, NodeKind::Instance { .. })).unwrap();
+    let NodeKind::Instance { props, .. } = &i.kind else { panic!() };
+    assert_eq!(props.get("Label"), Some(&Value::String("Hi".into())));
+}
+
+/// #2045: an instance layer bound to a property and then edited directly (the editor keeps the
+/// edit over the property's value) opens again as it was shown, not with the older value.
+#[test]
+fn edited_layers_bound_to_a_property_round_trip() {
+    let (mut doc, inst) = set_with_properties();
+    // A second text bound to the same property, on the main and (following it) on the instance.
+    let large = doc.nodes().find(|n| n.name == "Size=Large").unwrap().id;
+    let caption = doc.create(large, NodeKind::Text(TextData::new("Button").into()), "Caption", 0.0, 20.0, 60.0, 20.0).unwrap();
+    doc.node_mut(caption).unwrap().prop_refs.insert("characters".into(), "Label".into());
+    let mut copy = doc.node(caption).unwrap().clone();
+    (copy.id, copy.source, copy.parent) = (doc.alloc_id(), Some(caption), None);
+    if let NodeKind::Text(td) = &mut copy.kind {
+        td.characters = "Hi".into();
+        td.runs.clear();
+    }
+    doc.insert(copy, inst, None).unwrap();
+    // Only one of the two is edited directly; the icon is hidden though its property shows it.
+    let kids = doc.node(inst).unwrap().children.clone();
+    for k in kids {
+        let n = doc.node_mut(k).unwrap();
+        match &mut n.kind {
+            NodeKind::Text(td) if n.name == "Label" => td.characters = "Edited".into(),
+            NodeKind::Instance { .. } => {
+                n.visible = false;
+                n.overrides.insert("visible".into());
+            }
+            _ => {}
+        }
+    }
+    let (bytes, warnings) = export(&doc, None).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let (back, _) = import(&bytes, "File").unwrap();
+    let i = back.nodes().find(|n| n.name == "Button" && matches!(n.kind, NodeKind::Instance { .. })).unwrap();
+    let layer = |name: &str| i.children.iter().filter_map(|c| back.node(*c)).find(|c| c.name == name).unwrap();
+    assert_eq!(layer("Label").kind.text().map(|t| t.characters.as_str()), Some("Edited"));
+    assert_eq!(layer("Caption").kind.text().map(|t| t.characters.as_str()), Some("Hi"));
+    assert!(!layer("Icon").visible);
+    // Only the edited layers come back unbound, so the editor finds them edited.
+    assert!(!layer("Label").prop_refs.contains_key("characters") && layer("Caption").prop_refs.contains_key("characters"));
+    // The instance's own value is the one it had: the edit is the layer's, not the property's.
     let NodeKind::Instance { props, .. } = &i.kind else { panic!() };
     assert_eq!(props.get("Label"), Some(&Value::String("Hi".into())));
 }
@@ -1736,7 +1818,7 @@ fn text_with_thousands_of_distinct_styles_exports_in_linear_time() {
     td.runs = (0..20_000)
         .map(|i| StyleRun { start: i, end: i + 1, style: TextStyle { font_size: 8.0 + i as f64 / 100.0, ..TextStyle::default() } })
         .collect();
-    doc.create(p, NodeKind::Text(td), "T", 0.0, 0.0, 100.0, 100.0).unwrap();
+    doc.create(p, NodeKind::Text(td.into()), "T", 0.0, 0.0, 100.0, 100.0).unwrap();
     let start = std::time::Instant::now();
     let (bytes, _) = export(&doc, None).unwrap();
     assert!(!bytes.is_empty());
@@ -1765,4 +1847,55 @@ fn an_ellipse_starting_many_turns_round_comes_back_the_same() {
             assert!((w - sweep).abs() < 1e-5, "start {start}, sweep {sweep}: came back sweeping {w}");
         }
     }
+}
+
+/// Video triggers and every video action are written as the media triggers and the media runtime
+/// action, with their times, and come back the same without a warning.
+#[test]
+fn video_triggers_and_actions_round_trip() {
+    use figcraft_doc::proto::VideoOp;
+    let mut doc = Document::new("Videos");
+    let page = doc.first_page().unwrap();
+    let (video, _, _) = crate::add_image(&mut doc, crate::video::test_clip(&[40, 200, 120]).unwrap()).unwrap();
+    let clip = doc.create(page, NodeKind::Rectangle, "Clip", 0.0, 0.0, 64.0, 64.0).unwrap();
+    let other = doc.create(page, NodeKind::Rectangle, "Other", 100.0, 0.0, 64.0, 64.0).unwrap();
+    for id in [clip, other] {
+        doc.node_mut(id).unwrap().fills = vec![Paint::image(video.clone(), ImageScaleMode::Fill)];
+    }
+    let v = |dest, op, secs| Action::Video { dest, op, secs };
+    let actions = vec![
+        v(clip, VideoOp::Play, 0.0),
+        v(other, VideoOp::Pause, 0.0),
+        v(other, VideoOp::PlayPause, 0.0),
+        v(other, VideoOp::Mute, 0.0),
+        v(other, VideoOp::Unmute, 0.0),
+        v(other, VideoOp::MuteUnmute, 0.0),
+        v(other, VideoOp::SkipForward, 5.0),
+        v(other, VideoOp::SkipBackward, 2.5),
+        v(clip, VideoOp::SkipTo, 0.1),
+    ];
+    let it =
+        |trigger, actions| Interaction { trigger, actions, transition: Transition::Instant, duration_ms: 300, easing: Easing::EaseOut, delay_ms: 0 };
+    doc.node_mut(clip).unwrap().interactions = vec![
+        it(Trigger::AfterVideoEnds, vec![v(other, VideoOp::Play, 0.0)]),
+        it(Trigger::VideoTime { secs: 0.2 }, vec![v(clip, VideoOp::Pause, 0.0)]),
+        it(Trigger::VideoTime { secs: 75.25 }, vec![v(other, VideoOp::SkipTo, 12.125)]),
+        it(Trigger::OnClick, actions.clone()),
+    ];
+    let (bytes, warnings) = export(&doc, None).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let (back, warnings) = import(&bytes, "Videos").unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_same(&doc, &back, "video interactions");
+    let id = |name: &str| back.nodes().find(|n| n.name == name).unwrap().id;
+    let (clip_back, other_back) = (id("Clip"), id("Other"));
+    let its = &back.node(clip_back).unwrap().interactions;
+    let triggers: Vec<Trigger> = its.iter().map(|i| i.trigger.clone()).collect();
+    assert_eq!(triggers, [Trigger::AfterVideoEnds, Trigger::VideoTime { secs: 0.2 }, Trigger::VideoTime { secs: 75.25 }, Trigger::OnClick]);
+    let relink = |a: &Action| match a {
+        Action::Video { dest, op, secs } => v(if *dest == clip { clip_back } else { other_back }, *op, *secs),
+        a => a.clone(),
+    };
+    assert_eq!(its[2].actions, [v(other_back, VideoOp::SkipTo, 12.125)]);
+    assert_eq!(its[3].actions, actions.iter().map(relink).collect::<Vec<_>>());
 }

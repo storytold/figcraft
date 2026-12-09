@@ -99,15 +99,54 @@ fit FigCraft's architecture:
   collide with what a connected client makes, because a client's numbers continue above every id of
   its space already in the document. Removed entries are part of the saved session state
   (`SessionState::removed`).
-- **Branches** of a file in a session stay with the person who made them; nothing about them goes
-  over the wire until a merge, which is an ordinary batch from that person (no message or format
-  change). So that the server takes the layers a branch made, a branch made in the session makes
-  its ids in its author's own client space, 2^24 above every id made there on the main file and the
-  author's other branches. Layers of the branch's base that main deleted during the session come
-  back with their ids (the server accepts re-creating deleted ids). Merging a branch whose new
-  layers, styles, variables or comments lie in another id space (one made offline or in an earlier
-  session) is refused by the app before anything is sent, since the server would refuse it (see
-  `crates/engine/src/sharing/branches.rs`).
+- **Branches** of a file in a live session sync across everyone when both sides announce the
+  `branches` capability in `Hello::client_version` (older clients never receive branch messages, and
+  clients connected to an older server keep branches local to their author). Right after `Welcome`,
+  the server sends `ServerMsg::Branches(Vec<SharedBranch>)` with each branch encoded as diffs from
+  the current main state (`base_diff` to base, `head_diff` to head; at most `MAX_SHARED_BRANCHES`,
+  64). Editors send `ClientMsg::Branch(BranchReq)` (`Create`, `Edit`, `UpdateFromMain`, `SetState`
+  for `Merged`/`Archived`) and peers receive `ServerMsg::Branch(BranchEvent)`. The server refuses
+  branch mutations from view or comment links, stamps `client` from the authenticated sender, checks
+  node/entry id spaces, geometry, and image entries on every branch change, and persists branches in
+  `SessionState::branches` and the server journal (`Journal::BranchCreate` / `BranchEdit` /
+  `BranchUpdateFromMain` / `BranchState`; `figcraft-server` falls back to decoding pre-branch
+  snapshots without `branches`). Each editor allocates new branch ids in their own client space,
+  2^24 above every id made there on the main file and its branches. When any editor merges a shared
+  branch, the merge goes out as one ordinary batch on main (the server accepts node and entry ids
+  that already belong to a kept shared branch), and peers with that branch tab open have it closed.
+  Merging an offline or earlier-session branch whose new layers, styles, variables or comments lie
+  in another id space is still refused by the app before anything is sent (see
+  `crates/engine/src/sharing/branches.rs` and `crates/engine/src/sharing/live/branches.rs`).
+- **A shared branch's version history** (versions saved by hand or autosaved on its tab, and its
+  own entries for its creation and updates from main) syncs too when the client also announces
+  `branch-versions` (and its server answers): after `ServerMsg::Branches` the server sends
+  `ServerMsg::BranchVersion(BranchVersionEvent::Ready)`, then each branch's whole history, oldest
+  first, in as many `History` messages as the message size limit takes (the last one `done`). Each
+  `SharedVersion` carries its `diff` from the branch's base as the server holds it, and `History`
+  names that base's revision (`base_rev`: the `rev` of the branch's last update from main). Clients
+  keep that base apart from their own unconfirmed update from main. Editors send
+  `ClientMsg::BranchVersion(BranchVersionReq)` (`Save` naming its `base_rev`, `Rename`, `Delete`)
+  and everyone that reads histories, the sender too, gets `Saved` / `Renamed` / `Deleted`; clients
+  put their histories in the order the server accepted them, with versions still on their way
+  after. A `Save` made from an older base comes back as `Rejected` with `retry`, after the update
+  from main that moved the base, and the sender makes it again from the new base. Other refusals
+  (view or comment link, unknown branch or version, a full history of `MAX_SHARED_VERSIONS`, 100,
+  a version that would bring in ids from another client's space or not fit in a message of its
+  own) come back as `Rejected` to the sender only, whose version then stays on their computer. A
+  `Rename` whose name or description would make the version too large, and an update from main
+  that would make one too large, are refused the same way: saves, renames, updates from main and
+  the batching of `History` all measure a version's encoded size against one room, so a history
+  is always sent whole. A version that no longer fits anyway (the server restarted with a lower
+  limit) is still sent, with an empty diff, no description and its name cut short to fit, and
+  listed in `History`'s `withheld`; clients that hold it keep their own copy, name and
+  description included, and none treats it as deleted. Histories persist in `SessionState::branch_versions` and the
+  journal (`Journal::BranchVersionSave` / `BranchVersionRename` / `BranchVersionDelete`;
+  `figcraft-server` falls back to decoding snapshots saved without them). A branch edit may bring
+  back layers and entries that one of the branch's versions holds (restoring it). Versions saved,
+  renamed or deleted while disconnected go out after the next welcome; a branch tab's version ids
+  end in its client id, so two people's versions never share one. Older clients, and clients of
+  older servers, keep a branch's history on their own computer (see
+  `crates/engine/src/sharing/live/branch_versions.rs`).
 - Objects inside an entry are not separate objects: modes are part of their collection, a
   variable's values per mode part of the variable and replies part of their comment thread. Two
   people adding a mode to the same collection, editing different modes of one variable, or replying
@@ -148,7 +187,14 @@ As built:
   A diff gives new keys only to the children that need them (the longest run of old keys that is
   still increasing keeps its keys) and re-spaces a parent whose keys would grow past 48 characters.
 - **Document-level objects covered now**: the file name, the current page, document colours, the
-  colour profile, image presets, annotation categories and library data (whole values); styles,
+  colour profile, image presets, annotation categories, the design review settings
+  (`DocProp::DesignReview`, sent only to clients whose `client_version` announces
+  `design-review`; a client that doesn't gets every batch, catch-up delta and snapshot without
+  them, and an accepted batch still reaches it when nothing of it is left, so sequence numbers
+  never skip; a snapshot saved with longer lists opens clamped to the limits `design.configure`
+  keeps, and a session restored from such a snapshot catches every resuming client up with that
+  snapshot, since its saved batches still hold the value past the limits; a host refuses to share
+  a file whose settings are already past the limits) and library data (whole values); styles,
   comment threads, variable collections and variables (one entry per id plus the order of ids;
   the whole list when ids aren't unique); dev-mode snapshots (per layer); images (per content
   hash, the encoded bytes as base64; as an entry applies the claim is checked: every key is
@@ -257,13 +303,14 @@ Client → server:
 | `Manage {protocol, key, client_version}` | Instead of `Hello`: manage a server's files with its key. |
 | `Admin {publish {name, snapshot} \| files \| links {file} \| createLink {file, access, label} \| revoke {file, link} \| remove {file}}` | A request on a managing connection; each gets one `Admin` reply, in order. |
 | `OpenLibrary {protocol, file, token, client_version}` | Instead of `Hello`: use a file's team library with one of the file's share links. |
-| `Library {fetch {have?, usage?} \| publish {archive} \| usage \| reportDetached {file, components} \| detached \| reportInserted {file, components} \| actions \| reportAssets {file, styles, variables} \| assets}` | A request on a library connection; each gets one `Library` reply, in order. `usage` is `{file, components: [(id, instances)]}`; `reportDetached` gives the asking file's detached instances per component the same way (answered `noted`), `detached` asks for every file's. The last two are newer: a server from before them can't read them and refuses the request. |
+| `Library {fetch {have?, usage?} \| publish {archive} \| usage \| reportDetached {file, components} \| detached \| reportInserted {file, components} \| actions \| reportAssets {file, styles, variables} \| assets \| reportAssetActions {file, inserted, detached} \| assetActions}` | A request on a library connection; each gets one `Library` reply, in order. `usage` is `{file, components: [(id, instances)]}`; `reportDetached` gives the asking file's detached instances per component the same way (answered `noted`), `detached` asks for every file's. The last two are newer: a server from before them can't read them and refuses the request. |
 | `Signal {kind, text}` | Ephemeral presence, only after the server's `ready`: `chat` (the cursor chat message; empty: closed), `spotlight` (`"on"`, or empty: stopped) or `name` (your new name: the server keeps it, cleaned like a hello's, and sends everyone, you too, your `PeerJoined`; never passed on as a signal). |
 | `OpenPlugins {protocol, key, client_version}` | Instead of `Hello`: use the server's plugin directory; `key` empty to browse, the server key to publish too. |
 | `OpenHosting {protocol, client_version, file, owner}` | Instead of `Hello`: ask about the server's hosting; publish without the key (`Admin publish`) when it is open to the public; with a file's id and owner token, manage that file (`Admin links \| createLink \| revoke \| rename \| remove` of it). Answered with `Hosting` or `Refused`. |
 | `Admin {rename {file, name} \| listing \| reports \| block {ip} \| unblock {ip} \| blocked}` | Later managing requests: rename a file on the server, the files with what the operator moderates by, the reports, blocking addresses (an IPv6 address: its /64). Owner tokens may only rename their file. |
 | `Report {reason}` | On a joined connection, only to a server that sent `Hosting`: report the file to the operator (at most 500 characters kept; ten an hour per address). |
 | `Plugins {list {query} \| fetch {id, version?} \| publish {bundle} \| unpublish {id, version?}}` | A request on a plugin directory connection; each gets one `Plugins` reply, in order. `bundle` is a plugin bundle's bytes (`figcraft_plugin::bundle`). |
+| `Plugins {publishWithHosts {bundle}}` | Newer: publish a bundle whose plugin reads from the web (`permissions.network`). A client sends it only to a server that opened with `readyWithHosts`; against an older one it refuses to publish the plugin itself. |
 | `Resolve {protocol, client_version, code}` | Instead of `Hello`: ask which file a join code opens (the code's nine symbols). Answered with `Resolved`, then the server closes the connection; a code it doesn't know, too many wrong ones from the address, or a session hosted by an app is `Refused` with the reason. |
 | `Admin {code {file, token}}` | A later managing request (with the server key, or the file's owner token on an open hosting connection): a new join code for the link of `file` whose token this is. A link has one code; asking again replaces it. |
 | `Admin {owned {files: [[file, owner]]}}` | A later request, on any open hosting connection (also one that named no file when it opened): what became of the files these `(file id, owner token)` pairs own, at most 200 a request. Answered with `Admin owned`. |
@@ -272,19 +319,20 @@ Server → client:
 
 | Message | Meaning |
 |---|---|
-| `Welcome {session, client_id, seq, catch_up: Snapshot, Delta or Packed, processed, peers, access}` | Join accepted: the full document, or for a reconnecting client the batches it missed; `Packed` is the full document compressed (deflate of the snapshot's postcard bytes), sent only to clients whose hello announced `packed`, which read it back within the size an uncompressed welcome could have had; what the server did with that client's batches (`processed {last_batch, refused}`); `access` is `edit`, `view` (a view link: every batch is refused) or `comment` (a comment link: a batch is refused unless every change in it is to comment threads: a thread's `put` or `remove`, their order or the whole list). |
+| `Welcome {session, client_id, seq, catch_up: Snapshot, Delta, Packed or DeltaSnapshot, processed, peers, access}` | Join accepted: the full document, or for a reconnecting client the batches it missed; `Packed` is the full document compressed (deflate of the snapshot's postcard bytes), sent only to clients whose hello announced `packed`, which read it back within the size an uncompressed welcome could have had; `DeltaSnapshot` is a direct compressed mirror-delta and deduplicated-vector snapshot (`FCDS` header + version byte + exact inflated length + deflate), sent only to clients whose hello announced `delta-snapshot` (and `design-review`), enforcing inflated-byte, node-count and materialized-memory budgets during streaming decode; what the server did with that client's batches (`processed {last_batch, refused}`); `access` is `edit`, `view` (a view link: every batch is refused) or `comment` (a comment link: a batch is refused unless every change in it is to comment threads: a thread's `put` or `remove`, their order or the whole list). |
 | `Changes {seq, author, batch_id, changes}` | Accepted changes, in order, to everyone (the author gets its own back as confirmation). |
 | `Reject {batch_id, reason, fixes: [Change]}` | A batch (or part of it) was invalid: the current values to roll back to. |
 | `Presence {client_id, …}` / `PeerJoined` / `PeerLeft` | Other people's cursors, selections and arrivals. |
 | `Refused {reason}` | The connection is refused (protocol version, token, session full, a message out of place). |
 | `Pong` | Keep-alive. |
 | `Admin {ready \| published {file, edit, view} \| files \| links \| link \| done \| failed {reason}}` | A managing connection's answer: the key is right, a published file with its first two links (tokens shown once), listings, a new link, done, or why not. |
-| `Library {ready {access} \| library {version, archive} \| unchanged {version} \| empty \| published {version} \| usage [{usage, updated}] \| failed {reason} \| noted \| detached [{detached, updated}] \| actions [{week, component, insertions, detachments}] \| assets [{file, styles, variables}]}` | A library connection's answer: the link is right (with its access), the library (a `.figcraft` archive holding it), no newer version, no library yet, kept, the usage reports, or why not; then (newer) a detach report kept, and the detach reports. |
+| `Library {ready {access} \| library {version, archive} \| unchanged {version} \| empty \| published {version} \| usage [{usage, updated}] \| failed {reason} \| noted \| detached [{detached, updated}] \| actions [{week, component, insertions, detachments}] \| assets [{file, styles, variables}] \| assetActions [{week, component, insertions, detachments}]}` | A library connection's answer: the link is right (with its access), the library (a `.figcraft` archive holding it), no newer version, no library yet, kept, the usage reports, or why not; then (newer) a detach report kept, and the detach reports. |
 | `Signal {client_id, signal: {kind, text}}` | Someone's cursor chat or spotlight, cleaned by the server; `ready` (about the client itself, after its welcome): signals may be sent. Only to clients whose hello announced `signals`. |
 | `Hosting {open, operator, terms, idle_secs, max_file_mb, expires?}` | The answer to `OpenHosting`, and after a welcome to clients whose hello announced `hosting`: anyone may publish, how to reach the operator, the terms (a URL), how long files published without the key are kept unopened, the largest file, and this file's expiry (seconds since 1970). |
 | `Admin {hosted {file, edit, view, owner, expires?} \| listing [row] \| reports [report] \| blocked [ip]}` | A file published without the key with its links and owner token (shown once), and the answers to the later managing requests. |
 | `Reported {error?}` | The answer to `Report`: kept, or why not. |
 | `Plugins {ready {publisher} \| list [entry] \| bundle {entry, bundle} \| published entry \| removed [version] \| failed {reason}}` | A plugin directory connection's answer: opened (with the key or not), the latest version of each plugin with the versions kept, a bundle and its entry (its SHA-256 among them), kept, unpublished, or why not. |
+| `Plugins {readyWithHosts {publisher} \| listWithHosts [entry] \| bundleWithHosts {entry, bundle} \| publishedWithHosts entry}` | Newer, sent only to a client whose `OpenPlugins` `client_version` announces `plugin-hosts`: the same answers, each entry with `hosts`, the hosts its plugin reads from the web (empty when it doesn't). The older answers carry entries without `hosts`, as an older server sends them, so an older client reads them as before (and refuses to install a plugin that reads the web). |
 | `Resolved {file, token}` | The answer to `Resolve`: the file the code opens and its link's token, which the client then joins with in an ordinary `Hello` on a new connection (so reconnects, access and revocation are the link's). |
 | `Admin {code {code}}` | The answer to `Admin code`: the link's new join code, shown this once (the server keeps only what it needs to recognise it). |
 | `Admin {owned [{name, links, expires?} \| null]}` | The answer to `Admin owned`, one entry per pair asked about, in order: the file's name on the server, the ids of its share links (the owner's own and the ones made for others) and its expiry; `null` when that token manages no file of that id (removed, expired, never there, or a wrong token: they read the same). |
@@ -450,7 +498,12 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   coordinates on whatever page you look at and nothing is outlined.
 - Colours and names: the host hands out the first free colour of an eight-colour palette and
   "Guest N" to people without a name (Preferences ▸ Your name, `pref.userName`; also in the Share
-  popover and the Join dialog). Changing it while in a session renames you there at once (a
+  popover and the Join dialog; a desktop start arrives named unless you have set one, because it
+  takes the system account's name into that preference). Clearing it goes back to "Guest N" as
+  before, with one exception worth knowing: clearing is not a lasting choice - the next desktop
+  start fills the name from the account again, so it stays cleared only for as long as that run
+  lasts, or until a name of your own is set, which the start-up does not touch. Changing it while
+  in a session renames you there at once (a
   `name` signal, sent again after a reconnect, whose hello has the old name); clearing it keeps
   the session's name until you join again. After a newcomer's `Welcome` the host sends it its own `PeerJoined`, which is how it
   learns its name and colour.
@@ -500,7 +553,7 @@ resuming with its offline edits, and leaving the session going back to snapshot 
 
 - "Share" in the right panel opens a popover: your name, a choice between **Online** and **Local
   network**, and **Start sharing**; while sharing, the join code (large), **Copy code** and **Copy
-  link**, what the code lets people do (online: can edit, can comment or can view), who is here, and **Stop
+  link**, what the code lets people do (can edit, can comment or can view), who is here, and **Stop
   sharing**; while joined, **Leave session**. **Join with a code** is one field in the popover, on
   the home screen and in "File ▸ Join live session…": it takes a code of either kind or an invite
   link. Another server, a server key, the port and "this computer only" are under **Advanced**;
@@ -535,6 +588,15 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   `ws://<ip:port>/` and sends the token only inside its `Hello`. Links are pasted into the Join
   dialog (its field has the keyboard when it opens; Escape closes it), or opened from anywhere:
   see *Opening invite links* below.
+- TLS off this machine: a host others reach (any address but loopback) without a join code
+  serves TLS with an Ed25519 certificate made for the session (gone when it stops), and its links
+  pin it: `figcraft://join?server=wss://<ip:port>/&cert=<sha256>&file=…&token=…` or
+  `wss://<ip:port>/?cert=<sha256>&file=…&token=…` (`<sha256>`: the certificate's SHA-256 in
+  URL-safe base64 without padding). A guest trusts no authority for it: it accepts only exactly
+  that certificate, with the handshake signed by its key, and refuses any other before its
+  `Hello` (someone in between gets nothing). A plain `ws://` client gets no session from such a
+  host. A local network share with a join code stays plain `ws://`: a 20-symbol code has no room
+  for the pin.
 - Reconnect: a connection that drops after it was live reconnects until you leave, with growing
   pauses (0.5 s, doubling up to 10 s, 12 attempts), then a minute's pause and as many again. A
   server turning a live session away is taken as passing (busy, a limit, a file it couldn't read
@@ -555,6 +617,17 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   reconnect resumes as the same
   client: the guest's connection keeps the session id, client id and last sequence number from
   the messages it read and sends them in its next `Hello` (see Offline and reconnect).
+- Upload status (#2945): a session you joined or published says where your changes stand, and
+  calls them saved only once the server has confirmed them (a live connection or a saved local
+  file says nothing about that). Publishing goes Preparing, Uploading, Waiting for the server to
+  confirm, then saved when the server answers with the file's links; an edit is waiting until the
+  server orders the batch. The Share popover shows the stage, bytes sent of the total with a bar
+  while they go out, the changes the server hasn't confirmed while reconnecting, and when it last
+  confirmed everything; a tab whose changes have been on their way for a second shows a thin bar
+  and the same line on hover. The desktop app and the MCP server count what the connection writes
+  (a large change in 256 KiB pieces, `Sending` in `crates/collab-net/src/net.rs`, reported as
+  `Event::Upload`); the browser can't see what its socket has sent and shows waiting instead.
+  `collab.peers` reports it as `upload {stage, …}` and `confirmedAt`.
 - The browser build joins and publishes to a server (see *Built (the browser client)*); hosting
   needs the desktop app.
 
@@ -612,15 +685,19 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   `local`), so a local share is protected by 44 bits, not 128: a code is guessed over the network
   at the rate the host accepts connections, which makes 44 bits years of trying, but treat it as
   a secret for the local network, not for the internet. The invite link names the same session.
-  Whoever sees the code learns the host's address. The session has two secrets, so two codes:
-  the **edit code** and a **view-only code** (the same address and port, a 44-bit secret of its
-  own). The host welcomes whoever joins with the view secret as a viewer (`Access::View`): they
-  see every change and everyone's presence, the app makes the file read-only for them, and the
-  session refuses any batch they send anyway, as a server does for its view links. The Share
-  popover picks which code shows (Can edit / Can view, also before sharing starts, so the edit
-  code need never be on screen; `collab.share {access}`, whose `link` and `url` are the ones that
-  go with the code shown, so a view-only share never hands out the edit secret); picking one later changes
-  nothing for who already joined. There is no comment code on the local network. A host without an IPv4
+  Whoever sees the code learns the host's address. The session has three secrets, so three codes:
+  the **edit code**, a **view-only code** and a **comment code** (the same address and port, each
+  a 44-bit secret of its own, never one of the others). The host welcomes whoever joins with the
+  view secret as a viewer (`Access::View`): they see every change and everyone's presence, the
+  app makes the file read-only for them, and the session refuses any batch they send anyway, as a
+  server does for its view links. Whoever joins with the comment secret is welcomed as a
+  commenter (`Access::Comment`), as with a server's comment link: they see every change and
+  presence, get the "Can comment" badge and the comment tool, add, reply to, react to and resolve
+  comment threads, and the session refuses any batch that changes anything else. The Share
+  popover picks which code shows (Can edit / Can comment / Can view, also before sharing starts,
+  so the edit code need never be on screen; `collab.share {access}`, whose `link` and `url` are
+  the ones that go with the code shown, so a view-only or comment share never hands out the edit
+  secret); picking one later changes nothing for who already joined. A host without an IPv4
   address gets no codes and shares its links.
 - **In the browser** a code joins like a link (the page asks the server over its own WebSocket,
   then opens the session's); it shares online through the server in Preferences as the desktop
@@ -704,6 +781,13 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   in the desktop app and the browser alike. A file that isn't listed, or a server without a list,
   is `Refused` with the reason; an answer naming another file than the one asked about is taken
   for none.
+- **Publishing to the list.** With `team_publish` (only beside `team_files = "edit"`, never with
+  `open_publish`), `Admin publish` on an `OpenHosting` connection without the key answers
+  `AdminReply::Hosted` with an owner token and no expiry, and marks the file `team` in its
+  `meta.json`: it counts as shared for the list, its team link and admission until it is removed,
+  and the idle sweep skips it. `Hosting` then says `open: true` with `idle_secs: 0`, so apps publish
+  and share there as on an open server; no message changed. Without the setting the request is
+  refused as before.
 - **Revoking.** Revoking a link (`Admin revoke`) that leaves the file without a coded link revokes
   its team links too, in the same answer (`Handled::revoked` names every link revoked), so whoever
   joined with one is disconnected. Admission refuses a team link while the list is off, gives
@@ -753,7 +837,8 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   engine's link (which must be `Send`) holds only the session's number and its inbox.
 - Hosting stays desktop-only (a page can't listen on a socket); the Share popover in the browser
   says so and offers only joining, and `collab.peers` reports `canHost: false`.
-- **Mixed content.** A desktop-hosted session is plain `ws://`. Browsers block `ws://` from a page
+- **Mixed content.** A desktop-hosted session is plain `ws://`, or pinned `wss://`, which a browser
+  can't check (it refuses such a link and says to join from the desktop app). Browsers block `ws://` from a page
   loaded over `https://`, except to this machine (`127.0.0.1`, `[::1]`, `localhost`), so an https
   page refuses other hosts up front with a message instead of failing obscurely. To join from
   other machines, serve the web build over `http://` on a trusted network (locally:
@@ -783,7 +868,8 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   plain `ws://` endpoint at `/`, `figcraft://join?server=<ws(s)://host[:port][/path]>&file=…&token=…`
   for any endpoint (TLS, a path behind a proxy), or `ws(s)://…?file=…&token=…`. The desktop app,
   `figcraft-cli` and the browser all open `wss://`: natively through rustls (ring, Mozilla's root
-  certificates compiled in, plus any authority in the PEM file `FIGCRAFT_CA_FILE` names), always
+  certificates compiled in, the operating system's certificate store unless
+  `FIGCRAFT_NO_SYSTEM_ROOTS` is set, plus any authority in the PEM file `FIGCRAFT_CA_FILE` names), always
   verifying the certificate; the browser through its own WebSocket.
 - **Managing files.** A connection that opens with `Manage {key}` instead of `Hello` sends
   `Admin` requests: publish a document (its snapshot) as a new file, which returns an edit link
@@ -835,6 +921,12 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   unchanged library costs a few bytes) when it opens and every 30 seconds, and the answers arrive
   like other session events. The last library fetched stays in use while the server can't be
   reached.
+- **Update notices.** When a publish succeeds, the server looks at every open file whose document
+  enables a library whose link names the published file, and sends
+  `LibraryPublished {library, version}` (`library`: the id the document gives it) to the clients in
+  it whose hello announced `library-notices`. Such an app fetches that library at once in the
+  background, when it is one you added or checked and is older than `version`. Older clients are
+  sent nothing new, and against older servers the 30-second check finds the update as before.
 - **Usage.** Each fetch carries the asking file's name and its instances of each library component;
   the server keeps the latest report per file name (`usage.json`, rewritten only when it changes,
   capped) and answers `usage` with them. `library.usage` adds them up with the components' names.
@@ -848,7 +940,12 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   styles or variables sends `reportAssets` with how many of its layers use each (at most 250 of
   each kind, the most used first; none is a report too, so a file that stops using them stops
   counting); the server keeps the latest in the same `usage.json` entry and answers `assets` with
-  them. The variants are appended to the enums, so the older messages keep their bytes; an older server refuses the new
+  them. It sends `reportAssetActions` with its totals of inserted and detached styles and variables,
+  counted over the weeks as for components (`asset-actions.json`), and `assetActions` answers with
+  those weeks (`component` is the style's or variable's id). A variable mode the file sets on
+  its layers is counted among the variables in both reports, under `mode:` and the first 24 hex
+  digits of the SHA-256 of its collection's id and its own, joined by a newline (the library's
+  snapshot names it); servers keep it as they keep a variable. The variants are appended to the enums, so the older messages keep their bytes; an older server refuses the new
   requests, and the app ignores that.
 
 *Built* (the plugin directory; operating it: [`server.md`](server.md#plugin-directory), publishing and
@@ -940,10 +1037,13 @@ Decisions, as built:
   10 000, `max_log_changes`, default 1 000 000, and `max_log_bytes`, default 64 MiB, which a
   desktop host uses as they are and `figcraft-server` takes from its `max_log_mb`). If every batch
   after the client's sequence number is still in it, the welcome carries them (`CatchUp::Delta`);
-  otherwise the whole document (`CatchUp::Snapshot`), compressed for a client whose hello
-  announced `packed` (`CatchUp::Packed`, `message::pack` / `unpack`: deflate at its fastest level
-  on the hub's thread; a document's changes shrink about sevenfold, e.g. 397 KB to 53 KB for 4 040
-  layers). Older clients, and servers from before, keep the uncompressed snapshot.
+  otherwise the whole document: `CatchUp::DeltaSnapshot` for clients whose hello announced
+  `delta-snapshot` and `design-review` (Kahn `(parent, source)` topological order, exact
+  value-checked mirror deltas, deduplicated `VectorNetwork` table, cached per `seq` on the server
+  up to 16 MiB compressed; breaking `FieldDelta` additions bump the version/capability word),
+  `CatchUp::Packed` (`message::pack` / `unpack`: deflate at its fastest level on the hub's thread)
+  for older clients that announced `packed`, and uncompressed `CatchUp::Snapshot` for the oldest
+  clients.
 - **What happened to the batches in flight.** The server remembers per client the last batch id it
   processed and the latest refused ids (at most 1 024). Batches up to that id that the catch-up
   doesn't confirm were refused (the user is told); the others are sent again, in order, keeping
@@ -1006,13 +1106,16 @@ chooses to share on the network; the default is the invite link with a random to
   constant time (the hub's backend). It is in the invite link by design, so whoever holds the link
   can join until the session stops: share it like a password. It never travels in the WebSocket
   request (the path is `/`), so proxies don't log it; FigCraft never logs it (logs name addresses
-  and ports only), and errors about links never echo the link. Traffic is not encrypted (`ws://`):
-  on a shared network, others on the path could read presence and the token. Use a trusted LAN
-  or a VPN; TLS (`wss://`) comes from a reverse proxy in front of a `figcraft-server`.
+  and ports only), and errors about links never echo the link. A host reachable from other
+  machines serves pinned TLS (above). A share with a join code, and a host on this machine only,
+  are not encrypted (`ws://`): on a shared network, others on the path could read a code share's
+  presence and token, so use a trusted LAN or a VPN for those; TLS for a `figcraft-server` comes
+  from a reverse proxy in front of it.
 - **Limits.** At most 64 open sockets (joined or not) and the core's 256 people; a connection must
   finish the WebSocket handshake and say hello within 10 s, and one silent for 45 s is dropped
-  (clients ping every 15 s); client messages are at most 16 MiB (what the host sends keeps the
-  core's 64 MiB cap: a welcome carries the whole document); a client sending more than 100
+  (clients ping every 15 s; the desktop app doesn't count the host's silence while it is still
+  sending a change, which on a slow link can take longer, nor for up to 45 s after, #1382);
+  client messages are at most 16 MiB (what the host sends keeps the core's 64 MiB cap: a welcome carries the whole document); a client sending more than 100
   messages a second on average (bursts of 400) is disconnected, and so is one whose 1,024-message
   outgoing queue fills (it can't keep up); names are cut to 64 characters without control
   characters; presence numbers must be finite and selections are cut to 10,000 ids; signals are
@@ -1099,7 +1202,7 @@ chooses to share on the network; the default is the invite link with a random to
 
 ## Binary and deferred images (native extension, 2026-10-20)
 
-An echoed `X-FigCraft-Assets: figcraft.assets.v1` header
+An echoed `X-FigCraft-Assets: figcraft.assets.v2` header
 enables binary image uploads and deferred image downloads on native connections. The browser
 currently keeps the complete legacy document. An older client or server also keeps the legacy
 base64 image entries on the same connection; there is no edit replay during negotiation.
@@ -1196,15 +1299,35 @@ entries are removed, never documents or server storage. A connected session can 
 again (in-flight responses can repopulate the cache); offline/history data is not a durable backup.
 Clearing also invalidates rendered generations and discards stale queued cache reads.
 
+#### Current on-demand image model integration (2026-12-09)
+
+Resource descriptors are metadata for ImageLoader-backed ImageData entries. Local lazy sources
+can stay process-local until a negotiated transport or persistence boundary needs their bytes;
+that source handle is omitted from wire messages. Branch and branch-version diffs follow the
+same negotiation, upload validation, derived scope and resource lookup as main-document diffs.
+Cold source reads run through two hub reader workers with a 32-entry queue. A full queue returns
+an explicit busy response, retried after 250 ms inside the existing deferred-edit deadline.
+
+The v2 experimental header accounts for message variants added to current main since the v1
+prototype. Unsupported peers use the ordinary inline representation. Resource peers use a
+manifest change snapshot; other peers retain main's direct snapshot capability. The document's
+ImageData::MAX_BYTES limit (256 MiB) still applies independently of the 512 MiB wire/cache safety
+ceiling. Queue, receive, archive and decoding budgets are unchanged.
+
+
 ## Progressive display previews (native extension)
 
-An echoed `X-FigCraft-Previews: figcraft.previews.v1` header on a resource connection enables
+An echoed `X-FigCraft-Previews: figcraft.previews.v2` header on a resource connection enables
 batched requests for disposable display-sized PNGs. No chunk/transfer header is required.
 The host validates file membership and size buckets, generates previews with bounded workers
 outside the hub (disk-cache reads of sources and originals too), and retains a bounded memory cache. Guests validate outstanding requests,
-PNG dimensions and byte budgets before caching a response. Clearing the image cache also
+full PNG decodability, dimensions and byte budgets before caching a response. Clearing the image cache also
 clears preview buffers; already in-flight replies can populate them again.
 
 Deferred canvas images use resolution levels; local resident images keep main's display-copy
 optimization. Zoom can request sharper previews or exact originals. Previews never become file
 assets or undo data: save/export still obtain original bytes. See [image-previews](image-previews.md).
+
+Cold archive-backed originals are resolved by the same bounded readers as cached sources.
+GIF and video media fall back to originals to retain playback; opacity probes do not fetch
+a cold original, and an original already in memory supersedes any decoded preview.

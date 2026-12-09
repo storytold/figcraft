@@ -1,6 +1,6 @@
 # Display-sized network images
 
-The native handshake does not negotiate chunk transport. It optionally echoes `X-FigCraft-Previews: figcraft.previews.v1`, only together
+The native handshake does not negotiate chunk transport. It optionally echoes `X-FigCraft-Previews: figcraft.previews.v2`, only together
 with the binary-assets extension. Existing protocol enum variants keep their wire indexes;
 `FetchPreview`, `FetchPreviews` and `Preview` are appended. Older clients/servers retain the original-image path.
 
@@ -10,7 +10,7 @@ file before serving even a cached derivative. A global two-worker pool generates
 alpha outside the collaboration hub thread. Work is deduplicated, capped at 32 distinct pending
 jobs, 32 recipients per job and 64 MiB of queued encoded sources (one oversized source alone).
 Decoding is bounded to 128 MiB per job. A busy/unsupported preview falls back to the original path.
-A source or original that isn't resident in the replica is read from the disk cache by two
+A source or original that isn't resident is read from its retained ImageLoader (including archive-backed and branch-only images), or from the disk cache, by two
 reader threads behind a 32-entry queue, never on the hub thread; past that, the request is
 answered busy and the guest asks for an original again 250 ms later (an edit waiting for it
 keeps waiting, within its 30-second deadline). While a preview is pending, a canvas that already holds the original in memory
@@ -41,3 +41,9 @@ Canvas animation detection only inspects already resident originals. It does not
 image merely to discover whether it is a GIF while an overview requests a static preview.
 Resident local images retain the main branch's canvas display-copy sizing. Cache clearing
 releases preview buffers while keeping outstanding requests matched until their replies arrive.
+
+The port uses main’s private ImageData sources and keeps its local resampling and source-size
+logic. Optional opacity checks do not request cold originals. Ready originals take precedence
+even after a proxy has been decoded, so filters run before main’s original resampling. GIF and
+video requests use the original path to retain animation. The v2 preview header follows the
+current main message layout; it does not add transport chunking.

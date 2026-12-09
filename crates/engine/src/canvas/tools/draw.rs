@@ -1,7 +1,8 @@
 use super::handles::SNAP_PX;
 use super::pen::take_enclosed;
 use super::{
-    Affine, Cursor, Gesture, Node, NodeId, NodeKind, Point, PointerEvent, Rect, Result, Session, StrokeCap, Targets, ToolId, Vec2, frame_at, textedit,
+    Affine, Cursor, Gesture, Node, NodeId, NodeKind, Point, PointerEvent, Rect, Result, Session, StrokeCap, Targets, ToolId, Vec2, frame_at,
+    pencil_add, textedit,
 };
 
 impl Session {
@@ -19,7 +20,8 @@ impl Session {
             }
             _ => frame_at(&doc, page, ev.p(), &[]).unwrap_or(page),
         };
-        let targets = Targets::gather(&doc, page, &[]);
+        // What the new layer will sit among: its parent frame's edges, layout grids and layers.
+        let targets = Targets::gather_inside(&doc, page, parent, &[]);
         self.begin_interaction(self.tool.tool.label())?;
         self.tool.gesture = Gesture::Draw { start: ev.p(), id: None, parent, targets };
         Ok(())
@@ -29,7 +31,10 @@ impl Session {
         let tool = self.tool.tool;
         let mut p = ev.p();
         let mut guides = Vec::new();
-        let pixel = self.ds().map(|d| d.view.snap_pixel).unwrap_or(true);
+        // Frames and sections land on whole pixels whatever the setting, also where a layer they
+        // snap to doesn't (see `snap::always_on_pixels`).
+        let board = matches!(tool, ToolId::Frame | ToolId::Section);
+        let pixel = board || self.ds().map(|d| d.view.snap_pixel).unwrap_or(true);
         // The pixel grid first: snapping to layers comes after, so it wins on the axes it snaps.
         if pixel {
             p = Point::new(p.x.round(), p.y.round());
@@ -39,6 +44,9 @@ impl Session {
             p.x += dx;
             p.y += dy;
             guides = g;
+        }
+        if board {
+            p = Point::new(p.x.round(), p.y.round());
         }
         let mut created = id;
         let page = self.page()?;
@@ -99,9 +107,14 @@ impl Session {
                 n.transform = pw.inverse() * Affine::translate((r.x0, r.y0));
             }
             doc.insert(n, parent, None)?;
+            if board {
+                crate::snap::settle_on_pixels(doc, nid)?;
+            }
             if let Some(d) = &defaults {
                 // Best effort: a default the shape can't take leaves it as drawn.
-                let _ = crate::cmd::edit::apply_copied_props("edit.setDefaultProperties", doc, nid, d);
+                if let Err(e) = crate::cmd::edit::apply_copied_props("edit.setDefaultProperties", doc, nid, d) {
+                    log::warn!("default properties not applied to a new shape: {e}");
+                }
             }
             *sel = vec![nid];
             created = Some(nid);
@@ -113,12 +126,30 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn up(&mut self, ev: &PointerEvent) -> Result<()> {
-        // Alt went down or up since the last move: the drop is a copy or a move as the release has it.
-        if matches!(&self.tool.gesture, Gesture::Move { moved: true, duplicate, .. } if *duplicate != ev.alt) {
+    /// A mind map node's drag shows the node where it is let go, which may be past the last move:
+    /// whether it leaves its map is read from there.
+    fn mind_drag_to_release(&mut self, ev: &PointerEvent) -> Result<()> {
+        if let Gesture::Move { ids, moved: true, duplicate: false, .. } = &self.tool.gesture
+            && self.mind_dragged(ids).is_some()
+        {
             self.drag(ev)?;
         }
+        Ok(())
+    }
+
+    pub(super) fn up(&mut self, ev: &PointerEvent) -> Result<()> {
+        // Alt or Space went down or up since the last move: the drop is a copy or a move, into the
+        // frame under the pointer or not, as the release has it.
+        if matches!(&self.tool.gesture, Gesture::Move { moved: true, duplicate, keep_parent, .. } if *duplicate != ev.alt || *keep_parent != ev.space)
+        {
+            self.drag(ev)?;
+        } else {
+            self.mind_drag_to_release(ev)?;
+        }
+        // A mind map node's drag lands on its own; nothing is left to release then.
         let g = std::mem::take(&mut self.tool.gesture);
+        let g = self.mind_release(g, ev.p())?;
+        self.table_release(ev);
         self.tool.overlay.marquee = None;
         self.tool.overlay.guides.clear();
         self.tool.overlay.scale = None;
@@ -130,10 +161,11 @@ impl Session {
         self.tool.overlay.stamp_target = None;
         let drop_target = self.tool.overlay.drop_target.take();
         match g {
-            Gesture::Move { ids, moved, duplicate, start, deselect, keep, .. } => {
+            Gesture::Move { ids, moved, duplicate, start, deselect, keep, keep_parent, .. } => {
                 if moved {
                     // A free move lands in the frame under the pointer (or the page) where it was
-                    // dropped; layers in an auto layout frame already sit in their slot.
+                    // dropped; layers in an auto layout frame already sit in their slot. With Space
+                    // held at the release, every layer keeps its parent.
                     let page = self.page()?;
                     let sel = self.selection();
                     let sources = if duplicate { ids.clone() } else { Vec::new() };
@@ -143,7 +175,7 @@ impl Session {
                         moving.iter().any(|m| doc.node(*m).and_then(|n| n.parent).and_then(|p| doc.node(p)).is_some_and(|p| p.layout.is_some()));
                     let target = drop_target.unwrap_or(page);
                     let current = moving.first().and_then(|m| doc.node(*m)).and_then(|n| n.parent);
-                    if !in_al && current != Some(target) {
+                    if !in_al && !keep_parent && current != Some(target) {
                         let ds = self.ds_mut()?;
                         let before = ds.doc.clone();
                         let d = ds.doc_mut();
@@ -155,6 +187,11 @@ impl Session {
                             }
                             // A layer can't go into itself; it stays where it is.
                             let _ = d.reparent(*m, target, None);
+                            // Frames, sections and components land on whole pixels of the frame
+                            // they are dropped into too.
+                            if d.node(*m).is_some_and(crate::snap::always_on_pixels) {
+                                crate::snap::settle_on_pixels(d, *m)?;
+                            }
                         }
                         crate::normalize(ds.doc_mut(), &before);
                     }
@@ -176,10 +213,11 @@ impl Session {
                         let sel = self.selection().into_iter().filter(|x| *x != d).collect();
                         self.set_selection(sel);
                     } else if let Some(k) = keep {
-                        // A click (not a drag) on one layer of a multi-selection selects just it.
+                        // A click (not a drag) on one layer of a multi-selection, or on a layer
+                        // inside a selected one, selects just it.
                         let doc = self.doc()?.clone();
                         let sel = self.selection();
-                        if sel.len() > 1 && (sel.contains(&k) || sel.iter().any(|s| doc.is_ancestor(*s, k))) {
+                        if sel.as_slice() != [k] && (sel.contains(&k) || sel.iter().any(|s| doc.is_ancestor(*s, k))) {
                             self.set_selection(vec![k]);
                         }
                     }
@@ -235,27 +273,38 @@ impl Session {
                     self.tool.tool = t;
                 }
             }
-            Gesture::Pencil { mut points, mut pressure } => {
-                self.tool.overlay.pen.clear();
-                self.tool.overlay.pen_color = None;
-                // The stroke ends where the button came up, even without a move to get there.
-                if points.last().is_none_or(|l| (*l - ev.p()).hypot() > 0.5 / ev.zoom.max(1e-6)) {
-                    points.push(ev.p());
-                    pressure.push(ev.pressure);
-                }
-                self.pencil_finish(&points, &pressure)?;
-            }
+            Gesture::Pencil { points, pressure } => self.pencil_up(ev, points, pressure)?,
             Gesture::Connect { from, start } => self.connect_up(ev, from, start)?,
+            Gesture::Tape { start, preview, doc } => self.tape_up(ev, start, preview, doc)?,
             Gesture::Erase { .. } => self.erase_up()?,
+            Gesture::InkLasso { points } => self.ink_lasso_up(ev, points)?,
             Gesture::Reattach { id, from, start } => self.reattach_up(ev, id, from, start)?,
             Gesture::Reshape { id, portion, start } => self.reshape_up(ev, id, portion, start)?,
+            Gesture::TableBorder(b, start) => self.table_border_up(ev, b, start)?,
             Gesture::TextSelect { .. } | Gesture::TextBox { .. } | Gesture::Marquee { .. } | Gesture::None => {}
             Gesture::PenDrag { .. } | Gesture::ShapeBuild { .. } | Gesture::Origin => {}
             Gesture::Vector(_) => self.commit_interaction()?,
+            Gesture::CommentArea { start } => self.comment_area_up(ev, start),
         }
         if let Ok(ds) = self.ds_mut() {
             ds.revision += 1;
         }
         Ok(())
+    }
+
+    /// A Pencil, Marker or Highlighter stroke let go: made as drawn, or as the clean shape a
+    /// marker or highlighter stroke held still became (#2641).
+    fn pencil_up(&mut self, ev: &PointerEvent, mut points: Vec<Point>, mut pressure: Vec<Option<f32>>) -> Result<()> {
+        self.tool.overlay.pen.clear();
+        self.tool.overlay.pen_breaks.clear();
+        self.tool.overlay.pen_color = None;
+        self.tool.highlighter_preview = None;
+        let held = std::mem::take(&mut self.tool.ink_hold).shape.filter(|_| matches!(self.tool.tool, ToolId::Marker | ToolId::Highlighter));
+        if let Some(shape) = held {
+            return self.ink_finish(&shape.to_svg());
+        }
+        // The stroke ends where the button came up, even without a move to get there.
+        pencil_add(&mut points, &mut pressure, ev);
+        self.pencil_finish(&points, &pressure, ev.zoom)
     }
 }

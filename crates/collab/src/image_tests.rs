@@ -73,7 +73,7 @@ fn an_image_that_hashes_to_its_key_applies() {
     apply_doc(&mut doc, &put(&sha256_hex(bytes), 2, 1, bytes)).expect("an honest image must apply unchanged");
     let img = doc.images.get(&sha256_hex(bytes)).expect("the image is stored");
     assert_eq!((img.width, img.height), (2, 1));
-    assert_eq!(img.bytes.as_slice(), bytes);
+    assert_eq!(img.bytes().as_deref().map(Vec::as_slice), Some(bytes));
 }
 
 #[test]
@@ -158,7 +158,7 @@ fn an_image_cannot_be_replaced_under_its_key() {
     let mut doc = Document::new("t");
     apply_doc(&mut doc, &put("img1", 2, 1, b"the first bytes")).unwrap();
     assert!(apply_doc(&mut doc, &put("img1", 2, 1, b"other bytes")).is_err(), "replaced under the same key");
-    assert_eq!(doc.images.get("img1").map(|i| i.bytes.as_slice()), Some(b"the first bytes".as_slice()));
+    assert_eq!(doc.images.get("img1").and_then(|i| i.bytes()).as_deref().map(Vec::as_slice), Some(b"the first bytes".as_slice()));
     apply_doc(&mut doc, &put("img1", 2, 1, b"the first bytes")).expect("the same image again is fine (undo, redo)");
 }
 
@@ -169,7 +169,7 @@ fn a_snapshot_holding_an_image_the_checks_refuse_still_opens_without_it() {
     let mut snapshot = crate::Replica::new(crate::sim_tests::base()).snapshot().unwrap();
     let (key, bytes) = forged();
     snapshot.push(put(&key, 2, 1, bytes));
-    let r = crate::Replica::from_snapshot(&snapshot).expect("the snapshot opens");
+    let r = crate::Replica::from_snapshot(snapshot).expect("the snapshot opens");
     assert!(!r.document().images.contains_key(&key));
 }
 
@@ -210,7 +210,11 @@ fn a_restart_replays_past_a_logged_image_replacement() {
         r.replay(j).expect("the log replays");
     }
     assert_eq!(r.seq(), 3, "every batch counts");
-    assert_eq!(r.document().images.get("img1").map(|i| i.bytes.as_slice()), Some(b"the first bytes".as_slice()), "the replacement is left out");
+    assert_eq!(
+        r.document().images.get("img1").and_then(|i| i.bytes()).as_deref().map(Vec::as_slice),
+        Some(b"the first bytes".as_slice()),
+        "the replacement is left out"
+    );
     assert!(r.document().images.contains_key(&sha256_hex(good)), "the edit after it is kept");
 }
 
@@ -233,7 +237,7 @@ fn an_image_in_use_cannot_be_removed() {
     let remove = Change::Remove { entry: Entry::Image("img1".into()) };
     assert!(apply_doc(&mut doc, &remove).is_err(), "removed while a layer shows it");
     assert!(apply_doc(&mut doc, &put("img1", 2, 1, b"other bytes")).is_err());
-    assert_eq!(doc.images.get("img1").map(|i| i.bytes.as_slice()), Some(b"the first bytes".as_slice()));
+    assert_eq!(doc.images.get("img1").and_then(|i| i.bytes()).as_deref().map(Vec::as_slice), Some(b"the first bytes".as_slice()));
 }
 
 /// A batch that first stops using an image, then removes it (the order a diff makes), applies.
@@ -254,13 +258,14 @@ fn a_snapshot_with_a_broken_layer_change_still_fails_to_open() {
     // A property of a layer that isn't there: an error when applied (unlike deleting it).
     let missing = figcraft_doc::NodeId(u64::MAX);
     snapshot.push(Change::Set { id: missing, prop: crate::change::Prop::Name, value: Json(json!("x")) });
-    assert!(crate::Replica::from_snapshot(&snapshot).is_err());
+    assert!(crate::Replica::from_snapshot(snapshot).is_err());
 }
 
 #[test]
 fn review_manifest_images_obey_a_smaller_caller_budget() {
     let bytes = std::sync::Arc::new(vec![7; 1024]);
     let manifest = crate::change::ImageChange {
+        source: None,
         key: "budget".into(),
         width: 1,
         height: 1,
@@ -268,8 +273,69 @@ fn review_manifest_images_obey_a_smaller_caller_budget() {
         bytes: Some(figcraft_assets::Blob(bytes)),
     };
     for bytes in [manifest.bytes.clone(), None] {
-        let value = Json(serde_json::to_value(crate::change::ImageChange { bytes, ..manifest.clone() }).unwrap());
+        let value = Json(serde_json::to_value(crate::change::ImageChange { source: None, bytes, ..manifest.clone() }).unwrap());
         assert!(image_within("budget", &value, 1023).is_err());
         assert!(image_within("budget", &value, 1024).is_ok());
     }
+}
+
+#[test]
+fn a_lazy_archive_snapshot_keeps_its_loader_without_reading_originals() {
+    use figcraft_doc::{ImageData, ImageLoader};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    #[derive(Debug)]
+    struct Store {
+        calls: Arc<AtomicUsize>,
+        bytes: Arc<Vec<u8>>,
+    }
+    impl ImageLoader for Store {
+        fn store_id(&self) -> u64 {
+            71
+        }
+        fn load(&self, _: &str) -> Option<Arc<Vec<u8>>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Some(self.bytes.clone())
+        }
+        fn stream_to(&self, _: &str, out: &mut dyn std::io::Write) -> std::io::Result<bool> {
+            out.write_all(&self.bytes)?;
+            Ok(true)
+        }
+    }
+    let bytes = Arc::new(b"synthetic lazy original".to_vec());
+    let reference = figcraft_assets::AssetRef::of_arc(&bytes);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut doc = Document::new("Synthetic lazy snapshot");
+    doc.images.insert(
+        reference.sha256.clone(),
+        ImageData::lazy(reference.sha256.clone(), reference.len, 1, 1, Arc::new(Store { calls: calls.clone(), bytes: bytes.clone() })),
+    );
+    let replica = crate::Replica::new(doc);
+    let snapshot = replica.snapshot().unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "metadata and a shared snapshot must not read the archive");
+    let change = snapshot.iter().find_map(|change| if let Change::Image(image) = change { Some(image) } else { None }).unwrap();
+    assert!(change.bytes.is_none());
+    assert!(change.source.as_ref().unwrap().is_lazy());
+    assert_eq!(change.data().unwrap().bytes().unwrap(), bytes);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let server = crate::Server::new(replica.document().clone(), "synthetic", crate::Limits::default());
+    let bytes = serde_json::to_vec(&server.state().unwrap()).unwrap();
+    drop(server);
+    let state: crate::server::SessionState = serde_json::from_slice(&bytes).unwrap();
+    let restored = crate::Server::restore(state, "synthetic", crate::Limits::default()).unwrap();
+    assert_eq!(restored.document().images[&reference.sha256].bytes().unwrap().as_slice(), b"synthetic lazy original");
+    let legacy_calls = Arc::new(AtomicUsize::new(0));
+    let legacy_bytes = Arc::new(b"synthetic legacy-key original".to_vec());
+    let legacy = ImageData::lazy(
+        "legacy-fnv-key".into(),
+        legacy_bytes.len() as u64,
+        1,
+        1,
+        Arc::new(Store { calls: legacy_calls.clone(), bytes: legacy_bytes }),
+    );
+    let first = legacy.reference();
+    assert_eq!(legacy.clone().reference(), first);
+    assert_eq!(legacy_calls.load(Ordering::SeqCst), 1, "cloned legacy-key handles share their immutable digest without repeated disk IO");
 }

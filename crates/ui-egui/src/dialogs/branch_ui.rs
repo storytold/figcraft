@@ -98,7 +98,7 @@ enum Action {
 }
 
 /// The top-level frame (a page's child) `id` is in, or `id` itself.
-fn frame_of(doc: &Document, id: NodeId) -> Option<NodeId> {
+pub(crate) fn frame_of(doc: &Document, id: NodeId) -> Option<NodeId> {
     let mut cur = id;
     for _ in 0..10_000 {
         let parent = doc.node(cur)?.parent?;

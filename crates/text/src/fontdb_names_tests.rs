@@ -145,3 +145,67 @@ fn a_family_per_weight_offers_its_italics_too() {
     db.add(face("Synthetic Slab Semi Light", "Italic", 350, true));
     assert_eq!(listed(&mut db), want(&[("Semi Light", 350), ("Semi Light Italic", 350), ("Regular", 400)]));
 }
+
+#[test]
+fn a_well_known_family_that_isnt_installed_draws_with_a_close_stand_in_in_its_style() {
+    // #1237: the default face (the first of Inter, Helvetica…, in Regular) stood in for every
+    // missing family, so code set in Menlo came out proportional and SF Pro Bold came out regular.
+    let Some(f) = CRAFT_FONTS.first() else { return };
+    let face = |family: &str, style: &str| Face::from_bytes(FontBytes::Static(f.bytes), 0, Some(family), Some(style)).unwrap();
+    let mut db = FontDb::default();
+    let inter = db.add(face("Inter", "Regular"));
+    let inter_bold = db.add(face("Inter", "Bold"));
+    let roboto = db.add(face("Roboto", "Regular"));
+    let consolas = db.add(face("Consolas", "Regular"));
+    assert!(Arc::ptr_eq(&db.find_or_stand_in("Menlo", "Regular").unwrap(), &consolas), "a code font for a code font");
+    assert!(Arc::ptr_eq(&db.find_or_stand_in("Google Sans", "Regular").unwrap(), &roboto), "ahead of the default");
+    assert!(Arc::ptr_eq(&db.find_or_stand_in("SF Pro Display", "Bold").unwrap(), &inter_bold), "the style asked for");
+    assert!(Arc::ptr_eq(&db.find_or_stand_in("Synthetic Unknown", "Bold").unwrap(), &inter), "others keep the default");
+    // The stand-in only draws: the family itself is still missing.
+    assert!(!db.has_family("Menlo") && !db.has_family("Google Sans"));
+}
+
+#[test]
+fn a_missing_family_names_the_family_that_stands_in_for_it() {
+    // Synthetic faces under the stand-ins' names: only the names matter here.
+    let bytes: &'static [u8] = Box::leak(super::fallback_tests::synthetic_font_with_advance("Synthetic Stand-in", 500).into_boxed_slice());
+    let face = |family: &str, style: &str| Face::from_bytes(FontBytes::Static(bytes), 0, Some(family), Some(style)).unwrap();
+    let mut db = FontDb::default();
+    assert_eq!(db.stand_in_family("SF Pro", "Regular"), None, "no font at all");
+    db.add(face("Pretendard", "Regular"));
+    assert_eq!(db.stand_in_family("SF Pro", "Regular").as_deref(), Some("Pretendard"));
+    db.add(face("Inter", "Regular"));
+    db.add(face("Inter", "Bold"));
+    db.add(face("Consolas", "Regular"));
+    assert_eq!(db.stand_in_family("SF Pro", "Regular").as_deref(), Some("Inter"), "the first one installed");
+    assert_eq!(db.stand_in_family("SF Pro Display", "Bold").as_deref(), Some("Inter"));
+    assert_eq!(db.stand_in_family("Menlo", "Regular").as_deref(), Some("Consolas"));
+    assert_eq!(db.stand_in_family("Synthetic Unknown", "Regular").as_deref(), Some("Inter"), "others: the default face");
+    // A weight installed as a family of its own stands in for that weight only: Google Sans
+    // Medium draws in Roboto Medium, its other styles in Inter, as the text draws them.
+    let medium = db.add(face("Roboto Medium", "Regular"));
+    assert!(Arc::ptr_eq(&db.find_or_stand_in("Google Sans", "Medium").unwrap(), &medium));
+    assert_eq!(db.stand_in_family("Google Sans", "Medium").as_deref(), Some("Roboto Medium"));
+    assert_eq!(db.stand_in_family("Google Sans", "Regular").as_deref(), Some("Inter"));
+    // A text whose style is empty draws in the face nearest Regular, not in the Medium family.
+    assert_eq!(db.stand_in_family("Google Sans", "").as_deref(), Some("Inter"));
+}
+
+#[test]
+fn a_missing_cjk_family_draws_with_an_installed_one_of_its_language() {
+    // #1223: Noto Sans SC missing drew Latin in the default face and each ideograph from the first
+    // fallback with it, a Japanese design before a Chinese one.
+    let Some(f) = CRAFT_FONTS.first() else { return };
+    let face = |family: &str| Face::from_bytes(FontBytes::Static(f.bytes), 0, Some(family), Some("Regular")).unwrap();
+    let mut db = FontDb::default();
+    let inter = db.add(face("Inter"));
+    let hiragino = db.add(face("Hiragino Sans"));
+    let pingfang_sc = db.add(face("PingFang SC"));
+    let pingfang_tc = db.add(face("PingFang TC"));
+    assert!(Arc::ptr_eq(&db.find_or_stand_in("Noto Sans SC", "Regular").unwrap(), &pingfang_sc));
+    assert!(Arc::ptr_eq(&db.find_or_stand_in("Source Han Sans TW", "Regular").unwrap(), &pingfang_tc));
+    assert!(Arc::ptr_eq(&db.find_or_stand_in("Noto Sans JP", "Regular").unwrap(), &hiragino));
+    // No installed family of its language: the default, as before.
+    assert!(Arc::ptr_eq(&db.find_or_stand_in("Noto Sans KR", "Regular").unwrap(), &inter));
+    assert!(!db.has_family("Noto Sans SC"));
+}

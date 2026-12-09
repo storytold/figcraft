@@ -89,14 +89,12 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     };
     match whole_file.as_str() {
         "fig" => return export_fig(s, p),
+        "jam" => return export_jam(s, p),
         "penpot" => return export_penpot(s, p),
         _ => {}
     }
     let doc = s.doc()?;
-    let mut ids = export_targets(cmd, s, p)?;
-    if ids.is_empty() {
-        ids = doc.get(s.page()?)?.children.clone();
-    }
+    let ids = export_ids(s, p)?;
     let mut setting = export_setting(cmd, ExportSetting::default(), p)?;
     if string(p, "format").is_none()
         && let Some(f) = string(p, "path").and_then(|pp| ExportFormat::from_ext(&ext(&pp)))
@@ -135,6 +133,29 @@ pub(super) fn export_fig(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => Ok(json!({"format": "fig", "data": base64::engine::general_purpose::STANDARD.encode(&bytes), "warnings": warnings})),
     }
+}
+
+/// A board as a FigJam `.jam` file (experimental, as `.fig`), with the warnings about what was
+/// left out or written as plain layers. A design file is refused.
+fn export_jam(s: &mut Session, p: &Value) -> Result<Value> {
+    let doc = s.doc()?;
+    if !crate::board::is_board(doc) {
+        return Err(EngineError::Disabled("file.export".into(), "only a board exports as .jam: export a design file as .fig".into()));
+    }
+    let (bytes, warnings) = jam_bytes(doc)?;
+    match string(p, "path") {
+        Some(path) => {
+            write(&path, &bytes)?;
+            Ok(json!({"path": path, "bytes": bytes.len(), "format": "jam", "warnings": warnings}))
+        }
+        None => Ok(json!({"format": "jam", "data": base64::engine::general_purpose::STANDARD.encode(&bytes), "warnings": warnings})),
+    }
+}
+
+/// Board `doc` as a `.jam` file (with a thumbnail) and the warnings about what was left out or
+/// written as plain layers; a design file is refused.
+pub fn jam_bytes(doc: &Document) -> Result<(Vec<u8>, Vec<String>)> {
+    figcraft_format::fig::export_jam(doc, thumbnail(doc).as_deref()).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 fn export_penpot(s: &mut Session, p: &Value) -> Result<Value> {
@@ -216,11 +237,12 @@ fn quality_param(cmd: &str, p: &Value) -> Result<Option<u8>> {
 
 /// Whether `p` sets any PDF print option.
 fn has_print_param(p: &Value) -> bool {
-    ["bleed", "cropMarks", "bleedMarks", "cmyk"].iter().any(|k| get(p, k).is_some_and(|v| !v.is_null()))
+    ["bleed", "cropMarks", "bleedMarks", "cmyk", "outputIntent"].iter().any(|k| get(p, k).is_some_and(|v| !v.is_null()))
 }
 
 /// `base` with the PDF print options `p` sets: `bleed` (points, or a length like "3mm" or
-/// "0.125in"), `cropMarks`, `bleedMarks`, `cmyk`.
+/// "0.125in"), `cropMarks`, `bleedMarks`, `cmyk`, `outputIntent` (CMYK with its profile as the
+/// output intent: turns `cmyk` on; `cmyk: false` turns it off, and the two together are refused).
 pub(in crate::cmd) fn print_param(cmd: &str, p: &Value, mut base: PrintSettings) -> Result<PrintSettings> {
     match get(p, "bleed") {
         None | Some(Value::Null) => {}
@@ -234,11 +256,20 @@ pub(in crate::cmd) fn print_param(cmd: &str, p: &Value, mut base: PrintSettings)
                 .ok_or_else(|| bad(cmd, "bleed: points, or a length like \"3mm\" or \"0.125in\" (up to 144 pt, 2 in)"))?;
         }
     }
-    for (key, slot) in [("cropMarks", &mut base.crop_marks), ("bleedMarks", &mut base.bleed_marks), ("cmyk", &mut base.cmyk)] {
-        match get(p, key) {
-            None | Some(Value::Null) => {}
-            Some(v) => *slot = bool_of(v).ok_or_else(|| bad(cmd, format!("{key}: true or false")))?,
+    let flag = |key: &str| match get(p, key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => bool_of(v).map(Some).ok_or_else(|| bad(cmd, format!("{key}: true or false"))),
+    };
+    for (key, slot) in [("cropMarks", &mut base.crop_marks), ("bleedMarks", &mut base.bleed_marks)] {
+        if let Some(on) = flag(key)? {
+            *slot = on;
         }
+    }
+    match (flag("cmyk")?, flag("outputIntent")?) {
+        (Some(false), Some(true)) => return Err(bad(cmd, "outputIntent: needs cmyk (CMYK colour)")),
+        (cmyk, Some(intent)) => (base.cmyk, base.output_intent) = (cmyk.unwrap_or(base.cmyk) || intent, intent),
+        (Some(cmyk), None) => (base.cmyk, base.output_intent) = (cmyk, cmyk && base.output_intent),
+        (None, None) => {}
     }
     Ok(base)
 }
@@ -334,6 +365,16 @@ pub fn exportable_layers(doc: &Document, page: NodeId) -> Vec<NodeId> {
 
 /// Named layers (`ids` / `id`), checked like other commands; empty when none are named, so the
 /// caller can fall back to its default instead of silently dropping a bad id.
+/// The layers an export of `p` draws: its `ids`, else the selection, else the page's top-level
+/// layers (`file.export`, and the window's `ui.render`).
+pub fn export_ids(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
+    let ids = export_targets("file.export", s, p)?;
+    if !ids.is_empty() {
+        return Ok(ids);
+    }
+    Ok(s.doc()?.get(s.page()?)?.children.clone())
+}
+
 fn export_targets(cmd: &str, s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     let named = match get(p, "ids") {
         Some(Value::Array(a)) if !a.is_empty() => true,
@@ -341,6 +382,25 @@ fn export_targets(cmd: &str, s: &Session, p: &Value) -> Result<Vec<NodeId>> {
         Some(_) => true,
     };
     if named { req_targets(cmd, s, p) } else { Ok(targets(s, p)) }
+}
+
+/// Write `bytes` as `name` into `dir`, keep it for the zip, or put it in `f` as base64 `data`.
+fn deliver<'a>(dir: Option<&str>, zip: bool, members: &mut Vec<(&'a str, Vec<u8>)>, name: &'a str, bytes: Vec<u8>, f: &mut Value) -> Result<()> {
+    match dir {
+        Some(d) => {
+            let path = std::path::Path::new(d).join(name);
+            // A layer name with slashes (or a layout) exports into folders.
+            if let Some(parent) = path.parent() {
+                let _ = crate::file_access::create_dir_all(parent);
+            }
+            let path = path.to_string_lossy().to_string();
+            write(&path, &bytes)?;
+            f["path"] = json!(path);
+        }
+        None if zip => add_member(members, name, bytes, MAX_ZIP_BYTES)?,
+        None => f["data"] = json!(base64::engine::general_purpose::STANDARD.encode(&bytes)),
+    }
+    Ok(())
 }
 
 pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
@@ -351,7 +411,15 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.is_empty() {
         ids = if assets { vec![s.page()?] } else { exportable_layers(doc, s.page()?) };
     }
-    let jobs = if assets { crate::devinspect::asset_jobs(doc, &ids) } else { export_jobs(doc, &ids) };
+    let layout = super::app_layout::layout_param(cmd, p)?;
+    if assets && layout.is_some() {
+        return Err(bad(cmd, "assets and layout don't go together: pick the layers to export with ids"));
+    }
+    let (jobs, extra) = match layout {
+        Some(l) => super::app_layout::layout_jobs(doc, &ids, l, MAX_EXPORT_FILES),
+        None if assets => (crate::devinspect::asset_jobs(doc, &ids), Vec::new()),
+        None => (export_jobs(doc, &ids), Vec::new()),
+    };
     if jobs.is_empty() {
         return Err(EngineError::Disabled(cmd.into(), "no export settings (add one with export.add)".into()));
     }
@@ -379,20 +447,13 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
         if setting.format == ExportFormat::VectorDrawable {
             f["warnings"] = json!(warnings);
         }
-        match &dir {
-            Some(d) => {
-                let path = std::path::Path::new(d).join(&job.file);
-                // A layer name with slashes exports into folders.
-                if let Some(parent) = path.parent() {
-                    let _ = crate::file_access::create_dir_all(parent);
-                }
-                let path = path.to_string_lossy().to_string();
-                write(&path, &bytes)?;
-                f["path"] = json!(path);
-            }
-            None if zip => add_member(&mut members, job.file.as_str(), bytes, MAX_ZIP_BYTES)?,
-            None => f["data"] = json!(base64::engine::general_purpose::STANDARD.encode(&bytes)),
-        }
+        deliver(dir.as_deref(), zip, &mut members, &job.file, bytes, &mut f)?;
+        files.push(f);
+    }
+    // Files a layout adds beside the images (an iOS image set's Contents.json).
+    for (name, bytes) in &extra {
+        let mut f = json!({"name": name, "bytes": bytes.len()});
+        deliver(dir.as_deref(), zip, &mut members, name, bytes.clone(), &mut f)?;
         files.push(f);
     }
     let with_settings: std::collections::BTreeSet<NodeId> = jobs.iter().map(|j| j.id).collect();

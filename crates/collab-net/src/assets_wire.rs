@@ -4,22 +4,42 @@ use base64::Engine as _;
 use figcraft_assets::{AssetRef, Blob, cache};
 use figcraft_collab::change::{Change, Entry, ImageChange, Json};
 use figcraft_collab::message::{self, Admin, ClientMsg};
-use figcraft_collab::message::{CatchUp, ServerMsg};
+use figcraft_collab::message::{BranchEvent, BranchReq, BranchVersionEvent, BranchVersionReq, CatchUp, ServerMsg, SharedBranch};
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) const PROTOCOL: &str = "figcraft.assets.v1";
-/// The error a host sends when its disk readers are saturated: a guest asks again later rather
-/// than treating the original as unavailable (which would reject an edit waiting for it).
-pub(crate) const BUSY: &str = "image downloads are busy; try again";
+pub(crate) const READ_BUSY: &str = "image reader queue is busy";
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const PROTOCOL: &str = "figcraft.assets.v2";
 
 fn client_changes(msg: &mut ClientMsg, f: &mut impl FnMut(&mut Vec<Change>) -> Result<(), String>) -> Result<(), String> {
     match msg {
         ClientMsg::Changes { changes, .. } | ClientMsg::Admin(Admin::Publish { snapshot: changes, .. }) => f(changes),
+        ClientMsg::Branch(request) => match request.as_mut() {
+            BranchReq::Create { base_diff, head_diff, .. } => {
+                f(base_diff)?;
+                f(head_diff)
+            }
+            BranchReq::Edit { changes, .. } => f(changes),
+            BranchReq::UpdateFromMain { base_changes, head_changes, .. } => {
+                f(base_changes)?;
+                f(head_changes)
+            }
+            BranchReq::SetState { .. } => Ok(()),
+        },
+        ClientMsg::BranchVersion(request) => match request.as_mut() {
+            BranchVersionReq::Save { version, .. } => f(&mut version.diff),
+            _ => Ok(()),
+        },
         _ => Ok(()),
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+fn branch_changes(branch: &mut SharedBranch, f: &mut impl FnMut(&mut Vec<Change>) -> Result<(), String>) -> Result<(), String> {
+    f(&mut branch.base_diff)?;
+    f(&mut branch.head_diff)
+}
+
 fn server_changes(msg: &mut ServerMsg, f: &mut impl FnMut(&mut Vec<Change>) -> Result<(), String>) -> Result<(), String> {
     match msg {
         ServerMsg::Welcome { catch_up: CatchUp::Snapshot(changes), .. } | ServerMsg::Reject { fixes: changes, .. } => f(changes),
@@ -30,6 +50,31 @@ fn server_changes(msg: &mut ServerMsg, f: &mut impl FnMut(&mut Vec<Change>) -> R
             Ok(())
         }
         ServerMsg::Changes(batch) => f(&mut batch.changes),
+        ServerMsg::Branches(branches) => {
+            for branch in branches {
+                branch_changes(branch, f)?;
+            }
+            Ok(())
+        }
+        ServerMsg::Branch(event) => match event.as_mut() {
+            BranchEvent::Created { branch, .. } => branch_changes(branch, f),
+            BranchEvent::Edited { changes, .. } => f(changes),
+            BranchEvent::UpdatedFromMain { base_changes, head_changes, .. } => {
+                f(base_changes)?;
+                f(head_changes)
+            }
+            _ => Ok(()),
+        },
+        ServerMsg::BranchVersion(event) => match event.as_mut() {
+            BranchVersionEvent::History { versions, .. } => {
+                for version in versions {
+                    f(&mut version.diff)?;
+                }
+                Ok(())
+            }
+            BranchVersionEvent::Saved { version, .. } => f(&mut version.diff),
+            _ => Ok(()),
+        },
         _ => Ok(()),
     }
 }
@@ -46,12 +91,8 @@ pub(crate) fn validate_legacy(msg: &ServerMsg) -> Result<(), String> {
         }
         Ok(())
     };
-    match msg {
-        ServerMsg::Welcome { catch_up: CatchUp::Snapshot(changes), .. } | ServerMsg::Reject { fixes: changes, .. } => inspect(changes),
-        ServerMsg::Welcome { catch_up: CatchUp::Delta(batches), .. } => batches.iter().try_for_each(|batch| inspect(&batch.changes)),
-        ServerMsg::Changes(batch) => inspect(&batch.changes),
-        _ => Ok(()),
-    }
+    let mut message = msg.clone();
+    server_changes(&mut message, &mut |changes| inspect(changes))
 }
 
 fn image(change: &Change) -> Result<Option<ImageChange>, String> {
@@ -74,6 +115,7 @@ fn image(change: &Change) -> Result<Option<ImageChange>, String> {
             let bytes = base64::engine::general_purpose::STANDARD.decode(data.bytes).map_err(|e| e.to_string())?;
             let bytes = std::sync::Arc::new(bytes);
             Ok(Some(ImageChange {
+                source: None,
                 key: key.clone(),
                 width: data.width,
                 height: data.height,
@@ -111,7 +153,13 @@ fn prepare(changes: &mut [Change], mode: Mode) -> Result<(), String> {
             Mode::Binary => {
                 if image.bytes.is_none() {
                     #[cfg(not(target_arch = "wasm32"))]
-                    let bytes = cache::load(&image.asset)?;
+                    let bytes = image
+                        .source
+                        .as_ref()
+                        .filter(|source| source.remote_reference().is_none())
+                        .and_then(|source| source.bytes())
+                        .map(Ok)
+                        .unwrap_or_else(|| cache::load(&image.asset))?;
                     #[cfg(target_arch = "wasm32")]
                     let bytes = cache::require(&image.asset)?;
                     image.bytes = Some(Blob(bytes));
@@ -122,7 +170,7 @@ fn prepare(changes: &mut [Change], mode: Mode) -> Result<(), String> {
             Mode::Legacy => {
                 let bytes = match &image.bytes {
                     Some(bytes) => bytes.0.clone(),
-                    None => cache::require(&image.asset)?,
+                    None => image.source.as_ref().and_then(|source| source.bytes()).map(Ok).unwrap_or_else(|| cache::require(&image.asset))?,
                 };
                 *change = Change::Put {
                     entry: Entry::Image(image.key),
@@ -139,6 +187,10 @@ fn prepare(changes: &mut [Change], mode: Mode) -> Result<(), String> {
 
 pub(crate) fn client(msg: &ClientMsg, binary: bool) -> Result<Vec<u8>, String> {
     let mut msg = msg.clone();
+    if binary && let ClientMsg::Hello(hello) = &mut msg {
+        // Main's direct delta snapshot includes image bytes; negotiated resources use manifests.
+        hello.client_version = hello.client_version.split_whitespace().filter(|word| *word != message::DELTA_SNAPSHOT).collect::<Vec<_>>().join(" ");
+    }
     if let ClientMsg::FetchAsset(asset) = &mut msg {
         asset.scope.clear();
     }
@@ -201,6 +253,7 @@ pub(crate) fn missing(msg: &ClientMsg) -> Result<Vec<AssetRef>, String> {
         for change in changes {
             if let Some(image) = image(change)?
                 && image.bytes.is_none()
+                && image.source.as_ref().is_none_or(|source| source.remote_reference().is_some())
                 && cache::load(&image.asset).is_err()
             {
                 assets.insert(image.asset);
@@ -258,6 +311,7 @@ mod tests {
         let bytes = std::sync::Arc::new(format!("synthetic scoped upload {}", crate::token::file_id().unwrap()).into_bytes());
         let asset = AssetRef::of_arc(&bytes);
         let change = Change::Image(ImageChange {
+            source: None,
             key: "synthetic-scoped".into(),
             width: 2,
             height: 2,
@@ -290,12 +344,54 @@ mod tests {
         let msg = ClientMsg::Changes {
             base_seq: 0,
             batch_id: 1,
-            changes: vec![Change::Image(ImageChange { key: "img".into(), width: 1, height: 1, asset, bytes: Some(Blob(bytes)) })],
+            changes: vec![Change::Image(ImageChange { source: None, key: "img".into(), width: 1, height: 1, asset, bytes: Some(Blob(bytes)) })],
         };
         assert!(validate_upload(&msg).unwrap_err().contains("scope"));
         // The supported client strips this local capability, so normal edits still pass.
         let wire = client(&msg, true).unwrap();
         let normalized = message::decode(&wire, 1 << 20).unwrap();
+        validate_upload(&normalized).unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn branch_images_share_upload_validation_and_scoped_reply_negotiation() {
+        let bytes = std::sync::Arc::new(b"synthetic branch original".to_vec());
+        let mut asset = AssetRef::of_arc(&bytes);
+        asset.scope = AssetRef::of(b"synthetic foreign branch scope").sha256;
+        let change = Change::Image(ImageChange { key: "branch-image".into(), width: 1, height: 1, asset, bytes: Some(Blob(bytes)), source: None });
+        let upload = ClientMsg::Branch(Box::new(BranchReq::Create {
+            id: "one".into(),
+            name: "One".into(),
+            time: 1,
+            base_seq: 0,
+            base_diff: vec![change.clone()],
+            head_diff: vec![change.clone()],
+        }));
+        assert!(validate_upload(&upload).is_err());
+        let normalized: ClientMsg = message::decode(&client(&upload, true).unwrap(), 1 << 20).unwrap();
+        validate_upload(&normalized).unwrap();
+        let mut reply = ServerMsg::Branch(Box::new(BranchEvent::Edited { id: "one".into(), author: 1, rev: 1, changes: vec![change.clone()] }));
+        let derived = AssetRef::of(b"derived-branch-file").sha256;
+        scope(&mut reply, &derived).unwrap();
+        assert_eq!(manifests(&reply).unwrap()[0].scope, derived);
+        assert!(validate_legacy(&reply).is_err());
+        let legacy: ServerMsg = message::decode(&server(&reply, false, false).unwrap(), 1 << 20).unwrap();
+        validate_legacy(&legacy).unwrap();
+        let history = ClientMsg::BranchVersion(Box::new(BranchVersionReq::Save {
+            branch: "one".into(),
+            base_rev: 1,
+            version: message::SharedVersion {
+                id: "v1".into(),
+                name: "One".into(),
+                description: String::new(),
+                time: 1,
+                auto: false,
+                diff: vec![change],
+            },
+        }));
+        assert!(validate_upload(&history).is_err());
+        let normalized: ClientMsg = message::decode(&client(&history, true).unwrap(), 1 << 20).unwrap();
         validate_upload(&normalized).unwrap();
     }
 
@@ -306,6 +402,7 @@ mod tests {
             base_seq: 0,
             batch_id: 1,
             changes: vec![Change::Image(ImageChange {
+                source: None,
                 key: "synthetic".into(),
                 width: 20,
                 height: 20,

@@ -263,7 +263,10 @@ pub fn swap_family(doc: &Document, component: NodeId) -> Option<String> {
 /// under the point (innermost first; never one inside the dropped component `exclude`), the first
 /// showing a variant of the same component set (`family`), else the innermost.
 pub fn swap_target(doc: &Document, page: NodeId, p: Point, family: Option<&str>, exclude: Option<NodeId>) -> Option<NodeId> {
-    let hit = doc.hit_test(page, p, 0.0, Some(&crate::booleans::result_outline(doc, &[])))?;
+    let result = crate::booleans::result_outline(doc, &[]);
+    let image = |paint: &figcraft_color::ImagePaint, n: &figcraft_doc::Node, lp: Point| crate::canvas::image_hit::coverage(doc, paint, n, lp);
+    let opts = figcraft_doc::geometry::HitOpts::default();
+    let hit = figcraft_doc::geometry::hit_leaf_opts(doc, page, p, 0.0, Some(&result), opts, Some(&image))?;
     let chain: Vec<NodeId> = std::iter::once(hit)
         .chain(doc.ancestors(hit))
         .filter(|i| matches!(doc.node(*i).map(|n| &n.kind), Some(NodeKind::Instance { .. })))
