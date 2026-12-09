@@ -367,7 +367,14 @@ const HANDLES_FULL_FROM: f32 = 48.0;
 /// where the frame is too small on screen to show padding and gap handles. The frame's size on
 /// screen follows the zoom: zooming out shrinks the grips, then hides them.
 fn handle_scale(frame: Rect) -> Option<f32> {
-    let extent = frame.width().min(frame.height());
+    grip_scale(frame.width().min(frame.height()))
+}
+
+/// The size of a spacing grip (1 = full) beside layers `extent` screen pixels across, or None
+/// where that is too small to show one: full size from [`HANDLES_FULL_FROM`], down to half size,
+/// hidden below [`HANDLES_HIDE_BELOW`]. Shared by the auto layout padding grips and the smart
+/// selection's spacing handles.
+pub(crate) fn grip_scale(extent: f32) -> Option<f32> {
     (extent >= HANDLES_HIDE_BELOW).then(|| (extent / HANDLES_FULL_FROM).clamp(0.5, 1.0))
 }
 
