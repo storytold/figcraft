@@ -334,6 +334,18 @@ fn import_param(p: &Value) -> Result<Value> {
     }
 }
 
+/// The keys a shortcuts file in `text` keeps, checked as `pref.shortcutsImport` checks them, with
+/// the entries left out and why. Unlike that command it moves no key between commands: the file
+/// is taken as the preferences' `shortcuts` were when it was written, so a command reset to a
+/// default key another command now has stays reset. `Err`: not a shortcuts file at all.
+pub fn read_kept(text: &str) -> std::result::Result<(Keys, Vec<String>), String> {
+    if text.len() as u64 > MAX_FILE {
+        return Err(too_large().to_string());
+    }
+    let v = serde_json::from_str::<Value>(text).map_err(|e| format!("not a shortcuts file: {e}"))?;
+    read_file(&v)
+}
+
 /// A shortcuts file's entries, checked: each a command this version knows, with keys that parse
 /// and aren't kept by the canvas, at most `MAX_KEYS` of them, and no key two commands share.
 /// What is left out is said in the warnings. `Err`: not a shortcuts file at all.

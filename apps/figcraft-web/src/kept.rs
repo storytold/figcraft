@@ -21,17 +21,49 @@ pub fn shortcuts(prefs: &Prefs) -> Option<String> {
     (!prefs.shortcuts.is_empty()).then(|| figcraft_engine::keymap::shortcuts_file(&prefs.shortcuts).to_string())
 }
 
-/// Put back the keys the page kept, read as Load… reads a file (the page's storage is anyone's to
-/// change): what this version can't use is left out, and the answer says each entry left out and
-/// why. Called before the app is made, so its first frame already has the keys.
+/// Put back the keys the page kept, checked as Load… checks a file (the page's storage is anyone's
+/// to change): what this version can't use is left out, and the answer says each entry left out
+/// and why. The keys are taken as they were kept, no key moving between commands, so a command
+/// reset to a default key another command has stays as it was. Called before the app is made, so
+/// its first frame already has the keys.
 pub fn restore_shortcuts(session: &mut Session, kept: Option<String>) -> Vec<String> {
     let Some(text) = kept else { return Vec::new() };
-    match session.execute("pref.shortcutsImport", &json!({"shortcuts": text})) {
-        Ok(r) => r["warnings"].as_array().map(|w| w.iter().filter_map(|w| w.as_str().map(str::to_string)).collect()).unwrap_or_default(),
+    match figcraft_engine::keymap::read_kept_shortcuts(&text) {
+        Ok((keys, left_out)) => {
+            session.prefs.shortcuts = keys;
+            figcraft_engine::keymap::set_custom(&session.prefs.shortcuts);
+            left_out
+        }
         Err(e) => {
             log::warn!("the kept shortcuts weren't used: {e}");
             Vec::new()
         }
+    }
+}
+
+/// The shortcuts this page last read from the storage or wrote to it. A save writes them only
+/// when they changed here, so a page left open since before another tab changed the keys doesn't
+/// put its own back when it keeps some other preference.
+pub struct KeptShortcuts {
+    last: Option<String>,
+}
+
+impl KeptShortcuts {
+    /// What the page has once it put back the kept keys.
+    pub fn new(prefs: &Prefs) -> Self {
+        Self { last: shortcuts(prefs) }
+    }
+
+    /// What the storage entry should become now: `None`, nothing to write (no change here);
+    /// `Some(None)`, remove it; `Some(Some(file))`, write the file.
+    pub fn changed(&self, prefs: &Prefs) -> Option<Option<String>> {
+        let now = shortcuts(prefs);
+        (now != self.last).then_some(now)
+    }
+
+    /// The storage holds `kept` now.
+    pub fn written(&mut self, kept: Option<String>) {
+        self.last = kept;
     }
 }
 
@@ -40,7 +72,14 @@ mod tests {
     use figcraft_engine::{Session, keymap};
     use serde_json::json;
 
-    use super::{restore_name, restore_shortcuts, shortcuts};
+    use super::{KeptShortcuts, restore_name, restore_shortcuts, shortcuts};
+
+    /// The keymap's own keys are one table for the whole process here: tests that change them take
+    /// turns.
+    fn keymap_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 
     /// What one page kept, the next one restores; junk in the storage is cleaned like typing.
     #[test]
@@ -62,6 +101,8 @@ mod tests {
     /// has; entries this version can't use are left out and counted.
     #[test]
     fn the_shortcuts_survive_a_reload() {
+        let _turn = keymap_lock();
+        keymap::set_custom(&Default::default());
         let reload = |before: &Session| {
             keymap::set_custom(&Default::default());
             let mut after = Session::new();
@@ -98,5 +139,43 @@ mod tests {
         let mut fresh = Session::new();
         assert!(restore_shortcuts(&mut fresh, Some("{oops".into())).is_empty());
         assert!(fresh.prefs.shortcuts.is_empty());
+    }
+
+    /// A command whose default key went to another command, then reset to that key, is still
+    /// reset after a reload: the kept keys are put back as they were, no key moving again.
+    #[test]
+    fn a_reset_after_giving_its_key_away_survives_a_reload() {
+        let _turn = keymap_lock();
+        keymap::set_custom(&Default::default());
+        let mut before = Session::new();
+        let default = before.execute("pref.shortcut", &json!({"id": "view.rulers"})).unwrap()["default"][0].as_str().unwrap().to_string();
+        before.execute("pref.shortcut", &json!({"id": "file.versionHistory", "keys": [default], "replace": true})).unwrap();
+        assert!(before.prefs.shortcuts.contains_key("view.rulers"), "the key was taken from it");
+        before.execute("pref.shortcut", &json!({"id": "view.rulers", "reset": true})).unwrap();
+        keymap::set_custom(&Default::default());
+        let mut after = Session::new();
+        assert!(restore_shortcuts(&mut after, shortcuts(&before.prefs)).is_empty());
+        assert_eq!(after.prefs.shortcuts, before.prefs.shortcuts);
+        assert!(!keymap::is_custom("view.rulers"));
+    }
+
+    /// A page saves its shortcuts only when they changed there: keeping another preference from a
+    /// page opened before another tab chose keys leaves that tab's keys in the storage.
+    #[test]
+    fn a_stale_page_leaves_another_tabs_shortcuts_alone() {
+        let _turn = keymap_lock();
+        keymap::set_custom(&Default::default());
+        let mut stale = Session::new();
+        let mut kept = KeptShortcuts::new(&stale.prefs);
+        stale.execute("pref.userName", &json!({"name": "Alice"})).unwrap();
+        assert_eq!(kept.changed(&stale.prefs), None, "only the name changed");
+
+        stale.execute("pref.shortcut", &json!({"id": "file.versionHistory", "keys": ["Alt+Shift+F9"]})).unwrap();
+        let file = kept.changed(&stale.prefs).expect("a key changed here").expect("there are keys to keep");
+        kept.written(Some(file));
+        assert_eq!(kept.changed(&stale.prefs), None, "written once");
+
+        stale.execute("pref.shortcutsReset", &json!({})).unwrap();
+        assert_eq!(kept.changed(&stale.prefs), Some(None), "Reset all removes the entry");
     }
 }

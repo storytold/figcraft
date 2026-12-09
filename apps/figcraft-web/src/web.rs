@@ -105,7 +105,9 @@ pub fn start() {
                     // whatever arrives on the socket wakes the page for a frame.
                     let ctx = cc.egui_ctx.clone();
                     session.live.install(Box::new(figcraft_collab_net::NetLink::new(std::sync::Arc::new(move || ctx.request_repaint()))));
-                    let mut fig = FigApp::new(session, Box::new(WebServices { reduce_motion, ctx: cc.egui_ctx.clone(), host: app_bridge.clone() }));
+                    let shortcuts = crate::kept::KeptShortcuts::new(&session.prefs);
+                    let mut fig =
+                        FigApp::new(session, Box::new(WebServices { reduce_motion, ctx: cc.egui_ctx.clone(), host: app_bridge.clone(), shortcuts }));
                     fig.note_recovered(recovered);
                     fig.note_shortcuts_left_out(&shortcuts_left_out);
                     // A workspace opens on its files: Home ▸ Online lists the team's.
@@ -344,6 +346,8 @@ struct WebServices {
     ctx: egui::Context,
     /// The host bridge in host mode: files are handed over instead of downloaded ([`crate::host`]).
     host: Option<crate::host::Bridge>,
+    /// The shortcuts the storage holds as far as this page knows: only a change here is written.
+    shortcuts: crate::kept::KeptShortcuts,
 }
 
 impl Services for WebServices {
@@ -433,12 +437,15 @@ impl Services for WebServices {
         if let Err(e) = storage.set_item(NAME_KEY, &prefs.user_name) {
             log::warn!("couldn't keep your name: {e:?}");
         }
-        let kept = match crate::kept::shortcuts(prefs) {
-            Some(file) => storage.set_item(SHORTCUTS_KEY, &file),
+        // Only when they changed in this page: another tab may have kept newer ones.
+        let Some(now) = self.shortcuts.changed(prefs) else { return };
+        let kept = match &now {
+            Some(file) => storage.set_item(SHORTCUTS_KEY, file),
             None => storage.remove_item(SHORTCUTS_KEY),
         };
-        if let Err(e) = kept {
-            log::warn!("couldn't keep your shortcuts: {e:?}");
+        match kept {
+            Ok(()) => self.shortcuts.written(now),
+            Err(e) => log::warn!("couldn't keep your shortcuts: {e:?}"),
         }
     }
     /// The browser's language (`navigator.language`).

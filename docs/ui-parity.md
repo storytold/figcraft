@@ -197,8 +197,10 @@ in the table. `crates/ui-egui/src/shortcut_keys_tests.rs` drives the keys a look
   at once and leave the palette open. The browser build keeps your keys in the page's local
   storage, beside your name (as a shortcuts file, under `figcraft.shortcuts`; Reset all removes
   it), and puts them back when the page starts, before the first frame: a reload or a later visit
-  has them. They are read as Load… reads a file, so entries this version can't use are left out,
-  counted, and each listed with why in the notifications. Not done: the framework's Alt+digit claims (Windows Alt+numpad entry) know
+  has them, a command reset to its default key included. They are checked as Load… checks a file,
+  so entries this version can't use are left out, counted, and each listed with why in the
+  notifications. A page writes them only when they change in it, so a tab left open doesn't put
+  back older keys when it keeps another preference. Not done: the framework's Alt+digit claims (Windows Alt+numpad entry) know
   only the default keys, and keys are one set for both platforms.
 - **Keyboard layouts:** keys follow the character typed, named as on a US keyboard. Characters
   egui has no key for (`ü`, `ж`) arrive as the key at that position (egui's fallback); a symbol
