@@ -169,10 +169,10 @@ impl Geometry {
     /// from before not at all. It takes the state it was left in once it is at its place, or once
     /// it is on its screen after the last move. When it is grabbed, or not on its screen after
     /// [`SETTLE_WAIT`] seconds, it takes that state only if it is on its screen; otherwise it stays
-    /// as it is. A frame that doesn't say where it is for now (it is minimized, or neither its
-    /// place nor its size is known) is waited out the same way. Where the system says a window's
-    /// size but never its place (it places windows itself), there is nothing to wait for: it takes
-    /// its state at once.
+    /// as it is. While it is minimized (it says nothing of where it is then), or its rectangles
+    /// come without a usable scale, it is waited for the same way. A window that isn't minimized
+    /// and has no rectangles is on a system that can't say where windows are (it places them
+    /// itself, as Wayland does): there is nothing to wait for, and it takes its state at once.
     pub(crate) fn settle(&mut self, ctx: &Context) {
         let Some(mut s) = self.settle.take() else { return };
         let (now, ppp, outer, inner, minimized, held) = ctx.input(|i| {
@@ -180,11 +180,12 @@ impl Geometry {
             (i.time, i.pixels_per_point, v.outer_rect, v.inner_rect, v.minimized == Some(true), i.pointer.any_down())
         });
         let until = *s.until.get_or_insert(now + SETTLE_WAIT);
-        let (Some(outer), Some(inner)) = (outer, inner) else {
-            if !minimized && inner.is_some() && scale_ok(&ppp) {
-                self.enter(ctx, s);
-                return;
-            }
+        let unplaceable = !minimized && outer.is_none() && inner.is_none();
+        if unplaceable {
+            self.enter(ctx, s);
+            return;
+        }
+        let (Some(outer), Some(inner), false, true) = (outer, inner, minimized, scale_ok(&ppp)) else {
             if now >= until {
                 log::info!("session restore: a window never said where it is; it stays as it is, without its state");
             } else {
@@ -193,13 +194,6 @@ impl Geometry {
             }
             return;
         };
-        if minimized || !scale_ok(&ppp) {
-            if now < until {
-                self.settle = Some(s);
-                crate::repaint_in(ctx, SETTLE_EVERY / 2.0);
-            }
-            return;
-        }
         // Within a pixel or two: the system rounds.
         let near = |a: f32, b: f32| (a - b).abs() <= 2.0;
         let (at, size) = (outer.min * ppp, inner.size() * ppp);

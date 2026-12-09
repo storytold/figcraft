@@ -532,12 +532,13 @@ fn a_window_on_a_screen_of_another_scale_comes_back_at_its_place_in_pixels() {
 }
 
 /// Where the system says a window is: `[x, y, width, height]` in its own points (the outer and
-/// inner rectangle alike; `outer: false`, a system that doesn't say where windows are), its pixels
-/// a point, and its states.
+/// inner rectangle alike), its pixels a point, and its states.
 #[derive(Clone, Copy, Debug)]
 struct Place {
     rect: [f32; 4],
-    outer: bool,
+    /// `false`: a system that can't say where windows are (Wayland). The windowing layer reads
+    /// both rectangles from the window's position there, so it gives neither.
+    positions: bool,
     ppp: f32,
     maximized: bool,
     fullscreen: bool,
@@ -547,7 +548,7 @@ struct Place {
 
 impl Place {
     fn at(rect: [f32; 4], ppp: f32) -> Self {
-        Self { rect, outer: true, ppp, maximized: false, fullscreen: false, minimized: false }
+        Self { rect, positions: true, ppp, maximized: false, fullscreen: false, minimized: false }
     }
 }
 
@@ -605,8 +606,8 @@ impl Desk {
         for (window, p) in &self.at {
             let rect = Rect::from_min_size(Pos2::new(p.rect[0], p.rect[1]), vec2(p.rect[2], p.rect[3]));
             let info = ViewportInfo {
-                outer_rect: (p.outer && !p.minimized).then_some(rect),
-                inner_rect: (!p.minimized).then_some(rect),
+                outer_rect: (p.positions && !p.minimized).then_some(rect),
+                inner_rect: (p.positions && !p.minimized).then_some(rect),
                 minimized: Some(p.minimized),
                 native_pixels_per_point: Some(p.ppp),
                 maximized: Some(p.maximized),
@@ -799,14 +800,23 @@ fn where_the_system_places_windows_itself_a_restored_window_takes_its_state_at_o
     for (maximized, fullscreen) in [(false, true), (true, false)] {
         let mut prefs = s.prefs.clone();
         left_on_2x(&mut prefs, &paths, maximized, fullscreen);
-        // The system says each window's size, never its place: nothing to wait for.
-        let mut d = Desk::new(&prefs, Place { outer: false, ..Place::at([100.0, 100.0, 800.0, 600.0], 1.0) });
+        // Visible windows that say neither rectangle (the system places windows itself): nothing
+        // to wait for, each takes its state at once and keeps it.
+        let mut d = Desk::new(&prefs, Place { positions: false, ..Place::at([100.0, 100.0, 800.0, 600.0], 1.0) });
         let state = if fullscreen { Fullscreen(true) } else { Maximized(true) };
         assert_eq!(d.told(ViewportId::ROOT).last(), Some(&state));
         let other = d.other();
-        d.at.insert(other, Place { outer: false, ..Place::at([1500.0, 300.0, 900.0, 600.0], 2.0) });
+        d.at.insert(other, Place { positions: false, ..Place::at([1500.0, 300.0, 900.0, 600.0], 2.0) });
         d.pass(other);
         assert_eq!(d.told(other), [state]);
+        // The system does as it is told, and the windows stay that way past the wait.
+        for (id, rect, ppp) in [(ViewportId::ROOT, [100.0, 100.0, 800.0, 600.0], 1.0), (other, [1500.0, 300.0, 900.0, 600.0], 2.0)] {
+            d.at.insert(id, Place { positions: false, maximized, fullscreen, ..Place::at(rect, ppp) });
+        }
+        d.step = SETTLE_WAIT + 1.0;
+        d.pass(other);
+        d.pass(ViewportId::ROOT);
+        assert!(d.kept().iter().all(|w| w.maximized == maximized && w.fullscreen == fullscreen), "kept in its state");
     }
     let _ = std::fs::remove_dir_all(dir);
 }
