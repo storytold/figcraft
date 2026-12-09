@@ -621,6 +621,17 @@ fn publishing_with_a_key_file_signs_the_bundle() {
     assert!(publish(&mut s, &dir.join("bad.key")).unwrap_err().to_string().contains("publisher key file"));
     assert!(publish(&mut s, &dir.join("missing.key")).is_err());
     assert_eq!(d.lock().unwrap().requests.len(), sent);
+    // The key kept in the plugin's assets folder, under any name, would go out with it: refused,
+    // nothing sent. Another publisher's key there is just a file.
+    std::fs::create_dir_all(dir.join("assets")).unwrap();
+    std::fs::write(dir.join("assets").join("notes.txt"), key.to_file()).unwrap();
+    let e = publish(&mut s, &key_file).unwrap_err().to_string();
+    assert!(e.contains("assets/notes.txt") && e.contains("publisher key"), "{e}");
+    assert_eq!(d.lock().unwrap().requests.len(), sent);
+    std::fs::write(dir.join("assets").join("notes.txt"), PublisherKey::from_seed([6; 32]).to_file()).unwrap();
+    std::fs::write(dir.join("figcraft-plugin.json"), manifest(ID, "1.0.1")).unwrap();
+    publish(&mut s, &key_file).unwrap();
+    std::fs::remove_dir_all(dir.join("assets")).unwrap();
     // An older directory couldn't keep the signature: it isn't published there signed.
     d.lock().unwrap().old = true;
     let e = publish(&mut s, &key_file).unwrap_err().to_string();

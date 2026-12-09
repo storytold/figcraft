@@ -36,6 +36,19 @@ fn a_key_file_reads_back_as_the_same_key() {
     }
 }
 
+/// A copy of a key's secret is found in any file that holds it, as its key file has it, in upper
+/// case or as raw bytes; its public key alone, or another key's file, isn't one.
+#[test]
+fn a_secret_is_found_in_whatever_holds_it() {
+    let key = PublisherKey::from_seed([9; 32]);
+    assert!(key.secret_in(key.to_file().as_bytes()));
+    assert!(key.secret_in(key.to_file().to_ascii_uppercase().as_bytes()));
+    assert!(key.secret_in(&[b"head".as_slice(), &[9; 32], b"tail"].concat()));
+    assert!(!key.secret_in(key.public_hex().as_bytes()));
+    assert!(!key.secret_in(PublisherKey::from_seed([8; 32]).to_file().as_bytes()));
+    assert!(!key.secret_in(b""));
+}
+
 #[test]
 fn fingerprints_tell_keys_apart() {
     let a = PublisherKey::from_seed([1; 32]).public_hex();

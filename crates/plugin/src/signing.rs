@@ -77,6 +77,15 @@ impl PublisherKey {
         hex(&self.0.sign(&message(sha256)).to_bytes())
     }
 
+    /// Whether `data` holds this key's secret: its 32 bytes, or their hex in either case (as a key
+    /// file has it), so a copy of the key file can be found whatever it is called.
+    pub fn secret_in(&self, data: &[u8]) -> bool {
+        let raw = self.0.as_bytes();
+        let hex = hex(raw);
+        let found = |needle: &[u8]| data.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle));
+        data.windows(raw.len()).any(|w| w == raw) || found(hex.as_bytes())
+    }
+
     /// The key file's text.
     pub fn to_file(&self) -> String {
         let file = KeyFile { kind: KEY_FILE_KIND.into(), secret_key: hex(self.0.as_bytes()), public_key: self.public_hex() };

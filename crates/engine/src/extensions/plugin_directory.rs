@@ -514,6 +514,16 @@ fn publish(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let network = permissions.network.is_some();
     let key = string(p, "signKey").map(|path| sign_key(cmd, &path)).transpose()?;
+    // The secret key must never travel with the plugin (a key file kept in its assets folder, under
+    // any name): everyone who downloads it could then sign as the publisher.
+    if let Some(key) = &key
+        && let Some(a) = bundle.assets.iter().find(|a| key.secret_in(&a.data))
+    {
+        return Err(bad(
+            cmd,
+            format!("{ASSETS}/{} holds the publisher key used to sign it: keep the key outside the plugin's folder and publish again", a.name),
+        ));
+    }
     let bytes = bundle.encode();
     if bytes.len() > MAX_BUNDLE {
         return Err(bad(cmd, format!("the plugin is larger than {} MiB", MAX_BUNDLE >> 20)));

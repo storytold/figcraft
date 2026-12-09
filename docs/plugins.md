@@ -346,7 +346,8 @@ FIGCRAFT_SERVER_KEY=<key> figcraft-cli plugin publish target/plugins/dist/counte
 
 `keygen` writes a new Ed25519 key pair to a file (never over an existing one) and prints its
 fingerprint; keep the file private and backed up, since whoever has it signs as you and updates to
-your plugins must be signed with it. `publish --sign-key` (or `signKey` with
+your plugins must be signed with it. Keep it outside the plugin's folder: publishing refuses a
+plugin whose `assets` folder holds the key it is signed with, under any name. `publish --sign-key` (or `signKey` with
 `plugin.directory.publish`) signs the bundle's SHA-256 and sends the signature with the public key;
 the server keeps them, only when the signature verifies, and lists them with the plugin. The app
 checks the signature when it downloads the bundle and refuses one that doesn't verify; the install

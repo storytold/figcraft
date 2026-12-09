@@ -386,7 +386,8 @@ better, from the `FIGCRAFT_SERVER_KEY` environment variable (it then stays out o
 and process lists); it is never printed. The bundle is checked before it is sent and again by the
 server. With `--sign-key`, the bundle is signed with the publisher key in FILE (made by
 `plugin keygen`) and the output names the key's fingerprint; without it the plugin is published
-unsigned. See [plugins.md](plugins.md#plugin-directories).
+unsigned. A plugin whose `assets/` folder holds that key, under any name, is refused, so keep the
+key outside the plugin's folder. See [plugins.md](plugins.md#plugin-directories).
 
 ### `plugin keygen <file>`
 
