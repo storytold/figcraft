@@ -124,6 +124,33 @@ fn a_synced_opening_page_is_where_the_next_joiner_lands() {
     assert_eq!(joined(&room.server.document().clone(), LINK).page().unwrap(), cover);
 }
 
+/// Two people choosing different opening pages at once can leave both pages flagged; a joiner
+/// lands on the choice the session took last (the synced `current_page`), not on whichever
+/// flagged page comes first.
+#[test]
+fn concurrent_opening_page_choices_open_on_the_one_the_session_took_last() {
+    let mut both_flagged = 0;
+    for seed in 1..=12 {
+        let mut room = Room::new(base(), 2, seed);
+        let a = id_of(&ex(room.s(0), "page.add", json!({"name": "A"})));
+        let b = id_of(&ex(room.s(0), "page.add", json!({"name": "B"})));
+        room.settle();
+        ex(room.s(0), "page.setOpening", json!({"id": a}));
+        ex(room.s(1), "page.setOpening", json!({"id": b}));
+        room.settle();
+        room.check();
+        let doc = room.server.document().clone();
+        let last = doc.current_page.unwrap();
+        assert!(last == a || last == b, "seed {seed}: one of the two choices");
+        let flagged = |p: NodeId| matches!(doc.node(p).map(|n| &n.kind), Some(NodeKind::Page { opening: true, .. }));
+        if flagged(a) && flagged(b) {
+            both_flagged += 1;
+        }
+        assert_eq!(joined(&doc, LINK).page().unwrap(), last, "seed {seed}: the last choice");
+    }
+    assert!(both_flagged > 0, "the race leaves both pages flagged");
+}
+
 #[test]
 fn a_spotlight_still_takes_a_joiner_to_the_presenter_s_page() {
     let (mut s, [_, two, three], _) = three_pages();

@@ -17,10 +17,16 @@ fn loop_notice(names: &str) -> String {
 /// The page a file joined from a session opens on: the one set with `page.setOpening` (the page
 /// flagged `opening`, which syncs with the page), else the first page that isn't a divider. The
 /// page the file was saved or published on (its `current_page`) doesn't decide; files and servers
-/// from before the flag open on the first page.
+/// from before the flag open on the first page. When two people chose at once, both pages can keep
+/// the flag: the synced `current_page` is the choice the session took last, so a flagged
+/// `current_page` decides, and only without one does the first flagged page.
 fn joined_opening_page(doc: &Document) -> Option<NodeId> {
-    let chosen = |p: &NodeId| matches!(doc.node(*p).map(|n| &n.kind), Some(figcraft_doc::NodeKind::Page { opening: true, .. }));
-    doc.pages.iter().copied().find(|p| chosen(p) && !doc.is_divider(*p)).or_else(|| doc.first_open_page())
+    let chosen = |p: &NodeId| {
+        doc.pages.contains(p)
+            && !doc.is_divider(*p)
+            && matches!(doc.node(*p).map(|n| &n.kind), Some(figcraft_doc::NodeKind::Page { opening: true, .. }))
+    };
+    doc.current_page.filter(chosen).or_else(|| doc.pages.iter().copied().find(chosen)).or_else(|| doc.first_open_page())
 }
 
 /// A session that starts reconnecting forgets who's here (that comes again with the next welcome;
