@@ -374,7 +374,23 @@ fn profile_names_are_cached_and_cleaned() {
     let bytes = png(&img, Some(icc(b"RGB ", "  Odd\u{1}name  ", ADOBE_D50, &Trc::Gamma(2.2))));
     let data = ImageData::new(Arc::new(bytes), 4, 1);
     assert_eq!(images::profile_name("icc-name-test", Some(&data)).as_deref(), Some("Oddname"));
-    assert_eq!(images::profile_name("icc-name-test", None).as_deref(), Some("Oddname"), "cached");
+    #[derive(Debug)]
+    struct Unreadable;
+    impl figcraft_doc::ImageLoader for Unreadable {
+        fn store_id(&self) -> u64 {
+            1
+        }
+        fn load(&self, _: &str) -> Option<Arc<Vec<u8>>> {
+            None
+        }
+        fn stream_to(&self, _: &str, _: &mut dyn std::io::Write) -> std::io::Result<bool> {
+            Ok(false)
+        }
+    }
+    // The same content identity with no readable backing must use the cached profile.
+    let cached = ImageData::lazy(data.reference().sha256, data.byte_len(), 4, 1, Arc::new(Unreadable));
+    assert_eq!(images::profile_name("icc-name-test", Some(&cached)).as_deref(), Some("Oddname"), "cached");
+    assert_eq!(images::profile_name("icc-name-test", None), None, "a name alone cannot identify another document’s cached profile");
     assert_eq!(images::profile_name("icc-name-missing", None), None);
 }
 

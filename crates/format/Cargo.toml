@@ -14,6 +14,7 @@ workspace = true
 test-support = ["craft-video/h264-encode", "craft-video/av1-encode", "craft-video/vp9-encode"]
 
 [dependencies]
+figcraft-assets.workspace = true
 figcraft-doc = { workspace = true }
 figcraft-pathops = { workspace = true }
 figcraft-layout = { workspace = true }

@@ -32,6 +32,7 @@ mod movie;
 #[cfg_attr(target_arch = "wasm32", path = "penpot_web.rs")]
 pub mod penpot;
 pub mod raw;
+mod remote_document;
 pub mod rest;
 #[cfg_attr(target_arch = "wasm32", path = "sketch_web.rs")]
 pub mod sketch;
@@ -48,7 +49,7 @@ pub use density::{pixel_density, placed_size};
 #[cfg(not(target_arch = "wasm32"))]
 pub use image_store::{DEFAULT_ENCODED_CACHE_BYTES, ZipImageStore};
 #[cfg(not(target_arch = "wasm32"))]
-pub use images_beside::{IMAGES_BESIDE, ImagesBeside, join_images_beside, save_bytes_images_beside};
+pub use images_beside::{IMAGES_BESIDE, ImagesBeside, join_images_beside, save_bytes_images_beside, save_recovery_bytes_images_beside};
 pub use library::{is_valid_library_id, read_library, read_library_within};
 #[cfg(not(target_arch = "wasm32"))]
 pub use streaming_save::{collect_live_images, save_file_with_history};
@@ -528,13 +529,26 @@ pub fn from_json(text: &str) -> Result<(Document, Vec<String>), FormatError> {
 /// (a newer file is refused before its document is read), then the document is deserialized
 /// straight from the text.
 fn parse_json(text: &str) -> Result<(Document, Vec<String>, ImageIndex), FormatError> {
+    parse_json_mode(text, false)
+}
+
+fn parse_json_mode(text: &str, recovery: bool) -> Result<(Document, Vec<String>, ImageIndex), FormatError> {
     let (mut doc, header) = compact::parse_compact_document(text)?;
+    let legacy = remote_document::legacy(text)?;
+    if !recovery && !legacy.0.is_empty() {
+        return Err(external_images());
+    }
+    legacy.restore(&mut doc.images);
     let images = header.images.map(|hashes| hashes.into_iter().collect());
     let issues = doc.validate();
     if !issues.is_empty() {
         doc.repair();
     }
     Ok((doc, issues, images))
+}
+
+fn external_images() -> FormatError {
+    FormatError::Corrupt("network references require a trusted recovery open".into())
 }
 
 pub(crate) fn io_err(e: impl std::fmt::Display) -> FormatError {
@@ -585,6 +599,18 @@ pub fn load_bytes(bytes: &[u8]) -> Result<(Document, Vec<String>), FormatError> 
     load_bytes_with_versions(bytes).map(|l| (l.doc, l.issues))
 }
 
+/// A private recovery copy retains scoped lazy originals without downloading them.
+pub fn save_recovery_bytes_with_history(doc: &Document, versions: &[Version], branches: &[Branch]) -> Result<Vec<u8>, FormatError> {
+    let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    version_store::write_recovery_archive(&mut z, doc, versions, branches)?;
+    Ok(z.finish().map_err(io_err)?.into_inner())
+}
+
+/// Only an explicitly trusted recovery open may restore network cache capabilities.
+pub fn load_recovery_bytes_with_versions(bytes: &[u8]) -> Result<Loaded, FormatError> {
+    load_limited_mode(bytes, IMAGE_BUDGET, MAX_UNPACKED, true)
+}
+
 /// Read a member from a foreign ZIP archive, refusing entries larger than `limit`.
 #[cfg(test)]
 pub(crate) fn read_member<R: Read + std::io::Seek>(z: &mut zip::ZipArchive<R>, name: &str, limit: u64) -> Result<Vec<u8>, FormatError> {
@@ -615,10 +641,14 @@ pub(crate) fn load_within(bytes: &[u8], budget: ImageBudget) -> Result<Loaded, F
 
 /// [`load_within`] unpacking at most `total` bytes from the archive, every area together.
 pub(crate) fn load_limited(bytes: &[u8], budget: ImageBudget, total: u64) -> Result<Loaded, FormatError> {
+    load_limited_mode(bytes, budget, total, false)
+}
+
+fn load_limited_mode(bytes: &[u8], budget: ImageBudget, total: u64, recovery: bool) -> Result<Loaded, FormatError> {
     let trimmed = bytes.iter().position(|b| !b.is_ascii_whitespace()).and_then(|i| bytes.get(i));
     if trimmed == Some(&b'{') {
         let text = std::str::from_utf8(bytes).map_err(|e| FormatError::Corrupt(e.to_string()))?;
-        let (doc, issues) = from_json(text)?;
+        let (doc, issues, _) = parse_json_mode(text, recovery)?;
         return Ok(Loaded { issues, ..Loaded::from(doc) });
     }
     let mut z =
@@ -628,7 +658,7 @@ pub(crate) fn load_limited(bytes: &[u8], budget: ImageBudget, total: u64) -> Res
     // second time when the archive has no history (as the file-based path does).
     let has_history = z.contains("versions/index.json") || z.contains(BRANCH_INDEX);
     let mut raw = if has_history { zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok() } else { None };
-    load_archive(&mut z, raw.as_mut(), budget, total, bytes.len() as u64)
+    load_archive(&mut z, raw.as_mut(), budget, total, bytes.len() as u64, recovery)
 }
 
 fn load_archive<R: std::io::Read + std::io::Seek>(
@@ -637,13 +667,27 @@ fn load_archive<R: std::io::Read + std::io::Seek>(
     budget: ImageBudget,
     total: u64,
     archive_len: u64,
+    recovery: bool,
 ) -> Result<Loaded, FormatError> {
     let packed = z.compressed_size("document.json").unwrap_or(0);
     let limit = document_limit(packed, archive_len);
     let mut unpacked = Unpacked::new(total);
     let text = String::from_utf8(unpacked.read(z, "document.json", limit)?).map_err(|e| FormatError::Corrupt(e.to_string()))?;
-    let (mut doc, mut issues, own_images) = parse_json(&text)?;
-    let ImagesRead { images, unread, past_budget } = read_images(z, own_images.as_ref(), budget, &mut unpacked);
+    let (mut doc, mut issues, own_images) = parse_json_mode(&text, recovery)?;
+    let catalog = if z.contains(remote_document::MEMBER) {
+        if !recovery {
+            return Err(FormatError::Corrupt("network references require a trusted recovery open".into()));
+        }
+        let bytes = unpacked.read(z, remote_document::MEMBER, remote_document::MAX_BYTES)?;
+        serde_json::from_slice::<remote_document::Catalog>(&bytes).map_err(io_err)?
+    } else {
+        remote_document::Catalog::default()
+    };
+    let ImagesRead { mut images, unread, past_budget } = read_images(z, own_images.as_ref(), budget, &mut unpacked);
+    catalog.restore(&mut images);
+    for (key, image) in &doc.images {
+        images.entry(key.clone()).or_insert_with(|| image.clone());
+    }
     report_lost_images(&mut issues, &unread, &past_budget, own_images.as_ref(), &images);
     let images_past_budget = past_budget.len();
     match library::read(z, &images, &mut unpacked) {
@@ -1149,6 +1193,10 @@ fn load_archive_lazy(
     archive_len: u64,
     cache_bytes: u64,
 ) -> Result<Loaded, FormatError> {
+    if z.contains(remote_document::MEMBER) {
+        return Err(external_images());
+    }
+
     use craft_figcraft_format::NativeArchive as _;
 
     let packed = z.compressed_size("document.json").unwrap_or(0);

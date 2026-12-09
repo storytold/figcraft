@@ -55,6 +55,7 @@ struct Frame {
     /// The view's top-left in device pixels (page origin × scale).
     px: (i64, i64),
     fonts: u64,
+    assets: u64,
     /// Areas (page coordinates) of layers whose look depends on where a render cuts them, and the
     /// largest background blur (what backdrops read around).
     sensitive: Arc<Sensitive>,
@@ -232,7 +233,7 @@ enum Prepared {
     Patched(View, Work),
     /// Only a full render will do: the snapped view, its top-left device pixel, the font
     /// generation and what [`sensitive`] finds on the page.
-    Full { snapped: View, px: (i64, i64), fonts: u64, sensitive: Arc<Sensitive> },
+    Full { snapped: View, px: (i64, i64), fonts: u64, assets: u64, sensitive: Arc<Sensitive> },
 }
 
 /// What [`Retained::begin`] did.
@@ -251,6 +252,7 @@ pub struct Steps {
     view: View,
     px: (i64, i64),
     fonts: u64,
+    assets: u64,
     opts: Options,
     sensitive: Arc<Sensitive>,
     pix: Pixmap,
@@ -323,9 +325,9 @@ impl Retained {
     pub fn render(&mut self, doc: &Arc<Document>, page: NodeId, view: &View, opts: &Options) -> Option<(View, &Pixmap, Work)> {
         match self.prepare(doc, page, view, opts)? {
             Prepared::Patched(snapped, work) => Some((snapped, &self.last.as_ref()?.pix, work)),
-            Prepared::Full { snapped, px, fonts, sensitive } => {
+            Prepared::Full { snapped, px, fonts, assets, sensitive } => {
                 let pix = crate::render_view_with(doc, page, &snapped, opts, sensitive.backdrop_blur)?;
-                let frame = self.keep(doc, page, (&snapped, px, fonts), opts, pix, sensitive);
+                let frame = self.keep(doc, page, (&snapped, px, fonts, assets), opts, pix, sensitive);
                 Some((snapped, &frame.pix, Work::Full))
             }
         }
@@ -337,7 +339,7 @@ impl Retained {
     pub fn begin(&mut self, doc: &Arc<Document>, page: NodeId, view: &View, opts: &Options, band_h: u32) -> Option<Begun<'_>> {
         match self.prepare(doc, page, view, opts)? {
             Prepared::Patched(snapped, work) => Some(Begun::Done(snapped, &self.last.as_ref()?.pix, work)),
-            Prepared::Full { snapped, px, fonts, sensitive } => {
+            Prepared::Full { snapped, px, fonts, assets, sensitive } => {
                 // Bands at least twice what they overlap (each draws its overlap again both ways),
                 // so a background blur reaching past `band_h` makes the bands taller.
                 let overlap = crate::overlap_for(sensitive.backdrop_blur, &snapped, u32::MAX).map(|o| o.min(snapped.height));
@@ -345,7 +347,7 @@ impl Retained {
                 // A blur that can't be measured: one piece.
                 let Some(overlap) = overlap else {
                     let pix = crate::render_view_with(doc, page, &snapped, opts, sensitive.backdrop_blur)?;
-                    let frame = self.keep(doc, page, (&snapped, px, fonts), opts, pix, sensitive);
+                    let frame = self.keep(doc, page, (&snapped, px, fonts, assets), opts, pix, sensitive);
                     return Some(Begun::Done(snapped, &frame.pix, Work::Full));
                 };
                 let pix = crate::new_pixmap(snapped.width, snapped.height)?;
@@ -358,6 +360,7 @@ impl Retained {
                     view: snapped,
                     px,
                     fonts,
+                    assets,
                     opts: opts.clone(),
                     sensitive,
                     pix,
@@ -371,8 +374,8 @@ impl Retained {
 
     /// Keep the image `steps` drew (all its bands: see [`Steps::step`]) as a full render.
     pub fn finish(&mut self, steps: Steps) -> (View, &Pixmap) {
-        let Steps { doc, page, view, px, fonts, opts, sensitive, pix, .. } = steps;
-        let frame = self.keep(&doc, page, (&view, px, fonts), &opts, pix, sensitive);
+        let Steps { doc, page, view, px, fonts, assets, opts, sensitive, pix, .. } = steps;
+        let frame = self.keep(&doc, page, (&view, px, fonts, assets), &opts, pix, sensitive);
         (view, &frame.pix)
     }
 
@@ -386,6 +389,7 @@ impl Retained {
             return None;
         };
         let fonts = figcraft_text::layout_generation();
+        let assets = figcraft_assets::cache::generation();
         let last = self.last.take();
         // What the previous render found on the page holds while the document, the page and the
         // fonts (text's ink bounds) stay the same: a zoom works none of it out again.
@@ -409,16 +413,17 @@ impl Retained {
             && last.pix.width() == snapped.width
             && last.pix.height() == snapped.height
             && last.fonts == fonts
+            && last.assets == assets
             // Images are decoded into the file's colour space: a new profile redraws everything.
             && last.doc.color_profile == doc.color_profile
             && let Some((pix, pixels, areas)) = patch(last, doc, page, &snapped, px, opts, &s)
         {
             let work = if pixels == 0 { Work::Reused } else { Work::Partial { pixels } };
-            self.keep(doc, page, (&snapped, px, fonts), opts, pix, s);
+            self.keep(doc, page, (&snapped, px, fonts, assets), opts, pix, s);
             self.patched = areas;
             return Some(Prepared::Patched(snapped, work));
         }
-        Some(Prepared::Full { snapped, px, fonts, sensitive: s })
+        Some(Prepared::Full { snapped, px, fonts, assets, sensitive: s })
     }
 
     /// Keep `pix`, the render of `at`: the snapped view, its top-left device pixel and the font
@@ -427,12 +432,12 @@ impl Retained {
         &mut self,
         doc: &Arc<Document>,
         page: NodeId,
-        at: (&View, (i64, i64), u64),
+        at: (&View, (i64, i64), u64, u64),
         opts: &Options,
         pix: Pixmap,
         sensitive: Arc<Sensitive>,
     ) -> &Frame {
-        let (view, px, fonts) = at;
+        let (view, px, fonts, assets) = at;
         self.last.insert(Frame {
             doc: doc.clone(),
             page,
@@ -449,6 +454,7 @@ impl Retained {
             scale: view.scale.to_bits(),
             px,
             fonts,
+            assets,
             sensitive,
             pix,
         })

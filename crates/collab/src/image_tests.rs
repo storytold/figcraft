@@ -260,3 +260,82 @@ fn a_snapshot_with_a_broken_layer_change_still_fails_to_open() {
     snapshot.push(Change::Set { id: missing, prop: crate::change::Prop::Name, value: Json(json!("x")) });
     assert!(crate::Replica::from_snapshot(snapshot).is_err());
 }
+
+#[test]
+fn review_manifest_images_obey_a_smaller_caller_budget() {
+    let bytes = std::sync::Arc::new(vec![7; 1024]);
+    let manifest = crate::change::ImageChange {
+        source: None,
+        key: "budget".into(),
+        width: 1,
+        height: 1,
+        asset: figcraft_assets::AssetRef::of_arc(&bytes),
+        bytes: Some(figcraft_assets::Blob(bytes)),
+    };
+    for bytes in [manifest.bytes.clone(), None] {
+        let value = Json(serde_json::to_value(crate::change::ImageChange { source: None, bytes, ..manifest.clone() }).unwrap());
+        assert!(image_within("budget", &value, 1023).is_err());
+        assert!(image_within("budget", &value, 1024).is_ok());
+    }
+}
+
+#[test]
+fn a_lazy_archive_snapshot_keeps_its_loader_without_reading_originals() {
+    use figcraft_doc::{ImageData, ImageLoader};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    #[derive(Debug)]
+    struct Store {
+        calls: Arc<AtomicUsize>,
+        bytes: Arc<Vec<u8>>,
+    }
+    impl ImageLoader for Store {
+        fn store_id(&self) -> u64 {
+            71
+        }
+        fn load(&self, _: &str) -> Option<Arc<Vec<u8>>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Some(self.bytes.clone())
+        }
+        fn stream_to(&self, _: &str, out: &mut dyn std::io::Write) -> std::io::Result<bool> {
+            out.write_all(&self.bytes)?;
+            Ok(true)
+        }
+    }
+    let bytes = Arc::new(b"synthetic lazy original".to_vec());
+    let reference = figcraft_assets::AssetRef::of_arc(&bytes);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut doc = Document::new("Synthetic lazy snapshot");
+    doc.images.insert(
+        reference.sha256.clone(),
+        ImageData::lazy(reference.sha256.clone(), reference.len, 1, 1, Arc::new(Store { calls: calls.clone(), bytes: bytes.clone() })),
+    );
+    let replica = crate::Replica::new(doc);
+    let snapshot = replica.snapshot().unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "metadata and a shared snapshot must not read the archive");
+    let change = snapshot.iter().find_map(|change| if let Change::Image(image) = change { Some(image) } else { None }).unwrap();
+    assert!(change.bytes.is_none());
+    assert!(change.source.as_ref().unwrap().is_lazy());
+    assert_eq!(change.data().unwrap().bytes().unwrap(), bytes);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let server = crate::Server::new(replica.document().clone(), "synthetic", crate::Limits::default());
+    let bytes = serde_json::to_vec(&server.state().unwrap()).unwrap();
+    drop(server);
+    let state: crate::server::SessionState = serde_json::from_slice(&bytes).unwrap();
+    let restored = crate::Server::restore(state, "synthetic", crate::Limits::default()).unwrap();
+    assert_eq!(restored.document().images[&reference.sha256].bytes().unwrap().as_slice(), b"synthetic lazy original");
+    let legacy_calls = Arc::new(AtomicUsize::new(0));
+    let legacy_bytes = Arc::new(b"synthetic legacy-key original".to_vec());
+    let legacy = ImageData::lazy(
+        "legacy-fnv-key".into(),
+        legacy_bytes.len() as u64,
+        1,
+        1,
+        Arc::new(Store { calls: legacy_calls.clone(), bytes: legacy_bytes }),
+    );
+    let first = legacy.reference();
+    assert_eq!(legacy.clone().reference(), first);
+    assert_eq!(legacy_calls.load(Ordering::SeqCst), 1, "cloned legacy-key handles share their immutable digest without repeated disk IO");
+}

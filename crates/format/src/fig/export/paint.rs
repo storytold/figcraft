@@ -108,6 +108,9 @@ impl<'d> Exporter<'d> {
 
     /// The hash bytes of image `key`, writing its file once (empty when its bytes aren't there).
     fn image(&mut self, key: &str) -> Vec<u8> {
+        if self.asset_error.is_some() {
+            return Vec::new();
+        }
         let hex = match self.images.get(key) {
             Some(h) => h.clone(),
             None => {

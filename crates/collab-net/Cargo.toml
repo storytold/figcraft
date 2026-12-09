@@ -9,6 +9,9 @@ description = "FigCraft live sessions over the network: the WebSocket transport,
 workspace = true
 
 [dependencies]
+serde.workspace = true
+serde_json.workspace = true
+figcraft-assets.workspace = true
 figcraft-engine = { workspace = true }
 figcraft-collab = { workspace = true }
 figcraft-doc = { workspace = true }
@@ -46,5 +49,7 @@ web-sys = { version = "0.3", features = ["Window", "Location", "WebSocket", "Bin
 windows-registry = "0.6"
 
 [dev-dependencies]
+figcraft-format.workspace = true
+figcraft-render.workspace = true
 proptest = { workspace = true }
 serde_json = { workspace = true }

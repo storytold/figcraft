@@ -143,6 +143,7 @@ struct Exporter<'a> {
     unchanged_layouts: BTreeSet<NodeId>,
     components: Vec<Value>,
     warnings: Vec<String>,
+    asset_error: Option<String>,
 }
 
 /// Write an offline Penpot 2.x archive and warnings for unsupported native features.
@@ -403,6 +404,7 @@ impl<'a> Exporter<'a> {
                 .collect(),
             components: Vec::new(),
             warnings: Vec::new(),
+            asset_error: None,
         }
     }
 
@@ -545,6 +547,9 @@ impl<'a> Exporter<'a> {
             }
         }
         let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
+        if let Some(error) = self.asset_error.take() {
+            return Err(FormatError::Io(error));
+        }
         for media in self.media.values() {
             entries.push((
                 format!("{base}/media/{}.json", media.id),
@@ -895,7 +900,13 @@ impl<'a> Exporter<'a> {
     fn image_fill(&mut self, hash: &str, keep_aspect: bool) -> Option<Value> {
         if !self.media.contains_key(hash) {
             let data = self.doc.images.get(hash)?;
-            let raw = data.bytes()?;
+            let raw = match data.bytes() {
+                Some(bytes) => bytes,
+                None => {
+                    self.asset_error = Some(format!("image {hash}: the original is unavailable"));
+                    return None;
+                }
+            };
             let (mtype, ext, bytes) = match craft_image_codecs::detect(&raw) {
                 Some(craft_image_codecs::Format::Png) => ("image/png", "png", raw.to_vec()),
                 Some(craft_image_codecs::Format::Jpeg) => ("image/jpeg", "jpg", raw.to_vec()),

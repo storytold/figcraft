@@ -597,7 +597,7 @@ fn rejoin_online(file: &Path, s: &mut Session) -> Option<u64> {
 /// temporary file, its images keyed by content hash in `images` beside it (each written once);
 /// false when it couldn't be written (the copy before it is still there).
 fn write_atomic(path: &Path, uid: u64, doc: &figcraft_engine::doc::Document, versions: &[Version], branches: &[Branch], images: &Images) -> bool {
-    let Ok(copy) = figcraft_format::save_bytes_images_beside(doc, versions, branches) else { return false };
+    let Ok(copy) = figcraft_format::save_recovery_bytes_images_beside(doc, versions, branches) else { return false };
     // Claimed before they are looked for, so they aren't removed meanwhile.
     images.claim(uid, copy.images.keys().cloned());
     // The images first: a copy never lists an image that isn't on disk yet.
@@ -761,7 +761,7 @@ pub fn recover_all(root: &Path, s: &mut Session) -> Recovered {
             return;
         }
         let before: Vec<u64> = s.docs.iter().map(|d| d.uid).collect();
-        if s.execute("file.recover", &json!({"path": file.to_string_lossy()})).is_ok() {
+        if figcraft_engine::cmd::file::recover_app_owned(s, &file.to_string_lossy()).is_ok() {
             out.copies += 1;
             if let Some(uid) = s.docs.iter().map(|d| d.uid).find(|u| !before.contains(u)) {
                 out.waiting.push(Waiting { until: Until::Copied(uid), copy: file.to_path_buf(), _lock: lock.cloned() });

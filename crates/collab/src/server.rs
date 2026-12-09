@@ -179,6 +179,16 @@ pub struct Server {
     delta_cache: Option<(u64, Vec<u8>)>,
 }
 
+/// Server snapshots must survive dropping every in-process archive loader before reopening.
+fn materialize_changes(changes: &mut [Change]) -> Result<(), Error> {
+    for change in changes {
+        if let Change::Image(image) = change {
+            image.materialize()?;
+        }
+    }
+    Ok(())
+}
+
 impl std::fmt::Debug for Server {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Server")
@@ -261,7 +271,7 @@ impl Server {
 
     /// The session's state, to save (see [`restore`](Self::restore)).
     pub fn state(&self) -> Result<SessionState, Error> {
-        Ok(SessionState {
+        let mut state = SessionState {
             session: self.session,
             snapshot: self.state.snapshot()?,
             seq: self.seq,
@@ -272,7 +282,21 @@ impl Server {
             log: self.log.iter().cloned().collect(),
             branches: self.wire_branches(),
             branch_versions: self.branches.iter().map(|b| BranchHistory { branch: b.id.clone(), versions: wire_versions(b) }).collect(),
-        })
+        };
+        materialize_changes(&mut state.snapshot)?;
+        for batch in &mut state.log {
+            materialize_changes(&mut batch.changes)?;
+        }
+        for branch in &mut state.branches {
+            materialize_changes(&mut branch.base_diff)?;
+            materialize_changes(&mut branch.head_diff)?;
+        }
+        for history in &mut state.branch_versions {
+            for version in &mut history.versions {
+                materialize_changes(&mut version.diff)?;
+            }
+        }
+        Ok(state)
     }
 
     /// A session carrying on from a saved [`state`](Self::state) (nobody is connected yet; clients
@@ -463,6 +487,19 @@ impl Server {
     /// The authoritative state (document and positions).
     pub fn replica(&self) -> &Replica {
         &self.state
+    }
+
+    /// Original backing from this file's main document, branches or retained branch history.
+    /// Callers authorize the resource against the room catalog before asking for its source.
+    pub fn asset_image(&self, asset: &figcraft_assets::AssetRef) -> Option<figcraft_doc::ImageData> {
+        self.state.asset_image(asset).or_else(|| {
+            self.branches.iter().find_map(|branch| {
+                std::iter::once(&branch.base)
+                    .chain(std::iter::once(&branch.head))
+                    .chain(branch.versions.iter().map(|version| &version.doc))
+                    .find_map(|replica| replica.asset_image(asset))
+            })
+        })
     }
 
     /// The sequence number of the last accepted batch (0: none yet).
@@ -704,6 +741,7 @@ impl Server {
             | ClientMsg::Plugins(_)
             | ClientMsg::OpenHosting(_)
             | ClientMsg::Resolve(_)
+            | ClientMsg::FetchAsset(_)
             | ClientMsg::ResolveTeam(_)
             | ClientMsg::Report { .. } => {
                 vec![Outgoing::To(from, ServerMsg::Refused { reason: "managing files and libraries needs a connection of its own".into() })]
@@ -1614,6 +1652,7 @@ pub fn weight(changes: &[Change]) -> usize {
             Change::Put { value, .. } => 64 + json(&value.0),
             Change::Delete { .. } => 16,
             Change::Remove { .. } => 64,
+            Change::Image(image) => 128usize.saturating_add(image.bytes.as_ref().map_or(0, |bytes| bytes.0.len())),
         })
         .fold(0, usize::saturating_add)
 }
