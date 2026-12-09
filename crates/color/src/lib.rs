@@ -605,11 +605,12 @@ impl ImagePaint {
 
     /// The crop transform in effect: the stored one, or (when unset) the Fill placement so that
     /// switching to Crop keeps the picture where it was.
+    /// Any stored crop that can be inverted holds, also one that turns or mirrors the picture
+    /// (a boolean group's); only crop editing needs an upright one ([`Self::is_upright`]).
     pub fn effective_crop(&self, iw: f64, ih: f64, w: f64, h: f64) -> [f64; 6] {
         if let Some(c) = self.crop
             && c.iter().all(|v| v.is_finite())
-            && c[0].abs() > 1e-9
-            && c[3].abs() > 1e-9
+            && (c[0] * c[3] - c[1] * c[2]).abs() > 1e-18
         {
             return c;
         }
@@ -669,8 +670,12 @@ impl ImagePaint {
     /// crop handles can edit. The picture stays where it was.
     pub fn fold_quarter_turns(&mut self) {
         let Some(mut c) = self.crop else { return };
-        // How near the crop is to upright: the cosine of its turn on each axis.
-        let upright = |c: [f64; 6]| c[0] / c[0].hypot(c[1]).max(1e-300) + c[3] / c[2].hypot(c[3]).max(1e-300);
+        // How near the crop is to upright: first how near its axes lie to the box's, whichever way
+        // they point (a mirrored crop's axes point against each other), then how few point back.
+        let upright = |c: [f64; 6]| {
+            let (x, y) = (c[0] / c[0].hypot(c[1]).max(1e-300), c[3] / c[2].hypot(c[3]).max(1e-300));
+            4.0 * (x.abs() + y.abs()) + x + y
+        };
         let (mut best, mut turns) = (c, 0);
         for q in 1..4 {
             // One more clockwise quarter turn of the image moves its uv (u, v) to (1 - v, u).

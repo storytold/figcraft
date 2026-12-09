@@ -248,20 +248,22 @@ enum Picture {
     TiltedTiled,
     /// Flipped horizontally: the group's crop mirrors the image, which crop mode can't edit.
     Mirrored,
+    /// Turned a quarter and flipped horizontally: a mirrored crop, whatever the image's turn.
+    TurnedMirrored,
 }
 
 impl Picture {
     /// Turn, flip and tile `image` as the case asks.
     fn apply(self, s: &mut Session, image: NodeId) {
         let turn = match self {
-            Picture::Turned | Picture::TurnedTiled => 90,
+            Picture::Turned | Picture::TurnedTiled | Picture::TurnedMirrored => 90,
             Picture::Tilted | Picture::TiltedTiled => 30,
             Picture::Plain | Picture::Tiled | Picture::Mirrored => 0,
         };
         if turn != 0 {
             ex(s, "node.set", json!({"ids": [image], "props": {"rotation": turn}}));
         }
-        if matches!(self, Picture::Mirrored) {
+        if matches!(self, Picture::Mirrored | Picture::TurnedMirrored) {
             ex(s, "object.flipH", json!({"ids": [image]}));
         }
         if matches!(self, Picture::Tiled | Picture::TurnedTiled | Picture::TiltedTiled) {
@@ -293,6 +295,7 @@ fn boolean_groups_keep_an_image_where_it_was() {
         ("bool.subtract", false, Picture::Tilted, [180.0, 120.0, 100.0, 60.0], [(111.0, 93.0), (90.0, 90.0), (130.0, 100.0)]),
         ("bool.subtract", false, Picture::TiltedTiled, [180.0, 120.0, 100.0, 60.0], [(111.0, 93.0), (90.0, 90.0), (130.0, 100.0)]),
         ("bool.subtract", false, Picture::Mirrored, [150.0, 20.0, 100.0, 60.0], plain_cut),
+        ("bool.subtract", false, Picture::TurnedMirrored, [50.0, 20.0, 100.0, 60.0], [(10.0, 40.0), (50.0, 120.0), (30.0, 160.0)]),
     ];
     for (cmd, image_on_top, picture, [x, y, w, h], points) in cases {
         let why = format!("{cmd} on a {picture:?} image");
@@ -329,7 +332,9 @@ fn boolean_groups_keep_an_image_where_it_was() {
                 assert!(figcraft_doc::color::ImagePaint::is_upright(c), "{why}: an upright crop for the handles: {c:?}");
                 assert!(x0 < x1 && y0 < y1 && x1 - x0 <= 1.0 + 1e-9 && y1 - y0 <= 1.0 + 1e-9, "{why}: the handles' box is inside the group's");
             }
-            Picture::Tilted | Picture::Mirrored => assert!(crop.is_err(), "{why}: crop mode would lose the turn or the reflection"),
+            Picture::Tilted | Picture::Mirrored | Picture::TurnedMirrored => {
+                assert!(crop.is_err(), "{why}: crop mode would lose the turn or the reflection")
+            }
             _ => {}
         }
     }
