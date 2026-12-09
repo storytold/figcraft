@@ -386,6 +386,8 @@ mod proto_variant_connect_tests;
 #[cfg(test)]
 mod region_fill_rows_tests;
 #[cfg(test)]
+mod region_video_fill_tests;
+#[cfg(test)]
 mod resources_tests;
 #[cfg(test)]
 mod restore_tests;
