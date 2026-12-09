@@ -240,12 +240,16 @@ fn layout_grids(app: &FigApp, painter: &egui::Painter, doc: &Document, c: NodeId
     let w = doc.world_transform(c);
     for g in n.grids.iter().filter(|g| g.visible) {
         let col = doc_c32(painter.ctx(), g.color);
+        let outlined = figcraft_layout::grid_outlined(g);
         for r in figcraft_layout::grid_lines(g, n.width, n.height) {
             let a = w * Point::new(r.x0, r.y0);
             let b = w * Point::new(r.x1, r.y1);
             let (sa, sb) = (app.to_screen(a.x, a.y), app.to_screen(b.x, b.y));
             if g.kind == figcraft_doc::GridKind::Grid {
                 painter.line_segment([sa, sb], stroke(col, 1.0));
+            } else if outlined {
+                // Opaque columns and rows: their edges only, so the artwork stays visible.
+                painter.rect_stroke(Rect::from_two_pos(sa, sb), CornerRadius::ZERO, stroke(col, 1.0), egui::StrokeKind::Inside);
             } else {
                 painter.rect_filled(Rect::from_two_pos(sa, sb), CornerRadius::ZERO, col);
             }
