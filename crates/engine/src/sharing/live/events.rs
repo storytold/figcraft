@@ -26,6 +26,7 @@ fn reset_for_reconnect(live: &mut Live) {
     live.shared_versions = false;
     live.chats.clear();
     live.chat.clear();
+    live.high_fives = false;
     live.hands.clear();
     live.spotlight = None;
     // What the dropped connection had waiting goes again once it is back.
@@ -291,7 +292,11 @@ impl Session {
         let Some(live) = self.live.sessions.get_mut(&id) else { return };
         let name = live.peers.get(&peer).map(|p| p.name.clone());
         match (sig.kind.as_str(), name) {
-            (Signal::READY, _) if live.info.as_ref().is_some_and(|i| i.me == peer) => {
+            // The host takes high-fives too.
+            (Signal::READY, _) if sig.text == Signal::HIGH_FIVE && live.info.as_ref().is_some_and(|i| i.me == peer) => {
+                live.high_fives = true;
+            }
+            (Signal::READY, _) if sig.text.is_empty() && live.info.as_ref().is_some_and(|i| i.me == peer) => {
                 live.signals = true;
                 if live.spotlighting {
                     self.live.send(id, [ClientMsg::Signal(Signal::spotlight(true))]);

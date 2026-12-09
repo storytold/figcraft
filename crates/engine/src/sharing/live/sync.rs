@@ -503,6 +503,7 @@ impl Session {
             "follow": l.follow,
             "signals": l.signals,
             "chat": l.chat,
+            "highFives": l.high_fives,
             "highFive": info.map_or(Value::Null, |i| super::high_five::hand_json(&l.hands, i.me)),
             "spotlight": l.spotlight,
             "spotlighting": l.spotlighting,

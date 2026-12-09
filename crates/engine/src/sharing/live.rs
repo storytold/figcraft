@@ -146,6 +146,9 @@ pub struct Live {
     pub spotlight: Option<u32>,
     /// You spotlight: everyone follows you.
     pub spotlighting: bool,
+    /// The host passes high-fives on (it said so after its `ready`; a host that reads signals but
+    /// is older than high-fives doesn't).
+    pub high_fives: bool,
     /// The hands raised for high-fives, yours among them (under your client id).
     pub hands: Hands,
     /// The branches of the session's file made or last updated from main in this session: every

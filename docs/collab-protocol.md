@@ -304,7 +304,7 @@ Client → server:
 | `Admin {publish {name, snapshot} \| files \| links {file} \| createLink {file, access, label} \| revoke {file, link} \| remove {file}}` | A request on a managing connection; each gets one `Admin` reply, in order. |
 | `OpenLibrary {protocol, file, token, client_version}` | Instead of `Hello`: use a file's team library with one of the file's share links. |
 | `Library {fetch {have?, usage?} \| publish {archive} \| usage \| reportDetached {file, components} \| detached \| reportInserted {file, components} \| actions \| reportAssets {file, styles, variables} \| assets \| reportAssetActions {file, inserted, detached} \| assetActions}` | A request on a library connection; each gets one `Library` reply, in order. `usage` is `{file, components: [(id, instances)]}`; `reportDetached` gives the asking file's detached instances per component the same way (answered `noted`), `detached` asks for every file's. The last two are newer: a server from before them can't read them and refuses the request. |
-| `Signal {kind, text}` | Ephemeral presence, only after the server's `ready`: `chat` (the cursor chat message; empty: closed), `spotlight` (`"on"`, or empty: stopped), `highFive` (the client id, in decimal, of the person a hand is raised to; at most one a second per client) or `name` (your new name: the server keeps it, cleaned like a hello's, and sends everyone, you too, your `PeerJoined`; never passed on as a signal). |
+| `Signal {kind, text}` | Ephemeral presence, only after the server's `ready`: `chat` (the cursor chat message; empty: closed), `spotlight` (`"on"`, or empty: stopped), `highFive` (the client id, in decimal, of the person a hand is raised to; at most one a second per client; only from a client whose hello announced `high-fives`) or `name` (your new name: the server keeps it, cleaned like a hello's, and sends everyone, you too, your `PeerJoined`; never passed on as a signal). |
 | `OpenPlugins {protocol, key, client_version}` | Instead of `Hello`: use the server's plugin directory; `key` empty to browse, the server key to publish too. |
 | `OpenHosting {protocol, client_version, file, owner}` | Instead of `Hello`: ask about the server's hosting; publish without the key (`Admin publish`) when it is open to the public; with a file's id and owner token, manage that file (`Admin links \| createLink \| revoke \| rename \| remove` of it). Answered with `Hosting` or `Refused`. |
 | `Admin {rename {file, name} \| listing \| reports \| block {ip} \| unblock {ip} \| blocked}` | Later managing requests: rename a file on the server, the files with what the operator moderates by, the reports, blocking addresses (an IPv6 address: its /64). Owner tokens may only rename their file. |
@@ -526,7 +526,7 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   follows it); the presenter leaving or stopping ends it. While you spotlight a banner says so,
   with Stop. After a reconnect your spotlight goes out again once the host says it reads signals.
   With no accounts, anyone in a session can spotlight.
-- **High-fives.** Waving your pointer quickly side to side next to someone's cursor (three
+- **High-fives.** Waving your pointer itself quickly side to side next to someone's cursor (three
   changes of direction within a second, each stroke at least 16 pixels and more across than up
   or down, their cursor within 160 pixels on your page) raises a hand at your pointer to them: a
   `highFive` signal naming their client id, which everyone in the session sees at your cursor.
@@ -535,8 +535,19 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   answers fades after its 4 seconds. Reduced motion keeps the hands still, without the burst, and
   makes them vanish without fading. A hand goes up at most once a second per person: the host
   drops the ones that come sooner, and so does each app. Agents use `collab.highFive {peer}`;
-  `collab.peers` shows each hand that is up (`highFive: {to, clapped}`). A host older than this
-  version drops high-fives, and an older app skips them.
+  `collab.peers` shows each hand that is up (`highFive: {to, clapped}`). Only the pointer's own
+  movement on the screen counts: the view panning or zooming under a still pointer never makes a
+  wave, and neither does moving with a button held or during a drag; a held button, a drag or
+  leaving the canvas starts the wave over.
+  High-fives are negotiated on their own, on top of signals: a client that reads them adds the
+  word `high-fives` to its hello's `client_version` (`"0.3.1 signals … high-fives"`), and a
+  server that takes them answers such a client right after its `ready` with a second `ready`
+  whose text is `highFive`. The server passes a high-five on only from and to clients that
+  announced the word, so an app that reads signals but not high-fives never gets one. An app
+  raises hands only after the host's `ready` for `highFive`: against a host that reads signals
+  but is older than high-fives, `collab.highFive` says so and nothing is sent (`highFives` in
+  `collab.peers` is false). Apps from before high-fives drop a `ready` with a text, so they never
+  take it for the plain one.
 - **Signals are presence**: never in the document, the log or a saved state; the server keeps only
   who spotlights (for newcomers). It cleans each one (unknown kinds, malformed spotlights, a
   high-five that doesn't name someone else in the session or comes within a second of the

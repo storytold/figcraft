@@ -266,12 +266,16 @@ pub fn track_pointer(app: &mut FigApp, ctx: &egui::Context) {
         ui.seen = None;
         return;
     }
-    let at = ctx.input(|i| i.pointer.hover_pos()).filter(|p| app.canvas.rect.contains(*p)).map(|p| app.to_page(p)).map(|p| (p.x, p.y));
+    let (hover, held) = ctx.input(|i| (i.pointer.hover_pos(), i.pointer.any_down()));
+    let hover = hover.filter(|p| app.canvas.rect.contains(*p));
+    let at = hover.map(|p| app.to_page(p)).map(|p| (p.x, p.y));
     if at != app.ui.live.seen {
         app.ui.live.seen = at;
-        // A quick wave next to someone's cursor raises your hand to them (a high-five).
-        let zoom = app.session.ds().map_or(1.0, |d| d.view.zoom);
-        app.session.live_pointer(at, zoom);
+        // A quick wave of the pointer itself next to someone's cursor raises your hand to them (a
+        // high-five); not while a button is held (a drag, a pan) or a gesture is under way.
+        let busy = held || app.session.tool.busy();
+        let screen = hover.filter(|_| !busy).map(|p| (f64::from(p.x), f64::from(p.y)));
+        app.session.live_pointer(at, screen);
     }
 }
 

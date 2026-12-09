@@ -19,14 +19,18 @@ fn sent(script: &Arc<Mutex<Script>>) -> Vec<Signal> {
     script.lock().unwrap().msgs.iter().filter_map(|m| if let ClientMsg::Signal(s) = m { Some(s.clone()) } else { None }).collect()
 }
 
-/// Joined as client 2 with Hana (1) and Ada (3) in the session; `ready`: the host reads signals.
+/// Joined as client 2 with Hana (1) and Ada (3) in the session; `ready`: the host reads signals,
+/// high-fives among them.
 fn joined(ready: bool) -> (Session, Arc<Mutex<Script>>) {
+    joined_with(if ready { vec![Signal::ready(), Signal::ready_for(Signal::HIGH_FIVE)] } else { Vec::new() })
+}
+
+/// [`joined`], the host saying `readies` about you after the welcome.
+fn joined_with(readies: Vec<Signal>) -> (Session, Arc<Mutex<Script>>) {
     let (mut s, script) = session();
     s.execute("collab.join", &json!({"link": "figcraft://join?host=a:1&file=f&token=t"})).unwrap();
     let mut events = vec![Event::Welcome { info: info(Role::Guest, 2), peers: vec![peer(1, "Hana"), peer(3, "Ada")] }];
-    if ready {
-        events.push(Event::Signal(2, Signal::ready()));
-    }
+    events.extend(readies.into_iter().map(|r| Event::Signal(2, r)));
     push(&script, events);
     s.live_poll();
     (s, script)
@@ -171,6 +175,26 @@ fn high_fives_need_a_session_whose_host_reads_them() {
     let err = s.execute("collab.highFive", &json!({"peer": 1})).unwrap_err().to_string();
     assert!(err.contains("older version"), "{err}");
     assert!(sent(&script).is_empty());
+    // A host that reads signals but is older than high-fives: chat works, high-fives don't.
+    let (mut s, script) = joined_with(vec![Signal::ready()]);
+    assert!(s.live().signals && !s.live().high_fives);
+    let err = s.execute("collab.highFive", &json!({"peer": 1})).unwrap_err().to_string();
+    assert!(err.contains("older version without high-fives"), "{err}");
+    assert!(sent(&script).is_empty(), "nothing goes out for the host to drop");
+    assert_eq!(s.live_summary()["highFives"], false);
+    s.execute("collab.cursorChat", &json!({"text": "hi"})).unwrap();
+    // Someone else's "ready for high-fives" isn't the host speaking to you.
+    push(&script, vec![Event::Signal(1, Signal::ready_for(Signal::HIGH_FIVE))]);
+    s.live_poll();
+    assert!(!s.live().high_fives);
+    push(&script, vec![Event::Signal(2, Signal::ready_for(Signal::HIGH_FIVE))]);
+    s.live_poll();
+    assert!(s.live().high_fives);
+    assert_eq!(s.live_summary()["highFives"], true);
+    // A reconnect forgets it until the host says so again.
+    push(&script, vec![Event::Status(crate::live::Status::Reconnecting { attempt: 1 })]);
+    s.live_poll();
+    assert!(!s.live().high_fives);
 }
 
 #[test]
@@ -209,6 +233,13 @@ fn your_high_five_goes_to_someone_in_the_session_at_most_once_a_gap() {
     let err = s.execute("collab.highFive", &json!({"peer": 3})).unwrap_err().to_string();
     assert!(err.contains("wait a moment"), "{err}");
     assert_eq!(sent(&script), vec![Signal::high_five(1)], "too soon: not sent");
+    // Hana leaving takes your hand to her, not your wait (the host keeps it too).
+    push(&script, vec![Event::PeerLeft(1)]);
+    s.live_poll();
+    assert!(s.live().hands.get(2, Instant::now()).is_none());
+    let err = s.execute("collab.highFive", &json!({"peer": 3})).unwrap_err().to_string();
+    assert!(err.contains("wait a moment"), "{err}");
+    assert_eq!(sent(&script).len(), 1);
 }
 
 #[test]
@@ -248,10 +279,13 @@ fn a_wave_next_to_someones_cursor_raises_your_hand_to_them() {
     let at = |x: f64, y: f64| Presence { cursor: Some((page, x, y)), ..Default::default() };
     push(&script, vec![Event::Presence(1, at(100.0, 100.0)), Event::Presence(3, at(400.0, 100.0))]);
     s.live_poll();
-    // Side to side and back twice, 40 pixels each way.
+    // The pointer side to side and back twice, 40 screen pixels each way, the view at `zoom` (the
+    // screen point is the page point times the zoom: the view isn't panned).
     let wave = |s: &mut Session, x0: f64, zoom: f64| {
+        s.ds_mut().unwrap().view.zoom = zoom;
         for dx in [0.0, 20.0, 40.0, 20.0, 0.0, 20.0, 40.0, 20.0, 0.0] {
-            s.live_pointer(Some((x0 + dx / zoom, 120.0)), zoom);
+            let x = x0 + dx / zoom;
+            s.live_pointer(Some((x, 120.0)), Some((x * zoom, 120.0 * zoom)));
         }
     };
     // Far from everyone: nothing.
@@ -260,7 +294,7 @@ fn a_wave_next_to_someones_cursor_raises_your_hand_to_them() {
     assert_eq!(s.live().cursor, Some((1000.0, 120.0)), "the pointer is your cursor");
     // Just moving past someone: nothing.
     for x in [60.0, 80.0, 100.0, 120.0, 140.0] {
-        s.live_pointer(Some((x, 120.0)), 1.0);
+        s.live_pointer(Some((x, 120.0)), Some((x, 120.0)));
     }
     assert!(sent(&script).is_empty());
     // Next to Hana: your hand goes up to her (the nearest).
@@ -277,6 +311,64 @@ fn a_wave_next_to_someones_cursor_raises_your_hand_to_them() {
     wave(&mut s, 120.0, 0.1);
     assert_eq!(sent(&script), vec![Signal::high_five(3)]);
     // Off the canvas: no cursor, and nothing.
-    s.live_pointer(None, 1.0);
+    s.live_pointer(None, None);
     assert_eq!(s.live().cursor, None);
+}
+
+#[test]
+fn only_the_pointer_itself_waves() {
+    let (mut s, script) = joined(true);
+    let page = s.page().unwrap();
+    push(&script, vec![Event::Presence(1, Presence { cursor: Some((page, 100.0, 100.0)), ..Default::default() })]);
+    s.live_poll();
+    let side_to_side = [0.0, 20.0, 40.0, 20.0, 0.0, 20.0, 40.0, 20.0, 0.0];
+    // The view panning side to side under a still pointer moves your cursor on the page, not the
+    // pointer: no wave.
+    for dx in side_to_side {
+        s.live_pointer(Some((120.0 + dx, 120.0)), Some((500.0, 300.0)));
+    }
+    assert!(sent(&script).is_empty());
+    assert_eq!(s.live().cursor, Some((120.0, 120.0)), "your cursor still follows the page");
+    // A drag (a button held, or a gesture under way) is no gesture sample: the same movement
+    // while dragging sends nothing.
+    for dx in side_to_side {
+        s.live_pointer(Some((120.0 + dx, 120.0)), None);
+    }
+    assert!(sent(&script).is_empty());
+    // A drag in the middle of a wave starts it over: half a wave, a drag step, half a wave.
+    s.live_pointer(None, None);
+    for (i, dx) in side_to_side.iter().enumerate() {
+        let screen = (i != 4).then_some((120.0 + dx, 120.0));
+        s.live_pointer(Some((120.0 + dx, 120.0)), screen);
+    }
+    assert!(sent(&script).is_empty());
+    // Leaving the canvas does too.
+    s.live_pointer(None, None);
+    for (i, dx) in side_to_side.iter().enumerate() {
+        if i == 4 {
+            s.live_pointer(None, None);
+        } else {
+            s.live_pointer(Some((120.0 + dx, 120.0)), Some((120.0 + dx, 120.0)));
+        }
+    }
+    assert!(sent(&script).is_empty());
+    // A whole wave of the pointer itself does it.
+    s.live_pointer(None, None);
+    for dx in side_to_side {
+        s.live_pointer(Some((120.0 + dx, 120.0)), Some((120.0 + dx, 120.0)));
+    }
+    assert_eq!(sent(&script), vec![Signal::high_five(1)]);
+}
+
+#[test]
+fn a_host_without_high_fives_gets_no_wave() {
+    let (mut s, script) = joined_with(vec![Signal::ready()]);
+    let page = s.page().unwrap();
+    push(&script, vec![Event::Presence(1, Presence { cursor: Some((page, 100.0, 100.0)), ..Default::default() })]);
+    s.live_poll();
+    for dx in [0.0, 20.0, 40.0, 20.0, 0.0, 20.0, 40.0, 20.0, 0.0] {
+        s.live_pointer(Some((120.0 + dx, 120.0)), Some((120.0 + dx, 120.0)));
+    }
+    assert!(sent(&script).is_empty());
+    assert_eq!(s.live().hands.showing(Instant::now()).count(), 0);
 }

@@ -12,7 +12,7 @@ use crate::message::{
     Accepted, Access, BranchEvent, BranchReq, BranchStatus, BranchVersionEvent, BranchVersionReq, CatchUp, ClientMsg, Hello, MAX_SHARED_BRANCHES,
     MAX_SHARED_VERSION_DESCRIPTION, MAX_SHARED_VERSION_NAME, MAX_SHARED_VERSIONS, PROTOCOL, Peer, Presence, Processed, Resume, ServerMsg,
     SharedBranch, SharedVersion, Signal, reads_branch_versions, reads_branches, reads_comments, reads_delta_snapshot, reads_design_review,
-    reads_signals,
+    reads_high_fives, reads_signals,
 };
 use crate::replica::{Mode, Replica, create_change};
 use crate::{Error, Limits, diff, docprops, same_secret};
@@ -174,6 +174,8 @@ pub struct Server {
     /// When each connected client last raised a hand that was passed on (high-fives are rate
     /// limited per sender, on top of the transport's signal limit).
     high_fives: BTreeMap<u32, Instant>,
+    /// The connected clients that read high-fives (they announced [`crate::message::HIGH_FIVES`] with signals).
+    high_five_capable: BTreeSet<u32>,
     /// Saved history this server restored or replayed left image entries out (or may give a
     /// resuming client other bytes under a key it holds): every resuming client catches up with
     /// the snapshot, not the log.
@@ -259,6 +261,7 @@ impl Server {
             design_review: BTreeSet::new(),
             spotlight: None,
             high_fives: BTreeMap::new(),
+            high_five_capable: BTreeSet::new(),
             resync: false,
             delta_cache: None,
         }
@@ -556,6 +559,7 @@ impl Server {
         let processed = self.issued.get(&id).cloned().unwrap_or_default();
         self.presence.remove(&id);
         let signals = reads_signals(&hello.client_version);
+        let hello_version = hello.client_version.clone();
         let branches = reads_branches(&hello.client_version);
         let branch_versions = branches && reads_branch_versions(&hello.client_version);
         let peer = Peer { client_id: id, name: hello.name, color: hello.color };
@@ -571,11 +575,18 @@ impl Server {
         if signals {
             self.signals.insert(id);
             outs.push(Outgoing::To(id, ServerMsg::Signal { client_id: id, signal: Signal::ready() }));
+            if reads_high_fives(&hello_version) {
+                self.high_five_capable.insert(id);
+                outs.push(Outgoing::To(id, ServerMsg::Signal { client_id: id, signal: Signal::ready_for(Signal::HIGH_FIVE) }));
+            } else {
+                self.high_five_capable.remove(&id);
+            }
             if let Some(p) = self.spotlight.filter(|p| *p != id) {
                 outs.push(Outgoing::To(id, ServerMsg::Signal { client_id: p, signal: Signal::spotlight(true) }));
             }
         } else {
             self.signals.remove(&id);
+            self.high_five_capable.remove(&id);
         }
         if branches {
             self.branches_capable.insert(id);
@@ -622,6 +633,7 @@ impl Server {
         self.acked.remove(&id);
         self.limited.remove(&id);
         self.signals.remove(&id);
+        self.high_five_capable.remove(&id);
         self.branches_capable.remove(&id);
         self.branch_versions_capable.remove(&id);
         self.design_review.remove(&id);
@@ -635,13 +647,13 @@ impl Server {
         }
     }
 
-    /// Client `from` may raise a hand to client `to` at `now`: `to` is someone else in the session
-    /// and `from`'s last high-five passed on is at least [`Signal::HIGH_FIVE_GAP_MS`] old. Noted
-    /// as `from`'s latest when it may.
+    /// Client `from` may raise a hand to client `to` at `now`: `from` announced it reads
+    /// high-fives, `to` is someone else in the session and `from`'s last high-five passed on is at
+    /// least [`Signal::HIGH_FIVE_GAP_MS`] old. Noted as `from`'s latest when it may.
     pub(crate) fn high_five_ok(&mut self, from: u32, to: u32, now: Instant) -> bool {
         let gap = Duration::from_millis(Signal::HIGH_FIVE_GAP_MS);
         let too_soon = self.high_fives.get(&from).is_some_and(|at| now.saturating_duration_since(*at) < gap);
-        if to == from || !self.peers.contains_key(&to) || too_soon {
+        if !self.high_five_capable.contains(&from) || to == from || !self.peers.contains_key(&to) || too_soon {
             return false;
         }
         self.high_fives.insert(from, now);
@@ -710,7 +722,9 @@ impl Server {
                         self.spotlight = None;
                     }
                 }
-                let to = self.signals.iter().filter(|id| **id != from);
+                // High-fives only to the clients that read them; the rest to every signal reader.
+                let readers = if sig.kind == Signal::HIGH_FIVE { &self.high_five_capable } else { &self.signals };
+                let to = readers.iter().filter(|id| **id != from);
                 to.map(|id| Outgoing::To(*id, ServerMsg::Signal { client_id: from, signal: sig.clone() })).collect()
             }
             ClientMsg::Ack { seq } => {

@@ -65,6 +65,11 @@ pub const BRANCH_VERSIONS: &str = "branch-versions";
 /// say so (older ones get entries without hosts, and refuse such plugins when installing).
 pub const PLUGIN_HOSTS: &str = "plugin-hosts";
 
+/// The word a client puts in its [`Hello::client_version`] (with [`SIGNALS`]) when it reads
+/// [`Signal::HIGH_FIVE`]: a server that takes them says so with [`Signal::ready_for`] after its
+/// `ready`, and passes high-fives on only to clients that announced this word.
+pub const HIGH_FIVES: &str = "high-fives";
+
 /// What a client answers itself, without sending it, to a [`PluginReq::PublishWithHosts`] when the
 /// server opened its directory with [`PluginReply::Ready`]: an older server, which couldn't show the
 /// hosts the plugin reads from the web.
@@ -73,7 +78,7 @@ pub const NO_PLUGIN_HOSTS: &str = "this server's plugin directory can't show the
 /// The `client_version` this build announces: its version, then what it reads beyond the protocol.
 pub fn client_version() -> String {
     format!(
-        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {PLUGIN_HOSTS}",
+        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {PLUGIN_HOSTS} {HIGH_FIVES}",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -86,6 +91,11 @@ fn announces(client_version: &str, word: &str) -> bool {
 /// A [`Hello::client_version`] that announces [`SIGNALS`].
 pub fn reads_signals(client_version: &str) -> bool {
     announces(client_version, SIGNALS)
+}
+
+/// A [`Hello::client_version`] that announces [`SIGNALS`] and [`HIGH_FIVES`].
+pub fn reads_high_fives(client_version: &str) -> bool {
+    reads_signals(client_version) && announces(client_version, HIGH_FIVES)
 }
 
 /// A [`Hello::client_version`] that announces [`HOSTING`].
@@ -348,6 +358,13 @@ impl Signal {
         Signal { kind: Signal::READY.into(), text: String::new() }
     }
 
+    /// From the server, about the client itself, after its [`ready`](Self::ready): it takes and
+    /// passes on signals of `kind` too (only [`Signal::HIGH_FIVE`] so far). Clients from before it
+    /// drop a `ready` with a text, so they never take it for the plain one.
+    pub fn ready_for(kind: &str) -> Signal {
+        Signal { kind: Signal::READY.into(), text: kind.into() }
+    }
+
     pub fn name(name: &str) -> Signal {
         Signal { kind: Signal::NAME.into(), text: name.into() }
     }
@@ -406,7 +423,7 @@ impl Signal {
                 Some(Signal::chat(if text.trim().is_empty() { "" } else { &text }))
             }
             Signal::SPOTLIGHT if self.text.is_empty() || self.on() => Some(self),
-            Signal::READY if self.text.is_empty() => Some(self),
+            Signal::READY if self.text.is_empty() || self.text == Signal::HIGH_FIVE => Some(self),
             Signal::EMOTE => self.emote_of().map(|(kind, page, x, y)| Signal::emote(kind, page, x, y)),
             Signal::HIGH_FIVE => self.high_five_of().map(Signal::high_five),
             Signal::NAME => {

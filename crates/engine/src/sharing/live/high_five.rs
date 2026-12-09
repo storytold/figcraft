@@ -66,11 +66,13 @@ impl Hand {
     }
 }
 
-/// The hands up in a session, by who raised them (you among them, under your client id), and the
-/// wave your pointer is making.
+/// The hands up in a session, by who raised them (you among them, under your client id), when
+/// each person last raised one (the rate limit, kept apart from the hands that show), and the wave
+/// your pointer is making.
 #[derive(Default)]
 pub struct Hands {
     by: BTreeMap<u32, Hand>,
+    raised: BTreeMap<u32, Instant>,
     wave: Wave,
 }
 
@@ -88,7 +90,7 @@ impl Hands {
     /// `who` may raise a hand at `now`: their last one went up at least
     /// [`Signal::HIGH_FIVE_GAP_MS`] ago.
     pub(crate) fn may_raise(&self, who: u32, now: Instant) -> bool {
-        self.by.get(&who).is_none_or(|h| now.saturating_duration_since(h.at) >= Duration::from_millis(Signal::HIGH_FIVE_GAP_MS))
+        self.raised.get(&who).is_none_or(|at| now.saturating_duration_since(*at) >= Duration::from_millis(Signal::HIGH_FIVE_GAP_MS))
     }
 
     /// `from` raised a hand to `to` at `now`; true when it meets a hand `to` raised to `from` that
@@ -101,16 +103,20 @@ impl Hands {
             now
         });
         self.by.insert(from, Hand { to, at: now, clap });
+        self.raised.insert(from, now);
         clap.is_some()
     }
 
-    /// `who` left: their hand and the hands raised to them go.
+    /// `who` left: their hand and the hands raised to them go, and their rate limit (others keep
+    /// theirs, as the host does).
     pub(crate) fn forget(&mut self, who: u32) {
         self.by.retain(|w, h| *w != who && h.to != who);
+        self.raised.remove(&who);
     }
 
     pub(crate) fn clear(&mut self) {
         self.by.clear();
+        self.raised.clear();
         self.wave = Wave::default();
     }
 }
@@ -188,7 +194,8 @@ impl Session {
         let live = self.live();
         if live.status != Status::Live {
             Some("high-fives need a live session")
-        } else if !live.signals {
+        } else if !live.high_fives {
+            // Its `ready` said it reads signals, but it never said it takes high-fives.
             Some("the session's host runs an older version without high-fives")
         } else {
             None
@@ -230,17 +237,24 @@ impl Session {
         }
     }
 
-    /// Your pointer over the canvas in the active document's session moved to `at` (page
-    /// coordinates; `None`: off the canvas), with the view at `zoom`. A wave next to someone's
-    /// cursor (within [`WAVE_NEAR`] pixels, on your page) raises your hand to the nearest one.
-    pub fn live_pointer(&mut self, at: Option<(f64, f64)>, zoom: f64) {
+    /// Your cursor in the active document's session is at `at` (page coordinates; `None`: off the
+    /// canvas). `screen` is where the pointer itself is on the screen (pixels) when it is a
+    /// gesture sample: over the canvas with no button held and nothing else under way; `None`
+    /// otherwise, which starts the wave over. Only `screen` makes waves, so a view that pans or
+    /// zooms under a still pointer, or a drag, never does. A wave next to someone's cursor (within
+    /// [`WAVE_NEAR`] pixels, on your page) raises your hand to the nearest one.
+    pub fn live_pointer(&mut self, at: Option<(f64, f64)>, screen: Option<(f64, f64)>) {
         let page = self.page().ok();
         let shared = self.live_shared();
+        let zoom = self.ds().map_or(1.0, |d| d.view.zoom);
+        let zoom = if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 };
         let Some(live) = self.live_mut() else { return };
         live.cursor = at;
-        let Some((x, y)) = at else { return };
-        let zoom = if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 };
-        if live.status != Status::Live || !live.signals || !live.hands.wave.feed_at(Instant::now(), x * zoom, y * zoom) {
+        let (Some((x, y)), Some((sx, sy))) = (at, screen) else {
+            live.hands.wave = Wave::default();
+            return;
+        };
+        if live.status != Status::Live || !live.high_fives || !live.hands.wave.feed_at(Instant::now(), sx, sy) {
             return;
         }
         // Others' cursors on your page (before the document arrives, on whatever page shows).
@@ -370,9 +384,13 @@ mod tests {
         assert!(!h.may_raise(1, t0 + gap / 2));
         assert!(h.may_raise(2, t0 + gap / 2), "per person");
         assert!(h.may_raise(1, t0 + gap));
-        // Leaving takes the hands by and to someone.
+        // Leaving takes the hands by and to someone, and only the leaver's wait.
         h.raise(3, 1, t0);
         h.forget(1);
         assert_eq!(h.showing(t0).count(), 0);
+        assert!(!h.may_raise(3, t0 + gap / 2), "3's hand went, its wait stays");
+        assert!(h.may_raise(1, t0 + gap / 2));
+        h.clear();
+        assert!(h.may_raise(3, t0 + gap / 2));
     }
 }

@@ -3,7 +3,7 @@
 
 use figcraft_doc::Document;
 
-use crate::message::{ClientMsg, Hello, ServerMsg, Signal, client_version, reads_signals};
+use crate::message::{ClientMsg, Hello, ServerMsg, Signal, client_version, reads_high_fives, reads_signals};
 use crate::{Client, Limits, Outgoing, Server};
 
 fn hello(version: &str) -> Hello {
@@ -26,19 +26,28 @@ fn signals(out: &[Outgoing], to: u32) -> Vec<(u32, Signal)> {
         .collect()
 }
 
+/// What a client of this version hears about itself after its welcome: signals may be sent, and
+/// high-fives too.
+fn readies(id: u32) -> Vec<(u32, Signal)> {
+    vec![(id, Signal::ready()), (id, Signal::ready_for(Signal::HIGH_FIVE))]
+}
+
 #[test]
 fn the_client_version_announces_signals() {
     assert!(reads_signals(&client_version()));
     assert!(reads_signals("0.4.0 signals"));
     assert!(!reads_signals("0.3.1"));
     assert!(!reads_signals("0.3.1 signalsx"));
+    assert!(reads_high_fives(&client_version()));
+    assert!(!reads_high_fives("0.4.0 signals"), "signals alone don't take high-fives");
+    assert!(!reads_high_fives("0.4.0 high-fives"), "nor high-fives without signals");
 }
 
 #[test]
 fn only_clients_that_read_signals_get_them() {
     let mut s = server();
     let (new, out) = s.join(hello(&client_version())).unwrap();
-    assert_eq!(signals(&out, new), vec![(new, Signal::ready())], "the server says it takes signals, after the welcome");
+    assert_eq!(signals(&out, new), readies(new), "the server says it takes signals and high-fives, after the welcome");
     assert!(matches!(out.first(), Some(Outgoing::To(_, ServerMsg::Welcome { .. }))));
     let (old, out) = s.join(hello("0.3.1")).unwrap();
     assert!(signals(&out, old).is_empty(), "an older client can't read them");
@@ -115,6 +124,34 @@ fn a_high_five_to_someone_in_the_session_is_passed_on() {
 }
 
 #[test]
+fn high_fives_reach_only_clients_that_announce_them() {
+    let mut s = server();
+    let (a, _) = s.join(hello(&client_version())).unwrap();
+    // A client from after signals but before high-fives: told signals may be sent, nothing more.
+    let (older, out) = s.join(hello("0.4.0 signals")).unwrap();
+    assert_eq!(signals(&out, older), vec![(older, Signal::ready())]);
+    // One from before signals hears nothing.
+    let (oldest, out) = s.join(hello("0.3.1")).unwrap();
+    assert!(signals(&out, oldest).is_empty());
+    let (b, _) = s.join(hello(&client_version())).unwrap();
+    // A's hand to the older client: everyone who reads high-fives sees it, the older ones don't.
+    let out = s.receive(a, ClientMsg::Signal(Signal::high_five(older)));
+    assert_eq!(signals(&out, b), vec![(a, Signal::high_five(older))]);
+    assert!(signals(&out, older).is_empty() && signals(&out, oldest).is_empty());
+    // Their other signals still reach the older signal reader.
+    assert_eq!(signals(&s.receive(a, ClientMsg::Signal(Signal::chat("hi"))), older).len(), 1);
+    // A client that didn't announce high-fives can't send one either.
+    assert!(s.receive(older, ClientMsg::Signal(Signal::high_five(a))).is_empty());
+    assert!(s.receive(oldest, ClientMsg::Signal(Signal::high_five(a))).is_empty());
+    // Nor can a client pass a "ready for high-fives" on as its own.
+    assert!(s.receive(b, ClientMsg::Signal(Signal::ready_for(Signal::HIGH_FIVE))).is_empty());
+    // An older client's cleaning drops the new ready (it reads only the plain one).
+    let new_ready = Signal::ready_for(Signal::HIGH_FIVE);
+    assert_eq!(new_ready.clone().clean(), Some(new_ready));
+    assert_eq!(Signal { kind: Signal::READY.into(), text: "fistBump".into() }.clean(), None);
+}
+
+#[test]
 fn malformed_high_fives_go_nowhere() {
     let mut s = server();
     let (a, _) = s.join(hello(&client_version())).unwrap();
@@ -162,21 +199,21 @@ fn a_newcomer_learns_who_spotlights() {
     let (a, _) = s.join(hello(&client_version())).unwrap();
     s.receive(a, ClientMsg::Signal(Signal::spotlight(true)));
     let (b, out) = s.join(hello(&client_version())).unwrap();
-    assert_eq!(signals(&out, b), vec![(b, Signal::ready()), (a, Signal::spotlight(true))]);
+    assert_eq!(signals(&out, b), [readies(b), vec![(a, Signal::spotlight(true))]].concat());
     // Someone else's spotlight takes over; stopping one that isn't current changes nothing.
     s.receive(b, ClientMsg::Signal(Signal::spotlight(true)));
     s.receive(a, ClientMsg::Signal(Signal::spotlight(false)));
     let (c, out) = s.join(hello(&client_version())).unwrap();
-    assert_eq!(signals(&out, c), vec![(c, Signal::ready()), (b, Signal::spotlight(true))]);
+    assert_eq!(signals(&out, c), [readies(c), vec![(b, Signal::spotlight(true))]].concat());
     // The presenter leaving ends it.
     s.leave(b);
     let (d, out) = s.join(hello(&client_version())).unwrap();
-    assert_eq!(signals(&out, d), vec![(d, Signal::ready())]);
+    assert_eq!(signals(&out, d), readies(d));
     // Stopping it does too.
     s.receive(c, ClientMsg::Signal(Signal::spotlight(true)));
     s.receive(c, ClientMsg::Signal(Signal::spotlight(false)));
     let (e, out) = s.join(hello(&client_version())).unwrap();
-    assert_eq!(signals(&out, e), vec![(e, Signal::ready())]);
+    assert_eq!(signals(&out, e), readies(e));
 }
 
 #[test]
