@@ -942,3 +942,109 @@ fn an_online_file_that_was_in_front_comes_to_the_front_unless_another_tab_was_pi
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// The `n`th join the scripted server was asked for fails: the server refuses the connection.
+fn refuse(r: &mut Run, script: &Arc<Mutex<Script>>, n: usize) {
+    use figcraft_engine::live::Status;
+    let session = script.lock().unwrap().joined[n].0;
+    script.lock().unwrap().events.push((session, LiveEvent::Status(Status::Failed { reason: "the server refused the connection".into() })));
+    for _ in 0..3 {
+        r.frame(0.01);
+    }
+}
+
+/// The online files of the session the app would keep now, window by window.
+fn kept_tabs(r: &Run) -> Vec<Vec<Option<String>>> {
+    crate::restore::snapshot(&r.app).windows.iter().map(|w| w.tabs.iter().map(|t| t.file.clone()).collect()).collect()
+}
+
+#[test]
+fn an_online_file_whose_server_refuses_is_a_tab_in_its_place_until_try_again_joins_it() {
+    let (dir, _, paths) = open_files("online-refused", &["A", "B"]);
+    for close in [false, true] {
+        let saved = SavedSession {
+            windows: vec![SavedWindow { tabs: vec![tab(&paths[0]), online("f1"), tab(&paths[1])], front: 1, ..SavedWindow::default() }],
+        };
+        let (mut r, script) = online_run(saved, &["f1"]);
+        r.app.run("session.restore", json!({}));
+        r = r.up();
+        refuse(&mut r, &script, 0);
+        // Its tab is back between A and B, in front, named after the file.
+        assert_eq!(r.windows()[0]["files"], json!(["A", "Online f1", "B"]));
+        assert_eq!(r.windows()[0]["active"], "Online f1");
+        assert_eq!(r.app.inspect()["session"]["unreachable"], 1);
+        assert!(crate::tabs::live_lost(&r.app, r.app.session.docs[1].uid), "its tab is marked as not connected");
+        assert_eq!(kept_tabs(&r), [vec![None, Some("f1".to_string()), None]], "kept in its place for the next start");
+        if close {
+            // Closing the tab forgets it.
+            r.app.run("file.close", json!({"index": 1}));
+            r.frame(0.01);
+            assert_eq!(r.app.inspect()["session"]["unreachable"], 0);
+            assert_eq!(kept_tabs(&r), [vec![None, None]]);
+            continue;
+        }
+        // Try again once the server is up: the file takes the tab's place, in front.
+        r.app.run("session.retry", json!({}));
+        r.frame(0.01);
+        arrive(&mut r, &script, 1);
+        assert_eq!(r.app.session.docs.iter().map(|d| d.path.is_some()).collect::<Vec<_>>(), [true, false, true]);
+        let joined = &r.app.session.docs[1];
+        assert!(r.app.session.restore.unreachable(joined.uid).is_none());
+        assert_eq!(r.app.session.ds().unwrap().uid, joined.uid, "in front, as its tab was");
+        assert_eq!(r.app.inspect()["session"]["unreachable"], 0);
+        assert_eq!(kept_tabs(&r), [vec![None, Some("f1".to_string()), None]]);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_file_try_again_joins_goes_in_the_window_of_its_tab() {
+    let (dir, _, paths) = open_files("online-refused-window", &["A"]);
+    let saved = SavedSession {
+        windows: vec![
+            SavedWindow { tabs: vec![tab(&paths[0])], ..SavedWindow::default() },
+            SavedWindow { tabs: vec![online("f1")], ..SavedWindow::default() },
+        ],
+    };
+    let (mut r, script) = online_run(saved, &["f1"]);
+    r.app.run("session.restore", json!({}));
+    r = r.up();
+    refuse(&mut r, &script, 0);
+    assert_eq!(r.windows()[1]["files"], json!(["Online f1"]), "its window stays open with its tab");
+    let index = r.app.session.docs.iter().position(|d| r.app.session.restore.unreachable(d.uid).is_some()).unwrap();
+    r.app.run("session.retry", json!({"index": index}));
+    // The main window shows its own file again (the other window drew with its tab in front).
+    r.app.session.active = 0;
+    r.frame(0.01);
+    arrive(&mut r, &script, 1);
+    let windows = r.windows();
+    assert_eq!(windows[0]["files"], json!(["A"]));
+    assert_eq!(windows[0]["active"], "A");
+    assert_eq!(windows[1]["files"].as_array().map(Vec::len), Some(1));
+    assert_ne!(windows[1]["active"], "Online f1", "the file that arrived shows there, in the tab's place");
+    assert_eq!(kept_tabs(&r), [vec![None], vec![Some("f1".to_string())]]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_online_tab_left_in_front_comes_to_the_front_whichever_server_answers_first() {
+    for together in [false, true] {
+        let saved = SavedSession { windows: vec![SavedWindow { tabs: vec![online("f1"), online("f2")], front: 1, ..SavedWindow::default() }] };
+        let (mut r, script) = online_run(saved, &["f1", "f2"]);
+        r.app.run("session.restore", json!({}));
+        r = r.up();
+        if together {
+            let sessions: Vec<u64> = script.lock().unwrap().joined.iter().map(|j| j.0).collect();
+            let failed = || LiveEvent::Status(figcraft_engine::live::Status::Failed { reason: "the server refused the connection".into() });
+            script.lock().unwrap().events.extend(sessions.into_iter().map(|s| (s, failed())));
+            r.frame(0.01);
+            r.frame(0.01);
+        } else {
+            refuse(&mut r, &script, 0);
+            assert_eq!(r.windows()[0]["active"], "Online f1", "the only tab there shows");
+            refuse(&mut r, &script, 1);
+        }
+        assert_eq!(r.windows()[0]["files"], json!(["Online f1", "Online f2"]));
+        assert_eq!(r.windows()[0]["active"], "Online f2", "the one left in front, together: {together}");
+    }
+}

@@ -483,6 +483,7 @@ impl FigApp {
             "startOnHome": self.session.prefs.start_on_home,
             "offered": self.restore_offered(),
             "joining": self.session.restore.joining().count(),
+            "unreachable": self.session.restore.unreachable_tabs().filter(|u| self.session.docs.iter().any(|d| d.uid == u.uid)).count(),
             "monitors": self.monitors,
             "monitorScales": self.monitor_scales,
         })
@@ -517,23 +518,38 @@ pub(crate) fn begin(app: &mut FigApp, ctx: &Context) {
     }
     if app.session.restore.joining().next().is_none() {
         app.restore.leave_home = false;
-        return;
+        if !app.session.restore.retrying() {
+            return;
+        }
     }
     for a in app.session.restore_arrivals() {
-        let id = app.windows.restored(a.window);
+        // A file Try again joined goes where its tab is, in front where that tab was.
+        let id = a.replaces.map_or_else(|| app.windows.restored(a.window), |was| app.windows.of(was));
         let now = if id == 0 { app.restore.main_was } else { shown(app, id) };
-        let left = app.restore.shown.iter().find(|(k, _)| *k == a.window).map(|(_, uid)| *uid);
-        let front = a.front && left.is_some_and(|uid| uid == now);
+        let left = match a.replaces {
+            Some(was) => Some(Some(was)),
+            None => app.restore.shown.iter().find(|(k, _)| *k == a.window).map(|(_, uid)| *uid),
+        };
+        // Nobody picked another tab there since the restore put it back.
+        let untouched = left.is_some_and(|uid| uid == now);
+        let front = (a.front || a.replaces.is_some()) && untouched;
         if !(front && id == 0) && shown(app, 0) == Some(a.uid) {
             let was = app.restore.main_was.and_then(|u| app.session.docs.iter().position(|d| d.uid == u));
             app.session.active = was.unwrap_or(app.session.active);
         }
         crate::windows::take_tabs(app, id, &[a.uid], front.then_some(a.uid));
-        if id == 0 && front {
-            app.restore.main_was = Some(a.uid);
-        }
-        if front && let Some(s) = app.restore.shown.iter_mut().find(|(k, _)| *k == a.window) {
-            s.1 = Some(a.uid);
+        // What the window shows now is the restore's doing, not a pick (the first tab to arrive in
+        // a window showing nothing shows): one in front that arrives later still comes to the front.
+        if untouched {
+            let after = shown(app, id);
+            if id == 0 {
+                app.restore.main_was = after;
+            }
+            if a.replaces.is_none()
+                && let Some(s) = app.restore.shown.iter_mut().find(|(k, _)| *k == a.window)
+            {
+                s.1 = after;
+            }
         }
         if std::mem::take(&mut app.restore.leave_home) {
             app.ui.home = false;
@@ -557,7 +573,7 @@ fn apply(app: &mut FigApp, ctx: &Context, placed: Vec<Placed>) {
     let mut any = false;
     // A file opened since (one the app was started with) stays in front.
     let active = app.session.ds().ok().map(|d| d.uid);
-    let keep_front = !placed.iter().any(|p| active.is_some_and(|a| p.docs.contains(&a)));
+    let keep_front = active.is_some_and(|a| !placed.iter().any(|p| p.docs.contains(&a)));
     for w in &mut app.windows.list {
         w.restored = None;
     }
