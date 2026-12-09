@@ -39,15 +39,12 @@ pub(super) fn edit_selection(s: &Session) -> Option<EditSelection> {
         }
         sel.any = true;
         let Some(net) = vectoredit::network(&ds.doc, part.id) else { continue };
-        let active = part.id == ve.id;
         // Points selected only through a selected region don't pull in the segments touching
         // them: the region's own segments are the selection.
-        let vertices: Vec<usize> = part.vertices.iter().copied().filter(|v| !active || !ve.region_vertices.contains(v)).collect();
+        let vertices: Vec<usize> = part.vertices.iter().copied().filter(|v| !part.region_vertices.contains(v)).collect();
         let mut segments = part.segments.clone();
-        if active {
-            segments.extend(ve.regions.iter().filter_map(|r| net.regions.get(*r)).flat_map(|r| r.loops.iter().flatten().copied()));
-        }
-        sel.delete.push(EditPart { id: part.id, vertices: vertices.clone(), segments: segments.clone() });
+        segments.extend(part.regions.iter().filter_map(|r| net.regions.get(*r)).flat_map(|r| r.loops.iter().flatten().copied()));
+        sel.delete.push(EditPart::new(part.id, vertices.clone(), segments.clone()));
         if let Some(sub) = sub_network(net, &vertices, &segments) {
             sel.parts.push((part.id, sub));
         }

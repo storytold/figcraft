@@ -1335,6 +1335,7 @@ fn common(e: &mut Element, n: &Node) {
             EffectKind::Noise(_) => "noise",
             EffectKind::Texture(_) => "texture",
             EffectKind::Glass(_) => "glass",
+            EffectKind::Shader(_) => "shader",
         });
     }
     if n.is_mask {

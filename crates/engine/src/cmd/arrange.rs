@@ -527,6 +527,9 @@ pub fn scale_node(doc: &mut Document, id: NodeId, k: f64) -> Result<()> {
                 && img.scale_mode == figcraft_color::ImageScaleMode::Tile
             {
                 img.scale *= k;
+                // The grid's start scales too; its axes turn as they did.
+                img.tile_transform[4] *= k;
+                img.tile_transform[5] *= k;
             }
         }
     };
@@ -585,6 +588,11 @@ pub fn scale_node(doc: &mut Document, id: NodeId, k: f64) -> Result<()> {
                     g.depth *= k;
                     // From the frost it draws with (an older file's past 100 draws at 100).
                     g.frost = (g.sanitized().frost * k).min(figcraft_doc::Glass::MAX_FROST);
+                }
+                EffectKind::Shader(s) => {
+                    // From the period it draws with (a stored one past the range draws at its end).
+                    let (lo, hi) = figcraft_doc::Shader::SCALE_RANGE;
+                    s.scale = (s.sanitized().scale * k).clamp(lo, hi);
                 }
             }
         }

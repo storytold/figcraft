@@ -33,6 +33,7 @@ mod link;
 mod mindmap;
 mod pens;
 mod reshape;
+mod sticker;
 mod tape;
 mod tools;
 
@@ -42,13 +43,14 @@ pub use connectors::{END_HANDLE_PX, selected_connector_ends};
 use connectors::{connector_cmd, reattach};
 pub use derived::{cuts_text, route};
 pub(crate) use derived::{refit_after_layout, settle_routes, settle_stamps, settle_text, shape_widths};
-pub(crate) use emote::record as record_emote;
 pub use emote::{EMOTE_SECS, Emote, EmoteBurst};
+pub(crate) use emote::{record as record_emote, session_emote_cmd};
 pub(crate) use figcraft_doc::stamp_target;
-pub(crate) use ink_shape::InkHold;
+pub(crate) use ink_shape::{InkHold, preview_points};
 pub use link::web_address;
 pub(crate) use pens::read as read_pens;
 pub use pens::{InkPen, MAX_PENS, active_pen};
+pub use sticker::specs as sticker_specs;
 pub use tape::{TAPE_OPACITY, specs as tape_specs};
 
 /// Whether the selection `sel` is one code block (only its width is kept) or one strip of washi
@@ -66,7 +68,7 @@ pub(crate) fn settle_imported(doc: &mut Document) {
     if !blocks.is_empty() {
         code::settle_code(doc, &blocks);
     }
-    let nodes: BTreeSet<NodeId> = doc.nodes().filter(|n| n.board == Some(BoardItem::MindNode)).map(|n| n.id).collect();
+    let nodes: BTreeSet<NodeId> = doc.nodes().filter(|n| matches!(n.board, Some(BoardItem::MindNode { .. }))).map(|n| n.id).collect();
     mindmap::settle_imported_maps(doc, &nodes);
 }
 
@@ -106,11 +108,11 @@ pub(crate) use items::add_text;
 pub use items::{CONNECTED_GAP, connected_place};
 pub use items::{STICKY_TEXT_SIZE, edit_text, owner_of_text, text_of};
 use items::{add_connected, ink_cmd, next_sticky, shape_cmd, stamp_cmd, sticky_cmd};
-pub(crate) use mindmap::settle_mind_maps;
 pub use mindmap::{
-    MIND_IMAGE_MAX, MIND_MAX_PASTED, MindSides, OutlineRow, OutlineStep, mind_child_sides, mind_has_image, mind_image_of, mind_node_target,
-    mind_outline, mind_sibling, mind_sides, outline_drop, outline_step, pasted_topics,
+    MIND_IMAGE_MAX, MIND_MAX_PASTED, MindFold, MindSides, OutlineRow, OutlineStep, mind_child_sides, mind_fold, mind_folded_nodes, mind_has_image,
+    mind_image_of, mind_node_target, mind_outline, mind_sibling, mind_sides, outline_drop, outline_step, pasted_topics,
 };
+pub(crate) use mindmap::{hidden_by_fold, set_visible, settle_mind_maps};
 pub(crate) use reshape::path_handle_at;
 pub use reshape::{bend_of, selected_connector_handles};
 
@@ -191,6 +193,8 @@ pub struct BoardTool {
     pub sticky_size: f64,
     pub shape: BoardShape,
     pub stamp: Stamp,
+    /// The sticker the Stamp tool places instead of a stamp, when one was picked.
+    pub sticker: Option<figcraft_doc::Sticker>,
     pub routing: Routing,
     pub marker: Color,
     pub highlighter: Color,
@@ -230,6 +234,7 @@ impl Default for BoardTool {
             sticky_size: STICKY_TEXT_SIZE,
             shape: BoardShape::Rectangle,
             stamp: Stamp::ThumbsUp,
+            sticker: None,
             routing: Routing::Elbow,
             marker: INK,
             highlighter: Color::from_rgb8_const(0xFF, 0xD2, 0x1F),
@@ -335,6 +340,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "{id (a mind map node, not a first one), parent? (a node of the same map, not under it; default its own), index? (its place among the parent's other children in outline order, a whole number from 0 to their count; default the end)} → {id, parent, index}  the node and everything under it hang from that parent there, growing the way of the sibling it lands next to, and the map lays itself out again in that order; a node dragged onto another node or between two siblings on the canvas runs it",
             true,
             mindmap::mind_map_move
+        ),
+        spec!(
+            "board.mindMapFold",
+            "Fold mind map branch",
+            "{id? (a mind map node with nodes under it; default the selected or edited one), folded? (default: the other way)} → {id, folded, count (the nodes under it)}  folded, its branches and every node under them are hidden and the map lays itself out without them (the outline still lists them); unfolded, they show again; a child added under a folded node, or a node moved there, opens it",
+            true,
+            mindmap::mind_map_fold
         ),
         spec!(
             "board.mindMapPaste",
@@ -503,12 +515,28 @@ pub fn specs() -> Vec<CommandSpec> {
             false,
             tool_eraser
         ),
-        spec!("tool.stamp", "Stamp", "{stamp?} (a click places the stamp)", false, |s, p| {
-            if let Some(v) = string(p, "stamp") {
-                s.tool.board.stamp = stamp_of("tool.stamp", &v)?;
+        spec!(
+            "tool.stamp",
+            "Stamp",
+            "{stamp? | sticker? (a sticker id from board.stickers)} (a click places the stamp, or the sticker when one was picked; picking a stamp goes back to stamps)",
+            false,
+            |s, p| {
+                // Everything is checked before the tool keeps a choice, so a refused call changes nothing.
+                let stamp = string(p, "stamp").map(|v| stamp_of("tool.stamp", &v)).transpose()?;
+                let sticker = sticker::tool_sticker(p)?;
+                if stamp.is_some() && sticker.is_some() {
+                    return Err(bad("tool.stamp", "give `stamp` or `sticker`, not both"));
+                }
+                let r = board_tool(s, ToolId::Stamp)?;
+                if let Some(v) = stamp {
+                    (s.tool.board.stamp, s.tool.board.sticker) = (v, None);
+                }
+                if sticker.is_some() {
+                    s.tool.board.sticker = sticker;
+                }
+                Ok(r)
             }
-            board_tool(s, ToolId::Stamp)
-        }),
+        ),
     ]
 }
 

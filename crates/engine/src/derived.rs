@@ -306,7 +306,8 @@ pub(crate) fn binding_scope(doc: &Document, before: &Document, touched: &BTreeSe
         const SIZES: &[&str] = &["width", "height", "w", "h", "minWidth", "maxWidth", "minHeight", "maxHeight"];
         let mut resized = BTreeSet::new();
         for n in doc.nodes() {
-            if !n.bound.values().any(|v| revalued.contains(v)) && !style_vars::uses_any(n, &styles) {
+            let regions = n.linked_regions().any(|(_, r)| r.bound.values().any(|v| revalued.contains(v)));
+            if !n.bound.values().any(|v| revalued.contains(v)) && !regions && !style_vars::uses_any(n, &styles) {
                 continue;
             }
             out.insert(n.id);
@@ -321,7 +322,9 @@ pub(crate) fn binding_scope(doc: &Document, before: &Document, touched: &BTreeSe
                 .any(|a| resized.contains(&a))
         };
         for &id in resized.iter().filter(|i| !inside(**i)) {
-            out.extend(doc.subtree(id).into_iter().filter(|i| doc.node(*i).is_some_and(|n| !n.bound.is_empty())));
+            out.extend(
+                doc.subtree(id).into_iter().filter(|i| doc.node(*i).is_some_and(|n| !n.bound.is_empty() || n.linked_regions().next().is_some())),
+            );
         }
     }
     Some(out)

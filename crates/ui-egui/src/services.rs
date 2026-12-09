@@ -38,9 +38,10 @@ pub trait Services {
     fn deliver_document(&mut self, name: &str, bytes: &[u8], _file: FileSnapshot) -> Delivery {
         if self.download(name, bytes) { Delivery::Saved } else { Delivery::Refused }
     }
-    /// The document file a host page opened, where the app runs inside one (the browser's host
-    /// mode): a Save of that document keeps this name instead of the document's own.
-    fn host_file(&self) -> Option<String> {
+    /// The document file a host page opened as the tab `doc` (a document uid), where the app runs
+    /// inside one (the browser's host mode): a Save of that document keeps this name instead of
+    /// the document's own. Any other tab has none, so it never goes out under the host's file.
+    fn host_file(&self, _doc: u64) -> Option<String> {
         None
     }
     /// A folder to write several files into.
@@ -205,9 +206,9 @@ pub fn unreadable(name: &str) -> String {
 }
 
 /// Why a document handed to a page hosting the browser build counts as not saved when the page
-/// never answered: it waited `secs` seconds.
-pub fn save_unconfirmed(secs: usize) -> String {
-    i18n::trn("the page hosting FigCraft didn't confirm it within {n} seconds", secs, &[])
+/// never answered: it waited `ms` milliseconds (shown in seconds to a tenth: "1.5 seconds").
+pub fn save_unconfirmed(ms: u64) -> String {
+    i18n::trn_decimal("the page hosting FigCraft didn't confirm it within {n} seconds", ms as f64 / 1000.0, 1, &[])
 }
 
 /// Why a document handed to a page hosting the browser build counts as not saved when the page

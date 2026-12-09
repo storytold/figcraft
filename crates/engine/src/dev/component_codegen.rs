@@ -907,7 +907,7 @@ fn web(doc: &Document, c: &Component, lang: CodeLang) -> (String, String, String
         let mut m = Markup::new(&vctx, lang);
         m.root_class = Some(root_class.clone());
         m.node(root, None, 2, "");
-        m.rules
+        (m.rules, m.left_out)
     };
     let mut m = Markup::new(&ctx, lang);
     m.root_class = Some(root_class.clone());
@@ -932,7 +932,19 @@ fn web(doc: &Document, c: &Component, lang: CodeLang) -> (String, String, String
             .zip(&attr_names)
             .filter_map(|(p, attr)| pairs.get(&p.prop).map(|val| format!("[{attr}=\"{}\"]", val.replace(['"', '\\'], ""))))
             .collect();
-        for (path, _, decls) in pass(v) {
+        let (rules, notes) = pass(v);
+        // What CSS can't draw in this variant and not in the default one is said too: it may be
+        // the only difference, with no declaration to show it.
+        for (path, note) in notes.iter().filter(|n| !m.left_out.contains(n)) {
+            let sel = match m.rules.iter().find(|(p, _, _)| p == path) {
+                _ if path.is_empty() => format!(".{root_class}{attrs}"),
+                Some((_, class, _)) => format!(".{root_class}{attrs} .{class}"),
+                // A layer only this variant has: no class to name, so its place in the tree.
+                None => format!(".{root_class}{attrs}, layer {}", path.replace("*/", "* /")),
+            };
+            variant_rules.push_str(&format!("/* {sel}: */\n{note}"));
+        }
+        for (path, _, decls) in rules {
             let Some((_, class, base)) = m.rules.iter().find(|(p, _, _)| *p == path) else { continue };
             let base_lines: Vec<&str> = base.lines().collect();
             let diff: Vec<&str> = decls.lines().filter(|l| !base_lines.contains(l)).collect();

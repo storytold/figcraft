@@ -76,8 +76,9 @@ enum Kind {
     Managing { comments: bool },
     /// Using `file`'s team library through link `link` of `access` (revoking it disconnects).
     Library { file: String, access: Access, link: Option<String> },
-    /// Using the plugin directory; `publisher`: with the server's key.
-    Plugins { publisher: bool },
+    /// Using the plugin directory; `publisher`: with the server's key; `reads`: what its client
+    /// reads of an entry (`message::PLUGIN_HOSTS`, `message::PLUGIN_TEAM_LIBRARIES`).
+    Plugins { publisher: bool, reads: message::PluginReads },
     /// Publishing without the key, or managing the file `owns` with its owner token; `comments`:
     /// its client reads comment links.
     Hosting { owns: Option<String>, comments: bool },
@@ -171,7 +172,9 @@ struct Hub<B> {
 impl<B: Backend> Hub<B> {
     fn run(mut self, rx: &Receiver<HubIn>) {
         'run: loop {
-            let due = earliest(self.rooms.values().flat_map(|r| r.throttles.values().map(Throttle::due)));
+            // Presence held back, and whatever the backend does on its own (letting go of a file
+            // everyone left): both come due without anyone connecting.
+            let due = earliest(self.rooms.values().flat_map(|r| r.throttles.values().map(Throttle::due)).chain([self.backend.wake_at()]));
             let first = match due {
                 Some(d) => match rx.recv_timeout(d.saturating_duration_since(Instant::now())) {
                     Ok(m) => Some(m),
@@ -194,6 +197,9 @@ impl<B: Backend> Hub<B> {
                 }
             }
             self.flush_due(Instant::now());
+            if self.backend.wake_at().is_some_and(|t| t <= Instant::now()) {
+                self.backend.wake();
+            }
             self.send_out();
         }
         self.send_out();
@@ -324,9 +330,9 @@ impl<B: Backend> Hub<B> {
                 ClientMsg::Ping => self.answer(conn, &ServerMsg::Pong),
                 _ => self.kick(&[conn], "only library requests are spoken on this connection"),
             },
-            Some(Kind::Plugins { publisher }) => match msg {
+            Some(Kind::Plugins { publisher, reads }) => match msg {
                 ClientMsg::Plugins(req) => {
-                    let reply = self.backend.plugins(ip, *publisher, req);
+                    let reply = self.backend.plugins(ip, *publisher, req).for_client(*reads);
                     self.answer(conn, &ServerMsg::Plugins(Box::new(reply)));
                 }
                 ClientMsg::Ping => self.answer(conn, &ServerMsg::Pong),
@@ -558,7 +564,9 @@ impl<B: Backend> Hub<B> {
         if publisher && let Err(why) = self.backend.manage(&o.key) {
             return refuse(&c.out, &why);
         }
-        self.take_in(conn, c, Kind::Plugins { publisher }, &ServerMsg::Plugins(Box::new(PluginReply::Ready { publisher })));
+        let reads = message::plugin_reads(&o.client_version);
+        let ready = PluginReply::Ready { publisher }.for_client(reads);
+        self.take_in(conn, c, Kind::Plugins { publisher, reads }, &ServerMsg::Plugins(Box::new(ready)));
     }
 
     /// An open hosting connection: what the server says about its hosting, then publishing (when
@@ -872,3 +880,6 @@ mod barred_tests;
 
 #[cfg(test)]
 mod preauth_tests;
+
+#[cfg(test)]
+mod wake_tests;

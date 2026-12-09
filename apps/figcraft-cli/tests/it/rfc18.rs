@@ -299,3 +299,50 @@ fn strict_refuses_to_write_what_would_leave_content_out() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// #146: a board exports as a FigJam `.jam` by `--format jam` or the extension; a board object the
+/// format doesn't map yet is noted, so `--strict` refuses it; a design file is refused.
+#[test]
+fn a_board_exports_as_a_jam() {
+    let dir = workdir("jam");
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    let board = r#"{"command": "file.newBoard", "params": {"name": "Ideas"}}"#;
+    let sticky = r#"{"command": "board.sticky", "params": {"x": 0, "y": 0, "text": "Idea", "author": "Ada"}}"#;
+    let shape = r#"{"command": "board.shape", "params": {"shape": "diamond", "x": 300, "y": 0, "text": "Decide"}}"#;
+    let code = r#"{"command": "board.codeBlock", "params": {"x": 0, "y": 400, "text": "let x = 1;"}}"#;
+    let frame = r#"{"command": "frame.create", "params": {"x": 0, "y": 0, "width": 10, "height": 10, "name": "F"}}"#;
+    let script = path("s.json");
+    let (clean, coded, design) = (path("clean.figcraft"), path("coded.figcraft"), path("design.figcraft"));
+    for (doc, steps) in
+        [(&clean, format!("[{board}, {sticky}, {shape}]")), (&coded, format!("[{board}, {sticky}, {code}]")), (&design, format!("[{frame}]"))]
+    {
+        std::fs::write(&script, steps).unwrap();
+        let made = invoke(["run", script.as_str(), "--out", doc.as_str()]);
+        assert_eq!(made.code, 0, "{}", made.err);
+    }
+
+    let jam = path("clean.jam");
+    let got = invoke(["export", clean.as_str(), "-o", jam.as_str(), "--strict"]);
+    assert_eq!((got.code, got.err.contains("note:")), (0, false), "{}", got.err);
+    assert!(std::fs::read(&jam).unwrap().starts_with(b"PK"), "a zip archive");
+    assert_eq!(invoke(["info", jam.as_str()]).code, 0, "the .jam reads back");
+    let named = path("named.out");
+    assert_eq!(invoke(["export", clean.as_str(), "-o", named.as_str(), "--format", "jam"]).code, 0);
+
+    let refused = path("coded.jam");
+    let got = invoke(["export", coded.as_str(), "-o", refused.as_str(), "--strict"]);
+    assert_eq!(got.code, 1, "{}", got.err);
+    assert!(got.err.contains("--strict") && got.err.contains("code block \"Code block\""), "{}", got.err);
+    assert!(got.err.contains("was written as a plain frame"), "{}", got.err);
+    assert!(!std::path::Path::new(&refused).exists());
+    let got = invoke(["export", coded.as_str(), "-o", refused.as_str()]);
+    assert_eq!(got.code, 0, "{}", got.err);
+    assert!(got.err.contains("note: code block \"Code block\" (layer "), "{}", got.err);
+
+    let not_a_board = path("design.jam");
+    let got = invoke(["export", design.as_str(), "-o", not_a_board.as_str()]);
+    assert_eq!(got.code, 1, "{}", got.err);
+    assert!(got.err.contains("only a board exports as .jam"), "{}", got.err);
+    assert!(!std::path::Path::new(&not_a_board).exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}

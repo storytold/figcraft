@@ -27,6 +27,8 @@ craft-nightly = { workspace = true }
 craft-control = { workspace = true }
 # The agents channel's requests (`AgentLink`), forwarded to FigCraft's control methods.
 craft-automation = { workspace = true, features = ["agents", "ui"] }
+# The pen: its pressure, handed to the canvas each frame, and on native Wayland its pointer input (src/main.rs).
+craft-tablet = { workspace = true }
 chrono = { workspace = true }
 egui = { workspace = true }
 # `links`: without it eframe drops every `ctx.open_url` and hyperlink click (the update prompt's
@@ -57,7 +59,8 @@ windows = { version = "0.62", default-features = false, features = [
 # feature is User32.dll only. Same version as DesignCraft and PhotoCraft.
 # `shell` is the process identity the Nightly sets for its own taskbar group (process_identity.rs).
 # `advapi` reads the open command PhotoCraft's installer registered (Edit in PhotoCraft, services.rs).
-winsafe = { version = "0.0.29", default-features = false, features = ["user", "shell", "advapi"] }
+# `dwm` reads where the compositor draws a maximized window's frame (window_frame.rs).
+winsafe = { version = "0.0.29", default-features = false, features = ["user", "shell", "advapi", "dwm"] }
 
 # The system colour scheme (org.freedesktop.portal.Settings): winit reports no theme on Linux and
 # the BSDs, so the interface's "system" mode follows the portal's instead. zbus comes in through
@@ -77,7 +80,8 @@ rustix = { version = "1.1", default-features = false, features = ["std", "proces
 [target.'cfg(target_os = "macos")'.dependencies]
 fmv-macos-events = "=0.1.0"
 # Paste reads the clipboard's public.png as is, keeping the screen density a screenshot records.
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard"] }
+# `NSEvent`: the modifier keys held as the app starts (Shift skips the last session, start_shift.rs).
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard", "NSEvent"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSString"] }
 # Native macOS app menu (whose Quit (⌘Q) asks the app first via the guarded close path, issue
 # #857) and Window menu (so AppKit registers `windowsMenu` and Move & Resize window tiling).

@@ -21,21 +21,44 @@ pub struct Missing {
     pub layers: usize,
     /// The font store source it can be downloaded from (`Google Fonts`, `Noto`; desktop only).
     pub source: Option<String>,
+    /// The installed or built-in families its text draws in meanwhile, each once, by name: a
+    /// close stand-in for a well-known family (SF Pro: Inter), else the default face's. Usually
+    /// one; more when the styles it is set in draw in different families (a weight installed as
+    /// a family of its own, "Roboto Medium"). Empty with no font at all.
+    pub shown_in: Vec<String>,
+}
+
+impl Missing {
+    /// As `text.missingFonts` and the Missing fonts window's state report it.
+    pub fn to_json(&self) -> Value {
+        json!({"family": self.family, "layers": self.layers, "source": self.source, "shownIn": self.shown_in})
+    }
+}
+
+/// The families that draw missing `family` in each of `styles`, an empty style too (Regular when
+/// only a variable names the family, with no style).
+fn shown_in(family: &str, styles: &BTreeSet<String>) -> Vec<String> {
+    let regular = BTreeSet::from(["Regular".to_string()]);
+    let styles = if styles.is_empty() { &regular } else { styles };
+    let found: BTreeSet<String> = styles.iter().filter_map(|style| figcraft_text::stand_in_family(family, style)).collect();
+    found.into_iter().collect()
 }
 
 /// The families `doc` names that the font database doesn't have, by name. On the desktop the
 /// installed fonts are indexed in the background: ask once that's done
 /// (`figcraft_text::installed_fonts_known`), or every installed family counts as missing.
 pub fn missing(doc: &Document) -> Vec<Missing> {
-    // Lower-case family → (spelling, the text layers that use it).
-    let mut used: BTreeMap<String, (String, BTreeSet<NodeId>)> = BTreeMap::new();
-    each_font(doc, |family, _, layer| {
-        let e = used.entry(family.to_lowercase()).or_insert_with(|| (family.to_string(), BTreeSet::new()));
+    // Lower-case family → (spelling, the text layers that use it, the styles it is set in).
+    let mut used: BTreeMap<String, (String, BTreeSet<NodeId>, BTreeSet<String>)> = BTreeMap::new();
+    each_font(doc, |family, style, layer| {
+        let e = used.entry(family.to_lowercase()).or_insert_with(|| (family.to_string(), BTreeSet::new(), BTreeSet::new()));
         e.1.extend(layer);
+        // An empty style draws too (in the face nearest Regular); a family-only variable has none.
+        e.2.extend(style.map(str::to_string));
     });
     used.into_values()
-        .filter(|(family, _)| !figcraft_text::has_family(family))
-        .map(|(family, layers)| Missing { source: source(&family), family, layers: layers.len() })
+        .filter(|(family, ..)| !figcraft_text::has_family(family))
+        .map(|(family, layers, styles)| Missing { source: source(&family), shown_in: shown_in(&family, &styles), family, layers: layers.len() })
         .collect()
 }
 
@@ -297,19 +320,19 @@ fn refit_text(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn missing_fonts(s: &mut Session, _: &Value) -> Result<Value> {
-    let families: Vec<Value> = missing(s.doc()?).into_iter().map(|m| json!({"family": m.family, "layers": m.layers, "source": m.source})).collect();
+    let families: Vec<Value> = missing(s.doc()?).iter().map(Missing::to_json).collect();
     s.request_ui("dialog.missingFonts", json!({}));
     Ok(json!({"families": families}))
 }
 
-/// The font commands: `text.missingFonts`, `text.refit`, and on the desktop [`download`]'s.
+/// The font commands: `text.missingFonts`, `text.refit`, `font.replace`, and on the desktop [`download`]'s.
 pub fn specs() -> Vec<CommandSpec> {
     #[allow(unused_mut)]
     let mut list = vec![
         spec!(
             "text.missingFonts",
             "Missing fonts",
-            "{}  fonts the open document names that aren't installed (text layers, styled ranges, text styles, font family variables); the app shows them → {families: [{family, layers, source (the font store source font.download gets it from, or null)}]}",
+            "{}  fonts the open document names that aren't installed (text layers, styled ranges, text styles, font family variables); the app shows them → {families: [{family, layers, source (the font store source font.download gets it from, or null), shownIn (the families its text draws in meanwhile, in the styles it is set in: a close stand-in such as Inter for SF Pro, else the default face's; usually one, empty with no font)}]}",
             false,
             missing_fonts
         ),
@@ -327,6 +350,13 @@ pub fn specs() -> Vec<CommandSpec> {
             true,
             refit_text
         ),
+        spec!(
+            "font.replace",
+            "Replace font",
+            "{from: {family, style?} | family, to: {family, style?} | family}  sets every text layer (instance layers included), styled range and text style set in `from` (only its `style` when given; typically a missing family, see text.missingFonts) in the installed family `to`: in `to.style` when given, else in the style of `to` closest to each one's (same name, else same slant and nearest weight), in one undo step; auto-sizing text then fits the new font. Font family variables (those bound to `fontFamily`) holding `from` in a mode hold `to` instead, so the layers and text styles bound to them follow; with `from.style` they keep it, since a family variable sets every style. A mode an extended collection's variable inherits changes in the variable it inherits from (an override of the mode when that one is a read-only library copy). Where a `fontStyle` or `fontWeight` variable sets the style, it stays the variable's: those whose style `to` lacks (or that differs from `to.style`) are listed under `styleFromVariable`. Read-only library copies (layers of library components, library text styles and variables) keep `from` and are reported under `kept`. Refused when `to` isn't installed or lacks `to.style`, or when nothing that can change is set in `from` → {family, layers: [ids], styles: [text style ids], variables: [variable ids], kept?: {layers, styles, variables, why}, styleFromVariable?: {layers, styles, why}}",
+            true,
+            replace::replace
+        ),
     ];
     #[cfg(not(target_arch = "wasm32"))]
     list.extend(download::specs());
@@ -336,9 +366,12 @@ pub fn specs() -> Vec<CommandSpec> {
 #[cfg(not(target_arch = "wasm32"))]
 pub mod download;
 pub mod record;
+pub mod replace;
 pub use record::{FontMatch, UsedFont, record, used};
 
 #[cfg(test)]
 mod record_tests;
+#[cfg(test)]
+mod replace_tests;
 #[cfg(test)]
 mod tests;

@@ -13,12 +13,22 @@ fn centre(p: &tiny_skia::Pixmap) -> u8 {
 
 #[test]
 fn a_video_fill_shows_its_first_frame_and_plays_in_the_presenter() {
+    shows_its_first_frame_and_plays(figcraft_format::video::test_clip(&[30, 220, 120]).unwrap());
+}
+
+#[test]
+fn an_av1_webm_fill_shows_its_first_frame_and_plays_in_the_presenter() {
+    shows_its_first_frame_and_plays(figcraft_format::video::test_webm(&[30, 220, 120]).unwrap());
+}
+
+/// `bytes`, a clip of a dark, a light and a mid grey frame at 10 frames a second, fills a layer.
+fn shows_its_first_frame_and_plays(bytes: Vec<u8>) {
     let mut d = Document::new("t");
     let page = d.add_page("Page 1");
     let id = d.create(page, NodeKind::Rectangle, "Video", 0.0, 0.0, 32.0, 32.0).unwrap();
-    let bytes = figcraft_format::video::test_clip(&[30, 220, 120]).unwrap();
     let (hash, w, h) = figcraft_format::add_image(&mut d, bytes).unwrap();
     assert_eq!((w, h), (32, 32));
+    assert!(images::is_video(&hash, d.images.get(&hash)), "the layers panel marks it with the video icon");
     d.get_mut(id).unwrap().fills = vec![Paint::image(hash, ImageScaleMode::Fill)];
 
     let still = centre(&crate::render_node(&d, id, 1.0).unwrap());

@@ -52,6 +52,8 @@ impl FigApp {
             window_requests: Vec::new(),
             waiting: Vec::new(),
             monitors: Vec::new(),
+            monitor_scales: Vec::new(),
+            monitors_ppp: None,
             restore: crate::restore::Restore::default(),
             pending_dialog: None,
             ui_context: None,
@@ -186,6 +188,8 @@ impl FigApp {
         }
         windows::begin(self, &ctx);
         let (files, prefs) = (self.session.docs.len(), self.session.prefs.clone());
+        // The Comments panel says again which row the pointer is over, if it shows at all.
+        self.ui.comments.panel_hover = None;
         self.frame(ui);
         windows::quit_key(&ctx);
         windows::settle(self, &ctx, files);
@@ -308,10 +312,8 @@ impl FigApp {
             // The shortcuts panel belongs to the canvas; it doesn't hang over the home screen
             // (cleared after the home widgets, which may have just asked for it).
             self.ui.shortcuts_panel = false;
-            // The keymap runs with the canvas; here the one shortcut that still applies is read directly.
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
-                self.run("app.preferences", serde_json::json!({}));
-            }
+            // The keymap runs with the canvas; here only the shortcuts that still apply are read.
+            shortcuts::home_keys(self, &ctx);
             dialogs::keys(self, &ctx);
             dialogs::show(self, &ctx);
             updates_ui::show(self, ui);
@@ -571,7 +573,8 @@ impl FigApp {
             self.ui.motion.preview = None;
             return None;
         }
-        let evaluated = Arc::new(figcraft_doc::anim::motion::evaluate(doc, page, self.ui.motion.playhead_ms));
+        let measure = figcraft_engine::cmd::animation::LaidOutText;
+        let evaluated = Arc::new(figcraft_doc::anim::motion::evaluate_measured(doc, page, self.ui.motion.playhead_ms, &measure));
         self.ui.motion.preview = Some((key, evaluated.clone()));
         Some(evaluated)
     }

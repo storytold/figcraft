@@ -281,6 +281,7 @@ pub(crate) fn take(mut m: ServerMsg, cfg: &GuestConfig, inbox: &Inbox, seen: &mu
                 network: !inv.loopback(),
                 access,
                 view: None,
+                comment: None,
             };
             seen.peers = peers.clone();
             // The sync client keeps the roster of the welcome it is handed: the bounded one.

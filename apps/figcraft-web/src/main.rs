@@ -10,7 +10,8 @@
 //! - no TCP control server (browsers can't listen on sockets);
 //! - no native file dialogs yet: the session starts with one new document;
 //! - links open in a new browser tab;
-//! - of the preferences, the page keeps only your name across reloads (`kept.rs`);
+//! - of the preferences, the page keeps only your name and your own keyboard shortcuts across
+//!   reloads (`kept.rs`);
 //! - an internal error (a panic) can't be caught, so it stops the page: the files with unsaved
 //!   changes are kept in the page's storage and open again on the next reload (`recovery.rs`);
 //! - fonts: the built-in ones, and on request (the font menu's "Use fonts installed on this
@@ -65,6 +66,10 @@ mod kept;
 mod local_fonts;
 #[cfg(target_arch = "wasm32")]
 mod pasted;
+#[cfg(any(target_arch = "wasm32", test))]
+mod pen;
+#[cfg(test)]
+mod pen_tests;
 #[cfg(test)]
 mod present_entry_tests;
 #[cfg(any(target_arch = "wasm32", test))]

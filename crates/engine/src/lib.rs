@@ -83,6 +83,7 @@ pub use dev::tailwind;
 pub use dev::uno_export;
 pub use dev::visual_compare;
 pub use extensions::plugin_directory;
+pub(crate) use extensions::plugin_team;
 pub use extensions::plugins;
 pub use extensions::widgets;
 pub use selection::rename;
@@ -159,6 +160,9 @@ pub struct Session {
     /// `closed_in_group` so a failed group can bring them back.
     group_depth: usize,
     closed_in_group: Vec<DocState>,
+    /// The files of the tabs closed in this session, the last closed last, for
+    /// `file.reopenClosed` (at most `MAX_CLOSED_TABS`).
+    pub(crate) closed_tabs: Vec<String>,
     /// Recently used colours.
     pub recent_colors: Vec<figcraft_color::Color>,
     /// The last undoable command executed through [`Session::execute`], excluding "Repeat".
@@ -276,6 +280,8 @@ mod board_mindmap_down_tests;
 #[cfg(test)]
 mod board_mindmap_drag_tests;
 #[cfg(test)]
+mod board_mindmap_fold_tests;
+#[cfg(test)]
 mod board_mindmap_image_tests;
 #[cfg(test)]
 mod board_mindmap_outline_tests;
@@ -291,6 +297,8 @@ mod board_reshape_tests;
 mod board_route_around_tests;
 #[cfg(test)]
 mod board_shape_fit_tests;
+#[cfg(test)]
+mod board_sticker_tests;
 #[cfg(test)]
 mod board_table_columns_tests;
 #[cfg(test)]
@@ -652,6 +660,8 @@ mod pen_vector_edit_tests;
 #[cfg(test)]
 mod pencil_shift_tests;
 #[cfg(test)]
+mod pencil_smooth_tests;
+#[cfg(test)]
 mod penpot_export_tests;
 #[cfg(test)]
 mod pixel_preview_tests;
@@ -675,6 +685,8 @@ mod plugin_libraries_tests;
 mod plugin_network_tests;
 #[cfg(test)]
 mod plugin_panels_tests;
+#[cfg(test)]
+mod plugin_team_libraries_tests;
 #[cfg(test)]
 pub(crate) mod plugins_tests;
 #[cfg(test)]
@@ -881,6 +893,8 @@ mod view_behaviour_tests;
 mod vote_history_tests;
 #[cfg(test)]
 mod vue_codegen_tests;
+#[cfg(test)]
+mod webm_import_tests;
 #[cfg(test)]
 mod widget_hover_tests;
 #[cfg(test)]

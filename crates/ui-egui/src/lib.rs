@@ -132,11 +132,15 @@ mod colorpicker_selection_tests;
 #[cfg(test)]
 mod comments_tests;
 #[cfg(test)]
+mod component_conflicts_tests;
+#[cfg(test)]
 mod component_header_tests;
 #[cfg(test)]
 mod component_props_reorder_tests;
 #[cfg(test)]
 mod component_set_narrow_tests;
+#[cfg(test)]
+mod component_slot_search_tests;
 #[cfg(test)]
 mod component_swap_default_tests;
 #[cfg(test)]
@@ -239,6 +243,10 @@ mod layers_keys_tests;
 mod layers_rename_tests;
 #[cfg(test)]
 mod layers_wide_names_tests;
+#[cfg(test)]
+mod layout_grid_nested_tests;
+#[cfg(test)]
+mod layout_grid_opaque_tests;
 #[cfg(test)]
 mod layout_scroll_click_tests;
 #[cfg(test)]
@@ -380,6 +388,8 @@ mod proto_variant_connect_tests;
 #[cfg(test)]
 mod region_fill_rows_tests;
 #[cfg(test)]
+mod region_video_fill_tests;
+#[cfg(test)]
 mod resources_tests;
 #[cfg(test)]
 mod restore_tests;
@@ -449,6 +459,8 @@ mod variables_drag_tests;
 mod variables_export_ui_tests;
 #[cfg(test)]
 mod variables_group_create_tests;
+#[cfg(test)]
+mod variables_import_ui_tests;
 #[cfg(test)]
 mod variables_rename_tests;
 #[cfg(test)]
@@ -1113,6 +1125,13 @@ pub struct FigApp {
     /// The screens there are, `[x, y, width, height]` in screen points (the app says; none known
     /// in the browser and in tests): restored windows open on them.
     pub monitors: Vec<[f32; 4]>,
+    /// Each of `monitors`' own scale (the system's pixels a point there), in the same order; empty
+    /// when not known (each is then taken at the main window's): restored windows open at their
+    /// screen's scale.
+    pub monitor_scales: Vec<f32>,
+    /// The main window's pixels a point when the app looked `monitors` up (the points they are
+    /// in); `None`: not known, taken as its scale now.
+    pub monitors_ppp: Option<f32>,
     /// Keeping and restoring the session.
     restore: restore::Restore,
     /// Native dialogs complete asynchronously so their modal event loop never re-enters winit.

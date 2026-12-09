@@ -442,22 +442,32 @@ pub fn chat_box(app: &mut FigApp, ctx: &egui::Context) {
 }
 
 /// While the active document's live session is disconnected: a thin strip across the top of the
-/// canvas that says so, with what can be done about it. Returns how much of the canvas it takes.
+/// canvas that says so, with what can be done about it. The same on the tab of an online file whose
+/// server couldn't be reached when the session was restored: which file, why, and Try again.
+/// Returns how much of the canvas it takes.
 pub fn connection_banner(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) -> f32 {
     const H: f32 = 30.0;
     let live = app.session.live();
-    if !app.session.docs.get(app.session.active).is_some_and(|d| crate::tabs::live_lost(app, d.uid)) {
+    let Some(uid) = app.session.docs.get(app.session.active).map(|d| d.uid).filter(|uid| crate::tabs::live_lost(app, *uid)) else {
         return 0.0;
-    }
-    let (text, retry, gone) = match &live.status {
-        Status::Failed { reason } => {
+    };
+    let unreachable = app.session.restore.unreachable(uid);
+    let (text, retry, gone) = match (unreachable, &live.status) {
+        (Some(u), _) if u.session.is_some() => (trf("Reaching {name}…", &[("name", &u.name)]), None, false),
+        (Some(u), _) => (
+            trf("Couldn't reach {name}: {reason}. Try again once its server is up.", &[("name", &u.name), ("reason", &failure_text(&u.reason))]),
+            Some(tr("Try again")),
+            false,
+        ),
+        (None, Status::Failed { reason }) => {
             (trf("Not connected: {reason}. Your work is still in this tab.", &[("reason", &failure_text(reason))]), Some(tr("Try again")), true)
         }
-        Status::Reconnecting { .. } => {
+        (None, Status::Reconnecting { .. }) => {
             (tr("Disconnected. Your edits stay here and sync when the connection returns. Reconnecting…").to_string(), Some(tr("Retry now")), false)
         }
         _ => (tr("Disconnected. Reconnecting…").to_string(), None, false),
     };
+    let rejoin = unreachable.is_some();
     let t = Tokens::get(ctx);
     let ink = text_on(t.danger);
     let (mut try_now, mut save, mut dismiss) = (false, false, false);
@@ -491,7 +501,7 @@ pub fn connection_banner(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) ->
         });
     });
     if try_now {
-        app.run("collab.reconnect", json!({}));
+        app.run(if rejoin { "session.retry" } else { "collab.reconnect" }, json!({}));
     }
     if save {
         app.save_as_dialog();
@@ -996,13 +1006,12 @@ fn start_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
     join_and_advanced(app, ui, t, |app, ui, t| share_advanced(app, ui, t, local, &server));
 }
 
-/// What the code of a local network share lets people do, picked before it starts: edit the file
-/// or only look at it.
+/// What the code of a local network share lets people do, picked before it starts: edit the file,
+/// look at it and comment, or only look at it.
 fn local_access_choice(app: &mut FigApp, ui: &mut Ui) {
-    let levels: Vec<(Access, &str)> = LEVELS.into_iter().filter(|(a, _)| *a != Access::Comment).collect();
-    let labels: Vec<&str> = levels.iter().map(|(_, l)| tr(l)).collect();
-    let at = levels.iter().position(|(a, _)| *a == app.ui.live.local_access).unwrap_or_default();
-    if let Some((a, _)) = widgets::segmented_text(ui, &labels, at).and_then(|i| levels.get(i)) {
+    let labels: Vec<&str> = LEVELS.iter().map(|(_, l)| tr(l)).collect();
+    let at = LEVELS.iter().position(|(a, _)| *a == app.ui.live.local_access).unwrap_or_default();
+    if let Some((a, _)) = widgets::segmented_text(ui, &labels, at).and_then(|i| LEVELS.get(i)) {
         app.ui.live.local_access = *a;
     }
 }
@@ -1220,7 +1229,10 @@ fn share_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens, share: &Share) {
         (true, Access::Comment) => tr("Anyone with this code can look at the file and comment on it, not change it."),
         (true, Access::Edit) => tr("Anyone with this code can edit the file."),
         (false, Access::View) => tr("Anyone on your network with this code can look at the file, not change it, while this app stays open."),
-        (false, _) => tr("Anyone on your network with this code can edit the file, while this app stays open."),
+        (false, Access::Comment) => {
+            tr("Anyone on your network with this code can look at the file and comment on it, not change it, while this app stays open.")
+        }
+        (false, Access::Edit) => tr("Anyone on your network with this code can edit the file, while this app stays open."),
     };
     widgets::label(ui, who, t.text_secondary);
     let here = trf("Here: {names}", &[("names", &names.join(", "))]);
@@ -1233,8 +1245,8 @@ fn share_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens, share: &Share) {
 }
 
 /// What the code shown lets people do, to pick from the levels the share has links for: a server
-/// has links (and codes) for looking only and for commenting; a session this app hosts on the
-/// local network has one for looking only.
+/// has links (and codes) for looking only and for commenting, and so does a session this app
+/// hosts on the local network.
 fn access_choice(app: &mut FigApp, ui: &mut Ui, share: &Share) {
     let levels: Vec<(Access, &str)> = LEVELS.into_iter().filter(|(a, _)| share.links.as_ref().is_some_and(|l| l.of(*a).is_some())).collect();
     if levels.len() < 2 {

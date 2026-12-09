@@ -310,6 +310,7 @@ Client → server:
 | `Admin {rename {file, name} \| listing \| reports \| block {ip} \| unblock {ip} \| blocked}` | Later managing requests: rename a file on the server, the files with what the operator moderates by, the reports, blocking addresses (an IPv6 address: its /64). Owner tokens may only rename their file. |
 | `Report {reason}` | On a joined connection, only to a server that sent `Hosting`: report the file to the operator (at most 500 characters kept; ten an hour per address). |
 | `Plugins {list {query} \| fetch {id, version?} \| publish {bundle} \| unpublish {id, version?}}` | A request on a plugin directory connection; each gets one `Plugins` reply, in order. `bundle` is a plugin bundle's bytes (`figcraft_plugin::bundle`). |
+| `Plugins {publishWithHosts {bundle}}` | Newer: publish a bundle whose plugin reads from the web (`permissions.network`). A client sends it only to a server that opened with `readyWithHosts`; against an older one it refuses to publish the plugin itself. |
 | `Resolve {protocol, client_version, code}` | Instead of `Hello`: ask which file a join code opens (the code's nine symbols). Answered with `Resolved`, then the server closes the connection; a code it doesn't know, too many wrong ones from the address, or a session hosted by an app is `Refused` with the reason. |
 | `Admin {code {file, token}}` | A later managing request (with the server key, or the file's owner token on an open hosting connection): a new join code for the link of `file` whose token this is. A link has one code; asking again replaces it. |
 | `Admin {owned {files: [[file, owner]]}}` | A later request, on any open hosting connection (also one that named no file when it opened): what became of the files these `(file id, owner token)` pairs own, at most 200 a request. Answered with `Admin owned`. |
@@ -331,6 +332,7 @@ Server → client:
 | `Admin {hosted {file, edit, view, owner, expires?} \| listing [row] \| reports [report] \| blocked [ip]}` | A file published without the key with its links and owner token (shown once), and the answers to the later managing requests. |
 | `Reported {error?}` | The answer to `Report`: kept, or why not. |
 | `Plugins {ready {publisher} \| list [entry] \| bundle {entry, bundle} \| published entry \| removed [version] \| failed {reason}}` | A plugin directory connection's answer: opened (with the key or not), the latest version of each plugin with the versions kept, a bundle and its entry (its SHA-256 among them), kept, unpublished, or why not. |
+| `Plugins {readyWithHosts {publisher} \| listWithHosts [entry] \| bundleWithHosts {entry, bundle} \| publishedWithHosts entry}` | Newer, sent only to a client whose `OpenPlugins` `client_version` announces `plugin-hosts`: the same answers, each entry with `hosts`, the hosts its plugin reads from the web (empty when it doesn't). The older answers carry entries without `hosts`, as an older server sends them, so an older client reads them as before (and refuses to install a plugin that reads the web). |
 | `Resolved {file, token}` | The answer to `Resolve`: the file the code opens and its link's token, which the client then joins with in an ordinary `Hello` on a new connection (so reconnects, access and revocation are the link's). |
 | `Admin {code {code}}` | The answer to `Admin code`: the link's new join code, shown this once (the server keeps only what it needs to recognise it). |
 | `Admin {owned [{name, links, expires?} \| null]}` | The answer to `Admin owned`, one entry per pair asked about, in order: the file's name on the server, the ids of its share links (the owner's own and the ones made for others) and its expiry; `null` when that token manages no file of that id (removed, expired, never there, or a wrong token: they read the same). |
@@ -551,7 +553,7 @@ resuming with its offline edits, and leaving the session going back to snapshot 
 
 - "Share" in the right panel opens a popover: your name, a choice between **Online** and **Local
   network**, and **Start sharing**; while sharing, the join code (large), **Copy code** and **Copy
-  link**, what the code lets people do (online: can edit, can comment or can view), who is here, and **Stop
+  link**, what the code lets people do (can edit, can comment or can view), who is here, and **Stop
   sharing**; while joined, **Leave session**. **Join with a code** is one field in the popover, on
   the home screen and in "File ▸ Join live session…": it takes a code of either kind or an invite
   link. Another server, a server key, the port and "this computer only" are under **Advanced**;
@@ -683,15 +685,19 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   `local`), so a local share is protected by 44 bits, not 128: a code is guessed over the network
   at the rate the host accepts connections, which makes 44 bits years of trying, but treat it as
   a secret for the local network, not for the internet. The invite link names the same session.
-  Whoever sees the code learns the host's address. The session has two secrets, so two codes:
-  the **edit code** and a **view-only code** (the same address and port, a 44-bit secret of its
-  own). The host welcomes whoever joins with the view secret as a viewer (`Access::View`): they
-  see every change and everyone's presence, the app makes the file read-only for them, and the
-  session refuses any batch they send anyway, as a server does for its view links. The Share
-  popover picks which code shows (Can edit / Can view, also before sharing starts, so the edit
-  code need never be on screen; `collab.share {access}`, whose `link` and `url` are the ones that
-  go with the code shown, so a view-only share never hands out the edit secret); picking one later changes
-  nothing for who already joined. There is no comment code on the local network. A host without an IPv4
+  Whoever sees the code learns the host's address. The session has three secrets, so three codes:
+  the **edit code**, a **view-only code** and a **comment code** (the same address and port, each
+  a 44-bit secret of its own, never one of the others). The host welcomes whoever joins with the
+  view secret as a viewer (`Access::View`): they see every change and everyone's presence, the
+  app makes the file read-only for them, and the session refuses any batch they send anyway, as a
+  server does for its view links. Whoever joins with the comment secret is welcomed as a
+  commenter (`Access::Comment`), as with a server's comment link: they see every change and
+  presence, get the "Can comment" badge and the comment tool, add, reply to, react to and resolve
+  comment threads, and the session refuses any batch that changes anything else. The Share
+  popover picks which code shows (Can edit / Can comment / Can view, also before sharing starts,
+  so the edit code need never be on screen; `collab.share {access}`, whose `link` and `url` are
+  the ones that go with the code shown, so a view-only or comment share never hands out the edit
+  secret); picking one later changes nothing for who already joined. A host without an IPv4
   address gets no codes and shares its links.
 - **In the browser** a code joins like a link (the page asks the server over its own WebSocket,
   then opens the session's); it shares online through the server in Preferences as the desktop

@@ -530,8 +530,9 @@ pub(super) fn read_path(path: &str) -> Result<Vec<u8>> {
 /// Register image `bytes` with `doc`, as [`figcraft_format::add_image`] does, once they prove to
 /// decode: their header alone can look fine on a damaged file, which would then show as an empty
 /// box with nothing said (#1474). The decode is the renderer's own, cached, so drawing the image
-/// next doesn't repeat it. Returns the hash and pixel size.
-pub(crate) fn add_readable_image(doc: &mut Document, bytes: Vec<u8>) -> std::result::Result<(String, u32, u32), String> {
+/// next doesn't repeat it. Videos (a WebM's refusal included) and camera raw files go the same
+/// way. Returns the hash and pixel size, or why the file can't be used.
+pub fn add_readable_image(doc: &mut Document, bytes: Vec<u8>) -> std::result::Result<(String, u32, u32), String> {
     let known = doc.images.contains_key(&figcraft_format::image_hash(&bytes));
     let (hash, w, h) = figcraft_format::add_image(doc, bytes).map_err(|e| e.to_string())?;
     let pixels = figcraft_render::images::get(&hash, doc.images.get(&hash), &ImageFilters::default(), doc.color_profile);

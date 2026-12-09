@@ -21,10 +21,11 @@ pub use easing::{
     spring_unit_response, unit_mass,
 };
 pub use eval::{
-    EvaluatedNode, MotionFrame, animated_nodes, base_position, base_rotation_deg, base_value, evaluate, evaluate_frame, evaluate_node,
-    first_drop_shadow, first_layer_blur, keyframed_value_at, value_at,
+    EvaluatedNode, MotionFrame, NoMeasure, TextMeasure, animated_nodes, base_position, base_rotation_deg, base_value, evaluate, evaluate_frame,
+    evaluate_measured, evaluate_node, first_drop_shadow, first_gradient, first_layer_blur, keyframed_value_at, refusal, text_base_value, text_unit,
+    value_at,
 };
-pub use track::{Keyframe, NodeMotion, Track};
+pub use track::{Keyframe, NodeMotion, TextUnit, Track};
 pub use value::{AnimProperty, AnimValue, ValueKind, lerp_color, lerp_f64, lerp_vec2};
 
 use serde::{Deserialize, Serialize};
@@ -186,6 +187,60 @@ mod tests {
         assert_eq!(back.node(id).unwrap().motion, d.node(id).unwrap().motion);
         assert_eq!(back.timelines.get(&page), d.timelines.get(&page));
         assert_eq!(serde_json::to_string(&back).unwrap(), json, "stable on a second pass");
+    }
+
+    #[test]
+    fn document_roundtrip_keeps_text_tracks() {
+        let mut d = Document::new("anim");
+        let page = d.first_page().unwrap();
+        let id = d.create(page, NodeKind::Text(crate::TextData::new("Hi").into()), "Title", 0.0, 0.0, 40.0, 20.0).unwrap();
+        let m = &mut d.node_mut(id).unwrap().motion;
+        for (prop, to) in [(AnimProperty::FontSize, 48.0), (AnimProperty::LetterSpacing, 5.0), (AnimProperty::LineHeight, 140.0)] {
+            m.ensure_track(prop).set_key(0, AnimValue::Scalar(1.0), Some(Ease::bezier(0.42, 0.0, 0.58, 1.0)));
+            m.ensure_track(prop).set_key(800, AnimValue::Scalar(to), None);
+        }
+        let json = serde_json::to_string(&d).unwrap();
+        assert!(json.contains("\"FontSize\"") && json.contains("\"LetterSpacing\"") && json.contains("\"LineHeight\""), "{json}");
+        let back: Document = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.node(id).unwrap().motion, d.node(id).unwrap().motion);
+        assert_eq!(back.node(id).unwrap().motion.tracks.len(), 3);
+        assert_eq!(serde_json::to_string(&back).unwrap(), json, "stable on a second pass");
+    }
+
+    #[test]
+    fn gradient_tracks_survive_a_save_and_load() {
+        let (mut d, _, id) = animated();
+        let n = d.node_mut(id).unwrap();
+        n.fills = vec![figcraft_color::Paint {
+            kind: figcraft_color::PaintKind::Gradient(figcraft_color::Gradient::default_for(
+                figcraft_color::GradientKind::Radial,
+                figcraft_color::Color::new(0.2, 0.4, 0.8, 1.0),
+            )),
+            ..figcraft_color::Paint::solid(figcraft_color::Color::BLACK)
+        }];
+        let red = figcraft_color::Color::new(1.0, 0.0, 0.0, 0.25);
+        n.motion.ensure_track(AnimProperty::GradientStopColor(1)).set_key(250, AnimValue::Color(red), Some(Ease::spring(0.5)));
+        n.motion.ensure_track(AnimProperty::GradientStopPosition(0)).set_key(500, AnimValue::Scalar(0.3), None);
+        for (i, p) in [AnimProperty::GradientStart, AnimProperty::GradientEnd, AnimProperty::GradientWidth].into_iter().enumerate() {
+            n.motion.ensure_track(p).set_key(100 * i as u32, AnimValue::Vec2(figcraft_geom::Vec2::new(0.1, 0.9)), None);
+        }
+        let json = serde_json::to_string(&d).unwrap();
+        let back: Document = serde_json::from_str(&json).unwrap();
+        let m = &back.node(id).unwrap().motion;
+        assert_eq!(*m, d.node(id).unwrap().motion);
+        assert_eq!(m.track(AnimProperty::GradientStopColor(1)).unwrap().keys[0].value, AnimValue::Color(red));
+        assert_eq!(m.tracks.len(), 6, "position and five gradient tracks");
+        assert_eq!(serde_json::to_string(&back).unwrap(), json, "stable on a second pass");
+    }
+
+    #[test]
+    fn a_file_from_before_gradient_tracks_loads_as_it_was() {
+        // The shape files written before gradient tracks existed: properties are plain names.
+        let old = r#"{"tracks":[{"property":"FillColor","keys":[{"time_ms":0,"value":{"Color":{"r":1.0,"g":0.0,"b":0.0,"a":1.0}}}]},
+            {"property":"Opacity","keys":[{"time_ms":0,"value":{"Scalar":0.5}},{"time_ms":800,"value":{"Scalar":1.0}}]}]}"#;
+        let m: crate::anim::motion::NodeMotion = serde_json::from_str(old).unwrap();
+        assert_eq!(m.tracks.iter().map(|t| t.property).collect::<Vec<_>>(), [AnimProperty::FillColor, AnimProperty::Opacity]);
+        assert_eq!(m.track(AnimProperty::Opacity).unwrap().keys.len(), 2);
     }
 
     #[test]

@@ -164,7 +164,7 @@ fn import_dropped(app: &mut FigApp, ctx: &egui::Context, hover_pos: Option<egui:
         else {
             continue;
         };
-        app.ui.pending_opens.push(crate::pending_open::PendingOpen { label: name, params, command, target: Some(target), read });
+        app.ui.pending_opens.push(crate::pending_open::PendingOpen { label: name, params, command, target: Some(target), read, opened: None });
     }
 }
 
@@ -174,7 +174,7 @@ pub(crate) fn mind_drop_target(app: &FigApp, hover: Option<Pos2>) -> Option<figc
     let at = app.to_page(hover?);
     let ds = app.session.ds().ok()?;
     let [node] = ds.selection[..] else { return None };
-    if !figcraft_engine::board::is_board(&ds.doc) || ds.doc.node(node)?.board != Some(figcraft_engine::doc::BoardItem::MindNode) {
+    if !figcraft_engine::board::is_board(&ds.doc) || !matches!(ds.doc.node(node)?.board, Some(figcraft_engine::doc::BoardItem::MindNode { .. })) {
         return None;
     }
     ds.doc.world_bounds(node)?.contains(at).then_some(node)
@@ -456,17 +456,7 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
         }
         None
     };
-    // Pen pressure comes with touch events (a pen on Windows, a stylus in a browser); a mouse,
-    // macOS and Linux tablets report none and draw at the stroke weight.
-    let force = ctx.input(|i| {
-        i.events.iter().rev().find_map(|e| match e {
-            egui::Event::Touch { force: Some(f), .. } if f.is_finite() && *f > 0.0 => Some(f.clamp(0.0, 1.0)),
-            _ => None,
-        })
-    });
-    if force.is_some() {
-        app.canvas.pressure = force;
-    }
+    note_pressure(app, &ctx, kind);
     // A drag held near the edge pans before the move goes out, so it lands on the document point
     // now under the pointer (and the pan goes on while the pointer is still: it asks for frames).
     if kind == Some(PointerKind::Move) && super::autopan::wanted(app, &ctx) {
@@ -490,6 +480,28 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
         false
     } else {
         true
+    }
+}
+
+/// Keep this frame's pen pressure for the press under way. Pen pressure comes with touch events (a
+/// pen on Windows, a stylus in a browser) or, from a browser pen that sends pointer events, from the
+/// shell (`CanvasState::set_pen_pressure`); a touch force wins, so a stylus sending both is counted
+/// once. A mouse, macOS and Linux tablets report none and draw at the stroke weight. A press starts
+/// afresh (a mouse press after a pen that hovered, or pressed something other than the canvas, has
+/// none), its moves update it, and so does its release (a move and the release in one frame end the
+/// stroke at the move's pressure), which then clears it (`send`).
+fn note_pressure(app: &mut FigApp, ctx: &egui::Context, kind: Option<PointerKind>) {
+    let force = ctx.input(|i| {
+        i.events.iter().rev().find_map(|e| match e {
+            egui::Event::Touch { force: Some(f), .. } if f.is_finite() && *f > 0.0 => Some(f.clamp(0.0, 1.0)),
+            _ => None,
+        })
+    });
+    let force = force.or(app.canvas.pen_force.take());
+    match kind {
+        Some(PointerKind::Down) => app.canvas.pressure = force,
+        Some(PointerKind::Move | PointerKind::Up) if force.is_some() => app.canvas.pressure = force,
+        _ => {}
     }
 }
 
@@ -542,6 +554,10 @@ fn send(app: &mut FigApp, kind: PointerKind, pos: Pos2, m: &egui::Modifiers) {
         && !matches!(e, figcraft_engine::EngineError::NoGesture)
     {
         app.toast(e.to_string());
+    }
+    // The release ends a crop resize of the layer (#3347): it went to the tool with Cmd/Ctrl.
+    if kind == PointerKind::Up {
+        app.canvas.crop_resize = false;
     }
     app.canvas.last_hover = hover.then(|| HoverKey::of(app, ev));
     app.handle_ui_requests();

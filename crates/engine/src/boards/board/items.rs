@@ -147,7 +147,7 @@ pub(super) fn next_sticky(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(BoardItem::CodeBlock { language }) = n.board {
         return super::code::next_block(s, from, language, p);
     }
-    if n.board == Some(BoardItem::MindNode) {
+    if matches!(n.board, Some(BoardItem::MindNode { .. })) {
         // A mind map node gets its next sibling (#2226), as a shape gets the next shape joined to it.
         return super::mindmap::mind_map_add(s, &json!({"id": from, "relation": "sibling", "edit": boolean(p, "edit").unwrap_or(false)}));
     }

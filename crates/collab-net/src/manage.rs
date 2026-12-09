@@ -164,19 +164,29 @@ pub fn plugins(server: &Endpoint, key: &str, req: PluginReq, limits: &NetLimits,
         ServerMsg::Plugins(r) => Some(*r),
         _ => None,
     };
-    let open = OpenPlugins { protocol: PROTOCOL, key: key.to_string(), client_version: env!("CARGO_PKG_VERSION").to_string() };
+    let client_version =
+        format!("{} {} {} {}", env!("CARGO_PKG_VERSION"), message::PLUGIN_HOSTS, message::PLUGIN_TEAM_LIBRARIES, message::PLUGIN_RATINGS);
+    let open = OpenPlugins { protocol: PROTOCOL, key: key.to_string(), client_version };
     let mut ws = connect(server, limits, timeout)?;
     send(&mut ws, &ClientMsg::OpenPlugins(open))?;
-    match reply(&mut ws, limits, pick) {
-        Ok(PluginReply::Ready { .. }) => {}
+    let lists = match reply(&mut ws, limits, pick) {
+        Ok(r) => match r.lists() {
+            Some(lists) => lists,
+            None => return Err(format!("the server answered {r:?} instead of opening its plugin directory")),
+        },
         // An older server can't read the request at all.
         Err(e) => return Err(directory_error(server, e)),
-        Ok(other) => return Err(format!("the server answered {other:?} instead of opening its plugin directory")),
+    };
+    // A plugin that reads from the web or enables team libraries isn't published where those
+    // couldn't be shown, and an older server can't read a rating.
+    if let Some(why) = req.unshown_by(lists) {
+        close(ws);
+        return Ok(PluginReply::Failed { reason: why.into() });
     }
     send(&mut ws, &ClientMsg::Plugins(req))?;
     let r = reply(&mut ws, limits, pick)?;
     close(ws);
-    Ok(r)
+    Ok(r.plain())
 }
 
 /// A WebSocket to `server` that waits for answers up to the request-reply timeout (a large upload

@@ -158,6 +158,35 @@ fn a_sections_label_renames_it_and_a_click_elsewhere_commits() {
 }
 
 #[test]
+fn a_click_inside_the_frame_commits_its_label_rename() {
+    // Leaving the field by clicking inside the frame being renamed, on a layer in it or on its
+    // empty space, keeps the new name like a click anywhere else (#3335).
+    let mut s = Session::new();
+    let f = id(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 200, "name": "Card"})).unwrap());
+    s.execute("node.create", &json!({"type": "rectangle", "x": 20, "y": 20, "width": 80, "height": 60, "parent": f})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let mut u = Ui::new(s);
+    u.frame(vec![]);
+    for (text, x, y) in [("Hero", 60.0, 50.0), ("Footer", 220.0, 150.0)] {
+        let before = u.app.session.doc().unwrap().world_bounds(f).unwrap();
+        double_click_label(&mut u, f);
+        assert_eq!(u.app.ui.rename_label.map(|r| r.id), Some(f));
+        let undo = u.app.session.ds().unwrap().history.undo.len();
+        u.frame(vec![Event::Text(text.into())]);
+        let at = local(&u, f, x, y);
+        u.button(at, true);
+        u.button(at, false);
+        u.frame(vec![]);
+        assert_eq!(name(&u, f), text, "a click inside the frame at ({x}, {y}) commits");
+        assert!(u.app.ui.rename_label.is_none());
+        assert_eq!(u.app.session.ds().unwrap().history.undo.len(), undo + 1, "one undo step");
+        assert_eq!(u.app.session.doc().unwrap().world_bounds(f).unwrap(), before, "the click moved nothing");
+    }
+    u.app.session.undo().unwrap();
+    assert_eq!(name(&u, f), "Hero");
+}
+
+#[test]
 fn a_sections_pill_is_above_the_labels_of_frames_inside_it() {
     // A frame near the section's top-left puts its label over the section's pill (#1150): the pill
     // draws last, so pressing where they overlap selects the section.

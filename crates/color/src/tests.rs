@@ -139,6 +139,7 @@ fn crop_defaults_to_fill_and_roundtrips() {
         scale: 1.0,
         rotation: 0,
         crop: None,
+        tile_transform: IDENTITY6,
         filters: ImageFilters::default(),
         video: Default::default(),
     };
@@ -300,4 +301,57 @@ fn css_hue_wraps_a_whole_turn_and_calc_is_not_a_number() {
     {
         assert_eq!(Color::parse_css(s), None, "{s}");
     }
+}
+
+/// A crop that turns the picture a quarter (a boolean group's, #3423) becomes an upright one on a
+/// turned image, covering the same part of the box, so the crop handles can edit it.
+#[test]
+fn a_quarter_turned_crop_folds_into_the_images_rotation() {
+    // The image fills the left half of the box, turned a quarter: (x, y) -> (u, v) = (y, 1 - 2x).
+    let turned = [0.0, -2.0, 1.0, 0.0, 0.0, 1.0];
+    let mut img = ImagePaint {
+        image: String::new(),
+        scale_mode: ImageScaleMode::Crop,
+        scale: 1.0,
+        rotation: 0,
+        crop: Some(turned),
+        tile_transform: IDENTITY6,
+        filters: ImageFilters::default(),
+        video: Default::default(),
+    };
+    assert!(!ImagePaint::is_upright(turned));
+    let covered = ImagePaint::image_bounds(turned);
+    img.fold_quarter_turns();
+    let upright = img.crop.unwrap_or_default();
+    assert!(ImagePaint::is_upright(upright), "{upright:?}");
+    assert_ne!(img.rotation, 0, "the turn is the image's own now");
+    let near = |a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)| [a.0 - b.0, a.1 - b.1, a.2 - b.2, a.3 - b.3].iter().all(|d| d.abs() < 1e-9);
+    let rect = ImagePaint::crop_rect(upright);
+    assert!(covered.is_some_and(|c| near(c, rect)), "{covered:?} became {rect:?}");
+}
+
+/// A crop that turns the picture a quarter and mirrors it (nothing on its diagonal) is kept as it
+/// is, not swapped for the Fill placement; folding its turn out leaves it mirrored, which the crop
+/// handles refuse.
+#[test]
+fn a_turned_and_mirrored_crop_is_kept_and_stays_mirrored() {
+    // The image fills the left half of the box, transposed: (x, y) -> (u, v) = (y, 2x).
+    let transposed = [0.0, 2.0, 1.0, 0.0, 0.0, 0.0];
+    let mut img = ImagePaint {
+        image: String::new(),
+        scale_mode: ImageScaleMode::Crop,
+        scale: 1.0,
+        rotation: 0,
+        crop: Some(transposed),
+        tile_transform: IDENTITY6,
+        filters: ImageFilters::default(),
+        video: Default::default(),
+    };
+    assert_eq!(img.effective_crop(200.0, 100.0, 100.0, 100.0), transposed, "an invertible crop holds");
+    let covered = ImagePaint::image_bounds(transposed);
+    img.fold_quarter_turns();
+    let folded = img.crop.unwrap_or_default();
+    assert!(folded[1].abs() < 1e-12 && folded[2].abs() < 1e-12, "the turn is the image's own now: {folded:?}");
+    assert!(!ImagePaint::is_upright(folded), "still mirrored: {folded:?}");
+    assert_eq!(ImagePaint::image_bounds(folded), covered, "the picture covers the same part of the box");
 }

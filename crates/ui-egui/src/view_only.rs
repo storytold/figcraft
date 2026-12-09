@@ -44,6 +44,7 @@ pub fn open(app: &mut FigApp, name: &str, read: ReadFuture, start: Option<String
         command: "file.open",
         target: None,
         read: Some(read),
+        opened: None,
     });
     app.ui.view_only = Some(ViewOnly { name: name.to_string(), start: start.filter(|s| !s.trim().is_empty()), ..ViewOnly::default() });
 }

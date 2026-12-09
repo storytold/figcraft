@@ -265,7 +265,11 @@ pub fn image_transform(img: &ImagePaint, iw: f64, ih: f64, w: f64, h: f64) -> Tr
         }
         ImageScaleMode::Tile => {
             let s = if img.scale.is_finite() && img.scale > 0.0 { img.scale } else { 1.0 };
-            Transform::from_scale(s as f32, s as f32)
+            // The grid's own placement in the node; one that can't be inverted leaves it upright.
+            let [a, b, c, d, e, f] = img.tile_transform;
+            let placed = Transform::from_row(a as f32, b as f32, c as f32, d as f32, e as f32, f as f32);
+            let placed = if img.tile_transform.iter().all(|v| v.is_finite()) && placed.invert().is_some() { placed } else { Transform::identity() };
+            Transform::from_scale(s as f32, s as f32).post_concat(placed)
         }
         ImageScaleMode::Crop => {
             // crop = unit box → image uv (a, b, c, d, e, f). Inverse maps uv → unit box.

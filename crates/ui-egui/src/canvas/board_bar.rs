@@ -3,7 +3,7 @@
 //! board tools' flyouts share.
 
 use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
-use figcraft_doc::{BOARD_COLORS, BoardItem, BoardShape, CodeLanguage, NodeId, NodeKind, Routing, Stamp, StrokeCap, TapePattern};
+use figcraft_doc::{BOARD_COLORS, BoardItem, BoardShape, CodeLanguage, NodeId, NodeKind, Routing, Stamp, Sticker, StrokeCap, TapePattern};
 use figcraft_engine::ToolId;
 use figcraft_engine::board::{BoardTool, MindSides, STICKY_SIZES, TEXT_SIZES};
 use figcraft_engine::board_grid::GridStyle;
@@ -21,6 +21,7 @@ pub(crate) enum Mark {
     Color(figcraft_color::Color),
     Shape(BoardShape),
     Stamp(Stamp),
+    Sticker(Sticker),
     Tape(TapePattern, figcraft_color::Color),
     Icon(Icon),
 }
@@ -59,9 +60,23 @@ pub(crate) fn choices(options: Options, board: &BoardTool, current: ToolId) -> V
                 tool: Some(ToolId::MindMap),
             }])
             .collect(),
+        // The stamps, then the stickers the same tool places.
         Options::Stamps => Stamp::ALL
             .iter()
-            .map(|b| Choice { label: b.label(), params: json!({"stamp": b.id()}), on: board.stamp == *b, mark: Mark::Stamp(*b), tool: None })
+            .map(|b| Choice {
+                label: b.label(),
+                params: json!({"stamp": b.id()}),
+                on: board.sticker.is_none() && board.stamp == *b,
+                mark: Mark::Stamp(*b),
+                tool: None,
+            })
+            .chain(Sticker::ALL.iter().map(|k| Choice {
+                label: k.label(),
+                params: json!({"sticker": k.id()}),
+                on: board.sticker == Some(*k),
+                mark: Mark::Sticker(*k),
+                tool: None,
+            }))
             .collect(),
         Options::Tapes => TapePattern::ALL
             .iter()
@@ -92,7 +107,7 @@ pub(crate) fn color_label(name: &str) -> &'static str {
     }
 }
 
-/// Paint `mark` in `r`: a colour chip, a shape's outline in `ink`, or a stamp badge.
+/// Paint `mark` in `r`: a colour chip, a shape's outline in `ink`, a stamp badge or a sticker.
 pub(crate) fn paint_choice(p: &egui::Painter, r: Rect, mark: &Mark, ink: Color32) {
     match mark {
         Mark::Color(c) => {
@@ -120,6 +135,14 @@ pub(crate) fn paint_choice(p: &egui::Painter, r: Rect, mark: &Mark, ink: Color32
                 s.mark().iter().filter_map(|m| figcraft_geom::BezPath::from_svg(m.d).ok().map(|b| (b, m.filled))).collect();
             let refs: Vec<(&figcraft_geom::BezPath, bool)> = parts.iter().map(|(b, f)| (b, *f)).collect();
             icons::paint_outlines(p, r, figcraft_doc::STAMP_SIZE, &refs, Color32::WHITE, 3.0);
+        }
+        Mark::Sticker(k) => {
+            // Its parts in their own colours, bottom first, as the canvas draws them.
+            for part in k.parts() {
+                if let Ok(path) = figcraft_geom::BezPath::from_svg(part.d) {
+                    icons::paint_outlines(p, r, figcraft_doc::STICKER_SIZE, &[(&path, true)], c32(part.color), 1.0);
+                }
+            }
         }
     }
 }
@@ -208,7 +231,7 @@ fn has(app: &FigApp) -> Option<Has> {
                 line.branch &= c.branch;
                 line.ids.push(n.id);
             }
-            Some(BoardItem::MindNode) => {
+            Some(BoardItem::MindNode { .. }) => {
                 // A node's text takes the board colours as its colour.
                 h.color = true;
                 h.text = true;
@@ -228,7 +251,7 @@ fn has(app: &FigApp) -> Option<Has> {
                 h.tape.get_or_insert_with(|| (*pattern, Vec::new())).1.push(n.id);
             }
             None if ds.selection.len() == 1 && n.kind.is_shape() && figcraft_engine::cmd::image::top_image_fill(n).is_some() => h.crop = Some(n.id),
-            Some(BoardItem::Stamp { .. } | BoardItem::Link { .. }) | None => {}
+            Some(BoardItem::Stamp { .. } | BoardItem::Sticker { .. } | BoardItem::Link { .. }) | None => {}
         }
     }
     h.only_lines = h.connector.is_some() && !others;
@@ -888,11 +911,11 @@ pub(crate) fn grid_settings(app: &mut FigApp, ui: &mut Ui) {
     }
 }
 
-/// The name of the person who placed the stamp under the pointer, beside it.
+/// The name of the person who placed the stamp or sticker under the pointer, beside it.
 pub fn stamp_author(app: &FigApp, painter: &egui::Painter, pointer: Option<Pos2>) {
     let (Some(at), Ok(ds)) = (pointer, app.session.ds()) else { return };
     let Some(n) = ds.hover.and_then(|h| ds.doc.node(h)) else { return };
-    let Some(BoardItem::Stamp { author, .. }) = &n.board else { return };
+    let Some(BoardItem::Stamp { author, .. } | BoardItem::Sticker { author, .. }) = &n.board else { return };
     if author.is_empty() || !matches!(n.kind, NodeKind::Frame) {
         return;
     }

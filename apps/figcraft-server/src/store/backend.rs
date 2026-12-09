@@ -118,6 +118,14 @@ impl Backend for Store {
         true
     }
 
+    fn wake_at(&self) -> Option<std::time::Instant> {
+        self.unpark_at()
+    }
+
+    fn wake(&mut self) {
+        self.unpark_due();
+    }
+
     fn stop(&mut self, open: Vec<(&str, &mut Server)>) {
         self.write_usage(true);
         self.flush_all();
@@ -307,6 +315,11 @@ impl Backend for Store {
             && !self.abuse.allow(ip, Action::Download(usize::try_from(size).unwrap_or(usize::MAX)), self.clock())
         {
             return PluginReply::Failed { reason: BUSY_DOWNLOADS.into() };
+        }
+        // A rating changes what the server keeps: it counts as such requests do.
+        if req.needs_ratings() && !self.abuse.allow(ip, Action::Admin, self.clock()) {
+            log::info!("event=refused ip={ip} reason=admin_per_address");
+            return PluginReply::Failed { reason: BUSY_ADMIN.into() };
         }
         self.directory.handle(publisher, req)
     }

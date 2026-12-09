@@ -80,6 +80,35 @@ struct Waiting {
     due: f64,
 }
 
+/// A key or controller button held down in the player: its name (and the keyboard's key, none for
+/// a controller button), the modifiers held as it went down, since when (the player's clock), and
+/// the key/gamepad presses with a hold time it has fired.
+#[derive(Clone, Debug)]
+struct Held {
+    name: String,
+    key: Option<egui::Key>,
+    mods: KeyMods,
+    since: f64,
+    fired: Vec<(NodeId, usize)>,
+    /// The prototype took it as it went down (it has a press or release on it then; a controller
+    /// button always): only then do its hold times and release play, and its repeats are the
+    /// player's too. One that went down as the editor's stays the editor's until let go of.
+    owned: bool,
+}
+
+/// A key or controller button going down or up in the player: its name, the keyboard's key and
+/// modifiers (none for a controller button), and when (the player's clock).
+#[derive(Clone, Debug)]
+struct KeyEvent {
+    name: String,
+    key: Option<(egui::Key, egui::Modifiers)>,
+    down: bool,
+    at: f64,
+    /// The prototype took it from the editor as it arrived (a controller button always is). One
+    /// left to the editor then is never played by the prototype later, so a key can't act twice.
+    claimed: bool,
+}
+
 /// A page in the player's history (what Back returns to, and how).
 #[derive(Clone, Debug)]
 pub struct Visit {
@@ -390,8 +419,14 @@ pub struct Presenter {
     sections: HashMap<NodeId, NodeId>,
     /// The frame shown last, where it was placed and what it could draw into (comment pins go there).
     shown: Option<(NodeId, Place, Rect)>,
-    /// Controller buttons pressed since the last frame (as key trigger names), for the next frame.
-    pub pads: Vec<String>,
+    /// Controller buttons pressed (true) and let go of (false) since the last frame, in order (as
+    /// key trigger names), for the next frame.
+    pub pads: Vec<(String, bool)>,
+    /// Keys and controller buttons going down and up, in order, that the player hasn't played yet
+    /// (one interaction fires a frame: the rest wait for the next).
+    key_queue: Vec<KeyEvent>,
+    /// The keys and controller buttons held down, for key/gamepad hold times and releases.
+    held: Vec<Held>,
     /// The prototype has gamepad triggers: the player polls the controllers.
     uses_pads: bool,
     /// The controller buttons held at the last poll (bit i: standard layout index i).
@@ -466,6 +501,8 @@ impl Presenter {
             sections: HashMap::new(),
             shown: None,
             pads: Vec::new(),
+            key_queue: Vec::new(),
+            held: Vec::new(),
             uses_pads: false,
             pads_held: 0,
             widget_clicks: Vec::new(),
@@ -536,6 +573,9 @@ mod tail_tests;
 mod delay_tests;
 #[cfg(test)]
 mod media_tests;
+
+#[cfg(test)]
+mod key_hold_tests;
 
 #[cfg(test)]
 mod afterdelay_chain_tests;

@@ -11,6 +11,9 @@ const LOADING_ID: &str = "figcraft_loading";
 const STOPPED_ID: &str = "figcraft_stopped";
 /// The local storage key your name is kept under ([`crate::kept`]).
 const NAME_KEY: &str = "figcraft.userName";
+/// The local storage key your own keyboard shortcuts are kept under ([`crate::kept`]): a shortcuts
+/// file, as Save… in the Keyboard shortcuts panel writes it.
+const SHORTCUTS_KEY: &str = "figcraft.shortcuts";
 /// The local storage key the recovery copies are kept under ([`crate::recovery`]): a JSON list of
 /// base64 `.figcraft` files.
 const RECOVERY_KEY: &str = "figcraft.recovery";
@@ -63,6 +66,7 @@ pub fn start() {
         {
             create.instance_descriptor.backends = eframe::wgpu::Backends::GL;
         }
+        let pen_canvas = canvas.clone();
         let result = eframe::WebRunner::new()
             .start(
                 canvas,
@@ -92,6 +96,9 @@ pub fn start() {
                         session.prefs.publish_server = server;
                     }
                     crate::kept::restore_name(&mut session, local_storage().and_then(|s| s.get_item(NAME_KEY).ok().flatten()));
+                    // Before the app is made, so the menus and the canvas start with your keys.
+                    let shortcuts_left_out =
+                        crate::kept::restore_shortcuts(&mut session, local_storage().and_then(|s| s.get_item(SHORTCUTS_KEY).ok().flatten()));
                     // A page that only presents leaves the files the last page kept for the editor, and so
                     // does a host's page: the host keeps its files, and the copies are the origin's.
                     let recovered = crate::recovery::reopen(&mut session, app_bridge.is_none() && present.is_none(), take_unsaved);
@@ -99,14 +106,20 @@ pub fn start() {
                     // whatever arrives on the socket wakes the page for a frame.
                     let ctx = cc.egui_ctx.clone();
                     session.live.install(Box::new(figcraft_collab_net::NetLink::new(std::sync::Arc::new(move || ctx.request_repaint()))));
-                    let mut fig = FigApp::new(session, Box::new(WebServices { reduce_motion, ctx: cc.egui_ctx.clone(), host: app_bridge.clone() }));
+                    let shortcuts = crate::kept::KeptShortcuts::new(&session.prefs);
+                    let mut fig =
+                        FigApp::new(session, Box::new(WebServices { reduce_motion, ctx: cc.egui_ctx.clone(), host: app_bridge.clone(), shortcuts }));
                     fig.note_recovered(recovered);
+                    fig.note_shortcuts_left_out(&shortcuts_left_out);
                     // A workspace opens on its files: Home ▸ Online lists the team's.
                     if workspace.is_some() {
                         fig.ui.home_view.section = figcraft_ui_egui::home::Section::Online;
                     }
                     if let Err(e) = crate::pasted::install(cc.egui_ctx.clone()) {
                         log::error!("couldn't listen for pasted images: {e:?}");
+                    }
+                    if let Err(e) = crate::pen::install(&pen_canvas) {
+                        log::error!("couldn't listen for pen pressure: {e:?}");
                     }
                     // `?author=`: the host's name for the user signs this visit's comments and board
                     // notes (nothing is stored in the browser, so nothing needs keeping).
@@ -312,6 +325,8 @@ impl eframe::App for WebShell {
         let events = figcraft_ui_egui::windows::take_input(&mut self.fig, raw_input.viewport_id);
         raw_input.events.extend(events);
         crate::pasted::begin_frame(&mut self.fig, raw_input, ctx);
+        // A pen's pressure from the page's pointer events, which egui's events don't carry (crate::pen).
+        self.fig.canvas.set_pen_pressure(crate::pen::take());
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -337,6 +352,8 @@ struct WebServices {
     ctx: egui::Context,
     /// The host bridge in host mode: files are handed over instead of downloaded ([`crate::host`]).
     host: Option<crate::host::Bridge>,
+    /// The shortcuts the storage holds as far as this page knows: only a change here is written.
+    shortcuts: crate::kept::KeptShortcuts,
 }
 
 impl Services for WebServices {
@@ -360,7 +377,7 @@ impl Services for WebServices {
             return true;
         }
         if let Some(bridge) = &self.host {
-            return bridge.post_save(name, bytes);
+            return bridge.post_save(name, bytes, None);
         }
         match download(name, bytes) {
             Ok(()) => true,
@@ -382,8 +399,8 @@ impl Services for WebServices {
         }
         if self.download(name, bytes) { Delivery::Saved } else { Delivery::Refused }
     }
-    fn host_file(&self) -> Option<String> {
-        self.host.as_ref()?.host_file()
+    fn host_file(&self, doc: u64) -> Option<String> {
+        self.host.as_ref()?.host_file(doc)
     }
     fn clipboard_set_text(&mut self, s: &str) {
         figcraft_ui_egui::egui_copy_text(&self.ctx, s);
@@ -419,10 +436,22 @@ impl Services for WebServices {
     fn reduce_motion(&self) -> bool {
         self.reduce_motion.as_ref().is_some_and(web_sys::MediaQueryList::matches)
     }
-    /// Only your name is kept ([`crate::kept`]): the rest starts afresh with each page.
+    /// Only your name and your own shortcuts are kept ([`crate::kept`]): the rest starts afresh
+    /// with each page.
     fn save_prefs(&mut self, prefs: &figcraft_engine::Prefs) {
-        if let Some(Err(e)) = local_storage().map(|s| s.set_item(NAME_KEY, &prefs.user_name)) {
+        let Some(storage) = local_storage() else { return };
+        if let Err(e) = storage.set_item(NAME_KEY, &prefs.user_name) {
             log::warn!("couldn't keep your name: {e:?}");
+        }
+        // Only when they changed in this page: another tab may have kept newer ones.
+        let Some(now) = self.shortcuts.changed(prefs) else { return };
+        let kept = match &now {
+            Some(file) => storage.set_item(SHORTCUTS_KEY, file),
+            None => storage.remove_item(SHORTCUTS_KEY),
+        };
+        match kept {
+            Ok(()) => self.shortcuts.written(now),
+            Err(e) => log::warn!("couldn't keep your shortcuts: {e:?}"),
         }
     }
     /// The browser's language (`navigator.language`).
