@@ -639,7 +639,10 @@ fn text_positions(msg: &Kv, json: &mut Value) {
             let path: Option<Vec<String>> =
                 row.get("guidPath").and_then(|p| p.get("guids")).map(Kv::list).unwrap_or_default().iter().map(origin).collect();
             if let Some(path) = path.filter(|p| !p.is_empty()) {
-                by_id.insert(format!("I{id};{}", path.join(";")), Positions::of(row));
+                // Rows for the same layer add up, a later one over an earlier one.
+                let key = format!("I{id};{}", path.join(";"));
+                let merged = Positions::of(row).over(by_id.get(&key));
+                by_id.insert(key, merged);
             }
         }
     }
@@ -651,13 +654,7 @@ fn text_positions(msg: &Kv, json: &mut Value) {
             return;
         }
         let Some(id) = layer.get("id").and_then(Value::as_str) else { return };
-        let own = by_id.get(own_guid(id));
-        // The outermost override on the copy's path, else the component layer's own.
-        let found = match glass_source(&by_id, id) {
-            Some(src) if !own.is_some_and(|o| std::ptr::eq(src, o)) => src.clone().over(own),
-            Some(src) => src.clone(),
-            None => return,
-        };
+        let Some(found) = positions_source(&by_id, id) else { return };
         let Some(object) = layer.as_object_mut() else { return };
         if let Some(base) = found.base {
             put_position(object.entry("style").or_insert_with(|| serde_json::json!({})), base);
@@ -672,6 +669,25 @@ fn text_positions(msg: &Kv, json: &mut Value) {
             put_position(table.entry(style_id).or_insert_with(|| serde_json::json!({})), position);
         }
     });
+}
+
+/// The positions a mapped text takes: each instance on its expanded id's path (`I9:1;5:2;1:3`,
+/// then `I5:2;1:3`) that overrides them, outermost first, over its component layer's own. The base
+/// position and the text data are inherited apart, so an outer instance that only raises the
+/// text keeps an inner one's runs.
+fn positions_source(by_id: &std::collections::BTreeMap<String, Positions>, id: &str) -> Option<Positions> {
+    let mut levels = Vec::new();
+    let mut rest = Some(id.strip_prefix('I').unwrap_or(id));
+    while let Some(suffix) = rest.filter(|r| r.contains(';')) {
+        levels.extend(by_id.get(&format!("I{suffix}")));
+        rest = suffix.split_once(';').map(|(_, r)| r);
+    }
+    levels.extend(by_id.get(own_guid(id)));
+    let mut found: Option<Positions> = None;
+    for level in levels.into_iter().rev() {
+        found = Some(level.clone().over(found.as_ref()));
+    }
+    found
 }
 
 /// Every layer of the mapped REST tree (already bounded by `max_nodes`), parents before their

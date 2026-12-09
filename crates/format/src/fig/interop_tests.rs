@@ -666,3 +666,69 @@ fn superscript_and_subscript_runs_of_a_file_import_where_they_were() {
     let td = positioned("ab", Some("SUB"), &[(1, Some("SIDEWAYS"))], &[0, 1]);
     assert_eq!(positions_of(&td), [sub, sub], "an unknown value keeps the layer's");
 }
+
+#[test]
+fn instance_overrides_of_positions_add_up_through_nested_instances() {
+    let o = Kv::Object;
+    let guid = |id: u64| o(vec![("sessionID", Kv::Uint(8)), ("localID", Kv::Uint(id))]);
+    let path = |ids: &[u64]| ("guidPath", o(vec![("guids", Kv::Array(ids.iter().map(|i| guid(*i)).collect()))]));
+    let node = |id: u64, ty: &'static str, name: &str, parent: u64, mut fields: Vec<(&'static str, Kv<'static>)>| {
+        let mut out = vec![("guid", guid(id)), ("type", Kv::Enum(ty)), ("name", Kv::Str(name.into()))];
+        if parent > 0 {
+            out.push(("parentIndex", o(vec![("guid", guid(parent)), ("position", Kv::Str("a".into()))])));
+        }
+        out.append(&mut fields);
+        o(out)
+    };
+    let symbol = |id: u64, rows: Vec<Kv<'static>>| ("symbolData", o(vec![("symbolID", guid(id)), ("symbolOverrides", Kv::Array(rows))]));
+    let font = o(vec![("family", Kv::Str("Inter".into())), ("style", Kv::Str("Regular".into())), ("postscript", Kv::Str(String::new()))]);
+    let text_data = |chars: &str, ids: &[u64], rows: &[(u64, &'static str)]| {
+        let table =
+            rows.iter().map(|(id, p)| o(vec![("styleID", Kv::Uint(*id)), ("fontSize", Kv::Float(12.0)), ("fontVariantPosition", Kv::Enum(p))]));
+        (
+            "textData",
+            o(vec![
+                ("characters", Kv::Str(chars.into())),
+                ("characterStyleIDs", Kv::Array(ids.iter().copied().map(Kv::Uint).collect())),
+                ("styleOverrideTable", Kv::Array(table.collect())),
+            ]),
+        )
+    };
+    let nodes = vec![
+        node(1, "DOCUMENT", "Document", 0, vec![]),
+        node(2, "CANVAS", "Page", 1, vec![]),
+        // A component whose text raises its last character.
+        node(20, "SYMBOL", "Main", 2, vec![]),
+        node(
+            21,
+            "TEXT",
+            "Label",
+            20,
+            vec![("fontName", font.clone()), ("fontSize", Kv::Float(16.0)), text_data("abcd", &[0, 0, 0, 1], &[(1, "SUPER")])],
+        ),
+        // A card holding an instance of it that gives the text new characters, the second lowered.
+        node(40, "SYMBOL", "Card", 2, vec![]),
+        node(41, "INSTANCE", "Inner", 40, vec![symbol(20, vec![o(vec![path(&[21]), text_data("wxyz", &[0, 2, 0, 0], &[(2, "SUB")])])])]),
+        // An instance of the card that raises the whole text in one row and repeats its runs in another.
+        node(
+            50,
+            "INSTANCE",
+            "Outer",
+            2,
+            vec![symbol(
+                40,
+                vec![
+                    o(vec![path(&[41, 21]), ("fontVariantPosition", Kv::Enum("SUPER"))]),
+                    o(vec![path(&[41, 21]), text_data("wxyz", &[0, 3, 0, 0], &[(3, "SUB")])]),
+                ],
+            )],
+        ),
+    ];
+    let (json, _, _) = super::map::to_rest(&o(vec![("nodeChanges", Kv::Array(nodes))]), "Instances", crate::rest::MAX_NODES);
+    let (doc, _) = crate::rest::import_fig(&json, &|_| None).unwrap();
+    let positions: Vec<_> = doc.nodes().filter_map(|n| n.kind.text()).map(|td| (td.characters.clone(), positions_of(td))).collect();
+    let (none, sup, sub) = (TextPosition::None, TextPosition::Superscript, TextPosition::Subscript);
+    assert!(positions.contains(&("abcd".into(), vec![none, none, none, sup])), "the component's own: {positions:?}");
+    assert!(positions.contains(&("wxyz".into(), vec![none, sub, none, none])), "the card's copy: {positions:?}");
+    assert!(positions.contains(&("wxyz".into(), vec![sup, sub, sup, sup])), "the outer copy keeps the card's runs: {positions:?}");
+}
