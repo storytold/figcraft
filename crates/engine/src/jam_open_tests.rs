@@ -159,23 +159,136 @@ fn board_objects_not_mapped_yet_are_plain_layers_with_a_warning_each() {
     let mut s = crate::board_tests::board();
     let a = id(&s.execute("board.shape", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap(), "id");
     let b = id(&s.execute("board.shape", &json!({"x": 300, "y": 0, "width": 100, "height": 100})).unwrap(), "id");
-    let lines = [
-        id(&s.execute("board.connector", &json!({"from": a, "to": b})).unwrap(), "id"),
-        id(&s.execute("board.connector", &json!({"from": b, "to": a, "style": "straight"})).unwrap(), "id"),
-    ];
+    // Connectors map (#147): they get no warning.
+    s.execute("board.connector", &json!({"from": a, "to": b, "label": "then"})).unwrap();
+    s.execute("board.connector", &json!({"from": b, "to": a, "style": "straight"})).unwrap();
     let blocks = [
         id(&s.execute("board.codeBlock", &json!({"x": 0, "y": 300, "text": "let x = 1;"})).unwrap(), "id"),
         id(&s.execute("board.codeBlock", &json!({"x": 700, "y": 300, "text": "let y = 2;"})).unwrap(), "id"),
     ];
     let warnings = jam_warnings(&mut s);
-    for (ids, what) in [(lines, "board connector"), (blocks, "code block")] {
-        for i in ids {
-            let mine = format!("(layer {})", i.0);
-            assert!(warnings.iter().any(|w| w.starts_with(what) && w.contains(&mine) && w.contains("written as a plain")), "{i:?}: {warnings:?}");
-        }
+    for i in blocks {
+        let mine = format!("(layer {})", i.0);
+        assert!(warnings.iter().any(|w| w.starts_with("code block") && w.contains(&mine) && w.contains("written as a plain")), "{i:?}: {warnings:?}");
     }
     let objects = warnings.iter().filter(|w| w.contains("(layer ")).count();
-    assert_eq!(objects, 4, "one each, and the shapes map: {warnings:?}");
+    assert_eq!(objects, 2, "one each, and the shapes and connectors map: {warnings:?}");
+}
+
+/// A whole number of hundredths: what a file keeps of a place (its floats are 32-bit).
+fn hundredths(x: f64) -> f64 {
+    (x * 100.0).round() / 100.0
+}
+
+/// What a connector is in `s`'s file, by name: the layers its ends join (by name) with their sides
+/// and places, its line style and path reshaped by hand, its caps, weight, dashes and colour, its
+/// label's text, size and colour, and the page points its line runs through.
+fn connector_report(s: &Session, name: &str) -> String {
+    use figcraft_doc::{BoardItem, ConnectorPath, End};
+    let doc = s.doc().unwrap();
+    let n = doc.nodes().find(|n| n.name == name).unwrap_or_else(|| panic!("no {name}"));
+    let Some(BoardItem::Connector(c)) = &n.board else { panic!("{name} isn't a board connector: {:?}", n.board) };
+    let end = |e: &End| match e {
+        End::Point { x, y } => format!("({}, {})", hundredths(*x), hundredths(*y)),
+        End::Node { node, side, at } => format!("{} by {side:?} at {at:?}", doc.node(*node).unwrap().name),
+    };
+    let path = c.path.as_ref().map(|p| match p {
+        ConnectorPath::Runs { across, at } => format!("runs {across} {:?}", at.iter().map(|x| hundredths(*x)).collect::<Vec<_>>()),
+        ConnectorPath::Bow { x, y } => format!("bow {} {}", hundredths(*x), hundredths(*y)),
+        ConnectorPath::Bends { at } => format!("bends {:?}", at.iter().map(|[x, y]| (hundredths(*x), hundredths(*y))).collect::<Vec<_>>()),
+    });
+    let colour = |n: &figcraft_doc::Node, strokes: bool| {
+        let paints = if strokes { &n.strokes } else { &n.fills };
+        paints.iter().find_map(figcraft_doc::color::Paint::solid_color).map(|c| c.to_rgba8())
+    };
+    let label = doc.nodes().find(|l| l.board == Some(BoardItem::Label { connector: n.id })).map(|l| {
+        let t = doc.node(l.children[0]).unwrap();
+        let data = t.kind.text().unwrap();
+        format!("{:?} at {} in {:?} on {:?}", data.characters, data.style.font_size, colour(t, false), colour(l, false))
+    });
+    let figcraft_doc::NodeKind::Vector { network } = &n.kind else { panic!("{name} isn't a line") };
+    let w = doc.world_transform(n.id);
+    let line: Vec<(f64, f64)> = network.vertices.iter().map(|v| w * v.point()).map(|p| (hundredths(p.x), hundredths(p.y))).collect();
+    format!(
+        "{} -> {} {:?} {path:?} caps {:?}/{:?} weight {} dashes {:?} in {:?} fills {} label {label:?} line {line:?}",
+        end(&c.from),
+        end(&c.to),
+        c.routing,
+        n.stroke.cap_start,
+        n.stroke.cap_end,
+        n.stroke.weight,
+        n.stroke.dashes,
+        colour(n, true),
+        n.fills.len(),
+    )
+}
+
+/// Where the middle of the label of connector `name` is on the page.
+fn label_middle(s: &Session, name: &str) -> figcraft_doc::geom::Point {
+    let doc = s.doc().unwrap();
+    let c = doc.nodes().find(|n| n.name == name).unwrap().id;
+    let l = doc.nodes().find(|l| l.board == Some(figcraft_doc::BoardItem::Label { connector: c })).unwrap();
+    doc.world_transform(l.id) * figcraft_doc::geom::Point::new(l.width / 2.0, l.height / 2.0)
+}
+
+/// #147: a board's connectors export as FigJam connector records and open again as native board
+/// connectors: attached to the same layers by the same sides (or free points), in the same line
+/// style with the path they were reshaped into, with their caps, weight, dashes, colour and label,
+/// and following what they join when it moves.
+#[test]
+fn connectors_export_as_a_jam_that_opens_attached_and_styled() {
+    use crate::board_tests::id;
+    let mut s = crate::board_tests::board();
+    let made = |s: &mut Session, cmd: &str, p: serde_json::Value, name: &str| {
+        let k = id(&s.execute(cmd, &p).unwrap(), "id");
+        s.execute("node.set", &json!({"ids": [k], "props": {"name": name}})).unwrap();
+        k
+    };
+    let a = made(&mut s, "board.shape", json!({"x": 0, "y": 0, "width": 100, "height": 100, "text": "Start"}), "A");
+    let b = made(&mut s, "board.sticky", json!({"x": 400, "y": 300, "text": "Idea"}), "B");
+    let c = made(&mut s, "board.shape", json!({"shape": "ellipse", "x": 800, "y": 0, "width": 120, "height": 80, "text": "End"}), "C");
+    let elbow = made(&mut s, "board.connector", json!({"from": a, "to": b, "style": "elbow", "fromSide": "bottom", "label": "yes"}), "Elbow");
+    let curve = made(&mut s, "board.connector", json!({"from": a, "to": b, "style": "curved", "startCap": "circleFilled"}), "Curve");
+    let bent = made(&mut s, "board.connector", json!({"from": {"x": -100, "y": -100}, "to": a, "style": "straight", "toAt": [0.25, 0.0]}), "Bent");
+    made(&mut s, "board.connector", json!({"from": b, "to": c, "style": "straight", "label": "then"}), "Plain");
+    made(&mut s, "board.connector", json!({"from": c, "to": b, "style": "elbow", "toSide": "right", "label": "back"}), "Routed");
+    s.execute("board.reshape", &json!({"id": elbow, "portion": 1, "x": 250, "y": 200})).unwrap();
+    s.execute("board.reshape", &json!({"id": curve, "portion": 0, "x": 400, "y": 0})).unwrap();
+    s.execute("board.reshape", &json!({"id": bent, "portion": 0, "x": -100, "y": 50})).unwrap();
+    s.execute("node.set", &json!({"ids": [curve], "props": {"stroke": "#D0342C", "strokeWeight": 4, "dashes": [10, 6]}})).unwrap();
+    let names = ["Elbow", "Curve", "Bent", "Plain", "Routed"];
+    let before: Vec<String> = names.iter().map(|n| connector_report(&s, n)).collect();
+    assert!(before[0].contains("runs") && before[1].contains("bow") && before[2].contains("bends"), "reshaped by hand: {before:#?}");
+
+    let path = std::env::temp_dir().join(format!("figcraft-jam-connectors-{}.jam", std::process::id()));
+    let out = s.execute("file.export", &json!({"format": "jam", "path": path})).unwrap();
+    assert_eq!(out["warnings"], json!([]), "connectors and their labels leave nothing out");
+    let mut opened = Session::new();
+    let o = opened.execute("file.open", &json!({"path": path})).unwrap();
+    // Only Routed, which wasn't reshaped, is routed here.
+    let routed: Vec<&str> = o["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).filter(|w| w.contains("routed afresh")).collect();
+    assert!(matches!(routed[..], [w] if !w.contains('×')), "every reshaped path is kept: {}", o["warnings"]);
+    assert!(!o["warnings"].to_string().contains("source link"), "a label isn't an instance's layer: {}", o["warnings"]);
+    for (name, was) in names.iter().zip(&before) {
+        assert_eq!(&connector_report(&opened, name), was, "{name}");
+    }
+    for name in ["Elbow", "Plain", "Routed"] {
+        let (was, now) = (label_middle(&s, name), label_middle(&opened, name));
+        assert!((was - now).hypot() < 1.0, "{name}'s label stays on its line: {was:?} -> {now:?}");
+    }
+
+    // Moved, B takes its connectors along in the opened file as in the board it came from.
+    for t in [&mut s, &mut opened] {
+        let b = t.doc().unwrap().nodes().find(|n| n.name == "B").unwrap().id;
+        t.execute("node.set", &json!({"ids": [b], "props": {"x": 500, "y": 450}})).unwrap();
+    }
+    let _ = b;
+    for name in names {
+        let (was, now) = (connector_report(&s, name), connector_report(&opened, name));
+        assert_eq!(now, was, "{name} follows B");
+    }
+    assert_ne!(connector_report(&opened, "Elbow"), before[0], "the elbow was routed again");
+    std::fs::remove_file(path).unwrap();
 }
 
 /// An ink stroke has no FigJam record here yet: it is written as a plain vector with a warning
