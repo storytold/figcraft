@@ -537,13 +537,22 @@ fn convert_links_rest_frames_to_a_library() {
         ]),
         json!({"40:1": {"key": "key-button", "remote": true}, "40:9": {"key": "key-elsewhere", "remote": true}}),
     );
+    // A second library, holding the component the kit lacks.
+    let more = rest(
+        "More",
+        json!([{"id": "3:1", "name": "Badge", "type": "COMPONENT", "relativeTransform": at(0.0, 0.0), "size": {"x": 10, "y": 10}}]),
+        json!({"3:1": {"key": "key-elsewhere", "name": "Badge"}}),
+    );
     let p = |name: &str| d.join(name).to_string_lossy().into_owned();
     std::fs::write(p("kit.json"), serde_json::to_vec(&kit).unwrap()).unwrap();
+    std::fs::write(p("more.json"), serde_json::to_vec(&more).unwrap()).unwrap();
     std::fs::write(p("screen.json"), serde_json::to_vec(&screen).unwrap()).unwrap();
-    let mut lib = figcraft_engine::Session::new();
-    lib.execute("file.open", &json!({"path": p("kit.json")})).unwrap();
-    lib.execute("library.publish", &json!({})).unwrap();
-    lib.execute("file.saveAs", &json!({"path": p("kit.figcraft")})).unwrap();
+    for name in ["kit", "more"] {
+        let mut lib = figcraft_engine::Session::new();
+        lib.execute("file.open", &json!({"path": p(&format!("{name}.json"))})).unwrap();
+        lib.execute("library.publish", &json!({})).unwrap();
+        lib.execute("file.saveAs", &json!({"path": p(&format!("{name}.figcraft"))})).unwrap();
+    }
 
     let out = bin().args(["convert", &p("screen.json"), &p("screen.figcraft"), "--library", &p("kit.figcraft")]).output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
@@ -561,6 +570,31 @@ fn convert_links_rest_frames_to_a_library() {
     assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(String::from_utf8_lossy(&out.stderr).contains("1 frame(s)"));
     assert!(!d.join("strict.svg").exists());
+
+    // Two libraries that together have every component: both frames link, and --strict writes.
+    let out = bin()
+        .args(["convert", &p("screen.json"), &p("both.figcraft"), "--library", &p("kit.figcraft"), "--library", &p("more.figcraft"), "--strict"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("linked 2 frame(s), 0 unlinked"), "{err}");
+    let doc = figcraft_engine::cmd::file::load(&p("both.figcraft")).unwrap().0;
+    for (name, main) in [("Go", "Button"), ("Lost", "Badge")] {
+        let n = doc.nodes().find(|n| n.name == name && !doc.is_remote(n.id)).unwrap();
+        let NodeKind::Instance { component, .. } = n.kind else { panic!("{name} is still {:?}", n.kind) };
+        assert!(doc.is_remote(component) && doc.node(component).unwrap().name == main, "{name}: an instance of {main}");
+    }
+
+    // OUT naming a library is refused, --in-place or not, and the library is left as it was.
+    let kit_bytes = std::fs::read(p("kit.figcraft")).unwrap();
+    for extra in [&[][..], &["--in-place"][..]] {
+        let out = bin().args(["convert", &p("screen.json"), &p("kit.figcraft"), "--library", &p("kit.figcraft")]).args(extra).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{extra:?}: {err}");
+        assert!(err.contains("--library"), "{extra:?}: {err}");
+        assert_eq!(std::fs::read(p("kit.figcraft")).unwrap(), kit_bytes, "{extra:?}: the library is unchanged");
+    }
 
     // A library that can't be read, or a .figcraft that isn't a published library, is a usage
     // error before anything is written.

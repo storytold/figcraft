@@ -249,7 +249,8 @@ the library's component before `<out>` is written. stderr says how many frames w
 many stayed frames, for example `library: linked 12 frame(s), 1 unlinked`. A library that can't be
 read (missing, not a `.figcraft` file, or not a published library) is a usage error, exit 2, and
 nothing is written. With `--strict`, a frame left unlinked fails the conversion (exit 1) and nothing
-is written, whatever the output format.
+is written, whatever the output format. An `<out>` that is one of the `--library` files is a usage
+error, even with `--in-place`: a library other files link to is never replaced by a conversion.
 
 ```sh
 figcraft-cli convert screen.json screen.figcraft --library kit.figcraft --library icons.figcraft

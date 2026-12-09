@@ -312,7 +312,13 @@ fn check(command: &Command) -> CliResult<()> {
         _ => {}
     }
     match command {
-        Command::Convert(a) => refuse("OUT", &a.output, &a.input, a.in_place)?,
+        Command::Convert(a) => {
+            refuse("OUT", &a.output, &a.input, a.in_place)?;
+            // A library other files link to is never replaced by the conversion, --in-place or not.
+            if let Some(library) = a.library.iter().find(|library| same_file(&a.output, library)) {
+                return Err(CliError::Usage(format!("OUT {} is the --library {library}, which it would replace: choose another file", a.output)));
+            }
+        }
         Command::Run(a) => {
             if let (Some(out), Some(input)) = (&a.out, &a.input) {
                 refuse("--out", out, input, a.in_place)?;
