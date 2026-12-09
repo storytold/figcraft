@@ -140,7 +140,7 @@ pub fn asset_usage(doc: &Document, library: &str) -> Option<AssetUsage> {
         for k in used {
             *styles.entry(k.clone()).or_default() += 1;
         }
-        let used = n.bound.values().filter_map(|v| variable_keys.get(v)).collect::<BTreeSet<_>>();
+        let used = n.bound_variables().filter_map(|v| variable_keys.get(v)).collect::<BTreeSet<_>>();
         for k in used {
             *variables.entry(k.clone()).or_default() += 1;
         }

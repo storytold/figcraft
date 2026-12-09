@@ -97,6 +97,7 @@ pub(super) fn to_rest_with(
     let unsnapped = snap_table_cells(msg, &mut mapped.json, &mut mapped.warnings);
     connector_label_pills(&mut mapped.json, max_nodes, &mut mapped.warnings);
     library_keys(msg, &mut mapped.json);
+    region_fill_styles(msg, &mut mapped.json);
     // Each network passes the importer's own checks, as the JSON's `vectorNetwork` does.
     let networks: Vec<Option<VectorNetwork>> =
         mapped.networks.into_iter().map(|n| serde_json::to_value(n?).ok().and_then(|v| crate::rest::network(&v))).collect();
@@ -121,6 +122,83 @@ pub(super) fn to_rest_with(
     text_positions(msg, name, &options, &mut mapped.json);
     guides::ruler_guides(msg, &mut mapped.json, &mut mapped.warnings);
     (mapped.json, mapped.warnings, networks)
+}
+
+/// The shared paint style each vector region's fills come from, on the mapped region as
+/// [`crate::rest::FIG_REGION_FILL_STYLE`]: the shared mapper shows a linked region with the
+/// style's paints but keeps no link. A region names a row of its layer's `styleOverrideTable` by
+/// `styleID` in the network blob; the row links a style by `styleIdForFill`, by its guid or its
+/// library key. Only styles the mapped file defines (`styleDefinitions`, paint styles) are named;
+/// the importer links a region only where it shows that style's paints. Mapped regions are matched
+/// to the blob's by index and loops.
+fn region_fill_styles(msg: &Kv, json: &mut Value) {
+    let defined: std::collections::HashSet<String> = json
+        .get("styleDefinitions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|d| d.get("styleType").and_then(Value::as_str) == Some("FILL"))
+        .filter_map(|d| Some(d.get("id")?.as_str()?.to_string()))
+        .collect();
+    if defined.is_empty() {
+        return;
+    }
+    let records = msg.get("nodeChanges").map(Kv::list).unwrap_or_default();
+    let by_key: std::collections::HashMap<&str, String> = records
+        .iter()
+        .filter(|n| n.get("styleType").and_then(Kv::str) == Some("FILL"))
+        .filter_map(|n| Some((n.get("key").and_then(Kv::str).filter(|k| !k.is_empty())?, origin(n.get("guid")?)?)))
+        .collect();
+    let linked = |row: &Kv| -> Option<String> {
+        let link = row.get("styleIdForFill")?;
+        let id = match link.get("guid") {
+            Some(g) => origin(g)?,
+            None => by_key.get(link.get("assetRef")?.get("key").and_then(Kv::str)?)?.clone(),
+        };
+        defined.contains(&id).then_some(id)
+    };
+    let blobs = msg.get("blobs").map(Kv::list).unwrap_or_default();
+    // Per vector record: each blob region's loops and the style it links, if any.
+    type Linked = (Vec<Vec<usize>>, Option<String>);
+    let mut by_origin: std::collections::HashMap<String, Vec<Linked>> = std::collections::HashMap::new();
+    for n in records {
+        let Some(data) = n.get("vectorData") else { continue };
+        let rows: Vec<(u32, String)> = data
+            .get("styleOverrideTable")
+            .map(Kv::list)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|row| Some((row.get("styleID").and_then(Kv::f64)? as u32, linked(row)?)))
+            .collect();
+        if rows.is_empty() {
+            continue;
+        }
+        let Some(bytes) =
+            data.get("vectorNetworkBlob").and_then(Kv::f64).and_then(|i| blobs.get(i as usize)).and_then(|b| b.get("bytes")).and_then(Kv::bytes)
+        else {
+            continue;
+        };
+        let (Some(id), Some(network)) = (n.get("guid").and_then(origin), craft_fig::network::decode(bytes)) else { continue };
+        let regions =
+            network.regions.into_iter().map(|r| (r.loops, rows.iter().find(|(style, _)| *style == r.style && r.style != 0).map(|(_, s)| s.clone())));
+        by_origin.insert(id, regions.collect());
+    }
+    if by_origin.is_empty() {
+        return;
+    }
+    each_mapped_layer(json, &mut |layer| {
+        let Some(regions) = layer_origin(layer).and_then(|o| by_origin.get(o)) else { return };
+        let Some(mapped) = layer.get_mut("vectorNetwork").and_then(|n| n.get_mut("regions")).and_then(Value::as_array_mut) else { return };
+        if mapped.len() != regions.len() {
+            return;
+        }
+        for (region, (loops, style)) in mapped.iter_mut().zip(regions) {
+            let same = region.get("loops").and_then(|l| serde_json::from_value::<Vec<Vec<usize>>>(l.clone()).ok()).as_ref() == Some(loops);
+            if let (true, Some(style), Some(object)) = (same, style, region.as_object_mut()) {
+                object.insert(crate::rest::FIG_REGION_FILL_STYLE.into(), Value::from(style.as_str()));
+            }
+        }
+    });
 }
 
 /// The far padding fields of a node and the REST fields they map to, right then bottom.

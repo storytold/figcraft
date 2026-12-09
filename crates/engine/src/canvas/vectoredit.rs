@@ -20,6 +20,8 @@ pub(crate) mod point_snap;
 mod pointer;
 #[cfg(test)]
 mod position_tests;
+#[cfg(test)]
+mod region_links_tests;
 pub mod regions;
 #[cfg(test)]
 mod regions_multi_tests;

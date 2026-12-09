@@ -434,6 +434,56 @@ fn library_components_keep_their_variable_bindings() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The colour of the first paint of region 0 of vector `id`, as hex.
+fn region_fill(s: &Session, id: NodeId) -> String {
+    match &s.doc().unwrap().node(id).unwrap().kind {
+        NodeKind::Vector { network } => network.regions[0].fills.as_ref().and_then(|f| f.first()).and_then(|p| p.solid_color()).map(|c| c.to_hex()),
+        k => panic!("{k:?}"),
+    }
+    .unwrap_or_default()
+}
+
+#[test]
+fn library_components_keep_a_variable_only_a_vector_region_binds() {
+    let d = dir("region-binding");
+    let lib_path = path_str(&d.join("kit.figcraft"));
+    let mut lib = Session::new();
+    theme(&mut lib);
+    let v = idv(&ex(&mut lib, "vector.create", json!({"points": [[0, 0], [40, 0], [40, 40]], "closed": true, "name": "Mark"})));
+    let primary = lib.doc().unwrap().variables.get("primary").unwrap().id.clone();
+    if let NodeKind::Vector { network } = &mut lib.doc_mut().unwrap().get_mut(v).unwrap().kind {
+        let region = &mut network.regions[0];
+        region.fills = Some(vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)]);
+        region.bound.insert("fills/0/color".into(), primary);
+    }
+    let f = idv(&ex(&mut lib, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 40, "name": "Badge"})));
+    ex(&mut lib, "node.reparent", json!({"ids": [v], "parent": f}));
+    ex(&mut lib, "component.create", json!({"ids": [f]}));
+    assert_eq!(region_fill(&lib, v), "0000FF");
+    let lid = publish_to(&mut lib, &lib_path);
+    let m = lib.doc().unwrap().published.clone().unwrap().manifest.clone();
+    assert!(m.variables.iter().any(|x| x.name == "primary"), "the region's variable is published with the component");
+
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": lib_path}));
+    let inst = idv(&ex(&mut s, "library.place", json!({"library": lid, "component": "Badge", "x": 0, "y": 0})));
+    let mark = s.doc().unwrap().node(inst).unwrap().children[0];
+    {
+        let doc = s.doc().unwrap();
+        let NodeKind::Vector { network } = &doc.node(mark).unwrap().kind else { panic!() };
+        let var = network.regions[0].bound.get("fills/0/color").expect("the region stays bound");
+        assert!(is_remote_variable(doc, var), "bound to the library copy");
+    }
+    assert_eq!(region_fill(&s, mark), "0000FF");
+    // The library's new value reaches the region.
+    ex(&mut lib, "variable.set", json!({"variable": "primary", "mode": "Light", "value": "#444444"}));
+    republish(&mut lib);
+    ex(&mut s, "library.acceptUpdates", json!({}));
+    assert_eq!(region_fill(&s, mark), "444444");
+    healthy(&s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn a_file_bringing_older_copies_of_the_same_library_variables_shares_them() {
     let d = dir("older-copies");

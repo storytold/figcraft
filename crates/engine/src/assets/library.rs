@@ -85,7 +85,7 @@ pub fn asset_root(doc: &Document, id: NodeId) -> Option<NodeId> {
 
 /// The styles and variables layer `n` links to, each once.
 fn asset_links(n: &Node) -> BTreeSet<&str> {
-    style_links(n).map(String::as_str).chain(n.bound.values().map(String::as_str)).collect()
+    style_links(n).map(String::as_str).chain(n.bound_variables().map(String::as_str)).collect()
 }
 
 /// The library and the id there of a local copy of a library style or variable.
@@ -257,7 +257,8 @@ pub fn closure(doc: &Document, roots: &[NodeId]) -> Vec<NodeId> {
 pub(crate) fn style_links(n: &Node) -> impl Iterator<Item = &String> {
     let chars =
         n.kind.text().into_iter().flat_map(|t| std::iter::once(&t.style).chain(t.runs.iter().map(|r| &r.style))).filter_map(|s| s.style_id.as_ref());
-    [&n.styles.fill, &n.styles.stroke, &n.styles.effect, &n.styles.grid, &n.styles.text].into_iter().flatten().chain(chars)
+    let regions = n.linked_regions().filter_map(|(_, r)| r.fill_style.as_ref());
+    [&n.styles.fill, &n.styles.stroke, &n.styles.effect, &n.styles.grid, &n.styles.text].into_iter().flatten().chain(chars).chain(regions)
 }
 
 /// Style ids the layers under `roots` link to.
@@ -398,7 +399,7 @@ fn action_variables(n: &Node) -> impl Iterator<Item = &str> {
 fn used_variables(doc: &Document, roots: &[NodeId]) -> (BTreeSet<VariableId>, BTreeSet<CollectionId>) {
     let (mut vars, mut colls) = (BTreeSet::new(), BTreeSet::new());
     for n in roots.iter().flat_map(|r| doc.subtree(*r)).filter_map(|i| doc.node(i)) {
-        vars.extend(n.bound.values().cloned());
+        vars.extend(n.bound_variables().cloned());
         colls.extend(n.var_modes.keys().cloned());
     }
     (vars, colls)
@@ -1068,9 +1069,11 @@ fn localize(n: &mut Node, src: &Document, map: &BTreeMap<NodeId, NodeId>, styles
         if let NodeKind::Text(t) = &mut n.kind {
             t.map_text_styles(|s| styles.get(s).cloned());
         }
+        n.map_region_links(|s| styles.get(s).cloned(), |v| Some(v.to_string()));
     }
     if let Some(vars) = vars {
         n.bound = std::mem::take(&mut n.bound).into_iter().filter_map(|(f, v)| vars.variables.get(&v).map(|l| (f, l.clone()))).collect();
+        n.map_region_links(|s| Some(s.to_string()), |v| vars.variables.get(v).cloned());
         n.var_modes = std::mem::take(&mut n.var_modes).into_iter().filter_map(|(c, m)| vars.collections.get(&c).map(|l| (l.clone(), m))).collect();
     }
     n.plugin_data.remove("figcraft.thumbnail");
@@ -1283,7 +1286,7 @@ pub fn prune(doc: &mut Document, library: &str) -> Result<()> {
     // alias).
     let seeds = doc
         .nodes()
-        .flat_map(|n| n.bound.values().map(String::as_str).chain(action_variables(n)))
+        .flat_map(|n| n.bound_variables().map(String::as_str).chain(action_variables(n)))
         .chain(doc.styles.iter().flat_map(|s| s.bound.values().map(String::as_str)))
         .chain(doc.variables.variables.iter().filter_map(|v| v.extends.as_deref()))
         .map(str::to_string)
