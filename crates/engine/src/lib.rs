@@ -889,13 +889,13 @@ mod vote_history_tests;
 #[cfg(test)]
 mod vue_codegen_tests;
 #[cfg(test)]
+mod webm_import_tests;
+#[cfg(test)]
 mod widget_hover_tests;
 #[cfg(test)]
 mod widget_input_tests;
 #[cfg(test)]
 mod widget_panel_tests;
-#[cfg(test)]
-mod webm_import_tests;
 #[cfg(test)]
 mod widget_shapes_tests;
 #[cfg(test)]
