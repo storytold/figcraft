@@ -174,6 +174,7 @@ pub(crate) fn info(role: Role, me: u32) -> SessionInfo {
         network: false,
         access: crate::live::Access::Edit,
         view: None,
+        comment: None,
     }
 }
 

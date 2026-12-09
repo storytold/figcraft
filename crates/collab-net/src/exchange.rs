@@ -15,8 +15,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use figcraft_collab::message::{
-    self, Admin, AdminReply, ClientMsg, HostInfo, LibraryReply, LibraryReq, Manage, OpenHosting, OpenLibrary, OpenPlugins, PROTOCOL, PluginReply,
-    PluginReq, ServerMsg,
+    self, Admin, AdminReply, ClientMsg, HostInfo, LibraryReply, LibraryReq, Manage, OpenHosting, OpenLibrary, OpenPlugins, PROTOCOL, PluginReads,
+    PluginReply, PluginReq, ServerMsg,
 };
 use figcraft_engine::live::{Event, NetReply, NetRequest, Shared, Status};
 
@@ -33,8 +33,9 @@ pub(crate) struct Exchange {
     ready: bool,
     /// A request is out.
     asked: bool,
-    /// The server's plugin directory lists the hosts plugins read from the web.
-    plugin_hosts: bool,
+    /// What the server's plugin directory lists of an entry (the hosts plugins read from the web,
+    /// the team libraries they enable).
+    plugin_lists: PluginReads,
 }
 
 /// What an exchange got: the server's hosting (opened without the key) and the answers to the
@@ -97,7 +98,7 @@ impl Exchange {
     }
 
     fn opened(server: Endpoint, open: ClientMsg, requests: VecDeque<ClientMsg>) -> Self {
-        Self { server, open, requests, answers: Answers::default(), ready: false, asked: false, plugin_hosts: false }
+        Self { server, open, requests, answers: Answers::default(), ready: false, asked: false, plugin_lists: PluginReads::Plain }
     }
 
     /// The connection's first message.
@@ -149,18 +150,20 @@ impl Exchange {
                 self.answers.team = Some((file, token));
             }
             ServerMsg::Plugins(r) if self.asked => self.answers.plugins = Some(r.plain()),
-            ServerMsg::Plugins(r) if !self.ready => match *r {
-                PluginReply::Ready { .. } => self.ready = true,
-                PluginReply::ReadyWithHosts { .. } => (self.ready, self.plugin_hosts) = (true, true),
-                other => return Err(format!("the server answered {other:?} instead of opening its plugin directory")),
+            ServerMsg::Plugins(r) if !self.ready => match r.lists() {
+                Some(lists) => (self.ready, self.plugin_lists) = (true, lists),
+                None => return Err(format!("the server answered {:?} instead of opening its plugin directory", *r)),
             },
             _ => return Err("the server sent something other than an answer".into()),
         }
         self.asked = false;
         let mut next = self.requests.pop_front();
-        // A plugin that reads from the web isn't published where its hosts couldn't be shown.
-        if matches!(next, Some(ClientMsg::Plugins(PluginReq::PublishWithHosts { .. }))) && !self.plugin_hosts {
-            self.answers.plugins = Some(PluginReply::Failed { reason: message::NO_PLUGIN_HOSTS.into() });
+        // A plugin that reads from the web or enables team libraries isn't published where those
+        // couldn't be shown.
+        if let Some(ClientMsg::Plugins(req)) = &next
+            && let Some(why) = req.unshown_by(self.plugin_lists)
+        {
+            self.answers.plugins = Some(PluginReply::Failed { reason: why.into() });
             next = None;
         }
         self.asked = next.is_some();

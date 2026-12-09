@@ -138,11 +138,14 @@ fn value_at_prop(app: &FigApp, node: NodeId, prop: AnimProperty) -> Option<motio
 fn value_text(prop: AnimProperty, v: motion::AnimValue) -> String {
     match v {
         motion::AnimValue::Scalar(x) => format!("{:.2}{}", x * prop.display_factor(), prop.unit()),
-        motion::AnimValue::Vec2(p) => format!("{:.1}, {:.1}", p.x, p.y),
-        motion::AnimValue::Color(c) => {
-            let [r, g, b, _] = c.to_rgba8();
-            format!("#{r:02X}{g:02X}{b:02X}")
+        // A gradient handle reads as percentages of the box, like its inspector fields.
+        motion::AnimValue::Vec2(p) if prop.is_gradient() => {
+            let f = prop.display_factor();
+            format!("{:.1}{u}, {:.1}{u}", p.x * f, p.y * f, u = prop.unit())
         }
+        motion::AnimValue::Vec2(p) => format!("{:.1}, {:.1}", p.x, p.y),
+        // `#RRGGBBAA` when translucent, so an animated alpha reads as it changes.
+        motion::AnimValue::Color(c) => c.to_css_hex(),
     }
 }
 
@@ -171,11 +174,15 @@ fn build_rows(app: &FigApp, page: NodeId) -> Vec<Row> {
                 data: RowData::Clip { id: c.id, start: c.delay_ms, end: c.end_ms(dur) },
             });
         }
-        for track in n.motion.tracks.iter().filter(|t| !t.is_empty()) {
+        // The tracks in inspector order (a gradient's stops and handles under Fill), whatever order
+        // they were keyed in.
+        let mut tracks: Vec<&motion::Track> = n.motion.tracks.iter().filter(|t| !t.is_empty()).collect();
+        tracks.sort_by_key(|t| t.property);
+        for track in tracks {
             rows.push(Row {
                 node: id,
                 kind: RowKind::Property(track.property),
-                label: tr(track.property.name()).to_string(),
+                label: tr(&track.property.name()).to_string(),
                 data: RowData::Property { keys: track.keys.iter().map(|k| k.time_ms).collect(), visible: track.visible },
             });
         }
@@ -1445,6 +1452,45 @@ mod tests {
             assert_eq!(layer_dragged(&m, 0, 0, edge, 40), m, "{edge:?}: nothing to stretch");
             assert_eq!(layer_dragged(&m, 0, 0, edge, -40), m, "{edge:?}: nor backwards");
         }
+    }
+
+    #[test]
+    fn property_rows_follow_the_inspector_with_the_gradient_under_fill() {
+        let mut s = figcraft_engine::Session::new();
+        let made = s.execute("node.create", &serde_json::json!({"type": "rectangle", "x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        let layer = figcraft_doc::NodeId(made["id"].as_u64().unwrap());
+        let page = s.page().unwrap();
+        {
+            let n = s.doc_mut().unwrap().node_mut(layer).unwrap();
+            // Keyed out of order: stroke, a stop's colour, the end handle, the solid fill, a stop's position.
+            let c = AnimValue::Color(figcraft_color::Color::BLACK);
+            let v = AnimValue::Vec2(figcraft_geom::Vec2::ZERO);
+            for (p, val) in [
+                (AnimProperty::StrokeColor, c),
+                (AnimProperty::GradientStopColor(1), c),
+                (AnimProperty::GradientEnd, v),
+                (AnimProperty::FillColor, c),
+                (AnimProperty::GradientStopPosition(1), AnimValue::Scalar(0.5)),
+                (AnimProperty::GradientStopColor(0), c),
+                (AnimProperty::Opacity, AnimValue::Scalar(1.0)),
+            ] {
+                n.motion.ensure_track(p).set_key(0, val, None);
+            }
+        }
+        s.execute("select.set", &serde_json::json!({"ids": [layer]})).unwrap();
+        let u = crate::layers_drag_tests::Ui::new(s);
+        let rows: Vec<String> =
+            super::build_rows(&u.app, page).into_iter().filter(|r| matches!(r.kind, super::RowKind::Property(_))).map(|r| r.label).collect();
+        assert_eq!(rows, ["Opacity", "Fill", "Stop 1 color", "Stop 2 position", "Stop 2 color", "Gradient end", "Stroke"]);
+    }
+
+    #[test]
+    fn a_colour_value_shows_its_alpha() {
+        let half = AnimValue::Color(figcraft_color::Color::new(1.0, 1.0, 1.0, 0.5));
+        let opaque = AnimValue::Color(figcraft_color::Color::new(1.0, 1.0, 1.0, 1.0));
+        let stop = AnimProperty::GradientStopColor(0);
+        assert_eq!(super::value_text(stop, opaque), "#FFFFFF");
+        assert_eq!(super::value_text(stop, half), "#FFFFFF80", "a fade in alpha alone still reads");
     }
 
     #[test]

@@ -199,9 +199,14 @@ pub struct ConvertArgs {
     #[arg(long)]
     pub in_place: bool,
     /// Write nothing and fail (exit 1, listing why) when OUT would leave out or change content.
-    /// For .fig, .jam and .penpot, which report what they can't hold, and .figcraft, which holds everything
+    /// For .fig, .jam and .penpot, which report what they can't hold, and .figcraft, which holds everything.
+    /// With --library, also when frames stay unlinked
     #[arg(long)]
     pub strict: bool,
+    /// Enable this .figcraft library and link the frames a REST JSON import made of its components'
+    /// instances back into instances, before writing OUT (repeatable)
+    #[arg(long, value_name = "PATH", value_parser = library_path)]
+    pub library: Vec<String>,
     #[command(flatten)]
     pub roots: RootArgs,
 }
@@ -420,6 +425,12 @@ fn layout(s: &str) -> Result<String, ValueError> {
     matches!(l.as_str(), "flat" | "flutter" | "ios" | "android").then_some(l).ok_or(ValueError::Layout)
 }
 
+/// `convert --library`: the path as `library.add` opens it (trimmed), so the check that OUT doesn't
+/// replace a library compares the file that is read.
+fn library_path(s: &str) -> Result<String, std::convert::Infallible> {
+    Ok(s.trim().to_owned())
+}
+
 fn whole_number(s: &str) -> Result<usize, ValueError> {
     s.trim().replace('_', "").parse().map_err(|_| ValueError::WholeNumber)
 }
@@ -552,6 +563,14 @@ mod tests {
     fn convert_render_run_commands_perf() {
         let Command::Convert(a) = ok(&["convert", "in.svg", "out.figcraft"]) else { panic!("convert") };
         assert_eq!((a.input.as_str(), a.output.as_str()), ("in.svg", "out.figcraft"));
+        assert!(a.library.is_empty());
+        let Command::Convert(a) = ok(&["convert", "screen.json", "out.figcraft", "--library", "kit.figcraft", "--library=icons.figcraft"]) else {
+            panic!("convert")
+        };
+        assert_eq!(a.library, ["kit.figcraft", "icons.figcraft"]);
+        // Trimmed as `library.add` trims it, so OUT is checked against the file that is read.
+        let Command::Convert(a) = ok(&["convert", "screen.json", "out.figcraft", "--library", " kit.figcraft\t"]) else { panic!("convert") };
+        assert_eq!(a.library, ["kit.figcraft"]);
         let Command::Render(a) = ok(&["render", "doc.figcraft", "--out", "doc.png", "--scale=0.5", "--page", "P"]) else { panic!("render") };
         assert_eq!((a.out.as_str(), a.scale.scale, a.page.as_deref()), ("doc.png", 0.5, Some("P")));
         let Command::Run(a) = ok(&["run", "s.jsonl", "--in", "a.figcraft", "--out", "b.figcraft", "--automation-write-root", "."]) else {

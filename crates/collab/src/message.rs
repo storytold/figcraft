@@ -70,10 +70,21 @@ pub const PLUGIN_HOSTS: &str = "plugin-hosts";
 /// hosts the plugin reads from the web.
 pub const NO_PLUGIN_HOSTS: &str = "this server's plugin directory can't show the hosts a plugin reads from the web";
 
+/// The word a client puts in its [`OpenPlugins::client_version`] when it reads the team libraries a
+/// plugin may enable ([`PluginEntry::team_libraries`]) as well as its hosts: a server that keeps
+/// them opens its directory with [`PluginReply::ReadyWithTeamLibraries`] and answers with the
+/// `…WithTeamLibraries` replies only to clients that say so.
+pub const PLUGIN_TEAM_LIBRARIES: &str = "plugin-team-libraries";
+
+/// What a client answers itself, without sending it, to a [`PluginReq::PublishWithTeamLibraries`]
+/// when the server didn't open its directory with [`PluginReply::ReadyWithTeamLibraries`]: an older
+/// server, which couldn't show the team libraries the plugin enables.
+pub const NO_PLUGIN_TEAM_LIBRARIES: &str = "this server's plugin directory can't show the team libraries a plugin enables";
+
 /// The `client_version` this build announces: its version, then what it reads beyond the protocol.
 pub fn client_version() -> String {
     format!(
-        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {PLUGIN_HOSTS}",
+        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {PLUGIN_HOSTS} {PLUGIN_TEAM_LIBRARIES}",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -126,6 +137,29 @@ pub fn reads_delta_snapshot(client_version: &str) -> bool {
 /// An [`OpenPlugins::client_version`] that announces [`PLUGIN_HOSTS`].
 pub fn reads_plugin_hosts(client_version: &str) -> bool {
     announces(client_version, PLUGIN_HOSTS)
+}
+
+/// What a plugin directory client reads of an entry, by what its [`OpenPlugins::client_version`]
+/// announces: each level reads all of the one before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PluginReads {
+    /// Neither the hosts nor the team libraries (before [`PLUGIN_HOSTS`]).
+    Plain,
+    /// The hosts a plugin reads from the web ([`PLUGIN_HOSTS`]).
+    Hosts,
+    /// Its hosts and the team libraries it enables ([`PLUGIN_TEAM_LIBRARIES`]).
+    TeamLibraries,
+}
+
+/// What a client whose [`OpenPlugins::client_version`] is `client_version` reads of an entry.
+pub fn plugin_reads(client_version: &str) -> PluginReads {
+    if announces(client_version, PLUGIN_TEAM_LIBRARIES) {
+        PluginReads::TeamLibraries
+    } else if reads_plugin_hosts(client_version) {
+        PluginReads::Hosts
+    } else {
+        PluginReads::Plain
+    }
 }
 
 /// A [`Hello::client_version`] that announces [`LIBRARY_NOTICES`].
@@ -915,17 +949,93 @@ pub struct PluginEntry {
     /// doesn't. Only the `…WithHosts` replies carry them: the older ones leave them out, as
     /// servers and clients before [`PLUGIN_HOSTS`] encode an entry.
     pub hosts: Vec<String>,
+    /// The team libraries it may enable (its manifest's `permissions.teamLibraries`, read as the
+    /// server and file each names, never a link's token), empty when it enables none. Only the
+    /// `…WithTeamLibraries` replies carry them: the older ones leave them out, as servers and
+    /// clients before [`PLUGIN_TEAM_LIBRARIES`] encode an entry.
+    #[serde(rename = "teamLibraries")]
+    pub team_libraries: Vec<crate::address::TeamLibrary>,
 }
 
-/// An entry as the older plugin replies encode it: without [`PluginEntry::hosts`] (`serde(with)`).
-mod entry_without_hosts {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+/// A serde adapter (`serde(with)`) that encodes a [`PluginEntry`] as an older plugin reply does:
+/// with the fields listed, in [`PluginEntry`]'s order, and none after them, so an older peer's
+/// postcard decoder reads exactly what it expects. What it leaves out decodes empty.
+macro_rules! older_entry {
+    ($(#[$doc:meta])* $module:ident { $($field:ident: $ty:ty),* $(,)? }) => {
+        $(#[$doc])*
+        mod $module {
+            use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-    use super::PluginEntry;
+            use super::PluginEntry;
 
-    #[derive(Default, Serialize, Deserialize)]
-    #[serde(default)]
-    struct Entry {
+            #[derive(Default, Serialize, Deserialize)]
+            #[serde(default)]
+            struct Entry {
+                $($field: $ty,)*
+            }
+
+            impl From<&PluginEntry> for Entry {
+                fn from(e: &PluginEntry) -> Self {
+                    Entry { $($field: e.$field.clone(),)* }
+                }
+            }
+
+            impl From<Entry> for PluginEntry {
+                fn from(e: Entry) -> Self {
+                    PluginEntry { $($field: e.$field,)* ..PluginEntry::default() }
+                }
+            }
+
+            pub fn serialize<S: Serializer>(e: &PluginEntry, s: S) -> Result<S::Ok, S::Error> {
+                Entry::from(e).serialize(s)
+            }
+
+            pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<PluginEntry, D::Error> {
+                Entry::deserialize(d).map(PluginEntry::from)
+            }
+
+            /// A list of them.
+            pub mod list {
+                use serde::{Deserialize, Deserializer, Serializer};
+
+                use super::{Entry, PluginEntry};
+
+                pub fn serialize<S: Serializer>(list: &[PluginEntry], s: S) -> Result<S::Ok, S::Error> {
+                    s.collect_seq(list.iter().map(Entry::from))
+                }
+
+                pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<PluginEntry>, D::Error> {
+                    Vec::<Entry>::deserialize(d).map(|list| list.into_iter().map(PluginEntry::from).collect())
+                }
+            }
+        }
+    };
+}
+
+older_entry!(
+    /// An entry as the `…WithHosts` plugin replies encode it: with [`PluginEntry::hosts`] but without
+    /// [`PluginEntry::team_libraries`].
+    entry_without_team_libraries {
+        id: String,
+        name: String,
+        version: String,
+        description: String,
+        author: String,
+        api: u32,
+        access: String,
+        commands: Vec<String>,
+        widget: bool,
+        bytes: u64,
+        sha256: String,
+        published: u64,
+        versions: Vec<String>,
+        hosts: Vec<String>,
+    }
+);
+
+older_entry!(
+    /// An entry as the older plugin replies encode it: without [`PluginEntry::hosts`].
+    entry_without_hosts {
         id: String,
         name: String,
         version: String,
@@ -940,72 +1050,7 @@ mod entry_without_hosts {
         published: u64,
         versions: Vec<String>,
     }
-
-    impl From<&PluginEntry> for Entry {
-        fn from(e: &PluginEntry) -> Self {
-            let e = e.clone();
-            Entry {
-                id: e.id,
-                name: e.name,
-                version: e.version,
-                description: e.description,
-                author: e.author,
-                api: e.api,
-                access: e.access,
-                commands: e.commands,
-                widget: e.widget,
-                bytes: e.bytes,
-                sha256: e.sha256,
-                published: e.published,
-                versions: e.versions,
-            }
-        }
-    }
-
-    impl From<Entry> for PluginEntry {
-        fn from(e: Entry) -> Self {
-            PluginEntry {
-                id: e.id,
-                name: e.name,
-                version: e.version,
-                description: e.description,
-                author: e.author,
-                api: e.api,
-                access: e.access,
-                commands: e.commands,
-                widget: e.widget,
-                bytes: e.bytes,
-                sha256: e.sha256,
-                published: e.published,
-                versions: e.versions,
-                hosts: Vec::new(),
-            }
-        }
-    }
-
-    pub fn serialize<S: Serializer>(e: &PluginEntry, s: S) -> Result<S::Ok, S::Error> {
-        Entry::from(e).serialize(s)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<PluginEntry, D::Error> {
-        Entry::deserialize(d).map(PluginEntry::from)
-    }
-
-    /// A list of them.
-    pub mod list {
-        use serde::{Deserialize, Deserializer, Serializer};
-
-        use super::{Entry, PluginEntry};
-
-        pub fn serialize<S: Serializer>(list: &[PluginEntry], s: S) -> Result<S::Ok, S::Error> {
-            s.collect_seq(list.iter().map(Entry::from))
-        }
-
-        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<PluginEntry>, D::Error> {
-            Vec::<Entry>::deserialize(d).map(|list| list.into_iter().map(PluginEntry::from).collect())
-        }
-    }
-}
+);
 
 /// A request on a plugin directory connection; each gets one [`PluginReply`], in order.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1025,6 +1070,23 @@ pub enum PluginReq {
     /// that opened with [`PluginReply::ReadyWithHosts`], which lists the plugin with its hosts; a
     /// client answers itself [`NO_PLUGIN_HOSTS`] otherwise. Needs the key.
     PublishWithHosts { bundle: Vec<u8> },
+    /// [`Publish`](Self::Publish) a bundle whose plugin enables team libraries (and may read from
+    /// the web). Sent only to a server that opened with [`PluginReply::ReadyWithTeamLibraries`],
+    /// which lists the plugin with its team libraries and hosts; a client answers itself
+    /// [`NO_PLUGIN_TEAM_LIBRARIES`] otherwise. Needs the key.
+    PublishWithTeamLibraries { bundle: Vec<u8> },
+}
+
+impl PluginReq {
+    /// Why this request isn't sent to a directory that lists `lists` of an entry, if it isn't: a
+    /// publish whose plugin it couldn't show as it is (the client answers it itself).
+    pub fn unshown_by(&self, lists: PluginReads) -> Option<&'static str> {
+        match self {
+            PluginReq::PublishWithHosts { .. } if lists < PluginReads::Hosts => Some(NO_PLUGIN_HOSTS),
+            PluginReq::PublishWithTeamLibraries { .. } if lists < PluginReads::TeamLibraries => Some(NO_PLUGIN_TEAM_LIBRARIES),
+            _ => None,
+        }
+    }
 }
 
 /// The answer to a [`PluginReq`] (the first one on a connection answers [`OpenPlugins`]).
@@ -1056,37 +1118,73 @@ pub enum PluginReply {
     ReadyWithHosts {
         publisher: bool,
     },
-    ListWithHosts(Vec<PluginEntry>),
+    ListWithHosts(#[serde(with = "entry_without_team_libraries::list")] Vec<PluginEntry>),
     BundleWithHosts {
+        #[serde(with = "entry_without_team_libraries")]
         entry: PluginEntry,
         bundle: Vec<u8>,
     },
-    PublishedWithHosts(PluginEntry),
+    PublishedWithHosts(#[serde(with = "entry_without_team_libraries")] PluginEntry),
+    // Newer still, sent only to clients announcing [`PLUGIN_TEAM_LIBRARIES`]: the replies above
+    // with each entry's hosts and team libraries.
+    /// [`Ready`](Self::Ready), from a server that lists the hosts and the team libraries of plugins.
+    ReadyWithTeamLibraries {
+        publisher: bool,
+    },
+    ListWithTeamLibraries(Vec<PluginEntry>),
+    BundleWithTeamLibraries {
+        entry: PluginEntry,
+        bundle: Vec<u8>,
+    },
+    PublishedWithTeamLibraries(PluginEntry),
 }
 
 impl PluginReply {
-    /// The reply as a server sends it to a client that announces [`PLUGIN_HOSTS`] (`hosts`) or
-    /// doesn't: the older replies leave the hosts out.
-    pub fn for_client(self, hosts: bool) -> Self {
+    /// The reply as a server sends it to a client that reads `reads` of an entry: the older
+    /// replies leave out what that client can't read.
+    pub fn for_client(self, reads: PluginReads) -> Self {
+        let publisher = match self {
+            PluginReply::Ready { publisher } | PluginReply::ReadyWithHosts { publisher } | PluginReply::ReadyWithTeamLibraries { publisher } => {
+                Some(publisher)
+            }
+            _ => None,
+        };
+        match (reads, publisher, self.plain()) {
+            (PluginReads::Plain, Some(publisher), _) => PluginReply::Ready { publisher },
+            (PluginReads::Hosts, Some(publisher), _) => PluginReply::ReadyWithHosts { publisher },
+            (PluginReads::TeamLibraries, Some(publisher), _) => PluginReply::ReadyWithTeamLibraries { publisher },
+            (PluginReads::Hosts, None, PluginReply::List(entries)) => PluginReply::ListWithHosts(entries),
+            (PluginReads::Hosts, None, PluginReply::Bundle { entry, bundle }) => PluginReply::BundleWithHosts { entry, bundle },
+            (PluginReads::Hosts, None, PluginReply::Published(entry)) => PluginReply::PublishedWithHosts(entry),
+            (PluginReads::TeamLibraries, None, PluginReply::List(entries)) => PluginReply::ListWithTeamLibraries(entries),
+            (PluginReads::TeamLibraries, None, PluginReply::Bundle { entry, bundle }) => PluginReply::BundleWithTeamLibraries { entry, bundle },
+            (PluginReads::TeamLibraries, None, PluginReply::Published(entry)) => PluginReply::PublishedWithTeamLibraries(entry),
+            (_, _, other) => other,
+        }
+    }
+
+    /// The reply as a client handles it: the `…WithHosts` and `…WithTeamLibraries` answers as the
+    /// older ones, their entries keeping what they carry (`ReadyWithHosts` and
+    /// `ReadyWithTeamLibraries` stay: they say what the server lists).
+    pub fn plain(self) -> Self {
         match self {
-            PluginReply::Ready { publisher } if hosts => PluginReply::ReadyWithHosts { publisher },
-            PluginReply::List(entries) if hosts => PluginReply::ListWithHosts(entries),
-            PluginReply::Bundle { entry, bundle } if hosts => PluginReply::BundleWithHosts { entry, bundle },
-            PluginReply::Published(entry) if hosts => PluginReply::PublishedWithHosts(entry),
-            PluginReply::ReadyWithHosts { publisher } if !hosts => PluginReply::Ready { publisher },
-            other if !hosts => other.plain(),
+            PluginReply::ListWithHosts(entries) | PluginReply::ListWithTeamLibraries(entries) => PluginReply::List(entries),
+            PluginReply::BundleWithHosts { entry, bundle } | PluginReply::BundleWithTeamLibraries { entry, bundle } => {
+                PluginReply::Bundle { entry, bundle }
+            }
+            PluginReply::PublishedWithHosts(entry) | PluginReply::PublishedWithTeamLibraries(entry) => PluginReply::Published(entry),
             other => other,
         }
     }
 
-    /// The reply as a client handles it: the `…WithHosts` answers as the older ones, their
-    /// entries keeping their hosts (`ReadyWithHosts` stays: it says the server lists hosts).
-    pub fn plain(self) -> Self {
+    /// What the server that opened its directory with this reply lists of an entry (`None`: it
+    /// isn't an opening reply).
+    pub fn lists(&self) -> Option<PluginReads> {
         match self {
-            PluginReply::ListWithHosts(entries) => PluginReply::List(entries),
-            PluginReply::BundleWithHosts { entry, bundle } => PluginReply::Bundle { entry, bundle },
-            PluginReply::PublishedWithHosts(entry) => PluginReply::Published(entry),
-            other => other,
+            PluginReply::Ready { .. } => Some(PluginReads::Plain),
+            PluginReply::ReadyWithHosts { .. } => Some(PluginReads::Hosts),
+            PluginReply::ReadyWithTeamLibraries { .. } => Some(PluginReads::TeamLibraries),
+            _ => None,
         }
     }
 }
