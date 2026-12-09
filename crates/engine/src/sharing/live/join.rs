@@ -313,6 +313,13 @@ pub fn specs() -> Vec<CommandSpec> {
             cursor_chat
         ),
         spec!(
+            "collab.emote",
+            "Emote",
+            "{kind: heart|thumbsUp|laugh|fire|clap, x?, y? (page coordinates on the current page; omit both for your pointer in the session)} → {kind, x, y, shared}: a reaction that floats up and fades there for about 1.5 s, for you and everyone in the open file's live session, design files and boards alike; never in the file or the undo history. Needs a live session whose host reads signals",
+            false,
+            crate::board::session_emote_cmd
+        ),
+        spec!(
             "collab.spotlight",
             "Spotlight me",
             "{on? (default: toggle)} → {spotlighting}: everyone in the session follows your view and page until they move theirs",

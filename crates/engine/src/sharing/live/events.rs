@@ -307,7 +307,7 @@ impl Session {
             (Signal::EMOTE, Some(name)) => {
                 let (Some((kind, page, x, y)), Some(uid)) = (sig.emote_of(), live.doc_uid) else { return };
                 let Some(emote) = crate::board::Emote::from_id(kind) else { return };
-                if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid && crate::board::is_board(&d.doc)) {
+                if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) {
                     crate::board::record_emote(ds, crate::board::EmoteBurst { emote, page, x, y, at: web_time::Instant::now(), by: Some(name) });
                 }
             }
@@ -387,11 +387,25 @@ impl Session {
         Ok(sig.text)
     }
 
+    /// Why an emote can't go to the others in the active document's session now, if it can't.
+    pub fn emote_blocker(&self) -> Option<&'static str> {
+        let live = self.live();
+        if live.status != Status::Live {
+            Some("emotes need a live session")
+        } else if !live.signals {
+            Some("the session's host runs an older version without emotes")
+        } else if !self.live_shared() {
+            Some("the file in front isn't the live session's file")
+        } else {
+            None
+        }
+    }
+
     /// Pass a `kind` emote at `(x, y)` on `page` on to the others in the active document's session.
     /// False when nobody else gets it: no live session, a host without signals, or a tab that isn't
     /// the session's document.
     pub(crate) fn live_emote(&mut self, kind: &str, page: NodeId, x: f64, y: f64) -> bool {
-        if self.signal_blocker().is_some() || !self.live_shared() {
+        if self.emote_blocker().is_some() {
             return false;
         }
         let Some(id) = self.live_mut().map(|l| l.id) else { return false };
