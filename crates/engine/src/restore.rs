@@ -8,6 +8,9 @@
 //! were never saved aren't in it: unsaved work is the recovery copies' job.
 //!
 //! `session.restore` opens the tabs again and asks the interface to put them in their windows.
+//! An online file whose server can't be reached comes back as a tab all the same, in its place:
+//! an empty, read-only document that says why, until Try again (`session.retry`) joins it from
+//! its record.
 //! Anything may be in a preferences file: [`SavedSession::read`] keeps what is usable, within
 //! limits, and never fails.
 
@@ -15,7 +18,11 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
 use crate::cmd::CommandSpec;
-use crate::{DocState, Result, Session, ViewState, bad, spec};
+use crate::live::Status;
+use crate::{DocState, Document, EngineError, Result, Session, ViewState, bad, spec};
+
+/// Why the tab of an online file that couldn't be reached can't be edited.
+pub const UNREACHABLE: &str = "This online file couldn't be reached: Try again to open it from its server";
 
 /// Most windows and most tabs in a window a saved session holds.
 pub const MAX_WINDOWS: usize = 16;
@@ -24,6 +31,8 @@ pub const MAX_TABS: usize = 100;
 /// A window's sides, in screen points: anything outside isn't a window anyone left.
 const SIDE: std::ops::RangeInclusive<f32> = 100.0..=16_384.0;
 const FAR: f32 = 1_000_000.0;
+/// The pixels a point a screen can have.
+const SCALE: std::ops::RangeInclusive<f32> = 0.25..=16.0;
 
 /// The windows the app had open, the main window first.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -42,6 +51,11 @@ pub struct SavedWindow {
     pub fullscreen: bool,
     /// The screen it was on, `[x, y, width, height]`.
     pub monitor: Option<[f32; 4]>,
+    /// The pixels a point of the screen it was on (the interface's size included): `rect` and
+    /// `monitor` are in that screen's points. `None` (a session kept before scales were): both
+    /// are in the main window's points.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f32>,
     pub tabs: Vec<SavedTab>,
     /// Which of `tabs` was in front.
     pub front: usize,
@@ -151,6 +165,7 @@ impl SavedWindow {
             maximized: flag("maximized"),
             fullscreen: flag("fullscreen"),
             monitor: rect(v.get("monitor")),
+            scale: v.get("scale").and_then(Value::as_f64).map(|s| s as f32).filter(|s| SCALE.contains(s)),
             tabs,
             front,
             left_tab: text(v.get("leftTab"), 32).unwrap_or_default(),
@@ -193,7 +208,8 @@ struct Pending {
     after: Option<u64>,
 }
 
-/// A restored online file that arrived from its server ([`Session::restore_arrivals`]).
+/// A restored online file that arrived from its server, or the tab of one whose server couldn't
+/// be reached ([`Session::restore_arrivals`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Arrival {
     /// The open document.
@@ -202,6 +218,26 @@ pub struct Arrival {
     pub window: usize,
     /// It was the tab in front there.
     pub front: bool,
+    /// The tab of the file that couldn't be reached whose place it takes (Try again worked): it
+    /// goes in that tab's window, in front where that tab was (`window` and `front` say nothing
+    /// then).
+    pub replaces: Option<u64>,
+}
+
+/// One of your online files whose server couldn't be reached when the session was restored: a tab
+/// of its own in its place, an empty document that can't be edited, until Try again
+/// (`session.retry`) joins it from its record. Closing the tab forgets it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unreachable {
+    /// The tab's document.
+    pub uid: u64,
+    /// The file, with the page and view it opens on.
+    pub tab: SavedTab,
+    /// The file's name, and why its server couldn't be reached.
+    pub name: String,
+    pub reason: String,
+    /// The join Try again started, while it is on its way.
+    pub session: Option<u64>,
 }
 
 /// A restored window for the interface to place: what was saved of it, its tabs that are open
@@ -223,9 +259,26 @@ pub struct State {
     /// how many files were gone.
     pub placing: Option<(Vec<Placed>, usize)>,
     pending: Vec<Pending>,
+    unreachable: Vec<Unreachable>,
 }
 
 impl State {
+    /// The online file that couldn't be reached whose tab document `uid` is.
+    pub fn unreachable(&self, uid: u64) -> Option<&Unreachable> {
+        self.unreachable.iter().find(|u| u.uid == uid)
+    }
+
+    /// The tabs of online files that couldn't be reached (closed ones may linger until the next
+    /// [`Session::restore_arrivals`]).
+    pub fn unreachable_tabs(&self) -> impl Iterator<Item = &Unreachable> {
+        self.unreachable.iter()
+    }
+
+    /// Try again is joining a file that couldn't be reached.
+    pub fn retrying(&self) -> bool {
+        self.unreachable.iter().any(|u| u.session.is_some())
+    }
+
     /// The online files still on their way, with the restored window each belongs to: a session
     /// saved meanwhile keeps them.
     pub fn joining(&self) -> impl Iterator<Item = (usize, &SavedTab)> {
@@ -266,6 +319,10 @@ impl Session {
     /// Open document `d` as a tab of a saved session (`None`: one that was never saved, or a
     /// branch of one).
     pub fn saved_tab(&self, d: &DocState) -> Option<SavedTab> {
+        // An online file that couldn't be reached stays where it is, to be joined at the next start.
+        if let Some(u) = self.restore.unreachable(d.uid) {
+            return Some(u.tab.clone());
+        }
         let page = d.doc.pages.iter().position(|p| *p == d.page).unwrap_or(0);
         let view = Some([d.view.cx, d.view.cy, d.view.zoom]);
         if let Some((main, branch)) = &d.branch_of {
@@ -294,32 +351,132 @@ impl Session {
         self.active = self.docs.iter().position(|d| Some(d.uid) == active).unwrap_or(self.active);
     }
 
+    /// Put open document `uid` in the place of tab `was`, which closes; the tab in front stays in
+    /// front (`uid`, when it was `was`).
+    fn replace_tab(&mut self, was: u64, uid: u64) {
+        let active = self.docs.get(self.active).map(|d| if d.uid == was { uid } else { d.uid });
+        let Some(from) = self.docs.iter().position(|d| d.uid == uid) else { return };
+        let d = self.docs.remove(from);
+        match self.docs.iter().position(|d| d.uid == was) {
+            Some(at) => self.docs[at] = d,
+            None => self.docs.insert(from, d),
+        }
+        let last = self.docs.len().saturating_sub(1);
+        self.active = active.and_then(|a| self.docs.iter().position(|d| d.uid == a)).unwrap_or(self.active.min(last));
+    }
+
+    /// Tab `uid` closed: when it was an online file that couldn't be reached, it is forgotten, and
+    /// a Try again on its way is called off at once (the file mustn't open after all).
+    pub(crate) fn restore_closed(&mut self, uid: u64) {
+        let Some(k) = self.restore.unreachable.iter().position(|u| u.uid == uid) else { return };
+        if let Some(session) = self.restore.unreachable.remove(k).session {
+            self.live.end(session);
+        }
+    }
+
+    /// Open a tab for online file `tab`, whose server couldn't be reached (`reason`): an empty
+    /// document named after the file, which can't be edited, last among the tabs. Its uid.
+    fn unreachable_tab(&mut self, tab: &SavedTab, reason: String) -> u64 {
+        let (server, file) = (tab.server.as_deref().unwrap_or_default(), tab.file.as_deref().unwrap_or_default());
+        let name = self.online_record(server, file).map(|f| f.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| tab.name());
+        let ds = DocState::new(Document::new(name.clone()), None);
+        let uid = ds.uid;
+        self.docs.push(ds);
+        self.restore.unreachable.push(Unreachable { uid, tab: tab.clone(), name, reason, session: None });
+        uid
+    }
+
     /// The restored online files that arrived from their servers since the last call, each in
-    /// its place among the tabs with its page and view; one that couldn't be joined is skipped
-    /// with a message. The interface puts them in their windows.
+    /// its place among the tabs with its page and view; one whose server couldn't be reached
+    /// comes back as a tab there all the same, which says why ([`Unreachable`]). A file Try again
+    /// joined takes the place of its tab; one that can't be reached again leaves its tab saying
+    /// why. The interface puts them in their windows.
     pub fn restore_arrivals(&mut self) -> Vec<Arrival> {
-        let mut out = Vec::new();
+        let mut out = self.retried();
         // In saved order: the ones still to look at follow `p` in its window.
         let mut rest = std::collections::VecDeque::from(std::mem::take(&mut self.restore.pending));
         while let Some(p) = rest.pop_front() {
             let live = self.live.get(p.session).map(|l| (l.doc_uid, l.status.clone()));
-            match live {
+            let uid = match live {
                 Some((Some(uid), _)) if self.docs.iter().any(|d| d.uid == uid) => {
                     self.tab_after(uid, p.after);
                     if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) {
                         show(ds, &p.tab);
                     }
-                    // The tabs that follow it there come after it (those before it, still on their
-                    // way, keep their place ahead of it).
-                    for later in rest.iter_mut().filter(|l| l.window == p.window && l.after == p.after) {
-                        later.after = Some(uid);
-                    }
-                    out.push(Arrival { uid, window: p.window, front: p.front });
+                    uid
                 }
-                Some((_, status)) if status.active() => self.restore.pending.push(p),
+                Some((_, status)) if status.active() => {
+                    self.restore.pending.push(p);
+                    continue;
+                }
+                Some((_, status @ Status::Failed { .. })) => {
+                    // Its tab says why, and tries again from there.
+                    self.live.end(p.session);
+                    let uid = self.unreachable_tab(&p.tab, status.label());
+                    self.tab_after(uid, p.after);
+                    uid
+                }
                 gone => {
                     let why = gone.map(|(_, status)| format!(": {}", status.label())).unwrap_or_default();
                     self.message = Some(format!("{} couldn't be reopened from its server{why}", p.tab.name()));
+                    continue;
+                }
+            };
+            // The tabs that follow it there come after it (those before it, still on their way,
+            // keep their place ahead of it).
+            for later in rest.iter_mut().filter(|l| l.window == p.window && l.after == p.after) {
+                later.after = Some(uid);
+            }
+            out.push(Arrival { uid, window: p.window, front: p.front, replaces: None });
+        }
+        out
+    }
+
+    /// What became of the joins Try again started: a file that arrived takes its tab's place, on
+    /// the saved page and view; one that failed leaves its tab saying why. A tab closed meanwhile
+    /// is forgotten and its join called off (a file that arrived anyway stays open in a tab of
+    /// its own).
+    fn retried(&mut self) -> Vec<Arrival> {
+        let mut out = Vec::new();
+        for mut u in std::mem::take(&mut self.restore.unreachable) {
+            let open = self.docs.iter().any(|d| d.uid == u.uid);
+            let Some(session) = u.session else {
+                if open {
+                    self.restore.unreachable.push(u);
+                }
+                continue;
+            };
+            let live = self.live.get(session).map(|l| (l.doc_uid, l.status.clone()));
+            match live {
+                Some((Some(uid), _)) if self.docs.iter().any(|d| d.uid == uid) => {
+                    if open {
+                        self.replace_tab(u.uid, uid);
+                        // Files still on their way that were to follow the tab follow the file.
+                        for p in self.restore.pending.iter_mut().filter(|p| p.after == Some(u.uid)) {
+                            p.after = Some(uid);
+                        }
+                        if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) {
+                            show(ds, &u.tab);
+                        }
+                        out.push(Arrival { uid, window: 0, front: false, replaces: Some(u.uid) });
+                    }
+                }
+                Some((_, status)) if status.active() => {
+                    if open {
+                        self.restore.unreachable.push(u);
+                    } else {
+                        self.live.end(session);
+                    }
+                }
+                failed => {
+                    if let Some((_, status)) = failed {
+                        u.reason = status.label();
+                        self.live.end(session);
+                    }
+                    u.session = None;
+                    if open {
+                        self.restore.unreachable.push(u);
+                    }
                 }
             }
         }
@@ -327,10 +484,20 @@ impl Session {
     }
 }
 
+/// Why a join couldn't start, for the tab that says so (without the command's name).
+fn why(e: &EngineError) -> String {
+    match e {
+        EngineError::BadParams { msg, .. } | EngineError::Disabled(_, msg) | EngineError::Other(msg) => msg.clone(),
+        e => e.to_string(),
+    }
+}
+
 /// How `tab` came back.
 enum Opened {
     Doc(u64),
     Joining(u64),
+    /// An online file whose server couldn't be reached, and why.
+    Unreachable(String),
     Missing,
 }
 
@@ -363,6 +530,11 @@ fn open(s: &mut Session, tab: &SavedTab) -> Opened {
             }
         };
     }
+    // One forgotten on this computer, or removed from its server, is gone.
+    let (server, file) = (tab.server.as_deref().unwrap_or_default(), tab.file.as_deref().unwrap_or_default());
+    if s.online_record(server, file).is_none() {
+        return Opened::Missing;
+    }
     match crate::online::open_file(s, &json!({"file": tab.file, "server": tab.server})) {
         Ok(r) => match (uid_at(s, &r), r.get("session").and_then(Value::as_u64)) {
             (Some(uid), _) => Opened::Doc(uid),
@@ -371,7 +543,7 @@ fn open(s: &mut Session, tab: &SavedTab) -> Opened {
         },
         Err(e) => {
             log::info!("session restore: {e}");
-            Opened::Missing
+            Opened::Unreachable(why(&e))
         }
     }
 }
@@ -384,18 +556,27 @@ fn restore(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad(CMD, "`session` must be a saved session: {windows: [{tabs: [{path, branch?} | {server, file}]}]}")),
     };
     let was_open: Vec<u64> = s.docs.iter().map(|d| d.uid).collect();
-    let (mut windows, mut missing, mut joining, mut opened) = (Vec::new(), Vec::new(), 0, 0);
+    let (mut windows, mut missing, mut unreachable, mut joining, mut opened) = (Vec::new(), Vec::new(), Vec::new(), 0, 0);
     // The tabs take the saved order: each after the one placed before it.
     let (mut front_doc, mut last) = (None, None);
     for (k, w) in saved.windows.iter().enumerate() {
         let (mut docs, mut front) = (Vec::new(), None);
         for (i, tab) in w.tabs.iter().enumerate() {
-            match open(s, tab) {
+            let came = match open(s, tab) {
+                // Its tab says why, and tries again from there.
+                Opened::Unreachable(reason) => {
+                    let uid = s.unreachable_tab(tab, reason);
+                    unreachable.push(tab.name());
+                    Opened::Doc(uid)
+                }
+                came => came,
+            };
+            match came {
                 // A file is a tab of one window: the first that lists it.
                 Opened::Doc(uid) if docs.contains(&uid) || windows.iter().any(|w: &Placed| w.docs.contains(&uid)) => {}
                 Opened::Doc(uid) => {
                     if !was_open.contains(&uid) {
-                        opened += 1;
+                        opened += usize::from(s.restore.unreachable(uid).is_none());
                         if let Some(ds) = s.docs.iter_mut().find(|d| d.uid == uid) {
                             show(ds, tab);
                         }
@@ -412,7 +593,7 @@ fn restore(s: &mut Session, p: &Value) -> Result<Value> {
                     s.restore.pending.retain(|p| p.session != session);
                     s.restore.pending.push(Pending { session, window: k, front: i == w.front, tab: tab.clone(), after: docs.last().copied() });
                 }
-                Opened::Missing => missing.push(tab.name()),
+                Opened::Missing | Opened::Unreachable(_) => missing.push(tab.name()),
             }
         }
         front_doc = front_doc.or(front).or(docs.first().copied());
@@ -421,7 +602,7 @@ fn restore(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(i) = front_doc.and_then(|u| s.docs.iter().position(|d| d.uid == u)) {
         s.active = i;
     }
-    let out = json!({"windows": windows.len(), "opened": opened, "joining": joining, "missing": missing});
+    let out = json!({"windows": windows.len(), "opened": opened, "joining": joining, "unreachable": unreachable, "missing": missing});
     if !windows.is_empty() {
         s.restore.placing = Some((windows, missing.len()));
         s.request_ui(CMD, json!({}));
@@ -429,12 +610,54 @@ fn restore(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
+/// `session.retry`: join the online file of a tab whose server couldn't be reached again, from its
+/// record (as its owner, never with a token kept anywhere else). The tab comes to the front; the
+/// file takes its place when it arrives ([`Session::restore_arrivals`]).
+fn retry(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "session.retry";
+    let i = match p.get("index") {
+        None | Some(Value::Null) => s.active,
+        Some(v) => v.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad(CMD, "`index` must be a tab's place (0 for the first)"))?,
+    };
+    let uid = s.docs.get(i).map(|d| d.uid).ok_or_else(|| bad(CMD, "no tab there"))?;
+    let Some(k) = s.restore.unreachable.iter().position(|u| u.uid == uid) else {
+        return Err(bad(CMD, "that tab isn't an online file whose server couldn't be reached"));
+    };
+    s.active = i;
+    if let Some(session) = s.restore.unreachable[k].session {
+        return Ok(json!({"session": session, "status": "connecting"}));
+    }
+    let tab = s.restore.unreachable[k].tab.clone();
+    let joined = crate::online::open_file(s, &json!({"file": tab.file, "server": tab.server}));
+    let Some(u) = s.restore.unreachable.iter_mut().find(|u| u.uid == uid) else { return Err(bad(CMD, "that tab closed")) };
+    match joined {
+        Ok(r) => {
+            let session = r.get("session").and_then(Value::as_u64);
+            u.session = session;
+            Ok(json!({"session": session, "status": r.get("status").cloned().unwrap_or(Value::Null)}))
+        }
+        Err(e) => {
+            u.reason = why(&e);
+            Err(e)
+        }
+    }
+}
+
 pub fn specs() -> Vec<CommandSpec> {
-    vec![spec!(
-        "session.restore",
-        "Restore last session",
-        "{session? (a saved session, as the control channel's `ui.inspect` gives it under `session.saved`: {windows: [{tabs: [{path, branch?} | {server, file}, page?, view?: [cx, cy, zoom]], front?, rect?: [x, y, width, height], maximized?, fullscreen?}]}; default: the one kept with the preferences, or the last run's when this run started without it)} → {windows, opened (tabs opened now), joining (your online files on their way from their servers), missing: [names of files that are gone]}: opens the saved windows' tabs again in order, with their page and view (a file that is open already is used as it is), and the app puts them in their windows where they were (a window that would be off every screen moves onto one). Headless (CLI, MCP): the tabs only",
-        false,
-        restore
-    )]
+    vec![
+        spec!(
+            "session.restore",
+            "Restore last session",
+            "{session? (a saved session, as the control channel's `ui.inspect` gives it under `session.saved`: {windows: [{tabs: [{path, branch?} | {server, file}, page?, view?: [cx, cy, zoom]], front?, rect?: [x, y, width, height], scale? (pixels a point of its screen: rect is in its points; without it, in the main window's), maximized?, fullscreen?}]}; default: the one kept with the preferences, or the last run's when this run started without it)} → {windows, opened (tabs opened now), joining (your online files on their way from their servers), unreachable: [names of your online files whose server couldn't be reached: each is a tab all the same, which says why, until `session.retry`], missing: [names of files that are gone]}: opens the saved windows' tabs again in order, with their page and view (a file that is open already is used as it is), and the app puts them in their windows where they were (a window that would be off every screen moves onto one). An online file whose server fails the join later becomes such a tab too. Headless (CLI, MCP): the tabs only",
+            false,
+            restore
+        ),
+        spec!(
+            "session.retry",
+            "Try again",
+            "{index? (the tab's place; default: the one in front)} → {session, status}: joins the online file of a tab whose server couldn't be reached when the session was restored again, from its record on this computer, and brings the tab to the front. When the file arrives it takes the tab's place, on the page and at the view it was left at; when the server still can't be reached, the tab says why. Closing the tab forgets it",
+            false,
+            retry
+        ),
+    ]
 }

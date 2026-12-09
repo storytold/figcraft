@@ -89,6 +89,24 @@ pub(crate) fn font_picker(
     width: f32,
     before_search: impl FnOnce(&mut Ui) -> bool,
 ) -> Option<FontPick> {
+    picker(ui, anchor, current, width, before_search, true)
+}
+
+/// [`font_picker`] of the installed families only: searching doesn't list the font store's, so
+/// whatever is picked is installed.
+pub(crate) fn installed_font_picker(ui: &Ui, anchor: &egui::Response, current: Option<&str>, width: f32) -> Option<FontPick> {
+    picker(ui, anchor, current, width, |_| false, false)
+}
+
+/// [`font_picker`], with the font store's families in search results when `store` is set.
+fn picker(
+    ui: &Ui,
+    anchor: &egui::Response,
+    current: Option<&str>,
+    width: f32,
+    before_search: impl FnOnce(&mut Ui) -> bool,
+    store: bool,
+) -> Option<FontPick> {
     let t = Tokens::get(ui.ctx());
     let just_opened = anchor.clicked();
     let hi_id = Id::unique("font_highlight");
@@ -124,7 +142,7 @@ pub(crate) fn font_picker(
                 let ql = q.trim().to_lowercase();
                 let all = figcraft_text::family_names();
                 let matches: Vec<String> = all.iter().filter(|f| ql.is_empty() || f.to_lowercase().contains(&ql)).cloned().collect();
-                let store = if ql.is_empty() { Vec::new() } else { downloadable(ui, &ql, all.len()) };
+                let store = if ql.is_empty() || !store { Vec::new() } else { downloadable(ui, &ql, all.len()) };
                 let mut rows: Vec<PickRow> = Vec::new();
                 if ql.is_empty() {
                     let recent: Vec<String> =

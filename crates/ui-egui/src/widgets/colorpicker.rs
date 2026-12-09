@@ -1194,7 +1194,7 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
     // controls, and the canvas took the press before the picker drew (#1852).
     // Nor may one on the crop of an image paint held in Crop mode (#2307), nor the press that
     // selected another image and moved the image popup onto it (#618).
-    let own = picking || retargeted || crate::handles::gradient_dragging(ctx) || crate::handles::crop_dragging(ctx);
+    let own = picking || retargeted || crate::handles::gradient_dragging(ctx) || crate::handles::crop_dragging(app, ctx);
     pop = pop.close_on_outside(!own);
     // Only the opening control is held out: any other sidebar or canvas press dismisses it.
     let mut held: Vec<Rect> = app.ui.picker_button.into_iter().collect();

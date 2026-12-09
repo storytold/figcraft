@@ -256,9 +256,15 @@ sees or replies. One pass per turn, so the cost is one extra request with one im
 
 ## Reasoning effort
 
-Connections › Advanced has a **Reasoning** choice: Auto (nothing is sent), Low, Medium or High. For
-OpenAI-compatible endpoints it becomes `reasoning_effort`. The Anthropic adapter leaves the
-provider's own default alone in this version.
+Connections › Advanced has a **Reasoning** choice: Auto (nothing is sent), None, Low, Medium or
+High. For OpenAI-compatible endpoints it becomes `reasoning_effort` (`"none"` for None). The
+Anthropic adapter leaves the provider's own default alone in this version.
+
+Some reasoning models (OpenAI's GPT-6 family, for one) take the agent's tools on Chat Completions
+only with `reasoning_effort` set to `"none"`, and answer anything else with a 400 that says so.
+When a request gets that answer, it is sent once more with `"none"`, whatever level was chosen, so
+the turn runs without reasoning. Choose **None** for such a model to skip the rejected request on
+every step.
 
 ## Variants
 

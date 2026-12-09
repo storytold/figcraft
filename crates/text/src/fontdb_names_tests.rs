@@ -166,6 +166,32 @@ fn a_well_known_family_that_isnt_installed_draws_with_a_close_stand_in_in_its_st
 }
 
 #[test]
+fn a_missing_family_names_the_family_that_stands_in_for_it() {
+    // Synthetic faces under the stand-ins' names: only the names matter here.
+    let bytes: &'static [u8] = Box::leak(super::fallback_tests::synthetic_font_with_advance("Synthetic Stand-in", 500).into_boxed_slice());
+    let face = |family: &str, style: &str| Face::from_bytes(FontBytes::Static(bytes), 0, Some(family), Some(style)).unwrap();
+    let mut db = FontDb::default();
+    assert_eq!(db.stand_in_family("SF Pro", "Regular"), None, "no font at all");
+    db.add(face("Pretendard", "Regular"));
+    assert_eq!(db.stand_in_family("SF Pro", "Regular").as_deref(), Some("Pretendard"));
+    db.add(face("Inter", "Regular"));
+    db.add(face("Inter", "Bold"));
+    db.add(face("Consolas", "Regular"));
+    assert_eq!(db.stand_in_family("SF Pro", "Regular").as_deref(), Some("Inter"), "the first one installed");
+    assert_eq!(db.stand_in_family("SF Pro Display", "Bold").as_deref(), Some("Inter"));
+    assert_eq!(db.stand_in_family("Menlo", "Regular").as_deref(), Some("Consolas"));
+    assert_eq!(db.stand_in_family("Synthetic Unknown", "Regular").as_deref(), Some("Inter"), "others: the default face");
+    // A weight installed as a family of its own stands in for that weight only: Google Sans
+    // Medium draws in Roboto Medium, its other styles in Inter, as the text draws them.
+    let medium = db.add(face("Roboto Medium", "Regular"));
+    assert!(Arc::ptr_eq(&db.find_or_stand_in("Google Sans", "Medium").unwrap(), &medium));
+    assert_eq!(db.stand_in_family("Google Sans", "Medium").as_deref(), Some("Roboto Medium"));
+    assert_eq!(db.stand_in_family("Google Sans", "Regular").as_deref(), Some("Inter"));
+    // A text whose style is empty draws in the face nearest Regular, not in the Medium family.
+    assert_eq!(db.stand_in_family("Google Sans", "").as_deref(), Some("Inter"));
+}
+
+#[test]
 fn a_missing_cjk_family_draws_with_an_installed_one_of_its_language() {
     // #1223: Noto Sans SC missing drew Latin in the default face and each ideograph from the first
     // fallback with it, a Japanese design before a Chinese one.

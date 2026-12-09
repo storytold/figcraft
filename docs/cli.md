@@ -107,8 +107,10 @@ be open to the public: [server.md](server.md#running-a-public-server)). See [ser
 Pages, node counts, top-level frames (id, type, name, size), style/variable/image counts. Repairs
 of a damaged file and import warnings go to stderr as `note:` lines (`notes` with `--json`). Fonts the
 file names that aren't installed are listed as `missing font` lines (`missingFonts: [{family,
-layers}]` with `--json`); their text renders in a fallback font (a close stand-in for well-known UI
-and code families such as SF Pro or Menlo, see `docs/file-format-parity.md`).
+layers, shownIn}]` with `--json`); their text renders in a fallback font (a close stand-in for well-known UI
+and code families such as SF Pro or Menlo, see `docs/file-format-parity.md`), which each line names:
+`missing font "SF Pro": 2 text layers (shown in Inter)`. When the styles the file uses draw in
+different families (a weight installed as a family of its own), the line names each of them.
 
 Every subcommand that reads a file also takes the public REST API file JSON (the response of
 `GET /v1/files/:key` or of its nodes endpoint, written to a `.json` file): it is imported on the fly.
@@ -370,7 +372,10 @@ The one-shot `run` has no network link.
 The desktop app's own command line is `figcraft [--control PORT] [--fresh] [files…]
 [figcraft://join?…]`: files and an invite link open in front of the windows and tabs from last
 time, which open again by themselves (unless Preferences ▸ Start on the Home screen); `--fresh`
-starts without them once (`session.restore` still brings them back in that run).
+starts without them once (`session.restore` still brings them back in that run). Holding Shift
+while the app starts does the same as `--fresh`: the Home screen opens, with Restore last session
+on offer. The key is read on Windows, macOS and X11; on Wayland the app can't tell whether it is
+held and starts as usual.
 
 ### `plugin publish <folder> --server ws://host:port/[?key=KEY] [--key KEY]`
 

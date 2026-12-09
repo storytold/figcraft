@@ -115,7 +115,7 @@ impl FigApp {
             && ctx
                 .memory(|m| m.focused())
                 .is_some_and(|id| ctx.read_response(id).is_some_and(|r| card.is_some_and(|c| c.rect.contains_rect(r.rect))));
-        dragging || typing || self.session.tool.pick_only || crate::handles::gradient_dragging(ctx) || crate::handles::crop_dragging(ctx)
+        dragging || typing || self.session.tool.pick_only || crate::handles::gradient_dragging(ctx) || crate::handles::crop_dragging(self, ctx)
     }
 
     /// This window shows Home or a presentation instead of the editor: when it holds the tab the

@@ -543,6 +543,10 @@ fn send(app: &mut FigApp, kind: PointerKind, pos: Pos2, m: &egui::Modifiers) {
     {
         app.toast(e.to_string());
     }
+    // The release ends a crop resize of the layer (#3347): it went to the tool with Cmd/Ctrl.
+    if kind == PointerKind::Up {
+        app.canvas.crop_resize = false;
+    }
     app.canvas.last_hover = hover.then(|| HoverKey::of(app, ev));
     app.handle_ui_requests();
 }

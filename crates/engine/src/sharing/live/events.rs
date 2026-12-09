@@ -592,8 +592,12 @@ impl Session {
 
     /// Why document `uid` can't be edited now, if it can't: you may only view it (or view and
     /// comment on it: see [`live_comment_edit`](Self::live_comment_edit)) in its session, or it is
-    /// on its way to a server.
+    /// on its way to a server, or it is the empty tab of an online file whose server couldn't be
+    /// reached when the session was restored.
     pub fn live_read_only(&self, uid: u64) -> Option<&'static str> {
+        if self.restore.unreachable(uid).is_some() {
+            return Some(crate::restore::UNREACHABLE);
+        }
         let live = self.live.doc(uid)?;
         match &live.client {
             Some(c) => limited_by(c.access()),

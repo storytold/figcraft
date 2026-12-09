@@ -134,14 +134,26 @@ fn another_window_moved_by_the_person_gets_no_move_or_resize_back() {
     let mut app = FigApp::new(s, Box::new(NoServices));
     frame(&ctx, &mut app, false);
     let a = app.session.docs[0].uid;
-    let at = crate::restore::Geometry { pos: Some(pos2(300.0, 200.0)), size: vec2(1000.0, 700.0), maximized: false, fullscreen: false };
+    let at = crate::restore::Geometry {
+        pos: Some(pos2(300.0, 200.0)),
+        size: vec2(1000.0, 700.0),
+        maximized: false,
+        fullscreen: false,
+        ..Default::default()
+    };
     let w = crate::windows::push(&mut app, crate::UiState::default(), at);
     crate::windows::take_tabs(&mut app, w, &[a], Some(a));
     let opened = builder_of(&ctx, &mut app, w);
     assert_eq!((opened.position, opened.inner_size), (at.pos, Some(at.size)), "it opens where it was placed");
 
     // The person drags it onto another screen, resizes it and maximizes it; the window reports it.
-    let moved = crate::restore::Geometry { pos: Some(pos2(-1500.0, 400.0)), size: vec2(1200.0, 800.0), maximized: true, fullscreen: false };
+    let moved = crate::restore::Geometry {
+        pos: Some(pos2(-1500.0, 400.0)),
+        size: vec2(1200.0, 800.0),
+        maximized: true,
+        fullscreen: false,
+        ..Default::default()
+    };
     app.windows.list.iter_mut().find(|x| x.id == w).unwrap().geo = moved;
     for _ in 0..2 {
         // As eframe does: the change from the window's current builder is what it sends the window.

@@ -540,6 +540,12 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
     if matches!(key, Key::Enter | Key::Escape) && m.is_none() && app.ui.crop.take().is_some() {
         return true;
     }
+    // So does Enter for the crop handles of a Crop image open in the colour picker (Escape closed
+    // the picker above), unless one of its dropdowns takes this Enter (#3347).
+    if key == Key::Enter && m.is_none() && !egui::Popup::is_any_open(ctx) && crate::handles::picker_cropping(app) {
+        crate::colorpicker::close(app);
+        return true;
+    }
     // A gradient open in the colour picker: Delete removes its selected stop.
     if matches!(key, Key::Backspace | Key::Delete) && m.is_none() && app.ui.picker.is_some() && crate::handles::remove_selected_stop(app, ctx) {
         return true;

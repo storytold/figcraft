@@ -183,6 +183,99 @@ fn crop_chosen_in_the_colour_picker_sets_mode_and_morphs_on_resize() {
     assert_eq!(after, before, "normal resize without Cmd leaves crop transform unchanged to morph/squish");
 }
 
+/// With Crop chosen in the image fill's colour picker, the corners crop and scale the picture as
+/// they do in crop mode (#2150, #3347): the layer's corner crops it with the picture held still,
+/// then the picture's own corner, now outside the layer, scales it inside the layer. The layer
+/// stays selected and the picker stays open throughout.
+#[test]
+fn crop_chosen_in_the_colour_picker_then_the_corners_crop_and_scale_the_picture() {
+    let (mut u, layer, _) = setup();
+    let target = Some(crate::colorpicker::PickerTarget::Paint { fills: true, index: 0, ids: vec![layer] });
+    u.app.ui.picker = target.clone();
+    for _ in 0..4 {
+        u.frame(vec![]);
+    }
+    choose_mode(&mut u, "Fill", "Crop");
+    let (_, Some(before)) = mode(&u, layer) else { panic!("a crop") };
+    // The bottom right corner, dragged in, crops the picture to the top left 3/4 of the layer.
+    let (from, to) = (u.app.to_screen(200.0, 100.0), u.app.to_screen(150.0, 75.0));
+    u.drag_to(from, to);
+    u.button(to, false);
+    u.frame(vec![]);
+    assert_eq!(u.app.session.selection(), vec![layer], "the layer stays selected");
+    assert_eq!(u.app.ui.picker, target, "the picker stays open");
+    let n = u.app.session.doc().unwrap().node(layer).unwrap().clone();
+    assert!((n.width - 150.0).abs() < 1e-6 && (n.height - 75.0).abs() < 1e-6, "{} x {}", n.width, n.height);
+    let (_, Some(after)) = mode(&u, layer) else { panic!("a crop") };
+    assert!((after[0] - before[0] * 0.75).abs() < 1e-9 && (after[3] - before[3] * 0.75).abs() < 1e-9, "{before:?} -> {after:?}");
+    assert!((after[4] - before[4]).abs() < 1e-9 && (after[5] - before[5]).abs() < 1e-9, "the top left stays: {before:?} -> {after:?}");
+    // The picture's own corner, now outside the layer at (200, 100), scales the picture inside the
+    // layer, which keeps its size.
+    let (from, to) = (u.app.to_screen(200.0, 100.0), u.app.to_screen(240.0, 120.0));
+    u.drag_to(from, to);
+    u.button(to, false);
+    u.frame(vec![]);
+    assert_eq!(u.app.session.selection(), vec![layer], "the layer stays selected");
+    assert_eq!(u.app.ui.picker, target, "the picker stays open");
+    let n = u.app.session.doc().unwrap().node(layer).unwrap().clone();
+    assert!((n.width - 150.0).abs() < 1e-6 && (n.height - 75.0).abs() < 1e-6, "the layer keeps its size: {} x {}", n.width, n.height);
+    let (m, Some(scaled)) = mode(&u, layer) else { panic!("a crop") };
+    assert_eq!(m, ImageScaleMode::Crop);
+    // The picture grew from 200 × 100 to 240 × 120: the layer shows 5/6 of what it showed.
+    assert!((scaled[0] - after[0] * 5.0 / 6.0).abs() < 1e-6 && (scaled[3] - after[3] * 5.0 / 6.0).abs() < 1e-6, "{after:?} -> {scaled:?}");
+}
+
+/// Opens the colour picker on `layer`'s image fill and chooses Crop in its mode dropdown.
+fn crop_in_the_picker(u: &mut Ui, layer: NodeId) {
+    u.app.ui.picker = Some(crate::colorpicker::PickerTarget::Paint { fills: true, index: 0, ids: vec![layer] });
+    for _ in 0..4 {
+        u.frame(vec![]);
+    }
+    choose_mode(u, "Fill", "Crop");
+    assert!(u.app.ui.picker.is_some() && u.app.ui.crop.is_none(), "the crop handles show with the picker");
+}
+
+/// Only a resize of the layer under the picker's crop handles crops with Cmd/Ctrl (#3347): a plain
+/// click on a grouped layer outside the image, with the crop handles showing, selects its group as
+/// any plain click does, not the layer inside as Cmd/Ctrl-click would.
+#[test]
+fn a_click_outside_the_image_cropped_in_the_picker_selects_without_cmd() {
+    let (mut u, layer, rect) = setup();
+    let group = id(&u.app.session.execute("object.group", &json!({"ids": [rect]})).unwrap());
+    u.app.run("select.set", json!({"ids": [layer]}));
+    u.frame(vec![]);
+    crop_in_the_picker(&mut u, layer);
+    let at = u.app.to_screen(340.0, 40.0);
+    u.button(at, true);
+    u.button(at, false);
+    u.frame(vec![]);
+    assert_eq!(u.app.session.selection(), vec![group], "a plain click selects the group");
+    assert!(u.app.ui.picker.is_none(), "the click outside the image closed the picker");
+    let n = u.app.session.doc().unwrap().node(rect).unwrap().clone();
+    assert_eq!((n.width, n.height), (80.0, 80.0));
+}
+
+/// Enter finishes the crop of an image open in the colour picker, as it does crop mode (#3347):
+/// the picker and its crop handles go, the layer stays selected and the crop stays applied.
+#[test]
+fn enter_finishes_the_crop_in_the_colour_picker() {
+    let (mut u, layer, _) = setup();
+    crop_in_the_picker(&mut u, layer);
+    let (from, to) = (u.app.to_screen(200.0, 100.0), u.app.to_screen(150.0, 75.0));
+    u.drag_to(from, to);
+    u.button(to, false);
+    u.frame(vec![]);
+    let cropped = mode(&u, layer);
+    key(&mut u, Key::Enter);
+    u.frame(vec![]);
+    assert!(u.app.ui.picker.is_none(), "Enter closes the picker and its crop handles");
+    assert_eq!(u.app.session.selection(), vec![layer], "the layer stays selected");
+    assert!(u.app.session.ds().unwrap().vector_edit.is_none(), "Enter doesn't go on to edit the points");
+    assert_eq!(mode(&u, layer), cropped, "the crop stays");
+    let n = u.app.session.doc().unwrap().node(layer).unwrap().clone();
+    assert!((n.width - 150.0).abs() < 1e-6 && (n.height - 75.0).abs() < 1e-6, "{} x {}", n.width, n.height);
+}
+
 /// The reporter's sequence (#2307): the colour picker open on an image fill held in Crop mode
 /// (Crop chosen in its mode dropdown, or reopened on a fill that already is), then a press on the
 /// layer and a drag. The drag moves the picture inside the layer (its crop), not the layer, the

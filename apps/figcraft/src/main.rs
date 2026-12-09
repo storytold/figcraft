@@ -3,8 +3,8 @@
 //! Usage: `figcraft [--control <port>] [--fresh] [files…] [figcraft://join?…]` (an invite link
 //! joins that live session; the app registers itself as the opener of such links:
 //! `collab.registerLinks`). The windows and tabs from last time open again (unless Preferences ▸
-//! Start on the Home screen; `--fresh` starts without them once), and files and links given here
-//! open in front of them.
+//! Start on the Home screen; `--fresh`, or Shift held as the app starts, starts without them
+//! once), and files and links given here open in front of them.
 //!
 //! `--control <port>` (or `FIGCRAFT_CONTROL_PORT`) starts a localhost JSON-lines control server:
 //! `{"id":1,"method":"engine.execute","params":{"command":"shape.rectangle","params":{"x":0,"y":0,"width":100,"height":100}}}`
@@ -44,6 +44,7 @@ mod process_identity;
 mod profile_root;
 mod recovery;
 mod services;
+mod start_shift;
 mod startup;
 mod user_name;
 mod window_frame;
@@ -112,19 +113,23 @@ struct App {
 /// How often the screens are looked up, in frames drawn anyway (seconds).
 const MONITORS_EVERY: f64 = 2.0;
 
-/// The screens there are, `[x, y, width, height]` in the window's points.
-// shortcut: every screen is measured with this window's scale, so on screens of different
-// scales a window can come back a little off; upgrade when a per-screen scale is needed.
-fn monitors(frame: &eframe::Frame, pixels_per_point: f32) -> Vec<[f32; 4]> {
-    let Some(window) = frame.winit_window().filter(|_| pixels_per_point.is_finite() && pixels_per_point > 0.0) else { return Vec::new() };
+/// The screens there are, `[x, y, width, height]` in the window's points, and each one's own
+/// scale (the system's pixels a point there): restored windows open at their screen's scale.
+fn monitors(frame: &eframe::Frame, pixels_per_point: f32) -> (Vec<[f32; 4]>, Vec<f32>) {
+    let Some(window) = frame.winit_window().filter(|_| pixels_per_point.is_finite() && pixels_per_point > 0.0) else {
+        return (Vec::new(), Vec::new());
+    };
     let points = |px: f64| (px / f64::from(pixels_per_point)) as f32;
     window
         .available_monitors()
         .map(|m| {
             let (at, size) = (m.position(), m.size());
-            [points(f64::from(at.x)), points(f64::from(at.y)), points(f64::from(size.width)), points(f64::from(size.height))]
+            (
+                [points(f64::from(at.x)), points(f64::from(at.y)), points(f64::from(size.width)), points(f64::from(size.height))],
+                m.scale_factor() as f32,
+            )
         })
-        .collect()
+        .unzip()
 }
 
 impl eframe::App for App {
@@ -143,7 +148,9 @@ impl eframe::App for App {
             let now = fig.now_secs();
             if now >= self.monitors_at {
                 self.monitors_at = now + MONITORS_EVERY;
-                fig.monitors = monitors(frame, ctx.pixels_per_point());
+                let ppp = ctx.pixels_per_point();
+                (fig.monitors, fig.monitor_scales) = monitors(frame, ppp);
+                fig.monitors_ppp = Some(ppp);
             }
             control_server::drain_queue(&self.queue, &mut fig.control_queue);
             if let Some(files) = &mut self.files {
@@ -415,6 +422,8 @@ fn main() -> eframe::Result {
             std::process::exit(2);
         }
     };
+    // Shift held as the app starts does what `--fresh` does, read once before any window opens.
+    let fresh = start_shift::starts_fresh(args.fresh, start_shift::shift_held);
     // The control channel is the stable app's (agents, automation): a Nightly never opens one,
     // and never inherits the environment variable that would.
     let port = if nightly { None } else { args.control.or_else(|| std::env::var("FIGCRAFT_CONTROL_PORT").ok().and_then(|p| p.parse().ok())) };
@@ -494,9 +503,9 @@ fn main() -> eframe::Result {
     let saved_main = session.prefs.session.windows.first().cloned();
     let before: Vec<u64> = session.docs.iter().map(|d| d.uid).collect();
     let start = if saved_main.is_some() {
-        services::start_session(services::config_dir().as_deref(), session, args.fresh)
+        services::start_session(services::config_dir().as_deref(), session, fresh)
     } else {
-        if reopens_files(first_run, session.prefs.start_on_home || args.fresh) {
+        if reopens_files(first_run, session.prefs.start_on_home || fresh) {
             for (path, e) in session.reopen_files() {
                 log::error!("{path}: {e}");
                 let name = std::path::Path::new(&path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
@@ -567,11 +576,16 @@ fn main() -> eframe::Result {
         .with_min_inner_size([800.0, 500.0])
         .with_drag_and_drop(true);
     // The main window opens where it was (the first frame moves it onto a screen if none shows it).
+    // One kept with its screen's scale opens neither maximized nor full screen: the restore moves
+    // it onto that screen first (the system may open it at another screen's scale), then it takes
+    // its state.
     if let Some(w) = saved_main.filter(|_| start == services::Start::Restore) {
         if let Some([x, y, width, height]) = w.rect {
             viewport = viewport.with_position([x, y]).with_inner_size([width, height]);
         }
-        viewport = viewport.with_maximized(w.maximized).with_fullscreen(w.fullscreen);
+        if w.scale.is_none() {
+            viewport = viewport.with_maximized(w.maximized).with_fullscreen(w.fullscreen);
+        }
     }
     // Who draws the window frame is decided once, before the viewport is built, by the shared
     // craft-window crate (the rest of the Craft suite uses it too). On macOS the system frame is
