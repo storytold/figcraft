@@ -78,7 +78,13 @@ rustix = { version = "1.1", default-features = false, features = ["std", "proces
 fmv-macos-events = "=0.1.0"
 # Paste reads the clipboard's public.png as is, keeping the screen density a screenshot records.
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSString"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSString", "NSArray", "NSKeyValueCoding", "NSValue"] }
+# Controllers for prototypes' key/gamepad triggers (src/gamepad.rs): links the GameController
+# framework and names its GCController class. Its typed getters are `unsafe`, which the workspace
+# forbids, so the buttons are read through key-value coding (objc2-foundation's `NSKeyValueCoding`,
+# `NSArray` and `NSValue` for NSNumber above). objc2 itself is already in the build at this version.
+objc2-game-controller = { version = "0.3", default-features = false, features = ["std", "GCController"] }
+objc2 = { version = "0.6", default-features = false, features = ["std"] }
 # Native macOS app menu (whose Quit (⌘Q) asks the app first via the guarded close path, issue
 # #857) and Window menu (so AppKit registers `windowsMenu` and Move & Resize window tiling).
 craft-menu = { workspace = true }
