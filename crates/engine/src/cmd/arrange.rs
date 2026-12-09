@@ -527,6 +527,9 @@ pub fn scale_node(doc: &mut Document, id: NodeId, k: f64) -> Result<()> {
                 && img.scale_mode == figcraft_color::ImageScaleMode::Tile
             {
                 img.scale *= k;
+                // The grid's start scales too; its axes turn as they did.
+                img.tile_transform[4] *= k;
+                img.tile_transform[5] *= k;
             }
         }
     };
