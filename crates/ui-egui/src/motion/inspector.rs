@@ -238,9 +238,11 @@ fn appearance_body(app: &mut FigApp, ui: &mut Ui, layer: NodeId, t: &Tokens) {
 }
 
 /// A text layer's font size, line height and letter spacing, in the Typography fields' order.
-/// Line height and letter spacing are keyed in % of the font size, whatever unit the layer uses.
+/// Line height and letter spacing show in their track's unit, or the layer's before it has one.
 fn text_body(app: &mut FigApp, ui: &mut Ui, layer: NodeId, t: &Tokens) {
     let col = widgets::col_width(ui.available_width()) - 16.0;
+    let unit = |prop| app.session.doc().ok().and_then(|d| d.node(layer)).map_or("%", |n| motion::text_unit(n, prop).suffix());
+    let (line, spacing) = (unit(AnimProperty::LineHeight), unit(AnimProperty::LetterSpacing));
     widgets::sublabels(ui, tr("Font size"), None);
     row(ui, ROW_H, |ui| {
         field(app, ui, layer, AnimProperty::FontSize, 0, "px", col);
@@ -248,9 +250,9 @@ fn text_body(app: &mut FigApp, ui: &mut Ui, layer: NodeId, t: &Tokens) {
     });
     widgets::sublabels(ui, tr("Line height"), Some(tr("Letter spacing")));
     row(ui, ROW_H, |ui| {
-        field(app, ui, layer, AnimProperty::LineHeight, 0, "%", col);
+        field(app, ui, layer, AnimProperty::LineHeight, 0, line, col);
         diamond(app, ui, layer, AnimProperty::LineHeight, t);
-        field(app, ui, layer, AnimProperty::LetterSpacing, 0, "%", col);
+        field(app, ui, layer, AnimProperty::LetterSpacing, 0, spacing, col);
         diamond(app, ui, layer, AnimProperty::LetterSpacing, t);
     });
 }

@@ -101,7 +101,12 @@ pub(super) fn request_render(
         // keyboard while the animation stands still until they are committed.
         (None, Some(motion)) => match app.preedit_view() {
             Some(text) => (
-                Arc::new(figcraft_doc::anim::motion::evaluate_measured(&text.doc, ds.page, app.ui.motion.playhead_ms, &figcraft_text::auto_size)),
+                Arc::new(figcraft_doc::anim::motion::evaluate_measured(
+                    &text.doc,
+                    ds.page,
+                    app.ui.motion.playhead_ms,
+                    &figcraft_engine::cmd::animation::LaidOutText,
+                )),
                 vec![],
                 None,
             ),

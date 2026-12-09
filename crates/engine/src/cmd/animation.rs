@@ -110,18 +110,34 @@ fn layout_value(node: &figcraft_doc::Node, prop: AnimProperty) -> Option<motion:
     (prop == AnimProperty::LineHeight).then(|| auto_line_height_percent(node)).flatten().map(motion::AnimValue::Scalar)
 }
 
-/// The line height an Auto line height lays a text layer out with, in % of its font size (the
-/// unit line height keys take): one line of its style laid out with an Auto line height.
+/// The text layout's measures, for laying animated text out again: the editor's preview hands it to
+/// [`motion::evaluate_measured`].
+pub struct LaidOutText;
+
+impl motion::TextMeasure for LaidOutText {
+    fn size(&self, node: &figcraft_doc::Node) -> Option<(f64, f64)> {
+        figcraft_text::auto_size(node)
+    }
+
+    /// One line of `style` laid out with an Auto line height.
+    fn auto_line_height(&self, style: &figcraft_doc::TextStyle) -> Option<f64> {
+        let mut line = figcraft_doc::TextData::new("X");
+        line.style = figcraft_doc::TextStyle { line_height: figcraft_doc::LineHeight::Auto, ..style.clone() };
+        line.auto_resize = figcraft_doc::TextAutoResize::WidthAndHeight;
+        let px = figcraft_text::layout_cached(&line, None, None).lines.first()?.height;
+        (px.is_finite() && px > 0.0).then_some(px)
+    }
+}
+
+/// The line height an Auto line height lays a text layer out with, in % of its font size: the
+/// value, in the unit, a line height track made on it takes.
 pub fn auto_line_height_percent(node: &figcraft_doc::Node) -> Option<f64> {
+    use motion::TextMeasure;
     let style = &node.kind.text()?.style;
     if style.line_height != figcraft_doc::LineHeight::Auto || style.font_size.is_nan() || style.font_size <= 0.0 {
         return None;
     }
-    let mut line = figcraft_doc::TextData::new("X");
-    line.style = style.clone();
-    line.auto_resize = figcraft_doc::TextAutoResize::WidthAndHeight;
-    let px = figcraft_text::layout_cached(&line, None, None).lines.first()?.height;
-    (px.is_finite() && px > 0.0).then(|| px / style.font_size * 100.0)
+    LaidOutText.auto_line_height(style).map(|px| px / style.font_size * 100.0)
 }
 
 fn keyframe_add(s: &mut Session, p: &Value) -> Result<Value> {
@@ -172,7 +188,11 @@ fn keyframe_add(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if let Some(n) = doc.node_mut(*id) {
             for (prop, v) in keys {
-                n.motion.ensure_track(prop).set_key(time, v, None);
+                // A new line height or letter spacing track takes the layer's unit, and keeps it.
+                let unit = motion::text_unit(n, prop);
+                let track = n.motion.ensure_track(prop);
+                track.unit = unit;
+                track.set_key(time, v, None);
                 added += 1;
             }
             n.motion.normalize();
@@ -440,7 +460,7 @@ mod tests {
         // Laid out again at the animated size, the auto-width box grows with it (its width only
         // where the fonts have glyph widths; the line height follows the size whatever the fonts).
         let at = |t: f64| {
-            let out = motion::evaluate_measured(doc, page, t, &figcraft_text::auto_size);
+            let out = motion::evaluate_measured(doc, page, t, &super::LaidOutText);
             let n = out.node(node).expect("node");
             (n.width, n.height)
         };
@@ -500,7 +520,7 @@ mod tests {
         let first = doc.node(hug).and_then(|n| n.motion.track(AnimProperty::LineHeight)).map(|t| t.keys[0].value);
         assert_eq!(first, Some(AnimValue::Scalar(auto)), "the Auto line height keyed as its percentage");
 
-        let frame = |t: f64| motion::evaluate_measured(doc, page, t, &figcraft_text::auto_size);
+        let frame = |t: f64| motion::evaluate_measured(doc, page, t, &super::LaidOutText);
         let (start, mid, end) = (frame(0.0), frame(500.0), frame(1000.0));
         for id in [hug, wrap] {
             // Keyed at its own values, the first frame shows the layer as it is.
@@ -530,6 +550,74 @@ mod tests {
             assert!(end.node(hug).expect("hug").width > start.node(hug).expect("hug").width);
             assert!(lines(&end, wrap) > lines(&start, wrap), "{} → {} lines", lines(&start, wrap), lines(&end, wrap));
         }
+    }
+
+    /// A text layer with a fractional px line height, keyed there; the playhead stays on the key.
+    fn keyed_px_line_height() -> (Session, figcraft_doc::NodeId, figcraft_doc::NodeId) {
+        let mut s = Session::new();
+        let page = s.page().expect("a page");
+        let r = s.execute("text.create", &json!({"text": "Two lines\nof text", "x": 0, "y": 0, "props": {"fontSize": 10, "lineHeight": 13.5}}));
+        let text = figcraft_doc::NodeId(r.expect("text")["id"].as_u64().expect("id"));
+        s.execute("motion.keyframe", &json!({"ids": [text.0], "property": "Line height", "time": 0})).expect("key");
+        s.execute("motion.keyframe", &json!({"ids": [text.0], "property": "Line height", "time": 1000, "value": {"Scalar": 20.0}})).expect("key");
+        (s, page, text)
+    }
+
+    /// The laid-out lines' height and the box of `text` at the first key.
+    fn laid_out(s: &Session, page: figcraft_doc::NodeId, text: figcraft_doc::NodeId) -> (Vec<f64>, f64) {
+        let out = figcraft_doc::anim::motion::evaluate_measured(s.doc().expect("doc"), page, 0.0, &super::LaidOutText);
+        let n = out.node(text).expect("text");
+        let lines = figcraft_text::layout(n.kind.text().expect("text"), None, None).lines.iter().map(|l| l.height).collect();
+        (lines, n.height)
+    }
+
+    #[test]
+    fn a_px_line_height_key_lays_out_the_same_whatever_unit_the_layer_takes() {
+        use figcraft_doc::anim::motion::{AnimProperty, TextUnit};
+        let (mut s, page, text) = keyed_px_line_height();
+        let track = s.doc().expect("doc").node(text).and_then(|n| n.motion.track(AnimProperty::LineHeight)).cloned().expect("track");
+        assert_eq!((track.unit, track.keys[0].value), (TextUnit::Pixels, figcraft_doc::anim::motion::AnimValue::Scalar(13.5)));
+        let keyed = laid_out(&s, page, text);
+        assert!(!keyed.0.is_empty() && keyed.0.iter().all(|h| *h == 13.5), "13.5 px lines, the fraction kept: {:?}", keyed.0);
+        // The layer goes to a percentage (laid out in whole pixels) and to Auto: the key, at the
+        // playhead, still lays the lines out 13.5 px apart, and the box stays.
+        for lh in [json!("135%"), json!("auto"), json!(20)] {
+            s.execute("node.set", &json!({"id": text.0, "props": {"lineHeight": lh}})).expect("base edit");
+            assert_eq!(laid_out(&s, page, text), keyed, "the layer at {lh}");
+        }
+    }
+
+    #[test]
+    fn a_run_with_its_own_line_height_follows_an_auto_layers_animation() {
+        use figcraft_doc::LineHeight;
+        use figcraft_doc::anim::motion::{self, TextMeasure};
+        let mut s = Session::new();
+        let page = s.page().expect("a page");
+        let r = s.execute("text.create", &json!({"text": "Auto and twenty", "x": 0, "y": 0, "props": {"fontSize": 10}}));
+        let text = figcraft_doc::NodeId(r.expect("text")["id"].as_u64().expect("id"));
+        s.execute("text.style", &json!({"id": text.0, "start": 0, "end": 4, "lineHeight": 20})).expect("run");
+        // The layer's Auto line height keyed where the font lays it out, then 50% more.
+        s.execute("motion.keyframe", &json!({"ids": [text.0], "property": "Line height", "time": 0})).expect("key");
+        let doc = s.doc().expect("doc");
+        let n = doc.node(text).expect("text");
+        assert_eq!(n.kind.text().map(|t| t.style.line_height), Some(LineHeight::Auto));
+        let auto = super::auto_line_height_percent(n).expect("Auto in %");
+        let auto_px = super::LaidOutText.auto_line_height(&n.kind.text().expect("text").style).expect("Auto in px");
+        s.execute("motion.keyframe", &json!({"ids": [text.0], "property": "Line height", "time": 1000, "value": {"Scalar": auto + 50.0}}))
+            .expect("key");
+        let doc = s.doc().expect("doc");
+        let at = |t: f64| {
+            let out = motion::evaluate_measured(doc, page, t, &super::LaidOutText);
+            let td = out.node(text).and_then(|n| n.kind.text()).cloned().expect("text");
+            let run = td.runs.iter().find(|r| r.start == 0).map(|r| r.style.line_height).expect("the 20 px run");
+            (td.style.line_height, run)
+        };
+        // At its own key the run keeps its 20 px; 50% (5 px at 10 px) later it is 25 px.
+        let px = |lh: LineHeight| lh.resolve(10.0, 0.0);
+        let (layer0, run0) = at(0.0);
+        assert!((px(layer0) - auto_px).abs() < 1e-9 && (px(run0) - 20.0).abs() < 1e-9, "{layer0:?} {run0:?}");
+        let (layer1, run1) = at(1000.0);
+        assert!((px(layer1) - (auto_px + 5.0)).abs() < 1e-9 && (px(run1) - 25.0).abs() < 1e-9, "{layer1:?} {run1:?}");
     }
 
     #[test]

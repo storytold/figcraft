@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 /// counter-clockwise, the same number the Rotation field shows.
 ///
 /// The text properties ([`AnimProperty::is_text`]) animate a text layer only: font size in px,
-/// line height and letter spacing as a percentage of the font size, whatever unit the layer's
-/// style sets them in, so a key keeps its value when that unit changes.
+/// line height and letter spacing in their track's unit ([`super::Track::unit`]: px or % of the
+/// font size), the layer's when the track was made, so a key keeps its value when that changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum AnimProperty {
     /// Layout position (x, y) of the node's unrotated, unscaled box in its parent, in px.
@@ -30,11 +30,11 @@ pub enum AnimProperty {
     CornerRadius,
     /// Font size of a text layer in px. Chars of other sizes keep their proportion to it.
     FontSize,
-    /// Line height of a text layer in % of its font size; written back in the style's own unit
-    /// (an Auto line height becomes a percentage). Chars set otherwise keep their offset from it.
+    /// Line height of a text layer in its track's unit (a track made on an Auto line height is in
+    /// %). Chars set otherwise keep their offset from it.
     LineHeight,
-    /// Letter spacing of a text layer in % of its font size; written back in the style's own
-    /// unit. Chars set otherwise keep their offset from it.
+    /// Letter spacing of a text layer in its track's unit. Chars set otherwise keep their offset
+    /// from it.
     LetterSpacing,
     /// Colour of the first solid fill (a node without one cannot animate this).
     FillColor,
@@ -136,10 +136,12 @@ impl AnimProperty {
         }
     }
 
-    /// Unit suffix of the displayed value ("px", "%", "°"; empty for colours).
+    /// Unit suffix of the displayed value ("px", "%", "°"; empty for colours, and for line height
+    /// and letter spacing, whose unit is their track's: [`super::text_unit`]).
     pub fn unit(&self) -> &'static str {
         match self {
-            AnimProperty::Opacity | AnimProperty::Scale | AnimProperty::LineHeight | AnimProperty::LetterSpacing => "%",
+            AnimProperty::LineHeight | AnimProperty::LetterSpacing => "",
+            AnimProperty::Opacity | AnimProperty::Scale => "%",
             AnimProperty::Rotation => "°",
             AnimProperty::FillColor | AnimProperty::StrokeColor | AnimProperty::ShadowColor => "",
             _ => "px",

@@ -18,8 +18,9 @@
 //! rotation and scale pivot about the centre without moving `position`.
 
 use super::clip::ClipKind;
+use super::track::TextUnit;
 use super::value::{AnimProperty, AnimValue};
-use crate::{Blur, Document, Effect, EffectKind, LetterSpacing, LineHeight, Node, NodeId, Shadow, TextAlignH, TextAutoResize};
+use crate::{Blur, Document, Effect, EffectKind, LetterSpacing, LineHeight, Node, NodeId, Shadow, TextAlignH, TextAutoResize, TextStyle};
 use figcraft_color::{Color, PaintKind};
 use figcraft_geom::{Affine, Vec2};
 
@@ -35,10 +36,13 @@ pub struct EvaluatedNode {
     pub height: Option<f64>,
     pub opacity: Option<f64>,
     pub corner_radius: Option<f64>,
-    /// Font size, letter spacing and line height of a text layer.
+    /// Font size, letter spacing and line height of a text layer; the spacing and line height in
+    /// the unit of their track.
     pub font_size: Option<f64>,
     pub letter_spacing: Option<f64>,
     pub line_height: Option<f64>,
+    pub letter_spacing_unit: TextUnit,
+    pub line_height_unit: TextUnit,
     pub fill_color: Option<Color>,
     pub stroke_color: Option<Color>,
     pub stroke_weight: Option<f64>,
@@ -108,12 +112,12 @@ impl EvaluatedNode {
     /// Writes the animated values onto `out`, computing transform parts relative to `base`. An
     /// auto-size text keeps its box: [`Self::apply_to_measured`] sizes it to its animated text.
     pub fn apply_to(&self, base: &Node, out: &mut Node) {
-        self.apply_to_measured(base, out, &|_| None);
+        self.apply_to_measured(base, out, &NoMeasure);
     }
 
     /// [`Self::apply_to`], with `measure` giving an animated text layer the box its resize mode
-    /// calls for (`None` keeps the box, as a fixed-size text does).
-    pub fn apply_to_measured(&self, base: &Node, out: &mut Node, measure: TextMeasure<'_>) {
+    /// calls for and the height of its Auto lines.
+    pub fn apply_to_measured(&self, base: &Node, out: &mut Node, measure: &dyn TextMeasure) {
         if let Some(o) = self.opacity {
             out.opacity = if o.is_finite() { o.clamp(0.0, 1.0) as f32 } else { base.opacity };
         }
@@ -198,13 +202,13 @@ impl EvaluatedNode {
     /// the box the animated text calls for (a width or height track still wins). The box is
     /// resized as an edit resizes it: in the layer's own frame, an auto-width text growing from
     /// the side its alignment keeps.
-    fn text_box(&self, base: &Node, out: &mut Node, measure: TextMeasure<'_>) -> Option<Node> {
-        if !self.apply_text(base, out) {
+    fn text_box(&self, base: &Node, out: &mut Node, measure: &dyn TextMeasure) -> Option<Node> {
+        if !self.apply_text(base, out, measure) {
             return None;
         }
         // An auto-height text wraps at its animated width.
         out.width = self.width.filter(|v| v.is_finite()).map_or(base.width, |v| v.max(0.0));
-        let (w, h) = measure(out).filter(|(w, h)| w.is_finite() && h.is_finite())?;
+        let (w, h) = measure.size(out).filter(|(w, h)| w.is_finite() && h.is_finite())?;
         let mut b = base.clone();
         if self.width.is_none() {
             let dw = w.max(0.0) - base.width;
@@ -218,10 +222,10 @@ impl EvaluatedNode {
     }
 
     /// Writes the text properties onto `out`'s chars, relative to `base`'s layer style, so text of
-    /// mixed sizes or spacing keeps its proportions. Line height and letter spacing are keyed in %
-    /// of the font size and written back in each style's own unit. Whether `out` is a text whose
-    /// style changed.
-    fn apply_text(&self, base: &Node, out: &mut Node) -> bool {
+    /// mixed sizes, line heights or spacing keeps its proportions. Line height and letter spacing
+    /// are written in their track's unit, whatever unit the chars had, so a key lays out the same
+    /// however the layer's own unit changes. Whether `out` is a text whose style changed.
+    fn apply_text(&self, base: &Node, out: &mut Node, measure: &dyn TextMeasure) -> bool {
         if !self.touches_text() {
             return false;
         }
@@ -230,35 +234,37 @@ impl EvaluatedNode {
         let styles = std::iter::once(&mut t.style).chain(t.runs.iter_mut().map(|r| &mut r.style));
         let (size, spacing, height) =
             (self.font_size.filter(|v| v.is_finite()), self.letter_spacing.filter(|v| v.is_finite()), self.line_height.filter(|v| v.is_finite()));
+        let (lh_unit, ls_unit) = (self.line_height_unit, self.letter_spacing_unit);
+        // The layer's own values, in the tracks' units: each char keeps its offset from them.
+        let line_from = height.and_then(|_| in_unit(line_height_px(b, measure)?, b.font_size, lh_unit));
+        let spacing_from = spacing.and_then(|_| in_unit(b.letter_spacing.resolve(b.font_size), b.font_size, ls_unit));
         for s in styles {
-            let was = s.font_size;
+            let own_line = height.and_then(|_| in_unit(line_height_px(s, measure)?, s.font_size, lh_unit));
+            let own_spacing = spacing.and_then(|_| in_unit(s.letter_spacing.resolve(s.font_size), s.font_size, ls_unit));
             if let Some(v) = size {
                 let v = if b.font_size > 0.0 { s.font_size * v / b.font_size } else { v };
                 s.font_size = v.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
             }
-            let now = s.font_size;
             if let Some(v) = height {
-                let pct = match (line_height_percent(b.line_height, b.font_size), line_height_percent(s.line_height, was)) {
-                    (Some(from), Some(own)) => Some(own + v - from),
-                    // Both Auto: the key gives the percentage.
+                let value = match (line_from, own_line) {
+                    // The offset first: the layer's own style lands exactly on the key.
+                    (Some(from), Some(own)) => Some(v + (own - from)),
+                    // Both Auto, with no font to measure them by: the key gives the value.
                     _ if b.line_height == LineHeight::Auto && s.line_height == LineHeight::Auto => Some(v),
                     _ => None,
                 };
-                if let Some(p) = pct.map(|p| p.max(0.0)) {
-                    s.line_height = match s.line_height {
-                        LineHeight::Pixels(_) => LineHeight::Pixels(p * now / 100.0),
-                        _ => LineHeight::Percent(p),
+                if let Some(x) = value.map(|x| x.max(0.0)) {
+                    s.line_height = match lh_unit {
+                        TextUnit::Pixels => LineHeight::Pixels(x),
+                        TextUnit::Percent => LineHeight::Percent(x),
                     };
                 }
             }
-            if let Some(v) = spacing
-                && let (Some(from), Some(own)) =
-                    (letter_spacing_percent(b.letter_spacing, b.font_size), letter_spacing_percent(s.letter_spacing, was))
-            {
-                let p = own + v - from;
-                s.letter_spacing = match s.letter_spacing {
-                    LetterSpacing::Pixels(_) => LetterSpacing::Pixels(p * now / 100.0),
-                    LetterSpacing::Percent(_) => LetterSpacing::Percent(p),
+            if let (Some(v), Some(from), Some(own)) = (spacing, spacing_from, own_spacing) {
+                let x = v + (own - from);
+                s.letter_spacing = match ls_unit {
+                    TextUnit::Pixels => LetterSpacing::Pixels(x),
+                    TextUnit::Percent => LetterSpacing::Percent(x),
                 };
             }
         }
@@ -266,22 +272,19 @@ impl EvaluatedNode {
     }
 }
 
-/// A line height as a percentage of `font_size`; `None` for Auto, whose percentage depends on the
-/// font, or a pixel value over no font size.
-fn line_height_percent(lh: LineHeight, font_size: f64) -> Option<f64> {
-    match lh {
-        LineHeight::Percent(p) => Some(p),
-        LineHeight::Pixels(px) if font_size > 0.0 => Some(px / font_size * 100.0),
-        _ => None,
+/// The line height of `style` in px: an Auto one as `measure` lays it out, `None` when it can't.
+fn line_height_px(style: &TextStyle, measure: &dyn TextMeasure) -> Option<f64> {
+    match style.line_height {
+        LineHeight::Auto => measure.auto_line_height(style).filter(|v| v.is_finite()),
+        lh => Some(lh.resolve(style.font_size, 1.0)),
     }
 }
 
-/// A letter spacing as a percentage of `font_size` (`None`: a pixel value over no font size).
-fn letter_spacing_percent(ls: LetterSpacing, font_size: f64) -> Option<f64> {
-    match ls {
-        LetterSpacing::Percent(p) => Some(p),
-        LetterSpacing::Pixels(px) if font_size > 0.0 => Some(px / font_size * 100.0),
-        LetterSpacing::Pixels(_) => None,
+/// `px` in `unit` for a font of `font_size` (`None`: a percentage of no font size).
+fn in_unit(px: f64, font_size: f64, unit: TextUnit) -> Option<f64> {
+    match unit {
+        TextUnit::Pixels => Some(px),
+        TextUnit::Percent => (font_size > 0.0).then(|| px / font_size * 100.0),
     }
 }
 
@@ -289,9 +292,40 @@ fn letter_spacing_percent(ls: LetterSpacing, font_size: f64) -> Option<f64> {
 const MIN_FONT_SIZE: f64 = 1.0;
 const MAX_FONT_SIZE: f64 = 5000.0;
 
-/// Gives a text layer whose style changed the box its resize mode calls for (`None`: keep the box).
-/// The text crate's `auto_size` is the one the editor passes.
-pub type TextMeasure<'a> = &'a dyn Fn(&Node) -> Option<(f64, f64)>;
+/// What the text layout knows and the document does not, for laying an animated text out again.
+/// The engine's implementation lays the text out; [`NoMeasure`] knows nothing.
+pub trait TextMeasure {
+    /// The box a text layer whose style changed calls for by its resize mode (`None`: keep the box,
+    /// as a fixed-size text does).
+    fn size(&self, node: &Node) -> Option<(f64, f64)>;
+    /// The height in px of one line of `style` with an Auto line height, which its font sets.
+    fn auto_line_height(&self, style: &TextStyle) -> Option<f64>;
+}
+
+/// Measures nothing: boxes keep their size, and Auto line heights have no number.
+pub struct NoMeasure;
+
+impl TextMeasure for NoMeasure {
+    fn size(&self, _: &Node) -> Option<(f64, f64)> {
+        None
+    }
+    fn auto_line_height(&self, _: &TextStyle) -> Option<f64> {
+        None
+    }
+}
+
+/// The unit `property`'s values take on `node`: its track's, or, for a track still to be made, the
+/// unit the layer's style sets it in (an Auto line height: %). Percent for the other properties.
+pub fn text_unit(node: &Node, property: AnimProperty) -> TextUnit {
+    if let Some(t) = node.motion.track(property) {
+        return t.unit;
+    }
+    match (property, node.kind.text().map(|t| &t.style)) {
+        (AnimProperty::LineHeight, Some(s)) if matches!(s.line_height, LineHeight::Pixels(_)) => TextUnit::Pixels,
+        (AnimProperty::LetterSpacing, Some(s)) if matches!(s.letter_spacing, LetterSpacing::Pixels(_)) => TextUnit::Pixels,
+        _ => TextUnit::Percent,
+    }
+}
 
 /// How much of a width change auto-width text takes on its left: all of it when right aligned
 /// (it keeps its right edge), half when centred, none otherwise; the same as an edit to it.
@@ -349,16 +383,15 @@ pub fn base_value(node: &Node, property: AnimProperty) -> Option<AnimValue> {
         AnimProperty::Opacity => AnimValue::Scalar(node.opacity as f64),
         AnimProperty::CornerRadius => AnimValue::Scalar(node.corners.radii[0]),
         AnimProperty::FontSize => AnimValue::Scalar(node.kind.text()?.style.font_size),
-        // In % of the font size. An Auto line height's percentage comes from the font, which only
-        // the text layout knows: the keyframe command resolves it.
-        AnimProperty::LineHeight => {
-            let s = &node.kind.text()?.style;
-            AnimValue::Scalar(line_height_percent(s.line_height, s.font_size)?)
-        }
-        AnimProperty::LetterSpacing => {
-            let s = &node.kind.text()?.style;
-            AnimValue::Scalar(letter_spacing_percent(s.letter_spacing, s.font_size)?)
-        }
+        // In the unit the style sets it in ([`text_unit`]). An Auto line height comes from the
+        // font, which only the text layout knows: the keyframe command resolves it.
+        AnimProperty::LineHeight => match node.kind.text()?.style.line_height {
+            LineHeight::Pixels(v) | LineHeight::Percent(v) => AnimValue::Scalar(v),
+            LineHeight::Auto => return None,
+        },
+        AnimProperty::LetterSpacing => match node.kind.text()?.style.letter_spacing {
+            LetterSpacing::Pixels(v) | LetterSpacing::Percent(v) => AnimValue::Scalar(v),
+        },
         AnimProperty::FillColor => match node.fills.get(first_solid(&node.fills)?)?.kind {
             PaintKind::Solid { color } => AnimValue::Color(color),
             _ => return None,
@@ -401,6 +434,11 @@ pub fn evaluate_node(node: &Node, t_ms: f64) -> EvaluatedNode {
     for tr in m.tracks.iter().filter(|tr| tr.visible) {
         if let Some(v) = tr.value_at(t) {
             ev.set(tr.property, v);
+        }
+        match tr.property {
+            AnimProperty::LineHeight => ev.line_height_unit = tr.unit,
+            AnimProperty::LetterSpacing => ev.letter_spacing_unit = tr.unit,
+            _ => {}
         }
     }
     for c in m.clips.iter().filter(|c| c.visible) {
@@ -455,11 +493,11 @@ impl MotionFrame {
 
     /// Writes the frame onto `out`, a copy of `base`.
     pub fn apply(&self, base: &Document, out: &mut Document) {
-        self.apply_measured(base, out, &|_| None);
+        self.apply_measured(base, out, &NoMeasure);
     }
 
-    /// [`Self::apply`], sizing animated auto-size text with `measure`.
-    pub fn apply_measured(&self, base: &Document, out: &mut Document, measure: TextMeasure<'_>) {
+    /// [`Self::apply`], laying animated text out again with `measure`.
+    pub fn apply_measured(&self, base: &Document, out: &mut Document, measure: &dyn TextMeasure) {
         for (id, ev) in &self.nodes {
             let b = base.node(*id).cloned();
             if let (Some(b), Some(o)) = (b, out.node_mut(*id)) {
@@ -482,12 +520,12 @@ pub fn evaluate_frame(doc: &Document, page: NodeId, t_ms: f64) -> MotionFrame {
 
 /// A copy of `doc` with the animation of `page` evaluated at `t_ms` baked into the node properties.
 pub fn evaluate(doc: &Document, page: NodeId, t_ms: f64) -> Document {
-    evaluate_measured(doc, page, t_ms, &|_| None)
+    evaluate_measured(doc, page, t_ms, &NoMeasure)
 }
 
-/// [`evaluate`], with `measure` sizing each auto-size text to its animated font size, letter
-/// spacing and line height.
-pub fn evaluate_measured(doc: &Document, page: NodeId, t_ms: f64, measure: TextMeasure<'_>) -> Document {
+/// [`evaluate`], with `measure` laying each animated text out again: its auto-size box follows its
+/// animated font size, line height and letter spacing.
+pub fn evaluate_measured(doc: &Document, page: NodeId, t_ms: f64, measure: &dyn TextMeasure) -> Document {
     let mut out = doc.clone();
     evaluate_frame(doc, page, t_ms).apply_measured(doc, &mut out, measure);
     out
@@ -596,12 +634,19 @@ mod tests {
         (s.line_height.resolve(s.font_size, 1.2), s.letter_spacing.resolve(s.font_size))
     }
 
-    /// A stand-in for the text crate's measure: one line, each char as wide as half the font size
-    /// plus the letter spacing, as tall as the line height.
-    fn measure(n: &crate::Node) -> Option<(f64, f64)> {
-        let t = n.kind.text()?;
-        let (lh, ls) = spacing_px(n);
-        Some((t.characters.chars().count() as f64 * (t.style.font_size * 0.5 + ls), lh))
+    /// A stand-in for the text layout: one line, each char as wide as half the font size plus the
+    /// letter spacing, as tall as the line height; an Auto line is 1.2 × the font size.
+    struct Stand;
+
+    impl super::TextMeasure for Stand {
+        fn size(&self, n: &crate::Node) -> Option<(f64, f64)> {
+            let t = n.kind.text()?;
+            let (lh, ls) = spacing_px(n);
+            Some((t.characters.chars().count() as f64 * (t.style.font_size * 0.5 + ls), lh))
+        }
+        fn auto_line_height(&self, style: &crate::TextStyle) -> Option<f64> {
+            Some(style.font_size * 1.2)
+        }
     }
 
     #[test]
@@ -614,14 +659,14 @@ mod tests {
         let ev = evaluate_node(d.node(id).unwrap(), 500.0);
         assert_eq!((ev.font_size, ev.line_height, ev.letter_spacing), (Some(20.0), Some(150.0), Some(2.0)), "halfway between the keys");
 
-        let out = super::evaluate_measured(&d, page, 500.0, &measure);
+        let out = super::evaluate_measured(&d, page, 500.0, &Stand);
         let n = out.node(id).unwrap();
         let t = n.kind.text().unwrap();
         assert_eq!((t.style.font_size, t.style.line_height, t.style.letter_spacing), (20.0, LineHeight::Percent(150.0), LetterSpacing::Percent(2.0)));
         assert_eq!(t.runs[0].style.font_size, 40.0, "the larger char keeps its proportion");
         assert_eq!((n.width, n.height), (5.0 * (10.0 + 0.4), 30.0), "the auto-width box follows the text");
         assert!((base_position(n).x - 100.0).abs() < 1e-9 && (base_position(n).y - 50.0).abs() < 1e-9, "left aligned text grows right");
-        let end = super::evaluate_measured(&d, page, 1000.0, &measure);
+        let end = super::evaluate_measured(&d, page, 1000.0, &Stand);
         assert!((end.node(id).unwrap().width - 5.0 * (15.0 + 1.2)).abs() < 1e-9);
         // The stored layer is untouched, and without a measure the box stays as it was.
         assert_eq!(d.node(id).unwrap().kind.text().unwrap().style.font_size, 10.0);
@@ -632,7 +677,7 @@ mod tests {
     #[test]
     fn right_aligned_auto_width_text_keeps_its_right_edge() {
         let (d, page, id) = doc_with_text(crate::TextAlignH::Right);
-        let out = super::evaluate_measured(&d, page, 500.0, &measure);
+        let out = super::evaluate_measured(&d, page, 500.0, &Stand);
         let n = out.node(id).unwrap();
         assert!((base_position(n).x + n.width - 125.0).abs() < 1e-9, "right edge at {}", base_position(n).x + n.width);
     }
@@ -643,42 +688,86 @@ mod tests {
         let n = d.node_mut(id).unwrap();
         n.transform *= figcraft_geom::Affine::rotate(std::f64::consts::FRAC_PI_3);
         let corner = n.transform * figcraft_geom::Point::new(25.0, 0.0);
-        let still = super::evaluate_measured(&d, page, 500.0, &measure);
+        let still = super::evaluate_measured(&d, page, 500.0, &Stand);
         let n = still.node(id).unwrap();
         let moved = n.transform * figcraft_geom::Point::new(n.width, 0.0);
         assert!(n.width > 25.0 && (moved - corner).hypot() < 1e-9, "top-right corner {moved:?}, was {corner:?}");
     }
 
     #[test]
-    fn keys_keep_their_value_when_the_base_unit_changes() {
+    fn keys_keep_their_unit_when_the_base_unit_changes() {
+        use super::super::track::TextUnit;
         use crate::{LetterSpacing, LineHeight};
         let (mut d, page, id) = doc_with_text(crate::TextAlignH::Left);
-        // The playhead on the last keys: 30 px text, 200% (60 px) lines, 4% (1.2 px) spacing.
-        let shown = |d: &Document| spacing_px(evaluate(d, page, 1000.0).node(id).unwrap());
-        let keyed = shown(&d);
-        assert!((keyed.0 - 60.0).abs() < 1e-9 && (keyed.1 - 1.2).abs() < 1e-9, "{keyed:?}");
+        // A track made on a px style keeps px: 13.5 px lines stay 13.5 px, not a percentage the
+        // layout would round to whole pixels.
+        let n = d.node_mut(id).unwrap();
+        let s = &mut n.kind.text_mut().unwrap().style;
+        (s.line_height, s.letter_spacing) = (LineHeight::Pixels(13.5), LetterSpacing::Pixels(0.7));
+        n.motion.tracks.clear();
+        for prop in [AnimProperty::LineHeight, AnimProperty::LetterSpacing] {
+            assert_eq!(super::text_unit(n, prop), TextUnit::Pixels, "{prop:?} on a px style");
+            let (unit, v) = (super::text_unit(n, prop), base_value(n, prop).unwrap());
+            let tr = n.motion.ensure_track(prop);
+            tr.unit = unit;
+            tr.set_key(1000, v, None);
+        }
+        // The playhead on the keys, whatever unit the layer goes to.
+        let shown = |d: &Document| {
+            let s = evaluate(d, page, 1000.0).node(id).unwrap().kind.text().unwrap().style.clone();
+            (s.line_height, s.letter_spacing)
+        };
+        let keyed = (LineHeight::Pixels(13.5), LetterSpacing::Pixels(0.7));
+        assert_eq!(shown(&d), keyed, "the key lays out as the style it was read from");
         for (lh, ls) in [
-            (LineHeight::Pixels(14.0), LetterSpacing::Pixels(3.0)),
-            (LineHeight::Auto, LetterSpacing::Percent(-2.0)),
-            (LineHeight::Percent(80.0), LetterSpacing::Pixels(0.5)),
+            (LineHeight::Percent(80.0), LetterSpacing::Percent(-2.0)),
+            (LineHeight::Auto, LetterSpacing::Percent(3.0)),
+            (LineHeight::Pixels(20.0), LetterSpacing::Pixels(2.0)),
         ] {
             let s = &mut d.node_mut(id).unwrap().kind.text_mut().unwrap().style;
             (s.line_height, s.letter_spacing) = (lh, ls);
-            let now = shown(&d);
-            assert!((now.0 - keyed.0).abs() < 1e-9 && (now.1 - keyed.1).abs() < 1e-9, "{lh:?} / {ls:?}: {now:?}");
+            assert_eq!(shown(&d), keyed, "the layer at {lh:?} / {ls:?}");
+            assert_eq!(super::text_unit(d.node(id).unwrap(), AnimProperty::LineHeight), TextUnit::Pixels, "the track keeps its unit");
         }
-        // A key read from a pixel style lands back on its pixels, in the style's own unit.
+        // A % track stays a percentage over a px layer.
+        let (mut d, page, id) = doc_with_text(crate::TextAlignH::Left);
         let s = &mut d.node_mut(id).unwrap().kind.text_mut().unwrap().style;
         (s.line_height, s.letter_spacing) = (LineHeight::Pixels(13.5), LetterSpacing::Pixels(0.7));
-        let n = d.node_mut(id).unwrap();
-        n.motion.tracks.retain(|t| t.property != AnimProperty::FontSize);
-        for prop in [AnimProperty::LineHeight, AnimProperty::LetterSpacing] {
-            let v = base_value(n, prop).unwrap();
-            n.motion.ensure_track(prop).set_key(1000, v, None);
-        }
         let s = evaluate(&d, page, 1000.0).node(id).unwrap().kind.text().unwrap().style.clone();
-        assert!(matches!(s.line_height, LineHeight::Pixels(v) if (v - 13.5).abs() < 1e-9), "{:?}", s.line_height);
-        assert!(matches!(s.letter_spacing, LetterSpacing::Pixels(v) if (v - 0.7).abs() < 1e-9), "{:?}", s.letter_spacing);
+        assert_eq!((s.line_height, s.letter_spacing), (LineHeight::Percent(200.0), LetterSpacing::Percent(4.0)));
+    }
+
+    #[test]
+    fn auto_and_explicit_line_heights_follow_together() {
+        use super::super::track::TextUnit;
+        use crate::{LineHeight, StyleRun, TextStyle};
+        // An Auto layer (12 px at 10 px) with a 20 px run, keyed 120% → 180%: the run keeps its
+        // 80% more, as the text layout measures the Auto lines.
+        let (mut d, page, id) = doc_with_text(crate::TextAlignH::Left);
+        let n = d.node_mut(id).unwrap();
+        let t = n.kind.text_mut().unwrap();
+        t.style.line_height = LineHeight::Auto;
+        t.runs = vec![StyleRun { start: 0, end: 2, style: TextStyle { line_height: LineHeight::Pixels(20.0), ..t.style.clone() } }];
+        n.motion.tracks.retain(|t| t.property == AnimProperty::LineHeight);
+        let tr = n.motion.track_mut(AnimProperty::LineHeight).unwrap();
+        tr.set_key(0, AnimValue::Scalar(120.0), None);
+        tr.set_key(1000, AnimValue::Scalar(180.0), None);
+        let out = super::evaluate_measured(&d, page, 1000.0, &Stand);
+        let t = out.node(id).unwrap().kind.text().unwrap();
+        assert_eq!((t.style.line_height, t.runs[0].style.line_height), (LineHeight::Percent(180.0), LineHeight::Percent(260.0)));
+
+        // A 12 px layer with an Auto run (12 px too), keyed in px 12 → 18: the run follows.
+        let n = d.node_mut(id).unwrap();
+        let t = n.kind.text_mut().unwrap();
+        t.style.line_height = LineHeight::Pixels(12.0);
+        t.runs[0].style.line_height = LineHeight::Auto;
+        let tr = n.motion.track_mut(AnimProperty::LineHeight).unwrap();
+        tr.unit = TextUnit::Pixels;
+        tr.set_key(0, AnimValue::Scalar(12.0), None);
+        tr.set_key(1000, AnimValue::Scalar(18.0), None);
+        let out = super::evaluate_measured(&d, page, 1000.0, &Stand);
+        let t = out.node(id).unwrap().kind.text().unwrap();
+        assert_eq!((t.style.line_height, t.runs[0].style.line_height), (LineHeight::Pixels(18.0), LineHeight::Pixels(18.0)));
     }
 
     #[test]
@@ -697,7 +786,7 @@ mod tests {
         let tr = d.node_mut(rect).unwrap().motion.ensure_track(AnimProperty::FontSize);
         tr.set_key(0, AnimValue::Scalar(10.0), None);
         tr.set_key(1000, AnimValue::Scalar(30.0), None);
-        let out = super::evaluate_measured(&d, page, 500.0, &measure);
+        let out = super::evaluate_measured(&d, page, 500.0, &Stand);
         assert_eq!(out.node(rect), d.node(rect));
     }
 
