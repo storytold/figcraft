@@ -169,19 +169,35 @@ impl Geometry {
     /// from before not at all. It takes the state it was left in once it is at its place, or once
     /// it is on its screen after the last move. When it is grabbed, or not on its screen after
     /// [`SETTLE_WAIT`] seconds, it takes that state only if it is on its screen; otherwise it stays
-    /// as it is. Where the system doesn't say where windows are (it places them itself), there is
-    /// nothing to wait for: it takes its state at once.
+    /// as it is. A frame that doesn't say where it is for now (it is minimized, or neither its
+    /// place nor its size is known) is waited out the same way. Where the system says a window's
+    /// size but never its place (it places windows itself), there is nothing to wait for: it takes
+    /// its state at once.
     pub(crate) fn settle(&mut self, ctx: &Context) {
         let Some(mut s) = self.settle.take() else { return };
-        let (now, ppp, outer, inner, held) =
-            ctx.input(|i| (i.time, i.pixels_per_point, i.viewport().outer_rect, i.viewport().inner_rect, i.pointer.any_down()));
+        let (now, ppp, outer, inner, minimized, held) = ctx.input(|i| {
+            let v = i.viewport();
+            (i.time, i.pixels_per_point, v.outer_rect, v.inner_rect, v.minimized == Some(true), i.pointer.any_down())
+        });
         let until = *s.until.get_or_insert(now + SETTLE_WAIT);
         let (Some(outer), Some(inner)) = (outer, inner) else {
-            self.enter(ctx, s);
+            if !minimized && inner.is_some() && scale_ok(&ppp) {
+                self.enter(ctx, s);
+                return;
+            }
+            if now >= until {
+                log::info!("session restore: a window never said where it is; it stays as it is, without its state");
+            } else {
+                self.settle = Some(s);
+                crate::repaint_in(ctx, SETTLE_EVERY / 2.0);
+            }
             return;
         };
-        if !scale_ok(&ppp) {
-            self.enter(ctx, s);
+        if minimized || !scale_ok(&ppp) {
+            if now < until {
+                self.settle = Some(s);
+                crate::repaint_in(ctx, SETTLE_EVERY / 2.0);
+            }
             return;
         }
         // Within a pixel or two: the system rounds.

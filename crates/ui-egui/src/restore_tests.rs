@@ -541,11 +541,13 @@ struct Place {
     ppp: f32,
     maximized: bool,
     fullscreen: bool,
+    /// Minimized: the system says neither rectangle.
+    minimized: bool,
 }
 
 impl Place {
     fn at(rect: [f32; 4], ppp: f32) -> Self {
-        Self { rect, outer: true, ppp, maximized: false, fullscreen: false }
+        Self { rect, outer: true, ppp, maximized: false, fullscreen: false, minimized: false }
     }
 }
 
@@ -603,8 +605,9 @@ impl Desk {
         for (window, p) in &self.at {
             let rect = Rect::from_min_size(Pos2::new(p.rect[0], p.rect[1]), vec2(p.rect[2], p.rect[3]));
             let info = ViewportInfo {
-                outer_rect: p.outer.then_some(rect),
-                inner_rect: Some(rect),
+                outer_rect: (p.outer && !p.minimized).then_some(rect),
+                inner_rect: (!p.minimized).then_some(rect),
+                minimized: Some(p.minimized),
                 native_pixels_per_point: Some(p.ppp),
                 maximized: Some(p.maximized),
                 fullscreen: Some(p.fullscreen),
@@ -724,7 +727,7 @@ fn windows_left_maximized_on_a_screen_of_another_scale_reach_it_before_they_maxi
 
 #[test]
 fn windows_left_full_screen_on_a_screen_of_another_scale_enter_it_only_there() {
-    use ViewportCommand::{Fullscreen, OuterPosition};
+    use ViewportCommand::{Fullscreen, InnerSize, OuterPosition};
     let (dir, s, paths) = open_files("scales-fullscreen", &["A", "B"]);
     let mut prefs = s.prefs.clone();
     left_on_2x(&mut prefs, &paths, false, true);
@@ -743,12 +746,25 @@ fn windows_left_full_screen_on_a_screen_of_another_scale_enter_it_only_there() {
     d.at.insert(root, Place::at([1200.0, 100.0, 1000.0, 700.0], 2.0));
     d.pass(root);
     assert_eq!(d.told(root), [Fullscreen(true)]);
-    // The other window, where the system doesn't say where windows are (it places them itself):
-    // nothing to wait for, it is full screen at once.
+    // The other window opens minimized: it says neither where it is nor how large, so it waits.
     let other = d.other();
-    d.at.insert(other, Place { outer: false, ..Place::at([1500.0, 300.0, 900.0, 600.0], 2.0) });
+    d.at.insert(other, Place { minimized: true, ..Place::at([1500.0, 300.0, 900.0, 600.0], 1.0) });
+    d.pass(other);
+    assert_eq!(d.told(other), [], "nothing to go by yet");
+    // Shown on the 1x screen at its numbers: moved, in that screen's points, to its place in
+    // pixels; not full screen there.
+    d.at.insert(other, Place::at([1500.0, 300.0, 900.0, 600.0], 1.0));
+    d.pass(other);
+    assert_eq!(d.told(other), [OuterPosition(pos2(3000.0, 600.0)), InnerSize(vec2(1800.0, 1200.0))]);
+    // On the 2x screen but not yet at its size: sized again, still not full screen.
+    d.at.insert(other, Place::at([1500.0, 300.0, 1800.0, 1200.0], 2.0));
+    d.pass(other);
+    assert_eq!(d.told(other), [InnerSize(vec2(900.0, 600.0))]);
+    // At its place there: full screen.
+    d.at.insert(other, Place::at([1500.0, 300.0, 900.0, 600.0], 2.0));
     d.pass(other);
     assert_eq!(d.told(other), [Fullscreen(true)]);
+    assert!(d.kept().iter().all(|w| w.fullscreen));
 
     // A window that never reaches its screen (the system leaves it where it is): moved again a
     // few times, then left as it is, not full screen on the wrong screen.
@@ -773,6 +789,25 @@ fn windows_left_full_screen_on_a_screen_of_another_scale_enter_it_only_there() {
         told.extend(d.told(root));
     }
     assert_eq!(told.last(), Some(&Fullscreen(true)), "{told:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn where_the_system_places_windows_itself_a_restored_window_takes_its_state_at_once() {
+    use ViewportCommand::{Fullscreen, Maximized};
+    let (dir, s, paths) = open_files("scales-unplaced", &["A", "B"]);
+    for (maximized, fullscreen) in [(false, true), (true, false)] {
+        let mut prefs = s.prefs.clone();
+        left_on_2x(&mut prefs, &paths, maximized, fullscreen);
+        // The system says each window's size, never its place: nothing to wait for.
+        let mut d = Desk::new(&prefs, Place { outer: false, ..Place::at([100.0, 100.0, 800.0, 600.0], 1.0) });
+        let state = if fullscreen { Fullscreen(true) } else { Maximized(true) };
+        assert_eq!(d.told(ViewportId::ROOT).last(), Some(&state));
+        let other = d.other();
+        d.at.insert(other, Place { outer: false, ..Place::at([1500.0, 300.0, 900.0, 600.0], 2.0) });
+        d.pass(other);
+        assert_eq!(d.told(other), [state]);
+    }
     let _ = std::fs::remove_dir_all(dir);
 }
 
