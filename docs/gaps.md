@@ -460,8 +460,8 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   as text on a path), pattern fills (`PaintKind::Pattern`, `fill.pattern`, the colour picker's
   Pattern tab; SVG `<pattern>`, PDF tiling patterns), stretch and scatter brushes (`stroke.brush`,
   eight presets drawn in code; canvas, PNG, SVG, PDF and outline stroke) and pen pressure for the
-  Pencil (Windows pens and browser styluses; recorded as the stroke's width profile, which brushes
-  follow).
+  Pencil (Windows pens, and in the browser pens sending pointer events with a pressure and styluses
+  sending touch events with a force; recorded as the stroke's width profile, which brushes follow).
 - **Evidence:** winit reports no pressure on macOS and Linux tablets.
 - **Impact:** illustration-flavoured work moved into Figma Draw in 2025.
 - **Estimate:** 1–3 h once winit (or a platform tablet API behind it) reports pressure there.

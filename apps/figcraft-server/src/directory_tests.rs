@@ -1,12 +1,14 @@
 //! The plugin directory: publishing (checked in full, key only), listing and searching, fetching
 //! (hash-checked, within a budget), unpublishing and its caps in the store; then end to end over
 //! loopback: the app's commands publish a plugin folder, another session browses without the key,
-//! installs with confirmation, runs, updates and removes it; the raw protocol refuses wrong keys and
-//! stray messages; and the server's command line lists and moderates.
+//! installs with confirmation, runs, updates and removes it; a plugin that reads the web is listed
+//! with its hosts, installed once they are approved and asks again when an update changes them;
+//! the raw protocol refuses wrong keys and stray messages, and sends hosts only to clients that read
+//! them; and the server's command line lists and moderates.
 
 use std::path::Path;
 
-use figcraft_collab::message::{ClientMsg, OpenPlugins, PROTOCOL, PluginReply, PluginReq, ServerMsg};
+use figcraft_collab::message::{ClientMsg, OpenPlugins, PLUGIN_HOSTS, PROTOCOL, PluginReply, PluginReq, ServerMsg};
 use figcraft_plugin::bundle::{Asset, Bundle, sha256_hex};
 use serde_json::json;
 
@@ -23,6 +25,17 @@ pub(crate) fn manifest(id: &str, version: &str) -> String {
     json!({"id": id, "name": "Tiny tool", "version": version, "author": "Ada Example", "description": "Does very little.", "main": "tiny.wasm",
            "permissions": {"access": "write", "commands": ["shape.rectangle"]}})
     .to_string()
+}
+
+/// A manifest whose plugin reads from `hosts` (plugin API 9).
+fn web_manifest(id: &str, version: &str, hosts: &[&str]) -> String {
+    json!({"id": id, "name": "Web tool", "version": version, "author": "Ada Example", "main": "tiny.wasm", "api": 9,
+           "permissions": {"access": "read", "saveFile": true, "network": {"allowedDomains": hosts}}})
+    .to_string()
+}
+
+fn web_bundle(id: &str, version: &str, hosts: &[&str]) -> Vec<u8> {
+    Bundle { manifest: web_manifest(id, version, hosts), wasm: wasm(), assets: Vec::new() }.encode()
 }
 
 fn bundle(id: &str, version: &str) -> Vec<u8> {
@@ -205,6 +218,121 @@ fn publish_browse_install_update_and_remove_over_the_network() {
     let r = ex(&mut publisher, "plugin.directory.unpublish", json!({"id": ID, "server": with_key}));
     assert_eq!(r["removed"], json!(["1.0.0", "1.0.1"]));
     assert!(ex(&mut user, "plugin.directory.list", json!({}))["plugins"].as_array().unwrap().is_empty());
+    server.stop();
+}
+
+/// A plugin folder whose plugin reads from `hosts`.
+fn web_folder(root: &Path, version: &str, hosts: &[&str]) -> std::path::PathBuf {
+    let dir = root.join(format!("web-{version}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("figcraft-plugin.json"), web_manifest(WEB, version, hosts)).unwrap();
+    std::fs::write(dir.join("tiny.wasm"), wasm()).unwrap();
+    dir
+}
+
+const WEB: &str = "org.example.web";
+
+#[test]
+fn a_plugin_that_reads_the_web_is_kept_and_listed_with_its_hosts() {
+    let dir = TempDir::new("plugins-web-store");
+    let mut store = Store::open(dir.path(), cfg(dir.path(), |_| {})).unwrap();
+    let d = store.directory();
+    let e = d.publish(&web_bundle(WEB, "1.0.0", &["API.example.org", "cdn.example.org"])).unwrap();
+    assert_eq!(e.hosts, ["api.example.org", "cdn.example.org"], "as the checked manifest has them");
+    assert_eq!(d.publish(&bundle(ID, "1.0.0")).unwrap().hosts, Vec::<String>::new());
+    let listed = d.list("");
+    assert_eq!(listed.iter().find(|e| e.id == WEB).unwrap().hosts, ["api.example.org", "cdn.example.org"]);
+    assert_eq!(d.fetch(WEB, None).unwrap().0.hosts, ["api.example.org", "cdn.example.org"]);
+    // Publishing it the newer way does the same.
+    assert!(matches!(d.handle(true, PluginReq::PublishWithHosts { bundle: web_bundle(WEB, "1.1.0", &["api.example.org"]) }),
+        PluginReply::Published(e) if e.hosts == ["api.example.org"]));
+    assert!(matches!(d.handle(false, PluginReq::PublishWithHosts { bundle: web_bundle(WEB, "1.2.0", &["api.example.org"]) }),
+        PluginReply::Failed { reason } if reason.contains("key")));
+    drop(store);
+    // Kept across a restart.
+    let mut store = Store::open(dir.path(), cfg(dir.path(), |_| {})).unwrap();
+    assert_eq!(store.directory().fetch(WEB, None).unwrap().0.hosts, ["api.example.org"]);
+}
+
+#[test]
+fn publish_browse_install_and_update_a_plugin_that_reads_the_web_over_the_network() {
+    let dir = TempDir::new("plugins-web-net");
+    let mut server = crate::start(&config(dir.path())).unwrap();
+    let addr = server.addr();
+    let with_key = format!("ws://{addr}/?key={}", key(dir.path()));
+    let plain = format!("ws://{addr}/");
+    let mut publisher = session("Ada");
+    let r =
+        ex(&mut publisher, "plugin.directory.publish", json!({"path": web_folder(dir.path(), "1.0.0", &["api.example.org"]), "server": with_key}));
+    assert_eq!(r["published"]["hosts"], json!(["api.example.org"]));
+    // Browsing shows the hosts; installing needs them approved.
+    let mut user = session("Bo");
+    let listed = ex(&mut user, "plugin.directory.list", json!({"server": plain}));
+    let p = &listed["plugins"][0];
+    assert_eq!((p["id"].as_str(), p["hosts"].clone()), (Some(WEB), json!(["api.example.org"])));
+    assert!(user.execute("plugin.directory.install", &json!({"id": WEB})).is_err());
+    let e = user.execute("plugin.directory.install", &json!({"id": WEB, "confirm": true})).unwrap_err();
+    assert!(e.to_string().contains("`hosts`"), "the hosts need approving too: {e}");
+    let e = user.execute("plugin.directory.install", &json!({"id": WEB, "confirm": true, "hosts": ["other.example.org"]})).unwrap_err();
+    assert!(e.to_string().contains("other hosts"), "{e}");
+    let r = ex(&mut user, "plugin.directory.install", json!({"id": WEB, "confirm": true, "sha256": p["sha256"], "hosts": p["hosts"]}));
+    assert_eq!(r["permissions"]["network"]["allowedDomains"], json!(["api.example.org"]));
+    // An update with the same hosts goes in without asking again.
+    ex(&mut publisher, "plugin.directory.publish", json!({"path": web_folder(dir.path(), "1.0.1", &["api.example.org"]), "server": with_key}));
+    let r = ex(&mut user, "plugin.directory.updates", json!({}));
+    assert_eq!((r["updates"][0]["version"].as_str(), r["updates"][0]["permissionsChanged"].as_bool()), (Some("1.0.1"), Some(false)), "{r}");
+    ex(&mut user, "plugin.directory.install", json!({"id": WEB, "version": "1.0.1", "server": plain, "confirm": true, "samePermissions": true}));
+    // An update with a new host asks again before it installs.
+    ex(
+        &mut publisher,
+        "plugin.directory.publish",
+        json!({"path": web_folder(dir.path(), "1.1.0", &["api.example.org", "cdn.example.org"]), "server": with_key}),
+    );
+    let r = ex(&mut user, "plugin.directory.updates", json!({}));
+    assert_eq!((r["updates"][0]["version"].as_str(), r["updates"][0]["permissionsChanged"].as_bool()), (Some("1.1.0"), Some(true)), "{r}");
+    assert_eq!(r["updates"][0]["hosts"], json!(["api.example.org", "cdn.example.org"]));
+    let e = user.execute("plugin.directory.install", &json!({"id": WEB, "version": "1.1.0", "server": plain, "confirm": true})).unwrap_err();
+    assert!(e.to_string().contains("`hosts`"), "the new host needs approving: {e}");
+    let e = user
+        .execute("plugin.directory.install", &json!({"id": WEB, "version": "1.1.0", "server": plain, "confirm": true, "samePermissions": true}))
+        .unwrap_err();
+    assert!(e.to_string().contains("other permissions"), "{e}");
+    assert_eq!(user.prefs.plugins[0].manifest.version, "1.0.1");
+    let hosts = figcraft_engine::plugin_directory::pending_updates(&user).next().unwrap().entry.hosts.clone();
+    assert_eq!(hosts, ["api.example.org", "cdn.example.org"]);
+    let r = ex(&mut user, "plugin.directory.install", json!({"id": WEB, "version": "1.1.0", "server": plain, "confirm": true, "hosts": hosts}));
+    assert_eq!(r["permissions"]["network"]["allowedDomains"], json!(["api.example.org", "cdn.example.org"]));
+    server.stop();
+}
+
+#[test]
+fn hosts_go_only_to_clients_that_read_them() {
+    let dir = TempDir::new("plugins-web-raw");
+    Store::open(dir.path(), config(dir.path()).store()).unwrap().directory().publish(&web_bundle(WEB, "1.0.0", &["api.example.org"])).unwrap();
+    let mut server = crate::start(&config(dir.path())).unwrap();
+    let addr = server.addr();
+    let answer = |raw: &mut Raw| match raw.next() {
+        ServerMsg::Plugins(r) => *r,
+        other => panic!("not a directory answer: {other:?}"),
+    };
+    let open =
+        |client_version: &str| ClientMsg::OpenPlugins(OpenPlugins { protocol: PROTOCOL, key: String::new(), client_version: client_version.into() });
+    // An older client: the older answers, whose entries carry no hosts.
+    let mut raw = Raw::connect(addr);
+    raw.send(&open("0.19.0"));
+    assert_eq!(answer(&mut raw), PluginReply::Ready { publisher: false });
+    raw.send(&ClientMsg::Plugins(PluginReq::List { query: String::new() }));
+    assert!(matches!(answer(&mut raw), PluginReply::List(l) if l.len() == 1 && l[0].hosts.is_empty()));
+    raw.send(&ClientMsg::Plugins(PluginReq::Fetch { id: WEB.into(), version: None }));
+    assert!(matches!(answer(&mut raw), PluginReply::Bundle { entry, .. } if entry.hosts.is_empty()));
+    // A client that reads them.
+    let mut raw = Raw::connect(addr);
+    raw.send(&open(&format!("0.20.0 {PLUGIN_HOSTS}")));
+    assert_eq!(answer(&mut raw), PluginReply::ReadyWithHosts { publisher: false });
+    raw.send(&ClientMsg::Plugins(PluginReq::List { query: String::new() }));
+    assert!(matches!(answer(&mut raw), PluginReply::ListWithHosts(l) if l[0].hosts == ["api.example.org"]));
+    raw.send(&ClientMsg::Plugins(PluginReq::Fetch { id: WEB.into(), version: None }));
+    assert!(matches!(answer(&mut raw), PluginReply::BundleWithHosts { entry, .. } if entry.hosts == ["api.example.org"]));
     server.stop();
 }
 

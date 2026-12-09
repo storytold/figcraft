@@ -1,4 +1,4 @@
-//! Team libraries a plugin may enable (`permissions.teamLibraries`, plugin API 10): each entry of
+//! Team libraries a plugin may enable (`permissions.teamLibraries`, plugin API 11): each entry of
 //! its manifest is a share link of a library's file on a `figcraft-server`, or the server's address
 //! alone (any library there). A plugin's `library.add` with a share link passes only when the link
 //! reaches one of those servers (and, for a link entry, that file). Links are read strictly, by the
@@ -181,7 +181,7 @@ mod tests {
     #[test]
     fn a_plugin_enables_only_the_files_and_servers_it_names() {
         let m = |entries: &[&str]| {
-            Manifest::from_value(&serde_json::json!({"id": "org.test.team", "name": "Team", "main": "p.wasm", "api": 10,
+            Manifest::from_value(&serde_json::json!({"id": "org.test.team", "name": "Team", "main": "p.wasm", "api": 11,
                 "permissions": {"access": "write", "teamLibraries": entries}}))
             .unwrap()
         };

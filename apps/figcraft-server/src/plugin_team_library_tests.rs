@@ -1,4 +1,4 @@
-//! A plugin enables a team library from a server over loopback (plugin API 10): one whose manifest
+//! A plugin enables a team library from a server over loopback (plugin API 11): one whose manifest
 //! names the library's link (approved on import) enables it and places a component from it, in
 //! one undo step; a library it didn't name, on the same server, is refused and nothing is enabled.
 
@@ -49,7 +49,7 @@ fn module(calls: &[(&str, Value)]) -> Vec<u8> {
 fn install(s: &mut Session, dir: &std::path::Path, team: &[&str], calls: &[(&str, Value)]) {
     let folder = dir.join("plugin");
     std::fs::create_dir_all(&folder).unwrap();
-    let manifest = json!({"id": ID, "name": "Team kit", "version": "1.0.0", "main": "plugin.wasm", "api": 10,
+    let manifest = json!({"id": ID, "name": "Team kit", "version": "1.0.0", "main": "plugin.wasm", "api": 11,
                           "permissions": {"access": "write", "commands": ["library.place"], "teamLibraries": team}});
     std::fs::write(folder.join("figcraft-plugin.json"), manifest.to_string()).unwrap();
     std::fs::write(folder.join("plugin.wasm"), module(calls)).unwrap();

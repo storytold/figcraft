@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 /// The manifest's file name.
 pub const MANIFEST_FILE: &str = "figcraft-plugin.json";
 /// The plugin API version this build implements (`api` in the manifest).
-pub const API_VERSION: u32 = 10;
+pub const API_VERSION: u32 = 11;
 /// Largest manifest read.
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 
@@ -52,7 +52,7 @@ pub struct Manifest {
     pub main: String,
     /// The plugin API version the plugin was written for (1 when not given; panels and settings
     /// need 2, widgets 3, `saveFile`, widget fields and property menus 4, the time 7, `libraries` 8,
-    /// `network` 9, `teamLibraries` 10).
+    /// `network` 9, clickable panel images 10, `teamLibraries` 11).
     #[serde(default = "api_version", deserialize_with = "api_from_number_or_string")]
     pub api: u32,
     #[serde(default)]
@@ -120,7 +120,7 @@ pub struct Permissions {
     /// FigCraft). Without it, a plugin reaches no network.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<Network>,
-    /// API 10: team libraries on a `figcraft-server` the plugin may enable with `library.add`, each
+    /// API 11: team libraries on a `figcraft-server` the plugin may enable with `library.add`, each
     /// a share link of the library's file or a server's address alone (any library there). The
     /// engine reads what they name ([`Manifest::parse`] only checks their form); the user approves
     /// them when the plugin is imported. Needs `write` access.
@@ -281,7 +281,8 @@ pub enum ParamKind {
     Button,
     /// Panels only: text (`label`, up to 1000 characters).
     Note,
-    /// Panels only: a picture (`data`); `label` is what screen readers say.
+    /// Panels only: a picture (`data`); `label` is what screen readers say. With API 10 one with a
+    /// `name` is pressed like a button.
     Image,
 }
 
@@ -294,6 +295,16 @@ impl Param {
     /// Whether it holds a value (not a button, a note or an image).
     pub fn is_field(&self) -> bool {
         !matches!(self.kind, ParamKind::Button | ParamKind::Note | ParamKind::Image)
+    }
+
+    /// Whether using it calls the plugin back with no value, as a button does: a button, or (for a
+    /// plugin written for API `api` 10 or later) an image with a name.
+    pub fn is_pressable(&self, api: u32) -> bool {
+        match self.kind {
+            ParamKind::Button => true,
+            ParamKind::Image => api >= 10 && !self.name.is_empty(),
+            _ => false,
+        }
     }
 
     /// The value used when none is given.
@@ -462,7 +473,7 @@ impl Manifest {
         }
     }
 
-    /// `permissions.teamLibraries`: API 10, write access, a few links or server addresses (trimmed),
+    /// `permissions.teamLibraries`: API 11, write access, a few links or server addresses (trimmed),
     /// each printable ASCII without spaces. What they name is the engine's to read.
     fn check_team_libraries(&mut self) -> Result<(), String> {
         let api = self.api;
@@ -470,8 +481,8 @@ impl Manifest {
         if p.team_libraries.is_empty() {
             return Ok(());
         }
-        if api < 10 {
-            return Err("team libraries need plugin API 10 (`\"api\": 10`)".into());
+        if api < 11 {
+            return Err("team libraries need plugin API 11 (`\"api\": 11`)".into());
         }
         if p.access != Access::Write {
             return Err("enabling libraries edits the file: `permissions.teamLibraries` needs `\"access\": \"write\"`".into());

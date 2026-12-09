@@ -57,7 +57,7 @@ fn a_plugin_that_enables_team_libraries_is_imported_only_once_approved() {
     u.ctx.enable_accesskit();
     let path = folder("team", json!({}));
     let link = "figcraft://join?host=design.example.org:47900&file=f1&token=0123456789abcdef";
-    let manifest = json!({"id": "org.test.team", "name": "Team kit", "version": "1.0.0", "main": "p.wasm", "api": 10,
+    let manifest = json!({"id": "org.test.team", "name": "Team kit", "version": "1.0.0", "main": "p.wasm", "api": 11,
                           "permissions": {"access": "write", "teamLibraries": [link]}});
     std::fs::write(&path, manifest.to_string()).unwrap();
     crate::plugins_ui::picked(&mut u.app, path.clone());

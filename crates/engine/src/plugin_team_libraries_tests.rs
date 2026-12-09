@@ -1,4 +1,4 @@
-//! A plugin enables a team library (plugin API 10): `library.add` with a share link passes only for
+//! A plugin enables a team library (plugin API 11): `library.add` with a share link passes only for
 //! a library its manifest's `permissions.teamLibraries` names (or any on a server it names), once
 //! the user approved them on import; a session that reaches no server says why, and nothing
 //! undeclared is asked of any server. Enabling one from a real server: figcraft-server's
@@ -43,7 +43,7 @@ impl LiveLink for Link {
 }
 
 fn manifest(team: &[&str]) -> Value {
-    json!({"id": ID, "name": "Team kit", "version": "1.0.0", "main": "plugin.wasm", "api": 10,
+    json!({"id": ID, "name": "Team kit", "version": "1.0.0", "main": "plugin.wasm", "api": 11,
            "permissions": {"access": "write", "commands": ["library.place"], "teamLibraries": team}})
 }
 
