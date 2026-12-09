@@ -27,6 +27,8 @@ craft-nightly = { workspace = true }
 craft-control = { workspace = true }
 # The agents channel's requests (`AgentLink`), forwarded to FigCraft's control methods.
 craft-automation = { workspace = true, features = ["agents", "ui"] }
+# The pen: its pressure, handed to the canvas each frame, and on native Wayland its pointer input (src/main.rs).
+craft-tablet = { workspace = true }
 chrono = { workspace = true }
 egui = { workspace = true }
 # `links`: without it eframe drops every `ctx.open_url` and hyperlink click (the update prompt's

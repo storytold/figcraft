@@ -44,7 +44,7 @@ craft-color = { workspace = true }
 craft-image-codecs = { workspace = true, features = ["default", "heif", "avif-decode"] }
 craft-develop = { workspace = true }
 craft-color-transform = { workspace = true }
-craft-geom = { workspace = true }
+craft-crop-geom = { workspace = true }
 craft-heif = { workspace = true }
 
 [dev-dependencies]
