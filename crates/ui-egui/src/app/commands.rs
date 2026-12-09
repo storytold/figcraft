@@ -57,13 +57,18 @@ impl FigApp {
         }
     }
 
-    /// Undo and redo take back only steps made on the page shown: when the file's next one was
-    /// made on another page, say which, so the step isn't taken for lost (#3421).
+    /// Undo and redo take back only the page shown's steps: when it has none, or its step waits
+    /// for a later one on another page that changed the same layers, say which page (#3421).
     fn note_elsewhere(&mut self, id: &str, result: &Value) {
-        let Some(name) = result.get("elsewhere").and_then(|e| e.get("name")).and_then(Value::as_str) else { return };
-        let msg = match id {
-            "edit.undo" => crate::i18n::trf("Nothing to undo on this page. The last change was made on {page}.", &[("page", &name)]),
-            "edit.redo" => crate::i18n::trf("Nothing to redo on this page. The next change was made on {page}.", &[("page", &name)]),
+        let Some(elsewhere) = result.get("elsewhere") else { return };
+        let Some(name) = elsewhere.get("name").and_then(Value::as_str) else { return };
+        let after = elsewhere.get("after").and_then(Value::as_bool).unwrap_or(false);
+        let page = [("page", &name as &dyn std::fmt::Display)];
+        let msg = match (id, after) {
+            ("edit.undo", false) => crate::i18n::trf("Nothing to undo on this page. The last change was made on {page}.", &page),
+            ("edit.redo", false) => crate::i18n::trf("Nothing to redo on this page. The next change was made on {page}.", &page),
+            ("edit.undo", true) => crate::i18n::trf("Undo the change on {page} first: it changed the same layers.", &page),
+            ("edit.redo", true) => crate::i18n::trf("Redo the change on {page} first: it changed the same layers.", &page),
             _ => return,
         };
         self.toast(msg);

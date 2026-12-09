@@ -124,7 +124,7 @@ mod session;
 mod view_state;
 
 pub use derived::{changed_nodes, normalize};
-pub use doc_state::{DocState, History, HistoryEntry, Interaction, PREVIEW_READ_ONLY, Preedit, TextEdit, VersionPreview};
+pub use doc_state::{DocState, Footprint, History, HistoryEntry, Interaction, PREVIEW_READ_ONLY, Preedit, TextEdit, VersionPreview};
 pub use error::{EngineError, Result, bad};
 pub use file_views::{FileView, MAX_FILE_VIEWS, PageView};
 pub use prefs::{

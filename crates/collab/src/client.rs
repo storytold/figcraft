@@ -280,47 +280,83 @@ impl Client {
         !self.redo.is_empty()
     }
 
+    /// The pages in `doc` that each undo step (`redo`: redo step) changed, oldest first.
+    pub fn history_pages(&self, redo: bool, doc: &Document) -> Vec<BTreeSet<NodeId>> {
+        let steps = if redo { &self.redo } else { &self.undo };
+        steps.iter().map(|s| s.pages(doc)).collect()
+    }
+
+    /// Whether undo steps (`redo`: redo steps) `i` and `j` changed nothing in common, so either
+    /// can go back (or again) on its own.
+    pub fn history_independent(&self, redo: bool, i: usize, j: usize) -> bool {
+        let steps = if redo { &self.redo } else { &self.undo };
+        matches!((steps.get(i), steps.get(j)), (Some(a), Some(b)) if a.independent_of(b))
+    }
+
+    /// [`undo`](Self::undo) of undo step `i` (oldest first) out of turn: only what it changed
+    /// goes back. The caller makes sure the later steps changed other things
+    /// ([`history_independent`](Self::history_independent)). A step that no longer changes
+    /// anything leaves the history and nothing is sent.
+    pub fn undo_at(&mut self, i: usize, recompute: &dyn Recompute) -> Result<Vec<ClientMsg>, Error> {
+        Ok(self.travel_at(BACK, i, recompute)?.unwrap_or_default())
+    }
+
+    /// [`redo`](Self::redo) of redo step `i` out of turn (as [`undo_at`](Self::undo_at)).
+    pub fn redo_at(&mut self, i: usize, recompute: &dyn Recompute) -> Result<Vec<ClientMsg>, Error> {
+        Ok(self.travel_at(FWD, i, recompute)?.unwrap_or_default())
+    }
+
     fn travel(&mut self, side: usize, recompute: &dyn Recompute) -> Result<Vec<ClientMsg>, Error> {
         loop {
-            let popped = if side == BACK { self.undo.pop() } else { self.redo.pop() };
-            let Some(mut step) = popped else { return Ok(Vec::new()) };
-            let changes = match step.toward(side, self.view()) {
-                Ok(c) => c,
-                Err(e) => {
-                    // Put it back: nothing was done.
-                    if side == BACK {
-                        self.undo.push(step)
-                    } else {
-                        self.redo.push(step)
-                    }
-                    return Err(e);
-                }
-            };
-            if changes.is_empty() {
-                // Everything it changed was changed again by others (or is gone): skip it.
-                continue;
+            let len = if side == BACK { self.undo.len() } else { self.redo.len() };
+            let Some(last) = len.checked_sub(1) else { return Ok(Vec::new()) };
+            if let Some(msgs) = self.travel_at(side, last, recompute)? {
+                return Ok(msgs);
             }
-            let before = self.view().clone();
-            let applied = self.view_mut().apply(&changes, Mode::Lenient)?;
-            self.keep_ids();
-            step.batch = self.next_batch;
-            let kind = if side == BACK { BatchKind::Undo } else { BatchKind::Redo };
-            self.queue(changes, kind, Some(step.id));
-            // The derived data that follows, as its own batch (possibly empty: it is made again
-            // with the undo when that goes out).
-            let follow = self.recomputed(self.view(), before.document(), &applied.touched, recompute)?;
-            if !follow.changes.is_empty() {
-                self.view = Some(follow.replica);
-                self.keep_ids();
-            }
-            self.queue(follow.changes, BatchKind::FollowUp, Some(step.id));
-            if side == BACK {
-                self.redo.push(step)
-            } else {
-                self.undo.push(step)
-            }
-            return Ok(self.flush(recompute));
         }
+    }
+
+    /// Take step `i` of one side's list towards `side`; `None` when it no longer changes
+    /// anything (it leaves the list).
+    fn travel_at(&mut self, side: usize, i: usize, recompute: &dyn Recompute) -> Result<Option<Vec<ClientMsg>>, Error> {
+        let list = if side == BACK { &mut self.undo } else { &mut self.redo };
+        if i >= list.len() {
+            return Ok(Some(Vec::new()));
+        }
+        let mut step = list.remove(i);
+        let changes = match step.toward(side, self.view()) {
+            Ok(c) => c,
+            Err(e) => {
+                // Put it back: nothing was done.
+                let list = if side == BACK { &mut self.undo } else { &mut self.redo };
+                list.insert(i, step);
+                return Err(e);
+            }
+        };
+        if changes.is_empty() {
+            // Everything it changed was changed again by others (or is gone): skip it.
+            return Ok(None);
+        }
+        let before = self.view().clone();
+        let applied = self.view_mut().apply(&changes, Mode::Lenient)?;
+        self.keep_ids();
+        step.batch = self.next_batch;
+        let kind = if side == BACK { BatchKind::Undo } else { BatchKind::Redo };
+        self.queue(changes, kind, Some(step.id));
+        // The derived data that follows, as its own batch (possibly empty: it is made again
+        // with the undo when that goes out).
+        let follow = self.recomputed(self.view(), before.document(), &applied.touched, recompute)?;
+        if !follow.changes.is_empty() {
+            self.view = Some(follow.replica);
+            self.keep_ids();
+        }
+        self.queue(follow.changes, BatchKind::FollowUp, Some(step.id));
+        if side == BACK {
+            self.redo.push(step)
+        } else {
+            self.undo.push(step)
+        }
+        Ok(Some(self.flush(recompute)))
     }
 
     fn trim_history(&mut self) {

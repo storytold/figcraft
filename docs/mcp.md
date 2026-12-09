@@ -669,9 +669,14 @@ whatever FigCraft's settings say, as above.
   document as it was.
 - The `undo` and `redo` tools work on the file's whole history, on whichever page a step was
   made, and show that page. The commands `edit.undo` / `edit.redo`, which Cmd/Ctrl+Z and the Edit
-  menu run, take back only steps made on the page shown by default, and stay on it; when the
-  file's next step was made on another page they return `{undone: false, elsewhere: {id, name}}`
-  (`redone` for redo). `scope: "file"` gives them the file's history.
+  menu run, work on the page shown by default and stay on it. They take back the newest step
+  that changed layers on that page, on its own when steps on other pages came after it (those
+  stay); a step that changed the file as a whole (pages added, deleted or reordered, styles,
+  variables, comments, settings) belongs to every page. With nothing to take back they return
+  `{undone: false, elsewhere: {id, name, after}}` (`redone` for redo): the page the file's next
+  step is on, or with `after: true` the page of a later step that changed the same layers and
+  has to be undone (or redone) first. In a live session the same goes for your own steps.
+  `scope: "file"` gives them the file's history.
 - Programmatic calls never open dialogs.
 - Verify your work: `inspect_document` / `get_node` for numbers, `screenshot` for pixels.
 

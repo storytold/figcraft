@@ -274,7 +274,8 @@ fn the_windows_settings_leave_the_editors_page_and_selection_on_another_page_alo
     assert_ne!(settings(&u, presented), picked);
     assert_eq!(editor(&u), (other, vec![layer]), "the editor stays on its page with its selection");
     assert_eq!(settings(&u, other), other_before, "the page on screen keeps its settings");
-    u.run("edit.undo", json!({}));
+    // The change is the presented page's, not the editor's: the file's undo takes it back.
+    u.run("edit.undo", json!({"scope": "file"}));
     assert_eq!(settings(&u, presented), picked, "undo takes back the last change on the presented page");
     assert_eq!(editor(&u), (other, vec![layer]), "and leaves the editor where it was");
     assert_eq!(window(&u)["current"], json!(a));

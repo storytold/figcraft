@@ -1,9 +1,12 @@
+use figcraft_doc::NodeId;
+
 use super::host::hosting_json;
 use super::types::{NO_SESSION, SessionId, Share, SharedLink, Status};
 use super::{
     Access, Arc, Client, EditingText, EngineError, EngineRecompute, FollowedView, Live, Result, ServerMsg, Session, Value, ViewState, bad, busy,
     close, code, editing_of, json,
 };
+use crate::session::undo::{PagePick, pick_for_page};
 
 impl Session {
     /// Your client id in document `uid`'s live session (`None`: it isn't in one). Refused for
@@ -89,16 +92,58 @@ impl Session {
     }
 
     /// Undo (`back`) or redo the user's own last step on the active document, in its session:
-    /// what it wrote goes back where nobody else wrote since. Returns whether there was a step to
-    /// take back.
-    pub(crate) fn live_travel(&mut self, back: bool) -> bool {
+    /// what it wrote goes back where nobody else wrote since. With `page_only` the step is the
+    /// newest one that belongs to the page shown, taken back on its own when your steps on other
+    /// pages came after it (#3421). Returns whether there was a step to take back.
+    pub(crate) fn live_travel_page(&mut self, back: bool, page_only: bool) -> bool {
+        if !page_only {
+            return self.live_travel_at(back, None);
+        }
+        // A step that no longer changes anything leaves the history: look again.
+        loop {
+            let Some(PagePick::Step(i)) = self.live_pick(back) else { return false };
+            let Some(uid) = self.tab() else { return false };
+            let len = self.live.doc_mut(uid).and_then(|l| l.client.as_ref()).map(|c| c.history_len());
+            if self.live_travel_at(back, Some(i)) {
+                return true;
+            }
+            let now = self.live.doc_mut(uid).and_then(|l| l.client.as_ref()).map(|c| c.history_len());
+            if now == len {
+                return false;
+            }
+        }
+    }
+
+    /// Which of your undo (`back`) or redo steps in the live session of the file shown undo or
+    /// redo of the page shown takes (`None`: no live session).
+    pub(crate) fn live_pick(&self, back: bool) -> Option<PagePick> {
+        let ds = self.ds().ok()?;
+        let client = self.live().client()?;
+        let pages = client.history_pages(!back, &ds.doc);
+        let doc = &ds.doc;
+        let owners = |i: usize| {
+            let open: Vec<NodeId> = pages[i].iter().copied().filter(|p| doc.pages.contains(p) && !doc.is_divider(*p)).collect();
+            (!open.is_empty()).then_some(open)
+        };
+        Some(pick_for_page(pages.len(), ds.page, owners, |i, j| client.history_independent(!back, i, j)))
+    }
+
+    /// Undo (`back`) or redo your step `at` (oldest first; `None`: the last) in the live session
+    /// of the file shown.
+    fn live_travel_at(&mut self, back: bool, at: Option<usize>) -> bool {
         let Some(uid) = self.tab() else { return false };
         // Edits not synced yet go first.
         self.live_edit(uid, None);
         let Some(live) = self.live.doc_mut(uid) else { return false };
         let Some(client) = live.client.as_mut() else { return false };
         let (undo, redo) = client.history_len();
-        let msgs = match if back { client.undo(&EngineRecompute) } else { client.redo(&EngineRecompute) } {
+        let msgs = match (back, at) {
+            (true, None) => client.undo(&EngineRecompute),
+            (false, None) => client.redo(&EngineRecompute),
+            (true, Some(i)) => client.undo_at(i, &EngineRecompute),
+            (false, Some(i)) => client.redo_at(i, &EngineRecompute),
+        };
+        let msgs = match msgs {
             Ok(m) => m,
             Err(e) => {
                 log::warn!("live session: {} failed: {e}", if back { "undo" } else { "redo" });

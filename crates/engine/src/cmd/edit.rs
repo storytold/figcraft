@@ -114,9 +114,9 @@ fn node_find(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"ids": ids, "total": total}))
 }
 
-const HISTORY_PARAMS: &str = "{scope? (\"page\" default: only a step made on the page shown, which stays shown | \"file\": the file's next step, on whichever page, going there)} → {undone | redone, elsewhere? {id, name} (the page the file's next step was made on, when the page shown has none to take back)}";
+const HISTORY_PARAMS: &str = "{scope? (\"page\" default: the newest step that changed the page shown, or only the file (styles, variables, page order, deleted pages), taken back on its own when steps on other pages came after it; the page stays shown | \"file\": the file's next step, on whichever page, going there)} → {undone | redone, elsewhere? {id, name, after} (when the page shown has nothing to take back: the page the file's next step is on; after: true when the page's own step waits for a later step on that page that changed the same layers)}";
 
-/// `edit.undo` / `edit.redo` (`redo`): by default only steps made on the page shown (#3421).
+/// `edit.undo` / `edit.redo` (`redo`): by default only steps of the page shown (#3421).
 fn travel(s: &mut Session, p: &Value, redo: bool) -> Result<Value> {
     let cmd = if redo { "edit.redo" } else { "edit.undo" };
     let page_only = match string(p, "scope").as_deref() {
@@ -128,10 +128,10 @@ fn travel(s: &mut Session, p: &Value, redo: bool) -> Result<Value> {
     let mut out = if redo { json!({"redone": done}) } else { json!({"undone": done}) };
     if !done
         && page_only
-        && let Some(page) = s.next_step_elsewhere(redo)
+        && let Some((page, after)) = s.page_history_refusal(redo)
     {
         let name = s.doc()?.node(page).map(|n| n.name.clone()).unwrap_or_default();
-        out["elsewhere"] = json!({"id": page, "name": name});
+        out["elsewhere"] = json!({"id": page, "name": name, "after": after});
     }
     Ok(out)
 }

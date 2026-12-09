@@ -10,16 +10,71 @@ pub struct HistoryEntry {
     pub doc: Arc<Document>,
     pub selection: Vec<NodeId>,
     pub page: NodeId,
-    /// The pages the step was made on: the one shown before it and the one shown after it (the
-    /// same page unless the step moved to another, as adding a page does). Undo and redo of the
-    /// current page take back only steps made on it.
-    pub shown_on: [NodeId; 2],
+    /// What the step changed, so that undo and redo of one page can take it back (or again) on
+    /// its own (#3421).
+    pub footprint: Arc<Footprint>,
 }
 
-impl HistoryEntry {
-    /// Whether the step was made on `page`.
-    pub fn made_on(&self, page: NodeId) -> bool {
-        self.shown_on.contains(&page)
+/// What one undo step changed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Footprint {
+    /// The nodes it added, removed or changed, ascending.
+    pub nodes: Vec<NodeId>,
+    /// The pages those nodes are on (before or after the step), ascending.
+    pub pages: Vec<NodeId>,
+    /// It changed the order or the list of pages.
+    pub order: bool,
+    /// It changed the file beyond its nodes: styles, variables, comments, settings…
+    pub file: bool,
+}
+
+impl Footprint {
+    /// What turned `before` into `after`.
+    pub fn of(before: &Document, after: &Document) -> Footprint {
+        let nodes = after.changed_ids(before, usize::MAX).unwrap_or_default();
+        let pages: BTreeSet<NodeId> = nodes.iter().filter_map(|id| after.page_of(*id).or_else(|| before.page_of(*id))).collect();
+        Footprint { nodes, pages: pages.into_iter().collect(), order: before.pages != after.pages, file: !before.same_file_data(after) }
+    }
+
+    /// The pages in `doc` the step belongs to: those its nodes are on that are pages you can open
+    /// there. `None`, every page: it changed the file as a whole (its pages, styles, variables,
+    /// settings…), or none of its pages opens any more.
+    pub fn owners(&self, doc: &Document) -> Option<Vec<NodeId>> {
+        if self.order || self.file {
+            return None;
+        }
+        let open: Vec<NodeId> = self.pages.iter().copied().filter(|p| doc.pages.contains(p) && !doc.is_divider(*p)).collect();
+        (!open.is_empty()).then_some(open)
+    }
+
+    /// Whether the step belongs to `page` in `doc` (see [`owners`](Self::owners)).
+    pub fn belongs_to(&self, page: NodeId, doc: &Document) -> bool {
+        self.owners(doc).is_none_or(|o| o.contains(&page))
+    }
+
+    /// Whether the two steps changed nothing in common, so either can be taken back without the
+    /// other.
+    pub fn independent_of(&self, other: &Footprint) -> bool {
+        let (mut a, mut b) = (self.nodes.iter().peekable(), other.nodes.iter().peekable());
+        while let (Some(x), Some(y)) = (a.peek(), b.peek()) {
+            match x.cmp(y) {
+                std::cmp::Ordering::Less => _ = a.next(),
+                std::cmp::Ordering::Greater => _ = b.next(),
+                std::cmp::Ordering::Equal => return false,
+            }
+        }
+        !((self.order && other.order) || (self.file && other.file))
+    }
+
+    /// Make in `doc` what the step changed as it is in `from` (the other side of the step).
+    pub fn take_from(&self, doc: &mut Document, from: &Document) {
+        doc.take_nodes_from(from, &self.nodes);
+        if self.order {
+            doc.pages.clone_from(&from.pages);
+        }
+        if self.file {
+            doc.take_file_data_from(from);
+        }
     }
 }
 
@@ -360,8 +415,8 @@ impl DocState {
 
     /// Push a snapshot undo step: the document was `before` (shown with `selection` on `page`).
     pub(crate) fn push_undo(&mut self, label: &str, before: Arc<Document>, selection: Vec<NodeId>, page: NodeId) {
-        let shown_on = [page, self.page];
-        self.history.undo.push(HistoryEntry { label: label.to_string(), doc: before, selection, page, shown_on });
+        let footprint = Arc::new(Footprint::of(&before, &self.doc));
+        self.history.undo.push(HistoryEntry { label: label.to_string(), doc: before, selection, page, footprint });
         if self.history.undo.len() > self.history.limit.max(1) {
             self.history.undo.remove(0);
         }
