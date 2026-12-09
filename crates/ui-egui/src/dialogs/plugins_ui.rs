@@ -646,7 +646,8 @@ fn browse_tab(app: &mut FigApp, ui: &mut Ui, t: &Tokens) -> Option<Manage> {
     asked
 }
 
-/// "1.2.0 · by Ada · 54 KB · can edit the document" under a directory plugin's name.
+/// "1.2.0 · by Ada · 54 KB · can edit the document · reads from the web: api.example.org" under a
+/// directory plugin's name.
 fn entry_summary(e: &PluginEntry) -> String {
     let mut parts = vec![e.version.clone()];
     if !e.author.is_empty() {
@@ -654,6 +655,9 @@ fn entry_summary(e: &PluginEntry) -> String {
     }
     parts.push(size(e.bytes));
     parts.push(access_text(&e.access).to_string());
+    if !e.hosts.is_empty() {
+        parts.push(trf("reads from the web: {hosts}", &[("hosts", &e.hosts.join(", "))]));
+    }
     parts.join(" · ")
 }
 
@@ -688,50 +692,68 @@ fn confirm_window(app: &mut FigApp, ctx: &Context, t: &Tokens) {
     let title = if update { tr("Update plugin") } else { tr("Install plugin") };
     let (mut open, mut install, mut cancel) = (true, false, false);
     window(title, ctx).id(Id::unique("plugin_install_confirm")).open(&mut open).show(ctx, |ui| {
-        ui.set_width(340.0);
-        ui.label(RichText::new(format!("{} {}", e.name, e.version)).font(semibold(13.0)).color(t.text));
-        widgets::label(ui, &trf("From {server}", &[("server", &server)]), t.text_secondary);
-        ui.add_space(10.0);
-        ui.label(RichText::new(tr("It asks permission to:")).font(semibold(11.0)).color(t.text));
-        let mut asks = vec![if e.access == "write" { tr("read and edit the document") } else { tr("read the document") }.to_string()];
-        asks.push(if e.commands.is_empty() {
-            tr("call any command its access allows").to_string()
-        } else {
-            trf("call only: {commands}", &[("commands", &e.commands.join(", "))])
-        });
-        if e.widget {
-            asks.push(tr("put a widget on the canvas").to_string());
-        }
-        // shortcut: a directory entry doesn't say whether the manifest asks for `saveFile` (a new
-        // field would break the entries' postcard wire format), so every API 4 plugin says it may;
-        // carry the permission in the entry once the directory protocol negotiates new fields.
-        if e.api >= 4 {
-            asks.push(tr("offer files to save if it asks to (you choose where each one goes)").to_string());
-        }
-        // shortcut: the same holds for `permissions.libraries` (API 8, write access only): every
-        // such plugin says it may enable the libraries it comes with.
-        if e.api >= 8 && e.access == "write" {
-            asks.push(tr("enable libraries that come with it in your files, if it asks to").to_string());
-        }
-        for a in asks {
-            ui.add(egui::Label::new(RichText::new(format!("•  {a}")).font(regular(11.0)).color(t.text)).wrap());
-        }
-        ui.add_space(8.0);
-        widgets::label(
-            ui,
-            tr("Plugins run in FigCraft's sandbox, without files, network or clock. Install only plugins you trust."),
-            t.text_secondary,
-        );
-        ui.add_space(4.0);
-        widgets::label(ui, &trf("SHA-256: {sha}…", &[("sha", &e.sha256.get(..16).unwrap_or_default())]), t.text_secondary);
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            if installing {
-                widgets::label(ui, tr("Installing…"), t.text_secondary);
+        // Up to 16 long hosts can make it taller than the app window: it scrolls, so the
+        // permissions and the buttons stay reachable.
+        super::scrolling_body(ui, |ui| {
+            ui.set_width(340.0);
+            ui.label(RichText::new(format!("{} {}", e.name, e.version)).font(semibold(13.0)).color(t.text));
+            widgets::label(ui, &trf("From {server}", &[("server", &server)]), t.text_secondary);
+            ui.add_space(10.0);
+            ui.label(RichText::new(tr("It asks permission to:")).font(semibold(11.0)).color(t.text));
+            let mut asks = vec![if e.access == "write" { tr("read and edit the document") } else { tr("read the document") }.to_string()];
+            asks.push(if e.commands.is_empty() {
+                tr("call any command its access allows").to_string()
             } else {
-                install = widgets::button(ui, if update { tr("Update") } else { tr("Install") }, true, true).clicked();
+                trf("call only: {commands}", &[("commands", &e.commands.join(", "))])
+            });
+            if e.widget {
+                asks.push(tr("put a widget on the canvas").to_string());
             }
-            cancel = widgets::button(ui, tr("Cancel"), false, true).clicked();
+            // shortcut: a directory entry doesn't say whether the manifest asks for `saveFile` (a new
+            // field would break the entries' postcard wire format), so every API 4 plugin says it may;
+            // carry the permission in the entry once the directory protocol negotiates new fields.
+            if e.api >= 4 {
+                asks.push(tr("offer files to save if it asks to (you choose where each one goes)").to_string());
+            }
+            // shortcut: the same holds for `permissions.libraries` (API 8, write access only): every
+            // such plugin says it may enable the libraries it comes with.
+            if e.api >= 8 && e.access == "write" {
+                asks.push(tr("enable libraries that come with it in your files, if it asks to").to_string());
+            }
+            for a in asks {
+                ui.add(egui::Label::new(RichText::new(format!("•  {a}")).font(regular(11.0)).color(t.text)).wrap());
+            }
+            // The hosts it reads from the web, approved as an imported plugin's are.
+            if !e.hosts.is_empty() {
+                ui.add_space(10.0);
+                ui.label(RichText::new(tr("It asks permission to read from the web:")).font(semibold(11.0)).color(t.text));
+                for host in &e.hosts {
+                    ui.add(egui::Label::new(RichText::new(format!("•  https://{host}")).font(regular(11.0)).color(t.text)).wrap());
+                }
+            }
+            ui.add_space(8.0);
+            widgets::label(
+                ui,
+                if e.hosts.is_empty() {
+                    tr("Plugins run in FigCraft's sandbox, without files, network or clock. Install only plugins you trust.")
+                } else {
+                    tr(
+                        "FigCraft makes each request for it, without your cookies or sign-ins, and follows no redirects. What it reads can reach your document. Install only plugins you trust.",
+                    )
+                },
+                t.text_secondary,
+            );
+            ui.add_space(4.0);
+            widgets::label(ui, &trf("SHA-256: {sha}…", &[("sha", &e.sha256.get(..16).unwrap_or_default())]), t.text_secondary);
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if installing {
+                    widgets::label(ui, tr("Installing…"), t.text_secondary);
+                } else {
+                    install = widgets::button(ui, if update { tr("Update") } else { tr("Install") }, true, true).clicked();
+                }
+                cancel = widgets::button(ui, tr("Cancel"), false, true).clicked();
+            });
         });
     });
     if !open || cancel {
@@ -740,7 +762,7 @@ fn confirm_window(app: &mut FigApp, ctx: &Context, t: &Tokens) {
     }
     if install {
         // The window stays open (Installing…) until the download is in; an error leaves it open.
-        let params = json!({"id": e.id, "version": e.version, "sha256": e.sha256, "server": server, "confirm": true});
+        let params = json!({"id": e.id, "version": e.version, "sha256": e.sha256, "hosts": e.hosts, "server": server, "confirm": true});
         app.ui.plugins_manage.updating = app.ui.plugins_manage.confirm_update.then(|| e.id.clone());
         app.run_background(
             ctx,

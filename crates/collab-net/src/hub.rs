@@ -76,8 +76,9 @@ enum Kind {
     Managing { comments: bool },
     /// Using `file`'s team library through link `link` of `access` (revoking it disconnects).
     Library { file: String, access: Access, link: Option<String> },
-    /// Using the plugin directory; `publisher`: with the server's key.
-    Plugins { publisher: bool },
+    /// Using the plugin directory; `publisher`: with the server's key; `hosts`: its client reads the
+    /// hosts plugins read from the web (`message::PLUGIN_HOSTS`).
+    Plugins { publisher: bool, hosts: bool },
     /// Publishing without the key, or managing the file `owns` with its owner token; `comments`:
     /// its client reads comment links.
     Hosting { owns: Option<String>, comments: bool },
@@ -324,9 +325,9 @@ impl<B: Backend> Hub<B> {
                 ClientMsg::Ping => self.answer(conn, &ServerMsg::Pong),
                 _ => self.kick(&[conn], "only library requests are spoken on this connection"),
             },
-            Some(Kind::Plugins { publisher }) => match msg {
+            Some(Kind::Plugins { publisher, hosts }) => match msg {
                 ClientMsg::Plugins(req) => {
-                    let reply = self.backend.plugins(ip, *publisher, req);
+                    let reply = self.backend.plugins(ip, *publisher, req).for_client(*hosts);
                     self.answer(conn, &ServerMsg::Plugins(Box::new(reply)));
                 }
                 ClientMsg::Ping => self.answer(conn, &ServerMsg::Pong),
@@ -558,7 +559,9 @@ impl<B: Backend> Hub<B> {
         if publisher && let Err(why) = self.backend.manage(&o.key) {
             return refuse(&c.out, &why);
         }
-        self.take_in(conn, c, Kind::Plugins { publisher }, &ServerMsg::Plugins(Box::new(PluginReply::Ready { publisher })));
+        let hosts = message::reads_plugin_hosts(&o.client_version);
+        let ready = PluginReply::Ready { publisher }.for_client(hosts);
+        self.take_in(conn, c, Kind::Plugins { publisher, hosts }, &ServerMsg::Plugins(Box::new(ready)));
     }
 
     /// An open hosting connection: what the server says about its hosting, then publishing (when
