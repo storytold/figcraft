@@ -100,7 +100,16 @@ pub(super) fn request_render(
         // Text being composed with Motion open is evaluated too, or the letters follow the
         // keyboard while the animation stands still until they are committed.
         (None, Some(motion)) => match app.preedit_view() {
-            Some(text) => (Arc::new(figcraft_doc::anim::motion::evaluate(&text.doc, ds.page, app.ui.motion.playhead_ms)), vec![], None),
+            Some(text) => (
+                Arc::new(figcraft_doc::anim::motion::evaluate_measured(
+                    &text.doc,
+                    ds.page,
+                    app.ui.motion.playhead_ms,
+                    &figcraft_engine::cmd::animation::LaidOutText,
+                )),
+                vec![],
+                None,
+            ),
             None => (motion, vec![], None),
         },
         (None, None) => match held {

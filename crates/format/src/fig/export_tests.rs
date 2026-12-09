@@ -844,6 +844,25 @@ fn a_shader_effect_is_left_out_with_a_warning_and_the_others_kept() {
     assert_eq!(kinds, vec![shadow.label(), blur.label()], "the rest keep their order");
 }
 
+/// A tile grid placed away from its layer's corner (a boolean group's, #3423) has no field in the
+/// file: the export says so, and an upright grid at the corner says nothing.
+#[test]
+fn a_tile_grid_placed_in_its_layer_is_a_warning() {
+    use figcraft_doc::color::{ImageScaleMode, Paint, PaintKind};
+    for (placement, warns) in [([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], false), ([0.0, 1.0, -1.0, 0.0, 30.0, -12.0], true)] {
+        let mut doc = Document::new("t");
+        let page = doc.first_page().unwrap();
+        let r = doc.create(page, NodeKind::Rectangle, "R", 0.0, 0.0, 100.0, 100.0).unwrap();
+        let mut paint = Paint::image("tiles", ImageScaleMode::Tile);
+        if let PaintKind::Image(img) = &mut paint.kind {
+            img.tile_transform = placement;
+        }
+        doc.get_mut(r).unwrap().fills = vec![paint];
+        let (_, warnings) = export(&doc, None).unwrap();
+        assert_eq!(warnings.iter().any(|w| w.contains("tiled images")), warns, "{placement:?}: {warnings:?}");
+    }
+}
+
 #[test]
 fn round_trip_keeps_the_details() {
     let doc = generate(3);
