@@ -2898,9 +2898,12 @@ dependencies = [
  "getrandom 0.4.3",
  "log",
  "proptest",
+ "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "ureq",
+ "webpki-root-certs",
 ]
 
 [[package]]

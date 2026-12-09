@@ -203,6 +203,13 @@ holds API keys. A connection left with neither a key nor a model (an older, half
 is dropped when the file is read. Connections are not read from environment variables; a proxy
 environment variable is honoured by `ureq` as usual.
 
+An `https` endpoint's certificate is always verified, against the authorities live sessions trust
+([server.md](server.md#behind-a-reverse-proxy-tls)): Mozilla's roots, the operating system's
+certificate store (unless `FIGCRAFT_NO_SYSTEM_ROOTS` is set) and the PEM file `FIGCRAFT_CA_FILE`
+names. A model server behind a private or company authority works once that authority is added to
+the computer's trusted certificates or named in the variable. An unknown authority's error names
+both ways; an unreadable `FIGCRAFT_CA_FILE` fails every request rather than trusting less.
+
 ## Step limit
 
 Through an API-key connection, one request may take up to 60 model steps (each step may run
