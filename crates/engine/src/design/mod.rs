@@ -9,7 +9,6 @@
 //! only the ideas, no text or assets from it.
 
 mod audit;
-pub(crate) use audit::backdrop;
 pub mod contrast;
 mod fix;
 mod rules;

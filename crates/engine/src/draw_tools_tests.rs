@@ -284,6 +284,33 @@ fn text_on_a_path_judges_its_fills_against_the_layers_below_it() {
 }
 
 #[test]
+fn text_on_a_path_judges_what_is_drawn_along_the_path() {
+    let mut s = Session::new();
+    // A near-black square over a black circle of the same box: along the square's outline the
+    // page shows, not the circle, so the text isn't made white.
+    s.execute("shape.ellipse", &json!({"x": 100, "y": 100, "width": 200, "height": 200, "props": {"fill": "#000000"}})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 200, "height": 200, "props": {"fill": "#050505"}})).unwrap();
+    s.set_tool(crate::tools::ToolId::TextOnPath);
+    click(&mut s, 120.0, 100.0);
+    let t = editing(&s).expect("typing starts on the square's path");
+    assert!(fill_color(&s, t).is_some_and(|c| c.is_dark()), "dark text on the light page around the circle");
+}
+
+#[test]
+fn text_on_a_path_partly_over_another_layer_judges_the_whole_path() {
+    // A new shape's grey half over a black rectangle: along the other half the grey is the page's
+    // colour, so it doesn't go to the text.
+    let mut s = Session::new();
+    s.execute("shape.rectangle", &json!({"x": 400, "y": 380, "width": 300, "height": 140, "props": {"fill": "#000000"}})).unwrap();
+    let r = id(s.execute("shape.rectangle", &json!({"x": 550, "y": 400, "width": 300, "height": 100})).unwrap());
+    let shape_grey = fill_color(&s, r).unwrap();
+    s.set_tool(crate::tools::ToolId::TextOnPath);
+    click(&mut s, 800.0, 400.0);
+    let t = editing(&s).expect("typing starts on the grey shape's path");
+    assert_ne!(fill_color(&s, t), Some(shape_grey), "grey that hardly shows along part of the path stays behind");
+}
+
+#[test]
 fn text_on_a_path_left_empty_puts_the_path_back_without_an_undo_step() {
     let mut s = Session::new();
     let r = id(s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap());

@@ -79,46 +79,93 @@ fn drawn(p: &figcraft_color::Paint) -> bool {
         }
 }
 
-/// Whether text painted with the fills of `path` (the layer text goes onto) shows where `path`
-/// is. The fills that are drawn ([`drawn`]), laid bottom to top as they draw over what is directly
-/// behind `path` (the layers below it included: [`crate::design::backdrop`]), must come out
-/// [`SEEN_DIFFERENCE`] or more away from it. A gradient or image shows unless an opaque solid above
-/// it covers it. Behind not one known solid colour (a gradient, a partly covering layer), drawn
-/// fills are taken to show. Not when nothing is drawn, nor with a fill in a blend mode other than
-/// normal (its colour depends on what is behind, which this doesn't model). Text on a path takes the fills of
-/// the shape it goes onto by this test: a shape's fill is often about the colour of the page
-/// behind it (a new shape's grey on a light page), and text in it could not be seen (#3352).
+/// How many points along a path [`colours_along`] samples.
+const ALONG_SAMPLES: usize = 32;
+
+/// The share of [`colours_along`] a fill must stand out from for text in it to count as shown.
+const SHOWN_SHARE: f64 = 0.9;
+
+/// The colours drawn behind `path` (the layer text goes onto) along its first subpath, where the
+/// text runs: the page drawn without `path`, sampled at [`ALONG_SAMPLES`] points. What is behind
+/// is what the canvas draws there, whatever its shape (an ellipse, a turned layer, one that covers
+/// part of the path). Empty when it can't be drawn.
+fn colours_along(doc: &Document, path: &figcraft_doc::Node) -> Vec<figcraft_color::Color> {
+    let (Some(page), Some(geom)) = (doc.page_of(path.id), figcraft_doc::geometry::stroke_geometry(path)) else { return Vec::new() };
+    let Some(line) = figcraft_geom::measure::polylines(&geom).and_then(|l| l.into_iter().next()) else { return Vec::new() };
+    let world = doc.world_transform(path.id);
+    let points: Vec<Point> = (0..ALONG_SAMPLES).filter_map(|i| line.at((i as f64 + 0.5) / ALONG_SAMPLES as f64)).map(|(p, _)| world * p).collect();
+    if points.is_empty() || !points.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
+        return Vec::new();
+    }
+    let (x0, y0) = points.iter().fold((f64::MAX, f64::MAX), |(x, y), p| (x.min(p.x), y.min(p.y)));
+    let (x1, y1) = points.iter().fold((f64::MIN, f64::MIN), |(x, y), p| (x.max(p.x), y.max(p.y)));
+    let (x0, y0) = (x0 - 2.0, y0 - 2.0);
+    let (w, h) = (x1 + 2.0 - x0, y1 + 2.0 - y0);
+    // At most 512 pixels a side: a sample is one pixel, and a large path needs no more.
+    let scale = (512.0 / w.max(h).max(1.0)).min(1.0);
+    let view = figcraft_render::View {
+        origin: (x0, y0),
+        scale,
+        width: (w * scale).ceil().clamp(1.0, 512.0) as u32,
+        height: (h * scale).ceil().clamp(1.0, 512.0) as u32,
+    };
+    let mut without = doc.clone();
+    let Ok(n) = without.get_mut(path.id) else { return Vec::new() };
+    n.visible = false;
+    let Some(pix) = figcraft_render::render_view(&without, page, &view, &figcraft_render::Options::default()) else { return Vec::new() };
+    let rgba = figcraft_render::to_rgba8(&pix);
+    points
+        .iter()
+        .filter_map(|p| {
+            let x = (((p.x - x0) * scale) as u32).min(view.width - 1);
+            let y = (((p.y - y0) * scale) as u32).min(view.height - 1);
+            let i = ((y * view.width + x) * 4) as usize;
+            Some(figcraft_color::Color::from_rgba8(*rgba.get(i)?, *rgba.get(i + 1)?, *rgba.get(i + 2)?, 255))
+        })
+        .collect()
+}
+
+/// Whether text painted with the fills of `path` (the layer text goes onto) shows where it runs:
+/// the fills that are drawn ([`drawn`]), laid bottom to top over each colour behind the path
+/// ([`colours_along`]), come out [`SEEN_DIFFERENCE`] or more away from it at [`SHOWN_SHARE`] of
+/// the points. A gradient or image shows unless an opaque solid above it covers it. Not when
+/// nothing is drawn, nor with a fill in a blend mode other than normal (its colour depends on what
+/// is behind, which this doesn't model). When nothing behind can be drawn, drawn fills are taken
+/// to show. Text on a path takes the fills of the shape it goes onto by this test: a shape's fill
+/// is often about the colour of the page behind it (a new shape's grey on a light page), and text
+/// in it could not be seen (#3352).
 pub(crate) fn fills_show_on(doc: &Document, path: &figcraft_doc::Node) -> bool {
     use figcraft_color::BlendMode;
     let fills: Vec<_> = path.fills.iter().filter(|p| drawn(p)).collect();
     if fills.is_empty() || fills.iter().any(|p| !matches!(p.blend, BlendMode::Normal | BlendMode::PassThrough)) {
         return false;
     }
-    let Some(bg) = crate::design::backdrop(doc, path).map(|b| b.with_alpha(1.0)) else { return true };
-    let mut shown = bg;
     // A gradient or image is drawn and nothing above has covered it yet.
-    let mut uncovered = false;
-    for p in fills {
-        match p.solid_color() {
-            Some(c) => {
-                uncovered &= c.a < 1.0;
-                shown = shown.lerp(c.with_alpha(1.0), c.a);
-            }
-            None => uncovered = true,
-        }
+    let uncovered = fills.iter().fold(false, |u, p| match p.solid_color() {
+        Some(c) => u && c.a < 1.0,
+        None => true,
+    });
+    let behind = colours_along(doc, path);
+    if uncovered || behind.is_empty() {
+        return true;
     }
-    uncovered || oklab_distance(shown, bg) >= SEEN_DIFFERENCE
+    let shown = |bg: &figcraft_color::Color| {
+        let top = fills.iter().filter_map(|p| p.solid_color()).fold(*bg, |c, f| c.lerp(f.with_alpha(1.0), f.a));
+        oklab_distance(top, *bg) >= SEEN_DIFFERENCE
+    };
+    behind.iter().filter(|bg| shown(bg)).count() as f64 >= behind.len() as f64 * SHOWN_SHARE
 }
 
 /// The fill text going onto `path` (in `parent`) takes when the path's fills don't show there
-/// ([`fills_show_on`]): white over a dark colour directly behind the path, the layers below it
-/// included (None: the model's default, black); behind not one known colour, as
+/// ([`fills_show_on`]): white where most of what is drawn behind the path ([`colours_along`]) is
+/// dark (None: the model's default, black); when nothing behind can be drawn, as
 /// [`readable_text_fills`] decides for `parent`.
 pub(crate) fn readable_text_fills_over(doc: &Document, path: &figcraft_doc::Node, parent: NodeId) -> Option<Vec<figcraft_color::Paint>> {
-    match crate::design::backdrop(doc, path) {
-        Some(bg) => bg.is_dark().then(|| vec![figcraft_color::Paint::solid(figcraft_color::Color::WHITE)]),
-        None => readable_text_fills(doc, parent),
+    let behind = colours_along(doc, path);
+    if behind.is_empty() {
+        return readable_text_fills(doc, parent);
     }
+    (behind.iter().filter(|c| c.is_dark()).count() * 2 > behind.len()).then(|| vec![figcraft_color::Paint::solid(figcraft_color::Color::WHITE)])
 }
 
 /// The fill new text takes to be readable where it is drawn, in `parent`: white on a dark
