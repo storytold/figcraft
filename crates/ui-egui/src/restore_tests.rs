@@ -469,24 +469,29 @@ fn a_window_on_a_screen_of_another_scale_comes_back_at_its_place_in_pixels() {
     // The main window moves in the points of the screen it is on, and takes its size in those of
     // the one it lands on; while it isn't there yet, it is moved there again, a few times at most.
     assert_eq!(r.sent[..2], [ViewportCommand::OuterPosition(pos2(2400.0, 200.0)), ViewportCommand::InnerSize(vec2(1000.0, 700.0))]);
-    for _ in 0..10 {
+    for _ in 0..30 {
         r.frame(0.01);
     }
     let moves = r.sent.iter().filter(|c| matches!(c, ViewportCommand::OuterPosition(_))).count();
-    assert!(moves > 1 && moves <= 4, "moved again, not forever: {:?}", r.sent);
+    assert!(moves > 1 && moves <= 1 + usize::from(crate::restore::SETTLE_TRIES), "moved again, not forever: {:?}", r.sent);
     assert!(
         r.sent
             .iter()
             .all(|c| matches!(c, ViewportCommand::OuterPosition(p) if *p == pos2(2400.0, 200.0)) || matches!(c, ViewportCommand::InnerSize(_)))
     );
-    // There, it is kept as it was left (the app looks the screens up again from there).
+    // There, it is kept as it was left: at once, while the app's look-up of the screens is still
+    // the one measured at the 1x screen's scale, and after the app looks them up again from there.
     r.ppp = 2.0;
-    two_scales(&mut r, 2.0);
     r.main = Some(([1200.0, 100.0, 1000.0, 700.0], false));
-    r.frame(2.0);
-    let kept = &r.app.session.prefs.session.windows;
-    assert_eq!((kept[0].rect, kept[0].scale, kept[0].monitor), (main.rect, main.scale, main.monitor));
-    assert_eq!((kept[1].rect, kept[1].scale, kept[1].monitor), (other.rect, other.scale, other.monitor));
+    for refreshed in [false, true] {
+        if refreshed {
+            two_scales(&mut r, 2.0);
+        }
+        r.frame(2.0);
+        let kept = &r.app.session.prefs.session.windows;
+        assert_eq!((kept[0].rect, kept[0].scale, kept[0].monitor), (main.rect, main.scale, main.monitor), "looked up again: {refreshed}");
+        assert_eq!((kept[1].rect, kept[1].scale, kept[1].monitor), (other.rect, other.scale, other.monitor), "looked up again: {refreshed}");
+    }
 
     // A session kept before scales were: as saved, in the main window's points.
     let mut old = prefs.clone();
@@ -500,6 +505,14 @@ fn a_window_on_a_screen_of_another_scale_comes_back_at_its_place_in_pixels() {
     r = r.up();
     let list = r.windows();
     assert_eq!((&list[1]["rect"], &list[1]["scale"], &list[1]["files"]), (&json!([1500.0, 300.0, 900.0, 600.0]), &Value::Null, &json!(["B"])));
+    // A frame that doesn't say where the window is gives it no scale.
+    let mut r = next_run(&old);
+    two_scales(&mut r, 1.0);
+    r.app.run("session.restore", json!({}));
+    r = r.up();
+    r.frame(2.0);
+    let kept: Vec<_> = r.app.session.prefs.session.windows.iter().map(|w| (w.rect, w.scale)).collect();
+    assert_eq!(kept, old.session.windows.iter().map(|w| (w.rect, w.scale)).collect::<Vec<_>>(), "kept as it was");
 
     // The 2x screen is gone: the window moves onto the one there is, at that screen's scale.
     let mut r = next_run(&prefs);
@@ -513,6 +526,52 @@ fn a_window_on_a_screen_of_another_scale_comes_back_at_its_place_in_pixels() {
     assert_eq!(list[1]["scale"], json!(1.0));
     assert!(x >= 0.0 && y >= 0.0 && x + w <= 1920.0 && y + h <= 1080.0, "on the screen there is: {:?}", list[1]);
     assert!(w >= 1700.0 && h >= 1000.0, "as large as it was, as far as it fits: {:?}", list[1]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_window_left_maximized_on_a_screen_of_another_scale_reaches_that_screen_before_it_maximizes() {
+    let (dir, s, paths) = open_files("scales-maximized", &["A", "B"]);
+    // Both windows were left maximized on the 2x screen, over their places there.
+    let mut prefs = s.prefs.clone();
+    let on_2x = |rect: [f32; 4], path: &str| SavedWindow {
+        rect: Some(rect),
+        monitor: Some([960.0, 0.0, 1920.0, 1080.0]),
+        scale: Some(2.0),
+        maximized: true,
+        tabs: vec![tab(path)],
+        ..SavedWindow::default()
+    };
+    prefs.session = SavedSession { windows: vec![on_2x([1200.0, 100.0, 1000.0, 700.0], &paths[0]), on_2x([1500.0, 300.0, 900.0, 600.0], &paths[1])] };
+    // The app starts maximized on the 1x screen.
+    let mut r = next_run(&prefs);
+    two_scales(&mut r, 1.0);
+    r.main = Some(([0.0, 0.0, 1920.0, 1040.0], true));
+    r.app.run("session.restore", json!({}));
+    r.frame(0.01);
+    r.frame(0.01);
+    // It leaves that state and moves to its screen; it doesn't maximize where it is.
+    assert_eq!(r.told[..3], ["Maximized", "OuterPosition", "InnerSize"]);
+    assert_eq!(r.told.iter().filter(|c| *c == "Maximized").count(), 1, "{:?}", r.told);
+    assert_eq!(r.sent[0], ViewportCommand::OuterPosition(pos2(2400.0, 200.0)));
+    // The other window opens unmaximized at its place, to maximize once there; both are kept
+    // maximized meanwhile.
+    let other = &r.app.windows.list[0].geo;
+    assert!(!other.maximized && other.left_maximized());
+    assert_eq!(r.windows()[1]["maximized"], json!(true));
+    assert!(r.app.session.prefs.session.windows.iter().all(|w| w.maximized));
+    // The system takes the main window out of its state and to its screen: then it maximizes.
+    r.main = Some(([0.0, 0.0, 1920.0, 1040.0], true));
+    r.frame(0.01);
+    r.told.clear();
+    r.ppp = 2.0;
+    r.main = Some(([1200.0, 100.0, 1000.0, 700.0], false));
+    r.frame(0.01);
+    assert_eq!(r.told, ["Maximized"]);
+    r.main = Some(([960.0, 0.0, 1920.0, 1040.0], true));
+    r.frame(2.0);
+    let kept = &r.app.session.prefs.session.windows[0];
+    assert_eq!((kept.maximized, kept.rect, kept.scale), (true, Some([1200.0, 100.0, 1000.0, 700.0]), Some(2.0)), "over its place there");
     let _ = std::fs::remove_dir_all(dir);
 }
 

@@ -19,8 +19,9 @@ const HOLD: f32 = 120.0;
 const WRITE_EVERY: f64 = 1.0;
 const SETTLED_AFTER: f64 = 1.0;
 
-/// How many frames at most a restored window is moved again onto its place in pixels ([`Geometry::settle`]).
-const SETTLE_TRIES: u8 = 3;
+/// How many frames at most a restored window is moved again onto its place in pixels
+/// ([`Geometry::settle`]).
+pub(crate) const SETTLE_TRIES: u8 = 8;
 
 /// Where a window is: its outer position and inner size while it is neither maximized nor full
 /// screen (in the points of the screen it is on), and those states.
@@ -33,9 +34,19 @@ pub struct Geometry {
     /// The pixels a point `pos` and `size` are in (the screen's scale times the interface's size);
     /// `None`: not known (they are taken as the main window's points).
     pub scale: Option<f32>,
-    /// A restored window's place in pixels, `[x, y, width, height]`, while it isn't there yet,
-    /// and how many more frames it is moved there.
-    pub(crate) settle: Option<([f32; 4], u8)>,
+    /// A restored window on its way to its place ([`Geometry::settle`]).
+    pub(crate) settle: Option<Settle>,
+}
+
+/// A restored window's place in pixels, `[x, y, width, height]`, while it isn't there yet; how
+/// many more frames it is moved there; and the states it takes once there (it travels without
+/// them, so it reaches its own screen first).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Settle {
+    px: [f32; 4],
+    tries: u8,
+    maximized: bool,
+    fullscreen: bool,
 }
 
 impl Default for Geometry {
@@ -49,24 +60,47 @@ fn times(r: [f32; 4], k: f32) -> [f32; 4] {
     r.map(|n| n * k)
 }
 
+/// A pixels-a-point that is one.
+fn scale_ok(n: &f32) -> bool {
+    n.is_finite() && *n > 0.0
+}
+
 impl Geometry {
-    /// Follow the window drawing now. A minimized window says nothing about where it is.
+    /// Follow the window drawing now. A minimized window says nothing about where it is; nor does
+    /// a frame without the window's rectangles, which leaves its place and scale as they were.
     pub(crate) fn track(&mut self, ctx: &Context) {
         ctx.input(|i| {
             let v = i.viewport();
             self.maximized = v.maximized.unwrap_or(self.maximized);
             self.fullscreen = v.fullscreen.unwrap_or(self.fullscreen);
-            if v.minimized == Some(true) || self.maximized || self.fullscreen {
+            if v.minimized == Some(true) || self.maximized || self.fullscreen || (v.outer_rect.is_none() && v.inner_rect.is_none()) {
                 return;
+            }
+            let ppp = Some(i.pixels_per_point).filter(scale_ok);
+            // What isn't measured now keeps its place in pixels, in the points measured now.
+            if let (Some(was), Some(now)) = (self.scale, ppp) {
+                let k = was / now;
+                self.pos = self.pos.map(|p| Pos2::new(p.x * k, p.y * k));
+                self.size *= k;
             }
             self.pos = v.outer_rect.map(|r| r.min).or(self.pos);
             self.size = v.inner_rect.map_or(self.size, |r| r.size());
-            self.scale = Some(i.pixels_per_point).filter(|p| p.is_finite() && *p > 0.0).or(self.scale);
+            self.scale = ppp.or(self.scale);
         });
     }
 
     fn rect(&self) -> Option<[f32; 4]> {
         self.pos.map(|p| [p.x, p.y, self.size.x, self.size.y])
+    }
+
+    /// Maximized, or to be once it is at its place.
+    pub(crate) fn left_maximized(&self) -> bool {
+        self.maximized || self.settle.is_some_and(|s| s.maximized)
+    }
+
+    /// Full screen, or to be once it is at its place.
+    pub(crate) fn left_fullscreen(&self) -> bool {
+        self.fullscreen || self.settle.is_some_and(|s| s.fullscreen)
     }
 
     /// The screen showing most of the window, in the window's points (`monitors`: the screens in
@@ -83,61 +117,87 @@ impl Geometry {
     }
 
     /// As saved, fitted to the screens there are now: one saved with its screen's scale is placed
-    /// in pixels and opens in the points of the screen it lands on; one saved without, in the main
-    /// window's points (`monitors`).
+    /// in pixels and opens in the points of the screen it lands on, neither maximized nor full
+    /// screen until it is there ([`Geometry::settle`]); one saved without, in the main window's
+    /// points (`monitors`).
     fn of(saved: &SavedWindow, monitors: &[[f32; 4]], screens: &[Screen]) -> Self {
-        let (rect, scale) = match (saved.rect, saved.scale) {
-            (Some(r), Some(s)) if !screens.is_empty() => {
-                let (r, t) = place_on(r, saved.monitor, s, screens);
-                (Some(r), Some(t))
-            }
-            (r, s) => (r.map(|r| place(r, saved.monitor, monitors)), s),
-        };
-        let settles = saved.scale.is_some() && !screens.is_empty() && !saved.maximized && !saved.fullscreen;
+        if let (Some(r), Some(s)) = (saved.rect, saved.scale)
+            && !screens.is_empty()
+        {
+            let (r, t) = place_on(r, saved.monitor, s, screens);
+            return Self {
+                pos: Some(Pos2::new(r[0], r[1])),
+                size: Vec2::new(r[2], r[3]),
+                maximized: false,
+                fullscreen: false,
+                scale: Some(t),
+                settle: Some(Settle { px: times(r, t), tries: SETTLE_TRIES, maximized: saved.maximized, fullscreen: saved.fullscreen }),
+            };
+        }
+        let rect = saved.rect.map(|r| place(r, saved.monitor, monitors));
         Self {
             pos: rect.map(|r| Pos2::new(r[0], r[1])),
             size: rect.map_or(Self::default().size, |r| Vec2::new(r[2], r[3])),
             maximized: saved.maximized,
             fullscreen: saved.fullscreen,
-            scale,
-            settle: rect.zip(scale).filter(|_| settles).map(|(r, t)| (times(r, t), SETTLE_TRIES)),
+            scale: saved.scale,
+            settle: None,
         }
     }
 
     /// A restored window that isn't at its place in pixels yet (the system put it there at another
     /// screen's scale than the one it landed on) is moved there again, in the points it has now:
-    /// for a few frames at most, and not once it is maximized, full screen or grabbed.
+    /// for a few frames at most, and not once it is grabbed (while it is still maximized or full
+    /// screen from before, it waits). Then (or when the system doesn't say where it is) it takes
+    /// the state it was left in.
     pub(crate) fn settle(&mut self, ctx: &Context) {
-        let Some((want, tries)) = self.settle.take() else { return };
+        let Some(mut s) = self.settle.take() else { return };
         let (ppp, outer, inner, held) = ctx.input(|i| (i.pixels_per_point, i.viewport().outer_rect, i.viewport().inner_rect, i.pointer.any_down()));
-        let (Some(outer), Some(inner)) = (outer, inner) else { return };
-        if tries == 0 || held || self.maximized || self.fullscreen || !(ppp.is_finite() && ppp > 0.0) {
+        if s.tries > 0 && !held && (self.maximized || self.fullscreen) {
+            s.tries -= 1;
+            self.settle = Some(s);
+            ctx.request_repaint();
             return;
         }
-        // Within a pixel or two: the system rounds.
-        let near = |a: f32, b: f32| (a - b).abs() <= 2.0;
-        let (at, size) = (outer.min * ppp, inner.size() * ppp);
-        let moved = near(at.x, want[0]) && near(at.y, want[1]);
-        let sized = near(size.x, want[2]) && near(size.y, want[3]);
-        if moved && sized {
-            return;
+        if let (Some(outer), Some(inner)) = (outer, inner)
+            && s.tries > 0
+            && !held
+            && scale_ok(&ppp)
+        {
+            // Within a pixel or two: the system rounds.
+            let near = |a: f32, b: f32| (a - b).abs() <= 2.0;
+            let (at, size) = (outer.min * ppp, inner.size() * ppp);
+            let moved = near(at.x, s.px[0]) && near(at.y, s.px[1]);
+            let sized = near(size.x, s.px[2]) && near(size.y, s.px[3]);
+            if !(moved && sized) {
+                if !moved {
+                    ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(s.px[0] / ppp, s.px[1] / ppp)));
+                }
+                if !sized {
+                    ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(s.px[2] / ppp, s.px[3] / ppp)));
+                }
+                s.tries -= 1;
+                self.settle = Some(s);
+                ctx.request_repaint();
+                return;
+            }
         }
-        if !moved {
-            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(want[0] / ppp, want[1] / ppp)));
+        if s.maximized && !self.maximized {
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+            self.maximized = true;
         }
-        if !sized {
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(want[2] / ppp, want[3] / ppp)));
+        if s.fullscreen && !self.fullscreen {
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+            self.fullscreen = true;
         }
-        self.settle = Some((want, tries - 1));
-        ctx.request_repaint();
     }
 
     pub(crate) fn json(&self, monitors: &[[f32; 4]], screens: &[Screen]) -> Value {
         json!({
             "rect": self.rect(),
             "scale": self.scale,
-            "maximized": self.maximized,
-            "fullscreen": self.fullscreen,
+            "maximized": self.left_maximized(),
+            "fullscreen": self.left_fullscreen(),
             "monitor": self.monitor(monitors, screens),
         })
     }
@@ -151,17 +211,31 @@ pub struct Screen {
     pub ppp: f32,
 }
 
-/// The screens `monitors` (in the main window's points, at `main` pixels a point) in pixels, each
-/// with its own scale of `scales` (in the same order) times the interface's size `zoom`; one whose
-/// scale isn't known takes the main window's.
-pub fn screens(monitors: &[[f32; 4]], scales: &[f32], main: f32, zoom: f32) -> Vec<Screen> {
-    let ok = |n: &f32| n.is_finite() && *n > 0.0;
-    if !ok(&main) {
+/// The screens at `px` (`[x, y, width, height]` in pixels), each with its own scale of `scales`
+/// (in the same order) times the interface's size `zoom`; one whose scale isn't known takes the
+/// main window's pixels a point, `main`.
+pub fn screens(px: &[[f32; 4]], scales: &[f32], main: f32, zoom: f32) -> Vec<Screen> {
+    if !scale_ok(&main) {
         return Vec::new();
     }
-    let zoom = Some(zoom).filter(ok).unwrap_or(1.0);
-    let scale = |i: usize| scales.get(i).map(|s| s * zoom).filter(ok).unwrap_or(main);
-    monitors.iter().enumerate().map(|(i, m)| Screen { px: times(*m, main), ppp: scale(i) }).collect()
+    let zoom = Some(zoom).filter(scale_ok).unwrap_or(1.0);
+    let scale = |i: usize| scales.get(i).map(|s| s * zoom).filter(scale_ok).unwrap_or(main);
+    px.iter().enumerate().map(|(i, m)| Screen { px: *m, ppp: scale(i) }).collect()
+}
+
+/// The app's look-up of the screens (in the main window's points) and the same in pixels.
+pub(crate) type Measured = (Vec<[f32; 4]>, Vec<[f32; 4]>);
+
+/// `monitors` (the app's look-up, in the main window's points) in pixels, kept from the frame a new
+/// list came in: the app looks the screens up in that frame, at the main window's scale then
+/// (`main`), and a list kept from an earlier look-up keeps the pixels it was measured in though
+/// the main window's scale has changed since.
+pub(crate) fn measure(kept: &mut Option<Measured>, monitors: &[[f32; 4]], main: f32) -> Vec<[f32; 4]> {
+    if kept.as_ref().is_none_or(|(list, _)| list != monitors) {
+        let px = if scale_ok(&main) { monitors.iter().map(|m| times(*m, main)).collect() } else { Vec::new() };
+        *kept = Some((monitors.to_vec(), px));
+    }
+    kept.as_ref().map(|(_, px)| px.clone()).unwrap_or_default()
 }
 
 /// Where a window saved at `rect` on screen `monitor`, both in the points of its screen then (at
@@ -261,8 +335,8 @@ pub(crate) fn snapshot(app: &FigApp) -> SavedSession {
         tabs.truncate(figcraft_engine::restore::MAX_TABS);
         SavedWindow {
             rect: geo.rect(),
-            maximized: geo.maximized,
-            fullscreen: geo.fullscreen,
+            maximized: geo.left_maximized(),
+            fullscreen: geo.left_fullscreen(),
             monitor: geo.monitor(&app.monitors, &app.restore.screens),
             scale: geo.scale.filter(|_| geo.rect().is_some()),
             front: waiting_front.or_else(|| tabs.iter().position(|t| Some(t) == front.as_ref())).filter(|i| *i < tabs.len()).unwrap_or(0),
@@ -344,6 +418,8 @@ pub struct Restore {
     /// The screens there are, in pixels with their scales, as the main window's frame last saw
     /// them ([`screens`]).
     pub(crate) screens: Vec<Screen>,
+    /// The app's last look-up of the screens and the same in pixels ([`measure`]).
+    measured: Option<Measured>,
 }
 
 impl FigApp {
@@ -377,7 +453,8 @@ impl FigApp {
 /// The main window's frame begins: put the windows `session.restore` opened the tabs of where
 /// they were, and restored online files that arrived since into theirs.
 pub(crate) fn begin(app: &mut FigApp, ctx: &Context) {
-    app.restore.screens = screens(&app.monitors, &app.monitor_scales, ctx.pixels_per_point(), ctx.zoom_factor());
+    let px = measure(&mut app.restore.measured, &app.monitors, ctx.pixels_per_point());
+    app.restore.screens = screens(&px, &app.monitor_scales, ctx.pixels_per_point(), ctx.zoom_factor());
     app.windows.main.settle(ctx);
     if let Some((placed, missing)) = app.session.restore.placing.take() {
         apply(app, ctx, placed);
@@ -452,7 +529,9 @@ fn apply(app: &mut FigApp, ctx: &Context, placed: Vec<Placed>) {
             let (root, now) = (ViewportId::ROOT, app.windows.main);
             let send = |cmd| ctx.send_viewport_cmd_to(root, cmd);
             // A window is placed while it is neither maximized nor full screen: it leaves a
-            // state first and enters one last, and one it stays in keeps the place under it.
+            // state first and enters one last, and one it stays in keeps the place under it. One
+            // saved with its screen's scale enters its state once it is on that screen
+            // ([`Geometry::settle`]).
             if now.fullscreen && !geo.fullscreen {
                 send(ViewportCommand::Fullscreen(false));
             }
@@ -464,8 +543,7 @@ fn apply(app: &mut FigApp, ctx: &Context, placed: Vec<Placed>) {
                 // It moves in the points of the screen it is on now, and takes its size in those
                 // of the screen it lands on.
                 let now = ctx.pixels_per_point();
-                let ok = |n: &f32| n.is_finite() && *n > 0.0;
-                let pos = geo.scale.filter(ok).filter(|_| ok(&now)).map_or(pos, |s| pos * (s / now));
+                let pos = geo.scale.filter(scale_ok).filter(|_| scale_ok(&now)).map_or(pos, |s| pos * (s / now));
                 send(ViewportCommand::OuterPosition(pos));
                 send(ViewportCommand::InnerSize(geo.size));
             }
