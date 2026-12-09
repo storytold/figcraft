@@ -1307,7 +1307,8 @@ fn native_board_connectors(msg: &Kv, json: &mut Value, warnings: &mut Vec<String
         let Some(id) = node.get("guid").and_then(origin) else { continue };
         let parent = node.get("parentIndex").and_then(|p| p.get("guid")).and_then(origin);
         let Some(to_page) = parent.and_then(|p| page_transform(&records, &p)) else { continue };
-        let end = |key: &str| -> Option<Value> {
+        let kept = kept_by_figcraft(node);
+        let end = |key: &str, side_key: &str| -> Option<Value> {
             let e = node.get(key)?;
             let Some(target) = e.get("endpointNodeID").and_then(origin) else {
                 let p = e.get("position")?;
@@ -1329,6 +1330,10 @@ fn native_board_connectors(msg: &Kv, json: &mut Value, warnings: &mut Vec<String
                 && let Some((x, y)) = r.get("x").and_then(Kv::f64).zip(r.get("y").and_then(Kv::f64))
             {
                 out["at"] = serde_json::json!([x, y]);
+                // The side it leaves by, which FigCraft keeps for an end placed by hand.
+                if let Some(side) = kept.get(side_key).and_then(Value::as_str).filter(|s| figcraft_doc::Side::from_id(s).is_some()) {
+                    out["side"] = Value::String(side.to_ascii_lowercase());
+                }
             }
             Some(out)
         };
@@ -1337,8 +1342,12 @@ fn native_board_connectors(msg: &Kv, json: &mut Value, warnings: &mut Vec<String
             Some("CURVED") => "curved",
             _ => "straight",
         };
-        if let Some((from, to)) = end("connectorStart").zip(end("connectorEnd")) {
+        if let Some((from, to)) = end("connectorStart", "fromSide").zip(end("connectorEnd", "toSide")) {
             let mut board = serde_json::json!({"type": "connector", "from": from, "to": to, "routing": routing});
+            if let Some(reversed) = kept.get("reversedCaps").filter(|r| r.as_array().is_some_and(|r| r.len() == 2 && r.iter().all(Value::is_boolean)))
+            {
+                board["reversedCaps"] = reversed.clone();
+            }
             let points = control_points(node, to_page);
             if !points.is_empty() {
                 // The shared mapper routes a curve afresh; the board connector keeps its saved middle.
@@ -1390,6 +1399,30 @@ fn native_board_connectors(msg: &Kv, json: &mut Value, warnings: &mut Vec<String
         attached += 1;
     });
     attached
+}
+
+/// The plugin id and key under which a connector written by FigCraft keeps what the format has no
+/// field for: `reversedCaps` (`[start, end]`, which of its triangle caps are reversed) and
+/// `fromSide` / `toSide` (the side an end placed on its layer by hand leaves by).
+pub(crate) const CONNECTOR_STASH: (&str, &str) = ("figcraft", "connector");
+/// Longest such plugin data read.
+const MAX_CONNECTOR_STASH: usize = 1024;
+
+/// What connector record `node` keeps for FigCraft ([`CONNECTOR_STASH`]); an empty object when
+/// nothing, or nothing readable.
+fn kept_by_figcraft(node: &Kv) -> Value {
+    let entry = node
+        .get("pluginData")
+        .map(Kv::list)
+        .unwrap_or_default()
+        .iter()
+        .find(|p| p.get("pluginID").and_then(Kv::str) == Some(CONNECTOR_STASH.0) && p.get("key").and_then(Kv::str) == Some(CONNECTOR_STASH.1));
+    entry
+        .and_then(|p| p.get("value").and_then(Kv::str))
+        .filter(|v| v.len() <= MAX_CONNECTOR_STASH)
+        .and_then(|v| serde_json::from_str::<Value>(v).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}))
 }
 
 /// Connector record `node`'s saved control points (`connectorControlPoints`, in its parent's

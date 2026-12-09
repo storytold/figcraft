@@ -170,6 +170,73 @@ fn connectors_round_trip_through_a_jam() {
     assert_eq!(text.fills.iter().find_map(Paint::solid_color).map(|c| c.to_rgba8()), ink, "the label keeps its colour");
 }
 
+/// Every cap a board connector takes comes back at each end, the reversed triangle included
+/// (the format has none: FigCraft keeps it), and gives no warning.
+#[test]
+fn every_connector_cap_round_trips_through_a_jam() {
+    use figcraft_doc::StrokeCap as Cap;
+    let caps = [Cap::None, Cap::Round, Cap::Square, Cap::LineArrow, Cap::TriangleArrow, Cap::ReversedTriangle, Cap::CircleFilled, Cap::DiamondFilled];
+    let mut doc = connector_board();
+    let page = doc.first_page().unwrap();
+    let a = named(&doc, "A").id;
+    for (i, cap) in caps.iter().enumerate() {
+        let line =
+            NodeKind::Vector { network: figcraft_doc::VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0)], false).into() };
+        let id = doc.create(page, line, &format!("Cap {i}"), 0.0, 0.0, 10.0, 0.0).unwrap();
+        let n = doc.node_mut(id).unwrap();
+        n.stroke.cap_start = *cap;
+        n.stroke.cap_end = caps[(i + 3) % caps.len()];
+        let to = figcraft_doc::End::Point { x: 600.0, y: 100.0 * i as f64 };
+        let from = figcraft_doc::End::Node { node: a, side: figcraft_doc::Side::Auto, at: None };
+        n.board =
+            Some(BoardItem::Connector(figcraft_doc::Connector { from, to, routing: figcraft_doc::Routing::Straight, path: None, branch: false }));
+    }
+    let (bytes, warnings) = super::export_jam(&doc, None).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let (back, _) = super::import(&bytes, "Synthetic board").unwrap();
+    for (i, cap) in caps.iter().enumerate() {
+        let n = named(&back, &format!("Cap {i}"));
+        assert!(matches!(n.board, Some(BoardItem::Connector(_))), "{i}: {:?}", n.board);
+        assert_eq!((n.stroke.cap_start, n.stroke.cap_end), (*cap, caps[(i + 3) % caps.len()]), "{i}");
+    }
+}
+
+/// An end placed on its layer by hand keeps the side it leaves by as well as its place, so a curve
+/// or an elbow leaving a placed end runs the same way after the file is opened again.
+#[test]
+fn a_placed_end_keeps_the_side_it_leaves_by() {
+    use figcraft_doc::{Connector, End, Routing, Side};
+    let mut doc = connector_board();
+    let (a, b) = (named(&doc, "A").id, named(&doc, "B").id);
+    for (name, routing) in [("Curve", Routing::Curved), ("Elbow", Routing::Elbow)] {
+        let id = named(&doc, name).id;
+        let from = End::Node { node: a, side: Side::Bottom, at: Some([0.75, 1.0]) };
+        let to = End::Node { node: b, side: Side::Top, at: Some([0.25, 0.0]) };
+        doc.node_mut(id).unwrap().board = Some(BoardItem::Connector(Connector { from, to, routing, path: None, branch: false }));
+    }
+    let (bytes, warnings) = super::export_jam(&doc, None).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let (back, _) = super::import(&bytes, "Synthetic board").unwrap();
+    for name in ["Curve", "Elbow"] {
+        let (Some(BoardItem::Connector(was)), Some(BoardItem::Connector(now))) = (&named(&doc, name).board, &named(&back, name).board) else {
+            panic!("{name}")
+        };
+        let ends = |d: &Document, c: &Connector| {
+            [&c.from, &c.to].map(|e| match e {
+                End::Node { node, side, at } => (d.node(*node).unwrap().name.clone(), *side, *at),
+                End::Point { .. } => panic!("{name}: a free end"),
+            })
+        };
+        assert_eq!(ends(&back, now), ends(&doc, was), "{name}");
+        // Routed from those ends, it runs as it did: down out of A, into B from above.
+        let route = |d: &Document, c: &Connector| {
+            let end = |e| crate::rest::connector_path::route_end(d, e).unwrap();
+            figcraft_doc::route_along(end(&c.from), end(&c.to), c.routing, c.path.as_ref()).unwrap()
+        };
+        assert_eq!(route(&back, now), route(&doc, was), "{name}");
+    }
+}
+
 /// A curve's or a straight line's label goes to the middle of the line drawn along its kept path.
 #[test]
 fn a_label_sits_on_the_reshaped_line() {

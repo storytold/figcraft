@@ -3,12 +3,15 @@
 //! by the side it leaves from as its `magnet`, or where it was put on the layer) or a free point in
 //! the connector's parent's space; the line style; the start and end caps; the stroke's paints,
 //! weight and dashes; a path reshaped by hand as `connectorControlPoints`; and its label as the
-//! record's text, so the label's own layer isn't written.
+//! record's text, so the label's own layer isn't written. What the format has no word for (a
+//! reversed triangle cap, the side an end placed by hand leaves by) is kept as plugin data that
+//! FigCraft's import reads back.
 
 use figcraft_doc::geom::{Affine, Point};
-use figcraft_doc::{BoardItem, Connector, ConnectorPath, End, Node, NodeKind, RouteEnd, Routing, Side};
+use figcraft_doc::{BoardItem, Connector, ConnectorPath, End, Node, NodeKind, RouteEnd, Routing, Side, StrokeCap};
 
-use super::{Exporter, Fields, Kv, arr, cap_name, e, o, xy};
+use super::{Exporter, Fields, Kv, arr, cap_name, e, o, s, xy};
+use crate::fig::map::CONNECTOR_STASH;
 use crate::rest::connector_path::{Control, route_end};
 
 /// The fields of a connector's own record a vector layer has but a connector doesn't (it has no
@@ -81,8 +84,28 @@ impl<'d> Exporter<'d> {
         let ends = route_end(doc, &c.from).zip(route_end(doc, &c.to));
         f.extend([("type", e("CONNECTOR")), ("name", Kv::Str(n.name.clone()))]);
         let mut own = Fields::new();
-        self.common(n, parent, &mut own);
+        // A reversed triangle is written as the format's triangle and kept for FigCraft below, so
+        // it isn't lost (and needs no warning).
+        let reversed = [n.stroke.cap_start, n.stroke.cap_end].map(|cap| cap == StrokeCap::ReversedTriangle);
+        if reversed.contains(&true) {
+            let mut shown = n.clone();
+            for cap in [&mut shown.stroke.cap_start, &mut shown.stroke.cap_end] {
+                if *cap == StrokeCap::ReversedTriangle {
+                    *cap = StrokeCap::TriangleArrow;
+                }
+            }
+            self.common(&shown, parent, &mut own);
+        } else {
+            self.common(n, parent, &mut own);
+        }
         f.extend(own.into_iter().filter(|(k, _)| !NOT_ON_A_CONNECTOR.contains(k)));
+        if let Some(kept) = kept_for_figcraft(c, reversed) {
+            let entry = o(vec![("pluginID", s(CONNECTOR_STASH.0)), ("value", s(&kept)), ("key", s(CONNECTOR_STASH.1))]);
+            match f.iter_mut().find(|(k, _)| *k == "pluginData") {
+                Some((_, Kv::Array(list))) => list.push(entry),
+                _ => f.push(("pluginData", arr(vec![entry]))),
+            }
+        }
         let attached = ends.map(|(a, b)| figcraft_doc::attach_points(a, b));
         for (key, end, i) in [("connectorStart", &c.from, 0), ("connectorEnd", &c.to, 1)] {
             let route = ends.map(|(a, b)| if i == 0 { a } else { b });
@@ -150,6 +173,25 @@ impl<'d> Exporter<'d> {
         }
         Some(o(v))
     }
+}
+
+/// What connector `c` has that the format can't say, as plugin data for FigCraft
+/// ([`CONNECTOR_STASH`]): which caps (start, end) are reversed triangles (`reversed`), and the side
+/// an end placed on its layer by hand leaves by (the format's magnet is the side's middle, so such
+/// an end is written without one). `None` when there's nothing to keep.
+fn kept_for_figcraft(c: &Connector, reversed: [bool; 2]) -> Option<String> {
+    let mut kept = serde_json::Map::new();
+    if reversed.contains(&true) {
+        kept.insert("reversedCaps".into(), serde_json::json!(reversed));
+    }
+    for (key, end) in [("fromSide", &c.from), ("toSide", &c.to)] {
+        if let End::Node { side, at: Some(_), .. } = end
+            && *side != Side::Auto
+        {
+            kept.insert(key.into(), serde_json::to_value(side).ok()?);
+        }
+    }
+    (!kept.is_empty()).then(|| serde_json::Value::Object(kept).to_string())
 }
 
 /// The control points of connector `c` reshaped by hand, on the page, between ends `from` and

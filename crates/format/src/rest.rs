@@ -859,7 +859,8 @@ impl<'a> Ctx<'a> {
     /// on the layer, as fractions of its box) or a page point `{x, y}`; `routing` is straight,
     /// elbow or curved; `branch: true` makes one joining two layers a mind map's branch, from the
     /// parent to the child. One whose ends don't resolve is ignored with a warning (it stays a vector).
-    /// `controlPoints` keep a path reshaped by hand ([`connector_path`]).
+    /// `controlPoints` keep a path reshaped by hand ([`connector_path`]); `reversedCaps`
+    /// (`[start, end]`) turns a triangle cap into a reversed one.
     /// A label's `connector` is the REST id of a connector beside it; labels resolve after every
     /// connector, and one whose connector isn't one is ignored with a warning. A stamp sits on the
     /// sticky or shape it is in, or else on the topmost layer beside it under its middle, as one
@@ -891,6 +892,17 @@ impl<'a> Ctx<'a> {
             let item = ends.map(|(from, to)| figcraft_doc::BoardItem::Connector(figcraft_doc::Connector { from, to, routing, path: None, branch }));
             let attached = item.is_some();
             self.set_board(id, item);
+            // A triangle cap the file keeps as reversed (written as a triangle, the format's nearest).
+            if attached
+                && let [Some(start), Some(end)] = [0, 1].map(|i| b.get("reversedCaps").and_then(|r| r.get(i)).and_then(Value::as_bool))
+                && let Some(n) = self.doc.node_mut(id)
+            {
+                for (reversed, cap) in [(start, &mut n.stroke.cap_start), (end, &mut n.stroke.cap_end)] {
+                    if reversed && *cap == figcraft_doc::StrokeCap::TriangleArrow {
+                        *cap = figcraft_doc::StrokeCap::ReversedTriangle;
+                    }
+                }
+            }
             if attached
                 && let Some(points) = connector_path::controls(b)
                 && connector_path::apply(&mut self.doc, id, &points)
