@@ -417,3 +417,57 @@ fn live_page_deletion_is_undone_only_where_it_was_deleted() {
     room.check();
     assert!(room.server.document().pages.contains(&two), "back for everyone");
 }
+
+/// Deleting the page shown leaves neither the page it changed nor the one it was made on: the
+/// step belongs to the page shown right after it, and other pages leave it alone. Deletes `two`
+/// while it shows and returns the page shown after it and the unrelated one.
+fn delete_the_page_shown(s: &mut Session, one: NodeId, two: NodeId, three: NodeId) -> (NodeId, NodeId) {
+    select(s, two);
+    ex(s, "page.delete", json!({"id": two}));
+    let landed = s.page().unwrap();
+    assert!(landed == one || landed == three, "a neighbour shows");
+    (landed, if landed == one { three } else { one })
+}
+
+#[test]
+fn deleting_the_page_shown_is_undone_only_on_the_page_shown_after_it() {
+    let (mut s, one, two) = two_pages();
+    let three = id_of(&ex(&mut s, "page.add", json!({"name": "Three"})));
+    select(&mut s, two);
+    rect(&mut s, 0.0);
+    s.ds_mut().unwrap().history.undo.clear();
+    let (landed, other) = delete_the_page_shown(&mut s, one, two, three);
+    select(&mut s, other);
+    let r = ex(&mut s, "edit.undo", json!({}));
+    assert_eq!((r["undone"].clone(), id_of(&r["elsewhere"])), (json!(false), landed), "not from an unrelated page");
+    assert!(!s.doc().unwrap().pages.contains(&two));
+    select(&mut s, landed);
+    assert_eq!(ex(&mut s, "edit.undo", json!({}))["undone"], true);
+    assert!(s.doc().unwrap().pages.contains(&two));
+}
+
+/// The same in a live session: undo on an unrelated page leaves the deleted page deleted for
+/// everyone; undo on the page shown after the deletion brings it back.
+#[test]
+fn live_deleting_the_page_shown_is_undone_only_on_the_page_shown_after_it() {
+    let (mut s, one, two) = two_pages();
+    select(&mut s, two);
+    rect(&mut s, 0.0);
+    let three = id_of(&ex(&mut s, "page.add", json!({"name": "Three"})));
+    select(&mut s, one);
+    let mut room = Room::new(s.doc().unwrap().clone(), 2, 11);
+    let (landed, other) = delete_the_page_shown(room.s(0), one, two, three);
+    room.settle();
+    let p = room.s(0);
+    select(p, other);
+    let r = ex(p, "edit.undo", json!({}));
+    assert_eq!((r["undone"].clone(), id_of(&r["elsewhere"])), (json!(false), landed), "not from an unrelated page");
+    room.settle();
+    assert!(!room.server.document().pages.contains(&two));
+    let p = room.s(0);
+    select(p, landed);
+    assert_eq!(ex(p, "edit.undo", json!({}))["undone"], true);
+    room.settle();
+    room.check();
+    assert!(room.server.document().pages.contains(&two), "back for everyone");
+}

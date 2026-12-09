@@ -286,19 +286,20 @@ impl Client {
         steps.iter().map(|s| s.pages(doc)).collect()
     }
 
-    /// For each undo step (`redo`: redo step), oldest first, the page it belongs to when none of
-    /// its [`history_pages`](Self::history_pages) is left: the page shown when it was made
-    /// ([`note_step_page`](Self::note_step_page)); `None` for one that changed no layer.
-    pub fn history_fallback_pages(&self, redo: bool) -> Vec<Option<NodeId>> {
+    /// For each undo step (`redo`: redo step), oldest first, the pages it belongs to, the first of
+    /// them that is left, when none of its [`history_pages`](Self::history_pages) is: those
+    /// shown when it was made and right after it ([`note_step_pages`](Self::note_step_pages));
+    /// none for one that changed no layer.
+    pub fn history_fallback_pages(&self, redo: bool) -> Vec<Vec<NodeId>> {
         let steps = if redo { &self.redo } else { &self.undo };
-        steps.iter().map(Step::fallback_page).collect()
+        steps.iter().map(|s| s.fallback_pages().to_vec()).collect()
     }
 
-    /// The user's last edit, if it became an undo step that has no page yet, was made with `page`
-    /// shown.
-    pub fn note_step_page(&mut self, page: NodeId) {
-        if let Some(step) = self.undo.last_mut().filter(|s| s.origin.is_none()) {
-            step.origin = Some(page);
+    /// The user's last edit, if it became an undo step that has no pages yet, was made with
+    /// `made_on` shown and left `landed_on` shown.
+    pub fn note_step_pages(&mut self, made_on: NodeId, landed_on: NodeId) {
+        if let Some(step) = self.undo.last_mut().filter(|s| s.origin.is_empty()) {
+            step.origin = vec![made_on, landed_on];
         }
     }
 

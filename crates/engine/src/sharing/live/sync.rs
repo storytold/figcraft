@@ -115,10 +115,12 @@ impl Session {
     }
 
     /// Your last edit of document `uid` in its live session, when it became an undo step, was
-    /// made with `page` shown: the step's page once the pages it changed are gone (#3421).
+    /// made with `page` shown; the document's page now is the one shown right after it. The
+    /// first of them left is the step's page once the pages it changed are gone (#3421).
     pub(crate) fn live_note_step_page(&mut self, uid: u64, page: NodeId) {
+        let landed = self.docs.iter().find(|d| d.uid == uid).map_or(page, |d| d.page);
         if let Some(client) = self.live.doc_mut(uid).and_then(|l| l.client.as_mut()) {
-            client.note_step_page(page);
+            client.note_step_pages(page, landed);
         }
     }
 
@@ -132,13 +134,14 @@ impl Session {
         let doc = &ds.doc;
         let open = |p: &NodeId| doc.pages.contains(p) && !doc.is_divider(*p);
         // As for a file of your own (`Footprint::owners`): the pages it changed layers on, else
-        // (a deleted page) the page it was made on, else every page.
+        // (a deleted page) the page it was made on, else the one shown right after it, else
+        // every page.
         let owners = |i: usize| {
             let on: Vec<NodeId> = pages[i].iter().copied().filter(open).collect();
             if !on.is_empty() {
                 return Some(on);
             }
-            fallback.get(i).copied().flatten().filter(open).map(|p| vec![p])
+            fallback.get(i)?.iter().copied().find(open).map(|p| vec![p])
         };
         Some(pick_for_page(pages.len(), ds.page, owners, |i, j| client.history_independent(!back, i, j)))
     }

@@ -673,7 +673,8 @@ whatever FigCraft's settings say, as above.
   that changed layers on that page, on its own when steps on other pages came after it (those
   stay). What a step changes in the file besides its layers (an image placed on a page) is part
   of that page's step; a step whose pages are gone (a page deleted from the pages list, the
-  opening page too) belongs to the page shown when it was made; a step that only changed the
+  opening page too) belongs to the page shown when it was made, or, when that was the page
+  deleted, to the page shown right after it; a step that only changed the
   file (a style, a variable, a setting, the page it opens on) belongs to every page. A step that changed styles, variables or settings goes back
   only after the later steps. With nothing to take back they return
   `{undone: false, elsewhere: {id, name, after}}` (`redone` for redo): the page the file's next

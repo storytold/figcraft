@@ -34,11 +34,15 @@ pub struct Footprint {
     /// The page shown when it was made: the step's page when none of the pages it changed is
     /// left (deleting a page from the pages list).
     pub made_on: NodeId,
+    /// The page shown right after it: the step's page when the one it was made on is gone too
+    /// (deleting the page shown moves to a neighbour).
+    pub landed_on: NodeId,
 }
 
 impl Footprint {
-    /// What turned `before` into `after`, made with `made_on` shown.
-    pub fn of(before: &Document, after: &Document, made_on: NodeId) -> Footprint {
+    /// What turned `before` into `after`, made with `made_on` shown and leaving `landed_on`
+    /// shown.
+    pub fn of(before: &Document, after: &Document, made_on: NodeId, landed_on: NodeId) -> Footprint {
         let nodes = after.changed_ids(before, usize::MAX).unwrap_or_default();
         let pages: BTreeSet<NodeId> = nodes.iter().filter_map(|id| after.page_of(*id).or_else(|| before.page_of(*id))).collect();
         let is_page = |id: &NodeId| after.node(*id).or_else(|| before.node(*id)).is_some_and(|n| n.is_page());
@@ -51,14 +55,15 @@ impl Footprint {
             // Images are stored by content hash: the keys say what is there.
             images: !before.images.keys().eq(after.images.keys()),
             made_on,
+            landed_on,
         }
     }
 
     /// The pages in `doc` the step belongs to: those it changed layers on that open there (what
     /// it changed in the file besides is part of that edit, as an image placed on a page);
-    /// with none of those left, the page it was made on. `None`, every page: it only changed the
-    /// file (a style, a variable, a setting, the page it opens on), or the page it was made on is
-    /// gone too.
+    /// with none of those left, the page it was made on, else the page shown right after it.
+    /// `None`, every page: it only changed the file (a style, a variable, a setting, the page it
+    /// opens on), or none of those pages is left.
     pub fn owners(&self, doc: &Document) -> Option<Vec<NodeId>> {
         // Adding or deleting a page (the opening one too, which moves the opening page) isn't
         // such a setting: the page list changed.
@@ -71,7 +76,8 @@ impl Footprint {
             return Some(on);
         }
         let page_edit = !self.nodes.is_empty() || self.order || self.images;
-        (page_edit && open(&self.made_on)).then(|| vec![self.made_on])
+        let fallback = [self.made_on, self.landed_on].into_iter().find(open);
+        fallback.filter(|_| page_edit).map(|p| vec![p])
     }
 
     /// Whether the step belongs to `page` in `doc` (see [`owners`](Self::owners)).
@@ -459,7 +465,7 @@ impl DocState {
 
     /// Push a snapshot undo step: the document was `before` (shown with `selection` on `page`).
     pub(crate) fn push_undo(&mut self, label: &str, before: Arc<Document>, selection: Vec<NodeId>, page: NodeId) {
-        let footprint = Arc::new(Footprint::of(&before, &self.doc, page));
+        let footprint = Arc::new(Footprint::of(&before, &self.doc, page, self.page));
         self.history.undo.push(HistoryEntry { label: label.to_string(), doc: before, selection, page, footprint });
         if self.history.undo.len() > self.history.limit.max(1) {
             self.history.undo.remove(0);
