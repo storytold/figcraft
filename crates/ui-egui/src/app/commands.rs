@@ -426,6 +426,9 @@ impl FigApp {
         updates_ui::tick(self, ctx);
         crate::plugins_ui::check_updates(self, ctx);
         crate::assets_panel::refresh_libraries(self, ctx);
+        // The timer music follows a pause, stop or 0:00 that arrived while the window is hidden;
+        // it asks to be woken when the soonest timer runs out.
+        crate::timer_music::sync(self, ctx);
         self.logic_ticked = true;
     }
 }

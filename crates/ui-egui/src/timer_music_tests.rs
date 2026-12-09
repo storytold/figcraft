@@ -64,6 +64,29 @@ fn the_music_starts_and_stops_with_the_timer() {
     assert_eq!(*log.borrow(), ["play", "volume", "stop", "play", "stop"]);
 }
 
+/// A hidden window draws no frames, only the logic-only tick: a pause from someone else in the
+/// live session, or the countdown running out, still silences the music there.
+#[test]
+fn a_hidden_window_follows_a_remote_pause_and_the_timer_running_out() {
+    use figcraft_doc::BoardTimer;
+    let (mut u, log) = with_speaker(true);
+    let ctx = u.ctx.clone();
+    let now = figcraft_engine::cmd::facilitate::now_ms();
+    // Started by someone else: the timer arrives in the document, not through a command.
+    u.app.session.doc_mut().unwrap().timer = Some(BoardTimer::Running { ends: now + 60_000 });
+    u.app.background_tick(&ctx);
+    assert_eq!(*log.borrow(), ["play"]);
+    u.app.session.doc_mut().unwrap().timer = Some(BoardTimer::Paused { left: 30_000 });
+    u.app.background_tick(&ctx);
+    assert_eq!(*log.borrow(), ["play", "stop"], "a remote pause");
+    u.app.session.doc_mut().unwrap().timer = Some(BoardTimer::Running { ends: now + 60_000 });
+    u.app.background_tick(&ctx);
+    // Its end time has passed by the next tick (as if the window was woken at 0:00).
+    u.app.session.doc_mut().unwrap().timer = Some(BoardTimer::Running { ends: now.saturating_sub(1) });
+    u.app.background_tick(&ctx);
+    assert_eq!(*log.borrow(), ["play", "stop", "play", "stop"], "run out");
+}
+
 #[test]
 fn muted_or_without_sound_output_nothing_plays() {
     let (mut u, log) = with_speaker(true);

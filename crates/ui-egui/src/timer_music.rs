@@ -46,29 +46,25 @@ impl TimerMusicUi {
 
 /// Start, change or stop the music for this frame: it plays while a timer counts down on any open
 /// board and your settings let it be heard. Wakes the app when the soonest timer runs out, so the
-/// music stops then even while nothing else draws.
+/// music stops then even while nothing else draws (the wake runs the logic-only tick of a hidden
+/// window too). Runs from that tick and after every UI pass.
 pub fn sync(app: &mut FigApp, ctx: &egui::Context) {
     let now = figcraft_engine::cmd::facilitate::now_ms();
     let left = figcraft_engine::timer_music::running_left(app.session.docs.iter().map(|d| d.doc.as_ref()), now);
     let settings = app.session.prefs.timer_music;
-    let Some(cue) = app.timer_music.player.step(left.is_some() && app.services.sound(), &settings) else {
-        if let Some(left) = left.filter(|_| app.timer_music.player.playing()) {
-            ctx.request_repaint_after(std::time::Duration::from_millis(left.saturating_add(5)));
-        }
-        return;
-    };
-    match cue {
-        Cue::Play { track, volume } => {
+    match app.timer_music.player.step(left.is_some() && app.services.sound(), &settings) {
+        Some(Cue::Play { track, volume }) => {
             let pcm = app.timer_music.loop_of(track);
             if !app.services.loop_play(pcm, RATE, volume) {
                 app.timer_music.player.refused();
             }
         }
-        Cue::Volume(volume) => app.services.loop_volume(volume),
-        Cue::Stop => app.services.loop_stop(),
+        Some(Cue::Volume(volume)) => app.services.loop_volume(volume),
+        Some(Cue::Stop) => app.services.loop_stop(),
+        None => {}
     }
-    if let Some(left) = left {
-        ctx.request_repaint_after(std::time::Duration::from_millis(left.saturating_add(5)));
+    if let Some(left) = left.filter(|_| app.timer_music.player.playing()) {
+        crate::repaint_in(ctx, (left as f64 + 5.0) / 1000.0);
     }
 }
 
