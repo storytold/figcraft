@@ -194,6 +194,15 @@ fn text_on_a_shape_as_light_as_the_page_can_be_seen() {
     assert!(ink.contrast(background) >= 3.0, "the text stands out from the page: {ink:?} on {background:?}");
     crate::textedit::insert(&mut s, "Along").unwrap();
     crate::textedit::end(&mut s).unwrap();
+    // Where the glyphs lay out (CI has no fonts), they show on the page along the path.
+    let n = s.doc().unwrap().node(t).unwrap().clone();
+    if figcraft_text::layout_node(&n).is_some_and(|(l, _)| !l.glyphs.is_empty()) {
+        let view = figcraft_render::View { origin: (90.0, 70.0), scale: 1.0, width: 220, height: 50 };
+        let pix = figcraft_render::render_view(s.doc().unwrap(), page, &view, &Default::default()).unwrap();
+        let bg = [background.r, background.g, background.b].map(|c| (c * 255.0).round() as i32);
+        let inked = figcraft_render::to_rgba8(&pix).chunks(4).filter(|p| (0..3).any(|i| (i32::from(p[i]) - bg[i]).abs() > 96)).count();
+        assert!(inked > 0, "the typed text is drawn where the rectangle's top edge was");
+    }
     // The same grey inside a dark frame reads, and goes to the text.
     let f = id(s.execute("frame.create", &json!({"x": 400, "y": 0, "width": 300, "height": 300, "props": {"fill": "#1E1E1E"}})).unwrap());
     let r = id(s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 200, "height": 100, "parent": f})).unwrap());
@@ -209,6 +218,31 @@ fn text_on_a_shape_as_light_as_the_page_can_be_seen() {
     let r = id(s.execute("shape.rectangle", &json!({"x": 100, "y": 400, "width": 200, "height": 100})).unwrap());
     s.execute("text.onPath", &json!({"ids": [text, r]})).unwrap();
     assert_eq!(fill_color(&s, text), own, "the text keeps a fill it can be read in");
+}
+
+#[test]
+fn text_on_a_path_judges_the_fills_as_they_draw() {
+    // Text put with the tool on a rectangle at (100, y) filled with `fills`, typed and finished.
+    let on_rect = |s: &mut Session, y: f64, fills: Value| {
+        let r = id(s.execute("shape.rectangle", &json!({"x": 100, "y": y, "width": 200, "height": 50})).unwrap());
+        s.execute("node.set", &json!({"id": r, "fills": fills})).unwrap();
+        let paints = s.doc().unwrap().node(r).unwrap().fills.clone();
+        s.set_tool(crate::tools::ToolId::TextOnPath);
+        click(s, 150.0, y);
+        let t = editing(s).expect("typing starts on the path");
+        crate::textedit::insert(s, "Along").unwrap();
+        crate::textedit::end(s).unwrap();
+        (paints, s.doc().unwrap().node(t).unwrap().fills.clone())
+    };
+    let mut s = Session::new();
+    // A red that a see-through fill above doesn't hide still shows: the stack goes to the text.
+    let (paints, text) = on_rect(&mut s, 100.0, json!(["#FF0000", {"type": "solid", "color": "#FFFFFF", "opacity": 0}]));
+    assert_eq!(text, paints, "a red under a see-through fill goes to the text");
+    // A gradient at no opacity isn't drawn: the text gets the usual fill instead.
+    let (paints, text) = on_rect(&mut s, 300.0, json!([{"type": "linearGradient", "stops": ["#FF0000", "#0000FF"], "opacity": 0}]));
+    assert!(matches!(paints.as_slice(), [p] if p.solid_color().is_none() && p.opacity == 0.0), "a gradient at no opacity: {paints:?}");
+    assert_ne!(text, paints, "a fill that isn't drawn doesn't go to the text");
+    assert!(text.iter().any(|f| f.visible && f.opacity > 0.0), "the text has a fill that is drawn");
 }
 
 #[test]

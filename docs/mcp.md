@@ -1800,8 +1800,9 @@ click or drag across regions with `pointer` to merge, add `alt` to remove; `shap
   and the other selected layer) puts a text layer on a vector's or shape's path: the text takes the
   path layer's place, transform and box, and the path layer is removed (`edit.undo` brings it back).
   The text also takes the path layer's effects when it has any, and its fills when text in them
-  shows where it goes (the top visible fill is at least 0.15 away in OKLab from the solid colour
-  of the frame or page behind; a gradient or image fill counts as showing), each with its style
+  shows where it goes (its visible fills, laid bottom to top over the solid colour of the frame or
+  page behind, come out at least 0.15 away from it in OKLab; a fill at no opacity is skipped, a
+  gradient or image fill drawn at some opacity counts as showing), each with its style
   and variable bindings; otherwise the text keeps its own.
   The baseline follows the path from `start` (0..1 of its length); the text's horizontal alignment
   places it there (left starts, centre centres, right ends at it); `flip` runs it on the other side
