@@ -285,7 +285,16 @@ fn form_setup(module: Vec<u8>) -> (Harness, NodeId) {
     let w = id(&ex(&mut s, "widget.insert", json!({"plugin": "org.test.form", "x": 40, "y": 40})));
     ex(&mut s, "node.reparent", json!({"ids": [w], "parent": a}));
     // A fixed size, so each field has an area to click on even where no font lays its text out.
-    let fields: Vec<NodeId> = s.doc().unwrap().node(w).unwrap().children.iter().copied().filter(|c| figcraft_engine::widgets::field_of(s.doc().unwrap(), *c).is_some()).collect();
+    let fields: Vec<NodeId> = s
+        .doc()
+        .unwrap()
+        .node(w)
+        .unwrap()
+        .children
+        .iter()
+        .copied()
+        .filter(|c| figcraft_engine::widgets::field_of(s.doc().unwrap(), *c).is_some())
+        .collect();
     for field in fields {
         ex(&mut s, "node.set", json!({"id": field, "props": {"textAutoResize": "none", "width": 160, "height": 20}}));
     }
