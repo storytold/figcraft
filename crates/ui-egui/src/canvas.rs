@@ -104,6 +104,9 @@ pub struct CanvasState {
     /// The share of the canvas no render covered last frame: the page background showed there.
     pub uncovered: f32,
     dragging: bool,
+    /// A press on the layer's resize handles while its image fill's crop handles show is held: the
+    /// tool resizes the layer with Cmd/Ctrl, cropping it, and the colour picker stays open (#3347).
+    crop_resize: bool,
     space_pan: bool,
     /// Space held while layers are being moved: they keep their parent (it doesn't pan).
     space_keep: bool,
@@ -215,6 +218,7 @@ impl Default for CanvasState {
             refine_latency_ms: None,
             uncovered: 0.0,
             dragging: false,
+            crop_resize: false,
             space_pan: false,
             space_keep: false,
             middle_pan: None,
@@ -488,9 +492,11 @@ fn pointer_event(app: &FigApp, kind: PointerKind, pos: Pos2, m: &egui::Modifiers
         sy: f64::from(pos.y),
         shift: m.shift,
         alt: m.alt,
-        // Crop mode: resizing the layer crops it, as Cmd/Ctrl-resizing does (not while its points
-        // are being edited, where Cmd/Ctrl bends a segment).
-        cmd: m.command || (app.ui.crop.is_some() && app.session.ds().is_ok_and(|d| d.vector_edit.is_none())),
+        // Crop mode, or a resize of the layer under a Crop image fill open in the colour picker
+        // (#3347): resizing the layer crops it, as Cmd/Ctrl-resizing does (not while its points
+        // are being edited, where Cmd/Ctrl bends a segment). Other presses with the picker open
+        // keep the modifiers held.
+        cmd: m.command || ((app.ui.crop.is_some() || app.canvas.crop_resize) && app.session.ds().is_ok_and(|d| d.vector_edit.is_none())),
         ctrl: m.ctrl,
         space: app.canvas.space_keep,
         zoom,

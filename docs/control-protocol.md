@@ -541,22 +541,35 @@ on, a copy that can't be written refuses the quit with an error and leaves the f
 ### Session restore
 
 The desktop app keeps its windows and tabs with the preferences as they change and opens them
-again at the next start (see [ui-parity.md](ui-parity.md)); `figcraft --fresh` starts without
-them. `ui.inspect` reports it as `session`:
+again at the next start (see [ui-parity.md](ui-parity.md)); `figcraft --fresh`, or holding
+Shift as the app starts (Windows, macOS, X11), starts without them. `ui.inspect` reports it as `session`:
 
 - `saved`: the session kept now, `{windows: [{rect, maximized, fullscreen, monitor, tabs: [{path}
   | {server, file}, page, view: [cx, cy, zoom]], front, leftTab, rightTab, leftCollapsed,
   panelWidths}]}`, the main window first. Tabs are saved files and your online files (their
   server and id, never a token); documents never saved aren't in it.
 - `startOnHome`: the preference that starts on the Home screen instead (`pref.startOnHome {on?}`).
-- `offered`: this run started without the last run's session (that preference, `--fresh`, or the
+- `offered`: this run started without the last run's session (that preference, `--fresh`, Shift held at start, or the
   last run never got through restoring), and `session.restore` brings it back.
 - `joining`: restored online files still on their way from their servers.
+- `unreachable`: open tabs of restored online files whose server couldn't be reached.
 - `monitors`: the screens the app knows, `[[x, y, width, height]]`.
 
 `engine.execute {command: "session.restore", params: {session?}}` restores the session on offer
-(else the one kept), or the saved session given: it returns `{windows, opened, joining, missing}`
-and the windows are placed at the main window's next frame (`window.list` shows them).
+(else the one kept), or the saved session given: it returns `{windows, opened, joining,
+unreachable, missing}` and the windows are placed at the main window's next frame (`window.list`
+shows them). `unreachable` names the online files whose join was refused at once; one whose
+server fails the join later becomes such a tab too.
+
+An online file whose server can't be reached (it is down, or the computer is offline) still comes
+back as a tab in its saved place: an empty document named after the file that can't be edited,
+whose canvas says why, with Try again. `engine.execute {command: "session.retry", params:
+{index?}}` (the tab in front by default) joins it again from its record on this computer, never
+with a token kept anywhere else, and returns `{session, status}`; when the file arrives it takes
+the tab's place, on the page and at the view it was left at. When the server still can't be
+reached, the tab stays and says why. Closing the tab forgets it and calls off a retry on its way.
+Saved files that are gone are different: they are skipped and named in `missing`, as are online
+files no longer recorded on this computer or removed from their server.
 
 ## Example session (shell)
 

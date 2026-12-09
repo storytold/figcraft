@@ -10,6 +10,9 @@
 //! Adapted from TextureCraft's `apps/texturecraft/src/xwayland_pen.rs` (storytold/texturecraft, itself
 //! from PhotoCraft's `tablet.rs` and `linux_libs.rs`; MIT OR Apache-2.0), with the X socket read
 //! through the standard library. See the repository's NOTICE.
+//!
+//! The same connection answers whether Shift is held as the app starts on X11
+//! ([`x11_shift_held`], `crate::start_shift`).
 
 use std::io::{Read as _, Write as _};
 use std::os::unix::net::UnixStream;
@@ -18,6 +21,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use x11rb_protocol::connect::Connect;
+use x11rb_protocol::protocol::xproto::Setup;
 use x11rb_protocol::xauth::{Family, get_auth};
 
 /// Set (and not `0`) to keep native Wayland with a pen attached
@@ -121,27 +125,77 @@ fn connect_local_x_server(display_number: u16) -> Option<UnixStream> {
 }
 
 /// Send the connection setup and read the reply: accepted, with the screen `DISPLAY` names.
-fn exchange_x11_setup(mut socket: UnixStream, mut setup: Connect, request: &[u8], screen: usize) -> bool {
+fn exchange_x11_setup(mut socket: UnixStream, setup: Connect, request: &[u8], screen: usize) -> bool {
+    read_x11_setup(&mut socket, setup, request).is_some_and(|reply| screen < reply.roots.len())
+}
+
+/// Send the connection setup and read the reply, within [`X11_SETUP_TIMEOUT`]: the server's setup
+/// when it accepted the client.
+fn read_x11_setup(socket: &mut UnixStream, mut setup: Connect, request: &[u8]) -> Option<Setup> {
     let start = Instant::now();
     if socket.set_write_timeout(Some(X11_SETUP_TIMEOUT)).is_err() || socket.write_all(request).is_err() {
-        return false;
+        return None;
     }
     while !setup.buffer().is_empty() {
         let remaining = X11_SETUP_TIMEOUT.saturating_sub(start.elapsed());
         if remaining.is_zero() || socket.set_read_timeout(Some(remaining)).is_err() {
-            return false;
+            return None;
         }
-        let Ok(received) = socket.read(setup.buffer()) else {
-            return false;
-        };
-        if received == 0 {
-            return false;
-        }
+        let received = socket.read(setup.buffer()).ok().filter(|&n| n > 0)?;
         if setup.advance(received) {
             break;
         }
     }
-    setup.into_setup().is_ok_and(|reply| screen < reply.roots.len())
+    setup.into_setup().ok()
+}
+
+/// How long asking an X server whether Shift is held may hold up the start
+const SHIFT_QUERY_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Is Shift held on the X server `display` names, as its pointer's modifier state on the screen's
+/// root window says (`QueryPointer`)? `None` when the server can't be asked or doesn't answer in
+/// time; the question runs on its own thread for that, as [`x_server_accepts`] does.
+pub fn x11_shift_held(display: &str) -> Option<bool> {
+    let (display_number, screen) = local_display(display)?;
+    let (sender, receiver) = mpsc::channel();
+    let spawned = std::thread::Builder::new().name("x11-shift".into()).spawn(move || {
+        let held = connect_local_x_server(display_number).and_then(|mut socket| {
+            let (name, data) = get_auth(Family::LOCAL, &auth_hostname(), display_number).ok().flatten().unwrap_or_default();
+            let (setup, request) = Connect::with_authorization(name, data);
+            let root = read_x11_setup(&mut socket, setup, &request)?.roots.get(screen)?.root;
+            query_shift(&mut socket, root)
+        });
+        // The receiver is gone when the start stopped waiting: nothing to tell.
+        let _ = sender.send(held);
+    });
+    if let Err(e) = spawned {
+        log::warn!("shift at start: can't start the thread: {e}");
+        return None;
+    }
+    receiver.recv_timeout(SHIFT_QUERY_TIMEOUT).unwrap_or_else(|e| {
+        log::info!("shift at start: the X server gave no answer: {e}");
+        None
+    })
+}
+
+/// Ask a set-up X connection for the pointer's state on `root`: is Shift among its modifiers?
+fn query_shift(socket: &mut UnixStream, root: u32) -> Option<bool> {
+    use x11rb_protocol::protocol::xproto::{KeyButMask, QueryPointerReply, QueryPointerRequest};
+    use x11rb_protocol::x11_utils::TryParse as _;
+
+    /// An X reply's fixed size; `QueryPointer`'s has nothing after it.
+    const REPLY_BYTES: usize = 32;
+    let (pieces, _) = QueryPointerRequest { window: root }.serialize();
+    socket.set_read_timeout(Some(SHIFT_QUERY_TIMEOUT)).ok()?;
+    socket.write_all(&pieces.concat()).ok()?;
+    let mut reply = [0u8; REPLY_BYTES];
+    socket.read_exact(&mut reply).ok()?;
+    // An error (0) instead of the reply (1): no answer. No events were asked for, so none come first.
+    if reply[0] != 1 {
+        return None;
+    }
+    let (reply, _) = QueryPointerReply::try_parse(&reply).ok()?;
+    Some(reply.mask.contains(KeyButMask::SHIFT))
 }
 
 /// Is a pen among the input devices `/proc/bus/input/devices` lists? A pen's `B: KEY=` bitmap has
@@ -310,6 +364,67 @@ mod tests {
         server.join().map_err(|_| std::io::Error::other("the fake X server panicked"))??;
         assert!(!x_server_accepts(&format!(":{}", display + 1000)), "no X server on that display");
         assert!(!x_server_accepts("remote:0"), "only a local display is probed");
+        Ok(())
+    }
+
+    /// A `QueryPointer` reply as the server sends it: x11rb-protocol serializes its fields only
+    /// (28 bytes), and the wire reply is padded to an X reply's 32.
+    fn query_pointer_reply(mask: x11rb_protocol::protocol::xproto::KeyButMask) -> Vec<u8> {
+        use x11rb_protocol::protocol::xproto::QueryPointerReply;
+        use x11rb_protocol::x11_utils::Serialize as _;
+
+        const REPLY_BYTES: usize = 32;
+        let mut reply = QueryPointerReply { same_screen: true, sequence: 1, mask, ..Default::default() }.serialize().to_vec();
+        reply.resize(REPLY_BYTES.max(reply.len()), 0);
+        reply
+    }
+
+    #[test]
+    fn shift_is_read_from_the_pointers_modifier_state() -> std::io::Result<()> {
+        use x11rb_protocol::protocol::xproto::KeyButMask;
+
+        let reply = query_pointer_reply;
+        assert_eq!(reply(KeyButMask::SHIFT).len(), 32, "a full wire reply");
+        let mut error = reply(KeyButMask::SHIFT);
+        error[0] = 0;
+        // (what the server answers, Shift held)
+        for (answer, held) in [
+            (reply(KeyButMask::SHIFT | KeyButMask::BUTTON1), Some(true)),
+            (reply(KeyButMask::CONTROL), Some(false)),
+            (error, None),
+            (Vec::new(), None),
+        ] {
+            let (mut client, mut server) = UnixStream::pair()?;
+            server.write_all(&answer)?;
+            server.shutdown(std::net::Shutdown::Write)?;
+            assert_eq!(query_shift(&mut client, 0x100), held);
+            drop(client);
+            let mut request = Vec::new();
+            server.read_to_end(&mut request)?;
+            assert_eq!(request.first(), Some(&38), "a QueryPointer request");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_shift_query_reaches_an_x_server_on_the_display_socket() -> std::io::Result<()> {
+        use std::os::linux::net::SocketAddrExt as _;
+        use std::os::unix::net::{SocketAddr, UnixListener};
+        use x11rb_protocol::protocol::xproto::KeyButMask;
+
+        // Away from the displays the pen probe's test binds and asks (4000 to 5999).
+        let display = 7000 + u16::try_from(std::process::id() % 1000).unwrap_or(0);
+        let listener = UnixListener::bind_addr(&SocketAddr::from_abstract_name(format!("/tmp/.X11-unix/X{display}"))?)?;
+        let server = std::thread::spawn(move || -> std::io::Result<()> {
+            let (mut client, _) = listener.accept()?;
+            client.write_all(&accepted_setup())?;
+            client.write_all(&query_pointer_reply(KeyButMask::SHIFT))?;
+            std::io::copy(&mut client, &mut std::io::sink()).map(drop)
+        });
+        assert_eq!(x11_shift_held(&format!(":{display}")), Some(true));
+        server.join().map_err(|_| std::io::Error::other("the fake X server panicked"))??;
+        assert_eq!(x11_shift_held(&format!(":{}", display + 1000)), None, "no X server on that display");
+        assert_eq!(x11_shift_held("remote:0"), None, "only a local display is asked");
         Ok(())
     }
 
