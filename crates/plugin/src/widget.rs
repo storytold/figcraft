@@ -309,6 +309,7 @@ impl WidgetRender {
             return Err("widget: the root must be a frame".into());
         }
         w.root.check(0, &mut Budget { nodes: 0, image_bytes: 0 }).map_err(|e| format!("widget: {e}"))?;
+        check_shared_fields(&w.root).map_err(|e| format!("widget: {e}"))?;
         check_menu(&mut w.menu).map_err(|e| format!("widget: {e}"))?;
         Ok(w)
     }
@@ -327,6 +328,24 @@ impl WidgetRender {
     pub fn uses_api_10(&self) -> bool {
         self.root.any(&|n| n.options.is_set())
     }
+}
+
+/// Layers showing the same field take the same values: they must share its `maxLength` and
+/// `singleLine` (each may have its own placeholder).
+fn check_shared_fields(root: &WidgetNode) -> Result<(), String> {
+    let mut seen: std::collections::BTreeMap<&str, (Option<usize>, bool)> = std::collections::BTreeMap::new();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        stack.extend(n.children.iter());
+        if n.field.is_empty() {
+            continue;
+        }
+        let limits = (n.options.max_length, n.options.single_line);
+        if *seen.entry(n.field.as_str()).or_insert(limits) != limits {
+            return Err(format!("the layers of field `{}` have different `maxLength` or `singleLine`", n.field));
+        }
+    }
+    Ok(())
 }
 
 /// Check and normalise a property menu: at most [`MAX_MENU`] items with distinct names and short

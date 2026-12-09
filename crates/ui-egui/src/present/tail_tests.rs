@@ -229,6 +229,98 @@ fn a_widget_without_its_plugin_says_so_and_stays() {
     assert!(toast(&u).is_some_and(|t| t.contains("no plugin")), "{:?}", toast(&u));
 }
 
+/// A widget plugin (API 10) with a field: one line of at most 5 characters with a placeholder.
+/// Inserted or clicked it draws the field empty; an edit draws nothing (the value stays).
+fn field_module() -> Vec<u8> {
+    let look = json!({"root": {"type": "frame", "name": "Form", "layout": "vertical", "padding": 10, "fill": "#FFFFFF", "children": [
+        {"type": "text", "name": "Name", "field": "name", "text": "", "placeholder": "Your name", "maxLength": 5, "singleLine": true, "size": 14, "width": 160}]}})
+    .to_string();
+    // A field edit when the input holds `"fie` (the event's field), read as one little-endian i32.
+    let wat = format!(
+        r#"(module
+          (import "figcraft" "reply_read" (func $reply_read (param i32 i32) (result i32)))
+          (import "figcraft" "widget_render" (func $render (param i32 i32) (result i32)))
+          (memory (export "memory") 2)
+          (data (i32.const 1000) "{}")
+          (func (export "figcraft_run") (param $n i32) (result i32) (local $i i32)
+            (drop (call $reply_read (i32.const 20000) (local.get $n)))
+            (block $done (loop $scan
+              (br_if $done (i32.gt_s (i32.add (local.get $i) (i32.const 4)) (local.get $n)))
+              (if (i32.eq (i32.load (i32.add (i32.const 20000) (local.get $i))) (i32.const 0x65696622))
+                (then (return (i32.const 0))))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br $scan)))
+            (drop (call $render (i32.const 1000) (i32.const {})))
+            (i32.const 0)))"#,
+        look.replace('"', "\\\""),
+        look.len()
+    );
+    wat::parse_str(&wat).unwrap()
+}
+
+/// Screen A (presented) holding the form widget; the widget and its field.
+fn field_setup() -> (Harness, NodeId, NodeId) {
+    let mut s = Session::new();
+    let manifest = json!({"id": "org.test.form", "name": "Form", "version": "1.0.0", "main": "w.wasm", "api": 10, "widget": true, "permissions": {"access": "read"}});
+    ex(&mut s, "plugin.import", json!({"manifest": manifest, "wasm": base64::engine::general_purpose::STANDARD.encode(field_module())}));
+    let a = frame(&mut s, "A", 0.0);
+    let w = id(&ex(&mut s, "widget.insert", json!({"plugin": "org.test.form", "x": 40, "y": 40})));
+    ex(&mut s, "node.reparent", json!({"ids": [w], "parent": a}));
+    let field = s.doc().unwrap().node(w).unwrap().children[0];
+    // A fixed size, so the field has an area to click on even where no font lays its text out.
+    ex(&mut s, "node.set", json!({"id": field, "props": {"textAutoResize": "none", "width": 160, "height": 20}}));
+    let mut u = Harness::new(s);
+    u.run("proto.present", json!({"start": a}));
+    u.frames(2, Vec::new);
+    (u, w, field)
+}
+
+fn key(key: egui::Key) -> Vec<Event> {
+    let k = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+    vec![k(true), k(false)]
+}
+
+/// The value field `field` of the presented copy holds (empty while its placeholder shows), and
+/// what it shows.
+fn typed(u: &Harness, field: NodeId) -> (String, String) {
+    let doc = u.app.ui.present.as_ref().unwrap().doc.as_ref().unwrap();
+    let shown = doc.node(field).unwrap().kind.text().unwrap().characters.clone();
+    (figcraft_engine::widgets::field_value(doc, field).unwrap(), shown)
+}
+
+#[test]
+fn a_widget_field_takes_typing_in_the_presented_prototype_within_its_settings() {
+    let (mut u, w, field) = field_setup();
+    let undo = u.app.session.ds().unwrap().history.undo.len();
+    assert_eq!(typed(&u, field), (String::new(), "Your name".into()), "the placeholder shows in the prototype");
+    // A click on the field opens a box over it with the keyboard: typing and pasting stop at five
+    // characters, and a pasted line break is a space.
+    let at = on_screen(&u, field).center();
+    click(&mut u, at);
+    assert!(crate::a11y::field_focused(&u.ctx), "the field takes the keyboard");
+    u.frame(vec![Event::Text("ab".into())]);
+    u.frame(vec![Event::Paste("c\nd".into())]);
+    u.frame(vec![Event::Text("zz".into())]);
+    // Enter ends a single-line field: the value reaches the widget on the prototype's copy.
+    u.frame(key(egui::Key::Enter));
+    u.frames(2, Vec::new);
+    assert_eq!(typed(&u, field), ("abc d".into(), "abc d".into()));
+    assert_eq!(state(u.app.ui.present.as_ref().unwrap().doc.as_ref().unwrap(), w), r#"{"name":"abc d"}"#);
+    assert!(u.app.ui.present.is_some(), "Enter didn't end the presentation");
+    // The file, its history and the canvas keep theirs.
+    assert_eq!(state(u.app.session.doc().unwrap(), w), "");
+    assert_eq!(u.app.session.ds().unwrap().history.undo.len(), undo);
+    assert_eq!(toast(&u), None, "no error");
+    // Escape drops what was typed and keeps the presentation.
+    let at = on_screen(&u, field).center();
+    click(&mut u, at);
+    u.frame(vec![Event::Text("x".into())]);
+    u.frame(key(egui::Key::Escape));
+    u.frames(2, Vec::new);
+    assert!(u.app.ui.present.is_some(), "Escape in the field only ends the typing");
+    assert_eq!(typed(&u, field).0, "abc d");
+}
+
 #[test]
 fn the_interaction_editor_picks_a_controller_button() {
     let mut s = Session::new();

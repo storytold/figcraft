@@ -10,7 +10,7 @@ use crate::components::tests::{ex, idv, node};
 use crate::plugins_tests::{install, undo_len};
 use crate::tools::{PointerEvent, PointerKind};
 use crate::widget_input_tests::manifest;
-use crate::widgets::{click_on, field_value};
+use crate::widgets::{click_on, field_value, set_text_on};
 use crate::widgets_tests::{W, err, state};
 use crate::{Session, textedit};
 use figcraft_doc::{Document, NodeId};
@@ -87,7 +87,14 @@ fn a_placeholder_shows_while_a_field_is_empty_and_is_never_its_value() {
     assert_eq!(label(&s, w), shows_placeholder());
     // Editing an empty field starts empty, in its own colour; ending without typing changes nothing.
     edit(&mut s, w, 0);
-    assert_eq!(label(&s, w), shows(""), "no placeholder while typing");
+    assert_eq!(label(&s, w), shows(""), "the text being edited is empty");
+    // The canvas still draws the placeholder while the field is empty, and only then.
+    let drawn = |s: &Session| textedit::placeholder_doc(s).map(|d| field_in(&d, w, 0));
+    assert_eq!(drawn(&s), Some(shows_placeholder()));
+    ex(&mut s, "text.edit.insert", json!({"text": "x"}));
+    assert_eq!(drawn(&s), None);
+    ex(&mut s, "text.edit.key", json!({"key": "Backspace"}));
+    assert_eq!(drawn(&s), Some(shows_placeholder()), "emptied again while typing");
     ex(&mut s, "text.edit.end", json!({}));
     assert_eq!((label(&s, w), state(&mut s, w), undo_len(&s)), (shows_placeholder(), json!({}), undo));
     // Typing and then deleting it all leaves the field empty: the plugin hears of an empty value.
@@ -179,6 +186,29 @@ fn field_settings_need_api_10() {
 }
 
 #[test]
+fn layers_of_one_field_keep_the_strictest_settings() {
+    // A file can show one field in layers whose settings differ (a plugin can't): here the first
+    // layer has none and the second is one line of at most 3 characters.
+    let (mut s, w) = session();
+    let (first, second) = (node(&s, w).children[0], node(&s, w).children[1]);
+    {
+        let doc = s.ds_mut().unwrap().doc_mut();
+        doc.get_mut(first).unwrap().plugin_data.remove("figcraft.widget.field.options");
+        let n = doc.get_mut(second).unwrap();
+        n.plugin_data.insert("figcraft.widget.field".into(), "label".into());
+        n.plugin_data.insert("figcraft.widget.field.options".into(), r#"{"maxLength": 3, "singleLine": true}"#.into());
+    }
+    assert!(err(&mut s, "widget.setText", json!({"id": w, "field": "label", "value": "abcd"})).contains("longer than 3"));
+    assert_eq!(ex(&mut s, "widget.setText", json!({"id": w, "field": "label", "value": "a\nb"}))["state"]["label"], "a b");
+    // Typing into the unrestricted layer keeps the other's limits too.
+    edit(&mut s, w, 0);
+    ex(&mut s, "text.edit.insert", json!({"text": "x\nyzzz"}));
+    assert_eq!(label(&s, w).0, "x y");
+    textedit::key(&mut s, "Enter", false, false, false).unwrap();
+    assert_eq!(state(&mut s, w)["label"], "x y");
+}
+
+#[test]
 fn field_settings_work_on_a_board() {
     let mut s = Session::new();
     install(&mut s, manifest(ID, 10), &form());
@@ -210,4 +240,13 @@ fn a_presented_prototype_shows_the_placeholder_on_its_own_copy() {
     let (copy, _) = click_on(&s, s.doc().unwrap().clone(), w, "inc").unwrap();
     assert_eq!(field_in(&copy, w, 0), shows_placeholder());
     assert_eq!((label(&s, w), undo_len(&s)), (shows("Hi"), undo), "the file stays as it was");
+    // A field typed in there takes its value on the copy alone, within its settings.
+    let field = copy.node(w).unwrap().children[0];
+    assert!(set_text_on(&s, copy.clone(), field, "toolong").unwrap_err().to_string().contains("longer than 5"));
+    let (copy, out) = set_text_on(&s, copy, field, "a\nb").unwrap();
+    assert_eq!((out["state"]["label"].clone(), field_in(&copy, w, 0)), (json!("a b"), shows("a b")));
+    let (copy, _) = set_text_on(&s, copy, field, "").unwrap();
+    assert_eq!(field_in(&copy, w, 0), shows_placeholder());
+    assert_eq!((label(&s, w), state(&mut s, w), undo_len(&s)), (shows("Hi"), json!({"label": "Hi"}), undo));
+    assert!(set_text_on(&s, copy, w, "x").is_err(), "only a field takes text");
 }

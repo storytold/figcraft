@@ -180,20 +180,22 @@ small bar over it shows its actions and toggles as buttons and its colour choice
 using one calls the plugin back, one undo step. The labels are the plugin's own text.
 
 **Field settings (API 10).** A field can have three settings of its own. A **placeholder** is shown
-in the field's colours at half their opacity while the field is empty; it is never the field's
-value (the state keeps an empty value), and a double-click into the field starts typing in an empty
-field. A **maximum length** stops typing and pasting at that many characters (a paste is cut
+in the field's colours at half their opacity while the field is empty, typing into it included; it
+is never the field's value (the state keeps an empty value), and the caret starts before it. A
+**maximum length** stops typing and pasting at that many characters (a paste is cut
 short), and `widget.setText` refuses a longer value. A **single-line** field takes Enter as the end
 of the edit, which hands the value to the widget, and turns line breaks in pasted text, and in
-`widget.setText` values, into spaces. A field without them behaves as it did in API 4. The
-settings live with the widget's layers, so they are the same on the canvas, on boards and in a
-presented prototype, where an empty field shows its placeholder too (fields aren't edited there).
+`widget.setText` values, into spaces. A field without them behaves as it did in API 4. Layers
+that show the same field share its length and single line. The settings live with the widget's
+layers, so they are the same on the canvas, on boards and in a presented prototype.
 
 In a presented prototype (the presenter or the preview pane) clicks on a widget's clickable parts
 call its plugin back the same way, with the same limits, but on the prototype's own copy of the
 file: the widget changes in the prototype only, the file and its undo history stay as they are,
 and restarting the prototype starts the widget over. An interaction on the clicked layer wins over
-the widget.
+the widget. A click on a widget's field there opens a box over it, with the field's placeholder,
+length and single line; Enter in a single-line field, or a click elsewhere, hands the value to the
+plugin on the prototype's copy, and Escape drops it.
 
 If a callback fails, it is rolled back and its message shown; a plugin that returned an error
 keeps its panel, one that crashed or ran out of fuel or memory loses it.
@@ -540,7 +542,8 @@ with auto layout it hugs its contents on an axis without a size. A text has `tex
 target's): the text is then an editable field showing its current value. With API 10 a field may
 also have a `placeholder` (text shown, dimmer, while the field is empty: give `text` as `""`), a
 `maxLength` (1 to 1,000 characters) and `singleLine` (`true`: no line breaks); its `text` must fit
-them, and anything other than a field takes none of them. An image has `data`, the image's bytes (PNG, JPEG…)
+them, layers showing the same field must give the same `maxLength` and `singleLine`, and anything
+other than a field takes none of them. An image has `data`, the image's bytes (PNG, JPEG…)
 as base64, usually carried in the module itself; without a size it takes the image's.
 With API 6, a line is `width` long (100 without one), with `stroke` (black without one) and
 `strokeWeight` (1); it has no height, so a click needs a clickable frame around it. An SVG has `src`,
@@ -674,7 +677,7 @@ import what you need from `figcraft`.
   keeps what it installs only as long as the page.
 - Plugins written for other apps (JavaScript plugins) don't run.
 - Widgets: clicks, field edits and menu items are their only events (no hover or timers), a field
-  is plain text (no formatting, and no editing in a presented prototype), and their layers are frames, text, rectangles, ellipses and images only (no
+  is plain text (no formatting), and their layers are frames, text, rectangles, ellipses and images only (no
   vectors, components or variables).
 - Panels: no free layout inside a panel; images can't be clicked.
 - Libraries: a plugin enables only library files it ships; it can't enable a team library on a

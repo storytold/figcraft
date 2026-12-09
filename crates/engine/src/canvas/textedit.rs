@@ -88,13 +88,14 @@ fn text_of(s: &Session, id: NodeId) -> Result<TextData> {
     }
 }
 
-/// The settings of the widget field being edited, when it has any (API 10), and how many more
-/// characters it takes in place of the selection.
+/// The settings of the widget field being edited, when it has any (API 10; as strict as those of
+/// every layer showing the same field), and how many more characters it takes in place of the
+/// selection.
 fn field_settings(s: &Session) -> Option<(crate::widgets::FieldOptions, usize)> {
     let te = s.ds().ok()?.text_edit.as_ref()?;
     let doc = s.doc().ok()?;
     crate::widgets::field_of(doc, te.id)?;
-    let o = crate::widgets::field_options(doc, te.id);
+    let o = crate::widgets::field_limits(doc, te.id);
     if !o.is_set() {
         return None;
     }
@@ -929,6 +930,26 @@ pub fn preedit(s: &mut Session, text: &str, cursor: Option<usize>) -> Result<()>
 
 /// Longest composition shown (IMEs compose a phrase at a time).
 const MAX_PREEDIT: usize = 1000;
+
+/// The document as the canvas shows it while a widget's field is edited empty: its placeholder in
+/// place, dimmer, as when the field isn't being edited. Only drawn: the text being edited stays
+/// empty, so the caret, the selection and the value the edit ends with know nothing of it. `None`
+/// when the field has text or no placeholder, while composing, and for any other text.
+pub fn placeholder_doc(s: &Session) -> Option<Document> {
+    let ds = s.ds().ok()?;
+    let te = ds.text_edit.as_ref()?;
+    if te.preedit.is_some() || !ds.doc.node(te.id)?.kind.text()?.characters.is_empty() {
+        return None;
+    }
+    crate::widgets::field_of(&ds.doc, te.id)?;
+    if crate::widgets::field_options(&ds.doc, te.id).placeholder.is_empty() {
+        return None;
+    }
+    let mut doc = (*ds.doc).clone();
+    crate::widgets::show_value(&mut doc, te.id, "", "text.edit").ok()?;
+    crate::normalize(&mut doc, &ds.doc);
+    Some(doc)
+}
 
 /// The document as it looks while composing: the composition inserted at the caret, with text
 /// auto-size and layout applied. Also returns the composition's char range and the IME cursor's

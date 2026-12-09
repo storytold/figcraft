@@ -103,6 +103,40 @@ pub fn field_options(doc: &Document, id: NodeId) -> FieldOptions {
         .unwrap_or_default()
 }
 
+/// The text layers inside widget `w` that show its field `field`.
+fn field_layers(doc: &Document, w: NodeId, field: &str) -> Vec<NodeId> {
+    doc.subtree(w)
+        .into_iter()
+        .filter(|l| doc.node(*l).is_some_and(|n| n.plugin_data.get(FIELD).is_some_and(|f| f == field) && matches!(n.kind, NodeKind::Text(_))))
+        .collect()
+}
+
+/// The settings layers `layers` of one field take a value under: a single line when any of them is
+/// one and the shortest `maxLength` of them, so no layer gets a value its own settings refuse (a
+/// plugin can't describe a field whose layers differ, but a file can carry anything). The
+/// placeholder is `own`'s, the layer being edited.
+fn strictest(doc: &Document, layers: &[NodeId], own: Option<NodeId>) -> FieldOptions {
+    let mut o = own.map(|l| field_options(doc, l)).unwrap_or_default();
+    for l in layers {
+        let each = field_options(doc, *l);
+        o.single_line |= each.single_line;
+        o.max_length = match (o.max_length, each.max_length) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+    }
+    o
+}
+
+/// The settings typing into editable field `id` (a text layer) keeps: its own, made as strict as
+/// those of the other layers showing the same field.
+pub fn field_limits(doc: &Document, id: NodeId) -> FieldOptions {
+    match field_of(doc, id) {
+        Some((w, field)) => strictest(doc, &field_layers(doc, w, &field), Some(id)),
+        None => field_options(doc, id),
+    }
+}
+
 /// The value editable field `id` shows: its text, or nothing while it shows its placeholder.
 pub fn field_value(doc: &Document, id: NodeId) -> Option<String> {
     let n = doc.node(id)?;
@@ -112,7 +146,7 @@ pub fn field_value(doc: &Document, id: NodeId) -> Option<String> {
 
 /// Show `value` in editable field `id`, or its placeholder (in its colours, dimmer) when `value` is
 /// empty and it has one. The placeholder is only drawn: the field's value stays empty.
-fn show_value(doc: &mut Document, id: NodeId, value: &str, cmd: &str) -> Result<()> {
+pub(crate) fn show_value(doc: &mut Document, id: NodeId, value: &str, cmd: &str) -> Result<()> {
     let placeholder = field_options(doc, id).placeholder;
     let shows = value.is_empty() && !placeholder.is_empty();
     let text = Map::from_iter([("characters".to_string(), Value::String(if shows { placeholder } else { value.to_string() }))]);
@@ -572,17 +606,8 @@ fn set_text(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("the widget has no field `{field}` (it has: {})", all.join(", "))));
     }
     // The field's layers (more than one may show it): the first one's settings apply (API 10).
-    let layers: Vec<NodeId> = {
-        let doc = s.doc()?;
-        doc.subtree(w)
-            .into_iter()
-            .filter(|l| doc.node(*l).is_some_and(|n| n.plugin_data.get(FIELD) == Some(&field) && matches!(n.kind, NodeKind::Text(_))))
-            .collect()
-    };
-    let options = match layers.first() {
-        Some(l) => field_options(s.doc()?, *l),
-        None => FieldOptions::default(),
-    };
+    let layers = field_layers(s.doc()?, w, &field);
+    let options = strictest(s.doc()?, &layers, None);
     let value = match p.get("value") {
         Some(Value::String(v)) if options.is_set() => options.clean(v).map_err(|e| bad(cmd, e))?,
         Some(Value::String(v)) => clean_field(v).map_err(|e| bad(cmd, e))?,
@@ -638,6 +663,20 @@ pub fn click_on(s: &Session, doc: Document, id: NodeId, target: &str) -> Result<
     scratch.prefs.plugins.clone_from(&s.prefs.plugins);
     scratch.plugins.modules.clone_from(&s.plugins.modules);
     let out = click(&mut scratch, &json!({"id": id, "target": target}))?;
+    let ds = scratch.docs.pop().ok_or(crate::EngineError::NoDocument)?;
+    Ok((std::sync::Arc::unwrap_or_clone(ds.doc), out))
+}
+
+/// Set editable field `id` (a text layer in a widget) to `value` on `doc`, a document that isn't
+/// one of the session's: the prototype player's copy, as [`click_on`] clicks one. The same as
+/// `widget.setText` (the value is checked against the field's settings and the plugin is called
+/// back), but nothing reaches the session's documents and there is no undo step.
+pub fn set_text_on(s: &Session, doc: Document, id: NodeId, value: &str) -> Result<(Document, Value)> {
+    let (w, field) = field_of(&doc, id).ok_or_else(|| bad("widget.setText", format!("{id} isn't a widget's field")))?;
+    let mut scratch = Session::with_document(doc);
+    scratch.prefs.plugins.clone_from(&s.prefs.plugins);
+    scratch.plugins.modules.clone_from(&s.plugins.modules);
+    let out = set_text(&mut scratch, &json!({"id": w, "field": field, "value": value}))?;
     let ds = scratch.docs.pop().ok_or(crate::EngineError::NoDocument)?;
     Ok((std::sync::Arc::unwrap_or_clone(ds.doc), out))
 }

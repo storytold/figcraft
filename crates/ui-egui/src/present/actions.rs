@@ -90,14 +90,25 @@ impl Presenter {
         did
     }
 
-    /// Run the widget clicks the player took: each calls its plugin back on the player's copy (the
-    /// prototype's own state of the widget), as on the canvas but without touching the file.
-    /// Returns what went wrong, for a toast.
+    /// Run the widget clicks the player took, then the values typed into widgets' fields: each
+    /// calls its plugin back on the player's copy (the prototype's own state of the widget), as on
+    /// the canvas but without touching the file. Returns what went wrong, for a toast.
     pub fn click_widgets(&mut self, s: &figcraft_engine::Session) -> Option<String> {
         let mut error = None;
         for (id, target) in std::mem::take(&mut self.widget_clicks) {
             let Some(doc) = self.design.clone() else { break };
             match figcraft_engine::widgets::click_on(s, doc, id, &target) {
+                Ok((d, _)) => {
+                    self.design = Some(d);
+                    self.relayout();
+                }
+                Err(e) => error = Some(e.to_string()),
+            }
+        }
+        // Values typed into widgets' fields reach their plugins the same way.
+        for (layer, value) in std::mem::take(&mut self.widget_texts) {
+            let Some(doc) = self.design.clone() else { break };
+            match figcraft_engine::widgets::set_text_on(s, doc, layer, &value) {
                 Ok((d, _)) => {
                     self.design = Some(d);
                     self.relayout();

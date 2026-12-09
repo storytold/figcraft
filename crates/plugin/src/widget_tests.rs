@@ -186,6 +186,24 @@ fn field_settings_are_checked_and_shape_values() {
     }
     let e = parse(json!({"root": {"type": "frame", "children": [{"type": "text", "text": "x", "placeholder": "p"}]}})).unwrap_err();
     assert!(e.contains("editable fields"), "{e}");
+    // Layers showing the same field share its limits; each may have its own placeholder.
+    let twice = |a: Value, b: Value| {
+        let layer = |o: Value| {
+            let mut t = json!({"type": "text", "field": "label", "text": ""});
+            t.as_object_mut().unwrap().extend(o.as_object().unwrap().clone());
+            t
+        };
+        parse(json!({"root": {"type": "frame", "children": [layer(a), {"type": "frame", "children": [layer(b)]}]}}))
+    };
+    assert!(twice(json!({"maxLength": 5, "placeholder": "a"}), json!({"maxLength": 5, "placeholder": "b"})).is_ok());
+    for (a, b) in [
+        (json!({}), json!({"maxLength": 5})),
+        (json!({"maxLength": 4}), json!({"maxLength": 5})),
+        (json!({"singleLine": true}), json!({"placeholder": "p"})),
+    ] {
+        let e = twice(a.clone(), b.clone()).unwrap_err();
+        assert!(e.contains("different"), "{a} {b}: {e}");
+    }
     // Values: a single line joins lines; a limit refuses a longer value and cuts typing short.
     let one = crate::FieldOptions { single_line: true, max_length: Some(5), ..Default::default() };
     assert_eq!(one.clean("a\r\nb").unwrap(), "a b");

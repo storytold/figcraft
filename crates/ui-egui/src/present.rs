@@ -433,6 +433,40 @@ pub struct Presenter {
     pads_held: u32,
     /// Clicks on widgets' clickable parts (widget, target), for [`Presenter::click_widgets`].
     widget_clicks: Vec<(NodeId, String)>,
+    /// The widget field being typed in (a click on it starts it).
+    field_edit: Option<FieldEdit>,
+    /// Values typed into widgets' fields (the field's text layer, the value), for
+    /// [`Presenter::click_widgets`].
+    widget_texts: Vec<(NodeId, String)>,
+}
+
+/// A widget's editable field typed in in the prototype: a text box over it, with the field's
+/// placeholder, length and single line. Ending it sends the value to the widget's plugin on the
+/// prototype's own copy, as a click on a widget does.
+pub(crate) struct FieldEdit {
+    /// The field's text layer.
+    layer: NodeId,
+    value: String,
+    /// The value it had: ending with it unchanged calls nothing, as on the canvas.
+    was: String,
+    options: figcraft_engine::widgets::FieldOptions,
+    /// The box takes the keyboard on its first frame.
+    focus: bool,
+    /// The box had the keyboard at the end of the last frame (its Escape is then its own).
+    had_focus: bool,
+}
+
+impl FieldEdit {
+    /// Typing into field `layer` of `doc`, as it is now.
+    fn new(doc: &Document, layer: NodeId) -> Self {
+        let value = figcraft_engine::widgets::field_value(doc, layer).unwrap_or_default();
+        FieldEdit { layer, was: value.clone(), value, options: figcraft_engine::widgets::field_limits(doc, layer), focus: true, had_focus: false }
+    }
+
+    /// What ending it hands to the widget: the field and its new value, when it changed.
+    fn ended(self) -> Option<(NodeId, String)> {
+        (self.value != self.was).then_some((self.layer, self.value))
+    }
 }
 
 impl Presenter {
@@ -506,6 +540,8 @@ impl Presenter {
             uses_pads: false,
             pads_held: 0,
             widget_clicks: Vec::new(),
+            field_edit: None,
+            widget_texts: Vec::new(),
         }
     }
 
