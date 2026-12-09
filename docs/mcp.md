@@ -895,7 +895,7 @@ Returns `{fitted: [{id, fontSize, lines, fits, orphan}]}`. Use case: a carousel 
 
 A board is a file of its own kind for thinking together: `file.newBoard {name?}` opens one (its
 page is light; `inspect_document` says `kind: "board"`). Board objects are ordinary layers with a
-`board` entry `get_node` shows (`{type: sticky|shape|connector|label|stamp|ink|mindNode|codeBlock, …}`; a connector may say
+`board` entry `get_node` shows (`{type: sticky|shape|connector|label|stamp|sticker|ink|mindNode|codeBlock, …}`; a connector may say
 `branch: true`), so the usual
 commands move, resize, recolour, copy, delete and undo them. On a design file the board commands
 refuse; on a board `proto.*`, `dev.*`, `view.prototype` and `view.devMode` refuse. Each of these is
@@ -1057,6 +1057,13 @@ one undo step and returns the ids it made:
   bends of its own and a bend it doesn't have.
 - `board.stamp {x, y, stamp: thumbsUp|heart|plusOne|star|question|check}` → `{id}`: a round badge
   centred there, with your name on it for hover.
+- `board.sticker {name, x?, y?}` → `{id, name}`: a sticker (a small picture on a white backing,
+  100 across) centred at `x, y` on the page, or the middle of the view. `name` is an id from
+  `board.stickers` (`[{id, name}]`: sun, smile, idea, rocket, rainbow, coffee) or its name. Like a
+  stamp it sticks to the object under its centre and moves with it, and dragged elsewhere it
+  sticks to what it lands on; it resizes, its picture with it, and turns like any layer. One undo
+  step. `tool.stamp {sticker}` makes clicks place that sticker; `tool.stamp {stamp}` goes back to
+  stamps.
 - `board.tape {x1, y1, x2, y2, pattern?: stripes|dots|grid|plain|image, path? | data?, color?}` →
   `{id}`: a see-through strip of washi tape 32 wide with torn ends, from the first point to the
   second at any angle (1 to 10000 apart); `board.setColor` recolours it. With `pattern: image`, a
@@ -1089,7 +1096,7 @@ one undo step and returns the ids it made:
   with it, and each column keeps at least 40), or which row `resizeRow` makes at least `size` tall (the line under it included; it still grows with its text, and keeps at least 41); `id` may be the table or any layer in it. `board.setColor {ids, color}` colours a cell through its text id from `cells`, or every cell through the table's id.
 - Tools for `pointer`: `tool.sticky {color?}`, `tool.shape {shape?}`, `tool.connector {style?: straight|elbow|curved}`
   (drag from one object to another), `tool.marker {color?}`, `tool.highlighter {color?}`,
-  `tool.pens {save?, tool?, use?, remove?}` (up to three saved Marker or Highlighter inks, kept with the preferences: `save: true` keeps the ink in hand in the next free slot, `save: 1`–`3` into that slot (one in use, which it replaces, or the next free one; the ink another pen keeps is refused), `tool` naming whose ink; `use: n` takes up that pen's tool and ink; `remove: n`; returns `{pens: [{slot, tool, color, weight}], active?}`), `tool.inkLasso` (draw a loop around marker and highlighter strokes to select them, Shift adding to the selection; the Move tool then takes over), `tool.eraser {mode?, size?}` (drag over strokes: `mode: stroke`, the default, takes each stroke it touches whole; `mode: point` cuts only the part under it, `size` small, medium or large; the mode and size stay for the session; returns `{tool, mode, size}`), `tool.stamp {stamp?}`, `tool.mindMap` (a click places a mind map, the first node's text starting
+  `tool.pens {save?, tool?, use?, remove?}` (up to three saved Marker or Highlighter inks, kept with the preferences: `save: true` keeps the ink in hand in the next free slot, `save: 1`–`3` into that slot (one in use, which it replaces, or the next free one; the ink another pen keeps is refused), `tool` naming whose ink; `use: n` takes up that pen's tool and ink; `remove: n`; returns `{pens: [{slot, tool, color, weight}], active?}`), `tool.inkLasso` (draw a loop around marker and highlighter strokes to select them, Shift adding to the selection; the Move tool then takes over), `tool.eraser {mode?, size?}` (drag over strokes: `mode: stroke`, the default, takes each stroke it touches whole; `mode: point` cuts only the part under it, `size` small, medium or large; the mode and size stay for the session; returns `{tool, mode, size}`), `tool.stamp {stamp? | sticker?}`, `tool.mindMap` (a click places a mind map, the first node's text starting
   there, and types in it), `tool.codeBlock` (a click places a code block centred there and types in
   it); Text and Section are the usual tools.
 
@@ -2369,6 +2376,15 @@ only: a host stops hosting it, a guest leaves it.
   spotlight goes on; they can follow again). Someone else's spotlight takes over yours. Returns
   `{spotlighting}`. Both commands need a live session whose host is this version or newer (`signals`
   in `collab.peers`); otherwise they say why.
+- `collab.emote {kind: heart|thumbsUp|laugh|fire|clap, x?, y?}` → `{kind, x, y, shared}` plays a
+  reaction in the open file's live session, a design file or a board: a few copies float up and
+  fade over about 1.5 s at that page point, for you and everyone in the session, shown with your
+  name. Without `x` and `y` it plays at your cursor in the session (`collab.cursor`). It is not an
+  edit: nothing goes into the file or the undo history. It needs a live session whose host reads
+  signals, and the file in front must be the session's file; otherwise it says why. The host passes
+  emotes on within its signal rate limit, dropping the excess, and a host older than emotes drops
+  them (`shared: true` says it was sent, not that it arrived). In the app, holding Y over the canvas
+  of a design file in a live session opens a wheel of the five emotes at the pointer.
 - Styles, variables, collections, modes and comments you create on the session's document take
   ids from your own id space (`S:<n>`, `VariableID:<n>`, … with large numbers), so two people
   creating them at once never overwrite each other's; outside a session ids look as before (`S:1`,

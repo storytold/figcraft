@@ -832,6 +832,40 @@ fn signals_reach_only_clients_that_read_them_and_are_rate_limited() {
     host.stop();
 }
 
+#[test]
+fn emotes_go_round_a_session_and_a_flood_of_them_is_held_back() {
+    let (mut host, mut hp, invite) = start();
+    let addr: SocketAddr = invite.server.host.parse().unwrap();
+    hp.wait("the host's own ready", |e| e.iter().any(|e| matches!(e, Event::Signal(_, s) if s.kind == Signal::READY)));
+    let mut ada = Raw::hello(addr, TOKEN);
+    let Some(ServerMsg::Welcome { client_id: me, .. }) = ada.next() else { panic!("no welcome") };
+    assert_eq!(ada.next(), Some(ServerMsg::Signal { client_id: me, signal: Signal::ready() }));
+    // The host's emote reaches Ada as it was sent.
+    let page = NodeId(3);
+    host.send(ClientMsg::Signal(Signal::emote("heart", page, 10.0, -20.5)));
+    let hana = host.me().client_id;
+    let got = loop {
+        match ada.next() {
+            Some(ServerMsg::Signal { client_id, signal }) if client_id == hana => break signal,
+            Some(_) => {}
+            None => panic!("the emote never came"),
+        }
+    };
+    assert_eq!(got.emote_of(), Some(("heart", page, 10.0, -20.5)));
+    // Ada floods: the excess is dropped, the connection stays and what passes reads as emotes.
+    for i in 0..200 {
+        assert!(ada.send(&ClientMsg::Signal(Signal::emote("clap", page, f64::from(i), 0.0))));
+    }
+    assert!(ada.send(&ClientMsg::Presence(presence(3.0, 4.0))));
+    hp.wait("the flood's end", |e| e.iter().any(|e| matches!(e, Event::Presence(id, _) if *id == me)));
+    let emotes: Vec<&Signal> = hp.events.iter().filter_map(|e| if let Event::Signal(id, s) = e { (*id == me).then_some(s) } else { None }).collect();
+    assert!(emotes.len() >= 40 && emotes.len() < 200, "{} of 200 got through", emotes.len());
+    assert!(emotes.iter().all(|s| s.emote_of().is_some_and(|(kind, p, _, _)| kind == "clap" && p == page)));
+    assert!(ada.send(&ClientMsg::Ping));
+    assert_eq!(until_presence_or_pong(&mut ada), Some(ServerMsg::Pong), "still connected");
+    host.stop();
+}
+
 /// The next message that isn't someone's presence or signal.
 fn until_presence_or_pong(r: &mut Raw) -> Option<ServerMsg> {
     loop {

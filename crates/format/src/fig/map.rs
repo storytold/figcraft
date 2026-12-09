@@ -116,6 +116,9 @@ pub(super) fn to_rest_with(
     // keeps the fallback variant (the light one). Its blend then darkens the dark-mode fill into a
     // solid pill, where the dark variant lightens it.
     variant_bindings(msg, &mut mapped.json);
+    // Superscript and subscript are `fontVariantPosition` per style, which the shared mapper
+    // leaves out: a raised footnote marker came back on the line.
+    text_positions(msg, name, &options, &mut mapped.json);
     guides::ruler_guides(msg, &mut mapped.json, &mut mapped.warnings);
     (mapped.json, mapped.warnings, networks)
 }
@@ -557,6 +560,154 @@ fn variant_bindings(msg: &Kv, json: &mut Value) {
             slot.insert(name, serde_json::json!({"type": "VARIABLE_ALIAS", "id": var}));
         }
     });
+}
+
+/// One of the format's positions (`fontVariantPosition`), by name.
+fn known_position(name: Option<&str>) -> Option<&'static str> {
+    match name? {
+        "NORMAL" => Some("NORMAL"),
+        "SUPER" => Some("SUPER"),
+        "SUB" => Some("SUB"),
+        _ => None,
+    }
+}
+
+/// Write a style's position as the `SUPS` / `SUBS` toggles the REST import reads it from, over
+/// whatever toggles the style had: `NORMAL` turns both off, so a run of a raised text that is
+/// back on the line stays there.
+fn put_position(style: &mut Value, position: &str) {
+    let (sups, subs) = match position {
+        "SUPER" => (1, 0),
+        "SUB" => (0, 1),
+        _ => (0, 0),
+    };
+    let Some(style) = style.as_object_mut() else { return };
+    let key = if !style.contains_key("opentypeFlags") && style.contains_key("openTypeFlags") { "openTypeFlags" } else { "opentypeFlags" };
+    let flags = style.entry(key).or_insert_with(|| serde_json::json!({}));
+    if !flags.is_object() {
+        *flags = serde_json::json!({});
+    }
+    if let Some(flags) = flags.as_object_mut() {
+        flags.insert("SUPS".into(), serde_json::json!(sups));
+        flags.insert("SUBS".into(), serde_json::json!(subs));
+    }
+}
+
+/// The field that carries each style's position through the second mapping in
+/// [`text_positions`]: one the shared mapper copies as it is, on the text and on each run.
+const POSITION_CARRIER: &str = "textCase";
+
+/// `msg` with every known `fontVariantPosition` in the carrier field, and the carrier's own values
+/// taken out (an unknown position is left out, as if missing). Walked with an explicit stack.
+fn carried_positions<'s>(msg: &Kv<'s>) -> Kv<'s> {
+    let mut out = msg.clone();
+    let mut pending = vec![&mut out];
+    while let Some(v) = pending.pop() {
+        match v {
+            Kv::Object(fields) => {
+                let position = known_position(fields.iter().find(|(k, _)| *k == "fontVariantPosition").and_then(|(_, v)| v.str()));
+                fields.retain(|(k, _)| *k != POSITION_CARRIER);
+                if let Some(p) = position {
+                    fields.push((POSITION_CARRIER, Kv::Enum(p)));
+                }
+                pending.extend(fields.iter_mut().map(|(_, v)| v));
+            }
+            Kv::Array(items) => pending.extend(items.iter_mut()),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether any record of `msg` has a `fontVariantPosition`.
+fn has_positions(msg: &Kv) -> bool {
+    let mut pending = vec![msg];
+    while let Some(v) = pending.pop() {
+        match v {
+            Kv::Object(fields) => {
+                if fields.iter().any(|(k, _)| *k == "fontVariantPosition") {
+                    return true;
+                }
+                pending.extend(fields.iter().map(|(_, v)| v));
+            }
+            Kv::Array(items) => pending.extend(items.iter()),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// A mapped text's resolved positions: its base style's, and each run style's by `styleID`.
+type TextPositions = (Option<&'static str>, Vec<(String, &'static str)>);
+
+/// Set superscript and subscript on the mapped texts from the file's `fontVariantPosition`, on
+/// the base style and on each style-override row, so the characters each covers are raised or
+/// lowered. Which value a text or an expanded copy of it takes (the layer's, a linked style's, an
+/// instance's override rows, nested and restated levels, derived rows, text property values) is
+/// the shared mapper's own resolution: `msg` is mapped again with each position in a field the
+/// mapper copies as it is, and read back by layer id. Only a file that has positions pays for it.
+fn text_positions(msg: &Kv, name: &str, options: &rest::Options, json: &mut Value) {
+    if !has_positions(msg) {
+        return;
+    }
+    let carried = carried_positions(msg);
+    let mut probe = rest::to_rest(&carried, name, options).json;
+    let carrier = |style: Option<&Value>| known_position(style.and_then(|s| s.get(POSITION_CARRIER)).and_then(Value::as_str));
+    let mut by_id: std::collections::BTreeMap<String, TextPositions> = std::collections::BTreeMap::new();
+    each_mapped_layer(&mut probe, &mut |layer| {
+        if layer.get("type").and_then(Value::as_str) != Some("TEXT") {
+            return;
+        }
+        let Some(id) = layer.get("id").and_then(Value::as_str) else { return };
+        let base = carrier(layer.get("style"));
+        let rows: Vec<_> = layer
+            .get("styleOverrideTable")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter_map(|(sid, st)| Some((sid.clone(), carrier(Some(st))?)))
+            .collect();
+        if base.is_some() || !rows.is_empty() {
+            by_id.insert(id.to_string(), (base, rows));
+        }
+    });
+    // Saved text styles: each definition's sample layer holds the style's values.
+    let styles: std::collections::BTreeMap<String, &'static str> =
+        text_style_samples(&mut probe).filter_map(|(id, sample)| Some((id, carrier(sample.get("style"))?))).collect();
+    for (id, sample) in text_style_samples(json) {
+        if let (Some(position), Some(object)) = (styles.get(&id), sample.as_object_mut()) {
+            put_position(object.entry("style").or_insert_with(|| serde_json::json!({})), position);
+        }
+    }
+    if by_id.is_empty() {
+        return;
+    }
+    each_mapped_layer(json, &mut |layer| {
+        if layer.get("type").and_then(Value::as_str) != Some("TEXT") {
+            return;
+        }
+        let Some((base, rows)) = layer.get("id").and_then(Value::as_str).and_then(|id| by_id.get(id)) else { return };
+        let Some(object) = layer.as_object_mut() else { return };
+        if let Some(base) = base {
+            put_position(object.entry("style").or_insert_with(|| serde_json::json!({})), base);
+        }
+        // Only the runs the text has: both mappings give a text the same table.
+        let Some(table) = object.get_mut("styleOverrideTable").and_then(Value::as_object_mut) else { return };
+        for (style_id, position) in rows {
+            if let Some(style) = table.get_mut(style_id) {
+                put_position(style, position);
+            }
+        }
+    });
+}
+
+/// The saved text styles of the mapped file (`styleDefinitions`): each one's id and sample layer.
+fn text_style_samples(json: &mut Value) -> impl Iterator<Item = (String, &mut Value)> {
+    let definitions = json.get_mut("styleDefinitions").and_then(Value::as_array_mut).into_iter().flatten();
+    definitions.filter(|d| d.get("styleType").and_then(Value::as_str) == Some("TEXT")).filter_map(|d| {
+        let id = d.get("id").and_then(Value::as_str)?.to_string();
+        Some((id, d.get_mut("node")?))
+    })
 }
 
 /// Every layer of the mapped REST tree (already bounded by `max_nodes`), parents before their

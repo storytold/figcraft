@@ -4,7 +4,7 @@ use super::swift::one_line;
 use super::{
     CodeLang, CrossAlign, Ctx, Document, GradientKind, ImageScaleMode, LayoutMode, LetterSpacing, LineHeight, MainAlign, Node, NodeId, NodeKind,
     Paint, PaintKind, Param, Sizing, TextAlignH, TextDecoration, drop_shadow, first_fill, gradient_axis, gradient_stops, image_asset, kotlin_color,
-    literal, native_gradient_kind, num, paints_a_box, pattern_notes, radius, stroke_color, visible_fills,
+    literal, native_gradient_kind, num, paints_a_box, pattern_notes, radius, stroke_color, text_paints, visible_fills,
 };
 
 // ------------------------------------------------------------------ Flutter (Dart)
@@ -267,46 +267,33 @@ fn flutter_widget(ctx: &Ctx, n: &Node, depth: usize, call: Option<String>, paint
         return;
     }
     match &n.kind {
-        NodeKind::Text(t) => {
-            let text = ctx.param(n, "characters").map_or_else(|| literal(&t.characters, true), |p| p.ident.clone());
-            out.push_str(&format!("{pad}Text(\n{inner}{text},\n"));
-            match t.align_h {
-                TextAlignH::Left => {}
-                TextAlignH::Center => out.push_str(&format!("{inner}textAlign: TextAlign.center,\n")),
-                TextAlignH::Right => out.push_str(&format!("{inner}textAlign: TextAlign.right,\n")),
-                TextAlignH::Justified => out.push_str(&format!("{inner}textAlign: TextAlign.justify,\n")),
+        NodeKind::Text(_) => {
+            let paints = text_paints(n);
+            match paints.as_slice() {
+                // One colour (or none) is written as it always was.
+                [] | [(_, Paint { kind: PaintKind::Solid { .. }, .. })] => {
+                    let color = first_fill(n).map(|c| format!("color: {}", kotlin_color(c)));
+                    flutter_text(ctx, n, depth, color, out);
+                }
+                [(_, p)] => flutter_text(ctx, n, depth, flutter_text_paint(n, p), out),
+                // A Stack paints its children in order: the same text once per fill, bottom first.
+                // Only the bottom copy is read out: the others leave the semantics tree.
+                several => {
+                    out.push_str(&format!("{pad}Stack(\n{inner}children: [\n"));
+                    let item = flutter_indent(depth + 2);
+                    for (at, (_, p)) in several.iter().enumerate() {
+                        if at == 0 {
+                            flutter_text(ctx, n, depth + 2, flutter_text_paint(n, p), out);
+                        } else {
+                            let mut copy = String::new();
+                            flutter_text(ctx, n, depth + 3, flutter_text_paint(n, p), &mut copy);
+                            out.push_str(&format!("{item}ExcludeSemantics(\n{item}  child: {},\n{item})", copy.trim_start()));
+                        }
+                        out.push_str(",\n");
+                    }
+                    out.push_str(&format!("{inner}],\n{pad})"));
+                }
             }
-            let s = &t.style;
-            let mut style: Vec<String> = Vec::new();
-            if !s.font_family.is_empty() {
-                style.push(format!("fontFamily: {}", literal(&s.font_family, true)));
-            }
-            style.push(format!("fontSize: {}", num(s.font_size)));
-            style.push(format!("fontWeight: {}", flutter_weight(s.weight())));
-            if let Some(c) = first_fill(n) {
-                style.push(format!("color: {}", kotlin_color(c)));
-            }
-            if s.italic() {
-                style.push("fontStyle: FontStyle.italic".into());
-            }
-            match s.line_height {
-                // Dart's height is a multiple of the font size, not a length.
-                LineHeight::Pixels(v) if v > 0.0 && s.font_size > 0.0 => style.push(format!("height: {}", num(v / s.font_size))),
-                LineHeight::Percent(p) if p > 0.0 => style.push(format!("height: {}", num(p / 100.0))),
-                _ => {}
-            }
-            match s.letter_spacing {
-                LetterSpacing::Pixels(v) if v != 0.0 => style.push(format!("letterSpacing: {}", num(v))),
-                LetterSpacing::Percent(p) if p != 0.0 && s.font_size > 0.0 => style.push(format!("letterSpacing: {}", num(p / 100.0 * s.font_size))),
-                _ => {}
-            }
-            match s.decoration {
-                TextDecoration::None => {}
-                TextDecoration::Underline => style.push("decoration: TextDecoration.underline".into()),
-                TextDecoration::Strikethrough => style.push("decoration: TextDecoration.lineThrough".into()),
-            }
-            let sp = flutter_indent(depth + 2);
-            out.push_str(&format!("{inner}style: TextStyle(\n{}{inner}),\n{pad})", style.iter().map(|x| format!("{sp}{x},\n")).collect::<String>()));
         }
         NodeKind::Ellipse { .. } | NodeKind::Rectangle => {
             out.push_str(&format!("{pad}Container(\n{inner}width: {},\n{inner}height: {},\n", num(n.width), num(n.height)));
@@ -347,6 +334,64 @@ fn flutter_widget(ctx: &Ctx, n: &Node, depth: usize, call: Option<String>, paint
             num(n.height)
         )),
     }
+}
+
+/// One colour or gradient fill of a text layer as the `TextStyle` part painting its glyphs: a
+/// colour, or a `foreground` paint whose shader spans the layer's box.
+fn flutter_text_paint(n: &Node, p: &Paint) -> Option<String> {
+    match &p.kind {
+        PaintKind::Gradient(g) => Some(format!(
+            "foreground: Paint()..shader = {}.createShader(Rect.fromLTWH(0, 0, {}, {}))",
+            flutter_gradient(g, n.width, n.height, p.opacity),
+            num(n.width),
+            num(n.height)
+        )),
+        _ => p.solid_color().map(|c| format!("color: {}", kotlin_color(c))),
+    }
+}
+
+/// A text layer as one `Text` at `depth` whose glyphs `paint` colours (a `TextStyle` part, see
+/// [`flutter_text_paint`]): a complete expression whose closing parenthesis sits at `depth`.
+fn flutter_text(ctx: &Ctx, n: &Node, depth: usize, paint: Option<String>, out: &mut String) {
+    let NodeKind::Text(t) = &n.kind else { return };
+    let (pad, inner) = (flutter_indent(depth), flutter_indent(depth + 1));
+    let text = ctx.param(n, "characters").map_or_else(|| literal(&t.characters, true), |p| p.ident.clone());
+    out.push_str(&format!("{pad}Text(\n{inner}{text},\n"));
+    match t.align_h {
+        TextAlignH::Left => {}
+        TextAlignH::Center => out.push_str(&format!("{inner}textAlign: TextAlign.center,\n")),
+        TextAlignH::Right => out.push_str(&format!("{inner}textAlign: TextAlign.right,\n")),
+        TextAlignH::Justified => out.push_str(&format!("{inner}textAlign: TextAlign.justify,\n")),
+    }
+    let s = &t.style;
+    let mut style: Vec<String> = Vec::new();
+    if !s.font_family.is_empty() {
+        style.push(format!("fontFamily: {}", literal(&s.font_family, true)));
+    }
+    style.push(format!("fontSize: {}", num(s.font_size)));
+    style.push(format!("fontWeight: {}", flutter_weight(s.weight())));
+    style.extend(paint);
+    if s.italic() {
+        style.push("fontStyle: FontStyle.italic".into());
+    }
+    match s.line_height {
+        // Dart's height is a multiple of the font size, not a length.
+        LineHeight::Pixels(v) if v > 0.0 && s.font_size > 0.0 => style.push(format!("height: {}", num(v / s.font_size))),
+        LineHeight::Percent(p) if p > 0.0 => style.push(format!("height: {}", num(p / 100.0))),
+        _ => {}
+    }
+    match s.letter_spacing {
+        LetterSpacing::Pixels(v) if v != 0.0 => style.push(format!("letterSpacing: {}", num(v))),
+        LetterSpacing::Percent(p) if p != 0.0 && s.font_size > 0.0 => style.push(format!("letterSpacing: {}", num(p / 100.0 * s.font_size))),
+        _ => {}
+    }
+    match s.decoration {
+        TextDecoration::None => {}
+        TextDecoration::Underline => style.push("decoration: TextDecoration.underline".into()),
+        TextDecoration::Strikethrough => style.push("decoration: TextDecoration.lineThrough".into()),
+    }
+    let sp = flutter_indent(depth + 2);
+    out.push_str(&format!("{inner}style: TextStyle(\n{}{inner}),\n{pad})", style.iter().map(|x| format!("{sp}{x},\n")).collect::<String>()));
 }
 
 /// The Row, Column or Stack holding a frame-like layer's children, at `depth`. Returns whether it

@@ -294,10 +294,16 @@ fn larger_than_a_file(v: &Value) -> bool {
 /// Command id to its keys, as the preferences keep them.
 type Keys = BTreeMap<String, Vec<String>>;
 
+/// `keys` (the preferences' `shortcuts`) as a shortcuts file, the one `pref.shortcutsExport` writes
+/// and `pref.shortcutsImport` reads.
+pub fn file(keys: &Keys) -> Value {
+    json!({"format": FILE_FORMAT, "version": FILE_VERSION, "shortcuts": keys})
+}
+
 /// `pref.shortcutsExport`: the user's own keys as a shortcuts file, written to `path` or returned.
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "pref.shortcutsExport";
-    let file = json!({"format": FILE_FORMAT, "version": FILE_VERSION, "shortcuts": s.prefs.shortcuts});
+    let file = file(&s.prefs.shortcuts);
     let text = serde_json::to_string_pretty(&file).map_err(|e| bad(CMD, e.to_string()))?;
     let count = s.prefs.shortcuts.len();
     Ok(match crate::params::string(p, "path") {
@@ -328,8 +334,20 @@ fn import_param(p: &Value) -> Result<Value> {
     }
 }
 
+/// The keys a shortcuts file in `text` keeps, checked as `pref.shortcutsImport` checks them, with
+/// the entries left out and why. Unlike that command it moves no key between commands: the file
+/// is taken as the preferences' `shortcuts` were when it was written, so a command reset to a
+/// default key another command now has stays reset. `Err`: not a shortcuts file at all.
+pub fn read_kept(text: &str) -> std::result::Result<(Keys, Vec<String>), String> {
+    if text.len() as u64 > MAX_FILE {
+        return Err(too_large().to_string());
+    }
+    let v = serde_json::from_str::<Value>(text).map_err(|e| format!("not a shortcuts file: {e}"))?;
+    read_file(&v)
+}
+
 /// A shortcuts file's entries, checked: each a command this version knows, with keys that parse
-/// and aren't kept by the canvas, at most `MAX_KEYS` of them, and no key two commands share.
+/// and aren't kept by the canvas (unless one of the command's own defaults), at most `MAX_KEYS` of them, and no key two commands share.
 /// What is left out is said in the warnings. `Err`: not a shortcuts file at all.
 fn read_file(v: &Value) -> std::result::Result<(Keys, Vec<String>), String> {
     let Some(file) = v.as_object() else { return Err("not a shortcuts file: expected a JSON object".into()) };
@@ -360,6 +378,9 @@ fn read_file(v: &Value) -> std::result::Result<(Keys, Vec<String>), String> {
             continue;
         };
         let context = KEYS.iter().find(|b| b.id == id).map_or(Context::Canvas, |b| b.context);
+        // A key the canvas keeps is still the command's own when it is one of its defaults (Shift+0
+        // of Zoom to 100% once Cmd+0 went to another command): kept, as the panel keeps it.
+        let own_defaults = defaults(id, platform);
         let mut own: Vec<String> = Vec::new();
         for k in list {
             let text = k.as_str().unwrap_or_default();
@@ -367,7 +388,7 @@ fn read_file(v: &Value) -> std::result::Result<(Keys, Vec<String>), String> {
                 warnings.push(format!("`{id}`: `{text}` is not a key; left out"));
                 continue;
             };
-            if reserved(&key) {
+            if reserved(&key) && !own_defaults.iter().any(|d| same_chord(d, &key, platform)) {
                 warnings.push(format!("`{id}`: `{key}` stays with the canvas and the panels; left out"));
                 continue;
             }
