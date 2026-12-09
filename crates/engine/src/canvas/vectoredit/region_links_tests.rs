@@ -118,10 +118,53 @@ fn a_bound_region_paint_follows_its_variable_until_edited() {
     if let NodeKind::Vector { network } = &mut s.doc_mut().unwrap().get_mut(id).unwrap().kind {
         network.regions[1].bound.insert("fills/0/color".into(), var);
     }
+    ex(&mut s, "variable.set", json!({"variable": "accent", "value": "#00FF00"}));
+    assert_eq!(color(&s, id, 1), GREEN, "the bound region paint takes the variable's value");
+    // The vector is settled now: a variable edit alone reaches its region.
     ex(&mut s, "variable.set", json!({"variable": "accent", "value": "#0000FF"}));
-    assert_eq!(color(&s, id, 1), BLUE, "the bound region paint takes the variable's value");
+    assert_eq!(color(&s, id, 1), BLUE, "a later variable edit recolours the region too");
     ex(&mut s, "fill.set", json!({"ids": [id], "regions": [1], "index": 0, "color": "#00FF00"}));
     assert!(net(&s, id).regions[1].bound.is_empty(), "a hand edit drops the binding");
     ex(&mut s, "variable.set", json!({"variable": "accent", "value": "#FF0000"}));
     assert_eq!(color(&s, id, 1), GREEN);
+}
+
+#[test]
+fn an_imported_translucent_bound_region_paint_applies_its_alpha_once() {
+    let mut s = Session::new();
+    let (id, _) = linked_vector(&mut s);
+    ex(&mut s, "variable.createCollection", json!({"name": "T"}));
+    ex(&mut s, "variable.create", json!({"collection": "T", "name": "veil", "type": "color", "value": "#0000FF80"}));
+    let var = s.doc().unwrap().variables.get("veil").unwrap().id.clone();
+    let alpha = match s.doc().unwrap().variables.get("veil").unwrap().values.values().next() {
+        Some(figcraft_doc::VariableValue::Color(c)) => c.a,
+        v => panic!("{v:?}"),
+    };
+    // As a file brings it: the colour's alpha in the paint's opacity, on top of its own 0.8.
+    let doc = s.doc_mut().unwrap();
+    if let NodeKind::Vector { network } = &mut doc.get_mut(id).unwrap().kind {
+        let region = &mut network.regions[1];
+        let mut paint = Paint::solid(BLUE);
+        paint.opacity = 0.8 * alpha;
+        region.fills = Some(vec![paint]);
+        region.bound.insert("fills/0/color".into(), var);
+    }
+    crate::cmd::styles::unfold_imported_bound_alpha(doc);
+    crate::cmd::styles::apply_paint_bindings_on_load(doc);
+    let paint = net(&s, id).regions[1].fills.as_ref().unwrap()[0].clone();
+    assert!((paint.opacity - 0.8).abs() < 1e-4, "the paint keeps only its own opacity: {}", paint.opacity);
+    assert!(matches!(paint.kind, PaintKind::Solid { color } if (color.a - alpha).abs() < 1e-4), "{paint:?}");
+    // An opaque value replaces the alpha, the paint's opacity stays.
+    ex(&mut s, "variable.set", json!({"variable": "veil", "value": "#00FF00"}));
+    let paint = net(&s, id).regions[1].fills.as_ref().unwrap()[0].clone();
+    assert!((paint.opacity - 0.8).abs() < 1e-4);
+    assert_eq!(paint.kind, PaintKind::Solid { color: GREEN });
+    // Deleting the variable keeps what the paint shows, the alpha back in the opacity.
+    ex(&mut s, "variable.set", json!({"variable": "veil", "value": "#0000FF80"}));
+    ex(&mut s, "variable.delete", json!({"variable": "veil"}));
+    let region = &net(&s, id).regions[1];
+    assert!(region.bound.is_empty());
+    let paint = &region.fills.as_ref().unwrap()[0];
+    assert!((paint.opacity - 0.8 * alpha).abs() < 1e-4, "{}", paint.opacity);
+    assert!(matches!(paint.kind, PaintKind::Solid { color } if color.a == 1.0));
 }

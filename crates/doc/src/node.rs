@@ -850,6 +850,11 @@ impl Node {
         regions.iter().enumerate().filter(|(_, r)| r.is_linked())
     }
 
+    /// Every variable the layer binds: its own bindings, then those of its vector regions' paints.
+    pub fn bound_variables(&self) -> impl Iterator<Item = &VariableId> {
+        self.bound.values().chain(self.linked_regions().flat_map(|(_, r)| r.bound.values()))
+    }
+
     /// Re-point what the regions of a vector follow: each style link through `style` and each
     /// bound variable through `var` (`None` drops the link or binding). Only a vector with such
     /// regions is touched, so other layers keep sharing their network.

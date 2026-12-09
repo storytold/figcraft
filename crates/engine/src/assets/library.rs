@@ -85,7 +85,7 @@ pub fn asset_root(doc: &Document, id: NodeId) -> Option<NodeId> {
 
 /// The styles and variables layer `n` links to, each once.
 fn asset_links(n: &Node) -> BTreeSet<&str> {
-    style_links(n).map(String::as_str).chain(n.bound.values().map(String::as_str)).collect()
+    style_links(n).map(String::as_str).chain(n.bound_variables().map(String::as_str)).collect()
 }
 
 /// The library and the id there of a local copy of a library style or variable.
@@ -399,7 +399,7 @@ fn action_variables(n: &Node) -> impl Iterator<Item = &str> {
 fn used_variables(doc: &Document, roots: &[NodeId]) -> (BTreeSet<VariableId>, BTreeSet<CollectionId>) {
     let (mut vars, mut colls) = (BTreeSet::new(), BTreeSet::new());
     for n in roots.iter().flat_map(|r| doc.subtree(*r)).filter_map(|i| doc.node(i)) {
-        vars.extend(n.bound.values().cloned());
+        vars.extend(n.bound_variables().cloned());
         colls.extend(n.var_modes.keys().cloned());
     }
     (vars, colls)
@@ -1286,7 +1286,7 @@ pub fn prune(doc: &mut Document, library: &str) -> Result<()> {
     // alias).
     let seeds = doc
         .nodes()
-        .flat_map(|n| n.bound.values().map(String::as_str).chain(action_variables(n)))
+        .flat_map(|n| n.bound_variables().map(String::as_str).chain(action_variables(n)))
         .chain(doc.styles.iter().flat_map(|s| s.bound.values().map(String::as_str)))
         .chain(doc.variables.variables.iter().filter_map(|v| v.extends.as_deref()))
         .map(str::to_string)

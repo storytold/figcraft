@@ -383,9 +383,12 @@ pub(crate) fn edit_region_fills(
         if region.fills.is_some() || list != inherited {
             // Paints edited by hand follow their style and variables no more, as a layer's don't.
             if region.fills.as_ref() != Some(&list) {
-                region.unlink();
+                region.fills = Some(list);
+                crate::cmd::styles::unbind_region(region, |_| true);
+                region.fill_style = None;
+            } else {
+                region.fills = Some(list);
             }
-            region.fills = Some(list);
         }
     }
     Ok(())

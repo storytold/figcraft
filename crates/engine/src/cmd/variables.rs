@@ -564,7 +564,11 @@ pub(crate) fn forget_variables(doc: &mut Document, gone: &BTreeSet<VariableId>) 
         }
         n.bound.retain(|_, v| !gone.contains(v));
         // Region paints keep the colours the variables gave them.
-        n.map_region_links(|s| Some(s.to_string()), |v| (!gone.contains(v)).then(|| v.to_string()));
+        if let figcraft_doc::NodeKind::Vector { network } = &mut n.kind {
+            for region in network.regions.iter_mut().filter(|r| r.bound.values().any(|v| gone.contains(v))) {
+                super::styles::unbind_region(region, |v| gone.contains(v));
+            }
+        }
     }
     Ok(())
 }

@@ -1081,6 +1081,19 @@ pub(crate) fn rebind_paint_alpha(fills: &mut [Paint], strokes: &mut [Paint], fie
     }
 }
 
+/// Drop the bindings of vector region `region` whose variable `gone` says, its paints keeping the
+/// colours they show: a bound colour's alpha goes back into the paint's opacity, as a layer's
+/// does when it is unbound ([`rebind_paint_alpha`]).
+pub(crate) fn unbind_region(region: &mut figcraft_doc::Region, gone: impl Fn(&VariableId) -> bool) {
+    let fields: Vec<String> = region.bound.iter().filter(|(_, v)| gone(v)).map(|(f, _)| f.clone()).collect();
+    if let Some(fills) = region.fills.as_mut() {
+        for field in &fields {
+            rebind_paint_alpha(fills, &mut [], field, false);
+        }
+    }
+    region.bound.retain(|_, v| !gone(v));
+}
+
 /// `variable.setMode`: choose a collection's mode on frames (the page when none are given); a
 /// library collection's mode counts as inserted on each layer that takes it.
 pub fn set_mode(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1406,6 +1419,25 @@ pub(crate) fn unfold_imported_bound_alpha(doc: &mut Document) {
         let Ok(n) = doc.get_mut(id) else { continue };
         for (list, j, a) in found {
             unfold(if list == BoundList::Fills { n.fills.get_mut(j) } else { n.strokes.get_mut(j) }, a);
+        }
+    }
+    // Vector regions' own bound paints, as a layer's.
+    let ids: Vec<NodeId> = doc.nodes().filter(|n| n.linked_regions().any(|(_, r)| !r.bound.is_empty())).map(|n| n.id).collect();
+    for id in ids {
+        let modes = doc.modes_for(id);
+        let Some(n) = doc.node(id) else { continue };
+        let found: Vec<(usize, usize, f32)> = n
+            .linked_regions()
+            .flat_map(|(r, region)| alphas(&doc.variables, &region.bound, &modes).into_iter().map(move |(_, j, a)| (r, j, a)))
+            .collect();
+        if found.is_empty() {
+            continue;
+        }
+        let Ok(n) = doc.get_mut(id) else { continue };
+        if let NodeKind::Vector { network } = &mut n.kind {
+            for (r, j, a) in found {
+                unfold(network.regions.get_mut(r).and_then(|region| region.fills.as_mut()).and_then(|f| f.get_mut(j)), a);
+            }
         }
     }
     doc.take_dirty();
@@ -1761,17 +1793,40 @@ fn apply_region_bindings(doc: &mut Document, id: NodeId, modes: &BTreeMap<Collec
         }
     }
     let NodeKind::Vector { network } = &n.kind else { return };
-    let mut regions = network.regions.clone();
+    // Whether writing `c` changes paint `i` (or its stop) of `fills`, as [`set_paint_color`] writes it.
+    let differs = |fills: &[Paint], i: usize, stop: Option<usize>, c: Color| match (fills.get(i), stop) {
+        (Some(p), Some(j)) => matches!(&p.kind, PaintKind::Gradient(g) if g.stops.get(j).is_some_and(|s| s.color != c)),
+        (Some(p), None) => p.kind != PaintKind::Solid { color: c },
+        (None, None) => i == 0,
+        (None, Some(_)) => false,
+    };
+    sets.retain(|(r, i, stop, c)| network.regions.get(*r).and_then(|region| region.fills.as_deref()).is_some_and(|f| differs(f, *i, *stop, *c)));
+    if sets.is_empty() {
+        return;
+    }
+    // Only the paint stacks a value changes are copied and written.
+    let mut changed: Vec<(usize, Vec<Paint>)> = Vec::new();
     for (r, i, stop, c) in sets {
-        if let Some(fills) = regions.get_mut(r).and_then(|region| region.fills.as_mut()) {
+        let at = match changed.iter().position(|(x, _)| *x == r) {
+            Some(at) => at,
+            None => {
+                let Some(fills) = network.regions.get(r).and_then(|region| region.fills.clone()) else { continue };
+                changed.push((r, fills));
+                changed.len() - 1
+            }
+        };
+        if let Some((_, fills)) = changed.get_mut(at) {
             set_paint_color(fills, i, stop, c);
         }
     }
-    if regions != network.regions
-        && let Ok(n) = doc.get_mut(id)
+    if let Ok(n) = doc.get_mut(id)
         && let NodeKind::Vector { network } = &mut n.kind
     {
-        network.regions = regions;
+        for (r, fills) in changed {
+            if let Some(region) = network.regions.get_mut(r) {
+                region.fills = Some(fills);
+            }
+        }
     }
 }
 
