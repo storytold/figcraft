@@ -2,9 +2,10 @@
 //! canvas, and a property menu (reset, steps of ten, a colour). Each click, edit or menu choice
 //! calls the plugin back with the widget's state; it hands back the new state and the redrawn
 //! widget. Its menu's "Set count…" opens a panel (API 5) whose Set button redraws the widget. An SVG
-//! icon and a line (API 6) set off its label.
+//! icon and a line (API 6) set off its label, a one-line field of at most 40 characters with a
+//! placeholder (API 10).
 
-use figcraft_plugin_sdk::{Event, Input, Result, Value, Widget, close_ui, entry, json, render_widget, show_ui};
+use figcraft_plugin_sdk::{Event, Input, Result, TextField, Value, Widget, close_ui, entry, json, render_widget, show_ui};
 
 /// The count stays within ± this.
 const LIMIT: i64 = 999_999;
@@ -12,6 +13,8 @@ const LIMIT: i64 = 999_999;
 const COLORS: [&str; 4] = ["#1E1E1E", "#0D99FF", "#14AE5C", "#F24822"];
 /// Shown in the label field while it's empty.
 const PLACEHOLDER: &str = "Add a label";
+/// The longest label.
+const LABEL_CHARS: u32 = 40;
 /// Four tally marks and a stroke across them.
 const ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" fill="none" stroke="#757575" stroke-width="1.2" stroke-linecap="round"><path d="M2 2v8M4.5 2v8M7 2v8M9.5 2v8M1 9l10-6"/></svg>"##;
 
@@ -60,15 +63,26 @@ fn button(target: &str, name: &str, label: &str) -> Value {
            "children": [{"type": "text", "text": label, "size": 16, "bold": true, "color": "#1E1E1E"}]})
 }
 
+/// The label field showing `label`: one line of at most [`LABEL_CHARS`], and a placeholder while
+/// it's empty (API 10).
+fn label_field(label: &str) -> Value {
+    let mut v = TextField::new("label", label.trim()).placeholder(PLACEHOLDER).max_length(LABEL_CHARS).single_line().to_value();
+    if let Some(o) = v.as_object_mut() {
+        o.insert("name".into(), json!("Label"));
+        o.insert("size".into(), json!(12));
+        o.insert("color".into(), json!("#757575"));
+    }
+    v
+}
+
 /// The widget showing `c` under `label`.
 fn view(c: &Counter, label: &str) -> Value {
-    let (text, ink) = if label.trim().is_empty() { (PLACEHOLDER, "#B3B3B3") } else { (label, "#757575") };
     let (minus, plus) = if c.big { ("−10", "+10") } else { ("−", "+") };
     json!({"type": "frame", "name": "Counter", "layout": "vertical", "gap": 6, "padding": 12, "radius": 12, "align": "min",
            "fill": "#FFFFFF", "stroke": "#D9D9D9", "children": [
         {"type": "frame", "name": "Header", "layout": "horizontal", "gap": 6, "children": [
             {"type": "svg", "name": "Icon", "src": ICON},
-            {"type": "text", "name": "Label", "field": "label", "text": text, "size": 12, "color": ink},
+            label_field(label),
         ]},
         {"type": "line", "name": "Rule", "width": 120, "stroke": "#E6E6E6"},
         {"type": "frame", "name": "Row", "layout": "horizontal", "gap": 12, "children": [
@@ -164,7 +178,10 @@ mod tests {
         assert_eq!(Counter::from_state(&json!({"count": 3, "color": "junk"})), c(3));
         let v = view(&c(3), "Score");
         assert_eq!((v["children"][0]["children"][1]["text"].clone(), v["children"][2]["children"][1]["text"].clone()), (json!("Score"), json!("3")));
-        assert_eq!(view(&c(3), " ")["children"][0]["children"][1]["text"], PLACEHOLDER);
+        let empty = &view(&c(3), " ")["children"][0]["children"][1];
+        assert_eq!((empty["text"].clone(), empty["placeholder"].clone()), (json!(""), json!(PLACEHOLDER)), "FigCraft shows the placeholder");
+        let long = view(&c(3), &"x\n".repeat(40))["children"][0]["children"][1]["text"].clone();
+        assert_eq!(long.as_str().map(|s| (s.chars().count(), s.contains('\n'))), Some((LABEL_CHARS as usize, false)), "a label fits its field");
         assert_eq!(menu(&c(0))[2]["checked"], false);
         assert_eq!(v["children"][2]["children"][0]["hover"], json!({"fill": "#E0E0E0"}), "buttons darken under the pointer");
         assert!(run(Input::default()).is_err(), "it only runs as a widget");

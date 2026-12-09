@@ -88,6 +88,22 @@ fn text_of(s: &Session, id: NodeId) -> Result<TextData> {
     }
 }
 
+/// The settings of the widget field being edited, when it has any (API 10), and how many more
+/// characters it takes in place of the selection.
+fn field_settings(s: &Session) -> Option<(crate::widgets::FieldOptions, usize)> {
+    let te = s.ds().ok()?.text_edit.as_ref()?;
+    let doc = s.doc().ok()?;
+    crate::widgets::field_of(doc, te.id)?;
+    let o = crate::widgets::field_options(doc, te.id);
+    if !o.is_set() {
+        return None;
+    }
+    let (a, b) = range(te);
+    let len = doc.node(te.id)?.kind.text()?.char_count();
+    let room = o.max_chars().saturating_sub(len.saturating_sub(b.saturating_sub(a)));
+    Some((o, room))
+}
+
 /// Whether the text being edited is a code block's.
 fn in_code(s: &Session) -> bool {
     let Some(te) = s.ds().ok().and_then(|d| d.text_edit.as_ref()) else { return false };
@@ -96,9 +112,20 @@ fn in_code(s: &Session) -> bool {
 
 /// Start editing text node `id` with the caret at `caret` (None = select all).
 pub fn begin(s: &mut Session, id: NodeId, caret: Option<usize>, created: bool) -> Result<()> {
-    let t = text_of(s, id)?;
-    let n = t.char_count();
+    text_of(s, id)?;
     s.begin_interaction("Edit text")?;
+    // A widget's empty field showing its placeholder is edited empty, in the field's own colours.
+    {
+        let ds = s.ds_mut()?;
+        if crate::widgets::field_of(&ds.doc, id).is_some() && crate::widgets::field_value(&ds.doc, id).is_some_and(|v| v.is_empty()) {
+            let before = ds.doc.clone();
+            let doc = ds.doc_mut();
+            if crate::widgets::clear_placeholder(doc, id) {
+                crate::normalize(doc, &before);
+            }
+        }
+    }
+    let n = text_of(s, id)?.char_count();
     let ds = s.ds_mut()?;
     // Editing the same layer again (a double-click into a text just made) keeps it new.
     let created = created || ds.text_edit.as_ref().is_some_and(|te| te.id == id && te.created);
@@ -125,7 +152,8 @@ pub fn end(s: &mut Session) -> Result<()> {
         let ds = s.ds_mut()?;
         ds.selection = vec![w];
         ds.revision += 1;
-        if text_of(s, te.id).is_ok_and(|t| t.characters != value)
+        // A field showing its placeholder holds no value.
+        if crate::widgets::field_value(s.doc()?, te.id).is_some_and(|v| v != value)
             && let Err(e) = s.execute("widget.setText", &serde_json::json!({"id": w, "field": field, "value": value}))
         {
             s.message = Some(e.to_string());
@@ -286,6 +314,21 @@ fn insert_model(s: &mut Session, text: &str, ime_commit: bool) -> Result<ImeInse
         }
         return Ok(ImeInsertion::Nothing);
     }
+    // A widget's field with a single line or a length (API 10) takes line breaks as spaces and
+    // stops at its limit.
+    let normalized = match field_settings(s) {
+        Some((o, room)) => {
+            let fitted = o.fit(&normalized, room);
+            if fitted.is_empty() {
+                if ime_commit {
+                    clear_composition(s)?;
+                }
+                return Ok(ImeInsertion::Nothing);
+            }
+            fitted
+        }
+        None => normalized,
+    };
     // A commit the editor had to transform is an application edit, not a plain insertion.
     let mut outcome = if normalized == text { ImeInsertion::Plain } else { ImeInsertion::Transformed };
     let text = normalized;
@@ -574,6 +617,10 @@ pub fn key(s: &mut Session, key: &str, shift: bool, word: bool, line: bool) -> R
     let t = text_of(s, te.id)?;
     let chars: Vec<char> = t.characters.chars().collect();
     let n = chars.len();
+    // In a single-line widget field, Enter ends the edit and hands the value to the widget.
+    if key == "Enter" && field_settings(s).is_some_and(|(o, _)| o.single_line) {
+        return end(s);
+    }
     if matches!(key, "Tab" | "Backspace" | "Delete" | "Enter") && !word && !line && list_key(s, key, shift)? {
         return Ok(());
     }
@@ -1030,6 +1077,10 @@ fn rich_text_of(doc: &Document, id: NodeId, a: usize, b: usize) -> Option<RichTe
 /// this file doesn't have is dropped, a fill equal to the layer's is left to the layer, and the
 /// copied image data is added where this file lacks the key, as a pasted layer's is.
 pub fn insert_rich(s: &mut Session, rich: &RichText) -> Result<()> {
+    // A widget field with settings takes plain text, within its limits.
+    if field_settings(s).is_some() {
+        return insert(s, &rich.text);
+    }
     if s.ds()?.text_edit.is_some() {
         let doc = s.doc_mut()?;
         for (k, v) in &rich.images {

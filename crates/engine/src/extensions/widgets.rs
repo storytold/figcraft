@@ -11,14 +11,16 @@
 //! field's name and the plugin is called back), and a widget can have a small property menu
 //! (actions, toggles, a colour from a few) shown while it's selected (`widget.menu`). Since API 5 a
 //! callback can open the plugin's panel, whose callbacks get the widget and can redraw it
-//! ([`panel_callback`]). See `docs/plugins.md`.
+//! ([`panel_callback`]). Since API 10 a field can have a placeholder (drawn dimmer while it's
+//! empty, never its value), a `maxLength` and `singleLine` ([`field_options`]), which typing on
+//! the canvas and `widget.setText` both keep. See `docs/plugins.md`.
 
 use figcraft_color::{ImageScaleMode, Paint};
 use figcraft_doc::{Document, Node, NodeId, NodeKind, TextData};
 use figcraft_geom::{Affine, Point};
 use figcraft_plugin::widget::{MAX_IMAGE_BYTES, MAX_NODES, MAX_STATE_BYTES, check_menu, check_state, clean_field};
+pub use figcraft_plugin::{FieldOptions, MenuItem, MenuKind};
 use figcraft_plugin::{Instance, Manifest, RunOutput, UiChange, WidgetHover, WidgetKind, WidgetNode, WidgetRender};
-pub use figcraft_plugin::{MenuItem, MenuKind};
 use serde_json::{Map, Value, json};
 
 use crate::cmd::CommandSpec;
@@ -39,6 +41,12 @@ const TARGET: &str = "figcraft.widget.target";
 const FIELD: &str = "figcraft.widget.field";
 /// On a widget or a layer inside one: how it looks while the pointer is over it (JSON).
 const HOVER: &str = "figcraft.widget.hover";
+/// On an editable field's text layer: its settings (API 10: placeholder, length, single line; JSON).
+const FIELD_OPTIONS: &str = "figcraft.widget.field.options";
+/// On an editable field's text layer while it shows its placeholder: the field is empty.
+const PLACEHOLDER: &str = "figcraft.widget.field.placeholder";
+/// A placeholder is drawn in the field's own colours at this share of their opacity.
+const PLACEHOLDER_DIM: f32 = 0.5;
 /// Images in a widget are at most this many pixels on a side.
 const MAX_IMAGE_SIDE: u32 = 4096;
 /// All images of one widget together are at most this many pixels once decoded (four of the largest).
@@ -82,6 +90,58 @@ pub fn field_at(doc: &Document, hit: NodeId, p: Point) -> Option<NodeId> {
 pub fn field_of(doc: &Document, id: NodeId) -> Option<(NodeId, String)> {
     let field = doc.node(id).filter(|n| matches!(n.kind, NodeKind::Text(_)))?.plugin_data.get(FIELD)?.clone();
     Some((widget_of(doc, id)?, field))
+}
+
+/// The settings of editable field `id` (a text layer): none when it has none or they're unusable
+/// (they may come from a file).
+pub fn field_options(doc: &Document, id: NodeId) -> FieldOptions {
+    doc.node(id)
+        .and_then(|n| n.plugin_data.get(FIELD_OPTIONS))
+        .filter(|s| s.len() <= MAX_STATE_BYTES)
+        .and_then(|s| serde_json::from_str::<FieldOptions>(s).ok())
+        .filter(|o| o.check().is_ok())
+        .unwrap_or_default()
+}
+
+/// The value editable field `id` shows: its text, or nothing while it shows its placeholder.
+pub fn field_value(doc: &Document, id: NodeId) -> Option<String> {
+    let n = doc.node(id)?;
+    let t = n.kind.text()?;
+    Some(if n.plugin_data.contains_key(PLACEHOLDER) { String::new() } else { t.characters.clone() })
+}
+
+/// Show `value` in editable field `id`, or its placeholder (in its colours, dimmer) when `value` is
+/// empty and it has one. The placeholder is only drawn: the field's value stays empty.
+fn show_value(doc: &mut Document, id: NodeId, value: &str, cmd: &str) -> Result<()> {
+    let placeholder = field_options(doc, id).placeholder;
+    let shows = value.is_empty() && !placeholder.is_empty();
+    let text = Map::from_iter([("characters".to_string(), Value::String(if shows { placeholder } else { value.to_string() }))]);
+    crate::cmd::props::apply(cmd, doc, id, &text)?;
+    let n = doc.get_mut(id)?;
+    let dim: Option<Vec<Paint>> = shows.then(|| n.fills.iter().map(|p| Paint { opacity: p.opacity * PLACEHOLDER_DIM, ..p.clone() }).collect());
+    let was = if shows { n.plugin_data.insert(PLACEHOLDER.into(), "1".into()) } else { n.plugin_data.remove(PLACEHOLDER) };
+    if let NodeKind::Text(t) = &mut n.kind
+        && (shows || was.is_some())
+    {
+        let len = t.char_count();
+        t.restyle(0, len, |s| s.fills.clone_from(&dim));
+    }
+    Ok(())
+}
+
+/// Take the placeholder out of editable field `id` when it shows it, so typing starts in an empty
+/// field in the field's own colours. Whether it showed one.
+pub(crate) fn clear_placeholder(doc: &mut Document, id: NodeId) -> bool {
+    let Ok(n) = doc.get_mut(id) else { return false };
+    if n.plugin_data.remove(PLACEHOLDER).is_none() {
+        return false;
+    }
+    if let NodeKind::Text(t) = &mut n.kind {
+        let len = t.char_count();
+        t.replace_range(0, len, "");
+        t.restyle(0, 0, |s| s.fills = None);
+    }
+    true
 }
 
 /// The layers of a widget under page point `p` that change while the pointer is over them (the
@@ -196,6 +256,9 @@ fn callback(s: &mut Session, p: &InstalledPlugin, w: NodeId, event: Option<Value
     match out.widget.take() {
         Some(r) if m.api < 4 && r.uses_api_4() => return Err(bad("widget.render", format!("{}: fields and menus need plugin API 4", m.name))),
         Some(r) if m.api < 6 && r.uses_api_6() => return Err(bad("widget.render", format!("{}: lines and SVG need plugin API 6", m.name))),
+        Some(r) if m.api < 10 && r.uses_api_10() => {
+            return Err(bad("widget.render", format!("{}: a field's placeholder, maxLength and singleLine need plugin API 10", m.name)));
+        }
         Some(r) => build(s, &m.id, w, &r)?,
         None if inserting => return Err(bad("widget.insert", format!("{} drew no widget", m.name))),
         None => {}
@@ -231,6 +294,9 @@ pub(crate) fn panel_callback(
             e
         })?;
         if let Some(r) = out.widget.take() {
+            if m.api < 10 && r.uses_api_10() {
+                return Err(bad("widget.render", format!("{}: a field's placeholder, maxLength and singleLine need plugin API 10", m.name)));
+            }
             build(s, &m.id, w, &r)?;
         }
         Ok(out)
@@ -317,6 +383,10 @@ fn add(doc: &mut Document, parent: NodeId, d: &WidgetNode, cmd: &str, pixels: &m
     }
     doc.insert(n, parent, None)?;
     crate::cmd::props::apply(cmd, doc, id, &props(d, false))?;
+    // Once it has its colours, an empty field shows its placeholder.
+    if d.kind == WidgetKind::Text && d.options.is_set() {
+        show_value(doc, id, &d.text, cmd)?;
+    }
     d.children.iter().try_for_each(|c| add(doc, id, c, cmd, pixels))
 }
 
@@ -348,6 +418,9 @@ fn mark(n: &mut Node, d: &WidgetNode) {
     }
     if !d.field.is_empty() {
         n.plugin_data.insert(FIELD.into(), d.field.clone());
+    }
+    if let Some(o) = d.options.is_set().then(|| serde_json::to_string(&d.options).ok()).flatten() {
+        n.plugin_data.insert(FIELD_OPTIONS.into(), o);
     }
     set_hover(n, d.hover.as_ref());
 }
@@ -498,7 +571,20 @@ fn set_text(s: &mut Session, p: &Value) -> Result<Value> {
     if !all.contains(&field) {
         return Err(bad(cmd, format!("the widget has no field `{field}` (it has: {})", all.join(", "))));
     }
+    // The field's layers (more than one may show it): the first one's settings apply (API 10).
+    let layers: Vec<NodeId> = {
+        let doc = s.doc()?;
+        doc.subtree(w)
+            .into_iter()
+            .filter(|l| doc.node(*l).is_some_and(|n| n.plugin_data.get(FIELD) == Some(&field) && matches!(n.kind, NodeKind::Text(_))))
+            .collect()
+    };
+    let options = match layers.first() {
+        Some(l) => field_options(s.doc()?, *l),
+        None => FieldOptions::default(),
+    };
     let value = match p.get("value") {
+        Some(Value::String(v)) if options.is_set() => options.clean(v).map_err(|e| bad(cmd, e))?,
         Some(Value::String(v)) => clean_field(v).map_err(|e| bad(cmd, e))?,
         _ => return Err(bad(cmd, "`value` required (text)")),
     };
@@ -512,11 +598,8 @@ fn set_text(s: &mut Session, p: &Value) -> Result<Value> {
         state.insert(field.clone(), Value::String(value.clone()));
         check_state(&state).map_err(|e| bad(cmd, e))?;
         let doc = ds.doc_mut();
-        let text = Map::from_iter([("characters".to_string(), Value::String(value))]);
-        for l in doc.subtree(w) {
-            if doc.node(l).is_some_and(|n| n.plugin_data.get(FIELD) == Some(&field) && matches!(n.kind, NodeKind::Text(_))) {
-                crate::cmd::props::apply(cmd, doc, l, &text)?;
-            }
+        for l in &layers {
+            show_value(doc, *l, &value, cmd)?;
         }
         doc.get_mut(w)?.plugin_data.insert(STATE.into(), Value::Object(state).to_string());
         crate::normalize(doc, &before);
@@ -594,7 +677,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "widget.setText",
             "Edit widget field",
-            "{id (a widget or a layer in one), field (see widget.list), value (text, up to 1000 characters), fuel?} sets an editable field as typing in it would: the value goes into the state under the field's name and the plugin is called back; one undo step → like widget.insert",
+            "{id (a widget or a layer in one), field (see widget.list), value (text, up to 1000 characters or the field's maxLength; line breaks become spaces in a single-line field), fuel?} sets an editable field as typing in it would: the value goes into the state under the field's name and the plugin is called back; one undo step → like widget.insert",
             false,
             set_text
         ),

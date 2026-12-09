@@ -22,8 +22,9 @@ permissions its manifest asks for, and nothing more.
   (frames with auto layout, text, shapes, images), FigCraft builds it, and a click on one of its
   parts calls the plugin back to redraw it from its state, which is kept in the document. Since
   API 4 a widget can also have editable text fields and a small property menu, since API 5 it
-  can open its plugin's panel, whose buttons and fields redraw it, and since API 6 it can draw
-  lines and SVG pictures.
+  can open its plugin's panel, whose buttons and fields redraw it, since API 6 it can draw
+  lines and SVG pictures, and since API 10 its fields can have a placeholder, a length limit and a
+  single line.
 - **Permissions.** The manifest says whether the plugin only reads the document or may edit it, and
   can narrow the commands it may call. FigCraft enforces both. Since API 8 it can also name
   libraries it ships, which it may then enable in the open file, and since API 9 web hosts it may
@@ -178,6 +179,16 @@ rest of it. A widget can also carry a property menu: while it is the only layer 
 small bar over it shows its actions and toggles as buttons and its colour choices as swatches;
 using one calls the plugin back, one undo step. The labels are the plugin's own text.
 
+**Field settings (API 10).** A field can have three settings of its own. A **placeholder** is shown
+in the field's colours at half their opacity while the field is empty; it is never the field's
+value (the state keeps an empty value), and a double-click into the field starts typing in an empty
+field. A **maximum length** stops typing and pasting at that many characters (a paste is cut
+short), and `widget.setText` refuses a longer value. A **single-line** field takes Enter as the end
+of the edit, which hands the value to the widget, and turns line breaks in pasted text, and in
+`widget.setText` values, into spaces. A field without them behaves as it did in API 4. The
+settings live with the widget's layers, so they are the same on the canvas, on boards and in a
+presented prototype, where an empty field shows its placeholder too (fields aren't edited there).
+
 In a presented prototype (the presenter or the preview pane) clicks on a widget's clickable parts
 call its plugin back the same way, with the same limits, but on the prototype's own copy of the
 file: the widget changes in the prototype only, the file and its undo history stay as they are,
@@ -223,7 +234,7 @@ plugins: import them in the script.
 | `plugins.manage` | `{}` | Opens the Plugins window; returns the list like `plugin.list`. |
 | `widget.insert` | `{plugin, x?, y?, fuel?}` | Puts widget plugin `plugin`'s widget on the current page, its top-left at `x`, `y` (default: centred in the view), and selects it; the plugin draws it. One undo step. Returns `{id, plugin, state, targets, fields, menu, output, logs, calls, fuel}`: `targets` are the names of its clickable parts, `fields` of its editable fields, `menu` its property menu items. |
 | `widget.click` | `{id, target, fuel?}` | Clicks part `target` of widget `id` (or of the widget a layer `id` is in), as a click on the canvas would: the plugin is called back and redraws it. One undo step; returns like `widget.insert`. |
-| `widget.setText` | `{id, field, value, fuel?}` | Sets editable field `field` of widget `id` (or of the widget a layer `id` is in) to the text `value`, as editing it on the canvas would: the value (at most 1,000 characters, cleaned) goes into the state under the field's name and into the field's text, and the plugin is called back. One undo step; returns like `widget.insert`. |
+| `widget.setText` | `{id, field, value, fuel?}` | Sets editable field `field` of widget `id` (or of the widget a layer `id` is in) to the text `value`, as editing it on the canvas would: the value (at most 1,000 characters or the field's `maxLength`, cleaned; in a single-line field line breaks become spaces) goes into the state under the field's name and into the field's text, and the plugin is called back. One undo step; returns like `widget.insert`. |
 | `widget.menu` | `{id, item, value?, fuel?}` | Uses item `item` of widget `id`'s property menu, as its bar would: an action takes no `value`; a toggle takes `true` or `false` (default: the opposite of now); a colour takes one of its options (hex, any case). The plugin is called back. One undo step; returns like `widget.insert`. |
 | `widget.hover` | `{ids?}` | Shows the hover styles of widget layers `ids`, as the canvas does while the pointer is over them: a live preview with no undo step, which the next command (or no `ids`) ends. Returns `{hovering}`. |
 | `widget.list` | `{}` | `{widgets: [{id, plugin, name, page, state, targets, fields, menu}]}`: every widget in the file. |
@@ -330,7 +341,7 @@ does, but there is no folder to keep a plugin in, so it lasts as long as the pag
 | `main` | Required. The module, a `.wasm` path relative to the manifest, inside its folder. |
 | `icon` | Optional: an `.svg` or `.png` file in the plugin's `assets` folder (`"icon.svg"`; `"assets/icon.svg"` reads the same), 256 KB at most, drawn in the plugin's 18 pt tile in the Actions palette (Plugins & widgets, Recents) and Manage plugins, fitted and with rounded corners. Without one, or when it can't be read or drawn, the tile shows the name's first letter. A plugin published to a directory must ship the icon it names, within 256 KB. The browser build keeps no plugin folder, so there a plugin's tile always shows the letter (on its `color`). |
 | `color` | Optional: the tile's background, `#RRGGBB`. It shows behind the letter (in black or white, whichever reads better) and behind a transparent icon. |
-| `api` | The plugin API version the plugin was written for: `1` (the default), `2` (panels and settings), `3` (widgets), `4` (saving files, widget fields and property menus), `5` (panels from widgets), `6` (widget lines and SVG), `7` (the time), `8` (libraries it ships) or `9` (reading the web). A manifest asking for a newer one than FigCraft runs is refused, so a plugin that needs panels, widgets, `saveFile`, `libraries` or `network` fails clearly on an older FigCraft. |
+| `api` | The plugin API version the plugin was written for: `1` (the default), `2` (panels and settings), `3` (widgets), `4` (saving files, widget fields and property menus), `5` (panels from widgets), `6` (widget lines and SVG), `7` (the time), `8` (libraries it ships), `9` (reading the web) or `10` (widget field settings). A manifest asking for a newer one than FigCraft runs is refused, so a plugin that needs panels, widgets, `saveFile`, `libraries` or `network` fails clearly on an older FigCraft. |
 | `permissions.saveFile` | API 4: `true` lets the plugin offer a file to save (an exporter's output). FigCraft asks the user where it goes with its own Save dialog (a download in the browser); the plugin never gets a path. Manage plugins lists it ("can save files"). A plugin directory's entries don't carry it (their wire format stays as it is), so installing any API 4 plugin from one says it may offer files to save. |
 | `widget` | API 3: `true` when the plugin draws a widget (it's listed in Plugins ▸ Widgets). |
 | `permissions.access` | `read` (the default): commands that leave the document as it is; such plugins also run from Developer Mode's Inspect tab. `write`: edits too. |
@@ -392,13 +403,13 @@ allocation or copy. This also applies when the configured per-call overhead is z
 read is charged for the bytes actually returned, not the requested buffer size. `calls` counts
 every ABI import, including calls which only query the reply length.
 
-## ABI (version 9)
+## ABI (version 10)
 
 Version 2 adds panels and settings to version 1, version 3 adds widgets, version 4 adds
 `save_file` and widget fields and property menus (new keys in the widget description and new
-widget events), version 5 lets a widget open its plugin's panel (no new imports), and version 6 adds lines and SVG to the widget description, version 9 adds `http_request`; a module written for an older version runs unchanged and gets the input it always
+widget events), version 5 lets a widget open its plugin's panel (no new imports), and version 6 adds lines and SVG to the widget description, version 9 adds `http_request`, version 10 adds a field's `placeholder`, `maxLength` and `singleLine` to the widget description; a module written for an older version runs unchanged and gets the input it always
 got. A widget description with a field or a menu from a plugin whose manifest says `3` is refused, as
-is one with a line or an SVG from a manifest that says less than `6`,
+is one with a line or an SVG from a manifest that says less than `6`, and one with a field setting from a manifest that says less than `10`,
 and a FigCraft that runs an older API refuses a manifest that asks for `4` when it's imported. Strings are UTF-8 `(ptr, len)` pairs in the plugin's linear memory; all values
 are `i32`.
 
@@ -526,7 +537,10 @@ ignored in auto layout), `width` and `height`, `fill` and `stroke` (hex colours)
 layout) and `children`;
 with auto layout it hugs its contents on an axis without a size. A text has `text`, `size`,
 `color` and `bold` (with a `width` it wraps), and with API 4 may have a `field` (a name like a
-target's): the text is then an editable field showing its current value. An image has `data`, the image's bytes (PNG, JPEG…)
+target's): the text is then an editable field showing its current value. With API 10 a field may
+also have a `placeholder` (text shown, dimmer, while the field is empty: give `text` as `""`), a
+`maxLength` (1 to 1,000 characters) and `singleLine` (`true`: no line breaks); its `text` must fit
+them, and anything other than a field takes none of them. An image has `data`, the image's bytes (PNG, JPEG…)
 as base64, usually carried in the module itself; without a size it takes the image's.
 With API 6, a line is `width` long (100 without one), with `stroke` (black without one) and
 `strokeWeight` (1); it has no height, so a click needs a clickable frame around it. An SVG has `src`,
@@ -570,8 +584,9 @@ colours, and optionally `value`, one of them: the current one). Every redraw rep
   button; the palette
   picked last is remembered as a setting for next time. **From hex colours…** takes a palette of
   hex colours in the parameters form.
-- **Counter** (`counter`, API 5): a widget, a count between − and + buttons under a label; each
-  click changes the count kept in the widget's state, a double-click on the label edits it, and its
+- **Counter** (`counter`, API 10): a widget, a count between − and + buttons under a label; each
+  click changes the count kept in the widget's state, a double-click on the label edits it (one
+  line of at most 40 characters, "Add a label" while it's empty), and its
   menu resets the count, counts in tens or colours it; its **Set count…** opens a panel whose Set
   button redraws the widget with the count entered. It only reads the document.
 - **Export names** (`export-names`, API 4): saves the names of the selected layers (optionally the
@@ -643,7 +658,9 @@ description may have fields and a `menu`; with `"permissions": {"saveFile": true
 never learns a path. With `"api": 7`, `input.now_ms` and `input.utc_offset_min`. With `"api": 8`
 and `"permissions": {"libraries": [...]}`, `call("library.add", &json!({"path": "icons.figcraft"}))`
 enables a library from its `assets` folder. With `"api": 9` and `"permissions": {"network": {...}}`,
-`http_request("GET", "https://catalogue.example.org/icons.json")` reads it. Outside
+`http_request("GET", "https://catalogue.example.org/icons.json")` reads it. `TextField` describes
+a field (`TextField::new("label", &value).to_value()`), and with `"api": 10` its settings:
+`.placeholder("Add a label")`, `.max_length(40)`, `.single_line()`. Outside
 WebAssembly every host call fails, so the plugin's own logic can be unit-tested with `cargo test`.
 
 Any language that compiles to WebAssembly works the same way: export `memory` and `figcraft_run`,
@@ -657,7 +674,7 @@ import what you need from `figcraft`.
   keeps what it installs only as long as the page.
 - Plugins written for other apps (JavaScript plugins) don't run.
 - Widgets: clicks, field edits and menu items are their only events (no hover or timers), a field
-  is plain text (no placeholder, length or single-line setting), and their layers are frames, text, rectangles, ellipses and images only (no
+  is plain text (no formatting, and no editing in a presented prototype), and their layers are frames, text, rectangles, ellipses and images only (no
   vectors, components or variables).
 - Panels: no free layout inside a panel; images can't be clicked.
 - Libraries: a plugin enables only library files it ships; it can't enable a team library on a
