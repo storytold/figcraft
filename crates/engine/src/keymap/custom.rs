@@ -294,10 +294,16 @@ fn larger_than_a_file(v: &Value) -> bool {
 /// Command id to its keys, as the preferences keep them.
 type Keys = BTreeMap<String, Vec<String>>;
 
+/// `keys` (the preferences' `shortcuts`) as a shortcuts file, the one `pref.shortcutsExport` writes
+/// and `pref.shortcutsImport` reads.
+pub fn file(keys: &Keys) -> Value {
+    json!({"format": FILE_FORMAT, "version": FILE_VERSION, "shortcuts": keys})
+}
+
 /// `pref.shortcutsExport`: the user's own keys as a shortcuts file, written to `path` or returned.
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "pref.shortcutsExport";
-    let file = json!({"format": FILE_FORMAT, "version": FILE_VERSION, "shortcuts": s.prefs.shortcuts});
+    let file = file(&s.prefs.shortcuts);
     let text = serde_json::to_string_pretty(&file).map_err(|e| bad(CMD, e.to_string()))?;
     let count = s.prefs.shortcuts.len();
     Ok(match crate::params::string(p, "path") {

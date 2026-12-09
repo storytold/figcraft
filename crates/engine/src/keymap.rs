@@ -11,7 +11,9 @@
 
 mod custom;
 
-pub use custom::{MAX_FILE as MAX_SHORTCUTS_FILE, MAX_KEYS, active, canonical, command_id, custom, holders, is_custom, reserved, set_custom};
+pub use custom::{
+    MAX_FILE as MAX_SHORTCUTS_FILE, MAX_KEYS, active, canonical, command_id, custom, file as shortcuts_file, holders, is_custom, reserved, set_custom,
+};
 pub(crate) use custom::{read as read_custom, specs};
 
 /// Which platform's keys to use.
