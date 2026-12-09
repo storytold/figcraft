@@ -646,7 +646,8 @@ fn browse_tab(app: &mut FigApp, ui: &mut Ui, t: &Tokens) -> Option<Manage> {
     asked
 }
 
-/// "1.2.0 · by Ada · 54 KB · can edit the document" under a directory plugin's name.
+/// "1.2.0 · by Ada · 54 KB · can edit the document · reads from the web: api.example.org" under a
+/// directory plugin's name.
 fn entry_summary(e: &PluginEntry) -> String {
     let mut parts = vec![e.version.clone()];
     if !e.author.is_empty() {
@@ -654,6 +655,9 @@ fn entry_summary(e: &PluginEntry) -> String {
     }
     parts.push(size(e.bytes));
     parts.push(access_text(&e.access).to_string());
+    if !e.hosts.is_empty() {
+        parts.push(trf("reads from the web: {hosts}", &[("hosts", &e.hosts.join(", "))]));
+    }
     parts.join(" · ")
 }
 
@@ -716,10 +720,24 @@ fn confirm_window(app: &mut FigApp, ctx: &Context, t: &Tokens) {
         for a in asks {
             ui.add(egui::Label::new(RichText::new(format!("•  {a}")).font(regular(11.0)).color(t.text)).wrap());
         }
+        // The hosts it reads from the web, approved as an imported plugin's are.
+        if !e.hosts.is_empty() {
+            ui.add_space(10.0);
+            ui.label(RichText::new(tr("It asks permission to read from the web:")).font(semibold(11.0)).color(t.text));
+            for host in &e.hosts {
+                ui.add(egui::Label::new(RichText::new(format!("•  https://{host}")).font(regular(11.0)).color(t.text)).wrap());
+            }
+        }
         ui.add_space(8.0);
         widgets::label(
             ui,
-            tr("Plugins run in FigCraft's sandbox, without files, network or clock. Install only plugins you trust."),
+            if e.hosts.is_empty() {
+                tr("Plugins run in FigCraft's sandbox, without files, network or clock. Install only plugins you trust.")
+            } else {
+                tr(
+                    "FigCraft makes each request for it, without your cookies or sign-ins, and follows no redirects. What it reads can reach your document. Install only plugins you trust.",
+                )
+            },
             t.text_secondary,
         );
         ui.add_space(4.0);
@@ -740,7 +758,7 @@ fn confirm_window(app: &mut FigApp, ctx: &Context, t: &Tokens) {
     }
     if install {
         // The window stays open (Installing…) until the download is in; an error leaves it open.
-        let params = json!({"id": e.id, "version": e.version, "sha256": e.sha256, "server": server, "confirm": true});
+        let params = json!({"id": e.id, "version": e.version, "sha256": e.sha256, "hosts": e.hosts, "server": server, "confirm": true});
         app.ui.plugins_manage.updating = app.ui.plugins_manage.confirm_update.then(|| e.id.clone());
         app.run_background(
             ctx,

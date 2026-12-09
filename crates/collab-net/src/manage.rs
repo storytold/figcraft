@@ -164,19 +164,26 @@ pub fn plugins(server: &Endpoint, key: &str, req: PluginReq, limits: &NetLimits,
         ServerMsg::Plugins(r) => Some(*r),
         _ => None,
     };
-    let open = OpenPlugins { protocol: PROTOCOL, key: key.to_string(), client_version: env!("CARGO_PKG_VERSION").to_string() };
+    let client_version = format!("{} {}", env!("CARGO_PKG_VERSION"), message::PLUGIN_HOSTS);
+    let open = OpenPlugins { protocol: PROTOCOL, key: key.to_string(), client_version };
     let mut ws = connect(server, limits, timeout)?;
     send(&mut ws, &ClientMsg::OpenPlugins(open))?;
-    match reply(&mut ws, limits, pick) {
-        Ok(PluginReply::Ready { .. }) => {}
+    let hosts = match reply(&mut ws, limits, pick) {
+        Ok(PluginReply::Ready { .. }) => false,
+        Ok(PluginReply::ReadyWithHosts { .. }) => true,
         // An older server can't read the request at all.
         Err(e) => return Err(directory_error(server, e)),
         Ok(other) => return Err(format!("the server answered {other:?} instead of opening its plugin directory")),
+    };
+    // A plugin that reads from the web isn't published where its hosts couldn't be shown.
+    if matches!(req, PluginReq::PublishWithHosts { .. }) && !hosts {
+        close(ws);
+        return Ok(PluginReply::Failed { reason: message::NO_PLUGIN_HOSTS.into() });
     }
     send(&mut ws, &ClientMsg::Plugins(req))?;
     let r = reply(&mut ws, limits, pick)?;
     close(ws);
-    Ok(r)
+    Ok(r.plain())
 }
 
 /// A WebSocket to `server` that waits for answers up to the request-reply timeout (a large upload

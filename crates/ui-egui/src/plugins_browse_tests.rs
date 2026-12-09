@@ -4,7 +4,8 @@
 //! network does), Browse and Install show that they're on their way and can be cancelled, the
 //! window keeps working meanwhile, and the installed plugin is saved at once. A newer version found
 //! in the background is offered in the Installed tab and updates the plugin, after the confirmation
-//! when its permissions change.
+//! when its permissions change. A plugin that reads the web shows its hosts in its row and its
+//! confirmation.
 
 use std::sync::{Arc, Mutex};
 
@@ -28,7 +29,7 @@ fn reply(bytes: &[u8], req: PluginReq) -> PluginReply {
 }
 
 /// [`reply`] from a directory whose latest version is `version` (`bytes` is its bundle); the entry
-/// shows the commands the bundle's manifest asks for, as a real directory does.
+/// shows the commands and web hosts the bundle's manifest asks for, as a real directory does.
 fn reply_version(bytes: &[u8], version: &str, req: PluginReq) -> PluginReply {
     let manifest = Bundle::decode(bytes, usize::MAX).unwrap().check().unwrap();
     let entry = PluginEntry {
@@ -38,6 +39,7 @@ fn reply_version(bytes: &[u8], version: &str, req: PluginReq) -> PluginReply {
         author: "Ada".into(),
         access: "write".into(),
         commands: manifest.permissions.commands,
+        hosts: manifest.permissions.network.map(|n| n.allowed_domains).unwrap_or_default(),
         bytes: bytes.len() as u64,
         sha256: sha256_hex(bytes),
         ..PluginEntry::default()
@@ -206,6 +208,37 @@ fn install_asks_first_and_then_installs() {
     assert_eq!(u.app.ui.plugins_manage.confirm, None);
     u.frame(vec![]);
     assert!(named(&mut u, "Install").is_empty() && !named(&mut u, "Remove").is_empty(), "the row now offers Remove");
+}
+
+#[test]
+fn a_plugin_that_reads_the_web_shows_its_hosts_before_it_installs() {
+    let wasm =
+        wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "figcraft_run") (param i32) (result i32) i32.const 0))"#).unwrap();
+    let manifest = json!({"id": ID, "name": "Grid maker", "version": "1.0.0", "main": "g.wasm", "api": 9,
+                          "permissions": {"access": "write", "commands": ["shape.rectangle"], "network": {"allowedDomains": ["api.example.org"]}}});
+    let bytes = Bundle { manifest: manifest.to_string(), wasm, assets: Vec::new() }.encode();
+    let fetched = Arc::new(Mutex::new(0));
+    let mut s = Session::new();
+    s.live.install(Box::new(Link(fetched.clone(), bytes)));
+    s.execute("plugin.directory.list", &json!({"server": "ws://127.0.0.1:9/"})).unwrap();
+    let mut u = Ui::new(s);
+    u.app.ui.plugins_window = true;
+    u.app.ui.plugins_manage.tab = PluginsTab::Browse;
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    assert!(shows(&mut u, "reads from the web: api.example.org"), "the row shows the hosts");
+    let row_at = centre(&named(&mut u, "Install")[0]);
+    click(&mut u, row_at);
+    u.frame(vec![]);
+    for shown in ["It asks permission to read from the web:", "https://api.example.org", "without your cookies or sign-ins"] {
+        assert!(shows(&mut u, shown), "the confirmation shows {shown:?}");
+    }
+    assert!(!shows(&mut u, "without files, network or clock"));
+    assert_eq!(*fetched.lock().unwrap(), 0, "nothing is downloaded before the user confirms");
+    let confirm = named(&mut u, "Install").into_iter().map(|n| centre(&n)).find(|p| p.distance(row_at) > 4.0).unwrap();
+    click(&mut u, confirm);
+    assert_eq!(u.app.session.prefs.plugins.len(), 1, "installed once approved");
+    assert_eq!(u.app.session.prefs.plugins[0].manifest.permissions.network.as_ref().unwrap().allowed_domains, ["api.example.org"]);
 }
 
 #[test]
