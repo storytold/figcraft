@@ -78,13 +78,18 @@ Features the reference tool has today that no milestone listed (how they were fo
 [target-app-parity](target-app-parity.md#missing-features-found-in-the-2026-12-09-review)). Each
 is one pull request, can start without waiting for other work unless noted, and has its brief
 (what to build, where, how to tell it is done) in [`gaps.md`](gaps.md). **Their hours are not in
-the milestone table above: add them to it.** M3 gains 4–8 h, M6 3–6 h and M9 6–12 h, 13–26 h in
-all; the M13 row already holds the AI tools.
+the milestone table above: add them to it.** M3 gains 8–16 h, M4 12–24 h, M6 3–6 h (and 20–40 h
+for live code on the canvas once the owner decides on it) and M9 6–12 h: 29–58 h in all, without
+live code. The M13 row already holds the AI tools.
 
 | Milestone | Feature | Gap | Hours |
 |---|---|---|---|
 | M3 | Check designs: hard-coded values listed with the styles and variables that match, bound with Apply | [25](gaps.md#25-checking-designs-against-the-design-system) | 4–8 |
+| M3 | Design-language documents: Markdown on the canvas linking layers, components and variables, read by agents | [31](gaps.md#31-design-language-documents) | 4–8 |
+| M4 | 3D rotation of layers around x and y, in perspective, with its CSS | [29](gaps.md#29-3d-rotation-of-layers) | 6–12 |
+| M4 | Shaders written as code, animated and following the pointer (after the Shader effect, landed) | [30](gaps.md#30-shaders-written-as-code-animated-and-following-the-pointer) | 6–12 |
 | M6 | Developer Mode code in UIKit and Android view XML | [26](gaps.md#26-code-in-uikit-and-android-views) | 3–6 |
+| M6 | Live code on the canvas (**owner decision** on the runtime first) | [32](gaps.md#32-live-code-on-the-canvas) | 20–40 |
 | M9 | Passwords and expiry on share links (needs a security review) | [28](gaps.md#28-passwords-and-expiry-on-share-links) | 2–4 |
 | M9 | Embed code for a file, frame or prototype on another page; follows #1975 (prototypes in the browser, open), and the hours are for the embedding alone | [27](gaps.md#27-embedding-a-file-or-prototype-in-another-page) | 4–8 + #1975 |
 | M13 | One-click AI tools beside the in-app agent: rename layers, image tools, visual search (owner decision on models) | [19](gaps.md#19-ai-features) | in 30–60 |
@@ -93,6 +98,7 @@ all; the M13 row already holds the AI tools.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-10 | minor | Four more features found missing in the reference tool's public release notes of 23 June to 4 December 2026, placed in M3, M4 and M6 (gaps 29–32); the hours note covers them. Milestone percentages unchanged. |
 | 2026-12-09 | minor | Features found missing in a review of the reference tool's current features against the code, placed in milestones M3, M6, M9 and M13 (gaps 25–28, and gap 19's remaining AI tools). Milestone percentages and hours unchanged. |
 | 2026-12-07 | minor | M5, #555: key/gamepad triggers fire on press or on release, each with an optional hold time (a press waits until the key or button has been held that long, a release fires only after such a hold). |
 | 2026-12-07 | minor | #860: Effects gain a Shader: a generated pattern (waves, rings, swirl or plasma) between two colours over a layer, with scale and angle, in the layer's own coordinates; it recolours the layer within its own coverage (translucent fills and soft edges keep their opacity). Design panel, `effect.add` / `effect.set`, canvas, PNG, and PDF and SVG as embedded renders. Limits: built-in patterns only (no custom shader code); `.fig` and Android Vector Drawable export leave it out with a warning; generated CSS notes it. |

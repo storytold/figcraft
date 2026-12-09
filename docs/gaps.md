@@ -42,6 +42,10 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 | 26 | Code in UIKit and Android views (M6) | Feature | 3–6 | [dev-mode-parity](dev-mode-parity.md) |
 | 27 | Embedding a file or prototype in another page (M9) | Feature | 4–8 | [collaboration-parity](collaboration-parity.md) |
 | 28 | Passwords and expiry on share links (M9) | Feature | 2–4 | [collaboration-parity](collaboration-parity.md) |
+| 29 | 3D rotation of layers (M4) | Feature | 6–12 | [target-app-parity](target-app-parity.md) |
+| 30 | Shaders written as code, animated and following the pointer (M4) | Feature | 6–12 | [target-app-parity](target-app-parity.md) |
+| 31 | Design-language documents on the canvas (M3) | Feature | 4–8 | [components-parity](components-parity.md) |
+| 32 | Live code on the canvas (M6, **owner decision**) | Feature | 20–40 | [dev-mode-parity](dev-mode-parity.md) |
 
 ## Entries
 
@@ -832,10 +836,72 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 - **Estimate:** 2–4 h. M9; builds on the share links that landed. Touches authentication, so it
   needs a security review.
 
+### 29. 3D rotation of layers
+- **Missing:** a layer turns only in the plane of the page. The reference tool (since June 2026,
+  with canvas handles since November) turns a layer around its x and y axes too, in perspective,
+  and the handoff mode gives the CSS for it.
+- **Build:** `rotationX`, `rotationY` and a perspective distance on a layer in `crates/doc`, set
+  through `node.set` and fields under Rotation in the Design panel, with handles on the canvas; the
+  renderer draws the layer's own image through a projective warp (tiny-skia draws affine transforms
+  only, so the warp is a mesh or a per-pixel inverse map in `crates/render`); PNG, PDF and SVG
+  exports embed that render; Inspect writes `transform: perspective(...) rotateX(...) rotateY(...)`;
+  Motion can key the two angles; the `.fig` export leaves them out with a note.
+- **Done when:** a rectangle turned 60° around y looks narrower on its far side than its near
+  side on the canvas and in a PNG export, its hit area follows the drawn shape, 0° draws as before,
+  Inspect shows the CSS, and one undo puts it back.
+- **Estimate:** 6–12 h. M4; builds on nothing else.
+
+### 30. Shaders written as code, animated and following the pointer
+- **Missing:** the Shader effect (#860) draws one of four built-in patterns. The reference tool's
+  shaders (June 2026, extended in September) are programs: their code can be read and changed,
+  they move over time and follow the pointer in a prototype, and they are shared through
+  libraries. Making one from a prompt belongs to the AI tools (gap 19).
+- **Build:** a shader kind whose source is a small per-pixel expression language with named
+  parameters, `time` and `pointer` inputs, parsed and checked in `crates/doc` (the prototype
+  expressions in `proto_expr.rs` are the model) and evaluated in `crates/render` within an
+  operation budget per pixel, so an untrusted file can't stall the canvas; a code field with errors
+  shown under it in the Design panel; the parameters as fields; animation played in the presenter
+  and the Motion preview, the pointer read there; shaders kept in effect styles so libraries carry
+  them.
+- **Done when:** the four built-in patterns can be written in the language and draw the same; an
+  edited source redraws the layer; a syntax error is shown and draws nothing instead of failing;
+  a shader using `time` moves in the presenter, one using `pointer` follows it; a source past the
+  budget is refused with a reason.
+- **Estimate:** 6–12 h. M4; builds on the Shader effect that landed.
+
+### 31. Design-language documents
+- **Missing:** a team's rules for its design (voice, spacing, when to use which component) live
+  outside the file. The reference tool (October 2026) keeps them as Markdown documents on the
+  canvas that point at its layers, components and variables, and its assistant follows them.
+- **Build:** a document layer in `crates/doc` holding Markdown, drawn on the canvas with headings,
+  lists, code and links (reusing the text engine and the boards' code block), whose links can name
+  a layer, a component or a variable and select it when clicked; created from the toolbar and
+  `node.create`; read whole by MCP (a `figcraft://` resource and a tool) and attached to every
+  in-app agent request as the design system already is ([harness](harness.md)).
+- **Done when:** a document written on the canvas saves, reopens and exports as Markdown; a link
+  to a component selects it; an agent request carries the document, and an MCP client reads it.
+- **Estimate:** 4–8 h. M3; builds on nothing else.
+
+### 32. Live code on the canvas
+- **Missing:** the reference tool (beta since October 2026) turns a layer into interactive code
+  that runs on the canvas, is edited beside the design, and turns back into layers; coded screens
+  can also be brought onto the canvas with their variables.
+- **Owner decision needed:** running such code needs a runtime. FigCraft is Rust only with no
+  webview (the repository's `AGENTS.md`); the candidates are the sandboxed WASM plugin runtime
+  (`crates/plugin`) running a Rust UI component compiled to WASM, or leaving it out.
+- **Build, once decided:** a code layer in `crates/doc` holding its source and a compiled module,
+  drawn through the plugin runtime's drawing calls and receiving clicks and keys while the
+  presenter runs; generated from a frame by the existing code generators (Leptos is the nearest);
+  turned back into layers from its last drawing.
+- **Done when:** a frame turned into a code layer looks the same, takes clicks in the presenter,
+  an edit to its source redraws it, and it turns back into layers.
+- **Estimate:** 20–40 h after the decision. M6.
+
 ## Revision history
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-10 | minor | Gaps 29–32 added from the reference tool's public release notes of 23 June to 4 December 2026: 3D rotation of layers, shaders written as code, design-language documents and live code on the canvas (owner decision). Numbers unchanged. |
 | 2026-12-09 | minor | Gaps 25–28 added from a review of the reference tool's current features against the code: checking designs against the design system, UIKit and Android view code, embeds, and passwords and expiry on share links (replacing a missing font, `font.replace`, and choosing which nested instances expose their properties, `component.exposeInstance`, were checked and already exist). Gap 19 brought up to date with the in-app agent. Numbers unchanged. |
 | 2026-12-07 | minor | Gap 24: straight board connectors take bend points of your own (added by dragging a run's middle, dragged, double-clicked away; `board.reshape`, `board.removeBend`), kept as either end moves. Estimate unchanged. Test: `board_bend_tests` |
 | 2026-12-07 | minor | Gap 18, #2280: a save from another process (figcraft-cli, an agent) that a tab's unsaved edits keep out is announced once per save and listed in `file.refresh`'s `conflicts`; clean tabs already reload in place. No parity or estimate changes. Tests: `save_disk_changes_tests::refresh_tells_once_when_local_edits_keep_another_apps_save_out` |
