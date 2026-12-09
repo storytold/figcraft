@@ -7,7 +7,7 @@
 
 use figcraft_doc::{BoardItem, BoardShape};
 
-use super::{Affine, BezPath, Exporter, Fields, Kv, Node, NodeKind, WindingRule, arr, e, guid, matrix, o, u, xy};
+use super::{Affine, BezPath, Exporter, Fields, Kv, Node, NodeKind, WindingRule, arr, b, e, fl, guid, matrix, o, u, xy};
 
 /// The session of the generated records' template GUIDs, and their local ids.
 const TEMPLATE: u32 = 40_000_000;
@@ -68,7 +68,8 @@ pub(super) fn shape_kind(shape: BoardShape) -> Option<&'static str> {
 /// its warning.
 fn unmapped(item: &BoardItem) -> Option<(&'static str, &'static str)> {
     Some(match item {
-        BoardItem::Sticky { .. } | BoardItem::Shape { .. } | BoardItem::Ink => return None,
+        BoardItem::Sticky { .. } | BoardItem::Shape { .. } => return None,
+        BoardItem::Ink => ("ink stroke", "a plain vector, which the eraser and the ink lasso don't take"),
         BoardItem::Connector(_) => ("board connector", "a plain line, not attached to what it joins"),
         BoardItem::Label { .. } => ("connector label", "a plain frame, not attached to its connector"),
         BoardItem::Table => ("board table", "a plain frame"),
@@ -146,7 +147,19 @@ impl<'d> Exporter<'d> {
                 let author = texts.next();
                 self.board_outer(n, parent, "STICKY", f);
                 let bound = self.bound(n);
-                let background = vec![("fillPaints", self.paints(&n.fills, true, &bound))];
+                let mut background = vec![("fillPaints", self.paints(&n.fills, true, &bound))];
+                // The note's corners are its background's.
+                let r = n.corners.radii;
+                background.push(("cornerRadius", fl(r[0])));
+                if r.iter().any(|x| *x != r[0]) {
+                    background.extend([
+                        ("rectangleCornerRadiiIndependent", b(true)),
+                        ("rectangleTopLeftCornerRadius", fl(r[0])),
+                        ("rectangleTopRightCornerRadius", fl(r[1])),
+                        ("rectangleBottomRightCornerRadius", fl(r[2])),
+                        ("rectangleBottomLeftCornerRadius", fl(r[3])),
+                    ]);
+                }
                 let outline = figcraft_doc::geometry::shape_path(n).unwrap_or_else(|| BezPath::from_vec(Vec::new()));
                 let mut parts = vec![(BACKGROUND, background, outline, None)];
                 parts.push((BODY, self.board_text(note, n), BezPath::new(), Some(note)));

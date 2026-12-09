@@ -242,7 +242,7 @@ fn write(doc: &Document, thumbnail: Option<&[u8]>, board: bool) -> Result<(Vec<u
         if canvas.len() < header.len() || header.len() != 8 {
             return Err(FormatError::Io(".jam export: the canvas has no header".into()));
         }
-        canvas[..header.len()].copy_from_slice(&header[..]);
+        canvas[..header.len()].copy_from_slice(header);
     }
     let background = doc.pages.first().and_then(|p| doc.node(*p)).and_then(|p| match &p.kind {
         NodeKind::Page { background, .. } => Some(*background),

@@ -168,8 +168,8 @@ are identical.
 - `--format jam` (or an `<out>` ending in `.jam`) writes a board as a FigJam whiteboard file,
   experimental: the `.fig` archive with FigJam's header, its stickies (colour, note, author, size)
   and shapes with text (all 30 kinds, their colours, line, text and size) as FigJam's own objects,
-  and every other layer as `--format fig` writes it. Connectors, tables, code blocks, stamps,
-  stickers, mind maps, washi tape and link cards are written as their plain layers, with a `note:`
+  and every other layer as `--format fig` writes it. Connectors, ink strokes, tables, code blocks,
+  stamps, stickers, mind maps, washi tape and link cards are written as their plain layers, with a `note:`
   line each naming the object, so `--strict` refuses them. A sticky or shape holding other layers
   of its own (an image or shape put inside it) keeps them as a plain frame, with a `note:` line too. A design file is refused (export it as `.fig`). Checked by
   opening the file again in FigCraft; not yet checked in FigJam.

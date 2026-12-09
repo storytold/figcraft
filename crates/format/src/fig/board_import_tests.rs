@@ -525,11 +525,7 @@ fn a_damaged_jam_sticky_keeps_the_generated_layers() {
         let graded = record(0, vec![("fillPaints", arr(vec![gradient]))]);
         set(&mut d, "nodeGenerationData", o(vec![("overrides", arr(vec![graded, record(1, text("Olá", 24.0))]))]));
         v.push(d);
-        // Blank note.
-        let mut f = board_node("STICKY");
-        let background = record(0, vec![("fillPaints", arr(vec![solid(1.0, 0.75, 0.25)]))]);
-        set(&mut f, "nodeGenerationData", o(vec![("overrides", arr(vec![background, record(1, text("  ", 24.0))]))]));
-        v.push(f);
+        // A blank note is complete: see `a_jam_sticky_with_an_empty_note_is_a_native_sticky`.
         v
     };
     for (i, layer) in cases.into_iter().enumerate() {
@@ -702,15 +698,19 @@ fn a_damaged_shape_record_keeps_the_generated_layers() {
 /// A shape with no text yet is still a native shape (an empty one).
 #[test]
 fn a_jam_shape_without_text_is_still_a_native_shape() {
-    let mut layer = shape_node("SQUARE");
-    let background = record(0, vec![("fillPaints", arr(vec![solid(1.0, 1.0, 1.0)]))]);
-    set(&mut layer, "nodeGenerationData", o(vec![("overrides", arr(vec![background, record(1, text("", 16.0))]))]));
-    let (doc, _) = jam(layer);
-    let frame = named(&doc, "Board object");
-    assert_eq!(frame.board, Some(figcraft_doc::BoardItem::Shape { shape: figcraft_doc::BoardShape::Rectangle, fit: Default::default() }));
-    let label = doc.node(frame.children[1]).unwrap().kind.text().unwrap();
-    assert_eq!(label.characters, "");
-    assert_eq!((label.style.font_size, label.style.font_family.as_str()), (16.0, "Synthetic Sans"), "the file's label style");
+    // Spaces or line breaks only are kept as they are too.
+    for blank in ["", "  ", "\n\n"] {
+        let mut layer = shape_node("SQUARE");
+        let background = record(0, vec![("fillPaints", arr(vec![solid(1.0, 1.0, 1.0)]))]);
+        set(&mut layer, "nodeGenerationData", o(vec![("overrides", arr(vec![background, record(1, text(blank, 16.0))]))]));
+        let (doc, _) = jam(layer);
+        let frame = named(&doc, "Board object");
+        let square = figcraft_doc::BoardItem::Shape { shape: figcraft_doc::BoardShape::Rectangle, fit: Default::default() };
+        assert_eq!(frame.board, Some(square), "{blank:?}");
+        let label = doc.node(frame.children[1]).unwrap().kind.text().unwrap();
+        assert_eq!(label.characters, blank);
+        assert_eq!((label.style.font_size, label.style.font_family.as_str()), (16.0, "Synthetic Sans"), "the file's label style");
+    }
 }
 
 /// Blank generated text must not hide text the outer node still carries (#1397): on a whiteboard
@@ -809,10 +809,10 @@ fn a_fig_connector_stays_a_line() {
 /// and font, its author below.
 #[test]
 fn a_jam_sticky_with_an_empty_note_is_a_native_sticky() {
-    for with_author in [true, false] {
+    for (with_author, blank) in [(true, ""), (false, ""), (true, "  "), (false, "\n\n"), (true, " \n ")] {
         let sticky = |note: &str| {
             let mut layer = board_node("STICKY");
-            let background = record(0, vec![("fillPaints", arr(vec![solid(1.0, 0.75, 0.25)]))]);
+            let background = record(0, vec![("fillPaints", arr(vec![solid(1.0, 0.75, 0.25)])), ("cornerRadius", f(3.0))]);
             let mut styles = vec![background, record(1, text(note, 24.0))];
             if with_author {
                 styles.push(record(2, text("Test Author", 12.0)));
@@ -822,10 +822,12 @@ fn a_jam_sticky_with_an_empty_note_is_a_native_sticky() {
         };
         let (typed, _) = sticky("Idea");
         let typed = named(&typed, "Board object");
-        let (doc, warnings) = sticky("");
+        let (doc, warnings) = sticky(blank);
         let frame = named(&doc, "Board object");
         let author = if with_author { "Test Author" } else { "" };
-        assert_eq!(frame.board, Some(figcraft_doc::BoardItem::Sticky { author: author.into() }), "{warnings:?}");
+        assert_eq!(frame.board, Some(figcraft_doc::BoardItem::Sticky { author: author.into() }), "{blank:?}: {warnings:?}");
+        assert_eq!(frame.corners.radii, typed.corners.radii, "the background's corners");
+        assert_eq!(frame.corners.radii, [3.0; 4]);
         assert_eq!(frame.fills[0].solid_color().unwrap().to_rgba8(), [255, 191, 64, 255]);
         assert_eq!((frame.width, frame.height), (240.0, 240.0));
         assert_eq!(frame.layout, typed.layout, "laid out as the same sticky with a note");
@@ -833,7 +835,7 @@ fn a_jam_sticky_with_an_empty_note_is_a_native_sticky() {
         assert_eq!(frame.child_layout.min_h, Some(240.0));
         assert_eq!(frame.children.len(), if with_author { 2 } else { 1 }, "the note and its author, no background");
         let note = doc.node(frame.children[0]).unwrap().kind.text().unwrap();
-        assert_eq!(note.characters, "");
+        assert_eq!(note.characters, blank, "the note's characters are kept");
         assert_eq!((note.style.font_size, note.style.font_family.as_str()), (24.0, "Synthetic Sans"));
         if with_author {
             let a = doc.node(frame.children[1]).unwrap();

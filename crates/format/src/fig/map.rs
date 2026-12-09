@@ -1048,15 +1048,16 @@ fn native_board_shapes(msg: &Kv, json: &mut Value, warnings: &mut Vec<String>) {
         if node.get("textData").and_then(|t| t.get("characters")).and_then(Kv::str).is_some_and(|s| !s.trim().is_empty()) {
             continue;
         }
-        let empty_label = generated_empty_body(node).then(|| empty_label(node));
+        let empty_label = generated_blank_body(node).map(|characters| empty_label(node, &characters));
         shapes.insert(origin, (shape, empty_label));
     }
     apply_native_board_shapes(json, &shapes);
 }
 
-/// A shape's empty label as the file styles it: its font, size and paints, centred and growing
-/// taller with its text (the shared mapper leaves an empty generated text out).
-fn empty_label(node: &Kv) -> Value {
+/// A shape's blank label (`characters`: empty, or only spaces and line breaks) as the file styles
+/// it: its font, size and paints, centred and growing taller with its text (the shared mapper
+/// leaves a blank generated text out).
+fn empty_label(node: &Kv, characters: &str) -> Value {
     let mut style = serde_json::json!({"textAutoResize": "HEIGHT", "textAlignHorizontal": "CENTER"});
     let mut fills = Vec::new();
     if let Some(record) = template_record(node, "nodeGenerationData", 1) {
@@ -1073,11 +1074,11 @@ fn empty_label(node: &Kv) -> Value {
         }
         fills = empty_stickies::solid_fills(record);
     }
-    serde_json::json!({"style": style, "fills": fills})
+    serde_json::json!({"style": style, "fills": fills, "characters": characters})
 }
 
-/// A native shape to make of a mapped layer: its kind, and its empty label when the file's label
-/// is empty (the mapped layer then has none).
+/// A native shape to make of a mapped layer: its kind, and its blank label when the file's label
+/// is blank (the mapped layer then has none).
 type NativeShape = (BoardShape, Option<Value>);
 
 /// Traverse only the mapped REST tree (already bounded by `max_nodes`) and adapt each source
@@ -1140,7 +1141,7 @@ fn apply_native_board_shape(rest_node: &mut Value, origin: &str, shape: BoardSha
             "id": format!("{origin};generated1"),
             "type": "TEXT",
             "name": "",
-            "characters": "",
+            "characters": label["characters"].as_str().unwrap_or_default(),
             "size": {"x": width, "y": height},
             "relativeTransform": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
             "style": label["style"].clone(),
@@ -1401,17 +1402,20 @@ fn uncount(warnings: &mut Vec<String>, what: &str, n: usize) {
     }
 }
 
-/// The shared snapshot mapper omits a generated text child whose characters are empty. FigCraft
-/// still keeps that empty child on a native shape, matching its prior mapper behavior.
-fn generated_empty_body(node: &Kv) -> bool {
+/// The shared snapshot mapper omits a generated text child whose characters are blank (empty, or
+/// only spaces and line breaks). FigCraft still keeps that child on a native shape or sticky, with
+/// those characters: they are returned when the body is complete and blank.
+fn generated_blank_body(node: &Kv) -> Option<String> {
     let bounds = node.get("derivedImmutableFrameData");
     let version = bounds.and_then(|v| v.get("version")).and_then(Kv::f64);
     if version != Some(1.0) {
-        return false;
+        return None;
     }
-    let Some(style) = template_record(node, "nodeGenerationData", 1) else { return false };
-    let Some(_) = template_record(node, "derivedImmutableFrameData", 1) else { return false };
-    style.get("textData").and_then(|v| v.get("characters")).and_then(Kv::str) == Some("")
+    let style = template_record(node, "nodeGenerationData", 1)?;
+    template_record(node, "derivedImmutableFrameData", 1)?;
+    let characters = style.get("textData")?.get("characters").and_then(Kv::str)?;
+    // At most as many characters as a text layer the export writes.
+    characters.trim().is_empty().then(|| characters.chars().take(1 << 20).collect())
 }
 
 /// The generated record of `node`'s `field` (`nodeGenerationData` or `derivedImmutableFrameData`)

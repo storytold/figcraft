@@ -55,8 +55,9 @@ fn a_jam_file_opens_and_imports_like_a_fig() {
 }
 
 /// What a board object is in a file: its board item, its size, its colour (a sticky's own, a
-/// shape's outline's), its text and text size and, for a shape, its outline's line colour and weight.
-type BoardObject = (figcraft_doc::BoardItem, (f64, f64), Option<[u8; 4]>, String, Option<([u8; 4], f64)>);
+/// shape's outline's), its text and text size, for a shape its outline's line colour and weight, and
+/// its corner radii.
+type BoardObject = (figcraft_doc::BoardItem, (f64, f64), Option<[u8; 4]>, String, Option<([u8; 4], f64)>, [f64; 4]);
 
 /// The board objects on the first page of `s`'s file, in order.
 fn board_objects(s: &Session) -> Vec<BoardObject> {
@@ -82,7 +83,7 @@ fn board_objects(s: &Session) -> Vec<BoardObject> {
                 _ => (colour(n), None),
             };
             let size = ((n.width * 100.0).round() / 100.0, (n.height * 100.0).round() / 100.0);
-            Some((item, size, fill, text, line))
+            Some((item, size, fill, text, line, n.corners.radii))
         })
         .collect()
 }
@@ -92,21 +93,29 @@ fn board_objects(s: &Session) -> Vec<BoardObject> {
 #[test]
 fn a_board_of_stickies_and_shapes_exports_as_a_jam_that_opens_the_same() {
     let mut s = crate::board_tests::board();
-    let stickies = [("yellow", "First idea", "Ada"), ("#A6E1FF", "Olá\nSecond", "Grace"), ("pink", "", "")];
+    // Notes of only spaces or line breaks keep their characters too.
+    let stickies =
+        [("yellow", "First idea", "Ada"), ("#A6E1FF", "Olá\nSecond", "Grace"), ("pink", "", ""), ("green", "  ", "Ada"), ("violet", "\n\n", "")];
     for (i, (color, text, author)) in stickies.iter().enumerate() {
         let author = if author.is_empty() { json!(false) } else { json!(author) };
-        let size = [16, 40, 24][i];
+        let size = [16, 40, 24, 16, 24][i];
         s.execute("board.sticky", &json!({"x": i as f64 * 300.0, "y": 0, "color": color, "text": text, "author": author, "fontSize": size})).unwrap();
     }
     for (i, shape) in figcraft_doc::BoardShape::ALL.iter().enumerate() {
         let (x, y) = ((i % 6) as f64 * 250.0, 400.0 + (i / 6) as f64 * 250.0);
         let color = ["green", "#FFC2A6", "violet"][i % 3];
         let (w, h) = (120.0 + i as f64 * 3.0, 100.0 + i as f64 * 2.0);
-        let text = if i % 5 == 4 { String::new() } else { format!("{} {i}", shape.id()) };
+        let text = if i % 5 == 4 { ["", "  ", "\n\n"][i / 5 % 3].to_string() } else { format!("{} {i}", shape.id()) };
         s.execute("board.shape", &json!({"shape": shape.id(), "x": x, "y": y, "width": w, "height": h, "color": color, "text": text})).unwrap();
     }
     let before = board_objects(&s);
-    assert_eq!(before.len(), 3 + 30);
+    assert_eq!(before.len(), 5 + 30);
+    for blank in ["  ", "\n\n"] {
+        let sticky = |o: &&BoardObject| matches!(o.0, figcraft_doc::BoardItem::Sticky { .. });
+        let blanks: Vec<_> = before.iter().filter(|o| o.3.starts_with(&format!("{blank} at "))).collect();
+        assert!(blanks.iter().any(sticky) && !blanks.iter().all(sticky), "a blank note and label {blank:?}: {before:?}");
+    }
+    assert!(before.iter().any(|o| matches!(o.0, figcraft_doc::BoardItem::Sticky { .. }) && o.5[0] > 0.0), "stickies have round corners");
 
     let path = std::env::temp_dir().join(format!("figcraft-jam-export-{}.jam", std::process::id()));
     let out = s.execute("file.export", &json!({"format": "jam", "path": path})).unwrap();
@@ -167,6 +176,22 @@ fn board_objects_not_mapped_yet_are_plain_layers_with_a_warning_each() {
     }
     let objects = warnings.iter().filter(|w| w.contains("(layer ")).count();
     assert_eq!(objects, 4, "one each, and the shapes map: {warnings:?}");
+}
+
+/// An ink stroke has no FigJam record here yet: it is written as a plain vector with a warning
+/// naming it, so a strict export refuses the file.
+#[test]
+fn an_ink_stroke_is_a_plain_vector_with_a_warning() {
+    let mut s = crate::board_tests::board();
+    s.execute("tool.set", &json!({"tool": "marker"})).unwrap();
+    for (k, x) in [(crate::PointerKind::Down, 0.0), (crate::PointerKind::Move, 100.0), (crate::PointerKind::Up, 200.0)] {
+        s.pointer(&crate::PointerEvent::at(k, x, 50.0, 1.0)).unwrap();
+    }
+    let doc = s.doc().unwrap();
+    let ink = doc.nodes().find(|n| n.board == Some(figcraft_doc::BoardItem::Ink)).map(|n| n.id).expect("a stroke");
+    let warnings = jam_warnings(&mut s);
+    let mine = format!("(layer {})", ink.0);
+    assert!(warnings.iter().any(|w| w.starts_with("ink stroke") && w.contains(&mine) && w.contains("plain vector")), "{warnings:?}");
 }
 
 /// A sticky or shape holding a layer the FigJam record has no room for keeps that layer: it is
