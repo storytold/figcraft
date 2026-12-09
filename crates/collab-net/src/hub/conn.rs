@@ -288,14 +288,17 @@ fn serve(mut stream: TcpStream, conn: u64, hub: &Sender<HubIn>, limits: NetLimit
         max_block: limits.max_queued_block,
         max_all: limits.max_queued_total,
     };
-    let writer =
-        match sock.try_clone().map(|s| spawn("live-write", move || write_loop(WebSocket::from_raw_socket(wr, Role::Server, Some(cfg)), &rx, &s))) {
-            Ok(Ok(t)) => t,
-            _ => {
-                shutdown(&sock);
-                return;
-            }
-        };
+    let to_hub = hub.clone();
+    let writer = match sock
+        .try_clone()
+        .map(|s| spawn("live-write", move || write_loop(WebSocket::from_raw_socket(wr, Role::Server, Some(cfg)), &rx, &s, &to_hub)))
+    {
+        Ok(Ok(t)) => t,
+        _ => {
+            shutdown(&sock);
+            return;
+        }
+    };
     let end = |why: Option<&str>| {
         if let Some(why) = why {
             refuse(&out, why);
@@ -407,23 +410,29 @@ fn read_loop(
     }
 }
 
-fn write_loop(mut ws: WebSocket<Duplex>, rx: &Receiver<Out>, sock: &TcpStream) {
-    let mut close = Some((CloseCode::Normal, String::new()));
+/// Write out what is queued until the queue ends, a write fails (`None`: no close frame then) or a
+/// close is asked for. An [`Out::Written`] goes to the hub only once everything before it was
+/// written and flushed.
+pub(super) fn send_queued<S: Read + Write>(ws: &mut WebSocket<S>, rx: &Receiver<Out>, hub: &Sender<HubIn>) -> Option<(CloseCode, String)> {
     while let Ok(o) = rx.recv() {
         match o {
             Out::Bytes(b, _charge) => {
+                // `send` writes and flushes the frame.
                 if ws.send(Message::Binary(b)).is_err() {
-                    close = None;
-                    break;
+                    return None;
                 }
             }
-            Out::Close(code, why) => {
-                close = Some((code, why));
-                break;
+            Out::Written(w) => {
+                let _ = hub.send(HubIn::Written(w));
             }
+            Out::Close(code, why) => return Some((code, why)),
         }
     }
-    if let Some((code, why)) = close {
+    Some((CloseCode::Normal, String::new()))
+}
+
+fn write_loop(mut ws: WebSocket<Duplex>, rx: &Receiver<Out>, sock: &TcpStream, hub: &Sender<HubIn>) {
+    if let Some((code, why)) = send_queued(&mut ws, rx, hub) {
         // Close politely: the close frame, then no more writing; the reader drains what the peer
         // still sends until it hangs up (closing on unread data would reset the connection and
         // could lose the close frame), or until the linger runs out.
@@ -480,5 +489,60 @@ mod health_check_tests {
         assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
         drop(stream);
         client.join().unwrap();
+    }
+}
+
+/// A plugin's bundle is reported to the hub as written only once the writer wrote and flushed it:
+/// a write that fails, or a flush that does, reports nothing.
+#[cfg(test)]
+mod written_tests {
+    use super::super::queue::Written;
+    use super::*;
+
+    /// A peer that takes `room` bytes, then fails every write (or only the flush: `flush_fails`).
+    struct Peer {
+        room: usize,
+        flush_fails: bool,
+    }
+
+    impl Read for Peer {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+    }
+
+    impl Write for Peer {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            if self.room == 0 {
+                return Err(io::ErrorKind::ConnectionReset.into());
+            }
+            let n = b.len().min(self.room);
+            self.room -= n;
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            if self.flush_fails { Err(io::ErrorKind::ConnectionReset.into()) } else { Ok(()) }
+        }
+    }
+
+    /// What the hub hears when a 64 KiB bundle and its report are queued to `peer`.
+    fn reports(peer: Peer) -> Vec<Written> {
+        let mut ws = WebSocket::from_raw_socket(peer, Role::Server, None);
+        let (tx, rx) = sync_channel(4);
+        let (hub, heard) = std::sync::mpsc::channel();
+        tx.send(Out::Bytes(Bytes::from(vec![7u8; 64 << 10]), None)).unwrap();
+        tx.send(Out::Written(Written::Plugin { conn: 1, ip: "203.0.113.1".parse().unwrap(), id: "org.example.p".into(), confirms: false })).unwrap();
+        drop(tx);
+        send_queued(&mut ws, &rx, &hub);
+        drop(hub);
+        heard.iter().filter_map(|m| if let HubIn::Written(w) = m { Some(w) } else { None }).collect()
+    }
+
+    #[test]
+    fn only_a_bundle_written_in_full_is_reported() {
+        let written = reports(Peer { room: usize::MAX, flush_fails: false });
+        assert_eq!(written, [Written::Plugin { conn: 1, ip: "203.0.113.1".parse().unwrap(), id: "org.example.p".into(), confirms: false }]);
+        assert!(reports(Peer { room: 10 << 10, flush_fails: false }).is_empty(), "a write that fails part way");
+        assert!(reports(Peer { room: usize::MAX, flush_fails: true }).is_empty(), "a flush that fails");
     }
 }

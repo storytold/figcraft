@@ -359,6 +359,18 @@ port as everything else; no other service is involved.
   server checks again when it reads the bundle back from disk (a damaged one is never sent, and is
   logged). Downloads share a budget of about 32 MiB a second, so many at once are turned away with
   "busy" rather than queued in memory.
+- **Install counts.** A download of a plugin's bundle counts as an install of that plugin (all its
+  versions together) once it is complete: the server has written all of it out and, for an app
+  that shows counts, the app says all of it arrived (one cut off on the way doesn't count; an app
+  from before the counts can't say so, and its download counts once written). At most one counts a
+  day (UTC) from one address (an IPv6 address: its /64), so refreshing,
+  reinstalling or a server restart doesn't inflate it. The count is kept with the plugin's entries in
+  `plugins/index.json`, carries on to new versions and is shown in the app's Browse list,
+  `plugin.directory.list` and `figcraft-server plugins`. Who counted today is kept in
+  `plugins/counted.bin` without the addresses: each is a salted hash of the address and the plugin,
+  with a new salt every day, when the file starts over (at most 100,000 address and plugin pairs a
+  day; past that, downloads that day count no more). Apps from before the counts browse as before,
+  without them.
 - **Moderation** is the operator's: `figcraft-server plugins` lists every plugin and its versions,
   `figcraft-server plugins remove ID [--version V]` takes a version, or the whole plugin, down (it
   works on a running server too). Installed copies keep working; users can't tell the server to
@@ -378,7 +390,7 @@ port as everything else; no other service is involved.
 | `figcraft-server links list FILE` | A file's links: id, access, created, label |
 | `figcraft-server links create FILE --access edit\|comment\|view [--label TEXT]` | A new link, printed once |
 | `figcraft-server links revoke FILE LINK` | Revoke a link: it no longer joins, and whoever joined with it is disconnected |
-| `figcraft-server plugins [list]` | The plugin directory: every plugin, its versions, author, access, size and SHA-256 |
+| `figcraft-server plugins [list]` | The plugin directory: every plugin, its versions, author, access, installs, size and SHA-256 |
 | `figcraft-server plugins remove ID [--version V]` | Unpublish a version of a plugin, or every version |
 | `figcraft-server reports` | What people in files reported to you: when, which file, the link and address they came with, why |
 | `figcraft-server block-ip IP` | Refuse an address (an IPv6 address: its /64) and drop its connections; kept in `blocked.json` |
@@ -455,8 +467,9 @@ behaves as before (blocked addresses, report rates and the limits on
                                archive; library.bin when it was published by an older server)
 <data>/files/<id>/usage.json   which files use that library's components, as their apps report it
 <data>/files/<id>/actions.json its components' insertions and detachments week by week
-<data>/plugins/index.json      the plugin directory: every version kept (manifest fields, size, SHA-256)
+<data>/plugins/index.json      the plugin directory: every version kept (manifest fields, size, SHA-256, install count)
 <data>/plugins/<sha256>.bin    a plugin bundle, named by the SHA-256 of its bytes
+<data>/plugins/counted.bin     who counted as an install today (salted hashes, no addresses)
 <data>/blocked.json            the addresses the operator blocked
 <data>/reports.json            the last 1,000 reports people sent about files
 ```

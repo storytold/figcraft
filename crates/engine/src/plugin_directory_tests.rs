@@ -74,6 +74,7 @@ impl LiveLink for Link {
                 d.plugins.retain(|(e, _)| e.id != id);
                 PluginReply::Removed(vec!["all".into()])
             }
+            PluginReq::Received { .. } => PluginReply::Noted { installs: None },
         })
     }
 }
@@ -476,4 +477,31 @@ fn an_older_directory_neither_publishes_nor_installs_a_plugin_that_reads_the_web
     assert!(matches!(d.lock().unwrap().requests.last(), Some((_, PluginReq::Publish { .. }))));
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&plain);
+}
+
+/// A directory that counts installs shows its counts in the listing and the install's result; an
+/// older one, which doesn't, still lists and installs, its counts null.
+#[test]
+fn install_counts_are_shown_where_the_directory_gives_them() {
+    let (mut s, d) = session();
+    offer(&d, ID, "1.0.0");
+    let b = bundle("org.example.counted", "1.0.0");
+    d.lock().unwrap().plugins.push((PluginEntry { installs: Some(41), ..entry("org.example.counted", "1.0.0", &b) }, b));
+    let r = s.execute("plugin.directory.list", &json!({"server": "ws://127.0.0.1:9/"})).unwrap();
+    let by_id = |id: &str| r["plugins"].as_array().unwrap().iter().find(|p| p["id"] == id).unwrap().clone();
+    assert_eq!(by_id("org.example.counted")["installs"], 41);
+    assert_eq!(by_id(ID)["installs"], Value::Null, "an older server's entry has no count");
+    // The download comes with the count this install makes: the listing Browse shows takes it.
+    d.lock().unwrap().plugins[1].0.installs = Some(42);
+    let r = s.execute("plugin.directory.install", &json!({"id": "org.example.counted", "confirm": true})).unwrap();
+    assert_eq!(r["installs"], 42);
+    let cached = |s: &Session, id: &str| s.plugins.directory.as_ref().unwrap().entries.iter().find(|e| e.id == id).unwrap().installs;
+    assert_eq!(cached(&s, "org.example.counted"), Some(42));
+    let r = s.execute("plugin.directory.install", &json!({"id": ID, "confirm": true})).unwrap();
+    assert_eq!((r["installed"].as_str(), &r["installs"]), (Some(ID), &Value::Null));
+    assert_eq!(cached(&s, ID), None);
+    // An install from another directory leaves the one listed as it was.
+    d.lock().unwrap().plugins[1].0.installs = Some(99);
+    s.execute("plugin.directory.install", &json!({"id": "org.example.counted", "confirm": true, "server": "ws://127.0.0.2:9/"})).unwrap();
+    assert_eq!(cached(&s, "org.example.counted"), Some(42));
 }

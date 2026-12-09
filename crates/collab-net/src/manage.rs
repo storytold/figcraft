@@ -164,7 +164,7 @@ pub fn plugins(server: &Endpoint, key: &str, req: PluginReq, limits: &NetLimits,
         ServerMsg::Plugins(r) => Some(*r),
         _ => None,
     };
-    let client_version = format!("{} {}", env!("CARGO_PKG_VERSION"), message::PLUGIN_HOSTS);
+    let client_version = format!("{} {} {}", env!("CARGO_PKG_VERSION"), message::PLUGIN_HOSTS, message::PLUGIN_INSTALLS);
     let open = OpenPlugins { protocol: PROTOCOL, key: key.to_string(), client_version };
     let mut ws = connect(server, limits, timeout)?;
     send(&mut ws, &ClientMsg::OpenPlugins(open))?;
@@ -181,7 +181,16 @@ pub fn plugins(server: &Endpoint, key: &str, req: PluginReq, limits: &NetLimits,
         return Ok(PluginReply::Failed { reason: message::NO_PLUGIN_HOSTS.into() });
     }
     send(&mut ws, &ClientMsg::Plugins(req))?;
-    let r = reply(&mut ws, limits, pick)?;
+    let mut r = reply(&mut ws, limits, pick)?;
+    // A bundle from a server that counts installs: say it arrived in full, which counts it, and
+    // take the count the server then gives. The download is done either way, so a failure here
+    // leaves the count the bundle came with.
+    if let PluginReply::BundleWithInstalls { entry, .. } = &mut r
+        && send(&mut ws, &ClientMsg::Plugins(PluginReq::Received { id: entry.id.clone() })).is_ok()
+        && let Ok(PluginReply::Noted { installs: Some(n) }) = reply(&mut ws, limits, pick)
+    {
+        entry.installs = Some(n);
+    }
     close(ws);
     Ok(r.plain())
 }
