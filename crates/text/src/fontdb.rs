@@ -666,6 +666,74 @@ pub struct FontDb {
     /// Font files read, by path: the faces of one file that several families name (Noto Sans CJK SC
     /// and KR are faces of the same collections) share its bytes.
     files: HashMap<std::path::PathBuf, std::sync::Weak<Vec<u8>>>,
+    /// The user's stand-ins for missing families, by squashed lower-case family
+    /// ([`set_stand_in`](Self::set_stand_in)), tried before the built-in ones ([`stand_ins`]).
+    user_stand_ins: BTreeMap<String, StandIn>,
+    /// Why entries of [`STAND_INS_ENV`] were ignored.
+    stand_in_notes: Vec<String>,
+}
+
+/// The environment variable that sets stand-ins for missing families, read once when the font
+/// database starts: `Missing Family=Installed A,Installed B;Other=Installed C` (each missing family
+/// with the installed families to draw it with, best first).
+pub const STAND_INS_ENV: &str = "FIGCRAFT_FONT_STAND_INS";
+/// The most missing families given stand-ins.
+pub const MAX_STAND_INS: usize = 256;
+/// The most families one missing family names to draw with.
+pub const MAX_STAND_IN_FAMILIES: usize = 16;
+/// The longest family name taken, in characters.
+const MAX_FAMILY_NAME: usize = 256;
+
+/// The user's stand-ins for one missing family: its text draws in the first of `uses` that is
+/// installed, ahead of the built-in stand-ins and the default face. Only what draws changes: the
+/// family stays missing and the text keeps naming it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StandIn {
+    /// The missing family, as the user spelt it (trimmed).
+    pub family: String,
+    /// Families to draw it with, best first (trimmed, each once).
+    pub uses: Vec<String>,
+    /// Set by [`STAND_INS_ENV`] (else by a command).
+    pub from_env: bool,
+}
+
+/// `name` trimmed, if it can name a family: not empty, not too long, no control characters.
+fn family_name(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("a family name is empty".into());
+    }
+    if name.chars().count() > MAX_FAMILY_NAME {
+        return Err(format!("a family name is longer than {MAX_FAMILY_NAME} characters"));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(format!("{:?} has control characters", name));
+    }
+    Ok(name.to_string())
+}
+
+/// The key a user's stand-in is kept under: the family in lower case, without spaces, hyphens and
+/// underscores, so "SF Pro" and "sf-pro" are one entry.
+fn stand_in_key(family: &str) -> String {
+    squash(&family.trim().to_lowercase())
+}
+
+/// The entries of a [`STAND_INS_ENV`] value: (missing family, families to draw it with), and why
+/// the parts that aren't `Family=A,B` were ignored. Names aren't checked here
+/// ([`FontDb::set_stand_in`] does).
+pub fn parse_stand_ins(text: &str) -> (Vec<(String, Vec<String>)>, Vec<String>) {
+    let mut entries = Vec::new();
+    let mut notes = Vec::new();
+    for part in text.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+        match part.split_once('=') {
+            Some((family, uses)) => {
+                entries.push((family.trim().to_string(), uses.split(',').map(|u| u.trim().to_string()).filter(|u| !u.is_empty()).collect()))
+            }
+            None => notes
+                .push(format!("{STAND_INS_ENV}: {:?} isn't `Missing Family=Installed Family,…`, ignored", part.chars().take(64).collect::<String>())),
+        }
+    }
+    (entries, notes)
 }
 
 /// [`FontDb::fallbacks_for`]'s faces by the style asked for, for the families known in one
@@ -732,6 +800,10 @@ fn raw_db() -> &'static RwLock<FontDb> {
             if let Some(face) = Face::from_bytes(FontBytes::Static(f.bytes), 0, Some(f.family), Some(f.style)) {
                 db.add(face);
             }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(v) = std::env::var_os(STAND_INS_ENV) {
+            db.load_stand_ins(&v.to_string_lossy());
         }
         RwLock::new(db)
     })
@@ -1128,10 +1200,82 @@ impl FontDb {
         self.find(family, style).or_else(|| self.stand_in(family, style))
     }
 
-    /// The face that draws `family` + `style` when the family isn't installed: a close stand-in in
+    /// The face that draws `family` + `style` when the family isn't installed: the first installed
+    /// family the user named for it ([`set_stand_in`](Self::set_stand_in)), else a close stand-in in
     /// the same style ([`stand_ins`]), else the default.
     pub fn stand_in(&mut self, family: &str, style: &str) -> Option<Arc<Face>> {
-        stand_ins(&family.trim().to_lowercase()).iter().find_map(|f| self.find(f, style)).or_else(|| self.default_face())
+        let key = family.trim().to_lowercase();
+        let user = self.user_stand_ins.get(&squash(&key)).map(|s| s.uses.clone()).unwrap_or_default();
+        user.iter().map(String::as_str).chain(stand_ins(&key).iter().copied()).find_map(|f| self.find(f, style)).or_else(|| self.default_face())
+    }
+
+    /// Draw missing `family` with the first installed one of `uses` (best first), ahead of the
+    /// built-in stand-ins, replacing what was set for it. The names are trimmed and each kept once;
+    /// whether they are installed isn't checked (one that isn't is passed over when text draws).
+    /// Refused, with the reason, for an empty, overlong or control-character name, no family to
+    /// draw with, `family` itself among them, or more than [`MAX_STAND_IN_FAMILIES`] of them or
+    /// [`MAX_STAND_INS`] missing families.
+    pub fn set_stand_in(&mut self, family: &str, uses: &[String]) -> Result<StandIn, String> {
+        self.put_stand_in(family, uses, false)
+    }
+
+    fn put_stand_in(&mut self, family: &str, uses: &[String], from_env: bool) -> Result<StandIn, String> {
+        let family = family_name(family)?;
+        let key = stand_in_key(&family);
+        let mut list: Vec<String> = Vec::new();
+        for u in uses {
+            let u = family_name(u)?;
+            if stand_in_key(&u) == key {
+                return Err(format!("{family:?} can't stand in for itself"));
+            }
+            if !list.iter().any(|l| stand_in_key(l) == stand_in_key(&u)) {
+                list.push(u);
+            }
+        }
+        if list.is_empty() {
+            return Err(format!("name at least one family to draw {family:?} with"));
+        }
+        if list.len() > MAX_STAND_IN_FAMILIES {
+            return Err(format!("at most {MAX_STAND_IN_FAMILIES} families can stand in for one"));
+        }
+        if !self.user_stand_ins.contains_key(&key) && self.user_stand_ins.len() >= MAX_STAND_INS {
+            return Err(format!("at most {MAX_STAND_INS} families can have stand-ins"));
+        }
+        let entry = StandIn { family, uses: list, from_env };
+        self.user_stand_ins.insert(key, entry.clone());
+        Ok(entry)
+    }
+
+    /// Take [`STAND_INS_ENV`]'s value ([`parse_stand_ins`]): each valid entry is set, the others
+    /// are ignored with a note ([`stand_in_notes`](Self::stand_in_notes)).
+    pub fn load_stand_ins(&mut self, text: &str) {
+        let (entries, mut notes) = parse_stand_ins(text);
+        for (family, uses) in entries {
+            if let Err(why) = self.put_stand_in(&family, &uses, true) {
+                notes.push(format!("{STAND_INS_ENV}: {why}, ignored"));
+            }
+        }
+        self.stand_in_notes.extend(notes);
+    }
+
+    /// Drop the user's stand-ins for `family`: it draws in the built-in stand-in again. What was set.
+    pub fn clear_stand_in(&mut self, family: &str) -> Option<StandIn> {
+        self.user_stand_ins.remove(&stand_in_key(family))
+    }
+
+    /// Drop all the user's stand-ins. What was set.
+    pub fn clear_stand_ins(&mut self) -> Vec<StandIn> {
+        std::mem::take(&mut self.user_stand_ins).into_values().collect()
+    }
+
+    /// The user's stand-ins, by family.
+    pub fn user_stand_ins(&self) -> Vec<StandIn> {
+        self.user_stand_ins.values().cloned().collect()
+    }
+
+    /// Why entries of [`STAND_INS_ENV`] were ignored.
+    pub fn stand_in_notes(&self) -> &[String] {
+        &self.stand_in_notes
     }
 
     /// The family of the face that draws `family` + `style` when the family isn't installed
@@ -1680,6 +1824,35 @@ pub fn face_identity(family: &str, style: &str) -> Option<FaceIdentity> {
 /// [`FontDb::stand_in_family`] with the global db: the family missing `family` + `style` draws in.
 pub fn stand_in_family(family: &str, style: &str) -> Option<String> {
     db().write().unwrap_or_else(std::sync::PoisonError::into_inner).stand_in_family(family, style)
+}
+
+/// [`FontDb::set_stand_in`] with the global db; text is laid out again in what now draws.
+pub fn set_stand_in(family: &str, uses: &[String]) -> Result<StandIn, String> {
+    let set = db().write().unwrap_or_else(std::sync::PoisonError::into_inner).set_stand_in(family, uses)?;
+    crate::clear_layout_cache();
+    Ok(set)
+}
+
+/// [`FontDb::clear_stand_in`] with the global db (`None`: every one, [`FontDb::clear_stand_ins`]);
+/// text is laid out again when one was set. What was set.
+pub fn clear_stand_ins(family: Option<&str>) -> Vec<StandIn> {
+    let mut db = db().write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let cleared = match family {
+        Some(f) => db.clear_stand_in(f).into_iter().collect(),
+        None => db.clear_stand_ins(),
+    };
+    drop(db);
+    if !cleared.is_empty() {
+        crate::clear_layout_cache();
+    }
+    cleared
+}
+
+/// The global db's user stand-ins ([`FontDb::user_stand_ins`]) and why entries of
+/// [`STAND_INS_ENV`] were ignored.
+pub fn user_stand_ins() -> (Vec<StandIn>, Vec<String>) {
+    let db = db().read().unwrap_or_else(std::sync::PoisonError::into_inner);
+    (db.user_stand_ins(), db.stand_in_notes().to_vec())
 }
 
 /// All family names known to the global db.

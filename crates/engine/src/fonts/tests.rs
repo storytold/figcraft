@@ -274,3 +274,75 @@ fn fonts_load_from_files_and_rescans_report_new_families() {
     let r = s.execute("text.rescanFonts", &json!({})).unwrap();
     assert!(r["added"].is_array());
 }
+
+#[test]
+fn a_stand_in_set_by_command_draws_a_missing_family_that_stays_missing() {
+    let mut s = Session::new();
+    // Families of their own: stand-ins are the process's, so tests running beside this one
+    // mustn't see their text draw differently.
+    use base64::Engine as _;
+    let load = |s: &mut Session, family: &str, advance: u16| {
+        let bytes = crate::text_behaviour_tests::synthetic_mono_font_with_advance(family, advance);
+        s.execute("text.loadFont", &json!({"data": base64::engine::general_purpose::STANDARD.encode(bytes)})).unwrap();
+    };
+    // Where no font is built in or installed the default face is the first one loaded: never the
+    // target, which sets wider than the synthetic fonts of other tests so its text refits.
+    load(&mut s, "FigCraft Stand-in Baseline", 500);
+    let target = "FigCraft Stand-in Target";
+    load(&mut s, target, 777);
+    let missing_family = "FigCraft Missing Stand-in Override";
+    let id = text(&mut s, missing_family);
+    let drawn = || figcraft_text::find_face(missing_family, "Regular").map(|f| f.family.clone());
+    let default = drawn();
+    assert_ne!(default.as_deref(), Some(target));
+    let shown_in = |s: &mut Session| {
+        let r = s.execute("text.missingFonts", &json!({})).unwrap();
+        r["families"].as_array().unwrap().iter().find(|f| f["family"] == missing_family).map(|f| f["shownIn"].clone())
+    };
+
+    let r = s.execute("text.standIn", &json!({"family": missing_family, "use": ["FigCraft Not Installed", target]})).unwrap();
+    assert_eq!(r["use"], json!(["FigCraft Not Installed", target]));
+    assert_eq!(r["drawsWith"], json!(target));
+    assert_eq!(r["notInstalled"], json!(["FigCraft Not Installed"]));
+    assert_eq!(refitted(&r), vec![id.0], "its auto-sizing text fits the face it now draws in");
+    assert_eq!(drawn().as_deref(), Some(target));
+    // Still missing, named as it was, and drawn in the stand-in.
+    assert_eq!(shown_in(&mut s), Some(json!([target])));
+    assert!(!figcraft_text::has_family(missing_family));
+    let named = match &s.doc().unwrap().node(id).unwrap().kind {
+        NodeKind::Text(t) => Some(t.style.font_family.clone()),
+        _ => None,
+    };
+    assert_eq!(named.as_deref(), Some(missing_family));
+    // Listed.
+    let r = s.execute("text.standIns", &json!({})).unwrap();
+    let listed = r["standIns"].as_array().unwrap().iter().find(|e| e["family"] == missing_family).cloned().unwrap();
+    assert_eq!(listed["from"], json!("command"));
+    assert!(r["notes"].is_array());
+
+    // Refused: an installed family, nothing installed to draw with, junk.
+    for p in [
+        json!({"family": target, "use": [target]}),
+        json!({"family": missing_family, "use": ["FigCraft Not Installed"]}),
+        json!({"family": missing_family, "use": []}),
+        json!({"family": missing_family, "use": [target, ""]}),
+        json!({"family": missing_family, "use": [3]}),
+        json!({"family": missing_family}),
+        json!({"family": "", "use": [target]}),
+        json!({"use": [target]}),
+    ] {
+        assert!(s.execute("text.standIn", &p).is_err(), "{p}");
+    }
+    assert_eq!(drawn().as_deref(), Some(target), "a refused call keeps what was set");
+
+    // Cleared: the default face again, still missing.
+    assert!(s.execute("text.clearStandIn", &json!({})).is_err(), "nothing named: refused, nothing cleared");
+    assert!(s.execute("text.clearStandIn", &json!({"family": "FigCraft Nothing Set"})).is_err());
+    let r = s.execute("text.clearStandIn", &json!({"family": missing_family})).unwrap();
+    assert_eq!(r["cleared"], json!([missing_family]));
+    assert_eq!(refitted(&r), vec![id.0]);
+    // (Tests beside this one load fonts, which can change the default face meanwhile.)
+    assert_ne!(drawn().as_deref(), Some(target));
+    let shown = shown_in(&mut s).expect("still listed as missing");
+    assert!(!shown.as_array().unwrap().contains(&json!(target)), "{shown}");
+}

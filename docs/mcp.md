@@ -532,6 +532,19 @@ whatever FigCraft's settings say, as above.
   (`{families: [{family, layers, source, shownIn}]}`); their text draws in a fallback font, the
   families `shownIn` names in the styles the text is set in (a close stand-in such as Inter for
   SF Pro, else the default face's; usually one).
+  `text.standIn {"family": "SF Pro", "use": ["Pretendard", "Inter"]}` draws a missing family in
+  the first installed family of `use` (best first), ahead of the built-in stand-ins and the default
+  face, for the rest of the session; it replaces what was set for that family, and auto-sizing text
+  in it fits the new face (`{family, use, drawsWith, from, notInstalled, refitted}`). Only what
+  draws changes: the family stays in `text.missingFonts` and the Missing fonts window (`shownIn`
+  names the stand-in) and the layers keep its name. It is refused when `family` is installed, when
+  none of `use` is, for an empty or overlong name, or when `family` is among `use`.
+  `text.standIns` lists what is set (`{standIns: [{family, use, drawsWith, from: environment|command}],
+  notes}`: `drawsWith` is null when none of `use` is installed, so the built-in stand-in or the
+  default face draws, and `notes` says why entries of the environment variable were ignored).
+  `text.clearStandIn {family}` or `{all: true}` drops them again (`{cleared, refitted}`).
+  `FIGCRAFT_FONT_STAND_INS="SF Pro=Pretendard,Inter;Menlo=JetBrains Mono"` sets stand-ins when
+  fonts are first indexed ([cli.md](cli.md) has its format); `text.clearStandIn` clears those too.
   `font.replace {"from": {"family": "Helvetica Neue"}, "to": {"family": "Inter"}}` sets every text
   layer (instance layers included), styled range and text style in `from` in the installed family
   `to`, in one undo step (`edit.undo` takes it all back); auto-sizing text then fits the new font.

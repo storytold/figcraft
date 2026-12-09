@@ -9,8 +9,8 @@ use figcraft_doc::{Collection, Document, NodeId, NodeKind, StyleKind, TextStyle,
 use serde_json::{Value, json};
 
 use crate::cmd::CommandSpec;
-use crate::params::{get, req_targets};
-use crate::{Result, Session, spec};
+use crate::params::{boolean, get, req_string, req_targets, string};
+use crate::{Result, Session, bad, spec};
 
 /// A family the document names that no installed or built-in font provides.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -325,7 +325,70 @@ fn missing_fonts(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({"families": families}))
 }
 
-/// The font commands: `text.missingFonts`, `text.refit`, `font.replace`, and on the desktop [`download`]'s.
+/// A user stand-in as the stand-in commands report it: `drawsWith` is the first of `use` installed
+/// (null: none is, so the built-in stand-in or the default face draws).
+fn stand_in_json(s: &figcraft_text::StandIn) -> Value {
+    let draws = s.uses.iter().find(|u| figcraft_text::has_family(u));
+    json!({"family": s.family, "use": s.uses, "drawsWith": draws, "from": if s.from_env { "environment" } else { "command" }})
+}
+
+/// `text.standIn`: draw missing `family` with the first installed one of `use`.
+fn set_stand_in(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "text.standIn";
+    let family = req_string(cmd, p, "family")?;
+    let uses: Vec<String> = match get(p, "use") {
+        Some(Value::Array(a)) => {
+            a.iter().map(|v| v.as_str().map(str::to_string)).collect::<Option<_>>().ok_or_else(|| bad(cmd, "`use` must be a list of family names"))?
+        }
+        Some(Value::String(one)) => vec![one.clone()],
+        _ => return Err(bad(cmd, "`use` must be a list of family names")),
+    };
+    if !family.trim().is_empty() && figcraft_text::has_family(&family) {
+        return Err(bad(cmd, format!("{:?} is installed: a stand-in only draws a family that isn't", family.trim())));
+    }
+    let names: Vec<&str> = uses.iter().map(|u| u.trim()).filter(|u| !u.is_empty()).collect();
+    if !names.is_empty() && !names.iter().any(|u| figcraft_text::has_family(u)) {
+        return Err(bad(cmd, format!("none of {names:?} is installed")));
+    }
+    let set = figcraft_text::set_stand_in(&family, &uses).map_err(|why| bad(cmd, why))?;
+    let not_installed: Vec<&String> = set.uses.iter().filter(|u| !figcraft_text::has_family(u)).collect();
+    let refitted = refit_open(s, None, Some(std::slice::from_ref(&set.family)));
+    let mut out = stand_in_json(&set);
+    out["notInstalled"] = json!(not_installed);
+    out["refitted"] = json!(refitted);
+    Ok(out)
+}
+
+/// `text.standIns`: the user's stand-ins and why entries of the environment variable were ignored.
+fn stand_ins(_: &mut Session, _: &Value) -> Result<Value> {
+    let (set, notes) = figcraft_text::user_stand_ins();
+    Ok(json!({"standIns": set.iter().map(stand_in_json).collect::<Vec<_>>(), "notes": notes}))
+}
+
+/// `text.clearStandIn`: `family`'s stand-ins, or with `all` every one.
+fn clear_stand_in(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "text.clearStandIn";
+    let all = boolean(p, "all").unwrap_or(false);
+    let family = string(p, "family").filter(|f| !f.trim().is_empty());
+    let cleared = match (family, all) {
+        (Some(_), true) => return Err(bad(cmd, "pass `family` or `all`, not both")),
+        (Some(f), false) => {
+            let cleared = figcraft_text::clear_stand_ins(Some(&f));
+            if cleared.is_empty() {
+                return Err(bad(cmd, format!("no stand-in is set for {:?}", f.trim())));
+            }
+            cleared
+        }
+        (None, true) => figcraft_text::clear_stand_ins(None),
+        (None, false) => return Err(bad(cmd, "pass `family`, or `all: true` to clear every stand-in")),
+    };
+    let families: Vec<String> = cleared.into_iter().map(|c| c.family).collect();
+    let refitted = if families.is_empty() { Vec::new() } else { refit_open(s, None, Some(&families)) };
+    Ok(json!({"cleared": families, "refitted": refitted}))
+}
+
+/// The font commands: `text.missingFonts`, `text.refit`, `font.replace`, the stand-in commands, and
+/// on the desktop [`download`]'s.
 pub fn specs() -> Vec<CommandSpec> {
     #[allow(unused_mut)]
     let mut list = vec![
@@ -356,6 +419,27 @@ pub fn specs() -> Vec<CommandSpec> {
             "{from: {family, style?} | family, to: {family, style?} | family}  sets every text layer (instance layers included), styled range and text style set in `from` (only its `style` when given; typically a missing family, see text.missingFonts) in the installed family `to`: in `to.style` when given, else in the style of `to` closest to each one's (same name, else same slant and nearest weight), in one undo step; auto-sizing text then fits the new font. Font family variables (those bound to `fontFamily`) holding `from` in a mode hold `to` instead, so the layers and text styles bound to them follow; with `from.style` they keep it, since a family variable sets every style. A mode an extended collection's variable inherits changes in the variable it inherits from (an override of the mode when that one is a read-only library copy). Where a `fontStyle` or `fontWeight` variable sets the style, it stays the variable's: those whose style `to` lacks (or that differs from `to.style`) are listed under `styleFromVariable`. Read-only library copies (layers of library components, library text styles and variables) keep `from` and are reported under `kept`. Refused when `to` isn't installed or lacks `to.style`, or when nothing that can change is set in `from` → {family, layers: [ids], styles: [text style ids], variables: [variable ids], kept?: {layers, styles, variables, why}, styleFromVariable?: {layers, styles, why}}",
             true,
             replace::replace
+        ),
+        spec!(
+            "text.standIn",
+            "Set font stand-in",
+            "{family (a family that isn't installed), use: [installed families, best first]}  text in `family` draws in the first of `use` that is installed, ahead of the built-in stand-ins (SF Pro: Inter) and the default face, for the rest of the session (FIGCRAFT_FONT_STAND_INS sets them at start-up); replaces what was set for it. Only what draws changes: the family stays listed as missing (text.missingFonts names the stand-in under shownIn) and the layers keep its name; auto-sizing text in it fits the new face. Refused when `family` is installed, when none of `use` is, or for empty names → {family, use, drawsWith, from, notInstalled: [those of use that aren't installed], refitted: [ids]}",
+            true,
+            set_stand_in
+        ),
+        spec!(
+            "text.standIns",
+            "List font stand-ins",
+            "{}  the stand-ins set for missing families with text.standIn or FIGCRAFT_FONT_STAND_INS → {standIns: [{family, use, drawsWith (the first of use installed, or null: the built-in stand-in or default face draws), from: environment|command}], notes: [why entries of FIGCRAFT_FONT_STAND_INS were ignored]}",
+            false,
+            stand_ins
+        ),
+        spec!(
+            "text.clearStandIn",
+            "Clear font stand-in",
+            "{family? | all? (true: every one)}  drops the stand-ins set for `family` (or all of them, those from FIGCRAFT_FONT_STAND_INS too): its text draws in the built-in stand-in or the default face again, and auto-sizing text in it fits that face. Refused when nothing is set for `family` → {cleared: [families], refitted: [ids]}",
+            true,
+            clear_stand_in
         ),
     ];
     #[cfg(not(target_arch = "wasm32"))]
