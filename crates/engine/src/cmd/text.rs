@@ -337,7 +337,7 @@ fn on_path(s: &mut Session, p: &Value) -> Result<Value> {
     let (parent, index) = (pn.parent.ok_or_else(|| bad(CMD, "pages have no path"))?, doc.index_in_parent(path));
     let (transform, w, h) = (pn.transform, pn.width, pn.height);
     // As the Text on a path tool: a fill the text could not be seen in where it goes stays behind.
-    let fills = crate::tools::fills_show_on(doc, parent, &pn.fills).then(|| (pn.fills.clone(), pn.styles.fill.clone()));
+    let fills = crate::tools::fills_show_on(doc, pn).then(|| (pn.fills.clone(), pn.styles.fill.clone()));
     let effects = (!pn.effects.is_empty()).then(|| (pn.effects.clone(), pn.styles.effect.clone()));
     let moved = |k: &str| match super::lists::list_binding(k) {
         Some((super::lists::BoundList::Fills, ..)) => fills.is_some(),

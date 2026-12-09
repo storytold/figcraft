@@ -251,6 +251,36 @@ fn text_on_a_path_judges_the_fills_as_they_draw() {
     let gradient = json!([{"type": "linearGradient", "stops": ["#FF0000", "#0000FF"]}]);
     let (paints, text) = on_rect(&mut s, 700.0, gradient);
     assert_eq!(text, paints, "a gradient on top goes to the text");
+    // A gradient whose stops are all transparent draws nothing.
+    let clear = json!([{"type": "linearGradient", "stops": ["#FF000000", "#0000FF00"]}]);
+    let (paints, text) = on_rect(&mut s, 900.0, clear);
+    assert!(matches!(paints.as_slice(), [g] if g.solid_color().is_none()), "a clear gradient: {paints:?}");
+    assert_ne!(text, paints, "a gradient with clear stops doesn't go to the text");
+    // Black lightening a white page draws white: a blended fill isn't taken on trust.
+    let (paints, text) = on_rect(&mut s, 1100.0, json!([{"type": "solid", "color": "#000000", "blend": "lighten"}]));
+    assert_eq!(paints.first().map(|p| p.blend), Some(figcraft_color::BlendMode::Lighten));
+    assert_ne!(text, paints, "a blended fill doesn't go to the text");
+}
+
+#[test]
+fn text_on_a_path_judges_its_fills_against_the_layers_below_it() {
+    let mut s = Session::new();
+    // A black rectangle under the shape, on the light page.
+    s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 300, "height": 300, "props": {"fill": "#000000"}})).unwrap();
+    let white = id(s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 200, "height": 50, "props": {"fill": "#FFFFFF"}})).unwrap());
+    let paints = s.doc().unwrap().node(white).unwrap().fills.clone();
+    s.set_tool(crate::tools::ToolId::TextOnPath);
+    click(&mut s, 150.0, 100.0);
+    let t = editing(&s).expect("typing starts on the white shape's path");
+    assert_eq!(s.doc().unwrap().node(t).unwrap().fills, paints, "white shows on the black below it: it goes to the text");
+    crate::textedit::insert(&mut s, "Along").unwrap();
+    crate::textedit::end(&mut s).unwrap();
+    // A near-black shape there: its fill doesn't show, and the text is white, not the page's black.
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 250, "width": 200, "height": 50, "props": {"fill": "#050505"}})).unwrap();
+    s.set_tool(crate::tools::ToolId::TextOnPath);
+    click(&mut s, 150.0, 250.0);
+    let t = editing(&s).expect("typing starts on the dark shape's path");
+    assert_eq!(fill_color(&s, t), Some(figcraft_color::Color::WHITE), "readable on the black below the path");
 }
 
 #[test]

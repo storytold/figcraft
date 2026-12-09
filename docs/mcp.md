@@ -1807,11 +1807,12 @@ click or drag across regions with `pointer` to merge, add `alt` to remove; `shap
   and the other selected layer) puts a text layer on a vector's or shape's path: the text takes the
   path layer's place, transform and box, and the path layer is removed (`edit.undo` brings it back).
   The text also takes the path layer's effects when it has any, and its fills when text in them
-  shows where it goes (its visible fills, laid bottom to top over the solid colour of the frame or
-  page behind, come out at least 0.15 away from it in OKLab; a fill at no opacity is skipped, a
-  gradient or image fill drawn at some opacity counts as showing unless an opaque solid fill above
-  it covers it), each with its style
-  and variable bindings; otherwise the text keeps its own.
+  shows where it goes: the fills it draws (a fill at no opacity, or a gradient whose stops are all
+  clear, draws nothing), laid bottom to top over the solid colour directly behind the path layer
+  (layers below it, then its frame or the page), come out at least 0.15 away from it in OKLab. A
+  gradient or image counts as showing unless an opaque solid fill above it covers it; behind no
+  single known colour, drawn fills count as showing; a fill in a blend mode other than normal
+  never does. The fills go with their style and variable bindings; otherwise the text keeps its own.
   The baseline follows the path from `start` (0..1 of its length); the text's horizontal alignment
   places it there (left starts, centre centres, right ends at it); `flip` runs it on the other side
   the other way. Glyphs past an open path's end are hidden; a closed path (ellipse, rectangle) wraps
@@ -1823,7 +1824,7 @@ click or drag across regions with `pointer` to merge, add `alt` to remove; `shap
   `tool.textOnPath`, a `pointer` press within 6 screen pixels of a shape's or vector's first
   subpath puts a new, empty text layer on it, starting at the press, and starts typing: the text
   also takes the path layer's constraints and effects, and its fills by the same rule (else the
-  usual text fill: black, or white on a dark background). Ending
+  usual text fill: black, or white over a dark colour behind the path). Ending
   the edit with nothing typed puts the path layer back with no undo step. Locked layers and layers
   inside instances are skipped.
 - **Pattern fills**: `fill.pattern {source (layer id), ids?, index?, tile? (grid|horizontalHex|
