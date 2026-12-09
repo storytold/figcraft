@@ -11,7 +11,7 @@ status = "draft — needs native review"
 [ui]
 "% of all commits" = "% de tous les commits"
 "(no longer published)" = "(plus publié)"
-"({n} warnings: some entries were skipped)" = { one = "({n} avertissement : certaines entrées ont été ignorées)", other = "({n} avertissements : certaines entrées ont été ignorées)" }
+"({n} warnings: some entries were skipped)" = { one = "({n} avertissement : certaines entrées ont été ignorées)", many = "({n} d’avertissements : certaines entrées ont été ignorées)", other = "({n} avertissements : certaines entrées ont été ignorées)" }
 "+ Create variable" = "+ Créer une variable"
 ", changed" = ", modifié"
 ".fig (experimental)" = ".fig (expérimental)"
@@ -507,11 +507,11 @@ status = "draft — needs native review"
 "Export settings" = "Réglages d’exportation"
 "Export variables" = "Exporter les variables"
 "Export {name}" = "Exporter {name}"
-"Export {n} layers" = { one = "Exporter {n} calque", other = "Exporter {n} calques" }
+"Export {n} layers" = { one = "Exporter {n} calque", many = "Exporter {n} de calques", other = "Exporter {n} calques" }
 "Exported {file}" = "{file} exporté"
 "Exported {name}" = "{name} exporté"
-"Exported {name}; {n} kinds of content were left out" = { one = "{name} exporté ; {n} type de contenu a été omis", other = "{name} exporté ; {n} types de contenu ont été omis" }
-"Exported {n} files" = { one = "{n} fichier exporté", other = "{n} fichiers exportés" }
+"Exported {name}; {n} kinds of content were left out" = { one = "{name} exporté ; {n} type de contenu a été omis", many = "{name} exporté ; {n} de types de contenu ont été omis", other = "{name} exporté ; {n} types de contenu ont été omis" }
+"Exported {n} files" = { one = "{n} fichier exporté", many = "{n} de fichiers exportés", other = "{n} fichiers exportés" }
 "Export…" = "Exporter…"
 "Expose properties to instances" = "Exposer les propriétés aux instances"
 "Exposure" = "Exposition"
@@ -531,7 +531,7 @@ status = "draft — needs native review"
 "File not found" = "Fichier introuvable"
 "File published" = "Fichier publié"
 "Files aren't end-to-end encrypted: the server's operator can read them." = "Les fichiers ne sont pas chiffrés de bout en bout : l’opérateur du serveur peut les lire."
-"Files nobody opens for {n} days are deleted." = { one = "Les fichiers que personne n’ouvre pendant {n} jour sont supprimés.", other = "Les fichiers que personne n’ouvre pendant {n} jours sont supprimés." }
+"Files nobody opens for {n} days are deleted." = { one = "Les fichiers que personne n’ouvre pendant {n} jour sont supprimés.", many = "Les fichiers que personne n’ouvre pendant {n} de jours sont supprimés.", other = "Les fichiers que personne n’ouvre pendant {n} jours sont supprimés." }
 "Fill" = "Remplissage"
 "Fill (fr)" = "Remplir (fr)"
 "Fill container" = "Remplir le conteneur"
@@ -664,7 +664,7 @@ status = "draft — needs native review"
 "Import variables" = "Importer des variables"
 "Imported document" = "Document importé"
 "Imported {name}" = "{name} importé"
-"Imported {n} new variables, updated {updated}" = { one = "{n} nouvelle variable importée, {updated} mises à jour", other = "{n} nouvelles variables importées, {updated} mises à jour" }
+"Imported {n} new variables, updated {updated}" = { one = "{n} nouvelle variable importée, {updated} mises à jour", many = "{n} de nouvelles variables importées, {updated} mises à jour", other = "{n} nouvelles variables importées, {updated} mises à jour" }
 "Import…" = "Importer…"
 "In an instance, this comes from the main component" = "Dans une instance, cette valeur vient du composant principal"
 "In the browser you can join sessions the desktop app hosts and files on a FigCraft server. A page opened over https reaches other computers only through wss:// links (a server behind TLS)." = "Dans le navigateur, vous pouvez rejoindre les sessions hébergées par l’application de bureau et les fichiers d’un serveur FigCraft. Une page ouverte en https n’atteint d’autres ordinateurs que par des liens wss:// (un serveur derrière TLS)."
@@ -993,7 +993,7 @@ status = "draft — needs native review"
 "Opened as a new document" = "Ouvert comme nouveau document"
 "Opened “{name}” in a new tab" = "« {name} » ouvert dans un nouvel onglet"
 "Opening the file…" = "Ouverture du fichier…"
-"Opening {n} files as new files" = { one = "Ouverture comme nouveau fichier", other = "Ouverture de {n} fichiers comme nouveaux fichiers" }
+"Opening {n} files as new files" = { one = "Ouverture comme nouveau fichier", many = "Ouverture de {n} de fichiers comme nouveaux fichiers", other = "Ouverture de {n} fichiers comme nouveaux fichiers" }
 "Open|comments" = "Ouverts"
 "Options" = "Options"
 "Orange" = "Orange"
@@ -1041,7 +1041,7 @@ status = "draft — needs native review"
 "Paste a team library link (a view link)" = "Collez le lien d’une bibliothèque d’équipe (un lien de consultation)"
 "Paste here" = "Coller ici"
 "Paste to replace" = "Coller pour remplacer"
-"Pasted design layers; {n} kinds of content were left out" = { one = "Calques de design collés ; {n} type de contenu a été omis", other = "Calques de design collés ; {n} types de contenu ont été omis" }
+"Pasted design layers; {n} kinds of content were left out" = { one = "Calques de design collés ; {n} type de contenu a été omis", many = "Calques de design collés ; {n} de types de contenu ont été omis", other = "Calques de design collés ; {n} types de contenu ont été omis" }
 "Pattern" = "Motif"
 "Pattern alignment" = "Alignement du motif"
 "Pattern scale" = "Échelle du motif"
@@ -1445,8 +1445,8 @@ status = "draft — needs native review"
 "Swap to {name}" = "Permuter avec {name}"
 "Swap width and height" = "Permuter largeur et hauteur"
 "Swapped instance" = "Instance permutée"
-"Swapped {n} assets" = { one = "{n} ressource permutée", other = "{n} ressources permutées" }
-"Swapped {n} assets; {missed} had no match and still use the old library" = { one = "{n} ressource permutée ; {missed} sans correspondance utilisent toujours l’ancienne bibliothèque", other = "{n} ressources permutées ; {missed} sans correspondance utilisent toujours l’ancienne bibliothèque" }
+"Swapped {n} assets" = { one = "{n} ressource permutée", many = "{n} de ressources permutées", other = "{n} ressources permutées" }
+"Swapped {n} assets; {missed} had no match and still use the old library" = { one = "{n} ressource permutée ; {missed} sans correspondance utilisent toujours l’ancienne bibliothèque", many = "{n} de ressources permutées ; {missed} sans correspondance utilisent toujours l’ancienne bibliothèque", other = "{n} ressources permutées ; {missed} sans correspondance utilisent toujours l’ancienne bibliothèque" }
 "Sweep" = "Balayage"
 "System" = "Système"
 "Tab / Shift+Tab" = "Tab / Maj+Tab"
@@ -1675,7 +1675,7 @@ status = "draft — needs native review"
 "Zoom to selection" = "Zoom sur la sélection"
 "Zoom tool: click to zoom in, drag an area" = "Outil Zoom : cliquez pour zoomer, faites glisser une zone"
 "Zoom tool: zoom out" = "Outil Zoom : zoom arrière"
-"and {n} more" = { one = "et {n} autre", other = "et {n} autres" }
+"and {n} more" = { one = "et {n} autre", many = "et {n} autres", other = "et {n} autres" }
 "bleed marks" = "repères de fond perdu"
 "by {author}" = "par {author}"
 "call any command its access allows" = "appeler toute commande que son accès autorise"
@@ -1823,39 +1823,39 @@ status = "draft — needs native review"
 "{name}, in a live session" = "{name}, dans une session en direct"
 "{name}, online, open only to you" = "{name}, en ligne, accessible à vous seul"
 "{name}, {kind}, {w} by {h}, selected" = "{name}, {kind}, {w} sur {h}, sélectionné"
-"{n} added" = { one = "{n} ajouté", other = "{n} ajoutés" }
-"{n} autosave versions" = { one = "{n} version enregistrée automatiquement", other = "{n} versions enregistrées automatiquement" }
-"{n} changed" = { one = "{n} modifié", other = "{n} modifiés" }
-"{n} columns" = { one = "{n} colonne", other = "{n} colonnes" }
-"{n} components" = { one = "{n} composant", other = "{n} composants" }
-"{n} components and styles have newer versions" = { one = "{n} composant ou style a une version plus récente", other = "{n} composants et styles ont des versions plus récentes" }
-"{n} conflicts to resolve" = { one = "{n} conflit à résoudre", other = "{n} conflits à résoudre" }
-"{n} days ago" = { one = "il y a {n} jour", other = "il y a {n} jours" }
-"{n} files" = { one = "{n} fichier", other = "{n} fichiers" }
-"{n} hours ago" = { one = "il y a {n} heure", other = "il y a {n} heures" }
-"{n} instances" = { one = "{n} instance", other = "{n} instances" }
-"{n} layers" = { one = "{n} calque", other = "{n} calques" }
-"{n} layers as one file" = { one = "{n} calque en un seul fichier", other = "{n} calques en un seul fichier" }
-"{n} layers selected" = { one = "{n} calque sélectionné", other = "{n} calques sélectionnés" }
-"{n} layers · {parts}" = { one = "{n} calque · {parts}", other = "{n} calques · {parts}" }
-"{n} matches" = { one = "{n} résultat", other = "{n} résultats" }
+"{n} added" = { one = "{n} ajouté", many = "{n} ajoutés", other = "{n} ajoutés" }
+"{n} autosave versions" = { one = "{n} version enregistrée automatiquement", many = "{n} de versions enregistrées automatiquement", other = "{n} versions enregistrées automatiquement" }
+"{n} changed" = { one = "{n} modifié", many = "{n} modifiés", other = "{n} modifiés" }
+"{n} columns" = { one = "{n} colonne", many = "{n} de colonnes", other = "{n} colonnes" }
+"{n} components" = { one = "{n} composant", many = "{n} de composants", other = "{n} composants" }
+"{n} components and styles have newer versions" = { one = "{n} composant ou style a une version plus récente", many = "{n} de composants et styles ont des versions plus récentes", other = "{n} composants et styles ont des versions plus récentes" }
+"{n} conflicts to resolve" = { one = "{n} conflit à résoudre", many = "{n} de conflits à résoudre", other = "{n} conflits à résoudre" }
+"{n} days ago" = { one = "il y a {n} jour", many = "il y a {n} de jours", other = "il y a {n} jours" }
+"{n} files" = { one = "{n} fichier", many = "{n} de fichiers", other = "{n} fichiers" }
+"{n} hours ago" = { one = "il y a {n} heure", many = "il y a {n} d’heures", other = "il y a {n} heures" }
+"{n} instances" = { one = "{n} instance", many = "{n} d’instances", other = "{n} instances" }
+"{n} layers" = { one = "{n} calque", many = "{n} de calques", other = "{n} calques" }
+"{n} layers as one file" = { one = "{n} calque en un seul fichier", many = "{n} de calques en un seul fichier", other = "{n} calques en un seul fichier" }
+"{n} layers selected" = { one = "{n} calque sélectionné", many = "{n} de calques sélectionnés", other = "{n} calques sélectionnés" }
+"{n} layers · {parts}" = { one = "{n} calque · {parts}", many = "{n} de calques · {parts}", other = "{n} calques · {parts}" }
+"{n} matches" = { one = "{n} résultat", many = "{n} de résultats", other = "{n} résultats" }
 "{n} min" = "{n} min"
-"{n} minutes ago" = { one = "il y a {n} minute", other = "il y a {n} minutes" }
-"{n} months ago" = { one = "il y a {n} mois", other = "il y a {n} mois" }
-"{n} more notes omitted from this report" = { one = "{n} autre note omise de ce rapport", other = "{n} autres notes omises de ce rapport" }
+"{n} minutes ago" = { one = "il y a {n} minute", many = "il y a {n} de minutes", other = "il y a {n} minutes" }
+"{n} months ago" = { one = "il y a {n} mois", many = "il y a {n} de mois", other = "il y a {n} mois" }
+"{n} more notes omitted from this report" = { one = "{n} autre note omise de ce rapport", many = "{n} autres notes omises de ce rapport", other = "{n} autres notes omises de ce rapport" }
 "{n} of {total}" = "{n} sur {total}"
-"{n} people joined" = { one = "{n} personne a rejoint la session", other = "{n} personnes ont rejoint la session" }
-"{n} preferred components" = { one = "{n} composant préféré", other = "{n} composants préférés" }
-"{n} ready" = { one = "{n} prêt", other = "{n} prêts" }
-"{n} removed" = { one = "{n} supprimé", other = "{n} supprimés" }
-"{n} replies" = { one = "{n} réponse", other = "{n} réponses" }
-"{n} rows" = { one = "{n} ligne", other = "{n} lignes" }
-"{n} styles" = { one = "{n} style", other = "{n} styles" }
-"{n} variables" = { one = "{n} variable", other = "{n} variables" }
-"{n} votes" = { one = "{n} vote", other = "{n} votes" }
-"{n} votes left" = { one = "{n} vote restant", other = "{n} votes restants" }
-"{n} weeks ago" = { one = "il y a {n} semaine", other = "il y a {n} semaines" }
-"{n} years ago" = { one = "il y a {n} an", other = "il y a {n} ans" }
+"{n} people joined" = { one = "{n} personne a rejoint la session", many = "{n} de personnes ont rejoint la session", other = "{n} personnes ont rejoint la session" }
+"{n} preferred components" = { one = "{n} composant préféré", many = "{n} de composants préférés", other = "{n} composants préférés" }
+"{n} ready" = { one = "{n} prêt", many = "{n} prêts", other = "{n} prêts" }
+"{n} removed" = { one = "{n} supprimé", many = "{n} supprimés", other = "{n} supprimés" }
+"{n} replies" = { one = "{n} réponse", many = "{n} de réponses", other = "{n} réponses" }
+"{n} rows" = { one = "{n} ligne", many = "{n} de lignes", other = "{n} lignes" }
+"{n} styles" = { one = "{n} style", many = "{n} de styles", other = "{n} styles" }
+"{n} variables" = { one = "{n} variable", many = "{n} de variables", other = "{n} variables" }
+"{n} votes" = { one = "{n} vote", many = "{n} de votes", other = "{n} votes" }
+"{n} votes left" = { one = "{n} vote restant", many = "{n} de votes restants", other = "{n} votes restants" }
+"{n} weeks ago" = { one = "il y a {n} semaine", many = "il y a {n} de semaines", other = "il y a {n} semaines" }
+"{n} years ago" = { one = "il y a {n} an", many = "il y a {n} d’ans", other = "il y a {n} ans" }
 "{n}d" = "{n} j"
 "{n}h" = "{n} h"
 "{n}m" = "{n} min"
@@ -2105,7 +2105,7 @@ status = "draft — needs native review"
 "Dart constants for Flutter…" = "Constantes Dart pour Flutter…"
 "Uno Platform theme resources…" = "Ressources de thème Uno Platform…"
 "Calculated from other variables; it follows them" = "Calculée à partir d’autres variables ; elle les suit"
-"Change style ({n} local changes)" = { one = "Modifier le style ({n} modification locale)", other = "Modifier le style ({n} modifications locales)" }
+"Change style ({n} local changes)" = { one = "Modifier le style ({n} modification locale)", many = "Modifier le style ({n} de modifications locales)", other = "Modifier le style ({n} modifications locales)" }
 "Close {name}" = "Fermer {name}"
 "Code block" = "Bloc de code"
 "Collapse layers" = "Replier les calques"
@@ -2160,9 +2160,9 @@ status = "draft — needs native review"
 "{name}\nClick to place it in the middle of the view." = "{name}\nCliquez pour le placer au centre de la vue."
 "{name} ({licence})" = "{name} ({licence})"
 "{name} is not an image this app reads: {error}" = "{name} n’est pas une image que cette application sait lire : {error}"
-"{n} files couldn't be reopened" = { one = "{n} fichier n’a pas pu être rouvert", other = "{n} fichiers n’ont pas pu être rouverts" }
-"{n} layers as PNGs in an app project's folders" = { one = "{n} calque en PNG dans les dossiers d’un projet d’application", other = "{n} calques en PNG dans les dossiers d’un projet d’application" }
-"{n} layers were left out: too many files for one export" = { one = "{n} calque a été laissé de côté : trop de fichiers pour une seule exportation", other = "{n} calques ont été laissés de côté : trop de fichiers pour une seule exportation" }
+"{n} files couldn't be reopened" = { one = "{n} fichier n’a pas pu être rouvert", many = "{n} de fichiers n’ont pas pu être rouverts", other = "{n} fichiers n’ont pas pu être rouverts" }
+"{n} layers as PNGs in an app project's folders" = { one = "{n} calque en PNG dans les dossiers d’un projet d’application", many = "{n} de calques en PNG dans les dossiers d’un projet d’application", other = "{n} calques en PNG dans les dossiers d’un projet d’application" }
+"{n} layers were left out: too many files for one export" = { one = "{n} calque a été laissé de côté : trop de fichiers pour une seule exportation", many = "{n} de calques ont été laissés de côté : trop de fichiers pour une seule exportation", other = "{n} calques ont été laissés de côté : trop de fichiers pour une seule exportation" }
 "{n} s" = "{n} s"
 "≈ ${cost} at API rates" = "≈ {cost} $ au tarif de l’API"
 "⌘ click a padding field" = "⌘ clic sur un champ de marge intérieure"
@@ -2173,7 +2173,7 @@ status = "draft — needs native review"
 "Scrubbing at 1x" = "Défilement à 1x"
 "Scrubbing at 1/2" = "Défilement à 1/2"
 "Scrubbing at 1/4" = "Défilement à 1/4"
-"Delete {n} variables" = { one = "Supprimer {n} variable", other = "Supprimer {n} variables" }
+"Delete {n} variables" = { one = "Supprimer {n} variable", many = "Supprimer {n} de variables", other = "Supprimer {n} variables" }
 "Move out of any group" = "Sortir de tout groupe"
 "Move to group {group}" = "Déplacer vers le groupe {group}"
 "Scope: all supported properties" = "Portée : toutes les propriétés prises en charge"
@@ -2231,9 +2231,9 @@ status = "draft — needs native review"
 "Exact only" = "Exact uniquement"
 "Expand the interface" = "Déployer l’interface"
 "Export to folder…" = "Exporter vers un dossier…"
-"Exported {file} with {n} warnings, first: {warning}" = { one = "{file} exporté avec {n} avertissement : {warning}", other = "{file} exporté avec {n} avertissements, le premier : {warning}" }
-"Exported {name}; {n} kinds of content were changed or left out" = { one = "{name} exporté ; {n} type de contenu a été modifié ou laissé de côté", other = "{name} exporté ; {n} types de contenu ont été modifiés ou laissés de côté" }
-"Exported {n} files; some content was changed or left out" = { one = "{n} fichier exporté ; une partie du contenu a été modifiée ou laissée de côté", other = "{n} fichiers exportés ; une partie du contenu a été modifiée ou laissée de côté" }
+"Exported {file} with {n} warnings, first: {warning}" = { one = "{file} exporté avec {n} avertissement : {warning}", many = "{file} exporté avec {n} d’avertissements, le premier : {warning}", other = "{file} exporté avec {n} avertissements, le premier : {warning}" }
+"Exported {name}; {n} kinds of content were changed or left out" = { one = "{name} exporté ; {n} type de contenu a été modifié ou laissé de côté", many = "{name} exporté ; {n} de types de contenu ont été modifiés ou laissés de côté", other = "{name} exporté ; {n} types de contenu ont été modifiés ou laissés de côté" }
+"Exported {n} files; some content was changed or left out" = { one = "{n} fichier exporté ; une partie du contenu a été modifiée ou laissée de côté", many = "{n} de fichiers exportés ; une partie du contenu a été modifiée ou laissée de côté", other = "{n} fichiers exportés ; une partie du contenu a été modifiée ou laissée de côté" }
 "FigCraft stopped because of an internal error." = "FigCraft s’est arrêté à cause d’une erreur interne."
 "File ID copied" = "ID du fichier copié"
 "Follow agent" = "Suivre l’agent"
@@ -2310,7 +2310,7 @@ status = "draft — needs native review"
 "PhotoCraft couldn't be started, so the image is shown in its folder: save it from any image editor to update the layer." = "Impossible de lancer PhotoCraft, l’image est donc affichée dans son dossier : enregistrez-la depuis n’importe quel éditeur d’images pour mettre à jour le calque."
 "Python" = "Python"
 "Quality" = "Qualité"
-"Reopened {n} unsaved files from the app's last run: save them to keep them" = { one = "Un fichier non enregistré de la dernière exécution de l’application a été rouvert : enregistrez-le pour le conserver", other = "{n} fichiers non enregistrés de la dernière exécution de l’application ont été rouverts : enregistrez-les pour les conserver" }
+"Reopened {n} unsaved files from the app's last run: save them to keep them" = { one = "Un fichier non enregistré de la dernière exécution de l’application a été rouvert : enregistrez-le pour le conserver", many = "{n} de fichiers non enregistrés de la dernière exécution de l’application ont été rouverts : enregistrez-les pour les conserver", other = "{n} fichiers non enregistrés de la dernière exécution de l’application ont été rouverts : enregistrez-les pour les conserver" }
 "Redraw layers while dragging" = "Redessiner les calques pendant le glissement"
 "Redraw layers while dragging off: only the outline moves" = "Redessiner les calques pendant le glissement désactivé : seul le contour bouge"
 "Redraw layers while dragging on" = "Redessiner les calques pendant le glissement activé"
@@ -2393,6 +2393,7 @@ status = "draft — needs native review"
 "Top padding" = "Marge intérieure haute"
 "Try another search, or browse templates." = "Essayez une autre recherche ou parcourez les modèles."
 "TypeScript" = "TypeScript"
+"Unfold {n} topics" = { one = "Déplier {n} sujet", many = "Déplier {n} de sujets", other = "Déplier {n} sujets" }
 "Unlock all" = "Tout déverrouiller"
 "Unsaved changes were not kept. Reload the page to start again." = "Les modifications non enregistrées n’ont pas été conservées. Rechargez la page pour recommencer."
 "Unsaved files can't be kept on this computer right now: quitting asks to save them." = "Les fichiers non enregistrés ne peuvent pas être conservés sur cet ordinateur pour le moment : quitter demande de les enregistrer."
@@ -2431,7 +2432,7 @@ status = "draft — needs native review"
 "table cells were snapped to their table's rows and columns" = "les cellules de tableau ont été alignées sur les lignes et colonnes de leur tableau"
 "tables whose rows and columns couldn't be told kept their cells' saved bounds" = "les tableaux dont les lignes et colonnes n’ont pas pu être déterminées ont gardé les limites enregistrées de leurs cellules"
 "the page hosting FigCraft opened another file before confirming it" = "la page qui héberge FigCraft a ouvert un autre fichier avant de le confirmer"
-"the page hosting FigCraft didn't confirm it within {n} seconds" = { one = "la page qui héberge FigCraft ne l’a pas confirmé dans un délai de {n} seconde", other = "la page qui héberge FigCraft ne l’a pas confirmé dans un délai de {n} secondes" }
+"the page hosting FigCraft didn't confirm it within {n} seconds" = { one = "la page qui héberge FigCraft ne l’a pas confirmé dans un délai de {n} seconde", many = "la page qui héberge FigCraft ne l’a pas confirmé dans un délai de {n} de secondes", other = "la page qui héberge FigCraft ne l’a pas confirmé dans un délai de {n} secondes" }
 "variable-bound vector region paints keep resolved appearance; live bindings were left out" = "les peintures de région vectorielle liées à des variables gardent leur apparence résolue ; les liaisons actives ont été laissées de côté"
 "vector region paint data exceeded import limits and was skipped" = "les données de peinture de région vectorielle dépassaient les limites d’importation et ont été ignorées"
 "vector region references a missing fill style; layer fill used" = "la région vectorielle fait référence à un style de remplissage manquant ; remplissage du calque utilisé"
@@ -2442,11 +2443,11 @@ status = "draft — needs native review"
 "{name} wasn't saved: {why}" = "{name} n’a pas été enregistré : {why}"
 "Preferences weren't saved: {why}" = "Les préférences n’ont pas été enregistrées : {why}"
 "{name}, branch of {file}" = "{name}, branche de {file}"
-"{n} assets couldn't be exported" = { one = "{n} ressource n’a pas pu être exportée", other = "{n} ressources n’ont pas pu être exportées" }
-"{n} detached" = { one = "{n} détachée", other = "{n} détachées" }
-"{n} inserted" = { one = "{n} insérée", other = "{n} insérées" }
-"{n} text layers aren't math and stayed as they were" = { one = "{n} calque de texte n’est pas un calcul et est resté tel quel", other = "{n} calques de texte ne sont pas des calculs et sont restés tels quels" }
-"{n} text layers" = { one = "{n} calque de texte", other = "{n} calques de texte" }
+"{n} assets couldn't be exported" = { one = "{n} ressource n’a pas pu être exportée", many = "{n} de ressources n’ont pas pu être exportées", other = "{n} ressources n’ont pas pu être exportées" }
+"{n} detached" = { one = "{n} détachée", many = "{n} détachées", other = "{n} détachées" }
+"{n} inserted" = { one = "{n} insérée", many = "{n} insérées", other = "{n} insérées" }
+"{n} text layers aren't math and stayed as they were" = { one = "{n} calque de texte n’est pas un calcul et est resté tel quel", many = "{n} de calques de texte ne sont pas des calculs et sont restés tels quels", other = "{n} calques de texte ne sont pas des calculs et sont restés tels quels" }
+"{n} text layers" = { one = "{n} calque de texte", many = "{n} de calques de texte", other = "{n} calques de texte" }
 "{period}: {counts}" = "{period} : {counts}"
 "{used} · {detached}" = "{used} · {detached}"
 "{used} · {inserted}" = "{used} · {inserted}"
@@ -2474,7 +2475,7 @@ status = "draft — needs native review"
 "Load shortcuts from a file" = "Charger des raccourcis depuis un fichier"
 "Save your shortcuts to a file" = "Enregistrer vos raccourcis dans un fichier"
 "Shortcuts loaded" = "Raccourcis chargés"
-"Shortcuts loaded; {n} entries were left out (listed in the notifications)" = { one = "Raccourcis chargés ; {n} entrée a été laissée de côté (listée dans les notifications)", other = "Raccourcis chargés ; {n} entrées ont été laissées de côté (listées dans les notifications)" }
+"Shortcuts loaded; {n} entries were left out (listed in the notifications)" = { one = "Raccourcis chargés ; {n} entrée a été laissée de côté (listée dans les notifications)", many = "Raccourcis chargés ; {n} d’entrées ont été laissées de côté (listées dans les notifications)", other = "Raccourcis chargés ; {n} entrées ont été laissées de côté (listées dans les notifications)" }
 "Left out of the shortcuts loaded: {warning}" = "Laissé de côté parmi les raccourcis chargés : {warning}"
 "{name} is too large to be a shortcuts file." = "{name} est trop volumineux pour être un fichier de raccourcis."
 "Assign shortcut…" = "Attribuer un raccourci…"
@@ -2490,7 +2491,7 @@ status = "draft — needs native review"
 "Preparing the upload…" = "Préparation de l’envoi…"
 "Show files" = "Afficher les fichiers"
 "Uploading {sent} of {total} ({percent}%)" = "Envoi de {sent} sur {total} ({percent} %)"
-"Waiting for the server to confirm {n} changes…" = { one = "En attente de la confirmation de {n} modification par le serveur…", other = "En attente de la confirmation de {n} modifications par le serveur…" }
+"Waiting for the server to confirm {n} changes…" = { one = "En attente de la confirmation de {n} modification par le serveur…", many = "En attente de la confirmation de {n} de modifications par le serveur…", other = "En attente de la confirmation de {n} modifications par le serveur…" }
 "Waiting for the server to confirm…" = "En attente de la confirmation du serveur…"
 "With the key of a server you run, see every file on it, those published with the key included. Stop sharing keeps a file on the server; Remove from server deletes it for everyone." = "Avec la clé d’un serveur que vous gérez, voyez tous ses fichiers, y compris ceux publiés avec la clé. Arrêter le partage garde un fichier sur le serveur ; Retirer du serveur le supprime pour tout le monde."
 "code blocks in a language FigCraft doesn't highlight show as plain text" = "les blocs de code dans un langage que FigCraft ne colore pas s’affichent en texte brut"
@@ -2507,14 +2508,14 @@ status = "draft — needs native review"
 "stamps whose layers are damaged import as frames with their layers" = "les tampons dont les calques sont endommagés sont importés comme cadres avec leurs calques"
 "tables whose cells don't fill a grid import as frames with their cells" = "les tableaux dont les cellules ne remplissent pas une grille sont importés comme cadres avec leurs cellules"
 "tables with merged cells import as frames with their cells" = "les tableaux avec cellules fusionnées sont importés comme cadres avec leurs cellules"
-"{n} changes not saved to the server yet" = { one = "{n} modification pas encore enregistrée sur le serveur", other = "{n} modifications pas encore enregistrées sur le serveur" }
+"{n} changes not saved to the server yet" = { one = "{n} modification pas encore enregistrée sur le serveur", many = "{n} de modifications pas encore enregistrées sur le serveur", other = "{n} modifications pas encore enregistrées sur le serveur" }
 "Find by drawing" = "Rechercher par dessin"
 "Clear drawing" = "Effacer le dessin"
 "Drawing area" = "Zone de dessin"
 "Draw an icon here" = "Dessinez une icône ici"
 "Empty. Drag in it to draw an icon's shape; the icons most like it come first." = "Vide. Faites-y glisser le pointeur pour dessiner la forme d’une icône ; les icônes les plus proches apparaissent en premier."
 "Most like your drawing first." = "Les plus proches de votre dessin en premier."
-"{n} strokes drawn" = { one = "{n} trait dessiné", other = "{n} traits dessinés" }
+"{n} strokes drawn" = { one = "{n} trait dessiné", many = "{n} de traits dessinés", other = "{n} traits dessinés" }
 "Draw an icon's shape to find icons like it." = "Dessinez la forme d’une icône pour trouver des icônes similaires."
 "That's a single dot. Draw the icon's shape to find icons like it." = "C’est un simple point. Dessinez la forme de l’icône pour trouver des icônes similaires."
 "The drawing has too many points. Clear it and draw again." = "Le dessin a trop de points. Effacez-le et dessinez à nouveau."
