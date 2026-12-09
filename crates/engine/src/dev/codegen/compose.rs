@@ -92,15 +92,16 @@ fn compose_paint(doc: &Document, n: &Node, i: usize, p: &Paint, shape: &str) -> 
 }
 
 /// One colour or gradient fill (the one at document index `i`) of a text layer as the `Text`
-/// argument painting its glyphs: a colour, or a `Brush` in its `TextStyle`. Only a solid at index 0
-/// takes the `fill` variable's name.
+/// argument painting its glyphs: a colour, or a `Brush` in the inherited `TextStyle` (so every copy
+/// of a stacked text keeps the same typography). Only a solid at index 0 takes the `fill` variable's
+/// name.
 fn compose_text_paint(doc: &Document, n: &Node, i: usize, p: &Paint) -> Option<String> {
     match &p.kind {
         PaintKind::Solid { .. } => {
             let c = kotlin_color(p.solid_color()?);
             Some(format!("color = {}", if i == 0 { bound(doc, n, &["fill"], c) } else { c }))
         }
-        PaintKind::Gradient(g) => Some(format!("style = TextStyle(brush = {})", compose_gradient(g, n.width, n.height, p.opacity))),
+        PaintKind::Gradient(g) => Some(format!("style = LocalTextStyle.current.copy(brush = {})", compose_gradient(g, n.width, n.height, p.opacity))),
         PaintKind::Image(_) | PaintKind::Pattern(_) => None,
     }
 }
@@ -181,28 +182,31 @@ fn compose_layer(ctx: &Ctx, n: &Node, depth: usize, out: &mut String) {
             let size = bound(doc, n, &["fontSize"], format!("{}.sp", num(t.style.font_size)));
             let weight = (t.style.weight().clamp(100, 900) / 100) * 100;
             let paints = text_paints(n);
-            let text_at = |pad: &str, paint: &str| {
-                format!("{pad}Text(\n{pad}    text = {text},\n{pad}    fontSize = {size},\n{pad}    fontWeight = FontWeight.W{weight},\n{pad}    {paint},\n{pad})\n")
+            // `quiet` hides a copy from accessibility, so the text is read once.
+            let text_at = |pad: &str, paint: &str, quiet: bool| {
+                let semantics = if quiet { format!("{pad}    modifier = Modifier.clearAndSetSemantics {{}},\n") } else { String::new() };
+                format!(
+                    "{pad}Text(\n{pad}    text = {text},\n{semantics}{pad}    fontSize = {size},\n{pad}    fontWeight = FontWeight.W{weight},\n{pad}    {paint},\n{pad})\n"
+                )
             };
             match paints.as_slice() {
                 // One colour (or none) is written as it always was.
                 [] | [(_, Paint { kind: PaintKind::Solid { .. }, .. })] => {
                     let color = first_fill(n).map_or_else(|| "Color.Unspecified".into(), |c| bound(doc, n, &["fill"], kotlin_color(c)));
-                    out.push_str(&text_at(&pad, &format!("color = {color}")));
+                    out.push_str(&text_at(&pad, &format!("color = {color}"), false));
                 }
                 [(i, p)] => {
                     if let Some(paint) = compose_text_paint(doc, n, *i, p) {
-                        out.push_str(&text_at(&pad, &paint));
+                        out.push_str(&text_at(&pad, &paint, false));
                     }
                 }
-                // A Box draws its children in order: the same text once per fill, bottom first.
+                // A Box draws its children in order: the same text once per fill, bottom first. Only
+                // the bottom copy is read out.
                 several => {
                     out.push_str(&format!("{pad}Box {{\n"));
                     let inner = indent(depth + 1);
-                    for (i, p) in several {
-                        if let Some(paint) = compose_text_paint(doc, n, *i, p) {
-                            out.push_str(&text_at(&inner, &paint));
-                        }
+                    for (at, paint) in several.iter().filter_map(|(i, p)| compose_text_paint(doc, n, *i, p)).enumerate() {
+                        out.push_str(&text_at(&inner, &paint, at > 0));
                     }
                     out.push_str(&format!("{pad}}}\n"));
                 }

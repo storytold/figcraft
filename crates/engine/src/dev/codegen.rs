@@ -1482,22 +1482,37 @@ mod tests {
         assert_eq!(mods[1], format!(".foregroundStyle({SWIFT_WHITE})"), "{sw}");
         assert_eq!(mods[2], format!(".overlay({SWIFT_GRADIENT}.mask(Text(\"Hi\"){}))", mods[0]), "{sw}");
         assert!(!sw.contains(".foregroundColor("), "{sw}");
-        // Compose stacks the same text in a Box, bottom first, the gradient as a brush.
+        // Compose stacks the same text in a Box, bottom first, the gradient as a brush in the
+        // inherited style, and reads out only the bottom copy.
         let kt = code_for(doc, t, CodeLang::Compose);
         assert!(kt.starts_with("Box {\n    Text(\n        text = \"Hi\",\n"), "{kt}");
         assert_eq!(kt.matches("Text(").count(), 2, "{kt}");
-        let brush = "style = TextStyle(brush = Brush.linearGradient(0f to Color(0x33000000), 1f to Color(0x00000000), start = Offset(0f, 0f), end = Offset(0f, Float.POSITIVE_INFINITY))),";
-        assert!(at(&kt, "color = Color(0xFFFFFFFF),") < at(&kt, brush), "{kt}");
+        assert!(!kt.contains("TextStyle("), "no fresh style that drops the inherited typography: {kt}");
+        let semantics = "modifier = Modifier.clearAndSetSemantics {},";
+        assert_eq!(kt.matches(semantics).count(), 1, "{kt}");
+        // Apart from their paint and semantics, both copies are the same text.
+        let copies: Vec<Vec<&str>> = kt
+            .split("    Text(\n")
+            .skip(1)
+            .map(|c| c.lines().map(str::trim).filter(|l| !l.starts_with("color =") && !l.starts_with("style =") && *l != semantics).collect())
+            .collect();
+        assert_eq!(copies.len(), 2, "{kt}");
+        assert_eq!(copies[0][..4], copies[1][..4], "{kt}");
+        let brush = "style = LocalTextStyle.current.copy(brush = Brush.linearGradient(0f to Color(0x33000000), 1f to Color(0x00000000), start = Offset(0f, 0f), end = Offset(0f, Float.POSITIVE_INFINITY))),";
+        assert!(at(&kt, "color = Color(0xFFFFFFFF),") < at(&kt, semantics) && at(&kt, semantics) < at(&kt, brush), "{kt}");
         assert!(kt.ends_with("    )\n}\n"), "{kt}");
-        // Flutter stacks the same text, bottom first, the gradient as a foreground shader over the layer's box.
+        // Flutter stacks the same text, bottom first, the gradient as a foreground shader over the
+        // layer's box, and leaves the copy above the bottom out of the semantics tree.
         let dart = code_for(doc, t, CodeLang::Flutter);
         assert!(dart.starts_with("Stack(\n  children: [\n    Text(\n      \"Hi\",\n"), "{dart}");
         assert_eq!(dart.matches("Text(").count(), 2, "{dart}");
         let shader = format!(
             "foreground: Paint()..shader = LinearGradient(begin: Alignment(0, -1), end: Alignment(0, 1), colors: [Color(0x33000000), Color(0x00000000)], stops: [0, 1]).createShader(Rect.fromLTWH(0, 0, {w}, {h})),"
         );
-        assert!(at(&dart, "color: Color(0xFFFFFFFF),") < at(&dart, &shader), "{dart}");
-        assert!(dart.ends_with("    ),\n  ],\n)"), "{dart}");
+        assert_eq!(dart.matches("ExcludeSemantics(").count(), 1, "{dart}");
+        let quiet = at(&dart, "    ExcludeSemantics(\n      child: Text(\n        \"Hi\",\n");
+        assert!(at(&dart, "color: Color(0xFFFFFFFF),") < quiet && quiet < at(&dart, &shader), "{dart}");
+        assert!(dart.ends_with("      ),\n    ),\n  ],\n)"), "{dart}");
     }
 
     #[test]
@@ -1509,11 +1524,11 @@ mod tests {
         assert!(sw.contains(&format!(".foregroundStyle({SWIFT_GRADIENT})")), "{sw}");
         assert!(!sw.contains(".overlay(") && !sw.contains(".foregroundColor("), "{sw}");
         let kt = code_for(doc, t, CodeLang::Compose);
-        assert!(kt.starts_with("Text(\n") && kt.contains("    style = TextStyle(brush = Brush.linearGradient("), "{kt}");
-        assert!(!kt.contains("Box") && !kt.contains("color ="), "{kt}");
+        assert!(kt.starts_with("Text(\n") && kt.contains("    style = LocalTextStyle.current.copy(brush = Brush.linearGradient("), "{kt}");
+        assert!(!kt.contains("Box") && !kt.contains("color =") && !kt.contains("Semantics"), "{kt}");
         let dart = code_for(doc, t, CodeLang::Flutter);
         assert!(dart.starts_with("Text(\n") && dart.contains("foreground: Paint()..shader = LinearGradient("), "{dart}");
-        assert!(!dart.contains("Stack") && !dart.contains("color:"), "{dart}");
+        assert!(!dart.contains("Stack") && !dart.contains("color:") && !dart.contains("Semantics"), "{dart}");
     }
 
     #[test]

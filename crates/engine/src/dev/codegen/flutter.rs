@@ -277,10 +277,18 @@ fn flutter_widget(ctx: &Ctx, n: &Node, depth: usize, call: Option<String>, paint
                 }
                 [(_, p)] => flutter_text(ctx, n, depth, flutter_text_paint(n, p), out),
                 // A Stack paints its children in order: the same text once per fill, bottom first.
+                // Only the bottom copy is read out: the others leave the semantics tree.
                 several => {
                     out.push_str(&format!("{pad}Stack(\n{inner}children: [\n"));
-                    for (_, p) in several {
-                        flutter_text(ctx, n, depth + 2, flutter_text_paint(n, p), out);
+                    let item = flutter_indent(depth + 2);
+                    for (at, (_, p)) in several.iter().enumerate() {
+                        if at == 0 {
+                            flutter_text(ctx, n, depth + 2, flutter_text_paint(n, p), out);
+                        } else {
+                            let mut copy = String::new();
+                            flutter_text(ctx, n, depth + 3, flutter_text_paint(n, p), &mut copy);
+                            out.push_str(&format!("{item}ExcludeSemantics(\n{item}  child: {},\n{item})", copy.trim_start()));
+                        }
                         out.push_str(",\n");
                     }
                     out.push_str(&format!("{inner}],\n{pad})"));
