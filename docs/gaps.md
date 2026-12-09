@@ -38,12 +38,10 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 | 22 | Screen readers never run; browser has no accessibility tree | UI/UX | 4–8 | [ui-parity](ui-parity.md) |
 | 23 | CMYK output intent for print PDFs: landed 2026-12-06 with FigCraft's own profile of its conversion; a print shop's press profile stays theirs to apply | File format | — | [file-format-parity](file-format-parity.md) |
 | 24 | Boards: the whiteboard tail (widgets, mind maps…) | Feature | 20–44 | [boards-parity](boards-parity.md) |
-| 25 | Replacing missing fonts (M4) | Feature | 2–4 | [file-format-parity](file-format-parity.md) |
-| 26 | Checking designs against the design system: hard-coded values with matching variables (M3) | Feature | 4–8 | [components-parity](components-parity.md) |
-| 27 | Simplified instances: the author picks which nested properties instances show (M3) | Feature | 2–4 | [components-parity](components-parity.md) |
-| 28 | Code in UIKit and Android views (M6) | Feature | 3–6 | [dev-mode-parity](dev-mode-parity.md) |
-| 29 | Embedding a file or prototype in another page (M9) | Feature | 4–8 | [collaboration-parity](collaboration-parity.md) |
-| 30 | Passwords and expiry on share links (M9) | Feature | 2–4 | [collaboration-parity](collaboration-parity.md) |
+| 25 | Checking designs against the design system: hard-coded values with matching variables (M3) | Feature | 4–8 | [components-parity](components-parity.md) |
+| 26 | Code in UIKit and Android views (M6) | Feature | 3–6 | [dev-mode-parity](dev-mode-parity.md) |
+| 27 | Embedding a file or prototype in another page (M9) | Feature | 4–8 | [collaboration-parity](collaboration-parity.md) |
+| 28 | Passwords and expiry on share links (M9) | Feature | 2–4 | [collaboration-parity](collaboration-parity.md) |
 
 ## Entries
 
@@ -775,21 +773,7 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   workshop round.
 - **Estimate:** 20–44 h.
 
-### 25. Replacing missing fonts
-- **Missing:** the Missing fonts window lists the families a file uses that this computer lacks
-  and can download free ones, but can't replace one: the reference tool picks a family and style
-  to use instead and rewrites every text layer, run and text style that used the missing one.
-- **Build:** a `text.replaceFont {from: {family, style?}, to: {family, style?}, scope?}` command
-  in `crates/engine/src/cmd` (scope: the page, the selection or the file; one undo step), a
-  Replace row per missing family in the Missing fonts window, and the same in `figcraft-cli` and
-  MCP through the command.
-- **Done when:** a file whose text uses a font that isn't installed opens, a replacement is
-  chosen for it in the Missing fonts window, every layer, styled run and text style that used it
-  now uses the replacement and lays out with it, the window no longer lists the family, and one
-  undo brings the old family back.
-- **Estimate:** 2–4 h. M4; builds on nothing else.
-
-### 26. Checking designs against the design system
+### 25. Checking designs against the design system
 - **Missing:** a check that finds hard-coded values (colours, numbers, spacing, radii, type)
   where the file or an enabled library has a style or variable with that value, and offers to bind
   it. The reference tool added this as a design check that lists each hard-coded value with the
@@ -804,19 +788,7 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   listed, and a value with no match is not listed.
 - **Estimate:** 4–8 h. M3; builds on nothing else.
 
-### 27. Simplified instances
-- **Missing:** a component author can't choose which nested instances' properties show on its
-  instances: every exposed nested instance shows. The reference tool lets the author mark nested
-  layers so instances show only the properties chosen, keeping the instance panel short.
-- **Build:** a per-component list of the nested properties to show, kept in the document
-  (`crates/doc`), set from the component's properties section and through `node.set`, and read by
-  the instance's properties section and `component.properties`.
-- **Done when:** a component with three exposed nested instances, two of them chosen, shows only
-  those two on its instances in the Design panel and in `component.properties`, and the choice
-  survives save, reopen and `.fig` round trips where the format carries it.
-- **Estimate:** 2–4 h. M3; builds on nothing else.
-
-### 28. Code in UIKit and Android views
+### 26. Code in UIKit and Android views
 - **Missing:** Developer Mode writes CSS, Tailwind, HTML, React, Vue, Leptos, SwiftUI, Compose,
   ArkUI, Flutter and Uno, but no UIKit (Swift) and no Android view XML, the other two native
   targets a handoff tool offers.
@@ -831,7 +803,7 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   parser in the tests).
 - **Estimate:** 3–6 h. M6; builds on nothing else.
 
-### 29. Embedding a file or prototype in another page
+### 27. Embedding a file or prototype in another page
 - **Missing:** a shared file on `figcraft-server` opens only in the app or its own web page; the
   reference tool gives an embed code that shows a live, read-only view of a file, a frame or a
   prototype inside another site or a documentation tool.
@@ -844,7 +816,7 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   framed.
 - **Estimate:** 4–8 h. M9; builds on the share links that landed.
 
-### 30. Passwords and expiry on share links
+### 28. Passwords and expiry on share links
 - **Missing:** a share link is the whole access to a file. The reference tool can put a password
   on a link and limit who it opens for; FigCraft has no accounts yet (gap 2), but a password and an
   expiry need none.
@@ -860,7 +832,7 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-09 | minor | Gaps 25–30 added from a review of the reference tool's current features against the code: replacing missing fonts, checking designs against the design system, simplified instances, UIKit and Android view code, embeds, and passwords and expiry on share links. Gap 19 brought up to date with the in-app agent. Numbers unchanged. |
+| 2026-12-09 | minor | Gaps 25–28 added from a review of the reference tool's current features against the code: checking designs against the design system, UIKit and Android view code, embeds, and passwords and expiry on share links (replacing a missing font, `font.replace`, and choosing which nested instances expose their properties, `component.exposeInstance`, were checked and already exist). Gap 19 brought up to date with the in-app agent. Numbers unchanged. |
 | 2026-12-07 | minor | Gap 24: straight board connectors take bend points of your own (added by dragging a run's middle, dragged, double-clicked away; `board.reshape`, `board.removeBend`), kept as either end moves. Estimate unchanged. Test: `board_bend_tests` |
 | 2026-12-07 | minor | Gap 18, #2280: a save from another process (figcraft-cli, an agent) that a tab's unsaved edits keep out is announced once per save and listed in `file.refresh`'s `conflicts`; clean tabs already reload in place. No parity or estimate changes. Tests: `save_disk_changes_tests::refresh_tells_once_when_local_edits_keep_another_apps_save_out` |
 | 2026-12-06 | minor | Gap 24: a board shape with text grows taller (downwards, or both ways for the ellipse, diamond, hexagon, octagon, summing junction and or; width kept) to fit its text and shrinks back as text goes to the box it was given, never below the height it was last given (kept in its `fit`); one made shorter than its text keeps that height with its text cut off with an ellipsis until a button on its bottom edge or `board.fitShape` fits it again; in the normalize pass, so typing, commands, text sizes, shape types, paste and live sessions agree. Estimate unchanged. Tests: `board_shape_fit_tests` |
