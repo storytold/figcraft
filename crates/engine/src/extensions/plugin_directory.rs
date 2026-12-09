@@ -174,6 +174,7 @@ fn updates(s: &mut Session, _: &Value) -> Result<Value> {
                 "installed": installed_version(s, &u.entry.id),
                 "version": u.entry.version,
                 "server": u.server,
+                "hosts": u.entry.hosts,
                 "permissionsChanged": u.permissions_changed,
             })
         })
@@ -241,25 +242,36 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return Err(fail("its manifest asks for commands the directory didn't show"));
     }
-    // Its hosts: shown with the entry (an older server's carry none), and, when the caller passes
-    // the hosts it showed, those.
+    // Its hosts: shown with the entry (an older server's carry none) and approved by the caller,
+    // who passes the hosts it showed (`hosts`), as an import's `permissions.network`. Only an
+    // update whose permissions stay as installed (`samePermissions`, checked below) needs none.
     if manifest.permissions.network.is_some() && entry.hosts.is_empty() {
         return Err(fail(NO_NETWORK));
     }
     if !same_hosts(&manifest, &entry) {
         return Err(fail("its manifest asks to read from other hosts than the directory showed"));
     }
-    if let Some(shown) = get(p, "hosts") {
-        let shown: Vec<String> = shown.as_array().map(|a| a.iter().filter_map(|h| h.as_str().map(str::to_string)).collect()).unwrap_or_default();
-        if !same_hosts(&manifest, &PluginEntry { hosts: shown, ..PluginEntry::default() }) {
-            return Err(fail("it reads from other hosts than the ones shown: review them and install it again"));
+    let same_permissions = get(p, "samePermissions") == Some(&Value::Bool(true));
+    match get(p, "hosts") {
+        Some(shown) => {
+            let shown: Vec<String> = shown.as_array().map(|a| a.iter().filter_map(|h| h.as_str().map(str::to_string)).collect()).unwrap_or_default();
+            if !same_hosts(&manifest, &PluginEntry { hosts: shown, ..PluginEntry::default() }) {
+                return Err(fail("it reads from other hosts than the ones shown: review them and install it again"));
+            }
         }
+        None if manifest.permissions.network.is_some() && !same_permissions => {
+            return Err(fail(&format!(
+                "it asks to read from the web ({}): show the user these hosts and pass them as `hosts` to approve them",
+                entry.hosts.join(", ")
+            )));
+        }
+        None => {}
     }
     let source = address(&server);
     // An update accepted without showing the permissions again: only of a plugin still installed
     // from this directory (one removed meanwhile isn't put back), and only while its permissions
     // stay as they are; otherwise the next try asks first.
-    if get(p, "samePermissions") == Some(&Value::Bool(true)) {
+    if same_permissions {
         let Some(have) = s.prefs.plugins.iter().find(|ip| ip.manifest.id == manifest.id && ip.source.as_deref() == Some(source.as_str())) else {
             return Err(fail("it isn't installed from this directory any more"));
         };
@@ -454,14 +466,14 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "plugin.directory.install",
             "Install plugin from directory",
-            "{id, version? (default: the latest), confirm: true (required: installing runs the plugin's code), server?, sha256? (the one shown), hosts? (the ones shown: refused if it reads from others), samePermissions? (true: update only if its permissions stay as installed)} downloads, checks the SHA-256 and installs or updates it → {installed, name, version, permissions, sha256, path, source, replaced}",
+            "{id, version? (default: the latest), confirm: true (required: installing runs the plugin's code), server?, sha256? (the one shown), hosts (required when it reads from the web: the hosts shown, which approves them; refused if it reads from others), samePermissions? (true: update only if its permissions stay as installed)} downloads, checks the SHA-256 and installs or updates it → {installed, name, version, permissions, sha256, path, source, replaced}",
             false,
             install
         ),
         spec!(
             "plugin.directory.updates",
             "Check for plugin updates",
-            "{} looks for newer versions of the installed plugins in the directories they came from → {checked: [servers], failed: [{server, reason}], updates: [{id, name, installed, version, server, permissionsChanged}]}",
+            "{} looks for newer versions of the installed plugins in the directories they came from → {checked: [servers], failed: [{server, reason}], updates: [{id, name, installed, version, server, hosts, permissionsChanged}]}",
             false,
             updates
         ),

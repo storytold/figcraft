@@ -241,6 +241,55 @@ fn a_plugin_that_reads_the_web_shows_its_hosts_before_it_installs() {
     assert_eq!(u.app.session.prefs.plugins[0].manifest.permissions.network.as_ref().unwrap().allowed_domains, ["api.example.org"]);
 }
 
+/// The most hosts a manifest may name (16), each long: the confirmation stays inside a short app
+/// window and scrolls, so its Install button can still be reached.
+#[test]
+fn a_long_host_list_scrolls_inside_the_confirmation() {
+    let label = "a".repeat(60);
+    let hosts: Vec<String> = (0..16).map(|i| format!("{label}.{label}.{label}.h{i}.example.org")).collect();
+    let wasm =
+        wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "figcraft_run") (param i32) (result i32) i32.const 0))"#).unwrap();
+    let manifest = json!({"id": ID, "name": "Grid maker", "version": "1.0.0", "main": "g.wasm", "api": 9,
+                          "permissions": {"access": "write", "commands": ["shape.rectangle"], "network": {"allowedDomains": hosts}}});
+    let bytes = Bundle { manifest: manifest.to_string(), wasm, assets: Vec::new() }.encode();
+    let mut s = Session::new();
+    s.live.install(Box::new(Link(Arc::new(Mutex::new(0)), bytes)));
+    s.execute("plugin.directory.list", &json!({"server": "ws://127.0.0.1:9/"})).unwrap();
+    let mut u = Ui::new(s);
+    u.screen = egui::vec2(1280.0, 480.0);
+    u.app.ui.plugins_window = true;
+    u.app.ui.plugins_manage.tab = PluginsTab::Browse;
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let row_at = centre(&named(&mut u, "Install")[0]);
+    click(&mut u, row_at);
+    for _ in 0..5 {
+        u.frame(vec![]);
+    }
+    let screen = egui::Rect::from_min_size(Pos2::ZERO, u.screen);
+    let window = u.ctx.memory(|m| m.area_rect(egui::Id::unique("plugin_install_confirm"))).expect("the confirmation is drawn");
+    assert!(screen.contains_rect(window), "the confirmation {window:?} runs outside the app window {screen:?}");
+    // Scrolled to its end, its Install button is inside the app window and installs.
+    let wheel = |dy: f32| egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        source: egui::MouseWheelSource::Unknown,
+        delta: egui::vec2(0.0, dy),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+    };
+    u.frame(vec![egui::Event::PointerMoved(window.center())]);
+    for _ in 0..20 {
+        u.frame(vec![wheel(-400.0)]);
+    }
+    for _ in 0..5 {
+        u.frame(vec![]);
+    }
+    let confirm = named(&mut u, "Install").into_iter().map(|n| centre(&n)).find(|p| p.distance(row_at) > 4.0).expect("the Install button");
+    assert!(screen.contains(confirm), "the Install button {confirm:?} can't be reached in {screen:?}");
+    click(&mut u, confirm);
+    assert_eq!(u.app.session.prefs.plugins.len(), 1, "installed");
+}
+
 #[test]
 fn browsing_and_installing_show_progress_and_never_wait() {
     let (wire, bytes) = (Arc::new(Mutex::new(Wire::default())), bundle());

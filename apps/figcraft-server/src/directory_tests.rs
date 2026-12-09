@@ -271,6 +271,8 @@ fn publish_browse_install_and_update_a_plugin_that_reads_the_web_over_the_networ
     let p = &listed["plugins"][0];
     assert_eq!((p["id"].as_str(), p["hosts"].clone()), (Some(WEB), json!(["api.example.org"])));
     assert!(user.execute("plugin.directory.install", &json!({"id": WEB})).is_err());
+    let e = user.execute("plugin.directory.install", &json!({"id": WEB, "confirm": true})).unwrap_err();
+    assert!(e.to_string().contains("`hosts`"), "the hosts need approving too: {e}");
     let e = user.execute("plugin.directory.install", &json!({"id": WEB, "confirm": true, "hosts": ["other.example.org"]})).unwrap_err();
     assert!(e.to_string().contains("other hosts"), "{e}");
     let r = ex(&mut user, "plugin.directory.install", json!({"id": WEB, "confirm": true, "sha256": p["sha256"], "hosts": p["hosts"]}));
@@ -288,6 +290,9 @@ fn publish_browse_install_and_update_a_plugin_that_reads_the_web_over_the_networ
     );
     let r = ex(&mut user, "plugin.directory.updates", json!({}));
     assert_eq!((r["updates"][0]["version"].as_str(), r["updates"][0]["permissionsChanged"].as_bool()), (Some("1.1.0"), Some(true)), "{r}");
+    assert_eq!(r["updates"][0]["hosts"], json!(["api.example.org", "cdn.example.org"]));
+    let e = user.execute("plugin.directory.install", &json!({"id": WEB, "version": "1.1.0", "server": plain, "confirm": true})).unwrap_err();
+    assert!(e.to_string().contains("`hosts`"), "the new host needs approving: {e}");
     let e = user
         .execute("plugin.directory.install", &json!({"id": WEB, "version": "1.1.0", "server": plain, "confirm": true, "samePermissions": true}))
         .unwrap_err();

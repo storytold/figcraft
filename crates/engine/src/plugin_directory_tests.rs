@@ -417,6 +417,9 @@ fn a_plugin_that_reads_the_web_is_listed_with_its_hosts_and_installs_once_they_a
     // Installed with the hosts shown approved; a manifest reading from others than shown is refused.
     let err = s.execute("plugin.directory.install", &json!({"id": ID, "confirm": true, "hosts": ["other.example"]})).unwrap_err().to_string();
     assert!(err.contains("other hosts"), "{err}");
+    // `confirm` alone doesn't approve the hosts.
+    let err = s.execute("plugin.directory.install", &json!({"id": ID, "confirm": true})).unwrap_err().to_string();
+    assert!(err.contains("`hosts`") && err.contains("api.example.org"), "{err}");
     assert!(s.prefs.plugins.is_empty());
     let r = s.execute("plugin.directory.install", &json!({"id": ID, "confirm": true, "hosts": ["api.example.org"]})).unwrap();
     assert_eq!(r["permissions"]["network"]["allowedDomains"], json!(["api.example.org"]));
@@ -431,10 +434,18 @@ fn a_plugin_that_reads_the_web_is_listed_with_its_hosts_and_installs_once_they_a
     publish_web(&mut s, "web-3", "1.1.0", &["api.example.org", "cdn.example.org"]);
     let r = s.execute("plugin.directory.updates", &json!({})).unwrap();
     assert_eq!(r["updates"][0]["permissionsChanged"], json!(true), "{r}");
+    assert_eq!(r["updates"][0]["hosts"], json!(["api.example.org", "cdn.example.org"]), "the update check shows the new hosts");
     let e = s
         .execute("plugin.directory.install", &json!({"id": ID, "version": "1.1.0", "server": server, "confirm": true, "samePermissions": true}))
         .unwrap_err();
     assert!(e.to_string().contains("other permissions"), "{e}");
+    // Nor does `confirm` alone, or the hosts approved before.
+    let e = s.execute("plugin.directory.install", &json!({"id": ID, "version": "1.1.0", "server": server, "confirm": true})).unwrap_err();
+    assert!(e.to_string().contains("`hosts`"), "{e}");
+    let e = s
+        .execute("plugin.directory.install", &json!({"id": ID, "version": "1.1.0", "server": server, "confirm": true, "hosts": ["api.example.org"]}))
+        .unwrap_err();
+    assert!(e.to_string().contains("other hosts"), "{e}");
     assert_eq!(s.prefs.plugins[0].manifest.version, "1.0.1", "not updated behind the user's back");
     let hosts = crate::plugin_directory::pending_updates(&s).next().unwrap().entry.hosts.clone();
     assert_eq!(hosts, ["api.example.org", "cdn.example.org"]);
