@@ -752,3 +752,26 @@ fn instance_overrides_of_positions_add_up_through_nested_instances() {
     assert_eq!(count("wxyz", &[sup, sub, sup, sup]), 2, "both outer copies keep the card's runs: {positions:?}");
     assert_eq!(count("abcd", &[sub, sub, sub, sup]), 1, "the instance's own row wins: {positions:?}");
 }
+
+#[test]
+fn saved_text_styles_keep_their_position_through_a_fig_round_trip() {
+    let mut doc = sample();
+    for (id, position) in [("footnote", TextPosition::Superscript), ("index", TextPosition::Subscript), ("body", TextPosition::None)] {
+        doc.styles.push(Style {
+            id: id.into(),
+            name: id.into(),
+            description: String::new(),
+            kind: StyleKind::Text { style: TextStyle { position, font_size: 10.0, ..TextStyle::default() }, paragraph: Default::default() },
+            bound: Default::default(),
+        });
+    }
+    let (bytes, _) = export(&doc, None).unwrap();
+    let (back, _) = import(&bytes, "x").unwrap();
+    let position = |name: &str| match back.styles.iter().find(|s| s.name == name).map(|s| &s.kind) {
+        Some(StyleKind::Text { style, .. }) => style.position,
+        other => panic!("{name}: {other:?}"),
+    };
+    // No layer uses them: each keeps its own position, and the layers stay on the line.
+    assert_eq!([position("footnote"), position("index"), position("body")], [TextPosition::Superscript, TextPosition::Subscript, TextPosition::None]);
+    assert!(back.nodes().filter_map(|n| n.kind.text()).all(|td| positions_of(td).iter().all(|p| *p == TextPosition::None)));
+}

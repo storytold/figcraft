@@ -671,6 +671,14 @@ fn text_positions(msg: &Kv, name: &str, options: &rest::Options, json: &mut Valu
             by_id.insert(id.to_string(), (base, rows));
         }
     });
+    // Saved text styles: each definition's sample layer holds the style's values.
+    let styles: std::collections::BTreeMap<String, &'static str> =
+        text_style_samples(&mut probe).filter_map(|(id, sample)| Some((id, carrier(sample.get("style"))?))).collect();
+    for (id, sample) in text_style_samples(json) {
+        if let (Some(position), Some(object)) = (styles.get(&id), sample.as_object_mut()) {
+            put_position(object.entry("style").or_insert_with(|| serde_json::json!({})), position);
+        }
+    }
     if by_id.is_empty() {
         return;
     }
@@ -691,6 +699,15 @@ fn text_positions(msg: &Kv, name: &str, options: &rest::Options, json: &mut Valu
             }
         }
     });
+}
+
+/// The saved text styles of the mapped file (`styleDefinitions`): each one's id and sample layer.
+fn text_style_samples(json: &mut Value) -> impl Iterator<Item = (String, &mut Value)> {
+    let definitions = json.get_mut("styleDefinitions").and_then(Value::as_array_mut).into_iter().flatten();
+    definitions.filter(|d| d.get("styleType").and_then(Value::as_str) == Some("TEXT")).filter_map(|d| {
+        let id = d.get("id").and_then(Value::as_str)?.to_string();
+        Some((id, d.get_mut("node")?))
+    })
 }
 
 /// Every layer of the mapped REST tree (already bounded by `max_nodes`), parents before their
