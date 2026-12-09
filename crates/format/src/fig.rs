@@ -81,7 +81,7 @@ use std::collections::BTreeMap;
 
 use figcraft_doc::{Document, FileKind};
 
-pub use export::{SCHEMA as EXPORT_SCHEMA, export, pack_canvas};
+pub use export::{SCHEMA as EXPORT_SCHEMA, export, export_jam, pack_canvas};
 
 use crate::FormatError;
 #[cfg(test)]

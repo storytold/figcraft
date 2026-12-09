@@ -109,7 +109,8 @@ pub struct DiffArgs {
 ///
 /// <OUT> is a folder: one file per top-level frame of the page. An <OUT> with an image extension,
 /// or --node, writes one file. `fig` (or an <OUT> ending in .fig) writes the whole file as .fig,
-/// experimental: other apps may not open every file. `penpot` (or an <OUT> ending in .penpot)
+/// experimental: other apps may not open every file. `jam` (or an <OUT> ending in .jam) writes a
+/// board as a FigJam whiteboard, experimental too; a design file is refused. `penpot` (or an <OUT> ending in .penpot)
 /// writes the whole file as a Penpot 2.x archive. The format comes from --format, else <OUT>'s
 /// extension, else png.
 #[derive(Args)]
@@ -120,7 +121,7 @@ pub struct ExportArgs {
     /// The folder or file to write
     #[arg(short = 'o', long = "out", value_name = "OUT")]
     pub out: String,
-    /// png, jpg, svg, webp, pdf, xml (Android Vector Drawable), fig or penpot
+    /// png, jpg, svg, webp, pdf, xml (Android Vector Drawable), fig, jam or penpot
     #[arg(long, value_name = "FORMAT", value_parser = format)]
     pub format: Option<String>,
     #[command(flatten)]
@@ -151,7 +152,7 @@ pub struct ExportArgs {
     #[arg(long, value_name = "bestEffort|exact|ignore", value_parser = vd_compat, default_value = "bestEffort")]
     pub vd_compat: VdCompat,
     /// Write nothing and fail (exit 1, listing why) when the export would leave out or change
-    /// content. For fig, penpot and xml, the formats that report what they can't hold
+    /// content. For fig, jam, penpot and xml, the formats that report what they can't hold
     #[arg(long)]
     pub strict: bool,
     /// Write PNGs in the folders an app project reads, at the scales it wants: flat (one file per
@@ -185,7 +186,7 @@ pub struct ScaleArg {
     pub scale: f64,
 }
 
-/// Convert by extension (.figcraft, .json, .svg, .png, .jpg, .webp, .pdf, .fig, .penpot)
+/// Convert by extension (.figcraft, .json, .svg, .png, .jpg, .webp, .pdf, .fig, .jam (boards only), .penpot)
 #[derive(Args)]
 pub struct ConvertArgs {
     /// The document to read
@@ -198,7 +199,7 @@ pub struct ConvertArgs {
     #[arg(long)]
     pub in_place: bool,
     /// Write nothing and fail (exit 1, listing why) when OUT would leave out or change content.
-    /// For .fig and .penpot, which report what they can't hold, and .figcraft, which holds everything
+    /// For .fig, .jam and .penpot, which report what they can't hold, and .figcraft, which holds everything
     #[arg(long)]
     pub strict: bool,
     #[command(flatten)]
@@ -242,7 +243,7 @@ pub struct RunArgs {
     #[arg(long, requires_all = ["input", "out"])]
     pub in_place: bool,
     /// Write nothing and fail (exit 1, listing why) when --out would leave out or change content.
-    /// For .fig and .penpot, which report what they can't hold, and .figcraft, which holds everything
+    /// For .fig, .jam and .penpot, which report what they can't hold, and .figcraft, which holds everything
     #[arg(long, requires = "out")]
     pub strict: bool,
     #[command(flatten)]
@@ -363,7 +364,7 @@ enum ValueError {
     Bleed,
     #[error("expected bestEffort, exact or ignore")]
     VdCompat,
-    #[error("expected png, jpg, svg, webp, pdf, xml, fig or penpot")]
+    #[error("expected png, jpg, svg, webp, pdf, xml, fig, jam or penpot")]
     Format,
     #[error("expected flat, flutter, ios or android")]
     Layout,
@@ -408,7 +409,7 @@ fn vd_compat(s: &str) -> Result<VdCompat, ValueError> {
 fn format(s: &str) -> Result<String, ValueError> {
     let f = s.to_ascii_lowercase();
     match f.as_str() {
-        "png" | "jpg" | "jpeg" | "svg" | "webp" | "pdf" | "xml" | "fig" | "penpot" => Ok(f),
+        "png" | "jpg" | "jpeg" | "svg" | "webp" | "pdf" | "xml" | "fig" | "jam" | "penpot" => Ok(f),
         _ => Err(ValueError::Format),
     }
 }

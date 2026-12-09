@@ -297,16 +297,16 @@ fn check(command: &Command) -> CliResult<()> {
     };
     match command {
         Command::Export(a) if a.strict && !files::export_reports_losses(a.format.as_deref(), &a.out) => {
-            return unchecked(&format!("--out {}", a.out), "fig, penpot and xml exports");
+            return unchecked(&format!("--out {}", a.out), "fig, jam, penpot and xml exports");
         }
         Command::Export(a) if a.strict && a.vd_compat == figcraft_doc::VdCompat::Ignore && files::export_writes_xml(a.format.as_deref(), &a.out) => {
             return Err(CliError::Usage("--strict can't check --vd-compat ignore, which drops what it can't draw without saying so".into()));
         }
         Command::Convert(a) if a.strict && !files::save_reports_losses(&a.output) => {
-            return unchecked(&format!("OUT {}", a.output), ".fig, .penpot and .figcraft output");
+            return unchecked(&format!("OUT {}", a.output), ".fig, .jam, .penpot and .figcraft output");
         }
         Command::Run(a) if a.strict && !a.out.as_deref().is_some_and(files::save_reports_losses) => {
-            return unchecked(&format!("--out {}", a.out.as_deref().unwrap_or("")), ".fig, .penpot and .figcraft output");
+            return unchecked(&format!("--out {}", a.out.as_deref().unwrap_or("")), ".fig, .jam, .penpot and .figcraft output");
         }
         _ => {}
     }

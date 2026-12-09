@@ -53,6 +53,13 @@ impl<'d> Exporter<'d> {
     /// layers (an instance's come from its main).
     pub(super) fn layer(&mut self, n: &Node, parent: Option<&Node>, f: &mut Fields, nested: bool) -> bool {
         let doc = self.doc;
+        // On a whiteboard a sticky or a shape with text is the whiteboard's own record.
+        if self.board
+            && !nested
+            && let Some(children) = self.board_record(n, parent, f)
+        {
+            return children;
+        }
         if let Some((outline, original)) = outlined(n) {
             // The format's variable width is the same on both sides of the path: a stroke wider on
             // one side is written as the area it paints, with the stroke itself kept as plugin data
@@ -201,7 +208,7 @@ impl<'d> Exporter<'d> {
     }
 
     /// Fields every layer kind shares.
-    fn common(&mut self, n: &Node, parent: Option<&Node>, f: &mut Fields) {
+    pub(super) fn common(&mut self, n: &Node, parent: Option<&Node>, f: &mut Fields) {
         f.extend([
             ("visible", b(n.visible)),
             ("locked", b(n.locked)),

@@ -38,11 +38,12 @@ pub(crate) fn fig_exported(app: &mut FigApp, result: &Value) {
     });
 }
 
-/// Save the whole file as `.fig`; the toast says how much was left out.
-fn save_fig(app: &mut FigApp, name: &str) {
-    let filename = format!("{name}.fig");
+/// Save the whole file as `.fig`, or a board as `.jam` (`format`); the toast says how much was left
+/// out.
+fn save_fig(app: &mut FigApp, name: &str, format: &'static str) {
+    let filename = format!("{name}.{format}");
     if app.services.downloads() {
-        if let Some(mut r) = app.run("file.export", json!({"format": "fig"}))
+        if let Some(mut r) = app.run("file.export", json!({"format": format}))
             && app.download(&filename, &r)
         {
             r["name"] = json!(filename);
@@ -50,8 +51,8 @@ fn save_fig(app: &mut FigApp, name: &str) {
         }
         return;
     }
-    app.pick_save(tr("Export"), &filename, &["fig"], |app, p| {
-        if let Some(r) = app.run("file.export", json!({"format": "fig", "path": p.to_string_lossy()})) {
+    app.pick_save(tr("Export"), &filename, &[format], move |app, p| {
+        if let Some(r) = app.run("file.export", json!({"format": format, "path": p.to_string_lossy()})) {
             fig_exported(app, &r);
         }
     });
@@ -67,6 +68,8 @@ enum ExportChoice {
     App(&'static str),
     /// The whole file as `.fig` (experimental).
     Fig,
+    /// A board as FigJam's `.jam` (experimental).
+    Jam,
 }
 
 /// The app project layouts the Export dialog offers: `layout`, its row and the files it writes.
@@ -87,6 +90,7 @@ pub(super) fn export_dialog(app: &mut FigApp, ctx: &Context) {
         return;
     };
     let (doc, page) = (ds.doc.clone(), ds.page);
+    let board = figcraft_engine::board::is_board(&doc);
     let ids = if sel.is_empty() { doc.node(page).map(|p| p.children.clone()).unwrap_or_default() } else { sel.clone() };
     // With nothing selected, every layer on the page that has export settings.
     let with_settings = if sel.is_empty() { exportable_layers(&doc, page) } else { sel };
@@ -172,7 +176,18 @@ pub(super) fn export_dialog(app: &mut FigApp, ctx: &Context) {
         if row(ui, tr(".fig (experimental)")) {
             choice = Some(ExportChoice::Fig);
         }
-        caption(ui, tr("Other apps may not open every .fig file exported here."));
+        // A board also writes the whiteboard's own file, its stickies and shapes as FigJam's.
+        if board && row(ui, tr(".jam (experimental)")) {
+            choice = Some(ExportChoice::Jam);
+        }
+        caption(
+            ui,
+            if board {
+                tr("Other apps may not open every .jam file exported here.")
+            } else {
+                tr("Other apps may not open every .fig file exported here.")
+            },
+        );
     });
     let close = choice.is_some() || !open;
     match choice {
@@ -180,7 +195,8 @@ pub(super) fn export_dialog(app: &mut FigApp, ctx: &Context) {
         Some(ExportChoice::Once(s)) if !ids.is_empty() => save_one(app, &ids, &s, &suggested_name(&doc, &ids, &s, "Export")),
         Some(ExportChoice::App(layout)) if !ids.is_empty() => export_files(app, json!({"ids": ids, "layout": layout})),
         Some(ExportChoice::Once(_) | ExportChoice::App(_)) => app.toast(tr("Nothing to export")),
-        Some(ExportChoice::Fig) => save_fig(app, &doc.name),
+        Some(ExportChoice::Fig) => save_fig(app, &doc.name, "fig"),
+        Some(ExportChoice::Jam) => save_fig(app, &doc.name, "jam"),
         None => {}
     }
     if close {

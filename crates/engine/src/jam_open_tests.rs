@@ -53,3 +53,101 @@ fn a_jam_file_opens_and_imports_like_a_fig() {
     assert!(!crate::board::is_board(s.doc().unwrap()));
     std::fs::remove_file(path).unwrap();
 }
+
+/// What a board object is in a file: its board item, its size, its colour (a sticky's own, a
+/// shape's outline's), its text and text size and, for a shape, its outline's line colour and weight.
+type BoardObject = (figcraft_doc::BoardItem, (f64, f64), Option<[u8; 4]>, String, Option<([u8; 4], f64)>);
+
+/// The board objects on the first page of `s`'s file, in order.
+fn board_objects(s: &Session) -> Vec<BoardObject> {
+    let doc = s.doc().unwrap();
+    let page = doc.node(doc.pages[0]).unwrap();
+    let colour = |n: &figcraft_doc::Node| n.fills.iter().find_map(figcraft_doc::color::Paint::solid_color).map(|c| c.to_rgba8());
+    page.children
+        .iter()
+        .filter_map(|c| doc.node(*c))
+        .filter_map(|n| {
+            let mut item = n.board.clone()?;
+            let kids: Vec<_> = n.children.iter().filter_map(|c| doc.node(*c)).collect();
+            let text = kids.iter().find_map(|k| k.kind.text()).map(|t| format!("{} at {}", t.characters, t.style.font_size)).unwrap_or_default();
+            let (fill, line) = match &mut item {
+                figcraft_doc::BoardItem::Shape { fit, .. } => {
+                    // How a shape last fitted its text is FigCraft's own record, not the file's.
+                    *fit = Default::default();
+                    let outline = kids.iter().find(|k| matches!(k.kind, figcraft_doc::NodeKind::Vector { .. })).unwrap();
+                    let stroke =
+                        outline.strokes.iter().find_map(figcraft_doc::color::Paint::solid_color).map(|c| (c.to_rgba8(), outline.stroke.weight));
+                    (colour(outline), stroke)
+                }
+                _ => (colour(n), None),
+            };
+            let size = ((n.width * 100.0).round() / 100.0, (n.height * 100.0).round() / 100.0);
+            Some((item, size, fill, text, line))
+        })
+        .collect()
+}
+
+/// #146: a board of stickies and shapes with text exports as a `.jam` that opens again as a board
+/// with the same native stickies and shapes: their colours, text, authors, kinds and sizes.
+#[test]
+fn a_board_of_stickies_and_shapes_exports_as_a_jam_that_opens_the_same() {
+    let mut s = crate::board_tests::board();
+    let stickies = [("yellow", "First idea", "Ada"), ("#A6E1FF", "Olá\nSecond", "Grace"), ("pink", "", "")];
+    for (i, (color, text, author)) in stickies.iter().enumerate() {
+        let author = if author.is_empty() { json!(false) } else { json!(author) };
+        let size = [16, 40, 24][i];
+        s.execute("board.sticky", &json!({"x": i as f64 * 300.0, "y": 0, "color": color, "text": text, "author": author, "fontSize": size})).unwrap();
+    }
+    for (i, shape) in figcraft_doc::BoardShape::ALL.iter().enumerate() {
+        let (x, y) = ((i % 6) as f64 * 250.0, 400.0 + (i / 6) as f64 * 250.0);
+        let color = ["green", "#FFC2A6", "violet"][i % 3];
+        let (w, h) = (120.0 + i as f64 * 3.0, 100.0 + i as f64 * 2.0);
+        let text = if i % 5 == 4 { String::new() } else { format!("{} {i}", shape.id()) };
+        s.execute("board.shape", &json!({"shape": shape.id(), "x": x, "y": y, "width": w, "height": h, "color": color, "text": text})).unwrap();
+    }
+    let before = board_objects(&s);
+    assert_eq!(before.len(), 3 + 30);
+
+    let path = std::env::temp_dir().join(format!("figcraft-jam-export-{}.jam", std::process::id()));
+    let out = s.execute("file.export", &json!({"format": "jam", "path": path})).unwrap();
+    assert_eq!(out["format"], "jam");
+    assert_eq!(out["warnings"], json!([]), "stickies and shapes leave nothing out");
+    let mut opened = Session::new();
+    opened.execute("file.open", &json!({"path": path})).unwrap();
+    assert!(crate::board::is_board(opened.doc().unwrap()), "the .jam opens as a board");
+    let after = board_objects(&opened);
+    assert_eq!(after.len(), before.len());
+    for (a, b) in before.iter().zip(&after) {
+        assert_eq!(a, b);
+    }
+    // Without a path the file comes back as data.
+    let data = s.execute("file.export", &json!({"format": "jam"})).unwrap();
+    assert_eq!(data["format"], "jam");
+    assert!(data["data"].as_str().is_some_and(|d| !d.is_empty()));
+    std::fs::remove_file(path).unwrap();
+}
+
+/// A design file isn't a whiteboard: it doesn't export as `.jam`.
+#[test]
+fn a_design_file_is_refused_as_a_jam() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let err = s.execute("file.export", &json!({"format": "jam"})).unwrap_err().to_string();
+    assert!(err.contains("only a board exports as .jam"), "{err}");
+}
+
+/// Board objects the `.jam` export doesn't map yet are written as their plain layers, each kind
+/// with a warning.
+#[test]
+fn board_objects_not_mapped_yet_are_plain_layers_with_a_warning() {
+    let mut s = crate::board_tests::board();
+    let a = crate::board_tests::id(&s.execute("board.shape", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap(), "id");
+    let b = crate::board_tests::id(&s.execute("board.shape", &json!({"x": 300, "y": 0, "width": 100, "height": 100})).unwrap(), "id");
+    s.execute("board.connector", &json!({"from": a, "to": b})).unwrap();
+    s.execute("board.codeBlock", &json!({"x": 0, "y": 300, "text": "let x = 1;"})).unwrap();
+    let out = s.execute("file.export", &json!({"format": "jam"})).unwrap();
+    let warnings: Vec<String> = serde_json::from_value(out["warnings"].clone()).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("connectors were written as plain")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.contains("code blocks were written as plain")), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("shapes")), "the shapes map: {warnings:?}");
+}

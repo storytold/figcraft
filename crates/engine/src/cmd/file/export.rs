@@ -88,6 +88,7 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     };
     match whole_file.as_str() {
         "fig" => return export_fig(s, p),
+        "jam" => return export_jam(s, p),
         "penpot" => return export_penpot(s, p),
         _ => {}
     }
@@ -131,6 +132,29 @@ pub(super) fn export_fig(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => Ok(json!({"format": "fig", "data": base64::engine::general_purpose::STANDARD.encode(&bytes), "warnings": warnings})),
     }
+}
+
+/// A board as a FigJam `.jam` file (experimental, as `.fig`), with the warnings about what was
+/// left out or written as plain layers. A design file is refused.
+fn export_jam(s: &mut Session, p: &Value) -> Result<Value> {
+    let doc = s.doc()?;
+    if !crate::board::is_board(doc) {
+        return Err(EngineError::Disabled("file.export".into(), "only a board exports as .jam: export a design file as .fig".into()));
+    }
+    let (bytes, warnings) = jam_bytes(doc)?;
+    match string(p, "path") {
+        Some(path) => {
+            write(&path, &bytes)?;
+            Ok(json!({"path": path, "bytes": bytes.len(), "format": "jam", "warnings": warnings}))
+        }
+        None => Ok(json!({"format": "jam", "data": base64::engine::general_purpose::STANDARD.encode(&bytes), "warnings": warnings})),
+    }
+}
+
+/// Board `doc` as a `.jam` file (with a thumbnail) and the warnings about what was left out or
+/// written as plain layers; a design file is refused.
+pub fn jam_bytes(doc: &Document) -> Result<(Vec<u8>, Vec<String>)> {
+    figcraft_format::fig::export_jam(doc, thumbnail(doc).as_deref()).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 fn export_penpot(s: &mut Session, p: &Value) -> Result<Value> {
