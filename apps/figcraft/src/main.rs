@@ -112,19 +112,23 @@ struct App {
 /// How often the screens are looked up, in frames drawn anyway (seconds).
 const MONITORS_EVERY: f64 = 2.0;
 
-/// The screens there are, `[x, y, width, height]` in the window's points.
-// shortcut: every screen is measured with this window's scale, so on screens of different
-// scales a window can come back a little off; upgrade when a per-screen scale is needed.
-fn monitors(frame: &eframe::Frame, pixels_per_point: f32) -> Vec<[f32; 4]> {
-    let Some(window) = frame.winit_window().filter(|_| pixels_per_point.is_finite() && pixels_per_point > 0.0) else { return Vec::new() };
+/// The screens there are, `[x, y, width, height]` in the window's points, and each one's own
+/// scale (the system's pixels a point there): restored windows open at their screen's scale.
+fn monitors(frame: &eframe::Frame, pixels_per_point: f32) -> (Vec<[f32; 4]>, Vec<f32>) {
+    let Some(window) = frame.winit_window().filter(|_| pixels_per_point.is_finite() && pixels_per_point > 0.0) else {
+        return (Vec::new(), Vec::new());
+    };
     let points = |px: f64| (px / f64::from(pixels_per_point)) as f32;
     window
         .available_monitors()
         .map(|m| {
             let (at, size) = (m.position(), m.size());
-            [points(f64::from(at.x)), points(f64::from(at.y)), points(f64::from(size.width)), points(f64::from(size.height))]
+            (
+                [points(f64::from(at.x)), points(f64::from(at.y)), points(f64::from(size.width)), points(f64::from(size.height))],
+                m.scale_factor() as f32,
+            )
         })
-        .collect()
+        .unzip()
 }
 
 impl eframe::App for App {
@@ -143,7 +147,7 @@ impl eframe::App for App {
             let now = fig.now_secs();
             if now >= self.monitors_at {
                 self.monitors_at = now + MONITORS_EVERY;
-                fig.monitors = monitors(frame, ctx.pixels_per_point());
+                (fig.monitors, fig.monitor_scales) = monitors(frame, ctx.pixels_per_point());
             }
             control_server::drain_queue(&self.queue, &mut fig.control_queue);
             if let Some(files) = &mut self.files {

@@ -65,6 +65,7 @@ fn a_saved_session_survives_the_preferences_file() {
                 maximized: true,
                 fullscreen: false,
                 monitor: Some([0.0, 0.0, 1920.0, 1080.0]),
+                scale: Some(2.0),
                 tabs: vec![
                     SavedTab { path: Some("C:/work/a.figcraft".into()), page: 2, view: Some([10.5, -4.0, 2.0]), ..SavedTab::default() },
                     SavedTab { server: Some(SERVER.into()), file: Some("f1".into()), ..SavedTab::default() },
@@ -100,6 +101,7 @@ fn junk_in_a_saved_session_never_panics_or_costs_the_other_preferences() {
         json!({"windows": [{"front": -4, "maximized": "yes", "fullscreen": 1, "leftTab": 9, "rightTab": "x".repeat(5000), "panelWidths": [1e300, -1e300], "tabs": [{"path": "a", "page": -1, "view": [0, 0]}, {"path": "b", "page": 1e99, "view": [1e308, -1e308, 0]}]}]}),
         json!({"windows": [{"tabs": [{"path": "a\u{0}b"}, {"path": "p".repeat(100_000)}, {"server": "wss://x/", "file": "bad id"}, {"server": "wss://x/", "file": "i".repeat(65)}]}]}),
         json!({"windows": deep}),
+        json!({"windows": [{"scale": 0}, {"scale": -2}, {"scale": "2"}, {"scale": 1e9}, {"scale": 1e-9}, {"scale": null}]}),
     ];
     for j in &junk {
         let read = SavedSession::read(j);
@@ -107,6 +109,7 @@ fn junk_in_a_saved_session_never_panics_or_costs_the_other_preferences() {
         for w in &read.windows {
             assert!(w.tabs.is_empty() || w.front < w.tabs.len(), "{j}");
             assert!(w.rect.is_none_or(|r| r.iter().all(|n| n.is_finite()) && r[2] >= 100.0 && r[3] >= 100.0 && r[2] <= 16_384.0), "{j}");
+            assert!(w.scale.is_none(), "a scale no screen has: {j}");
             for t in &w.tabs {
                 assert!(t.path.is_some() || (t.server.is_some() && t.file.is_some()), "{j}");
                 assert!(t.view.is_none_or(|v| v.iter().all(|n| n.is_finite()) && v[2] > 0.0), "{j}");

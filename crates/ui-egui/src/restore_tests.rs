@@ -8,7 +8,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use egui::{Pos2, RawInput, Rect, ViewportId, ViewportInfo, vec2};
+use egui::{Pos2, RawInput, Rect, ViewportCommand, ViewportId, ViewportInfo, pos2, vec2};
 use figcraft_engine::Session;
 use figcraft_engine::figcraft_collab::message::{Admin, AdminReply, ClientMsg};
 use figcraft_engine::live::{Access, Event as LiveEvent, HostInfo, HostOptions, LiveLink, Presence, PublishOptions, Role, SessionInfo, Shared};
@@ -96,6 +96,10 @@ struct Run {
     main: Option<([f32; 4], bool)>,
     /// Where the main window was told to go and what state to take (the commands' names), in order.
     told: Vec<String>,
+    /// The main window's move and resize commands, in order.
+    sent: Vec<ViewportCommand>,
+    /// The pixels a point of the screen the main window is on.
+    ppp: f32,
 }
 
 impl Run {
@@ -103,7 +107,7 @@ impl Run {
         let asked = Arc::new(Mutex::new(Asked::default()));
         let ctx = egui::Context::default();
         ctx.set_embed_viewports(false);
-        Self { ctx, app: FigApp::new(s, Box::new(Keeps(asked.clone()))), asked, time: 0.0, main: None, told: Vec::new() }
+        Self { ctx, app: FigApp::new(s, Box::new(Keeps(asked.clone()))), asked, time: 0.0, main: None, told: Vec::new(), sent: Vec::new(), ppp: 1.0 }
     }
 
     /// One main-window frame `secs` later.
@@ -112,7 +116,13 @@ impl Run {
         let mut input = RawInput { time: Some(self.time), ..Default::default() };
         if let Some(([x, y, w, h], maximized)) = self.main {
             let rect = Rect::from_min_size(Pos2::new(x, y), vec2(w, h));
-            let info = ViewportInfo { outer_rect: Some(rect), inner_rect: Some(rect), maximized: Some(maximized), ..Default::default() };
+            let info = ViewportInfo {
+                outer_rect: Some(rect),
+                inner_rect: Some(rect),
+                maximized: Some(maximized),
+                native_pixels_per_point: Some(self.ppp),
+                ..Default::default()
+            };
             input.viewports.insert(ViewportId::ROOT, info);
         }
         let app = &mut self.app;
@@ -121,6 +131,7 @@ impl Run {
         let commands = out.viewport_output.get(&ViewportId::ROOT).map(|v| v.commands.as_slice()).unwrap_or_default();
         let name = |c: &egui::ViewportCommand| format!("{c:?}").split('(').next().unwrap_or_default().to_string();
         self.told.extend(commands.iter().map(name).filter(|c| ["OuterPosition", "InnerSize", "Maximized", "Fullscreen"].contains(&c.as_str())));
+        self.sent.extend(commands.iter().filter(|c| matches!(c, ViewportCommand::OuterPosition(_) | ViewportCommand::InnerSize(_))).cloned());
     }
 
     /// Frames until the interface is up (the first one only installs the fonts).
@@ -412,6 +423,96 @@ fn a_window_left_maximized_comes_back_maximized_over_its_place() {
     r.app.run("session.restore", json!({"session": serde_json::to_value(&normal).unwrap()}));
     r.frame(0.1);
     assert_eq!(r.told, ["Maximized", "OuterPosition", "InnerSize"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Two screens of different scales, as the app looks them up from a main window at `ppp` pixels
+/// a point: 1920 × 1080 pixels at 1 pixel a point, and to its right 3840 × 2160 at 2.
+fn two_scales(r: &mut Run, ppp: f32) {
+    r.app.monitors = vec![[0.0, 0.0, 1920.0 / ppp, 1080.0 / ppp], [1920.0 / ppp, 0.0, 3840.0 / ppp, 2160.0 / ppp]];
+    r.app.monitor_scales = vec![1.0, 2.0];
+}
+
+/// Where a window of `window.list` is, in pixels.
+fn pixels(w: &Value) -> [f32; 4] {
+    let scale = w["scale"].as_f64().unwrap() as f32;
+    std::array::from_fn(|i| w["rect"][i].as_f64().unwrap() as f32 * scale)
+}
+
+#[test]
+fn a_window_on_a_screen_of_another_scale_comes_back_at_its_place_in_pixels() {
+    let (dir, s, paths) = open_files("scales", &["A", "B"]);
+    // Left on the 2x screen: the main window at (2400, 200) pixels, 2000 × 1400 of them.
+    let mut r = Run::new(s);
+    r.ppp = 2.0;
+    two_scales(&mut r, 2.0);
+    r.main = Some(([1200.0, 100.0, 1000.0, 700.0], false));
+    r = r.up();
+    let mut prefs = r.app.session.prefs.clone();
+    let main = prefs.session.windows[0].clone();
+    assert_eq!((main.rect, main.scale), (Some([1200.0, 100.0, 1000.0, 700.0]), Some(2.0)), "in its screen's points, with its scale");
+    assert_eq!(main.monitor, Some([960.0, 0.0, 1920.0, 1080.0]), "its screen in the same points");
+    // Another window there, at (3000, 600) pixels, 1800 × 1200 of them.
+    prefs.session.windows[0].tabs.truncate(1);
+    let other = SavedWindow { rect: Some([1500.0, 300.0, 900.0, 600.0]), tabs: vec![tab(&paths[1])], ..main.clone() };
+    prefs.session.windows.push(other.clone());
+
+    // The next start, from the 1x screen: the windows come back where they were, in pixels.
+    let mut r = next_run(&prefs);
+    two_scales(&mut r, 1.0);
+    r.main = Some(([100.0, 100.0, 800.0, 600.0], false));
+    r.app.run("session.restore", json!({}));
+    r = r.up();
+    let list = r.windows();
+    assert_eq!((pixels(&list[1]), &list[1]["files"]), ([3000.0, 600.0, 1800.0, 1200.0], &json!(["B"])));
+    assert_eq!(list[1]["scale"], json!(2.0), "in the points of the screen it opens on");
+    // The main window moves in the points of the screen it is on, and takes its size in those of
+    // the one it lands on; while it isn't there yet, it is moved there again, a few times at most.
+    assert_eq!(r.sent[..2], [ViewportCommand::OuterPosition(pos2(2400.0, 200.0)), ViewportCommand::InnerSize(vec2(1000.0, 700.0))]);
+    for _ in 0..10 {
+        r.frame(0.01);
+    }
+    let moves = r.sent.iter().filter(|c| matches!(c, ViewportCommand::OuterPosition(_))).count();
+    assert!(moves > 1 && moves <= 4, "moved again, not forever: {:?}", r.sent);
+    assert!(
+        r.sent
+            .iter()
+            .all(|c| matches!(c, ViewportCommand::OuterPosition(p) if *p == pos2(2400.0, 200.0)) || matches!(c, ViewportCommand::InnerSize(_)))
+    );
+    // There, it is kept as it was left (the app looks the screens up again from there).
+    r.ppp = 2.0;
+    two_scales(&mut r, 2.0);
+    r.main = Some(([1200.0, 100.0, 1000.0, 700.0], false));
+    r.frame(2.0);
+    let kept = &r.app.session.prefs.session.windows;
+    assert_eq!((kept[0].rect, kept[0].scale, kept[0].monitor), (main.rect, main.scale, main.monitor));
+    assert_eq!((kept[1].rect, kept[1].scale, kept[1].monitor), (other.rect, other.scale, other.monitor));
+
+    // A session kept before scales were: as saved, in the main window's points.
+    let mut old = prefs.clone();
+    for w in &mut old.session.windows {
+        (w.scale, w.monitor) = (None, None);
+    }
+    let mut r = next_run(&old);
+    two_scales(&mut r, 1.0);
+    r.main = Some(([100.0, 100.0, 800.0, 600.0], false));
+    r.app.run("session.restore", json!({}));
+    r = r.up();
+    let list = r.windows();
+    assert_eq!((&list[1]["rect"], &list[1]["scale"], &list[1]["files"]), (&json!([1500.0, 300.0, 900.0, 600.0]), &Value::Null, &json!(["B"])));
+
+    // The 2x screen is gone: the window moves onto the one there is, at that screen's scale.
+    let mut r = next_run(&prefs);
+    r.app.monitors = vec![[0.0, 0.0, 1920.0, 1080.0]];
+    r.app.monitor_scales = vec![1.0];
+    r.main = Some(([100.0, 100.0, 800.0, 600.0], false));
+    r.app.run("session.restore", json!({}));
+    r = r.up();
+    let list = r.windows();
+    let [x, y, w, h] = pixels(&list[1]);
+    assert_eq!(list[1]["scale"], json!(1.0));
+    assert!(x >= 0.0 && y >= 0.0 && x + w <= 1920.0 && y + h <= 1080.0, "on the screen there is: {:?}", list[1]);
+    assert!(w >= 1700.0 && h >= 1000.0, "as large as it was, as far as it fits: {:?}", list[1]);
     let _ = std::fs::remove_dir_all(dir);
 }
 

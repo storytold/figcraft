@@ -544,15 +544,20 @@ The desktop app keeps its windows and tabs with the preferences as they change a
 again at the next start (see [ui-parity.md](ui-parity.md)); `figcraft --fresh` starts without
 them. `ui.inspect` reports it as `session`:
 
-- `saved`: the session kept now, `{windows: [{rect, maximized, fullscreen, monitor, tabs: [{path}
+- `saved`: the session kept now, `{windows: [{rect, scale, maximized, fullscreen, monitor, tabs: [{path}
   | {server, file}, page, view: [cx, cy, zoom]], front, leftTab, rightTab, leftCollapsed,
   panelWidths}]}`, the main window first. Tabs are saved files and your online files (their
   server and id, never a token); documents never saved aren't in it.
+  `rect` and `monitor` are in the points of the screen the window was on, and `scale` is that
+  screen's pixels a point, so a window comes back at the same place and size in pixels on a
+  screen of another scale than the main window's. A session kept without `scale` is read in
+  the main window's points.
 - `startOnHome`: the preference that starts on the Home screen instead (`pref.startOnHome {on?}`).
 - `offered`: this run started without the last run's session (that preference, `--fresh`, or the
   last run never got through restoring), and `session.restore` brings it back.
 - `joining`: restored online files still on their way from their servers.
-- `monitors`: the screens the app knows, `[[x, y, width, height]]`.
+- `monitors`: the screens the app knows, `[[x, y, width, height]]` in the main window's points,
+  and `monitorScales`: each one's own scale (the system's pixels a point there).
 
 `engine.execute {command: "session.restore", params: {session?}}` restores the session on offer
 (else the one kept), or the saved session given: it returns `{windows, opened, joining, missing}`

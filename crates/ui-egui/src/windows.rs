@@ -483,7 +483,7 @@ pub fn list(app: &FigApp) -> Value {
                 "active": shown.map(|d| d.doc.name.as_str()),
                 "focused": id == app.windows.focused,
             });
-            if let (Some(out), Value::Object(geo)) = (out.as_object_mut(), geo.json(&app.monitors)) {
+            if let (Some(out), Value::Object(geo)) = (out.as_object_mut(), geo.json(&app.monitors, &app.restore.screens)) {
                 out.extend(geo);
             }
             out
@@ -936,6 +936,7 @@ fn leave(app: &mut FigApp, mut e: Entered, ctx: Option<&Context>) {
         w.active = shown.or(w.active);
         if let Some(ctx) = ctx {
             w.geo.track(ctx);
+            w.geo.settle(ctx);
         }
         w.pane = e.pane;
     }
