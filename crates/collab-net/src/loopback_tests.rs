@@ -95,6 +95,7 @@ pub(crate) fn host_on_loopback(limits: NetLimits, core: Limits, tls: bool) -> (H
         file: FILE.into(),
         token: TOKEN.into(),
         view_token: None,
+        comment_token: None,
         doc,
         name: "Hana".into(),
         limits,
@@ -253,13 +254,21 @@ fn a_wrong_token_or_file_is_refused() {
 /// Join `addr` with `token` over a bare socket and make an edit: what the welcome allowed, and
 /// whether the host took the edit (`Changes`) or rejected it (`Reject`).
 fn join_and_edit(addr: SocketAddr, token: &str) -> (Access, ServerMsg) {
+    join_and_change(addr, token, |doc| {
+        doc.add_page("Mine");
+    })
+}
+
+/// Join `addr` with `token` over a bare socket and change the file with `f`: what the welcome
+/// allowed, and whether the host took the change (`Changes`) or rejected it (`Reject`).
+fn join_and_change(addr: SocketAddr, token: &str, f: impl FnOnce(&mut Document)) -> (Access, ServerMsg) {
     let mut raw = Raw::hello(addr, token);
     let mut welcome = std::iter::from_fn(|| raw.next()).find(|m| matches!(m, ServerMsg::Welcome { .. })).expect("a welcome");
     message::unpack(&mut welcome, 64 << 20).unwrap();
     let ServerMsg::Welcome { access, .. } = welcome else { panic!("not a welcome: {welcome:?}") };
     let mut client = Client::join(welcome).unwrap();
     let mut doc = client.document().clone();
-    doc.add_page("Mine");
+    f(&mut doc);
     assert!(raw.send(&client.edit(&doc).unwrap().unwrap()));
     let answer = std::iter::from_fn(|| raw.next()).find(|m| matches!(m, ServerMsg::Changes(_) | ServerMsg::Reject { .. })).expect("an answer");
     (access, answer)
@@ -281,6 +290,7 @@ fn a_view_token_lets_people_look_and_not_edit() {
             file: FILE.into(),
             token: TOKEN.into(),
             view_token: Some(view.into()),
+            comment_token: None,
             doc,
             name: "Hana".into(),
             limits: fast_limits(),
@@ -299,6 +309,57 @@ fn a_view_token_lets_people_look_and_not_edit() {
     assert!(matches!(answer, ServerMsg::Changes(_)), "{answer:?}");
     let refusal = Raw::hello(host.addr(), "WrongWrongWrongWrong00").refusal();
     assert!(refusal.as_deref().is_some_and(|r| r.contains("token")), "{refusal:?}");
+    host.stop();
+}
+
+/// A session hosted with a comment token as well (a local network share's comment code): whoever
+/// joins with it is welcomed as a commenter, their comment threads are taken and reach the host,
+/// their other edits are rejected with the comment-only reason; the edit and view tokens keep what
+/// they allow, and a comment token equal to either of them isn't hosted.
+#[test]
+fn a_comment_token_lets_people_comment_and_not_edit() {
+    const VIEW: &str = "ViewOnlyViewOnlyView00";
+    const COMMENT: &str = "CommentCommentComment0";
+    let mut probe = Probe::new();
+    let cfg = |comment: &str| {
+        let mut doc = Document::new("Shared file");
+        doc.repair();
+        HostConfig {
+            addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            any_port_if_taken: false,
+            file: FILE.into(),
+            token: TOKEN.into(),
+            view_token: Some(VIEW.into()),
+            comment_token: Some(comment.into()),
+            doc,
+            name: "Hana".into(),
+            limits: fast_limits(),
+            core: Limits::default(),
+            tls: false,
+        }
+    };
+    for taken in [TOKEN, VIEW] {
+        let e = Host::start(cfg(taken), probe.inbox.clone()).err().expect("a comment token equal to another token is refused");
+        assert!(e.to_string().contains("comment secret"), "{e}");
+    }
+    let mut host = Host::start(cfg(COMMENT), probe.inbox.clone()).unwrap();
+    let (access, answer) = join_and_edit(host.addr(), COMMENT);
+    assert_eq!(access, Access::Comment);
+    assert!(matches!(&answer, ServerMsg::Reject { reason, .. } if reason == figcraft_collab::COMMENT_ONLY), "{answer:?}");
+    let (access, answer) = join_and_change(host.addr(), COMMENT, |d| {
+        let (id, page) = (d.new_comment_id(), d.first_page().unwrap());
+        let first = figcraft_doc::Message::new("Cy", "Bigger logo?", 0);
+        let c =
+            figcraft_doc::Comment { id, page, x: 10.0, y: 20.0, anchor: None, area: None, first, resolved: false, replies: vec![], read_by: None };
+        d.comments.push(c);
+    });
+    assert_eq!(access, Access::Comment);
+    assert!(matches!(answer, ServerMsg::Changes(_)), "{answer:?}");
+    probe.wait("the host gets the comment", |e| {
+        e.iter().any(|e| matches!(e, Event::Sync(ServerMsg::Changes(c)) if format!("{c:?}").contains("Bigger logo?")))
+    });
+    assert_eq!(join_and_edit(host.addr(), VIEW).0, Access::View);
+    assert_eq!(join_and_edit(host.addr(), TOKEN).0, Access::Edit);
     host.stop();
 }
 
@@ -322,6 +383,7 @@ fn a_file_with_review_settings_past_the_limits_is_not_shared() {
         file: FILE.into(),
         token: TOKEN.into(),
         view_token: None,
+        comment_token: None,
         doc,
         name: "Hana".into(),
         limits: fast_limits(),
@@ -919,6 +981,7 @@ fn a_welcome_over_the_size_limit_says_the_file_is_too_large() {
         file: FILE.into(),
         token: TOKEN.into(),
         view_token: None,
+        comment_token: None,
         doc,
         name: "Hana".into(),
         limits: fast_limits(),

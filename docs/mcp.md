@@ -2210,7 +2210,9 @@ only: a host stops hosting it, a guest leaves it.
   `share.editLink` / `share.viewLink` instead. `via: "local"`
   hosts the document for people on the same network and returns at once with a longer `code`
   (20 symbols, carrying this machine's IPv4 address, the port and the session's secret; `bind:
-  "local"` keeps it to this machine); everyone who joins edits. **Calling it publishes the
+  "local"` keeps it to this machine); it has an edit code, a view-only code and a comment code
+  (`share` lists all three, each with its link), and `access` picks which one `code`, `link` and
+  `url` are, as online. **Calling it publishes the
   document to a server other people run: do it only when asked to share.** `collab.stop {}` stops
   the sharing. Local: the session ends for everyone (`{ended: true}`). Online: `{ended: false,
   shared: false}`: the others' links and codes are revoked and they are disconnected at once (with

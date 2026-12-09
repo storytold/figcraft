@@ -149,6 +149,10 @@ pub struct SessionInfo {
     /// invite link and WebSocket URL, which carry the view secret (`None`: everyone who joins
     /// edits, or you joined).
     pub view: Option<WayIn>,
+    /// A session this app hosts with a way in for looking and commenting
+    /// ([`HostOptions::comment`]): its invite link and WebSocket URL, which carry the comment
+    /// secret (`None`: there is none, or you joined).
+    pub comment: Option<WayIn>,
 }
 
 impl SessionInfo {
@@ -158,7 +162,7 @@ impl SessionInfo {
         match access {
             Access::Edit => Some((&self.link, &self.url)),
             Access::View => self.view.as_ref().map(|v| (v.link.as_str(), v.url.as_str())),
-            Access::Comment => None,
+            Access::Comment => self.comment.as_ref().map(|c| (c.link.as_str(), c.url.as_str())),
         }
     }
 }
@@ -494,6 +498,10 @@ pub struct HostOptions {
     /// Also make a second secret whose holders only look: they see every change, and the session
     /// refuses theirs ([`SessionInfo::view`]).
     pub view: bool,
+    /// Also make a secret whose holders look and comment: they see every change, add, reply to,
+    /// react to and resolve comment threads, and the session refuses their other changes
+    /// ([`SessionInfo::comment`]).
+    pub comment: bool,
 }
 
 /// What [`LiveLink::publish`] needs to put the open file on a server.
