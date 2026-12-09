@@ -10,6 +10,9 @@ if grep -rniE 'photoshop|psd|photocraft|vectorcraft|illustrator|adobe|figma' pac
   exit 1
 fi
 
+# The Linux MIME package claims FigCraft's types only, never every zip on the system.
+python3 -I packaging/linux/mime-tests.py
+
 # The Nightly's app-side synthetic suites: the icon containers and provenance, the macOS metadata
 # and signing scripts against stand-in Apple tools, the caller contracts, and the Arch tarball. No
 # app build, no signing material and no network.
