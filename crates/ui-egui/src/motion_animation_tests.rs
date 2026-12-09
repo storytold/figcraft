@@ -130,3 +130,140 @@ fn a_refusing_document_drops_the_inspectors_edits() {
     assert_eq!(serde_json::to_string(u.app.session.doc().unwrap()).unwrap(), before, "the document is what it was");
     assert_eq!(u.app.session.undo_labels(100).len(), steps, "and no undo step");
 }
+
+/// Gives `layer` one fill: a linear gradient from opaque black to white at half alpha.
+fn give_gradient(u: &mut Ui, layer: NodeId) {
+    let paint = figcraft_color::Paint {
+        kind: figcraft_color::PaintKind::Gradient(figcraft_color::Gradient {
+            kind: figcraft_color::GradientKind::Linear,
+            stops: vec![
+                figcraft_color::ColorStop { position: 0.0, color: Color::BLACK },
+                figcraft_color::ColorStop { position: 1.0, color: Color::new(1.0, 1.0, 1.0, 0.5) },
+            ],
+            from: (0.5, 0.0),
+            to: (0.5, 1.0),
+            width: (0.0, 0.0),
+        }),
+        ..figcraft_color::Paint::solid(Color::BLACK)
+    };
+    u.app.session.execute("fill.set", &json!({"ids": [layer], "index": 0, "paint": paint})).unwrap();
+}
+
+fn first_gradient(doc: &figcraft_doc::Document, layer: NodeId) -> figcraft_color::Gradient {
+    let n = doc.node(layer).unwrap();
+    match &n.fills[motion::first_gradient(&n.fills).expect("a gradient fill")].kind {
+        figcraft_color::PaintKind::Gradient(g) => g.clone(),
+        other => panic!("not a gradient: {other:?}"),
+    }
+}
+
+/// The Gradient rows key the first gradient fill's stop colours, stop positions and handles at
+/// the playhead; half way between two keys the canvas preview draws them half way.
+#[test]
+fn gradient_edits_write_keyframes_that_the_preview_draws_half_way() {
+    let (mut u, layer) = setup();
+    give_gradient(&mut u, layer);
+    let red = Color::new(1.0, 0.0, 0.0, 1.0);
+    let keys: [(AnimProperty, AnimValue, AnimValue); 5] = [
+        (AnimProperty::GradientStopColor(0), AnimValue::Color(Color::BLACK), AnimValue::Color(red)),
+        (AnimProperty::GradientStopColor(1), AnimValue::Color(Color::new(1.0, 1.0, 1.0, 0.5)), AnimValue::Color(Color::new(1.0, 1.0, 1.0, 1.0))),
+        (AnimProperty::GradientStopPosition(0), AnimValue::Scalar(0.0), AnimValue::Scalar(0.5)),
+        (AnimProperty::GradientStart, AnimValue::Vec2(figcraft_geom::Vec2::new(0.5, 0.0)), AnimValue::Vec2(figcraft_geom::Vec2::new(0.0, 0.5))),
+        (AnimProperty::GradientEnd, AnimValue::Vec2(figcraft_geom::Vec2::new(0.5, 1.0)), AnimValue::Vec2(figcraft_geom::Vec2::new(1.0, 0.5))),
+    ];
+    let steps = u.app.session.undo_labels(100).len();
+    for (prop, from, to) in keys {
+        u.app.ui.motion.playhead_ms = 0.0;
+        crate::motion::inspector::commit_anim_value(&mut u.app, layer, prop, from);
+        u.app.ui.motion.playhead_ms = 1000.0;
+        crate::motion::inspector::commit_anim_value(&mut u.app, layer, prop, to);
+        assert_eq!(track_len(&u, layer, prop), 2, "{prop:?}: two keyframes");
+    }
+    assert_eq!(u.app.session.undo_labels(100).len(), steps + 10, "each edit is one undo step");
+
+    u.app.ui.motion.playhead_ms = 500.0;
+    let preview = u.app.preview_document().expect("a preview at 500 ms");
+    let g = first_gradient(&preview, layer);
+    assert!((g.stops[0].color.r - 0.5).abs() < 0.01 && g.stops[0].color.g.abs() < 0.01, "stop 1 half way to red: {:?}", g.stops[0].color);
+    assert!((g.stops[1].color.a - 0.75).abs() < 0.01, "stop 2's alpha half way: {:?}", g.stops[1].color);
+    assert!((g.stops[0].position - 0.25).abs() < 1e-4, "stop 1 half way along: {}", g.stops[0].position);
+    assert!((g.from.0 - 0.25).abs() < 1e-9 && (g.from.1 - 0.25).abs() < 1e-9, "start half way: {:?}", g.from);
+    assert!((g.to.0 - 0.75).abs() < 1e-9 && (g.to.1 - 0.75).abs() < 1e-9, "end half way: {:?}", g.to);
+    let held = first_gradient(u.app.session.doc().unwrap(), layer);
+    assert_eq!((held.stops[0].color, held.from), (Color::BLACK, (0.5, 0.0)), "the document keeps its own gradient");
+
+    // The Motion panel draws with the gradient keyed, Gradient rows and all.
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+}
+
+/// A layer without a gradient fill can't take a gradient track: the command refuses it and
+/// nothing is written, the way a missing stop is refused on a gradient.
+#[test]
+fn a_layer_without_a_gradient_refuses_gradient_keys() {
+    let (mut u, layer) = setup();
+    let steps = u.app.session.undo_labels(100).len();
+    u.app.ui.motion.playhead_ms = 0.0;
+    crate::motion::inspector::commit_anim_value(&mut u.app, layer, AnimProperty::GradientStopColor(0), AnimValue::Color(Color::BLACK));
+    crate::motion::inspector::commit_anim_value(&mut u.app, layer, AnimProperty::GradientStart, AnimValue::Vec2(figcraft_geom::Vec2::ZERO));
+    assert_eq!(track_len(&u, layer, AnimProperty::GradientStopColor(0)), 0, "no stop key");
+    assert_eq!(track_len(&u, layer, AnimProperty::GradientStart), 0, "no handle key");
+    assert_eq!(u.app.session.undo_labels(100).len(), steps, "and no undo step");
+    let err =
+        u.app.session.execute("motion.keyframe", &json!({"ids": [layer], "property": "Stop 1 color", "time": 0, "value": {"Color": "#FF0000"}}));
+    assert!(err.is_err(), "the command says why: {err:?}");
+
+    give_gradient(&mut u, layer);
+    let third =
+        u.app.session.execute("motion.keyframe", &json!({"ids": [layer], "property": "Stop 3 position", "time": 0, "value": {"Scalar": 0.5}}));
+    assert!(third.is_err(), "a two-stop gradient has no third stop: {third:?}");
+    let first = u.app.session.execute("motion.keyframe", &json!({"ids": [layer], "property": "stop 1 position", "time": 0}));
+    assert_eq!(first.expect("the first stop keys")["added"], 1);
+    assert_eq!(track_len(&u, layer, AnimProperty::GradientStopPosition(0)), 1);
+}
+
+/// A document that refuses edits drops gradient keys like any other.
+#[test]
+fn a_refusing_document_drops_gradient_keys() {
+    let (mut u, layer) = setup();
+    give_gradient(&mut u, layer);
+    let doc = u.app.session.doc().unwrap().clone();
+    let steps = u.app.session.undo_labels(100).len();
+    u.app.session.ds_mut().unwrap().start_preview("v1", "Version 1", 0, std::sync::Arc::new(doc));
+    crate::motion::inspector::commit_anim_value(&mut u.app, layer, AnimProperty::GradientStopColor(1), AnimValue::Color(Color::BLACK));
+    crate::motion::inspector::commit_anim_value(&mut u.app, layer, AnimProperty::GradientEnd, AnimValue::Vec2(figcraft_geom::Vec2::ZERO));
+    assert_eq!(track_len(&u, layer, AnimProperty::GradientStopColor(1)), 0);
+    assert_eq!(track_len(&u, layer, AnimProperty::GradientEnd), 0);
+    assert_eq!(u.app.session.undo_labels(100).len(), steps, "no undo step");
+}
+
+/// Keying every track (`all`, the timeline's "+") skips a gradient track the layer can no longer
+/// take: its stop or its whole gradient fill was removed after it was keyed.
+#[test]
+fn keying_every_track_skips_a_gradient_the_layer_lost() {
+    let (mut u, layer) = setup();
+    give_gradient(&mut u, layer);
+    for property in ["Stop 2 color", "Gradient start", "Opacity"] {
+        u.app.session.execute("motion.keyframe", &json!({"ids": [layer], "property": property, "time": 0})).unwrap();
+    }
+    // The second stop goes: the gradient stays, with one stop.
+    let mut one_stop = first_gradient(u.app.session.doc().unwrap(), layer);
+    one_stop.stops.truncate(1);
+    let paint = figcraft_color::Paint { kind: figcraft_color::PaintKind::Gradient(one_stop), ..figcraft_color::Paint::solid(Color::BLACK) };
+    u.app.session.execute("fill.set", &json!({"ids": [layer], "index": 0, "paint": paint})).unwrap();
+    let added = u.app.session.execute("motion.keyframe", &json!({"ids": [layer], "all": true, "time": 500})).unwrap();
+    assert_eq!(added["added"], 2, "the start handle and opacity, not the missing stop: {added}");
+    assert_eq!(track_len(&u, layer, AnimProperty::GradientStopColor(1)), 1, "no key for the stop that went");
+    assert_eq!(track_len(&u, layer, AnimProperty::GradientStart), 2);
+
+    // The gradient fill goes: only opacity keys.
+    u.app.session.execute("fill.set", &json!({"ids": [layer], "index": 0, "color": "#FF0000"})).unwrap();
+    let added = u.app.session.execute("motion.keyframe", &json!({"ids": [layer], "all": true, "time": 900})).unwrap();
+    assert_eq!(added["added"], 1, "opacity only: {added}");
+    assert_eq!(track_len(&u, layer, AnimProperty::GradientStart), 2, "no key for a gradient the layer lost");
+    assert_eq!(track_len(&u, layer, AnimProperty::Opacity), 3);
+    // With a value, too: the lost gradient's tracks neither take it nor refuse it.
+    let added = u.app.session.execute("motion.keyframe", &json!({"ids": [layer], "all": true, "time": 1200, "value": {"Scalar": 0.5}}));
+    assert_eq!(added.expect("opacity takes a number")["added"], 1);
+}

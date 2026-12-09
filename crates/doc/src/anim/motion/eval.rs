@@ -20,12 +20,13 @@
 use super::clip::ClipKind;
 use super::value::{AnimProperty, AnimValue};
 use crate::{Blur, Document, Effect, EffectKind, Node, NodeId, Shadow};
-use figcraft_color::{Color, PaintKind};
+use figcraft_color::{Color, Gradient, PaintKind};
 use figcraft_geom::{Affine, Vec2};
+use std::collections::BTreeMap;
 
 /// Animated property values of one node at one time. A field is `Some` only when the node has a
 /// keyframe track or a visible clip for it.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct EvaluatedNode {
     pub position: Option<Vec2>,
     pub scale: Option<Vec2>,
@@ -36,6 +37,13 @@ pub struct EvaluatedNode {
     pub opacity: Option<f64>,
     pub corner_radius: Option<f64>,
     pub fill_color: Option<Color>,
+    /// Stop positions and colours of the first gradient fill, by stop index.
+    pub gradient_stop_positions: BTreeMap<u8, f64>,
+    pub gradient_stop_colors: BTreeMap<u8, Color>,
+    /// Start, end and width handles of the first gradient fill, in the unit box.
+    pub gradient_start: Option<Vec2>,
+    pub gradient_end: Option<Vec2>,
+    pub gradient_width: Option<Vec2>,
     pub stroke_color: Option<Color>,
     pub stroke_weight: Option<f64>,
     /// Offset (x), offset (y), blur and colour of the first drop shadow.
@@ -63,6 +71,11 @@ impl EvaluatedNode {
             AnimProperty::Opacity => AnimValue::Scalar(self.opacity?),
             AnimProperty::CornerRadius => AnimValue::Scalar(self.corner_radius?),
             AnimProperty::FillColor => AnimValue::Color(self.fill_color?),
+            AnimProperty::GradientStopPosition(i) => AnimValue::Scalar(*self.gradient_stop_positions.get(&i)?),
+            AnimProperty::GradientStopColor(i) => AnimValue::Color(*self.gradient_stop_colors.get(&i)?),
+            AnimProperty::GradientStart => AnimValue::Vec2(self.gradient_start?),
+            AnimProperty::GradientEnd => AnimValue::Vec2(self.gradient_end?),
+            AnimProperty::GradientWidth => AnimValue::Vec2(self.gradient_width?),
             AnimProperty::StrokeColor => AnimValue::Color(self.stroke_color?),
             AnimProperty::StrokeWeight => AnimValue::Scalar(self.stroke_weight?),
             AnimProperty::ShadowX => AnimValue::Scalar(self.shadow_x?),
@@ -84,6 +97,15 @@ impl EvaluatedNode {
             (AnimProperty::Opacity, AnimValue::Scalar(v)) => self.opacity = Some(v),
             (AnimProperty::CornerRadius, AnimValue::Scalar(v)) => self.corner_radius = Some(v),
             (AnimProperty::FillColor, AnimValue::Color(v)) => self.fill_color = Some(v),
+            (AnimProperty::GradientStopPosition(i), AnimValue::Scalar(v)) => {
+                self.gradient_stop_positions.insert(i, v);
+            }
+            (AnimProperty::GradientStopColor(i), AnimValue::Color(v)) => {
+                self.gradient_stop_colors.insert(i, v);
+            }
+            (AnimProperty::GradientStart, AnimValue::Vec2(v)) => self.gradient_start = Some(v),
+            (AnimProperty::GradientEnd, AnimValue::Vec2(v)) => self.gradient_end = Some(v),
+            (AnimProperty::GradientWidth, AnimValue::Vec2(v)) => self.gradient_width = Some(v),
             (AnimProperty::StrokeColor, AnimValue::Color(v)) => self.stroke_color = Some(v),
             (AnimProperty::StrokeWeight, AnimValue::Scalar(v)) => self.stroke_weight = Some(v),
             (AnimProperty::ShadowX, AnimValue::Scalar(v)) => self.shadow_x = Some(v),
@@ -92,6 +114,31 @@ impl EvaluatedNode {
             (AnimProperty::ShadowColor, AnimValue::Color(v)) => self.shadow_color = Some(v),
             (AnimProperty::BlurRadius, AnimValue::Scalar(v)) => self.blur_radius = Some(v),
             _ => {}
+        }
+    }
+
+    /// Writes the animated stops and handles onto the first gradient fill `g`. A stop the gradient
+    /// no longer has is skipped; positions stay within the gradient, colours within 0..=1.
+    fn apply_gradient(&self, g: &mut Gradient) {
+        for (i, v) in self.gradient_stop_positions.iter().filter(|(_, v)| v.is_finite()) {
+            if let Some(s) = g.stops.get_mut(*i as usize) {
+                s.position = v.clamp(0.0, 1.0) as f32;
+            }
+        }
+        for (i, c) in &self.gradient_stop_colors {
+            if let Some(s) = g.stops.get_mut(*i as usize) {
+                s.color = c.sanitized();
+            }
+        }
+        let finite = |v: Option<Vec2>| v.filter(|v| v.x.is_finite() && v.y.is_finite()).map(|v| (v.x, v.y));
+        if let Some(v) = finite(self.gradient_start) {
+            g.from = v;
+        }
+        if let Some(v) = finite(self.gradient_end) {
+            g.to = v;
+        }
+        if let Some(v) = finite(self.gradient_width) {
+            g.width = v;
         }
     }
 
@@ -107,6 +154,11 @@ impl EvaluatedNode {
             && let Some(p) = out.fills.get_mut(i)
         {
             p.kind = PaintKind::Solid { color: c };
+        }
+        if let Some(i) = first_gradient(&base.fills)
+            && let Some(PaintKind::Gradient(g)) = out.fills.get_mut(i).map(|p| &mut p.kind)
+        {
+            self.apply_gradient(g);
         }
         if let (Some(c), Some(i)) = (self.stroke_color, first_solid(&base.strokes))
             && let Some(p) = out.strokes.get_mut(i)
@@ -165,6 +217,11 @@ fn first_solid(paints: &[figcraft_color::Paint]) -> Option<usize> {
     paints.iter().position(|p| matches!(p.kind, PaintKind::Solid { .. }))
 }
 
+/// Index of the first gradient paint, the one the gradient properties animate.
+pub fn first_gradient(paints: &[figcraft_color::Paint]) -> Option<usize> {
+    paints.iter().position(|p| matches!(p.kind, PaintKind::Gradient(_)))
+}
+
 /// Index of the first drop shadow, the one the shadow properties animate.
 pub fn first_drop_shadow(effects: &[Effect]) -> Option<usize> {
     effects.iter().position(|e| matches!(e.kind, EffectKind::DropShadow(_)))
@@ -202,6 +259,23 @@ pub fn base_value(node: &Node, property: AnimProperty) -> Option<AnimValue> {
             PaintKind::Solid { color } => AnimValue::Color(color),
             _ => return None,
         },
+        AnimProperty::GradientStopPosition(_)
+        | AnimProperty::GradientStopColor(_)
+        | AnimProperty::GradientStart
+        | AnimProperty::GradientEnd
+        | AnimProperty::GradientWidth => {
+            let PaintKind::Gradient(g) = &node.fills.get(first_gradient(&node.fills)?)?.kind else {
+                return None;
+            };
+            let v = |(x, y): (f64, f64)| AnimValue::Vec2(Vec2::new(x, y));
+            match property {
+                AnimProperty::GradientStopPosition(i) => AnimValue::Scalar(g.stops.get(i as usize)?.position as f64),
+                AnimProperty::GradientStopColor(i) => AnimValue::Color(g.stops.get(i as usize)?.color),
+                AnimProperty::GradientStart => v(g.from),
+                AnimProperty::GradientEnd => v(g.to),
+                _ => v(g.width),
+            }
+        }
         AnimProperty::StrokeColor => match node.strokes.get(first_solid(&node.strokes)?)?.kind {
             PaintKind::Solid { color } => AnimValue::Color(color),
             _ => return None,
@@ -368,11 +442,12 @@ mod tests {
     fn every_property_lands_on_its_last_keyframe() {
         let (mut d, page, id) = doc_with_rect();
         let n = d.node_mut(id).unwrap();
-        n.fills = vec![figcraft_color::Paint::solid(Color::new(1.0, 0.0, 0.0, 1.0))];
+        n.fills = vec![figcraft_color::Paint::solid(Color::new(1.0, 0.0, 0.0, 1.0)), linear_gradient()];
         n.strokes = vec![figcraft_color::Paint::solid(Color::new(0.0, 0.0, 1.0, 1.0))];
         n.stroke.weight = 2.0;
         n.effects = vec![Effect::drop_shadow(), Effect::layer_blur()];
-        for prop in AnimProperty::ALL {
+        let every: Vec<AnimProperty> = AnimProperty::ALL.into_iter().chain(AnimProperty::gradient_stops(2)).collect();
+        for prop in every.iter().copied() {
             let from = base_value(n, prop).unwrap_or_else(|| panic!("{prop:?} reads back from the layer"));
             let to = match from {
                 AnimValue::Scalar(v) => AnimValue::Scalar(v * 0.5 + 0.1),
@@ -386,10 +461,113 @@ mod tests {
         let out = evaluate(&d, page, 1000.0);
         let (before, after) = (d.node(id).unwrap(), out.node(id).unwrap());
         // Scale reads back as 1 against the layer's own transform, so it has no base to compare.
-        for prop in AnimProperty::ALL.into_iter().filter(|p| *p != AnimProperty::Scale) {
+        for prop in every.into_iter().filter(|p| *p != AnimProperty::Scale) {
             assert_ne!(base_value(before, prop), base_value(after, prop), "{prop:?} moved to its key");
         }
         assert_eq!(base_value(before, AnimProperty::Opacity), Some(AnimValue::Scalar(1.0)), "the base is untouched");
+    }
+
+    /// Black (opaque) to white at half alpha, from the top to the bottom of the box.
+    fn black_to_white() -> super::Gradient {
+        super::Gradient {
+            kind: figcraft_color::GradientKind::Linear,
+            stops: vec![
+                figcraft_color::ColorStop { position: 0.0, color: Color::BLACK },
+                figcraft_color::ColorStop { position: 1.0, color: Color::new(1.0, 1.0, 1.0, 0.5) },
+            ],
+            from: (0.5, 0.0),
+            to: (0.5, 1.0),
+            width: (0.0, 0.0),
+        }
+    }
+
+    fn linear_gradient() -> figcraft_color::Paint {
+        figcraft_color::Paint { kind: figcraft_color::PaintKind::Gradient(black_to_white()), ..figcraft_color::Paint::solid(Color::BLACK) }
+    }
+
+    fn gradient_of(doc: &Document, id: NodeId) -> super::Gradient {
+        let n = doc.node(id).unwrap();
+        let g = n.fills.get(super::first_gradient(&n.fills).unwrap()).and_then(|p| match &p.kind {
+            figcraft_color::PaintKind::Gradient(g) => Some(g.clone()),
+            _ => None,
+        });
+        g.unwrap()
+    }
+
+    #[test]
+    fn a_gradients_stops_and_handles_interpolate_at_a_mid_time() {
+        let (mut d, page, id) = doc_with_rect();
+        let n = d.node_mut(id).unwrap();
+        // A solid fill first: the gradient properties take the first *gradient* fill.
+        n.fills = vec![figcraft_color::Paint::solid(Color::new(0.0, 1.0, 0.0, 1.0)), linear_gradient()];
+        let mut key = |prop: AnimProperty, a: AnimValue, b: AnimValue| {
+            let tr = n.motion.ensure_track(prop);
+            tr.set_key(0, a, None);
+            tr.set_key(1000, b, None);
+        };
+        key(AnimProperty::GradientStopColor(0), AnimValue::Color(Color::BLACK), AnimValue::Color(Color::new(1.0, 0.0, 0.0, 1.0)));
+        key(AnimProperty::GradientStopColor(1), AnimValue::Color(Color::new(1.0, 1.0, 1.0, 0.5)), AnimValue::Color(Color::new(1.0, 1.0, 1.0, 1.0)));
+        key(AnimProperty::GradientStopPosition(0), AnimValue::Scalar(0.0), AnimValue::Scalar(0.4));
+        key(AnimProperty::GradientStart, AnimValue::Vec2(Vec2::new(0.5, 0.0)), AnimValue::Vec2(Vec2::new(0.0, 0.5)));
+        key(AnimProperty::GradientEnd, AnimValue::Vec2(Vec2::new(0.5, 1.0)), AnimValue::Vec2(Vec2::new(1.0, 0.5)));
+        key(AnimProperty::GradientWidth, AnimValue::Vec2(Vec2::new(0.0, 0.0)), AnimValue::Vec2(Vec2::new(0.2, 0.4)));
+
+        let g = gradient_of(&evaluate(&d, page, 500.0), id);
+        assert!((g.stops[0].color.r - 0.5).abs() < 1e-3 && g.stops[0].color.g.abs() < 1e-3, "stop 1 half way to red: {:?}", g.stops[0].color);
+        assert!((g.stops[1].color.a - 0.75).abs() < 1e-3, "stop 2's alpha half way: {:?}", g.stops[1].color);
+        assert!((g.stops[0].position - 0.2).abs() < 1e-6, "stop 1 half way along: {}", g.stops[0].position);
+        assert_eq!(g.stops[1].position, 1.0, "an unkeyed stop keeps its position");
+        assert_eq!((g.from, g.to), ((0.25, 0.25), (0.75, 0.75)), "handles half way");
+        assert!((g.width.0 - 0.1).abs() < 1e-9 && (g.width.1 - 0.2).abs() < 1e-9, "{:?}", g.width);
+        let out = evaluate(&d, page, 500.0);
+        assert!(
+            matches!(out.node(id).unwrap().fills[0].kind, figcraft_color::PaintKind::Solid { color } if color == Color::new(0.0, 1.0, 0.0, 1.0)),
+            "the solid fill before it is untouched"
+        );
+        assert_eq!(gradient_of(&d, id), black_to_white(), "the stored gradient is untouched");
+    }
+
+    #[test]
+    fn gradient_segments_take_bezier_and_spring_easing() {
+        let (mut d, page, id) = doc_with_rect();
+        let n = d.node_mut(id).unwrap();
+        n.fills = vec![linear_gradient()];
+        let ease_in = super::super::easing::Ease::bezier(0.9, 0.0, 1.0, 1.0);
+        let pos = n.motion.ensure_track(AnimProperty::GradientStopPosition(1));
+        pos.set_key(0, AnimValue::Scalar(1.0), Some(ease_in));
+        pos.set_key(1000, AnimValue::Scalar(0.0), None);
+        let spring = super::super::easing::Ease::spring(0.8);
+        let end = n.motion.ensure_track(AnimProperty::GradientEnd);
+        end.set_key(0, AnimValue::Vec2(Vec2::new(0.5, 1.0)), Some(spring));
+        end.set_key(1000, AnimValue::Vec2(Vec2::new(0.5, 0.0)), None);
+
+        let g = gradient_of(&evaluate(&d, page, 500.0), id);
+        // A slow-starting curve has covered well under half the way at half the time.
+        assert!(g.stops[1].position > 0.6, "eased in: {}", g.stops[1].position);
+        let linear = 1.0 - 0.5;
+        let expected = 1.0 - spring.ease(0.5) as f64;
+        assert!((g.to.1 - expected).abs() < 1e-5 && (g.to.1 - linear).abs() > 1e-3, "sprung: {} (spring {expected})", g.to.1);
+    }
+
+    #[test]
+    fn a_layer_without_a_gradient_fill_has_no_gradient_to_animate() {
+        let (mut d, page, id) = doc_with_rect();
+        let n = d.node_mut(id).unwrap();
+        n.fills = vec![figcraft_color::Paint::solid(Color::BLACK)];
+        for prop in [AnimProperty::GradientStart, AnimProperty::GradientStopColor(0), AnimProperty::GradientStopPosition(0)] {
+            assert_eq!(base_value(n, prop), None, "{prop:?}");
+        }
+        n.fills = vec![linear_gradient()];
+        assert!(base_value(n, AnimProperty::GradientStopColor(1)).is_some());
+        assert_eq!(base_value(n, AnimProperty::GradientStopColor(2)), None, "a stop the gradient doesn't have");
+        // A track left over after the gradient went away changes nothing.
+        let tr = n.motion.ensure_track(AnimProperty::GradientStopPosition(5));
+        tr.set_key(0, AnimValue::Scalar(0.3), None);
+        let before = gradient_of(&d, id);
+        assert_eq!(gradient_of(&evaluate(&d, page, 0.0), id), before);
+        d.node_mut(id).unwrap().fills = vec![figcraft_color::Paint::solid(Color::BLACK)];
+        let out = evaluate(&d, page, 0.0);
+        assert!(matches!(out.node(id).unwrap().fills[0].kind, figcraft_color::PaintKind::Solid { .. }));
     }
 
     #[test]

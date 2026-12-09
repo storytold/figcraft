@@ -19,7 +19,7 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
         spec!(
             "motion.keyframe",
             "Keyframe",
-            "{ids?, property?, time?, value?, all?} (adds a keyframe at `time`: `property`'s value there, `value` when given, or every track the layer already animates with `all`)",
+            "{ids?, property?, time?, value?, all?} (adds a keyframe at `time`: `property`'s value there, `value` when given, or every track the layer already animates with `all`; `property` is a timeline row's name, e.g. Opacity, Fill, Stop 1 position, Stop 1 color, Gradient start, Gradient end, Gradient width, the gradient ones refused on a layer without a gradient fill)",
             true,
             keyframe_add
         ),
@@ -65,16 +65,12 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-/// The property a name picks (`Opacity`, `Position`, `Width`…), case-insensitively.
-fn property_of(name: &str) -> Option<AnimProperty> {
-    AnimProperty::ALL.iter().copied().find(|p| p.name().eq_ignore_ascii_case(name))
-}
-
+/// The property a name picks (`Opacity`, `Position`, `Stop 2 color`…), case-insensitively.
 fn prop_param(cmd: &str, p: &Value) -> Result<AnimProperty> {
     let name = req_string(cmd, p, "property")?;
-    property_of(&name).ok_or_else(|| {
-        let names: Vec<&str> = AnimProperty::ALL.iter().map(AnimProperty::name).collect();
-        bad(cmd, format!("`property` must be one of {}", names.join(", ")))
+    AnimProperty::from_name(&name).ok_or_else(|| {
+        let names: Vec<String> = AnimProperty::ALL.iter().map(|p| p.name().into_owned()).collect();
+        bad(cmd, format!("`property` must be one of {}, Stop <n> position or Stop <n> color", names.join(", ")))
     })
 }
 
@@ -105,6 +101,12 @@ fn motion_mut(doc: &mut figcraft_doc::Document, node: figcraft_doc::NodeId) -> R
     doc.node_mut(node).map(|n| &mut n.motion).ok_or(EngineError::NoNode(node))
 }
 
+/// Whether `node` has what `prop` animates: a gradient property needs the first gradient fill
+/// (and the stop); the other properties keep their earlier rules.
+fn can_take(node: &figcraft_doc::Node, prop: AnimProperty) -> bool {
+    !prop.is_gradient() || motion::base_value(node, prop).is_some()
+}
+
 fn keyframe_add(s: &mut Session, p: &Value) -> Result<Value> {
     let time = num(p, "time").unwrap_or(0.0).max(0.0) as u32;
     let value: Option<motion::AnimValue> = parse("motion.keyframe", p, "value")?;
@@ -117,6 +119,15 @@ fn keyframe_add(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("motion.keyframe", "`property` is required (or `all`, for every track the layer already animates)"));
     }
     let ids = req_targets("motion.keyframe", s, p)?;
+    // A named property a layer doesn't have (a gradient stop of a layer without a gradient fill,
+    // the third stop of a two-stop gradient) is refused before anything is written.
+    if let Some(prop) = property.filter(|p| p.is_gradient()) {
+        let doc = s.doc()?;
+        if let Some(id) = ids.iter().find(|id| doc.node(**id).is_some_and(|n| !can_take(n, prop))) {
+            let what = if doc.node(*id).is_some_and(|n| motion::first_gradient(&n.fills).is_some()) { "that stop" } else { "a gradient fill" };
+            return Err(bad("motion.keyframe", format!("layer {} has no {what} to animate `{}`", id.0, prop.name())));
+        }
+    }
     // Every value has to fit the property it keys before anything is written. A scalar written into
     // `Position` would replace a two-part key with a one-part one, and `normalize` would then drop
     // that key: the command would report an addition after deleting animation data.
@@ -125,7 +136,8 @@ fn keyframe_add(s: &mut Session, p: &Value) -> Result<Value> {
         for id in &ids {
             let props: Vec<AnimProperty> =
                 property.map_or_else(|| doc.node(*id).map(|n| n.motion.tracks.iter().map(|t| t.property).collect()).unwrap_or_default(), |p| vec![p]);
-            if let Some(prop) = props.iter().find(|prop| !prop.accepts(v)) {
+            let takes = |prop: &AnimProperty| doc.node(*id).is_some_and(|n| can_take(n, *prop));
+            if let Some(prop) = props.iter().filter(|prop| takes(prop)).find(|prop| !prop.accepts(v)) {
                 return Err(bad("motion.keyframe", format!("`value` does not fit `{}`: it takes {}", prop.name(), shape(prop.kind()))));
             }
         }
@@ -136,7 +148,9 @@ fn keyframe_add(s: &mut Session, p: &Value) -> Result<Value> {
         let props: Vec<AnimProperty> =
             property.map_or_else(|| doc.node(*id).map(|n| n.motion.tracks.iter().map(|t| t.property).collect()).unwrap_or_default(), |p| vec![p]);
         let mut keys: Vec<(AnimProperty, motion::AnimValue)> = Vec::new();
-        for prop in props {
+        // `all` keys the layer's own tracks: one left over from a gradient fill or stop the layer no
+        // longer has takes no key (a named one was refused above).
+        for prop in props.into_iter().filter(|prop| doc.node(*id).is_some_and(|n| can_take(n, *prop))) {
             let v = value.or_else(|| doc.node(*id).and_then(|n| motion::keyframed_value_at(n, prop, time as f64)));
             if let Some(v) = v {
                 keys.push((prop, v));
