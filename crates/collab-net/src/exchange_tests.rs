@@ -429,6 +429,27 @@ fn a_plugin_that_reads_the_web_goes_only_to_a_directory_that_lists_hosts() {
     assert!(matches!(sent.as_slice(), [ClientMsg::OpenPlugins(_), ClientMsg::Plugins(PluginReq::PublishWithHosts { .. })]));
 }
 
+/// A plugin that enables team libraries is published only to a directory that lists them: a server
+/// that lists hosts alone isn't sent it; a newer one's answers keep the libraries.
+#[test]
+fn a_plugin_that_enables_team_libraries_goes_only_to_a_directory_that_lists_them() {
+    let publish = || NetRequest::Plugins { server: format!("{SERVER}?key=k3y"), req: PluginReq::PublishWithTeamLibraries { bundle: vec![1] } };
+    for opening in [PluginReply::Ready { publisher: true }, PluginReply::ReadyWithHosts { publisher: true }] {
+        let (reply, sent) = background(publish(), &[directory(opening)]);
+        assert!(matches!(reply, NetReply::Plugins(Ok(PluginReply::Failed { reason })) if reason == message::NO_PLUGIN_TEAM_LIBRARIES));
+        assert!(
+            matches!(sent.as_slice(), [ClientMsg::OpenPlugins(o)] if message::plugin_reads(&o.client_version) >= message::PluginReads::TeamLibraries)
+        );
+    }
+    let lib = figcraft_collab::address::TeamLibrary { server: "ws://127.0.0.1:7878/".into(), file: Some("f1".into()) };
+    let entry = PluginEntry { id: "org.example.team".into(), team_libraries: vec![lib], ..PluginEntry::default() };
+    let answers =
+        [directory(PluginReply::ReadyWithTeamLibraries { publisher: true }), directory(PluginReply::PublishedWithTeamLibraries(entry.clone()))];
+    let (reply, sent) = background(publish(), &answers);
+    assert!(matches!(reply, NetReply::Plugins(Ok(PluginReply::Published(e))) if e == entry));
+    assert!(matches!(sent.as_slice(), [ClientMsg::OpenPlugins(_), ClientMsg::Plugins(PluginReq::PublishWithTeamLibraries { .. })]));
+}
+
 /// A file's check of its team libraries runs its requests in order, each on a connection of its
 /// own; only fetches come back, whatever a report's answer, and a bad link doesn't stop the rest.
 #[test]

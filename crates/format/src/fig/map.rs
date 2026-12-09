@@ -10,6 +10,7 @@ use serde_json::Value;
 use super::kiwi::Kv;
 
 mod board_items;
+mod empty_stickies;
 mod guides;
 mod mind_maps;
 
@@ -97,11 +98,13 @@ pub(super) fn to_rest_with(
     let unsnapped = snap_table_cells(msg, &mut mapped.json, &mut mapped.warnings);
     connector_label_pills(&mut mapped.json, max_nodes, &mut mapped.warnings);
     library_keys(msg, &mut mapped.json);
+    region_fill_styles(msg, &mut mapped.json);
     // Each network passes the importer's own checks, as the JSON's `vectorNetwork` does.
     let networks: Vec<Option<VectorNetwork>> =
         mapped.networks.into_iter().map(|n| serde_json::to_value(n?).ok().and_then(|v| crate::rest::network(&v))).collect();
     if board {
         native_board_shapes(msg, &mut mapped.json, &mut mapped.warnings);
+        empty_stickies::native_empty_stickies(msg, &mut mapped.json, &mut mapped.warnings);
         board_items::native_board_items(msg, &mut mapped.json, &mut mapped.warnings, max_nodes, &unsnapped);
         // Before the connectors: those between a node and its child give way to its branches.
         mind_maps::native_mind_maps(msg, &mut mapped.json, &mut mapped.warnings, max_nodes);
@@ -121,6 +124,83 @@ pub(super) fn to_rest_with(
     text_positions(msg, name, &options, &mut mapped.json);
     guides::ruler_guides(msg, &mut mapped.json, &mut mapped.warnings);
     (mapped.json, mapped.warnings, networks)
+}
+
+/// The shared paint style each vector region's fills come from, on the mapped region as
+/// [`crate::rest::FIG_REGION_FILL_STYLE`]: the shared mapper shows a linked region with the
+/// style's paints but keeps no link. A region names a row of its layer's `styleOverrideTable` by
+/// `styleID` in the network blob; the row links a style by `styleIdForFill`, by its guid or its
+/// library key. Only styles the mapped file defines (`styleDefinitions`, paint styles) are named;
+/// the importer links a region only where it shows that style's paints. Mapped regions are matched
+/// to the blob's by index and loops.
+fn region_fill_styles(msg: &Kv, json: &mut Value) {
+    let defined: std::collections::HashSet<String> = json
+        .get("styleDefinitions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|d| d.get("styleType").and_then(Value::as_str) == Some("FILL"))
+        .filter_map(|d| Some(d.get("id")?.as_str()?.to_string()))
+        .collect();
+    if defined.is_empty() {
+        return;
+    }
+    let records = msg.get("nodeChanges").map(Kv::list).unwrap_or_default();
+    let by_key: std::collections::HashMap<&str, String> = records
+        .iter()
+        .filter(|n| n.get("styleType").and_then(Kv::str) == Some("FILL"))
+        .filter_map(|n| Some((n.get("key").and_then(Kv::str).filter(|k| !k.is_empty())?, origin(n.get("guid")?)?)))
+        .collect();
+    let linked = |row: &Kv| -> Option<String> {
+        let link = row.get("styleIdForFill")?;
+        let id = match link.get("guid") {
+            Some(g) => origin(g)?,
+            None => by_key.get(link.get("assetRef")?.get("key").and_then(Kv::str)?)?.clone(),
+        };
+        defined.contains(&id).then_some(id)
+    };
+    let blobs = msg.get("blobs").map(Kv::list).unwrap_or_default();
+    // Per vector record: each blob region's loops and the style it links, if any.
+    type Linked = (Vec<Vec<usize>>, Option<String>);
+    let mut by_origin: std::collections::HashMap<String, Vec<Linked>> = std::collections::HashMap::new();
+    for n in records {
+        let Some(data) = n.get("vectorData") else { continue };
+        let rows: Vec<(u32, String)> = data
+            .get("styleOverrideTable")
+            .map(Kv::list)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|row| Some((row.get("styleID").and_then(Kv::f64)? as u32, linked(row)?)))
+            .collect();
+        if rows.is_empty() {
+            continue;
+        }
+        let Some(bytes) =
+            data.get("vectorNetworkBlob").and_then(Kv::f64).and_then(|i| blobs.get(i as usize)).and_then(|b| b.get("bytes")).and_then(Kv::bytes)
+        else {
+            continue;
+        };
+        let (Some(id), Some(network)) = (n.get("guid").and_then(origin), craft_fig::network::decode(bytes)) else { continue };
+        let regions =
+            network.regions.into_iter().map(|r| (r.loops, rows.iter().find(|(style, _)| *style == r.style && r.style != 0).map(|(_, s)| s.clone())));
+        by_origin.insert(id, regions.collect());
+    }
+    if by_origin.is_empty() {
+        return;
+    }
+    each_mapped_layer(json, &mut |layer| {
+        let Some(regions) = layer_origin(layer).and_then(|o| by_origin.get(o)) else { return };
+        let Some(mapped) = layer.get_mut("vectorNetwork").and_then(|n| n.get_mut("regions")).and_then(Value::as_array_mut) else { return };
+        if mapped.len() != regions.len() {
+            return;
+        }
+        for (region, (loops, style)) in mapped.iter_mut().zip(regions) {
+            let same = region.get("loops").and_then(|l| serde_json::from_value::<Vec<Vec<usize>>>(l.clone()).ok()).as_ref() == Some(loops);
+            if let (true, Some(style), Some(object)) = (same, style, region.as_object_mut()) {
+                object.insert(crate::rest::FIG_REGION_FILL_STYLE.into(), Value::from(style.as_str()));
+            }
+        }
+    });
 }
 
 /// The far padding fields of a node and the REST fields they map to, right then bottom.
@@ -1046,20 +1126,48 @@ fn native_board_shapes(msg: &Kv, json: &mut Value, warnings: &mut Vec<String>) {
         if node.get("textData").and_then(|t| t.get("characters")).and_then(Kv::str).is_some_and(|s| !s.trim().is_empty()) {
             continue;
         }
-        shapes.insert(origin, (shape, generated_empty_body(node)));
+        let empty_label = generated_blank_body(node).map(|characters| empty_label(node, &characters));
+        shapes.insert(origin, (shape, empty_label));
     }
     apply_native_board_shapes(json, &shapes);
 }
 
+/// A shape's blank label (`characters`: empty, or only spaces and line breaks) as the file styles
+/// it: its font, size and paints, centred and growing taller with its text (the shared mapper
+/// leaves a blank generated text out).
+fn empty_label(node: &Kv, characters: &str) -> Value {
+    let mut style = serde_json::json!({"textAutoResize": "HEIGHT", "textAlignHorizontal": "CENTER"});
+    let mut fills = Vec::new();
+    if let Some(record) = template_record(node, "nodeGenerationData", 1) {
+        if let Some(font) = record.get("fontName") {
+            if let Some(family) = font.get("family").and_then(Kv::str) {
+                style["fontFamily"] = serde_json::json!(family);
+            }
+            if let Some(face) = font.get("style").and_then(Kv::str) {
+                style["fontStyle"] = serde_json::json!(face);
+            }
+        }
+        if let Some(size) = record.get("fontSize").and_then(Kv::f64).filter(|s| s.is_finite() && *s > 0.0) {
+            style["fontSize"] = serde_json::json!(size);
+        }
+        fills = empty_stickies::solid_fills(record);
+    }
+    serde_json::json!({"style": style, "fills": fills, "characters": characters})
+}
+
+/// A native shape to make of a mapped layer: its kind, and its blank label when the file's label
+/// is blank (the mapped layer then has none).
+type NativeShape = (BoardShape, Option<Value>);
+
 /// Traverse only the mapped REST tree (already bounded by `max_nodes`) and adapt each source
 /// origin at most once. The origin index avoids rescanning the tree for every source record.
-fn apply_native_board_shapes(json: &mut Value, shapes: &std::collections::HashMap<String, (BoardShape, bool)>) {
-    fn visit(json: &mut Value, shapes: &std::collections::HashMap<String, (BoardShape, bool)>, visited: &mut std::collections::HashSet<String>) {
+fn apply_native_board_shapes(json: &mut Value, shapes: &std::collections::HashMap<String, NativeShape>) {
+    fn visit(json: &mut Value, shapes: &std::collections::HashMap<String, NativeShape>, visited: &mut std::collections::HashSet<String>) {
         if let Some(origin) = json.get(craft_fig::rest::FIG_SOURCE_FIELD).and_then(|s| s.get("origin")).and_then(Value::as_str).map(str::to_owned)
             && visited.insert(origin.clone())
-            && let Some((shape, empty_body)) = shapes.get(&origin).copied()
+            && let Some((shape, empty_label)) = shapes.get(&origin).cloned()
         {
-            apply_native_board_shape(json, &origin, shape, empty_body);
+            apply_native_board_shape(json, &origin, shape, empty_label);
         }
         match json {
             Value::Object(fields) => fields.values_mut().for_each(|child| visit(child, shapes, visited)),
@@ -1070,11 +1178,11 @@ fn apply_native_board_shapes(json: &mut Value, shapes: &std::collections::HashMa
     visit(json, shapes, &mut std::collections::HashSet::new());
 }
 
-fn apply_native_board_shape(rest_node: &mut Value, origin: &str, shape: BoardShape, empty_body: bool) {
+fn apply_native_board_shape(rest_node: &mut Value, origin: &str, shape: BoardShape, empty_label: Option<Value>) {
     let Some(children) = rest_node.get("children").and_then(Value::as_array) else { return };
     let has_generated_outline = !children.is_empty() && children[0]["type"] == "VECTOR";
     let has_generated_label = children.len() == 2 && children[1]["type"] == "TEXT";
-    if !has_generated_outline || !(has_generated_label || (children.len() == 1 && empty_body)) {
+    if !has_generated_outline || !(has_generated_label || (children.len() == 1 && empty_label.is_some())) {
         return;
     }
     let (Some(width), Some(height)) = (
@@ -1106,16 +1214,21 @@ fn apply_native_board_shape(rest_node: &mut Value, origin: &str, shape: BoardSha
 
     let Some(children) = rest_node.get_mut("children").and_then(Value::as_array_mut) else { return };
     if children.len() == 1 {
-        children.push(serde_json::json!({
+        let label = empty_label.unwrap_or_default();
+        let mut text = serde_json::json!({
             "id": format!("{origin};generated1"),
             "type": "TEXT",
             "name": "",
-            "characters": "",
+            "characters": label["characters"].as_str().unwrap_or_default(),
             "size": {"x": width, "y": height},
             "relativeTransform": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
-            "style": {"textAutoResize": "HEIGHT", "textAlignHorizontal": "CENTER"},
+            "style": label["style"].clone(),
             "layoutSizingHorizontal": "FILL"
-        }));
+        });
+        if label["fills"].as_array().is_some_and(|f| !f.is_empty()) {
+            text["fills"] = label["fills"].clone();
+        }
+        children.push(text);
     }
     let outline = &mut children[0];
     outline["name"] = serde_json::json!("Outline");
@@ -1367,29 +1480,70 @@ fn uncount(warnings: &mut Vec<String>, what: &str, n: usize) {
     }
 }
 
-/// The shared snapshot mapper omits a generated text child whose characters are empty. FigCraft
-/// still keeps that empty child on a native shape, matching its prior mapper behavior.
-fn generated_empty_body(node: &Kv) -> bool {
-    fn record<'a, 's>(node: &'a Kv<'s>, field: &str) -> Option<&'a Kv<'s>> {
-        node.get(field)?.get("overrides")?.list().iter().find(|record| {
-            let Some(guids) = record.get("guidPath").and_then(|path| path.get("guids")).map(Kv::list) else { return false };
-            if guids.len() != 1 {
-                return false;
-            }
-            let session = guids[0].get("sessionID").and_then(Kv::f64);
-            let local = guids[0].get("localID").and_then(Kv::f64);
-            session == Some(40_000_000.0) && local == Some(1.0)
-        })
-    }
+/// The shared snapshot mapper omits a generated text child whose characters are blank (empty, or
+/// only spaces and line breaks). FigCraft still keeps that child on a native shape or sticky, with
+/// those characters: they are returned when the body is complete and blank.
+fn generated_blank_body(node: &Kv) -> Option<String> {
     let bounds = node.get("derivedImmutableFrameData");
     let version = bounds.and_then(|v| v.get("version")).and_then(Kv::f64);
     if version != Some(1.0) {
-        return false;
+        return None;
     }
-    let Some(style) = record(node, "nodeGenerationData") else { return false };
-    let Some(_) = record(node, "derivedImmutableFrameData") else { return false };
-    style.get("textData").and_then(|v| v.get("characters")).and_then(Kv::str) == Some("")
+    let style = template_record(node, "nodeGenerationData", 1)?;
+    template_record(node, "derivedImmutableFrameData", 1)?;
+    let characters = style.get("textData")?.get("characters").and_then(Kv::str)?;
+    // At most as many characters as a text layer the export writes.
+    characters.trim().is_empty().then(|| characters.chars().take(1 << 20).collect())
 }
+
+/// The generated record of `node`'s `field` (`nodeGenerationData` or `derivedImmutableFrameData`)
+/// whose template GUID is `local` (0 the background, 1 the note or label, 2 a sticky's author).
+fn template_record<'a, 's>(node: &'a Kv<'s>, field: &str, local: u32) -> Option<&'a Kv<'s>> {
+    node.get(field)?.get("overrides")?.list().iter().find(|record| {
+        let Some(guids) = record.get("guidPath").and_then(|path| path.get("guids")).map(Kv::list) else { return false };
+        if guids.len() != 1 {
+            return false;
+        }
+        let session = guids[0].get("sessionID").and_then(Kv::f64);
+        let id = guids[0].get("localID").and_then(Kv::f64);
+        session == Some(40_000_000.0) && id == Some(f64::from(local))
+    })
+}
+
+/// FigJam's 30 `shapeWithTextType` values, each of which [`board_shape`] maps (the `.jam` export
+/// writes them back from it).
+pub(super) const SHAPE_KINDS: [&str; 30] = [
+    "SQUARE",
+    "ROUNDED_RECTANGLE",
+    "ELLIPSE",
+    "DIAMOND",
+    "TRIANGLE_UP",
+    "TRIANGLE_DOWN",
+    "PARALLELOGRAM_RIGHT",
+    "PARALLELOGRAM_LEFT",
+    "TRAPEZOID",
+    "PENTAGON",
+    "HEXAGON",
+    "OCTAGON",
+    "STAR",
+    "PLUS",
+    "ARROW_LEFT",
+    "ARROW_RIGHT",
+    "CHEVRON",
+    "SPEECH_BUBBLE",
+    "ENG_DATABASE",
+    "DOCUMENT_SINGLE",
+    "PREDEFINED_PROCESS",
+    "MANUAL_INPUT",
+    "INTERNAL_STORAGE",
+    "ENG_QUEUE",
+    "ENG_FILE",
+    "ENG_FOLDER",
+    "SHIELD",
+    "DOCUMENT_MULTIPLE",
+    "SUMMING_JUNCTION",
+    "OR",
+];
 
 /// FigJam's `shapeWithTextType` values that have a corresponding FigCraft board outline.
 pub(super) fn board_shape(kind: &str) -> Option<BoardShape> {

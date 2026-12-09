@@ -632,6 +632,7 @@ fn joins_a_real_host_and_edits_with_it() {
             file: FILE.into(),
             token: TOKEN.into(),
             view_token: None,
+            comment_token: None,
             doc: shared(),
             name: "Hana".into(),
             limits: fast_limits(),

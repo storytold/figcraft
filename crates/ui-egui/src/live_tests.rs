@@ -139,6 +139,7 @@ impl Harness {
             network: false,
             access: figcraft_engine::live::Access::Edit,
             view: None,
+            comment: None,
         };
         self.send(vec![LiveEvent::Welcome { info, peers: vec![Peer { client_id: 1, name: "Hana".into(), color: "#9747FF".into() }] }]);
     }

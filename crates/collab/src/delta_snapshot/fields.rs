@@ -264,7 +264,7 @@ fn eq_region(a: &Region, b: &Region) -> bool {
         (Some(pa), Some(pb)) => eq_f64(&pa.width, &pb.width) && eq_f64(&pa.height, &pb.height) && eq_affine(&pa.transform, &pb.transform),
         _ => false,
     };
-    a.winding == b.winding && a.loops == b.loops && fills_ok && space_ok
+    a.winding == b.winding && a.loops == b.loops && fills_ok && space_ok && a.fill_style == b.fill_style && a.bound == b.bound
 }
 
 pub(super) fn exact_vector_network_eq(a: &VectorNetwork, b: &VectorNetwork) -> bool {

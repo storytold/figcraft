@@ -5,7 +5,7 @@
 //! engine's `plugin.*`, `plugin.directory.*` and `widget.*` commands.
 
 use egui::{Align2, Context, Id, RichText, Ui};
-use figcraft_engine::plugin_directory::{PluginEntry, PluginRating, installed_version, newer_version, pending_updates};
+use figcraft_engine::plugin_directory::{PluginEntry, PluginRating, installed_version, newer_version, pending_updates, team_libraries_change};
 use figcraft_engine::plugins::{Access, InstalledPlugin, OpenPanel, Param, ParamKind, Placement};
 use serde_json::{Map, Value, json};
 
@@ -584,7 +584,9 @@ fn installed_tab(app: &FigApp, ui: &mut Ui, t: &Tokens) -> Option<Manage> {
                 ui.label(RichText::new(&p.manifest.name).font(semibold(12.0)).color(t.text));
                 widgets::label(ui, &summary(p), t.text_secondary);
                 if let Some(u) = update {
-                    let notice = if u.permissions_changed {
+                    let notice = if team_libraries_change(&p.manifest, &u.entry) {
+                        trf("Version {version} is available. It enables other team libraries.", &[("version", &u.entry.version)])
+                    } else if u.permissions_changed {
                         trf("Version {version} is available. It asks for other permissions.", &[("version", &u.entry.version)])
                     } else {
                         trf("Version {version} is available.", &[("version", &u.entry.version)])
@@ -806,7 +808,20 @@ fn entry_summary(e: &PluginEntry) -> String {
     if !e.hosts.is_empty() {
         parts.push(trf("reads from the web: {hosts}", &[("hosts", &e.hosts.join(", "))]));
     }
+    if !e.team_libraries.is_empty() {
+        let shown: Vec<String> = e.team_libraries.iter().map(team_library_text).collect();
+        parts.push(trf("can enable team libraries: {libraries}", &[("libraries", &shown.join("; "))]));
+    }
     parts.join(" · ")
+}
+
+/// A team library a directory plugin may enable, as its entry names it: "ws://host:47900/, file
+/// 7f3c9a1e", or "any library on ws://host:47900/" for a server alone.
+fn team_library_text(t: &figcraft_engine::figcraft_collab::address::TeamLibrary) -> String {
+    match &t.file {
+        Some(file) => trf("{server}, file {file}", &[("server", &t.server), ("file", file)]),
+        None => trf("any library on {server}", &[("server", &t.server)]),
+    }
 }
 
 fn access_text(access: &str) -> &'static str {
@@ -879,18 +894,43 @@ fn confirm_window(app: &mut FigApp, ctx: &Context, t: &Tokens) {
                     ui.add(egui::Label::new(RichText::new(format!("•  https://{host}")).font(regular(11.0)).color(t.text)).wrap());
                 }
             }
+            // The team libraries it may enable, approved the same way.
+            if !e.team_libraries.is_empty() {
+                ui.add_space(10.0);
+                ui.label(RichText::new(tr("It asks permission to enable team libraries from:")).font(semibold(11.0)).color(t.text));
+                for lib in &e.team_libraries {
+                    ui.add(egui::Label::new(RichText::new(format!("•  {}", team_library_text(lib))).font(regular(11.0)).color(t.text)).wrap());
+                }
+                if update && let Some(have) = app.session.prefs.plugins.iter().find(|p| p.manifest.id == e.id)
+                    && team_libraries_change(&have.manifest, &e)
+                {
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(RichText::new(tr("This version enables other team libraries than the one installed.")).font(semibold(11.0)).color(t.text))
+                            .wrap(),
+                    );
+                }
+            }
             ui.add_space(8.0);
-            widgets::label(
-                ui,
-                if e.hosts.is_empty() {
-                    tr("Plugins run in FigCraft's sandbox, without files, network or clock. Install only plugins you trust.")
-                } else {
+            if !e.hosts.is_empty() {
+                widgets::label(
+                    ui,
                     tr(
                         "FigCraft makes each request for it, without your cookies or sign-ins, and follows no redirects. What it reads can reach your document. Install only plugins you trust.",
-                    )
-                },
-                t.text_secondary,
-            );
+                    ),
+                    t.text_secondary,
+                );
+            }
+            if !e.team_libraries.is_empty() {
+                widgets::label(
+                    ui,
+                    tr("FigCraft connects to these servers for it, and the libraries' components, styles and variables can reach your document. Install only plugins you trust."),
+                    t.text_secondary,
+                );
+            }
+            if e.hosts.is_empty() && e.team_libraries.is_empty() {
+                widgets::label(ui, tr("Plugins run in FigCraft's sandbox, without files, network or clock. Install only plugins you trust."), t.text_secondary);
+            }
             ui.add_space(4.0);
             widgets::label(ui, &trf("SHA-256: {sha}…", &[("sha", &e.sha256.get(..16).unwrap_or_default())]), t.text_secondary);
             ui.add_space(12.0);
@@ -910,7 +950,15 @@ fn confirm_window(app: &mut FigApp, ctx: &Context, t: &Tokens) {
     }
     if install {
         // The window stays open (Installing…) until the download is in; an error leaves it open.
-        let params = json!({"id": e.id, "version": e.version, "sha256": e.sha256, "hosts": e.hosts, "server": server, "confirm": true});
+        let params = json!({
+            "id": e.id,
+            "version": e.version,
+            "sha256": e.sha256,
+            "hosts": e.hosts,
+            "teamLibraries": e.team_libraries,
+            "server": server,
+            "confirm": true,
+        });
         app.ui.plugins_manage.updating = app.ui.plugins_manage.confirm_update.then(|| e.id.clone());
         app.run_background(
             ctx,

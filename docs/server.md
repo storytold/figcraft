@@ -35,7 +35,9 @@ Releases also ship it ready-built for Linux (`figcraft-server-<version>-linux-x8
 - Logs go to standard output (`RUST_LOG=debug` for more). They name files, link ids and addresses,
   never keys, tokens or what files contain; what the operator watches for comes as `key=value`
   lines (`event=published file=… bytes=… ip=… by=public`, `event=refused ip=… reason=…`,
-  `event=report`, `event=expired`, `event=blocked`).
+  `event=report`, `event=expired`, `event=blocked`, and `event=unloaded file=… reason=…` when a
+  file everyone left is let go: `idle` after its minute, `room` to make room for another,
+  `too_large` at once).
 - `GET /healthz` on the same port answers `200 ok` (on any path ending in `/healthz`), for uptime
   checks; nothing else listens. `figcraft-server healthcheck` asks the server on the `listen`
   address for it and exits 0 when it answers, for a container's health check where there is no
@@ -485,6 +487,11 @@ file is used, and when the server stops).
   a leftover, its edits the snapshot lacks are recovered the same way and the damage is reported.
 - **A file everyone left stays loaded for a minute** (at most 16 such files, 256 MiB together),
   its log already synced: someone joining in that time gets it without anything being read again.
+  The 256 MiB count the files' size on disk; loaded, a file takes several times that in memory (a
+  64 MiB file of tens of thousands of layers, several hundred MB). When the minute is up it is let
+  go whether or not anyone connects, and the log says so (`event=unloaded`); how soon the process
+  hands that memory back to the system is up to its memory allocator (see
+  [Deploy on a Linux server](#deploy-on-a-linux-server)).
 - **Damage is skipped and reported, never deleted.** At startup a folder whose description, links
   or snapshot can't be read is left out and logged; a log that ends in a cut-short or damaged
   record loses only that end (logged when the file opens). Leftover temporary files are removed.
@@ -645,6 +652,7 @@ are larger.
 | Message size | A file's size and 1 MiB (`max_file_mb`, 16 by default when open, or `max_plugin_mb` if larger): checked as the message is read, before anything is decoded; 64 KiB on a connection that only browses plugins (a client sending more is disconnected with the limit as the reason; the app keeps its own copy). On a private server, the larger of that and the core's 64 MiB |
 | A file as it grows | Every batch is checked first (*always*): past `max_file_mb`, past its publisher's `max_mb_per_ip` or past `max_total_mb`, it is refused with the reason and the app rolls it back. A long log is compacted to make room at most once a minute per file (a compaction rewrites the whole file). A file's snapshot also holds the recent batches kept for reconnecting clients, at most `max_log_mb` and a quarter of `max_file_mb` |
 | Recent batches in memory | A quarter of `max_file_mb` (256 KiB at least) per open file; older ones are dropped (a client that missed them catches up with the whole file) |
+| Files everyone left | Kept loaded a minute, at most 16 of them and 256 MiB of them on disk together (the ones left longest go first; a larger file isn't kept), then let go, whether or not anyone connects (*always*) |
 | Bytes queued for slow clients | The largest message and 1 MiB per connection, 32 MiB per block of addresses, 256 MiB for everyone. A message sent to many people counts once for everyone and once per block (twenty colleagues behind one office address cost their block one copy of a broadcast), and welcomes (bounded by the file's size) don't count against blocks, so a whole office can join a file at once. A client that doesn't read its answers is dropped; when everyone's budget runs out, the connection holding the most is dropped |
 | Bytes being read | Messages not yet whole: the largest message and 1 MiB per block, 192 MiB for everyone; past everyone's budget the readers holding the most are cut off until it fits (their bytes count as free at once), and a reader is refused only when it is the biggest |
 | Bytes waiting for the server | 128 MiB of read messages not handled yet: past it a connection is dropped as busy |
@@ -800,6 +808,17 @@ sudo cp figcraft-server.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now figcraft-server
 systemctl status figcraft-server        # logs: journalctl -u figcraft-server
+```
+
+On a small machine with large files (tens of MiB each), the memory allocator matters: with the
+system's (glibc) allocator, memory the server has let go of can stay with the process long after a
+file is unloaded. jemalloc hands it back within seconds and uses less while files are open. To use
+it, install it (`sudo apt install -y libjemalloc2`) and add to the unit's `[Service]` section
+(`sudo systemctl edit figcraft-server`):
+
+```ini
+Environment=LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2
+Environment=MALLOC_CONF=background_thread:true,dirty_decay_ms:2000,muzzy_decay_ms:0
 ```
 
 **4. TLS in front of it.** Point the DNS name's A (and AAAA) record at the server first, then set

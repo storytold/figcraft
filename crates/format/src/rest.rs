@@ -72,6 +72,9 @@ pub const MAX_NODES: usize = 200_000;
 const MAX_DEPTH: usize = 256;
 /// The `.fig` mapping's private handoffs, read only by the `.fig` import ([`import_with_networks`]).
 pub(crate) use craft_fig::rest::{FIG_CAPPED_MAINS_FIELD, FIG_LIBRARY_CONTEXTS_FIELD, FIG_SOURCE_FIELD};
+/// The `.fig` mapping's handoff naming the shared paint style a vector region's fills come from
+/// (an id of `styleDefinitions`), next to the region's `_figRegionFills`.
+pub(crate) const FIG_REGION_FILL_STYLE: &str = "_figRegionFillStyle";
 /// Longest SVG path string read from one geometry entry.
 const MAX_PATH_BYTES: usize = 4 << 20;
 /// Most path elements in one vector.
@@ -965,6 +968,16 @@ impl<'a> Ctx<'a> {
                         if region.fills.as_ref().is_some_and(|parsed| parsed.len() < before) {
                             self.warn("invalid vector region paints were skipped");
                         }
+                        // A shared paint style the region shows stays linked; its own paints are
+                        // what it shows when the style isn't there. Variables bound to the style's
+                        // paints are the style's, so only an unlinked region keeps its own.
+                        region.fill_style = source.get(FIG_REGION_FILL_STYLE).and_then(Value::as_str).map(clip_str).and_then(|sid| {
+                            let shows = |st: &Style| matches!(&st.kind, StyleKind::Paint { paints } if Some(paints) == region.fills.as_ref());
+                            self.doc.style(sid).filter(|st| shows(st)).map(|st| st.id.clone())
+                        });
+                        if region.fill_style.is_none() {
+                            self.region_bindings(region, list);
+                        }
                     }
                 }
                 network
@@ -1786,6 +1799,7 @@ pub(crate) fn network(v: &Value) -> Option<VectorNetwork> {
     for r in &mut net.regions {
         r.fills = None;
         r.paint_space = None;
+        r.unlink();
     }
     for p in &mut net.vertices {
         p.radius = p.radius.clamp(0.0, MAX_SIZE);
