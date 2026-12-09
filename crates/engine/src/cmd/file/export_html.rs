@@ -92,7 +92,9 @@ const NAV_SCRIPT: &str = concat!(
     // Back is the only `javascript:` link.
     "document.addEventListener('click',e=>{const a=e.target.closest('a');if(!a||a.target)return;const d=a.dataset;if(d.run||d.downRun||d.upRun){e.preventDefault();press(d,e);return}",
     "const back=a.href.startsWith('javascript:');if(back||a.matches('[href^=\"#s\"]')){e.preventDefault();go(back?'back':a.hash,0,a.dataset)}});",
-    "const unhover=left=>{if(h){const a=h.a;if(h.v)rs(h.v);if(h.s){h.s.classList.remove('hov');b.classList.remove('h')}h=null;inside=[];",
+    // Only the pointer leaving puts a hover's variables back: a screen change ends the hover and
+    // keeps them, as the player does.
+    "const unhover=left=>{if(h){const a=h.a;if(h.v&&left)rs(h.v);if(h.s){h.s.classList.remove('hov');b.classList.remove('h')}h=null;inside=[];",
     "return left&&act(a,'leave')}};",
     // A hotspot counts only where it shows: inside the box its screen scrolls in, if it has one.
     "const clip=(r,v)=>({left:Math.max(r.left,v.left),top:Math.max(r.top,v.top),right:Math.min(r.right,v.right),bottom:Math.min(r.bottom,v.bottom)});",

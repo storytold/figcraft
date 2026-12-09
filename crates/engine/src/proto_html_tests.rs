@@ -1321,13 +1321,22 @@ fn a_hover_that_only_sets_variables_keeps_them_until_the_pointer_leaves() {
     );
     let branch = s.doc().unwrap().node(go).unwrap().interactions[0].actions.clone();
     ex(&mut s, "proto.interaction.add", json!({"id": hold, "actions": branch}));
+    // On the screen the click goes to, a layer that goes to Off only while `open` holds.
+    let frames = s.doc().unwrap().top_frames(s.page().unwrap());
+    let check = idv(&ex(&mut s, "shape.rectangle", json!({"x": 50, "y": 50, "width": 20, "height": 20, "parent": frames[1], "name": "Check"})));
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": check, "action": {"type": "conditional", "blocks": [{"expression": "open", "actions": [{"type": "navigate", "dest": frames[2]}]}]}}),
+    );
     let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
-    let scenario = "point('s0', 'Hold'); tap('s0', 'Hold'); step(10, 'hovering'); tap('s1', 'Back'); advance(20); point(); \
-                    point('s0', 'Hold'); point(); tap('s0', 'Hold'); step(30, 'left');";
+    let scenario = "point('s0', 'Hold'); point(); tap('s0', 'Hold'); step(10, 'left'); tap('s2', 'Back'); advance(20); \
+                    point('s0', 'Hold'); tap('s0', 'Hold'); step(30, 'hovering'); tap('s1', 'Check'); step(40, 'kept');";
     let Some(r) = play(&html, scenario) else { return };
+    assert_eq!(r["left"]["hash"], "#s2", "leaving put the value back: {r}");
     assert_eq!(r["hovering"]["hash"], "#s1", "the click while hovering reads the hover's value: {r}");
     assert_eq!(r["hovering"]["hover"], Value::Null, "the hover shows no screen: {r}");
-    assert_eq!(r["left"]["hash"], "#s2", "leaving put the value back: {r}");
+    assert_eq!(r["kept"]["hash"], "#s2", "the screen change ended the hover and kept its value, as in the presenter: {r}");
 }
 
 #[test]
