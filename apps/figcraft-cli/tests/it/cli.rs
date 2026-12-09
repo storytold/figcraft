@@ -209,6 +209,115 @@ fn plugin_keygen_makes_a_key_that_publish_signs_with() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// A plugin directory on the real network hub that checks and keeps what is published to it, as
+/// a figcraft-server does (its own tests cover the server; this one covers the CLI's side).
+#[derive(Clone, Default)]
+struct Directory(std::sync::Arc<std::sync::Mutex<Vec<figcraft_engine::figcraft_collab::message::PluginEntry>>>);
+
+impl figcraft_collab_net::hub::Backend for Directory {
+    fn admit(&mut self, _: &str, _: &str) -> Result<figcraft_collab_net::hub::Admission, String> {
+        Err("no files here".into())
+    }
+    fn open(&mut self, _: &str) -> Result<figcraft_engine::figcraft_collab::Server, String> {
+        Err("no files here".into())
+    }
+    fn manage(&mut self, key: &str) -> Result<(), String> {
+        if key == "k3y" { Ok(()) } else { Err("wrong server key".into()) }
+    }
+    fn closing(&self) -> figcraft_collab_net::hub::Closing {
+        figcraft_collab_net::hub::Closing::Ended
+    }
+    fn plugins(
+        &mut self,
+        _: std::net::IpAddr,
+        publisher: bool,
+        req: figcraft_engine::figcraft_collab::message::PluginReq,
+    ) -> figcraft_engine::figcraft_collab::message::PluginReply {
+        use figcraft_engine::figcraft_collab::message::{PluginEntry, PluginReply, PluginReq};
+        use figcraft_plugin::bundle::{Bundle, sha256_hex};
+        let failed = |reason: String| PluginReply::Failed { reason };
+        let (bundle, signed) = match req {
+            PluginReq::Publish { bundle } | PluginReq::PublishWithHosts { bundle } if publisher => (bundle, None),
+            PluginReq::PublishSigned { bundle, publisher: key, signature } if publisher => (bundle, Some((key, signature))),
+            _ => return failed("only publishing here".into()),
+        };
+        let sha = sha256_hex(&bundle);
+        let m = match Bundle::decode(&bundle, usize::MAX).and_then(|b| b.check()) {
+            Ok(m) => m,
+            Err(e) => return failed(e),
+        };
+        if let Some((key, signature)) = &signed
+            && let Err(e) = figcraft_plugin::signing::verify(key, &sha, signature)
+        {
+            return failed(e);
+        }
+        let (publisher, signature) = signed.unwrap_or_default();
+        let e = PluginEntry {
+            id: m.id,
+            name: m.name,
+            version: m.version,
+            bytes: bundle.len() as u64,
+            sha256: sha,
+            publisher,
+            signature,
+            ..PluginEntry::default()
+        };
+        self.0.lock().unwrap().push(e.clone());
+        PluginReply::Published(e)
+    }
+}
+
+/// `plugin publish` sends a plugin unsigned, or signed with a key `plugin keygen` made, and says
+/// which: the directory gets the publisher key and a signature over the bundle it was sent.
+#[test]
+fn plugin_publish_sends_unsigned_and_signed_bundles() {
+    use figcraft_plugin::signing::{PublisherKey, fingerprint, verify};
+    let d = tmp("publish-signed");
+    let dir = Directory::default();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut hosting = figcraft_collab_net::hub::Hosting::serve(listener, dir.clone(), figcraft_collab_net::NetLimits::default()).unwrap();
+    let server = format!("ws://{}/", hosting.addr());
+    let wasm =
+        wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "figcraft_run") (param i32) (result i32) i32.const 0))"#).unwrap();
+    let folder = |version: &str| {
+        let plugin = d.join(format!("tiny-{version}"));
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(plugin.join("tiny.wasm"), &wasm).unwrap();
+        let manifest = format!(
+            r#"{{"id": "org.example.tiny", "name": "Tiny", "version": "{version}", "main": "tiny.wasm", "permissions": {{"access": "read"}}}}"#
+        );
+        std::fs::write(plugin.join("figcraft-plugin.json"), manifest).unwrap();
+        plugin
+    };
+    // Without a key: as before, and it says so.
+    let out = bin().args(["plugin", "publish"]).arg(folder("1.0.0")).args(["--server", &server]).env("FIGCRAFT_SERVER_KEY", "k3y").output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(stdout.contains("Published Tiny 1.0.0") && stdout.contains("unsigned"), "{stdout}");
+    assert!(dir.0.lock().unwrap()[0].publisher.is_empty());
+    // With a key made by keygen.
+    let key_file = d.join("me.key");
+    let _ = std::fs::remove_file(&key_file);
+    assert!(bin().args(["plugin", "keygen"]).arg(&key_file).output().unwrap().status.success());
+    let key = PublisherKey::from_file(&std::fs::read_to_string(&key_file).unwrap()).unwrap();
+    let out = bin()
+        .args(["plugin", "publish"])
+        .arg(folder("1.1.0"))
+        .args(["--server", &server, "--sign-key"])
+        .arg(&key_file)
+        .env("FIGCRAFT_SERVER_KEY", "k3y")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(stdout.contains(&format!("signed by publisher key {}", fingerprint(&key.public_hex()))), "{stdout}");
+    let kept = dir.0.lock().unwrap()[1].clone();
+    assert_eq!((kept.version.as_str(), kept.publisher.as_str()), ("1.1.0", key.public_hex().as_str()));
+    assert!(verify(&kept.publisher, &kept.sha256, &kept.signature).is_ok(), "a signature over the bundle sent");
+    hosting.stop();
+    let _ = std::fs::remove_dir_all(d);
+}
+
 #[test]
 fn run_export_info_convert() {
     let d = tmp("run");

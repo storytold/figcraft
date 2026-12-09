@@ -459,7 +459,8 @@ pub(crate) fn check_updates(app: &mut FigApp, ctx: &Context) {
 /// permissions turn out to differ, and the next try asks first.
 fn update(app: &mut FigApp, ctx: &Context, id: &str) {
     let Some(u) = pending_updates(&app.session).find(|u| u.entry.id == id).cloned() else { return };
-    if u.refused.is_some() {
+    // Against the plugin installed now (it may have been removed or reinstalled since the check).
+    if install_refusal(&app.session, &u.entry).is_some() {
         return;
     }
     if u.permissions_changed {
@@ -558,6 +559,9 @@ fn installed_tab(app: &FigApp, ui: &mut Ui, t: &Tokens) -> Option<Manage> {
             ui.add_space(8.0);
         }
         let update = pending_updates(&app.session).find(|u| u.entry.id == p.manifest.id);
+        // Whether it may replace the version installed now, not when the check ran: removing and
+        // reinstalling the plugin can change its publisher key in between.
+        let refused = update.is_some_and(|u| install_refusal(&app.session, &u.entry).is_some());
         ui.horizontal(|ui| {
             let (tile, _) = ui.allocate_exact_size(egui::Vec2::splat(TILE), egui::Sense::hover());
             plugin_tile(ui, t, &app.session, &p.manifest, tile);
@@ -566,7 +570,7 @@ fn installed_tab(app: &FigApp, ui: &mut Ui, t: &Tokens) -> Option<Manage> {
                 ui.label(RichText::new(&p.manifest.name).font(semibold(12.0)).color(t.text));
                 widgets::label(ui, &summary(p), t.text_secondary);
                 if let Some(u) = update {
-                    let notice = if u.refused.is_some() {
+                    let notice = if refused {
                         publisher_notice(&app.session, &u.entry)
                     } else if u.permissions_changed {
                         trf("Version {version} is available. It asks for other permissions.", &[("version", &u.entry.version)])
@@ -580,7 +584,7 @@ fn installed_tab(app: &FigApp, ui: &mut Ui, t: &Tokens) -> Option<Manage> {
                 if widgets::button(ui, tr("Remove"), false, true).clicked() {
                     asked = Some(Manage::Remove(p.manifest.id.clone()));
                 }
-                if update.is_some_and(|u| u.refused.is_none()) && widgets::button(ui, tr("Update"), true, !installing).clicked() {
+                if update.is_some() && !refused && widgets::button(ui, tr("Update"), true, !installing).clicked() {
                     asked = Some(Manage::Update(p.manifest.id.clone()));
                 }
             });

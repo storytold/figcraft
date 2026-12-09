@@ -732,7 +732,8 @@ import what you need from `figcraft`.
 ## Not yet
 
 - Distribution: directories live on your own `figcraft-server`; there is no public catalogue,
-  no publisher accounts or signatures (the server's key is the publisher), no ratings, reviews or
+  no publisher accounts (the server's key decides who may publish; a publisher's own key only
+  [signs](#signing-plugins) their plugins, with nothing tying it to a name), no ratings, reviews or
   install counts, and an update is offered in Manage plugins, never installed without you. The browser build
   keeps what it installs only as long as the page.
 - Plugins written for other apps (JavaScript plugins) don't run.

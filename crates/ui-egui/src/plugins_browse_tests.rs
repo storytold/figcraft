@@ -479,4 +479,10 @@ fn an_update_from_another_publisher_is_refused_with_a_message() {
     assert!(shows(&mut u, &fingerprint(&key)), "naming the installed version's key");
     assert!(named(&mut u, "Update").is_empty(), "and offers no Update");
     assert_eq!(u.app.session.prefs.plugins[0].manifest.version, "1.0.0");
+    // The installed version changes publisher since the check (as when it is removed and installed
+    // again unsigned): the row follows what is installed now, without waiting for the next check.
+    u.app.session.prefs.plugins[0].publisher = None;
+    u.frame(vec![]);
+    assert!(!shows(&mut u, "isn't signed"), "the old refusal is gone");
+    assert!(shows(&mut u, "Version 2.0.0 is available.") && !named(&mut u, "Update").is_empty(), "and Update is offered");
 }
