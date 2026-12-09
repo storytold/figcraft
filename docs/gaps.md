@@ -46,6 +46,7 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 | 30 | Shaders written as code, animated and following the pointer (M4) | Feature | 6–12 | [target-app-parity](target-app-parity.md) |
 | 31 | Design-language documents on the canvas (M3) | Feature | 4–8 | [components-parity](components-parity.md) |
 | 32 | Live code on the canvas (M6, **owner decision**) | Feature | 20–40 | [dev-mode-parity](dev-mode-parity.md) |
+| 33 | Timeline audio and text animated by character, word or line (M5) | Feature | 5–10 | [prototyping-parity](prototyping-parity.md) |
 
 ## Entries
 
@@ -709,7 +710,12 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   dedicated flow, rename layers from their content in one step, image tools (remove background,
   boost resolution, erase an object, expand an image, generate one), visual search of files and
   libraries by a sketch or image, and generating a working prototype from a prompt (out of scope
-  as a separate product).
+  as a separate product). From the releases of June to December 2026 also: several image options
+  from one prompt and several image edits running at once, selecting an object in an image to
+  isolate or erase it, plugins and shaders generated from a description, editable vectors and icons
+  generated with strokes, the assistant in the handoff mode (comparing versions, code snippets,
+  downloading assets in bulk), and videos attached to a request (the in-app agent takes images
+  only).
 - **Estimate:** 30–60 h with openly licensed local models. **Owner decision needed.**
 
 ### 20. Mobile apps
@@ -897,10 +903,29 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   an edit to its source redraws it, and it turns back into layers.
 - **Estimate:** 20–40 h after the decision. M6.
 
+### 33. Timeline audio and text animation
+- **Missing:** the Motion timeline keys position, scale, rotation, size and opacity, and leaves
+  text properties out. The reference tool's timeline (30 September 2026) also takes audio tracks,
+  trimmed and moved against the keyframes and exported with the video, and animates a text layer
+  by character, word or line while the text stays editable.
+- **Build:** in `figcraft_doc::anim::motion`, an audio track per page (the file kept as is, with
+  start, trim in and out, and volume) and a text clip whose unit is character, word or line, with
+  a stagger and the existing clip kinds (slide, fade, scale, rotate) applied to each unit; edited
+  through new `motion.*` commands; the units taken from the text engine's laid-out glyph clusters
+  in `crates/text`, so editing the text keeps the animation; audio decoded through craft-libs'
+  `craft-media` and played with the timeline preview where the desktop build has sound.
+- **Done when:** a text clip by word moves each word in turn, by the stagger, in the timeline
+  preview; the text can still be edited and the animation follows the new words; an audio file
+  dropped on the timeline shows as a track, can be trimmed and moved, and plays with the preview
+  on the desktop; a build or platform without sound shows the track and says it is silent there.
+- **Estimate:** 5–10 h. M5; audio export waits on the timeline's export (tracked in
+  [prototyping-parity](prototyping-parity.md)).
+
 ## Revision history
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-10 | minor | Gap 33 (timeline audio and text animation, from the 30 September 2026 release); gap 19 lists the AI releases of June to December 2026. Numbers unchanged. |
 | 2026-12-10 | minor | Gaps 29–32 added from the reference tool's public release notes of 23 June to 4 December 2026: 3D rotation of layers, shaders written as code, design-language documents and live code on the canvas (owner decision). Numbers unchanged. |
 | 2026-12-09 | minor | Gaps 25–28 added from a review of the reference tool's current features against the code: checking designs against the design system, UIKit and Android view code, embeds, and passwords and expiry on share links (replacing a missing font, `font.replace`, and choosing which nested instances expose their properties, `component.exposeInstance`, were checked and already exist). Gap 19 brought up to date with the in-app agent. Numbers unchanged. |
 | 2026-12-07 | minor | Gap 24: straight board connectors take bend points of your own (added by dragging a run's middle, dragged, double-clicked away; `board.reshape`, `board.removeBend`), kept as either end moves. Estimate unchanged. Test: `board_bend_tests` |
