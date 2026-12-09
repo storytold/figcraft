@@ -695,7 +695,7 @@ let now = 0, seq = 0, timers = [];
 const setTimeout = (f, d) => { d = +d; if (!(d <= 2147483647)) d = 1; const id = ++seq; timers.push({ id, at: now + Math.max(d, 0), f }); return id; };
 const clearTimeout = id => { timers = timers.filter(x => x.id !== id); };
 const advance = to => { for (;;) { timers.sort((a, b) => a.at - b.at || a.id - b.id); const n = timers[0]; if (!n || n.at > to) break; timers.shift(); now = n.at; n.f(); } now = to; };
-const hashListeners = [], clicks = [], moves = [], downs = [], ups = [], visits = [], opened = [], played = [];
+const hashListeners = [], clicks = [], moves = [], downs = [], ups = [], touchmoves = [], visits = [], opened = [], played = [];
 let entries = [{ hash: '', state: null }], idx = 0;
 const hashchange = () => setTimeout(() => hashListeners.forEach(f => f()), 0);
 const location = {
@@ -735,9 +735,10 @@ for (const m of html.matchAll(/<section id="(s\d+)" class="([^"]*)"(?: data-g="(
       text: am[2], label: at['aria-label'], href: href.startsWith('#') ? 'file:///p.html' + href : href, hash: href.startsWith('#') ? href : '',
       target: at.target || '', hidden: 'hidden' in at, className: '', dataset,
       matches: sel => sel === '[href^="#s"]' && href.startsWith('#s'), closest: () => a,
-      click() {
+      // `trusted`: the viewer's click (`tap`), not one the page's script makes.
+      click(trusted) {
         let prevented = false;
-        clicks.forEach(l => l({ target: a, preventDefault() { prevented = true; } }));
+        clicks.forEach(l => l({ target: a, isTrusted: !!trusted, preventDefault() { prevented = true; } }));
         if (prevented) return;
         if (href.startsWith('javascript:')) new Function('history', href.slice(11))(history);
         else if (href.startsWith('#')) location.hash = href;
@@ -751,7 +752,7 @@ for (const m of html.matchAll(/<section id="(s\d+)" class="([^"]*)"(?: data-g="(
 }
 const all = () => sections.flatMap(s => s.anchors);
 const document = {
-  addEventListener: (k, f) => { if (k === 'click') clicks.push(f); else if (k === 'pointermove') moves.push(f); else if (k === 'pointerdown') downs.push(f); else if (k === 'pointerup') ups.push(f); },
+  addEventListener: (k, f) => { if (k === 'click') clicks.push(f); else if (k === 'pointermove') moves.push(f); else if (k === 'pointerdown') downs.push(f); else if (k === 'pointerup') ups.push(f); else if (k === 'touchmove') touchmoves.push(f); },
   documentElement: { addEventListener() {} },
   getElementById: id => sections.find(s => s.id === id) || null,
   querySelector: sel =>
@@ -763,7 +764,7 @@ const document = {
 };
 const open = u => { opened.push(u); return null; };
 const performance = { now: () => now };
-const pageListeners = { pagehide: [], pageshow: [] };
+const pageListeners = { pagehide: [], pageshow: [], blur: [] };
 const addEventListener = (k, f) => { if (k === 'hashchange') hashListeners.push(f); else if (pageListeners[k]) pageListeners[k].push(f); };
 const a = html.indexOf('<script>') + 8;
 // Unless the test asks for motion, the viewer asks for reduced motion and no transition plays.
@@ -774,14 +775,16 @@ new Function('document', 'location', 'history', 'performance', 'setTimeout', 'cl
 const out = {};
 const snap = k => { out[k] = { hash: location.hash, hover: (sections.find(s => s.classList.contains('hov')) || {}).id ?? null, visits: visits.slice(), played: played.slice(), opened: opened.slice(), shown: all().filter(a => !a.hidden && a.className === 'late').map(a => a.text) }; };
 const step = (to, k) => { advance(to); snap(k); };
-const tap = (id, label) => { sections.find(s => s.id === id).anchors.find(a => a.label === label).click(); };
+const tap = (id, label) => { sections.find(s => s.id === id).anchors.find(a => a.label === label).click(true); };
 // The mouse button goes down on a layer, and comes up on one (or outside any link without `id`);
 // `mclick` is a mouse click: down and up on the layer, then the click with its count.
 const anchor = (id, label) => (id ? sections.find(s => s.id === id).anchors.find(a => a.label === label) : { closest: () => null });
 const press = (id, label) => downs.forEach(f => f({ button: 0, pointerType: 'mouse', target: anchor(id, label) }));
 const release = (id, label) => ups.forEach(f => f({ button: 0, pointerType: 'mouse', target: anchor(id, label) }));
 // A press with a pointer (`'mouse'`, `'touch'`, `'pen'`) at the middle of a layer's hotspot,
-// `drag(dx, dy)` moves it that far from where it went down, and `lift()` ends it.
+// `drag(dx, dy)` moves it that far from where it went down (a mouse with its button down, unless
+// `buttons` is 0), and `lift()` ends it. `touch(dx, dy)` moves a finger that far and says whether
+// the page kept it from scrolling; `blur()` takes the focus from the window.
 let pid = 0, at0 = [0, 0];
 const hold = (id, label, pointerType = 'mouse') => {
   const r = anchor(id, label).getBoundingClientRect();
@@ -789,7 +792,14 @@ const hold = (id, label, pointerType = 'mouse') => {
   pid++;
   downs.forEach(f => f({ button: 0, pointerType, pointerId: pid, clientX: at0[0], clientY: at0[1], target: anchor(id, label) }));
 };
-const drag = (dx, dy, pointerType = 'mouse') => moves.forEach(f => f({ pointerType, pointerId: pid, clientX: at0[0] + dx, clientY: at0[1] + dy }));
+const drag = (dx, dy, pointerType = 'mouse', buttons = 1) =>
+  moves.forEach(f => f({ pointerType, pointerId: pid, buttons, clientX: at0[0] + dx, clientY: at0[1] + dy }));
+const touch = (dx, dy) => {
+  let kept = false;
+  touchmoves.forEach(f => f({ touches: [{ clientX: at0[0] + dx, clientY: at0[1] + dy }], preventDefault() { kept = true; } }));
+  return kept;
+};
+const blur = () => pageListeners.blur.forEach(f => f());
 const lift = (pointerType = 'mouse') => ups.forEach(f => f({ button: 0, pointerType, pointerId: pid, target: { closest: () => null } }));
 const mclick = (id, label) => { press(id, label); release(id, label); const a = anchor(id, label); clicks.forEach(l => l({ target: a, detail: 1, preventDefault() {} })); };
 // The mouse moves to the middle of a layer's hotspot, or out of the window without `id`.
@@ -1504,6 +1514,43 @@ fn on_drag_and_while_pressing_become_handlers_of_the_page_script() {
     assert_eq!(r["touchReleased"]["hover"], Value::Null, "{r}");
     assert_eq!(r["web"]["opened"], json!(["https://example.com/drag"]), "a drag opens its web link: {r}");
     assert_eq!(r["click"]["hash"], "#s2", "a press without a move is still a click: {r}");
+}
+
+#[test]
+fn interrupted_presses_end_and_drags_keep_delays_and_scrolling_the_other_way() {
+    let mut s = Session::new();
+    let home = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100, "name": "Home"})));
+    let next = idv(&ex(&mut s, "frame.create", json!({"x": 200, "y": 0, "width": 100, "height": 100, "name": "Next"})));
+    let peek = idv(&ex(&mut s, "frame.create", json!({"x": 400, "y": 0, "width": 100, "height": 100, "name": "Peek"})));
+    // Home scrolls down through content three times its height.
+    ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 300, "parent": home}));
+    ex(&mut s, "node.set", json!({"ids": [home], "props": {"overflow": "vertical"}}));
+    let layer = |s: &mut Session, x: i64, name: &str| {
+        idv(&ex(s, "shape.rectangle", json!({"x": x, "y": 10, "width": 40, "height": 40, "parent": home, "name": name})))
+    };
+    let (hold, swipe) = (layer(&mut s, 0, "Hold"), layer(&mut s, 50, "Swipe"));
+    ex(&mut s, "proto.interaction.add", json!({"id": hold, "trigger": {"type": "onPress"}, "dest": peek}));
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": swipe, "trigger": {"type": "onDrag"}, "dest": next, "transition": {"type": "push", "direction": "left"}}),
+    );
+    ex(&mut s, "proto.interaction.add", json!({"id": home, "trigger": {"type": "afterDelay", "ms": 1000}, "dest": next}));
+    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+    assert!(screen(&html, 0).contains("<div class=\"v m\""), "Home scrolls: {}", screen(&html, 0));
+
+    let scenario = "hold('s0', 'Hold'); step(10, 'held'); drag(1, 1, 'mouse', 0); step(20, 'releasedOutside'); \
+                    hold('s0', 'Hold'); step(30, 'heldAgain'); blur(); step(40, 'blurred'); \
+                    hold('s0', 'Swipe', 'touch'); out.scrollDown = touch(2, 20); out.swipeLeft = touch(-20, 2); lift('touch'); \
+                    hold('s0', 'Swipe'); drag(0, 30); step(1000, 'delayDuringDrag'); lift();";
+    let Some(r) = play(&html, scenario) else { return };
+    assert_eq!(r["held"]["hover"], "s2", "{r}");
+    assert_eq!(r["releasedOutside"]["hover"], Value::Null, "a mouse back with its button up ended the press: {r}");
+    assert_eq!(r["heldAgain"]["hover"], "s2", "{r}");
+    assert_eq!(r["blurred"]["hover"], Value::Null, "the window losing the focus ended the press: {r}");
+    assert_eq!(r["scrollDown"], false, "a finger moving down on a swipe-left layer still scrolls: {r}");
+    assert_eq!(r["swipeLeft"], true, "moving left it drags, without scrolling: {r}");
+    assert_eq!(r["delayDuringDrag"]["hash"], "#s1", "a delay running out during a drag still follows its link: {r}");
 }
 
 #[test]

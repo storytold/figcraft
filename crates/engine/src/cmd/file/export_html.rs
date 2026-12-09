@@ -93,8 +93,9 @@ const NAV_SCRIPT: &str = concat!(
     "else{const w=nt&&open(t,'_blank');if(w)w.opener=null;else location.href=t}return 1};",
     "const act=(a,k)=>{const d=a.dataset;return d[k+'Run']?run(+d[k+'Run']):d[k]&&go(d[k],k+'Blank'in d,{t:d[k+'T'],r:d[k+'R'],g:d[k+'G']})};",
     // Back is the only `javascript:` link.
-    // A press that moved, or that showed a screen while it lasted, is no click (`nc`).
-    "document.addEventListener('click',e=>{if(nc){nc=0;e.preventDefault();return}const a=e.target.closest('a');if(!a||a.target)return;const d=a.dataset;if(d.run||d.downRun||d.upRun){e.preventDefault();press(d,e);return}",
+    // A press that moved, or that showed a screen while it lasted, is no click (`nc`): only the
+    // viewer's own click is dropped, never one the script makes (a delay's link).
+    "document.addEventListener('click',e=>{if(nc&&e.isTrusted){nc=0;e.preventDefault();return}const a=e.target.closest('a');if(!a||a.target)return;const d=a.dataset;if(d.run||d.downRun||d.upRun){e.preventDefault();press(d,e);return}",
     "const back=a.href.startsWith('javascript:');if(back||a.matches('[href^=\"#s\"]')){e.preventDefault();go(back?'back':a.hash,0,a.dataset)}});",
     // Only the pointer leaving puts a hover's variables back: a screen change ends the hover and
     // keeps them, as the player does.
@@ -133,19 +134,23 @@ const NAV_SCRIPT: &str = concat!(
     // down; none: any way) follows its `data-drag` link, as the player's on drag does. The
     // top-most while pressing hotspot under it shows its `data-press` screen as a hover screen
     // (`p`), whatever the pointer does, until the press ends; then the screen it came from shows
-    // again with the variables as they were. A finger on an on drag hotspot doesn't scroll the
-    // page, and a link or image under the press isn't dragged out of it.
+    // again with the variables as they were. A press also ends when the window loses the focus,
+    // or when the mouse comes back with its button already up (released outside the window).
+    // A finger on an on drag hotspot doesn't scroll the page the way a drag there goes (another
+    // way it still scrolls, and the press ends with it), and a link or image under the press
+    // isn't dragged out of it.
     "let pt=null,nc=0;const way=(w,x,y)=>!w||(w==='l'?x<0&&-x>=Math.abs(y):w==='r'?x>0&&x>=Math.abs(y):w==='t'?y<0&&-y>=Math.abs(x):y>0&&y>=Math.abs(x));",
-    "document.addEventListener('pointerdown',e=>{if(e.button||pt&&pt.id!==e.pointerId)return;nc=0;const hs=end?[]:at(e.clientX,e.clientY);",
+    "document.addEventListener('pointerdown',e=>{if(e.button)return;if(pt){if(pt.id!==e.pointerId)return;lift(pt)}nc=0;const hs=end?[]:at(e.clientX,e.clientY);",
     "pt={id:e.pointerId,x:e.clientX,y:e.clientY,d:hs.filter(a=>a.dataset.drag||a.dataset.dragRun)};const a=!h&&hs.find(a=>a.dataset.press||a.dataset.pressRun);if(!a)return;",
     "let d=a.dataset,sv=null;if(d.pressRun){sv=snap();const o=run(+d.pressRun,1);d=o?{press:o.go,pressG:o.g}:{}}",
     "const to=d.press&&(d.pressG&&last[d.pressG]?'#'+last[d.pressG]:d.press),s=to&&to!=='#'+under().id&&document.querySelector(to);",
     "if(s){h={a,p:1,s,v:sv};seen(s);s.classList.add('hov');b.classList.add('h');inside=[]}else if(sv&&rd)h={a,p:1,s:null,v:sv};else if(sv)rs(sv)});",
-    "document.addEventListener('pointermove',e=>{if(!pt||e.pointerId!==pt.id||pt.m)return;const x=e.clientX-pt.x,y=e.clientY-pt.y;if(Math.hypot(x,y)<=6)return;",
-    "pt.m=nc=1;const a=!end&&pt.d.find(a=>way(a.dataset.dragD,x,y));if(a)act(a,'drag')});",
-    "const lift=e=>{if(!pt||e.pointerId!==pt.id)return;pt=null;if(h&&h.p){const v=h.v;unhover();if(v)rs(v);nc=1}if(nc)setTimeout(()=>nc=0,0)};",
-    "document.addEventListener('pointerup',lift);document.addEventListener('pointercancel',lift);",
-    "document.addEventListener('touchmove',e=>{if(pt&&(pt.d.length||h&&h.p))e.preventDefault()},{passive:false});",
+    "document.addEventListener('pointermove',e=>{if(!pt||e.pointerId!==pt.id)return;if(e.pointerType==='mouse'&&!(e.buttons&1))return lift(e);if(pt.m)return;",
+    "const x=e.clientX-pt.x,y=e.clientY-pt.y;if(Math.hypot(x,y)<=6)return;pt.m=nc=1;const a=!end&&pt.d.find(a=>way(a.dataset.dragD,x,y));if(a)act(a,'drag')});",
+    "const lift=e=>{if(!pt||e.id!==pt.id&&e.pointerId!==pt.id)return;pt=null;if(h&&h.p){const v=h.v;unhover();if(v)rs(v);nc=1}if(nc)setTimeout(()=>nc=0,0)};",
+    "document.addEventListener('pointerup',lift);document.addEventListener('pointercancel',lift);addEventListener('blur',()=>{if(pt)lift(pt)});",
+    "document.addEventListener('touchmove',e=>{const t=e.touches[0];if(!pt||!t)return;const x=t.clientX-pt.x,y=t.clientY-pt.y;",
+    "if(h&&h.p||pt.d.some(a=>way(a.dataset.dragD,x,y)))e.preventDefault()},{passive:false});",
     "document.addEventListener('dragstart',e=>{if(pt)e.preventDefault()});document.addEventListener('contextmenu',e=>{if(h&&h.p)e.preventDefault()});",
     "addEventListener('pagehide',stop);addEventListener('pageshow',e=>{if(e.persisted){q=0;arm()}});arm();",
     "function play(f,t,c){f.classList.add('out');t.classList.add('in');b.classList.add(c,'from');",
