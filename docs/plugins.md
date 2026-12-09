@@ -16,8 +16,8 @@ permissions its manifest asks for, and nothing more.
   returns an error, traps, panics or runs out of fuel or memory), the document, selection and page
   are put back as they were.
 - **Panels and settings (API 2).** A plugin can show a small panel of its own while it runs: FigCraft
-  draws its fields and buttons with its own widgets and calls the plugin back when one is used. A
-  plugin can also keep settings from one run to the next.
+  draws its fields and buttons with its own widgets and calls the plugin back when one is used
+  (since API 10 a named picture in it too). A plugin can also keep settings from one run to the next.
 - **Widgets (API 3).** A plugin can put a layer of its own on the canvas: it describes the layer
   (frames with auto layout, text, shapes, images), FigCraft builds it, and a click on one of its
   parts calls the plugin back to redraw it from its state, which is kept in the document. Since
@@ -82,7 +82,9 @@ pictures, fields (text, number, slider, checkbox, menu, list, colour) and button
 and named for screen readers. A colour field's swatch opens FigCraft's colour picker (the plugin hears
 of the colour when a drag in the picker ends); its hex can also be typed. Pressing a button or
 changing a field calls the plugin back with every field's value; what that callback does is one
-undo step (none when it changes nothing), and the plugin can update the panel or close it. The
+undo step (none when it changes nothing), and the plugin can update the panel or close it. In a
+plugin written for API 10, a picture the plugin named works like a button: click it, or Tab to it
+and press Enter or Space (screen readers call it a button, by its label); other pictures only show. The
 module stays loaded while its panel is open, so the plugin keeps its state between callbacks.
 Closing the window ends the plugin's session. Each plugin has at most one panel, and the panels of
 different plugins open side by side (leftwards from the first, three to a row);
@@ -337,7 +339,7 @@ does, but there is no folder to keep a plugin in, so it lasts as long as the pag
 | `main` | Required. The module, a `.wasm` path relative to the manifest, inside its folder. |
 | `icon` | Optional: an `.svg` or `.png` file in the plugin's `assets` folder (`"icon.svg"`; `"assets/icon.svg"` reads the same), 256 KB at most, drawn in the plugin's 18 pt tile in the Actions palette (Plugins & widgets, Recents) and Manage plugins, fitted and with rounded corners. Without one, or when it can't be read or drawn, the tile shows the name's first letter. A plugin published to a directory must ship the icon it names, within 256 KB. The browser build keeps no plugin folder, so there a plugin's tile always shows the letter (on its `color`). |
 | `color` | Optional: the tile's background, `#RRGGBB`. It shows behind the letter (in black or white, whichever reads better) and behind a transparent icon. |
-| `api` | The plugin API version the plugin was written for: `1` (the default), `2` (panels and settings), `3` (widgets), `4` (saving files, widget fields and property menus), `5` (panels from widgets), `6` (widget lines and SVG), `7` (the time), `8` (libraries it ships) or `9` (reading the web). A manifest asking for a newer one than FigCraft runs is refused, so a plugin that needs panels, widgets, `saveFile`, `libraries` or `network` fails clearly on an older FigCraft. |
+| `api` | The plugin API version the plugin was written for: `1` (the default), `2` (panels and settings), `3` (widgets), `4` (saving files, widget fields and property menus), `5` (panels from widgets), `6` (widget lines and SVG), `7` (the time), `8` (libraries it ships), `9` (reading the web) or `10` (clickable panel images). A manifest asking for a newer one than FigCraft runs is refused, so a plugin that needs panels, widgets, `saveFile`, `libraries` or `network` fails clearly on an older FigCraft. |
 | `permissions.saveFile` | API 4: `true` lets the plugin offer a file to save (an exporter's output). FigCraft asks the user where it goes with its own Save dialog (a download in the browser); the plugin never gets a path. Manage plugins lists it ("can save files"). A plugin directory's entries don't carry it (their wire format stays as it is), so installing any API 4 plugin from one says it may offer files to save. |
 | `widget` | API 3: `true` when the plugin draws a widget (it's listed in Plugins ▸ Widgets). |
 | `permissions.access` | `read` (the default): commands that leave the document as it is; such plugins also run from Developer Mode's Inspect tab. `write`: edits too. |
@@ -399,11 +401,11 @@ allocation or copy. This also applies when the configured per-call overhead is z
 read is charged for the bytes actually returned, not the requested buffer size. `calls` counts
 every ABI import, including calls which only query the reply length.
 
-## ABI (version 9)
+## ABI (version 10)
 
 Version 2 adds panels and settings to version 1, version 3 adds widgets, version 4 adds
 `save_file` and widget fields and property menus (new keys in the widget description and new
-widget events), version 5 lets a widget open its plugin's panel (no new imports), and version 6 adds lines and SVG to the widget description, version 9 adds `http_request`; a module written for an older version runs unchanged and gets the input it always
+widget events), version 5 lets a widget open its plugin's panel (no new imports), and version 6 adds lines and SVG to the widget description, version 9 adds `http_request`, version 10 makes a panel's named images call the plugin back (no new imports or keys); a module written for an older version runs unchanged and gets the input it always
 got. A widget description with a field or a menu from a plugin whose manifest says `3` is refused, as
 is one with a line or an SVG from a manifest that says less than `6`,
 and a FigCraft that runs an older API refuses a manifest that asks for `4` when it's imported. Strings are UTF-8 `(ptr, len)` pairs in the plugin's linear memory; all values
@@ -510,6 +512,16 @@ field without one keeps what the user entered before the panel was updated, so a
 a note without resetting the other fields. Buttons next to each other share a row; the first button
 is the primary one. FigCraft checks the whole spec (sizes, kinds, options, bounds) and drops values
 that don't fit their field.
+
+With API 10 an image that has a `name` is pressed like a button: a click on it (on its label when
+the picture can't be shown), or Enter or Space while it has the keyboard (Tab reaches it), calls
+the plugin back with `{"control": name, "value": null}` as the event, and `plugin.event` presses it
+the same way. Screen readers call it a button, named by its `label` (by its `name` without one).
+An image without a name, or in a plugin written for an older API, only shows.
+
+```json
+{"type": "image", "name": "pick-sunset", "label": "Sunset palette", "data": "iVBORw0KGgo…"}
+```
 
 ### Widget description
 
@@ -666,7 +678,7 @@ import what you need from `figcraft`.
 - Widgets: clicks, field edits and menu items are their only events (no hover or timers), a field
   is plain text (no placeholder, length or single-line setting), and their layers are frames, text, rectangles, ellipses and images only (no
   vectors, components or variables).
-- Panels: no free layout inside a panel; images can't be clicked.
+- Panels: no free layout inside a panel.
 - Libraries: a plugin enables only library files it ships; it can't enable a team library on a
   server.
 - The web: only `GET` and `HEAD` without a body or headers of the plugin's own, one request at a

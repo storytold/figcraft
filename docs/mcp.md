@@ -2395,7 +2395,7 @@ the last plugin command again.
 A plugin that shows a panel (API 2) can be used headless too: `plugin.ui {id?}` returns plugin
 `id`'s open panel, or without `id` the one opened last (`{plugin, command, title, controls,
 values}`, or null; several plugins can have panels open at once), `plugin.event {id, control, value?}`
-presses a button or sets a field as a click would (the plugin is called back; one undo step;
+presses a button (with API 10, a named image too) or sets a field as a click would (the plugin is called back; one undo step;
 returns like `plugin.run`, with the updated `panel`), and `plugin.close {id}` ends the session.
 Plugin settings are kept per plugin with the preferences (in a headless session, for the session).
 
