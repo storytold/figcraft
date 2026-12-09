@@ -4,10 +4,10 @@
 //! a [`Player`].
 //!
 //! Read: MP4 and MOV files with an H.264 video track, and WebM files whose video track one of the
-//! decoders here reads (AV1, or H.264); their sound is not played. A WebM whose video can't be
-//! decoded (VP8 or VP9) is refused with the decoder's reason ([`webm_size`]).
-//! shortcut: H.264 and AV1 only; turn on craft-video's `hevc-decode` and `vp9-decode` when HEVC
-//! phone videos and VP9 WebM matter.
+//! decoders here reads (VP9, AV1, or H.264); their sound is not played. A WebM whose video can't be
+//! decoded (VP8, say) is refused with the decoder's reason ([`webm_size`]).
+//! shortcut: H.264, VP9 and AV1 only; turn on craft-video's `hevc-decode` when HEVC phone videos
+//! matter.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -112,17 +112,20 @@ fn playable(bytes: &[u8]) -> Option<(Movie, usize)> {
     plays.then_some((Movie::Mp4(file), track))
 }
 
-/// For a WebM in `bytes`, read once: its picture size when it plays, else why it can't be placed
-/// (the demuxer's or the decoder's reason: that this build has no VP9 decoder, say). `None` for
+/// For a WebM in `bytes`, read once: its picture size when it plays (its first frame decodes), else why it can't be placed
+/// (the demuxer's or the decoder's reason: that this build has no VP8 decoder, say). `None` for
 /// anything that isn't a WebM.
 pub fn webm_size(bytes: &[u8]) -> Option<Result<(u32, u32), String>> {
     if !looks_like_webm(bytes) {
         return None;
     }
-    Some(match open_webm(bytes) {
-        Ok((file, track)) => Ok(file.tracks.get(track).map_or((0, 0), mkv_track_size)),
-        Err(e) => Err(format!("this WebM video can't be played: {e}")),
-    })
+    let size = open_webm(bytes).and_then(|(file, track)| {
+        let size = file.tracks.get(track).map_or((0, 0), mkv_track_size);
+        // Frames the decoder takes but can't read (damaged or junk data) would place a blank fill.
+        let first = Player::new(Clip::new(Arc::new(bytes.to_vec()), Movie::Mkv(Box::new(file)), track)).and_then(|mut p| p.frame_at(0.0));
+        first.map(|_| size).ok_or_else(|| "its first frame can't be decoded".to_string())
+    });
+    Some(size.map_err(|e| format!("this WebM video can't be played: {e}")))
 }
 
 impl Clip {
@@ -436,6 +439,24 @@ pub fn test_webm(lumas: &[u8]) -> Option<Vec<u8>> {
         frames.push(enc.encode(&Frame { y: &y, u: &chroma, v: &chroma, y_stride: side, uv_stride: side / 2 }).ok()?);
     }
     test_mkv("V_AV1", enc.av1c(), (SIDE, SIDE), frames.into_iter().map(|p| (p.data, p.keyframe)))
+}
+
+/// A WebM with a VP9 track of one grey 32 × 32 frame per `lumas` entry at 10 frames a second,
+/// for tests. Its blocks carry no durations.
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_vp9_webm(lumas: &[u8]) -> Option<Vec<u8>> {
+    use craft_video::vp9::{EncoderConfig, Vp9Encoder};
+    const SIDE: u32 = 32;
+    let mut enc = Vp9Encoder::new(EncoderConfig { width: SIDE, height: SIDE, ..EncoderConfig::default() });
+    let chroma = vec![128u8; (SIDE * SIDE / 4) as usize];
+    let mut frames = Vec::new();
+    for l in lumas {
+        let data = enc.encode_yuv420(&vec![*l; (SIDE * SIDE) as usize], &chroma, &chroma);
+        // A profile 0 frame header: frame marker, profile, show_existing_frame, then frame_type (0: key).
+        let key = data.first().is_some_and(|b| b & 0b0000_1100 == 0);
+        frames.push((data, key));
+    }
+    test_mkv("V_VP9", Vec::new(), (SIDE, SIDE), frames)
 }
 
 /// A WebM of one video track of Matroska codec `codec_id` (`V_VP9`, say), its codec private
