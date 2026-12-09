@@ -201,3 +201,40 @@ fn a_sticky_or_shape_with_a_layer_of_its_own_stays_a_frame_with_a_warning() {
     assert!(doc.nodes().any(|n| matches!(n.board, Some(figcraft_doc::BoardItem::Sticky { .. }))), "the ordinary sticky is native");
     std::fs::remove_file(path).unwrap();
 }
+
+/// A second text put into a sticky isn't its author: a sticky without an author holding one, or one
+/// whose second text isn't its author's line, stays a frame with its texts and a warning, and
+/// opens again without an author made up from that text.
+#[test]
+fn a_sticky_with_a_text_that_isnt_its_author_stays_a_frame() {
+    use crate::board_tests::id;
+    let mut s = crate::board_tests::board();
+    let lone = id(&s.execute("board.sticky", &json!({"x": 0, "y": 0, "text": "Idea", "author": false})).unwrap(), "id");
+    let signed = id(&s.execute("board.sticky", &json!({"x": 300, "y": 0, "text": "Plan", "author": "Ada"})).unwrap(), "id");
+    let made = s.execute("node.create", &json!({"type": "text", "text": "Not an author", "parent": lone})).unwrap();
+    s.execute("node.set", &json!({"id": id(&made, "id"), "props": {"name": "Extra text"}})).unwrap();
+    let ada = s.doc().unwrap().node(signed).unwrap().children[1];
+    s.execute("node.set", &json!({"id": ada, "props": {"characters": "Someone else"}})).unwrap();
+    assert_eq!(s.doc().unwrap().node(ada).unwrap().kind.text().unwrap().characters, "Someone else");
+    let warnings = jam_warnings(&mut s);
+    for owner in [lone, signed] {
+        let mine = format!("sticky \"Sticky\" (layer {})", owner.0);
+        assert!(warnings.iter().any(|w| w.starts_with(&mine) && w.contains("plain frame")), "{owner:?}: {warnings:?}");
+    }
+
+    let path = std::env::temp_dir().join(format!("figcraft-jam-texts-{}.jam", std::process::id()));
+    s.execute("file.export", &json!({"format": "jam", "path": path})).unwrap();
+    let mut opened = Session::new();
+    opened.execute("file.open", &json!({"path": path})).unwrap();
+    let doc = opened.doc().unwrap();
+    let texts: Vec<_> = doc.nodes().filter_map(|n| n.kind.text()).map(|t| t.characters.clone()).collect();
+    for kept in ["Idea", "Not an author", "Plan", "Someone else"] {
+        assert!(texts.iter().any(|t| t == kept), "{kept} kept: {texts:?}");
+    }
+    assert!(
+        !doc.nodes()
+            .any(|n| matches!(&n.board, Some(figcraft_doc::BoardItem::Sticky { author }) if author == "Not an author" || author == "Someone else")),
+        "no author made up from a text"
+    );
+    std::fs::remove_file(path).unwrap();
+}

@@ -114,15 +114,25 @@ impl<'d> Exporter<'d> {
         let what = if matches!(item, BoardItem::Sticky { .. }) { "sticky" } else { "shape with text" };
         let doc = self.doc;
         let kids: Vec<&'d Node> = n.children.iter().filter_map(|c| doc.node(*c)).collect();
-        let texts = kids.iter().filter(|k| matches!(k.kind, NodeKind::Text(_))).count();
+        let text_layers: Vec<&'d Node> = kids.iter().copied().filter(|k| matches!(k.kind, NodeKind::Text(_))).collect();
+        let texts = text_layers.len();
         let outlines = kids.iter().filter(|k| matches!(k.kind, NodeKind::Vector { .. })).count();
         // The record holds a sticky's note and author, or a shape's outline and label, and nothing
         // else: any other layer inside would be lost, so the object stays a frame with its layers.
+        // A sticky's texts are its note, then its author's line exactly when it has an author: a
+        // text that isn't the author's line would come back as the author.
         let fits = matches!(n.kind, NodeKind::Frame)
             && kids.len() == n.children.len()
             && texts + outlines == kids.len()
             && match item {
-                BoardItem::Sticky { .. } => outlines == 0 && (1..=2).contains(&texts),
+                BoardItem::Sticky { author } => {
+                    outlines == 0
+                        && match text_layers.as_slice() {
+                            [_] => author.is_empty(),
+                            [_, line] => !author.is_empty() && line.kind.text().is_some_and(|t| t.characters == *author),
+                            _ => false,
+                        }
+                }
                 _ => outlines == 1 && texts <= 1,
             };
         if !fits {
