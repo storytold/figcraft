@@ -802,6 +802,13 @@ pub struct UiState {
     pub export_preview: bool,
     /// The Export dialog's PDF print options (bleed, marks, CMYK).
     pub pdf_print: figcraft_doc::PrintSettings,
+    /// The Export section's app project layout (`file.exportLayers {layout}`); none: each
+    /// layer's own export settings.
+    pub export_layout: Option<&'static str>,
+    /// Android layouts write layers drawn only by vector shapes as Vector Drawables (else PNGs).
+    pub export_vector_drawables: bool,
+    /// An Android layout export asking before it replaces files already in its folder.
+    pub export_replace: Option<export_panel::ExportReplace>,
     /// The Color profile dialog is open, with this profile chosen.
     pub color_profile: Option<figcraft_color::ColorProfile>,
     /// The open style picker.
@@ -1016,6 +1023,9 @@ impl Default for UiState {
             kept_unsaved: false,
             export_preview: false,
             pdf_print: figcraft_doc::PrintSettings::default(),
+            export_layout: None,
+            export_vector_drawables: true,
+            export_replace: None,
             color_profile: None,
             style_picker: None,
             style_picker_popover: None,

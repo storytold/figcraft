@@ -87,6 +87,13 @@ fn vector_only(doc: &Document, id: NodeId, depth: usize, paths: &mut bool) -> bo
     }
 }
 
+/// Whether `id` draws only vector shapes (see [`vector_only`]) with at least one path among them,
+/// as an icon does, whatever its size.
+pub(crate) fn vector_shapes_only(doc: &Document, id: NodeId) -> bool {
+    let mut paths = false;
+    vector_only(doc, id, 0, &mut paths) && paths
+}
+
 /// Why `n` is an asset, if it is one.
 fn asset_kind(doc: &Document, n: &Node) -> Option<AssetKind> {
     let mut paths = false;

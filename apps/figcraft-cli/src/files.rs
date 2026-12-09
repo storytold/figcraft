@@ -297,6 +297,10 @@ pub struct Target {
     pub strict: bool,
     /// An app project's folder layout (`file.exportLayers`): flat, flutter, ios or android.
     pub layout: Option<String>,
+    /// `--layout android`: layers drawn only by vector shapes as Vector Drawables (else PNGs).
+    pub vector_drawables: bool,
+    /// `--layout android`: remove the other form of each resource written.
+    pub replace: bool,
 }
 
 /// What a folder export writes: `target`, else the page's top-level frames, else its top-level layers.
@@ -343,10 +347,26 @@ pub fn export(file: &str, out: &str, t: &Target, io: &mut Io) -> CliResult<i32> 
         if ids.is_empty() {
             return Err(CliError::Failed("the page is empty: nothing to export".into()));
         }
+        let mut p = json!({"ids": ids, "layout": layout, "dir": out, "vdCompat": t.vd_compat, "strict": t.strict});
+        if !t.vector_drawables {
+            p["vectorDrawables"] = json!(false);
+        }
+        if t.replace {
+            p["replace"] = json!(true);
+        }
         let mut s = Session::with_document(doc);
-        let r = s.execute("file.exportLayers", &json!({"ids": ids, "layout": layout, "dir": out})).map_err(|e| CliError::Failed(e.to_string()))?;
+        // With `strict`, the engine writes nothing when a drawable would leave something out.
+        let r = s.execute("file.exportLayers", &p).map_err(|e| CliError::Failed(e.to_string()))?;
         for f in r["files"].as_array().into_iter().flatten() {
-            outln!(io, "{}", f["path"].as_str().unwrap_or_default());
+            let path = f["path"].as_str().unwrap_or_default();
+            // What each Android Vector Drawable changed or left out, as for an xml export.
+            let warnings = f["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str().map(String::from)).collect();
+            notes(path, warnings, false, io)?;
+            outln!(io, "{path}");
+        }
+        // With `--replace`, the other form of a resource written (else the export was refused).
+        for f in r["removed"].as_array().into_iter().flatten().filter_map(|f| f.as_str()) {
+            outln!(io, "removed {}", std::path::Path::new(out).join(f).display());
         }
         // The engine stops at its file limit; the layers past it were not written.
         let skipped = r["skipped"].as_u64().unwrap_or(0);

@@ -156,9 +156,19 @@ pub struct ExportArgs {
     pub strict: bool,
     /// Write PNGs in the folders an app project reads, at the scales it wants: flat (one file per
     /// layer, the default), flutter (name.png, 2.0x/ and 3.0x/), ios (name.imageset/ with its
-    /// Contents.json) or android (drawable-mdpi/ to drawable-xxxhdpi/). <OUT> is a folder
+    /// Contents.json) or android (drawable-mdpi/ to drawable-xxxhdpi/, and a layer drawn only by
+    /// vector shapes as one Vector Drawable in drawable/). <OUT> is a folder
     #[arg(long, value_name = "flat|flutter|ios|android", value_parser = layout, conflicts_with_all = ["format", "scale"])]
     pub layout: Option<String>,
+    /// With --layout android: write PNGs for layers drawn only by vector shapes too, instead of a
+    /// Vector Drawable each
+    #[arg(long, requires = "layout")]
+    pub no_vector_drawables: bool,
+    /// With --layout android: remove the other form of each resource written (drawable/name.xml,
+    /// or its drawable-<density>/name.png files), which Android could keep using. Without it, an
+    /// export that finds them writes nothing and fails
+    #[arg(long, requires = "layout")]
+    pub replace: bool,
     #[command(flatten)]
     pub roots: RootArgs,
 }
@@ -545,6 +555,13 @@ mod tests {
         assert_eq!((a.vd_compat, a.layout.as_deref()), (figcraft_doc::VdCompat::default(), None));
         let Command::Export(a) = ok(&["export", "app.figcraft", "-o", "assets/", "--layout", "iOS"]) else { panic!("export") };
         assert_eq!(a.layout.as_deref(), Some("ios"));
+        assert!(!a.no_vector_drawables);
+        let Command::Export(a) = ok(&["export", "app.figcraft", "-o", "res/", "--layout", "android", "--no-vector-drawables"]) else {
+            panic!("export")
+        };
+        assert!(a.no_vector_drawables && !a.replace);
+        let Command::Export(a) = ok(&["export", "app.figcraft", "-o", "res/", "--layout", "android", "--replace"]) else { panic!("export") };
+        assert!(a.replace);
     }
 
     #[test]
@@ -642,6 +659,7 @@ mod tests {
             // A layout picks the format and the scales itself.
             (&["export", "a", "-o", "b", "--layout", "ios", "--format", "svg"], ArgumentConflict),
             (&["export", "a", "-o", "b", "--layout", "android", "--scale", "2"], ArgumentConflict),
+            (&["export", "a", "-o", "b", "--no-vector-drawables"], MissingRequiredArgument),
             (&["export", "a", "-o", "b", "--page", "A", "--page", "B"], ArgumentConflict),
             (&["perf", "--shapes", "lots"], UnknownArgument),
             (&["perf", "--layers", "10,x"], ValueValidation),

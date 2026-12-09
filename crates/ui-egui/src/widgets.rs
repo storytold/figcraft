@@ -1536,8 +1536,18 @@ pub fn section_header(ui: &mut Ui, title: &str, buttons: &[(Icon, &str)], dim: b
     section_header_resp(ui, title, buttons, dim).0
 }
 
+/// [`section_header`] with its buttons shown disabled (and not clicked) unless `enabled`: the
+/// section's items are there but don't apply right now.
+pub fn section_header_enabled(ui: &mut Ui, title: &str, buttons: &[(Icon, &str)], dim: bool, enabled: bool) -> Option<usize> {
+    header(ui, title, buttons, dim, enabled).0
+}
+
 /// [`section_header`], with the header's own response for a right-click menu.
 pub fn section_header_resp(ui: &mut Ui, title: &str, buttons: &[(Icon, &str)], dim: bool) -> (Option<usize>, egui::Response) {
+    header(ui, title, buttons, dim, true)
+}
+
+fn header(ui: &mut Ui, title: &str, buttons: &[(Icon, &str)], dim: bool, enabled: bool) -> (Option<usize>, egui::Response) {
     let t = Tokens::get(ui.ctx());
     let rtl = rtl(ui);
     let w = ui.available_width();
@@ -1558,18 +1568,28 @@ pub fn section_header_resp(ui: &mut Ui, title: &str, buttons: &[(Icon, &str)], d
     let mut x = rect.max.x - PAD_RIGHT;
     for (i, (icon, tip)) in buttons.iter().enumerate().rev() {
         let r = flip_rect(rtl, rect, Rect::from_min_size(pos2(x - 24.0, rect.center().y - 12.0), vec2(24.0, 24.0)));
-        let resp = ui.interact(r, ui.scope_id().with(("hdr", title, i)), Sense::click()).tip(*tip);
-        if resp.hovered() {
-            ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
+        let id = ui.scope_id().with(("hdr", title, i));
+        // A disabled button lives in a disabled child: faded, not clicked, and disabled for screen readers.
+        let mut off = (!enabled).then(|| ui.new_child(egui::UiBuilder::new().max_rect(r)));
+        let bui = match off.as_mut() {
+            Some(child) => {
+                child.disable();
+                child
+            }
+            None => &mut *ui,
+        };
+        let resp = bui.interact(r, id, Sense::click()).tip(*tip);
+        if resp.hovered() && enabled {
+            bui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
         }
-        icons::paint(ui.painter(), icon_glyph_rect(r), *icon, t.icon);
+        icons::paint(bui.painter(), icon_glyph_rect(r), *icon, t.icon);
         if resp.clicked() {
             out = Some(i);
         }
         x -= 28.0;
     }
     // An empty section's whole header adds its item, not only its `+` button.
-    if out.is_none() && dim && resp.clicked() {
+    if out.is_none() && dim && enabled && resp.clicked() {
         out = buttons.iter().position(|(icon, _)| *icon == Icon::Plus);
     }
     (out, resp)

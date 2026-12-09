@@ -261,7 +261,7 @@ fn size_param(cmd: &str, p: &Value) -> Result<Option<ExportSize>> {
 }
 
 /// Most files one `file.exportLayers` writes.
-const MAX_EXPORT_FILES: usize = 1000;
+pub(super) const MAX_EXPORT_FILES: usize = 1000;
 
 /// Most bytes the files of one zip export add up to: the files, the archive and its base64 copy
 /// are all in memory at once (in the browser too).
@@ -390,8 +390,10 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
     if assets && layout.is_some() {
         return Err(bad(cmd, "assets and layout don't go together: pick the layers to export with ids"));
     }
+    let vector_drawables = super::app_layout::vector_drawables_param(cmd, p, layout)?;
+    let replace = super::app_layout::replace_param(cmd, p, layout)?;
     let (jobs, extra) = match layout {
-        Some(l) => super::app_layout::layout_jobs(doc, &ids, l, MAX_EXPORT_FILES),
+        Some(l) => super::app_layout::layout_jobs(doc, &ids, l, vector_drawables, MAX_EXPORT_FILES),
         None if assets => (crate::devinspect::asset_jobs(doc, &ids), Vec::new()),
         None => (export_jobs(doc, &ids), Vec::new()),
     };
@@ -408,14 +410,53 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
     let compat = vd_compat_param(cmd, p)?;
     // And a color profile for every PNG, JPG and WebP.
     let profile = color_profile_param(cmd, p)?;
+    let setting_of = |job: &ExportJob| ExportSetting {
+        print: print.unwrap_or(job.setting.print),
+        vd_compat: compat.unwrap_or(job.setting.vd_compat),
+        color_profile: profile.unwrap_or(job.setting.color_profile),
+        ..job.setting.clone()
+    };
+    // `strict`: nothing is written when an Android Vector Drawable would leave out or change something.
+    // A value that isn't a boolean is refused: read as false, it would turn the check off.
+    let strict = match get(p, "strict") {
+        None | Some(Value::Null) => false,
+        Some(v) => bool_of(v).ok_or_else(|| bad(cmd, "strict: true or false"))?,
+    };
+    if strict {
+        let mut lost = Vec::new();
+        for job in jobs.iter().filter(|j| j.setting.format == ExportFormat::VectorDrawable) {
+            let setting = setting_of(job);
+            // `ignore` drops what it can't draw without warnings, so there is nothing to check.
+            if setting.vd_compat == VdCompat::Ignore {
+                return Err(bad(cmd, format!("strict can't check {}: its vdCompat ignore drops content without saying so", job.file)));
+            }
+            let (_, warnings) = export_file(doc, &[job.id], &setting, export_scale(doc, &[job.id], &setting))?;
+            lost.extend(warnings.into_iter().map(|w| format!("{}: {w}", job.file)));
+        }
+        if !lost.is_empty() {
+            return Err(bad(cmd, format!("nothing was written (strict): the export would leave out or change: {}", lost.join("; "))));
+        }
+    }
+    // An Android resource switching between a Vector Drawable and density PNGs leaves the old form
+    // in the folder, where Android can keep picking it: refused, or with `replace`, removed after
+    // the new files are written. Only those exact files are looked at.
+    let stale: Vec<String> = match (dir.as_deref(), layout) {
+        (Some(d), Some(super::app_layout::AppLayout::Android)) => super::app_layout::other_forms_in(&jobs, d),
+        _ => Vec::new(),
+    };
+    let unapproved: Vec<&str> = stale.iter().map(String::as_str).filter(|f| !replace.allows(f)).collect();
+    if !unapproved.is_empty() {
+        return Err(bad(
+            cmd,
+            format!(
+                "nothing was written: {} in the folder hold the other form of a resource this export writes, and Android could keep using them; pass replace: true, or a list naming them, to remove them",
+                unapproved.join(", ")
+            ),
+        ));
+    }
     let mut files = Vec::with_capacity(jobs.len());
     for job in &jobs {
-        let setting = ExportSetting {
-            print: print.unwrap_or(job.setting.print),
-            vd_compat: compat.unwrap_or(job.setting.vd_compat),
-            color_profile: profile.unwrap_or(job.setting.color_profile),
-            ..job.setting.clone()
-        };
+        let setting = setting_of(job);
         let scale = export_scale(doc, &[job.id], &setting);
         let (bytes, warnings) = export_file(doc, &[job.id], &setting, scale)?;
         let mut f = json!({"name": job.file, "id": job.id, "bytes": bytes.len()});
@@ -431,8 +472,17 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
         deliver(dir.as_deref(), zip, &mut members, name, bytes.clone(), &mut f)?;
         files.push(f);
     }
+    // Removed only once the new form of every resource is in place.
+    if let Some(d) = dir.as_deref() {
+        for f in &stale {
+            crate::file_access::remove_file(std::path::Path::new(d).join(f))?;
+        }
+    }
     let with_settings: std::collections::BTreeSet<NodeId> = jobs.iter().map(|j| j.id).collect();
     let mut r = json!({"files": files, "skipped": ids.len().saturating_sub(with_settings.len())});
+    if !stale.is_empty() {
+        r["removed"] = json!(stale);
+    }
     if zip {
         let archive = figcraft_format::zip_files(members.iter().map(|(n, b)| (*n, b.as_slice()))).map_err(|e| EngineError::Other(e.to_string()))?;
         r["data"] = json!(base64::engine::general_purpose::STANDARD.encode(&archive));

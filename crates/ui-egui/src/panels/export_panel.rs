@@ -59,7 +59,10 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, doc: &Arc<Document>, sel: &[NodeId
     let ids = sel.to_vec();
     let Exports { list, mixed, text, layers, first, name } = crate::selection_cache::cached(ui.ctx(), "exports", doc, sel, &[], || exports(doc, sel));
     let tip = if mixed { tr("Replace mixed export settings") } else { tr("Add export setting") };
-    if widgets::section_header(ui, tr("Export"), &[(Icon::Plus, tip)], list.is_empty()).is_some() {
+    // An app project layout picks its own scales and formats: the settings and their preview
+    // don't apply while one is chosen, so they are shown disabled, and so is adding one.
+    let own_settings = app.ui.export_layout.is_none();
+    if widgets::section_header_enabled(ui, tr("Export"), &[(Icon::Plus, tip)], list.is_empty(), own_settings).is_some() {
         if mixed {
             app.set_props(&ids, json!({"exports": [ExportSetting::default()]}));
         } else {
@@ -71,21 +74,230 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, doc: &Arc<Document>, sel: &[NodeId
     }
     let preview_idx_id = Id::unique("export_preview_index");
     let mut preview_idx: usize = ui.data(|d| d.get_temp(preview_idx_id)).unwrap_or(0);
-    for (i, e) in list.iter().enumerate() {
-        if setting_row(app, ui, &ids, i, e, text, doc.color_profile) {
-            preview_idx = i;
+    ui.add_enabled_ui(own_settings, |ui| {
+        for (i, e) in list.iter().enumerate() {
+            if setting_row(app, ui, &ids, i, e, text, doc.color_profile) {
+                preview_idx = i;
+            }
         }
+        // The preview and the layers' own export need settings; an app project layout doesn't.
+        if let Some(first) = first {
+            preview(app, ui, doc, first, &list, &mut preview_idx);
+            ui.data_mut(|d| d.insert_temp(preview_idx_id, preview_idx));
+        }
+    });
+    if sel.is_empty() {
+        return;
     }
-    let Some(first) = first else { return };
-    preview(app, ui, doc, first, &list, &mut preview_idx);
-    ui.data_mut(|d| d.insert_temp(preview_idx_id, preview_idx));
-    let label = match (layers.len(), name) {
-        (1, Some(name)) => trf("Export {name}", &[("name", &name)]),
-        (k, _) => trn("Export {n} layers", k, &[]),
+    let layout = layout_row(app, ui);
+    if layout.is_some() && !list.is_empty() {
+        widgets::note(ui, tr("The layout sets the scales and formats: the export settings above don't apply"), t.text_secondary);
+    }
+    if layout.is_none() && first.is_none() {
+        return;
+    }
+    let label = match (layout, layers.len(), name) {
+        // A layout writes every selected layer, with or without settings.
+        (Some(_), ..) => trn("Export {n} layers", sel.len(), &[]),
+        (None, 1, Some(name)) => trf("Export {name}", &[("name", &name)]),
+        (None, k, _) => trn("Export {n} layers", k, &[]),
     };
     if wide_button(ui, &label) {
-        export_layers(app, sel, false);
+        match layout {
+            Some(layout) => {
+                let params = layout_params(app, sel, layout);
+                export_files(app, params);
+            }
+            None => export_layers(app, sel, false),
+        }
     }
+}
+
+/// The app project layouts (`file.exportLayers {layout}`, #1689): `layout`, its name and the files
+/// it writes. The Export section and the Export dialog offer them.
+pub(crate) const APP_LAYOUTS: [(&str, &str, &str); 3] = [
+    ("flutter", tr_noop("Flutter: 1x, 2x and 3x"), tr_noop("name.png, 2.0x/name.png and 3.0x/name.png")),
+    ("ios", tr_noop("iOS image set: 1x, 2x and 3x"), tr_noop("name.imageset/ with name.png, name@2x.png, name@3x.png and Contents.json")),
+    (
+        "android",
+        tr_noop("Android: mdpi to xxxhdpi"),
+        tr_noop("drawable-mdpi/ to drawable-xxxhdpi/, at 1x, 1.5x, 2x, 3x and 4x; a layer of vector shapes only as drawable/name.xml"),
+    ),
+];
+
+/// `file.exportLayers` params writing `ids` in app `layout`; Android takes the Vector Drawable choice.
+pub(crate) fn layout_params(app: &FigApp, ids: &[NodeId], layout: &str) -> Value {
+    let mut params = json!({"ids": ids, "layout": layout});
+    if layout == "android" {
+        params["vectorDrawables"] = json!(app.ui.export_vector_drawables);
+    }
+    params
+}
+
+/// An Android layout export waiting for an answer: the folder already holds the other form of
+/// resources it writes (`drawable/name.xml`, or density PNGs), which Android could keep using.
+#[derive(Clone, Debug)]
+pub struct ExportReplace {
+    /// The `file.exportLayers` params, `dir` included.
+    pub(crate) params: Value,
+    /// The files it would remove, relative to `dir`.
+    pub(crate) files: Vec<String>,
+    /// The uid of the file it exports from: answered while another file is open, it is cancelled.
+    pub(crate) doc: u64,
+    /// The files it writes, relative to `dir`, as they were when it was asked: when a layer was
+    /// renamed, added or redrawn meanwhile, it is cancelled rather than writing files nobody saw.
+    pub(crate) plan: Vec<String>,
+}
+
+/// The uid of the file open in the window.
+fn open_file(app: &FigApp) -> Option<u64> {
+    app.session.ds().ok().map(|d| d.uid)
+}
+
+/// An export started from file `doc` whose answer came while another file is open (its ids and
+/// names would be another file's): it is cancelled, writing and removing nothing.
+fn moved_on(app: &mut FigApp, doc: u64) -> bool {
+    let moved = open_file(app) != Some(doc);
+    if moved {
+        app.toast(tr("Export cancelled: another file is open now"));
+    }
+    moved
+}
+
+/// The files `params` (an Android layout export into `dir`) would replace: none for other exports.
+fn replaced_files(app: &FigApp, params: &Value) -> Vec<String> {
+    let (Some("android"), Some(dir)) = (params["layout"].as_str(), params["dir"].as_str()) else { return Vec::new() };
+    let ids: Vec<NodeId> = serde_json::from_value(params["ids"].clone()).unwrap_or_default();
+    let drawables = params["vectorDrawables"].as_bool().unwrap_or(true);
+    app.session.doc().map(|doc| figcraft_engine::cmd::file::android_conflicts(doc, &ids, drawables, dir)).unwrap_or_default()
+}
+
+/// The files an Android layout export with `params` writes, relative to its folder.
+fn planned_files(app: &FigApp, params: &Value) -> Vec<String> {
+    let ids: Vec<NodeId> = serde_json::from_value(params["ids"].clone()).unwrap_or_default();
+    let drawables = params["vectorDrawables"].as_bool().unwrap_or(true);
+    app.session.doc().map(|doc| figcraft_engine::cmd::file::android_files(doc, &ids, drawables)).unwrap_or_default()
+}
+
+/// Act on the replace question: Replace exports and removes the files listed, Cancel writes and
+/// removes nothing. When the files it writes changed while it was asked (a layer was renamed,
+/// say), it is cancelled; when only the files to replace changed (the folder changed), it is
+/// asked again with the files found now. The engine is only allowed to remove the files listed,
+/// and refuses the export if it finds another.
+pub(crate) fn answer_replace(app: &mut FigApp, replace: bool) {
+    let Some(ExportReplace { mut params, files, doc, plan }) = app.ui.export_replace.take() else { return };
+    if !replace || moved_on(app, doc) {
+        return;
+    }
+    if planned_files(app, &params) != plan {
+        app.toast(tr("Export cancelled: the layers changed while it was asked"));
+        return;
+    }
+    let now = replaced_files(app, &params);
+    if now != files {
+        if now.is_empty() {
+            // Nothing to replace any more: the export needs no answer.
+            if let Some(r) = app.run("file.exportLayers", params) {
+                exported_toast(app, &r, true);
+            }
+        } else {
+            app.ui.export_replace = Some(ExportReplace { params, files: now, doc, plan });
+        }
+        return;
+    }
+    params["replace"] = json!(files);
+    if let Some(r) = app.run("file.exportLayers", params) {
+        exported_toast(app, &r, true);
+    }
+}
+
+/// The question before an Android layout export replaces files already in the folder, listing
+/// them (Cancel is the default: Escape and the close button answer it).
+pub(crate) fn replace_dialog(app: &mut FigApp, ctx: &egui::Context) {
+    let Some((files, doc)) = app.ui.export_replace.as_ref().map(|q| (q.files.clone(), q.doc)) else { return };
+    // Another file was opened or picked meanwhile: the question isn't about it.
+    if moved_on(app, doc) {
+        app.ui.export_replace = None;
+        return;
+    }
+    let t = Tokens::get(ctx);
+    let mut open = true;
+    let mut answer = None;
+    crate::dialogs::window(tr("Replace files?"), ctx).order(egui::Order::Foreground).open(&mut open).show(ctx, |ui| {
+        ui.set_width(380.0);
+        let text = trn(
+            "This folder already has {n} files of these resources in their other form. Android could keep using them instead of the new files. Replace removes them.",
+            files.len(),
+            &[],
+        );
+        widgets::label(ui, &text, t.text);
+        ui.add_space(8.0);
+        egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+            for f in &files {
+                widgets::label(ui, f, t.text_secondary);
+            }
+        });
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            if widgets::button(ui, tr("Cancel"), false, true).clicked() {
+                answer = Some(false);
+            }
+            if widgets::button(ui, tr("Replace"), true, true).clicked() {
+                answer = Some(true);
+            }
+        });
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            answer = Some(false);
+        }
+    });
+    if !open {
+        answer = Some(false);
+    }
+    if let Some(replace) = answer {
+        answer_replace(app, replace);
+    }
+}
+
+/// Android's choice for layers drawn only by vector shapes: one Vector Drawable, or density PNGs.
+pub(crate) fn vector_drawables_option(app: &mut FigApp, ui: &mut Ui, label: &str) {
+    if widgets::checkbox(ui, app.ui.export_vector_drawables, label) {
+        app.ui.export_vector_drawables = !app.ui.export_vector_drawables;
+    }
+}
+
+/// The Export section's layout: each layer's own settings, or an app project's folders (with
+/// Android's Vector Drawable choice under it). Returns the app layout picked.
+fn layout_row(app: &mut FigApp, ui: &mut Ui) -> Option<&'static str> {
+    let t = Tokens::get(ui.ctx());
+    let own = tr("Each layer's own settings");
+    let shown = APP_LAYOUTS.iter().find(|(l, ..)| app.ui.export_layout == Some(*l)).map_or(own, |(_, name, _)| tr(name));
+    let mut picked = None;
+    row(ui, 32.0, |ui| {
+        widgets::label(ui, tr("Layout"), t.text_secondary);
+        let w = (ui.available_width() - 4.0).max(48.0);
+        let resp = widgets::dropdown(ui, shown, w, None);
+        // Named after its visible label, the layout picked as its value.
+        crate::a11y::combo(&resp, tr("Layout"), shown, crate::a11y::menu_open(&resp));
+        menu_popup(&resp).show(|ui| {
+            if menu_row(ui, own, "", 0.0, |_, _, _| {}).clicked() {
+                picked = Some(None);
+                ui.close();
+            }
+            for (layout, name, tip) in APP_LAYOUTS {
+                if menu_row(ui, tr(name), "", 0.0, |_, _, _| {}).on_hover_text(tr(tip)).clicked() {
+                    picked = Some(Some(layout));
+                    ui.close();
+                }
+            }
+        });
+    });
+    if let Some(layout) = picked {
+        app.ui.export_layout = layout;
+    }
+    if app.ui.export_layout == Some("android") {
+        row(ui, 28.0, |ui| vector_drawables_option(app, ui, tr("Vector layers as drawable/name.xml")));
+    }
+    app.ui.export_layout
 }
 
 /// One export setting: size (typed or picked; images only, SVG and PDF are vector), suffix,
@@ -477,6 +689,7 @@ pub(crate) fn wide_button(ui: &mut Ui, label: &str) -> bool {
     row(ui, 40.0, |ui| {
         let w = ui.available_width();
         let (r, resp) = ui.allocate_exact_size(vec2(w, FIELD_H), Sense::click());
+        crate::a11y::named_button(&resp, label);
         if resp.hovered() {
             ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
         }
@@ -522,8 +735,21 @@ pub(crate) fn export_files(app: &mut FigApp, mut params: Value) {
         }
         return;
     }
+    // The layers are this file's: picking the folder can take a while, and another file may be
+    // open by then.
+    let Some(doc) = open_file(app) else { return };
     app.pick_folder(tr("Export"), move |app, dir| {
+        if moved_on(app, doc) {
+            return;
+        }
         params["dir"] = json!(dir.to_string_lossy());
+        // Files of the same resources in their other form are only removed once the person agrees.
+        let files = replaced_files(app, &params);
+        if !files.is_empty() {
+            let plan = planned_files(app, &params);
+            app.ui.export_replace = Some(ExportReplace { params, files, doc, plan });
+            return;
+        }
         if let Some(r) = app.run("file.exportLayers", params) {
             exported_toast(app, &r, layout);
         }
@@ -531,18 +757,22 @@ pub(crate) fn export_files(app: &mut FigApp, mut params: Value) {
 }
 
 /// What a `file.exportLayers` result `r` wrote. With a `layout`, the layers the engine's file
-/// limit left out come first; Android Vector Drawables say what they changed or left out.
+/// limit left out come first; Android Vector Drawables say what they changed or left out, and
+/// the outdated files a layout replaced (once the person agreed) are counted.
 fn exported_toast(app: &mut FigApp, r: &Value, layout: bool) {
     let files = r["files"].as_array().map_or(&[][..], Vec::as_slice);
     let left_out = if layout { r["skipped"].as_u64().unwrap_or(0) as usize } else { 0 };
     let changed = files.iter().any(|f| f["warnings"].as_array().is_some_and(|w| !w.is_empty()));
-    app.toast(if left_out > 0 {
+    let msg = if left_out > 0 {
         trn("{n} layers were left out: too many files for one export", left_out, &[])
     } else if changed {
         trn("Exported {n} files; some content was changed or left out", files.len(), &[])
     } else {
         trn("Exported {n} files", files.len(), &[])
-    });
+    };
+    // Android files of the other form of a resource, removed with `replace`.
+    let removed = r["removed"].as_array().map_or(0, Vec::len);
+    app.toast(if removed > 0 { format!("{msg}; {}", trn("removed {n} outdated files of the same resources", removed, &[])) } else { msg });
 }
 
 /// Export `ids` together as one file with `setting`, through a save dialog suggesting `file`.

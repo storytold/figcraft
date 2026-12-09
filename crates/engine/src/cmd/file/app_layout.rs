@@ -6,7 +6,10 @@
 //! - iOS: an asset catalog image set, `name.imageset/` with `name.png`, `name@2x.png`,
 //!   `name@3x.png` and the `Contents.json` that lists them (Apple's Asset Catalog Format Reference).
 //! - Android: one `drawable-<density>/name.png` per density, mdpi (1x), hdpi (1.5x), xhdpi (2x),
-//!   xxhdpi (3x) and xxxhdpi (4x) (Android docs, "Support different pixel densities").
+//!   xxhdpi (3x) and xxxhdpi (4x) (Android docs, "Support different pixel densities"). A layer
+//!   drawn only by vector shapes is instead one `drawable/name.xml` Vector Drawable, which scales
+//!   to every density (Android docs, "Vector images overview" and "Drawable resources"), unless
+//!   `vectorDrawables` is false.
 //!
 //! Names are lower snake case (`Home Icon` → `home_icon`): Android resource names allow only
 //! `a-z`, `0-9` and `_` and start with a letter, and Flutter's style asks for the same.
@@ -17,7 +20,7 @@ use figcraft_doc::{Document, ExportFormat, ExportSetting, ExportSize, NodeId};
 use serde_json::{Value, json};
 
 use super::export::ExportJob;
-use crate::params::string;
+use crate::params::{bool_of, get, string};
 use crate::{Result, bad};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -35,6 +38,57 @@ pub(super) fn layout_param(cmd: &str, p: &Value) -> Result<Option<AppLayout>> {
         Some("ios") => Ok(Some(AppLayout::Ios)),
         Some("android") => Ok(Some(AppLayout::Android)),
         Some(o) => Err(bad(cmd, format!("layout: flat, flutter, ios or android, not {o:?}"))),
+    }
+}
+
+/// `vectorDrawables` (android only, default true): vector-only layers as `drawable/name.xml`.
+pub(super) fn vector_drawables_param(cmd: &str, p: &Value, layout: Option<AppLayout>) -> Result<bool> {
+    match get(p, "vectorDrawables") {
+        None | Some(Value::Null) => Ok(true),
+        Some(_) if layout != Some(AppLayout::Android) => Err(bad(cmd, "vectorDrawables goes only with layout android")),
+        Some(v) => bool_of(v).ok_or_else(|| bad(cmd, "vectorDrawables: true or false")),
+    }
+}
+
+/// Which files of the other form of a resource written (see [`android_other_forms`]) an export
+/// may remove.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Replace {
+    /// None: finding any refuses the export.
+    No,
+    /// `replace: true`: whatever is found.
+    All,
+    /// `replace: [paths]`: only these files, relative to `dir`, as a person approved them; finding
+    /// any other refuses the export, so a folder that changed since can't lose a file nobody saw.
+    Only(BTreeSet<String>),
+}
+
+impl Replace {
+    pub(super) fn allows(&self, file: &str) -> bool {
+        match self {
+            Self::No => false,
+            Self::All => true,
+            Self::Only(files) => files.contains(file),
+        }
+    }
+}
+
+/// `replace` (android only, default false): true, or the list of files that may be removed.
+pub(super) fn replace_param(cmd: &str, p: &Value, layout: Option<AppLayout>) -> Result<Replace> {
+    match get(p, "replace") {
+        None | Some(Value::Null) => Ok(Replace::No),
+        Some(_) if layout != Some(AppLayout::Android) => Err(bad(cmd, "replace goes only with layout android")),
+        Some(Value::Array(files)) => files
+            .iter()
+            .map(|f| f.as_str().map(String::from))
+            .collect::<Option<BTreeSet<String>>>()
+            .map(Replace::Only)
+            .ok_or_else(|| bad(cmd, "replace: true, false or a list of file paths")),
+        Some(v) => match bool_of(v) {
+            Some(true) => Ok(Replace::All),
+            Some(false) => Ok(Replace::No),
+            None => Err(bad(cmd, "replace: true, false or a list of file paths")),
+        },
     }
 }
 
@@ -56,7 +110,9 @@ impl AppLayout {
 
 /// A layer name as an asset name: lower snake case ASCII, words split at spaces, punctuation and
 /// lower-to-upper case changes; with `folders`, each `/` keeps its folder, else joins with `_`.
-/// Never empty, and it starts with a letter.
+/// Never empty, and it starts with a letter. A part that is a Windows device name (`con`, `aux`,
+/// `com1`…), which can't be a file or folder there, gets a trailing `_` (`con_`): the `_` prefix
+/// the flat export uses would break the starting letter Android resource names need.
 pub(super) fn asset_name(layer: &str, folders: bool) -> String {
     let word = |seg: &str| {
         let mut out = String::new();
@@ -79,19 +135,76 @@ pub(super) fn asset_name(layer: &str, folders: bool) -> String {
     };
     let parts: Vec<String> = layer.split('/').map(word).filter(|s| !s.is_empty()).take(32).collect();
     let name = parts.join(if folders { "/" } else { "_" });
-    if name.starts_with(|c: char| c.is_ascii_lowercase()) { name } else { format!("image_{name}").trim_end_matches('_').to_string() }
+    let name = if name.starts_with(|c: char| c.is_ascii_lowercase()) { name } else { format!("image_{name}").trim_end_matches('_').to_string() };
+    name.split('/')
+        .map(|part| if crate::file_access::device_name(part) { format!("{part}_") } else { part.to_string() })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// The Android files that hold the other form of a resource `jobs` write: a resource's density
+/// PNGs when it is written as `drawable/name.xml`, and `drawable/name.xml` when it is written as
+/// PNGs. Left in a project beside the new form, they are stale, and Android can keep picking
+/// them (a density folder wins over `drawable/` on a screen of that density).
+pub(super) fn android_other_forms(jobs: &[ExportJob]) -> Vec<String> {
+    let mut other = BTreeSet::new();
+    for job in jobs {
+        if let Some(name) = job.file.strip_prefix("drawable/").and_then(|f| f.strip_suffix(".xml")) {
+            other.extend(AppLayout::Android.files(name).into_iter().map(|(_, f)| f));
+        } else if let Some((_, file)) = job.file.split_once('/')
+            && let Some(name) = file.strip_suffix(".png")
+        {
+            other.insert(format!("drawable/{name}.xml"));
+        }
+    }
+    other.into_iter().collect()
+}
+
+/// The files of [`android_other_forms`] that are in folder `dir` (regular files only).
+pub(super) fn other_forms_in(jobs: &[ExportJob], dir: &str) -> Vec<String> {
+    android_other_forms(jobs)
+        .into_iter()
+        .filter(|f| crate::file_access::link_metadata(std::path::Path::new(dir).join(f)).is_ok_and(|m| m.is_file()))
+        .collect()
+}
+
+/// The files in `dir` that `file.exportLayers {ids, layout: "android", vectorDrawables, dir}`
+/// would refuse to leave behind: the other form of a resource it writes. Empty, it goes ahead
+/// without `replace`; else the app asks before passing it.
+pub fn android_conflicts(doc: &Document, ids: &[NodeId], vector_drawables: bool, dir: &str) -> Vec<String> {
+    let (jobs, _) = layout_jobs(doc, ids, AppLayout::Android, vector_drawables, super::export::MAX_EXPORT_FILES);
+    other_forms_in(&jobs, dir)
+}
+
+/// The files `file.exportLayers {ids, layout: "android", vectorDrawables}` writes, relative to its
+/// folder: the export's plan, which an app compares before acting on an answer given for it.
+pub fn android_files(doc: &Document, ids: &[NodeId], vector_drawables: bool) -> Vec<String> {
+    let (jobs, _) = layout_jobs(doc, ids, AppLayout::Android, vector_drawables, super::export::MAX_EXPORT_FILES);
+    jobs.into_iter().map(|j| j.file).collect()
 }
 
 /// The PNGs exporting `ids` in `layout` makes (one per scale, at most `limit` files with the extra), and the extra
-/// files it needs: each iOS image set's `Contents.json`. Repeated names get `_2`, `_3`….
-pub(super) fn layout_jobs(doc: &Document, ids: &[NodeId], layout: AppLayout, limit: usize) -> (Vec<ExportJob>, Vec<(String, Vec<u8>)>) {
+/// files it needs: each iOS image set's `Contents.json`. Repeated names get `_2`, `_3`…. With
+/// `vector_drawables`, an Android layer drawn only by vector shapes is one Vector Drawable instead.
+pub(super) fn layout_jobs(
+    doc: &Document,
+    ids: &[NodeId],
+    layout: AppLayout,
+    vector_drawables: bool,
+    limit: usize,
+) -> (Vec<ExportJob>, Vec<(String, Vec<u8>)>) {
     let mut used = BTreeSet::new();
     let (mut jobs, mut extra) = (Vec::new(), Vec::new());
     for &id in ids {
         let Some(n) = doc.node(id) else { continue };
         let base = asset_name(&n.name, layout == AppLayout::Flutter);
         let Some(name) = (1..).map(|k| if k == 1 { base.clone() } else { format!("{base}_{k}") }).find(|f| used.insert(f.clone())) else { continue };
-        let files = layout.files(&name);
+        let vector = layout == AppLayout::Android && vector_drawables && crate::devinspect::vector_shapes_only(doc, id);
+        let (format, files) = if vector {
+            (ExportFormat::VectorDrawable, vec![(1.0, format!("drawable/{name}.xml"))])
+        } else {
+            (ExportFormat::Png, layout.files(&name))
+        };
         // An iOS image set's Contents.json counts toward the limit too.
         let written = jobs.len() + extra.len() + files.len() + usize::from(layout == AppLayout::Ios);
         if written > limit {
@@ -104,7 +217,7 @@ pub(super) fn layout_jobs(doc: &Document, ids: &[NodeId], layout: AppLayout, lim
             extra.push((format!("{name}.imageset/Contents.json"), serde_json::to_vec_pretty(&contents).unwrap_or_default()));
         }
         for (k, file) in files {
-            let setting = ExportSetting { size: ExportSize::Scale { value: k }, format: ExportFormat::Png, ..Default::default() };
+            let setting = ExportSetting { size: ExportSize::Scale { value: k }, format, ..Default::default() };
             jobs.push(ExportJob { id, setting, file });
         }
     }

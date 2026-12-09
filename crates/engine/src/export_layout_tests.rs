@@ -83,6 +83,168 @@ fn android_writes_one_density_folder_each_and_names_resources_it_accepts() {
 }
 
 #[test]
+fn windows_device_names_become_resource_names_every_platform_can_write() {
+    let mut s = Session::new();
+    let con = layer(&mut s, "CON");
+    let nested = layer(&mut s, "aux/Nul");
+    let com = layer(&mut s, "com1");
+    let r = ex(&mut s, "file.exportLayers", json!({"ids": [con, nested, com], "layout": "flutter"}));
+    assert_eq!(
+        names(&r),
+        [
+            "con_.png",
+            "2.0x/con_.png",
+            "3.0x/con_.png",
+            "aux_/nul_.png",
+            "aux_/2.0x/nul_.png",
+            "aux_/3.0x/nul_.png",
+            "com1_.png",
+            "2.0x/com1_.png",
+            "3.0x/com1_.png"
+        ]
+    );
+    let r = ex(&mut s, "file.exportLayers", json!({"ids": [con, nested], "layout": "android"}));
+    assert!(names(&r).contains(&"drawable-mdpi/con_.png") && names(&r).contains(&"drawable-mdpi/aux_nul.png"), "{:?}", names(&r));
+    let r = ex(&mut s, "file.exportLayers", json!({"ids": [con], "layout": "ios"}));
+    assert!(names(&r).contains(&"con_.imageset/con_.png"), "{:?}", names(&r));
+    // Names that only start like one stay as they are.
+    let console = layer(&mut s, "Console");
+    let r = ex(&mut s, "file.exportLayers", json!({"ids": [console], "layout": "android"}));
+    assert!(names(&r).contains(&"drawable-mdpi/console.png"), "{:?}", names(&r));
+    // Every name is still a valid Android resource name.
+    for n in names(&ex(&mut s, "file.exportLayers", json!({"ids": [con, nested, com], "layout": "android"}))) {
+        let res = n.rsplit('/').next().unwrap().trim_end_matches(".png");
+        assert!(
+            res.starts_with(|c: char| c.is_ascii_lowercase()) && res.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
+            "{n}"
+        );
+    }
+}
+
+/// A 24 × 24 frame named `name` holding a star: drawn by vector shapes only.
+fn vector_icon(s: &mut Session, name: &str) -> NodeId {
+    let f = id_of(&ex(s, "frame.create", json!({"x": 100, "y": 0, "width": 24, "height": 24}))["id"]).unwrap();
+    ex(s, "node.set", json!({"id": f, "props": {"name": name}}));
+    ex(s, "shape.star", json!({"x": 102, "y": 2, "width": 20, "height": 20, "parent": f}));
+    f
+}
+
+#[test]
+fn android_writes_a_vector_layer_as_one_vector_drawable() {
+    let mut s = Session::new();
+    let icon = vector_icon(&mut s, "Star Icon");
+    let photo = layer(&mut s, "Photo");
+    let r = ex(&mut s, "file.exportLayers", json!({"ids": [icon, photo], "layout": "android"}));
+    let files = names(&r);
+    assert!(files.contains(&"drawable/star_icon.xml"), "{files:?}");
+    assert!(!files.iter().any(|f| f.ends_with("star_icon.png")), "no PNGs beside the drawable: {files:?}");
+    assert!(files.contains(&"drawable-xxxhdpi/photo.png"), "other layers keep their densities: {files:?}");
+    let xml = String::from_utf8(data(&r, "drawable/star_icon.xml")).unwrap();
+    assert!(xml.contains("<vector") && xml.contains("android:pathData"), "{xml}");
+    let vd = r["files"].as_array().unwrap().iter().find(|f| f["name"] == "drawable/star_icon.xml").unwrap();
+    assert!(vd["warnings"].is_array(), "a drawable says what it changed or left out");
+    // Opting out writes PNGs for the vector layer too.
+    let r = ex(&mut s, "file.exportLayers", json!({"ids": [icon], "layout": "android", "vectorDrawables": false}));
+    assert!(names(&r).iter().all(|f| f.ends_with(".png")) && names(&r).len() == 5, "{:?}", names(&r));
+    // Other layouts have no drawables to opt out of.
+    assert!(s.execute("file.exportLayers", &json!({"ids": [icon], "layout": "ios", "vectorDrawables": false})).is_err());
+    assert!(s.execute("file.exportLayers", &json!({"ids": [icon], "layout": "android", "vectorDrawables": "maybe"})).is_err());
+}
+
+#[test]
+fn strict_writes_nothing_when_a_drawable_would_change_something() {
+    let mut s = Session::new();
+    let icon = vector_icon(&mut s, "Faded");
+    // A second star over the first, at half opacity: overlaps the drawable can only approximate.
+    ex(&mut s, "shape.star", json!({"x": 106, "y": 2, "width": 16, "height": 16, "parent": icon}));
+    ex(&mut s, "node.set", json!({"ids": [icon], "props": {"opacity": 0.5}}));
+    let photo = layer(&mut s, "Photo");
+    let dir = std::env::temp_dir().join(format!("figcraft-layout-strict-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let p = json!({"ids": [photo, icon], "layout": "android", "dir": dir.to_string_lossy(), "strict": true});
+    let err = s.execute("file.exportLayers", &p).unwrap_err().to_string();
+    assert!(err.contains("drawable/faded.xml"), "names the file: {err}");
+    assert!(!dir.exists(), "not even the PNGs before it are written");
+    // A malformed `strict` is refused, not read as false (which would write the lossy drawable).
+    for junk in [json!("treu"), json!("maybe"), json!([]), json!({})] {
+        let p = json!({"ids": [photo, icon], "layout": "android", "dir": dir.to_string_lossy(), "strict": junk});
+        assert!(s.execute("file.exportLayers", &p).is_err(), "{junk}");
+        assert!(!dir.exists(), "{junk}: nothing written");
+    }
+    // Without `strict` the warnings come back with the file; `vdCompat` applies to the drawable.
+    let r = ex(&mut s, "file.exportLayers", json!({"ids": [icon], "layout": "android"}));
+    assert!(r["files"][0]["warnings"].as_array().is_some_and(|w| !w.is_empty()), "{r}");
+    let r = ex(&mut s, "file.exportLayers", json!({"ids": [icon], "layout": "android", "vdCompat": "ignore"}));
+    assert_eq!(r["files"][0]["warnings"], json!([]));
+    // `ignore` drops content without warnings: strict has nothing to check it by, whether the mode
+    // is passed or is the layer's own export setting's.
+    let p = json!({"ids": [icon], "layout": "android", "vdCompat": "ignore", "strict": true, "dir": dir.to_string_lossy()});
+    assert!(s.execute("file.exportLayers", &p).is_err());
+    ex(&mut s, "export.add", json!({"ids": [icon], "setting": {"format": "xml", "vdCompat": "ignore"}}));
+    assert!(s.execute("file.exportLayers", &json!({"ids": [icon], "strict": true, "dir": dir.to_string_lossy()})).is_err());
+    assert!(!dir.exists(), "nothing written");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn switching_an_android_resource_between_drawable_and_pngs_leaves_no_stale_form_behind() {
+    let mut s = Session::new();
+    let icon = vector_icon(&mut s, "Star");
+    let dir = std::env::temp_dir().join(format!("figcraft-layout-replace-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let d = dir.to_string_lossy().to_string();
+    let densities = ["mdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi"];
+    let pngs: Vec<std::path::PathBuf> = densities.iter().map(|k| dir.join(format!("drawable-{k}/star.png"))).collect();
+    let xml = dir.join("drawable/star.xml");
+    // A project resource of another name, and a file in a density folder Android layouts don't write.
+    let unrelated = [dir.join("drawable-hdpi/logo.png"), dir.join("drawable-ldpi/star.png")];
+    for f in &unrelated {
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, b"keep").unwrap();
+    }
+    let pngs_exist = || pngs.iter().all(|p| p.is_file());
+    ex(&mut s, "file.exportLayers", json!({"ids": [icon], "layout": "android", "dir": d, "vectorDrawables": false}));
+    assert!(pngs_exist() && !xml.exists());
+    // PNGs -> drawable: refused while the PNGs are there, and nothing is written.
+    let to_xml = json!({"ids": [icon], "layout": "android", "dir": d});
+    let err = s.execute("file.exportLayers", &to_xml).unwrap_err().to_string();
+    assert!(err.contains("drawable-xxhdpi/star.png") && err.contains("replace"), "{err}");
+    assert!(!xml.exists() && pngs_exist(), "nothing written or removed");
+    // A list approves only the files it names: one more found is refused, nothing written.
+    let mut p = to_xml.clone();
+    p["replace"] = json!(densities[..4].iter().map(|k| format!("drawable-{k}/star.png")).collect::<Vec<_>>());
+    let err = s.execute("file.exportLayers", &p).unwrap_err().to_string();
+    assert!(err.contains("drawable-xxxhdpi/star.png") && !err.contains("drawable-mdpi/star.png"), "{err}");
+    assert!(!xml.exists() && pngs_exist(), "nothing written or removed");
+    assert!(s.execute("file.exportLayers", &json!({"ids": [icon], "layout": "android", "dir": d, "replace": [1]})).is_err());
+    // With `replace`, the drawable is written and the PNGs it supersedes are removed.
+    let mut p = to_xml.clone();
+    p["replace"] = json!(true);
+    let r = ex(&mut s, "file.exportLayers", p);
+    assert!(xml.is_file());
+    assert!(pngs.iter().all(|p| !p.exists()), "the stale PNGs are gone");
+    assert_eq!(r["removed"].as_array().map(Vec::len), Some(5), "{r}");
+    // Drawable -> PNGs: the same both ways.
+    let to_png = json!({"ids": [icon], "layout": "android", "dir": d, "vectorDrawables": false});
+    let err = s.execute("file.exportLayers", &to_png).unwrap_err().to_string();
+    assert!(err.contains("drawable/star.xml"), "{err}");
+    assert!(xml.is_file() && !pngs.iter().any(|p| p.exists()));
+    let mut p = to_png.clone();
+    p["replace"] = json!(true);
+    let r = ex(&mut s, "file.exportLayers", p);
+    assert!(pngs_exist() && !xml.exists());
+    assert_eq!(r["removed"], json!(["drawable/star.xml"]));
+    // Exporting the same form again needs nothing replaced, and other files are never touched.
+    let r = ex(&mut s, "file.exportLayers", to_png);
+    assert!(r.get("removed").is_none(), "{r}");
+    assert!(unrelated.iter().all(|f| std::fs::read(f).is_ok_and(|b| b == b"keep")));
+    // `replace` is Android's, and a boolean.
+    assert!(s.execute("file.exportLayers", &json!({"ids": [icon], "layout": "ios", "replace": true})).is_err());
+    assert!(s.execute("file.exportLayers", &json!({"ids": [icon], "layout": "android", "replace": "maybe"})).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_layout_zips_like_the_flat_export() {
     let mut s = Session::new();
     let id = layer(&mut s, "Logo");
