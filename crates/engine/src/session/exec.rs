@@ -295,7 +295,9 @@ impl Session {
             self.tool.table_cell = None;
         }
         if edit {
-            self.record(uid, spec.history.then_some(spec.label), bdoc, bsel, bpage);
+            // A font stand-in is the session's: the text it refits is no undo step of its own.
+            let undoable = spec.history && !crate::fonts::SESSION_FONT_COMMANDS.contains(&spec.id);
+            self.record(uid, undoable.then_some(spec.label), bdoc, bsel, bpage);
         }
     }
 

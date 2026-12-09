@@ -392,3 +392,84 @@ fn stand_in_commands_refuse_parameters_of_the_wrong_type() {
     let set = figcraft_text::user_stand_ins().0;
     assert!(!set.iter().any(|e| ["3", "true"].contains(&e.family.as_str())), "nothing set under a number or a boolean");
 }
+
+/// A stand-in is the session's, not an edit: setting or clearing one adds no undo step, and the
+/// text it refits fits what draws in every open tab and in every state undo and redo go back to.
+#[test]
+fn a_stand_in_refits_every_open_document_and_its_undo_states() {
+    let mut s = Session::new();
+    use base64::Engine as _;
+    let load = |s: &mut Session, family: &str, advance: u16| {
+        let bytes = crate::text_behaviour_tests::synthetic_mono_font_with_advance(family, advance);
+        s.execute("text.loadFont", &json!({"data": base64::engine::general_purpose::STANDARD.encode(bytes)})).unwrap();
+    };
+    load(&mut s, "FigCraft Tabs Baseline", 500);
+    let target = "FigCraft Tabs Target";
+    load(&mut s, target, 777);
+    let missing_family = "FigCraft Missing In Two Tabs";
+    // The first tab: its text, then an edit after it to undo.
+    let a = text(&mut s, missing_family);
+    s.execute("text.refit", &json!({})).unwrap();
+    s.execute("text.create", &json!({"text": "after", "x": 0, "y": 300})).unwrap();
+    let first = s.active;
+    // The second tab, active while the stand-in is set.
+    s.execute("file.new", &json!({})).unwrap();
+    assert_ne!(s.active, first);
+    let b = text(&mut s, missing_family);
+    s.execute("text.refit", &json!({})).unwrap();
+    let second = s.active;
+    let fits = |s: &Session, id| {
+        let n = s.doc().unwrap().node(id).unwrap();
+        figcraft_text::auto_size(n).is_some_and(|(w, _)| (w - n.width).abs() < 1e-6)
+    };
+    let before_b = width(&s, b);
+    let depth = s.undo_depth();
+    // Every state of both tabs kept for undo and redo holds its text in the size it draws at.
+    let kept_states_fit = |s: &Session| {
+        for ds in &s.docs {
+            for e in ds.history.undo.iter().chain(&ds.history.redo) {
+                for id in [a, b] {
+                    let Some(n) = e.doc.node(id).filter(|n| matches!(&n.kind, NodeKind::Text(t) if t.style.font_family == missing_family)) else {
+                        continue;
+                    };
+                    let w = figcraft_text::auto_size(n).map(|(w, _)| w);
+                    assert_eq!(w, Some(n.width), "{} in a state of {:?}", id.0, e.label);
+                }
+            }
+        }
+    };
+
+    let r = s.execute("text.standIn", &json!({"family": missing_family, "use": [target]})).unwrap();
+    assert_eq!(refitted(&r), vec![b.0], "the active tab's layers");
+    assert_ne!(width(&s, b), before_b);
+    assert!(fits(&s, b));
+    assert_eq!(s.undo_depth(), depth, "no undo step");
+    let in_stand_in = width(&s, b);
+    s.active = first;
+    assert!(fits(&s, a), "the other tab fits the stand-in too");
+    kept_states_fit(&s);
+
+    // Undo and redo go back to states measured in the stand-in, which stays set.
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(fits(&s, a));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(fits(&s, a));
+    s.active = second;
+    let undone = s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(undone["undone"], json!(true), "the tab's own refit, not the stand-in");
+    assert!(fits(&s, b));
+    assert_eq!(figcraft_text::find_face(missing_family, "Regular").map(|f| f.family.clone()).as_deref(), Some(target));
+    s.execute("edit.redo", &json!({})).unwrap();
+
+    // Cleared: both tabs fit the face that draws again, with no undo step either.
+    let depth = s.undo_depth();
+    s.execute("text.clearStandIn", &json!({"family": missing_family})).unwrap();
+    assert_eq!(s.undo_depth(), depth);
+    assert!(fits(&s, b));
+    assert_ne!(width(&s, b), in_stand_in, "no longer the stand-in's width");
+    kept_states_fit(&s);
+    s.active = first;
+    assert!(fits(&s, a));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(fits(&s, a));
+}

@@ -277,10 +277,20 @@ fn string_values(vars: &Variables, id: &str) -> Vec<String> {
 /// layers whose size changed. Families match however they are spelt (case, spaces, hyphens), as
 /// they do when text draws ([`figcraft_text::stand_in_key`]).
 pub fn refit(doc: &mut Document, under: Option<&[NodeId]>, families: Option<&[String]>) -> Vec<NodeId> {
+    let ids = stale(doc, under, families);
+    if !ids.is_empty() {
+        let before = doc.clone();
+        doc.mark_dirty(ids.iter().copied());
+        crate::normalize(doc, &before);
+    }
+    ids
+}
+
+/// The layers [`refit`] would resize, without changing anything.
+fn stale(doc: &Document, under: Option<&[NodeId]>, families: Option<&[String]>) -> Vec<NodeId> {
     let want: Option<BTreeSet<String>> = families.map(|f| f.iter().map(|x| figcraft_text::stand_in_key(x)).collect());
     let scope: Option<BTreeSet<NodeId>> = under.map(|ids| ids.iter().flat_map(|i| doc.subtree(*i)).collect());
-    let ids: Vec<NodeId> = doc
-        .nodes()
+    doc.nodes()
         .filter(|n| scope.as_ref().is_none_or(|s| s.contains(&n.id)))
         .filter(|n| {
             let NodeKind::Text(t) = &n.kind else { return false };
@@ -292,13 +302,55 @@ pub fn refit(doc: &mut Document, under: Option<&[NodeId]>, families: Option<&[St
                 && figcraft_text::auto_size(n).is_some_and(|(w, h)| (w - n.width).abs() > 1e-6 || (h - n.height).abs() > 1e-6)
         })
         .map(|n| n.id)
-        .collect();
-    if !ids.is_empty() {
-        let before = doc.clone();
-        doc.mark_dirty(ids.iter().copied());
-        crate::normalize(doc, &before);
+        .collect()
+}
+
+/// The commands that change what draws for the whole session rather than edit a document: the
+/// text they refit is no undo step, since undo doesn't bring the stand-in it was measured in back.
+pub(crate) const SESSION_FONT_COMMANDS: &[&str] = &["text.standIn", "text.clearStandIn"];
+
+/// After a stand-in for `families` changed: auto-sizing text in them fits what now draws in every
+/// open document, and in the states their undo and redo go back to, so no undo or tab shows a box
+/// measured in the old face. The active document's change is left to the command's bookkeeping
+/// (no undo step, [`SESSION_FONT_COMMANDS`]); the others' are recorded the same way. Returns the
+/// active document's layers whose size changed.
+fn refit_session(s: &mut Session, families: &[String]) -> Vec<NodeId> {
+    let active = s.ds().ok().map(|d| d.uid);
+    let mut refitted = Vec::new();
+    let mut others = Vec::new();
+    let refit_kept = |doc: &mut std::sync::Arc<Document>| {
+        if !stale(doc, None, Some(families)).is_empty() {
+            refit(std::sync::Arc::make_mut(doc), None, Some(families));
+        }
+    };
+    for ds in &mut s.docs {
+        ds.history.undo.iter_mut().chain(ds.history.redo.iter_mut()).for_each(|e| refit_kept(&mut e.doc));
+        // A version or text preview shown in the document's place stays as it is; the document
+        // itself, kept beside it, fits.
+        if let Some(p) = ds.preview.as_mut() {
+            refit_kept(&mut p.doc);
+            continue;
+        }
+        if let Some(doc) = ds.text_preview.as_mut() {
+            refit_kept(doc);
+            continue;
+        }
+        if stale(&ds.doc, None, Some(families)).is_empty() {
+            continue;
+        }
+        let before = ds.doc.clone();
+        let ids = refit(ds.doc_mut(), None, Some(families));
+        if Some(ds.uid) == active {
+            refitted = ids;
+        } else {
+            ds.revision += 1;
+            others.push((ds.uid, before, ds.selection.clone(), ds.page));
+        }
     }
-    ids
+    for (uid, before, selection, page) in others {
+        s.record(uid, None, before, selection, page);
+    }
+    refitted
 }
 
 /// [`refit`] in the open document, if there is one.
@@ -355,7 +407,7 @@ fn set_stand_in(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let set = figcraft_text::set_stand_in(&family, &uses).map_err(|why| bad(cmd, why))?;
     let not_installed: Vec<&String> = set.uses.iter().filter(|u| !figcraft_text::has_family(u)).collect();
-    let refitted = refit_open(s, None, Some(std::slice::from_ref(&set.family)));
+    let refitted = refit_session(s, std::slice::from_ref(&set.family));
     let mut out = stand_in_json(&set);
     out["notInstalled"] = json!(not_installed);
     out["refitted"] = json!(refitted);
@@ -395,7 +447,7 @@ fn clear_stand_in(s: &mut Session, p: &Value) -> Result<Value> {
         (None, false) => return Err(bad(cmd, "pass `family`, or `all: true` to clear every stand-in")),
     };
     let families: Vec<String> = cleared.into_iter().map(|c| c.family).collect();
-    let refitted = if families.is_empty() { Vec::new() } else { refit_open(s, None, Some(&families)) };
+    let refitted = if families.is_empty() { Vec::new() } else { refit_session(s, &families) };
     Ok(json!({"cleared": families, "refitted": refitted}))
 }
 
@@ -435,7 +487,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "text.standIn",
             "Set font stand-in",
-            "{family (a family that isn't installed), use: [installed families, best first]}  text in `family` draws in the first of `use` that is installed, ahead of the built-in stand-ins (SF Pro: Inter) and the default face, for the rest of the session (FIGCRAFT_FONT_STAND_INS sets them at start-up); replaces what was set for it. Only what draws changes: the family stays listed as missing (text.missingFonts names the stand-in under shownIn) and the layers keep its name; auto-sizing text in it fits the new face. Refused when `family` is installed, when none of `use` is, or for empty names → {family, use, drawsWith, from, notInstalled: [those of use that aren't installed], refitted: [ids]}",
+            "{family (a family that isn't installed), use: [installed families, best first]}  text in `family` draws in the first of `use` that is installed, ahead of the built-in stand-ins (SF Pro: Inter) and the default face, for the rest of the session (FIGCRAFT_FONT_STAND_INS sets them at start-up); replaces what was set for it. Only what draws changes: the family stays listed as missing (text.missingFonts names the stand-in under shownIn) and the layers keep its name; auto-sizing text in it fits the new face in every open document and in what their undo and redo go back to. A setting of the session, not an undo step. Refused when `family` is installed, when none of `use` is, or for empty names → {family, use, drawsWith, from, notInstalled: [those of use that aren't installed], refitted: [ids]}",
             true,
             set_stand_in
         ),
@@ -449,7 +501,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "text.clearStandIn",
             "Clear font stand-in",
-            "{family? | all? (true: every one)}  drops the stand-ins set for `family` (or all of them, those from FIGCRAFT_FONT_STAND_INS too): its text draws in the built-in stand-in or the default face again, and auto-sizing text in it fits that face. Refused when nothing is set for `family` → {cleared: [families], refitted: [ids]}",
+            "{family? | all? (true: every one)}  drops the stand-ins set for `family` (or all of them, those from FIGCRAFT_FONT_STAND_INS too): its text draws in the built-in stand-in or the default face again, and auto-sizing text in it fits that face in every open document and in what their undo and redo go back to; not an undo step. Refused when nothing is set for `family` → {cleared: [families], refitted: [ids]}",
             true,
             clear_stand_in
         ),

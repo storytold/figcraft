@@ -535,7 +535,10 @@ whatever FigCraft's settings say, as above.
   `text.standIn {"family": "SF Pro", "use": ["Pretendard", "Inter"]}` draws a missing family in
   the first installed family of `use` (best first), ahead of the built-in stand-ins and the default
   face, for the rest of the session; it replaces what was set for that family, and auto-sizing text
-  in it fits the new face (`{family, use, drawsWith, from, notInstalled, refitted}`). Only what
+  in it fits the new face in every open document (`refitted` lists the active one's layers), and
+  in the states their undo and redo go back to (`{family, use, drawsWith, from, notInstalled,
+  refitted}`). A stand-in is a setting of the session, not an edit: it is no undo step, and undo
+  doesn't take it back (`text.clearStandIn` does). Only what
   draws changes: the family stays in `text.missingFonts` and the Missing fonts window (`shownIn`
   names the stand-in) and the layers keep its name. It is refused when `family` is installed, when
   none of `use` is, for an empty or overlong name, or when `family` is among `use`.
