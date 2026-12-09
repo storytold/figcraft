@@ -456,20 +456,7 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
         }
         None
     };
-    // Pen pressure comes with touch events (a pen on Windows, a stylus in a browser) or, from a
-    // browser pen that sends pointer events, from the shell (`CanvasState::set_pen_pressure`); a
-    // touch force wins, so a stylus sending both is counted once. A mouse, macOS and Linux tablets
-    // report none and draw at the stroke weight.
-    let force = ctx.input(|i| {
-        i.events.iter().rev().find_map(|e| match e {
-            egui::Event::Touch { force: Some(f), .. } if f.is_finite() && *f > 0.0 => Some(f.clamp(0.0, 1.0)),
-            _ => None,
-        })
-    });
-    let force = force.or(app.canvas.pen_force.take());
-    if force.is_some() {
-        app.canvas.pressure = force;
-    }
+    note_pressure(app, &ctx, kind);
     // A drag held near the edge pans before the move goes out, so it lands on the document point
     // now under the pointer (and the pan goes on while the pointer is still: it asks for frames).
     if kind == Some(PointerKind::Move) && super::autopan::wanted(app, &ctx) {
@@ -493,6 +480,27 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
         false
     } else {
         true
+    }
+}
+
+/// Keep this frame's pen pressure for the press under way. Pen pressure comes with touch events (a
+/// pen on Windows, a stylus in a browser) or, from a browser pen that sends pointer events, from the
+/// shell (`CanvasState::set_pen_pressure`); a touch force wins, so a stylus sending both is counted
+/// once. A mouse, macOS and Linux tablets report none and draw at the stroke weight. A press starts
+/// afresh (a mouse press after a pen that hovered, or pressed something other than the canvas, has
+/// none), its moves update it, and its release clears it (`send`).
+fn note_pressure(app: &mut FigApp, ctx: &egui::Context, kind: Option<PointerKind>) {
+    let force = ctx.input(|i| {
+        i.events.iter().rev().find_map(|e| match e {
+            egui::Event::Touch { force: Some(f), .. } if f.is_finite() && *f > 0.0 => Some(f.clamp(0.0, 1.0)),
+            _ => None,
+        })
+    });
+    let force = force.or(app.canvas.pen_force.take());
+    match kind {
+        Some(PointerKind::Down) => app.canvas.pressure = force,
+        Some(PointerKind::Move) if force.is_some() => app.canvas.pressure = force,
+        _ => {}
     }
 }
 

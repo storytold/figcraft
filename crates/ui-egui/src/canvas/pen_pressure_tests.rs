@@ -95,6 +95,18 @@ fn without_pen_pressure_the_width_stays_constant() {
 }
 
 #[test]
+fn pen_pressure_outside_a_press_stays_out_of_a_later_mouse_stroke() {
+    let mut c = Canvas::new();
+    // A pen reports pressure over the canvas without a press the canvas starts a drag from.
+    for i in 0..5 {
+        let p = c.at(i as f32 * 10.0);
+        c.frame(vec![Event::PointerMoved(p)], Some(0.9));
+    }
+    c.stroke(|_| None, |_| None);
+    assert_eq!(c.last_profile(), None, "the mouse stroke keeps the stroke weight");
+}
+
+#[test]
 fn a_touch_force_in_the_same_frame_wins() {
     let mut c = Canvas::new();
     // The touch says hard to light, the pointer light to hard: the touch is the one counted
