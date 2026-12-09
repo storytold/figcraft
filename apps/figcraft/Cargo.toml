@@ -77,7 +77,8 @@ rustix = { version = "1.1", default-features = false, features = ["std", "proces
 [target.'cfg(target_os = "macos")'.dependencies]
 fmv-macos-events = "=0.1.0"
 # Paste reads the clipboard's public.png as is, keeping the screen density a screenshot records.
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard"] }
+# `NSEvent`: the modifier keys held as the app starts (Shift skips the last session, start_shift.rs).
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard", "NSEvent"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSString"] }
 # Native macOS app menu (whose Quit (⌘Q) asks the app first via the guarded close path, issue
 # #857) and Window menu (so AppKit registers `windowsMenu` and Move & Resize window tiling).
