@@ -22,7 +22,8 @@ pub use easing::{
 };
 pub use eval::{
     EvaluatedNode, MotionFrame, NoMeasure, TextMeasure, animated_nodes, base_position, base_rotation_deg, base_value, evaluate, evaluate_frame,
-    evaluate_measured, evaluate_node, first_drop_shadow, first_gradient, first_layer_blur, keyframed_value_at, refusal, text_unit, value_at,
+    evaluate_measured, evaluate_node, first_drop_shadow, first_gradient, first_layer_blur, keyframed_value_at, refusal, text_base_value, text_unit,
+    value_at,
 };
 pub use track::{Keyframe, NodeMotion, TextUnit, Track};
 pub use value::{AnimProperty, AnimValue, ValueKind, lerp_color, lerp_f64, lerp_vec2};

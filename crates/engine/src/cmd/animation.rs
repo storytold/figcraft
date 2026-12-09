@@ -101,9 +101,10 @@ fn motion_mut(doc: &mut figcraft_doc::Document, node: figcraft_doc::NodeId) -> R
     doc.node_mut(node).map(|n| &mut n.motion).ok_or(EngineError::NoNode(node))
 }
 
-/// A value only the text layout knows: an Auto line height, which the layer's font sets.
-fn layout_value(node: &figcraft_doc::Node, prop: AnimProperty) -> Option<motion::AnimValue> {
-    (prop == AnimProperty::LineHeight).then(|| auto_line_height_percent(node)).flatten().map(motion::AnimValue::Scalar)
+/// A value only the text layout knows: an Auto line height, which the layer's font sets, in the
+/// unit the line height's keys take.
+pub fn layout_value(node: &figcraft_doc::Node, prop: AnimProperty) -> Option<motion::AnimValue> {
+    (prop == AnimProperty::LineHeight).then(|| motion::text_base_value(node, prop, &LaidOutText)).flatten().map(motion::AnimValue::Scalar)
 }
 
 /// The text layout's measures, for laying animated text out again: the editor's preview hands it to

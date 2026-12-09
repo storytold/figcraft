@@ -379,6 +379,25 @@ pub fn text_unit(node: &Node, property: AnimProperty) -> TextUnit {
     }
 }
 
+/// The layer's own line height or letter spacing in the unit its keys take ([`text_unit`]): the
+/// style's number when the units agree, else the same length converted (a px track over a 135%
+/// style shows its px). An Auto line height takes `measure`; `None` when it has no number.
+pub fn text_base_value(node: &Node, property: AnimProperty, measure: &dyn TextMeasure) -> Option<f64> {
+    let style = &node.kind.text()?.style;
+    let unit = text_unit(node, property);
+    let fs = style.font_size;
+    match (property, style.line_height, style.letter_spacing) {
+        (AnimProperty::LineHeight, LineHeight::Pixels(v), _) if unit == TextUnit::Pixels => Some(v),
+        (AnimProperty::LineHeight, LineHeight::Percent(v), _) if unit == TextUnit::Percent => Some(v),
+        (AnimProperty::LineHeight, ..) => in_unit(line_height_px(style, measure)?, fs, unit),
+        (AnimProperty::LetterSpacing, _, LetterSpacing::Pixels(v)) if unit == TextUnit::Pixels => Some(v),
+        (AnimProperty::LetterSpacing, _, LetterSpacing::Percent(v)) if unit == TextUnit::Percent => Some(v),
+        (AnimProperty::LetterSpacing, _, ls) => in_unit(ls.resolve(fs), fs, unit),
+        _ => None,
+    }
+    .filter(|v| v.is_finite())
+}
+
 /// How much of a width change auto-width text takes on its left: all of it when right aligned
 /// (it keeps its right edge), half when centred, none otherwise; the same as an edit to it.
 fn share_of_growth_to_the_left(n: &Node) -> f64 {
@@ -440,15 +459,9 @@ pub fn base_value(node: &Node, property: AnimProperty) -> Option<AnimValue> {
         AnimProperty::Opacity => AnimValue::Scalar(node.opacity as f64),
         AnimProperty::CornerRadius => AnimValue::Scalar(node.corners.radii[0]),
         AnimProperty::FontSize => AnimValue::Scalar(node.kind.text()?.style.font_size),
-        // In the unit the style sets it in ([`text_unit`]). An Auto line height comes from the
-        // font, which only the text layout knows: the keyframe command resolves it.
-        AnimProperty::LineHeight => match node.kind.text()?.style.line_height {
-            LineHeight::Pixels(v) | LineHeight::Percent(v) => AnimValue::Scalar(v),
-            LineHeight::Auto => return None,
-        },
-        AnimProperty::LetterSpacing => match node.kind.text()?.style.letter_spacing {
-            LetterSpacing::Pixels(v) | LetterSpacing::Percent(v) => AnimValue::Scalar(v),
-        },
+        // In the unit its keys take ([`text_unit`]). An Auto line height comes from the font,
+        // which only the text layout knows: the keyframe command resolves it.
+        AnimProperty::LineHeight | AnimProperty::LetterSpacing => AnimValue::Scalar(text_base_value(node, property, &NoMeasure)?),
         AnimProperty::FillColor => match node.fills.get(first_solid(&node.fills)?)?.kind {
             PaintKind::Solid { color } => AnimValue::Color(color),
             _ => return None,
@@ -810,6 +823,39 @@ mod tests {
         (s.line_height, s.letter_spacing) = (LineHeight::Pixels(13.5), LetterSpacing::Pixels(0.7));
         let s = evaluate(&d, page, 1000.0).node(id).unwrap().kind.text().unwrap().style.clone();
         assert_eq!((s.line_height, s.letter_spacing), (LineHeight::Percent(200.0), LetterSpacing::Percent(4.0)));
+    }
+
+    #[test]
+    fn a_hidden_track_reads_the_layer_in_its_own_unit() {
+        use super::super::track::TextUnit;
+        use crate::{LetterSpacing, LineHeight};
+        let (mut d, page, id) = doc_with_text(crate::TextAlignH::Left);
+        let n = d.node_mut(id).unwrap();
+        for prop in [AnimProperty::LineHeight, AnimProperty::LetterSpacing] {
+            let tr = n.motion.track_mut(prop).unwrap();
+            (tr.unit, tr.visible) = (TextUnit::Pixels, false);
+        }
+        // A 10 px font at 135% and 2%: 13.5 px lines and 0.2 px spacing, as px keys would take.
+        let s = &mut n.kind.text_mut().unwrap().style;
+        (s.line_height, s.letter_spacing) = (LineHeight::Percent(135.0), LetterSpacing::Percent(2.0));
+        let n = d.node(id).unwrap();
+        let at = |prop| match super::value_at(n, prop, 500.0) {
+            Some(AnimValue::Scalar(v)) => v,
+            v => panic!("{prop:?}: {v:?}"),
+        };
+        assert!((at(AnimProperty::LineHeight) - 13.5).abs() < 1e-9, "not 135 px");
+        assert!((at(AnimProperty::LetterSpacing) - 0.2).abs() < 1e-9, "not 2 px");
+        // The hidden tracks leave the layer as it is.
+        let s = evaluate(&d, page, 500.0).node(id).unwrap().kind.text().unwrap().style.clone();
+        assert_eq!((s.line_height, s.letter_spacing), (LineHeight::Percent(135.0), LetterSpacing::Percent(2.0)));
+
+        // An Auto line height has a number only where the font is measured: 1.2 × 10 px here.
+        let n = d.node_mut(id).unwrap();
+        n.kind.text_mut().unwrap().style.line_height = LineHeight::Auto;
+        assert_eq!(super::value_at(n, AnimProperty::LineHeight, 500.0), None);
+        assert!(super::text_base_value(n, AnimProperty::LineHeight, &Stand).is_some_and(|v| (v - 12.0).abs() < 1e-9));
+        n.motion.track_mut(AnimProperty::LineHeight).unwrap().unit = TextUnit::Percent;
+        assert!(super::text_base_value(n, AnimProperty::LineHeight, &Stand).is_some_and(|v| (v - 120.0).abs() < 1e-9));
     }
 
     #[test]
