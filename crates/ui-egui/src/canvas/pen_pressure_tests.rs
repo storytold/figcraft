@@ -1,0 +1,105 @@
+//! Pen pressure handed over by the shell (`CanvasState::set_pen_pressure`, the browser's pointer
+//! events): the Pencil records it as the stroke's width profile, a touch force of the same frame
+//! wins over it, and without it the stroke keeps its constant width.
+
+use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, TouchDeviceId, TouchId, TouchPhase, vec2};
+use figcraft_doc::NodeKind;
+use figcraft_engine::Session;
+use serde_json::json;
+
+use crate::{FigApp, NoServices};
+
+struct Canvas {
+    ctx: egui::Context,
+    app: FigApp,
+    time: f64,
+}
+
+impl Canvas {
+    fn new() -> Self {
+        let mut c = Self { ctx: crate::framework::headless_context(), app: FigApp::new(Session::new(), Box::new(NoServices)), time: 0.0 };
+        for _ in 0..3 {
+            c.frame(vec![], None);
+        }
+        c.app.run("tool.set", json!({"tool": "pencil"}));
+        c
+    }
+
+    fn at(&self, dx: f32) -> Pos2 {
+        let r = self.app.canvas.rect;
+        let c = if r.is_positive() { r.center() } else { Pos2::new(720.0, 450.0) };
+        c + vec2(dx - 100.0, (dx / 20.0).sin() * 20.0)
+    }
+
+    /// One frame with `events`; `pen` is what the shell read from its pointer events.
+    fn frame(&mut self, events: Vec<Event>, pen: Option<f32>) {
+        self.time += 1.0 / 60.0;
+        let input =
+            RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0))), time: Some(self.time), events, ..Default::default() };
+        let app = &mut self.app;
+        app.before_input(&self.ctx);
+        app.canvas.set_pen_pressure(pen);
+        let mut out = self.ctx.run_ui(input, |ui| app.ui(ui));
+        out.textures_delta.clear();
+    }
+
+    /// A Pencil stroke across 200 points of the canvas; `pressure(i)` gives each frame's pen
+    /// pressure and `touch(i)` a touch force sent in the same frame.
+    fn stroke(&mut self, pressure: impl Fn(u32) -> Option<f32>, touch: impl Fn(u32) -> Option<f32>) {
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let touched = |pos, i, phase| touch(i).map(|f| Event::Touch { device_id: TouchDeviceId(0), id: TouchId(0), phase, pos, force: Some(f) });
+        let p0 = self.at(0.0);
+        let mut first = vec![Event::PointerMoved(p0), button(p0, true)];
+        first.extend(touched(p0, 0, TouchPhase::Start));
+        self.frame(first, pressure(0));
+        for i in 1..=20 {
+            let p = self.at(i as f32 * 10.0);
+            let mut events = vec![Event::PointerMoved(p)];
+            events.extend(touched(p, i, TouchPhase::Move));
+            self.frame(events, pressure(i));
+        }
+        let end = self.at(200.0);
+        self.frame(vec![button(end, false)], None);
+        self.frame(vec![], None);
+    }
+
+    /// The width scales of the last vector drawn at `t` along it, if it has a width profile.
+    fn scales(&self, t: &[f64]) -> Option<Vec<f64>> {
+        let doc = self.app.session.doc().unwrap();
+        let n = doc.nodes().filter(|n| matches!(n.kind, NodeKind::Vector { .. })).max_by_key(|n| n.id).expect("a pencil stroke");
+        n.stroke.profile().map(|p| t.iter().map(|t| p.scale_at(*t)).collect())
+    }
+
+    /// The width profile of the last vector drawn, as `(start, end)` scales.
+    fn last_profile(&self) -> Option<(f64, f64)> {
+        self.scales(&[0.0, 1.0]).map(|s| (s[0], s[1]))
+    }
+}
+
+#[test]
+fn a_pen_in_pointer_events_draws_a_varying_width() {
+    let mut c = Canvas::new();
+    c.stroke(|i| Some(0.1 + 0.045 * i as f32), |_| None);
+    let (start, end) = c.last_profile().expect("pressure recorded");
+    assert!(start < 0.5 && end > 1.5, "light to hard: {start} → {end}");
+}
+
+#[test]
+fn without_pen_pressure_the_width_stays_constant() {
+    let mut c = Canvas::new();
+    c.stroke(|_| None, |_| None);
+    assert_eq!(c.last_profile(), None, "a mouse: a plain stroke");
+    // Zero, or a value that is not a number, reports no pressure either.
+    c.stroke(|i| Some(if i % 2 == 0 { 0.0 } else { f32::NAN }), |_| None);
+    assert_eq!(c.last_profile(), None);
+}
+
+#[test]
+fn a_touch_force_in_the_same_frame_wins() {
+    let mut c = Canvas::new();
+    // The touch says hard to light, the pointer light to hard: the touch is the one counted
+    // along the stroke.
+    c.stroke(|i| Some(0.1 + 0.045 * i as f32), |i| Some(1.0 - 0.045 * i as f32));
+    let s = c.scales(&[0.25, 0.5, 1.0]).expect("pressure recorded");
+    assert!(s[0] > 1.3 && s[2] < 0.5 && s[0] > s[1] && s[1] > s[2], "the touch's hard to light: {s:?}");
+}
