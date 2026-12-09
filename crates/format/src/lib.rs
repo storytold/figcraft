@@ -235,6 +235,11 @@ pub fn add_image(doc: &mut Document, bytes: Vec<u8>) -> Result<(String, u32, u32
     if video::looks_like_movie(&bytes) {
         return Err(FormatError::Corrupt(video::UNAVAILABLE.to_string()));
     }
+    // A WebM is never an image: one whose video can't be decoded says why, as a HEIF variant does.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(reason) = video::refusal(&bytes) {
+        return Err(FormatError::Corrupt(reason));
+    }
     let (w, h) = stored_dimensions(&bytes).map_err(|e| FormatError::Corrupt(format!("unsupported image: {e}")))?;
     let hash = image_hash(&bytes);
     doc.images.insert(hash.clone(), ImageData::new(Arc::new(bytes), w, h));

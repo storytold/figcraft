@@ -1,9 +1,9 @@
-//! Video fills: a clip made here (H.264 in an MP4) reads as a video, shows its first frame and
-//! plays its frames in order, looping.
+//! Video fills: a clip made here (H.264 in an MP4, AV1 in a WebM) reads as a video, shows its
+//! first frame and plays its frames in order, looping; a WebM that can't be decoded says why.
 
 use std::sync::Arc;
 
-use crate::video::{Clip, Player, poster, test_clip};
+use crate::video::{Clip, Player, poster, test_clip, test_mkv, test_webm};
 
 const SIDE: u32 = 32;
 
@@ -52,4 +52,71 @@ fn a_damaged_clip_is_not_a_video() {
     bytes.truncate(bytes.len() / 3);
     assert!(poster(&bytes).is_none_or(|p| p.width == SIDE));
     assert!(Clip::open(Arc::new(b"\0\0\0\x08ftypisom".to_vec())).is_none());
+}
+
+#[test]
+fn an_av1_webm_is_placed_at_its_size_with_its_first_frame() {
+    let bytes = test_webm(&[40, 200]).unwrap();
+    assert!(crate::video::looks_like_movie(&bytes));
+    assert_eq!(crate::video::size(&bytes), Some((SIDE, SIDE)));
+    assert!(crate::video::refusal(&bytes).is_none());
+    let mut doc = figcraft_doc::Document::new("v");
+    let (hash, w, h) = crate::add_image(&mut doc, bytes.clone()).unwrap();
+    assert_eq!((w, h), (SIDE, SIDE), "a WebM is placed at its own size");
+    assert_eq!(doc.images[&hash].bytes().as_deref().map(Vec::as_slice), Some(bytes.as_slice()), "the file is kept as it came");
+    let first = poster(&bytes).unwrap();
+    assert_eq!((first.width, first.height), (SIDE, SIDE));
+    // Luma 40 of the limited range the clip is tagged with is this grey, the second frame's far lighter.
+    let dark = ((40.0 - 16.0) * 255.0 / 219.0_f64).round() as u8;
+    assert!(grey(&first).abs_diff(dark) <= 4, "the poster is the first frame: {}", grey(&first));
+}
+
+#[test]
+fn an_av1_webm_plays_its_frames_in_order_and_loops() {
+    let bytes = test_webm(&[30, 220, 120, 70]).unwrap();
+    let mut p = Player::new(Clip::open(Arc::new(bytes)).unwrap()).unwrap();
+    let at = |p: &mut Player, t: f64| grey(&p.frame_at(t).unwrap());
+    let shown: Vec<u8> = [0.0, 0.12, 0.25, 0.35].iter().map(|t| at(&mut p, *t)).collect();
+    assert!(shown[0] < shown[3] && shown[3] < shown[2] && shown[2] < shown[1], "{shown:?}");
+    assert!(at(&mut p, 0.41).abs_diff(shown[0]) <= 3, "past its end the clip starts again");
+    assert!(at(&mut p, 0.15).abs_diff(shown[1]) <= 3, "going back decodes from the start");
+    // Its blocks carry no durations: each frame lasts until the next, the last one as long.
+    let (secs, frame) = p.clip().timing();
+    assert!((secs - 0.4).abs() < 1e-9 && (frame - 0.1).abs() < 1e-9, "{secs} {frame}");
+}
+
+/// A WebM whose one track is `codec_id` video holding `frames`.
+fn webm_of(codec_id: &str, frames: Vec<Vec<u8>>) -> Vec<u8> {
+    test_mkv(codec_id, Vec::new(), (SIDE, SIDE), frames.into_iter().map(|f| (f, true))).unwrap()
+}
+
+#[test]
+fn a_vp9_webm_is_refused_with_the_decoders_reason() {
+    use craft_video::vp9::{EncoderConfig, Vp9Encoder};
+    let mut enc = Vp9Encoder::new(EncoderConfig { width: SIDE, height: SIDE, ..EncoderConfig::default() });
+    let (y, chroma) = (vec![90u8; (SIDE * SIDE) as usize], vec![128u8; (SIDE * SIDE / 4) as usize]);
+    let frame = enc.encode_yuv420(&y, &chroma, &chroma);
+    assert!(!frame.is_empty());
+    let bytes = webm_of("V_VP9", vec![frame]);
+    assert!(crate::video::looks_like_movie(&bytes), "it is a movie, so the browser says videos need the desktop app");
+    assert!(crate::video::size(&bytes).is_none() && poster(&bytes).is_none());
+    assert!(Clip::open(Arc::new(bytes.clone())).is_none());
+    let mut doc = figcraft_doc::Document::new("v");
+    let err = crate::add_image(&mut doc, bytes).unwrap_err().to_string();
+    assert!(err.contains("WebM") && err.contains("VP9"), "{err}");
+    assert!(doc.images.is_empty());
+}
+
+#[test]
+fn a_vp8_or_damaged_webm_is_refused_with_a_reason() {
+    let vp8 = webm_of("V_VP8", vec![vec![0; 16]]);
+    let reason = crate::video::refusal(&vp8).unwrap();
+    assert!(reason.contains("VP8"), "{reason}");
+    let mut cut = test_webm(&[40, 200]).unwrap();
+    cut.truncate(24);
+    assert!(crate::video::refusal(&cut).is_some());
+    let mut doc = figcraft_doc::Document::new("v");
+    assert!(crate::add_image(&mut doc, cut).is_err());
+    // Not a WebM: nothing to say here.
+    assert!(crate::video::refusal(&clip(&[40])).is_none());
 }
