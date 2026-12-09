@@ -1,14 +1,15 @@
 //! Sound output for the board timer's music in the browser: the loop in a Web Audio buffer played
 //! over and over through a volume node.
 //!
-//! Browsers keep a page's audio suspended until the person interacts with it, and only a resume
-//! asked for while handling that interaction is sure to be let through. So a click, tap or key on
-//! the page (caught before anything else handles it) resumes the audio whenever music is waiting to
-//! be heard: a timer someone else started before you touched the page plays from your first click.
-//! Music that stopped meanwhile (the timer paused or stopped, or you muted it) is not waiting, so
-//! nothing starts.
+//! Browsers keep a page's audio suspended until the person interacts with it, and only audio made
+//! or resumed while handling that interaction is sure to be let through. The app acts on a click a
+//! frame later, outside it, so from the start of the page every click, tap or key (caught before
+//! anything else handles it) lets the page's audio through, music or not: Start's own click unlocks
+//! the audio its timer then plays on, and a timer someone else started before you touched the page
+//! plays from your first click. Only the timer starts loops, so letting the audio through never
+//! makes a sound by itself, and music that stopped meanwhile doesn't come back.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use wasm_bindgen::JsCast as _;
@@ -25,14 +26,22 @@ const GESTURES: [&str; 4] = ["pointerdown", "pointerup", "touchend", "keydown"];
 
 type Listener = Closure<dyn FnMut(web_sys::Event)>;
 
-#[derive(Default)]
 pub struct WebSound {
+    /// The page's audio, made at the first interaction (or the first loop, if that comes first).
     ctx: Rc<RefCell<Option<AudioContext>>>,
     playing: Option<(AudioBufferSourceNode, GainNode)>,
-    /// A loop plays (or waits for the page's audio to be let through).
-    wanted: Rc<Cell<bool>>,
-    /// The page's interaction listeners, once installed (kept for as long as the page).
-    listeners: Vec<Listener>,
+    /// The page's interaction listeners, kept for as long as the page.
+    _listeners: Vec<Listener>,
+}
+
+/// The page's audio context, made now if there is none yet.
+fn context(ctx: &RefCell<Option<AudioContext>>) -> Result<AudioContext, JsValue> {
+    if let Some(c) = ctx.borrow().as_ref() {
+        return Ok(c.clone());
+    }
+    let c = AudioContext::new()?;
+    *ctx.borrow_mut() = Some(c.clone());
+    Ok(c)
 }
 
 /// Ask the browser to let `ctx` play, and say so in the log when it refuses (the next interaction
@@ -52,33 +61,31 @@ fn resume(ctx: &AudioContext) {
 }
 
 impl WebSound {
+    /// The page's sound output, listening from now on for the interactions that let its audio
+    /// through: in the capture phase, so the canvas's handlers can't keep one from it.
+    pub fn new() -> Self {
+        let ctx: Rc<RefCell<Option<AudioContext>>> = Rc::default();
+        let mut listeners = Vec::new();
+        if let Some(window) = web_sys::window() {
+            for kind in GESTURES {
+                let ctx = ctx.clone();
+                let listener: Listener = Closure::new(move |_: web_sys::Event| match context(&ctx) {
+                    Ok(c) => resume(&c),
+                    Err(e) => log::warn!("no sound output for the timer music: {e:?}"),
+                });
+                match window.add_event_listener_with_callback_and_bool(kind, listener.as_ref().unchecked_ref(), true) {
+                    Ok(()) => listeners.push(listener),
+                    Err(e) => log::warn!("couldn't listen for {kind} to let the timer music play: {e:?}"),
+                }
+            }
+        }
+        Self { ctx, playing: None, _listeners: listeners }
+    }
+
     /// The browser has Web Audio.
     pub fn available(&self) -> bool {
         self.ctx.borrow().is_some()
             || web_sys::window().is_some_and(|w| js_sys::Reflect::has(&w, &JsValue::from_str("AudioContext")).unwrap_or(false))
-    }
-
-    /// Resume the audio from the page's own interactions while music waits for it. Installed once,
-    /// in the capture phase, so the canvas's handlers can't keep the interaction from it.
-    fn listen(&mut self) {
-        if !self.listeners.is_empty() {
-            return;
-        }
-        let Some(window) = web_sys::window() else { return };
-        for kind in GESTURES {
-            let (ctx, wanted) = (self.ctx.clone(), self.wanted.clone());
-            let listener: Listener = Closure::new(move |_: web_sys::Event| {
-                if wanted.get()
-                    && let Some(ctx) = ctx.borrow().as_ref()
-                {
-                    resume(ctx);
-                }
-            });
-            match window.add_event_listener_with_callback_and_bool(kind, listener.as_ref().unchecked_ref(), true) {
-                Ok(()) => self.listeners.push(listener),
-                Err(e) => log::warn!("couldn't listen for {kind} to let the timer music play: {e:?}"),
-            }
-        }
     }
 
     pub fn play(&mut self, pcm: &[f32], rate: u32, volume: f32) -> bool {
@@ -86,8 +93,6 @@ impl WebSound {
         match self.start(pcm, rate, volume) {
             Ok(playing) => {
                 self.playing = Some(playing);
-                self.wanted.set(true);
-                self.listen();
                 true
             }
             Err(e) => {
@@ -98,17 +103,9 @@ impl WebSound {
     }
 
     fn start(&mut self, pcm: &[f32], rate: u32, volume: f32) -> Result<(AudioBufferSourceNode, GainNode), JsValue> {
-        let existing = self.ctx.borrow().clone();
-        let ctx = match existing {
-            Some(ctx) => ctx,
-            None => {
-                let ctx = AudioContext::new()?;
-                *self.ctx.borrow_mut() = Some(ctx.clone());
-                ctx
-            }
-        };
-        // Let through at once when this comes from your own click (Start); otherwise from your next
-        // interaction with the page ([`Self::listen`]).
+        let ctx = context(&self.ctx)?;
+        // Already let through by an earlier interaction, as a rule; where the browser still holds
+        // it, the next interaction lets it through ([`Self::new`]) and the loop plays from then.
         resume(&ctx);
         let len = u32::try_from(pcm.len()).map_err(|_| JsValue::from_str("loop too long"))?;
         let buffer = ctx.create_buffer(1, len.max(1), rate as f32)?;
@@ -132,8 +129,6 @@ impl WebSound {
     }
 
     pub fn stop(&mut self) {
-        // Nothing waits to be heard: a later interaction doesn't start anything.
-        self.wanted.set(false);
         let Some((source, gain)) = self.playing.take() else { return };
         // Faded out, then stopped a moment later.
         let at = self.ctx.borrow().as_ref().map_or(0.0, AudioContext::current_time);

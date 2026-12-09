@@ -105,7 +105,12 @@ pub fn start() {
                     session.live.install(Box::new(figcraft_collab_net::NetLink::new(std::sync::Arc::new(move || ctx.request_repaint()))));
                     let mut fig = FigApp::new(
                         session,
-                        Box::new(WebServices { reduce_motion, ctx: cc.egui_ctx.clone(), host: app_bridge.clone(), sound: Default::default() }),
+                        Box::new(WebServices {
+                            reduce_motion,
+                            ctx: cc.egui_ctx.clone(),
+                            host: app_bridge.clone(),
+                            sound: crate::sound::WebSound::new(),
+                        }),
                     );
                     fig.note_recovered(recovered);
                     // A workspace opens on its files: Home ▸ Online lists the team's.
