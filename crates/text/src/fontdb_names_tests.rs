@@ -292,3 +292,20 @@ fn the_environment_variable_sets_stand_ins_and_notes_what_it_ignores() {
     db.load_stand_ins(" ; ;");
     assert!(db.user_stand_ins().is_empty() && db.stand_in_notes().is_empty());
 }
+
+#[test]
+fn a_stand_in_is_put_back_as_it_was() {
+    let names = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+    let mut db = FontDb::default();
+    db.set_stand_in("SF Pro", &names(&["Inter"])).unwrap();
+    let was = db.user_stand_in("sf-pro");
+    assert_eq!(was.as_ref().map(|s| s.uses.clone()), Some(names(&["Inter"])), "any spelling");
+    db.set_stand_in("SF Pro", &names(&["Roboto"])).unwrap();
+    db.restore_stand_in("SF Pro", was.clone());
+    assert_eq!(db.user_stand_in("SF Pro"), was);
+    assert_eq!(db.user_stand_in("Menlo"), None);
+    db.set_stand_in("Menlo", &names(&["Consolas"])).unwrap();
+    db.restore_stand_in("menlo", None);
+    assert_eq!(db.user_stand_in("Menlo"), None, "none set before: none again");
+    assert_eq!(db.user_stand_ins().len(), 1, "the others are left alone");
+}

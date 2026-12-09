@@ -473,3 +473,123 @@ fn a_stand_in_refits_every_open_document_and_its_undo_states() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(fits(&s, a));
 }
+
+/// Loads a baseline and a wider target font under names of the test's own (see
+/// [`a_stand_in_set_by_command_draws_a_missing_family_that_stays_missing`]); the target's family.
+fn stand_in_fonts(s: &mut Session, prefix: &str) -> String {
+    use base64::Engine as _;
+    for (family, advance) in [(format!("{prefix} Baseline"), 500), (format!("{prefix} Target"), 777)] {
+        let bytes = crate::text_behaviour_tests::synthetic_mono_font_with_advance(&family, advance);
+        s.execute("text.loadFont", &json!({"data": base64::engine::general_purpose::STANDARD.encode(bytes)})).unwrap();
+    }
+    format!("{prefix} Target")
+}
+
+/// Layer `id` is as wide as its text draws.
+fn fits(s: &Session, id: figcraft_doc::NodeId) -> bool {
+    let n = s.doc().unwrap().node(id).unwrap();
+    figcraft_text::auto_size(n).is_some_and(|(w, _)| (w - n.width).abs() < 1e-6)
+}
+
+/// The stand-ins set for `family`'s key, if any.
+fn stand_in_of(family: &str) -> Option<Vec<String>> {
+    let key = figcraft_text::stand_in_key(family);
+    figcraft_text::user_stand_ins().0.into_iter().find(|e| figcraft_text::stand_in_key(&e.family) == key).map(|e| e.uses)
+}
+
+/// A batch that sets a stand-in is one undo step whose undo and redo both show text fitted to the
+/// stand-in, which stays set.
+#[test]
+fn a_batch_that_sets_a_stand_in_undoes_to_text_fitted_to_it() {
+    let mut s = Session::new();
+    let target = stand_in_fonts(&mut s, "FigCraft Batch OK");
+    let missing_family = "FigCraft Missing In A Batch";
+    let id = text(&mut s, missing_family);
+    s.execute("text.refit", &json!({})).unwrap();
+    let before = width(&s, id);
+    let depth = s.undo_depth().0;
+    s.execute(
+        "command.batch",
+        &json!({"commands": [
+            {"command": "text.standIn", "params": {"family": missing_family, "use": [target]}},
+            {"command": "text.create", "params": {"text": "made in the batch", "x": 0, "y": 300}}
+        ]}),
+    )
+    .unwrap();
+    assert_eq!(s.undo_depth().0, depth + 1, "one step: the layer the batch made");
+    assert!(fits(&s, id));
+    assert_ne!(width(&s, id), before);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(fits(&s, id), "the state before the batch, fitted to the stand-in that still draws");
+    assert_eq!(stand_in_of(missing_family), Some(vec![target.clone()]));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(fits(&s, id));
+    s.execute("text.clearStandIn", &json!({"family": missing_family})).unwrap();
+}
+
+/// A batch that fails after setting or clearing a stand-in puts it back with its documents, and
+/// so does a group run outside a command (as plugins run theirs).
+#[test]
+fn a_failed_batch_or_group_puts_the_stand_ins_back() {
+    let mut s = Session::new();
+    let target = stand_in_fonts(&mut s, "FigCraft Batch Fails");
+    let missing_family = "FigCraft Missing In A Failed Batch";
+    let id = text(&mut s, missing_family);
+    s.execute("text.refit", &json!({})).unwrap();
+    let before = width(&s, id);
+    let fail = json!({"command": "node.set", "params": {"ids": [999_999], "props": {"name": "x"}}});
+
+    let set = json!({"command": "text.standIn", "params": {"family": missing_family, "use": [target]}});
+    assert!(s.execute("command.batch", &json!({"commands": [set, fail]})).is_err());
+    assert_eq!(stand_in_of(missing_family), None, "not set");
+    assert_eq!(width(&s, id), before);
+    assert!(fits(&s, id));
+    // A nested batch that fails inside one that goes on.
+    let r = s
+        .execute("command.batch", &json!({"onError": "continue", "commands": [{"command": "command.batch", "params": {"commands": [set, fail]}}]}))
+        .unwrap();
+    assert_eq!(r[0]["ok"], json!(false));
+    assert_eq!(stand_in_of(missing_family), None);
+    assert!(fits(&s, id));
+    // A group run outside a command.
+    let r: crate::Result<()> = s.grouped("Set then fail", |s| {
+        s.execute("text.standIn", &json!({"family": missing_family, "use": [target]}))?;
+        s.execute("node.set", &json!({"ids": [999_999], "props": {"name": "x"}})).map(|_| ())
+    });
+    assert!(r.is_err());
+    assert_eq!(stand_in_of(missing_family), None);
+    assert!(fits(&s, id));
+
+    // Set, then a failed batch that clears it: it stays set, and the text fits it.
+    s.execute("text.standIn", &json!({"family": missing_family, "use": [target]})).unwrap();
+    let in_stand_in = width(&s, id);
+    assert_ne!(in_stand_in, before);
+    // (By family: clearing all would clear the stand-ins of tests running beside this one.)
+    let clear = json!({"command": "text.clearStandIn", "params": {"family": missing_family}});
+    assert!(s.execute("command.batch", &json!({"commands": [clear, fail]})).is_err());
+    assert_eq!(stand_in_of(missing_family), Some(vec![target.clone()]));
+    assert_eq!(width(&s, id), in_stand_in);
+    assert!(fits(&s, id));
+    s.execute("text.clearStandIn", &json!({"family": missing_family})).unwrap();
+    assert!(fits(&s, id));
+}
+
+/// A refused command changes no stand-in and no text.
+#[test]
+fn a_refused_stand_in_command_changes_nothing() {
+    let mut s = Session::new();
+    let target = stand_in_fonts(&mut s, "FigCraft Refused");
+    let missing_family = "FigCraft Missing Refused";
+    let id = text(&mut s, missing_family);
+    s.execute("text.refit", &json!({})).unwrap();
+    let before = width(&s, id);
+    let doc = s.doc().unwrap().clone();
+    for p in [json!({"family": missing_family, "use": [target, ""]}), json!({"family": missing_family, "use": ["FigCraft Not Installed"]})] {
+        assert!(s.execute("text.standIn", &p).is_err());
+    }
+    assert!(s.execute("text.clearStandIn", &json!({"family": missing_family, "all": true})).is_err());
+    assert!(s.execute("text.clearStandIn", &json!({"family": missing_family})).is_err());
+    assert_eq!(stand_in_of(missing_family), None);
+    assert_eq!(width(&s, id), before);
+    assert!(s.doc().unwrap().clone() == doc, "the document is untouched");
+}

@@ -82,6 +82,21 @@ impl Session {
     /// Run a command by id. Mutations become one undo step; a failure or panic leaves the document
     /// as it was.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
+        let mark = crate::fonts::stand_ins_mark(self);
+        self.exec_depth += 1;
+        let result = self.execute_one(id, params);
+        self.exec_depth -= 1;
+        crate::fonts::settle_stand_ins(self, mark, result.is_ok());
+        result
+    }
+
+    /// No command or group is running around the one that just ended: session settings that
+    /// commands change settle now ([`crate::fonts::settle_stand_ins`]).
+    pub(crate) fn at_outermost(&self) -> bool {
+        self.exec_depth == 0 && self.group_depth == 0
+    }
+
+    fn execute_one(&mut self, id: &str, params: &Value) -> Result<Value> {
         let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
         crate::cmd::refuse_unknown_params(id, params)?;
         // A disk refresh manages its own saved baselines and skips busy/live documents. Running
@@ -295,9 +310,7 @@ impl Session {
             self.tool.table_cell = None;
         }
         if edit {
-            // A font stand-in is the session's: the text it refits is no undo step of its own.
-            let undoable = spec.history && !crate::fonts::SESSION_FONT_COMMANDS.contains(&spec.id);
-            self.record(uid, undoable.then_some(spec.label), bdoc, bsel, bpage);
+            self.record(uid, spec.history.then_some(spec.label), bdoc, bsel, bpage);
         }
     }
 

@@ -305,25 +305,81 @@ fn stale(doc: &Document, under: Option<&[NodeId]>, families: Option<&[String]>) 
         .collect()
 }
 
-/// The commands that change what draws for the whole session rather than edit a document: the
-/// text they refit is no undo step, since undo doesn't bring the stand-in it was measured in back.
-pub(crate) const SESSION_FONT_COMMANDS: &[&str] = &["text.standIn", "text.clearStandIn"];
+/// A change of the font stand-ins that the commands running now made: each family's stand-in
+/// before it, to put back when the command (or the batch or group it is part of) fails, and the
+/// families whose text draws differently, to refit once it succeeds. Only the families changed
+/// are put back: the stand-ins are the process's, and other sessions may change others meanwhile.
+#[derive(Debug, Default)]
+pub(crate) struct StandInChange {
+    /// By [`figcraft_text::stand_in_key`]: the family as named, and its stand-in before.
+    before: BTreeMap<String, (String, Option<figcraft_text::StandIn>)>,
+    families: Vec<String>,
+}
+
+/// What [`stand_ins_mark`] keeps: by key, a family's stand-in when a command or group began.
+pub(crate) type StandInMark = BTreeMap<String, Option<figcraft_text::StandIn>>;
+
+/// The stand-ins of `families` are about to change: the first change of each since the outermost
+/// command began keeps what to put back.
+fn touch_stand_ins(s: &mut Session, families: &[String]) {
+    let change = s.stand_in_change.get_or_insert_with(StandInChange::default);
+    for family in families {
+        change.before.entry(figcraft_text::stand_in_key(family)).or_insert_with(|| (family.clone(), figcraft_text::user_stand_in(family)));
+        change.families.push(family.clone());
+    }
+}
+
+/// What a command or group about to run puts the stand-ins it changes back to when it fails, when
+/// a change is under way already (else [`StandInChange::before`]): the stand-ins now of the
+/// families changed so far. Pass it to [`settle_stand_ins`].
+pub(crate) fn stand_ins_mark(s: &Session) -> Option<StandInMark> {
+    let change = s.stand_in_change.as_ref()?;
+    Some(change.before.iter().map(|(key, (family, _))| (key.clone(), figcraft_text::user_stand_in(family))).collect())
+}
+
+/// End a command or group (`ok`: it succeeded) for the stand-ins, `mark` being
+/// [`stand_ins_mark`] from its start. A stand-in is the session's, not a document's: the commands
+/// change no document (no undo step, nothing for a command check to refuse). A command or group
+/// that failed puts back the stand-ins it changed, as its documents are put back, so a refused or
+/// rolled-back command leaves none changed. Once the outermost one has succeeded, text fits what
+/// now draws ([`refit_session`]).
+pub(crate) fn settle_stand_ins(s: &mut Session, mark: Option<StandInMark>, ok: bool) {
+    if !ok {
+        let back: Vec<(String, Option<figcraft_text::StandIn>)> = match (&mark, s.stand_in_change.as_ref()) {
+            // A change was under way when it began: each family as it was then, or before the change.
+            (Some(mark), Some(change)) => {
+                change.before.iter().map(|(key, (family, was))| (family.clone(), mark.get(key).cloned().unwrap_or_else(|| was.clone()))).collect()
+            }
+            (None, Some(_)) => s.stand_in_change.take().map(|c| c.before.into_values().collect()).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        for (family, was) in back {
+            if figcraft_text::user_stand_in(&family) != was {
+                figcraft_text::restore_stand_in(&family, was);
+            }
+        }
+    }
+    if s.at_outermost()
+        && let Some(change) = s.stand_in_change.take()
+    {
+        // A family a failed inner step put back has nothing stale to fit.
+        refit_session(s, &change.families);
+    }
+}
 
 /// After a stand-in for `families` changed: auto-sizing text in them fits what now draws in every
-/// open document, and in the states their undo and redo go back to, so no undo or tab shows a box
-/// measured in the old face. The active document's change is left to the command's bookkeeping
-/// (no undo step, [`SESSION_FONT_COMMANDS`]); the others' are recorded the same way. Returns the
-/// active document's layers whose size changed.
-fn refit_session(s: &mut Session, families: &[String]) -> Vec<NodeId> {
-    let active = s.ds().ok().map(|d| d.uid);
-    let mut refitted = Vec::new();
-    let mut others = Vec::new();
+/// open document, and in the states their undo and redo go back to (a batch's step among them),
+/// so no tab, undo or redo shows a box measured in the old face. Not an undo step: undo doesn't
+/// bring the old stand-in back. A live document only viewed here is left as its session has it.
+fn refit_session(s: &mut Session, families: &[String]) {
+    let read_only: BTreeSet<u64> = s.docs.iter().map(|d| d.uid).filter(|uid| s.live_read_only(*uid).is_some()).collect();
+    let mut changed = Vec::new();
     let refit_kept = |doc: &mut std::sync::Arc<Document>| {
         if !stale(doc, None, Some(families)).is_empty() {
             refit(std::sync::Arc::make_mut(doc), None, Some(families));
         }
     };
-    for ds in &mut s.docs {
+    for ds in s.docs.iter_mut().filter(|d| !read_only.contains(&d.uid)) {
         ds.history.undo.iter_mut().chain(ds.history.redo.iter_mut()).for_each(|e| refit_kept(&mut e.doc));
         // A version or text preview shown in the document's place stays as it is; the document
         // itself, kept beside it, fits.
@@ -339,18 +395,22 @@ fn refit_session(s: &mut Session, families: &[String]) -> Vec<NodeId> {
             continue;
         }
         let before = ds.doc.clone();
-        let ids = refit(ds.doc_mut(), None, Some(families));
-        if Some(ds.uid) == active {
-            refitted = ids;
-        } else {
-            ds.revision += 1;
-            others.push((ds.uid, before, ds.selection.clone(), ds.page));
-        }
+        refit(ds.doc_mut(), None, Some(families));
+        ds.revision += 1;
+        changed.push((ds.uid, before, ds.selection.clone(), ds.page));
     }
-    for (uid, before, selection, page) in others {
+    for (uid, before, selection, page) in changed {
         s.record(uid, None, before, selection, page);
     }
-    refitted
+}
+
+/// The active document's layers in `family` that fit what now draws once the stand-in change
+/// settles ([`settle_stand_ins`]).
+fn to_refit(s: &Session, families: &[String]) -> Vec<NodeId> {
+    match s.ds() {
+        Ok(ds) if s.live_read_only(ds.uid).is_none() => stale(ds.document_itself(), None, Some(families)),
+        _ => Vec::new(),
+    }
 }
 
 /// [`refit`] in the open document, if there is one.
@@ -405,9 +465,10 @@ fn set_stand_in(s: &mut Session, p: &Value) -> Result<Value> {
     if !names.is_empty() && !names.iter().any(|u| figcraft_text::has_family(u)) {
         return Err(bad(cmd, format!("none of {names:?} is installed")));
     }
+    touch_stand_ins(s, &[family.trim().to_string()]);
     let set = figcraft_text::set_stand_in(&family, &uses).map_err(|why| bad(cmd, why))?;
     let not_installed: Vec<&String> = set.uses.iter().filter(|u| !figcraft_text::has_family(u)).collect();
-    let refitted = refit_session(s, std::slice::from_ref(&set.family));
+    let refitted = to_refit(s, std::slice::from_ref(&set.family));
     let mut out = stand_in_json(&set);
     out["notInstalled"] = json!(not_installed);
     out["refitted"] = json!(refitted);
@@ -434,8 +495,16 @@ fn clear_stand_in(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::String(f)) => Some(f.clone()),
         Some(_) => return Err(bad(cmd, "`family` must be a family name")),
     };
+    if family.is_some() == all {
+        return Err(bad(cmd, if all { "pass `family` or `all`, not both" } else { "pass `family`, or `all: true` to clear every stand-in" }));
+    }
+    let touched: Vec<String> = match &family {
+        Some(f) => vec![f.trim().to_string()],
+        None => figcraft_text::user_stand_ins().0.into_iter().map(|e| e.family).collect(),
+    };
+    touch_stand_ins(s, &touched);
     let cleared = match (family, all) {
-        (Some(_), true) => return Err(bad(cmd, "pass `family` or `all`, not both")),
+        (Some(_), true) | (None, false) => Vec::new(),
         (Some(f), false) => {
             let cleared = figcraft_text::clear_stand_ins(Some(&f));
             if cleared.is_empty() {
@@ -444,10 +513,9 @@ fn clear_stand_in(s: &mut Session, p: &Value) -> Result<Value> {
             cleared
         }
         (None, true) => figcraft_text::clear_stand_ins(None),
-        (None, false) => return Err(bad(cmd, "pass `family`, or `all: true` to clear every stand-in")),
     };
     let families: Vec<String> = cleared.into_iter().map(|c| c.family).collect();
-    let refitted = if families.is_empty() { Vec::new() } else { refit_session(s, &families) };
+    let refitted = to_refit(s, &families);
     Ok(json!({"cleared": families, "refitted": refitted}))
 }
 

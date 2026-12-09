@@ -308,6 +308,7 @@ impl Session {
     /// A checkpoint also works between closing the last tab and opening another one.
     fn checkpointed<T>(&mut self, label: Option<&str>, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let before = self.group_checkpoint(label.is_some());
+        let stand_ins_mark = crate::fonts::stand_ins_mark(self);
         // A panic in `f` ends the group like a failure, then goes on to the caller's guard (#1085);
         // the stand-in error only drives the rollback and is never returned.
         let (result, panic) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self))) {
@@ -349,6 +350,9 @@ impl Session {
             self.closed_in_group.clear();
             self.flush_pending_events();
         }
+        // Stand-ins its commands changed go back with its documents when it failed; the outermost
+        // one refits text in them once its step is recorded.
+        crate::fonts::settle_stand_ins(self, stand_ins_mark, result.is_ok());
         if let Some(payload) = panic {
             std::panic::resume_unwind(payload);
         }

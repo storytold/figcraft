@@ -1271,6 +1271,21 @@ impl FontDb {
         self.user_stand_ins.values().cloned().collect()
     }
 
+    /// The user's stand-in for `family` (any spelling), if one is set.
+    pub fn user_stand_in(&self, family: &str) -> Option<StandIn> {
+        self.user_stand_ins.get(&stand_in_key(family)).cloned()
+    }
+
+    /// Put back what [`user_stand_in`](Self::user_stand_in) returned for `family` (to take back a
+    /// change that didn't go through): that entry as it was, or none.
+    pub fn restore_stand_in(&mut self, family: &str, was: Option<StandIn>) {
+        let key = stand_in_key(family);
+        match was {
+            Some(entry) => self.user_stand_ins.insert(key, entry),
+            None => self.user_stand_ins.remove(&key),
+        };
+    }
+
     /// Why entries of [`STAND_INS_ENV`] were ignored.
     pub fn stand_in_notes(&self) -> &[String] {
         &self.stand_in_notes
@@ -1851,6 +1866,17 @@ pub fn clear_stand_ins(family: Option<&str>) -> Vec<StandIn> {
 pub fn user_stand_ins() -> (Vec<StandIn>, Vec<String>) {
     let db = db().read().unwrap_or_else(std::sync::PoisonError::into_inner);
     (db.user_stand_ins(), db.stand_in_notes().to_vec())
+}
+
+/// [`FontDb::user_stand_in`] with the global db.
+pub fn user_stand_in(family: &str) -> Option<StandIn> {
+    db().read().unwrap_or_else(std::sync::PoisonError::into_inner).user_stand_in(family)
+}
+
+/// [`FontDb::restore_stand_in`] with the global db; text is laid out again in what now draws.
+pub fn restore_stand_in(family: &str, was: Option<StandIn>) {
+    db().write().unwrap_or_else(std::sync::PoisonError::into_inner).restore_stand_in(family, was);
+    crate::clear_layout_cache();
 }
 
 /// All family names known to the global db.
