@@ -195,6 +195,47 @@ fn an_image_another_page_still_uses_stays_in_the_file() {
     }
 }
 
+/// The same image on two pages, both placements undone: redoing the second one first brings its
+/// image back with it, though placing it again didn't add the image to the file at the time.
+#[test]
+fn a_layer_redone_out_of_turn_brings_its_image_back() {
+    let (mut s, one, two) = two_pages();
+    let data = png(3);
+    let first = place(&mut s, &data);
+    select(&mut s, two);
+    let second = place(&mut s, &data);
+    assert_eq!(ex(&mut s, "edit.undo", json!({}))["undone"], true);
+    select(&mut s, one);
+    assert_eq!(ex(&mut s, "edit.undo", json!({}))["undone"], true);
+    assert!(!has(&s, first) && !has(&s, second) && s.doc().unwrap().images.is_empty());
+    select(&mut s, two);
+    assert_eq!(ex(&mut s, "edit.redo", json!({}))["redone"], true);
+    assert!(has(&s, second) && !has(&s, first));
+    assert!(images_whole(&s), "Two's layer has its image");
+    select(&mut s, one);
+    assert_eq!(ex(&mut s, "edit.redo", json!({}))["redone"], true);
+    assert!(has(&s, first) && has(&s, second) && images_whole(&s));
+}
+
+/// Deleting the empty page the file opens on moves the opening page, a change of the file too;
+/// it is still a page deletion, undone from the page it was deleted from and not from another.
+#[test]
+fn deleting_the_opening_page_is_undone_only_where_it_was_deleted() {
+    let (mut s, one, two) = two_pages();
+    let three = id_of(&ex(&mut s, "page.add", json!({"name": "Three"})));
+    assert_eq!(s.doc().unwrap().current_page, Some(one), "One opens the file");
+    select(&mut s, two);
+    ex(&mut s, "page.delete", json!({"id": one}));
+    assert_ne!(s.doc().unwrap().current_page, Some(one));
+    select(&mut s, three);
+    let r = ex(&mut s, "edit.undo", json!({}));
+    assert_eq!((r["undone"].clone(), id_of(&r["elsewhere"])), (json!(false), two), "not from an unrelated page");
+    assert!(!s.doc().unwrap().pages.contains(&one));
+    select(&mut s, two);
+    assert_eq!(ex(&mut s, "edit.undo", json!({}))["undone"], true);
+    assert!(s.doc().unwrap().pages.contains(&one));
+}
+
 /// A page's step that a later step on another page changed again waits for that one: undo says
 /// so and changes nothing.
 #[test]
@@ -348,4 +389,31 @@ fn live_redo_never_leaves_a_divider_open() {
     let (doc, page) = (p.doc().unwrap().clone(), p.page().unwrap());
     assert!(doc.is_divider(one));
     assert!(doc.pages.contains(&page) && !doc.is_divider(page), "{page} opens");
+}
+
+/// In a live session too, deleting a page belongs to the page it was deleted from: undo on a
+/// third page leaves it deleted, undo on that page brings it back for everyone.
+#[test]
+fn live_page_deletion_is_undone_only_where_it_was_deleted() {
+    let (mut s, one, two) = two_pages();
+    select(&mut s, two);
+    rect(&mut s, 0.0);
+    let three = id_of(&ex(&mut s, "page.add", json!({"name": "Three"})));
+    select(&mut s, one);
+    let mut room = Room::new(s.doc().unwrap().clone(), 2, 9);
+    let p = room.s(0);
+    select(p, one);
+    ex(p, "page.delete", json!({"id": two}));
+    select(p, three);
+    room.settle();
+    let r = ex(room.s(0), "edit.undo", json!({}));
+    assert_eq!((r["undone"].clone(), id_of(&r["elsewhere"])), (json!(false), one), "not from an unrelated page");
+    room.settle();
+    assert!(!room.server.document().pages.contains(&two));
+    let p = room.s(0);
+    select(p, one);
+    assert_eq!(ex(p, "edit.undo", json!({}))["undone"], true);
+    room.settle();
+    room.check();
+    assert!(room.server.document().pages.contains(&two), "back for everyone");
 }

@@ -84,6 +84,9 @@ pub(crate) struct Step {
     taken: BTreeSet<Target>,
     /// Nodes others created again after this step (by their undo): it never deletes them.
     taken_nodes: BTreeSet<NodeId>,
+    /// The page shown when the step was made (the app says, see
+    /// [`Client::note_step_page`](crate::Client::note_step_page)).
+    pub origin: Option<NodeId>,
 }
 
 /// What `changes` (a batch that turned `pre` into `post`) wrote, oriented `[pre, post]`; with
@@ -141,6 +144,7 @@ impl Step {
             nodes,
             taken: BTreeSet::new(),
             taken_nodes: BTreeSet::new(),
+            origin: None,
             in_flight: None,
         })
     }
@@ -256,6 +260,13 @@ impl Step {
             None
         };
         self.layers().into_iter().filter_map(page_in).collect()
+    }
+
+    /// The page the step belongs to when none of the pages of [`pages`](Self::pages) is left (a
+    /// deleted page): the one shown when it was made. `None` for a step that changed no layer
+    /// (a style, a variable): that belongs to every page.
+    pub fn fallback_page(&self) -> Option<NodeId> {
+        self.origin.filter(|_| !self.layers().is_empty())
     }
 
     /// Whether the two steps changed nothing in common (no layer, no file-wide value), so either

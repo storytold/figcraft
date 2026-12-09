@@ -286,6 +286,22 @@ impl Client {
         steps.iter().map(|s| s.pages(doc)).collect()
     }
 
+    /// For each undo step (`redo`: redo step), oldest first, the page it belongs to when none of
+    /// its [`history_pages`](Self::history_pages) is left: the page shown when it was made
+    /// ([`note_step_page`](Self::note_step_page)); `None` for one that changed no layer.
+    pub fn history_fallback_pages(&self, redo: bool) -> Vec<Option<NodeId>> {
+        let steps = if redo { &self.redo } else { &self.undo };
+        steps.iter().map(Step::fallback_page).collect()
+    }
+
+    /// The user's last edit, if it became an undo step that has no page yet, was made with `page`
+    /// shown.
+    pub fn note_step_page(&mut self, page: NodeId) {
+        if let Some(step) = self.undo.last_mut().filter(|s| s.origin.is_none()) {
+            step.origin = Some(page);
+        }
+    }
+
     /// Whether undo steps (`redo`: redo steps) `i` and `j` changed nothing in common, so either
     /// can go back (or again) on its own.
     pub fn history_independent(&self, redo: bool, i: usize, j: usize) -> bool {

@@ -304,7 +304,11 @@ impl Session {
     /// synced and the step is the user's own ([`live`]); otherwise it is a snapshot of `before`.
     pub(crate) fn record(&mut self, uid: u64, label: Option<&str>, before: Arc<Document>, selection: Vec<NodeId>, page: NodeId) {
         if self.live_doc(uid) {
-            return self.live_edit(uid, label);
+            self.live_edit(uid, label);
+            if label.is_some() {
+                self.live_note_step_page(uid, page);
+            }
+            return;
         }
         let grouped = self.group_depth > 0;
         if let (Some(label), Some(ds)) = (label, self.docs.iter_mut().find(|d| d.uid == uid)) {

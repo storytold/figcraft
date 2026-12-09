@@ -26,8 +26,8 @@ pub struct Footprint {
     pub order: bool,
     /// It changed the file beyond its nodes and images: styles, variables, comments, settings…
     pub file: bool,
-    /// Every node it changed is a page itself (no layer): with `file`, a setting of the file
-    /// kept on its pages, as the page it opens on.
+    /// Every node it changed is a page itself (no layer): with `file` and the page list as it
+    /// was, a setting of the file kept on its pages, as the page it opens on.
     pub only_pages: bool,
     /// It changed the image store (placing an image adds to it).
     pub images: bool,
@@ -60,7 +60,9 @@ impl Footprint {
     /// file (a style, a variable, a setting, the page it opens on), or the page it was made on is
     /// gone too.
     pub fn owners(&self, doc: &Document) -> Option<Vec<NodeId>> {
-        if self.file && self.only_pages {
+        // Adding or deleting a page (the opening one too, which moves the opening page) isn't
+        // such a setting: the page list changed.
+        if self.file && self.only_pages && !self.order {
             return None;
         }
         let open = |p: &NodeId| doc.pages.contains(p) && !doc.is_divider(*p);
@@ -95,9 +97,10 @@ impl Footprint {
         !(self.order && other.order)
     }
 
-    /// Make in `doc` what the step changed as it is in `from` (the other side of the step). The
-    /// image store takes `from`'s, keeping the images layers in the result still use (a later
-    /// step may have placed the same image elsewhere).
+    /// Make in `doc` what the step changed as it is in `from` (the other side of the step). Every
+    /// image a layer in the result uses is in its store, from either side (a step that placed an
+    /// image already in the file didn't change the store, but its layer needs that image); when
+    /// the step changed the store, the images nothing uses any more go.
     pub fn take_from(&self, doc: &mut Document, from: &Document) {
         doc.take_nodes_from(from, &self.nodes);
         if self.order {
@@ -106,16 +109,16 @@ impl Footprint {
         if self.file {
             doc.take_file_data_from(from);
         }
-        if self.images {
-            let used = figcraft_doc::used_images(doc);
-            let mut images = from.images.clone();
-            for (key, image) in &doc.images {
-                if used.contains(key) && !images.contains_key(key) {
-                    images.insert(key.clone(), image.clone());
-                }
+        let used = figcraft_doc::used_images(doc);
+        let mut images = if self.images { from.images.clone() } else { doc.images.clone() };
+        for key in &used {
+            if !images.contains_key(key)
+                && let Some(image) = doc.images.get(key).or_else(|| from.images.get(key))
+            {
+                images.insert(key.clone(), image.clone());
             }
-            doc.images = images;
         }
+        doc.images = images;
     }
 }
 

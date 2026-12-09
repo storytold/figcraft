@@ -114,16 +114,31 @@ impl Session {
         }
     }
 
+    /// Your last edit of document `uid` in its live session, when it became an undo step, was
+    /// made with `page` shown: the step's page once the pages it changed are gone (#3421).
+    pub(crate) fn live_note_step_page(&mut self, uid: u64, page: NodeId) {
+        if let Some(client) = self.live.doc_mut(uid).and_then(|l| l.client.as_mut()) {
+            client.note_step_page(page);
+        }
+    }
+
     /// Which of your undo (`back`) or redo steps in the live session of the file shown undo or
     /// redo of the page shown takes (`None`: no live session).
     pub(crate) fn live_pick(&self, back: bool) -> Option<PagePick> {
         let ds = self.ds().ok()?;
         let client = self.live().client()?;
         let pages = client.history_pages(!back, &ds.doc);
+        let fallback = client.history_fallback_pages(!back);
         let doc = &ds.doc;
+        let open = |p: &NodeId| doc.pages.contains(p) && !doc.is_divider(*p);
+        // As for a file of your own (`Footprint::owners`): the pages it changed layers on, else
+        // (a deleted page) the page it was made on, else every page.
         let owners = |i: usize| {
-            let open: Vec<NodeId> = pages[i].iter().copied().filter(|p| doc.pages.contains(p) && !doc.is_divider(*p)).collect();
-            (!open.is_empty()).then_some(open)
+            let on: Vec<NodeId> = pages[i].iter().copied().filter(open).collect();
+            if !on.is_empty() {
+                return Some(on);
+            }
+            fallback.get(i).copied().flatten().filter(open).map(|p| vec![p])
         };
         Some(pick_for_page(pages.len(), ds.page, owners, |i, j| client.history_independent(!back, i, j)))
     }
