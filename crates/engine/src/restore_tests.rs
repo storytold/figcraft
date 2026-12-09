@@ -319,6 +319,7 @@ fn arrive(script: &Arc<Mutex<Script>>, session: u64, file: &str) {
         network: true,
         access: Access::Edit,
         view: None,
+        comment: None,
     };
     // Two pages: a tab comes back on the second.
     let mut file = Session::new();

@@ -6,6 +6,7 @@
 //! the playhead and carries a diamond that adds or removes a keyframe there.
 
 use egui::{Align2, CornerRadius, Rect, RichText, Sense, Shape, Stroke, Ui, pos2, vec2};
+use figcraft_color::PaintKind;
 use figcraft_doc::NodeId;
 use figcraft_doc::anim::motion::{self, AnimProperty, ClipKind};
 use serde_json::json;
@@ -97,6 +98,7 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui, rect: Rect, t: &Tokens) {
             (ds.doc.clone(), ds.selection.clone())
         };
         crate::panels::right::paints::paints(app, ui, &doc, &sel, true, Some(layer));
+        gradient_body(app, ui, layer, t);
         widgets::separator(ui);
         crate::panels::right::paints::paints(app, ui, &doc, &sel, false, Some(layer));
         widgets::separator(ui);
@@ -257,9 +259,65 @@ fn text_body(app: &mut FigApp, ui: &mut Ui, layer: NodeId, t: &Tokens) {
     });
 }
 
+/// The first gradient fill's stops (position and colour) and handles, under Fill: each at the
+/// playhead with its keyframe diamond. Nothing for a layer without a gradient fill.
+fn gradient_body(app: &mut FigApp, ui: &mut Ui, layer: NodeId, t: &Tokens) {
+    let stops = app.session.doc().ok().and_then(|d| d.node(layer)).and_then(|n| match &n.fills.get(motion::first_gradient(&n.fills)?)?.kind {
+        PaintKind::Gradient(g) => Some(g.stops.len()),
+        _ => None,
+    });
+    let Some(stops) = stops else { return };
+    widgets::sublabels(ui, tr("Gradient"), None);
+    let col = widgets::col_width(ui.available_width()) - 16.0;
+    for i in 0..stops.min(u8::MAX as usize + 1) {
+        let (position, color) = (AnimProperty::GradientStopPosition(i as u8), AnimProperty::GradientStopColor(i as u8));
+        widgets::sublabels(ui, &format!("{} {}", tr("Stop"), i + 1), None);
+        row(ui, ROW_H, |ui| {
+            field(app, ui, layer, position, 0, "%", col);
+            diamond(app, ui, layer, position, t);
+            color_field(app, ui, layer, color, col);
+            diamond(app, ui, layer, color, t);
+        });
+    }
+    for (prop, label) in [(AnimProperty::GradientStart, "Start"), (AnimProperty::GradientEnd, "End"), (AnimProperty::GradientWidth, "Width")] {
+        widgets::sublabels(ui, tr(label), None);
+        row(ui, ROW_H, |ui| {
+            field(app, ui, layer, prop, 0, "X", col);
+            field(app, ui, layer, prop, 1, "Y", col);
+            diamond(app, ui, layer, prop, t);
+        });
+    }
+}
+
+/// A colour's field: its swatch and hex (`#RRGGBBAA` when translucent) at the playhead; a typed
+/// colour is committed as a keyframe there.
+fn color_field(app: &mut FigApp, ui: &mut Ui, layer: NodeId, prop: AnimProperty, col: f32) {
+    let tk = Tokens::get(ui.ctx());
+    let t = app.ui.motion.playhead_ms;
+    let c = app.session.doc().ok().and_then(|d| d.node(layer)).and_then(|n| motion::value_at(n, prop, t)).and_then(|v| v.color());
+    let (r, _) = ui.allocate_exact_size(vec2(col, 24.0), Sense::hover());
+    ui.painter().rect_filled(r, CornerRadius::same(5), tk.field);
+    let Some(c) = c else { return };
+    let sw = Rect::from_min_size(pos2(r.min.x + 4.0, r.center().y - 8.0), vec2(16.0, 16.0));
+    widgets::paint_swatch(ui.painter(), sw, &figcraft_color::Paint::solid(c));
+    let text_r = Rect::from_min_max(pos2(sw.max.x + 8.0, r.min.y), pos2(r.max.x - 4.0, r.max.y));
+    let id = ui.scope_id().with(("mcolor", layer, prop));
+    if let Some(h) = widgets::text_field_inline(ui, id, &c.to_css_hex(), text_r.shrink2(vec2(0.0, 4.0)), regular(11.0))
+        && let Some(next) = figcraft_color::Color::from_hex_or_name(&h)
+    {
+        commit_anim_value(app, layer, prop, motion::AnimValue::Color(next));
+    }
+}
+
+/// What a field shows for one unit of the property's vector parts: a gradient handle shows a
+/// percentage of the box, a position its pixels, a scale the factor itself.
+fn vec_factor(prop: AnimProperty) -> f64 {
+    if prop.is_gradient() { prop.display_factor() } else { 1.0 }
+}
+
 /// A grid field: the value at the playhead, committed as a keyframe there.
 fn field(app: &mut FigApp, ui: &mut Ui, layer: NodeId, prop: AnimProperty, idx: usize, lead: &str, col: f32) {
-    let id = ui.scope_id().with(("mfield", layer, prop as u8, idx));
+    let id = ui.scope_id().with(("mfield", layer, prop, idx));
     let value = value_of(app, layer, prop, idx);
     if let Some(e) = widgets::number_field_mixed(ui, id, Lead::Text(lead), value, "", col, 1.0)
         && let Some(FieldEdit::Set(v) | FieldEdit::Scrub(v, _)) = e.settled()
@@ -281,7 +339,7 @@ fn value_of(app: &FigApp, layer: NodeId, prop: AnimProperty, idx: usize) -> Opti
     })?;
     match v {
         motion::AnimValue::Scalar(x) => Some(x * prop.display_factor()),
-        motion::AnimValue::Vec2(p) => Some(if idx == 0 { p.x } else { p.y }),
+        motion::AnimValue::Vec2(p) => Some(if idx == 0 { p.x } else { p.y } * vec_factor(prop)),
         motion::AnimValue::Color(_) => None,
     }
 }
@@ -294,7 +352,8 @@ fn commit_value(app: &mut FigApp, layer: NodeId, prop: AnimProperty, idx: usize,
     });
     let next = match current {
         Some(motion::AnimValue::Vec2(p)) => {
-            motion::AnimValue::Vec2(if idx == 0 { figcraft_geom::Vec2::new(value as f64, p.y) } else { figcraft_geom::Vec2::new(p.x, value as f64) })
+            let v = value as f64 / vec_factor(prop);
+            motion::AnimValue::Vec2(if idx == 0 { figcraft_geom::Vec2::new(v, p.y) } else { figcraft_geom::Vec2::new(p.x, v) })
         }
         Some(motion::AnimValue::Color(c)) => motion::AnimValue::Color(c),
         None if matches!(prop, AnimProperty::Position | AnimProperty::Scale) => {

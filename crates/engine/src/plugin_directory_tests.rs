@@ -7,7 +7,8 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use figcraft_collab::message::{ClientMsg, NO_PLUGIN_HOSTS, PluginEntry, PluginReply, PluginReq};
+use figcraft_collab::address::team_library;
+use figcraft_collab::message::{ClientMsg, NO_PLUGIN_HOSTS, NO_PLUGIN_TEAM_LIBRARIES, PluginEntry, PluginReply, PluginReq};
 use figcraft_plugin::bundle::{Asset, Bundle, sha256_hex};
 use serde_json::{Value, json};
 
@@ -62,10 +63,13 @@ impl LiveLink for Link {
                 }
             }
             PluginReq::PublishWithHosts { .. } if d.old => PluginReply::Failed { reason: NO_PLUGIN_HOSTS.into() },
-            PluginReq::Publish { bundle } | PluginReq::PublishWithHosts { bundle } => {
+            PluginReq::PublishWithTeamLibraries { .. } if d.old => PluginReply::Failed { reason: NO_PLUGIN_TEAM_LIBRARIES.into() },
+            PluginReq::Publish { bundle } | PluginReq::PublishWithHosts { bundle } | PluginReq::PublishWithTeamLibraries { bundle } => {
                 let b = Bundle::decode(&bundle, usize::MAX).map_err(|e| e.to_string())?;
                 let m = b.check()?;
                 let mut e = entry(&m.id, &m.version, &bundle);
+                e.access = if m.permissions.access == figcraft_plugin::manifest::Access::Write { "write" } else { "read" }.into();
+                e.team_libraries = m.permissions.team_libraries.iter().filter_map(|l| team_library(l).ok()).collect();
                 e.hosts = m.permissions.network.map(|n| n.allowed_domains).unwrap_or_default();
                 d.plugins.push((e.clone(), bundle));
                 PluginReply::Published(e)
@@ -388,19 +392,30 @@ fn a_bundle_asking_for_more_than_the_directory_showed_is_not_installed() {
 
 /// A plugin folder whose plugin reads from `hosts`.
 fn web_folder(tag: &str, version: &str, hosts: &[&str]) -> PathBuf {
+    folder_with(
+        tag,
+        &json!({"id": ID, "name": "Tiny", "version": version, "main": "tiny.wasm", "api": 9,
+                "permissions": {"access": "read", "saveFile": true, "network": {"allowedDomains": hosts}}}),
+    )
+}
+
+/// A plugin folder holding `manifest` and the module it names.
+fn folder_with(tag: &str, manifest: &Value) -> PathBuf {
     let dir = temp(tag);
     std::fs::write(dir.join("tiny.wasm"), wasm()).unwrap();
-    let text = json!({"id": ID, "name": "Tiny", "version": version, "main": "tiny.wasm", "api": 9,
-                      "permissions": {"access": "read", "saveFile": true, "network": {"allowedDomains": hosts}}});
-    std::fs::write(dir.join("figcraft-plugin.json"), text.to_string()).unwrap();
+    std::fs::write(dir.join("figcraft-plugin.json"), manifest.to_string()).unwrap();
     dir
 }
 
-fn publish_web(s: &mut Session, tag: &str, version: &str, hosts: &[&str]) -> Value {
-    let dir = web_folder(tag, version, hosts);
+/// Publish plugin folder `dir` to the scripted directory with its key, then delete the folder.
+fn publish_folder(s: &mut Session, dir: PathBuf) -> crate::Result<Value> {
     let r = s.execute("plugin.directory.publish", &json!({"path": dir.to_string_lossy(), "server": "ws://127.0.0.1:9/?key=k"}));
     let _ = std::fs::remove_dir_all(&dir);
-    r.unwrap()
+    r
+}
+
+fn publish_web(s: &mut Session, tag: &str, version: &str, hosts: &[&str]) -> Value {
+    publish_folder(s, web_folder(tag, version, hosts)).unwrap()
 }
 
 #[test]
@@ -455,6 +470,95 @@ fn a_plugin_that_reads_the_web_is_listed_with_its_hosts_and_installs_once_they_a
     publish_web(&mut s, "web-4", "1.2.0", &["api.example.org", "img.example.org"]);
     let r = s.execute("plugin.directory.updates", &json!({})).unwrap();
     assert_eq!(r["updates"][0]["permissionsChanged"], json!(true), "{r}");
+}
+
+/// Publish a plugin that enables the team libraries `links` (plugin API 11).
+fn publish_team(s: &mut Session, tag: &str, version: &str, links: &[&str]) -> crate::Result<Value> {
+    let manifest = json!({"id": ID, "name": "Tiny", "version": version, "main": "tiny.wasm", "api": 11,
+                          "permissions": {"access": "write", "teamLibraries": links}});
+    publish_folder(s, folder_with(tag, &manifest))
+}
+
+/// The team-list link of file `f1` (it holds no token).
+const KIT: &str = "figcraft://join?host=127.0.0.1:7878&file=f1&team=1";
+
+/// A link's token would reach everyone who can fetch the bundle from the directory: publishing
+/// refuses it before anything is sent.
+#[test]
+fn publishing_refuses_a_team_library_link_that_carries_a_token() {
+    let (mut s, d) = session();
+    for leaky in ["figcraft://join?host=127.0.0.1:7878&file=f1&token=0123456789abcdef", "ws://127.0.0.1:7878/?file=f1&token=0123456789abcdef"] {
+        let e = publish_team(&mut s, "team-token", "1.0.0", &[KIT, leaky]).unwrap_err().to_string();
+        assert!(e.contains("entry 2 of `permissions.teamLibraries` carries a token") && !e.contains("0123456789abcdef"), "{e}");
+    }
+    assert!(d.lock().unwrap().requests.is_empty(), "nothing was sent");
+}
+
+#[test]
+fn a_plugin_that_enables_team_libraries_is_listed_with_them_and_installs_once_they_are_approved() {
+    let (mut s, d) = session();
+    let server = "ws://127.0.0.1:9/";
+    let r = publish_team(&mut s, "team-1", "1.0.0", &[KIT]).unwrap();
+    assert_eq!(r["published"]["teamLibraries"], json!([{"server": "ws://127.0.0.1:7878/", "file": "f1"}]));
+    assert!(matches!(d.lock().unwrap().requests.last(), Some((_, PluginReq::PublishWithTeamLibraries { .. }))));
+    let listed = s.execute("plugin.directory.list", &json!({"server": server})).unwrap();
+    let shown = listed["plugins"][0]["teamLibraries"].clone();
+    assert_eq!(shown, json!([{"server": "ws://127.0.0.1:7878/", "file": "f1"}]));
+    // `confirm` alone doesn't approve them, nor do others, nor a list that can't be read.
+    let err = s.execute("plugin.directory.install", &json!({"id": ID, "confirm": true})).unwrap_err().to_string();
+    assert!(err.contains("`teamLibraries`") && err.contains("ws://127.0.0.1:7878/ file f1"), "{err}");
+    for other in [json!(["127.0.0.1:7878"]), json!([{"server": "ws://127.0.0.1:7878/", "file": "f2"}]), json!("f1"), json!([{"file": "f1"}])] {
+        let err = s.execute("plugin.directory.install", &json!({"id": ID, "confirm": true, "teamLibraries": other})).unwrap_err().to_string();
+        assert!(err.contains("other team libraries"), "{other}: {err}");
+    }
+    assert!(s.prefs.plugins.is_empty());
+    let r = s.execute("plugin.directory.install", &json!({"id": ID, "confirm": true, "teamLibraries": shown})).unwrap();
+    assert_eq!(r["teamLibraries"], shown);
+    assert_eq!(s.prefs.plugins[0].manifest.permissions.team_libraries, [KIT]);
+    // An update that adds one asks again, and shows what it adds.
+    publish_team(&mut s, "team-2", "1.1.0", &[KIT, "127.0.0.1:7879"]).unwrap();
+    let r = s.execute("plugin.directory.updates", &json!({})).unwrap();
+    assert_eq!(r["updates"][0]["permissionsChanged"], json!(true), "{r}");
+    assert_eq!(r["updates"][0]["teamLibraries"][1], json!({"server": "ws://127.0.0.1:7879/", "file": null}));
+    let u = crate::plugin_directory::pending_updates(&s).next().unwrap().entry.clone();
+    assert!(crate::plugin_directory::team_libraries_change(&s.prefs.plugins[0].manifest, &u));
+    let e = s.execute("plugin.directory.install", &json!({"id": ID, "version": "1.1.0", "server": server, "confirm": true})).unwrap_err();
+    assert!(e.to_string().contains("`teamLibraries`"), "{e}");
+    assert_eq!(s.prefs.plugins[0].manifest.version, "1.0.0", "not updated behind the user's back");
+    s.execute(
+        "plugin.directory.install",
+        &json!({"id": ID, "version": "1.1.0", "server": server, "confirm": true, "teamLibraries": u.team_libraries}),
+    )
+    .unwrap();
+    assert_eq!(s.prefs.plugins[0].manifest.version, "1.1.0");
+}
+
+#[test]
+fn a_bundle_enabling_other_team_libraries_than_shown_is_not_installed() {
+    let (mut s, d) = session();
+    let server = "ws://127.0.0.1:9/";
+    publish_team(&mut s, "team-other", "1.0.0", &[KIT]).unwrap();
+    // An older server's entry shows none.
+    d.lock().unwrap().plugins[0].0.team_libraries.clear();
+    s.execute("plugin.directory.list", &json!({"server": server})).unwrap();
+    let err = s.execute("plugin.directory.install", &json!({"id": ID, "confirm": true, "teamLibraries": [KIT]})).unwrap_err().to_string();
+    assert!(err.contains("can't show"), "{err}");
+    // Another server's entry shows another file.
+    let other = team_library("ws://127.0.0.1:7878/?file=f2").unwrap();
+    d.lock().unwrap().plugins[0].0.team_libraries = vec![other.clone()];
+    s.execute("plugin.directory.list", &json!({"server": server})).unwrap();
+    let err = s.execute("plugin.directory.install", &json!({"id": ID, "confirm": true, "teamLibraries": [other]})).unwrap_err().to_string();
+    assert!(err.contains("other team libraries than the directory showed"), "{err}");
+    assert!(s.prefs.plugins.is_empty(), "nothing was installed");
+}
+
+#[test]
+fn an_older_directory_neither_publishes_nor_installs_a_plugin_that_enables_team_libraries() {
+    let (mut s, d) = session();
+    d.lock().unwrap().old = true;
+    let e = publish_team(&mut s, "team-old", "1.0.0", &[KIT]).unwrap_err();
+    assert!(e.to_string().contains("it enables team libraries, which this server's plugin directory can't show"), "{e}");
+    assert!(d.lock().unwrap().plugins.is_empty(), "nothing was kept");
 }
 
 #[test]
