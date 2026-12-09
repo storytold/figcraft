@@ -124,18 +124,43 @@ pub(super) fn player(p: &mut Presenter, ui: &mut Ui, rect: Rect, now: f64, chrom
 /// characters than its `maxLength`, and in a single-line field one line, which Enter ends. Ending
 /// it (Enter there, or a click elsewhere) hands the value to the widget; Escape drops it.
 fn field_editor(p: &mut Presenter, ui: &mut Ui, l: &Layout) {
-    let (_, place, clip) = l.active(p.current);
-    let Some(e) = p.field_edit.as_mut() else { return };
-    let (Some(b), Some(n)) = (l.disp.world_bounds(e.layer), l.disp.node(e.layer)) else {
-        p.field_edit = None;
+    let (root, place, clip) = l.active(p.current);
+    let Some(layer) = p.field_edit.as_ref().map(|e| e.layer) else { return };
+    let id = ui.make_persistent_id(("present_field", layer));
+    // A field no longer on the screen shown (the prototype went to another frame, or an overlay
+    // opened over it or closed with it) ends its typing, as a click elsewhere does.
+    let shown = layer == root || l.disp.is_ancestor(root, layer);
+    let (Some(b), Some(n)) = (l.disp.world_bounds(layer).filter(|_| shown), l.disp.node(layer)) else {
+        ui.memory_mut(|m| m.surrender_focus(id));
+        p.end_field_edit();
         return;
     };
-    let id = ui.make_persistent_id(("present_field", e.layer));
+    let Some(e) = p.field_edit.as_mut() else { return };
     // Escape cancels the edit here, before the presenter would end on it.
     if e.had_focus && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         ui.memory_mut(|m| m.surrender_focus(id));
         p.field_edit = None;
         return;
+    }
+    // Line endings are made one character (a single line's a space) before the box counts them
+    // against its limit, as the canvas counts them.
+    if e.had_focus {
+        let single = e.options.single_line;
+        ui.input_mut(|i| {
+            for ev in &mut i.events {
+                if let egui::Event::Paste(t) | egui::Event::Text(t) = ev
+                    && t.contains('\r')
+                {
+                    *t = t.replace("\r\n", "\n").replace('\r', "\n");
+                }
+                if let egui::Event::Paste(t) | egui::Event::Text(t) = ev
+                    && single
+                    && t.contains('\n')
+                {
+                    *t = t.replace('\n', " ");
+                }
+            }
+        });
     }
     let size = (n.kind.text().map_or(14.0, |t| t.style.font_size) * place.scale).clamp(6.0, 96.0) as f32;
     let rect = place.rect(b);
@@ -151,14 +176,12 @@ fn field_editor(p: &mut Presenter, ui: &mut Ui, l: &Layout) {
         resp.request_focus();
     }
     e.had_focus = resp.has_focus();
-    // Line breaks pasted into one line become spaces, as typing on the canvas makes them.
+    // Whatever else brought a line break into one line (the platform's own input) is a space.
     if o.single_line && e.value.contains(['\n', '\r']) {
         e.value = o.fit(&e.value, usize::MAX);
     }
-    if resp.lost_focus()
-        && let Some(ended) = p.field_edit.take().and_then(super::FieldEdit::ended)
-    {
-        p.widget_texts.push(ended);
+    if resp.lost_focus() {
+        p.end_field_edit();
     }
 }
 

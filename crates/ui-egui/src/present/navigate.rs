@@ -227,6 +227,10 @@ impl Presenter {
         self.temp = None;
         self.held.clear();
         self.key_queue.clear();
+        // The prototype starts over: typing in a widget's field, and widget events waiting for
+        // the copy it is about to drop, go with it.
+        self.field_edit = None;
+        self.widget_events.clear();
         self.design = self.original.clone();
         self.relayout();
         self.arrive(now);

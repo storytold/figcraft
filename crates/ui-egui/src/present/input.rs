@@ -400,16 +400,17 @@ fn play_keys(p: &mut Presenter, ctx: &egui::Context, l: &Layout, root: NodeId, p
 fn widget_click(p: &mut Presenter, doc: &Document, root: NodeId, place: &Place, q: Pos2) -> bool {
     let Some(hit) = layer_at(doc, root, place, q) else { return false };
     let at = place.page(q);
-    if let Some(t) = figcraft_engine::widgets::target_at(doc, hit, at) {
-        p.widget_clicks.push(t);
+    if let Some((w, target)) = figcraft_engine::widgets::target_at(doc, hit, at) {
+        // A field typed in hands its value on first: the click's callback sees it in the state.
+        p.end_field_edit();
+        p.widget_events.push(super::WidgetEvent::Click(w, target));
         return true;
     }
     let Some(f) = figcraft_engine::widgets::field_at(doc, hit, at) else { return false };
     // The field already typed in keeps its typing; another one's value is handed on first.
-    if p.field_edit.as_ref().is_none_or(|e| e.layer != f)
-        && let Some(ended) = p.field_edit.replace(super::FieldEdit::new(doc, f)).and_then(super::FieldEdit::ended)
-    {
-        p.widget_texts.push(ended);
+    if p.field_edit.as_ref().is_none_or(|e| e.layer != f) {
+        p.end_field_edit();
+        p.field_edit = Some(super::FieldEdit::new(doc, f));
     }
     true
 }

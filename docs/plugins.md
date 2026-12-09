@@ -194,8 +194,9 @@ call its plugin back the same way, with the same limits, but on the prototype's 
 file: the widget changes in the prototype only, the file and its undo history stay as they are,
 and restarting the prototype starts the widget over. An interaction on the clicked layer wins over
 the widget. A click on a widget's field there opens a box over it, with the field's placeholder,
-length and single line; Enter in a single-line field, or a click elsewhere, hands the value to the
-plugin on the prototype's copy, and Escape drops it.
+length and single line; Enter in a single-line field, a click elsewhere, or the prototype moving
+to a screen without the field hands the value to the plugin on the prototype's copy (before
+anything that click does to the widget), and Escape or restarting the prototype drops it.
 
 If a callback fails, it is rolled back and its message shown; a plugin that returned an error
 keeps its panel, one that crashed or ran out of fuel or memory loses it.

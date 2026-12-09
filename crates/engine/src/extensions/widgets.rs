@@ -605,7 +605,8 @@ fn set_text(s: &mut Session, p: &Value) -> Result<Value> {
     if !all.contains(&field) {
         return Err(bad(cmd, format!("the widget has no field `{field}` (it has: {})", all.join(", "))));
     }
-    // The field's layers (more than one may show it): the first one's settings apply (API 10).
+    // The field's layers (more than one may show it): the value must suit all of them, so the
+    // strictest of their settings apply (API 10).
     let layers = field_layers(s.doc()?, w, &field);
     let options = strictest(s.doc()?, &layers, None);
     let value = match p.get("value") {

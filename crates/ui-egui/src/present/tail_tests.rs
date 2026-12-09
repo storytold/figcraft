@@ -229,11 +229,13 @@ fn a_widget_without_its_plugin_says_so_and_stays() {
     assert!(toast(&u).is_some_and(|t| t.contains("no plugin")), "{:?}", toast(&u));
 }
 
-/// A widget plugin (API 10) with a field: one line of at most 5 characters with a placeholder.
-/// Inserted or clicked it draws the field empty; an edit draws nothing (the value stays).
+/// A widget plugin (API 10) with a field, one line of at most 5 characters with a placeholder,
+/// and a clickable square `go`. Inserted or clicked it draws the field empty (its state stays);
+/// an edit draws nothing (the value stays).
 fn field_module() -> Vec<u8> {
     let look = json!({"root": {"type": "frame", "name": "Form", "layout": "vertical", "padding": 10, "fill": "#FFFFFF", "children": [
-        {"type": "text", "name": "Name", "field": "name", "text": "", "placeholder": "Your name", "maxLength": 5, "singleLine": true, "size": 14, "width": 160}]}})
+        {"type": "text", "name": "Name", "field": "name", "text": "", "placeholder": "Your name", "maxLength": 5, "singleLine": true, "size": 14, "width": 160},
+        {"type": "rectangle", "name": "Go", "target": "go", "width": 20, "height": 20, "fill": "#0D99FF"}]}})
     .to_string();
     // A field edit when the input holds `"fie` (the event's field), read as one little-endian i32.
     let wat = format!(
@@ -319,6 +321,72 @@ fn a_widget_field_takes_typing_in_the_presented_prototype_within_its_settings() 
     u.frames(2, Vec::new);
     assert!(u.app.ui.present.is_some(), "Escape in the field only ends the typing");
     assert_eq!(typed(&u, field).0, "abc d");
+}
+
+/// Whether a widget's field is being typed in in the presenter.
+fn editing(u: &Harness) -> bool {
+    u.app.ui.present.as_ref().unwrap().field_edit.is_some()
+}
+
+#[test]
+fn a_pasted_windows_line_break_counts_as_one_space_in_the_prototype() {
+    let (mut u, _, field) = field_setup();
+    let at = on_screen(&u, field).center();
+    click(&mut u, at);
+    // At the limit of five, as on the canvas: the line break is one space, and "d" still fits.
+    u.frame(vec![Event::Paste("ab\r\ncd".into())]);
+    u.frame(key(egui::Key::Enter));
+    u.frames(2, Vec::new);
+    assert_eq!(typed(&u, field).0, "ab cd");
+}
+
+#[test]
+fn a_click_on_the_widget_comes_after_the_typing_it_ends() {
+    let (mut u, w, field) = field_setup();
+    let at = on_screen(&u, field).center();
+    click(&mut u, at);
+    u.frame(vec![Event::Text("Ada".into())]);
+    // The click on the widget's square ends the typing: the value reaches the plugin first, and
+    // the click's redraw keeps it in the state.
+    let go = u.app.ui.present.as_ref().unwrap().doc.as_ref().unwrap().node(w).unwrap().children[1];
+    let at = on_screen(&u, go).center();
+    click(&mut u, at);
+    assert_eq!(state(u.app.ui.present.as_ref().unwrap().doc.as_ref().unwrap(), w), r#"{"name":"Ada"}"#);
+    assert_eq!((toast(&u), editing(&u)), (None, false));
+}
+
+#[test]
+fn typing_ends_when_its_field_leaves_the_screen_or_the_prototype_restarts() {
+    let (mut u, w, field) = field_setup();
+    // A button beside the widget on A goes to B.
+    let a = u.app.ui.present.as_ref().unwrap().start();
+    let b = frame(&mut u.app.session, "B", 400.0);
+    let button = id(&u.run("shape.rectangle", json!({"x": 220, "y": 300, "width": 40, "height": 40, "parent": a})));
+    u.run(
+        "proto.interaction.add",
+        json!({"id": button, "trigger": {"type": "onClick"}, "action": {"type": "navigate", "dest": b}, "transition": {"type": "instant"}}),
+    );
+    u.frames(2, Vec::new);
+    let at = on_screen(&u, field).center();
+    click(&mut u, at);
+    u.frame(vec![Event::Text("Bo".into())]);
+    let at = on_screen(&u, button).center();
+    click(&mut u, at);
+    // On B the field is gone: its typing ended and reached the widget on the prototype's copy.
+    assert_eq!(screen(&u), "B");
+    assert!(!editing(&u) && !crate::a11y::field_focused(&u.ctx), "no box left over B");
+    assert_eq!(state(u.app.ui.present.as_ref().unwrap().design.as_ref().unwrap(), w), r#"{"name":"Bo"}"#);
+    // Restarting drops what is being typed with the rest of the prototype's changes.
+    u.app.ui.present.as_mut().unwrap().restart(a, 0.0);
+    u.frames(2, Vec::new);
+    let at = on_screen(&u, field).center();
+    click(&mut u, at);
+    u.frame(vec![Event::Text("Cy".into())]);
+    let now = u.ctx.input(|i| i.time);
+    u.app.ui.present.as_mut().unwrap().restart(a, now);
+    u.frames(2, Vec::new);
+    assert!(!editing(&u) && !crate::a11y::field_focused(&u.ctx), "the box went with the restart");
+    assert_eq!((typed(&u, field).0, toast(&u)), (String::new(), None));
 }
 
 #[test]

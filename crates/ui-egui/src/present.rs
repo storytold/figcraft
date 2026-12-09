@@ -431,13 +431,20 @@ pub struct Presenter {
     uses_pads: bool,
     /// The controller buttons held at the last poll (bit i: standard layout index i).
     pads_held: u32,
-    /// Clicks on widgets' clickable parts (widget, target), for [`Presenter::click_widgets`].
-    widget_clicks: Vec<(NodeId, String)>,
+    /// Clicks on widgets' clickable parts and values typed into their fields, in the order they
+    /// happened, for [`Presenter::click_widgets`].
+    widget_events: Vec<WidgetEvent>,
     /// The widget field being typed in (a click on it starts it).
     field_edit: Option<FieldEdit>,
-    /// Values typed into widgets' fields (the field's text layer, the value), for
-    /// [`Presenter::click_widgets`].
-    widget_texts: Vec<(NodeId, String)>,
+}
+
+/// What the player hands a widget's plugin after the frame.
+#[derive(Clone, Debug, PartialEq)]
+enum WidgetEvent {
+    /// A click on a clickable part: the widget and its target.
+    Click(NodeId, String),
+    /// A value typed into a field: the field's text layer and the value.
+    Text(NodeId, String),
 }
 
 /// A widget's editable field typed in in the prototype: a text box over it, with the field's
@@ -464,8 +471,18 @@ impl FieldEdit {
     }
 
     /// What ending it hands to the widget: the field and its new value, when it changed.
-    fn ended(self) -> Option<(NodeId, String)> {
-        (self.value != self.was).then_some((self.layer, self.value))
+    fn ended(self) -> Option<WidgetEvent> {
+        (self.value != self.was).then_some(WidgetEvent::Text(self.layer, self.value))
+    }
+}
+
+impl Presenter {
+    /// End typing in a widget's field: its value, when it changed, goes to the plugin after
+    /// what happened before it and before what comes after.
+    fn end_field_edit(&mut self) {
+        if let Some(ended) = self.field_edit.take().and_then(FieldEdit::ended) {
+            self.widget_events.push(ended);
+        }
     }
 }
 
@@ -539,9 +556,8 @@ impl Presenter {
             held: Vec::new(),
             uses_pads: false,
             pads_held: 0,
-            widget_clicks: Vec::new(),
+            widget_events: Vec::new(),
             field_edit: None,
-            widget_texts: Vec::new(),
         }
     }
 
