@@ -468,7 +468,7 @@ impl<'a> Exporter<'a> {
                 });
                 if let Some((cp, r)) = clip {
                     s.push_clip_path(&cp, &r);
-                    self.draw_all(s, content, xf, depth);
+                    self.draw_all(s, mask_id, content, xf, depth);
                     s.pop();
                 }
                 return;
@@ -481,7 +481,7 @@ impl<'a> Exporter<'a> {
             let mut ms = sb.surface();
             self.masking += 1;
             // The mask is drawn by itself: a blend in it reaches only the mask.
-            self.scopes.push(Scope::Run(vec![mask_id]));
+            self.scopes.push(Scope::Run { mask: None, layers: vec![mask_id] });
             self.node(&mut ms, mask_id, xf, depth + 1, true);
             self.scopes.pop();
             self.masking -= 1;
@@ -492,13 +492,13 @@ impl<'a> Exporter<'a> {
             s.draw_graphic(krilla::graphic::Graphic::new(stream.clone(), false));
         }
         s.push_mask(Mask::new(stream, kind));
-        self.draw_all(s, content, xf, depth);
+        self.draw_all(s, mask_id, content, xf, depth);
         s.pop();
     }
 
-    /// The layers a mask applies to: the renderer draws them by themselves first.
-    fn draw_all(&mut self, s: &mut Surface, ids: &[NodeId], xf: Affine, depth: usize) {
-        self.scopes.push(Scope::Run(ids.to_vec()));
+    /// The layers mask `mask` applies to: the renderer draws them by themselves first.
+    fn draw_all(&mut self, s: &mut Surface, mask: NodeId, ids: &[NodeId], xf: Affine, depth: usize) {
+        self.scopes.push(Scope::Run { mask: Some(mask), layers: ids.to_vec() });
         for c in ids {
             self.node(s, *c, xf, depth + 1, false);
         }

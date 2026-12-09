@@ -21,8 +21,9 @@ use crate::raster::Raster;
 pub(crate) enum Scope {
     /// A layer drawn by itself first (see [`own_layer`]): its content.
     Layer(NodeId),
-    /// The layers a mask applies to (in z-order), or a mask layer drawn into its soft mask.
-    Run(Vec<NodeId>),
+    /// The layers `mask` applies to (in z-order), or (no `mask`) a mask layer drawn into its soft
+    /// mask.
+    Run { mask: Option<NodeId>, layers: Vec<NodeId> },
 }
 
 /// Whether `n` blends anything by plus darker: itself, a visible fill, stroke or text run paint,
@@ -122,10 +123,10 @@ impl Exporter<'_> {
     pub(crate) fn plus_darker_renders(&self, id: NodeId) -> Option<(Pixmap, Pixmap, View)> {
         let doc = self.doc;
         let view = self.raster_view(figcraft_render::raster_bounds(doc, id)?)?;
-        let (mut roots, root_layer) = match self.scopes.last() {
-            None => (self.page_ids.clone(), None),
-            Some(Scope::Layer(a)) => (vec![*a], Some(*a)),
-            Some(Scope::Run(ids)) => (ids.clone(), None),
+        let (mut roots, root_layer, mask) = match self.scopes.last() {
+            None => (self.page_ids.clone(), None, None),
+            Some(Scope::Layer(a)) => (vec![*a], Some(*a), None),
+            Some(Scope::Run { mask, layers }) => (layers.clone(), None, *mask),
         };
         // In a scope, a background blur or glass reads what lies under the scope on the page, as
         // the PDF draws it (not in soft masks or pattern tiles).
@@ -158,9 +159,23 @@ impl Exporter<'_> {
                 EffectKind::BackgroundBlur(_) | EffectKind::Glass(_) => reads_outside,
                 _ => true,
             });
-        } else if reads_outside && let Some(run) = gather(&mut scene, &roots) {
-            // A mask's layers drawn as one, as the renderer draws them, over what lies under them.
-            roots = vec![run];
+        }
+        // A mask's layers drawn as one, as the renderer draws them over what lies under them:
+        // through their mask (not shown), so their blurs and glass read them as masked. The PDF
+        // masks the image: the mask's coverage comes out of the pixels afterwards.
+        let mut coverage = None;
+        if reads_outside && root_layer.is_none() {
+            let members: Vec<NodeId> = mask.into_iter().chain(roots.iter().copied()).collect();
+            if let Some(m) = mask.and_then(|m| scene.node_mut(m)) {
+                m.show_mask = false;
+            }
+            if let Some(run) = gather(&mut scene, &members) {
+                roots = vec![run];
+                coverage = match mask {
+                    Some(m) => Some(mask_coverage(doc, m, &view)?),
+                    None => None,
+                };
+            }
         }
         backdrop::hide_above(&mut scene, id, &roots);
         // The strokes its frames draw under their children lie under it; the inner shadows its
@@ -210,9 +225,17 @@ impl Exporter<'_> {
                     let pix = backdrop::render_with_backdrop(scene, &page, *root, &around, Some(keep), false)?;
                     let area = tiny_skia::IntRect::from_xywh(i32::try_from(pad).ok()?, i32::try_from(pad).ok()?, view.width, view.height)?;
                     let mut pix = pix.clone_rect(area)?;
-                    if op < 1.0 {
-                        for v in pix.data_mut() {
-                            *v = (f32::from(*v) / op).round().min(255.0) as u8;
+                    let cover = |i: usize| coverage.as_ref().map_or(1.0, |c| c.get(i).copied().unwrap_or(0.0));
+                    for (i, px) in pix.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        let k = op * cover(i);
+                        if k <= 0.0 {
+                            *px = [0; 4];
+                        } else if k < 1.0 {
+                            let a = (f32::from(px[3]) / k).round().min(255.0);
+                            for c in 0..3 {
+                                px[c] = (f32::from(px[c]) / k).round().min(a) as u8;
+                            }
+                            px[3] = a as u8;
                         }
                     }
                     Some(pix)
@@ -250,6 +273,28 @@ fn gather(scene: &mut Document, run: &[NodeId]) -> Option<NodeId> {
         scene.reparent(*id, group, None).ok()?;
     }
     Some(group)
+}
+
+/// How much of what mask `mask` applies to shows through it over `view`, pixel by pixel (its
+/// alpha or luminance, as the renderer masks).
+fn mask_coverage(doc: &Document, mask: NodeId, view: &View) -> Option<Vec<f32>> {
+    let mut cov = doc.clone();
+    cov.node_mut(mask)?.show_mask = false;
+    let parent = cov.node(mask)?.parent?;
+    // A white layer over the whole area, through the mask.
+    let k = view.scale.max(1e-9);
+    let (w, h) = (f64::from(view.width) / k, f64::from(view.height) / k);
+    let white = cov.create(parent, NodeKind::Rectangle, "", 0.0, 0.0, w, h).ok()?;
+    let to_parent = cov.world_transform(parent).inverse();
+    let n = cov.node_mut(white)?;
+    n.transform = to_parent * figcraft_geom::Affine::translate(view.origin);
+    n.fills = vec![Paint::solid(figcraft_color::Color::WHITE)];
+    n.strokes.clear();
+    n.effects.clear();
+    let group = gather(&mut cov, &[mask, white])?;
+    let mut pix = Pixmap::new(view.width.clamp(1, 16_384), view.height.clamp(1, 16_384))?;
+    figcraft_render::at_layer_depth(0, || figcraft_render::render_nodes_into(&cov, &[group], view, &mut pix));
+    Some(pix.pixels().iter().map(|p| f32::from(p.alpha()) / 255.0).collect())
 }
 
 /// The image `s` that, drawn normally over `under`, gives `with` (premultiplied pixmaps of one
