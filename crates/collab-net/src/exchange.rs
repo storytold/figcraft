@@ -149,7 +149,12 @@ impl Exchange {
                 self.answers.team = Some((file, token));
             }
             ServerMsg::Plugins(r) if self.asked => match *r {
-                PluginReply::Noted => {}
+                // The count once this download is counted: the bundle's answer takes it.
+                PluginReply::Noted { installs } => {
+                    if let (Some(n), Some(PluginReply::Bundle { entry, .. })) = (installs, self.answers.plugins.as_mut()) {
+                        entry.installs = Some(n);
+                    }
+                }
                 // A bundle from a server that counts installs: say it arrived in full, which
                 // counts it, before the exchange ends.
                 PluginReply::BundleWithInstalls { entry, bundle } => {

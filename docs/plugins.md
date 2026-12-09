@@ -248,8 +248,8 @@ decides who gets the key and moderates what's there.
 The list shows each plugin's latest version, author (as the publisher typed it), how many times it
 was installed ("12 installs"; a server that doesn't count installs shows none), size, the
 access it asks for and, for a plugin that [reads the web](#using-plugins), the hosts it reads
-from; the search filters it. The server counts a download of a plugin as an install once the app
-says all of it arrived, any version and updates included, at most once a day from one address, so
+from; the search filters it. The server counts a download of a plugin as an install once it is
+complete (the server sent all of it and the app says all of it arrived), any version and updates included, at most once a day from one address, so
 reinstalling or refreshing doesn't add to it; after an install, the row shows the new count.
 **Install** opens a confirmation that lists what the plugin asks
 permission to do (read or edit the document, the commands it may call, whether it draws a widget,

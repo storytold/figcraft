@@ -287,7 +287,7 @@ impl Directory {
             }
             PluginReq::Unpublish { id, version } => self.unpublish(&id, version.as_deref()).map_or_else(failed, PluginReply::Removed),
             // The hub counts it against the bundle it sent (`Backend::plugin_sent`).
-            PluginReq::Received { .. } => PluginReply::Noted,
+            PluginReq::Received { .. } => PluginReply::Noted { installs: None },
         }
     }
 

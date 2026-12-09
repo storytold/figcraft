@@ -74,7 +74,7 @@ impl LiveLink for Link {
                 d.plugins.retain(|(e, _)| e.id != id);
                 PluginReply::Removed(vec!["all".into()])
             }
-            PluginReq::Received { .. } => PluginReply::Noted,
+            PluginReq::Received { .. } => PluginReply::Noted { installs: None },
         })
     }
 }

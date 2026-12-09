@@ -415,7 +415,8 @@ fn background_requests_ask_a_plugin_directory() {
 }
 
 /// A bundle from a directory that counts installs is acknowledged once it has arrived, which counts
-/// it; the answer is still the bundle. From a server that doesn't count, nothing more is sent.
+/// it; the answer is the bundle, with the count the server gives once it is counted. From a server
+/// that doesn't count, nothing more is sent.
 #[test]
 fn a_counted_bundle_is_acknowledged_once_it_has_arrived() {
     let entry = PluginEntry { id: "org.example.p".into(), installs: Some(3), ..PluginEntry::default() };
@@ -423,10 +424,11 @@ fn a_counted_bundle_is_acknowledged_once_it_has_arrived() {
     let answers = [
         directory(PluginReply::ReadyWithHosts { publisher: false }),
         directory(PluginReply::BundleWithInstalls { entry: entry.clone(), bundle: vec![1, 2] }),
-        directory(PluginReply::Noted),
+        directory(PluginReply::Noted { installs: Some(5) }),
     ];
     let (reply, sent) = background(fetch(), &answers);
-    assert!(matches!(reply, NetReply::Plugins(Ok(PluginReply::Bundle { entry: e, bundle })) if e == entry && bundle == [1, 2]));
+    let counted = PluginEntry { installs: Some(5), ..entry.clone() };
+    assert!(matches!(reply, NetReply::Plugins(Ok(PluginReply::Bundle { entry: e, bundle })) if e == counted && bundle == [1, 2]));
     assert!(
         matches!(sent.as_slice(), [ClientMsg::OpenPlugins(o), ClientMsg::Plugins(PluginReq::Fetch { .. }), ClientMsg::Plugins(PluginReq::Received { id })]
             if message::reads_plugin_installs(&o.client_version) && id == "org.example.p"),

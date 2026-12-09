@@ -493,7 +493,7 @@ fn only_downloads_that_arrive_in_full_count() {
     let open = ClientMsg::OpenPlugins(OpenPlugins { protocol: PROTOCOL, key: String::new(), client_version: client_version() });
     let received = || ClientMsg::Plugins(PluginReq::Received { id: ID.into() });
     let fetch = || ClientMsg::Plugins(PluginReq::Fetch { id: ID.into(), version: None });
-    let noted = |raw: &mut Raw| assert_eq!(raw.next(), ServerMsg::Plugins(Box::new(PluginReply::Noted)));
+    let noted = |raw: &mut Raw| assert_eq!(raw.next(), ServerMsg::Plugins(Box::new(PluginReply::Noted { installs: None })));
     // Cut off: the client goes without saying it has the bundle.
     let mut raw = Raw::connect(addr);
     raw.send(&open);
@@ -511,14 +511,56 @@ fn only_downloads_that_arrive_in_full_count() {
     raw.send(&ClientMsg::Plugins(PluginReq::Received { id: "org.example.other".into() }));
     noted(&mut raw);
     assert_eq!(listed_installs(&mut raw), Some(0), "neither a cut-off download nor a false claim counts");
-    // Arrived in full: it counts, once.
+    // Arrived in full (and written out): it counts, once, and the answer gives the count.
     raw.send(&fetch());
     raw.next();
     raw.send(&received());
-    noted(&mut raw);
+    assert_eq!(raw.next(), ServerMsg::Plugins(Box::new(PluginReply::Noted { installs: Some(1) })));
     raw.send(&received());
     noted(&mut raw);
     assert_eq!(listed_installs(&mut raw), Some(1));
+    server.stop();
+}
+
+/// The listing's count once it is `want`, asked for up to two seconds (a download from an app that
+/// doesn't confirm it counts when the server's writer has sent it, a moment after the answer).
+fn listed_installs_by(raw: &mut Raw, want: Option<u64>) -> Option<u64> {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let n = listed_installs(raw);
+        if n == want || std::time::Instant::now() > until {
+            return n;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// An app from before the counts can't say it has a bundle: its download counts once the server
+/// has written it all out, its answers stay as it reads them.
+#[test]
+fn downloads_by_older_apps_count_once_written() {
+    let dir = TempDir::new("plugins-installs-legacy");
+    Store::open(dir.path(), config(dir.path()).store()).unwrap().directory().publish(&bundle(ID, "1.0.0")).unwrap();
+    let mut server = crate::start(&config(dir.path())).unwrap();
+    let addr = server.addr();
+    let open = |v: &str| ClientMsg::OpenPlugins(OpenPlugins { protocol: PROTOCOL, key: String::new(), client_version: v.into() });
+    let mut old = Raw::connect(addr);
+    old.send(&open("0.19.0"));
+    old.next();
+    old.send(&ClientMsg::Plugins(PluginReq::Fetch { id: ID.into(), version: None }));
+    assert!(matches!(old.next(), ServerMsg::Plugins(r) if matches!(&*r, PluginReply::Bundle { entry, .. } if entry.installs.is_none())));
+    let mut new = Raw::connect(addr);
+    new.send(&open(&client_version()));
+    new.next();
+    assert_eq!(listed_installs_by(&mut new, Some(1)), Some(1), "an older app's completed download counts");
+    // The same address again that day, through an app that reads hosts only: not again.
+    let mut hosts_only = Raw::connect(addr);
+    hosts_only.send(&open(&format!("0.20.0 {PLUGIN_HOSTS}")));
+    hosts_only.next();
+    hosts_only.send(&ClientMsg::Plugins(PluginReq::Fetch { id: ID.into(), version: None }));
+    hosts_only.next();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert_eq!(listed_installs(&mut new), Some(1));
     server.stop();
 }
 
@@ -545,10 +587,11 @@ fn downloads_count_as_installs_and_only_newer_clients_see_the_counts() {
         raw.send(&ClientMsg::Plugins(PluginReq::Fetch { id: ID.into(), version: None }));
         assert!(matches!(answer(&mut raw), PluginReply::BundleWithInstalls { entry, .. } if entry.installs == Some(1)));
         raw.send(&ClientMsg::Plugins(PluginReq::Received { id: ID.into() }));
-        assert_eq!(answer(&mut raw), PluginReply::Noted);
+        assert_eq!(answer(&mut raw), PluginReply::Noted { installs: Some(1) });
         assert_eq!(listed_installs(&mut raw), Some(1));
     }
-    // Clients from before the counts get the answers they read, without them.
+    // Clients from before the counts get the answers they read, without them (their downloads
+    // from this address don't count again today).
     for version in [format!("0.20.0 {PLUGIN_HOSTS}"), "0.19.0".to_string()] {
         let mut raw = Raw::connect(addr);
         raw.send(&open(&version));

@@ -61,11 +61,19 @@ pub use limits::{Admission, Block, ip_blocks, ip_key};
 pub use queue::wide_block;
 #[cfg(test)]
 use queue::{BlockUse, Blocks};
-use queue::{Charges, HubIn, InFlight, Line, Out, Push};
+use queue::{Charges, HubIn, InFlight, Line, Out, Push, Written};
 
 /// Most messages the hub handles before it sends what they produced (bounds the delay a burst
 /// adds).
 const BURST: usize = 256;
+
+/// A plugin's bundle sent to a client that says when it has one: counted once its writer has
+/// written it (`written`) and the client has said it has it (`received`), in either order.
+struct Delivery {
+    id: String,
+    written: bool,
+    received: bool,
+}
 
 /// What a connection is for.
 enum Kind {
@@ -78,9 +86,9 @@ enum Kind {
     Library { file: String, access: Access, link: Option<String> },
     /// Using the plugin directory; `publisher`: with the server's key; `hosts`: its client reads the
     /// hosts plugins read from the web (`message::PLUGIN_HOSTS`); `installs`: and how many times
-    /// they were installed (`message::PLUGIN_INSTALLS`); `sent`: the plugin whose bundle it was
-    /// sent last, until the client says it has it (`PluginReq::Received`).
-    Plugins { publisher: bool, hosts: bool, installs: bool, sent: Option<String> },
+    /// they were installed (`message::PLUGIN_INSTALLS`); `delivery`: the bundle sent last to a
+    /// client that says when it has one, until it is counted.
+    Plugins { publisher: bool, hosts: bool, installs: bool, delivery: Option<Delivery> },
     /// Publishing without the key, or managing the file `owns` with its owner token; `comments`:
     /// its client reads comment links.
     Hosting { owns: Option<String>, comments: bool },
@@ -257,6 +265,7 @@ impl<B: Backend> Hub<B> {
                     self.client_message(&file, id, msg, None);
                 }
             }
+            HubIn::Written(w) => self.written(w),
             HubIn::Remove(id) => {
                 if let Some(file) = self.local.clone()
                     && let Err(why) = self.remove_peer(&file, id)
@@ -327,25 +336,42 @@ impl<B: Backend> Hub<B> {
                 ClientMsg::Ping => self.answer(conn, &ServerMsg::Pong),
                 _ => self.kick(&[conn], "only library requests are spoken on this connection"),
             },
-            Some(Kind::Plugins { publisher, hosts, installs, sent }) => match msg {
-                // The client has the bundle sent last in full: a completed download, once.
+            Some(Kind::Plugins { publisher, hosts, installs, .. }) => match msg {
+                // The client has the bundle sent last in full: once its writer has written it
+                // too, a completed download.
                 ClientMsg::Plugins(PluginReq::Received { id }) => {
-                    if sent.as_deref() == Some(id.as_str()) {
-                        self.set_sent(conn, None);
-                        self.backend.plugin_sent(ip, &id);
+                    let written = match self.delivery(conn) {
+                        Some(Some(d)) if d.id == id && !d.received => {
+                            d.received = true;
+                            d.written
+                        }
+                        _ => return self.answer(conn, &ServerMsg::Plugins(Box::new(PluginReply::Noted { installs: None }))),
+                    };
+                    // Otherwise answered when the writer says it wrote the bundle.
+                    if written {
+                        self.delivered(conn, ip, &id);
                     }
-                    self.answer(conn, &ServerMsg::Plugins(Box::new(PluginReply::Noted)));
                 }
                 ClientMsg::Plugins(req) => {
                     let (publisher, hosts, installs) = (*publisher, *hosts, *installs);
                     let reply = self.backend.plugins(ip, publisher, req);
-                    // Only a client that reads the counts says when it has a bundle.
                     let bundle = match &reply {
-                        PluginReply::Bundle { entry, .. } if hosts && installs => Some(entry.id.clone()),
+                        PluginReply::Bundle { entry, .. } => Some(entry.id.clone()),
                         _ => None,
                     };
-                    self.set_sent(conn, bundle);
+                    // A client that reads the counts also says when it has a bundle.
+                    let confirms = hosts && installs;
+                    if let Some(slot) = self.delivery(conn) {
+                        *slot = bundle.clone().filter(|_| confirms).map(|id| Delivery { id, written: false, received: false });
+                    }
                     self.answer(conn, &ServerMsg::Plugins(Box::new(reply.for_client(hosts, installs))));
+                    // The writer reports the bundle once it is written and flushed (never if the
+                    // connection fails first; a full queue loses the report, not the download).
+                    if let Some(id) = bundle
+                        && let Some(c) = self.conns.get(&conn)
+                    {
+                        let _ = c.out.tx.try_send(Out::Written(Written::Plugin { conn, ip, id, confirms }));
+                    }
                 }
                 ClientMsg::Ping => self.answer(conn, &ServerMsg::Pong),
                 _ => self.kick(&[conn], "only plugin directory requests are spoken on this connection"),
@@ -579,15 +605,46 @@ impl<B: Backend> Hub<B> {
         let hosts = message::reads_plugin_hosts(&o.client_version);
         let installs = message::reads_plugin_installs(&o.client_version);
         let ready = PluginReply::Ready { publisher }.for_client(hosts, installs);
-        self.take_in(conn, c, Kind::Plugins { publisher, hosts, installs, sent: None }, &ServerMsg::Plugins(Box::new(ready)));
+        self.take_in(conn, c, Kind::Plugins { publisher, hosts, installs, delivery: None }, &ServerMsg::Plugins(Box::new(ready)));
     }
 
-    /// The plugin whose bundle plugin directory connection `conn` was sent last (`None`: no
-    /// bundle waits for the client to say it has it).
-    fn set_sent(&mut self, conn: u64, bundle: Option<String>) {
-        if let Some(Conn { kind: Kind::Plugins { sent, .. }, .. }) = self.conns.get_mut(&conn) {
-            *sent = bundle;
+    /// Plugin directory connection `conn`'s bundle on its way (`None` inside: none waits).
+    fn delivery(&mut self, conn: u64) -> Option<&mut Option<Delivery>> {
+        match self.conns.get_mut(&conn) {
+            Some(Conn { kind: Kind::Plugins { delivery, .. }, .. }) => Some(delivery),
+            _ => None,
         }
+    }
+
+    /// A connection's writer wrote out a plugin's bundle in full. From a client that doesn't say
+    /// when it has a bundle, that is a completed download; from one that does, it is once the
+    /// client has said so too.
+    fn written(&mut self, w: Written) {
+        let Written::Plugin { conn, ip, id, confirms } = w;
+        if !confirms {
+            self.backend.plugin_sent(ip, &id);
+            return;
+        }
+        let received = match self.delivery(conn) {
+            Some(Some(d)) if d.id == id && !d.written => {
+                d.written = true;
+                d.received
+            }
+            _ => false,
+        };
+        if received {
+            self.delivered(conn, ip, &id);
+        }
+    }
+
+    /// Both the writer and the client say connection `conn` delivered plugin `id`'s bundle: count
+    /// it and answer the client's [`PluginReq::Received`] with the plugin's count.
+    fn delivered(&mut self, conn: u64, ip: IpAddr, id: &str) {
+        if let Some(slot) = self.delivery(conn) {
+            *slot = None;
+        }
+        let installs = self.backend.plugin_sent(ip, id);
+        self.answer(conn, &ServerMsg::Plugins(Box::new(PluginReply::Noted { installs })));
     }
 
     /// An open hosting connection: what the server says about its hosting, then publishing (when

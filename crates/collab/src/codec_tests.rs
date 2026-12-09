@@ -290,7 +290,8 @@ fn samples() -> (Vec<ClientMsg>, Vec<ServerMsg>) {
         ServerMsg::Plugins(Box::new(PluginReply::PublishedWithHosts(PluginEntry { hosts: vec!["a.example".into()], ..entry.clone() }))),
         ServerMsg::Plugins(Box::new(PluginReply::ListWithInstalls(vec![PluginEntry { installs: Some(12), ..entry.clone() }]))),
         ServerMsg::Plugins(Box::new(PluginReply::BundleWithInstalls { entry: PluginEntry { installs: Some(3), ..entry }, bundle: vec![4] })),
-        ServerMsg::Plugins(Box::new(PluginReply::Noted)),
+        ServerMsg::Plugins(Box::new(PluginReply::Noted { installs: Some(7) })),
+        ServerMsg::Plugins(Box::new(PluginReply::Noted { installs: None })),
         ServerMsg::Plugins(Box::new(PluginReply::Removed(vec!["1.0.0".into()]))),
         ServerMsg::Plugins(Box::new(PluginReply::Failed { reason: "no".into() })),
         ServerMsg::Admin(Box::new(AdminReply::Hosted {

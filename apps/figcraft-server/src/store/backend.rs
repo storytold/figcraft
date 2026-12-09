@@ -321,8 +321,8 @@ impl Backend for Store {
         }
     }
 
-    fn plugin_sent(&mut self, ip: IpAddr, id: &str) {
-        self.directory.count_install(ip, id, now() / crate::directory::DAY);
+    fn plugin_sent(&mut self, ip: IpAddr, id: &str) -> Option<u64> {
+        self.directory.count_install(ip, id, now() / crate::directory::DAY)
     }
 
     fn resolve(&mut self, ip: IpAddr, code: &str) -> Result<(String, String), String> {

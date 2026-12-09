@@ -358,8 +358,10 @@ port as everything else; no other service is involved.
   logged). Downloads share a budget of about 32 MiB a second, so many at once are turned away with
   "busy" rather than queued in memory.
 - **Install counts.** A download of a plugin's bundle counts as an install of that plugin (all its
-  versions together) once the app says all of it arrived (one cut off on the way doesn't count, nor
-  does one by an app from before the counts, which can't say so), at most once a day (UTC) from one address (an IPv6 address: its /64), so refreshing,
+  versions together) once it is complete: the server has written all of it out and, for an app
+  that shows counts, the app says all of it arrived (one cut off on the way doesn't count; an app
+  from before the counts can't say so, and its download counts once written). At most one counts a
+  day (UTC) from one address (an IPv6 address: its /64), so refreshing,
   reinstalling or a server restart doesn't inflate it. The count is kept with the plugin's entries in
   `plugins/index.json`, carries on to new versions and is shown in the app's Browse list,
   `plugin.directory.list` and `figcraft-server plugins`. Who counted today is kept in

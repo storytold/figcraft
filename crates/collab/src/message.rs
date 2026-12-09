@@ -1138,8 +1138,9 @@ pub enum PluginReq {
     /// client answers itself [`NO_PLUGIN_HOSTS`] otherwise. Needs the key.
     PublishWithHosts { bundle: Vec<u8> },
     /// The bundle of plugin `id` the server sent last on this connection has arrived in full: a
-    /// completed download, which counts as an install ([`PluginEntry::installs`]). Sent only after
-    /// a [`PluginReply::BundleWithInstalls`]; answered with [`PluginReply::Noted`].
+    /// completed download, which counts as an install ([`PluginEntry::installs`]) once the server
+    /// has also written it all out. Sent only after a [`PluginReply::BundleWithInstalls`];
+    /// answered with [`PluginReply::Noted`], when it is counted.
     Received { id: String },
 }
 
@@ -1184,14 +1185,18 @@ pub enum PluginReply {
     // the `…WithHosts` listing and bundle with each entry's install count.
     /// The entries with their hosts and install counts.
     ListWithInstalls(Vec<PluginEntry>),
-    /// A plugin's entry, its count as it is once this download is through, and its bundle; the
-    /// client says when it has it all ([`PluginReq::Received`]).
+    /// A plugin's entry, its count as it would be with this download, and its bundle; the client
+    /// says when it has it all ([`PluginReq::Received`]), and [`Noted`](Self::Noted) gives the
+    /// count then.
     BundleWithInstalls {
         entry: PluginEntry,
         bundle: Vec<u8>,
     },
-    /// The answer to [`PluginReq::Received`].
-    Noted,
+    /// The answer to [`PluginReq::Received`]: the plugin's install count once the download is
+    /// counted (`None`: the claim matched no bundle sent).
+    Noted {
+        installs: Option<u64>,
+    },
 }
 
 impl PluginReply {
