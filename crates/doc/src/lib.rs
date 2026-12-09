@@ -527,8 +527,8 @@ impl Document {
         }
     }
 
-    /// Whether everything of the file but its nodes, page order and id counter (styles,
-    /// variables, comments, settings…) is the same in `other`.
+    /// Whether everything of the file but its nodes, page order, id counter and image store
+    /// (styles, variables, comments, settings…) is the same in `other`.
     pub fn same_file_data(&self, other: &Document) -> bool {
         let Document {
             name,
@@ -539,7 +539,7 @@ impl Document {
             next_id: _,
             styles,
             variables,
-            images,
+            images: _,
             current_page,
             document_colors,
             comments,
@@ -561,7 +561,6 @@ impl Document {
             && *kind == other.kind
             && *styles == other.styles
             && *variables == other.variables
-            && *images == other.images
             && *current_page == other.current_page
             && *document_colors == other.document_colors
             && *comments == other.comments
@@ -580,7 +579,8 @@ impl Document {
             && *fonts == other.fonts
     }
 
-    /// Take everything of the file but its nodes, page order and id counter from `src` (see
+    /// Take everything of the file but its nodes, page order, id counter and image store from
+    /// `src` (see
     /// [`same_file_data`](Self::same_file_data)).
     pub fn take_file_data_from(&mut self, src: &Document) {
         let Document {
@@ -592,7 +592,7 @@ impl Document {
             next_id: _,
             styles,
             variables,
-            images,
+            images: _,
             current_page,
             document_colors,
             comments,
@@ -614,7 +614,6 @@ impl Document {
         self.kind = kind.clone();
         self.styles.clone_from(styles);
         self.variables.clone_from(variables);
-        self.images.clone_from(images);
         self.current_page = *current_page;
         self.document_colors.clone_from(document_colors);
         self.comments.clone_from(comments);

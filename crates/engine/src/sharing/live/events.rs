@@ -103,8 +103,9 @@ impl Session {
         }
         let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
         ds.doc = doc;
-        if !ds.doc.pages.contains(&ds.page) {
-            ds.page = ds.doc.first_page().unwrap_or(ds.page);
+        // The page shown stays while it opens: it may be gone, or a divider now (#3421).
+        if !ds.doc.pages.contains(&ds.page) || ds.doc.is_divider(ds.page) {
+            ds.page = ds.doc.first_open_page().or_else(|| ds.doc.first_page()).unwrap_or(ds.page);
         }
         if ds.text_edit.as_ref().is_some_and(|t| !ds.doc.contains(t.id)) {
             ds.text_edit = None;

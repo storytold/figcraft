@@ -114,7 +114,7 @@ fn node_find(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"ids": ids, "total": total}))
 }
 
-const HISTORY_PARAMS: &str = "{scope? (\"page\" default: the newest step that changed the page shown, or only the file (styles, variables, page order, deleted pages), taken back on its own when steps on other pages came after it; the page stays shown | \"file\": the file's next step, on whichever page, going there)} → {undone | redone, elsewhere? {id, name, after} (when the page shown has nothing to take back: the page the file's next step is on; after: true when the page's own step waits for a later step on that page that changed the same layers)}";
+const HISTORY_PARAMS: &str = "{scope? (\"page\" default: the newest step that changed layers on the page shown (a page deleted while it showed counts there), or only the file (a style, a variable, a setting), taken back on its own when steps on other pages came after it; the page stays shown | \"file\": the file's next step, on whichever page, going there)} → {undone | redone, elsewhere? {id, name, after} (when the page shown has nothing to take back: the page the file's next step is on; after: true when the page's own step waits for a later step on that page: one that changed the same layers, or any later step when it changed styles, variables or settings)}";
 
 /// `edit.undo` / `edit.redo` (`redo`): by default only steps of the page shown (#3421).
 fn travel(s: &mut Session, p: &Value, redo: bool) -> Result<Value> {

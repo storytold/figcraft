@@ -16,7 +16,7 @@ pub struct HistoryEntry {
 }
 
 /// What one undo step changed.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Footprint {
     /// The nodes it added, removed or changed, ascending.
     pub nodes: Vec<NodeId>,
@@ -24,27 +24,52 @@ pub struct Footprint {
     pub pages: Vec<NodeId>,
     /// It changed the order or the list of pages.
     pub order: bool,
-    /// It changed the file beyond its nodes: styles, variables, comments, settings…
+    /// It changed the file beyond its nodes and images: styles, variables, comments, settings…
     pub file: bool,
+    /// Every node it changed is a page itself (no layer): with `file`, a setting of the file
+    /// kept on its pages, as the page it opens on.
+    pub only_pages: bool,
+    /// It changed the image store (placing an image adds to it).
+    pub images: bool,
+    /// The page shown when it was made: the step's page when none of the pages it changed is
+    /// left (deleting a page from the pages list).
+    pub made_on: NodeId,
 }
 
 impl Footprint {
-    /// What turned `before` into `after`.
-    pub fn of(before: &Document, after: &Document) -> Footprint {
+    /// What turned `before` into `after`, made with `made_on` shown.
+    pub fn of(before: &Document, after: &Document, made_on: NodeId) -> Footprint {
         let nodes = after.changed_ids(before, usize::MAX).unwrap_or_default();
         let pages: BTreeSet<NodeId> = nodes.iter().filter_map(|id| after.page_of(*id).or_else(|| before.page_of(*id))).collect();
-        Footprint { nodes, pages: pages.into_iter().collect(), order: before.pages != after.pages, file: !before.same_file_data(after) }
+        let is_page = |id: &NodeId| after.node(*id).or_else(|| before.node(*id)).is_some_and(|n| n.is_page());
+        Footprint {
+            only_pages: nodes.iter().all(is_page),
+            nodes,
+            pages: pages.into_iter().collect(),
+            order: before.pages != after.pages,
+            file: !before.same_file_data(after),
+            // Images are stored by content hash: the keys say what is there.
+            images: !before.images.keys().eq(after.images.keys()),
+            made_on,
+        }
     }
 
-    /// The pages in `doc` the step belongs to: those its nodes are on that are pages you can open
-    /// there. `None`, every page: it changed the file as a whole (its pages, styles, variables,
-    /// settings…), or none of its pages opens any more.
+    /// The pages in `doc` the step belongs to: those it changed layers on that open there (what
+    /// it changed in the file besides is part of that edit, as an image placed on a page);
+    /// with none of those left, the page it was made on. `None`, every page: it only changed the
+    /// file (a style, a variable, a setting, the page it opens on), or the page it was made on is
+    /// gone too.
     pub fn owners(&self, doc: &Document) -> Option<Vec<NodeId>> {
-        if self.order || self.file {
+        if self.file && self.only_pages {
             return None;
         }
-        let open: Vec<NodeId> = self.pages.iter().copied().filter(|p| doc.pages.contains(p) && !doc.is_divider(*p)).collect();
-        (!open.is_empty()).then_some(open)
+        let open = |p: &NodeId| doc.pages.contains(p) && !doc.is_divider(*p);
+        let on: Vec<NodeId> = self.pages.iter().copied().filter(open).collect();
+        if !on.is_empty() {
+            return Some(on);
+        }
+        let page_edit = !self.nodes.is_empty() || self.order || self.images;
+        (page_edit && open(&self.made_on)).then(|| vec![self.made_on])
     }
 
     /// Whether the step belongs to `page` in `doc` (see [`owners`](Self::owners)).
@@ -52,9 +77,13 @@ impl Footprint {
         self.owners(doc).is_none_or(|o| o.contains(&page))
     }
 
-    /// Whether the two steps changed nothing in common, so either can be taken back without the
-    /// other.
+    /// Whether this step can be taken back (or again) without `other`, a later one: they changed
+    /// no layer in common, not both the page list, and this one changed nothing in the file
+    /// beyond layers and images (a later layer may use a style or variable it made).
     pub fn independent_of(&self, other: &Footprint) -> bool {
+        if self.file {
+            return false;
+        }
         let (mut a, mut b) = (self.nodes.iter().peekable(), other.nodes.iter().peekable());
         while let (Some(x), Some(y)) = (a.peek(), b.peek()) {
             match x.cmp(y) {
@@ -63,10 +92,12 @@ impl Footprint {
                 std::cmp::Ordering::Equal => return false,
             }
         }
-        !((self.order && other.order) || (self.file && other.file))
+        !(self.order && other.order)
     }
 
-    /// Make in `doc` what the step changed as it is in `from` (the other side of the step).
+    /// Make in `doc` what the step changed as it is in `from` (the other side of the step). The
+    /// image store takes `from`'s, keeping the images layers in the result still use (a later
+    /// step may have placed the same image elsewhere).
     pub fn take_from(&self, doc: &mut Document, from: &Document) {
         doc.take_nodes_from(from, &self.nodes);
         if self.order {
@@ -74,6 +105,16 @@ impl Footprint {
         }
         if self.file {
             doc.take_file_data_from(from);
+        }
+        if self.images {
+            let used = figcraft_doc::used_images(doc);
+            let mut images = from.images.clone();
+            for (key, image) in &doc.images {
+                if used.contains(key) && !images.contains_key(key) {
+                    images.insert(key.clone(), image.clone());
+                }
+            }
+            doc.images = images;
         }
     }
 }
@@ -415,7 +456,7 @@ impl DocState {
 
     /// Push a snapshot undo step: the document was `before` (shown with `selection` on `page`).
     pub(crate) fn push_undo(&mut self, label: &str, before: Arc<Document>, selection: Vec<NodeId>, page: NodeId) {
-        let footprint = Arc::new(Footprint::of(&before, &self.doc));
+        let footprint = Arc::new(Footprint::of(&before, &self.doc, page));
         self.history.undo.push(HistoryEntry { label: label.to_string(), doc: before, selection, page, footprint });
         if self.history.undo.len() > self.history.limit.max(1) {
             self.history.undo.remove(0);

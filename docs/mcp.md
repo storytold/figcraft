@@ -671,11 +671,15 @@ whatever FigCraft's settings say, as above.
   made, and show that page. The commands `edit.undo` / `edit.redo`, which Cmd/Ctrl+Z and the Edit
   menu run, work on the page shown by default and stay on it. They take back the newest step
   that changed layers on that page, on its own when steps on other pages came after it (those
-  stay); a step that changed the file as a whole (pages added, deleted or reordered, styles,
-  variables, comments, settings) belongs to every page. With nothing to take back they return
+  stay). What a step changes in the file besides its layers (an image placed on a page) is part
+  of that page's step; a step whose pages are gone (a page deleted from the pages list) belongs
+  to the page shown when it was made; a step that only changed the file (a style, a variable, a
+  setting) belongs to every page. A step that changed styles, variables or settings goes back
+  only after the later steps. With nothing to take back they return
   `{undone: false, elsewhere: {id, name, after}}` (`redone` for redo): the page the file's next
-  step is on, or with `after: true` the page of a later step that changed the same layers and
-  has to be undone (or redone) first. In a live session the same goes for your own steps.
+  step is on, or with `after: true` the page of a later step that has to be undone (or redone)
+  first. An image a later step still uses stays in the file. In a live session the same goes
+  for your own steps, and the page shown never becomes a divider.
   `scope: "file"` gives them the file's history.
 - Programmatic calls never open dialogs.
 - Verify your work: `inspect_document` / `get_node` for numbers, `screenshot` for pixels.

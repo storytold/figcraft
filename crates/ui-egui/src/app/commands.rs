@@ -58,7 +58,7 @@ impl FigApp {
     }
 
     /// Undo and redo take back only the page shown's steps: when it has none, or its step waits
-    /// for a later one on another page that changed the same layers, say which page (#3421).
+    /// for a later one on another page, say which page (#3421).
     fn note_elsewhere(&mut self, id: &str, result: &Value) {
         let Some(elsewhere) = result.get("elsewhere") else { return };
         let Some(name) = elsewhere.get("name").and_then(Value::as_str) else { return };
@@ -67,8 +67,8 @@ impl FigApp {
         let msg = match (id, after) {
             ("edit.undo", false) => crate::i18n::trf("Nothing to undo on this page. The last change was made on {page}.", &page),
             ("edit.redo", false) => crate::i18n::trf("Nothing to redo on this page. The next change was made on {page}.", &page),
-            ("edit.undo", true) => crate::i18n::trf("Undo the change on {page} first: it changed the same layers.", &page),
-            ("edit.redo", true) => crate::i18n::trf("Redo the change on {page} first: it changed the same layers.", &page),
+            ("edit.undo", true) => crate::i18n::trf("Undo the later change on {page} first: this page's change can't go before it.", &page),
+            ("edit.redo", true) => crate::i18n::trf("Redo the change on {page} first: this page's change can't come back before it.", &page),
             _ => return,
         };
         self.toast(msg);

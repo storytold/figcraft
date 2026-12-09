@@ -110,8 +110,8 @@ fn redo_brings_back_a_page_s_step_past_other_pages_steps() {
 }
 
 /// A step belongs to the page it changed, not to the one shown: renaming another page from the
-/// pages list is undone on that page. Deleting a page leaves no page to go to: that step
-/// belongs to every page.
+/// pages list is undone on that page. A deleted page has no page left: the step belongs to the
+/// page it was deleted from, where Undo brings it back, and not to any other.
 #[test]
 fn a_step_belongs_to_the_page_it_changed() {
     let (mut s, one, two) = two_pages();
@@ -124,11 +124,75 @@ fn a_step_belongs_to_the_page_it_changed() {
     assert_eq!(ex(&mut s, "edit.undo", json!({}))["undone"], true);
     assert_eq!(s.doc().unwrap().node(two).unwrap().name, "Two", "the rename is undone on its page");
 
+    let three = id_of(&ex(&mut s, "page.add", json!({"name": "Three"})));
     select(&mut s, one);
     ex(&mut s, "page.delete", json!({"id": two}));
-    assert_eq!(ex(&mut s, "edit.undo", json!({}))["undone"], true, "a deleted page comes back from the page shown");
+    select(&mut s, three);
+    let r = ex(&mut s, "edit.undo", json!({}));
+    assert_eq!((r["undone"].clone(), id_of(&r["elsewhere"])), (json!(false), one), "not from an unrelated page");
+    assert!(!s.doc().unwrap().pages.contains(&two));
+    select(&mut s, one);
+    assert_eq!(ex(&mut s, "edit.undo", json!({}))["undone"], true, "the deleted page comes back from the page it was deleted from");
     assert!(s.doc().unwrap().pages.contains(&two));
     assert_eq!(s.page().unwrap(), one);
+}
+
+/// A small PNG, `seed` making it distinct, as `image.place` takes it.
+fn png(seed: u8) -> String {
+    use base64::Engine;
+    let img = image::RgbImage::from_fn(4, 4, |x, y| image::Rgb([x as u8 * 60, y as u8 * 60, seed]));
+    let mut out = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+    base64::engine::general_purpose::STANDARD.encode(out)
+}
+
+fn place(s: &mut Session, data: &str) -> NodeId {
+    id_of(&ex(s, "image.place", json!({"data": data, "x": 0, "y": 0})))
+}
+
+/// The images a document's layers use are all in its image store.
+fn images_whole(s: &Session) -> bool {
+    let doc = s.doc().unwrap();
+    figcraft_doc::used_images(doc).iter().all(|k| doc.images.contains_key(k))
+}
+
+/// Placing an image adds it to the file's store as well as a layer to the page: it is still
+/// that page's step, not undone from another page.
+#[test]
+fn a_placed_image_is_undone_only_on_its_page() {
+    let (mut s, one, two) = two_pages();
+    let img = place(&mut s, &png(1));
+    select(&mut s, two);
+    let r = ex(&mut s, "edit.undo", json!({}));
+    assert_eq!((r["undone"].clone(), id_of(&r["elsewhere"])), (json!(false), one));
+    assert!(has(&s, img) && images_whole(&s), "the image stays");
+    select(&mut s, one);
+    assert_eq!(ex(&mut s, "edit.undo", json!({}))["undone"], true);
+    assert!(!has(&s, img));
+}
+
+/// The same image placed on two pages: undoing the first placement out of turn keeps the image
+/// the other page's layer still shows, through redo and the file's history too.
+#[test]
+fn an_image_another_page_still_uses_stays_in_the_file() {
+    let (mut s, one, two) = two_pages();
+    let data = png(2);
+    let first = place(&mut s, &data);
+    select(&mut s, two);
+    let second = place(&mut s, &data);
+    select(&mut s, one);
+    assert_eq!(ex(&mut s, "edit.undo", json!({}))["undone"], true);
+    assert!(!has(&s, first) && has(&s, second));
+    assert!(images_whole(&s), "Two's layer keeps its image");
+    assert_eq!(ex(&mut s, "edit.redo", json!({}))["redone"], true);
+    assert!(has(&s, first) && has(&s, second) && images_whole(&s));
+    ex(&mut s, "edit.undo", json!({}));
+    for _ in 0..3 {
+        ex(&mut s, "edit.undo", json!({"scope": "file"}));
+        assert!(images_whole(&s));
+        ex(&mut s, "edit.redo", json!({"scope": "file"}));
+        assert!(images_whole(&s));
+    }
 }
 
 /// A page's step that a later step on another page changed again waits for that one: undo says
@@ -231,4 +295,57 @@ fn live_undo_takes_back_the_page_s_step_and_keeps_other_pages() {
     assert_eq!((doc.node(a).unwrap().name.as_str(), doc.node(b).unwrap().name.as_str()), ("Rectangle", "B edited"), "only Two's step is redone");
     let r = ex(room.s(0), "edit.redo", json!({}));
     assert_eq!((r["redone"].clone(), id_of(&r["elsewhere"])), (json!(false), one), "nothing more of Two: One's step waits there");
+}
+
+/// In a live session, back on a page straight after editing another, undo takes back the older
+/// step of the page shown while the newer edit on the other page stays applied, on the server
+/// and for everyone in the session.
+#[test]
+fn live_undo_reaches_an_older_step_while_a_newer_one_elsewhere_stays() {
+    let (mut s, one, two) = two_pages();
+    let a = rect(&mut s, 0.0);
+    select(&mut s, two);
+    let b = rect(&mut s, 0.0);
+    let mut room = Room::new(s.doc().unwrap().clone(), 2, 5);
+    let p = room.s(0);
+    select(p, one);
+    ex(p, "node.set", json!({"id": a, "props": {"name": "A edited"}}));
+    select(p, two);
+    ex(p, "node.set", json!({"id": b, "props": {"name": "B edited"}}));
+    select(p, one);
+    room.settle();
+    assert_eq!(ex(room.s(0), "edit.undo", json!({}))["undone"], true, "One's older step");
+    room.settle();
+    room.check();
+    let names = |d: &figcraft_doc::Document| (d.node(a).unwrap().name.clone(), d.node(b).unwrap().name.clone());
+    let want = ("Rectangle".to_string(), "B edited".to_string());
+    assert_eq!(names(room.server.document()), want, "the newer edit on Two stays on the server");
+    assert_eq!(names(room.s(1).doc().unwrap()), want, "and for the other person");
+    assert_eq!(room.s(0).page().unwrap(), one, "the page stays");
+}
+
+/// In a live session too, redoing a rename that makes the page shown a divider leaves it for a
+/// page that opens.
+#[test]
+fn live_redo_never_leaves_a_divider_open() {
+    let (mut s, one, two) = two_pages();
+    select(&mut s, two);
+    rect(&mut s, 0.0);
+    select(&mut s, one);
+    let mut room = Room::new(s.doc().unwrap().clone(), 1, 7);
+    let p = room.s(0);
+    select(p, one);
+    ex(p, "page.rename", json!({"id": one, "name": "-"}));
+    assert_eq!(p.page().unwrap(), two, "a divider isn't open");
+    room.settle();
+    assert_eq!(ex(room.s(0), "edit.undo", json!({}))["undone"], true);
+    room.settle();
+    let p = room.s(0);
+    select(p, one);
+    assert_eq!(ex(p, "edit.redo", json!({}))["redone"], true);
+    room.settle();
+    let p = room.s(0);
+    let (doc, page) = (p.doc().unwrap().clone(), p.page().unwrap());
+    assert!(doc.is_divider(one));
+    assert!(doc.pages.contains(&page) && !doc.is_divider(page), "{page} opens");
 }
