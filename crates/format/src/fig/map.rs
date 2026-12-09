@@ -108,7 +108,7 @@ pub(super) fn to_rest_with(
         board_items::native_board_items(msg, &mut mapped.json, &mut mapped.warnings, max_nodes, &unsnapped);
         // Before the connectors: those between a node and its child give way to its branches.
         mind_maps::native_mind_maps(msg, &mut mapped.json, &mut mapped.warnings, max_nodes);
-        let native = native_board_connectors(msg, &mut mapped.json);
+        let native = native_board_connectors(msg, &mut mapped.json, &mut mapped.warnings);
         uncount(&mut mapped.warnings, "connector layers import as vectors", native);
     }
     // A glass effect's light, refraction and bevel live in fields the shared mapper does not copy
@@ -1293,11 +1293,13 @@ fn page_transform(records: &std::collections::HashMap<String, &Kv>, id: &str) ->
 /// stays, and the connector is attached to the layers it joins, so FigCraft routes it again when
 /// they move. A free end's point is in the connector's parent's space and becomes a page point;
 /// a labelled connector (a frame holding its line and label) becomes the line and a board label.
-/// Returns how many it attached.
-fn native_board_connectors(msg: &Kv, json: &mut Value) -> usize {
+/// Its saved control points go along on the page ([`crate::rest::connector_path`]), so a path
+/// reshaped by hand stays. Returns how many it attached.
+fn native_board_connectors(msg: &Kv, json: &mut Value, warnings: &mut Vec<String>) -> usize {
     let Some(changes) = msg.get("nodeChanges") else { return 0 };
     let records: std::collections::HashMap<String, &Kv> = changes.list().iter().filter_map(|n| Some((origin(n.get("guid")?)?, n))).collect();
     let mut connectors = std::collections::HashMap::new();
+    let mut bowed = 0;
     for node in changes.list() {
         if node.get("type").and_then(Kv::str) != Some("CONNECTOR") {
             continue;
@@ -1336,9 +1338,17 @@ fn native_board_connectors(msg: &Kv, json: &mut Value) -> usize {
             _ => "straight",
         };
         if let Some((from, to)) = end("connectorStart").zip(end("connectorEnd")) {
-            connectors.insert(id, serde_json::json!({"type": "connector", "from": from, "to": to, "routing": routing}));
+            let mut board = serde_json::json!({"type": "connector", "from": from, "to": to, "routing": routing});
+            let points = control_points(node, to_page);
+            if !points.is_empty() {
+                // The shared mapper routes a curve afresh; the board connector keeps its saved middle.
+                bowed += usize::from(routing == "curved" && points.len() == 1);
+                board["controlPoints"] = Value::Array(points);
+            }
+            connectors.insert(id, board);
         }
     }
+    uncount(warnings, "elbowed and curved connectors without a saved path are routed afresh", bowed);
     if connectors.is_empty() {
         return 0;
     }
@@ -1382,6 +1392,31 @@ fn native_board_connectors(msg: &Kv, json: &mut Value) -> usize {
     attached
 }
 
+/// Connector record `node`'s saved control points (`connectorControlPoints`, in its parent's
+/// space) on the page through `to_page`: each `{x, y}`, with its run's `axis` `{x, y}` when it has
+/// one. A point that isn't finite leaves them all out.
+fn control_points(node: &Kv, to_page: Affine) -> Vec<Value> {
+    let xy = |v: &Kv| Some((v.get("x").and_then(Kv::f64)?, v.get("y").and_then(Kv::f64)?)).filter(|(x, y)| x.is_finite() && y.is_finite());
+    let Some(list) = node.get("connectorControlPoints") else { return Vec::new() };
+    let points: Option<Vec<Value>> = list
+        .list()
+        .iter()
+        .take(figcraft_doc::MAX_RUNS)
+        .map(|c| {
+            let p = to_page * Point::from(xy(c.get("position")?)?);
+            let mut out = serde_json::json!({"x": p.x, "y": p.y});
+            if let Some(a) = c.get("axis").and_then(xy) {
+                let a = to_page * Point::from(a) - to_page * Point::ZERO;
+                out["axis"] = serde_json::json!({"x": a.x, "y": a.y});
+            }
+            Some(out)
+        })
+        .collect();
+    points
+        .filter(|p| p.iter().all(|v| v["x"].as_f64().is_some_and(f64::is_finite) && v["y"].as_f64().is_some_and(f64::is_finite)))
+        .unwrap_or_default()
+}
+
 /// A REST `relativeTransform` (`[[a, c, e], [b, d, f]]`) as an affine; `None` unless finite.
 fn rest_affine(rt: &Value) -> Option<Affine> {
     let cell = |r: usize, c: usize| rt.get(r)?.get(c)?.as_f64().filter(|v| v.is_finite());
@@ -1418,6 +1453,8 @@ fn split_label(frame: &Value) -> Option<[Value; 2]> {
     let opacity = |v: &Value| v.get("opacity").and_then(Value::as_f64).unwrap_or(1.0);
     let size = |v: &Value| Some((v.get("size")?.get("x")?.as_f64()?, v.get("size")?.get("y")?.as_f64()?));
     let mut out_line = line.clone();
+    // The connector's own layer: its id goes with the frame's origin, which it takes below.
+    out_line["id"] = frame["id"].clone();
     out_line["name"] = frame["name"].clone();
     out_line["relativeTransform"] = rest_matrix(frame_t * rest_affine(line.get("relativeTransform")?)?);
     out_line["opacity"] = serde_json::json!(opacity(frame) * opacity(line));

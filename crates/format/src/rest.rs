@@ -23,6 +23,7 @@
 mod blur_tests;
 #[cfg(test)]
 mod conditional_tests;
+pub(crate) mod connector_path;
 #[cfg(test)]
 mod effects_tests;
 mod fig_sources;
@@ -858,6 +859,7 @@ impl<'a> Ctx<'a> {
     /// on the layer, as fractions of its box) or a page point `{x, y}`; `routing` is straight,
     /// elbow or curved; `branch: true` makes one joining two layers a mind map's branch, from the
     /// parent to the child. One whose ends don't resolve is ignored with a warning (it stays a vector).
+    /// `controlPoints` keep a path reshaped by hand ([`connector_path`]).
     /// A label's `connector` is the REST id of a connector beside it; labels resolve after every
     /// connector, and one whose connector isn't one is ignored with a warning. A stamp sits on the
     /// sticky or shape it is in, or else on the topmost layer beside it under its middle, as one
@@ -866,6 +868,7 @@ impl<'a> Ctx<'a> {
         let (stamps, pending): (Vec<_>, Vec<_>) =
             std::mem::take(&mut self.pending_boards).into_iter().partition(|(_, b)| text(b, "type") == Some("stamp"));
         let (labels, connectors): (Vec<_>, Vec<_>) = pending.into_iter().partition(|(_, b)| text(b, "type") == Some("label"));
+        let mut redrawn = BTreeSet::new();
         for (id, b) in connectors {
             let end = |e: &Value| -> Option<figcraft_doc::End> {
                 let Some(rest_id) = text(e, "node") else {
@@ -886,7 +889,14 @@ impl<'a> Ctx<'a> {
             // A mind map's branch joins two layers; one with a free end is a plain connector.
             let branch = flag(b, "branch") == Some(true) && ends.is_some_and(|(f, t)| f.node().is_some() && t.node().is_some());
             let item = ends.map(|(from, to)| figcraft_doc::BoardItem::Connector(figcraft_doc::Connector { from, to, routing, path: None, branch }));
+            let attached = item.is_some();
             self.set_board(id, item);
+            if attached
+                && let Some(points) = connector_path::controls(b)
+                && connector_path::apply(&mut self.doc, id, &points)
+            {
+                redrawn.insert(id);
+            }
         }
         for (id, b) in labels {
             let connector = text(b, "connector").and_then(|c| self.ids.get(c)).copied().filter(|c| {
@@ -894,6 +904,9 @@ impl<'a> Ctx<'a> {
                 c.is_some_and(|c| matches!(c.board, Some(figcraft_doc::BoardItem::Connector(_))) && c.parent == label.and_then(|l| l.parent))
             });
             self.set_board(id, connector.map(|connector| figcraft_doc::BoardItem::Label { connector }));
+            if let Some(c) = connector.filter(|c| redrawn.contains(c)) {
+                connector_path::centre_label(&mut self.doc, id, c);
+            }
         }
         // Every stamp first, so one stamp never takes another for what it sits on.
         let stamps: Vec<_> = stamps.into_iter().filter_map(|(id, b)| Some((id, text(b, "stamp").and_then(figcraft_doc::Stamp::from_id)?))).collect();

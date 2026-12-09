@@ -68,9 +68,8 @@ pub(super) fn shape_kind(shape: BoardShape) -> Option<&'static str> {
 /// its warning.
 fn unmapped(item: &BoardItem) -> Option<(&'static str, &'static str)> {
     Some(match item {
-        BoardItem::Sticky { .. } | BoardItem::Shape { .. } => return None,
+        BoardItem::Sticky { .. } | BoardItem::Shape { .. } | BoardItem::Connector(_) => return None,
         BoardItem::Ink => ("ink stroke", "a plain vector, which the eraser and the ink lasso don't take"),
-        BoardItem::Connector(_) => ("board connector", "a plain line, not attached to what it joins"),
         BoardItem::Label { .. } => ("connector label", "a plain frame, not attached to its connector"),
         BoardItem::Table => ("board table", "a plain frame"),
         BoardItem::CodeBlock { .. } => ("code block", "a plain frame"),
@@ -84,7 +83,7 @@ fn unmapped(item: &BoardItem) -> Option<(&'static str, &'static str)> {
 
 /// How a warning names board object `n`: its name (shortened) and its layer id, so each object
 /// has its own warning.
-fn named(what: &str, n: &Node) -> String {
+pub(super) fn named(what: &str, n: &Node) -> String {
     format!("{what} \"{}\" (layer {})", crate::rest::props::clip_str(&n.name), n.id.0)
 }
 
@@ -108,6 +107,13 @@ impl<'d> Exporter<'d> {
     /// shape, which stays a frame).
     pub(super) fn board_record(&mut self, n: &Node, parent: Option<&Node>, f: &mut Fields) -> Option<bool> {
         let item = n.board.as_ref()?;
+        if let BoardItem::Connector(c) = item {
+            let written = self.connector_record(n, parent, c, f);
+            if written.is_none() {
+                self.warn(&format!("{} isn't a line, so it was written as its plain layer", named("board connector", n)));
+            }
+            return written;
+        }
         if let Some((what, written)) = unmapped(item) {
             self.warn(&format!("{} was written as {written}", named(what, n)));
             return None;
