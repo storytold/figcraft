@@ -538,7 +538,8 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   `collab.peers` shows each hand that is up (`highFive: {to, clapped}`). Only the pointer's own
   movement on the screen counts: the view panning or zooming under a still pointer never makes a
   wave, and neither does moving with a button held or during a drag; a held button, a drag or
-  leaving the canvas starts the wave over.
+  leaving the canvas starts the wave over, and so does a click, even one where the pointer
+  doesn't move.
   High-fives are negotiated on their own, on top of signals: a client that reads them adds the
   word `high-fives` to its hello's `client_version` (`"0.3.1 signals … high-fives"`), and a
   server that takes them answers such a client right after its `ready` with a second `ready`
