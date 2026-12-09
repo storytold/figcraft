@@ -1,8 +1,8 @@
 use super::common::{axis_tag, position, style_fields, unsupported_decoration_look};
 use super::{
-    Affine, BezPath, Bound, Exporter, Fields, Kv, ListStyle, MAX_CANVAS, MAX_CHARS, MAX_NETWORK, Node, NodeKind, Paint, StrokeAlign, StrokeCap,
-    StrokeJoin, TextAlignH, TextAlignV, TextAutoResize, TextData, TextDirection, TextPosition, TextStyle, VectorNetwork, WindingRule, arr, b,
-    cap_name, e, finite, fl, int, join_name, network, o, path_blob, s, u, xy,
+    Affine, BezPath, Bound, Exporter, Fields, Kv, LAYERS, ListStyle, MAX_CANVAS, MAX_CHARS, MAX_NETWORK, Node, NodeKind, Paint, StrokeAlign,
+    StrokeCap, StrokeJoin, TextAlignH, TextAlignV, TextAutoResize, TextData, TextDirection, TextPosition, TextStyle, VectorNetwork, WindingRule, arr,
+    b, cap_name, e, finite, fl, guid, int, join_name, network, o, path_blob, s, u, xy,
 };
 
 impl<'d> Exporter<'d> {
@@ -273,13 +273,22 @@ impl<'d> Exporter<'d> {
                 })
                 .collect();
             // A region with paints of its own (an empty list included) names a style entry that
-            // holds them; one without writes style 0 and shows the layer's fills.
+            // holds them, with the variables they follow and the shared style they come from (the
+            // paints are what a reader without that style shows); one without writes style 0 and
+            // shows the layer's fills.
             let mut regions = Vec::with_capacity(net.regions.len());
             for r in &net.regions {
                 let style = match &r.fills {
                     Some(paints) => {
-                        let list = self.paints(paints, true, &Bound::default());
-                        style_of(vec![("fillPaints", list)])
+                        let bound = self.region_bound(&r.bound);
+                        let mut st = vec![("fillPaints", self.paints(paints, true, &bound))];
+                        if let Some(id) = &r.fill_style {
+                            match self.style_ids.get(id.as_str()) {
+                                Some(local) => st.push(("styleIdForFill", o(vec![("guid", guid(LAYERS, *local))]))),
+                                None => self.warn("links to shared styles that aren't in the document were left out (their layers keep the values)"),
+                            }
+                        }
+                        style_of(st)
                     }
                     None => 0,
                 };

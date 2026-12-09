@@ -316,7 +316,7 @@ fn reshape_vector_regions(doc: &mut Document, id: NodeId, areas: &[(usize, BezPa
         }
         let (width, height, frame) = paint_frame(Some(source), &old);
         for region in &mut part.regions {
-            region.fills = source.fills.clone();
+            region.take_fills_of(source);
             region.paint_space = Some(figcraft_doc::RegionPaintSpace { width, height, transform: frame });
         }
         append_network(&mut rebuilt, part);
@@ -366,7 +366,7 @@ fn create_merged(doc: &mut Document, style: Part, area: &BezPath) -> Result<Node
         _ => None,
     };
     let (paint_width, paint_height, source_paint_frame) = paint_frame(source_region, &src);
-    let region_fills = source_region.and_then(|r| r.fills.clone());
+    let region_fills = source_region.cloned().unwrap_or_default();
     if style.stroke {
         src.fills = std::mem::take(&mut src.strokes);
         src.stroke = StrokeProps::default();
@@ -384,7 +384,7 @@ fn create_merged(doc: &mut Document, style: Part, area: &BezPath) -> Result<Node
     let to_world = pw * Affine::translate((bb.x0, bb.y0));
     let paint_transform = to_world.inverse() * doc.world_transform(style) * source_paint_frame;
     for region in &mut net.regions {
-        region.fills = region_fills.clone();
+        region.take_fills_of(&region_fills);
         region.paint_space = Some(figcraft_doc::RegionPaintSpace { width: paint_width, height: paint_height, transform: paint_transform });
     }
     let id = doc.alloc_id();

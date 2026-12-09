@@ -1132,7 +1132,7 @@ fn offset_path(s: &mut Session, p: &Value) -> Result<Value> {
             let (paint_width, paint_height, paint_transform) = source.regions[0].paint_frame(n.width, n.height);
             for region in &mut part.regions {
                 region.winding = WindingRule::EvenOdd;
-                region.fills = source.regions[0].fills.clone();
+                region.take_fills_of(&source.regions[0]);
                 region.paint_space = Some(RegionPaintSpace { width: paint_width, height: paint_height, transform: paint_transform });
             }
             append_network(&mut net, part);
@@ -1179,7 +1179,7 @@ fn append_region_path(net: &mut VectorNetwork, path: &BezPath, source: &Region, 
     let mut part = VectorNetwork::from_path(path);
     for region in &mut part.regions {
         region.winding = winding;
-        region.fills = source.fills.clone();
+        region.take_fills_of(source);
         region.paint_space = source.paint_space;
     }
     append_network(net, part);
@@ -1208,7 +1208,7 @@ fn join(s: &mut Session, p: &Value) -> Result<Value> {
                 let last = network.vertices.len() - 1;
                 network.segments.push(Segment::line(last, 0));
                 let all: Vec<usize> = (0..network.segments.len()).collect();
-                network.regions.push(Region { loops: vec![all], winding: WindingRule::NonZero, fills: None, paint_space: None });
+                network.regions.push(Region { loops: vec![all], winding: WindingRule::NonZero, ..Default::default() });
             }
         }
         return ok();

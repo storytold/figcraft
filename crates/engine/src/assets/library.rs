@@ -257,7 +257,8 @@ pub fn closure(doc: &Document, roots: &[NodeId]) -> Vec<NodeId> {
 pub(crate) fn style_links(n: &Node) -> impl Iterator<Item = &String> {
     let chars =
         n.kind.text().into_iter().flat_map(|t| std::iter::once(&t.style).chain(t.runs.iter().map(|r| &r.style))).filter_map(|s| s.style_id.as_ref());
-    [&n.styles.fill, &n.styles.stroke, &n.styles.effect, &n.styles.grid, &n.styles.text].into_iter().flatten().chain(chars)
+    let regions = n.linked_regions().filter_map(|(_, r)| r.fill_style.as_ref());
+    [&n.styles.fill, &n.styles.stroke, &n.styles.effect, &n.styles.grid, &n.styles.text].into_iter().flatten().chain(chars).chain(regions)
 }
 
 /// Style ids the layers under `roots` link to.
@@ -1068,9 +1069,11 @@ fn localize(n: &mut Node, src: &Document, map: &BTreeMap<NodeId, NodeId>, styles
         if let NodeKind::Text(t) = &mut n.kind {
             t.map_text_styles(|s| styles.get(s).cloned());
         }
+        n.map_region_links(|s| styles.get(s).cloned(), |v| Some(v.to_string()));
     }
     if let Some(vars) = vars {
         n.bound = std::mem::take(&mut n.bound).into_iter().filter_map(|(f, v)| vars.variables.get(&v).map(|l| (f, l.clone()))).collect();
+        n.map_region_links(|s| Some(s.to_string()), |v| vars.variables.get(v).cloned());
         n.var_modes = std::mem::take(&mut n.var_modes).into_iter().filter_map(|(c, m)| vars.collections.get(&c).map(|l| (l.clone(), m))).collect();
     }
     n.plugin_data.remove("figcraft.thumbnail");

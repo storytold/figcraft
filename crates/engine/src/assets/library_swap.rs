@@ -303,6 +303,10 @@ pub fn swap_library(doc: &mut Document, from: &str, to: &PublishedLibrary) -> Re
                 *v = b.clone();
             }
         }
+        n.map_region_links(
+            |s| Some(styles.get(s).cloned().unwrap_or_else(|| s.to_string())),
+            |v| Some(vars.get(v).cloned().unwrap_or_else(|| v.to_string())),
+        );
         n.var_modes = move_modes(std::mem::take(&mut n.var_modes), &colls, &still_a);
     }
     for v in doc.variables.variables.iter_mut().filter(|v| !remote.contains(&v.id)) {

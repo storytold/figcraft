@@ -33,8 +33,7 @@ impl Face {
         Region {
             loops: self.loops.clone(),
             winding: if self.loops.len() > 1 { WindingRule::EvenOdd } else { WindingRule::NonZero },
-            fills: None,
-            paint_space: None,
+            ..Default::default()
         }
     }
 
@@ -160,7 +159,7 @@ impl VectorNetwork {
                             })
                         }) {
                             let mut region = face.region();
-                            region.fills = source.fills.clone();
+                            region.take_fills_of(&source);
                             region.paint_space = source.paint_space;
                             filled.push(region);
                         }

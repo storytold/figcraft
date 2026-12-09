@@ -366,7 +366,8 @@ pub(crate) fn fill_regions(s: &Session, cmd: &str, p: &Value, ids: &[NodeId]) ->
 /// Runs `f` on the own fill stack of each of `regions` of vector `id` (a region without one
 /// starts from the layer's fills, which stay as they are). A region that inherits the layer's
 /// fills keeps inheriting when `f` leaves the stack as it was, so later edits of the layer's
-/// fills still reach it; a region's own stack is only replaced once `f` succeeds.
+/// fills still reach it; a region's own stack is only replaced once `f` succeeds. A stack `f`
+/// changes leaves its shared style and its variables.
 pub(crate) fn edit_region_fills(
     doc: &mut figcraft_doc::Document,
     id: NodeId,
@@ -380,6 +381,10 @@ pub(crate) fn edit_region_fills(
         let mut list = region.fills.clone().unwrap_or_else(|| inherited.clone());
         f(&mut list)?;
         if region.fills.is_some() || list != inherited {
+            // Paints edited by hand follow their style and variables no more, as a layer's don't.
+            if region.fills.as_ref() != Some(&list) {
+                region.unlink();
+            }
             region.fills = Some(list);
         }
     }

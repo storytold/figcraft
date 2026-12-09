@@ -87,9 +87,11 @@ pub fn specs() -> Vec<CommandSpec> {
                     && ([&n.styles.fill, &n.styles.stroke, &n.styles.effect, &n.styles.grid, &n.styles.text]
                         .iter()
                         .any(|r| r.as_deref() == Some(sid.as_str()))
-                        || n.kind.text().is_some_and(|t| t.links_text_style(&sid)))
+                        || n.kind.text().is_some_and(|t| t.links_text_style(&sid))
+                        || n.linked_regions().any(|(_, r)| r.fill_style.as_deref() == Some(sid.as_str())))
                 {
                     let n = doc.get_mut(nid)?;
+                    n.map_region_links(|x| (x != sid).then(|| x.to_string()), |v| Some(v.to_string()));
                     for r in [&mut n.styles.fill, &mut n.styles.stroke, &mut n.styles.effect, &mut n.styles.grid, &mut n.styles.text] {
                         if r.as_deref() == Some(sid.as_str()) {
                             *r = None;
@@ -800,9 +802,42 @@ pub fn propagate_style(doc: &mut Document, sid: &str, old: Option<&Style>) {
             continue;
         }
         let refs = n.styles.clone();
+        let regions = n.linked_regions().any(|(_, r)| r.fill_style.as_deref() == Some(sid));
         for (field, r) in [("fillStyle", &refs.fill), ("strokeStyle", &refs.stroke), ("effectStyle", &refs.effect), ("gridStyle", &refs.grid)] {
             if r.as_deref() == Some(sid) {
                 let _ = apply_style_ref(doc, i, field, Some(sid));
+            }
+        }
+        if regions {
+            follow_region_styles(doc, i, Some(sid));
+        }
+    }
+}
+
+/// Vector `id`'s regions linked to style `only` (every linked region when `None`) take its paints,
+/// resolved in the layer's modes (only what changed, so an unchanged layer stays shared). A region
+/// whose style is missing or isn't a paint style keeps the paints it has.
+pub(crate) fn follow_region_styles(doc: &mut Document, id: NodeId, only: Option<&str>) {
+    let Some(n) = doc.node(id) else { return };
+    let mut sets: Vec<(usize, Vec<Paint>)> = Vec::new();
+    for (index, region) in n.linked_regions() {
+        let Some(sid) = region.fill_style.as_deref().filter(|s| only.is_none_or(|o| o == *s)) else { continue };
+        let Some(st) = doc.style(sid) else { continue };
+        if let StyleKind::Paint { paints } = crate::style_vars::kind_for(doc, st, id).as_ref()
+            && region.fills.as_ref() != Some(paints)
+        {
+            sets.push((index, paints.clone()));
+        }
+    }
+    if sets.is_empty() {
+        return;
+    }
+    if let Ok(n) = doc.get_mut(id)
+        && let NodeKind::Vector { network } = &mut n.kind
+    {
+        for (index, paints) in sets {
+            if let Some(region) = network.regions.get_mut(index) {
+                region.fills = Some(paints);
             }
         }
     }
@@ -878,7 +913,9 @@ pub fn sync_text_styles(doc: &mut Document, ids: &[NodeId]) {
 /// ([`sync_text_styles`]).
 pub fn sync_list_styles(doc: &mut Document, before: &Document, ids: &[NodeId]) {
     for &id in ids {
-        let (Some(n), Some(b)) = (doc.node(id), before.node(id)) else { continue };
+        let Some(b) = before.node(id) else { continue };
+        unlink_edited_regions(doc, b, id);
+        let Some(n) = doc.node(id) else { continue };
         if n.styles.is_empty() {
             continue;
         }
@@ -897,6 +934,38 @@ pub fn sync_list_styles(doc: &mut Document, before: &Document, ids: &[NodeId]) {
         for (gone, r) in [(fill, &mut n.styles.fill), (stroke, &mut n.styles.stroke), (effect, &mut n.styles.effect), (grid, &mut n.styles.grid)] {
             if gone {
                 *r = None;
+            }
+        }
+    }
+}
+
+/// A vector region linked to a style whose fills an edit changed (`was`: the layer before it) away
+/// from the style's paints unlinks, as a layer's fills do ([`sync_list_styles`]). Regions are
+/// matched by index and link, so a region an edit only moved or reshaped keeps its link.
+fn unlink_edited_regions(doc: &mut Document, was: &Node, id: NodeId) {
+    let Some(n) = doc.node(id) else { return };
+    let NodeKind::Vector { network: old } = &was.kind else { return };
+    let gone: Vec<usize> = n
+        .linked_regions()
+        .filter(|(i, r)| {
+            let Some(sid) = r.fill_style.as_deref() else { return false };
+            let edited = old.regions.get(*i).is_some_and(|o| o.fill_style == r.fill_style && o.fills != r.fills);
+            edited
+                && doc.style(sid).is_some_and(
+                    |st| !matches!(crate::style_vars::kind_for(doc, st, id).as_ref(), StyleKind::Paint { paints } if Some(paints) == r.fills.as_ref()),
+                )
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if gone.is_empty() {
+        return;
+    }
+    if let Ok(n) = doc.get_mut(id)
+        && let NodeKind::Vector { network } = &mut n.kind
+    {
+        for i in gone {
+            if let Some(r) = network.regions.get_mut(i) {
+                r.fill_style = None;
             }
         }
     }
@@ -1498,14 +1567,16 @@ fn apply_bindings_matching(doc: &mut Document, only: Option<&std::collections::B
         return;
     }
 
+    let has = |n: &Node| !n.bound.is_empty() || n.linked_regions().any(|(_, r)| !r.bound.is_empty());
     let mut bound: Vec<NodeId> = match only {
-        Some(ids) => ids.iter().copied().filter(|i| doc.node(*i).is_some_and(|n| !n.bound.is_empty())).collect(),
-        None => doc.nodes().filter(|n| !n.bound.is_empty()).map(|n| n.id).collect(),
+        Some(ids) => ids.iter().copied().filter(|i| doc.node(*i).is_some_and(has)).collect(),
+        None => doc.nodes().filter(|n| has(n)).map(|n| n.id).collect(),
     };
     // Parents first: a bound size resizes the layers inside, whose own bindings then win (#3027).
     bound.sort_by_cached_key(|i| doc.ancestors(*i).len());
     for id in bound {
         let modes = doc.modes_for(id);
+        apply_region_bindings(doc, id, &modes, &include);
         let scale = scale_of(doc, id);
         let Some(n) = doc.node(id) else { continue };
         let binds = n.bound.clone();
@@ -1667,6 +1738,40 @@ fn apply_paint_bindings(doc: &mut Document, id: NodeId, sets: &[(bool, usize, Op
     {
         n.fills = fills;
         n.strokes = strokes;
+    }
+}
+
+/// Write the colours variables give vector `id`'s region paints (`include`d fields of each region's
+/// `bound`) into those paints, resolved in `modes` (only what changed, so an unchanged layer stays
+/// shared).
+fn apply_region_bindings(doc: &mut Document, id: NodeId, modes: &BTreeMap<CollectionId, ModeId>, include: &impl Fn(&str) -> bool) {
+    use super::lists::{BoundList, list_binding, stop_binding};
+    let Some(n) = doc.node(id) else { return };
+    let mut sets: Vec<(usize, usize, Option<usize>, Color)> = Vec::new();
+    for (r, region) in n.linked_regions() {
+        for (field, var) in region.bound.iter().filter(|(f, _)| include(f)) {
+            let Some((BoundList::Fills, i, prop)) = list_binding(field) else { continue };
+            let stop = if prop == "color" { None } else { stop_binding(prop) };
+            if prop != "color" && stop.is_none() {
+                continue;
+            }
+            if let Some(VariableValue::Color(c)) = doc.variables.resolve(var, modes) {
+                sets.push((r, i, stop, c));
+            }
+        }
+    }
+    let NodeKind::Vector { network } = &n.kind else { return };
+    let mut regions = network.regions.clone();
+    for (r, i, stop, c) in sets {
+        if let Some(fills) = regions.get_mut(r).and_then(|region| region.fills.as_mut()) {
+            set_paint_color(fills, i, stop, c);
+        }
+    }
+    if regions != network.regions
+        && let Ok(n) = doc.get_mut(id)
+        && let NodeKind::Vector { network } = &mut n.kind
+    {
+        network.regions = regions;
     }
 }
 

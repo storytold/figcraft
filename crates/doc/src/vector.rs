@@ -110,9 +110,36 @@ pub struct Region {
     pub fills: Option<Vec<Paint>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paint_space: Option<RegionPaintSpace>,
+    /// The shared paint style `fills` follow: they hold a copy of its paints, kept current as a
+    /// layer's linked fills are. Without the style they are drawn as they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_style: Option<crate::StyleId>,
+    /// Variables bound to `fills`, by field as a layer's paint bindings are named
+    /// (`fills/<i>/color`, `fills/<i>/stops/<j>/color`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub bound: std::collections::BTreeMap<String, crate::VariableId>,
 }
 
 impl Region {
+    /// Whether the region's fills follow a shared style or variables.
+    pub fn is_linked(&self) -> bool {
+        self.fill_style.is_some() || !self.bound.is_empty()
+    }
+
+    /// Take `source`'s fills with what they follow (its style link and variable bindings): a region
+    /// cut or rebuilt from another keeps its paints live.
+    pub fn take_fills_of(&mut self, source: &Region) {
+        self.fills.clone_from(&source.fills);
+        self.fill_style.clone_from(&source.fill_style);
+        self.bound.clone_from(&source.bound);
+    }
+
+    /// The fills edited by hand: they follow no style or variable any more.
+    pub fn unlink(&mut self) {
+        self.fill_style = None;
+        self.bound.clear();
+    }
+
     /// Paint box and transform, falling back to the current node box for old or invalid metadata.
     pub fn paint_frame(&self, width: f64, height: f64) -> (f64, f64, Affine) {
         let Some(frame) = self.paint_space else { return (width, height, Affine::IDENTITY) };
@@ -223,7 +250,7 @@ impl VectorNetwork {
         let mut regions = Vec::new();
         if closed && n > 2 {
             segments.push(Segment::line(n - 1, 0));
-            regions.push(Region { loops: vec![(0..segments.len()).collect()], winding: WindingRule::NonZero, fills: None, paint_space: None });
+            regions.push(Region { loops: vec![(0..segments.len()).collect()], winding: WindingRule::NonZero, ..Default::default() });
         }
         Self { vertices, segments, regions }
     }
@@ -312,7 +339,7 @@ impl VectorNetwork {
         }
         close_open(&mut net, &mut loop_segs, &mut all_loops, first_v, cur_v);
         if !all_loops.is_empty() {
-            net.regions.push(Region { loops: all_loops, winding: WindingRule::NonZero, fills: None, paint_space: None });
+            net.regions.push(Region { loops: all_loops, winding: WindingRule::NonZero, ..Default::default() });
         }
         net
     }

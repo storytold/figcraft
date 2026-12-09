@@ -939,7 +939,7 @@ fn open_loop_follows_the_segment_joining_its_ends(segments: [(usize, usize); 5],
     let corners = [Point::new(0.0, 0.0), Point::new(525.0, 525.0), Point::new(0.0, 525.0), Point::new(333.0, 0.0), Point::new(525.0, 183.0)];
     let mut net = VectorNetwork::from_points(&corners, false);
     net.segments = segments.iter().map(|&(a, b)| Segment::line(a, b)).collect();
-    net.regions.push(Region { loops: vec![open_loop], winding: WindingRule::NonZero, fills: None, paint_space: None });
+    net.regions.push(Region { loops: vec![open_loop], winding: WindingRule::NonZero, ..Default::default() });
     for v in &mut net.vertices {
         v.radius = 125.0;
     }
