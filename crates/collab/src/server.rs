@@ -842,16 +842,19 @@ impl Server {
     /// size and length ([`CatchUp::Lean`]): as a delta snapshot when `delta` (cached like
     /// [`cached_delta_snapshot`](Self::cached_delta_snapshot)), else as a snapshot.
     fn lean_catch_up(&mut self, delta: bool) -> Result<CatchUp, Error> {
+        // An image too big for one images message stays in the document: it couldn't be sent alone.
+        let room = self.image_room();
+        let left_out = |k: &String, img: &ImageData| ImageData::claims_content_hash(k) && image_message_bytes(k, img.byte_len()) <= room;
         let images = self
             .state
             .document()
             .images
             .iter()
-            .filter(|(k, _)| ImageData::claims_content_hash(k))
+            .filter(|(k, img)| left_out(k, img))
             .map(|(k, img)| ImageRef { key: k.clone(), width: img.width, height: img.height, len: img.byte_len(), bytes: None })
             .collect();
         let mut lean = self.state.clone();
-        lean.document_mut().images.retain(|k, _| !ImageData::claims_content_hash(k));
+        lean.document_mut().images.retain(|k, img| !left_out(k, img));
         let cached = self.lean_cache.as_ref().filter(|(seq, _)| *seq == self.seq).map(|(_, b)| b.clone());
         let base = match cached {
             Some(bytes) if delta => CatchUp::DeltaSnapshot(bytes),
@@ -867,17 +870,25 @@ impl Server {
         Ok(CatchUp::Lean { base: Box::new(base), images })
     }
 
+    /// How many bytes of images one [`ServerMsg::Images`] may carry: the message size limit, less
+    /// room for the message's own fields.
+    fn image_room(&self) -> usize {
+        const MARGIN: usize = 256 << 10;
+        self.limits.max_message_bytes.saturating_sub(MARGIN).max(1)
+    }
+
     /// The answer to client `to`'s [`ClientMsg::Images`]: the bytes of the content-addressed
     /// images it asks for (at most [`MAX_IMAGES_PER_REQUEST`]), in as many messages as the message
     /// size limit takes, the last one `done`, with the keys the document doesn't hold (or can't
     /// read) as `missing`.
     fn images_for(&self, to: u32, keys: Vec<String>) -> Vec<Outgoing> {
-        // Room for the message's own fields beside the images.
-        const MARGIN: usize = 256 << 10;
-        let room = self.limits.max_message_bytes.saturating_sub(MARGIN).max(1);
+        let room = self.image_room();
         let mut outs = Vec::new();
         let (mut images, mut missing, mut size) = (Vec::new(), Vec::new(), 0usize);
-        for key in keys.into_iter().take(MAX_IMAGES_PER_REQUEST) {
+        let mut seen = std::collections::HashSet::new();
+        // Each key once: a repeated one would take another slot and send the bytes again.
+        let keys = keys.into_iter().take(MAX_IMAGES_PER_REQUEST).filter(|k| seen.insert(k.clone()));
+        for key in keys {
             let found = self
                 .state
                 .document()
@@ -885,11 +896,14 @@ impl Server {
                 .get(&key)
                 .filter(|_| ImageData::claims_content_hash(&key))
                 .and_then(|img| img.bytes().map(|b| (img.width, img.height, b)));
-            let Some((width, height, bytes)) = found else {
+            // One too big for a message on its own isn't sent (a lean welcome keeps such images).
+            let Some((width, height, bytes)) =
+                found.filter(|(_, _, b)| image_message_bytes(&key, u64::try_from(b.len()).unwrap_or(u64::MAX)) <= room)
+            else {
                 missing.push(key);
                 continue;
             };
-            let n = bytes.len().saturating_add(key.len()).saturating_add(16);
+            let n = image_message_bytes(&key, u64::try_from(bytes.len()).unwrap_or(u64::MAX));
             if !images.is_empty() && size.saturating_add(n) > room {
                 outs.push(Outgoing::To(to, ServerMsg::Images { images: std::mem::take(&mut images), missing: Vec::new(), done: false }));
                 size = 0;
@@ -1581,6 +1595,11 @@ struct NewBranch {
 
 fn valid_branch_id(id: &str) -> bool {
     (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// What an image of `len` bytes under `key` takes in a [`ServerMsg::Images`].
+fn image_message_bytes(key: &str, len: u64) -> usize {
+    usize::try_from(len).unwrap_or(usize::MAX).saturating_add(key.len()).saturating_add(16)
 }
 
 fn clean_branch_name(name: &str) -> String {

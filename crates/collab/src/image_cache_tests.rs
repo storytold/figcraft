@@ -214,3 +214,70 @@ fn an_image_the_server_no_longer_holds_is_left_out() {
     assert!(!client.document().images.contains_key(&gone));
     assert!(doc.images.keys().filter(|k| **k != gone).all(|k| client.document().images.get(k) == doc.images.get(k)));
 }
+
+#[test]
+fn a_lean_welcome_inside_a_lean_welcome_is_refused_before_it_is_read() {
+    let lean = |base: CatchUp| CatchUp::Lean { base: Box::new(base), images: Vec::new() };
+    let welcome = |catch_up: CatchUp| ServerMsg::Welcome {
+        session: 1,
+        client_id: 2,
+        seq: 0,
+        catch_up,
+        processed: Default::default(),
+        peers: vec![],
+        access: Default::default(),
+        secret: 0,
+    };
+    // One lean welcome reads; two nested don't.
+    assert!(message::decode_server(&message::encode(&welcome(lean(CatchUp::Snapshot(Vec::new())))).unwrap(), usize::MAX).is_ok());
+    let nested = message::encode(&welcome(lean(lean(CatchUp::Snapshot(Vec::new()))))).unwrap();
+    assert!(message::decode_server(&nested, usize::MAX).is_err(), "refused while reading");
+    // A million nested (a hostile server's message) is refused as quickly, without reading deeper:
+    // `Lean` is variant 4, `Snapshot` 0, an empty list 0.
+    let inner = [4u8, 4, 0, 0, 0, 0];
+    assert_eq!(nested.windows(inner.len()).filter(|w| *w == inner).count(), 1);
+    let at = nested.windows(inner.len()).position(|w| w == inner).unwrap();
+    let mut deep = nested[..at].to_vec();
+    deep.extend(std::iter::repeat_n(4u8, 1_000_000));
+    deep.extend([0, 0]);
+    deep.extend(std::iter::repeat_n(0u8, 1_000_000));
+    deep.extend(&nested[at + inner.len()..]);
+    assert!(message::decode_server(&deep, usize::MAX).is_err());
+}
+
+#[test]
+fn a_picture_too_big_for_one_message_stays_in_the_document() {
+    let limits = Limits { max_message_bytes: 512 << 10, ..Limits::default() };
+    let mut doc = pictures(3, 32 << 10);
+    let big = noise(77, 600 << 10);
+    let big_key = sha256_hex(&big);
+    doc.images.insert(big_key.clone(), ImageData::new(Arc::new(big), 800, 600));
+    let mut server = Server::new(doc.clone(), "tok", limits);
+    let (id, mut welcome) = join(&mut server, hello(true));
+    assert!(lean_images(&mut welcome).iter().all(|i| i.key != big_key), "not left out of the document");
+    // Filled in with the pictures left out, the welcome opens the whole file: the big one came in it.
+    let pictures_left_out: Vec<String> = lean_images(&mut welcome).iter().map(|i| i.key.clone()).collect();
+    for (img, key) in lean_images(&mut welcome).iter_mut().zip(&pictures_left_out) {
+        img.bytes = doc.images[key].bytes();
+    }
+    message::unpack(&mut welcome, usize::MAX).unwrap();
+    assert_eq!(Client::join(welcome).unwrap().document().images, doc.images, "it stays in the document itself");
+    // Asked for anyway, it isn't sent: a message can't hold it.
+    let answers = ask(&mut server, id, vec![big_key.clone()]);
+    let ServerMsg::Images { images, missing, done: true } = &answers[0] else { panic!("{answers:?}") };
+    assert!(images.is_empty());
+    assert_eq!(missing, &vec![big_key]);
+}
+
+#[test]
+fn a_picture_asked_for_twice_comes_once() {
+    let mut server = Server::new(pictures(2, 4 << 10), "tok", Limits::default());
+    let (id, mut welcome) = join(&mut server, hello(true));
+    let key = lean_images(&mut welcome)[0].key.clone();
+    let answers = ask(&mut server, id, vec![key.clone(), key.clone(), key.clone()]);
+    let sent: Vec<&String> = answers
+        .iter()
+        .flat_map(|a| if let ServerMsg::Images { images, .. } = a { images.iter().map(|i| &i.key).collect() } else { Vec::new() })
+        .collect();
+    assert_eq!(sent, vec![&key]);
+}

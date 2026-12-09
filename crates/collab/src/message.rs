@@ -505,7 +505,43 @@ pub enum CatchUp {
     /// [`DeltaSnapshot`](CatchUp::DeltaSnapshot)) without the content-addressed images listed in
     /// `images`. The client's transport fills in their bytes ([`ImageRef::bytes`]) from its cache
     /// or with [`ClientMsg::Images`] before the sync client opens the document. Appended last.
-    Lean { base: Box<CatchUp>, images: Vec<ImageRef> },
+    Lean {
+        #[serde(deserialize_with = "whole_document")]
+        base: Box<CatchUp>,
+        images: Vec<ImageRef>,
+    },
+}
+
+/// A [`CatchUp::Lean`]'s `base` as it is read: the same variants in the same order (so the same
+/// bytes), but a lean one inside is refused before anything in it is read, so a server can't nest
+/// them until reading overflows the stack.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum WholeDocument {
+    Snapshot(Vec<Change>),
+    Delta(Vec<Accepted>),
+    Packed(Vec<u8>),
+    DeltaSnapshot(Vec<u8>),
+    Lean(NotInLean),
+}
+
+/// What a [`CatchUp::Lean`] inside a lean one would be read as: never anything.
+enum NotInLean {}
+
+impl<'de> Deserialize<'de> for NotInLean {
+    fn deserialize<D: serde::Deserializer<'de>>(_: D) -> Result<Self, D::Error> {
+        Err(serde::de::Error::custom("a lean welcome inside a lean welcome"))
+    }
+}
+
+fn whole_document<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Box<CatchUp>, D::Error> {
+    Ok(Box::new(match WholeDocument::deserialize(d)? {
+        WholeDocument::Snapshot(c) => CatchUp::Snapshot(c),
+        WholeDocument::Delta(a) => CatchUp::Delta(a),
+        WholeDocument::Packed(p) => CatchUp::Packed(p),
+        WholeDocument::DeltaSnapshot(d) => CatchUp::DeltaSnapshot(d),
+        WholeDocument::Lean(never) => match never {},
+    }))
 }
 
 /// An image a [`CatchUp::Lean`] left out of the document: its key (the lowercase sha256 of its

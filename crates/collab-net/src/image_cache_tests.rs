@@ -14,7 +14,7 @@ use figcraft_collab::{Client, Limits, Outgoing, Server};
 use figcraft_doc::{Document, ImageData};
 use figcraft_engine::live::Event;
 
-use crate::driver::{Driver, ImageStore, LOOKUP_TIMEOUT, Socket};
+use crate::driver::{Driver, IMAGE_BATCH, IMAGES_IN_FLIGHT, ImageStore, LOOKUP_TIMEOUT, MAX_HELD, Socket};
 use crate::inbox::Inbox;
 use crate::invite::Invite;
 use crate::join::GuestConfig;
@@ -26,6 +26,8 @@ const FILE: &str = "0123456789abcdef";
 #[derive(Default)]
 struct Wire {
     sent: Vec<ClientMsg>,
+    /// Everything sent, also what the session already took.
+    log: Vec<ClientMsg>,
 }
 
 impl Socket for Wire {
@@ -33,7 +35,9 @@ impl Socket for Wire {
         Ok(())
     }
     fn send(&mut self, bytes: &[u8]) -> bool {
-        self.sent.push(message::decode(bytes, usize::MAX).unwrap());
+        let m: ClientMsg = message::decode(bytes, usize::MAX).unwrap();
+        self.log.push(m.clone());
+        self.sent.push(m);
         true
     }
     fn close(&mut self) {}
@@ -147,8 +151,17 @@ impl Session {
 }
 
 fn open(store: Option<Memory>, now: Instant) -> (Driver<Wire>, Inbox) {
+    open_with(store, None, now)
+}
+
+/// [`open`], accepting messages of at most `max_server_message` bytes when given.
+fn open_with(store: Option<Memory>, max_server_message: Option<usize>, now: Instant) -> (Driver<Wire>, Inbox) {
     let inbox = Inbox::new(Arc::new(|| {}));
-    let d = Driver::start(Wire::default(), GuestConfig::new(Invite::new("127.0.0.1:47900", FILE, TOKEN), "Ada".into()), inbox.clone(), now);
+    let mut cfg = GuestConfig::new(Invite::new("127.0.0.1:47900", FILE, TOKEN), "Ada".into());
+    if let Some(max) = max_server_message {
+        cfg.limits.max_server_message = max;
+    }
+    let d = Driver::start(Wire::default(), cfg, inbox.clone(), now);
     let mut d = match store {
         Some(s) => d.with_images(Box::new(s)),
         None => d,
@@ -289,4 +302,102 @@ fn without_a_cache_the_welcome_is_whole_as_before() {
     let events = inbox.drain();
     assert!(events.iter().any(|e| matches!(e, Event::Sync(ServerMsg::Welcome { catch_up: CatchUp::DeltaSnapshot(_) | CatchUp::Snapshot(_), .. }))));
     assert_eq!(opened(&events).images, doc.images);
+}
+
+/// A file of `count` pictures of `size` bytes that don't compress.
+fn big_pictures(count: u8, size: usize) -> Document {
+    let mut doc = Document::new("Mood board");
+    doc.repair();
+    for i in 0..count {
+        let mut x = u64::from(i).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let bytes: Vec<u8> = (0..size)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 24) as u8
+            })
+            .collect();
+        doc.images.insert(sha256_hex(&bytes), ImageData::new(Arc::new(bytes), 64, 48));
+    }
+    doc
+}
+
+#[test]
+fn image_requests_stay_within_their_byte_limits() {
+    let t0 = Instant::now();
+    // Twelve pictures of 3 MiB: two fit a request, ten fit the bytes on their way at once.
+    let doc = big_pictures(12, 3 << 20);
+    let len: HashMap<String, u64> = doc.images.iter().map(|(k, img)| (k.clone(), img.byte_len())).collect();
+    let store = Memory::default();
+    let mut session = Session::new(doc.clone());
+    let (mut d, inbox) = open(Some(store.clone()), t0);
+    session.pump(&mut d, t0);
+    store.answer(&mut d, t0);
+    let requests: Vec<u64> =
+        d.sock.sent.iter().filter_map(|m| if let ClientMsg::Images { keys } = m { Some(keys.iter().map(|k| len[k]).sum()) } else { None }).collect();
+    assert_eq!(requests.len(), 5, "{requests:?}");
+    assert!(requests.iter().all(|b| *b <= IMAGE_BATCH), "each request within its budget: {requests:?}");
+    assert!(requests.iter().sum::<u64>() <= IMAGES_IN_FLIGHT, "on their way at once within the budget: {requests:?}");
+    session.pump(&mut d, t0);
+    assert_eq!(opened(&inbox.drain()).images, doc.images, "the rest is asked for as answers come");
+}
+
+#[test]
+fn a_picture_bigger_than_a_request_goes_alone() {
+    let t0 = Instant::now();
+    let mut doc = big_pictures(3, 1 << 20);
+    let big = big_pictures(1, (IMAGE_BATCH + (1 << 20)) as usize);
+    doc.images.extend(big.images.clone());
+    let big_key = big.images.keys().next().unwrap().clone();
+    let store = Memory::default();
+    let mut session = Session::new(doc.clone());
+    let (mut d, inbox) = open(Some(store.clone()), t0);
+    session.pump(&mut d, t0);
+    store.answer(&mut d, t0);
+    session.pump(&mut d, t0);
+    let with_big: Vec<&Vec<String>> = d
+        .sock
+        .log
+        .iter()
+        .filter_map(|m| if let ClientMsg::Images { keys } = m { Some(keys) } else { None })
+        .filter(|k| k.contains(&big_key))
+        .collect();
+    assert_eq!(with_big, vec![&vec![big_key.clone()]], "asked for once, alone");
+    assert_eq!(opened(&inbox.drain()).images, doc.images);
+}
+
+#[test]
+fn pictures_beyond_the_message_limit_are_refused() {
+    let t0 = Instant::now();
+    // 8 pictures of 32 KiB: more than a whole welcome may carry here.
+    let doc = pictures(8);
+    let store = Memory::default();
+    let mut session = Session::new(doc);
+    let (mut d, inbox) = open_with(Some(store.clone()), Some(200 << 10), t0);
+    session.pump(&mut d, t0);
+    assert!(d.done(), "the join ends before anything is asked for");
+    assert!(store.0.borrow().lookups.is_empty());
+    assert!(inbox.drain().iter().all(|e| !matches!(e, Event::Sync(_))));
+}
+
+#[test]
+fn messages_held_behind_a_lean_welcome_are_bounded() {
+    let t0 = Instant::now();
+    let store = Memory::default();
+    let mut session = Session::new(pictures(2));
+    let (mut d, inbox) = open(Some(store.clone()), t0);
+    session.pump(&mut d, t0);
+    // The cache doesn't answer; the server keeps talking.
+    let pong = message::encode(&ServerMsg::Pong).unwrap();
+    assert!(!d.done(), "waiting for the cache");
+    let mut sent = 0;
+    while !d.done() && sent <= MAX_HELD + 1 {
+        d.message(&pong, t0);
+        sent += 1;
+    }
+    // A few came with the welcome already; past the bound, the join ends.
+    assert!(d.done(), "the join ends");
+    assert!((MAX_HELD - 16..=MAX_HELD + 1).contains(&sent), "ended after {sent}");
+    assert!(inbox.drain().iter().all(|e| !matches!(e, Event::Sync(_))));
 }

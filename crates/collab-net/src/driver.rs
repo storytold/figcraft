@@ -58,9 +58,12 @@ pub(crate) trait ImageStore {
 pub(crate) const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Image bytes asked for at once ([`ClientMsg::Images`]): at least one image per request, as
 /// many as fit this, so a server never queues more for one client than its limits take.
-const IMAGE_BATCH: u64 = 8 << 20;
+pub(crate) const IMAGE_BATCH: u64 = 8 << 20;
 /// Image bytes asked for and not yet received.
-const IMAGES_IN_FLIGHT: u64 = 32 << 20;
+pub(crate) const IMAGES_IN_FLIGHT: u64 = 32 << 20;
+/// Messages held behind a lean welcome while its images come, at most: a busy file's edits of a
+/// few minutes. Their bytes count against the message size limit too.
+pub(crate) const MAX_HELD: usize = 65_536;
 
 /// A lean welcome ([`CatchUp::Lean`]) waiting for its images: from the cache first, then from
 /// the server. The messages after it wait too, so the engine gets everything in order.
@@ -76,6 +79,8 @@ struct Filling {
     asked: HashMap<String, u64>,
     in_flight: u64,
     held: Vec<ServerMsg>,
+    /// The bytes of the held messages as they came.
+    held_bytes: usize,
     started: Instant,
     progress: Instant,
     from_cache: (usize, u64),
@@ -351,7 +356,7 @@ impl<S: Socket> Driver<S> {
             Err(e) => return self.end(Outcome::Refused(format!("the host sent a message this version can't read ({e})")), now),
         };
         if c.filling.is_some() {
-            return self.filling(m, now);
+            return self.filling(m, bytes.len(), now);
         }
         if let ServerMsg::Welcome { catch_up: CatchUp::Lean { .. }, .. } = &m {
             return self.start_filling(m, now);
@@ -396,6 +401,11 @@ impl<S: Socket> Driver<S> {
             Err(e) => return self.end(Outcome::Refused(format!("the host sent a document this version can't read ({e})")), now),
         }
         let ServerMsg::Welcome { catch_up: CatchUp::Lean { images, .. }, .. } = &welcome else { return };
+        // Filled in, the document may take no more than a whole welcome could have.
+        let total = images.iter().fold(0u64, |sum, img| sum.saturating_add(img.len));
+        if total > u64::try_from(self.cfg.limits.max_server_message).unwrap_or(u64::MAX) {
+            return self.end(crate::join::too_large(&self.cfg.limits), now);
+        }
         let wanted: HashMap<String, usize> = images.iter().enumerate().map(|(i, img)| (img.key.clone(), i)).collect();
         let keys: Vec<String> = images.iter().map(|img| img.key.clone()).collect();
         self.lookups = self.lookups.wrapping_add(1);
@@ -408,6 +418,7 @@ impl<S: Socket> Driver<S> {
             asked: HashMap::new(),
             in_flight: 0,
             held: Vec::new(),
+            held_bytes: 0,
             started: now,
             progress: now,
             from_cache: (0, 0),
@@ -448,14 +459,25 @@ impl<S: Socket> Driver<S> {
     fn ask_images(&mut self, now: Instant) {
         let mut requests = Vec::new();
         if let Some(f) = self.conn.as_mut().and_then(|c| c.filling.as_deref_mut()) {
-            while f.in_flight < IMAGES_IN_FLIGHT && !f.to_ask.is_empty() {
+            loop {
                 let (mut keys, mut bytes) = (Vec::new(), 0u64);
-                while bytes < IMAGE_BATCH && keys.len() < MAX_IMAGES_PER_REQUEST {
-                    let Some(key) = f.to_ask.pop_front() else { break };
+                while keys.len() < MAX_IMAGES_PER_REQUEST {
+                    let Some(key) = f.to_ask.front().cloned() else { break };
                     let n = f.len_of(&key);
+                    // An image goes only where it fits, in its request and beside those on their
+                    // way; one bigger than that goes alone, once nothing else is.
+                    let alone = keys.is_empty() && f.in_flight == 0;
+                    let fits = bytes.saturating_add(n) <= IMAGE_BATCH && f.in_flight.saturating_add(bytes).saturating_add(n) <= IMAGES_IN_FLIGHT;
+                    if !alone && !fits {
+                        break;
+                    }
+                    f.to_ask.pop_front();
                     bytes = bytes.saturating_add(n);
                     f.asked.insert(key.clone(), n);
                     keys.push(key);
+                }
+                if keys.is_empty() {
+                    break;
                 }
                 f.in_flight = f.in_flight.saturating_add(bytes);
                 requests.push(ClientMsg::Images { keys });
@@ -472,7 +494,7 @@ impl<S: Socket> Driver<S> {
     }
 
     /// A message while a lean welcome waits for its images: images go into it, the rest waits.
-    fn filling(&mut self, m: ServerMsg, now: Instant) {
+    fn filling(&mut self, m: ServerMsg, len: usize, now: Instant) {
         let Some(f) = self.conn.as_mut().and_then(|c| c.filling.as_deref_mut()) else { return };
         match m {
             ServerMsg::Images { images, missing, .. } => {
@@ -506,7 +528,13 @@ impl<S: Socket> Driver<S> {
                 self.ask_images(now);
             }
             ServerMsg::Refused { reason } => self.end(Outcome::Refused(reason), now),
-            other => f.held.push(other),
+            other => {
+                f.held_bytes = f.held_bytes.saturating_add(len);
+                f.held.push(other);
+                if f.held.len() > MAX_HELD || f.held_bytes > self.cfg.limits.max_server_message {
+                    self.end(crate::join::too_large(&self.cfg.limits), now);
+                }
+            }
         }
     }
 

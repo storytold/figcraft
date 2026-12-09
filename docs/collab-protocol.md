@@ -289,9 +289,13 @@ before. Such a client's welcome is `CatchUp::Lean {base, images}`: `base` is the
 snapshot, packed or plain snapshot as the other words say) without the images whose key is a
 content hash, and `images` lists those by key, size and length. The client takes the bytes from its
 cache and asks for the rest with `Images {keys}` (at most 1,024 keys a request; the browser asks for
-about 8 MiB at a time and has at most 32 MiB on its way); the server answers with `Images {images,
-missing, done}` in as many messages as its message size limit takes, raw bytes rather than base64,
-`missing` naming keys the file no longer holds (a batch after the welcome removed them). The
+at most 8 MiB at a time and has at most 32 MiB on its way, an image bigger than that going alone
+once nothing else is); the server answers with `Images {images, missing, done}` in as many messages
+as its message size limit takes, raw bytes rather than base64, each key once, `missing` naming keys
+the file no longer holds (a batch after the welcome removed them). An image too big for one such
+message stays in `base`. A `Lean` inside a `Lean` is refused while it is read. The client refuses a
+lean welcome whose images add up to more than a whole welcome may carry, and holds at most 65,536
+messages (and that many bytes) behind it. The
 connection holds the welcome and everything after it until every image is there, checks that each
 image's bytes hash to its key before keeping or showing it (a server that sends other bytes ends
 the join), and only then hands the engine the welcome with the images filled in, so the engine and
