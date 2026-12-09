@@ -195,6 +195,27 @@ fn choosing_the_published_page_against_another_wins_when_it_arrives_last() {
     }
 }
 
+/// A group of commands that chooses the published page and then fails is rolled back: nothing of
+/// it reaches the server, the current page included.
+#[test]
+fn a_failed_group_choosing_the_published_page_changes_nothing_on_the_server() {
+    let mut room = Room::new(base(), 2, 5);
+    let published = room.server.document().current_page.unwrap();
+    ex(room.s(0), "page.add", json!({"name": "Other"}));
+    room.settle();
+    let before = room.server.document().clone();
+    let commands = json!([
+        {"command": "page.setOpening", "params": {"id": published}},
+        {"command": "node.set", "params": {"id": 987_654_321u64, "props": {"name": "not there"}}},
+    ]);
+    assert!(room.s(1).execute("command.batch", &json!({"label": "Choose", "commands": commands})).is_err());
+    room.settle();
+    room.check();
+    assert_eq!(*room.server.document(), before, "the server's file is as it was");
+    assert_eq!(room.server.document().current_page, Some(published));
+    assert_eq!(room.s(1).doc().unwrap().current_page, Some(published), "and so is the person's");
+}
+
 #[test]
 fn a_spotlight_still_takes_a_joiner_to_the_presenter_s_page() {
     let (mut s, [_, two, three], _) = three_pages();
