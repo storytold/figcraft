@@ -4,7 +4,10 @@
 
 use std::collections::BTreeSet;
 
-use super::{Forms, LANGS, Lang, Plural, Text, chain, counted, fill, find, lookup, plural, plural_one, resolve, writes_right_to_left};
+use super::{
+    Decimal, Forms, LANGS, Lang, Plural, Text, chain, counted, counted_by, decimal_in, decimal_plural, fill, find, local_numbers_in, lookup, plural,
+    plural_one, resolve, writes_right_to_left,
+};
 
 /// Keys looked up from data rather than written as `tr("…")` in the code: the main menu's
 /// submenu names (the engine's menu catalog) and labels of engine and document enums.
@@ -244,7 +247,7 @@ fn craft_fig_src() -> std::path::PathBuf {
 }
 
 /// The lookup functions whose first argument is a catalog key.
-const LOOKUPS: &[&str] = &["tr(", "trf(", "trn(", "tr_noop("];
+const LOOKUPS: &[&str] = &["tr(", "trf(", "trn(", "trn_decimal(", "tr_noop("];
 
 /// The first-argument string literals of the functions `fns` (each with its `(`) in `src`.
 fn literals(src: &str, fns: &[&str]) -> Vec<String> {
@@ -816,6 +819,98 @@ fn plural_fallback_uses_the_language_of_its_catalog() {
     }
     assert_eq!(counted(0, "{n} layers", 21), "{n} layers");
     assert_eq!(counted(0, "unknown {n}", 21), "unknown {n}");
+}
+
+#[test]
+fn decimal_counts_are_written_with_their_cldr_operands() {
+    let d = |n: f64, decimals: usize| {
+        let d = Decimal::new(n, decimals);
+        (d.text, d.operands)
+    };
+    assert_eq!(d(1.5, 1), ("1.5".into(), Some((1, 1, 5))));
+    assert_eq!(d(1.25, 2), ("1.25".into(), Some((1, 2, 25))));
+    assert_eq!(d(1.04, 2), ("1.04".into(), Some((1, 2, 4))));
+    // Trailing zeros are dropped: a whole count is written as an integer.
+    assert_eq!(d(30.0, 1), ("30".into(), Some((30, 0, 0))));
+    assert_eq!(d(1.50, 2), ("1.5".into(), Some((1, 1, 5))));
+    assert_eq!(d(0.04, 1), ("0".into(), Some((0, 0, 0))));
+    assert_eq!(d(-0.04, 1), ("0".into(), Some((0, 0, 0))));
+    assert_eq!(d(-2.5, 1), ("-2.5".into(), Some((2, 1, 5))));
+    assert_eq!(d(2.0, 0), ("2".into(), Some((2, 0, 0))));
+    assert_eq!(d(1e30, 1).1, Some((u64::MAX, 0, 0)));
+    assert_eq!(d(f64::NAN, 1).1, None);
+    assert_eq!(Decimal::new(f64::INFINITY, 1).plural("ru"), Plural::Other);
+    // The UI language's separator, as `trn_decimal` writes `{n}`.
+    assert_eq!(local_numbers_in(&Decimal::new(1.5, 1).text, "ru"), "1,5");
+    assert_eq!(local_numbers_in(&Decimal::new(1.5, 1).text, "en"), "1.5");
+}
+
+/// CLDR's category for each catalog language at 0.5, 1.1, 1.5, 2.3 and 1.12.
+fn decimal_rule(code: &str) -> Option<[Plural; 5]> {
+    use Plural::{Few, Many, One, Other};
+    Some(match code {
+        "cs" => [Many, Many, Many, Many, Many],
+        "bs" => [Other, One, Other, Few, Other],
+        "fr" | "pt-BR" => [One, One, One, Other, One],
+        "hi" | "bn" | "he" => [One, Other, Other, Other, Other],
+        "en" | "de" | "es" | "es-419" | "it" | "nl" | "sv" | "fi" | "tr" | "ka" | "ta" | "ar" | "id" | "ru" | "pl" | "ja" | "ko" | "th" | "vi"
+        | "zh-Hans" | "zh-Hant" => [Other, Other, Other, Other, Other],
+        _ => return None,
+    })
+}
+
+#[test]
+fn every_catalog_language_has_its_decimal_plural_rule() {
+    let counts = [(0.5, 1), (1.1, 1), (1.5, 1), (2.3, 1), (1.12, 2)];
+    for lang in LANGS {
+        let want = decimal_rule(lang.code).unwrap_or_else(|| panic!("{}: add its CLDR decimal rule to `decimal_plural` and this test", lang.code));
+        for ((n, decimals), want) in counts.into_iter().zip(want) {
+            assert_eq!(Decimal::new(n, decimals).plural(lang.code), want, "{}: {n}", lang.code);
+        }
+    }
+    // Bosnian reads the fraction digits like an integer: 0.21 one, 0.22 few, 0.11 and 0.12 other.
+    for (f, want) in [(21, Plural::One), (22, Plural::Few), (11, Plural::Other), (12, Plural::Other), (14, Plural::Other)] {
+        assert_eq!(decimal_plural("bs", 0, 2, f), want, "0.{f}");
+    }
+}
+
+#[test]
+fn decimal_counts_without_a_fraction_keep_the_integer_rule() {
+    for lang in LANGS {
+        for n in (0..=200).chain([1_000, 1_000_000]) {
+            assert_eq!(decimal_plural(lang.code, n as u64, 0, 0), plural(lang.code, n), "{}: {n}", lang.code);
+            assert_eq!(Decimal::new(n as f64, 1).plural(lang.code), plural(lang.code, n), "{}: {n}", lang.code);
+        }
+    }
+}
+
+#[test]
+fn decimal_counts_pick_the_catalog_form() {
+    let key = "the page hosting FigCraft didn't confirm it within {n} seconds";
+    let at = |code: &str| LANGS.iter().position(|l| l.code == code).unwrap();
+    let pick = |code: &str, n: f64| counted_by(at(code), key, |c| Decimal::new(n, 1).plural(c));
+    assert!(pick("en", 1.5).ends_with("{n} seconds"));
+    assert!(pick("en", 1.0).ends_with("{n} second"));
+    assert!(pick("fr", 1.5).ends_with("{n} seconde"));
+    assert!(pick("fr", 2.5).ends_with("{n} secondes"));
+    // Czech decimals read `many` (genitive singular), whole counts their integer forms.
+    assert!(pick("cs", 1.5).ends_with("{n} sekundy"));
+    assert!(pick("cs", 5.0).ends_with("{n} sekund"));
+    assert!(pick("cs", 1.0).ends_with("{n} sekundy"));
+}
+
+#[test]
+fn decimal_counts_are_filled_in_the_languages_separator() {
+    let key = "the page hosting FigCraft didn't confirm it within {n} seconds";
+    let at = |code: &str| LANGS.iter().position(|l| l.code == code).unwrap();
+    assert_eq!(decimal_in(at("en"), key, 1.5, 1, &[]), "the page hosting FigCraft didn't confirm it within 1.5 seconds");
+    assert_eq!(decimal_in(at("en"), key, 30.0, 1, &[]), "the page hosting FigCraft didn't confirm it within 30 seconds");
+    assert!(decimal_in(at("fr"), key, 1.5, 1, &[]).ends_with(" 1,5 seconde"));
+    assert!(decimal_in(at("cs"), key, 2.25, 2, &[]).ends_with(" 2,25 sekundy"));
+    assert_eq!(decimal_in(at("en"), "{n} of {total}", 0.5, 1, &[("total", &2)]), "0.5 of 2");
+    // The current language, whichever another test left: the count is filled in, never `{n}`.
+    let shown = crate::save_unconfirmed(1_500);
+    assert!(shown.contains("1.5") || shown.contains("1,5"), "{shown}");
 }
 
 #[test]

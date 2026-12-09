@@ -325,7 +325,7 @@ fn missing_fonts(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({"families": families}))
 }
 
-/// The font commands: `text.missingFonts`, `text.refit`, and on the desktop [`download`]'s.
+/// The font commands: `text.missingFonts`, `text.refit`, `font.replace`, and on the desktop [`download`]'s.
 pub fn specs() -> Vec<CommandSpec> {
     #[allow(unused_mut)]
     let mut list = vec![
@@ -350,6 +350,13 @@ pub fn specs() -> Vec<CommandSpec> {
             true,
             refit_text
         ),
+        spec!(
+            "font.replace",
+            "Replace font",
+            "{from: {family, style?} | family, to: {family, style?} | family}  sets every text layer (instance layers included), styled range and text style set in `from` (only its `style` when given; typically a missing family, see text.missingFonts) in the installed family `to`: in `to.style` when given, else in the style of `to` closest to each one's (same name, else same slant and nearest weight), in one undo step; auto-sizing text then fits the new font. Font family variables (those bound to `fontFamily`) holding `from` in a mode hold `to` instead, so the layers and text styles bound to them follow; with `from.style` they keep it, since a family variable sets every style. A mode an extended collection's variable inherits changes in the variable it inherits from (an override of the mode when that one is a read-only library copy). Where a `fontStyle` or `fontWeight` variable sets the style, it stays the variable's: those whose style `to` lacks (or that differs from `to.style`) are listed under `styleFromVariable`. Read-only library copies (layers of library components, library text styles and variables) keep `from` and are reported under `kept`. Refused when `to` isn't installed or lacks `to.style`, or when nothing that can change is set in `from` → {family, layers: [ids], styles: [text style ids], variables: [variable ids], kept?: {layers, styles, variables, why}, styleFromVariable?: {layers, styles, why}}",
+            true,
+            replace::replace
+        ),
     ];
     #[cfg(not(target_arch = "wasm32"))]
     list.extend(download::specs());
@@ -359,9 +366,12 @@ pub fn specs() -> Vec<CommandSpec> {
 #[cfg(not(target_arch = "wasm32"))]
 pub mod download;
 pub mod record;
+pub mod replace;
 pub use record::{FontMatch, UsedFont, record, used};
 
 #[cfg(test)]
 mod record_tests;
+#[cfg(test)]
+mod replace_tests;
 #[cfg(test)]
 mod tests;

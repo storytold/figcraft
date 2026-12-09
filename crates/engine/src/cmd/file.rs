@@ -512,6 +512,7 @@ fn close(s: &mut Session, p: &Value) -> Result<Value> {
     let active_uid = s.docs.get(s.active).map(|d| d.uid);
     s.remember_view(i);
     s.remove_tabs(|d| d.uid == uid);
+    s.restore_closed(uid);
     if let Some(path) = reopenable {
         remember_closed(s, path);
     }
