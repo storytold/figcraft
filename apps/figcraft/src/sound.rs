@@ -9,6 +9,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 /// volume change and the loop's own start never click.
 const RAMP_SECS: f32 = 0.02;
 
+/// What the log says when the loop can't play.
+const NO_OUTPUT: &str = "no sound output for the timer music";
+
 /// The loop as the output reads it: where it is, and the volume.
 pub struct LoopSource {
     pcm: Arc<[f32]>,
@@ -90,7 +93,7 @@ impl Sound {
                 true
             }
             Err(e) => {
-                log::warn!("no sound output for the timer music: {e}");
+                log::warn!("{NO_OUTPUT}: {e}");
                 false
             }
         }
@@ -171,7 +174,7 @@ mod pulse_output {
 
     use pulseaudio::{AsPlaybackSource, Client, protocol};
 
-    use super::{Arc, LoopSource, Mutex, Shared, fill_shared};
+    use super::{Arc, LoopSource, Mutex, NO_OUTPUT, Shared, fill_shared};
 
     /// The loop's own rate: the server converts it to the output's.
     const OUT_RATE: u32 = 48_000;
@@ -194,7 +197,7 @@ mod pulse_output {
                 .name("timer-music".into())
                 .spawn(move || {
                     if let Err(e) = run(source, stopped) {
-                        log::warn!("no sound output for the timer music: {e}");
+                        log::warn!("{NO_OUTPUT}: {e}");
                     }
                 })
                 .map_err(|e| e.to_string())?;

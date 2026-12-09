@@ -171,65 +171,76 @@ fn n(at: f32, len: f32, pitch: u8, gain: f32, voice: Voice) -> Note {
 
 /// The notes of each loop: four bars of four beats over four chords.
 fn song(track: Track) -> Song {
-    let mut notes = Vec::new();
     match track {
-        Track::Calm => {
-            // C major 7, A minor 7, F major 7, G6: one chord a bar, a few notes floating over it.
-            let chords: [[u8; 4]; 4] = [[48, 55, 64, 71], [45, 52, 60, 67], [41, 48, 57, 64], [43, 50, 59, 64]];
-            let tune: [[u8; 2]; 4] = [[76, 79], [72, 76], [77, 72], [74, 71]];
-            for (bar, (chord, tune)) in chords.iter().zip(tune).enumerate() {
-                let at = bar as f32 * 4.0;
-                for p in chord {
-                    notes.push(n(at, 4.0, *p, 0.16, Voice::Pad));
-                }
-                notes.push(n(at + 1.0, 1.5, tune[0], 0.12, Voice::Pluck));
-                notes.push(n(at + 2.5, 1.5, tune[1], 0.10, Voice::Pluck));
-            }
-            Song { bpm: 70.0, beats: 16, notes }
-        }
-        Track::Focus => {
-            // A minor, F, C, G picked in eighths over a bass on the first and third beats.
-            let chords: [[u8; 3]; 4] = [[57, 60, 64], [53, 57, 60], [55, 60, 64], [55, 59, 62]];
-            let roots = [45u8, 41, 48, 43];
-            let order = [0usize, 1, 2, 1, 0, 2, 1, 2];
-            for (bar, (chord, root)) in chords.iter().zip(roots).enumerate() {
-                let at = bar as f32 * 4.0;
-                for (i, k) in order.iter().enumerate() {
-                    let up = if i >= 4 { 12 } else { 0 };
-                    notes.push(n(at + i as f32 * 0.5, 0.9, chord[*k] + up, 0.13, Voice::Pluck));
-                }
-                notes.push(n(at, 1.8, root, 0.32, Voice::Bass));
-                notes.push(n(at + 2.0, 1.8, root, 0.26, Voice::Bass));
-                for p in chord {
-                    notes.push(n(at, 4.0, *p, 0.05, Voice::Pad));
-                }
-            }
-            Song { bpm: 88.0, beats: 16, notes }
-        }
-        Track::Upbeat => {
-            // F, G, E minor, A minor with a skipping bass, a light beat and a short tune.
-            let chords: [[u8; 3]; 4] = [[65, 69, 72], [67, 71, 74], [64, 67, 71], [69, 72, 76]];
-            let roots = [41u8, 43, 40, 45];
-            let tune: [[u8; 4]; 4] = [[81, 79, 77, 76], [74, 76, 79, 76], [76, 74, 71, 72], [76, 77, 79, 81]];
-            for (bar, ((chord, root), tune)) in chords.iter().zip(roots).zip(tune).enumerate() {
-                let at = bar as f32 * 4.0;
-                for beat in 0..4 {
-                    let b = at + beat as f32;
-                    notes.push(n(b, 0.45, root + if beat % 2 == 1 { 12 } else { 0 }, 0.28, Voice::Bass));
-                    notes.push(n(b + 0.5, 0.4, root + 7, 0.18, Voice::Bass));
-                    if beat % 2 == 0 {
-                        notes.push(n(b, 0.5, 36, 0.5, Voice::Kick));
-                    }
-                    notes.push(n(b + 0.5, 0.15, 0, 0.12, Voice::Tick));
-                    notes.push(n(b + 0.5, 0.5, chord[beat % 3], 0.09, Voice::Pluck));
-                }
-                for (i, p) in tune.iter().enumerate() {
-                    notes.push(n(at + i as f32, 0.8, *p, 0.11, Voice::Pluck));
-                }
-            }
-            Song { bpm: 112.0, beats: 16, notes }
-        }
+        Track::Calm => calm(),
+        Track::Focus => focus(),
+        Track::Upbeat => upbeat(),
     }
+}
+
+/// C major 7, A minor 7, F major 7, G6: one chord a bar, a few notes floating over it.
+fn calm() -> Song {
+    let chords: [[u8; 4]; 4] = [[48, 55, 64, 71], [45, 52, 60, 67], [41, 48, 57, 64], [43, 50, 59, 64]];
+    let tune: [[u8; 2]; 4] = [[76, 79], [72, 76], [77, 72], [74, 71]];
+    let mut notes = Vec::new();
+    for (bar, (chord, tune)) in chords.iter().zip(tune).enumerate() {
+        let at = bar as f32 * 4.0;
+        notes.extend(chord.iter().map(|p| n(at, 4.0, *p, 0.16, Voice::Pad)));
+        notes.push(n(at + 1.0, 1.5, tune[0], 0.12, Voice::Pluck));
+        notes.push(n(at + 2.5, 1.5, tune[1], 0.10, Voice::Pluck));
+    }
+    Song { bpm: 70.0, beats: 16, notes }
+}
+
+/// A minor, F, C, G picked in eighths over a bass on the first and third beats.
+fn focus() -> Song {
+    let chords: [[u8; 3]; 4] = [[57, 60, 64], [53, 57, 60], [55, 60, 64], [55, 59, 62]];
+    let roots = [45u8, 41, 48, 43];
+    // Which chord note each eighth picks; the second half of the bar an octave up.
+    let order = [0usize, 1, 2, 1, 0, 2, 1, 2];
+    let mut notes = Vec::new();
+    for (bar, (chord, root)) in chords.iter().zip(roots).enumerate() {
+        let at = bar as f32 * 4.0;
+        notes.extend(order.iter().enumerate().map(|(i, k)| n(at + i as f32 * 0.5, 0.9, chord[*k] + octave_up(i >= 4), 0.13, Voice::Pluck)));
+        notes.push(n(at, 1.8, root, 0.32, Voice::Bass));
+        notes.push(n(at + 2.0, 1.8, root, 0.26, Voice::Bass));
+        notes.extend(chord.iter().map(|p| n(at, 4.0, *p, 0.05, Voice::Pad)));
+    }
+    Song { bpm: 88.0, beats: 16, notes }
+}
+
+/// F, G, E minor, A minor with a skipping bass, a light beat and a short tune.
+fn upbeat() -> Song {
+    let chords: [[u8; 3]; 4] = [[65, 69, 72], [67, 71, 74], [64, 67, 71], [69, 72, 76]];
+    let roots = [41u8, 43, 40, 45];
+    let tune: [[u8; 4]; 4] = [[81, 79, 77, 76], [74, 76, 79, 76], [76, 74, 71, 72], [76, 77, 79, 81]];
+    let mut notes = Vec::new();
+    for (bar, ((chord, root), tune)) in chords.iter().zip(roots).zip(tune).enumerate() {
+        let at = bar as f32 * 4.0;
+        for beat in 0..4 {
+            upbeat_beat(&mut notes, at + beat as f32, beat, chord[beat % 3], root);
+        }
+        notes.extend(tune.iter().enumerate().map(|(i, p)| n(at + i as f32, 0.8, *p, 0.11, Voice::Pluck)));
+    }
+    Song { bpm: 112.0, beats: 16, notes }
+}
+
+/// One beat of [`upbeat`] at `b` beats in: the bass skipping up an octave every other beat, the
+/// kick on the first and third, a tick and a chord note on the off-beat.
+fn upbeat_beat(notes: &mut Vec<Note>, b: f32, beat: usize, chord_note: u8, root: u8) {
+    let even = beat.is_multiple_of(2);
+    notes.push(n(b, 0.45, root + octave_up(!even), 0.28, Voice::Bass));
+    notes.push(n(b + 0.5, 0.4, root + 7, 0.18, Voice::Bass));
+    if even {
+        notes.push(n(b, 0.5, 36, 0.5, Voice::Kick));
+    }
+    notes.push(n(b + 0.5, 0.15, 0, 0.12, Voice::Tick));
+    notes.push(n(b + 0.5, 0.5, chord_note, 0.09, Voice::Pluck));
+}
+
+/// Twelve semitones when `up`.
+fn octave_up(up: bool) -> u8 {
+    if up { 12 } else { 0 }
 }
 
 /// The frequency of MIDI note `pitch`.
@@ -252,25 +263,24 @@ fn voice(out: &mut [f32], rate: u32, at: f32, len: f32, pitch: u8, gain: f32, v:
         Voice::Bass => 0.2,
         Voice::Kick | Voice::Tick => 0.0,
     };
+    // Fading out over the tail once the note is over.
+    let release = |t: f32| if t > len { (1.0 - (t - len) / tail).max(0.0) } else { 1.0 };
     let count = ((len + tail) * sr) as usize;
-    // A fixed noise for the tick, the same every time the loop is made.
-    let mut seed: u32 = 0x9E37_79B9;
-    let mut last = 0.0f32;
+    let mut noise = Hiss::default();
     for i in 0..count.min(total) {
         let t = i as f32 / sr;
         let s = match v {
             Voice::Pad => {
                 let attack = (t / 0.5).min(1.0);
-                let release = if t > len { (1.0 - (t - len) / tail).max(0.0) } else { 1.0 };
                 let wave = (TAU * f * t).sin() + 0.3 * (TAU * f * 2.003 * t).sin() + 0.15 * (TAU * f * 0.997 * t).sin();
-                wave * attack * release * 0.6
+                wave * attack * release(t) * 0.6
             }
             Voice::Pluck => {
                 let env = (-t * 6.0).exp() * (t / 0.004).min(1.0);
                 ((TAU * f * t).sin() + 0.4 * (TAU * f * 2.0 * t).sin() * (-t * 10.0).exp()) * env
             }
             Voice::Bass => {
-                let env = (t / 0.01).min(1.0) * (-t * 2.5).exp() * if t > len { (1.0 - (t - len) / tail).max(0.0) } else { 1.0 };
+                let env = (t / 0.01).min(1.0) * (-t * 2.5).exp() * release(t);
                 ((TAU * f * t).sin() + 0.25 * (TAU * f * 2.0 * t).sin()) * env
             }
             Voice::Kick => {
@@ -278,18 +288,34 @@ fn voice(out: &mut [f32], rate: u32, at: f32, len: f32, pitch: u8, gain: f32, v:
                 let phase = TAU * (45.0 * t + 65.0 * (1.0 - (-t * 30.0).exp()) / 30.0);
                 phase.sin() * (-t * 9.0).exp()
             }
-            Voice::Tick => {
-                seed ^= seed << 13;
-                seed ^= seed >> 17;
-                seed ^= seed << 5;
-                let noise = seed as f32 / u32::MAX as f32 * 2.0 - 1.0;
-                // Only the hiss: each sample less the one before.
-                let hiss = noise - last;
-                last = noise;
-                hiss * (-t * 60.0).exp() * 0.5
-            }
+            Voice::Tick => noise.sample() * (-t * 60.0).exp() * 0.5,
         };
         let k = (start + i) % total;
         out[k] += s * gain;
+    }
+}
+
+/// The tick's noise: fixed, the same every time the loop is made, and only its hiss (each sample
+/// less the one before).
+struct Hiss {
+    seed: u32,
+    last: f32,
+}
+
+impl Default for Hiss {
+    fn default() -> Self {
+        Self { seed: 0x9E37_79B9, last: 0.0 }
+    }
+}
+
+impl Hiss {
+    fn sample(&mut self) -> f32 {
+        self.seed ^= self.seed << 13;
+        self.seed ^= self.seed >> 17;
+        self.seed ^= self.seed << 5;
+        let noise = self.seed as f32 / u32::MAX as f32 * 2.0 - 1.0;
+        let hiss = noise - self.last;
+        self.last = noise;
+        hiss
     }
 }

@@ -110,6 +110,32 @@ fn muted_or_without_sound_output_nothing_plays() {
     assert_eq!(*log.borrow(), ["play"], "nothing played, nothing to stop");
 }
 
+/// The popover's music settings draw muted or not, with or without sound output, and change
+/// nothing by being shown.
+#[test]
+fn the_music_settings_draw_in_every_state() {
+    let draw = |u: &mut crate::layers_drag_tests::Ui| {
+        let ctx = u.ctx.clone();
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))), ..Default::default() };
+        ctx.run_ui(input, |ui| crate::timer_music::settings(&mut u.app, ui)).textures_delta.clear();
+    };
+    for works in [true, false] {
+        let (mut u, _) = with_speaker(works);
+        for muted in [false, true] {
+            u.app.run("board.timerMusic", json!({"muted": muted, "track": "focus"}));
+            let before = u.app.session.prefs.timer_music;
+            draw(&mut u);
+            assert_eq!(u.app.session.prefs.timer_music, before);
+        }
+    }
+    // Where the output refused the loop, the popover says there is no sound.
+    let (mut u, _) = with_speaker(false);
+    u.app.run("board.timer", json!({"action": "start"}));
+    u.frame(vec![]);
+    assert!(u.app.timer_music.is_silent());
+    draw(&mut u);
+}
+
 #[test]
 fn each_loop_is_heard_and_its_own() {
     let loops: Vec<Vec<f32>> = Track::ALL.iter().map(|t| make(*t, RATE)).collect();

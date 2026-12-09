@@ -24,6 +24,10 @@ const RAMP: f64 = 0.01;
 /// The interactions browsers accept as the person's go-ahead for sound.
 const GESTURES: [&str; 4] = ["pointerdown", "pointerup", "touchend", "keydown"];
 
+/// What the log says when the loop can't play, or can't play yet.
+const NO_OUTPUT: &str = "no sound output for the timer music";
+const HELD: &str = "the browser didn't let the timer music play yet";
+
 type Listener = Closure<dyn FnMut(web_sys::Event)>;
 
 pub struct WebSound {
@@ -53,10 +57,10 @@ fn resume(ctx: &AudioContext) {
     match ctx.resume() {
         Ok(promise) => wasm_bindgen_futures::spawn_local(async move {
             if let Err(e) = wasm_bindgen_futures::JsFuture::from(promise).await {
-                log::warn!("the browser didn't let the timer music play yet: {e:?}");
+                log::warn!("{HELD}: {e:?}");
             }
         }),
-        Err(e) => log::warn!("the browser didn't let the timer music play yet: {e:?}"),
+        Err(e) => log::warn!("{HELD}: {e:?}"),
     }
 }
 
@@ -71,7 +75,7 @@ impl WebSound {
                 let ctx = ctx.clone();
                 let listener: Listener = Closure::new(move |_: web_sys::Event| match context(&ctx) {
                     Ok(c) => resume(&c),
-                    Err(e) => log::warn!("no sound output for the timer music: {e:?}"),
+                    Err(e) => log::warn!("{NO_OUTPUT}: {e:?}"),
                 });
                 match window.add_event_listener_with_callback_and_bool(kind, listener.as_ref().unchecked_ref(), true) {
                     Ok(()) => listeners.push(listener),
@@ -96,7 +100,7 @@ impl WebSound {
                 true
             }
             Err(e) => {
-                log::warn!("no sound output for the timer music: {e:?}");
+                log::warn!("{NO_OUTPUT}: {e:?}");
                 false
             }
         }
