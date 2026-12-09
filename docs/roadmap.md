@@ -86,7 +86,7 @@ all; the M13 row already holds the AI tools.
 | M3 | Check designs: hard-coded values listed with the styles and variables that match, bound with Apply | [25](gaps.md#25-checking-designs-against-the-design-system) | 4–8 |
 | M6 | Developer Mode code in UIKit and Android view XML | [26](gaps.md#26-code-in-uikit-and-android-views) | 3–6 |
 | M9 | Passwords and expiry on share links (needs a security review) | [28](gaps.md#28-passwords-and-expiry-on-share-links) | 2–4 |
-| M9 | Embed code for a file, frame or prototype on another page (after the share links, landed) | [27](gaps.md#27-embedding-a-file-or-prototype-in-another-page) | 4–8 |
+| M9 | Embed code for a file, frame or prototype on another page; follows #1975 (prototypes in the browser, open), and the hours are for the embedding alone | [27](gaps.md#27-embedding-a-file-or-prototype-in-another-page) | 4–8 + #1975 |
 | M13 | One-click AI tools beside the in-app agent: rename layers, image tools, visual search (owner decision on models) | [19](gaps.md#19-ai-features) | in 30–60 |
 
 ## Revision history

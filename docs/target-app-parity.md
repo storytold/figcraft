@@ -602,16 +602,18 @@ is re-measured.
 **Reference material (what the reference tool offers).** The same sources as
 [What was measured, and how](#what-was-measured-and-how), read for features rather than depth:
 
-- the desktop app as installed for the 2026-10-10 measurement (126.10.7, macOS): its menus
-  (`crates/engine/src/catalog.rs`, 217 items, all with a command) and panels, observed only;
-- the reference tool's public help center and release notes, as known to the assessor up to
-  mid-2026;
-- the product announcements of its 2025 annual conference (grid auto layout, slots, the drawing
-  tools, glass, noise, texture and progressive blur, extended collections, the design check for
-  hard-coded values, and the separate site, prompt-to-app and marketing-asset products).
+| Source | Date | What it covers |
+|---|---|---|
+| The installed desktop app, 126.10.7 (macOS), menus and panels observed only | measured 2026-10-10, menus re-measured 2026-10-17 | the newest release available on this machine; every menu item is in `crates/engine/src/catalog.rs` (217, all with a command), so features reached from a menu are covered up to October 2026 |
+| The reference tool's annual conference announcements | May 2025 | grid auto layout, the drawing tools (variable width, brushes, lasso, shape builder, text on a path, pattern fills), glass, noise, texture and progressive blur, and the separate site, prompt-to-app and marketing-asset products |
+| Its design-systems event announcements | autumn 2025 | slots, extended collections, the design check that matches hard-coded values to variables, and component work in the handoff mode |
+| Its public help center (the article for each feature area of the table below) and release notes | read up to June 2026 | each area's feature list; the code languages of the handoff mode (web, SwiftUI, UIKit, Compose, Android XML); embeds; link passwords and expiry |
 
-Releases after mid-2026 have not been reviewed: a feature announced since then is not in this
-list until someone checks the release notes again and adds it here.
+**Not covered: release notes from July to December 2026.** No source for them could be read
+here (the review works offline, and the installed app shows features, not their release notes).
+Features shipped in that window that add a menu item are in the October catalog above; the rest
+are not. The follow-up is to read those release notes and add each new feature to the table below
+as present, tracked or missing, the same way.
 
 **FigCraft side.** Checked on 2026-12-09 against the command registry (`spec!` ids), the panels
 and dialogs in `crates/ui-egui`, `crates/engine/src/dev/codegen`, `crates/agent` and
@@ -628,7 +630,7 @@ found in this review, now a gap. *Out of scope*: a separate product or an owner 
 | 8–9 Frames, sections, auto layout | sections, masks, auto layout with wrap and grid, min/max, suggest auto layout | all | real-file QA ([3](gaps.md#3-no-representative-corpus-checked-against-real-figma-files)) | — | — |
 | 10 Text | OpenType features, variable font axes, lists, paragraph indent, vertical trim, outline text, missing-font replacement | all | spell check ([11](gaps.md#11-spell-check)) | — | — |
 | 11–12 Components, styles, variables | variants, properties, slots, exposed nested instances, playground, extended collections, modes, import/export | all | real libraries ([14](gaps.md#14-variables-extended-collections-on-real-libraries)) | design check for hard-coded values ([25](gaps.md#25-checking-designs-against-the-design-system)) | — |
-| 13 Prototyping | interactions, overlays, smart animate, variables and conditionals, scroll and fixed layers, key and controller triggers | all | media triggers and actions, controllers off Windows ([15](gaps.md#15-prototyping-media-triggers-and-actions-controllers-off-windows)) | — | — |
+| 13 Prototyping | interactions, overlays, smart animate, variables and conditionals, scroll and fixed layers, key and controller triggers, video triggers and actions | all, video triggers and actions included (2026-12-06) | sound, video interactions in `.fig` export, controllers off Windows ([15](gaps.md#15-prototyping-media-triggers-and-actions-controllers-off-windows)) | — | — |
 | 14 Import/export | `.fig` read and write, SVG, PNG, JPG, WebP, PDF | all | `.fig` tail ([1](gaps.md#1-fig-files-the-imports-tail)) | — | — |
 | 15 Handoff mode | inspect, measurements, code in web and native languages, code connect, annotations, ready for dev, compare changes | all but two languages | [16](gaps.md#16-dev-mode-the-tail-after-dev-resources) | UIKit and Android view code ([26](gaps.md#26-code-in-uikit-and-android-views)) | — |
 | 16 Comments, versions, branches | threads, mentions, reactions, version history, branching and merging | all | [17](gaps.md#17-branching-and-merging) | — | — |
@@ -636,7 +638,8 @@ found in this review, now a gap. *Out of scope*: a separate product or an owner 
 | 18 Plugins and widgets | plugin runtime, panels, widgets, a directory | own WASM runtime and directory | [6](gaps.md#6-plugins-widgets-without-timers-a-self-hosted-directory-but-no-public-catalogue-figmas-plugins-dont-run) | — | running the reference tool's JavaScript plugins (owner decision) |
 | 21 AI | in-app assistant, first draft, rename layers, image tools, visual search | the in-app agent (the area's 0% predates it) | [19](gaps.md#19-ai-features) | — | prompt-to-app (a separate product) |
 | Platforms | desktop, browser, mobile apps | desktop and browser | mobile ([20](gaps.md#20-mobile-apps)) | — | — |
-| Other products | slides, sites, prompt-to-app, marketing assets | — | — | — | separate products ([Weights](#weights)); whiteboards are boards ([24](gaps.md#24-boards-the-whiteboard-tail)) |
+| 22 Boards (whiteboards) | stickies, shapes with text, connectors, ink, stamps and emotes, washi tape, timer, voting, templates, tables, mind maps, code blocks, link cards, widgets, sessions, `.jam` files | all but the next column ([boards-parity](boards-parity.md)) | timer music, saving your own templates, table grabbers, shape libraries, stickers, audio and huddles, board AI, the rest of `.jam` import and export ([24](gaps.md#24-boards-the-whiteboard-tail)) | — | — |
+| Other products | slides, sites, prompt-to-app, marketing assets | — | — | — | separate products ([Weights](#weights)) |
 
 ## Inventory: what exists today
 
