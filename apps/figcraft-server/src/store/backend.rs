@@ -308,6 +308,11 @@ impl Backend for Store {
         {
             return PluginReply::Failed { reason: BUSY_DOWNLOADS.into() };
         }
+        // A rating changes what the server keeps: it counts as such requests do.
+        if req.needs_ratings() && !self.abuse.allow(ip, Action::Admin, self.clock()) {
+            log::info!("event=refused ip={ip} reason=admin_per_address");
+            return PluginReply::Failed { reason: BUSY_ADMIN.into() };
+        }
         self.directory.handle(publisher, req)
     }
 

@@ -5,13 +5,14 @@
 //! window keeps working meanwhile, and the installed plugin is saved at once. A newer version found
 //! in the background is offered in the Installed tab and updates the plugin, after the confirmation
 //! when its permissions change. A plugin that reads the web shows its hosts in its row and its
-//! confirmation.
+//! confirmation. Rows show a plugin's stars, average and count; an installed plugin's row offers
+//! Rate, whose stars rate it; an older server's listing says ratings aren't available.
 
 use std::sync::{Arc, Mutex};
 
 use egui::Pos2;
 use figcraft_engine::Session;
-use figcraft_engine::figcraft_collab::message::{ClientMsg, PluginEntry, PluginReply, PluginReq};
+use figcraft_engine::figcraft_collab::message::{ClientMsg, PluginEntry, PluginRating, PluginReply, PluginReq};
 use figcraft_engine::live::{Event, HostOptions, LiveLink, NetReply, NetRequest, Presence, SessionInfo};
 use figcraft_engine::plugin_directory::bundle::{Bundle, sha256_hex};
 use serde_json::json;
@@ -419,4 +420,110 @@ fn removing_a_plugin_while_its_update_downloads_keeps_it_removed() {
     u.frame(vec![]);
     u.frame(vec![]);
     assert!(u.app.session.prefs.plugins.is_empty(), "the removed plugin stays removed");
+}
+
+/// A directory that keeps ratings: the stars of each rater of the plugin.
+struct Rated(Vec<u8>, Arc<Mutex<Vec<(String, u8)>>>);
+
+impl Rated {
+    fn rating(&self) -> PluginRating {
+        let r = self.1.lock().unwrap();
+        PluginRating { count: r.len() as u64, stars: r.iter().map(|(_, s)| u64::from(*s)).sum() }
+    }
+}
+
+impl LiveLink for Rated {
+    fn host(&mut self, _: u64, _: HostOptions) -> Result<SessionInfo, String> {
+        Err("no".into())
+    }
+    fn join(&mut self, _: u64, _: &str, _: &str) -> Result<(), String> {
+        Err("no".into())
+    }
+    fn leave(&mut self, _: u64) {}
+    fn presence(&mut self, _: u64, _: &Presence) {}
+    fn send(&mut self, _: u64, _: ClientMsg) {}
+    fn poll(&mut self) -> Vec<(u64, Event)> {
+        Vec::new()
+    }
+    fn plugins(&mut self, _: &str, req: PluginReq) -> Result<PluginReply, String> {
+        Ok(match req {
+            PluginReq::Rate { rater, stars, .. } => {
+                let mut r = self.1.lock().unwrap();
+                r.retain(|(who, _)| *who != rater);
+                r.push((rater, stars));
+                drop(r);
+                PluginReply::Rated(self.rating())
+            }
+            req => match reply(&self.0, req) {
+                PluginReply::List(entries) => PluginReply::ListWithRatings(entries.into_iter().map(|e| (e, self.rating())).collect()),
+                other => other,
+            },
+        })
+    }
+}
+
+/// The Manage plugins window on the Browse tab of a directory listed through `link`.
+fn browsing(link: Box<dyn LiveLink>) -> Ui {
+    let mut s = Session::new();
+    s.live.install(link);
+    s.execute("plugin.directory.list", &json!({"server": "ws://127.0.0.1:9/"})).unwrap();
+    let mut u = Ui::new(s);
+    u.app.ui.plugins_window = true;
+    u.app.ui.plugins_manage.tab = PluginsTab::Browse;
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    u
+}
+
+#[test]
+fn the_browse_list_shows_stars_and_an_installed_plugin_is_rated() {
+    let others = Arc::new(Mutex::new(Vec::new()));
+    let mut u = browsing(Box::new(Rated(bundle(), others.clone())));
+    assert!(shows(&mut u, "No ratings yet"), "unrated");
+    // Others rate it: browsing again shows the stars, the average and the count.
+    others.lock().unwrap().extend([("someone".to_string(), 5), ("someone else".to_string(), 4)]);
+    u.app.session.execute("plugin.directory.list", &json!({})).unwrap();
+    assert!(shows(&mut u, "4.5 (2 ratings)"));
+    assert!(shows(&mut u, "Rated 4.5 out of 5"), "the stars say the average");
+    assert!(named(&mut u, "Rate").is_empty(), "a plugin that isn't installed isn't rated");
+    // Installed, its row offers Rate; Rate shows the stars to pick, and a star rates it.
+    let install = centre(&named(&mut u, "Install")[0]);
+    click(&mut u, install);
+    u.frame(vec![]);
+    let confirm = named(&mut u, "Install").into_iter().map(|n| centre(&n)).find(|p| p.distance(install) > 4.0).unwrap();
+    click(&mut u, confirm);
+    u.frame(vec![]);
+    assert!(named(&mut u, "Rate 1 star").is_empty());
+    let rate = centre(&named(&mut u, "Rate")[0]);
+    click(&mut u, rate);
+    u.frame(vec![]);
+    assert!(shows(&mut u, "Your rating:"));
+    for label in ["Rate 1 star", "Rate 2 stars", "Rate 5 stars"] {
+        assert_eq!(named(&mut u, label).len(), 1, "{label}");
+    }
+    let two = centre(&named(&mut u, "Rate 2 stars")[0]);
+    click(&mut u, two);
+    u.frame(vec![]);
+    assert!(u.app.ui.toast.as_ref().is_some_and(|(t, _)| t.contains("Rated Grid maker 2 stars")), "{:?}", u.app.ui.toast);
+    assert_eq!(u.app.ui.plugins_manage.rating, None, "the stars to pick close");
+    assert!(shows(&mut u, "3.7 (3 ratings)") && shows(&mut u, "Rated 3.7 out of 5"), "the row shows the new average");
+    // Rating again replaces this app's rating.
+    let rate = centre(&named(&mut u, "Rate")[0]);
+    click(&mut u, rate);
+    u.frame(vec![]);
+    let five = centre(&named(&mut u, "Rate 5 stars")[0]);
+    click(&mut u, five);
+    u.frame(vec![]);
+    assert!(shows(&mut u, "4.7 (3 ratings)"));
+    assert_eq!(others.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn an_older_server_lists_its_plugins_and_says_ratings_arent_available() {
+    let mut u = browsing(Box::new(Link(Arc::new(Mutex::new(0)), bundle())));
+    assert!(shows(&mut u, "Ratings aren't available"), "the window says so");
+    assert_eq!(named(&mut u, "Install").len(), 1, "the listing still works");
+    u.app.session.execute("plugin.directory.install", &json!({"id": ID, "confirm": true})).unwrap();
+    u.frame(vec![]);
+    assert!(named(&mut u, "Rate").is_empty() && !shows(&mut u, "No ratings yet"), "nothing to rate with");
 }

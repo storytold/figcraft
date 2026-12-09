@@ -70,10 +70,21 @@ pub const PLUGIN_HOSTS: &str = "plugin-hosts";
 /// hosts the plugin reads from the web.
 pub const NO_PLUGIN_HOSTS: &str = "this server's plugin directory can't show the hosts a plugin reads from the web";
 
+/// The word a client puts in its [`OpenPlugins::client_version`] (beside [`PLUGIN_HOSTS`]) when it
+/// reads plugin ratings: a server that keeps them opens its directory with
+/// [`PluginReply::ReadyWithRatings`], lists with [`PluginReply::ListWithRatings`] and takes
+/// [`PluginReq::Rate`] only from clients that say so.
+pub const PLUGIN_RATINGS: &str = "plugin-ratings";
+
+/// What a client answers itself, without sending it, to a [`PluginReq::Rate`] or
+/// [`PluginReq::ClearRatings`] when the server didn't open its directory with
+/// [`PluginReply::ReadyWithRatings`]: an older server, which keeps no ratings.
+pub const NO_PLUGIN_RATINGS: &str = "this server's plugin directory doesn't keep ratings";
+
 /// The `client_version` this build announces: its version, then what it reads beyond the protocol.
 pub fn client_version() -> String {
     format!(
-        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {PLUGIN_HOSTS}",
+        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {PLUGIN_HOSTS} {PLUGIN_RATINGS}",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -126,6 +137,12 @@ pub fn reads_delta_snapshot(client_version: &str) -> bool {
 /// An [`OpenPlugins::client_version`] that announces [`PLUGIN_HOSTS`].
 pub fn reads_plugin_hosts(client_version: &str) -> bool {
     announces(client_version, PLUGIN_HOSTS)
+}
+
+/// An [`OpenPlugins::client_version`] that announces [`PLUGIN_RATINGS`] (and [`PLUGIN_HOSTS`],
+/// which the replies carrying ratings carry too).
+pub fn reads_plugin_ratings(client_version: &str) -> bool {
+    announces(client_version, PLUGIN_RATINGS) && reads_plugin_hosts(client_version)
 }
 
 /// A [`Hello::client_version`] that announces [`LIBRARY_NOTICES`].
@@ -915,6 +932,26 @@ pub struct PluginEntry {
     /// doesn't. Only the `…WithHosts` replies carry them: the older ones leave them out, as
     /// servers and clients before [`PLUGIN_HOSTS`] encode an entry.
     pub hosts: Vec<String>,
+    /// In listings from a server that keeps ratings: its ratings (`None` from an older server).
+    /// Never encoded with the entry: [`PluginReply::ListWithRatings`] carries it beside it.
+    #[serde(skip)]
+    pub rating: Option<PluginRating>,
+}
+
+/// A plugin's ratings in a directory: how many raters rated it and their stars together (each
+/// rated 1–5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PluginRating {
+    pub count: u64,
+    pub stars: u64,
+}
+
+impl PluginRating {
+    /// The average stars, when someone rated it.
+    pub fn average(&self) -> Option<f64> {
+        (self.count > 0).then(|| self.stars as f64 / self.count as f64)
+    }
 }
 
 /// An entry as the older plugin replies encode it: without [`PluginEntry::hosts`] (`serde(with)`).
@@ -979,6 +1016,7 @@ mod entry_without_hosts {
                 published: e.published,
                 versions: e.versions,
                 hosts: Vec::new(),
+                rating: None,
             }
         }
     }
@@ -1025,6 +1063,19 @@ pub enum PluginReq {
     /// that opened with [`PluginReply::ReadyWithHosts`], which lists the plugin with its hosts; a
     /// client answers itself [`NO_PLUGIN_HOSTS`] otherwise. Needs the key.
     PublishWithHosts { bundle: Vec<u8> },
+    /// Rate plugin `id` 1–5 `stars` as `rater` (a random id the app keeps; a later rating from it
+    /// replaces its earlier one). Sent only to a server that opened with
+    /// [`PluginReply::ReadyWithRatings`]; a client answers itself [`NO_PLUGIN_RATINGS`] otherwise.
+    Rate { id: String, rater: String, stars: u8 },
+    /// Forget every rating of plugin `id` (moderation). Needs the key; sent as [`Rate`](Self::Rate).
+    ClearRatings { id: String },
+}
+
+impl PluginReq {
+    /// The request needs a server that keeps ratings ([`PLUGIN_RATINGS`]).
+    pub fn needs_ratings(&self) -> bool {
+        matches!(self, PluginReq::Rate { .. } | PluginReq::ClearRatings { .. })
+    }
 }
 
 /// The answer to a [`PluginReq`] (the first one on a connection answers [`OpenPlugins`]).
@@ -1062,28 +1113,58 @@ pub enum PluginReply {
         bundle: Vec<u8>,
     },
     PublishedWithHosts(PluginEntry),
+    // Newer, sent only to clients announcing [`PLUGIN_RATINGS`] (see [`PluginReply::for_client`]).
+    /// [`ReadyWithHosts`](Self::ReadyWithHosts), from a server that keeps ratings too.
+    ReadyWithRatings {
+        publisher: bool,
+    },
+    /// [`ListWithHosts`](Self::ListWithHosts) with each plugin's ratings.
+    ListWithRatings(Vec<(PluginEntry, PluginRating)>),
+    /// Rated: the plugin's ratings now.
+    Rated(PluginRating),
+    /// The ratings cleared: how many there were.
+    RatingsCleared(u64),
 }
 
 impl PluginReply {
-    /// The reply as a server sends it to a client that announces [`PLUGIN_HOSTS`] (`hosts`) or
-    /// doesn't: the older replies leave the hosts out.
-    pub fn for_client(self, hosts: bool) -> Self {
+    /// The reply as a server sends it to a client that announces [`PLUGIN_HOSTS`] (`hosts`) and
+    /// [`PLUGIN_RATINGS`] (`ratings`), or doesn't: the older replies leave the hosts and the
+    /// ratings out.
+    pub fn for_client(self, hosts: bool, ratings: bool) -> Self {
+        let ratings = ratings && hosts;
         match self {
-            PluginReply::Ready { publisher } if hosts => PluginReply::ReadyWithHosts { publisher },
+            PluginReply::Ready { publisher } | PluginReply::ReadyWithHosts { publisher } if ratings => PluginReply::ReadyWithRatings { publisher },
+            PluginReply::Ready { publisher } | PluginReply::ReadyWithRatings { publisher } if hosts && !ratings => {
+                PluginReply::ReadyWithHosts { publisher }
+            }
+            PluginReply::ListWithRatings(rated) if !ratings => {
+                PluginReply::List(rated.into_iter().map(|(e, _)| e).collect()).for_client(hosts, false)
+            }
             PluginReply::List(entries) if hosts => PluginReply::ListWithHosts(entries),
             PluginReply::Bundle { entry, bundle } if hosts => PluginReply::BundleWithHosts { entry, bundle },
             PluginReply::Published(entry) if hosts => PluginReply::PublishedWithHosts(entry),
-            PluginReply::ReadyWithHosts { publisher } if !hosts => PluginReply::Ready { publisher },
+            PluginReply::ReadyWithHosts { publisher } | PluginReply::ReadyWithRatings { publisher } if !hosts => PluginReply::Ready { publisher },
             other if !hosts => other.plain(),
             other => other,
         }
     }
 
     /// The reply as a client handles it: the `…WithHosts` answers as the older ones, their
-    /// entries keeping their hosts (`ReadyWithHosts` stays: it says the server lists hosts).
+    /// entries keeping their hosts, and a listing with ratings as a [`List`](Self::List) whose
+    /// entries carry them ([`PluginEntry::rating`]). `ReadyWithHosts` and `ReadyWithRatings` stay:
+    /// they say what the server keeps.
     pub fn plain(self) -> Self {
         match self {
             PluginReply::ListWithHosts(entries) => PluginReply::List(entries),
+            PluginReply::ListWithRatings(rated) => PluginReply::List(
+                rated
+                    .into_iter()
+                    .map(|(mut e, r)| {
+                        e.rating = Some(r);
+                        e
+                    })
+                    .collect(),
+            ),
             PluginReply::BundleWithHosts { entry, bundle } => PluginReply::Bundle { entry, bundle },
             PluginReply::PublishedWithHosts(entry) => PluginReply::Published(entry),
             other => other,

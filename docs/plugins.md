@@ -70,7 +70,7 @@ large data instead of logging it in full.
 - **Plugins ▸ Manage plugins…** has two tabs. **Installed** lists the installed plugins (version,
   access, where each comes from: its manifest path or the server it was installed from) with a
   Remove button for each, and an Import button. **Browse** shows a server's plugin directory, with
-  Install, Update and Remove (see [Plugin directories](#plugin-directories)).
+  Install, Update and Remove, each plugin's rating, and Rate for those installed (see [Plugin directories](#plugin-directories)).
 - **Plugins ▸ Widgets** lists the installed widget plugins; picking one puts its widget in the
   middle of the view.
 
@@ -265,9 +265,10 @@ plugins: import them in the script.
 | `widget.menu` | `{id, item, value?, fuel?}` | Uses item `item` of widget `id`'s property menu, as its bar would: an action takes no `value`; a toggle takes `true` or `false` (default: the opposite of now); a colour takes one of its options (hex, any case). The plugin is called back. One undo step; returns like `widget.insert`. |
 | `widget.hover` | `{ids?}` | Shows the hover styles of widget layers `ids`, as the canvas does while the pointer is over them: a live preview with no undo step, which the next command (or no `ids`) ends. Returns `{hovering}`. |
 | `widget.list` | `{}` | `{widgets: [{id, plugin, name, page, state, targets, fields, menu}]}`: every widget in the file. |
-| `plugin.directory.list` | `{server?, query?}` | The plugin directory at `server` (`ws://host:port/`; default: the one browsed last): `{server, plugins: [{id, name, version, description, author, api, access, commands, widget, bytes, sha256, published, versions, hosts, installed, update}]}`, the latest version of each plugin whose id, name, description or author contains `query`. `hosts` are those it reads from the web (empty when it doesn't, and from a server too old to list them). `installed` is the installed version (or null), `update` whether the listed one is newer. |
+| `plugin.directory.list` | `{server?, query?}` | The plugin directory at `server` (`ws://host:port/`; default: the one browsed last): `{server, plugins: [{id, name, version, description, author, api, access, commands, widget, bytes, sha256, published, versions, hosts, installed, update, rating}], ratings}`, the latest version of each plugin whose id, name, description or author contains `query`. `hosts` are those it reads from the web (empty when it doesn't, and from a server too old to list them). `installed` is the installed version (or null), `update` whether the listed one is newer. `rating` is `{average, count}` (`average` null while nobody rated it), or null from a server too old to keep ratings, when `ratings` is false. |
 | `plugin.directory.install` | `{id, version?, confirm, server?, sha256?, hosts?}` | Downloads version `version` (default: the latest) and installs it, or updates the installed one. `confirm` must be `true` (installing runs the plugin's code: show its permissions and the hosts it reads from the web first); without it nothing is downloaded. The download must match the SHA-256 the directory lists (and `sha256`, the one shown, when given), and its manifest must ask for exactly the hosts the directory lists. A plugin that reads from the web also needs `hosts`, the hosts shown to the user, which approves them (as `confirm` does for an import); only an update with `samePermissions: true` whose permissions stay as installed goes without. Returns `{installed, name, version, permissions, sha256, path, source, replaced}`. |
 | `plugin.directory.updates` | `{}` | Asks the directories the installed plugins came from (no other server) for newer versions: `{checked: [servers], failed: [{server, reason}], updates: [{id, name, installed, version, server, hosts, permissionsChanged}]}`. A server that can't be reached is in `failed`, and what it offered before stays. Update with `plugin.directory.install {id, version, server, confirm: true}` (with `hosts` once shown, for a plugin that reads from the web); pass `samePermissions: true` to have it refused when the permissions changed. |
+| `plugin.directory.rate` | `{plugin, stars, server?}` | Rates an installed plugin 1–5 `stars` (a whole number) in the directory it was installed from (for one imported, `server` or the directory browsed last), as this app's rater id (kept with the preferences, made at the first rating); a later rating replaces the earlier one. Returns `{plugin, stars, server, rating: {average, count}}`. Refused with the reason when `stars` is outside 1–5, the plugin isn't installed, the directory doesn't hold it, or the server is too old to keep ratings. |
 | `plugin.directory.publish` | `{path \| plugin, server}` | Publishes a plugin folder (or its `figcraft-plugin.json`), or an installed plugin, as a new version. `server` carries the server's key: `ws://host:port/?key=…`. Returns `{published, server}`. |
 | `plugin.directory.unpublish` | `{id, version?, server}` | Removes one version (default: every version) from the directory; needs the key. Returns `{id, removed}`. |
 
@@ -304,6 +305,19 @@ module and its assets. The CLI and the MCP server install for the session only.
 **Updating.** When the directory has a newer version than the one installed, the plugin's row
 offers **Update**, with the same confirmation (the permissions may have changed). **Remove**
 uninstalls it and deletes its folder.
+
+**Rating.** Each plugin's row shows its rating: one to five stars filled to its average, then the
+average and how many rated it ("4.2 (12 ratings)"), or "No ratings yet". A plugin you installed
+from that directory (or imported yourself) also offers **Rate**, which shows five stars: click one
+to rate it. There are no accounts, so the app rates as a random id it makes at your first rating and
+keeps with its settings: the directory counts one rating per app, and rating again replaces yours.
+Scripts and MCP rate with `plugin.directory.rate {plugin, stars}`. A rating outside 1–5, or for a
+plugin the directory no longer holds, is refused with the reason. A server older than ratings
+still lists its plugins; Browse then says "Ratings aren't available: this server is older than
+this app." and offers no Rate (`plugin.directory.list` returns `ratings: false`, and
+`plugin.directory.rate` says the directory doesn't keep ratings). Rating counts in the server's
+budget of changes per address, and the operator can clear a plugin's ratings
+([`server.md`](server.md#plugin-directory)).
 
 FigCraft also looks for updates by itself: when it starts and then every hour, it asks the
 directories your installed plugins came from (only those servers, and only when some plugin came
@@ -710,8 +724,8 @@ import what you need from `figcraft`.
 ## Not yet
 
 - Distribution: directories live on your own `figcraft-server`; there is no public catalogue,
-  no publisher accounts or signatures (the server's key is the publisher), no ratings, reviews or
-  install counts, and an update is offered in Manage plugins, never installed without you. The browser build
+  no publisher accounts or signatures (the server's key is the publisher), no written reviews or
+  install counts (ratings are stars only, one per app), and an update is offered in Manage plugins, never installed without you. The browser build
   keeps what it installs only as long as the page.
 - Plugins written for other apps (JavaScript plugins) don't run.
 - Widgets: clicks, field edits and menu items are their only events (no hover or timers), a field

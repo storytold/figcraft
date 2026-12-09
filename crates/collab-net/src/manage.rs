@@ -164,13 +164,14 @@ pub fn plugins(server: &Endpoint, key: &str, req: PluginReq, limits: &NetLimits,
         ServerMsg::Plugins(r) => Some(*r),
         _ => None,
     };
-    let client_version = format!("{} {}", env!("CARGO_PKG_VERSION"), message::PLUGIN_HOSTS);
+    let client_version = format!("{} {} {}", env!("CARGO_PKG_VERSION"), message::PLUGIN_HOSTS, message::PLUGIN_RATINGS);
     let open = OpenPlugins { protocol: PROTOCOL, key: key.to_string(), client_version };
     let mut ws = connect(server, limits, timeout)?;
     send(&mut ws, &ClientMsg::OpenPlugins(open))?;
-    let hosts = match reply(&mut ws, limits, pick) {
-        Ok(PluginReply::Ready { .. }) => false,
-        Ok(PluginReply::ReadyWithHosts { .. }) => true,
+    let (hosts, ratings) = match reply(&mut ws, limits, pick) {
+        Ok(PluginReply::Ready { .. }) => (false, false),
+        Ok(PluginReply::ReadyWithHosts { .. }) => (true, false),
+        Ok(PluginReply::ReadyWithRatings { .. }) => (true, true),
         // An older server can't read the request at all.
         Err(e) => return Err(directory_error(server, e)),
         Ok(other) => return Err(format!("the server answered {other:?} instead of opening its plugin directory")),
@@ -179,6 +180,11 @@ pub fn plugins(server: &Endpoint, key: &str, req: PluginReq, limits: &NetLimits,
     if matches!(req, PluginReq::PublishWithHosts { .. }) && !hosts {
         close(ws);
         return Ok(PluginReply::Failed { reason: message::NO_PLUGIN_HOSTS.into() });
+    }
+    // An older server can't read a rating.
+    if req.needs_ratings() && !ratings {
+        close(ws);
+        return Ok(PluginReply::Failed { reason: message::NO_PLUGIN_RATINGS.into() });
     }
     send(&mut ws, &ClientMsg::Plugins(req))?;
     let r = reply(&mut ws, limits, pick)?;

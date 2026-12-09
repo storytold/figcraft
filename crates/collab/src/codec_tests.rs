@@ -9,6 +9,7 @@ use crate::message::{
     Presence, Processed, ReportInfo, Resume, ServerMsg, Signal, Usage, WIRE_VERSION, WeekActions, client_version, decode, decode_json, encode,
     encode_json, reads_plugin_hosts,
 };
+use crate::message::{PLUGIN_RATINGS, PluginRating, reads_plugin_ratings};
 use crate::sim::Rng;
 use crate::{Error, Replica, diff};
 
@@ -28,16 +29,40 @@ fn plugin_entries_carry_their_hosts_only_in_the_newer_answers() {
     assert_eq!(back(old(&PluginReply::Published(entry.clone()))), PluginReply::Published(without.clone()));
     // A server answers each client in the form it reads; a client reads both the same way.
     let list = PluginReply::List(vec![entry.clone()]);
-    assert_eq!(list.clone().for_client(true), PluginReply::ListWithHosts(vec![entry.clone()]));
-    assert_eq!(list.clone().for_client(false), list);
-    assert_eq!(PluginReply::Ready { publisher: true }.for_client(true), PluginReply::ReadyWithHosts { publisher: true });
-    assert_eq!(PluginReply::Ready { publisher: true }.for_client(false), PluginReply::Ready { publisher: true });
-    assert_eq!(back(old(&list.clone().for_client(true))).plain(), list);
+    assert_eq!(list.clone().for_client(true, false), PluginReply::ListWithHosts(vec![entry.clone()]));
+    assert_eq!(list.clone().for_client(false, false), list);
+    assert_eq!(PluginReply::Ready { publisher: true }.for_client(true, false), PluginReply::ReadyWithHosts { publisher: true });
+    assert_eq!(PluginReply::Ready { publisher: true }.for_client(false, false), PluginReply::Ready { publisher: true });
+    assert_eq!(back(old(&list.clone().for_client(true, false))).plain(), list);
     assert_eq!(
-        back(old(&PluginReply::Bundle { entry: entry.clone(), bundle: vec![1] }.for_client(true))).plain(),
+        back(old(&PluginReply::Bundle { entry: entry.clone(), bundle: vec![1] }.for_client(true, false))).plain(),
         PluginReply::Bundle { entry, bundle: vec![1] }
     );
     assert!(reads_plugin_hosts(&client_version()) && !reads_plugin_hosts("0.19.0"));
+}
+
+/// Ratings go only to clients that read them: older ones get the listing they read, without them,
+/// and a client reads a rated listing as entries carrying their ratings.
+#[test]
+fn plugin_ratings_go_only_to_clients_that_read_them() {
+    let entry = PluginEntry { id: "org.example.tiny".into(), version: "1.0.0".into(), ..PluginEntry::default() };
+    let rating = PluginRating { count: 2, stars: 7 };
+    let rated = PluginReply::ListWithRatings(vec![(entry.clone(), rating)]);
+    assert_eq!(rated.clone().for_client(true, true), rated);
+    assert_eq!(rated.clone().for_client(true, false), PluginReply::ListWithHosts(vec![entry.clone()]));
+    assert_eq!(rated.clone().for_client(false, false), PluginReply::List(vec![entry.clone()]));
+    assert_eq!(rated.clone().for_client(false, true), PluginReply::List(vec![entry.clone()]), "ratings come with hosts");
+    assert_eq!(PluginReply::Ready { publisher: false }.for_client(true, true), PluginReply::ReadyWithRatings { publisher: false });
+    let back = match decode::<ServerMsg>(&encode(&ServerMsg::Plugins(Box::new(rated))).unwrap(), 1 << 20).unwrap() {
+        ServerMsg::Plugins(r) => r.plain(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(back, PluginReply::List(vec![PluginEntry { rating: Some(rating), ..entry }]));
+    assert_eq!(rating.average(), Some(3.5));
+    assert_eq!(PluginRating::default().average(), None);
+    assert!(reads_plugin_ratings(&client_version()) && !reads_plugin_ratings(&format!("0.20.0 {PLUGIN_RATINGS}")), "only beside the hosts");
+    assert!(PluginReq::Rate { id: String::new(), rater: String::new(), stars: 1 }.needs_ratings());
+    assert!(!PluginReq::List { query: String::new() }.needs_ratings());
 }
 
 #[test]

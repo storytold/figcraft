@@ -901,6 +901,14 @@ name = "English"
 "False" = "False"
 "Feb" = "Feb"
 "Fetching from the server…" = "Fetching from the server…"
+"Ratings aren't available: this server is older than this app." = "Ratings aren't available: this server is older than this app."
+"Rate" = "Rate"
+"Rate {n} stars" = { one = "Rate {n} star", other = "Rate {n} stars" }
+"Rated {name} {n} stars" = { one = "Rated {name} {n} star", other = "Rated {name} {n} stars" }
+"Rated {average} out of 5" = "Rated {average} out of 5"
+"{average} ({n} ratings)" = { one = "{average} ({n} rating)", other = "{average} ({n} ratings)" }
+"No ratings yet" = "No ratings yet"
+"Your rating:" = "Your rating:"
 "FigCraft couldn't open its window: {error}" = "FigCraft couldn't open its window: {error}"
 "FigCraft doesn't support every feature of these files yet. The notes list what was left out or changed in the imported copy; the original file is unchanged." = "FigCraft doesn't support every feature of these files yet. The notes list what was left out or changed in the imported copy; the original file is unchanged."
 "FigCraft stopped because of an internal error." = "FigCraft stopped because of an internal error."
