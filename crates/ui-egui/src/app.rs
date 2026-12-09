@@ -573,7 +573,7 @@ impl FigApp {
             self.ui.motion.preview = None;
             return None;
         }
-        let evaluated = Arc::new(figcraft_doc::anim::motion::evaluate(doc, page, self.ui.motion.playhead_ms));
+        let evaluated = Arc::new(figcraft_doc::anim::motion::evaluate_measured(doc, page, self.ui.motion.playhead_ms, &figcraft_text::auto_size));
         self.ui.motion.preview = Some((key, evaluated.clone()));
         Some(evaluated)
     }

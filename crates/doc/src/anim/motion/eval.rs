@@ -19,7 +19,7 @@
 
 use super::clip::ClipKind;
 use super::value::{AnimProperty, AnimValue};
-use crate::{Blur, Document, Effect, EffectKind, Node, NodeId, Shadow};
+use crate::{Blur, Document, Effect, EffectKind, LetterSpacing, LineHeight, Node, NodeId, Shadow, TextAlignH, TextAutoResize};
 use figcraft_color::{Color, PaintKind};
 use figcraft_geom::{Affine, Vec2};
 
@@ -35,6 +35,10 @@ pub struct EvaluatedNode {
     pub height: Option<f64>,
     pub opacity: Option<f64>,
     pub corner_radius: Option<f64>,
+    /// Font size, letter spacing and line height of a text layer.
+    pub font_size: Option<f64>,
+    pub letter_spacing: Option<f64>,
+    pub line_height: Option<f64>,
     pub fill_color: Option<Color>,
     pub stroke_color: Option<Color>,
     pub stroke_weight: Option<f64>,
@@ -62,6 +66,9 @@ impl EvaluatedNode {
             AnimProperty::Height => AnimValue::Scalar(self.height?),
             AnimProperty::Opacity => AnimValue::Scalar(self.opacity?),
             AnimProperty::CornerRadius => AnimValue::Scalar(self.corner_radius?),
+            AnimProperty::FontSize => AnimValue::Scalar(self.font_size?),
+            AnimProperty::LetterSpacing => AnimValue::Scalar(self.letter_spacing?),
+            AnimProperty::LineHeight => AnimValue::Scalar(self.line_height?),
             AnimProperty::FillColor => AnimValue::Color(self.fill_color?),
             AnimProperty::StrokeColor => AnimValue::Color(self.stroke_color?),
             AnimProperty::StrokeWeight => AnimValue::Scalar(self.stroke_weight?),
@@ -83,6 +90,9 @@ impl EvaluatedNode {
             (AnimProperty::Height, AnimValue::Scalar(v)) => self.height = Some(v),
             (AnimProperty::Opacity, AnimValue::Scalar(v)) => self.opacity = Some(v),
             (AnimProperty::CornerRadius, AnimValue::Scalar(v)) => self.corner_radius = Some(v),
+            (AnimProperty::FontSize, AnimValue::Scalar(v)) => self.font_size = Some(v),
+            (AnimProperty::LetterSpacing, AnimValue::Scalar(v)) => self.letter_spacing = Some(v),
+            (AnimProperty::LineHeight, AnimValue::Scalar(v)) => self.line_height = Some(v),
             (AnimProperty::FillColor, AnimValue::Color(v)) => self.fill_color = Some(v),
             (AnimProperty::StrokeColor, AnimValue::Color(v)) => self.stroke_color = Some(v),
             (AnimProperty::StrokeWeight, AnimValue::Scalar(v)) => self.stroke_weight = Some(v),
@@ -95,8 +105,15 @@ impl EvaluatedNode {
         }
     }
 
-    /// Writes the animated values onto `out`, computing transform parts relative to `base`.
+    /// Writes the animated values onto `out`, computing transform parts relative to `base`. An
+    /// auto-size text keeps its box: [`Self::apply_to_measured`] sizes it to its animated text.
     pub fn apply_to(&self, base: &Node, out: &mut Node) {
+        self.apply_to_measured(base, out, &|_| None);
+    }
+
+    /// [`Self::apply_to`], with `measure` giving an animated text layer the box its resize mode
+    /// calls for (`None` keeps the box, as a fixed-size text does).
+    pub fn apply_to_measured(&self, base: &Node, out: &mut Node, measure: TextMeasure<'_>) {
         if let Some(o) = self.opacity {
             out.opacity = if o.is_finite() { o.clamp(0.0, 1.0) as f32 } else { base.opacity };
         }
@@ -137,18 +154,37 @@ impl EvaluatedNode {
         {
             b.radius = r.max(0.0);
         }
-        let transform_touched =
-            self.position.is_some() || self.scale.is_some() || self.rotation.is_some() || self.width.is_some() || self.height.is_some();
-        if !transform_touched {
-            return;
-        }
-        let size = Vec2::new(
+        let mut size = Vec2::new(
             self.width.filter(|v| v.is_finite()).map_or(base.width, |v| v.max(0.0)),
             self.height.filter(|v| v.is_finite()).map_or(base.height, |v| v.max(0.0)),
         );
+        // A text laid out again at its animated style: an auto-size box follows it (a width or
+        // height track still wins), growing from the side its alignment keeps.
+        let mut shift = 0.0;
+        if self.apply_text(base, out) {
+            out.width = size.x;
+            out.height = size.y;
+            if let Some((w, h)) = measure(out).filter(|(w, h)| w.is_finite() && h.is_finite()) {
+                if self.width.is_none() {
+                    shift = (w.max(0.0) - size.x) * share_of_growth_to_the_left(out);
+                    size.x = w.max(0.0);
+                }
+                if self.height.is_none() {
+                    size.y = h.max(0.0);
+                }
+            }
+            out.width = base.width;
+            out.height = base.height;
+        }
+        let transform_touched =
+            self.position.is_some() || self.scale.is_some() || self.rotation.is_some() || self.width.is_some() || self.height.is_some();
+        if !transform_touched && size == Vec2::new(base.width, base.height) {
+            return;
+        }
         out.width = size.x;
         out.height = size.y;
         let pos = self.position.filter(|p| p.x.is_finite() && p.y.is_finite()).unwrap_or_else(|| base_position(base));
+        let pos = Vec2::new(pos.x - shift, pos.y);
         let dtheta = self.rotation.filter(|r| r.is_finite()).map_or(0.0, |r| -(r - base_rotation_deg(base)).to_radians());
         let k = self.scale.filter(|s| s.x.is_finite() && s.y.is_finite()).unwrap_or(Vec2::new(1.0, 1.0));
         let c = base.transform.as_coeffs();
@@ -159,6 +195,73 @@ impl EvaluatedNode {
         out.transform =
             Affine::new([lc[0], lc[1], lc[2], lc[3], pos.x + h.x - (lc[0] * h.x + lc[2] * h.y), pos.y + h.y - (lc[1] * h.x + lc[3] * h.y)]);
     }
+}
+
+impl EvaluatedNode {
+    fn touches_text(&self) -> bool {
+        self.font_size.is_some() || self.letter_spacing.is_some() || self.line_height.is_some()
+    }
+
+    /// Writes the text properties onto `out`'s chars, relative to `base`'s layer style, so text of
+    /// mixed sizes or spacing keeps its proportions. Whether `out` is a text whose style changed.
+    fn apply_text(&self, base: &Node, out: &mut Node) -> bool {
+        if !self.touches_text() {
+            return false;
+        }
+        let (Some(b), Some(t)) = (base.kind.text(), out.kind.text_mut()) else { return false };
+        let b = &b.style;
+        let styles = std::iter::once(&mut t.style).chain(t.runs.iter_mut().map(|r| &mut r.style));
+        let (size, spacing, height) =
+            (self.font_size.filter(|v| v.is_finite()), self.letter_spacing.filter(|v| v.is_finite()), self.line_height.filter(|v| v.is_finite()));
+        for s in styles {
+            if let Some(v) = size {
+                let v = if b.font_size > 0.0 { s.font_size * v / b.font_size } else { v };
+                s.font_size = v.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+            }
+            if let Some(v) = spacing {
+                s.letter_spacing = match (b.letter_spacing, s.letter_spacing) {
+                    (LetterSpacing::Pixels(from), LetterSpacing::Pixels(x)) => LetterSpacing::Pixels(x + v - from),
+                    (LetterSpacing::Percent(from), LetterSpacing::Percent(x)) => LetterSpacing::Percent(x + v - from),
+                    (_, other) => other,
+                };
+            }
+            if let Some(v) = height {
+                s.line_height = match (b.line_height, s.line_height) {
+                    (LineHeight::Pixels(from), LineHeight::Pixels(x)) => LineHeight::Pixels((x + v - from).max(0.0)),
+                    (LineHeight::Percent(from), LineHeight::Percent(x)) => LineHeight::Percent((x + v - from).max(0.0)),
+                    (LineHeight::Auto, LineHeight::Auto) => LineHeight::Percent(v.max(0.0)),
+                    (_, other) => other,
+                };
+            }
+        }
+        true
+    }
+}
+
+/// The font sizes an animated text keeps to, the range the font size commands allow.
+const MIN_FONT_SIZE: f64 = 1.0;
+const MAX_FONT_SIZE: f64 = 5000.0;
+
+/// Gives a text layer whose style changed the box its resize mode calls for (`None`: keep the box).
+/// The text crate's `auto_size` is the one the editor passes.
+pub type TextMeasure<'a> = &'a dyn Fn(&Node) -> Option<(f64, f64)>;
+
+/// How much of a width change auto-width text takes on its left: all of it when right aligned
+/// (it keeps its right edge), half when centred, none otherwise; the same as an edit to it.
+fn share_of_growth_to_the_left(n: &Node) -> f64 {
+    match n.kind.text() {
+        Some(t) if t.auto_resize == TextAutoResize::WidthAndHeight => match t.align_h {
+            TextAlignH::Right => 1.0,
+            TextAlignH::Center => 0.5,
+            _ => 0.0,
+        },
+        _ => 0.0,
+    }
+}
+
+/// Why `node` cannot animate `property`, `None` when it can: the text properties take a text layer.
+pub fn refusal(node: &Node, property: AnimProperty) -> Option<&'static str> {
+    (property.is_text() && node.kind.text().is_none()).then_some("only a text layer has a font size, letter spacing and line height")
 }
 
 fn first_solid(paints: &[figcraft_color::Paint]) -> Option<usize> {
@@ -198,6 +301,15 @@ pub fn base_value(node: &Node, property: AnimProperty) -> Option<AnimValue> {
         AnimProperty::Height => AnimValue::Scalar(node.height),
         AnimProperty::Opacity => AnimValue::Scalar(node.opacity as f64),
         AnimProperty::CornerRadius => AnimValue::Scalar(node.corners.radii[0]),
+        AnimProperty::FontSize => AnimValue::Scalar(node.kind.text()?.style.font_size),
+        AnimProperty::LetterSpacing => match node.kind.text()?.style.letter_spacing {
+            LetterSpacing::Pixels(v) | LetterSpacing::Percent(v) => AnimValue::Scalar(v),
+        },
+        // An Auto line height has no number to animate from.
+        AnimProperty::LineHeight => match node.kind.text()?.style.line_height {
+            LineHeight::Pixels(v) | LineHeight::Percent(v) => AnimValue::Scalar(v),
+            LineHeight::Auto => return None,
+        },
         AnimProperty::FillColor => match node.fills.get(first_solid(&node.fills)?)?.kind {
             PaintKind::Solid { color } => AnimValue::Color(color),
             _ => return None,
@@ -294,10 +406,15 @@ impl MotionFrame {
 
     /// Writes the frame onto `out`, a copy of `base`.
     pub fn apply(&self, base: &Document, out: &mut Document) {
+        self.apply_measured(base, out, &|_| None);
+    }
+
+    /// [`Self::apply`], sizing animated auto-size text with `measure`.
+    pub fn apply_measured(&self, base: &Document, out: &mut Document, measure: TextMeasure<'_>) {
         for (id, ev) in &self.nodes {
             let b = base.node(*id).cloned();
             if let (Some(b), Some(o)) = (b, out.node_mut(*id)) {
-                ev.apply_to(&b, o);
+                ev.apply_to_measured(&b, o, measure);
             }
         }
     }
@@ -316,8 +433,14 @@ pub fn evaluate_frame(doc: &Document, page: NodeId, t_ms: f64) -> MotionFrame {
 
 /// A copy of `doc` with the animation of `page` evaluated at `t_ms` baked into the node properties.
 pub fn evaluate(doc: &Document, page: NodeId, t_ms: f64) -> Document {
+    evaluate_measured(doc, page, t_ms, &|_| None)
+}
+
+/// [`evaluate`], with `measure` sizing each auto-size text to its animated font size, letter
+/// spacing and line height.
+pub fn evaluate_measured(doc: &Document, page: NodeId, t_ms: f64, measure: TextMeasure<'_>) -> Document {
     let mut out = doc.clone();
-    evaluate_frame(doc, page, t_ms).apply(doc, &mut out);
+    evaluate_frame(doc, page, t_ms).apply_measured(doc, &mut out, measure);
     out
 }
 
@@ -372,7 +495,8 @@ mod tests {
         n.strokes = vec![figcraft_color::Paint::solid(Color::new(0.0, 0.0, 1.0, 1.0))];
         n.stroke.weight = 2.0;
         n.effects = vec![Effect::drop_shadow(), Effect::layer_blur()];
-        for prop in AnimProperty::ALL {
+        // The text properties take a text layer: `text_properties_animate_and_resize_an_auto_width_box`.
+        for prop in AnimProperty::ALL.into_iter().filter(|p| !p.is_text()) {
             let from = base_value(n, prop).unwrap_or_else(|| panic!("{prop:?} reads back from the layer"));
             let to = match from {
                 AnimValue::Scalar(v) => AnimValue::Scalar(v * 0.5 + 0.1),
@@ -386,10 +510,107 @@ mod tests {
         let out = evaluate(&d, page, 1000.0);
         let (before, after) = (d.node(id).unwrap(), out.node(id).unwrap());
         // Scale reads back as 1 against the layer's own transform, so it has no base to compare.
-        for prop in AnimProperty::ALL.into_iter().filter(|p| *p != AnimProperty::Scale) {
+        for prop in AnimProperty::ALL.into_iter().filter(|p| *p != AnimProperty::Scale && !p.is_text()) {
             assert_ne!(base_value(before, prop), base_value(after, prop), "{prop:?} moved to its key");
         }
         assert_eq!(base_value(before, AnimProperty::Opacity), Some(AnimValue::Scalar(1.0)), "the base is untouched");
+    }
+
+    /// A text "Hello" at (100, 50), 10 px, letter spacing 0 px and line height 100%, auto width,
+    /// with its font size, letter spacing and line height keyed from those at 0 to 30 px, 4 px and
+    /// 200% at 1000 ms.
+    fn doc_with_text(align: crate::TextAlignH) -> (Document, NodeId, NodeId) {
+        use crate::{LetterSpacing, LineHeight, TextAutoResize, TextData};
+        let mut d = Document::new("t");
+        let page = d.first_page().unwrap();
+        let mut td = TextData::new("Hello");
+        td.style.font_size = 10.0;
+        td.style.letter_spacing = LetterSpacing::Pixels(0.0);
+        td.style.line_height = LineHeight::Percent(100.0);
+        td.auto_resize = TextAutoResize::WidthAndHeight;
+        td.align_h = align;
+        let id = d.create(page, NodeKind::Text(td.into()), "Title", 100.0, 50.0, 25.0, 10.0).unwrap();
+        let n = d.node_mut(id).unwrap();
+        for (prop, from, to) in
+            [(AnimProperty::FontSize, 10.0, 30.0), (AnimProperty::LetterSpacing, 0.0, 4.0), (AnimProperty::LineHeight, 100.0, 200.0)]
+        {
+            let tr = n.motion.ensure_track(prop);
+            tr.set_key(0, AnimValue::Scalar(from), None);
+            tr.set_key(1000, AnimValue::Scalar(to), None);
+        }
+        (d, page, id)
+    }
+
+    /// A stand-in for the text crate's measure: each char as wide as half the font size plus the
+    /// letter spacing (px), one line as tall as the line height (%).
+    fn measure(n: &crate::Node) -> Option<(f64, f64)> {
+        let t = n.kind.text()?;
+        let s = &t.style;
+        let (crate::LetterSpacing::Pixels(ls), crate::LineHeight::Percent(lh)) = (s.letter_spacing, s.line_height) else { return None };
+        Some((t.characters.chars().count() as f64 * (s.font_size * 0.5 + ls), s.font_size * lh / 100.0))
+    }
+
+    #[test]
+    fn text_properties_animate_and_resize_an_auto_width_box() {
+        use crate::{LetterSpacing, LineHeight, StyleRun};
+        let (mut d, page, id) = doc_with_text(crate::TextAlignH::Left);
+        // The first char is twice the layer's size: it stays twice as large.
+        let run_style = crate::TextStyle { font_size: 20.0, ..d.node(id).unwrap().kind.text().unwrap().style.clone() };
+        d.node_mut(id).unwrap().kind.text_mut().unwrap().runs = vec![StyleRun { start: 0, end: 1, style: run_style }];
+        let ev = evaluate_node(d.node(id).unwrap(), 500.0);
+        assert_eq!((ev.font_size, ev.letter_spacing, ev.line_height), (Some(20.0), Some(2.0), Some(150.0)), "halfway between the keys");
+
+        let out = super::evaluate_measured(&d, page, 500.0, &measure);
+        let n = out.node(id).unwrap();
+        let t = n.kind.text().unwrap();
+        assert_eq!((t.style.font_size, t.style.letter_spacing, t.style.line_height), (20.0, LetterSpacing::Pixels(2.0), LineHeight::Percent(150.0)));
+        assert_eq!(t.runs[0].style.font_size, 40.0, "the larger char keeps its proportion");
+        assert_eq!((n.width, n.height), (5.0 * (10.0 + 2.0), 30.0), "the auto-width box follows the text");
+        assert!((base_position(n).x - 100.0).abs() < 1e-9 && (base_position(n).y - 50.0).abs() < 1e-9, "left aligned text grows right");
+        let end = super::evaluate_measured(&d, page, 1000.0, &measure);
+        assert_eq!(end.node(id).unwrap().width, 5.0 * (15.0 + 4.0));
+        // The stored layer is untouched, and without a measure the box stays as it was.
+        assert_eq!(d.node(id).unwrap().kind.text().unwrap().style.font_size, 10.0);
+        let unmeasured = evaluate(&d, page, 500.0);
+        assert_eq!((unmeasured.node(id).unwrap().width, unmeasured.node(id).unwrap().height), (25.0, 10.0));
+    }
+
+    #[test]
+    fn right_aligned_auto_width_text_keeps_its_right_edge() {
+        let (d, page, id) = doc_with_text(crate::TextAlignH::Right);
+        let out = super::evaluate_measured(&d, page, 500.0, &measure);
+        let n = out.node(id).unwrap();
+        assert!((base_position(n).x + n.width - 125.0).abs() < 1e-9, "right edge at {}", base_position(n).x + n.width);
+    }
+
+    #[test]
+    fn text_properties_are_refused_on_a_rectangle() {
+        let (mut d, page, rect) = doc_with_rect();
+        let (td, _, text) = doc_with_text(crate::TextAlignH::Left);
+        let text = td.node(text).unwrap();
+        for prop in [AnimProperty::FontSize, AnimProperty::LetterSpacing, AnimProperty::LineHeight] {
+            assert!(super::refusal(d.node(rect).unwrap(), prop).is_some(), "{prop:?} on a rectangle");
+            assert_eq!(super::refusal(text, prop), None);
+            assert_eq!(base_value(d.node(rect).unwrap(), prop), None);
+        }
+        assert_eq!(super::refusal(d.node(rect).unwrap(), AnimProperty::Opacity), None);
+        // A text track that reached a rectangle anyway (an old collaborator, a hand-edited file)
+        // changes nothing on it.
+        let tr = d.node_mut(rect).unwrap().motion.ensure_track(AnimProperty::FontSize);
+        tr.set_key(0, AnimValue::Scalar(10.0), None);
+        tr.set_key(1000, AnimValue::Scalar(30.0), None);
+        let out = super::evaluate_measured(&d, page, 500.0, &measure);
+        assert_eq!(out.node(rect), d.node(rect));
+    }
+
+    #[test]
+    fn an_auto_line_height_is_keyed_as_a_percentage() {
+        let (mut d, page, id) = doc_with_text(crate::TextAlignH::Left);
+        let n = d.node_mut(id).unwrap();
+        n.kind.text_mut().unwrap().style.line_height = crate::LineHeight::Auto;
+        assert_eq!(base_value(n, AnimProperty::LineHeight), None, "no number to start from");
+        let out = evaluate(&d, page, 500.0);
+        assert_eq!(out.node(id).unwrap().kind.text().unwrap().style.line_height, crate::LineHeight::Percent(150.0));
     }
 
     #[test]

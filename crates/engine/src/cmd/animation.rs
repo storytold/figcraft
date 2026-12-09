@@ -117,6 +117,15 @@ fn keyframe_add(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("motion.keyframe", "`property` is required (or `all`, for every track the layer already animates)"));
     }
     let ids = req_targets("motion.keyframe", s, p)?;
+    // A property the layer cannot have (a font size on a rectangle) refuses the whole command.
+    if let Some(prop) = property {
+        let doc = s.doc()?;
+        for id in &ids {
+            if let Some(why) = doc.node(*id).and_then(|n| motion::refusal(n, prop)) {
+                return Err(bad("motion.keyframe", format!("layer {} cannot animate `{}`: {why}", id.0, prop.name())));
+            }
+        }
+    }
     // Every value has to fit the property it keys before anything is written. A scalar written into
     // `Position` would replace a two-part key with a one-part one, and `normalize` would then drop
     // that key: the command would report an addition after deleting animation data.
@@ -293,6 +302,10 @@ fn motion_replace(s: &mut Session, p: &Value) -> Result<Value> {
     let node = req_id("motion.replace", p, "node")?;
     let mut m = parse::<NodeMotion>("motion.replace", p, "motion")?.ok_or_else(|| bad("motion.replace", "`motion` is required"))?;
     m.normalize();
+    let layer = s.doc()?.node(node).ok_or(EngineError::NoNode(node))?;
+    if let Some((prop, why)) = m.tracks.iter().find_map(|t| motion::refusal(layer, t.property).map(|why| (t.property, why))) {
+        return Err(bad("motion.replace", format!("layer {} cannot animate `{}`: {why}", node.0, prop.name())));
+    }
     let doc = s.doc_mut()?;
     *motion_mut(doc, node)? = m;
     doc.mark_dirty([node]);
@@ -381,6 +394,52 @@ mod tests {
         let remove = json!({"node": id, "id": clip_id});
         assert_eq!(s.execute("motion.clipDelete", &remove).expect("remove")["removed"], true);
         assert_eq!(s.execute("motion.clipDelete", &remove).expect("remove again")["removed"], false);
+    }
+
+    #[test]
+    fn text_properties_key_a_text_layer_and_are_refused_elsewhere() {
+        use figcraft_doc::anim::motion::{self, AnimProperty};
+        let mut s = Session::new();
+        let page = s.page().expect("a page");
+        let text = s.execute("text.create", &json!({"text": "Hello", "x": 0, "y": 0, "props": {"fontSize": 12}})).expect("text")["id"].clone();
+        let node = figcraft_doc::NodeId(text.as_u64().expect("id"));
+        let rect = s.execute("shape.rectangle", &json!({"x": 0, "y": 40, "width": 10, "height": 10})).expect("rect")["id"].clone();
+        s.execute("file.saveVersion", &json!({"name": "Before"})).expect("version");
+
+        // Each edit is one undo step.
+        let undo_depth = s.ds().expect("ds").history.undo.len();
+        s.execute("motion.keyframe", &json!({"ids": [text], "property": "Font size", "time": 0})).expect("key from the layer");
+        assert_eq!(s.ds().expect("ds").history.undo.len(), undo_depth + 1);
+        s.execute("motion.keyframe", &json!({"ids": [text], "property": "font size", "time": 1000, "value": {"Scalar": 36.0}})).expect("key");
+        s.execute("motion.keyframe", &json!({"ids": [text], "property": "Letter spacing", "time": 1000, "value": {"Scalar": 10.0}})).expect("key");
+        s.undo().expect("undo");
+        let doc = s.doc().expect("doc");
+        let n = doc.node(node).expect("node");
+        assert!(n.motion.track(AnimProperty::LetterSpacing).is_none(), "the undo took the letter spacing key back");
+        assert_eq!(motion::value_at(n, AnimProperty::FontSize, 500.0), Some(motion::AnimValue::Scalar(24.0)));
+
+        // Laid out again at the animated size, the auto-width box grows with it (its width only
+        // where the fonts have glyph widths; the line height follows the size whatever the fonts).
+        let at = |t: f64| {
+            let out = motion::evaluate_measured(doc, page, t, &figcraft_text::auto_size);
+            let n = out.node(node).expect("node");
+            (n.width, n.height)
+        };
+        let ((w0, h0), (w1, h1), (w2, h2)) = (at(0.0), at(500.0), at(1000.0));
+        assert!(w0 <= w1 && w1 <= w2 && h0 < h1 && h1 < h2, "{w0}×{h0}, {w1}×{h1}, {w2}×{h2}");
+
+        // A rectangle has no text to animate: refused with the reason, and nothing written.
+        let err = s.execute("motion.keyframe", &json!({"ids": [rect], "property": "Font size", "value": {"Scalar": 20.0}})).expect_err("refused");
+        assert!(err.to_string().contains("text layer"), "{err}");
+        let mut m = motion::NodeMotion::default();
+        m.ensure_track(AnimProperty::LineHeight).set_key(0, motion::AnimValue::Scalar(120.0), None);
+        assert!(s.execute("motion.replace", &json!({"node": rect, "motion": m})).is_err());
+        let r = figcraft_doc::NodeId(rect.as_u64().expect("id"));
+        assert!(s.doc().expect("doc").node(r).expect("rect").motion.is_empty());
+
+        // A read-only document refuses the edit.
+        s.execute("version.preview", &json!({"index": 0})).expect("preview");
+        assert!(s.execute("motion.keyframe", &json!({"ids": [text], "property": "Line height", "value": {"Scalar": 150.0}})).is_err());
     }
 
     #[test]

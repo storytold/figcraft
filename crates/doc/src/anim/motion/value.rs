@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 /// Units are model units, not display units: [`AnimProperty::display_factor`] converts opacity
 /// and scale to the percentages the inspector shows. Rotation is in degrees, positive =
 /// counter-clockwise, the same number the Rotation field shows.
+///
+/// The text properties ([`AnimProperty::is_text`]) animate a text layer only: font size in px,
+/// letter spacing and line height in the unit the layer's style sets them in (px or %).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum AnimProperty {
     /// Layout position (x, y) of the node's unrotated, unscaled box in its parent, in px.
@@ -24,6 +27,14 @@ pub enum AnimProperty {
     Opacity,
     /// Uniform corner radius in px; sets all four corners.
     CornerRadius,
+    /// Font size of a text layer in px. Chars of other sizes keep their proportion to it.
+    FontSize,
+    /// Letter spacing of a text layer, in its style's unit (px or %). Chars set otherwise in the
+    /// same unit keep their offset from it.
+    LetterSpacing,
+    /// Line height of a text layer, in its style's unit (px or %). An Auto line height has no
+    /// number to start from: a keyframe given one sets it as a percentage of the font size.
+    LineHeight,
     /// Colour of the first solid fill (a node without one cannot animate this).
     FillColor,
     /// Colour of the first solid stroke paint.
@@ -50,8 +61,9 @@ pub enum ValueKind {
 }
 
 impl AnimProperty {
-    /// Every property in inspector order (Transform, Layout, Appearance, Fill, Stroke, Effects).
-    pub const ALL: [AnimProperty; 15] = [
+    /// Every property in inspector order (Transform, Layout, Appearance, Text, Fill, Stroke,
+    /// Effects).
+    pub const ALL: [AnimProperty; 18] = [
         AnimProperty::Position,
         AnimProperty::Scale,
         AnimProperty::Rotation,
@@ -59,6 +71,9 @@ impl AnimProperty {
         AnimProperty::Height,
         AnimProperty::Opacity,
         AnimProperty::CornerRadius,
+        AnimProperty::FontSize,
+        AnimProperty::LetterSpacing,
+        AnimProperty::LineHeight,
         AnimProperty::FillColor,
         AnimProperty::StrokeColor,
         AnimProperty::StrokeWeight,
@@ -79,6 +94,9 @@ impl AnimProperty {
             AnimProperty::Height => "Height",
             AnimProperty::Opacity => "Opacity",
             AnimProperty::CornerRadius => "Corner radius",
+            AnimProperty::FontSize => "Font size",
+            AnimProperty::LetterSpacing => "Letter spacing",
+            AnimProperty::LineHeight => "Line height",
             AnimProperty::FillColor => "Fill",
             AnimProperty::StrokeColor => "Stroke",
             AnimProperty::StrokeWeight => "Stroke weight",
@@ -88,6 +106,16 @@ impl AnimProperty {
             AnimProperty::ShadowColor => "Shadow color",
             AnimProperty::BlurRadius => "Layer blur",
         }
+    }
+
+    /// Whether this is a text property, which only a text layer can animate.
+    pub fn is_text(&self) -> bool {
+        matches!(self, AnimProperty::FontSize | AnimProperty::LetterSpacing | AnimProperty::LineHeight)
+    }
+
+    /// The group the timeline lists this property's row under, `None` for the ungrouped rows.
+    pub fn group(&self) -> Option<&'static str> {
+        self.is_text().then_some("Text")
     }
 
     pub fn kind(&self) -> ValueKind {
@@ -107,12 +135,14 @@ impl AnimProperty {
         }
     }
 
-    /// Unit suffix of the displayed value ("px", "%", "°"; empty for colours).
+    /// Unit suffix of the displayed value ("px", "%", "°"; empty for colours, and for letter
+    /// spacing and line height, whose unit is the layer's own).
     pub fn unit(&self) -> &'static str {
         match self {
             AnimProperty::Opacity | AnimProperty::Scale => "%",
             AnimProperty::Rotation => "°",
             AnimProperty::FillColor | AnimProperty::StrokeColor | AnimProperty::ShadowColor => "",
+            AnimProperty::LetterSpacing | AnimProperty::LineHeight => "",
             _ => "px",
         }
     }
@@ -256,5 +286,15 @@ mod tests {
         assert_eq!(AnimProperty::Opacity.display_factor(), 100.0);
         assert_eq!(AnimProperty::Rotation.unit(), "°");
         assert_eq!(AnimProperty::Scale.neutral(), AnimValue::Vec2(Vec2::new(1.0, 1.0)));
+    }
+
+    #[test]
+    fn text_properties_group_under_text_in_inspector_order() {
+        let text: Vec<AnimProperty> = AnimProperty::ALL.into_iter().filter(AnimProperty::is_text).collect();
+        assert_eq!(text, [AnimProperty::FontSize, AnimProperty::LetterSpacing, AnimProperty::LineHeight]);
+        assert!(text.iter().all(|p| p.group() == Some("Text") && p.kind() == super::ValueKind::Scalar));
+        let at = |p| AnimProperty::ALL.iter().position(|q| *q == p).unwrap();
+        assert!(at(AnimProperty::CornerRadius) < at(AnimProperty::FontSize) && at(AnimProperty::LineHeight) < at(AnimProperty::FillColor));
+        assert_eq!(AnimProperty::Opacity.group(), None);
     }
 }

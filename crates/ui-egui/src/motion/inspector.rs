@@ -2,7 +2,7 @@
 //!
 //! Laid out like the Design panel: flat `section_header`s, two fields per grid row with a caption
 //! above. Sections: the layer's name, Animations, Transform, Layout,
-//! Appearance and Fill (and Clip while one is selected). Every animatable field shows its value at
+//! Appearance, Text (on a text layer) and Fill (and Clip while one is selected). Every animatable field shows its value at
 //! the playhead and carries a diamond that adds or removes a keyframe there.
 
 use egui::{Align2, CornerRadius, Rect, RichText, Sense, Shape, Stroke, Ui, pos2, vec2};
@@ -85,6 +85,11 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui, rect: Rect, t: &Tokens) {
         widgets::section_header(ui, tr("Appearance"), &[], false);
         appearance_body(app, ui, layer, t);
         widgets::separator(ui);
+        if app.session.doc().ok().and_then(|d| d.node(layer)).is_some_and(|n| n.kind.text().is_some()) {
+            widgets::section_header(ui, tr("Text"), &[], false);
+            text_body(app, ui, layer, t);
+            widgets::separator(ui);
+        }
         // Fill, Stroke and Effects are the Design panel's own rows: the same colour picker, style
         // chips and effect list, so there is nothing to re-implement here.
         let (doc, sel) = {
@@ -229,6 +234,27 @@ fn appearance_body(app: &mut FigApp, ui: &mut Ui, layer: NodeId, t: &Tokens) {
         diamond(app, ui, layer, AnimProperty::Opacity, t);
         field(app, ui, layer, AnimProperty::CornerRadius, 0, "R", col);
         diamond(app, ui, layer, AnimProperty::CornerRadius, t);
+    });
+}
+
+/// A text layer's font size, letter spacing and line height. Spacing and line height are keyed in
+/// the unit the layer sets them in; an Auto line height is keyed as a percentage.
+fn text_body(app: &mut FigApp, ui: &mut Ui, layer: NodeId, t: &Tokens) {
+    let col = widgets::col_width(ui.available_width()) - 16.0;
+    let style = app.session.doc().ok().and_then(|d| d.node(layer)).and_then(|n| n.kind.text()).map(|t| t.style.clone()).unwrap_or_default();
+    let spacing = if matches!(style.letter_spacing, figcraft_doc::LetterSpacing::Pixels(_)) { "px" } else { "%" };
+    let height = if matches!(style.line_height, figcraft_doc::LineHeight::Pixels(_)) { "px" } else { "%" };
+    widgets::sublabels(ui, tr("Font size"), None);
+    row(ui, ROW_H, |ui| {
+        field(app, ui, layer, AnimProperty::FontSize, 0, "px", col);
+        diamond(app, ui, layer, AnimProperty::FontSize, t);
+    });
+    widgets::sublabels(ui, tr("Letter spacing"), Some(tr("Line height")));
+    row(ui, ROW_H, |ui| {
+        field(app, ui, layer, AnimProperty::LetterSpacing, 0, spacing, col);
+        diamond(app, ui, layer, AnimProperty::LetterSpacing, t);
+        field(app, ui, layer, AnimProperty::LineHeight, 0, height, col);
+        diamond(app, ui, layer, AnimProperty::LineHeight, t);
     });
 }
 
