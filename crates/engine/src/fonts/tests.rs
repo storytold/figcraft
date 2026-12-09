@@ -593,3 +593,115 @@ fn a_refused_stand_in_command_changes_nothing() {
     assert_eq!(width(&s, id), before);
     assert!(s.doc().unwrap().clone() == doc, "the document is untouched");
 }
+
+/// The steps of a batch after one that sets or clears a stand-in see text as it now draws: its box
+/// already fits the stand-in (an export in the same script draws it so).
+#[test]
+fn later_steps_of_a_batch_see_text_fitted_to_the_stand_in() {
+    let mut s = Session::new();
+    let target = stand_in_fonts(&mut s, "FigCraft Batch Steps");
+    let missing_family = "FigCraft Missing Seen In Batch";
+    let id = text(&mut s, missing_family);
+    s.execute("text.refit", &json!({})).unwrap();
+    let before = width(&s, id);
+    let r = s
+        .execute(
+            "command.batch",
+            &json!({"commands": [
+                {"command": "text.standIn", "params": {"family": missing_family, "use": [target]}},
+                {"command": "node.get", "params": {"id": id.0, "fields": ["width"]}},
+                {"command": "text.clearStandIn", "params": {"family": missing_family}},
+                {"command": "node.get", "params": {"id": id.0, "fields": ["width"]}},
+                {"command": "text.standIn", "params": {"family": missing_family, "use": [target]}}
+            ]}),
+        )
+        .unwrap();
+    let widths: Vec<f64> = [1, 3].iter().map(|i| r[*i]["width"].as_f64().unwrap()).collect();
+    assert_ne!(widths[0], before, "fitted to the stand-in in the step after");
+    assert_eq!(widths[1], before, "and to the default again once cleared");
+    assert_eq!(width(&s, id), widths[0]);
+    assert!(fits(&s, id));
+    s.execute("text.clearStandIn", &json!({"family": missing_family})).unwrap();
+}
+
+/// A gesture under way when a stand-in changes goes back to (cancelled) or records (ended) a state
+/// whose text fits what draws.
+#[test]
+fn a_gesture_under_way_keeps_text_fitted_to_a_changed_stand_in() {
+    let mut s = Session::new();
+    let target = stand_in_fonts(&mut s, "FigCraft Gesture");
+    let missing_family = "FigCraft Missing During Gesture";
+    let id = text(&mut s, missing_family);
+    s.execute("text.refit", &json!({})).unwrap();
+    let before = width(&s, id);
+    let nudge = |s: &mut Session| {
+        s.begin_interaction("Move").unwrap();
+        s.preview(|doc, _| {
+            doc.get_mut(id).unwrap().transform = figcraft_geom::Affine::translate((5.0, 0.0));
+            Ok(())
+        })
+        .unwrap();
+    };
+
+    // Cancelled: back to the state it began in, fitted to the stand-in.
+    nudge(&mut s);
+    s.execute("text.standIn", &json!({"family": missing_family, "use": [target]})).unwrap();
+    s.cancel_interaction().unwrap();
+    assert!(fits(&s, id));
+    assert_ne!(width(&s, id), before);
+
+    // Ended: its undo goes back to a state fitted to the default face once cleared meanwhile.
+    nudge(&mut s);
+    s.execute("text.clearStandIn", &json!({"family": missing_family})).unwrap();
+    s.commit_interaction().unwrap();
+    assert!(fits(&s, id));
+    assert_eq!(width(&s, id), before);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(fits(&s, id), "the state before the gesture");
+    assert_eq!(width(&s, id), before);
+}
+
+/// A live document only viewed here: the stand-in still changes what draws and is listed, the
+/// document's layers keep the boxes its session has, and nothing is sent to the session.
+#[test]
+fn a_stand_in_leaves_a_live_document_only_viewed_here_as_its_session_has_it() {
+    use crate::live::{Access, Event, Role, VIEW_ONLY};
+    use crate::live_tests::{info, push, serve_as, session};
+    let (mut s, script) = session();
+    let target = stand_in_fonts(&mut s, "FigCraft View Only");
+    let missing_family = "FigCraft Missing View Only";
+    // The shared file: text in the missing family, measured in the default face.
+    let (doc, id) = {
+        let mut host = Session::new();
+        let id = text(&mut host, missing_family);
+        host.execute("text.refit", &json!({})).unwrap();
+        (host.doc().unwrap().clone(), id)
+    };
+    s.execute("collab.join", &json!({"link": "figcraft://join?host=a:1&file=f&token=t"})).unwrap();
+    let (_server, me, welcome) = serve_as(&doc, Access::View);
+    let mut i = info(Role::Guest, me);
+    i.access = Access::View;
+    push(&script, vec![Event::Welcome { info: i, peers: vec![] }, welcome]);
+    s.live_poll();
+    assert_eq!(s.active_read_only(), Some(VIEW_ONLY));
+    let before = s.doc().unwrap().clone();
+    let shown_in = |s: &mut Session| {
+        let r = s.execute("text.missingFonts", &json!({})).unwrap();
+        r["families"].as_array().unwrap().iter().find(|f| f["family"] == missing_family).map(|f| f["shownIn"].clone())
+    };
+    script.lock().unwrap().msgs.clear();
+
+    let r = s.execute("text.standIn", &json!({"family": missing_family, "use": [target]})).unwrap();
+    assert_eq!(r["refitted"], json!([]), "nothing here to refit");
+    assert_eq!(figcraft_text::find_face(missing_family, "Regular").map(|f| f.family.clone()), Some(target.clone()));
+    assert_eq!(shown_in(&mut s), Some(json!([target])), "still missing, shown in the stand-in");
+    assert_eq!(*s.doc().unwrap(), before, "the session's boxes, untouched");
+    assert_eq!(s.doc().unwrap().node(id).unwrap().width, before.node(id).unwrap().width);
+    assert_eq!(s.undo_depth(), (0, 0));
+    s.execute("text.clearStandIn", &json!({"family": missing_family})).unwrap();
+    assert_eq!(*s.doc().unwrap(), before);
+    assert!(shown_in(&mut s).is_some(), "still missing");
+    s.live_sync();
+    let sent = std::mem::take(&mut script.lock().unwrap().msgs);
+    assert!(!sent.iter().any(|m| matches!(m, figcraft_collab::ClientMsg::Changes { .. })), "nothing sent: {sent:?}");
+}

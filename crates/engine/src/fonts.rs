@@ -307,13 +307,18 @@ fn stale(doc: &Document, under: Option<&[NodeId]>, families: Option<&[String]>) 
 
 /// A change of the font stand-ins that the commands running now made: each family's stand-in
 /// before it, to put back when the command (or the batch or group it is part of) fails, and the
-/// families whose text draws differently, to refit once it succeeds. Only the families changed
-/// are put back: the stand-ins are the process's, and other sessions may change others meanwhile.
+/// families whose text draws differently, to refit. Only the families changed are put back: the
+/// stand-ins are the process's, and other sessions may change others meanwhile.
 #[derive(Debug, Default)]
 pub(crate) struct StandInChange {
     /// By [`figcraft_text::stand_in_key`]: the family as named, and its stand-in before.
     before: BTreeMap<String, (String, Option<figcraft_text::StandIn>)>,
+    /// Every family changed, to refit the undo states once the outermost command has recorded its
+    /// own (a batch's step).
     families: Vec<String>,
+    /// Families changed whose text the open documents haven't been fitted to yet: done as soon as
+    /// the command that changed them succeeds, so the next step of a batch sees text as it draws.
+    unfitted: Vec<String>,
 }
 
 /// What [`stand_ins_mark`] keeps: by key, a family's stand-in when a command or group began.
@@ -326,6 +331,7 @@ fn touch_stand_ins(s: &mut Session, families: &[String]) {
     for family in families {
         change.before.entry(figcraft_text::stand_in_key(family)).or_insert_with(|| (family.clone(), figcraft_text::user_stand_in(family)));
         change.families.push(family.clone());
+        change.unfitted.push(family.clone());
     }
 }
 
@@ -339,10 +345,12 @@ pub(crate) fn stand_ins_mark(s: &Session) -> Option<StandInMark> {
 
 /// End a command or group (`ok`: it succeeded) for the stand-ins, `mark` being
 /// [`stand_ins_mark`] from its start. A stand-in is the session's, not a document's: the commands
-/// change no document (no undo step, nothing for a command check to refuse). A command or group
-/// that failed puts back the stand-ins it changed, as its documents are put back, so a refused or
-/// rolled-back command leaves none changed. Once the outermost one has succeeded, text fits what
-/// now draws ([`refit_session`]).
+/// change no document themselves (no undo step, nothing for a command check to refuse). A command
+/// or group that failed puts back the stand-ins it changed, as its documents are put back (a batch
+/// puts back the text it refitted with them), so a refused or rolled-back command leaves none
+/// changed. One that succeeded fits the open documents' text to what now draws at once
+/// ([`refit_session`]), so later steps of a batch (an export) see it as it draws; once the
+/// outermost one has succeeded, the undo states it recorded fit too.
 pub(crate) fn settle_stand_ins(s: &mut Session, mark: Option<StandInMark>, ok: bool) {
     if !ok {
         let back: Vec<(String, Option<figcraft_text::StandIn>)> = match (&mark, s.stand_in_change.as_ref()) {
@@ -358,6 +366,13 @@ pub(crate) fn settle_stand_ins(s: &mut Session, mark: Option<StandInMark>, ok: b
                 figcraft_text::restore_stand_in(&family, was);
             }
         }
+    }
+    if ok
+        && let Some(change) = s.stand_in_change.as_mut()
+        && !change.unfitted.is_empty()
+    {
+        let unfitted = std::mem::take(&mut change.unfitted);
+        refit_session(s, &unfitted);
     }
     if s.at_outermost()
         && let Some(change) = s.stand_in_change.take()
@@ -381,6 +396,11 @@ fn refit_session(s: &mut Session, families: &[String]) {
     };
     for ds in s.docs.iter_mut().filter(|d| !read_only.contains(&d.uid)) {
         ds.history.undo.iter_mut().chain(ds.history.redo.iter_mut()).for_each(|e| refit_kept(&mut e.doc));
+        // A gesture under way previews from the state it began in, and cancelling or ending it
+        // goes back to or records that state.
+        if let Some(i) = ds.interaction.as_mut() {
+            refit_kept(&mut i.doc);
+        }
         // A version or text preview shown in the document's place stays as it is; the document
         // itself, kept beside it, fits.
         if let Some(p) = ds.preview.as_mut() {
@@ -404,8 +424,8 @@ fn refit_session(s: &mut Session, families: &[String]) {
     }
 }
 
-/// The active document's layers in `family` that fit what now draws once the stand-in change
-/// settles ([`settle_stand_ins`]).
+/// The active document's layers in `family` that fit what now draws once the command that
+/// changed the stand-in has succeeded ([`settle_stand_ins`]).
 fn to_refit(s: &Session, families: &[String]) -> Vec<NodeId> {
     match s.ds() {
         Ok(ds) if s.live_read_only(ds.uid).is_none() => stale(ds.document_itself(), None, Some(families)),

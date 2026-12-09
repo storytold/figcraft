@@ -538,9 +538,10 @@ whatever FigCraft's settings say, as above.
   in it fits the new face in every open document (`refitted` lists the active one's layers), and
   in the states their undo and redo go back to (`{family, use, drawsWith, from, notInstalled,
   refitted}`). A stand-in is a setting of the session, not an edit: it is no undo step, and undo
-  doesn't take it back (`text.clearStandIn` does). In a batch or script the text fits once the
-  whole of it has succeeded, and one that fails puts the stand-ins it set or cleared back with its
-  documents. Only what
+  doesn't take it back (`text.clearStandIn` does). In a batch or script the text fits as soon as
+  the step succeeds, so later steps (an export) see it as it draws; a batch or script that fails
+  puts the stand-ins it set or cleared back with its documents. A live file you may only view
+  keeps the text boxes its session has. Only what
   draws changes: the family stays in `text.missingFonts` and the Missing fonts window (`shownIn`
   names the stand-in) and the layers keep its name. It is refused when `family` is installed, when
   none of `use` is, for an empty or overlong name, or when `family` is among `use`.
