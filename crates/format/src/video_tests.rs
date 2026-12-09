@@ -131,11 +131,11 @@ fn a_truncated_or_junk_vp9_webm_is_refused_without_a_panic() {
     let mut doc = figcraft_doc::Document::new("v");
     assert!(crate::add_image(&mut doc, junk).is_err());
     assert!(doc.images.is_empty());
-    // Cut short at every length: refused or shown, never a panic.
+    // Cut short at any length: refused, never a panic; what is left still plays without one.
     let whole = test_vp9_webm(&[40, 200, 90]).unwrap();
-    for len in (0..whole.len()).step_by(7) {
+    for len in 0..whole.len() {
         let cut = &whole[..len];
-        let _ = crate::video::webm_size(cut);
+        assert!(!matches!(crate::video::webm_size(cut), Some(Ok(_))), "cut at {len} of {} is placed", whole.len());
         let _ = poster(cut);
         if let Some(clip) = Clip::open(Arc::new(cut.to_vec()))
             && let Some(mut p) = Player::new(clip)
@@ -143,9 +143,12 @@ fn a_truncated_or_junk_vp9_webm_is_refused_without_a_panic() {
             let _ = (p.frame_at(0.0), p.frame_at(0.25), p.frame_at(0.05));
         }
     }
+    // Cut inside its last frame: the first frames are whole and decode, but the file is refused.
     let mut cut = whole;
-    cut.truncate(24);
-    assert!(crate::video::webm_size(&cut).is_some_and(|r| r.is_err()));
+    cut.truncate(cut.len() - 100);
+    assert!(poster(&cut).is_some(), "its first frame is intact");
+    let reason = crate::video::webm_size(&cut).unwrap().unwrap_err();
+    assert!(reason.contains("cut short"), "{reason}");
     assert!(crate::add_image(&mut figcraft_doc::Document::new("v"), cut).is_err());
 }
 

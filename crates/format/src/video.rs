@@ -112,14 +112,23 @@ fn playable(bytes: &[u8]) -> Option<(Movie, usize)> {
     plays.then_some((Movie::Mp4(file), track))
 }
 
-/// For a WebM in `bytes`, read once: its picture size when it plays (its first frame decodes), else why it can't be placed
-/// (the demuxer's or the decoder's reason: that this build has no VP8 decoder, say). `None` for
-/// anything that isn't a WebM.
+/// Whether the demuxer found the file cut short or a cluster of its frames damaged. It plays what
+/// it could read; a file placed new is refused instead, so it doesn't stop partway through.
+fn cut_short(file: &MkvFile) -> bool {
+    file.warnings.iter().any(|w| w.contains("truncated") || w.starts_with("damaged cluster"))
+}
+
+/// For a WebM in `bytes`, read once: its picture size when it plays (it is whole and its first
+/// frame decodes), else why it can't be placed (the demuxer's or the decoder's reason: that this
+/// build has no VP8 decoder, say). `None` for anything that isn't a WebM.
 pub fn webm_size(bytes: &[u8]) -> Option<Result<(u32, u32), String>> {
     if !looks_like_webm(bytes) {
         return None;
     }
     let size = open_webm(bytes).and_then(|(file, track)| {
+        if cut_short(&file) {
+            return Err("the file is cut short or damaged".to_string());
+        }
         let size = file.tracks.get(track).map_or((0, 0), mkv_track_size);
         // Frames the decoder takes but can't read (damaged or junk data) would place a blank fill.
         let first = Player::new(Clip::new(Arc::new(bytes.to_vec()), Movie::Mkv(Box::new(file)), track)).and_then(|mut p| p.frame_at(0.0));
