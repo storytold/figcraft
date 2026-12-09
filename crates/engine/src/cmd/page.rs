@@ -215,15 +215,11 @@ pub fn specs() -> Vec<CommandSpec> {
                     // Already the opening page: nothing changes, so no undo step.
                     return ok();
                 }
+                // In a live session the choice has to reach the server as a change, also when the
+                // session's file already has this current page, so that the last of two choices
+                // made at once wins (also inside a group of commands).
                 let uid = s.ds()?.uid;
-                if s.live_doc(uid) && s.doc()?.current_page == Some(id) {
-                    // Only a change syncs, and the page already is the current one (as published,
-                    // or someone's choice): it goes out cleared first, on its own and not undoable,
-                    // so the choice below reaches the server as a change and, arriving last, wins
-                    // over one made at the same time.
-                    s.doc_mut()?.current_page = None;
-                    s.live_edit(uid, None);
-                }
+                s.live_clear_current_page(uid, id);
                 let doc = s.doc_mut()?;
                 doc.current_page = Some(id);
                 // The flag lives on the page node (so it syncs with the node's kind): one page has it.

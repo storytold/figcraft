@@ -153,17 +153,29 @@ fn concurrent_opening_page_choices_open_on_the_one_the_session_took_last() {
 
 /// One person chooses the page the file already opens on as published (so its `current_page`
 /// doesn't change), the other another page, at once: in either order the choice that reaches the
-/// server last is where a joiner lands, and a save by either of them reopens on it.
+/// server last is where a joiner lands, and a save by either of them reopens on it. Also when the
+/// choice is made inside a group of commands (`command.batch`, whose edits sync when it ends),
+/// one that first chooses the other page and then comes back to the published one.
 #[test]
 fn choosing_the_published_page_against_another_wins_when_it_arrives_last() {
-    for (last, label) in [(1usize, "the published page last"), (0, "the other page last")] {
+    let orders = [(1usize, "the published page last"), (0, "the other page last")];
+    for (grouped, (last, order)) in [false, true].into_iter().flat_map(|g| orders.map(|o| (g, o))) {
+        let label = format!("{order}{}", if grouped { ", in a group" } else { "" });
         let mut room = Room::new(base(), 2, 3);
         let published = room.server.document().current_page.unwrap();
         let other = id_of(&ex(room.s(0), "page.add", json!({"name": "Other"})));
         room.settle();
         assert_eq!(room.server.document().current_page, Some(published), "{label}: unchanged by page.add");
         ex(room.s(0), "page.setOpening", json!({"id": other}));
-        ex(room.s(1), "page.setOpening", json!({"id": published}));
+        if grouped {
+            let commands = json!([
+                {"command": "page.setOpening", "params": {"id": other}},
+                {"command": "page.setOpening", "params": {"id": published}},
+            ]);
+            ex(room.s(1), "command.batch", json!({"label": "Choose", "commands": commands}));
+        } else {
+            ex(room.s(1), "page.setOpening", json!({"id": published}));
+        }
         room.send_up(1 - last);
         room.send_up(last);
         room.settle();

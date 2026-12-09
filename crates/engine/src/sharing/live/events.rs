@@ -516,6 +516,37 @@ impl Session {
         }
     }
 
+    /// `page.setOpening` on `page` in document `uid`'s session: edits sync as what changed, so
+    /// when the session's copy already has `page` as its current page, the choice would send no
+    /// current page at all and a different choice made at the same time would stay on the server
+    /// even when this one arrives last. The current page goes out cleared first, on its own and
+    /// not undoable, straight from the session's copy (so also inside a group of commands, whose
+    /// edits sync when it ends): the choice then always arrives as a change. False when nothing
+    /// was sent (no session, read only, or another current page).
+    pub(crate) fn live_clear_current_page(&mut self, uid: u64, page: NodeId) -> bool {
+        if self.live_read_only(uid).is_some() {
+            return false;
+        }
+        let Some(live) = self.live.doc_mut(uid).filter(|l| l.syncing()) else { return false };
+        let id = live.id;
+        let Some(client) = live.client.as_mut() else { return false };
+        if client.document().current_page != Some(page) {
+            return false;
+        }
+        let mut doc = client.document().clone();
+        doc.current_page = None;
+        match client.edit_with(&doc, None) {
+            Ok(msg) => {
+                self.live.send(id, msg);
+                true
+            }
+            Err(e) => {
+                log::warn!("live session: couldn't sync the opening page: {e}");
+                false
+            }
+        }
+    }
+
     /// The file a join link named a layer of (`&node=`) opens on it: its page, selected and zoomed
     /// to as Zoom to selection does; a page's id opens that page as `page.select` does. A layer that
     /// is gone, or isn't on a page, and a divider leave the file as it opened (no error: the join
