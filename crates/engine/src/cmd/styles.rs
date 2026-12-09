@@ -550,6 +550,11 @@ fn apply_style(s: &mut Session, p: &Value) -> Result<Value> {
         (StyleKind::Grid { .. }, _) => "gridStyle",
     };
     for i in ids {
+        // A fill style is a layer-level fill edit: a text's characters' own fills go first, so
+        // they show the style (as `fill.*` and `variable.bind` on a fill do).
+        if field == "fillStyle" {
+            super::lists::take_character_fills(doc.get_mut(i)?);
+        }
         apply_style_ref(doc, i, field, Some(&style.id))?;
     }
     ok()

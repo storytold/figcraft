@@ -173,6 +173,30 @@ fn a_variable_from_libraries_binds_a_texts_character_fill() {
     assert!(paint_binding_key(n, true, 0).is_none(), "the first is left alone: {:?}", n.bound);
 }
 
+// The same text: a colour style picked in Libraries is what its characters show.
+#[test]
+fn a_colour_style_from_libraries_shows_on_a_texts_characters() {
+    use figcraft_engine::cmd::lists::character_fills;
+    let mut s = Session::new();
+    let t = id(s.execute("text.create", &json!({"text": "Grey", "x": 20, "y": 20, "props": {"fill": "#777777"}})).unwrap());
+    s.execute("text.style", &json!({"id": t, "start": 0, "end": 4, "textFills": ["#FF0000", "#0000FF"]})).unwrap();
+    s.execute("style.create", &json!({"type": "paint", "name": "Brand", "value": [{"type": "solid", "color": "#00FF00"}]})).unwrap();
+    s.execute("select.set", &json!({"ids": [t]})).unwrap();
+    let mut u = Ui::new(s);
+    u.app.ui.style_grid = false;
+    u.app.ui.picker = Some(PickerTarget::Paint { fills: true, index: 1, ids: vec![t] });
+    click(&mut u, "Libraries");
+    nodes(&mut u);
+    click(&mut u, "Brand");
+    let doc = u.app.session.doc().unwrap();
+    let n = doc.node(t).unwrap();
+    let green = figcraft_color::Color::from_hex("#00FF00").unwrap();
+    let shown = character_fills(n).unwrap_or_default();
+    assert!(n.styles.fill.is_some(), "the layer links to the style");
+    assert_eq!(shown.len(), 1, "the characters show the style's one paint: {shown:?}");
+    assert_eq!(shown.first().and_then(|p| p.solid_color()).map(|c| c.to_rgba8()), Some(green.to_rgba8()));
+}
+
 /// Swatches drawn in the picker: 14 pt squares with a 1 pt outline.
 fn swatches(u: &mut Ui) -> usize {
     let picker = u.ctx.memory(|m| m.area_rect(crate::colorpicker::window_id())).expect("the picker is open");
