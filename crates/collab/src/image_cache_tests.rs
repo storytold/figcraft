@@ -1,0 +1,216 @@
+//! A client that keeps the images it has seen ([`message::IMAGE_CACHE`]) gets a lean welcome: the
+//! document without the bytes of its content-addressed images, listed by key, size and length
+//! ([`CatchUp::Lean`]); it asks for the ones it lacks ([`ClientMsg::Images`]) and gets them in
+//! messages within the size limit ([`ServerMsg::Images`]). Clients that don't announce it still
+//! get every image in the welcome.
+
+use std::sync::Arc;
+
+use figcraft_doc::{Document, ImageData};
+
+use crate::image_tests::sha256_hex;
+use crate::message::{self, CatchUp, ClientMsg, ImageRef, ServerMsg};
+use crate::{Client, Limits, Outgoing, Server};
+
+/// `n` bytes that don't compress (a picture's, as far as deflate can tell).
+fn noise(seed: u64, n: usize) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+/// A file of `count` pictures of `size` bytes each, plus one image under a key that isn't a
+/// content hash (the REST importer's placeholder kind).
+fn pictures(count: u64, size: usize) -> Document {
+    let mut doc = Document::new("Mood board");
+    doc.repair();
+    for i in 0..count {
+        let bytes = noise(i + 1, size);
+        doc.images.insert(sha256_hex(&bytes), ImageData::new(Arc::new(bytes), 640, 480));
+    }
+    doc.images.insert("rest-image-missing".into(), ImageData::new(Arc::new(noise(99, 64)), 2, 2));
+    doc
+}
+
+/// What a current browser announces, with or without the image cache.
+fn hello(cache: bool) -> crate::message::Hello {
+    let ClientMsg::Hello(mut h) = Client::hello("f", "tok", "Ada", "") else { panic!("not a hello") };
+    if cache {
+        h.client_version = message::with_image_cache(&h.client_version);
+    }
+    h
+}
+
+/// Join `server` and return the client's id and its welcome, as it arrives over the wire.
+fn join(server: &mut Server, h: crate::message::Hello) -> (u32, ServerMsg) {
+    let (id, outs) = server.join(h).unwrap();
+    let welcome = outs.into_iter().find_map(|o| if let Outgoing::To(_, m @ ServerMsg::Welcome { .. }) = o { Some(m) } else { None }).unwrap();
+    (id, wire(&welcome))
+}
+
+/// `msg` after the binary encoding.
+fn wire(msg: &ServerMsg) -> ServerMsg {
+    message::decode_server(&message::encode(msg).unwrap(), usize::MAX).unwrap()
+}
+
+fn lean_images(welcome: &mut ServerMsg) -> &mut Vec<ImageRef> {
+    match welcome {
+        ServerMsg::Welcome { catch_up: CatchUp::Lean { images, .. }, .. } => images,
+        other => panic!("not a lean welcome: {other:?}"),
+    }
+}
+
+/// Ask `server` for `keys` as client `id`; the answers as they arrive over the wire.
+fn ask(server: &mut Server, id: u32, keys: Vec<String>) -> Vec<ServerMsg> {
+    let req: ClientMsg = message::decode(&message::encode(&ClientMsg::Images { keys }).unwrap(), usize::MAX).unwrap();
+    server
+        .receive(id, req)
+        .iter()
+        .map(|o| {
+            if let Outgoing::To(to, m) = o {
+                assert_eq!(*to, id);
+                wire(m)
+            } else {
+                panic!("{o:?}")
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn a_client_with_an_image_cache_gets_the_document_without_the_pictures() {
+    let doc = pictures(12, 64 << 10);
+    let mut server = Server::new(doc.clone(), "tok", Limits::default());
+    let (_, plain) = join(&mut server, hello(false));
+    let (_, mut lean) = join(&mut server, hello(true));
+    let (plain_len, lean_len) = (message::encode(&plain).unwrap().len(), message::encode(&lean).unwrap().len());
+    let pictures: usize = 12 * (64 << 10);
+    assert!(plain_len > pictures, "a client without the cache still gets every picture ({plain_len} bytes)");
+    assert!(lean_len * 20 < pictures, "the lean welcome carries none of them ({lean_len} bytes)");
+    let listed = lean_images(&mut lean).clone();
+    let hashed: Vec<&String> = doc.images.keys().filter(|k| ImageData::claims_content_hash(k)).collect();
+    assert_eq!(listed.iter().map(|i| &i.key).collect::<Vec<_>>(), hashed, "every content-addressed image is listed");
+    assert!(listed.iter().all(|i| i.len == 64 << 10 && (i.width, i.height) == (640, 480) && i.bytes.is_none()));
+    // Opened as it came, the document has everything but those pictures: the placeholder, whose key
+    // names no content, stays in.
+    let ServerMsg::Welcome { catch_up: CatchUp::Lean { base, .. }, .. } = lean else { panic!("not lean") };
+    let ServerMsg::Welcome { catch_up: full, .. } = plain else { panic!("not a welcome") };
+    let without = |c: CatchUp| {
+        let w = ServerMsg::Welcome {
+            session: 1,
+            client_id: 9,
+            seq: 0,
+            catch_up: c,
+            processed: Default::default(),
+            peers: vec![],
+            access: Default::default(),
+            secret: 0,
+        };
+        Client::join(w).unwrap().document().images.keys().cloned().collect::<Vec<_>>()
+    };
+    assert_eq!(without(*base), vec!["rest-image-missing".to_string()]);
+    assert_eq!(without(full).len(), 13);
+}
+
+#[test]
+fn a_lean_welcome_filled_in_opens_the_servers_document() {
+    for delta in [true, false] {
+        let mut server = Server::new(pictures(6, 32 << 10), "tok", Limits::default());
+        let mut h = hello(true);
+        if !delta {
+            // A client from before delta snapshots gets a (packed) snapshot as the base.
+            h.client_version = message::with_image_cache("0.18.1 signals hosting comments packed design-review branches");
+        }
+        let (id, mut welcome) = join(&mut server, h);
+        message::pack(&mut welcome).unwrap();
+        let mut welcome = wire(&welcome);
+        message::unpack(&mut welcome, usize::MAX).unwrap();
+        let keys: Vec<String> = lean_images(&mut welcome).iter().map(|i| i.key.clone()).collect();
+        let answers = ask(&mut server, id, keys);
+        let mut got = Vec::new();
+        for a in answers {
+            let ServerMsg::Images { images, missing, .. } = a else { panic!("{a:?}") };
+            assert!(missing.is_empty());
+            got.extend(images);
+        }
+        for img in lean_images(&mut welcome) {
+            let b = got.iter().find(|g| g.key == img.key).unwrap();
+            assert!(crate::hashes_to(&img.key, &b.bytes));
+            img.bytes = Some(b.bytes.clone());
+        }
+        let client = Client::join(welcome).unwrap();
+        assert_eq!(client.document().images, server.document().images, "delta: {delta}");
+        assert_eq!(client.document().pages, server.document().pages);
+    }
+}
+
+#[test]
+fn images_come_in_messages_within_the_size_limit() {
+    let limits = Limits { max_message_bytes: 512 << 10, ..Limits::default() };
+    let mut server = Server::new(pictures(10, 100 << 10), "tok", limits);
+    let (id, mut welcome) = join(&mut server, hello(true));
+    let mut keys: Vec<String> = lean_images(&mut welcome).iter().map(|i| i.key.clone()).collect();
+    keys.push(sha256_hex(b"an image this file doesn't have"));
+    let answers = ask(&mut server, id, keys.clone());
+    assert!(answers.len() > 1, "split over several messages");
+    let mut sent = Vec::new();
+    for (i, a) in answers.iter().enumerate() {
+        assert!(message::encode(a).unwrap().len() <= limits.max_message_bytes);
+        let ServerMsg::Images { images, missing, done } = a else { panic!("{a:?}") };
+        assert_eq!(*done, i + 1 == answers.len(), "the last one says it is the last");
+        sent.extend(images.iter().map(|g| g.key.clone()));
+        sent.extend(missing.iter().cloned());
+    }
+    sent.sort();
+    keys.sort();
+    assert_eq!(sent, keys, "every key asked for is answered once");
+}
+
+#[test]
+fn image_bytes_never_come_from_the_wire_in_a_lean_welcome() {
+    let forged = ImageRef { key: sha256_hex(b"the picture"), width: 1, height: 1, len: 5, bytes: Some(Arc::new(b"other".to_vec())) };
+    let msg = ServerMsg::Welcome {
+        session: 1,
+        client_id: 2,
+        seq: 0,
+        catch_up: CatchUp::Lean { base: Box::new(CatchUp::Snapshot(Vec::new())), images: vec![forged] },
+        processed: Default::default(),
+        peers: vec![],
+        access: Default::default(),
+        secret: 0,
+    };
+    let json: ServerMsg = message::decode_json(&message::encode_json(&msg).unwrap(), usize::MAX).unwrap();
+    for mut m in [wire(&msg), json] {
+        assert!(lean_images(&mut m).iter().all(|i| i.bytes.is_none()), "only the client's own transport fills them in");
+    }
+}
+
+#[test]
+fn an_image_the_server_no_longer_holds_is_left_out() {
+    let doc = pictures(3, 1 << 10);
+    let mut server = Server::new(doc.clone(), "tok", Limits::default());
+    let (_, mut welcome) = join(&mut server, hello(true));
+    // The picture goes before the client asks for it (a batch after the welcome removes it).
+    let gone = lean_images(&mut welcome)[0].key.clone();
+    let mut later = doc.clone();
+    later.images.remove(&gone);
+    let mut server = Server::new(later, "tok", Limits::default());
+    let (id, _) = join(&mut server, hello(true));
+    let answers = ask(&mut server, id, vec![gone.clone()]);
+    let [ServerMsg::Images { images, missing, done: true }] = answers.as_slice() else { panic!("{answers:?}") };
+    assert!(images.is_empty());
+    assert_eq!(missing, &vec![gone.clone()]);
+    // The client opens the file without it, with the others.
+    for img in lean_images(&mut welcome).iter_mut().filter(|i| i.key != gone) {
+        img.bytes = doc.images[&img.key].bytes();
+    }
+    let client = Client::join(welcome).unwrap();
+    assert!(!client.document().images.contains_key(&gone));
+    assert!(doc.images.keys().filter(|k| **k != gone).all(|k| client.document().images.get(k) == doc.images.get(k)));
+}

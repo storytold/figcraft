@@ -16,9 +16,12 @@
 //! `exchange.rs`), each waiting for its answers as long as a large upload may take; a publish then
 //! joins the new file.
 
-use figcraft_collab::message::{self, ClientMsg, Presence, ServerMsg};
-use figcraft_engine::live::{Event, Status};
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::Duration;
+
+use figcraft_collab::message::{self, CatchUp, ClientMsg, ImageBytes, MAX_IMAGES_PER_REQUEST, Presence, ServerMsg};
+use figcraft_engine::live::{Event, Status};
 // `std::time::Instant` on native builds; the browser's clock in the web build.
 use web_time::Instant;
 
@@ -41,6 +44,77 @@ pub(crate) trait Socket {
     fn close(&mut self);
 }
 
+/// Where a client keeps the images it has seen, by content hash (the browser's IndexedDB), so a
+/// file it opens again comes without them ([`message::IMAGE_CACHE`]).
+pub(crate) trait ImageStore {
+    /// Look up `keys`; what is found comes back through [`Driver::found`] with `lookup` (later,
+    /// never from inside this call).
+    fn find(&mut self, lookup: u64, keys: Vec<String>);
+    /// Keep these images (their bytes hash to their keys).
+    fn keep(&mut self, images: Vec<(String, Arc<Vec<u8>>)>);
+}
+
+/// How long the cache may take to answer before the server is asked for every image.
+pub(crate) const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Image bytes asked for at once ([`ClientMsg::Images`]): at least one image per request, as
+/// many as fit this, so a server never queues more for one client than its limits take.
+const IMAGE_BATCH: u64 = 8 << 20;
+/// Image bytes asked for and not yet received.
+const IMAGES_IN_FLIGHT: u64 = 32 << 20;
+
+/// A lean welcome ([`CatchUp::Lean`]) waiting for its images: from the cache first, then from
+/// the server. The messages after it wait too, so the engine gets everything in order.
+struct Filling {
+    welcome: ServerMsg,
+    /// The images still without bytes: their place in the welcome's list.
+    wanted: HashMap<String, usize>,
+    /// This connection's cache lookup ([`Driver::found`]).
+    lookup: u64,
+    looked_up: bool,
+    /// Keys to ask the server for, in order, and those asked for, with their lengths.
+    to_ask: VecDeque<String>,
+    asked: HashMap<String, u64>,
+    in_flight: u64,
+    held: Vec<ServerMsg>,
+    started: Instant,
+    progress: Instant,
+    from_cache: (usize, u64),
+    from_server: (usize, u64),
+}
+
+impl Filling {
+    /// The welcome's images.
+    fn images(&mut self) -> Option<&mut Vec<figcraft_collab::message::ImageRef>> {
+        match &mut self.welcome {
+            ServerMsg::Welcome { catch_up: CatchUp::Lean { images, .. }, .. } => Some(images),
+            _ => None,
+        }
+    }
+
+    /// Fill in `key`'s bytes, if it is wanted (and, `same_len`, they are as long as the server
+    /// said: a cache's answer that isn't was cut short): true if so.
+    fn fill(&mut self, key: &str, bytes: Arc<Vec<u8>>, same_len: bool) -> bool {
+        let Some(&at) = self.wanted.get(key) else { return false };
+        let Some(img) = self.images().and_then(|list| list.get_mut(at)) else { return false };
+        if same_len && u64::try_from(bytes.len()).ok() != Some(img.len) {
+            return false;
+        }
+        img.bytes = Some(bytes);
+        self.wanted.remove(key);
+        true
+    }
+
+    /// The length the welcome gave `key`.
+    fn len_of(&mut self, key: &str) -> u64 {
+        let Some(&at) = self.wanted.get(key) else { return 0 };
+        self.images().and_then(|list| list.get(at)).map_or(0, |img| img.len)
+    }
+
+    fn whole(&self) -> bool {
+        self.looked_up && self.wanted.is_empty()
+    }
+}
+
 /// One connection attempt.
 struct Conn {
     started: Instant,
@@ -51,11 +125,13 @@ struct Conn {
     /// else is sent, since presence gets no answer and only what the host sends counts as heard.
     last_ping: Instant,
     last_heard: Instant,
+    /// A lean welcome waiting for its images.
+    filling: Option<Box<Filling>>,
 }
 
 impl Conn {
     fn new(now: Instant) -> Self {
-        Self { started: now, opened: false, welcomed: false, seen: Seen::default(), last_ping: now, last_heard: now }
+        Self { started: now, opened: false, welcomed: false, seen: Seen::default(), last_ping: now, last_heard: now, filling: None }
     }
 
     /// How long the host may stay silent. Until the welcome is whole, the document is arriving as
@@ -85,6 +161,10 @@ pub(crate) struct Driver<S: Socket> {
     /// What this connection asks a server (a managing one), and what follows its answers.
     asking: Option<(Box<Exchange>, Then)>,
     done: bool,
+    /// Where the images seen are kept (`None`: nowhere; the server sends whole welcomes).
+    images: Option<Box<dyn ImageStore>>,
+    /// The last cache lookup started.
+    lookups: u64,
 }
 
 impl<S: Socket> Driver<S> {
@@ -103,7 +183,16 @@ impl<S: Socket> Driver<S> {
             reconnect_at: None,
             asking: None,
             done: false,
+            images: None,
+            lookups: 0,
         }
+    }
+
+    /// Keep the images this connection sees in `store`, and announce it to servers: they then
+    /// leave the images out of the welcome that it has (or asks for).
+    pub(crate) fn with_images(mut self, store: Box<dyn ImageStore>) -> Self {
+        self.images = Some(store);
+        self
     }
 
     /// Start joining (progress arrives in `inbox`).
@@ -208,7 +297,13 @@ impl<S: Socket> Driver<S> {
         let hello = match (&self.asking, &self.cfg.lookup) {
             (Some((ex, _)), _) => ex.opening().clone(),
             (None, Some(lookup)) => ask(&self.cfg.invite, lookup),
-            (None, None) => hello(&self.cfg, &self.resume),
+            (None, None) => {
+                let mut hello = hello(&self.cfg, &self.resume);
+                if let (ClientMsg::Hello(h), Some(_)) = (&mut hello, &self.images) {
+                    h.client_version = message::with_image_cache(&h.client_version);
+                }
+                hello
+            }
         };
         if !self.write(&hello) {
             self.dropped("the connection dropped".into(), now);
@@ -241,7 +336,7 @@ impl<S: Socket> Driver<S> {
         if bytes.len() > self.cfg.limits.max_server_message {
             return self.end(too_large(&self.cfg.limits), now);
         }
-        let taken = match message::decode_server(bytes, self.cfg.limits.max_server_message) {
+        let m = match message::decode_server(bytes, self.cfg.limits.max_server_message) {
             // The join code's answer (or the team list's): join the file, on a new connection.
             Ok(ServerMsg::Resolved { file, token }) if self.cfg.lookup.is_some() => {
                 return match resolved(&mut self.cfg, file, token) {
@@ -252,10 +347,30 @@ impl<S: Socket> Driver<S> {
                     Err(o) => self.end(o, now),
                 };
             }
-            // Single-threaded: the connection counts as welcomed below, before the engine polls.
-            Ok(m) => take(m, &self.cfg, &self.inbox, &mut c.seen, &self.resume, &|| {}),
-            Err(e) => Taken::End(Outcome::Refused(format!("the host sent a message this version can't read ({e})"))),
+            Ok(m) => m,
+            Err(e) => return self.end(Outcome::Refused(format!("the host sent a message this version can't read ({e})")), now),
         };
+        if c.filling.is_some() {
+            return self.filling(m, now);
+        }
+        if let ServerMsg::Welcome { catch_up: CatchUp::Lean { .. }, .. } = &m {
+            return self.start_filling(m, now);
+        }
+        self.deliver(m, now);
+    }
+
+    /// Take in one message from the host (a lean welcome once it is whole).
+    fn deliver(&mut self, m: ServerMsg, now: Instant) {
+        let Some(c) = self.conn.as_mut() else { return };
+        // Images others add are kept too, so the next welcome needs fewer.
+        if let (ServerMsg::Changes(acc), Some(store)) = (&m, self.images.as_mut()) {
+            let added = figcraft_collab::put_images(&acc.changes);
+            if !added.is_empty() {
+                store.keep(added);
+            }
+        }
+        // Single-threaded: the connection counts as welcomed below, before the engine polls.
+        let taken = take(m, &self.cfg, &self.inbox, &mut c.seen, &self.resume, &|| {});
         match taken {
             Taken::Continue => {}
             Taken::End(o) => self.end(o, now),
@@ -267,6 +382,152 @@ impl<S: Socket> Driver<S> {
                     self.presence(p, now);
                 }
             }
+        }
+    }
+
+    /// A lean welcome arrived: hold it (and what follows) until its images are filled in, asking
+    /// the cache first.
+    fn start_filling(&mut self, welcome: ServerMsg, now: Instant) {
+        let mut welcome = welcome;
+        // A packed document inside is read now, within the size limit (as `take` would).
+        match message::unpack(&mut welcome, self.cfg.limits.max_server_message) {
+            Ok(()) => {}
+            Err(figcraft_collab::Error::TooLarge(_)) => return self.end(crate::join::too_large(&self.cfg.limits), now),
+            Err(e) => return self.end(Outcome::Refused(format!("the host sent a document this version can't read ({e})")), now),
+        }
+        let ServerMsg::Welcome { catch_up: CatchUp::Lean { images, .. }, .. } = &welcome else { return };
+        let wanted: HashMap<String, usize> = images.iter().enumerate().map(|(i, img)| (img.key.clone(), i)).collect();
+        let keys: Vec<String> = images.iter().map(|img| img.key.clone()).collect();
+        self.lookups = self.lookups.wrapping_add(1);
+        let f = Filling {
+            welcome,
+            wanted,
+            lookup: self.lookups,
+            looked_up: false,
+            to_ask: VecDeque::new(),
+            asked: HashMap::new(),
+            in_flight: 0,
+            held: Vec::new(),
+            started: now,
+            progress: now,
+            from_cache: (0, 0),
+            from_server: (0, 0),
+        };
+        let Some(c) = self.conn.as_mut() else { return };
+        c.filling = Some(Box::new(f));
+        match self.images.as_mut() {
+            Some(store) => store.find(self.lookups, keys),
+            None => self.found(self.lookups, Vec::new(), now),
+        }
+    }
+
+    /// The cache's answer to lookup `lookup`: these images are on this computer. The server is
+    /// asked for the rest.
+    pub(crate) fn found(&mut self, lookup: u64, images: Vec<(String, Arc<Vec<u8>>)>, now: Instant) {
+        let Some(f) = self.conn.as_mut().and_then(|c| c.filling.as_deref_mut()) else { return };
+        if f.lookup != lookup || f.looked_up {
+            return;
+        }
+        for (key, bytes) in images {
+            let n = bytes.len() as u64;
+            if f.fill(&key, bytes, true) {
+                f.from_cache.0 += 1;
+                f.from_cache.1 += n;
+            }
+        }
+        f.looked_up = true;
+        f.progress = now;
+        let mut rest: Vec<(usize, String)> = f.wanted.iter().map(|(k, i)| (*i, k.clone())).collect();
+        rest.sort_unstable();
+        f.to_ask = rest.into_iter().map(|(_, k)| k).collect();
+        self.ask_images(now);
+    }
+
+    /// Ask the server for more of the images still wanted, as many as may be on their way at once;
+    /// once there are none left to wait for, the welcome goes on.
+    fn ask_images(&mut self, now: Instant) {
+        let mut requests = Vec::new();
+        if let Some(f) = self.conn.as_mut().and_then(|c| c.filling.as_deref_mut()) {
+            while f.in_flight < IMAGES_IN_FLIGHT && !f.to_ask.is_empty() {
+                let (mut keys, mut bytes) = (Vec::new(), 0u64);
+                while bytes < IMAGE_BATCH && keys.len() < MAX_IMAGES_PER_REQUEST {
+                    let Some(key) = f.to_ask.pop_front() else { break };
+                    let n = f.len_of(&key);
+                    bytes = bytes.saturating_add(n);
+                    f.asked.insert(key.clone(), n);
+                    keys.push(key);
+                }
+                f.in_flight = f.in_flight.saturating_add(bytes);
+                requests.push(ClientMsg::Images { keys });
+            }
+        }
+        for r in requests {
+            if !self.write(&r) {
+                return self.end(Outcome::Retry("the connection dropped".into()), now);
+            }
+        }
+        if self.conn.as_ref().and_then(|c| c.filling.as_deref()).is_some_and(Filling::whole) {
+            self.filled(now);
+        }
+    }
+
+    /// A message while a lean welcome waits for its images: images go into it, the rest waits.
+    fn filling(&mut self, m: ServerMsg, now: Instant) {
+        let Some(f) = self.conn.as_mut().and_then(|c| c.filling.as_deref_mut()) else { return };
+        match m {
+            ServerMsg::Images { images, missing, .. } => {
+                let mut keep = Vec::with_capacity(images.len());
+                for ImageBytes { key, bytes, .. } in images {
+                    let Some(n) = f.asked.remove(&key) else { continue };
+                    f.in_flight = f.in_flight.saturating_sub(n);
+                    // The server is as untrusted as any peer: kept and shown only if the bytes are
+                    // what the key names.
+                    if !figcraft_collab::hashes_to(&key, &bytes) {
+                        return self.end(Outcome::Refused(format!("the host sent image {key} with other bytes")), now);
+                    }
+                    let len = bytes.len() as u64;
+                    if f.fill(&key, bytes.clone(), false) {
+                        f.from_server.0 += 1;
+                        f.from_server.1 += len;
+                        keep.push((key, bytes));
+                    }
+                }
+                for key in missing {
+                    // No longer in the file: a batch after the welcome removes it.
+                    if let Some(n) = f.asked.remove(&key) {
+                        f.in_flight = f.in_flight.saturating_sub(n);
+                        f.wanted.remove(&key);
+                    }
+                }
+                f.progress = now;
+                if let (Some(store), false) = (self.images.as_mut(), keep.is_empty()) {
+                    store.keep(keep);
+                }
+                self.ask_images(now);
+            }
+            ServerMsg::Refused { reason } => self.end(Outcome::Refused(reason), now),
+            other => f.held.push(other),
+        }
+    }
+
+    /// The lean welcome is whole: the engine gets it, then what waited behind it.
+    fn filled(&mut self, now: Instant) {
+        let Some(f) = self.conn.as_mut().and_then(|c| c.filling.take()) else { return };
+        let Filling { welcome, held, started, from_cache, from_server, .. } = *f;
+        log::info!(
+            "live session: the file's images came from this computer's cache ({} images, {} KiB) and the server ({} images, {} KiB) in {} ms",
+            from_cache.0,
+            from_cache.1 >> 10,
+            from_server.0,
+            from_server.1 >> 10,
+            now.saturating_duration_since(started).as_millis()
+        );
+        self.deliver(welcome, now);
+        for m in held {
+            if self.done || self.conn.is_none() {
+                return;
+            }
+            self.deliver(m, now);
         }
     }
 
@@ -366,7 +627,12 @@ impl<S: Socket> Driver<S> {
                 [Some(c.last_ping + l.keepalive), Some(c.last_heard + c.silence_limit(l)), if c.welcomed { self.throttle.due() } else { None }]
             }
         });
-        earliest(conn.into_iter().flatten().chain([self.reconnect_at, self.paced.due()]))
+        let filling = self
+            .conn
+            .as_ref()
+            .and_then(|c| c.filling.as_deref())
+            .map(|f| if f.looked_up { f.progress + l.request_reply_timeout } else { f.started + LOOKUP_TIMEOUT });
+        earliest(conn.into_iter().flatten().chain([self.reconnect_at, self.paced.due(), filling]))
     }
 
     /// Do what's due at `now`: reconnect, send held presence or a ping, give up on a connection
@@ -395,6 +661,18 @@ impl<S: Socket> Driver<S> {
         }
         if now >= last_heard + silence {
             return self.end(Outcome::Retry("the host stopped answering".into()), now);
+        }
+        // A cache that doesn't answer: the server is asked for every image. A server that stops
+        // sending them (while still answering pings): try again.
+        match c.filling.as_deref().map(|f| (f.looked_up, f.lookup, f.started, f.progress)) {
+            Some((false, lookup, started, _)) if now >= started + LOOKUP_TIMEOUT => {
+                log::warn!("live session: this computer's image cache didn't answer; asking the server for every image");
+                self.found(lookup, Vec::new(), now);
+            }
+            Some((true, _, _, progress)) if now >= progress + l.request_reply_timeout => {
+                return self.end(Outcome::Retry("the host stopped sending the file's images".into()), now);
+            }
+            _ => {}
         }
         let ok = self.send_paced(now) && self.throttle.take_due(now).is_none_or(|p| self.write(&ClientMsg::Presence(p)));
         let ok = ok && (now < last_ping + l.keepalive || self.ping(now));

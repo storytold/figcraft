@@ -3,15 +3,15 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use figcraft_doc::{Document, NodeId};
+use figcraft_doc::{Document, ImageData, NodeId};
 use serde::{Deserialize, Serialize};
 
 use crate::change::{Change, Entry, Family, Prop, Target};
 use crate::message::{
-    Accepted, Access, BranchEvent, BranchReq, BranchStatus, BranchVersionEvent, BranchVersionReq, CatchUp, ClientMsg, Hello, MAX_SHARED_BRANCHES,
-    MAX_SHARED_VERSION_DESCRIPTION, MAX_SHARED_VERSION_NAME, MAX_SHARED_VERSIONS, PROTOCOL, Peer, Presence, Processed, Resume, ServerMsg,
-    SharedBranch, SharedVersion, Signal, reads_branch_versions, reads_branches, reads_comments, reads_delta_snapshot, reads_design_review,
-    reads_signals,
+    Accepted, Access, BranchEvent, BranchReq, BranchStatus, BranchVersionEvent, BranchVersionReq, CatchUp, ClientMsg, Hello, ImageBytes, ImageRef,
+    MAX_IMAGES_PER_REQUEST, MAX_SHARED_BRANCHES, MAX_SHARED_VERSION_DESCRIPTION, MAX_SHARED_VERSION_NAME, MAX_SHARED_VERSIONS, PROTOCOL, Peer,
+    Presence, Processed, Resume, ServerMsg, SharedBranch, SharedVersion, Signal, reads_branch_versions, reads_branches, reads_comments,
+    reads_delta_snapshot, reads_design_review, reads_image_cache, reads_signals,
 };
 use crate::replica::{Mode, Replica, create_change};
 use crate::{Error, Limits, diff, docprops, same_secret};
@@ -177,6 +177,9 @@ pub struct Server {
     /// Cached compressed [`CatchUp::DeltaSnapshot`] for `self.seq`, so repeated joins of large
     /// files pay ~0 ms server CPU while no edit has arrived (#1819).
     delta_cache: Option<(u64, Vec<u8>)>,
+    /// The same for the document without its content-addressed images ([`CatchUp::Lean`]): small
+    /// even for a file that is mostly pictures, so it stays cached.
+    lean_cache: Option<(u64, Vec<u8>)>,
 }
 
 impl std::fmt::Debug for Server {
@@ -256,6 +259,7 @@ impl Server {
             spotlight: None,
             resync: false,
             delta_cache: None,
+            lean_cache: None,
         }
     }
 
@@ -516,20 +520,24 @@ impl Server {
         let floor = self.log.front().map_or(self.seq, |a| a.seq.saturating_sub(1));
         let reads_design_review = reads_design_review(&hello.client_version);
         let reads_delta = reads_delta_snapshot(&hello.client_version);
+        let delta_fits = self.state.document().node_count() <= Limits::default().max_nodes;
         let catch_up = match resume {
             Some(r) if !self.resync && r.seq <= self.seq && r.seq >= floor => {
                 CatchUp::Delta(self.log.iter().filter(|a| a.seq > r.seq).cloned().collect())
+            }
+            // A client that keeps the images it has seen gets the document without the bytes of
+            // its content-addressed images, and takes them from its cache or asks for them.
+            _ if reads_image_cache(&hello.client_version) && self.state.document().images.keys().any(|k| ImageData::claims_content_hash(k)) => {
+                self.lean_catch_up(reads_delta && reads_design_review && delta_fits).map_err(|e| refuse(&e.to_string()))?
             }
             // Only send the cached delta snapshot to peers that also read `design-review`, since
             // the compressed payload carries the document's review config without per-peer filtering,
             // and only when the document fits within the client decoder's default node cap.
             // If delta encoding fails (e.g. materialized budget exceeded), fall back to `Snapshot`.
-            _ if reads_delta && reads_design_review && self.state.document().node_count() <= Limits::default().max_nodes => {
-                match self.cached_delta_snapshot() {
-                    Ok(bytes) => CatchUp::DeltaSnapshot(bytes),
-                    Err(_) => CatchUp::Snapshot(self.state.snapshot().map_err(|e| refuse(&e.to_string()))?),
-                }
-            }
+            _ if reads_delta && reads_design_review && delta_fits => match self.cached_delta_snapshot() {
+                Ok(bytes) => CatchUp::DeltaSnapshot(bytes),
+                Err(_) => CatchUp::Snapshot(self.state.snapshot().map_err(|e| refuse(&e.to_string()))?),
+            },
             _ => CatchUp::Snapshot(self.state.snapshot().map_err(|e| refuse(&e.to_string()))?),
         };
         // A peer that doesn't read the review settings can't decode them: its catch-up carries
@@ -696,6 +704,7 @@ impl Server {
             ClientMsg::Ping => vec![Outgoing::To(from, ServerMsg::Pong)],
             ClientMsg::Branch(req) => self.branch_request(from, *req),
             ClientMsg::BranchVersion(req) => self.branch_version_request(from, *req),
+            ClientMsg::Images { keys } => self.images_for(from, keys),
             ClientMsg::Manage(_)
             | ClientMsg::Admin(_)
             | ClientMsg::OpenLibrary(_)
@@ -808,6 +817,7 @@ impl Server {
         self.state = next;
         self.seq += 1;
         self.delta_cache = None;
+        self.lean_cache = None;
         Ok(())
     }
 
@@ -826,6 +836,69 @@ impl Server {
             self.delta_cache = Some((self.seq, bytes.clone()));
         }
         Ok(bytes)
+    }
+
+    /// The document without the bytes of its content-addressed images, and those images by key,
+    /// size and length ([`CatchUp::Lean`]): as a delta snapshot when `delta` (cached like
+    /// [`cached_delta_snapshot`](Self::cached_delta_snapshot)), else as a snapshot.
+    fn lean_catch_up(&mut self, delta: bool) -> Result<CatchUp, Error> {
+        let images = self
+            .state
+            .document()
+            .images
+            .iter()
+            .filter(|(k, _)| ImageData::claims_content_hash(k))
+            .map(|(k, img)| ImageRef { key: k.clone(), width: img.width, height: img.height, len: img.byte_len(), bytes: None })
+            .collect();
+        let mut lean = self.state.clone();
+        lean.document_mut().images.retain(|k, _| !ImageData::claims_content_hash(k));
+        let cached = self.lean_cache.as_ref().filter(|(seq, _)| *seq == self.seq).map(|(_, b)| b.clone());
+        let base = match cached {
+            Some(bytes) if delta => CatchUp::DeltaSnapshot(bytes),
+            _ if delta => match crate::delta_snapshot::encode_delta_snapshot(&lean) {
+                Ok(bytes) => {
+                    self.lean_cache = Some((self.seq, bytes.clone()));
+                    CatchUp::DeltaSnapshot(bytes)
+                }
+                Err(_) => CatchUp::Snapshot(lean.snapshot()?),
+            },
+            _ => CatchUp::Snapshot(lean.snapshot()?),
+        };
+        Ok(CatchUp::Lean { base: Box::new(base), images })
+    }
+
+    /// The answer to client `to`'s [`ClientMsg::Images`]: the bytes of the content-addressed
+    /// images it asks for (at most [`MAX_IMAGES_PER_REQUEST`]), in as many messages as the message
+    /// size limit takes, the last one `done`, with the keys the document doesn't hold (or can't
+    /// read) as `missing`.
+    fn images_for(&self, to: u32, keys: Vec<String>) -> Vec<Outgoing> {
+        // Room for the message's own fields beside the images.
+        const MARGIN: usize = 256 << 10;
+        let room = self.limits.max_message_bytes.saturating_sub(MARGIN).max(1);
+        let mut outs = Vec::new();
+        let (mut images, mut missing, mut size) = (Vec::new(), Vec::new(), 0usize);
+        for key in keys.into_iter().take(MAX_IMAGES_PER_REQUEST) {
+            let found = self
+                .state
+                .document()
+                .images
+                .get(&key)
+                .filter(|_| ImageData::claims_content_hash(&key))
+                .and_then(|img| img.bytes().map(|b| (img.width, img.height, b)));
+            let Some((width, height, bytes)) = found else {
+                missing.push(key);
+                continue;
+            };
+            let n = bytes.len().saturating_add(key.len()).saturating_add(16);
+            if !images.is_empty() && size.saturating_add(n) > room {
+                outs.push(Outgoing::To(to, ServerMsg::Images { images: std::mem::take(&mut images), missing: Vec::new(), done: false }));
+                size = 0;
+            }
+            size = size.saturating_add(n);
+            images.push(ImageBytes { key, width, height, bytes });
+        }
+        outs.push(Outgoing::To(to, ServerMsg::Images { images, missing, done: true }));
+        outs
     }
 
     /// The document-level entries (styles, variables, collections, comments) a batch adds or
@@ -1634,6 +1707,7 @@ fn filter_catch_up(cu: CatchUp, reads_design_review: bool) -> CatchUp {
                 .collect(),
         ),
         CatchUp::Snapshot(changes) => CatchUp::Snapshot(Change::without_design_review(changes)),
+        CatchUp::Lean { base, images } => CatchUp::Lean { base: Box::new(filter_catch_up(*base, false)), images },
         packed => packed,
     }
 }

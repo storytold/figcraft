@@ -4,11 +4,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use figcraft_doc::{Document, NodeId};
+use figcraft_doc::{Document, ImageData, NodeId};
 
 use crate::change::{Change, Prop};
 use crate::history::{BACK, BatchKind, FWD, Notice, Step, Touches};
-use crate::message::{Accepted, Access, CatchUp, ClientMsg, Hello, PROTOCOL, Peer, Presence, Processed, Resume, ServerMsg};
+use crate::message::{Accepted, Access, CatchUp, ClientMsg, Hello, ImageRef, PROTOCOL, Peer, Presence, Processed, Resume, ServerMsg};
 use crate::replica::{Mode, Replica};
 use crate::{Diff, Error, NoRecompute, Recompute, diff};
 
@@ -67,6 +67,43 @@ pub struct Client {
     access: Access,
 }
 
+/// The document a catch-up with the whole document carries (a snapshot, a delta snapshot, or a lean
+/// one whose images its transport filled in); `None` for missed batches or a packed document (the
+/// transport unpacks it first).
+fn whole(catch_up: CatchUp) -> Result<Option<Replica>, Error> {
+    Ok(Some(match catch_up {
+        CatchUp::Snapshot(snapshot) => Replica::from_snapshot(snapshot)?,
+        CatchUp::DeltaSnapshot(bytes) => {
+            let limits = crate::Limits::default();
+            crate::delta_snapshot::decode_delta_snapshot(&bytes, 1 << 30, limits.max_nodes)?
+        }
+        CatchUp::Lean { base, images } => match whole(*base)? {
+            Some(r) if images.len() <= crate::Limits::default().max_nodes => with_images(r, images)?,
+            _ => return Err(Error::Protocol("a lean welcome must carry a whole document".into())),
+        },
+        CatchUp::Delta(_) | CatchUp::Packed(_) => return Ok(None),
+    }))
+}
+
+/// `replica` with the images a lean welcome left out. Their bytes come from this client's
+/// transport, never from the wire ([`ImageRef::bytes`]), which keeps only bytes that hash to their
+/// key, so only the server's claims about them are checked here. An image without bytes is one
+/// the server no longer holds: a batch after the welcome removes it, so it is left out.
+fn with_images(mut replica: Replica, images: Vec<ImageRef>) -> Result<Replica, Error> {
+    for img in images {
+        let Some(bytes) = img.bytes else { continue };
+        if !ImageData::claims_content_hash(&img.key)
+            || img.width > crate::docprops::MAX_IMAGE_SIDE
+            || img.height > crate::docprops::MAX_IMAGE_SIDE
+            || u64::try_from(bytes.len()).unwrap_or(u64::MAX) > ImageData::MAX_BYTES
+        {
+            return Err(Error::Invalid(format!("image: {} isn't an image a welcome can leave out", img.key)));
+        }
+        replica.document_mut().images.insert(img.key, ImageData::new(bytes, img.width, img.height));
+    }
+    Ok(replica)
+}
+
 /// The step with id `id` in either stack.
 fn find_step<'a>(undo: &'a mut [Step], redo: &'a mut [Step], id: u64) -> Option<&'a mut Step> {
     undo.iter_mut().chain(redo.iter_mut()).find(|s| s.id == id)
@@ -91,15 +128,8 @@ impl Client {
         let ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret } = welcome else {
             return Err(Error::Protocol("expected a welcome with the document".into()));
         };
-        let mut confirmed = match catch_up {
-            CatchUp::Snapshot(snapshot) => Replica::from_snapshot(snapshot)?,
-            CatchUp::DeltaSnapshot(bytes) => {
-                let limits = crate::Limits::default();
-                crate::delta_snapshot::decode_delta_snapshot(&bytes, 1 << 30, limits.max_nodes)?
-            }
-            CatchUp::Delta(_) | CatchUp::Packed(_) => {
-                return Err(Error::Protocol("expected a welcome with the document".into()));
-            }
+        let Some(mut confirmed) = whole(catch_up)? else {
+            return Err(Error::Protocol("expected a welcome with the document".into()));
         };
         confirmed.document_mut().set_client_id(client_id);
         let next_id = confirmed.document().next_id();
@@ -479,7 +509,9 @@ impl Client {
             }
             // Cursor chat, spotlights, what a server says about its hosting and library notices
             // are the app's (the transport hands them over).
+            // Images are the transport's: it fills them into a lean welcome.
             ServerMsg::Pong
+            | ServerMsg::Images { .. }
             | ServerMsg::Signal { .. }
             | ServerMsg::Hosting(_)
             | ServerMsg::Reported { .. }
@@ -616,14 +648,10 @@ impl Client {
                     self.accepted(acc, recompute)?;
                 }
             }
-            CatchUp::Snapshot(snapshot) => {
-                let mut confirmed = Replica::from_snapshot(snapshot)?;
-                confirmed.document_mut().set_client_id(self.id);
-                self.rejoin_with_confirmed(confirmed, seq, last_batch, processed)?;
-            }
-            CatchUp::DeltaSnapshot(bytes) => {
-                let limits = crate::Limits::default();
-                let mut confirmed = crate::delta_snapshot::decode_delta_snapshot(&bytes, 1 << 30, limits.max_nodes)?;
+            whole_document => {
+                let Some(mut confirmed) = whole(whole_document)? else {
+                    return Err(Error::Protocol("expected the document unpacked".into()));
+                };
                 confirmed.document_mut().set_client_id(self.id);
                 self.rejoin_with_confirmed(confirmed, seq, last_batch, processed)?;
             }

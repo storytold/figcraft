@@ -2,6 +2,7 @@
 //! (a version byte, then postcard) and a JSON form for debugging and agents.
 
 use std::io::{Read, Write};
+use std::sync::Arc;
 
 use figcraft_doc::NodeId;
 use serde::de::DeserializeOwned;
@@ -80,6 +81,15 @@ pub const PLUGIN_TEAM_LIBRARIES: &str = "plugin-team-libraries";
 /// when the server didn't open its directory with [`PluginReply::ReadyWithTeamLibraries`]: an older
 /// server, which couldn't show the team libraries the plugin enables.
 pub const NO_PLUGIN_TEAM_LIBRARIES: &str = "this server's plugin directory can't show the team libraries a plugin enables";
+/// The word a client puts in its [`Hello::client_version`] when it keeps the images it has seen
+/// (by their content hash) and reads [`CatchUp::Lean`] and [`ServerMsg::Images`]: a server leaves
+/// the bytes of content-addressed images out of such a client's welcome, and the client takes them
+/// from its cache or asks for them with [`ClientMsg::Images`]. Not in [`client_version`]: only a
+/// connection that has such a cache announces it ([`with_image_cache`]).
+pub const IMAGE_CACHE: &str = "image-cache";
+
+/// The most image keys one [`ClientMsg::Images`] asks for: a server answers the first this many.
+pub const MAX_IMAGES_PER_REQUEST: usize = 1024;
 
 /// The `client_version` this build announces: its version, then what it reads beyond the protocol.
 pub fn client_version() -> String {
@@ -87,6 +97,16 @@ pub fn client_version() -> String {
         "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {PLUGIN_HOSTS} {PLUGIN_TEAM_LIBRARIES}",
         env!("CARGO_PKG_VERSION")
     )
+}
+
+/// `client_version` announcing [`IMAGE_CACHE`] too.
+pub fn with_image_cache(client_version: &str) -> String {
+    if reads_image_cache(client_version) { client_version.to_string() } else { format!("{client_version} {IMAGE_CACHE}") }
+}
+
+/// A [`Hello::client_version`] that announces [`IMAGE_CACHE`].
+pub fn reads_image_cache(client_version: &str) -> bool {
+    announces(client_version, IMAGE_CACHE)
 }
 
 /// Whether `client_version` announces `word`.
@@ -480,6 +500,47 @@ pub enum CatchUp {
     /// ([`crate::delta_snapshot`]), for a client whose hello announced [`DELTA_SNAPSHOT`].
     /// Appended last so earlier postcard discriminants remain unchanged.
     DeltaSnapshot(Vec<u8>),
+    /// For a client whose hello announced [`IMAGE_CACHE`]: the document as `base` (a
+    /// [`Snapshot`](CatchUp::Snapshot), [`Packed`](CatchUp::Packed) or
+    /// [`DeltaSnapshot`](CatchUp::DeltaSnapshot)) without the content-addressed images listed in
+    /// `images`. The client's transport fills in their bytes ([`ImageRef::bytes`]) from its cache
+    /// or with [`ClientMsg::Images`] before the sync client opens the document. Appended last.
+    Lean { base: Box<CatchUp>, images: Vec<ImageRef> },
+}
+
+/// An image a [`CatchUp::Lean`] left out of the document: its key (the lowercase sha256 of its
+/// bytes), its size and how many bytes it has.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageRef {
+    pub key: String,
+    pub width: u32,
+    pub height: u32,
+    pub len: u64,
+    /// The bytes, filled in on the client by its transport (from its cache, or the server's
+    /// [`ServerMsg::Images`]) once they hash to `key`. Never on the wire: what a server sends
+    /// can't fill it in.
+    #[serde(skip)]
+    pub bytes: Option<Arc<Vec<u8>>>,
+}
+
+/// An image's bytes, sent on request ([`ServerMsg::Images`]).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageBytes {
+    pub key: String,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: Arc<Vec<u8>>,
+}
+
+impl std::fmt::Debug for ImageBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImageBytes")
+            .field("key", &self.key)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("bytes", &self.bytes.len())
+            .finish()
+    }
 }
 
 /// Opens a connection that manages a server's files (instead of [`Hello`]): the server's admin
@@ -1459,6 +1520,12 @@ pub enum ClientMsg {
     /// Shared branch version history changes (only to a server that sent
     /// [`BranchVersionEvent::Ready`]).
     BranchVersion(Box<BranchVersionReq>),
+    /// Ask for the bytes of images of the file (only to a server that sent a
+    /// [`CatchUp::Lean`]): at most [`MAX_IMAGES_PER_REQUEST`] keys, answered with
+    /// [`ServerMsg::Images`].
+    Images {
+        keys: Vec<String>,
+    },
 }
 
 /// Server → client.
@@ -1544,6 +1611,14 @@ pub enum ServerMsg {
     },
     /// A shared branch history update, sent to clients announcing [`BRANCH_VERSIONS`].
     BranchVersion(Box<BranchVersionEvent>),
+    /// The answer to [`ClientMsg::Images`], in one or more messages: images of the file, and the
+    /// keys asked for that it doesn't hold (removed since the welcome: a later batch says so).
+    /// `done` is set on the last message of an answer.
+    Images {
+        images: Vec<ImageBytes>,
+        missing: Vec<String>,
+        done: bool,
+    },
 }
 
 /// (days since 1970-01-01, seconds-of-day, nanos) → (proleptic Gregorian year, the same wall-clock
@@ -1648,13 +1723,23 @@ fn from_postcard<T: DeserializeOwned>(body: &[u8]) -> Result<T, Error> {
 /// its fastest level: the hub packs on its own thread, and a document's changes still shrink
 /// about eightfold.
 pub fn pack(msg: &mut ServerMsg) -> Result<(), Error> {
-    if let ServerMsg::Welcome { catch_up, .. } = msg
-        && let CatchUp::Snapshot(changes) = catch_up
-    {
-        let raw = postcard::to_allocvec(changes).map_err(|e| Error::Encode(e.to_string()))?;
-        let mut z = flate2::write::DeflateEncoder::new(Vec::with_capacity(raw.len() / 4), flate2::Compression::fast());
-        z.write_all(&raw).map_err(|e| Error::Encode(e.to_string()))?;
-        *catch_up = CatchUp::Packed(z.finish().map_err(|e| Error::Encode(e.to_string()))?);
+    if let ServerMsg::Welcome { catch_up, .. } = msg {
+        pack_catch_up(catch_up)?;
+    }
+    Ok(())
+}
+
+/// [`pack`] a catch-up: a snapshot, also the one a [`CatchUp::Lean`] carries.
+fn pack_catch_up(catch_up: &mut CatchUp) -> Result<(), Error> {
+    match catch_up {
+        CatchUp::Snapshot(changes) => {
+            let raw = postcard::to_allocvec(changes).map_err(|e| Error::Encode(e.to_string()))?;
+            let mut z = flate2::write::DeflateEncoder::new(Vec::with_capacity(raw.len() / 4), flate2::Compression::fast());
+            z.write_all(&raw).map_err(|e| Error::Encode(e.to_string()))?;
+            *catch_up = CatchUp::Packed(z.finish().map_err(|e| Error::Encode(e.to_string()))?);
+        }
+        CatchUp::Lean { base, .. } => pack_catch_up(base)?,
+        CatchUp::Delta(_) | CatchUp::Packed(_) | CatchUp::DeltaSnapshot(_) => {}
     }
     Ok(())
 }
@@ -1664,25 +1749,36 @@ pub fn pack(msg: &mut ServerMsg) -> Result<(), Error> {
 /// Anything else is left as it is.
 pub fn unpack(msg: &mut ServerMsg, max_bytes: usize) -> Result<(), Error> {
     if let ServerMsg::Welcome { catch_up, .. } = msg {
-        match catch_up {
-            CatchUp::Packed(packed) => {
-                let _reading = crate::heap::reading();
-                let mut raw = Vec::new();
-                let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX).saturating_add(1);
-                flate2::read::DeflateDecoder::new(packed.as_slice())
-                    .take(limit)
-                    .read_to_end(&mut raw)
-                    .map_err(|e| Error::Decode(format!("packed document: {e}")))?;
-                if raw.len() > max_bytes {
-                    return Err(Error::TooLarge(max_bytes));
-                }
-                *catch_up = CatchUp::Snapshot(from_postcard(&raw)?);
+        unpack_catch_up(catch_up, max_bytes, true)?;
+    }
+    Ok(())
+}
+
+/// [`unpack`] a catch-up; a [`CatchUp::Lean`]'s own (`outer`: it may hold one, and only one).
+fn unpack_catch_up(catch_up: &mut CatchUp, max_bytes: usize, outer: bool) -> Result<(), Error> {
+    match catch_up {
+        CatchUp::Packed(packed) => {
+            let _reading = crate::heap::reading();
+            let mut raw = Vec::new();
+            let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX).saturating_add(1);
+            flate2::read::DeflateDecoder::new(packed.as_slice())
+                .take(limit)
+                .read_to_end(&mut raw)
+                .map_err(|e| Error::Decode(format!("packed document: {e}")))?;
+            if raw.len() > max_bytes {
+                return Err(Error::TooLarge(max_bytes));
             }
-            CatchUp::DeltaSnapshot(bytes) => {
-                crate::delta_snapshot::check_header_limit(bytes, max_bytes)?;
-            }
-            CatchUp::Snapshot(_) | CatchUp::Delta(_) => {}
+            *catch_up = CatchUp::Snapshot(from_postcard(&raw)?);
         }
+        CatchUp::DeltaSnapshot(bytes) => {
+            crate::delta_snapshot::check_header_limit(bytes, max_bytes)?;
+        }
+        // A lean welcome carries a whole document, not batches or another lean one.
+        CatchUp::Lean { base, .. } if outer && !matches!(**base, CatchUp::Delta(_) | CatchUp::Lean { .. }) => {
+            unpack_catch_up(base, max_bytes, false)?;
+        }
+        CatchUp::Lean { .. } => return Err(Error::Decode("a lean welcome must carry a whole document".into())),
+        CatchUp::Snapshot(_) | CatchUp::Delta(_) => {}
     }
     Ok(())
 }
