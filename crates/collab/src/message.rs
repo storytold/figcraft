@@ -300,11 +300,12 @@ pub struct EditingText {
 /// ignored: a server drops them, a client skips them.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Signal {
-    /// [`Signal::CHAT`], [`Signal::SPOTLIGHT`], [`Signal::EMOTE`], (client to server)
-    /// [`Signal::NAME`] or (server to client) [`Signal::READY`].
+    /// [`Signal::CHAT`], [`Signal::SPOTLIGHT`], [`Signal::EMOTE`], [`Signal::HIGH_FIVE`], (client
+    /// to server) [`Signal::NAME`] or (server to client) [`Signal::READY`].
     pub kind: String,
     /// Chat: the message (empty: closed). Spotlight: `"on"`, or empty when it stopped. Name: the
-    /// new name. Emote: `"<kind> <page> <x> <y>"` (see [`Signal::emote`]).
+    /// new name. Emote: `"<kind> <page> <x> <y>"` (see [`Signal::emote`]). High-five: the client
+    /// id of the person the hand is raised to (see [`Signal::high_five`]).
     pub text: String,
 }
 
@@ -320,6 +321,12 @@ impl Signal {
     pub const NAME: &str = "name";
     /// A short-lived reaction burst on a board, at a point of a page: passed on, never kept.
     pub const EMOTE: &str = "emote";
+    /// A hand raised to another person's cursor; theirs raised back in time makes a high-five.
+    /// Passed on, never kept.
+    pub const HIGH_FIVE: &str = "highFive";
+    /// The shortest time between two high-fives from one person (milliseconds): the server drops
+    /// the ones that come sooner, and so does every client.
+    pub const HIGH_FIVE_GAP_MS: u64 = 1000;
     /// Longest emote kind (ASCII letters; the client knows which kinds it draws).
     pub const MAX_EMOTE_KIND: usize = 16;
     /// Longest name shown to others (characters).
@@ -364,6 +371,20 @@ impl Signal {
         parts.next().is_none().then_some((kind, page, x, y))
     }
 
+    /// A hand raised to client `peer`.
+    pub fn high_five(peer: u32) -> Signal {
+        Signal { kind: Signal::HIGH_FIVE.into(), text: peer.to_string() }
+    }
+
+    /// The client a high-five is raised to; `None` for anything else, or a text that isn't a
+    /// client id (decimal digits only).
+    pub fn high_five_of(&self) -> Option<u32> {
+        if self.kind != Signal::HIGH_FIVE || self.text.is_empty() || !self.text.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        self.text.parse().ok()
+    }
+
     /// A spotlight that is on.
     pub fn on(&self) -> bool {
         self.text == "on"
@@ -374,7 +395,7 @@ impl Signal {
     /// it is cut to [`MAX_CHAT`](Self::MAX_CHAT) characters (an all-blank one is empty: closed); a
     /// name is trimmed, loses its control characters and is cut to [`MAX_NAME`](Self::MAX_NAME);
     /// an emote is written again from what [`emote_of`](Self::emote_of) reads (`None` if it reads
-    /// nothing).
+    /// nothing), and a high-five from what [`high_five_of`](Self::high_five_of) reads.
     pub fn clean(self) -> Option<Signal> {
         if self.kind.len() + self.text.len() > Signal::MAX_BYTES {
             return None;
@@ -387,6 +408,7 @@ impl Signal {
             Signal::SPOTLIGHT if self.text.is_empty() || self.on() => Some(self),
             Signal::READY if self.text.is_empty() => Some(self),
             Signal::EMOTE => self.emote_of().map(|(kind, page, x, y)| Signal::emote(kind, page, x, y)),
+            Signal::HIGH_FIVE => self.high_five_of().map(Signal::high_five),
             Signal::NAME => {
                 let name: String = self.text.trim().chars().filter(|c| !c.is_control()).take(Signal::MAX_NAME).collect();
                 let name = name.trim_end();

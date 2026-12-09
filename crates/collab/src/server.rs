@@ -2,6 +2,7 @@
 //! batches. A pure state machine: the transport feeds it messages and delivers what it returns.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::time::{Duration, Instant};
 
 use figcraft_doc::{Document, NodeId};
 use serde::{Deserialize, Serialize};
@@ -170,6 +171,9 @@ pub struct Server {
     design_review: BTreeSet<u32>,
     /// Who spotlights now (a newcomer is told).
     spotlight: Option<u32>,
+    /// When each connected client last raised a hand that was passed on (high-fives are rate
+    /// limited per sender, on top of the transport's signal limit).
+    high_fives: BTreeMap<u32, Instant>,
     /// Saved history this server restored or replayed left image entries out (or may give a
     /// resuming client other bytes under a key it holds): every resuming client catches up with
     /// the snapshot, not the log.
@@ -254,6 +258,7 @@ impl Server {
             branch_versions_capable: BTreeSet::new(),
             design_review: BTreeSet::new(),
             spotlight: None,
+            high_fives: BTreeMap::new(),
             resync: false,
             delta_cache: None,
         }
@@ -620,6 +625,7 @@ impl Server {
         self.branches_capable.remove(&id);
         self.branch_versions_capable.remove(&id);
         self.design_review.remove(&id);
+        self.high_fives.remove(&id);
         if self.spotlight == Some(id) {
             self.spotlight = None;
         }
@@ -627,6 +633,19 @@ impl Server {
             Some(_) => vec![Outgoing::Others(id, ServerMsg::PeerLeft { client_id: id })],
             None => Vec::new(),
         }
+    }
+
+    /// Client `from` may raise a hand to client `to` at `now`: `to` is someone else in the session
+    /// and `from`'s last high-five passed on is at least [`Signal::HIGH_FIVE_GAP_MS`] old. Noted
+    /// as `from`'s latest when it may.
+    pub(crate) fn high_five_ok(&mut self, from: u32, to: u32, now: Instant) -> bool {
+        let gap = Duration::from_millis(Signal::HIGH_FIVE_GAP_MS);
+        let too_soon = self.high_fives.get(&from).is_some_and(|at| now.saturating_duration_since(*at) < gap);
+        if to == from || !self.peers.contains_key(&to) || too_soon {
+            return false;
+        }
+        self.high_fives.insert(from, now);
+        true
     }
 
     /// A message from client `from` (which has joined).
@@ -678,6 +697,11 @@ impl Server {
                 let Some(sig) = sig.clean().filter(|s| s.kind != Signal::READY) else { return Vec::new() };
                 if sig.kind == Signal::NAME {
                     return self.rename(from, sig.text);
+                }
+                if let Some(to) = sig.high_five_of()
+                    && !self.high_five_ok(from, to, Instant::now())
+                {
+                    return Vec::new();
                 }
                 if sig.kind == Signal::SPOTLIGHT {
                     if sig.on() {

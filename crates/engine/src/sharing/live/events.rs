@@ -26,6 +26,7 @@ fn reset_for_reconnect(live: &mut Live) {
     live.shared_versions = false;
     live.chats.clear();
     live.chat.clear();
+    live.hands.clear();
     live.spotlight = None;
     // What the dropped connection had waiting goes again once it is back.
     live.upload_bytes = (0, 0);
@@ -216,6 +217,7 @@ impl Session {
             Event::PeerLeft(peer) => {
                 live.presence.remove(&peer);
                 live.chats.remove(&peer);
+                live.hands.forget(peer);
                 if live.spotlight == Some(peer) {
                     live.spotlight = None;
                 }
@@ -282,7 +284,7 @@ impl Session {
         }
     }
 
-    /// Someone's cursor chat or spotlight in session `id` (checked again: the host is untrusted
+    /// Someone's cursor chat, spotlight, emote or high-five in session `id` (checked again: the host is untrusted
     /// too), or the host saying it reads them.
     fn live_signal_in(&mut self, id: SessionId, peer: u32, sig: Signal) {
         let Some(sig) = sig.clean() else { return };
@@ -303,6 +305,11 @@ impl Session {
             }
             (Signal::CHAT, Some(_)) => {
                 live.chats.insert(peer, sig.text);
+            }
+            (Signal::HIGH_FIVE, Some(_)) => {
+                if let Some(to) = sig.high_five_of() {
+                    Session::live_hand_in(live, peer, to);
+                }
             }
             (Signal::EMOTE, Some(name)) => {
                 let (Some((kind, page, x, y)), Some(uid)) = (sig.emote_of(), live.doc_uid) else { return };

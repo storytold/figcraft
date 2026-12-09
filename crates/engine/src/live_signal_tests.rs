@@ -1,9 +1,10 @@
-//! Cursor chat and spotlights in the engine's live state, against the scripted link.
+//! Cursor chat, spotlights and high-fives in the engine's live state, against the scripted link.
 
 use std::sync::{Arc, Mutex};
 
 use figcraft_collab::message::ClientMsg;
 use serde_json::json;
+use web_time::Instant;
 
 use crate::live::{Event, Peer, Presence, Role, Signal};
 use crate::live_tests::{Script, info, push, session};
@@ -79,13 +80,18 @@ fn others_chat_shows_until_closed_or_they_leave() {
         vec![
             Event::Signal(1, Signal::chat("hey")),
             Event::Signal(3, Signal::chat("bad\u{1b}[2J")),
+            // A high-five raised to you: accepted.
+            Event::Signal(1, Signal { kind: "highFive".into(), text: "2".into() }),
             // Not in the session, unknown kinds and malformed signals: ignored.
             Event::Signal(9, Signal::chat("ghost")),
-            Event::Signal(1, Signal { kind: "highFive".into(), text: String::new() }),
+            Event::Signal(3, Signal { kind: "highFive".into(), text: String::new() }),
+            Event::Signal(1, Signal { kind: "fistBump".into(), text: String::new() }),
             Event::Signal(1, Signal { kind: "spotlight".into(), text: "maybe".into() }),
         ],
     );
     s.live_poll();
+    assert_eq!(s.live().hands.get(1, Instant::now()).map(|h| h.to), Some(2));
+    assert!(s.live().hands.get(3, Instant::now()).is_none());
     assert_eq!(s.live().chats.get(&1).map(String::as_str), Some("hey"));
     assert_eq!(s.live().chats.get(&3).map(String::as_str), Some("bad [2J"), "control characters never reach the canvas");
     assert_eq!(s.live().chats.len(), 2);
@@ -155,4 +161,122 @@ fn spotlighting_yourself() {
     // Leaving forgets it all.
     s.execute("collab.leave", &json!({})).unwrap();
     assert!(!s.live().spotlighting && !s.live().signals && s.live().chat.is_empty());
+}
+
+#[test]
+fn high_fives_need_a_session_whose_host_reads_them() {
+    let (mut s, _) = session();
+    assert!(matches!(s.execute("collab.highFive", &json!({"peer": 1})), Err(EngineError::Disabled(..))));
+    let (mut s, script) = joined(false);
+    let err = s.execute("collab.highFive", &json!({"peer": 1})).unwrap_err().to_string();
+    assert!(err.contains("older version"), "{err}");
+    assert!(sent(&script).is_empty());
+}
+
+#[test]
+fn a_hand_raised_back_is_a_high_five() {
+    let (mut s, script) = joined(true);
+    let r = s.execute("collab.highFive", &json!({"peer": 1})).unwrap();
+    assert_eq!((r["peer"].clone(), r["name"].clone(), r["clapped"].clone()), (json!(1), json!("Hana"), json!(false)));
+    assert_eq!(sent(&script), vec![Signal::high_five(1)]);
+    assert_eq!(s.live_summary()["highFive"], json!({"to": 1, "clapped": false}));
+    // Hana raises hers back: both hands play the high-five.
+    push(&script, vec![Event::Signal(1, Signal::high_five(2))]);
+    s.live_poll();
+    let summary = s.live_summary();
+    assert_eq!(summary["highFive"], json!({"to": 1, "clapped": true}));
+    assert_eq!(summary["peers"][0]["highFive"], json!({"to": 2, "clapped": true}));
+    assert_eq!(summary["peers"][1]["highFive"], json!(null));
+    // Others' hands show too: Ada's raised to Hana.
+    push(&script, vec![Event::Signal(3, Signal::high_five(1))]);
+    s.live_poll();
+    assert_eq!(s.live_summary()["peers"][1]["highFive"], json!({"to": 1, "clapped": false}));
+    // Answering a hand raised to you, the command says it was a high-five.
+    let (mut s, script) = joined(true);
+    push(&script, vec![Event::Signal(3, Signal::high_five(2))]);
+    s.live_poll();
+    assert_eq!(s.execute("collab.highFive", &json!({"peer": 3})).unwrap()["clapped"], true);
+}
+
+#[test]
+fn your_high_five_goes_to_someone_in_the_session_at_most_once_a_gap() {
+    let (mut s, script) = joined(true);
+    for bad in [json!({}), json!({"peer": "1"}), json!({"peer": -1}), json!({"peer": 2}), json!({"peer": 9}), json!({"peer": 1.5})] {
+        assert!(s.execute("collab.highFive", &bad).is_err(), "{bad}");
+    }
+    assert!(sent(&script).is_empty());
+    s.execute("collab.highFive", &json!({"peer": 1})).unwrap();
+    let err = s.execute("collab.highFive", &json!({"peer": 3})).unwrap_err().to_string();
+    assert!(err.contains("wait a moment"), "{err}");
+    assert_eq!(sent(&script), vec![Signal::high_five(1)], "too soon: not sent");
+}
+
+#[test]
+fn others_high_fives_are_checked_again() {
+    let (mut s, script) = joined(true);
+    let hand = |s: &Session, who: u32| s.live().hands.get(who, Instant::now()).map(|h| h.to);
+    push(
+        &script,
+        vec![
+            // To nobody in the session, to themselves, or from nobody in it: ignored.
+            Event::Signal(1, Signal::high_five(9)),
+            Event::Signal(3, Signal::high_five(3)),
+            Event::Signal(9, Signal::high_five(2)),
+        ],
+    );
+    s.live_poll();
+    assert_eq!(s.live().hands.showing(Instant::now()).count(), 0);
+    // Too frequent: the second, right after the first, is ignored.
+    push(&script, vec![Event::Signal(3, Signal::high_five(1)), Event::Signal(3, Signal::high_five(2))]);
+    s.live_poll();
+    assert_eq!(hand(&s, 3), Some(1));
+    // Hana leaving takes her hand and the ones raised to her.
+    push(&script, vec![Event::Signal(1, Signal::high_five(2)), Event::PeerLeft(1)]);
+    s.live_poll();
+    assert_eq!((hand(&s, 1), hand(&s, 3)), (None, None));
+    // A reconnect forgets them all.
+    s.execute("collab.highFive", &json!({"peer": 3})).unwrap();
+    push(&script, vec![Event::Status(crate::live::Status::Reconnecting { attempt: 1 })]);
+    s.live_poll();
+    assert_eq!(s.live().hands.showing(Instant::now()).count(), 0);
+}
+
+#[test]
+fn a_wave_next_to_someones_cursor_raises_your_hand_to_them() {
+    let (mut s, script) = joined(true);
+    let page = s.page().unwrap();
+    let at = |x: f64, y: f64| Presence { cursor: Some((page, x, y)), ..Default::default() };
+    push(&script, vec![Event::Presence(1, at(100.0, 100.0)), Event::Presence(3, at(400.0, 100.0))]);
+    s.live_poll();
+    // Side to side and back twice, 40 pixels each way.
+    let wave = |s: &mut Session, x0: f64, zoom: f64| {
+        for dx in [0.0, 20.0, 40.0, 20.0, 0.0, 20.0, 40.0, 20.0, 0.0] {
+            s.live_pointer(Some((x0 + dx / zoom, 120.0)), zoom);
+        }
+    };
+    // Far from everyone: nothing.
+    wave(&mut s, 1000.0, 1.0);
+    assert!(sent(&script).is_empty());
+    assert_eq!(s.live().cursor, Some((1000.0, 120.0)), "the pointer is your cursor");
+    // Just moving past someone: nothing.
+    for x in [60.0, 80.0, 100.0, 120.0, 140.0] {
+        s.live_pointer(Some((x, 120.0)), 1.0);
+    }
+    assert!(sent(&script).is_empty());
+    // Next to Hana: your hand goes up to her (the nearest).
+    wave(&mut s, 120.0, 1.0);
+    assert_eq!(sent(&script), vec![Signal::high_five(1)]);
+    assert_eq!(s.live().hands.get(2, Instant::now()).map(|h| h.to), Some(1));
+    // Waving on: not again until the gap is over.
+    wave(&mut s, 120.0, 1.0);
+    assert_eq!(sent(&script).len(), 1);
+    // Nearness is on screen: zoomed out to 10 %, Ada 280 units away is 28 pixels away.
+    let (mut s, script) = joined(true);
+    push(&script, vec![Event::Presence(3, at(400.0, 100.0))]);
+    s.live_poll();
+    wave(&mut s, 120.0, 0.1);
+    assert_eq!(sent(&script), vec![Signal::high_five(3)]);
+    // Off the canvas: no cursor, and nothing.
+    s.live_pointer(None, 1.0);
+    assert_eq!(s.live().cursor, None);
 }

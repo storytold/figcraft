@@ -1,4 +1,4 @@
-//! Signals (cursor chat, spotlight): who gets them, how the server cleans them, and what a
+//! Signals (cursor chat, spotlight, emotes, high-fives): who gets them, how the server cleans them, and what a
 //! newcomer is told.
 
 use figcraft_doc::Document;
@@ -72,7 +72,7 @@ fn signals_are_cleaned_and_unknown_ones_dropped() {
     assert_eq!(send(&mut s, Signal::chat(" \t ")), vec![(a, Signal::chat(""))]);
     // Unknown kinds, oversized ones, a client's "ready" and malformed spotlights go nowhere.
     for junk in [
-        Signal { kind: "highFive".into(), text: String::new() },
+        Signal { kind: "fistBump".into(), text: String::new() },
         Signal { kind: "chat".into(), text: "x".repeat(Signal::MAX_BYTES * 4) },
         Signal::ready(),
         Signal { kind: "spotlight".into(), text: "yes".into() },
@@ -95,6 +95,65 @@ fn emotes_pass_on_only_when_they_read_as_a_kind_and_a_finite_point() {
     for junk in [emote("heart 7 NaN 0"), emote("heart 7 1 inf"), emote("he<3 7 1 1"), emote("heart 7 1"), emote("heart 7 1 1 1"), emote("")] {
         assert!(s.receive(a, ClientMsg::Signal(junk.clone())).is_empty(), "{junk:?}");
     }
+}
+
+#[test]
+fn a_high_five_to_someone_in_the_session_is_passed_on() {
+    let mut s = server();
+    let (a, _) = s.join(hello(&client_version())).unwrap();
+    let (b, _) = s.join(hello(&client_version())).unwrap();
+    let (c, _) = s.join(hello(&client_version())).unwrap();
+    let out = s.receive(a, ClientMsg::Signal(Signal { kind: "highFive".into(), text: b.to_string() }));
+    // Everyone who reads signals sees the raised hand, the one it is raised to too.
+    assert_eq!(signals(&out, b), vec![(a, Signal::high_five(b))]);
+    assert_eq!(signals(&out, c), vec![(a, Signal::high_five(b))]);
+    assert!(signals(&out, a).is_empty());
+    assert_eq!(signals(&out, b)[0].1.high_five_of(), Some(b));
+    // The other raises one back: a high-five on every screen.
+    let out = s.receive(b, ClientMsg::Signal(Signal::high_five(a)));
+    assert_eq!(signals(&out, a), vec![(b, Signal::high_five(a))]);
+}
+
+#[test]
+fn malformed_high_fives_go_nowhere() {
+    let mut s = server();
+    let (a, _) = s.join(hello(&client_version())).unwrap();
+    let (b, _) = s.join(hello(&client_version())).unwrap();
+    let five = |text: &str| Signal { kind: Signal::HIGH_FIVE.into(), text: text.into() };
+    // Not a client id, nobody in the session, or yourself.
+    for junk in [five(""), five("-1"), five("+2"), five("2 "), five("x"), five("99999999999"), five("77"), Signal::high_five(a)] {
+        assert!(s.receive(a, ClientMsg::Signal(junk.clone())).is_empty(), "{junk:?}");
+    }
+    // Someone who left can't be high-fived.
+    let (c, _) = s.join(hello(&client_version())).unwrap();
+    s.leave(c);
+    assert!(s.receive(a, ClientMsg::Signal(Signal::high_five(c))).is_empty());
+    // Malformed ones didn't count against the rate limit.
+    assert_eq!(signals(&s.receive(a, ClientMsg::Signal(Signal::high_five(b))), b).len(), 1);
+}
+
+#[test]
+fn high_fives_too_frequent_are_dropped() {
+    let mut s = server();
+    let (a, _) = s.join(hello(&client_version())).unwrap();
+    let (b, _) = s.join(hello(&client_version())).unwrap();
+    assert_eq!(signals(&s.receive(a, ClientMsg::Signal(Signal::high_five(b))), b).len(), 1);
+    // Right away again: dropped, without closing anything; the other person isn't held back.
+    assert!(s.receive(a, ClientMsg::Signal(Signal::high_five(b))).is_empty());
+    assert_eq!(signals(&s.receive(b, ClientMsg::Signal(Signal::high_five(a))), a).len(), 1);
+    // Other signals still pass.
+    assert_eq!(signals(&s.receive(a, ClientMsg::Signal(Signal::chat("hi"))), b).len(), 1);
+    // The gap, measured on the server's clock.
+    let gap = std::time::Duration::from_millis(Signal::HIGH_FIVE_GAP_MS);
+    let t0 = std::time::Instant::now() + gap * 10;
+    assert!(s.high_five_ok(a, b, t0));
+    assert!(!s.high_five_ok(a, b, t0 + gap / 2));
+    assert!(!s.high_five_ok(a, b, t0 + gap - std::time::Duration::from_millis(1)));
+    assert!(s.high_five_ok(a, b, t0 + gap));
+    // Leaving forgets it: a client id coming back isn't held to it.
+    s.leave(a);
+    let (a2, _) = s.join(hello(&client_version())).unwrap();
+    assert_eq!(signals(&s.receive(a2, ClientMsg::Signal(Signal::high_five(b))), b).len(), 1);
 }
 
 #[test]
@@ -130,6 +189,9 @@ fn signals_never_reach_the_document_or_the_log() {
     let before = s.state().unwrap();
     s.receive(a, ClientMsg::Signal(Signal::chat("hello")));
     s.receive(a, ClientMsg::Signal(Signal::spotlight(true)));
+    let (b, _) = s.join(hello(&client_version())).unwrap();
+    s.take_journal();
+    s.receive(a, ClientMsg::Signal(Signal::high_five(b)));
     assert_eq!(s.seq(), seq);
     let after = s.state().unwrap();
     assert_eq!(after.snapshot, before.snapshot);
