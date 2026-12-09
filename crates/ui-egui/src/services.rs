@@ -146,6 +146,21 @@ pub trait Services {
     /// Ask for them (the browser asks the person): they join the font list by name, each read when
     /// text uses it.
     fn ask_for_local_fonts(&mut self) {}
+    /// The platform can play sound (the board timer's music). False: the timer stays silent and
+    /// its music settings say so.
+    fn sound(&self) -> bool {
+        false
+    }
+    /// Play `pcm` (one channel of samples from -1 to 1, `rate` a second) over and over from its
+    /// start at `volume` (0–1), in place of any loop playing. False when nothing plays (no sound
+    /// output on this computer, or it couldn't be opened).
+    fn loop_play(&mut self, _pcm: Arc<[f32]>, _rate: u32, _volume: f32) -> bool {
+        false
+    }
+    /// The loop playing goes on at `volume` (0–1).
+    fn loop_volume(&mut self, _volume: f32) {}
+    /// Silence the loop playing, if any.
+    fn loop_stop(&mut self) {}
 }
 
 /// How handing a document's own file over went ([`Services::deliver_document`]).

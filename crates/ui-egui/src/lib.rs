@@ -96,6 +96,8 @@ mod scrollbar_tests;
 mod stamp_wheel_tests;
 #[cfg(test)]
 mod theme_startup_tests;
+#[cfg(test)]
+mod timer_music_tests;
 
 #[cfg(test)]
 mod a11y_tests;
@@ -583,6 +585,7 @@ mod open;
 mod selection_cache;
 mod services;
 mod state;
+pub mod timer_music;
 
 pub(crate) use clock::repaint_in;
 pub use clock::{AUTO_SAVE_SECS, AUTOSAVE_SECS, FrameClock, ToastClock};
@@ -1108,6 +1111,8 @@ pub struct FigApp {
     /// Windows a control request waits for: the window's pass count when the wait began and the
     /// app-clock time it began, to tell a window that stopped drawing ([`control::background`]).
     control_waits: std::collections::BTreeMap<u64, (u64, f64)>,
+    /// The music that plays while a board's timer runs (one loop for the whole app).
+    pub(crate) timer_music: timer_music::TimerMusicUi,
     /// Input events from the control channel (`ui.input`) for the next frame's raw input.
     pub control_input: Vec<egui::Event>,
     /// Frames drawn and what asked for them (`ui.inspect`).

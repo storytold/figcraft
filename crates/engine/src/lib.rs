@@ -47,6 +47,7 @@ pub use boards::board;
 pub use boards::board_grid;
 pub use boards::board_table;
 pub use boards::board_templates;
+pub use boards::timer_music;
 pub use canvas::al_keys;
 pub use canvas::arc_handles;
 pub use canvas::booleans;
@@ -308,6 +309,8 @@ mod board_tables_tests;
 mod board_tape_tests;
 #[cfg(test)]
 mod board_tests;
+#[cfg(test)]
+mod board_timer_music_tests;
 #[cfg(test)]
 mod board_tools_tests;
 #[cfg(test)]

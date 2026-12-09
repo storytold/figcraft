@@ -46,6 +46,7 @@ impl FigApp {
             #[cfg(not(target_arch = "wasm32"))]
             chat: crate::chat::Chat::default(),
             control_waits: Default::default(),
+            timer_music: Default::default(),
             control_input: Vec::new(),
             frame_stats: frame_stats::FrameStats::default(),
             windows: windows::Windows::default(),
@@ -200,6 +201,8 @@ impl FigApp {
             windows::repaint_others(self, &ctx);
         }
         windows::show(self, &ctx);
+        // After every window drew: the music follows the timers as they stand now.
+        crate::timer_music::sync(self, &ctx);
         crate::restore::keep(self, &ctx);
         // The injected batch was applied by the frame that took it. A discarded sizing pass keeps
         // its acknowledgement for the presented pass but never replays the input (its side effects

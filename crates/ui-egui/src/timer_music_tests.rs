@@ -1,0 +1,101 @@
+//! Timer music in the app: what the sound output is asked to do as a board's timer starts,
+//! pauses and stops, with music muted, and where there is no sound output; and the loops it plays.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use figcraft_engine::timer_music::Track;
+use serde_json::json;
+
+use crate::Services;
+use crate::board_ui_tests::board;
+use crate::timer_music::{RATE, make};
+
+/// A sound output that keeps what it was asked ("play", "volume", "stop"), or refuses to play.
+struct Speaker {
+    log: Rc<RefCell<Vec<&'static str>>>,
+    works: bool,
+}
+
+impl Services for Speaker {
+    fn sound(&self) -> bool {
+        true
+    }
+    fn loop_play(&mut self, pcm: Arc<[f32]>, _rate: u32, _volume: f32) -> bool {
+        assert!(!pcm.is_empty());
+        self.log.borrow_mut().push("play");
+        self.works
+    }
+    fn loop_volume(&mut self, _volume: f32) {
+        self.log.borrow_mut().push("volume");
+    }
+    fn loop_stop(&mut self) {
+        self.log.borrow_mut().push("stop");
+    }
+}
+
+fn with_speaker(works: bool) -> (crate::layers_drag_tests::Ui, Rc<RefCell<Vec<&'static str>>>) {
+    let mut u = board();
+    let log = Rc::new(RefCell::new(Vec::new()));
+    u.app.services = Box::new(Speaker { log: log.clone(), works });
+    (u, log)
+}
+
+#[test]
+fn the_music_starts_and_stops_with_the_timer() {
+    let (mut u, log) = with_speaker(true);
+    u.frame(vec![]);
+    assert!(log.borrow().is_empty(), "no timer, no music");
+    u.app.run("board.timer", json!({"action": "start", "minutes": 5}));
+    u.frame(vec![]);
+    u.frame(vec![]);
+    assert_eq!(*log.borrow(), ["play"], "played once, not every frame");
+    u.app.run("board.timer", json!({"action": "add"}));
+    u.app.run("board.timerMusic", json!({"volume": 0.2}));
+    u.frame(vec![]);
+    assert_eq!(*log.borrow(), ["play", "volume"], "a minute more goes on with the music");
+    u.app.run("board.timer", json!({"action": "pause"}));
+    u.frame(vec![]);
+    u.app.run("board.timer", json!({"action": "resume"}));
+    u.frame(vec![]);
+    u.app.run("board.timer", json!({"action": "stop"}));
+    u.frame(vec![]);
+    assert_eq!(*log.borrow(), ["play", "volume", "stop", "play", "stop"]);
+}
+
+#[test]
+fn muted_or_without_sound_output_nothing_plays() {
+    let (mut u, log) = with_speaker(true);
+    u.app.run("board.timerMusic", json!({"muted": true}));
+    u.app.run("board.timer", json!({"action": "start"}));
+    u.frame(vec![]);
+    assert!(log.borrow().is_empty(), "muted");
+    u.app.run("board.timerMusic", json!({"muted": false}));
+    u.frame(vec![]);
+    assert_eq!(*log.borrow(), ["play"], "unmuted while it runs: it starts");
+
+    // The output refuses: asked once, and the popover can say there is no sound.
+    let (mut u, log) = with_speaker(false);
+    u.app.run("board.timer", json!({"action": "start"}));
+    u.frame(vec![]);
+    u.frame(vec![]);
+    assert_eq!(*log.borrow(), ["play"]);
+    assert!(u.app.timer_music.is_silent());
+    u.app.run("board.timer", json!({"action": "stop"}));
+    u.frame(vec![]);
+    assert_eq!(*log.borrow(), ["play"], "nothing played, nothing to stop");
+}
+
+#[test]
+fn each_loop_is_heard_and_its_own() {
+    let loops: Vec<Vec<f32>> = Track::ALL.iter().map(|t| make(*t, RATE)).collect();
+    for (pcm, track) in loops.iter().zip(Track::ALL) {
+        let peak = pcm.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(peak > 0.1 && peak <= 1.0, "{track:?}: audible, never clipped");
+        assert!(pcm.len() > RATE as usize * 4, "{track:?}: long enough not to tire at once");
+    }
+    assert!(loops[0] != loops[1] && loops[1] != loops[2] && loops[0] != loops[2]);
+    // The same loop every time it is made.
+    assert!(make(Track::Upbeat, RATE) == loops[2]);
+}

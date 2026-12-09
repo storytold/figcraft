@@ -245,6 +245,10 @@ icons! {
     Timer,
     Pause,
     Vote,
+    /// The timer's music: a speaker with two sound waves, and the same speaker crossed out
+    /// (muted).
+    Sound,
+    SoundOff,
     /// A measurement: a dimension line with arrowheads between two end ticks.
     Measure,
     /// The Annotation tool: a note with two lines of text, its leader running down to the dot

@@ -102,6 +102,8 @@ fn timer_part(app: &mut FigApp, ui: &mut Ui, timer: Option<BoardTimer>, now: u64
     let (r, _) = ui.allocate_exact_size(vec2(w + 2.0, CELL), egui::Sense::hover());
     ui.painter().text(r.left_center(), Align2::LEFT_CENTER, text, semibold(13.0), color);
     ui.add_space(2.0);
+    // Your own music, whoever runs the timer.
+    crate::timer_music::button(app, ui, CELL);
     if !editable {
         return;
     }
@@ -120,7 +122,7 @@ fn timer_part(app: &mut FigApp, ui: &mut Ui, timer: Option<BoardTimer>, now: u64
     }
 }
 
-/// The timer button's popover: presets and a custom length.
+/// The timer button's popover: presets and a custom length, and your music while it runs.
 fn timer_popup(app: &mut FigApp, anchor: &egui::Response) {
     crate::right::menu_popup(anchor).width(300.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 8.0);
@@ -145,6 +147,8 @@ fn timer_popup(app: &mut FigApp, anchor: &egui::Response) {
                 start = Some(minutes);
             }
         });
+        ui.separator();
+        crate::timer_music::settings(app, ui);
         if let Some(minutes) = start {
             app.run("board.timer", json!({"action": "start", "minutes": minutes}));
             ui.close();

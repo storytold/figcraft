@@ -11,6 +11,8 @@ const LOADING_ID: &str = "figcraft_loading";
 const STOPPED_ID: &str = "figcraft_stopped";
 /// The local storage key your name is kept under ([`crate::kept`]).
 const NAME_KEY: &str = "figcraft.userName";
+/// The local storage key the board timer's music settings are kept under ([`crate::kept`]).
+const MUSIC_KEY: &str = "figcraft.timerMusic";
 /// The local storage key the recovery copies are kept under ([`crate::recovery`]): a JSON list of
 /// base64 `.figcraft` files.
 const RECOVERY_KEY: &str = "figcraft.recovery";
@@ -93,6 +95,7 @@ pub fn start() {
                         session.prefs.publish_server = server;
                     }
                     crate::kept::restore_name(&mut session, local_storage().and_then(|s| s.get_item(NAME_KEY).ok().flatten()));
+                    crate::kept::restore_timer_music(&mut session, local_storage().and_then(|s| s.get_item(MUSIC_KEY).ok().flatten()));
                     // A page that only presents leaves the files the last page kept for the editor, and so
                     // does a host's page: the host keeps its files, and the copies are the origin's.
                     let recovered = crate::recovery::reopen(&mut session, app_bridge.is_none() && present.is_none(), take_unsaved);
@@ -100,7 +103,10 @@ pub fn start() {
                     // whatever arrives on the socket wakes the page for a frame.
                     let ctx = cc.egui_ctx.clone();
                     session.live.install(Box::new(figcraft_collab_net::NetLink::new(std::sync::Arc::new(move || ctx.request_repaint()))));
-                    let mut fig = FigApp::new(session, Box::new(WebServices { reduce_motion, ctx: cc.egui_ctx.clone(), host: app_bridge.clone() }));
+                    let mut fig = FigApp::new(
+                        session,
+                        Box::new(WebServices { reduce_motion, ctx: cc.egui_ctx.clone(), host: app_bridge.clone(), sound: Default::default() }),
+                    );
                     fig.note_recovered(recovered);
                     // A workspace opens on its files: Home ▸ Online lists the team's.
                     if workspace.is_some() {
@@ -343,6 +349,8 @@ struct WebServices {
     ctx: egui::Context,
     /// The host bridge in host mode: files are handed over instead of downloaded ([`crate::host`]).
     host: Option<crate::host::Bridge>,
+    /// The board timer's music ([`crate::sound`]).
+    sound: crate::sound::WebSound,
 }
 
 impl Services for WebServices {
@@ -425,11 +433,28 @@ impl Services for WebServices {
     fn reduce_motion(&self) -> bool {
         self.reduce_motion.as_ref().is_some_and(web_sys::MediaQueryList::matches)
     }
-    /// Only your name is kept ([`crate::kept`]): the rest starts afresh with each page.
+    /// Only your name and timer music are kept ([`crate::kept`]): the rest starts afresh with each
+    /// page.
     fn save_prefs(&mut self, prefs: &figcraft_engine::Prefs) {
         if let Some(Err(e)) = local_storage().map(|s| s.set_item(NAME_KEY, &prefs.user_name)) {
             log::warn!("couldn't keep your name: {e:?}");
         }
+        if let Some(Err(e)) = local_storage().map(|s| s.set_item(MUSIC_KEY, &crate::kept::timer_music(&prefs.timer_music))) {
+            log::warn!("couldn't keep the timer music: {e:?}");
+        }
+    }
+    /// Web Audio, where the browser has it.
+    fn sound(&self) -> bool {
+        self.sound.available()
+    }
+    fn loop_play(&mut self, pcm: std::sync::Arc<[f32]>, rate: u32, volume: f32) -> bool {
+        self.sound.play(&pcm, rate, volume)
+    }
+    fn loop_volume(&mut self, volume: f32) {
+        self.sound.set_volume(volume);
+    }
+    fn loop_stop(&mut self) {
+        self.sound.stop();
     }
     /// The browser's language (`navigator.language`).
     fn system_language(&self) -> Option<String> {
