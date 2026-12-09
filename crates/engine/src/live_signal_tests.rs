@@ -198,14 +198,18 @@ fn high_fives_need_a_session_whose_host_reads_them() {
 }
 
 #[test]
-fn a_hand_raised_back_is_a_high_five() {
+fn a_hand_raised_back_is_a_high_five_when_the_host_says_so() {
     let (mut s, script) = joined(true);
     let r = s.execute("collab.highFive", &json!({"peer": 1})).unwrap();
-    assert_eq!((r["peer"].clone(), r["name"].clone(), r["clapped"].clone()), (json!(1), json!("Hana"), json!(false)));
+    assert_eq!((r["peer"].clone(), r["name"].clone(), r["answers"].clone()), (json!(1), json!("Hana"), json!(false)));
     assert_eq!(sent(&script), vec![Signal::high_five(1)]);
     assert_eq!(s.live_summary()["highFive"], json!({"to": 1, "clapped": false}));
-    // Hana raises hers back: both hands play the high-five.
-    push(&script, vec![Event::Signal(1, Signal::high_five(2))]);
+    // The host passes yours back still waiting: nothing changes.
+    push(&script, vec![Event::Signal(2, Signal::high_five(1))]);
+    s.live_poll();
+    assert_eq!(s.live_summary()["highFive"], json!({"to": 1, "clapped": false}));
+    // Hana raises hers back and the host says it met yours: both hands play the high-five.
+    push(&script, vec![Event::Signal(1, Signal::high_five_clap(2))]);
     s.live_poll();
     let summary = s.live_summary();
     assert_eq!(summary["highFive"], json!({"to": 1, "clapped": true}));
@@ -215,11 +219,26 @@ fn a_hand_raised_back_is_a_high_five() {
     push(&script, vec![Event::Signal(3, Signal::high_five(1))]);
     s.live_poll();
     assert_eq!(s.live_summary()["peers"][1]["highFive"], json!({"to": 1, "clapped": false}));
-    // Answering a hand raised to you, the command says it was a high-five.
+    // Answering a hand raised to you: the command says it answers one; the high-five plays when
+    // the host passes yours back as met.
     let (mut s, script) = joined(true);
     push(&script, vec![Event::Signal(3, Signal::high_five(2))]);
     s.live_poll();
-    assert_eq!(s.execute("collab.highFive", &json!({"peer": 3})).unwrap()["clapped"], true);
+    assert_eq!(s.execute("collab.highFive", &json!({"peer": 3})).unwrap()["answers"], true);
+    assert_eq!(s.live_summary()["highFive"], json!({"to": 3, "clapped": false}), "not before the host says so");
+    push(&script, vec![Event::Signal(2, Signal::high_five_clap(3))]);
+    s.live_poll();
+    let summary = s.live_summary();
+    assert_eq!(summary["highFive"], json!({"to": 3, "clapped": true}));
+    assert_eq!(summary["peers"][1]["highFive"], json!({"to": 2, "clapped": true}));
+    // The host said no (it came too late on its clock): yours waits alone, whatever this app saw.
+    let (mut s, script) = joined(true);
+    push(&script, vec![Event::Signal(3, Signal::high_five(2))]);
+    s.live_poll();
+    s.execute("collab.highFive", &json!({"peer": 3})).unwrap();
+    push(&script, vec![Event::Signal(2, Signal::high_five(3))]);
+    s.live_poll();
+    assert_eq!(s.live_summary()["highFive"], json!({"to": 3, "clapped": false}));
 }
 
 #[test]
@@ -273,30 +292,53 @@ fn others_high_fives_are_checked_again() {
     assert_eq!(s.live().hands.showing(Instant::now()).count(), 0);
 }
 
-#[test]
-fn hands_arriving_together_end_as_everyone_sees_them() {
-    // Hana raised a hand to Ada, then a second later one to you; Ada raised hers back to Hana in
-    // between. Delivered late, all at once, here: the high-five with Ada still happened, and
-    // Hana's hand to you is up, as on every other screen.
+/// Hands as (who, to whom and whether it is a high-five).
+type Shown = Vec<(u32, Option<(u32, bool)>)>;
+
+/// The hands `s` shows, for Hana (1) and Ada (3).
+fn hands_of(s: &Session) -> Shown {
+    [1, 3].into_iter().map(|who| (who, s.live().hands.get(who, Instant::now()).map(|h| (h.to, h.clap.is_some())))).collect()
+}
+
+/// `events` delivered all in one poll, and one poll each: what each shows.
+fn both_ways(events: &[Event]) -> (Shown, Shown) {
     let (mut s, script) = joined(true);
-    let now = Instant::now;
-    push(&script, vec![Event::Signal(1, Signal::high_five(3)), Event::Signal(3, Signal::high_five(1)), Event::Signal(1, Signal::high_five(2))]);
+    push(&script, events.to_vec());
     s.live_poll();
-    assert!(s.live().hands.get(3, now()).is_some_and(|h| h.to == 1 && h.clap.is_some()), "Ada's high-five with Hana");
-    assert!(s.live().hands.get(1, now()).is_some_and(|h| h.to == 2 && h.clap.is_none()), "Hana's later hand, to you");
-    // You raise yours back: the high-five with Hana, at once.
-    assert_eq!(s.execute("collab.highFive", &json!({"peer": 1})).unwrap()["clapped"], true);
-    // The same two hands from Hana arriving one poll apart end the same way.
     let (mut t, script) = joined(true);
-    for e in [Event::Signal(1, Signal::high_five(3)), Event::Signal(3, Signal::high_five(1)), Event::Signal(1, Signal::high_five(2))] {
-        push(&script, vec![e]);
+    for e in events {
+        push(&script, vec![e.clone()]);
         t.live_poll();
     }
-    for who in [1, 3] {
-        let (a, b) = (s.live().hands.get(who, now()).map(|h| h.to), t.live().hands.get(who, now()).map(|h| h.to));
-        assert_eq!(a, b, "client {who}'s hand");
-    }
-    assert_eq!(t.execute("collab.highFive", &json!({"peer": 1})).unwrap()["clapped"], true);
+    (hands_of(&s), hands_of(&t))
+}
+
+#[test]
+fn hands_arriving_together_end_as_everyone_sees_them() {
+    // Hana raised a hand to Ada, Ada raised hers back within the wait (the host says they met),
+    // then Hana raised one to you. Delivered all at once or one at a time: the same hands, as on
+    // every other screen.
+    let met = [Event::Signal(1, Signal::high_five(3)), Event::Signal(3, Signal::high_five_clap(1)), Event::Signal(1, Signal::high_five(2))];
+    let (together, apart) = both_ways(&met);
+    assert_eq!(together, apart);
+    assert_eq!(together, vec![(1, Some((2, false))), (3, Some((1, true)))], "Ada's high-five with Hana, then Hana's hand to you");
+}
+
+#[test]
+fn hands_raised_back_too_late_never_meet_however_they_arrive() {
+    // Ada raised hers back five seconds after Hana's, on the host's clock: the host passed it on
+    // as not met. Held back and delivered together here (within the wait on this app's clock),
+    // it still isn't a high-five; delivered promptly, it isn't either.
+    let late = [Event::Signal(1, Signal::high_five(3)), Event::Signal(3, Signal::high_five(1))];
+    let (together, apart) = both_ways(&late);
+    assert_eq!(together, apart);
+    assert_eq!(together, vec![(1, Some((3, false))), (3, Some((1, false)))]);
+    // In time, on the host's clock, but delivered late here, after Hana's hand would have faded:
+    // the high-five plays, as everywhere else.
+    let (mut s, script) = joined(true);
+    push(&script, vec![Event::Signal(3, Signal::high_five_clap(1))]);
+    s.live_poll();
+    assert_eq!(hands_of(&s), vec![(1, Some((3, true))), (3, Some((1, true)))]);
 }
 
 #[test]

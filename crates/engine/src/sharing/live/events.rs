@@ -311,9 +311,11 @@ impl Session {
             (Signal::CHAT, Some(_)) => {
                 live.chats.insert(peer, sig.text);
             }
-            (Signal::HIGH_FIVE, Some(_)) => {
-                if let Some(to) = sig.high_five_of() {
-                    Session::live_hand_in(live, peer, to);
+            // Someone's hand, or yours passed back with the host's verdict (`live_hand_in` checks
+            // who).
+            (Signal::HIGH_FIVE, _) => {
+                if let Some((to, met)) = sig.high_five_of() {
+                    Session::live_hand_in(live, peer, to, met);
                 }
             }
             (Signal::EMOTE, Some(name)) => {

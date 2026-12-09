@@ -2373,10 +2373,12 @@ only: a host stops hosting it, a guest leaves it.
   spotlight goes on; they can follow again). Someone else's spotlight takes over yours. Returns
   `{spotlighting}`. Both commands need a live session whose host is this version or newer (`signals`
   in `collab.peers`); otherwise they say why.
-- `collab.highFive {peer}` → `{peer, name, clapped}` raises your hand at your cursor to `peer`
-  (a client id from `collab.peers`), for everyone in the session to see. When their hand is up
-  for you (raised within the last 4 seconds), both cursors play a high-five and `clapped` is
-  true; otherwise your hand waits 4 seconds for theirs, then fades. At most one a second (sooner
+- `collab.highFive {peer}` → `{peer, name, answers}` raises your hand at your cursor to `peer`
+  (a client id from `collab.peers`), for everyone in the session to see. `answers` is true when
+  their hand is up for you here, so yours answers it. The host decides, on its own clock,
+  whether the two hands met within 4 seconds and tells everyone, you included, a moment later:
+  then both cursors play a high-five (`clapped` on both hands in `collab.peers`). Otherwise your
+  hand waits 4 seconds for theirs, then fades. At most one a second (sooner
   is refused, and the host drops it too); never in the file or the undo history. `collab.peers`
   gives each hand that is up as `highFive: {to, clapped}` (yours at the top level, others' on
   each peer). It needs a live session whose host takes high-fives (`highFives` in

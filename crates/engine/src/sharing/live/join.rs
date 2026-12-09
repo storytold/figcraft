@@ -322,7 +322,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "collab.highFive",
             "High-five",
-            "{peer (a client id from `collab.peers`)} → {peer, name, clapped}: raises your hand at your cursor to them, for everyone in the session to see; when theirs is up for you (raised within the last 4 s) both cursors play a high-five (`clapped`), otherwise yours waits 4 s for theirs, then fades. At most one a second; never in the file or the undo history. Needs a live session whose host takes high-fives (`highFives` in `collab.peers`)",
+            "{peer (a client id from `collab.peers`)} → {peer, name, answers}: raises your hand at your cursor to them, for everyone in the session to see; `answers`: theirs is up for you here, so yours answers it. The host decides on its clock whether the two met within 4 s and tells everyone: then both cursors play a high-five (`highFive.clapped` in `collab.peers`); otherwise yours waits 4 s for theirs, then fades. At most one a second; never in the file or the undo history. Needs a live session whose host takes high-fives (`highFives` in `collab.peers`)",
             false,
             super::high_five::high_five_cmd
         ),

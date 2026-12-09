@@ -171,9 +171,10 @@ pub struct Server {
     design_review: BTreeSet<u32>,
     /// Who spotlights now (a newcomer is told).
     spotlight: Option<u32>,
-    /// When each connected client last raised a hand that was passed on (high-fives are rate
-    /// limited per sender, on top of the transport's signal limit).
-    high_fives: BTreeMap<u32, Instant>,
+    /// The hand each connected client last raised that was passed on: high-fives are rate limited
+    /// per sender (on top of the transport's signal limit), and matched with the one raised back on
+    /// this clock.
+    high_fives: BTreeMap<u32, RaisedHand>,
     /// The connected clients that read high-fives (they announced [`crate::message::HIGH_FIVES`] with signals).
     high_five_capable: BTreeSet<u32>,
     /// Saved history this server restored or replayed left image entries out (or may give a
@@ -183,6 +184,17 @@ pub struct Server {
     /// Cached compressed [`CatchUp::DeltaSnapshot`] for `self.seq`, so repeated joins of large
     /// files pay ~0 ms server CPU while no edit has arrived (#1819).
     delta_cache: Option<(u64, Vec<u8>)>,
+}
+
+/// A hand a client raised, as the server passed it on.
+#[derive(Clone, Copy, Debug)]
+struct RaisedHand {
+    /// Who it was raised to.
+    to: u32,
+    /// When, on the server's clock.
+    at: Instant,
+    /// It met the other's hand: the high-five (it can't make another).
+    met: bool,
 }
 
 impl std::fmt::Debug for Server {
@@ -647,17 +659,22 @@ impl Server {
         }
     }
 
-    /// Client `from` may raise a hand to client `to` at `now`: `from` announced it reads
-    /// high-fives, `to` is someone else in the session and `from`'s last high-five passed on is at
-    /// least [`Signal::HIGH_FIVE_GAP_MS`] old. Noted as `from`'s latest when it may.
-    pub(crate) fn high_five_ok(&mut self, from: u32, to: u32, now: Instant) -> bool {
+    /// Client `from` raises a hand to client `to` at `now` (the server's clock). `None` when it may
+    /// not: `from` didn't announce it reads high-fives, `to` isn't someone else in the session, or
+    /// `from`'s last hand passed on is less than [`Signal::HIGH_FIVE_GAP_MS`] old. Otherwise noted
+    /// as `from`'s latest hand, and whether it is the high-five: `to`'s latest hand was raised to
+    /// `from` less than [`Signal::HIGH_FIVE_WAIT_MS`] ago and hasn't met one yet (both have then).
+    pub(crate) fn high_five_ok(&mut self, from: u32, to: u32, now: Instant) -> Option<bool> {
         let gap = Duration::from_millis(Signal::HIGH_FIVE_GAP_MS);
-        let too_soon = self.high_fives.get(&from).is_some_and(|at| now.saturating_duration_since(*at) < gap);
+        let too_soon = self.high_fives.get(&from).is_some_and(|h| now.saturating_duration_since(h.at) < gap);
         if !self.high_five_capable.contains(&from) || to == from || !self.peers.contains_key(&to) || too_soon {
-            return false;
+            return None;
         }
-        self.high_fives.insert(from, now);
-        true
+        let wait = Duration::from_millis(Signal::HIGH_FIVE_WAIT_MS);
+        let theirs = self.high_fives.get_mut(&to).filter(|h| h.to == from && !h.met && now.saturating_duration_since(h.at) < wait);
+        let met = theirs.map(|h| h.met = true).is_some();
+        self.high_fives.insert(from, RaisedHand { to, at: now, met });
+        Some(met)
     }
 
     /// A message from client `from` (which has joined).
@@ -710,10 +727,14 @@ impl Server {
                 if sig.kind == Signal::NAME {
                     return self.rename(from, sig.text);
                 }
-                if let Some(to) = sig.high_five_of()
-                    && !self.high_five_ok(from, to, Instant::now())
-                {
-                    return Vec::new();
+                // A high-five goes on with the server's verdict (whatever the client claimed), to
+                // every client that reads them, its sender too: they all show what the server
+                // decided, whenever it reaches them.
+                if let Some((to, _)) = sig.high_five_of() {
+                    let Some(clap) = self.high_five_ok(from, to, Instant::now()) else { return Vec::new() };
+                    let sig = if clap { Signal::high_five_clap(to) } else { Signal::high_five(to) };
+                    let to = self.high_five_capable.iter();
+                    return to.map(|id| Outgoing::To(*id, ServerMsg::Signal { client_id: from, signal: sig.clone() })).collect();
                 }
                 if sig.kind == Signal::SPOTLIGHT {
                     if sig.on() {
@@ -722,9 +743,7 @@ impl Server {
                         self.spotlight = None;
                     }
                 }
-                // High-fives only to the clients that read them; the rest to every signal reader.
-                let readers = if sig.kind == Signal::HIGH_FIVE { &self.high_five_capable } else { &self.signals };
-                let to = readers.iter().filter(|id| **id != from);
+                let to = self.signals.iter().filter(|id| **id != from);
                 to.map(|id| Outgoing::To(*id, ServerMsg::Signal { client_id: from, signal: sig.clone() })).collect()
             }
             ClientMsg::Ack { seq } => {

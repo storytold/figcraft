@@ -113,14 +113,52 @@ fn a_high_five_to_someone_in_the_session_is_passed_on() {
     let (b, _) = s.join(hello(&client_version())).unwrap();
     let (c, _) = s.join(hello(&client_version())).unwrap();
     let out = s.receive(a, ClientMsg::Signal(Signal { kind: "highFive".into(), text: b.to_string() }));
-    // Everyone who reads signals sees the raised hand, the one it is raised to too.
-    assert_eq!(signals(&out, b), vec![(a, Signal::high_five(b))]);
-    assert_eq!(signals(&out, c), vec![(a, Signal::high_five(b))]);
-    assert!(signals(&out, a).is_empty());
-    assert_eq!(signals(&out, b)[0].1.high_five_of(), Some(b));
-    // The other raises one back: a high-five on every screen.
+    // Everyone who reads high-fives sees the raised hand, the one it is raised to and its sender
+    // too (the sender shows the server's verdict like everyone else).
+    for to in [a, b, c] {
+        assert_eq!(signals(&out, to), vec![(a, Signal::high_five(b))], "client {to}");
+    }
+    assert_eq!(signals(&out, b)[0].1.high_five_of(), Some((b, false)));
+    // The other raises one back in time: the server says it is the high-five, to everyone.
     let out = s.receive(b, ClientMsg::Signal(Signal::high_five(a)));
-    assert_eq!(signals(&out, a), vec![(b, Signal::high_five(a))]);
+    for to in [a, b, c] {
+        assert_eq!(signals(&out, to), vec![(b, Signal::high_five_clap(a))], "client {to}");
+    }
+    assert_eq!(Signal::high_five_clap(a).high_five_of(), Some((a, true)));
+}
+
+#[test]
+fn the_server_decides_whether_hands_meet_in_time() {
+    let mut s = server();
+    let (a, _) = s.join(hello(&client_version())).unwrap();
+    let (b, _) = s.join(hello(&client_version())).unwrap();
+    let (c, _) = s.join(hello(&client_version())).unwrap();
+    let ms = std::time::Duration::from_millis;
+    let wait = ms(Signal::HIGH_FIVE_WAIT_MS);
+    let t0 = std::time::Instant::now() + wait * 10;
+    // Raised back within the wait, on the server's clock: met.
+    assert_eq!(s.high_five_ok(a, b, t0), Some(false));
+    assert_eq!(s.high_five_ok(b, a, t0 + wait - ms(1)), Some(true));
+    // A hand that met can't meet another: a's next hand to b waits.
+    assert_eq!(s.high_five_ok(a, b, t0 + wait), Some(false));
+    // Raised back once the wait is over: not met, however the two reach the clients.
+    assert_eq!(s.high_five_ok(c, a, t0 + wait * 3), Some(false));
+    assert_eq!(s.high_five_ok(a, c, t0 + wait * 4), Some(false));
+    // Raised back to someone else than who raised theirs: not met.
+    assert_eq!(s.high_five_ok(b, c, t0 + wait * 5), Some(false));
+    assert_eq!(s.high_five_ok(c, a, t0 + wait * 5 + ms(500)), Some(false));
+    // On a session running on the real clock:
+    let mut s = server();
+    let (a, _) = s.join(hello(&client_version())).unwrap();
+    let (b, _) = s.join(hello(&client_version())).unwrap();
+    // A client can't claim the high-five itself: the server writes its own verdict.
+    let out = s.receive(a, ClientMsg::Signal(Signal::high_five_clap(b)));
+    assert_eq!(signals(&out, b), vec![(a, Signal::high_five(b))]);
+    // After someone leaves, a newcomer and someone already there still meet on the server's clock.
+    s.leave(a);
+    let (d, _) = s.join(hello(&client_version())).unwrap();
+    assert_eq!(signals(&s.receive(b, ClientMsg::Signal(Signal::high_five(d))), d), vec![(b, Signal::high_five(d))]);
+    assert_eq!(signals(&s.receive(d, ClientMsg::Signal(Signal::high_five(b))), b), vec![(d, Signal::high_five_clap(b))]);
 }
 
 #[test]
@@ -183,10 +221,10 @@ fn high_fives_too_frequent_are_dropped() {
     // The gap, measured on the server's clock.
     let gap = std::time::Duration::from_millis(Signal::HIGH_FIVE_GAP_MS);
     let t0 = std::time::Instant::now() + gap * 10;
-    assert!(s.high_five_ok(a, b, t0));
-    assert!(!s.high_five_ok(a, b, t0 + gap / 2));
-    assert!(!s.high_five_ok(a, b, t0 + gap - std::time::Duration::from_millis(1)));
-    assert!(s.high_five_ok(a, b, t0 + gap));
+    assert!(s.high_five_ok(a, b, t0).is_some());
+    assert!(s.high_five_ok(a, b, t0 + gap / 2).is_none());
+    assert!(s.high_five_ok(a, b, t0 + gap - std::time::Duration::from_millis(1)).is_none());
+    assert!(s.high_five_ok(a, b, t0 + gap).is_some());
     // Leaving forgets it: a client id coming back isn't held to it.
     s.leave(a);
     let (a2, _) = s.join(hello(&client_version())).unwrap();

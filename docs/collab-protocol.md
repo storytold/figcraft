@@ -304,7 +304,7 @@ Client → server:
 | `Admin {publish {name, snapshot} \| files \| links {file} \| createLink {file, access, label} \| revoke {file, link} \| remove {file}}` | A request on a managing connection; each gets one `Admin` reply, in order. |
 | `OpenLibrary {protocol, file, token, client_version}` | Instead of `Hello`: use a file's team library with one of the file's share links. |
 | `Library {fetch {have?, usage?} \| publish {archive} \| usage \| reportDetached {file, components} \| detached \| reportInserted {file, components} \| actions \| reportAssets {file, styles, variables} \| assets \| reportAssetActions {file, inserted, detached} \| assetActions}` | A request on a library connection; each gets one `Library` reply, in order. `usage` is `{file, components: [(id, instances)]}`; `reportDetached` gives the asking file's detached instances per component the same way (answered `noted`), `detached` asks for every file's. The last two are newer: a server from before them can't read them and refuses the request. |
-| `Signal {kind, text}` | Ephemeral presence, only after the server's `ready`: `chat` (the cursor chat message; empty: closed), `spotlight` (`"on"`, or empty: stopped), `highFive` (the client id, in decimal, of the person a hand is raised to; at most one a second per client; only from a client whose hello announced `high-fives`) or `name` (your new name: the server keeps it, cleaned like a hello's, and sends everyone, you too, your `PeerJoined`; never passed on as a signal). |
+| `Signal {kind, text}` | Ephemeral presence, only after the server's `ready`: `chat` (the cursor chat message; empty: closed), `spotlight` (`"on"`, or empty: stopped), `highFive` (the client id, in decimal, of the person a hand is raised to; at most one a second per client; only from a client whose hello announced `high-fives`; the server passes it on to every such client, its sender too, as `"<id>"` or, when it met the hand `<id>` raised to the sender within 4 s on the server's clock, `"<id> clap"`: the server's verdict, never the client's) or `name` (your new name: the server keeps it, cleaned like a hello's, and sends everyone, you too, your `PeerJoined`; never passed on as a signal). |
 | `OpenPlugins {protocol, key, client_version}` | Instead of `Hello`: use the server's plugin directory; `key` empty to browse, the server key to publish too. |
 | `OpenHosting {protocol, client_version, file, owner}` | Instead of `Hello`: ask about the server's hosting; publish without the key (`Admin publish`) when it is open to the public; with a file's id and owner token, manage that file (`Admin links \| createLink \| revoke \| rename \| remove` of it). Answered with `Hosting` or `Refused`. |
 | `Admin {rename {file, name} \| listing \| reports \| block {ip} \| unblock {ip} \| blocked}` | Later managing requests: rename a file on the server, the files with what the operator moderates by, the reports, blocking addresses (an IPv6 address: its /64). Owner tokens may only rename their file. |
@@ -532,7 +532,11 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   `highFive` signal naming their client id, which everyone in the session sees at your cursor.
   When they raise theirs back within 4 seconds, both hands play a short high-five (0.8 s: they
   lean toward each other with a burst around them), then fade over half a second; a hand nobody
-  answers fades after its 4 seconds. Reduced motion keeps the hands still, without the burst, and
+  answers fades after its 4 seconds. Whether two hands met in time is the host's to say, on its
+  clock: it passes each hand on to everyone who reads high-fives, the sender included, marked
+  `clap` when it met the other's. Apps play the high-five when that arrives and never match
+  hands on their own clock, so hands held back by the network and delivered together, or late,
+  show the same high-fives on every screen. Reduced motion keeps the hands still, without the burst, and
   makes them vanish without fading. A hand goes up at most once a second per person: the host
   drops the ones that come sooner, on its own clock, and each app keeps to it for its own hands
   (raising again sooner is refused before anything is sent). An app doesn't measure the gap again

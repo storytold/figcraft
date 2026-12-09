@@ -315,7 +315,8 @@ pub struct Signal {
     pub kind: String,
     /// Chat: the message (empty: closed). Spotlight: `"on"`, or empty when it stopped. Name: the
     /// new name. Emote: `"<kind> <page> <x> <y>"` (see [`Signal::emote`]). High-five: the client
-    /// id of the person the hand is raised to (see [`Signal::high_five`]).
+    /// id of the person the hand is raised to, from the server followed by ` clap` when it met
+    /// theirs in time (see [`Signal::high_five`], [`Signal::high_five_clap`]).
     pub text: String,
 }
 
@@ -338,6 +339,10 @@ impl Signal {
     /// the ones that come sooner (on its clock), and a client doesn't send its own sooner. A client
     /// takes the server's spacing of others' high-fives as it is: they may arrive together.
     pub const HIGH_FIVE_GAP_MS: u64 = 1000;
+    /// How long a raised hand waits for one raised back (milliseconds), on the server's clock: the
+    /// server alone decides whether two hands met in time ([`Signal::high_five_clap`]), so a client
+    /// that gets them late, or together, shows what everyone else does.
+    pub const HIGH_FIVE_WAIT_MS: u64 = 4000;
     /// Longest emote kind (ASCII letters; the client knows which kinds it draws).
     pub const MAX_EMOTE_KIND: usize = 16;
     /// Longest name shown to others (characters).
@@ -389,18 +394,38 @@ impl Signal {
         parts.next().is_none().then_some((kind, page, x, y))
     }
 
-    /// A hand raised to client `peer`.
+    /// A hand raised to client `peer` (what a client sends, and what the server passes on while
+    /// the hand waits for one raised back).
     pub fn high_five(peer: u32) -> Signal {
         Signal { kind: Signal::HIGH_FIVE.into(), text: peer.to_string() }
     }
 
-    /// The client a high-five is raised to; `None` for anything else, or a text that isn't a
-    /// client id (decimal digits only).
-    pub fn high_five_of(&self) -> Option<u32> {
-        if self.kind != Signal::HIGH_FIVE || self.text.is_empty() || !self.text.bytes().all(|b| b.is_ascii_digit()) {
+    /// From the server: a hand raised to client `peer` that met the hand `peer` had raised to its
+    /// sender within [`HIGH_FIVE_WAIT_MS`](Self::HIGH_FIVE_WAIT_MS) on the server's clock: the
+    /// high-five. Clients play it as the server says, whenever it arrives.
+    pub fn high_five_clap(peer: u32) -> Signal {
+        Signal { kind: Signal::HIGH_FIVE.into(), text: format!("{peer} {}", Signal::CLAP) }
+    }
+
+    /// What marks a high-five the server found met in time.
+    const CLAP: &str = "clap";
+
+    /// The client a high-five is raised to, and whether the server found it met (`"<id>"` or
+    /// `"<id> clap"`); `None` for anything else, or a text that isn't a client id (decimal digits
+    /// only), with nothing else than `clap` after it.
+    pub fn high_five_of(&self) -> Option<(u32, bool)> {
+        if self.kind != Signal::HIGH_FIVE {
             return None;
         }
-        self.text.parse().ok()
+        let (id, clap) = match self.text.split_once(' ') {
+            Some((id, Signal::CLAP)) => (id, true),
+            Some(_) => return None,
+            None => (self.text.as_str(), false),
+        };
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Some((id.parse().ok()?, clap))
     }
 
     /// A spotlight that is on.
@@ -426,7 +451,7 @@ impl Signal {
             Signal::SPOTLIGHT if self.text.is_empty() || self.on() => Some(self),
             Signal::READY if self.text.is_empty() || self.text == Signal::HIGH_FIVE => Some(self),
             Signal::EMOTE => self.emote_of().map(|(kind, page, x, y)| Signal::emote(kind, page, x, y)),
-            Signal::HIGH_FIVE => self.high_five_of().map(Signal::high_five),
+            Signal::HIGH_FIVE => self.high_five_of().map(|(peer, clap)| if clap { Signal::high_five_clap(peer) } else { Signal::high_five(peer) }),
             Signal::NAME => {
                 let name: String = self.text.trim().chars().filter(|c| !c.is_control()).take(Signal::MAX_NAME).collect();
                 let name = name.trim_end();

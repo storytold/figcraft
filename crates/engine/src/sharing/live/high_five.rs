@@ -1,7 +1,10 @@
 //! High-fives between cursors in a live session: waving your pointer quickly side to side next to
 //! someone's cursor raises a hand to them ([`Signal::HIGH_FIVE`]), which everyone sees at your
 //! cursor; when they raise theirs back within [`HIGH_FIVE_WAIT`] seconds both hands play the
-//! high-five, then fade. Hands are presence: never in the document, the log or the undo history.
+//! high-five, then fade. The host decides whether two hands met in time, on its clock, and tells
+//! everyone (the sender too) with the hand it passes on, so every app shows the same high-fives
+//! however late or bunched up the signals reach it. Hands are presence: never in the document,
+//! the log or the undo history.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -11,8 +14,10 @@ use web_time::{Duration, Instant};
 use super::{ClientMsg, EngineError, Result, Session, Signal, Status, presence_page};
 use crate::bad;
 
-/// How long a raised hand waits for one raised back (seconds) before it fades.
-pub const HIGH_FIVE_WAIT: f64 = 4.0;
+/// How long a raised hand waits for one raised back (seconds) before it fades: the host's window
+/// ([`Signal::HIGH_FIVE_WAIT_MS`]), which it alone measures to decide a high-five.
+#[allow(clippy::cast_precision_loss)]
+pub const HIGH_FIVE_WAIT: f64 = Signal::HIGH_FIVE_WAIT_MS as f64 / 1000.0;
 /// How long the high-five plays once both hands are up (seconds) before they fade.
 pub const HIGH_FIVE_CLAP: f64 = 0.8;
 /// How long a hand takes to fade out (seconds; reduced motion: it goes at once).
@@ -93,18 +98,30 @@ impl Hands {
         self.raised.get(&who).is_none_or(|at| now.saturating_duration_since(*at) >= Duration::from_millis(Signal::HIGH_FIVE_GAP_MS))
     }
 
-    /// `from` raised a hand to `to` at `now`; true when it meets a hand `to` raised to `from` that
-    /// is still waiting: the high-five, on both.
-    pub(crate) fn raise(&mut self, from: u32, to: u32, now: Instant) -> bool {
+    /// `from` raised a hand to `to` at `now`, waiting for one raised back. Whether two hands meet
+    /// isn't decided here: the host decides it on its clock ([`meet`](Self::meet)).
+    pub(crate) fn raise(&mut self, from: u32, to: u32, now: Instant) {
         self.by.retain(|_, h| h.stage(now).is_some());
-        let back = self.by.get_mut(&to).filter(|h| h.to == from && h.clap.is_none() && secs(now, h.at) < HIGH_FIVE_WAIT);
-        let clap = back.map(|h| {
-            h.clap = Some(now);
-            now
-        });
-        self.by.insert(from, Hand { to, at: now, clap });
+        self.by.insert(from, Hand { to, at: now, clap: None });
         self.raised.insert(from, now);
-        clap.is_some()
+    }
+
+    /// The host says `from`'s hand to `to` met the one `to` raised back: both play the high-five
+    /// from `now` (when it arrived here; only the animation runs on this clock), `to`'s hand shown
+    /// raised to `from` even when this app never got it (it joined later, or that hand faded here
+    /// before the verdict arrived).
+    pub(crate) fn meet(&mut self, from: u32, to: u32, now: Instant) {
+        self.by.retain(|_, h| h.stage(now).is_some());
+        self.by.insert(from, Hand { to, at: now, clap: Some(now) });
+        let at = self.by.get(&to).filter(|h| h.to == from).map_or(now, |h| h.at);
+        self.by.insert(to, Hand { to: from, at, clap: Some(now) });
+        self.raised.insert(from, now);
+    }
+
+    /// Whether `to` has a hand up for `from` here, still waiting: raising `from`'s back answers it
+    /// (the host confirms the high-five).
+    pub fn waiting_for(&self, to: u32, from: u32, now: Instant) -> bool {
+        self.get(to, now).is_some_and(|h| h.to == from && h.clap.is_none() && secs(now, h.at) < HIGH_FIVE_WAIT)
     }
 
     /// `who` left: their hand and the hands raised to them go, and their rate limit (others keep
@@ -202,8 +219,9 @@ impl Session {
         }
     }
 
-    /// Raise your hand to `peer` (a client id in the session); true when theirs was up for you:
-    /// the high-five.
+    /// Raise your hand to `peer` (a client id in the session); true when theirs is up for you here,
+    /// so yours answers it. The high-five itself is the host's to confirm: it plays when the host
+    /// passes your hand back to you as met.
     pub fn live_high_five(&mut self, peer: u32) -> Result<bool> {
         const CMD: &str = "collab.highFive";
         if let Some(why) = self.high_five_blocker() {
@@ -219,22 +237,30 @@ impl Session {
             return Err(bad(CMD, "your hand just went up: wait a moment before raising it again"));
         }
         let id = live.id;
-        let clapped = live.hands.raise(me, peer, now);
+        let answers = live.hands.waiting_for(peer, me, now);
+        live.hands.raise(me, peer, now);
         self.live.send(id, [ClientMsg::Signal(Signal::high_five(peer))]);
-        Ok(clapped)
+        Ok(answers)
     }
 
-    /// Someone's raised hand in the session (`from`, already known to be in it), checked again:
-    /// raised to someone else in it (you included). The one-second gap is the host's to keep, on
-    /// its own clock: hands it passed on a second apart can arrive here together (a busy network,
-    /// a window in the background), and measuring the gap again here would drop the later one,
-    /// which everyone else shows.
-    pub(super) fn live_hand_in(live: &mut super::Live, from: u32, to: u32) {
+    /// A raised hand the host passed on (`from` in the session, or you: the host passes yours back
+    /// with its verdict), checked again: raised to someone else in it (you included). `met`: the
+    /// host found it met the hand `to` raised back in time, on its clock; this app doesn't measure
+    /// that again, nor the one-second gap, since hands passed on seconds apart can arrive here
+    /// together (a busy network, a window in the background) and every app must show the same.
+    pub(super) fn live_hand_in(live: &mut super::Live, from: u32, to: u32, met: bool) {
         let me = live.info.as_ref().map(|i| i.me);
-        if to == from || !(live.peers.contains_key(&to) || me == Some(to)) {
+        let known = |id: u32| live.peers.contains_key(&id) || me == Some(id);
+        if to == from || !known(from) || !known(to) {
             return;
         }
-        live.hands.raise(from, to, Instant::now());
+        let now = Instant::now();
+        if met {
+            live.hands.meet(from, to, now);
+        } else if me != Some(from) || live.hands.get(from, now).is_none_or(|h| h.to != to) {
+            // Yours, passed back still waiting, is already up here.
+            live.hands.raise(from, to, now);
+        }
     }
 
     /// Your cursor in the active document's session is at `at` (page coordinates; `None`: off the
@@ -281,9 +307,9 @@ pub(super) fn high_five_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         .as_u64()
         .and_then(|v| u32::try_from(v).ok())
         .ok_or_else(|| bad(CMD, "`peer` must be a client id from `collab.peers`"))?;
-    let clapped = s.live_high_five(peer)?;
+    let answers = s.live_high_five(peer)?;
     let name = s.live().peers.get(&peer).map(|p| p.name.clone());
-    Ok(json!({"peer": peer, "name": name, "clapped": clapped}))
+    Ok(json!({"peer": peer, "name": name, "answers": answers}))
 }
 
 /// The hand `who` has up, for `collab.peers` (`null`: none).
@@ -336,17 +362,21 @@ mod tests {
     }
 
     #[test]
-    fn a_hand_raised_back_in_time_is_a_high_five() {
+    fn hands_raised_wait_until_the_host_says_they_met() {
         let mut h = Hands::default();
         let t0 = Instant::now();
         let at = |s: f64| t0 + Duration::from_secs_f64(s);
-        assert!(!h.raise(1, 2, t0));
+        h.raise(1, 2, t0);
         assert_eq!(h.get(1, at(1.0)).unwrap().stage(at(1.0)), Some((false, 1.0)));
+        assert!(h.waiting_for(1, 2, at(1.0)) && !h.waiting_for(1, 3, at(1.0)));
         // Raised to someone else: still waiting.
-        assert!(!h.raise(3, 1, at(0.5)));
+        h.raise(3, 1, at(0.5));
         assert!(h.get(1, at(1.0)).unwrap().clap.is_none());
-        // 2 raises back to 1 in time: both play the high-five.
-        assert!(h.raise(2, 1, at(2.0)));
+        // 2's hand raised back, here, isn't the high-five: the host decides that.
+        h.raise(2, 1, at(2.0));
+        assert!(h.get(1, at(2.0)).unwrap().clap.is_none() && h.get(2, at(2.0)).unwrap().clap.is_none());
+        // The host says they met: both play the high-five.
+        h.meet(2, 1, at(2.0));
         assert_eq!(h.get(1, at(2.0)).unwrap().clap, Some(at(2.0)));
         assert_eq!(h.get(2, at(2.0)).unwrap().clap, Some(at(2.0)));
         assert_eq!(h.get(2, at(2.2)).unwrap().alpha(at(2.2), false), 1.0);
@@ -359,19 +389,23 @@ mod tests {
     }
 
     #[test]
-    fn a_hand_raised_back_too_late_waits_alone() {
+    fn a_hand_waits_its_time_then_fades() {
         let mut h = Hands::default();
         let t0 = Instant::now();
         let at = |s: f64| t0 + Duration::from_secs_f64(s);
         h.raise(1, 2, t0);
-        assert!(!h.raise(2, 1, at(HIGH_FIVE_WAIT + 0.1)));
-        assert!(h.get(2, at(HIGH_FIVE_WAIT + 0.2)).unwrap().clap.is_none());
+        assert!(!h.waiting_for(1, 2, at(HIGH_FIVE_WAIT + 0.1)), "no longer waiting here");
         assert!(h.get(1, at(HIGH_FIVE_WAIT + HIGH_FIVE_FADE)).is_none());
-        // A hand already in a high-five doesn't take another.
-        h.raise(3, 4, at(10.0));
-        assert!(h.raise(4, 3, at(10.5)));
-        assert!(!h.raise(5, 3, at(10.6)), "3's hand is in a high-five already");
-        assert_eq!(h.get(3, at(10.6)).unwrap().to, 4);
+        // A high-five the host found met plays even when the other hand never showed here (or
+        // faded before the verdict arrived), raised to the one who met it.
+        h.meet(3, 4, at(10.0));
+        let theirs = *h.get(4, at(10.0)).unwrap();
+        assert_eq!((theirs.to, theirs.clap), (3, Some(at(10.0))));
+        assert_eq!(h.get(3, at(10.0)).unwrap().to, 4);
+        // The waiting hand it met keeps when it went up.
+        h.raise(5, 6, at(20.0));
+        h.meet(6, 5, at(21.0));
+        assert_eq!(h.get(5, at(21.0)).unwrap().at, at(20.0));
     }
 
     #[test]
