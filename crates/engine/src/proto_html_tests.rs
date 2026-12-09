@@ -695,7 +695,7 @@ let now = 0, seq = 0, timers = [];
 const setTimeout = (f, d) => { d = +d; if (!(d <= 2147483647)) d = 1; const id = ++seq; timers.push({ id, at: now + Math.max(d, 0), f }); return id; };
 const clearTimeout = id => { timers = timers.filter(x => x.id !== id); };
 const advance = to => { for (;;) { timers.sort((a, b) => a.at - b.at || a.id - b.id); const n = timers[0]; if (!n || n.at > to) break; timers.shift(); now = n.at; n.f(); } now = to; };
-const hashListeners = [], clicks = [], moves = [], downs = [], ups = [], touchmoves = [], visits = [], opened = [], played = [];
+const hashListeners = [], clicks = [], moves = [], downs = [], ups = [], touchmoves = [], lost = [], visits = [], opened = [], played = [];
 let entries = [{ hash: '', state: null }], idx = 0;
 const hashchange = () => setTimeout(() => hashListeners.forEach(f => f()), 0);
 const location = {
@@ -753,7 +753,11 @@ for (const m of html.matchAll(/<section id="(s\d+)" class="([^"]*)"(?: data-g="(
 const all = () => sections.flatMap(s => s.anchors);
 const document = {
   addEventListener: (k, f) => { if (k === 'click') clicks.push(f); else if (k === 'pointermove') moves.push(f); else if (k === 'pointerdown') downs.push(f); else if (k === 'pointerup') ups.push(f); else if (k === 'touchmove') touchmoves.push(f); },
-  documentElement: { addEventListener() {} },
+  // The page holds a pointer (`captured`) until it is released or `lose()` takes it away.
+  documentElement: {
+    addEventListener: (k, f) => { if (k === 'lostpointercapture') lost.push(f); },
+    setPointerCapture: id => { captured = id; },
+  },
   getElementById: id => sections.find(s => s.id === id) || null,
   querySelector: sel =>
     sel === '.start' ? sections.find(s => s.classList.contains('start')) : sel === '.s:target' ? sections.find(s => '#' + s.id === location.hash) || null
@@ -785,7 +789,7 @@ const release = (id, label) => ups.forEach(f => f({ button: 0, pointerType: 'mou
 // `drag(dx, dy)` moves it that far from where it went down (a mouse with its button down, unless
 // `buttons` is 0), and `lift()` ends it. `touch(dx, dy)` moves a finger that far and says whether
 // the page kept it from scrolling; `blur()` takes the focus from the window.
-let pid = 0, at0 = [0, 0];
+let pid = 0, at0 = [0, 0], captured = null;
 const hold = (id, label, pointerType = 'mouse') => {
   const r = anchor(id, label).getBoundingClientRect();
   at0 = [(r.left + r.right) / 2, (r.top + r.bottom) / 2];
@@ -800,6 +804,7 @@ const touch = (dx, dy) => {
   return kept;
 };
 const blur = () => pageListeners.blur.forEach(f => f());
+const lose = () => { const id = captured; captured = null; lost.forEach(f => f({ pointerId: id })); };
 const lift = (pointerType = 'mouse') => ups.forEach(f => f({ button: 0, pointerType, pointerId: pid, target: { closest: () => null } }));
 const mclick = (id, label) => { press(id, label); release(id, label); const a = anchor(id, label); clicks.forEach(l => l({ target: a, detail: 1, preventDefault() {} })); };
 // The mouse moves to the middle of a layer's hotspot, or out of the window without `id`.
@@ -1539,11 +1544,21 @@ fn interrupted_presses_end_and_drags_keep_delays_and_scrolling_the_other_way() {
     let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
     assert!(screen(&html, 0).contains("<div class=\"v m\""), "Home scrolls: {}", screen(&html, 0));
 
-    let scenario = "hold('s0', 'Hold'); step(10, 'held'); drag(1, 1, 'mouse', 0); step(20, 'releasedOutside'); \
-                    hold('s0', 'Hold'); step(30, 'heldAgain'); blur(); step(40, 'blurred'); \
-                    hold('s0', 'Swipe', 'touch'); out.scrollDown = touch(2, 20); out.swipeLeft = touch(-20, 2); lift('touch'); \
+    // A held pointer's release reaches the page wherever it happens (`lift()` with no layer under
+    // it); losing the pointer ends the press too, without the window losing the focus or the
+    // mouse coming back.
+    let scenario = "hold('s0', 'Hold'); out.pressCaptured = captured === pid; drag(-200, -200); step(5, 'dragAway'); lift(); step(8, 'liftedAway'); \
+                    hold('s0', 'Hold'); lose(); step(9, 'lost'); \
+                    hold('s0', 'Hold'); step(10, 'held'); drag(1, 1, 'mouse', 0); step(20, 'releasedOutside'); \
+                    hold('s0', 'Hold'); step(30, 'heldAgain'); blur(); step(40, 'blurred'); captured = null; \
+                    hold('s0', 'Swipe', 'touch'); out.dragCaptured = captured; out.scrollDown = touch(2, 20); out.swipeLeft = touch(-20, 2); lift('touch'); \
                     hold('s0', 'Swipe'); drag(0, 30); step(1000, 'delayDuringDrag'); lift();";
     let Some(r) = play(&html, scenario) else { return };
+    assert_eq!(r["pressCaptured"], true, "while pressing holds the pointer: {r}");
+    assert_eq!(r["dragAway"]["hover"], "s2", "out of the window, the press lasts: {r}");
+    assert_eq!(r["liftedAway"]["hover"], Value::Null, "its release there ends it: {r}");
+    assert_eq!(r["lost"]["hover"], Value::Null, "losing the pointer ends the press: {r}");
+    assert_eq!(r["dragCaptured"], Value::Null, "a press that shows no screen keeps its click's target: {r}");
     assert_eq!(r["held"]["hover"], "s2", "{r}");
     assert_eq!(r["releasedOutside"]["hover"], Value::Null, "a mouse back with its button up ended the press: {r}");
     assert_eq!(r["heldAgain"]["hover"], "s2", "{r}");
@@ -1551,6 +1566,24 @@ fn interrupted_presses_end_and_drags_keep_delays_and_scrolling_the_other_way() {
     assert_eq!(r["scrollDown"], false, "a finger moving down on a swipe-left layer still scrolls: {r}");
     assert_eq!(r["swipeLeft"], true, "moving left it drags, without scrolling: {r}");
     assert_eq!(r["delayDuringDrag"]["hash"], "#s1", "a delay running out during a drag still follows its link: {r}");
+}
+
+#[test]
+fn a_press_drags_nothing_of_a_screen_that_changed_before_the_drag() {
+    let mut s = Session::new();
+    let home = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100, "name": "Home"})));
+    let next = idv(&ex(&mut s, "frame.create", json!({"x": 200, "y": 0, "width": 100, "height": 100, "name": "Next"})));
+    let peek = idv(&ex(&mut s, "frame.create", json!({"x": 400, "y": 0, "width": 100, "height": 100, "name": "Peek"})));
+    let swipe = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40, "parent": home, "name": "Swipe"})));
+    ex(&mut s, "proto.interaction.add", json!({"id": swipe, "trigger": {"type": "onDrag"}, "dest": peek}));
+    ex(&mut s, "proto.interaction.add", json!({"id": home, "trigger": {"type": "afterDelay", "ms": 1000}, "dest": next}));
+    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+    let scenario = "advance(900); hold('s0', 'Swipe', 'touch'); step(1000, 'delayed'); out.kept = touch(0, 30); drag(0, 30, 'touch'); \
+                    lift('touch'); step(1100, 'dragged');";
+    let Some(r) = play(&html, scenario) else { return };
+    assert_eq!(r["delayed"]["hash"], "#s1", "the delay changed screens under the press: {r}");
+    assert_eq!(r["kept"], false, "the finger scrolls: no drag of the screen gone is under it: {r}");
+    assert_eq!(r["dragged"]["visits"], json!(["#s1"]), "the drag didn't follow the link of the screen gone: {r}");
 }
 
 #[test]
