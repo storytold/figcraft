@@ -132,6 +132,9 @@ pub struct CanvasState {
     /// The pen pressure last reported during the current press (pen and stylus touches; the
     /// winit backends and browsers that report it).
     pressure: Option<f32>,
+    /// The pen pressure the shell read from this frame's pointer events, which egui's events don't
+    /// carry (a browser's `PointerEvent.pressure`, [`CanvasState::set_pen_pressure`]).
+    pen_force: Option<f32>,
     /// The latest scroll came from a mouse wheel rather than a trackpad (Scroll wheel zoom).
     wheel_is_mouse: bool,
     /// Since when (egui time) a vector edit click that added a point waits to be known as a click
@@ -232,6 +235,7 @@ impl Default for CanvasState {
             preedit: None,
             placeholder: None,
             pressure: None,
+            pen_force: None,
             wheel_is_mouse: false,
             click_pending_since: None,
         }
@@ -273,6 +277,16 @@ fn put_patch(image: &mut egui::ColorImage, at: [usize; 2], part: &egui::ColorIma
 }
 
 impl CanvasState {
+    /// The pressure (0–1) of a pen in the pointer events of the frame about to draw, for a shell
+    /// that reads it where egui's events don't carry it (the browser's pointer events); `None` when
+    /// no pen pressed this frame. Set it every frame: it counts for that frame only. A touch force
+    /// in the same frame wins, so a stylus sending both is counted once. Zero is a pen pressed as
+    /// lightly as it senses (the stroke tapers to a hairline); a negative value, or one that is not
+    /// a number, reports none.
+    pub fn set_pen_pressure(&mut self, force: Option<f32>) {
+        self.pen_force = force.filter(|f| f.is_finite() && *f >= 0.0).map(|f| f.min(1.0));
+    }
+
     /// The render request the texture answers: it changes each time a newer image goes on screen.
     pub(crate) fn tex_seq(&self) -> u64 {
         self.tex_seq
@@ -815,6 +829,9 @@ mod builder_poly_tests;
 
 #[cfg(test)]
 mod outline_tests;
+
+#[cfg(test)]
+mod pen_pressure_tests;
 
 #[cfg(test)]
 mod panel_nodes_tests;

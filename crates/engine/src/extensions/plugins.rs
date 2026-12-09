@@ -789,7 +789,7 @@ fn event(s: &mut Session, p: &Value) -> Result<Value> {
     let c = open
         .panel
         .control(&control)
-        .filter(|c| !matches!(c.kind, ParamKind::Note | ParamKind::Image))
+        .filter(|c| c.is_field() || c.is_pressable(open.manifest.api))
         .ok_or_else(|| bad(cmd, format!("the panel has no control `{control}`")))?;
     let field = c.is_field();
     let value = if field { c.coerce(get(p, "value").unwrap_or(&Value::Null)).map_err(|e| bad(cmd, e))? } else { Value::Null };
@@ -894,7 +894,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "plugin.event",
             "Use plugin panel control",
-            "{id, control, value? (a field's new value)} presses a button or sets a field in the plugin's open panel; the plugin is called back as one undo step → like plugin.run",
+            "{id, control, value? (a field's new value)} presses a button (with API 10, a named image too) or sets a field in the plugin's open panel; the plugin is called back as one undo step → like plugin.run",
             false,
             event
         ),

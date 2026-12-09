@@ -14,7 +14,7 @@
 use std::cmp::Ordering;
 
 pub use figcraft_collab::message::PluginEntry;
-use figcraft_collab::message::{PluginReply, PluginReq};
+use figcraft_collab::message::{NO_PLUGIN_HOSTS, PluginReply, PluginReq};
 pub use figcraft_plugin::bundle;
 pub use figcraft_plugin::bundle::newer as newer_version;
 use figcraft_plugin::bundle::{Asset, Bundle, MAX_ASSETS, check_asset_name, compare_versions, newer, sha256_hex};
@@ -28,9 +28,9 @@ use crate::{EngineError, Result, Session, bad, spec};
 
 /// Why there's no plugin directory here (the browser build, sessions without the network).
 pub const NO_DIRECTORY: &str = "plugin directories on a server need the desktop app, figcraft-cli or the MCP server";
-/// Why a plugin that asks for network access isn't published to or installed from a directory.
-// shortcut: an entry can't carry the hosts (its postcard wire format), so the install confirmation
-// couldn't show them; allow such plugins once the directory protocol negotiates new fields.
+/// Why a plugin that asks for network access isn't published to or installed from a directory on
+/// an older server, whose entries can't carry the hosts it reads from the web (see
+/// `figcraft_collab::message::PLUGIN_HOSTS`).
 const NO_NETWORK: &str = "it asks for network access, which a plugin directory can't show yet: import it from its manifest instead";
 /// Largest bundle downloaded or published (a server's own cap is at most this).
 pub const MAX_BUNDLE: usize = 32 << 20;
@@ -59,21 +59,35 @@ pub struct Update {
 }
 
 /// Whether the permissions directory entry `e` shows (and the install confirmation lists) differ
-/// from those of installed plugin `m`: its access, the commands it may call, a widget, and what an
-/// entry can only say a plugin of its API may ask for (saving files, enabling its libraries), which
-/// counts as a change unless the installed plugin already has it.
+/// from those of installed plugin `m`: its access, the commands it may call, a widget, the hosts it
+/// reads from the web, and what an entry can only say a plugin of its API may ask for (saving
+/// files, enabling its libraries), which counts as a change unless the installed plugin already
+/// has it.
 pub fn permissions_change(m: &Manifest, e: &PluginEntry) -> bool {
     use figcraft_plugin::manifest::Access;
     let write = e.access.trim().eq_ignore_ascii_case("write");
-    let (mut have, mut shown) = (m.permissions.commands.clone(), e.commands.clone());
-    have.sort();
-    shown.sort();
+    let sorted = |list: &[String]| {
+        let mut list = list.to_vec();
+        list.sort();
+        list
+    };
     (m.permissions.access == Access::Write) != write
-        || have != shown
+        || sorted(&m.permissions.commands) != sorted(&e.commands)
         || m.widget != e.widget
         || (e.api >= 4 && !m.permissions.save_file)
         || (e.api >= 8 && write && m.permissions.libraries.is_empty())
-        || m.permissions.network.is_some()
+        || !same_hosts(m, e)
+}
+
+/// Whether the hosts directory entry `e` shows are those manifest `m` asks to read from the web
+/// (any order, any case: a manifest's are lower-cased when it is checked).
+fn same_hosts(m: &Manifest, e: &PluginEntry) -> bool {
+    let asked = m.permissions.network.as_ref().map(|n| n.allowed_domains.as_slice()).unwrap_or_default();
+    let mut shown: Vec<String> = e.hosts.iter().map(|h| h.trim().to_ascii_lowercase()).collect();
+    let mut asked = asked.to_vec();
+    shown.sort();
+    asked.sort();
+    shown == asked
 }
 
 /// The updates found last that are still newer than what's installed from their directory.
@@ -117,7 +131,7 @@ fn server(s: &Session, cmd: &str, p: &Value) -> Result<String> {
 fn request(s: &mut Session, server: &str, req: PluginReq) -> Result<PluginReply> {
     match s.net(NetRequest::Plugins { server: server.to_string(), req })?.0 {
         NetReply::Plugins(Ok(PluginReply::Failed { reason }) | Err(reason)) => Err(EngineError::Other(reason)),
-        NetReply::Plugins(Ok(r)) => Ok(r),
+        NetReply::Plugins(Ok(r)) => Ok(r.plain()),
         _ => Err(EngineError::Other("the server answered something else".into())),
     }
 }
@@ -160,6 +174,7 @@ fn updates(s: &mut Session, _: &Value) -> Result<Value> {
                 "installed": installed_version(s, &u.entry.id),
                 "version": u.entry.version,
                 "server": u.server,
+                "hosts": u.entry.hosts,
                 "permissionsChanged": u.permissions_changed,
             })
         })
@@ -190,7 +205,7 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
     if get(p, "confirm") != Some(&Value::Bool(true)) {
         return Err(bad(
             cmd,
-            "installing a plugin runs its code on this machine: check the permissions it asks for (plugin.directory.list) and pass `confirm: true`",
+            "installing a plugin runs its code on this machine: check the permissions it asks for and the hosts it reads from the web (plugin.directory.list) and pass `confirm: true`",
         ));
     }
     let server = server(s, cmd, p)?;
@@ -227,14 +242,36 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return Err(fail("its manifest asks for commands the directory didn't show"));
     }
-    if manifest.permissions.network.is_some() {
+    // Its hosts: shown with the entry (an older server's carry none) and approved by the caller,
+    // who passes the hosts it showed (`hosts`), as an import's `permissions.network`. Only an
+    // update whose permissions stay as installed (`samePermissions`, checked below) needs none.
+    if manifest.permissions.network.is_some() && entry.hosts.is_empty() {
         return Err(fail(NO_NETWORK));
+    }
+    if !same_hosts(&manifest, &entry) {
+        return Err(fail("its manifest asks to read from other hosts than the directory showed"));
+    }
+    let same_permissions = get(p, "samePermissions") == Some(&Value::Bool(true));
+    match get(p, "hosts") {
+        Some(shown) => {
+            let shown: Vec<String> = shown.as_array().map(|a| a.iter().filter_map(|h| h.as_str().map(str::to_string)).collect()).unwrap_or_default();
+            if !same_hosts(&manifest, &PluginEntry { hosts: shown, ..PluginEntry::default() }) {
+                return Err(fail("it reads from other hosts than the ones shown: review them and install it again"));
+            }
+        }
+        None if manifest.permissions.network.is_some() && !same_permissions => {
+            return Err(fail(&format!(
+                "it asks to read from the web ({}): show the user these hosts and pass them as `hosts` to approve them",
+                entry.hosts.join(", ")
+            )));
+        }
+        None => {}
     }
     let source = address(&server);
     // An update accepted without showing the permissions again: only of a plugin still installed
     // from this directory (one removed meanwhile isn't put back), and only while its permissions
     // stay as they are; otherwise the next try asks first.
-    if get(p, "samePermissions") == Some(&Value::Bool(true)) {
+    if same_permissions {
         let Some(have) = s.prefs.plugins.iter().find(|ip| ip.manifest.id == manifest.id && ip.source.as_deref() == Some(source.as_str())) else {
             return Err(fail("it isn't installed from this directory any more"));
         };
@@ -392,14 +429,18 @@ fn publish(s: &mut Session, p: &Value) -> Result<Value> {
         (None, None) => return Err(bad(cmd, "pass `path` (a plugin folder or its figcraft-plugin.json) or `plugin` (an installed plugin's id)")),
     };
     // Checked here too, for a clear message before anything is sent.
-    if bundle.check().map_err(|e| bad(cmd, e))?.permissions.network.is_some() {
-        return Err(bad(cmd, NO_NETWORK));
-    }
+    let network = bundle.check().map_err(|e| bad(cmd, e))?.permissions.network.is_some();
     let bytes = bundle.encode();
     if bytes.len() > MAX_BUNDLE {
         return Err(bad(cmd, format!("the plugin is larger than {} MiB", MAX_BUNDLE >> 20)));
     }
-    let PluginReply::Published(entry) = request(s, &server, PluginReq::Publish { bundle: bytes })? else { return Err(unexpected(cmd)) };
+    // A plugin that reads from the web goes only to a directory that lists its hosts.
+    let req = if network { PluginReq::PublishWithHosts { bundle: bytes } } else { PluginReq::Publish { bundle: bytes } };
+    let reply = match request(s, &server, req) {
+        Err(EngineError::Other(why)) if why == NO_PLUGIN_HOSTS => return Err(bad(cmd, NO_NETWORK)),
+        other => other?,
+    };
+    let PluginReply::Published(entry) = reply else { return Err(unexpected(cmd)) };
     Ok(json!({"published": entry, "server": address(&server)}))
 }
 
@@ -418,21 +459,21 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "plugin.directory.list",
             "Browse plugin directory",
-            "{server? (ws://host:port/; default: the one browsed last), query?} → {server, plugins: [{id, name, version, description, author, api, access, commands, widget, bytes, sha256, published, versions, installed, update}]}",
+            "{server? (ws://host:port/; default: the one browsed last), query?} → {server, plugins: [{id, name, version, description, author, api, access, commands, widget, bytes, sha256, published, versions, hosts (it reads from the web), installed, update}]}",
             false,
             list
         ),
         spec!(
             "plugin.directory.install",
             "Install plugin from directory",
-            "{id, version? (default: the latest), confirm: true (required: installing runs the plugin's code), server?, sha256? (the one shown), samePermissions? (true: update only if its permissions stay as installed)} downloads, checks the SHA-256 and installs or updates it → {installed, name, version, permissions, sha256, path, source, replaced}",
+            "{id, version? (default: the latest), confirm: true (required: installing runs the plugin's code), server?, sha256? (the one shown), hosts (required when it reads from the web: the hosts shown, which approves them; refused if it reads from others), samePermissions? (true: update only if its permissions stay as installed)} downloads, checks the SHA-256 and installs or updates it → {installed, name, version, permissions, sha256, path, source, replaced}",
             false,
             install
         ),
         spec!(
             "plugin.directory.updates",
             "Check for plugin updates",
-            "{} looks for newer versions of the installed plugins in the directories they came from → {checked: [servers], failed: [{server, reason}], updates: [{id, name, installed, version, server, permissionsChanged}]}",
+            "{} looks for newer versions of the installed plugins in the directories they came from → {checked: [servers], failed: [{server, reason}], updates: [{id, name, installed, version, server, hosts, permissionsChanged}]}",
             false,
             updates
         ),

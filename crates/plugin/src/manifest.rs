@@ -265,7 +265,8 @@ pub enum ParamKind {
     Button,
     /// Panels only: text (`label`, up to 1000 characters).
     Note,
-    /// Panels only: a picture (`data`); `label` is what screen readers say.
+    /// Panels only: a picture (`data`); `label` is what screen readers say. With API 10 one with a
+    /// `name` is pressed like a button.
     Image,
 }
 
@@ -278,6 +279,16 @@ impl Param {
     /// Whether it holds a value (not a button, a note or an image).
     pub fn is_field(&self) -> bool {
         !matches!(self.kind, ParamKind::Button | ParamKind::Note | ParamKind::Image)
+    }
+
+    /// Whether using it calls the plugin back with no value, as a button does: a button, or (for a
+    /// plugin written for API `api` 10 or later) an image with a name.
+    pub fn is_pressable(&self, api: u32) -> bool {
+        match self.kind {
+            ParamKind::Button => true,
+            ParamKind::Image => api >= 10 && !self.name.is_empty(),
+            _ => false,
+        }
     }
 
     /// The value used when none is given.
