@@ -1,5 +1,6 @@
 //! Join codes over the network: a file shared on the local network joined by its code, and by
-//! its view-only code to look without editing (engine sessions over loopback), what the browser's driver does with an online code, a server
+//! its view-only code to look without editing and its comment code to comment without editing
+//! (engine sessions over loopback), what the browser's driver does with an online code, a server
 //! older than join codes, and the links that name a code. (A `figcraft-server` handing codes out
 //! and resolving them is tested in its own crate, with the same link.)
 
@@ -67,13 +68,17 @@ fn a_local_share_is_joined_by_its_code_and_edits_sync() {
     assert_eq!(local.ip, Ipv4Addr::LOCALHOST);
     assert_eq!(shared["address"], format!("127.0.0.1:{}", local.port));
     assert_eq!(shared["link"], local.link(), "the code and the invite link name the same session");
-    // A view-only code too, with its own secret, and no comment code.
+    // A view-only code and a comment code too, for the same session, each with its own secret.
     let view = shared["share"]["viewCode"].as_str().unwrap();
     let Code::Local(viewing) = code::parse(view).unwrap() else { panic!("not a local code") };
     assert_eq!((viewing.ip, viewing.port), (local.ip, local.port), "the same session");
     assert_ne!(viewing.secret, local.secret, "a secret of its own");
     assert_eq!(shared["share"]["viewLink"], viewing.link());
-    assert!(shared["share"]["commentCode"].is_null());
+    let comment = shared["share"]["commentCode"].as_str().unwrap();
+    let Code::Local(commenting) = code::parse(comment).unwrap() else { panic!("not a local code") };
+    assert_eq!((commenting.ip, commenting.port), (local.ip, local.port), "the same session");
+    assert!(commenting.secret != local.secret && commenting.secret != viewing.secret, "a secret of its own");
+    assert_eq!(shared["share"]["commentLink"], commenting.link());
     // Typed the way people type: lower case, spaces for the dashes.
     let typed = shown.to_lowercase().replace('-', " ");
     assert_eq!(guest.execute("collab.join", &json!({"code": typed})).unwrap()["status"], "connecting");
@@ -101,8 +106,8 @@ fn a_local_share_is_joined_by_its_code_and_edits_sync() {
     assert!(label.contains("Couldn't join") || label.contains("The host refused"), "{label}");
 }
 
-/// A well-formed code with the wrong secret is refused by the host, a mistyped one never connects,
-/// and there is no comment code on the local network.
+/// A well-formed code with the wrong secret is refused by the host, and a mistyped one never
+/// connects.
 #[test]
 fn a_local_code_with_the_wrong_secret_or_a_typo_doesnt_join() {
     let (mut host, mut guest) = (session("Hana"), session("Ada"));
@@ -122,9 +127,47 @@ fn a_local_code_with_the_wrong_secret_or_a_typo_doesnt_join() {
     *last = if *last == 'A' { 'B' } else { 'A' };
     let e = guest.execute("collab.join", &json!({"code": typo.iter().collect::<String>()})).unwrap_err().to_string();
     assert!(e.contains("typing mistake"), "{e}");
-    // A comment code doesn't exist here, and says where it does.
-    let e = host.execute("collab.share", &json!({"access": "comment"})).unwrap_err().to_string();
-    assert!(e.contains("share it online"), "{e}");
+}
+
+/// A local network share's comment code: whoever joins with it sees every change, comments (new
+/// threads, replies, reactions, resolving) sync both ways, and their design edits are refused
+/// before anything leaves, so nothing of theirs but comments reaches the host.
+#[test]
+fn a_local_comment_code_lets_people_comment_and_not_edit() {
+    let (mut host, mut commenter) = (session("Hana"), session("Cy"));
+    let shared = host.execute("collab.share", &json!({"via": "local", "bind": "local", "access": "comment"})).unwrap();
+    assert_eq!(shared["share"]["access"], "comment");
+    let shown = shared["code"].as_str().unwrap().to_string();
+    assert_eq!(shared["share"]["commentCode"], shown, "the code shown is the comment code");
+    assert!(shown != shared["share"]["editCode"] && shown != shared["share"]["viewCode"]);
+    commenter.execute("collab.join", &json!({"code": shown})).unwrap();
+    pump(&mut [&mut host, &mut commenter], "the commenter's join", |s| live(s[1]) && s[0].live().peers.len() == 1);
+    let summary = commenter.live_summary();
+    assert_eq!((&summary["access"], &summary["readOnly"]), (&json!("comment"), &json!(true)));
+    // The host's edit reaches the commenter.
+    let before = layers(&host);
+    host.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 30})).unwrap();
+    pump(&mut [&mut host, &mut commenter], "the host's edit", |s| layers(s[1]) == before + 1);
+    // The commenter's thread reaches the host, and the host's reply reaches the commenter.
+    commenter.execute("tool.set", &json!({"tool": "comment"})).unwrap();
+    let thread = commenter.execute("comment.add", &json!({"x": 5, "y": 5, "text": "Bigger logo?"})).unwrap()["id"].as_u64().unwrap();
+    commenter.execute("comment.react", &json!({"id": thread, "emoji": "👍"})).unwrap();
+    let has = |s: &Session, f: &dyn Fn(&figcraft_doc::Comment) -> bool| s.doc().ok().and_then(|d| d.comment(thread)).is_some_and(f);
+    pump(&mut [&mut host, &mut commenter], "the commenter's thread", |s| {
+        has(s[0], &|c| c.first.text == "Bigger logo?" && !c.first.reactions.is_empty())
+    });
+    host.execute("comment.reply", &json!({"id": thread, "text": "Sure"})).unwrap();
+    pump(&mut [&mut host, &mut commenter], "the host's reply", |s| has(s[1], &|c| c.replies.len() == 1));
+    commenter.execute("comment.resolve", &json!({"id": thread})).unwrap();
+    pump(&mut [&mut host, &mut commenter], "the resolve", |s| has(s[0], &|c| c.resolved));
+    // A design edit is refused, and nothing of it reaches the host.
+    let e = commenter.execute("shape.ellipse", &json!({"x": 80, "y": 10, "width": 40, "height": 30})).unwrap_err().to_string();
+    assert!(e.contains("comment"), "{e}");
+    host.execute("shape.rectangle", &json!({"x": 90, "y": 10, "width": 40, "height": 30})).unwrap();
+    pump(&mut [&mut host, &mut commenter], "the host's second edit", |s| layers(s[1]) == before + 2);
+    assert_eq!(layers(&host), before + 2, "nothing of the commenter's design edit reached the host");
+    assert_eq!(host.execute("collab.stop", &json!({})).unwrap()["ended"], true);
+    pump(&mut [&mut host, &mut commenter], "the end", |s| !s[1].live().status.active());
 }
 
 /// A local network share started for looking only shows its view code: whoever joins with it sees

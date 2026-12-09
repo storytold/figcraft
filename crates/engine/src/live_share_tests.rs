@@ -38,6 +38,8 @@ struct Link(Arc<Mutex<Script>>);
 const HOST: Local = Local { ip: Ipv4Addr::new(192, 168, 1, 20), port: 47_900, secret: 0x123_4567_89AB };
 /// The same session's view-only secret.
 const VIEW: Local = Local { secret: 0xBA9_8765_4321, ..HOST };
+/// The same session's comment secret.
+const COMMENT: Local = Local { secret: 0x0C0_FFEE_0C0C, ..HOST };
 
 /// The WebSocket URL the scripted link gives with an invite `link` (the same secret).
 fn mock_url(link: &str) -> String {
@@ -46,13 +48,14 @@ fn mock_url(link: &str) -> String {
 
 impl LiveLink for Link {
     /// Host as the network link does: a code's short secret when shared with a code, and the
-    /// view-only link when asked for one.
+    /// view-only and comment links when asked for them.
     fn host(&mut self, session: u64, opts: HostOptions) -> Result<SessionInfo, String> {
         let mut s = self.0.lock().unwrap();
         s.session = session;
         // As the network link does: a short secret when the session is shared with a code.
         let link = if opts.short { HOST.link() } else { "figcraft://join?host=192.168.1.20:47900&file=f&token=AbCdEfGhIjKlMnOpQrStUv".to_string() };
         let view = opts.view.then(|| WayIn { link: VIEW.link(), url: mock_url(&VIEW.link()) });
+        let comment = opts.comment.then(|| WayIn { link: COMMENT.link(), url: mock_url(&COMMENT.link()) });
         s.hosted.push(opts);
         Ok(SessionInfo {
             role: Role::Host,
@@ -67,6 +70,7 @@ impl LiveLink for Link {
             network: true,
             access: Access::Edit,
             view,
+            comment,
         })
     }
     fn join(&mut self, session: u64, link: &str, _: &str) -> Result<(), String> {
@@ -158,6 +162,7 @@ fn on_the_server(s: &mut Session, script: &Arc<Mutex<Script>>, codes: Option<(&s
         network: true,
         access: Access::Edit,
         view: None,
+        comment: None,
     };
     let events = vec![Event::Published(published), Event::Shared(Ok(links(0, codes))), Event::Welcome { info, peers: vec![] }];
     script.lock().unwrap().events.extend(events);
@@ -390,7 +395,8 @@ fn online_sharing_is_off_without_a_server() {
 }
 
 /// A local network share shows the code that carries the host's address, has a view-only code
-/// for the same session, switches which shows without hosting again, and listens where told.
+/// and a comment code for the same session, switches which shows without hosting again, and
+/// listens where told.
 #[test]
 fn sharing_on_the_local_network_shows_a_code_that_carries_the_address() {
     let (mut s, script) = session();
@@ -400,37 +406,37 @@ fn sharing_on_the_local_network_shows_a_code_that_carries_the_address() {
     assert_eq!(code::parse(shown), Ok(code::Code::Local(HOST)), "{shown}");
     assert_eq!(shown, code::grouped(&HOST.code()));
     assert_eq!(r["link"], json!(HOST.link()));
-    // A view-only code too, for the same session with its own secret; no comment code.
+    // A view-only code and a comment code too, for the same session, each with its own secret.
     let view = code::grouped(&VIEW.code());
+    let comment = code::grouped(&COMMENT.code());
     assert_eq!((&r["share"]["viewCode"], &r["share"]["viewLink"]), (&json!(view), &json!(VIEW.link())));
-    assert_eq!((&r["share"]["editLink"], &r["share"]["commentCode"]), (&json!(HOST.link()), &Value::Null));
+    assert_eq!((&r["share"]["commentCode"], &r["share"]["commentLink"]), (&json!(comment), &json!(COMMENT.link())));
+    assert_eq!(r["share"]["editLink"], json!(HOST.link()));
     {
         let sc = script.lock().unwrap();
         let [h] = sc.hosted.as_slice() else { panic!("hosted {}", sc.hosted.len()) };
-        assert!(h.short && h.view && h.bind == Bind::Lan && h.port.is_none(), "the local network unless told otherwise");
+        assert!(h.short && h.view && h.comment && h.bind == Bind::Lan && h.port.is_none(), "the local network unless told otherwise");
     }
-    // Which code shows: the view code, then the edit code again (nothing is hosted twice).
-    // The link goes with the code: a view-only code's link doesn't edit.
+    // Which code shows: the view code, the comment code, then the edit code again (nothing is
+    // hosted twice). The link goes with the code: a view-only or comment code's link doesn't edit.
     let r = ex(&mut s, "collab.share", json!({"access": "view"}));
     assert_eq!((&r["code"], &r["share"]["access"]), (&json!(view), &json!("view")));
     assert_eq!((&r["link"], &r["url"], &r["sessions"][0]["link"]), (&json!(VIEW.link()), &json!(mock_url(&VIEW.link())), &json!(VIEW.link())));
+    let r = ex(&mut s, "collab.share", json!({"access": "comment"}));
+    assert_eq!((&r["code"], &r["share"]["access"]), (&json!(comment), &json!("comment")));
+    assert_eq!(
+        (&r["link"], &r["url"], &r["sessions"][0]["link"]),
+        (&json!(COMMENT.link()), &json!(mock_url(&COMMENT.link())), &json!(COMMENT.link()))
+    );
     let r = ex(&mut s, "collab.share", json!({"access": "edit"}));
     assert_eq!((&r["code"], &r["link"], &r["url"]), (&json!(code::grouped(&HOST.code())), &json!(HOST.link()), &json!(mock_url(&HOST.link()))));
-    assert!(err(&mut s, "collab.share", json!({"access": "comment"})).contains("share it online"));
     assert_eq!(script.lock().unwrap().hosted.len(), 1);
     assert_eq!(ex(&mut s, "collab.stop", json!({}))["ended"], true);
     assert!(script.lock().unwrap().asked.is_empty(), "no server to tell");
-    // Shared for looking only from the start: the edit code isn't the one shown.
-    let r = ex(&mut s, "collab.share", json!({"via": "local", "access": "view"}));
-    assert_eq!((&r["code"], &r["share"]["access"]), (&json!(view), &json!("view")));
-    assert_eq!((&r["link"], &r["url"]), (&json!(VIEW.link()), &json!(mock_url(&VIEW.link()))), "the edit link and URL aren't handed out");
-    assert_eq!(r["sessions"][0]["link"], json!(VIEW.link()));
-    ex(&mut s, "collab.stop", json!({}));
-    assert!(err(&mut s, "collab.share", json!({"via": "local", "access": "comment"})).contains("share it online"));
     // Where to listen is the advanced part.
     ex(&mut s, "collab.share", json!({"via": "local", "bind": "local", "port": 5000}));
     let sc = script.lock().unwrap();
-    assert!(sc.hosted[2].bind == Bind::Local && sc.hosted[2].port == Some(5000));
+    assert!(sc.hosted[1].bind == Bind::Local && sc.hosted[1].port == Some(5000));
     drop(sc);
     ex(&mut s, "collab.stop", json!({}));
     for bad in [json!({"via": "post"}), json!({"via": "local", "port": 70000}), json!({"via": "local", "bind": "everywhere"})] {
@@ -439,8 +445,22 @@ fn sharing_on_the_local_network_shows_a_code_that_carries_the_address() {
     // A plain `collab.host` session has an invite link, not a code, and everyone in it edits.
     let r = ex(&mut s, "collab.host", json!({}));
     assert_eq!((&r["code"], &r["share"]), (&Value::Null, &Value::Null));
-    let h = &script.lock().unwrap().hosted[3];
-    assert!(!h.short && !h.view);
+    let h = &script.lock().unwrap().hosted[2];
+    assert!(!h.short && !h.view && !h.comment);
+}
+
+/// A local network share started for looking only, or for commenting, shows that code from the
+/// start: its link and URL are the ones handed out, never the edit ones.
+#[test]
+fn a_local_share_can_start_with_its_view_or_comment_code() {
+    let (mut s, _) = session();
+    for (access, way) in [("view", VIEW), ("comment", COMMENT)] {
+        let r = ex(&mut s, "collab.share", json!({"via": "local", "access": access}));
+        assert_eq!((&r["code"], &r["share"]["access"]), (&json!(code::grouped(&way.code())), &json!(access)));
+        assert_eq!((&r["link"], &r["url"]), (&json!(way.link()), &json!(mock_url(&way.link()))), "the edit link and URL aren't handed out");
+        assert_eq!(r["sessions"][0]["link"], json!(way.link()));
+        ex(&mut s, "collab.stop", json!({}));
+    }
 }
 
 #[test]

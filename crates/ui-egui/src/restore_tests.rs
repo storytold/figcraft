@@ -898,6 +898,7 @@ fn arrive(r: &mut Run, script: &Arc<Mutex<Script>>, n: usize) {
         network: true,
         access: Access::Edit,
         view: None,
+        comment: None,
     };
     script.lock().unwrap().events.extend([(session, LiveEvent::Welcome { info, peers: vec![] }), (session, LiveEvent::Sync(w))]);
     for _ in 0..3 {

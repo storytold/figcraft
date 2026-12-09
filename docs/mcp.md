@@ -2210,7 +2210,9 @@ only: a host stops hosting it, a guest leaves it.
   `share.editLink` / `share.viewLink` instead. `via: "local"`
   hosts the document for people on the same network and returns at once with a longer `code`
   (20 symbols, carrying this machine's IPv4 address, the port and the session's secret; `bind:
-  "local"` keeps it to this machine); everyone who joins edits. **Calling it publishes the
+  "local"` keeps it to this machine); it has an edit code, a view-only code and a comment code
+  (`share` lists all three, each with its link), and `access` picks which one `code`, `link` and
+  `url` are, as online. **Calling it publishes the
   document to a server other people run: do it only when asked to share.** `collab.stop {}` stops
   the sharing. Local: the session ends for everyone (`{ended: true}`). Online: `{ended: false,
   shared: false}`: the others' links and codes are revoked and they are disconnected at once (with
@@ -2371,6 +2373,15 @@ only: a host stops hosting it, a guest leaves it.
   spotlight goes on; they can follow again). Someone else's spotlight takes over yours. Returns
   `{spotlighting}`. Both commands need a live session whose host is this version or newer (`signals`
   in `collab.peers`); otherwise they say why.
+- `collab.emote {kind: heart|thumbsUp|laugh|fire|clap, x?, y?}` → `{kind, x, y, shared}` plays a
+  reaction in the open file's live session, a design file or a board: a few copies float up and
+  fade over about 1.5 s at that page point, for you and everyone in the session, shown with your
+  name. Without `x` and `y` it plays at your cursor in the session (`collab.cursor`). It is not an
+  edit: nothing goes into the file or the undo history. It needs a live session whose host reads
+  signals, and the file in front must be the session's file; otherwise it says why. The host passes
+  emotes on within its signal rate limit, dropping the excess, and a host older than emotes drops
+  them (`shared: true` says it was sent, not that it arrived). In the app, holding Y over the canvas
+  of a design file in a live session opens a wheel of the five emotes at the pointer.
 - Styles, variables, collections, modes and comments you create on the session's document take
   ids from your own id space (`S:<n>`, `VariableID:<n>`, … with large numbers), so two people
   creating them at once never overwrite each other's; outside a session ids look as before (`S:1`,

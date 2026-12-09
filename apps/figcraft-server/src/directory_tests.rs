@@ -232,6 +232,22 @@ fn web_folder(root: &Path, version: &str, hosts: &[&str]) -> std::path::PathBuf 
 
 const WEB: &str = "org.example.web";
 
+/// A plugin that enables team libraries (plugin API 11) isn't kept: no entry could show them.
+#[test]
+fn a_plugin_that_enables_team_libraries_is_refused() {
+    let dir = TempDir::new("plugins-team-store");
+    let mut store = Store::open(dir.path(), cfg(dir.path(), |_| {})).unwrap();
+    let d = store.directory();
+    let manifest = json!({"id": ID, "name": "Team kit", "version": "1.0.0", "main": "tiny.wasm", "api": 11,
+                          "permissions": {"access": "write", "teamLibraries": ["127.0.0.1:7878"]}});
+    let team = Bundle { manifest: manifest.to_string(), wasm: wasm(), assets: Vec::new() }.encode();
+    assert!(d.publish(&team).unwrap_err().contains("team libraries"));
+    assert!(
+        matches!(d.handle(true, PluginReq::PublishWithHosts { bundle: team }), PluginReply::Failed { reason } if reason.contains("team libraries"))
+    );
+    assert!(d.list("").is_empty(), "nothing is listed");
+}
+
 #[test]
 fn a_plugin_that_reads_the_web_is_kept_and_listed_with_its_hosts() {
     let dir = TempDir::new("plugins-web-store");

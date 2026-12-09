@@ -9,8 +9,8 @@ description = "FigCraft native file format (.figcraft: zip of document.json + im
 workspace = true
 
 [features]
-# For other crates' tests: `video::test_clip` writes a small H.264 MP4.
-test-support = ["craft-video/h264-encode"]
+# For other crates' tests: `video::test_clip` writes a small H.264 MP4, `video::test_webm` an AV1 WebM.
+test-support = ["craft-video/h264-encode", "craft-video/av1-encode"]
 
 [dependencies]
 figcraft-doc = { workspace = true }
@@ -49,4 +49,4 @@ craft-heif = { workspace = true }
 
 [dev-dependencies]
 # Tests make their own clips (`video::test_clip`).
-craft-video = { workspace = true, features = ["h264-decode", "h264-encode"] }
+craft-video = { workspace = true, features = ["h264-decode", "h264-encode", "av1-encode", "vp9-encode"] }

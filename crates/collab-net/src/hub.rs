@@ -172,7 +172,9 @@ struct Hub<B> {
 impl<B: Backend> Hub<B> {
     fn run(mut self, rx: &Receiver<HubIn>) {
         'run: loop {
-            let due = earliest(self.rooms.values().flat_map(|r| r.throttles.values().map(Throttle::due)));
+            // Presence held back, and whatever the backend does on its own (letting go of a file
+            // everyone left): both come due without anyone connecting.
+            let due = earliest(self.rooms.values().flat_map(|r| r.throttles.values().map(Throttle::due)).chain([self.backend.wake_at()]));
             let first = match due {
                 Some(d) => match rx.recv_timeout(d.saturating_duration_since(Instant::now())) {
                     Ok(m) => Some(m),
@@ -195,6 +197,9 @@ impl<B: Backend> Hub<B> {
                 }
             }
             self.flush_due(Instant::now());
+            if self.backend.wake_at().is_some_and(|t| t <= Instant::now()) {
+                self.backend.wake();
+            }
             self.send_out();
         }
         self.send_out();
@@ -875,3 +880,6 @@ mod barred_tests;
 
 #[cfg(test)]
 mod preauth_tests;
+
+#[cfg(test)]
+mod wake_tests;

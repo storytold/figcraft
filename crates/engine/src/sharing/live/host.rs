@@ -56,14 +56,14 @@ fn check_sharable(cmd: &str, doc: &figcraft_doc::Document) -> Result<()> {
 
 /// `collab.host`: host the open file (on this machine unless `p` says where) with an invite link.
 pub(super) fn host(s: &mut Session, p: &Value) -> Result<Value> {
-    start_host(s, "collab.host", p, Bind::Local, false, false)?;
+    start_host(s, "collab.host", p, Bind::Local, false)?;
     Ok(s.live_summary())
 }
 
-/// Start hosting the open file for command `cmd` (on `bind` unless `p` says where; `short`: with
-/// a secret a join code can carry; `view`: with a second secret for looking only): the new
-/// session.
-fn start_host(s: &mut Session, cmd: &str, p: &Value, bind: Bind, short: bool, view: bool) -> Result<SessionId> {
+/// Start hosting the open file for command `cmd` (on `bind` unless `p` says where; `short`: shared
+/// with join codes, so with secrets a code can carry, and besides the edit one a secret for looking
+/// only and one for looking and commenting): the new session.
+fn start_host(s: &mut Session, cmd: &str, p: &Value, bind: Bind, short: bool) -> Result<SessionId> {
     let port = match get(p, "port") {
         None => None,
         Some(v) => Some(v.as_u64().and_then(|n| u16::try_from(n).ok()).ok_or_else(|| bad(cmd, "`port` must be a whole number from 0 to 65535"))?),
@@ -76,7 +76,7 @@ fn start_host(s: &mut Session, cmd: &str, p: &Value, bind: Bind, short: bool, vi
     };
     let (doc, uid) = s.ds().map(|ds| (ds.doc.clone(), ds.uid))?;
     check_sharable(cmd, &doc)?;
-    let opts = HostOptions { port, bind, name: display_name(&s.prefs), doc, short, view };
+    let opts = HostOptions { port, bind, name: display_name(&s.prefs), doc, short, view: short, comment: short };
     let (id, info) =
         s.live.start(cmd, None, |l, id| l.host(id, opts).map_err(|e| EngineError::Other(format!("couldn't start the live session: {e}"))))?;
     s.live.open(Live { id, status: Status::Live, info: Some(info), doc_uid: Some(uid), tab: Some(uid), ..Live::default() });
@@ -104,10 +104,6 @@ fn start_publish(s: &mut Session, cmd: &str, server: &str, p: &Value, share: boo
     s.live.open(Live { id, status: Status::Connecting, doc_uid: Some(uid), tab: Some(uid), server: server.trim().to_string(), ..Live::default() });
     Ok(id)
 }
-
-/// Why a local network share has no comment code.
-const LOCAL_COMMENTS: &str =
-    "a file shared on the local network has an edit code and a view-only code, not a comment code: share it online for a comment code";
 
 /// Why a share has no comment code.
 const NO_COMMENT_LINK: &str =
@@ -138,9 +134,6 @@ pub(super) fn share(s: &mut Session, p: &Value) -> Result<Value> {
                 "this file is shared the other way already: stop sharing it first (collab.stop), or leave its session (collab.leave)",
             ));
         }
-        if access == Some(Access::Comment) && shared == Via::Local {
-            return Err(bad(CMD, LOCAL_COMMENTS));
-        }
         if let Some(req) = share_request(s, Vec::new(), true).filter(|_| s.live().share.as_ref().is_some_and(|sh| sh.links.is_none())) {
             let links = share_answer(s, req)?.ok_or_else(|| EngineError::Other("the server made no links".into()))?;
             shared_now(s, Some(clean_shared(links)));
@@ -156,8 +149,7 @@ pub(super) fn share(s: &mut Session, p: &Value) -> Result<Value> {
     let access = access.unwrap_or_default();
     let mut server = String::new();
     let id = match via {
-        Via::Local if access == Access::Comment => return Err(bad(CMD, LOCAL_COMMENTS)),
-        Via::Local => start_host(s, CMD, p, Bind::Lan, true, true)?,
+        Via::Local => start_host(s, CMD, p, Bind::Lan, true)?,
         Via::Online => {
             server = string(p, "server").unwrap_or_else(|| s.prefs.publish_server.clone()).trim().to_string();
             if server.is_empty() {
@@ -174,12 +166,13 @@ pub(super) fn share(s: &mut Session, p: &Value) -> Result<Value> {
     };
     if let Some(live) = s.live.sessions.get_mut(&id) {
         // On the local network the session's own links are what others join with (its view link
-        // only lets them look), and each code says what its link says: where the session is and
-        // that link's secret. (Online they arrive with the file.)
+        // only lets them look, its comment link look and comment), and each code says what its
+        // link says: where the session is and that link's secret. (Online they arrive with the
+        // file.)
         let links = live.info.as_ref().filter(|_| via == Via::Local).map(|i| Shared {
             edit: local_link(&i.link),
             view: i.view.as_ref().map(|v| local_link(&v.link)),
-            comment: None,
+            comment: i.comment.as_ref().map(|c| local_link(&c.link)),
         });
         live.share = Some(Share { via, server, access, links });
     }
