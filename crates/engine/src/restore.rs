@@ -31,6 +31,8 @@ pub const MAX_TABS: usize = 100;
 /// A window's sides, in screen points: anything outside isn't a window anyone left.
 const SIDE: std::ops::RangeInclusive<f32> = 100.0..=16_384.0;
 const FAR: f32 = 1_000_000.0;
+/// The pixels a point a screen can have.
+const SCALE: std::ops::RangeInclusive<f32> = 0.25..=16.0;
 
 /// The windows the app had open, the main window first.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -49,6 +51,11 @@ pub struct SavedWindow {
     pub fullscreen: bool,
     /// The screen it was on, `[x, y, width, height]`.
     pub monitor: Option<[f32; 4]>,
+    /// The pixels a point of the screen it was on (the interface's size included): `rect` and
+    /// `monitor` are in that screen's points. `None` (a session kept before scales were): both
+    /// are in the main window's points.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f32>,
     pub tabs: Vec<SavedTab>,
     /// Which of `tabs` was in front.
     pub front: usize,
@@ -158,6 +165,7 @@ impl SavedWindow {
             maximized: flag("maximized"),
             fullscreen: flag("fullscreen"),
             monitor: rect(v.get("monitor")),
+            scale: v.get("scale").and_then(Value::as_f64).map(|s| s as f32).filter(|s| SCALE.contains(s)),
             tabs,
             front,
             left_tab: text(v.get("leftTab"), 32).unwrap_or_default(),
@@ -640,7 +648,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "session.restore",
             "Restore last session",
-            "{session? (a saved session, as the control channel's `ui.inspect` gives it under `session.saved`: {windows: [{tabs: [{path, branch?} | {server, file}, page?, view?: [cx, cy, zoom]], front?, rect?: [x, y, width, height], maximized?, fullscreen?}]}; default: the one kept with the preferences, or the last run's when this run started without it)} → {windows, opened (tabs opened now), joining (your online files on their way from their servers), unreachable: [names of your online files whose server couldn't be reached: each is a tab all the same, which says why, until `session.retry`], missing: [names of files that are gone]}: opens the saved windows' tabs again in order, with their page and view (a file that is open already is used as it is), and the app puts them in their windows where they were (a window that would be off every screen moves onto one). An online file whose server fails the join later becomes such a tab too. Headless (CLI, MCP): the tabs only",
+            "{session? (a saved session, as the control channel's `ui.inspect` gives it under `session.saved`: {windows: [{tabs: [{path, branch?} | {server, file}, page?, view?: [cx, cy, zoom]], front?, rect?: [x, y, width, height], scale? (pixels a point of its screen: rect is in its points; without it, in the main window's), maximized?, fullscreen?}]}; default: the one kept with the preferences, or the last run's when this run started without it)} → {windows, opened (tabs opened now), joining (your online files on their way from their servers), unreachable: [names of your online files whose server couldn't be reached: each is a tab all the same, which says why, until `session.retry`], missing: [names of files that are gone]}: opens the saved windows' tabs again in order, with their page and view (a file that is open already is used as it is), and the app puts them in their windows where they were (a window that would be off every screen moves onto one). An online file whose server fails the join later becomes such a tab too. Headless (CLI, MCP): the tabs only",
             false,
             restore
         ),

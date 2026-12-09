@@ -1312,7 +1312,8 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
 - `session.restore {session?}`: opens the windows and tabs the desktop app was left with again. Without
   `session` it restores the last run's session when this run started without it (else the one kept
   with the preferences); with one, `{windows: [{tabs: [{path, branch?} | {server, file}, page?,
-  view?: [cx, cy, zoom]], front?, rect?, maximized?, fullscreen?}]}`, those tabs open in that order
+  view?: [cx, cy, zoom]], front?, rect?, scale?, maximized?, fullscreen?}]}` (`rect` in the
+  points of the window's screen, `scale` that screen's pixels a point), those tabs open in that order
   with their page and view. Returns `{windows, opened, joining (your online files on their way from
   their servers), missing (names of files that are gone)}`; a file open already is used as it is.
   Headless there are no windows and no preferences file, so pass `session`: every window's tabs open
