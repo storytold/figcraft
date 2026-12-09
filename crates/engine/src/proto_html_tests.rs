@@ -1259,3 +1259,104 @@ fn mouse_enter_and_delays_run_their_variables_and_colours_are_reported() {
     let Some(r) = play(&html, "point('s0', 'Hot'); step(1000, 'delayed');") else { return };
     assert_eq!(r["delayed"]["hash"], "#s1", "mouse enter set the variable the delay's conditional reads: {r}");
 }
+
+#[test]
+fn mouse_down_mouse_up_and_click_run_in_the_presenters_order() {
+    let mut s = Session::new();
+    let (home, [.., go]) = if_else_prototype(&mut s);
+    let layer = |s: &mut Session, y: i64, name: &str| {
+        idv(&ex(s, "shape.rectangle", json!({"x": 10, "y": y, "width": 20, "height": 20, "parent": home, "name": name})))
+    };
+    let (mixed, up) = (layer(&mut s, 40, "Mixed"), layer(&mut s, 70, "Up"));
+    // The click comes first in the list, but mouse down runs first when the layer is pressed.
+    let branch = s.doc().unwrap().node(go).unwrap().interactions[0].actions.clone();
+    ex(&mut s, "proto.interaction.add", json!({"id": mixed, "actions": branch}));
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": mixed, "trigger": {"type": "mouseDown"}, "action": {"type": "setVariable", "variable": "open", "value": true}}),
+    );
+    // A mouse up that does something keeps the click from running.
+    let on = s.doc().unwrap().top_frames(s.page().unwrap())[1];
+    ex(&mut s, "proto.interaction.add", json!({"id": up, "action": {"type": "navigate", "dest": on}}));
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": up, "trigger": {"type": "mouseUp"}, "action": {"type": "setVariable", "variable": "open", "value": false}}),
+    );
+    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+    let scenario = "tap('s0', 'Mixed'); step(10, 'mixed'); tap('s1', 'Back'); advance(20); tap('s0', 'Up'); step(30, 'up'); \
+                    tap('s0', 'Go'); step(40, 'reset');";
+    let Some(r) = play(&html, scenario) else { return };
+    assert_eq!(r["mixed"]["hash"], "#s1", "mouse down set the variable before the click's conditional read it: {r}");
+    assert_eq!(r["up"]["hash"], "", "the mouse up did something, so the click didn't run: {r}");
+    assert_eq!(r["reset"]["hash"], "#s2", "the mouse up set it back: {r}");
+}
+
+#[test]
+fn while_hovering_shows_the_screen_its_conditional_picks_and_puts_variables_back() {
+    let mut s = Session::new();
+    let (home, _) = if_else_prototype(&mut s);
+    let peek = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 60, "width": 20, "height": 20, "parent": home, "name": "Peek"})));
+    let frames = s.doc().unwrap().top_frames(s.page().unwrap());
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": peek, "trigger": {"type": "onHover"}, "actions": [
+            {"type": "setVariable", "variable": "open", "expression": "not open"},
+            {"type": "conditional", "blocks": [
+                {"expression": "open", "actions": [{"type": "navigate", "dest": frames[1]}, {"type": "back"}]},
+                {"actions": [{"type": "navigate", "dest": frames[2]}]},
+            ]},
+        ]}),
+    );
+    let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
+    let html = html_of(&r);
+    assert!(screen(&html, 0).contains("data-hover-run=\""), "{html}");
+    assert!(r["warnings"].to_string().contains("back and open link while hovering"), "{}", r["warnings"]);
+    let scenario = "point('s0', 'Peek'); step(10, 'first'); point(); step(20, 'left'); point('s0', 'Peek'); step(30, 'again'); point(); \
+                    tap('s0', 'Toggle'); point('s0', 'Peek'); step(40, 'toggled'); point(); tap('s0', 'Go'); step(50, 'after');";
+    let Some(r) = play(&html, scenario) else { return };
+    assert_eq!(r["first"]["hover"], "s1", "the hover toggled open to true: the if branch: {r}");
+    assert_eq!(r["left"]["hover"], Value::Null, "leaving ends the hover: {r}");
+    assert_eq!(r["again"]["hover"], "s1", "the variable went back when the hover ended: {r}");
+    assert_eq!(r["toggled"]["hover"], "s2", "with open true, the hover's toggle makes it false: the else branch: {r}");
+    assert_eq!(r["after"]["hash"], "#s1", "the click's toggle stays after the hover: {r}");
+    assert_eq!(r["after"]["visits"], json!(["#s1"]), "hovering makes no history entry: {r}");
+}
+
+#[test]
+fn text_order_and_big_numbers_match_the_presenters_expressions() {
+    let mut s = Session::new();
+    let (home, _) = if_else_prototype(&mut s);
+    let on = s.doc().unwrap().top_frames(s.page().unwrap())[1];
+    ex(&mut s, "variable.create", json!({"collection": "State", "name": "glyph", "type": "string", "value": "\u{1D49C}"}));
+    ex(&mut s, "variable.create", json!({"collection": "State", "name": "big", "type": "number", "value": 1.5e22}));
+    ex(&mut s, "variable.create", json!({"collection": "State", "name": "text", "type": "string", "value": ""}));
+    // A letter outside the Basic Multilingual Plane sorts after U+FF61 by code point (before it by
+    // UTF-16 unit), and a big number joins as all its digits, as the presenter has them.
+    let (order, digits) = ("glyph > \"\u{FF61}\"", "text == \"15000000000000000000000\"");
+    assert_eq!(ex(&mut s, "proto.evaluate", json!({"expression": order}))["value"]["value"], true);
+    let mut doc = s.doc().unwrap().clone();
+    let text = doc.variables.get("text").unwrap().id.clone();
+    let expr = figcraft_doc::proto::Expr::parse("\"\" + big", &doc.variables).unwrap();
+    assert!(crate::proto_run::set_variable(&mut doc, home, &text, &Value::Null, Some(&expr)));
+    assert_eq!(doc.variables.resolve(&text, &Default::default()), Some(figcraft_doc::VariableValue::String("15000000000000000000000".into())));
+
+    let layer = |s: &mut Session, y: i64, name: &str| {
+        idv(&ex(s, "shape.rectangle", json!({"x": 10, "y": y, "width": 20, "height": 20, "parent": home, "name": name})))
+    };
+    let (cmp, join) = (layer(&mut s, 40, "Compare"), layer(&mut s, 70, "Join"));
+    let if_then = |cond: &str| json!({"type": "conditional", "blocks": [{"expression": cond, "actions": [{"type": "navigate", "dest": on}]}]});
+    ex(&mut s, "proto.interaction.add", json!({"id": cmp, "action": if_then(order)}));
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": join, "actions": [{"type": "setVariable", "variable": "text", "expression": "\"\" + big"}, if_then(digits)]}),
+    );
+    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+    let scenario = "tap('s0', 'Compare'); step(10, 'order'); tap('s1', 'Back'); advance(20); tap('s0', 'Join'); step(30, 'digits');";
+    let Some(r) = play(&html, scenario) else { return };
+    assert_eq!(r["order"]["hash"], "#s1", "text compares by code point: {r}");
+    assert_eq!(r["digits"]["hash"], "#s1", "a big number joins without an exponent: {r}");
+}

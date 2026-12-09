@@ -92,7 +92,7 @@ const NAV_SCRIPT: &str = concat!(
     // Back is the only `javascript:` link.
     "document.addEventListener('click',e=>{const a=e.target.closest('a');if(!a||a.target)return;if(a.dataset.run){e.preventDefault();run(+a.dataset.run);return}",
     "const back=a.href.startsWith('javascript:');if(back||a.matches('[href^=\"#s\"]')){e.preventDefault();go(back?'back':a.hash,0,a.dataset)}});",
-    "const unhover=left=>{if(h){const a=h.a;h.s.classList.remove('hov');b.classList.remove('h');h=null;inside=[];",
+    "const unhover=left=>{if(h){const a=h.a;if(h.v)rs(h.v);h.s.classList.remove('hov');b.classList.remove('h');h=null;inside=[];",
     "return left&&act(a,'leave')}};",
     // A hotspot counts only where it shows: inside the box its screen scrolls in, if it has one.
     "const clip=(r,v)=>({left:Math.max(r.left,v.left),top:Math.max(r.top,v.top),right:Math.min(r.right,v.right),bottom:Math.min(r.bottom,v.bottom)});",
@@ -103,9 +103,13 @@ const NAV_SCRIPT: &str = concat!(
     "const left=inside.filter(a=>!hits.includes(a)),entered=hits.filter(a=>!inside.includes(a));inside=hits;",
     "for(const a of left)if(act(a,'leave'))return;for(const a of entered)if(act(a,'enter'))return;",
     // A hover to a section shows the screen shown last in it; the screen it shows counts as shown.
-    "const top=hits.find(a=>a.dataset.hover),d=top&&top.dataset,to=d&&(d.hoverG&&last[d.hoverG]?'#'+last[d.hoverG]:d.hover);",
-    "const s=to&&!h&&entered.includes(top)&&to!=='#'+under().id&&document.querySelector(to);",
-    "if(s){h={a:top,r:clip(top.getBoundingClientRect(),v),s};seen(s);s.classList.add('hov');b.classList.add('h');inside=[]}};",
+    // A hover that runs actions (`data-hover-run`) shows the screen of the first screen link it
+    // takes, and its variables go back when it ends (at once when it shows nothing).
+    "const top=hits.find(a=>a.dataset.hover||a.dataset.hoverRun);let d=top&&!h&&entered.includes(top)&&top.dataset,sv=null;",
+    "if(d&&d.hoverRun){sv=snap();const o=run(+d.hoverRun,1);d=o?{hover:o.go,hoverG:o.g}:{}}",
+    "const to=d&&d.hover&&(d.hoverG&&last[d.hoverG]?'#'+last[d.hoverG]:d.hover);",
+    "const s=to&&to!=='#'+under().id&&document.querySelector(to);",
+    "if(s){h={a:top,r:clip(top.getBoundingClientRect(),v),s,v:sv};seen(s);s.classList.add('hov');b.classList.add('h');inside=[]}else if(sv)rs(sv)};",
     "document.addEventListener('pointermove',e=>{if(e.pointerType!=='touch')track(e.clientX,e.clientY)});",
     // Scrolling moves hotspots under a pointer that stays still.
     "document.addEventListener('scroll',()=>{if(px!=null)track(px,py)},true);",
@@ -137,8 +141,12 @@ const VAR_SCRIPT: &str = concat!(
     "const rv=(id,mo,n)=>{const v=V[id],c=v&&C[v.c];if(!c||c.d==null||n>32)return;const m=mo(v.c);",
     "const e=v.v.find(x=>x[0]===m)||v.v.find(x=>x[0]===c.d)||v.v[0];if(!e||e[1]===null)return;",
     "return typeof e[1]==='object'?rv(e[1].a,mo,n+1):e[1]};",
+    // Numbers as text as the presenter writes them: big ones in full, never with an exponent.
+    "const big=x=>{const[m,e]=String(Math.abs(x)).split('e+');if(!e)return''+x;const[i,f='']=m.split('.');return(x<0?'-':'')+i+f+'0'.repeat(e-f.length)};",
     "const tx=x=>typeof x==='string'?x:typeof x==='boolean'?''+x:typeof x!=='number'?undefined:",
-    "Math.abs(x)>=9e18?''+x:''+Math.sign(x)*Math.round(Math.abs(x)*100)/100;",
+    "Math.abs(x)>=9e18?big(x):''+Math.sign(x)*Math.round(Math.abs(x)*100)/100;",
+    // Text compares by code points, as `proto.evaluate` does (not by UTF-16 units).
+    "const cp=(x,y)=>{const a=[...x],b=[...y],n=Math.min(a.length,b.length);for(let i=0;i<n;i++){const d=a[i].codePointAt(0)-b[i].codePointAt(0);if(d)return d}return a.length-b.length};",
     "const sm=(x,y)=>typeof x==='number'&&typeof y==='number'?Math.abs(x-y)<=1e-9*Math.max(Math.abs(x),Math.abs(y),1):x===y;",
     "const ap=(o,a)=>{const N=a.every(x=>typeof x==='number'),B=a.every(x=>typeof x==='boolean');",
     "const fold=f=>{if(!N||!a.length)return;let r=a[0];for(let i=1;i<a.length;i++){r=f(r,a[i]);if(r===undefined)return}return isFinite(r)?r:undefined};",
@@ -147,7 +155,7 @@ const VAR_SCRIPT: &str = concat!(
     "case'subtract':return fold((x,y)=>x-y);case'multiply':return fold((x,y)=>x*y);case'divide':return fold((x,y)=>y!==0?x/y:undefined);",
     "case'equals':case'notEqual':{if(a.length<2)return;const q=a.slice(1).every(x=>sm(a[0],x));return o==='equals'?q:!q}",
     "case'less':case'lessOrEqual':case'greater':case'greaterOrEqual':{if(a.length!==2)return;const[x,y]=a;",
-    "if(!(typeof x==='number'&&typeof y==='number'||typeof x==='string'&&typeof y==='string'))return;const c=x<y?-1:x>y?1:0;",
+    "if(!(typeof x==='number'&&typeof y==='number'||typeof x==='string'&&typeof y==='string'))return;const c=typeof x==='number'?(x<y?-1:x>y?1:0):cp(x,y);",
     "return o==='less'?c<0:o==='lessOrEqual'?c<=0:o==='greater'?c>0:c>=0}",
     "case'and':return B&&a.length?a.every(x=>x):undefined;case'or':return B&&a.length?a.some(x=>x):undefined;",
     "case'not':return a.length===1&&typeof a[0]==='boolean'?!a[0]:undefined;",
@@ -158,15 +166,24 @@ const VAR_SCRIPT: &str = concat!(
     "const a=[];for(const x of e.a||[]){const y=ev(x,p,d+1);if(y===undefined)return;a.push(y)}return ap(e.o,a)};",
     // A set variable's value fits its type: numbers and booleans become text for a string variable.
     "const setv=(o,p)=>{const v=V[o.set];if(!v)return;let x='e'in o?ev(o.e,p,0):o.v;if(x==null)return;",
-    "if(v.k==='string')x=tx(x);if(typeof x===v.k)for(const e of v.v)e[1]=x};",
-    "const run=k=>{const p=P[k];let done=0;if(!p)return 0;const x=ops=>{for(const o of ops)",
-    "if('go'in o){if(!done&&go(o.go,o.nt,o))done=1}else if('set'in o)setv(o,p);else if(o.mode)M[o.mode[0]]=o.mode[1];",
-    "else if(o.if){const b=o.if.find(b=>b[0]===null||ev(b[0],p,0)===true);if(b)x(b[1])}};x(p.a);return done};"
+    "if(v.k==='string')x=tx(x);if(typeof x!==v.k)return;for(const e of v.v)e[1]=x;return 1};",
+    // While hovering puts the variables back as they were when the pointer leaves (`snap`, `rs`).
+    "const snap=()=>JSON.stringify([V,M]),rs=s=>{const[a,m]=JSON.parse(s);Object.assign(V,a);for(const k in M)delete M[k];Object.assign(M,m)};",
+    // `x` runs steps and says whether they did anything, as the player's actions do. A `stage`
+    // (mouse up, then click) waits for nothing that left the screen, and the click runs only when
+    // mouse up did nothing. While hovering (`hv`), the first screen link is the screen to show.
+    "const run=(k,hv)=>{const p=P[k];let done=0;if(!p)return 0;const x=ops=>{let did=0;for(const o of ops)",
+    "if('go'in o){if(!done&&(hv?o.go[0]==='#'&&(done=o):go(o.go,o.nt,o)&&(done=1)))did=1}",
+    "else if('set'in o){if(setv(o,p))did=1}else if(o.mode){M[o.mode[0]]=o.mode[1];did=1}",
+    "else if(o.if){const b=o.if.find(b=>b[0]===null||ev(b[0],p,0)===true);if(b&&x(b[1]))did=1}",
+    "else if(o.stage&&!done){if(x(o.stage[0])||x(o.stage[1]))did=1}return did};x(p.a);return done};"
 );
 
 /// What set variable and set variable mode can't change in the page.
 const BOUND: &str = "text, fills and other properties bound to variables (screens show their exported values)";
 const COLOURS: &str = "colour variables and colours in expressions (they give no value in the page)";
+const HOVER_LINKS: &str = "back and open link while hovering (it shows a frame)";
+const HOVER_MOTION: &str = "transitions while hovering (its frame shows at once)";
 const POINTER_TABS: &str = "new tabs from mouse enter or leave (where browsers block them as pop-ups, the link opens in the prototype's tab)";
 
 /// The trigger a hotspot's link answers to in the exported page.
@@ -239,23 +256,36 @@ fn has_vars(actions: &[Action]) -> bool {
 }
 
 impl Programs<'_> {
-    /// Add the program running the actions of `its` (in order) on layer `node`, for trigger `on`
-    /// (None: after a delay), and return its number.
+    /// Add the program running the actions of `its` on layer `node`, for trigger `on` (None: after
+    /// a delay), and return its number. A click's mouse down, mouse up and click run in the
+    /// player's order: mouse down, then (unless it left the screen) mouse up, then the click only
+    /// when mouse up did nothing.
     #[allow(clippy::too_many_arguments)]
     fn add(
         &mut self,
         doc: &Document,
         node: NodeId,
-        its: &[Interaction],
+        its: &[&Interaction],
         on: Option<On>,
         index: &HashMap<NodeId, usize>,
         motions: &mut Vec<(String, String)>,
         left_out: &mut BTreeSet<String>,
     ) -> usize {
-        let mut ops = Vec::new();
+        let (mut down, mut up, mut click) = (Vec::new(), Vec::new(), Vec::new());
         for it in its {
-            ops.extend(self.ops(doc, it, &it.actions, on, index, motions, left_out, 0));
+            let steps = self.ops(doc, it, &it.actions, on, index, motions, left_out, 0);
+            match it.trigger {
+                Trigger::MouseDown => down.extend(steps),
+                Trigger::MouseUp => up.extend(steps),
+                _ => click.extend(steps),
+            }
         }
+        let ops = if down.is_empty() && up.is_empty() {
+            click
+        } else {
+            down.push(json!({"stage": [up, click]}));
+            down
+        };
         if links_in(&ops) > 1 {
             left_out.insert(format!("{}'s links after its first", on.map_or("a delay", On::name)));
         }
@@ -314,6 +344,18 @@ impl Programs<'_> {
                         list.push(json!([cond, self.ops(doc, it, &b.actions, on, index, motions, left_out, depth + 1)]));
                     }
                     out.push(json!({"if": list}));
+                }
+                Action::Back | Action::OpenUrl { .. } if on == Some(On::Hover) => {
+                    left_out.insert(HOVER_LINKS.into());
+                }
+                // While hovering shows its frame at once.
+                Action::Navigate { .. } if on == Some(On::Hover) => {
+                    if it.transition != Transition::Instant {
+                        left_out.insert(HOVER_MOTION.into());
+                    }
+                    if let Some(link) = action_link(doc, &Interaction { transition: Transition::Instant, ..it.clone() }, a, index, left_out) {
+                        out.push(self.link_op(&link, motions));
+                    }
                 }
                 _ => {
                     if matches!(on, Some(On::Enter | On::Leave)) && matches!(a, Action::OpenUrl { url, new_tab: true } if is_web_link(url)) {
@@ -454,13 +496,15 @@ fn script_json(v: &Value) -> String {
     v.to_string().replace('<', "\\u003c").replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029")
 }
 
-/// The most links one run of program steps `ops` meets: each link, and the most of any block of
-/// a conditional.
+/// The most links one run of program steps `ops` meets: each link, the most of any block of a
+/// conditional, and both parts of a stage.
 fn links_in(ops: &[Value]) -> usize {
+    let list = |v: Option<&Value>| v.and_then(Value::as_array).map_or(0, |a| links_in(a));
     ops.iter()
-        .map(|o| match (o.get("go"), o.get("if").and_then(Value::as_array)) {
-            (Some(_), _) => 1,
-            (_, Some(blocks)) => blocks.iter().map(|b| b.get(1).and_then(Value::as_array).map_or(0, |a| links_in(a))).max().unwrap_or(0),
+        .map(|o| match (o.get("go"), o.get("if").and_then(Value::as_array), o.get("stage").and_then(Value::as_array)) {
+            (Some(_), ..) => 1,
+            (_, Some(blocks), _) => blocks.iter().map(|b| list(b.get(1))).max().unwrap_or(0),
+            (.., Some(parts)) => parts.iter().map(|p| list(Some(p))).sum(),
             _ => 0,
         })
         .sum()
@@ -742,8 +786,17 @@ fn links_of(
 ) -> Vec<(On, Link)> {
     let mut links: Vec<(On, Link)> = Vec::new();
     let Some(n) = doc.node(node) else { return links };
+    // The interactions the player runs for each trigger: the first of its kind (a click's mouse
+    // down, mouse up and click each), when any of them sets variables or branches.
+    let firsts = |on: On| -> Vec<&Interaction> {
+        let kinds: &[fn(&Trigger) -> bool] = match on {
+            On::Click => &[|t| *t == Trigger::MouseDown, |t| *t == Trigger::MouseUp, |t| *t == Trigger::OnClick],
+            _ => &[|_| true],
+        };
+        kinds.iter().filter_map(|k| n.interactions.iter().find(|it| On::of(&it.trigger) == Some(on) && k(&it.trigger))).collect()
+    };
     let run: Vec<On> =
-        n.interactions.iter().filter(|it| has_vars(&it.actions)).filter_map(|it| On::of(&it.trigger)).filter(|on| *on != On::Hover).collect();
+        [On::Click, On::Enter, On::Leave, On::Hover].into_iter().filter(|on| firsts(*on).iter().any(|it| has_vars(&it.actions))).collect();
     for it in &n.interactions {
         if matches!(it.trigger, Trigger::AfterDelay { .. }) {
             continue;
@@ -757,25 +810,20 @@ fn links_of(
         }
         if run.contains(&on) {
             if !links.iter().any(|(o, _)| *o == on) {
-                let its: Vec<Interaction> = n.interactions.iter().filter(|i| On::of(&i.trigger) == Some(on)).cloned().collect();
-                links.push((on, Link::Run(programs.add(doc, node, &its, Some(on), index, motions, left_out))));
+                links.push((on, Link::Run(programs.add(doc, node, &firsts(on), Some(on), index, motions, left_out))));
             }
             continue;
         }
         for a in &it.actions {
             let found = match a {
-                Action::SetVariable { .. } | Action::SetVariableMode { .. } | Action::Conditional { .. } => {
-                    left_out.insert("variables and conditionals while hovering (it shows a frame)".into());
-                    None
-                }
                 Action::Back | Action::OpenUrl { .. } if on == On::Hover => {
-                    left_out.insert("back and open link while hovering (it shows a frame)".into());
+                    left_out.insert(HOVER_LINKS.into());
                     None
                 }
                 // While hovering shows its frame at once.
                 Action::Navigate { .. } if on == On::Hover => {
                     if it.transition != Transition::Instant {
-                        left_out.insert("transitions while hovering (its frame shows at once)".into());
+                        left_out.insert(HOVER_MOTION.into());
                     }
                     action_link(doc, &Interaction { transition: Transition::Instant, ..it.clone() }, a, index, left_out)
                 }
@@ -818,7 +866,7 @@ fn delayed_links(
             }
             let it = &Interaction { transition: Transition::Instant, ..it.clone() };
             if has_vars(&it.actions) {
-                out.push((ms, Link::Run(programs.add(doc, node, std::slice::from_ref(it), None, index, motions, left_out))));
+                out.push((ms, Link::Run(programs.add(doc, node, &[it], None, index, motions, left_out))));
                 continue;
             }
             let mut link = None;
