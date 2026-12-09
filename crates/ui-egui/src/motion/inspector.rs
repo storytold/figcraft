@@ -2,7 +2,7 @@
 //!
 //! Laid out like the Design panel: flat `section_header`s, two fields per grid row with a caption
 //! above. Sections: the layer's name, Animations, Transform, Layout,
-//! Appearance and Fill (and Clip while one is selected). Every animatable field shows its value at
+//! Appearance, Text (on a text layer) and Fill (and Clip while one is selected). Every animatable field shows its value at
 //! the playhead and carries a diamond that adds or removes a keyframe there.
 
 use egui::{Align2, CornerRadius, Rect, RichText, Sense, Shape, Stroke, Ui, pos2, vec2};
@@ -86,6 +86,11 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui, rect: Rect, t: &Tokens) {
         widgets::section_header(ui, tr("Appearance"), &[], false);
         appearance_body(app, ui, layer, t);
         widgets::separator(ui);
+        if app.session.doc().ok().and_then(|d| d.node(layer)).is_some_and(|n| n.kind.text().is_some()) {
+            widgets::section_header(ui, tr("Text"), &[], false);
+            text_body(app, ui, layer, t);
+            widgets::separator(ui);
+        }
         // Fill, Stroke and Effects are the Design panel's own rows: the same colour picker, style
         // chips and effect list, so there is nothing to re-implement here.
         let (doc, sel) = {
@@ -234,6 +239,26 @@ fn appearance_body(app: &mut FigApp, ui: &mut Ui, layer: NodeId, t: &Tokens) {
     });
 }
 
+/// A text layer's font size, line height and letter spacing, in the Typography fields' order.
+/// Line height and letter spacing show in their track's unit, or the layer's before it has one.
+fn text_body(app: &mut FigApp, ui: &mut Ui, layer: NodeId, t: &Tokens) {
+    let col = widgets::col_width(ui.available_width()) - 16.0;
+    let unit = |prop| app.session.doc().ok().and_then(|d| d.node(layer)).map_or("%", |n| motion::text_unit(n, prop).suffix());
+    let (line, spacing) = (unit(AnimProperty::LineHeight), unit(AnimProperty::LetterSpacing));
+    widgets::sublabels(ui, tr("Font size"), None);
+    row(ui, ROW_H, |ui| {
+        field(app, ui, layer, AnimProperty::FontSize, 0, "px", col);
+        diamond(app, ui, layer, AnimProperty::FontSize, t);
+    });
+    widgets::sublabels(ui, tr("Line height"), Some(tr("Letter spacing")));
+    row(ui, ROW_H, |ui| {
+        field(app, ui, layer, AnimProperty::LineHeight, 0, line, col);
+        diamond(app, ui, layer, AnimProperty::LineHeight, t);
+        field(app, ui, layer, AnimProperty::LetterSpacing, 0, spacing, col);
+        diamond(app, ui, layer, AnimProperty::LetterSpacing, t);
+    });
+}
+
 /// The first gradient fill's stops (position and colour) and handles, under Fill: each at the
 /// playhead with its keyframe diamond. Nothing for a layer without a gradient fill.
 fn gradient_body(app: &mut FigApp, ui: &mut Ui, layer: NodeId, t: &Tokens) {
@@ -303,7 +328,13 @@ fn field(app: &mut FigApp, ui: &mut Ui, layer: NodeId, prop: AnimProperty, idx: 
 
 fn value_of(app: &FigApp, layer: NodeId, prop: AnimProperty, idx: usize) -> Option<f64> {
     let t = app.ui.motion.playhead_ms;
-    let v = app.session.doc().ok().and_then(|d| d.node(layer)).and_then(|n| motion::value_at(n, prop, t))?;
+    // An Auto line height shows the height its font lays it out with, in the unit its key takes.
+    let v = app
+        .session
+        .doc()
+        .ok()
+        .and_then(|d| d.node(layer))
+        .and_then(|n| motion::value_at(n, prop, t).or_else(|| figcraft_engine::cmd::animation::layout_value(n, prop)))?;
     match v {
         motion::AnimValue::Scalar(x) => Some(x * prop.display_factor()),
         motion::AnimValue::Vec2(p) => Some(if idx == 0 { p.x } else { p.y } * vec_factor(prop)),
@@ -420,5 +451,62 @@ pub(crate) fn add_clip(app: &mut FigApp, layer: NodeId, kind: ClipKind) {
         app.ui.motion.clip_popover = Some((layer, id));
         app.ui.motion.clip_just_opened = true;
         app.ui.motion.easing_target = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AnimProperty, add_key, value_of};
+
+    /// The Text section's diamonds on a new text layer, whose line height is Auto: each adds the
+    /// keyframe it then selects, at the value the field showed.
+    #[test]
+    fn the_text_diamonds_key_a_default_text_layer() {
+        let mut s = figcraft_engine::Session::new();
+        let created = s.execute("text.create", &serde_json::json!({"text": "Hello", "x": 0, "y": 0})).unwrap();
+        let layer = figcraft_doc::NodeId(created["id"].as_u64().unwrap());
+        s.execute("select.set", &serde_json::json!({"ids": [layer]})).unwrap();
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        crate::motion::set_open(&mut u.app, true);
+        for prop in [AnimProperty::FontSize, AnimProperty::LineHeight, AnimProperty::LetterSpacing] {
+            let shown = value_of(&u.app, layer, prop, 0).unwrap_or_else(|| panic!("{prop:?} shows a value"));
+            add_key(&mut u.app, layer, prop, 0);
+            let doc = u.app.session.doc().unwrap();
+            let key = doc.node(layer).unwrap().motion.track(prop).and_then(|t| t.key_at(0)).map(|k| k.value);
+            assert_eq!(key, Some(figcraft_doc::anim::motion::AnimValue::Scalar(shown)), "{prop:?} keyed at the shown value");
+            assert!(u.app.ui.motion.selected.is_some_and(|k| k.property == prop && k.time_ms == 0));
+        }
+    }
+
+    /// Hidden px tracks over a layer that went to % and then Auto: the fields show the layer's own
+    /// line height and spacing in px, the unit their keys take, and key what they show.
+    #[test]
+    fn hidden_text_tracks_show_the_layer_in_their_own_unit() {
+        use figcraft_doc::anim::motion::{AnimValue, TextMeasure};
+        let mut s = figcraft_engine::Session::new();
+        let props = serde_json::json!({"fontSize": 10, "lineHeight": 13.5, "letterSpacing": 0.7});
+        let created = s.execute("text.create", &serde_json::json!({"text": "Hello", "x": 0, "y": 0, "props": props})).unwrap();
+        let layer = figcraft_doc::NodeId(created["id"].as_u64().unwrap());
+        s.execute("select.set", &serde_json::json!({"ids": [layer]})).unwrap();
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        crate::motion::set_open(&mut u.app, true);
+        let text = [AnimProperty::LineHeight, AnimProperty::LetterSpacing];
+        for prop in text {
+            add_key(&mut u.app, layer, prop, 1000);
+            u.app.session.execute("motion.track", &serde_json::json!({"node": layer.0, "property": prop.name(), "visible": false})).unwrap();
+        }
+        u.app.session.execute("node.set", &serde_json::json!({"id": layer.0, "props": {"lineHeight": "135%", "letterSpacing": "2%"}})).unwrap();
+        let near = |a: Option<f64>, b: f64| a.is_some_and(|a| (a - b).abs() < 1e-9);
+        assert!(near(value_of(&u.app, layer, AnimProperty::LineHeight, 0), 13.5), "135% of 10 px in px, not 135");
+        assert!(near(value_of(&u.app, layer, AnimProperty::LetterSpacing, 0), 0.2), "2% of 10 px in px, not 2");
+
+        u.app.session.execute("node.set", &serde_json::json!({"id": layer.0, "props": {"lineHeight": "auto"}})).unwrap();
+        let doc = u.app.session.doc().unwrap();
+        let style = doc.node(layer).unwrap().kind.text().unwrap().style.clone();
+        let px = figcraft_engine::cmd::animation::LaidOutText.auto_line_height(&style).expect("the font's line height");
+        assert!(near(value_of(&u.app, layer, AnimProperty::LineHeight, 0), px), "Auto in px");
+        let doc = u.app.session.doc().unwrap();
+        let base = figcraft_doc::anim::motion::base_value(doc.node(layer).unwrap(), AnimProperty::LetterSpacing);
+        assert!(matches!(base, Some(AnimValue::Scalar(v)) if (v - 0.2).abs() < 1e-9), "what a new key starts from, in px");
     }
 }
