@@ -336,7 +336,12 @@ than that can't show them, so the app doesn't publish such a plugin there, and i
 from it is refused ("it asks for network access, which a plugin directory can't show yet").
 A plugin that enables team libraries is listed with them, each entry of its
 `permissions.teamLibraries` checked when it is published (a share link of a library's file or a
-server's address, read as the app reads it; anything else refuses the plugin); a server older than
+server's address, read as the app reads it; anything else refuses the plugin). Anyone who can
+reach the directory can download the plugin with its manifest, so an entry that carries a link's
+token (or any key beyond the server, file, certificate pin and `team=1`) is refused too, by the
+app before it sends anything and by the server: name a library by its team-list link
+(`figcraft://join?…&file=…&team=1`) or as `ws://host:port/?file=…`, which enables the same file,
+and let the plugin pass the link it is given to `library.add`. A server older than
 that can't show them, so the app doesn't publish such a plugin there either, and installing one
 from it is refused ("it enables team libraries, which this server's plugin directory can't show").
 `plugin.directory.unpublish` (or the operator's `figcraft-server plugins

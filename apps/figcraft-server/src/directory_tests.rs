@@ -233,9 +233,11 @@ fn web_folder(root: &Path, version: &str, hosts: &[&str]) -> std::path::PathBuf 
 const WEB: &str = "org.example.web";
 
 const TEAM: &str = "org.example.team-kit";
-/// A share link of file `f1` on a server (with a token, which no entry keeps) and another server.
-const KIT_LINK: &str = "figcraft://join?host=127.0.0.1:7878&file=f1&token=0123456789abcdef";
+/// The team-list link of file `f1` on a server (it holds no token), and another server.
+const KIT_LINK: &str = "figcraft://join?host=127.0.0.1:7878&file=f1&team=1";
 const KIT_SERVER: &str = "127.0.0.1:7879";
+/// A share link of the same file with its token, which no directory may hand out.
+const KIT_TOKEN: &str = "0123456789abcdef";
 
 /// A manifest whose plugin enables the team libraries `links` (plugin API 11).
 fn team_manifest(version: &str, links: &[&str]) -> String {
@@ -269,7 +271,7 @@ fn a_plugin_that_enables_team_libraries_is_kept_and_listed_with_them() {
     let dir = TempDir::new("plugins-team-store");
     let mut store = Store::open(dir.path(), cfg(dir.path(), |_| {})).unwrap();
     let d = store.directory();
-    let e = d.publish(&team_bundle("1.0.0", &[KIT_LINK, KIT_SERVER, "figcraft://join?host=127.0.0.1:7878&file=f1&team=1"])).unwrap();
+    let e = d.publish(&team_bundle("1.0.0", &[KIT_LINK, KIT_SERVER, "ws://127.0.0.1:7878/?file=f1"])).unwrap();
     assert_eq!(serde_json::to_value(&e.team_libraries).unwrap(), kit_libraries(), "two links of one file are one library");
     assert!(d.publish(&bundle(ID, "1.0.0")).unwrap().team_libraries.is_empty());
     assert_eq!(serde_json::to_value(&d.list("team").first().unwrap().team_libraries).unwrap(), kit_libraries());
@@ -278,15 +280,30 @@ fn a_plugin_that_enables_team_libraries_is_kept_and_listed_with_them() {
         let why = d.publish(&team_bundle("2.0.0", &[bad])).unwrap_err();
         assert!(why.contains("teamLibraries") && why.contains("share link"), "{bad}: {why}");
     }
+    // A link that carries a token (or another key) isn't kept: the bundle, served as it is to
+    // anyone who can reach the server, would hand it out.
+    for leaky in [
+        format!("figcraft://join?host=127.0.0.1:7878&file=f1&token={KIT_TOKEN}"),
+        format!("ws://127.0.0.1:7878/?file=f1&token={KIT_TOKEN}"),
+        format!("ws://127.0.0.1:7878/?file=f1&secret={KIT_TOKEN}"),
+    ] {
+        let why = d.publish(&team_bundle("2.0.0", &[KIT_SERVER, &leaky])).unwrap_err();
+        assert!(why.contains("entry 2 of `permissions.teamLibraries` carries a token"), "{leaky}: {why}");
+        assert!(!why.contains(KIT_TOKEN), "the refusal doesn't echo it");
+    }
+    assert_eq!(d.fetch(TEAM, None).unwrap().0.version, "1.0.0", "nothing was kept");
     // Publishing it the newer way does the same; it still needs the key.
     assert!(matches!(d.handle(true, PluginReq::PublishWithTeamLibraries { bundle: team_bundle("1.1.0", &[KIT_SERVER]) }),
         PluginReply::Published(e) if e.team_libraries.len() == 1));
     assert!(matches!(d.handle(false, PluginReq::PublishWithTeamLibraries { bundle: team_bundle("1.2.0", &[KIT_SERVER]) }),
         PluginReply::Failed { reason } if reason.contains("key")));
     drop(store);
-    // Kept across a restart, without the link's token.
-    let index = std::fs::read_to_string(dir.path().join(PLUGINS).join(INDEX)).unwrap();
-    assert!(index.contains("teamLibraries") && !index.contains("0123456789abcdef"), "{index}");
+    // Kept across a restart, and nothing kept holds a token.
+    for file in std::fs::read_dir(dir.path().join(PLUGINS)).unwrap() {
+        let bytes = std::fs::read(file.unwrap().path()).unwrap();
+        assert!(!bytes.windows(KIT_TOKEN.len()).any(|w| w == KIT_TOKEN.as_bytes()));
+    }
+    assert!(std::fs::read_to_string(dir.path().join(PLUGINS).join(INDEX)).unwrap().contains("teamLibraries"));
     let mut store = Store::open(dir.path(), cfg(dir.path(), |_| {})).unwrap();
     assert_eq!(store.directory().fetch(TEAM, None).unwrap().0.team_libraries.len(), 1);
 }
@@ -305,12 +322,18 @@ fn publish_browse_install_and_update_a_plugin_that_enables_team_libraries_over_t
         json!({"path": team_folder(dir.path(), "1.0.0", &[KIT_LINK, KIT_SERVER]), "server": with_key}),
     );
     assert_eq!(r["published"]["teamLibraries"], kit_libraries());
+    // A version naming a link with its token is refused before it is sent.
+    let leaky = format!("ws://127.0.0.1:7878/?file=f1&token={KIT_TOKEN}");
+    let e = publisher
+        .execute("plugin.directory.publish", &json!({"path": team_folder(dir.path(), "1.0.5", &[&leaky]), "server": with_key}))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("carries a token") && !e.contains(KIT_TOKEN), "{e}");
     // Browsing lists its libraries; installing needs them approved.
     let mut user = session("Bo");
     let listed = ex(&mut user, "plugin.directory.list", json!({"server": plain}));
     let p = listed["plugins"][0].clone();
-    assert_eq!((p["id"].as_str(), p["teamLibraries"].clone()), (Some(TEAM), kit_libraries()));
-    assert!(!listed.to_string().contains("0123456789abcdef"), "no token is listed");
+    assert_eq!((p["id"].as_str(), p["version"].as_str(), p["teamLibraries"].clone()), (Some(TEAM), Some("1.0.0"), kit_libraries()));
     assert!(user.execute("plugin.directory.install", &json!({"id": TEAM})).unwrap_err().to_string().contains("team libraries"));
     let e = user.execute("plugin.directory.install", &json!({"id": TEAM, "confirm": true})).unwrap_err().to_string();
     assert!(e.contains("`teamLibraries`") && e.contains("ws://127.0.0.1:7878/ file f1"), "the libraries need approving too: {e}");

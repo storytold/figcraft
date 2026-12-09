@@ -478,7 +478,20 @@ fn publish_team(s: &mut Session, tag: &str, version: &str, links: &[&str]) -> cr
     r
 }
 
-const KIT: &str = "figcraft://join?host=127.0.0.1:7878&file=f1&token=0123456789abcdef";
+/// The team-list link of file `f1` (it holds no token).
+const KIT: &str = "figcraft://join?host=127.0.0.1:7878&file=f1&team=1";
+
+/// A link's token would reach everyone who can fetch the bundle from the directory: publishing
+/// refuses it before anything is sent.
+#[test]
+fn publishing_refuses_a_team_library_link_that_carries_a_token() {
+    let (mut s, d) = session();
+    for leaky in ["figcraft://join?host=127.0.0.1:7878&file=f1&token=0123456789abcdef", "ws://127.0.0.1:7878/?file=f1&token=0123456789abcdef"] {
+        let e = publish_team(&mut s, "team-token", "1.0.0", &[KIT, leaky]).unwrap_err().to_string();
+        assert!(e.contains("entry 2 of `permissions.teamLibraries` carries a token") && !e.contains("0123456789abcdef"), "{e}");
+    }
+    assert!(d.lock().unwrap().requests.is_empty(), "nothing was sent");
+}
 
 #[test]
 fn a_plugin_that_enables_team_libraries_is_listed_with_them_and_installs_once_they_are_approved() {

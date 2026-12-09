@@ -21,7 +21,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use figcraft_collab::address::{TeamLibrary, team_library};
+use figcraft_collab::address::{PUBLISHED_CREDENTIAL, TeamLibrary, carries_credential, team_library};
 use figcraft_collab::message::{PluginEntry, PluginReply, PluginReq};
 use figcraft_collab_net::net::Bucket;
 use figcraft_plugin::bundle::{Bundle, compare_versions, parse_version, sha256_hex};
@@ -75,11 +75,15 @@ fn valid_sha(s: &str) -> bool {
 
 /// The team libraries a manifest's `permissions.teamLibraries` names, read as the app admits them
 /// (the server and file of each, never a link's token), in the manifest's order without
-/// duplicates; an entry that reads as no share link or server address refuses the plugin.
+/// duplicates; an entry that reads as no share link or server address refuses the plugin, and so
+/// does one that carries a token: the bundle is served as it is to anyone who can reach the server.
 fn team_libraries(links: &[String]) -> Result<Vec<TeamLibrary>, String> {
     let mut out: Vec<TeamLibrary> = Vec::new();
     for (i, link) in links.iter().enumerate() {
         let t = team_library(link).map_err(|why| format!("entry {} of `permissions.teamLibraries` {why}", i + 1))?;
+        if carries_credential(link) {
+            return Err(format!("entry {} of `permissions.teamLibraries` {PUBLISHED_CREDENTIAL}", i + 1));
+        }
         if !out.contains(&t) {
             out.push(t);
         }

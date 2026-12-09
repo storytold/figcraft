@@ -150,6 +150,21 @@ pub fn team_library(entry: &str) -> Result<TeamLibrary, &'static str> {
     Ok(TeamLibrary { server, file })
 }
 
+/// Keys a team library link may have that name no credential: the server, the file, a pinned
+/// certificate and the team-list flag.
+const PUBLIC_LINK_KEYS: [&str; 5] = ["host", "server", "file", "cert", "team"];
+
+/// Why an entry that [`carries_credential`] isn't published (it follows the entry's place).
+pub const PUBLISHED_CREDENTIAL: &str = "carries a token (or another key a share link may hold): a plugin directory gives the whole plugin to anyone who can reach it, so name the library without it, by its team-list link (figcraft://join?…&team=1) or as ws://host:port/?file=…";
+
+/// Whether `entry` (a share link or server address) carries more than which server and file it
+/// names: a `token`, or any other key a link may hold. Such an entry mustn't be published where
+/// anyone can read it, as in a plugin directory's bundles.
+pub fn carries_credential(entry: &str) -> bool {
+    let Some((_, query)) = entry.trim().split_once('?') else { return false };
+    query.split('&').filter(|p| !p.is_empty()).any(|p| !PUBLIC_LINK_KEYS.contains(&p.split_once('=').map_or(p, |(k, _)| k)))
+}
+
 /// `ws(s)://host:port/path/` of an address (the host's name in lower case); a path with `.` or
 /// `..` segments isn't one.
 fn endpoint(a: &Address) -> Result<String, &'static str> {

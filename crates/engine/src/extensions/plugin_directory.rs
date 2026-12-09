@@ -495,6 +495,10 @@ fn publish(s: &mut Session, p: &Value) -> Result<Value> {
     let permissions = bundle.check().map_err(|e| bad(cmd, e))?.permissions;
     let network = permissions.network.is_some();
     let teams = !permissions.team_libraries.is_empty();
+    // A link's token would reach everyone who can fetch the bundle: the server refuses it too.
+    if let Some(i) = permissions.team_libraries.iter().position(|l| figcraft_collab::address::carries_credential(l)) {
+        return Err(bad(cmd, format!("entry {} of `permissions.teamLibraries` {}", i + 1, figcraft_collab::address::PUBLISHED_CREDENTIAL)));
+    }
     let bytes = bundle.encode();
     if bytes.len() > MAX_BUNDLE {
         return Err(bad(cmd, format!("the plugin is larger than {} MiB", MAX_BUNDLE >> 20)));
