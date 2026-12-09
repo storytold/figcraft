@@ -64,8 +64,10 @@ const MAX_BORDER: i32 = 64;
 /// window reaches that far past the work area, as a maximized window with the system's frame
 /// does, or its visible part would stop that far short of the screen's edges (#3350). When the
 /// work area is the whole monitor (an auto-hidden taskbar), the window's bottom stays a row above
-/// the monitor's: the shell takes a window covering the whole monitor for a full-screen one and
-/// then won't bring the hidden taskbar up.
+/// the monitor's: the shell takes a window without a caption whose rect covers the whole monitor
+/// for a full-screen one and then won't bring the hidden taskbar up. It compares the window's rect,
+/// invisible border included, so that border can't reach past the bottom there, and the visible
+/// part ends the border and a row above the screen's bottom edge, as it did before (#2782).
 #[cfg(any(windows, test))]
 pub fn maximized_rect(monitor: [i32; 4], work: [i32; 4], border: [i32; 4]) -> [i32; 4] {
     let [bl, bt, br, bb] = border.map(|b| if (0..=MAX_BORDER).contains(&b) { b } else { 0 });
@@ -262,7 +264,11 @@ mod window_frame_tests {
         let monitor = [0, 0, 1920, 1080];
         let [l, t, r, b] = maximized_rect(monitor, monitor, [7; 4]);
         assert_eq!([l, t, r], [-7, -7, 1927], "no gap at the left, top and right");
-        assert!(b < 1080, "the bottom row stays uncovered, so the taskbar can come up");
+        assert_eq!(b, 1079, "the window's rect leaves the bottom row uncovered, so the taskbar can come up");
+        // Its visible part: the work area but the border and that row at the bottom.
+        assert_eq!([l + 7, t + 7, r - 7, b - 7], [0, 0, 1920, 1072]);
+        // Without a border reading, only the row.
+        assert_eq!(maximized_rect(monitor, monitor, [0; 4]), [0, 0, 1920, 1079]);
     }
 
     #[test]
