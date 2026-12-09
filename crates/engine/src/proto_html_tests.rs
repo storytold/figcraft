@@ -33,7 +33,7 @@ fn clicks_become_links_between_screens_and_the_rest_is_reported() {
     );
     ex(&mut s, "proto.interaction.add", json!({"id": back, "action": {"type": "back"}}));
     ex(&mut s, "proto.interaction.add", json!({"id": bad, "action": {"type": "openUrl", "url": "javascript:alert(1)"}}));
-    ex(&mut s, "proto.interaction.add", json!({"id": a, "trigger": {"type": "onPress"}, "action": {"type": "navigate", "dest": b}}));
+    ex(&mut s, "proto.interaction.add", json!({"id": a, "trigger": {"type": "keyPress", "key": "Space"}, "action": {"type": "navigate", "dest": b}}));
     ex(&mut s, "proto.flow.add", json!({"start": b}));
 
     let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
@@ -48,7 +48,7 @@ fn clicks_become_links_between_screens_and_the_rest_is_reported() {
     assert!(html.find("id=\"s1\"").unwrap() > html.find("id=\"s0\"").unwrap(), "the start screen comes last, after the screens that hide it");
     assert!(home.contains("data:image/png;base64,"), "the screen's image is inside the file");
     let warnings = r["warnings"].to_string();
-    assert!(warnings.contains("While pressing") && warnings.contains("http") && warnings.contains("after its first"), "{warnings}");
+    assert!(warnings.contains("Key/Gamepad") && warnings.contains("http") && warnings.contains("after its first"), "{warnings}");
 }
 
 #[test]
@@ -780,6 +780,17 @@ const tap = (id, label) => { sections.find(s => s.id === id).anchors.find(a => a
 const anchor = (id, label) => (id ? sections.find(s => s.id === id).anchors.find(a => a.label === label) : { closest: () => null });
 const press = (id, label) => downs.forEach(f => f({ button: 0, pointerType: 'mouse', target: anchor(id, label) }));
 const release = (id, label) => ups.forEach(f => f({ button: 0, pointerType: 'mouse', target: anchor(id, label) }));
+// A press with a pointer (`'mouse'`, `'touch'`, `'pen'`) at the middle of a layer's hotspot,
+// `drag(dx, dy)` moves it that far from where it went down, and `lift()` ends it.
+let pid = 0, at0 = [0, 0];
+const hold = (id, label, pointerType = 'mouse') => {
+  const r = anchor(id, label).getBoundingClientRect();
+  at0 = [(r.left + r.right) / 2, (r.top + r.bottom) / 2];
+  pid++;
+  downs.forEach(f => f({ button: 0, pointerType, pointerId: pid, clientX: at0[0], clientY: at0[1], target: anchor(id, label) }));
+};
+const drag = (dx, dy, pointerType = 'mouse') => moves.forEach(f => f({ pointerType, pointerId: pid, clientX: at0[0] + dx, clientY: at0[1] + dy }));
+const lift = (pointerType = 'mouse') => ups.forEach(f => f({ button: 0, pointerType, pointerId: pid, target: { closest: () => null } }));
 const mclick = (id, label) => { press(id, label); release(id, label); const a = anchor(id, label); clicks.forEach(l => l({ target: a, detail: 1, preventDefault() {} })); };
 // The mouse moves to the middle of a layer's hotspot, or out of the window without `id`.
 const point = (id, label) => {
@@ -1426,4 +1437,110 @@ fn text_order_and_big_numbers_match_the_presenters_expressions() {
     let Some(r) = play(&html, scenario) else { return };
     assert_eq!(r["order"]["hash"], "#s1", "text compares by code point: {r}");
     assert_eq!(r["digits"]["hash"], "#s1", "a big number joins without an exponent: {r}");
+}
+
+#[test]
+fn on_drag_and_while_pressing_become_handlers_of_the_page_script() {
+    let mut s = Session::new();
+    let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100, "name": "Home"})));
+    let b = idv(&ex(&mut s, "frame.create", json!({"x": 200, "y": 0, "width": 100, "height": 100, "name": "Next"})));
+    let c = idv(&ex(&mut s, "frame.create", json!({"x": 400, "y": 0, "width": 100, "height": 100, "name": "Peek"})));
+    let layer = |s: &mut Session, parent: NodeId, x: i64, y: i64, name: &str| {
+        idv(&ex(s, "shape.rectangle", json!({"x": x, "y": y, "width": 20, "height": 20, "parent": parent, "name": name})))
+    };
+    let (swipe, hold) = (layer(&mut s, a, 40, 40, "Swipe"), layer(&mut s, a, 0, 0, "Hold"));
+    let (web, odd) = (layer(&mut s, a, 70, 70, "Web"), layer(&mut s, a, 0, 70, "Odd"));
+    let back = layer(&mut s, b, 40, 40, "Back");
+    let add = |s: &mut Session, id: NodeId, trigger: &str, action: Value, transition: Value| {
+        ex(s, "proto.interaction.add", json!({"id": id, "trigger": {"type": trigger}, "action": action, "transition": transition}));
+    };
+    let instant = || json!({"type": "instant"});
+    add(&mut s, swipe, "onDrag", json!({"type": "navigate", "dest": b}), json!({"type": "push", "direction": "left"}));
+    add(&mut s, swipe, "onClick", json!({"type": "navigate", "dest": c}), instant());
+    add(&mut s, hold, "onPress", json!({"type": "navigate", "dest": c}), instant());
+    add(&mut s, web, "onDrag", json!({"type": "openUrl", "url": "https://example.com/drag", "newTab": true}), instant());
+    add(&mut s, back, "onDrag", json!({"type": "back"}), instant());
+    // What the page still can't play on these triggers stays reported.
+    add(&mut s, odd, "onDrag", json!({"type": "openOverlay", "dest": c}), instant());
+    add(&mut s, odd, "onPress", json!({"type": "back"}), json!({"type": "dissolve"}));
+
+    let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
+    let html = html_of(&r);
+    let home = screen(&html, 0);
+    assert!(home.contains("<a data-drag-d=\"l\" data-drag=\"#s1\" data-drag-t=\""), "a drag left pushes to Next: {home}");
+    assert!(home.contains("href=\"#s2\""), "and a click on the same layer opens Peek: {home}");
+    assert!(home.contains("<a data-press=\"#s2\" aria-label=\"Hold\""), "while pressing shows Peek: {home}");
+    assert!(home.contains("data-drag=\"https://example.com/drag\" data-drag-blank"), "{home}");
+    assert!(screen(&html, 1).contains("<a data-drag=\"back\""), "{}", screen(&html, 1));
+    for js in ["addEventListener('pointerdown'", "act(a,'drag')", "Math.hypot(x,y)<=6", "h={a,p:1,s,v:sv}", "'pointercancel',lift", "{passive:false}"]
+    {
+        assert!(html.contains(js), "the script handles drags and presses: {js}");
+    }
+    assert!(!html.contains("http://") && !html.contains("@font-face"), "no network or fonts");
+    let warnings = r["warnings"].to_string();
+    for w in ["On drag", "While pressing"] {
+        assert!(!warnings.contains(w), "{w} is exported: {warnings}");
+    }
+    for w in ["overlays", "back and open link while pressing", "new tabs from a drag"] {
+        assert!(warnings.contains(w), "{w}: {warnings}");
+    }
+
+    let scenario = "hold('s0', 'Swipe'); drag(-4, 0); step(10, 'small'); drag(-20, 3); lift(); tap('s0', 'Swipe'); step(20, 'dragged'); \
+                    hold('s1', 'Back', 'touch'); drag(2, 30, 'touch'); lift('touch'); step(30, 'back'); \
+                    hold('s0', 'Swipe'); drag(20, 0); lift(); step(40, 'wrongWay'); \
+                    hold('s0', 'Hold'); step(50, 'pressing'); drag(60, 60); step(60, 'moved'); lift(); step(70, 'released'); \
+                    hold('s0', 'Hold', 'touch'); step(80, 'touchPress'); lift('touch'); step(90, 'touchReleased'); \
+                    hold('s0', 'Web'); drag(0, -10); lift(); step(100, 'web'); tap('s0', 'Swipe'); step(110, 'click');";
+    let Some(r) = play(&html, scenario) else { return };
+    assert_eq!(r["small"]["hash"], "", "a move within the threshold is no drag yet: {r}");
+    assert_eq!(r["dragged"]["hash"], "#s1", "the drag its transition's way follows the link, and is no click: {r}");
+    assert_eq!(r["back"]["hash"], "", "a touch drag goes back: {r}");
+    assert_eq!(r["wrongWay"]["visits"], json!(["#s1", ""]), "a drag the other way starts nothing: {r}");
+    assert_eq!(r["pressing"]["hover"], "s2", "pressing shows its screen: {r}");
+    assert_eq!(r["moved"]["hover"], "s2", "wherever the pointer goes while it lasts: {r}");
+    assert_eq!(r["released"]["hover"], Value::Null, "the release returns to the screen it came from: {r}");
+    assert_eq!(r["released"]["visits"], json!(["#s1", ""]), "pressing makes no history entry: {r}");
+    assert_eq!(r["touchPress"]["hover"], "s2", "a finger presses too: {r}");
+    assert_eq!(r["touchReleased"]["hover"], Value::Null, "{r}");
+    assert_eq!(r["web"]["opened"], json!(["https://example.com/drag"]), "a drag opens its web link: {r}");
+    assert_eq!(r["click"]["hash"], "#s2", "a press without a move is still a click: {r}");
+}
+
+#[test]
+fn on_drag_and_while_pressing_run_their_variables_and_pressing_puts_them_back() {
+    let mut s = Session::new();
+    let (home, _) = if_else_prototype(&mut s);
+    let frames = s.doc().unwrap().top_frames(s.page().unwrap());
+    let layer = |s: &mut Session, y: i64, name: &str| {
+        idv(&ex(s, "shape.rectangle", json!({"x": 10, "y": y, "width": 20, "height": 20, "parent": home, "name": name})))
+    };
+    let (peek, swipe) = (layer(&mut s, 40, "Peek"), layer(&mut s, 70, "Swipe"));
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": peek, "trigger": {"type": "onPress"}, "actions": [
+            {"type": "setVariable", "variable": "open", "expression": "not open"},
+            {"type": "conditional", "blocks": [
+                {"expression": "open", "actions": [{"type": "navigate", "dest": frames[1]}]},
+                {"actions": [{"type": "navigate", "dest": frames[2]}]},
+            ]},
+        ]}),
+    );
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": swipe, "trigger": {"type": "onDrag"}, "action": {"type": "setVariable", "variable": "open", "value": true}}),
+    );
+    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+    let home = screen(&html, 0);
+    assert!(home.contains("data-press-run=\"") && home.contains("data-drag-run=\""), "{home}");
+    let scenario = "hold('s0', 'Peek'); step(10, 'first'); lift(); step(20, 'released'); hold('s0', 'Peek'); step(30, 'again'); lift(); \
+                    hold('s0', 'Swipe'); drag(0, 10); lift(); advance(40); hold('s0', 'Peek'); step(50, 'afterDrag'); lift(); \
+                    advance(60); tap('s0', 'Go'); step(70, 'go');";
+    let Some(r) = play(&html, scenario) else { return };
+    assert_eq!(r["first"]["hover"], "s1", "the press toggled open to true: {r}");
+    assert_eq!(r["released"]["hover"], Value::Null, "{r}");
+    assert_eq!(r["again"]["hover"], "s1", "the release put the variable back: {r}");
+    assert_eq!(r["afterDrag"]["hover"], "s2", "the drag set open, which the press toggles off: {r}");
+    assert_eq!(r["go"]["hash"], "#s1", "the drag's value stays: {r}");
 }
