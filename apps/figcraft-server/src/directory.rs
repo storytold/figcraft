@@ -14,14 +14,22 @@
 //! system, and a fetch reads the file back and checks its hash before sending it. Caps: bundle
 //! size, versions kept and bytes kept; fetches share a budget of bytes per second, so a crowd of
 //! downloads can't queue more than a bounded amount of data.
+//!
+//! Installs are counted per plugin, all its versions together: a bundle sent to an address counts
+//! once, and again from that address only the next day (UTC), so refreshing or reinstalling
+//! doesn't inflate it. Every version's entry in `index.json` holds its plugin's count (an index
+//! from before the counts reads as none yet). Which addresses were counted today is kept in
+//! memory only, at most [`MAX_COUNTED`] of them.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use figcraft_collab::message::{PluginEntry, PluginReply, PluginReq};
+use figcraft_collab_net::hub::ip_key;
 use figcraft_collab_net::net::Bucket;
 use figcraft_plugin::bundle::{Bundle, compare_versions, parse_version, sha256_hex};
 use figcraft_plugin::manifest::Access;
@@ -41,6 +49,11 @@ const SERVE_MIB_PER_SEC: f64 = 32.0;
 /// take it all (see `abuse`).
 const SERVE_BURST_MIB: f64 = 512.0;
 const MIB: f64 = (1 << 20) as f64;
+/// Most address and plugin pairs counted in one day: past it, downloads that day count no more
+/// installs, so a flood of addresses costs bounded memory and can't inflate the counts further.
+pub const MAX_COUNTED: usize = 100_000;
+/// Seconds in a day, for the day (since 1970, UTC) [`Directory::count_install`] counts in.
+pub const DAY: u64 = 86_400;
 
 /// What the directory enforces.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -61,6 +74,10 @@ pub struct Directory {
     served: Bucket,
     /// `index.json` couldn't be read: nothing is written over it until the operator fixes it.
     broken: bool,
+    /// The addresses (their [`ip_key`]) whose downloads of a plugin counted as installs on day
+    /// `counted_day`.
+    counted: HashSet<(IpAddr, String)>,
+    counted_day: u64,
 }
 
 /// A plugin id as manifests have them (letters, digits, `.`, `-`, `_`; 1–128).
@@ -83,7 +100,15 @@ impl Directory {
     pub fn open(root: &Path, cfg: DirectoryConfig) -> (Directory, Vec<String>) {
         let dir = root.join(PLUGINS);
         let burst = (2 * cfg.max_plugin_bytes) as f64 / MIB;
-        let mut d = Directory { dir, cfg, entries: Vec::new(), served: Bucket::new(SERVE_MIB_PER_SEC, burst.max(SERVE_BURST_MIB)), broken: false };
+        let mut d = Directory {
+            dir,
+            cfg,
+            entries: Vec::new(),
+            served: Bucket::new(SERVE_MIB_PER_SEC, burst.max(SERVE_BURST_MIB)),
+            broken: false,
+            counted: HashSet::new(),
+            counted_day: 0,
+        };
         let mut problems = Vec::new();
         let index = d.dir.join(INDEX);
         let _ = fs::remove_file(disk::temp_of(&index));
@@ -111,7 +136,43 @@ impl Directory {
             }
             d.entries.push(e);
         }
+        // Every version carries its plugin's count (none yet in an index from before the counts).
+        let ids: Vec<String> = d.entries.iter().map(|e| e.id.clone()).collect();
+        for id in ids {
+            let n = d.installs(&id);
+            d.entries.iter_mut().filter(|e| e.id == id).for_each(|e| e.installs = Some(n));
+        }
         (d, problems)
+    }
+
+    /// How many times plugin `id` was installed (0 when it's unknown).
+    pub fn installs(&self, id: &str) -> u64 {
+        self.entries.iter().filter(|e| e.id == id).filter_map(|e| e.installs).max().unwrap_or(0)
+    }
+
+    /// Count a download of plugin `id`'s bundle by `who` on `day` (days since 1970, UTC) as an
+    /// install, unless that address (its [`ip_key`]) already counted for it that day; the
+    /// plugin's count after it, or `None` when the directory has no such plugin. A count that
+    /// can't be written to disk stays in memory and is written with the next change.
+    pub fn count_install(&mut self, who: IpAddr, id: &str, day: u64) -> Option<u64> {
+        if !self.entries.iter().any(|e| e.id == id) {
+            return None;
+        }
+        if day != self.counted_day {
+            self.counted.clear();
+            self.counted_day = day;
+        }
+        let n = self.installs(id);
+        let key = (ip_key(who), id.to_string());
+        if self.counted.len() >= MAX_COUNTED || self.counted.contains(&key) {
+            return Some(n);
+        }
+        self.counted.insert(key);
+        self.entries.iter_mut().filter(|e| e.id == id).for_each(|e| e.installs = Some(n + 1));
+        if let Err(e) = self.save() {
+            log::warn!("plugin directory: couldn't keep the install count of {id}: {e}");
+        }
+        Some(n + 1)
     }
 
     fn file(&self, sha: &str) -> PathBuf {
@@ -252,6 +313,8 @@ impl Directory {
             published: now(),
             versions: Vec::new(),
             hosts: m.permissions.network.as_ref().map(|n| n.allowed_domains.clone()).unwrap_or_default(),
+            // A new version carries on its plugin's count.
+            installs: Some(self.installs(&m.id)),
         };
         fs::create_dir_all(&self.dir).map_err(|e| format!("couldn't keep the plugin: {e}"))?;
         let file = self.file(&sha);

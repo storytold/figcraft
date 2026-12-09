@@ -5,9 +5,9 @@ use figcraft_doc::{Document, NodeId, NodeKind};
 use crate::change::{Change, Json, Prop};
 use crate::message::{
     Accepted, Access, Admin, AdminReply, CatchUp, ClientMsg, Detached, EditingText, FileDetached, FileInfo, FileRow, FileUsage, Hello, HostInfo,
-    LibraryReply, LibraryReq, LinkInfo, Manage, NewLink, OpenHosting, OpenLibrary, OpenPlugins, PROTOCOL, Peer, PluginEntry, PluginReply, PluginReq,
-    Presence, Processed, ReportInfo, Resume, ServerMsg, Signal, Usage, WIRE_VERSION, WeekActions, client_version, decode, decode_json, encode,
-    encode_json, reads_plugin_hosts,
+    LibraryReply, LibraryReq, LinkInfo, Manage, NewLink, OpenHosting, OpenLibrary, OpenPlugins, PLUGIN_HOSTS, PROTOCOL, Peer, PluginEntry,
+    PluginReply, PluginReq, Presence, Processed, ReportInfo, Resume, ServerMsg, Signal, Usage, WIRE_VERSION, WeekActions, client_version, decode,
+    decode_json, encode, encode_json, reads_plugin_hosts, reads_plugin_installs,
 };
 use crate::sim::Rng;
 use crate::{Error, Replica, diff};
@@ -28,16 +28,60 @@ fn plugin_entries_carry_their_hosts_only_in_the_newer_answers() {
     assert_eq!(back(old(&PluginReply::Published(entry.clone()))), PluginReply::Published(without.clone()));
     // A server answers each client in the form it reads; a client reads both the same way.
     let list = PluginReply::List(vec![entry.clone()]);
-    assert_eq!(list.clone().for_client(true), PluginReply::ListWithHosts(vec![entry.clone()]));
-    assert_eq!(list.clone().for_client(false), list);
-    assert_eq!(PluginReply::Ready { publisher: true }.for_client(true), PluginReply::ReadyWithHosts { publisher: true });
-    assert_eq!(PluginReply::Ready { publisher: true }.for_client(false), PluginReply::Ready { publisher: true });
-    assert_eq!(back(old(&list.clone().for_client(true))).plain(), list);
+    assert_eq!(list.clone().for_client(true, false), PluginReply::ListWithHosts(vec![entry.clone()]));
+    assert_eq!(list.clone().for_client(false, false), list);
+    assert_eq!(PluginReply::Ready { publisher: true }.for_client(true, false), PluginReply::ReadyWithHosts { publisher: true });
+    assert_eq!(PluginReply::Ready { publisher: true }.for_client(false, false), PluginReply::Ready { publisher: true });
+    assert_eq!(back(old(&list.clone().for_client(true, false))).plain(), list);
     assert_eq!(
-        back(old(&PluginReply::Bundle { entry: entry.clone(), bundle: vec![1] }.for_client(true))).plain(),
+        back(old(&PluginReply::Bundle { entry: entry.clone(), bundle: vec![1] }.for_client(true, false))).plain(),
         PluginReply::Bundle { entry, bundle: vec![1] }
     );
     assert!(reads_plugin_hosts(&client_version()) && !reads_plugin_hosts("0.19.0"));
+}
+
+/// Install counts travel only in the `…WithInstalls` answers, sent to clients that read both the
+/// hosts and the counts; the `…WithHosts` answers keep the encoding they had before the counts, so
+/// a client that reads hosts but not counts still decodes them.
+#[test]
+fn plugin_entries_carry_their_install_counts_only_in_the_newest_answers() {
+    let entry = PluginEntry {
+        id: "org.example.p".into(),
+        version: "1.0.0".into(),
+        hosts: vec!["api.example.org".into()],
+        installs: Some(2),
+        ..PluginEntry::default()
+    };
+    let uncounted = PluginEntry { installs: None, ..entry.clone() };
+    let wire = |r: &PluginReply| encode(&ServerMsg::Plugins(Box::new(r.clone()))).unwrap();
+    let back = |bytes: Vec<u8>| match decode::<ServerMsg>(&bytes, 1 << 20).unwrap() {
+        ServerMsg::Plugins(r) => *r,
+        other => panic!("{other:?}"),
+    };
+    // A reader of hosts only: the bytes are those a server before the counts sent.
+    let hosts_only = PluginReply::List(vec![entry.clone()]).for_client(true, false);
+    assert_eq!(hosts_only, PluginReply::ListWithHosts(vec![entry.clone()]));
+    assert_eq!(wire(&hosts_only), wire(&PluginReply::ListWithHosts(vec![uncounted.clone()])));
+    assert_eq!(back(wire(&hosts_only)).plain(), PluginReply::List(vec![uncounted.clone()]));
+    // A reader of both gets the counts, in the listing and with a bundle.
+    let both = PluginReply::List(vec![entry.clone()]).for_client(true, true);
+    assert_eq!(both, PluginReply::ListWithInstalls(vec![entry.clone()]));
+    assert_eq!(back(wire(&both)).plain(), PluginReply::List(vec![entry.clone()]));
+    let bundle = PluginReply::Bundle { entry: entry.clone(), bundle: vec![7] }.for_client(true, true);
+    assert_eq!(back(wire(&bundle)).plain(), PluginReply::Bundle { entry: entry.clone(), bundle: vec![7] });
+    // A client that announces the counts but not the hosts gets neither.
+    assert_eq!(PluginReply::List(vec![entry.clone()]).for_client(false, true), PluginReply::List(vec![entry.clone()]));
+    assert_eq!(
+        back(wire(&PluginReply::List(vec![entry.clone()]).for_client(false, true))).plain(),
+        PluginReply::List(vec![PluginEntry { hosts: Vec::new(), ..uncounted.clone() }])
+    );
+    // A counted answer handed to an older client falls back to what it reads.
+    assert_eq!(PluginReply::ListWithInstalls(vec![entry.clone()]).for_client(true, false), PluginReply::ListWithHosts(vec![entry.clone()]));
+    assert_eq!(
+        PluginReply::BundleWithInstalls { entry: entry.clone(), bundle: vec![1] }.for_client(false, false),
+        PluginReply::Bundle { entry, bundle: vec![1] }
+    );
+    assert!(reads_plugin_installs(&client_version()) && !reads_plugin_installs(&format!("0.20.0 {PLUGIN_HOSTS}")));
 }
 
 #[test]
@@ -242,7 +286,9 @@ fn samples() -> (Vec<ClientMsg>, Vec<ServerMsg>) {
             entry: PluginEntry { hosts: vec!["a.example".into()], ..entry.clone() },
             bundle: vec![3],
         })),
-        ServerMsg::Plugins(Box::new(PluginReply::PublishedWithHosts(PluginEntry { hosts: vec!["a.example".into()], ..entry }))),
+        ServerMsg::Plugins(Box::new(PluginReply::PublishedWithHosts(PluginEntry { hosts: vec!["a.example".into()], ..entry.clone() }))),
+        ServerMsg::Plugins(Box::new(PluginReply::ListWithInstalls(vec![PluginEntry { installs: Some(12), ..entry.clone() }]))),
+        ServerMsg::Plugins(Box::new(PluginReply::BundleWithInstalls { entry: PluginEntry { installs: Some(3), ..entry }, bundle: vec![4] })),
         ServerMsg::Plugins(Box::new(PluginReply::Removed(vec!["1.0.0".into()]))),
         ServerMsg::Plugins(Box::new(PluginReply::Failed { reason: "no".into() })),
         ServerMsg::Admin(Box::new(AdminReply::Hosted {

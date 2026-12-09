@@ -164,7 +164,7 @@ pub fn plugins(server: &Endpoint, key: &str, req: PluginReq, limits: &NetLimits,
         ServerMsg::Plugins(r) => Some(*r),
         _ => None,
     };
-    let client_version = format!("{} {}", env!("CARGO_PKG_VERSION"), message::PLUGIN_HOSTS);
+    let client_version = format!("{} {} {}", env!("CARGO_PKG_VERSION"), message::PLUGIN_HOSTS, message::PLUGIN_INSTALLS);
     let open = OpenPlugins { protocol: PROTOCOL, key: key.to_string(), client_version };
     let mut ws = connect(server, limits, timeout)?;
     send(&mut ws, &ClientMsg::OpenPlugins(open))?;

@@ -2420,6 +2420,7 @@ name = "English"
 "{n} files" = { one = "{n} file", other = "{n} files" }
 "{n} hours ago" = { one = "{n} hour ago", other = "{n} hours ago" }
 "{n} inserted" = { one = "{n} inserted", other = "{n} inserted" }
+"{n} installs" = { one = "{n} install", other = "{n} installs" }
 "{n} instances" = { one = "{n} instance", other = "{n} instances" }
 "{n} layers" = { one = "{n} layer", other = "{n} layers" }
 "{n} layers as one file" = { one = "{n} layer as one file", other = "{n} layers as one file" }

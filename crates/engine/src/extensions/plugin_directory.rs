@@ -291,6 +291,8 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
         "sha256": sha,
         "path": path,
         "source": source,
+        // The directory's count with this install in it (null: the server doesn't count).
+        "installs": entry.installs,
     });
     let replaced = register(s, InstalledPlugin { manifest, path, source: Some(source) }, bundle.wasm);
     let mut out = out;
@@ -459,14 +461,14 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "plugin.directory.list",
             "Browse plugin directory",
-            "{server? (ws://host:port/; default: the one browsed last), query?} → {server, plugins: [{id, name, version, description, author, api, access, commands, widget, bytes, sha256, published, versions, hosts (it reads from the web), installed, update}]}",
+            "{server? (ws://host:port/; default: the one browsed last), query?} → {server, plugins: [{id, name, version, description, author, api, access, commands, widget, bytes, sha256, published, versions, hosts (it reads from the web), installs (times installed; null: the server doesn't count them), installed, update}]}",
             false,
             list
         ),
         spec!(
             "plugin.directory.install",
             "Install plugin from directory",
-            "{id, version? (default: the latest), confirm: true (required: installing runs the plugin's code), server?, sha256? (the one shown), hosts (required when it reads from the web: the hosts shown, which approves them; refused if it reads from others), samePermissions? (true: update only if its permissions stay as installed)} downloads, checks the SHA-256 and installs or updates it → {installed, name, version, permissions, sha256, path, source, replaced}",
+            "{id, version? (default: the latest), confirm: true (required: installing runs the plugin's code), server?, sha256? (the one shown), hosts (required when it reads from the web: the hosts shown, which approves them; refused if it reads from others), samePermissions? (true: update only if its permissions stay as installed)} downloads, checks the SHA-256 and installs or updates it → {installed, name, version, permissions, sha256, path, source, installs (the directory's count, this install included; null: not counted), replaced}",
             false,
             install
         ),

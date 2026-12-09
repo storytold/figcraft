@@ -65,6 +65,12 @@ pub const BRANCH_VERSIONS: &str = "branch-versions";
 /// say so (older ones get entries without hosts, and refuse such plugins when installing).
 pub const PLUGIN_HOSTS: &str = "plugin-hosts";
 
+/// The word a client puts in its [`OpenPlugins::client_version`] when it reads how many times a
+/// plugin was installed ([`PluginEntry::installs`]): a server that counts them answers a client
+/// that says so, and also announces [`PLUGIN_HOSTS`], with [`PluginReply::ListWithInstalls`] and
+/// [`PluginReply::BundleWithInstalls`] (older ones get the replies they read, without counts).
+pub const PLUGIN_INSTALLS: &str = "plugin-installs";
+
 /// What a client answers itself, without sending it, to a [`PluginReq::PublishWithHosts`] when the
 /// server opened its directory with [`PluginReply::Ready`]: an older server, which couldn't show the
 /// hosts the plugin reads from the web.
@@ -73,7 +79,7 @@ pub const NO_PLUGIN_HOSTS: &str = "this server's plugin directory can't show the
 /// The `client_version` this build announces: its version, then what it reads beyond the protocol.
 pub fn client_version() -> String {
     format!(
-        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {PLUGIN_HOSTS}",
+        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {PLUGIN_HOSTS} {PLUGIN_INSTALLS}",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -126,6 +132,11 @@ pub fn reads_delta_snapshot(client_version: &str) -> bool {
 /// An [`OpenPlugins::client_version`] that announces [`PLUGIN_HOSTS`].
 pub fn reads_plugin_hosts(client_version: &str) -> bool {
     announces(client_version, PLUGIN_HOSTS)
+}
+
+/// An [`OpenPlugins::client_version`] that announces [`PLUGIN_INSTALLS`].
+pub fn reads_plugin_installs(client_version: &str) -> bool {
+    announces(client_version, PLUGIN_INSTALLS)
 }
 
 /// A [`Hello::client_version`] that announces [`LIBRARY_NOTICES`].
@@ -915,6 +926,11 @@ pub struct PluginEntry {
     /// doesn't. Only the `…WithHosts` replies carry them: the older ones leave them out, as
     /// servers and clients before [`PLUGIN_HOSTS`] encode an entry.
     pub hosts: Vec<String>,
+    /// How many times the plugin (any of its versions) was downloaded to be installed or updated:
+    /// at most once a day from one address. `None` when the server doesn't say: only the
+    /// `…WithInstalls` replies carry it (see [`PLUGIN_INSTALLS`]), and an older server counts
+    /// nothing.
+    pub installs: Option<u64>,
 }
 
 /// An entry as the older plugin replies encode it: without [`PluginEntry::hosts`] (`serde(with)`).
@@ -979,6 +995,102 @@ mod entry_without_hosts {
                 published: e.published,
                 versions: e.versions,
                 hosts: Vec::new(),
+                installs: None,
+            }
+        }
+    }
+
+    pub fn serialize<S: Serializer>(e: &PluginEntry, s: S) -> Result<S::Ok, S::Error> {
+        Entry::from(e).serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<PluginEntry, D::Error> {
+        Entry::deserialize(d).map(PluginEntry::from)
+    }
+
+    /// A list of them.
+    pub mod list {
+        use serde::{Deserialize, Deserializer, Serializer};
+
+        use super::{Entry, PluginEntry};
+
+        pub fn serialize<S: Serializer>(list: &[PluginEntry], s: S) -> Result<S::Ok, S::Error> {
+            s.collect_seq(list.iter().map(Entry::from))
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<PluginEntry>, D::Error> {
+            Vec::<Entry>::deserialize(d).map(|list| list.into_iter().map(PluginEntry::from).collect())
+        }
+    }
+}
+
+/// An entry as the `…WithHosts` replies encode it: with [`PluginEntry::hosts`], without
+/// [`PluginEntry::installs`] (`serde(with)`), as servers and clients before [`PLUGIN_INSTALLS`]
+/// encode an entry.
+mod entry_without_installs {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::PluginEntry;
+
+    #[derive(Default, Serialize, Deserialize)]
+    #[serde(default)]
+    struct Entry {
+        id: String,
+        name: String,
+        version: String,
+        description: String,
+        author: String,
+        api: u32,
+        access: String,
+        commands: Vec<String>,
+        widget: bool,
+        bytes: u64,
+        sha256: String,
+        published: u64,
+        versions: Vec<String>,
+        hosts: Vec<String>,
+    }
+
+    impl From<&PluginEntry> for Entry {
+        fn from(e: &PluginEntry) -> Self {
+            let e = e.clone();
+            Entry {
+                id: e.id,
+                name: e.name,
+                version: e.version,
+                description: e.description,
+                author: e.author,
+                api: e.api,
+                access: e.access,
+                commands: e.commands,
+                widget: e.widget,
+                bytes: e.bytes,
+                sha256: e.sha256,
+                published: e.published,
+                versions: e.versions,
+                hosts: e.hosts,
+            }
+        }
+    }
+
+    impl From<Entry> for PluginEntry {
+        fn from(e: Entry) -> Self {
+            PluginEntry {
+                id: e.id,
+                name: e.name,
+                version: e.version,
+                description: e.description,
+                author: e.author,
+                api: e.api,
+                access: e.access,
+                commands: e.commands,
+                widget: e.widget,
+                bytes: e.bytes,
+                sha256: e.sha256,
+                published: e.published,
+                versions: e.versions,
+                hosts: e.hosts,
+                installs: None,
             }
         }
     }
@@ -1056,20 +1168,34 @@ pub enum PluginReply {
     ReadyWithHosts {
         publisher: bool,
     },
-    ListWithHosts(Vec<PluginEntry>),
+    /// The entries with their hosts, without their install counts (see [`PluginEntry::installs`]).
+    ListWithHosts(#[serde(with = "entry_without_installs::list")] Vec<PluginEntry>),
     BundleWithHosts {
+        #[serde(with = "entry_without_installs")]
         entry: PluginEntry,
         bundle: Vec<u8>,
     },
-    PublishedWithHosts(PluginEntry),
+    PublishedWithHosts(#[serde(with = "entry_without_installs")] PluginEntry),
+    // Newer still, sent only to clients announcing both [`PLUGIN_HOSTS`] and [`PLUGIN_INSTALLS`]:
+    // the `…WithHosts` listing and bundle with each entry's install count.
+    ListWithInstalls(Vec<PluginEntry>),
+    BundleWithInstalls {
+        entry: PluginEntry,
+        bundle: Vec<u8>,
+    },
 }
 
 impl PluginReply {
     /// The reply as a server sends it to a client that announces [`PLUGIN_HOSTS`] (`hosts`) or
-    /// doesn't: the older replies leave the hosts out.
-    pub fn for_client(self, hosts: bool) -> Self {
+    /// doesn't: the older replies leave the hosts out; and that announces [`PLUGIN_INSTALLS`] as
+    /// well (`installs`) or doesn't: only the `…WithInstalls` replies carry the install counts.
+    pub fn for_client(self, hosts: bool, installs: bool) -> Self {
+        let counts = hosts && installs;
         match self {
             PluginReply::Ready { publisher } if hosts => PluginReply::ReadyWithHosts { publisher },
+            PluginReply::List(entries) if counts => PluginReply::ListWithInstalls(entries),
+            PluginReply::Bundle { entry, bundle } if counts => PluginReply::BundleWithInstalls { entry, bundle },
+            r @ (PluginReply::ListWithInstalls(_) | PluginReply::BundleWithInstalls { .. }) if !counts => r.plain().for_client(hosts, installs),
             PluginReply::List(entries) if hosts => PluginReply::ListWithHosts(entries),
             PluginReply::Bundle { entry, bundle } if hosts => PluginReply::BundleWithHosts { entry, bundle },
             PluginReply::Published(entry) if hosts => PluginReply::PublishedWithHosts(entry),
@@ -1079,12 +1205,15 @@ impl PluginReply {
         }
     }
 
-    /// The reply as a client handles it: the `…WithHosts` answers as the older ones, their
-    /// entries keeping their hosts (`ReadyWithHosts` stays: it says the server lists hosts).
+    /// The reply as a client handles it: the `…WithHosts` and `…WithInstalls` answers as the older
+    /// ones, their entries keeping their hosts and install counts (`ReadyWithHosts` stays: it says
+    /// the server lists hosts).
     pub fn plain(self) -> Self {
         match self {
-            PluginReply::ListWithHosts(entries) => PluginReply::List(entries),
-            PluginReply::BundleWithHosts { entry, bundle } => PluginReply::Bundle { entry, bundle },
+            PluginReply::ListWithHosts(entries) | PluginReply::ListWithInstalls(entries) => PluginReply::List(entries),
+            PluginReply::BundleWithHosts { entry, bundle } | PluginReply::BundleWithInstalls { entry, bundle } => {
+                PluginReply::Bundle { entry, bundle }
+            }
             PluginReply::PublishedWithHosts(entry) => PluginReply::Published(entry),
             other => other,
         }

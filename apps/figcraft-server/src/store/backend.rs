@@ -308,7 +308,17 @@ impl Backend for Store {
         {
             return PluginReply::Failed { reason: BUSY_DOWNLOADS.into() };
         }
-        self.directory.handle(publisher, req)
+        match self.directory.handle(publisher, req) {
+            // A bundle read back, checked and on its way: an install (once a day per address),
+            // which the entry sent with it already counts.
+            PluginReply::Bundle { mut entry, bundle } => {
+                if let Some(n) = self.directory.count_install(ip, &entry.id, now() / crate::directory::DAY) {
+                    entry.installs = Some(n);
+                }
+                PluginReply::Bundle { entry, bundle }
+            }
+            other => other,
+        }
     }
 
     fn resolve(&mut self, ip: IpAddr, code: &str) -> Result<(String, String), String> {

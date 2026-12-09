@@ -6,9 +6,10 @@
 //! the raw protocol refuses wrong keys and stray messages, and sends hosts only to clients that read
 //! them; and the server's command line lists and moderates.
 
+use std::net::IpAddr;
 use std::path::Path;
 
-use figcraft_collab::message::{ClientMsg, OpenPlugins, PLUGIN_HOSTS, PROTOCOL, PluginReply, PluginReq, ServerMsg};
+use figcraft_collab::message::{ClientMsg, OpenPlugins, PLUGIN_HOSTS, PROTOCOL, PluginReply, PluginReq, ServerMsg, client_version};
 use figcraft_plugin::bundle::{Asset, Bundle, sha256_hex};
 use serde_json::json;
 
@@ -202,11 +203,15 @@ fn publish_browse_install_update_and_remove_over_the_network() {
     let listed = ex(&mut user, "plugin.directory.list", json!({"server": plain}));
     let p = &listed["plugins"][0];
     assert_eq!((p["id"].as_str(), p["access"].as_str(), p["installed"].as_str()), (Some(ID), Some("write"), None));
+    assert_eq!(p["installs"], 0);
     assert!(user.execute("plugin.directory.install", &json!({"id": ID})).is_err());
     let sha = p["sha256"].as_str().unwrap().to_string();
     let r = ex(&mut user, "plugin.directory.install", json!({"id": ID, "confirm": true, "sha256": sha}));
-    assert_eq!((r["version"].as_str(), r["source"].as_str()), (Some("1.0.0"), Some(plain.as_str())));
+    assert_eq!((r["version"].as_str(), r["source"].as_str(), r["installs"].as_u64()), (Some("1.0.0"), Some(plain.as_str()), Some(1)));
     ex(&mut user, "plugin.run", json!({"id": ID}));
+    // Installed again from the same address the same day: not counted again.
+    ex(&mut session("Cy"), "plugin.directory.install", json!({"id": ID, "confirm": true, "server": plain}));
+    assert_eq!(ex(&mut user, "plugin.directory.list", json!({}))["plugins"][0]["installs"], 1);
     // An update appears and installs over it; browsing users can't unpublish.
     ex(&mut publisher, "plugin.directory.publish", json!({"path": folder(dir.path(), "1.0.1"), "server": with_key}));
     let listed = ex(&mut user, "plugin.directory.list", json!({}));
@@ -379,6 +384,7 @@ fn the_command_line_lists_and_moderates() {
     Store::open(dir.path(), config(dir.path()).store()).unwrap().directory().publish(&bundle(ID, "1.0.0")).unwrap();
     let table = run(Command::Plugins).unwrap();
     assert!(table.contains(ID) && table.contains("Ada Example") && table.contains("write"), "{table}");
+    assert!(table.contains("INSTALLS") && table.contains("write   0 "), "{table}");
     // Through the running server too.
     let mut server = crate::start(&config(dir.path())).unwrap();
     assert!(run(Command::Plugins).unwrap().contains(ID));
@@ -389,4 +395,90 @@ fn the_command_line_lists_and_moderates() {
     let parsed = cli::parse(&["plugins".to_string(), "remove".into(), ID.into(), "--version".into(), "1.0.0".into()]).unwrap();
     assert_eq!(parsed.command, Command::RemovePlugin { id: ID.into(), version: Some("1.0.0".into()) });
     assert_eq!(cli::parse(&["--version".to_string()]).unwrap().command, Command::Version);
+}
+
+#[test]
+fn installs_count_once_a_day_per_address_and_are_kept() {
+    let dir = TempDir::new("plugins-installs");
+    let mut store = Store::open(dir.path(), cfg(dir.path(), |_| {})).unwrap();
+    let d = store.directory();
+    assert_eq!(d.publish(&bundle(ID, "1.0.0")).unwrap().installs, Some(0));
+    let (a, b): (IpAddr, IpAddr) = ("203.0.113.1".parse().unwrap(), "198.51.100.7".parse().unwrap());
+    const TODAY: u64 = 20_000;
+    // Two clients: two installs; the same address again that day: none.
+    assert_eq!(d.count_install(a, ID, TODAY), Some(1));
+    assert_eq!(d.count_install(b, ID, TODAY), Some(2));
+    assert_eq!(d.count_install(a, ID, TODAY), Some(2), "a repeat download the same day doesn't count");
+    // An IPv6 subscriber's block is one address.
+    assert_eq!(d.count_install("2001:db8:1:2::5".parse().unwrap(), ID, TODAY), Some(3));
+    assert_eq!(d.count_install("2001:db8:1:2::6".parse().unwrap(), ID, TODAY), Some(3));
+    // The next day it counts again; unknown plugins count nothing.
+    assert_eq!(d.count_install(a, ID, TODAY + 1), Some(4));
+    assert_eq!(d.count_install(a, "org.example.nope", TODAY + 1), None);
+    // Listings and fetches carry the plugin's count; a new version carries it on, and every
+    // version's downloads add to it.
+    assert_eq!(d.list("")[0].installs, Some(4));
+    assert_eq!(d.publish(&bundle(ID, "1.1.0")).unwrap().installs, Some(4));
+    assert_eq!(d.count_install(b, ID, TODAY + 1), Some(5));
+    assert_eq!(d.fetch(ID, Some("1.0.0")).unwrap().0.installs, Some(5));
+    assert_eq!(d.list("")[0].installs, Some(5));
+    assert_eq!(d.unpublish(ID, Some("1.1.0")).unwrap(), ["1.1.0"]);
+    assert_eq!(d.list("")[0].installs, Some(5), "unpublishing a version keeps the plugin's count");
+    drop(store);
+    // Kept across a restart.
+    let mut store = Store::open(dir.path(), cfg(dir.path(), |_| {})).unwrap();
+    assert_eq!(store.directory().list("")[0].installs, Some(5));
+    drop(store);
+    // An index from before the counts reads as none yet.
+    let index = dir.path().join(PLUGINS).join(INDEX);
+    let mut old: serde_json::Value = serde_json::from_slice(&std::fs::read(&index).unwrap()).unwrap();
+    for e in old.as_array_mut().unwrap() {
+        e.as_object_mut().unwrap().remove("installs");
+    }
+    std::fs::write(&index, serde_json::to_vec(&old).unwrap()).unwrap();
+    let mut store = Store::open(dir.path(), cfg(dir.path(), |_| {})).unwrap();
+    assert!(store.problems().is_empty(), "{:?}", store.problems());
+    assert_eq!(store.directory().list("")[0].installs, Some(0));
+    assert_eq!(store.directory().count_install(a, ID, TODAY + 2), Some(1));
+}
+
+#[test]
+fn downloads_count_as_installs_and_only_newer_clients_see_the_counts() {
+    let dir = TempDir::new("plugins-installs-raw");
+    Store::open(dir.path(), config(dir.path()).store()).unwrap().directory().publish(&bundle(ID, "1.0.0")).unwrap();
+    let mut server = crate::start(&config(dir.path())).unwrap();
+    let addr = server.addr();
+    let answer = |raw: &mut Raw| match raw.next() {
+        ServerMsg::Plugins(r) => *r,
+        other => panic!("not a directory answer: {other:?}"),
+    };
+    let open =
+        |client_version: &str| ClientMsg::OpenPlugins(OpenPlugins { protocol: PROTOCOL, key: String::new(), client_version: client_version.into() });
+    let mut raw = Raw::connect(addr);
+    raw.send(&open(&client_version()));
+    assert_eq!(answer(&mut raw), PluginReply::ReadyWithHosts { publisher: false });
+    raw.send(&ClientMsg::Plugins(PluginReq::List { query: String::new() }));
+    assert!(matches!(answer(&mut raw), PluginReply::ListWithInstalls(l) if l[0].installs == Some(0)));
+    // The download counts, and the entry sent with it says so; a second one the same day doesn't.
+    for _ in 0..2 {
+        raw.send(&ClientMsg::Plugins(PluginReq::Fetch { id: ID.into(), version: None }));
+        assert!(matches!(answer(&mut raw), PluginReply::BundleWithInstalls { entry, .. } if entry.installs == Some(1)));
+    }
+    raw.send(&ClientMsg::Plugins(PluginReq::List { query: String::new() }));
+    assert!(matches!(answer(&mut raw), PluginReply::ListWithInstalls(l) if l[0].installs == Some(1)));
+    // Clients from before the counts get the answers they read, without them.
+    for version in [format!("0.20.0 {PLUGIN_HOSTS}"), "0.19.0".to_string()] {
+        let mut raw = Raw::connect(addr);
+        raw.send(&open(&version));
+        answer(&mut raw);
+        raw.send(&ClientMsg::Plugins(PluginReq::List { query: String::new() }));
+        assert!(matches!(answer(&mut raw), PluginReply::ListWithHosts(l) | PluginReply::List(l) if l[0].installs.is_none()), "{version}");
+        raw.send(&ClientMsg::Plugins(PluginReq::Fetch { id: ID.into(), version: None }));
+        assert!(
+            matches!(answer(&mut raw), PluginReply::BundleWithHosts { entry, .. } | PluginReply::Bundle { entry, .. } if entry.installs.is_none())
+        );
+    }
+    server.stop();
+    let mut store = Store::open(dir.path(), config(dir.path()).store()).unwrap();
+    assert_eq!(store.directory().list("")[0].installs, Some(1), "every download came from one address");
 }

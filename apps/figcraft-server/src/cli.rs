@@ -303,17 +303,19 @@ fn plugins_table(entries: &[PluginEntry]) -> String {
     if entries.is_empty() {
         return "No plugins yet (publish one with `figcraft-cli plugin publish FOLDER --server ws://host:port/?key=KEY`).\n".into();
     }
-    let mut out =
-        String::from("ID                                VERSIONS            NAME                  AUTHOR            ACCESS  SIZE       SHA-256\n");
+    let mut out = String::from(
+        "ID                                VERSIONS            NAME                  AUTHOR            ACCESS  INSTALLS  SIZE       SHA-256\n",
+    );
     for e in entries {
         let _ = writeln!(
             out,
-            "{:<32}  {:<18}  {:<20}  {:<16}  {:<6}  {:<9}  {}",
+            "{:<32}  {:<18}  {:<20}  {:<16}  {:<6}  {:<8}  {:<9}  {}",
             elide(&e.id, 32),
             elide(&e.versions.join(","), 18),
             elide(&e.name, 20),
             elide(&e.author, 16),
             e.access,
+            e.installs.map_or_else(|| "-".to_string(), |n| n.to_string()),
             size(e.bytes),
             e.sha256.get(..16).unwrap_or_default()
         );

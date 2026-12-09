@@ -210,6 +210,26 @@ fn install_asks_first_and_then_installs() {
     assert!(named(&mut u, "Install").is_empty() && !named(&mut u, "Remove").is_empty(), "the row now offers Remove");
 }
 
+/// A row shows how many times its plugin was installed when the server counts them; an older
+/// server's listing, without counts, shows rows without them.
+#[test]
+fn rows_show_install_counts_when_the_server_gives_them() {
+    let mut s = Session::new();
+    s.live.install(Box::new(Link(Arc::new(Mutex::new(0)), bundle())));
+    s.execute("plugin.directory.list", &json!({"server": "ws://127.0.0.1:9/"})).unwrap();
+    let mut u = Ui::new(s);
+    u.app.ui.plugins_window = true;
+    u.app.ui.plugins_manage.tab = PluginsTab::Browse;
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    assert!(shows(&mut u, "by Ada"), "the row is listed");
+    assert!(!shows(&mut u, "install "), "no count from a server that doesn't give one");
+    u.app.session.plugins.directory.as_mut().unwrap().entries[0].installs = Some(1234);
+    assert!(shows(&mut u, "by Ada · 1234 installs · "), "the count follows the author");
+    u.app.session.plugins.directory.as_mut().unwrap().entries[0].installs = Some(1);
+    assert!(shows(&mut u, "· 1 install ·"));
+}
+
 #[test]
 fn a_plugin_that_reads_the_web_shows_its_hosts_before_it_installs() {
     let wasm =
