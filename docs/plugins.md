@@ -724,8 +724,8 @@ import what you need from `figcraft`.
 ## Not yet
 
 - Distribution: directories live on your own `figcraft-server`; there is no public catalogue,
-  no publisher accounts or signatures (the server's key is the publisher), no written reviews or
-  install counts (ratings are stars only, one per app), and an update is offered in Manage plugins, never installed without you. The browser build
+  no publisher accounts or signatures (the server's key is the publisher), no ratings, reviews or
+  install counts, and an update is offered in Manage plugins, never installed without you. The browser build
   keeps what it installs only as long as the page.
 - Plugins written for other apps (JavaScript plugins) don't run.
 - Widgets: clicks, field edits and menu items are their only events (no hover or timers), a field

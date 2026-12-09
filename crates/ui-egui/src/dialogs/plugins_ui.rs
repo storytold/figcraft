@@ -426,8 +426,12 @@ enum Manage {
     StopBrowsing,
     /// Show or hide the stars to rate a plugin with.
     ShowRating(String),
-    /// Rate a plugin this many stars.
-    Rate(String, u8),
+    /// Rate a plugin this many stars in the directory listed when the star was picked.
+    Rate {
+        id: String,
+        stars: u8,
+        server: String,
+    },
 }
 
 /// The directory requests the window sends without waiting (the server answers later).
@@ -539,9 +543,11 @@ fn manage_window(app: &mut FigApp, ctx: &Context) {
             let m = &mut app.ui.plugins_manage;
             m.rating = if m.rating.as_deref() == Some(id.as_str()) { None } else { Some(id) };
         }
-        Some(Manage::Rate(id, stars)) => {
+        Some(Manage::Rate { id, stars, server }) => {
             app.ui.plugins_manage.rating = None;
-            app.run_background(ctx, RATE, json!({"plugin": id, "stars": stars}), Box::new(rated));
+            // The directory is named, not left to "the one browsed last": browsing another while
+            // the rating is on its way must not send it there.
+            app.run_background(ctx, RATE, json!({"plugin": id, "stars": stars, "server": server}), Box::new(rated));
         }
         None => {}
     }
@@ -650,7 +656,8 @@ fn browse_tab(app: &mut FigApp, ui: &mut Ui, t: &Tokens) -> Option<Manage> {
         .collect();
     if shown.is_empty() {
         widgets::label(ui, &trf("No plugins on {server}.", &[("server", &listing.server)]), t.text_secondary);
-    } else if !listing.ratings() {
+    }
+    if !listing.ratings() {
         widgets::label(ui, tr("Ratings aren't available: this server is older than this app."), t.text_secondary);
         ui.add_space(8.0);
     }
@@ -681,7 +688,7 @@ fn browse_tab(app: &mut FigApp, ui: &mut Ui, t: &Tokens) -> Option<Manage> {
                             && app.ui.plugins_manage.rating.as_deref() == Some(e.id.as_str())
                             && let Some(stars) = star_picker(ui, t)
                         {
-                            asked = Some(Manage::Rate(e.id.clone(), stars));
+                            asked = Some(Manage::Rate { id: e.id.clone(), stars, server: listing.server.clone() });
                         }
                     }
                     if !e.description.is_empty() {

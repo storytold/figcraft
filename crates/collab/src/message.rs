@@ -1150,13 +1150,23 @@ impl PluginReply {
     }
 
     /// The reply as a client handles it: the `…WithHosts` answers as the older ones, their
-    /// entries keeping their hosts, and a listing with ratings as a [`List`](Self::List) whose
-    /// entries carry them ([`PluginEntry::rating`]). `ReadyWithHosts` and `ReadyWithRatings` stay:
-    /// they say what the server keeps.
+    /// entries keeping their hosts. `ReadyWithHosts`, `ReadyWithRatings` and `ListWithRatings`
+    /// stay: they say what the server keeps (read a listing with [`listing`](Self::listing)).
     pub fn plain(self) -> Self {
         match self {
             PluginReply::ListWithHosts(entries) => PluginReply::List(entries),
-            PluginReply::ListWithRatings(rated) => PluginReply::List(
+            PluginReply::BundleWithHosts { entry, bundle } => PluginReply::Bundle { entry, bundle },
+            PluginReply::PublishedWithHosts(entry) => PluginReply::Published(entry),
+            other => other,
+        }
+    }
+
+    /// A listing's entries, each carrying its ratings ([`PluginEntry::rating`]) when the server
+    /// keeps them, and whether it does (also when it lists nothing); `None` for other replies.
+    pub fn listing(self) -> Option<(Vec<PluginEntry>, bool)> {
+        match self.plain() {
+            PluginReply::List(entries) => Some((entries, false)),
+            PluginReply::ListWithRatings(rated) => Some((
                 rated
                     .into_iter()
                     .map(|(mut e, r)| {
@@ -1164,10 +1174,9 @@ impl PluginReply {
                         e
                     })
                     .collect(),
-            ),
-            PluginReply::BundleWithHosts { entry, bundle } => PluginReply::Bundle { entry, bundle },
-            PluginReply::PublishedWithHosts(entry) => PluginReply::Published(entry),
-            other => other,
+                true,
+            )),
+            _ => None,
         }
     }
 }

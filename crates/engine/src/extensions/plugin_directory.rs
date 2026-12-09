@@ -49,12 +49,15 @@ pub struct Listing {
     pub server: String,
     /// Each carries its ratings ([`PluginEntry::rating`]) when the server keeps them.
     pub entries: Vec<PluginEntry>,
+    /// The server keeps ratings (an older one lists its plugins without them), as it said in its
+    /// answer, whatever it listed.
+    pub rated: bool,
 }
 
 impl Listing {
-    /// The server keeps ratings (an older one lists its plugins without them).
+    /// The server keeps ratings.
     pub fn ratings(&self) -> bool {
-        self.entries.iter().all(|e| e.rating.is_some())
+        self.rated
     }
 }
 
@@ -172,8 +175,8 @@ fn updates(s: &mut Session, _: &Value) -> Result<Value> {
     let mut found: Vec<Update> = Vec::new();
     let mut failed = Vec::new();
     for server in &servers {
-        let why = match request(s, server, PluginReq::List { query: String::new() }) {
-            Ok(PluginReply::List(entries)) => {
+        let why = match request(s, server, PluginReq::List { query: String::new() }).map(PluginReply::listing) {
+            Ok(Some((entries, _))) => {
                 for p in s.prefs.plugins.iter().filter(|p| p.source.as_ref() == Some(server)) {
                     if let Some(e) = entries.iter().find(|e| e.id == p.manifest.id && newer(&e.version, &p.manifest.version)) {
                         found.push(Update { server: server.clone(), entry: e.clone(), permissions_changed: permissions_change(&p.manifest, e) });
@@ -213,13 +216,11 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "plugin.directory.list";
     let server = server(s, cmd, p)?;
     let query = string(p, "query").unwrap_or_default();
-    let PluginReply::List(entries) = request(s, &server, PluginReq::List { query })? else { return Err(unexpected(cmd)) };
+    let Some((entries, ratings)) = request(s, &server, PluginReq::List { query })?.listing() else { return Err(unexpected(cmd)) };
     let server = address(&server);
     let plugins: Vec<Value> = entries.iter().map(|e| describe(s, e)).collect();
-    let listing = Listing { server: server.clone(), entries };
-    let ratings = listing.ratings();
     s.prefs.plugin_directory = Some(server.clone());
-    s.plugins.directory = Some(listing);
+    s.plugins.directory = Some(Listing { server: server.clone(), entries, rated: ratings });
     Ok(json!({"server": server, "plugins": plugins, "ratings": ratings}))
 }
 

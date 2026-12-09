@@ -42,7 +42,8 @@ fn plugin_entries_carry_their_hosts_only_in_the_newer_answers() {
 }
 
 /// Ratings go only to clients that read them: older ones get the listing they read, without them,
-/// and a client reads a rated listing as entries carrying their ratings.
+/// and a client reads a rated listing as entries carrying their ratings, and whether the server
+/// keeps them even when it lists nothing.
 #[test]
 fn plugin_ratings_go_only_to_clients_that_read_them() {
     let entry = PluginEntry { id: "org.example.tiny".into(), version: "1.0.0".into(), ..PluginEntry::default() };
@@ -54,10 +55,15 @@ fn plugin_ratings_go_only_to_clients_that_read_them() {
     assert_eq!(rated.clone().for_client(false, true), PluginReply::List(vec![entry.clone()]), "ratings come with hosts");
     assert_eq!(PluginReply::Ready { publisher: false }.for_client(true, true), PluginReply::ReadyWithRatings { publisher: false });
     let back = match decode::<ServerMsg>(&encode(&ServerMsg::Plugins(Box::new(rated))).unwrap(), 1 << 20).unwrap() {
-        ServerMsg::Plugins(r) => r.plain(),
+        ServerMsg::Plugins(r) => r.listing(),
         other => panic!("{other:?}"),
     };
-    assert_eq!(back, PluginReply::List(vec![PluginEntry { rating: Some(rating), ..entry }]));
+    assert_eq!(back, Some((vec![PluginEntry { rating: Some(rating), ..entry.clone() }], true)));
+    // Whether the server keeps ratings doesn't hang on its entries: an empty listing says so too.
+    assert_eq!(PluginReply::ListWithRatings(Vec::new()).listing(), Some((Vec::new(), true)));
+    assert_eq!(PluginReply::ListWithHosts(Vec::new()).listing(), Some((Vec::new(), false)));
+    assert_eq!(PluginReply::List(vec![entry.clone()]).listing(), Some((vec![entry], false)));
+    assert_eq!(PluginReply::Removed(Vec::new()).listing(), None);
     assert_eq!(rating.average(), Some(3.5));
     assert_eq!(PluginRating::default().average(), None);
     assert!(reads_plugin_ratings(&client_version()) && !reads_plugin_ratings(&format!("0.20.0 {PLUGIN_RATINGS}")), "only beside the hosts");

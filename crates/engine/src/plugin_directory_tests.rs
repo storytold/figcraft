@@ -580,3 +580,18 @@ fn an_older_directory_lists_without_ratings_and_says_they_arent_available() {
     let e = s.execute("plugin.directory.rate", &json!({"plugin": ID, "stars": 5})).unwrap_err();
     assert!(e.to_string().contains("doesn't keep ratings"), "{e}");
 }
+
+/// Whether a directory keeps ratings comes from its answer, not from what it lists: an empty
+/// listing, or a search that matches nothing, says it too.
+#[test]
+fn an_empty_listing_still_says_whether_the_server_keeps_ratings() {
+    for (keeps, want) in [(false, json!(false)), (true, json!(true))] {
+        let (mut s, d) = session();
+        if keeps {
+            d.lock().unwrap().ratings = Some(BTreeMap::new());
+        }
+        let listed = s.execute("plugin.directory.list", &json!({"server": "ws://127.0.0.1:9/"})).unwrap();
+        assert_eq!((listed["plugins"].as_array().unwrap().len(), listed["ratings"].clone()), (0, want.clone()), "keeps ratings: {keeps}");
+        assert_eq!(s.plugins.directory.as_ref().unwrap().ratings(), keeps);
+    }
+}

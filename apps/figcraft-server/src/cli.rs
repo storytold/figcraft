@@ -271,10 +271,13 @@ pub fn run(cli: &Cli) -> Result<String, String> {
             AdminReply::Done => Ok(format!("Revoked link {link}: it no longer joins, and whoever was in the file with it was disconnected.\n")),
             other => unexpected(other),
         },
-        Command::Plugins => match directory(cfg, PluginReq::List { query: String::new() })? {
-            PluginReply::List(entries) => Ok(plugins_table(&entries)),
-            other => unexpected_plugins(other),
-        },
+        Command::Plugins => {
+            let reply = directory(cfg, PluginReq::List { query: String::new() })?;
+            match reply.clone().listing() {
+                Some((entries, _)) => Ok(plugins_table(&entries)),
+                None => unexpected_plugins(reply),
+            }
+        }
         Command::RemovePlugin { id, version } => match directory(cfg, PluginReq::Unpublish { id: id.clone(), version: version.clone() })? {
             PluginReply::Removed(versions) => Ok(format!("Unpublished {id} {}.\n", versions.join(", "))),
             other => unexpected_plugins(other),
