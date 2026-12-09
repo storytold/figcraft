@@ -588,8 +588,9 @@ fn convert_links_rest_frames_to_a_library() {
 
     // OUT naming a library is refused, --in-place or not, and the library is left as it was.
     let kit_bytes = std::fs::read(p("kit.figcraft")).unwrap();
-    for extra in [&[][..], &["--in-place"][..]] {
-        let out = bin().args(["convert", &p("screen.json"), &p("kit.figcraft"), "--library", &p("kit.figcraft")]).args(extra).output().unwrap();
+    // Also when the library is given with the spaces `library.add` trims.
+    for (library, extra) in [(p("kit.figcraft"), &[][..]), (p("kit.figcraft"), &["--in-place"][..]), (format!(" {} ", p("kit.figcraft")), &[][..])] {
+        let out = bin().args(["convert", &p("screen.json"), &p("kit.figcraft"), "--library", &library]).args(extra).output().unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(2), "{extra:?}: {err}");
         assert!(err.contains("--library"), "{extra:?}: {err}");
