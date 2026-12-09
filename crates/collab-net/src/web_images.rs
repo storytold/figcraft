@@ -5,8 +5,9 @@
 //!
 //! Everything is best effort: a browser without IndexedDB (or one that refuses it, as some private
 //! windows do) finds nothing and keeps nothing, and the server sends every image as before. Only
-//! bytes that hash to their key are kept (the connection checks them first), so what is read back
-//! is trusted by its key.
+//! bytes that hash to their key are kept (the connection checks them first), and what is read back
+//! is checked again by the connection: an entry that is no longer what its key names is asked of
+//! the server and kept anew.
 //!
 //! [`message::IMAGE_CACHE`]: figcraft_collab::message::IMAGE_CACHE
 //! [`Driver`]: crate::driver::Driver

@@ -6,11 +6,12 @@
 
 use std::sync::Arc;
 
-use figcraft_doc::{Document, ImageData};
+use figcraft_doc::{Document, ImageData, ImageLoader};
 
+use crate::delta_snapshot::DEFAULT_MAX_MATERIALIZED_BYTES;
 use crate::image_tests::sha256_hex;
 use crate::message::{self, CatchUp, ClientMsg, ImageRef, ServerMsg};
-use crate::{Client, Limits, Outgoing, Server};
+use crate::{Client, Error, Limits, Outgoing, Server};
 
 /// `n` bytes that don't compress (a picture's, as far as deflate can tell).
 fn noise(seed: u64, n: usize) -> Vec<u8> {
@@ -280,4 +281,110 @@ fn a_picture_asked_for_twice_comes_once() {
         .flat_map(|a| if let ServerMsg::Images { images, .. } = a { images.iter().map(|i| &i.key).collect() } else { Vec::new() })
         .collect();
     assert_eq!(sent, vec![&key]);
+}
+
+/// A store that holds nothing: for images that only say how long they are.
+#[derive(Debug)]
+struct Nowhere;
+
+impl ImageLoader for Nowhere {
+    fn store_id(&self) -> u64 {
+        0
+    }
+    fn load(&self, _: &str) -> Option<Arc<Vec<u8>>> {
+        None
+    }
+    fn stream_to(&self, _: &str, _: &mut dyn std::io::Write) -> std::io::Result<bool> {
+        Ok(false)
+    }
+}
+
+/// A file of `count` pictures that say they are `len` bytes each (nothing here reads them).
+fn declared(count: u64, len: u64) -> Document {
+    let mut doc = Document::new("Mood board");
+    doc.repair();
+    for i in 0..count {
+        let key = sha256_hex(&i.to_le_bytes());
+        doc.images.insert(key.clone(), ImageData::lazy(key, len, 640, 480, Arc::new(Nowhere)));
+    }
+    doc
+}
+
+#[test]
+fn the_document_comes_as_a_delta_snapshot_only_while_it_fits_the_ceiling_with_its_pictures() {
+    // A delta snapshot's reader builds at most this much, the images of the document included:
+    // left out of it, they still count.
+    let ceiling = u64::try_from(DEFAULT_MAX_MATERIALIZED_BYTES).unwrap();
+    let each = 48 << 20;
+    let base_of = |count: u64| {
+        let mut server = Server::new(declared(count, each), "tok", Limits::default());
+        let (_, mut welcome) = join(&mut server, hello(true));
+        assert_eq!(lean_images(&mut welcome).len() as u64, count, "every picture is left out");
+        let ServerMsg::Welcome { catch_up: CatchUp::Lean { base, .. }, .. } = welcome.clone() else { panic!("not lean") };
+        (*base, welcome)
+    };
+    let (within, welcome) = base_of(ceiling / each - 1);
+    assert!(matches!(within, CatchUp::DeltaSnapshot(_)), "{within:?}");
+    assert!(Client::join(welcome).is_ok(), "what the server sends, a client opens");
+    let (beyond, welcome) = base_of(ceiling / each + 1);
+    assert!(matches!(beyond, CatchUp::Snapshot(_)), "past the ceiling the document comes as a snapshot");
+    assert!(Client::join(welcome).is_ok());
+}
+
+#[test]
+fn a_delta_snapshot_and_the_pictures_left_out_of_it_share_one_ceiling() {
+    let doc = pictures(2, 1 << 10);
+    let mut server = Server::new(doc.clone(), "tok", Limits::default());
+    let (_, mut welcome) = join(&mut server, hello(true));
+    assert!(matches!(&welcome, ServerMsg::Welcome { catch_up: CatchUp::Lean { base, .. }, .. } if matches!(**base, CatchUp::DeltaSnapshot(_))));
+    for img in lean_images(&mut welcome) {
+        img.bytes = doc.images[&img.key].bytes();
+    }
+    assert!(Client::join(welcome.clone()).is_ok(), "as the server sent it, it opens");
+    // A hostile server lists two more pictures. Alone they fit the ceiling, and so does the
+    // document, but they leave it a few bytes: together they don't.
+    let listed = message::left_out_bytes(lean_images(&mut welcome));
+    let key_len = sha256_hex(b"").len();
+    let len = u64::try_from((DEFAULT_MAX_MATERIALIZED_BYTES - listed - 8) / 2 - key_len).unwrap();
+    assert!(len <= ImageData::MAX_BYTES);
+    for i in 0..2u8 {
+        lean_images(&mut welcome).push(ImageRef { key: sha256_hex(&[i]), width: 1, height: 1, len, bytes: None });
+    }
+    assert!(message::left_out_bytes(lean_images(&mut welcome)) <= DEFAULT_MAX_MATERIALIZED_BYTES);
+    assert!(matches!(Client::join(welcome), Err(Error::TooLarge(_))));
+}
+
+#[test]
+fn a_picture_of_another_length_than_the_welcome_said_is_refused() {
+    let doc = pictures(2, 1 << 10);
+    let mut server = Server::new(doc.clone(), "tok", Limits::default());
+    let (_, mut welcome) = join(&mut server, hello(true));
+    for img in lean_images(&mut welcome) {
+        img.bytes = doc.images[&img.key].bytes();
+    }
+    // The limits on the document count with the lengths the welcome gives.
+    lean_images(&mut welcome)[0].len -= 1;
+    assert!(Client::join(welcome).is_err());
+}
+
+#[test]
+fn an_answer_stays_within_the_size_limit_whatever_is_asked_for() {
+    let limits = Limits { max_message_bytes: 512 << 10, ..Limits::default() };
+    let mut server = Server::new(pictures(4, 50 << 10), "tok", limits);
+    let (id, mut welcome) = join(&mut server, hello(true));
+    let mut real: Vec<String> = lean_images(&mut welcome).iter().map(|i| i.key.clone()).collect();
+    // A thousand keys that name no content, a kibibyte each: echoed back as missing, they alone
+    // would be twice what a message may be.
+    let junk: Vec<String> = (0..1000).map(|i| format!("{i:-<1024}")).collect();
+    let answers = ask(&mut server, id, real.iter().chain(&junk).cloned().collect());
+    let mut sent = Vec::new();
+    for a in &answers {
+        assert!(message::encode(a).unwrap().len() <= limits.max_message_bytes);
+        let ServerMsg::Images { images, missing, .. } = a else { panic!("{a:?}") };
+        sent.extend(images.iter().map(|g| g.key.clone()));
+        sent.extend(missing.iter().cloned());
+    }
+    sent.sort();
+    real.sort();
+    assert_eq!(sent, real, "only keys that can name an image of the file are answered");
 }

@@ -178,7 +178,8 @@ pub struct Server {
     /// files pay ~0 ms server CPU while no edit has arrived (#1819).
     delta_cache: Option<(u64, Vec<u8>)>,
     /// The same for the document without its content-addressed images ([`CatchUp::Lean`]): small
-    /// even for a file that is mostly pictures, so it stays cached.
+    /// even for a file that is mostly pictures, so it stays cached (unless images that stayed in
+    /// make it bigger than [`MAX_DELTA_CACHE_BYTES`]).
     lean_cache: Option<(u64, Vec<u8>)>,
 }
 
@@ -202,6 +203,11 @@ const MAX_REMEMBERED: usize = 65_536;
 /// earliest clients' first layers): undoing the delete of one of those is then refused, unless the
 /// layer is in the undoing client's own id space, which it may always create.
 pub(crate) const MAX_DELETED: usize = 1 << 18;
+
+/// The biggest compressed delta snapshot a server keeps for the next join (the whole document's,
+/// and the one without its content-addressed images): a bigger one is built again each time, so a
+/// room's memory stays bounded.
+const MAX_DELTA_CACHE_BYTES: usize = 16 << 20;
 
 /// What a session server needs to carry on after a restart: the document, the sequence number,
 /// the client-id counter (so ids are never handed out twice), the clients that can reconnect,
@@ -825,7 +831,6 @@ impl Server {
     /// Snapshots larger than 16 MiB compressed (e.g. files with large embedded images) are still
     /// sent, but are not pinned in `self.delta_cache` so room memory stays bounded.
     fn cached_delta_snapshot(&mut self) -> Result<Vec<u8>, Error> {
-        const MAX_DELTA_CACHE_BYTES: usize = 16 << 20;
         if let Some((seq, bytes)) = &self.delta_cache
             && *seq == self.seq
         {
@@ -840,12 +845,15 @@ impl Server {
 
     /// The document without the bytes of its content-addressed images, and those images by key,
     /// size and length ([`CatchUp::Lean`]): as a delta snapshot when `delta` (cached like
-    /// [`cached_delta_snapshot`](Self::cached_delta_snapshot)), else as a snapshot.
+    /// [`cached_delta_snapshot`](Self::cached_delta_snapshot), and as long as the document and
+    /// the images left out of it fit a delta snapshot reader's ceiling together), else as a
+    /// snapshot.
     fn lean_catch_up(&mut self, delta: bool) -> Result<CatchUp, Error> {
+        use crate::delta_snapshot::{DEFAULT_MAX_MATERIALIZED_BYTES, encode_delta_snapshot_with_budget};
         // An image too big for one images message stays in the document: it couldn't be sent alone.
         let room = self.image_room();
         let left_out = |k: &String, img: &ImageData| ImageData::claims_content_hash(k) && image_message_bytes(k, img.byte_len()) <= room;
-        let images = self
+        let images: Vec<ImageRef> = self
             .state
             .document()
             .images
@@ -855,12 +863,19 @@ impl Server {
             .collect();
         let mut lean = self.state.clone();
         lean.document_mut().images.retain(|k, img| !left_out(k, img));
+        // The client counts the images against the ceiling its reader has for the delta snapshot
+        // (as when the snapshot carries them): what they take, the snapshot may not.
+        let left = DEFAULT_MAX_MATERIALIZED_BYTES.saturating_sub(crate::message::left_out_bytes(&images));
         let cached = self.lean_cache.as_ref().filter(|(seq, _)| *seq == self.seq).map(|(_, b)| b.clone());
         let base = match cached {
             Some(bytes) if delta => CatchUp::DeltaSnapshot(bytes),
-            _ if delta => match crate::delta_snapshot::encode_delta_snapshot(&lean) {
+            _ if delta => match encode_delta_snapshot_with_budget(&lean, left) {
                 Ok(bytes) => {
-                    self.lean_cache = Some((self.seq, bytes.clone()));
+                    // Small without the images left out; with big ones that stayed in, it is
+                    // sent but not kept, like the whole document's.
+                    if bytes.len() <= MAX_DELTA_CACHE_BYTES {
+                        self.lean_cache = Some((self.seq, bytes.clone()));
+                    }
                     CatchUp::DeltaSnapshot(bytes)
                 }
                 Err(_) => CatchUp::Snapshot(lean.snapshot()?),
@@ -871,7 +886,8 @@ impl Server {
     }
 
     /// How many bytes of images one [`ServerMsg::Images`] may carry: the message size limit, less
-    /// room for the message's own fields.
+    /// room for the message's own fields and the keys it names as missing (at most
+    /// [`MAX_IMAGES_PER_REQUEST`] content hashes of 64 characters, about a quarter of the margin).
     fn image_room(&self) -> usize {
         const MARGIN: usize = 256 << 10;
         self.limits.max_message_bytes.saturating_sub(MARGIN).max(1)
@@ -880,22 +896,17 @@ impl Server {
     /// The answer to client `to`'s [`ClientMsg::Images`]: the bytes of the content-addressed
     /// images it asks for (at most [`MAX_IMAGES_PER_REQUEST`]), in as many messages as the message
     /// size limit takes, the last one `done`, with the keys the document doesn't hold (or can't
-    /// read) as `missing`.
+    /// read) as `missing`. A key that isn't a content hash names no image a lean welcome leaves
+    /// out: it gets no answer, so whatever a client asks for, the answer stays within the limit.
     fn images_for(&self, to: u32, keys: Vec<String>) -> Vec<Outgoing> {
         let room = self.image_room();
         let mut outs = Vec::new();
         let (mut images, mut missing, mut size) = (Vec::new(), Vec::new(), 0usize);
         let mut seen = std::collections::HashSet::new();
         // Each key once: a repeated one would take another slot and send the bytes again.
-        let keys = keys.into_iter().take(MAX_IMAGES_PER_REQUEST).filter(|k| seen.insert(k.clone()));
+        let keys = keys.into_iter().take(MAX_IMAGES_PER_REQUEST).filter(|k| ImageData::claims_content_hash(k) && seen.insert(k.clone()));
         for key in keys {
-            let found = self
-                .state
-                .document()
-                .images
-                .get(&key)
-                .filter(|_| ImageData::claims_content_hash(&key))
-                .and_then(|img| img.bytes().map(|b| (img.width, img.height, b)));
+            let found = self.state.document().images.get(&key).and_then(|img| img.bytes().map(|b| (img.width, img.height, b)));
             // One too big for a message on its own isn't sent (a lean welcome keeps such images).
             let Some((width, height, bytes)) =
                 found.filter(|(_, _, b)| image_message_bytes(&key, u64::try_from(b.len()).unwrap_or(u64::MAX)) <= room)

@@ -292,16 +292,22 @@ cache and asks for the rest with `Images {keys}` (at most 1,024 keys a request; 
 at most 8 MiB at a time and has at most 32 MiB on its way, an image bigger than that going alone
 once nothing else is); the server answers with `Images {images, missing, done}` in as many messages
 as its message size limit takes, raw bytes rather than base64, each key once, `missing` naming keys
-the file no longer holds (a batch after the welcome removed them). An image too big for one such
-message stays in `base`. A `Lean` inside a `Lean` is refused while it is read. The client refuses a
-lean welcome whose images add up to more than a whole welcome may carry, and holds at most 65,536
-messages (and that many bytes) behind it. The
+the file no longer holds (a batch after the welcome removed them); a key that isn't a content hash
+gets no answer, so the answer fits the limit whatever is asked for. An image too big for one such
+message stays in `base`. A `Lean` inside a `Lean` is refused while it is read. The document and the
+images left out of it share the limits a whole welcome has: the client refuses a lean welcome whose
+`base` and listed images together exceed its message size limit, and one whose delta snapshot and
+listed images (keys and bytes) together exceed the 512 MiB a delta snapshot's reader may build; the
+server sends `base` as a delta snapshot only within that ceiling and as a snapshot otherwise. The
+client holds at most 65,536 messages (and that many bytes) behind a lean welcome. The
 connection holds the welcome and everything after it until every image is there, checks that each
-image's bytes hash to its key before keeping or showing it (a server that sends other bytes ends
-the join), and only then hands the engine the welcome with the images filled in, so the engine and
-the sync client see a whole document as before. Images in later batches are kept too. A cache that
-doesn't answer within 10 s is given up on (every image is asked for). The image-less base is small
-even for a large file, so the server keeps it cached per sequence number. A file opened a second
+image is as long as the welcome said and that its bytes hash to its key before keeping or showing
+it (a server that sends anything else ends the join; bytes from the cache that fail the check are
+asked of the server instead), and only then hands the engine the welcome with the images filled in,
+so the engine and the sync client see a whole document as before. Images in later batches are kept
+too. A cache that doesn't answer within 10 s is given up on (every image is asked for). The
+image-less base is small even for a large file, so the server keeps it cached per sequence number
+(up to 16 MiB, like the whole document's). A file opened a second
 time in the same browser moves only what changed. A reconnecting client's catch-up by batches is
 unchanged. The new variants go at the end of their enums, so nothing an older peer reads changes;
 an older server never sends `Lean`, so a new client never asks it for images.
@@ -337,7 +343,7 @@ Client → server:
 | `Plugins {list {query} \| fetch {id, version?} \| publish {bundle} \| unpublish {id, version?}}` | A request on a plugin directory connection; each gets one `Plugins` reply, in order. `bundle` is a plugin bundle's bytes (`figcraft_plugin::bundle`). |
 | `Plugins {publishWithHosts {bundle}}` | Newer: publish a bundle whose plugin reads from the web (`permissions.network`). A client sends it only to a server that opened with `readyWithHosts`; against an older one it refuses to publish the plugin itself. |
 | `Resolve {protocol, client_version, code}` | Instead of `Hello`: ask which file a join code opens (the code's nine symbols). Answered with `Resolved`, then the server closes the connection; a code it doesn't know, too many wrong ones from the address, or a session hosted by an app is `Refused` with the reason. |
-| `Images {keys}` | Only to a server that sent a `CatchUp::Lean` welcome: the bytes of these images of the file (content-hash keys, at most 1,024). Answered with `Images`. |
+| `Images {keys}` | Only to a server that sent a `CatchUp::Lean` welcome: the bytes of these images of the file (content-hash keys, at most 1,024; other keys are ignored). Answered with `Images`. |
 | `Admin {code {file, token}}` | A later managing request (with the server key, or the file's owner token on an open hosting connection): a new join code for the link of `file` whose token this is. A link has one code; asking again replaces it. |
 | `Admin {owned {files: [[file, owner]]}}` | A later request, on any open hosting connection (also one that named no file when it opened): what became of the files these `(file id, owner token)` pairs own, at most 200 a request. Answered with `Admin owned`. |
 

@@ -20,6 +20,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
+use figcraft_collab::delta_snapshot::DEFAULT_MAX_MATERIALIZED_BYTES;
 use figcraft_collab::message::{self, CatchUp, ClientMsg, ImageBytes, MAX_IMAGES_PER_REQUEST, Presence, ServerMsg};
 use figcraft_engine::live::{Event, Status};
 // `std::time::Instant` on native builds; the browser's clock in the web build.
@@ -48,7 +49,7 @@ pub(crate) trait Socket {
 /// file it opens again comes without them ([`message::IMAGE_CACHE`]).
 pub(crate) trait ImageStore {
     /// Look up `keys`; what is found comes back through [`Driver::found`] with `lookup` (later,
-    /// never from inside this call).
+    /// never from inside this call), which takes only bytes that still hash to their key.
     fn find(&mut self, lookup: u64, keys: Vec<String>);
     /// Keep these images (their bytes hash to their keys).
     fn keep(&mut self, images: Vec<(String, Arc<Vec<u8>>)>);
@@ -96,12 +97,12 @@ impl Filling {
         }
     }
 
-    /// Fill in `key`'s bytes, if it is wanted (and, `same_len`, they are as long as the server
-    /// said: a cache's answer that isn't was cut short): true if so.
-    fn fill(&mut self, key: &str, bytes: Arc<Vec<u8>>, same_len: bool) -> bool {
+    /// Fill in `key`'s bytes, if it is wanted and they are as long as the welcome said (every
+    /// limit here counts with that length): true if so.
+    fn fill(&mut self, key: &str, bytes: Arc<Vec<u8>>) -> bool {
         let Some(&at) = self.wanted.get(key) else { return false };
         let Some(img) = self.images().and_then(|list| list.get_mut(at)) else { return false };
-        if same_len && u64::try_from(bytes.len()).ok() != Some(img.len) {
+        if u64::try_from(bytes.len()).ok() != Some(img.len) {
             return false;
         }
         img.bytes = Some(bytes);
@@ -359,7 +360,7 @@ impl<S: Socket> Driver<S> {
             return self.filling(m, bytes.len(), now);
         }
         if let ServerMsg::Welcome { catch_up: CatchUp::Lean { .. }, .. } = &m {
-            return self.start_filling(m, now);
+            return self.start_filling(m, bytes.len(), now);
         }
         self.deliver(m, now);
     }
@@ -390,20 +391,28 @@ impl<S: Socket> Driver<S> {
         }
     }
 
-    /// A lean welcome arrived: hold it (and what follows) until its images are filled in, asking
-    /// the cache first.
-    fn start_filling(&mut self, welcome: ServerMsg, now: Instant) {
+    /// A lean welcome of `len` bytes arrived: hold it (and what follows) until its images are
+    /// filled in, asking the cache first.
+    fn start_filling(&mut self, welcome: ServerMsg, len: usize, now: Instant) {
         let mut welcome = welcome;
-        // A packed document inside is read now, within the size limit (as `take` would).
-        match message::unpack(&mut welcome, self.cfg.limits.max_server_message) {
+        let ServerMsg::Welcome { catch_up: CatchUp::Lean { images, .. }, .. } = &welcome else { return };
+        // Filled in, the document may take no more than a whole welcome could have: what its
+        // images will take is room the document they were left out of doesn't have.
+        let held = message::left_out_bytes(images);
+        let Some(room) = self.cfg.limits.max_server_message.checked_sub(held).filter(|room| len <= *room) else {
+            return self.end(crate::join::too_large(&self.cfg.limits), now);
+        };
+        // A packed document inside is read now, within that room (as `take` would).
+        match message::unpack(&mut welcome, room) {
             Ok(()) => {}
             Err(figcraft_collab::Error::TooLarge(_)) => return self.end(crate::join::too_large(&self.cfg.limits), now),
             Err(e) => return self.end(Outcome::Refused(format!("the host sent a document this version can't read ({e})")), now),
         }
-        let ServerMsg::Welcome { catch_up: CatchUp::Lean { images, .. }, .. } = &welcome else { return };
-        // Filled in, the document may take no more than a whole welcome could have.
-        let total = images.iter().fold(0u64, |sum, img| sum.saturating_add(img.len));
-        if total > u64::try_from(self.cfg.limits.max_server_message).unwrap_or(u64::MAX) {
+        let ServerMsg::Welcome { catch_up: CatchUp::Lean { base, images }, .. } = &welcome else { return };
+        // A delta snapshot's reader has one ceiling for all it builds, these images included (the
+        // sync client holds the document to it): images that exceed it by themselves aren't
+        // fetched first.
+        if matches!(**base, CatchUp::DeltaSnapshot(_)) && held > DEFAULT_MAX_MATERIALIZED_BYTES {
             return self.end(crate::join::too_large(&self.cfg.limits), now);
         }
         let wanted: HashMap<String, usize> = images.iter().enumerate().map(|(i, img)| (img.key.clone(), i)).collect();
@@ -441,7 +450,9 @@ impl<S: Socket> Driver<S> {
         }
         for (key, bytes) in images {
             let n = bytes.len() as u64;
-            if f.fill(&key, bytes, true) {
+            // Checked like what the server sends: kept bytes that are no longer what the key
+            // names, or not as long as the welcome says, count as not kept, and the server is asked.
+            if f.len_of(&key) == n && figcraft_collab::hashes_to(&key, &bytes) && f.fill(&key, bytes) {
                 f.from_cache.0 += 1;
                 f.from_cache.1 += n;
             }
@@ -503,12 +514,16 @@ impl<S: Socket> Driver<S> {
                     let Some(n) = f.asked.remove(&key) else { continue };
                     f.in_flight = f.in_flight.saturating_sub(n);
                     // The server is as untrusted as any peer: kept and shown only if the bytes are
-                    // what the key names.
+                    // as many as its welcome said (what was asked for at once, and what the
+                    // document may take in all, were counted with that) and what the key names.
+                    if u64::try_from(bytes.len()).ok() != Some(n) {
+                        return self.end(Outcome::Refused(format!("the host sent image {key} with another length than it said")), now);
+                    }
                     if !figcraft_collab::hashes_to(&key, &bytes) {
                         return self.end(Outcome::Refused(format!("the host sent image {key} with other bytes")), now);
                     }
                     let len = bytes.len() as u64;
-                    if f.fill(&key, bytes.clone(), false) {
+                    if f.fill(&key, bytes.clone()) {
                         f.from_server.0 += 1;
                         f.from_server.1 += len;
                         keep.push((key, bytes));

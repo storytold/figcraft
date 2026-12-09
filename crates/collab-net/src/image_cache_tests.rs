@@ -9,7 +9,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use figcraft_collab::message::{self, CatchUp, ClientMsg, ImageBytes, ServerMsg};
+use figcraft_collab::delta_snapshot::DEFAULT_MAX_MATERIALIZED_BYTES;
+use figcraft_collab::message::{self, CatchUp, ClientMsg, ImageBytes, ImageRef, ServerMsg};
 use figcraft_collab::{Client, Limits, Outgoing, Server};
 use figcraft_doc::{Document, ImageData};
 use figcraft_engine::live::Event;
@@ -137,6 +138,15 @@ impl Session {
         }
     }
 
+    /// The welcome the server has for the driver's hello, for a test to change before the driver
+    /// gets it (as a hostile server would send it).
+    fn welcome(&mut self, d: &mut Driver<Wire>) -> ServerMsg {
+        let ClientMsg::Hello(h) = d.sock.sent.remove(0) else { panic!("not a hello") };
+        let (id, outs) = self.server.join(h).unwrap();
+        self.id = Some(id);
+        outs.into_iter().find_map(|o| if let Outgoing::To(_, m @ ServerMsg::Welcome { .. }) = o { Some(m) } else { None }).expect("a welcome")
+    }
+
     /// Someone else in the file makes a change (a new page).
     fn someone_edits(&mut self, d: &mut Driver<Wire>, now: Instant) {
         let ClientMsg::Hello(h) = Client::hello(FILE, TOKEN, "Bo", "") else { panic!("not a hello") };
@@ -174,6 +184,14 @@ fn open_with(store: Option<Memory>, max_server_message: Option<usize>, now: Inst
 fn opened(events: &[Event]) -> Document {
     let welcome = events.iter().find_map(|e| if let Event::Sync(w @ ServerMsg::Welcome { .. }) = e { Some(w.clone()) } else { None });
     Client::join(welcome.expect("the welcome reached the engine")).unwrap().document().clone()
+}
+
+/// The images a lean welcome lists.
+fn listed(welcome: &mut ServerMsg) -> &mut Vec<ImageRef> {
+    match welcome {
+        ServerMsg::Welcome { catch_up: CatchUp::Lean { images, .. }, .. } => images,
+        other => panic!("not a lean welcome: {other:?}"),
+    }
 }
 
 fn asked(d: &Driver<Wire>) -> Vec<String> {
@@ -399,5 +417,87 @@ fn messages_held_behind_a_lean_welcome_are_bounded() {
     // A few came with the welcome already; past the bound, the join ends.
     assert!(d.done(), "the join ends");
     assert!((MAX_HELD - 16..=MAX_HELD + 1).contains(&sent), "ended after {sent}");
+    assert!(inbox.drain().iter().all(|e| !matches!(e, Event::Sync(_))));
+}
+
+#[test]
+fn a_picture_longer_than_the_welcome_said_ends_the_join() {
+    let t0 = Instant::now();
+    let doc = pictures(1);
+    let key = doc.images.keys().next().unwrap().clone();
+    let store = Memory::default();
+    let mut session = Session::new(doc);
+    let (mut d, inbox) = open(Some(store.clone()), t0);
+    // A hostile server says the picture is one byte long, so that it counts for nothing in what
+    // is asked for at once and in what the document may take in all...
+    let mut welcome = session.welcome(&mut d);
+    listed(&mut welcome)[0].len = 1;
+    d.message(&message::encode(&welcome).unwrap(), t0);
+    store.answer(&mut d, t0);
+    assert_eq!(asked(&d), vec![key]);
+    // ...and then sends all of it: the bytes its key names, but more than it said.
+    session.pump(&mut d, t0);
+    assert!(d.done(), "the join ends");
+    assert!(store.0.borrow().images.is_empty(), "nothing of it is kept");
+    assert!(inbox.drain().iter().all(|e| !matches!(e, Event::Sync(_))), "nothing of it is shown");
+}
+
+#[test]
+fn a_kept_picture_that_is_no_longer_what_its_key_names_is_asked_for_again() {
+    let t0 = Instant::now();
+    let doc = pictures(3);
+    let store = Memory::default();
+    store.0.borrow_mut().images.extend(doc.images.iter().map(|(k, img)| (k.clone(), img.bytes().unwrap())));
+    // One entry of the cache is damaged: as long as it was, but other bytes.
+    let damaged = doc.images.keys().next().unwrap().clone();
+    let mut bytes = doc.images[&damaged].bytes().unwrap().to_vec();
+    bytes[0] ^= 1;
+    store.0.borrow_mut().images.insert(damaged.clone(), Arc::new(bytes));
+    let mut session = Session::new(doc.clone());
+    let (mut d, inbox) = open(Some(store.clone()), t0);
+    session.pump(&mut d, t0);
+    store.answer(&mut d, t0);
+    assert_eq!(asked(&d), vec![damaged.clone()], "the server is asked for it, and only it");
+    session.pump(&mut d, t0);
+    assert_eq!(opened(&inbox.drain()).images, doc.images, "the file opens with the picture itself");
+    assert_eq!(store.0.borrow().images[&damaged], doc.images[&damaged].bytes().unwrap(), "which is kept in its place");
+}
+
+#[test]
+fn a_document_and_the_pictures_left_out_of_it_share_the_message_limit() {
+    let t0 = Instant::now();
+    let mut session = Session::new(pictures(4));
+    let (mut d, _) = open(Some(Memory::default()), t0);
+    let mut welcome = session.welcome(&mut d);
+    let pictures = message::left_out_bytes(listed(&mut welcome));
+    let bytes = message::encode(&welcome).unwrap();
+    // A limit the welcome fits, and its pictures too, but not both: a whole welcome with this
+    // document would have been refused.
+    let limit = bytes.len() + pictures - 1;
+    let store = Memory::default();
+    let (mut d, inbox) = open_with(Some(store.clone()), Some(limit), t0);
+    d.message(&bytes, t0);
+    assert!(d.done(), "the join ends before anything is asked for");
+    assert!(store.0.borrow().lookups.is_empty());
+    assert!(inbox.drain().iter().all(|e| !matches!(e, Event::Sync(_))));
+}
+
+#[test]
+fn pictures_beyond_what_a_delta_snapshot_may_build_are_not_fetched() {
+    let t0 = Instant::now();
+    let store = Memory::default();
+    let mut session = Session::new(pictures(3));
+    let (mut d, inbox) = open(Some(store.clone()), t0);
+    let mut welcome = session.welcome(&mut d);
+    assert!(matches!(&welcome, ServerMsg::Welcome { catch_up: CatchUp::Lean { base, .. }, .. } if matches!(**base, CatchUp::DeltaSnapshot(_))));
+    // A hostile server lists pictures that fit the message limit, but together not the ceiling a
+    // delta snapshot's reader has for the document it builds, pictures included.
+    let len = u64::try_from(DEFAULT_MAX_MATERIALIZED_BYTES / 2).unwrap();
+    for img in listed(&mut welcome).iter_mut() {
+        img.len = len;
+    }
+    d.message(&message::encode(&welcome).unwrap(), t0);
+    assert!(d.done(), "the join ends before anything is asked for");
+    assert!(store.0.borrow().lookups.is_empty());
     assert!(inbox.drain().iter().all(|e| !matches!(e, Event::Sync(_))));
 }

@@ -77,25 +77,47 @@ fn whole(catch_up: CatchUp) -> Result<Option<Replica>, Error> {
             let limits = crate::Limits::default();
             crate::delta_snapshot::decode_delta_snapshot(&bytes, 1 << 30, limits.max_nodes)?
         }
-        CatchUp::Lean { base, images } => match whole(*base)? {
-            Some(r) if images.len() <= crate::Limits::default().max_nodes => with_images(r, images)?,
-            _ => return Err(Error::Protocol("a lean welcome must carry a whole document".into())),
-        },
+        CatchUp::Lean { base, images } => lean(*base, images)?,
         CatchUp::Delta(_) | CatchUp::Packed(_) => return Ok(None),
     }))
 }
 
+/// The document of a lean welcome: `base` with the `images` left out of it. A delta snapshot's
+/// reader has one ceiling for all it builds, the images it carries included; the ones left out of
+/// it count against that ceiling all the same, so a document doesn't get bigger than a whole
+/// welcome could make it by coming in two parts.
+fn lean(base: CatchUp, images: Vec<ImageRef>) -> Result<Replica, Error> {
+    use crate::delta_snapshot::{DEFAULT_MAX_MATERIALIZED_BYTES, decode_delta_snapshot_with_budget};
+    let limits = crate::Limits::default();
+    let not_whole = || Error::Protocol("a lean welcome must carry a whole document".into());
+    if images.len() > limits.max_nodes {
+        return Err(not_whole());
+    }
+    let replica = match base {
+        CatchUp::Snapshot(snapshot) => Replica::from_snapshot(snapshot)?,
+        CatchUp::DeltaSnapshot(bytes) => {
+            let ceiling = DEFAULT_MAX_MATERIALIZED_BYTES;
+            let left = ceiling.checked_sub(crate::message::left_out_bytes(&images)).ok_or(Error::TooLarge(ceiling))?;
+            decode_delta_snapshot_with_budget(&bytes, 1 << 30, limits.max_nodes, left)?
+        }
+        CatchUp::Delta(_) | CatchUp::Packed(_) | CatchUp::Lean { .. } => return Err(not_whole()),
+    };
+    with_images(replica, images)
+}
+
 /// `replica` with the images a lean welcome left out. Their bytes come from this client's
 /// transport, never from the wire ([`ImageRef::bytes`]), which keeps only bytes that hash to their
-/// key, so only the server's claims about them are checked here. An image without bytes is one
-/// the server no longer holds: a batch after the welcome removes it, so it is left out.
+/// key, so only the server's claims about them are checked here: the length among them, since the
+/// limits on the document count with it. An image without bytes is one the server no longer
+/// holds: a batch after the welcome removes it, so it is left out.
 fn with_images(mut replica: Replica, images: Vec<ImageRef>) -> Result<Replica, Error> {
     for img in images {
         let Some(bytes) = img.bytes else { continue };
         if !ImageData::claims_content_hash(&img.key)
             || img.width > crate::docprops::MAX_IMAGE_SIDE
             || img.height > crate::docprops::MAX_IMAGE_SIDE
-            || u64::try_from(bytes.len()).unwrap_or(u64::MAX) > ImageData::MAX_BYTES
+            || img.len > ImageData::MAX_BYTES
+            || u64::try_from(bytes.len()).ok() != Some(img.len)
         {
             return Err(Error::Invalid(format!("image: {} isn't an image a welcome can leave out", img.key)));
         }

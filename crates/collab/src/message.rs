@@ -559,6 +559,14 @@ pub struct ImageRef {
     pub bytes: Option<Arc<Vec<u8>>>,
 }
 
+/// What the images a [`CatchUp::Lean`] left out take in the document once they are filled in
+/// again, counted as a delta snapshot's reader counts the images it carries: their keys and their
+/// bytes, by the lengths the welcome gives. The document and its images share the limits a whole
+/// welcome has, so this is room the lean welcome's own document doesn't have.
+pub fn left_out_bytes(images: &[ImageRef]) -> usize {
+    images.iter().fold(0usize, |sum, img| sum.saturating_add(img.key.len()).saturating_add(usize::try_from(img.len).unwrap_or(usize::MAX)))
+}
+
 /// An image's bytes, sent on request ([`ServerMsg::Images`]).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageBytes {
