@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 
-use crate::video::{Clip, Player, poster, test_clip, test_mkv, test_webm};
+use craft_video::frame::{ColorFamily, Plane, Samples, Subsampling, VideoFrame};
+
+use crate::video::{Clip, Player, poster, rgba, test_clip, test_mkv, test_webm};
 
 const SIDE: u32 = 32;
 
@@ -59,7 +61,7 @@ fn an_av1_webm_is_placed_at_its_size_with_its_first_frame() {
     let bytes = test_webm(&[40, 200]).unwrap();
     assert!(crate::video::looks_like_movie(&bytes));
     assert_eq!(crate::video::size(&bytes), Some((SIDE, SIDE)));
-    assert!(crate::video::refusal(&bytes).is_none());
+    assert_eq!(crate::video::webm_size(&bytes), Some(Ok((SIDE, SIDE))));
     let mut doc = figcraft_doc::Document::new("v");
     let (hash, w, h) = crate::add_image(&mut doc, bytes.clone()).unwrap();
     assert_eq!((w, h), (SIDE, SIDE), "a WebM is placed at its own size");
@@ -110,13 +112,44 @@ fn a_vp9_webm_is_refused_with_the_decoders_reason() {
 #[test]
 fn a_vp8_or_damaged_webm_is_refused_with_a_reason() {
     let vp8 = webm_of("V_VP8", vec![vec![0; 16]]);
-    let reason = crate::video::refusal(&vp8).unwrap();
+    let reason = crate::video::webm_size(&vp8).unwrap().unwrap_err();
     assert!(reason.contains("VP8"), "{reason}");
     let mut cut = test_webm(&[40, 200]).unwrap();
     cut.truncate(24);
-    assert!(crate::video::refusal(&cut).is_some());
+    assert!(crate::video::webm_size(&cut).is_some_and(|r| r.is_err()));
     let mut doc = figcraft_doc::Document::new("v");
     assert!(crate::add_image(&mut doc, cut).is_err());
     // Not a WebM: nothing to say here.
-    assert!(crate::video::refusal(&clip(&[40])).is_none());
+    assert!(crate::video::webm_size(&clip(&[40])).is_none());
+}
+
+/// A `side` × `side` frame of `family` whose planes hold `samples` (one per plane), kept in 16
+/// bits as the AV1 decoder keeps them, at `depth` bits, its range `full` or limited.
+fn frame(family: ColorFamily, samples: &[u16], depth: u8, full: bool) -> VideoFrame {
+    let side = 4;
+    let planes = samples.iter().map(|v| Plane::packed(side, side, depth, Samples::U16(vec![*v; 16])).unwrap()).collect();
+    let mut f = VideoFrame::new(side, side, family, Subsampling::S444, planes, None).unwrap();
+    f.color.full_range = full;
+    f
+}
+
+#[test]
+fn gray_and_rgb_frames_show_as_well_as_ycbcr_ones() {
+    // A monochrome AV1 stream decodes to gray frames: luma 40 of the limited range, and the same
+    // grey at 10 bits.
+    let dark = ((40.0 - 16.0) * 255.0 / 219.0_f64).round() as u8;
+    for (luma, depth) in [(40, 8), (160, 10)] {
+        let rgba = rgba(&frame(ColorFamily::Gray, &[luma], depth, false)).expect("a gray frame shows");
+        assert_eq!(rgba.len(), 4 * 4 * 4);
+        assert!(rgba[0].abs_diff(dark) <= 1 && rgba[0] == rgba[1] && rgba[1] == rgba[2] && rgba[3] == 255, "{:?}", &rgba[..4]);
+    }
+    // A 4:4:4 stream with the identity matrix decodes to R, G, B planes: full range as stored,
+    // limited range stretched.
+    let rgba_full = rgba(&frame(ColorFamily::Rgb, &[200, 100, 30], 8, true)).expect("an RGB frame shows");
+    assert_eq!(&rgba_full[..4], &[200, 100, 30, 255]);
+    let rgba_limited = rgba(&frame(ColorFamily::Rgb, &[235, 16, 126], 8, false)).unwrap();
+    assert_eq!(&rgba_limited[..4], &[255, 0, 128, 255]);
+    // A YCbCr frame kept in 16 bits still shows.
+    let ycbcr = rgba(&frame(ColorFamily::YCbCr, &[40, 128, 128], 8, false)).unwrap();
+    assert!(ycbcr[0].abs_diff(dark) <= 1);
 }

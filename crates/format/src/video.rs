@@ -5,7 +5,7 @@
 //!
 //! Read: MP4 and MOV files with an H.264 video track, and WebM files whose video track one of the
 //! decoders here reads (AV1, or H.264); their sound is not played. A WebM whose video can't be
-//! decoded (VP8 or VP9) is refused with the decoder's reason ([`refusal`]).
+//! decoded (VP8 or VP9) is refused with the decoder's reason ([`webm_size`]).
 //! shortcut: H.264 and AV1 only; turn on craft-video's `hevc-decode` and `vp9-decode` when HEVC
 //! phone videos and VP9 WebM matter.
 
@@ -46,6 +46,12 @@ pub struct Clip {
     bytes: Arc<Vec<u8>>,
     movie: Movie,
     track: usize,
+    /// The track's ticks per second.
+    rate: f64,
+    /// The earliest presentation time, in ticks.
+    first: i64,
+    /// Seconds one loop takes, and seconds per frame ([`Clip::timing`]).
+    timing: (f64, f64),
 }
 
 /// A track's picture size in pixels, as it describes it.
@@ -106,20 +112,37 @@ fn playable(bytes: &[u8]) -> Option<(Movie, usize)> {
     plays.then_some((Movie::Mp4(file), track))
 }
 
-/// Why the WebM in `bytes` can't be placed: the demuxer's or the decoder's reason (that this
-/// build has no VP9 decoder, say). `None` for a WebM that plays and for anything that isn't one.
-pub fn refusal(bytes: &[u8]) -> Option<String> {
+/// For a WebM in `bytes`, read once: its picture size when it plays, else why it can't be placed
+/// (the demuxer's or the decoder's reason: that this build has no VP9 decoder, say). `None` for
+/// anything that isn't a WebM.
+pub fn webm_size(bytes: &[u8]) -> Option<Result<(u32, u32), String>> {
     if !looks_like_webm(bytes) {
         return None;
     }
-    open_webm(bytes).err().map(|e| format!("this WebM video can't be played: {e}"))
+    Some(match open_webm(bytes) {
+        Ok((file, track)) => Ok(file.tracks.get(track).map_or((0, 0), mkv_track_size)),
+        Err(e) => Err(format!("this WebM video can't be played: {e}")),
+    })
 }
 
 impl Clip {
     /// The video in `bytes` (see [`playable`]).
     pub fn open(bytes: Arc<Vec<u8>>) -> Option<Clip> {
         let (movie, track) = playable(&bytes)?;
-        Some(Clip { bytes, movie, track })
+        Some(Clip::new(bytes, movie, track))
+    }
+
+    /// A clip of `movie`'s `track`, its timing worked out once for all its playing.
+    fn new(bytes: Arc<Vec<u8>>, movie: Movie, track: usize) -> Clip {
+        let mut clip = Clip { bytes, movie, track, rate: 0.0, first: 0, timing: (0.0, f64::INFINITY) };
+        clip.rate = clip.ticks_per_second();
+        clip.first = clip.pts().into_iter().min().unwrap_or(0);
+        let durations = clip.durations();
+        if clip.rate > 0.0 && !durations.is_empty() {
+            let secs = durations.iter().sum::<f64>() / clip.rate;
+            clip.timing = (secs, secs / durations.len() as f64);
+        }
+        clip
     }
 
     /// The samples' presentation times in the track's ticks, in decode order.
@@ -132,7 +155,7 @@ impl Clip {
     }
 
     /// The track's ticks per second.
-    fn rate(&self) -> f64 {
+    fn ticks_per_second(&self) -> f64 {
         match &self.movie {
             Movie::Mp4(f) => f.tracks.get(self.track).map_or(0.0, |t| f64::from(t.timescale)),
             Movie::Mkv(f) => f.tracks.get(self.track).map_or(0.0, |t| t.timebase.1 as f64 / t.timebase.0 as f64),
@@ -181,12 +204,7 @@ impl Clip {
     /// Seconds one loop takes, and seconds per frame (the average: a variable frame rate is
     /// counted at its mean rate).
     pub fn timing(&self) -> (f64, f64) {
-        let (rate, durations) = (self.rate(), self.durations());
-        if rate <= 0.0 || durations.is_empty() {
-            return (0.0, f64::INFINITY);
-        }
-        let secs = durations.iter().sum::<f64>() / rate;
-        (secs, secs / durations.len() as f64)
+        self.timing
     }
 }
 
@@ -236,8 +254,7 @@ impl Player {
     pub fn frame_at(&mut self, secs: f64) -> Option<Picture> {
         let (total, _) = self.clip.timing();
         let secs = if secs.is_finite() && secs > 0.0 && total > 0.0 { secs.rem_euclid(total) } else { 0.0 };
-        let first = self.pts.iter().copied().min().unwrap_or(0);
-        let target = first.saturating_add((secs * self.clip.rate()) as i64);
+        let target = self.clip.first.saturating_add((secs * self.clip.rate) as i64);
         if self.shown.as_ref().is_some_and(|(pts, _)| *pts > target) {
             self.restart();
         }
@@ -324,22 +341,46 @@ impl<'a> Row<'a> {
     }
 }
 
-/// A Y'CbCr frame of 8 to 16 bits as straight 8-bit RGBA. Its colour tags pick the matrix and
-/// range; untagged pictures are taken as BT.601 below 720 lines and BT.709 from there, as players
-/// take them.
-fn rgba(f: &VideoFrame) -> Option<Vec<u8>> {
-    let ([y, cb, cr], ColorFamily::YCbCr, 8..=16) = (f.planes(), f.family(), f.bit_depth()) else { return None };
+/// A frame of 8 to 16 bits as straight 8-bit RGBA, in each of the forms decoders give: Y'CbCr, gray
+/// (a monochrome stream) and RGB (an AV1 4:4:4 stream with the identity matrix, say). A Y'CbCr
+/// frame's colour tags pick the matrix and range; untagged pictures are taken as BT.601 below 720
+/// lines and BT.709 from there, as players take them. Gray and RGB frames go by their range.
+pub(crate) fn rgba(f: &VideoFrame) -> Option<Vec<u8>> {
+    if !(8..=16).contains(&f.bit_depth()) {
+        return None;
+    }
     let fallback = if f.height() >= 720 { Matrix::Bt709 } else { Matrix::Bt601 };
     let range = if f.color.full_range { Range::Full } else { Range::Limited };
     let conv = Ycbcr8::new(Matrix::from_code(f.color.matrix).unwrap_or(fallback), range);
+    // Limited-range RGB levels stretched to the full range.
+    let level = |v: u8| if f.color.full_range { v } else { u8::try_from(((i32::from(v) - 16).clamp(0, 219) * 255 + 109) / 219).unwrap_or(u8::MAX) };
     let s = f.subsampling();
     let mut out = Vec::with_capacity(f.width() as usize * f.height() as usize * 4);
     for row in 0..f.height() {
-        let (luma, blue, red) = (Row::of(y, row)?, Row::of(cb, row >> s.y)?, Row::of(cr, row >> s.y)?);
-        for x in 0..luma.len() {
-            let c = x >> s.x;
-            let [r, g, b] = conv.ycbcr_to_rgb(luma.get(x)?, blue.get(c)?, red.get(c)?);
-            out.extend_from_slice(&[r, g, b, 255]);
+        match (f.family(), f.planes()) {
+            (ColorFamily::YCbCr, [y, cb, cr]) => {
+                let (luma, blue, red) = (Row::of(y, row)?, Row::of(cb, row >> s.y)?, Row::of(cr, row >> s.y)?);
+                for x in 0..luma.len() {
+                    let c = x >> s.x;
+                    let [r, g, b] = conv.ycbcr_to_rgb(luma.get(x)?, blue.get(c)?, red.get(c)?);
+                    out.extend_from_slice(&[r, g, b, 255]);
+                }
+            }
+            (ColorFamily::Gray, [y]) => {
+                let luma = Row::of(y, row)?;
+                for x in 0..luma.len() {
+                    // Neutral chroma: the same grey under any matrix.
+                    let [r, g, b] = conv.ycbcr_to_rgb(luma.get(x)?, 128, 128);
+                    out.extend_from_slice(&[r, g, b, 255]);
+                }
+            }
+            (ColorFamily::Rgb, [r, g, b]) => {
+                let (r, g, b) = (Row::of(r, row)?, Row::of(g, row)?, Row::of(b, row)?);
+                for x in 0..r.len() {
+                    out.extend_from_slice(&[level(r.get(x)?), level(g.get(x)?), level(b.get(x)?), 255]);
+                }
+            }
+            _ => return None,
         }
     }
     Some(out)
@@ -349,7 +390,7 @@ fn rgba(f: &VideoFrame) -> Option<Vec<u8>> {
 pub fn poster(bytes: &[u8]) -> Option<Picture> {
     // Only a video is copied for the player, which keeps its bytes.
     let (movie, track) = playable(bytes)?;
-    Player::new(Clip { bytes: Arc::new(bytes.to_vec()), movie, track })?.frame_at(0.0)
+    Player::new(Clip::new(Arc::new(bytes.to_vec()), movie, track))?.frame_at(0.0)
 }
 
 /// An MP4 of one grey 32 × 32 frame per `lumas` entry at 10 frames a second, for tests: B-frames
