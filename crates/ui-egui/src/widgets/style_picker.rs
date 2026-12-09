@@ -225,6 +225,21 @@ pub fn open_for_colors(app: &mut FigApp, ui: &Ui, targets: &[PaintTarget]) {
     }
 }
 
+/// Open the picker in the colour picker's place (its top at `y`) for the paints the colour picker
+/// edits: a layer's fills or strokes, or a Selection colors row. The colour picker closes. False,
+/// opening nothing, for a paint no style can be applied to (a page background, an effect...).
+pub fn open_for_paint(app: &mut FigApp, target: &PickerTarget, y: f32) -> bool {
+    let (slot, ids, colors) = match target {
+        PickerTarget::Paint { fills, ids, .. } => (if *fills { StyleSlot::Fill } else { StyleSlot::Stroke }, ids.clone(), None),
+        PickerTarget::SelectionColor { targets, .. } => (StyleSlot::Fill, app.session.selection(), Some(targets.clone())),
+        _ => return false,
+    };
+    crate::colorpicker::close(app);
+    app.ui.style_picker_popover = None;
+    app.ui.style_picker = Some(Picker { slot, ids, y, query: String::new(), edit: None, source: Source::All, colors, reveal: true });
+    true
+}
+
 /// Open the picker for `slot` of the selection (the control channel), optionally editing `style`.
 pub fn open_for_selection(app: &mut FigApp, slot: StyleSlot, style: Option<&str>) {
     let ids = app.session.selection();

@@ -1,9 +1,10 @@
-//! The colour picker's contrast row (#2779), drawn headless: the ratio of the edited fill against
-//! what is behind its layer, a pass or fail mark for AA or AAA, and nothing made up when there is
-//! no single colour behind.
+//! The colour picker's contrast section (#2779), drawn headless: the ratio of the edited fill
+//! against what is behind its layer, a pass or fail mark for AA or AAA, nothing made up when there
+//! is no single colour behind, and, open, the level's choice and the lines on the colour area.
+//! Also the picker's Libraries tab and the dropdown over its swatches.
 
 use egui::accesskit::Node;
-use egui::pos2;
+use egui::{Pos2, Rect, Shape, pos2};
 use figcraft_doc::NodeId;
 use figcraft_engine::Session;
 use serde_json::json;
@@ -42,23 +43,63 @@ fn nodes(u: &mut Ui) -> Vec<Node> {
     u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes.into_iter().map(|(_, n)| n).collect()
 }
 
+/// The contrast the section reports ("Contrast 4.4:1, fails AA"), not its "Contrast" header.
 fn contrast_names(u: &mut Ui) -> Vec<String> {
-    nodes(u).iter().filter_map(|n| n.label().filter(|l| l.starts_with("Contrast")).map(str::to_string)).collect()
+    nodes(u).iter().filter_map(|n| n.label().filter(|l| l.starts_with("Contrast ") || l.starts_with("Contrast:")).map(str::to_string)).collect()
+}
+
+fn center_of(n: &Node) -> Pos2 {
+    let b = n.bounds().unwrap();
+    pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
+}
+
+/// Click the accessible control named `label`, or the dropdown showing it.
+fn click(u: &mut Ui, label: &str) {
+    let all = nodes(u);
+    let found = all.iter().find(|n| n.label() == Some(label) || n.value() == Some(label));
+    let at = center_of(found.unwrap_or_else(|| panic!("no control named {label}")));
+    u.button(at, true);
+    u.button(at, false);
+    u.frame(vec![]);
+}
+
+/// Lines drawn over the colour area: the 1.5 pt paths inside the saturation/brightness square
+/// (once the picker has settled: a taller picker is lifted to fit the screen).
+fn lines_on_the_area(u: &mut Ui) -> usize {
+    u.frame(vec![]);
+    u.frame(vec![]);
+    let square: Rect = u.ctx.read_response(egui::Id::unique("cp_sv")).expect("the saturation/brightness square").rect;
+    u.frame_output(vec![])
+        .shapes
+        .iter()
+        .filter(|c| match &c.shape {
+            Shape::Path(p) => p.points.len() > 2 && p.stroke.width == 1.5 && p.points.iter().all(|q| square.expand(1.0).contains(*q)),
+            _ => false,
+        })
+        .count()
 }
 
 #[test]
 fn grey_text_fails_aa_and_the_level_switches_to_aaa() {
     let mut u = picker_on_grey_text(None, None);
     assert_eq!(contrast_names(&mut u), ["Contrast 4.4:1, fails AA"], "#777 on white is just short of 4.5:1");
-    let all = nodes(&mut u);
-    let aaa = all.iter().find(|n| n.label() == Some("AAA")).expect("the AAA choice");
-    let b = aaa.bounds().unwrap();
-    let at = pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
-    u.button(at, true);
-    u.button(at, false);
-    u.frame(vec![]);
+    assert!(!nodes(&mut u).iter().any(|n| n.label() == Some("AAA")), "closed, the section has no level choice");
+    click(&mut u, "Contrast");
+    assert!(u.app.session.prefs.contrast_open, "opening the section is kept in the preferences");
+    click(&mut u, "AAA");
     assert_eq!(contrast_names(&mut u), ["Contrast 4.4:1, fails AAA"]);
     assert!(u.app.session.prefs.contrast_aaa, "the level is kept in the preferences");
+}
+
+#[test]
+fn an_open_section_draws_where_colours_pass_on_the_colour_area() {
+    let mut u = picker_on_grey_text(None, None);
+    nodes(&mut u);
+    assert_eq!(lines_on_the_area(&mut u), 0, "closed, the area has no lines");
+    click(&mut u, "Contrast");
+    assert!(lines_on_the_area(&mut u) > 0, "open, a line parts the darker colours that pass on white");
+    click(&mut u, "Contrast");
+    assert_eq!(lines_on_the_area(&mut u), 0, "closing it takes the lines away");
 }
 
 #[test]
@@ -66,6 +107,56 @@ fn no_ratio_over_a_gradient_and_no_row_for_a_stroke() {
     let gradient = json!([{"type": "linearGradient", "stops": ["#ff0000", "#0000ff"]}]);
     let mut u = picker_on_grey_text(Some(gradient), None);
     assert_eq!(contrast_names(&mut u), ["Contrast: no solid color behind"], "a gradient behind has no single ratio");
+    u.app.session.prefs.contrast_open = true;
+    nodes(&mut u);
+    assert_eq!(lines_on_the_area(&mut u), 0, "nor any line");
     let mut u = picker_on_grey_text(None, Some(|t| PickerTarget::Paint { fills: false, index: 0, ids: vec![t] }));
     assert!(contrast_names(&mut u).is_empty(), "a stroke's picker has no contrast row");
+}
+
+#[test]
+fn libraries_opens_the_style_browser_in_the_pickers_place() {
+    let mut u = picker_on_grey_text(None, Some(|t| PickerTarget::Paint { fills: false, index: 0, ids: vec![t] }));
+    click(&mut u, "Libraries");
+    assert!(u.app.ui.picker.is_none(), "the colour picker gives way");
+    let styles = u.app.ui.style_picker.as_ref().expect("the style browser opens");
+    assert_eq!(styles.slot(), crate::style_picker::StyleSlot::Stroke, "for the paints the picker edited");
+    // A page background takes no style: no Libraries.
+    let mut u = picker_on_grey_text(None, Some(|_| PickerTarget::PageBackground));
+    assert!(!nodes(&mut u).iter().any(|n| n.label() == Some("Libraries")));
+}
+
+/// Swatches drawn in the picker: 14 pt squares with a 1 pt outline.
+fn swatches(u: &mut Ui) -> usize {
+    let picker = u.ctx.memory(|m| m.area_rect(crate::colorpicker::window_id())).expect("the picker is open");
+    u.frame_output(vec![])
+        .shapes
+        .iter()
+        .filter(|c| match &c.shape {
+            Shape::Rect(r) => {
+                r.stroke.width == 1.0 && (r.rect.width() - 14.0).abs() < 0.01 && (r.rect.height() - 14.0).abs() < 0.01 && picker.contains_rect(r.rect)
+            }
+            _ => false,
+        })
+        .count()
+}
+
+#[test]
+fn the_dropdown_shows_the_pages_colours_or_the_recent_ones() {
+    let mut u = picker_on_grey_text(None, None);
+    let recent = ["#FF0000", "#00FF00", "#0000FF", "#FFFF00", "#00FFFF", "#FF00FF", "#123456"];
+    for hex in recent {
+        u.app.session.recent_colors.push(figcraft_color::Color::from_hex(hex).unwrap());
+    }
+    nodes(&mut u);
+    let page = swatches(&mut u);
+    assert!(page > 0 && page < recent.len(), "the page's few colours show first: {page}");
+    click(&mut u, "On this page");
+    click(&mut u, "Recent colors");
+    nodes(&mut u);
+    assert_eq!(swatches(&mut u), recent.len(), "then only the recent ones");
+    // Without recent colours the dropdown falls back to the page's.
+    u.app.session.recent_colors.clear();
+    nodes(&mut u);
+    assert_eq!(swatches(&mut u), page);
 }
