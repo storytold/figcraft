@@ -73,26 +73,26 @@ const MAX_SIDE: f64 = 8192.0;
 /// the section's first (the link's own screen). A hover screen counts as shown, as in the player.
 const NAV_SCRIPT: &str = concat!(
     "const R=matchMedia('(prefers-reduced-motion: reduce)'),b=document.body;",
-    "const under=()=>document.querySelector('.s:target')||document.querySelector('.start'),shown=()=>h?h.s:under();",
+    "const under=()=>document.querySelector('.s:target')||document.querySelector('.start'),shown=()=>h&&h.s||under();",
     "const last={},seen=t=>{const s=t?.dataset?.g;if(s)for(const d of s.split(' '))last[d]=t.id};",
     "let h=null,inside=[],st=history.state||{i:0},cur=shown(),end,tm=[],g=0,on,q=0;seen(cur);",
     "const stop=()=>{tm.forEach(clearTimeout);tm=[];g++;on=null};",
-    "const fire=a=>{if(h)unhover();if(a.dataset.run){q=1;if(!run(+a.dataset.run))q=0;return}if(!a.target){q=a.href.startsWith('javascript:')&&!!history.state;return a.click()}",
+    "const fire=a=>{if(h&&h.s)unhover();if(a.dataset.run){q=1;if(!run(+a.dataset.run))q=0;return}if(!a.target){q=a.href.startsWith('javascript:')&&!!history.state;return a.click()}",
     "const w=open(a.href,'_blank');if(w)w.opener=null;else{a.hidden=false;a.className='late'}};",
     "const arm=()=>{stop();document.querySelectorAll('.late').forEach(a=>{a.hidden=true;a.className=''});on=location.hash;const s=under(),k=g;",
     "s.querySelectorAll('a[data-after]').forEach(a=>{const at=performance.now()+ +a.dataset.after;",
     "const w=()=>{if(k!==g||under()!==s)return;const r=at-performance.now();if(r>0)tm.push(setTimeout(w,Math.min(r,2e9)));else fire(a)};",
     "tm.push(setTimeout(w,Math.min(+a.dataset.after,2e9)))})};",
-    "const go=(t,nt,m)=>{if(t==='back'){if(h)unhover();else if(!history.state)return;else{stop();history.back()}}",
-    "else if(t[0]==='#'){if(m.g&&last[m.g])t='#'+last[m.g];if(h&&t==='#'+under().id)unhover();",
+    "const go=(t,nt,m)=>{if(t==='back'){if(h&&h.s)unhover();else if(!history.state)return;else{stop();history.back()}}",
+    "else if(t[0]==='#'){if(m.g&&last[m.g])t='#'+last[m.g];if(h&&h.s&&t==='#'+under().id)unhover();",
     "else if(t!==location.hash){inside=[];location.hash=t;history.replaceState({i:st.i+1,t:m.t,r:m.r},'');arm()}else return}",
     // Without a click a browser may block the new tab as a pop-up: then the link opens here.
     "else{const w=nt&&open(t,'_blank');if(w)w.opener=null;else location.href=t}return 1};",
     "const act=(a,k)=>{const d=a.dataset;return d[k+'Run']?run(+d[k+'Run']):d[k]&&go(d[k],k+'Blank'in d,{t:d[k+'T'],r:d[k+'R'],g:d[k+'G']})};",
     // Back is the only `javascript:` link.
-    "document.addEventListener('click',e=>{const a=e.target.closest('a');if(!a||a.target)return;if(a.dataset.run){e.preventDefault();run(+a.dataset.run);return}",
+    "document.addEventListener('click',e=>{const a=e.target.closest('a');if(!a||a.target)return;const d=a.dataset;if(d.run||d.downRun||d.upRun){e.preventDefault();press(d,e);return}",
     "const back=a.href.startsWith('javascript:');if(back||a.matches('[href^=\"#s\"]')){e.preventDefault();go(back?'back':a.hash,0,a.dataset)}});",
-    "const unhover=left=>{if(h){const a=h.a;if(h.v)rs(h.v);h.s.classList.remove('hov');b.classList.remove('h');h=null;inside=[];",
+    "const unhover=left=>{if(h){const a=h.a;if(h.v)rs(h.v);if(h.s){h.s.classList.remove('hov');b.classList.remove('h')}h=null;inside=[];",
     "return left&&act(a,'leave')}};",
     // A hotspot counts only where it shows: inside the box its screen scrolls in, if it has one.
     "const clip=(r,v)=>({left:Math.max(r.left,v.left),top:Math.max(r.top,v.top),right:Math.min(r.right,v.right),bottom:Math.min(r.bottom,v.bottom)});",
@@ -104,17 +104,19 @@ const NAV_SCRIPT: &str = concat!(
     "for(const a of left)if(act(a,'leave'))return;for(const a of entered)if(act(a,'enter'))return;",
     // A hover to a section shows the screen shown last in it; the screen it shows counts as shown.
     // A hover that runs actions (`data-hover-run`) shows the screen of the first screen link it
-    // takes, and its variables go back when it ends (at once when it shows nothing).
+    // takes, and its variables go back when it ends. One that changes variables without showing
+    // a screen is a hover too (no `s`): they stay changed until the pointer leaves its place.
     "const top=hits.find(a=>a.dataset.hover||a.dataset.hoverRun);let d=top&&!h&&entered.includes(top)&&top.dataset,sv=null;",
     "if(d&&d.hoverRun){sv=snap();const o=run(+d.hoverRun,1);d=o?{hover:o.go,hoverG:o.g}:{}}",
     "const to=d&&d.hover&&(d.hoverG&&last[d.hoverG]?'#'+last[d.hoverG]:d.hover);",
     "const s=to&&to!=='#'+under().id&&document.querySelector(to);",
-    "if(s){h={a:top,r:clip(top.getBoundingClientRect(),v),s,v:sv};seen(s);s.classList.add('hov');b.classList.add('h');inside=[]}else if(sv)rs(sv)};",
+    "if(s){h={a:top,r:clip(top.getBoundingClientRect(),v),s,v:sv};seen(s);s.classList.add('hov');b.classList.add('h');inside=[]}",
+    "else if(sv&&rd)h={a:top,r:clip(top.getBoundingClientRect(),v),s:null,v:sv};else if(sv)rs(sv)};",
     "document.addEventListener('pointermove',e=>{if(e.pointerType!=='touch')track(e.clientX,e.clientY)});",
     // Scrolling moves hotspots under a pointer that stays still.
     "document.addEventListener('scroll',()=>{if(px!=null)track(px,py)},true);",
     "document.documentElement.addEventListener('pointerleave',e=>{if(e.pointerType!=='touch')track()});",
-    "addEventListener('hashchange',()=>{const f=h?h.s:cur;unhover();inside=[];",
+    "addEventListener('hashchange',()=>{const f=h&&h.s||cur;unhover();inside=[];",
     "const n=history.state||{i:0},t=shown(),k=q?null:n.i>st.i?n.t:n.i<st.i?st.r:null;q=0;st=n;cur=t;seen(t);if(end)end();if(k!=null&&f&&t&&f!==t&&!R.matches)play(f,t,'t'+k);",
     "if(location.hash!==on)arm()});",
     "addEventListener('pagehide',stop);addEventListener('pageshow',e=>{if(e.persisted){q=0;arm()}});arm();",
@@ -125,7 +127,8 @@ const NAV_SCRIPT: &str = concat!(
 );
 
 /// Variables and conditionals (`run`), as the player runs them: a hotspot's `data-run` (a click),
-/// `data-enter-run` and `data-leave-run`, and a delay's `data-run`, name a program of `P`, whose
+/// `data-down-run` and `data-up-run` (its mouse down and mouse up), `data-enter-run`,
+/// `data-leave-run` and `data-hover-run`, and a delay's `data-run`, name a program of `P`, whose
 /// `a` lists its actions in order: `set` a variable to a value `v` or expression `e`, `mode` (a
 /// collection and the mode it switches to), `if` (blocks of a condition, or null for else, and their
 /// actions) and `go` (a link as `go` takes it, with its `t`, `r`, `g` and `nt`). Of its links, the
@@ -163,20 +166,29 @@ const VAR_SCRIPT: &str = concat!(
     "const ev=(e,p,d)=>{if(!e||d>32)return;const mo=c=>md(p,c);if('v'in e)return e.v??undefined;if('r'in e)return rv(e.r,mo,0);",
     "if('mo'in e){const c=C[e.mo];return c&&c.n.length?(c.n.find(x=>x[0]===mo(e.mo))||c.n[0])[1]:undefined}",
     "if('im'in e){const v=V[e.im[0]],c=v&&C[v.c];if(!c||!c.n.some(x=>x[0]===e.im[1]))return;return rv(e.im[0],k=>k===v.c?e.im[1]:mo(k),0)}",
-    "const a=[];for(const x of e.a||[]){const y=ev(x,p,d+1);if(y===undefined)return;a.push(y)}return ap(e.o,a)};",
+    // As in `proto.evaluate`, one operation's text operands hold at most 1 MiB of UTF-8 together.
+    "const a=[];let n=0;for(const x of e.a||[]){const y=ev(x,p,d+1);if(y===undefined)return;",
+    "if(typeof y==='string'){for(const c of y){const u=c.codePointAt(0);n+=u<128?1:u<2048?2:u<65536?3:4}if(n>1048576)return}a.push(y)}return ap(e.o,a)};",
     // A set variable's value fits its type: numbers and booleans become text for a string variable.
     "const setv=(o,p)=>{const v=V[o.set];if(!v)return;let x='e'in o?ev(o.e,p,0):o.v;if(x==null)return;",
     "if(v.k==='string')x=tx(x);if(typeof x!==v.k)return;for(const e of v.v)e[1]=x;return 1};",
     // While hovering puts the variables back as they were when the pointer leaves (`snap`, `rs`).
     "const snap=()=>JSON.stringify([V,M]),rs=s=>{const[a,m]=JSON.parse(s);Object.assign(V,a);for(const k in M)delete M[k];Object.assign(M,m)};",
-    // `x` runs steps and says whether they did anything, as the player's actions do. A `stage`
-    // (mouse up, then click) waits for nothing that left the screen, and the click runs only when
-    // mouse up did nothing. While hovering (`hv`), the first screen link is the screen to show.
-    "const run=(k,hv)=>{const p=P[k];let done=0;if(!p)return 0;const x=ops=>{let did=0;for(const o of ops)",
+    // `run` returns the link that acted and leaves in `rd` whether the steps did anything, as the
+    // player's actions say. While hovering (`hv`), the first screen link is the screen to show.
+    "let rd=0;const run=(k,hv)=>{const p=P[k];let done=0;rd=0;if(!p)return 0;const x=ops=>{let did=0;for(const o of ops)",
     "if('go'in o){if(!done&&(hv?o.go[0]==='#'&&(done=o):go(o.go,o.nt,o)&&(done=1)))did=1}",
     "else if('set'in o){if(setv(o,p))did=1}else if(o.mode){M[o.mode[0]]=o.mode[1];did=1}",
-    "else if(o.if){const b=o.if.find(b=>b[0]===null||ev(b[0],p,0)===true);if(b&&x(b[1]))did=1}",
-    "else if(o.stage&&!done){if(x(o.stage[0])||x(o.stage[1]))did=1}return did};x(p.a);return done};"
+    "else if(o.if){const b=o.if.find(b=>b[0]===null||ev(b[0],p,0)===true);if(b&&x(b[1]))did=1}return did};rd=x(p.a);return done};",
+    // A press (`data-down-run`) runs on the pointer going down, a release (`data-up-run`) where
+    // the pointer comes up after a press in the page; a release that did something, or a press
+    // that left the screen, keeps the click that follows from running (`sk`). A click from the
+    // keyboard runs the press and the release first.
+    "let pd=0,sk=0;const pa=e=>{const a=e.target&&e.target.closest&&e.target.closest('a');return a&&a.dataset};",
+    "document.addEventListener('pointerdown',e=>{if(e.button)return;pd=1;sk=0;const d=pa(e);if(d&&d.downRun&&run(+d.downRun))sk=1});",
+    "document.addEventListener('pointerup',e=>{if(e.button||!pd)return;pd=0;const d=pa(e);if(d&&d.upRun){run(+d.upRun);if(rd)sk=1}});",
+    "const press=(d,e)=>{if(!e.detail){sk=0;if(d.downRun&&run(+d.downRun))sk=1;else if(d.upRun){run(+d.upRun);if(rd)sk=1}}",
+    "if(sk){sk=0;return}if(d.run)run(+d.run)};"
 );
 
 /// What set variable and set variable mode can't change in the page.
@@ -240,6 +252,13 @@ enum Link {
     },
     /// Program `P[k]` of the page's script: actions that set variables or branch (see `VAR_SCRIPT`).
     Run(usize),
+    /// A click whose mouse down, mouse up or click sets variables or branches: the programs each
+    /// runs, on the press, the release and the click.
+    Press {
+        down: Option<usize>,
+        up: Option<usize>,
+        click: Option<usize>,
+    },
 }
 
 /// The programs of the page's script, and the variables and collections they read and set.
@@ -256,42 +275,24 @@ fn has_vars(actions: &[Action]) -> bool {
 }
 
 impl Programs<'_> {
-    /// Add the program running the actions of `its` on layer `node`, for trigger `on` (None: after
-    /// a delay), and return its number. A click's mouse down, mouse up and click run in the
-    /// player's order: mouse down, then (unless it left the screen) mouse up, then the click only
-    /// when mouse up did nothing.
+    /// Add the program running the actions of interaction `it` on layer `node`, for trigger `on`
+    /// (None: after a delay), and return its number and the most links one run of it meets.
     #[allow(clippy::too_many_arguments)]
     fn add(
         &mut self,
         doc: &Document,
         node: NodeId,
-        its: &[&Interaction],
+        it: &Interaction,
         on: Option<On>,
         index: &HashMap<NodeId, usize>,
         motions: &mut Vec<(String, String)>,
         left_out: &mut BTreeSet<String>,
-    ) -> usize {
-        let (mut down, mut up, mut click) = (Vec::new(), Vec::new(), Vec::new());
-        for it in its {
-            let steps = self.ops(doc, it, &it.actions, on, index, motions, left_out, 0);
-            match it.trigger {
-                Trigger::MouseDown => down.extend(steps),
-                Trigger::MouseUp => up.extend(steps),
-                _ => click.extend(steps),
-            }
-        }
-        let ops = if down.is_empty() && up.is_empty() {
-            click
-        } else {
-            down.push(json!({"stage": [up, click]}));
-            down
-        };
-        if links_in(&ops) > 1 {
-            left_out.insert(format!("{}'s links after its first", on.map_or("a delay", On::name)));
-        }
+    ) -> (usize, usize) {
+        let ops = self.ops(doc, it, &it.actions, on, index, motions, left_out, 0);
+        let links = links_in(&ops);
         let (fixed, base) = mode_sources(doc, node);
         self.list.push(json!({"a": ops, "f": fixed, "b": base}));
-        self.list.len() - 1
+        (self.list.len() - 1, links)
     }
 
     /// The program steps of `actions` (of interaction `it`), `depth` conditionals deep.
@@ -393,7 +394,7 @@ impl Programs<'_> {
                 }
                 op
             }
-            Link::Run(_) => Value::Null,
+            Link::Run(_) | Link::Press { .. } => Value::Null,
         }
     }
 
@@ -496,15 +497,13 @@ fn script_json(v: &Value) -> String {
     v.to_string().replace('<', "\\u003c").replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029")
 }
 
-/// The most links one run of program steps `ops` meets: each link, the most of any block of a
-/// conditional, and both parts of a stage.
+/// The most links one run of program steps `ops` meets: each link, and the most of any block of a
+/// conditional.
 fn links_in(ops: &[Value]) -> usize {
-    let list = |v: Option<&Value>| v.and_then(Value::as_array).map_or(0, |a| links_in(a));
     ops.iter()
-        .map(|o| match (o.get("go"), o.get("if").and_then(Value::as_array), o.get("stage").and_then(Value::as_array)) {
-            (Some(_), ..) => 1,
-            (_, Some(blocks), _) => blocks.iter().map(|b| list(b.get(1))).max().unwrap_or(0),
-            (.., Some(parts)) => parts.iter().map(|p| list(Some(p))).sum(),
+        .map(|o| match (o.get("go"), o.get("if").and_then(Value::as_array)) {
+            (Some(_), _) => 1,
+            (_, Some(blocks)) => blocks.iter().map(|b| b.get(1).and_then(Value::as_array).map_or(0, |a| links_in(a))).max().unwrap_or(0),
             _ => 0,
         })
         .sum()
@@ -646,6 +645,8 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
                     (_, Link::Screen(j, ..)) => write!(attrs, " data-{name}=\"#s{j}\""),
                     (_, Link::Back) => write!(attrs, " data-{name}=\"back\""),
                     (_, Link::Run(k)) => write!(attrs, " data-{name}-run=\"{k}\""),
+                    // Only a click has a press.
+                    (_, Link::Press { .. }) => Ok(()),
                     (_, Link::Url { url, new_tab }) => {
                         write!(attrs, " data-{name}=\"{}\"{}", attr_escape(url), if *new_tab { format!(" data-{name}-blank") } else { String::new() })
                     }
@@ -729,6 +730,15 @@ fn link_attrs(link: &Link, groups: &HashMap<NodeId, usize>, motions: &mut Vec<(S
         Link::Url { url, new_tab: false } => format!("href=\"{}\"", attr_escape(url)),
         // A button the script runs; the link only makes it take clicks and focus.
         Link::Run(k) => format!("href=\"#\" role=\"button\" data-run=\"{k}\""),
+        Link::Press { down, up, click } => {
+            let mut a = String::from("href=\"#\" role=\"button\"");
+            for (name, k) in [("down-run", down), ("up-run", up), ("run", click)] {
+                if let Some(k) = k {
+                    let _ = write!(a, " data-{name}=\"{k}\"");
+                }
+            }
+            a
+        }
     };
     if let Link::Screen(_, (tr, ms, easing), section) = *link {
         for (attr, tr) in [("t", tr), ("r", tr.reversed())] {
@@ -810,7 +820,27 @@ fn links_of(
         }
         if run.contains(&on) {
             if !links.iter().any(|(o, _)| *o == on) {
-                links.push((on, Link::Run(programs.add(doc, node, &firsts(on), Some(on), index, motions, left_out))));
+                // A click's mouse down runs on the press, its mouse up on the release, and the
+                // click (only when mouse up did nothing) on the click, as in the player.
+                let (mut ks, mut count) = ([None; 3], 0);
+                for it in firsts(on) {
+                    let (k, n) = programs.add(doc, node, it, Some(on), index, motions, left_out);
+                    count += n;
+                    let slot = match it.trigger {
+                        Trigger::MouseDown => 0,
+                        Trigger::MouseUp => 1,
+                        _ => 2,
+                    };
+                    ks[slot] = Some(k);
+                }
+                if count > 1 {
+                    left_out.insert(format!("{}'s links after its first", on.name()));
+                }
+                let link = match ks {
+                    [None, None, Some(k)] => Link::Run(k),
+                    [down, up, click] => Link::Press { down, up, click },
+                };
+                links.push((on, link));
             }
             continue;
         }
@@ -866,7 +896,11 @@ fn delayed_links(
             }
             let it = &Interaction { transition: Transition::Instant, ..it.clone() };
             if has_vars(&it.actions) {
-                out.push((ms, Link::Run(programs.add(doc, node, &[it], None, index, motions, left_out))));
+                let (k, links) = programs.add(doc, node, it, None, index, motions, left_out);
+                if links > 1 {
+                    left_out.insert("a delay's links after its first".into());
+                }
+                out.push((ms, Link::Run(k)));
                 continue;
             }
             let mut link = None;

@@ -684,7 +684,8 @@ fn after_delays_follow_their_link_once_the_screen_has_shown() {
 /// timers past the browser's limit fire at once, hash changes arrive as tasks after the timers
 /// already due, and a new tab opened without a click is blocked. A test's scenario follows it:
 /// `step(ms, name)` runs the clock to `ms` and notes what shows as `name`, `tap(screen, layer)`
-/// clicks a layer's link, `point(screen, layer)` moves the mouse onto it (`point()` out of the
+/// clicks a layer's link (as a keyboard does), `press` and `release` put the mouse button down and
+/// up on one (`release()` outside any), `mclick` clicks it with the mouse, `point(screen, layer)` moves the mouse onto it (`point()` out of the
 /// window) and `hover` notes the hover screen shown, `away(ms)` leaves the page until `ms` and comes back to it. `played`
 /// lists the transition classes that played (only with `MOTION`).
 const PAGE_HARNESS: &str = r##"
@@ -694,7 +695,7 @@ let now = 0, seq = 0, timers = [];
 const setTimeout = (f, d) => { d = +d; if (!(d <= 2147483647)) d = 1; const id = ++seq; timers.push({ id, at: now + Math.max(d, 0), f }); return id; };
 const clearTimeout = id => { timers = timers.filter(x => x.id !== id); };
 const advance = to => { for (;;) { timers.sort((a, b) => a.at - b.at || a.id - b.id); const n = timers[0]; if (!n || n.at > to) break; timers.shift(); now = n.at; n.f(); } now = to; };
-const hashListeners = [], clicks = [], moves = [], visits = [], opened = [], played = [];
+const hashListeners = [], clicks = [], moves = [], downs = [], ups = [], visits = [], opened = [], played = [];
 let entries = [{ hash: '', state: null }], idx = 0;
 const hashchange = () => setTimeout(() => hashListeners.forEach(f => f()), 0);
 const location = {
@@ -750,7 +751,7 @@ for (const m of html.matchAll(/<section id="(s\d+)" class="([^"]*)"(?: data-g="(
 }
 const all = () => sections.flatMap(s => s.anchors);
 const document = {
-  addEventListener: (k, f) => { if (k === 'click') clicks.push(f); else if (k === 'pointermove') moves.push(f); },
+  addEventListener: (k, f) => { if (k === 'click') clicks.push(f); else if (k === 'pointermove') moves.push(f); else if (k === 'pointerdown') downs.push(f); else if (k === 'pointerup') ups.push(f); },
   documentElement: { addEventListener() {} },
   getElementById: id => sections.find(s => s.id === id) || null,
   querySelector: sel =>
@@ -774,6 +775,12 @@ const out = {};
 const snap = k => { out[k] = { hash: location.hash, hover: (sections.find(s => s.classList.contains('hov')) || {}).id ?? null, visits: visits.slice(), played: played.slice(), opened: opened.slice(), shown: all().filter(a => !a.hidden && a.className === 'late').map(a => a.text) }; };
 const step = (to, k) => { advance(to); snap(k); };
 const tap = (id, label) => { sections.find(s => s.id === id).anchors.find(a => a.label === label).click(); };
+// The mouse button goes down on a layer, and comes up on one (or outside any link without `id`);
+// `mclick` is a mouse click: down and up on the layer, then the click with its count.
+const anchor = (id, label) => (id ? sections.find(s => s.id === id).anchors.find(a => a.label === label) : { closest: () => null });
+const press = (id, label) => downs.forEach(f => f({ button: 0, pointerType: 'mouse', target: anchor(id, label) }));
+const release = (id, label) => ups.forEach(f => f({ button: 0, pointerType: 'mouse', target: anchor(id, label) }));
+const mclick = (id, label) => { press(id, label); release(id, label); const a = anchor(id, label); clicks.forEach(l => l({ target: a, detail: 1, preventDefault() {} })); };
 // The mouse moves to the middle of a layer's hotspot, or out of the window without `id`.
 const point = (id, label) => {
   const r = id ? sections.find(s => s.id === id).anchors.find(a => a.label === label).getBoundingClientRect() : { left: -10, right: -10, top: -10, bottom: -10 };
@@ -1291,6 +1298,57 @@ fn mouse_down_mouse_up_and_click_run_in_the_presenters_order() {
     assert_eq!(r["mixed"]["hash"], "#s1", "mouse down set the variable before the click's conditional read it: {r}");
     assert_eq!(r["up"]["hash"], "", "the mouse up did something, so the click didn't run: {r}");
     assert_eq!(r["reset"]["hash"], "#s2", "the mouse up set it back: {r}");
+
+    // With the mouse, mouse down acts on the press and mouse up on the release.
+    let scenario = "press('s0', 'Mixed'); release(); step(10, 'dragged'); tap('s0', 'Go'); step(20, 'afterDrag'); tap('s1', 'Back'); \
+                    advance(30); mclick('s0', 'Up'); step(40, 'mouseUp'); mclick('s0', 'Mixed'); step(50, 'mouseMixed');";
+    let Some(r) = play(&html, scenario) else { return };
+    assert_eq!(r["dragged"]["hash"], "", "released outside the layer: no click: {r}");
+    assert_eq!(r["afterDrag"]["hash"], "#s1", "but the press set the variable: {r}");
+    assert_eq!(r["mouseUp"]["hash"], "", "the mouse up did something, so the click didn't run: {r}");
+    assert_eq!(r["mouseMixed"]["hash"], "#s1", "the press set it before the click read it: {r}");
+}
+
+#[test]
+fn a_hover_that_only_sets_variables_keeps_them_until_the_pointer_leaves() {
+    let mut s = Session::new();
+    let (home, [.., go]) = if_else_prototype(&mut s);
+    let hold = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 60, "width": 20, "height": 20, "parent": home, "name": "Hold"})));
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": hold, "trigger": {"type": "onHover"}, "action": {"type": "setVariable", "variable": "open", "value": true}}),
+    );
+    let branch = s.doc().unwrap().node(go).unwrap().interactions[0].actions.clone();
+    ex(&mut s, "proto.interaction.add", json!({"id": hold, "actions": branch}));
+    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+    let scenario = "point('s0', 'Hold'); tap('s0', 'Hold'); step(10, 'hovering'); tap('s1', 'Back'); advance(20); point(); \
+                    point('s0', 'Hold'); point(); tap('s0', 'Hold'); step(30, 'left');";
+    let Some(r) = play(&html, scenario) else { return };
+    assert_eq!(r["hovering"]["hash"], "#s1", "the click while hovering reads the hover's value: {r}");
+    assert_eq!(r["hovering"]["hover"], Value::Null, "the hover shows no screen: {r}");
+    assert_eq!(r["left"]["hash"], "#s2", "leaving put the value back: {r}");
+}
+
+#[test]
+fn text_operands_over_a_mebibyte_give_no_value_as_in_proto_evaluate() {
+    let mut s = Session::new();
+    let (_, [.., go]) = if_else_prototype(&mut s);
+    ex(&mut s, "variable.create", json!({"collection": "State", "name": "long", "type": "string", "value": "a".repeat(600_000)}));
+    let cond = "long + long != \"\"";
+    assert!(s.execute("proto.evaluate", &json!({"expression": cond})).is_err(), "1.2 MB of operands give no value");
+    let frames = s.doc().unwrap().top_frames(s.page().unwrap());
+    ex(
+        &mut s,
+        "proto.interaction.set",
+        json!({"id": go, "index": 0, "action": {"type": "conditional", "blocks": [
+            {"expression": cond, "actions": [{"type": "navigate", "dest": frames[1]}]},
+            {"actions": [{"type": "navigate", "dest": frames[2]}]},
+        ]}}),
+    );
+    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+    let Some(r) = play(&html, "tap('s0', 'Go'); step(10, 'go');") else { return };
+    assert_eq!(r["go"]["hash"], "#s2", "the condition doesn't hold: the else branch: {r}");
 }
 
 #[test]
