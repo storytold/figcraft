@@ -230,6 +230,61 @@ fn rows_show_install_counts_when_the_server_gives_them() {
     assert!(shows(&mut u, "· 1 install ·"));
 }
 
+/// A directory that counts installs: listed with `n`, and a download comes with the count it
+/// makes (`n + 1`).
+struct Counting(u64, Vec<u8>);
+
+impl LiveLink for Counting {
+    fn host(&mut self, _: u64, _: HostOptions) -> Result<SessionInfo, String> {
+        Err("no".into())
+    }
+    fn join(&mut self, _: u64, _: &str, _: &str) -> Result<(), String> {
+        Err("no".into())
+    }
+    fn leave(&mut self, _: u64) {}
+    fn presence(&mut self, _: u64, _: &Presence) {}
+    fn send(&mut self, _: u64, _: ClientMsg) {}
+    fn poll(&mut self) -> Vec<(u64, Event)> {
+        Vec::new()
+    }
+    fn plugins(&mut self, _: &str, req: PluginReq) -> Result<PluginReply, String> {
+        Ok(match reply(&self.1, req) {
+            PluginReply::List(mut l) => {
+                l[0].installs = Some(self.0);
+                PluginReply::List(l)
+            }
+            PluginReply::Bundle { mut entry, bundle } => {
+                entry.installs = Some(self.0 + 1);
+                PluginReply::Bundle { entry, bundle }
+            }
+            other => other,
+        })
+    }
+}
+
+/// Installing from Browse shows the plugin's new count in its row at once, without browsing again.
+#[test]
+fn installing_updates_the_rows_install_count() {
+    let mut s = Session::new();
+    s.live.install(Box::new(Counting(0, bundle())));
+    s.execute("plugin.directory.list", &json!({"server": "ws://127.0.0.1:9/"})).unwrap();
+    let mut u = Ui::new(s);
+    u.app.ui.plugins_window = true;
+    u.app.ui.plugins_manage.tab = PluginsTab::Browse;
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    assert!(shows(&mut u, "· 0 installs ·"));
+    let row_at = centre(&named(&mut u, "Install")[0]);
+    click(&mut u, row_at);
+    u.frame(vec![]);
+    let confirm = named(&mut u, "Install").into_iter().map(|n| centre(&n)).find(|p| p.distance(row_at) > 4.0).unwrap();
+    click(&mut u, confirm);
+    assert_eq!(u.app.session.prefs.plugins.len(), 1, "installed");
+    u.frame(vec![]);
+    assert!(shows(&mut u, "· 1 install ·"), "the row shows the count with this install");
+    assert!(!shows(&mut u, "0 installs"));
+}
+
 #[test]
 fn a_plugin_that_reads_the_web_shows_its_hosts_before_it_installs() {
     let wasm =

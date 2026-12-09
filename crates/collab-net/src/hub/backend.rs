@@ -94,6 +94,11 @@ pub trait Backend: Send + 'static {
         PluginReply::Failed { reason: "this session is hosted by an app: plugin directories live on a figcraft-server".into() }
     }
 
+    /// The client at `ip` ([`ip_key`]) says it has received in full the bundle of plugin `id` that
+    /// [`plugins`](Self::plugins) last answered its connection with: a completed download (once
+    /// per bundle sent; never for a download cut off on the way).
+    fn plugin_sent(&mut self, _ip: IpAddr, _id: &str) {}
+
     /// A new connection from `ip` ([`ip_key`]): whether it may go on (why not is shown to the
     /// client).
     fn connect(&mut self, _ip: IpAddr) -> Result<(), String> {

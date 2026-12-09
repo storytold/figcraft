@@ -5,6 +5,7 @@
 //! ```text
 //! <data>/plugins/index.json      every version kept: manifest fields, size, SHA-256, when
 //! <data>/plugins/<sha256>.bin    a bundle, named by the SHA-256 of its bytes
+//! <data>/plugins/counted.bin     who counted as an install today, as salted hashes
 //! ```
 //!
 //! A bundle is checked in full before it is kept (it decodes within the size cap, its manifest
@@ -15,15 +16,18 @@
 //! size, versions kept and bytes kept; fetches share a budget of bytes per second, so a crowd of
 //! downloads can't queue more than a bounded amount of data.
 //!
-//! Installs are counted per plugin, all its versions together: a bundle sent to an address counts
-//! once, and again from that address only the next day (UTC), so refreshing or reinstalling
-//! doesn't inflate it. Every version's entry in `index.json` holds its plugin's count (an index
-//! from before the counts reads as none yet). Which addresses were counted today is kept in
-//! memory only, at most [`MAX_COUNTED`] of them.
+//! Installs are counted per plugin, all its versions together: a bundle written out in full to an
+//! address counts once, and again from that address only the next day (UTC), so refreshing or
+//! reinstalling doesn't inflate it, a restart included. Every version's entry in `index.json`
+//! holds its plugin's count (an index from before the counts reads as none yet). Who counted today
+//! is kept in `counted.bin`, at most [`MAX_COUNTED`] of them: no address, only the first 16 bytes
+//! of SHA-256 over a salt drawn each day, the address ([`ip_key`]) and the plugin id; the day
+//! after, it starts over with a new salt.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::io::Write as _;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -39,6 +43,11 @@ use crate::store::now;
 
 pub const PLUGINS: &str = "plugins";
 pub const INDEX: &str = "index.json";
+pub const COUNTED: &str = "counted.bin";
+/// `counted.bin` starts with these, the day (u64, little-endian) and the day's salt; a 16-byte key
+/// follows for each address and plugin counted that day.
+const COUNTED_MAGIC: &[u8; 8] = b"FCINST01";
+const COUNTED_HEADER: usize = 8 + 8 + 16;
 /// Largest `index.json` read, longest search, and most bytes of entries one listing carries.
 const MAX_INDEX_FILE: u64 = 64 << 20;
 const MAX_QUERY: usize = 200;
@@ -74,10 +83,24 @@ pub struct Directory {
     served: Bucket,
     /// `index.json` couldn't be read: nothing is written over it until the operator fixes it.
     broken: bool,
-    /// The addresses (their [`ip_key`]) whose downloads of a plugin counted as installs on day
-    /// `counted_day`.
-    counted: HashSet<(IpAddr, String)>,
+    /// Who counted as an install of which plugin on day `counted_day` ([`Directory::key`]), as
+    /// `counted.bin` keeps them.
+    counted: HashSet<[u8; 16]>,
     counted_day: u64,
+    salt: [u8; 16],
+}
+
+/// The day, salt and keys `counted.bin` at `path` holds (none when it is missing or damaged; a
+/// key cut short by a crash is left out).
+fn read_counted(path: &Path) -> Option<(u64, [u8; 16], HashSet<[u8; 16]>)> {
+    let bytes = disk::read_capped(path, (COUNTED_HEADER + 16 * MAX_COUNTED) as u64).ok()?;
+    let (head, keys) = bytes.split_at_checked(COUNTED_HEADER)?;
+    if &head[..8] != COUNTED_MAGIC {
+        return None;
+    }
+    let day = u64::from_le_bytes(head[8..16].try_into().ok()?);
+    let salt: [u8; 16] = head[16..].try_into().ok()?;
+    Some((day, salt, keys.chunks_exact(16).filter_map(|k| k.try_into().ok()).collect()))
 }
 
 /// A plugin id as manifests have them (letters, digits, `.`, `-`, `_`; 1–128).
@@ -108,10 +131,15 @@ impl Directory {
             broken: false,
             counted: HashSet::new(),
             counted_day: 0,
+            salt: [0; 16],
         };
+        if let Some((day, salt, keys)) = read_counted(&d.dir.join(COUNTED)) {
+            (d.counted_day, d.salt, d.counted) = (day, salt, keys);
+        }
         let mut problems = Vec::new();
         let index = d.dir.join(INDEX);
         let _ = fs::remove_file(disk::temp_of(&index));
+        let _ = fs::remove_file(disk::temp_of(&d.dir.join(COUNTED)));
         if !index.exists() {
             return (d, problems);
         }
@@ -150,21 +178,71 @@ impl Directory {
         self.entries.iter().filter(|e| e.id == id).filter_map(|e| e.installs).max().unwrap_or(0)
     }
 
-    /// Count a download of plugin `id`'s bundle by `who` on `day` (days since 1970, UTC) as an
-    /// install, unless that address (its [`ip_key`]) already counted for it that day; the
-    /// plugin's count after it, or `None` when the directory has no such plugin. A count that
-    /// can't be written to disk stays in memory and is written with the next change.
+    /// Who downloaded plugin `id` today, as `counted.bin` keeps it: the first 16 bytes of SHA-256
+    /// over the day's salt, the address's [`ip_key`] and the id.
+    fn key(&self, who: IpAddr, id: &str) -> [u8; 16] {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(self.salt);
+        h.update(ip_key(who).to_string().as_bytes());
+        h.update([0]);
+        h.update(id.as_bytes());
+        let mut key = [0; 16];
+        key.copy_from_slice(&h.finalize()[..16]);
+        key
+    }
+
+    /// Whether a download of plugin `id` by `who` on `day` would count as an install.
+    fn counts(&self, who: IpAddr, id: &str, day: u64) -> bool {
+        day != self.counted_day || (self.counted.len() < MAX_COUNTED && !self.counted.contains(&self.key(who, id)))
+    }
+
+    /// What plugin `id`'s count will be once `who` has downloaded it on `day` (see
+    /// [`count_install`](Self::count_install)), or `None` when the directory has no such plugin.
+    pub fn installs_after(&self, who: IpAddr, id: &str, day: u64) -> Option<u64> {
+        let n = self.entries.iter().any(|e| e.id == id).then(|| self.installs(id))?;
+        Some(if self.counts(who, id, day) { n + 1 } else { n })
+    }
+
+    /// Start counting day `day`: a new salt, and nobody counted yet (on disk too).
+    fn new_day(&mut self, day: u64) -> Result<(), String> {
+        let (a, b) = (figcraft_collab_net::token::random()?, figcraft_collab_net::token::random()?);
+        let mut salt = [0; 16];
+        salt[..8].copy_from_slice(&a.to_le_bytes());
+        salt[8..].copy_from_slice(&b.to_le_bytes());
+        let mut head = COUNTED_MAGIC.to_vec();
+        head.extend_from_slice(&day.to_le_bytes());
+        head.extend_from_slice(&salt);
+        fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
+        disk::write_atomic_private(&self.dir.join(COUNTED), &head).map_err(|e| e.to_string())?;
+        (self.counted_day, self.salt) = (day, salt);
+        self.counted.clear();
+        Ok(())
+    }
+
+    /// Count a completed download of plugin `id`'s bundle by `who` on `day` (days since 1970,
+    /// UTC) as an install, unless that address (its [`ip_key`]) already counted for it that day,
+    /// before a restart too; the plugin's count after it, or `None` when the directory has no
+    /// such plugin. A count that can't be written to disk stays in memory and is written with the
+    /// next change; who counted is kept first, so a failure never counts anyone twice.
     pub fn count_install(&mut self, who: IpAddr, id: &str, day: u64) -> Option<u64> {
         if !self.entries.iter().any(|e| e.id == id) {
             return None;
         }
-        if day != self.counted_day {
-            self.counted.clear();
-            self.counted_day = day;
-        }
         let n = self.installs(id);
-        let key = (ip_key(who), id.to_string());
-        if self.counted.len() >= MAX_COUNTED || self.counted.contains(&key) {
+        if !self.counts(who, id, day) {
+            return Some(n);
+        }
+        if day != self.counted_day
+            && let Err(e) = self.new_day(day)
+        {
+            log::warn!("plugin directory: couldn't start counting installs for the day: {e}");
+            return Some(n);
+        }
+        let key = self.key(who, id);
+        let kept = fs::OpenOptions::new().append(true).open(self.dir.join(COUNTED)).and_then(|mut f| f.write_all(&key));
+        if let Err(e) = kept {
+            log::warn!("plugin directory: couldn't keep who counted as an install of {id}: {e}");
             return Some(n);
         }
         self.counted.insert(key);
@@ -208,6 +286,8 @@ impl Directory {
                 self.publish(&bundle).map_or_else(failed, PluginReply::Published)
             }
             PluginReq::Unpublish { id, version } => self.unpublish(&id, version.as_deref()).map_or_else(failed, PluginReply::Removed),
+            // The hub counts it against the bundle it sent (`Backend::plugin_sent`).
+            PluginReq::Received { .. } => PluginReply::Noted,
         }
     }
 

@@ -414,6 +414,29 @@ fn background_requests_ask_a_plugin_directory() {
     assert!(matches!(exchange::background(1, bad), Some(Next::Done(..))));
 }
 
+/// A bundle from a directory that counts installs is acknowledged once it has arrived, which counts
+/// it; the answer is still the bundle. From a server that doesn't count, nothing more is sent.
+#[test]
+fn a_counted_bundle_is_acknowledged_once_it_has_arrived() {
+    let entry = PluginEntry { id: "org.example.p".into(), installs: Some(3), ..PluginEntry::default() };
+    let fetch = || NetRequest::Plugins { server: SERVER.into(), req: PluginReq::Fetch { id: "org.example.p".into(), version: None } };
+    let answers = [
+        directory(PluginReply::ReadyWithHosts { publisher: false }),
+        directory(PluginReply::BundleWithInstalls { entry: entry.clone(), bundle: vec![1, 2] }),
+        directory(PluginReply::Noted),
+    ];
+    let (reply, sent) = background(fetch(), &answers);
+    assert!(matches!(reply, NetReply::Plugins(Ok(PluginReply::Bundle { entry: e, bundle })) if e == entry && bundle == [1, 2]));
+    assert!(
+        matches!(sent.as_slice(), [ClientMsg::OpenPlugins(o), ClientMsg::Plugins(PluginReq::Fetch { .. }), ClientMsg::Plugins(PluginReq::Received { id })]
+            if message::reads_plugin_installs(&o.client_version) && id == "org.example.p"),
+        "{sent:?}"
+    );
+    let answers = [directory(PluginReply::Ready { publisher: false }), directory(PluginReply::Bundle { entry, bundle: vec![1] })];
+    let (_, sent) = background(fetch(), &answers);
+    assert_eq!(sent.len(), 2, "an older server isn't told");
+}
+
 /// A plugin that reads the web is published only to a directory that lists its hosts: an older
 /// server (which opens with `ready`) isn't sent it; a newer one's answers keep the hosts.
 #[test]

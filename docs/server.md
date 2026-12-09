@@ -357,14 +357,16 @@ port as everything else; no other service is involved.
   server checks again when it reads the bundle back from disk (a damaged one is never sent, and is
   logged). Downloads share a budget of about 32 MiB a second, so many at once are turned away with
   "busy" rather than queued in memory.
-- **Install counts.** Each download of a plugin's bundle counts as an install of that plugin (all
-  its versions together), at most once a day (UTC) from one address (an IPv6 address: its /64), so
-  refreshing or reinstalling doesn't inflate it. The count is kept with the plugin's entries in
+- **Install counts.** A download of a plugin's bundle counts as an install of that plugin (all its
+  versions together) once the app says all of it arrived (one cut off on the way doesn't count, nor
+  does one by an app from before the counts, which can't say so), at most once a day (UTC) from one address (an IPv6 address: its /64), so refreshing,
+  reinstalling or a server restart doesn't inflate it. The count is kept with the plugin's entries in
   `plugins/index.json`, carries on to new versions and is shown in the app's Browse list,
-  `plugin.directory.list` and `figcraft-server plugins`. Which addresses were counted today is kept
-  in memory only (at most 100,000 address and plugin pairs a day; past that, downloads that day
-  count no more), so after a restart the same address can count once more that day. Apps from
-  before the counts browse as before, without them.
+  `plugin.directory.list` and `figcraft-server plugins`. Who counted today is kept in
+  `plugins/counted.bin` without the addresses: each is a salted hash of the address and the plugin,
+  with a new salt every day, when the file starts over (at most 100,000 address and plugin pairs a
+  day; past that, downloads that day count no more). Apps from before the counts browse as before,
+  without them.
 - **Moderation** is the operator's: `figcraft-server plugins` lists every plugin and its versions,
   `figcraft-server plugins remove ID [--version V]` takes a version, or the whole plugin, down (it
   works on a running server too). Installed copies keep working; users can't tell the server to
@@ -463,6 +465,7 @@ behaves as before (blocked addresses, report rates and the limits on
 <data>/files/<id>/actions.json its components' insertions and detachments week by week
 <data>/plugins/index.json      the plugin directory: every version kept (manifest fields, size, SHA-256, install count)
 <data>/plugins/<sha256>.bin    a plugin bundle, named by the SHA-256 of its bytes
+<data>/plugins/counted.bin     who counted as an install today (salted hashes, no addresses)
 <data>/blocked.json            the addresses the operator blocked
 <data>/reports.json            the last 1,000 reports people sent about files
 ```

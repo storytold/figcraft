@@ -148,7 +148,16 @@ impl Exchange {
                 self.ready = true;
                 self.answers.team = Some((file, token));
             }
-            ServerMsg::Plugins(r) if self.asked => self.answers.plugins = Some(r.plain()),
+            ServerMsg::Plugins(r) if self.asked => match *r {
+                PluginReply::Noted => {}
+                // A bundle from a server that counts installs: say it arrived in full, which
+                // counts it, before the exchange ends.
+                PluginReply::BundleWithInstalls { entry, bundle } => {
+                    self.requests.push_front(ClientMsg::Plugins(PluginReq::Received { id: entry.id.clone() }));
+                    self.answers.plugins = Some(PluginReply::Bundle { entry, bundle });
+                }
+                r => self.answers.plugins = Some(r.plain()),
+            },
             ServerMsg::Plugins(r) if !self.ready => match *r {
                 PluginReply::Ready { .. } => self.ready = true,
                 PluginReply::ReadyWithHosts { .. } => (self.ready, self.plugin_hosts) = (true, true),

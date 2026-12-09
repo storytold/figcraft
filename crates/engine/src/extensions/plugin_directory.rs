@@ -283,6 +283,12 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let path = save(s, &mut manifest, &bundle).map_err(|e| fail(&e))?;
+    // The listing Browse shows takes the count that came with the download (this install in it).
+    if let Some(n) = entry.installs
+        && let Some(listing) = s.plugins.directory.as_mut().filter(|l| l.server == source)
+    {
+        listing.entries.iter_mut().filter(|e| e.id == entry.id).for_each(|e| e.installs = Some(n));
+    }
     let out = json!({
         "installed": manifest.id,
         "name": manifest.name,

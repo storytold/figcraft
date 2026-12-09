@@ -14,7 +14,7 @@ use figcraft_plugin::bundle::{Asset, Bundle, sha256_hex};
 use serde_json::json;
 
 use crate::cli::{self, Cli, Command};
-use crate::directory::{DirectoryConfig, INDEX, PLUGINS};
+use crate::directory::{COUNTED, DirectoryConfig, INDEX, PLUGINS};
 use crate::store::{Store, StoreConfig};
 use crate::test_util::{Raw, TempDir, config, key, session};
 
@@ -405,8 +405,12 @@ fn installs_count_once_a_day_per_address_and_are_kept() {
     assert_eq!(d.publish(&bundle(ID, "1.0.0")).unwrap().installs, Some(0));
     let (a, b): (IpAddr, IpAddr) = ("203.0.113.1".parse().unwrap(), "198.51.100.7".parse().unwrap());
     const TODAY: u64 = 20_000;
-    // Two clients: two installs; the same address again that day: none.
+    // Two clients: two installs; the same address again that day: none. What the count will be
+    // once a download completes is known before it does.
+    assert_eq!(d.installs_after(a, ID, TODAY), Some(1));
+    assert_eq!(d.installs_after(a, "org.example.nope", TODAY), None);
     assert_eq!(d.count_install(a, ID, TODAY), Some(1));
+    assert_eq!(d.installs_after(a, ID, TODAY), Some(1), "a repeat download won't count");
     assert_eq!(d.count_install(b, ID, TODAY), Some(2));
     assert_eq!(d.count_install(a, ID, TODAY), Some(2), "a repeat download the same day doesn't count");
     // An IPv6 subscriber's block is one address.
@@ -424,10 +428,38 @@ fn installs_count_once_a_day_per_address_and_are_kept() {
     assert_eq!(d.list("")[0].installs, Some(5));
     assert_eq!(d.unpublish(ID, Some("1.1.0")).unwrap(), ["1.1.0"]);
     assert_eq!(d.list("")[0].installs, Some(5), "unpublishing a version keeps the plugin's count");
-    drop(store);
-    // Kept across a restart.
+}
+
+#[test]
+fn install_counts_and_who_counted_today_outlast_a_restart() {
+    let dir = TempDir::new("plugins-installs-restart");
     let mut store = Store::open(dir.path(), cfg(dir.path(), |_| {})).unwrap();
-    assert_eq!(store.directory().list("")[0].installs, Some(5));
+    let d = store.directory();
+    d.publish(&bundle(ID, "1.0.0")).unwrap();
+    let (a, b): (IpAddr, IpAddr) = ("203.0.113.1".parse().unwrap(), "198.51.100.7".parse().unwrap());
+    const TODAY: u64 = 20_000;
+    assert_eq!(d.count_install(a, ID, TODAY), Some(1));
+    assert_eq!(d.count_install(b, ID, TODAY), Some(2));
+    drop(store);
+    // Kept across a restart, and so is who counted today: a repeat download after it still
+    // doesn't count, while a new address and the next day do.
+    let counted = std::fs::read(dir.path().join(PLUGINS).join(COUNTED)).unwrap();
+    assert!(!counted.windows(11).any(|w| w == b"203.0.113.1"), "no address is written down");
+    let mut store = Store::open(dir.path(), cfg(dir.path(), |_| {})).unwrap();
+    assert_eq!(store.directory().list("")[0].installs, Some(2));
+    assert_eq!(store.directory().count_install(a, ID, TODAY), Some(2), "a restart doesn't make it count again");
+    assert_eq!(store.directory().count_install(b, ID, TODAY), Some(2));
+    assert_eq!(store.directory().count_install("192.0.2.9".parse().unwrap(), ID, TODAY), Some(3));
+    drop(store);
+    let mut store = Store::open(dir.path(), cfg(dir.path(), |_| {})).unwrap();
+    assert_eq!(store.directory().count_install(a, ID, TODAY + 1), Some(4), "the next day starts over");
+    assert_eq!(store.directory().count_install(a, ID, TODAY + 1), Some(4));
+    drop(store);
+    // A damaged list of who counted today forgets them, nothing else.
+    std::fs::write(dir.path().join(PLUGINS).join(COUNTED), b"junk").unwrap();
+    let mut store = Store::open(dir.path(), cfg(dir.path(), |_| {})).unwrap();
+    assert!(store.problems().is_empty(), "{:?}", store.problems());
+    assert_eq!(store.directory().count_install(a, ID, TODAY + 1), Some(5));
     drop(store);
     // An index from before the counts reads as none yet.
     let index = dir.path().join(PLUGINS).join(INDEX);
@@ -440,6 +472,54 @@ fn installs_count_once_a_day_per_address_and_are_kept() {
     assert!(store.problems().is_empty(), "{:?}", store.problems());
     assert_eq!(store.directory().list("")[0].installs, Some(0));
     assert_eq!(store.directory().count_install(a, ID, TODAY + 2), Some(1));
+}
+
+/// The first plugin's count in a counted listing.
+fn listed_installs(raw: &mut Raw) -> Option<u64> {
+    raw.send(&ClientMsg::Plugins(PluginReq::List { query: String::new() }));
+    let ServerMsg::Plugins(reply) = raw.next() else { panic!("not a directory answer") };
+    let PluginReply::ListWithInstalls(l) = *reply else { panic!("not a counted listing") };
+    l[0].installs
+}
+
+/// Only a download the client says has arrived in full counts: not one it hangs up on, not one it
+/// claims without having been sent it, and each one once.
+#[test]
+fn only_downloads_that_arrive_in_full_count() {
+    let dir = TempDir::new("plugins-installs-cut");
+    Store::open(dir.path(), config(dir.path()).store()).unwrap().directory().publish(&bundle(ID, "1.0.0")).unwrap();
+    let mut server = crate::start(&config(dir.path())).unwrap();
+    let addr = server.addr();
+    let open = ClientMsg::OpenPlugins(OpenPlugins { protocol: PROTOCOL, key: String::new(), client_version: client_version() });
+    let received = || ClientMsg::Plugins(PluginReq::Received { id: ID.into() });
+    let fetch = || ClientMsg::Plugins(PluginReq::Fetch { id: ID.into(), version: None });
+    let noted = |raw: &mut Raw| assert_eq!(raw.next(), ServerMsg::Plugins(Box::new(PluginReply::Noted)));
+    // Cut off: the client goes without saying it has the bundle.
+    let mut raw = Raw::connect(addr);
+    raw.send(&open);
+    raw.next();
+    raw.send(&fetch());
+    drop(raw);
+    // Claimed without a bundle sent, or for another plugin than the one sent: nothing.
+    let mut raw = Raw::connect(addr);
+    raw.send(&open);
+    raw.next();
+    raw.send(&received());
+    noted(&mut raw);
+    raw.send(&fetch());
+    assert!(matches!(raw.next(), ServerMsg::Plugins(r) if matches!(*r, PluginReply::BundleWithInstalls { .. })));
+    raw.send(&ClientMsg::Plugins(PluginReq::Received { id: "org.example.other".into() }));
+    noted(&mut raw);
+    assert_eq!(listed_installs(&mut raw), Some(0), "neither a cut-off download nor a false claim counts");
+    // Arrived in full: it counts, once.
+    raw.send(&fetch());
+    raw.next();
+    raw.send(&received());
+    noted(&mut raw);
+    raw.send(&received());
+    noted(&mut raw);
+    assert_eq!(listed_installs(&mut raw), Some(1));
+    server.stop();
 }
 
 #[test]
@@ -459,13 +539,15 @@ fn downloads_count_as_installs_and_only_newer_clients_see_the_counts() {
     assert_eq!(answer(&mut raw), PluginReply::ReadyWithHosts { publisher: false });
     raw.send(&ClientMsg::Plugins(PluginReq::List { query: String::new() }));
     assert!(matches!(answer(&mut raw), PluginReply::ListWithInstalls(l) if l[0].installs == Some(0)));
-    // The download counts, and the entry sent with it says so; a second one the same day doesn't.
+    // The download counts once the client says it arrived, and the entry sent with it says what
+    // the count is then; a second one the same day doesn't.
     for _ in 0..2 {
         raw.send(&ClientMsg::Plugins(PluginReq::Fetch { id: ID.into(), version: None }));
         assert!(matches!(answer(&mut raw), PluginReply::BundleWithInstalls { entry, .. } if entry.installs == Some(1)));
+        raw.send(&ClientMsg::Plugins(PluginReq::Received { id: ID.into() }));
+        assert_eq!(answer(&mut raw), PluginReply::Noted);
+        assert_eq!(listed_installs(&mut raw), Some(1));
     }
-    raw.send(&ClientMsg::Plugins(PluginReq::List { query: String::new() }));
-    assert!(matches!(answer(&mut raw), PluginReply::ListWithInstalls(l) if l[0].installs == Some(1)));
     // Clients from before the counts get the answers they read, without them.
     for version in [format!("0.20.0 {PLUGIN_HOSTS}"), "0.19.0".to_string()] {
         let mut raw = Raw::connect(addr);

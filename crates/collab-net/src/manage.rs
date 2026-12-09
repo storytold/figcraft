@@ -182,6 +182,13 @@ pub fn plugins(server: &Endpoint, key: &str, req: PluginReq, limits: &NetLimits,
     }
     send(&mut ws, &ClientMsg::Plugins(req))?;
     let r = reply(&mut ws, limits, pick)?;
+    // A bundle from a server that counts installs: say it arrived in full, which counts it. The
+    // download is done either way, so what becomes of the telling doesn't matter here.
+    if let PluginReply::BundleWithInstalls { entry, .. } = &r
+        && send(&mut ws, &ClientMsg::Plugins(PluginReq::Received { id: entry.id.clone() })).is_ok()
+    {
+        let _ = reply(&mut ws, limits, pick);
+    }
     close(ws);
     Ok(r.plain())
 }

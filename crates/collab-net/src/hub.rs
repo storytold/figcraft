@@ -78,8 +78,9 @@ enum Kind {
     Library { file: String, access: Access, link: Option<String> },
     /// Using the plugin directory; `publisher`: with the server's key; `hosts`: its client reads the
     /// hosts plugins read from the web (`message::PLUGIN_HOSTS`); `installs`: and how many times
-    /// they were installed (`message::PLUGIN_INSTALLS`).
-    Plugins { publisher: bool, hosts: bool, installs: bool },
+    /// they were installed (`message::PLUGIN_INSTALLS`); `sent`: the plugin whose bundle it was
+    /// sent last, until the client says it has it (`PluginReq::Received`).
+    Plugins { publisher: bool, hosts: bool, installs: bool, sent: Option<String> },
     /// Publishing without the key, or managing the file `owns` with its owner token; `comments`:
     /// its client reads comment links.
     Hosting { owns: Option<String>, comments: bool },
@@ -326,10 +327,25 @@ impl<B: Backend> Hub<B> {
                 ClientMsg::Ping => self.answer(conn, &ServerMsg::Pong),
                 _ => self.kick(&[conn], "only library requests are spoken on this connection"),
             },
-            Some(Kind::Plugins { publisher, hosts, installs }) => match msg {
+            Some(Kind::Plugins { publisher, hosts, installs, sent }) => match msg {
+                // The client has the bundle sent last in full: a completed download, once.
+                ClientMsg::Plugins(PluginReq::Received { id }) => {
+                    if sent.as_deref() == Some(id.as_str()) {
+                        self.set_sent(conn, None);
+                        self.backend.plugin_sent(ip, &id);
+                    }
+                    self.answer(conn, &ServerMsg::Plugins(Box::new(PluginReply::Noted)));
+                }
                 ClientMsg::Plugins(req) => {
-                    let reply = self.backend.plugins(ip, *publisher, req).for_client(*hosts, *installs);
-                    self.answer(conn, &ServerMsg::Plugins(Box::new(reply)));
+                    let (publisher, hosts, installs) = (*publisher, *hosts, *installs);
+                    let reply = self.backend.plugins(ip, publisher, req);
+                    // Only a client that reads the counts says when it has a bundle.
+                    let bundle = match &reply {
+                        PluginReply::Bundle { entry, .. } if hosts && installs => Some(entry.id.clone()),
+                        _ => None,
+                    };
+                    self.set_sent(conn, bundle);
+                    self.answer(conn, &ServerMsg::Plugins(Box::new(reply.for_client(hosts, installs))));
                 }
                 ClientMsg::Ping => self.answer(conn, &ServerMsg::Pong),
                 _ => self.kick(&[conn], "only plugin directory requests are spoken on this connection"),
@@ -563,7 +579,15 @@ impl<B: Backend> Hub<B> {
         let hosts = message::reads_plugin_hosts(&o.client_version);
         let installs = message::reads_plugin_installs(&o.client_version);
         let ready = PluginReply::Ready { publisher }.for_client(hosts, installs);
-        self.take_in(conn, c, Kind::Plugins { publisher, hosts, installs }, &ServerMsg::Plugins(Box::new(ready)));
+        self.take_in(conn, c, Kind::Plugins { publisher, hosts, installs, sent: None }, &ServerMsg::Plugins(Box::new(ready)));
+    }
+
+    /// The plugin whose bundle plugin directory connection `conn` was sent last (`None`: no
+    /// bundle waits for the client to say it has it).
+    fn set_sent(&mut self, conn: u64, bundle: Option<String>) {
+        if let Some(Conn { kind: Kind::Plugins { sent, .. }, .. }) = self.conns.get_mut(&conn) {
+            *sent = bundle;
+        }
     }
 
     /// An open hosting connection: what the server says about its hosting, then publishing (when

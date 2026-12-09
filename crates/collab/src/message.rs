@@ -1137,6 +1137,10 @@ pub enum PluginReq {
     /// that opened with [`PluginReply::ReadyWithHosts`], which lists the plugin with its hosts; a
     /// client answers itself [`NO_PLUGIN_HOSTS`] otherwise. Needs the key.
     PublishWithHosts { bundle: Vec<u8> },
+    /// The bundle of plugin `id` the server sent last on this connection has arrived in full: a
+    /// completed download, which counts as an install ([`PluginEntry::installs`]). Sent only after
+    /// a [`PluginReply::BundleWithInstalls`]; answered with [`PluginReply::Noted`].
+    Received { id: String },
 }
 
 /// The answer to a [`PluginReq`] (the first one on a connection answers [`OpenPlugins`]).
@@ -1178,11 +1182,16 @@ pub enum PluginReply {
     PublishedWithHosts(#[serde(with = "entry_without_installs")] PluginEntry),
     // Newer still, sent only to clients announcing both [`PLUGIN_HOSTS`] and [`PLUGIN_INSTALLS`]:
     // the `…WithHosts` listing and bundle with each entry's install count.
+    /// The entries with their hosts and install counts.
     ListWithInstalls(Vec<PluginEntry>),
+    /// A plugin's entry, its count as it is once this download is through, and its bundle; the
+    /// client says when it has it all ([`PluginReq::Received`]).
     BundleWithInstalls {
         entry: PluginEntry,
         bundle: Vec<u8>,
     },
+    /// The answer to [`PluginReq::Received`].
+    Noted,
 }
 
 impl PluginReply {
