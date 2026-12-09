@@ -1,4 +1,4 @@
-use super::handles::{PATH_REACH_PX, label_at, locked_in, path_candidates, readable_text_fills};
+use super::handles::{PATH_REACH_PX, fills_show_on, label_at, locked_in, path_candidates, readable_text_fills};
 use super::{
     Affine, Document, Gesture, Node, NodeId, NodeKind, Point, PointerEvent, Rect, Result, Session, Sizing, TextAutoResize, TextData, TextPath,
     ToolId, frame_at, json, select_target, textedit, within_slop,
@@ -359,9 +359,9 @@ impl Session {
 
     /// A press with the Text on a path tool: on a path, a new empty text layer goes onto it,
     /// starting where it was pressed, and typing starts. The text takes the path layer's place,
-    /// geometry, transform, constraints and effects, and its fills when one of them shows; the path
-    /// layer is removed. Ending the edit with nothing typed puts the path back without an undo step
-    /// ([`textedit::end`]). Elsewhere a press does nothing.
+    /// geometry, transform, constraints and effects, and its fills when text in them shows where
+    /// it goes ([`fills_show_on`]); the path layer is removed. Ending the edit with nothing typed
+    /// puts the path back without an undo step ([`textedit::end`]). Elsewhere a press does nothing.
     pub(super) fn text_on_path_down(&mut self, ev: &PointerEvent) -> Result<()> {
         if let Some(te) = self.ds()?.text_edit.clone() {
             if self.ds()?.doc.world_bounds(te.id).is_some_and(|b| b.contains(ev.p())) {
@@ -389,8 +389,10 @@ impl Session {
             n.effects = pn.effects.clone();
             n.styles.effect = pn.styles.effect.clone();
         }
-        // A path drawn with a stroke only has no fill to give: the text gets the usual one.
-        let filled = pn.fills.iter().any(|f| f.visible);
+        // A path drawn with a stroke only has no fill to give, and text in a fill about the colour
+        // of what is behind it can't be seen (a new shape's grey on a light page): the text gets
+        // the usual one.
+        let filled = fills_show_on(d, parent, &pn.fills);
         if filled {
             n.fills = pn.fills.clone();
             n.styles.fill = pn.styles.fill.clone();

@@ -172,6 +172,45 @@ fn text_on_a_stroke_only_path_gets_the_usual_fill() {
     assert!(s.doc().unwrap().node(t).unwrap().fills.iter().any(|f| f.visible), "the text can be seen");
 }
 
+/// The top visible fill of `id` as a solid colour.
+fn fill_color(s: &Session, id: NodeId) -> Option<figcraft_color::Color> {
+    s.doc().unwrap().node(id)?.fills.iter().rev().find(|f| f.visible)?.solid_color()
+}
+
+#[test]
+fn text_on_a_shape_as_light_as_the_page_can_be_seen() {
+    // #3352: a new rectangle's grey on a light page. The text took that grey and could not be
+    // seen, and the shape it replaced was gone.
+    let mut s = Session::new();
+    let page = s.ds().unwrap().page;
+    let NodeKind::Page { background, .. } = s.doc().unwrap().node(page).unwrap().kind else { panic!("a page") };
+    let r = id(s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 200, "height": 100})).unwrap());
+    let grey = fill_color(&s, r).unwrap();
+    assert!(grey.contrast(background) < 3.0, "the shape's fill hardly shows on the page");
+    s.set_tool(crate::tools::ToolId::TextOnPath);
+    click(&mut s, 150.0, 100.0);
+    let t = editing(&s).expect("typing starts on the path");
+    let ink = fill_color(&s, t).expect("the text has a fill");
+    assert!(ink.contrast(background) >= 3.0, "the text stands out from the page: {ink:?} on {background:?}");
+    crate::textedit::insert(&mut s, "Along").unwrap();
+    crate::textedit::end(&mut s).unwrap();
+    // The same grey inside a dark frame reads, and goes to the text.
+    let f = id(s.execute("frame.create", &json!({"x": 400, "y": 0, "width": 300, "height": 300, "props": {"fill": "#1E1E1E"}})).unwrap());
+    let r = id(s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 200, "height": 100, "parent": f})).unwrap());
+    let top = s.doc().unwrap().world_bounds(r).unwrap();
+    s.set_tool(crate::tools::ToolId::TextOnPath);
+    click(&mut s, top.center().x, top.y0);
+    let t = editing(&s).expect("typing starts on the path in the frame");
+    assert!(s.doc().unwrap().node(r).is_none(), "the rectangle in the frame took the text");
+    assert_eq!(fill_color(&s, t), Some(grey), "a fill that reads goes to the text");
+    // `text.onPath` (the Design panel's Put text on path): the text keeps its own fill.
+    let text = id(s.execute("text.create", &json!({"text": "Around", "x": 0, "y": 400})).unwrap());
+    let own = fill_color(&s, text);
+    let r = id(s.execute("shape.rectangle", &json!({"x": 100, "y": 400, "width": 200, "height": 100})).unwrap());
+    s.execute("text.onPath", &json!({"ids": [text, r]})).unwrap();
+    assert_eq!(fill_color(&s, text), own, "the text keeps a fill it can be read in");
+}
+
 #[test]
 fn text_on_a_path_left_empty_puts_the_path_back_without_an_undo_step() {
     let mut s = Session::new();
