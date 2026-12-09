@@ -72,10 +72,27 @@ blockers.
 - Figma Draw multi-edit and pen pressure on macOS/Linux tablets (2–5 h).
 - Mobile viewer and prototype mirror (20–40 h).
 
+### Features found missing in the 2026-12-09 review
+
+Features the reference tool has today that no milestone listed. Each is one pull request, can
+start without waiting for other work unless noted, and has its brief (what to build, where, how
+to tell it is done) in [`gaps.md`](gaps.md):
+
+| Milestone | Feature | Gap | Hours |
+|---|---|---|---|
+| M3 | Check designs: hard-coded values listed with the styles and variables that match, bound with Apply | [26](gaps.md#26-checking-designs-against-the-design-system) | 4–8 |
+| M3 | Simplified instances: the component author picks which nested properties instances show | [27](gaps.md#27-simplified-instances) | 2–4 |
+| M4 | Replace a missing font across layers, runs and text styles | [25](gaps.md#25-replacing-missing-fonts) | 2–4 |
+| M6 | Developer Mode code in UIKit and Android view XML | [28](gaps.md#28-code-in-uikit-and-android-views) | 3–6 |
+| M9 | Passwords and expiry on share links (needs a security review) | [30](gaps.md#30-passwords-and-expiry-on-share-links) | 2–4 |
+| M9 | Embed code for a file, frame or prototype on another page (after the share links, landed) | [29](gaps.md#29-embedding-a-file-or-prototype-in-another-page) | 4–8 |
+| M13 | One-click AI tools beside the in-app agent: rename layers, image tools, visual search (owner decision on models) | [19](gaps.md#19-ai-features) | in 30–60 |
+
 ## Revision history
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-09 | minor | Features found missing in a review of the reference tool's current features against the code, placed in milestones M3, M4, M6, M9 and M13 (gaps 25–30, and gap 19's remaining AI tools). Milestone percentages and hours unchanged. |
 | 2026-12-07 | minor | M5, #555: key/gamepad triggers fire on press or on release, each with an optional hold time (a press waits until the key or button has been held that long, a release fires only after such a hold). |
 | 2026-12-07 | minor | #860: Effects gain a Shader: a generated pattern (waves, rings, swirl or plasma) between two colours over a layer, with scale and angle, in the layer's own coordinates; it recolours the layer within its own coverage (translucent fills and soft edges keep their opacity). Design panel, `effect.add` / `effect.set`, canvas, PNG, and PDF and SVG as embedded renders. Limits: built-in patterns only (no custom shader code); `.fig` and Android Vector Drawable export leave it out with a warning; generated CSS notes it. |
 | 2026-12-06 | minor | M3, gap 10: library analytics count variable modes. Setting a library collection's mode on a layer, or pasting or duplicating content that sets it, inserts it; a file reports the layers setting each mode beside its variables, and Show usage (Type: Variable modes) and `library.usage` (`modes`) list each mode with its collection, layers, files and insertions. Tests: `library_mode_counts_tests`, `library_modes_tests` |

@@ -38,6 +38,12 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 | 22 | Screen readers never run; browser has no accessibility tree | UI/UX | 4–8 | [ui-parity](ui-parity.md) |
 | 23 | CMYK output intent for print PDFs: landed 2026-12-06 with FigCraft's own profile of its conversion; a print shop's press profile stays theirs to apply | File format | — | [file-format-parity](file-format-parity.md) |
 | 24 | Boards: the whiteboard tail (widgets, mind maps…) | Feature | 20–44 | [boards-parity](boards-parity.md) |
+| 25 | Replacing missing fonts (M4) | Feature | 2–4 | [file-format-parity](file-format-parity.md) |
+| 26 | Checking designs against the design system: hard-coded values with matching variables (M3) | Feature | 4–8 | [components-parity](components-parity.md) |
+| 27 | Simplified instances: the author picks which nested properties instances show (M3) | Feature | 2–4 | [components-parity](components-parity.md) |
+| 28 | Code in UIKit and Android views (M6) | Feature | 3–6 | [dev-mode-parity](dev-mode-parity.md) |
+| 29 | Embedding a file or prototype in another page (M9) | Feature | 4–8 | [collaboration-parity](collaboration-parity.md) |
+| 30 | Passwords and expiry on share links (M9) | Feature | 2–4 | [collaboration-parity](collaboration-parity.md) |
 
 ## Entries
 
@@ -694,8 +700,14 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   `figcraft://comments`), a bounded in-memory event log, `events.poll` and `wait_for_changes` for
   live feedback. Any MCP client can drive a headless file or an attached app; no in-app model and no
   network dependency.
-- **Missing:** Figma AI (first draft, rename layers, remove background, image generation and
-  editing, visual search, Make).
+- **Landed since:** an in-app agent (the Agent tab, `crates/agent`, [harness.md](harness.md)) that
+  edits the open file through the MCP tools with a model the person connects (OpenAI- or
+  Anthropic-style endpoints), with suggestions for the selection (rewrite, translate, layout).
+- **Missing:** the one-click tools of the reference tool's AI: first draft from a prompt as a
+  dedicated flow, rename layers from their content in one step, image tools (remove background,
+  boost resolution, erase an object, expand an image, generate one), visual search of files and
+  libraries by a sketch or image, and generating a working prototype from a prompt (out of scope
+  as a separate product).
 - **Estimate:** 30–60 h with openly licensed local models. **Owner decision needed.**
 
 ### 20. Mobile apps
@@ -763,10 +775,92 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   workshop round.
 - **Estimate:** 20–44 h.
 
+### 25. Replacing missing fonts
+- **Missing:** the Missing fonts window lists the families a file uses that this computer lacks
+  and can download free ones, but can't replace one: the reference tool picks a family and style
+  to use instead and rewrites every text layer, run and text style that used the missing one.
+- **Build:** a `text.replaceFont {from: {family, style?}, to: {family, style?}, scope?}` command
+  in `crates/engine/src/cmd` (scope: the page, the selection or the file; one undo step), a
+  Replace row per missing family in the Missing fonts window, and the same in `figcraft-cli` and
+  MCP through the command.
+- **Done when:** a file whose text uses a font that isn't installed opens, a replacement is
+  chosen for it in the Missing fonts window, every layer, styled run and text style that used it
+  now uses the replacement and lays out with it, the window no longer lists the family, and one
+  undo brings the old family back.
+- **Estimate:** 2–4 h. M4; builds on nothing else.
+
+### 26. Checking designs against the design system
+- **Missing:** a check that finds hard-coded values (colours, numbers, spacing, radii, type)
+  where the file or an enabled library has a style or variable with that value, and offers to bind
+  it. The reference tool added this as a design check that lists each hard-coded value with the
+  variables that match it.
+- **Build:** a read-only `variable.suggest {scope}` command in `crates/engine/src/assets` that
+  returns, per layer and property, the unbound value and the styles and variables that match it
+  (exact matches first, then the nearest within a tolerance, the collection's mode taken into
+  account); a Check designs panel that lists them with Apply and Apply to all, applying through
+  the existing bind commands; the same list through MCP.
+- **Done when:** on a file with colour and number variables, layers with the same values unbound
+  are listed with the matching variable, Apply binds them in one undo step, bound layers are not
+  listed, and a value with no match is not listed.
+- **Estimate:** 4–8 h. M3; builds on nothing else.
+
+### 27. Simplified instances
+- **Missing:** a component author can't choose which nested instances' properties show on its
+  instances: every exposed nested instance shows. The reference tool lets the author mark nested
+  layers so instances show only the properties chosen, keeping the instance panel short.
+- **Build:** a per-component list of the nested properties to show, kept in the document
+  (`crates/doc`), set from the component's properties section and through `node.set`, and read by
+  the instance's properties section and `component.properties`.
+- **Done when:** a component with three exposed nested instances, two of them chosen, shows only
+  those two on its instances in the Design panel and in `component.properties`, and the choice
+  survives save, reopen and `.fig` round trips where the format carries it.
+- **Estimate:** 2–4 h. M3; builds on nothing else.
+
+### 28. Code in UIKit and Android views
+- **Missing:** Developer Mode writes CSS, Tailwind, HTML, React, Vue, Leptos, SwiftUI, Compose,
+  ArkUI, Flutter and Uno, but no UIKit (Swift) and no Android view XML, the other two native
+  targets a handoff tool offers.
+- **Build:** two more `CodeLang` values in `crates/engine/src/dev/codegen` beside SwiftUI and
+  Compose: UIKit as Swift that builds `UIView`s with their frames or Auto Layout stacks, colours,
+  corner radii, shadows and text attributes; Android as layout XML with `LinearLayout` or
+  `ConstraintLayout`, dimensions in dp and sp, and colours and text appearances, with a bound
+  variable named by its code syntax for that platform as the other languages do.
+- **Done when:** both languages show in the Inspect panel's language menu and `inspect.code`, an
+  auto layout frame comes out as a stack (UIKit) or a `LinearLayout` (Android) with its gap and
+  padding, and the output parses (Swift by `swiftc -parse` where available, the XML by an XML
+  parser in the tests).
+- **Estimate:** 3–6 h. M6; builds on nothing else.
+
+### 29. Embedding a file or prototype in another page
+- **Missing:** a shared file on `figcraft-server` opens only in the app or its own web page; the
+  reference tool gives an embed code that shows a live, read-only view of a file, a frame or a
+  prototype inside another site or a documentation tool.
+- **Build:** an embed view on `figcraft-server` (the browser build in a mode without the editing
+  UI, on a view link), a Copy embed code item next to the share links that writes the `<iframe>`
+  for the file, the selected frame or the prototype's starting point, and the server headers that
+  allow it to be framed for embed URLs only.
+- **Done when:** the copied code pasted into a plain HTML page shows the file read-only, follows
+  edits made in the app, plays a prototype from its starting point, and an edit link can't be
+  framed.
+- **Estimate:** 4–8 h. M9; builds on the share links that landed.
+
+### 30. Passwords and expiry on share links
+- **Missing:** a share link is the whole access to a file. The reference tool can put a password
+  on a link and limit who it opens for; FigCraft has no accounts yet (gap 2), but a password and an
+  expiry need none.
+- **Build:** an optional password (stored as a salted hash) and an optional expiry date per link
+  on `figcraft-server`, set in the Share popover and `collab.*`/server commands; the join and the
+  browser ask for the password, with the per-address limits the server already has for failures.
+- **Done when:** a link with a password refuses a join without it and with a wrong one, opens with
+  the right one, stops opening after its expiry, and the password never shows in a log or reply.
+- **Estimate:** 2–4 h. M9; builds on the share links that landed. Touches authentication, so it
+  needs a security review.
+
 ## Revision history
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-09 | minor | Gaps 25–30 added from a review of the reference tool's current features against the code: replacing missing fonts, checking designs against the design system, simplified instances, UIKit and Android view code, embeds, and passwords and expiry on share links. Gap 19 brought up to date with the in-app agent. Numbers unchanged. |
 | 2026-12-07 | minor | Gap 24: straight board connectors take bend points of your own (added by dragging a run's middle, dragged, double-clicked away; `board.reshape`, `board.removeBend`), kept as either end moves. Estimate unchanged. Test: `board_bend_tests` |
 | 2026-12-07 | minor | Gap 18, #2280: a save from another process (figcraft-cli, an agent) that a tab's unsaved edits keep out is announced once per save and listed in `file.refresh`'s `conflicts`; clean tabs already reload in place. No parity or estimate changes. Tests: `save_disk_changes_tests::refresh_tells_once_when_local_edits_keep_another_apps_save_out` |
 | 2026-12-06 | minor | Gap 24: a board shape with text grows taller (downwards, or both ways for the ellipse, diamond, hexagon, octagon, summing junction and or; width kept) to fit its text and shrinks back as text goes to the box it was given, never below the height it was last given (kept in its `fit`); one made shorter than its text keeps that height with its text cut off with an ellipsis until a button on its bottom edge or `board.fitShape` fits it again; in the normalize pass, so typing, commands, text sizes, shape types, paste and live sessions agree. Estimate unchanged. Tests: `board_shape_fit_tests` |

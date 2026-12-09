@@ -592,6 +592,28 @@ Hours in this narrative are the builders' estimates; the tables above supersede 
     animated pose edits the base: where a keyframe sits at the playhead, that keyframe still wins on
     screen until the playhead moves.
 
+## Missing features found in the 2026-12-09 review
+
+The area table grades what each area has; this list names features of the reference tool's
+current release that no area listed as missing. Checked against the code (command registry,
+`crates/engine/src/dev/codegen`, the Missing fonts window, `figcraft-server`'s share links) on
+2026-12-09. Briefs and estimates are in [`gaps.md`](gaps.md); they don't move the numbers above
+until the area table is re-measured.
+
+| Area | Missing | Gap |
+|---|---|---|
+| 10 Text | Replace a missing font with another across the file | [25](gaps.md#25-replacing-missing-fonts) |
+| 12 Styles & variables | Check designs: find hard-coded values that match a style or variable and bind them | [26](gaps.md#26-checking-designs-against-the-design-system) |
+| 11 Components & variants | Simplified instances: choose which nested properties an instance shows | [27](gaps.md#27-simplified-instances) |
+| 15 Developer Mode | Code in UIKit and Android view XML | [28](gaps.md#28-code-in-uikit-and-android-views) |
+| 17 Multiplayer & sharing | Embed code for a file, frame or prototype; passwords and expiry on share links | [29](gaps.md#29-embedding-a-file-or-prototype-in-another-page), [30](gaps.md#30-passwords-and-expiry-on-share-links) |
+| 21 AI features | The in-app agent landed (the area's 0% predates it); one-click rename, image tools and visual search are missing | [19](gaps.md#19-ai-features) |
+
+Checked and already present, so not listed: select matching layers, paste to replace, pixel
+preview, variable font axes, OpenType features, paragraph indent, file thumbnails, suggest auto
+layout, outline text, video fills, HEIC images, motion, shaders, glass, noise and texture,
+progressive blur, grid auto layout, slots and extended collections.
+
 ## Inventory: what exists today
 
 Carried over from the ROADMAP's "Shipped so far" (2026-10-10). The test count there was stale: 963 `#[test]` functions as of this re-measure.
@@ -671,6 +693,7 @@ Carried over from the ROADMAP's "Shipped so far" (2026-10-10). The test count th
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-09 | minor | [Missing features found in the 2026-12-09 review](#missing-features-found-in-the-2026-12-09-review): six features of the reference tool's current release that no area listed (gaps 25–30), and the AI area's remaining tools beside the in-app agent. Numbers unchanged until re-measured. |
 | 2026-12-08 | patch | M3, paint, #3321: a blend mode set on a fill of a shape, text or image layer made in FigCraft did nothing to the layers under it. Those layers started in Normal, which keeps a layer's fills blending among themselves only, while groups and frames started as pass-through, the reference tool's default for every layer (shapes imported from a `.fig` keep it, so their blended fills already reached the layers under them). Every new layer, boolean groups included (they were set to Normal when made), now starts as pass-through, so a Multiply or Screen fill blends with what lies under the layer on the canvas and in exports; choosing Normal for the layer still keeps its fills to themselves. Flatten and the Shape Builder's merge keep the source layer's blend mode on the vector they make (they turned pass-through into Normal). Layers in files saved earlier keep the mode they were saved with: set their layer blend to Pass through to let their fills blend with the layers under them. Numbers unchanged. Tests: `fill_blend_tests::a_new_layers_blended_fill_reaches_the_layers_under_it`, `fx_behaviour_tests::a_new_boolean_groups_blended_fill_reaches_the_layers_under_it`, `fx_behaviour_tests::flattening_or_merging_shapes_keeps_their_blended_fill_reaching_below` (all fail on main). |
 | 2026-12-07 | minor | #860: Effects gain a Shader: a generated pattern (waves, rings, swirl or plasma) between two colours over the layer's pixels, with scale and angle, in the layer's own coordinates so it moves, turns and scales with the layer. Picked from the effect type menu in the Design panel and set through `effect.add` / `effect.set`; drawn on the canvas and in PNG, PDF and SVG exports; Inspect lists it; generated CSS and `.fig` export leave it out with a note. Custom shader code is not supported. Numbers unchanged. Tests: `shader_tests`, `effects_tests`. |
 | 2026-12-06 | minor | M3, #3061: a mask can stay visible. A mask only masked, so keeping its shape on screen took a copy of it. **Show mask** under the Mask dropdown in Appearance (`showMask` in `node.set` and `node.get`) draws the mask as a layer under what it masks while it still masks them, on the canvas and in SVG, PDF and Vector Drawable export; its colours appear in Selection colors. `.fig` and Penpot exports have no such property and keep it a plain mask (in Penpot only a mask at the bottom of its group; another is written as a plain layer, with a warning, as before). A shown mask inside another mask's drawing shows there too, so the outer mask takes in its area; an alpha or luminance one is drawn once and that drawing both shows and masks, so nesting costs one drawing per level. Clicks follow what the outer mask reveals, and not what a mask nested in it hides. |
