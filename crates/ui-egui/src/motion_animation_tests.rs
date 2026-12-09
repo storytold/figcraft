@@ -237,3 +237,33 @@ fn a_refusing_document_drops_gradient_keys() {
     assert_eq!(track_len(&u, layer, AnimProperty::GradientEnd), 0);
     assert_eq!(u.app.session.undo_labels(100).len(), steps, "no undo step");
 }
+
+/// Keying every track (`all`, the timeline's "+") skips a gradient track the layer can no longer
+/// take: its stop or its whole gradient fill was removed after it was keyed.
+#[test]
+fn keying_every_track_skips_a_gradient_the_layer_lost() {
+    let (mut u, layer) = setup();
+    give_gradient(&mut u, layer);
+    for property in ["Stop 2 color", "Gradient start", "Opacity"] {
+        u.app.session.execute("motion.keyframe", &json!({"ids": [layer], "property": property, "time": 0})).unwrap();
+    }
+    // The second stop goes: the gradient stays, with one stop.
+    let mut one_stop = first_gradient(u.app.session.doc().unwrap(), layer);
+    one_stop.stops.truncate(1);
+    let paint = figcraft_color::Paint { kind: figcraft_color::PaintKind::Gradient(one_stop), ..figcraft_color::Paint::solid(Color::BLACK) };
+    u.app.session.execute("fill.set", &json!({"ids": [layer], "index": 0, "paint": paint})).unwrap();
+    let added = u.app.session.execute("motion.keyframe", &json!({"ids": [layer], "all": true, "time": 500})).unwrap();
+    assert_eq!(added["added"], 2, "the start handle and opacity, not the missing stop: {added}");
+    assert_eq!(track_len(&u, layer, AnimProperty::GradientStopColor(1)), 1, "no key for the stop that went");
+    assert_eq!(track_len(&u, layer, AnimProperty::GradientStart), 2);
+
+    // The gradient fill goes: only opacity keys.
+    u.app.session.execute("fill.set", &json!({"ids": [layer], "index": 0, "color": "#FF0000"})).unwrap();
+    let added = u.app.session.execute("motion.keyframe", &json!({"ids": [layer], "all": true, "time": 900})).unwrap();
+    assert_eq!(added["added"], 1, "opacity only: {added}");
+    assert_eq!(track_len(&u, layer, AnimProperty::GradientStart), 2, "no key for a gradient the layer lost");
+    assert_eq!(track_len(&u, layer, AnimProperty::Opacity), 3);
+    // With a value, too: the lost gradient's tracks neither take it nor refuse it.
+    let added = u.app.session.execute("motion.keyframe", &json!({"ids": [layer], "all": true, "time": 1200, "value": {"Scalar": 0.5}}));
+    assert_eq!(added.expect("opacity takes a number")["added"], 1);
+}

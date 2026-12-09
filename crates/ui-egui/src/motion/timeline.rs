@@ -144,10 +144,8 @@ fn value_text(prop: AnimProperty, v: motion::AnimValue) -> String {
             format!("{:.1}{u}, {:.1}{u}", p.x * f, p.y * f, u = prop.unit())
         }
         motion::AnimValue::Vec2(p) => format!("{:.1}, {:.1}", p.x, p.y),
-        motion::AnimValue::Color(c) => {
-            let [r, g, b, _] = c.to_rgba8();
-            format!("#{r:02X}{g:02X}{b:02X}")
-        }
+        // `#RRGGBBAA` when translucent, so an animated alpha reads as it changes.
+        motion::AnimValue::Color(c) => c.to_css_hex(),
     }
 }
 
@@ -1484,6 +1482,15 @@ mod tests {
         let rows: Vec<String> =
             super::build_rows(&u.app, page).into_iter().filter(|r| matches!(r.kind, super::RowKind::Property(_))).map(|r| r.label).collect();
         assert_eq!(rows, ["Opacity", "Fill", "Stop 1 color", "Stop 2 position", "Stop 2 color", "Gradient end", "Stroke"]);
+    }
+
+    #[test]
+    fn a_colour_value_shows_its_alpha() {
+        let half = AnimValue::Color(figcraft_color::Color::new(1.0, 1.0, 1.0, 0.5));
+        let opaque = AnimValue::Color(figcraft_color::Color::new(1.0, 1.0, 1.0, 1.0));
+        let stop = AnimProperty::GradientStopColor(0);
+        assert_eq!(super::value_text(stop, opaque), "#FFFFFF");
+        assert_eq!(super::value_text(stop, half), "#FFFFFF80", "a fade in alpha alone still reads");
     }
 
     #[test]
