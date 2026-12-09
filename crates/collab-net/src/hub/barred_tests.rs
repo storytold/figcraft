@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
 
 use figcraft_collab::{Limits, Server};
 use figcraft_doc::Document;
@@ -56,7 +57,6 @@ fn a_closed_file_forgets_whom_it_barred() {
 fn a_kicked_connection_with_a_full_queue_is_shut() {
     use std::io::Read;
     use std::net::TcpListener;
-    use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc::sync_channel;
     use std::time::Duration;
@@ -72,6 +72,8 @@ fn a_kicked_connection_with_a_full_queue_is_shut() {
     let (tx, _rx) = sync_channel(2);
     while tx.try_send(Out::Bytes(Default::default(), None)).is_ok() {}
     let out = Line {
+        assets: false,
+        previews: false,
         tx,
         queued: Arc::default(),
         waiting: Arc::default(),
@@ -87,7 +89,7 @@ fn a_kicked_connection_with_a_full_queue_is_shut() {
         in_flight: InFlight(Default::default()),
         backend: Closes,
         rooms: HashMap::new(),
-        conns: HashMap::from([(1, Conn { out, sock: server_side, kind: Kind::Managing { comments: true }, ip })]),
+        conns: HashMap::from([(1, Conn { out, sock: server_side, kind: Kind::Managing { comments: true }, ip, packed: false })]),
         local: None,
         outbox: Vec::new(),
         barred: HashMap::new(),
@@ -96,4 +98,28 @@ fn a_kicked_connection_with_a_full_queue_is_shut() {
     assert!(hub.conns.is_empty());
     let mut buf = [0u8; 1];
     assert_eq!(client.read(&mut buf).ok(), Some(0), "the kicked socket must be shut (client sees EOF)");
+}
+
+#[test]
+fn review_followup_catalog_caps_current_new_and_historical_references() {
+    use figcraft_assets::AssetRef;
+    use figcraft_doc::ImageData;
+    let reference = |n: u64| AssetRef { scope: "b".repeat(64), sha256: format!("{n:064x}"), len: 1 };
+    let mut doc = Document::new("Synthetic catalog budget");
+    for n in 0..20_001u64 {
+        doc.images.insert(format!("{n:08}"), ImageData::remote(reference(n), 1, 1));
+    }
+    assert_eq!(super::image_catalog(&doc, [], []).len(), 20_000);
+    let catalog = super::image_catalog(&doc, (30_000..70_001).map(reference), [reference(90_000)]);
+    assert_eq!(catalog.len(), 40_000);
+    assert!(catalog.iter().all(|asset| asset.scope.is_empty()));
+    let mut current = reference(0);
+    current.scope.clear();
+    let mut recent = reference(30_000);
+    recent.scope.clear();
+    let mut old = reference(90_000);
+    old.scope.clear();
+    assert!(catalog.contains(&current));
+    assert!(catalog.contains(&recent));
+    assert!(!catalog.contains(&old));
 }

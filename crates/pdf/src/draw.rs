@@ -35,6 +35,7 @@ pub(crate) struct PaintFrame {
 }
 
 pub(crate) struct Exporter<'a> {
+    pub asset_error: Option<String>,
     pub doc: &'a Document,
     pub opts: &'a PdfOptions,
     /// Page coordinates → PDF page coordinates for the page being drawn.
@@ -225,6 +226,7 @@ fn sniff(b: &[u8]) -> Sniffed {
 impl<'a> Exporter<'a> {
     pub(crate) fn new(doc: &'a Document, opts: &'a PdfOptions) -> Self {
         Self {
+            asset_error: None,
             doc,
             opts,
             page_origin: Affine::IDENTITY,

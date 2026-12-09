@@ -74,6 +74,86 @@ pub enum Change {
     Put { entry: Entry, value: Json },
     /// Remove a document-level entry (removing one that is already gone does nothing).
     Remove { entry: Entry },
+    /// An encoded image as binary data, or a manifest in a negotiated lazy welcome. Appended
+    /// to keep earlier variant numbers stable; legacy transports expand it to an Image entry.
+    Image(ImageChange),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ImageChange {
+    pub key: String,
+    pub width: u32,
+    pub height: u32,
+    pub asset: figcraft_assets::AssetRef,
+    pub bytes: Option<figcraft_assets::Blob>,
+    /// A process-local lazy source, never serialized or accepted from a peer.
+    #[serde(skip)]
+    pub source: Option<figcraft_doc::ImageData>,
+}
+
+impl PartialEq for ImageChange {
+    fn eq(&self, other: &Self) -> bool {
+        // A process-local backing handle is not part of the synchronized operation.
+        self.key == other.key && self.width == other.width && self.height == other.height && self.asset == other.asset && self.bytes == other.bytes
+    }
+}
+
+impl ImageChange {
+    /// Turn a process-local lazy source into exact portable bytes at a persistence boundary.
+    pub(crate) fn materialize(&mut self) -> Result<(), Error> {
+        if self.bytes.is_none() {
+            let bytes = self
+                .source
+                .as_ref()
+                .and_then(|source| source.bytes())
+                .map(Ok)
+                .unwrap_or_else(|| figcraft_assets::cache::require(&self.asset))
+                .map_err(Error::Invalid)?;
+            if !self.asset.verify(&bytes) {
+                return Err(Error::Invalid("image source changed before saving".into()));
+            }
+            self.bytes = Some(figcraft_assets::Blob(bytes));
+        }
+        self.source = None;
+        Ok(())
+    }
+
+    pub fn without_bytes(mut self) -> Self {
+        self.bytes = None;
+        self
+    }
+
+    pub fn of(key: &str, image: &figcraft_doc::ImageData) -> Self {
+        Self {
+            key: key.to_string(),
+            width: image.width,
+            height: image.height,
+            asset: image.reference(),
+            bytes: image.as_in_memory().cloned().map(figcraft_assets::Blob),
+            source: Some(image.clone()),
+        }
+    }
+
+    pub fn data(&self) -> Result<figcraft_doc::ImageData, Error> {
+        if !self.asset.valid()
+            || !figcraft_doc::ImageData::is_valid_key(&self.key)
+            || self.asset.len > figcraft_doc::ImageData::MAX_BYTES
+            || self.width > crate::docprops::MAX_IMAGE_SIDE
+            || self.height > crate::docprops::MAX_IMAGE_SIDE
+            || figcraft_doc::ImageData::claims_content_hash(&self.key) && self.key != self.asset.sha256
+        {
+            return Err(Error::Invalid("invalid image manifest".into()));
+        }
+        match &self.bytes {
+            Some(bytes) if self.asset.verify(&bytes.0) => Ok(figcraft_doc::ImageData::new(bytes.0.clone(), self.width, self.height)),
+            Some(_) => Err(Error::Invalid("image checksum or length does not match".into())),
+            None => match &self.source {
+                Some(source) if source.reference().same_content(&self.asset) => Ok(source.clone()),
+                Some(_) => Err(Error::Invalid("local image source does not match its manifest".into())),
+                None => Ok(figcraft_doc::ImageData::remote(self.asset.clone(), self.width, self.height)),
+            },
+        }
+    }
 }
 
 impl Change {
@@ -286,6 +366,7 @@ impl Target {
             Change::Set { id, prop, .. } => Some(Target::Node(*id, *prop)),
             Change::SetDoc { prop, .. } => Some(Target::Doc(*prop)),
             Change::Put { entry, .. } | Change::Remove { entry } => Some(Target::Entry(entry.clone())),
+            Change::Image(image) => Some(Target::Entry(Entry::Image(image.key.clone()))),
             Change::Create { .. } | Change::Delete { .. } => None,
         }
     }
@@ -332,7 +413,7 @@ impl DocProp {
 impl Change {
     /// Whether this puts or removes an image entry.
     pub(crate) fn is_image(&self) -> bool {
-        matches!(self, Change::Put { entry: Entry::Image(_), .. } | Change::Remove { entry: Entry::Image(_) })
+        matches!(self, Change::Image(_) | Change::Put { entry: Entry::Image(_), .. } | Change::Remove { entry: Entry::Image(_) })
     }
 
     /// Whether this only changes comment threads (a thread, their order, or all of them): what a
@@ -341,7 +422,7 @@ impl Change {
         match self {
             Change::Put { entry, .. } | Change::Remove { entry } => entry.list() == Some(Family::Comments),
             Change::SetDoc { prop, .. } => matches!(prop.list(), Some(Ok(Family::Comments) | Err(Family::Comments))),
-            Change::Create { .. } | Change::Set { .. } | Change::Delete { .. } => false,
+            Change::Create { .. } | Change::Set { .. } | Change::Delete { .. } | Change::Image(_) => false,
         }
     }
 

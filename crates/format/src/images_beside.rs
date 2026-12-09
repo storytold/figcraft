@@ -44,9 +44,22 @@ pub struct ImagesBeside {
 /// images keyed by content hash kept out of the archive. A document without such images gets
 /// the plain archive, with no list.
 pub fn save_bytes_images_beside(doc: &Document, versions: &[Version], branches: &[Branch]) -> Result<ImagesBeside, FormatError> {
+    save_mode(doc, versions, branches, false)
+}
+
+/// Private recovery retains remote descriptors while local originals stay beside the copy.
+pub fn save_recovery_bytes_images_beside(doc: &Document, versions: &[Version], branches: &[Branch]) -> Result<ImagesBeside, FormatError> {
+    save_mode(doc, versions, branches, true)
+}
+
+fn save_mode(doc: &Document, versions: &[Version], branches: &[Branch], recovery: bool) -> Result<ImagesBeside, FormatError> {
     let mut kept = BTreeMap::new();
     let mut z = ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    version_store::write_archive(&mut z, doc, None, versions, branches, Some(&mut kept))?;
+    if recovery {
+        version_store::write_recovery_archive_beside(&mut z, doc, versions, branches, &mut kept)?;
+    } else {
+        version_store::write_archive(&mut z, doc, None, versions, branches, Some(&mut kept))?;
+    }
     if !kept.is_empty() {
         let list = serde_json::to_vec(&List { images: kept.keys().cloned().collect() }).map_err(io_err)?;
         version_store::write_deflated_bytes(&mut z, IMAGES_BESIDE, &list)?;

@@ -37,6 +37,8 @@ pub enum SvgError {
     Empty,
     #[error(transparent)]
     Depth(#[from] ExportDepthError),
+    #[error("image resource: {0}")]
+    Asset(String),
 }
 
 /// Device pixels per page unit of embedded renders (blurs, glass, texture).
@@ -76,6 +78,7 @@ struct NodePaint<'a> {
 }
 
 struct W<'a> {
+    asset_error: Option<String>,
     doc: &'a Document,
     /// The exported layers, in z-order (what backdrops see).
     roots: &'a [NodeId],
@@ -276,13 +279,20 @@ impl W<'_> {
             }
             PaintKind::Image(img) => {
                 let data = self.doc.images.get(&img.image)?;
+                let encoded = match data.bytes().ok_or_else(|| "the image original is unavailable".to_string()) {
+                    Ok(bytes) => bytes,
+                    Err(reason) => {
+                        self.asset_error = Some(reason);
+                        return None;
+                    }
+                };
                 let pid = self.id("pattern");
                 let iid = match self.images.get(&img.image) {
                     Some(iid) => iid.clone(),
                     None => {
                         let iid = self.id("image");
                         // Formats SVG viewers don't show (TIFF, BMP) go in as PNG.
-                        let raw = data.bytes()?;
+                        let raw = encoded.clone();
                         let png;
                         let (mime, bytes) = match sniff_mime(&raw) {
                             "application/octet-stream" => {
@@ -520,7 +530,7 @@ impl W<'_> {
             return;
         }
         let Some(n) = self.doc.node(id) else { return };
-        if !n.visible || (n.is_mask && !n.show_mask && self.mask != Some(id)) {
+        if !n.visible || n.opacity <= 0.0 || (n.is_mask && !n.show_mask && self.mask != Some(id)) {
             return;
         }
         // Its drop shadows as the renderer draws them: an unclipped frame's without their spread.
@@ -1328,12 +1338,14 @@ pub fn export_svg(doc: &Document, ids: &[NodeId], opts: &SvgOptions) -> Option<S
 /// SVG is returned; the depth limit is relative to each exported root, not the document's page.
 pub fn try_export_svg(doc: &Document, ids: &[NodeId], opts: &SvgOptions) -> Result<String, SvgError> {
     check_export_depth(doc, ids)?;
+    let _originals = figcraft_render::images::require_for_nodes(doc, ids).map_err(SvgError::Asset)?;
     let bounds: Rect = match opts.bounds {
         Some(b) if [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite()) => b,
         _ => ids.iter().filter_map(|i| figcraft_render::export_bounds(doc, *i)).reduce(|a, b| a.union(b)).ok_or(SvgError::Empty)?,
     };
     let origin = Affine::translate((-bounds.x0, -bounds.y0));
     let mut w = W {
+        asset_error: None,
         doc,
         roots: ids,
         page: origin,
@@ -1350,6 +1362,9 @@ pub fn try_export_svg(doc: &Document, ids: &[NodeId], opts: &SvgOptions) -> Resu
     for id in ids {
         let parent_xf = doc.node(*id).and_then(|n| n.parent).map(|p| doc.world_transform(p)).unwrap_or(Affine::IDENTITY);
         w.node(*id, origin * parent_xf, 0);
+    }
+    if let Some(reason) = w.asset_error {
+        return Err(SvgError::Asset(reason));
     }
     let (bw, bh) = (bounds.width().max(0.0), bounds.height().max(0.0));
     let mut out = SvgWriter::fragment();

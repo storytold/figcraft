@@ -1553,6 +1553,12 @@ pub enum ClientMsg {
     /// Shared branch version history changes (only to a server that sent
     /// [`BranchVersionEvent::Ready`]).
     BranchVersion(Box<BranchVersionReq>),
+    /// A negotiated, room-authorized original-image request.
+    FetchAsset(figcraft_assets::AssetRef),
+    /// Small display-only image, after the native previews handshake.
+    FetchPreview(figcraft_assets::preview::Request),
+    /// Up to eight independent display requests in one rate-limited message.
+    FetchPreviews(Vec<figcraft_assets::preview::Request>),
 }
 
 /// Server → client.
@@ -1638,6 +1644,17 @@ pub enum ServerMsg {
     },
     /// A shared branch history update, sent to clients announcing [`BRANCH_VERSIONS`].
     BranchVersion(Box<BranchVersionEvent>),
+    /// A reply to a negotiated original-image request.
+    Asset {
+        asset: figcraft_assets::AssetRef,
+        bytes: Option<figcraft_assets::Blob>,
+        error: Option<String>,
+    },
+    Preview {
+        request: figcraft_assets::preview::Request,
+        bytes: Option<figcraft_assets::Blob>,
+        error: Option<String>,
+    },
 }
 
 /// (days since 1970-01-01, seconds-of-day, nanos) → (proleptic Gregorian year, the same wall-clock

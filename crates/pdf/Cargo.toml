@@ -22,5 +22,6 @@ thiserror = { workspace = true }
 log = { workspace = true }
 
 [dev-dependencies]
+figcraft-assets.workspace = true
 flate2 = "1"
 figcraft-doc = { workspace = true, features = ["test-support"] }

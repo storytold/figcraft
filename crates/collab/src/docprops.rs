@@ -273,6 +273,9 @@ fn image_for(held: Option<&ImageData>, key: &str, value: &Json) -> Result<ImageD
 
 /// The JSON value an image entry carries: its size and its encoded bytes in base64.
 fn image_json(img: &ImageData) -> Result<Json, Error> {
+    if img.remote_reference().is_some() {
+        return Json::of(&crate::change::ImageChange::of("", img));
+    }
     let bytes = img.bytes().ok_or_else(|| Error::Invalid("image bytes unavailable".into()))?;
     Json::of(&ImageValue { width: img.width, height: img.height, bytes: base64::engine::general_purpose::STANDARD.encode(bytes.as_slice()) })
 }
@@ -341,6 +344,14 @@ pub(crate) fn clamp_design_review_config(config: &mut figcraft_doc::DesignReview
 
 /// [`image_of`] with `max_bytes` for the decoded size.
 pub(crate) fn image_within(key: &str, value: &Json, max_bytes: u64) -> Result<ImageData, Error> {
+    if value.0.get("asset").is_some() {
+        let mut image: crate::change::ImageChange = value.read("image manifest")?;
+        image.key = key.to_string();
+        if image.asset.len > max_bytes {
+            return Err(Error::Invalid("image exceeds its byte budget".into()));
+        }
+        return image.data();
+    }
     if !ImageData::is_valid_key(key) {
         return Err(Error::Invalid(format!("image: {key:?} can't name an image (1–128 letters, digits, - or _)")));
     }
@@ -421,7 +432,14 @@ pub(crate) fn diff(a: &Document, b: &Document, out: &mut Vec<Change>) -> Result<
     COLLECTIONS.diff(a, b, out)?;
     VARIABLES.diff(a, b, out)?;
     diff_map(&a.dev_snapshots, &b.dev_snapshots, |x, y| Arc::ptr_eq(x, y) || x == y, |k| Entry::DevSnapshot(*k), Json::of, out)?;
-    diff_map(&a.images, &b.images, |x, y| x == y, |k| Entry::Image(k.clone()), image_json, out)?;
+    for (key, image) in &b.images {
+        if a.images.get(key) != Some(image) {
+            out.push(Change::Image(crate::change::ImageChange::of(key, image)));
+        }
+    }
+    for key in a.images.keys().filter(|key| !b.images.contains_key(*key)) {
+        out.push(Change::Remove { entry: Entry::Image(key.clone()) });
+    }
     diff_map(&a.votes, &b.votes, |x, y| x == y, |k| Entry::Ballot(k.clone()), Json::of, out)?;
     // A timeline belongs to one page: two people setting up different pages both keep their edit.
     diff_map(&a.timelines, &b.timelines, |x, y| x == y, |k| Entry::Timeline(*k), Json::of, out)
@@ -606,6 +624,8 @@ pub(crate) fn entries(doc: &Document, family: Family) -> Vec<Entry> {
 /// property or entry as it is now, or the entry's removal. List properties revert whole.
 pub(crate) fn current(doc: &Document, change: &Change) -> Result<Option<Change>, Error> {
     match change {
+        Change::Image(image) => Ok(Some(current_image(doc, &image.key))),
+        Change::Put { entry: Entry::Image(key), .. } | Change::Remove { entry: Entry::Image(key) } => Ok(Some(current_image(doc, key))),
         Change::SetDoc { prop, .. } => {
             // An order reverts as the whole list (the entries may have changed too).
             let prop = match prop.list() {
@@ -623,5 +643,12 @@ pub(crate) fn current(doc: &Document, change: &Change) -> Result<Option<Change>,
             Ok(crate::change::Target::Entry(entry.clone()).write(entry_value(doc, entry)?.as_ref()))
         }
         _ => Ok(None),
+    }
+}
+
+fn current_image(doc: &Document, key: &str) -> Change {
+    match doc.images.get(key) {
+        Some(image) => Change::Image(crate::change::ImageChange::of(key, image)),
+        None => Change::Remove { entry: Entry::Image(key.to_string()) },
     }
 }

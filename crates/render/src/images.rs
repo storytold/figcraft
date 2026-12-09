@@ -26,6 +26,78 @@ use tiny_skia::Pixmap;
 
 use crate::image_stats::{self, Step};
 
+/// Changes to downloaded originals invalidate retained canvas frames.
+pub fn generation() -> u64 {
+    figcraft_assets::cache::generation()
+}
+
+/// Cache identity includes the authenticated file scope for deferred data. A paint's arbitrary
+/// image name must never let another document reuse pixels from a private cached image.
+pub fn cache_key(_hash: &str, data: Option<&ImageData>) -> String {
+    match data {
+        Some(image) => match image.remote_reference() {
+            Some(asset) => format!("remote:{}:{}", asset.scope, asset.sha256),
+            None => format!("resident:{}", image.reference().sha256),
+        },
+        None => "missing".into(),
+    }
+}
+
+/// Exports and destructive rasterisation wait for required resources; canvas drawing never
+/// waits for the network. Pattern sources may lie outside the exported subtree.
+pub fn require_for_nodes(doc: &Document, ids: &[NodeId]) -> Result<figcraft_assets::RequiredImages, String> {
+    let mut stack = ids.to_vec();
+    let mut visited = std::collections::BTreeSet::new();
+    let mut images = std::collections::BTreeSet::new();
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let Some(node) = doc.node(id) else { continue };
+        if !node.visible || node.opacity <= 0.0 {
+            continue;
+        }
+        // Boolean children supply geometry only; their own paints are not rendered.
+        if !matches!(node.kind, figcraft_doc::NodeKind::BooleanOp { .. }) {
+            stack.extend(node.children.iter().copied());
+        }
+        let mut paints: Vec<_> = node.strokes.iter().collect();
+        match &node.kind {
+            figcraft_doc::NodeKind::Vector { network }
+                if network.regions.iter().any(|region| region.fills.is_some() || region.paint_space.is_some()) =>
+            {
+                // Match canvas/PDF/SVG: explicit region paints replace the node's fills;
+                // only regions without paints fall back to those node fills.
+                paints.extend(network.regions.iter().flat_map(|region| region.fills.as_deref().unwrap_or(&node.fills)));
+            }
+            _ => paints.extend(&node.fills),
+        }
+        if let figcraft_doc::NodeKind::Text(text) = &node.kind {
+            paints.extend(text.style.fills.iter().flatten());
+            for run in &text.runs {
+                paints.extend(run.style.fills.iter().flatten());
+            }
+        }
+        for paint in paints.into_iter().filter(|paint| paint.visible && paint.opacity > 0.0) {
+            match &paint.kind {
+                PaintKind::Pattern(pattern) => stack.push(NodeId(pattern.source)),
+                PaintKind::Image(image) => {
+                    images.insert(image.image.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+    for key in images {
+        if let Some(image) = doc.images.get(&key)
+            && image.remote_reference().is_some()
+        {
+            image.bytes().ok_or_else(|| format!("image {key}: the original is unavailable"))?;
+        }
+    }
+    Ok(figcraft_assets::required_images())
+}
+
 /// Image, filters, colour profile and the largest side it was decoded at.
 pub(crate) type Key = (String, [i32; 7], ColorProfile, u32);
 
@@ -101,6 +173,13 @@ impl PixmapCache {
         }
     }
 
+    fn clear_downloaded(&mut self) {
+        let keys: Vec<_> = self.map.keys().filter(|key| key.0.starts_with("remote:")).cloned().collect();
+        for key in keys {
+            self.remove(&key);
+        }
+    }
+
     fn remove(&mut self, key: &Key) {
         self.approx.remove(key);
         if let Some((p, _)) = self.map.remove(key) {
@@ -163,6 +242,21 @@ pub(crate) fn forget(hash: &str) {
     for k in keys {
         c.remove(&k);
     }
+}
+
+/// Drop decoded downloaded pixels and animation frames without discarding local images.
+/// In-flight authorized downloads may populate them again after clearing.
+pub fn clear_downloaded() {
+    {
+        let mut c = unadjusted_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        c.pixmaps.clear_downloaded();
+        c.srgb.retain(|key, _| !key.0.starts_with("remote:"));
+    }
+    profile_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|key, _| !key.starts_with("remote:"));
+    cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear_downloaded();
+    padded_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear_downloaded();
+    anim_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|key, _| !key.0.starts_with("remote:"));
+    players().lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|key, _| !key.starts_with("remote:"));
 }
 
 fn cache() -> &'static Mutex<PixmapCache> {
@@ -390,6 +484,7 @@ pub(crate) fn known_opaque(hash: &str) -> Option<(bool, u32, u32)> {
 /// taken for the same file. A content-hash key names its bytes wherever it is used.
 enum Origin {
     Hash,
+    Remote(String, String),
     Store(u64),
     /// Holding the `Weak` keeps the address from being reused while the entry lasts.
     Memory(std::sync::Weak<Vec<u8>>),
@@ -397,6 +492,9 @@ enum Origin {
 
 impl Origin {
     fn of(hash: &str, data: &ImageData) -> Self {
+        if let Some(asset) = data.remote_reference() {
+            return Origin::Remote(asset.scope, asset.sha256);
+        }
         if ImageData::claims_content_hash(hash) {
             return Origin::Hash;
         }
@@ -410,6 +508,7 @@ impl Origin {
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
             (Origin::Hash, Origin::Hash) => true,
+            (Origin::Remote(a, x), Origin::Remote(b, y)) => a == b && x == y,
             (Origin::Store(a), Origin::Store(b)) => a == b,
             (Origin::Memory(a), Origin::Memory(b)) => a.ptr_eq(b),
             _ => false,
@@ -442,6 +541,11 @@ pub fn is_video(hash: &str, data: Option<&ImageData>) -> bool {
     static C: OnceLock<Mutex<HashMap<String, (Origin, bool)>>> = OnceLock::new();
     let c = C.get_or_init(|| Mutex::new(HashMap::new()));
     let Some(data) = data else { return false };
+    let remote = data.remote_reference();
+    let resident = remote.as_ref().map(figcraft_assets::cache::peek);
+    if matches!(resident, Some(None)) {
+        return false;
+    }
     let origin = Origin::of(hash, data);
     if let Some((o, v)) = c.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(hash)
         && o.same(&origin)
@@ -449,9 +553,12 @@ pub fn is_video(hash: &str, data: Option<&ImageData>) -> bool {
         return *v;
     }
     let mut head = Head(Vec::with_capacity(HEAD_BYTES));
-    let read = data.stream_to(&mut head);
+    let read = match resident.as_ref().and_then(Option::as_ref) {
+        Some(bytes) => std::io::Write::write_all(&mut head, bytes).map(|()| true),
+        None => data.stream_to(&mut head),
+    };
     let v = if figcraft_format::video::looks_like_movie(&head.0) {
-        let Some(bytes) = data.bytes() else { return false };
+        let Some(bytes) = resident.as_ref().and_then(Option::as_ref).cloned().or_else(|| data.bytes()) else { return false };
         figcraft_format::video::size(&bytes).is_some()
     } else if head.0.len() == HEAD_BYTES || matches!(read, Ok(true)) {
         false
@@ -471,6 +578,10 @@ pub fn is_video(hash: &str, data: Option<&ImageData>) -> bool {
 /// animate). `true` while its first bytes can't be read. Only those bytes are read.
 pub(crate) fn may_move(hash: &str, data: Option<&ImageData>) -> bool {
     let Some(d) = data else { return true };
+    if let Some(asset) = d.remote_reference() {
+        return figcraft_assets::cache::peek(&asset)
+            .is_some_and(|bytes| bytes.starts_with(b"GIF8") || figcraft_format::video::looks_like_movie(&bytes));
+    }
     if is_video(hash, data) {
         return true;
     }
@@ -488,16 +599,17 @@ fn profile_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
 /// The name of image `hash`'s own colour profile (empty for an unnamed one); `None` when unknown,
 /// and it's taken as sRGB. Cached.
 pub fn profile_name(hash: &str, data: Option<&ImageData>) -> Option<String> {
-    if let Some(n) = profile_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(hash) {
+    let identity = cache_key(hash, data);
+    if let Some(n) = profile_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&identity) {
         return n.clone();
     }
-    let bytes = data?.bytes()?;
+    let bytes = data?.display_bytes()?;
     let name = crate::image_profile::Source::of(&bytes).name;
     let mut c = profile_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if c.len() > 256 {
         c.clear();
     }
-    c.insert(hash.to_string(), name.clone());
+    c.insert(identity, name.clone());
     name
 }
 
@@ -596,7 +708,7 @@ fn get_within(hash: &str, data: Option<&ImageData>, filters: &ImageFilters, prof
 
 /// [`get_within`], made from the copies `from` allows when the cache has one.
 fn get_from(hash: &str, data: Option<&ImageData>, filters: &ImageFilters, profile: ColorProfile, max_side: u32, from: Reuse) -> Option<Arc<Pixmap>> {
-    let key = (hash.to_string(), fkey(filters), profile, max_side);
+    let key = (cache_key(hash, data), fkey(filters), profile, max_side);
     if let Some(p) = cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_for(&key, from) {
         return Some(p);
     }
@@ -621,7 +733,7 @@ fn get_from(hash: &str, data: Option<&ImageData>, filters: &ImageFilters, profil
         cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, p.clone(), MAX_CACHED_BYTES);
         return Some(p);
     }
-    let bytes = data?.bytes()?;
+    let bytes = data?.display_bytes()?;
     let (mut p, srgb) = image_stats::time(Step::Decode, || decode_within(&bytes, profile, MAX_SIDE, MAX_DECODED_BYTES))?;
     image_stats::decoded(hash);
     // Images with their own profile are in `profile` already (sRGB → sRGB is the identity).
@@ -659,7 +771,7 @@ fn unadjusted(hash: &str, data: Option<&ImageData>, profile: ColorProfile) -> Op
     if u64::from(w) * u64::from(h) * 4 > MAX_UNADJUSTED_BYTES {
         return None;
     }
-    let key = (hash.to_string(), fkey(&ImageFilters::default()), profile, MAX_SIDE);
+    let key = (cache_key(hash, data), fkey(&ImageFilters::default()), profile, MAX_SIDE);
     let cached = || {
         let mut c = unadjusted_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let srgb = c.srgb.get(&key).copied()?;
@@ -672,7 +784,7 @@ fn unadjusted(hash: &str, data: Option<&ImageData>, profile: ColorProfile) -> Op
     if let Some(found) = cached() {
         return Some(found);
     }
-    let bytes = d.bytes()?;
+    let bytes = d.display_bytes()?;
     let (p, srgb) = image_stats::time(Step::Decode, || apart(|| decode_within(&bytes, profile, MAX_SIDE, MAX_DECODED_BYTES)))??;
     image_stats::decoded(hash);
     let p = Arc::new(p);
@@ -846,11 +958,15 @@ fn anim_cache() -> &'static Mutex<AnimCache> {
 /// The animated GIF `hash`'s frames for `filters` and `profile`, decoded on first use and cached;
 /// `None` for anything that doesn't move.
 pub fn animation(hash: &str, data: Option<&ImageData>, filters: &ImageFilters, profile: ColorProfile) -> Option<Arc<Animation>> {
-    let key = (hash.to_string(), fkey(filters), profile);
+    let key = (cache_key(hash, data), fkey(filters), profile);
     if let Some(a) = anim_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
         return a.clone();
     }
-    let bytes = data?.bytes()?;
+    let d = data?;
+    let bytes = match d.remote_reference() {
+        Some(asset) => figcraft_assets::cache::peek(&asset)?,
+        None => d.bytes()?,
+    };
     let a = decode_frames(&bytes).map(|frames| {
         let mut end = 0.0;
         let (frames, ends) = frames
@@ -884,15 +1000,16 @@ fn players() -> &'static Mutex<Players> {
 
 /// The player of video `hash`, made on first use; `None` for anything that isn't a video.
 fn player(hash: &str, data: Option<&ImageData>) -> Option<Arc<Mutex<Player>>> {
-    if let Some(p) = players().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(hash) {
+    let identity = cache_key(hash, data);
+    if let Some(p) = players().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&identity) {
         return p.clone();
     }
-    let p = data?.bytes().and_then(Clip::open).and_then(Player::new).map(|p| Arc::new(Mutex::new(p)));
+    let p = data?.display_bytes().and_then(Clip::open).and_then(Player::new).map(|p| Arc::new(Mutex::new(p)));
     let mut c = players().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if c.values().flatten().count() >= MAX_PLAYERS || c.len() > 256 {
         c.clear();
     }
-    c.insert(hash.to_string(), p.clone());
+    c.insert(identity, p.clone());
     p
 }
 
@@ -1213,4 +1330,134 @@ pub fn padded(hash: &str, filters: &ImageFilters, profile: ColorProfile, pm: &Pi
     let out = Arc::new(pad(pm)?);
     padded_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert_for(key, out.clone(), from);
     Some(out)
+}
+
+/// A bounded static PNG proxy in sRGB, kept separate from originals.
+pub fn make_preview(bytes: &[u8], side: u32) -> Result<Vec<u8>, String> {
+    if !(64..=1024).contains(&side) || !side.is_power_of_two() {
+        return Err("invalid preview size".into());
+    }
+    // Animated media keeps the original playback path.
+    if bytes.starts_with(b"GIF8") || figcraft_format::video::looks_like_movie(bytes) {
+        return Err("animated image previews use the original".into());
+    }
+    let (p, _) = decode_within(bytes, ColorProfile::Srgb, MAX_SIDE, 128 << 20).ok_or("image cannot be decoded for a preview")?;
+    let p = shrink(p, side).ok_or("image preview cannot be resized")?;
+    crate::encode_png(&p)
+}
+
+/// A disposable screen-sized level for a remote image. Originals remain authoritative.
+pub fn get_sized(hash: &str, data: Option<&ImageData>, filters: &ImageFilters, profile: ColorProfile, side: u32) -> Option<Arc<Pixmap>> {
+    let data = data?;
+    let side = side.clamp(64, MAX_SIDE).next_power_of_two();
+    let remote = data.remote_reference();
+    // A ready original supersedes its proxy, with adjustments applied before averaging.
+    if side >= data.width.max(data.height)
+        || remote.is_none()
+        || remote.as_ref().is_some_and(|asset| figcraft_assets::cache::peek(asset).is_some())
+        || side > 1024
+    {
+        return get_within(hash, Some(data), filters, profile, side).or_else(|| lower_level(hash, data, filters, profile, side));
+    }
+    let key = (format!("{}:level:{side}", cache_key(hash, Some(data))), fkey(filters), profile, side);
+    if let Some(p) = cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
+        return Some(p);
+    }
+    let request = figcraft_assets::preview::Request { asset: remote?, side: side as u16 };
+    let bytes = match figcraft_assets::preview::resolve(&request) {
+        figcraft_assets::preview::Display::Ready(bytes) => bytes,
+        figcraft_assets::preview::Display::Pending => return lower_level(hash, data, filters, profile, side),
+        figcraft_assets::preview::Display::Unsupported => {
+            return get_within(hash, Some(data), filters, profile, side).or_else(|| lower_level(hash, data, filters, profile, side));
+        }
+    };
+    let (mut p, srgb) = decode_within(&bytes, profile, side.min(MAX_SIDE), MAX_DECODED_BYTES)?;
+    finish(&mut p, filters, if srgb { profile } else { ColorProfile::Srgb });
+    let p = Arc::new(shrink(p, side)?);
+    cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, p.clone(), MAX_CACHED_BYTES);
+    Some(p)
+}
+
+fn lower_level(hash: &str, data: &ImageData, filters: &ImageFilters, profile: ColorProfile, wanted: u32) -> Option<Arc<Pixmap>> {
+    let identity = cache_key(hash, Some(data));
+    let mut c = cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for side in [8192, 4096, 2048, 1024, 512, 256, 128, 64] {
+        if side < wanted
+            && let Some(p) = c.get(&(format!("{identity}:level:{side}"), fkey(filters), profile, side))
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod downloaded_cache_tests {
+    use super::*;
+    #[test]
+    fn review_clearing_downloaded_pixels_keeps_local_images_and_byte_accounting() {
+        let mut cache = PixmapCache::default();
+        let remote = ("remote:test:clear".into(), [0; 7], ColorProfile::default(), 1);
+        let local = ("resident:test:clear".into(), [0; 7], ColorProfile::default(), 1);
+        let pix = Arc::new(Pixmap::new(1, 1).unwrap());
+        cache.insert(remote.clone(), pix.clone(), 100);
+        cache.insert(local.clone(), pix, 100);
+        assert_eq!(cache.bytes(), 8);
+        cache.clear_downloaded();
+        assert_eq!(cache.bytes(), 4);
+        assert!(cache.get(&remote).is_none());
+        assert!(cache.get(&local).is_some());
+    }
+
+    #[test]
+    fn a_resident_original_draws_while_its_preview_is_pending() {
+        let mut p = Pixmap::new(512, 512).unwrap();
+        p.fill(tiny_skia::Color::from_rgba8(201, 37, 113, 255));
+        let png = crate::encode_png(&p).unwrap();
+        let mut asset = figcraft_assets::AssetRef::of(&png);
+        asset.scope = "c3".repeat(32);
+        figcraft_assets::cache::store(&asset, &png).unwrap();
+        // The preview server never answers: every request stays pending.
+        let loader: Arc<figcraft_assets::preview::Loader> = Arc::new(|_| true);
+        figcraft_assets::preview::register(&asset.scope, &loader);
+        let data = ImageData::remote(asset, 512, 512);
+        let shown = get_sized("resident-original-pending-preview", Some(&data), &ImageFilters::default(), ColorProfile::default(), 128).unwrap();
+        assert_eq!((shown.width(), shown.height()), (128, 128));
+        let px = shown.pixel(64, 64).unwrap();
+        assert_eq!((px.red(), px.green(), px.blue()), (201, 37, 113));
+    }
+    #[test]
+    fn a_ready_original_replaces_even_a_completed_filtered_proxy() {
+        let mut pixels = Pixmap::new(512, 512).unwrap();
+        for (i, p) in pixels.data_mut().chunks_exact_mut(4).enumerate() {
+            let v = if i % 2 == 0 { 0 } else { 255 };
+            p.copy_from_slice(&[v, v, v, 255]);
+        }
+        let original = crate::encode_png(&pixels).unwrap();
+        let mut asset = figcraft_assets::AssetRef::of(&original);
+        asset.scope = "c4".repeat(32);
+        let request = figcraft_assets::preview::Request { asset: asset.clone(), side: 128 };
+        figcraft_assets::preview::store(&request, Arc::new(make_preview(&original, 128).unwrap())).unwrap();
+        let data = ImageData::remote(asset.clone(), 512, 512);
+        let filters = ImageFilters { exposure: 0.75, ..Default::default() };
+        let before = get_sized("proxy-to-original", Some(&data), &filters, ColorProfile::Srgb, 128).unwrap();
+        figcraft_assets::cache::store(&asset, &original).unwrap();
+        let after = get_sized("proxy-to-original", Some(&data), &filters, ColorProfile::Srgb, 128).unwrap();
+        let expected = get_within("proxy-to-original", Some(&data), &filters, ColorProfile::Srgb, 128).unwrap();
+        assert_eq!(after.data(), expected.data(), "the ready original must use main's adjustment-before-resampling path");
+        assert_ne!(before.data(), after.data(), "a completed proxy must not mask the ready original");
+    }
+
+    #[test]
+    fn animated_gifs_keep_the_original_instead_of_a_still_proxy() {
+        let mut bytes = Vec::new();
+        {
+            let mut gif = image::codecs::gif::GifEncoder::new(&mut bytes);
+            for color in [[255, 0, 0, 255], [0, 255, 0, 255]] {
+                gif.encode_frame(image::Frame::new(image::RgbaImage::from_pixel(2, 2, image::Rgba(color)))).unwrap();
+            }
+        }
+        assert!(make_preview(&bytes, 128).is_err(), "a still proxy would suppress the original animation");
+    }
 }

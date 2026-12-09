@@ -699,3 +699,85 @@ fn export_display_p3_roundtrips_icc_through_decode() {
         assert!(px.red() >= 250 && px.green() <= 5 && px.blue() <= 5, "{format:?}: {px:?}");
     }
 }
+
+#[test]
+fn review_required_images_skip_hidden_descendants_but_follow_region_patterns() {
+    use figcraft_color::ImageScaleMode;
+    let mut doc = figcraft_doc::Document::new("Synthetic image preflight");
+    let page = doc.first_page().unwrap();
+    let frame = doc.create(page, NodeKind::Frame, "Export", 0.0, 0.0, 30.0, 30.0).unwrap();
+    let source = doc.create(page, NodeKind::Rectangle, "External source", 100.0, 0.0, 10.0, 10.0).unwrap();
+    doc.get_mut(source).unwrap().fills = vec![Paint::image("unavailable", ImageScaleMode::Fill)];
+    let mut asset = figcraft_assets::AssetRef::of(b"missing synthetic region original");
+    asset.scope = figcraft_assets::file_scope("ws://region.example/", "test");
+    doc.images.insert("unavailable".into(), figcraft_doc::ImageData::remote(asset, 2, 2));
+    let hidden = doc.create(frame, NodeKind::Rectangle, "Hidden", 0.0, 0.0, 10.0, 10.0).unwrap();
+    doc.get_mut(hidden).unwrap().fills = doc.node(source).unwrap().fills.clone();
+    doc.get_mut(hidden).unwrap().visible = false;
+    assert!(crate::images::require_for_nodes(&doc, &[frame]).is_ok());
+    doc.get_mut(hidden).unwrap().visible = true;
+    doc.get_mut(hidden).unwrap().opacity = 0.0;
+    assert!(crate::images::require_for_nodes(&doc, &[frame]).is_ok());
+    doc.get_mut(hidden).unwrap().opacity = 1.0;
+    doc.get_mut(hidden).unwrap().fills[0].opacity = 0.0;
+    assert!(crate::images::require_for_nodes(&doc, &[frame]).is_ok());
+    doc.get_mut(hidden).unwrap().fills[0].opacity = 1.0;
+    assert!(crate::images::require_for_nodes(&doc, &[frame]).is_err());
+    doc.get_mut(hidden).unwrap().visible = false;
+    let mut net = VectorNetwork::default();
+    net.regions.push(Region { fills: Some(vec![Paint::pattern(source.0)]), ..Default::default() });
+    let _vector = doc.create(frame, NodeKind::Vector { network: net.into() }, "Region pattern", 0.0, 0.0, 10.0, 10.0).unwrap();
+    assert!(crate::images::require_for_nodes(&doc, &[frame]).err().unwrap().contains("unavailable"));
+}
+
+#[test]
+fn review_final_vector_preflight_uses_effective_region_fills() {
+    use figcraft_color::ImageScaleMode;
+    let mut doc = figcraft_doc::Document::new("Synthetic effective region paints");
+    let page = doc.first_page().unwrap();
+    let asset = figcraft_assets::AssetRef::of(b"missing unused vector fallback");
+    doc.images.insert("unused-fallback".into(), figcraft_doc::ImageData::remote(asset, 1, 1));
+    let mut net = VectorNetwork {
+        vertices: [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)].into_iter().map(|(x, y)| Vertex::new(x, y)).collect(),
+        segments: (0..4).map(|i| Segment::line(i, (i + 1) % 4)).collect(),
+        regions: vec![Region {
+            loops: vec![vec![0, 1, 2, 3]],
+            fills: Some(vec![Paint::solid(Color::from_hex("FF0000").unwrap())]),
+            ..Default::default()
+        }],
+    };
+    let vector = doc.create(page, NodeKind::Vector { network: net.clone().into() }, "Vector", 0.0, 0.0, 10.0, 10.0).unwrap();
+    doc.get_mut(vector).unwrap().fills = vec![Paint::image("unused-fallback", ImageScaleMode::Fill)];
+    assert!(crate::images::require_for_nodes(&doc, &[vector]).is_ok());
+    net.regions[0].fills = None; // No explicit fills: ordinary node rendering needs the fallback.
+    doc.get_mut(vector).unwrap().kind = NodeKind::Vector { network: net.clone().into() };
+    assert!(crate::images::require_for_nodes(&doc, &[vector]).is_err());
+    net.regions[0].paint_space = Some(figcraft_doc::RegionPaintSpace { width: 10.0, height: 10.0, transform: figcraft_geom::Affine::IDENTITY });
+    doc.get_mut(vector).unwrap().kind = NodeKind::Vector { network: net.clone().into() };
+    assert!(crate::images::require_for_nodes(&doc, &[vector]).is_err(), "region paint frames still need fallback fills");
+    net.regions[0].fills = Some(Vec::new());
+    doc.get_mut(vector).unwrap().kind = NodeKind::Vector { network: net.into() };
+    assert!(crate::images::require_for_nodes(&doc, &[vector]).is_ok(), "explicit empty fills also replace the fallback");
+}
+
+#[test]
+fn review_boolean_preflight_ignores_operand_paints_but_requires_result_paints() {
+    let mut doc = figcraft_doc::Document::new("Synthetic boolean resource preflight");
+    let page = doc.first_page().unwrap();
+    let asset = figcraft_assets::AssetRef::of(b"synthetic missing boolean operand image");
+    doc.images.insert("unavailable".into(), figcraft_doc::ImageData::remote(asset, 1, 1));
+    let boolean = doc.create(page, NodeKind::BooleanOp { op: figcraft_doc::BoolOp::Union }, "Result", 0.0, 0.0, 20.0, 20.0).unwrap();
+    doc.get_mut(boolean).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+    let operand = doc.create(boolean, NodeKind::Rectangle, "Operand", 0.0, 0.0, 20.0, 20.0).unwrap();
+    let missing = Paint::image("unavailable", figcraft_color::ImageScaleMode::Fill);
+    doc.get_mut(operand).unwrap().fills = vec![missing.clone()];
+    assert!(crate::images::require_for_nodes(&doc, &[boolean]).is_ok());
+    let pix = render_node(&doc, boolean, 1.0).unwrap();
+    assert_eq!(px(&pix, 10, 10), [0, 0, 0, 255]);
+    assert!(crate::images::require_for_nodes(&doc, &[operand]).is_err());
+    doc.get_mut(boolean).unwrap().fills = vec![missing];
+    assert!(crate::images::require_for_nodes(&doc, &[boolean]).is_err());
+    doc.get_mut(boolean).unwrap().fills.clear();
+    doc.get_mut(boolean).unwrap().kind = NodeKind::Group;
+    assert!(crate::images::require_for_nodes(&doc, &[boolean]).is_err(), "ordinary groups still paint their children");
+}

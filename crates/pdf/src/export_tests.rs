@@ -288,6 +288,28 @@ fn depth_samples() {
 }
 
 #[test]
+fn review_grouped_export_holds_original_scope_when_preflight_evicts_encoded_images() {
+    let mut doc = Document::new("Synthetic cache eviction PDF");
+    let page = doc.first_page().unwrap();
+    let mut groups = Vec::new();
+    for n in 0..2 {
+        let mut bytes = png(2, 2);
+        bytes.resize(34 << 20, n + 41); // Valid PNG with inert trailing bytes; exceeds encoded cache together.
+        let mut asset = figcraft_assets::AssetRef::of(&bytes);
+        asset.scope = figcraft_assets::file_scope("ws://pdf-test.example/", "eviction");
+        figcraft_assets::cache::store(&asset, &bytes).unwrap();
+        let key = format!("grouped-{n}");
+        doc.images.insert(key.clone(), ImageData::remote(asset, 2, 2));
+        let rect = doc.create(page, NodeKind::Rectangle, "Image", f64::from(n) * 20.0, 0.0, 10.0, 10.0).unwrap();
+        doc.get_mut(rect).unwrap().fills = vec![Paint::image(key, ImageScaleMode::Fill)];
+        groups.push(vec![rect]);
+    }
+    let pdf = export_groups(&doc, &groups, &PdfOptions::default()).unwrap();
+    let text = String::from_utf8_lossy(&pdf);
+    assert!(text.matches("/Subtype/Image").count() >= 2, "both pages must contain an image");
+}
+
+#[test]
 fn an_oversized_link_is_dropped_before_it_is_copied_per_line() {
     // One link far past MAX_URL on text that wraps onto many lines: no annotation, and the
     // destination is never copied once per line on the way to being refused.
