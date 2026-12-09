@@ -118,6 +118,14 @@ impl Backend for Store {
         true
     }
 
+    fn wake_at(&self) -> Option<std::time::Instant> {
+        self.unpark_at()
+    }
+
+    fn wake(&mut self) {
+        self.unpark_due();
+    }
+
     fn stop(&mut self, open: Vec<(&str, &mut Server)>) {
         self.write_usage(true);
         self.flush_all();
