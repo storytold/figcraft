@@ -203,6 +203,19 @@ pub(crate) fn take_look(g: &mut Node, source: &Node) {
     g.effects = source.effects.clone();
 }
 
+/// Boolean group `g` took its fills from operand `source` ([`take_look`]), but its paints are laid
+/// out in its own box, which covers every operand: each image fill is cropped to that box so its
+/// pixels stay where `source` showed them on the page (#3423). Call it once the box is fitted.
+pub(crate) fn keep_images_in_place(doc: &mut Document, g: NodeId, source: NodeId) -> Result<()> {
+    let (Some(gn), Some(sn)) = (doc.node(g), doc.node(source)) else { return Ok(()) };
+    if gn.fills != sn.fills || !sn.fills.iter().any(|f| matches!(f.kind, figcraft_color::PaintKind::Image(_))) {
+        return Ok(());
+    }
+    let fills = crate::tools::cropped_image_fills(doc, sn, doc.world_transform(source), doc.world_transform(g), (gn.width, gn.height));
+    doc.get_mut(g)?.fills = fills;
+    Ok(())
+}
+
 /// Wrap the selection in a new container at the topmost selected layer's place. Errors name `cmd`,
 /// the command that asked.
 /// Group `ids` under a group named `name`, in place of the topmost; the group's id.
@@ -247,12 +260,13 @@ fn wrap(s: &mut Session, p: &Value, cmd: &str, w: Wrap) -> Result<Value> {
         _ => Node::new(gid, kind, name, local.width(), local.height()),
     };
     g.transform = Affine::translate((local.x0, local.y0));
-    if let Wrap::Bool(op) = w {
-        // A boolean group looks like its top layer; a subtraction like the bottom one it cuts.
-        let source = if op == BoolOp::Subtract { ids.first() } else { ids.last() };
-        if let Some(first) = source.and_then(|i| doc.node(*i)) {
-            take_look(&mut g, first);
-        }
+    // A boolean group looks like its top layer; a subtraction like the bottom one it cuts.
+    let look = match w {
+        Wrap::Bool(op) => if op == BoolOp::Subtract { ids.first() } else { ids.last() }.copied(),
+        _ => None,
+    };
+    if let Some(first) = look.and_then(|i| doc.node(i)) {
+        take_look(&mut g, first);
     }
     if let Wrap::Frame = w {
         g.clip = true;
@@ -265,6 +279,9 @@ fn wrap(s: &mut Session, p: &Value, cmd: &str, w: Wrap) -> Result<Value> {
     }
     if !matches!(w, Wrap::Frame | Wrap::Section) {
         let _ = doc.fit_to_children(gid);
+    }
+    if let Some(source) = look {
+        keep_images_in_place(doc, gid, source)?;
     }
     s.set_selection(vec![gid]);
     Ok(json!({"id": gid}))

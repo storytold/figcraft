@@ -955,7 +955,7 @@ fn only_shifted(doc: &Document, moving: &[NodeId]) -> bool {
 /// `before`'s fills (from the snapshot `doc`) with each image cropped to the box `dragged` (the
 /// layer's new transform, `nw` × `nh`), its pixels left where they were on the page (`world`:
 /// the layer's transform before the drag).
-fn cropped_image_fills(
+pub(crate) fn cropped_image_fills(
     doc: &Document,
     before: &figcraft_doc::Node,
     world: Affine,

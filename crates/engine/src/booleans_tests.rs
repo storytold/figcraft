@@ -213,3 +213,53 @@ fn boolean_commands_survive_junk() {
         assert!(s.execute("node.set", &json!({"id": b, "props": {"operandOperation": v}})).is_err(), "{v}");
     }
 }
+
+/// A 200 × 100 image layer at the origin, its colour changing along both axes.
+fn image_layer(s: &mut Session) -> NodeId {
+    use base64::Engine as _;
+    let image = image::RgbaImage::from_fn(200, 100, |x, y| image::Rgba([x as u8, (y * 2) as u8, 120, 255]));
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes.into_inner());
+    id_of(&ex(s, "file.import", json!({"data": data, "name": "photo.png", "x": 0, "y": 0}))["id"]).unwrap()
+}
+
+/// The colour drawn at each page point of `points` when `ids` alone are drawn.
+fn colours_at(s: &Session, ids: &[NodeId], points: &[(f64, f64)]) -> Vec<[u8; 4]> {
+    let area = figcraft_geom::Rect::new(0.0, 0.0, 300.0, 150.0);
+    let pix = figcraft_render::render_area(s.doc().unwrap(), ids, area, 1.0).unwrap();
+    points.iter().map(|(x, y)| pix.pixel(*x as u32, *y as u32).map_or([0; 4], |c| [c.red(), c.green(), c.blue(), c.alpha()])).collect()
+}
+
+/// #3423: a boolean group that takes an image layer's look keeps the picture where it was on the
+/// page, though its box grows to cover a shape reaching past the image: subtracting a shape from
+/// the image (also as a cut of each layer) and intersecting the image above a shape.
+#[test]
+fn boolean_groups_keep_an_image_where_it_was() {
+    // (command, image on top of the shape, page points inside the result)
+    let cases = [
+        ("bool.subtract", false, [(20.0, 20.0), (100.0, 50.0), (60.0, 80.0)]),
+        ("bool.intersect", true, [(165.0, 50.0), (185.0, 40.0), (190.0, 60.0)]),
+        ("bool.subtractEach", false, [(20.0, 20.0), (100.0, 50.0), (60.0, 80.0)]),
+    ];
+    for (cmd, image_on_top, points) in cases {
+        let mut s = Session::new();
+        let shape = |s: &mut Session| id_of(&ex(s, "shape.ellipse", json!({"x": 150, "y": 20, "width": 100, "height": 60}))["id"]).unwrap();
+        let (image, ellipse) = if image_on_top {
+            let e = shape(&mut s);
+            (image_layer(&mut s), e)
+        } else {
+            let i = image_layer(&mut s);
+            (i, shape(&mut s))
+        };
+        let before = colours_at(&s, &[image], &points);
+        assert!(before.iter().all(|c| c[3] == 255), "{cmd}: the points are on the picture: {before:?}");
+        let out = ex(&mut s, cmd, json!({"ids": [image, ellipse]}));
+        let g = id_of(&out["id"]).or_else(|| id_of(&out["ids"][0])).unwrap();
+        let after = colours_at(&s, &[g], &points);
+        for ((p, b), a) in points.iter().zip(&before).zip(&after) {
+            let close = b.iter().zip(a).all(|(b, a)| b.abs_diff(*a) <= 3);
+            assert!(close, "{cmd}: at {p:?} the result shows the picture as it was: {b:?} became {a:?}");
+        }
+    }
+}

@@ -27,6 +27,7 @@ mod keys;
 mod pen;
 mod pointer;
 
+pub(crate) use drag::cropped_image_fills;
 pub(crate) use handles::DRAG_SLOP_PX;
 #[cfg(test)]
 pub(crate) use handles::scale_factor;
