@@ -14,10 +14,11 @@
 use std::cmp::Ordering;
 
 pub use figcraft_collab::message::PluginEntry;
-use figcraft_collab::message::{NO_PLUGIN_HOSTS, PluginReply, PluginReq};
+use figcraft_collab::message::{NO_PLUGIN_HOSTS, NO_PLUGIN_SIGNATURES, PluginReply, PluginReq};
 pub use figcraft_plugin::bundle;
 pub use figcraft_plugin::bundle::newer as newer_version;
 use figcraft_plugin::bundle::{Asset, Bundle, MAX_ASSETS, check_asset_name, compare_versions, newer, sha256_hex};
+pub use figcraft_plugin::signing;
 use serde_json::{Value, json};
 
 use crate::cmd::CommandSpec;
@@ -32,6 +33,9 @@ pub const NO_DIRECTORY: &str = "plugin directories on a server need the desktop 
 /// an older server, whose entries can't carry the hosts it reads from the web (see
 /// `figcraft_collab::message::PLUGIN_HOSTS`).
 const NO_NETWORK: &str = "it asks for network access, which a plugin directory can't show yet: import it from its manifest instead";
+/// Why a signed plugin isn't published to a directory on an older server, which would list it
+/// unsigned (see `figcraft_collab::message::PLUGIN_SIGNATURES`).
+const NO_SIGNATURES: &str = "this server's plugin directory can't keep publisher signatures yet: update figcraft-server, or publish it unsigned";
 /// Why a plugin that asks for team libraries isn't published to or installed from a directory.
 // shortcut: an entry can't carry the team libraries, so the install confirmation couldn't show
 // them; allow such plugins once directory entries carry them, as they carry hosts.
@@ -60,6 +64,46 @@ pub struct Update {
     /// The newer version asks for other permissions than the installed one (or may: see
     /// [`permissions_change`]), so updating it needs the user's confirmation again.
     pub permissions_changed: bool,
+    /// Why it can't be installed over the installed version ([`publisher_change`]): it is signed
+    /// by another publisher key, or unsigned where the installed version is signed.
+    pub refused: Option<String>,
+}
+
+/// Why a version from publisher key `offered` (hex; `None`: unsigned) can't replace an installed
+/// version signed by `installed`, if it can't: an update must come from the same key. A plugin
+/// installed unsigned takes any.
+pub fn publisher_change(installed: Option<&str>, offered: Option<&str>) -> Option<String> {
+    use figcraft_plugin::signing::{fingerprint, same_key};
+    let have = installed?;
+    match offered {
+        Some(key) if same_key(have, key) => None,
+        Some(key) => Some(format!(
+            "it is signed by another publisher key ({}) than the installed version ({}); remove the plugin first if you trust the new publisher",
+            fingerprint(key),
+            fingerprint(have)
+        )),
+        None => Some(format!(
+            "it isn't signed, but the installed version is signed by publisher key {}; remove the plugin first if you trust it unsigned",
+            fingerprint(have)
+        )),
+    }
+}
+
+/// The publisher key directory entry `e` lists (hex), or `None` when it is unsigned.
+pub fn entry_publisher(e: &PluginEntry) -> Option<&str> {
+    Some(e.publisher.as_str()).filter(|k| !k.trim().is_empty())
+}
+
+/// The publisher key installed plugin `id` was signed with, if it is installed signed.
+fn installed_publisher<'a>(s: &'a Session, id: &str) -> Option<&'a str> {
+    s.prefs.plugins.iter().find(|p| p.manifest.id == id).and_then(|p| p.publisher.as_deref())
+}
+
+/// Why directory entry `e` can't replace the installed version of its plugin, if it can't
+/// ([`publisher_change`]; `None` too when the plugin isn't installed).
+pub fn install_refusal(s: &Session, e: &PluginEntry) -> Option<String> {
+    installed_version(s, &e.id)?;
+    publisher_change(installed_publisher(s, &e.id), entry_publisher(e))
 }
 
 /// Whether the permissions directory entry `e` shows (and the install confirmation lists) differ
@@ -121,6 +165,8 @@ fn describe(s: &Session, e: &PluginEntry) -> Value {
     let have = installed_version(s, &e.id);
     v["installed"] = json!(have);
     v["update"] = json!(have.is_some_and(|h| newer(&e.version, h)));
+    v["fingerprint"] = json!(entry_publisher(e).map(figcraft_plugin::signing::fingerprint));
+    v["refused"] = json!(install_refusal(s, e));
     v
 }
 
@@ -158,7 +204,12 @@ fn updates(s: &mut Session, _: &Value) -> Result<Value> {
             Ok(PluginReply::List(entries)) => {
                 for p in s.prefs.plugins.iter().filter(|p| p.source.as_ref() == Some(server)) {
                     if let Some(e) = entries.iter().find(|e| e.id == p.manifest.id && newer(&e.version, &p.manifest.version)) {
-                        found.push(Update { server: server.clone(), entry: e.clone(), permissions_changed: permissions_change(&p.manifest, e) });
+                        found.push(Update {
+                            server: server.clone(),
+                            entry: e.clone(),
+                            permissions_changed: permissions_change(&p.manifest, e),
+                            refused: publisher_change(p.publisher.as_deref(), entry_publisher(e)),
+                        });
                     }
                 }
                 continue;
@@ -181,6 +232,8 @@ fn updates(s: &mut Session, _: &Value) -> Result<Value> {
                 "server": u.server,
                 "hosts": u.entry.hosts,
                 "permissionsChanged": u.permissions_changed,
+                "fingerprint": entry_publisher(&u.entry).map(figcraft_plugin::signing::fingerprint),
+                "refused": u.refused,
             })
         })
         .collect();
@@ -231,6 +284,23 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if string(p, "sha256").is_some_and(|want| !want.trim().eq_ignore_ascii_case(&sha)) {
         return Err(fail("the download isn't the version that was shown (its SHA-256 differs)"));
+    }
+    // The publisher's signature, when the entry carries one: by the key it lists, over this
+    // download's SHA-256. One that doesn't verify, or half of one, is refused.
+    let publisher = match (entry_publisher(&entry), entry.signature.trim().is_empty()) {
+        (None, true) => None,
+        (Some(key), false) => {
+            signing::verify(key, &sha, &entry.signature).map_err(|e| fail(&e))?;
+            Some(key.trim().to_ascii_lowercase())
+        }
+        _ => return Err(fail("its publisher signature is incomplete")),
+    };
+    // The publisher key the confirmation showed (empty: it showed the plugin as unsigned).
+    if string(p, "publisher").is_some_and(|shown| !signing::same_key(&shown, publisher.as_deref().unwrap_or_default())) {
+        return Err(fail("it isn't signed by the publisher key that was shown: review it and install it again"));
+    }
+    if let Some(why) = publisher_change(installed_publisher(s, &id), publisher.as_deref()) {
+        return Err(fail(&why));
     }
     let bundle = Bundle::decode(&bytes, MAX_BUNDLE).map_err(|e| fail(&e))?;
     let mut manifest = bundle.check().map_err(|e| fail(&e))?;
@@ -299,8 +369,9 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
         "sha256": sha,
         "path": path,
         "source": source,
+        "publisher": publisher.as_deref().map(signing::fingerprint),
     });
-    let replaced = register(s, InstalledPlugin { manifest, path, source: Some(source) }, bundle.wasm);
+    let replaced = register(s, InstalledPlugin { manifest, path, source: Some(source), publisher }, bundle.wasm);
     let mut out = out;
     out["replaced"] = json!(replaced);
     Ok(out)
@@ -442,18 +513,53 @@ fn publish(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, NO_TEAM_LIBRARIES));
     }
     let network = permissions.network.is_some();
+    let key = string(p, "signKey").map(|path| sign_key(cmd, &path)).transpose()?;
+    // The secret key must never travel with the plugin (a key file kept in its assets folder, under
+    // any name): everyone who downloads it could then sign as the publisher.
+    if let Some(key) = &key
+        && let Some(a) = bundle.assets.iter().find(|a| key.secret_in(&a.data))
+    {
+        return Err(bad(
+            cmd,
+            format!("{ASSETS}/{} holds the publisher key used to sign it: keep the key outside the plugin's folder and publish again", a.name),
+        ));
+    }
     let bytes = bundle.encode();
     if bytes.len() > MAX_BUNDLE {
         return Err(bad(cmd, format!("the plugin is larger than {} MiB", MAX_BUNDLE >> 20)));
     }
-    // A plugin that reads from the web goes only to a directory that lists its hosts.
-    let req = if network { PluginReq::PublishWithHosts { bundle: bytes } } else { PluginReq::Publish { bundle: bytes } };
+    // A signed plugin goes only to a directory that keeps its signature (and lists hosts), one that
+    // reads from the web only to a directory that lists its hosts.
+    let req = match &key {
+        Some(key) => {
+            let signature = key.sign(&sha256_hex(&bytes));
+            PluginReq::PublishSigned { bundle: bytes, publisher: key.public_hex(), signature }
+        }
+        None if network => PluginReq::PublishWithHosts { bundle: bytes },
+        None => PluginReq::Publish { bundle: bytes },
+    };
     let reply = match request(s, &server, req) {
         Err(EngineError::Other(why)) if why == NO_PLUGIN_HOSTS => return Err(bad(cmd, NO_NETWORK)),
+        Err(EngineError::Other(why)) if why == NO_PLUGIN_SIGNATURES => return Err(bad(cmd, NO_SIGNATURES)),
         other => other?,
     };
     let PluginReply::Published(entry) = reply else { return Err(unexpected(cmd)) };
-    Ok(json!({"published": entry, "server": address(&server)}))
+    let fingerprint = entry_publisher(&entry).map(signing::fingerprint);
+    Ok(json!({"published": entry, "fingerprint": fingerprint, "server": address(&server)}))
+}
+
+/// The publisher key in the key file at `path` (`figcraft-cli plugin keygen` makes one).
+#[cfg(not(target_arch = "wasm32"))]
+fn sign_key(cmd: &str, path: &str) -> Result<signing::PublisherKey> {
+    let file = std::path::PathBuf::from(crate::library::absolute_path(path.trim()));
+    let text = crate::plugins::read_file(&file, signing::MAX_KEY_FILE)?;
+    let text = String::from_utf8(text).map_err(|_| bad(cmd, "that isn't a FigCraft publisher key file"))?;
+    signing::PublisherKey::from_file(&text).map_err(|e| bad(cmd, e))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn sign_key(cmd: &str, _path: &str) -> Result<signing::PublisherKey> {
+    Err(bad(cmd, "there are no files in the browser: sign plugins with figcraft-cli"))
 }
 
 fn unpublish(s: &mut Session, p: &Value) -> Result<Value> {
@@ -471,28 +577,28 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "plugin.directory.list",
             "Browse plugin directory",
-            "{server? (ws://host:port/; default: the one browsed last), query?} → {server, plugins: [{id, name, version, description, author, api, access, commands, widget, bytes, sha256, published, versions, hosts (it reads from the web), installed, update}]}",
+            "{server? (ws://host:port/; default: the one browsed last), query?} → {server, plugins: [{id, name, version, description, author, api, access, commands, widget, bytes, sha256, published, versions, hosts (it reads from the web), publisher, signature (hex; empty when unsigned), fingerprint (the publisher key's; null when unsigned), installed, update, refused (why it can't replace the installed version: another publisher key)}]}",
             false,
             list
         ),
         spec!(
             "plugin.directory.install",
             "Install plugin from directory",
-            "{id, version? (default: the latest), confirm: true (required: installing runs the plugin's code), server?, sha256? (the one shown), hosts (required when it reads from the web: the hosts shown, which approves them; refused if it reads from others), samePermissions? (true: update only if its permissions stay as installed)} downloads, checks the SHA-256 and installs or updates it → {installed, name, version, permissions, sha256, path, source, replaced}",
+            "{id, version? (default: the latest), confirm: true (required: installing runs the plugin's code), server?, sha256? (the one shown), hosts (required when it reads from the web: the hosts shown, which approves them; refused if it reads from others), samePermissions? (true: update only if its permissions stay as installed), publisher? (the publisher key shown; empty: shown as unsigned)} downloads, checks the SHA-256 and the publisher signature and installs or updates it (refused when the installed version is signed by another key, or the update is unsigned) → {installed, name, version, permissions, sha256, path, source, publisher (fingerprint; null when unsigned), replaced}",
             false,
             install
         ),
         spec!(
             "plugin.directory.updates",
             "Check for plugin updates",
-            "{} looks for newer versions of the installed plugins in the directories they came from → {checked: [servers], failed: [{server, reason}], updates: [{id, name, installed, version, server, hosts, permissionsChanged}]}",
+            "{} looks for newer versions of the installed plugins in the directories they came from → {checked: [servers], failed: [{server, reason}], updates: [{id, name, installed, version, server, hosts, permissionsChanged, fingerprint, refused (why it can't be installed: another publisher key, or unsigned)}]}",
             false,
             updates
         ),
         spec!(
             "plugin.directory.publish",
             "Publish plugin to directory",
-            "{path (a plugin folder or its figcraft-plugin.json) | plugin (an installed plugin's id), server (ws://host:port/?key=…)} → {published: entry, server}",
+            "{path (a plugin folder or its figcraft-plugin.json) | plugin (an installed plugin's id), server (ws://host:port/?key=…), signKey? (a publisher key file from figcraft-cli plugin keygen: signs the bundle)} → {published: entry, fingerprint (null when unsigned), server}",
             false,
             publish
         ),

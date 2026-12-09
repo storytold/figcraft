@@ -35,6 +35,8 @@ pub(crate) struct Exchange {
     asked: bool,
     /// The server's plugin directory lists the hosts plugins read from the web.
     plugin_hosts: bool,
+    /// …and keeps publisher signatures.
+    plugin_signatures: bool,
 }
 
 /// What an exchange got: the server's hosting (opened without the key) and the answers to the
@@ -97,7 +99,7 @@ impl Exchange {
     }
 
     fn opened(server: Endpoint, open: ClientMsg, requests: VecDeque<ClientMsg>) -> Self {
-        Self { server, open, requests, answers: Answers::default(), ready: false, asked: false, plugin_hosts: false }
+        Self { server, open, requests, answers: Answers::default(), ready: false, asked: false, plugin_hosts: false, plugin_signatures: false }
     }
 
     /// The connection's first message.
@@ -152,6 +154,7 @@ impl Exchange {
             ServerMsg::Plugins(r) if !self.ready => match *r {
                 PluginReply::Ready { .. } => self.ready = true,
                 PluginReply::ReadyWithHosts { .. } => (self.ready, self.plugin_hosts) = (true, true),
+                PluginReply::ReadySigned { .. } => (self.ready, self.plugin_hosts, self.plugin_signatures) = (true, true, true),
                 other => return Err(format!("the server answered {other:?} instead of opening its plugin directory")),
             },
             _ => return Err("the server sent something other than an answer".into()),
@@ -161,6 +164,11 @@ impl Exchange {
         // A plugin that reads from the web isn't published where its hosts couldn't be shown.
         if matches!(next, Some(ClientMsg::Plugins(PluginReq::PublishWithHosts { .. }))) && !self.plugin_hosts {
             self.answers.plugins = Some(PluginReply::Failed { reason: message::NO_PLUGIN_HOSTS.into() });
+            next = None;
+        }
+        // Nor is a signed plugin where its signature couldn't be kept (it would be listed unsigned).
+        if matches!(next, Some(ClientMsg::Plugins(PluginReq::PublishSigned { .. }))) && !self.plugin_signatures {
+            self.answers.plugins = Some(PluginReply::Failed { reason: message::NO_PLUGIN_SIGNATURES.into() });
             next = None;
         }
         self.asked = next.is_some();

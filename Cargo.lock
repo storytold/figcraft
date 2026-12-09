@@ -2918,11 +2918,14 @@ dependencies = [
  "figcraft-engine",
  "figcraft-format",
  "figcraft-mcp",
+ "figcraft-plugin",
  "figcraft-render",
  "figcraft-svg",
  "figcraft-text",
+ "getrandom 0.4.3",
  "serde_json",
  "thiserror 2.0.21",
+ "wat",
 ]
 
 [[package]]
@@ -3132,6 +3135,7 @@ dependencies = [
 name = "figcraft-plugin"
 version = "0.20.0"
 dependencies = [
+ "ed25519-dalek",
  "figcraft-color",
  "serde",
  "serde_json",

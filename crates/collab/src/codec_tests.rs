@@ -7,7 +7,7 @@ use crate::message::{
     Accepted, Access, Admin, AdminReply, CatchUp, ClientMsg, Detached, EditingText, FileDetached, FileInfo, FileRow, FileUsage, Hello, HostInfo,
     LibraryReply, LibraryReq, LinkInfo, Manage, NewLink, OpenHosting, OpenLibrary, OpenPlugins, PROTOCOL, Peer, PluginEntry, PluginReply, PluginReq,
     Presence, Processed, ReportInfo, Resume, ServerMsg, Signal, Usage, WIRE_VERSION, WeekActions, client_version, decode, decode_json, encode,
-    encode_json, reads_plugin_hosts,
+    encode_json, reads_plugin_hosts, reads_plugin_signatures,
 };
 use crate::sim::Rng;
 use crate::{Error, Replica, diff};
@@ -28,16 +28,47 @@ fn plugin_entries_carry_their_hosts_only_in_the_newer_answers() {
     assert_eq!(back(old(&PluginReply::Published(entry.clone()))), PluginReply::Published(without.clone()));
     // A server answers each client in the form it reads; a client reads both the same way.
     let list = PluginReply::List(vec![entry.clone()]);
-    assert_eq!(list.clone().for_client(true), PluginReply::ListWithHosts(vec![entry.clone()]));
-    assert_eq!(list.clone().for_client(false), list);
-    assert_eq!(PluginReply::Ready { publisher: true }.for_client(true), PluginReply::ReadyWithHosts { publisher: true });
-    assert_eq!(PluginReply::Ready { publisher: true }.for_client(false), PluginReply::Ready { publisher: true });
-    assert_eq!(back(old(&list.clone().for_client(true))).plain(), list);
+    assert_eq!(list.clone().for_client(true, false), PluginReply::ListWithHosts(vec![entry.clone()]));
+    assert_eq!(list.clone().for_client(false, false), list);
+    assert_eq!(PluginReply::Ready { publisher: true }.for_client(true, false), PluginReply::ReadyWithHosts { publisher: true });
+    assert_eq!(PluginReply::Ready { publisher: true }.for_client(false, false), PluginReply::Ready { publisher: true });
+    assert_eq!(back(old(&list.clone().for_client(true, false))).plain(), list);
     assert_eq!(
-        back(old(&PluginReply::Bundle { entry: entry.clone(), bundle: vec![1] }.for_client(true))).plain(),
+        back(old(&PluginReply::Bundle { entry: entry.clone(), bundle: vec![1] }.for_client(true, false))).plain(),
         PluginReply::Bundle { entry, bundle: vec![1] }
     );
     assert!(reads_plugin_hosts(&client_version()) && !reads_plugin_hosts("0.19.0"));
+}
+
+/// Publisher signatures travel only in the `…Signed` answers, to clients that read them; the
+/// older answers encode an entry exactly as before, so older clients see an unsigned plugin.
+#[test]
+fn plugin_entries_carry_their_signature_only_to_clients_that_read_it() {
+    let entry = PluginEntry {
+        id: "org.example.signed".into(),
+        version: "1.0.0".into(),
+        hosts: vec!["api.example.org".into()],
+        publisher: "ab".repeat(32),
+        signature: "cd".repeat(64),
+        ..PluginEntry::default()
+    };
+    let unsigned = PluginEntry { publisher: String::new(), signature: String::new(), ..entry.clone() };
+    let wire = |r: PluginReply| encode(&ServerMsg::Plugins(Box::new(r))).unwrap();
+    let back = |bytes: Vec<u8>| match decode::<ServerMsg>(&bytes, 1 << 20).unwrap() {
+        ServerMsg::Plugins(r) => r.plain(),
+        other => panic!("{other:?}"),
+    };
+    let list = PluginReply::List(vec![entry.clone()]);
+    // A client that reads hosts but not signatures gets the bytes a server before signatures sent.
+    assert_eq!(wire(list.clone().for_client(true, false)), wire(PluginReply::List(vec![unsigned.clone()]).for_client(true, false)));
+    assert_eq!(back(wire(list.clone().for_client(true, false))), PluginReply::List(vec![unsigned]));
+    assert_eq!(back(wire(list.clone().for_client(true, true))), list);
+    assert_eq!(back(wire(PluginReply::Published(entry.clone()).for_client(false, true))), PluginReply::Published(entry.clone()));
+    assert_eq!(PluginReply::Ready { publisher: false }.for_client(true, true), PluginReply::ReadySigned { publisher: false });
+    // Whatever form it is in, a reply is put in the client's.
+    assert_eq!(PluginReply::ListSigned(vec![entry.clone()]).for_client(true, false), PluginReply::ListWithHosts(vec![entry.clone()]));
+    assert_eq!(PluginReply::ReadySigned { publisher: true }.for_client(false, false), PluginReply::Ready { publisher: true });
+    assert!(reads_plugin_signatures(&client_version()) && !reads_plugin_signatures("0.20.0 plugin-hosts"));
 }
 
 #[test]
@@ -149,6 +180,7 @@ fn samples() -> (Vec<ClientMsg>, Vec<ServerMsg>) {
         ClientMsg::Plugins(PluginReq::Publish { bundle: vec![b'F', b'C'] }),
         ClientMsg::Plugins(PluginReq::Unpublish { id: "org.example.p".into(), version: None }),
         ClientMsg::Plugins(PluginReq::PublishWithHosts { bundle: vec![b'F', b'C'] }),
+        ClientMsg::Plugins(PluginReq::PublishSigned { bundle: vec![b'F', b'C'], publisher: "ab".into(), signature: "cd".into() }),
         ClientMsg::OpenHosting(OpenHosting { protocol: PROTOCOL, client_version: "0.3.2 hosting".into(), file: "f".into(), owner: "o".into() }),
         ClientMsg::Admin(Admin::Rename { file: "f".into(), name: "Café 2".into() }),
         ClientMsg::Admin(Admin::Listing),
@@ -242,7 +274,11 @@ fn samples() -> (Vec<ClientMsg>, Vec<ServerMsg>) {
             entry: PluginEntry { hosts: vec!["a.example".into()], ..entry.clone() },
             bundle: vec![3],
         })),
-        ServerMsg::Plugins(Box::new(PluginReply::PublishedWithHosts(PluginEntry { hosts: vec!["a.example".into()], ..entry }))),
+        ServerMsg::Plugins(Box::new(PluginReply::PublishedWithHosts(PluginEntry { hosts: vec!["a.example".into()], ..entry.clone() }))),
+        ServerMsg::Plugins(Box::new(PluginReply::ReadySigned { publisher: true })),
+        ServerMsg::Plugins(Box::new(PluginReply::ListSigned(vec![PluginEntry { publisher: "ab".into(), signature: "cd".into(), ..entry.clone() }]))),
+        ServerMsg::Plugins(Box::new(PluginReply::BundleSigned { entry: PluginEntry { publisher: "ab".into(), ..entry.clone() }, bundle: vec![4] })),
+        ServerMsg::Plugins(Box::new(PluginReply::PublishedSigned(PluginEntry { signature: "cd".into(), ..entry }))),
         ServerMsg::Plugins(Box::new(PluginReply::Removed(vec!["1.0.0".into()]))),
         ServerMsg::Plugins(Box::new(PluginReply::Failed { reason: "no".into() })),
         ServerMsg::Admin(Box::new(AdminReply::Hosted {

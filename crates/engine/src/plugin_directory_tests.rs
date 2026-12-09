@@ -7,8 +7,9 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use figcraft_collab::message::{ClientMsg, NO_PLUGIN_HOSTS, PluginEntry, PluginReply, PluginReq};
+use figcraft_collab::message::{ClientMsg, NO_PLUGIN_HOSTS, NO_PLUGIN_SIGNATURES, PluginEntry, PluginReply, PluginReq};
 use figcraft_plugin::bundle::{Asset, Bundle, sha256_hex};
+use figcraft_plugin::signing::{self, PublisherKey, fingerprint};
 use serde_json::{Value, json};
 
 use crate::live::{Event, HostOptions, LiveLink, Presence, SessionInfo};
@@ -62,11 +63,19 @@ impl LiveLink for Link {
                 }
             }
             PluginReq::PublishWithHosts { .. } if d.old => PluginReply::Failed { reason: NO_PLUGIN_HOSTS.into() },
+            PluginReq::PublishSigned { .. } if d.old => PluginReply::Failed { reason: NO_PLUGIN_SIGNATURES.into() },
             PluginReq::Publish { bundle } | PluginReq::PublishWithHosts { bundle } => {
                 let b = Bundle::decode(&bundle, usize::MAX).map_err(|e| e.to_string())?;
                 let m = b.check()?;
                 let mut e = entry(&m.id, &m.version, &bundle);
                 e.hosts = m.permissions.network.map(|n| n.allowed_domains).unwrap_or_default();
+                d.plugins.push((e.clone(), bundle));
+                PluginReply::Published(e)
+            }
+            PluginReq::PublishSigned { bundle, publisher, signature } => {
+                let m = Bundle::decode(&bundle, usize::MAX)?.check()?;
+                signing::verify(&publisher, &sha256_hex(&bundle), &signature)?;
+                let e = PluginEntry { publisher, signature, ..entry(&m.id, &m.version, &bundle) };
                 d.plugins.push((e.clone(), bundle));
                 PluginReply::Published(e)
             }
@@ -476,4 +485,156 @@ fn an_older_directory_neither_publishes_nor_installs_a_plugin_that_reads_the_web
     assert!(matches!(d.lock().unwrap().requests.last(), Some((_, PluginReq::Publish { .. }))));
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&plain);
+}
+
+const SERVER: &str = "ws://127.0.0.1:9/";
+
+/// Offer version `version` of plugin `id`, signed by `key`.
+fn offer_signed(d: &Arc<Mutex<Dir>>, id: &str, version: &str, key: &PublisherKey) {
+    let b = bundle(id, version);
+    let e = PluginEntry { publisher: key.public_hex(), signature: key.sign(&sha256_hex(&b)), ..entry(id, version, &b) };
+    d.lock().unwrap().plugins.push((e, b));
+}
+
+/// Take every version but `keep` off the directory.
+fn only(d: &Arc<Mutex<Dir>>, keep: &str) {
+    d.lock().unwrap().plugins.retain(|(e, _)| e.version == keep);
+}
+
+fn install(s: &mut Session, version: &str, more: Value) -> Result<Value, EngineError> {
+    let mut p = json!({"id": ID, "version": version, "server": SERVER, "confirm": true});
+    p.as_object_mut().unwrap().extend(more.as_object().cloned().unwrap_or_default());
+    s.execute("plugin.directory.install", &p)
+}
+
+#[test]
+fn a_signed_plugin_installs_only_when_its_signature_verifies() {
+    let (mut s, d) = session();
+    let (ada, eve) = (PublisherKey::from_seed([1; 32]), PublisherKey::from_seed([2; 32]));
+    // Signed by another key than the one listed.
+    let b = bundle(ID, "1.0.0");
+    let forged = PluginEntry { publisher: ada.public_hex(), signature: eve.sign(&sha256_hex(&b)), ..entry(ID, "1.0.0", &b) };
+    d.lock().unwrap().plugins.push((forged, b.clone()));
+    let e = install(&mut s, "1.0.0", json!({})).unwrap_err().to_string();
+    assert!(e.contains("signature doesn't verify"), "{e}");
+    // A bundle changed after it was signed, listed with the changed bundle's SHA-256.
+    let tampered =
+        Bundle { manifest: manifest(ID, "1.0.0"), wasm: wasm(), assets: vec![Asset { name: "LICENSE".into(), data: b"GPL".to_vec() }] }.encode();
+    let e2 = PluginEntry { publisher: ada.public_hex(), signature: ada.sign(&sha256_hex(&b)), ..entry(ID, "1.0.0", &tampered) };
+    d.lock().unwrap().plugins.push((e2, tampered));
+    let e = install(&mut s, "1.0.0", json!({})).unwrap_err().to_string();
+    assert!(e.contains("signature doesn't verify"), "{e}");
+    // A key without a signature.
+    let half = PluginEntry { publisher: ada.public_hex(), ..entry(ID, "1.0.0", &b) };
+    d.lock().unwrap().plugins.push((half, b));
+    assert!(install(&mut s, "1.0.0", json!({})).unwrap_err().to_string().contains("incomplete"));
+    assert!(s.prefs.plugins.is_empty(), "nothing got installed");
+    // Properly signed, but not by the key the confirmation showed.
+    offer_signed(&d, ID, "1.0.0", &ada);
+    let e = install(&mut s, "1.0.0", json!({"publisher": eve.public_hex()})).unwrap_err().to_string();
+    assert!(e.contains("publisher key that was shown"), "{e}");
+    assert!(install(&mut s, "1.0.0", json!({"publisher": ""})).is_err(), "it was shown as unsigned");
+    let r = install(&mut s, "1.0.0", json!({"publisher": ada.public_hex()})).unwrap();
+    assert_eq!(r["publisher"].as_str(), Some(fingerprint(&ada.public_hex()).as_str()));
+    assert_eq!(s.prefs.plugins[0].publisher.as_deref(), Some(ada.public_hex().as_str()));
+    let listed = s.execute("plugin.directory.list", &json!({"server": SERVER})).unwrap();
+    assert_eq!(listed["plugins"][0]["fingerprint"].as_str(), Some(fingerprint(&ada.public_hex()).as_str()));
+    let plugins = s.execute("plugin.list", &json!({})).unwrap();
+    assert_eq!(plugins["plugins"][0]["publisher"], listed["plugins"][0]["fingerprint"]);
+}
+
+#[test]
+fn updates_must_come_from_the_installed_versions_publisher_key() {
+    let (mut s, d) = session();
+    let (ada, eve) = (PublisherKey::from_seed([1; 32]), PublisherKey::from_seed([2; 32]));
+    offer_signed(&d, ID, "1.0.0", &ada);
+    install(&mut s, "1.0.0", json!({})).unwrap();
+    // Another key: offered, but refused, with both keys named.
+    offer_signed(&d, ID, "1.1.0", &eve);
+    let r = s.execute("plugin.directory.updates", &json!({})).unwrap();
+    let why = r["updates"][0]["refused"].as_str().unwrap_or_default().to_string();
+    assert!(
+        why.contains("another publisher key") && why.contains(&fingerprint(&eve.public_hex())) && why.contains(&fingerprint(&ada.public_hex())),
+        "{r}"
+    );
+    let e = install(&mut s, "1.1.0", json!({"samePermissions": true})).unwrap_err().to_string();
+    assert!(e.contains("another publisher key"), "{e}");
+    assert!(install(&mut s, "1.1.0", json!({})).is_err(), "nor after a confirmation");
+    let listed = s.execute("plugin.directory.list", &json!({"server": SERVER})).unwrap();
+    assert!(listed["plugins"].as_array().unwrap().iter().any(|p| p["version"] == "1.1.0" && p["refused"].is_string()));
+    // Unsigned: refused too.
+    only(&d, "1.0.0");
+    offer(&d, ID, "1.2.0");
+    let r = s.execute("plugin.directory.updates", &json!({})).unwrap();
+    assert!(r["updates"][0]["refused"].as_str().is_some_and(|w| w.contains("isn't signed")), "{r}");
+    assert!(install(&mut s, "1.2.0", json!({})).unwrap_err().to_string().contains("isn't signed"));
+    assert_eq!((s.prefs.plugins[0].manifest.version.as_str(), s.prefs.plugins[0].publisher.as_deref()), ("1.0.0", Some(ada.public_hex().as_str())));
+    // The same key: offered and installed.
+    only(&d, "1.0.0");
+    offer_signed(&d, ID, "1.3.0", &ada);
+    let r = s.execute("plugin.directory.updates", &json!({})).unwrap();
+    assert_eq!(r["updates"][0]["refused"], Value::Null, "{r}");
+    install(&mut s, "1.3.0", json!({"samePermissions": true})).unwrap();
+    assert_eq!(s.prefs.plugins[0].manifest.version, "1.3.0");
+    // A plugin installed unsigned takes a signed update, and keeps its key from then on.
+    let (mut s, d) = session();
+    offer(&d, ID, "1.0.0");
+    install(&mut s, "1.0.0", json!({})).unwrap();
+    offer_signed(&d, ID, "1.1.0", &eve);
+    install(&mut s, "1.1.0", json!({})).unwrap();
+    assert_eq!(s.prefs.plugins[0].publisher.as_deref(), Some(eve.public_hex().as_str()));
+    // Removing it first lets the user take another publisher's version.
+    only(&d, "1.1.0");
+    offer_signed(&d, ID, "2.0.0", &ada);
+    assert!(install(&mut s, "2.0.0", json!({})).is_err());
+    s.execute("plugin.remove", &json!({"id": ID})).unwrap();
+    install(&mut s, "2.0.0", json!({})).unwrap();
+    assert_eq!(s.prefs.plugins[0].publisher.as_deref(), Some(ada.public_hex().as_str()));
+}
+
+#[test]
+fn publishing_with_a_key_file_signs_the_bundle() {
+    let (mut s, d) = session();
+    let dir = temp("signed-publish");
+    std::fs::write(dir.join("tiny.wasm"), wasm()).unwrap();
+    std::fs::write(dir.join("figcraft-plugin.json"), manifest(ID, "1.0.0")).unwrap();
+    let key = PublisherKey::from_seed([5; 32]);
+    let key_file = dir.join("publisher.key");
+    std::fs::write(&key_file, key.to_file()).unwrap();
+    let publish = |s: &mut Session, sign_key: &std::path::Path| {
+        s.execute(
+            "plugin.directory.publish",
+            &json!({"path": dir.to_string_lossy(), "server": "ws://127.0.0.1:9/?key=k", "signKey": sign_key.to_string_lossy()}),
+        )
+    };
+    let r = publish(&mut s, &key_file).unwrap();
+    assert_eq!(r["fingerprint"].as_str(), Some(fingerprint(&key.public_hex()).as_str()));
+    assert_eq!(r["published"]["publisher"].as_str(), Some(key.public_hex().as_str()));
+    let Some((_, PluginReq::PublishSigned { bundle, publisher, signature })) = d.lock().unwrap().requests.last().cloned() else {
+        panic!("not a signed publish")
+    };
+    assert_eq!(publisher, key.public_hex());
+    assert!(signing::verify(&publisher, &sha256_hex(&bundle), &signature).is_ok(), "over the bundle sent");
+    // A file that isn't a key, or no file, sends nothing.
+    let sent = d.lock().unwrap().requests.len();
+    std::fs::write(dir.join("bad.key"), "not a key").unwrap();
+    assert!(publish(&mut s, &dir.join("bad.key")).unwrap_err().to_string().contains("publisher key file"));
+    assert!(publish(&mut s, &dir.join("missing.key")).is_err());
+    assert_eq!(d.lock().unwrap().requests.len(), sent);
+    // The key kept in the plugin's assets folder, under any name, would go out with it: refused,
+    // nothing sent. Another publisher's key there is just a file.
+    std::fs::create_dir_all(dir.join("assets")).unwrap();
+    std::fs::write(dir.join("assets").join("notes.txt"), key.to_file()).unwrap();
+    let e = publish(&mut s, &key_file).unwrap_err().to_string();
+    assert!(e.contains("assets/notes.txt") && e.contains("publisher key"), "{e}");
+    assert_eq!(d.lock().unwrap().requests.len(), sent);
+    std::fs::write(dir.join("assets").join("notes.txt"), PublisherKey::from_seed([6; 32]).to_file()).unwrap();
+    std::fs::write(dir.join("figcraft-plugin.json"), manifest(ID, "1.0.1")).unwrap();
+    publish(&mut s, &key_file).unwrap();
+    std::fs::remove_dir_all(dir.join("assets")).unwrap();
+    // An older directory couldn't keep the signature: it isn't published there signed.
+    d.lock().unwrap().old = true;
+    let e = publish(&mut s, &key_file).unwrap_err().to_string();
+    assert!(e.contains("can't keep publisher signatures"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -344,7 +344,9 @@ port as everything else; no other service is involved.
   whoever has the **server key** publishes and unpublishes, the same key that publishes files: there
   are no publisher accounts, so give it only to people you trust to put code on your team's
   machines. A plugin's author is shown as the publisher typed it in the manifest; nothing verifies
-  it.
+  it. A plugin can also be signed with its publisher's own key (`plugin publish --sign-key`): the
+  server keeps the public key and the signature with the bundle, only when the signature verifies,
+  and lists them, so the app can show who signed it and refuse an update signed by someone else.
 - **Publishing.** `figcraft-cli plugin publish FOLDER --server ws://host:47900/` with the key in
   `FIGCRAFT_SERVER_KEY` (or `?key=` in the address), or `plugin.directory.publish` from the app's
   scripts and MCP. Each version must be newer than the last (`1.0.0` → `1.0.1`); the server keeps
@@ -359,7 +361,8 @@ port as everything else; no other service is involved.
   server checks again when it reads the bundle back from disk (a damaged one is never sent, and is
   logged). Downloads share a budget of about 32 MiB a second, so many at once are turned away with
   "busy" rather than queued in memory.
-- **Moderation** is the operator's: `figcraft-server plugins` lists every plugin and its versions,
+- **Moderation** is the operator's: `figcraft-server plugins` lists every plugin and its versions
+  (with its latest version's publisher key fingerprint, or `unsigned`),
   `figcraft-server plugins remove ID [--version V]` takes a version, or the whole plugin, down (it
   works on a running server too). Installed copies keep working; users can't tell the server to
   remove anything without the key.

@@ -393,14 +393,25 @@ while the app starts does the same as `--fresh`: the Home screen opens, with Res
 on offer. The key is read on Windows, macOS and X11; on Wayland the app can't tell whether it is
 held and starts as usual.
 
-### `plugin publish <folder> --server ws://host:port/[?key=KEY] [--key KEY]`
+### `plugin publish <folder> --server ws://host:port/[?key=KEY] [--key KEY] [--sign-key FILE]`
 
 Publishes a plugin folder (`figcraft-plugin.json`, the module its `main` names, an optional `assets/`
 folder) to a `figcraft-server`'s plugin directory as a new version, and prints its name, version,
-size and SHA-256. The server's key comes from the address, from `--key` or, better, from the
-`FIGCRAFT_SERVER_KEY` environment variable (it then stays out of the shell history and process
-lists); it is never printed. The bundle is checked before it is sent and again by the server. See
-[plugins.md](plugins.md#plugin-directories).
+size, SHA-256 and whether it is signed. The server's key comes from the address, from `--key` or,
+better, from the `FIGCRAFT_SERVER_KEY` environment variable (it then stays out of the shell history
+and process lists); it is never printed. The bundle is checked before it is sent and again by the
+server. With `--sign-key`, the bundle is signed with the publisher key in FILE (made by
+`plugin keygen`) and the output names the key's fingerprint; without it the plugin is published
+unsigned. A plugin whose `assets/` folder holds that key, under any name, is refused, so keep the
+key outside the plugin's folder. See [plugins.md](plugins.md#plugin-directories).
+
+### `plugin keygen <file>`
+
+Makes a new publisher key (an Ed25519 key pair) for signing the plugins you publish, writes it to
+FILE and prints its fingerprint, which people see when they install your plugins. It never writes
+over an existing file, and on Unix the file is readable only by you. Keep it private and backed
+up: whoever has it can sign plugins as you, and updates to a plugin you signed must be signed with
+the same key.
 
 ### `connect publish <file.figcraft> [--mappings FILE] [--dry-run]`
 

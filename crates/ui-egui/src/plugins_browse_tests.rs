@@ -14,6 +14,7 @@ use figcraft_engine::Session;
 use figcraft_engine::figcraft_collab::message::{ClientMsg, PluginEntry, PluginReply, PluginReq};
 use figcraft_engine::live::{Event, HostOptions, LiveLink, NetReply, NetRequest, Presence, SessionInfo};
 use figcraft_engine::plugin_directory::bundle::{Bundle, sha256_hex};
+use figcraft_engine::plugin_directory::signing::{PublisherKey, fingerprint};
 use serde_json::json;
 
 use crate::layers_drag_tests::Ui;
@@ -419,4 +420,69 @@ fn removing_a_plugin_while_its_update_downloads_keeps_it_removed() {
     u.frame(vec![]);
     u.frame(vec![]);
     assert!(u.app.session.prefs.plugins.is_empty(), "the removed plugin stays removed");
+}
+
+/// The confirmation says who signed the plugin (its publisher key's fingerprint) or that it is
+/// unsigned, and installs only a download signed by the key it showed.
+#[test]
+fn the_confirmation_shows_the_publisher_key() {
+    let bytes = bundle();
+    let fetched = Arc::new(Mutex::new(0));
+    let mut s = Session::new();
+    s.live.install(Box::new(Link(fetched.clone(), bytes.clone())));
+    s.execute("plugin.directory.list", &json!({"server": "ws://127.0.0.1:9/"})).unwrap();
+    let mut u = Ui::new(s);
+    u.app.ui.plugins_window = true;
+    u.app.ui.plugins_manage.tab = PluginsTab::Browse;
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let row_at = centre(&named(&mut u, "Install")[0]);
+    click(&mut u, row_at);
+    u.frame(vec![]);
+    assert!(shows(&mut u, "Unsigned"), "an unsigned plugin says so");
+    assert!(!shows(&mut u, "Publisher key:"));
+    // Listed as signed: its key's fingerprint, and the download must carry that key.
+    let key = PublisherKey::from_seed([1; 32]);
+    let entry = &mut u.app.session.plugins.directory.as_mut().unwrap().entries[0];
+    entry.publisher = key.public_hex();
+    entry.signature = key.sign(&sha256_hex(&bytes));
+    let shown = format!("Publisher key: {}", fingerprint(&key.public_hex()));
+    assert!(shows(&mut u, &shown), "the confirmation shows {shown:?}");
+    assert!(!shows(&mut u, "Unsigned"));
+    // This directory sends it unsigned: not what was shown, so it isn't installed.
+    let confirm = named(&mut u, "Install").into_iter().map(|n| centre(&n)).find(|p| p.distance(row_at) > 4.0).unwrap();
+    click(&mut u, confirm);
+    assert_eq!(*fetched.lock().unwrap(), 1);
+    assert!(u.app.session.prefs.plugins.is_empty(), "a download without the key shown isn't installed");
+}
+
+/// An update from another publisher key than the installed version's (here: unsigned) is listed
+/// with why it can't be installed, and offers no Update.
+#[test]
+fn an_update_from_another_publisher_is_refused_with_a_message() {
+    let (wire, old) = (Arc::new(Mutex::new(Wire::default())), bundle());
+    let mut s = Session::new();
+    s.live.install(Box::new(Link(Arc::new(Mutex::new(0)), old)));
+    s.execute("plugin.directory.install", &json!({"id": ID, "server": "ws://127.0.0.1:9/", "confirm": true})).unwrap();
+    let key = PublisherKey::from_seed([1; 32]).public_hex();
+    // As if the installed version had been signed.
+    s.prefs.plugins[0].publisher = Some(key.clone());
+    s.live.install(Box::new(Later(wire.clone())));
+    let mut u = Ui::new(s);
+    u.app.ui.plugins_window = true;
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let two = bundle_version("2.0.0");
+    assert_eq!(deliver_version(&wire, &two, "2.0.0"), 1);
+    u.frame(vec![]);
+    assert!(shows(&mut u, "Version 2.0.0 isn't signed"), "Manage plugins says why");
+    assert!(shows(&mut u, &fingerprint(&key)), "naming the installed version's key");
+    assert!(named(&mut u, "Update").is_empty(), "and offers no Update");
+    assert_eq!(u.app.session.prefs.plugins[0].manifest.version, "1.0.0");
+    // The installed version changes publisher since the check (as when it is removed and installed
+    // again unsigned): the row follows what is installed now, without waiting for the next check.
+    u.app.session.prefs.plugins[0].publisher = None;
+    u.frame(vec![]);
+    assert!(!shows(&mut u, "isn't signed"), "the old refusal is gone");
+    assert!(shows(&mut u, "Version 2.0.0 is available.") && !named(&mut u, "Update").is_empty(), "and Update is offered");
 }

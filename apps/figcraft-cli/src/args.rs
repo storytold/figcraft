@@ -46,7 +46,7 @@ pub enum Command {
     Run(RunArgs),
     Commands(CommandsArgs),
     Mcp(McpArgs),
-    /// Publish plugins to a server's plugin directory
+    /// Publish plugins to a server's plugin directory, and make the keys that sign them
     Plugin {
         #[command(subcommand)]
         command: PluginCommand,
@@ -303,6 +303,19 @@ pub struct McpArgs {
 #[derive(Subcommand)]
 pub enum PluginCommand {
     Publish(PublishArgs),
+    Keygen(KeygenArgs),
+}
+
+/// Make a publisher key for signing the plugins you publish
+///
+/// Writes a new Ed25519 key pair to FILE (which must not exist yet) and prints its fingerprint,
+/// which people installing your plugins see. Keep the file private and backed up: whoever has it
+/// can sign as you, and updates to plugins you signed must be signed with it.
+#[derive(Args)]
+pub struct KeygenArgs {
+    /// Where to write the key
+    #[arg(value_name = "FILE")]
+    pub file: String,
 }
 
 /// Send a plugin folder to a figcraft-server's plugin directory as a new version
@@ -321,6 +334,9 @@ pub struct PublishArgs {
     /// The server's key, when the address has none (FIGCRAFT_SERVER_KEY)
     #[arg(long, value_name = "KEY", env = "FIGCRAFT_SERVER_KEY", hide_env_values = true)]
     pub key: Option<String>,
+    /// Sign the plugin with the publisher key in FILE (made by `plugin keygen`)
+    #[arg(long, value_name = "FILE")]
+    pub sign_key: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -607,7 +623,15 @@ mod tests {
         let Command::Plugin { command: PluginCommand::Publish(a) } = ok(&["plugin", "publish", "dist/counter", "--server", "ws://h:47900/"]) else {
             panic!("plugin")
         };
-        assert_eq!((a.folder.as_str(), a.server.as_str()), ("dist/counter", "ws://h:47900/"));
+        assert_eq!((a.folder.as_str(), a.server.as_str(), a.sign_key.as_deref()), ("dist/counter", "ws://h:47900/", None));
+        let Command::Plugin { command: PluginCommand::Publish(a) } =
+            ok(&["plugin", "publish", "dist/counter", "--server", "ws://h:47900/", "--sign-key", "me.key"])
+        else {
+            panic!("plugin")
+        };
+        assert_eq!(a.sign_key.as_deref(), Some("me.key"));
+        let Command::Plugin { command: PluginCommand::Keygen(a) } = ok(&["plugin", "keygen", "me.key"]) else { panic!("keygen") };
+        assert_eq!(a.file, "me.key");
         let Command::Connect { command: ConnectCommand::Publish(a) } = ok(&["connect", "publish", "ui.figcraft"]) else { panic!("connect") };
         assert_eq!((a.file.as_str(), a.mappings.as_str(), a.dry_run), ("ui.figcraft", "figcraft.connect.json", false));
         let Command::Connect { command: ConnectCommand::Publish(a) } =
