@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use egui::Pos2;
 use figcraft_engine::Session;
+use figcraft_engine::figcraft_collab::address::team_library;
 use figcraft_engine::figcraft_collab::message::{ClientMsg, PluginEntry, PluginReply, PluginReq};
 use figcraft_engine::live::{Event, HostOptions, LiveLink, NetReply, NetRequest, Presence, SessionInfo};
 use figcraft_engine::plugin_directory::bundle::{Bundle, sha256_hex};
@@ -25,7 +26,8 @@ struct Link(Arc<Mutex<usize>>, Vec<u8>);
 
 /// The scripted directory's answer to `req` for the bundle `bytes`.
 fn reply(bytes: &[u8], req: PluginReq) -> PluginReply {
-    reply_version(bytes, "1.0.0", req)
+    let version = Bundle::decode(bytes, usize::MAX).unwrap().check().unwrap().version;
+    reply_version(bytes, &version, req)
 }
 
 /// [`reply`] from a directory whose latest version is `version` (`bytes` is its bundle); the entry
@@ -40,6 +42,7 @@ fn reply_version(bytes: &[u8], version: &str, req: PluginReq) -> PluginReply {
         access: "write".into(),
         commands: manifest.permissions.commands,
         hosts: manifest.permissions.network.map(|n| n.allowed_domains).unwrap_or_default(),
+        team_libraries: manifest.permissions.team_libraries.iter().filter_map(|l| team_library(l).ok()).collect(),
         bytes: bytes.len() as u64,
         sha256: sha256_hex(bytes),
         ..PluginEntry::default()
@@ -239,6 +242,76 @@ fn a_plugin_that_reads_the_web_shows_its_hosts_before_it_installs() {
     click(&mut u, confirm);
     assert_eq!(u.app.session.prefs.plugins.len(), 1, "installed once approved");
     assert_eq!(u.app.session.prefs.plugins[0].manifest.permissions.network.as_ref().unwrap().allowed_domains, ["api.example.org"]);
+}
+
+/// Version `version` of a plugin that enables the team libraries `links` (plugin API 11).
+fn team_bundle(version: &str, links: &[&str]) -> Vec<u8> {
+    let wasm =
+        wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "figcraft_run") (param i32) (result i32) i32.const 0))"#).unwrap();
+    let manifest = json!({"id": ID, "name": "Grid maker", "version": version, "main": "g.wasm", "api": 11,
+                          "permissions": {"access": "write", "commands": ["library.place"], "teamLibraries": links}});
+    Bundle { manifest: manifest.to_string(), wasm, assets: Vec::new() }.encode()
+}
+
+const KIT: &str = "figcraft://join?host=127.0.0.1:7878&file=f1&token=0123456789abcdef";
+
+#[test]
+fn a_plugin_that_enables_team_libraries_shows_them_before_it_installs() {
+    let bytes = team_bundle("1.0.0", &[KIT, "127.0.0.1:7879"]);
+    let fetched = Arc::new(Mutex::new(0));
+    let mut s = Session::new();
+    s.live.install(Box::new(Link(fetched.clone(), bytes)));
+    s.execute("plugin.directory.list", &json!({"server": "ws://127.0.0.1:9/"})).unwrap();
+    let mut u = Ui::new(s);
+    u.app.ui.plugins_window = true;
+    u.app.ui.plugins_manage.tab = PluginsTab::Browse;
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    assert!(
+        shows(&mut u, "can enable team libraries: ws://127.0.0.1:7878/, file f1; any library on ws://127.0.0.1:7879/"),
+        "the row shows the libraries"
+    );
+    let row_at = centre(&named(&mut u, "Install")[0]);
+    click(&mut u, row_at);
+    u.frame(vec![]);
+    for shown in [
+        "It asks permission to enable team libraries from:",
+        "ws://127.0.0.1:7878/, file f1",
+        "any library on ws://127.0.0.1:7879/",
+        "FigCraft connects to these servers for it",
+        "SHA-256:",
+        "From ws://127.0.0.1:9/",
+    ] {
+        assert!(shows(&mut u, shown), "the confirmation shows {shown:?}");
+    }
+    assert!(!shows(&mut u, "without files, network or clock") && !shows(&mut u, "0123456789abcdef"));
+    assert_eq!(*fetched.lock().unwrap(), 0, "nothing is downloaded before the user confirms");
+    let confirm = named(&mut u, "Install").into_iter().map(|n| centre(&n)).find(|p| p.distance(row_at) > 4.0).unwrap();
+    click(&mut u, confirm);
+    assert_eq!(u.app.session.prefs.plugins.len(), 1, "installed once approved");
+    assert_eq!(u.app.session.prefs.plugins[0].manifest.permissions.team_libraries, [KIT, "127.0.0.1:7879"]);
+}
+
+#[test]
+fn an_update_that_enables_other_team_libraries_says_so_and_asks_first() {
+    let mut s = Session::new();
+    s.live.install(Box::new(Link(Arc::new(Mutex::new(0)), team_bundle("1.0.0", &[KIT]))));
+    s.execute("plugin.directory.install", &json!({"id": ID, "server": "ws://127.0.0.1:9/", "confirm": true, "teamLibraries": [KIT]})).unwrap();
+    let two = team_bundle("2.0.0", &[KIT, "ws://127.0.0.1:7880/?file=icons"]);
+    s.live.install(Box::new(Link(Arc::new(Mutex::new(0)), two)));
+    let mut u = Ui::new(s);
+    u.app.ui.plugins_window = true;
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    u.frame(vec![]);
+    assert!(shows(&mut u, "Version 2.0.0 is available. It enables other team libraries."), "Manage plugins says the libraries change");
+    let row = centre(&named(&mut u, "Update")[0]);
+    click(&mut u, row);
+    assert_eq!(u.app.ui.plugins_manage.confirm.as_deref(), Some(ID), "other libraries: Update asks first");
+    u.frame(vec![]);
+    for shown in ["ws://127.0.0.1:7880/, file icons", "This version enables other team libraries than the one installed."] {
+        assert!(shows(&mut u, shown), "the confirmation shows {shown:?}");
+    }
 }
 
 /// The most hosts a manifest may name (16), each long: the confirmation stays inside a short app

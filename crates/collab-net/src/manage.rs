@@ -164,21 +164,23 @@ pub fn plugins(server: &Endpoint, key: &str, req: PluginReq, limits: &NetLimits,
         ServerMsg::Plugins(r) => Some(*r),
         _ => None,
     };
-    let client_version = format!("{} {}", env!("CARGO_PKG_VERSION"), message::PLUGIN_HOSTS);
+    let client_version = format!("{} {} {}", env!("CARGO_PKG_VERSION"), message::PLUGIN_HOSTS, message::PLUGIN_TEAM_LIBRARIES);
     let open = OpenPlugins { protocol: PROTOCOL, key: key.to_string(), client_version };
     let mut ws = connect(server, limits, timeout)?;
     send(&mut ws, &ClientMsg::OpenPlugins(open))?;
-    let hosts = match reply(&mut ws, limits, pick) {
-        Ok(PluginReply::Ready { .. }) => false,
-        Ok(PluginReply::ReadyWithHosts { .. }) => true,
+    let lists = match reply(&mut ws, limits, pick) {
+        Ok(r) => match r.lists() {
+            Some(lists) => lists,
+            None => return Err(format!("the server answered {r:?} instead of opening its plugin directory")),
+        },
         // An older server can't read the request at all.
         Err(e) => return Err(directory_error(server, e)),
-        Ok(other) => return Err(format!("the server answered {other:?} instead of opening its plugin directory")),
     };
-    // A plugin that reads from the web isn't published where its hosts couldn't be shown.
-    if matches!(req, PluginReq::PublishWithHosts { .. }) && !hosts {
+    // A plugin that reads from the web or enables team libraries isn't published where those
+    // couldn't be shown.
+    if let Some(why) = req.unshown_by(lists) {
         close(ws);
-        return Ok(PluginReply::Failed { reason: message::NO_PLUGIN_HOSTS.into() });
+        return Ok(PluginReply::Failed { reason: why.into() });
     }
     send(&mut ws, &ClientMsg::Plugins(req))?;
     let r = reply(&mut ws, limits, pick)?;

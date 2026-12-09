@@ -176,8 +176,8 @@ alone, which lets it enable any library on that server:
   the libraries and servers (links without their tokens), and **Import** installs it if the
   manifest still names exactly those. `plugin.import` needs `confirm: true` or the `approval` that
   `check: true` reported (`{teamLibraries, network?}`), so importing an update that names other
-  libraries asks again. Manage plugins lists them under the plugin. A plugin directory can't show
-  them yet, so it neither publishes nor installs such plugins.
+  libraries asks again. Manage plugins lists them under the plugin. A
+  [plugin directory](#plugin-directories) lists them too, and installing from it asks the same way.
 - It needs `write` access, since enabling a library changes the file; the names allow
   `library.add` even when `permissions.commands` leaves it out. Up to 16 entries.
 - A session that reaches no server refuses with the reason: one confined to automation roots
@@ -265,9 +265,9 @@ plugins: import them in the script.
 | `widget.menu` | `{id, item, value?, fuel?}` | Uses item `item` of widget `id`'s property menu, as its bar would: an action takes no `value`; a toggle takes `true` or `false` (default: the opposite of now); a colour takes one of its options (hex, any case). The plugin is called back. One undo step; returns like `widget.insert`. |
 | `widget.hover` | `{ids?}` | Shows the hover styles of widget layers `ids`, as the canvas does while the pointer is over them: a live preview with no undo step, which the next command (or no `ids`) ends. Returns `{hovering}`. |
 | `widget.list` | `{}` | `{widgets: [{id, plugin, name, page, state, targets, fields, menu}]}`: every widget in the file. |
-| `plugin.directory.list` | `{server?, query?}` | The plugin directory at `server` (`ws://host:port/`; default: the one browsed last): `{server, plugins: [{id, name, version, description, author, api, access, commands, widget, bytes, sha256, published, versions, hosts, installed, update}]}`, the latest version of each plugin whose id, name, description or author contains `query`. `hosts` are those it reads from the web (empty when it doesn't, and from a server too old to list them). `installed` is the installed version (or null), `update` whether the listed one is newer. |
-| `plugin.directory.install` | `{id, version?, confirm, server?, sha256?, hosts?}` | Downloads version `version` (default: the latest) and installs it, or updates the installed one. `confirm` must be `true` (installing runs the plugin's code: show its permissions and the hosts it reads from the web first); without it nothing is downloaded. The download must match the SHA-256 the directory lists (and `sha256`, the one shown, when given), and its manifest must ask for exactly the hosts the directory lists. A plugin that reads from the web also needs `hosts`, the hosts shown to the user, which approves them (as `confirm` does for an import); only an update with `samePermissions: true` whose permissions stay as installed goes without. Returns `{installed, name, version, permissions, sha256, path, source, replaced}`. |
-| `plugin.directory.updates` | `{}` | Asks the directories the installed plugins came from (no other server) for newer versions: `{checked: [servers], failed: [{server, reason}], updates: [{id, name, installed, version, server, hosts, permissionsChanged}]}`. A server that can't be reached is in `failed`, and what it offered before stays. Update with `plugin.directory.install {id, version, server, confirm: true}` (with `hosts` once shown, for a plugin that reads from the web); pass `samePermissions: true` to have it refused when the permissions changed. |
+| `plugin.directory.list` | `{server?, query?}` | The plugin directory at `server` (`ws://host:port/`; default: the one browsed last): `{server, plugins: [{id, name, version, description, author, api, access, commands, widget, bytes, sha256, published, versions, hosts, teamLibraries, installed, update}]}`, the latest version of each plugin whose id, name, description or author contains `query`. `hosts` are those it reads from the web (empty when it doesn't, and from a server too old to list them); `teamLibraries` the team libraries it may enable, each `{server, file}` (`file` null: any library on that server; empty when it enables none, and from a server too old to list them). `installed` is the installed version (or null), `update` whether the listed one is newer. |
+| `plugin.directory.install` | `{id, version?, confirm, server?, sha256?, hosts?, teamLibraries?}` | Downloads version `version` (default: the latest) and installs it, or updates the installed one. `confirm` must be `true` (installing runs the plugin's code: show its permissions and the hosts it reads from the web first); without it nothing is downloaded. The download must match the SHA-256 the directory lists (and `sha256`, the one shown, when given), and its manifest must ask for exactly the hosts and team libraries the directory lists. A plugin that reads from the web also needs `hosts`, the hosts shown to the user, which approves them (as `confirm` does for an import), and one that enables team libraries `teamLibraries`, the libraries shown (as listed, or as share links); only an update with `samePermissions: true` whose permissions stay as installed goes without. Returns `{installed, name, version, permissions, sha256, teamLibraries, path, source, replaced}`. |
+| `plugin.directory.updates` | `{}` | Asks the directories the installed plugins came from (no other server) for newer versions: `{checked: [servers], failed: [{server, reason}], updates: [{id, name, installed, version, server, hosts, teamLibraries, permissionsChanged}]}`. A server that can't be reached is in `failed`, and what it offered before stays. Update with `plugin.directory.install {id, version, server, confirm: true}` (with `hosts` once shown, for a plugin that reads from the web, and `teamLibraries`, for one that enables team libraries); pass `samePermissions: true` to have it refused when the permissions changed. |
 | `plugin.directory.publish` | `{path \| plugin, server}` | Publishes a plugin folder (or its `figcraft-plugin.json`), or an installed plugin, as a new version. `server` carries the server's key: `ws://host:port/?key=…`. Returns `{published, server}`. |
 | `plugin.directory.unpublish` | `{id, version?, server}` | Removes one version (default: every version) from the directory; needs the key. Returns `{id, removed}`. |
 
@@ -281,13 +281,17 @@ decides who gets the key and moderates what's there.
 **Installing.** In **Plugins ▸ Manage plugins… ▸ Browse**, type the server's address
 (`ws://host:47900/`, or `wss://…` behind TLS) and press **Browse**: nothing is fetched before that.
 The list shows each plugin's latest version, author (as the publisher typed it), size, the
-access it asks for and, for a plugin that [reads the web](#using-plugins), the hosts it reads
-from; the search filters it. **Install** opens a confirmation that lists what the plugin asks
+access it asks for, for a plugin that [reads the web](#using-plugins) the hosts it reads
+from, and for one that [enables team libraries](#using-plugins) each library's server and file
+("any library on" a server its manifest names alone); the search filters it. **Install** opens a confirmation that lists what the plugin asks
 permission to do (read or edit the document, the commands it may call, whether it draws a widget,
-the hosts it may read from the web), the server it comes from and its SHA-256; only its
-**Install** button downloads and installs it. A plugin whose manifest asks for other hosts than
-the directory showed is refused (`plugin.directory.install` installs a plugin that reads from the
-web only with the hosts shown passed as `hosts`, and refuses one that reads from others). The app never waits for the server: while the listing or the download is on its way,
+the hosts it may read from the web, the team libraries it may enable), the server it comes from
+and its SHA-256; only its **Install** button downloads and installs it. A plugin whose manifest
+asks for other hosts or team libraries than the directory showed is refused
+(`plugin.directory.install` installs a plugin that reads from the web only with the hosts shown
+passed as `hosts`, and one that enables team libraries only with the libraries shown passed as
+`teamLibraries`, and refuses one that asks for others). A directory lists a library by its server
+and file, never by a link's token. The app never waits for the server: while the listing or the download is on its way,
 Browse shows "Fetching from the server…" and the confirmation "Installing…", each with **Cancel**,
 and the rest of the app keeps working (closing the window cancels too). The window is drawn again
 only when the answer arrives. Scripts, the CLI, the control channel and the MCP server get their
@@ -310,7 +314,8 @@ directories your installed plugins came from (only those servers, and only when 
 from one) for newer versions, without waiting for them. A plugin with a newer version says so in
 **Plugins ▸ Manage plugins… ▸ Installed** ("Version 1.2.0 is available.") and its row offers
 **Update**. When the new version asks for the same permissions, Update installs it at once;
-when they differ (a web host added or changed counts), the row says so and Update first shows the
+when they differ (a web host or a team library added or changed counts), the row says so ("It
+enables other team libraries." when the libraries change) and Update first shows the
 confirmation with the new permissions. A server that can't be reached is skipped until the next check, and nothing is
 downloaded until you press Update. Scripts and MCP run the same check with
 `plugin.directory.updates`.
@@ -329,6 +334,11 @@ whole bundle before keeping it, refuses a version that isn't newer than the one 
 the new version at once. A plugin that reads the web is listed with its hosts; a server older
 than that can't show them, so the app doesn't publish such a plugin there, and installing one
 from it is refused ("it asks for network access, which a plugin directory can't show yet").
+A plugin that enables team libraries is listed with them, each entry of its
+`permissions.teamLibraries` checked when it is published (a share link of a library's file or a
+server's address, read as the app reads it; anything else refuses the plugin); a server older than
+that can't show them, so the app doesn't publish such a plugin there either, and installing one
+from it is refused ("it enables team libraries, which this server's plugin directory can't show").
 `plugin.directory.unpublish` (or the operator's `figcraft-server plugins
 remove`) takes a version, or the whole plugin, down; installed copies keep working.
 
@@ -381,7 +391,7 @@ does, but there is no folder to keep a plugin in, so it lasts as long as the pag
 | `permissions.commands` | Optional allowlist: exact command ids or prefixes ending in `*` (`node.*`). Empty: any command the access allows. |
 | `permissions.libraries` | API 8, with `write` access: up to 32 `.figcraft` file names in the plugin's `assets` folder (plain names, no folders) that it may enable with `library.add` (see [Libraries a plugin ships](#using-plugins)). |
 | `permissions.network` | API 9: `{allowedDomains, methods?}`, the exact hosts (1–16) the plugin may read from over HTTPS and the methods it uses (`GET`, `HEAD`; `GET` by default). Importing it, or installing it from a [directory](#plugin-directories), needs the user's approval (see [Reading the web](#using-plugins)). |
-| `permissions.teamLibraries` | API 11, with `write` access: up to 16 team libraries the plugin may enable with `library.add`, each a share link of the library's file on a `figcraft-server` or the server's address alone (`host:port`, `ws://…`, `wss://…`: any library there). Importing it needs the user's approval (see [Team libraries](#using-plugins)). |
+| `permissions.teamLibraries` | API 11, with `write` access: up to 16 team libraries the plugin may enable with `library.add`, each a share link of the library's file on a `figcraft-server` or the server's address alone (`host:port`, `ws://…`, `wss://…`: any library there). Importing it, or installing it from a [directory](#plugin-directories), needs the user's approval (see [Team libraries](#using-plugins)). |
 | `commands` | The menu commands, each `{id, label, params?}`. Without any, the plugin has one, `run`, unless it's a widget (a widget needs no command). |
 | `params[]` | `{name, label?, type, default?, options?, min?, max?}`; `type` is `text`, `number` (clamped to `min`/`max`), `boolean`, `select` (one of `options`, a menu), `list` (one of `options`, shown as a list), `slider` (a number between `min` and `max`, both required, shown as a slider with its value beside it) or `color` (hex, `#RRGGBB` or `#RRGGBBAA`). A default that doesn't fit is dropped. |
 
@@ -720,8 +730,7 @@ import what you need from `figcraft`.
 - Panels: no free layout inside a panel.
 - Libraries: a plugin enables library files it ships and the team libraries its manifest names; it
   can't publish a library or have team libraries checked for updates (`library.publishToServer`
-  and `library.check` stay closed), and no plugin that
-  enables team libraries is in a plugin directory yet (an entry can't show them).
+  and `library.check` stay closed).
 - The web: only `GET` and `HEAD` without a body or headers of the plugin's own, one request at a
   time while the app waits.
 - Data in the document: plugins keep data on layers (pages included) with `node.set {props:

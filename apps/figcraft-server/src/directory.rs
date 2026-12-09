@@ -21,6 +21,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use figcraft_collab::address::{TeamLibrary, team_library};
 use figcraft_collab::message::{PluginEntry, PluginReply, PluginReq};
 use figcraft_collab_net::net::Bucket;
 use figcraft_plugin::bundle::{Bundle, compare_versions, parse_version, sha256_hex};
@@ -70,6 +71,20 @@ fn valid_id(s: &str) -> bool {
 
 fn valid_sha(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The team libraries a manifest's `permissions.teamLibraries` names, read as the app admits them
+/// (the server and file of each, never a link's token), in the manifest's order without
+/// duplicates; an entry that reads as no share link or server address refuses the plugin.
+fn team_libraries(links: &[String]) -> Result<Vec<TeamLibrary>, String> {
+    let mut out: Vec<TeamLibrary> = Vec::new();
+    for (i, link) in links.iter().enumerate() {
+        let t = team_library(link).map_err(|why| format!("entry {} of `permissions.teamLibraries` {why}", i + 1))?;
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    Ok(out)
 }
 
 /// Newest first.
@@ -142,8 +157,15 @@ impl Directory {
                 Ok((entry, bundle)) => PluginReply::Bundle { entry, bundle },
                 Err(e) => failed(e),
             },
-            PluginReq::Publish { .. } | PluginReq::PublishWithHosts { .. } | PluginReq::Unpublish { .. } if !publisher => needs_key(),
-            PluginReq::Publish { bundle } | PluginReq::PublishWithHosts { bundle } => {
+            PluginReq::Publish { .. }
+            | PluginReq::PublishWithHosts { .. }
+            | PluginReq::PublishWithTeamLibraries { .. }
+            | PluginReq::Unpublish { .. }
+                if !publisher =>
+            {
+                needs_key()
+            }
+            PluginReq::Publish { bundle } | PluginReq::PublishWithHosts { bundle } | PluginReq::PublishWithTeamLibraries { bundle } => {
                 self.publish(&bundle).map_or_else(failed, PluginReply::Published)
             }
             PluginReq::Unpublish { id, version } => self.unpublish(&id, version.as_deref()).map_or_else(failed, PluginReply::Removed),
@@ -172,7 +194,12 @@ impl Directory {
         // A listing stays well within a message.
         let mut size = 0;
         out.retain(|e| {
-            size += 256 + e.name.len() + e.description.len() + e.author.len() + e.commands.iter().chain(&e.hosts).map(|c| c.len() + 8).sum::<usize>();
+            size += 256
+                + e.name.len()
+                + e.description.len()
+                + e.author.len()
+                + e.commands.iter().chain(&e.hosts).map(|c| c.len() + 8).sum::<usize>()
+                + e.team_libraries.iter().map(|t| t.server.len() + t.file.as_ref().map_or(0, String::len) + 16).sum::<usize>();
             size <= MAX_LISTING
         });
         out
@@ -221,11 +248,7 @@ impl Directory {
         }
         let bundle = Bundle::decode(bytes, usize::try_from(max).unwrap_or(usize::MAX))?;
         let m = bundle.check()?;
-        // An entry can't show the team libraries a plugin may enable, so the app couldn't ask
-        // before installing one: such plugins are imported from their manifest instead.
-        if !m.permissions.team_libraries.is_empty() {
-            return Err("it asks for team libraries, which a plugin directory can't show yet: import it from its manifest instead".into());
-        }
+        let team_libraries = team_libraries(&m.permissions.team_libraries)?;
         if let Some(latest) = self.entries.iter().filter(|e| e.id == m.id).min_by(|a, b| by_version(a, b))
             && compare_versions(&m.version, &latest.version) != Some(Ordering::Greater)
         {
@@ -257,6 +280,7 @@ impl Directory {
             published: now(),
             versions: Vec::new(),
             hosts: m.permissions.network.as_ref().map(|n| n.allowed_domains.clone()).unwrap_or_default(),
+            team_libraries,
         };
         fs::create_dir_all(&self.dir).map_err(|e| format!("couldn't keep the plugin: {e}"))?;
         let file = self.file(&sha);
