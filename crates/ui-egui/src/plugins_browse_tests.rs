@@ -21,7 +21,9 @@ use crate::plugins_ui::PluginsTab;
 
 const ID: &str = "org.example.grid";
 
-struct Link(Arc<Mutex<usize>>, Vec<u8>);
+/// A scripted directory: the fetches it answered, its bundle, and its plugin's install count when
+/// it counts them (a download then comes with the count it makes, one more).
+struct Link(Arc<Mutex<usize>>, Vec<u8>, Option<u64>);
 
 /// The scripted directory's answer to `req` for the bundle `bytes`.
 fn reply(bytes: &[u8], req: PluginReq) -> PluginReply {
@@ -68,7 +70,17 @@ impl LiveLink for Link {
         if matches!(req, PluginReq::Fetch { .. }) {
             *self.0.lock().unwrap() += 1;
         }
-        Ok(reply(&self.1, req))
+        Ok(match (reply(&self.1, req), self.2) {
+            (PluginReply::List(mut l), Some(n)) => {
+                l[0].installs = Some(n);
+                PluginReply::List(l)
+            }
+            (PluginReply::Bundle { mut entry, bundle }, Some(n)) => {
+                entry.installs = Some(n + 1);
+                PluginReply::Bundle { entry, bundle }
+            }
+            (other, _) => other,
+        })
     }
 }
 
@@ -178,7 +190,7 @@ fn install_asks_first_and_then_installs() {
     let bytes = bundle();
     let fetched = Arc::new(Mutex::new(0));
     let mut s = Session::new();
-    s.live.install(Box::new(Link(fetched.clone(), bytes)));
+    s.live.install(Box::new(Link(fetched.clone(), bytes, None)));
     s.execute("plugin.directory.list", &json!({"server": "ws://127.0.0.1:9/"})).unwrap();
     let mut u = Ui::new(s);
     u.app.ui.plugins_window = true;
@@ -215,7 +227,7 @@ fn install_asks_first_and_then_installs() {
 #[test]
 fn rows_show_install_counts_when_the_server_gives_them() {
     let mut s = Session::new();
-    s.live.install(Box::new(Link(Arc::new(Mutex::new(0)), bundle())));
+    s.live.install(Box::new(Link(Arc::new(Mutex::new(0)), bundle(), None)));
     s.execute("plugin.directory.list", &json!({"server": "ws://127.0.0.1:9/"})).unwrap();
     let mut u = Ui::new(s);
     u.app.ui.plugins_window = true;
@@ -230,43 +242,11 @@ fn rows_show_install_counts_when_the_server_gives_them() {
     assert!(shows(&mut u, "· 1 install ·"));
 }
 
-/// A directory that counts installs: listed with `n`, and a download comes with the count it
-/// makes (`n + 1`).
-struct Counting(u64, Vec<u8>);
-
-impl LiveLink for Counting {
-    fn host(&mut self, _: u64, _: HostOptions) -> Result<SessionInfo, String> {
-        Err("no".into())
-    }
-    fn join(&mut self, _: u64, _: &str, _: &str) -> Result<(), String> {
-        Err("no".into())
-    }
-    fn leave(&mut self, _: u64) {}
-    fn presence(&mut self, _: u64, _: &Presence) {}
-    fn send(&mut self, _: u64, _: ClientMsg) {}
-    fn poll(&mut self) -> Vec<(u64, Event)> {
-        Vec::new()
-    }
-    fn plugins(&mut self, _: &str, req: PluginReq) -> Result<PluginReply, String> {
-        Ok(match reply(&self.1, req) {
-            PluginReply::List(mut l) => {
-                l[0].installs = Some(self.0);
-                PluginReply::List(l)
-            }
-            PluginReply::Bundle { mut entry, bundle } => {
-                entry.installs = Some(self.0 + 1);
-                PluginReply::Bundle { entry, bundle }
-            }
-            other => other,
-        })
-    }
-}
-
 /// Installing from Browse shows the plugin's new count in its row at once, without browsing again.
 #[test]
 fn installing_updates_the_rows_install_count() {
     let mut s = Session::new();
-    s.live.install(Box::new(Counting(0, bundle())));
+    s.live.install(Box::new(Link(Arc::new(Mutex::new(0)), bundle(), Some(0))));
     s.execute("plugin.directory.list", &json!({"server": "ws://127.0.0.1:9/"})).unwrap();
     let mut u = Ui::new(s);
     u.app.ui.plugins_window = true;
@@ -294,7 +274,7 @@ fn a_plugin_that_reads_the_web_shows_its_hosts_before_it_installs() {
     let bytes = Bundle { manifest: manifest.to_string(), wasm, assets: Vec::new() }.encode();
     let fetched = Arc::new(Mutex::new(0));
     let mut s = Session::new();
-    s.live.install(Box::new(Link(fetched.clone(), bytes)));
+    s.live.install(Box::new(Link(fetched.clone(), bytes, None)));
     s.execute("plugin.directory.list", &json!({"server": "ws://127.0.0.1:9/"})).unwrap();
     let mut u = Ui::new(s);
     u.app.ui.plugins_window = true;
@@ -328,7 +308,7 @@ fn a_long_host_list_scrolls_inside_the_confirmation() {
                           "permissions": {"access": "write", "commands": ["shape.rectangle"], "network": {"allowedDomains": hosts}}});
     let bytes = Bundle { manifest: manifest.to_string(), wasm, assets: Vec::new() }.encode();
     let mut s = Session::new();
-    s.live.install(Box::new(Link(Arc::new(Mutex::new(0)), bytes)));
+    s.live.install(Box::new(Link(Arc::new(Mutex::new(0)), bytes, None)));
     s.execute("plugin.directory.list", &json!({"server": "ws://127.0.0.1:9/"})).unwrap();
     let mut u = Ui::new(s);
     u.screen = egui::vec2(1280.0, 480.0);
@@ -417,7 +397,7 @@ fn browsing_and_installing_show_progress_and_never_wait() {
 fn a_newer_version_found_in_the_background_is_offered_and_updates() {
     let (wire, old) = (Arc::new(Mutex::new(Wire::default())), bundle());
     let mut s = Session::new();
-    s.live.install(Box::new(Link(Arc::new(Mutex::new(0)), old)));
+    s.live.install(Box::new(Link(Arc::new(Mutex::new(0)), old, None)));
     s.execute("plugin.directory.install", &json!({"id": ID, "server": "ws://127.0.0.1:9/", "confirm": true})).unwrap();
     s.live.install(Box::new(Later(wire.clone())));
     let mut u = Ui::new(s);
@@ -472,7 +452,7 @@ fn a_newer_version_found_in_the_background_is_offered_and_updates() {
 fn removing_a_plugin_while_its_update_downloads_keeps_it_removed() {
     let (wire, old) = (Arc::new(Mutex::new(Wire::default())), bundle());
     let mut s = Session::new();
-    s.live.install(Box::new(Link(Arc::new(Mutex::new(0)), old)));
+    s.live.install(Box::new(Link(Arc::new(Mutex::new(0)), old, None)));
     s.execute("plugin.directory.install", &json!({"id": ID, "server": "ws://127.0.0.1:9/", "confirm": true})).unwrap();
     s.live.install(Box::new(Later(wire.clone())));
     let mut u = Ui::new(s);

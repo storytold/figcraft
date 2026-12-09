@@ -933,190 +933,77 @@ pub struct PluginEntry {
     pub installs: Option<u64>,
 }
 
-/// An entry as the older plugin replies encode it: without [`PluginEntry::hosts`] (`serde(with)`).
-mod entry_without_hosts {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+/// A module that encodes a [`PluginEntry`] as an older plugin reply did (`serde(with)`): only the
+/// fields listed, in their order, as servers and clients of that time encode an entry; the fields
+/// left out read back as the values given.
+macro_rules! older_entry {
+    ($(#[$doc:meta])* $name:ident { $($field:ident: $ty:ty),* $(,)? } else { $($rest:ident: $value:expr),* $(,)? }) => {
+        $(#[$doc])*
+        mod $name {
+            use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-    use super::PluginEntry;
+            use super::PluginEntry;
 
-    #[derive(Default, Serialize, Deserialize)]
-    #[serde(default)]
-    struct Entry {
-        id: String,
-        name: String,
-        version: String,
-        description: String,
-        author: String,
-        api: u32,
-        access: String,
-        commands: Vec<String>,
-        widget: bool,
-        bytes: u64,
-        sha256: String,
-        published: u64,
-        versions: Vec<String>,
-    }
+            #[derive(Default, Serialize, Deserialize)]
+            #[serde(default)]
+            struct Entry {
+                $($field: $ty),*
+            }
 
-    impl From<&PluginEntry> for Entry {
-        fn from(e: &PluginEntry) -> Self {
-            let e = e.clone();
-            Entry {
-                id: e.id,
-                name: e.name,
-                version: e.version,
-                description: e.description,
-                author: e.author,
-                api: e.api,
-                access: e.access,
-                commands: e.commands,
-                widget: e.widget,
-                bytes: e.bytes,
-                sha256: e.sha256,
-                published: e.published,
-                versions: e.versions,
+            impl From<&PluginEntry> for Entry {
+                fn from(e: &PluginEntry) -> Self {
+                    Entry { $($field: e.$field.clone()),* }
+                }
+            }
+
+            impl From<Entry> for PluginEntry {
+                fn from(e: Entry) -> Self {
+                    PluginEntry { $($field: e.$field,)* $($rest: $value),* }
+                }
+            }
+
+            pub fn serialize<S: Serializer>(e: &PluginEntry, s: S) -> Result<S::Ok, S::Error> {
+                Entry::from(e).serialize(s)
+            }
+
+            pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<PluginEntry, D::Error> {
+                Entry::deserialize(d).map(PluginEntry::from)
+            }
+
+            /// A list of them.
+            pub mod list {
+                use serde::{Deserialize, Deserializer, Serializer};
+
+                use super::{Entry, PluginEntry};
+
+                pub fn serialize<S: Serializer>(list: &[PluginEntry], s: S) -> Result<S::Ok, S::Error> {
+                    s.collect_seq(list.iter().map(Entry::from))
+                }
+
+                pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<PluginEntry>, D::Error> {
+                    Vec::<Entry>::deserialize(d).map(|list| list.into_iter().map(PluginEntry::from).collect())
+                }
             }
         }
-    }
-
-    impl From<Entry> for PluginEntry {
-        fn from(e: Entry) -> Self {
-            PluginEntry {
-                id: e.id,
-                name: e.name,
-                version: e.version,
-                description: e.description,
-                author: e.author,
-                api: e.api,
-                access: e.access,
-                commands: e.commands,
-                widget: e.widget,
-                bytes: e.bytes,
-                sha256: e.sha256,
-                published: e.published,
-                versions: e.versions,
-                hosts: Vec::new(),
-                installs: None,
-            }
-        }
-    }
-
-    pub fn serialize<S: Serializer>(e: &PluginEntry, s: S) -> Result<S::Ok, S::Error> {
-        Entry::from(e).serialize(s)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<PluginEntry, D::Error> {
-        Entry::deserialize(d).map(PluginEntry::from)
-    }
-
-    /// A list of them.
-    pub mod list {
-        use serde::{Deserialize, Deserializer, Serializer};
-
-        use super::{Entry, PluginEntry};
-
-        pub fn serialize<S: Serializer>(list: &[PluginEntry], s: S) -> Result<S::Ok, S::Error> {
-            s.collect_seq(list.iter().map(Entry::from))
-        }
-
-        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<PluginEntry>, D::Error> {
-            Vec::<Entry>::deserialize(d).map(|list| list.into_iter().map(PluginEntry::from).collect())
-        }
-    }
+    };
 }
 
-/// An entry as the `…WithHosts` replies encode it: with [`PluginEntry::hosts`], without
-/// [`PluginEntry::installs`] (`serde(with)`), as servers and clients before [`PLUGIN_INSTALLS`]
-/// encode an entry.
-mod entry_without_installs {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+older_entry! {
+    /// An entry as the older plugin replies encode it: without [`PluginEntry::hosts`] (`serde(with)`).
+    entry_without_hosts {
+        id: String, name: String, version: String, description: String, author: String, api: u32, access: String, commands: Vec<String>,
+        widget: bool, bytes: u64, sha256: String, published: u64, versions: Vec<String>,
+    } else { hosts: Vec::new(), installs: None }
+}
 
-    use super::PluginEntry;
-
-    #[derive(Default, Serialize, Deserialize)]
-    #[serde(default)]
-    struct Entry {
-        id: String,
-        name: String,
-        version: String,
-        description: String,
-        author: String,
-        api: u32,
-        access: String,
-        commands: Vec<String>,
-        widget: bool,
-        bytes: u64,
-        sha256: String,
-        published: u64,
-        versions: Vec<String>,
-        hosts: Vec<String>,
-    }
-
-    impl From<&PluginEntry> for Entry {
-        fn from(e: &PluginEntry) -> Self {
-            let e = e.clone();
-            Entry {
-                id: e.id,
-                name: e.name,
-                version: e.version,
-                description: e.description,
-                author: e.author,
-                api: e.api,
-                access: e.access,
-                commands: e.commands,
-                widget: e.widget,
-                bytes: e.bytes,
-                sha256: e.sha256,
-                published: e.published,
-                versions: e.versions,
-                hosts: e.hosts,
-            }
-        }
-    }
-
-    impl From<Entry> for PluginEntry {
-        fn from(e: Entry) -> Self {
-            PluginEntry {
-                id: e.id,
-                name: e.name,
-                version: e.version,
-                description: e.description,
-                author: e.author,
-                api: e.api,
-                access: e.access,
-                commands: e.commands,
-                widget: e.widget,
-                bytes: e.bytes,
-                sha256: e.sha256,
-                published: e.published,
-                versions: e.versions,
-                hosts: e.hosts,
-                installs: None,
-            }
-        }
-    }
-
-    pub fn serialize<S: Serializer>(e: &PluginEntry, s: S) -> Result<S::Ok, S::Error> {
-        Entry::from(e).serialize(s)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<PluginEntry, D::Error> {
-        Entry::deserialize(d).map(PluginEntry::from)
-    }
-
-    /// A list of them.
-    pub mod list {
-        use serde::{Deserialize, Deserializer, Serializer};
-
-        use super::{Entry, PluginEntry};
-
-        pub fn serialize<S: Serializer>(list: &[PluginEntry], s: S) -> Result<S::Ok, S::Error> {
-            s.collect_seq(list.iter().map(Entry::from))
-        }
-
-        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<PluginEntry>, D::Error> {
-            Vec::<Entry>::deserialize(d).map(|list| list.into_iter().map(PluginEntry::from).collect())
-        }
-    }
+older_entry! {
+    /// An entry as the `…WithHosts` replies encode it: with [`PluginEntry::hosts`], without
+    /// [`PluginEntry::installs`] (`serde(with)`), as servers and clients before [`PLUGIN_INSTALLS`]
+    /// encode an entry.
+    entry_without_installs {
+        id: String, name: String, version: String, description: String, author: String, api: u32, access: String, commands: Vec<String>,
+        widget: bool, bytes: u64, sha256: String, published: u64, versions: Vec<String>, hosts: Vec<String>,
+    } else { installs: None }
 }
 
 /// A request on a plugin directory connection; each gets one [`PluginReply`], in order.
