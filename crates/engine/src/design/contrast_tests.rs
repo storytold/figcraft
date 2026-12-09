@@ -122,6 +122,20 @@ fn a_probe_reads_as_the_layer_does_and_keeps_the_fills_over_the_edited_one() {
 }
 
 #[test]
+fn a_text_ranges_probe_needs_its_paint_visible_and_blending_normally() {
+    let mut s = Session::new();
+    let f = frame(&mut s, "#FFFFFF");
+    let t = id(&ex(&mut s, "text.create", json!({"text": "Grey", "x": 20, "y": 20, "parent": f, "props": {"fontSize": 16, "fill": "#777777"}})));
+    let range = |s: &Session| super::contrast::probe(s.doc().unwrap(), t, Some(0), None);
+    assert!(range(&s).is_some(), "a plain solid range can be tried");
+    // The range's picker keeps its paint's visibility and blend mode: no line can be told then.
+    ex(&mut s, "text.style", json!({"id": t, "start": 0, "end": 4, "textFills": [{"type": "solid", "color": "#777777", "visible": false}]}));
+    assert!(range(&s).is_none(), "a hidden range paint");
+    ex(&mut s, "text.style", json!({"id": t, "start": 0, "end": 4, "textFills": [{"type": "solid", "color": "#777777", "blend": "multiply"}]}));
+    assert!(range(&s).is_none(), "a range paint that blends");
+}
+
+#[test]
 fn level_lines_part_the_passing_colours_from_the_failing_ones() {
     use figcraft_color::Hsb;
     let mut s = Session::new();

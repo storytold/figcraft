@@ -116,13 +116,15 @@ pub fn probe(doc: &Document, id: NodeId, at: Option<usize>, index: Option<usize>
     }
     let (fills, large) = layer_fills(n, at)?;
     let behind = backdrop(doc, n)?;
+    // The edited paint: fill `index`, or the first, which a text range's picker edits and writes
+    // in place of them all, keeping its visibility and blend mode.
+    let edited = fills.get(index.unwrap_or(0))?;
+    if !edited.visible {
+        return None;
+    }
+    solid(edited)?;
     let (mut under, mut over) = (behind, Vec::new());
     if let Some(index) = index {
-        let edited = fills.get(index)?;
-        if !edited.visible {
-            return None;
-        }
-        solid(edited)?;
         for (i, p) in fills.iter().enumerate().filter(|(i, p)| *i != index && p.visible) {
             let c = solid(p)?;
             if i < index {

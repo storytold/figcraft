@@ -126,6 +126,28 @@ fn libraries_opens_the_style_browser_in_the_pickers_place() {
     assert!(!nodes(&mut u).iter().any(|n| n.label() == Some("Libraries")));
 }
 
+// A colour variable picked in Libraries goes on the paint the colour picker edited, not the first.
+#[test]
+fn a_variable_from_libraries_binds_the_paint_the_picker_edited() {
+    let mut s = Session::new();
+    let r = id(s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap());
+    s.execute("node.set", &json!({"id": r, "fills": ["#FF0000", "#0000FF"]})).unwrap();
+    s.execute("variable.createCollection", &json!({"name": "Theme"})).unwrap();
+    s.execute("variable.create", &json!({"collection": "Theme", "name": "accent", "type": "color", "value": "#F24822"})).unwrap();
+    s.execute("select.set", &json!({"ids": [r]})).unwrap();
+    let mut u = Ui::new(s);
+    u.app.ui.style_grid = false;
+    u.app.ui.picker = Some(PickerTarget::Paint { fills: true, index: 1, ids: vec![r] });
+    click(&mut u, "Libraries");
+    nodes(&mut u);
+    click(&mut u, "accent");
+    let doc = u.app.session.doc().unwrap();
+    let n = doc.node(r).unwrap();
+    let bound = |paint| figcraft_engine::cmd::lists::paint_binding_key(n, true, paint).and_then(|k| n.bound.get(k));
+    assert!(bound(1).is_some(), "the second fill, the one edited, is bound: {:?}", n.bound);
+    assert!(bound(0).is_none(), "the first fill is left alone: {:?}", n.bound);
+}
+
 /// Swatches drawn in the picker: 14 pt squares with a 1 pt outline.
 fn swatches(u: &mut Ui) -> usize {
     let picker = u.ctx.memory(|m| m.area_rect(crate::colorpicker::window_id())).expect("the picker is open");
