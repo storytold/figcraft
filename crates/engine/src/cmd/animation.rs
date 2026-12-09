@@ -105,6 +105,25 @@ fn motion_mut(doc: &mut figcraft_doc::Document, node: figcraft_doc::NodeId) -> R
     doc.node_mut(node).map(|n| &mut n.motion).ok_or(EngineError::NoNode(node))
 }
 
+/// A value only the text layout knows: an Auto line height, which the layer's font sets.
+fn layout_value(node: &figcraft_doc::Node, prop: AnimProperty) -> Option<motion::AnimValue> {
+    (prop == AnimProperty::LineHeight).then(|| auto_line_height_percent(node)).flatten().map(motion::AnimValue::Scalar)
+}
+
+/// The line height an Auto line height lays a text layer out with, in % of its font size (the
+/// unit line height keys take): one line of its style laid out with an Auto line height.
+pub fn auto_line_height_percent(node: &figcraft_doc::Node) -> Option<f64> {
+    let style = &node.kind.text()?.style;
+    if style.line_height != figcraft_doc::LineHeight::Auto || style.font_size.is_nan() || style.font_size <= 0.0 {
+        return None;
+    }
+    let mut line = figcraft_doc::TextData::new("X");
+    line.style = style.clone();
+    line.auto_resize = figcraft_doc::TextAutoResize::WidthAndHeight;
+    let px = figcraft_text::layout_cached(&line, None, None).lines.first()?.height;
+    (px.is_finite() && px > 0.0).then(|| px / style.font_size * 100.0)
+}
+
 fn keyframe_add(s: &mut Session, p: &Value) -> Result<Value> {
     let time = num(p, "time").unwrap_or(0.0).max(0.0) as u32;
     let value: Option<motion::AnimValue> = parse("motion.keyframe", p, "value")?;
@@ -146,7 +165,7 @@ fn keyframe_add(s: &mut Session, p: &Value) -> Result<Value> {
             property.map_or_else(|| doc.node(*id).map(|n| n.motion.tracks.iter().map(|t| t.property).collect()).unwrap_or_default(), |p| vec![p]);
         let mut keys: Vec<(AnimProperty, motion::AnimValue)> = Vec::new();
         for prop in props {
-            let v = value.or_else(|| doc.node(*id).and_then(|n| motion::keyframed_value_at(n, prop, time as f64)));
+            let v = value.or_else(|| doc.node(*id).and_then(|n| motion::keyframed_value_at(n, prop, time as f64).or_else(|| layout_value(n, prop))));
             if let Some(v) = v {
                 keys.push((prop, v));
             }
@@ -440,6 +459,77 @@ mod tests {
         // A read-only document refuses the edit.
         s.execute("version.preview", &json!({"index": 0})).expect("preview");
         assert!(s.execute("motion.keyframe", &json!({"ids": [text], "property": "Line height", "value": {"Scalar": 150.0}})).is_err());
+    }
+
+    /// All three text tracks played through the text layout itself: an auto-width layer and a
+    /// fixed-width, auto-height one that wraps, both keyed from their defaults the way the
+    /// inspector's diamonds key them.
+    #[test]
+    fn every_text_track_plays_through_the_text_layout() {
+        use figcraft_doc::anim::motion::{self, AnimProperty, AnimValue};
+        use figcraft_doc::{LetterSpacing, LineHeight, NodeId, TextAutoResize};
+        let mut s = Session::new();
+        let page = s.page().expect("a page");
+        let words = "Motion lays this text out again at every frame of the timeline";
+        let create = |s: &mut Session, extra: serde_json::Value| {
+            let mut p = json!({"text": words, "x": 0, "y": 0, "props": {"fontSize": 12}});
+            if let (Some(p), Some(e)) = (p.as_object_mut(), extra.as_object()) {
+                p.extend(e.clone());
+            }
+            NodeId(s.execute("text.create", &p).expect("text")["id"].as_u64().expect("id"))
+        };
+        let hug = create(&mut s, json!({}));
+        let wrap = create(&mut s, json!({"width": 120}));
+        let doc = s.doc().expect("doc");
+        let kinds = |id: NodeId| doc.node(id).and_then(|n| n.kind.text()).map(|t| (t.auto_resize, t.style.line_height));
+        assert_eq!(kinds(hug), Some((TextAutoResize::WidthAndHeight, LineHeight::Auto)), "a default text");
+        assert_eq!(kinds(wrap), Some((TextAutoResize::Height, LineHeight::Auto)));
+        let auto = super::auto_line_height_percent(doc.node(hug).expect("hug")).expect("the font's line height");
+
+        for id in [hug, wrap] {
+            // The diamond: a key from the layer's own values, the Auto line height included.
+            for prop in ["Font size", "Line height", "Letter spacing"] {
+                let added = s.execute("motion.keyframe", &json!({"ids": [id.0], "property": prop, "time": 0})).expect("key");
+                assert_eq!(added["added"], 1, "{prop} keyed on a default text");
+            }
+            for (prop, v) in [("Font size", 24.0), ("Line height", 200.0), ("Letter spacing", 10.0)] {
+                s.execute("motion.keyframe", &json!({"ids": [id.0], "property": prop, "time": 1000, "value": {"Scalar": v}})).expect("key");
+            }
+        }
+        let doc = s.doc().expect("doc");
+        let first = doc.node(hug).and_then(|n| n.motion.track(AnimProperty::LineHeight)).map(|t| t.keys[0].value);
+        assert_eq!(first, Some(AnimValue::Scalar(auto)), "the Auto line height keyed as its percentage");
+
+        let frame = |t: f64| motion::evaluate_measured(doc, page, t, &figcraft_text::auto_size);
+        let (start, mid, end) = (frame(0.0), frame(500.0), frame(1000.0));
+        for id in [hug, wrap] {
+            // Keyed at its own values, the first frame shows the layer as it is.
+            let (before, at0) = (doc.node(id).expect("node"), start.node(id).expect("node"));
+            assert!((at0.width - before.width).abs() < 1e-6 && (at0.height - before.height).abs() < 1e-6, "no jump at the first key");
+            let style = mid.node(id).and_then(|n| n.kind.text()).map(|t| t.style.clone()).expect("text");
+            assert_eq!(style.font_size, 18.0, "halfway between 12 and 24");
+            assert!(matches!(style.line_height, LineHeight::Percent(p) if (p - (auto + 200.0) / 2.0).abs() < 1e-9), "{:?}", style.line_height);
+            assert_eq!(style.letter_spacing, LetterSpacing::Percent(5.0));
+        }
+        // Each frame's box is the one the layout gives its animated text.
+        let lines = |doc: &figcraft_doc::Document, id: NodeId| {
+            let n = doc.node(id).expect("node");
+            figcraft_text::layout(n.kind.text().expect("text"), Some(120.0), None).lines.len()
+        };
+        let mut last = (0.0, 0.0, 0.0);
+        for out in [&start, &mid, &end] {
+            let (h, w) = (out.node(hug).expect("hug"), out.node(wrap).expect("wrap"));
+            assert_eq!(Some((h.width, h.height)), figcraft_text::auto_size(h), "the auto-width box");
+            let wrapped = figcraft_text::layout(w.kind.text().expect("text"), Some(120.0), None).height.max(1.0);
+            assert_eq!((w.width, w.height), (120.0, wrapped), "the auto-height box keeps its width and wraps in it");
+            assert!(h.width >= last.0 && h.height > last.1 && w.height > last.2, "the boxes grow with the text");
+            last = (h.width, h.height, w.height);
+        }
+        // Where the fonts have glyph widths, the growing text also takes more lines.
+        if start.node(hug).expect("hug").width > 1.0 {
+            assert!(end.node(hug).expect("hug").width > start.node(hug).expect("hug").width);
+            assert!(lines(&end, wrap) > lines(&start, wrap), "{} → {} lines", lines(&start, wrap), lines(&end, wrap));
+        }
     }
 
     #[test]

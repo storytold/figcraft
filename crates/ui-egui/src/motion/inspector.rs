@@ -237,24 +237,21 @@ fn appearance_body(app: &mut FigApp, ui: &mut Ui, layer: NodeId, t: &Tokens) {
     });
 }
 
-/// A text layer's font size, letter spacing and line height. Spacing and line height are keyed in
-/// the unit the layer sets them in; an Auto line height is keyed as a percentage.
+/// A text layer's font size, line height and letter spacing, in the Typography fields' order.
+/// Line height and letter spacing are keyed in % of the font size, whatever unit the layer uses.
 fn text_body(app: &mut FigApp, ui: &mut Ui, layer: NodeId, t: &Tokens) {
     let col = widgets::col_width(ui.available_width()) - 16.0;
-    let style = app.session.doc().ok().and_then(|d| d.node(layer)).and_then(|n| n.kind.text()).map(|t| t.style.clone()).unwrap_or_default();
-    let spacing = if matches!(style.letter_spacing, figcraft_doc::LetterSpacing::Pixels(_)) { "px" } else { "%" };
-    let height = if matches!(style.line_height, figcraft_doc::LineHeight::Pixels(_)) { "px" } else { "%" };
     widgets::sublabels(ui, tr("Font size"), None);
     row(ui, ROW_H, |ui| {
         field(app, ui, layer, AnimProperty::FontSize, 0, "px", col);
         diamond(app, ui, layer, AnimProperty::FontSize, t);
     });
-    widgets::sublabels(ui, tr("Letter spacing"), Some(tr("Line height")));
+    widgets::sublabels(ui, tr("Line height"), Some(tr("Letter spacing")));
     row(ui, ROW_H, |ui| {
-        field(app, ui, layer, AnimProperty::LetterSpacing, 0, spacing, col);
-        diamond(app, ui, layer, AnimProperty::LetterSpacing, t);
-        field(app, ui, layer, AnimProperty::LineHeight, 0, height, col);
+        field(app, ui, layer, AnimProperty::LineHeight, 0, "%", col);
         diamond(app, ui, layer, AnimProperty::LineHeight, t);
+        field(app, ui, layer, AnimProperty::LetterSpacing, 0, "%", col);
+        diamond(app, ui, layer, AnimProperty::LetterSpacing, t);
     });
 }
 
@@ -271,7 +268,15 @@ fn field(app: &mut FigApp, ui: &mut Ui, layer: NodeId, prop: AnimProperty, idx: 
 
 fn value_of(app: &FigApp, layer: NodeId, prop: AnimProperty, idx: usize) -> Option<f64> {
     let t = app.ui.motion.playhead_ms;
-    let v = app.session.doc().ok().and_then(|d| d.node(layer)).and_then(|n| motion::value_at(n, prop, t))?;
+    // An Auto line height shows the percentage its font lays it out with, the value its key takes.
+    let v = app.session.doc().ok().and_then(|d| d.node(layer)).and_then(|n| {
+        motion::value_at(n, prop, t).or_else(|| {
+            (prop == AnimProperty::LineHeight)
+                .then(|| figcraft_engine::cmd::animation::auto_line_height_percent(n))
+                .flatten()
+                .map(motion::AnimValue::Scalar)
+        })
+    })?;
     match v {
         motion::AnimValue::Scalar(x) => Some(x * prop.display_factor()),
         motion::AnimValue::Vec2(p) => Some(if idx == 0 { p.x } else { p.y }),
@@ -387,5 +392,30 @@ pub(crate) fn add_clip(app: &mut FigApp, layer: NodeId, kind: ClipKind) {
         app.ui.motion.clip_popover = Some((layer, id));
         app.ui.motion.clip_just_opened = true;
         app.ui.motion.easing_target = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AnimProperty, add_key, value_of};
+
+    /// The Text section's diamonds on a new text layer, whose line height is Auto: each adds the
+    /// keyframe it then selects, at the value the field showed.
+    #[test]
+    fn the_text_diamonds_key_a_default_text_layer() {
+        let mut s = figcraft_engine::Session::new();
+        let created = s.execute("text.create", &serde_json::json!({"text": "Hello", "x": 0, "y": 0})).unwrap();
+        let layer = figcraft_doc::NodeId(created["id"].as_u64().unwrap());
+        s.execute("select.set", &serde_json::json!({"ids": [layer]})).unwrap();
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        crate::motion::set_open(&mut u.app, true);
+        for prop in [AnimProperty::FontSize, AnimProperty::LineHeight, AnimProperty::LetterSpacing] {
+            let shown = value_of(&u.app, layer, prop, 0).unwrap_or_else(|| panic!("{prop:?} shows a value"));
+            add_key(&mut u.app, layer, prop, 0);
+            let doc = u.app.session.doc().unwrap();
+            let key = doc.node(layer).unwrap().motion.track(prop).and_then(|t| t.key_at(0)).map(|k| k.value);
+            assert_eq!(key, Some(figcraft_doc::anim::motion::AnimValue::Scalar(shown)), "{prop:?} keyed at the shown value");
+            assert!(u.app.ui.motion.selected.is_some_and(|k| k.property == prop && k.time_ms == 0));
+        }
     }
 }

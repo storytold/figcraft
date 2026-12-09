@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 /// counter-clockwise, the same number the Rotation field shows.
 ///
 /// The text properties ([`AnimProperty::is_text`]) animate a text layer only: font size in px,
-/// letter spacing and line height in the unit the layer's style sets them in (px or %).
+/// line height and letter spacing as a percentage of the font size, whatever unit the layer's
+/// style sets them in, so a key keeps its value when that unit changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum AnimProperty {
     /// Layout position (x, y) of the node's unrotated, unscaled box in its parent, in px.
@@ -29,12 +30,12 @@ pub enum AnimProperty {
     CornerRadius,
     /// Font size of a text layer in px. Chars of other sizes keep their proportion to it.
     FontSize,
-    /// Letter spacing of a text layer, in its style's unit (px or %). Chars set otherwise in the
-    /// same unit keep their offset from it.
-    LetterSpacing,
-    /// Line height of a text layer, in its style's unit (px or %). An Auto line height has no
-    /// number to start from: a keyframe given one sets it as a percentage of the font size.
+    /// Line height of a text layer in % of its font size; written back in the style's own unit
+    /// (an Auto line height becomes a percentage). Chars set otherwise keep their offset from it.
     LineHeight,
+    /// Letter spacing of a text layer in % of its font size; written back in the style's own
+    /// unit. Chars set otherwise keep their offset from it.
+    LetterSpacing,
     /// Colour of the first solid fill (a node without one cannot animate this).
     FillColor,
     /// Colour of the first solid stroke paint.
@@ -72,8 +73,8 @@ impl AnimProperty {
         AnimProperty::Opacity,
         AnimProperty::CornerRadius,
         AnimProperty::FontSize,
-        AnimProperty::LetterSpacing,
         AnimProperty::LineHeight,
+        AnimProperty::LetterSpacing,
         AnimProperty::FillColor,
         AnimProperty::StrokeColor,
         AnimProperty::StrokeWeight,
@@ -95,8 +96,8 @@ impl AnimProperty {
             AnimProperty::Opacity => "Opacity",
             AnimProperty::CornerRadius => "Corner radius",
             AnimProperty::FontSize => "Font size",
-            AnimProperty::LetterSpacing => "Letter spacing",
             AnimProperty::LineHeight => "Line height",
+            AnimProperty::LetterSpacing => "Letter spacing",
             AnimProperty::FillColor => "Fill",
             AnimProperty::StrokeColor => "Stroke",
             AnimProperty::StrokeWeight => "Stroke weight",
@@ -135,14 +136,12 @@ impl AnimProperty {
         }
     }
 
-    /// Unit suffix of the displayed value ("px", "%", "°"; empty for colours, and for letter
-    /// spacing and line height, whose unit is the layer's own).
+    /// Unit suffix of the displayed value ("px", "%", "°"; empty for colours).
     pub fn unit(&self) -> &'static str {
         match self {
-            AnimProperty::Opacity | AnimProperty::Scale => "%",
+            AnimProperty::Opacity | AnimProperty::Scale | AnimProperty::LineHeight | AnimProperty::LetterSpacing => "%",
             AnimProperty::Rotation => "°",
             AnimProperty::FillColor | AnimProperty::StrokeColor | AnimProperty::ShadowColor => "",
-            AnimProperty::LetterSpacing | AnimProperty::LineHeight => "",
             _ => "px",
         }
     }
@@ -291,10 +290,11 @@ mod tests {
     #[test]
     fn text_properties_group_under_text_in_inspector_order() {
         let text: Vec<AnimProperty> = AnimProperty::ALL.into_iter().filter(AnimProperty::is_text).collect();
-        assert_eq!(text, [AnimProperty::FontSize, AnimProperty::LetterSpacing, AnimProperty::LineHeight]);
+        // The Typography fields' order: size, line height, letter spacing.
+        assert_eq!(text, [AnimProperty::FontSize, AnimProperty::LineHeight, AnimProperty::LetterSpacing]);
         assert!(text.iter().all(|p| p.group() == Some("Text") && p.kind() == super::ValueKind::Scalar));
         let at = |p| AnimProperty::ALL.iter().position(|q| *q == p).unwrap();
-        assert!(at(AnimProperty::CornerRadius) < at(AnimProperty::FontSize) && at(AnimProperty::LineHeight) < at(AnimProperty::FillColor));
+        assert!(at(AnimProperty::CornerRadius) < at(AnimProperty::FontSize) && at(AnimProperty::LetterSpacing) < at(AnimProperty::FillColor));
         assert_eq!(AnimProperty::Opacity.group(), None);
     }
 }

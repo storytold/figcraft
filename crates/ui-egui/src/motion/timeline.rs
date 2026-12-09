@@ -1490,7 +1490,7 @@ mod tests {
                 _ => r.label.clone(),
             })
             .collect();
-        assert_eq!(rows[1..], ["Opacity", "[Text]", "Font size", "Letter spacing", "Line height"], "{rows:?}");
+        assert_eq!(rows[1..], ["Opacity", "[Text]", "Font size", "Line height", "Letter spacing"], "{rows:?}");
     }
 
     #[test]
