@@ -109,15 +109,16 @@ fn session_secret(short: bool) -> Result<String, String> {
     }
 }
 
-/// A view-only secret for a session whose edit secret is `edit`: of the same kind, never the same.
-fn view_secret(short: bool, edit: &str) -> Result<String, String> {
+/// Another secret (`what`: view-only, comment) for a session whose secrets so far are `taken`: of
+/// the same kind, never one of them.
+fn other_secret(short: bool, taken: &[&str], what: &str) -> Result<String, String> {
     for _ in 0..3 {
-        let view = session_secret(short)?;
-        if view != edit {
-            return Ok(view);
+        let other = session_secret(short)?;
+        if !taken.contains(&other.as_str()) {
+            return Ok(other);
         }
     }
-    Err("couldn't make a view-only secret".into())
+    Err(format!("couldn't make a {what} secret"))
 }
 
 /// This machine's address on the local network: the interface the default route leaves by (no
@@ -168,7 +169,8 @@ impl LiveLink for NetLink {
     }
 
     /// Host the open file on `o.bind`: a join code's short secret when `o.short`, and a second,
-    /// view-only secret with its invite link when `o.view`.
+    /// view-only secret with its invite link when `o.view`, and a comment secret with its own when
+    /// `o.comment`.
     fn host(&mut self, session: SessionId, o: HostOptions) -> Result<SessionInfo, String> {
         let ip = match o.bind {
             Bind::Local => IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -180,7 +182,10 @@ impl LiveLink for NetLink {
         let file = if o.short { code::LOCAL_FILE.to_string() } else { token::file_id()? };
         let token = session_secret(o.short)?;
         // A way in for looking only: a second secret of the same kind, never the edit one.
-        let view_token = o.view.then(|| view_secret(o.short, &token)).transpose()?;
+        let view_token = o.view.then(|| other_secret(o.short, &[&token], "view-only")).transpose()?;
+        // A way in for looking and commenting: a third, never either of the others.
+        let taken: Vec<&str> = std::iter::once(token.as_str()).chain(view_token.as_deref()).collect();
+        let comment_token = o.comment.then(|| other_secret(o.short, &taken, "comment")).transpose()?;
         let inbox = self.sessions.inbox();
         let doc = (*o.doc).clone();
         let pages = doc.pages.iter().map(|p| PageInfo { id: p.0, name: doc.node(*p).map(|n| n.name.clone()).unwrap_or_default() }).collect();
@@ -191,6 +196,7 @@ impl LiveLink for NetLink {
             file: file.clone(),
             token: token.clone(),
             view_token: view_token.clone(),
+            comment_token: comment_token.clone(),
             doc,
             name: o.name,
             limits: self.limits,
@@ -205,8 +211,11 @@ impl LiveLink for NetLink {
         // Listening on every interface (`0.0.0.0`, `::`), the links name an address others reach.
         let at = reachable(host.addr()).to_string();
         let server = host.endpoint(at.clone());
-        let view =
-            view_token.map(|v| Invite { server: server.clone(), file: file.clone(), token: v }).map(|v| WayIn { link: v.link(), url: v.url() });
+        let way_in = |token: String| {
+            let i = Invite { server: server.clone(), file: file.clone(), token };
+            WayIn { link: i.link(), url: i.url() }
+        };
+        let (view, comment) = (view_token.map(way_in), comment_token.map(way_in));
         let invite = Invite { server, file, token };
         let info = SessionInfo {
             role: Role::Host,
@@ -221,6 +230,7 @@ impl LiveLink for NetLink {
             network: !ip.is_loopback(),
             access: Access::Edit,
             view,
+            comment,
         };
         self.started(session, Active::Host(host), inbox);
         Ok(info)

@@ -309,7 +309,8 @@ struct Parked {
 const PARK_FOR: std::time::Duration = std::time::Duration::from_secs(60);
 /// Most files kept loaded after everyone left (the one parked longest goes first).
 const MAX_PARKED: usize = 16;
-/// Most bytes (on disk) of the files kept loaded after everyone left.
+/// Most bytes of the files kept loaded after everyone left, counted on disk (their snapshots and
+/// logs): loaded, a file takes several times that in memory.
 const MAX_PARKED_BYTES: u64 = 256 << 20;
 /// How often, at most, a file's `opened` time is written while it keeps being opened (seconds):
 /// expiry counts in days, so it needn't be written at every join and leave.

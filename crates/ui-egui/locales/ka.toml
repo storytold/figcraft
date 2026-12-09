@@ -422,7 +422,6 @@ status = "draft — reviewed by a native speaker, awaiting a maintainer's approv
 "Contextual alternates" = "კონტექსტური ალტერნატივები"
 "Contrast" = "კონტრასტი"
 "Contrast: no solid color behind" = "კონტრასტი: უკან ერთფეროვანი ფონი არ არის"
-"Contrast {ratio}:1" = "კონტრასტი {ratio}:1"
 "Contrast {ratio}:1, fails {level}" = "კონტრასტი {ratio}:1, არ აკმაყოფილებს {level}-ს"
 "Contrast {ratio}:1, passes {level}" = "კონტრასტი {ratio}:1, აკმაყოფილებს {level}-ს"
 "Contributors" = "მონაწილეები"

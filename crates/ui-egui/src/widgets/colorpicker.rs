@@ -595,9 +595,12 @@ fn hue_color(ctx: &egui::Context, h: f32) -> Color32 {
     doc_c32(ctx, Hsb { h, s: 1.0, b: 1.0 }.to_color())
 }
 
-/// Draw the saturation/value square and its knob, updating `hsb.s` and `hsb.b` on click or
-/// drag; returns `(changed, done)`.
-fn sv_square(ui: &mut Ui, rect: Rect, hsb: &mut Hsb) -> (bool, bool) {
+/// Side of the saturation/brightness square: the picker's width less 16 points on either side.
+const AREA: f32 = 208.0;
+
+/// Draw the saturation/value square, `lines` over it (saturation, brightness, both 0..=1) and its
+/// knob, updating `hsb.s` and `hsb.b` on click or drag; returns `(changed, done)`.
+fn sv_square(ui: &mut Ui, rect: Rect, hsb: &mut Hsb, lines: &[Vec<(f32, f32)>]) -> (bool, bool) {
     // White → hue horizontally, then transparent → black vertically.
     let mut m = Mesh::default();
     let hc = hue_color(ui.ctx(), hsb.h);
@@ -620,6 +623,12 @@ fn sv_square(ui: &mut Ui, rect: Rect, hsb: &mut Hsb) -> (bool, bool) {
     m2.add_triangle(0, 1, 2);
     m2.add_triangle(0, 2, 3);
     ui.painter().add(m2);
+    // A white line with a dark edge, seen on any hue and brightness.
+    for line in lines {
+        let points: Vec<_> = line.iter().map(|&(s, b)| pos2(rect.min.x + s * rect.width(), rect.min.y + (1.0 - b) * rect.height())).collect();
+        ui.painter().add(egui::Shape::line(points.clone(), Stroke::new(3.0, Color32::from_black_alpha(80))));
+        ui.painter().add(egui::Shape::line(points, Stroke::new(1.5, Color32::WHITE)));
+    }
     let resp = ui.interact(rect, Id::unique("cp_sv"), Sense::click_and_drag());
     let mut changed = false;
     if (resp.dragged() || resp.clicked() || resp.drag_started())
@@ -778,23 +787,45 @@ fn upload_image(app: &mut FigApp, target: &PickerTarget) {
     // Camera raw files fill as the image they develop to; a video fills as a video.
     let files: Vec<&str> =
         IMAGE_FILES.iter().chain(figcraft_format::raw::openable_extensions()).chain(&figcraft_format::video::EXTENSIONS).copied().collect();
-    app.pick_file(tr("Choose image"), &files, true, move |app, file| {
-        if let Some(mut params) = image_params(app, &target) {
-            for key in ["path", "data"] {
-                if let Some(v) = file.get(key) {
-                    params[key] = v.clone();
-                }
+    app.pick_file(tr("Choose image"), &files, true, move |app, file| take_picked_file(app, &target, &file));
+}
+
+/// Make the picked `file` (its `path`, or its `data` where there are no paths) `target`'s image.
+pub(crate) fn take_picked_file(app: &mut FigApp, target: &PickerTarget, file: &serde_json::Value) {
+    if let Some(mut params) = image_params(app, target) {
+        for key in ["path", "data"] {
+            if let Some(v) = file.get(key) {
+                params[key] = v.clone();
             }
-            app.run("image.replace", params);
-            return;
         }
-        let Some(bytes) = picked_bytes(&file) else { return };
-        let Some(hash) = app.session.doc_mut().ok().and_then(|d| figcraft_format_add(d, bytes)) else { return };
-        if let Some(mut paint) = current_paint(app, &target) {
-            paint.kind = Paint::image(hash, ImageScaleMode::Fill).kind;
-            write(app, &target, &paint, false);
+        app.run("image.replace", params);
+        return;
+    }
+    let Some(bytes) = picked_bytes(file) else { return };
+    if let Some(hash) = add_picked_image(app, bytes) {
+        fill_with_image(app, target, hash);
+    }
+}
+
+/// Register a picked file's `bytes` as the image commands do (a video, a camera raw file, any
+/// image that decodes); `None`, with a toast saying why, for one that can't be used.
+fn add_picked_image(app: &mut FigApp, bytes: Vec<u8>) -> Option<String> {
+    let added = app.session.doc_mut().ok().map(|d| figcraft_engine::cmd::create::add_readable_image(d, bytes))?;
+    match added {
+        Ok((hash, _, _)) => Some(hash),
+        Err(why) => {
+            app.toast(why);
+            None
         }
-    });
+    }
+}
+
+/// Make `target`'s paint an image fill of `hash`, as a region's own fill takes a picked file.
+fn fill_with_image(app: &mut FigApp, target: &PickerTarget, hash: String) {
+    if let Some(mut paint) = current_paint(app, target) {
+        paint.kind = Paint::image(hash, ImageScaleMode::Fill).kind;
+        write(app, target, &paint, false);
+    }
 }
 
 /// The image `hash` as a texture at most `side` pixels across, kept while it stays the one shown.
@@ -1187,6 +1218,9 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
     // popover's chrome now; the picker keeps its body. Its area id is [`window_id`], the one the
     // style picker looks up to tell a press in here from one outside.
     let mut pop = app.ui.picker_popover.take().unwrap_or_else(|| Popover::with_id(window_id(), tr("Custom")).pad(0.0));
+    // Beside the title, Libraries opens the style browser in the picker's place for the paints a
+    // style can go on.
+    pop.tab = libraries_tab(app, &target).then(|| tr("Libraries").to_string());
     // Sampling a colour from the canvas — the eyedropper this picker's own button started, or the
     // colour it just sampled — is the press, not a press outside: neither may close the picker.
     let picking = app.session.tool.pick_only || app.session.tool.picked.is_some();
@@ -1257,8 +1291,21 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
                 .filter(|(_, _, _, rgba)| *rgba == color.to_rgba8())
                 .map(|(h, s, b, _)| Hsb { h, s, b })
                 .unwrap_or_else(|| Hsb::from_color(color));
-            let (sq, _) = ui.allocate_exact_size(vec2(240.0, 240.0), Sense::hover());
-            let (c1, d1) = sv_square(ui, sq, &mut hsb);
+            // The colour area, inset from the picker's sides as its other rows are.
+            let (area, _) = ui.allocate_exact_size(vec2(240.0, AREA), Sense::hover());
+            let sq = Rect::from_center_size(area.center(), vec2(AREA, AREA));
+            // With the contrast section open, lines on the area part the colours of this hue (at
+            // this alpha) that reach the level chosen from those that don't.
+            let lines = match (&paint.kind, app.session.prefs.contrast_open) {
+                (PaintKind::Solid { .. }, true) => contrast_probe(app, &target)
+                    .map(|p| {
+                        let needed = p.contrast(color).needed(app.session.prefs.contrast_aaa);
+                        p.level_lines(hsb.h, color.a, needed, 48)
+                    })
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            let (c1, d1) = sv_square(ui, sq, &mut hsb, &lines);
             // The eyedropper at the start of the hue and alpha rows (their right end when
             // mirrored); the sliders themselves keep running from left to right, as values do.
             let rtl = widgets::rtl(ui);
@@ -1325,30 +1372,13 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
                 contrast_row(app, ui, id, at, &t);
             }
         }
-        // Colours used on this page.
-        let doc_colors = page_colors(app, ui);
-        if !doc_colors.is_empty() {
-            widgets::start_row(ui, 16.0, |ui| {
-                widgets::label(ui, tr("On this page"), t.text_secondary);
-            });
+        // The colours used on this page or the recent ones, as the dropdown over them chooses.
+        let sources = [page_colors(app, ui), app.session.recent_colors.iter().take(14).copied().collect()];
+        if let Some(chosen) = swatch_source(ui, &sources) {
             // Inset on both sides: `add_space` would only indent the first row of a wrap.
             inset(ui, |ui| {
-                for c in &doc_colors {
+                for c in sources.get(chosen).into_iter().flatten() {
                     if widgets::swatch(ui, &Paint::solid(*c), 14.0).on_hover_text(c.to_hex()).clicked() {
-                        set_color(app, &target, &mut paint, *c, sel_stop_id, ui);
-                    }
-                }
-            });
-        }
-        // Recent colours.
-        let recent = app.session.recent_colors.clone();
-        if !recent.is_empty() {
-            widgets::start_row(ui, 16.0, |ui| {
-                widgets::label(ui, tr("Recent"), t.text_secondary);
-            });
-            inset(ui, |ui| {
-                for c in recent.iter().take(14) {
-                    if widgets::swatch(ui, &Paint::solid(*c), 14.0).clicked() {
                         set_color(app, &target, &mut paint, *c, sel_stop_id, ui);
                     }
                 }
@@ -1359,6 +1389,8 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
     if closed {
         set_image_pending(ctx, None);
         close(app);
+    } else if pop.tab_clicked && crate::style_picker::open_for_paint(app, &target, pop.rect.min.y) {
+        set_image_pending(ctx, None);
     } else if app.ui.picker.is_some() {
         // Kept only while the picker is open: a body that closed it (the eyedropper) doesn't leave
         // a stale place for the next picker to inherit.
@@ -1399,6 +1431,32 @@ pub fn close(app: &mut FigApp) {
     clear_picker_ui(app);
 }
 
+/// The colours the swatches under the dropdown can show, in its order: the page's, the recent ones.
+const SWATCH_SOURCES: [&str; 2] = [tr_noop("On this page"), tr_noop("Recent colors")];
+
+/// The dropdown over the picker's swatches: which of `sources` (as [`SWATCH_SOURCES`] names them)
+/// they show, kept while the app runs. A source without colours isn't offered, and the one chosen
+/// gives way to the first that has some; None, drawing nothing, when none has.
+fn swatch_source(ui: &mut Ui, sources: &[Vec<Color>; 2]) -> Option<usize> {
+    let id = Id::unique("cp_swatch_source");
+    let offered: Vec<usize> = (0..sources.len()).filter(|i| sources.get(*i).is_some_and(|s| !s.is_empty())).collect();
+    let kept: usize = ui.data(|d| d.get_temp(id)).unwrap_or(0);
+    let chosen = if offered.contains(&kept) { kept } else { *offered.first()? };
+    widgets::start_row(ui, 16.0, |ui| {
+        let resp = widgets::start_dropdown(ui, tr(SWATCH_SOURCES.get(chosen).copied().unwrap_or_default()), 112.0, None)
+            .on_hover_text(tr("Colors to pick from"));
+        crate::right::menu_popup(&resp).show(|ui| {
+            for i in &offered {
+                if crate::right::menu_check(ui, *i == chosen, tr(SWATCH_SOURCES.get(*i).copied().unwrap_or_default()), "") {
+                    ui.data_mut(|d| d.insert_temp(id, *i));
+                    ui.close();
+                }
+            }
+        });
+    });
+    Some(ui.data(|d| d.get_temp(id)).filter(|i| offered.contains(i)).unwrap_or(chosen))
+}
+
 /// Swatches wrapped in rows inset 16 points from both sides of the picker, from its start edge
 /// (the right when mirrored).
 fn inset(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
@@ -1437,19 +1495,44 @@ fn contrast_layer(app: &FigApp, target: &PickerTarget) -> Option<(NodeId, Option
     }
 }
 
+/// What the contrast lines try colours with: the edited fill of [`contrast_layer`]'s layer (all of
+/// a text range's fills, which the picker replaces with its one).
+fn contrast_probe(app: &FigApp, target: &PickerTarget) -> Option<figcraft_engine::contrast::FillProbe> {
+    let (id, at) = contrast_layer(app, target)?;
+    let index = match target {
+        PickerTarget::Paint { index, .. } => Some(*index),
+        _ => None,
+    };
+    figcraft_engine::contrast::probe(app.session.doc().ok()?, id, at, index)
+}
+
+/// Whether the picker's header has Libraries: for the paints a style can go on, a layer's fills or
+/// strokes (not a region's of a vector being edited) and a Selection colors row's.
+fn libraries_tab(app: &FigApp, target: &PickerTarget) -> bool {
+    match target {
+        PickerTarget::Paint { .. } => !region_backed(app, target),
+        PickerTarget::SelectionColor { .. } => true,
+        _ => false,
+    }
+}
+
 /// A ratio as the contrast row shows it: one decimal, rounded down ("4.4" for 4.48), no ".0".
 fn ratio_text(ratio: f32) -> String {
     figcraft_engine::contrast::floor_to(ratio, 1).to_string()
 }
 
-/// The WCAG contrast of the edited fill against what is behind its layer, with a pass or fail mark
-/// (a check or a cross, not colour alone) for the level chosen beside it, kept in the preferences.
+/// The contrast section: a header that opens and closes it, with the WCAG contrast of the edited
+/// fill against what is behind its layer at its other end and a pass or fail mark (a check or a
+/// cross, not colour alone) for the level chosen. Open, it shows what that level needs and the
+/// AA or AAA choice, and the colour area draws its lines. Both are kept in the preferences.
 fn contrast_row(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Option<usize>, t: &Tokens) {
     let contrast = app.session.doc().ok().and_then(|d| figcraft_engine::contrast::of_layer(d, id, at));
     let aaa = app.session.prefs.contrast_aaa;
+    let open = app.session.prefs.contrast_open;
     let level = if aaa { "AAA" } else { "AA" };
-    // What the row shows, its accessible name and description, and the pass or fail mark.
-    let (shown, name, why, mark) = match contrast {
+    // What the header's end shows, its accessible name and description, the pass or fail mark,
+    // and what the level needs.
+    let (shown, name, why, mark, needs) = match contrast {
         Some(c) => {
             let ratio = ratio_text(c.ratio);
             let pass = c.passes(aaa);
@@ -1458,30 +1541,70 @@ fn contrast_row(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Option<usize>, t:
             let needed = ratio_text(c.needed(aaa));
             let why =
                 trf("{level} needs {needed}:1 against {backdrop}", &[("level", &level), ("needed", &needed), ("backdrop", &c.backdrop.to_css_hex())]);
+            let needs = trf("{level} needs {needed}:1", &[("level", &level), ("needed", &needed)]);
             let mark = if pass { (Icon::Check, t.icon) } else { (Icon::Close, t.danger) };
-            (trf("Contrast {ratio}:1", &[("ratio", &ratio)]), name, why, Some(mark))
+            (format!("{ratio}:1"), name, why, Some(mark), Some(needs))
         }
         None => {
-            let shown = tr("Contrast: no solid color behind").to_string();
+            let name = tr("Contrast: no solid color behind").to_string();
             let why = tr("The contrast can't be told when a gradient, image or blend mode is in this fill or behind the layer").to_string();
-            (shown.clone(), shown, why, None)
+            (tr("No solid color behind").to_string(), name, why, None, None)
         }
     };
+    let rtl = widgets::rtl(ui);
+    // 1. The header, inset 16 from the picker's sides: the chevron and "Contrast" at its start.
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), widgets::FIELD_H), Sense::hover());
+    let inner = Rect::from_min_max(pos2(row.min.x + 16.0, row.min.y), pos2(row.max.x - 16.0, row.max.y));
+    let label = tr("Contrast");
+    let title = ui.painter().layout_no_wrap(label.to_string(), regular(11.0), t.text_secondary);
+    // The chevron's box starts 6 before the inset, so the chevron itself lines up with the rows'.
+    let toggle_r = widgets::flip_rect(rtl, row, Rect::from_min_size(pos2(inner.min.x - 6.0, row.min.y), vec2(title.size().x + 26.0, row.height())));
+    let toggle = ui.interact(toggle_r, Id::unique("cp_contrast_open"), Sense::click());
+    // A disclosure, not the button a tip would name it as.
+    let toggle = toggle.on_hover_text(tr("Show the level's choice and where colors pass on the color area"));
+    crate::a11y::disclosure(&toggle, label, open);
+    if toggle.hovered() {
+        ui.painter().rect_filled(toggle_r, CornerRadius::same(4), t.hover);
+    }
+    let chevron = Rect::from_center_size(pos2(widgets::flip_x(rtl, toggle_r, toggle_r.min.x + 11.0), row.center().y), vec2(10.0, 10.0));
+    icons::paint(ui.painter(), chevron, widgets::disclosure_icon(open, rtl), t.icon_secondary);
+    let title_x = if rtl { toggle_r.max.x - 22.0 - title.size().x } else { toggle_r.min.x + 22.0 };
+    ui.painter().galley(pos2(title_x, row.center().y - title.size().y / 2.0), title, t.text_secondary);
+    // 2. At its end, the ratio with the mark and the level, or why there is none.
+    let color = if mark.is_some() { t.text } else { t.text_secondary };
+    let ratio = ui.painter().layout_no_wrap(shown, regular(11.0), color);
+    let level_g = mark.map(|_| ui.painter().layout_no_wrap(level.to_string(), regular(11.0), color));
+    let badge_w = level_g.as_ref().map_or(0.0, |g| 6.0 + 14.0 + 2.0 + g.size().x);
+    let status_r =
+        widgets::flip_rect(rtl, row, Rect::from_min_max(pos2(inner.max.x - ratio.size().x - badge_w, row.min.y), pos2(inner.max.x, row.max.y)));
+    let status = ui.interact(status_r, Id::unique("cp_contrast_ratio"), Sense::hover());
+    crate::a11y::status(&status, &name, &why);
+    status.tip(format!("{name}\n{why}"));
+    // Laid out from the left, then mirrored: the ratio, the mark, the level.
+    let mut x = inner.max.x - ratio.size().x - badge_w;
+    let place = |x: f32, w: f32| widgets::flip_rect(rtl, row, Rect::from_min_size(pos2(x, row.center().y - 7.0), vec2(w, 14.0)));
+    let ratio_r = place(x, ratio.size().x);
+    ui.painter().galley(pos2(ratio_r.min.x, row.center().y - ratio.size().y / 2.0), ratio, color);
+    x += ratio_r.width() + 6.0;
+    if let (Some((icon, tint)), Some(g)) = (mark, level_g) {
+        icons::paint(ui.painter(), place(x, 14.0), icon, tint);
+        x += 16.0;
+        let r = place(x, g.size().x);
+        ui.painter().galley(pos2(r.min.x, row.center().y - g.size().y / 2.0), g, color);
+    }
+    if toggle.clicked() {
+        app.session.prefs.contrast_open = !open;
+        app.save_prefs();
+    }
+    if !open {
+        return;
+    }
+    // 3. Open: what the level needs at the start, the level's choice at the end.
     let mut chosen = None;
     widgets::start_row(ui, 16.0, |ui| {
-        let color = if mark.is_some() { t.text } else { t.text_secondary };
-        let galley = ui.painter().layout_no_wrap(shown, regular(11.0), color);
-        let (r, resp) = ui.allocate_exact_size(vec2(galley.size().x + if mark.is_some() { 20.0 } else { 0.0 }, widgets::FIELD_H), Sense::hover());
-        // Mirrored, the text starts at the right with its mark after it on the left, and the
-        // level choice is at the row's other end.
-        let rtl = widgets::rtl(ui);
-        let text_x = if rtl { r.max.x - galley.size().x } else { r.min.x };
-        ui.painter().galley(pos2(text_x, r.center().y - galley.size().y / 2.0), galley, color);
-        crate::a11y::status(&resp, &name, &why);
-        resp.tip(format!("{name}\n{why}"));
-        let Some((icon, tint)) = mark else { return };
-        let mark_r = widgets::flip_rect(rtl, r, Rect::from_min_size(pos2(r.max.x - 14.0, r.center().y - 7.0), vec2(14.0, 14.0)));
-        icons::paint(ui.painter(), mark_r, icon, tint);
+        if let Some(needs) = &needs {
+            widgets::label(ui, needs, t.text_secondary);
+        }
         let end = if rtl { egui::Layout::left_to_right(egui::Align::Center) } else { egui::Layout::right_to_left(egui::Align::Center) };
         ui.with_layout(end, |ui| {
             ui.add_space(16.0);
@@ -1756,19 +1879,6 @@ fn image_presets(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &m
         },
         None => {}
     }
-}
-
-fn figcraft_format_add(doc: &mut figcraft_doc::Document, bytes: Vec<u8>) -> Option<String> {
-    // Images are keyed by content hash; the engine's image.place uses the same scheme.
-    let (w, h) = image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format().ok()?.into_dimensions().ok()?;
-    let hash = {
-        use std::hash::{Hash, Hasher};
-        let mut s = std::collections::hash_map::DefaultHasher::new();
-        bytes.hash(&mut s);
-        format!("img{:016x}{:08x}", s.finish(), bytes.len())
-    };
-    doc.images.insert(hash.clone(), figcraft_doc::ImageData::new(std::sync::Arc::new(bytes), w, h));
-    Some(hash)
 }
 
 trait WithStops {

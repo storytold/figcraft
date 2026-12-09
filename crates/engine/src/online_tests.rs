@@ -157,6 +157,7 @@ fn info(role: Role, name: &str, link: &str) -> SessionInfo {
         network: true,
         access: Access::Edit,
         view: None,
+        comment: None,
     }
 }
 
