@@ -110,6 +110,7 @@ pub fn start() {
                     let ctx = cc.egui_ctx.clone();
                     session.live.install(Box::new(figcraft_collab_net::NetLink::new(std::sync::Arc::new(move || ctx.request_repaint()))));
                     let shortcuts = crate::kept::KeptShortcuts::new(&session.prefs);
+                    let music = crate::kept::KeptTimerMusic::new(&session.prefs);
                     let mut fig = FigApp::new(
                         session,
                         Box::new(WebServices {
@@ -117,6 +118,7 @@ pub fn start() {
                             ctx: cc.egui_ctx.clone(),
                             host: app_bridge.clone(),
                             shortcuts,
+                            music,
                             sound: crate::sound::WebSound::new(),
                         }),
                     );
@@ -365,6 +367,8 @@ struct WebServices {
     host: Option<crate::host::Bridge>,
     /// The shortcuts the storage holds as far as this page knows: only a change here is written.
     shortcuts: crate::kept::KeptShortcuts,
+    /// The timer music the storage holds as far as this page knows: only a change here is written.
+    music: crate::kept::KeptTimerMusic,
     /// The board timer's music ([`crate::sound`]).
     sound: crate::sound::WebSound,
 }
@@ -456,10 +460,14 @@ impl Services for WebServices {
         if let Err(e) = storage.set_item(NAME_KEY, &prefs.user_name) {
             log::warn!("couldn't keep your name: {e:?}");
         }
-        if let Err(e) = storage.set_item(MUSIC_KEY, &crate::kept::timer_music(&prefs.timer_music)) {
-            log::warn!("couldn't keep the timer music: {e:?}");
+        // The music and the shortcuts only when they changed in this page: another tab may have
+        // kept newer ones.
+        if let Some(music) = self.music.changed(prefs) {
+            match storage.set_item(MUSIC_KEY, &music) {
+                Ok(()) => self.music.written(music),
+                Err(e) => log::warn!("couldn't keep the timer music: {e:?}"),
+            }
         }
-        // Only when they changed in this page: another tab may have kept newer ones.
         let Some(now) = self.shortcuts.changed(prefs) else { return };
         let kept = match &now {
             Some(file) => storage.set_item(SHORTCUTS_KEY, file),
