@@ -310,7 +310,8 @@ uninstalls it and deletes its folder.
 average and how many rated it ("4.2 (12 ratings)"), or "No ratings yet". A plugin you installed
 from that directory (or imported yourself) also offers **Rate**, which shows five stars: click one
 to rate it. There are no accounts, so the app rates as a random id it makes at your first rating and
-keeps with its settings: the directory counts one rating per app, and rating again replaces yours.
+keeps with its settings (every window of the desktop app rates as that one id): the directory
+counts one rating per app, and rating again replaces yours.
 Scripts and MCP rate with `plugin.directory.rate {plugin, stars}`. A rating outside 1–5, or for a
 plugin the directory no longer holds, is refused with the reason. A server older than ratings
 still lists its plugins; Browse then says "Ratings aren't available: this server is older than

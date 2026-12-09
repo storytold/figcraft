@@ -238,14 +238,40 @@ pub(crate) fn new_rater() -> String {
     hash.get(..32).unwrap_or(&hash).to_string()
 }
 
-/// The id this app rates as (made and kept with the preferences at the first rating).
-fn rater(s: &mut Session) -> String {
-    if let Some(r) = s.prefs.plugin_rater.as_ref().filter(|r| (16..=64).contains(&r.len()) && r.bytes().all(|b| b.is_ascii_alphanumeric())) {
-        return r.clone();
+/// A rater id as [`new_rater`] makes them (16–64 letters and digits).
+pub fn valid_rater(r: &str) -> bool {
+    (16..=64).contains(&r.len()) && r.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Where an installation keeps its one rater id when several app processes share its preferences
+/// (the desktop app's windows): given the id this session would use, it answers the id kept there,
+/// keeping the one given when none is yet (`None` when it can't, and the session's own is used).
+pub type RaterStore = std::sync::Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+/// The [`RaterStore`] the app sets ([`crate::plugins::Runtime::rater_store`]); none: the session's
+/// preferences alone keep the id.
+#[derive(Clone, Default)]
+pub struct SharedRater(pub Option<RaterStore>);
+
+impl std::fmt::Debug for SharedRater {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() { "SharedRater(set)" } else { "SharedRater(none)" })
     }
-    let r = new_rater();
-    s.prefs.plugin_rater = Some(r.clone());
-    s.prefs_unsaved = true;
+}
+
+/// The id this app rates as: the installation's (see [`RaterStore`]) when the app shares one
+/// between its windows, else the one kept with the preferences (made at the first rating).
+fn rater(s: &mut Session) -> String {
+    let mine = s.prefs.plugin_rater.clone().filter(|r| valid_rater(r));
+    let kept = match s.plugins.rater_store.0.clone() {
+        Some(store) => store(mine.as_deref().map_or_else(new_rater, str::to_string).as_str()).filter(|r| valid_rater(r)),
+        None => None,
+    };
+    let r = kept.or(mine).unwrap_or_else(new_rater);
+    if s.prefs.plugin_rater.as_ref() != Some(&r) {
+        s.prefs.plugin_rater = Some(r.clone());
+        s.prefs_unsaved = true;
+    }
     r
 }
 

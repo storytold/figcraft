@@ -490,6 +490,11 @@ fn main() -> eframe::Result {
     *recovery::lock(&recovery) = copies;
     // Plugins installed from a server's plugin directory live with the user's settings.
     session.plugins.install_dir = services::config_dir().map(|d| d.join("Plugins"));
+    // Every window rates plugins as the installation's one rater id, kept with the preferences.
+    if let Some(dir) = services::config_dir() {
+        session.plugins.rater_store =
+            figcraft_engine::plugin_directory::SharedRater(Some(std::sync::Arc::new(move |mine: &str| services::keep_rater(&dir, mine))));
+    }
     // Invite links open this app (Windows registers per user at run time; installed builds by
     // default, never a build from source unless asked). Registering is the stable app's, so a
     // Nightly links nothing and never touches the registration.

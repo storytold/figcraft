@@ -581,6 +581,50 @@ fn an_older_directory_lists_without_ratings_and_says_they_arent_available() {
     assert!(e.to_string().contains("doesn't keep ratings"), "{e}");
 }
 
+/// The raters `d` was sent.
+fn raters(d: &Arc<Mutex<Dir>>) -> Vec<String> {
+    d.lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter_map(|(_, r)| match r {
+            PluginReq::Rate { rater, .. } => Some(rater.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The desktop app's windows share one installation's rater id through the store it sets: two
+/// windows rate as the same rater, a window holding a stale id of its own takes the kept one, and
+/// without a working store a session keeps its own.
+#[test]
+fn windows_sharing_a_rater_store_rate_as_one_rater() {
+    use crate::plugin_directory::{RaterStore, SharedRater};
+    let kept: Arc<Mutex<Option<String>>> = Arc::default();
+    let disk = kept.clone();
+    let store: RaterStore = Arc::new(move |mine: &str| Some(disk.lock().unwrap().get_or_insert_with(|| mine.to_string()).clone()));
+    let window = |store: Option<RaterStore>| {
+        let (mut s, d) = session();
+        d.lock().unwrap().ratings = Some(BTreeMap::new());
+        offer(&d, ID, "1.0.0");
+        s.plugins.rater_store = SharedRater(store);
+        s.execute("plugin.directory.install", &json!({"id": ID, "server": "ws://127.0.0.1:9/", "confirm": true})).unwrap();
+        (s, d)
+    };
+    let ((mut a, da), (mut b, db)) = (window(Some(store.clone())), window(Some(store.clone())));
+    // B started with a stale id of its own (a copy of the preferences from before).
+    b.prefs.plugin_rater = Some("0123456789abcdef0123456789abcdef".into());
+    a.execute("plugin.directory.rate", &json!({"plugin": ID, "stars": 4})).unwrap();
+    b.execute("plugin.directory.rate", &json!({"plugin": ID, "stars": 2})).unwrap();
+    let id = kept.lock().unwrap().clone().expect("the first rating keeps the installation's id");
+    assert_eq!((raters(&da), raters(&db)), (vec![id.clone()], vec![id.clone()]), "both windows rate as one rater");
+    assert_eq!((a.prefs.plugin_rater.as_ref(), b.prefs.plugin_rater.as_ref()), (Some(&id), Some(&id)), "and keep it");
+    // A store that can't keep it: the session rates as its own.
+    let (mut c, dc) = window(Some(Arc::new(|_: &str| None)));
+    c.execute("plugin.directory.rate", &json!({"plugin": ID, "stars": 5})).unwrap();
+    assert_eq!(raters(&dc), [c.prefs.plugin_rater.clone().unwrap()]);
+}
+
 /// Whether a directory keeps ratings comes from its answer, not from what it lists: an empty
 /// listing, or a search that matches nothing, says it too.
 #[test]
