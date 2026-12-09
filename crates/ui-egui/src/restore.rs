@@ -19,9 +19,12 @@ const HOLD: f32 = 120.0;
 const WRITE_EVERY: f64 = 1.0;
 const SETTLED_AFTER: f64 = 1.0;
 
-/// How many frames at most a restored window is moved again onto its place in pixels
-/// ([`Geometry::settle`]).
-pub(crate) const SETTLE_TRIES: u8 = 8;
+/// How many times at most a restored window is moved again onto its place in pixels, how many
+/// seconds apart (the system moves it, and changes its scale, a while after it is asked), and how
+/// long it is waited for ([`Geometry::settle`]).
+pub(crate) const SETTLE_MOVES: u8 = 4;
+pub(crate) const SETTLE_EVERY: f64 = 0.25;
+pub(crate) const SETTLE_WAIT: f64 = 3.0;
 
 /// Where a window is: its outer position and inner size while it is neither maximized nor full
 /// screen (in the points of the screen it is on), and those states.
@@ -38,13 +41,17 @@ pub struct Geometry {
     pub(crate) settle: Option<Settle>,
 }
 
-/// A restored window's place in pixels, `[x, y, width, height]`, while it isn't there yet; how
-/// many more frames it is moved there; and the states it takes once there (it travels without
+/// A restored window on its way: its place in pixels, `[x, y, width, height]`, and the screen
+/// that is on (pixels); how many more times it is moved there, and when next (UI clock); when it
+/// stops being waited for; and the states it takes once it is on that screen (it travels without
 /// them, so it reaches its own screen first).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Settle {
     px: [f32; 4],
-    tries: u8,
+    screen: Option<[f32; 4]>,
+    moves: u8,
+    next: f64,
+    until: Option<f64>,
     maximized: bool,
     fullscreen: bool,
 }
@@ -125,13 +132,24 @@ impl Geometry {
             && !screens.is_empty()
         {
             let (r, t) = place_on(r, saved.monitor, s, screens);
+            let px = times(r, t);
+            let all: Vec<[f32; 4]> = screens.iter().map(|m| m.px).collect();
+            let settle = Settle {
+                px,
+                screen: monitor_of(px, &all),
+                moves: SETTLE_MOVES,
+                next: 0.0,
+                until: None,
+                maximized: saved.maximized,
+                fullscreen: saved.fullscreen,
+            };
             return Self {
                 pos: Some(Pos2::new(r[0], r[1])),
                 size: Vec2::new(r[2], r[3]),
                 maximized: false,
                 fullscreen: false,
                 scale: Some(t),
-                settle: Some(Settle { px: times(r, t), tries: SETTLE_TRIES, maximized: saved.maximized, fullscreen: saved.fullscreen }),
+                settle: Some(settle),
             };
         }
         let rect = saved.rect.map(|r| place(r, saved.monitor, monitors));
@@ -145,43 +163,63 @@ impl Geometry {
         }
     }
 
-    /// A restored window that isn't at its place in pixels yet (the system put it there at another
-    /// screen's scale than the one it landed on) is moved there again, in the points it has now:
-    /// for a few frames at most, and not once it is grabbed (while it is still maximized or full
-    /// screen from before, it waits). Then (or when the system doesn't say where it is) it takes
-    /// the state it was left in.
+    /// A restored window on its way to its place in pixels (the system may have put it there at
+    /// another screen's scale than the one it landed on) is moved there again, in the points it
+    /// has now: a few times at most, [`SETTLE_EVERY`] seconds apart, while it is still in its state
+    /// from before not at all. It takes the state it was left in once it is at its place, or once
+    /// it is on its screen after the last move. When it is grabbed, or not on its screen after
+    /// [`SETTLE_WAIT`] seconds, it takes that state only if it is on its screen; otherwise it stays
+    /// as it is. Where the system doesn't say where windows are (it places them itself), there is
+    /// nothing to wait for: it takes its state at once.
     pub(crate) fn settle(&mut self, ctx: &Context) {
         let Some(mut s) = self.settle.take() else { return };
-        let (ppp, outer, inner, held) = ctx.input(|i| (i.pixels_per_point, i.viewport().outer_rect, i.viewport().inner_rect, i.pointer.any_down()));
-        if s.tries > 0 && !held && (self.maximized || self.fullscreen) {
-            s.tries -= 1;
-            self.settle = Some(s);
-            ctx.request_repaint();
+        let (now, ppp, outer, inner, held) =
+            ctx.input(|i| (i.time, i.pixels_per_point, i.viewport().outer_rect, i.viewport().inner_rect, i.pointer.any_down()));
+        let until = *s.until.get_or_insert(now + SETTLE_WAIT);
+        let (Some(outer), Some(inner)) = (outer, inner) else {
+            self.enter(ctx, s);
+            return;
+        };
+        if !scale_ok(&ppp) {
+            self.enter(ctx, s);
             return;
         }
-        if let (Some(outer), Some(inner)) = (outer, inner)
-            && s.tries > 0
-            && !held
-            && scale_ok(&ppp)
-        {
-            // Within a pixel or two: the system rounds.
-            let near = |a: f32, b: f32| (a - b).abs() <= 2.0;
-            let (at, size) = (outer.min * ppp, inner.size() * ppp);
-            let moved = near(at.x, s.px[0]) && near(at.y, s.px[1]);
-            let sized = near(size.x, s.px[2]) && near(size.y, s.px[3]);
-            if !(moved && sized) {
-                if !moved {
-                    ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(s.px[0] / ppp, s.px[1] / ppp)));
-                }
-                if !sized {
-                    ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(s.px[2] / ppp, s.px[3] / ppp)));
-                }
-                s.tries -= 1;
-                self.settle = Some(s);
-                ctx.request_repaint();
-                return;
-            }
+        // Within a pixel or two: the system rounds.
+        let near = |a: f32, b: f32| (a - b).abs() <= 2.0;
+        let (at, size) = (outer.min * ppp, inner.size() * ppp);
+        let before = self.maximized || self.fullscreen;
+        let moved = near(at.x, s.px[0]) && near(at.y, s.px[1]);
+        let sized = near(size.x, s.px[2]) && near(size.y, s.px[3]);
+        let middle = outer.center() * ppp;
+        let on_screen = !before && s.screen.is_none_or(|m| middle.x >= m[0] && middle.x < m[0] + m[2] && middle.y >= m[1] && middle.y < m[1] + m[3]);
+        if (!before && moved && sized) || (on_screen && s.moves == 0 && now >= s.next) {
+            self.enter(ctx, s);
+            return;
         }
+        if held || now >= until {
+            if on_screen {
+                self.enter(ctx, s);
+            } else {
+                log::info!("session restore: a window didn't reach its screen; it stays as it is, without its state");
+            }
+            return;
+        }
+        if !before && s.moves > 0 && now >= s.next {
+            if !moved {
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(s.px[0] / ppp, s.px[1] / ppp)));
+            }
+            if !sized {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(s.px[2] / ppp, s.px[3] / ppp)));
+            }
+            s.moves -= 1;
+            s.next = now + SETTLE_EVERY;
+        }
+        self.settle = Some(s);
+        crate::repaint_in(ctx, SETTLE_EVERY / 2.0);
+    }
+
+    /// At its place: the restored window takes the state it was left in.
+    fn enter(&mut self, ctx: &Context, s: Settle) {
         if s.maximized && !self.maximized {
             ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
             self.maximized = true;
@@ -223,19 +261,12 @@ pub fn screens(px: &[[f32; 4]], scales: &[f32], main: f32, zoom: f32) -> Vec<Scr
     px.iter().enumerate().map(|(i, m)| Screen { px: *m, ppp: scale(i) }).collect()
 }
 
-/// The app's look-up of the screens (in the main window's points) and the same in pixels.
-pub(crate) type Measured = (Vec<[f32; 4]>, Vec<[f32; 4]>);
-
-/// `monitors` (the app's look-up, in the main window's points) in pixels, kept from the frame a new
-/// list came in: the app looks the screens up in that frame, at the main window's scale then
-/// (`main`), and a list kept from an earlier look-up keeps the pixels it was measured in though
-/// the main window's scale has changed since.
-pub(crate) fn measure(kept: &mut Option<Measured>, monitors: &[[f32; 4]], main: f32) -> Vec<[f32; 4]> {
-    if kept.as_ref().is_none_or(|(list, _)| list != monitors) {
-        let px = if scale_ok(&main) { monitors.iter().map(|m| times(*m, main)).collect() } else { Vec::new() };
-        *kept = Some((monitors.to_vec(), px));
-    }
-    kept.as_ref().map(|(_, px)| px.clone()).unwrap_or_default()
+/// `monitors` (the app's look-up, in the main window's points) in pixels: by the main window's
+/// pixels a point they were measured at (`at`, as the app says), which may not be its scale now
+/// (`main`, taken when the app doesn't say).
+pub(crate) fn measure(monitors: &[[f32; 4]], at: Option<f32>, main: f32) -> Vec<[f32; 4]> {
+    let Some(k) = at.filter(scale_ok).or(Some(main).filter(scale_ok)) else { return Vec::new() };
+    monitors.iter().map(|m| times(*m, k)).collect()
 }
 
 /// Where a window saved at `rect` on screen `monitor`, both in the points of its screen then (at
@@ -418,8 +449,6 @@ pub struct Restore {
     /// The screens there are, in pixels with their scales, as the main window's frame last saw
     /// them ([`screens`]).
     pub(crate) screens: Vec<Screen>,
-    /// The app's last look-up of the screens and the same in pixels ([`measure`]).
-    measured: Option<Measured>,
 }
 
 impl FigApp {
@@ -453,7 +482,7 @@ impl FigApp {
 /// The main window's frame begins: put the windows `session.restore` opened the tabs of where
 /// they were, and restored online files that arrived since into theirs.
 pub(crate) fn begin(app: &mut FigApp, ctx: &Context) {
-    let px = measure(&mut app.restore.measured, &app.monitors, ctx.pixels_per_point());
+    let px = measure(&app.monitors, app.monitors_ppp, ctx.pixels_per_point());
     app.restore.screens = screens(&px, &app.monitor_scales, ctx.pixels_per_point(), ctx.zoom_factor());
     app.windows.main.settle(ctx);
     if let Some((placed, missing)) = app.session.restore.placing.take() {

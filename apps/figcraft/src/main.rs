@@ -147,7 +147,9 @@ impl eframe::App for App {
             let now = fig.now_secs();
             if now >= self.monitors_at {
                 self.monitors_at = now + MONITORS_EVERY;
-                (fig.monitors, fig.monitor_scales) = monitors(frame, ctx.pixels_per_point());
+                let ppp = ctx.pixels_per_point();
+                (fig.monitors, fig.monitor_scales) = monitors(frame, ppp);
+                fig.monitors_ppp = Some(ppp);
             }
             control_server::drain_queue(&self.queue, &mut fig.control_queue);
             if let Some(files) = &mut self.files {

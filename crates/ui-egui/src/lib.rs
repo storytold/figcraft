@@ -1123,6 +1123,9 @@ pub struct FigApp {
     /// when not known (each is then taken at the main window's): restored windows open at their
     /// screen's scale.
     pub monitor_scales: Vec<f32>,
+    /// The main window's pixels a point when the app looked `monitors` up (the points they are
+    /// in); `None`: not known, taken as its scale now.
+    pub monitors_ppp: Option<f32>,
     /// Keeping and restoring the session.
     restore: restore::Restore,
     /// Native dialogs complete asynchronously so their modal event loop never re-enters winit.

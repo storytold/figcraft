@@ -15,7 +15,7 @@ use figcraft_engine::live::{Access, Event as LiveEvent, HostInfo, HostOptions, L
 use figcraft_engine::restore::{SavedSession, SavedTab, SavedWindow};
 use serde_json::{Value, json};
 
-use crate::restore::{monitor_of, place};
+use crate::restore::{SETTLE_EVERY, SETTLE_MOVES, SETTLE_WAIT, monitor_of, place};
 use crate::{FigApp, RightTab, Services};
 
 const A: [f32; 4] = [0.0, 0.0, 1920.0, 1080.0];
@@ -428,9 +428,10 @@ fn a_window_left_maximized_comes_back_maximized_over_its_place() {
 
 /// Two screens of different scales, as the app looks them up from a main window at `ppp` pixels
 /// a point: 1920 × 1080 pixels at 1 pixel a point, and to its right 3840 × 2160 at 2.
-fn two_scales(r: &mut Run, ppp: f32) {
-    r.app.monitors = vec![[0.0, 0.0, 1920.0 / ppp, 1080.0 / ppp], [1920.0 / ppp, 0.0, 3840.0 / ppp, 2160.0 / ppp]];
-    r.app.monitor_scales = vec![1.0, 2.0];
+fn two_scales(app: &mut FigApp, ppp: f32) {
+    app.monitors = vec![[0.0, 0.0, 1920.0 / ppp, 1080.0 / ppp], [1920.0 / ppp, 0.0, 3840.0 / ppp, 2160.0 / ppp]];
+    app.monitor_scales = vec![1.0, 2.0];
+    app.monitors_ppp = Some(ppp);
 }
 
 /// Where a window of `window.list` is, in pixels.
@@ -445,7 +446,7 @@ fn a_window_on_a_screen_of_another_scale_comes_back_at_its_place_in_pixels() {
     // Left on the 2x screen: the main window at (2400, 200) pixels, 2000 × 1400 of them.
     let mut r = Run::new(s);
     r.ppp = 2.0;
-    two_scales(&mut r, 2.0);
+    two_scales(&mut r.app, 2.0);
     r.main = Some(([1200.0, 100.0, 1000.0, 700.0], false));
     r = r.up();
     let mut prefs = r.app.session.prefs.clone();
@@ -459,7 +460,7 @@ fn a_window_on_a_screen_of_another_scale_comes_back_at_its_place_in_pixels() {
 
     // The next start, from the 1x screen: the windows come back where they were, in pixels.
     let mut r = next_run(&prefs);
-    two_scales(&mut r, 1.0);
+    two_scales(&mut r.app, 1.0);
     r.main = Some(([100.0, 100.0, 800.0, 600.0], false));
     r.app.run("session.restore", json!({}));
     r = r.up();
@@ -469,23 +470,24 @@ fn a_window_on_a_screen_of_another_scale_comes_back_at_its_place_in_pixels() {
     // The main window moves in the points of the screen it is on, and takes its size in those of
     // the one it lands on; while it isn't there yet, it is moved there again, a few times at most.
     assert_eq!(r.sent[..2], [ViewportCommand::OuterPosition(pos2(2400.0, 200.0)), ViewportCommand::InnerSize(vec2(1000.0, 700.0))]);
-    for _ in 0..30 {
-        r.frame(0.01);
+    for _ in 0..40 {
+        r.frame(0.1);
     }
     let moves = r.sent.iter().filter(|c| matches!(c, ViewportCommand::OuterPosition(_))).count();
-    assert!(moves > 1 && moves <= 1 + usize::from(crate::restore::SETTLE_TRIES), "moved again, not forever: {:?}", r.sent);
+    assert!(moves > 1 && moves <= 1 + usize::from(crate::restore::SETTLE_MOVES), "moved again, not forever: {:?}", r.sent);
     assert!(
         r.sent
             .iter()
             .all(|c| matches!(c, ViewportCommand::OuterPosition(p) if *p == pos2(2400.0, 200.0)) || matches!(c, ViewportCommand::InnerSize(_)))
     );
     // There, it is kept as it was left: at once, while the app's look-up of the screens is still
-    // the one measured at the 1x screen's scale, and after the app looks them up again from there.
+    // the one measured at the 1x screen's scale (a look-up and the frame that uses it at different
+    // scales), and after the app looks them up again from there.
     r.ppp = 2.0;
     r.main = Some(([1200.0, 100.0, 1000.0, 700.0], false));
     for refreshed in [false, true] {
         if refreshed {
-            two_scales(&mut r, 2.0);
+            two_scales(&mut r.app, 2.0);
         }
         r.frame(2.0);
         let kept = &r.app.session.prefs.session.windows;
@@ -499,7 +501,7 @@ fn a_window_on_a_screen_of_another_scale_comes_back_at_its_place_in_pixels() {
         (w.scale, w.monitor) = (None, None);
     }
     let mut r = next_run(&old);
-    two_scales(&mut r, 1.0);
+    two_scales(&mut r.app, 1.0);
     r.main = Some(([100.0, 100.0, 800.0, 600.0], false));
     r.app.run("session.restore", json!({}));
     r = r.up();
@@ -507,7 +509,7 @@ fn a_window_on_a_screen_of_another_scale_comes_back_at_its_place_in_pixels() {
     assert_eq!((&list[1]["rect"], &list[1]["scale"], &list[1]["files"]), (&json!([1500.0, 300.0, 900.0, 600.0]), &Value::Null, &json!(["B"])));
     // A frame that doesn't say where the window is gives it no scale.
     let mut r = next_run(&old);
-    two_scales(&mut r, 1.0);
+    two_scales(&mut r.app, 1.0);
     r.app.run("session.restore", json!({}));
     r = r.up();
     r.frame(2.0);
@@ -529,49 +531,248 @@ fn a_window_on_a_screen_of_another_scale_comes_back_at_its_place_in_pixels() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-#[test]
-fn a_window_left_maximized_on_a_screen_of_another_scale_reaches_that_screen_before_it_maximizes() {
-    let (dir, s, paths) = open_files("scales-maximized", &["A", "B"]);
-    // Both windows were left maximized on the 2x screen, over their places there.
-    let mut prefs = s.prefs.clone();
+/// Where the system says a window is: `[x, y, width, height]` in its own points (the outer and
+/// inner rectangle alike; `outer: false`, a system that doesn't say where windows are), its pixels
+/// a point, and its states.
+#[derive(Clone, Copy, Debug)]
+struct Place {
+    rect: [f32; 4],
+    outer: bool,
+    ppp: f32,
+    maximized: bool,
+    fullscreen: bool,
+}
+
+impl Place {
+    fn at(rect: [f32; 4], ppp: f32) -> Self {
+        Self { rect, outer: true, ppp, maximized: false, fullscreen: false }
+    }
+}
+
+/// The app installed, its main window and the restored ones driven as the desktop app drives
+/// them: each window a pass of its own, where the system says it is ([`Place`]), and what each
+/// pass told its window.
+struct Desk {
+    ctx: egui::Context,
+    time: f64,
+    /// The seconds between passes.
+    step: f64,
+    at: std::collections::HashMap<ViewportId, Place>,
+    draw: std::collections::HashMap<ViewportId, Arc<egui::DeferredViewportUiCallback>>,
+    builders: std::collections::HashMap<ViewportId, egui::ViewportBuilder>,
+    told: std::collections::HashMap<ViewportId, Vec<ViewportCommand>>,
+}
+
+impl Desk {
+    /// `prefs`' session restored from a main window at `main` on the 1x screen.
+    fn new(prefs: &figcraft_engine::Prefs, main: Place) -> Self {
+        let mut r = next_run(prefs);
+        two_scales(&mut r.app, 1.0);
+        r.app.run("session.restore", json!({}));
+        crate::windows::install(r.app);
+        let ctx = crate::framework::headless_context();
+        ctx.set_embed_viewports(false);
+        let mut desk = Desk {
+            ctx,
+            time: 0.0,
+            step: 0.05,
+            at: [(ViewportId::ROOT, main)].into(),
+            draw: Default::default(),
+            builders: Default::default(),
+            told: Default::default(),
+        };
+        // The first pass only installs the fonts.
+        desk.pass(ViewportId::ROOT);
+        desk.pass(ViewportId::ROOT);
+        desk
+    }
+
+    /// Passes far enough apart for a window on its way to be moved again.
+    fn moves_apart(&mut self) {
+        self.step = SETTLE_EVERY + 0.01;
+    }
+
+    /// The other restored window's viewport.
+    fn other(&self) -> ViewportId {
+        crate::windows::viewport(with_app(|app| app.windows.list[0].id))
+    }
+
+    fn pass(&mut self, id: ViewportId) {
+        self.time += self.step;
+        let mut input = RawInput { viewport_id: id, time: Some(self.time), ..Default::default() };
+        for (window, p) in &self.at {
+            let rect = Rect::from_min_size(Pos2::new(p.rect[0], p.rect[1]), vec2(p.rect[2], p.rect[3]));
+            let info = ViewportInfo {
+                outer_rect: p.outer.then_some(rect),
+                inner_rect: Some(rect),
+                native_pixels_per_point: Some(p.ppp),
+                maximized: Some(p.maximized),
+                fullscreen: Some(p.fullscreen),
+                focused: Some(*window == id),
+                ..Default::default()
+            };
+            input.viewports.insert(*window, info);
+        }
+        let draw = (id != ViewportId::ROOT).then(|| self.draw[&id].clone());
+        with_app(|app| app.before_input(&self.ctx));
+        let mut out = self.ctx.run_ui(input, |ui| match &draw {
+            Some(draw) => draw(ui),
+            None => with_app(|app| app.ui(ui)),
+        });
+        out.textures_delta.clear();
+        for (window, o) in out.viewport_output {
+            self.told.entry(window).or_default().extend(o.commands);
+            if id == ViewportId::ROOT && window != ViewportId::ROOT {
+                if let Some(cb) = o.viewport_ui_cb {
+                    self.draw.insert(window, cb);
+                }
+                self.builders.insert(window, o.builder);
+            }
+        }
+    }
+
+    /// What window `id` was told since the last call: its moves, sizes and states.
+    fn told(&mut self, id: ViewportId) -> Vec<ViewportCommand> {
+        let told = self.told.remove(&id).unwrap_or_default();
+        told.into_iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    ViewportCommand::OuterPosition(_)
+                        | ViewportCommand::InnerSize(_)
+                        | ViewportCommand::Maximized(_)
+                        | ViewportCommand::Fullscreen(_)
+                )
+            })
+            .collect()
+    }
+
+    /// The session kept now.
+    fn kept(&self) -> Vec<SavedWindow> {
+        with_app(|app| app.session.prefs.session.windows.clone())
+    }
+}
+
+fn with_app<R>(f: impl FnOnce(&mut FigApp) -> R) -> R {
+    crate::windows::with_app(f).expect("the app is installed and idle")
+}
+
+/// Both files' windows left on the 2x screen, maximized or full screen: the main one at (2400,
+/// 200) pixels, 2000 × 1400 of them; the other at (3000, 600), 1800 × 1200.
+fn left_on_2x(prefs: &mut figcraft_engine::Prefs, paths: &[String], maximized: bool, fullscreen: bool) {
     let on_2x = |rect: [f32; 4], path: &str| SavedWindow {
         rect: Some(rect),
         monitor: Some([960.0, 0.0, 1920.0, 1080.0]),
         scale: Some(2.0),
-        maximized: true,
+        maximized,
+        fullscreen,
         tabs: vec![tab(path)],
         ..SavedWindow::default()
     };
     prefs.session = SavedSession { windows: vec![on_2x([1200.0, 100.0, 1000.0, 700.0], &paths[0]), on_2x([1500.0, 300.0, 900.0, 600.0], &paths[1])] };
-    // The app starts maximized on the 1x screen.
-    let mut r = next_run(&prefs);
-    two_scales(&mut r, 1.0);
-    r.main = Some(([0.0, 0.0, 1920.0, 1040.0], true));
-    r.app.run("session.restore", json!({}));
-    r.frame(0.01);
-    r.frame(0.01);
-    // It leaves that state and moves to its screen; it doesn't maximize where it is.
-    assert_eq!(r.told[..3], ["Maximized", "OuterPosition", "InnerSize"]);
-    assert_eq!(r.told.iter().filter(|c| *c == "Maximized").count(), 1, "{:?}", r.told);
-    assert_eq!(r.sent[0], ViewportCommand::OuterPosition(pos2(2400.0, 200.0)));
-    // The other window opens unmaximized at its place, to maximize once there; both are kept
-    // maximized meanwhile.
-    let other = &r.app.windows.list[0].geo;
-    assert!(!other.maximized && other.left_maximized());
-    assert_eq!(r.windows()[1]["maximized"], json!(true));
-    assert!(r.app.session.prefs.session.windows.iter().all(|w| w.maximized));
-    // The system takes the main window out of its state and to its screen: then it maximizes.
-    r.main = Some(([0.0, 0.0, 1920.0, 1040.0], true));
-    r.frame(0.01);
-    r.told.clear();
-    r.ppp = 2.0;
-    r.main = Some(([1200.0, 100.0, 1000.0, 700.0], false));
-    r.frame(0.01);
-    assert_eq!(r.told, ["Maximized"]);
-    r.main = Some(([960.0, 0.0, 1920.0, 1040.0], true));
-    r.frame(2.0);
-    let kept = &r.app.session.prefs.session.windows[0];
-    assert_eq!((kept.maximized, kept.rect, kept.scale), (true, Some([1200.0, 100.0, 1000.0, 700.0]), Some(2.0)), "over its place there");
+}
+
+#[test]
+fn windows_left_maximized_on_a_screen_of_another_scale_reach_it_before_they_maximize() {
+    use ViewportCommand::{InnerSize, Maximized, OuterPosition};
+    let (dir, s, paths) = open_files("scales-maximized", &["A", "B"]);
+    let mut prefs = s.prefs.clone();
+    left_on_2x(&mut prefs, &paths, true, false);
+    // The app starts maximized on the 1x screen: the main window leaves that state and moves to
+    // its screen, in the points of the screen it is on; it doesn't maximize where it is.
+    let mut d = Desk::new(&prefs, Place { maximized: true, ..Place::at([0.0, 0.0, 1920.0, 1040.0], 1.0) });
+    let root = ViewportId::ROOT;
+    assert_eq!(d.told(root), [Maximized(false), OuterPosition(pos2(2400.0, 200.0)), InnerSize(vec2(1000.0, 700.0))]);
+    // The other window is asked for unmaximized, at its place in the points of its screen.
+    let other = d.other();
+    let builder = d.builders[&other].clone();
+    assert_ne!(builder.maximized, Some(true));
+    assert_eq!((builder.position, builder.inner_size), (Some(pos2(1500.0, 300.0)), Some(vec2(900.0, 600.0))));
+    // Both are kept maximized on their way.
+    assert!(d.kept().iter().all(|w| w.maximized));
+    // The system opens the other one on the 1x screen at those numbers: it is moved, in that
+    // screen's points, to its place in pixels; not maximized there.
+    d.at.insert(other, Place::at([1500.0, 300.0, 900.0, 600.0], 1.0));
+    d.pass(other);
+    assert_eq!(d.told(other), [OuterPosition(pos2(3000.0, 600.0)), InnerSize(vec2(1800.0, 1200.0))]);
+    // Moving, it lands on the 2x screen but not yet at its size: not maximized yet either.
+    d.at.insert(other, Place::at([1500.0, 300.0, 1800.0, 1200.0], 2.0));
+    d.pass(other);
+    assert!(!d.told(other).contains(&Maximized(true)));
+    // At its place on the 2x screen: then it maximizes.
+    d.at.insert(other, Place::at([1500.0, 300.0, 900.0, 600.0], 2.0));
+    d.moves_apart();
+    d.pass(other);
+    assert_eq!(d.told(other).last(), Some(&Maximized(true)), "on its screen, at its place");
+    // The main window: still maximized from before for a pass (the system is slow to leave it),
+    // then at its place on the 2x screen, where it maximizes.
+    d.pass(root);
+    assert!(!d.told(root).contains(&Maximized(true)));
+    d.at.insert(root, Place::at([1200.0, 100.0, 1000.0, 700.0], 2.0));
+    d.pass(root);
+    assert_eq!(d.told(root), [Maximized(true)]);
+    d.at.insert(root, Place { maximized: true, ..Place::at([960.0, 0.0, 1920.0, 1040.0], 2.0) });
+    d.at.insert(other, Place { maximized: true, ..Place::at([960.0, 0.0, 1920.0, 1040.0], 2.0) });
+    d.step = 2.0;
+    d.pass(other);
+    d.pass(root);
+    let kept = d.kept();
+    assert_eq!((kept[0].maximized, kept[0].rect, kept[0].scale), (true, Some([1200.0, 100.0, 1000.0, 700.0]), Some(2.0)), "over its place there");
+    assert_eq!((kept[1].maximized, kept[1].rect, kept[1].scale), (true, Some([1500.0, 300.0, 900.0, 600.0]), Some(2.0)));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn windows_left_full_screen_on_a_screen_of_another_scale_enter_it_only_there() {
+    use ViewportCommand::{Fullscreen, OuterPosition};
+    let (dir, s, paths) = open_files("scales-fullscreen", &["A", "B"]);
+    let mut prefs = s.prefs.clone();
+    left_on_2x(&mut prefs, &paths, false, true);
+    let root = ViewportId::ROOT;
+    let mut d = Desk::new(&prefs, Place::at([100.0, 100.0, 800.0, 600.0], 1.0));
+    let told = d.told(root);
+    assert_eq!(told.first(), Some(&OuterPosition(pos2(2400.0, 200.0))));
+    assert!(!told.contains(&Fullscreen(true)), "not full screen where it is: {told:?}");
+    assert!(d.kept().iter().all(|w| w.fullscreen), "kept full screen on its way");
+    // Still on the 1x screen a pass later: moved again, not full screen.
+    d.moves_apart();
+    d.pass(root);
+    let told = d.told(root);
+    assert!(told.contains(&OuterPosition(pos2(2400.0, 200.0))) && !told.contains(&Fullscreen(true)), "{told:?}");
+    // At its place on the 2x screen: full screen.
+    d.at.insert(root, Place::at([1200.0, 100.0, 1000.0, 700.0], 2.0));
+    d.pass(root);
+    assert_eq!(d.told(root), [Fullscreen(true)]);
+    // The other window, where the system doesn't say where windows are (it places them itself):
+    // nothing to wait for, it is full screen at once.
+    let other = d.other();
+    d.at.insert(other, Place { outer: false, ..Place::at([1500.0, 300.0, 900.0, 600.0], 2.0) });
+    d.pass(other);
+    assert_eq!(d.told(other), [Fullscreen(true)]);
+
+    // A window that never reaches its screen (the system leaves it where it is): moved again a
+    // few times, then left as it is, not full screen on the wrong screen.
+    let mut d = Desk::new(&prefs, Place::at([100.0, 100.0, 800.0, 600.0], 1.0));
+    d.step = 0.1;
+    let mut told = Vec::new();
+    for _ in 0..(SETTLE_WAIT / 0.1) as usize + 10 {
+        d.pass(root);
+        told.extend(d.told(root));
+    }
+    let moves = told.iter().filter(|c| matches!(c, OuterPosition(_))).count();
+    assert!(moves > 1 && moves <= 1 + usize::from(SETTLE_MOVES), "{told:?}");
+    assert!(!told.contains(&Fullscreen(true)), "{told:?}");
+    assert!(!d.kept()[0].fullscreen, "kept as it is");
+    // One that reaches its screen but not quite its place takes its state after the last move.
+    let mut d = Desk::new(&prefs, Place::at([100.0, 100.0, 800.0, 600.0], 1.0));
+    d.at.insert(root, Place::at([1210.0, 100.0, 990.0, 700.0], 2.0));
+    d.moves_apart();
+    let mut told = Vec::new();
+    for _ in 0..usize::from(SETTLE_MOVES) + 2 {
+        d.pass(root);
+        told.extend(d.told(root));
+    }
+    assert_eq!(told.last(), Some(&Fullscreen(true)), "{told:?}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
