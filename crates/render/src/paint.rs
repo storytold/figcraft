@@ -265,7 +265,9 @@ pub fn image_transform(img: &ImagePaint, iw: f64, ih: f64, w: f64, h: f64) -> Tr
         }
         ImageScaleMode::Tile => {
             let s = if img.scale.is_finite() && img.scale > 0.0 { img.scale } else { 1.0 };
-            Transform::from_scale(s as f32, s as f32)
+            let (ox, oy) = img.tile_offset;
+            let (ox, oy) = if ox.is_finite() && oy.is_finite() { (ox, oy) } else { (0.0, 0.0) };
+            Transform::from_scale(s as f32, s as f32).post_translate(ox as f32, oy as f32)
         }
         ImageScaleMode::Crop => {
             // crop = unit box → image uv (a, b, c, d, e, f). Inverse maps uv → unit box.

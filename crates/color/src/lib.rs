@@ -541,6 +541,9 @@ pub struct ImagePaint {
     /// Crop transform (Crop mode): the unit-box → image-uv mapping as a 2×3 matrix.
     #[serde(default)]
     pub crop: Option<[f64; 6]>,
+    /// Where the tile grid starts (Tile mode), in the node's units from its top-left corner.
+    #[serde(default, skip_serializing_if = "is_origin")]
+    pub tile_offset: (f64, f64),
     #[serde(default)]
     pub filters: ImageFilters,
     /// How a video fill plays in a presented prototype (still images ignore it).
@@ -601,10 +604,10 @@ impl ImagePaint {
     /// The crop transform in effect: the stored one, or (when unset) the Fill placement so that
     /// switching to Crop keeps the picture where it was.
     pub fn effective_crop(&self, iw: f64, ih: f64, w: f64, h: f64) -> [f64; 6] {
+        // Any crop that can be inverted holds, also one turned a quarter (zero on its diagonal).
         if let Some(c) = self.crop
             && c.iter().all(|v| v.is_finite())
-            && c[0].abs() > 1e-9
-            && c[3].abs() > 1e-9
+            && (c[0] * c[3] - c[1] * c[2]).abs() > 1e-18
         {
             return c;
         }
@@ -646,6 +649,10 @@ impl ImagePaint {
 
 fn one64() -> f64 {
     1.0
+}
+
+fn is_origin(p: &(f64, f64)) -> bool {
+    *p == (0.0, 0.0)
 }
 
 /// How pattern tiles are laid out.
@@ -800,6 +807,7 @@ impl Paint {
                 scale: 1.0,
                 rotation: 0,
                 crop: None,
+                tile_offset: (0.0, 0.0),
                 filters: ImageFilters::default(),
                 video: VideoPlayback::default(),
             }),

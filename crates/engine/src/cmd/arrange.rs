@@ -527,6 +527,7 @@ pub fn scale_node(doc: &mut Document, id: NodeId, k: f64) -> Result<()> {
                 && img.scale_mode == figcraft_color::ImageScaleMode::Tile
             {
                 img.scale *= k;
+                img.tile_offset = (img.tile_offset.0 * k, img.tile_offset.1 * k);
             }
         }
     };

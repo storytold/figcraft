@@ -205,13 +205,30 @@ pub(crate) fn take_look(g: &mut Node, source: &Node) {
 
 /// Boolean group `g` took its fills from operand `source` ([`take_look`]), but its paints are laid
 /// out in its own box, which covers every operand: each image fill is cropped to that box so its
-/// pixels stay where `source` showed them on the page (#3423). Call it once the box is fitted.
+/// pixels stay where `source` showed them on the page (#3423); a tiled image's grid moves by as
+/// much as the group's corner is away from `source`'s. Call it once the box is fitted.
 pub(crate) fn keep_images_in_place(doc: &mut Document, g: NodeId, source: NodeId) -> Result<()> {
+    use figcraft_color::{ImageScaleMode, PaintKind};
     let (Some(gn), Some(sn)) = (doc.node(g), doc.node(source)) else { return Ok(()) };
-    if gn.fills != sn.fills || !sn.fills.iter().any(|f| matches!(f.kind, figcraft_color::PaintKind::Image(_))) {
+    if gn.fills != sn.fills || !sn.fills.iter().any(|f| matches!(f.kind, PaintKind::Image(_))) {
         return Ok(());
     }
-    let fills = crate::tools::cropped_image_fills(doc, sn, doc.world_transform(source), doc.world_transform(g), (gn.width, gn.height));
+    let (world, gworld) = (doc.world_transform(source), doc.world_transform(g));
+    let mut fills = crate::tools::cropped_image_fills(doc, sn, world, gworld, (gn.width, gn.height));
+    // The source's box in the group's: a tile grid has only its corner to move, so it stays put
+    // when the two boxes are only shifted, not turned or scaled.
+    let [a, b, c, d, e, f] = (gworld.inverse() * world).as_coeffs();
+    let shifted = (a - 1.0).abs() < 1e-9 && b.abs() < 1e-9 && c.abs() < 1e-9 && (d - 1.0).abs() < 1e-9;
+    for paint in &mut fills {
+        if let PaintKind::Image(img) = &mut paint.kind
+            && img.scale_mode == ImageScaleMode::Tile
+            && shifted
+            && e.is_finite()
+            && f.is_finite()
+        {
+            img.tile_offset = (img.tile_offset.0 + e, img.tile_offset.1 + f);
+        }
+    }
     doc.get_mut(g)?.fills = fills;
     Ok(())
 }

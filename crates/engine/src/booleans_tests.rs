@@ -226,40 +226,70 @@ fn image_layer(s: &mut Session) -> NodeId {
 
 /// The colour drawn at each page point of `points` when `ids` alone are drawn.
 fn colours_at(s: &Session, ids: &[NodeId], points: &[(f64, f64)]) -> Vec<[u8; 4]> {
-    let area = figcraft_geom::Rect::new(0.0, 0.0, 300.0, 150.0);
+    let area = figcraft_geom::Rect::new(-100.0, -100.0, 400.0, 400.0);
     let pix = figcraft_render::render_area(s.doc().unwrap(), ids, area, 1.0).unwrap();
-    points.iter().map(|(x, y)| pix.pixel(*x as u32, *y as u32).map_or([0; 4], |c| [c.red(), c.green(), c.blue(), c.alpha()])).collect()
+    let at = |x: f64, y: f64| pix.pixel((x - area.x0) as u32, (y - area.y0) as u32);
+    points.iter().map(|(x, y)| at(*x, *y).map_or([0; 4], |c| [c.red(), c.green(), c.blue(), c.alpha()])).collect()
+}
+
+/// How the image layer of a case is drawn before the boolean operation.
+#[derive(Clone, Copy, Debug)]
+enum Picture {
+    Plain,
+    /// Turned a quarter: its crop in the group has nothing on its diagonal.
+    Turned,
+    /// Tiled at half size: the grid starts at the layer's corner.
+    Tiled,
 }
 
 /// #3423: a boolean group that takes an image layer's look keeps the picture where it was on the
 /// page, though its box grows to cover a shape reaching past the image: subtracting a shape from
-/// the image (also as a cut of each layer) and intersecting the image above a shape.
+/// the image (also as a cut of each layer, a turned image and a tiled one whose group starts above
+/// and left of it) and intersecting the image above a shape.
 #[test]
 fn boolean_groups_keep_an_image_where_it_was() {
-    // (command, image on top of the shape, page points inside the result)
+    // (command, image on top of the shape, picture, the ellipse's x, y, width and height and the
+    // points inside the result, both from the image's top-left corner on the page)
+    let plain_cut = [(20.0, 20.0), (100.0, 50.0), (60.0, 80.0)];
     let cases = [
-        ("bool.subtract", false, [(20.0, 20.0), (100.0, 50.0), (60.0, 80.0)]),
-        ("bool.intersect", true, [(165.0, 50.0), (185.0, 40.0), (190.0, 60.0)]),
-        ("bool.subtractEach", false, [(20.0, 20.0), (100.0, 50.0), (60.0, 80.0)]),
+        ("bool.subtract", false, Picture::Plain, [150.0, 20.0, 100.0, 60.0], plain_cut),
+        ("bool.intersect", true, Picture::Plain, [150.0, 20.0, 100.0, 60.0], [(165.0, 50.0), (185.0, 40.0), (190.0, 60.0)]),
+        ("bool.subtractEach", false, Picture::Plain, [150.0, 20.0, 100.0, 60.0], plain_cut),
+        ("bool.subtract", false, Picture::Turned, [50.0, 20.0, 100.0, 60.0], [(10.0, 40.0), (50.0, 120.0), (30.0, 160.0)]),
+        ("bool.subtract", false, Picture::Tiled, [-50.0, -20.0, 100.0, 60.0], [(120.0, 50.0), (180.0, 20.0), (100.0, 85.0)]),
     ];
-    for (cmd, image_on_top, points) in cases {
+    for (cmd, image_on_top, picture, [x, y, w, h], points) in cases {
+        let why = format!("{cmd} on a {picture:?} image");
         let mut s = Session::new();
-        let shape = |s: &mut Session| id_of(&ex(s, "shape.ellipse", json!({"x": 150, "y": 20, "width": 100, "height": 60}))["id"]).unwrap();
-        let (image, ellipse) = if image_on_top {
-            let e = shape(&mut s);
-            (image_layer(&mut s), e)
-        } else {
-            let i = image_layer(&mut s);
-            (i, shape(&mut s))
+        // An image on top is made last, so its shape goes by where an untouched image lands.
+        let ellipse = |s: &mut Session, (ox, oy): (f64, f64)| {
+            id_of(&ex(s, "shape.ellipse", json!({"x": ox + x, "y": oy + y, "width": w, "height": h}))["id"]).unwrap()
         };
+        let under = image_on_top.then(|| ellipse(&mut s, (0.0, 0.0)));
+        let image = image_layer(&mut s);
+        match picture {
+            Picture::Plain => {}
+            Picture::Turned => {
+                ex(&mut s, "node.set", json!({"ids": [image], "props": {"rotation": 90}}));
+            }
+            Picture::Tiled => {
+                let mut fills = s.doc().unwrap().node(image).unwrap().fills.clone();
+                let figcraft_doc::color::PaintKind::Image(img) = &mut fills[0].kind else { panic!("an image fill") };
+                (img.scale_mode, img.scale) = (figcraft_doc::color::ImageScaleMode::Tile, 0.5);
+                ex(&mut s, "node.set", json!({"ids": [image], "props": {"fills": fills}}));
+            }
+        }
+        let corner = s.doc().unwrap().world_bounds(image).unwrap().origin();
+        let shape = under.unwrap_or_else(|| ellipse(&mut s, (corner.x, corner.y)));
+        let points: Vec<(f64, f64)> = points.iter().map(|(px, py)| (corner.x + px, corner.y + py)).collect();
         let before = colours_at(&s, &[image], &points);
-        assert!(before.iter().all(|c| c[3] == 255), "{cmd}: the points are on the picture: {before:?}");
-        let out = ex(&mut s, cmd, json!({"ids": [image, ellipse]}));
+        assert!(before.iter().all(|c| c[3] == 255), "{why}: the points are on the picture: {before:?}");
+        let out = ex(&mut s, cmd, json!({"ids": [image, shape]}));
         let g = id_of(&out["id"]).or_else(|| id_of(&out["ids"][0])).unwrap();
         let after = colours_at(&s, &[g], &points);
         for ((p, b), a) in points.iter().zip(&before).zip(&after) {
             let close = b.iter().zip(a).all(|(b, a)| b.abs_diff(*a) <= 3);
-            assert!(close, "{cmd}: at {p:?} the result shows the picture as it was: {b:?} became {a:?}");
+            assert!(close, "{why}: at {p:?} the result shows the picture as it was: {b:?} became {a:?}");
         }
     }
 }

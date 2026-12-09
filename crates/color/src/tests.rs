@@ -139,6 +139,7 @@ fn crop_defaults_to_fill_and_roundtrips() {
         scale: 1.0,
         rotation: 0,
         crop: None,
+        tile_offset: (0.0, 0.0),
         filters: ImageFilters::default(),
         video: Default::default(),
     };
