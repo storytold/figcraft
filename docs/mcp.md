@@ -1802,7 +1802,8 @@ click or drag across regions with `pointer` to merge, add `alt` to remove; `shap
   The text also takes the path layer's effects when it has any, and its fills when text in them
   shows where it goes (its visible fills, laid bottom to top over the solid colour of the frame or
   page behind, come out at least 0.15 away from it in OKLab; a fill at no opacity is skipped, a
-  gradient or image fill drawn at some opacity counts as showing), each with its style
+  gradient or image fill drawn at some opacity counts as showing unless an opaque solid fill above
+  it covers it), each with its style
   and variable bindings; otherwise the text keeps its own.
   The baseline follows the path from `start` (0..1 of its length); the text's horizontal alignment
   places it there (left starts, centre centres, right ends at it); `flip` runs it on the other side

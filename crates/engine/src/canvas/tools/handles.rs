@@ -73,17 +73,27 @@ fn oklab_distance(a: figcraft_color::Color, b: figcraft_color::Color) -> f32 {
 /// Whether text painted with `fills` shows in `parent`: the visible fills, laid bottom to top over
 /// the background (white when none is found) as they draw, come out [`SEEN_DIFFERENCE`] or more
 /// away from it. A fill drawn at no opacity adds nothing (it isn't drawn); one that isn't a solid
-/// colour (a gradient, an image) is taken to show. No fill drawn: no. Text on a path takes the
-/// fills of the shape it goes onto by this test: a shape's fill is often about the colour of the
-/// page behind it (a new shape's grey on a light page), and text in it could not be seen (#3352).
+/// colour (a gradient, an image) is taken to show unless an opaque solid drawn normally above it
+/// covers it. No fill drawn: no. Text on a path takes the fills of the shape it goes onto by this
+/// test: a shape's fill is often about the colour of the page behind it (a new shape's grey on a
+/// light page), and text in it could not be seen (#3352).
 pub(crate) fn fills_show_on(doc: &Document, parent: NodeId, fills: &[figcraft_color::Paint]) -> bool {
     let bg = background_color(doc, parent).map_or(figcraft_color::Color::WHITE, |b| b.with_alpha(1.0));
     let mut shown = bg;
+    // A gradient or image is drawn and nothing above has covered it yet.
+    let mut uncovered = false;
     for p in fills.iter().filter(|p| p.visible && p.opacity > 0.0) {
-        let Some(c) = p.solid_color() else { return true };
-        shown = shown.lerp(c.with_alpha(1.0), c.a);
+        match p.solid_color() {
+            Some(c) => {
+                if c.a >= 1.0 && p.blend == figcraft_color::BlendMode::Normal {
+                    uncovered = false;
+                }
+                shown = shown.lerp(c.with_alpha(1.0), c.a);
+            }
+            None => uncovered = true,
+        }
     }
-    oklab_distance(shown, bg) >= SEEN_DIFFERENCE
+    uncovered || oklab_distance(shown, bg) >= SEEN_DIFFERENCE
 }
 
 /// The fill new text takes to be readable where it is drawn, in `parent`: white on a dark

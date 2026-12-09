@@ -243,6 +243,14 @@ fn text_on_a_path_judges_the_fills_as_they_draw() {
     assert!(matches!(paints.as_slice(), [p] if p.solid_color().is_none() && p.opacity == 0.0), "a gradient at no opacity: {paints:?}");
     assert_ne!(text, paints, "a fill that isn't drawn doesn't go to the text");
     assert!(text.iter().any(|f| f.visible && f.opacity > 0.0), "the text has a fill that is drawn");
+    // A gradient covered by an opaque fill of the page's colour doesn't show either.
+    let (paints, text) = on_rect(&mut s, 500.0, json!([{"type": "linearGradient", "stops": ["#FF0000", "#0000FF"]}, "#F5F5F5"]));
+    assert!(matches!(paints.as_slice(), [g, _] if g.solid_color().is_none()), "a gradient under a solid: {paints:?}");
+    assert_ne!(text, paints, "a covered gradient doesn't make the fills show");
+    // Uncovered, a gradient shows.
+    let gradient = json!([{"type": "linearGradient", "stops": ["#FF0000", "#0000FF"]}]);
+    let (paints, text) = on_rect(&mut s, 700.0, gradient);
+    assert_eq!(text, paints, "a gradient on top goes to the text");
 }
 
 #[test]
