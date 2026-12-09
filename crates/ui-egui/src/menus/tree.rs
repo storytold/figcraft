@@ -310,7 +310,7 @@ pub(crate) fn separator(ui: &mut Ui) {
 pub(super) fn menu_frame<R>(ui: &mut Ui, t: &Tokens, at: At, add: impl FnOnce(&mut Ui) -> R) -> R {
     egui::Frame::NONE
         .fill(t.menu)
-        .corner_radius(CornerRadius::same(13))
+        .corner_radius(CornerRadius::same(crate::theme::MENU_RADIUS))
         .inner_margin(egui::Margin::same(8))
         .shadow(egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(60) })
         .show(ui, |ui| {

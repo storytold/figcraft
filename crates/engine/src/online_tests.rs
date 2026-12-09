@@ -8,29 +8,29 @@
 
 use std::sync::{Arc, Mutex};
 
-use figcraft_collab::message::{Admin, AdminReply, ClientMsg, HostInfo, OwnedFile, Peer};
+use figcraft_collab::message::{Admin, AdminReply, ClientMsg, FileInfo, HostInfo, OwnedFile, Peer};
 use serde_json::{Value, json};
 
 use crate::live::{Access, Event, HostOptions, LiveLink, Presence, PublishOptions, Published, Role, SessionInfo, Shared, SharedLink, Status};
 use crate::online::{FileState, MAX_ONLINE_FILES, OnlineFile, ServerProblem};
 use crate::{Prefs, Session};
 
-const SERVER: &str = "wss://share.example/";
+pub(crate) const SERVER: &str = "wss://share.example/";
 const OTHER: &str = "ws://127.0.0.1:47900/";
 const OWNER: &str = "OwnerSecretOwnerSecret";
 const EDIT_TOKEN: &str = "EditSecretEditSecret00";
 
 /// What the scripted server keeps, what it was asked, and the events the link hands out next.
 #[derive(Default)]
-struct Script {
+pub(crate) struct Script {
     joined: Vec<String>,
     published: Vec<PublishOptions>,
     /// (server, file, owner, request) of every hosting request.
-    hosting: Vec<(String, String, String, Option<Admin>)>,
+    pub(crate) hosting: Vec<(String, String, String, Option<Admin>)>,
     /// (server, file, owner, revoke, create) of every share request.
     shares: Vec<(String, String, String, Vec<String>, bool)>,
-    /// The files there, by id: `Admin::Owned` answers from it.
-    files: Vec<(String, OwnedFile)>,
+    /// The files there, by id: `Admin::Owned` and `Admin::Files` answer from it.
+    pub(crate) files: Vec<(String, OwnedFile)>,
     /// Servers (by a part of their address) that can't be reached, or that can't read `Owned`.
     offline: Vec<&'static str>,
     old: Vec<&'static str>,
@@ -76,6 +76,12 @@ impl LiveLink for Link {
                 AdminReply::Done
             }
             Some(Admin::Rename { .. }) => AdminReply::Done,
+            Some(Admin::Files) => AdminReply::Files(
+                s.files
+                    .iter()
+                    .map(|(id, f)| FileInfo { id: id.clone(), name: f.name.clone(), created: 1, updated: 2, seq: 0, bytes: 3, people: 1 })
+                    .collect(),
+            ),
             _ => AdminReply::Failed { reason: "not in this test".into() },
         };
         Ok((HostInfo::default(), Some(reply)))
@@ -111,7 +117,7 @@ fn links(file: &str, n: usize) -> Shared {
     Shared { edit: link("edit", format!("NEWED1T0{n}")), view: Some(link("view", format!("NEWV1EW0{n}"))), comment: None }
 }
 
-fn session() -> (Session, Arc<Mutex<Script>>) {
+pub(crate) fn session() -> (Session, Arc<Mutex<Script>>) {
     with_prefs(Prefs::default())
 }
 
@@ -151,6 +157,7 @@ fn info(role: Role, name: &str, link: &str) -> SessionInfo {
         network: true,
         access: Access::Edit,
         view: None,
+        comment: None,
     }
 }
 
@@ -602,11 +609,13 @@ fn review_online_recovery_rejects_foreign_cache_scopes_including_history() {
     let mut doc = figcraft_doc::Document::new("Synthetic online recovery");
     let mut asset = figcraft_assets::AssetRef::of(b"not downloaded");
     asset.scope = figcraft_assets::file_scope(SERVER, "mine");
-    doc.images.insert("img".into(), figcraft_doc::ImageData { asset: Some(asset.clone()), bytes: Arc::new(Vec::new()), width: 1, height: 1 });
+    doc.images.insert("img".into(), figcraft_doc::ImageData::remote(asset.clone(), 1, 1));
     let path = std::env::temp_dir().join(format!("figcraft-scoped-recovery-{}.figcraft", std::process::id()));
     let mut foreign = doc.clone();
     let mut foreign_image = foreign.images.remove("img").unwrap();
-    foreign_image.asset.as_mut().unwrap().scope = figcraft_assets::file_scope(SERVER, "other");
+    let mut foreign_asset = foreign_image.remote_reference().unwrap();
+    foreign_asset.scope = figcraft_assets::file_scope(SERVER, "other");
+    foreign_image = figcraft_doc::ImageData::remote(foreign_asset, foreign_image.width, foreign_image.height);
     foreign.images.insert("foreign-image".into(), foreign_image);
     for (label, current, history, allowed) in [
         ("foreign root", &foreign, vec![], false),

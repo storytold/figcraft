@@ -7,7 +7,8 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use figcraft_collab::message::{ClientMsg, PluginEntry, PluginReply, PluginReq};
+use figcraft_collab::address::team_library;
+use figcraft_collab::message::{ClientMsg, NO_PLUGIN_HOSTS, NO_PLUGIN_TEAM_LIBRARIES, PluginEntry, PluginReply, PluginReq};
 use figcraft_plugin::bundle::{Asset, Bundle, sha256_hex};
 use serde_json::{Value, json};
 
@@ -23,6 +24,8 @@ struct Dir {
     tamper: bool,
     /// Send this id's bundle whatever was asked for.
     swap: Option<String>,
+    /// An older server, whose entries carry no hosts: a plugin that reads the web isn't sent to it.
+    old: bool,
 }
 
 struct Link(Arc<Mutex<Dir>>);
@@ -59,10 +62,15 @@ impl LiveLink for Link {
                     None => PluginReply::Failed { reason: "no such plugin".into() },
                 }
             }
-            PluginReq::Publish { bundle } => {
+            PluginReq::PublishWithHosts { .. } if d.old => PluginReply::Failed { reason: NO_PLUGIN_HOSTS.into() },
+            PluginReq::PublishWithTeamLibraries { .. } if d.old => PluginReply::Failed { reason: NO_PLUGIN_TEAM_LIBRARIES.into() },
+            PluginReq::Publish { bundle } | PluginReq::PublishWithHosts { bundle } | PluginReq::PublishWithTeamLibraries { bundle } => {
                 let b = Bundle::decode(&bundle, usize::MAX).map_err(|e| e.to_string())?;
                 let m = b.check()?;
-                let e = entry(&m.id, &m.version, &bundle);
+                let mut e = entry(&m.id, &m.version, &bundle);
+                e.access = if m.permissions.access == figcraft_plugin::manifest::Access::Write { "write" } else { "read" }.into();
+                e.team_libraries = m.permissions.team_libraries.iter().filter_map(|l| team_library(l).ok()).collect();
+                e.hosts = m.permissions.network.map(|n| n.allowed_domains).unwrap_or_default();
                 d.plugins.push((e.clone(), bundle));
                 PluginReply::Published(e)
             }
@@ -212,6 +220,71 @@ fn installed_plugins_live_in_their_folder_update_and_go() {
 }
 
 #[test]
+fn update_check_asks_only_the_plugins_directories_and_keeps_permissions_as_approved() {
+    let (mut s, d) = session();
+    // Nothing installed from a directory: no server is contacted.
+    let r = s.execute("plugin.directory.updates", &json!({})).unwrap();
+    assert!(r["checked"].as_array().unwrap().is_empty() && d.lock().unwrap().requests.is_empty());
+    offer(&d, ID, "1.0.0");
+    s.execute("plugin.directory.install", &json!({"id": ID, "server": "ws://127.0.0.1:9/", "confirm": true})).unwrap();
+    // The directory browsed later is another server: it isn't checked.
+    s.prefs.plugin_directory = Some("ws://127.0.0.1:10/".into());
+    let r = s.execute("plugin.directory.updates", &json!({})).unwrap();
+    assert!(r["updates"].as_array().unwrap().is_empty(), "nothing newer yet: {r}");
+    offer(&d, ID, "1.1.0");
+    let before = d.lock().unwrap().requests.len();
+    let r = s.execute("plugin.directory.updates", &json!({})).unwrap();
+    assert_eq!(r["checked"], json!(["ws://127.0.0.1:9/"]));
+    assert!(d.lock().unwrap().requests[before..].iter().all(|(server, _)| server == "ws://127.0.0.1:9/"));
+    assert_eq!((r["updates"][0]["version"].as_str(), r["updates"][0]["permissionsChanged"].as_bool()), (Some("1.1.0"), Some(false)));
+    // The same permissions: updated from the plugin's own directory without asking again, and no
+    // longer pending.
+    let found = crate::plugin_directory::pending_updates(&s).next().unwrap().clone();
+    let install =
+        json!({"id": ID, "version": "1.1.0", "server": found.server, "sha256": found.entry.sha256, "confirm": true, "samePermissions": true});
+    let before = d.lock().unwrap().requests.len();
+    let u = s.execute("plugin.directory.install", &install).unwrap();
+    assert_eq!(u["replaced"].as_bool(), Some(true));
+    let fetched_from: Vec<String> =
+        d.lock().unwrap().requests[before..].iter().filter(|(_, r)| matches!(r, PluginReq::Fetch { .. })).map(|(server, _)| server.clone()).collect();
+    assert_eq!(fetched_from, ["ws://127.0.0.1:9/"]);
+    assert_eq!(s.prefs.plugins[0].source.as_deref(), Some("ws://127.0.0.1:9/"));
+    assert_eq!(crate::plugin_directory::pending_updates(&s).count(), 0);
+    // A newer version that asks to edit the document needs the user to see that first.
+    let b = Bundle {
+        manifest: json!({"id": ID, "name": "Tiny", "version": "2.0.0", "main": "tiny.wasm", "permissions": {"access": "write"}}).to_string(),
+        wasm: wasm(),
+        assets: Vec::new(),
+    }
+    .encode();
+    d.lock().unwrap().plugins.push((PluginEntry { access: "write".into(), ..entry(ID, "2.0.0", &b) }, b));
+    let r = s.execute("plugin.directory.updates", &json!({})).unwrap();
+    assert_eq!(r["updates"][0]["permissionsChanged"].as_bool(), Some(true), "{r}");
+    let server = "ws://127.0.0.1:9/";
+    let e = s
+        .execute("plugin.directory.install", &json!({"id": ID, "version": "2.0.0", "server": server, "confirm": true, "samePermissions": true}))
+        .unwrap_err();
+    assert!(e.to_string().contains("other permissions"), "{e}");
+    assert_eq!(s.prefs.plugins[0].manifest.version, "1.1.0", "not updated behind the user's back");
+    // A plugin removed while its update downloads isn't put back by the update.
+    offer(&d, ID, "2.1.0");
+    s.execute("plugin.remove", &json!({"id": ID})).unwrap();
+    let e = s
+        .execute("plugin.directory.install", &json!({"id": ID, "version": "2.1.0", "server": server, "confirm": true, "samePermissions": true}))
+        .unwrap_err();
+    assert!(e.to_string().contains("isn't installed"), "{e}");
+    assert!(s.prefs.plugins.is_empty(), "the removed plugin stays removed");
+    // Installed again (1.1.0) for the last check.
+    s.execute("plugin.directory.install", &json!({"id": ID, "version": "1.1.0", "server": server, "confirm": true})).unwrap();
+    d.lock().unwrap().plugins.retain(|(e, _)| e.version != "2.1.0");
+    // A server that can't be reached is reported, and what it offered is kept.
+    s.live = Default::default();
+    let r = s.execute("plugin.directory.updates", &json!({})).unwrap();
+    assert_eq!(r["failed"].as_array().map(Vec::len), Some(1));
+    assert_eq!(r["updates"][0]["version"].as_str(), Some("2.0.0"));
+}
+
+#[test]
 fn publishing_sends_a_checked_folder() {
     let (mut s, d) = session();
     let dir = temp("publish");
@@ -302,4 +375,209 @@ fn a_bundle_asking_for_more_than_the_directory_showed_is_not_installed() {
     s.execute("plugin.directory.list", &json!({"server": "ws://127.0.0.1:9/"})).unwrap();
     let err = s.execute("plugin.directory.install", &json!({"id": ID, "confirm": true})).unwrap_err().to_string();
     assert!(err.contains("commands"), "{err}");
+    // Network access (#1883) from a directory whose entry shows no hosts (an older server's).
+    let text = json!({"id": ID, "name": "Tiny", "version": "1.0.2", "author": "Ada", "main": "tiny.wasm", "api": 9, "permissions": {"access": "read", "network": {"allowedDomains": ["example.org"]}}}).to_string();
+    let b = Bundle { manifest: text, wasm: wasm(), assets: vec![] }.encode();
+    d.lock().unwrap().plugins = vec![(entry(ID, "1.0.2", &b), b)];
+    s.execute("plugin.directory.list", &json!({"server": "ws://127.0.0.1:9/"})).unwrap();
+    let err = s.execute("plugin.directory.install", &json!({"id": ID, "confirm": true})).unwrap_err().to_string();
+    assert!(err.contains("network access, which a plugin directory can't show yet"), "{err}");
+    // Or shows other hosts than the manifest asks for.
+    d.lock().unwrap().plugins[0].0.hosts = vec!["example.com".into()];
+    s.execute("plugin.directory.list", &json!({"server": "ws://127.0.0.1:9/"})).unwrap();
+    let err = s.execute("plugin.directory.install", &json!({"id": ID, "confirm": true})).unwrap_err().to_string();
+    assert!(err.contains("other hosts"), "{err}");
+    assert!(s.prefs.plugins.is_empty(), "nothing was installed");
+}
+
+/// A plugin folder whose plugin reads from `hosts`.
+fn web_folder(tag: &str, version: &str, hosts: &[&str]) -> PathBuf {
+    folder_with(
+        tag,
+        &json!({"id": ID, "name": "Tiny", "version": version, "main": "tiny.wasm", "api": 9,
+                "permissions": {"access": "read", "saveFile": true, "network": {"allowedDomains": hosts}}}),
+    )
+}
+
+/// A plugin folder holding `manifest` and the module it names.
+fn folder_with(tag: &str, manifest: &Value) -> PathBuf {
+    let dir = temp(tag);
+    std::fs::write(dir.join("tiny.wasm"), wasm()).unwrap();
+    std::fs::write(dir.join("figcraft-plugin.json"), manifest.to_string()).unwrap();
+    dir
+}
+
+/// Publish plugin folder `dir` to the scripted directory with its key, then delete the folder.
+fn publish_folder(s: &mut Session, dir: PathBuf) -> crate::Result<Value> {
+    let r = s.execute("plugin.directory.publish", &json!({"path": dir.to_string_lossy(), "server": "ws://127.0.0.1:9/?key=k"}));
+    let _ = std::fs::remove_dir_all(&dir);
+    r
+}
+
+fn publish_web(s: &mut Session, tag: &str, version: &str, hosts: &[&str]) -> Value {
+    publish_folder(s, web_folder(tag, version, hosts)).unwrap()
+}
+
+#[test]
+fn a_plugin_that_reads_the_web_is_listed_with_its_hosts_and_installs_once_they_are_approved() {
+    let (mut s, d) = session();
+    let server = "ws://127.0.0.1:9/";
+    // Published with its hosts.
+    let r = publish_web(&mut s, "web-1", "1.0.0", &["api.example.org"]);
+    assert_eq!(r["published"]["hosts"], json!(["api.example.org"]));
+    assert!(matches!(d.lock().unwrap().requests.last(), Some((_, PluginReq::PublishWithHosts { .. }))));
+    // Browsing shows them.
+    let listed = s.execute("plugin.directory.list", &json!({"server": server})).unwrap();
+    assert_eq!(listed["plugins"][0]["hosts"], json!(["api.example.org"]));
+    // Installed with the hosts shown approved; a manifest reading from others than shown is refused.
+    let err = s.execute("plugin.directory.install", &json!({"id": ID, "confirm": true, "hosts": ["other.example"]})).unwrap_err().to_string();
+    assert!(err.contains("other hosts"), "{err}");
+    // `confirm` alone doesn't approve the hosts.
+    let err = s.execute("plugin.directory.install", &json!({"id": ID, "confirm": true})).unwrap_err().to_string();
+    assert!(err.contains("`hosts`") && err.contains("api.example.org"), "{err}");
+    assert!(s.prefs.plugins.is_empty());
+    let r = s.execute("plugin.directory.install", &json!({"id": ID, "confirm": true, "hosts": ["api.example.org"]})).unwrap();
+    assert_eq!(r["permissions"]["network"]["allowedDomains"], json!(["api.example.org"]));
+    assert_eq!(s.prefs.plugins[0].manifest.permissions.network.as_ref().unwrap().allowed_domains, ["api.example.org"]);
+    // An update that reads from the same hosts installs without asking again.
+    publish_web(&mut s, "web-2", "1.0.1", &["api.example.org"]);
+    let r = s.execute("plugin.directory.updates", &json!({})).unwrap();
+    assert_eq!(r["updates"][0]["permissionsChanged"], json!(false), "{r}");
+    s.execute("plugin.directory.install", &json!({"id": ID, "version": "1.0.1", "server": server, "confirm": true, "samePermissions": true}))
+        .unwrap();
+    // One that adds a host asks again before it installs.
+    publish_web(&mut s, "web-3", "1.1.0", &["api.example.org", "cdn.example.org"]);
+    let r = s.execute("plugin.directory.updates", &json!({})).unwrap();
+    assert_eq!(r["updates"][0]["permissionsChanged"], json!(true), "{r}");
+    assert_eq!(r["updates"][0]["hosts"], json!(["api.example.org", "cdn.example.org"]), "the update check shows the new hosts");
+    let e = s
+        .execute("plugin.directory.install", &json!({"id": ID, "version": "1.1.0", "server": server, "confirm": true, "samePermissions": true}))
+        .unwrap_err();
+    assert!(e.to_string().contains("other permissions"), "{e}");
+    // Nor does `confirm` alone, or the hosts approved before.
+    let e = s.execute("plugin.directory.install", &json!({"id": ID, "version": "1.1.0", "server": server, "confirm": true})).unwrap_err();
+    assert!(e.to_string().contains("`hosts`"), "{e}");
+    let e = s
+        .execute("plugin.directory.install", &json!({"id": ID, "version": "1.1.0", "server": server, "confirm": true, "hosts": ["api.example.org"]}))
+        .unwrap_err();
+    assert!(e.to_string().contains("other hosts"), "{e}");
+    assert_eq!(s.prefs.plugins[0].manifest.version, "1.0.1", "not updated behind the user's back");
+    let hosts = crate::plugin_directory::pending_updates(&s).next().unwrap().entry.hosts.clone();
+    assert_eq!(hosts, ["api.example.org", "cdn.example.org"]);
+    s.execute("plugin.directory.install", &json!({"id": ID, "version": "1.1.0", "server": server, "confirm": true, "hosts": hosts})).unwrap();
+    assert_eq!(s.prefs.plugins[0].manifest.version, "1.1.0");
+    // One that changes a host asks again too.
+    publish_web(&mut s, "web-4", "1.2.0", &["api.example.org", "img.example.org"]);
+    let r = s.execute("plugin.directory.updates", &json!({})).unwrap();
+    assert_eq!(r["updates"][0]["permissionsChanged"], json!(true), "{r}");
+}
+
+/// Publish a plugin that enables the team libraries `links` (plugin API 11).
+fn publish_team(s: &mut Session, tag: &str, version: &str, links: &[&str]) -> crate::Result<Value> {
+    let manifest = json!({"id": ID, "name": "Tiny", "version": version, "main": "tiny.wasm", "api": 11,
+                          "permissions": {"access": "write", "teamLibraries": links}});
+    publish_folder(s, folder_with(tag, &manifest))
+}
+
+/// The team-list link of file `f1` (it holds no token).
+const KIT: &str = "figcraft://join?host=127.0.0.1:7878&file=f1&team=1";
+
+/// A link's token would reach everyone who can fetch the bundle from the directory: publishing
+/// refuses it before anything is sent.
+#[test]
+fn publishing_refuses_a_team_library_link_that_carries_a_token() {
+    let (mut s, d) = session();
+    for leaky in ["figcraft://join?host=127.0.0.1:7878&file=f1&token=0123456789abcdef", "ws://127.0.0.1:7878/?file=f1&token=0123456789abcdef"] {
+        let e = publish_team(&mut s, "team-token", "1.0.0", &[KIT, leaky]).unwrap_err().to_string();
+        assert!(e.contains("entry 2 of `permissions.teamLibraries` carries a token") && !e.contains("0123456789abcdef"), "{e}");
+    }
+    assert!(d.lock().unwrap().requests.is_empty(), "nothing was sent");
+}
+
+#[test]
+fn a_plugin_that_enables_team_libraries_is_listed_with_them_and_installs_once_they_are_approved() {
+    let (mut s, d) = session();
+    let server = "ws://127.0.0.1:9/";
+    let r = publish_team(&mut s, "team-1", "1.0.0", &[KIT]).unwrap();
+    assert_eq!(r["published"]["teamLibraries"], json!([{"server": "ws://127.0.0.1:7878/", "file": "f1"}]));
+    assert!(matches!(d.lock().unwrap().requests.last(), Some((_, PluginReq::PublishWithTeamLibraries { .. }))));
+    let listed = s.execute("plugin.directory.list", &json!({"server": server})).unwrap();
+    let shown = listed["plugins"][0]["teamLibraries"].clone();
+    assert_eq!(shown, json!([{"server": "ws://127.0.0.1:7878/", "file": "f1"}]));
+    // `confirm` alone doesn't approve them, nor do others, nor a list that can't be read.
+    let err = s.execute("plugin.directory.install", &json!({"id": ID, "confirm": true})).unwrap_err().to_string();
+    assert!(err.contains("`teamLibraries`") && err.contains("ws://127.0.0.1:7878/ file f1"), "{err}");
+    for other in [json!(["127.0.0.1:7878"]), json!([{"server": "ws://127.0.0.1:7878/", "file": "f2"}]), json!("f1"), json!([{"file": "f1"}])] {
+        let err = s.execute("plugin.directory.install", &json!({"id": ID, "confirm": true, "teamLibraries": other})).unwrap_err().to_string();
+        assert!(err.contains("other team libraries"), "{other}: {err}");
+    }
+    assert!(s.prefs.plugins.is_empty());
+    let r = s.execute("plugin.directory.install", &json!({"id": ID, "confirm": true, "teamLibraries": shown})).unwrap();
+    assert_eq!(r["teamLibraries"], shown);
+    assert_eq!(s.prefs.plugins[0].manifest.permissions.team_libraries, [KIT]);
+    // An update that adds one asks again, and shows what it adds.
+    publish_team(&mut s, "team-2", "1.1.0", &[KIT, "127.0.0.1:7879"]).unwrap();
+    let r = s.execute("plugin.directory.updates", &json!({})).unwrap();
+    assert_eq!(r["updates"][0]["permissionsChanged"], json!(true), "{r}");
+    assert_eq!(r["updates"][0]["teamLibraries"][1], json!({"server": "ws://127.0.0.1:7879/", "file": null}));
+    let u = crate::plugin_directory::pending_updates(&s).next().unwrap().entry.clone();
+    assert!(crate::plugin_directory::team_libraries_change(&s.prefs.plugins[0].manifest, &u));
+    let e = s.execute("plugin.directory.install", &json!({"id": ID, "version": "1.1.0", "server": server, "confirm": true})).unwrap_err();
+    assert!(e.to_string().contains("`teamLibraries`"), "{e}");
+    assert_eq!(s.prefs.plugins[0].manifest.version, "1.0.0", "not updated behind the user's back");
+    s.execute(
+        "plugin.directory.install",
+        &json!({"id": ID, "version": "1.1.0", "server": server, "confirm": true, "teamLibraries": u.team_libraries}),
+    )
+    .unwrap();
+    assert_eq!(s.prefs.plugins[0].manifest.version, "1.1.0");
+}
+
+#[test]
+fn a_bundle_enabling_other_team_libraries_than_shown_is_not_installed() {
+    let (mut s, d) = session();
+    let server = "ws://127.0.0.1:9/";
+    publish_team(&mut s, "team-other", "1.0.0", &[KIT]).unwrap();
+    // An older server's entry shows none.
+    d.lock().unwrap().plugins[0].0.team_libraries.clear();
+    s.execute("plugin.directory.list", &json!({"server": server})).unwrap();
+    let err = s.execute("plugin.directory.install", &json!({"id": ID, "confirm": true, "teamLibraries": [KIT]})).unwrap_err().to_string();
+    assert!(err.contains("can't show"), "{err}");
+    // Another server's entry shows another file.
+    let other = team_library("ws://127.0.0.1:7878/?file=f2").unwrap();
+    d.lock().unwrap().plugins[0].0.team_libraries = vec![other.clone()];
+    s.execute("plugin.directory.list", &json!({"server": server})).unwrap();
+    let err = s.execute("plugin.directory.install", &json!({"id": ID, "confirm": true, "teamLibraries": [other]})).unwrap_err().to_string();
+    assert!(err.contains("other team libraries than the directory showed"), "{err}");
+    assert!(s.prefs.plugins.is_empty(), "nothing was installed");
+}
+
+#[test]
+fn an_older_directory_neither_publishes_nor_installs_a_plugin_that_enables_team_libraries() {
+    let (mut s, d) = session();
+    d.lock().unwrap().old = true;
+    let e = publish_team(&mut s, "team-old", "1.0.0", &[KIT]).unwrap_err();
+    assert!(e.to_string().contains("it enables team libraries, which this server's plugin directory can't show"), "{e}");
+    assert!(d.lock().unwrap().plugins.is_empty(), "nothing was kept");
+}
+
+#[test]
+fn an_older_directory_neither_publishes_nor_installs_a_plugin_that_reads_the_web() {
+    let (mut s, d) = session();
+    d.lock().unwrap().old = true;
+    let dir = web_folder("web-old", "1.0.0", &["api.example.org"]);
+    let e = s.execute("plugin.directory.publish", &json!({"path": dir.to_string_lossy(), "server": "ws://127.0.0.1:9/?key=k"})).unwrap_err();
+    assert!(
+        e.to_string().contains("it asks for network access, which a plugin directory can't show yet: import it from its manifest instead"),
+        "{e}"
+    );
+    assert!(d.lock().unwrap().plugins.is_empty(), "nothing was kept");
+    // A plugin without network access still publishes there.
+    let plain = temp("web-old-plain");
+    std::fs::write(plain.join("tiny.wasm"), wasm()).unwrap();
+    std::fs::write(plain.join("figcraft-plugin.json"), manifest(ID, "1.0.0")).unwrap();
+    s.execute("plugin.directory.publish", &json!({"path": plain.to_string_lossy(), "server": "ws://127.0.0.1:9/?key=k"})).unwrap();
+    assert!(matches!(d.lock().unwrap().requests.last(), Some((_, PluginReq::Publish { .. }))));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&plain);
 }

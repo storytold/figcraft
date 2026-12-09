@@ -62,7 +62,7 @@ impl Win {
     fn with_session(s: Session) -> Self {
         let recorded = Arc::new(Mutex::new(Recorded::default()));
         let app = FigApp::new(s, Box::new(Clipboard(recorded.clone())));
-        let mut win = Self { ctx: egui::Context::default(), app, time: 0.0, recorded };
+        let mut win = Self { ctx: crate::framework::headless_context(), app, time: 0.0, recorded };
         for _ in 0..3 {
             win.frame(vec![]);
         }
@@ -76,6 +76,7 @@ impl Win {
         let input =
             RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0))), time: Some(self.time), events, ..Default::default() };
         let app = &mut self.app;
+        app.before_input(&self.ctx);
         let mut out = self.ctx.run_ui(input, |ui| app.ui(ui));
         out.textures_delta.clear();
     }
@@ -95,6 +96,7 @@ fn a_synthetic_copy_shortcut_leaves_the_system_clipboard_alone() {
     assert!(!w.app.session.selection().is_empty(), "something to copy");
     let (tx, rx) = std::sync::mpsc::channel();
     w.app.control_queue.push(ControlRequest {
+        roots: None,
         id: json!(1),
         method: "ui.input".into(),
         // Shift+Cmd+C: `edit.copyAsPng`, which wrote the OS clipboard directly before the fence.
@@ -141,6 +143,7 @@ fn a_synthetic_ui_menu_invoke_copy_link_keeps_the_clipboard_then_a_user_copy_wri
 
     let (tx, rx) = std::sync::mpsc::channel();
     w.app.control_queue.push(ControlRequest {
+        roots: None,
         id: json!(1),
         method: "ui.menu.invoke".into(),
         params: json!({"id": "edit.copyLink"}),

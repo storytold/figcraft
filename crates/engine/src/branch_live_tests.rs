@@ -227,7 +227,7 @@ fn branch_commands_survive_junk_params_in_a_live_session() {
             for j in &junk {
                 let s = room.s(0);
                 if s.docs.len() > tab {
-                    let _ = s.execute("doc.switch", &json!({"index": tab}));
+                    s.execute("doc.switch", &json!({"index": tab})).unwrap();
                 }
                 if let Err(crate::EngineError::Internal { cmd, msg }) = s.execute(id, j) {
                     panic!("{cmd} panicked on {j}: {msg}");
@@ -237,4 +237,392 @@ fn branch_commands_survive_junk_params_in_a_live_session() {
         }
     }
     room.check();
+}
+
+#[test]
+fn a_shared_branch_syncs_and_another_peer_can_review_and_merge_it() {
+    let mut room = Room::new(base(), 2, 19);
+    room.settle();
+    let (main0, main1) = (room.s(0).active, room.s(1).active);
+    let (f, r) = frame_and_rect(room.server.document());
+    // Person 0 creates a branch, edits a layer, adds a new layer and a style.
+    let id = ok(room.s(0), "branch.create", json!({"name": "New Header"}))["id"].as_str().unwrap().to_string();
+    ok(room.s(0), "fill.set", json!({"ids": [r], "color": "#00AA55"}));
+    let made = NodeId(ok(room.s(0), "shape.rectangle", json!({"x": 400, "y": 200, "width": 60, "height": 30}))["id"].as_u64().unwrap());
+    ok(room.s(0), "style.create", json!({"type": "paint", "name": "Accent", "from": r}));
+    room.settle();
+    // Main is untouched, while Person 1 sees the shared branch in their list.
+    assert!(!room.server.document().contains(made));
+    let branches = ok(room.s(1), "branch.list", json!({}));
+    let list = branches.as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["id"], id);
+    assert_eq!(list[0]["name"], "New Header");
+    assert_eq!(list[0]["state"], "active");
+    // Person 1 opens Person 0's branch and sees the new layer and style.
+    ok(room.s(1), "branch.open", json!({"id": id}));
+    assert!(room.s(1).doc().unwrap().contains(made));
+    assert!(room.s(1).doc().unwrap().styles.iter().any(|st| st.name == "Accent"));
+    // Person 1 also edits main concurrently (non-conflicting rename on frame).
+    ok(room.s(1), "doc.switch", json!({"index": main1}));
+    ok(room.s(1), "node.set", json!({"id": f, "props": {"name": "Main Frame"}}));
+    room.settle();
+    // Person 1 reviews and merges Person 0's branch into main.
+    assert_eq!(conflict_keys(room.s(1), &id), Vec::<String>::new());
+    assert_eq!(ok(room.s(1), "branch.merge", json!({"id": id}))["merged"], true);
+    room.settle();
+    // Switch Person 0 back to main so room.check() compares main tabs.
+    ok(room.s(0), "doc.switch", json!({"index": main0}));
+    room.check();
+    let doc = room.server.document();
+    assert!(doc.contains(made), "Person 0's layer from the branch is now on main");
+    assert_eq!(doc.node(f).unwrap().name, "Main Frame");
+    assert!(doc.styles.iter().any(|st| st.name == "Accent"));
+    // Both peers see the branch marked merged.
+    assert_eq!(ok(room.s(0), "branch.list", json!({}))[0]["state"], "merged");
+    assert_eq!(ok(room.s(1), "branch.list", json!({}))[0]["state"], "merged");
+}
+
+#[test]
+fn shared_branch_update_from_main_and_archive_sync_to_peers() {
+    let mut room = Room::new(base(), 2, 23);
+    room.settle();
+    let main0 = room.s(0).active;
+    let (f, _) = frame_and_rect(room.server.document());
+    let a = ok(room.s(0), "branch.create", json!({"name": "Keep"}))["id"].as_str().unwrap().to_string();
+    ok(room.s(0), "doc.switch", json!({"index": main0}));
+    let b = ok(room.s(0), "branch.create", json!({"name": "Drop"}))["id"].as_str().unwrap().to_string();
+    room.settle();
+    // Person 1 edits main and archives branch B.
+    ok(room.s(1), "node.set", json!({"id": f, "props": {"name": "Updated Main"}}));
+    ok(room.s(1), "branch.archive", json!({"id": b}));
+    room.settle();
+    // Person 0 sees branch B archived, and updates branch A from main.
+    let list0 = ok(room.s(0), "branch.list", json!({}));
+    assert_eq!(list0.as_array().unwrap().iter().find(|x| x["id"] == b).unwrap()["state"], "archived");
+    assert_eq!(ok(room.s(0), "branch.updateFromMain", json!({"id": a}))["updated"], true);
+    room.settle();
+    // Person 1 opens branch A and sees main's update in it.
+    ok(room.s(1), "branch.open", json!({"id": a}));
+    assert_eq!(room.s(1).doc().unwrap().node(f).unwrap().name, "Updated Main");
+}
+
+#[test]
+fn remote_merge_closes_peers_open_branch_tab_and_switches_to_main() {
+    let mut room = Room::new(base(), 2, 29);
+    room.settle();
+    let main1 = room.s(1).active;
+    let tabs_before = room.s(1).docs.len();
+    let (_, r) = frame_and_rect(room.server.document());
+    let id = ok(room.s(0), "branch.create", json!({"name": "Card Polish"}))["id"].as_str().unwrap().to_string();
+    ok(room.s(0), "node.set", json!({"id": r, "props": {"name": "Polished"}}));
+    room.settle();
+    // Person 1 opens Person 0's branch tab so it is their active tab.
+    ok(room.s(1), "branch.open", json!({"id": id}));
+    assert_eq!(room.s(1).docs.len(), tabs_before + 1);
+    assert_ne!(room.s(1).active, main1);
+    // Person 0 merges the branch into main.
+    assert_eq!(ok(room.s(0), "branch.merge", json!({"id": id}))["merged"], true);
+    room.settle();
+    // Person 1's open branch tab closed and switched back to main with the merged change.
+    assert_eq!(room.s(1).docs.len(), tabs_before);
+    assert_eq!(room.s(1).active, main1);
+    assert_eq!(room.s(1).doc().unwrap().node(r).unwrap().name, "Polished");
+    assert!(room.s(1).message.as_deref().is_some_and(|m| m.contains("merged branch")));
+    room.check();
+}
+
+#[test]
+fn concurrent_conflicting_renames_on_a_shared_branch_converge_to_server_order() {
+    let mut room = Room::new(base(), 2, 31);
+    room.settle();
+    let (_, r) = frame_and_rect(room.server.document());
+    let id = ok(room.s(0), "branch.create", json!({"name": "Race"}))["id"].as_str().unwrap().to_string();
+    room.settle();
+    ok(room.s(1), "branch.open", json!({"id": id}));
+    // Both peers rename the same layer on the shared branch before any messages are delivered.
+    ok(room.s(0), "node.set", json!({"id": r, "props": {"name": "AdaName"}}));
+    ok(room.s(1), "node.set", json!({"id": r, "props": {"name": "BoName"}}));
+    room.settle();
+    // Both peers must converge to the exact same final name (no stale local divergence).
+    let n0 = room.s(0).doc().unwrap().node(r).unwrap().name.clone();
+    let n1 = room.s(1).doc().unwrap().node(r).unwrap().name.clone();
+    assert_eq!(n0, n1);
+    assert!(n0 == "AdaName" || n0 == "BoName", "unexpected name {n0}");
+}
+
+#[test]
+fn rejected_merge_batch_leaves_shared_branch_active() {
+    let limits = figcraft_collab::Limits { max_changes: 2, ..figcraft_collab::Limits::default() };
+    let mut room = Room::new_with_limits(base(), 2, 37, limits);
+    room.settle();
+    let (main0, _) = (room.s(0).active, room.s(1).active);
+    let (_, r) = frame_and_rect(room.server.document());
+    let id = ok(room.s(0), "branch.create", json!({"name": "BigMerge"}))["id"].as_str().unwrap().to_string();
+    room.settle();
+    // Each individual edit fits within max_changes = 2, so the branch accepts them one by one.
+    ok(room.s(0), "node.set", json!({"id": r, "props": {"name": "Changed"}}));
+    room.settle();
+    ok(room.s(0), "fill.set", json!({"ids": [r], "color": "#FF00AA"}));
+    room.settle();
+    let added = NodeId(ok(room.s(0), "shape.rectangle", json!({"x": 50, "y": 50, "width": 40, "height": 40}))["id"].as_u64().unwrap());
+    room.settle();
+    // Merging all three edits into main in one batch exceeds max_changes = 2, so the server rejects it.
+    assert_eq!(ok(room.s(0), "branch.merge", json!({"id": id}))["merged"], true);
+    room.settle();
+    // Because the main merge batch was rejected, main does NOT have `added`, and BOTH peers still
+    // see the branch as active (not prematurely marked merged).
+    assert!(!room.server.document().contains(added));
+    ok(room.s(0), "doc.switch", json!({"index": main0}));
+    assert_eq!(ok(room.s(0), "branch.list", json!({}))[0]["state"], "active");
+    assert_eq!(ok(room.s(1), "branch.list", json!({}))[0]["state"], "active");
+}
+
+#[test]
+fn refused_branch_create_clears_shared_flag_and_surfaces_reason() {
+    let mut room = Room::new(base(), 2, 41);
+    room.settle();
+    let main0 = room.s(0).active;
+    // Fill up to MAX_SHARED_BRANCHES on the server.
+    for i in 0..figcraft_collab::message::MAX_SHARED_BRANCHES {
+        ok(room.s(0), "doc.switch", json!({"index": main0}));
+        ok(room.s(0), "branch.create", json!({"name": format!("B{i}")}));
+        room.settle();
+    }
+    ok(room.s(0), "doc.switch", json!({"index": main0}));
+    let main_uid = room.s(0).docs[main0].uid;
+    // One more branch exceeds the server cap (64): server rejects it with an explicit notice.
+    let extra = ok(room.s(0), "branch.create", json!({"name": "OverCap"}))["id"].as_str().unwrap().to_string();
+    room.settle();
+    assert!(!room.s(0).live_branch_shared(main_uid, &extra), "refused branch must not stay marked shared");
+    assert!(room.s(0).message.as_deref().is_some_and(|m| m.contains("wasn't synced")));
+}
+
+#[test]
+fn shared_branch_preserves_and_syncs_edits_made_while_disconnected() {
+    let mut room = Room::new(base(), 2, 43);
+    room.settle();
+    let (_, r) = frame_and_rect(room.server.document());
+    let id = ok(room.s(0), "branch.create", json!({"name": "OfflineWork"}))["id"].as_str().unwrap().to_string();
+    room.settle();
+    ok(room.s(1), "branch.open", json!({"id": id}));
+    // Disconnect Person 0 (simulating a transient network drop).
+    room.disconnect(0);
+    // Person 0 edits the shared branch while disconnected; Person 1 adds another shape online.
+    ok(room.s(0), "node.set", json!({"id": r, "props": {"name": "EditedOffline"}}));
+    let online_shape = NodeId(ok(room.s(1), "shape.rectangle", json!({"x": 300, "y": 50, "width": 30, "height": 30}))["id"].as_u64().unwrap());
+    room.settle();
+    // Reconnect Person 0: offline branch edit must survive and sync to Person 1 alongside online_shape.
+    room.reconnect(0);
+    room.settle();
+    assert_eq!(room.s(0).doc().unwrap().node(r).unwrap().name, "EditedOffline");
+    assert!(room.s(0).doc().unwrap().contains(online_shape));
+    assert_eq!(room.s(1).doc().unwrap().node(r).unwrap().name, "EditedOffline");
+    assert!(room.s(1).doc().unwrap().contains(online_shape));
+}
+
+/// The names in branch `id`'s history as `s` has it (its tab's when open).
+fn branch_history(s: &Session, id: &str) -> Vec<String> {
+    let main = s.docs[crate::branches::file_tab(s)].uid;
+    let b = crate::branches::current(s, main).into_iter().find(|b| b.id == id).unwrap();
+    b.versions.iter().map(|v| v.name.clone()).collect()
+}
+
+#[test]
+fn a_shared_branch_history_reaches_everyone_and_survives_a_server_restart() {
+    let mut room = Room::new(base(), 2, 47);
+    room.settle();
+    let (_, r) = frame_and_rect(room.server.document());
+    let id = ok(room.s(0), "branch.create", json!({"name": "History"}))["id"].as_str().unwrap().to_string();
+    ok(room.s(0), "node.set", json!({"id": r, "props": {"name": "First pass"}}));
+    ok(room.s(0), "file.saveVersion", json!({"name": "First pass", "description": "Renamed the card"}));
+    room.settle();
+    // Bo has Ada's versions of the branch, with what they hold, before opening it.
+    assert_eq!(branch_history(room.s(1), &id), ["Branch created", "First pass"]);
+    let bo = room.s(1);
+    let main = bo.docs[crate::branches::file_tab(bo)].uid;
+    let theirs = crate::branches::current(bo, main).into_iter().find(|b| b.id == id).unwrap();
+    assert_eq!(theirs.versions[1].document().unwrap().node(r).unwrap().name, "First pass");
+    assert_ne!(theirs.versions[0].document().unwrap().node(r).unwrap().name, "First pass");
+    // On the branch tab Bo renames one, deletes the other and saves one of his own.
+    ok(room.s(1), "branch.open", json!({"id": id}));
+    assert_eq!(version_names(room.s(1)), ["Branch created", "First pass"]);
+    ok(room.s(1), "version.rename", json!({"index": 1, "name": "Reviewed"}));
+    ok(room.s(1), "version.delete", json!({"index": 0}));
+    ok(room.s(1), "file.saveVersion", json!({"name": "Bo's take"}));
+    room.settle();
+    let want = ["Reviewed", "Bo's take"];
+    assert_eq!(version_names(room.s(0)), want, "Ada's branch tab has Bo's changes");
+    // The server keeps the history with the branch.
+    room.restart();
+    room.settle();
+    assert_eq!(version_names(room.s(0)), want);
+    assert_eq!(version_names(room.s(1)), want);
+    let state = room.server.state().unwrap();
+    let kept = &state.branch_versions.iter().find(|h| h.branch == id).unwrap().versions;
+    assert_eq!(kept.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), want);
+    assert_eq!(kept[0].description, "Renamed the card");
+}
+
+#[test]
+fn branch_versions_saved_while_disconnected_reach_everyone_on_reconnect() {
+    let mut room = Room::new(base(), 2, 53);
+    room.settle();
+    let id = ok(room.s(0), "branch.create", json!({"name": "Away"}))["id"].as_str().unwrap().to_string();
+    room.settle();
+    ok(room.s(1), "branch.open", json!({"id": id}));
+    room.disconnect(0);
+    ok(room.s(0), "file.saveVersion", json!({"name": "Saved offline"}));
+    ok(room.s(1), "file.saveVersion", json!({"name": "Saved online"}));
+    room.settle();
+    assert_eq!(version_names(room.s(1)), ["Branch created", "Saved online"]);
+    room.reconnect(0);
+    room.settle();
+    let want = ["Branch created", "Saved online", "Saved offline"];
+    assert_eq!(version_names(room.s(0)), want);
+    assert_eq!(version_names(room.s(1)), want);
+}
+
+/// Branch `id`'s versions as `s` has them (its tab's when open).
+fn branch_versions(s: &Session, id: &str) -> Vec<figcraft_format::Version> {
+    let main = s.docs[crate::branches::file_tab(s)].uid;
+    crate::branches::current(s, main).into_iter().find(|b| b.id == id).unwrap().versions
+}
+
+#[test]
+fn versions_saved_at_once_end_in_the_same_order_everywhere() {
+    for seed in 0..6 {
+        let mut room = Room::new(base(), 2, 59 + seed);
+        room.settle();
+        let id = ok(room.s(0), "branch.create", json!({"name": "Race"}))["id"].as_str().unwrap().to_string();
+        room.settle();
+        ok(room.s(1), "branch.open", json!({"id": id}));
+        // Both save before either hears of the other's.
+        ok(room.s(0), "file.saveVersion", json!({"name": "Ada's"}));
+        ok(room.s(1), "file.saveVersion", json!({"name": "Bo's"}));
+        room.settle();
+        let (a, b) = (version_names(room.s(0)), version_names(room.s(1)));
+        assert_eq!(a, b, "seed {seed}");
+        assert_eq!(a.len(), 3, "seed {seed}");
+        let state = room.server.state().unwrap();
+        let kept: Vec<&str> = state.branch_versions[0].versions.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(a, kept, "seed {seed}: the server's order");
+    }
+}
+
+#[test]
+fn a_version_saved_while_a_peer_updates_the_branch_from_main_keeps_what_it_held() {
+    let mut room = Room::new(base(), 2, 61);
+    room.settle();
+    let (f, _) = frame_and_rect(room.server.document());
+    let id = ok(room.s(0), "branch.create", json!({"name": "Crossing"}))["id"].as_str().unwrap().to_string();
+    room.settle();
+    let main1 = room.s(1).active;
+    ok(room.s(1), "node.set", json!({"id": f, "props": {"name": "Renamed on main"}}));
+    room.settle();
+    // Bo updates the branch from main and the server takes it before Ada's save, made from the
+    // base she had (without main's rename).
+    ok(room.s(1), "doc.switch", json!({"index": main1}));
+    ok(room.s(1), "branch.updateFromMain", json!({"id": id}));
+    room.send_up(1);
+    ok(room.s(0), "file.saveVersion", json!({"name": "Before the update"}));
+    room.settle();
+    let held = |s: &Session| {
+        let v = branch_versions(s, &id).into_iter().find(|v| v.name == "Before the update").unwrap();
+        v.document().unwrap().node(f).unwrap().name.clone()
+    };
+    let (a, b) = (held(room.s(0)), held(room.s(1)));
+    assert_eq!(a, b, "everyone holds the same version");
+    assert_ne!(a, "Renamed on main", "the version is what Ada saved");
+    assert_eq!(version_names(room.s(0)), branch_history(room.s(1), &id));
+}
+
+#[test]
+fn a_history_too_large_for_one_message_comes_back_whole_after_a_reconnect() {
+    let limits = figcraft_collab::Limits { max_message_bytes: 6_000, ..figcraft_collab::Limits::default() };
+    let mut room = Room::new_with_limits(base(), 2, 67, limits);
+    room.settle();
+    let (f, _) = frame_and_rect(room.server.document());
+    ok(room.s(0), "node.set", json!({"id": f, "props": {"name": "x".repeat(2_500)}}));
+    room.settle();
+    let id = ok(room.s(0), "branch.create", json!({"name": "Grows"}))["id"].as_str().unwrap().to_string();
+    for name in ["One", "Two", "Three"] {
+        ok(room.s(0), "file.saveVersion", json!({"name": name}));
+    }
+    room.settle();
+    // Main's short name, taken into the branch's base, makes every version's diff from the base
+    // carry the long one: the history no longer fits in one message.
+    let main0 = crate::branches::file_tab(room.s(0));
+    ok(room.s(0), "doc.switch", json!({"index": main0}));
+    ok(room.s(0), "node.set", json!({"id": f, "props": {"name": "Short"}}));
+    room.settle();
+    assert_eq!(ok(room.s(0), "branch.updateFromMain", json!({"id": id}))["updated"], true);
+    room.settle();
+    let want = ["Branch created", "One", "Two", "Three", "Updated from main"];
+    assert_eq!(branch_history(room.s(1), &id), want);
+    room.disconnect(1);
+    room.reconnect(1);
+    room.settle();
+    assert_eq!(branch_history(room.s(1), &id), want, "nothing the server keeps goes missing");
+    assert_eq!(branch_history(room.s(0), &id), want);
+}
+
+/// The ids in branch `id`'s history as `s` has it.
+fn branch_ids(s: &Session, id: &str) -> Vec<String> {
+    branch_versions(s, id).into_iter().map(|v| v.id).collect()
+}
+
+/// Ada's branch with one version holding a long layer name (its diff from the base is large),
+/// while the branch itself is back to the short name.
+fn branch_with_a_large_version(room: &mut Room) -> String {
+    let (f, _) = frame_and_rect(room.server.document());
+    let id = ok(room.s(0), "branch.create", json!({"name": "Large"}))["id"].as_str().unwrap().to_string();
+    ok(room.s(0), "node.set", json!({"id": f, "props": {"name": "x".repeat(2_500)}}));
+    ok(room.s(0), "file.saveVersion", json!({"name": "Big"}));
+    ok(room.s(0), "node.set", json!({"id": f, "props": {"name": "Short"}}));
+    room.settle();
+    id
+}
+
+#[test]
+fn a_rename_that_would_outgrow_a_message_is_refused_and_the_version_survives_a_reconnect() {
+    let limits = figcraft_collab::Limits { max_message_bytes: 4_000, ..figcraft_collab::Limits::default() };
+    let mut room = Room::new_with_limits(base(), 2, 71, limits);
+    room.settle();
+    let id = branch_with_a_large_version(&mut room);
+    let want = branch_ids(room.s(0), &id);
+    assert_eq!(branch_ids(room.s(1), &id), want);
+    ok(room.s(0), "version.rename", json!({"index": 1, "name": "Big", "description": "d".repeat(2_000)}));
+    room.settle();
+    assert!(room.s(0).message.as_deref().is_some_and(|m| m.contains("size limit")), "{:?}", room.s(0).message);
+    for i in [1, 0] {
+        room.disconnect(i);
+        room.reconnect(i);
+        room.settle();
+    }
+    assert_eq!(branch_ids(room.s(0), &id), want, "nothing the server keeps goes missing");
+    assert_eq!(branch_ids(room.s(1), &id), want);
+}
+
+#[test]
+fn versions_too_large_for_a_lowered_limit_stay_with_everyone_after_a_restart() {
+    let mut room = Room::new(base(), 2, 73);
+    room.settle();
+    let id = branch_with_a_large_version(&mut room);
+    ok(room.s(0), "file.saveVersion", json!({"name": "Small"}));
+    room.settle();
+    let want = branch_ids(room.s(0), &id);
+    assert_eq!(want.len(), 3);
+    assert_eq!(branch_ids(room.s(1), &id), want);
+    let names = branch_history(room.s(0), &id);
+    // The operator lowers the limit below the large version's size.
+    room.limits.max_message_bytes = 2_000;
+    room.restart();
+    room.settle();
+    assert_eq!(branch_ids(room.s(0), &id), want);
+    assert_eq!(branch_ids(room.s(1), &id), want);
+    assert_eq!(branch_history(room.s(0), &id), names, "each keeps its own name for a version sent by name only");
+    assert_eq!(branch_history(room.s(1), &id), names);
+    let kept = room.server.state().unwrap();
+    assert_eq!(kept.branch_versions[0].versions.len(), 3, "the server didn't lose it either");
 }

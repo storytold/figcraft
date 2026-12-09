@@ -4,16 +4,15 @@ FigCraft without a window: inspect, export, convert and render documents, run co
 commands, serve MCP, publish plugins and code connect mappings, and measure performance. Build it with
 `cargo build --release -p figcraft-cli` (binary `target/release/figcraft-cli`).
 
-The CLI follows [RFC-0012](https://github.com/storytold/craft-contrib/blob/main/rfcs/0012-cli-conventions.md),
-the command-line conventions the Craft apps share, in how it parses its arguments (with clap). The
-rules it doesn't follow yet are listed below. `figcraft-cli --help` is the source of truth for
+Follows [RFC-0018](https://github.com/storytold/craft-contrib/blob/main/rfcs/0018-cli-conventions.md),
+the command-line conventions the Craft apps share. `figcraft-cli --help` is the source of truth for
 the flags; this page explains what they do.
 
 `figcraft-cli --help` (or `-h`, `help`, `help <subcommand>`) prints help on stdout and exits with
 0. So does `--help` or `-h` after a subcommand (`figcraft-cli mcp --help`), even after a mistake on
-the same line. `--version` (or `-V`) prints the version. Bad arguments are usage errors, caught
+the same line. `--version` (or `-V`, also after a subcommand) prints the version. Bad arguments are usage errors, caught
 before any work starts: an option the subcommand doesn't take, an option given twice (only the
-automation roots repeat), a missing or bad value (`--scale 0`, `--format bmp`, `--attach nope`)
+automation roots and `convert --library` repeat), a missing or bad value (`--scale 0`, `--format bmp`, `--attach nope`)
 and `mcp --attach` with automation roots. They print `error: …` on stderr and exit with code 2.
 Failures exit with 1. The CLI never panics on input.
 
@@ -22,14 +21,24 @@ takes the next option as its value. Put options before `--` to pass a filename b
 dash, for example `figcraft-cli info --json -- --drawing.figcraft`. Every argument after `--` is
 literal, including a filename named `--no-system-fonts`.
 
-Not yet as RFC-0012 asks:
+Exit codes: 0 for success, 1 for a failure, 2 for a usage error, and 128 plus the signal number
+when a signal ends the process. Output goes to stdout and diagnostics to stderr; a closed stdout
+(`figcraft-cli commands | head -1`) ends the run quietly instead of with a panic.
+
+Writing over the input is refused: `convert` and `run` with an output that is the input file
+(`--out` the same file as `--in`), and `export -o` or `render -o` naming the file they read, exit
+with 2 and say so, rather than replacing the document. Pass `--in-place` to `convert` or `run` to
+mean it. `--in-place` with a different output file is a usage error too. `connect publish`
+saves into the design file by design, as described below.
+
+Environment variables are declared on their flags, so `--help` shows them: `--no-system-fonts`
+reads `FIGCRAFT_NO_SYSTEM_FONTS` and `plugin publish --key` reads `FIGCRAFT_SERVER_KEY` (its value
+is never shown in help or in errors). A blank variable counts as unset. The flag wins over the
+variable. No destructive flag has an environment fallback.
+
+Still as before, and a known gap against the RFC:
 - Arguments that name files are read as text, so a file name that isn't valid Unicode is a usage
   error (exit 2) rather than reaching the command.
-- Failures are messages rather than error enums, and `main` isn't yet a `run(args, out, err)`
-  function the tests call in-process.
-- `FIGCRAFT_NO_SYSTEM_FONTS` and `FIGCRAFT_SERVER_KEY` are read where they're used, not declared
-  on a flag, so `--help` names them only in the flag descriptions.
-- Packages don't install the generated shell completions or man pages yet.
 - There are no ast-grep checks in CI yet.
 
 ## Generating shell completions and man pages
@@ -57,8 +66,11 @@ The directory contains completions for five shells:
 
 It also contains `figcraft-cli.1` and one man page per subcommand, including nested commands such
 as `figcraft-cli-plugin-publish.1`. For example, `man target/cli-docs/figcraft-cli-export.1` shows
-the export subcommand's options. Generating these files doesn't install them; package installation
-is still outstanding in [#1396](https://github.com/storytold/figcraft/issues/1396).
+the export subcommand's options. Generating these files doesn't install them: the Linux packages (tar, deb, rpm) put the man pages
+in `/usr/share/man/man1` and the Bash, Zsh and Fish completions in the shells' system directories
+(the deb also links the Zsh one into Debian's `vendor-completions`), and the FreeBSD package
+puts them under `/usr/local` (`man/man1`, `share/bash-completion`, `share/zsh/site-functions`,
+`share/fish/vendor_completions.d`). Nightly builds rename the CLI and ship neither.
 
 ## Fonts
 
@@ -95,7 +107,10 @@ be open to the public: [server.md](server.md#running-a-public-server)). See [ser
 Pages, node counts, top-level frames (id, type, name, size), style/variable/image counts. Repairs
 of a damaged file and import warnings go to stderr as `note:` lines (`notes` with `--json`). Fonts the
 file names that aren't installed are listed as `missing font` lines (`missingFonts: [{family,
-layers}]` with `--json`); their text renders in a fallback font.
+layers, shownIn}]` with `--json`); their text renders in a fallback font (a close stand-in for well-known UI
+and code families such as SF Pro or Menlo, see `docs/file-format-parity.md`), which each line names:
+`missing font "SF Pro": 2 text layers (shown in Inter)`. When the styles the file uses draw in
+different families (a weight installed as a family of its own), the line names each of them.
 
 Every subcommand that reads a file also takes the public REST API file JSON (the response of
 `GET /v1/files/:key` or of its nodes endpoint, written to a `.json` file): it is imported on the fly.
@@ -112,16 +127,37 @@ page 1 "Screens": 380 nodes, 4 top-level
   …
 ```
 
-### `export <file> -o <out> [--format png|jpg|svg|webp|pdf|xml|fig|penpot] [--scale N] [--page NAME] [--node ID|NAME] [--bleed LENGTH] [--crop-marks] [--bleed-marks] [--cmyk] [--vd-compat bestEffort|exact|ignore]`
+### `diff <a> <b> [--json]`
 
-- `<out>` is a directory: one file per top-level frame of the page (default the first page), named
+Compares what two files hold, counted by kind: layers (and layers by type), fills, strokes,
+effects, layout grids, auto layout frames, export settings, prototype interactions and flows,
+variable bindings, style links, styles (and styles by kind), variables, collections, modes, images
+and comments. Prints the counts that differ (`interactions: 120 → 98 (-22)`), or `same counts`;
+exits 1 when a count differs, so a CI job can check a round trip:
+
+```text
+$ figcraft-cli convert design.fig roundtrip.fig
+$ figcraft-cli diff design.fig roundtrip.fig
+```
+
+`--json` prints both files' counts and loader notes, `same`, and `changed: {kind: {a, b}}`. Counts
+show what was dropped or added, not what changed inside a layer: equal counts don't prove the files
+are identical.
+
+### `export <file> -o <out> [--format png|jpg|svg|webp|pdf|xml|fig|penpot] [--scale N] [--page NAME] [--node ID|NAME] [--bleed LENGTH] [--crop-marks] [--bleed-marks] [--cmyk] [--output-intent] [--vd-compat bestEffort|exact|ignore] [--strict] [--layout flat|flutter|ios|android]`
+
+- `<out>` is a directory: one file per top-level frame of the selected page, named
   after the frame (`Home.png`, `Settings.png`…); with no frames, one file per top-level layer.
   The name is kept as it is, except for the characters file systems refuse (`/ \ : * ? " < > |`
   and control characters), which become `_`, and leading or trailing spaces and dots, which are
   dropped. Reserved Windows device names such as `CON` get a leading `_`.
-  A name is cut at 100 characters. The app's export replaces the same characters (there a
-  `/` makes a folder). Two layers with the same name get `Name 2`, `Name 3`…
+  Names are limited to 100 characters and 200 UTF-8 bytes. The app's export replaces the same
+  characters (there a `/` makes a folder). Two layers with the same name get `Name 2`, `Name 3`…
+  With `--node`, the CLI writes one file named after the selected layer, including a nested layer.
 - `<out>` has an image extension: one file with the given `--node`, or the whole page composited.
+- `--page` defaults to the first non-divider page: empty pages whose names start with `-` are
+  skipped. If all pages are dividers, the first is used. `--page NAME` can select one explicitly.
+  The `.fig` and `.penpot` formats export the whole document and ignore `--page`.
 - `--node` takes a layer id (`12` or `0:12`) or a layer name.
 - `--format fig` (or an `<out>` ending in `.fig`) writes the whole file as `.fig`, experimental:
   written from public format notes, including variables with their modes and bindings and shared
@@ -142,6 +178,21 @@ page 1 "Screens": 380 nodes, 4 top-level
   Layers opened from a `.penpot` keep their Penpot ids, and unchanged text, layouts, interactions
   and tokens are written back from the original. What Penpot cannot represent is printed as
   `note:` lines.
+- `--strict` (with `fig`, `penpot` or `xml`, the formats that report what they can't hold) turns
+  those notes into a failure: when the export would leave out or change anything, nothing is
+  written or replaced, and the command exits 1 with the reasons on one `error:` line. A folder of
+  drawables is written only when none of its files leaves anything out. With another format, or
+  for xml with `--vd-compat ignore` (which drops content without notes), `--strict` is a usage error.
+  Only what the writer reports counts: what an import of the input left out is not checked.
+- `--layout` writes the layers (the folder's usual frames or layers, or `--node`) as PNGs in the
+  folders an app project reads images from, at the scales it wants, named in lower snake case
+  (`Home Icon` → `home_icon`): `flutter` writes `name.png`, `2.0x/name.png` and `3.0x/name.png`;
+  `ios` an image set, `name.imageset/` with `name.png`, `name@2x.png`, `name@3x.png` and its
+  `Contents.json`; `android` `drawable-mdpi/` to `drawable-xxxhdpi/` at 1x, 1.5x, 2x, 3x and 4x.
+  `flat` (the default) is the usual export. `<out>` must be a folder (an image, `.fig` or `.penpot`
+  name is a usage error), and `--format` and `--scale` don't go with it. One export writes at most
+  1000 files: past that, the error says how many layers were left out and the exit code is 1. It is
+  `file.exportLayers {layout}` (see `docs/mcp.md`).
 - The format comes from `--format`, else `<out>`'s extension, else png. `--scale` (default 1, max 64)
   applies to raster formats.
 - SVG/PDF/XML exports with visible descendants more than 256 levels below an exported root fail with
@@ -156,8 +207,14 @@ page 1 "Screens": 380 nodes, 4 top-level
   children are clipped there instead); `--crop-marks` and `--bleed-marks` draw hairline marks
   outside the bleed; the page boxes are set (MediaBox the sheet, BleedBox, TrimBox the frame).
   `--cmyk` writes CMYK colour, images included, converted from sRGB with the naive formula
-  `K = 1 − max(R, G, B)`, `C = (1 − R − K) / (1 − K)` (M and Y alike): DeviceCMYK without an
-  output intent (no CMYK profile ships with FigCraft), so proof against your printer's profile.
+  `K = 1 − max(R, G, B)`, `C = (1 − R − K) / (1 − K)` (M and Y alike), as DeviceCMYK.
+  `--output-intent` (implies `--cmyk`) also names FigCraft's own ICC profile of that conversion as
+  the file's output intent, so viewers and print software know which colours the CMYK stands for;
+  it describes the conversion, not a press, so still proof against your printer's profile.
+
+For `--node`, a layer ID can refer to any page. For a layer name, the CLI looks for a
+case-sensitive exact match on the chosen page, then an exact match elsewhere in the document.
+If neither exists, it uses the first case-insensitive substring match on the chosen page.
 
 ```sh
 figcraft-cli export app.figcraft -o exports/ --scale 2
@@ -167,21 +224,44 @@ figcraft-cli export app.figcraft -o poster.pdf --node "Poster" --bleed 3mm --cro
 figcraft-cli export app.figcraft -o handoff.fig
 ```
 
-### `convert <in> <out>`
+### `convert <in> <out> [--in-place] [--strict] [--library <path>]…`
 
-By extension. Inputs: `.figcraft`, `.json` (FigCraft or REST API file JSON), `.fig` (best effort), `.sketch` (Sketch 48 or newer, best effort), `.svg` (an editable frame: groups,
+By extension. Inputs: `.figcraft`, `.json` (FigCraft or REST API file JSON), `.fig` (best effort), `.sketch` (Sketch 48 or newer, best effort),
+`.xd` (Adobe XD, best effort), `.penpot` (Penpot 2.x archive, best effort), `.svg` (an editable frame: groups,
 shapes, text, gradients, masks and effects; `info` lists what it left out as `note:` lines), `.png/.jpg/.webp/.gif/.tif/.bmp`
-(an image layer). Outputs: `.figcraft`, `.json` (FigCraft JSON, pretty-printed), `.svg`,
+(an image layer), camera raw files (`.rw2`, `.cr2`, `.cr3`, `.nef`, `.arw`, `.raf`, `.orf`, `.dng` and the other
+containers craft-raw reads: an image layer of the picture developed with the camera's as-shot white balance and a
+neutral tone curve; the document keeps that picture, not the raw file). Outputs: `.figcraft`, `.json` (FigCraft JSON, pretty-printed), `.svg`,
 `.png/.jpg/.webp` (the current page rendered at 1x with its background), `.pdf` (the current page's
 frames, one page each), `.fig` (the whole file, experimental, as `export --format fig`), `.penpot`
 (the whole file as a Penpot 2.x archive, as `export --format penpot`).
 
+When converting from a `.penpot` file, import warnings are printed to stderr as `note:` lines.
+`--strict` refuses to write a `.fig` or `.penpot` `<out>` that would leave out or change content,
+as for `export` (a `.figcraft` `<out>` keeps everything); with other outputs it is a usage error,
+unless `--library` is given.
+
+`--library <path>` (repeatable) links a REST JSON import to its libraries. A REST import brings an
+instance of a library component in as a frame that keeps the component's key; for each `.figcraft`
+library file given, `convert` enables it as `library.add {path}` does, then runs `library.relink`
+(Link instances to library) on it, so the frames whose key the library publishes become instances of
+the library's component before `<out>` is written. stderr says how many frames were linked and how
+many stayed frames, for example `library: linked 12 frame(s), 1 unlinked`. A library that can't be
+read (missing, not a `.figcraft` file, or not a published library) is a usage error, exit 2, and
+nothing is written. With `--strict`, a frame left unlinked fails the conversion (exit 1) and nothing
+is written, whatever the output format. An `<out>` that is one of the `--library` files is a usage
+error, even with `--in-place`: a library other files link to is never replaced by a conversion.
+
+```sh
+figcraft-cli convert screen.json screen.figcraft --library kit.figcraft --library icons.figcraft
+```
+
 ### `render <file> -o <out.png> [--scale N] [--page NAME]`
 
-The whole page (default the first) with its background, as png, jpg or webp. Large pages are scaled
-down to fit 16384 px.
+The whole page with its background, as png, jpg or webp. `--page` defaults to the first non-divider
+page, as for `export`. Large pages are scaled down to fit 16384 px.
 
-### `run <script.json|script.jsonl> [--in <file>] [--out <file>]`
+### `run <script.json|script.jsonl> [--in <file>] [--out <file>] [--in-place] [--strict]`
 
 Runs commands in a headless session (a new document, or `--in`), printing one JSON line per step:
 
@@ -189,8 +269,8 @@ Runs commands in a headless session (a new document, or `--in`), printing one JS
 {"command":"frame.create","ok":true,"result":{"id":2},"step":0}
 ```
 
-The whole script is **one undo step**, and it is **all-or-nothing**, exactly like running the same
-commands through `command.batch` (the MCP tool `batch`, the control channel, plugins). A step key
+The script groups document edits into **one undo step**, like running the same commands through
+`command.batch` (the MCP tool `batch`, the control channel, and plugins). A step key
 other than `command`, `params` and `as`, or a parameter the command's doc (`figcraft-cli commands`)
 doesn't list, fails the script with an error naming it (`ids` and `id` are always taken). A step named
 with `"as"` can be used by later steps: `{"$ref": "name"}` in a step's params is the `id` in that
@@ -208,15 +288,17 @@ created ([Step references](mcp.md#step-references) has the rules):
 ```
 
 The result lines are printed once the script is through, so none of them reports work a later step
-took back.
+took back. `--strict` (with `--out` ending in `.fig`, `.penpot` or `.figcraft`) refuses to save a
+result that would leave out or change content, as for `export`: the result lines are printed, the
+file is not written, and the command exits 1.
 
 To keep going past a failed command, make a step a `command.batch` with `"onError": "continue"`
-([MCP server](mcp.md) has the rules). The script itself stays all-or-nothing: if a
-later top-level step fails, that batch's edits are rolled back with everything else.
+([MCP server](mcp.md) has the rules). If a later top-level step fails, FigCraft rolls back that
+batch's document edits along with the script's other document edits.
 
-A failing step prints one line with `"ok": false`, the error and `"rolledBack": true`, writes
-nothing (`--out` is not saved, and the session's documents go back to how the script found them),
-and exits with code 1:
+If a top-level step fails during execution, the CLI prints one JSON line with `"ok": false`, the
+error and `"rolledBack": true`, skips the final `--out` save, and exits with code 1. Files written
+by earlier steps, such as a `file.saveAs` step with a path, remain on disk.
 
 ```text
 {"step":1,"command":"node.set","ok":false,"error":"no such node 99999","rolledBack":true}
@@ -249,7 +331,7 @@ figcraft-cli export dashboard.figcraft -o dashboard.png
 
 ### Confining a run: `--automation-read-root DIR` / `--automation-write-root DIR`
 
-`info`, `export`, `convert`, `render` and `run` take these two flags, with the same meaning they
+`info`, `diff`, `export`, `convert`, `render` and `run` take these two flags, with the same meaning they
 have on [`mcp`](#mcp---attach-port---automation-read-root-dir---automation-write-root-dir): each is
 repeatable, each folder must exist, and together they confine every file that subcommand touches.
 Reads are allowed inside a read or write root, writes only inside a write root, and everything else
@@ -274,25 +356,48 @@ the flags leave the output identical when nothing strays outside the roots.
 Every command with its label, shortcut, undoable flag (`*`) and parameter docs; `--json` for
 machines.
 
-### `mcp [--attach PORT] [--automation-read-root DIR]… [--automation-write-root DIR]…`
+### `mcp [--headless | --attach PORT | --when-closed launch|headless|error] [--automation-read-root DIR]… [--automation-write-root DIR]… [--automation-allow-server URL]…`
 
-Serve MCP on stdio: headless by default, or attached to a running app started with
-`figcraft --control PORT`. See [mcp.md](mcp.md). The automation roots (each repeatable; existing
+Serve MCP on stdio, in one of two setups ([mcp.md › Set up](mcp.md#set-up)). In the open window:
+turn on agents for FigCraft (Preferences › AI agents… › Let AI agents use this window; with the
+Craft suite's `AI-MCP` flag, the ArtCraft Launcher's *Settings › AI agents* switch instead) and
+register `figcraft-cli mcp --automation-read-root DIR --automation-write-root DIR`, with roots that
+hold FigCraft's agent folders (a call reaches the window only while they do), which finds the window
+through the `agent-connection.json` it publishes in its settings folder; while FigCraft is closed it follows the saved *When FigCraft is
+closed* setting (start it by default), which `--when-closed` overrides. Without a window:
+`figcraft-cli mcp --headless --automation-read-root DIR --automation-write-root DIR`, a session
+confined to those folders; `mcp` without `--headless` runs this way too when agents are off as it
+starts (it picks its route once, at start). Every route but `--attach` refuses to start without both
+roots. `--attach` (deprecated, still works for now) drives a running app
+started with `figcraft --control PORT`, reading that port's token file. The automation roots (each repeatable; existing
 folders) confine the files the agent's calls read (inside a read or write root) and write (inside a
 write root); everything else is refused ([mcp.md › Confining file access](mcp.md#confining-file-access)).
+Headless MCP requires both
+`--automation-read-root` and `--automation-write-root`; `--attach` uses the attached app's roots
+instead.
 They apply to the headless session only, and that is why `--attach` refuses them: an attached server
 is confined by the app it attaches to, from the flags that app was started with. With `--attach`,
 `--timeout SECONDS` (1–600, default 60) is how long the app may take over each request. The headless
-session can host, join and publish
-live sessions (`collab.*`: without a key on a server open to the public, with `collab.serverInfo`,
-`collab.manageFile` for the owner token and `collab.report`) and use plugin directories
-(`plugin.directory.*`); the one-shot `run` can't (no network link).
+session can join a shared file on an explicitly allowed server with `--automation-allow-server
+wss://host/` (the agent needs the file's edit link), and publish or share its open file there
+(`collab.publish`, `collab.share`; the server key, if one is needed, goes in the publish address, not
+the flag). That flag only permits those commands, to the named server. Other network commands remain disabled; without
+the flag, all network commands remain disabled as well. See [Confining file access](mcp.md#confining-file-access).
+The one-shot `run` has no network link.
 
-### `plugin publish <folder> --server ws://host:port/[?key=KEY]`
+The desktop app's own command line is `figcraft [--control PORT] [--fresh] [files…]
+[figcraft://join?…]`: files and an invite link open in front of the windows and tabs from last
+time, which open again by themselves (unless Preferences ▸ Start on the Home screen); `--fresh`
+starts without them once (`session.restore` still brings them back in that run). Holding Shift
+while the app starts does the same as `--fresh`: the Home screen opens, with Restore last session
+on offer. The key is read on Windows, macOS and X11; on Wayland the app can't tell whether it is
+held and starts as usual.
+
+### `plugin publish <folder> --server ws://host:port/[?key=KEY] [--key KEY]`
 
 Publishes a plugin folder (`figcraft-plugin.json`, the module its `main` names, an optional `assets/`
 folder) to a `figcraft-server`'s plugin directory as a new version, and prints its name, version,
-size and SHA-256. The server's key comes from the address or, better, from the
+size and SHA-256. The server's key comes from the address, from `--key` or, better, from the
 `FIGCRAFT_SERVER_KEY` environment variable (it then stays out of the shell history and process
 lists); it is never printed. The bundle is checked before it is sent and again by the server. See
 [plugins.md](plugins.md#plugin-directories).

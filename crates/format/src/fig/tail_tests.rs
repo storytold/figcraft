@@ -246,6 +246,11 @@ fn tail_message() -> Kv<'static> {
             "Grid",
             vec![("size", xy(100.0, 50.0)), ("transform", at(300.0, 400.0)), ("strokePaints", arr(vec![solid(0.0, 0.0, 0.0)]))],
         ),
+        // Its cells as a file may save them: one a pixel past its neighbour, one without a size.
+        table_cell(140, "!", "Cell A", (0.0, 0.0), Some((50.0, 25.0)), "A"),
+        table_cell(141, "\"", "Cell B", (49.0, 0.0), Some((52.0, 25.0)), "B"),
+        table_cell(142, "#", "Cell C", (0.0, 25.0), None, "C"),
+        table_cell(143, "$", "Cell D", (50.0, 26.0), Some((50.0, 24.0)), "D"),
         node(
             39,
             Some((1, ")")),
@@ -260,7 +265,19 @@ fn tail_message() -> Kv<'static> {
     o(vec![("nodeChanges", arr(nodes)), ("blobs", arr(blobs.into_iter().map(|b| o(vec![("bytes", Kv::Bytes(b))])).collect()))])
 }
 
-fn tail_canvas() -> Vec<u8> {
+/// A cell of the "Grid" table (37): grey, outlined, holding `text`.
+fn table_cell(id: u64, pos: &str, name: &str, (x, y): (f64, f64), size: Option<(f64, f64)>, text: &str) -> Kv<'static> {
+    let mut more = vec![
+        ("transform", at(x, y)),
+        ("fillPaints", arr(vec![solid(0.9, 0.9, 0.9)])),
+        ("strokePaints", arr(vec![solid(0.0, 0.0, 0.0)])),
+        ("textData", text_data(text)),
+    ];
+    more.extend(size.map(|(w, h)| ("size", xy(w, h))));
+    node(id, Some((37, pos)), "TABLE_CELL", name, more)
+}
+
+pub(in crate::fig) fn tail_canvas() -> Vec<u8> {
     canvas(&schema(), &tail_message())
 }
 
@@ -396,6 +413,100 @@ fn vector_region_linked_fill_uses_style_paints_without_recording_definition() {
     let message = schema.decode_message(schema.find("Message").unwrap(), &message).unwrap();
     let (rest, _, _) = map::to_rest(&message, "Linked region style", crate::rest::MAX_NODES);
     assert!(rest.get("styles").is_none(), "regional link must not populate the layer styles map");
+}
+
+#[test]
+fn vector_region_keeps_its_link_to_a_paint_style() {
+    let (doc, _) = import(&region_canvas_with_link(Some(solid(0.1, 0.2, 0.9)), Some(50), solid(0.9, 0.1, 0.2)), "Linked region").unwrap();
+    let region = &network_of(&doc, "Wave").regions[0];
+    let style = doc.style(region.fill_style.as_deref().expect("the region links the style")).unwrap();
+    assert_eq!(style.name, "Linked Fill");
+    let figcraft_doc::StyleKind::Paint { paints } = &style.kind else { panic!("{style:?}") };
+    assert_eq!(region.fills.as_ref(), Some(paints), "the region shows the style's paints");
+    assert!(region.bound.is_empty());
+
+    // Saved and opened again, the link stays.
+    let (reopened, _) = crate::load_bytes(&crate::save_bytes(&doc, None).unwrap()).unwrap();
+    assert_eq!(network_of(&reopened, "Wave").regions[0].fill_style, region.fill_style);
+}
+
+#[test]
+fn vector_region_without_its_style_keeps_its_own_paints_unlinked() {
+    // A link to a style the file doesn't have, and to a style of another kind.
+    for wire in [
+        region_canvas_with_link(Some(solid(0.1, 0.2, 0.9)), Some(999), solid(0.9, 0.1, 0.2)),
+        region_canvas_with_typed_link(Some(solid(0.1, 0.2, 0.9)), Some(50), "TEXT", solid(0.9, 0.1, 0.2)),
+    ] {
+        let (doc, _) = import(&wire, "Unresolved region link").unwrap();
+        let region = &network_of(&doc, "Wave").regions[0];
+        assert_eq!(region.fill_style, None);
+        assert!(region.fills.is_some());
+    }
+}
+
+/// [`region_canvas`] whose region paints `fill_paints`, with a colour variable (43, in the
+/// `Flags` collection) they can bind.
+fn region_canvas_with_color_variable(fill_paints: Vec<Kv<'static>>) -> Vec<u8> {
+    let mut message = tail_message();
+    let Kv::Array(nodes) = field_mut(&mut message, "nodeChanges").unwrap() else { panic!() };
+    let wave = nodes.iter_mut().find(|node| node.get("name").and_then(Kv::str) == Some("Wave")).unwrap();
+    let Kv::Array(styles) = field_mut(field_mut(wave, "vectorData").unwrap(), "styleOverrideTable").unwrap() else { panic!() };
+    let Kv::Object(fields) = styles.first_mut().unwrap() else { panic!() };
+    fields.push(("fillPaints", arr(fill_paints)));
+    let color =
+        |r, b| o(vec![("value", o(vec![("colorValue", o(vec![("r", f(r)), ("g", f(0.0)), ("b", f(b)), ("a", f(1.0))]))])), ("dataType", e("COLOR"))]);
+    let values = o(vec![(
+        "entries",
+        arr(vec![o(vec![("modeID", g(92)), ("variableData", color(0.0, 1.0))]), o(vec![("modeID", g(93)), ("variableData", color(1.0, 0.0))])]),
+    )]);
+    nodes.push(node(
+        43,
+        Some((2, "#")),
+        "VARIABLE",
+        "Accent",
+        vec![("variableSetID", o(vec![("guid", g(40))])), ("variableResolvedType", e("COLOR")), ("variableDataValues", values)],
+    ));
+    let mut network = network::decode(&square_blob()).unwrap();
+    network.regions[0].style = 1;
+    let Kv::Array(blobs) = field_mut(&mut message, "blobs").unwrap() else { panic!() };
+    *field_mut(blobs.get_mut(1).unwrap(), "bytes").unwrap() = Kv::Bytes(network::encode(&network));
+    canvas(&schema(), &message)
+}
+
+#[test]
+fn vector_region_paint_keeps_its_variable_binding() {
+    let own =
+        o(vec![("type", e("SOLID")), ("color", o(vec![("r", f(0.0)), ("g", f(0.0)), ("b", f(1.0)), ("a", f(1.0))])), ("colorVar", alias_data(43))]);
+    let (doc, _) = import(&region_canvas_with_color_variable(vec![own]), "Bound region").unwrap();
+    let region = &network_of(&doc, "Wave").regions[0];
+    let var = region.bound.get("fills/0/color").expect("the region paint stays bound");
+    let variable = doc.variables.get_by_id(var).unwrap();
+    assert_eq!(variable.kind, figcraft_doc::VariableType::Color);
+    assert_eq!(region.fill_style, None);
+
+    let (reopened, _) = crate::load_bytes(&crate::save_bytes(&doc, None).unwrap()).unwrap();
+    assert_eq!(network_of(&reopened, "Wave").regions[0].bound, region.bound);
+
+    // A `.fig` export writes the binding back (`colorVar` on the region's paint).
+    let (bytes, _) = crate::fig::export::export(&doc, None).unwrap();
+    let (back, _) = import(&bytes, "Again").unwrap();
+    let again = &network_of(&back, "Wave").regions[0];
+    let var = again.bound.get("fills/0/color").expect("the binding survives a .fig export");
+    assert_eq!(back.variables.get_by_id(var).unwrap().name, "Accent");
+}
+
+#[test]
+fn vector_region_style_link_survives_a_fig_export() {
+    let (doc, _) = import(&region_canvas_with_link(Some(solid(0.1, 0.2, 0.9)), Some(50), solid(0.9, 0.1, 0.2)), "Linked region").unwrap();
+    let region = network_of(&doc, "Wave").regions[0].clone();
+    let name = |d: &figcraft_doc::Document, r: &figcraft_doc::Region| d.style(r.fill_style.as_deref().unwrap()).unwrap().name.clone();
+    let (bytes, warnings) = crate::fig::export::export(&doc, None).unwrap();
+    assert!(!warnings.iter().any(|w| w.contains("shared styles")), "{warnings:?}");
+    let (back, _) = import(&bytes, "Again").unwrap();
+    let again = &network_of(&back, "Wave").regions[0];
+    assert!(again.fill_style.is_some(), "the link survives a .fig export");
+    assert_eq!(name(&back, again), name(&doc, &region));
+    assert_eq!(again.fills, region.fills);
 }
 
 #[test]
@@ -740,6 +851,70 @@ fn other_layer_kinds_import_as_the_closest_layers() {
     }
 }
 
+/// A table's cells as frames on its grid: the one saved a pixel off, the one without a size and
+/// the one past its neighbour take their row and column, and none overlaps another; their paint
+/// and text stay.
+#[test]
+fn table_cells_import_on_their_tables_grid() {
+    let (doc, warnings) = import(&tail_canvas(), "Tail").unwrap();
+    let grid = named(&doc, "Grid");
+    let cells: Vec<&figcraft_doc::Node> = grid.children.iter().map(|c| doc.node(*c).unwrap()).collect();
+    assert_eq!(cells.len(), 4);
+    let bounds: Vec<figcraft_doc::geom::Rect> = cells.iter().map(|c| doc.world_bounds(c.id).unwrap()).collect();
+    for (i, (cell, b)) in cells.iter().zip(&bounds).enumerate() {
+        assert!(b.width() > 0.0 && b.height() > 0.0, "{}: {b:?}", cell.name);
+        assert_eq!((cell.fills.len(), cell.strokes.len()), (1, 1), "{}", cell.name);
+        let text = doc.node(cell.children[0]).unwrap();
+        assert!(matches!(&text.kind, NodeKind::Text(t) if cell.name.ends_with(t.characters.as_str())), "{}", cell.name);
+        assert!(text.width <= cell.width && text.height <= cell.height, "{}: the text stays inside", cell.name);
+        for other in &bounds[i + 1..] {
+            assert!(b.intersect(*other).area() < 1e-9, "{}: {b:?} overlaps {other:?}", cell.name);
+        }
+    }
+    // Cells in one column share their left and right edges; cells in one row their top and bottom.
+    let by_name = |n: &str| bounds[cells.iter().position(|c| c.name == n).unwrap()];
+    let (a, b, c, d) = (by_name("Cell A"), by_name("Cell B"), by_name("Cell C"), by_name("Cell D"));
+    assert_eq!((a.x0, a.x1), (c.x0, c.x1));
+    assert_eq!((b.x0, b.x1), (d.x0, d.x1));
+    assert_eq!((a.y0, a.y1), (b.y0, b.y1));
+    assert_eq!((c.y0, c.y1), (d.y0, d.y1));
+    assert_eq!((a.x1, a.y1), (b.x0, c.y0), "the tracks meet without a gap");
+    assert!(warnings.iter().any(|w| w.starts_with("table cells were snapped")), "{warnings:?}");
+}
+
+/// Cells the grid can't be told from keep their saved bounds, and hostile ones never panic.
+#[test]
+fn table_cells_that_cannot_be_gridded_keep_their_saved_bounds() {
+    let with_cells = |cells: Vec<Kv<'static>>| {
+        let mut message = tail_message();
+        let Kv::Array(nodes) = field_mut(&mut message, "nodeChanges").unwrap() else { panic!() };
+        nodes.retain(|n| n.get("type").and_then(Kv::str) != Some("TABLE_CELL"));
+        nodes.extend(cells);
+        // Mapped as decoded, so values the encoder refuses (NaN) reach the mapping too.
+        let (json, mut warnings, networks) = map::to_rest(&message, "Tables", crate::rest::MAX_NODES);
+        let (doc, more) = crate::rest::import_with_networks(&json, &crate::rest::no_images, networks, crate::rest::MAX_NODES).unwrap();
+        warnings.extend(more);
+        (doc, warnings)
+    };
+    // Two cells in one slot.
+    let (doc, warnings) = with_cells(vec![
+        table_cell(140, "!", "Cell A", (0.0, 0.0), Some((50.0, 25.0)), "A"),
+        table_cell(141, "\"", "Cell B", (1.0, 0.0), Some((40.0, 25.0)), "B"),
+    ]);
+    assert_eq!(named(&doc, "Cell B").width, 40.0, "kept as saved");
+    assert!(warnings.iter().any(|w| w.contains("kept their cells' saved bounds")), "{warnings:?}");
+    // Non-finite and huge values, and a single sizeless cell with a sizeless table.
+    for (x, size) in [(f64::NAN, Some((10.0, 10.0))), (f64::INFINITY, None), (1e300, Some((1e300, 1e300))), (0.0, Some((f64::NAN, -1.0)))] {
+        let _ = with_cells(vec![table_cell(140, "!", "Cell A", (x, 0.0), size, "A"), table_cell(141, "\"", "Cell B", (0.0, 25.0), None, "B")]);
+    }
+    // A table as wide as the cell budget allows and past it.
+    for n in [64u64, map::MAX_TABLE_CELLS as u64 + 1] {
+        let cells =
+            (0..n).map(|i| table_cell(10_000 + i, "!", "Cell", ((i % 64) as f64 * 10.0, (i / 64) as f64 * 10.0), Some((10.0, 10.0)), "x")).collect();
+        let _ = with_cells(cells);
+    }
+}
+
 /// Connectors saved without their path: straight to the point on the layer, elbowed and curved
 /// from the side the end's point lies on, as a board connector would run.
 #[test]
@@ -854,15 +1029,37 @@ fn a_labelled_connector_without_a_snapshot_keeps_its_label() {
     assert!(matches!(says.kind, NodeKind::Frame), "{:?}", says.kind);
     assert!(says.fills.is_empty() && says.strokes.is_empty(), "the frame only holds the line and the label");
     let kids: Vec<&figcraft_doc::Node> = says.children.iter().map(|c| doc.node(*c).unwrap()).collect();
-    assert_eq!(kids.len(), 2);
+    assert_eq!(kids.len(), 3, "the line, the label's background pill and the label");
     assert!(matches!(kids[0].kind, NodeKind::Vector { .. }) && kids[0].strokes.len() == 1, "the line keeps its stroke");
-    assert!(matches!(&kids[1].kind, NodeKind::Text(t) if t.characters == "yes"), "{:?}", kids[1].kind);
-    assert_eq!(kids[1].fills.len(), 1, "black when the connector gives no paint");
+    assert!(matches!(&kids[2].kind, NodeKind::Text(t) if t.characters == "yes"), "{:?}", kids[2].kind);
+    assert_eq!(kids[2].fills.len(), 1, "black when the connector gives no paint");
     // Centred on the line's middle, (200, 650) on the page.
-    let label = doc.world_transform(kids[1].id) * figcraft_doc::geom::Point::new(kids[1].width / 2.0, kids[1].height / 2.0);
+    let centre = |n: &figcraft_doc::Node| doc.world_transform(n.id) * figcraft_doc::geom::Point::new(n.width / 2.0, n.height / 2.0);
+    let label = centre(kids[2]);
     assert!((label.x - 200.0).abs() < 1e-6 && (label.y - 650.0).abs() < 1e-6, "{label:?}");
-    assert!(warnings.iter().any(|w| w.contains("centred on the line")), "{warnings:?}");
+    // The pill sits under the label, centred on it, painted, fully rounded and padded around it.
+    let pill = kids[1];
+    assert!(matches!(pill.kind, NodeKind::Rectangle), "{:?}", pill.kind);
+    assert_eq!(pill.fills.len(), 1);
+    let middle = centre(pill);
+    assert!((middle.x - label.x).abs() < 1e-6 && (middle.y - label.y).abs() < 1e-6, "{middle:?}");
+    assert!(pill.height > kids[2].height, "padded top and bottom");
+    assert!(pill.width < kids[2].width, "as wide as the text, not its 200-unit box");
+    assert!(pill.corners.radii.iter().all(|r| (r - pill.height / 2.0).abs() < 1e-6), "{:?}", pill.corners);
+    assert!(warnings.iter().any(|w| w.contains("centred on the line") && w.contains("pill")), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("without their background")), "every label got its pill: {warnings:?}");
     assert!(!warnings.iter().any(|w| w.contains("connector labels were skipped")), "{warnings:?}");
+    // With no room left in the layer budget the label stays bare, and the note says so.
+    fn layers(v: &Value) -> usize {
+        1 + v["children"].as_array().map_or(0, |kids| kids.iter().map(layers).sum())
+    }
+    let (full, _, _) = map::to_rest(&message, "Labels", crate::rest::MAX_NODES);
+    let (json, warnings, _) = map::to_rest(&message, "Labels", layers(&full["document"]) - 1);
+    let frame = json["document"]["children"][0]["children"].as_array().unwrap().iter().find(|l| l["name"] == "Says").expect("connector frame");
+    assert_eq!(layers(&json["document"]), layers(&full["document"]) - 1, "everything else was mapped");
+    assert_eq!(frame["children"].as_array().map(Vec::len), Some(2), "{frame}");
+    assert!(warnings.iter().any(|w| w.contains("without their background")), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("pill")), "{warnings:?}");
 }
 
 #[test]

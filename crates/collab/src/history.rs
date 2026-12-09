@@ -339,9 +339,11 @@ fn image_bodies(pre: &Replica, post: &Replica, changes: &[Change]) -> BTreeMap<f
         let Some(Target::Entry(Entry::Image(key))) = Target::of(change) else { continue };
         for replica in [pre, post] {
             if let Some(image) = replica.document().images.get(&key)
-                && image.asset.is_none()
+                && image.remote_reference().is_none()
+                && let Some(bytes) = image.bytes()
             {
-                bodies.insert(image.reference(), image.bytes.clone());
+                // A local archive can be replaced by save; undo owns the changed original.
+                bodies.insert(image.reference(), bytes);
             }
         }
     }

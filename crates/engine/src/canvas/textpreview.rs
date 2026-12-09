@@ -1,6 +1,6 @@
 //! Live previews: what a command would do, shown on the canvas without an undo step — while the
-//! pointer is over a font family or style, a text style in the style browser, a font's named
-//! instance or a blend mode, or while a variable font axis slider is dragged. The document under
+//! pointer is over a font family or style, a style or colour variable in the style browser, a
+//! font's named instance or a blend mode, or while a variable font axis slider is dragged. The document under
 //! the preview is kept and comes back when the preview ends ([`end`], `text.endPreview`). Every
 //! other command ends it first, so committing (running the command for real) applies to the
 //! document itself as one undo step, and Escape just ends the preview.
@@ -14,11 +14,15 @@ use crate::{EngineError, Result, Session, bad, find_command, guard, normalize};
 /// The commands that show or end a preview (they don't end the one showing).
 pub const COMMANDS: [&str; 3] = ["text.preview", "text.endPreview", "widget.hover"];
 
-/// What can be previewed: text styles, font styles and axis values, layers' properties and the
-/// blend of a paint on a layer, a selection or a style.
-pub const PREVIEWABLE: [&str; 9] = [
+/// What can be previewed: styles and colour variables on layers or Selection colors paints, font
+/// styles and axis values, layers' properties and the blend of a paint on a layer, a selection or a style.
+pub const PREVIEWABLE: [&str; 13] = [
     "style.apply",
     "library.applyStyle",
+    "selection.applyColorStyle",
+    "variable.bind",
+    "library.bindVariable",
+    "selection.bindColorVariable",
     "text.setVariations",
     "text.style",
     "node.set",

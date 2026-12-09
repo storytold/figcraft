@@ -85,7 +85,7 @@ pub(super) fn make(doc: &mut Document, page: NodeId, c: Connector, caps: (Stroke
     if pts.windows(2).all(|w| w.first() == w.get(1)) {
         return Err(bad(cmd, "the ends are in the same place"));
     }
-    let id = add(doc, page, NodeKind::Vector { network: VectorNetwork::default() }, "Connector", (0.0, 0.0), (0.0, 0.0), |n| {
+    let id = add(doc, page, NodeKind::Vector { network: VectorNetwork::default().into() }, "Connector", (0.0, 0.0), (0.0, 0.0), |n| {
         n.fills.clear();
         n.strokes = vec![Paint::solid(LINE)];
         n.stroke.weight = LINE_WEIGHT;
@@ -125,8 +125,10 @@ pub(super) fn reattach(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "connect two different layers"));
     }
     *(if from { &mut c.from } else { &mut c.to }) = end;
-    // A path shaped by hand was for where the end was.
-    c.path = None;
+    // A path shaped by hand was for where the end was; a straight line's own bends stay.
+    if !matches!(c.path, Some(figcraft_doc::ConnectorPath::Bends { .. })) {
+        c.path = None;
+    }
     let doc = s.doc_mut()?;
     let pts = route(doc, &c).ok_or_else(|| bad(cmd, "the ends can't be placed"))?;
     if pts.windows(2).all(|w| w.first() == w.get(1)) {

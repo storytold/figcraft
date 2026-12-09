@@ -2,14 +2,129 @@
 
 use figcraft_doc::{Document, NodeId, NodeKind};
 
+use crate::address::TeamLibrary;
 use crate::change::{Change, Json, Prop};
 use crate::message::{
     Accepted, Access, Admin, AdminReply, CatchUp, ClientMsg, Detached, EditingText, FileDetached, FileInfo, FileRow, FileUsage, Hello, HostInfo,
-    LibraryReply, LibraryReq, LinkInfo, Manage, NewLink, OpenHosting, OpenLibrary, OpenPlugins, PROTOCOL, Peer, PluginEntry, PluginReply, PluginReq,
-    Presence, Processed, ReportInfo, Resume, ServerMsg, Signal, Usage, WIRE_VERSION, WeekActions, decode, decode_json, encode, encode_json,
+    LibraryReply, LibraryReq, LinkInfo, Manage, NO_PLUGIN_HOSTS, NO_PLUGIN_TEAM_LIBRARIES, NewLink, OpenHosting, OpenLibrary, OpenPlugins, PROTOCOL,
+    Peer, PluginEntry, PluginReads, PluginReply, PluginReq, Presence, Processed, ReportInfo, Resume, ServerMsg, Signal, Usage, WIRE_VERSION,
+    WeekActions, client_version, decode, decode_json, encode, encode_json, plugin_reads, reads_plugin_hosts,
 };
 use crate::sim::Rng;
 use crate::{Error, Replica, diff};
+
+/// The older plugin answers encode an entry as before the hosts (an older client reads them, and
+/// gets no hosts); the newer ones, sent only to clients that read them, keep the hosts.
+#[test]
+fn plugin_entries_carry_their_hosts_only_in_the_newer_answers() {
+    let entry =
+        PluginEntry { id: "org.example.web".into(), version: "1.0.0".into(), hosts: vec!["api.example.org".into()], ..PluginEntry::default() };
+    let without = PluginEntry { hosts: Vec::new(), ..entry.clone() };
+    let old = |r: &PluginReply| encode(&ServerMsg::Plugins(Box::new(r.clone()))).unwrap();
+    assert_eq!(old(&PluginReply::List(vec![entry.clone()])), old(&PluginReply::List(vec![without.clone()])), "the older form has no hosts");
+    let back = |bytes: Vec<u8>| match decode::<ServerMsg>(&bytes, 1 << 20).unwrap() {
+        ServerMsg::Plugins(r) => *r,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(back(old(&PluginReply::Published(entry.clone()))), PluginReply::Published(without.clone()));
+    // A server answers each client in the form it reads; a client reads both the same way.
+    let list = PluginReply::List(vec![entry.clone()]);
+    assert_eq!(list.clone().for_client(PluginReads::Hosts), PluginReply::ListWithHosts(vec![entry.clone()]));
+    assert_eq!(list.clone().for_client(PluginReads::Plain), list);
+    assert_eq!(PluginReply::Ready { publisher: true }.for_client(PluginReads::Hosts), PluginReply::ReadyWithHosts { publisher: true });
+    assert_eq!(PluginReply::Ready { publisher: true }.for_client(PluginReads::Plain), PluginReply::Ready { publisher: true });
+    assert_eq!(back(old(&list.clone().for_client(PluginReads::Hosts))).plain(), list);
+    assert_eq!(
+        back(old(&PluginReply::Bundle { entry: entry.clone(), bundle: vec![1] }.for_client(PluginReads::Hosts))).plain(),
+        PluginReply::Bundle { entry, bundle: vec![1] }
+    );
+    assert!(reads_plugin_hosts(&client_version()) && !reads_plugin_hosts("0.19.0"));
+}
+
+/// The `…WithHosts` answers encode an entry as before the team libraries (a client that reads only
+/// hosts gets none); the `…WithTeamLibraries` ones, sent only to clients that read them, keep them.
+#[test]
+fn plugin_entries_carry_their_team_libraries_only_in_the_newest_answers() {
+    let lib = TeamLibrary { server: "ws://127.0.0.1:7878/".into(), file: Some("f1".into()) };
+    let entry = PluginEntry {
+        id: "org.example.team".into(),
+        version: "1.0.0".into(),
+        hosts: vec!["api.example.org".into()],
+        team_libraries: vec![lib, TeamLibrary { server: "ws://127.0.0.1:7879/".into(), file: None }],
+        ..PluginEntry::default()
+    };
+    let without = PluginEntry { team_libraries: Vec::new(), ..entry.clone() };
+    let bytes = |r: &PluginReply| encode(&ServerMsg::Plugins(Box::new(r.clone()))).unwrap();
+    let back = |bytes: Vec<u8>| match decode::<ServerMsg>(&bytes, 1 << 20).unwrap() {
+        ServerMsg::Plugins(r) => *r,
+        other => panic!("{other:?}"),
+    };
+    let list = PluginReply::List(vec![entry.clone()]);
+    // A client that reads hosts only decodes the same bytes as before, with the hosts and no libraries.
+    let hosts = list.clone().for_client(PluginReads::Hosts);
+    assert_eq!(bytes(&hosts), bytes(&PluginReply::ListWithHosts(vec![without.clone()])));
+    assert_eq!(back(bytes(&hosts)).plain(), PluginReply::List(vec![without.clone()]));
+    // A client that reads them gets them.
+    let teams = list.clone().for_client(PluginReads::TeamLibraries);
+    assert_eq!(teams, PluginReply::ListWithTeamLibraries(vec![entry.clone()]));
+    assert_eq!(back(bytes(&teams)).plain(), list);
+    let bundle = PluginReply::Bundle { entry: entry.clone(), bundle: vec![1] };
+    assert_eq!(back(bytes(&bundle.clone().for_client(PluginReads::TeamLibraries))).plain(), bundle);
+    assert_eq!(
+        PluginReply::ReadyWithHosts { publisher: true }.for_client(PluginReads::TeamLibraries),
+        PluginReply::ReadyWithTeamLibraries { publisher: true }
+    );
+    assert_eq!(PluginReply::ReadyWithTeamLibraries { publisher: false }.for_client(PluginReads::Plain), PluginReply::Ready { publisher: false });
+    assert_eq!(PluginReply::PublishedWithTeamLibraries(entry.clone()).for_client(PluginReads::Hosts), PluginReply::PublishedWithHosts(entry));
+    // What a client announces, and what an opening says the server lists.
+    assert_eq!(plugin_reads(&client_version()), PluginReads::TeamLibraries);
+    assert_eq!(plugin_reads("0.20.0 plugin-hosts"), PluginReads::Hosts);
+    assert_eq!(plugin_reads("0.19.0"), PluginReads::Plain);
+    assert_eq!(PluginReply::ReadyWithHosts { publisher: true }.lists(), Some(PluginReads::Hosts));
+    assert_eq!(PluginReply::Removed(Vec::new()).lists(), None);
+    // A publish whose plugin a directory couldn't show isn't sent there.
+    let publish = PluginReq::PublishWithTeamLibraries { bundle: vec![1] };
+    assert_eq!(publish.unshown_by(PluginReads::Hosts), Some(NO_PLUGIN_TEAM_LIBRARIES));
+    assert_eq!(publish.unshown_by(PluginReads::TeamLibraries), None);
+    assert_eq!(PluginReq::PublishWithHosts { bundle: vec![1] }.unshown_by(PluginReads::Plain), Some(NO_PLUGIN_HOSTS));
+}
+
+#[test]
+fn legacy_welcome_without_secret_preserves_access_and_snapshot() {
+    for access in [Access::View, Access::Comment, Access::Edit] {
+        let welcome = ServerMsg::Welcome {
+            session: 77,
+            client_id: 4,
+            seq: 10,
+            catch_up: CatchUp::Snapshot(Replica::new(Document::new("Legacy share")).snapshot().unwrap()),
+            processed: Processed::default(),
+            peers: vec![],
+            access,
+            secret: 0,
+        };
+        let mut legacy = encode(&welcome).unwrap();
+        assert_eq!(legacy.pop(), Some(0), "omit only the final reconnect secret");
+        assert!(decode::<ServerMsg>(&legacy, legacy.len()).is_err(), "the strict decoder reproduces the old-host failure");
+        assert_eq!(crate::message::decode_server(&legacy, legacy.len()).unwrap(), welcome);
+        assert!(crate::message::decode_server(&legacy, legacy.len() - 1).is_err(), "keep the size limit");
+        assert!(crate::message::decode_server(&legacy[..legacy.len() - 1], legacy.len()).is_err(), "access is mandatory");
+        let mut partial_secret = legacy.clone();
+        partial_secret.push(0x80);
+        assert!(crate::message::decode_server(&partial_secret, usize::MAX).is_err(), "do not hide a truncated secret");
+        legacy[0] = WIRE_VERSION + 1;
+        assert!(crate::message::decode_server(&legacy, usize::MAX).is_err(), "keep the wire version check");
+    }
+}
+
+#[test]
+fn server_compatibility_keeps_current_messages_and_rejects_trailing_bytes() {
+    for msg in samples().1 {
+        let mut bytes = encode(&msg).unwrap();
+        assert_eq!(crate::message::decode_server(&bytes, bytes.len()).unwrap(), msg);
+        bytes.push(0);
+        assert!(crate::message::decode_server(&bytes, usize::MAX).is_err(), "trailing bytes after {msg:?}");
+    }
+}
 
 #[test]
 fn encoding_into_a_prefix_keeps_the_wire_body() {
@@ -82,6 +197,8 @@ fn samples() -> (Vec<ClientMsg>, Vec<ServerMsg>) {
         ClientMsg::Plugins(PluginReq::Fetch { id: "org.example.p".into(), version: Some("1.0.0".into()) }),
         ClientMsg::Plugins(PluginReq::Publish { bundle: vec![b'F', b'C'] }),
         ClientMsg::Plugins(PluginReq::Unpublish { id: "org.example.p".into(), version: None }),
+        ClientMsg::Plugins(PluginReq::PublishWithHosts { bundle: vec![b'F', b'C'] }),
+        ClientMsg::Plugins(PluginReq::PublishWithTeamLibraries { bundle: vec![b'F', b'C'] }),
         ClientMsg::OpenHosting(OpenHosting { protocol: PROTOCOL, client_version: "0.3.2 hosting".into(), file: "f".into(), owner: "o".into() }),
         ClientMsg::Admin(Admin::Rename { file: "f".into(), name: "Café 2".into() }),
         ClientMsg::Admin(Admin::Listing),
@@ -168,7 +285,28 @@ fn samples() -> (Vec<ClientMsg>, Vec<ServerMsg>) {
         ServerMsg::Plugins(Box::new(PluginReply::Ready { publisher: true })),
         ServerMsg::Plugins(Box::new(PluginReply::List(vec![entry.clone()]))),
         ServerMsg::Plugins(Box::new(PluginReply::Bundle { entry: entry.clone(), bundle: vec![1, 2] })),
-        ServerMsg::Plugins(Box::new(PluginReply::Published(entry))),
+        ServerMsg::Plugins(Box::new(PluginReply::Published(entry.clone()))),
+        ServerMsg::Plugins(Box::new(PluginReply::ReadyWithHosts { publisher: false })),
+        ServerMsg::Plugins(Box::new(PluginReply::ListWithHosts(vec![PluginEntry { hosts: vec!["api.example.org".into()], ..entry.clone() }]))),
+        ServerMsg::Plugins(Box::new(PluginReply::BundleWithHosts {
+            entry: PluginEntry { hosts: vec!["a.example".into()], ..entry.clone() },
+            bundle: vec![3],
+        })),
+        ServerMsg::Plugins(Box::new(PluginReply::PublishedWithHosts(PluginEntry { hosts: vec!["a.example".into()], ..entry.clone() }))),
+        ServerMsg::Plugins(Box::new(PluginReply::ReadyWithTeamLibraries { publisher: true })),
+        ServerMsg::Plugins(Box::new(PluginReply::ListWithTeamLibraries(vec![PluginEntry {
+            hosts: vec!["api.example.org".into()],
+            team_libraries: vec![TeamLibrary { server: "ws://127.0.0.1:7878/".into(), file: Some("f1".into()) }],
+            ..entry.clone()
+        }]))),
+        ServerMsg::Plugins(Box::new(PluginReply::BundleWithTeamLibraries {
+            entry: PluginEntry { team_libraries: vec![TeamLibrary { server: "ws://h:1/".into(), file: None }], ..entry.clone() },
+            bundle: vec![4],
+        })),
+        ServerMsg::Plugins(Box::new(PluginReply::PublishedWithTeamLibraries(PluginEntry {
+            team_libraries: vec![TeamLibrary { server: "ws://h:1/".into(), file: Some("f".into()) }],
+            ..entry
+        }))),
         ServerMsg::Plugins(Box::new(PluginReply::Removed(vec!["1.0.0".into()]))),
         ServerMsg::Plugins(Box::new(PluginReply::Failed { reason: "no".into() })),
         ServerMsg::Admin(Box::new(AdminReply::Hosted {
@@ -205,6 +343,7 @@ fn samples() -> (Vec<ClientMsg>, Vec<ServerMsg>) {
         })),
         ServerMsg::Reported { error: None },
         ServerMsg::Reported { error: Some("too many reports".into()) },
+        ServerMsg::LibraryPublished { library: "lib-1".into(), version: 4 },
     ];
     (client, server)
 }

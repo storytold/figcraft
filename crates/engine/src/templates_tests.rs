@@ -80,8 +80,20 @@ fn templates_use_the_features_they_show() {
     assert!(grid.ids().any(|id| grid.node(id).is_some_and(|n| n.layout.as_ref().is_some_and(|l| l.mode == figcraft_doc::LayoutMode::Grid))));
     assert!(count(&grid, |k| matches!(k, NodeKind::Vector { .. })) >= 8, "charts drawn from vectors");
     let icons = built("icon-set");
-    assert_eq!(components(&icons), 24);
+    assert_eq!(components(&icons), 54);
     assert_eq!(instances(&icons), 4);
+    // Every icon's outline keeps to the grid's 2 px margin.
+    for id in icons.ids().filter(|id| icons.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Component { .. }))) {
+        let icon = icons.node(id).unwrap();
+        let glyph = icons.node(icon.children[0]).unwrap();
+        let at = figcraft_geom::translation(glyph.transform);
+        let live = 2.0 - 1e-6..=22.0 + 1e-6;
+        assert!(
+            live.contains(&at.x) && live.contains(&at.y) && live.contains(&(at.x + glyph.width)) && live.contains(&(at.y + glyph.height)),
+            "{}",
+            icon.name
+        );
+    }
     assert!(components(&built("wireframe-kit")) >= 9);
     assert_eq!(built("social-posts").node(built("social-posts").first_page().unwrap()).unwrap().children.len(), 5);
     assert_eq!(built("slides").node(built("slides").first_page().unwrap()).unwrap().children.len(), 5);
@@ -206,6 +218,9 @@ fn junk_never_panics_or_opens_anything() {
 /// unoptimised build on a busy machine (a release build takes a few milliseconds).
 #[test]
 fn building_stays_within_its_time_budget() {
+    // Coverage instrumentation (cargo llvm-cov sets this) on shared runners slows the build
+    // by an unpredictable factor, so it gets a looser budget that still catches a runaway build.
+    let budget = std::time::Duration::from_secs(if std::env::var_os("LLVM_PROFILE_FILE").is_some() { 30 } else { 3 });
     // Indexing the fonts (in `built`) is not part of the budget.
     built("icon-set");
     for t in TEMPLATES {
@@ -213,6 +228,6 @@ fn building_stays_within_its_time_budget() {
         let doc = built(t.id);
         let took = start.elapsed();
         println!("{}: {} layers in {:.1} ms", t.id, doc.ids().count(), took.as_secs_f64() * 1000.0);
-        assert!(took < std::time::Duration::from_secs(3), "{} took {took:?}", t.id);
+        assert!(took < budget, "{} took {took:?}, over {budget:?}", t.id);
     }
 }

@@ -63,6 +63,9 @@ pub fn cell_pixmap(doc: &Document, pt: &PatternPaint, w: f64, h: f64, scale: f64
         magnified_image_pixels: false,
         under: None,
         time,
+        casting: false,
+        masking: false,
+        dark_sections: false,
         bounds: &bounds,
     };
     let unrotated = src.transform.inverse();

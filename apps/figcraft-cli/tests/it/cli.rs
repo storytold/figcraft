@@ -4,7 +4,12 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 fn bin() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_figcraft-cli"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_figcraft-cli"));
+    // The ArtCraft Launcher's agents switch on this machine must not change what `mcp` does here,
+    // nor agents allowed in this machine's FigCraft settings (set but empty: no settings folder).
+    command.env("CRAFT_FLAGS", "-AI-MCP");
+    command.env("FIGCRAFT_CONFIG_DIR", "");
+    command
 }
 
 fn tmp(name: &str) -> std::path::PathBuf {
@@ -94,6 +99,10 @@ fn bad_arguments_exit_2_without_panicking() {
         // An attached app confines itself: roots go to `figcraft --control`.
         &["mcp", "--attach", "7979", "--automation-read-root", "."],
         &["mcp", "--automation-write-root"],
+        // `--when-closed` is about the open window: a headless or attached session has none.
+        &["mcp", "--when-closed", "sometimes"],
+        &["mcp", "--headless", "--when-closed", "error"],
+        &["mcp", "--attach", "7979", "--when-closed", "launch"],
         &["convert", "a"],
     ] {
         let out = bin().args(args).output().unwrap();
@@ -221,6 +230,30 @@ fn export_file_names_keep_what_the_app_keeps() {
     std::fs::remove_dir_all(&d).ok();
 }
 
+/// `export --layout` writes the folders an app project reads (#1689), and only into a folder.
+#[test]
+fn export_layout_writes_an_app_projects_folders() {
+    let d = tmp("layout");
+    let script = d.join("s.json");
+    std::fs::write(&script, r#"[{"command":"frame.create","params":{"x":0,"y":0,"width":24,"height":24,"name":"Home Icon"}}]"#).unwrap();
+    let file = d.join("doc.figcraft");
+    assert!(bin().arg("run").arg(&script).arg("--out").arg(&file).output().unwrap().status.success());
+    let dir = d.join("res");
+    let out = bin().arg("export").arg(&file).arg("-o").arg(&dir).args(["--layout", "android"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let densities = ["mdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi"];
+    for density in densities {
+        let png = dir.join(format!("drawable-{density}")).join("home_icon.png");
+        assert!(png.is_file(), "{png:?}");
+    }
+    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().count(), densities.len(), "one line per file written");
+    for one in ["icon.png", "icons.fig", "icons.penpot"] {
+        let r = bin().arg("export").arg(&file).arg("-o").arg(d.join(one)).args(["--layout", "ios"]).output().unwrap();
+        assert!(!r.status.success() && !d.join(one).exists(), "{one} is no folder for an image set");
+    }
+    std::fs::remove_dir_all(&d).ok();
+}
+
 #[test]
 fn run_takes_the_documented_gradient_shorthand() {
     // #252: only MCP used to accept it; `run` said "`fills` must be paints or colours".
@@ -244,7 +277,18 @@ fn run_takes_the_documented_gradient_shorthand() {
 
 #[test]
 fn mcp_over_stdio() {
-    let mut child = bin().arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let d = tmp("mcp-over-stdio");
+    let mut child = bin()
+        .arg("mcp")
+        .arg("--automation-read-root")
+        .arg(&d)
+        .arg("--automation-write-root")
+        .arg(&d)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
     {
         let stdin = child.stdin.as_mut().unwrap();
         writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-06-18"}}}}"#).unwrap();
@@ -261,6 +305,55 @@ fn mcp_over_stdio() {
     assert_eq!(lines[0]["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(lines[1]["error"]["code"], -32700);
     assert_eq!(lines[2]["result"]["isError"], false);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+// Without the suite's AI-MCP flag, agents turned on in FigCraft's Preferences › AI agents let
+// `mcp` serve the open window's route, which finds the window through its connection file, instead
+// of a headless session; either way it needs both roots (rule 18).
+#[test]
+fn mcp_takes_the_window_route_once_agents_are_allowed_in_the_app() {
+    let d = tmp("mcp-window-route");
+    let _ = std::fs::remove_file(d.join("state.json"));
+    for sub in ["in", "out"] {
+        std::fs::create_dir_all(d.join(sub)).unwrap();
+    }
+    let (read, write) = (d.join("in"), d.join("out"));
+    let serve = |d: &std::path::Path, roots: bool| {
+        let mut command = bin();
+        command.env("FIGCRAFT_CONFIG_DIR", d).args(["mcp", "--when-closed", "error"]);
+        if roots {
+            command.arg("--automation-read-root").arg(&read).arg("--automation-write-root").arg(&write);
+        }
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        // A refused start may exit before reading: the write can then fail with a broken pipe.
+        let written = writeln!(
+            child.stdin.as_mut().unwrap(),
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-06-18"}}}}"#
+        );
+        drop(child.stdin.take());
+        let out = child.wait_with_output().unwrap();
+        if out.status.success() {
+            written.unwrap();
+        }
+        out
+    };
+    let window_route = |out: &std::process::Output| {
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{stderr}");
+        stderr.contains("open FigCraft window")
+    };
+    assert!(!window_route(&serve(&d, true)), "nothing allowed: a headless session");
+    std::fs::write(d.join("state.json"), r#"{"prefs":{"agents":{"controlPort":7979}}}"#).unwrap();
+    assert!(!window_route(&serve(&d, true)), "a saved Control Port alone is no consent");
+
+    std::fs::write(d.join("state.json"), r#"{"prefs":{"connectAgents":true}}"#).unwrap();
+    assert!(window_route(&serve(&d, true)), "allowed: the window's route");
+    assert_eq!(serve(&d, false).status.code(), Some(2), "allowed or not, mcp needs both roots");
+
+    std::fs::write(d.join("state.json"), r#"{"prefs":{"connectAgents":false,"agents":{"controlPort":7979}}}"#).unwrap();
+    assert!(!window_route(&serve(&d, true)), "turned off again: headless, whatever the port");
+    let _ = std::fs::remove_dir_all(d);
 }
 
 #[test]
@@ -270,8 +363,18 @@ fn mcp_over_stdio_confined_to_automation_roots() {
         std::fs::create_dir_all(d.join(sub)).unwrap();
     }
     let p = |rel: &str| d.join(rel).to_string_lossy().into_owned();
-    // A root that isn't a folder stops the server before it serves.
-    let out = bin().args(["mcp", "--automation-read-root", &p("missing")]).output().unwrap();
+    for args in [
+        vec!["mcp".to_owned()],
+        vec!["mcp".to_owned(), "--automation-read-root".to_owned(), p("in")],
+        vec!["mcp".to_owned(), "--automation-write-root".to_owned(), p("out")],
+    ] {
+        let out = bin().args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("requires both --automation-read-root and --automation-write-root"));
+    }
+
+    // Both roots are required; a root that isn't a folder stops the server before it serves.
+    let out = bin().args(["mcp", "--automation-read-root", &p("missing"), "--automation-write-root", &p("out")]).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("--automation-read-root"));
     let mut child = bin()
@@ -405,5 +508,103 @@ fn an_unconfined_write_follows_a_symbolic_link() {
     assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link is still a link");
     let written = std::fs::read(&target).unwrap();
     assert!(written.starts_with(b"\x89PNG"), "the target holds the render, not the placeholder");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `convert --library` (M6): a REST JSON screen whose instances of a kit's Button came in as frames
+/// keeping the Button's key is written with instances of the kit's Button in their place.
+#[test]
+fn convert_links_rest_frames_to_a_library() {
+    use figcraft_doc::{FIGMA_MAIN_KEY, NodeKind};
+    use serde_json::json;
+    let d = tmp("convert-library");
+    let at = |x: f64, y: f64| json!([[1, 0, x], [0, 1, y]]);
+    let rest = |name: &str, layers: serde_json::Value, components: serde_json::Value| {
+        json!({"name": name, "document": {"id": "0:0", "type": "DOCUMENT", "children": [
+            {"id": "0:1", "name": "Page", "type": "CANVAS", "children": layers}
+        ]}, "components": components})
+    };
+    let kit = rest(
+        "Kit",
+        json!([{"id": "1:1", "name": "Button", "type": "COMPONENT", "relativeTransform": at(0.0, 0.0), "size": {"x": 80, "y": 40}}]),
+        json!({"1:1": {"key": "key-button", "name": "Button"}}),
+    );
+    let screen = rest(
+        "Screen",
+        json!([
+            {"id": "5:1", "name": "Go", "type": "INSTANCE", "componentId": "40:1", "relativeTransform": at(0.0, 0.0), "size": {"x": 80, "y": 40}},
+            {"id": "9:1", "name": "Lost", "type": "INSTANCE", "componentId": "40:9", "relativeTransform": at(200.0, 0.0), "size": {"x": 10, "y": 10}}
+        ]),
+        json!({"40:1": {"key": "key-button", "remote": true}, "40:9": {"key": "key-elsewhere", "remote": true}}),
+    );
+    // A second library, holding the component the kit lacks.
+    let more = rest(
+        "More",
+        json!([{"id": "3:1", "name": "Badge", "type": "COMPONENT", "relativeTransform": at(0.0, 0.0), "size": {"x": 10, "y": 10}}]),
+        json!({"3:1": {"key": "key-elsewhere", "name": "Badge"}}),
+    );
+    let p = |name: &str| d.join(name).to_string_lossy().into_owned();
+    std::fs::write(p("kit.json"), serde_json::to_vec(&kit).unwrap()).unwrap();
+    std::fs::write(p("more.json"), serde_json::to_vec(&more).unwrap()).unwrap();
+    std::fs::write(p("screen.json"), serde_json::to_vec(&screen).unwrap()).unwrap();
+    for name in ["kit", "more"] {
+        let mut lib = figcraft_engine::Session::new();
+        lib.execute("file.open", &json!({"path": p(&format!("{name}.json"))})).unwrap();
+        lib.execute("library.publish", &json!({})).unwrap();
+        lib.execute("file.saveAs", &json!({"path": p(&format!("{name}.figcraft"))})).unwrap();
+    }
+
+    let out = bin().args(["convert", &p("screen.json"), &p("screen.figcraft"), "--library", &p("kit.figcraft")]).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("linked 1 frame(s), 1 unlinked"), "{err}");
+    let doc = figcraft_engine::cmd::file::load(&p("screen.figcraft")).unwrap().0;
+    let layer = |name: &str| doc.nodes().find(|n| n.name == name && !doc.is_remote(n.id)).unwrap();
+    let NodeKind::Instance { component, .. } = layer("Go").kind else { panic!("Go is still {:?}", layer("Go").kind) };
+    assert!(doc.is_remote(component) && doc.node(component).unwrap().name == "Button", "an instance of the kit's Button");
+    let lost = layer("Lost");
+    assert!(matches!(lost.kind, NodeKind::Frame) && lost.plugin_data.contains_key(FIGMA_MAIN_KEY), "no library has it");
+
+    // --strict fails while a frame stays unlinked, and writes nothing.
+    let out = bin().args(["convert", &p("screen.json"), &p("strict.svg"), "--library", &p("kit.figcraft"), "--strict"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("1 frame(s)"));
+    assert!(!d.join("strict.svg").exists());
+
+    // Two libraries that together have every component: both frames link, and --strict writes.
+    let out = bin()
+        .args(["convert", &p("screen.json"), &p("both.figcraft"), "--library", &p("kit.figcraft"), "--library", &p("more.figcraft"), "--strict"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("linked 2 frame(s), 0 unlinked"), "{err}");
+    let doc = figcraft_engine::cmd::file::load(&p("both.figcraft")).unwrap().0;
+    for (name, main) in [("Go", "Button"), ("Lost", "Badge")] {
+        let n = doc.nodes().find(|n| n.name == name && !doc.is_remote(n.id)).unwrap();
+        let NodeKind::Instance { component, .. } = n.kind else { panic!("{name} is still {:?}", n.kind) };
+        assert!(doc.is_remote(component) && doc.node(component).unwrap().name == main, "{name}: an instance of {main}");
+    }
+
+    // OUT naming a library is refused, --in-place or not, and the library is left as it was.
+    let kit_bytes = std::fs::read(p("kit.figcraft")).unwrap();
+    // Also when the library is given with the spaces `library.add` trims.
+    for (library, extra) in [(p("kit.figcraft"), &[][..]), (p("kit.figcraft"), &["--in-place"][..]), (format!(" {} ", p("kit.figcraft")), &[][..])] {
+        let out = bin().args(["convert", &p("screen.json"), &p("kit.figcraft"), "--library", &library]).args(extra).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{extra:?}: {err}");
+        assert!(err.contains("--library"), "{extra:?}: {err}");
+        assert_eq!(std::fs::read(p("kit.figcraft")).unwrap(), kit_bytes, "{extra:?}: the library is unchanged");
+    }
+
+    // A library that can't be read, or a .figcraft that isn't a published library, is a usage
+    // error before anything is written.
+    for library in [p("missing.figcraft"), p("kit.json"), p("screen.figcraft")] {
+        let out = bin().args(["convert", &p("screen.json"), &p("none.figcraft"), "--library", &library]).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{library}: {err}");
+        assert!(err.contains("--library"), "{library}: {err}");
+        assert!(!d.join("none.figcraft").exists());
+    }
     let _ = std::fs::remove_dir_all(&d);
 }

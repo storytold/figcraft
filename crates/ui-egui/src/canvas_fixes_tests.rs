@@ -87,7 +87,9 @@ fn big_job(doc: &Arc<figcraft_doc::Document>, page: figcraft_doc::NodeId, scale:
         solo: None,
         proof: false,
         dots: None,
+        dark_sections: false,
         uid: 0,
+        highlighter_generation: None,
         zoom_preview: false,
         at: web_time::Instant::now(),
     }
@@ -161,9 +163,10 @@ fn the_pencil_previews_its_stroke_in_its_colour_and_weight() {
     let mut u = Ui::new(Session::new());
     u.app.run("tool.set", json!({"tool": "pencil"}));
     let (color, weight) = figcraft_engine::tools::PENCIL_STROKE;
-    let preview = |shapes: &[Shape]| {
+    // The preview's line, of at least `min` points.
+    let preview = |shapes: &[Shape], min: usize| {
         shapes.iter().find_map(|s| match s {
-            Shape::Path(p) if !p.closed && p.points.len() >= 3 && p.stroke.color == egui::epaint::ColorMode::Solid(crate::theme::c32(color)) => {
+            Shape::Path(p) if !p.closed && p.points.len() >= min && p.stroke.color == egui::epaint::ColorMode::Solid(crate::theme::c32(color)) => {
                 Some(p.stroke.width)
             }
             _ => None,
@@ -177,12 +180,14 @@ fn the_pencil_previews_its_stroke_in_its_colour_and_weight() {
         u.frame(vec![egui::Event::PointerMoved(p)]);
     }
     let zoom = u.app.session.ds().unwrap().view.zoom;
-    let w = preview(&flat(&u.frame_output(vec![]).shapes)).expect("a preview while drawing");
+    let w = preview(&flat(&u.frame_output(vec![]).shapes), 3).expect("a preview while drawing");
     assert!((w - (weight * zoom) as f32).abs() < 0.01, "{w} for {weight} at {zoom}");
-    // Zoomed far out it stays visible.
+    // Zoomed far out it stays visible. The whole stroke is then a few screen pixels long and its
+    // 6-unit zigzag under a third of a pixel, so the smoothed stroke previewed (#3224) may be one
+    // straight piece, two points.
     u.app.session.ds_mut().unwrap().view.zoom = 0.05;
     let p = at(&u, 120.0, 40.0);
-    let w = preview(&flat(&u.frame_output(vec![egui::Event::PointerMoved(p)]).shapes)).expect("still previewing");
+    let w = preview(&flat(&u.frame_output(vec![egui::Event::PointerMoved(p)]).shapes), 2).expect("still previewing");
     assert!((w - 1.0).abs() < 0.01, "at least a point: {w}");
 }
 

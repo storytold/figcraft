@@ -4,7 +4,7 @@ use figcraft_doc::VariableId;
 
 use super::{
     ContentAlign, CrossAlign, Document, EffectKind, LayoutMode, LetterSpacing, LineHeight, MainAlign, Node, NodeId, NodeKind, PADDING, PaintKind,
-    TextAlignH, TextCase, TextDecoration, Variable, css_borders, num,
+    TextAlignH, TextCase, TextDecoration, Variable, WordBreak, css_borders, num,
 };
 
 // ------------------------------------------------------------------ CSS
@@ -120,12 +120,33 @@ pub(super) fn css(doc: &Document, id: NodeId) -> String {
     let Some(n) = doc.node(id) else { return String::new() };
     let mut t = Tokens::default();
     let decls = css_decls(doc, n, &mut t, (false, false));
-    format!("/* {} */\n{decls}", n.name.replace("*/", "* /"))
+    format!("/* {} */\n{decls}{}", n.name.replace("*/", "* /"), left_out(n))
+}
+
+/// A comment for each visible effect CSS can't draw and the declarations leave out, so the code
+/// doesn't pass for the whole look (empty when there is none).
+pub(super) fn left_out(n: &Node) -> String {
+    let shaders = n.effects.iter().filter(|e| e.visible && matches!(e.kind, EffectKind::Shader(_))).count();
+    match shaders {
+        0 => String::new(),
+        1 => "/* Shader effect left out: CSS has no generated pattern effect */\n".into(),
+        k => format!("/* {k} shader effects left out: CSS has no generated pattern effect */\n"),
+    }
 }
 
 /// The CSS declarations for `n`'s own look and size, one per line; `hug` leaves out the width
 /// and/or height (they follow the content). Bound variables become `var(--name, value)`.
 pub(crate) fn css_decls(doc: &Document, n: &Node, t: &mut Tokens, hug: (bool, bool)) -> String {
+    css_decls_impl(doc, n, t, hug, false)
+}
+
+/// The declarations around an embedded vector image: its SVG owns shadows and layer blur, so
+/// only the markup wrapper omits those. Standalone CSS and ordinary shapes keep them.
+pub(crate) fn css_decls_for_markup(doc: &Document, n: &Node, t: &mut Tokens, hug: (bool, bool)) -> String {
+    css_decls_impl(doc, n, t, hug, true)
+}
+
+fn css_decls_impl(doc: &Document, n: &Node, t: &mut Tokens, hug: (bool, bool), vector_svg: bool) -> String {
     let px = |v: f64| format!("{}px", num(v));
     let mut out = String::new();
     let mut put = |key: &str, value: String| out.push_str(&format!("{key}: {value};\n"));
@@ -144,7 +165,17 @@ pub(crate) fn css_decls(doc: &Document, n: &Node, t: &mut Tokens, hug: (bool, bo
         put("border-radius", tok(doc, n, &["cornerRadius"], px(r), t));
     } else if n.corners.radii.iter().any(|r| *r > 0.0) {
         let fields = ["topLeftRadius", "topRightRadius", "bottomRightRadius", "bottomLeftRadius"];
-        let corners: Vec<String> = n.corners.radii.iter().zip(fields).map(|(r, f)| tok(doc, n, &[f, "cornerRadius"], px(*r), t)).collect();
+        // The radii as drawn: a side too short for its two corners shrinks only those two, where
+        // CSS would shrink all four. Fitted, every side holds its corners and CSS keeps them.
+        let fitted = figcraft_geom::fit_radii(n.width, n.height, n.corners.radii);
+        let corners: Vec<String> = n
+            .corners
+            .radii
+            .iter()
+            .zip(fitted)
+            .zip(fields)
+            .map(|((r, drawn), f)| if (r - drawn).abs() > 1e-9 { px(drawn) } else { tok(doc, n, &[f, "cornerRadius"], px(*r), t) })
+            .collect();
         put("border-radius", corners.join(" "));
     }
     if n.opacity < 1.0 {
@@ -162,6 +193,7 @@ pub(crate) fn css_decls(doc: &Document, n: &Node, t: &mut Tokens, hug: (bool, bo
     }
     if matches!(n.kind, NodeKind::Text(_)) {
         // Text: a solid is the ink (`color`), one per fill, so the last (top) one wins.
+        let top = n.fills.iter().rposition(|p| p.visible);
         for (i, p) in n.fills.iter().enumerate().filter(|(_, p)| p.visible) {
             match &p.kind {
                 PaintKind::Solid { color } => {
@@ -169,7 +201,16 @@ pub(crate) fn css_decls(doc: &Document, n: &Node, t: &mut Tokens, hug: (bool, bo
                     // A variable binds the first paint's colour.
                     put("color", if i == 0 { tok(doc, n, &["fill"], c, t) } else { c });
                 }
-                PaintKind::Gradient(g) => put("background", css_gradient(g, n.width, n.height, p.opacity)),
+                PaintKind::Gradient(g) => {
+                    put("background", css_gradient(g, n.width, n.height, p.opacity));
+                    // A gradient on top fills the glyphs: clip the background to the text and clear the ink.
+                    // Under a later paint it must not hide that paint's colour, so it stays a plain background.
+                    if Some(i) == top {
+                        put("-webkit-background-clip", "text".into());
+                        put("background-clip", "text".into());
+                        put("color", "transparent".into());
+                    }
+                }
                 PaintKind::Image(_) => put("background", "url(image.png) center / cover".into()),
                 PaintKind::Pattern(_) => put("background", "url(pattern.png) repeat".into()),
             }
@@ -178,7 +219,12 @@ pub(crate) fn css_decls(doc: &Document, n: &Node, t: &mut Tokens, hug: (bool, bo
         // One `background` with every visible fill as a layer, top first (a document's fills run
         // bottom to top, as the renderer paints them). CSS allows a plain colour only as the last
         // layer, so a solid above another fill becomes a one-colour gradient.
-        let visible: Vec<(usize, &figcraft_color::Paint)> = n.fills.iter().enumerate().filter(|(_, p)| p.visible).collect();
+        let visible: Vec<(usize, &figcraft_color::Paint)> = if matches!(n.kind, NodeKind::Vector { .. }) {
+            // The SVG carries the path's fills; an image's box must not get a rectangular one.
+            Vec::new()
+        } else {
+            n.fills.iter().enumerate().filter(|(_, p)| p.visible).collect()
+        };
         let layers: Vec<String> = visible
             .iter()
             .enumerate()
@@ -207,7 +253,7 @@ pub(crate) fn css_decls(doc: &Document, n: &Node, t: &mut Tokens, hug: (bool, bo
     for (key, value) in css_borders(doc, n, t) {
         put(&key, value);
     }
-    effect_decls(n, &mut put);
+    effect_decls(n, &mut put, vector_svg && matches!(n.kind, NodeKind::Vector { .. }));
     if let NodeKind::Text(tx) = &n.kind {
         text_decls(doc, n, tx, t, &mut put);
     }
@@ -264,12 +310,14 @@ fn layout_decls(doc: &Document, n: &Node, l: &figcraft_doc::AutoLayout, t: &mut 
     }
 }
 
-/// Shadows and blurs of `n`.
-fn effect_decls(n: &Node, put: &mut impl FnMut(&str, String)) {
+/// Shadows and blurs of `n`. `svg_owned` leaves shadows and layer blur to the embedded SVG;
+/// backdrop filters stay in CSS because the self-contained asset has no outer page behind it.
+fn effect_decls(n: &Node, put: &mut impl FnMut(&str, String), svg_owned: bool) {
     let shadows: Vec<String> = n
         .effects
         .iter()
         .filter(|e| e.visible)
+        .filter(|e| !(svg_owned && matches!(e.kind, EffectKind::DropShadow(_) | EffectKind::InnerShadow(_))))
         .filter_map(|e| match &e.kind {
             EffectKind::DropShadow(s) => {
                 Some(format!("{}px {}px {}px {}px {}", num(s.offset.0), num(s.offset.1), num(s.radius), num(s.spread), s.color.to_css()))
@@ -286,7 +334,7 @@ fn effect_decls(n: &Node, put: &mut impl FnMut(&str, String)) {
     for e in n.effects.iter().filter(|e| e.visible) {
         match e.kind {
             // CSS blurs are uniform: a progressive blur has no CSS equivalent and is left out.
-            EffectKind::LayerBlur(ref b) if !b.is_progressive() => put("filter", format!("blur({}px)", num(b.radius / 2.0))),
+            EffectKind::LayerBlur(ref b) if !svg_owned && !b.is_progressive() => put("filter", format!("blur({}px)", num(b.radius / 2.0))),
             EffectKind::BackgroundBlur(ref b) if !b.is_progressive() => put("backdrop-filter", format!("blur({}px)", num(b.radius / 2.0))),
             // CSS has no refraction: the frost is the nearest.
             EffectKind::Glass(ref g) => put("backdrop-filter", format!("blur({}px)", num(g.sanitized().frost / 2.0))),
@@ -333,6 +381,13 @@ fn text_decls(doc: &Document, n: &Node, tx: &figcraft_doc::TextData, t: &mut Tok
         TextAlignH::Right => put("text-align", "right".into()),
         TextAlignH::Justified => put("text-align", "justify".into()),
     }
+    // What the layer's own wrapping does: words whole, a word wider than the box still breaks.
+    // shortcut: with Chinese or Japanese in the layer there's no rule (CSS would hold those runs
+    // whole too, so the Korean breaks between syllables in a browser); per-run spans would fix it.
+    if tx.word_break == WordBreak::KeepAll && figcraft_text::keep_all_matches_css(&tx.characters) {
+        put("word-break", "keep-all".into());
+        put("overflow-wrap", "break-word".into());
+    }
     // CSS has one `text-wrap` per element: written when every paragraph has the same one.
     let wrap = (0..tx.paragraph_count()).map(|p| tx.para_wrap_style(p)).collect::<Vec<_>>();
     match wrap.first().copied().filter(|w| wrap.iter().all(|x| x == w)) {
@@ -364,6 +419,11 @@ fn text_decls(doc: &Document, n: &Node, tx: &figcraft_doc::TextData, t: &mut Tok
         TextDecoration::None => {}
         TextDecoration::Underline => put("text-decoration", "underline".into()),
         TextDecoration::Strikethrough => put("text-decoration", "line-through".into()),
+    }
+    match tx.position_of(s) {
+        figcraft_doc::TextPosition::None => {}
+        figcraft_doc::TextPosition::Superscript => put("vertical-align", "super".into()),
+        figcraft_doc::TextPosition::Subscript => put("vertical-align", "sub".into()),
     }
     decoration_decls(s, put);
     if tx.leading_trim == figcraft_doc::LeadingTrim::CapHeight {

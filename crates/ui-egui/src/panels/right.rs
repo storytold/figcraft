@@ -17,14 +17,14 @@ use crate::i18n::{tr, trf, trn};
 use crate::icons::{self, Icon};
 use crate::list_drag::{ListDrag, move_flags, remove_flags};
 use crate::style_picker::{self, StyleSlot};
-use crate::theme::{Tokens, regular, semibold};
-use crate::widgets::{self, Edit, FIELD_H, FieldEdit, Lead, PAD};
+use crate::theme::{COMPONENT, Tokens, regular, semibold};
+use crate::widgets::{self, Edit, FIELD_H, FieldEdit, Lead, PAD, Rel};
 use crate::{FigApp, RightTab};
 
-mod effects;
+pub(crate) mod effects;
 mod inspect;
 mod menu;
-mod paints;
+pub(crate) mod paints;
 mod stroke;
 
 pub(crate) use effects::effect_open;
@@ -35,10 +35,16 @@ pub(crate) use inspect::{inspect_section, prop_row};
 pub(crate) use menu::menu_row_width;
 #[cfg(test)]
 pub(crate) use menu::preview_blend;
-pub use menu::{blend_menu, context_popup, menu_check, menu_icon_item, menu_item, menu_item_beside_checks, menu_item_with, menu_popup, menu_row};
+pub use menu::{
+    blend_menu, context_popup, context_popup_or_keys, menu_check, menu_icon_item, menu_item, menu_item_beside_checks, menu_item_with, menu_popup,
+    menu_row,
+};
 pub(crate) use menu::{block, menu_row_lit, menu_style, row, row_rect};
 use paints::{appearance, page_variable_modes, paints, variable_modes};
-pub(crate) use stroke::{CAP_ART_W, cap_art, join_label};
+#[cfg(test)]
+pub(crate) use stroke::open_settings as open_stroke_settings;
+pub(crate) use stroke::{CAP_ART_W, Settings as StrokeSettings, cap_art, join_label};
+pub use stroke::{close_settings as close_stroke_settings, show as show_stroke_settings};
 
 /// Common value of `f` across `ids` (None when mixed or empty).
 pub(crate) fn common<T: PartialEq + Clone>(doc: &Document, ids: &[NodeId], f: impl Fn(&Node) -> T) -> Option<T> {
@@ -67,15 +73,27 @@ impl FigApp {
     }
 
     /// [`Self::field`] for a field showing `shown(layer)`: a relative edit of mixed values (`+10`,
-    /// `*2`, an arrow key's step) goes to each layer from its own value, in one undo step.
-    pub fn field_of(&mut self, ids: &[NodeId], key: &str, edit: Option<Edit>, shown: impl Fn(&Node) -> f64, map: impl Fn(f64) -> Value) {
-        let rel = match edit {
-            Some(Edit::Each(rel)) => rel,
+    /// `*2`, an arrow key's step, a scrub) goes to each layer from its own value, in one undo step.
+    /// `shown` reads a layer's value in the document given (as it was before a scrub).
+    pub fn field_of(&mut self, ids: &[NodeId], key: &str, edit: Option<Edit>, shown: impl Fn(&Document, &Node) -> f64, map: impl Fn(f64) -> Value) {
+        let (rel, scrub) = match edit {
+            Some(Edit::Each(rel)) => (rel, None),
+            // A scrub's amount is from where each layer was when it began: the frames before
+            // are taken back, so the layers move from their own values again. Back where it began
+            // (or not moved sideways) it sets nothing: a setter can change more than the value it
+            // reads (a rectangle's largest corner radius set on all four).
+            Some(Edit::EachScrub(by, done)) => {
+                let _ = self.session.cancel_interaction();
+                if by == 0.0 {
+                    return;
+                }
+                (Rel::Add(by), Some(done))
+            }
             Some(Edit::All(e)) => return self.field(ids, key, Some(e), map),
             None => return,
         };
         let Ok(doc) = self.session.doc() else { return };
-        let mut values: Vec<(NodeId, f64)> = ids.iter().filter_map(|i| Some((*i, rel.apply(shown(doc.node(*i)?))?))).collect();
+        let mut values: Vec<(NodeId, f64)> = ids.iter().filter_map(|i| Some((*i, rel.apply(shown(doc, doc.node(*i)?))?))).collect();
         if key == "absoluteRotation" {
             // A page angle depends on the parents': turn a selected parent before the layers in it
             // (as `node.set` orders a multi-id call), whatever order the selection is in.
@@ -85,11 +103,17 @@ impl FigApp {
             return;
         }
         for (id, v) in values {
-            if let Err(e) = self.session.execute("node.set", &json!({"ids": [id], "props": { key: map(v) }})) {
+            // As with a scrub of one value, what a frame of it can't set is left as it was.
+            if let Err(e) = self.session.execute("node.set", &json!({"ids": [id], "props": { key: map(v) }}))
+                && scrub.is_none()
+            {
                 self.failed("node.set", &e);
             }
         }
-        let _ = self.session.commit_interaction();
+        // A scrub stays open until it is let go: one undo step for all of it.
+        if scrub.is_none_or(|done| done) {
+            let _ = self.session.commit_interaction();
+        }
     }
 
     /// Apply a field edit through any command: `params` builds the command's params from the value.
@@ -120,6 +144,11 @@ impl FigApp {
 /// menu, then route the scroll area to comments, frame presets, design, prototype or inspect.
 pub fn right_panel(app: &mut FigApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
+    // Motion mode replaces the right panel with the animation inspector.
+    if app.ui.motion_open {
+        crate::motion::inspector::panel(app, ui, ui.max_rect(), &t);
+        return;
+    }
     // The panel's edge, drawn here: the frame has no stroke (a stroke counts as margin and would
     // take 1 pt off each side of the panel (240 pt by default)).
     let edge = ui.max_rect();
@@ -259,14 +288,36 @@ pub fn right_panel(app: &mut FigApp, ui: &mut Ui) {
     });
 }
 
+/// Whether the widget with the keyboard is a field drawn inside `panel`.
+fn field_focused_in(ctx: &egui::Context, panel: Rect) -> bool {
+    a11y::field_focused(ctx) && ctx.memory(|m| m.focused()).and_then(|f| ctx.read_response(f)).is_some_and(|r| panel.intersects(r.rect))
+}
+
+/// The layers the Design panel shows: the selection, except while one of its fields has the
+/// keyboard and for the pass after, when it shows the layers that field was edited for (while
+/// they are still there). A field commits when it lets go, and the click that takes the keyboard
+/// may select another layer first (a layers panel row draws before this panel): the field's text
+/// still goes to the layers it was typed for, not into the ones just selected.
+fn design_selection(app: &mut FigApp, ctx: &egui::Context) -> Vec<NodeId> {
+    let pass = ctx.cumulative_pass_nr();
+    let focused = app.ui.right_panel_rect.is_some_and(|panel| field_focused_in(ctx, panel));
+    let Ok(ds) = app.session.ds() else { return Vec::new() };
+    let held = app.ui.field_selection.as_ref().filter(|(at, ids)| at + 1 >= pass && !ids.is_empty() && ids.iter().all(|&n| ds.doc.node(n).is_some()));
+    let sel = held.map_or_else(|| ds.selection.clone(), |(_, ids)| ids.clone());
+    if focused {
+        app.ui.field_selection = Some((pass, sel.clone()));
+    }
+    sel
+}
+
 fn design(app: &mut FigApp, ui: &mut Ui) {
+    let sel = design_selection(app, ui.ctx());
     let Ok(ds) = app.session.ds() else { return };
     // The panel shows the document itself, not a live text preview over it.
     let doc = ds.text_preview.clone().unwrap_or_else(|| ds.doc.clone());
     // While a gesture only moves the selection, nothing the sections show changes but where it
     // is: they show the document it started from, so what they keep stays kept (#1571).
     let shown = crate::selection_cache::moved(ds).filter(|_| ds.text_preview.is_none()).map_or_else(|| doc.clone(), |(b, _)| b);
-    let sel = ds.selection.clone();
     let vector_edit = ds.vector_edit.clone();
     if sel.is_empty() {
         if app.session.tool.tool == figcraft_engine::ToolId::Scale {
@@ -278,6 +329,9 @@ fn design(app: &mut FigApp, ui: &mut Ui) {
     crate::selection_cache::show(&shown, &sel);
     header(app, ui, &shown, &sel);
     widgets::separator(ui);
+    if crate::mind_outline::section(app, ui, &shown, &sel) {
+        widgets::separator(ui);
+    }
     // Editing a vector with points selected, the points' fields stand in for the layer's position
     // and dimensions.
     let points_selected = vector_edit.as_ref().is_some_and(|ve| !ve.vertices.is_empty() || !ve.segments.is_empty());
@@ -310,9 +364,9 @@ fn design(app: &mut FigApp, ui: &mut Ui) {
         crate::typography::typography(app, ui, &shown, &sel);
         widgets::separator(ui);
     }
-    paints(app, ui, &shown, &sel, true);
+    paints(app, ui, &shown, &sel, true, None);
     widgets::separator(ui);
-    paints(app, ui, &shown, &sel, false);
+    paints(app, ui, &shown, &sel, false, None);
     widgets::separator(ui);
     effects(app, ui, &shown, &sel);
     widgets::separator(ui);
@@ -335,10 +389,20 @@ fn page_section(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
     widgets::section_header(ui, tr("Page"), &[], false);
     // The new colour and, from a scrub, whether the scrub is over (live edits stay one undo step).
     let mut new_color: Option<(figcraft_color::Color, Option<bool>)> = None;
+    // The colour variable the background follows in the page's mode (#2343), as a fill shows one.
+    let bound = crate::variable_ui::bound_name(doc, &[page], "background");
     row(ui, 32.0, |ui| {
         let p = Paint::solid(bg);
+        let mut hex_area = None;
         let (sw, opacity) =
             widgets::paint_field(ui, Id::unique("pagebg_swatch"), Id::unique("pagebg_a"), &p, ui.available_width(), |child, text_r| {
+                if let Some(name) = &bound {
+                    if crate::variable_ui::paint_chip(app, child, &[page], "background", name, text_r, Id::unique("pagebg_bound")) {
+                        crate::variable_ui::open(child, &[page], "background", VariableType::Color, text_r.left_bottom());
+                    }
+                    return;
+                }
+                hex_area = Some(text_r);
                 // A typed colour keeps the page's opacity unless it carries one: 4 or 8 hex digits
                 // (`FF000080`; `FF0000FF` asks for opaque).
                 if let Some(h) = widgets::text_field_inline(child, Id::unique("pagebg"), &bg.to_hex(), text_r.shrink2(vec2(0.0, 4.0)), regular(11.0))
@@ -349,6 +413,9 @@ fn page_section(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
                     new_color = Some((if carries_alpha { c } else { c.with_alpha(bg.a) }, None));
                 }
             });
+        if let Some(area) = hex_area {
+            crate::variable_ui::bind_button(ui, area, &[page], "background", VariableType::Color);
+        }
         app.picker_control(crate::colorpicker::PickerTarget::PageBackground, &sw);
         // The opacity: a field like every other opacity field, not a label (#1748).
         let alpha = |v: f64| bg.with_alpha((v / 100.0).clamp(0.0, 1.0) as f32);
@@ -410,16 +477,49 @@ fn page_section(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
     crate::export_panel::page_section(app, ui, doc, page);
 }
 
-/// Draw the selection header: type name (or Mixed), frame/group conversion, orientation
-/// swap and frame presets, component/mask/boolean quick actions, and instance details.
-fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
-    let t = Tokens::get(ui.ctx());
-    let label = match common(doc, sel, |n| n.kind.label()) {
+/// One component or component set selected: it goes by its name, after its icon, in the header;
+/// its type shows on hover (#2347).
+fn named_component<'a>(doc: &'a Document, sel: &[NodeId]) -> Option<(&'a Node, Icon)> {
+    let [id] = sel else { return None };
+    let n = doc.node(*id)?;
+    match n.kind {
+        NodeKind::Component { .. } => Some((n, Icon::Component)),
+        NodeKind::ComponentSet { .. } => Some((n, Icon::ComponentSet)),
+        _ => None,
+    }
+}
+
+/// The header label's hover: a component's type (and its name when cut short), else the whole
+/// label when cut short.
+fn label_hover(resp: egui::Response, named: Option<&Node>, shown: &str, label: &str) -> egui::Response {
+    match named {
+        Some(n) if shown != label => resp.on_hover_text(format!("{} · {label}", tr(n.kind.label()))),
+        Some(n) => resp.on_hover_text(tr(n.kind.label())),
+        None if shown != label => resp.on_hover_text(label),
+        None => resp,
+    }
+}
+
+/// The header's name: the named component or set, else the selection's type ("Frame", "Frames"),
+/// else Mixed.
+fn header_label(doc: &Document, sel: &[NodeId], named: Option<(&Node, Icon)>) -> String {
+    if let Some((n, _)) = named {
+        return n.name.clone();
+    }
+    match common(doc, sel, |n| n.kind.label()) {
         Some(l) if sel.len() == 1 => tr(l).to_string(),
         // The plural ("Frames") is a key of its own.
         Some(l) => tr(&format!("{l}s")).to_string(),
         None => tr("Mixed").into(),
-    };
+    }
+}
+
+/// Draw the selection header: type name (or Mixed), frame/group conversion, orientation
+/// swap and frame presets, component/mask/boolean quick actions, and instance details.
+fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
+    let t = Tokens::get(ui.ctx());
+    let named = named_component(doc, sel);
+    let label = header_label(doc, sel, named);
     let is_frame = sel.len() == 1 && sel.first().and_then(|i| doc.node(*i)).is_some_and(|n| matches!(n.kind, NodeKind::Frame));
     // Frames and groups convert into each other from the type menu.
     let is_group = !sel.is_empty() && crate::selection_cache::every(doc, sel, |n| matches!(n.kind, NodeKind::Group));
@@ -435,32 +535,56 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
     };
     let w = ui.available_width();
     let (r, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
+    // Laid out left to right, then mirrored inside the header in a right-to-left window.
+    let rtl = widgets::rtl(ui);
+    let flip = |rect: Rect| widgets::flip_rect(rtl, r, rect);
     // Keep the type menu and frame actions together. A short label must not leave
     // the orientation icon floating in the middle of the header.
     // The handoff icon also fits beside the frame controls at the panel minimum.
-    let max_label_width = if is_frame { (w - 202.0).clamp(40.0, 120.0) } else { 92.0 };
-    let shown = if is_frame || is_group { widgets::elide_font(ui, &label, max_label_width, semibold(13.0)) } else { label.clone() };
-    let label_width = if is_frame || is_group { ui.painter().layout_no_wrap(shown.clone(), semibold(13.0), t.text).size().x + 28.0 } else { 120.0 };
-    let lr = Rect::from_min_size(pos2(r.min.x + 8.0, r.center().y - 12.0), vec2(label_width, 24.0));
+    // A name keeps clear of the three quick actions on the right.
+    let max_label_width = if is_frame {
+        (w - 202.0).clamp(40.0, 120.0)
+    } else if named.is_some() {
+        (w - 132.0).clamp(40.0, 200.0)
+    } else {
+        92.0
+    };
+    let elided = is_frame || is_group || named.is_some();
+    let shown = if elided { widgets::elide_font(ui, &label, max_label_width, semibold(13.0)) } else { label.clone() };
+    let text_width = || ui.painter().layout_no_wrap(shown.clone(), semibold(13.0), t.text).size().x;
+    let label_width = match named {
+        Some(_) => text_width() + 38.0,
+        None if elided => text_width() + 28.0,
+        None => 120.0,
+    };
+    let lr_ltr = Rect::from_min_size(pos2(r.min.x + 8.0, r.center().y - 12.0), vec2(label_width, 24.0));
+    let lr = flip(lr_ltr);
     let resp = ui.interact(lr, ui.scope_id().with("typedd"), Sense::click());
     if resp.hovered() {
         ui.painter().rect_filled(lr, CornerRadius::same(5), t.hover);
     }
-    let resp = if shown == label { resp } else { resp.on_hover_text(&label) };
-    let label_rect = ui.painter().text(pos2(lr.min.x + 8.0, lr.center().y), Align2::LEFT_CENTER, &shown, semibold(13.0), t.text);
+    let resp = label_hover(resp, named.map(|(n, _)| n), &shown, &label);
+    // The component icon at the label's start, the text after it: from the right when mirrored.
+    let fx = |x: f32| widgets::flip_x(rtl, lr, x);
+    let text_x = match named {
+        Some((_, icon)) => {
+            icons::paint(ui.painter(), Rect::from_center_size(pos2(fx(lr.min.x + 14.0), lr.center().y), vec2(14.0, 14.0)), icon, COMPONENT);
+            lr.min.x + 26.0
+        }
+        None => lr.min.x + 8.0,
+    };
+    let align = if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
+    let label_rect = ui.painter().text(pos2(fx(text_x), lr.center().y), align, &shown, semibold(13.0), t.text);
     if is_frame || is_group {
-        icons::paint(
-            ui.painter(),
-            Rect::from_center_size(pos2(label_rect.right() + 8.0, lr.center().y), vec2(10.0, 10.0)),
-            Icon::Chevron,
-            t.icon_secondary,
-        );
+        let chevron_x = if rtl { label_rect.left() - 8.0 } else { label_rect.right() + 8.0 };
+        icons::paint(ui.painter(), Rect::from_center_size(pos2(chevron_x, lr.center().y), vec2(10.0, 10.0)), Icon::Chevron, t.icon_secondary);
     }
     if is_group {
         menu_popup(&resp).width(180.0).show(|ui| kind_items(app, ui, false));
     }
     if is_frame {
-        let sr = Rect::from_min_size(pos2(lr.max.x + 2.0, r.center().y - 12.0), vec2(24.0, 24.0));
+        let sr_ltr = Rect::from_min_size(pos2(lr_ltr.max.x + 2.0, r.center().y - 12.0), vec2(24.0, 24.0));
+        let sr = flip(sr_ltr);
         let sresp = ui.interact(sr, ui.scope_id().with("swap_orient"), Sense::click()).tip(tr("Swap orientation"));
         if sresp.hovered() {
             ui.painter().rect_filled(sr, CornerRadius::same(5), t.hover);
@@ -469,13 +593,14 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
         if sresp.clicked() {
             app.run("frame.swapOrientation", json!({"ids": sel}));
         }
-        let fit_r = sr.translate(vec2(26.0, 0.0));
+        let fit_ltr = sr_ltr.translate(vec2(26.0, 0.0));
+        let fit_r = flip(fit_ltr);
         let fit_tip = crate::shortcuts::tip(tr("Fit to contents"), "object.resizeToFit");
         if widgets::icon_button_at(ui, ui.scope_id().with("frame_fit_contents"), fit_r, Icon::FitContents, fit_tip) {
             app.run("object.resizeToFit", json!({"ids": sel}));
         }
         if figcraft_engine::devinspect::has_status(doc, sel[0]) {
-            crate::section_panel::status_icon(app, ui, doc, sel, fit_r.translate(vec2(26.0, 0.0)));
+            crate::section_panel::status_icon(app, ui, doc, sel, flip(fit_ltr.translate(vec2(26.0, 0.0))));
         }
         let ids: Vec<NodeId> = sel.to_vec();
         menu_popup(&resp).width(260.0).show(|ui| {
@@ -498,23 +623,25 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
     }
     // Quick actions on the right.
     let mut x = r.max.x - 8.0;
+    let (mask_label, mask_cmd) = mask_action(doc, sel);
     let actions = [
         (Icon::Component, tr("Create component"), "component.create"),
-        (Icon::Mask, tr("Use as mask"), "object.mask"),
+        (Icon::Mask, mask_label, mask_cmd),
         (Icon::Union, tr("Boolean groups"), "bool.union"),
     ];
     // Layers in boolean groups, or one boolean group: the operation they use (checked in the menu).
     let current = figcraft_engine::booleans::shown_op(doc, sel);
-    for (icon, label, cmd) in actions.into_iter().rev() {
+    // A component or component set already selected has nothing to create (#892).
+    let can_create = figcraft_engine::cmd::component::can_create(doc, sel);
+    for (icon, label, cmd) in actions.into_iter().rev().filter(|a| a.2 != "component.create" || can_create) {
         // With several layers the component button is a dropdown: a small chevron sits beside its icon.
         let dropdown = cmd == "component.create" && sel.len() > 1;
         let bw = if dropdown { 34.0 } else { 24.0 };
-        let br = Rect::from_min_size(pos2(x - bw, r.center().y - 12.0), vec2(bw, 24.0));
-        let tip = if cmd == "bool.union" { label } else { crate::shortcuts::tip(label, cmd) };
+        let br = flip(Rect::from_min_size(pos2(x - bw, r.center().y - 12.0), vec2(bw, 24.0)));
+        // The release mask label already names its key (see `mask_action`).
+        let tip = if matches!(cmd, "bool.union" | "object.releaseMask") { label } else { crate::shortcuts::tip(label, cmd) };
         let bresp = ui.interact(br, ui.scope_id().with(("qa", cmd)), Sense::click()).tip(tip);
-        if bresp.hovered() {
-            ui.painter().rect_filled(br, CornerRadius::same(5), t.hover);
-        }
+        quick_action_state(ui, &bresp, cmd, tip);
         // The boolean button shows the operation in use.
         let icon = match (cmd, current) {
             ("bool.union", Some(op)) => crate::layers::op_icon(op),
@@ -541,6 +668,19 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
                         ui.close();
                     }
                 }
+                // Several layers: the top one can cut each of the others on its own (#3046).
+                if sel.len() > 1 {
+                    for (op, c, english) in [
+                        (BoolOp::Subtract, "bool.subtractEach", "Subtract top layer from each"),
+                        (BoolOp::Intersect, "bool.intersectEach", "Intersect each with top layer"),
+                    ] {
+                        let label = crate::i18n::command(c, english);
+                        if menu_icon_item(ui, Some(crate::layers::op_icon(op)), None, &label, "") {
+                            app.run(c, json!({}));
+                            ui.close();
+                        }
+                    }
+                }
                 let key = crate::shortcuts::shortcut("vector.flatten").unwrap_or("");
                 let flatten = menu_icon_item(ui, None, None, tr("Flatten"), key);
                 if flatten {
@@ -555,7 +695,11 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
             let set = crate::i18n::command("component.createSet", "Create component set");
             // Like the layers menu, leave out what the selection can't use.
             let can_set = figcraft_engine::cmd::component::can_create_set(doc, sel);
-            let mut entries = vec![("component.create", &create), ("component.createMultiple", &multiple)];
+            let mut entries = vec![("component.create", &create)];
+            // One component per layer: left out when one of them already is a component (#892).
+            if figcraft_engine::cmd::component::can_create_multiple(doc, sel) {
+                entries.push(("component.createMultiple", &multiple));
+            }
             if can_set {
                 entries.push(("component.createSet", &set));
             }
@@ -579,6 +723,36 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
         x -= bw + 2.0;
     }
     crate::component_panel::instance_section(app, ui, doc, sel);
+}
+
+/// The mask quick action's label and command: Use as mask, or Release mask when every selected
+/// layer is a mask already (#3234). The release label names the Use as mask key, which takes
+/// the masks off too when they are all that is selected.
+fn mask_action(doc: &Document, sel: &[NodeId]) -> (&'static str, &'static str) {
+    if !figcraft_engine::cmd::structure::releases_mask(doc, sel) {
+        return (tr("Use as mask"), "object.mask");
+    }
+    // The command's own label: the catalog's, so static (it ends in no "…" to add).
+    let label = match crate::i18n::command("object.releaseMask", "Release mask") {
+        std::borrow::Cow::Borrowed(s) => s,
+        std::borrow::Cow::Owned(_) => "Release mask",
+    };
+    (crate::shortcuts::tip(label, "object.mask"), "object.releaseMask")
+}
+
+/// A quick action's background: filled while it is on (Release mask), else on hover. The mask
+/// button is a toggle for screen readers too, pressed while it releases.
+fn quick_action_state(ui: &Ui, resp: &egui::Response, cmd: &str, tip: &str) {
+    let t = Tokens::get(ui.ctx());
+    let on = cmd == "object.releaseMask";
+    if on || cmd == "object.mask" {
+        crate::a11y::toggle(resp, tip, on);
+    }
+    if on {
+        ui.painter().rect_filled(resp.rect, CornerRadius::same(5), t.pressed);
+    } else if resp.hovered() {
+        ui.painter().rect_filled(resp.rect, CornerRadius::same(5), t.hover);
+    }
 }
 
 /// Whether a selected layer is an instance or in one, and whether one is inside an instance (not
@@ -624,7 +798,15 @@ pub(crate) struct PositionValues {
     pub absolute: Option<bool>,
     /// Every selected layer is in a frame that places it by constraints, and those constraints.
     pub in_frame: bool,
-    pub constraints: Option<figcraft_doc::Constraints>,
+    pub constraints: SelConstraints,
+}
+
+/// The selection's constraints, each axis on its own (`None`: mixed on that axis), so layers that
+/// differ only vertically still show, and add to, their common horizontal constraint.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub(crate) struct SelConstraints {
+    pub horizontal: Option<figcraft_doc::HConstraint>,
+    pub vertical: Option<figcraft_doc::VConstraint>,
 }
 
 /// What the X field shows of a layer (in its frame's space: groups have none of their own); a
@@ -656,7 +838,10 @@ pub(crate) fn position_values(ctx: &egui::Context, doc: &Arc<Document>, sel: &[N
         in_frame: sel.iter().all(|i| {
             doc.node(*i).is_some_and(|n| parent(n).is_some_and(|p| p.kind.is_frame_like() && (p.layout.is_none() || n.child_layout.absolute)))
         }),
-        constraints: common(doc, sel, |n| n.constraints),
+        constraints: SelConstraints {
+            horizontal: common(doc, sel, |n| n.constraints.horizontal),
+            vertical: common(doc, sel, |n| n.constraints.vertical),
+        },
     })
 }
 
@@ -671,17 +856,32 @@ pub(crate) fn tidy_available(ctx: &egui::Context, doc: &Arc<Document>, sel: &[No
 fn position_fields(app: &mut FigApp, ui: &mut Ui, doc: &Arc<Document>, sel: &[NodeId]) {
     let pv = position_values(ui.ctx(), doc, sel);
     let col = widgets::col_width(ui.available_width());
-    align_row(app, ui, sel, pv.can_align, pv.align_blocked, col);
-    position_row(app, ui, doc, sel, &pv, col);
-    rotation_row(app, ui, doc, sel, pv.rot, col);
+    align_row(app, ui, AlignTarget::Layers(sel), pv.can_align, pv.align_blocked, col);
+    position_row(app, ui, sel, &pv, col);
+    rotation_row(app, ui, sel, pv.rot, col);
     if pv.in_frame {
-        constraints_row(app, ui, sel, pv.constraints, col);
+        constraints_row(app, ui, sel, pv.constraints);
     }
 }
 
-/// Alignment, and distribution and tidy up for three or more layers.
-fn align_row(app: &mut FigApp, ui: &mut Ui, sel: &[NodeId], can_align: bool, blocked: bool, col: f32) {
-    let ids = sel.to_vec();
+/// What the alignment row acts on.
+#[derive(Clone, Copy)]
+pub enum AlignTarget<'a> {
+    /// These layers (distribution and tidy up from three).
+    Layers(&'a [NodeId]),
+    /// The selected points in vector edit mode, this many of them (distribution from three, no
+    /// tidy up).
+    Points(usize),
+}
+
+/// Alignment, and distribution and tidy up for three or more layers (or the selected points).
+pub fn align_row(app: &mut FigApp, ui: &mut Ui, target: AlignTarget, can_align: bool, blocked: bool, col: f32) {
+    let (ids, count, points) = match target {
+        AlignTarget::Layers(sel) => (sel.to_vec(), sel.len(), false),
+        AlignTarget::Points(n) => (vec![], n, true),
+    };
+    // Points take the commands with no ids: they act on the selected points.
+    let params = || if points { json!({}) } else { json!({"ids": ids}) };
     widgets::sublabels(ui, tr("Alignment"), None);
     row(ui, 32.0, |ui| {
         let cmds = ["align.left", "align.hcenter", "align.right", "align.top", "align.vcenter", "align.bottom"];
@@ -707,24 +907,26 @@ fn align_row(app: &mut FigApp, ui: &mut Ui, sel: &[NodeId], can_align: bool, blo
         };
         picked.response.on_disabled_hover_text(why);
         if let Some(i) = picked.inner {
-            app.run(cmds[i], json!({"ids": ids}));
+            app.run(cmds[i], params());
         }
-        if sel.len() > 2 {
+        if count > 2 {
             let more = icons::button(ui, Icon::DistributeH, 24.0, false, tr("Distribute and tidy"));
             menu_popup(&more).show(|ui| {
-                let can_tidy = app.session.ds().is_ok_and(|ds| tidy_available(ui.ctx(), &ds.doc, &ids));
-                for (l, c, on) in [
+                let can_tidy = !points && app.session.ds().is_ok_and(|ds| tidy_available(ui.ctx(), &ds.doc, &ids));
+                let tidy = (tr("Tidy up"), "arrange.tidy", can_tidy);
+                let entries = [
                     (tr("Distribute horizontal spacing"), "distribute.horizontal", true),
                     (tr("Distribute vertical spacing"), "distribute.vertical", true),
-                    (tr("Tidy up"), "arrange.tidy", can_tidy),
-                ] {
+                ];
+                // Points have no tidy up.
+                for (l, c, on) in entries.into_iter().chain((!points).then_some(tidy)) {
                     let item = ui.add_enabled_ui(on, |ui| menu_item(ui, l, crate::shortcuts::shortcut(c).unwrap_or("")));
                     if !on {
                         item.response
                             .on_disabled_hover_text(tr("Select a row, a column or a full grid of three or more layers, outside an auto layout flow"));
                     }
                     if item.inner {
-                        app.run(c, json!({"ids": ids}));
+                        app.run(c, params());
                         ui.close();
                     }
                 }
@@ -734,14 +936,14 @@ fn align_row(app: &mut FigApp, ui: &mut Ui, sel: &[NodeId], can_align: bool, blo
 }
 
 /// X and Y, and the absolute-position toggle for children of auto layout frames.
-fn position_row(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId], pv: &PositionValues, col: f32) {
+fn position_row(app: &mut FigApp, ui: &mut Ui, sel: &[NodeId], pv: &PositionValues, col: f32) {
     let ids = sel.to_vec();
     widgets::sublabels(ui, tr("Position"), None);
     row(ui, 32.0, |ui| {
         let e = widgets::number_field_mixed(ui, Id::unique("pos_x"), Lead::Text("X"), pv.x, "", col, 1.0);
-        app.field_of(&ids, "x", e, |n| x_of(doc, n), |v| json!(v));
+        app.field_of(&ids, "x", e, x_of, |v| json!(v));
         let e = widgets::number_field_mixed(ui, Id::unique("pos_y"), Lead::Text("Y"), pv.y, "", col, 1.0);
-        app.field_of(&ids, "y", e, |n| y_of(doc, n), |v| json!(v));
+        app.field_of(&ids, "y", e, y_of, |v| json!(v));
         // Children of auto layout frames can ignore the layout (absolute position).
         if pv.parent_al {
             let on = pv.absolute.unwrap_or(false);
@@ -761,12 +963,12 @@ fn position_row(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId], p
 }
 
 /// Rotation, with the rotate and flip buttons.
-fn rotation_row(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId], rot: Option<f64>, col: f32) {
+fn rotation_row(app: &mut FigApp, ui: &mut Ui, sel: &[NodeId], rot: Option<f64>, col: f32) {
     let ids = sel.to_vec();
     widgets::sublabels(ui, tr("Rotation"), None);
     row(ui, 32.0, |ui| {
         let e = widgets::number_field_mixed(ui, Id::unique("pos_rot"), Lead::Icon(Icon::Angle, tr("Rotation")), rot, "°", col, 1.0);
-        app.field_of(&ids, "absoluteRotation", e, |n| rot_of(doc, n), |v| json!(v));
+        app.field_of(&ids, "absoluteRotation", e, rot_of, |v| json!(v));
         let items = [
             (Icon::Rotate, tr("Rotate 90° right")),
             (Icon::FlipH, crate::shortcuts::tip(tr("Flip horizontal"), "object.flipH")),
@@ -778,35 +980,194 @@ fn rotation_row(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId], r
     });
 }
 
-/// The horizontal and vertical constraints of children of frames without auto layout.
-fn constraints_row(app: &mut FigApp, ui: &mut Ui, sel: &[NodeId], c: Option<figcraft_doc::Constraints>, col: f32) {
+/// One part of the constraints square: an edge's bar, or a centre line of the inner square.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Pin {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    /// The inner square's horizontal line: centred left to right.
+    HCenter,
+    /// The inner square's vertical line: centred top to bottom.
+    VCenter,
+}
+
+impl Pin {
+    pub(crate) const ALL: [Pin; 6] = [Pin::Left, Pin::Right, Pin::Top, Pin::Bottom, Pin::HCenter, Pin::VCenter];
+
+    /// Its name, translated: the constraint it sets.
+    fn name(self) -> &'static str {
+        match self {
+            Pin::Left => tr("Left"),
+            Pin::Right => tr("Right"),
+            Pin::Top => tr("Top"),
+            Pin::Bottom => tr("Bottom"),
+            Pin::HCenter => tr("Horizontal center"),
+            Pin::VCenter => tr("Vertical center"),
+        }
+    }
+
+    /// Whether constraints `c` light this part: a mixed axis and scale light none of that axis's
+    /// parts (its dropdown says which).
+    pub(crate) fn lit(self, c: SelConstraints) -> bool {
+        use figcraft_doc::{HConstraint as H, VConstraint as V};
+        match self {
+            Pin::Left => matches!(c.horizontal, Some(H::Left | H::LeftRight)),
+            Pin::Right => matches!(c.horizontal, Some(H::Right | H::LeftRight)),
+            Pin::Top => matches!(c.vertical, Some(V::Top | V::TopBottom)),
+            Pin::Bottom => matches!(c.vertical, Some(V::Bottom | V::TopBottom)),
+            Pin::HCenter => c.horizontal == Some(H::Center),
+            Pin::VCenter => c.vertical == Some(V::Center),
+        }
+    }
+
+    /// The constraint a click on this part sets, as `node.set`'s `constraints` takes it. A click
+    /// pins its side; with Shift it adds or takes away that side, keeping the opposite one (both
+    /// sides pinned stretch with the frame). `c` is the selection's constraints.
+    pub(crate) fn click(self, c: SelConstraints, shift: bool) -> Value {
+        use figcraft_doc::{HConstraint as H, VConstraint as V};
+        let (h, v) = (c.horizontal, c.vertical);
+        match self {
+            Pin::Left | Pin::Right => {
+                let (this, other) = if self == Pin::Left { ("left", "right") } else { ("right", "left") };
+                let other_on = matches!((self, h), (Pin::Left, Some(H::Right)) | (Pin::Right, Some(H::Left)));
+                let value = match h {
+                    Some(H::LeftRight) if shift => other,
+                    _ if shift && other_on => "leftRight",
+                    _ => this,
+                };
+                json!({"horizontal": value})
+            }
+            Pin::Top | Pin::Bottom => {
+                let (this, other) = if self == Pin::Top { ("top", "bottom") } else { ("bottom", "top") };
+                let other_on = matches!((self, v), (Pin::Top, Some(V::Bottom)) | (Pin::Bottom, Some(V::Top)));
+                let value = match v {
+                    Some(V::TopBottom) if shift => other,
+                    _ if shift && other_on => "topBottom",
+                    _ => this,
+                };
+                json!({"vertical": value})
+            }
+            Pin::HCenter => json!({"horizontal": "center"}),
+            Pin::VCenter => json!({"vertical": "center"}),
+        }
+    }
+}
+
+/// The side of the constraints square: as tall as its two stacked dropdowns.
+const PIN_SQUARE: f32 = 2.0 * FIELD_H + 8.0;
+
+/// The constraints square: an inner square with a bar from each of its sides to the outer edge
+/// and a centre line each way, lit where the selection is pinned. A click (or Enter on the focused
+/// part) sets that constraint; Shift adds or takes away a side.
+fn pin_square(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], c: SelConstraints) {
+    let t = Tokens::get(ui.ctx());
+    let (outer, _) = ui.allocate_exact_size(vec2(PIN_SQUARE, PIN_SQUARE), Sense::hover());
+    ui.painter().rect_filled(outer, CornerRadius::same(5), t.field);
+    let center = outer.center();
+    let inner = Rect::from_center_size(center, vec2(PIN_SQUARE * 0.36, PIN_SQUARE * 0.36));
+    ui.painter().rect_stroke(inner, CornerRadius::same(2), Stroke::new(1.0, t.icon_secondary), egui::StrokeKind::Inside);
+    let (inset, band) = (4.0, 4.0);
+    for pin in Pin::ALL {
+        // What the part reaches over (its pointer target) and the line drawn in it.
+        let (target, from, to) = match pin {
+            Pin::Left => (
+                Rect::from_x_y_ranges(outer.min.x..=inner.min.x, inner.y_range()),
+                pos2(outer.min.x + inset, center.y),
+                pos2(inner.min.x - inset, center.y),
+            ),
+            Pin::Right => (
+                Rect::from_x_y_ranges(inner.max.x..=outer.max.x, inner.y_range()),
+                pos2(inner.max.x + inset, center.y),
+                pos2(outer.max.x - inset, center.y),
+            ),
+            Pin::Top => (
+                Rect::from_x_y_ranges(inner.x_range(), outer.min.y..=inner.min.y),
+                pos2(center.x, outer.min.y + inset),
+                pos2(center.x, inner.min.y - inset),
+            ),
+            Pin::Bottom => (
+                Rect::from_x_y_ranges(inner.x_range(), inner.max.y..=outer.max.y),
+                pos2(center.x, inner.max.y + inset),
+                pos2(center.x, outer.max.y - inset),
+            ),
+            Pin::HCenter => (
+                Rect::from_x_y_ranges(inner.x_range(), center.y - band..=center.y + band),
+                pos2(inner.min.x + inset, center.y),
+                pos2(inner.max.x - inset, center.y),
+            ),
+            Pin::VCenter => (
+                Rect::from_x_y_ranges(center.x - band..=center.x + band, inner.y_range()),
+                pos2(center.x, inner.min.y + inset),
+                pos2(center.x, inner.max.y - inset),
+            ),
+        };
+        let resp = ui.interact(target, Id::unique(("pin_square", pin)), Sense::click());
+        let on = pin.lit(c);
+        let name = pin.name();
+        a11y::toggle(&resp, name, on);
+        let stroke = if on {
+            Stroke::new(2.0, t.accent)
+        } else if resp.hovered() || resp.has_focus() {
+            Stroke::new(2.0, t.text)
+        } else {
+            Stroke::new(1.0, t.icon_secondary)
+        };
+        ui.painter().line_segment([from, to], stroke);
+        // The part the keyboard is on shows a ring of its own, lit or not, inside the square (the
+        // shared ring round its target would cover its neighbours).
+        if resp.has_focus() && a11y::keyboard(ui.ctx()) {
+            let ring = Rect::from_two_pos(from, to).expand(3.0).intersect(outer.shrink(1.0));
+            ui.painter().rect_stroke(ring, CornerRadius::same(3), Stroke::new(1.5, t.focus), egui::StrokeKind::Outside);
+            a11y::own_focus(&resp);
+        }
+        let resp = resp.on_hover_text(name);
+        if resp.clicked() {
+            let shift = ui.input(|i| i.modifiers.shift);
+            app.set_props(ids, json!({"constraints": pin.click(c, shift)}));
+        }
+    }
+}
+
+/// The horizontal and vertical constraints of children of frames without auto layout: the
+/// constraints square, with the two dropdowns stacked beside it.
+fn constraints_row(app: &mut FigApp, ui: &mut Ui, sel: &[NodeId], c: SelConstraints) {
     let ids = sel.to_vec();
     widgets::sublabels(ui, tr("Constraints"), None);
-    row(ui, 32.0, |ui| {
-        let h = c.map(|c| format!("{:?}", c.horizontal)).unwrap_or_else(|| "Mixed".into());
-        let resp = widgets::dropdown(ui, tr(&pretty(&h)), col, None);
-        menu_popup(&resp).show(|ui| {
-            for (l, v) in
-                [(tr("Left"), "left"), (tr("Right"), "right"), (tr("Left & right"), "leftRight"), (tr("Center"), "center"), (tr("Scale"), "scale")]
-            {
-                if menu_item(ui, l, "") {
-                    app.set_props(&ids, json!({"constraints": {"horizontal": v}}));
-                    ui.close();
-                }
+    block(ui, PIN_SQUARE + 12.0, 6.0, |ui| {
+        pin_square(app, ui, &ids, c);
+        ui.vertical(|ui| constraint_dropdowns(app, ui, &ids, c));
+    });
+}
+
+/// The horizontal and vertical constraint dropdowns, stacked, ending where the panel's fields do.
+fn constraint_dropdowns(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], c: SelConstraints) {
+    let col = (ui.available_width() - 32.0).max(40.0);
+    let h = c.horizontal.map(|h| format!("{h:?}")).unwrap_or_else(|| "Mixed".into());
+    let resp = widgets::dropdown(ui, tr(&pretty(&h)), col, None);
+    menu_popup(&resp).show(|ui| {
+        for (l, v) in
+            [(tr("Left"), "left"), (tr("Right"), "right"), (tr("Left & right"), "leftRight"), (tr("Center"), "center"), (tr("Scale"), "scale")]
+        {
+            if menu_item(ui, l, "") {
+                app.set_props(ids, json!({"constraints": {"horizontal": v}}));
+                ui.close();
             }
-        });
-        let v = c.map(|c| format!("{:?}", c.vertical)).unwrap_or_else(|| "Mixed".into());
-        let resp = widgets::dropdown(ui, tr(&pretty(&v)), col, None);
-        menu_popup(&resp).show(|ui| {
-            for (l, val) in
-                [(tr("Top"), "top"), (tr("Bottom"), "bottom"), (tr("Top & bottom"), "topBottom"), (tr("Center"), "center"), (tr("Scale"), "scale")]
-            {
-                if menu_item(ui, l, "") {
-                    app.set_props(&ids, json!({"constraints": {"vertical": val}}));
-                    ui.close();
-                }
+        }
+    });
+    ui.add_space(8.0);
+    let v = c.vertical.map(|v| format!("{v:?}")).unwrap_or_else(|| "Mixed".into());
+    let resp = widgets::dropdown(ui, tr(&pretty(&v)), col, None);
+    menu_popup(&resp).show(|ui| {
+        for (l, val) in
+            [(tr("Top"), "top"), (tr("Bottom"), "bottom"), (tr("Top & bottom"), "topBottom"), (tr("Center"), "center"), (tr("Scale"), "scale")]
+        {
+            if menu_item(ui, l, "") {
+                app.set_props(ids, json!({"constraints": {"vertical": val}}));
+                ui.close();
             }
-        });
+        }
     });
 }
 

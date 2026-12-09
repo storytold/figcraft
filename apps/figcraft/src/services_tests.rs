@@ -43,6 +43,7 @@ fn start(dir: &std::path::Path) -> FigApp {
 /// Draw two frames (the first only sets the fonts up).
 fn frames(fig: &mut FigApp, ctx: &egui::Context) {
     for _ in 0..2 {
+        fig.before_input(ctx);
         ctx.run_ui(egui::RawInput::default(), |ui| fig.ui(ui)).textures_delta.clear();
     }
 }
@@ -51,7 +52,7 @@ fn frames(fig: &mut FigApp, ctx: &egui::Context) {
 fn plugins_are_kept_when_the_app_is_killed() {
     let dir = root("killed");
     let folder = plugin(&dir);
-    let ctx = egui::Context::default();
+    let ctx = figcraft_ui_egui::framework::headless_context();
     let mut fig = start(&dir);
     assert!(fig.run("plugin.import", json!({"path": folder.to_string_lossy()})).is_some());
     frames(&mut fig, &ctx);
@@ -78,7 +79,7 @@ fn preferences_are_readable_by_their_owner_only() {
         std::fs::write(dir.join(name), "{}").unwrap();
         std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o644)).unwrap();
     }
-    crate::services::write_prefs(&dir, &figcraft_engine::Prefs::default());
+    crate::services::write_prefs(&dir, &figcraft_engine::Prefs::default()).unwrap();
     assert_eq!(mode(&dir.join("state.json")), 0o600);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -115,6 +116,139 @@ fn quitting_keeps_the_preferences_and_ends_the_live_sessions() {
     assert_eq!(*left.lock().unwrap(), [joined["session"].as_u64().unwrap()], "the session was left");
     assert!(!fig.session.live.available(), "nothing is left to send on");
     assert_eq!(start(&dir).session.prefs.user_name, "Ada", "the preferences were kept");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #3029: two app windows open at once each keep the list they read at start. The one that quits
+/// last keeps the other's new recent files, and doesn't bring back one it removed itself.
+#[test]
+fn a_second_window_quitting_keeps_the_first_ones_recent_files() {
+    use crate::services::write_prefs;
+    let dir = root("recents");
+    // A window's session as it starts, without the interface: quitting only writes its preferences.
+    let window = || {
+        let mut s = Session::empty();
+        s.prefs = Desktop::load_from(Some(dir.clone()), Arc::new(Mutex::new(None))).prefs.unwrap_or_default();
+        s
+    };
+    let (old, new) = ("C:/designs/Old.figcraft".to_string(), "C:/designs/New.figcraft".to_string());
+    write_prefs(&dir, &figcraft_engine::Prefs { recent_files: vec![old.clone()], ..Default::default() }).unwrap();
+
+    let (mut a, mut b) = (window(), window());
+    a.execute("file.openRecent", &json!({"remove": old})).unwrap();
+    b.prefs.recent_files.insert(0, new.clone());
+    write_prefs(&dir, &b.prefs).unwrap();
+    write_prefs(&dir, &a.prefs).unwrap();
+    assert_eq!(window().prefs.recent_files, [new], "the other window's file stays; the removed one stays gone");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two app windows: one that still holds the person's earlier consent to agents doesn't bring it
+/// back when it saves after the other took it back, also when that earlier consent was its own
+/// change and it saves again and again; a window that changes it again keeps its own.
+#[test]
+fn a_stale_window_never_restores_agent_consent() {
+    use crate::services::write_prefs;
+    let dir = root("consent");
+    let window = || {
+        let mut s = Session::empty();
+        s.prefs = Desktop::load_from(Some(dir.clone()), Arc::new(Mutex::new(None))).prefs.unwrap_or_default();
+        s
+    };
+    let saved = || window().prefs.connect_agents;
+    // Each change a little later than the one before, as a person's clicks are.
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(5));
+    let (mut first, never_changed) = (window(), window());
+    first.execute("pref.agents", &json!({"connectAgents": true})).unwrap();
+    write_prefs(&dir, &first.prefs).unwrap();
+    pause();
+    let mut other = window();
+    other.execute("pref.agents", &json!({"connectAgents": false})).unwrap();
+    write_prefs(&dir, &other.prefs).unwrap();
+    write_prefs(&dir, &never_changed.prefs).unwrap();
+    assert_eq!(saved(), Some(false), "a window that never changed it doesn't undo the refusal");
+    write_prefs(&dir, &first.prefs).unwrap();
+    write_prefs(&dir, &first.prefs).unwrap();
+    assert_eq!(saved(), Some(false), "nor does one whose own earlier consent was saved before");
+
+    pause();
+    first.execute("pref.agents", &json!({"connectAgents": false})).unwrap();
+    first.execute("pref.agents", &json!({"connectAgents": true})).unwrap();
+    write_prefs(&dir, &first.prefs).unwrap();
+    assert_eq!(saved(), Some(true), "the window's new change is kept");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Windows that save at the same moment (each app process saves on its own) take turns: one that
+/// still holds the earlier consent, saving over and over while the refusal is saved, never writes
+/// over the refusal it didn't read.
+#[test]
+fn saves_at_the_same_time_keep_the_latest_consent() {
+    use crate::services::write_prefs;
+    let dir = root("consent-race");
+    let window = || {
+        let mut s = Session::empty();
+        s.prefs = Desktop::load_from(Some(dir.clone()), Arc::new(Mutex::new(None))).prefs.unwrap_or_default();
+        s
+    };
+    for _ in 0..5 {
+        let mut first = window();
+        first.execute("pref.agents", &json!({"connectAgents": true})).unwrap();
+        write_prefs(&dir, &first.prefs).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let mut other = window();
+        other.execute("pref.agents", &json!({"connectAgents": false})).unwrap();
+        let start = std::sync::Barrier::new(5);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    start.wait();
+                    for _ in 0..40 {
+                        write_prefs(&dir, &first.prefs).unwrap();
+                    }
+                });
+            }
+            start.wait();
+            write_prefs(&dir, &other.prefs).unwrap();
+        });
+        assert_eq!(window().prefs.connect_agents, Some(false), "the refusal stays");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A save that can't take the lock (here a folder stands where the lock file goes) can't know it
+/// read the latest consent, nor that nobody writes while it does: it writes nothing.
+#[test]
+fn a_save_without_the_lock_writes_nothing() {
+    use crate::services::write_prefs;
+    let dir = root("consent-unlocked");
+    let window = || {
+        let mut s = Session::empty();
+        s.prefs = Desktop::load_from(Some(dir.clone()), Arc::new(Mutex::new(None))).prefs.unwrap_or_default();
+        s
+    };
+    std::fs::create_dir_all(dir.join("state.json.lock")).unwrap();
+    let mut granting = window();
+    granting.execute("pref.agents", &json!({"connectAgents": true})).unwrap();
+    granting.prefs.recent_files = vec!["C:/designs/Poster.figcraft".into()];
+    let why = write_prefs(&dir, &granting.prefs).unwrap_err();
+    assert!(why.contains("lock"), "{why}");
+    assert_ne!(window().prefs.connect_agents, Some(true), "no grant without the lock");
+    assert!(window().prefs.recent_files.is_empty(), "nor anything else");
+
+    std::fs::remove_dir(dir.join("state.json.lock")).unwrap();
+    write_prefs(&dir, &granting.prefs).unwrap();
+    assert_eq!(window().prefs.connect_agents, Some(true), "with the lock the grant is saved");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let mut refusing = window();
+    refusing.execute("pref.agents", &json!({"connectAgents": false})).unwrap();
+    std::fs::remove_file(dir.join("state.json.lock")).unwrap();
+    std::fs::create_dir_all(dir.join("state.json.lock")).unwrap();
+    assert!(write_prefs(&dir, &refusing.prefs).is_err());
+    assert_eq!(window().prefs.connect_agents, Some(true), "a refusal isn't written without the lock either");
+    std::fs::remove_dir(dir.join("state.json.lock")).unwrap();
+    write_prefs(&dir, &refusing.prefs).unwrap();
+    assert_eq!(window().prefs.connect_agents, Some(false), "with the lock it is");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

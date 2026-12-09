@@ -1,0 +1,155 @@
+//! Video fills: a clip made here (H.264 in an MP4, AV1 in a WebM) reads as a video, shows its
+//! first frame and plays its frames in order, looping; a WebM that can't be decoded says why.
+
+use std::sync::Arc;
+
+use craft_video::frame::{ColorFamily, Plane, Samples, Subsampling, VideoFrame};
+
+use crate::video::{Clip, Player, poster, rgba, test_clip, test_mkv, test_webm};
+
+const SIDE: u32 = 32;
+
+fn clip(lumas: &[u8]) -> Vec<u8> {
+    test_clip(lumas).unwrap()
+}
+
+/// The grey a frame shows (its first pixel's red).
+fn grey(p: &crate::video::Picture) -> u8 {
+    p.rgba[0]
+}
+
+#[test]
+fn a_clip_reads_as_a_video_of_its_size_and_an_image_does_not() {
+    let bytes = clip(&[40, 200]);
+    assert_eq!(crate::video::size(&bytes), Some((SIDE, SIDE)));
+    let mut doc = figcraft_doc::Document::new("v");
+    let (_, w, h) = crate::add_image(&mut doc, bytes).unwrap();
+    assert_eq!((w, h), (SIDE, SIDE), "a video is placed at its own size");
+    assert!(crate::video::size(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR").is_none());
+    // A HEIF photo starts as a movie does, with no video track.
+    assert!(poster(b"\0\0\0\x18ftypheic\0\0\0\0mif1heic").is_none());
+}
+
+#[test]
+fn the_poster_is_the_first_frame_and_playing_goes_through_the_frames_and_loops() {
+    let bytes = clip(&[30, 220, 120, 70]);
+    let first = poster(&bytes).unwrap();
+    assert_eq!((first.width, first.height), (SIDE, SIDE));
+    let mut p = Player::new(Clip::open(Arc::new(bytes)).unwrap()).unwrap();
+    let at = |p: &mut Player, t: f64| grey(&p.frame_at(t).unwrap());
+    let shown: Vec<u8> = [0.0, 0.12, 0.25, 0.35].iter().map(|t| at(&mut p, *t)).collect();
+    assert!(shown[0].abs_diff(grey(&first)) <= 3, "the poster is the frame at the start: {shown:?}");
+    // In the order they were made: dark, light, mid, darker.
+    assert!(shown[0] < shown[3] && shown[3] < shown[2] && shown[2] < shown[1], "{shown:?}");
+    // Past its end the clip starts again, and going back decodes from the start.
+    assert!(at(&mut p, 0.41).abs_diff(shown[0]) <= 3);
+    assert!(at(&mut p, 0.15).abs_diff(shown[1]) <= 3);
+    let (secs, frame) = p.clip().timing();
+    assert!((secs - 0.4).abs() < 1e-9 && (frame - 0.1).abs() < 1e-9);
+}
+
+#[test]
+fn a_damaged_clip_is_not_a_video() {
+    let mut bytes = clip(&[40, 200]);
+    bytes.truncate(bytes.len() / 3);
+    assert!(poster(&bytes).is_none_or(|p| p.width == SIDE));
+    assert!(Clip::open(Arc::new(b"\0\0\0\x08ftypisom".to_vec())).is_none());
+}
+
+#[test]
+fn an_av1_webm_is_placed_at_its_size_with_its_first_frame() {
+    let bytes = test_webm(&[40, 200]).unwrap();
+    assert!(crate::video::looks_like_movie(&bytes));
+    assert_eq!(crate::video::size(&bytes), Some((SIDE, SIDE)));
+    assert_eq!(crate::video::webm_size(&bytes), Some(Ok((SIDE, SIDE))));
+    let mut doc = figcraft_doc::Document::new("v");
+    let (hash, w, h) = crate::add_image(&mut doc, bytes.clone()).unwrap();
+    assert_eq!((w, h), (SIDE, SIDE), "a WebM is placed at its own size");
+    assert_eq!(doc.images[&hash].bytes().as_deref().map(Vec::as_slice), Some(bytes.as_slice()), "the file is kept as it came");
+    let first = poster(&bytes).unwrap();
+    assert_eq!((first.width, first.height), (SIDE, SIDE));
+    // Luma 40 of the limited range the clip is tagged with is this grey, the second frame's far lighter.
+    let dark = ((40.0 - 16.0) * 255.0 / 219.0_f64).round() as u8;
+    assert!(grey(&first).abs_diff(dark) <= 4, "the poster is the first frame: {}", grey(&first));
+}
+
+#[test]
+fn an_av1_webm_plays_its_frames_in_order_and_loops() {
+    let bytes = test_webm(&[30, 220, 120, 70]).unwrap();
+    let mut p = Player::new(Clip::open(Arc::new(bytes)).unwrap()).unwrap();
+    let at = |p: &mut Player, t: f64| grey(&p.frame_at(t).unwrap());
+    let shown: Vec<u8> = [0.0, 0.12, 0.25, 0.35].iter().map(|t| at(&mut p, *t)).collect();
+    assert!(shown[0] < shown[3] && shown[3] < shown[2] && shown[2] < shown[1], "{shown:?}");
+    assert!(at(&mut p, 0.41).abs_diff(shown[0]) <= 3, "past its end the clip starts again");
+    assert!(at(&mut p, 0.15).abs_diff(shown[1]) <= 3, "going back decodes from the start");
+    // Its blocks carry no durations: each frame lasts until the next, the last one as long.
+    let (secs, frame) = p.clip().timing();
+    assert!((secs - 0.4).abs() < 1e-9 && (frame - 0.1).abs() < 1e-9, "{secs} {frame}");
+}
+
+/// A WebM whose one track is `codec_id` video holding `frames`.
+fn webm_of(codec_id: &str, frames: Vec<Vec<u8>>) -> Vec<u8> {
+    test_mkv(codec_id, Vec::new(), (SIDE, SIDE), frames.into_iter().map(|f| (f, true))).unwrap()
+}
+
+#[test]
+fn a_vp9_webm_is_refused_with_the_decoders_reason() {
+    use craft_video::vp9::{EncoderConfig, Vp9Encoder};
+    let mut enc = Vp9Encoder::new(EncoderConfig { width: SIDE, height: SIDE, ..EncoderConfig::default() });
+    let (y, chroma) = (vec![90u8; (SIDE * SIDE) as usize], vec![128u8; (SIDE * SIDE / 4) as usize]);
+    let frame = enc.encode_yuv420(&y, &chroma, &chroma);
+    assert!(!frame.is_empty());
+    let bytes = webm_of("V_VP9", vec![frame]);
+    assert!(crate::video::looks_like_movie(&bytes), "it is a movie, so the browser says videos need the desktop app");
+    assert!(crate::video::size(&bytes).is_none() && poster(&bytes).is_none());
+    assert!(Clip::open(Arc::new(bytes.clone())).is_none());
+    let mut doc = figcraft_doc::Document::new("v");
+    let err = crate::add_image(&mut doc, bytes).unwrap_err().to_string();
+    assert!(err.contains("WebM") && err.contains("VP9"), "{err}");
+    assert!(doc.images.is_empty());
+}
+
+#[test]
+fn a_vp8_or_damaged_webm_is_refused_with_a_reason() {
+    let vp8 = webm_of("V_VP8", vec![vec![0; 16]]);
+    let reason = crate::video::webm_size(&vp8).unwrap().unwrap_err();
+    assert!(reason.contains("VP8"), "{reason}");
+    let mut cut = test_webm(&[40, 200]).unwrap();
+    cut.truncate(24);
+    assert!(crate::video::webm_size(&cut).is_some_and(|r| r.is_err()));
+    let mut doc = figcraft_doc::Document::new("v");
+    assert!(crate::add_image(&mut doc, cut).is_err());
+    // Not a WebM: nothing to say here.
+    assert!(crate::video::webm_size(&clip(&[40])).is_none());
+}
+
+/// A `side` × `side` frame of `family` whose planes hold `samples` (one per plane), kept in 16
+/// bits as the AV1 decoder keeps them, at `depth` bits, its range `full` or limited.
+fn frame(family: ColorFamily, samples: &[u16], depth: u8, full: bool) -> VideoFrame {
+    let side = 4;
+    let planes = samples.iter().map(|v| Plane::packed(side, side, depth, Samples::U16(vec![*v; 16])).unwrap()).collect();
+    let mut f = VideoFrame::new(side, side, family, Subsampling::S444, planes, None).unwrap();
+    f.color.full_range = full;
+    f
+}
+
+#[test]
+fn gray_and_rgb_frames_show_as_well_as_ycbcr_ones() {
+    // A monochrome AV1 stream decodes to gray frames: luma 40 of the limited range, and the same
+    // grey at 10 bits.
+    let dark = ((40.0 - 16.0) * 255.0 / 219.0_f64).round() as u8;
+    for (luma, depth) in [(40, 8), (160, 10)] {
+        let rgba = rgba(&frame(ColorFamily::Gray, &[luma], depth, false)).expect("a gray frame shows");
+        assert_eq!(rgba.len(), 4 * 4 * 4);
+        assert!(rgba[0].abs_diff(dark) <= 1 && rgba[0] == rgba[1] && rgba[1] == rgba[2] && rgba[3] == 255, "{:?}", &rgba[..4]);
+    }
+    // A 4:4:4 stream with the identity matrix decodes to R, G, B planes: full range as stored,
+    // limited range stretched.
+    let rgba_full = rgba(&frame(ColorFamily::Rgb, &[200, 100, 30], 8, true)).expect("an RGB frame shows");
+    assert_eq!(&rgba_full[..4], &[200, 100, 30, 255]);
+    let rgba_limited = rgba(&frame(ColorFamily::Rgb, &[235, 16, 126], 8, false)).unwrap();
+    assert_eq!(&rgba_limited[..4], &[255, 0, 128, 255]);
+    // A YCbCr frame kept in 16 bits still shows.
+    let ycbcr = rgba(&frame(ColorFamily::YCbCr, &[40, 128, 128], 8, false)).unwrap();
+    assert!(ycbcr[0].abs_diff(dark) <= 1);
+}

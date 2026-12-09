@@ -49,7 +49,7 @@ fn export_vector_region_paints_independently() {
             Region { loops: vec![vec![0, 1, 2, 3]], winding: WindingRule::NonZero, fills: Some(Vec::new()), ..Default::default() },
         ],
     };
-    let id = d.create(p, NodeKind::Vector { network }, "V", 0.0, 0.0, 20.0, 10.0).unwrap();
+    let id = d.create(p, NodeKind::Vector { network: network.into() }, "V", 0.0, 0.0, 20.0, 10.0).unwrap();
     let svg = export_svg(&d, &[id], &SvgOptions::default()).unwrap();
     assert!(svg.contains("#FF0000") && svg.contains("#0000FF"), "{svg}");
     assert_eq!(svg.matches("<path ").count(), 2, "empty region emits no path");
@@ -72,7 +72,7 @@ fn region_gradient_export_keeps_the_original_paint_box() {
     let mut network = VectorNetwork::from_path(&Rect::new(20.0, 10.0, 80.0, 40.0).to_path(0.1));
     network.regions[0].fills = Some(vec![Paint::gradient(Gradient::default_for(GradientKind::Linear, Color::BLACK))]);
     network.regions[0].paint_space = Some(RegionPaintSpace { width: 60.0, height: 30.0, transform: Affine::translate((20.0, 10.0)) });
-    let id = d.create(page, NodeKind::Vector { network }, "V", 0.0, 0.0, 120.0, 100.0).unwrap();
+    let id = d.create(page, NodeKind::Vector { network: network.into() }, "V", 0.0, 0.0, 120.0, 100.0).unwrap();
     let svg = export_svg(&d, &[id], &SvgOptions::default()).unwrap();
     assert!(svg.contains("x1=\"30\" y1=\"0\" x2=\"30\" y2=\"30\""), "{svg}");
 }
@@ -142,7 +142,7 @@ fn two_colour_text() -> (Document, figcraft_doc::NodeId) {
     style.fills = Some(vec![Paint::solid(Color::from_hex("00FF00").unwrap())]);
     text.runs.push(StyleRun { start: 1, end: 2, style });
     text.normalize();
-    let id = d.create(page, NodeKind::Text(text), "Text", 0.0, 0.0, 100.0, 40.0).unwrap();
+    let id = d.create(page, NodeKind::Text(text.into()), "Text", 0.0, 0.0, 100.0, 40.0).unwrap();
     d.get_mut(id).unwrap().fills = vec![Paint::solid(Color::BLACK)];
     (d, id)
 }
@@ -176,7 +176,7 @@ fn title_case_does_not_restart_words_across_fill_runs_in_live_text() {
     style.fills = Some(vec![Paint::solid(Color::from_hex("00FF00").unwrap())]);
     text.runs.push(StyleRun { start: 2, end: 3, style });
     text.normalize();
-    let id = d.create(page, NodeKind::Text(text), "Text", 0.0, 0.0, 200.0, 40.0).unwrap();
+    let id = d.create(page, NodeKind::Text(text.into()), "Text", 0.0, 0.0, 200.0, 40.0).unwrap();
     d.get_mut(id).unwrap().fills = vec![Paint::solid(Color::BLACK)];
     let svg = export_svg(&d, &[id], &SvgOptions { outline_text: false, ..SvgOptions::default() }).unwrap();
     assert!(svg.contains(">He</tspan>") && svg.contains(">l</tspan>") && svg.contains(">lo</tspan>"), "{svg}");
@@ -199,7 +199,7 @@ fn live_text_export_drops_xml_forbidden_control_characters() {
             text.runs.push(StyleRun { start: 5, end: 12, style });
             text.normalize();
         }
-        let id = d.create(page, NodeKind::Text(text), "Text", 0.0, 0.0, 600.0, 40.0).unwrap();
+        let id = d.create(page, NodeKind::Text(text.into()), "Text", 0.0, 0.0, 600.0, 40.0).unwrap();
         d.get_mut(id).unwrap().fills = vec![Paint::solid(Color::BLACK)];
         let svg = export_svg(&d, &[id], &SvgOptions { outline_text: false, ..SvgOptions::default() }).unwrap();
         assert!(!svg.contains('\u{b}') && !svg.contains('\u{1}'), "{svg:?}");
@@ -223,7 +223,7 @@ fn ids_and_font_families_drop_xml_forbidden_control_characters() {
     let mut text = TextData::new(format!("a{junk}b"));
     text.style.font_size = 24.0;
     text.style.font_family = format!("Font{junk}<&\"");
-    let id = d.create(page, NodeKind::Text(text), &format!("Layer{junk}"), 0.0, 0.0, 600.0, 40.0).unwrap();
+    let id = d.create(page, NodeKind::Text(text.into()), &format!("Layer{junk}"), 0.0, 0.0, 600.0, 40.0).unwrap();
     d.get_mut(id).unwrap().fills = vec![Paint::solid(Color::BLACK)];
     let svg = export_svg(&d, &[id], &SvgOptions { outline_text: false, include_ids: true, ..SvgOptions::default() }).unwrap();
     assert!(!svg.contains(forbidden), "{svg:?}");
@@ -267,7 +267,7 @@ fn point_joins_equal_to_the_layer_join_keep_a_plain_stroke() {
         }
         let mut d = Document::new("t");
         let p = d.first_page().unwrap();
-        let v = d.create(p, NodeKind::Vector { network }, "V", 0.0, 0.0, 100.0, 50.0).unwrap();
+        let v = d.create(p, NodeKind::Vector { network: network.into() }, "V", 0.0, 0.0, 100.0, 50.0).unwrap();
         let n = d.get_mut(v).unwrap();
         n.strokes = vec![Paint::solid(Color::from_hex("000000").unwrap())];
         n.stroke.weight = 2.0;
@@ -279,6 +279,28 @@ fn point_joins_equal_to_the_layer_join_keep_a_plain_stroke() {
 }
 
 #[test]
+fn a_brush_stroke_exports_its_points_caps_and_joins() {
+    use figcraft_doc::{Brush, StrokeCap, StrokeJoin, VectorNetwork};
+    use figcraft_geom::kurbo::Point;
+    let svg_with = |styled: bool| {
+        let mut network = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(30.0, 40.0), Point::new(130.0, 40.0)], false);
+        if styled {
+            network.vertices[0].cap = Some(StrokeCap::Round);
+            network.vertices[1].join = Some(StrokeJoin::Round);
+        }
+        let mut d = Document::new("t");
+        let p = d.first_page().unwrap();
+        let v = d.create(p, NodeKind::Vector { network: network.into() }, "V", 0.0, 0.0, 130.0, 40.0).unwrap();
+        let n = d.get_mut(v).unwrap();
+        n.strokes = vec![Paint::solid(Color::from_hex("000000").unwrap())];
+        n.stroke.weight = 10.0;
+        n.stroke.brush = Some(Brush::new("ribbon"));
+        export_svg(&d, &[v], &SvgOptions::default()).unwrap()
+    };
+    assert_ne!(svg_with(true), svg_with(false));
+}
+
+#[test]
 fn unique_id_is_linear_for_repeated_names() {
     let d = Document::new("t");
     let opts = SvgOptions::default();
@@ -287,8 +309,8 @@ fn unique_id_is_linear_for_repeated_names() {
         doc: &d,
         roots: &[],
         page: Affine::IDENTITY,
-        defs: String::new(),
-        body: String::new(),
+        defs: SvgWriter::fragment(),
+        body: SvgWriter::fragment(),
         next: 0,
         opts: &opts,
         mask: None,
@@ -398,7 +420,7 @@ fn a_dash_cap_writes_the_line_cap_of_a_dashed_stroke() {
 fn a_dashed_line_exports_as_the_canvas_draws_it() {
     let line = Segment::line(0, 1);
     let open = VectorNetwork { vertices: vec![Vertex::new(0.0, 0.0), Vertex::new(107.0, 0.0)], segments: vec![line], ..Default::default() };
-    let svg = dashed(NodeKind::Vector { network: open }, vec![10.0, 10.0]);
+    let svg = dashed(NodeKind::Vector { network: open.into() }, vec![10.0, 10.0]);
     assert_eq!(dash_attrs(&svg), [("10.7 10.7".to_string(), Some("5.35".to_string()))], "{svg}");
 }
 
@@ -416,7 +438,7 @@ fn each_subpath_of_a_dashed_vector_exports_its_own_fit() {
         segments: vec![Segment::line(0, 1), Segment::line(2, 3)],
         ..Default::default()
     };
-    let svg = dashed(NodeKind::Vector { network: two }, vec![10.0, 10.0]);
+    let svg = dashed(NodeKind::Vector { network: two.into() }, vec![10.0, 10.0]);
     assert_eq!(dash_attrs(&svg).len(), 2, "{svg}");
 }
 
@@ -453,6 +475,65 @@ fn a_whole_ellipse_drawn_backwards_keeps_its_simple_stroke() {
     }
 }
 
+/// A simplified inside or outside stroke on a rectangle whose large corner reaches past half its
+/// shorter side (#3144) follows the corner the fill draws, shifted by half the weight, rather than
+/// one cut to half the side.
+#[test]
+fn a_simple_stroke_follows_a_corner_past_half_the_side() {
+    // 100 × 40 with top-left 30 draws 30, past the half height of 20. The stroke is drawn centred
+    // on the box grown (outside) or shrunk (inside) by 2, so its corner is 32 or 28; cut to half
+    // the side it was 22 or 18.
+    for (align, d, radius) in [(figcraft_doc::StrokeAlign::Outside, 2.0, 32.0), (figcraft_doc::StrokeAlign::Inside, -2.0, 28.0)] {
+        let mut doc = Document::new("corner");
+        let p = doc.first_page().unwrap();
+        let n = doc.create(p, NodeKind::Rectangle, "R", 0.0, 0.0, 100.0, 40.0).unwrap();
+        let node = doc.get_mut(n).unwrap();
+        node.fills.clear();
+        node.strokes = vec![Paint::solid(Color::from_hex("000000").unwrap())];
+        (node.stroke.weight, node.stroke.align, node.corners.radii) = (4.0, align, [30.0, 0.0, 0.0, 0.0]);
+        let svg = export_svg(&doc, &[n], &SvgOptions { simplify_stroke: true, ..SvgOptions::default() }).unwrap();
+        assert!(svg.contains("stroke-width=\"4\""), "{align:?}: a simple stroke\n{svg}");
+        let path = svg.split("<path").find(|t| t.contains("stroke-width")).unwrap();
+        let data = path.split(" d=\"").nth(1).and_then(|s| s.split('"').next()).unwrap();
+        let bez = BezPath::from_svg(data).unwrap();
+        // The corner's arc passes 45° round, `radius` out from its centre (x0 + radius, y0 + radius).
+        let (x0, y0) = (-d, -d);
+        let (cx, cy) = (x0 + radius, y0 + radius);
+        use figcraft_geom::kurbo::ParamCurveNearest;
+        let mid = figcraft_geom::Point::new(cx - radius * std::f64::consts::FRAC_1_SQRT_2, cy - radius * std::f64::consts::FRAC_1_SQRT_2);
+        let near = bez.segments().map(|s| s.nearest(mid, 1e-6).distance_sq.sqrt()).fold(f64::INFINITY, f64::min);
+        assert!(near < 0.05, "{align:?}: the stroke passes {near} from the {radius} corner's middle\n{data}");
+    }
+}
+
+/// A corner that fills its whole side, beside a sharp one: an inside stroke's middle line, moved
+/// in by half the weight, no longer fits the box moved in, and refitted it would leave the corner.
+/// It exports as the stroke's outline instead, whose band keeps its width round the corner.
+#[test]
+fn an_inside_stroke_on_a_corner_that_fills_its_side_exports_as_an_outline() {
+    let mut doc = Document::new("corner");
+    let p = doc.first_page().unwrap();
+    let n = doc.create(p, NodeKind::Rectangle, "R", 0.0, 0.0, 100.0, 40.0).unwrap();
+    let node = doc.get_mut(n).unwrap();
+    node.fills.clear();
+    node.strokes = vec![Paint::solid(Color::from_hex("000000").unwrap())];
+    (node.stroke.weight, node.stroke.align, node.corners.radii) = (10.0, figcraft_doc::StrokeAlign::Inside, [40.0, 0.0, 0.0, 0.0]);
+    let svg = export_svg(&doc, &[n], &SvgOptions { simplify_stroke: true, ..SvgOptions::default() }).unwrap();
+    assert!(!svg.contains("stroke-width"), "not a simple stroke\n{svg}");
+    let path = svg.split("<path").nth(1).unwrap();
+    let data = path.split(" d=\"").nth(1).and_then(|s| s.split('"').next()).unwrap();
+    let bez = BezPath::from_svg(data).unwrap();
+    let even_odd = path.contains("evenodd");
+    let inside = |x: f64, y: f64| {
+        let w = figcraft_geom::Shape::winding(&bez, figcraft_geom::Point::new(x, y));
+        if even_odd { w % 2 != 0 } else { w != 0 }
+    };
+    // 31.8 from the corner's centre (40, 40): in the band; 20.6 from it: in the hole.
+    assert!(inside(12.0, 25.0), "in the band round the corner\n{data}");
+    assert!(!inside(35.0, 20.0), "in the hole\n{data}");
+    assert!(inside(70.0, 5.0) && !inside(70.0, 15.0), "the top band is the weight\n{data}");
+}
+
 #[test]
 fn review_svg_zero_opacity_skips_unavailable_images_but_visible_nodes_require_them() {
     let mut doc = Document::new("Synthetic transparent SVG resources");
@@ -460,8 +541,7 @@ fn review_svg_zero_opacity_skips_unavailable_images_but_visible_nodes_require_th
     let frame = doc.create(page, NodeKind::Frame, "Frame", 0.0, 0.0, 40.0, 40.0).unwrap();
     let image = doc.create(frame, NodeKind::Rectangle, "Invisible image", 0.0, 0.0, 20.0, 20.0).unwrap();
     let asset = figcraft_assets::AssetRef::of(b"synthetic missing zero-opacity image");
-    doc.images
-        .insert("unavailable".into(), figcraft_doc::ImageData { asset: Some(asset), bytes: std::sync::Arc::new(Vec::new()), width: 1, height: 1 });
+    doc.images.insert("unavailable".into(), figcraft_doc::ImageData::remote(asset, 1, 1));
     doc.get_mut(image).unwrap().fills = vec![Paint::image("unavailable", figcraft_color::ImageScaleMode::Fill)];
     doc.get_mut(image).unwrap().opacity = 0.0;
     let svg = try_export_svg(&doc, &[frame], &SvgOptions::default()).unwrap();
@@ -482,4 +562,131 @@ fn shared_xml_escaping_keeps_markup_controls_and_attribute_whitespace() {
     for c in ['\0', '\u{b}', '\u{fffe}', '\u{ffff}'] {
         assert!(!super::xml_char(c));
     }
+}
+
+#[test]
+fn path_writer_preserves_compact_rounding_and_all_commands() {
+    let mut p = BezPath::new();
+    p.move_to((-0.0, -0.0004));
+    p.line_to((1.2345, -1.2345));
+    p.quad_to((2.0004, 2.0006), (3.0, 4.0));
+    p.curve_to((5.0, 6.0), (7.0, 8.0), (9.0, 10.0));
+    p.close_path();
+    p.move_to((11.0, 12.0));
+    let d = path_d(&p);
+    assert_eq!(d, "M0 0L1.235 -1.235Q2 2.001 3 4C5 6 7 8 9 10ZM11 12");
+    let parsed = BezPath::from_svg(&d).unwrap();
+    assert_eq!(path_d(&parsed), d);
+    assert_eq!(path_d(&BezPath::new()), "");
+}
+
+#[test]
+fn path_writer_preserves_nonfinite_coordinate_policy() {
+    let mut p = BezPath::new();
+    p.move_to((f64::NAN, f64::INFINITY));
+    p.line_to((f64::NEG_INFINITY, -0.000_49));
+    assert_eq!(path_d(&p), "M0 0L0 0");
+}
+
+#[test]
+fn shared_path_writer_matches_legacy_bytes_across_coordinate_boundaries() {
+    use figcraft_geom::kurbo::PathEl::*;
+    use std::fmt::Write as _;
+    // Frozen pre-cutover serializer: byte compatibility, including the legacy finite-overflow
+    // spelling, is separate from changing Fig's coordinate validity policy.
+    fn legacy(p: &BezPath) -> String {
+        let mut s = String::new();
+        for el in p.elements() {
+            match *el {
+                MoveTo(a) => {
+                    let _ = write!(s, "M{} {}", num(a.x), num(a.y));
+                }
+                LineTo(a) => {
+                    let _ = write!(s, "L{} {}", num(a.x), num(a.y));
+                }
+                QuadTo(a, b) => {
+                    let _ = write!(s, "Q{} {} {} {}", num(a.x), num(a.y), num(b.x), num(b.y));
+                }
+                CurveTo(a, b, c) => {
+                    let _ = write!(s, "C{} {} {} {} {} {}", num(a.x), num(a.y), num(b.x), num(b.y), num(c.x), num(c.y));
+                }
+                ClosePath => s.push('Z'),
+            }
+        }
+        s
+    }
+    let values = [
+        0.0,
+        -0.0,
+        0.00049,
+        -0.00049,
+        0.0005,
+        -0.0005,
+        1.2345,
+        -1.2345,
+        1e-30,
+        -1e20,
+        f64::MAX,
+        f64::MIN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+    ];
+    for a in values {
+        for b in values {
+            let mut p = BezPath::new();
+            p.move_to((a, b));
+            p.line_to((b, a));
+            p.quad_to((a, b), (b, a));
+            p.curve_to((b, a), (a, b), (b, a));
+            p.close_path();
+            p.move_to((b, a));
+            assert_eq!(path_d(&p), legacy(&p));
+        }
+    }
+}
+
+/// A text in a family no machine has, with the line breaks a file saved for a box 10% narrower
+/// than the stand-in sets its first line (`tall`: a truncating box 5% shorter than the stand-in
+/// sets its lines, as the file saved it). None on a machine without fonts.
+fn stand_in_text(tall: bool) -> Option<(Document, NodeId, f64)> {
+    use figcraft_doc::{TextAutoResize, TextData};
+    figcraft_text::scan_system_fonts();
+    let mut d = Document::new("t");
+    let page = d.first_page()?;
+    let mut t = TextData::new("Lorem ipsum a");
+    t.style.font_family = "Figcraft Missing Test Family".into();
+    t.style.font_size = 20.0;
+    t.auto_resize = if tall { TextAutoResize::Truncate } else { TextAutoResize::None };
+    let one_line = TextData { characters: "Lorem ipsum".into(), auto_resize: TextAutoResize::WidthAndHeight, ..t.clone() };
+    let w = figcraft_text::layout(&one_line, None, None).width * 0.9;
+    if w <= 0.0 {
+        return None;
+    }
+    t.save_breaks(vec![12], w);
+    let h = figcraft_text::layout(&t, Some(w), None).height * if tall { 0.95 } else { 1.0 };
+    t.save_breaks_in(vec![12], w, h);
+    let id = d.create(page, NodeKind::Text(t.into()), "Text", 0.0, 0.0, w, h).ok()?;
+    d.get_mut(id).ok()?.fills = vec![Paint::solid(Color::BLACK)];
+    Some((d, id, w))
+}
+
+#[test]
+fn live_text_a_stand_in_condensed_keeps_to_its_box() {
+    let Some((d, id, w)) = stand_in_text(false) else { return };
+    let svg = export_svg(&d, &[id], &SvgOptions { outline_text: false, ..SvgOptions::default() }).unwrap();
+    assert!(svg.contains("lengthAdjust=\"spacingAndGlyphs\""), "{svg}");
+    let lengths: Vec<f64> = svg.split("textLength=\"").skip(1).filter_map(|s| s.split('"').next()?.parse().ok()).collect();
+    // The first line's text ends in the space it wrapped after, which hangs past the box on any
+    // line (under half an em at 20 px); its visible text ends at the box.
+    assert!(!lengths.is_empty() && lengths.iter().all(|l| *l <= w + 10.0), "{lengths:?} in a box {w} wide");
+    // Unhinted, the stand-in sets "Lorem ipsum" alone 10% wider than the box.
+    assert!(lengths[0] < w / 0.9, "{lengths:?}: condensed");
+}
+
+#[test]
+fn live_text_drawn_closer_together_is_outlined() {
+    let Some((d, id, _)) = stand_in_text(true) else { return };
+    let svg = export_svg(&d, &[id], &SvgOptions { outline_text: false, ..SvgOptions::default() }).unwrap();
+    assert!(!svg.contains("<tspan") && svg.contains("<path "), "{svg}");
 }

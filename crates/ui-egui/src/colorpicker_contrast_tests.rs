@@ -1,0 +1,233 @@
+//! The colour picker's contrast section (#2779), drawn headless: the ratio of the edited fill
+//! against what is behind its layer, a pass or fail mark for AA or AAA, nothing made up when there
+//! is no single colour behind, and, open, the level's choice and the lines on the colour area.
+//! Also the picker's Libraries tab and the dropdown over its swatches.
+
+use egui::accesskit::Node;
+use egui::{Pos2, Rect, Shape, pos2};
+use figcraft_doc::NodeId;
+use figcraft_engine::Session;
+use serde_json::json;
+
+use crate::colorpicker::PickerTarget;
+use crate::layers_drag_tests::Ui;
+
+fn id(v: serde_json::Value) -> NodeId {
+    NodeId(v["id"].as_u64().unwrap())
+}
+
+/// Grey (#777) text in a white frame, or one filled with `frame_fills`, selected, with the
+/// picker open on `target` (the text's fill when `None`).
+fn picker_on_grey_text(frame_fills: Option<serde_json::Value>, target: Option<fn(NodeId) -> PickerTarget>) -> Ui {
+    let mut s = Session::new();
+    let f =
+        id(s.execute("node.create", &json!({"type": "frame", "x": 0, "y": 0, "width": 300, "height": 200, "props": {"fill": "#FFFFFF"}})).unwrap());
+    if let Some(fills) = frame_fills {
+        s.execute("node.set", &json!({"id": f, "fills": fills})).unwrap();
+    }
+    let t = id(s
+        .execute(
+            "text.create",
+            &json!({"text": "Grey", "x": 20, "y": 20, "parent": f, "props": {"fontSize": 16, "fill": "#777777", "stroke": "#000000"}}),
+        )
+        .unwrap());
+    s.execute("select.set", &json!({"ids": [t]})).unwrap();
+    let mut u = Ui::new(s);
+    u.app.ui.picker = Some(target.map_or(PickerTarget::Paint { fills: true, index: 0, ids: vec![t] }, |f| f(t)));
+    u
+}
+
+fn nodes(u: &mut Ui) -> Vec<Node> {
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes.into_iter().map(|(_, n)| n).collect()
+}
+
+/// The contrast the section reports ("Contrast 4.4:1, fails AA"), not its "Contrast" header.
+fn contrast_names(u: &mut Ui) -> Vec<String> {
+    nodes(u).iter().filter_map(|n| n.label().filter(|l| l.starts_with("Contrast ") || l.starts_with("Contrast:")).map(str::to_string)).collect()
+}
+
+fn center_of(n: &Node) -> Pos2 {
+    let b = n.bounds().unwrap();
+    pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
+}
+
+/// Click the accessible control named `label`, or the dropdown showing it.
+fn click(u: &mut Ui, label: &str) {
+    let all = nodes(u);
+    let found = all.iter().find(|n| n.label() == Some(label) || n.value() == Some(label));
+    let at = center_of(found.unwrap_or_else(|| panic!("no control named {label}")));
+    u.button(at, true);
+    u.button(at, false);
+    u.frame(vec![]);
+}
+
+/// Lines drawn over the colour area: the 1.5 pt paths inside the saturation/brightness square
+/// (once the picker has settled: a taller picker is lifted to fit the screen).
+fn lines_on_the_area(u: &mut Ui) -> usize {
+    u.frame(vec![]);
+    u.frame(vec![]);
+    let square: Rect = u.ctx.read_response(egui::Id::unique("cp_sv")).expect("the saturation/brightness square").rect;
+    u.frame_output(vec![])
+        .shapes
+        .iter()
+        .filter(|c| match &c.shape {
+            Shape::Path(p) => p.points.len() > 2 && p.stroke.width == 1.5 && p.points.iter().all(|q| square.expand(1.0).contains(*q)),
+            _ => false,
+        })
+        .count()
+}
+
+#[test]
+fn grey_text_fails_aa_and_the_level_switches_to_aaa() {
+    let mut u = picker_on_grey_text(None, None);
+    assert_eq!(contrast_names(&mut u), ["Contrast 4.4:1, fails AA"], "#777 on white is just short of 4.5:1");
+    assert!(!nodes(&mut u).iter().any(|n| n.label() == Some("AAA")), "closed, the section has no level choice");
+    click(&mut u, "Contrast");
+    assert!(u.app.session.prefs.contrast_open, "opening the section is kept in the preferences");
+    click(&mut u, "AAA");
+    assert_eq!(contrast_names(&mut u), ["Contrast 4.4:1, fails AAA"]);
+    assert!(u.app.session.prefs.contrast_aaa, "the level is kept in the preferences");
+}
+
+#[test]
+fn an_open_section_draws_where_colours_pass_on_the_colour_area() {
+    let mut u = picker_on_grey_text(None, None);
+    nodes(&mut u);
+    assert_eq!(lines_on_the_area(&mut u), 0, "closed, the area has no lines");
+    click(&mut u, "Contrast");
+    assert!(lines_on_the_area(&mut u) > 0, "open, a line parts the darker colours that pass on white");
+    click(&mut u, "Contrast");
+    assert_eq!(lines_on_the_area(&mut u), 0, "closing it takes the lines away");
+}
+
+#[test]
+fn no_ratio_over_a_gradient_and_no_row_for_a_stroke() {
+    let gradient = json!([{"type": "linearGradient", "stops": ["#ff0000", "#0000ff"]}]);
+    let mut u = picker_on_grey_text(Some(gradient), None);
+    assert_eq!(contrast_names(&mut u), ["Contrast: no solid color behind"], "a gradient behind has no single ratio");
+    u.app.session.prefs.contrast_open = true;
+    nodes(&mut u);
+    assert_eq!(lines_on_the_area(&mut u), 0, "nor any line");
+    let mut u = picker_on_grey_text(None, Some(|t| PickerTarget::Paint { fills: false, index: 0, ids: vec![t] }));
+    assert!(contrast_names(&mut u).is_empty(), "a stroke's picker has no contrast row");
+}
+
+#[test]
+fn libraries_opens_the_style_browser_in_the_pickers_place() {
+    let mut u = picker_on_grey_text(None, Some(|t| PickerTarget::Paint { fills: false, index: 0, ids: vec![t] }));
+    click(&mut u, "Libraries");
+    assert!(u.app.ui.picker.is_none(), "the colour picker gives way");
+    let styles = u.app.ui.style_picker.as_ref().expect("the style browser opens");
+    assert_eq!(styles.slot(), crate::style_picker::StyleSlot::Stroke, "for the paints the picker edited");
+    // A page background takes no style: no Libraries.
+    let mut u = picker_on_grey_text(None, Some(|_| PickerTarget::PageBackground));
+    assert!(!nodes(&mut u).iter().any(|n| n.label() == Some("Libraries")));
+}
+
+// A colour variable picked in Libraries goes on the paint the colour picker edited, not the first.
+#[test]
+fn a_variable_from_libraries_binds_the_paint_the_picker_edited() {
+    let mut s = Session::new();
+    let r = id(s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap());
+    s.execute("node.set", &json!({"id": r, "fills": ["#FF0000", "#0000FF"]})).unwrap();
+    s.execute("variable.createCollection", &json!({"name": "Theme"})).unwrap();
+    s.execute("variable.create", &json!({"collection": "Theme", "name": "accent", "type": "color", "value": "#F24822"})).unwrap();
+    s.execute("select.set", &json!({"ids": [r]})).unwrap();
+    let mut u = Ui::new(s);
+    u.app.ui.style_grid = false;
+    u.app.ui.picker = Some(PickerTarget::Paint { fills: true, index: 1, ids: vec![r] });
+    click(&mut u, "Libraries");
+    nodes(&mut u);
+    click(&mut u, "accent");
+    let doc = u.app.session.doc().unwrap();
+    let n = doc.node(r).unwrap();
+    let bound = |paint| figcraft_engine::cmd::lists::paint_binding_key(n, true, paint).and_then(|k| n.bound.get(k));
+    assert!(bound(1).is_some(), "the second fill, the one edited, is bound: {:?}", n.bound);
+    assert!(bound(0).is_none(), "the first fill is left alone: {:?}", n.bound);
+}
+
+// A text whose characters all share fills of their own: the picker edits those, so a variable
+// picked in Libraries binds the paint the characters show, not one the layer doesn't have.
+#[test]
+fn a_variable_from_libraries_binds_a_texts_character_fill() {
+    use figcraft_engine::cmd::lists::{character_fills, paint_binding_key};
+    let mut s = Session::new();
+    let t = id(s.execute("text.create", &json!({"text": "Grey", "x": 20, "y": 20, "props": {"fill": "#777777"}})).unwrap());
+    s.execute("text.style", &json!({"id": t, "start": 0, "end": 4, "textFills": ["#FF0000", "#0000FF"]})).unwrap();
+    s.execute("variable.createCollection", &json!({"name": "Theme"})).unwrap();
+    s.execute("variable.create", &json!({"collection": "Theme", "name": "accent", "type": "color", "value": "#F24822"})).unwrap();
+    s.execute("select.set", &json!({"ids": [t]})).unwrap();
+    let mut u = Ui::new(s);
+    u.app.ui.style_grid = false;
+    u.app.ui.picker = Some(PickerTarget::Paint { fills: true, index: 1, ids: vec![t] });
+    click(&mut u, "Libraries");
+    nodes(&mut u);
+    click(&mut u, "accent");
+    let doc = u.app.session.doc().unwrap();
+    let n = doc.node(t).unwrap();
+    assert_eq!(character_fills(n).as_ref(), Some(&n.fills), "the characters show the layer's fills, the bound ones");
+    assert_eq!(n.fills.len(), 2, "the two paints the characters showed: {:?}", n.fills);
+    assert!(paint_binding_key(n, true, 1).and_then(|k| n.bound.get(k)).is_some(), "the second paint is bound: {:?}", n.bound);
+    assert!(paint_binding_key(n, true, 0).is_none(), "the first is left alone: {:?}", n.bound);
+}
+
+// The same text: a colour style picked in Libraries is what its characters show.
+#[test]
+fn a_colour_style_from_libraries_shows_on_a_texts_characters() {
+    use figcraft_engine::cmd::lists::character_fills;
+    let mut s = Session::new();
+    let t = id(s.execute("text.create", &json!({"text": "Grey", "x": 20, "y": 20, "props": {"fill": "#777777"}})).unwrap());
+    s.execute("text.style", &json!({"id": t, "start": 0, "end": 4, "textFills": ["#FF0000", "#0000FF"]})).unwrap();
+    s.execute("style.create", &json!({"type": "paint", "name": "Brand", "value": [{"type": "solid", "color": "#00FF00"}]})).unwrap();
+    s.execute("select.set", &json!({"ids": [t]})).unwrap();
+    let mut u = Ui::new(s);
+    u.app.ui.style_grid = false;
+    u.app.ui.picker = Some(PickerTarget::Paint { fills: true, index: 1, ids: vec![t] });
+    click(&mut u, "Libraries");
+    nodes(&mut u);
+    click(&mut u, "Brand");
+    let doc = u.app.session.doc().unwrap();
+    let n = doc.node(t).unwrap();
+    let green = figcraft_color::Color::from_hex("#00FF00").unwrap();
+    let shown = character_fills(n).unwrap_or_default();
+    assert!(n.styles.fill.is_some(), "the layer links to the style");
+    assert_eq!(shown.len(), 1, "the characters show the style's one paint: {shown:?}");
+    assert_eq!(shown.first().and_then(|p| p.solid_color()).map(|c| c.to_rgba8()), Some(green.to_rgba8()));
+}
+
+/// Swatches drawn in the picker: 14 pt squares with a 1 pt outline.
+fn swatches(u: &mut Ui) -> usize {
+    let picker = u.ctx.memory(|m| m.area_rect(crate::colorpicker::window_id())).expect("the picker is open");
+    u.frame_output(vec![])
+        .shapes
+        .iter()
+        .filter(|c| match &c.shape {
+            Shape::Rect(r) => {
+                r.stroke.width == 1.0 && (r.rect.width() - 14.0).abs() < 0.01 && (r.rect.height() - 14.0).abs() < 0.01 && picker.contains_rect(r.rect)
+            }
+            _ => false,
+        })
+        .count()
+}
+
+#[test]
+fn the_dropdown_shows_the_pages_colours_or_the_recent_ones() {
+    let mut u = picker_on_grey_text(None, None);
+    let recent = ["#FF0000", "#00FF00", "#0000FF", "#FFFF00", "#00FFFF", "#FF00FF", "#123456"];
+    for hex in recent {
+        u.app.session.recent_colors.push(figcraft_color::Color::from_hex(hex).unwrap());
+    }
+    nodes(&mut u);
+    let page = swatches(&mut u);
+    assert!(page > 0 && page < recent.len(), "the page's few colours show first: {page}");
+    click(&mut u, "On this page");
+    click(&mut u, "Recent colors");
+    nodes(&mut u);
+    assert_eq!(swatches(&mut u), recent.len(), "then only the recent ones");
+    // Without recent colours the dropdown falls back to the page's.
+    u.app.session.recent_colors.clear();
+    nodes(&mut u);
+    assert_eq!(swatches(&mut u), page);
+}

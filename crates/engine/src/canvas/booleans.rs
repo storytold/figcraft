@@ -16,13 +16,18 @@
 //!   operation with operands selected sets theirs; with one boolean group selected it sets the
 //!   group's (and every operand follows it again); otherwise the selection is wrapped in a new
 //!   boolean group ([`apply`]).
+//! - **One layer cutting many.** Subtract or Intersect each with the top layer gives every other
+//!   selected layer (each layer of a plain group) a boolean group of its own with the topmost one
+//!   (a copy of it for all but one), in that layer's place and painted like it ([`apply_each`]).
 
-use figcraft_doc::{BoolOp, Document, Node, NodeId, NodeKind};
-use figcraft_geom::BezPath;
+use figcraft_doc::{BoolOp, Constraints, Document, HConstraint, Node, NodeId, NodeKind, VConstraint};
+use figcraft_geom::{Affine, BezPath};
 use serde_json::{Value, json};
 
-use crate::params::req_targets;
-use crate::{Result, Session};
+use crate::cmd::edit::{roots, z_sorted};
+use crate::cmd::structure::{take_look, wrap_boolean};
+use crate::params::{id_of, req_targets};
+use crate::{Result, Session, bad};
 
 /// Whether `id` is a boolean group.
 pub fn is_group(doc: &Document, id: NodeId) -> bool {
@@ -124,7 +129,7 @@ pub(crate) fn apply(s: &mut Session, cmd: &str, p: &Value, op: BoolOp) -> Result
         }
         return Ok(json!({"ids": ids, "operation": op}));
     }
-    let out = crate::cmd::structure::wrap_boolean(s, p, cmd, op)?;
+    let out = wrap_boolean(s, p, cmd, op)?;
     // Operands of a new group follow its operation.
     if let Some(g) = crate::params::id_of(&out["id"]) {
         let doc = s.doc_mut()?;
@@ -136,6 +141,109 @@ pub(crate) fn apply(s: &mut Session, cmd: &str, p: &Value, op: BoolOp) -> Result
     }
     Ok(out)
 }
+
+/// `bool.subtractEach` / `bool.intersectEach`: the topmost of the layers cuts each of the others
+/// in a new boolean group of its own, which takes that layer's place (its parent and stacking
+/// order, its mask role and its auto layout sizing and constraints) and paints like it (fills,
+/// strokes, effects, opacity and blend). A plain group is cut layer by layer, so its layers keep
+/// their own colours. The layer right beneath the cutter is cut by the cutter itself, every other
+/// one by a copy. In an auto layout frame the group is the layer's size ([`frame_cutter`]). The new
+/// groups end up selected.
+pub(crate) fn apply_each(s: &mut Session, cmd: &str, p: &Value, op: BoolOp) -> Result<Value> {
+    let ids = req_targets(cmd, s, p)?;
+    let doc = s.doc()?;
+    let mut roots = z_sorted(doc, &roots(doc, &ids));
+    let Some(cutter) = roots.pop().filter(|_| !roots.is_empty()) else {
+        return Err(bad(cmd, "select the layers to cut and, on top of them, the layer that cuts them"));
+    };
+    let mut items = Vec::new();
+    for r in roots {
+        layers_to_cut(doc, r, &mut items);
+    }
+    let last = items.len().saturating_sub(1);
+    let mut groups = Vec::with_capacity(items.len());
+    for (k, item) in items.into_iter().enumerate() {
+        let doc = s.doc_mut()?;
+        let tool = if k == last {
+            cutter
+        } else {
+            let parent = doc.get(cutter)?.parent.ok_or_else(|| bad(cmd, "a page can't cut layers"))?;
+            let under = doc.index_in_parent(cutter);
+            doc.duplicate_into(cutter, parent, under)?
+        };
+        // The cutter goes right above its layer, so the group takes that layer's place in its own
+        // frame or group and keeps it above any unselected layers in between.
+        let parent = doc.get(item)?.parent.ok_or_else(|| bad(cmd, "a page can't be cut"))?;
+        let laid_out = doc.get(parent)?.layout.is_some();
+        let above = doc.index_in_parent(item).map(|i| i + 1);
+        doc.reparent(tool, parent, above)?;
+        let made = wrap_boolean(s, &json!({"ids": [item, tool]}), cmd, op)?;
+        let g = id_of(&made["id"]).ok_or_else(|| bad(cmd, "no boolean group was made"))?;
+        let doc = s.doc_mut()?;
+        if laid_out {
+            frame_cutter(doc, g, item, tool)?;
+        }
+        let look = doc.get(item)?.clone();
+        let n = doc.get_mut(g)?;
+        take_look(n, &look);
+        // The result is drawn from the group, never its operands: it takes the layer's opacity. In
+        // an outer boolean group it also combines the way the layer did.
+        (n.opacity, n.blend, n.bool_op) = (look.opacity, look.blend, look.bool_op);
+        // It also stands in for the layer among its siblings: as their mask and in the layout.
+        (n.is_mask, n.mask_type, n.constraints, n.child_layout) = (look.is_mask, look.mask_type, look.constraints, look.child_layout);
+        for c in [item, tool] {
+            let c = doc.get_mut(c)?;
+            (c.bool_op, c.is_mask) = (None, false);
+        }
+        groups.push(g);
+    }
+    if groups.is_empty() {
+        return Err(bad(cmd, "the selected groups below the top layer hold no layers to cut"));
+    }
+    s.set_selection(groups.clone());
+    Ok(json!({"ids": groups, "operation": op}))
+}
+
+/// The layers `id` stands for when it is cut, bottom first: a plain group's own visible layers (it
+/// has no look of its own to give a boolean group; a hidden one stays hidden), anything else itself.
+fn layers_to_cut(doc: &Document, id: NodeId, out: &mut Vec<NodeId>) {
+    match doc.node(id) {
+        Some(n) if matches!(n.kind, NodeKind::Group) => {
+            n.children.iter().filter(|c| doc.node(**c).is_some_and(|c| c.visible)).for_each(|c| layers_to_cut(doc, *c, out))
+        }
+        Some(_) => out.push(id),
+        None => {}
+    }
+}
+
+/// A boolean group's box covers the boxes of its operands, and an auto layout frame places, sizes
+/// and pins the group by that box: in the flow, with fill sizing, or absolutely by its constraints.
+/// So that the group is the size `item` was, whatever the size of the cutter `tool`, a cutter that
+/// reaches past `item` goes, as it is, into a frame of `item`'s box with nothing painted of its
+/// own. A frame's box is its own, not its layers', while as an operand it cuts with all of its
+/// layers: the result is the same, and the cutter stays the layer it was, to move or resize in the
+/// group. It scales with the frame, as it would in a group, so a resize of the group by the layout
+/// scales the cut with the layer.
+fn frame_cutter(doc: &mut Document, g: NodeId, item: NodeId, tool: NodeId) -> Result<()> {
+    let box_of = |doc: &Document, id: NodeId| doc.node(id).map(|n| figcraft_geom::transform_rect_bbox(n.transform, n.local_rect()));
+    let (Some(item_box), Some(tool_box)) = (box_of(doc, item), box_of(doc, tool)) else { return Ok(()) };
+    if item_box.union(tool_box) == item_box {
+        return Ok(());
+    }
+    let index = doc.index_in_parent(tool);
+    let fid = doc.alloc_id();
+    let mut frame = Node::new(fid, NodeKind::Frame, CUT_AREA, item_box.width(), item_box.height());
+    frame.transform = Affine::translate((item_box.x0, item_box.y0));
+    (frame.fills, frame.strokes, frame.clip) = (Vec::new(), Vec::new(), false);
+    doc.insert(frame, g, index)?;
+    doc.reparent(tool, fid, None)?;
+    doc.get_mut(tool)?.constraints = Constraints { horizontal: HConstraint::Scale, vertical: VConstraint::Scale };
+    doc.fit_to_children(g)?;
+    Ok(())
+}
+
+/// The name of the frame that holds a cutter to its layer's box ([`frame_cutter`]).
+const CUT_AREA: &str = "Cut area";
 
 /// A boolean group's default name follows its operation; other names stay.
 fn renamed(name: &str, op: BoolOp) -> String {

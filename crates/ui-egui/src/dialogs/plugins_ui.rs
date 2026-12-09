@@ -1,12 +1,12 @@
 //! Plugins in the UI: the installed plugins in the Plugins menu (widgets in Plugins ▸ Widgets), the
 //! parameters form a command with parameters asks for before it runs, the panels running plugins
-//! show, and the Manage plugins window (installed plugins, and a server's plugin directory to
-//! browse, install from and update from). Everything runs through the engine's `plugin.*`,
-//! `plugin.directory.*` and `widget.*` commands.
+//! show, and the Manage plugins window (installed plugins with the updates found for them, and a
+//! server's plugin directory to browse, install from and update from). Everything runs through the
+//! engine's `plugin.*`, `plugin.directory.*` and `widget.*` commands.
 
 use egui::{Align2, Context, Id, RichText, Ui};
-use figcraft_engine::plugin_directory::{PluginEntry, installed_version, newer_version};
-use figcraft_engine::plugins::{Access, InstalledPlugin, Param, ParamKind};
+use figcraft_engine::plugin_directory::{PluginEntry, installed_version, newer_version, pending_updates, team_libraries_change};
+use figcraft_engine::plugins::{Access, InstalledPlugin, OpenPanel, Param, ParamKind, Placement};
 use serde_json::{Map, Value, json};
 
 use crate::FigApp;
@@ -14,6 +14,7 @@ use crate::colorpicker::PickerTarget;
 use crate::dialogs::{floating, tab_strip, window};
 use crate::i18n::{tr, trf};
 use crate::theme::{Tokens, regular, semibold};
+use crate::widgets::plugin_tile::{TILE, plugin_tile};
 use crate::widgets::{self, FieldEdit, Lead};
 
 /// The parameters form of a plugin command, with the values entered so far.
@@ -43,8 +44,9 @@ impl PluginsTab {
     }
 }
 
-/// The Manage plugins window's state: its tab, the Browse tab's fields and the plugin waiting for
-/// the user to confirm its install (by id).
+/// The Manage plugins window's state: its tab, the Browse tab's fields, the plugin waiting for the
+/// user to confirm its install (by id) and the imported one that asks for network access or team
+/// libraries.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PluginsWindow {
     pub tab: PluginsTab,
@@ -52,6 +54,17 @@ pub struct PluginsWindow {
     pub server: Option<String>,
     pub query: String,
     pub confirm: Option<String>,
+    /// The confirmation is for an update the background check found (in the directory the plugin
+    /// came from), not for the directory listed in Browse.
+    pub confirm_update: bool,
+    /// The installed plugin whose update is downloading (removing it cancels the download).
+    pub updating: Option<String>,
+    /// When (monotonic [`FrameClock`](crate::FrameClock), seconds) the directories installed plugins
+    /// came from are next checked for newer versions (`None`: at the next chance).
+    pub next_update_check: Option<f64>,
+    /// A manifest picked to import whose network access the user hasn't approved yet (checked, not
+    /// installed).
+    pub import: Option<InstalledPlugin>,
 }
 
 /// Width of the plugin windows' fields.
@@ -157,13 +170,88 @@ fn run(app: &mut FigApp, cmd: &str, params: Value) {
     }
 }
 
-/// Plugins ▸ Development ▸ Import plugin from manifest…: pick a `figcraft-plugin.json`.
+/// Plugins ▸ Development ▸ Import plugin from manifest…: pick a `figcraft-plugin.json`. One that
+/// asks for network access or team libraries is checked first and waits for the user's approval.
 pub fn import_dialog(app: &mut FigApp) {
-    app.pick_open(tr("Import plugin from manifest"), &["json"], |app, p| {
-        if let Some(v) = app.run("plugin.import", json!({"path": p.to_string_lossy()})) {
-            app.toast(trf("Imported {name}", &[("name", &v["name"].as_str().unwrap_or(tr("the plugin")))]));
+    app.pick_open(tr("Import plugin from manifest"), &["json"], |app, p| picked(app, p.to_string_lossy().into_owned()));
+}
+
+/// The manifest at `path` was picked: import it, or ask first when it reads the web.
+pub(crate) fn picked(app: &mut FigApp, path: String) {
+    let Some(v) = app.run("plugin.import", json!({"path": path, "check": true})) else { return };
+    match serde_json::from_value::<figcraft_engine::plugins::Manifest>(v) {
+        Ok(manifest) if manifest.permissions.needs_approval() => {
+            app.ui.plugins_manage.import = Some(InstalledPlugin { manifest, path: Some(path), source: None });
         }
+        _ => import(app, &path, Value::Bool(false)),
+    }
+}
+
+/// Import the plugin whose manifest is at `path`; `confirm` is the access the user approved (the
+/// engine refuses a manifest that now asks for other access).
+fn import(app: &mut FigApp, path: &str, confirm: Value) {
+    if let Some(v) = app.run("plugin.import", json!({"path": path, "confirm": confirm})) {
+        app.toast(trf("Imported {name}", &[("name", &v["name"].as_str().unwrap_or(tr("the plugin")))]));
+    }
+}
+
+/// The approval an imported plugin that asks for network access or team libraries needs: the hosts
+/// it may read from, the team libraries it may enable and its other permissions, then Import or
+/// Cancel.
+fn import_confirm_window(app: &mut FigApp, ctx: &Context) {
+    let Some(p) = app.ui.plugins_manage.import.clone() else { return };
+    let Some(approval) = figcraft_engine::plugins::approval(&p.manifest) else { return };
+    let perms = &p.manifest.permissions;
+    let t = Tokens::get(ctx);
+    let (mut open, mut import_it, mut cancel) = (true, false, false);
+    window(tr("Import plugin"), ctx).id(Id::unique("plugin_import_confirm")).open(&mut open).show(ctx, |ui| {
+        ui.set_width(340.0);
+        ui.label(RichText::new(&p.manifest.name).font(semibold(13.0)).color(t.text));
+        widgets::label(ui, &summary(&p), t.text_secondary);
+        let item = |ui: &mut Ui, text: String| {
+            ui.add(egui::Label::new(RichText::new(format!("•  {text}")).font(regular(11.0)).color(t.text)).wrap());
+        };
+        if let Some(net) = &perms.network {
+            ui.add_space(10.0);
+            ui.label(RichText::new(tr("It asks permission to read from the web:")).font(semibold(11.0)).color(t.text));
+            for host in &net.allowed_domains {
+                item(ui, format!("https://{host}"));
+            }
+            ui.add_space(8.0);
+            widgets::label(
+                ui,
+                &trf(
+                    "FigCraft makes each request for it ({methods}), without your cookies or sign-ins, and follows no redirects. What it reads can reach your document. Import only plugins you trust.",
+                    &[("methods", &net.methods.join(", "))],
+                ),
+                t.text_secondary,
+            );
+        }
+        if !perms.team_libraries.is_empty() {
+            ui.add_space(10.0);
+            ui.label(RichText::new(tr("It asks permission to enable team libraries from:")).font(semibold(11.0)).color(t.text));
+            for link in &perms.team_libraries {
+                item(ui, figcraft_engine::library_server::shown_path(link));
+            }
+            ui.add_space(8.0);
+            widgets::label(
+                ui,
+                tr("A server address alone lets it enable any library on that server. FigCraft connects to the server for it, and the library's components, styles and variables can reach your document. Import only plugins you trust."),
+                t.text_secondary,
+            );
+        }
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            import_it = widgets::button(ui, tr("Import"), true, true).clicked();
+            cancel = widgets::button(ui, tr("Cancel"), false, true).clicked();
+        });
     });
+    if !open || cancel || import_it {
+        app.ui.plugins_manage.import = None;
+    }
+    if import_it && let Some(path) = &p.path {
+        import(app, path, approval);
+    }
 }
 
 /// The installed plugins at the top of the Plugins menu: a plugin with one command is an item, one
@@ -222,20 +310,46 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     if app.ui.plugin_form.is_some() {
         form_window(app, ctx);
     }
-    if !app.session.plugins.panels.is_empty() {
+    if app.ui.plugins_manage.import.is_some() {
+        import_confirm_window(app, ctx);
+    }
+    show_docked_tab(app);
+    if app.session.plugins.panels.iter().any(|p| !is_docked(p)) {
         panel_windows(app, ctx);
     }
 }
 
-/// The panels running plugins show, at first beside the properties panel and each other (they
-/// can be moved): a pressed button or a changed value calls its plugin
-/// back (`plugin.event`); closing one ends its plugin's session.
+fn is_docked(p: &OpenPanel) -> bool {
+    p.panel.placement == Placement::Sidebar
+}
+
+/// Some plugin's panel is docked in the sidebar: the rail shows the Plugins tab.
+pub fn any_docked(app: &FigApp) -> bool {
+    app.session.plugins.panels.iter().any(is_docked)
+}
+
+/// A panel newly docked in the sidebar shows its tab; the tab gives way to File once none is.
+fn show_docked_tab(app: &mut FigApp) {
+    let docked: Vec<String> = app.session.plugins.panels.iter().filter(|p| is_docked(p)).map(|p| p.manifest.id.clone()).collect();
+    if docked.iter().any(|id| !app.ui.docked_plugins.contains(id)) {
+        app.ui.left_tab = crate::LeftTab::Plugins;
+        app.ui.versions = Default::default();
+        app.ui.open_left_panel();
+    } else if docked.is_empty() && app.ui.left_tab == crate::LeftTab::Plugins {
+        app.ui.left_tab = crate::LeftTab::File;
+    }
+    app.ui.docked_plugins = docked;
+}
+
+/// The panels running plugins show as windows, at first beside the properties panel and each
+/// other (they can be moved): a pressed button or a changed value calls its plugin back
+/// (`plugin.event`); closing one ends its plugin's session.
 fn panel_windows(app: &mut FigApp, ctx: &Context) {
     let t = Tokens::get(ctx);
     let right = ctx.content_rect().right() - 252.0;
     // (plugin, what was used, in order; None: closed)
     let mut actions: Vec<(String, Option<Used>)> = Vec::new();
-    for (i, open) in app.session.plugins.panels.iter().enumerate() {
+    for (i, open) in app.session.plugins.panels.iter().filter(|p| !is_docked(p)).enumerate() {
         let id = open.manifest.id.as_str();
         let mut keep = true;
         let mut used = Vec::new();
@@ -243,7 +357,7 @@ fn panel_windows(app: &mut FigApp, ctx: &Context) {
         let at = egui::pos2(right - PANEL_STEP * (i % 3) as f32, 52.0 + 28.0 * (i / 3) as f32);
         floating(open.title(), ctx).id(Id::unique(("plugin_panel", id))).pivot(Align2::RIGHT_TOP).default_pos(at).open(&mut keep).show(ctx, |ui| {
             ui.set_width(320.0);
-            used = controls(ui, id, &open.panel.controls, &open.values, &t);
+            used = controls(ui, id, &open.panel.controls, &open.values, open.manifest.api, &t, FIELD_W);
         });
         if !keep {
             actions.push((id.to_string(), None));
@@ -251,6 +365,42 @@ fn panel_windows(app: &mut FigApp, ctx: &Context) {
             actions.extend(used.into_iter().map(|u| (id.to_string(), Some(u))));
         }
     }
+    apply(app, actions);
+}
+
+/// The sidebar's Plugins tab: each docked panel under its title, with a button that closes it
+/// (ending its plugin's session); its controls call the plugin back as a window's do.
+pub fn docked(app: &mut FigApp, ui: &mut Ui) {
+    let t = Tokens::get(ui.ctx());
+    let mut actions: Vec<(String, Option<Used>)> = Vec::new();
+    egui::ScrollArea::vertical().id_salt("plugin_docked").auto_shrink([false, false]).show(ui, |ui| {
+        egui::Frame::NONE.inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
+            // The fields take what the captions leave, up to a window's width.
+            let field_w = (ui.available_width() * 0.6).clamp(100.0, FIELD_W);
+            for open in app.session.plugins.panels.iter().filter(|p| is_docked(p)) {
+                let id = open.manifest.id.as_str();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(open.title()).font(semibold(12.0)).color(t.text));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let close = trf("Close {name}", &[("name", &open.title())]);
+                        if widgets::icon_button(ui, crate::icons::Icon::Close, &close) {
+                            actions.push((id.to_string(), None));
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                let used = controls(ui, id, &open.panel.controls, &open.values, open.manifest.api, &t, field_w);
+                actions.extend(used.into_iter().map(|u| (id.to_string(), Some(u))));
+                ui.add_space(16.0);
+            }
+        });
+    });
+    apply(app, actions);
+}
+
+/// Carry out what was done to plugin panels: close one (`None`), call its plugin back, or open the
+/// colour picker for a colour field.
+fn apply(app: &mut FigApp, actions: Vec<(String, Option<Used>)>) {
     for (id, used) in actions {
         match used {
             None => {
@@ -268,6 +418,8 @@ enum Manage {
     Import,
     Browse(String),
     Confirm(String),
+    /// Update an installed plugin to the newer version the background check found.
+    Update(String),
     /// Stop waiting for the directory's listing.
     StopBrowsing,
 }
@@ -275,6 +427,61 @@ enum Manage {
 /// The directory requests the window sends without waiting (the server answers later).
 const LIST: &str = "plugin.directory.list";
 const INSTALL: &str = "plugin.directory.install";
+const UPDATES: &str = "plugin.directory.updates";
+
+/// How often the directories installed plugins came from are checked for newer versions (seconds).
+pub(crate) const UPDATE_CHECK_SECS: f64 = 60.0 * 60.0;
+
+/// At startup and every [`UPDATE_CHECK_SECS`], look for newer versions of the installed plugins in
+/// the directories they came from, without waiting for the servers. Only those servers are asked,
+/// and only when some plugin came from one; what's found shows in Manage plugins.
+pub(crate) fn check_updates(app: &mut FigApp, ctx: &Context) {
+    if !app.session.prefs.plugins.iter().any(|p| p.source.is_some()) {
+        return;
+    }
+    let now = app.now_secs();
+    if let Some(at) = app.ui.plugins_manage.next_update_check
+        && now < at
+    {
+        crate::clock::repaint_in(ctx, at - now);
+        return;
+    }
+    app.ui.plugins_manage.next_update_check = Some(now + UPDATE_CHECK_SECS);
+    crate::clock::repaint_in(ctx, UPDATE_CHECK_SECS);
+    if !app.session.waiting_for(UPDATES) {
+        // A server that can't be reached is part of the result, not an error: nothing to show.
+        app.run_background(ctx, UPDATES, json!({}), Box::new(|_, _, _| {}));
+    }
+}
+
+/// Update plugin `id` to the version the background check found: at once when it asks for the same
+/// permissions, else after the confirmation shows them. The engine refuses an update whose
+/// permissions turn out to differ, and the next try asks first.
+fn update(app: &mut FigApp, ctx: &Context, id: &str) {
+    let Some(u) = pending_updates(&app.session).find(|u| u.entry.id == id).cloned() else { return };
+    if u.permissions_changed {
+        app.ui.plugins_manage.confirm = Some(u.entry.id);
+        app.ui.plugins_manage.confirm_update = true;
+        return;
+    }
+    let params = json!({
+        "id": u.entry.id,
+        "version": u.entry.version,
+        "sha256": u.entry.sha256,
+        "server": u.server,
+        "confirm": true,
+        "samePermissions": true,
+    });
+    app.ui.plugins_manage.updating = Some(id.to_string());
+    app.run_background(ctx, INSTALL, params, Box::new(updated));
+}
+
+/// An update was installed: say so.
+fn updated(app: &mut FigApp, _: &Context, v: Value) {
+    app.ui.plugins_manage.updating = None;
+    let name = v["name"].as_str().unwrap_or(tr("the plugin")).to_string();
+    app.toast(trf("Updated {name}", &[("name", &name)]));
+}
 
 /// Width of the Manage plugins window, and of a plugin's text beside its button.
 const MANAGE_W: f32 = 400.0;
@@ -301,6 +508,12 @@ fn manage_window(app: &mut FigApp, ctx: &Context) {
     app.ui.plugins_window = open;
     match asked {
         Some(Manage::Remove(id)) => {
+            // An update of it on its way would put it back: stop waiting for it.
+            if app.ui.plugins_manage.updating.as_deref() == Some(id.as_str()) && app.session.waiting_for(INSTALL) {
+                app.cancel_background(INSTALL);
+                app.ui.plugins_manage.updating = None;
+                app.ui.plugins_manage.confirm = None;
+            }
             app.run("plugin.remove", json!({"id": id}));
         }
         Some(Manage::Import) => import_dialog(app),
@@ -309,7 +522,11 @@ fn manage_window(app: &mut FigApp, ctx: &Context) {
             app.cancel_background(INSTALL);
             app.run_background(ctx, LIST, json!({"server": server}), Box::new(|_, _, _| {}));
         }
-        Some(Manage::Confirm(id)) => app.ui.plugins_manage.confirm = Some(id),
+        Some(Manage::Confirm(id)) => {
+            app.ui.plugins_manage.confirm = Some(id);
+            app.ui.plugins_manage.confirm_update = false;
+        }
+        Some(Manage::Update(id)) => update(app, ctx, &id),
         Some(Manage::StopBrowsing) => app.cancel_background(LIST),
         None => {}
     }
@@ -330,19 +547,37 @@ fn installed_tab(app: &FigApp, ui: &mut Ui, t: &Tokens) -> Option<Manage> {
     if plugins.is_empty() {
         widgets::label(ui, tr("No plugins yet. Import a development plugin from its figcraft-plugin.json."), t.text_secondary);
     }
+    // One install at a time: the Update buttons wait for it.
+    let installing = app.session.waiting_for(INSTALL);
     for (i, p) in plugins.iter().enumerate() {
         if i > 0 {
             ui.add_space(8.0);
         }
+        let update = pending_updates(&app.session).find(|u| u.entry.id == p.manifest.id);
         ui.horizontal(|ui| {
+            let (tile, _) = ui.allocate_exact_size(egui::Vec2::splat(TILE), egui::Sense::hover());
+            plugin_tile(ui, t, &app.session, &p.manifest, tile);
             ui.vertical(|ui| {
-                ui.set_width(ROW_TEXT_W);
+                ui.set_width(ROW_TEXT_W - TILE - ui.spacing().item_spacing.x);
                 ui.label(RichText::new(&p.manifest.name).font(semibold(12.0)).color(t.text));
                 widgets::label(ui, &summary(p), t.text_secondary);
+                if let Some(u) = update {
+                    let notice = if team_libraries_change(&p.manifest, &u.entry) {
+                        trf("Version {version} is available. It enables other team libraries.", &[("version", &u.entry.version)])
+                    } else if u.permissions_changed {
+                        trf("Version {version} is available. It asks for other permissions.", &[("version", &u.entry.version)])
+                    } else {
+                        trf("Version {version} is available.", &[("version", &u.entry.version)])
+                    };
+                    ui.add(egui::Label::new(RichText::new(notice).font(semibold(11.0)).color(t.text)).wrap());
+                }
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                 if widgets::button(ui, tr("Remove"), false, true).clicked() {
                     asked = Some(Manage::Remove(p.manifest.id.clone()));
+                }
+                if update.is_some() && widgets::button(ui, tr("Update"), true, !installing).clicked() {
+                    asked = Some(Manage::Update(p.manifest.id.clone()));
                 }
             });
         });
@@ -434,7 +669,8 @@ fn browse_tab(app: &mut FigApp, ui: &mut Ui, t: &Tokens) -> Option<Manage> {
     asked
 }
 
-/// "1.2.0 · by Ada · 54 KB · can edit the document" under a directory plugin's name.
+/// "1.2.0 · by Ada · 54 KB · can edit the document · reads from the web: api.example.org" under a
+/// directory plugin's name.
 fn entry_summary(e: &PluginEntry) -> String {
     let mut parts = vec![e.version.clone()];
     if !e.author.is_empty() {
@@ -442,14 +678,31 @@ fn entry_summary(e: &PluginEntry) -> String {
     }
     parts.push(size(e.bytes));
     parts.push(access_text(&e.access).to_string());
+    if !e.hosts.is_empty() {
+        parts.push(trf("reads from the web: {hosts}", &[("hosts", &e.hosts.join(", "))]));
+    }
+    if !e.team_libraries.is_empty() {
+        let shown: Vec<String> = e.team_libraries.iter().map(team_library_text).collect();
+        parts.push(trf("can enable team libraries: {libraries}", &[("libraries", &shown.join("; "))]));
+    }
     parts.join(" · ")
+}
+
+/// A team library a directory plugin may enable, as its entry names it: "ws://host:47900/, file
+/// 7f3c9a1e", or "any library on ws://host:47900/" for a server alone.
+fn team_library_text(t: &figcraft_engine::figcraft_collab::address::TeamLibrary) -> String {
+    match &t.file {
+        Some(file) => trf("{server}, file {file}", &[("server", &t.server), ("file", file)]),
+        None => trf("any library on {server}", &[("server", &t.server)]),
+    }
 }
 
 fn access_text(access: &str) -> &'static str {
     if access == "write" { tr("can edit the document") } else { tr("reads the document") }
 }
 
-fn size(bytes: u64) -> String {
+/// `bytes` for people to read: "512 B", "12 KB", "3.4 MB".
+pub(crate) fn size(bytes: u64) -> String {
     match bytes {
         b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / f64::from(1 << 20)),
         b if b >= 1 << 10 => format!("{} KB", b.div_ceil(1 << 10)),
@@ -461,7 +714,11 @@ fn size(bytes: u64) -> String {
 /// from and its SHA-256, and installs only when Install is pressed.
 fn confirm_window(app: &mut FigApp, ctx: &Context, t: &Tokens) {
     let id = app.ui.plugins_manage.confirm.clone().unwrap_or_default();
-    let found = app.session.plugins.directory.as_ref().and_then(|l| Some((l.server.clone(), l.entries.iter().find(|e| e.id == id)?.clone())));
+    let found = if app.ui.plugins_manage.confirm_update {
+        pending_updates(&app.session).find(|u| u.entry.id == id).map(|u| (u.server.clone(), u.entry.clone()))
+    } else {
+        app.session.plugins.directory.as_ref().and_then(|l| Some((l.server.clone(), l.entries.iter().find(|e| e.id == id)?.clone())))
+    };
     let Some((server, e)) = found else {
         app.ui.plugins_manage.confirm = None;
         return;
@@ -471,45 +728,93 @@ fn confirm_window(app: &mut FigApp, ctx: &Context, t: &Tokens) {
     let title = if update { tr("Update plugin") } else { tr("Install plugin") };
     let (mut open, mut install, mut cancel) = (true, false, false);
     window(title, ctx).id(Id::unique("plugin_install_confirm")).open(&mut open).show(ctx, |ui| {
-        ui.set_width(340.0);
-        ui.label(RichText::new(format!("{} {}", e.name, e.version)).font(semibold(13.0)).color(t.text));
-        widgets::label(ui, &trf("From {server}", &[("server", &server)]), t.text_secondary);
-        ui.add_space(10.0);
-        ui.label(RichText::new(tr("It asks permission to:")).font(semibold(11.0)).color(t.text));
-        let mut asks = vec![if e.access == "write" { tr("read and edit the document") } else { tr("read the document") }.to_string()];
-        asks.push(if e.commands.is_empty() {
-            tr("call any command its access allows").to_string()
-        } else {
-            trf("call only: {commands}", &[("commands", &e.commands.join(", "))])
-        });
-        if e.widget {
-            asks.push(tr("put a widget on the canvas").to_string());
-        }
-        // shortcut: a directory entry doesn't say whether the manifest asks for `saveFile` (a new
-        // field would break the entries' postcard wire format), so every API 4 plugin says it may;
-        // carry the permission in the entry once the directory protocol negotiates new fields.
-        if e.api >= 4 {
-            asks.push(tr("offer files to save if it asks to (you choose where each one goes)").to_string());
-        }
-        for a in asks {
-            ui.add(egui::Label::new(RichText::new(format!("•  {a}")).font(regular(11.0)).color(t.text)).wrap());
-        }
-        ui.add_space(8.0);
-        widgets::label(
-            ui,
-            tr("Plugins run in FigCraft's sandbox, without files, network or clock. Install only plugins you trust."),
-            t.text_secondary,
-        );
-        ui.add_space(4.0);
-        widgets::label(ui, &trf("SHA-256: {sha}…", &[("sha", &e.sha256.get(..16).unwrap_or_default())]), t.text_secondary);
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            if installing {
-                widgets::label(ui, tr("Installing…"), t.text_secondary);
+        // Up to 16 long hosts can make it taller than the app window: it scrolls, so the
+        // permissions and the buttons stay reachable.
+        super::scrolling_body(ui, |ui| {
+            ui.set_width(340.0);
+            ui.label(RichText::new(format!("{} {}", e.name, e.version)).font(semibold(13.0)).color(t.text));
+            widgets::label(ui, &trf("From {server}", &[("server", &server)]), t.text_secondary);
+            ui.add_space(10.0);
+            ui.label(RichText::new(tr("It asks permission to:")).font(semibold(11.0)).color(t.text));
+            let mut asks = vec![if e.access == "write" { tr("read and edit the document") } else { tr("read the document") }.to_string()];
+            asks.push(if e.commands.is_empty() {
+                tr("call any command its access allows").to_string()
             } else {
-                install = widgets::button(ui, if update { tr("Update") } else { tr("Install") }, true, true).clicked();
+                trf("call only: {commands}", &[("commands", &e.commands.join(", "))])
+            });
+            if e.widget {
+                asks.push(tr("put a widget on the canvas").to_string());
             }
-            cancel = widgets::button(ui, tr("Cancel"), false, true).clicked();
+            // shortcut: a directory entry doesn't say whether the manifest asks for `saveFile` (a new
+            // field would break the entries' postcard wire format), so every API 4 plugin says it may;
+            // carry the permission in the entry once the directory protocol negotiates new fields.
+            if e.api >= 4 {
+                asks.push(tr("offer files to save if it asks to (you choose where each one goes)").to_string());
+            }
+            // shortcut: the same holds for `permissions.libraries` (API 8, write access only): every
+            // such plugin says it may enable the libraries it comes with.
+            if e.api >= 8 && e.access == "write" {
+                asks.push(tr("enable libraries that come with it in your files, if it asks to").to_string());
+            }
+            for a in asks {
+                ui.add(egui::Label::new(RichText::new(format!("•  {a}")).font(regular(11.0)).color(t.text)).wrap());
+            }
+            // The hosts it reads from the web, approved as an imported plugin's are.
+            if !e.hosts.is_empty() {
+                ui.add_space(10.0);
+                ui.label(RichText::new(tr("It asks permission to read from the web:")).font(semibold(11.0)).color(t.text));
+                for host in &e.hosts {
+                    ui.add(egui::Label::new(RichText::new(format!("•  https://{host}")).font(regular(11.0)).color(t.text)).wrap());
+                }
+            }
+            // The team libraries it may enable, approved the same way.
+            if !e.team_libraries.is_empty() {
+                ui.add_space(10.0);
+                ui.label(RichText::new(tr("It asks permission to enable team libraries from:")).font(semibold(11.0)).color(t.text));
+                for lib in &e.team_libraries {
+                    ui.add(egui::Label::new(RichText::new(format!("•  {}", team_library_text(lib))).font(regular(11.0)).color(t.text)).wrap());
+                }
+                if update && let Some(have) = app.session.prefs.plugins.iter().find(|p| p.manifest.id == e.id)
+                    && team_libraries_change(&have.manifest, &e)
+                {
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(RichText::new(tr("This version enables other team libraries than the one installed.")).font(semibold(11.0)).color(t.text))
+                            .wrap(),
+                    );
+                }
+            }
+            ui.add_space(8.0);
+            if !e.hosts.is_empty() {
+                widgets::label(
+                    ui,
+                    tr(
+                        "FigCraft makes each request for it, without your cookies or sign-ins, and follows no redirects. What it reads can reach your document. Install only plugins you trust.",
+                    ),
+                    t.text_secondary,
+                );
+            }
+            if !e.team_libraries.is_empty() {
+                widgets::label(
+                    ui,
+                    tr("FigCraft connects to these servers for it, and the libraries' components, styles and variables can reach your document. Install only plugins you trust."),
+                    t.text_secondary,
+                );
+            }
+            if e.hosts.is_empty() && e.team_libraries.is_empty() {
+                widgets::label(ui, tr("Plugins run in FigCraft's sandbox, without files, network or clock. Install only plugins you trust."), t.text_secondary);
+            }
+            ui.add_space(4.0);
+            widgets::label(ui, &trf("SHA-256: {sha}…", &[("sha", &e.sha256.get(..16).unwrap_or_default())]), t.text_secondary);
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if installing {
+                    widgets::label(ui, tr("Installing…"), t.text_secondary);
+                } else {
+                    install = widgets::button(ui, if update { tr("Update") } else { tr("Install") }, true, true).clicked();
+                }
+                cancel = widgets::button(ui, tr("Cancel"), false, true).clicked();
+            });
         });
     });
     if !open || cancel {
@@ -518,13 +823,23 @@ fn confirm_window(app: &mut FigApp, ctx: &Context, t: &Tokens) {
     }
     if install {
         // The window stays open (Installing…) until the download is in; an error leaves it open.
-        let params = json!({"id": e.id, "version": e.version, "sha256": e.sha256, "server": server, "confirm": true});
+        let params = json!({
+            "id": e.id,
+            "version": e.version,
+            "sha256": e.sha256,
+            "hosts": e.hosts,
+            "teamLibraries": e.team_libraries,
+            "server": server,
+            "confirm": true,
+        });
+        app.ui.plugins_manage.updating = app.ui.plugins_manage.confirm_update.then(|| e.id.clone());
         app.run_background(
             ctx,
             INSTALL,
             params,
             Box::new(move |app, _, v| {
                 app.ui.plugins_manage.confirm = None;
+                app.ui.plugins_manage.updating = None;
                 let name = v["name"].as_str().unwrap_or(tr("the plugin")).to_string();
                 let args: &[(&str, &dyn std::fmt::Display)] = &[("name", &name)];
                 app.toast(if update { trf("Updated {name}", args) } else { trf("Installed {name}", args) });
@@ -548,6 +863,16 @@ fn summary(p: &InstalledPlugin) -> String {
     if m.permissions.save_file {
         parts.push(tr("can save files").to_string());
     }
+    if !m.permissions.libraries.is_empty() {
+        parts.push(trf("can enable its libraries: {libraries}", &[("libraries", &m.permissions.libraries.join(", "))]));
+    }
+    if let Some(net) = &m.permissions.network {
+        parts.push(trf("reads from the web: {hosts}", &[("hosts", &net.allowed_domains.join(", "))]));
+    }
+    if !m.permissions.team_libraries.is_empty() {
+        let shown: Vec<String> = m.permissions.team_libraries.iter().map(|l| figcraft_engine::library_server::shown_path(l)).collect();
+        parts.push(trf("can enable team libraries: {libraries}", &[("libraries", &shown.join(", "))]));
+    }
     parts.push(match (&p.source, &p.path) {
         (Some(server), _) => trf("from {server}", &[("server", server)]),
         (None, Some(path)) => trf("development: {path}", &[("path", path)]),
@@ -560,13 +885,13 @@ fn summary(p: &InstalledPlugin) -> String {
 /// edit values and colour picks, run `plugin.run` on Run, and close on Cancel.
 fn form_window(app: &mut FigApp, ctx: &Context) {
     let Some(mut form) = app.ui.plugin_form.clone() else { return };
-    let Some((name, command)) = app
+    let Some((name, api, command)) = app
         .session
         .prefs
         .plugins
         .iter()
         .find(|p| p.manifest.id == form.id)
-        .and_then(|p| Some((p.manifest.name.clone(), p.manifest.command(Some(&form.command))?.clone())))
+        .and_then(|p| Some((p.manifest.name.clone(), p.manifest.api, p.manifest.command(Some(&form.command))?.clone())))
     else {
         app.ui.plugin_form = None;
         return;
@@ -580,7 +905,7 @@ fn form_window(app: &mut FigApp, ctx: &Context) {
     let title = if label.contains(name.as_str()) { label.to_string() } else { format!("{name}: {label}") };
     window(&title, ctx).id(Id::unique("plugin_form")).open(&mut open).show(ctx, |ui| {
         ui.set_width(320.0);
-        for used in controls(ui, &format!("{}/{}", form.id, form.command), &command.params, &form.values, &t) {
+        for used in controls(ui, &format!("{}/{}", form.id, form.command), &command.params, &form.values, api, &t, FIELD_W) {
             match used {
                 Used::Set(name, v) => {
                     form.values.insert(name, v);
@@ -603,12 +928,14 @@ fn form_window(app: &mut FigApp, ctx: &Context) {
     }
 }
 
-/// Parameters or panel controls in two columns (label, field); buttons in a row share one line,
-/// the first button filled. Returns what the user did to which control.
-fn controls(ui: &mut Ui, salt: &str, params: &[Param], values: &Map<String, Value>, t: &Tokens) -> Vec<Used> {
-    // In order: a tap's press and release share a frame, so a field that loses the keyboard
-    // commits in the same frame as the button that took it.
+/// Parameters or panel controls in two columns (label, field `field_w` wide); buttons in a row share
+/// one line, the first button filled; with plugin API `api` 10 a named image is pressed like a
+/// button. Returns what the user did to which control.
+fn controls(ui: &mut Ui, salt: &str, params: &[Param], values: &Map<String, Value>, api: u32, t: &Tokens, field_w: f32) -> Vec<Used> {
+    // A tap can commit a field and press a button in one frame. Apply the field change before
+    // delivering the button event, regardless of the controls' visual order.
     let mut used = Vec::new();
+    let mut button_hits = Vec::new();
     let mut first_button = true;
     egui::Grid::new(("plugin_controls", salt)).num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
         for row in params.chunk_by(|a, b| a.kind == ParamKind::Button && b.kind == ParamKind::Button) {
@@ -625,31 +952,37 @@ fn controls(ui: &mut Ui, salt: &str, params: &[Param], values: &Map<String, Valu
             let hit = match p.kind {
                 ParamKind::Note => {
                     ui.vertical(|ui| {
-                        ui.set_max_width(FIELD_W);
+                        ui.set_max_width(field_w);
                         ui.add(egui::Label::new(RichText::new(&p.label).font(regular(11.0)).color(t.text)).wrap());
                     });
                     None
                 }
                 ParamKind::Image => {
-                    image(ui, p, t);
+                    if image(ui, p, p.is_pressable(api), t, field_w) {
+                        button_hits.push(Used::Set(p.name.clone(), Value::Null));
+                    }
                     None
                 }
                 ParamKind::Button => {
-                    ui.horizontal(|ui| {
-                        let pressed = row.iter().filter(|b| widgets::button(ui, b.title(), std::mem::take(&mut first_button), true).clicked());
-                        pressed.last().map(|b| Used::Set(b.name.clone(), Value::Null))
-                    })
-                    .inner
+                    let button = ui
+                        .horizontal(|ui| {
+                            let pressed = row.iter().filter(|b| widgets::button(ui, b.title(), std::mem::take(&mut first_button), true).clicked());
+                            pressed.last().map(|b| Used::Set(b.name.clone(), Value::Null))
+                        })
+                        .inner;
+                    button_hits.extend(button);
+                    None
                 }
                 _ => {
                     let current = values.get(&p.name).cloned().unwrap_or_else(|| p.default_value());
-                    field(ui, Id::unique(("plugin_control", salt, &p.name)), p, &current)
+                    field(ui, Id::unique(("plugin_control", salt, &p.name)), p, &current, field_w)
                 }
             };
             used.extend(hit);
             ui.end_row();
         }
     });
+    used.extend(button_hits);
     used
 }
 
@@ -659,8 +992,10 @@ type ImageCache = Vec<(Id, Option<egui::TextureHandle>)>;
 const IMAGE_CACHE: usize = 32;
 
 /// A panel's picture, at most as wide as a field and [`IMAGE_MAX_H`] tall (never scaled up), named
-/// for screen readers by its label; its label (or "Image") as text when it can't be shown.
-fn image(ui: &mut Ui, p: &Param, t: &Tokens) {
+/// for screen readers by its label; its label (or "Image") as text when it can't be shown. A
+/// `pressable` one is a button (a click, or Enter or Space with the keyboard on it, which Tab
+/// reaches): whether it was pressed.
+fn image(ui: &mut Ui, p: &Param, pressable: bool, t: &Tokens, field_w: f32) -> bool {
     let (cache, key) = (Id::unique("plugin_images"), Id::unique(&p.data));
     let cached = ui.data(|d| d.get_temp::<ImageCache>(cache).and_then(|c| c.into_iter().find(|(k, _)| *k == key)));
     let tex = match cached {
@@ -676,15 +1011,35 @@ fn image(ui: &mut Ui, p: &Param, t: &Tokens) {
             tex
         }
     };
-    let Some(tex) = tex else {
-        let text: &str = if p.label.is_empty() { tr("Image") } else { &p.label };
-        ui.label(RichText::new(text).font(regular(11.0)).color(t.text_secondary));
-        return;
+    let sense = if pressable { egui::Sense::click() } else { egui::Sense::hover() };
+    let resp = match tex {
+        Some(tex) => {
+            let size = tex.size_vec2();
+            let size = size * (field_w / size.x).min(IMAGE_MAX_H / size.y).min(1.0);
+            ui.add(egui::Image::new(&tex).fit_to_exact_size(size).sense(sense))
+        }
+        None => {
+            let text: &str = if p.label.is_empty() { tr("Image") } else { &p.label };
+            let color = if pressable { t.text } else { t.text_secondary };
+            let resp = ui.add(egui::Label::new(RichText::new(text).font(regular(11.0)).color(color)).sense(sense));
+            if !pressable {
+                return false;
+            }
+            resp
+        }
     };
-    let size = tex.size_vec2();
-    let size = size * (FIELD_W / size.x).min(IMAGE_MAX_H / size.y).min(1.0);
-    let resp = ui.add(egui::Image::new(&tex).fit_to_exact_size(size));
-    crate::a11y::image(&resp, &p.label);
+    if !pressable {
+        crate::a11y::image(&resp, &p.label);
+        return false;
+    }
+    crate::a11y::named_button(&resp, p.title());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if resp.has_focus() {
+        ui.painter().rect_stroke(resp.rect.expand(1.0), egui::CornerRadius::same(3), egui::Stroke::new(2.0, t.focus), egui::StrokeKind::Outside);
+    }
+    resp.clicked()
 }
 
 /// A panel image's texture: its base64 decoded, then the picture (at most [`IMAGE_MAX_SIDE`]
@@ -702,11 +1057,11 @@ fn decode_image(ctx: &Context, data: &str) -> Option<egui::TextureHandle> {
 }
 
 /// One parameter's field, named for screen readers: its new value when it changed.
-fn field(ui: &mut Ui, id: Id, p: &Param, current: &Value) -> Option<Used> {
+fn field(ui: &mut Ui, id: Id, p: &Param, current: &Value, field_w: f32) -> Option<Used> {
     let name = p.title();
     let v = match p.kind {
-        ParamKind::Text => widgets::text_field_named(ui, id, current.as_str().unwrap_or_default(), FIELD_W, name).map(Value::String),
-        ParamKind::Number => match widgets::number_field(ui, id, Lead::Named(name), current.as_f64(), "", FIELD_W, 1.0)? {
+        ParamKind::Text => widgets::text_field_named(ui, id, current.as_str().unwrap_or_default(), field_w, name).map(Value::String),
+        ParamKind::Number => match widgets::number_field(ui, id, Lead::Named(name), current.as_f64(), "", field_w, 1.0)? {
             FieldEdit::Set(v) | FieldEdit::Scrub(v, true) => p.coerce(&json!(v)).ok(),
             FieldEdit::Scrub(_, false) => None,
         },
@@ -719,7 +1074,7 @@ fn field(ui: &mut Ui, id: Id, p: &Param, current: &Value) -> Option<Used> {
             let (slid, typed) = ui
                 .horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    let slid = widgets::slider(ui, id.with("slider"), min..=max, None, shown, FIELD_W - SLIDER_VALUE_W - 6.0, name);
+                    let slid = widgets::slider(ui, id.with("slider"), min..=max, None, shown, field_w - SLIDER_VALUE_W - 6.0, name);
                     (slid, widgets::number_field(ui, id, Lead::Named(name), shown, "", SLIDER_VALUE_W, (max - min) / 100.0))
                 })
                 .inner;
@@ -743,7 +1098,7 @@ fn field(ui: &mut Ui, id: Id, p: &Param, current: &Value) -> Option<Used> {
         }
         ParamKind::Select => {
             let value = current.as_str().unwrap_or_default();
-            let resp = widgets::dropdown(ui, value, FIELD_W, None);
+            let resp = widgets::dropdown(ui, value, field_w, None);
             crate::a11y::combo(&resp, name, value, crate::a11y::menu_open(&resp));
             let mut picked = None;
             crate::right::menu_popup(&resp).show(|ui| {
@@ -775,7 +1130,7 @@ fn field(ui: &mut Ui, id: Id, p: &Param, current: &Value) -> Option<Used> {
                     let color = figcraft_color::Color::from_hex(hex).unwrap_or(figcraft_color::Color::BLACK);
                     let label = format!("{name} {}", tr("Color"));
                     let picked = widgets::swatch_named(ui, &figcraft_color::Paint::solid(color), widgets::FIELD_H, &label).clicked();
-                    (picked, widgets::text_field_named(ui, id, hex, FIELD_W - widgets::FIELD_H - 8.0, name).and_then(|s| p.coerce(&json!(s)).ok()))
+                    (picked, widgets::text_field_named(ui, id, hex, field_w - widgets::FIELD_H - 8.0, name).and_then(|s| p.coerce(&json!(s)).ok()))
                 })
                 .inner;
             if picked {

@@ -1,6 +1,7 @@
 //! Plugins from a server's plugin directory (`figcraft-server`): listing it, installing and updating
-//! plugins from it, and publishing and unpublishing them with the server's key. See
-//! `docs/plugins.md` and `docs/server.md`.
+//! plugins from it, checking the directories installed plugins came from for newer versions, and
+//! publishing and unpublishing them with the server's key. See `docs/plugins.md` and
+//! `docs/server.md`.
 //!
 //! Everything a server sends is untrusted. An install needs the user's say-so (`confirm: true`,
 //! which the app passes only from its confirmation step; nothing here opens a dialog), and the
@@ -13,7 +14,7 @@
 use std::cmp::Ordering;
 
 pub use figcraft_collab::message::PluginEntry;
-use figcraft_collab::message::{PluginReply, PluginReq};
+use figcraft_collab::message::{NO_PLUGIN_HOSTS, NO_PLUGIN_TEAM_LIBRARIES, PluginReply, PluginReq};
 pub use figcraft_plugin::bundle;
 pub use figcraft_plugin::bundle::newer as newer_version;
 use figcraft_plugin::bundle::{Asset, Bundle, MAX_ASSETS, check_asset_name, compare_versions, newer, sha256_hex};
@@ -22,16 +23,25 @@ use serde_json::{Value, json};
 use crate::cmd::CommandSpec;
 use crate::live::{NetReply, NetRequest};
 use crate::params::{get, string};
+use crate::plugin_team::Target as TeamLibrary;
 use crate::plugins::{InstalledPlugin, MANIFEST_FILE, Manifest, installed, register};
 use crate::{EngineError, Result, Session, bad, spec};
 
 /// Why there's no plugin directory here (the browser build, sessions without the network).
 pub const NO_DIRECTORY: &str = "plugin directories on a server need the desktop app, figcraft-cli or the MCP server";
+/// Why a plugin that asks for network access isn't published to or installed from a directory on
+/// an older server, whose entries can't carry the hosts it reads from the web (see
+/// `figcraft_collab::message::PLUGIN_HOSTS`).
+const NO_NETWORK: &str = "it asks for network access, which a plugin directory can't show yet: import it from its manifest instead";
+/// Why a plugin that enables team libraries isn't published to or installed from a directory on an
+/// older server, whose entries can't carry them (see
+/// `figcraft_collab::message::PLUGIN_TEAM_LIBRARIES`).
+const NO_TEAM_LIBRARIES: &str = "it enables team libraries, which this server's plugin directory can't show: import it from its manifest instead";
 /// Largest bundle downloaded or published (a server's own cap is at most this).
 pub const MAX_BUNDLE: usize = 32 << 20;
 /// The module's file name in an installed plugin's folder, and the folder its assets go in.
 const MODULE: &str = "module.wasm";
-const ASSETS: &str = "assets";
+pub(crate) const ASSETS: &str = "assets";
 
 /// A directory as it was listed last.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -39,6 +49,88 @@ pub struct Listing {
     /// Its address (`ws://host:port/`, without a key).
     pub server: String,
     pub entries: Vec<PluginEntry>,
+}
+
+/// A newer version of an installed plugin, found by `plugin.directory.updates` in the directory the
+/// plugin was installed from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Update {
+    /// The directory (`ws://host:port/`): the installed plugin's `source`.
+    pub server: String,
+    pub entry: PluginEntry,
+    /// The newer version asks for other permissions than the installed one (or may: see
+    /// [`permissions_change`]), so updating it needs the user's confirmation again.
+    pub permissions_changed: bool,
+}
+
+/// Whether the permissions directory entry `e` shows (and the install confirmation lists) differ
+/// from those of installed plugin `m`: its access, the commands it may call, a widget, the hosts it
+/// reads from the web, and what an entry can only say a plugin of its API may ask for (saving
+/// files, enabling its libraries), which counts as a change unless the installed plugin already
+/// has it, and the team libraries it enables.
+pub fn permissions_change(m: &Manifest, e: &PluginEntry) -> bool {
+    use figcraft_plugin::manifest::Access;
+    let write = e.access.trim().eq_ignore_ascii_case("write");
+    let sorted = |list: &[String]| {
+        let mut list = list.to_vec();
+        list.sort();
+        list
+    };
+    (m.permissions.access == Access::Write) != write
+        || sorted(&m.permissions.commands) != sorted(&e.commands)
+        || m.widget != e.widget
+        || (e.api >= 4 && !m.permissions.save_file)
+        || (e.api >= 8 && write && m.permissions.libraries.is_empty())
+        || !same_hosts(m, e)
+        || !same_team_libraries(m, &e.team_libraries)
+}
+
+/// Whether directory entry `e` enables other team libraries than installed plugin `m` (an update
+/// that adds, drops or changes one).
+pub fn team_libraries_change(m: &Manifest, e: &PluginEntry) -> bool {
+    !same_team_libraries(m, &e.team_libraries)
+}
+
+/// Whether `shown` (a directory entry's, or what the user approved) are the team libraries
+/// manifest `m` may enable, each read as the server and file it names (any order).
+fn same_team_libraries(m: &Manifest, shown: &[TeamLibrary]) -> bool {
+    let mut shown = shown.to_vec();
+    shown.sort();
+    shown.dedup();
+    crate::plugin_team::targets(m) == shown
+}
+
+/// The team libraries a caller passed as `teamLibraries`: each as `plugin.directory.list` shows it
+/// (`{server, file}`) or as a share link or server address.
+fn approved_team_libraries(v: &Value) -> Option<Vec<TeamLibrary>> {
+    v.as_array()?
+        .iter()
+        .map(|t| match t {
+            Value::String(link) => crate::plugin_team::read(link).ok(),
+            other => serde_json::from_value::<TeamLibrary>(other.clone()).ok().filter(|t| !t.server.is_empty()),
+        })
+        .collect()
+}
+
+/// Whether the hosts directory entry `e` shows are those manifest `m` asks to read from the web
+/// (any order, any case: a manifest's are lower-cased when it is checked).
+fn same_hosts(m: &Manifest, e: &PluginEntry) -> bool {
+    let asked = m.permissions.network.as_ref().map(|n| n.allowed_domains.as_slice()).unwrap_or_default();
+    let mut shown: Vec<String> = e.hosts.iter().map(|h| h.trim().to_ascii_lowercase()).collect();
+    let mut asked = asked.to_vec();
+    shown.sort();
+    asked.sort();
+    shown == asked
+}
+
+/// The updates found last that are still newer than what's installed from their directory.
+pub fn pending_updates(s: &Session) -> impl Iterator<Item = &Update> {
+    s.plugins.updates.iter().filter(|u| {
+        s.prefs
+            .plugins
+            .iter()
+            .any(|p| p.manifest.id == u.entry.id && p.source.as_deref() == Some(u.server.as_str()) && newer(&u.entry.version, &p.manifest.version))
+    })
 }
 
 /// A server address without its query (the key), as it's shown and remembered.
@@ -72,9 +164,56 @@ fn server(s: &Session, cmd: &str, p: &Value) -> Result<String> {
 fn request(s: &mut Session, server: &str, req: PluginReq) -> Result<PluginReply> {
     match s.net(NetRequest::Plugins { server: server.to_string(), req })?.0 {
         NetReply::Plugins(Ok(PluginReply::Failed { reason }) | Err(reason)) => Err(EngineError::Other(reason)),
-        NetReply::Plugins(Ok(r)) => Ok(r),
+        NetReply::Plugins(Ok(r)) => Ok(r.plain()),
         _ => Err(EngineError::Other("the server answered something else".into())),
     }
+}
+
+/// Look for newer versions of the installed plugins in the directories they came from (only those:
+/// no other server is contacted). A directory that can't be reached is reported, not an error, and
+/// what it offered before is kept.
+fn updates(s: &mut Session, _: &Value) -> Result<Value> {
+    let mut servers: Vec<String> = Vec::new();
+    for p in &s.prefs.plugins {
+        if let Some(src) = p.source.as_ref().filter(|src| !servers.contains(src)) {
+            servers.push(src.clone());
+        }
+    }
+    let mut found: Vec<Update> = Vec::new();
+    let mut failed = Vec::new();
+    for server in &servers {
+        let why = match request(s, server, PluginReq::List { query: String::new() }) {
+            Ok(PluginReply::List(entries)) => {
+                for p in s.prefs.plugins.iter().filter(|p| p.source.as_ref() == Some(server)) {
+                    if let Some(e) = entries.iter().find(|e| e.id == p.manifest.id && newer(&e.version, &p.manifest.version)) {
+                        found.push(Update { server: server.clone(), entry: e.clone(), permissions_changed: permissions_change(&p.manifest, e) });
+                    }
+                }
+                continue;
+            }
+            Ok(_) => "the server answered something else".to_string(),
+            Err(EngineError::Waiting) => return Err(EngineError::Waiting),
+            Err(e) => e.to_string(),
+        };
+        failed.push(json!({"server": server, "reason": why}));
+        found.extend(s.plugins.updates.iter().filter(|u| u.server == *server).cloned());
+    }
+    s.plugins.updates = found;
+    let updates: Vec<Value> = pending_updates(s)
+        .map(|u| {
+            json!({
+                "id": u.entry.id,
+                "name": u.entry.name,
+                "installed": installed_version(s, &u.entry.id),
+                "version": u.entry.version,
+                "server": u.server,
+                "hosts": u.entry.hosts,
+                "teamLibraries": u.entry.team_libraries,
+                "permissionsChanged": u.permissions_changed,
+            })
+        })
+        .collect();
+    Ok(json!({"checked": servers, "failed": failed, "updates": updates}))
 }
 
 fn unexpected(cmd: &str) -> EngineError {
@@ -100,7 +239,7 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
     if get(p, "confirm") != Some(&Value::Bool(true)) {
         return Err(bad(
             cmd,
-            "installing a plugin runs its code on this machine: check the permissions it asks for (plugin.directory.list) and pass `confirm: true`",
+            "installing a plugin runs its code on this machine: check the permissions it asks for, the hosts it reads from the web and the team libraries it enables (plugin.directory.list) and pass `confirm: true`",
         ));
     }
     let server = server(s, cmd, p)?;
@@ -137,7 +276,74 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return Err(fail("its manifest asks for commands the directory didn't show"));
     }
+    // Its team libraries: shown with the entry (an older server's carry none), each as the server
+    // and file it names, and approved by the caller as its hosts are (`teamLibraries`).
+    crate::plugin_team::check_manifest(&manifest).map_err(|e| fail(&e))?;
+    if !manifest.permissions.team_libraries.is_empty() && entry.team_libraries.is_empty() {
+        return Err(fail(NO_TEAM_LIBRARIES));
+    }
+    if !same_team_libraries(&manifest, &entry.team_libraries) {
+        return Err(fail("its manifest enables other team libraries than the directory showed"));
+    }
+    // Its hosts: shown with the entry (an older server's carry none) and approved by the caller,
+    // who passes the hosts it showed (`hosts`), as an import's `permissions.network`. Only an
+    // update whose permissions stay as installed (`samePermissions`, checked below) needs none.
+    if manifest.permissions.network.is_some() && entry.hosts.is_empty() {
+        return Err(fail(NO_NETWORK));
+    }
+    if !same_hosts(&manifest, &entry) {
+        return Err(fail("its manifest asks to read from other hosts than the directory showed"));
+    }
+    let same_permissions = get(p, "samePermissions") == Some(&Value::Bool(true));
+    match get(p, "hosts") {
+        Some(shown) => {
+            let shown: Vec<String> = shown.as_array().map(|a| a.iter().filter_map(|h| h.as_str().map(str::to_string)).collect()).unwrap_or_default();
+            if !same_hosts(&manifest, &PluginEntry { hosts: shown, ..PluginEntry::default() }) {
+                return Err(fail("it reads from other hosts than the ones shown: review them and install it again"));
+            }
+        }
+        None if manifest.permissions.network.is_some() && !same_permissions => {
+            return Err(fail(&format!(
+                "it asks to read from the web ({}): show the user these hosts and pass them as `hosts` to approve them",
+                entry.hosts.join(", ")
+            )));
+        }
+        None => {}
+    }
+    match get(p, "teamLibraries") {
+        Some(shown) => {
+            if !approved_team_libraries(shown).is_some_and(|shown| same_team_libraries(&manifest, &shown)) {
+                return Err(fail("it enables other team libraries than the ones shown: review them and install it again"));
+            }
+        }
+        None if !manifest.permissions.team_libraries.is_empty() && !same_permissions => {
+            let shown: Vec<String> = entry
+                .team_libraries
+                .iter()
+                .map(|t| format!("{}{}", t.server, t.file.as_deref().map_or(String::new(), |f| format!(" file {f}"))))
+                .collect();
+            return Err(fail(&format!(
+                "it enables team libraries ({}): show the user these libraries and pass them as `teamLibraries` to approve them",
+                shown.join(", ")
+            )));
+        }
+        None => {}
+    }
     let source = address(&server);
+    // An update accepted without showing the permissions again: only of a plugin still installed
+    // from this directory (one removed meanwhile isn't put back), and only while its permissions
+    // stay as they are; otherwise the next try asks first.
+    if same_permissions {
+        let Some(have) = s.prefs.plugins.iter().find(|ip| ip.manifest.id == manifest.id && ip.source.as_deref() == Some(source.as_str())) else {
+            return Err(fail("it isn't installed from this directory any more"));
+        };
+        if have.manifest.permissions != manifest.permissions || have.manifest.widget != manifest.widget {
+            for u in s.plugins.updates.iter_mut().filter(|u| u.entry.id == manifest.id) {
+                u.permissions_changed = true;
+            }
+            return Err(fail("its new version asks for other permissions: review them and update it again"));
+        }
+    }
     let path = save(s, &mut manifest, &bundle).map_err(|e| fail(&e))?;
     let out = json!({
         "installed": manifest.id,
@@ -145,6 +351,7 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
         "version": manifest.version,
         "permissions": manifest.permissions,
         "sha256": sha,
+        "teamLibraries": entry.team_libraries,
         "path": path,
         "source": source,
     });
@@ -285,12 +492,30 @@ fn publish(s: &mut Session, p: &Value) -> Result<Value> {
         (None, None) => return Err(bad(cmd, "pass `path` (a plugin folder or its figcraft-plugin.json) or `plugin` (an installed plugin's id)")),
     };
     // Checked here too, for a clear message before anything is sent.
-    bundle.check().map_err(|e| bad(cmd, e))?;
+    let permissions = bundle.check().map_err(|e| bad(cmd, e))?.permissions;
+    let network = permissions.network.is_some();
+    let teams = !permissions.team_libraries.is_empty();
+    // A link's token would reach everyone who can fetch the bundle: the server refuses it too.
+    if let Some(i) = permissions.team_libraries.iter().position(|l| figcraft_collab::address::carries_credential(l)) {
+        return Err(bad(cmd, format!("entry {} of `permissions.teamLibraries` {}", i + 1, figcraft_collab::address::PUBLISHED_CREDENTIAL)));
+    }
     let bytes = bundle.encode();
     if bytes.len() > MAX_BUNDLE {
         return Err(bad(cmd, format!("the plugin is larger than {} MiB", MAX_BUNDLE >> 20)));
     }
-    let PluginReply::Published(entry) = request(s, &server, PluginReq::Publish { bundle: bytes })? else { return Err(unexpected(cmd)) };
+    // A plugin that reads from the web goes only to a directory that lists its hosts.
+    // And one that enables team libraries only to a directory that lists them (and its hosts).
+    let req = match (teams, network) {
+        (true, _) => PluginReq::PublishWithTeamLibraries { bundle: bytes },
+        (false, true) => PluginReq::PublishWithHosts { bundle: bytes },
+        (false, false) => PluginReq::Publish { bundle: bytes },
+    };
+    let reply = match request(s, &server, req) {
+        Err(EngineError::Other(why)) if why == NO_PLUGIN_HOSTS => return Err(bad(cmd, NO_NETWORK)),
+        Err(EngineError::Other(why)) if why == NO_PLUGIN_TEAM_LIBRARIES => return Err(bad(cmd, NO_TEAM_LIBRARIES)),
+        other => other?,
+    };
+    let PluginReply::Published(entry) = reply else { return Err(unexpected(cmd)) };
     Ok(json!({"published": entry, "server": address(&server)}))
 }
 
@@ -309,16 +534,23 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "plugin.directory.list",
             "Browse plugin directory",
-            "{server? (ws://host:port/; default: the one browsed last), query?} → {server, plugins: [{id, name, version, description, author, api, access, commands, widget, bytes, sha256, published, versions, installed, update}]}",
+            "{server? (ws://host:port/; default: the one browsed last), query?} → {server, plugins: [{id, name, version, description, author, api, access, commands, widget, bytes, sha256, published, versions, hosts (it reads from the web), teamLibraries ([{server, file}] it may enable; no file: any library on that server), installed, update}]}",
             false,
             list
         ),
         spec!(
             "plugin.directory.install",
             "Install plugin from directory",
-            "{id, version? (default: the latest), confirm: true (required: installing runs the plugin's code), server?, sha256? (the one shown)} downloads, checks the SHA-256 and installs or updates it → {installed, name, version, permissions, sha256, path, source, replaced}",
+            "{id, version? (default: the latest), confirm: true (required: installing runs the plugin's code), server?, sha256? (the one shown), hosts (required when it reads from the web: the hosts shown, which approves them; refused if it reads from others), teamLibraries (required when it enables team libraries: the ones shown, as listed or as share links, which approves them; refused if it enables others), samePermissions? (true: update only if its permissions stay as installed)} downloads, checks the SHA-256 and installs or updates it → {installed, name, version, permissions, sha256, teamLibraries, path, source, replaced}",
             false,
             install
+        ),
+        spec!(
+            "plugin.directory.updates",
+            "Check for plugin updates",
+            "{} looks for newer versions of the installed plugins in the directories they came from → {checked: [servers], failed: [{server, reason}], updates: [{id, name, installed, version, server, hosts, teamLibraries, permissionsChanged}]}",
+            false,
+            updates
         ),
         spec!(
             "plugin.directory.publish",

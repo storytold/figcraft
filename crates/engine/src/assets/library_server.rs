@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
 use std::sync::Arc;
 
-use figcraft_collab::message::{AssetUsage, Detached, LibraryReply, LibraryReq, MAX_ASSET_USAGE, Usage};
+use figcraft_collab::message::{AssetActions, AssetUsage, Detached, LibraryReply, LibraryReq, MAX_ASSET_USAGE, Usage};
 use figcraft_doc::{DetachCount, Document, ImportedRecord, NodeId, NodeKind, PublishedLibrary};
 
 use crate::live::{NetReply, NetRequest};
@@ -95,37 +95,99 @@ pub fn usage(doc: &Document, library: &str) -> Usage {
     Usage { file: doc.name.clone(), components: counts.into_iter().take(MAX_USAGE).collect() }
 }
 
-/// How many layers of `doc` use each of `library`'s styles and variables, the most used first (a
-/// instance, a layer inside one or the library copies belongs to its component, which is what's
-/// counted); `None` when it has none of them, so a file that stops using them still reports that.
+/// What starts the key of a library's variable mode in its style and variable reports.
+const MODE_KEY: &str = "mode:";
+
+/// The key a library's variable mode is reported under, among its variables: [`MODE_KEY`] and a
+/// digest of its collection's id and its own in the library (variable ids start otherwise:
+/// `VariableID:` or a library copy's `<library>:`), so a server keeps and adds up its counts as a
+/// variable's, and long ids still fit a server's limit on them. [`is_mode_key`] tells it apart; the library's snapshot names it.
+pub fn mode_key(collection: &str, mode: &str) -> String {
+    let digest = figcraft_format::image_hash(format!("{collection}\n{mode}").as_bytes());
+    format!("{MODE_KEY}{}", digest.get(..24).unwrap_or(&digest))
+}
+
+/// Whether a reported key is a variable mode's ([`mode_key`]), not a variable's.
+pub fn is_mode_key(key: &str) -> bool {
+    key.starts_with(MODE_KEY)
+}
+
+/// How many layers of `doc` use each of `library`'s styles and variables, and set each of its
+/// variable modes (under [`mode_key`], with the variables), the most used first (an instance, a
+/// layer inside one or the library copies belongs to its component, which is what's counted; the
+/// modes an instance sets itself are its own); `None` when it has none of them, so a file that
+/// stops using them still reports that.
 pub fn asset_usage(doc: &Document, library: &str) -> Option<AssetUsage> {
     let keys = |records: &[ImportedRecord]| -> BTreeMap<String, String> {
         records.iter().filter(|r| r.library == library).map(|r| (r.local.clone(), r.key.clone())).collect()
     };
     let (style_keys, variable_keys) = (keys(&doc.libraries.styles), keys(&doc.libraries.variables));
-    if style_keys.is_empty() && variable_keys.is_empty() {
+    let has_collections = doc.libraries.collections.iter().any(|r| r.library == library);
+    if style_keys.is_empty() && variable_keys.is_empty() && !has_collections {
         return None;
     }
     let store = doc.library_store();
-    let (mut styles, mut variables) = (BTreeMap::<&str, u32>::new(), BTreeMap::<&str, u32>::new());
-    let instance = |n: &figcraft_doc::Node| matches!(n.kind, NodeKind::Instance { .. }) || crate::components::inside_instance(doc, n.id);
-    let own = doc.nodes().filter(|n| store.is_none_or(|st| doc.page_of(n.id) != Some(st)) && !instance(n));
+    let (mut styles, mut variables) = (BTreeMap::<String, u32>::new(), BTreeMap::<String, u32>::new());
+    let own = doc.nodes().filter(|n| store.is_none_or(|st| doc.page_of(n.id) != Some(st)) && !crate::components::inside_instance(doc, n.id));
     for n in own {
+        for (r, m) in crate::library::library_modes(doc, n).filter(|(r, _)| r.library == library) {
+            *variables.entry(mode_key(&r.key, m)).or_default() += 1;
+        }
+        if matches!(n.kind, NodeKind::Instance { .. }) {
+            continue;
+        }
         let used = crate::library::style_links(n).filter_map(|s| style_keys.get(s)).collect::<BTreeSet<_>>();
         for k in used {
-            *styles.entry(k).or_default() += 1;
+            *styles.entry(k.clone()).or_default() += 1;
         }
-        let used = n.bound.values().filter_map(|v| variable_keys.get(v)).collect::<BTreeSet<_>>();
+        let used = n.bound_variables().filter_map(|v| variable_keys.get(v)).collect::<BTreeSet<_>>();
         for k in used {
-            *variables.entry(k).or_default() += 1;
+            *variables.entry(k.clone()).or_default() += 1;
         }
     }
     Some(AssetUsage { file: doc.name.clone(), styles: most_used(styles), variables: most_used(variables) })
 }
 
+/// How many times `doc` has inserted and detached `library`'s styles and variables, its totals;
+/// `None` when it has done neither. Every count the document keeps is included (up to
+/// [`figcraft_doc::MAX_DETACH_COUNTS`]); the wire message is capped at [`MAX_ASSET_USAGE`], so
+/// [`asset_action_reports`] splits them into batches an older server still accepts.
+pub fn asset_actions(doc: &Document, library: &str) -> Option<AssetActions> {
+    let counts: Vec<_> = doc.libraries.asset_counts.iter().filter(|c| c.library == library).collect();
+    let totals = |n: fn(&figcraft_doc::AssetCount) -> u32| counts.iter().filter(|c| n(c) > 0).map(|c| (c.key.clone(), n(c))).collect();
+    (!counts.is_empty()).then(|| AssetActions { file: doc.name.clone(), inserted: totals(|c| c.inserted), detached: totals(|c| c.detached) })
+}
+
+/// Reports for the server, each with at most [`MAX_ASSET_USAGE`] inserted and detached counts.
+pub fn asset_action_reports(doc: &Document, library: &str) -> Vec<AssetActions> {
+    let Some(full) = asset_actions(doc, library) else { return Vec::new() };
+    chunk_asset_actions(full)
+}
+
+fn chunk_asset_actions(actions: AssetActions) -> Vec<AssetActions> {
+    let AssetActions { file, inserted, detached } = actions;
+    if inserted.is_empty() && detached.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut d = 0;
+    loop {
+        let ins: Vec<_> = inserted.get(i..).unwrap_or(&[]).iter().take(MAX_ASSET_USAGE).cloned().collect();
+        let det: Vec<_> = detached.get(d..).unwrap_or(&[]).iter().take(MAX_ASSET_USAGE).cloned().collect();
+        if ins.is_empty() && det.is_empty() {
+            break;
+        }
+        i += ins.len();
+        d += det.len();
+        out.push(AssetActions { file: file.clone(), inserted: ins, detached: det });
+    }
+    out
+}
+
 /// `counts`, the most used first, at most [`MAX_ASSET_USAGE`].
-fn most_used(counts: BTreeMap<&str, u32>) -> Vec<(String, u32)> {
-    let mut list: Vec<(String, u32)> = counts.into_iter().map(|(k, n)| (k.to_string(), n)).collect();
+fn most_used(counts: BTreeMap<String, u32>) -> Vec<(String, u32)> {
+    let mut list: Vec<(String, u32)> = counts.into_iter().collect();
     list.sort_by_key(|c| std::cmp::Reverse(c.1));
     list.truncate(MAX_ASSET_USAGE);
     list
@@ -271,8 +333,9 @@ impl Session {
                     inserted(doc, &l.id).map(LibraryReq::ReportInserted),
                     asset_usage(doc, &l.id).map(LibraryReq::ReportAssets),
                 ];
+                let asset_reports = asset_action_reports(doc, &l.id).into_iter().map(LibraryReq::ReportAssetActions);
                 let fetch = LibraryReq::Fetch { have, usage: Some(usage(doc, &l.id)) };
-                std::iter::once(fetch).chain(reports.into_iter().flatten()).map(|req| (l.path.clone(), req))
+                std::iter::once(fetch).chain(reports.into_iter().flatten()).chain(asset_reports).map(|req| (l.path.clone(), req))
             })
             .collect();
         // Confined to automation roots, nothing reaches a server (#1095).
@@ -284,10 +347,62 @@ impl Session {
         }
     }
 
+    /// The server of live session `session` says the team library its document enables as
+    /// `library` (its id) was published at `version`: when that is newer than the one fetched, it
+    /// is fetched now in the background, as the Assets panel's next check would ("Library updates
+    /// available" follows), instead of waiting for that check. Like the checks, only libraries you
+    /// added or checked are asked (#1097). Servers from before the notice never send it: the checks
+    /// still find their updates.
+    pub(crate) fn library_published(&mut self, session: crate::live::SessionId, library: &str, version: u64) {
+        let Some(uid) = self.live.get(session).and_then(|l| l.doc_uid) else { return };
+        let Some(doc) = self.docs.iter().find(|d| d.uid == uid).map(|d| d.doc.clone()) else { return };
+        let newer = |path: &str| match self.libraries.cached(path) {
+            Some(Ok(lib)) => lib.manifest.version < version,
+            _ => true,
+        };
+        let jobs: Vec<(String, LibraryReq)> = doc
+            .libraries
+            .enabled
+            .iter()
+            .filter(|l| l.id == library && is_server_link(&l.path) && self.library_allowed(&l.path) && newer(&l.path))
+            .map(|l| {
+                let have = match self.libraries.cached(&l.path) {
+                    Some(Ok(lib)) => Some(lib.manifest.version),
+                    _ => None,
+                };
+                (l.path.clone(), LibraryReq::Fetch { have, usage: Some(usage(&doc, &l.id)) })
+            })
+            .collect();
+        // Confined to automation roots, nothing reaches a server (#1095).
+        if jobs.is_empty() || crate::file_access::network_refused().is_some() {
+            return;
+        }
+        let waiting = &mut self.live.library_notices;
+        waiting.retain(|(link, _)| !jobs.iter().any(|(l, _)| l == link));
+        waiting.extend(jobs);
+        self.library_notices_due();
+    }
+
+    /// Send the fetches notices asked for, unless an earlier check is still out (then they wait
+    /// for the next call: [`live_poll`](Self::live_poll) makes one every frame).
+    pub(crate) fn library_notices_due(&mut self) {
+        if self.live.library_notices.is_empty() {
+            return;
+        }
+        let jobs = self.live.library_notices.clone();
+        let sent = self.live.link().is_none_or(|net| net.library_background(jobs));
+        if sent {
+            self.live.library_notices.clear();
+        }
+    }
+
     /// A background library request was answered: a newer library replaces the one shown ("Library
     /// updates available" follows).
     pub(crate) fn library_answer(&mut self, link: &str, reply: std::result::Result<LibraryReply, String>) {
-        let _ = self.take_library(link, reply);
+        // Neither the link (it may carry a token) nor the error text (it may repeat the link) is logged.
+        if self.take_library(link, reply).is_err() {
+            log::info!("team library: background request failed");
+        }
     }
 
     /// Take the answer to a fetch of the team library behind `link` into the cache. While the

@@ -1,3 +1,7 @@
+use std::sync::Arc;
+
+use figcraft_doc::Node;
+
 use super::{
     Action, Document, Easing, FrameTex, NodeId, NodeKind, OverlayAnchor, OverlayPosition, OverlayState, Presenter, Rect, ScrollAnim, Temp,
     Transition, Trigger, Waiting,
@@ -69,7 +73,13 @@ impl Presenter {
         let asked = live
             && matches!(
                 it.trigger,
-                Trigger::OnClick | Trigger::OnPress | Trigger::OnDrag | Trigger::MouseDown | Trigger::MouseUp | Trigger::KeyPress { .. }
+                Trigger::OnClick
+                    | Trigger::OnPress
+                    | Trigger::OnDrag
+                    | Trigger::MouseDown
+                    | Trigger::MouseUp
+                    | Trigger::KeyPress { .. }
+                    | Trigger::KeyRelease { .. }
             );
         for link in self.urls.iter_mut().skip(first_link) {
             link.1 = asked;
@@ -146,6 +156,7 @@ impl Presenter {
                     return false;
                 }
                 self.delays_fired.retain(|(id, _)| !doc.is_ancestor(*dest, *id));
+                self.reset_media_in(&doc, *dest);
                 self.overlays.push(OverlayState {
                     id: *dest,
                     position: *position,
@@ -168,6 +179,7 @@ impl Presenter {
                     return false;
                 }
                 self.delays_fired.retain(|(id, _)| !doc.is_ancestor(*dest, *id));
+                self.reset_media_in(&doc, *dest);
                 match self.overlays.last_mut() {
                     Some(o) => {
                         o.id = *dest;
@@ -216,8 +228,30 @@ impl Presenter {
                 {
                     *component = *dest;
                 }
-                figcraft_engine::components::sync_instance(d, inst);
+                // `settle` rebuilds a nested copy through the instances around it, and one whose main
+                // is gone keeps its layers as they are.
+                let orphaned = d
+                    .ancestors(inst)
+                    .into_iter()
+                    .any(|a| matches!(d.node(a).map(|n| &n.kind), Some(NodeKind::Instance { component, .. }) if !d.contains(*component)));
                 self.settle(&before);
+                // Rebuild that copy itself and settle again so layout follows its new size. With no
+                // main layer to compare against, normalising takes the variant's look for overrides:
+                // keep the copy's own, or changing back would keep that look.
+                if orphaned && let Some(d) = self.design.as_mut() {
+                    let rebuilt = d.clone();
+                    figcraft_engine::components::sync_instance(d, inst);
+                    let own: Vec<_> = d.subtree(inst).into_iter().filter_map(|i| d.node(i).map(|n| (i, n.overrides.clone()))).collect();
+                    self.settle(&rebuilt);
+                    if let Some(d) = self.design.as_mut() {
+                        for (i, o) in own {
+                            if let Some(n) = d.node_mut(i) {
+                                n.overrides = o;
+                            }
+                        }
+                        d.take_dirty();
+                    }
+                }
                 // The new variant's After delay interactions are fresh: they count from now.
                 self.delays_fired.retain(|(id, _)| !doc.is_ancestor(inst, *id));
                 self.swapped.insert(inst, now);
@@ -252,46 +286,259 @@ impl Presenter {
                 }
                 did
             }
+            Action::Video { dest, op, secs } => self.video_action(&doc, *dest, *op, *secs, now),
         }
     }
 
-    pub(super) fn texture(&mut self, ctx: &egui::Context, doc: &Document, id: NodeId, px_scale: f64, now: f64) -> Option<FrameTex> {
+    /// Seconds into the frame's animated GIFs, and the frame of them showing (see [`Self::texture`]).
+    fn frame_clock(&self, ctx: &egui::Context, doc: &Document, id: NodeId, now: f64) -> (f64, Option<(u64, f64)>) {
         // Animated GIFs play from when the frame arrived: a new texture when one of them moves on,
         // and a wake-up for that moment (nothing else draws frames while it shows). egui wakes a
         // display frame before the time asked for, a little earlier still at times: ask that much
         // later, and count a frame due within a few milliseconds as due.
-        let t = (now - self.arrived).max(0.0) + 0.005;
+        let t = self.media_clock(doc, id, now);
         let clock = figcraft_render::images::animation_clock(doc, id, t);
-        if let Some((_, next)) = clock {
+        // A video held still has nothing due.
+        if let Some((_, next)) = clock.filter(|c| c.1.is_finite()) {
             crate::repaint_in(ctx, next + f64::from(ctx.input(|i| i.predicted_dt)));
         }
+        (t, clock)
+    }
+
+    /// The part of the frame `id` (its whole texture covering `whole`, page units) in view
+    /// (`visible`) at the full pixel scale `px`, for a frame whose whole texture is capped below it
+    /// (see [`detail_plan`]). It is rendered on a worker ([`super::detail`]) once the view is still
+    /// (not `moving`); until it arrives the last detail at this scale stands in while it covers the
+    /// whole view (a step behind after an edit or a GIF's next frame), else the capped texture
+    /// shows alone (no sharp edge across the view).
+    pub(super) fn detail_texture(
+        &mut self,
+        ctx: &egui::Context,
+        doc: &Document,
+        id: NodeId,
+        px: f64,
+        whole: figcraft_geom::Rect,
+        visible: figcraft_geom::Rect,
+        moving: bool,
+        now: f64,
+    ) -> Option<FrameTex> {
+        // Converted back from the screen, the view can stand a rounding error outside the frame,
+        // which a detail (always inside the frame) never covers: a still view would then render a
+        // new detail every frame.
+        let visible = visible.intersect(whole);
+        let (t, clock) = self.frame_clock(ctx, doc, id, now);
+        let key = (self.rev, px.to_bits(), clock.map_or(0, |c| c.0));
+        let covers = |b: &figcraft_geom::Rect| b.x0 <= visible.x0 && b.y0 <= visible.y0 && b.x1 >= visible.x1 && b.y1 >= visible.y1;
+        self.take_detail(ctx);
+        // Text laid out before a font loaded is stale: a detail asked then is asked again. Read
+        // before the request, so a font loading while the worker renders leaves it stale.
+        let fonts = figcraft_text::layout_generation();
+        let asked = self.detail_asked.is_some_and(|a| a.id == id && a.key == key && a.fonts == fonts && covers(&a.bounds));
+        let side = ctx.input(|i| i.max_texture_side) as f64 - 2.0;
+        // No detail is needed (the frame now fits one texture, or none of it is in view): an
+        // earlier one at this scale must not stand in over the whole-frame texture.
+        let rect = detail_plan(whole, visible, px, side)?;
+        if !moving && !asked {
+            let ask = super::detail::Ask { doc: doc.clone(), id, rect, scale: texture_scale_for(rect, px, side), time: t };
+            let seq = self.detail_worker.get_or_insert_with(|| super::detail::DetailWorker::new(ctx)).submit(ask);
+            self.detail_asked = Some(super::detail::Asked { seq, id, key, bounds: rect, fonts });
+            self.take_detail(ctx);
+        }
+        self.detail.as_ref().filter(|(did, d)| *did == id && d.key.1 == key.1 && covers(&d.bounds)).map(|(_, d)| d.clone())
+    }
+
+    /// The worker's answer to the last detail asked, as the detail (none when it failed: the capped
+    /// texture then shows, and the same request is not asked again).
+    fn take_detail(&mut self, ctx: &egui::Context) {
+        if let Some(answer) = self.detail_worker.as_mut().and_then(super::detail::DetailWorker::poll) {
+            self.use_detail(ctx, answer);
+        }
+    }
+
+    fn use_detail(&mut self, ctx: &egui::Context, answer: super::detail::Answer) {
+        let Some(super::detail::Asked { seq, id, key, bounds, fonts }) = self.detail_asked else { return };
+        if answer.seq != seq {
+            return;
+        }
+        self.detail = answer.image.map(|img| {
+            let tex = ctx.load_texture(format!("present-detail-{}", id.0), img, egui::TextureOptions::LINEAR);
+            (id, FrameTex { key, tex, bounds, doc: None, fonts, used: 0 })
+        });
+    }
+
+    /// Wait for the detail asked last and take it (tests: the worker renders on its own thread).
+    #[cfg(test)]
+    pub(super) fn settle_detail(&mut self, ctx: &egui::Context) {
+        if let Some(answer) = self.detail_worker.as_mut().and_then(super::detail::DetailWorker::wait) {
+            self.use_detail(ctx, answer);
+        }
+    }
+
+    pub(super) fn texture(&mut self, ctx: &egui::Context, doc: &Document, id: NodeId, px_scale: f64, now: f64) -> Option<FrameTex> {
+        self.texture_tick += 1;
+        let tick = self.texture_tick;
+        let (t, clock) = self.frame_clock(ctx, doc, id, now);
         let key = (self.rev, px_scale.to_bits(), clock.map_or(0, |c| c.0));
-        if let Some(t) = self.textures.get(&id)
-            && t.key == key
+        // Text drawn with fonts since added lays out differently. Read before the render, so a font
+        // that loads during it makes the texture stale rather than passing as current.
+        let fonts = figcraft_text::layout_generation();
+        if let Some(cached) = self.textures.get_mut(&id)
+            && cached.key.1 == key.1
+            && cached.key.2 == key.2
+            && cached.fonts == fonts
+            && (cached.key.0 == key.0 || cached.doc.as_deref().is_some_and(|old| same_picture(old, doc, id)))
         {
-            return Some(t.clone());
+            // An edit elsewhere leaves the frame as it was: the texture stands, and the next edit is
+            // compared with the same picture.
+            cached.key.0 = key.0;
+            cached.used = tick;
+            return Some(cached.clone());
         }
         let bounds = figcraft_render::export_bounds(doc, id)?;
         let pix = figcraft_render::render_node_at(doc, id, texture_scale(ctx, bounds, px_scale), t)?;
         let img = crate::render_worker::screen_image(&pix, doc.color_profile);
+        #[cfg(test)]
+        self.uploaded.push((Some(id), img.clone()));
         let tex = ctx.load_texture(format!("present-{}", id.0), img, egui::TextureOptions::LINEAR);
-        let ft = FrameTex { key, tex, bounds };
+        let ft = FrameTex { key, tex, bounds, doc: Some(Arc::new(doc.clone())), fonts, used: tick };
         self.textures.insert(id, ft.clone());
+        self.evict_textures(id);
         Some(ft)
     }
+
+    /// Keeps at most [`MAX_TEXTURES`] whole-frame textures, the least recently drawn let go first.
+    /// Each keeps the document it was drawn from, so an unbounded set would hold a copy per frame
+    /// presented; a frame let go is only drawn again, which costs time.
+    fn evict_textures(&mut self, keep: NodeId) {
+        while self.textures.len() > MAX_TEXTURES {
+            let Some(old) =
+                self.textures.iter().filter(|(id, _)| **id != keep && **id != self.current).min_by_key(|(_, t)| t.used).map(|(id, _)| *id)
+            else {
+                break;
+            };
+            self.textures.remove(&old);
+        }
+    }
 }
+
+/// The most containers above a frame [`same_picture`] looks through.
+const MAX_DEPTH: usize = 1024;
+
+/// Frame `id` draws the same in `a` and `b`: its layers, the containers it sits in (each one as it
+/// is: a turn, a fade, a clip or a variable mode there changes its pixels), and the file's variables,
+/// styles, colour profile and images (compared by their size and bytes) are the same. A change to a
+/// node it doesn't contain, or to another frame, leaves it the same, except a pattern fill's source:
+/// a pattern draws the layer it names wherever that is, so a frame with a pattern is never the same.
+pub(crate) fn same_picture(a: &Document, b: &Document, id: NodeId) -> bool {
+    // Images compare by key, size and bytes (`ImageData`'s equality): a key that isn't a content hash
+    // doesn't promise its bytes, and a collaborator can give an image new bytes or a new size under it.
+    if a.variables != b.variables || a.styles != b.styles || a.color_profile != b.color_profile || a.images != b.images {
+        return false;
+    }
+    let (mut pa, mut pb) = (a.node(id).and_then(|n| n.parent), b.node(id).and_then(|n| n.parent));
+    for _ in 0..MAX_DEPTH {
+        match (pa.and_then(|p| a.node(p)), pb.and_then(|p| b.node(p))) {
+            (None, None) => break,
+            (Some(x), Some(y)) if pa == pb && x == y => (pa, pb) = (x.parent, y.parent),
+            _ => return false,
+        }
+    }
+    // A chain longer than the walk has ancestors nobody compared.
+    if pa.is_some() || pb.is_some() {
+        return false;
+    }
+    // A layer an edit didn't touch is the same shared node in both: no need to compare it.
+    let same = |x: Option<&Node>, y: Option<&Node>| match (x, y) {
+        (Some(x), Some(y)) => std::ptr::eq(x, y) || x == y,
+        (x, y) => x == y,
+    };
+    let (sa, sb) = (a.subtree(id), b.subtree(id));
+    let patterned = |d: &Document, ids: &[NodeId]| {
+        ids.iter().any(|x| d.node(*x).is_some_and(|n| figcraft_render::retained::pattern_sources_of(n).next().is_some()))
+    };
+    if patterned(a, &sa) || patterned(b, &sb) {
+        return false;
+    }
+    // A frame's edges snap to the sibling boxes that meet them (see `snapped_box`): such a sibling
+    // that moves, resizes or changes its fill or opacity changes the frame's pixels, though the frame
+    // didn't change. Only siblings within a unit of the frame can meet its edges (the snap tolerance
+    // is far smaller), so the others are left out.
+    if let Some((frame, _)) = a.node(id).and_then(figcraft_render::retained::snap_edge_of) {
+        let near = |e: Option<(figcraft_geom::Rect, bool)>| {
+            e.is_some_and(|(r, _)| r.x0 <= frame.x1 + 1.0 && r.x1 >= frame.x0 - 1.0 && r.y0 <= frame.y1 + 1.0 && r.y1 >= frame.y0 - 1.0)
+        };
+        let siblings = a.node(id).and_then(|n| n.parent).and_then(|p| a.node(p)).map_or(&[][..], |p| p.children.as_slice());
+        let others = || siblings.iter().filter(|c| **c != id);
+        let edge = |d: &Document, c: &NodeId| d.node(*c).and_then(figcraft_render::retained::snap_edge_of);
+        // A neighbour that meets the frame's edges can share one merged edge with others on its
+        // line, and the merged edge's opacity is all of theirs. So once one meets it, every
+        // sibling counts, not only the ones that meet it.
+        let meets = others().any(|c| near(edge(a, c)) || near(edge(b, c)));
+        if meets && others().any(|c| edge(a, c) != edge(b, c)) {
+            return false;
+        }
+    }
+    sa.len() == sb.len() && sa.iter().zip(&sb).all(|(x, y)| x == y && same(a.node(*x), b.node(*y)))
+}
+
+/// The most whole-frame textures the presenter keeps (see [`Presenter::evict_textures`]).
+pub(super) const MAX_TEXTURES: usize = 16;
 
 /// The most pixels a presented frame's texture holds (bigger prototypes, at 100% or filling the
 /// window, are drawn from a smaller texture scaled up).
 const MAX_TEXTURE_PIXELS: f64 = 16_777_216.0;
 
+/// The most pixels a detail's margin grows it to (see [`detail_plan`]): half the whole-frame cap,
+/// since the whole texture, the detail texture and the worker's render and its converted image of
+/// the detail are held at once (#2879).
+const MAX_DETAIL_PIXELS: f64 = MAX_TEXTURE_PIXELS / 2.0;
+
 /// The pixel scale, at most `px`, at which `bounds` makes a texture the GPU takes (no side past
 /// its limit) of at most [`MAX_TEXTURE_PIXELS`].
 pub(super) fn texture_scale(ctx: &egui::Context, bounds: figcraft_geom::Rect, px: f64) -> f64 {
-    let side = ctx.input(|i| i.max_texture_side) as f64 - 2.0;
+    texture_scale_for(bounds, px, ctx.input(|i| i.max_texture_side) as f64 - 2.0)
+}
+
+/// [`texture_scale`] for a GPU taking textures up to `side` pixels a side.
+pub(super) fn texture_scale_for(bounds: figcraft_geom::Rect, px: f64, side: f64) -> f64 {
     let (w, h) = (bounds.width().max(1.0), bounds.height().max(1.0));
     let s = px.min(side / w.max(h)).min((MAX_TEXTURE_PIXELS / (w * h)).sqrt());
     if s.is_finite() && s > 0.0 { s } else { 1e-3 }
+}
+
+/// The page area to draw at the full pixel scale `px` over the whole frame's capped texture, when
+/// that texture is below `px`: the part in `visible` with a margin (a quarter of its size each
+/// way, shrunk until the area makes a texture the GPU takes of at most [`MAX_DETAIL_PIXELS`]),
+/// inside `bounds`. `None` when the whole frame is already at `px`, or nothing of it is in view.
+/// When the view alone is past the caps it is returned all the same, and drawn at the scale
+/// [`texture_scale_for`] gives it (so a view up to [`MAX_TEXTURE_PIXELS`] stays at `px`). Its
+/// edges sit on the device pixels counted from `bounds`' corner, where the whole frame's texture
+/// starts, so drawn on whole device pixels the two line up (#3049).
+pub(super) fn detail_plan(bounds: figcraft_geom::Rect, visible: figcraft_geom::Rect, px: f64, side: f64) -> Option<figcraft_geom::Rect> {
+    if texture_scale_for(bounds, px, side) >= px || !(px.is_finite() && px > 0.0) {
+        return None;
+    }
+    let view = visible.intersect(bounds);
+    if !(view.width() > 0.0 && view.height() > 0.0 && view.width().is_finite() && view.height().is_finite()) {
+        return None;
+    }
+    // Grown out to the grid (never inside the view, so a still view keeps being covered).
+    let on_grid = |r: figcraft_geom::Rect| {
+        let (o, px1) = ((bounds.x0, bounds.y0), 1.0 / px);
+        let (x0, y0) = (o.0 + ((r.x0 - o.0) * px).floor() * px1, o.1 + ((r.y0 - o.1) * px).floor() * px1);
+        let (x1, y1) = (o.0 + ((r.x1 - o.0) * px).ceil() * px1, o.1 + ((r.y1 - o.1) * px).ceil() * px1);
+        figcraft_geom::Rect::new(x0.min(r.x0), y0.min(r.y0), x1.max(r.x1).min(bounds.x1), y1.max(r.y1).min(bounds.y1))
+    };
+    let fits = |r: &figcraft_geom::Rect| r.width() * px <= side && r.height() * px <= side && r.area() * px * px <= MAX_DETAIL_PIXELS;
+    let mut margin = 0.25;
+    for _ in 0..8 {
+        let r = on_grid(view.inflate(view.width() * margin, view.height() * margin).intersect(bounds));
+        if fits(&r) {
+            return Some(r);
+        }
+        margin /= 2.0;
+    }
+    Some(on_grid(view))
 }
 
 /// The first interaction index on `id` whose trigger satisfies `want`.

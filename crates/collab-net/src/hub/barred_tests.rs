@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
 
 use figcraft_collab::{Limits, Server};
 use figcraft_doc::Document;
@@ -56,7 +57,6 @@ fn a_closed_file_forgets_whom_it_barred() {
 fn a_kicked_connection_with_a_full_queue_is_shut() {
     use std::io::Read;
     use std::net::TcpListener;
-    use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc::sync_channel;
     use std::time::Duration;
@@ -103,11 +103,10 @@ fn a_kicked_connection_with_a_full_queue_is_shut() {
 fn review_followup_catalog_caps_current_new_and_historical_references() {
     use figcraft_assets::AssetRef;
     use figcraft_doc::ImageData;
-    use std::sync::Arc;
     let reference = |n: u64| AssetRef { scope: "b".repeat(64), sha256: format!("{n:064x}"), len: 1 };
     let mut doc = Document::new("Synthetic catalog budget");
     for n in 0..20_001u64 {
-        doc.images.insert(format!("{n:08}"), ImageData { asset: Some(reference(n)), bytes: Arc::new(Vec::new()), width: 1, height: 1 });
+        doc.images.insert(format!("{n:08}"), ImageData::remote(reference(n), 1, 1));
     }
     assert_eq!(super::image_catalog(&doc, [], []).len(), 20_000);
     let catalog = super::image_catalog(&doc, (30_000..70_001).map(reference), [reference(90_000)]);

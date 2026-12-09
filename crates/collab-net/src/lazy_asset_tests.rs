@@ -35,7 +35,7 @@ fn document() -> TestResult<Document> {
     let page = doc.first_page().ok_or("no page")?;
     for (key, red, x) in [("left", 231, 0.0), ("right", 19, 10_000.0)] {
         let bytes = Arc::new(picture(red)?);
-        doc.images.insert(key.into(), ImageData { asset: None, bytes, width: 32, height: 32 });
+        doc.images.insert(key.into(), ImageData::new(bytes, 32, 32));
         let node = doc.create(page, NodeKind::Rectangle, key, x, 0.0, 32.0, 32.0)?;
         doc.get_mut(node)?.fills = vec![Paint::image(key, ImageScaleMode::Fill)];
     }
@@ -47,6 +47,8 @@ fn host(doc: Document) -> std::io::Result<(Host, Invite)> {
     let token = "SyntheticAssetSessionSecret";
     let h = Host::start(
         HostConfig {
+            comment_token: None,
+            tls: false,
             addr: "127.0.0.1:0".parse().map_err(std::io::Error::other)?,
             any_port_if_taken: false,
             file: file.clone(),
@@ -85,28 +87,28 @@ fn viewport_fetches_only_visible_images_and_save_is_self_contained() {
     let (_host, invite) = host(source.clone()).unwrap();
     let (_guest, mut probe, client) = joined(invite).unwrap();
     let doc = client.document();
-    assert!(doc.images.values().all(|image| image.bytes.is_empty() && image.asset.is_some()));
-    let left = doc.images["left"].asset.as_ref().unwrap();
-    let right = doc.images["right"].asset.as_ref().unwrap();
-    assert!(cache::load(left).is_err());
-    assert!(cache::load(right).is_err());
+    assert!(doc.images.values().all(|image| image.as_in_memory().is_none() && image.remote_reference().is_some()));
+    let left = doc.images["left"].remote_reference().unwrap();
+    let right = doc.images["right"].remote_reference().unwrap();
+    assert!(cache::load(&left).is_err());
+    assert!(cache::load(&right).is_err());
     let view = figcraft_render::View { origin: (0.0, 0.0), scale: 1.0, width: 64, height: 64 };
     let rendered = Arc::new(doc.clone());
     let mut retained = figcraft_render::Retained::default();
     retained.render(&rendered, doc.first_page().unwrap(), &view, &Default::default()).unwrap();
     probe.wait("visible image", |events| events.iter().any(|e| matches!(e, Event::AssetsChanged)));
-    assert_eq!(*cache::load(left).unwrap(), *source.images["left"].bytes);
-    assert!(cache::load(right).is_err(), "off-screen data must not be requested");
+    assert_eq!(*cache::load(&left).unwrap(), *source.images["left"].bytes().unwrap());
+    assert!(cache::load(&right).is_err(), "off-screen data must not be requested");
     let (_, pix, work) = retained.render(&rendered, doc.first_page().unwrap(), &view, &Default::default()).unwrap();
     assert_ne!(work, figcraft_render::Work::Reused, "downloads must invalidate retained pixels without document edits");
     assert_eq!(pix.pixel(8, 8).unwrap().red(), 231);
     let saved = figcraft_format::save_bytes(doc, None).unwrap();
     let (reopened, issues) = figcraft_format::load_bytes(&saved).unwrap();
     assert!(issues.is_empty(), "{issues:?}");
-    assert_eq!(*reopened.images["left"].bytes, *source.images["left"].bytes);
-    assert_eq!(*reopened.images["right"].bytes, *source.images["right"].bytes);
-    assert!(reopened.images.values().all(|image| image.asset.is_none()));
-    assert!(doc.images.values().all(|image| image.bytes.is_empty()), "downloads live outside undo/document clones");
+    assert_eq!(*reopened.images["left"].bytes().unwrap(), *source.images["left"].bytes().unwrap());
+    assert_eq!(*reopened.images["right"].bytes().unwrap(), *source.images["right"].bytes().unwrap());
+    assert!(reopened.images.values().all(|image| image.remote_reference().is_none()));
+    assert!(doc.images.values().all(|image| image.as_in_memory().is_none()), "downloads live outside undo/document clones");
 }
 
 #[test]
@@ -116,12 +118,12 @@ fn crash_recovery_keeps_references_without_downloading_and_untrusted_files_canno
     let (_guest, _probe, client) = joined(invite).unwrap();
     let bytes = figcraft_format::save_recovery_bytes_with_history(client.document(), &[], &[]).unwrap();
     assert!(bytes.len() < 10_000);
-    assert!(client.document().images.values().all(|image| cache::load(image.asset.as_ref().unwrap()).is_err()));
+    assert!(client.document().images.values().all(|image| cache::load(image.remote_reference().as_ref().unwrap()).is_err()));
     assert!(figcraft_format::load_bytes(&bytes).is_err(), "ordinary opened files cannot grant access to a cache scope");
     let recovered = figcraft_format::load_recovery_bytes_with_versions(&bytes).unwrap();
     assert!(recovered.issues.is_empty(), "{:?}", recovered.issues);
     assert_eq!(recovered.doc, *client.document());
-    assert!(recovered.doc.images.values().all(|image| image.asset.is_some() && image.bytes.is_empty()));
+    assert!(recovered.doc.images.values().all(|image| image.remote_reference().is_some() && image.as_in_memory().is_none()));
 }
 
 #[test]
@@ -187,11 +189,13 @@ fn a_host_without_asset_negotiation_cannot_introduce_foreign_cache_references() 
             // Deliberately do not echo the resource extension.
             let mut ws = tungstenite::accept(socket).unwrap();
             let tungstenite::Message::Binary(bytes) = ws.read().unwrap() else { panic!("no hello") };
-            let message::ClientMsg::Hello(hello) = message::decode(&bytes, 1 << 20).unwrap() else { panic!("no hello") };
+            let message::ClientMsg::Hello(mut hello) = message::decode(&bytes, 1 << 20).unwrap() else { panic!("no hello") };
+            // Forge a manifest snapshot rather than main's inline-image DeltaSnapshot.
+            hello.client_version =
+                hello.client_version.split_whitespace().filter(|word| *word != message::DELTA_SNAPSHOT).collect::<Vec<_>>().join(" ");
             let mut doc = document().unwrap();
             for image in doc.images.values_mut() {
-                image.asset = Some(foreign.clone());
-                image.bytes = Arc::new(Vec::new());
+                *image = ImageData::remote(foreign.clone(), image.width, image.height);
             }
             let mut core = figcraft_collab::Server::new(doc, "SyntheticAssetSessionSecret", Limits::default());
             let (_, outs) = core.join_as(hello, message::Access::Edit).unwrap();
@@ -270,16 +274,16 @@ fn corrupt_and_unsolicited_asset_responses_are_refused() {
             let _ = ws.read();
         });
         let (_guest, mut probe, client) = joined(invite).unwrap();
-        let asset = client.document().images["left"].asset.as_ref().unwrap();
+        let asset = client.document().images["left"].remote_reference().unwrap();
         if requested {
-            assert!(cache::request(asset));
+            assert!(cache::request(&asset));
         }
         probe.wait("bad asset refused", |events| events.iter().any(|e| matches!(e, Event::Status(Status::Failed { .. }))));
         assert!(
             !probe.events.iter().any(|e| matches!(e, Event::Status(Status::Reconnecting { .. }))),
             "protocol violations must not reconnect to the same host"
         );
-        assert!(cache::load(asset).is_err());
+        assert!(cache::load(&asset).is_err());
         assert!(!probe.events.iter().any(|e| matches!(e, Event::AssetsChanged)));
         server.join().unwrap();
     }
@@ -310,7 +314,7 @@ fn resource_negotiation_uses_one_complete_message_above_a_mebibyte_without_chunk
     let welcome: ServerMsg = message::decode(&bytes, 4 << 20).unwrap();
     let doc = Client::join(welcome).unwrap().document().clone();
     assert_eq!(doc.name, source.name);
-    assert!(doc.images.values().all(|i| i.bytes.is_empty() && i.asset.is_some()));
+    assert!(doc.images.values().all(|i| i.as_in_memory().is_none() && i.remote_reference().is_some()));
     let _ = ws.close(None);
 }
 
@@ -332,7 +336,7 @@ fn review_uploading_a_cold_reference_fetches_its_original_only_once() {
         let tungstenite::Message::Binary(bytes) = ws.read().unwrap() else { panic!("no hello") };
         let message::ClientMsg::Hello(hello) = message::decode(&bytes, 1 << 20).unwrap() else { panic!("no hello") };
         let source = document().unwrap();
-        let payload = source.images["left"].bytes.clone();
+        let payload = source.images["left"].bytes().unwrap().clone();
         let asset = source.images["left"].reference();
         let mut core = figcraft_collab::Server::new(source, "SyntheticAssetSessionSecret", Limits::default());
         let (_, outs) = core.join_as(hello, message::Access::Edit).unwrap();
@@ -371,7 +375,7 @@ fn review_uploading_a_cold_reference_fetches_its_original_only_once() {
     });
     let (guest, _probe, client) = joined(invite).unwrap();
     let image = &client.document().images["left"];
-    assert!(cache::load(image.asset.as_ref().unwrap()).is_err());
+    assert!(cache::load(image.remote_reference().as_ref().unwrap()).is_err());
     guest.send(message::ClientMsg::Changes {
         base_seq: 0,
         batch_id: 1,
@@ -394,14 +398,20 @@ fn packed_welcomes_defer_originals_and_keep_resource_fetches_authorized() {
     message::unpack(&mut welcome, 1 << 20).unwrap();
     let client = Client::join(welcome).unwrap();
     assert_eq!(client.document().images.len(), source.images.len());
-    assert!(client.document().images.values().all(|image| image.bytes.is_empty() && image.asset.as_ref().is_some_and(|a| a.scope.is_empty())));
-    let asset = client.document().images["left"].asset.clone().unwrap();
+    assert!(
+        client
+            .document()
+            .images
+            .values()
+            .all(|image| image.as_in_memory().is_none() && image.remote_reference().as_ref().is_some_and(|a| a.scope.is_empty()))
+    );
+    let asset = client.document().images["left"].remote_reference().unwrap();
     send_binary(&mut ws, &crate::assets_wire::client(&message::ClientMsg::FetchAsset(asset.clone()), true).unwrap()).unwrap();
     loop {
         if let ServerMsg::Asset { asset: got, bytes, error } = receive(&mut ws).unwrap() {
             assert_eq!(got, asset);
             assert!(error.is_none(), "{error:?}");
-            assert_eq!(bytes.unwrap().0, source.images["left"].bytes);
+            assert_eq!(bytes.unwrap().0, source.images["left"].bytes().unwrap());
             break;
         }
     }
@@ -440,7 +450,7 @@ fn saturated_unsent_downloads_do_not_block_edits_or_keepalive() {
         let tungstenite::Message::Binary(bytes) = ws.read().unwrap() else { panic!("no hello") };
         let message::ClientMsg::Hello(hello) = message::decode(&bytes, 1 << 20).unwrap() else { panic!("no hello") };
         let source = document().unwrap();
-        let payload = source.images["left"].bytes.clone();
+        let payload = source.images["left"].bytes().unwrap().clone();
         let target = source.images["left"].reference();
         let mut core = figcraft_collab::Server::new(source, "SyntheticAssetSessionSecret", Limits::default());
         let (_, outs) = core.join_as(hello, message::Access::Edit).unwrap();
@@ -490,8 +500,8 @@ fn saturated_unsent_downloads_do_not_block_edits_or_keepalive() {
     config.limits.keepalive = Duration::from_millis(50);
     let (guest, mut probe, client) = joined_config(config).unwrap();
     let target = &client.document().images["left"];
-    let scope = target.asset.as_ref().unwrap().scope.clone();
-    assert!(cache::load(target.asset.as_ref().unwrap()).is_err());
+    let scope = target.remote_reference().as_ref().unwrap().scope.clone();
+    assert!(cache::load(target.remote_reference().as_ref().unwrap()).is_err());
     let release = guest.hold_writer().unwrap();
     // Edit precedes its own queued viewport fetches. No image buffers need allocating:
     // these two synthetic capabilities reserve 128 MiB before any bytes are sent.
@@ -582,4 +592,121 @@ fn a_cold_original_times_out_even_when_keepalives_are_answered() {
     );
     drop(guest);
     assert!(server.join().unwrap());
+}
+
+#[test]
+#[allow(clippy::result_large_err)] // tungstenite's handshake callback has this fixed error type.
+fn an_edit_waits_through_a_busy_host_instead_of_being_rejected() {
+    let _cache = isolated();
+    use tungstenite::handshake::server::{Request, Response};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let invite = Invite::new(listener.local_addr().unwrap().to_string(), crate::token::file_id().unwrap(), "SyntheticAssetSessionSecret");
+    let server = std::thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut ws = tungstenite::accept_hdr(socket, |_: &Request, mut response: Response| {
+            response.headers_mut().insert("X-FigCraft-Assets", crate::assets_wire::PROTOCOL.parse().unwrap());
+            Ok(response)
+        })
+        .unwrap();
+        let tungstenite::Message::Binary(bytes) = ws.read().unwrap() else { panic!("no hello") };
+        let message::ClientMsg::Hello(hello) = message::decode(&bytes, 1 << 20).unwrap() else { panic!("no hello") };
+        let source = document().unwrap();
+        let payload = source.images["left"].bytes().unwrap().clone();
+        let asset = source.images["left"].reference();
+        let mut core = figcraft_collab::Server::new(source, "SyntheticAssetSessionSecret", Limits::default());
+        let (_, outs) = core.join_as(hello, message::Access::Edit).unwrap();
+        for out in outs {
+            if let figcraft_collab::Outgoing::To(_, welcome @ ServerMsg::Welcome { .. }) = out {
+                ws.send(tungstenite::Message::Binary(crate::assets_wire::server(&welcome, true, true).unwrap().into())).unwrap();
+            }
+        }
+        let mut fetches = 0;
+        loop {
+            let tungstenite::Message::Binary(bytes) = ws.read().unwrap() else { continue };
+            match message::decode::<message::ClientMsg>(&bytes, 1 << 20).unwrap() {
+                message::ClientMsg::FetchAsset(_) => {
+                    fetches += 1;
+                    // The first request finds the host's disk readers saturated.
+                    let (bytes, error) = if fetches == 1 {
+                        (None, Some(crate::assets_wire::READ_BUSY.into()))
+                    } else {
+                        (Some(figcraft_assets::Blob(payload.clone())), None)
+                    };
+                    let reply = ServerMsg::Asset { asset: asset.clone(), bytes, error };
+                    ws.send(tungstenite::Message::Binary(message::encode(&reply).unwrap().into())).unwrap();
+                }
+                message::ClientMsg::Changes { changes, .. } => {
+                    assert!(changes.iter().any(|c| matches!(c, figcraft_collab::Change::Image(i) if i.bytes.is_some())));
+                    return fetches;
+                }
+                _ => {}
+            }
+        }
+    });
+    let (guest, _probe, client) = joined(invite).unwrap();
+    let image = &client.document().images["left"];
+    assert!(cache::load(image.remote_reference().as_ref().unwrap()).is_err());
+    guest.send(message::ClientMsg::Changes {
+        base_seq: 0,
+        batch_id: 1,
+        changes: vec![figcraft_collab::Change::Image(figcraft_collab::change::ImageChange::of("left", image))],
+    });
+    assert_eq!(server.join().unwrap(), 2, "a busy reply is asked again, then the edit is sent");
+    drop(guest);
+}
+
+#[test]
+#[allow(clippy::result_large_err)]
+fn leaving_never_sends_later_edits_past_a_deferred_original() {
+    use tungstenite::handshake::server::{Request, Response};
+    let _cache = isolated();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let invite = Invite::new(listener.local_addr().unwrap().to_string(), crate::token::file_id().unwrap(), "SyntheticAssetSessionSecret");
+    let (ready, fetched) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut ws = tungstenite::accept_hdr(socket, |_: &Request, mut response: Response| {
+            response.headers_mut().insert("X-FigCraft-Assets", crate::assets_wire::PROTOCOL.parse().unwrap());
+            Ok(response)
+        })
+        .unwrap();
+        let tungstenite::Message::Binary(bytes) = ws.read().unwrap() else { panic!("no hello") };
+        let message::ClientMsg::Hello(hello) = message::decode(&bytes, 1 << 20).unwrap() else { panic!("no hello") };
+        let mut core = figcraft_collab::Server::new(document().unwrap(), "SyntheticAssetSessionSecret", Limits::default());
+        let (_, outs) = core.join_as(hello, message::Access::Edit).unwrap();
+        for out in outs {
+            if let figcraft_collab::Outgoing::To(_, welcome @ ServerMsg::Welcome { .. }) = out {
+                ws.send(tungstenite::Message::Binary(crate::assets_wire::server(&welcome, true, true).unwrap().into())).unwrap();
+            }
+        }
+        let mut batches = Vec::new();
+        let mut notified = false;
+        while let Ok(frame) = ws.read() {
+            let tungstenite::Message::Binary(bytes) = frame else { continue };
+            match message::decode::<message::ClientMsg>(&bytes, 1 << 20).unwrap() {
+                message::ClientMsg::FetchAsset(_) if !notified => {
+                    ready.send(()).unwrap();
+                    notified = true;
+                }
+                message::ClientMsg::Ping => {
+                    ws.send(tungstenite::Message::Binary(message::encode(&ServerMsg::Pong).unwrap().into())).unwrap();
+                }
+                message::ClientMsg::Changes { batch_id, .. } => batches.push(batch_id),
+                _ => {}
+            }
+        }
+        batches
+    });
+    let (mut guest, _probe, client) = joined(invite).unwrap();
+    guest.send(message::ClientMsg::Changes {
+        base_seq: 0,
+        batch_id: 1,
+        changes: vec![figcraft_collab::Change::Image(figcraft_collab::change::ImageChange::of("left", &client.document().images["left"]))],
+    });
+    fetched.recv_timeout(Duration::from_secs(5)).unwrap();
+    guest.send(message::ClientMsg::Changes { base_seq: 0, batch_id: 2, changes: Vec::new() });
+    guest.leave();
+    assert!(server.join().unwrap().is_empty(), "leaving cannot skip a blocked earlier batch to send a later one");
 }

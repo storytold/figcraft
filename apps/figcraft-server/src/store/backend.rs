@@ -100,6 +100,9 @@ impl Backend for Store {
         // A refusal changes nothing in the document: it counts toward the log's size (bytes), but
         // not toward the entries that make a snapshot rewrite worthwhile.
         log.entries += journal.iter().filter(|j| !matches!(j, figcraft_collab::Journal::Refused { .. })).count();
+        if journal.iter().any(super::is_branch_journal) {
+            log.branch_dirty = true;
+        }
         log.dirty = true;
         e.meta.updated = now();
         if log.entries >= after || log.bytes + log.pending.len() as u64 >= max_bytes {
@@ -121,10 +124,10 @@ impl Backend for Store {
         let compact = self.files.get_mut(file).is_some_and(|entry| {
             let snapshot_seq = entry.meta.seq;
             entry.log.as_mut().is_some_and(|log| {
-                // Issued client ids and refusals are durable in the log; only edits need a
-                // new image-bearing snapshot. Still try a snapshot if syncing the log failed.
+                // Issued client ids and refusals are durable in the log; edits (on main or
+                // shared branches) need a new snapshot. Still try a snapshot if syncing failed.
                 synced = flush_log(file, log).is_ok();
-                !synced || (log.dirty && server.seq() > snapshot_seq)
+                !synced || (log.dirty && (server.seq() > snapshot_seq || log.branch_dirty))
             })
         });
         if compact {
@@ -142,6 +145,14 @@ impl Backend for Store {
         // Everyone just left: idle time counts from now.
         self.touch(file);
         true
+    }
+
+    fn wake_at(&self) -> Option<std::time::Instant> {
+        self.unpark_at()
+    }
+
+    fn wake(&mut self) {
+        self.unpark_due();
     }
 
     fn stop(&mut self, open: Vec<(&str, &mut Server)>) {
@@ -208,6 +219,20 @@ impl Backend for Store {
     fn hosted(&mut self, ip: IpAddr, owns: Option<&str>, req: Admin, open: &dyn Fn(&str) -> Option<OpenFile>) -> Handled {
         let failed = |reason: &str| Handled::from(AdminReply::Failed { reason: reason.to_string() });
         let file = match &req {
+            // A workspace for the team: published straight to the team list, kept as with the key.
+            Admin::Publish { name, snapshot } if self.cfg.hosting.team_publish => {
+                if !self.abuse.allow(ip, Action::Admin, self.clock()) {
+                    log::info!("event=refused ip={ip} reason=admin_per_address");
+                    return failed(BUSY_ADMIN);
+                }
+                return match self.publish_team(name, snapshot) {
+                    Ok((file, edit, view, owner)) => AdminReply::Hosted { file, edit, view, owner, expires: None }.into(),
+                    Err(e) => {
+                        log::info!("event=publish_refused ip={ip} reason={e:?}");
+                        failed(&e)
+                    }
+                };
+            }
             Admin::Publish { name, snapshot } => {
                 return match self.publish_open(ip, name, snapshot) {
                     Ok((file, edit, view, owner)) => {
@@ -307,6 +332,8 @@ impl Backend for Store {
             LibraryReq::Actions => self.library_actions(file).map_or_else(failed, LibraryReply::Actions),
             LibraryReq::ReportAssets(a) => self.report_assets(file, a).map_or_else(failed, |()| LibraryReply::Noted),
             LibraryReq::Assets => self.library_assets(file).map_or_else(failed, LibraryReply::Assets),
+            LibraryReq::ReportAssetActions(a) => self.report_asset_actions(file, a).map_or_else(failed, |()| LibraryReply::Noted),
+            LibraryReq::AssetActions => self.library_asset_actions(file).map_or_else(failed, LibraryReply::AssetActions),
         }
     }
 

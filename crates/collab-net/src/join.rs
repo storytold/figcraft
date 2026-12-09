@@ -213,7 +213,9 @@ pub(crate) type Resuming = Mutex<Option<Resume>>;
 /// was.
 pub(crate) fn hello(cfg: &GuestConfig, resume: &Resuming) -> ClientMsg {
     let mut hello = Client::hello(&cfg.invite.file, &cfg.invite.token, &cfg.name, "");
-    if let (ClientMsg::Hello(h), Some(r)) = (&mut hello, resume.lock().ok().and_then(|r| *r)) {
+    // A legacy host supplied no reconnect credential and cannot read the new Resume field.
+    // Re-authenticate with the share link instead of claiming an unauthenticated client id.
+    if let (ClientMsg::Hello(h), Some(r)) = (&mut hello, resume.lock().ok().and_then(|r| *r).filter(|r| r.secret != 0)) {
         h.resume = Some(r);
     }
     hello
@@ -285,6 +287,7 @@ pub(crate) fn take(mut m: ServerMsg, cfg: &GuestConfig, inbox: &Inbox, seen: &mu
                 network: !inv.loopback(),
                 access,
                 view: None,
+                comment: None,
             };
             seen.peers = peers.clone();
             // The sync client keeps the roster of the welcome it is handed: the bounded one.
@@ -337,11 +340,12 @@ pub(crate) fn take(mut m: ServerMsg, cfg: &GuestConfig, inbox: &Inbox, seen: &mu
             }
             inbox.push(Event::Sync(m));
         }
-        ServerMsg::Reject { .. } => inbox.push(Event::Sync(m)),
+        ServerMsg::Reject { .. } | ServerMsg::Branches(_) | ServerMsg::Branch(_) | ServerMsg::BranchVersion(_) => inbox.push(Event::Sync(m)),
         // Checked again by the engine (the host is as untrusted as any peer).
         ServerMsg::Signal { client_id, signal } => inbox.push(Event::Signal(client_id, signal)),
         ServerMsg::Hosting(info) => inbox.push(Event::Hosting(*info)),
         ServerMsg::Reported { error } => inbox.push(Event::Reported(error)),
+        ServerMsg::LibraryPublished { library, version } => inbox.push(Event::LibraryPublished { library, version }),
         // Answers for managing and library connections, and to a join code: not this one's.
         ServerMsg::Pong
         | ServerMsg::Admin(_)

@@ -142,6 +142,45 @@ fn branching_alias_chains_are_walked_once_per_variable() {
 }
 
 #[test]
+fn a_missing_family_names_the_family_that_draws_it() {
+    figcraft_text::scan_system_fonts();
+    if figcraft_text::has_family("SF Pro") {
+        eprintln!("skipped: SF Pro is installed");
+        return;
+    }
+    let mut s = Session::new();
+    text(&mut s, "SF Pro");
+    // Named and empty styles side by side: each is looked up as it draws.
+    for style in ["Bold", ""] {
+        let id = text(&mut s, "SF Pro");
+        if let NodeKind::Text(t) = &mut s.doc_mut().unwrap().get_mut(id).unwrap().kind {
+            t.style.font_style = style.into();
+        }
+    }
+    text(&mut s, "FigCraft Missing Stand-in");
+    let r = s.execute("text.missingFonts", &json!({})).unwrap();
+    let shown_in = |family: &str| r["families"].as_array().unwrap().iter().find(|f| f["family"] == family).unwrap()["shownIn"].clone();
+    // What it names is what draws its text, in each style it is set in, each family once.
+    let drawn = |family: &str, styles: &[&str]| {
+        let families: BTreeSet<String> = styles.iter().filter_map(|st| figcraft_text::find_face(family, st).map(|f| f.family.clone())).collect();
+        json!(families)
+    };
+    let regular =
+        s.doc().unwrap().nodes().find_map(|n| if let NodeKind::Text(t) = &n.kind { Some(t.style.font_style.clone()) } else { None }).unwrap();
+    assert_eq!(shown_in("SF Pro"), drawn("SF Pro", &[&regular, "Bold", ""]));
+    assert_eq!(shown_in("FigCraft Missing Stand-in"), drawn("FigCraft Missing Stand-in", &[&regular]), "other families: the default face's");
+    // Where Inter draws all three styles from one family, that is the one named. (A weight
+    // installed as a family of its own, "Inter Bold", is named as well: see the text crate's test.)
+    if drawn("Inter", &[&regular, "Bold", ""]) == json!(["Inter"]) {
+        assert_eq!(shown_in("SF Pro"), json!(["Inter"]));
+    }
+    // The same by name, whatever the order of the list.
+    for m in missing(s.doc().unwrap()) {
+        assert_eq!(json!(m.shown_in), shown_in(&m.family), "{}", m.family);
+    }
+}
+
+#[test]
 fn needs_an_open_document() {
     let mut s = Session::empty();
     assert!(s.execute("text.missingFonts", &json!({})).is_err());
@@ -226,12 +265,12 @@ fn fonts_load_from_files_and_rescans_report_new_families() {
     assert!(s.execute("text.loadFont", &json!({"data": "bm90IGEgZm9udA=="})).is_err(), "not a font file");
     assert!(s.execute("text.loadFont", &json!({"data": "%%%"})).is_err());
     assert!(s.execute("text.loadFont", &json!({"path": "no-such-dir/x.ttf"})).is_err());
-    if let Some(f) = figcraft_text::CRAFT_FONTS.first() {
-        use base64::Engine as _;
-        let data = base64::engine::general_purpose::STANDARD.encode(f.bytes);
-        let r = s.execute("text.loadFont", &json!({"data": data})).unwrap();
-        assert_eq!(r["families"].as_array().map(Vec::len), Some(1));
-    }
+    // A family of its own: a loaded font wins over the installed faces of its family, so loading
+    // a built-in one (Inter) would change how every test running beside this one measures text.
+    use base64::Engine as _;
+    let data = base64::engine::general_purpose::STANDARD.encode(crate::text_behaviour_tests::synthetic_mono_font("FigCraft Load Test"));
+    let r = s.execute("text.loadFont", &json!({"data": data})).unwrap();
+    assert_eq!(r["families"], json!(["FigCraft Load Test"]));
     let r = s.execute("text.rescanFonts", &json!({})).unwrap();
     assert!(r["added"].is_array());
 }

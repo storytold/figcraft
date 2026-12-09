@@ -11,12 +11,12 @@
 
 use std::io;
 use std::net::TcpStream;
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use figcraft_collab::message::{self, ClientMsg, HostInfo, Presence, ServerMsg};
+use figcraft_collab::message::{self, ClientMsg, HostInfo, Presence};
 use figcraft_doc::Document;
 use figcraft_engine::live::{Event, Published, Status};
 use tungstenite::Message;
@@ -28,10 +28,11 @@ use crate::invite::{Endpoint, Invite};
 pub use crate::join::GuestConfig;
 use crate::join::{Next, Outcome, Resuming, Seen, Taken, after, closed, hello, resolved, take, too_large, unresolved};
 use crate::manage;
-use crate::net::{Duplex, NetLimits, config, shutdown};
+use crate::net::{Duplex, NetLimits, Sending, config, shutdown};
 use crate::requests;
 pub use crate::requests::Publish;
 use crate::throttle::{PRESENCE_INTERVAL, Paced, Throttle, earliest};
+use figcraft_collab::message::ServerMsg;
 
 /// A joined (or joining) session. Dropping it leaves.
 pub struct Guest {
@@ -41,6 +42,7 @@ pub struct Guest {
 
 enum Cmd {
     Fetch(u64, figcraft_assets::AssetRef),
+    Busy(u64, figcraft_assets::AssetRef),
     AssetDone(u64),
     #[cfg(test)]
     Hold(Sender<()>, Receiver<()>),
@@ -107,7 +109,7 @@ impl Guest {
         let me = tx.clone();
         let thread = std::thread::Builder::new().name("live-publish".into()).spawn(move || {
             inbox.push(Event::Status(Status::Connecting));
-            let (cfg, published, hosting) = match upload(&job, cfg) {
+            let (cfg, published, hosting) = match Sending::new(inbox.clone()).count(|| upload(&job, cfg)) {
                 Ok(done) => done,
                 Err(e) => return inbox.push(Event::Status(Status::Failed { reason: format!("Couldn't publish to the server: {e}") })),
             };
@@ -184,6 +186,7 @@ impl Drop for Guest {
 
 /// How long leaving keeps sending what was waiting its turn.
 const LEAVE_DRAIN: Duration = Duration::from_secs(10);
+const BUSY_RETRY: Duration = Duration::from_millis(250);
 
 /// A connected socket: reader and writer ends.
 struct Conn {
@@ -287,8 +290,18 @@ fn session(
 ) -> Outcome {
     let Conn { reader, mut writer, sock } = c;
     let requests: Requests = Arc::default();
+    let upload = Arc::new(Mutex::new(Upload::default()));
+    let sending = Sending::new(inbox.clone());
     let reader = {
-        let ctx = ReaderCtx { inbox: inbox.clone(), tx: me.clone(), epoch, cfg: cfg.clone(), resume: resume.clone(), requests: requests.clone() };
+        let ctx = ReaderCtx {
+            inbox: inbox.clone(),
+            tx: me.clone(),
+            epoch,
+            cfg: cfg.clone(),
+            resume: resume.clone(),
+            requests: requests.clone(),
+            upload: upload.clone(),
+        };
         match std::thread::Builder::new().name("live-guest-read".into()).spawn(move || read_loop(reader, &ctx)) {
             Ok(t) => t,
             Err(e) => {
@@ -314,20 +327,15 @@ fn session(
         loop {
             let ping_at = last_ping + cfg.limits.keepalive;
             let edit_at = if deferred.is_some() { retry_at } else { paced.due() };
-            let wake = earliest([throttle.due(), Some(ping_at), edit_at]).unwrap_or(ping_at);
+            let asset_wake = fetch_wake(welcomed, &requests, &asset_queue);
+            let wake = earliest([throttle.due(), Some(ping_at), edit_at, asset_wake]).unwrap_or(ping_at);
             let mut out = None;
             match rx.recv_timeout(wake.saturating_duration_since(Instant::now())) {
                 Ok(Cmd::Fetch(e, asset)) if e == epoch && writer.get_ref().assets => {
                     if figcraft_assets::cache::load(&asset).is_ok() {
                         continue;
                     }
-                    if !requests.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&asset) && !asset_queue.contains(&asset) {
-                        if asset_queue.len() < 512 {
-                            asset_queue.push_back(asset);
-                        } else {
-                            figcraft_assets::cache::failed(&asset, "the image queue is full; try again in a moment");
-                        }
-                    }
+                    queue_fetch(&mut asset_queue, &requests, asset, Instant::now());
                 }
                 #[cfg(test)]
                 Ok(Cmd::Hold(ready, gate)) => {
@@ -337,6 +345,8 @@ fn session(
                 #[cfg(test)]
                 Ok(Cmd::ExpireAssetWait) => asset_wait.deadline = Some(Instant::now()),
                 Ok(Cmd::AssetDone(e)) if e == epoch => {}
+                Ok(Cmd::Busy(e, asset)) if e == epoch => queue_fetch(&mut asset_queue, &requests, asset, Instant::now() + BUSY_RETRY),
+                Ok(Cmd::Busy(_, asset)) => figcraft_assets::cache::failed(&asset, "the image's connection changed"),
                 Ok(Cmd::Fetch(_, asset)) => figcraft_assets::cache::failed(&asset, "the image's connection changed or does not support downloads"),
                 Ok(Cmd::AssetDone(_)) => {}
                 Ok(Cmd::Send(m)) if welcomed => paced.push(m),
@@ -354,10 +364,10 @@ fn session(
                 }
                 Ok(Cmd::Lost(e, o)) if e == epoch => break o,
                 Ok(Cmd::Leave) | Err(RecvTimeoutError::Disconnected) => {
-                    if let Some(m) = deferred.take() {
-                        let _ = send_edit(&mut writer, &m, &requests, inbox, &scope);
+                    let can_drain = deferred.take().is_none_or(|m| matches!(send_edit(&mut writer, &m, &requests, inbox, &scope), EditSend::Sent));
+                    if can_drain {
+                        leave_paced(&mut writer, &mut paced, &requests, inbox, &scope);
                     }
-                    leave_paced(&mut writer, &mut paced, &requests, inbox, &scope);
                     let _ = writer.close(Some(CloseFrame { code: CloseCode::Normal, reason: "".into() }));
                     break Outcome::Left;
                 }
@@ -372,9 +382,13 @@ fn session(
                 break Outcome::Retry("the image download timed out".into());
             }
             let mut sent = true;
+            let mut uploaded = false;
             while sent {
                 let Some(m) = deferred.take().or_else(|| paced.take_due(now)) else { break };
-                match send_edit(&mut writer, &m, &requests, inbox, &scope) {
+                upload_lock(&upload).sending = true;
+                let result = sending.count(|| send_edit(&mut writer, &m, &requests, inbox, &scope));
+                uploaded |= matches!(result, EditSend::Sent);
+                match result {
                     EditSend::Sent => {
                         retry_at = None;
                         asset_wait.deadline = None;
@@ -390,11 +404,17 @@ fn session(
                     EditSend::Disconnected => sent = false,
                 }
             }
+            let mut u = upload_lock(&upload);
+            u.sending = false;
+            if uploaded {
+                u.ended = Some(Instant::now());
+            }
+            drop(u);
             if !sent {
                 break Outcome::Retry("the connection dropped".into());
             }
             while requests.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len() < 2 && welcomed {
-                let Some(asset) = asset_queue.pop_front() else { break };
+                let Some((asset, _)) = asset_queue.iter().position(|(_, at)| *at <= now).and_then(|i| asset_queue.remove(i)) else { break };
                 if figcraft_assets::cache::load(&asset).is_ok() {
                     continue;
                 }
@@ -404,6 +424,9 @@ fn session(
                 }
             }
 
+            if deferred.is_none() && paced.due().is_none() {
+                sending.clear();
+            }
             let out = out.or_else(|| throttle.take_due(now));
             let ok = out.is_none_or(|p| send(&mut writer, &ClientMsg::Presence(p), &requests));
             let ok = ok
@@ -418,9 +441,11 @@ fn session(
     } else {
         Outcome::Retry("the connection dropped".into())
     };
+    // What this connection had waiting is gone with it: no progress outlives it.
+    sending.clear();
     shutdown(&sock);
     let _ = reader.join();
-    for asset in asset_queue {
+    for (asset, _) in asset_queue {
         figcraft_assets::cache::failed(&asset, "the image's session disconnected");
     }
     outcome
@@ -445,6 +470,32 @@ fn leave_paced(writer: &mut WebSocket<Duplex>, paced: &mut Paced<ClientMsg>, req
         } else {
             return;
         }
+    }
+}
+
+/// When the next queued original may be requested: none while two are in flight (an answer
+/// wakes the writer) or before the welcome; a busy host's retry waits until its time.
+fn fetch_wake(welcomed: bool, requests: &Requests, queue: &std::collections::VecDeque<(figcraft_assets::AssetRef, Instant)>) -> Option<Instant> {
+    if !welcomed || requests.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len() >= 2 {
+        return None;
+    }
+    queue.iter().map(|(_, at)| *at).min()
+}
+
+/// Queue an original to request at `at`, unless it is already asked for or queued.
+fn queue_fetch(
+    queue: &mut std::collections::VecDeque<(figcraft_assets::AssetRef, Instant)>,
+    requests: &Requests,
+    asset: figcraft_assets::AssetRef,
+    at: Instant,
+) {
+    if requests.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&asset) || queue.iter().any(|(a, _)| a == &asset) {
+        return;
+    }
+    if queue.len() < 512 {
+        queue.push_back((asset, at));
+    } else {
+        figcraft_assets::cache::failed(&asset, "the image queue is full; try again in a moment");
     }
 }
 
@@ -526,6 +577,7 @@ fn send_result(ws: &mut WebSocket<Duplex>, msg: &ClientMsg, _requests: &Requests
     let bytes = crate::assets_wire::client(msg, ws.get_ref().assets).map_err(|reason| {
         if crate::assets_wire::missing(msg).is_ok_and(|assets| !assets.is_empty()) { SendError::Deferred } else { SendError::Unavailable(reason) }
     })?;
+    crate::net::queued(bytes.len());
     crate::net::send_binary(ws, &bytes).map_err(|_| SendError::Disconnected)
 }
 
@@ -536,6 +588,36 @@ struct ReaderCtx {
     epoch: u64,
     cfg: GuestConfig,
     resume: Arc<Resuming>,
+    upload: Arc<Mutex<Upload>>,
+}
+
+/// The writer's uploads, which excuse the host's silence: a large change on a slow link keeps the
+/// writer busy for longer than the idle timeout, and the host has nothing to say until it is whole
+/// (#1382). The write timeout still ends a connection that stops taking it.
+#[derive(Default)]
+struct Upload {
+    sending: bool,
+    /// When the last upload ended.
+    ended: Option<Instant>,
+}
+
+fn upload_lock(u: &Mutex<Upload>) -> std::sync::MutexGuard<'_, Upload> {
+    u.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Upload {
+    /// Whether the host's silence at this moment is excused: an upload is under way, or one ended
+    /// less than `idle` ago (the host may still be taking it in) and this silence hasn't been
+    /// excused that way yet (`once`, which hearing from the host clears): a steady stream of
+    /// small changes doesn't keep a dead connection open.
+    fn excuses(&self, idle: Duration, once: &mut bool) -> bool {
+        if self.sending {
+            return true;
+        }
+        let after = !*once && self.ended.is_some_and(|t| t.elapsed() < idle);
+        *once |= after;
+        after
+    }
 }
 
 fn read_loop(mut ws: WebSocket<Duplex>, ctx: &ReaderCtx) {
@@ -548,9 +630,10 @@ fn read_loop(mut ws: WebSocket<Duplex>, ctx: &ReaderCtx) {
     let loader: Arc<figcraft_assets::cache::Loader> = Arc::new(move |asset| tx.send(Cmd::Fetch(epoch, asset)).is_ok());
     let scope = session_scope(&ctx.cfg);
     figcraft_assets::cache::register_scope(&scope, &loader);
+    let mut excused = false;
     let outcome = loop {
-        match ws.read() {
-            Ok(Message::Binary(b)) => match message::decode::<ServerMsg>(&b, ctx.cfg.limits.max_server_message) {
+        match ws.read().inspect(|_| excused = false) {
+            Ok(Message::Binary(b)) => match message::decode_server(&b, ctx.cfg.limits.max_server_message) {
                 Ok(mut m) => {
                     if let Err(outcome) = crate::join::unpack_message(&mut m, &ctx.cfg) {
                         break outcome;
@@ -568,6 +651,10 @@ fn read_loop(mut ws: WebSocket<Duplex>, ctx: &ReaderCtx) {
                                     break Outcome::Failed(reason);
                                 }
                             },
+                            None if error.as_deref() == Some(crate::assets_wire::READ_BUSY) => {
+                                let _ = ctx.tx.send(Cmd::Busy(ctx.epoch, asset));
+                                continue;
+                            }
                             _ => figcraft_assets::cache::unavailable(&asset, error.as_deref().unwrap_or("the host has no bytes for this image")),
                         }
                         let _ = ctx.tx.send(Cmd::AssetDone(ctx.epoch));
@@ -604,6 +691,11 @@ fn read_loop(mut ws: WebSocket<Duplex>, ctx: &ReaderCtx) {
             Ok(Message::Text(_)) => break Outcome::Failed("the host sent a text message".into()),
             Ok(_) => {}
             Err(tungstenite::Error::Capacity(_)) => break too_large(&ctx.cfg.limits),
+            // Quiet while our own upload is under way, or just after it: keep waiting, the read
+            // resumes where it was.
+            Err(tungstenite::Error::Io(e))
+                if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+                    && upload_lock(&ctx.upload).excuses(ctx.cfg.limits.idle_timeout, &mut excused) => {}
             Err(e) => break Outcome::Retry(e.to_string()),
         }
     };

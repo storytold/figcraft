@@ -77,8 +77,7 @@ fn app_owned_recovery_keeps_a_published_library_using_the_same_cached_image() {
     let mut image = doc.published.as_ref().unwrap().doc.images[&hash].clone();
     let mut asset = image.reference();
     asset.scope = figcraft_assets::AssetRef::of(b"synthetic library recovery scope").sha256;
-    image.asset = Some(asset.clone());
-    image.bytes = Arc::new(Vec::new());
+    image = figcraft_doc::ImageData::remote(asset.clone(), image.width, image.height);
     doc.images.insert(hash.clone(), image);
     doc.get_mut(tile).unwrap().fills = vec![Paint::image(hash.clone(), ImageScaleMode::Fill)];
     let bytes = crate::save_recovery_bytes_with_history(&doc, &[], &[]).unwrap();
@@ -86,7 +85,7 @@ fn app_owned_recovery_keeps_a_published_library_using_the_same_cached_image() {
     let loaded = crate::load_recovery_bytes_with_versions(&bytes).unwrap();
     assert!(loaded.issues.is_empty(), "{:?}", loaded.issues);
     let library = loaded.doc.published.as_ref().expect("recovery must retain the published library");
-    assert_eq!(library.doc.images[&hash].asset.as_ref(), Some(&asset));
+    assert!(library.doc.images[&hash].reference().same_content(&asset));
 }
 
 fn back_with(bytes: &[u8]) -> Document {
@@ -99,7 +98,7 @@ fn replace_member(zip_bytes: &[u8], name: &str, bytes: Option<&[u8]>) -> Vec<u8>
     let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     for i in 0..src.len() {
         let mut f = src.by_index(i).unwrap();
-        let n = f.name().to_string();
+        let n = f.name().expect("ZIP member name").to_string();
         let mut data = Vec::new();
         f.read_to_end(&mut data).unwrap();
         let data = if n == name { bytes.map(<[u8]>::to_vec) } else { Some(data) };
@@ -177,12 +176,13 @@ fn review_ordinary_save_keeps_a_library_from_a_lazy_document_readable() {
     let image = Arc::make_mut(&mut lib.doc).images.get_mut(&key).unwrap();
     let mut asset = image.reference();
     asset.scope = figcraft_assets::file_scope("wss://library.example/", "test");
-    image.asset = Some(asset);
-    let expected = image.bytes.clone();
+    let expected = image.bytes().unwrap();
+    figcraft_assets::cache::store(&asset, &expected).unwrap();
+    *image = figcraft_doc::ImageData::remote(asset, image.width, image.height);
     let saved = save_bytes(&doc, None).unwrap();
     let (back, issues) = load_bytes(&saved).unwrap();
     assert!(issues.is_empty(), "{issues:?}");
-    assert_eq!(back.published.as_ref().unwrap().doc.images[&key].bytes, expected);
-    assert_eq!(read_library(std::io::Cursor::new(saved)).unwrap().unwrap().doc.images[&key].bytes, expected);
-    assert!(doc.published.unwrap().doc.images[&key].asset.is_some());
+    assert_eq!(back.published.as_ref().unwrap().doc.images[&key].bytes().unwrap(), expected);
+    assert_eq!(read_library(std::io::Cursor::new(saved)).unwrap().unwrap().doc.images[&key].bytes().unwrap(), expected);
+    assert!(doc.published.unwrap().doc.images[&key].remote_reference().is_some());
 }

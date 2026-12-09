@@ -10,6 +10,8 @@ use serde_json::{Value, json};
 use crate::control::{ControlReply, ControlRequest};
 use crate::{FigApp, NoServices};
 
+mod branch_close;
+
 /// One main-window frame, as the desktop app runs it; `close` asks the window to close. Returns
 /// the commands the frame sent the main window.
 fn frame(ctx: &egui::Context, app: &mut FigApp, close: bool) -> Vec<egui::ViewportCommand> {
@@ -17,8 +19,9 @@ fn frame(ctx: &egui::Context, app: &mut FigApp, close: bool) -> Vec<egui::Viewpo
     if close {
         input.viewports.insert(ViewportId::ROOT, ViewportInfo { events: vec![ViewportEvent::Close], ..Default::default() });
     }
+    app.before_input(ctx);
     let mut out = ctx.run_ui(input, |ui| {
-        crate::windows::on_close_request(app, ui.ctx());
+        app.close_path(ui.ctx());
         app.ui(ui);
     });
     out.textures_delta.clear();
@@ -28,7 +31,7 @@ fn frame(ctx: &egui::Context, app: &mut FigApp, close: bool) -> Vec<egui::Viewpo
 /// A control request queued for the UI, and where its reply arrives.
 fn request(app: &mut FigApp, method: &str, params: Value) -> Receiver<ControlReply> {
     let (reply, rx) = channel();
-    app.control_queue.push(ControlRequest { id: json!(1), method: method.into(), params, reply, state: Default::default() });
+    app.control_queue.push(ControlRequest { roots: None, id: json!(1), method: method.into(), params, reply, state: Default::default() });
     rx
 }
 
@@ -52,7 +55,7 @@ fn names(app: &FigApp) -> Vec<String> {
 fn closing_a_window_in_the_presenter_shows_the_unsaved_changes_dialog() {
     let mut session = Session::new();
     let frame_id = session.execute("node.create", &json!({"type": "frame", "width": 402, "height": 874})).unwrap()["id"].clone();
-    let ctx = egui::Context::default();
+    let ctx = crate::framework::headless_context();
     let mut app = FigApp::new(session, Box::new(NoServices));
     frame(&ctx, &mut app, false);
     app.session.execute("proto.present", &json!({"start": frame_id})).unwrap();
@@ -73,7 +76,7 @@ fn windows_hold_tabs_and_close_with_their_files() {
     for n in ["A", "B", "C"] {
         s.execute("file.new", &json!({"name": n})).unwrap();
     }
-    let ctx = egui::Context::default();
+    let ctx = crate::framework::headless_context();
     // As eframe does where windows are native.
     ctx.set_embed_viewports(false);
     let mut app = FigApp::new(s, Box::new(NoServices));
@@ -107,6 +110,68 @@ fn windows_hold_tabs_and_close_with_their_files() {
     assert_eq!(app.session.ds().unwrap().doc.name, "A");
 }
 
+/// The viewport builder one main-window frame gives window `id`.
+fn builder_of(ctx: &egui::Context, app: &mut FigApp, id: u64) -> egui::ViewportBuilder {
+    app.before_input(ctx);
+    let mut out = ctx.run_ui(RawInput::default(), |ui| app.ui(ui));
+    out.textures_delta.clear();
+    out.viewport_output.remove(&crate::windows::viewport(id)).expect("the window is shown").builder
+}
+
+/// Asserts another window opens where it is placed and then is never moved or resized by the app
+/// as the person moves it: the place it reports, a frame late and in the points of the screen it
+/// was on, used to go back to it as a move, which fought a drag and, between screens of different
+/// scales, threw the window back across (#1318).
+#[test]
+fn another_window_moved_by_the_person_gets_no_move_or_resize_back() {
+    use egui::{ViewportCommand, pos2, vec2};
+    let mut s = Session::empty();
+    for n in ["A", "B"] {
+        s.execute("file.new", &json!({"name": n})).unwrap();
+    }
+    let ctx = crate::framework::headless_context();
+    ctx.set_embed_viewports(false);
+    let mut app = FigApp::new(s, Box::new(NoServices));
+    frame(&ctx, &mut app, false);
+    let a = app.session.docs[0].uid;
+    let at = crate::restore::Geometry {
+        pos: Some(pos2(300.0, 200.0)),
+        size: vec2(1000.0, 700.0),
+        maximized: false,
+        fullscreen: false,
+        ..Default::default()
+    };
+    let w = crate::windows::push(&mut app, crate::UiState::default(), at);
+    crate::windows::take_tabs(&mut app, w, &[a], Some(a));
+    let opened = builder_of(&ctx, &mut app, w);
+    assert_eq!((opened.position, opened.inner_size), (at.pos, Some(at.size)), "it opens where it was placed");
+
+    // The person drags it onto another screen, resizes it and maximizes it; the window reports it.
+    let moved = crate::restore::Geometry {
+        pos: Some(pos2(-1500.0, 400.0)),
+        size: vec2(1200.0, 800.0),
+        maximized: true,
+        fullscreen: false,
+        ..Default::default()
+    };
+    app.windows.list.iter_mut().find(|x| x.id == w).unwrap().geo = moved;
+    for _ in 0..2 {
+        // As eframe does: the change from the window's current builder is what it sends the window.
+        let (sent, recreate) = opened.clone().patch(builder_of(&ctx, &mut app, w));
+        let moves = sent.iter().filter(|c| {
+            matches!(
+                c,
+                ViewportCommand::OuterPosition(_) | ViewportCommand::InnerSize(_) | ViewportCommand::Maximized(_) | ViewportCommand::Fullscreen(_)
+            )
+        });
+        assert_eq!(moves.count(), 0, "no move or resize back: {sent:?}");
+        assert!(!recreate);
+    }
+    // Where it is now is still what the session keeps.
+    let rect = crate::windows::list(&app).as_array().unwrap().iter().find(|x| x["id"] == json!(w)).unwrap()["rect"].clone();
+    assert_eq!(rect, json!([-1500.0, 400.0, 1200.0, 800.0]));
+}
+
 /// Asserts a hidden other window answers edits and inspection in its own file while the main
 /// window keeps its file, and a capture parks with a deadline and times out once.
 #[test]
@@ -115,7 +180,7 @@ fn another_hidden_window_answers_requests_that_need_no_frame_in_its_own_file() {
     for n in ["A", "B"] {
         s.execute("file.new", &json!({"name": n})).unwrap();
     }
-    let ctx = egui::Context::default();
+    let ctx = crate::framework::headless_context();
     ctx.set_embed_viewports(false);
     let mut app = FigApp::new(s, Box::new(NoServices));
     frame(&ctx, &mut app, false);
@@ -165,7 +230,7 @@ fn a_request_for_a_window_on_screen_wakes_it_while_the_main_window_is_hidden() {
     for n in ["A", "B"] {
         s.execute("file.new", &json!({"name": n})).unwrap();
     }
-    let ctx = egui::Context::default();
+    let ctx = crate::framework::headless_context();
     ctx.set_embed_viewports(false);
     let mut app = FigApp::new(s, Box::new(NoServices));
     frame(&ctx, &mut app, false);
@@ -191,7 +256,7 @@ fn a_request_for_a_window_on_screen_wakes_it_while_the_main_window_is_hidden() {
 fn every_direct_ui_frame_runs_background_work() {
     // Direct `App::ui` harnesses never call `App::logic`: the tick marker the UI pass consumes
     // must not leak into the next frame, or autosave/live/control work would run every other frame.
-    let ctx = egui::Context::default();
+    let ctx = crate::framework::headless_context();
     let mut app = FigApp::new(Session::empty(), Box::new(NoServices));
     for _ in 0..3 {
         frame(&ctx, &mut app, false);
@@ -207,7 +272,7 @@ fn synthetic_input_for_a_child_window_reaches_the_pane_that_draws_it() {
     for n in ["A", "B"] {
         s.execute("file.new", &json!({"name": n})).unwrap();
     }
-    let ctx = egui::Context::default();
+    let ctx = crate::framework::headless_context();
     ctx.set_embed_viewports(false);
     let mut app = FigApp::new(s, Box::new(NoServices));
     frame(&ctx, &mut app, false);
@@ -231,7 +296,7 @@ fn a_frame_without_a_batch_does_not_error_another_windows_acknowledgement() {
     for n in ["A", "B"] {
         s.execute("file.new", &json!({"name": n})).unwrap();
     }
-    let ctx = egui::Context::default();
+    let ctx = crate::framework::headless_context();
     ctx.set_embed_viewports(false);
     let mut app = FigApp::new(s, Box::new(NoServices));
     frame(&ctx, &mut app, false);
@@ -259,7 +324,7 @@ fn a_child_window_runs_the_ui_setup_the_main_window_does() {
     for n in ["A", "B"] {
         s.execute("file.new", &json!({"name": n})).unwrap();
     }
-    let ctx = egui::Context::default();
+    let ctx = crate::framework::headless_context();
     ctx.set_embed_viewports(false);
     let mut app = FigApp::new(s, Box::new(NoServices));
     frame(&ctx, &mut app, false);
@@ -289,7 +354,7 @@ fn an_emptied_window_forgets_its_ime_context() {
     for n in ["A", "B"] {
         s.execute("file.new", &json!({"name": n})).unwrap();
     }
-    let ctx = egui::Context::default();
+    let ctx = crate::framework::headless_context();
     ctx.set_embed_viewports(false);
     let mut app = FigApp::new(s, Box::new(NoServices));
     frame(&ctx, &mut app, false);
@@ -344,7 +409,7 @@ fn asking(path: Option<&std::path::Path>, save_as: Vec<std::path::PathBuf>) -> (
     }
     s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
     let asked = std::rc::Rc::new(std::cell::Cell::new(0));
-    let ctx = egui::Context::default();
+    let ctx = crate::framework::headless_context();
     let mut app = FigApp::new(s, Box::new(SaveAs { paths: save_as, asked: asked.clone() }));
     frame(&ctx, &mut app, false);
     frame(&ctx, &mut app, true);
@@ -371,6 +436,7 @@ fn the_unsaved_changes_question_offers_save_dont_save_and_cancel() {
     let (ctx, mut app, _) = asking(None, vec![]);
     ctx.enable_accesskit();
     frame(&ctx, &mut app, false);
+    app.before_input(&ctx);
     let mut out = ctx.run_ui(RawInput::default(), |ui| app.ui(ui));
     // A canvas picture that lands in this frame uploads a texture nobody applies here.
     out.textures_delta.clear();
@@ -491,8 +557,9 @@ fn enter_answers_save() {
     frame(&ctx, &mut app, false);
     let enter = |pressed| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
     let input = RawInput { events: vec![enter(true), enter(false)], ..Default::default() };
+    app.before_input(&ctx);
     ctx.run_ui(input, |ui| {
-        crate::windows::on_close_request(&mut app, ui.ctx());
+        app.close_path(ui.ctx());
         app.ui(ui);
     })
     .textures_delta
@@ -511,7 +578,7 @@ fn enter_answers_save() {
 fn a_quit_with_unsaved_changes_waits_for_the_answer() {
     let mut s = Session::new();
     s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
-    let ctx = egui::Context::default();
+    let ctx = crate::framework::headless_context();
     let mut app = FigApp::new(s, Box::new(NoServices));
     frame(&ctx, &mut app, false);
     let sent = frame(&ctx, &mut app, true);
@@ -520,6 +587,89 @@ fn a_quit_with_unsaved_changes_waits_for_the_answer() {
     crate::windows::answer_close(&mut app, &ctx, crate::windows::CloseAnswer::DontSave);
     let sent = frame(&ctx, &mut app, false);
     assert!(app.ui.quit && sent.contains(&egui::ViewportCommand::Close), "Don't Save quits: {sent:?}");
+}
+
+/// The desktop app, which keeps recovery copies; `writes`: whether writing them now succeeds
+/// (a full disk or a folder it can't write to: not).
+struct KeepsCopies {
+    writes: bool,
+}
+
+impl crate::Services for KeepsCopies {
+    fn keeps_unsaved(&self) -> bool {
+        true
+    }
+    fn copy_unsaved(&mut self, _session: &Session) -> bool {
+        self.writes
+    }
+}
+
+/// Preferences ▸ Keep unsaved files when quitting: the quit doesn't ask, and the unsaved file is
+/// left as it is for the copies the next start reopens. Closing a window that isn't the last
+/// still asks (its files close), and so does a quit where no copies can be kept or a copy can't
+/// be written: then nothing is lost without the person's answer.
+#[test]
+fn keeping_unsaved_files_quits_without_asking() {
+    let unsaved = |services: Box<dyn crate::Services>| {
+        let mut s = Session::new();
+        s.execute("pref.keepUnsaved", &json!({"on": true})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        let ctx = crate::framework::headless_context();
+        ctx.set_embed_viewports(false);
+        let mut app = FigApp::new(s, services);
+        frame(&ctx, &mut app, false);
+        (ctx, app)
+    };
+    let (ctx, mut app) = unsaved(Box::new(KeepsCopies { writes: true }));
+    let sent = frame(&ctx, &mut app, true);
+    assert!(!app.ui.confirm_close, "not asked");
+    assert!(app.ui.quit && sent.contains(&egui::ViewportCommand::Close), "quits: {sent:?}");
+    assert!(app.ui.kept_unsaved, "and the copies are kept");
+    assert!(app.session.ds().unwrap().is_dirty(), "the changes stay for the recovery copy");
+
+    // Without the preference, or where copies can't be kept, the quit asks.
+    let (ctx, mut app) = unsaved(Box::new(NoServices));
+    frame(&ctx, &mut app, true);
+    assert!(app.ui.confirm_close && !app.ui.quit, "no copies: asked");
+    let (ctx, mut app) = unsaved(Box::new(KeepsCopies { writes: false }));
+    frame(&ctx, &mut app, true);
+    assert!(app.ui.confirm_close && !app.ui.quit && !app.ui.kept_unsaved, "a copy couldn't be written: asked");
+    let (ctx, mut app) = unsaved(Box::new(KeepsCopies { writes: true }));
+    app.session.execute("pref.keepUnsaved", &json!({"on": false})).unwrap();
+    frame(&ctx, &mut app, true);
+    assert!(app.ui.confirm_close && !app.ui.quit, "preference off: asked");
+
+    // With another window open, closing the main window closes its files: asked.
+    let (ctx, mut app) = unsaved(Box::new(KeepsCopies { writes: true }));
+    app.session.execute("file.new", &json!({"name": "Other"})).unwrap();
+    let other = app.session.active;
+    crate::control::handle(&mut app, &ctx, "window.new", &json!({"index": other})).unwrap();
+    frame(&ctx, &mut app, false);
+    assert!(!app.windows.list.is_empty());
+    frame(&ctx, &mut app, true);
+    assert!(app.ui.confirm_close && !app.ui.quit, "not the last window: asked");
+}
+
+/// The control channel's `app.quit` with Keep unsaved files when quitting on: a copy that can't be
+/// written refuses the quit and leaves the files open; once it can be, the quit goes and keeps
+/// the copies.
+#[test]
+fn app_quit_refuses_when_unsaved_files_cant_be_kept() {
+    let ctx = crate::framework::headless_context();
+    let quit_with = |writes: bool| {
+        let mut s = Session::new();
+        s.execute("pref.keepUnsaved", &json!({"on": true})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        let mut app = FigApp::new(s, Box::new(KeepsCopies { writes }));
+        let out = crate::control::handle(&mut app, &ctx, "app.quit", &json!({}));
+        (app, out)
+    };
+    let (app, out) = quit_with(false);
+    assert!(out.is_err(), "refused: {out:?}");
+    assert!(!app.ui.quit && !app.ui.kept_unsaved, "the app stays open");
+    assert!(app.session.ds().unwrap().is_dirty(), "with its unsaved changes");
+    let (app, out) = quit_with(true);
+    assert!(out.is_ok() && app.ui.quit && app.ui.kept_unsaved, "copied: quits and keeps them: {out:?}");
 }
 
 /// A quit while the main window is hidden reaches only the app's logic, which runs without the
@@ -533,7 +683,7 @@ fn quitting_twice_before_the_window_draws_closes_it_once() {
     for n in ["A", "B"] {
         s.execute("file.new", &json!({"name": n})).unwrap();
     }
-    let ctx = egui::Context::default();
+    let ctx = crate::framework::headless_context();
     ctx.set_embed_viewports(false);
     let mut app = FigApp::new(s, Box::new(NoServices));
     frame(&ctx, &mut app, false);
@@ -548,10 +698,170 @@ fn quitting_twice_before_the_window_draws_closes_it_once() {
     for _ in 0..2 {
         let mut input = RawInput::default();
         input.viewports.insert(ViewportId::ROOT, ViewportInfo { events: vec![ViewportEvent::Close], occluded: Some(true), ..Default::default() });
-        let _ = ctx.run_logic(&input, |ctx| crate::windows::on_close_request(&mut app, ctx));
+        let _ = ctx.run_logic(&input, |ctx| app.close_path(ctx));
     }
     frame(&ctx, &mut app, false);
     frame(&ctx, &mut app, false);
     assert!(app.session.docs.iter().any(|d| d.doc.name == "A" && d.is_dirty()), "A keeps its changes: {:?}", names(&app));
+    assert!(!app.session.docs.iter().any(|d| d.doc.name == "B"), "the clean main window's file B closed: {:?}", names(&app));
     assert!(!app.ui.quit, "the app didn't quit over A's unsaved changes");
+}
+
+/// The main window and another one, driven as eframe drives them: a pass of one at a time, and a
+/// close a pass asked a window for reaches that window in its next pass. The app is installed,
+/// because the other window draws itself from there.
+struct Desk {
+    ctx: egui::Context,
+    other: ViewportId,
+    draw_other: Option<std::sync::Arc<egui::DeferredViewportUiCallback>>,
+    closing: Vec<ViewportId>,
+    /// The unsaved-changes question was on screen in the last pass.
+    asks: bool,
+}
+
+impl Desk {
+    /// File A in another window, with unsaved changes when `dirty`, and file B in the main window
+    /// with none.
+    fn new(dirty: bool) -> (Desk, u64) {
+        let mut s = Session::empty();
+        for n in ["A", "B"] {
+            s.execute("file.new", &json!({"name": n})).unwrap();
+        }
+        let ctx = crate::framework::headless_context();
+        ctx.set_embed_viewports(false);
+        let mut app = FigApp::new(s, Box::new(NoServices));
+        frame(&ctx, &mut app, false);
+        let w = crate::control::handle(&mut app, &ctx, "window.new", &json!({"index": 0})).unwrap()["window"].as_u64().unwrap();
+        if dirty {
+            let drawn = crate::windows::as_window(&mut app, w, |app| {
+                app.session.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).is_ok()
+            });
+            assert_eq!(drawn, Some(true));
+        }
+        crate::windows::install(app);
+        let mut desk = Desk { ctx, other: crate::windows::viewport(w), draw_other: None, closing: vec![], asks: false };
+        desk.frames(2);
+        (desk, w)
+    }
+
+    fn pass(&mut self, id: ViewportId, events: Vec<egui::Event>) {
+        let mut input = RawInput { viewport_id: id, events, ..Default::default() };
+        for window in [ViewportId::ROOT, self.other] {
+            let info = input.viewports.entry(window).or_default();
+            info.focused = Some(window == id);
+            if window == id && self.closing.contains(&id) {
+                info.events.push(ViewportEvent::Close);
+            }
+        }
+        self.closing.retain(|closing| *closing != id);
+        let draw = if id == self.other { Some(self.draw_other.clone().expect("the main window shows the other one")) } else { None };
+        with_app(|app| app.before_input(&self.ctx));
+        let mut out = self.ctx.run_ui(input, |ui| {
+            match &draw {
+                Some(draw) => draw(ui),
+                None => with_app(|app| {
+                    app.close_path(ui.ctx());
+                    app.ui(ui);
+                }),
+            }
+            let question = egui::Id::unique(Some(crate::i18n::tr("Unsaved changes")));
+            self.asks = ui.ctx().memory(|memory| memory.area_rect(question).is_some());
+        });
+        out.textures_delta.clear();
+        let closing = out.viewport_output.iter().filter(|(_, window)| window.commands.contains(&egui::ViewportCommand::Close));
+        self.closing.extend(closing.map(|(window, _)| *window));
+        if id == ViewportId::ROOT {
+            self.draw_other = out.viewport_output.get(&self.other).and_then(|window| window.viewport_ui_cb.clone());
+        }
+    }
+
+    /// `n` passes of the main window, each followed by one of the other window while it is open.
+    fn frames(&mut self, n: usize) {
+        for _ in 0..n {
+            self.pass(ViewportId::ROOT, vec![]);
+            if self.draw_other.is_some() {
+                self.pass(self.other, vec![]);
+            }
+        }
+    }
+
+    /// Ctrl+Q pressed in the other window, and the frames it takes to act.
+    fn quit_in_other(&mut self) {
+        let key = |pressed| egui::Event::Key { key: egui::Key::Q, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::COMMAND };
+        self.pass(self.other, vec![key(true), key(false)]);
+        self.frames(3);
+    }
+}
+
+fn with_app<R>(f: impl FnOnce(&mut FigApp) -> R) -> R {
+    crate::windows::with_app(f).expect("the app is installed and idle")
+}
+
+/// Ctrl+Q closes the window it is pressed in: one whose file has unsaved changes asks and stays, and
+/// the main window, with nothing unsaved, neither closes nor takes the file over. One with nothing
+/// unsaved closes with its file.
+#[test]
+fn ctrl_q_in_another_window_asks_about_its_own_files_and_closes_only_it() {
+    let (mut desk, w) = Desk::new(true);
+    desk.quit_in_other();
+    assert!(desk.asks, "the question is on screen in the window the key was pressed in");
+    with_app(|app| {
+        assert_eq!(crate::windows::as_window(app, w, |app| app.ui.confirm_close), Some(true));
+        assert!(!app.ui.confirm_close && !app.ui.quit, "the main window is not asked to close");
+        let list = crate::windows::list(app);
+        assert_eq!((&list[0]["files"], &list[1]["files"]), (&json!(["B"]), &json!(["A"])), "no file closed or moved");
+        assert!(app.session.docs.iter().any(|d| d.doc.name == "A" && d.is_dirty()), "A keeps its changes");
+    });
+
+    let (mut desk, w) = Desk::new(false);
+    desk.quit_in_other();
+    with_app(|app| {
+        assert!(!app.windows.exists(w), "nothing to ask about: the window closes");
+        assert_eq!(names(app), ["B"], "with its file, and the main window keeps its own");
+        assert!(!app.ui.quit);
+    });
+}
+
+/// Asserts another window drawing its own file, or showing Home, leaves "Return to instance"
+/// on offer in the window that holds the main.
+#[test]
+fn another_window_drawing_keeps_return_to_instance() {
+    let mut s = Session::empty();
+    for n in ["A", "B"] {
+        s.execute("file.new", &json!({"name": n})).unwrap();
+    }
+    s.active = 0;
+    let id = |v: Value| crate::present_tests::id(&v);
+    let f = id(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 100, "height": 60, "name": "Button"})).unwrap());
+    let comp = id(s.execute("component.create", &json!({"ids": [f]})).unwrap());
+    let inst = id(s.execute("instance.create", &json!({"component": comp, "x": 0, "y": 400})).unwrap());
+    let ctx = crate::framework::headless_context();
+    ctx.set_embed_viewports(false);
+    let mut app = FigApp::new(s, Box::new(NoServices));
+    frame(&ctx, &mut app, false);
+    let w = crate::control::handle(&mut app, &ctx, "window.new", &json!({"index": 1})).unwrap()["window"].as_u64().unwrap();
+    frame(&ctx, &mut app, false);
+    let a = app.session.docs[0].uid;
+    assert_eq!(app.session.ds().unwrap().uid, a, "the main window shows A");
+    app.run("component.goToMain", json!({"id": inst}));
+    frame(&ctx, &mut app, false);
+    assert!(app.session.can_return_to_instance());
+
+    // The other window draws B, then shows Home: neither is the main window going anywhere.
+    let other = crate::framework::headless_context();
+    for home in [false, true] {
+        crate::windows::as_window(&mut app, w, |app| {
+            app.ui.home = home;
+            let mut out = other.run_ui(egui::RawInput::default(), |ui| {
+                app.viewport_setup(ui.ctx());
+                app.frame(ui);
+            });
+            out.textures_delta.clear();
+        });
+        frame(&ctx, &mut app, false);
+        assert_eq!(app.session.ds().unwrap().uid, a);
+        assert!(app.session.can_return_to_instance(), "the way back stands after the other window drew (home: {home})");
+    }
+    app.run("component.returnToInstance", json!({}));
+    assert_eq!(app.session.ds().unwrap().selection, vec![inst]);
 }

@@ -25,7 +25,7 @@ fn doc_with_image() -> (Document, String) {
 /// The archive of `d` rebuilt with `edit` applied to each member (None drops it).
 fn rebuild(bytes: &[u8], edit: impl Fn(&str, Vec<u8>) -> Option<Vec<u8>>) -> Vec<u8> {
     let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
-    let names: Vec<String> = z.file_names().map(str::to_string).collect();
+    let names: Vec<String> = z.file_names().map(|name| name.expect("ZIP member name")).map(std::borrow::Cow::into_owned).collect();
     let mut buf = std::io::Cursor::new(Vec::new());
     let mut w = zip::ZipWriter::new(&mut buf);
     for n in names {
@@ -109,7 +109,11 @@ fn image_members_with_path_like_names_are_dropped_and_not_saved_back() {
     assert!(!loaded.issues.is_empty());
     let saved = save_bytes_with_history(&loaded.doc, None, &loaded.versions, &loaded.branches).unwrap();
     let z = zip::ZipArchive::new(std::io::Cursor::new(saved)).unwrap();
-    assert!(z.file_names().all(|n| !n.contains("..") && n.matches('/').count() <= 1), "{:?}", z.file_names().collect::<Vec<_>>());
+    assert!(
+        z.file_names().map(|name| name.expect("ZIP member name")).all(|n| !n.contains("..") && n.matches('/').count() <= 1),
+        "{:?}",
+        z.file_names().map(|name| name.expect("ZIP member name")).collect::<Vec<_>>()
+    );
     let _ = hash;
 }
 
@@ -128,11 +132,15 @@ fn a_path_like_rest_image_ref_never_names_an_archive_member() {
     assert!(doc.images.contains_key("rest-image-missing"), "the shared placeholder stores it instead: {:?}", doc.images.keys().collect::<Vec<_>>());
     let bytes = save_bytes(&doc, None).unwrap();
     let z = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
-    assert!(z.file_names().all(|n| !n.contains("..") && n.matches('/').count() <= 1), "{:?}", z.file_names().collect::<Vec<_>>());
     assert!(
-        z.file_names().any(|n| n == "images/rest-image-missing"),
+        z.file_names().map(|name| name.expect("ZIP member name")).all(|n| !n.contains("..") && n.matches('/').count() <= 1),
+        "{:?}",
+        z.file_names().map(|name| name.expect("ZIP member name")).collect::<Vec<_>>()
+    );
+    assert!(
+        z.file_names().map(|name| name.expect("ZIP member name")).any(|n| n == "images/rest-image-missing"),
         "the placeholder is saved under its own name: {:?}",
-        z.file_names().collect::<Vec<_>>()
+        z.file_names().map(|name| name.expect("ZIP member name")).collect::<Vec<_>>()
     );
 }
 
@@ -141,7 +149,7 @@ fn a_path_like_rest_image_ref_never_names_an_archive_member() {
 #[test]
 fn an_image_keyed_with_dashes_comes_back_after_a_save() {
     let mut d = Document::new("t");
-    d.images.insert("rest-image-missing".into(), figcraft_doc::ImageData { asset: None, bytes: std::sync::Arc::new(png()), width: 2, height: 2 });
+    d.images.insert("rest-image-missing".into(), figcraft_doc::ImageData::new(std::sync::Arc::new(png()), 2, 2));
     let loaded = load_bytes_with_versions(&save_bytes(&d, None).unwrap()).unwrap();
     assert!(loaded.doc.images.contains_key("rest-image-missing"), "{:?}", loaded.issues);
 }
@@ -162,13 +170,105 @@ fn a_hash_shaped_rest_image_ref_never_names_its_placeholder() {
 }
 
 #[test]
+fn image_dimensions_preserve_stored_orientation_and_reject_corrupt() {
+    let rgb = image::RgbImage::from_pixel(24, 16, image::Rgb([100, 150, 200]));
+    let mut jpg = Vec::new();
+    rgb.write_to(&mut std::io::Cursor::new(&mut jpg), image::ImageFormat::Jpeg).unwrap();
+    let mut exif = b"Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
+    exif.extend_from_slice(&6u16.to_le_bytes());
+    exif.extend_from_slice(&[0; 6]);
+    let mut oriented = jpg[..2].to_vec();
+    oriented.extend_from_slice(&[0xff, 0xe1]);
+    oriented.extend_from_slice(&u16::try_from(exif.len() + 2).unwrap().to_be_bytes());
+    oriented.extend_from_slice(&exif);
+    oriented.extend_from_slice(&jpg[2..]);
+
+    let mut d = Document::new("t");
+    let (_, w, h) = add_image(&mut d, oriented.clone()).unwrap();
+    assert_eq!((w, h), (24, 16));
+    let data = image_data(oriented);
+    assert_eq!((data.width, data.height), (24, 16));
+
+    let img = image::RgbaImage::from_pixel(9, 5, image::Rgba([1, 2, 3, 255]));
+    for fmt in [image::ImageFormat::Png, image::ImageFormat::WebP, image::ImageFormat::Gif] {
+        let mut bytes = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut bytes), fmt).unwrap();
+        let (_, w, h) = add_image(&mut d, bytes.clone()).unwrap();
+        assert_eq!((w, h), (9, 5), "{fmt:?}");
+        let data = image_data(bytes);
+        assert_eq!((data.width, data.height), (9, 5), "{fmt:?}");
+    }
+
+    assert!(add_image(&mut d, b"not an image".to_vec()).is_err());
+    let bad = image_data(b"not an image".to_vec());
+    assert_eq!((bad.width, bad.height), (0, 0));
+}
+
+#[test]
+fn recovery_retains_a_resident_history_original_after_a_deferred_root_with_the_same_key() {
+    let bytes = Arc::new(png());
+    let mut asset = figcraft_assets::AssetRef::of_arc(&bytes);
+    asset.scope = image_hash(b"synthetic recovery history scope");
+    let key = asset.sha256.clone();
+    let mut root = Document::new("Synthetic recovery history");
+    root.images.insert(key.clone(), ImageData::remote(asset, 2, 2));
+    let mut historical = root.clone();
+    historical.images.insert(key.clone(), ImageData::new(bytes.clone(), 2, 2));
+    let version = Version::new("synthetic-history", "Before", "", 1, Arc::new(historical));
+    let archive = save_recovery_bytes_with_history(&root, &[version], &[]).unwrap();
+    assert!(load_bytes(&archive).is_err(), "ordinary opens must never authorize recovery references");
+    let loaded = load_recovery_bytes_with_versions(&archive).unwrap();
+    assert_eq!(loaded.versions[0].document().unwrap().images[&key].bytes().unwrap(), bytes);
+    assert!(loaded.issues.is_empty(), "{:?}", loaded.issues);
+}
+
+#[test]
+fn an_ordinary_save_strips_escaped_legacy_reference_keys_from_stored_history() {
+    let doc = Document::new("Synthetic legacy history metadata");
+    let mut value = to_json(&doc).unwrap();
+    let mut asset = figcraft_assets::AssetRef::of(b"synthetic unused old reference");
+    asset.scope = image_hash(b"synthetic old history scope");
+    value["remoteImageIndex"] = serde_json::json!({"unused": {"width": 1, "height": 1, "asset": asset}});
+    let raw = serde_json::to_string(&value).unwrap().replace("remoteImageIndex", r"\u0072emoteImageIndex");
+    let stored = version_store::StoredVersion::from_json_bytes(raw.as_bytes(), BTreeMap::new()).unwrap();
+    let version =
+        Version { id: "legacy".into(), name: "Before".into(), description: String::new(), time: 1, auto: false, snapshot: Snapshot::Stored(stored) };
+    let bytes = save_bytes_with_versions(&doc, None, &[version]).unwrap();
+    let loaded = load_bytes_with_versions(&bytes).unwrap();
+    assert!(loaded.versions[0].document().is_ok(), "ordinary version opens must not encounter recovery capabilities");
+    let Snapshot::Stored(stored) = &loaded.versions[0].snapshot else { panic!("expected stored history") };
+    let value: serde_json::Value = serde_json::from_slice(&stored.decompress().unwrap()).unwrap();
+    assert!(value.get("remoteImageIndex").is_none());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn split_recovery_keeps_cold_network_originals_out_of_the_local_image_write_queue() {
+    let mut doc = Document::new("Synthetic split recovery");
+    let local = Arc::new(png());
+    let local_key = image_hash(&local);
+    doc.images.insert(local_key.clone(), ImageData::new(local, 2, 2));
+    let mut asset = figcraft_assets::AssetRef::of(b"synthetic cold split recovery original");
+    asset.scope = image_hash(b"synthetic split recovery scope");
+    let cold_key = asset.sha256.clone();
+    doc.images.insert(cold_key.clone(), ImageData::remote(asset, 1, 1));
+    let copy = save_recovery_bytes_images_beside(&doc, &[], &[]).unwrap();
+    assert!(copy.images.contains_key(&local_key));
+    assert!(!copy.images.contains_key(&cold_key), "autosave must not queue a download for every cold original");
+    let recovered = load_recovery_bytes_with_versions(&copy.archive).unwrap();
+    assert!(recovered.doc.images[&cold_key].remote_reference().is_some());
+}
+
+#[test]
 fn review_ordinary_save_strips_scopes_from_main_versions_and_branches() {
     let mut doc = Document::new("Synthetic portable history");
     let (key, _, _) = add_image(&mut doc, png()).unwrap();
     let image = doc.images.get_mut(&key).unwrap();
     let mut asset = image.reference();
     asset.scope = figcraft_assets::file_scope("wss://history.example/", "file");
-    image.asset = Some(asset.clone());
+    let original = image.bytes().unwrap();
+    figcraft_assets::cache::store(&asset, &original).unwrap();
+    *image = figcraft_doc::ImageData::remote(asset.clone(), image.width, image.height);
     let version = Version::new("snapshot", "V", "", 0, Arc::new(doc.clone()));
     let branch = Branch {
         id: "branch".into(),
@@ -187,19 +287,19 @@ fn review_ordinary_save_strips_scopes_from_main_versions_and_branches() {
     for i in 0..zip.len() {
         use std::io::Read;
         let mut member = zip.by_index(i).unwrap();
-        if member.name().ends_with(".json") {
+        if member.name().expect("ZIP member name").ends_with(".json") {
             let mut text = String::new();
             member.read_to_string(&mut text).unwrap();
-            assert!(!text.contains("remoteImageIndex"), "{}", member.name());
-            assert!(!text.contains(&asset.scope), "{}", member.name());
+            assert!(!text.contains("remoteImageIndex"), "{}", member.name().expect("ZIP member name"));
+            assert!(!text.contains(&asset.scope), "{}", member.name().expect("ZIP member name"));
         }
     }
     let portable = load_bytes_with_versions(&saved).unwrap();
     assert!(portable.issues.is_empty(), "{:?}", portable.issues);
-    assert_eq!(portable.doc.images[&key].bytes, doc.images[&key].bytes);
-    assert!(portable.versions[0].document().unwrap().images[&key].asset.is_none());
-    assert!(portable.branches[0].head.images[&key].asset.is_none());
-    assert!(doc.images[&key].asset.is_some(), "saving must not mutate the source");
+    assert_eq!(portable.doc.images[&key].bytes(), doc.images[&key].bytes());
+    assert!(portable.versions[0].document().unwrap().images[&key].remote_reference().is_none());
+    assert!(portable.branches[0].head.images[&key].remote_reference().is_none());
+    assert!(doc.images[&key].remote_reference().is_some(), "saving must not mutate the source");
 }
 
 #[test]
@@ -228,7 +328,7 @@ fn review_final_ordinary_archive_cannot_hide_a_remote_scope_behind_a_history_ima
     let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     for i in 0..input.len() {
         let mut entry = input.by_index(i).unwrap();
-        let name = entry.name().to_string();
+        let name = entry.name().expect("ZIP member name").into_owned();
         let mut data = Vec::new();
         entry.read_to_end(&mut data).unwrap();
         if name == "document.json" {
@@ -243,5 +343,5 @@ fn review_final_ordinary_archive_cannot_hide_a_remote_scope_behind_a_history_ima
         out.write_all(&data).unwrap();
     }
     let hostile = out.finish().unwrap().into_inner();
-    assert!(load_bytes_with_versions(&hostile).unwrap_err().to_string().contains("external cache"));
+    assert!(load_bytes_with_versions(&hostile).unwrap_err().to_string().contains("trusted recovery"));
 }

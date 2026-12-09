@@ -9,6 +9,7 @@
 use serde::{Deserialize, Serialize};
 
 mod blend;
+pub mod cmyk;
 mod hsx;
 mod icc;
 mod lch;
@@ -16,7 +17,7 @@ mod named;
 mod profile;
 pub use blend::BlendMode;
 pub use hsx::*;
-pub use lch::{Lch, Oklch};
+pub use lch::{Lch, Oklch, oklab_cones, srgb_from_oklab_cones};
 pub use profile::{ColorProfile, ProfileConversion};
 
 /// A non-premultiplied sRGB colour with alpha, components in `0..=1`. Deserializes from
@@ -366,21 +367,31 @@ pub struct Gradient {
 }
 
 impl Gradient {
-    /// Figma's default gradient for `kind`: black → transparent black? No: the default stop pair is
-    /// the current colour at 100% → the same at 0% opacity. We use black→white for a visible default.
+    /// The default gradient for `kind` made from the colour `base` (a solid fill switched to a
+    /// gradient): `base` at full opacity → [`Gradient::default_end`] of it, both opaque.
     pub fn default_for(kind: GradientKind, base: Color) -> Self {
         let (from, to, width) = match kind {
             // The width handle square to the axis from the start (colour bands across the axis).
             GradientKind::Linear => ((0.5, 0.0), (0.5, 1.0), (-0.5, 0.0)),
             _ => ((0.5, 0.5), (0.5, 1.0), (1.0, 0.5)),
         };
+        let start = base.sanitized().with_alpha(1.0);
         Self {
             kind,
-            stops: vec![ColorStop { position: 0.0, color: base.with_alpha(1.0) }, ColorStop { position: 1.0, color: base.with_alpha(0.0) }],
+            stops: vec![ColorStop { position: 0.0, color: start }, ColorStop { position: 1.0, color: Self::default_end(start) }],
             from,
             to,
             width,
         }
+    }
+
+    /// The end stop of the default gradient from `start`: the same hue and saturation with the
+    /// HSB brightness 40 points lower when it is above 50%, else 40 points higher, so the default
+    /// gradient is opaque and still visibly changes. The opacity is `start`'s.
+    pub fn default_end(start: Color) -> Color {
+        let mut hsb = Hsb::from_color(start.sanitized());
+        hsb.b = if hsb.b > 0.5 { hsb.b - 0.4 } else { hsb.b + 0.4 }.clamp(0.0, 1.0);
+        hsb.to_color().with_alpha(start.sanitized().a)
     }
 
     /// Put a linear gradient's width handle square to its axis in a `w`×`h` box, so its colour
@@ -390,6 +401,19 @@ impl Gradient {
         let (w, h) = if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 { (w, h) } else { (1.0, 1.0) };
         let (dx, dy) = ((self.to.0 - self.from.0) * w, (self.to.1 - self.from.1) * h);
         self.width = (self.from.0 - dy / w, self.from.1 + dx / h);
+    }
+
+    /// Turn the gradient 90° clockwise in place: about the middle of its axis for a linear
+    /// gradient, about its centre (`from`) for the others, so it rotates rather than shifts.
+    pub fn rotate_90(&mut self) {
+        let (cx, cy) = match self.kind {
+            GradientKind::Linear => ((self.from.0 + self.to.0) / 2.0, (self.from.1 + self.to.1) / 2.0),
+            _ => self.from,
+        };
+        let rot = |(x, y): (f64, f64)| (cx - (y - cy), cy + (x - cx));
+        self.from = rot(self.from);
+        self.to = rot(self.to);
+        self.width = rot(self.width);
     }
 
     /// Stops sorted by position with NaNs removed; at least one stop.
@@ -519,6 +543,53 @@ pub struct ImagePaint {
     pub crop: Option<[f64; 6]>,
     #[serde(default)]
     pub filters: ImageFilters,
+    /// How a video fill plays in a presented prototype (still images ignore it).
+    #[serde(default, skip_serializing_if = "VideoPlayback::is_default")]
+    pub video: VideoPlayback,
+}
+
+/// A video fill's playback options in a presented prototype. Saved; the playhead isn't.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VideoPlayback {
+    /// Plays from when its frame shows (else it shows its first frame until an action plays it).
+    #[serde(default = "yes")]
+    pub autoplay: bool,
+    /// Starts over at its end (else it stops on its last frame).
+    #[serde(default = "yes", rename = "loop")]
+    pub looping: bool,
+    /// Kept as set, but FigCraft plays videos without sound either way.
+    #[serde(default = "yes")]
+    pub muted: bool,
+    /// Where the presenter's own copy has the video, after an action played, paused or skipped it.
+    #[serde(skip)]
+    pub playhead: Option<Playhead>,
+}
+
+impl Default for VideoPlayback {
+    fn default() -> Self {
+        Self { autoplay: true, looping: true, muted: true, playhead: None }
+    }
+}
+
+impl VideoPlayback {
+    fn is_default(&self) -> bool {
+        self.autoplay && self.looping && self.muted
+    }
+}
+
+/// Where a video is: playing `offset` seconds ahead of the presenter's clock, or held `offset`
+/// seconds in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Playhead {
+    pub offset: f64,
+    pub playing: bool,
+}
+
+impl Playhead {
+    /// Seconds into the video at clock `t` (not wrapped or clamped to its length).
+    pub fn time(self, t: f64) -> f64 {
+        if self.playing { t + self.offset } else { self.offset }
+    }
 }
 
 impl ImagePaint {
@@ -730,6 +801,7 @@ impl Paint {
                 rotation: 0,
                 crop: None,
                 filters: ImageFilters::default(),
+                video: VideoPlayback::default(),
             }),
             opacity: 1.0,
             visible: true,
@@ -785,6 +857,8 @@ impl Paint {
     }
 }
 
+#[cfg(test)]
+mod cmyk_tests;
 #[cfg(test)]
 mod gradient_tests;
 #[cfg(test)]
