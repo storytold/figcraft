@@ -498,6 +498,9 @@ status = "draft — needs native review"
 "Fade" = "Esmaecer"
 "False" = "Falso"
 "Fetching from the server…" = "Buscando no servidor…"
+"Rate {n} stars" = { one = "Avaliar com {n} estrela", many = "Avaliar com {n} de estrelas", other = "Avaliar com {n} estrelas" }
+"Rated {name} {n} stars" = { one = "{name} avaliado com {n} estrela", many = "{name} avaliado com {n} de estrelas", other = "{name} avaliado com {n} estrelas" }
+"{average} ({n} ratings)" = { one = "{average} ({n} avaliação)", many = "{average} ({n} de avaliações)", other = "{average} ({n} avaliações)" }
 "FigCraft couldn't open its window: {error}" = "O FigCraft não conseguiu abrir a janela: {error}"
 "FigCraft doesn't support every feature of these files yet. The notes list what was left out or changed in the imported copy; the original file is unchanged." = "O FigCraft ainda não oferece suporte a todos os recursos desses arquivos. As notas listam o que foi omitido ou alterado na cópia importada; o arquivo original não é alterado."
 "File" = "Arquivo"

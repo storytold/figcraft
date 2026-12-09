@@ -4,11 +4,14 @@
 //! installed plugins run in the sandbox, update and are removed with their folder, and publishing
 //! sends a plugin folder as a checked bundle.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use figcraft_collab::address::team_library;
-use figcraft_collab::message::{ClientMsg, NO_PLUGIN_HOSTS, NO_PLUGIN_TEAM_LIBRARIES, PluginEntry, PluginReply, PluginReq};
+use figcraft_collab::message::{
+    ClientMsg, NO_PLUGIN_HOSTS, NO_PLUGIN_RATINGS, NO_PLUGIN_TEAM_LIBRARIES, PluginEntry, PluginRating, PluginReply, PluginReq,
+};
 use figcraft_plugin::bundle::{Asset, Bundle, sha256_hex};
 use serde_json::{Value, json};
 
@@ -26,6 +29,15 @@ struct Dir {
     swap: Option<String>,
     /// An older server, whose entries carry no hosts: a plugin that reads the web isn't sent to it.
     old: bool,
+    /// The stars of each rater, by plugin id (`None`: a server that keeps no ratings, to which the
+    /// client answers a rating itself).
+    ratings: Option<BTreeMap<String, BTreeMap<String, u8>>>,
+}
+
+/// Plugin `id`'s ratings in the scripted directory.
+fn rating(r: &BTreeMap<String, BTreeMap<String, u8>>, id: &str) -> PluginRating {
+    let stars: Vec<u64> = r.get(id).map(|s| s.values().map(|&v| u64::from(v)).collect()).unwrap_or_default();
+    PluginRating { count: stars.len() as u64, stars: stars.iter().sum() }
 }
 
 struct Link(Arc<Mutex<Dir>>);
@@ -47,7 +59,13 @@ impl LiveLink for Link {
         let mut d = self.0.lock().unwrap();
         d.requests.push((server.to_string(), req.clone()));
         Ok(match req {
-            PluginReq::List { .. } => PluginReply::List(d.plugins.iter().map(|(e, _)| e.clone()).collect()),
+            PluginReq::List { .. } => {
+                let entries = d.plugins.iter().map(|(e, _)| e.clone());
+                match &d.ratings {
+                    None => PluginReply::List(entries.collect()),
+                    Some(r) => PluginReply::ListWithRatings(entries.map(|e| (e.clone(), rating(r, &e.id))).collect()),
+                }
+            }
             PluginReq::Fetch { id, version } => {
                 let want = d.swap.clone().unwrap_or(id);
                 match d.plugins.iter().rev().find(|(e, _)| e.id == want && version.as_ref().is_none_or(|v| *v == e.version)) {
@@ -78,6 +96,18 @@ impl LiveLink for Link {
                 d.plugins.retain(|(e, _)| e.id != id);
                 PluginReply::Removed(vec!["all".into()])
             }
+            PluginReq::Rate { .. } | PluginReq::ClearRatings { .. } if d.ratings.is_none() => {
+                PluginReply::Failed { reason: NO_PLUGIN_RATINGS.into() }
+            }
+            PluginReq::Rate { ref id, .. } if !d.plugins.iter().any(|(e, _)| e.id == *id) => {
+                PluginReply::Failed { reason: "the directory has no such plugin (it may have been unpublished)".into() }
+            }
+            PluginReq::Rate { id, rater, stars } => {
+                let r = d.ratings.as_mut().unwrap();
+                r.entry(id.clone()).or_default().insert(rater, stars);
+                PluginReply::Rated(rating(r, &id))
+            }
+            PluginReq::ClearRatings { id } => PluginReply::RatingsCleared(d.ratings.as_mut().unwrap().remove(&id).map_or(0, |r| r.len() as u64)),
         })
     }
 }
@@ -580,4 +610,138 @@ fn an_older_directory_neither_publishes_nor_installs_a_plugin_that_reads_the_web
     assert!(matches!(d.lock().unwrap().requests.last(), Some((_, PluginReq::Publish { .. }))));
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&plain);
+}
+
+#[test]
+fn rating_an_installed_plugin_replaces_this_apps_earlier_rating() {
+    let (mut s, d) = session();
+    d.lock().unwrap().ratings = Some(BTreeMap::new());
+    offer(&d, ID, "1.0.0");
+    let listed = s.execute("plugin.directory.list", &json!({"server": "ws://127.0.0.1:9/"})).unwrap();
+    assert_eq!(listed["ratings"], json!(true));
+    assert_eq!(listed["plugins"][0]["rating"], json!({"average": null, "count": 0}), "unrated");
+    s.execute("plugin.directory.install", &json!({"id": ID, "confirm": true})).unwrap();
+    assert!(s.prefs.plugin_rater.is_none(), "no rater id before the first rating");
+    let r = s.execute("plugin.directory.rate", &json!({"plugin": ID, "stars": 4})).unwrap();
+    assert_eq!(r["rating"], json!({"average": 4.0, "count": 1}));
+    assert_eq!((r["stars"].as_u64(), r["server"].as_str()), (Some(4), Some("ws://127.0.0.1:9/")));
+    let rater = s.prefs.plugin_rater.clone().expect("the rater id is kept with the preferences");
+    assert!(s.prefs_unsaved, "and saved at once");
+    // A later rating from this app replaces the earlier one.
+    let r = s.execute("plugin.directory.rate", &json!({"plugin": ID, "stars": 2})).unwrap();
+    assert_eq!(r["rating"], json!({"average": 2.0, "count": 1}));
+    assert_eq!(s.prefs.plugin_rater.as_ref(), Some(&rater), "the same rater id");
+    // Another app's rating is averaged in.
+    d.lock().unwrap().ratings.as_mut().unwrap().get_mut(ID).unwrap().insert("someone-else-entirely".into(), 5);
+    let listed = s.execute("plugin.directory.list", &json!({})).unwrap();
+    assert_eq!(listed["plugins"][0]["rating"], json!({"average": 3.5, "count": 2}));
+    let r = s.execute("plugin.directory.rate", &json!({"plugin": ID, "stars": 3})).unwrap();
+    assert_eq!(r["rating"], json!({"average": 4.0, "count": 2}));
+    assert_eq!(s.plugins.directory.as_ref().unwrap().entries[0].rating, Some(PluginRating { count: 2, stars: 8 }), "the listing shows it");
+    let sent: Vec<(String, u8)> = d
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter_map(|(_, r)| match r {
+            PluginReq::Rate { rater, stars, .. } => Some((rater.clone(), *stars)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent, [(rater.clone(), 4), (rater.clone(), 2), (rater, 3)]);
+    // Two apps rate as two raters.
+    assert_ne!(crate::plugin_directory::new_rater(), crate::plugin_directory::new_rater());
+}
+
+#[test]
+fn ratings_out_of_range_for_plugins_not_installed_or_not_held_are_refused() {
+    let (mut s, d) = session();
+    d.lock().unwrap().ratings = Some(BTreeMap::new());
+    offer(&d, ID, "1.0.0");
+    s.execute("plugin.directory.install", &json!({"id": ID, "server": "ws://127.0.0.1:9/", "confirm": true})).unwrap();
+    for stars in [json!(0), json!(6), json!(3.5), json!("4"), json!(null), json!(-1)] {
+        let e = s.execute("plugin.directory.rate", &json!({"plugin": ID, "stars": stars})).unwrap_err();
+        assert!(matches!(e, EngineError::BadParams { .. }) && e.to_string().contains("1 to 5"), "{stars}: {e}");
+    }
+    let e = s.execute("plugin.directory.rate", &json!({"stars": 3})).unwrap_err();
+    assert!(e.to_string().contains("`plugin`"), "{e}");
+    let e = s.execute("plugin.directory.rate", &json!({"plugin": "org.example.never", "stars": 3})).unwrap_err();
+    assert!(e.to_string().contains("org.example.never"), "a plugin that isn't installed: {e}");
+    assert!(!d.lock().unwrap().requests.iter().any(|(_, r)| matches!(r, PluginReq::Rate { .. })), "nothing refused here is sent");
+    // The directory no longer holds it.
+    d.lock().unwrap().plugins.clear();
+    let e = s.execute("plugin.directory.rate", &json!({"plugin": ID, "stars": 3})).unwrap_err();
+    assert!(e.to_string().contains("no such plugin"), "{e}");
+}
+
+#[test]
+fn an_older_directory_lists_without_ratings_and_says_they_arent_available() {
+    let (mut s, d) = session();
+    offer(&d, ID, "1.0.0");
+    let listed = s.execute("plugin.directory.list", &json!({"server": "ws://127.0.0.1:9/"})).unwrap();
+    assert_eq!(listed["plugins"][0]["id"], ID, "the listing still works");
+    assert_eq!((listed["ratings"].clone(), listed["plugins"][0]["rating"].clone()), (json!(false), Value::Null));
+    assert!(!s.plugins.directory.as_ref().unwrap().ratings());
+    s.execute("plugin.directory.install", &json!({"id": ID, "confirm": true})).unwrap();
+    let e = s.execute("plugin.directory.rate", &json!({"plugin": ID, "stars": 5})).unwrap_err();
+    assert!(e.to_string().contains("doesn't keep ratings"), "{e}");
+}
+
+/// The raters `d` was sent.
+fn raters(d: &Arc<Mutex<Dir>>) -> Vec<String> {
+    d.lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter_map(|(_, r)| match r {
+            PluginReq::Rate { rater, .. } => Some(rater.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The desktop app's windows share one installation's rater id through the store it sets: two
+/// windows rate as the same rater, a window holding a stale id of its own takes the kept one, and
+/// without a working store a session keeps its own.
+#[test]
+fn windows_sharing_a_rater_store_rate_as_one_rater() {
+    use crate::plugin_directory::{RaterStore, SharedRater};
+    let kept: Arc<Mutex<Option<String>>> = Arc::default();
+    let disk = kept.clone();
+    let store: RaterStore = Arc::new(move |mine: &str| Some(disk.lock().unwrap().get_or_insert_with(|| mine.to_string()).clone()));
+    let window = |store: Option<RaterStore>| {
+        let (mut s, d) = session();
+        d.lock().unwrap().ratings = Some(BTreeMap::new());
+        offer(&d, ID, "1.0.0");
+        s.plugins.rater_store = SharedRater(store);
+        s.execute("plugin.directory.install", &json!({"id": ID, "server": "ws://127.0.0.1:9/", "confirm": true})).unwrap();
+        (s, d)
+    };
+    let ((mut a, da), (mut b, db)) = (window(Some(store.clone())), window(Some(store.clone())));
+    // B started with a stale id of its own (a copy of the preferences from before).
+    b.prefs.plugin_rater = Some("0123456789abcdef0123456789abcdef".into());
+    a.execute("plugin.directory.rate", &json!({"plugin": ID, "stars": 4})).unwrap();
+    b.execute("plugin.directory.rate", &json!({"plugin": ID, "stars": 2})).unwrap();
+    let id = kept.lock().unwrap().clone().expect("the first rating keeps the installation's id");
+    assert_eq!((raters(&da), raters(&db)), (vec![id.clone()], vec![id.clone()]), "both windows rate as one rater");
+    assert_eq!((a.prefs.plugin_rater.as_ref(), b.prefs.plugin_rater.as_ref()), (Some(&id), Some(&id)), "and keep it");
+    // A store that can't keep it: the session rates as its own.
+    let (mut c, dc) = window(Some(Arc::new(|_: &str| None)));
+    c.execute("plugin.directory.rate", &json!({"plugin": ID, "stars": 5})).unwrap();
+    assert_eq!(raters(&dc), [c.prefs.plugin_rater.clone().unwrap()]);
+}
+
+/// Whether a directory keeps ratings comes from its answer, not from what it lists: an empty
+/// listing, or a search that matches nothing, says it too.
+#[test]
+fn an_empty_listing_still_says_whether_the_server_keeps_ratings() {
+    for (keeps, want) in [(false, json!(false)), (true, json!(true))] {
+        let (mut s, d) = session();
+        if keeps {
+            d.lock().unwrap().ratings = Some(BTreeMap::new());
+        }
+        let listed = s.execute("plugin.directory.list", &json!({"server": "ws://127.0.0.1:9/"})).unwrap();
+        assert_eq!((listed["plugins"].as_array().unwrap().len(), listed["ratings"].clone()), (0, want.clone()), "keeps ratings: {keeps}");
+        assert_eq!(s.plugins.directory.as_ref().unwrap().ratings(), keeps);
+    }
 }

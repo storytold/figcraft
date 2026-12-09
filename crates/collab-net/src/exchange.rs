@@ -159,7 +159,7 @@ impl Exchange {
         self.asked = false;
         let mut next = self.requests.pop_front();
         // A plugin that reads from the web or enables team libraries isn't published where those
-        // couldn't be shown.
+        // couldn't be shown, and an older server can't read a rating.
         if let Some(ClientMsg::Plugins(req)) = &next
             && let Some(why) = req.unshown_by(self.plugin_lists)
         {

@@ -557,6 +557,11 @@ pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) -> Result<(), String> {
     let on_disk = read_state(dir);
     let mut kept = json!(prefs);
     kept["recent_files"] = json!(merged_recents(prefs, &on_disk));
+    // The installation's plugin rater id, once kept, stays: a window that read the preferences
+    // before it was made (or made its own meanwhile) never replaces or drops it ([`keep_rater`]).
+    if let Some(id) = kept_rater(&on_disk) {
+        kept["plugin_rater"] = json!(id);
+    }
     let saved_at = on_disk.pointer("/prefs/connectAgentsAt").and_then(Value::as_u64);
     if prefs.connect_agents_at <= saved_at
         && let Some(kept) = kept.as_object_mut()
@@ -577,6 +582,37 @@ pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) -> Result<(), String> {
         log::warn!("preferences: {why}");
         why
     })
+}
+
+/// The plugin rater id kept in the preferences file `on_disk`, if a valid one is.
+fn kept_rater(on_disk: &Value) -> Option<String> {
+    on_disk.pointer("/prefs/plugin_rater").and_then(Value::as_str).filter(|r| figcraft_engine::plugin_directory::valid_rater(r)).map(str::to_string)
+}
+
+/// The installation's one plugin rater id, shared by every app window
+/// ([`figcraft_engine::plugin_directory::RaterStore`]): the one kept in `dir`'s preferences, or
+/// else `mine`, which is kept there now. Holds the same lock as [`write_prefs`], so two windows
+/// rating for the first time at once still end with one id. `None` when it can't be kept.
+pub(crate) fn keep_rater(dir: &Path, mine: &str) -> Option<String> {
+    let lock = lock_state(dir).map_err(|e| log::warn!("preferences: couldn't lock them in {} for the rater id: {e}", dir.display())).ok()?;
+    let mut state = read_state(dir);
+    if let Some(id) = kept_rater(&state) {
+        return Some(id);
+    }
+    if !state.get("prefs").is_some_and(Value::is_object) {
+        state = json!({"prefs": {}});
+    }
+    state["prefs"]["plugin_rater"] = json!(mine);
+    let tmp = dir.join("state.json.tmp");
+    let written = write_private(&tmp, state.to_string().as_bytes()).and_then(|()| std::fs::rename(&tmp, dir.join(STATE)));
+    drop(lock);
+    match written {
+        Ok(()) => Some(mine.to_string()),
+        Err(e) => {
+            log::warn!("preferences: couldn't keep the rater id in {}: {e}", dir.display());
+            None
+        }
+    }
 }
 
 /// The lock every preferences save holds while it reads, merges and writes `state.json`

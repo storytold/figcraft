@@ -438,7 +438,7 @@ fn a_plugin_that_enables_team_libraries_goes_only_to_a_directory_that_lists_them
         let (reply, sent) = background(publish(), &[directory(opening)]);
         assert!(matches!(reply, NetReply::Plugins(Ok(PluginReply::Failed { reason })) if reason == message::NO_PLUGIN_TEAM_LIBRARIES));
         assert!(
-            matches!(sent.as_slice(), [ClientMsg::OpenPlugins(o)] if message::plugin_reads(&o.client_version) == message::PluginReads::TeamLibraries)
+            matches!(sent.as_slice(), [ClientMsg::OpenPlugins(o)] if message::plugin_reads(&o.client_version) >= message::PluginReads::TeamLibraries)
         );
     }
     let lib = figcraft_collab::address::TeamLibrary { server: "ws://127.0.0.1:7878/".into(), file: Some("f1".into()) };
