@@ -778,23 +778,45 @@ fn upload_image(app: &mut FigApp, target: &PickerTarget) {
     // Camera raw files fill as the image they develop to; a video fills as a video.
     let files: Vec<&str> =
         IMAGE_FILES.iter().chain(figcraft_format::raw::openable_extensions()).chain(&figcraft_format::video::EXTENSIONS).copied().collect();
-    app.pick_file(tr("Choose image"), &files, true, move |app, file| {
-        if let Some(mut params) = image_params(app, &target) {
-            for key in ["path", "data"] {
-                if let Some(v) = file.get(key) {
-                    params[key] = v.clone();
-                }
+    app.pick_file(tr("Choose image"), &files, true, move |app, file| take_picked_file(app, &target, &file));
+}
+
+/// Make the picked `file` (its `path`, or its `data` where there are no paths) `target`'s image.
+pub(crate) fn take_picked_file(app: &mut FigApp, target: &PickerTarget, file: &serde_json::Value) {
+    if let Some(mut params) = image_params(app, target) {
+        for key in ["path", "data"] {
+            if let Some(v) = file.get(key) {
+                params[key] = v.clone();
             }
-            app.run("image.replace", params);
-            return;
         }
-        let Some(bytes) = picked_bytes(&file) else { return };
-        let Some(hash) = app.session.doc_mut().ok().and_then(|d| figcraft_format_add(d, bytes)) else { return };
-        if let Some(mut paint) = current_paint(app, &target) {
-            paint.kind = Paint::image(hash, ImageScaleMode::Fill).kind;
-            write(app, &target, &paint, false);
+        app.run("image.replace", params);
+        return;
+    }
+    let Some(bytes) = picked_bytes(file) else { return };
+    if let Some(hash) = add_picked_image(app, bytes) {
+        fill_with_image(app, target, hash);
+    }
+}
+
+/// Register a picked file's `bytes` as the image commands do (a video, a camera raw file, any
+/// image that decodes); `None`, with a toast saying why, for one that can't be used.
+fn add_picked_image(app: &mut FigApp, bytes: Vec<u8>) -> Option<String> {
+    let added = app.session.doc_mut().ok().map(|d| figcraft_engine::cmd::create::add_readable_image(d, bytes))?;
+    match added {
+        Ok((hash, _, _)) => Some(hash),
+        Err(why) => {
+            app.toast(why);
+            None
         }
-    });
+    }
+}
+
+/// Make `target`'s paint an image fill of `hash`, as a region's own fill takes a picked file.
+fn fill_with_image(app: &mut FigApp, target: &PickerTarget, hash: String) {
+    if let Some(mut paint) = current_paint(app, target) {
+        paint.kind = Paint::image(hash, ImageScaleMode::Fill).kind;
+        write(app, target, &paint, false);
+    }
 }
 
 /// The image `hash` as a texture at most `side` pixels across, kept while it stays the one shown.
@@ -1756,19 +1778,6 @@ fn image_presets(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &m
         },
         None => {}
     }
-}
-
-fn figcraft_format_add(doc: &mut figcraft_doc::Document, bytes: Vec<u8>) -> Option<String> {
-    // Images are keyed by content hash; the engine's image.place uses the same scheme.
-    let (w, h) = image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format().ok()?.into_dimensions().ok()?;
-    let hash = {
-        use std::hash::{Hash, Hasher};
-        let mut s = std::collections::hash_map::DefaultHasher::new();
-        bytes.hash(&mut s);
-        format!("img{:016x}{:08x}", s.finish(), bytes.len())
-    };
-    doc.images.insert(hash.clone(), figcraft_doc::ImageData::new(std::sync::Arc::new(bytes), w, h));
-    Some(hash)
 }
 
 trait WithStops {
