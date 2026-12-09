@@ -3,13 +3,18 @@
 use figcraft_color::Color;
 use figcraft_geom::Vec2;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::cmp::Ordering;
 
 /// A node property that keyframes can animate.
 ///
 /// Units are model units, not display units: [`AnimProperty::display_factor`] converts opacity
 /// and scale to the percentages the inspector shows. Rotation is in degrees, positive =
 /// counter-clockwise, the same number the Rotation field shows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+///
+/// Properties order as the inspector lists them ([`AnimProperty::rank`]): a gradient's stops by
+/// index, each stop's position before its colour, then its handles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AnimProperty {
     /// Layout position (x, y) of the node's unrotated, unscaled box in its parent, in px.
     Position,
@@ -26,6 +31,18 @@ pub enum AnimProperty {
     CornerRadius,
     /// Colour of the first solid fill (a node without one cannot animate this).
     FillColor,
+    /// Position (0..=1) of stop `i` of the first gradient fill, counting the stops as stored (a
+    /// node without a gradient fill, or with fewer stops, cannot animate this).
+    GradientStopPosition(u8),
+    /// Colour, with its alpha, of stop `i` of the first gradient fill.
+    GradientStopColor(u8),
+    /// The first gradient fill's start handle (the centre of a radial, angular or diamond
+    /// gradient), in the layer's unit box: 0..1 on both axes.
+    GradientStart,
+    /// The first gradient fill's end handle, in the unit box.
+    GradientEnd,
+    /// The first gradient fill's width handle (the end of its secondary axis), in the unit box.
+    GradientWidth,
     /// Colour of the first solid stroke paint.
     StrokeColor,
     StrokeWeight,
@@ -50,8 +67,10 @@ pub enum ValueKind {
 }
 
 impl AnimProperty {
-    /// Every property in inspector order (Transform, Layout, Appearance, Fill, Stroke, Effects).
-    pub const ALL: [AnimProperty; 15] = [
+    /// Every property that doesn't depend on a layer's paints' shape, in inspector order
+    /// (Transform, Layout, Appearance, Fill, Stroke, Effects). A gradient's stop properties depend
+    /// on its stop count, so they are left out: [`AnimProperty::gradient_stops`] lists them.
+    pub const ALL: [AnimProperty; 18] = [
         AnimProperty::Position,
         AnimProperty::Scale,
         AnimProperty::Rotation,
@@ -60,6 +79,9 @@ impl AnimProperty {
         AnimProperty::Opacity,
         AnimProperty::CornerRadius,
         AnimProperty::FillColor,
+        AnimProperty::GradientStart,
+        AnimProperty::GradientEnd,
+        AnimProperty::GradientWidth,
         AnimProperty::StrokeColor,
         AnimProperty::StrokeWeight,
         AnimProperty::ShadowX,
@@ -69,9 +91,70 @@ impl AnimProperty {
         AnimProperty::BlurRadius,
     ];
 
-    /// Label of the timeline's property row.
-    pub fn name(&self) -> &'static str {
+    /// The position and colour properties of a gradient's first `count` stops (at most 256), in
+    /// inspector order.
+    pub fn gradient_stops(count: usize) -> impl Iterator<Item = AnimProperty> {
+        (0..count.min(u8::MAX as usize + 1)).flat_map(|i| [AnimProperty::GradientStopPosition(i as u8), AnimProperty::GradientStopColor(i as u8)])
+    }
+
+    /// Where the property sits in inspector order; the timeline lists a layer's rows by it.
+    pub fn rank(&self) -> (u8, u16) {
         match self {
+            AnimProperty::Position => (0, 0),
+            AnimProperty::Scale => (1, 0),
+            AnimProperty::Rotation => (2, 0),
+            AnimProperty::Width => (3, 0),
+            AnimProperty::Height => (4, 0),
+            AnimProperty::Opacity => (5, 0),
+            AnimProperty::CornerRadius => (6, 0),
+            AnimProperty::FillColor => (7, 0),
+            AnimProperty::GradientStopPosition(i) => (8, *i as u16 * 2),
+            AnimProperty::GradientStopColor(i) => (8, *i as u16 * 2 + 1),
+            AnimProperty::GradientStart => (9, 0),
+            AnimProperty::GradientEnd => (10, 0),
+            AnimProperty::GradientWidth => (11, 0),
+            AnimProperty::StrokeColor => (12, 0),
+            AnimProperty::StrokeWeight => (13, 0),
+            AnimProperty::ShadowX => (14, 0),
+            AnimProperty::ShadowY => (15, 0),
+            AnimProperty::ShadowBlur => (16, 0),
+            AnimProperty::ShadowColor => (17, 0),
+            AnimProperty::BlurRadius => (18, 0),
+        }
+    }
+
+    /// Whether the property belongs to the first gradient fill.
+    pub fn is_gradient(&self) -> bool {
+        matches!(
+            self,
+            AnimProperty::GradientStopPosition(_)
+                | AnimProperty::GradientStopColor(_)
+                | AnimProperty::GradientStart
+                | AnimProperty::GradientEnd
+                | AnimProperty::GradientWidth
+        )
+    }
+
+    /// The property a [`AnimProperty::name`] names, case-insensitively ("Opacity", "Gradient
+    /// start", "Stop 2 color"…).
+    pub fn from_name(name: &str) -> Option<AnimProperty> {
+        let name = name.trim();
+        if let Some(p) = Self::ALL.iter().copied().find(|p| p.name().eq_ignore_ascii_case(name)) {
+            return Some(p);
+        }
+        let lower = name.to_ascii_lowercase();
+        let (n, part) = lower.strip_prefix("stop ")?.split_once(' ')?;
+        let i = u8::try_from(n.parse::<u16>().ok()?.checked_sub(1)?).ok()?;
+        match part.trim() {
+            "position" => Some(AnimProperty::GradientStopPosition(i)),
+            "color" => Some(AnimProperty::GradientStopColor(i)),
+            _ => None,
+        }
+    }
+
+    /// Label of the timeline's property row, and the name the `motion.*` commands take.
+    pub fn name(&self) -> Cow<'static, str> {
+        Cow::Borrowed(match self {
             AnimProperty::Position => "Position",
             AnimProperty::Scale => "Scale",
             AnimProperty::Rotation => "Rotation",
@@ -80,6 +163,11 @@ impl AnimProperty {
             AnimProperty::Opacity => "Opacity",
             AnimProperty::CornerRadius => "Corner radius",
             AnimProperty::FillColor => "Fill",
+            AnimProperty::GradientStopPosition(i) => return Cow::Owned(format!("Stop {} position", *i as u16 + 1)),
+            AnimProperty::GradientStopColor(i) => return Cow::Owned(format!("Stop {} color", *i as u16 + 1)),
+            AnimProperty::GradientStart => "Gradient start",
+            AnimProperty::GradientEnd => "Gradient end",
+            AnimProperty::GradientWidth => "Gradient width",
             AnimProperty::StrokeColor => "Stroke",
             AnimProperty::StrokeWeight => "Stroke weight",
             AnimProperty::ShadowX => "Shadow X",
@@ -87,22 +175,30 @@ impl AnimProperty {
             AnimProperty::ShadowBlur => "Shadow blur",
             AnimProperty::ShadowColor => "Shadow color",
             AnimProperty::BlurRadius => "Layer blur",
-        }
+        })
     }
 
     pub fn kind(&self) -> ValueKind {
         match self {
-            AnimProperty::Position | AnimProperty::Scale => ValueKind::Vec2,
-            AnimProperty::FillColor | AnimProperty::StrokeColor | AnimProperty::ShadowColor => ValueKind::Color,
+            AnimProperty::Position | AnimProperty::Scale | AnimProperty::GradientStart | AnimProperty::GradientEnd | AnimProperty::GradientWidth => {
+                ValueKind::Vec2
+            }
+            AnimProperty::FillColor | AnimProperty::GradientStopColor(_) | AnimProperty::StrokeColor | AnimProperty::ShadowColor => ValueKind::Color,
             _ => ValueKind::Scalar,
         }
     }
 
     /// Multiply the model value by this to get the number shown in the UI (100 for opacity and
-    /// scale which display as percentages, else 1).
+    /// scale which display as percentages, and for a gradient's stop positions and handles, which
+    /// display as percentages of the layer's box; else 1).
     pub fn display_factor(&self) -> f64 {
         match self {
-            AnimProperty::Opacity | AnimProperty::Scale => 100.0,
+            AnimProperty::Opacity
+            | AnimProperty::Scale
+            | AnimProperty::GradientStopPosition(_)
+            | AnimProperty::GradientStart
+            | AnimProperty::GradientEnd
+            | AnimProperty::GradientWidth => 100.0,
             _ => 1.0,
         }
     }
@@ -110,9 +206,14 @@ impl AnimProperty {
     /// Unit suffix of the displayed value ("px", "%", "°"; empty for colours).
     pub fn unit(&self) -> &'static str {
         match self {
-            AnimProperty::Opacity | AnimProperty::Scale => "%",
+            AnimProperty::Opacity
+            | AnimProperty::Scale
+            | AnimProperty::GradientStopPosition(_)
+            | AnimProperty::GradientStart
+            | AnimProperty::GradientEnd
+            | AnimProperty::GradientWidth => "%",
             AnimProperty::Rotation => "°",
-            AnimProperty::FillColor | AnimProperty::StrokeColor | AnimProperty::ShadowColor => "",
+            AnimProperty::FillColor | AnimProperty::GradientStopColor(_) | AnimProperty::StrokeColor | AnimProperty::ShadowColor => "",
             _ => "px",
         }
     }
@@ -129,6 +230,19 @@ impl AnimProperty {
             ValueKind::Vec2 => AnimValue::Vec2(if matches!(self, AnimProperty::Scale) { Vec2::new(1.0, 1.0) } else { Vec2::ZERO }),
             ValueKind::Color => AnimValue::Color(Color::BLACK),
         }
+    }
+}
+
+impl PartialOrd for AnimProperty {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Inspector order ([`AnimProperty::rank`], which tells every property apart).
+impl Ord for AnimProperty {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.rank().cmp(&other.rank())
     }
 }
 
@@ -215,7 +329,7 @@ fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{AnimProperty, AnimValue, Color, Vec2, lerp_color};
+    use super::{AnimProperty, AnimValue, Color, ValueKind, Vec2, lerp_color};
 
     #[test]
     fn scalar_and_vec_lerp() {
@@ -256,5 +370,63 @@ mod tests {
         assert_eq!(AnimProperty::Opacity.display_factor(), 100.0);
         assert_eq!(AnimProperty::Rotation.unit(), "°");
         assert_eq!(AnimProperty::Scale.neutral(), AnimValue::Vec2(Vec2::new(1.0, 1.0)));
+    }
+
+    #[test]
+    fn every_name_reads_back_as_its_property() {
+        let stops: Vec<AnimProperty> = AnimProperty::gradient_stops(3).collect();
+        assert_eq!(stops.len(), 6, "a position and a colour per stop");
+        for p in AnimProperty::ALL.into_iter().chain(stops) {
+            assert_eq!(AnimProperty::from_name(&p.name()), Some(p), "{p:?}");
+            assert_eq!(AnimProperty::from_name(&p.name().to_uppercase()), Some(p), "case-insensitive: {p:?}");
+            assert!(p.accepts(&p.neutral()), "{p:?}");
+        }
+        assert_eq!(AnimProperty::GradientStopColor(1).name(), "Stop 2 color");
+        assert_eq!(AnimProperty::from_name("Stop 256 position"), Some(AnimProperty::GradientStopPosition(255)));
+        assert_eq!(AnimProperty::gradient_stops(1000).count(), 512, "an index fits in a byte");
+        for bad in ["Stop 0 color", "Stop 257 color", "Stop x color", "Stop 1 hue", "Stop", "", "Fills"] {
+            assert_eq!(AnimProperty::from_name(bad), None, "{bad:?}");
+        }
+        assert_eq!(AnimProperty::GradientStopPosition(0).unit(), "%");
+        assert_eq!(AnimProperty::GradientStopPosition(0).kind(), ValueKind::Scalar);
+        assert_eq!(AnimProperty::GradientStopColor(0).kind(), ValueKind::Color);
+        assert_eq!(AnimProperty::GradientEnd.kind(), ValueKind::Vec2);
+        assert!(AnimProperty::GradientWidth.is_gradient() && !AnimProperty::FillColor.is_gradient());
+    }
+
+    #[test]
+    fn properties_sort_in_inspector_order() {
+        let mut v = vec![
+            AnimProperty::StrokeColor,
+            AnimProperty::GradientEnd,
+            AnimProperty::GradientStopColor(1),
+            AnimProperty::GradientStopPosition(1),
+            AnimProperty::GradientStopColor(0),
+            AnimProperty::FillColor,
+            AnimProperty::Position,
+        ];
+        v.sort();
+        assert_eq!(
+            v,
+            [
+                AnimProperty::Position,
+                AnimProperty::FillColor,
+                AnimProperty::GradientStopColor(0),
+                AnimProperty::GradientStopPosition(1),
+                AnimProperty::GradientStopColor(1),
+                AnimProperty::GradientEnd,
+                AnimProperty::StrokeColor,
+            ]
+        );
+        assert!(AnimProperty::ALL.windows(2).all(|w| w[0] < w[1]), "ALL is in inspector order");
+    }
+
+    #[test]
+    fn stored_properties_keep_their_shape() {
+        // The properties older files store stay plain names; a stop carries its index.
+        assert_eq!(serde_json::to_string(&AnimProperty::FillColor).unwrap(), r#""FillColor""#);
+        let json = serde_json::to_string(&AnimProperty::GradientStopColor(2)).unwrap();
+        assert_eq!(json, r#"{"GradientStopColor":2}"#);
+        assert_eq!(serde_json::from_str::<AnimProperty>(&json).unwrap(), AnimProperty::GradientStopColor(2));
     }
 }

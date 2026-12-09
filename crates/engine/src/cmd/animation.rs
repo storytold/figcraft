@@ -19,7 +19,7 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
         spec!(
             "motion.keyframe",
             "Keyframe",
-            "{ids?, property?, time?, value?, all?} (adds a keyframe at `time`: `property`'s value there, `value` when given, or every track the layer already animates with `all`)",
+            "{ids?, property?, time?, value?, all?} (adds a keyframe at `time`: `property`'s value there, `value` when given, or every track the layer already animates with `all`; `property` is a timeline row's name, e.g. Opacity, Fill, Stop 1 position, Stop 1 color, Gradient start, Gradient end, Gradient width, the gradient ones refused on a layer without a gradient fill)",
             true,
             keyframe_add
         ),
@@ -65,16 +65,12 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-/// The property a name picks (`Opacity`, `Position`, `Width`…), case-insensitively.
-fn property_of(name: &str) -> Option<AnimProperty> {
-    AnimProperty::ALL.iter().copied().find(|p| p.name().eq_ignore_ascii_case(name))
-}
-
+/// The property a name picks (`Opacity`, `Position`, `Stop 2 color`…), case-insensitively.
 fn prop_param(cmd: &str, p: &Value) -> Result<AnimProperty> {
     let name = req_string(cmd, p, "property")?;
-    property_of(&name).ok_or_else(|| {
-        let names: Vec<&str> = AnimProperty::ALL.iter().map(AnimProperty::name).collect();
-        bad(cmd, format!("`property` must be one of {}", names.join(", ")))
+    AnimProperty::from_name(&name).ok_or_else(|| {
+        let names: Vec<String> = AnimProperty::ALL.iter().map(|p| p.name().into_owned()).collect();
+        bad(cmd, format!("`property` must be one of {}, Stop <n> position or Stop <n> color", names.join(", ")))
     })
 }
 
@@ -117,6 +113,15 @@ fn keyframe_add(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("motion.keyframe", "`property` is required (or `all`, for every track the layer already animates)"));
     }
     let ids = req_targets("motion.keyframe", s, p)?;
+    // A named property a layer doesn't have (a gradient stop of a layer without a gradient fill,
+    // the third stop of a two-stop gradient) is refused before anything is written.
+    if let Some(prop) = property.filter(|p| p.is_gradient()) {
+        let doc = s.doc()?;
+        if let Some(id) = ids.iter().find(|id| doc.node(**id).is_some_and(|n| motion::base_value(n, prop).is_none())) {
+            let what = if doc.node(*id).is_some_and(|n| motion::first_gradient(&n.fills).is_some()) { "that stop" } else { "a gradient fill" };
+            return Err(bad("motion.keyframe", format!("layer {} has no {what} to animate `{}`", id.0, prop.name())));
+        }
+    }
     // Every value has to fit the property it keys before anything is written. A scalar written into
     // `Position` would replace a two-part key with a one-part one, and `normalize` would then drop
     // that key: the command would report an addition after deleting animation data.
