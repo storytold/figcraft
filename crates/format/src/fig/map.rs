@@ -116,6 +116,9 @@ pub(super) fn to_rest_with(
     // keeps the fallback variant (the light one). Its blend then darkens the dark-mode fill into a
     // solid pill, where the dark variant lightens it.
     variant_bindings(msg, &mut mapped.json);
+    // Superscript and subscript are `fontVariantPosition` per style, which the shared mapper
+    // leaves out: a raised footnote marker came back on the line.
+    text_positions(msg, &mut mapped.json);
     guides::ruler_guides(msg, &mut mapped.json, &mut mapped.warnings);
     (mapped.json, mapped.warnings, networks)
 }
@@ -555,6 +558,118 @@ fn variant_bindings(msg: &Kv, json: &mut Value) {
         let Some(slot) = slot.as_object_mut() else { return };
         for (name, var) in props {
             slot.insert(name, serde_json::json!({"type": "VARIABLE_ALIAS", "id": var}));
+        }
+    });
+}
+
+/// Where a text's characters sit, as one file layer (or an instance's override row) says it: the
+/// base style's `fontVariantPosition` and its style-override table's, by `styleID`. `None`: the
+/// layer doesn't say (no value, an unknown one, or no `textData` for the table).
+#[derive(Clone, Default)]
+struct Positions {
+    base: Option<&'static str>,
+    table: Option<Vec<(String, &'static str)>>,
+}
+
+impl Positions {
+    fn of(n: &Kv) -> Self {
+        let row = |st: &Kv| Some((format!("{}", st.get("styleID").and_then(Kv::f64)? as u64), variant_position(st)?));
+        let table = n.get("textData").map(|d| d.get("styleOverrideTable").map(Kv::list).unwrap_or_default().iter().filter_map(row).collect());
+        Self { base: variant_position(n), table }
+    }
+
+    /// An override row's positions over its component layer's: the row's text data, when it has
+    /// some, replaces the whole table.
+    fn over(self, under: Option<&Positions>) -> Self {
+        let under = under.cloned().unwrap_or_default();
+        Self { base: self.base.or(under.base), table: self.table.or(under.table) }
+    }
+
+    fn says_something(&self) -> bool {
+        self.base.is_some() || self.table.as_ref().is_some_and(|t| !t.is_empty())
+    }
+}
+
+/// `fontVariantPosition` of a style, when it is one of the format's values.
+fn variant_position(style: &Kv) -> Option<&'static str> {
+    match style.get("fontVariantPosition").and_then(Kv::str)? {
+        "NORMAL" => Some("NORMAL"),
+        "SUPER" => Some("SUPER"),
+        "SUB" => Some("SUB"),
+        _ => None,
+    }
+}
+
+/// Write a style's position as the `SUPS` / `SUBS` toggles the REST import reads it from, over
+/// whatever toggles the style had: `NORMAL` turns both off, so a run of a raised text that is
+/// back on the line stays there.
+fn put_position(style: &mut Value, position: &str) {
+    let (sups, subs) = match position {
+        "SUPER" => (1, 0),
+        "SUB" => (0, 1),
+        _ => (0, 0),
+    };
+    let Some(style) = style.as_object_mut() else { return };
+    let key = if !style.contains_key("opentypeFlags") && style.contains_key("openTypeFlags") { "openTypeFlags" } else { "opentypeFlags" };
+    let flags = style.entry(key).or_insert_with(|| serde_json::json!({}));
+    if !flags.is_object() {
+        *flags = serde_json::json!({});
+    }
+    if let Some(flags) = flags.as_object_mut() {
+        flags.insert("SUPS".into(), serde_json::json!(sups));
+        flags.insert("SUBS".into(), serde_json::json!(subs));
+    }
+}
+
+/// Set superscript and subscript on the mapped texts from the file's `fontVariantPosition`, on
+/// the base style and on each style-override row, so the characters each covers are raised or
+/// lowered. An expanded copy takes its component layer's, or an instance override's.
+fn text_positions(msg: &Kv, json: &mut Value) {
+    let mut by_id: std::collections::BTreeMap<String, Positions> = std::collections::BTreeMap::new();
+    for n in msg.get("nodeChanges").map(Kv::list).unwrap_or_default() {
+        let Some(id) = node_id(n) else { continue };
+        let own = Positions::of(n);
+        if own.says_something() {
+            by_id.insert(id.clone(), own);
+        }
+        for row in n.get("symbolData").and_then(|d| d.get("symbolOverrides")).map(Kv::list).unwrap_or_default() {
+            if row.get("fontVariantPosition").is_none() && row.get("textData").is_none() {
+                continue;
+            }
+            let path: Option<Vec<String>> =
+                row.get("guidPath").and_then(|p| p.get("guids")).map(Kv::list).unwrap_or_default().iter().map(origin).collect();
+            if let Some(path) = path.filter(|p| !p.is_empty()) {
+                by_id.insert(format!("I{id};{}", path.join(";")), Positions::of(row));
+            }
+        }
+    }
+    if by_id.is_empty() {
+        return;
+    }
+    each_mapped_layer(json, &mut |layer| {
+        if layer.get("type").and_then(Value::as_str) != Some("TEXT") {
+            return;
+        }
+        let Some(id) = layer.get("id").and_then(Value::as_str) else { return };
+        let own = by_id.get(own_guid(id));
+        // The outermost override on the copy's path, else the component layer's own.
+        let found = match glass_source(&by_id, id) {
+            Some(src) if !own.is_some_and(|o| std::ptr::eq(src, o)) => src.clone().over(own),
+            Some(src) => src.clone(),
+            None => return,
+        };
+        let Some(object) = layer.as_object_mut() else { return };
+        if let Some(base) = found.base {
+            put_position(object.entry("style").or_insert_with(|| serde_json::json!({})), base);
+        }
+        let rows = found.table.unwrap_or_default();
+        if rows.is_empty() {
+            return;
+        }
+        let table = object.entry("styleOverrideTable").or_insert_with(|| serde_json::json!({}));
+        let Some(table) = table.as_object_mut() else { return };
+        for (style_id, position) in rows {
+            put_position(table.entry(style_id).or_insert_with(|| serde_json::json!({})), position);
         }
     });
 }

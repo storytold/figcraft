@@ -562,3 +562,107 @@ fn filled_areas_keep_their_winding_rules(radius: f64) {
     let (back, _) = import(&bytes, "x").unwrap();
     assert_eq!(windings(&back), windings(&doc), "radius {radius}");
 }
+
+/// Where each character of text `td` sits.
+fn positions_of(td: &TextData) -> Vec<TextPosition> {
+    (0..td.char_count()).map(|i| td.position_of(td.style_at(i))).collect()
+}
+
+fn imported_text(doc: &Document) -> TextData {
+    doc.nodes().find_map(|n| n.kind.text()).cloned().expect("a text layer")
+}
+
+#[test]
+fn a_raised_footnote_marker_stays_raised_through_a_fig_round_trip() {
+    let mut doc = sample();
+    let text = doc.ids().find(|id| doc.node(*id).is_some_and(|n| n.kind.text().is_some())).unwrap();
+    if let Some(NodeKind::Text(td)) = doc.node_mut(text).map(|n| &mut n.kind) {
+        *td = TextData::new("$29/month(1)").into();
+        td.style.font_size = 18.0;
+        td.runs = vec![StyleRun { start: 9, end: 12, style: TextStyle { position: TextPosition::Superscript, ..td.style.clone() } }];
+    }
+    let (bytes, _) = export(&doc, None).unwrap();
+    let (back, _) = import(&bytes, "x").unwrap();
+    let td = imported_text(&back);
+    assert_eq!(td.characters, "$29/month(1)");
+    let (none, sup) = (TextPosition::None, TextPosition::Superscript);
+    assert_eq!(positions_of(&td), [[none; 9].as_slice(), &[sup; 3]].concat());
+    assert_eq!(td.style.position, none, "the rest of the line stays on it");
+    assert!((0..td.char_count()).all(|i| td.style_at(i).font_size == 18.0));
+
+    // A raised layer with one run back on the line and one lowered comes back the same.
+    let mut doc = sample();
+    if let Some(NodeKind::Text(td)) = doc.node_mut(text).map(|n| &mut n.kind) {
+        *td = TextData::new("abcdefgh").into();
+        td.style.position = TextPosition::Superscript;
+        let run = |start, end, position| StyleRun { start, end, style: TextStyle { position, ..td.style.clone() } };
+        td.runs = vec![run(0, 3, TextPosition::None), run(4, 7, TextPosition::Subscript)];
+    }
+    let (bytes, _) = export(&doc, None).unwrap();
+    let td = imported_text(&import(&bytes, "x").unwrap().0);
+    let sub = TextPosition::Subscript;
+    assert_eq!(positions_of(&td), [none, none, none, sup, sub, sub, sub, sup]);
+}
+
+/// A text layer of a file written in code: `base` its own position, `rows` its style-override
+/// table (`styleID`, position) and `ids` the style of each character.
+fn positioned(chars: &str, base: Option<&'static str>, rows: &[(u64, Option<&'static str>)], ids: &[u64]) -> TextData {
+    let o = Kv::Object;
+    let guid = |id: u64| o(vec![("sessionID", Kv::Uint(8)), ("localID", Kv::Uint(id))]);
+    let node = |id: u64, ty: &'static str, parent: Option<u64>, mut fields: Vec<(&'static str, Kv<'static>)>| {
+        let mut out = vec![("guid", guid(id)), ("type", Kv::Enum(ty)), ("name", Kv::Str(ty.into()))];
+        if let Some(parent) = parent {
+            out.push(("parentIndex", o(vec![("guid", guid(parent)), ("position", Kv::Str("a".into()))])));
+        }
+        out.append(&mut fields);
+        o(out)
+    };
+    let font = o(vec![("family", Kv::Str("Inter".into())), ("style", Kv::Str("Regular".into())), ("postscript", Kv::Str(String::new()))]);
+    let table = rows
+        .iter()
+        .map(|(id, p)| {
+            let mut f = vec![("styleID", Kv::Uint(*id)), ("fontSize", Kv::Float(12.0))];
+            f.extend(p.map(|p| ("fontVariantPosition", Kv::Enum(p))));
+            o(f)
+        })
+        .collect();
+    let mut layer = vec![
+        ("fontName", font),
+        ("fontSize", Kv::Float(16.0)),
+        (
+            "textData",
+            o(vec![
+                ("characters", Kv::Str(chars.into())),
+                ("characterStyleIDs", Kv::Array(ids.iter().copied().map(Kv::Uint).collect())),
+                ("styleOverrideTable", Kv::Array(table)),
+            ]),
+        ),
+    ];
+    layer.extend(base.map(|p| ("fontVariantPosition", Kv::Enum(p))));
+    let nodes = vec![node(1, "DOCUMENT", None, vec![]), node(2, "CANVAS", Some(1), vec![]), node(3, "TEXT", Some(2), layer)];
+    let (json, _, _) = super::map::to_rest(&o(vec![("nodeChanges", Kv::Array(nodes))]), "Positions", crate::rest::MAX_NODES);
+    let (doc, warnings) = crate::rest::import_fig(&json, &|_| None).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    imported_text(&doc)
+}
+
+#[test]
+fn superscript_and_subscript_runs_of_a_file_import_where_they_were() {
+    let (none, sup, sub) = (TextPosition::None, TextPosition::Superscript, TextPosition::Subscript);
+    // "H2O x2": the "2" of H2O lowered, the other raised; style 3 says nothing about position.
+    let td = positioned("H2O x2", None, &[(1, Some("SUB")), (2, Some("SUPER")), (3, None)], &[0, 1, 3, 0, 0, 2]);
+    assert_eq!(positions_of(&td), [none, sub, none, none, none, sup]);
+    assert!(td.features.is_empty(), "the position lives on the characters: {:?}", td.features);
+
+    // A raised layer: a run back on the line, a lowered one, and one that keeps the layer's.
+    let td = positioned("abcd", Some("SUPER"), &[(1, Some("NORMAL")), (2, Some("SUB")), (3, None)], &[0, 1, 2, 3]);
+    assert_eq!(positions_of(&td), [sup, none, sub, sup]);
+
+    // Missing and unknown values leave the position unset.
+    for base in [None, Some("NORMAL"), Some("SIDEWAYS")] {
+        let td = positioned("ab", base, &[(1, Some("SIDEWAYS"))], &[0, 1]);
+        assert_eq!(positions_of(&td), [none, none], "{base:?}");
+    }
+    let td = positioned("ab", Some("SUB"), &[(1, Some("SIDEWAYS"))], &[0, 1]);
+    assert_eq!(positions_of(&td), [sub, sub], "an unknown value keeps the layer's");
+}
