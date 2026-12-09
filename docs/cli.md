@@ -170,7 +170,8 @@ are identical.
   and shapes with text (all 30 kinds, their colours, line, text and size) as FigJam's own objects,
   and every other layer as `--format fig` writes it. Connectors, tables, code blocks, stamps,
   stickers, mind maps, washi tape and link cards are written as their plain layers, with a `note:`
-  line each, so `--strict` refuses them. A design file is refused (export it as `.fig`). Checked by
+  line each naming the object, so `--strict` refuses them. A sticky or shape holding other layers
+  of its own (an image or shape put inside it) keeps them as a plain frame, with a `note:` line too. A design file is refused (export it as `.fig`). Checked by
   opening the file again in FigCraft; not yet checked in FigJam.
 - `--format xml` (or an `<out>` ending in `.xml`) writes an Android Vector Drawable, e.g.
   `figcraft-cli export app.figcraft --node Icon -o ic_icon.xml`. What the format can't draw is

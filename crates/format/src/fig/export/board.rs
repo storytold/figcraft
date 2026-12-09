@@ -64,20 +64,27 @@ pub(super) fn shape_kind(shape: BoardShape) -> Option<&'static str> {
     crate::fig::map::SHAPE_KINDS.into_iter().find(|k| crate::fig::map::board_shape(k) == Some(shape))
 }
 
-/// What a board object the `.jam` export doesn't map yet is written as, for its warning.
-fn unmapped(item: &BoardItem) -> Option<&'static str> {
+/// A board object the `.jam` export doesn't map yet: what it is and what it is written as, for
+/// its warning.
+fn unmapped(item: &BoardItem) -> Option<(&'static str, &'static str)> {
     Some(match item {
         BoardItem::Sticky { .. } | BoardItem::Shape { .. } | BoardItem::Ink => return None,
-        BoardItem::Connector(_) | BoardItem::Label { .. } => {
-            "board connectors were written as plain lines and frames, not attached to what they join"
-        }
-        BoardItem::Table => "board tables were written as plain frames",
-        BoardItem::CodeBlock { .. } => "code blocks were written as plain frames",
-        BoardItem::Stamp { .. } | BoardItem::Sticker { .. } => "stamps and stickers were written as plain frames",
-        BoardItem::MindNode { .. } => "mind maps were written as plain frames and lines",
-        BoardItem::Tape { .. } => "washi tape was written as plain frames",
-        BoardItem::Link { .. } => "link cards were written as plain frames",
+        BoardItem::Connector(_) => ("board connector", "a plain line, not attached to what it joins"),
+        BoardItem::Label { .. } => ("connector label", "a plain frame, not attached to its connector"),
+        BoardItem::Table => ("board table", "a plain frame"),
+        BoardItem::CodeBlock { .. } => ("code block", "a plain frame"),
+        BoardItem::Stamp { .. } => ("stamp", "a plain frame"),
+        BoardItem::Sticker { .. } => ("sticker", "a plain frame"),
+        BoardItem::MindNode { .. } => ("mind map node", "a plain frame"),
+        BoardItem::Tape { .. } => ("washi tape", "a plain frame"),
+        BoardItem::Link { .. } => ("link card", "a plain frame"),
     })
+}
+
+/// How a warning names board object `n`: its name (shortened) and its layer id, so each object
+/// has its own warning.
+fn named(what: &str, n: &Node) -> String {
+    format!("{what} \"{}\" (layer {})", crate::rest::props::clip_str(&n.name), n.id.0)
 }
 
 /// A generated record: `fields` addressed by template GUID `id`.
@@ -100,22 +107,32 @@ impl<'d> Exporter<'d> {
     /// shape, which stays a frame).
     pub(super) fn board_record(&mut self, n: &Node, parent: Option<&Node>, f: &mut Fields) -> Option<bool> {
         let item = n.board.as_ref()?;
-        if let Some(warning) = unmapped(item) {
-            self.warn(warning);
+        if let Some((what, written)) = unmapped(item) {
+            self.warn(&format!("{} was written as {written}", named(what, n)));
             return None;
         }
-        if !matches!(n.kind, NodeKind::Frame) {
-            return None;
-        }
+        let what = if matches!(item, BoardItem::Sticky { .. }) { "sticky" } else { "shape with text" };
         let doc = self.doc;
         let kids: Vec<&'d Node> = n.children.iter().filter_map(|c| doc.node(*c)).collect();
+        let texts = kids.iter().filter(|k| matches!(k.kind, NodeKind::Text(_))).count();
+        let outlines = kids.iter().filter(|k| matches!(k.kind, NodeKind::Vector { .. })).count();
+        // The record holds a sticky's note and author, or a shape's outline and label, and nothing
+        // else: any other layer inside would be lost, so the object stays a frame with its layers.
+        let fits = matches!(n.kind, NodeKind::Frame)
+            && kids.len() == n.children.len()
+            && texts + outlines == kids.len()
+            && match item {
+                BoardItem::Sticky { .. } => outlines == 0 && (1..=2).contains(&texts),
+                _ => outlines == 1 && texts <= 1,
+            };
+        if !fits {
+            self.warn(&format!("{} holds layers a FigJam {what} can't, so it was written as a plain frame", named(what, n)));
+            return None;
+        }
         let mut texts = kids.iter().copied().filter(|k| matches!(k.kind, NodeKind::Text(_)));
         match item {
             BoardItem::Sticky { .. } => {
-                let Some(note) = texts.next() else {
-                    self.warn("stickies without a note were written as plain frames");
-                    return None;
-                };
+                let note = texts.next()?;
                 let author = texts.next();
                 self.board_outer(n, parent, "STICKY", f);
                 let bound = self.bound(n);
@@ -130,13 +147,10 @@ impl<'d> Exporter<'d> {
             }
             BoardItem::Shape { shape, .. } => {
                 let Some(kind) = shape_kind(*shape) else {
-                    self.warn("shapes with text of a kind the format has no name for were written as plain frames");
+                    self.warn(&format!("{} is of a kind the format has no name for, so it was written as a plain frame", named(what, n)));
                     return None;
                 };
-                let Some(outline) = kids.iter().copied().find(|k| matches!(k.kind, NodeKind::Vector { .. })) else {
-                    self.warn("shapes with text without an outline were written as plain frames");
-                    return None;
-                };
+                let outline = kids.iter().copied().find(|k| matches!(k.kind, NodeKind::Vector { .. }))?;
                 let label = texts.next();
                 self.board_outer(n, parent, "SHAPE_WITH_TEXT", f);
                 f.push(("shapeWithTextType", e(kind)));

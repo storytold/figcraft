@@ -136,18 +136,68 @@ fn a_design_file_is_refused_as_a_jam() {
     assert!(err.contains("only a board exports as .jam"), "{err}");
 }
 
-/// Board objects the `.jam` export doesn't map yet are written as their plain layers, each kind
-/// with a warning.
-#[test]
-fn board_objects_not_mapped_yet_are_plain_layers_with_a_warning() {
-    let mut s = crate::board_tests::board();
-    let a = crate::board_tests::id(&s.execute("board.shape", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap(), "id");
-    let b = crate::board_tests::id(&s.execute("board.shape", &json!({"x": 300, "y": 0, "width": 100, "height": 100})).unwrap(), "id");
-    s.execute("board.connector", &json!({"from": a, "to": b})).unwrap();
-    s.execute("board.codeBlock", &json!({"x": 0, "y": 300, "text": "let x = 1;"})).unwrap();
+/// The warnings of a `.jam` export of `s`'s file.
+fn jam_warnings(s: &mut Session) -> Vec<String> {
     let out = s.execute("file.export", &json!({"format": "jam"})).unwrap();
-    let warnings: Vec<String> = serde_json::from_value(out["warnings"].clone()).unwrap();
-    assert!(warnings.iter().any(|w| w.contains("connectors were written as plain")), "{warnings:?}");
-    assert!(warnings.iter().any(|w| w.contains("code blocks were written as plain")), "{warnings:?}");
-    assert!(!warnings.iter().any(|w| w.contains("shapes")), "the shapes map: {warnings:?}");
+    serde_json::from_value(out["warnings"].clone()).unwrap()
+}
+
+/// Board objects the `.jam` export doesn't map yet are written as their plain layers, each object
+/// with a warning of its own naming it.
+#[test]
+fn board_objects_not_mapped_yet_are_plain_layers_with_a_warning_each() {
+    use crate::board_tests::id;
+    let mut s = crate::board_tests::board();
+    let a = id(&s.execute("board.shape", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap(), "id");
+    let b = id(&s.execute("board.shape", &json!({"x": 300, "y": 0, "width": 100, "height": 100})).unwrap(), "id");
+    let lines = [
+        id(&s.execute("board.connector", &json!({"from": a, "to": b})).unwrap(), "id"),
+        id(&s.execute("board.connector", &json!({"from": b, "to": a, "style": "straight"})).unwrap(), "id"),
+    ];
+    let blocks = [
+        id(&s.execute("board.codeBlock", &json!({"x": 0, "y": 300, "text": "let x = 1;"})).unwrap(), "id"),
+        id(&s.execute("board.codeBlock", &json!({"x": 700, "y": 300, "text": "let y = 2;"})).unwrap(), "id"),
+    ];
+    let warnings = jam_warnings(&mut s);
+    for (ids, what) in [(lines, "board connector"), (blocks, "code block")] {
+        for i in ids {
+            let mine = format!("(layer {})", i.0);
+            assert!(warnings.iter().any(|w| w.starts_with(what) && w.contains(&mine) && w.contains("written as a plain")), "{i:?}: {warnings:?}");
+        }
+    }
+    let objects = warnings.iter().filter(|w| w.contains("(layer ")).count();
+    assert_eq!(objects, 4, "one each, and the shapes map: {warnings:?}");
+}
+
+/// A sticky or shape holding a layer the FigJam record has no room for keeps that layer: it is
+/// written as a plain frame with its layers, with a warning naming it.
+#[test]
+fn a_sticky_or_shape_with_a_layer_of_its_own_stays_a_frame_with_a_warning() {
+    use crate::board_tests::id;
+    let mut s = crate::board_tests::board();
+    let sticky = id(&s.execute("board.sticky", &json!({"x": 0, "y": 0, "text": "Idea"})).unwrap(), "id");
+    let shape = id(&s.execute("board.shape", &json!({"x": 400, "y": 0, "width": 100, "height": 100, "text": "Step"})).unwrap(), "id");
+    let plain = id(&s.execute("board.sticky", &json!({"x": 0, "y": 400, "text": "Plain"})).unwrap(), "id");
+    for (owner, name) in [(sticky, "Extra in sticky"), (shape, "Extra in shape")] {
+        let made = s.execute("node.create", &json!({"type": "rectangle", "parent": owner, "x": 4, "y": 4, "width": 8, "height": 8})).unwrap();
+        let rect = id(&made, "id");
+        s.execute("node.set", &json!({"id": rect, "props": {"name": name}})).unwrap();
+    }
+    let warnings = jam_warnings(&mut s);
+    for (owner, what) in [(sticky, "sticky"), (shape, "shape with text")] {
+        let mine = format!("(layer {})", owner.0);
+        assert!(warnings.iter().any(|w| w.starts_with(what) && w.contains(&mine) && w.contains("plain frame")), "{owner:?}: {warnings:?}");
+    }
+    assert!(!warnings.iter().any(|w| w.contains(&format!("(layer {})", plain.0))), "an ordinary sticky maps: {warnings:?}");
+
+    let path = std::env::temp_dir().join(format!("figcraft-jam-extra-{}.jam", std::process::id()));
+    s.execute("file.export", &json!({"format": "jam", "path": path})).unwrap();
+    let mut opened = Session::new();
+    opened.execute("file.open", &json!({"path": path})).unwrap();
+    let doc = opened.doc().unwrap();
+    for name in ["Extra in sticky", "Extra in shape"] {
+        assert!(doc.nodes().any(|n| n.name == name), "{name} kept");
+    }
+    assert!(doc.nodes().any(|n| matches!(n.board, Some(figcraft_doc::BoardItem::Sticky { .. }))), "the ordinary sticky is native");
+    std::fs::remove_file(path).unwrap();
 }

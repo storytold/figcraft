@@ -332,11 +332,12 @@ fn a_board_exports_as_a_jam() {
     let refused = path("coded.jam");
     let got = invoke(["export", coded.as_str(), "-o", refused.as_str(), "--strict"]);
     assert_eq!(got.code, 1, "{}", got.err);
-    assert!(got.err.contains("--strict") && got.err.contains("code blocks were written as plain frames"), "{}", got.err);
+    assert!(got.err.contains("--strict") && got.err.contains("code block \"Code block\""), "{}", got.err);
+    assert!(got.err.contains("was written as a plain frame"), "{}", got.err);
     assert!(!std::path::Path::new(&refused).exists());
     let got = invoke(["export", coded.as_str(), "-o", refused.as_str()]);
     assert_eq!(got.code, 0, "{}", got.err);
-    assert!(got.err.contains("note: code blocks were written as plain frames"), "{}", got.err);
+    assert!(got.err.contains("note: code block \"Code block\" (layer "), "{}", got.err);
 
     let not_a_board = path("design.jam");
     let got = invoke(["export", design.as_str(), "-o", not_a_board.as_str()]);
