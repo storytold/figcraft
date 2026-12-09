@@ -807,6 +807,10 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 - **Missing:** a shared file on `figcraft-server` opens only in the app or its own web page; the
   reference tool gives an embed code that shows a live, read-only view of a file, a frame or a
   prototype inside another site or a documentation tool.
+- **Related:** #1975 asks for published files to run as prototypes, with their interactive
+  effects, in the browser. That is the view an embed shows; this gap is what comes on top of it:
+  the embed code, a view without the app's chrome inside another site, and framing allowed only
+  for embed URLs. Build #1975 first, or this as its follow-up.
 - **Build:** an embed view on `figcraft-server` (the browser build in a mode without the editing
   UI, on a view link), a Copy embed code item next to the share links that writes the `<iframe>`
   for the file, the selected frame or the prototype's starting point, and the server headers that
@@ -814,7 +818,7 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 - **Done when:** the copied code pasted into a plain HTML page shows the file read-only, follows
   edits made in the app, plays a prototype from its starting point, and an edit link can't be
   framed.
-- **Estimate:** 4–8 h. M9; builds on the share links that landed.
+- **Estimate:** 4–8 h on top of #1975. M9; builds on the share links that landed.
 
 ### 28. Passwords and expiry on share links
 - **Missing:** a share link is the whole access to a file. The reference tool can put a password

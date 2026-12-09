@@ -594,23 +594,49 @@ Hours in this narrative are the builders' estimates; the tables above supersede 
 
 ## Missing features found in the 2026-12-09 review
 
-The area table grades what each area has; this list names features of the reference tool's
-current release that no area listed as missing. Checked against the code (command registry,
-`crates/engine/src/dev/codegen`, `figcraft-server`'s share links) on
-2026-12-09. Briefs and estimates are in [`gaps.md`](gaps.md); they don't move the numbers above
-until the area table is re-measured.
+The area table grades what each area has; this review asks the other question: which features
+of the reference tool exist at all, and which of them FigCraft has. Briefs and estimates of what
+is missing are in [`gaps.md`](gaps.md); none of this moves the numbers above until the area table
+is re-measured.
 
-| Area | Missing | Gap |
-|---|---|---|
-| 12 Styles & variables | Check designs: find hard-coded values that match a style or variable and bind them | [25](gaps.md#25-checking-designs-against-the-design-system) |
-| 15 Developer Mode | Code in UIKit and Android view XML | [26](gaps.md#26-code-in-uikit-and-android-views) |
-| 17 Multiplayer & sharing | Embed code for a file, frame or prototype; passwords and expiry on share links | [27](gaps.md#27-embedding-a-file-or-prototype-in-another-page), [28](gaps.md#28-passwords-and-expiry-on-share-links) |
-| 21 AI features | The in-app agent landed (the area's 0% predates it); one-click rename, image tools and visual search are missing | [19](gaps.md#19-ai-features) |
+**Reference material (what the reference tool offers).** The same sources as
+[What was measured, and how](#what-was-measured-and-how), read for features rather than depth:
 
-Checked and already present, so not listed: select matching layers, paste to replace, pixel
-preview, variable font axes, OpenType features, replacing a missing font (`font.replace`, from the Missing fonts window), choosing which nested instances expose their properties (`component.exposeInstance`), paragraph indent, file thumbnails, suggest auto
-layout, outline text, video fills, HEIC images, motion, shaders, glass, noise and texture,
-progressive blur, grid auto layout, slots and extended collections.
+- the desktop app as installed for the 2026-10-10 measurement (126.10.7, macOS): its menus
+  (`crates/engine/src/catalog.rs`, 217 items, all with a command) and panels, observed only;
+- the reference tool's public help center and release notes, as known to the assessor up to
+  mid-2026;
+- the product announcements of its 2025 annual conference (grid auto layout, slots, the drawing
+  tools, glass, noise, texture and progressive blur, extended collections, the design check for
+  hard-coded values, and the separate site, prompt-to-app and marketing-asset products).
+
+Releases after mid-2026 have not been reviewed: a feature announced since then is not in this
+list until someone checks the release notes again and adds it here.
+
+**FigCraft side.** Checked on 2026-12-09 against the command registry (`spec!` ids), the panels
+and dialogs in `crates/ui-egui`, `crates/engine/src/dev/codegen`, `crates/agent` and
+`figcraft-server`, so a feature counts as present only where code does it.
+
+**Area by area.** *Present*: FigCraft has it. *Tracked*: a gap already lists it. *Missing*:
+found in this review, now a gap. *Out of scope*: a separate product or an owner decision.
+
+| Area | Reference features reviewed | Present | Tracked | Missing (new) | Out of scope |
+|---|---|---|---|---|---|
+| 1–3 Canvas, selection, layers | navigation, rulers, guides, layout grids, outline and pixel preview, select matching, paste to replace, layers search and collapse | all | interaction pass ([4](gaps.md#4-interaction-fidelity-not-compared-tool-by-tool)) | — | — |
+| 4, 6, 20 Shapes, vector, strokes, drawing tools | vector networks, booleans, shape builder, variable width, brushes, pen pressure, lasso, multi-edit, text on a path, pattern fills | all but tablet pressure off Windows | [9](gaps.md#9-figma-draw-tablet-pressure-on-macos-and-linux) | — | — |
+| 5, 7 Paint, effects | gradients, images, video fills, HEIC, blend modes, shadows, blurs, progressive blur, glass, noise, texture | all, plus shaders | video formats and sound ([12](gaps.md#12-video-fills-heic-images)) | — | — |
+| 8–9 Frames, sections, auto layout | sections, masks, auto layout with wrap and grid, min/max, suggest auto layout | all | real-file QA ([3](gaps.md#3-no-representative-corpus-checked-against-real-figma-files)) | — | — |
+| 10 Text | OpenType features, variable font axes, lists, paragraph indent, vertical trim, outline text, missing-font replacement | all | spell check ([11](gaps.md#11-spell-check)) | — | — |
+| 11–12 Components, styles, variables | variants, properties, slots, exposed nested instances, playground, extended collections, modes, import/export | all | real libraries ([14](gaps.md#14-variables-extended-collections-on-real-libraries)) | design check for hard-coded values ([25](gaps.md#25-checking-designs-against-the-design-system)) | — |
+| 13 Prototyping | interactions, overlays, smart animate, variables and conditionals, scroll and fixed layers, key and controller triggers | all | media triggers and actions, controllers off Windows ([15](gaps.md#15-prototyping-media-triggers-and-actions-controllers-off-windows)) | — | — |
+| 14 Import/export | `.fig` read and write, SVG, PNG, JPG, WebP, PDF | all | `.fig` tail ([1](gaps.md#1-fig-files-the-imports-tail)) | — | — |
+| 15 Handoff mode | inspect, measurements, code in web and native languages, code connect, annotations, ready for dev, compare changes | all but two languages | [16](gaps.md#16-dev-mode-the-tail-after-dev-resources) | UIKit and Android view code ([26](gaps.md#26-code-in-uikit-and-android-views)) | — |
+| 16 Comments, versions, branches | threads, mentions, reactions, version history, branching and merging | all | [17](gaps.md#17-branching-and-merging) | — | — |
+| 17, 19 Sharing, multiplayer, libraries | live co-editing, share links, presence, cursor chat, team libraries, embeds, link passwords and expiry | live sessions and links | accounts and teams ([2](gaps.md#2-multiplayer-and-sharing-are-a-preview-without-accounts), [10](gaps.md#10-team-libraries-no-team-wide-lists-or-accounts)), audio | embeds ([27](gaps.md#27-embedding-a-file-or-prototype-in-another-page)), link passwords and expiry ([28](gaps.md#28-passwords-and-expiry-on-share-links)) | — |
+| 18 Plugins and widgets | plugin runtime, panels, widgets, a directory | own WASM runtime and directory | [6](gaps.md#6-plugins-widgets-without-timers-a-self-hosted-directory-but-no-public-catalogue-figmas-plugins-dont-run) | — | running the reference tool's JavaScript plugins (owner decision) |
+| 21 AI | in-app assistant, first draft, rename layers, image tools, visual search | the in-app agent (the area's 0% predates it) | [19](gaps.md#19-ai-features) | — | prompt-to-app (a separate product) |
+| Platforms | desktop, browser, mobile apps | desktop and browser | mobile ([20](gaps.md#20-mobile-apps)) | — | — |
+| Other products | slides, sites, prompt-to-app, marketing assets | — | — | — | separate products ([Weights](#weights)); whiteboards are boards ([24](gaps.md#24-boards-the-whiteboard-tail)) |
 
 ## Inventory: what exists today
 
@@ -691,7 +717,7 @@ Carried over from the ROADMAP's "Shipped so far" (2026-10-10). The test count th
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-09 | minor | [Missing features found in the 2026-12-09 review](#missing-features-found-in-the-2026-12-09-review): four features of the reference tool's current release that no area listed (gaps 25–28), and the AI area's remaining tools beside the in-app agent. Numbers unchanged until re-measured. |
+| 2026-12-09 | minor | [Missing features found in the 2026-12-09 review](#missing-features-found-in-the-2026-12-09-review): four features of the reference tool that no area listed (gaps 25–28), from an area-by-area review against its help center, release notes up to mid-2026 and 2025 conference announcements, and the AI area's remaining tools beside the in-app agent. Numbers unchanged until re-measured. |
 | 2026-12-09 | patch | M4, #3423: a boolean group that takes an image layer's look drew the image in its own box, which covers every operand, so subtracting a shape that reached past the image (or intersecting the image above one) showed the picture shifted and stretched. The group now crops each image it takes so the pixels stay where they were on the page. An image layer turned by quarter turns against the group gives the image those turns, so its crop stays upright and crop mode edits it; one turned at another angle or flipped (also turned a quarter and flipped) keeps a turned or mirrored crop, which draws right (an image's crop now holds whenever it can be inverted) and which crop mode refuses to edit, since its handles would lose the turn or the reflection (a Cmd/Ctrl resize stops at the box around it). A tiled image keeps its grid at any angle, scale or flip: its placement in the layer (`tile_transform`) follows the layer's box into the group's. The .fig export has no field for a placed grid and warns when it writes one upright at the layer's corner. Numbers unchanged. Tests: `booleans_tests::boolean_groups_keep_an_image_where_it_was`, `export_tests::a_tile_grid_placed_in_its_layer_is_a_warning`. |
 | 2026-12-08 | patch | M3, paint, #3321: a blend mode set on a fill of a shape, text or image layer made in FigCraft did nothing to the layers under it. Those layers started in Normal, which keeps a layer's fills blending among themselves only, while groups and frames started as pass-through, the reference tool's default for every layer (shapes imported from a `.fig` keep it, so their blended fills already reached the layers under them). Every new layer, boolean groups included (they were set to Normal when made), now starts as pass-through, so a Multiply or Screen fill blends with what lies under the layer on the canvas and in exports; choosing Normal for the layer still keeps its fills to themselves. Flatten and the Shape Builder's merge keep the source layer's blend mode on the vector they make (they turned pass-through into Normal). Layers in files saved earlier keep the mode they were saved with: set their layer blend to Pass through to let their fills blend with the layers under them. Numbers unchanged. Tests: `fill_blend_tests::a_new_layers_blended_fill_reaches_the_layers_under_it`, `fx_behaviour_tests::a_new_boolean_groups_blended_fill_reaches_the_layers_under_it`, `fx_behaviour_tests::flattening_or_merging_shapes_keeps_their_blended_fill_reaching_below` (all fail on main). |
 | 2026-12-07 | minor | #860: Effects gain a Shader: a generated pattern (waves, rings, swirl or plasma) between two colours over the layer's pixels, with scale and angle, in the layer's own coordinates so it moves, turns and scales with the layer. Picked from the effect type menu in the Design panel and set through `effect.add` / `effect.set`; drawn on the canvas and in PNG, PDF and SVG exports; Inspect lists it; generated CSS and `.fig` export leave it out with a note. Custom shader code is not supported. Numbers unchanged. Tests: `shader_tests`, `effects_tests`. |

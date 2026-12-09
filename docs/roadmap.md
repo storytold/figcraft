@@ -74,9 +74,12 @@ blockers.
 
 ### Features found missing in the 2026-12-09 review
 
-Features the reference tool has today that no milestone listed. Each is one pull request, can
-start without waiting for other work unless noted, and has its brief (what to build, where, how
-to tell it is done) in [`gaps.md`](gaps.md):
+Features the reference tool has today that no milestone listed (how they were found:
+[target-app-parity](target-app-parity.md#missing-features-found-in-the-2026-12-09-review)). Each
+is one pull request, can start without waiting for other work unless noted, and has its brief
+(what to build, where, how to tell it is done) in [`gaps.md`](gaps.md). **Their hours are not in
+the milestone table above: add them to it.** M3 gains 4–8 h, M6 3–6 h and M9 6–12 h, 13–26 h in
+all; the M13 row already holds the AI tools.
 
 | Milestone | Feature | Gap | Hours |
 |---|---|---|---|
