@@ -15,32 +15,9 @@ ZIP_SIGNATURE = b"PK\x03\x04"
 
 
 def unescape(value):
-    """The C-style escapes shared-mime-info allows in a string match (\\ooo octal, \\xhh, \\n...)."""
-    out = bytearray()
-    raw = value.encode("utf-8")
-    i = 0
-    while i < len(raw):
-        if raw[i] != ord("\\") or i + 1 == len(raw):
-            out.append(raw[i])
-            i += 1
-            continue
-        nxt = chr(raw[i + 1])
-        if nxt in "01234567":
-            j = i + 1
-            while j < len(raw) and j < i + 4 and chr(raw[j]) in "01234567":
-                j += 1
-            out.append(int(raw[i + 1:j], 8) & 0xFF)
-            i = j
-        elif nxt == "x":
-            j = i + 2
-            while j < len(raw) and j < i + 4 and chr(raw[j]) in "0123456789abcdefABCDEF":
-                j += 1
-            out.append(int(raw[i + 2:j], 16))
-            i = j
-        else:
-            out.append({"n": 10, "r": 13, "t": 9}.get(nxt, raw[i + 1]))
-            i += 2
-    return bytes(out)
+    """The C-style escapes shared-mime-info allows in a string match (\\ooo octal, \\xhh, \\n...).
+    Non-ASCII text passes through as its UTF-8 bytes."""
+    return value.encode("utf-8").decode("unicode_escape").encode("latin-1")
 
 
 def match_hits(match, data):
