@@ -980,3 +980,49 @@ fn a_lazy_backing_supplies_previews_without_a_cached_original() {
     assert_eq!(reads.load(Ordering::Relaxed), 1);
     assert!(cache::load(&asset).is_err(), "the guest only requested a preview");
 }
+
+#[test]
+fn joining_a_lazy_archive_does_not_read_originals() {
+    let _cache = isolated();
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Debug)]
+    struct Backing {
+        key: String,
+        bytes: Arc<Vec<u8>>,
+        reads: Arc<AtomicUsize>,
+    }
+    impl figcraft_doc::ImageLoader for Backing {
+        fn store_id(&self) -> u64 {
+            1855
+        }
+        fn load(&self, key: &str) -> Option<Arc<Vec<u8>>> {
+            if key != self.key {
+                return None;
+            }
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            Some(self.bytes.clone())
+        }
+        fn stream_to(&self, key: &str, out: &mut dyn std::io::Write) -> std::io::Result<bool> {
+            let Some(bytes) = self.load(key) else { return Ok(false) };
+            out.write_all(&bytes)?;
+            Ok(true)
+        }
+    }
+    let mut pixels = figcraft_render::Pixmap::new(512, 512).unwrap();
+    for p in pixels.data_mut().chunks_exact_mut(4) {
+        p.copy_from_slice(&[17, 139, 93, 255]);
+    }
+    let bytes = Arc::new(figcraft_render::encode_png(&pixels).unwrap());
+    let source = figcraft_assets::AssetRef::of(&bytes);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let backing = Arc::new(Backing { key: source.sha256.clone(), bytes: bytes.clone(), reads: reads.clone() });
+    let mut doc = Document::new("Synthetic lazy preview backing");
+    doc.images.insert(source.sha256.clone(), ImageData::lazy(source.sha256.clone(), source.len, 512, 512, backing));
+    let node = doc.create(doc.first_page().unwrap(), NodeKind::Rectangle, "Image", 0.0, 0.0, 100.0, 100.0).unwrap();
+    doc.get_mut(node).unwrap().fills = vec![Paint::image(&source.sha256, ImageScaleMode::Fill)];
+    let (_host, invite) = host(doc).unwrap();
+    let (_guest, _probe, client) = joined(invite).unwrap();
+    assert_eq!(reads.load(Ordering::Relaxed), 0, "joining must keep the archive loader lazy");
+    assert!(cache::load(&source).is_err(), "there is no disposable host original to fall back to");
+    assert!(client.document().images[&source.sha256].remote_reference().is_some());
+}
