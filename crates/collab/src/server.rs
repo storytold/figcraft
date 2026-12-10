@@ -6,12 +6,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use figcraft_doc::{Document, NodeId};
 use serde::{Deserialize, Serialize};
 
-use crate::change::{Change, Entry, Family, Prop, Target};
+use crate::change::{Change, Entry, Family, Prop, Reads, Target};
 use crate::message::{
     Accepted, Access, BranchEvent, BranchReq, BranchStatus, BranchVersionEvent, BranchVersionReq, CatchUp, ClientMsg, Hello, MAX_SHARED_BRANCHES,
     MAX_SHARED_VERSION_DESCRIPTION, MAX_SHARED_VERSION_NAME, MAX_SHARED_VERSIONS, PROTOCOL, Peer, Presence, Processed, Resume, ServerMsg,
-    SharedBranch, SharedVersion, Signal, reads_branch_versions, reads_branches, reads_comments, reads_delta_snapshot, reads_design_review,
-    reads_signals,
+    SharedBranch, SharedVersion, Signal, reads_branch_versions, reads_branches, reads_comments, reads_delta_snapshot, reads_signals,
 };
 use crate::replica::{Mode, Replica, create_change};
 use crate::{Error, Limits, diff, docprops, same_secret};
@@ -164,10 +163,10 @@ pub struct Server {
     branches: Vec<BranchData>,
     /// The connected clients that read shared branches' version histories.
     branch_versions_capable: BTreeSet<u32>,
-    /// The connected clients that read the design review settings (`DocProp::DesignReview`): a
-    /// peer that doesn't announce them can't decode the variant, so the server keeps review
-    /// edits out of everything it sends them.
-    design_review: BTreeSet<u32>,
+    /// What each connected client reads of the document properties and entries added after the
+    /// protocol (`DocProp::DesignReview`, `Entry::PluginData`): a peer that doesn't announce one
+    /// can't decode its variant, so the server keeps those edits out of everything it sends them.
+    reads: BTreeMap<u32, Reads>,
     /// Who spotlights now (a newcomer is told).
     spotlight: Option<u32>,
     /// Saved history this server restored or replayed left image entries out (or may give a
@@ -252,7 +251,7 @@ impl Server {
             branches_capable: BTreeSet::new(),
             branches: Vec::new(),
             branch_versions_capable: BTreeSet::new(),
-            design_review: BTreeSet::new(),
+            reads: BTreeMap::new(),
             spotlight: None,
             resync: false,
             delta_cache: None,
@@ -514,7 +513,7 @@ impl Server {
         }
         // The log holds every batch after `floor`.
         let floor = self.log.front().map_or(self.seq, |a| a.seq.saturating_sub(1));
-        let reads_design_review = reads_design_review(&hello.client_version);
+        let reads = Reads::of(&hello.client_version);
         let reads_delta = reads_delta_snapshot(&hello.client_version);
         let catch_up = match resume {
             Some(r) if !self.resync && r.seq <= self.seq && r.seq >= floor => {
@@ -522,9 +521,10 @@ impl Server {
             }
             // Only send the cached delta snapshot to peers that also read `design-review`, since
             // the compressed payload carries the document's review config without per-peer filtering,
-            // and only when the document fits within the client decoder's default node cap.
+            // and only when the document fits within the client decoder's default node cap. (Its
+            // plugin data is a key older decoders pass over.)
             // If delta encoding fails (e.g. materialized budget exceeded), fall back to `Snapshot`.
-            _ if reads_delta && reads_design_review && self.state.document().node_count() <= Limits::default().max_nodes => {
+            _ if reads_delta && reads.design_review && self.state.document().node_count() <= Limits::default().max_nodes => {
                 match self.cached_delta_snapshot() {
                     Ok(bytes) => CatchUp::DeltaSnapshot(bytes),
                     Err(_) => CatchUp::Snapshot(self.state.snapshot().map_err(|e| refuse(&e.to_string()))?),
@@ -532,9 +532,9 @@ impl Server {
             }
             _ => CatchUp::Snapshot(self.state.snapshot().map_err(|e| refuse(&e.to_string()))?),
         };
-        // A peer that doesn't read the review settings can't decode them: its catch-up carries
-        // everything else.
-        let catch_up = filter_catch_up(catch_up, reads_design_review);
+        // A peer that doesn't read the review settings or the plugin data can't decode them: its
+        // catch-up carries everything else.
+        let catch_up = filter_catch_up(catch_up, reads);
         let (id, secret) = match resume {
             Some(r) => (r.client_id, *self.secrets.entry(r.client_id).or_insert(r.secret)),
             None => {
@@ -574,7 +574,7 @@ impl Server {
         }
         if branches {
             self.branches_capable.insert(id);
-            outs.push(Outgoing::To(id, ServerMsg::Branches(self.wire_branches_within_limit())));
+            outs.push(Outgoing::To(id, readable(ServerMsg::Branches(self.wire_branches_within_limit()), reads)));
         } else {
             self.branches_capable.remove(&id);
         }
@@ -582,23 +582,18 @@ impl Server {
             self.branch_versions_capable.insert(id);
             outs.push(Outgoing::To(id, ServerMsg::BranchVersion(Box::new(BranchVersionEvent::Ready))));
             for b in &self.branches {
-                outs.extend(self.history_messages(b).into_iter().map(|h| Outgoing::To(id, ServerMsg::BranchVersion(Box::new(h)))));
+                outs.extend(self.history_messages(b).into_iter().map(|h| Outgoing::To(id, readable(ServerMsg::BranchVersion(Box::new(h)), reads))));
             }
         } else {
             self.branch_versions_capable.remove(&id);
         }
-        if reads_design_review {
-            self.design_review.insert(id);
-        } else {
-            self.design_review.remove(&id);
-        }
+        self.reads.insert(id, reads);
         Ok((id, outs))
     }
 
-    /// Whether every connected peer reads the design review settings: then a batch goes out as
-    /// one message, the common case.
-    fn everyone_reads_design_review(&self) -> bool {
-        self.peers.keys().all(|id| self.design_review.contains(id))
+    /// What peer `id` reads of the newer document properties.
+    fn reads(&self, id: u32) -> Reads {
+        self.reads.get(&id).copied().unwrap_or(Reads::ALL)
     }
 
     /// Whether `r` may take its client id back: it carries the secret that id was given with, or
@@ -619,7 +614,7 @@ impl Server {
         self.signals.remove(&id);
         self.branches_capable.remove(&id);
         self.branch_versions_capable.remove(&id);
-        self.design_review.remove(&id);
+        self.reads.remove(&id);
         if self.spotlight == Some(id) {
             self.spotlight = None;
         }
@@ -712,10 +707,12 @@ impl Server {
     }
 
     /// Send an accepted batch to every connected peer. A peer that doesn't read the review
-    /// settings can't decode them, so it gets the same batch (its seq, batch id and the peer's
-    /// own accounting included) with those edits left out and everything else in order.
+    /// settings or the plugin data can't decode them, so it gets the same batch (its seq, batch id
+    /// and the peer's own accounting included) with those edits left out and everything else in
+    /// order.
     fn relay_changes(&self, acc: Accepted) -> Vec<Outgoing> {
-        if !acc.changes.iter().any(Change::is_design_review) || self.everyone_reads_design_review() {
+        let oldest = Reads { design_review: false, plugin_data: false };
+        if acc.changes.iter().all(|c| oldest.reads(c)) || self.peers.keys().all(|id| self.reads(*id) == Reads::ALL) {
             return vec![Outgoing::All(ServerMsg::Changes(acc))];
         }
         // Every peer hears the batch, even one with nothing left for it: the batch still carries
@@ -725,13 +722,11 @@ impl Server {
             .keys()
             .copied()
             .map(|id| {
-                if self.design_review.contains(&id) || id == acc.author {
-                    Outgoing::To(id, ServerMsg::Changes(acc.clone()))
-                } else {
-                    let mut filtered = acc.clone();
-                    filtered.changes = Change::without_design_review(filtered.changes);
-                    Outgoing::To(id, ServerMsg::Changes(filtered))
+                let mut sent = acc.clone();
+                if id != acc.author {
+                    sent.changes = self.reads(id).keep(sent.changes);
                 }
+                Outgoing::To(id, ServerMsg::Changes(sent))
             })
             .collect()
     }
@@ -1000,7 +995,7 @@ impl Server {
             .iter()
             .copied()
             .filter(|id| Some(*id) != skip)
-            .map(|id| Outgoing::To(id, ServerMsg::Branch(Box::new(ev.clone()))))
+            .map(|id| Outgoing::To(id, readable(ServerMsg::Branch(Box::new(ev.clone())), self.reads(id))))
             .collect()
     }
 
@@ -1352,7 +1347,10 @@ impl Server {
     }
 
     fn broadcast_version(&self, ev: BranchVersionEvent) -> Vec<Outgoing> {
-        self.branch_versions_capable.iter().map(|id| Outgoing::To(*id, ServerMsg::BranchVersion(Box::new(ev.clone())))).collect()
+        self.branch_versions_capable
+            .iter()
+            .map(|id| Outgoing::To(*id, readable(ServerMsg::BranchVersion(Box::new(ev.clone())), self.reads(*id))))
+            .collect()
     }
 
     fn branch_version_request(&mut self, from: u32, req: BranchVersionReq) -> Vec<Outgoing> {
@@ -1618,22 +1616,54 @@ pub fn weight(changes: &[Change]) -> usize {
         .fold(0, usize::saturating_add)
 }
 
-/// A catch-up a peer that doesn't read the design review settings can decode: the review-setting
-/// edits are left out of a delta and out of a snapshot, everything else as it was.
-fn filter_catch_up(cu: CatchUp, reads_design_review: bool) -> CatchUp {
-    if reads_design_review {
+/// `msg` as a peer that reads only `reads` of the newer document properties can decode: the
+/// changes a shared branch or branch version message carries leave out the others' edits.
+fn readable(mut msg: ServerMsg, reads: Reads) -> ServerMsg {
+    if reads == Reads::ALL {
+        return msg;
+    }
+    let keep = |v: &mut Vec<Change>| *v = reads.keep(std::mem::take(v));
+    let shared = |b: &mut SharedBranch| {
+        keep(&mut b.base_diff);
+        keep(&mut b.head_diff);
+    };
+    match &mut msg {
+        ServerMsg::Branches(list) => list.iter_mut().for_each(shared),
+        ServerMsg::Branch(ev) => match ev.as_mut() {
+            BranchEvent::Created { branch, .. } => shared(branch),
+            BranchEvent::Edited { changes, .. } => keep(changes),
+            BranchEvent::UpdatedFromMain { base_changes, head_changes, .. } => {
+                keep(base_changes);
+                keep(head_changes);
+            }
+            BranchEvent::State { .. } | BranchEvent::Rejected { .. } => {}
+        },
+        ServerMsg::BranchVersion(ev) => match ev.as_mut() {
+            BranchVersionEvent::History { versions, .. } => versions.iter_mut().for_each(|v| keep(&mut v.diff)),
+            BranchVersionEvent::Saved { version, .. } => keep(&mut version.diff),
+            _ => {}
+        },
+        _ => {}
+    }
+    msg
+}
+
+/// A catch-up a peer that reads only `reads` of the newer document properties can decode: the
+/// others' edits are left out of a delta and out of a snapshot, everything else as it was.
+fn filter_catch_up(cu: CatchUp, reads: Reads) -> CatchUp {
+    if reads == Reads::ALL {
         return cu;
     }
     match cu {
         CatchUp::Delta(list) => CatchUp::Delta(
             list.into_iter()
                 .map(|mut a| {
-                    a.changes = Change::without_design_review(a.changes);
+                    a.changes = reads.keep(a.changes);
                     a
                 })
                 .collect(),
         ),
-        CatchUp::Snapshot(changes) => CatchUp::Snapshot(Change::without_design_review(changes)),
+        CatchUp::Snapshot(changes) => CatchUp::Snapshot(reads.keep(changes)),
         packed => packed,
     }
 }

@@ -133,6 +133,8 @@ struct WireMeta {
     vote_history: Vec<VoteRecord>,
     #[serde(default)]
     images: Vec<WireImage>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    plugin_data: figcraft_doc::PluginStore,
 }
 
 /// Serialization envelope written in canonical order (`meta`, `vectors`, `records`).
