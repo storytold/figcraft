@@ -54,6 +54,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) {
     }
     let vote = vote_view(app);
     let editable = app.session.active_read_only().is_none();
+    let hidden = app.session.ds().is_ok_and(|d| d.view.ui_hidden);
     let t = Tokens::get(ctx);
     egui::Area::new(egui::Id::unique("board_facilitate"))
         .order(egui::Order::Middle)
@@ -76,8 +77,9 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) {
                         vote_part(app, ui, vote, editable, &t);
                         // The right panel, with its people and Share button, is hidden until asked
                         // for (and while the interface is minimized with nothing selected): they
-                        // show here whenever it isn't drawn (it draws before the canvas).
-                        if app.ui.right_panel_rect.is_none() {
+                        // show here whenever it isn't drawn (it draws before the canvas), but not
+                        // while the whole interface is hidden.
+                        if !hidden && app.ui.right_panel_rect.is_none() {
                             ui.add_space(4.0);
                             ui.separator();
                             ui.add_space(4.0);

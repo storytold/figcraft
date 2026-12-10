@@ -194,6 +194,12 @@ fn a_board_offers_share_in_its_top_right_pill_while_its_panel_is_hidden() {
     assert!(u.app.ui.right_panel_rect.is_none(), "minimized: no panel");
     assert_eq!(shares(&shapes), 1, "Share shows in the pill again");
     assert!(text_center(&shapes, "Share").x < u.app.canvas.rect.max.x, "on the canvas");
+    // Hidden (the panel still asked for), the interface shows nothing of it, in the pill neither.
+    u.app.run("view.minimize", json!({"on": false}));
+    u.app.run("view.toggleUi", json!({"on": true}));
+    u.frame(vec![]);
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    assert_eq!(shares(&shapes), 0, "hidden: no Share");
 }
 
 #[test]
