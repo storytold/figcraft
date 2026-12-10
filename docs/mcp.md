@@ -661,9 +661,9 @@ whatever FigCraft's settings say, as above.
   small sample, and picks one through the same commands.
 - **Motion as CSS**: `motion.export {format: "css", page?, node?, path?}` writes the page's
   timeline (or one layer's) as one `@keyframes` rule and one class rule per animated layer, named
-  as the layer's class in the HTML code of its top-level frame (`inspect.code {language: "html"}`
-  on that frame), so it lines up with that code's rules even where layers share a name. The class
-  rule plays it
+  as the layer's class in the HTML code of its page (`inspect.code {language: "html"}` on the
+  page), so it lines up with that code's rules and stays unique even where layers in one frame or
+  in several share a name. The class rule plays it
   for the timeline's duration, `infinite` times when the timeline loops, with
   `animation-fill-mode: both`. Position, scale and rotation become `transform`; opacity, width,
   height, corner radius (`border-radius`), the first solid fill (`background-color`, `color` on

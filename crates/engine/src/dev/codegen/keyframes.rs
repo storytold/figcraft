@@ -1,5 +1,5 @@
 //! The Motion timeline as CSS: one `@keyframes` rule per animated layer and a class rule that
-//! plays it, named as the layer's class in the HTML code of its top-level frame.
+//! plays it, named as the layer's class in the HTML code of its page.
 //!
 //! A stop sits at every keyframe and at both ends of every clip cycle (and just before a cycle
 //! that starts over, so the one before plays to its end), with the values
@@ -41,7 +41,7 @@ pub(crate) fn motion_css(doc: &Document, page: NodeId, ids: &[NodeId]) -> Motion
     let timeline = doc.timelines.get(&page).copied().unwrap_or_default();
     let duration = timeline.duration_ms.max(1);
     let animated: Vec<&Node> = ids.iter().filter_map(|id| doc.node(*id)).filter(|n| !n.motion.is_empty()).collect();
-    let classes = html_classes(doc, page, &animated);
+    let classes = if animated.is_empty() { HashMap::new() } else { html_classes(doc, page) };
     // A layer the HTML code doesn't reach (past its depth limit) takes a class of its own.
     let mut names = Names::default();
     for c in classes.values() {
@@ -88,29 +88,16 @@ pub(crate) fn motion_css(doc: &Document, page: NodeId, ids: &[NodeId]) -> Motion
     out
 }
 
-/// The class the HTML code of each layer's top-level frame (the layer itself, when it sits on the
-/// page) gives `layers`, so a layer shares its class with its rule there even when other layers
-/// have its name.
-fn html_classes(doc: &Document, page: NodeId, layers: &[&Node]) -> HashMap<NodeId, String> {
-    let top_level = |n: &Node| {
-        let mut cur = n;
-        for _ in 0..10_000 {
-            match cur.parent.filter(|p| *p != page).and_then(|p| doc.node(p)) {
-                Some(parent) => cur = parent,
-                None => break,
-            }
-        }
-        cur.id
-    };
-    let roots: BTreeSet<NodeId> = layers.iter().map(|n| top_level(n)).collect();
+/// The class the HTML code of `page` gives each of its layers: unique on the page, so layers
+/// sharing a name, in one frame or in several, keep apart, and each shares its class with its rule
+/// in that code.
+fn html_classes(doc: &Document, page: NodeId) -> HashMap<NodeId, String> {
+    let ctx = Ctx::new(doc, page);
+    let mut markup = Markup::new(&ctx, CodeLang::Html);
+    markup.node(page, None, 0, "");
     let mut out = HashMap::new();
-    for root in roots {
-        let ctx = Ctx::new(doc, root);
-        let mut markup = Markup::new(&ctx, CodeLang::Html);
-        markup.node(root, None, 0, "");
-        for (id, class) in markup.classes {
-            out.entry(id).or_insert(class);
-        }
+    for (id, class) in markup.classes {
+        out.entry(id).or_insert(class);
     }
     out
 }

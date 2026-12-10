@@ -773,19 +773,30 @@ mod tests {
         plain.push_str(rest);
         let ident = |s: &str| s.starts_with(|c: char| c.is_ascii_lowercase()) && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
         let (mut stack, mut buf, mut stops) = (vec![At::Top], String::new(), Vec::new());
-        let (mut defined, mut played) = (Vec::new(), Vec::new());
+        let (mut defined, mut played, mut classes) = (Vec::new(), Vec::new(), Vec::new());
         for c in plain.chars() {
             match c {
                 '{' => {
                     let prelude = buf.trim().to_string();
                     buf.clear();
                     let next = match stack.last() {
+                        // A second rule of a name would override the first: each name is used once.
                         Some(At::Top) if prelude.strip_prefix("@keyframes ").is_some_and(ident) => {
-                            defined.push(prelude["@keyframes ".len()..].to_string());
+                            let name = prelude["@keyframes ".len()..].to_string();
+                            if defined.contains(&name) {
+                                return Err(format!("@keyframes {name} twice"));
+                            }
+                            defined.push(name);
                             stops.push(0);
                             At::Keyframes
                         }
-                        Some(At::Top) if prelude.strip_prefix('.').is_some_and(ident) => At::Decls,
+                        Some(At::Top) if prelude.strip_prefix('.').is_some_and(ident) => {
+                            if classes.contains(&prelude) {
+                                return Err(format!("{prelude} twice"));
+                            }
+                            classes.push(prelude);
+                            At::Decls
+                        }
                         Some(At::Keyframes) => {
                             let pct: f64 = prelude.strip_suffix('%').and_then(|v| v.parse().ok()).ok_or(format!("stop `{prelude}`"))?;
                             if !(0.0..=100.0).contains(&pct) {
@@ -839,18 +850,21 @@ mod tests {
     /// Whether `value` is valid CSS for `name`, by the grammar of each property the export writes
     /// (CSS Animations, Transforms, Easing Functions, Color, Backgrounds and Filter Effects).
     fn value_ok(name: &str, value: &str) -> bool {
+        // Any number, and the non-negative ones sizes, radii, line heights and blurs take.
         const N: &str = r"-?(?:\d+|\d*\.\d+)";
-        let color = format!(r"(?:#[0-9A-Fa-f]{{6}}(?:[0-9A-Fa-f]{{2}})?|rgba\(\d{{1,3}}, \d{{1,3}}, \d{{1,3}}, {N}\))");
-        let shadow = format!(r"(?:inset )?{N}px {N}px {N}px {N}px {color}");
+        const P: &str = r"(?:\d+|\d*\.\d+)";
+        let alpha = r"(?:0|1|0?\.\d+)";
+        let color = format!(r"(?:#[0-9A-Fa-f]{{6}}(?:[0-9A-Fa-f]{{2}})?|rgba\(\d{{1,3}}, \d{{1,3}}, \d{{1,3}}, {alpha}\))");
+        let shadow = format!(r"(?:inset )?{N}px {N}px {P}px {N}px {color}");
         let pattern = match name {
             "transform" => format!(r"translate\({N}px, {N}px\) rotate\({N}deg\) scale\({N}, {N}\)"),
-            "opacity" => r"(?:0|1|0?\.\d+)".into(),
-            "width" | "height" | "border-radius" | "font-size" => format!(r"{N}px"),
-            "line-height" => format!(r"{N}(?:px|%)"),
+            "opacity" => alpha.into(),
+            "width" | "height" | "border-radius" | "font-size" => format!(r"{P}px"),
+            "line-height" => format!(r"{P}(?:px|%)"),
             "letter-spacing" => format!(r"{N}(?:px|em)"),
             "color" | "background-color" => color,
             "box-shadow" => format!(r"{shadow}(?:, {shadow})*"),
-            "filter" => format!(r"blur\({N}px\)"),
+            "filter" => format!(r"blur\({P}px\)"),
             "animation-timing-function" => {
                 let bezier = format!(r"cubic-bezier\((?:0|1|0?\.\d+), {N}, (?:0|1|0?\.\d+), {N}\)");
                 format!(r"linear|steps\(1, (?:start|end)\)|{bezier}|linear\({N}(?:, {N})+\)")
@@ -879,7 +893,12 @@ mod tests {
             ("animation-timing-function", "linear(0)"),
             ("transform", "translate(1px) rotate(2deg) scale(1, 1)"),
             ("width", "12"),
+            ("width", "-1px"),
+            ("line-height", "-120%"),
+            ("filter", "blur(-2px)"),
+            ("box-shadow", "0px 4px -8px 0px #000000"),
             ("color", "#12345"),
+            ("color", "rgba(0, 0, 0, 2)"),
         ] {
             assert!(!value_ok(name, value), "{name}: {value}");
         }
@@ -966,24 +985,79 @@ mod tests {
     }
 
     #[test]
-    fn a_layer_sharing_its_name_keeps_the_class_the_html_code_gives_it() {
+    fn layers_sharing_a_name_keep_the_classes_the_pages_html_code_gives_them() {
         let mut s = Session::new();
+        let page = s.page().expect("a page").0;
         s.execute("motion.timeline", &json!({"duration": 1000})).expect("timeline");
-        let frame = s.execute("node.create", &json!({"type": "frame", "x": 0, "y": 0, "width": 200, "height": 200})).expect("frame")["id"].clone();
+        // Two cards in one frame, a third in another frame: the first card isn't animated.
         let mut cards = Vec::new();
-        for y in [0, 100] {
-            let p = json!({"type": "rectangle", "parent": frame, "x": 0, "y": y, "width": 50, "height": 50, "name": "Card"});
-            cards.push(s.execute("node.create", &p).expect("card")["id"].clone());
+        for (x, count) in [(0, 2), (300, 1)] {
+            let frame = json!({"type": "frame", "x": x, "y": 0, "width": 200, "height": 200});
+            let frame = s.execute("node.create", &frame).expect("frame")["id"].clone();
+            for y in (0..count).map(|i| i * 100) {
+                let p = json!({"type": "rectangle", "parent": frame, "x": 0, "y": y, "width": 50, "height": 50, "name": "Card"});
+                cards.push(s.execute("node.create", &p).expect("card")["id"].clone());
+            }
         }
-        // Only the second card moves: its rule in the frame's code is `.card-2`.
-        key(&mut s, &cards[1], "Opacity", 0, json!({"Scalar": 0.0}));
-        key(&mut s, &cards[1], "Opacity", 1000, json!({"Scalar": 1.0}));
+        for card in &cards[1..] {
+            key(&mut s, card, "Opacity", 0, json!({"Scalar": 0.0}));
+            key(&mut s, card, "Opacity", 1000, json!({"Scalar": 1.0}));
+        }
         let html =
-            s.execute("inspect.code", &json!({"id": frame, "language": "html"})).expect("html")["code"].as_str().unwrap_or_default().to_string();
-        assert!(html.contains(".card-2 {"), "{html}");
+            s.execute("inspect.code", &json!({"id": page, "language": "html"})).expect("html")["code"].as_str().unwrap_or_default().to_string();
         let css = css_of(&mut s, json!({"format": "css"}));
-        assert!(css.contains(".card-2 {") && css.contains("@keyframes card-2-motion"), "{css}");
+        assert_eq!(parse_css(&css).map(|stops| stops.len()), Ok(2), "two rules, each of its own name:\n{css}");
+        for class in [".card-2 {", ".card-3 {"] {
+            assert!(html.contains(class) && css.contains(class), "{class} in the page's code and in the export:\n{html}\n{css}");
+        }
         assert!(!css.contains(".card {"), "the first card isn't animated:\n{css}");
+        // One layer alone keeps the class it has on the page.
+        let alone = css_of(&mut s, json!({"format": "css", "node": cards[2]}));
+        assert!(alone.contains(".card-3 {"), "{alone}");
+    }
+
+    #[test]
+    fn every_mapped_property_is_valid_css() {
+        let (mut s, id) = card();
+        s.execute("effect.add", &json!({"ids": [id], "type": "dropShadow"})).expect("shadow");
+        s.execute("effect.add", &json!({"ids": [id], "type": "layerBlur"})).expect("blur");
+        for (property, from, to) in [
+            ("Scale", json!({"Vec2": {"x": 1.0, "y": 1.0}}), json!({"Vec2": {"x": 1.5, "y": 0.5}})),
+            ("Rotation", json!({"Scalar": 0.0}), json!({"Scalar": 90.0})),
+            ("Height", json!({"Scalar": 50.0}), json!({"Scalar": 80.0})),
+            ("Corner radius", json!({"Scalar": 0.0}), json!({"Scalar": 12.0})),
+            ("Fill", json!({"Color": {"r": 1.0, "g": 0.0, "b": 0.0, "a": 1.0}}), json!({"Color": {"r": 0.0, "g": 0.0, "b": 1.0, "a": 0.5}})),
+            ("Shadow X", json!({"Scalar": 0.0}), json!({"Scalar": -6.0})),
+            ("Shadow blur", json!({"Scalar": 0.0}), json!({"Scalar": 20.0})),
+            ("Shadow color", json!({"Color": {"r": 0.0, "g": 0.0, "b": 0.0, "a": 0.25}}), json!({"Color": {"r": 0.0, "g": 0.0, "b": 0.0, "a": 1.0}})),
+            ("Layer blur", json!({"Scalar": 0.0}), json!({"Scalar": 8.0})),
+        ] {
+            key(&mut s, &id, property, 0, from);
+            key(&mut s, &id, property, 1000, to);
+        }
+        ease(&mut s, &id, "Scale", json!({"CustomBezier": [0.3, -0.5, 0.7, 1.5]}));
+        let text = s.execute("text.create", &json!({"text": "Hi", "x": 0, "y": 100, "props": {"fontSize": 12}})).expect("text")["id"].clone();
+        for (property, from, to) in [("Font size", 12.0, 24.0), ("Line height", 120.0, 200.0), ("Letter spacing", 0.0, 10.0)] {
+            key(&mut s, &text, property, 0, json!({"Scalar": from}));
+            key(&mut s, &text, property, 1000, json!({"Scalar": to}));
+        }
+        key(&mut s, &text, "Fill", 0, json!({"Color": {"r": 0.0, "g": 0.0, "b": 0.0, "a": 1.0}}));
+        key(&mut s, &text, "Fill", 1000, json!({"Color": {"r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0}}));
+        let css = css_of(&mut s, json!({"format": "css"}));
+        parse_css(&css).unwrap_or_else(|e| panic!("{e}:\n{css}"));
+        for decl in [
+            "transform:",
+            "border-radius:",
+            "background-color:",
+            "box-shadow:",
+            "filter: blur(",
+            "font-size:",
+            "line-height:",
+            "letter-spacing:",
+            "  color:",
+        ] {
+            assert!(css.contains(decl), "{decl}\n{css}");
+        }
     }
 
     #[test]
