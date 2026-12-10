@@ -295,8 +295,8 @@ impl LiveLink for NetLink {
         crate::fetch::web(url)
     }
 
-    fn http(&mut self, url: &str, method: &str) -> Result<HttpResponse, String> {
-        crate::fetch::http(url, method)
+    fn http(&mut self, url: &str, method: &str, headers: &[(String, String)], body: &[u8]) -> Result<HttpResponse, String> {
+        crate::fetch::http(url, method, headers, body)
     }
 
     fn background(&mut self, job: u64, req: NetRequest) -> bool {
@@ -312,7 +312,7 @@ impl LiveLink for NetLink {
                     NetReply::Share(share(&server, &file, &owner, &revoke, create, expires, &limits))
                 }
                 NetRequest::Web { url } => NetReply::Web(crate::fetch::web(&url)),
-                NetRequest::Http { url, method } => NetReply::Http(crate::fetch::http(&url, &method)),
+                NetRequest::Http { url, method, headers, body } => NetReply::Http(crate::fetch::http(&url, &method, &headers, &body)),
             };
             inbox.push(Event::Net { job, reply: Box::new(reply) });
         });

@@ -222,6 +222,19 @@ impl NodeMotion {
         self.clips.iter().find(|c| c.id == id)
     }
 
+    /// The animation styles the clips use.
+    pub fn clip_styles(&self) -> impl Iterator<Item = &crate::StyleId> {
+        self.clips.iter().filter_map(|c| c.style.as_ref())
+    }
+
+    /// Re-points (or with `None`, drops) the clips' style links: a library import, a swap or a
+    /// deleted style moves them.
+    pub fn map_clip_styles(&mut self, mut f: impl FnMut(&str) -> Option<crate::StyleId>) {
+        for c in &mut self.clips {
+            c.style = c.style.take().and_then(|s| f(&s));
+        }
+    }
+
     /// A clip id not used by any clip of this node.
     pub fn next_clip_id(&self) -> u32 {
         let mut id = self.clips.iter().map(|c| c.id).max().map_or(0, |m| m.saturating_add(1));

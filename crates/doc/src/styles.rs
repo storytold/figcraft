@@ -1,5 +1,6 @@
 //! Shared styles and variables.
 
+use crate::anim::motion::ClipStyle;
 use crate::props::{Effect, LayoutGrid};
 use crate::text::{ParagraphStyle, TextStyle};
 use figcraft_color::{Color, Paint};
@@ -30,6 +31,10 @@ pub enum StyleKind {
     Grid {
         grids: Vec<LayoutGrid>,
     },
+    /// A Motion clip's kind, timing and easing; clips link to it by their own `style`.
+    Animation {
+        animation: ClipStyle,
+    },
 }
 
 impl StyleKind {
@@ -39,6 +44,7 @@ impl StyleKind {
             StyleKind::Text { .. } => "text",
             StyleKind::Effect { .. } => "effect",
             StyleKind::Grid { .. } => "grid",
+            StyleKind::Animation { .. } => "animation",
         }
     }
 }

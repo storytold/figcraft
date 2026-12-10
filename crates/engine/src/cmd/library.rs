@@ -141,7 +141,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.applyStyle",
             "Apply library style",
-            "{library, style (id or name of a published style), ids?, target? (fill|stroke)}  copies the style in (linked, read-only) and applies it",
+            "{library, style (id or name of a published style), ids?, target? (fill|stroke), clip? (animation styles: this clip id; default every clip of the layers)}  copies the style in (linked, read-only) and applies it",
             true,
             apply_style
         ),
@@ -997,7 +997,7 @@ fn apply_style(s: &mut Session, p: &Value) -> Result<Value> {
         .into_values()
         .next()
         .ok_or_else(|| EngineError::Other("the style didn't import".into()))?;
-    super::styles::apply(s, &with(p, &["ids", "id", "target"], json!({"style": local})))?;
+    super::styles::apply(s, &with(p, &["ids", "id", "target", "clip"], json!({"style": local})))?;
     Ok(json!({"style": local}))
 }
 

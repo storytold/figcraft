@@ -1148,6 +1148,7 @@ impl<'a> Ctx<'a> {
                     sample.kind = NodeKind::Text(text::text_data(self, node).into());
                     "text"
                 }
+                StyleKind::Animation { .. } => continue,
             };
             self.bindings(&mut sample, node);
             let bound = sample.bound.iter().filter_map(|(k, v)| Some((style_binding(slot, k)?, v.clone()))).collect();

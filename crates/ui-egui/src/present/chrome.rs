@@ -132,9 +132,8 @@ fn present_viewport() -> egui::ViewportId {
 /// Show the presentation in a window of its own while `app.ui.present_window` is set (call once per
 /// frame, whatever the main window shows). It follows the edits to its file, as a presentation tab
 /// does, and plays on while the editor is used; closing the window, Close, Escape or Cmd/Ctrl+W
-/// end it, and so does closing its file. Where the app can't open another window (the browser, or
-/// while a screen reader runs: eframe gives only the main window an AccessKit tree) it moves into a
-/// presentation tab instead, and says so.
+/// end it, and so does closing its file. Where the app can't open another window (the browser) it
+/// moves into a presentation tab instead, and says so.
 pub fn show_window(app: &mut FigApp, ctx: &egui::Context) {
     // A window that only presents has no editor to present beside ([`crate::view_only`]).
     if app.ui.view_only.is_some() {
@@ -642,11 +641,10 @@ impl Pane {
     }
 }
 
-/// Whether the preview can move into its own OS window: not in a one-window build (the browser),
-/// and not while a screen reader runs (eframe gives only the main window an AccessKit tree, as
-/// for [`crate::windows::open`]).
+/// Whether the preview can move into its own OS window: not in a one-window build (the browser).
+/// Its window publishes its own screen-reader tree, as every window does.
 pub fn pops_out(ctx: &egui::Context) -> bool {
-    !ctx.embed_viewports() && !crate::a11y::active(ctx)
+    !ctx.embed_viewports()
 }
 
 /// The preview's own OS window.

@@ -215,19 +215,24 @@ fn import_confirm_window(app: &mut FigApp, ctx: &Context) {
         };
         if let Some(net) = &perms.network {
             ui.add_space(10.0);
-            ui.label(RichText::new(tr("It asks permission to read from the web:")).font(semibold(11.0)).color(t.text));
+            let methods = net.methods.join(", ");
+            let (heading, note) = if net.sends() {
+                (
+                    tr("It asks permission to send data to and read from the web:"),
+                    trf("FigCraft makes each request for it ({methods}), without your cookies or sign-ins, and follows no redirects. It can send what is in your document to these hosts, and what it reads can reach your document. Import only plugins you trust.", &[("methods", &methods)]),
+                )
+            } else {
+                (
+                    tr("It asks permission to read from the web:"),
+                    trf("FigCraft makes each request for it ({methods}), without your cookies or sign-ins, and follows no redirects. What it reads can reach your document. Import only plugins you trust.", &[("methods", &methods)]),
+                )
+            };
+            ui.label(RichText::new(heading).font(semibold(11.0)).color(t.text));
             for host in &net.allowed_domains {
                 item(ui, format!("https://{host}"));
             }
             ui.add_space(8.0);
-            widgets::label(
-                ui,
-                &trf(
-                    "FigCraft makes each request for it ({methods}), without your cookies or sign-ins, and follows no redirects. What it reads can reach your document. Import only plugins you trust.",
-                    &[("methods", &net.methods.join(", "))],
-                ),
-                t.text_secondary,
-            );
+            widgets::label(ui, &note, t.text_secondary);
         }
         if !perms.team_libraries.is_empty() {
             ui.add_space(10.0);
@@ -994,7 +999,12 @@ fn summary(p: &InstalledPlugin) -> String {
         parts.push(trf("can enable its libraries: {libraries}", &[("libraries", &m.permissions.libraries.join(", "))]));
     }
     if let Some(net) = &m.permissions.network {
-        parts.push(trf("reads from the web: {hosts}", &[("hosts", &net.allowed_domains.join(", "))]));
+        let hosts = net.allowed_domains.join(", ");
+        parts.push(if net.sends() {
+            trf("sends to and reads from the web ({methods}): {hosts}", &[("methods", &net.methods.join(", ")), ("hosts", &hosts)])
+        } else {
+            trf("reads from the web: {hosts}", &[("hosts", &hosts)])
+        });
     }
     if !m.permissions.team_libraries.is_empty() {
         let shown: Vec<String> = m.permissions.team_libraries.iter().map(|l| figcraft_engine::library_server::shown_path(l)).collect();
