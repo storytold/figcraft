@@ -298,16 +298,22 @@ fn text_on_a_path_judges_what_is_drawn_along_the_path() {
 
 #[test]
 fn text_on_a_path_partly_over_another_layer_judges_the_whole_path() {
-    // A new shape's grey half over a black rectangle: along the other half the grey is the page's
-    // colour, so it doesn't go to the text.
-    let mut s = Session::new();
-    s.execute("shape.rectangle", &json!({"x": 400, "y": 380, "width": 300, "height": 140, "props": {"fill": "#000000"}})).unwrap();
-    let r = id(s.execute("shape.rectangle", &json!({"x": 550, "y": 400, "width": 300, "height": 100})).unwrap());
-    let shape_grey = fill_color(&s, r).unwrap();
-    s.set_tool(crate::tools::ToolId::TextOnPath);
-    click(&mut s, 800.0, 400.0);
-    let t = editing(&s).expect("typing starts on the grey shape's path");
-    assert_ne!(fill_color(&s, t), Some(shape_grey), "grey that hardly shows along part of the path stays behind");
+    // A new shape's grey with most of its outline over a black rectangle: along the rest the grey
+    // is the page's colour, so it doesn't go to the text, and the text reads where typing starts.
+    let typed_at = |x: f64, y: f64| {
+        let mut s = Session::new();
+        s.execute("shape.rectangle", &json!({"x": 400, "y": 380, "width": 390, "height": 140, "props": {"fill": "#000000"}})).unwrap();
+        let r = id(s.execute("shape.rectangle", &json!({"x": 550, "y": 400, "width": 300, "height": 100})).unwrap());
+        let shape_grey = fill_color(&s, r).unwrap();
+        s.set_tool(crate::tools::ToolId::TextOnPath);
+        click(&mut s, x, y);
+        let t = editing(&s).expect("typing starts on the grey shape's path");
+        let ink = fill_color(&s, t).unwrap();
+        assert_ne!(ink, shape_grey, "grey that hardly shows along part of the path stays behind");
+        ink
+    };
+    assert!(!typed_at(560.0, 400.0).is_dark(), "typing starts over the black: light text");
+    assert!(typed_at(850.0, 450.0).is_dark(), "typing starts over the page: dark text");
 }
 
 #[test]

@@ -1,4 +1,6 @@
-use super::handles::{PATH_REACH_PX, fills_show_on, label_at, locked_in, path_candidates, readable_text_fills, readable_text_fills_over};
+use super::handles::{
+    PATH_REACH_PX, colours_along, fills_show_on, label_at, locked_in, path_candidates, readable_text_fills, readable_text_fills_over,
+};
 use super::{
     Affine, Document, Gesture, Node, NodeId, NodeKind, Point, PointerEvent, Rect, Result, Session, Sizing, TextAutoResize, TextData, TextPath,
     ToolId, frame_at, json, select_target, textedit, within_slop,
@@ -392,11 +394,12 @@ impl Session {
         // A path drawn with a stroke only has no fill to give, and text in a fill about the colour
         // of what is behind it can't be seen (a new shape's grey on a light page): the text gets
         // the usual one, readable on what is behind the path.
-        let filled = fills_show_on(&doc, pn);
+        let behind = colours_along(&doc, pn, start);
+        let filled = fills_show_on(pn, &behind);
         if filled {
             n.fills = pn.fills.clone();
             n.styles.fill = pn.styles.fill.clone();
-        } else if let Some(fills) = readable_text_fills_over(&doc, pn, parent) {
+        } else if let Some(fills) = readable_text_fills_over(&doc, &behind, parent) {
             n.fills = fills;
         }
         // As `text.onPath`: a binding goes with the list it binds into (`fill`, `fills`, `fills/N/…`).
