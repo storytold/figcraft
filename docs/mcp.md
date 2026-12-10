@@ -2441,23 +2441,51 @@ only: a host stops hosting it, a guest leaves it.
 ### Teams on a server
 
 A `figcraft-server` whose operator keeps team members ([`server.md`](server.md)) gives each person
-a key of their own. The session joins with an invitation and keeps the key with the preferences
-(the attached app saves it; a headless session keeps it while it runs). **No result carries the
-key**: the commands name a team by its server address (`team`, as `team.list` gives it), and the
-files of a team open with the key without it ever being shown. Every command that asks the server
-opens a member connection of its own; a server that can't be reached, or that no longer knows the
-key (the member was taken out), says so in the error or in `team.files`' `state` and `reason`.
+a key of their own. The session joins with an invitation and keeps the key (`kept` in `team.list`
+and `team.join` says where):
+
+- The desktop app (and an agent attached to it) keeps it in the system's keychain (`keychain`):
+  each team is one Craft suite account ([RFC-0025](https://github.com/storytold/craft-contrib/blob/main/rfcs/0025-suite-accounts-and-tokens.md),
+  `craft-suite-account`), shown as "<your name> in <team>" under the server's web address
+  (`wss://host/` as `https://host`, `ws://127.0.0.1:47900/` as `http://127.0.0.1:47900`), with
+  your member id as its user. The preferences file keeps the team (its server, the team's name,
+  your member id, name and access) and the account's handle (`account`), never the key. Joining
+  doesn't take the place of the account the suite has signed in, when it has one. Leaving, a device
+  link's membership taking the place of this computer's, and the server saying the key isn't a
+  member's take the key out of the keychain. Keys an older version kept in the preferences move
+  into the keychain at the first start that can write it, and leave the file at once; until then
+  (no keychain, a locked one) they stay where they were, working, and the log says so. A team whose
+  key can't be read at start (a locked keychain) isn't opened that run and comes back at a later
+  one; one whose key is gone from the keychain is dropped, and the window says to join again. Going
+  back to a version from before the keychain drops the teams (it finds no keys): join them again
+  there.
+- Where the keychain can't keep a key (no Secret Service on a Linux computer, a locked keychain, a
+  plain `ws://` server other than this computer, which the suite keeps no keys for), the team works
+  for this run only (`thisRun`; `team.join`'s `notKept` says why, and the window says so once): it
+  isn't written anywhere, so join again after a restart.
+- The browser keeps its teams with the page's storage, keys included (`preferences`): a browser has
+  no keychain, and RFC-0025 §6 leaves web builds out.
+- A headless session keeps them while it runs.
+
+**No result carries the key**: the commands name a team by its server address (`team`, as
+`team.list` gives it), and the files of a team open with the key without it ever being shown.
+Every command that asks the server opens a member connection of its own; a server that can't be
+reached, or that no longer knows the key (the member was taken out), says so in the error or in
+`team.files`' `state` and `reason`.
 
 - `team.join {link, name?}` joins the team an invitation link names
   (`figcraft://team?server=…&invite=<code>`, with `&cert=…` for a server with a certificate of its
   own, or the browser's `<web>#team=<link>`) as `name` (1 to 64 characters; default: your name in
-  Preferences) → the team as `team.list` gives it, with `device`. One membership per server; a wrong,
+  Preferences) → the team as `team.list` gives it, with `device` and `notKept` (why the key is
+  kept for this run only, or null). One membership per server; a wrong,
   used-up or expired invitation, or a name someone in the team goes by, is the server's refusal. A
   device link (the same link ending in `&device=1`, from `team.linkDevice`) adds this session to
   the member it was made for: no `name` is asked or sent, they keep their name and access
   (`device: true`), and it takes the place of a membership this session had on that server.
 - `team.list {}` → `{teams: [{team, host, name, member, me, access, admin, web, joined, files,
-  problem, removed}], max}`: the teams this session is a member of, as last heard (no network).
+  problem, removed, kept: keychain | preferences | thisRun}], max}`: the teams this session is a
+  member of, as last heard (no network). `removed`: the server said your key isn't a member's (and
+  the keychain no longer holds it).
 - `team.files {team}` → `{team, name, access, admin, web, state: listed | offline, reason, removed,
   files: [{file, name, project, projectName, title, updated, people, access, privateTo,
   privateToName, mine, archived, link, webLink}], projects: [{id, name, created, files,
@@ -2531,9 +2559,10 @@ key (the member was taken out), says so in the error or in `team.files`' `state`
   browser. Until it is used it shows among the team's invitations (as "Another device for <name>");
   removing the member ends every device's key.
 - `team.rename {team, id?, name}` renames yourself (no `id`), or anyone for a team admin.
-- `team.leave {team, forget?}` → `{left, team, onServer}` takes you out of the team on its server,
-  then forgets the team and its key here; a key the server no longer knows is forgotten as well,
-  and `forget: true` drops a team whose server can't be reached (`onServer: true`: it couldn't be
+- `team.leave {team, forget?}` → `{left, team, onServer, keyRemains}` takes you out of the team on
+  its server, then forgets the team and its key here (out of the keychain too; `keyRemains` says why
+  it couldn't be, or is null); a key the server no longer knows is forgotten as well, and
+  `forget: true` drops a team whose server can't be reached (`onServer: true`: it couldn't be
   told).
 
 ### Plugins

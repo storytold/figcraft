@@ -43,7 +43,9 @@ pub fn restore_shortcuts(session: &mut Session, kept: Option<String>) -> Vec<Str
 }
 
 /// The teams this browser is a member of, as the page keeps them (JSON, as the preferences keep
-/// them, keys included). `None`: no team, so nothing is kept (the stored copy goes).
+/// them, keys included: the page installs no key store, so each key is kept with them,
+/// `KeyKept::WithPrefs`; a browser has no keychain, RFC-0025 §6). `None`: no team, so nothing is
+/// kept (the stored copy goes).
 pub fn teams(prefs: &Prefs) -> Option<String> {
     (!prefs.teams.is_empty()).then(|| serde_json::to_string(&prefs.teams).unwrap_or_default())
 }

@@ -254,10 +254,11 @@ page opens on **Home ▸ Online**, and every file made or opened there goes to t
 
 With `members = true` beside `team_files` (any access), the team list is for the team's members
 only. Each person joins once with an **invitation** and gets a **key of their own**, which their
-app keeps: a credential per person, separate from the server key, with no passwords and no
-accounts anywhere else. Each member has an access to the team's files (`edit`, `comment` or
-`view`), and **admins** also invite people and change or remove members. It is refused with
-`open_publish`.
+app keeps (the desktop app in the system's keychain, the browser with the page:
+[`mcp.md`](mcp.md#teams-on-a-server)): a credential per person, separate from the server key, with
+no passwords and no accounts anywhere else. Each member has an access to the team's files
+(`edit`, `comment` or `view`), and **admins** also invite people and change or remove members. It
+is refused with `open_publish`.
 
 - **Inviting.** The operator makes the first invitation, `figcraft-server members invite --admin`,
   which prints its code, its app link
