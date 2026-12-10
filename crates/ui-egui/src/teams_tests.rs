@@ -14,7 +14,7 @@
 //! browser invitation, joins and shows the team, and asks no name for a device link; and the Share
 //! popover of a team file copies its link, never the key. A private file's card has a lock and its
 //! menu shares it again (another's makes it private); Archive takes a file out of the rows into the
-//! team's Archive, whose Restore brings it back; and the Private option makes new files private.
+//! team's Archive, whose Restore brings it back.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -1056,48 +1056,4 @@ fn archiving_moves_a_file_from_the_rows_into_the_archive_whose_restore_brings_it
     let shapes = click(&mut h, &shapes, "← All projects");
     assert!(has_text(&shapes, "Lodges") && !has_text(&shapes, "Archive"), "{:?}", names(&shapes));
     no_key(&h);
-}
-
-/// Studio said the file it was given last is on the server as `file`.
-fn on_server(h: &mut Harness, script: &Shared, file: &str) {
-    let published = Published {
-        server: STUDIO.into(),
-        file: file.into(),
-        name: "Untitled".into(),
-        edit: figcraft_engine::team::team_link(STUDIO, file),
-        view: String::new(),
-        owner: None,
-        expires: None,
-    };
-    script.lock().unwrap().events.push(LiveEvent::Published(published));
-    h.frames(4);
-}
-
-#[test]
-fn the_private_option_makes_new_files_private_to_you_once_they_are_on_the_server() {
-    let (mut h, script, _) = studio_page(|_| {});
-    let toggle = named(&a11y_tree(&mut h), "Private").clone();
-    assert_eq!((toggle.role(), toggle.toggled()), (A11yRole::CheckBox, Some(egui::accesskit::Toggled::False)), "off at first");
-    let shapes = h.frames(1);
-    click(&mut h, &shapes, "Private");
-    assert_eq!(h.app.inspect()["teams"]["newPrivate"], true);
-    assert_eq!(named(&a11y_tree(&mut h), "Private").toggled(), Some(egui::accesskit::Toggled::True));
-    let shapes = h.frames(1);
-    click(&mut h, &shapes, "New board");
-    assert!(!h.app.ui.home, "opened at once");
-    assert!(asked(&script, |r| matches!(r, Admin::SetPrivate { .. })).is_empty(), "it has no id before it is on the server");
-    on_server(&mut h, &script, "n1");
-    assert_eq!(set_private(&script, "n1", Some("m1")), 1);
-    // Off again: the next new file is the team's.
-    let shapes = home(&mut h);
-    click(&mut h, &shapes, "Private");
-    let shapes = h.frames(1);
-    click(&mut h, &shapes, "New design file");
-    on_server(&mut h, &script, "n2");
-    assert_eq!(asked(&script, |r| matches!(r, Admin::SetPrivate { .. })).len(), 1);
-    // A server older than projects keeps no private files: no option there.
-    let (mut lab, _) = harness(&[(LAB, LAB_KEY)]);
-    let shapes = lab.frames(1);
-    let shapes = click(&mut lab, &shapes, "Lab");
-    assert!(has_text(&shapes, "New design file") && !has_text(&shapes, "Private"), "{:?}", names(&shapes));
 }

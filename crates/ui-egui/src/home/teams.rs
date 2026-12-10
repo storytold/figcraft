@@ -11,8 +11,7 @@
 //! actions. Renaming a team file you have open renames it on its server too ([`renamed`]).
 //!
 //! A file private to you shows a lock; its menu shares it with the team again, and Make private
-//! makes another file yours alone. The Private option beside the new-file buttons makes new files
-//! private to you at once. Archive in a file's menu takes it out of the project rows: the team's
+//! makes another file yours alone. Archive in a file's menu takes it out of the project rows: the team's
 //! Archive (in the sidebar after its projects, with a count) lists the archived files project by
 //! project, each with Restore.
 //!
@@ -131,9 +130,6 @@ pub struct TeamsUi {
     /// The Join a team dialog (open when `Some`).
     pub join: Option<JoinForm>,
     new_project: Option<NewProject>,
-    /// New files made from a team's pages are private to you (the Private option beside the
-    /// new-file buttons; off until turned on).
-    new_private: bool,
     /// Rename… was chosen for a project or a file, with the name being typed.
     renaming: Option<(Renaming, String)>,
     /// Remove project… was chosen (team, id, name): the question shows.
@@ -550,22 +546,16 @@ fn files_page(app: &mut FigApp, ui: &mut Ui, t: &Tokens, team: &JoinedTeam) {
     }
     if can_edit {
         // The home screen's cards, here making the file in the team: at once, in the project whose
-        // page this is (else in none), and opened; with Private on, private to you as soon as it
-        // is on the server.
+        // page this is (else in none), and opened. A file is made private from its menu.
         let into = project.as_ref().map(|p| p.id.clone());
-        let private = app.ui.teams.new_private && kept(&now);
         let (mut design, mut board) = (false, false);
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
             design = super::action_card(ui, t, Icon::PenNib, tr("New design file"), tr("Start from a blank canvas"));
             board = super::action_card(ui, t, Icon::Board, tr("New board"), tr("Sticky notes, shapes and connectors"));
-            // A server older than projects keeps no private files either.
-            if kept(&now) && private_toggle(ui, t, app.ui.teams.new_private).clicked() {
-                app.ui.teams.new_private = !app.ui.teams.new_private;
-            }
         });
         if design || board {
-            new_file(app, &team.server, board, into, private);
+            new_file(app, &team.server, board, into, false);
         }
         ui.add_space(4.0);
     }
@@ -631,29 +621,6 @@ fn new_file(app: &mut FigApp, server: &str, board: bool, project: Option<String>
     if app.run("team.new", json!({"team": server, "board": board, "project": project, "private": private})).is_some() {
         app.ui.home = false;
     }
-}
-
-/// The Private option beside the new-file buttons: a checkbox with a lock, as wide as its label.
-fn private_toggle(ui: &mut Ui, t: &Tokens, on: bool) -> egui::Response {
-    let label = tr("Private");
-    let galley = ui.painter().layout_no_wrap(label.to_string(), regular(11.0), t.text);
-    let (rect, resp) = ui.allocate_exact_size(vec2(14.0 + 6.0 + 12.0 + 4.0 + galley.size().x + 6.0, widgets::FIELD_H), Sense::click());
-    a11y::checkbox(&resp, label, on);
-    let resp = resp.on_hover_text(tr("New files made here are private to you: only you see them until you share them with the team."));
-    let rtl = crate::i18n::right_to_left();
-    let at = |x: f32, w: f32| widgets::flip_rect(rtl, rect, Rect::from_min_size(pos2(rect.min.x + x, rect.center().y - w / 2.0), vec2(w, w)));
-    let b = at(0.0, 14.0);
-    if on {
-        ui.painter().rect_filled(b, CornerRadius::same(3), t.accent);
-        icons::paint(ui.painter(), b.shrink(1.5), Icon::Check, t.accent_on);
-    } else {
-        ui.painter().rect_stroke(b, CornerRadius::same(3), Stroke::new(1.0, t.border_strong), StrokeKind::Inside);
-    }
-    icons::paint(ui.painter(), at(20.0, 12.0), Icon::Lock, t.icon);
-    let (x, align) = if rtl { (rect.max.x - 36.0, Align2::RIGHT_CENTER) } else { (rect.min.x + 36.0, Align2::LEFT_CENTER) };
-    ui.painter().text(pos2(x, rect.center().y), align, label, regular(11.0), t.text);
-    focus_ring(ui, t, rect, &resp, 4);
-    resp
 }
 
 /// The team's Archive: its archived files, project by project (by name, then those in no project),
@@ -1354,7 +1321,6 @@ pub fn inspect(app: &FigApp) -> Value {
         "project": project,
         "noProject": loose,
         "archive": s.view == Narrow::Archive,
-        "newPrivate": s.new_private,
         "teams": teams,
         "joinDialog": s.join.is_some(),
         "joinAddsDevice": s.join.as_ref().is_some_and(|j| parse_invitation(j.link.trim()).is_ok_and(|i| i.device)),
