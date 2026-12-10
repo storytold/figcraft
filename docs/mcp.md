@@ -656,7 +656,9 @@ whatever FigCraft's settings say, as above.
   `style.detach {which: "animation", clip?}` unlinks without changing it. Libraries publish
   animation styles like other styles: `library.applyStyle {library, style, ids?, clip?}` copies
   one in, and accepting the library's updates moves the clips using it. A `.fig` file has no
-  animation styles: saving to one leaves them out and says so.
+  animation styles: saving to one leaves them out and says so. In the app, the clip window's
+  Style menu lists this file's and the enabled libraries' animation styles, each playing on a
+  small sample, and picks one through the same commands.
 - **Variables**: `variable.bind` refuses a variable of a type the field doesn't take (a colour on
   `width`); scopes only filter pickers. `variable.delete` / `variable.deleteCollection` unbind the
   layers using them (they keep their last value) and give aliases to them their values. An

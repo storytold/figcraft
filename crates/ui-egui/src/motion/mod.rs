@@ -8,6 +8,7 @@ pub mod easing;
 #[cfg(test)]
 mod fps_tests;
 pub mod inspector;
+mod style_menu;
 pub mod timeline;
 
 use figcraft_doc::NodeId;
