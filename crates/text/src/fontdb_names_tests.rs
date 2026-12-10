@@ -160,7 +160,8 @@ fn a_well_known_family_that_isnt_installed_draws_with_a_close_stand_in_in_its_st
     assert!(Arc::ptr_eq(&db.find_or_stand_in("Menlo", "Regular").unwrap(), &consolas), "a code font for a code font");
     assert!(Arc::ptr_eq(&db.find_or_stand_in("Google Sans", "Regular").unwrap(), &roboto), "ahead of the default");
     assert!(Arc::ptr_eq(&db.find_or_stand_in("SF Pro Display", "Bold").unwrap(), &inter_bold), "the style asked for");
-    assert!(Arc::ptr_eq(&db.find_or_stand_in("Synthetic Unknown", "Bold").unwrap(), &inter), "others keep the default");
+    assert!(Arc::ptr_eq(&db.find_or_stand_in("Synthetic Unknown", "Regular").unwrap(), &inter), "others: the default family");
+    assert!(Arc::ptr_eq(&db.find_or_stand_in("Synthetic Unknown", "Bold").unwrap(), &inter_bold), "in the style asked for (#3447)");
     // The stand-in only draws: the family itself is still missing.
     assert!(!db.has_family("Menlo") && !db.has_family("Google Sans"));
 }
@@ -175,8 +176,11 @@ fn a_missing_family_names_the_family_that_stands_in_for_it() {
     db.add(face("Pretendard", "Regular"));
     assert_eq!(db.stand_in_family("SF Pro", "Regular").as_deref(), Some("Pretendard"));
     db.add(face("Inter", "Regular"));
-    db.add(face("Inter", "Bold"));
     db.add(face("Consolas", "Regular"));
+    // #3447: a missing family not in the stand-in table draws in the default family's face nearest
+    // its style, not always its Regular.
+    let inter_bold = db.add(face("Inter", "Bold"));
+    assert!(Arc::ptr_eq(&db.find_or_stand_in("Synthetic Unknown", "Bold").unwrap(), &inter_bold));
     assert_eq!(db.stand_in_family("SF Pro", "Regular").as_deref(), Some("Inter"), "the first one installed");
     assert_eq!(db.stand_in_family("SF Pro Display", "Bold").as_deref(), Some("Inter"));
     assert_eq!(db.stand_in_family("Menlo", "Regular").as_deref(), Some("Consolas"));
@@ -189,6 +193,39 @@ fn a_missing_family_names_the_family_that_stands_in_for_it() {
     assert_eq!(db.stand_in_family("Google Sans", "Regular").as_deref(), Some("Inter"));
     // A text whose style is empty draws in the face nearest Regular, not in the Medium family.
     assert_eq!(db.stand_in_family("Google Sans", "").as_deref(), Some("Inter"));
+}
+
+#[test]
+fn a_missing_familys_fallback_says_whether_it_keeps_the_style_asked_for() {
+    // #3447: the warning for a missing family names a style its fallback face can't draw.
+    let bytes: &'static [u8] = Box::leak(super::fallback_tests::synthetic_font_with_advance("Synthetic Stand-in", 500).into_boxed_slice());
+    let face = |family: &str, style: &str, weight: u16, italic: bool| {
+        let mut f = Face::from_bytes(FontBytes::Static(bytes), 0, Some(family), Some(style)).unwrap();
+        f.instances.clear();
+        (f.weight, f.italic) = (weight, italic);
+        f
+    };
+    let mut db = FontDb::default();
+    // The default family in Regular only: Bold draws in Regular, which doesn't keep it.
+    db.add(face("Arial", "Regular", 400, false));
+    let drawn = db.find_or_stand_in("Synthetic Unknown", "Bold").unwrap();
+    assert!(drawn.draws_style("Regular") && !drawn.draws_style("Bold") && !drawn.draws_style("Italic"));
+    db.add(face("Arial", "Bold", 700, false));
+    assert!(db.find_or_stand_in("Synthetic Unknown", "Bold").unwrap().draws_style("Bold"));
+    // An upright variable face slants through its `ital` or `slnt` axis and spans its weights.
+    let axis = |tag: &str, min: f64, max: f64| super::Axis { tag: tag.into(), name: tag.into(), min, default: min.max(0.0), max, hidden: false };
+    let mut variable = face("Synthetic Variable", "Regular", 400, false);
+    variable.axes = vec![axis("wght", 100.0, 900.0)];
+    assert!(variable.draws_style("Black") && !variable.draws_style("Bold Italic"));
+    variable.axes.push(axis("ital", 0.0, 1.0));
+    assert!(variable.draws_style("Bold Italic"));
+    variable.axes[1] = axis("slnt", -10.0, 0.0);
+    assert!(variable.draws_style("Thin Italic"));
+    // None of the default families: the first family read, in its face nearest the style.
+    let mut db = FontDb::default();
+    db.add(face("Synthetic Other", "Regular", 400, false));
+    let bold = db.add(face("Synthetic Other", "Bold", 700, false));
+    assert!(Arc::ptr_eq(&db.find_or_stand_in("Synthetic Unknown", "Bold").unwrap(), &bold));
 }
 
 #[test]

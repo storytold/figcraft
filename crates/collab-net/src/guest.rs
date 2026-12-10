@@ -96,7 +96,8 @@ impl Guest {
             // which stopping takes away again.
             let shared = job.share.then(|| {
                 let owner = published.owner.as_deref().unwrap_or_default();
-                let made = manage::share(&job.server, job.key.as_deref(), &published.file, owner, &[], true, &cfg.limits, cfg.connect_timeout);
+                let made =
+                    manage::share(&job.server, job.key.as_deref(), &published.file, owner, &[], true, job.expires, &cfg.limits, cfg.connect_timeout);
                 made.and_then(|s| s.ok_or_else(|| "the server didn't make the links".to_string()))
             });
             if let Some(h) = hosting {

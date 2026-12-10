@@ -350,6 +350,20 @@ impl Face {
         self.instances.iter().find(|i| norm_style(&i.name) == want)
     }
 
+    /// This face draws `style` as asked: it is that style or a named instance of it, or it has the
+    /// weight the name implies (a variable face, within its range) and its slant (an upright
+    /// variable face through its `ital` or `slnt` axis, as [`axis_values`](Self::axis_values) sets it).
+    pub fn draws_style(&self, style: &str) -> bool {
+        if norm_style(&self.style) == norm_style(style) || self.instance(style).is_some() {
+            return true;
+        }
+        let want_w = i32::from(figcraft_doc::style_weight(style));
+        let want_i = style.to_ascii_lowercase().contains("italic");
+        let w = self.axis("wght").map_or(i32::from(self.weight), |a| a.clamp(f64::from(want_w)).round() as i32);
+        let slants = self.axis("ital").is_some_and(|a| a.max >= 1.0) || self.axis("slnt").is_some_and(|a| a.min < 0.0);
+        w == want_w && (self.italic == want_i || (want_i && slants))
+    }
+
     /// The user-space axis values `style` asks of this face, one per axis in axis order (empty for
     /// static fonts). Starts from the named instance matching the style name (else the weight and
     /// italic the name implies, with an optical size that follows the font size), then applies the
@@ -574,12 +588,12 @@ fn names(f: &skrifa::FontRef) -> (Option<String>, Option<String>) {
 }
 
 /// Families tried, in order, for characters a text's own font lacks. Every script face craft-fonts
-/// can embed (Noto Sans Arabic, Thai, Hebrew, Devanagari, Georgian) is here after the Latin faces,
+/// can embed (Noto Sans Arabic, Thai, Lao, Hebrew, the Indic faces, Georgian) is here after the Latin faces,
 /// so a web build that embeds one (`FIGCRAFT_EMBED_SCRIPTS`, #1902) draws that script in an Inter
 /// document: the browser has no other fonts. The symbol fonts come last: Apple Symbols (macOS),
 /// Segoe UI Symbol (Windows) and the Noto symbol and math fonts (Linux), for signs such as ⌖ and ⤒
 /// that no text face has.
-const FALLBACK_FAMILIES: [&str; 33] = [
+const FALLBACK_FAMILIES: [&str; 42] = [
     "Inter",
     "Helvetica Neue",
     "Arial",
@@ -604,8 +618,17 @@ const FALLBACK_FAMILIES: [&str; 33] = [
     "Leelawadee UI",
     "Thonburi",
     "Tahoma",
+    "Noto Sans Lao",
     "Noto Sans Hebrew",
     "Noto Sans Devanagari",
+    "Noto Sans Bengali",
+    "Noto Sans Gurmukhi",
+    "Noto Sans Gujarati",
+    "Noto Sans Oriya",
+    "Noto Sans Tamil",
+    "Noto Sans Telugu",
+    "Noto Sans Kannada",
+    "Noto Sans Malayalam",
     "Noto Sans Georgian",
     "Apple Symbols",
     "Segoe UI Symbol",
@@ -1200,11 +1223,15 @@ impl FontDb {
 
     /// The face that draws `family` + `style` when the family isn't installed: the first installed
     /// family the user named for it ([`set_stand_in`](Self::set_stand_in)), else a close stand-in in
-    /// the same style ([`stand_ins`]), else the default.
+    /// the same style ([`stand_ins`]), else the default family's face nearest that style.
     pub fn stand_in(&mut self, family: &str, style: &str) -> Option<Arc<Face>> {
         let key = family.trim().to_lowercase();
         let user = self.user_stand_ins.get(&squash(&key)).map(|s| s.uses.clone()).unwrap_or_default();
-        user.iter().map(String::as_str).chain(stand_ins(&key).iter().copied()).find_map(|f| self.find(f, style)).or_else(|| self.default_face())
+        user.iter()
+            .map(String::as_str)
+            .chain(stand_ins(&key).iter().copied())
+            .find_map(|f| self.find(f, style))
+            .or_else(|| self.default_face_in(style))
     }
 
     /// Draw missing `family` with the first installed one of `uses` (best first), ahead of the
@@ -1301,12 +1328,20 @@ impl FontDb {
 
     /// The default face (Inter Regular if embedded, else any system sans).
     pub fn default_face(&mut self) -> Option<Arc<Face>> {
+        self.default_face_in("Regular")
+    }
+
+    /// The first default family's face nearest `style`, so a missing family set in Bold draws bold
+    /// (#3447).
+    fn default_face_in(&mut self, style: &str) -> Option<Arc<Face>> {
         for fam in ["Inter", "Helvetica Neue", "Helvetica", "Arial", "Segoe UI", "Roboto", "DejaVu Sans", "Liberation Sans", "Noto Sans"] {
-            if let Some(f) = self.find(fam, "Regular") {
+            if let Some(f) = self.find(fam, style) {
                 return Some(f);
             }
         }
-        self.faces.first().cloned()
+        // None of those: the first font read, in its face nearest `style`.
+        let first = self.faces.first()?;
+        self.best(&first.family, style).or_else(|| Some(first.clone()))
     }
 
     /// Faces to try for characters the primary face lacks.

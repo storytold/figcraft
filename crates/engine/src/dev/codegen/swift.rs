@@ -1,7 +1,7 @@
 use super::{
-    CodeLang, Color, Ctx, Document, GradientKind, ImageScaleMode, LayoutMode, Node, NodeId, NodeKind, PADDING, Paint, PaintKind, drop_shadow,
-    first_fill, gradient_axis, gradient_stops, image_asset, indent, literal, named, native_gradient_kind, num, paints_a_box, pattern_notes, radius,
-    stroke_color, text_paints, visible_fills,
+    CodeLang, Color, Ctx, Document, GradientKind, ImageScaleMode, LayoutMode, Node, NodeId, NodeKind, PADDING, Paint, PaintKind, crop_frame,
+    drop_shadow, first_fill, gradient_axis, gradient_stops, image_asset, indent, literal, named, native_gradient_kind, num, num6, paints_a_box,
+    pattern_notes, radius, stroke_color, text_paints, tile_scale, visible_fills,
 };
 
 // ------------------------------------------------------------------ SwiftUI
@@ -42,10 +42,22 @@ fn swift_paint(doc: &Document, n: &Node, i: usize, p: &Paint) -> Option<(String,
         }
         PaintKind::Gradient(g) => Some((swift_gradient(g, n.width, n.height, p.opacity), false)),
         PaintKind::Image(img) => {
-            let scale = match img.scale_mode {
-                ImageScaleMode::Fit => ".resizable().scaledToFit()",
-                ImageScaleMode::Tile => ".resizable(resizingMode: .tile)",
-                ImageScaleMode::Fill | ImageScaleMode::Crop => ".resizable().scaledToFill()",
+            // A scaled tiling or a crop is laid out at its own size from the layer's top-left corner.
+            let at_corner = format!(".frame(width: {}, height: {}, alignment: .topLeading)", num(n.width), num(n.height));
+            let scale = match (img.scale_mode, tile_scale(img), crop_frame(img, n.width, n.height)) {
+                // Tiles the box grown by 1 / scale, then shrinks it back with its tiles.
+                (ImageScaleMode::Tile, Some(s), _) => format!(
+                    ".resizable(resizingMode: .tile).frame(width: {}, height: {}).scaleEffect({}, anchor: .topLeading){at_corner}",
+                    num(n.width / s),
+                    num(n.height / s),
+                    num6(s)
+                ),
+                (ImageScaleMode::Crop, _, Some([x, y, w, h])) => {
+                    format!(".resizable().frame(width: {}, height: {}).offset(x: {}, y: {}){at_corner}", num(w), num(h), num(x), num(y))
+                }
+                (ImageScaleMode::Fit, ..) => ".resizable().scaledToFit()".into(),
+                (ImageScaleMode::Tile, ..) => ".resizable(resizingMode: .tile)".into(),
+                (ImageScaleMode::Fill | ImageScaleMode::Crop, ..) => ".resizable().scaledToFill()".into(),
             };
             let opacity = if p.opacity < 1.0 { format!(".opacity({})", num(f64::from(p.opacity))) } else { String::new() };
             Some((format!("Image({}){scale}{opacity}", literal(&image_asset(doc, img).0, false)), true))

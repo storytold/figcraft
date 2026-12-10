@@ -348,9 +348,7 @@ fn the_presenter_shows_the_frames_comments() {
     key(&mut u, Key::C, Modifiers::SHIFT);
     assert_eq!(u.app.inspect()["presenter"]["comments"], true);
     // The frame is presented at 100% (Fit never scales up), centred under the bar.
-    let screen = egui::Rect::from_min_size(pos2(0.0, 80.0), vec2(1440.0, 820.0));
-    let frame_min = screen.center() - vec2(200.0, 150.0);
-    let pin = frame_min + vec2(100.0, 100.0) + vec2(14.0, -14.0);
+    let pin = presented_min() + vec2(100.0, 100.0) + vec2(14.0, -14.0);
     click(&mut u, pin);
     assert_eq!(comments(&u)["open"], c);
     assert!(u.app.ui.present.is_some(), "the click didn't reach the prototype or close it");
@@ -371,8 +369,363 @@ fn present_comment_mode() -> (Ui, figcraft_doc::NodeId, figcraft_doc::NodeId, Po
     u.run("proto.present", json!({"start": f}));
     key(&mut u, Key::C, Modifiers::NONE);
     assert_eq!(u.app.inspect()["presenter"]["comments"], true);
-    let screen = egui::Rect::from_min_size(pos2(0.0, 80.0), vec2(1440.0, 820.0));
-    (u, f, other, screen.center() - vec2(200.0, 150.0))
+    (u, f, other, presented_min())
+}
+
+/// The top-left of a presented 400 x 300 frame at 100% in the comment mode: centred under the bar
+/// in the room the comments sidebar leaves.
+fn presented_min() -> Pos2 {
+    let player = egui::Rect::from_min_max(pos2(0.0, 80.0), pos2(1440.0 - crate::present::COMMENTS_W, 900.0));
+    player.center() - vec2(200.0, 150.0)
+}
+
+/// A thread's row in the comments sidebar (or panel), if it is listed.
+fn row(u: &Ui, thread: u64) -> Option<egui::Rect> {
+    u.ctx.read_response(crate::comments::row_id(thread)).map(|r| r.rect)
+}
+
+/// Screens A (navigating to B), B (opening overlay O, which navigates to D), D and E (not in the
+/// flow), each with a comment; A presented in the comment mode.
+fn present_flow() -> (Ui, [figcraft_doc::NodeId; 5], [u64; 4]) {
+    let mut s = Session::new();
+    let frame =
+        |s: &mut Session, x: f64| id(&s.execute("node.create", &json!({"type": "frame", "x": x, "y": 0, "width": 400, "height": 300})).unwrap());
+    let a = frame(&mut s, 0.0);
+    let b = frame(&mut s, 600.0);
+    let o = frame(&mut s, 1200.0);
+    let d = frame(&mut s, 1800.0);
+    let e = frame(&mut s, 2400.0);
+    let link = |s: &mut Session, from: figcraft_doc::NodeId, action: Value| {
+        s.execute("proto.interaction.add", &json!({"id": from, "trigger": {"type": "onClick"}, "action": action})).unwrap();
+    };
+    link(&mut s, a, json!({"type": "navigate", "dest": b}));
+    link(&mut s, b, json!({"type": "openOverlay", "dest": o}));
+    link(&mut s, o, json!({"type": "navigate", "dest": d}));
+    let ca = add(&mut s, 100.0, 100.0, "On A", "Sam");
+    let cb = add(&mut s, 700.0, 100.0, "On B", "Sam");
+    let cd = add(&mut s, 1900.0, 100.0, "On D", "Sam");
+    let ce = add(&mut s, 2500.0, 100.0, "On E", "Sam");
+    let mut u = Ui::new(s);
+    u.run("proto.present", json!({"start": a}));
+    key(&mut u, Key::C, Modifiers::NONE);
+    (u, [a, b, o, d, e], [ca, cb, cd, ce])
+}
+
+/// Start (navigating through its layers to a section, to a layer inside Target and opening Both as
+/// an overlay), the section (frames S1 then S2 in reading order), Target with a layer in it, and
+/// Both (which S1 navigates to). Returns the session and [start, s1, s2, target, both].
+fn flow_with_section() -> (Session, [figcraft_doc::NodeId; 5]) {
+    let mut s = Session::new();
+    let ex = |s: &mut Session, c: &str, p: Value| id(&s.execute(c, &p).unwrap());
+    let start = ex(&mut s, "node.create", json!({"type": "frame", "x": 0, "y": 0, "width": 400, "height": 300}));
+    let sec = ex(&mut s, "node.create", json!({"type": "section", "x": 0, "y": 600, "width": 1000, "height": 400}));
+    let s1 = ex(&mut s, "frame.create", json!({"x": 20, "y": 60, "width": 300, "height": 200, "parent": sec}));
+    let s2 = ex(&mut s, "frame.create", json!({"x": 400, "y": 60, "width": 300, "height": 200, "parent": sec}));
+    let target = ex(&mut s, "node.create", json!({"type": "frame", "x": 1200, "y": 0, "width": 400, "height": 300}));
+    let inner = ex(&mut s, "node.create", json!({"type": "rectangle", "parent": target, "x": 10, "y": 10, "width": 50, "height": 50}));
+    let both = ex(&mut s, "node.create", json!({"type": "frame", "x": 1800, "y": 0, "width": 400, "height": 300}));
+    let link = |s: &mut Session, from: figcraft_doc::NodeId, action: Value| {
+        s.execute("proto.interaction.add", &json!({"id": from, "trigger": {"type": "onClick"}, "action": action})).unwrap();
+    };
+    for (k, action) in
+        [json!({"type": "navigate", "dest": sec}), json!({"type": "navigate", "dest": inner}), json!({"type": "openOverlay", "dest": both})]
+            .into_iter()
+            .enumerate()
+    {
+        let x = 10 + 60 * k;
+        let hit = ex(&mut s, "node.create", json!({"type": "rectangle", "parent": start, "x": x, "y": 10, "width": 50, "height": 50}));
+        link(&mut s, hit, action);
+    }
+    link(&mut s, s1, json!({"type": "navigate", "dest": both}));
+    (s, [start, s1, s2, target, both])
+}
+
+#[test]
+fn the_flows_screens_are_the_frames_the_player_would_show() {
+    let (s, [start, s1, s2, target, both]) = flow_with_section();
+    let screens = crate::present::flow_frames(s.doc().unwrap(), start);
+    assert_eq!(screens, vec![start, s1, target, both], "a section is its first frame, a layer its frame, an overlay a screen once navigated to");
+    assert!(!screens.contains(&s2));
+}
+
+#[test]
+fn a_thread_on_a_frame_inside_a_section_is_listed_and_picked_in_the_presenter() {
+    let (mut s, [start, s1, ..]) = flow_with_section();
+    let b = s.doc().unwrap().world_bounds(s1).unwrap();
+    let c = add(&mut s, b.x0 + 100.0, b.y0 + 80.0, "In the section", "Sam");
+    {
+        // Its row names the frame it is on in the presenter; the editor's names the section.
+        let doc = s.doc().unwrap();
+        let thread = doc.comment(c).unwrap();
+        let name = |id| doc.node(id).map(|n| n.name.clone());
+        let section = doc.node(s1).unwrap().parent.unwrap();
+        assert_ne!(name(s1), name(section));
+        assert_eq!(crate::comments::row_frame_name(doc, thread, true), name(s1));
+        assert_eq!(crate::comments::row_frame_name(doc, thread, false), name(section));
+    }
+    let mut u = Ui::new(s);
+    u.run("proto.present", json!({"start": start}));
+    key(&mut u, Key::C, Modifiers::NONE);
+    let r = row(&u, c).expect("the thread on a frame in a section is listed");
+    click(&mut u, r.center());
+    u.frames(2, Vec::new);
+    assert_eq!(u.app.inspect()["presenter"]["current"], json!(s1), "picking it shows its frame, not the section");
+    assert_eq!(comments(&u)["open"], c, "and opens it there");
+}
+
+#[test]
+fn an_unanchored_thread_on_overlapping_frames_in_a_section_is_on_the_top_one() {
+    let mut s = Session::new();
+    let ex = |s: &mut Session, c: &str, p: Value| id(&s.execute(c, &p).unwrap());
+    let sec = ex(&mut s, "node.create", json!({"type": "section", "x": 0, "y": 0, "width": 1000, "height": 600}));
+    // Below, though later in reading order; the frame above starts higher up.
+    let below = ex(&mut s, "frame.create", json!({"x": 20, "y": 80, "width": 400, "height": 300, "parent": sec}));
+    let above = ex(&mut s, "frame.create", json!({"x": 20, "y": 60, "width": 400, "height": 300, "parent": sec}));
+    let at = s.doc().unwrap().world_bounds(below).unwrap();
+    let c =
+        s.execute("comment.add", &json!({"x": at.x0 + 50.0, "y": at.y0 + 50.0, "text": "Overlap", "anchor": false})).unwrap()["id"].as_u64().unwrap();
+    let doc = s.doc().unwrap();
+    let thread = doc.comment(c).unwrap();
+    assert!(thread.anchor.is_none());
+    assert_eq!(crate::comments::screen_of(doc, thread), Some(above));
+}
+
+#[test]
+fn side_panels_dock_while_the_prototype_keeps_its_room_and_float_in_a_small_window() {
+    use crate::present::{COMMENTS_W, side_layout};
+    let roomy = side_layout(1440.0, true, true);
+    assert!(!roomy.overlay && roomy.comments == COMMENTS_W && roomy.inspect > 0.0, "room to spare: both docked at their widths");
+    let mid = side_layout(800.0, true, true);
+    assert!(!mid.overlay && mid.comments < COMMENTS_W && mid.inspect > 0.0, "shrunk alike beside the prototype");
+    for total in [360.0, 400.0] {
+        let s = side_layout(total, true, true);
+        assert!(s.overlay && s.comments > 0.0 && s.inspect == 0.0, "{total}: only the comments, floating");
+        assert!(s.comments <= total / 2.0, "{total}: the prototype keeps at least half the width");
+        let i = side_layout(total, false, true);
+        assert!(i.overlay && i.inspect > 0.0 && i.comments == 0.0, "{total}: Inspect alone floats too");
+    }
+}
+
+/// A button on the presenter's bar, by the start of its accessible name.
+fn bar_button(u: &mut Ui, name: &str) -> egui::Rect {
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let out = u.frame_output(vec![]);
+    let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    let b = nodes
+        .iter()
+        .filter_map(|(_, n)| Some((n.label()?, n.bounds()?)))
+        // The presenter's bar, under the window's title bar.
+        .find(|(l, b)| l.starts_with(name) && b.y0 >= 40.0 && b.y1 <= 80.0)
+        .map(|(_, b)| b)
+        .unwrap_or_else(|| panic!("no {name} button on the bar"));
+    egui::Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32))
+}
+
+#[test]
+fn the_smallest_presentation_window_keeps_the_bar_the_prototype_and_the_composer_usable() {
+    small_window_presenter(300.0, 200.0);
+}
+
+#[test]
+fn a_portrait_phone_screen_stays_in_view_beside_the_sidebar_in_the_smallest_window() {
+    small_window_presenter(390.0, 844.0);
+}
+
+/// A `w` x `h` frame presented in the smallest window (360 x 360): the bar, the sidebar beside the
+/// whole frame, a comment posted on it, and the panels taking each other's place.
+fn small_window_presenter(w: f64, h: f64) {
+    let mut s = Session::new();
+    let f = id(&s.execute("node.create", &json!({"type": "frame", "x": 0, "y": 0, "width": w, "height": h})).unwrap());
+    let next = id(&s.execute("node.create", &json!({"type": "frame", "x": w + 300.0, "y": 0, "width": 300, "height": 200})).unwrap());
+    // A hotspot over the whole frame shows where the frame is drawn.
+    let hit = id(&s.execute("node.create", &json!({"type": "rectangle", "parent": f, "x": 0, "y": 0, "width": w, "height": h})).unwrap());
+    s.execute("proto.interaction.add", &json!({"id": hit, "trigger": {"type": "onClick"}, "action": {"type": "navigate", "dest": next}})).unwrap();
+    let c = add(&mut s, w / 2.0, h / 2.0, "Already here", "Sam");
+    let mut u = Ui::new(s);
+    u.size = vec2(360.0, 360.0);
+    u.run("proto.present", json!({"start": f}));
+    u.frames(2, Vec::new);
+    // Every button of the bar is inside the window, none on top of another.
+    let names = ["Close", "Restart", "Options", "Show comments", "Inspect"];
+    let buttons: Vec<egui::Rect> = names.iter().map(|n| bar_button(&mut u, n)).collect();
+    for (b, n) in buttons.iter().zip(names) {
+        assert!(b.min.x >= 0.0 && b.max.x <= 360.0, "{n} is inside the window: {b:?}");
+    }
+    for (i, a) in buttons.iter().enumerate() {
+        assert!(buttons[i + 1..].iter().all(|b| !a.intersects(b.shrink(0.5))), "{} overlaps another button", names[i]);
+    }
+    // The bar's Comments button opens the sidebar under the bar; the prototype is fitted beside it.
+    click(&mut u, buttons[3].center());
+    assert_eq!(u.app.inspect()["presenter"]["comments"], true);
+    u.frames(2, Vec::new);
+    let r = row(&u, c).expect("the thread is listed");
+    assert!(r.min.x > 0.0 && r.max.x <= 360.0, "its row is in the window: {r:?}");
+    let frame = &u.app.inspect()["presenter"]["hotspots"][0]["rect"];
+    let frame = egui::Rect::from_min_max(
+        pos2(frame[0].as_f64().unwrap() as f32, frame[1].as_f64().unwrap() as f32),
+        pos2(frame[2].as_f64().unwrap() as f32, frame[3].as_f64().unwrap() as f32),
+    );
+    assert!(frame.min.x >= 0.0 && frame.max.x <= r.min.x && frame.max.y <= 360.0, "the whole frame is in view beside the sidebar: {frame:?} {r:?}");
+    assert!(frame.width() >= 60.0 && frame.height() >= 60.0, "and big enough to comment on: {frame:?}");
+    // A click on it (off the thread's pin) starts a comment; typing and Enter post it on the frame.
+    click(&mut u, frame.min + frame.size() * 0.25);
+    assert!(comments(&u)["draft"].is_array(), "the click opens a draft");
+    u.frame(vec![Event::Text("Small window".into())]);
+    key(&mut u, Key::Enter, Modifiers::NONE);
+    assert_eq!(comment_count(&u), 2, "the comment posted");
+    assert_eq!(u.app.session.doc().unwrap().comments[1].first.text, "Small window");
+    assert_eq!(u.app.inspect()["presenter"]["current"], json!(f), "the click went to the composer, not the hotspot");
+    // With no thread open (Escape closes one), C closes the sidebar.
+    if !comments(&u)["open"].is_null() {
+        key(&mut u, Key::Escape, Modifiers::NONE);
+    }
+    assert!(u.app.ui.present.is_some());
+    key(&mut u, Key::C, Modifiers::NONE);
+    assert_eq!(u.app.inspect()["presenter"]["comments"], false);
+    u.frame(vec![]);
+    assert!(row(&u, c).is_none(), "the sidebar is gone");
+    // Only one panel fits: Inspect and the comments take each other's place.
+    let inspect = bar_button(&mut u, "Inspect");
+    click(&mut u, inspect.center());
+    assert_eq!(u.app.inspect()["presenter"]["inspect"], true);
+    key(&mut u, Key::C, Modifiers::NONE);
+    u.frame(vec![]);
+    assert_eq!(u.app.inspect()["presenter"]["comments"], true);
+    assert_eq!(u.app.inspect()["presenter"]["inspect"], false, "the comments took Inspect's place");
+    let inspect = bar_button(&mut u, "Inspect");
+    click(&mut u, inspect.center());
+    assert_eq!(u.app.inspect()["presenter"]["inspect"], true);
+    assert_eq!(u.app.inspect()["presenter"]["comments"], false, "and Inspect theirs");
+    click(&mut u, inspect.center());
+    assert_eq!(u.app.inspect()["presenter"]["inspect"], false, "closed again");
+}
+
+#[test]
+fn the_presenters_search_finds_a_thread_by_the_name_of_its_frame_inside_a_section() {
+    let (mut s, [start, s1, ..]) = flow_with_section();
+    s.execute("node.set", &json!({"id": s1, "props": {"name": "Checkout"}})).unwrap();
+    let b = s.doc().unwrap().world_bounds(s1).unwrap();
+    let c = add(&mut s, b.x0 + 100.0, b.y0 + 80.0, "In the section", "Sam");
+    let section = s.doc().unwrap().node(s1).unwrap().parent.unwrap();
+    let section_name = s.doc().unwrap().node(section).unwrap().name.clone();
+    let mut u = Ui::new(s);
+    u.run("proto.present", json!({"start": start}));
+    key(&mut u, Key::C, Modifiers::NONE);
+    u.app.ui.comments.search = "checkout".into();
+    u.frames(2, Vec::new);
+    assert!(row(&u, c).is_some(), "the screen's name finds it");
+    u.app.ui.comments.search = "no such screen".into();
+    u.frames(2, Vec::new);
+    assert!(row(&u, c).is_none(), "other text doesn't");
+    // The editor's list still matches the section's name.
+    let doc = u.app.session.doc().unwrap();
+    let q = figcraft_engine::cmd::comment::Query { text: &section_name, ..Default::default() };
+    assert_eq!(figcraft_engine::cmd::comment::query(doc, &q, "Me", None).len(), 1);
+}
+
+#[test]
+fn a_pin_by_the_players_edge_takes_no_clicks_from_the_sidebar() {
+    let mut s = Session::new();
+    let side = 1440.0 - crate::present::COMMENTS_W;
+    // As wide as the room the sidebar leaves: at 100% it runs from the player's left edge to the sidebar.
+    let f = id(&s.execute("node.create", &json!({"type": "frame", "x": 0, "y": 0, "width": side, "height": 300})).unwrap());
+    let c = add(&mut s, f64::from(side) - 10.0, 100.0, "By the edge", "Sam");
+    let mut u = Ui::new(s);
+    u.run("proto.present", json!({"start": f}));
+    u.run("proto.presentOptions", json!({"scale": "actual"}));
+    key(&mut u, Key::C, Modifiers::NONE);
+    // The frame is centred down the player (80 to 900): its top is at 340, the pin's middle 14 above y = 100.
+    let y = 340.0 + 100.0 - 14.0;
+    click(&mut u, pos2(side + 10.0, y));
+    assert_eq!(comments(&u)["open"], Value::Null, "the click on the sidebar didn't reach the pin");
+    click(&mut u, pos2(side - 4.0, y));
+    assert_eq!(comments(&u)["open"], c, "the pin's part in the player still opens it");
+    // A comment started by the edge: its draft pin is cut there too, off the sidebar.
+    key(&mut u, Key::Escape, Modifiers::NONE);
+    let at = pos2(side - 8.0, 340.0 + 200.0);
+    click(&mut u, at);
+    assert!(comments(&u)["draft"].is_array(), "the click starts a draft");
+    let out = u.frame_output(vec![]);
+    // The pin's bubble, its corner at the spot (its colour still fades in as the pin appears).
+    let pin = out
+        .shapes
+        .iter()
+        .find(|s| matches!(&s.shape, egui::Shape::Rect(r) if (r.rect.min - pos2(at.x, at.y - 28.0)).length() < 1.5 && (r.rect.width() - 28.0).abs() < 0.5))
+        .expect("the draft pin is drawn");
+    assert!(pin.clip_rect.max.x <= side + 0.5, "clipped at the player's edge: {:?}", pin.clip_rect);
+}
+
+#[test]
+fn the_flows_screens_are_the_ones_its_navigations_reach() {
+    let (u, [a, b, _, d, _], _) = present_flow();
+    let doc = u.app.session.doc().unwrap();
+    assert_eq!(crate::present::flow_frames(doc, a), vec![a, b, d], "an overlay isn't a screen, but where it leads is");
+    assert_eq!(crate::present::flow_frames(doc, d), vec![d]);
+}
+
+#[test]
+fn the_presenters_comment_mode_lists_the_flows_threads_in_a_sidebar() {
+    let (mut u, _, [ca, cb, cd, ce]) = present_flow();
+    let side = 1440.0 - crate::present::COMMENTS_W;
+    for c in [ca, cb, cd] {
+        let r = row(&u, c).unwrap_or_else(|| panic!("thread {c} is listed"));
+        assert!(r.min.x >= side - 1.0, "beside the prototype: {r:?}");
+    }
+    assert!(row(&u, ce).is_none(), "a thread off the flow isn't listed");
+    // The comment key closes it with the mode.
+    key(&mut u, Key::C, Modifiers::NONE);
+    assert_eq!(u.app.inspect()["presenter"]["comments"], false);
+    // A response is read from the last two passes: let the one the key came in go by.
+    u.frame(vec![]);
+    assert!(row(&u, ca).is_none(), "the sidebar closed");
+    key(&mut u, Key::C, Modifiers::NONE);
+    assert!(row(&u, ca).is_some(), "and opens again");
+}
+
+#[test]
+fn a_thread_picked_in_the_presenters_sidebar_on_another_screen_goes_there() {
+    let (mut u, [a, _, _, d, _], [ca, _, cd, _]) = present_flow();
+    let r = row(&u, cd).unwrap();
+    click(&mut u, r.center());
+    u.frames(2, Vec::new);
+    assert_eq!(u.app.inspect()["presenter"]["current"], json!(d), "the prototype went to the thread's screen");
+    assert_eq!(comments(&u)["open"], cd, "and shows the thread");
+    assert!(comments(&u)["draft"].is_null(), "the click on the sidebar placed no comment");
+    // Replying works as in the editor.
+    u.frame(vec![Event::Text("On it".into())]);
+    key(&mut u, Key::Enter, Modifiers::NONE);
+    let doc = u.app.session.doc().unwrap();
+    let c = doc.comment(cd).unwrap();
+    assert_eq!(c.replies.len(), 1, "the reply posted");
+    assert_eq!(c.replies[0].text, "On it");
+    // So does resolving: the thread's Resolve button.
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let out = u.frame_output(vec![]);
+    let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    let b = nodes.iter().find(|(_, n)| n.label() == Some("Resolve")).and_then(|(_, n)| n.bounds()).expect("a Resolve button");
+    click(&mut u, pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32));
+    assert!(u.app.session.doc().unwrap().comment(cd).unwrap().resolved, "the thread resolved");
+    u.frame(vec![]);
+    assert!(row(&u, cd).is_none(), "and leaves the list of open threads");
+    // A thread on the screen shown stays on it; one back on the first screen goes back there.
+    let r = row(&u, ca).unwrap();
+    click(&mut u, r.center());
+    u.frames(2, Vec::new);
+    assert_eq!(u.app.inspect()["presenter"]["current"], json!(a));
+    assert_eq!(comments(&u)["open"], ca);
+}
+
+#[test]
+fn a_click_on_the_presenters_sidebar_does_not_reach_the_prototype() {
+    let (mut u, [a, ..], _) = present_flow();
+    // Empty room at the bottom of the sidebar, level with the presented frame.
+    click(&mut u, pos2(1440.0 - crate::present::COMMENTS_W / 2.0, 880.0));
+    u.frames(10, Vec::new);
+    assert_eq!(u.app.inspect()["presenter"]["current"], json!(a));
+    assert!(comments(&u)["draft"].is_null());
+    assert_eq!(comments(&u)["open"], Value::Null);
 }
 
 /// The area-comment regions a frame painted (closed paths with the region's wash), as points.
@@ -496,9 +849,7 @@ fn a_comment_posted_in_the_overlap_anchors_to_the_presented_frame() {
     let mut u = Ui::new(s);
     u.run("proto.present", json!({"start": a}));
     key(&mut u, Key::C, Modifiers::NONE);
-    let screen = egui::Rect::from_min_size(pos2(0.0, 80.0), vec2(1440.0, 820.0));
-    let frame_min = screen.center() - vec2(200.0, 150.0);
-    click(&mut u, frame_min + vec2(250.0, 90.0));
+    click(&mut u, presented_min() + vec2(250.0, 90.0));
     u.frame(vec![Event::Text("overlap".into())]);
     key(&mut u, Key::Enter, Modifiers::NONE);
     assert_eq!(comment_count(&u), 1);

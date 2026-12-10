@@ -21,7 +21,7 @@ enum Asset<'a> {
 
 /// New ids for styles, variables and collections of a file being imported (its id → the new one).
 #[derive(Debug, Default)]
-pub(super) struct Renames {
+pub(crate) struct Renames {
     styles: BTreeMap<String, String>,
     variables: BTreeMap<String, String>,
     collections: BTreeMap<String, String>,
@@ -110,6 +110,11 @@ impl Renames {
         }
     }
 
+    /// These renames (old id → new id) of styles, variables and collections.
+    pub(crate) fn from_maps(styles: BTreeMap<String, String>, variables: BTreeMap<String, String>, collections: BTreeMap<String, String>) -> Renames {
+        Renames { styles, variables, collections }
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.styles.is_empty() && self.variables.is_empty() && self.collections.is_empty()
     }
@@ -119,7 +124,7 @@ impl Renames {
     /// prototype actions; styles' bindings; variables' collections, aliases and calculations; what
     /// extended collections and their variables extend; and the ids of the renamed collections'
     /// modes, which name their collection (`<collection>/mode<k>`).
-    pub(super) fn applied(&self, other: &Document) -> Document {
+    pub(crate) fn applied(&self, other: &Document) -> Document {
         let theirs = &other.variables;
         let mut doc = other.clone();
         let (styles, vars, colls) = (&self.styles, &self.variables, &self.collections);
@@ -162,6 +167,7 @@ impl Renames {
             if let NodeKind::Text(t) = &mut n.kind {
                 t.map_text_styles(|s| Some(styles.get(s).cloned().unwrap_or_else(|| s.to_string())));
             }
+            n.motion.map_clip_styles(|s| Some(styles.get(s).cloned().unwrap_or_else(|| s.to_string())));
             n.bound.values_mut().for_each(|v| rename(vars, v));
             n.map_region_links(
                 |s| Some(styles.get(s).cloned().unwrap_or_else(|| s.to_string())),

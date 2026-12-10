@@ -121,7 +121,9 @@ fn each_font(doc: &Document, mut f: impl FnMut(&str, Option<&str>, Option<NodeId
 /// What to tell a script that set `family` when no installed or built-in font provides it (#2935):
 /// its text draws in a fallback font, and where to get the font, if the font store has it. `None`
 /// while the installed fonts aren't indexed yet, so an installed family never counts as missing.
-pub fn missing_warning(family: &str) -> Option<String> {
+/// Each of `styles` (the styles its text is set in) the fallback draws in a face of another weight
+/// or slant is named too, with that face (#3447).
+pub fn missing_warning(family: &str, styles: &[String]) -> Option<String> {
     let family = family.trim();
     if family.is_empty() || figcraft_text::has_family(family) || !figcraft_text::installed_fonts_known() {
         return None;
@@ -133,7 +135,16 @@ pub fn missing_warning(family: &str) -> Option<String> {
         ),
         None => "No font source has it: install it on this computer, or check the name".to_string(),
     };
-    Some(format!("{family} isn't installed: its text draws in a fallback font. {next}"))
+    let lost: String = styles
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| {
+            let face = figcraft_text::find_face(family, s)?;
+            (!face.draws_style(s)).then(|| format!(", in {} ({s} not available)", face.style))
+        })
+        .collect();
+    Some(format!("{family} isn't installed: its text draws in a fallback font{lost}. {next}"))
 }
 
 /// A layer's or text style's font bindings, by field.

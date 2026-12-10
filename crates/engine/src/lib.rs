@@ -26,6 +26,7 @@ pub mod guard;
 pub mod icons;
 pub mod keymap;
 pub mod measure;
+pub mod projects;
 pub mod proto_run;
 pub mod restore;
 mod selection;
@@ -47,6 +48,7 @@ pub use boards::board;
 pub use boards::board_grid;
 pub use boards::board_table;
 pub use boards::board_templates;
+pub use boards::timer_music;
 pub use canvas::al_keys;
 pub use canvas::arc_handles;
 pub use canvas::booleans;
@@ -63,6 +65,7 @@ pub use canvas::textpreview;
 pub use canvas::tools;
 pub use canvas::vectoredit;
 pub use content::datafill;
+pub use content::markdown_doc;
 pub use content::synthetic;
 pub use content::synthetic_ds;
 pub use content::templates;
@@ -83,6 +86,7 @@ pub use dev::tailwind;
 pub use dev::uno_export;
 pub use dev::visual_compare;
 pub use extensions::plugin_directory;
+pub(crate) use extensions::plugin_store;
 pub(crate) use extensions::plugin_team;
 pub use extensions::plugins;
 pub use extensions::widgets;
@@ -183,6 +187,8 @@ pub struct Session {
     pub live: live::Lives,
     /// Commands the UI runs without waiting on a server ([`Session::start_background`]).
     pub background: background::Background,
+    /// The home screen's folders and favourites (`projects.*`); files opened or saved join it.
+    pub projects: projects::Projects,
     /// Session restore: the last run's session while it is on offer, online files on their way.
     pub restore: restore::State,
     /// Live agent events (comment changes), shared with the control channel's `events.poll`.
@@ -228,6 +234,8 @@ mod al_grid_tests;
 mod al_keys_tests;
 #[cfg(test)]
 mod al_nesting_tests;
+#[cfg(test)]
+mod animation_style_tests;
 #[cfg(test)]
 mod annotation_categories_tests;
 #[cfg(test)]
@@ -303,6 +311,8 @@ mod board_route_around_tests;
 #[cfg(test)]
 mod board_shape_fit_tests;
 #[cfg(test)]
+mod board_stack_tests;
+#[cfg(test)]
 mod board_sticker_tests;
 #[cfg(test)]
 mod board_table_columns_tests;
@@ -316,6 +326,8 @@ mod board_tables_tests;
 mod board_tape_tests;
 #[cfg(test)]
 mod board_tests;
+#[cfg(test)]
+mod board_timer_music_tests;
 #[cfg(test)]
 mod board_tools_tests;
 #[cfg(test)]
@@ -412,6 +424,8 @@ mod devmode_tail_tests;
 mod doc_list_paths_tests;
 #[cfg(test)]
 mod doc_urls_tests;
+#[cfg(test)]
+mod document_plugin_data_tests;
 #[cfg(test)]
 mod double_click_tests;
 #[cfg(test)]
@@ -573,6 +587,8 @@ mod live_layer_link_tests;
 #[cfg(test)]
 mod live_library_tests;
 #[cfg(test)]
+mod live_opening_page_tests;
+#[cfg(test)]
 mod live_peer_cap_tests;
 #[cfg(test)]
 mod live_share_tests;
@@ -587,6 +603,8 @@ mod lock_behaviour_tests;
 #[cfg(test)]
 mod locked_ratio_layout_tests;
 #[cfg(test)]
+mod markdown_doc_tests;
+#[cfg(test)]
 mod marquee_behaviour_tests;
 #[cfg(test)]
 mod mask_tests;
@@ -598,6 +616,8 @@ mod measure_tests;
 mod menu_gaps_tests;
 #[cfg(test)]
 mod mind_map_handle_tests;
+#[cfg(test)]
+mod motion_svg_tests;
 #[cfg(test)]
 mod move_shortcut_tests;
 #[cfg(test)]
@@ -696,6 +716,8 @@ mod plugin_team_libraries_tests;
 pub(crate) mod plugins_tests;
 #[cfg(test)]
 mod progressive_blur_tests;
+#[cfg(test)]
+mod projects_tests;
 #[cfg(test)]
 mod prop_order_tests;
 #[cfg(test)]
@@ -908,6 +930,8 @@ mod widget_input_tests;
 mod widget_panel_tests;
 #[cfg(test)]
 mod widget_shapes_tests;
+#[cfg(test)]
+mod widget_timer_tests;
 #[cfg(test)]
 mod widgets_tests;
 #[cfg(test)]

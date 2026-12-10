@@ -33,11 +33,13 @@ mod link;
 mod mindmap;
 mod pens;
 mod reshape;
+mod stack;
 mod sticker;
 mod tape;
 mod tools;
 
 pub use code::is_code_text;
+pub(crate) use code::{make_code_block, settle_code};
 pub(crate) use connectors::end_handle_at;
 pub use connectors::{END_HANDLE_PX, selected_connector_ends};
 use connectors::{connector_cmd, reattach};
@@ -104,10 +106,10 @@ pub fn sticky_or_shape_at(doc: &Document, page: NodeId, p: Point, except: Option
 pub use edit::label_of;
 pub(crate) use edit::{copied_items, copy_map, rejoin};
 use edit::{fit_shapes, label_cmd, set_color, set_style};
-pub(crate) use items::add_text;
 pub use items::{CONNECTED_GAP, connected_place};
 pub use items::{STICKY_TEXT_SIZE, edit_text, owner_of_text, text_of};
 use items::{add_connected, ink_cmd, next_sticky, shape_cmd, stamp_cmd, sticky_cmd};
+pub(crate) use items::{add_text, soft_shadow};
 pub use mindmap::{
     MIND_IMAGE_MAX, MIND_MAX_PASTED, MindFold, MindSides, OutlineRow, OutlineStep, mind_child_sides, mind_fold, mind_folded_nodes, mind_has_image,
     mind_image_of, mind_node_target, mind_outline, mind_sibling, mind_sides, outline_drop, outline_step, pasted_topics,
@@ -115,6 +117,8 @@ pub use mindmap::{
 pub(crate) use mindmap::{hidden_by_fold, set_visible, settle_mind_maps};
 pub(crate) use reshape::path_handle_at;
 pub use reshape::{bend_of, selected_connector_handles};
+pub(crate) use stack::settle_stacks;
+pub use stack::{STACK_MAX, STACK_STEP, is_stack, select_stacks, stack_drops, stack_of, stack_stickies};
 
 /// Why a board command refuses on a design file.
 pub const NEEDS_BOARD: &str = "this is for boards: make one with File ▸ New board";
@@ -267,7 +271,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "board.addConnected",
             "Add connected shape",
-            "{id? (a sticky or shape; default the selected or edited one), side?: right|below|left|above (default right), at? ([x, y] on the page: the next one's centre, anywhere, instead of its place on that side; the connector then leaves by `side` and arrives by the side facing it), shape? (sticky or a board.shape kind: what the next one is; default the same kind as this one; a shape after a shape keeps its size), edit? (start typing in it; default false)} → {id, text, connector}  the next one of the same kind, size and colour on that side, joined by a connector",
+            "{id? (a sticky or shape; default the selected or edited one), side?: right|below|left|above (default right), at? ([x, y] on the page: the next one's centre, anywhere, instead of its place on that side; the connector then leaves by `side` and arrives by the side facing it), shape? (sticky or a board.shape kind: what the next one is; default the same kind as this one; a shape after a shape keeps its size), style?: straight|elbow|curved (the connector's, as board.setStyle; default the Connector tool's), edit? (start typing in it; default false)} → {id, text, connector}  the next one of the same kind, size and colour on that side, joined by a connector",
             true,
             add_connected
         ),
@@ -403,6 +407,27 @@ pub fn specs() -> Vec<CommandSpec> {
             "{id? (a link card; default the selection)} → {id, url}  opens the card's page in the browser",
             false,
             link::open_cmd
+        ),
+        spec!(
+            "board.stack",
+            "Stack stickies",
+            "{ids? (stickies and sticky stacks, at least two stickies in all; default the selection)} → {id, count, stickies}  one stack where the first one is: a pile moved as one with a badge counting its stickies, the first one's stack taking the others on top in order (a stack named brings its own, bottom first); stacks left with fewer than two stickies go. Dropping a sticky on another sticky or on a stack does the same",
+            true,
+            stack::stack_cmd
+        ),
+        spec!(
+            "board.stackLayout",
+            "Stack layout",
+            "{id? (a sticky stack, or a sticky in one; default the selection), layout: pile|fan} → {id, layout, count}  pile: each sticky a little below and right of the one under it; fan: side by side in a row, 24 apart, so every note reads; still one stack",
+            true,
+            stack::stack_layout_cmd
+        ),
+        spec!(
+            "board.spreadStack",
+            "Spread stack",
+            "{id? (a sticky stack, or a sticky in one; default the selection), columns? (1 to 500; default about as many as rows)} → {ids, columns}  the stack's stickies laid out loose in a grid from its top-left, 24 apart, bottom one first; the stack goes and its stickies are selected",
+            true,
+            stack::spread_cmd
         ),
         spec!("board.label", "Connector label", "{id (a connector; default the selection), text (empty removes it)} → {id, label}", true, label_cmd),
         spec!(

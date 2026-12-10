@@ -12,6 +12,10 @@ use std::cmp::Ordering;
 /// and scale to the percentages the inspector shows. Rotation is in degrees, positive =
 /// counter-clockwise, the same number the Rotation field shows.
 ///
+/// The text properties ([`AnimProperty::is_text`]) animate a text layer only: font size in px,
+/// line height and letter spacing in their track's unit ([`super::Track::unit`]: px or % of the
+/// font size), the layer's when the track was made, so a key keeps its value when that changes.
+///
 /// Properties order as the inspector lists them ([`AnimProperty::rank`]): a gradient's stops by
 /// index, each stop's position before its colour, then its handles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -29,6 +33,14 @@ pub enum AnimProperty {
     Opacity,
     /// Uniform corner radius in px; sets all four corners.
     CornerRadius,
+    /// Font size of a text layer in px. Chars of other sizes keep their proportion to it.
+    FontSize,
+    /// Line height of a text layer in its track's unit (a track made on an Auto line height is in
+    /// %). Chars set otherwise keep their offset from it.
+    LineHeight,
+    /// Letter spacing of a text layer in its track's unit. Chars set otherwise keep their offset
+    /// from it.
+    LetterSpacing,
     /// Colour of the first solid fill (a node without one cannot animate this).
     FillColor,
     /// Position (0..=1) of stop `i` of the first gradient fill, counting the stops as stored (a
@@ -68,9 +80,9 @@ pub enum ValueKind {
 
 impl AnimProperty {
     /// Every property that doesn't depend on a layer's paints' shape, in inspector order
-    /// (Transform, Layout, Appearance, Fill, Stroke, Effects). A gradient's stop properties depend
-    /// on its stop count, so they are left out: [`AnimProperty::gradient_stops`] lists them.
-    pub const ALL: [AnimProperty; 18] = [
+    /// (Transform, Layout, Appearance, Text, Fill, Stroke, Effects). A gradient's stop properties
+    /// depend on its stop count, so they are left out: [`AnimProperty::gradient_stops`] lists them.
+    pub const ALL: [AnimProperty; 21] = [
         AnimProperty::Position,
         AnimProperty::Scale,
         AnimProperty::Rotation,
@@ -78,6 +90,9 @@ impl AnimProperty {
         AnimProperty::Height,
         AnimProperty::Opacity,
         AnimProperty::CornerRadius,
+        AnimProperty::FontSize,
+        AnimProperty::LineHeight,
+        AnimProperty::LetterSpacing,
         AnimProperty::FillColor,
         AnimProperty::GradientStart,
         AnimProperty::GradientEnd,
@@ -107,19 +122,22 @@ impl AnimProperty {
             AnimProperty::Height => (4, 0),
             AnimProperty::Opacity => (5, 0),
             AnimProperty::CornerRadius => (6, 0),
-            AnimProperty::FillColor => (7, 0),
-            AnimProperty::GradientStopPosition(i) => (8, *i as u16 * 2),
-            AnimProperty::GradientStopColor(i) => (8, *i as u16 * 2 + 1),
-            AnimProperty::GradientStart => (9, 0),
-            AnimProperty::GradientEnd => (10, 0),
-            AnimProperty::GradientWidth => (11, 0),
-            AnimProperty::StrokeColor => (12, 0),
-            AnimProperty::StrokeWeight => (13, 0),
-            AnimProperty::ShadowX => (14, 0),
-            AnimProperty::ShadowY => (15, 0),
-            AnimProperty::ShadowBlur => (16, 0),
-            AnimProperty::ShadowColor => (17, 0),
-            AnimProperty::BlurRadius => (18, 0),
+            AnimProperty::FontSize => (7, 0),
+            AnimProperty::LineHeight => (8, 0),
+            AnimProperty::LetterSpacing => (9, 0),
+            AnimProperty::FillColor => (10, 0),
+            AnimProperty::GradientStopPosition(i) => (11, *i as u16 * 2),
+            AnimProperty::GradientStopColor(i) => (11, *i as u16 * 2 + 1),
+            AnimProperty::GradientStart => (12, 0),
+            AnimProperty::GradientEnd => (13, 0),
+            AnimProperty::GradientWidth => (14, 0),
+            AnimProperty::StrokeColor => (15, 0),
+            AnimProperty::StrokeWeight => (16, 0),
+            AnimProperty::ShadowX => (17, 0),
+            AnimProperty::ShadowY => (18, 0),
+            AnimProperty::ShadowBlur => (19, 0),
+            AnimProperty::ShadowColor => (20, 0),
+            AnimProperty::BlurRadius => (21, 0),
         }
     }
 
@@ -162,6 +180,9 @@ impl AnimProperty {
             AnimProperty::Height => "Height",
             AnimProperty::Opacity => "Opacity",
             AnimProperty::CornerRadius => "Corner radius",
+            AnimProperty::FontSize => "Font size",
+            AnimProperty::LineHeight => "Line height",
+            AnimProperty::LetterSpacing => "Letter spacing",
             AnimProperty::FillColor => "Fill",
             AnimProperty::GradientStopPosition(i) => return Cow::Owned(format!("Stop {} position", *i as u16 + 1)),
             AnimProperty::GradientStopColor(i) => return Cow::Owned(format!("Stop {} color", *i as u16 + 1)),
@@ -176,6 +197,16 @@ impl AnimProperty {
             AnimProperty::ShadowColor => "Shadow color",
             AnimProperty::BlurRadius => "Layer blur",
         })
+    }
+
+    /// Whether this is a text property, which only a text layer can animate.
+    pub fn is_text(&self) -> bool {
+        matches!(self, AnimProperty::FontSize | AnimProperty::LetterSpacing | AnimProperty::LineHeight)
+    }
+
+    /// The group the timeline lists this property's row under, `None` for the ungrouped rows.
+    pub fn group(&self) -> Option<&'static str> {
+        self.is_text().then_some("Text")
     }
 
     pub fn kind(&self) -> ValueKind {
@@ -203,9 +234,11 @@ impl AnimProperty {
         }
     }
 
-    /// Unit suffix of the displayed value ("px", "%", "°"; empty for colours).
+    /// Unit suffix of the displayed value ("px", "%", "°"; empty for colours, and for line height
+    /// and letter spacing, whose unit is their track's: [`super::text_unit`]).
     pub fn unit(&self) -> &'static str {
         match self {
+            AnimProperty::LineHeight | AnimProperty::LetterSpacing => "",
             AnimProperty::Opacity
             | AnimProperty::Scale
             | AnimProperty::GradientStopPosition(_)
@@ -370,6 +403,17 @@ mod tests {
         assert_eq!(AnimProperty::Opacity.display_factor(), 100.0);
         assert_eq!(AnimProperty::Rotation.unit(), "°");
         assert_eq!(AnimProperty::Scale.neutral(), AnimValue::Vec2(Vec2::new(1.0, 1.0)));
+    }
+
+    #[test]
+    fn text_properties_group_under_text_in_inspector_order() {
+        let text: Vec<AnimProperty> = AnimProperty::ALL.into_iter().filter(AnimProperty::is_text).collect();
+        // The Typography fields' order: size, line height, letter spacing.
+        assert_eq!(text, [AnimProperty::FontSize, AnimProperty::LineHeight, AnimProperty::LetterSpacing]);
+        assert!(text.iter().all(|p| p.group() == Some("Text") && p.kind() == super::ValueKind::Scalar));
+        assert!(AnimProperty::CornerRadius < AnimProperty::FontSize && AnimProperty::LetterSpacing < AnimProperty::FillColor);
+        assert_eq!(AnimProperty::Opacity.group(), None);
+        assert_eq!(serde_json::to_string(&AnimProperty::LineHeight).unwrap(), r#""LineHeight""#);
     }
 
     #[test]

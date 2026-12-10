@@ -86,6 +86,13 @@ Someone else types it under **Share ▸ Join with a code** (or on the home scree
 `collab.join {code}`) with the same server in their Preferences, and is in the file. The popover
 switches between the code that lets people edit and the one that only lets them view.
 
+Before **Start sharing**, **Links and codes stop working after** picks how long they open: never
+(the default), a day, a week or 30 days (`collab.share {expires}` takes any time, in seconds since
+1970). The popover then says the date. After it, joining with the code or a link refuses with
+"this link expired on …", as a revoked link refuses; the file and its owner's own links are
+unaffected, and **Stop sharing** then **Start sharing** gives new codes with a new choice. People
+already in the file when the time passes stay until they leave or their connection drops.
+
 The file is its owner's: the app keeps the file's first links and its owner token for itself and
 makes two more links ("Shared (edit)", "Shared (view)" in `figcraft-server links list`) for
 everyone else, with their codes. **Stop sharing** revokes those two: their codes and links stop
@@ -183,7 +190,8 @@ shared from it now for everyone who reaches it: set `team_files = "edit"` (or `"
 someone in, so keep it off on a server open to anyone.
 
 - **What is listed.** A file is on the list while a link of its own has a join code: **Share ▸
-  Start sharing** puts it there (the app makes such links), **Stop sharing** takes it off. Files
+  Start sharing** puts it there (the app makes such links), **Stop sharing** takes it off, and so
+  does the time those links expire (its team link stops opening then too). Files
   only published, or shared with links that have no code, aren't listed. The list names each file,
   when it last changed and how many people are in it, most recently changed first (at most 500).
 - **In the app.** Home ▸ Online asks the server in **Preferences ▸ Server for online sharing** for
@@ -238,6 +246,39 @@ page opens on **Home ▸ Online**, and every file made or opened there goes to t
   file it keeps. Apps of any version publish there.
 - **Turning it off** stops publishing without the key at once; files already published that way
   stay on the list while `team_files` is on.
+
+## Embedding a file in another page
+
+A file shared online can be shown inside another site (a documentation tool, a wiki, a blog
+post) read-only and live: whoever made the change, the page shows it at once. In the Share
+popover, while the file is shared, **Copy embed code** opens to **Whole file** (the file, on the
+page it opens on), **Selected frame** (the one layer selected, zoomed to) and **Prototype** (played from
+where Present starts), and copies an `<iframe>` to paste into the other page. Scripts and agents
+get the same code from `collab.embedCode {target: "file" | "frame" | "prototype", id?}`
+([`mcp.md`](mcp.md#live-sessions)).
+
+- **What it needs.** The server's operator sets `web_url` to where the server's browser build is
+  served (see [Deploy on a Linux server](#deploy-on-a-linux-server)); without it, or on a server
+  older than embed codes, the app says so and copies nothing.
+- **What it shows.** The iframe opens `<web_url>embed#join=<the file's view link, escaped>` (with
+  `#play&join=…` for the prototype). The browser build there joins with the link at once and
+  shows the canvas with no tabs, toolbar or panels (they can't be brought back), or the presenter
+  for a prototype. A frame's embed opens zoomed to that frame, with nothing selected. Pan and
+  zoom work; the canvas has no context menu, shortcuts or menus, and nothing changes the file.
+  `/app/embed` is never the editor: without a view link it only says that the address names no
+  file. The link rides in the address's fragment, which the browser never sends to the web host
+  or the framing page's server.
+- **Only view links.** An embed that is opened with a link that could edit or comment leaves the
+  file at once and says why, so a page that frames it never gets a way to change the file.
+- **Who can frame what.** The site's headers let other sites frame `/app/embed` only. Every other
+  page, the editor opened with an edit link included, may be framed by the site's own pages and
+  no others (`Content-Security-Policy: frame-ancestors 'self'`, `X-Frame-Options: SAMEORIGIN`).
+  The Caddy example in `packaging/server/Caddyfile` sets both and serves the editor at
+  `/app/embed`; behind another web server, do the same.
+- **Stopping.** Stop sharing revokes the view link, and every embed of the file stops with it
+  (a playing prototype ends too, and it says why). Sharing again makes a new view link: copy the embed code again.
+- **Who is shown.** Each open embed is in the file as a viewer, under the name its browser has in
+  Preferences, as anyone who joins with the view link is.
 
 ## Joining
 
@@ -363,6 +404,16 @@ port as everything else; no other service is involved.
   `figcraft-server plugins remove ID [--version V]` takes a version, or the whole plugin, down (it
   works on a running server too). Installed copies keep working; users can't tell the server to
   remove anything without the key.
+- **Ratings.** Anyone who installed a plugin can rate it 1–5 stars; listings carry each plugin's
+  average and count. There are no accounts: the app rates as a random id it keeps, the server keeps
+  one rating per id (a later one replaces it) and stores only the id's SHA-256, in
+  `plugins/ratings.json`, at most 50,000 ratings in all. Ratings count in the per-address budget of
+  requests that change the server's files. A rating outside 1–5 or for a plugin the directory
+  doesn't hold is refused. `figcraft-server plugins` shows each plugin's average and count, and
+  `figcraft-server plugins clear-ratings ID` forgets a plugin's ratings (moderation; it works on a
+  running server too). Unpublishing a plugin's last version forgets its ratings as well. Since
+  anyone who reaches the server can make up new ids, ratings show what people say, not a vote
+  that can't be stuffed: put the server behind your network if that matters.
 - **Turning it off**: `max_plugins = 0`.
 
 ## Managing files and links
@@ -375,11 +426,12 @@ port as everything else; no other service is involved.
 | `figcraft-server files [list] [--sort size\|age\|idle]` | The files: id, name, people in it now, size, created, days unused, expiry, reports, and who published it (`key`, or the address of a file published without it); biggest, oldest or longest unused first |
 | `figcraft-server files add PATH [--name TEXT]` | Publish a `.figcraft` file as the operator (named after the file unless `--name` is given) and print its id with a new edit and view link: no key travels and no app is needed, so a script on the server's machine can put designs into its own server |
 | `figcraft-server files remove FILE` | Remove a file and its links for good (whoever is in it is disconnected) |
-| `figcraft-server links list FILE` | A file's links: id, access, created, label |
-| `figcraft-server links create FILE --access edit\|comment\|view [--label TEXT]` | A new link, printed once |
+| `figcraft-server links list FILE` | A file's links: id, access, created, expiry (`never` when it has none), label |
+| `figcraft-server links create FILE --access edit\|comment\|view [--label TEXT] [--expires DAY\|TIME]` | A new link, printed once; with `--expires` it stops opening after that day (`2027-01-31`, UTC) or at that time (`2027-01-31T18:00:00Z`), and joining with it then says it expired |
 | `figcraft-server links revoke FILE LINK` | Revoke a link: it no longer joins, and whoever joined with it is disconnected |
-| `figcraft-server plugins [list]` | The plugin directory: every plugin, its versions, author, access, size and SHA-256 |
+| `figcraft-server plugins [list]` | The plugin directory: every plugin, its versions, author, access, size, rating (average and count) and SHA-256 |
 | `figcraft-server plugins remove ID [--version V]` | Unpublish a version of a plugin, or every version |
+| `figcraft-server plugins clear-ratings ID` | Forget every rating of a plugin |
 | `figcraft-server reports` | What people in files reported to you: when, which file, the link and address they came with, why |
 | `figcraft-server block-ip IP` | Refuse an address (an IPv6 address: its /64) and drop its connections; kept in `blocked.json` |
 | `figcraft-server unblock-ip IP` / `blocked` | Accept it again / list the blocked addresses |
@@ -425,7 +477,7 @@ are errors):
 | `messages_per_second` | 200 | Open: messages an address may send a second (a burst of four seconds' worth) |
 | `team_files` | (none) | The [team list](#the-team-list): everyone who reaches the server sees the files shared from it now and opens them with this access, `edit`, `comment` or `view` |
 | `team_publish` | false | Everyone who reaches the server publishes without the key, straight to the team list, and those files never expire ([a workspace for the team](#a-workspace-for-the-team)); needs `team_files = "edit"`, refused with `open_publish` |
-| `web_url` | (none) | Where your browser build is served (`https://figcraft.example.com/app/`): the team list's browser links point there |
+| `web_url` | (none) | Where your browser build is served (`https://figcraft.example.com/app/`): the team list's browser links and [embed codes](#embedding-a-file-in-another-page) point there |
 
 Each key can also come from the environment, as `FIGCRAFT_SERVER_` and the key in capitals
 (`public_url` is `FIGCRAFT_SERVER_PUBLIC_URL`, `max_file_mb` is `FIGCRAFT_SERVER_MAX_FILE_MB`):
@@ -457,6 +509,7 @@ behaves as before (blocked addresses, report rates and the limits on
 <data>/files/<id>/actions.json its components' insertions and detachments week by week
 <data>/plugins/index.json      the plugin directory: every version kept (manifest fields, size, SHA-256)
 <data>/plugins/<sha256>.bin    a plugin bundle, named by the SHA-256 of its bytes
+<data>/plugins/ratings.json    plugin ratings: by plugin, the stars of each rater (by its id's SHA-256)
 <data>/blocked.json            the addresses the operator blocked
 <data>/reports.json            the last 1,000 reports people sent about files
 ```
@@ -488,7 +541,7 @@ file is used, and when the server stops).
 - An index entry whose bundle is missing or the wrong size is left out at startup and reported;
   bundles are deleted only when their last version is unpublished. A `plugins/index.json` that
   can't be read lists nothing and refuses publishing (nothing is written over it) until it is
-  restored or removed.
+  restored or removed; a `plugins/ratings.json` that can't be read refuses ratings the same way.
 
 ## Backups
 
@@ -600,7 +653,7 @@ What someone can do, by what they hold (the server is reached through TLS at the
 
 | Who | Can | Cannot |
 |---|---|---|
-| Anyone who reaches the server, with nothing | Ask about its hosting (open, operator, terms, limits); on an open server publish files within the limits per address and for everyone; list and download the plugin directory; ask `/healthz`; try join codes, within the limits on wrong ones | Join, read or list any file; see links, reports or blocked addresses; use or learn the server key or anyone's token (none are ever sent back; a presented secret is hashed with SHA-256 and the two digests, always the same length, are compared without stopping at the first difference; hashing and the rest of the request still take time that depends on what was sent); publish plugins; spoof their address through `X-Forwarded-For` (believed only from `trusted_proxy`); get past a block |
+| Anyone who reaches the server, with nothing | Ask about its hosting (open, operator, terms, limits); on an open server publish files within the limits per address and for everyone; list and download the plugin directory and rate its plugins (within the budget of changes per address); ask `/healthz`; try join codes, within the limits on wrong ones | Join, read or list any file; see links, reports or blocked addresses; use or learn the server key or anyone's token (none are ever sent back; a presented secret is hashed with SHA-256 and the two digests, always the same length, are compared without stopping at the first difference; hashing and the rest of the request still take time that depends on what was sent); publish plugins; spoof their address through `X-Forwarded-For` (believed only from `trusted_proxy`); get past a block |
 | Someone with a **join code** | Exactly what its link gives (a view code: the view link's row; a comment code: the comment link's; an edit code: the edit link's), until the code or its link is gone | Get a code for any other link; learn anything from a wrong code but that it is wrong |
 | Someone with a file's **view link** | See that file and everyone's changes and presence in it; read its team library and usage; report it | Change it (the server refuses a viewer's edits); reach any other file; manage links |
 | Someone with a file's **comment link** | What a view link gives, and add, reply to, react to, resolve, move and remove that file's comment threads (anyone's: comments are signed with the name in Preferences, there are no accounts) | Change anything else in it (the server refuses a batch that touches more than comment threads); reach any other file; manage links |
@@ -645,7 +698,7 @@ are larger.
 | Bytes being read | Messages not yet whole: the largest message and 1 MiB per block, 192 MiB for everyone; past everyone's budget the readers holding the most are cut off until it fits (their bytes count as free at once), and a reader is refused only when it is the biggest |
 | Bytes waiting for the server | 128 MiB of read messages not handled yet: past it a connection is dropped as busy |
 | Connections | `max_connections` (512) in all (*always*); `max_connections_per_ip` (32) per address, ×2 per IPv6 /56 (at most a sixteenth of all), ×4 per /48 (at most an eighth of all), joins included, so no block can take every connection; one-shot requests (asking about hosting, libraries, browsing plugins) can't take the last eighth, which stays for people joining files, and are dropped after 20 idle seconds |
-| Rates | Per address and block: `connects_per_minute`, `publishes_per_hour` (and 32 addresses' worth for everyone), `messages_per_second` (cursors, selections, cursor chat and pings have their own budget beside it, twice that, so an office moving its cursors together doesn't trip it); reports, ten an hour (*always*); requests that change files (join codes, links, renames, removals, blocks, publishing with the key), sixty a minute, with the server key or an owner token too ("too many changes to this server's files from your address…"; listing and looking aren't counted) (*always*); downloads of libraries and plugins, 1 MiB a second with bursts of 16 MiB per address (*always*; a larger one is served once the address's budget is full, which it then pays back at that rate before its next download), checked before anything is read, within 32 MiB a second (512 MiB at once) for libraries and for plugins, everyone together |
+| Rates | Per address and block: `connects_per_minute`, `publishes_per_hour` (and 32 addresses' worth for everyone), `messages_per_second` (cursors, selections, cursor chat and pings have their own budget beside it, twice that, so an office moving its cursors together doesn't trip it); reports, ten an hour (*always*); requests that change files (join codes, links, renames, removals, blocks, publishing with the key, plugin ratings), sixty a minute, with the server key or an owner token too ("too many changes to this server's files from your address…"; listing and looking aren't counted) (*always*); downloads of libraries and plugins, 1 MiB a second with bursts of 16 MiB per address (*always*; a larger one is served once the address's budget is full, which it then pays back at that rate before its next download), checked before anything is read, within 32 MiB a second (512 MiB at once) for libraries and for plugins, everyone together |
 | Team libraries | Only files published with the key hold one on a public server; an archive is at most `max_file_mb` and everything it unpacks to counts against the same cap (*always*), so a zip bomb is refused before it expands |
 | Usage reports | Kept in memory, written at most once a minute per library and when the server stops; at most 1,000 components per file and 200 files per library (*always*) |
 | Disk writes | A batch is confirmed only once it is on disk; when its log can't be written, nobody hears it was accepted: the file closes, everyone in it reconnects and their apps send again what wasn't confirmed. Below 1 GiB (or two of the largest files) free, changes and new files are refused with "the server's disk is nearly full" instead (*always*, where the free space can be told: Unix). The server keeps the last 200 problems for the operator |
@@ -861,6 +914,9 @@ The editor opens at `https://figcraft.example.com/app/`; the hostname root remai
 browser's `figcraft-server` meta tag as described in the
 [web-hosting guide](../packaging/web/README.md#live-sessions), using the server address without a
 publishing key. That guide also covers browser requirements, fonts and static-file delivery.
+Set `web_url = "https://figcraft.example.com/app/"` for browser links and
+[embed codes](#embedding-a-file-in-another-page); the block lets other sites frame only
+`/app/embed`.
 
 **In Docker instead of systemd.** [`packaging/server/Dockerfile`](../packaging/server/Dockerfile)
 builds a small image (the binary on a distroless base, no shell) that runs as an unprivileged

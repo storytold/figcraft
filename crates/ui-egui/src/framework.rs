@@ -10,7 +10,7 @@
 //! events and FigCraft's Alt+digit panel keys in egui's input for its shortcuts while nothing has the keyboard; the
 //! focused canvas keeps Tab and Escape too.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use craft_host::target::ShellInfo;
 use craft_host::{AppInfo, Host};
@@ -24,7 +24,7 @@ use craft_ui::runtime::keys::{Intent, with_window_intents};
 use craft_ui::runtime::overlay::{self, OpenFilter};
 use craft_ui::shell::embed;
 use craft_window::system::WindowSystem;
-use figcraft_engine::keymap::{KEYS, Platform};
+use figcraft_engine::keymap::{self, Binding, Platform};
 
 use crate::FigApp;
 
@@ -105,21 +105,43 @@ fn base_root() -> RootEnv {
     ROOT.get_or_init(RootEnv::new).clone()
 }
 
-/// The Alt+digit chords FigCraft's keymap binds (the panel keys, Alt+1 Layers and the rest). On Windows and Linux
-/// the runtime's Alt+numpad code entry takes every Alt+digit a canvas does not claim.
-fn alt_digit_claims() -> &'static [Chord] {
-    static CLAIMS: OnceLock<Vec<Chord>> = OnceLock::new();
-    CLAIMS.get_or_init(|| {
-        let mut claims: Vec<Chord> = KEYS
-            .iter()
-            .flat_map(|binding| binding.keys(Platform::Mac).iter().chain(binding.keys(Platform::Other)))
-            .filter_map(|spec| Chord::parse(spec).ok())
-            .filter(|chord| chord.mods == Mods::ALT && chord.key.is_digit())
-            .collect();
-        claims.sort();
-        claims.dedup();
-        claims
-    })
+/// The Alt+digit chords the keymap in force binds: the default panel keys (Alt+1 Layers and the rest) the user left
+/// alone and any they gave a command themselves. On Windows and Linux the runtime's Alt+numpad code entry takes every
+/// Alt+digit a canvas does not claim. Worked out again only when the user's keys change: their bindings are interned
+/// by the keymap, so the same list of pointers means the same keys.
+pub(crate) fn alt_digit_claims() -> &'static [Chord] {
+    static LAST: Mutex<Option<(Vec<&'static Binding>, &'static [Chord])>> = Mutex::new(None);
+    let custom = keymap::custom();
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((seen, claims)) = last.as_ref()
+        && seen.iter().map(|b| std::ptr::from_ref(*b)).eq(custom.iter().map(|b| std::ptr::from_ref(*b)))
+    {
+        return claims;
+    }
+    let mut claims: Vec<Chord> = keymap::active()
+        .flat_map(|binding| binding.keys(Platform::Mac).iter().chain(binding.keys(Platform::Other)))
+        .filter_map(|spec| Chord::parse(spec).ok())
+        .filter(|chord| chord.mods == Mods::ALT && chord.key.is_digit())
+        .collect();
+    claims.sort();
+    claims.dedup();
+    let claims = intern_claims(claims);
+    *last = Some((custom, claims));
+    claims
+}
+
+/// One allocation per distinct set of claims, as the runtime keeps a canvas's claims as a `'static` slice.
+// shortcut: each distinct set stays allocated for the process's life (a few bytes, at most one per set of Alt+digit
+// keys the user tries); move to owned claims if the runtime ever takes them.
+fn intern_claims(claims: Vec<Chord>) -> &'static [Chord] {
+    static MADE: Mutex<Vec<&'static [Chord]>> = Mutex::new(Vec::new());
+    let mut made = MADE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(found) = made.iter().find(|m| **m == claims.as_slice()) {
+        return found;
+    }
+    let leaked: &'static [Chord] = Box::leak(claims.into_boxed_slice());
+    made.push(leaked);
+    leaked
 }
 
 impl FigApp {
@@ -157,6 +179,14 @@ pub(crate) fn host_canvas(ctx: &egui::Context, id: egui::Id, keeps_tab: bool) {
     let keys = KeyUse::CANVAS.with_edits(EditSet::ALL).with_claims(alt_digit_claims());
     let keys = if keeps_tab { keys.with_keep(KeepKeys::Tab) } else { keys };
     craft_ui::runtime::focus::host_canvas(ctx, id, keys);
+}
+
+/// Declares the Keyboard shortcuts panel's row `id`, recording in this pass, as a shortcut recorder: every Alt+digit is
+/// a key to record, not the start of an Alt+numpad code.
+pub(crate) fn host_recorder(ctx: &egui::Context, id: egui::Id) {
+    static ALT_DIGITS: OnceLock<Vec<Chord>> = OnceLock::new();
+    let claims = ALT_DIGITS.get_or_init(|| (0..10).filter_map(|digit| Chord::parse(&format!("Alt+{digit}")).ok()).collect());
+    craft_ui::runtime::focus::host_canvas(ctx, id, KeyUse::RECORDER.with_claims(claims));
 }
 
 /// Puts the window's Escape (an Escape while none of FigCraft's widgets and no framework component has the keyboard,

@@ -578,6 +578,7 @@ fn style_rows(ui: &mut Ui, w: f32, src: &Source, list: &[StyleRow], act: &mut Op
             StyleKind::Text { .. } => Some(Icon::Text),
             StyleKind::Effect { .. } => Some(Icon::Effects),
             StyleKind::Grid { .. } => Some(Icon::Grid),
+            StyleKind::Animation { .. } => Some(Icon::Play),
         };
         if let Some(i) = icon {
             icons::paint(ui.painter(), icon_rect, i, t.icon_secondary);

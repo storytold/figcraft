@@ -27,6 +27,9 @@ struct GroupCheckpoint {
     ui_requests: usize,
     document_selection_revision: u64,
     last_command: Option<(String, Value)>,
+    /// Widget timers pending at the start: a failed group brings back the ones it fired or
+    /// cancelled and drops the ones it asked for (an undo of the user's never does).
+    widget_timers: Vec<crate::widgets::PendingTimer>,
     /// Closed tabs the group reopened (or closed) come back off (or on) the list on failure.
     closed_tabs: Vec<String>,
     /// The way back to an instance: a failed group, its selection and page undone, keeps it.
@@ -392,6 +395,7 @@ impl Session {
             ui_requests: self.ui_requests.len(),
             document_selection_revision: self.document_selection_revision,
             last_command: self.last_command.clone(),
+            widget_timers: self.plugins.timers.clone(),
             closed_tabs: self.closed_tabs.clone(),
             return_point: self.return_point.clone(),
         };
@@ -443,5 +447,6 @@ impl Session {
         if restore_last_command {
             self.last_command = before.last_command;
         }
+        crate::widgets::restore_timers(self, before.widget_timers);
     }
 }

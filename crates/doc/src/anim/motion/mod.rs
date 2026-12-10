@@ -14,17 +14,18 @@ pub mod eval;
 mod track;
 mod value;
 
-pub use clip::{Clip, ClipDirection, ClipKind, ClipMode, ClipRepeat};
+pub use clip::{Clip, ClipDirection, ClipKind, ClipMode, ClipRepeat, ClipStyle};
 pub use easing::{
     DEFAULT_ELASTICITY, ELASTICITY_RANGE, Ease, EaseFamily, SPRING_SETTLE_EPS, SPRING_SETTLE_K, SpringAlgorithm, cubic_bezier,
     spring_angular_frequency, spring_at, spring_damping_ratio, spring_overshoot, spring_settle_secs, spring_step, spring_stiffness_damping,
     spring_unit_response, unit_mass,
 };
 pub use eval::{
-    EvaluatedNode, MotionFrame, animated_nodes, base_position, base_rotation_deg, base_value, evaluate, evaluate_frame, evaluate_node,
-    first_drop_shadow, first_gradient, first_layer_blur, keyframed_value_at, value_at,
+    EvaluatedNode, MotionFrame, NoMeasure, TextMeasure, animated_nodes, base_position, base_rotation_deg, base_value, evaluate, evaluate_frame,
+    evaluate_measured, evaluate_node, first_drop_shadow, first_gradient, first_layer_blur, keyframed_value_at, refusal, text_base_value, text_unit,
+    value_at,
 };
-pub use track::{Keyframe, NodeMotion, Track};
+pub use track::{Keyframe, NodeMotion, TextUnit, Track};
 pub use value::{AnimProperty, AnimValue, ValueKind, lerp_color, lerp_f64, lerp_vec2};
 
 use serde::{Deserialize, Serialize};
@@ -185,6 +186,24 @@ mod tests {
         let back: Document = serde_json::from_str(&json).unwrap();
         assert_eq!(back.node(id).unwrap().motion, d.node(id).unwrap().motion);
         assert_eq!(back.timelines.get(&page), d.timelines.get(&page));
+        assert_eq!(serde_json::to_string(&back).unwrap(), json, "stable on a second pass");
+    }
+
+    #[test]
+    fn document_roundtrip_keeps_text_tracks() {
+        let mut d = Document::new("anim");
+        let page = d.first_page().unwrap();
+        let id = d.create(page, NodeKind::Text(crate::TextData::new("Hi").into()), "Title", 0.0, 0.0, 40.0, 20.0).unwrap();
+        let m = &mut d.node_mut(id).unwrap().motion;
+        for (prop, to) in [(AnimProperty::FontSize, 48.0), (AnimProperty::LetterSpacing, 5.0), (AnimProperty::LineHeight, 140.0)] {
+            m.ensure_track(prop).set_key(0, AnimValue::Scalar(1.0), Some(Ease::bezier(0.42, 0.0, 0.58, 1.0)));
+            m.ensure_track(prop).set_key(800, AnimValue::Scalar(to), None);
+        }
+        let json = serde_json::to_string(&d).unwrap();
+        assert!(json.contains("\"FontSize\"") && json.contains("\"LetterSpacing\"") && json.contains("\"LineHeight\""), "{json}");
+        let back: Document = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.node(id).unwrap().motion, d.node(id).unwrap().motion);
+        assert_eq!(back.node(id).unwrap().motion.tracks.len(), 3);
         assert_eq!(serde_json::to_string(&back).unwrap(), json, "stable on a second pass");
     }
 
