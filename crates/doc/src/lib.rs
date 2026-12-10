@@ -530,106 +530,27 @@ impl Document {
     /// Whether everything of the file but its nodes, page order, id counter and image store
     /// (styles, variables, comments, settings…) is the same in `other`.
     pub fn same_file_data(&self, other: &Document) -> bool {
-        let Document {
-            name,
-            kind,
-            pages: _,
-            nodes: _,
-            dirty: _,
-            next_id: _,
-            styles,
-            variables,
-            images: _,
-            current_page,
-            document_colors,
-            comments,
-            libraries,
-            published,
-            color_profile,
-            image_presets,
-            design_review,
-            annotation_categories,
-            dev_snapshots,
-            timer,
-            vote,
-            votes,
-            vote_history,
-            timelines,
-            fonts,
-        } = self;
-        *name == other.name
-            && *kind == other.kind
-            && *styles == other.styles
-            && *variables == other.variables
-            && *current_page == other.current_page
-            && *document_colors == other.document_colors
-            && *comments == other.comments
-            && (Arc::ptr_eq(libraries, &other.libraries) || *libraries == other.libraries)
-            && *published == other.published
-            && *color_profile == other.color_profile
-            && *image_presets == other.image_presets
-            && *design_review == other.design_review
-            && *annotation_categories == other.annotation_categories
-            && *dev_snapshots == other.dev_snapshots
-            && *timer == other.timer
-            && *vote == other.vote
-            && *votes == other.votes
-            && *vote_history == other.vote_history
-            && *timelines == other.timelines
-            && *fonts == other.fonts
+        self.file_data() == other.file_data()
     }
 
     /// Take everything of the file but its nodes, page order, id counter and image store from
-    /// `src` (see
-    /// [`same_file_data`](Self::same_file_data)).
+    /// `src` (see [`same_file_data`](Self::same_file_data)).
     pub fn take_file_data_from(&mut self, src: &Document) {
-        let Document {
-            name,
-            kind,
-            pages: _,
-            nodes: _,
-            dirty: _,
-            next_id: _,
-            styles,
-            variables,
-            images: _,
-            current_page,
-            document_colors,
-            comments,
-            libraries,
-            published,
-            color_profile,
-            image_presets,
-            design_review,
-            annotation_categories,
-            dev_snapshots,
-            timer,
-            vote,
-            votes,
-            vote_history,
-            timelines,
-            fonts,
-        } = src;
-        self.name.clone_from(name);
-        self.kind = kind.clone();
-        self.styles.clone_from(styles);
-        self.variables.clone_from(variables);
-        self.current_page = *current_page;
-        self.document_colors.clone_from(document_colors);
-        self.comments.clone_from(comments);
-        self.libraries = libraries.clone();
-        self.published.clone_from(published);
-        self.color_profile = color_profile.clone();
-        self.image_presets.clone_from(image_presets);
-        self.design_review.clone_from(design_review);
-        self.annotation_categories.clone_from(annotation_categories);
-        self.dev_snapshots.clone_from(dev_snapshots);
-        self.timer.clone_from(timer);
-        self.vote.clone_from(vote);
-        self.votes.clone_from(votes);
-        self.vote_history.clone_from(vote_history);
-        self.timelines.clone_from(timelines);
-        self.fonts.clone_from(fonts);
+        *self = Document {
+            pages: std::mem::take(&mut self.pages),
+            nodes: std::mem::take(&mut self.nodes),
+            dirty: std::mem::take(&mut self.dirty),
+            next_id: self.next_id,
+            images: std::mem::take(&mut self.images),
+            ..src.file_data()
+        };
+    }
+
+    /// The file without its nodes, page order and image store: what
+    /// [`same_file_data`](Self::same_file_data) compares. The node map and images are shared, so
+    /// the copy is cheap, and a field added to the file is part of it without listing it here.
+    fn file_data(&self) -> Document {
+        Document { pages: Vec::new(), nodes: imbl::OrdMap::new(), dirty: Dirty::default(), images: BTreeMap::new(), ..self.clone() }
     }
 
     /// Every node id (pages included), ascending.
