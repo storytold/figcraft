@@ -58,6 +58,8 @@ mod picture_tests;
 
 #[cfg(test)]
 use chrome::choose_device;
+#[cfg(test)]
+pub(crate) use chrome::{COMMENTS_W, side_layout};
 pub use chrome::{Pane, PresentTab, PresentWindow, open_window, pane_id, show, show_pane, show_window};
 #[cfg(test)]
 pub(crate) use chrome::{own_title_bar, pane_captions, pane_title_bar, pane_window};
@@ -66,6 +68,7 @@ use figcraft_doc::proto::name_path;
 pub use layout::Place;
 #[cfg(test)]
 use layout::{FULL, layout};
+pub use navigate::flow_frames;
 #[cfg(test)]
 use navigate::next_delay;
 pub use scroll::{apply_scroll, fit_viewport, fling_axis, page_settings, raise_fixed, rubber_band, scroll_range, scroll_range_in, viewport};
@@ -257,7 +260,8 @@ pub struct PresentView {
     pub scale: PresentScale,
     /// Draw the device's body around its screen.
     pub device_frame: bool,
-    /// Show the comments on the presented frame (Shift+C).
+    /// The comment mode (C, Shift+C): pins on the presented frame, a click there places a comment,
+    /// and the comments sidebar lists the threads on the flow's screens.
     pub comments: bool,
     /// A click where nothing reacts flashes the hotspots (the layers with interactions).
     pub hotspot_hints: bool,
