@@ -26,6 +26,7 @@ pub mod ids;
 mod image_data;
 pub mod library;
 pub mod node;
+pub mod plugin_store;
 pub mod props;
 pub mod proto;
 mod section_tone;
@@ -57,6 +58,7 @@ pub use handoff::*;
 pub use image_data::{ImageData, ImageLoader};
 pub use library::*;
 pub use node::*;
+pub use plugin_store::PluginStore;
 pub use props::*;
 pub use section_tone::{SECTION_COLORS, section_dark_tone};
 pub use shared::Shared;
@@ -312,6 +314,9 @@ pub struct Document {
     /// [`font_record`]); written when the file is saved, by family and style.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fonts: Vec<FontRecord>,
+    /// Data plugins keep on the document, by plugin id (see [`plugin_store`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugin_data: PluginStore,
 }
 
 impl Default for Document {
@@ -358,6 +363,7 @@ impl Document {
             vote_history: Vec::new(),
             timelines: BTreeMap::new(),
             fonts: Vec::new(),
+            plugin_data: PluginStore::new(),
         }
     }
 
