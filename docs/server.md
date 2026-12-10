@@ -391,11 +391,11 @@ and a team file can be **archived**.
 
 - **Private.** Only its member sees a private file on the team list and opens it, and its team
   library, with their key. To every other member, admins included, it is as if it weren't on the
-  list: it isn't listed, their key is refused in the words a file off the list gets ("this file
-  isn't on the team list now (it may have been removed, or its sharing stopped)"), and moving,
-  renaming, archiving or removing it is answered "that file isn't one of the team's files", so
-  nobody learns it is there. People who joined with one of the file's own share links still open
-  it: they hold a link. The server key sees and opens every file.
+  list: it isn't listed, their key is refused in the words a file off the list or no longer on the
+  server gets ("this file isn't on the team list now (it may have been removed, or its sharing
+  stopped)"), and moving, renaming, archiving or removing it is answered "that file isn't one of the
+  team's files", so nobody learns it is there. People who joined with one of the file's own share
+  links still open it: they hold a link. The server key sees and opens every file.
 - **Who makes a file private.** A member who may edit makes a file they published private to
   themself (`meta.json` keeps who published it), and no other: a file someone else put in the team
   is refused ("only the member who published that file, or a team admin, may make it private").

@@ -136,6 +136,31 @@ fn a_private_file_is_listed_and_opened_only_by_its_member() {
     assert!(matches!(operator(dir.path(), addr, Admin::Team), AdminReply::Team { files, .. } if files.iter().any(|f| f.file.id == game)));
 }
 
+/// A member's key is refused a file that isn't on the server, another member's private file and a
+/// file off the team list in the same words, in the file and on its library, so the refusal tells
+/// none of them apart.
+#[test]
+fn a_member_is_refused_every_file_they_may_not_open_in_the_same_words() {
+    let dir = TempDir::new("privacy-refusals");
+    let server = crate::start(&crew(dir.path())).unwrap();
+    let addr = server.addr();
+    let (ada_key, ada) = member(dir.path(), addr, "Ada", Access::Edit, true);
+    let (bob_key, _) = member(dir.path(), addr, "Bob", Access::Edit, true);
+    let (mut ada_team, _) = open_team(addr, &ada_key).unwrap();
+    let game = publish(&mut ada_team, "Game Exploration");
+    assert_eq!(private(&mut ada_team, &game, Some(&ada.id)), AdminReply::Done);
+    let off_list = unlisted(dir.path(), addr);
+    let missing = "0000000000000000".to_string();
+    assert!(!marks(&mut ada_team).contains_key(&missing));
+    for file in [&game, &off_list, &missing] {
+        let in_file = hello(addr, file, &bob_key, "Bob").err();
+        let on_library = library(addr, file, &bob_key).err();
+        assert!(in_file.is_some(), "{file} opened");
+        assert_eq!(in_file, on_library, "{file}");
+        assert_eq!(in_file, hello(addr, &game, &bob_key, "Bob").err(), "{file}");
+    }
+}
+
 #[test]
 fn making_a_file_private_ends_the_other_members_connections_into_it() {
     let dir = TempDir::new("privacy-ends");

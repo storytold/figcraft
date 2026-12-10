@@ -57,7 +57,13 @@ impl Backend for Store {
         // Whom the file is private to: a key (or a team link) opens it only for them. While that
         // can't be told, no key or team link opens any file (its own links still do).
         let private = self.team_files().map(|t| t.private_to(file).map(str::to_string));
-        let entry = self.entry(file)?;
+        let entry = match self.entry(file) {
+            Ok(entry) => entry,
+            // A member's key is refused every file it doesn't open in the same words, so a file
+            // that isn't on the server reads like one private to someone else or off the list.
+            Err(_) if member.is_some() => return Err(private.err().unwrap_or_else(|| NOT_LISTED.into())),
+            Err(why) => return Err(why),
+        };
         let hidden = !matches!(private, Ok(None));
         let link = Self::link_of(entry, token).filter(|&i| team_admits(team, entry, i, today, hidden)).and_then(|i| entry.links.get(i));
         if let Some(l) = link {
