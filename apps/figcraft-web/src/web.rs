@@ -115,7 +115,8 @@ pub fn start() {
                     }
                     let shortcuts = crate::kept::KeptShortcuts::new(&session.prefs);
                     let teams = crate::kept::KeptTeams::new(&session.prefs);
-                    let services = WebServices { reduce_motion, ctx: cc.egui_ctx.clone(), host: app_bridge.clone(), shortcuts, teams };
+                    let services =
+                        WebServices { reduce_motion, ctx: cc.egui_ctx.clone(), host: app_bridge.clone(), shortcuts, teams, prefs_not_saved: None };
                     let mut fig = FigApp::new(session, Box::new(services));
                     fig.note_recovered(recovered);
                     fig.note_shortcuts_left_out(&shortcuts_left_out);
@@ -379,6 +380,8 @@ struct WebServices {
     shortcuts: crate::kept::KeptShortcuts,
     /// The teams the storage holds as far as this page knows, likewise.
     teams: crate::kept::KeptTeams,
+    /// Why the last save couldn't keep the teams ([`Services::prefs_not_saved`]).
+    prefs_not_saved: Option<String>,
 }
 
 impl Services for WebServices {
@@ -463,21 +466,36 @@ impl Services for WebServices {
     }
     /// Only your name, your own shortcuts and your teams are kept ([`crate::kept`]): the rest
     /// starts afresh with each page.
+    /// The teams go into what the storage holds now, team by team ([`crate::kept::KeptTeams`]).
+    /// When they can't be kept, the window says so: they work until the page is closed or
+    /// reloaded, and the next save tries again.
     fn save_prefs(&mut self, prefs: &figcraft_engine::Prefs) {
-        let Some(storage) = local_storage() else { return };
+        const NOT_KEPT: &str = "this browser couldn't keep your teams in its storage, so they work only until this page is closed or reloaded";
+        let storage = local_storage();
+        // A host's page keeps no teams (the host knows its user).
+        let stored = storage.as_ref().and_then(|s| s.get_item(TEAMS_KEY).ok().flatten());
+        let teams = self.teams.changed(prefs, stored.as_deref()).filter(|_| self.host.is_none());
+        let Some(storage) = storage else {
+            if teams.is_some() {
+                self.prefs_not_saved = Some(NOT_KEPT.into());
+            }
+            return;
+        };
         if let Err(e) = storage.set_item(NAME_KEY, &prefs.user_name) {
             log::warn!("couldn't keep your name: {e:?}");
         }
-        // A host's page keeps no teams (the host knows its user).
-        if let Some(now) = self.teams.changed(prefs).filter(|_| self.host.is_none()) {
+        if let Some(now) = teams {
             let kept = match &now {
                 Some(list) => storage.set_item(TEAMS_KEY, list),
                 None => storage.remove_item(TEAMS_KEY),
             };
             match kept {
-                Ok(()) => self.teams.written(now),
+                Ok(()) => self.teams.written(prefs),
                 // Never the list itself: it holds the keys.
-                Err(_) => log::warn!("couldn't keep your teams in this browser's storage"),
+                Err(_) => {
+                    log::warn!("couldn't keep your teams in this browser's storage");
+                    self.prefs_not_saved = Some(NOT_KEPT.into());
+                }
             }
         }
         // Only when they changed in this page: another tab may have kept newer ones.
@@ -490,6 +508,9 @@ impl Services for WebServices {
             Ok(()) => self.shortcuts.written(now),
             Err(e) => log::warn!("couldn't keep your shortcuts: {e:?}"),
         }
+    }
+    fn prefs_not_saved(&mut self) -> Option<String> {
+        self.prefs_not_saved.take()
     }
     /// The browser's language (`navigator.language`).
     fn system_language(&self) -> Option<String> {

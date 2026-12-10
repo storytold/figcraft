@@ -3,8 +3,9 @@
 //! chose in the Keyboard shortcuts panel, and the teams this browser is a member of, with their
 //! keys (Home ▸ Teams), so it stays a member after a reload.
 
+use figcraft_engine::online::same_server;
 use figcraft_engine::{Prefs, Session};
-use serde_json::json;
+use serde_json::{Value, json};
 
 /// Put back the name the page kept, checked as one typed in Preferences: the page's
 /// storage is anyone's to change.
@@ -57,11 +58,21 @@ pub fn restore_teams(session: &mut Session, kept: Option<String>) {
     session.prefs.teams = figcraft_engine::members::read_value(&v);
 }
 
-/// The teams this page last read from the storage or wrote to it: a save writes them only when
-/// they changed here, so a page left open since before another tab joined or left a team doesn't
-/// put its own list back when it keeps some other preference.
+/// The teams this page last read from the storage or wrote to it: a save writes only what changed
+/// here, team by team, into what the storage holds then, so a page left open since before another
+/// tab joined or left a team keeps that tab's change (and its key) when it saves its own.
 pub struct KeptTeams {
     last: Option<String>,
+}
+
+/// The records of a kept list (none for anything else).
+fn records(list: Option<&str>) -> Vec<Value> {
+    list.and_then(|l| serde_json::from_str::<Value>(l).ok()).and_then(|v| v.as_array().cloned()).unwrap_or_default()
+}
+
+/// The server a kept record names.
+fn server(record: &Value) -> &str {
+    record.get("server").and_then(Value::as_str).unwrap_or_default()
 }
 
 impl KeptTeams {
@@ -70,16 +81,33 @@ impl KeptTeams {
         Self { last: teams(prefs) }
     }
 
-    /// What the storage entry should become now: `None`, nothing to write (no change here);
-    /// `Some(None)`, remove it; `Some(Some(list))`, write the list.
-    pub fn changed(&self, prefs: &Prefs) -> Option<Option<String>> {
+    /// What the storage entry should become now that it holds `stored` (another tab may have
+    /// changed it): `None`, nothing to write (no change here); `Some(None)`, remove it;
+    /// `Some(Some(list))`, write the list. This page's changes go into `stored` team by team: a
+    /// team joined or changed here takes the place of the one on its server, one left here goes,
+    /// and the rest stay as stored.
+    pub fn changed(&self, prefs: &Prefs, stored: Option<&str>) -> Option<Option<String>> {
         let now = teams(prefs);
-        (now != self.last).then_some(now)
+        if now == self.last {
+            return None;
+        }
+        let (before, after) = (records(self.last.as_deref()), records(now.as_deref()));
+        let mut kept = records(stored);
+        for gone in before.iter().filter(|b| !after.iter().any(|a| same_server(server(a), server(b)))) {
+            kept.retain(|k| !same_server(server(k), server(gone)));
+        }
+        for team in after.iter().filter(|a| !before.contains(a)) {
+            match kept.iter_mut().find(|k| same_server(server(k), server(team))) {
+                Some(k) => *k = team.clone(),
+                None => kept.push(team.clone()),
+            }
+        }
+        Some((!kept.is_empty()).then(|| Value::Array(kept).to_string()))
     }
 
-    /// The storage holds `kept` now.
-    pub fn written(&mut self, kept: Option<String>) {
-        self.last = kept;
+    /// This page's changes are in the storage now.
+    pub fn written(&mut self, prefs: &Prefs) {
+        self.last = teams(prefs);
     }
 }
 
@@ -254,11 +282,11 @@ mod tests {
         let mut before = Session::new();
         before.prefs.teams = figcraft_engine::members::read_value(&json!([record]));
         let mut kept = KeptTeams::new(&Session::new().prefs);
-        let list = kept.changed(&before.prefs).expect("joined here").expect("a team to keep");
-        kept.written(Some(list.clone()));
-        assert_eq!(kept.changed(&before.prefs), None, "written once");
+        let list = kept.changed(&before.prefs, None).expect("joined here").expect("a team to keep");
+        kept.written(&before.prefs);
+        assert_eq!(kept.changed(&before.prefs, Some(&list)), None, "written once");
         let mut after = Session::new();
-        restore_teams(&mut after, Some(list));
+        restore_teams(&mut after, Some(list.clone()));
         assert_eq!(after.prefs.teams, before.prefs.teams);
         assert_eq!(after.prefs.teams[0].key, "MemberKeyMemberKey0001", "the key stays with the page");
         let mut junk = Session::new();
@@ -267,6 +295,42 @@ mod tests {
         assert!(junk.prefs.teams.is_empty());
         before.prefs.teams.clear();
         assert_eq!(teams(&before.prefs), None);
-        assert_eq!(kept.changed(&before.prefs), Some(None), "leaving the last team removes the entry");
+        assert_eq!(kept.changed(&before.prefs, Some(&list)), Some(None), "leaving the last team removes the entry");
+    }
+
+    /// Two pages that loaded the same team each join another: the second one's save keeps the team
+    /// (and key) the first one joined, and a team left in one page goes from the storage without
+    /// taking the other page's.
+    #[test]
+    fn two_pages_keep_each_others_teams() {
+        let record = |server: &str, key: &str| json!({"server": server, "key": key, "team": "Studio", "member": "m1", "name": "Ada"});
+        let a = record("wss://a.example/", "MemberKeyMemberKeyAAAA");
+        let b = record("wss://b.example/", "MemberKeyMemberKeyBBBB");
+        let c = record("wss://c.example/", "MemberKeyMemberKeyCCCC");
+        let page = |records: &[&serde_json::Value]| {
+            let mut s = Session::new();
+            s.prefs.teams = figcraft_engine::members::read_value(&json!(records));
+            s
+        };
+        let loaded = page(&[&a]);
+        let stored = teams(&loaded.prefs);
+        let (mut first, mut second) = (KeptTeams::new(&loaded.prefs), KeptTeams::new(&loaded.prefs));
+        let joined_b = page(&[&a, &b]);
+        let stored = first.changed(&joined_b.prefs, stored.as_deref()).unwrap();
+        first.written(&joined_b.prefs);
+        let joined_c = page(&[&a, &c]);
+        let stored = second.changed(&joined_c.prefs, stored.as_deref()).unwrap();
+        second.written(&joined_c.prefs);
+        let mut reloaded = Session::new();
+        restore_teams(&mut reloaded, stored.clone());
+        let keys: Vec<&str> = reloaded.prefs.teams.iter().map(|t| t.key.as_str()).collect();
+        assert_eq!(keys, ["MemberKeyMemberKeyAAAA", "MemberKeyMemberKeyBBBB", "MemberKeyMemberKeyCCCC"]);
+        // The first page leaves A: B and C stay.
+        let left_a = page(&[&b]);
+        let stored = first.changed(&left_a.prefs, stored.as_deref()).unwrap();
+        let mut reloaded = Session::new();
+        restore_teams(&mut reloaded, stored);
+        let keys: Vec<&str> = reloaded.prefs.teams.iter().map(|t| t.key.as_str()).collect();
+        assert_eq!(keys, ["MemberKeyMemberKeyBBBB", "MemberKeyMemberKeyCCCC"]);
     }
 }
