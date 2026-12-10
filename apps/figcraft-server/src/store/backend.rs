@@ -1,9 +1,9 @@
 use figcraft_collab::message::{Membership, TeamInfo};
 use figcraft_collab_net::hub::about_members;
 
+use super::archive::{NO_ARCHIVE, about_archive};
 use super::journal::flush_log;
 use super::members::MEMBERS_ONLY;
-use super::privacy::{NO_PRIVACY, Viewer, about_privacy};
 use super::projects::{NO_PROJECTS, about_projects};
 use super::team::{NOT_LISTED, shared, team_admits};
 use super::{
@@ -54,18 +54,14 @@ impl Backend for Store {
         let (team, today) = (if members { None } else { self.cfg.hosting.team }, self.today());
         // Looked up whatever the token is, so timing doesn't tell a link from a key.
         let member = self.member_by_key(token);
-        // Whom the file is private to: a key (or a team link) opens it only for them. While that
-        // can't be told, no key or team link opens any file (its own links still do).
-        let private = self.team_files().map(|t| t.private_to(file).map(str::to_string));
         let entry = match self.entry(file) {
             Ok(entry) => entry,
             // A member's key is refused every file it doesn't open in the same words, so a file
-            // that isn't on the server reads like one private to someone else or off the list.
-            Err(_) if member.is_some() => return Err(private.err().unwrap_or_else(|| NOT_LISTED.into())),
+            // that isn't on the server reads like one off the list.
+            Err(_) if member.is_some() => return Err(NOT_LISTED.into()),
             Err(why) => return Err(why),
         };
-        let hidden = !matches!(private, Ok(None));
-        let link = Self::link_of(entry, token).filter(|&i| team_admits(team, entry, i, today, hidden)).and_then(|i| entry.links.get(i));
+        let link = Self::link_of(entry, token).filter(|&i| team_admits(team, entry, i, today)).and_then(|i| entry.links.get(i));
         if let Some(l) = link {
             return match l.expired(today) {
                 Some(why) => Err(why),
@@ -73,12 +69,7 @@ impl Backend for Store {
             };
         }
         match member {
-            // Another member's private file is answered as one that isn't on the list.
-            Some((member, access)) if shared(entry, today) => match private {
-                Ok(Some(to)) if to != member.id => Err(NOT_LISTED.into()),
-                Ok(_) => Ok(Admission { access, link: None, member: Some(member) }),
-                Err(why) => Err(why),
-            },
+            Some((member, access)) if shared(entry, today) => Ok(Admission { access, link: None, member: Some(member) }),
             Some(_) => Err(NOT_LISTED.into()),
             None if members => Err("this link or key isn't valid (it may have been revoked, or you were removed from the team)".into()),
             None => Err("this link isn't valid (it may have been revoked)".into()),
@@ -262,11 +253,11 @@ impl Backend for Store {
                 };
             }
             Admin::Owned { files } => return self.owned(files).into(),
-            // A team's projects, private and archived files are its members' (on their connections).
+            // A team's projects and archived files are its members' (on their connections).
             r if about_projects(r) => return failed(if self.cfg.hosting.members { MEMBERS_ONLY } else { NO_PROJECTS }),
-            r if about_privacy(r) => return failed(if self.cfg.hosting.members { MEMBERS_ONLY } else { NO_PRIVACY }),
+            r if about_archive(r) => return failed(if self.cfg.hosting.members { MEMBERS_ONLY } else { NO_ARCHIVE }),
             // Anyone who reaches the server, when its operator turned the team list on.
-            Admin::Team => return self.team(Viewer::Anyone, open).into(),
+            Admin::Team => return self.team(open).into(),
             // Anyone who reaches the server: every embed code of its files points there.
             Admin::Web => return AdminReply::Web { web: self.cfg.hosting.web.clone() }.into(),
             Admin::Links { file }
@@ -292,7 +283,7 @@ impl Backend for Store {
         let failed = |reason: String| Handled::from(AdminReply::Failed { reason });
         // The operator as the team's top admin (the hub sends the members' requests to
         // `team_request` itself, with who is online; on the data directory nobody is).
-        if about_members(&req) || about_projects(&req) || about_privacy(&req) {
+        if about_members(&req) || about_projects(&req) || about_archive(&req) {
             return self.team_request(ip, None, req, open, &|_| false);
         }
         if changes_files(&req) && !self.abuse.allow(ip, Action::Admin, self.clock()) {
@@ -337,11 +328,10 @@ impl Backend for Store {
             | Admin::MoveFile { .. }
             | Admin::PublishInto { .. }
             | Admin::LinkDevice { .. }
-            | Admin::SetPrivate { .. }
             | Admin::SetArchived { .. } => self.team_request(ip, None, req, open, &|_| false),
             Admin::Code { file, token } => self.set_code(&file, &token).map_or_else(failed, |code| AdminReply::Code { code }.into()),
             Admin::Owned { files } => self.owned(&files).into(),
-            Admin::Team => self.team(Viewer::Operator, open).into(),
+            Admin::Team => self.team(open).into(),
             Admin::Web => AdminReply::Web { web: self.cfg.hosting.web.clone() }.into(),
             // The hub removes people itself (it knows who is connected); it never asks the store.
             Admin::RemovePeer { .. } => failed("removing someone from a file is done by the server's hub".into()),

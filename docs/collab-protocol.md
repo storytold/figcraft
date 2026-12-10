@@ -348,28 +348,16 @@ variant at the end of `Admin`, so everything an older peer reads is unchanged; a
 before it can't read the request and refuses the connection ("that message couldn't be read"), and
 an older app never sends it but joins with such a link as with any invitation.
 
-**Private and archived team files** came later within version 2 the same way. On a member
-connection, `setPrivate {file, member}` makes a file of the team list private to a member
-(`member`: their id) or the team's again (none), and `setArchived {file, archived}` archives a
-team file or brings it back; both are answered `done`. A member who may edit makes a file they
-published (the server keeps who did) private to themself, and no other file, the member a file is
-private to gives it back, and admins name any member on any team file; archiving takes edit
-access, and a private file is its member's alone to archive.
-`teamProjects` gives each file `private_to` (a member's id, or none) and `archived`: a member is
-sent only their own private files, a managing connection every one. To every other member a
-private file is as if it weren't on the list: `team` and `teamProjects` leave it out, a `Hello` or
-`OpenLibrary` with their key is `Refused` in the words a file off the list or not on the server
-gets, and the requests naming it are answered as for a file that isn't the team's. Making a file
-private ends the other members' connections into it (in the file and on its library) with
-`Refused` ("this file was made private"); connections with the file's own links stay. Archiving
-ends nothing, and an archived file still opens. A managing connection may make both requests on
-any file it keeps. On a server without members they are answered `Failed` ("private and archived
-files need team members (members = true)"), and on an `OpenHosting` connection of a server with
-members as `team` is there. `setPrivate` and `setArchived` are new variants at the end of
-`Admin`: a server from before them can't read the requests and refuses the connection ("that
-message couldn't be read"), and an older app never sends them. `private_to` and `archived` were
-added at the end of `ProjectFile`, so an app and a server from before them don't read each other's
-`teamProjects`.
+**Archived team files** came later within version 2 the same way. On a member connection,
+`setArchived {file, archived}` archives a file of the team list or brings it back, answered
+`done`; it takes edit access. `teamProjects` gives each file `archived`. Archiving ends nothing,
+and an archived file still opens and stays on `team`. A managing connection may archive any file
+it keeps. On a server without members it is answered `Failed` ("archived files need team members
+(members = true)"), and on an `OpenHosting` connection of a server with members as `team` is
+there. `setArchived` is a new variant at the end of `Admin`: a server from before it can't read the
+request and refuses the connection ("that message couldn't be read"), and an older app never sends
+it. `archived` was added at the end of `ProjectFile`, so an app and a server from before it don't
+read each other's `teamProjects`.
 
 **The image cache** came later within version 2 the same way (#1313). A file that is mostly
 pictures is mostly image bytes, and every welcome used to carry all of them. A client that keeps the

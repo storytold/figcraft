@@ -749,16 +749,8 @@ pub enum Admin {
     /// working; they don't count toward [`MAX_INVITES`]. A member has at most [`MAX_DEVICES`] keys.
     /// Removing the member ends every device's key.
     LinkDevice { member: Option<String>, expires: Option<u64> },
-    // Private and archived team files, appended likewise.
-    /// Make a team file private to a member, so only they see and open it, or the whole team's
-    /// again (`member: None`) ([`AdminReply::Done`]). A member who isn't an admin makes a file
-    /// private only to themself, only with edit access, and only a file they published (the
-    /// server keeps who did); the member a file is private to makes it the whole team's again,
-    /// whatever their access. Team admins may make any file of the team private to any member, or
-    /// the team's again. Others in the file when it becomes private are disconnected.
-    SetPrivate { file: String, member: Option<String> },
-    /// Archive a team file or bring it back ([`AdminReply::Done`]). Members who may edit (a
-    /// private file: its member).
+    // Archived team files, appended likewise.
+    /// Archive a team file or bring it back ([`AdminReply::Done`]). Members who may edit.
     SetArchived { file: String, archived: bool },
 }
 
@@ -804,9 +796,6 @@ pub struct ProjectFile {
     pub team: TeamFile,
     /// The id of its project (`None`: in no project).
     pub project: Option<String>,
-    /// The member it is private to: only they see and open it (`None`: the whole team's). A
-    /// member is only ever sent their own private files.
-    pub private_to: Option<String>,
     /// Archived: kept and still openable, but out of the way (apps list it apart).
     pub archived: bool,
 }
