@@ -9,8 +9,9 @@ description = "FigCraft native file format (.figcraft: zip of document.json + im
 workspace = true
 
 [features]
-# For other crates' tests: `video::test_clip` writes a small H.264 MP4.
-test-support = ["craft-video/h264-encode"]
+# For other crates' tests: `video::test_clip` writes a small H.264 MP4, `video::test_webm` an AV1 WebM,
+# `video::test_vp9_webm` a VP9 one.
+test-support = ["craft-video/h264-encode", "craft-video/av1-encode", "craft-video/vp9-encode"]
 
 [dependencies]
 figcraft-doc = { workspace = true }
@@ -38,15 +39,16 @@ craft-raw = { workspace = true }
 # Camera raw development (src/raw.rs) and video fills (src/video.rs); the browser build leaves them out (#2720).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 craft-media = { workspace = true }
-craft-video = { workspace = true }
+# `vp9-decode`: WebM video fills whose track is VP9.
+craft-video = { workspace = true, features = ["vp9-decode"] }
 craft-color = { workspace = true }
 # `heif`: iPhone and Mac photos (HEIC); `avif-decode`: AVIF images. Desktop only, like the other codecs left out of the browser.
 craft-image-codecs = { workspace = true, features = ["default", "heif", "avif-decode"] }
 craft-develop = { workspace = true }
 craft-color-transform = { workspace = true }
-craft-geom = { workspace = true }
+craft-crop-geom = { workspace = true }
 craft-heif = { workspace = true }
 
 [dev-dependencies]
 # Tests make their own clips (`video::test_clip`).
-craft-video = { workspace = true, features = ["h264-decode", "h264-encode"] }
+craft-video = { workspace = true, features = ["h264-decode", "h264-encode", "av1-encode", "vp9-decode", "vp9-encode"] }

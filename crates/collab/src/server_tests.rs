@@ -554,3 +554,67 @@ fn a_review_only_batch_is_an_empty_delta_for_a_peer_that_was_away() {
     assert_eq!(old.seq(), s.seq());
     assert_eq!(old.document().node(frame).map(|n| n.children.len()), Some(2), "both nodes are there");
 }
+
+/// Document plugin data reaches the peers that read it, never one built before it (which gets the
+/// same batch without it, still in step), and a store past the limits is refused.
+#[test]
+fn plugin_data_reaches_only_the_peers_that_read_it() {
+    let (d, _, _) = doc();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let mut capable = join(&mut s);
+    let older = client_version().replace(" plugin-data", "");
+    assert!(!crate::message::reads_plugin_data(&older) && crate::message::reads_plugin_data(&client_version()));
+    let (_, out) = s.join(hello_of(&older)).unwrap();
+    let Some(Outgoing::To(_, welcome)) = out.into_iter().next() else { panic!("no welcome") };
+    let mut old = Client::join(welcome).unwrap();
+
+    let msg = edit(&mut capable, |d| {
+        d.name = "Renamed".into();
+        d.plugin_data.entry("org.example.sync".into()).or_default().insert("k".into(), "v".into());
+    });
+    let out = s.receive(capable.id(), msg);
+    let to_old = for_client(&out, old.id());
+    let is_plugin_data = |c: &&Change| matches!(c, Change::Put { entry: Entry::PluginData(..), .. });
+    assert!(!accepted_changes(&to_old).iter().any(is_plugin_data), "{to_old:?}");
+    assert_eq!(accepted_changes(&to_old).len(), 1, "the older peer still hears the rename");
+    for m in to_old {
+        old.receive(m, &NoRecompute).unwrap();
+    }
+    assert_eq!((old.seq(), old.document().name.as_str()), (s.seq(), "Renamed"));
+    assert!(old.document().plugin_data.is_empty());
+    assert_eq!(s.document().plugin_data["org.example.sync"]["k"], "v");
+
+    // A newcomer of this build gets it in its catch-up; an older one doesn't.
+    let joined = join(&mut s);
+    assert_eq!(joined.document().plugin_data, s.document().plugin_data);
+    let (_, out) = s.join(hello_of(&older.replace(" delta-snapshot", ""))).unwrap();
+    let Some(Outgoing::To(_, ServerMsg::Welcome { catch_up: CatchUp::Snapshot(changes), .. })) = out.into_iter().next() else {
+        panic!("no snapshot")
+    };
+    assert!(!changes.iter().any(|c| is_plugin_data(&c)), "{changes:?}");
+
+    // Two people writing other keys of the same plugin at once both keep their write.
+    let mut other = joined;
+    let mine = edit(&mut capable, |d| _ = d.plugin_data.get_mut("org.example.sync").unwrap().insert("mine".into(), "1".into()));
+    let theirs = edit(&mut other, |d| _ = d.plugin_data.get_mut("org.example.sync").unwrap().insert("theirs".into(), "2".into()));
+    s.receive(capable.id(), mine);
+    s.receive(other.id(), theirs);
+    assert_eq!(s.document().plugin_data["org.example.sync"].len(), 3, "{:?}", s.document().plugin_data);
+
+    // Junk is refused: a key with a control character, a value past the limit.
+    let id = "org.example.sync".to_string();
+    for (batch_id, key, value) in [(9, "bad\u{7}", "v".to_string()), (10, "big", "x".repeat(figcraft_doc::plugin_store::MAX_PLUGIN_VALUE + 1))] {
+        let changes = vec![Change::Put { entry: Entry::PluginData(id.clone(), key.into()), value: Json::of(&value).unwrap() }];
+        let out = s.receive(capable.id(), ClientMsg::Changes { base_seq: s.seq(), batch_id, changes });
+        assert!(for_client(&out, capable.id()).iter().any(|m| matches!(m, ServerMsg::Reject { .. })), "{key}");
+    }
+    // So is a batch whose keys together pass what one plugin may keep.
+    let full = "x".repeat(figcraft_doc::plugin_store::MAX_PLUGIN_VALUE);
+    let put = |k: usize| Change::Put { entry: Entry::PluginData("org.example.full".into(), format!("k{k}")), value: Json::of(&full).unwrap() };
+    let out = s.receive(capable.id(), ClientMsg::Changes { base_seq: s.seq(), batch_id: 11, changes: (0..4).map(put).collect() });
+    assert!(for_client(&out, capable.id()).iter().any(|m| matches!(m, ServerMsg::Reject { .. })));
+    let out = s.receive(capable.id(), ClientMsg::Changes { base_seq: s.seq(), batch_id: 12, changes: (0..3).map(put).collect() });
+    assert!(!for_client(&out, capable.id()).iter().any(|m| matches!(m, ServerMsg::Reject { .. })), "three fit");
+    assert_eq!(s.document().plugin_data["org.example.sync"].len(), 3);
+    assert_eq!(s.document().plugin_data["org.example.full"].len(), 3);
+}

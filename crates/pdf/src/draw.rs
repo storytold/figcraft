@@ -277,7 +277,7 @@ impl<'a> Exporter<'a> {
         if self.tiling == 0 && uses_plus_darker(n) && self.place_plus_darker(s, id) {
             return;
         }
-        let fx: Vec<&EffectKind> = n.effects.iter().filter(|e| e.visible).map(|e| &e.kind).collect();
+        let fx: Vec<&EffectKind> = n.effects.iter().filter(|e| e.shows()).map(|e| &e.kind).collect();
         let op = n.opacity.clamp(0.0, 1.0);
         // Background blur and glass: an image drawn from what lies under the node, under its
         // content (nothing in a soft mask is seen).
@@ -612,7 +612,7 @@ impl<'a> Exporter<'a> {
         let PaintSize { width: w, height: h } = size;
         let doc = self.doc;
         let Some(src) = doc.node(NodeId(pt.source)).filter(|n| !n.is_page()) else { return true };
-        if doc.subtree(src.id).iter().filter_map(|i| doc.node(*i)).any(|n| n.effects.iter().any(|e| e.visible) || uses_plus_darker(n)) {
+        if doc.subtree(src.id).iter().filter_map(|i| doc.node(*i)).any(|n| n.effects.iter().any(|e| e.shows()) || uses_plus_darker(n)) {
             return false;
         }
         let Some(cell) = pt.cell(src.width, src.height, w, h) else { return true };

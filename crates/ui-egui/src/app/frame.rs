@@ -202,6 +202,15 @@ impl FigApp {
         self.ui.toast = Some((msg, ToastClock::Raised));
     }
 
+    /// Say which of the shortcuts kept from an earlier run this version left out (`warnings`, as
+    /// `pref.shortcutsImport` answers them): each in the notifications, counted at the bottom, as
+    /// Load… in the Keyboard shortcuts panel says it. Nothing left out: nothing said.
+    pub fn note_shortcuts_left_out(&mut self, warnings: &[String]) {
+        if !warnings.is_empty() {
+            crate::panels::shortcuts_panel::report_load(self, &json!({"warnings": warnings}));
+        }
+    }
+
     /// Say that `n` documents left unsaved by a crash, or kept by a quit that doesn't ask
     /// (Preferences ▸ Keep unsaved files when quitting), were opened again from recovery copies.
     pub fn note_recovered(&mut self, n: usize) {

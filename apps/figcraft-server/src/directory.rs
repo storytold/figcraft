@@ -5,7 +5,13 @@
 //! ```text
 //! <data>/plugins/index.json      every version kept: manifest fields, size, SHA-256, when
 //! <data>/plugins/<sha256>.bin    a bundle, named by the SHA-256 of its bytes
+//! <data>/plugins/ratings.json    by plugin id, the stars (1–5) of each rater, by its id's SHA-256
 //! ```
+//!
+//! Ratings come one per installing client: there are no accounts, so a rater is a random id the
+//! app keeps, and a later rating from it replaces its earlier one. Listings carry each plugin's
+//! count and average; the operator clears a plugin's ratings, and unpublishing a plugin's last
+//! version forgets them.
 //!
 //! A bundle is checked in full before it is kept (it decodes within the size cap, its manifest
 //! parses and asks for a plugin API this build runs, its version is newer than the one kept, its
@@ -21,7 +27,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use figcraft_collab::message::{PluginEntry, PluginReply, PluginReq};
+use figcraft_collab::address::{PUBLISHED_CREDENTIAL, TeamLibrary, carries_credential, team_library};
+use figcraft_collab::message::{PluginEntry, PluginRating, PluginReply, PluginReq};
 use figcraft_collab_net::net::Bucket;
 use figcraft_plugin::bundle::{Bundle, compare_versions, parse_version, sha256_hex};
 use figcraft_plugin::manifest::Access;
@@ -41,6 +48,12 @@ const SERVE_MIB_PER_SEC: f64 = 32.0;
 /// take it all (see `abuse`).
 const SERVE_BURST_MIB: f64 = 512.0;
 const MIB: f64 = (1 << 20) as f64;
+pub const RATINGS: &str = "ratings.json";
+/// Most ratings kept (all plugins together), and the largest `ratings.json` read.
+// shortcut: every rating rewrites `ratings.json` (a few MiB at most at this cap); keep them in an
+// append-only log if directories with many more raters turn up.
+pub const MAX_RATINGS: usize = 50_000;
+const MAX_RATINGS_FILE: u64 = 16 << 20;
 
 /// What the directory enforces.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -61,6 +74,15 @@ pub struct Directory {
     served: Bucket,
     /// `index.json` couldn't be read: nothing is written over it until the operator fixes it.
     broken: bool,
+    /// By plugin id, the stars of each rater (by the SHA-256 of its id).
+    ratings: BTreeMap<String, BTreeMap<String, u8>>,
+    /// `ratings.json` couldn't be read: no ratings are taken until the operator fixes it.
+    ratings_broken: bool,
+}
+
+/// A rater id as the app makes them (16–64 letters, digits, `-` or `_`).
+fn valid_rater(s: &str) -> bool {
+    (16..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
 /// A plugin id as manifests have them (letters, digits, `.`, `-`, `_`; 1–128).
@@ -70,6 +92,24 @@ fn valid_id(s: &str) -> bool {
 
 fn valid_sha(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The team libraries a manifest's `permissions.teamLibraries` names, read as the app admits them
+/// (the server and file of each, never a link's token), in the manifest's order without
+/// duplicates; an entry that reads as no share link or server address refuses the plugin, and so
+/// does one that carries a token: the bundle is served as it is to anyone who can reach the server.
+fn team_libraries(links: &[String]) -> Result<Vec<TeamLibrary>, String> {
+    let mut out: Vec<TeamLibrary> = Vec::new();
+    for (i, link) in links.iter().enumerate() {
+        let t = team_library(link).map_err(|why| format!("entry {} of `permissions.teamLibraries` {why}", i + 1))?;
+        if carries_credential(link) {
+            return Err(format!("entry {} of `permissions.teamLibraries` {PUBLISHED_CREDENTIAL}", i + 1));
+        }
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    Ok(out)
 }
 
 /// Newest first.
@@ -83,8 +123,35 @@ impl Directory {
     pub fn open(root: &Path, cfg: DirectoryConfig) -> (Directory, Vec<String>) {
         let dir = root.join(PLUGINS);
         let burst = (2 * cfg.max_plugin_bytes) as f64 / MIB;
-        let mut d = Directory { dir, cfg, entries: Vec::new(), served: Bucket::new(SERVE_MIB_PER_SEC, burst.max(SERVE_BURST_MIB)), broken: false };
+        let mut d = Directory {
+            dir,
+            cfg,
+            entries: Vec::new(),
+            served: Bucket::new(SERVE_MIB_PER_SEC, burst.max(SERVE_BURST_MIB)),
+            broken: false,
+            ratings: BTreeMap::new(),
+            ratings_broken: false,
+        };
         let mut problems = Vec::new();
+        let ratings = d.dir.join(RATINGS);
+        let _ = fs::remove_file(disk::temp_of(&ratings));
+        if ratings.exists() {
+            let read: Result<BTreeMap<String, BTreeMap<String, u8>>, String> =
+                disk::read_capped(&ratings, MAX_RATINGS_FILE).and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()));
+            match read {
+                Ok(mut all) => {
+                    for stars in all.values_mut() {
+                        stars.retain(|_, s: &mut u8| (1..=5).contains(s));
+                    }
+                    all.retain(|_, stars| !stars.is_empty());
+                    d.ratings = all;
+                }
+                Err(e) => {
+                    problems.push(format!("plugin directory: {RATINGS} can't be read ({e}); no ratings are taken until it is fixed"));
+                    d.ratings_broken = true;
+                }
+            }
+        }
         let index = d.dir.join(INDEX);
         let _ = fs::remove_file(disk::temp_of(&index));
         if !index.exists() {
@@ -137,13 +204,33 @@ impl Directory {
         }
         let needs_key = || failed("publishing and unpublishing plugins needs the server's key (ws://host:port/?key=…)".into());
         match req {
-            PluginReq::List { query } => PluginReply::List(self.list(&query)),
+            PluginReq::List { query } => PluginReply::ListWithRatings(
+                self.list(&query)
+                    .into_iter()
+                    .map(|mut e| {
+                        let r = e.rating.take().unwrap_or_default();
+                        (e, r)
+                    })
+                    .collect(),
+            ),
+            PluginReq::Rate { id, rater, stars } => self.rate(&id, &rater, stars).map_or_else(failed, PluginReply::Rated),
+            PluginReq::ClearRatings { .. } if !publisher => {
+                failed("clearing a plugin's ratings needs the server's key (ws://host:port/?key=…)".into())
+            }
+            PluginReq::ClearRatings { id } => self.clear_ratings(&id).map_or_else(failed, PluginReply::RatingsCleared),
             PluginReq::Fetch { id, version } => match self.fetch(&id, version.as_deref()) {
                 Ok((entry, bundle)) => PluginReply::Bundle { entry, bundle },
                 Err(e) => failed(e),
             },
-            PluginReq::Publish { .. } | PluginReq::PublishWithHosts { .. } | PluginReq::Unpublish { .. } if !publisher => needs_key(),
-            PluginReq::Publish { bundle } | PluginReq::PublishWithHosts { bundle } => {
+            PluginReq::Publish { .. }
+            | PluginReq::PublishWithHosts { .. }
+            | PluginReq::PublishWithTeamLibraries { .. }
+            | PluginReq::Unpublish { .. }
+                if !publisher =>
+            {
+                needs_key()
+            }
+            PluginReq::Publish { bundle } | PluginReq::PublishWithHosts { bundle } | PluginReq::PublishWithTeamLibraries { bundle } => {
                 self.publish(&bundle).map_or_else(failed, PluginReply::Published)
             }
             PluginReq::Unpublish { id, version } => self.unpublish(&id, version.as_deref()).map_or_else(failed, PluginReply::Removed),
@@ -151,7 +238,7 @@ impl Directory {
     }
 
     /// The latest version of each plugin matching `query` (any case, in its id, name, description
-    /// or author), by name, with the versions kept.
+    /// or author), by name, with the versions kept and its ratings.
     pub fn list(&self, query: &str) -> Vec<PluginEntry> {
         let q: String = query.trim().chars().take(MAX_QUERY).collect::<String>().to_lowercase();
         let mut by_id: BTreeMap<&str, Vec<&PluginEntry>> = BTreeMap::new();
@@ -164,6 +251,7 @@ impl Directory {
                 versions.sort_by(|a, b| by_version(a, b));
                 let mut latest = (*versions.first()?).clone();
                 latest.versions = versions.iter().map(|v| v.version.clone()).collect();
+                latest.rating = Some(self.rating_of(&latest.id));
                 Some(latest)
             })
             .filter(|e| q.is_empty() || [&e.id, &e.name, &e.description, &e.author].iter().any(|f| f.to_lowercase().contains(&q)))
@@ -172,7 +260,12 @@ impl Directory {
         // A listing stays well within a message.
         let mut size = 0;
         out.retain(|e| {
-            size += 256 + e.name.len() + e.description.len() + e.author.len() + e.commands.iter().chain(&e.hosts).map(|c| c.len() + 8).sum::<usize>();
+            size += 256
+                + e.name.len()
+                + e.description.len()
+                + e.author.len()
+                + e.commands.iter().chain(&e.hosts).map(|c| c.len() + 8).sum::<usize>()
+                + e.team_libraries.iter().map(|t| t.server.len() + t.file.as_ref().map_or(0, String::len) + 16).sum::<usize>();
             size <= MAX_LISTING
         });
         out
@@ -221,6 +314,7 @@ impl Directory {
         }
         let bundle = Bundle::decode(bytes, usize::try_from(max).unwrap_or(usize::MAX))?;
         let m = bundle.check()?;
+        let team_libraries = team_libraries(&m.permissions.team_libraries)?;
         if let Some(latest) = self.entries.iter().filter(|e| e.id == m.id).min_by(|a, b| by_version(a, b))
             && compare_versions(&m.version, &latest.version) != Some(Ordering::Greater)
         {
@@ -252,6 +346,8 @@ impl Directory {
             published: now(),
             versions: Vec::new(),
             hosts: m.permissions.network.as_ref().map(|n| n.allowed_domains.clone()).unwrap_or_default(),
+            team_libraries,
+            rating: None,
         };
         fs::create_dir_all(&self.dir).map_err(|e| format!("couldn't keep the plugin: {e}"))?;
         let file = self.file(&sha);
@@ -288,7 +384,81 @@ impl Directory {
         }
         let versions: Vec<String> = removed.into_iter().map(|e| e.version).collect();
         log::info!("plugin directory: unpublished {id} {}", versions.join(", "));
+        // Its last version gone, its ratings go too (a plugin published again starts unrated).
+        if !self.entries.iter().any(|e| e.id == id)
+            && let Some(gone) = self.ratings.remove(id)
+            && let Err(e) = self.save_ratings()
+        {
+            self.ratings.insert(id.to_string(), gone);
+            log::warn!("plugin directory: couldn't forget the ratings of {id}: {e}");
+        }
         Ok(versions)
+    }
+
+    /// Plugin `id`'s ratings.
+    pub fn rating_of(&self, id: &str) -> PluginRating {
+        let stars = self.ratings.get(id);
+        PluginRating { count: stars.map_or(0, |s| s.len() as u64), stars: stars.map_or(0, |s| s.values().map(|&v| u64::from(v)).sum()) }
+    }
+
+    /// Rate plugin `id` `stars` (1–5) as `rater`, replacing its earlier rating; the plugin's ratings
+    /// now.
+    pub fn rate(&mut self, id: &str, rater: &str, stars: u8) -> Result<PluginRating, String> {
+        if !(1..=5).contains(&stars) {
+            return Err("a rating is 1 to 5 stars".into());
+        }
+        if !self.entries.iter().any(|e| e.id == id) {
+            return Err("the directory has no such plugin (it may have been unpublished)".into());
+        }
+        if !valid_rater(rater) {
+            return Err("that rater id isn't one this app makes".into());
+        }
+        if self.ratings_broken {
+            return Err(format!("the directory's {RATINGS} is damaged; tell the server's owner"));
+        }
+        let key = sha256_hex(rater.as_bytes());
+        let known = self.ratings.get(id).is_some_and(|r| r.contains_key(&key));
+        if !known && self.ratings.values().map(BTreeMap::len).sum::<usize>() >= MAX_RATINGS {
+            return Err(format!("the directory keeps at most {MAX_RATINGS} ratings"));
+        }
+        let before = self.ratings.get(id).and_then(|r| r.get(&key).copied());
+        self.ratings.entry(id.to_string()).or_default().insert(key.clone(), stars);
+        if let Err(e) = self.save_ratings() {
+            let r = self.ratings.entry(id.to_string()).or_default();
+            match before {
+                Some(b) => r.insert(key, b),
+                None => r.remove(&key),
+            };
+            self.ratings.retain(|_, r| !r.is_empty());
+            return Err(format!("couldn't keep the rating: {e}"));
+        }
+        Ok(self.rating_of(id))
+    }
+
+    /// Forget every rating of plugin `id` (the operator moderates); how many there were.
+    pub fn clear_ratings(&mut self, id: &str) -> Result<u64, String> {
+        if !self.entries.iter().any(|e| e.id == id) && !self.ratings.contains_key(id) {
+            return Err("the directory has no such plugin".into());
+        }
+        if self.ratings_broken {
+            return Err(format!("the directory's {RATINGS} is damaged; tell the server's owner"));
+        }
+        let Some(gone) = self.ratings.remove(id) else { return Ok(0) };
+        if let Err(e) = self.save_ratings() {
+            self.ratings.insert(id.to_string(), gone);
+            return Err(format!("couldn't clear the ratings: {e}"));
+        }
+        log::info!("plugin directory: cleared {} ratings of {id}", gone.len());
+        Ok(gone.len() as u64)
+    }
+
+    fn save_ratings(&self) -> Result<(), String> {
+        if self.ratings_broken {
+            return Err(format!("the directory's {RATINGS} is damaged; tell the server's owner"));
+        }
+        fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
+        let text = serde_json::to_vec(&self.ratings).map_err(|e| e.to_string())?;
+        disk::write_atomic(&self.dir.join(RATINGS), &text).map_err(|e| e.to_string())
     }
 
     fn save(&self) -> Result<(), String> {

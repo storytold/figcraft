@@ -1,7 +1,7 @@
 //! `board.addConnected` (#1597): the next sticky or shape on a side of the selected one, of the
 //! same kind, size and colour, joined to it by a connector, in one undo step.
 
-use figcraft_doc::{BoardItem, BoardShape, Connector, End, NodeId, Side};
+use figcraft_doc::{BoardItem, BoardShape, Connector, End, NodeId, Routing, Side};
 use serde_json::json;
 
 use crate::Session;
@@ -158,4 +158,26 @@ fn the_next_one_is_of_the_kind_asked_for() {
     assert_eq!((node(&s, c).width, node(&s, c).height), (node(&s, fresh).width, node(&s, fresh).height), "a new shape's size");
     assert_eq!(colour(&s, c), node(&s, st).fills[0].solid_color(), "the sticky's colour");
     assert!(s.execute("board.addConnected", &json!({"id": a, "shape": "cloud"})).is_err());
+}
+
+/// `style` (the connector type chosen in the picker): the connector is made in that style, in the
+/// same undo step; without it, in the Connector tool's; an unknown style is refused, making nothing.
+#[test]
+fn the_connector_is_of_the_style_asked_for() {
+    let mut s = board();
+    let a = id(&s.execute("board.shape", &json!({"shape": "rectangle", "x": 0, "y": 0})).unwrap(), "id");
+    let default = s.tool.board.routing;
+    let other = if default == Routing::Curved { Routing::Straight } else { Routing::Curved };
+    let before = s.doc().unwrap().ids().count();
+    let r = s.execute("board.addConnected", &json!({"id": a, "at": [600, 60], "style": other.id()})).unwrap();
+    assert_eq!(connector(&s, id(&r, "connector")).routing, other, "the style asked for");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().ids().count(), before, "one undo takes the shape and its connector away");
+    let r = s.execute("board.addConnected", &json!({"id": a})).unwrap();
+    assert_eq!(connector(&s, id(&r, "connector")).routing, default, "the Connector tool's style without one");
+    let count = s.doc().unwrap().ids().count();
+    for wrong in [json!("wavy"), json!({}), json!(["curved"]), json!(1), json!(true)] {
+        assert!(s.execute("board.addConnected", &json!({"id": a, "style": wrong})).is_err(), "{wrong}");
+    }
+    assert_eq!(s.doc().unwrap().ids().count(), count, "nothing made for an unknown or malformed style");
 }

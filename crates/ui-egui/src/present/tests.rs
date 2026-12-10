@@ -837,8 +837,8 @@ fn the_detail_replaces_the_whole_frame_texture_instead_of_drawing_over_it() {
     // The pixel's alpha is the rectangle's 0.5 in the whole-frame render and in the detail render.
     let doc = ui.app.session.doc().unwrap();
     let alpha = |pix: &figcraft_render::Pixmap| pix.data()[3];
-    let whole = figcraft_render::render_node_at(doc, frame, 0.5, 0.0).unwrap();
-    let detail = figcraft_render::render_area_at(doc, &[frame], figcraft_geom::Rect::new(0.0, 0.0, 100.0, 100.0), 2.0, 0.0).unwrap();
+    let whole = figcraft_render::render_node(doc, frame, 0.5).unwrap();
+    let detail = figcraft_render::render_area(doc, &[frame], figcraft_geom::Rect::new(0.0, 0.0, 100.0, 100.0), 2.0).unwrap();
     assert!((i32::from(alpha(&whole)) - 128).abs() <= 1 && (i32::from(alpha(&detail)) - 128).abs() <= 1);
 
     // On screen, no whole-frame texture is drawn under the detail: one texture covers its centre.
@@ -970,7 +970,7 @@ fn pane_bar_buttons_paint_16pt() {
     use crate::icons::Icon;
     let (d, a, ..) = device_doc();
     let mut p = player_on(d, a);
-    let pane = Chrome { pane: true, bar_h: 32.0, pad: 12.0, round: 8, keys: false, view_only: false, pop: None };
+    let pane = Chrome { pane: true, bar_h: 32.0, pad: 12.0, round: 8, keys: false, view_only: false, pop: None, covered_right: 0.0 };
     let painted = painted_rects(None, |ui| {
         player(&mut p, ui, Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 500.0)), 0.0, pane);
     });
@@ -1062,4 +1062,129 @@ fn a_frames_texture_is_kept_across_an_unrelated_edit_and_replaced_by_a_related_o
     assert_ne!(p.rev, rev, "the edit is a new revision");
     let replaced = p.texture(&ctx, s.doc().unwrap(), a, 1.0, 0.0).expect("a frame is drawn").tex.id();
     assert_ne!(replaced, first, "the frame's own edit replaces the texture");
+}
+
+/// Frame `A` (100 × 100 at the page's origin) filled by a rectangle whose shader runs `source`,
+/// red to blue.
+fn shaded(source: &str) -> (Document, NodeId) {
+    use figcraft_doc::{Effect, EffectKind, Shader, ShaderPattern};
+    let mut d = Document::new("shaders");
+    let page = d.first_page().unwrap();
+    let a = d.create(page, NodeKind::Frame, "A", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let r = d.create(a, NodeKind::Rectangle, "R", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let n = d.get_mut(r).unwrap();
+    n.fills = vec![Paint::solid(Color::from_hex("808080").unwrap())];
+    let shader = Shader {
+        pattern: ShaderPattern::Code,
+        source: source.into(),
+        color: Color::from_hex("FF0000").unwrap(),
+        secondary: Color::from_hex("0000FF").unwrap(),
+        ..Shader::default()
+    };
+    n.effects = vec![Effect { kind: EffectKind::Shader(shader), visible: true }];
+    (d, a)
+}
+
+#[test]
+fn a_shader_reading_time_moves_on_in_the_presenter_and_a_still_one_keeps_its_texture() {
+    let ctx = egui::Context::default();
+    for (source, moves) in [("fract(x + time)", true), ("fract(x)", false)] {
+        let (d, a) = shaded(source);
+        let mut p = player_on(d.clone(), a);
+        let first = p.texture(&ctx, &d, a, 1.0, 0.0).expect("a frame is drawn").tex.id();
+        let later = p.texture(&ctx, &d, a, 1.0, 0.25).expect("a frame is drawn").tex.id();
+        assert_eq!(later != first, moves, "{source}");
+        if moves {
+            let n = p.uploaded.len();
+            assert!(p.uploaded[n - 1].1.pixels != p.uploaded[n - 2].1.pixels, "a quarter of a second on, the pattern has moved");
+        }
+    }
+}
+
+#[test]
+fn a_shader_reading_the_pointer_follows_it_in_the_presenter() {
+    // Blue within a quarter period (8 units) of the pointer.
+    let (d, a) = shaded("1 - step(0.25, length(x - pointer.x, y - pointer.y))");
+    let mut p = player_on(d.clone(), a);
+    let ctx = egui::Context::default();
+    let blue_at = |p: &Presenter, x: usize, y: usize| {
+        let img = &p.uploaded.last().expect("an image").1;
+        img.pixels[y * img.size[0] + x].b() > 200
+    };
+    p.pointers = vec![(a, Point::new(20.0, 80.0))];
+    let first = p.texture(&ctx, &d, a, 1.0, 0.0).expect("a frame is drawn").tex.id();
+    assert!(blue_at(&p, 20, 80) && !blue_at(&p, 80, 20));
+    assert_eq!(p.texture(&ctx, &d, a, 1.0, 0.0).unwrap().tex.id(), first, "a still pointer keeps the picture");
+    p.pointers = vec![(a, Point::new(80.0, 20.0))];
+    p.texture(&ctx, &d, a, 1.0, 0.0).expect("a frame is drawn");
+    assert!(blue_at(&p, 80, 20) && !blue_at(&p, 20, 80), "the shader follows the pointer");
+}
+
+/// Screens `A` and `B` (200 × 200), each filled by a rectangle named `Bg` whose shader reads
+/// `time`, alike in everything else: a Smart Animate between them changes nothing but the shader.
+fn shaded_pair() -> (figcraft_engine::Session, NodeId, NodeId) {
+    let mut s = figcraft_engine::Session::new();
+    let mut screen = |x: f64, name: &str| {
+        let f = id(&s.execute("frame.create", &json!({"x": x, "y": 0, "width": 200, "height": 200, "name": name})).unwrap());
+        let props = json!({"name": "Bg", "fills": [{"type": "solid", "color": "#808080"}]});
+        let r = id(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 200, "height": 200, "parent": f, "props": props})).unwrap());
+        let shader = json!({"type": "shader", "pattern": "code", "source": "fract(x + time)", "color": "#FF0000", "secondary": "#0000FF"});
+        s.execute("effect.add", &json!({"ids": [r], "effect": shader})).unwrap();
+        f
+    };
+    let (a, b) = (screen(0.0, "A"), screen(300.0, "B"));
+    (s, a, b)
+}
+
+#[test]
+fn a_shader_reading_time_plays_on_through_a_smart_animate() {
+    let (s, a, b) = shaded_pair();
+    let mut ui = Ui::new(s);
+    ui.run("proto.present", json!({"start": a}));
+    ui.frames(2, Vec::new);
+    let p = ui.app.ui.present.as_mut().unwrap();
+    p.anim_cost = Some(|_| 1.0);
+    p.uploaded.clear();
+    p.go(b, Transition::SmartAnimate, 1.0, Easing::Linear, ui.time + 1.0 / 60.0, true, false);
+    for _ in 0..4 {
+        ui.time += 0.1;
+        ui.frame(vec![]);
+    }
+    let p = ui.app.ui.present.as_ref().unwrap();
+    assert!(p.anim.is_some(), "still playing");
+    let frames: Vec<&egui::ColorImage> = p.uploaded.iter().filter(|(id, _)| id.is_none()).map(|(_, img)| img).collect();
+    assert!(frames.len() >= 3, "{} frames", frames.len());
+    assert!(frames.windows(2).all(|w| w[0].pixels != w[1].pixels), "each frame of the transition shows the shader moved on");
+}
+
+#[test]
+fn a_detail_rendering_slower_than_the_display_is_waited_for_while_a_shader_plays() {
+    let (s, a, _) = shaded_pair();
+    let mut doc = s.doc().unwrap().clone();
+    // Tall enough to need a detail at twice the frame's size.
+    doc.get_mut(a).unwrap().height = 9701.0;
+    let ctx = egui::Context::default();
+    let mut p = player_on(doc.clone(), a);
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let go = std::sync::Mutex::new(go_rx);
+    p.detail_worker = Some(super::detail::DetailWorker::with_render(&ctx, move |_| {
+        let _ = go.lock().map(|rx| rx.recv());
+        Some(egui::ColorImage::filled([1, 1], egui::Color32::WHITE))
+    }));
+    let (whole, view) = (figcraft_geom::Rect::new(0.0, 0.0, 200.0, 9701.0), figcraft_geom::Rect::new(0.0, 0.0, 200.0, 860.0));
+    let ask = |p: &mut Presenter, now: f64| {
+        p.detail_texture(&ctx, &doc, a, 2.0, whole, view, false, now);
+        p.detail_asked.map(|asked| asked.seq)
+    };
+    let first = ask(&mut p, 0.0).expect("a detail is asked for");
+    // The shader moves on every display frame while that render is still going.
+    for k in 1..5 {
+        assert_eq!(ask(&mut p, f64::from(k) / 60.0), Some(first), "the render in flight is waited for, not replaced");
+    }
+    go_tx.send(()).unwrap();
+    p.settle_detail(&ctx);
+    assert!(p.detail.is_some(), "it is shown");
+    let next = ask(&mut p, 0.1).expect("a detail is asked for");
+    assert!(next > first, "then the next one is asked for the time now");
+    go_tx.send(()).unwrap();
 }

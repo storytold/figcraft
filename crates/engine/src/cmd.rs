@@ -13,6 +13,7 @@ pub mod layout;
 pub mod library;
 pub mod lists;
 pub mod page;
+pub mod projects;
 pub mod props;
 pub mod proto;
 pub mod proto_actions;
@@ -85,6 +86,7 @@ fn registry() -> &'static Registry {
         list.extend(section::specs());
         list.extend(layout::specs());
         list.extend(file::specs());
+        list.extend(projects::specs());
         list.extend(page::specs());
         list.extend(view::specs());
         list.extend(crate::keymap::specs());
@@ -96,6 +98,7 @@ fn registry() -> &'static Registry {
         list.extend(image::specs());
         list.extend(variables::specs());
         list.extend(variables_io::specs());
+        list.extend(crate::assets::variable_suggest::specs());
         list.extend(component::specs());
         list.extend(library::specs());
         list.extend(proto::specs());
@@ -123,6 +126,7 @@ fn registry() -> &'static Registry {
         list.extend(crate::collab::specs());
         list.extend(crate::branches::specs());
         list.extend(crate::plugins::specs());
+        list.extend(crate::plugin_store::specs());
         list.extend(crate::plugin_directory::specs());
         list.extend(crate::widgets::specs());
         list.extend(crate::live::specs());
@@ -133,10 +137,13 @@ fn registry() -> &'static Registry {
         list.extend(crate::restore::specs());
         list.extend(crate::datafill::specs());
         list.extend(crate::textfit::specs());
+        list.extend(crate::markdown_doc::specs());
         list.extend(crate::board::specs());
         list.extend(crate::board::tape_specs());
+        list.extend(crate::board::sticker_specs());
         list.extend(facilitate::specs());
         list.extend(crate::board_grid::specs());
+        list.extend(crate::timer_music::specs());
         list.extend(crate::board_table::specs());
         list.extend(crate::board_templates::specs());
         let mut index = HashMap::new();

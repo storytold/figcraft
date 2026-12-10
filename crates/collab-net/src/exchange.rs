@@ -15,8 +15,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use figcraft_collab::message::{
-    self, Admin, AdminReply, ClientMsg, HostInfo, LibraryReply, LibraryReq, Manage, OpenHosting, OpenLibrary, OpenPlugins, PROTOCOL, PluginReply,
-    PluginReq, ServerMsg,
+    self, Admin, AdminReply, ClientMsg, HostInfo, LibraryReply, LibraryReq, Manage, OpenHosting, OpenLibrary, OpenPlugins, PROTOCOL, PluginReads,
+    PluginReply, PluginReq, ServerMsg,
 };
 use figcraft_engine::live::{Event, NetReply, NetRequest, Shared, Status};
 
@@ -33,8 +33,9 @@ pub(crate) struct Exchange {
     ready: bool,
     /// A request is out.
     asked: bool,
-    /// The server's plugin directory lists the hosts plugins read from the web.
-    plugin_hosts: bool,
+    /// What the server's plugin directory lists of an entry (the hosts plugins read from the web,
+    /// the team libraries they enable).
+    plugin_lists: PluginReads,
 }
 
 /// What an exchange got: the server's hosting (opened without the key) and the answers to the
@@ -97,7 +98,7 @@ impl Exchange {
     }
 
     fn opened(server: Endpoint, open: ClientMsg, requests: VecDeque<ClientMsg>) -> Self {
-        Self { server, open, requests, answers: Answers::default(), ready: false, asked: false, plugin_hosts: false }
+        Self { server, open, requests, answers: Answers::default(), ready: false, asked: false, plugin_lists: PluginReads::Plain }
     }
 
     /// The connection's first message.
@@ -130,7 +131,7 @@ impl Exchange {
         match m {
             ServerMsg::Refused { reason } => return Err(self.failed(format!("{REFUSED}{reason}"))),
             ServerMsg::Pong => return Ok(None),
-            ServerMsg::Admin(r) if self.asked => self.answers.replies.push(*r),
+            ServerMsg::Admin(r) if self.asked => self.answers.replies.push(r.read()),
             ServerMsg::Admin(r) if !self.ready && matches!(self.open, ClientMsg::Manage(_)) => match *r {
                 AdminReply::Ready => self.ready = true,
                 other => return Err(format!("the server answered {other:?} instead of letting this connection manage files")),
@@ -149,18 +150,20 @@ impl Exchange {
                 self.answers.team = Some((file, token));
             }
             ServerMsg::Plugins(r) if self.asked => self.answers.plugins = Some(r.plain()),
-            ServerMsg::Plugins(r) if !self.ready => match *r {
-                PluginReply::Ready { .. } => self.ready = true,
-                PluginReply::ReadyWithHosts { .. } => (self.ready, self.plugin_hosts) = (true, true),
-                other => return Err(format!("the server answered {other:?} instead of opening its plugin directory")),
+            ServerMsg::Plugins(r) if !self.ready => match r.lists() {
+                Some(lists) => (self.ready, self.plugin_lists) = (true, lists),
+                None => return Err(format!("the server answered {:?} instead of opening its plugin directory", *r)),
             },
             _ => return Err("the server sent something other than an answer".into()),
         }
         self.asked = false;
         let mut next = self.requests.pop_front();
-        // A plugin that reads from the web isn't published where its hosts couldn't be shown.
-        if matches!(next, Some(ClientMsg::Plugins(PluginReq::PublishWithHosts { .. }))) && !self.plugin_hosts {
-            self.answers.plugins = Some(PluginReply::Failed { reason: message::NO_PLUGIN_HOSTS.into() });
+        // A plugin that reads from the web or enables team libraries isn't published where those
+        // couldn't be shown, and an older server can't read a rating.
+        if let Some(ClientMsg::Plugins(req)) = &next
+            && let Some(why) = req.unshown_by(self.plugin_lists)
+        {
+            self.answers.plugins = Some(PluginReply::Failed { reason: why.into() });
             next = None;
         }
         self.asked = next.is_some();
@@ -176,7 +179,7 @@ fn not_published(e: &str) -> Next {
 /// Publish `job` (see the module docs): [`Event::Hosting`] (published without the key),
 /// [`Event::Published`] and, to share, [`Event::Shared`], then the join.
 pub(crate) fn publish(job: Publish) -> Next {
-    let Publish { server, key, name, doc, share } = job;
+    let Publish { server, key, name, doc, share, expires } = job;
     let upload = match requests::upload(&name, &doc) {
         Ok(r) => r,
         Err(e) => return not_published(&e),
@@ -205,7 +208,7 @@ pub(crate) fn publish(job: Publish) -> Next {
                 events.push(Event::Shared(made.and_then(|s| s.ok_or_else(|| "the server didn't make the links".to_string()))));
                 Next::Done(events, Some(edit))
             });
-            share_links(Sharing { server, key, file: published.file, owner, revoke: Vec::new(), create: true }, then)
+            share_links(Sharing { server, key, file: published.file, owner, revoke: Vec::new(), create: true, expires }, then)
         }),
     )
 }
@@ -218,6 +221,8 @@ struct Sharing {
     owner: String,
     revoke: Vec<String>,
     create: bool,
+    /// When the new links stop opening (seconds since 1970; `None`: never).
+    expires: Option<u64>,
 }
 
 /// What [`share_links`] hands the links to.
@@ -226,19 +231,21 @@ type LinksThen = Box<dyn FnOnce(Result<Option<Shared>, String>) -> Next>;
 /// Revoke the links `s.revoke` names, then (to create) make new ones, then a comment link and their
 /// codes, each on a connection of its own; `then` gets the links.
 fn share_links(s: Sharing, then: LinksThen) -> Next {
-    let ex = Exchange::new(s.server.clone(), s.key.as_deref(), &s.file, &s.owner, requests::link_requests(&s.file, &s.revoke, s.create));
+    let ex = Exchange::new(s.server.clone(), s.key.as_deref(), &s.file, &s.owner, requests::link_requests(&s.file, &s.revoke, s.create, s.expires));
     Next::Ask(
         Box::new(ex),
-        Box::new(move |answers| match answers.and_then(|a| requests::made_links(a.replies, s.create)) {
-            Ok(Some(links)) => comment_link(s, links, then),
-            other => then(other.map(|_| None)),
+        Box::new(move |answers| {
+            match answers.map_err(|e| requests::expiry_error(s.expires, e)).and_then(|a| requests::made_links(a.replies, s.create)) {
+                Ok(Some(links)) => comment_link(s, links, then),
+                other => then(other.map(|_| None)),
+            }
         }),
     )
 }
 
 /// Ask for a comment link beside `links`, then for their codes.
 fn comment_link(s: Sharing, mut links: requests::Links, then: LinksThen) -> Next {
-    let ex = Exchange::new(s.server.clone(), s.key.as_deref(), &s.file, &s.owner, requests::comment_request(&s.file));
+    let ex = Exchange::new(s.server.clone(), s.key.as_deref(), &s.file, &s.owner, requests::comment_request(&s.file, s.expires));
     Next::Ask(
         Box::new(ex),
         Box::new(move |made| {
@@ -343,12 +350,12 @@ pub(crate) fn background(job: u64, req: NetRequest) -> Option<Next> {
                 )
             }
         },
-        NetRequest::Share { server, file, owner, revoke, create } => match Endpoint::parse(&server) {
+        NetRequest::Share { server, file, owner, revoke, create, expires } => match Endpoint::parse(&server) {
             Err(e) => answer(NetReply::Share(Err(e))),
             // As the server's operator when the address carries its key, else as the file's owner.
             Ok((server, query)) => {
                 let key = requests::server_key(None, query);
-                share_links(Sharing { server, key, file, owner, revoke, create }, Box::new(move |r| answer(NetReply::Share(r))))
+                share_links(Sharing { server, key, file, owner, revoke, create, expires }, Box::new(move |r| answer(NetReply::Share(r))))
             }
         },
         NetRequest::Library { link, req } => ask_library(&link, req, Box::new(move |r| answer(NetReply::Library(r)))),

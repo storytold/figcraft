@@ -61,7 +61,7 @@ status = "draft — needs native review"
 
 "% of all commits" = "% del total de commits"
 "(no longer published)" = "(ya no publicado)"
-"({n} warnings: some entries were skipped)" = { one = "({n} advertencia: se omitieron algunas entradas)", other = "({n} advertencias: se omitieron algunas entradas)" }
+"({n} warnings: some entries were skipped)" = { one = "({n} advertencia: se omitieron algunas entradas)", many = "({n} de advertencias: se omitieron algunas entradas)", other = "({n} advertencias: se omitieron algunas entradas)" }
 "+ Create variable" = "+ Crear variable"
 ", changed" = ", cambiado"
 ".fig (experimental)" = ".fig (experimental)"
@@ -543,13 +543,13 @@ status = "draft — needs native review"
 "Export settings" = "Ajustes de exportación"
 "Export variables" = "Exportar variables"
 "Export {name}" = "Exportar {name}"
-"Export {n} layers" = { one = "Exportar {n} capa", other = "Exportar {n} capas" }
+"Export {n} layers" = { one = "Exportar {n} capa", many = "Exportar {n} de capas", other = "Exportar {n} capas" }
 "Exported {file}" = "Exportado: {file}"
 "Exported {name}" = "{name} exportado"
-"Exported {name}; {n} kinds of content were changed or left out" = { one = "{name} exportado; se cambió u omitió {n} tipo de contenido", other = "{name} exportado; se cambiaron u omitieron {n} tipos de contenido" }
-"Exported {name}; {n} kinds of content were left out" = { one = "{name} exportado; se omitió {n} tipo de contenido", other = "{name} exportado; se omitieron {n} tipos de contenido" }
-"Exported {n} files" = { one = "{n} archivo exportado", other = "{n} archivos exportados" }
-"Exported {n} files; some content was changed or left out" = { one = "{n} archivo exportado; se cambió u omitió parte del contenido", other = "{n} archivos exportados; se cambió u omitió parte del contenido" }
+"Exported {name}; {n} kinds of content were changed or left out" = { one = "{name} exportado; se cambió u omitió {n} tipo de contenido", many = "{name} exportado; se cambiaron u omitieron {n} de tipos de contenido", other = "{name} exportado; se cambiaron u omitieron {n} tipos de contenido" }
+"Exported {name}; {n} kinds of content were left out" = { one = "{name} exportado; se omitió {n} tipo de contenido", many = "{name} exportado; se omitieron {n} de tipos de contenido", other = "{name} exportado; se omitieron {n} tipos de contenido" }
+"Exported {n} files" = { one = "{n} archivo exportado", many = "{n} de archivos exportados", other = "{n} archivos exportados" }
+"Exported {n} files; some content was changed or left out" = { one = "{n} archivo exportado; se cambió u omitió parte del contenido", many = "{n} de archivos exportados; se cambió u omitió parte del contenido", other = "{n} archivos exportados; se cambió u omitió parte del contenido" }
 "Export…" = "Exportar…"
 "Expose properties to instances" = "Exponer propiedades a las instancias"
 "Exposure" = "Exposición"
@@ -562,6 +562,9 @@ status = "draft — needs native review"
 "False" = "Falso"
 "Feb" = "feb"
 "Fetching from the server…" = "Obteniendo del servidor…"
+"Rate {n} stars" = { one = "Valorar con {n} estrella", many = "Valorar con {n} de estrellas", other = "Valorar con {n} estrellas" }
+"Rated {name} {n} stars" = { one = "{name} valorado con {n} estrella", many = "{name} valorado con {n} de estrellas", other = "{name} valorado con {n} estrellas" }
+"{average} ({n} ratings)" = { one = "{average} ({n} valoración)", many = "{average} ({n} de valoraciones)", other = "{average} ({n} valoraciones)" }
 "FigCraft couldn't open its window: {error}" = "FigCraft no pudo abrir su ventana: {error}"
 "FigCraft doesn't support every feature of these files yet. The notes list what was left out or changed in the imported copy; the original file is unchanged." = "FigCraft aún no admite todas las funciones de estos archivos. Las notas indican qué se omitió o cambió en la copia importada; el archivo original no se modifica."
 "File" = "Archivo"
@@ -569,7 +572,7 @@ status = "draft — needs native review"
 "File not found" = "No se encuentra el archivo"
 "File published" = "Archivo publicado"
 "Files aren't end-to-end encrypted: the server's operator can read them." = "Los archivos no tienen cifrado de extremo a extremo: el operador del servidor puede leerlos."
-"Files nobody opens for {n} days are deleted." = { one = "Los archivos que nadie abre en {n} día se eliminan.", other = "Los archivos que nadie abre en {n} días se eliminan." }
+"Files nobody opens for {n} days are deleted." = { one = "Los archivos que nadie abre en {n} día se eliminan.", many = "Los archivos que nadie abre en {n} de días se eliminan.", other = "Los archivos que nadie abre en {n} días se eliminan." }
 "Fill" = "Relleno"
 "Fill (fr)" = "Llenar (fr)"
 "Fill container" = "Llenar contenedor"
@@ -703,7 +706,7 @@ status = "draft — needs native review"
 "Import variables" = "Importar variables"
 "Imported document" = "Documento importado"
 "Imported {name}" = "{name} importado"
-"Imported {n} new variables, updated {updated}" = { one = "Variables importadas: {n} nueva; actualizadas: {updated}", other = "Variables importadas: {n} nuevas; actualizadas: {updated}" }
+"Imported {n} new variables, updated {updated}" = { one = "Variables importadas: {n} nueva; actualizadas: {updated}", many = "Variables importadas: {n} nuevas; actualizadas: {updated}", other = "Variables importadas: {n} nuevas; actualizadas: {updated}" }
 "Import…" = "Importar…"
 "In an instance, this comes from the main component" = "En una instancia, esto viene del componente principal"
 "In the browser you can join sessions the desktop app hosts and files on a FigCraft server. A page opened over https reaches other computers only through wss:// links (a server behind TLS)." = "En el navegador puedes unirte a sesiones alojadas por la app de escritorio y a archivos de un servidor FigCraft. Una página abierta por https solo llega a otros equipos mediante enlaces wss:// (un servidor con TLS)."
@@ -1024,7 +1027,7 @@ status = "draft — needs native review"
 "Opened as a new document" = "Abierto como un documento nuevo"
 "Opened “{name}” in a new tab" = "“{name}” abierta en una pestaña nueva"
 "Opening the file…" = "Abriendo el archivo…"
-"Opening {n} files as new files" = { one = "Abriendo como archivo nuevo", other = "Abriendo {n} archivos como archivos nuevos" }
+"Opening {n} files as new files" = { one = "Abriendo como archivo nuevo", many = "Abriendo {n} de archivos como archivos nuevos", other = "Abriendo {n} archivos como archivos nuevos" }
 "Open|comments" = "Abiertos"
 "Options" = "Opciones"
 "Orange" = "Naranja"
@@ -1074,7 +1077,7 @@ status = "draft — needs native review"
 "Paste here" = "Pegar aquí"
 "Paste stroke" = "Pegar trazo"
 "Paste to replace" = "Pegar para reemplazar"
-"Pasted design layers; {n} kinds of content were left out" = { one = "Capas de diseño pegadas; se omitió {n} tipo de contenido", other = "Capas de diseño pegadas; se omitieron {n} tipos de contenido" }
+"Pasted design layers; {n} kinds of content were left out" = { one = "Capas de diseño pegadas; se omitió {n} tipo de contenido", many = "Capas de diseño pegadas; se omitieron {n} de tipos de contenido", other = "Capas de diseño pegadas; se omitieron {n} tipos de contenido" }
 "Pattern" = "Patrón"
 "Pattern alignment" = "Alineación del patrón"
 "Pattern scale" = "Escala del patrón"
@@ -1275,6 +1278,7 @@ status = "draft — needs native review"
 "Save files automatically" = "Guardar archivos automáticamente"
 "Search templates" = "Buscar plantillas"
 "See all templates" = "Ver todas las plantillas"
+"See all {n} colors" = { one = "Ver {n} color", many = "Ver los {n} de colores", other = "Ver los {n} colores" }
 "Select layers and they space themselves as their content changes" = "Selecciona capas y se espaciarán solas cuando cambie su contenido"
 "SHA-256: {sha}…" = "SHA-256: {sha}…"
 "Same as layer" = "Igual que la capa"
@@ -1484,8 +1488,8 @@ status = "draft — needs native review"
 "Swap to {name}" = "Intercambiar por {name}"
 "Swap width and height" = "Intercambiar ancho y alto"
 "Swapped instance" = "Instancia intercambiada"
-"Swapped {n} assets" = { one = "{n} recurso intercambiado", other = "{n} recursos intercambiados" }
-"Swapped {n} assets; {missed} had no match and still use the old library" = { one = "{n} recurso intercambiado; {missed} sin coincidencia siguen usando la biblioteca anterior", other = "{n} recursos intercambiados; {missed} sin coincidencia siguen usando la biblioteca anterior" }
+"Swapped {n} assets" = { one = "{n} recurso intercambiado", many = "{n} de recursos intercambiados", other = "{n} recursos intercambiados" }
+"Swapped {n} assets; {missed} had no match and still use the old library" = { one = "{n} recurso intercambiado; {missed} sin coincidencia siguen usando la biblioteca anterior", many = "{n} de recursos intercambiados; {missed} sin coincidencia siguen usando la biblioteca anterior", other = "{n} recursos intercambiados; {missed} sin coincidencia siguen usando la biblioteca anterior" }
 "Sweep" = "Barrido"
 "System" = "Sistema"
 "Tab / Shift+Tab" = "Tab / Shift+Tab"
@@ -1716,7 +1720,7 @@ status = "draft — needs native review"
 "Zoom to selection" = "Zoom a la selección"
 "Zoom tool: click to zoom in, drag an area" = "Herramienta de zoom: clic para acercar, arrastra un área"
 "Zoom tool: zoom out" = "Herramienta de zoom: alejar"
-"and {n} more" = { one = "y {n} más", other = "y {n} más" }
+"and {n} more" = { one = "y {n} más", many = "y {n} más", other = "y {n} más" }
 "bleed marks" = "marcas de sangrado"
 "by {author}" = "de {author}"
 "call any command its access allows" = "llamar a cualquier comando que su acceso permita"
@@ -1868,40 +1872,40 @@ status = "draft — needs native review"
 "{name}, in a live session" = "{name}, en una sesión en vivo"
 "{name}, online, open only to you" = "{name}, en línea, abierto solo para ti"
 "{name}, {kind}, {w} by {h}, selected" = "{name}, {kind}, {w} por {h}, seleccionado"
-"{n} added" = { one = "{n} añadida", other = "{n} añadidas" }
-"{n} autosave versions" = { one = "{n} versión autoguardada", other = "{n} versiones autoguardadas" }
-"{n} changed" = { one = "{n} cambiada", other = "{n} cambiadas" }
-"{n} columns" = { one = "{n} columna", other = "{n} columnas" }
-"{n} components" = { one = "{n} componente", other = "{n} componentes" }
-"{n} components and styles have newer versions" = { one = "{n} componente o estilo tiene una versión más reciente", other = "{n} componentes y estilos tienen versiones más recientes" }
-"{n} conflicts to resolve" = { one = "{n} conflicto por resolver", other = "{n} conflictos por resolver" }
-"{n} days ago" = { one = "hace {n} día", other = "hace {n} días" }
-"{n} files" = { one = "{n} archivo", other = "{n} archivos" }
-"{n} hours ago" = { one = "hace {n} hora", other = "hace {n} horas" }
-"{n} instances" = { one = "{n} instancia", other = "{n} instancias" }
-"{n} layers" = { one = "{n} capa", other = "{n} capas" }
-"{n} layers as one file" = { one = "{n} capa como un solo archivo", other = "{n} capas como un solo archivo" }
-"{n} layers selected" = { one = "{n} capa seleccionada", other = "{n} capas seleccionadas" }
-"{n} layers · {parts}" = { one = "{n} capa · {parts}", other = "{n} capas · {parts}" }
-"{n} matches" = { one = "{n} coincidencia", other = "{n} coincidencias" }
+"{n} added" = { one = "{n} añadida", many = "{n} añadidas", other = "{n} añadidas" }
+"{n} autosave versions" = { one = "{n} versión autoguardada", many = "{n} de versiones autoguardadas", other = "{n} versiones autoguardadas" }
+"{n} changed" = { one = "{n} cambiada", many = "{n} cambiadas", other = "{n} cambiadas" }
+"{n} columns" = { one = "{n} columna", many = "{n} de columnas", other = "{n} columnas" }
+"{n} components" = { one = "{n} componente", many = "{n} de componentes", other = "{n} componentes" }
+"{n} components and styles have newer versions" = { one = "{n} componente o estilo tiene una versión más reciente", many = "{n} de componentes y estilos tienen versiones más recientes", other = "{n} componentes y estilos tienen versiones más recientes" }
+"{n} conflicts to resolve" = { one = "{n} conflicto por resolver", many = "{n} de conflictos por resolver", other = "{n} conflictos por resolver" }
+"{n} days ago" = { one = "hace {n} día", many = "hace {n} de días", other = "hace {n} días" }
+"{n} files" = { one = "{n} archivo", many = "{n} de archivos", other = "{n} archivos" }
+"{n} hours ago" = { one = "hace {n} hora", many = "hace {n} de horas", other = "hace {n} horas" }
+"{n} instances" = { one = "{n} instancia", many = "{n} de instancias", other = "{n} instancias" }
+"{n} layers" = { one = "{n} capa", many = "{n} de capas", other = "{n} capas" }
+"{n} layers as one file" = { one = "{n} capa como un solo archivo", many = "{n} de capas como un solo archivo", other = "{n} capas como un solo archivo" }
+"{n} layers selected" = { one = "{n} capa seleccionada", many = "{n} de capas seleccionadas", other = "{n} capas seleccionadas" }
+"{n} layers · {parts}" = { one = "{n} capa · {parts}", many = "{n} de capas · {parts}", other = "{n} capas · {parts}" }
+"{n} matches" = { one = "{n} coincidencia", many = "{n} de coincidencias", other = "{n} coincidencias" }
 "{n} min" = "{n} min"
-"{n} minutes ago" = { one = "hace {n} minuto", other = "hace {n} minutos" }
-"{n} months ago" = { one = "hace {n} mes", other = "hace {n} meses" }
-"{n} more notes omitted from this report" = { one = "{n} nota más omitida de este informe", other = "{n} notas más omitidas de este informe" }
+"{n} minutes ago" = { one = "hace {n} minuto", many = "hace {n} de minutos", other = "hace {n} minutos" }
+"{n} months ago" = { one = "hace {n} mes", many = "hace {n} de meses", other = "hace {n} meses" }
+"{n} more notes omitted from this report" = { one = "{n} nota más omitida de este informe", many = "{n} de notas más omitidas de este informe", other = "{n} notas más omitidas de este informe" }
 "{n} of {total}" = "{n} de {total}"
-"{n} people joined" = { one = "{n} persona se ha unido", other = "{n} personas se han unido" }
-"{n} preferred components" = { one = "{n} componente preferido", other = "{n} componentes preferidos" }
-"{n} ready" = { one = "{n} listo", other = "{n} listos" }
-"{n} removed" = { one = "{n} eliminada", other = "{n} eliminadas" }
-"{n} replies" = { one = "{n} respuesta", other = "{n} respuestas" }
-"{n} rows" = { one = "{n} fila", other = "{n} filas" }
-"{n} styles" = { one = "{n} estilo", other = "{n} estilos" }
-"{n} text layers" = { one = "{n} capa de texto", other = "{n} capas de texto" }
-"{n} variables" = { one = "{n} variable", other = "{n} variables" }
-"{n} votes" = { one = "{n} voto", other = "{n} votos" }
-"{n} votes left" = { one = "Te queda {n} voto", other = "Te quedan {n} votos" }
-"{n} weeks ago" = { one = "hace {n} semana", other = "hace {n} semanas" }
-"{n} years ago" = { one = "hace {n} año", other = "hace {n} años" }
+"{n} people joined" = { one = "{n} persona se ha unido", many = "{n} de personas se han unido", other = "{n} personas se han unido" }
+"{n} preferred components" = { one = "{n} componente preferido", many = "{n} de componentes preferidos", other = "{n} componentes preferidos" }
+"{n} ready" = { one = "{n} listo", many = "{n} listos", other = "{n} listos" }
+"{n} removed" = { one = "{n} eliminada", many = "{n} eliminadas", other = "{n} eliminadas" }
+"{n} replies" = { one = "{n} respuesta", many = "{n} de respuestas", other = "{n} respuestas" }
+"{n} rows" = { one = "{n} fila", many = "{n} de filas", other = "{n} filas" }
+"{n} styles" = { one = "{n} estilo", many = "{n} de estilos", other = "{n} estilos" }
+"{n} text layers" = { one = "{n} capa de texto", many = "{n} de capas de texto", other = "{n} capas de texto" }
+"{n} variables" = { one = "{n} variable", many = "{n} de variables", other = "{n} variables" }
+"{n} votes" = { one = "{n} voto", many = "{n} de votos", other = "{n} votos" }
+"{n} votes left" = { one = "Te queda {n} voto", many = "Te quedan {n} de votos", other = "Te quedan {n} votos" }
+"{n} weeks ago" = { one = "hace {n} semana", many = "hace {n} de semanas", other = "hace {n} semanas" }
+"{n} years ago" = { one = "hace {n} año", many = "hace {n} de años", other = "hace {n} años" }
 "{n}d" = "{n} d"
 "{n}h" = "{n} h"
 "{n}m" = "{n} min"
@@ -2147,7 +2151,7 @@ status = "draft — needs native review"
 "Custom order" = "Orden personalizado"
 "Uno Platform theme resources…" = "Recursos de tema de Uno Platform…"
 "Calculated from other variables; it follows them" = "Calculada a partir de otras variables; las sigue"
-"Change style ({n} local changes)" = { one = "Cambiar estilo ({n} cambio local)", other = "Cambiar estilo ({n} cambios locales)" }
+"Change style ({n} local changes)" = { one = "Cambiar estilo ({n} cambio local)", many = "Cambiar estilo ({n} de cambios locales)", other = "Cambiar estilo ({n} cambios locales)" }
 "Close {name}" = "Cerrar {name}"
 "Code block" = "Bloque de código"
 "Collapse layers" = "Contraer capas"
@@ -2155,7 +2159,6 @@ status = "draft — needs native review"
 "Compare with current version" = "Comparar con la versión actual"
 "Compare with previous version" = "Comparar con la versión anterior"
 "Contrast: no solid color behind" = "Contraste: no hay un color sólido detrás"
-"Contrast {ratio}:1" = "Contraste {ratio}:1"
 "Contrast {ratio}:1, fails {level}" = "Contraste {ratio}:1, no cumple {level}"
 "Contrast {ratio}:1, passes {level}" = "Contraste {ratio}:1, cumple {level}"
 "The contrast can't be told when a gradient, image or blend mode is in this fill or behind the layer" = "No se puede saber el contraste cuando hay un degradado, una imagen o un modo de fusión en este relleno o detrás de la capa"
@@ -2201,9 +2204,9 @@ status = "draft — needs native review"
 "{name}\nClick to place it in the middle of the view." = "{name}\nHaz clic para colocarlo en el centro de la vista."
 "{name} ({licence})" = "{name} ({licence})"
 "{name} is not an image this app reads: {error}" = "{name} no es una imagen que esta aplicación pueda leer: {error}"
-"{n} files couldn't be reopened" = { one = "No se pudo volver a abrir {n} archivo", other = "No se pudieron volver a abrir {n} archivos" }
-"{n} layers as PNGs in an app project's folders" = { one = "{n} capa como PNG en las carpetas de un proyecto de aplicación", other = "{n} capas como PNG en las carpetas de un proyecto de aplicación" }
-"{n} layers were left out: too many files for one export" = { one = "Se omitió {n} capa: demasiados archivos para una exportación", other = "Se omitieron {n} capas: demasiados archivos para una exportación" }
+"{n} files couldn't be reopened" = { one = "No se pudo volver a abrir {n} archivo", many = "No se pudieron volver a abrir {n} de archivos", other = "No se pudieron volver a abrir {n} archivos" }
+"{n} layers as PNGs in an app project's folders" = { one = "{n} capa como PNG en las carpetas de un proyecto de aplicación", many = "{n} de capas como PNG en las carpetas de un proyecto de aplicación", other = "{n} capas como PNG en las carpetas de un proyecto de aplicación" }
+"{n} layers were left out: too many files for one export" = { one = "Se omitió {n} capa: demasiados archivos para una exportación", many = "Se omitieron {n} de capas: demasiados archivos para una exportación", other = "Se omitieron {n} capas: demasiados archivos para una exportación" }
 "{n} s" = "{n} s"
 "≈ ${cost} at API rates" = "≈ ${cost} a tarifas de API"
 "⌘ click a padding field" = "⌘ clic en un campo de relleno interior"
@@ -2214,7 +2217,7 @@ status = "draft — needs native review"
 "Scrubbing at 1x" = "Arrastre a 1x"
 "Scrubbing at 1/2" = "Arrastre a 1/2"
 "Scrubbing at 1/4" = "Arrastre a 1/4"
-"Delete {n} variables" = { one = "Eliminar {n} variable", other = "Eliminar {n} variables" }
+"Delete {n} variables" = { one = "Eliminar {n} variable", many = "Eliminar {n} de variables", other = "Eliminar {n} variables" }
 "Move out of any group" = "Sacar de cualquier grupo"
 "Move to group {group}" = "Mover al grupo {group}"
 "Scope: all supported properties" = "Ámbito: todas las propiedades compatibles"
@@ -2271,7 +2274,7 @@ status = "draft — needs native review"
 "Exact envelope" = "Envolvente exacta"
 "Expand the interface" = "Ampliar la interfaz"
 "Export to folder…" = "Exportar a una carpeta…"
-"Exported {file} with {n} warnings, first: {warning}" = { one = "{file} exportado con {n} aviso: {warning}", other = "{file} exportado con {n} avisos, el primero: {warning}" }
+"Exported {file} with {n} warnings, first: {warning}" = { one = "{file} exportado con {n} aviso: {warning}", many = "{file} exportado con {n} de avisos, el primero: {warning}", other = "{file} exportado con {n} avisos, el primero: {warning}" }
 "FigCraft stopped because of an internal error." = "FigCraft se detuvo por un error interno."
 "File ID copied" = "ID del archivo copiado"
 "Fit to text" = "Ajustar al texto"
@@ -2346,7 +2349,7 @@ status = "draft — needs native review"
 "PhotoCraft couldn't be started, so the image is shown in its folder: save it from any image editor to update the layer." = "No se pudo iniciar PhotoCraft, así que la imagen se muestra en su carpeta: guárdala desde cualquier editor de imágenes para actualizar la capa."
 "Python" = "Python"
 "Quality" = "Calidad"
-"Reopened {n} unsaved files from the app's last run: save them to keep them" = { one = "Se volvió a abrir un archivo sin guardar de la última ejecución de la aplicación: guárdalo para conservarlo", other = "Se volvieron a abrir {n} archivos sin guardar de la última ejecución de la aplicación: guárdalos para conservarlos" }
+"Reopened {n} unsaved files from the app's last run: save them to keep them" = { one = "Se volvió a abrir un archivo sin guardar de la última ejecución de la aplicación: guárdalo para conservarlo", many = "Se volvieron a abrir {n} de archivos sin guardar de la última ejecución de la aplicación: guárdalos para conservarlos", other = "Se volvieron a abrir {n} archivos sin guardar de la última ejecución de la aplicación: guárdalos para conservarlos" }
 "Redraw layers while dragging" = "Redibujar las capas al arrastrar"
 "Redraw layers while dragging off: only the outline moves" = "Redibujar las capas al arrastrar desactivado: solo se mueve el contorno"
 "Redraw layers while dragging on" = "Redibujar las capas al arrastrar activado"
@@ -2425,7 +2428,7 @@ status = "draft — needs native review"
 "This server doesn't count detached instances" = "Este servidor no cuenta las instancias separadas"
 "Select a row, a column or a full grid of three or more layers, outside an auto layout flow" = "Selecciona una fila, una columna o una cuadrícula completa de tres o más capas, fuera de un flujo de diseño automático"
 "TypeScript" = "TypeScript"
-"Unfold {n} topics" = { one = "Desplegar {n} tema", other = "Desplegar {n} temas" }
+"Unfold {n} topics" = { one = "Desplegar {n} tema", many = "Desplegar {n} de temas", other = "Desplegar {n} temas" }
 "Unlock all" = "Desbloquear todo"
 "Unsaved changes were not kept. Reload the page to start again." = "No se conservaron los cambios sin guardar. Vuelve a cargar la página para empezar de nuevo."
 "Unsaved files can't be kept on this computer right now: quitting asks to save them." = "Ahora mismo no se pueden conservar archivos sin guardar en este ordenador: al salir se pide guardarlos."
@@ -2461,7 +2464,7 @@ status = "draft — needs native review"
 "table cells were snapped to their table's rows and columns" = "las celdas de tabla se ajustaron a las filas y columnas de su tabla"
 "tables whose rows and columns couldn't be told kept their cells' saved bounds" = "las tablas cuyas filas y columnas no se pudieron distinguir conservaron los límites guardados de sus celdas"
 "the page hosting FigCraft opened another file before confirming it" = "la página que aloja FigCraft abrió otro archivo antes de confirmarlo"
-"the page hosting FigCraft didn't confirm it within {n} seconds" = { one = "la página que aloja FigCraft no lo confirmó en {n} segundo", other = "la página que aloja FigCraft no lo confirmó en {n} segundos" }
+"the page hosting FigCraft didn't confirm it within {n} seconds" = { one = "la página que aloja FigCraft no lo confirmó en {n} segundo", many = "la página que aloja FigCraft no lo confirmó en {n} de segundos", other = "la página que aloja FigCraft no lo confirmó en {n} segundos" }
 "variable-bound vector region paints keep resolved appearance; live bindings were left out" = "las pinturas de región vectorial vinculadas a variables conservan su aspecto resuelto; se omitieron los vínculos activos"
 "vector region paint data exceeded import limits and was skipped" = "los datos de pintura de región vectorial superaron los límites de importación y se omitieron"
 "vector region references a missing fill style; layer fill used" = "una región vectorial hace referencia a un estilo de relleno que falta; se usó el relleno de la capa"
@@ -2472,10 +2475,10 @@ status = "draft — needs native review"
 "{name} wasn't saved: {why}" = "{name} no se guardó: {why}"
 "Preferences weren't saved: {why}" = "No se guardaron las preferencias: {why}"
 "{name}, branch of {file}" = "{name}, rama de {file}"
-"{n} assets couldn't be exported" = { one = "No se pudo exportar {n} recurso", other = "No se pudieron exportar {n} recursos" }
-"{n} detached" = { one = "{n} separada", other = "{n} separadas" }
-"{n} inserted" = { one = "{n} insertada", other = "{n} insertadas" }
-"{n} text layers aren't math and stayed as they were" = { one = "{n} capa de texto no es una fórmula y se quedó como estaba", other = "{n} capas de texto no son fórmulas y se quedaron como estaban" }
+"{n} assets couldn't be exported" = { one = "No se pudo exportar {n} recurso", many = "No se pudieron exportar {n} de recursos", other = "No se pudieron exportar {n} recursos" }
+"{n} detached" = { one = "{n} separada", many = "{n} separadas", other = "{n} separadas" }
+"{n} inserted" = { one = "{n} insertada", many = "{n} insertadas", other = "{n} insertadas" }
+"{n} text layers aren't math and stayed as they were" = { one = "{n} capa de texto no es una fórmula y se quedó como estaba", many = "{n} de capas de texto no son fórmulas y se quedaron como estaban", other = "{n} capas de texto no son fórmulas y se quedaron como estaban" }
 "{period}: {counts}" = "{period}: {counts}"
 "{time} / {duration}" = "{time} / {duration}"
 "{used} · {detached}" = "{used} · {detached}"
@@ -2504,7 +2507,7 @@ status = "draft — needs native review"
 "Load shortcuts from a file" = "Cargar atajos desde un archivo"
 "Save your shortcuts to a file" = "Guardar tus atajos en un archivo"
 "Shortcuts loaded" = "Atajos cargados"
-"Shortcuts loaded; {n} entries were left out (listed in the notifications)" = { one = "Atajos cargados; se omitió {n} entrada (aparece en las notificaciones)", other = "Atajos cargados; se omitieron {n} entradas (aparecen en las notificaciones)" }
+"Shortcuts loaded; {n} entries were left out (listed in the notifications)" = { one = "Atajos cargados; se omitió {n} entrada (aparece en las notificaciones)", many = "Atajos cargados; se omitieron {n} de entradas (aparecen en las notificaciones)", other = "Atajos cargados; se omitieron {n} entradas (aparecen en las notificaciones)" }
 "Left out of the shortcuts loaded: {warning}" = "Omitido de los atajos cargados: {warning}"
 "{name} is too large to be a shortcuts file." = "{name} es demasiado grande para ser un archivo de atajos."
 "{key} release" = "Soltar {key}"
@@ -2516,7 +2519,7 @@ status = "draft — needs native review"
 "Optional" = "Opcional"
 "Preparing the upload…" = "Preparando la subida…"
 "Uploading {sent} of {total} ({percent}%)" = "Subiendo {sent} de {total} ({percent} %)"
-"Waiting for the server to confirm {n} changes…" = { one = "Esperando a que el servidor confirme {n} cambio…", other = "Esperando a que el servidor confirme {n} cambios…" }
+"Waiting for the server to confirm {n} changes…" = { one = "Esperando a que el servidor confirme {n} cambio…", many = "Esperando a que el servidor confirme {n} de cambios…", other = "Esperando a que el servidor confirme {n} cambios…" }
 "Waiting for the server to confirm…" = "Esperando a que el servidor confirme…"
 "code blocks in a language FigCraft doesn't highlight show as plain text" = "los bloques de código en un lenguaje que FigCraft no resalta se muestran como texto sin formato"
 "code blocks whose layers are damaged import as frames with their text" = "los bloques de código con capas dañadas se importan como marcos con su texto"
@@ -2532,20 +2535,27 @@ status = "draft — needs native review"
 "stamps whose layers are damaged import as frames with their layers" = "los sellos con capas dañadas se importan como marcos con sus capas"
 "tables whose cells don't fill a grid import as frames with their cells" = "las tablas cuyas celdas no llenan una cuadrícula se importan como marcos con sus celdas"
 "tables with merged cells import as frames with their cells" = "las tablas con celdas combinadas se importan como marcos con sus celdas"
-"{n} changes not saved to the server yet" = { one = "{n} cambio aún sin guardar en el servidor", other = "{n} cambios aún sin guardar en el servidor" }
+"{n} changes not saved to the server yet" = { one = "{n} cambio aún sin guardar en el servidor", many = "{n} de cambios aún sin guardar en el servidor", other = "{n} cambios aún sin guardar en el servidor" }
 "Find by drawing" = "Buscar dibujando"
 "Clear drawing" = "Borrar dibujo"
 "Drawing area" = "Área de dibujo"
 "Draw an icon here" = "Dibuja un icono aquí"
 "Empty. Drag in it to draw an icon's shape; the icons most like it come first." = "Vacía. Arrastra en ella para dibujar la forma de un icono; los iconos más parecidos aparecen primero."
 "Most like your drawing first." = "Primero los más parecidos a tu dibujo."
-"{n} strokes drawn" = { one = "{n} trazo dibujado", other = "{n} trazos dibujados" }
+"{n} strokes drawn" = { one = "{n} trazo dibujado", many = "{n} de trazos dibujados", other = "{n} trazos dibujados" }
 "Draw an icon's shape to find icons like it." = "Dibuja la forma de un icono para encontrar iconos parecidos."
 "That's a single dot. Draw the icon's shape to find icons like it." = "Eso es un solo punto. Dibuja la forma del icono para encontrar iconos parecidos."
 "The drawing has too many points. Clear it and draw again." = "El dibujo tiene demasiados puntos. Bórralo y vuelve a dibujar."
 "The drawing can't be read. Clear it and draw again." = "No se puede leer el dibujo. Bórralo y vuelve a dibujar."
 "Getting the icons ready to compare with your drawing…" = "Preparando los iconos para compararlos con tu dibujo…"
 "None of these icons could be compared with a drawing. Search them by name instead." = "Ninguno de estos iconos se pudo comparar con un dibujo. Búscalos por nombre."
+"Folder deleted; its {n} files are kept" = { one = "Carpeta eliminada; se conserva su {n} archivo", many = "Carpeta eliminada; se conservan sus {n} de archivos", other = "Carpeta eliminada; se conservan sus {n} archivos" }
+"Its {n} files stay in All projects, in no folder." = { one = "Su {n} archivo queda en Todos los proyectos, sin carpeta.", many = "Sus {n} de archivos quedan en Todos los proyectos, sin carpeta.", other = "Sus {n} archivos quedan en Todos los proyectos, sin carpeta." }
+"Remove {n} files from your projects?" = { one = "¿Quitar {n} archivo de tus proyectos?", many = "¿Quitar {n} de archivos de tus proyectos?", other = "¿Quitar {n} archivos de tus proyectos?" }
+"Your folders had {n} broken references: they were repaired (the original file is kept at {path})" = { one = "Tus carpetas tenían {n} referencia rota: se reparó (el archivo original se conserva en {path})", many = "Tus carpetas tenían {n} de referencias rotas: se repararon (el archivo original se conserva en {path})", other = "Tus carpetas tenían {n} referencias rotas: se repararon (el archivo original se conserva en {path})" }
+"Your folders had {n} broken references: they were repaired, but the original file couldn't be kept aside, so changes won't be saved: {error}" = { one = "Tus carpetas tenían {n} referencia rota: se reparó, pero no se pudo apartar el archivo original, así que los cambios no se guardarán: {error}", many = "Tus carpetas tenían {n} de referencias rotas: se repararon, pero no se pudo apartar el archivo original, así que los cambios no se guardarán: {error}", other = "Tus carpetas tenían {n} referencias rotas: se repararon, pero no se pudo apartar el archivo original, así que los cambios no se guardarán: {error}" }
+"{n} files go in it" = { one = "{n} archivo irá en ella", many = "{n} de archivos irán en ella", other = "{n} archivos irán en ella" }
+"{n} folders" = { one = "{n} carpeta", many = "{n} de carpetas", other = "{n} carpetas" }
 
 [commands]
 "file.refresh" = "Volver a cargar los archivos guardados"

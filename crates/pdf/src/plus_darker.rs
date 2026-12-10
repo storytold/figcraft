@@ -42,7 +42,7 @@ pub(crate) fn uses_plus_darker(n: &Node) -> bool {
         || paints(&n.fills)
         || (n.has_visible_stroke() && paints(&n.strokes))
         || kind
-        || n.effects.iter().filter(|e| e.visible).any(|e| match &e.kind {
+        || n.effects.iter().filter(|e| e.shows()).any(|e| match &e.kind {
             EffectKind::DropShadow(s) | EffectKind::InnerShadow(s) => s.blend == BlendMode::PlusDarker,
             _ => false,
         })
@@ -72,7 +72,7 @@ pub(crate) fn own_layer(doc: &Document, n: &Node) -> bool {
     }
     let plain_blend = matches!(n.blend, BlendMode::Normal | BlendMode::PassThrough);
     let opaque = n.opacity >= 0.999;
-    let effects = || n.effects.iter().filter(|e| e.visible);
+    let effects = || n.effects.iter().filter(|e| e.shows());
     if !(opaque && plain_blend && !n.isolates_children()) {
         return true;
     }
@@ -347,6 +347,7 @@ fn draw_roots(scene: &Document, roots: &[NodeId], view: &View, under: Option<&ba
         magnified_image_pixels: false,
         under,
         time: 0.0,
+        live: figcraft_render::Live::default(),
         casting: false,
         masking: false,
         dark_sections: false,

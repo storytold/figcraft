@@ -102,6 +102,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "set_properties",
     "inspect_document",
     "get_node",
+    "design_documents",
     "design_context",
     "export_assets",
     "compare_design",
@@ -130,6 +131,7 @@ const DOCUMENT_TOOLS: &[&str] = &[
     "set_properties",
     "inspect_document",
     "get_node",
+    "design_documents",
     "design_context",
     "export_assets",
     "compare_design",
@@ -230,7 +232,7 @@ fn tools() -> Vec<Value> {
         tool(
             "set_properties",
             "Set properties",
-            "Set properties on one or more layers as one undo step (engine `node.set`). Keys: name, visible, locked, opacity (0-1), blend, x, y (relative to the parent frame; groups don't count), width, height, rotation (degrees), absoluteRotation (degrees on the page), fill (colour) / fills (array of paints: \"#hex\" or {\"type\":\"solid\",\"color\":\"#hex\"} or {\"type\":\"linearGradient\",\"stops\":[\"#hex\",\"#hex\"]} or stops [{\"position\":0..1,\"color\":\"#hex\"}], optional from/to handles in the unit box; radialGradient too), stroke / strokes, strokeWeight, strokeAlign (inside|center|outside), cornerRadius (n or [tl,tr,br,bl]), effects (array, e.g. {\"type\":\"dropShadow\",\"color\":\"#00000040\",\"offset\":[0,4],\"radius\":8}), clip, layout (null|horizontal|vertical|grid), gap, padding (n or [t,r,b,l]), mainAlign (min|center|max|spaceBetween|spaceAround|spaceEvenly), crossAlign, wrap, contentAlign (auto|spaceBetween: wrapped lines), sizingH / sizingV (fixed|hug|fill), constraints {horizontal, vertical}, characters, fontFamily, fontStyle, fontSize, lineHeight, letterSpacing, textAlign, textAutoResize. Auto layout keys (gap, padding, mainAlign, crossAlign, wrap, …) apply to frames, components and instances only: other layers among the ids are skipped and named in `warnings`, and with none that can take them the call is an error. A fontFamily that isn't installed draws in a fallback font, and `warnings` says so and where to get it. A fontStyle draws in the family's nearest face; `warnings` says when that face has another weight or slant than the name asks for. Run list_commands with filter \"node.set\" for the full list. Unknown keys are an error. Returns the updated layers (up to 20); `fields` / `outline` shrink them as they do for get_node.",
+            "Set properties on one or more layers as one undo step (engine `node.set`). Keys: name, visible, locked, opacity (0-1), blend, x, y (relative to the parent frame; groups don't count), width, height, rotation (degrees), absoluteRotation (degrees on the page), fill (colour) / fills (array of paints: \"#hex\" or {\"type\":\"solid\",\"color\":\"#hex\"} or {\"type\":\"linearGradient\",\"stops\":[\"#hex\",\"#hex\"]} or stops [{\"position\":0..1,\"color\":\"#hex\"}], optional from/to handles in the unit box; radialGradient too), stroke / strokes, strokeWeight, strokeAlign (inside|center|outside), cornerRadius (n or [tl,tr,br,bl]), effects (array, e.g. {\"type\":\"dropShadow\",\"color\":\"#00000040\",\"offset\":[0,4],\"radius\":8}), clip, layout (null|horizontal|vertical|grid), gap, padding (n or [t,r,b,l]), mainAlign (min|center|max|spaceBetween|spaceAround|spaceEvenly), crossAlign, wrap, contentAlign (auto|spaceBetween: wrapped lines), sizingH / sizingV (fixed|hug|fill), constraints {horizontal, vertical}, characters, fontFamily, fontStyle, fontSize, lineHeight, letterSpacing, textAlign, textAutoResize. Auto layout keys (gap, padding, mainAlign, crossAlign, wrap, …) apply to frames, components and instances only: other layers among the ids are skipped and named in `warnings`, and with none that can take them the call is an error. A fontFamily that isn't installed draws in a fallback font in the face nearest its fontStyle, and `warnings` says so, where to get it, and which face draws when the fallback lacks that weight or slant. A fontStyle draws in the family's nearest face; `warnings` says when that face has another weight or slant than the name asks for. Run list_commands with filter \"node.set\" for the full list. Unknown keys are an error. Returns the updated layers (up to 20); `fields` / `outline` shrink them as they do for get_node.",
             obj(
                 json!({
                     "ids": ids_schema("Layer ids (default: the selection)"),
@@ -277,6 +279,13 @@ fn tools() -> Vec<Value> {
                 }),
                 &["id"],
             ),
+            true,
+        ),
+        tool(
+            "design_documents",
+            "Design-language documents",
+            "The file's design-language documents: its Markdown document layers, where the team writes the rules for this design (voice, spacing, which component to use when). Each comes back with its id, name, page and Markdown source whole. Follow them when designing in this file. `id` reads one document.",
+            obj(json!({"id": id_schema("A document layer (default every document in the file)")}), &[]),
             true,
         ),
         tool(
@@ -540,6 +549,17 @@ fn design_context(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolRes
     }
 }
 
+/// The file's Markdown document layers with their sources whole, or the one `id` names.
+fn design_documents(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, String> {
+    if let Some(id) = a.get("id").filter(|v| !v.is_null()).map(id_arg).transpose()? {
+        let n = b.call("node.get", json!({"id": id, "depth": 0, "fields": crate::resources::DOCUMENT_FIELDS}))?;
+        let Some(md) = n.get("markdown").and_then(Value::as_str) else { return Err(format!("layer {id} is not a document")) };
+        return Ok(ToolResult::json(&json!({"documents": [{"id": id, "name": n.get("name"), "markdown": md}]})));
+    }
+    let docs: Vec<Value> = crate::resources::design_documents(b)?.iter().map(|d| d.to_json()).collect();
+    Ok(ToolResult::json(&json!({"documents": docs})))
+}
+
 /// `file.exportAssets` into `dir`, made absolute here: an attached app runs in another folder.
 fn export_assets(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, String> {
     let mut params = Map::new();
@@ -749,6 +769,7 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
         "set_properties" => set_properties(b, &a),
         "inspect_document" => inspect_document(b, &a),
         "get_node" => get_node(b, &a),
+        "design_documents" => design_documents(b, &a),
         "design_context" => design_context(b, &a),
         "export_assets" => export_assets(b, &a),
         "compare_design" => compare_design(b, &a),

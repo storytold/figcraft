@@ -34,8 +34,18 @@ fn parsing() {
     assert_eq!((c.config.listen.as_str(), c.config.data.to_str()), ("0.0.0.0:47900", Some("d")));
     assert_eq!(
         parse(&args(&["links", "create", "f1", "--access", "view", "--label", "Client"])).unwrap().command,
-        Command::CreateLink { file: "f1".into(), access: Access::View, label: "Client".into() }
+        Command::CreateLink { file: "f1".into(), access: Access::View, label: "Client".into(), expires: None }
     );
+    // An expiry: a day opens through it (UTC), a time is exact.
+    let expiring = |at: &str| match parse(&args(&["links", "create", "f1", "--access", "view", "--expires", at])).map(|c| c.command) {
+        Ok(Command::CreateLink { expires, .. }) => expires.map(date),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(expiring("2027-01-31").as_deref(), Some("2027-02-01 00:00 UTC"));
+    assert_eq!(expiring("2027-01-31T18:30:00+01:00").as_deref(), Some("2027-01-31 17:30 UTC"));
+    for bad in ["tomorrow", "31/01/2027", "1960-01-01", ""] {
+        assert!(parse(&args(&["links", "create", "f1", "--access", "view", "--expires", bad])).unwrap_err().contains("--expires"), "{bad}");
+    }
     assert_eq!(parse(&args(&["files"])).unwrap().command, Command::Files { sort: Sort::Id });
     assert_eq!(
         parse(&args(&["files", "add", "d.figcraft", "--name", "Home"])).unwrap().command,
@@ -66,10 +76,18 @@ fn managing_a_directory_on_its_own() {
     let file = with_file(dir.path());
     let list = run(dir.path(), Command::Files { sort: Sort::Id }).unwrap();
     assert!(list.contains(&file) && list.contains("Board"), "{list}");
-    let made = run(dir.path(), Command::CreateLink { file: file.clone(), access: Access::View, label: "Client".into() }).unwrap();
+    let made = run(dir.path(), Command::CreateLink { file: file.clone(), access: Access::View, label: "Client".into(), expires: None }).unwrap();
     assert!(made.contains("New view link") && made.contains(&format!("file={file}&token=")), "{made}");
+    assert!(!made.contains("stops opening"), "{made}");
+    let soon = crate::store::now() + 86_400;
+    let expiring = Command::CreateLink { file: file.clone(), access: Access::View, label: "Agency".into(), expires: Some(soon) };
+    assert!(run(dir.path(), expiring).unwrap().contains(&format!("It stops opening at {}.", date(soon))));
+    let past = Command::CreateLink { file: file.clone(), access: Access::View, label: String::new(), expires: Some(1) };
+    assert!(run(dir.path(), past).unwrap_err().contains("in the past"));
     let links = run(dir.path(), Command::Links { file: file.clone() }).unwrap();
-    assert_eq!(links.lines().count(), 4, "a header and three links: {links}");
+    assert_eq!(links.lines().count(), 5, "a header and four links: {links}");
+    let row = |label: &str| links.lines().find(|l| l.contains(label)).unwrap().to_string();
+    assert!(row("Agency").contains(&date(soon)) && row("Client").contains("never"), "{links}");
     let id = links.lines().find(|l| l.contains("Client")).and_then(|l| l.split_whitespace().next()).unwrap().to_string();
     run(dir.path(), Command::Revoke { file: file.clone(), link: id.clone() }).unwrap();
     assert!(run(dir.path(), Command::Revoke { file: file.clone(), link: id }).unwrap_err().contains("no such link"));
@@ -89,7 +107,7 @@ fn managing_through_the_running_server() {
     let file = with_file(dir.path());
     let mut server = crate::start(&config(dir.path())).unwrap();
     // The directory is the server's now: commands ask it.
-    let made = run(dir.path(), Command::CreateLink { file: file.clone(), access: Access::Edit, label: "Team".into() }).unwrap();
+    let made = run(dir.path(), Command::CreateLink { file: file.clone(), access: Access::Edit, label: "Team".into(), expires: None }).unwrap();
     assert!(made.contains(&format!("host={}", server.addr())), "links name the running server: {made}");
     let links = run(dir.path(), Command::Links { file: file.clone() }).unwrap();
     assert!(links.contains("Team"), "{links}");
