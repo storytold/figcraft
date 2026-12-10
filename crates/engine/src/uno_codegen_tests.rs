@@ -876,7 +876,7 @@ fn a_child_that_ignores_a_wrapping_layout_stays_at_its_offset_from_the_frame_as_
             &code,
             "bStack.LayoutUpdated += (_, _) =>
             {
-                if (bStack.Parent is UIElement bStackPanel)
+                if (bStack.Parent is FrameworkElement bStackPanel)
                 {
                     var bStackAt = bStack.TransformToVisual(bStackPanel).TransformPoint(new Point(0, 0));
                     Canvas.SetLeft(front, 40 - bStackAt.X);
@@ -890,6 +890,33 @@ fn a_child_that_ignores_a_wrapping_layout_stays_at_its_offset_from_the_frame_as_
     assert!(code.contains("using Windows.Foundation;\n"), "{code}");
     // A child in the lines with nothing going with it has no handler.
     assert!(!code.contains("aStack"), "{code}");
+
+    // Pinned to the right and bottom it follows those edges as the panel resizes; stretched
+    // across, it keeps its offsets and grows with the panel.
+    set(&mut s, front, json!({"constraints": {"horizontal": "right", "vertical": "bottom"}}));
+    let code = uno(&mut s, f);
+    assert!(has_call(&code, "Canvas.SetLeft(front, 40 + (bStackPanel.ActualWidth - 50) - bStackAt.X)"), "{code}");
+    assert!(has_call(&code, "Canvas.SetTop(front, 30 + (bStackPanel.ActualHeight - 100) - bStackAt.Y)"), "{code}");
+    set(&mut s, front, json!({"constraints": {"horizontal": "leftRight", "vertical": "scale"}}));
+    let code = uno(&mut s, f);
+    assert!(has_call(&code, "Canvas.SetLeft(front, 40 - bStackAt.X)"), "{code}");
+    assert!(has_call(&code, "front.Width = Math.Max(0, 10 + (bStackPanel.ActualWidth - 50))"), "{code}");
+    assert!(has_call(&code, "Canvas.SetTop(front, 30 * bStackPanel.ActualHeight / 100 - bStackAt.Y)"), "{code}");
+    assert!(has_call(&code, "front.Height = 10 * bStackPanel.ActualHeight / 100"), "{code}");
+    assert!(!code.contains("not mapped"), "the constraints are applied: {code}");
+}
+
+#[test]
+fn text_that_ignores_a_wrapping_layout_keeps_its_half_leading_as_the_lines_reflow() {
+    use crate::codegen::num;
+    let mut s = Session::new();
+    let f = row(&mut s, json!({"wrap": true}));
+    let Some((t, h)) = spaced_text(&mut s, f, 60.0) else { return };
+    set(&mut s, t, json!({"absolute": true, "x": 7, "y": 9}));
+    let code = uno(&mut s, f);
+    // Written over A (at 0, 0) moved down by its half-leading, and put back there when layout runs.
+    assert!(chain(&code, "para").contains(&format!(".Canvas(left: 7, top: {})", num(9.0 + h))), "{code}");
+    assert!(has_call(&code, &format!("Canvas.SetTop(para, {} - aStackAt.Y)", num(9.0 + h))), "{code}");
 }
 
 #[test]

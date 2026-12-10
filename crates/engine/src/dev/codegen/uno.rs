@@ -506,7 +506,7 @@ pub(crate) fn uno_slot(doc: &Document, slot: NodeId, depth: usize) -> String {
     // layout go with a child in the lines, or (with none) are placed on a canvas, which the slot
     // puts in the canvas over its `FlexPanel`.
     if let Some(l) = n.layout.as_ref().filter(|l| l.wrap && l.mode != LayoutMode::Grid) {
-        let (items, loose) = g.flex_items(l, &kids, 0);
+        let (items, loose) = g.flex_items(l, &kids, (n.width, n.height), 0);
         for e in items.into_iter().chain(loose) {
             e.write(depth + 1, &mut body);
             vars.push(e.var);
@@ -761,7 +761,7 @@ impl<'a> Gen<'a> {
             overlay.early = true;
             line.slot_overlay = Some(overlay.var.clone());
         }
-        let (items, loose) = self.flex_items(l, kids, depth);
+        let (items, loose) = self.flex_items(l, kids, (n.width, n.height), depth);
         line.kids.extend(items);
         for mut e in loose {
             if routed {
@@ -787,7 +787,8 @@ impl<'a> Gen<'a> {
     /// line, holding it and a `Canvas` over it with the other at its offset from it. It then takes
     /// no place in the lines and paints over and under the same children as in the design (below
     /// them all, it goes on a canvas under the lowest).
-    fn flex_items(&mut self, l: &AutoLayout, kids: &[NodeId], depth: usize) -> (Vec<Element>, Vec<Element>) {
+    /// `frame` is the frame's size in the design, against which their constraints apply.
+    fn flex_items(&mut self, l: &AutoLayout, kids: &[NodeId], frame: (f64, f64), depth: usize) -> (Vec<Element>, Vec<Element>) {
         let doc = self.ctx.doc;
         let nodes: Vec<Option<&Node>> = kids.iter().map(|k| doc.node(*k)).collect();
         let anchors = flex_anchors(&nodes, l.reverse_z);
@@ -807,7 +808,13 @@ impl<'a> Gen<'a> {
                 }
                 (Some(c), None) => {
                     let [_, _, _, _, x, y] = c.transform.as_coeffs();
-                    loose.extend(self.layer(c, depth + 1, Place::At(x, y)).map(|e| with_z(e, z)));
+                    let mut e = self.layer(c, depth + 1, Place::At(x, y)).map(|e| with_z(e, z));
+                    if let Some(e) =
+                        e.as_mut().filter(|_| c.constraints.horizontal != HConstraint::Left || c.constraints.vertical != VConstraint::Top)
+                    {
+                        e.note("constraints (the child stays at its top-left offset)");
+                    }
+                    loose.extend(e);
                     None
                 }
             };
@@ -821,15 +828,18 @@ impl<'a> Gen<'a> {
             // The ones going with it, bottom first.
             let mut with: Vec<usize> = (0..kids.len()).filter(|i| anchors[*i].is_some_and(|a| a.0 == j)).collect();
             with.sort_by_key(|i| rank(*i));
-            // Their locals and offsets from the frame.
+            // Their locals, layers and offsets from the frame: the ones written (from `c`, which
+            // carry a text's half-leading) plus where `c` is in the design.
+            let [_, _, _, _, ax, ay] = c.transform.as_coeffs();
             let mut follow = Vec::new();
             let mut take = |over: bool| -> Vec<Element> {
                 with.iter()
                     .filter(|i| anchors[**i].is_some_and(|a| a.1 == over))
                     .filter_map(|i| {
                         let e = built[*i].take()?;
-                        let [_, _, _, _, x, y] = nodes[*i]?.transform.as_coeffs();
-                        follow.push((e.var.clone(), x, y));
+                        if let (Some(n), Some((x, y))) = (nodes[*i], canvas_offset(&e)) {
+                            follow.push((e.var.clone(), n, x + ax, y + ay));
+                        }
                         Some(e)
                     })
                     .collect()
@@ -840,7 +850,7 @@ impl<'a> Gen<'a> {
                 continue;
             }
             let z = l.reverse_z.then_some(kids.len() - j);
-            items.push(self.anchored(c, item, (under, over), &follow, Place::Line { vertical, z, flex: true }));
+            items.push(self.anchored(c, item, (under, over), (&follow, frame), Place::Line { vertical, z, flex: true }));
         }
         (items, loose)
     }
@@ -849,14 +859,15 @@ impl<'a> Gen<'a> {
     /// and go with it, on canvases under and over it: a `Grid` in its place in the line (`at`),
     /// which takes its attached calls and its name comment.
     /// The others are written at their offsets from `a` as laid out in the design; `follow` (their
-    /// locals and offsets from the frame) keeps them there when the lines reflow: whenever layout
-    /// runs, each is placed at its offset from the frame less where the `Grid` sits in the panel.
+    /// locals, layers and offsets from the frame, and the frame's size in the design) keeps them
+    /// there when the lines reflow: whenever layout runs, each is placed where its constraints put
+    /// it in the panel as sized now, less where the `Grid` sits in the panel.
     fn anchored(
         &mut self,
         a: &Node,
         mut item: Element,
         (under, over): (Vec<Element>, Vec<Element>),
-        follow: &[(String, f64, f64)],
+        (follow, frame): (&[Follow], (f64, f64)),
         at: Place,
     ) -> Element {
         let mut wrap = Element::new("new Grid()");
@@ -884,12 +895,20 @@ impl<'a> Gen<'a> {
         let (w, i1, i2) = (&wrap.var, uno_indent(1), uno_indent(2));
         wrap.post.push(format!("{w}.LayoutUpdated += (_, _) =>"));
         wrap.post.push("{".into());
-        wrap.post.push(format!("{i1}if ({w}.Parent is UIElement {panel})"));
+        wrap.post.push(format!("{i1}if ({w}.Parent is FrameworkElement {panel})"));
         wrap.post.push(format!("{i1}{{"));
         wrap.post.push(format!("{i2}var {origin} = {w}.TransformToVisual({panel}).TransformPoint(new Point(0, 0));"));
-        for (var, x, y) in follow {
-            wrap.post.push(format!("{i2}Canvas.SetLeft({var}, {} - {origin}.X);", num(*x)));
-            wrap.post.push(format!("{i2}Canvas.SetTop({var}, {} - {origin}.Y);", num(*y)));
+        for (var, c, x, y) in follow {
+            let h = constrained(c.constraints.horizontal.into(), (*x, c.width), (&format!("{panel}.ActualWidth"), frame.0));
+            let v = constrained(c.constraints.vertical.into(), (*y, c.height), (&format!("{panel}.ActualHeight"), frame.1));
+            wrap.post.push(format!("{i2}Canvas.SetLeft({var}, {} - {origin}.X);", h.0));
+            wrap.post.push(format!("{i2}Canvas.SetTop({var}, {} - {origin}.Y);", v.0));
+            if let Some(size) = h.1 {
+                wrap.post.push(format!("{i2}{var}.Width = {size};"));
+            }
+            if let Some(size) = v.1 {
+                wrap.post.push(format!("{i2}{var}.Height = {size};"));
+            }
         }
         wrap.post.push(format!("{i1}}}"));
         wrap.post.push("};".into());
@@ -1474,6 +1493,70 @@ fn flex_anchors(nodes: &[Option<&Node>], reverse_z: bool) -> Vec<Option<(usize, 
             below.map(|j| (j, true)).or_else(|| flow.iter().copied().min_by_key(|j| rank(*j)).map(|j| (j, false)))
         })
         .collect()
+}
+
+/// A child that ignores a wrapping layout, kept in place as the lines reflow: its local, its layer
+/// and its offset from the frame as written.
+type Follow<'a> = (String, &'a Node, f64, f64);
+
+/// What a layer's constraint keeps on one axis as its frame resizes: its offset from the start or
+/// the end, both (it stretches), its offset from the centre, or its offset and size in proportion.
+#[derive(Clone, Copy)]
+enum Pin {
+    Start,
+    End,
+    Both,
+    Center,
+    Scale,
+}
+
+impl From<HConstraint> for Pin {
+    fn from(c: HConstraint) -> Self {
+        match c {
+            HConstraint::Left => Pin::Start,
+            HConstraint::Right => Pin::End,
+            HConstraint::LeftRight => Pin::Both,
+            HConstraint::Center => Pin::Center,
+            HConstraint::Scale => Pin::Scale,
+        }
+    }
+}
+
+impl From<VConstraint> for Pin {
+    fn from(c: VConstraint) -> Self {
+        match c {
+            VConstraint::Top => Pin::Start,
+            VConstraint::Bottom => Pin::End,
+            VConstraint::TopBottom => Pin::Both,
+            VConstraint::Center => Pin::Center,
+            VConstraint::Scale => Pin::Scale,
+        }
+    }
+}
+
+/// On one axis, the C# expressions for a layer's offset in its frame, and its size when that
+/// changes, as the frame is now `now` long (an expression) where the design has it `design`
+/// long; `(at, size)` is the layer's offset and size in the design.
+fn constrained(pin: Pin, (at, size): (f64, f64), (now, design): (&str, f64)) -> (String, Option<String>) {
+    let (at, size, design) = (num(at), num(size), num(design));
+    let grow = format!("({now} - {design})");
+    match pin {
+        Pin::Start => (at, None),
+        Pin::End => (format!("{at} + {grow}"), None),
+        Pin::Center => (format!("{at} + {grow} / 2"), None),
+        Pin::Both => (at, Some(format!("Math.Max(0, {size} + {grow})"))),
+        // A frame with no length in the design has nothing to scale by.
+        Pin::Scale if design == "0" => (at, None),
+        Pin::Scale => (format!("{at} * {now} / {design}"), Some(format!("{size} * {now} / {design}"))),
+    }
+}
+
+/// The offset an element was written at on a canvas (`.Canvas(left:, top:)`), which carries any
+/// adjustment its kind made (a text's half-leading).
+fn canvas_offset(e: &Element) -> Option<(f64, f64)> {
+    let call = e.calls.iter().find_map(|c| c.strip_prefix(".Canvas(left: "))?.strip_suffix(')')?;
+    let (left, top) = call.split_once(", top: ")?;
+    Some((left.parse().ok()?, top.parse().ok()?))
 }
 
 /// `e`, placed on a canvas, with its paint order `z` (when the first child is on top).
