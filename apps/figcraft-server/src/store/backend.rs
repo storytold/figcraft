@@ -159,11 +159,14 @@ impl Backend for Store {
     }
 
     fn wake_at(&self) -> Option<std::time::Instant> {
-        self.unpark_at()
+        let in_secs = |at: u64| std::time::Duration::from_secs(at.saturating_sub(self.today()));
+        let listing = self.listing_expires_at().and_then(|at| std::time::Instant::now().checked_add(in_secs(at)));
+        self.unpark_at().into_iter().chain(listing).min()
     }
 
-    fn wake(&mut self) {
+    fn wake(&mut self) -> Vec<String> {
         self.unpark_due();
+        self.expired_off_list()
     }
 
     fn stop(&mut self, open: Vec<(&str, &mut Server)>) {

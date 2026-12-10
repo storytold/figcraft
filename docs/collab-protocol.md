@@ -305,9 +305,9 @@ connection (the server key) may make every member request. A `Hello` whose token
 joins any file on the team list with the member's access, under the member's name (a `name` signal
 from them is dropped), and so does an `OpenLibrary` with it. `setMember` and `removeMember` end that
 member's connections (sessions, libraries, member connections) with `Refused` and the reason, and a
-file that leaves the team list ends the connections members opened into it with their keys. With
-members on, `ResolveTeam` and `Admin team` on an `OpenHosting` connection are
-refused, and publishing without the key goes through a member connection. All are new variants at
+file that leaves the team list (its links revoked or expired) ends the connections members opened
+into it with their keys. With members on, `ResolveTeam` and `Admin team` on an `OpenHosting`
+connection are refused, and publishing without the key goes through a member connection. All are new variants at
 the end of their enums (`MemberInfo`, `TeamInfo`, `InviteInfo` and `Membership` are new types), so
 everything an older peer reads is unchanged; a server from before them can't read `OpenTeam` or
 `Redeem` and refuses the connection ("that message couldn't be read"), and an older app never sends

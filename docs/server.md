@@ -307,8 +307,8 @@ with `figcraft-server` (see [Managing files and links](#managing-files-and-links
   and uses its team library, with the member's access and under the member's name in the team,
   whatever name the app sends (a rename from inside the file is ignored); a file private to another
   member is the exception (see [Private and archived team files](#private-and-archived-team-files)). When a file leaves the
-  list (its last link with a code is revoked: Stop sharing), the members in it by their keys are
-  disconnected; people who joined with one of its links stay while the link does. A team list link
+  list (its last link with a code is revoked: Stop sharing, or expires), the members in it by their
+  keys are disconnected; people who joined with one of its links stay while the link does. A team list link
   (`figcraft://join?server=…&file=<id>&team=1`) carries no key: a member's app joins it with its own.
 - **Closed to everyone else.** Without a member's key, the team list, its team links and
   publishing without the key are refused ("this team's files are for its members: join with an

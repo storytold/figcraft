@@ -423,6 +423,9 @@ pub struct Store {
     codes: HashMap<String, BTreeSet<String>>,
     /// When idle files are looked for next (seconds since 1970).
     next_sweep: u64,
+    /// Up to when the team list was last looked at for files whose sharing expired (seconds
+    /// since 1970): the ones that left it later end their members' connections.
+    listing_checked: u64,
     /// Compactions so far (tests count them).
     compactions: u64,
     /// Open files closed by a compaction cut short (their snapshot replaced, their log not):
@@ -590,6 +593,7 @@ impl Store {
             gone_codes: VecDeque::new(),
             codes: HashMap::new(),
             next_sweep: 0,
+            listing_checked: now(),
             compactions: 0,
             cut_short: Vec::new(),
             free: None,

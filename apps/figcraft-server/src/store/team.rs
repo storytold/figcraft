@@ -16,7 +16,7 @@ use figcraft_collab::message::{MAX_TEAM, TeamFile};
 
 use super::members::MEMBERS_ONLY;
 use super::privacy::Viewer;
-use super::{Access, AdminReply, Entry, LINKS, NewLink, OpenFile, Store, TeamToken, new_link, now, write_json};
+use super::{Access, AdminReply, Entry, LINKS, Link, NewLink, OpenFile, Store, TeamToken, new_link, now, write_json};
 
 /// What a server without a team list answers.
 pub const NO_TEAM: &str = "this server keeps no team list (its operator can turn one on with team_files)";
@@ -33,13 +33,42 @@ fn label(access: Access) -> String {
     format!("Team ({})", access.id())
 }
 
+/// Whether `link` puts its file on the team list while it hasn't expired: a link of the file's own
+/// (not a team link) with a join code.
+fn lists(link: &Link) -> bool {
+    link.team.is_none() && link.code.is_some()
+}
+
 /// Whether `entry` is shared at `today` (seconds since 1970): it was published for the team list,
 /// or a link of its own that hasn't expired has a join code.
 pub(super) fn shared(entry: &Entry, today: u64) -> bool {
-    entry.meta.team || entry.links.iter().any(|l| l.team.is_none() && l.code.is_some() && l.expired(today).is_none())
+    entry.meta.team || entry.links.iter().any(|l| lists(l) && l.expired(today).is_none())
 }
 
 impl Store {
+    /// With members: when the next link that keeps a file on the team list expires (seconds since
+    /// 1970), so [`expired_off_list`](Self::expired_off_list) is asked then.
+    pub(super) fn listing_expires_at(&self) -> Option<u64> {
+        if !self.cfg.hosting.members {
+            return None;
+        }
+        let after = self.listing_checked;
+        let links = self.files.values().filter(|e| !e.meta.team).flat_map(|e| &e.links);
+        links.filter(|l| lists(l)).filter_map(|l| l.expires).filter(|&at| at > after).min()
+    }
+
+    /// With members: the files that left the team list since this was last asked because their
+    /// links expired. The members in them by their keys are disconnected, as when sharing stops.
+    pub(super) fn expired_off_list(&mut self) -> Vec<String> {
+        let today = self.today();
+        let since = std::mem::replace(&mut self.listing_checked, today);
+        if !self.cfg.hosting.members {
+            return Vec::new();
+        }
+        let expired_now = |l: &Link| lists(l) && l.expires.is_some_and(|at| since < at && at <= today);
+        self.files.iter().filter(|(_, e)| !shared(e, today) && e.links.iter().any(expired_now)).map(|(id, _)| id.clone()).collect()
+    }
+
     /// The files shared now as `viewer` sees them, most recently changed first (at most
     /// [`MAX_TEAM`]).
     pub(super) fn team(&self, viewer: Viewer, open: &dyn Fn(&str) -> Option<OpenFile>) -> AdminReply {

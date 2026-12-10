@@ -21,8 +21,8 @@
 //! the team) and hellos with a member's key, which the hub tags with the member: such a person is
 //! shown by their name in the team (a rename signal of theirs is dropped), changing or removing
 //! them in the team ends every connection of theirs ([`Handled::ended`]), a file that leaves the
-//! team list ends those in it ([`Handled::unlisted`]), and a file made private to one member ends
-//! the other members' ([`Handled::private`]).
+//! team list ends those in it ([`Handled::unlisted`], or [`Backend::wake`] when its sharing
+//! expired), and a file made private to one member ends the other members' ([`Handled::private`]).
 //!
 //! Every connection is known by its client's address ([`ip_key`]; behind the configured reverse
 //! proxy, the one its `X-Forwarded-For` names): the transport caps connections per address and the
@@ -246,7 +246,8 @@ impl<B: Backend> Hub<B> {
             }
             self.flush_due(Instant::now());
             if self.backend.wake_at().is_some_and(|t| t <= Instant::now()) {
-                self.backend.wake();
+                let unlisted = self.backend.wake();
+                self.unlist(unlisted);
             }
             self.send_out();
         }
@@ -793,20 +794,7 @@ impl<B: Backend> Hub<B> {
             let users: Vec<u64> = self.conns.iter().filter(|(_, c)| c.ip == ip).map(|(k, _)| *k).collect();
             self.kick(&users, "this server no longer accepts connections from your address");
         }
-        // Files that left the team list: the members in them by their keys are disconnected (who
-        // joined with one of the file's links stays while the link does).
-        for file in handled.unlisted {
-            let theirs: Vec<u64> = self
-                .conns
-                .iter()
-                .filter(|(_, c)| match &c.kind {
-                    Kind::Joined { file: f, member: Some(_), .. } | Kind::Library { file: f, member: Some(_), .. } => *f == file,
-                    _ => false,
-                })
-                .map(|(k, _)| *k)
-                .collect();
-            self.kick(&theirs, UNLISTED);
-        }
+        self.unlist(handled.unlisted);
         // Files made private: the other members in one by their keys are disconnected (its member
         // stays, and so does who joined with one of its links while the link does).
         for (file, keeps) in handled.private {
@@ -857,6 +845,23 @@ impl<B: Backend> Hub<B> {
     }
 
     /// Refuse connections with `why` and drop them at once (nothing more they send counts).
+    /// Files that left the team list: the members in them by their keys are disconnected (who
+    /// joined with one of the file's links stays while the link does).
+    fn unlist(&mut self, files: Vec<String>) {
+        for file in files {
+            let theirs: Vec<u64> = self
+                .conns
+                .iter()
+                .filter(|(_, c)| match &c.kind {
+                    Kind::Joined { file: f, member: Some(_), .. } | Kind::Library { file: f, member: Some(_), .. } => *f == file,
+                    _ => false,
+                })
+                .map(|(k, _)| *k)
+                .collect();
+            self.kick(&theirs, UNLISTED);
+        }
+    }
+
     fn kick(&mut self, conns: &[u64], why: &str) {
         for conn in conns {
             if let Some(c) = self.conns.get(conn)
