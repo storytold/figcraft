@@ -184,6 +184,39 @@ impl ClipDirection {
     }
 }
 
+/// What a clip on a text layer animates: the whole layer, or each of its lines, words or
+/// characters one after another. The units come from the text as it is laid out, so an edit to the
+/// text keeps the clip and the animation follows the new units.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TextSplit {
+    #[default]
+    Layer,
+    Line,
+    Word,
+    Character,
+}
+
+impl TextSplit {
+    pub const ALL: [TextSplit; 4] = [TextSplit::Layer, TextSplit::Line, TextSplit::Word, TextSplit::Character];
+
+    /// The stagger a clip takes when it is first split.
+    pub const DEFAULT_STAGGER_MS: u32 = 50;
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            TextSplit::Layer => "Layer",
+            TextSplit::Line => "Line",
+            TextSplit::Word => "Word",
+            TextSplit::Character => "Character",
+        }
+    }
+
+    /// The split a name picks, case-insensitively.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.name().eq_ignore_ascii_case(name.trim()))
+    }
+}
+
 /// How often a clip's cycle runs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClipRepeat {
@@ -209,6 +242,12 @@ fn is_zero(v: &Vec2) -> bool {
 }
 fn is_once(r: &ClipRepeat) -> bool {
     *r == ClipRepeat::Once
+}
+fn is_layer(s: &TextSplit) -> bool {
+    *s == TextSplit::Layer
+}
+fn is_zero_ms(v: &u32) -> bool {
+    *v == 0
 }
 fn default_duration() -> u32 {
     500
@@ -250,6 +289,17 @@ pub struct Clip {
     /// The eye toggle: hidden clips contribute nothing.
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub visible: bool,
+    /// On a text layer: the units it animates one after another (the whole layer by default).
+    #[serde(default, skip_serializing_if = "is_layer")]
+    pub split: TextSplit,
+    /// How much later each unit starts than the one before it, in ms.
+    #[serde(default, skip_serializing_if = "is_zero_ms")]
+    pub stagger_ms: u32,
+    /// Set only on a split clip of a copy evaluated at this time ([`super::evaluate`]): the text
+    /// layout then moves, turns, scales and fades the clip's units as they are at that time. Never
+    /// saved; kept on the clip so a layer's size stays the same.
+    #[serde(skip)]
+    pub units_at_ms: Option<f64>,
 }
 
 fn default_direction() -> ClipDirection {
@@ -273,6 +323,43 @@ impl Clip {
             repeat: ClipRepeat::Once,
             yoyo: false,
             visible: true,
+            split: TextSplit::Layer,
+            stagger_ms: 0,
+            units_at_ms: None,
+        }
+    }
+
+    /// Whether `kind` can animate a text unit by unit: every kind but Size, which a unit has none of.
+    pub fn splits(kind: ClipKind) -> bool {
+        kind != ClipKind::Size
+    }
+
+    /// Animates `split`'s units one after another; a clip split for the first time takes the
+    /// default stagger. A kind that cannot split stays on the whole layer.
+    pub fn split_by(mut self, split: TextSplit) -> Self {
+        self.split = if Self::splits(self.kind) { split } else { TextSplit::Layer };
+        if self.split != TextSplit::Layer && self.stagger_ms == 0 {
+            self.stagger_ms = TextSplit::DEFAULT_STAGGER_MS;
+        }
+        self
+    }
+
+    /// Whether the clip animates a text unit by unit rather than the whole layer.
+    pub fn is_split(&self) -> bool {
+        self.split != TextSplit::Layer
+    }
+
+    /// When the unit at `index` (0 for the first) starts, past the clip's own delay.
+    pub fn unit_offset_ms(&self, index: usize) -> f64 {
+        if self.is_split() { self.stagger_ms as f64 * index as f64 } else { 0.0 }
+    }
+
+    /// [`Self::end_ms`] for a clip over `units` units: the last one starts a stagger later per unit.
+    pub fn end_ms_over(&self, timeline_duration_ms: u32, units: usize) -> u32 {
+        let end = self.end_ms(timeline_duration_ms);
+        match self.total_ms() {
+            Some(_) => end.saturating_add(self.unit_offset_ms(units.saturating_sub(1)).min(u32::MAX as f64) as u32),
+            None => end,
         }
     }
 
@@ -325,6 +412,9 @@ impl Clip {
         self.easing = self.easing.sanitized();
         if let ClipRepeat::Times(0) = self.repeat {
             self.repeat = ClipRepeat::Once;
+        }
+        if !Self::splits(self.kind) {
+            self.split = TextSplit::Layer;
         }
     }
 
@@ -488,6 +578,26 @@ mod tests {
         assert_eq!(c.end_ms(2000), 500);
         assert_eq!(c.clone().repeat(ClipRepeat::Times(3)).end_ms(2000), 1100);
         assert_eq!(c.clone().repeat(ClipRepeat::Infinite).end_ms(2000), 2000);
+    }
+
+    #[test]
+    fn a_split_clip_saves_its_unit_and_runs_until_its_last_unit() {
+        use super::TextSplit;
+        let c = Clip::new(ClipKind::Position, ClipMode::In).dur(300).split_by(TextSplit::Word);
+        assert!(c.stagger_ms > 0, "a first split takes a stagger");
+        let json = serde_json::to_string(&c).unwrap();
+        assert_eq!(serde_json::from_str::<Clip>(&json).unwrap(), c);
+        // A file from before splits reads as a clip on the whole layer.
+        let plain = serde_json::to_string(&Clip::new(ClipKind::Position, ClipMode::In)).unwrap();
+        assert!(!plain.contains("split") && !plain.contains("stagger"), "{plain}");
+        assert!(c.end_ms_over(2000, 4) > c.end_ms_over(2000, 1));
+        assert_eq!(c.end_ms_over(2000, 1), c.end_ms(2000));
+        // A unit has no box of its own to resize.
+        assert!(!Clip::new(ClipKind::Size, ClipMode::In).split_by(TextSplit::Line).is_split());
+        let mut sized = c.clone();
+        sized.kind = ClipKind::Size;
+        sized.sanitize();
+        assert!(!sized.is_split());
     }
 
     #[test]

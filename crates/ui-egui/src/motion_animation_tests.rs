@@ -267,3 +267,36 @@ fn keying_every_track_skips_a_gradient_the_layer_lost() {
     let added = u.app.session.execute("motion.keyframe", &json!({"ids": [layer], "all": true, "time": 1200, "value": {"Scalar": 0.5}}));
     assert_eq!(added.expect("opacity takes a number")["added"], 1);
 }
+
+/// A slide in by word on a text layer, set in the clip window's terms (`motion.clipText`): the
+/// timeline preview moves each word in turn while the document's own text stays where it is.
+#[test]
+fn the_preview_slides_a_text_in_word_by_word() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let created = s.execute("text.create", &json!({"text": "one two three", "x": 0, "y": 0, "props": {"fontSize": 20}})).unwrap();
+    let layer = NodeId(created["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [layer]})).unwrap();
+    let mut u = Ui::new(s);
+    crate::motion::set_open(&mut u.app, true);
+    u.app.ui.motion.playhead_ms = 0.0;
+    crate::motion::inspector::add_clip(&mut u.app, layer, ClipKind::Position);
+    let id = u.app.session.doc().unwrap().node(layer).unwrap().motion.clips[0].id;
+    u.app.session.execute("motion.clipText", &json!({"node": layer, "id": id, "by": "Word", "stagger": 200})).unwrap();
+    // The window shows the text rows on a text layer.
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    let lift = |doc: &figcraft_doc::Document, chars: std::ops::Range<usize>| {
+        let (l, _) = figcraft_text::layout_node(doc.node(layer).unwrap()).unwrap();
+        l.glyphs.iter().find(|g| chars.contains(&g.char_start)).map(|g| g.warp.as_coeffs()[5])
+    };
+    u.app.ui.motion.playhead_ms = 450.0;
+    let preview = u.app.preview_document().expect("a preview");
+    let (Some(one), Some(two), Some(three)) = (lift(&preview, 0..3), lift(&preview, 4..7), lift(&preview, 8..13)) else {
+        eprintln!("no fonts; skipping");
+        return;
+    };
+    assert!(one < two && two < three, "each word is further behind than the one before: {one} {two} {three}");
+    assert_eq!(lift(u.app.session.doc().unwrap(), 8..13), Some(0.0), "the document's text stays put");
+}

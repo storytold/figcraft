@@ -14,6 +14,7 @@ mod embedded;
 pub mod fontdb;
 mod layout;
 mod onpath;
+mod units;
 
 pub use breaks::{backspace_step, grapheme_step, keep_all_matches_css};
 pub use color::{ColorBitmap, ColorInk, ColorLayer};
@@ -25,6 +26,7 @@ pub use fontdb::{
 };
 pub use layout::{Decoration, Glyph, Line, TextLayout, layout};
 pub use onpath::OnPath;
+pub use units::unit_count;
 
 use figcraft_doc::{Node, NodeKind, TextAlignV, TextAutoResize};
 
@@ -136,12 +138,13 @@ fn store_layout(
 }
 
 /// Lay out a text node at its current box, returning the (shared, cached) layout and the vertical
-/// offset that applies its vertical alignment.
+/// offset that applies its vertical alignment. A copy evaluated by the timeline has its units
+/// placed as its clips that animate by line, word or character have them at that time.
 pub fn layout_node(n: &Node) -> Option<(std::sync::Arc<TextLayout>, f64)> {
     let NodeKind::Text(t) = &n.kind else { return None };
     // Text on a path has no box: one line per paragraph, placed by its path.
     if t.path.is_some() {
-        return Some((layout_cached(t, None, None), 0.0));
+        return Some((units::animate(n, layout_cached(t, None, None)), 0.0));
     }
     let l = layout_cached(t, Some(n.width), Some(n.height));
     let dy = match (t.auto_resize, t.align_v) {
@@ -150,7 +153,7 @@ pub fn layout_node(n: &Node) -> Option<(std::sync::Arc<TextLayout>, f64)> {
         (_, TextAlignV::Middle) => (n.height - l.height) / 2.0,
         (_, TextAlignV::Bottom) => n.height - l.height,
     };
-    Some((l, dy))
+    Some((units::animate(n, l), dy))
 }
 
 /// The box size a text node should have after its content or style changed, per its resize mode:
@@ -200,5 +203,7 @@ mod saved_breaks_tests;
 mod tail_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod units_tests;
 #[cfg(test)]
 mod vietnamese_tests;

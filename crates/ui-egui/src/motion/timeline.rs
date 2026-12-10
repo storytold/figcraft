@@ -164,7 +164,10 @@ fn build_rows(app: &FigApp, page: NodeId) -> Vec<Row> {
     let mut rows = Vec::new();
     for id in nodes {
         let Some(n) = doc.node(id) else { continue };
-        rows.push(Row { node: id, kind: RowKind::Layer, label: n.name.clone(), data: RowData::Layer { span: n.motion.span_ms(dur) } });
+        // A clip by line, word or character runs until its last unit has played.
+        let clip_end = |c: &motion::Clip| if c.is_split() { c.end_ms_over(dur, figcraft_text::unit_count(n, c.split)) } else { c.end_ms(dur) };
+        let span = n.motion.span_ms(dur).map(|(lo, hi)| (lo, n.motion.clips.iter().filter(|c| c.visible).map(clip_end).fold(hi, u32::max)));
+        rows.push(Row { node: id, kind: RowKind::Layer, label: n.name.clone(), data: RowData::Layer { span } });
         if app.ui.motion.folded.contains(&id) {
             continue;
         }
@@ -173,8 +176,8 @@ fn build_rows(app: &FigApp, page: NodeId) -> Vec<Row> {
             rows.push(Row {
                 node: id,
                 kind: RowKind::Clip,
-                label: format!("{} · {}", tr(c.kind.name()), c.mode.label(c.kind)),
-                data: RowData::Clip { id: c.id, start: c.delay_ms, end: c.end_ms(dur) },
+                label: crate::motion::clip_label(c),
+                data: RowData::Clip { id: c.id, start: c.delay_ms, end: clip_end(c) },
             });
         }
         // The tracks in inspector order (a gradient's stops and handles under Fill), whatever order
@@ -1402,6 +1405,7 @@ fn layer_dragged(orig: &motion::NodeMotion, lo: u32, hi: u32, edge: ClipEdge, dx
         let end = map(c.delay_ms.saturating_add(c.duration_ms.max(1)));
         c.delay_ms = start;
         c.duration_ms = end.saturating_sub(start).max(1);
+        c.stagger_ms = (c.stagger_ms as f64 * f).round().min(u32::MAX as f64) as u32;
     }
     for t in &mut m.tracks {
         for k in &mut t.keys {

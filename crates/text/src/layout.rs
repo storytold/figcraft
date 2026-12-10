@@ -2140,9 +2140,15 @@ impl TextLayout {
             gs.iter().map(move |g| {
                 let pad = g.size.abs() * 0.5;
                 let r = Rect::new(g.x.min(g.x + g.advance) - pad, l.top - pad, g.x.max(g.x + g.advance) + pad, l.top + l.height + pad);
-                // Off a path a warp only condenses a glyph whose advance and line are already
-                // condensed with it: the box holds it as is.
-                if self.on_path.is_some() { figcraft_geom::transform_rect_bbox(g.warp, r) } else { r }
+                // Off a path a warp condenses a glyph whose advance and line are already condensed
+                // with it, which the box holds as is, or moves a unit of animated text away from it.
+                if self.on_path.is_some() {
+                    figcraft_geom::transform_rect_bbox(g.warp, r)
+                } else if g.warp == Affine::IDENTITY {
+                    r
+                } else {
+                    r.union(figcraft_geom::transform_rect_bbox(g.warp, r))
+                }
             })
         });
         glyphs.chain(self.decorations.iter().map(|d| d.rect)).filter(|r| r.x0.is_finite() && r.y1.is_finite()).reduce(|a, b| a.union(b))

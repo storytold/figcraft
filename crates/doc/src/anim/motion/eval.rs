@@ -61,6 +61,9 @@ pub struct EvaluatedNode {
     pub shadow_color: Option<Color>,
     /// Radius of the first layer blur.
     pub blur_radius: Option<f64>,
+    /// The time a text layer whose clips split it into units was evaluated at: the text layout
+    /// animates each unit ([`super::Clip::units_at_ms`]).
+    pub units_at_ms: Option<f64>,
 }
 
 impl EvaluatedNode {
@@ -165,6 +168,11 @@ impl EvaluatedNode {
     /// [`Self::apply_to`], with `measure` giving an animated text layer the box its resize mode
     /// calls for and the height of its Auto lines.
     pub fn apply_to_measured(&self, base: &Node, out: &mut Node, measure: &dyn TextMeasure) {
+        if let Some(t) = self.units_at_ms {
+            for c in out.motion.clips.iter_mut().filter(|c| c.visible && c.is_split()) {
+                c.units_at_ms = Some(t);
+            }
+        }
         if let Some(o) = self.opacity {
             out.opacity = if o.is_finite() { o.clamp(0.0, 1.0) as f32 } else { base.opacity };
         }
@@ -528,7 +536,13 @@ pub fn evaluate_node(node: &Node, t_ms: f64) -> EvaluatedNode {
             _ => {}
         }
     }
+    let text = node.kind.text().is_some();
     for c in m.clips.iter().filter(|c| c.visible) {
+        // The text layout moves its units one by one; on any other layer it moves the whole.
+        if text && c.is_split() {
+            ev.units_at_ms = Some(t);
+            continue;
+        }
         let v = c.value_at(t);
         match c.kind {
             ClipKind::Position => {
@@ -647,6 +661,27 @@ mod tests {
         let moved = out.node(id).unwrap();
         assert!((base_position(moved).x - 200.0).abs() < 1e-6);
         assert!((moved.width - 80.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_clip_by_word_leaves_the_text_layer_to_its_layout() {
+        use crate::anim::motion::TextSplit;
+        let mut d = Document::new("t");
+        let page = d.first_page().unwrap();
+        let text = d.create(page, NodeKind::Text(crate::TextData::new("one two").into()), "T", 0.0, 0.0, 80.0, 20.0).unwrap();
+        let slide = Clip::new(ClipKind::Position, ClipMode::In).dur(1000).split_by(TextSplit::Word);
+        d.node_mut(text).unwrap().motion.clips.push(slide.clone());
+        // On a text layer the layer stays put: the layout moves its words at the evaluated time.
+        let out = evaluate(&d, page, 250.0);
+        let n = out.node(text).unwrap();
+        assert_eq!(base_position(n), base_position(d.node(text).unwrap()));
+        assert_eq!(n.motion.clips[0].units_at_ms, Some(250.0));
+        assert_eq!(d.node(text).unwrap().motion.clips[0].units_at_ms, None, "the document itself is at rest");
+        // Anywhere else the clip moves the whole layer.
+        let (mut d, page, rect) = doc_with_rect();
+        d.node_mut(rect).unwrap().motion.clips.push(slide);
+        assert!(evaluate_node(d.node(rect).unwrap(), 250.0).position.is_some());
+        assert_eq!(evaluate(&d, page, 250.0).node(rect).unwrap().motion.clips[0].units_at_ms, None);
     }
 
     #[test]

@@ -11,7 +11,7 @@
 use super::CommandSpec;
 use crate::params::{boolean, num, opt_id, parse, req_id, req_num, req_string, req_targets, string};
 use crate::{EngineError, Result, Session, bad, spec};
-use figcraft_doc::anim::motion::{self, AnimProperty, Clip, ClipKind, ClipMode, Ease, NodeMotion};
+use figcraft_doc::anim::motion::{self, AnimProperty, Clip, ClipKind, ClipMode, Ease, NodeMotion, TextSplit};
 use serde_json::{Value, json};
 
 pub(crate) fn specs() -> Vec<CommandSpec> {
@@ -47,6 +47,13 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
         ),
         spec!("motion.clipUpdate", "Edit animation clip", "{node, id, clip} (the whole clip, as the editor holds it)", true, clip_update),
         spec!("motion.clipDelete", "Delete animation clip", "{node, id}", true, clip_delete),
+        spec!(
+            "motion.clipText",
+            "Animate text by",
+            "{node, id, by?, stagger?} (a text layer's clip animates each Line, Word or Character in turn, each `stagger` ms after the one before, or the whole Layer; the units follow the text as it is edited)",
+            true,
+            clip_text
+        ),
         spec!("motion.track", "Show/hide track", "{node, property, visible?} (without `visible`, the track flips)", true, track_visible),
         spec!(
             "motion.replace",
@@ -336,6 +343,41 @@ fn clip_delete(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"removed": removed}))
 }
 
+fn clip_text(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "motion.clipText";
+    let node = req_id(CMD, p, "node")?;
+    let id = req_num(CMD, p, "id")?.max(0.0) as u32;
+    let by = match string(p, "by") {
+        Some(n) => Some(TextSplit::from_name(&n).ok_or_else(|| bad(CMD, "`by` must be Layer, Line, Word or Character"))?),
+        None => None,
+    };
+    let stagger = num(p, "stagger").filter(|v| v.is_finite()).map(|v| v.clamp(0.0, u32::MAX as f64) as u32);
+    let doc = s.doc_mut()?;
+    let n = doc.node_mut(node).ok_or(EngineError::NoNode(node))?;
+    let text = n.kind.text().is_some();
+    let Some(c) = n.motion.clips.iter_mut().find(|c| c.id == id) else {
+        return Err(bad(CMD, format!("layer {} has no clip {id}", node.0)));
+    };
+    if by.is_some_and(|b| b != TextSplit::Layer) {
+        if !text {
+            return Err(bad(CMD, "only a text layer animates by line, word or character"));
+        }
+        if !Clip::splits(c.kind) {
+            return Err(bad(CMD, format!("a {} clip animates the whole layer only", c.kind.name())));
+        }
+    }
+    if let Some(v) = stagger {
+        c.stagger_ms = v;
+    }
+    if let Some(by) = by {
+        *c = c.clone().split_by(by);
+    }
+    let out = json!({"by": c.split.name(), "stagger": c.stagger_ms});
+    n.motion.normalize();
+    doc.mark_dirty([node]);
+    Ok(out)
+}
+
 fn track_visible(s: &mut Session, p: &Value) -> Result<Value> {
     let node = req_id("motion.track", p, "node")?;
     let prop = prop_param("motion.track", p)?;
@@ -448,6 +490,35 @@ mod tests {
         let remove = json!({"node": id, "id": clip_id});
         assert_eq!(s.execute("motion.clipDelete", &remove).expect("remove")["removed"], true);
         assert_eq!(s.execute("motion.clipDelete", &remove).expect("remove again")["removed"], false);
+    }
+
+    #[test]
+    fn a_text_clip_animates_by_word_and_is_refused_where_there_are_no_words() {
+        let mut s = Session::new();
+        let text = s.execute("text.create", &json!({"text": "one two", "x": 0, "y": 0})).expect("text")["id"].clone();
+        let rect = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).expect("rect")["id"].clone();
+        let clip = |s: &mut Session, id: &serde_json::Value, kind: &str| {
+            s.execute("motion.clip", &json!({"ids": [id], "kind": kind})).expect("clip")["clips"][0]["id"].clone()
+        };
+        let slide = clip(&mut s, &text, "Position");
+        let by = s.execute("motion.clipText", &json!({"node": text, "id": slide, "by": "word"})).expect("by word");
+        assert_eq!(by["by"], "Word");
+        assert!(by["stagger"].as_u64().expect("stagger") > 0, "a first split takes a stagger");
+        let set = s.execute("motion.clipText", &json!({"node": text, "id": slide, "stagger": 120})).expect("stagger");
+        assert_eq!((set["by"].clone(), set["stagger"].clone()), (json!("Word"), json!(120)));
+        // An undo puts the clip back on the whole layer.
+        s.undo().expect("undo");
+        s.undo().expect("undo");
+        let id = figcraft_doc::NodeId(text.as_u64().expect("id"));
+        assert!(!s.doc().expect("doc").node(id).expect("text").motion.clips[0].is_split());
+
+        assert!(s.execute("motion.clipText", &json!({"node": text, "id": slide, "by": "Sentence"})).is_err());
+        assert!(s.execute("motion.clipText", &json!({"node": text, "id": 99, "by": "Word"})).is_err());
+        let size = clip(&mut s, &text, "Size");
+        assert!(s.execute("motion.clipText", &json!({"node": text, "id": size, "by": "Line"})).is_err(), "a unit has no size");
+        let on_rect = clip(&mut s, &rect, "Opacity");
+        assert!(s.execute("motion.clipText", &json!({"node": rect, "id": on_rect, "by": "Character"})).is_err(), "a rectangle has no characters");
+        assert!(s.execute("motion.clipText", &json!({"node": rect, "id": on_rect, "by": "Layer"})).is_ok());
     }
 
     #[test]

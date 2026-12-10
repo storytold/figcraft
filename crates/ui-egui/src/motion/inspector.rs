@@ -138,7 +138,7 @@ fn animations_body(app: &mut FigApp, ui: &mut Ui, layer: NodeId, t: &Tokens) {
                 t.field
             };
             ui.painter().rect_filled(r, CornerRadius::same(5), bg);
-            let label = format!("{} · {}", tr(c.kind.name()), c.mode.label(c.kind));
+            let label = crate::motion::clip_label(c);
             ui.painter().text(pos2(r.min.x + 8.0, r.center().y), Align2::LEFT_CENTER, &label, regular(10.0), t.text);
             let eye = Rect::from_center_size(pos2(r.max.x - 46.0, r.center().y), vec2(20.0, 20.0));
             let eye_icon = if c.visible { Icon::Eye } else { Icon::EyeOff };

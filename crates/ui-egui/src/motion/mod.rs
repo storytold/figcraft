@@ -38,6 +38,33 @@ pub(crate) fn icon_button(
     resp
 }
 
+/// A clip's name in the Animations list, the timeline and its settings window: its kind and type,
+/// then the unit a text clip animates by ("Opacity · Fade in · By word").
+pub(crate) fn clip_label(c: &figcraft_doc::anim::motion::Clip) -> String {
+    use crate::i18n::tr;
+    use figcraft_doc::anim::motion::TextSplit;
+    let label = format!("{} · {}", tr(c.kind.name()), c.mode.label(c.kind));
+    let by = match c.split {
+        TextSplit::Layer => return label,
+        TextSplit::Line => tr("By line"),
+        TextSplit::Word => tr("By word"),
+        TextSplit::Character => tr("By character"),
+    };
+    format!("{label} · {by}")
+}
+
+/// The name of what a text clip animates by, in the Animate by menu.
+pub(crate) fn split_name(s: figcraft_doc::anim::motion::TextSplit) -> &'static str {
+    use crate::i18n::tr;
+    use figcraft_doc::anim::motion::TextSplit;
+    match s {
+        TextSplit::Layer => tr("Layer"),
+        TextSplit::Line => tr("Line"),
+        TextSplit::Word => tr("Word"),
+        TextSplit::Character => tr("Character"),
+    }
+}
+
 /// Opens or closes Motion mode, widening the right panel to the inspector while it is open.
 ///
 /// Opening also puts the editor in the state Motion edits in: the right panel goes back to Design

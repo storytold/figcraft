@@ -2,12 +2,13 @@
 //! edge. It opens from the Animations list or when a clip is added.
 //!
 //! It holds the clip's kind, Type (in / out / custom), Direction and Amount (or the custom From /
-//! To values), Delay, Duration and the easing editor. The right panel keeps the layer's own
-//! fields; the clip's settings are not one of its sections.
+//! To values), on a text layer what it animates by (the layer, or each line, word or character in
+//! turn, a Stagger apart), Delay, Duration and the easing editor. The right panel keeps the layer's
+//! own fields; the clip's settings are not one of its sections.
 
 use egui::{Align, Align2, Layout, Rect, Sense, Ui, UiBuilder, pos2, vec2};
 use figcraft_doc::NodeId;
-use figcraft_doc::anim::motion::{Clip, ClipKind, ClipMode, Ease};
+use figcraft_doc::anim::motion::{Clip, ClipKind, ClipMode, Ease, TextSplit};
 use serde_json::json;
 
 use crate::FigApp;
@@ -89,7 +90,8 @@ fn kind_row(ui: &mut Ui, t: &Tokens, r: &mut Row) -> bool {
                         c.repeat = orig.repeat;
                         c.yoyo = orig.yoyo;
                         c.visible = orig.visible;
-                        *r.new = c;
+                        c.stagger_ms = orig.stagger_ms;
+                        *r.new = c.split_by(orig.split);
                         changed = true;
                     }
                     ui.close();
@@ -241,6 +243,40 @@ fn timing_rows(ui: &mut Ui, t: &Tokens, r: &mut Row) -> bool {
     changed
 }
 
+/// On a text layer: whether the clip animates the whole layer or each line, word or character in
+/// turn, and how far apart those start.
+fn text_rows(ui: &mut Ui, t: &Tokens, r: &mut Row) -> bool {
+    let orig = r.orig;
+    if !Clip::splits(orig.kind) {
+        return false;
+    }
+    let mut changed = false;
+    field(ui, t, tr("Animate by"), |ui| {
+        let resp = widgets::dropdown(ui, crate::motion::split_name(orig.split), ui.available_width(), None);
+        menu_popup(&resp).show(|ui| {
+            for s in TextSplit::ALL {
+                if menu_check(ui, s == orig.split, crate::motion::split_name(s), "") {
+                    *r.new = r.new.clone().split_by(s);
+                    changed = true;
+                    ui.close();
+                }
+            }
+        });
+    });
+    if orig.is_split() {
+        field(ui, t, tr("Stagger"), |ui| {
+            let id = ui.scope_id().with("clip_stagger");
+            if let Some(e) = widgets::number_field_mixed(ui, id, Lead::None, Some(orig.stagger_ms as f64), "ms", ui.available_width(), 1.0)
+                && let Some(FieldEdit::Set(v) | FieldEdit::Scrub(v, _)) = e.settled()
+            {
+                r.new.stagger_ms = v.clamp(0.0, u32::MAX as f64) as u32;
+                changed = true;
+            }
+        });
+    }
+    changed
+}
+
 /// The easing preset menu, then the curve or spring editor under it. Returns whether a preset was
 /// picked, and the drag the editor reported.
 fn easing_rows(ui: &mut Ui, t: &Tokens, r: &mut Row) -> (bool, crate::motion::easing::EaseChange) {
@@ -274,14 +310,16 @@ fn easing_rows(ui: &mut Ui, t: &Tokens, r: &mut Row) -> (bool, crate::motion::ea
 /// Draws the open clip's window, if any, and applies its edits.
 pub fn show(app: &mut FigApp, ctx: &egui::Context, region: Rect, t: &Tokens) {
     let Some((layer, cid)) = app.ui.motion.clip_popover else { return };
-    let clip = app.session.doc().ok().and_then(|d| d.node(layer)).and_then(|n| n.motion.clips.iter().find(|c| c.id == cid)).cloned();
+    let node = app.session.doc().ok().and_then(|d| d.node(layer));
+    let text = node.is_some_and(|n| n.kind.text().is_some());
+    let clip = node.and_then(|n| n.motion.clips.iter().find(|c| c.id == cid)).cloned();
     // The clip may have been removed (or undone) since it was opened.
     let Some(orig) = clip else {
         app.ui.motion.clip_popover = None;
         app.ui.motion.clip_pop = None;
         return;
     };
-    let title = format!("{} · {}", tr(orig.kind.name()), orig.mode.label(orig.kind));
+    let title = crate::motion::clip_label(&orig);
     // Kept across frames (its height is measured on the first layout pass); a fresh one would be
     // laid out invisibly every frame and never show.
     let mut pop = match app.ui.motion.clip_pop.take() {
@@ -310,6 +348,9 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context, region: Rect, t: &Tokens) {
         } else {
             changed |= direction_row(ui, t, &mut row);
             changed |= amount_row(ui, t, &mut row);
+        }
+        if text {
+            changed |= text_rows(ui, t, &mut row);
         }
         // The hairline between the type block and the timing rows.
         ui.add_space(4.0);
