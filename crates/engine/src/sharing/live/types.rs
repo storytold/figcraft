@@ -377,9 +377,9 @@ pub enum NetRequest {
     /// A web page or picture at `url` (`http` or `https`), for a link card's preview
     /// ([`LiveLink::web`]).
     Web { url: String },
-    /// A plugin's request to an address its manifest allows (`https`, `GET` or `HEAD`), with no
-    /// redirects followed ([`LiveLink::http`]).
-    Http { url: String, method: String },
+    /// A plugin's request to an address its manifest allows (`https`, one of its methods), with
+    /// the headers and body it checked, and no redirects followed ([`LiveLink::http`]).
+    Http { url: String, method: String, headers: Vec<(String, String)>, body: Vec<u8> },
 }
 
 impl NetRequest {
@@ -422,7 +422,10 @@ impl NetRequest {
                 a == b && f == g && x == y
             }
             (NetRequest::Web { url: a }, NetRequest::Web { url: b }) => a == b,
-            (NetRequest::Http { url: a, method: x }, NetRequest::Http { url: b, method: y }) => a == b && x == y,
+            // What a plugin sends decides the answer: only the very same request stands for it.
+            (NetRequest::Http { url: a, method: x, headers: h, body: d }, NetRequest::Http { url: b, method: y, headers: i, body: e }) => {
+                a == b && x == y && h == i && d == e
+            }
             _ => false,
         }
     }
@@ -588,9 +591,9 @@ pub trait LiveLink: Send {
     fn web(&mut self, _url: &str) -> std::result::Result<WebPage, String> {
         Err(NO_WEB.into())
     }
-    /// A plugin's `method` request to `url` ([`NetRequest::Http`]); waits, a few seconds at most.
-    /// The caller has checked both against the plugin's manifest.
-    fn http(&mut self, _url: &str, _method: &str) -> std::result::Result<HttpResponse, String> {
+    /// A plugin's `method` request to `url` with its `headers` and `body` ([`NetRequest::Http`]);
+    /// waits, a few seconds at most. The caller has checked them against the plugin's manifest.
+    fn http(&mut self, _url: &str, _method: &str, _headers: &[(String, String)], _body: &[u8]) -> std::result::Result<HttpResponse, String> {
         Err(NO_HTTP.into())
     }
     /// What the server at `server` says about its hosting, and with a file's owner token
@@ -618,7 +621,7 @@ pub trait LiveLink: Send {
             NetRequest::Upload(o) => NetReply::Upload(self.upload(o)),
             NetRequest::Hosting { server, file, owner, req } => NetReply::Hosting(self.hosting(&server, &file, &owner, req)),
             NetRequest::Web { url } => NetReply::Web(self.web(&url)),
-            NetRequest::Http { url, method } => NetReply::Http(self.http(&url, &method)),
+            NetRequest::Http { url, method, headers, body } => NetReply::Http(self.http(&url, &method, &headers, &body)),
         }
     }
     /// Send `req` on a thread of its own and return at once: the answer arrives as [`Event::Net`]

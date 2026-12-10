@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 /// The manifest's file name.
 pub const MANIFEST_FILE: &str = "figcraft-plugin.json";
 /// The plugin API version this build implements (`api` in the manifest).
-pub const API_VERSION: u32 = 11;
+pub const API_VERSION: u32 = 12;
 /// Largest manifest read.
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 
@@ -22,6 +22,29 @@ const MAX_OPTIONS: usize = 64;
 const MAX_ALLOW: usize = 256;
 /// Most hosts a plugin may ask to reach.
 const MAX_HOSTS: usize = 16;
+/// Largest body a plugin's web request carries.
+pub const MAX_REQUEST_BODY: usize = 1 << 20;
+/// Most headers of its own a plugin's web request carries, and their longest name and value.
+pub const MAX_REQUEST_HEADERS: usize = 16;
+const MAX_HEADER_NAME: usize = 64;
+const MAX_HEADER_VALUE: usize = 1024;
+/// Headers FigCraft sets itself, or that carry credentials or frame or route the request (any
+/// `proxy-*` and `sec-*` too): a plugin can't set them.
+const REFUSED_HEADERS: [&str; 13] = [
+    "host",
+    "cookie",
+    "cookie2",
+    "authorization",
+    "content-length",
+    "connection",
+    "keep-alive",
+    "transfer-encoding",
+    "te",
+    "trailer",
+    "upgrade",
+    "expect",
+    "accept-encoding",
+];
 /// Most team libraries (or their servers) a plugin may ask to enable.
 pub const MAX_TEAM_LIBRARIES: usize = 16;
 /// Longest team library link or server address in a manifest.
@@ -52,7 +75,7 @@ pub struct Manifest {
     pub main: String,
     /// The plugin API version the plugin was written for (1 when not given; panels and settings
     /// need 2, widgets 3, `saveFile`, widget fields and property menus 4, the time 7, `libraries` 8,
-    /// `network` 9, clickable panel images 10, `teamLibraries` 11).
+    /// `network` 9, clickable panel images 10, `teamLibraries` 11, web requests that send data 12).
     #[serde(default = "api_version", deserialize_with = "api_from_number_or_string")]
     pub api: u32,
     #[serde(default)]
@@ -117,7 +140,7 @@ pub struct Permissions {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub libraries: Vec<String>,
     /// API 9: the web hosts the plugin may read from with `http_request` (HTTPS only, through
-    /// FigCraft). Without it, a plugin reaches no network.
+    /// FigCraft), and from API 12 send data to. Without it, a plugin reaches no network.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<Network>,
     /// API 11: team libraries on a `figcraft-server` the plugin may enable with `library.add`, each
@@ -134,17 +157,40 @@ pub struct Network {
     /// Exact host names (`catalogue.example.org`): no wildcards, ports, schemes or paths.
     #[serde(rename = "allowedDomains")]
     pub allowed_domains: Vec<String>,
-    /// `GET` and `HEAD` (`GET` when none is given).
+    /// `GET` and `HEAD` (`GET` when none is given); from API 12, with `write` access, `POST`,
+    /// `PUT`, `PATCH` and `DELETE` too.
     #[serde(default)]
     pub methods: Vec<String>,
 }
 
+/// Methods that only read.
+const READ_METHODS: [&str; 2] = ["GET", "HEAD"];
+/// Methods that send data (API 12).
+const SEND_METHODS: [&str; 4] = ["POST", "PUT", "PATCH", "DELETE"];
+
 impl Network {
-    /// Why `url` with `method` isn't one this permission admits, if it isn't: HTTPS to one of the
-    /// hosts exactly, on the default port, without user info.
-    pub fn refusal(&self, method: &str, url: &str) -> Option<String> {
+    /// Whether it may send data (a method other than `GET` and `HEAD`).
+    pub fn sends(&self) -> bool {
+        self.methods.iter().any(|m| !READ_METHODS.contains(&m.as_str()))
+    }
+
+    /// Why a `method` request to `url` with `headers` and `body` isn't one this permission admits,
+    /// if it isn't: one of its methods; HTTPS to one of the hosts exactly, on the default port,
+    /// without user info; a body only with a method that sends data, of [`MAX_REQUEST_BODY`] at
+    /// most; and [`MAX_REQUEST_HEADERS`] headers at most, none that FigCraft sets itself or that
+    /// carry credentials or frame or route the request.
+    pub fn refusal(&self, method: &str, url: &str, headers: &[(String, String)], body: &[u8]) -> Option<String> {
         if !self.methods.iter().any(|m| m == method) {
             return Some(format!("`{}` isn't one of the methods asked for ({})", truncate(method), self.methods.join(", ")));
+        }
+        if !body.is_empty() && READ_METHODS.contains(&method) {
+            return Some(format!("a {method} request has no body"));
+        }
+        if body.len() > MAX_REQUEST_BODY {
+            return Some(format!("a request's body is limited to {} MB", MAX_REQUEST_BODY >> 20));
+        }
+        if let Some(why) = header_refusal(headers) {
+            return Some(why);
         }
         let Some(rest) = url.get(..8).filter(|s| s.eq_ignore_ascii_case("https://")).map(|_| &url[8..]) else {
             return Some("only https:// addresses can be requested".into());
@@ -160,8 +206,9 @@ impl Network {
         Some(format!("`{}` isn't one of the hosts asked for ({})", truncate(&host), self.allowed_domains.join(", ")))
     }
 
-    /// Lower-case the hosts and methods (`GET` when none) and check them.
-    fn check(&mut self) -> Result<(), String> {
+    /// Lower-case the hosts and upper-case the methods (`GET` when none) and check them: methods
+    /// that send data need plugin API 12 and `write` access.
+    fn check(&mut self, api: u32, access: Access) -> Result<(), String> {
         if self.allowed_domains.is_empty() || self.allowed_domains.len() > MAX_HOSTS {
             return Err(format!("`permissions.network.allowedDomains` needs 1–{MAX_HOSTS} host names"));
         }
@@ -188,8 +235,19 @@ impl Network {
         }
         for m in &mut self.methods {
             *m = m.trim().to_ascii_uppercase();
-            if !matches!(m.as_str(), "GET" | "HEAD") {
-                return Err(format!("`{}` in `permissions.network.methods`: plugins may only read (GET, HEAD)", truncate(m)));
+            if READ_METHODS.contains(&m.as_str()) {
+                continue;
+            }
+            if !SEND_METHODS.contains(&m.as_str()) {
+                return Err(format!("`{}` in `permissions.network.methods` isn't GET, HEAD, POST, PUT, PATCH or DELETE", truncate(m)));
+            }
+            if api < 12 {
+                return Err(format!(
+                    "`{m}` in `permissions.network.methods` needs plugin API 12 (`\"api\": 12`); before it plugins may only read (GET, HEAD)"
+                ));
+            }
+            if access != Access::Write {
+                return Err(format!("`{m}` in `permissions.network.methods` needs `write` access: a read-only plugin may only read (GET, HEAD)"));
             }
         }
         match first_duplicate(self.allowed_domains.iter().chain(&self.methods).map(String::as_str)) {
@@ -564,7 +622,7 @@ impl Manifest {
             if self.api < 9 {
                 return Err("network access needs plugin API 9 (`\"api\": 9`)".into());
             }
-            net.check()?;
+            net.check(self.api, self.permissions.access)?;
         }
         if self.commands.is_empty() && !self.widget {
             self.commands.push(PluginCommand { id: "run".into(), label: "Run".into(), params: Vec::new() });
@@ -661,6 +719,31 @@ impl Panel {
 }
 
 /// The first name that occurs twice.
+/// Why a plugin's own request `headers` aren't allowed, if they aren't (see [`Network::refusal`]).
+fn header_refusal(headers: &[(String, String)]) -> Option<String> {
+    if headers.len() > MAX_REQUEST_HEADERS {
+        return Some(format!("a request carries {MAX_REQUEST_HEADERS} headers at most"));
+    }
+    // A token (RFC 9110): no separator, space or line break can split it.
+    let token = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+    let mut names = Vec::with_capacity(headers.len());
+    for (name, value) in headers {
+        if name.is_empty() || name.len() > MAX_HEADER_NAME || !name.bytes().all(token) {
+            return Some(format!("`{}` isn't a header name (1–{MAX_HEADER_NAME} letters, digits or `-`)", truncate(name)));
+        }
+        let lower = name.to_ascii_lowercase();
+        if REFUSED_HEADERS.contains(&lower.as_str()) || lower.starts_with("proxy-") || lower.starts_with("sec-") {
+            return Some(format!("a plugin can't set the `{name}` header"));
+        }
+        // Text and tabs only: no line break can start another header.
+        if value.len() > MAX_HEADER_VALUE || value.chars().any(|c| c.is_control() && c != '\t') {
+            return Some(format!("the `{name}` header must be text of {MAX_HEADER_VALUE} bytes at most, on one line"));
+        }
+        names.push(lower);
+    }
+    first_duplicate(names.iter().map(String::as_str)).map(|dup| format!("the `{dup}` header is given twice"))
+}
+
 fn first_duplicate<'a>(names: impl Iterator<Item = &'a str>) -> Option<&'a str> {
     let mut seen = std::collections::BTreeSet::new();
     names.into_iter().find(|n| !seen.insert(*n))
