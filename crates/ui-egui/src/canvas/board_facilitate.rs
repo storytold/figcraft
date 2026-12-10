@@ -74,9 +74,35 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) {
                         ui.separator();
                         ui.add_space(4.0);
                         vote_part(app, ui, vote, editable, &t);
+                        // The right panel, with its people and Share button, is hidden until asked
+                        // for: they show here meanwhile.
+                        if !app.ui.board_panel {
+                            ui.add_space(4.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+                            people_and_share(app, ui);
+                        }
                     });
                 });
         });
+}
+
+/// The pill's end while the board's panel is hidden: you and the others in the session, the
+/// Design panel's button and Share.
+fn people_and_share(app: &mut FigApp, ui: &mut Ui) {
+    /// Avatars shown before the rest fold into a count.
+    const AVATARS: usize = 5;
+    let others = app.session.live().peers.len().min(AVATARS);
+    // Room for your avatar, the others' (20 apart) and the people menu's chevron.
+    let (people, _) = ui.allocate_exact_size(vec2(46.0 + 20.0 * others as f32, CELL), egui::Sense::hover());
+    crate::live::people_bar(app, ui, people);
+    let tip = crate::shortcuts::tip(tr("Design panel"), "view.design");
+    if icons::button(ui, Icon::Panels, CELL, false, tip).clicked() {
+        app.run("view.design", json!({}));
+    }
+    ui.add_space(4.0);
+    let (share, _) = ui.allocate_exact_size(vec2(crate::right::share_width(ui), CELL), egui::Sense::hover());
+    crate::right::share_button(app, ui, share);
 }
 
 fn timer_part(app: &mut FigApp, ui: &mut Ui, timer: Option<BoardTimer>, now: u64, editable: bool, t: &Tokens) {

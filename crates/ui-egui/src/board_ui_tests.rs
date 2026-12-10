@@ -144,6 +144,25 @@ fn a_boards_design_panel_opens_when_asked_for_and_prototyping_is_not_offered() {
 }
 
 #[test]
+fn a_board_offers_share_in_its_top_right_pill_while_its_panel_is_hidden() {
+    let mut u = board();
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    let shares = |shapes: &[egui::Shape]| crate::live_tests::texts(shapes).iter().filter(|(t, ..)| t == "Share").count();
+    assert_eq!(shares(&shapes), 1, "Share shows once, without the panel");
+    let at = text_center(&shapes, "Share");
+    assert!(at.y < 80.0 && at.x > u.app.canvas.rect.center().x, "it sits at the board's top right ({at:?})");
+    click(&mut u, at);
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    assert!(has_text(&shapes, "Share this file"), "its popover opens");
+    // With the panel shown, Share is the panel's, once.
+    u.app.run("view.design", json!({}));
+    u.frame(vec![]);
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    assert_eq!(shares(&shapes), 1, "the panel's Share only");
+    assert!(text_center(&shapes, "Share").x > u.app.canvas.rect.max.x, "in the panel, beside the canvas");
+}
+
+#[test]
 fn the_selection_bar_recolours_reshapes_and_restyles() {
     let mut u = board();
     let shape = id(&u.app.session.execute("board.shape", &json!({"x": 0, "y": 0, "shape": "rectangle", "text": "Hi"})).unwrap());
