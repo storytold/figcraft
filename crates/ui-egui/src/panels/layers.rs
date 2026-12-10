@@ -218,8 +218,11 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
             }
         } else {
             let name = app.session.doc().map(|d| d.name.clone()).unwrap_or_default();
-            if let (Some(new), _) = crate::widgets::rename_field(ui, Id::unique("filename"), &name, nr, semibold(13.0), start) {
-                app.run("file.rename", json!({"name": new}));
+            if let (Some(new), _) = crate::widgets::rename_field(ui, Id::unique("filename"), &name, nr, semibold(13.0), start)
+                && app.run("file.rename", json!({"name": new})).is_some()
+            {
+                // A file of a team: its name on the team's page follows.
+                crate::home::teams::renamed(app, ui.ctx(), &new);
             }
         }
         branch_header(app, ui, head, rtl);

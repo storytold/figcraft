@@ -1,12 +1,19 @@
 //! Home ▸ Teams: the teams on servers this computer is a member of ([`figcraft_engine::members`]).
-//! The sidebar lists each team by its name, with its projects under it (the part of a file's name
-//! before " · ") and "Join a team…". A team's page shows its projects as rows of file cards (name,
-//! when it changed, who is in it now), searched by name; a card opens its file with the member's
-//! own key, and New file puts a new design or board in the team. Its Members page lists everyone;
-//! the team's admins also invite people (access, admin, how many may join, for how long, then copy
-//! the link: the browser's when the team has one), revoke open invitations, and change or remove
-//! members. Everyone may leave. The Join a team dialog takes an invitation link and a name; the
-//! browser opens it filled in from a page address with `#team=`.
+//! The sidebar lists each team by its name, with its projects under it, then "No project" when some
+//! of its files are in none, "New project…" for those who may edit, and "Join a team…". A team's
+//! page shows its projects as rows of file cards (name, when it changed, who is in it now; an empty
+//! project says so), files in no project last, searched by name; a project's page shows its files,
+//! with Rename… and, for admins, Remove project…. A card opens its file with the member's own key;
+//! its menu also copies its link, moves it to another project and renames it. New design file and
+//! New board make a new file in the team at once, in the project whose page shows (on the team's
+//! page: in no project), and open it: no dialog first. A server older than projects lists its files
+//! without: a file's project is then the part of its name before " · ", and there are no project
+//! actions. Renaming a team file you have open renames it on its server too ([`renamed`]).
+//!
+//! Its Members page lists everyone; the team's admins also invite people (access, admin, how many
+//! may join, for how long, then copy the link: the browser's when the team has one), revoke open
+//! invitations, and change or remove members. Everyone may leave. The Join a team dialog takes an
+//! invitation link and a name; the browser opens it filled in from a page address with `#team=`.
 //!
 //! Everything here acts through the `team.*` commands, sent without the window waiting for the
 //! server ([`FigApp::run_background`]), and reads what they left in the engine
@@ -19,7 +26,7 @@ use std::collections::{BTreeMap, VecDeque};
 use egui::{Align2, CornerRadius, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use figcraft_engine::figcraft_collab::message::{Access, InviteInfo, MemberInfo};
 use figcraft_engine::live::utc_date;
-use figcraft_engine::members::{JoinedTeam, project_of};
+use figcraft_engine::members::{JoinedTeam, TeamNow, project_of};
 use figcraft_engine::online::{same_server, server_host};
 use figcraft_engine::team::{TeamFile, team_link, web_link};
 use serde_json::{Value, json};
@@ -61,6 +68,18 @@ pub enum Page {
     Members,
 }
 
+/// Which of a team's files its page shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Narrow {
+    /// All of them, project by project.
+    #[default]
+    All,
+    /// One project's: its id (on a server older than projects, its name).
+    Project(String),
+    /// Those in no project.
+    Loose,
+}
+
 /// The Join a team dialog.
 #[derive(Clone, Debug, Default)]
 pub struct JoinForm {
@@ -75,14 +94,23 @@ pub struct JoinForm {
     focus_name: bool,
 }
 
-/// The New file dialog of a team.
+/// The New project dialog of a team (its server).
 #[derive(Clone, Debug, Default)]
-struct NewFile {
+struct NewProject {
     team: String,
     name: String,
-    project: String,
-    board: bool,
     focus: bool,
+    /// Create was pressed and the answer hasn't been read yet; why it failed (a name the team has
+    /// already…), to try another.
+    asked: bool,
+    error: Option<String>,
+}
+
+/// What a rename dialog renames: a project or a file of a team (its server and id).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Renaming {
+    Project { team: String, id: String },
+    File { team: String, file: String },
 }
 
 /// The members page's invitation settings.
@@ -104,10 +132,10 @@ impl Default for InviteForm {
 /// UI state of the teams in the home screen.
 #[derive(Default)]
 pub struct TeamsUi {
-    /// The team whose page shows (its server), the page, and the project it is narrowed to.
+    /// The team whose page shows (its server), the page, and the files it is narrowed to.
     pub team: Option<String>,
     pub page: Page,
-    pub project: Option<String>,
+    pub view: Narrow,
     /// The page's search text.
     query: String,
     /// The frame the page last drew in: it asks again when it shows after a gap.
@@ -117,7 +145,11 @@ pub struct TeamsUi {
     want: VecDeque<String>,
     /// The Join a team dialog (open when `Some`).
     pub join: Option<JoinForm>,
-    new_file: Option<NewFile>,
+    new_project: Option<NewProject>,
+    /// Rename… was chosen for a project or a file, with the name being typed.
+    renaming: Option<(Renaming, String)>,
+    /// Remove project… was chosen (team, id, name): the question shows.
+    remove_project: Option<(String, String, String)>,
     invite: InviteForm,
     /// The invitation made last: its team, its link and the browser's.
     made: Option<(String, String, Option<String>)>,
@@ -136,12 +168,12 @@ fn current(app: &FigApp) -> Option<JoinedTeam> {
     app.session.teams().iter().find(|t| same_server(&t.server, server)).cloned()
 }
 
-/// Show `server`'s team page (narrowed to `project`), or its members.
-pub fn go(app: &mut FigApp, server: &str, project: Option<String>, page: Page) {
+/// Show `server`'s team page (narrowed to `view`), or its members.
+pub fn go(app: &mut FigApp, server: &str, view: Narrow, page: Page) {
     let teams = &mut app.ui.teams;
     let changed = teams.page != page || !teams.team.as_deref().is_some_and(|s| same_server(s, server));
     teams.team = Some(server.to_string());
-    teams.project = project;
+    teams.view = view;
     teams.page = page;
     if changed {
         // Asked when it shows.
@@ -195,19 +227,65 @@ pub fn tick(app: &mut FigApp, ctx: &egui::Context) {
     }
 }
 
-/// The projects of `files` with how many files each has, most recently changed first; files
-/// without a project come last (`None`).
-fn projects(files: &[TeamFile]) -> Vec<(Option<String>, Vec<&TeamFile>)> {
-    let mut groups: BTreeMap<Option<String>, Vec<&TeamFile>> = BTreeMap::new();
-    for f in files {
-        groups.entry(project_of(&f.name).0.map(str::to_string)).or_default().push(f);
+/// The member may put files in `team` and change them (they edit, or are one of its admins).
+fn may_edit(team: &JoinedTeam) -> bool {
+    team.admin || team.access == Access::Edit
+}
+
+/// The team's server keeps projects (one older than them groups files by name).
+fn kept(now: &TeamNow) -> bool {
+    now.projects.is_some()
+}
+
+/// A file's name on its card: on a server older than projects, the part after " · ".
+fn title<'a>(now: &TeamNow, f: &'a TeamFile) -> &'a str {
+    if kept(now) { f.name.trim() } else { project_of(&f.name).1 }
+}
+
+/// A project of a team's page, or its files in no project.
+#[derive(Clone, Debug)]
+struct Group {
+    /// The page that shows it.
+    view: Narrow,
+    name: String,
+    /// Most recently changed first.
+    files: Vec<TeamFile>,
+}
+
+/// The team's files by project: each of its projects by name (an empty one too), then the files in
+/// no project when there are some. On a server older than projects: the parts of names before
+/// " · ", most recently changed first.
+fn groups(now: &TeamNow) -> Vec<Group> {
+    let files = now.files.as_deref().unwrap_or_default();
+    let mut out: Vec<Group> = match &now.projects {
+        Some(projects) => projects
+            .iter()
+            .map(|p| Group {
+                view: Narrow::Project(p.id.clone()),
+                name: p.name.clone(),
+                files: files.iter().filter(|f| now.placed.get(&f.file) == Some(&p.id)).cloned().collect(),
+            })
+            .collect(),
+        None => {
+            let mut by: BTreeMap<String, Vec<TeamFile>> = BTreeMap::new();
+            for f in files {
+                if let (Some(p), _) = project_of(&f.name) {
+                    by.entry(p.to_string()).or_default().push(f.clone());
+                }
+            }
+            let mut list: Vec<Group> = by.into_iter().map(|(name, files)| Group { view: Narrow::Project(name.clone()), name, files }).collect();
+            let newest = |g: &Group| g.files.iter().map(|f| f.updated).max().unwrap_or(0);
+            list.sort_by_key(|g| std::cmp::Reverse(newest(g)));
+            list
+        }
+    };
+    let loose: Vec<TeamFile> = now.loose().cloned().collect();
+    if !loose.is_empty() {
+        out.push(Group { view: Narrow::Loose, name: tr("No project").to_string(), files: loose });
     }
-    let mut out: Vec<(Option<String>, Vec<&TeamFile>)> = groups.into_iter().collect();
-    for (_, list) in &mut out {
-        list.sort_by_key(|a| std::cmp::Reverse(a.updated));
+    for g in &mut out {
+        g.files.sort_by_key(|f| std::cmp::Reverse(f.updated));
     }
-    let newest = |list: &[&TeamFile]| list.first().map_or(0, |f| f.updated);
-    out.sort_by(|(pa, la), (pb, lb)| pa.is_none().cmp(&pb.is_none()).then(newest(lb).cmp(&newest(la))));
     out
 }
 
@@ -234,22 +312,28 @@ pub fn sidebar(app: &mut FigApp, ui: &mut Ui, t: &Tokens, left: Rect, mut y: f32
             break;
         }
         let shown = here && app.ui.teams.team.as_deref().is_some_and(|s| same_server(s, &team.server));
-        let current = shown && app.ui.teams.project.is_none() && app.ui.teams.page == Page::Files;
+        let current = shown && app.ui.teams.view == Narrow::All && app.ui.teams.page == Page::Files;
         let id = Id::unique(("home_team", &team.server));
         if side_row(ui, t, row(y, 32.0, 0.0), id, Some(Icon::Library), &team.team, "", current, true) {
-            go(app, &team.server, None, Page::Files);
+            go(app, &team.server, Narrow::All, Page::Files);
         }
         y += 34.0;
-        let files = app.session.team_now(&team.server).and_then(|n| n.files.clone()).unwrap_or_default();
-        for (project, list) in projects(&files) {
-            let Some(project) = project else { continue };
+        let now = app.session.team_now(&team.server).cloned().unwrap_or_default();
+        for g in groups(&now) {
             if y + 28.0 > bottom - 34.0 {
                 break;
             }
-            let current = shown && app.ui.teams.page == Page::Files && app.ui.teams.project.as_deref() == Some(project.as_str());
-            let id = Id::unique(("home_team_project", &team.server, &project));
-            if side_row(ui, t, row(y, 28.0, 26.0), id, None, &project, &list.len().to_string(), current, false) {
-                go(app, &team.server, Some(project.clone()), Page::Files);
+            let current = shown && app.ui.teams.page == Page::Files && app.ui.teams.view == g.view;
+            let id = Id::unique(("home_team_project", &team.server, &g.view));
+            if side_row(ui, t, row(y, 28.0, 26.0), id, None, &g.name, &g.files.len().to_string(), current, false) {
+                go(app, &team.server, g.view.clone(), Page::Files);
+            }
+            y += 28.0;
+        }
+        if kept(&now) && may_edit(team) && y + 28.0 <= bottom - 34.0 {
+            let id = Id::unique(("home_team_new_project", &team.server));
+            if side_row(ui, t, row(y, 28.0, 26.0), id, Some(Icon::Plus), tr("New project…"), "", false, false) {
+                open_new_project(app, &team.server);
             }
             y += 28.0;
         }
@@ -378,20 +462,42 @@ fn problems(app: &mut FigApp, ui: &mut Ui, t: &Tokens, team: &JoinedTeam) {
     }
 }
 
-/// The team's files: its projects as rows of cards, or one project's.
+/// The team's files: its projects as rows of cards, or one project's (or those in no project).
 fn files_page(app: &mut FigApp, ui: &mut Ui, t: &Tokens, team: &JoinedTeam) {
-    let files = app.session.team_now(&team.server).and_then(|n| n.files.clone());
-    let project = app.ui.teams.project.clone();
-    if project.is_some() && link_button(ui, t, tr("← All projects")) {
-        app.ui.teams.project = None;
+    let now = app.session.team_now(&team.server).cloned().unwrap_or_default();
+    let all = groups(&now);
+    let view = app.ui.teams.view.clone();
+    let group = match &view {
+        Narrow::All => None,
+        Narrow::Loose => Some(all.iter().find(|g| g.view == Narrow::Loose).cloned().unwrap_or_else(|| Group {
+            view: Narrow::Loose,
+            name: tr("No project").to_string(),
+            files: Vec::new(),
+        })),
+        Narrow::Project(_) => match all.iter().find(|g| g.view == view) {
+            Some(g) => Some(g.clone()),
+            // A project that went (removed, here or by someone else): the team's page.
+            None if now.files.is_some() => {
+                app.ui.teams.view = Narrow::All;
+                None
+            }
+            None => Some(Group { view: view.clone(), name: String::new(), files: Vec::new() }),
+        },
+    };
+    if group.is_some() && link_button(ui, t, tr("← All projects")) {
+        app.ui.teams.view = Narrow::All;
     }
-    let all = files.as_deref().unwrap_or_default();
-    let in_view: Vec<&TeamFile> = all.iter().filter(|f| project.is_none() || project_of(&f.name).0 == project.as_deref()).collect();
-    let can_edit = team.admin || team.access == Access::Edit;
+    let count = group.as_ref().map_or_else(|| now.files.as_ref().map_or(0, Vec::len), |g| g.files.len());
+    let can_edit = may_edit(team);
+    // A project of a server that keeps them: new files go in it, and it can be renamed and removed.
+    let project = match &view {
+        Narrow::Project(id) if kept(&now) => now.project(id).cloned(),
+        _ => None,
+    };
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
-            heading(ui, t, project.as_deref().unwrap_or(&team.team));
-            let sub = format!("{} · {} · {}", server_host(&team.server), trn("{n} files", in_view.len(), &[]), rights(team));
+            heading(ui, t, group.as_ref().map_or(team.team.as_str(), |g| g.name.as_str()));
+            let sub = format!("{} · {} · {}", server_host(&team.server), trn("{n} files", count, &[]), rights(team));
             widgets::label(ui, &sub, t.text_secondary);
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -399,47 +505,81 @@ fn files_page(app: &mut FigApp, ui: &mut Ui, t: &Tokens, team: &JoinedTeam) {
                 app.ui.teams.page = Page::Members;
                 app.ui.teams.drawn = None;
             }
-            if can_edit && widgets::button(ui, tr("New file…"), true, true).clicked() {
-                let last = app.ui.teams.project.clone().unwrap_or_default();
-                app.ui.teams.new_file = Some(NewFile { team: team.server.clone(), project: last, focus: true, ..NewFile::default() });
+            if can_edit {
+                // Made at once, in the project whose page this is (else in none), and opened.
+                let into = project.as_ref().map(|p| p.id.clone());
+                if widgets::button(ui, tr("New board"), false, true).clicked() {
+                    new_file(app, &team.server, true, into.clone());
+                }
+                if widgets::button(ui, tr("New design file"), true, true).clicked() {
+                    new_file(app, &team.server, false, into);
+                }
             }
             let resp = widgets::text_input(ui, Id::unique("team_search"), &mut app.ui.teams.query, 200.0, tr("Search files"));
             a11y::text(&resp, tr("Search files"), &app.ui.teams.query);
         });
     });
+    if let Some(p) = &project {
+        ui.horizontal(|ui| {
+            if can_edit && widgets::button(ui, tr("Rename…"), false, true).on_hover_text(trf("Rename {project}", &[("project", &p.name)])).clicked()
+            {
+                app.ui.teams.renaming = Some((Renaming::Project { team: team.server.clone(), id: p.id.clone() }, p.name.clone()));
+                app.ui.teams.focus_rename = true;
+            }
+            if team.admin && widgets::button(ui, tr("Remove project…"), false, true).clicked() {
+                app.ui.teams.remove_project = Some((team.server.clone(), p.id.clone(), p.name.clone()));
+            }
+        });
+    }
     problems(app, ui, t, team);
     if let Some(session) = app.ui.live.home_join {
         crate::live::join_status(app, ui, t, session);
     }
-    let Some(_) = files else {
+    if now.files.is_none() {
         widgets::label(ui, &trf("Asking {server}…", &[("server", &server_host(&team.server))]), t.text_secondary);
         return;
-    };
+    }
     let query = app.ui.teams.query.trim().to_lowercase();
-    let shown: Vec<TeamFile> = in_view.into_iter().filter(|f| query.is_empty() || f.name.to_lowercase().contains(&query)).cloned().collect();
+    let matches = |f: &TeamFile| query.is_empty() || f.name.to_lowercase().contains(&query);
     ui.add_space(6.0);
     egui::ScrollArea::vertical().id_salt("team_files").auto_shrink([false, false]).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        if shown.is_empty() {
+        let shown: Vec<Group> = match &group {
+            Some(g) => vec![Group { files: g.files.iter().filter(|f| matches(f)).cloned().collect(), ..g.clone() }],
+            // Searching: only the projects with files that match.
+            None => all
+                .iter()
+                .map(|g| Group { files: g.files.iter().filter(|f| matches(f)).cloned().collect(), ..g.clone() })
+                .filter(|g| query.is_empty() || !g.files.is_empty())
+                .collect(),
+        };
+        if !query.is_empty() && shown.iter().all(|g| g.files.is_empty()) {
             ui.add_space(12.0);
-            let empty = if query.is_empty() {
-                tr("No files here yet.").to_string()
-            } else {
-                trf("Nothing matches “{query}”.", &[("query", &app.ui.teams.query.trim())])
-            };
-            widgets::label(ui, &empty, t.text_secondary);
+            widgets::label(ui, &trf("Nothing matches “{query}”.", &[("query", &app.ui.teams.query.trim())]), t.text_secondary);
             return;
         }
-        match &project {
-            Some(_) => {
-                let mut list: Vec<&TeamFile> = shown.iter().collect();
-                list.sort_by_key(|a| std::cmp::Reverse(a.updated));
+        match shown.first().filter(|_| group.is_some()) {
+            Some(g) if g.files.is_empty() => {
+                ui.add_space(12.0);
+                let empty = if can_edit && project.is_some() {
+                    tr("No files in this project yet: New design file or New board makes one here.")
+                } else {
+                    tr("No files here yet.")
+                };
+                widgets::label(ui, empty, t.text_secondary);
+            }
+            Some(g) => {
+                let list: Vec<&TeamFile> = g.files.iter().collect();
                 ui.add_space(14.0);
-                grid(app, ui, t, &team.server, &team.web, &list, None);
+                grid(app, ui, t, team, &now, &list, None);
+            }
+            None if shown.is_empty() => {
+                ui.add_space(12.0);
+                widgets::label(ui, tr("No files here yet."), t.text_secondary);
             }
             None => {
-                for (project, list) in projects(&shown) {
-                    project_row(app, ui, t, team, project.as_deref(), &list);
+                for g in &shown {
+                    project_row(app, ui, t, team, &now, g);
                 }
             }
         }
@@ -447,35 +587,46 @@ fn files_page(app: &mut FigApp, ui: &mut Ui, t: &Tokens, team: &JoinedTeam) {
     });
 }
 
-/// One project: its name (to its own view) and file count, then a row of its newest files.
-fn project_row(app: &mut FigApp, ui: &mut Ui, t: &Tokens, team: &JoinedTeam, project: Option<&str>, files: &[&TeamFile]) {
+/// Make a new design file (or a `board`) in the team on `server`, in `project` (`None`: in none),
+/// and open it at once: the home screen gives way to it.
+fn new_file(app: &mut FigApp, server: &str, board: bool, project: Option<String>) {
+    if app.run("team.new", json!({"team": server, "board": board, "project": project})).is_some() {
+        app.ui.home = false;
+    }
+}
+
+/// One project: its name (to its own page) and file count, then a row of its newest files (or that
+/// it has none yet).
+fn project_row(app: &mut FigApp, ui: &mut Ui, t: &Tokens, team: &JoinedTeam, now: &TeamNow, g: &Group) {
     ui.add_space(22.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
-        let name = project.unwrap_or(tr("No project"));
-        let resp = ui.add(egui::Label::new(egui::RichText::new(format!("{name}  ›")).font(semibold(15.0)).color(t.text)).sense(Sense::click()));
-        a11y::link(&resp, name);
+        let resp = ui.add(egui::Label::new(egui::RichText::new(format!("{}  ›", g.name)).font(semibold(15.0)).color(t.text)).sense(Sense::click()));
+        a11y::link(&resp, &g.name);
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        if resp.clicked()
-            && let Some(p) = project
-        {
-            app.ui.teams.project = Some(p.to_string());
+        if resp.clicked() {
+            app.ui.teams.view = g.view.clone();
         }
-        widgets::label(ui, &trn("{n} files", files.len(), &[]), t.text_secondary);
-        let people: u64 = files.iter().map(|f| u64::from(f.people)).sum();
+        widgets::label(ui, &trn("{n} files", g.files.len(), &[]), t.text_secondary);
+        let people: u64 = g.files.iter().map(|f| u64::from(f.people)).sum();
         if people > 0 {
             ui.label(egui::RichText::new(trf("{count} in it now", &[("count", &people)])).font(semibold(11.0)).color(t.accent_text));
         }
     });
     ui.add_space(10.0);
-    grid(app, ui, t, &team.server, &team.web, files, Some(1));
+    if g.files.is_empty() {
+        widgets::label(ui, tr("No files yet"), t.text_secondary);
+        return;
+    }
+    let list: Vec<&TeamFile> = g.files.iter().collect();
+    grid(app, ui, t, team, now, &list, Some(1));
 }
 
 /// Cards for `files`, as many a row as fit (at most `rows` rows; a project's row says how many
 /// more there are).
-fn grid(app: &mut FigApp, ui: &mut Ui, t: &Tokens, server: &str, web: &str, files: &[&TeamFile], rows: Option<usize>) {
+fn grid(app: &mut FigApp, ui: &mut Ui, t: &Tokens, team: &JoinedTeam, now: &TeamNow, files: &[&TeamFile], rows: Option<usize>) {
     let w = ui.available_width();
     let cols = (((w + GAP) / (CARD_MIN + GAP)).floor() as usize).clamp(1, MAX_COLS);
     let card_w = (w - GAP * (cols as f32 - 1.0)) / cols as f32;
@@ -490,7 +641,7 @@ fn grid(app: &mut FigApp, ui: &mut Ui, t: &Tokens, server: &str, web: &str, file
         let (row, col) = (i / cols, i % cols);
         let col = if rtl { cols - 1 - col } else { col };
         let r = Rect::from_min_size(pos2(rect.min.x + col as f32 * (card_w + GAP), rect.min.y + row as f32 * (card_h + GAP)), vec2(card_w, card_h));
-        card(app, ui, t, r, thumb_h, server, web, f);
+        card(app, ui, t, r, thumb_h, team, now, f);
     }
     if shown < files.len() {
         ui.add_space(4.0);
@@ -498,12 +649,23 @@ fn grid(app: &mut FigApp, ui: &mut Ui, t: &Tokens, server: &str, web: &str, file
     }
 }
 
+/// What a file card's menu asked for.
+enum CardAction {
+    Open,
+    CopyLink,
+    /// Move it to this project (`None`: to none).
+    Move(Option<(String, String)>),
+    Rename,
+}
+
 /// A file: a picture place, its title and when it changed (and who is in it). A click opens it;
-/// its context menu opens it or copies its links.
+/// its context menu (a secondary click, or Shift+F10) opens it, copies its link and, for those who
+/// may edit, moves it to another project (on a server that keeps them) and renames it.
 #[allow(clippy::too_many_arguments)]
-fn card(app: &mut FigApp, ui: &mut Ui, t: &Tokens, r: Rect, thumb_h: f32, server: &str, web: &str, f: &TeamFile) {
+fn card(app: &mut FigApp, ui: &mut Ui, t: &Tokens, r: Rect, thumb_h: f32, team: &JoinedTeam, now: &TeamNow, f: &TeamFile) {
+    let server = team.server.as_str();
     let resp = ui.interact(r, Id::unique(("team_card", server, &f.file)), Sense::click());
-    let title = project_of(&f.name).1.to_string();
+    let title = title(now, f).to_string();
     let detail = crate::online::activity(f.updated, f.people.into());
     a11y::button(&resp, &format!("{title}, {detail}"));
     let thumb = Rect::from_min_size(r.min, vec2(r.width(), thumb_h));
@@ -519,18 +681,59 @@ fn card(app: &mut FigApp, ui: &mut Ui, t: &Tokens, r: Rect, thumb_h: f32, server
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    crate::right::context_popup(&resp).width(220.0).show(|ui| {
+    let can_edit = may_edit(team);
+    let here = now.placed.get(&f.file).cloned();
+    let mut action = resp.clicked().then_some(CardAction::Open);
+    // Its menu opens from the keyboard too: Shift+F10 on the card that has it.
+    let keyed = resp.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10));
+    crate::right::context_popup_or_keys(&resp, keyed).width(220.0).show(|ui| {
         if crate::right::menu_item(ui, tr("Open"), "") {
-            open(app, server, &f.file);
+            action = Some(CardAction::Open);
             ui.close();
         }
         if crate::right::menu_item(ui, tr("Copy link"), "") {
-            copy_file_link(app, server, web, &f.file);
+            action = Some(CardAction::CopyLink);
+            ui.close();
+        }
+        if let Some(projects) = now.projects.as_ref().filter(|_| can_edit) {
+            ui.menu_button(tr("Move to"), |ui| {
+                for p in projects {
+                    if crate::right::menu_check(ui, here.as_deref() == Some(p.id.as_str()), &p.name, "") {
+                        action = Some(CardAction::Move(Some((p.id.clone(), p.name.clone()))));
+                        ui.close();
+                    }
+                }
+                widgets::separator(ui);
+                if crate::right::menu_check(ui, here.is_none(), tr("No project"), "") {
+                    action = Some(CardAction::Move(None));
+                    ui.close();
+                }
+            });
+        }
+        if can_edit && crate::right::menu_item(ui, tr("Rename…"), "") {
+            action = Some(CardAction::Rename);
             ui.close();
         }
     });
-    if resp.clicked() {
-        open(app, server, &f.file);
+    match action {
+        Some(CardAction::Open) => open(app, server, &f.file),
+        Some(CardAction::CopyLink) => copy_file_link(app, server, &team.web, &f.file),
+        // Where it is already: nothing to ask.
+        Some(CardAction::Move(to)) if to.as_ref().map(|(id, _)| id) == here.as_ref() => {}
+        Some(CardAction::Move(to)) => {
+            let (project, name) = to.map_or((None, tr("No project").to_string()), |(id, name)| (Some(id), name));
+            let said = trf("Moved {file} to {project}", &[("file", &title), ("project", &name)]);
+            let done: crate::Done = Box::new(move |app, ctx, _| {
+                app.toast(said);
+                ctx.request_repaint();
+            });
+            app.run_background(ui.ctx(), "team.moveFile", json!({"team": server, "file": f.file, "project": project}), done);
+        }
+        Some(CardAction::Rename) => {
+            app.ui.teams.renaming = Some((Renaming::File { team: server.to_string(), file: f.file.clone() }, f.name.clone()));
+            app.ui.teams.focus_rename = true;
+        }
+        None => {}
     }
 }
 
@@ -565,6 +768,19 @@ pub(crate) fn share_rows(app: &mut FigApp, ui: &mut Ui, t: &Tokens) -> bool {
         copy_file_link(app, &m.server, &web, &m.file);
     }
     true
+}
+
+/// The open file was renamed to `name` (its name in the left panel's header): a file of a team you
+/// may change is renamed on its server too, so the team's page shows the new name. Whoever can't
+/// change it, and a file not on the server yet (it can't be renamed while it goes up), send
+/// nothing.
+pub(crate) fn renamed(app: &mut FigApp, ctx: &egui::Context, name: &str) {
+    let Some(m) = app.session.live().member.clone().filter(|m| !m.file.is_empty()) else { return };
+    if !app.session.teams().iter().any(|t| same_server(&t.server, &m.server) && may_edit(t)) {
+        return;
+    }
+    let params = json!({"team": m.server, "file": m.file, "name": name});
+    app.run_background(ctx, "team.renameFile", params, Box::new(|_, ctx, _| ctx.request_repaint()));
 }
 
 // ---- the members page -------------------------------------------------------------------------
@@ -809,23 +1025,35 @@ fn leave(app: &mut FigApp, ctx: &egui::Context, server: &str, name: &str, forget
 /// Escape closes the teams' dialogs.
 fn dialog_keys(app: &mut FigApp, ctx: &egui::Context) {
     let s = &mut app.ui.teams;
-    let open = s.join.is_some() || s.new_file.is_some() || s.leave.is_some() || s.remove.is_some() || s.rename.is_some();
+    let open = s.join.is_some()
+        || s.new_project.is_some()
+        || s.renaming.is_some()
+        || s.remove_project.is_some()
+        || s.leave.is_some()
+        || s.remove.is_some()
+        || s.rename.is_some();
     if open && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-        if s.join.is_some() {
+        let (join, new_project) = (s.join.is_some(), s.new_project.is_some());
+        if join {
             app.cancel_background("team.join");
         }
+        if new_project {
+            app.cancel_background("team.createProject");
+        }
         let s = &mut app.ui.teams;
-        (s.join, s.new_file, s.leave, s.remove, s.rename) = (None, None, None, None, None);
+        (s.join, s.new_project, s.renaming, s.remove_project, s.leave, s.remove, s.rename) = (None, None, None, None, None, None, None);
     }
 }
 
-/// Join a team, New file, and the questions before leaving or removing someone, and Rename.
+/// Join a team, New project, the questions before removing a project, leaving or removing
+/// someone, and the rename dialogs.
 pub fn dialogs(app: &mut FigApp, ctx: &egui::Context) {
     dialog_keys(app, ctx);
     join_dialog(app, ctx);
-    new_file_dialog(app, ctx);
+    new_project_dialog(app, ctx);
     confirm_dialogs(app, ctx);
     rename_dialog(app, ctx);
+    renaming_dialog(app, ctx);
 }
 
 fn join_dialog(app: &mut FigApp, ctx: &egui::Context) {
@@ -891,63 +1119,101 @@ fn join_dialog(app: &mut FigApp, ctx: &egui::Context) {
 
 /// Show the files of the team on `server`.
 fn go_to(app: &mut FigApp, server: &str) {
-    go(app, server, None, Page::Files);
+    go(app, server, Narrow::All, Page::Files);
 }
 
-/// A file's full name in the team: "Project · Name", or the name alone.
-fn full_name(project: &str, name: &str) -> String {
-    let (p, n) = (project.trim(), name.trim());
-    if p.is_empty() { n.to_string() } else { format!("{p} · {n}") }
+/// Open the New project dialog of the team on `server`.
+fn open_new_project(app: &mut FigApp, server: &str) {
+    app.ui.teams.new_project = Some(NewProject { team: server.to_string(), focus: true, ..NewProject::default() });
 }
 
-fn new_file_dialog(app: &mut FigApp, ctx: &egui::Context) {
-    let Some(mut nf) = app.ui.teams.new_file.take() else { return };
+/// New project: its name (it must have one), then its page, empty.
+fn new_project_dialog(app: &mut FigApp, ctx: &egui::Context) {
+    const CMD: &str = "team.createProject";
+    let Some(mut form) = app.ui.teams.new_project.take() else { return };
     let t = Tokens::get(ctx);
-    let files = app.session.team_now(&nf.team).and_then(|n| n.files.clone()).unwrap_or_default();
-    let names: Vec<String> = projects(&files).into_iter().filter_map(|(p, _)| p).collect();
+    let busy = app.session.waiting_for(CMD);
+    // A try that failed (a name the team has already…): its reason stays, for another name.
+    if form.asked && !busy {
+        form.asked = false;
+        form.error = app.ui.last_error.clone();
+        form.focus = true;
+    }
     let (mut open, mut go, mut cancel) = (true, false, false);
-    crate::dialogs::window(tr("New file in the team"), ctx).id(Id::unique("team_new_file")).open(&mut open).show(ctx, |ui| {
+    crate::dialogs::window(tr("New project"), ctx).id(Id::unique("team_new_project")).open(&mut open).show(ctx, |ui| {
         ui.set_width(380.0);
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
         ui.spacing_mut().item_spacing.y = 8.0;
-        widgets::label(ui, tr("Name"), t.text_secondary);
-        let resp = widgets::text_input(ui, Id::unique("team_new_name"), &mut nf.name, 380.0, tr("Name of the file"));
-        a11y::text(&resp, tr("Name"), &nf.name);
-        if std::mem::take(&mut nf.focus) {
+        widgets::label(ui, tr("Project name"), t.text_secondary);
+        let resp = widgets::text_input(ui, Id::unique("team_new_project_name"), &mut form.name, 380.0, tr("Project name"));
+        a11y::text(&resp, tr("Project name"), &form.name);
+        if std::mem::take(&mut form.focus) {
             resp.request_focus();
         }
-        go |= resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        widgets::label(ui, tr("Project"), t.text_secondary);
-        let project = widgets::combo_field(ui, Id::unique("team_new_project"), &nf.project, 380.0, &names);
-        if let Some(p) = project {
-            nf.project = p;
+        if let Some(why) = &form.error {
+            widgets::label(ui, why, t.danger);
         }
-        widgets::label(ui, tr("Kind"), t.text_secondary);
-        ui.allocate_ui(vec2(380.0, widgets::FIELD_H), |ui| {
-            if let Some(i) = widgets::segmented_text(ui, &[tr("Design"), tr("Board")], usize::from(nf.board)) {
-                nf.board = i == 1;
-            }
-        });
-        let full = full_name(&nf.project, if nf.name.trim().is_empty() { tr("Name") } else { &nf.name });
-        widgets::label(ui, &trf("It goes on the team's server at once as “{name}”, for everyone in the team.", &[("name", &full)]), t.text_secondary);
+        let ready = !form.name.trim().is_empty() && !busy;
+        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        go = enter && ready;
+        // Enter without a name keeps the keyboard in the field.
+        form.focus |= enter && !ready;
+        widgets::label(ui, tr("Everyone in the team sees it. New files made on its page go in it."), t.text_secondary);
         ui.horizontal(|ui| {
-            go |= widgets::button(ui, tr("Create"), true, !nf.name.trim().is_empty()).clicked();
+            go |= widgets::button(ui, if busy { tr("Creating…") } else { tr("Create") }, true, ready).clicked();
             cancel = widgets::button(ui, tr("Cancel"), false, true).clicked();
         });
     });
-    if go && !nf.name.trim().is_empty() {
-        let name = full_name(&nf.project, &nf.name);
-        if app.run("team.publish", json!({"team": nf.team, "name": name, "board": nf.board})).is_some() {
-            app.ui.home = false;
-        }
-    } else if open && !cancel {
-        app.ui.teams.new_file = Some(nf);
+    if go {
+        let server = form.team.clone();
+        let done: crate::Done = Box::new(move |app, _, v| {
+            app.ui.teams.new_project = None;
+            app.toast(trf("Made the project {project}", &[("project", &v["name"].as_str().unwrap_or_default())]));
+            if let Some(id) = v["id"].as_str() {
+                self::go(app, &server, Narrow::Project(id.to_string()), Page::Files);
+            }
+        });
+        let params = json!({"team": form.team, "name": form.name.trim()});
+        (form.asked, form.error) = (true, None);
+        app.ui.last_error = None;
+        app.ui.teams.new_project = Some(form);
+        app.run_background(ctx, CMD, params, done);
+        return;
+    }
+    if cancel || !open {
+        app.cancel_background(CMD);
+    } else {
+        app.ui.teams.new_project = Some(form);
     }
 }
 
-/// The questions before leaving a team and before removing someone from it.
+/// The questions before removing a project, leaving a team and removing someone from it.
 fn confirm_dialogs(app: &mut FigApp, ctx: &egui::Context) {
     let t = Tokens::get(ctx);
+    if let Some((server, id, name)) = app.ui.teams.remove_project.take() {
+        let (mut open, mut go, mut cancel) = (true, false, false);
+        crate::dialogs::window(tr("Remove project"), ctx).id(Id::unique("team_remove_project")).open(&mut open).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+            widgets::label(ui, &trf("Remove the project {project}?", &[("project", &name)]), t.text);
+            widgets::label(ui, tr("Its files stay in the team, in no project. This can't be undone."), t.danger);
+            ui.horizontal(|ui| {
+                go = widgets::button(ui, tr("Remove"), true, true).clicked();
+                cancel = widgets::button(ui, tr("Cancel"), false, true).clicked();
+            });
+        });
+        if go {
+            let said = trf("Removed the project {project}: its files are in no project now", &[("project", &name)]);
+            let done: crate::Done = Box::new(move |app, ctx, _| {
+                app.toast(said);
+                app.ui.teams.view = Narrow::All;
+                ctx.request_repaint();
+            });
+            app.run_background(ctx, "team.removeProject", json!({"team": server, "id": id}), done);
+        } else if open && !cancel {
+            app.ui.teams.remove_project = Some((server, id, name));
+        }
+    }
     if let Some((server, name)) = app.ui.teams.leave.take() {
         let (mut open, mut go, mut cancel) = (true, false, false);
         crate::dialogs::window(tr("Leave team"), ctx).id(Id::unique("team_leave")).open(&mut open).show(ctx, |ui| {
@@ -1023,6 +1289,42 @@ fn rename_dialog(app: &mut FigApp, ctx: &egui::Context) {
     }
 }
 
+/// Rename a project or a file of a team.
+fn renaming_dialog(app: &mut FigApp, ctx: &egui::Context) {
+    let Some((what, mut name)) = app.ui.teams.renaming.take() else { return };
+    let t = Tokens::get(ctx);
+    let focus = std::mem::take(&mut app.ui.teams.focus_rename);
+    let (title, hint, about) = match &what {
+        Renaming::Project { .. } => (tr("Rename project"), tr("Project name"), tr("The name everyone in the team sees.")),
+        Renaming::File { .. } => (tr("Rename file"), tr("File name"), tr("Its name on the team's page, for everyone in the team.")),
+    };
+    let (mut open, mut go, mut cancel) = (true, false, false);
+    crate::dialogs::window(title, ctx).id(Id::unique("team_renaming")).open(&mut open).show(ctx, |ui| {
+        ui.set_width(380.0);
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+        widgets::label(ui, about, t.text_secondary);
+        let resp = widgets::text_input(ui, Id::unique("team_renaming_name"), &mut name, 380.0, hint);
+        a11y::text(&resp, hint, &name);
+        if focus {
+            resp.request_focus();
+        }
+        go = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        ui.horizontal(|ui| {
+            go |= widgets::button(ui, tr("Rename"), true, !name.trim().is_empty()).clicked();
+            cancel = widgets::button(ui, tr("Cancel"), false, true).clicked();
+        });
+    });
+    if go && !name.trim().is_empty() {
+        let (cmd, params) = match &what {
+            Renaming::Project { team, id } => ("team.renameProject", json!({"team": team, "id": id, "name": name.trim()})),
+            Renaming::File { team, file } => ("team.renameFile", json!({"team": team, "file": file, "name": name.trim()})),
+        };
+        app.run_background(ctx, cmd, params, Box::new(|_, ctx, _| ctx.request_repaint()));
+    } else if open && !cancel {
+        app.ui.teams.renaming = Some((what, name));
+    }
+}
+
 /// The teams' state for `ui.inspect`: no key, no invitation code.
 pub fn inspect(app: &FigApp) -> Value {
     let teams: Vec<Value> = app
@@ -1032,14 +1334,17 @@ pub fn inspect(app: &FigApp) -> Value {
         .map(|t| {
             let now = app.session.team_now(&t.server);
             let files = now.and_then(|n| n.files.as_ref());
+            let project = |f: &TeamFile| now.and_then(|n| n.file_project(&f.file)).map(|p| p.name.clone());
+            let groups = now.filter(|n| n.files.is_some()).map(groups);
             json!({
                 "team": t.server,
                 "name": t.team,
                 "me": t.name,
                 "access": t.access.id(),
                 "admin": t.admin,
-                "files": files.map(|f| f.iter().map(|f| json!({"file": f.file, "name": f.name})).collect::<Vec<_>>()),
-                "projects": files.map(|f| projects(f).into_iter().filter_map(|(p, _)| p).collect::<Vec<_>>()),
+                "files": files.map(|f| f.iter().map(|f| json!({"file": f.file, "name": f.name, "project": project(f)})).collect::<Vec<_>>()),
+                "keepsProjects": now.is_some_and(kept),
+                "projects": groups.map(|g| g.into_iter().filter(|g| g.view != Narrow::Loose).map(|g| g.name).collect::<Vec<_>>()),
                 "members": now.and_then(|n| n.members.as_ref()).map(|m| m.iter().map(|m| json!({"id": m.id, "name": m.name, "detail": member_detail(m)})).collect::<Vec<_>>()),
                 "invites": now.and_then(|n| n.invites.as_ref()).map(Vec::len),
                 "removed": now.is_some_and(|n| n.removed),
@@ -1048,14 +1353,25 @@ pub fn inspect(app: &FigApp) -> Value {
         })
         .collect();
     let s = &app.ui.teams;
+    let (project, loose) = match &s.view {
+        Narrow::All => (None, false),
+        Narrow::Project(p) => (Some(p.as_str()), false),
+        Narrow::Loose => (None, true),
+    };
     json!({
         "open": app.ui.home_view.section == Section::Team,
         "team": s.team,
         "page": match s.page { Page::Files => "files", Page::Members => "members" },
-        "project": s.project,
+        "project": project,
+        "noProject": loose,
         "teams": teams,
         "joinDialog": s.join.is_some(),
-        "newFile": s.new_file.is_some(),
+        "newProject": s.new_project.as_ref().map(|n| json!({"name": n.name, "error": n.error})),
+        "renaming": s.renaming.as_ref().map(|(what, name)| match what {
+            Renaming::Project { id, .. } => json!({"project": id, "name": name}),
+            Renaming::File { file, .. } => json!({"file": file, "name": name}),
+        }),
+        "confirmRemoveProject": s.remove_project.as_ref().map(|r| &r.2),
         "invitationMade": s.made.is_some(),
         "confirmLeave": s.leave.as_ref().map(|l| &l.1),
         "confirmRemove": s.remove.as_ref().map(|r| &r.2),
