@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use figcraft_color::{Color, PaintKind};
+use figcraft_color::{Color, Paint, PaintKind};
 use figcraft_doc::{
     CollectionId, Document, ImportedRecord, LayoutMode, LetterSpacing, LibraryLink, LineHeight, ModeId, Node, NodeId, NodeKind, PublishedLibrary,
     Style, StyleKind, TextStyle, Variable, VariableValue,
@@ -135,9 +135,9 @@ impl<'a> Source<'a> {
 struct Hardcoded {
     field: String,
     value: Val,
-    /// The style link (`fillStyle`, `strokeStyle`) a paint style would take: set only when this
-    /// paint is the whole list, as applying the style replaces the list.
-    paint_style: Option<&'static str>,
+    /// The paint, when it is the whole fill or stroke list: only then can a paint style stand for
+    /// it, as applying the style replaces the list.
+    paint: Option<Paint>,
 }
 
 /// The chars of text layer `n` (its own style and its runs') when no text style is linked.
@@ -153,7 +153,7 @@ fn hardcoded(n: &Node) -> Vec<Hardcoded> {
     // `keys`: every binding that sets the property.
     let mut number = |field: &str, x: f64, keys: &[&str]| {
         if x.is_finite() && keys.iter().all(|k| !n.bound.contains_key(*k)) {
-            out.push(Hardcoded { field: field.to_string(), value: Val::Number(x), paint_style: None });
+            out.push(Hardcoded { field: field.to_string(), value: Val::Number(x), paint: None });
         }
     };
     if let Some(l) = &n.layout {
@@ -200,11 +200,8 @@ fn hardcoded(n: &Node) -> Vec<Hardcoded> {
             }
         }
     }
-    let lists = [
-        (BoundList::Fills, &n.fills, n.styles.fill.is_some(), "fillStyle"),
-        (BoundList::Strokes, &n.strokes, n.styles.stroke.is_some(), "strokeStyle"),
-    ];
-    for (list, paints, styled, link) in lists {
+    let lists = [(BoundList::Fills, &n.fills, n.styles.fill.is_some()), (BoundList::Strokes, &n.strokes, n.styles.stroke.is_some())];
+    for (list, paints, styled) in lists {
         for (i, p) in paints.iter().enumerate().filter(|_| !styled) {
             if let PaintKind::Solid { color } = &p.kind
                 && p.visible
@@ -212,17 +209,21 @@ fn hardcoded(n: &Node) -> Vec<Hardcoded> {
             {
                 // The paint's typed alpha is the colour's; an opacity set on its own is not.
                 let value = Val::Color(color.with_alpha(color.a * p.color_alpha));
-                out.push(Hardcoded { field: list.key(i, "color"), value, paint_style: (paints.len() == 1).then_some(link) });
+                out.push(Hardcoded { field: list.key(i, "color"), value, paint: (paints.len() == 1).then(|| p.clone()) });
             }
         }
     }
     out
 }
 
-/// The colour of a paint style holding one solid paint.
-fn style_color(kind: &StyleKind) -> Option<Val> {
+/// The colour of a paint style holding one solid paint that would paint like `p` but for that
+/// colour: visible as `p` is, in the same blend mode. The colours carry each paint's opacity, so
+/// an opacity of its own on `p` is kept in the comparison (applying the style replaces it).
+fn style_color(kind: &StyleKind, p: &Paint) -> Option<(Val, Val)> {
     match kind {
-        StyleKind::Paint { paints } if paints.len() == 1 => paints[0].solid_color().map(Val::Color),
+        StyleKind::Paint { paints } if paints.len() == 1 && paints[0].visible == p.visible && paints[0].blend == p.blend => {
+            Some((Val::Color(p.solid_color()?), Val::Color(paints[0].solid_color()?)))
+        }
         _ => None,
     }
 }
@@ -249,10 +250,10 @@ fn matches(here: &Document, sources: &[Source], n: &Node, h: &Hardcoded) -> Vec<
             m["collection"] = json!(vars.collection_by_id(&v.collection).map_or(v.collection.as_str(), |c| c.name.as_str()));
             add(d, x, m);
         }
-        if h.paint_style.is_some() {
+        if let Some(p) = &h.paint {
             for st in src.styles(here) {
-                let Some(x) = style_color(&src.style_kind(here, st, n.id)) else { continue };
-                if let Some(d) = h.value.distance(x) {
+                let Some((mine, x)) = style_color(&src.style_kind(here, st, n.id), p) else { continue };
+                if let Some(d) = mine.distance(x) {
                     add(d, x, src.tag("style", &st.id, &st.name));
                 }
             }

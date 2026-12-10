@@ -209,6 +209,36 @@ fn paint_styles_are_offered_only_for_a_layers_only_paint() {
 }
 
 #[test]
+fn paint_styles_must_paint_like_the_layer_but_for_the_colour() {
+    let mut s = Session::new();
+    for (name, value) in [
+        ("Opaque", json!("#FF0000")),
+        ("Hidden", json!([{"type": "solid", "color": "#FF0000", "visible": false}])),
+        ("Multiply", json!([{"type": "solid", "color": "#FF0000", "blend": "multiply"}])),
+    ] {
+        ex(&mut s, "style.create", json!({"type": "paint", "name": name, "value": value}));
+    }
+    // The styles really differ in what the test says they do.
+    let paints: Vec<_> = s
+        .doc()
+        .unwrap()
+        .styles
+        .iter()
+        .map(|st| match &st.kind {
+            figcraft_doc::StyleKind::Paint { paints } => paints[0].clone(),
+            k => panic!("{k:?}"),
+        })
+        .collect();
+    assert!(!paints[1].visible && paints[2].blend != paints[0].blend);
+    let plain = rect(&mut s, json!({"fill": "#FF0000"}));
+    let faded = rect(&mut s, json!({"fill": "#FF0000"}));
+    ex(&mut s, "fill.set", json!({"ids": [faded], "index": 0, "opacity": 0.5}));
+    let rows = suggest(&mut s);
+    assert_eq!(names(&rows, plain, "fills/0/color"), ["Opaque"], "hidden and multiplied paints paint otherwise");
+    assert!(!listed(&rows, faded), "applying the opaque style would drop the fill's own opacity: {rows:?}");
+}
+
+#[test]
 fn text_styles_are_not_offered_over_bindings_or_other_paragraph_formatting() {
     let mut s = Session::new();
     ex(&mut s, "variable.createCollection", json!({"name": "T"}));
