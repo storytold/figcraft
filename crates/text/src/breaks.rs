@@ -142,6 +142,23 @@ fn writes_no_spaces(c: char) -> bool {
     matches!(c, '\u{0E00}'..='\u{0EFF}' | '\u{1000}'..='\u{109F}' | '\u{1780}'..='\u{17FF}' | '\u{19E0}'..='\u{19FF}' | '\u{A9E0}'..='\u{A9FF}' | '\u{AA60}'..='\u{AA7F}')
 }
 
+/// Whether `c` is Chinese or Japanese: an ideograph or kana (Hangul, though in the same break
+/// class, is written with spaces between words).
+pub(crate) fn han_or_kana(c: char) -> bool {
+    (class(c) == Class::Ideo && !hangul(c)) || matches!(c, '\u{3040}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' | '\u{FF66}'..='\u{FF9F}')
+}
+
+/// Whether `c` is in a script written without spaces between words: Chinese, Japanese, Thai, Lao,
+/// Burmese and Khmer.
+pub(crate) fn spaceless(c: char) -> bool {
+    writes_no_spaces(c) || han_or_kana(c)
+}
+
+/// Whether `c` opens a bracket or a quote.
+pub(crate) fn opens(c: char) -> bool {
+    class(c) == Class::Open
+}
+
 /// ICU4X's line segmenter with its dictionaries for Thai, Lao, Khmer and Burmese words.
 #[cfg(not(target_arch = "wasm32"))]
 fn segmenter() -> LineSegmenterBorrowed<'static> {

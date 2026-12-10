@@ -355,6 +355,7 @@ fn clip_text(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = s.doc_mut()?;
     let n = doc.node_mut(node).ok_or(EngineError::NoNode(node))?;
     let text = n.kind.text().is_some();
+    let words_by_character = n.kind.text().is_some_and(|t| figcraft_text::words_by_character(&t.characters));
     let Some(c) = n.motion.clips.iter_mut().find(|c| c.id == id) else {
         return Err(bad(CMD, format!("layer {} has no clip {id}", node.0)));
     };
@@ -373,11 +374,18 @@ fn clip_text(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(v) = stagger {
         c.stagger_ms = v;
     }
-    let out = json!({"by": c.split.name(), "stagger": c.stagger_ms});
+    let mut out = json!({"by": c.split.name(), "stagger": c.stagger_ms});
+    if c.split == TextSplit::Word && words_by_character {
+        out["warnings"] = json!([WORDS_BY_CHARACTER]);
+    }
     n.motion.normalize();
     doc.mark_dirty([node]);
     Ok(out)
 }
+
+/// What a by-word clip on Chinese or Japanese text tells the user in the browser build, which has
+/// no dictionary for their words ([`figcraft_text::words_by_character`]).
+const WORDS_BY_CHARACTER: &str = "In the browser, Chinese and Japanese text animates by character instead of by word";
 
 fn track_visible(s: &mut Session, p: &Value) -> Result<Value> {
     let node = req_id("motion.track", p, "node")?;

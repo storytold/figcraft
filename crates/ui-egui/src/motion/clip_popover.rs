@@ -248,7 +248,7 @@ fn timing_rows(ui: &mut Ui, t: &Tokens, r: &mut Row) -> bool {
 
 /// On a text layer: whether the clip animates the whole layer or each line, word or character in
 /// turn, and how far apart those start.
-fn text_rows(ui: &mut Ui, t: &Tokens, r: &mut Row) -> bool {
+fn text_rows(ui: &mut Ui, t: &Tokens, r: &mut Row, words_by_character: bool) -> bool {
     let orig = r.orig;
     if !Clip::splits(orig.kind) {
         return false;
@@ -276,6 +276,15 @@ fn text_rows(ui: &mut Ui, t: &Tokens, r: &mut Row) -> bool {
                 changed = true;
             }
         });
+    }
+    // The browser build has no dictionary for Chinese and Japanese words: say what it does instead.
+    if orig.split == TextSplit::Word && words_by_character {
+        ui.add_space(4.0);
+        ui.add(egui::Label::new(
+            egui::RichText::new(tr("In the browser, Chinese and Japanese text animates by character instead of by word"))
+                .font(regular(11.0))
+                .color(t.text_secondary),
+        ));
     }
     changed
 }
@@ -315,6 +324,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context, region: Rect, t: &Tokens) {
     let Some((layer, cid)) = app.ui.motion.clip_popover else { return };
     let node = app.session.doc().ok().and_then(|d| d.node(layer));
     let text = node.is_some_and(|n| n.kind.text().is_some());
+    let words_by_character = node.and_then(|n| n.kind.text()).is_some_and(|tx| figcraft_text::words_by_character(&tx.characters));
     let clip = node.and_then(|n| n.motion.clips.iter().find(|c| c.id == cid)).cloned();
     // The clip may have been removed (or undone) since it was opened.
     let Some(orig) = clip else {
@@ -353,7 +363,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context, region: Rect, t: &Tokens) {
             changed |= amount_row(ui, t, &mut row);
         }
         if text {
-            changed |= text_rows(ui, t, &mut row);
+            changed |= text_rows(ui, t, &mut row, words_by_character);
         }
         // The hairline between the type block and the timing rows.
         ui.add_space(4.0);

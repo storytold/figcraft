@@ -120,8 +120,17 @@ fn characters_fade_in_one_after_another() {
 
 /// The distinct words of `text`, as the word animation cuts it.
 fn words(text: &str) -> Vec<String> {
+    words_by(crate::units::word_numbers, text)
+}
+
+/// The distinct words of `text`, as the browser build's word animation cuts it.
+fn browser_words(text: &str) -> Vec<String> {
+    words_by(|chars| crate::units::word_numbers_by(crate::units::browser_word_segmenter(), true, chars), text)
+}
+
+fn words_by(word_numbers: impl Fn(&[char]) -> Vec<usize>, text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
-    let numbers = crate::units::word_numbers(&chars);
+    let numbers = word_numbers(&chars);
     let mut out: Vec<String> = Vec::new();
     let mut last = 0;
     for (c, n) in chars.iter().zip(numbers) {
@@ -148,6 +157,30 @@ fn words_keep_their_punctuation_and_split_scripts_without_spaces() {
         assert!(n > 1 && n < text.chars().count(), "{text}: {:?}", words(text));
     }
     assert!(words("").is_empty() && words("   ").is_empty());
+}
+
+#[test]
+fn the_browser_build_finds_thai_words_and_chinese_characters() {
+    assert_eq!(browser_words("Hello, world (see) foo-bar."), ["Hello,", "world", "(see)", "foo-bar."]);
+    let thai = browser_words("สวัสดีครับ");
+    assert!(thai.len() > 1 && thai.len() < "สวัสดีครับ".chars().count(), "{thai:?}");
+    // No dictionary for Chinese: each character is a word, and the punctuation keeps to the one before it.
+    assert_eq!(browser_words("我喜欢，苹果"), ["我", "喜", "欢，", "苹", "果"]);
+    // The desktop build has that dictionary, so it never animates them by character.
+    assert!(!crate::words_by_character("我喜欢吃苹果"));
+}
+
+#[test]
+fn punctuation_between_words_without_spaces_keeps_them_apart() {
+    assert_eq!(words("你好，世界。"), ["你好，", "世界。"]);
+    // Each word follows a punctuation mark or a bracket: none takes in the word before it.
+    for (text, starts) in [("今日は、晴れです。", ["今日", "晴れ"]), ("我说「你好」吧", ["我", "「你好」"])] {
+        let found = words(text);
+        for start in starts {
+            assert!(found.iter().any(|w| w.starts_with(start)), "{text}: {found:?}");
+        }
+        assert!(found.iter().all(|w| !w.starts_with(['、', '」'])), "{text}: {found:?}");
+    }
 }
 
 /// Each glyph's warp at `t_ms`, by the char it starts at.

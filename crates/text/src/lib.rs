@@ -26,7 +26,7 @@ pub use fontdb::{
 };
 pub use layout::{Decoration, Glyph, Line, TextLayout, layout};
 pub use onpath::OnPath;
-pub use units::unit_count;
+pub use units::{unit_count, words_by_character};
 
 use figcraft_doc::{Node, NodeKind, TextAlignV, TextAutoResize};
 

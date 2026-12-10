@@ -24,36 +24,79 @@ fn word_segmenter() -> icu_segmenter::WordSegmenterBorrowed<'static> {
     WordSegmenter::new_dictionary(WordBreakInvariantOptions::default())
 }
 
-/// The browser build's word segmenter: the LSTM models the line breaker already ships
-/// (crates/text/Cargo.toml) for Thai, Lao, Khmer and Burmese.
-// shortcut: no Chinese and Japanese dictionary in the browser (it would take the .wasm past its size gate), so their words there are each ideograph; ship the dictionary when the gate allows it.
-#[cfg(target_arch = "wasm32")]
-fn word_segmenter() -> icu_segmenter::WordSegmenterBorrowed<'static> {
+/// The browser build's word segmenter: for Thai, Lao, Khmer and Burmese the LSTM models the line
+/// breaker already ships (crates/text/Cargo.toml). It has no Chinese and Japanese dictionary (about
+/// 2 MB more wasm, against the download gate in packaging/web/package.sh) and runs their text
+/// together, so the browser cuts it a character at a time: [`words_by_character`] tells the user.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn browser_word_segmenter() -> icu_segmenter::WordSegmenterBorrowed<'static> {
     WordSegmenter::new_lstm(WordBreakInvariantOptions::default())
 }
 
-/// The word of each char, numbered from 1 in reading order (0 before the first). A word is what
-/// the word segmenter finds, in any script, with the punctuation written against it ("Hello,",
-/// "(see", "foo-bar"): a word starts after a space, or where two word-like segments meet.
+#[cfg(target_arch = "wasm32")]
+fn word_segmenter() -> icu_segmenter::WordSegmenterBorrowed<'static> {
+    browser_word_segmenter()
+}
+
+/// Whether this build animates the Chinese or Japanese in `text` a character at a time where a
+/// clip asks for words: the browser build, which has no dictionary for their words.
+pub fn words_by_character(text: &str) -> bool {
+    cfg!(target_arch = "wasm32") && text.chars().any(crate::breaks::han_or_kana)
+}
+
+/// The word of each char, numbered from 1 in reading order (0 before the first), as this build's
+/// word segmenter finds them.
 pub(crate) fn word_numbers(chars: &[char]) -> Vec<usize> {
+    word_numbers_by(word_segmenter(), cfg!(target_arch = "wasm32"), chars)
+}
+
+/// The word of each char as `segmenter` finds them (each Chinese or Japanese character a word of
+/// its own with `han_by_character`), in any script, with the punctuation written against it
+/// ("Hello,", "(see)", "foo-bar.", "你好，"): a word starts after a space, where two word-like
+/// segments meet, at an opening bracket or quote after a word, and after punctuation in a script
+/// written without spaces, where only the segmenter knows the words apart.
+pub(crate) fn word_numbers_by(segmenter: icu_segmenter::WordSegmenterBorrowed<'static>, han_by_character: bool, chars: &[char]) -> Vec<usize> {
     let text: String = chars.iter().collect();
     let starts: Vec<usize> = text.char_indices().map(|(byte, _)| byte).collect();
     let char_at = |byte: usize| starts.binary_search(&byte).unwrap_or_else(|i| i);
-    let mut words = vec![0usize; chars.len()];
-    let (mut word, mut from, mut after_space, mut word_like_before) = (0usize, 0usize, true, false);
-    let mut it = word_segmenter().segment_str(&text);
+    let han = |i: usize| chars.get(i).copied().is_some_and(crate::breaks::han_or_kana);
+    // The segments as (end, word-like), a word-like run of Chinese or Japanese cut per character.
+    let mut segments: Vec<(usize, bool)> = Vec::new();
+    let (mut from, mut it) = (0usize, segmenter.segment_str(&text));
     while let Some(byte) = it.next() {
         let to = char_at(byte).min(chars.len());
         if to <= from {
             continue;
         }
+        let word_like = it.is_word_like();
+        if han_by_character && word_like {
+            segments.extend((from + 1..to).filter(|&i| han(i) || han(i - 1)).map(|i| (i, true)));
+        }
+        segments.push((to, word_like));
+        from = to;
+    }
+    let mut words = vec![0usize; chars.len()];
+    let (mut word, mut from, mut after_space) = (0usize, 0usize, true);
+    // The previous segment was word-like; the current word has a word-like segment, the last of
+    // them written without spaces.
+    let (mut word_like_before, mut has_word, mut spaceless_before) = (false, false, false);
+    for (to, word_like) in segments {
         let segment = chars.get(from..to).unwrap_or(&[]);
         if segment.iter().all(|c| c.is_whitespace()) {
             after_space = true;
         } else {
-            let word_like = it.is_word_like();
-            if after_space || (word_like && word_like_before) {
-                word += 1;
+            let spaceless = segment.iter().copied().any(crate::breaks::spaceless);
+            let starts_word = after_space
+                || if word_like {
+                    word_like_before || (has_word && (spaceless || spaceless_before))
+                } else {
+                    has_word && segment.first().copied().is_some_and(crate::breaks::opens)
+                };
+            if starts_word {
+                (word, has_word) = (word + 1, false);
+            }
+            if word_like {
+                (has_word, spaceless_before) = (true, spaceless);
             }
             (after_space, word_like_before) = (false, word_like);
         }

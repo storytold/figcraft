@@ -13,6 +13,8 @@ flate2 = { workspace = true }
 
 [dev-dependencies]
 flate2 = { workspace = true }
+# The tests also run the browser build's word segmenter (src/units.rs).
+icu_segmenter = { workspace = true, features = ["lstm"] }
 
 [dependencies]
 figcraft-geom = { workspace = true }
