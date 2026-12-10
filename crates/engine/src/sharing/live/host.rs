@@ -114,6 +114,30 @@ fn start_publish(s: &mut Session, cmd: &str, server: &str, p: &Value, share: boo
     Ok(id)
 }
 
+/// Start putting the open file in the team on `server` for command `cmd`, as the member with
+/// `key`, named `name`: it is uploaded on a member connection, then this tab syncs through the
+/// server as a file of the team ([`Live::member`]). The new session.
+pub(crate) fn start_member_publish(s: &mut Session, cmd: &str, server: &str, key: &str, name: Option<String>) -> Result<SessionId> {
+    let (doc, uid) = s.ds().map(|ds| (ds.doc.clone(), ds.uid))?;
+    check_sharable(cmd, &doc)?;
+    let me = display_name(&s.prefs);
+    let member = Some(super::Secret(key.to_string()));
+    let opts = PublishOptions {
+        server: server.to_string(),
+        key: None,
+        name: name.unwrap_or_else(|| doc.name.clone()),
+        me,
+        doc,
+        share: false,
+        expires: None,
+        member,
+    };
+    let (id, ()) = s.live.start(cmd, Some(server), |l, id| l.publish(id, opts).map_err(|e| bad(cmd, e)))?;
+    let member = Some(super::MemberFile::new(server, ""));
+    s.live.open(Live { id, status: Status::Connecting, doc_uid: Some(uid), tab: Some(uid), server: server.to_string(), member, ..Live::default() });
+    Ok(id)
+}
+
 /// Why a share has no comment code.
 const NO_COMMENT_LINK: &str =
     "this share has no comment code (its server is older than comment links, or it was shared before them): stop sharing and share again";

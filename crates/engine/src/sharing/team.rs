@@ -6,6 +6,11 @@
 //! server hands out the file's team link while the file is shared, so the link carries no secret
 //! and can go anywhere people who reach the server read (a ticket, a chat). With the address the
 //! server gives for its browser build, the same file opens in a browser: `<web>#join=<link>`.
+//!
+//! On a server whose operator keeps team members ([`crate::members`]), the same link opens the
+//! file for a member with their own key ([`member_link`]), and an invitation to the team is
+//! `figcraft://team?server=…&invite=<code>` ([`invite_link`]), in a browser
+//! `<web>#team=<that link>` ([`invite_web_link`]).
 
 use figcraft_collab::message::{Access, Admin, AdminReply, MAX_TEAM};
 use serde_json::{Value, json};
@@ -51,34 +56,123 @@ pub fn team_link(server: &str, file: &str) -> String {
     format!("figcraft://join?server={}&file={file}&team=1", plain_server(server))
 }
 
-/// The same file in the server's browser build at `web`: the link rides in the address's fragment,
-/// which the browser never sends to the web server.
-pub fn web_link(web: &str, server: &str, file: &str) -> String {
-    let escaped: String = team_link(server, file)
-        .bytes()
+/// `s` with every byte but the unreserved ones `%XX`-escaped.
+fn escaped(s: &str) -> String {
+    s.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => char::from(b).to_string(),
             _ => format!("%{b:02X}"),
         })
-        .collect();
-    format!("{web}#join={escaped}")
+        .collect()
+}
+
+/// `%XX` escapes decoded (UTF-8); `None` for a broken one.
+fn unescaped(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'%' {
+            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok().filter(|_| hex.bytes().all(|h| h.is_ascii_hexdigit()))?);
+            i += 3;
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// The same file in the server's browser build at `web`: the link rides in the address's fragment,
+/// which the browser never sends to the web server.
+pub fn web_link(web: &str, server: &str, file: &str) -> String {
+    format!("{web}#join={}", escaped(&team_link(server, file)))
+}
+
+/// The link that joins the team on `server` with an invitation's `code` (a secret until it is used
+/// up or expires: hand it only to the people invited).
+pub fn invite_link(server: &str, code: &str) -> String {
+    format!("figcraft://team?server={}&invite={code}", plain_server(server))
+}
+
+/// The same invitation in the server's browser build at `web`, in the address's fragment (never
+/// sent to the web server).
+pub fn invite_web_link(web: &str, server: &str, code: &str) -> String {
+    format!("{web}#team={}", escaped(&invite_link(server, code)))
+}
+
+/// What isn't an invitation link says.
+const NOT_INVITE: &str = "that's not an invitation to a team: expected figcraft://team?server=…&invite=… (or a browser link with #team=…)";
+
+/// The team's server and the invitation's code an invitation link names: the app's link
+/// ([`invite_link`]) or the browser's ([`invite_web_link`]), with spaces, quotes or angle brackets
+/// around it. Errors never echo the link (it carries the code).
+pub fn parse_invite(link: &str) -> std::result::Result<(String, String), String> {
+    let link = figcraft_collab::address::clean(link);
+    if link.len() > 3 * figcraft_collab::address::MAX_LINK {
+        return Err(NOT_INVITE.into());
+    }
+    // A browser link: the app's link, escaped, in the fragment.
+    let link = match link.split_once('#') {
+        Some((_, fragment)) => {
+            let value = fragment.split('&').find_map(|e| e.strip_prefix("team=")).ok_or(NOT_INVITE)?;
+            unescaped(value).ok_or(NOT_INVITE)?
+        }
+        None => link.to_string(),
+    };
+    let (scheme, rest) = link.split_once("://").ok_or(NOT_INVITE)?;
+    let (path, query) = rest.split_once('?').ok_or(NOT_INVITE)?;
+    if !scheme.eq_ignore_ascii_case("figcraft") || !path.trim_end_matches('/').eq_ignore_ascii_case("team") || link.len() > 2048 {
+        return Err(NOT_INVITE.into());
+    }
+    let value = |key: &str| query.split('&').find_map(|pair| pair.strip_prefix(key)?.strip_prefix('=')).and_then(unescaped);
+    let server = value("server").map(|s| plain_server(&s)).ok_or("the invitation has no server")?;
+    if !(server.starts_with("ws://") || server.starts_with("wss://")) || figcraft_collab::address::Address::split(&server).is_err() {
+        return Err("the invitation's server isn't a ws:// or wss:// address".into());
+    }
+    let code = value("invite").filter(|c| valid_secret(c)).ok_or("the invitation has no valid code")?;
+    Ok((server, code))
+}
+
+/// A key or code as servers make them (URL-safe base64 or hex: 16 to 128 characters).
+pub(crate) fn valid_secret(s: &str) -> bool {
+    (16..=128).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// The server and file a team list link names (`figcraft://join?…&file=<id>&team=1`, or the same
+/// as a `ws(s)://` URL); `None` for any other link.
+pub fn team_link_parts(link: &str) -> Option<(String, String)> {
+    let link = figcraft_collab::address::clean(link);
+    let query = link.split_once('?')?.1;
+    if !query.split('&').any(|pair| pair == "team" || pair.starts_with("team=")) {
+        return None;
+    }
+    let named = figcraft_collab::address::team_library(link).ok()?;
+    Some((named.server, named.file?))
+}
+
+/// The link a member of the team on `server` joins `file` of it with: an invite whose token is
+/// the member's `key` (never shown: it is only handed to the networking).
+pub fn member_link(server: &str, file: &str, key: &str) -> String {
+    format!("figcraft://join?server={}&file={file}&token={key}", plain_server(server))
 }
 
 /// A file id as servers make them (and nothing a link could be bent with).
-fn valid_id(s: &str) -> bool {
+pub(crate) fn valid_id(s: &str) -> bool {
     (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// A browser build's address as the server gave it, when it is one.
-fn valid_web(s: &str) -> bool {
+pub(crate) fn valid_web(s: &str) -> bool {
     (s.starts_with("https://") || s.starts_with("http://"))
         && s.len() <= 500
         && !s.contains(|c: char| c.is_whitespace() || c.is_control() || c == '#')
 }
 
-/// The team list in a server's answer, made safe to show (anything may arrive).
-fn listed(web: String, files: Vec<figcraft_collab::message::TeamFile>) -> TeamList {
-    let files = files
+/// The files of a team list in a server's answer, made safe to show (anything may arrive).
+pub(crate) fn clean_files(files: Vec<figcraft_collab::message::TeamFile>) -> Vec<TeamFile> {
+    files
         .into_iter()
         .filter(|f| valid_id(&f.file.id))
         .take(MAX_TEAM)
@@ -89,8 +183,12 @@ fn listed(web: String, files: Vec<figcraft_collab::message::TeamFile>) -> TeamLi
             people: f.file.people,
             access: f.access,
         })
-        .collect();
-    TeamList::Files { web: if valid_web(&web) { web } else { String::new() }, files }
+        .collect()
+}
+
+/// The team list in a server's answer, made safe to show.
+fn listed(web: String, files: Vec<figcraft_collab::message::TeamFile>) -> TeamList {
+    TeamList::Files { web: if valid_web(&web) { web } else { String::new() }, files: clean_files(files) }
 }
 
 impl Session {

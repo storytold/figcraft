@@ -99,6 +99,7 @@ pub use sharing::branches;
 pub use sharing::collab;
 pub use sharing::invite_links;
 pub use sharing::live;
+pub use sharing::members;
 pub use sharing::online;
 pub use sharing::team;
 
@@ -597,6 +598,8 @@ mod mask_tests;
 mod masks_behaviour_tests;
 #[cfg(test)]
 mod measure_tests;
+#[cfg(test)]
+mod members_tests;
 #[cfg(test)]
 mod menu_gaps_tests;
 #[cfg(test)]

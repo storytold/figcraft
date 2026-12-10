@@ -15,7 +15,15 @@ fn join(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let (typed, layer) = link_and_layer(&typed);
     let link = join_target(&s.prefs.publish_server, typed).map_err(|e| bad(CMD, e))?;
-    let id = start_join(s, CMD, &link, None, None, None)?;
+    if crate::team::parse_invite(&link).is_ok() {
+        return Err(bad(CMD, "that is an invitation to a team, not a link to a file: join the team with it (`team.join`, Home ▸ Join a team)"));
+    }
+    // A file of a team you are a member of opens with your own key, as `team.open` does.
+    let member = crate::team::team_link_parts(&link).and_then(|(server, file)| s.member_key(&server).map(|(server, key)| (server, file, key)));
+    let id = match member {
+        Some((server, file, key)) => start_member_join(s, CMD, &server, &file, &key)?,
+        None => start_join(s, CMD, &link, None, None, None)?,
+    };
     if let Some(live) = s.live.sessions.get_mut(&id) {
         live.open_on = layer;
     }
@@ -50,6 +58,18 @@ pub(crate) fn start_join(
     let server = share.as_ref().map(|s| s.server.clone()).unwrap_or_default();
     // The session's file opens in a tab of its own; until then the join shows on this one.
     s.live.open(Live { id, status: Status::Connecting, tab, server, published, share, ..Live::default() });
+    Ok(id)
+}
+
+/// Start joining `file` of the team on `server` with the member's `key` for command `cmd`: an
+/// invite whose token is the key, so the session goes on as any join. What it shows and hands out
+/// is the file's team link ([`Live::invite`]).
+pub(crate) fn start_member_join(s: &mut Session, cmd: &str, server: &str, file: &str, key: &str) -> Result<SessionId> {
+    let link = crate::team::member_link(server, file, key);
+    let id = start_join(s, cmd, &link, None, None, None)?;
+    if let Some(live) = s.live.sessions.get_mut(&id) {
+        live.member = Some(super::MemberFile::new(server, file));
+    }
     Ok(id)
 }
 
