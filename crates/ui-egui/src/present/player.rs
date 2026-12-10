@@ -19,7 +19,7 @@ pub(super) fn player(p: &mut Presenter, ui: &mut Ui, rect: Rect, now: f64, chrom
     // Hide UI (the full-window presenter only): no bar, the prototype takes the whole window.
     let hidden = p.view.hide_ui && !chrome.pane;
     let bar = Rect::from_min_size(rect.min, vec2(rect.width(), if hidden { 0.0 } else { chrome.bar_h }));
-    let area = Rect::from_min_max(pos2(rect.min.x, bar.max.y), rect.max);
+    let area = Rect::from_min_max(pos2(rect.min.x, bar.max.y), pos2(rect.max.x - chrome.covered_right, rect.max.y));
     let bg = crate::theme::doc_c32(ui.ctx(), p.doc.as_ref().map(|d| page_settings(d, p.current)).unwrap_or_default().background);
     let r = chrome.round;
     ui.painter().rect_filled(area, CornerRadius { nw: 0, ne: 0, sw: r, se: r }, bg);
@@ -202,6 +202,10 @@ fn inspect_hover(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Context
 
 /// The bar above the prototype: the flow picker and the frame's name on the left, the buttons on
 /// the right (text on the dark full-window bar, icons in the pane, which follows the theme).
+/// The room the full presenter's bar keeps for the flow picker and the frame's name before its
+/// buttons turn to icons.
+const BAR_LEFT_MIN: f32 = 160.0;
+
 fn top_bar(p: &mut Presenter, ui: &mut Ui, bar: Rect, now: f64, chrome: Chrome) -> Option<BarAction> {
     let t = Tokens::get(ui.ctx());
     let (fill, text, dim, hover) = (t.panel, t.text, t.text_secondary, t.hover);
@@ -254,14 +258,17 @@ fn top_bar(p: &mut Presenter, ui: &mut Ui, bar: Rect, now: f64, chrome: Chrome) 
         (BarAction::PopOut, label, if windowed { Icon::PopIn } else { Icon::PopOut })
     });
     let split = buttons.len().min(1);
+    let text_w = |label: &str| ui.painter().layout_no_wrap(tr(label).to_string(), regular(11.5), text).size().x + 16.0;
+    // A narrow window shows the buttons as icons (named by their tips), keeping room for the name.
+    let icons_only = chrome.pane || buttons.iter().map(|b| text_w(b.1) + 4.0).sum::<f32>() > bar.width() - BAR_LEFT_MIN;
     let mut x = bar.max.x - if chrome.pane { 6.0 } else { 8.0 };
     for (act, label, icon) in buttons[..split].iter().copied().chain(pop).chain(buttons[split..].iter().copied()) {
         let shown = tr(label);
-        let w = if chrome.pane { 24.0 } else { ui.painter().layout_no_wrap(shown.to_string(), regular(11.5), text).size().x + 16.0 };
+        let w = if icons_only { 24.0 } else { text_w(label) };
         let br = Rect::from_min_size(pos2(x - w, bar.center().y - 12.0), vec2(w, 24.0));
-        x = br.min.x - if chrome.pane { 2.0 } else { 4.0 };
+        x = br.min.x - if icons_only { 2.0 } else { 4.0 };
         let mut resp = ui.interact(br, ui.scope_id().with(("pbar", label)), Sense::click());
-        if chrome.pane {
+        if icons_only {
             resp = resp.tip(shown);
         }
         let on = (act == BarAction::Comments && p.view.comments) || (act == BarAction::Inspect && p.view.inspect);
@@ -276,7 +283,7 @@ fn top_bar(p: &mut Presenter, ui: &mut Ui, bar: Rect, now: f64, chrome: Chrome) 
         if act == BarAction::Inspect {
             resp = resp.tip(tr("Inspect the layer under the pointer: size, colours, typography"));
         }
-        if chrome.pane {
+        if icons_only {
             icons::paint(ui.painter(), crate::widgets::icon_glyph_rect(br), icon, if on { t.accent_on } else { t.icon });
         } else {
             ui.painter().text(br.center(), Align2::CENTER_CENTER, shown, regular(11.5), if on { t.accent_on } else { text });

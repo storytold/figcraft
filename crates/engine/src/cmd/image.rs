@@ -1,6 +1,6 @@
 //! Image paints: adjustment presets, built in and saved in the file, and Crop image.
 
-use figcraft_color::{ImageFilters, ImageScaleMode, Paint, PaintKind};
+use figcraft_color::{ImageFilters, ImagePaint, ImageScaleMode, Paint, PaintKind};
 use figcraft_doc::{Document, ImagePreset, Node, NodeId};
 use serde_json::{Value, json};
 
@@ -656,6 +656,14 @@ fn crop(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mut paint = shown.get(index).cloned().ok_or_else(|| bad(cmd, "no fill at that index"))?;
     let PaintKind::Image(img) = &mut paint.kind else { return Err(bad(cmd, "that fill is not an image")) };
+    // The crop handles move the sides of an upright image; one turned at an angle or mirrored in its
+    // layer (a boolean group of a layer turned or flipped against it) would lose that on an edit.
+    if img.scale_mode == ImageScaleMode::Crop
+        && let Some(data) = doc.images.get(&img.image)
+        && !ImagePaint::is_upright(img.effective_crop(f64::from(data.width), f64::from(data.height), n.width, n.height))
+    {
+        return Err(refuse("the image is turned at an angle or mirrored in its layer, and crop mode only edits an upright image"));
+    }
     // An image already in Crop mode only enters crop mode: no edit, no undo step.
     if img.scale_mode != ImageScaleMode::Crop {
         let data = doc.images.get(&img.image).ok_or_else(|| bad(cmd, "the image's data is missing"))?;

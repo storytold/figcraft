@@ -227,3 +227,178 @@ fn hostile_values_draw_without_crashing() {
     let (d, r) = square(Shader { color: Color::TRANSPARENT, secondary: Color::TRANSPARENT, ..Shader::default() });
     assert_eq!(px(&render_at(&d, r, (0.0, 0.0)), 100, 100), [128, 128, 128, 255]);
 }
+
+/// The built-in patterns written as shader code.
+const BUILT_IN_AS_CODE: [(ShaderPattern, &str); 4] = [
+    (ShaderPattern::Waves, "0.5 + 0.5 * sin(tau * x)"),
+    (ShaderPattern::Rings, "0.5 + 0.5 * sin(tau * length(x, y))"),
+    (ShaderPattern::Swirl, "// Three arms.\n0.5 + 0.5 * sin(tau * (length(x, y) + 3 * atan2(y, x) / tau))"),
+    (
+        ShaderPattern::Plasma,
+        "let r = length(x, y);\n0.5 + 0.125 * (sin(tau * x) + sin(tau * y) + sin(tau * (x + y) * 0.7071067811865476) + sin(tau * r * 0.75))",
+    ),
+];
+
+fn code(source: &str) -> Shader {
+    Shader { source: source.into(), ..opaque(ShaderPattern::Code) }
+}
+
+#[test]
+fn the_built_in_patterns_written_as_code_draw_the_same() {
+    for (scale, angle) in [(32.0, 0.0), (17.5, 30.0)] {
+        for (pattern, source) in BUILT_IN_AS_CODE {
+            let (d, r) = square(Shader { scale, angle, ..opaque(pattern) });
+            let built_in = render_at(&d, r, (0.0, 0.0));
+            let (d, r) = square(Shader { scale, angle, ..code(source) });
+            let coded = render_at(&d, r, (0.0, 0.0));
+            assert!(built_in.data() == coded.data(), "{pattern:?} at {scale}, {angle}°");
+        }
+    }
+}
+
+#[test]
+fn code_that_cant_be_drawn_draws_nothing() {
+    let (mut d, r) = square(Shader::default());
+    d.get_mut(r).unwrap().effects.clear();
+    let plain = render_at(&d, r, (0.0, 0.0));
+    let past_budget = vec!["sin(x)"; 200].join(" + ");
+    for source in ["0.5 + * x", "wobble(x)", "", past_budget.as_str()] {
+        let s = code(source);
+        assert!(matches!(s.code(), Some(Err(_))), "{source:?}");
+        let (d, r) = square(s);
+        assert!(render_at(&d, r, (0.0, 0.0)).data() == plain.data(), "{source:?}");
+    }
+}
+
+#[test]
+fn code_that_cant_be_drawn_leaves_a_pass_through_frame_blending_with_its_backdrop() {
+    // A multiply layer in a pass-through frame darkens what lies under the frame; an effect would
+    // isolate the frame, so it multiplied over nothing. A shader that draws nothing must not.
+    use figcraft_color::BlendMode;
+    let mut d = Document::new("pass through");
+    let p = d.first_page().unwrap();
+    let under = d.create(p, NodeKind::Rectangle, "Under", 50.0, 50.0, 100.0, 100.0).unwrap();
+    d.get_mut(under).unwrap().fills = vec![Paint::solid(Color::from_hex("FFCC00").unwrap())];
+    let f = d.create(p, NodeKind::Frame, "F", 50.0, 50.0, 100.0, 100.0).unwrap();
+    let n = d.get_mut(f).unwrap();
+    n.fills.clear();
+    n.blend = BlendMode::PassThrough;
+    let kid = d.create(f, NodeKind::Rectangle, "Multiply", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let k = d.get_mut(kid).unwrap();
+    k.fills = vec![Paint::solid(Color::from_hex("8080FF").unwrap())];
+    k.blend = BlendMode::Multiply;
+    let draw = |d: &Document| {
+        let mut pix = Pixmap::new(200, 200).unwrap();
+        render_nodes_into(d, &[under, f], &View { origin: (0.0, 0.0), scale: 1.0, width: 200, height: 200 }, &mut pix);
+        pix.data().to_vec()
+    };
+    let before = draw(&d);
+    d.get_mut(f).unwrap().effects = vec![Effect { kind: EffectKind::Shader(code("0.5 + ")), visible: true }];
+    assert!(draw(&d) == before);
+}
+
+#[test]
+fn code_that_cant_be_drawn_leaves_a_drop_shadow_cast_from_the_outline() {
+    let (mut d, r) = square(Shader::default());
+    let shadow = Effect::of_type("dropShadow").unwrap();
+    d.get_mut(r).unwrap().effects = vec![shadow.clone()];
+    assert!(crate::shadow::outline_caster(&d, d.node(r).unwrap()).is_some());
+    let before = render_at(&d, r, (0.0, 0.0));
+    d.get_mut(r).unwrap().effects = vec![shadow, Effect { kind: EffectKind::Shader(code("0.5 + ")), visible: true }];
+    assert!(crate::shadow::outline_caster(&d, d.node(r).unwrap()).is_some(), "still cast from the outline");
+    assert!(render_at(&d, r, (0.0, 0.0)).data() == before.data());
+}
+
+#[test]
+fn parameters_time_and_pointer_change_the_value() {
+    let s = Shader { params: vec![figcraft_doc::ShaderParam { name: "k".into(), value: 0.25 }], ..code("fract(k * x + time)") };
+    let Some(Ok(p)) = s.code() else { panic!("{:?}", s.code()) };
+    let still = shader::Code::new(&p, 0.0, (0.0, 0.0)).value(1.0, 0.0);
+    let later = shader::Code::new(&p, 0.5, (0.0, 0.0)).value(1.0, 0.0);
+    assert!((still - 0.25).abs() < 1e-9 && (later - 0.75).abs() < 1e-9, "{still} {later}");
+    let Ok(p) = figcraft_doc::ShaderProgram::compile("pointer.x - x", &[]) else { panic!() };
+    let near = shader::Code::new(&p, 0.0, (0.75, 0.0)).value(0.25, 0.0);
+    assert!((near - 0.5).abs() < 1e-9, "{near}");
+}
+
+#[test]
+fn hostile_code_draws_without_crashing() {
+    for source in ["x / 0 + n", "ln(-1) + sqrt(-x)", "pow(1e300, 1e300)", "clamp(x, 1, 0) + smoothstep(1, 1, x)", "x % 0"] {
+        let s = Shader { params: vec![figcraft_doc::ShaderParam { name: "n".into(), value: f64::NAN }], ..code(source) };
+        let (d, r) = square(s);
+        assert_eq!(px(&render_at(&d, r, (0.0, 0.0)), 100, 100)[3], 255, "{source}");
+    }
+}
+
+#[test]
+fn time_moves_a_playing_shader_and_a_still_drawing_holds_it_at_the_start() {
+    let (d, r) = square(code("fract(x + time)"));
+    let still = render_node(&d, r, 1.0).unwrap();
+    assert!(render_node_at(&d, r, 1.0, Live::default()).unwrap().data() == still.data(), "exports draw time 0");
+    let later = render_node_at(&d, r, 1.0, Live { time: 0.25, pointer: None }).unwrap();
+    assert!(later.data() != still.data(), "a quarter of a second on, the pattern has moved");
+    // A shader that doesn't read time stays as it was.
+    let (d, r) = square(opaque(ShaderPattern::Plasma));
+    assert!(render_node_at(&d, r, 1.0, Live { time: 0.25, pointer: None }).unwrap().data() == render_node(&d, r, 1.0).unwrap().data());
+}
+
+#[test]
+fn the_pointer_reaches_the_shader_in_its_layers_own_coordinates() {
+    // Blue within a quarter period (8 units) of the pointer, red elsewhere.
+    let (mut d, r) = square(code("1 - step(0.25, length(x - pointer.x, y - pointer.y))"));
+    let blue = |p: &Pixmap, x: u32, y: u32| px(p, x, y)[2] > 200;
+    let at = |d: &Document, x: f64, y: f64| render_node_at(d, r, 1.0, Live { time: 0.0, pointer: Some(figcraft_geom::Point::new(x, y)) }).unwrap();
+    // The square's top-left is page (50, 50): the pointer at page (70, 130) is (20, 80) in it.
+    let followed = at(&d, 70.0, 130.0);
+    assert!(blue(&followed, 20, 80) && !blue(&followed, 80, 20), "the shader follows the pointer");
+    // Without a pointer it reads the layer's centre.
+    let p = render_node(&d, r, 1.0).unwrap();
+    assert!(blue(&p, 50, 50) && !blue(&p, 20, 80));
+    // Moved with the layer, the pointer at the same place in it draws the same.
+    d.get_mut(r).unwrap().transform = figcraft_geom::Affine::translate((300.0, -40.0));
+    assert!(at(&d, 320.0, 40.0).data() == followed.data());
+}
+
+#[test]
+fn a_player_redraws_only_for_the_inputs_a_shown_shader_reads() {
+    let reads = |source: &str, visible: bool| {
+        let (mut d, r) = square(code(source));
+        d.get_mut(r).unwrap().effects[0].visible = visible;
+        let page = d.first_page().unwrap();
+        shader::reads_live(&d, page)
+    };
+    assert_eq!(reads("fract(x + time)", true), (true, false));
+    assert_eq!(reads("pointer.x - x", true), (false, true));
+    assert_eq!(reads("let t = time; t + pointer.y", true), (true, true));
+    assert_eq!(reads("x", true), (false, false));
+    assert_eq!(reads("fract(x + time)", false), (false, false), "a hidden shader");
+    assert_eq!(reads("time +", true), (false, false), "code that can't be drawn");
+}
+
+#[test]
+fn the_retained_canvas_redraws_when_time_moves_on() {
+    let (d, _) = square(code("fract(x + time)"));
+    let page = d.first_page().unwrap();
+    let doc = std::sync::Arc::new(d);
+    let v = View { origin: (0.0, 0.0), scale: 1.0, width: 200, height: 200 };
+    let mut retained = Retained::default();
+    let at = |retained: &mut Retained, time: f64| {
+        let opts = Options { live: Live { time, pointer: None }, ..Options::default() };
+        retained.render(&doc, page, &v, &opts).map(|(_, p, _)| p.data().to_vec()).unwrap()
+    };
+    let still = at(&mut retained, 0.0);
+    let later = at(&mut retained, 0.25);
+    assert!(later != still);
+    assert!(later == at(&mut Retained::default(), 0.25), "as a fresh render draws it");
+}
+
+#[test]
+fn a_pattern_fills_source_shader_plays_on_with_the_layer_it_fills() {
+    let (mut d, src) = square(code("fract(x + time)"));
+    let p = d.first_page().unwrap();
+    let filled = d.create(p, NodeKind::Rectangle, "Filled", 300.0, 0.0, 100.0, 100.0).unwrap();
+    d.get_mut(filled).unwrap().fills = vec![Paint::pattern(src.0)];
+    assert_eq!(shader::reads_live(&d, filled), (true, false), "the source's time counts; a cell reads the pointer at its centre");
+    let still = render_node(&d, filled, 1.0).unwrap();
+    assert!(render_node_at(&d, filled, 1.0, Live { time: 0.25, pointer: None }).unwrap().data() != still.data(), "the cells move on");
+}

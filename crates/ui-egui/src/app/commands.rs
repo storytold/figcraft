@@ -3,6 +3,22 @@ use super::{
     live, menus, missing_fonts, plugins_ui, present, tabs, updates_ui, versions,
 };
 
+use crate::i18n::tr_noop;
+
+/// The toggles [`FigApp::note_toggle`] announces: command, then what it says turned on and off.
+pub(crate) const TOGGLE_NOTES: &[(&str, &str, &str)] = &[
+    ("view.pixelGrid", tr_noop("Pixel grid on"), tr_noop("Pixel grid off")),
+    ("view.layoutGrids", tr_noop("Layout grids on"), tr_noop("Layout grids off")),
+    ("view.maskOutlines", tr_noop("Mask outlines on"), tr_noop("Mask outlines off")),
+    ("view.frameOutlines", tr_noop("Frame outlines on"), tr_noop("Frame outlines off")),
+    ("view.outlinesHiddenLayers", tr_noop("Hidden layers shown in outline mode"), tr_noop("Hidden layers left out of outline mode")),
+    ("view.outlinesObjectBounds", tr_noop("Object bounds shown in outline mode"), tr_noop("Object bounds left out of outline mode")),
+    ("view.snapGeometry", tr_noop("Snap to geometry on"), tr_noop("Snap to geometry off")),
+    ("view.snapObjects", tr_noop("Snap to objects on"), tr_noop("Snap to objects off")),
+    ("view.snapPixel", tr_noop("Snap to pixel grid on"), tr_noop("Snap to pixel grid off")),
+    ("pref.liveDrag", tr_noop("Redraw layers while dragging on"), tr_noop("Redraw layers while dragging off: only the outline moves")),
+];
+
 impl FigApp {
     /// Dismiss the composer after a successful switch away from the Comment tool.
     pub(crate) fn clear_comment_draft_after_tool_set(&mut self, id: &str, succeeded: bool) {
@@ -33,18 +49,14 @@ impl FigApp {
         r
     }
 
-    /// Snap to pixel grid and Redraw layers while dragging turned on or off say which at the
-    /// bottom, as in Figma for the first: their shortcuts (Shift+Cmd/Ctrl+' and +D) change nothing
-    /// on the canvas until the next drag.
+    /// Settings whose change may not show on the canvas at once say which way they went at the
+    /// bottom: snapping and Redraw layers while dragging act on the next drag, the pixel grid shows
+    /// only zoomed in, and the outline settings only where there is something for them to outline.
     fn note_toggle(&mut self, id: &str, result: &Value) {
-        let msg = match (id, result.get("on").and_then(Value::as_bool)) {
-            ("view.snapPixel", Some(true)) => crate::i18n::tr("Snap to pixel grid on"),
-            ("view.snapPixel", Some(false)) => crate::i18n::tr("Snap to pixel grid off"),
-            ("pref.liveDrag", Some(true)) => crate::i18n::tr("Redraw layers while dragging on"),
-            ("pref.liveDrag", Some(false)) => crate::i18n::tr("Redraw layers while dragging off: only the outline moves"),
-            _ => return,
-        };
-        self.toast(msg);
+        let Some(on) = result.get("on").and_then(Value::as_bool) else { return };
+        if let Some((_, on_msg, off_msg)) = TOGGLE_NOTES.iter().find(|(k, ..)| *k == id) {
+            self.toast(crate::i18n::tr(if on { on_msg } else { off_msg }));
+        }
     }
 
     /// Replace math with result says how many of the selected text layers weren't math and stayed
@@ -106,8 +118,12 @@ impl FigApp {
         }
     }
 
-    /// Show command `id`'s error.
+    /// Show command `id`'s error. One that needs a selection is quietly ignored with nothing
+    /// selected (automation still gets the error).
     pub(crate) fn failed(&mut self, id: &str, e: &figcraft_engine::EngineError) {
+        if e.is_nothing_selected() {
+            return;
+        }
         let msg = e.to_string();
         // A plugin's failure text may carry CR or terminal controls: log it escaped.
         log::warn!("{id}: {}", msg.escape_debug());
@@ -170,6 +186,21 @@ impl FigApp {
         self.session.tool.dev_mode = dev;
     }
 
+    /// The Design panel's Markdown field shown, with the keyboard in it.
+    fn edit_document_source(&mut self) {
+        self.ui.right_tab = RightTab::Design;
+        // Boards hide the Design panel until asked for: the field is in it.
+        self.ui.board_panel |= self.session.doc().is_ok_and(figcraft_engine::board::is_board);
+        // So does a hidden interface, and a narrow window until its button opens the panel.
+        if self.session.ds().is_ok_and(|d| d.view.ui_hidden) {
+            self.run("view.toggleUi", json!({"on": false}));
+        }
+        if self.ui.narrow {
+            self.ui.mobile_panel = Some(MobilePanel::Right);
+        }
+        self.ui.focus_markdown = true;
+    }
+
     /// Act on UI requests queued by commands (dialogs, panels).
     pub fn handle_ui_requests(&mut self) {
         let reqs = std::mem::take(&mut self.session.ui_requests);
@@ -191,6 +222,13 @@ impl FigApp {
                         && let Err(e) = figcraft_engine::board::edit_text(&mut self.session, id)
                     {
                         self.toast(e.to_string());
+                    }
+                }
+                "document.editSource" => self.edit_document_source(),
+                // A document's variable link (`document.followLink`): the engine found the variable.
+                "variable.open" => {
+                    if let (Some(c), Some(id)) = (r.data["collection"].as_str(), r.data["id"].as_str()) {
+                        self.ui.variables = Some(crate::variables_panel::Editor::at_variable(c.into(), id.into()));
                     }
                 }
                 "panel.prototype" => self.ui.right_tab = RightTab::Prototype,
@@ -426,6 +464,9 @@ impl FigApp {
         updates_ui::tick(self, ctx);
         crate::plugins_ui::check_updates(self, ctx);
         crate::assets_panel::refresh_libraries(self, ctx);
+        // The timer music follows a pause, stop or 0:00 that arrived while the window is hidden;
+        // it asks to be woken when the soonest timer runs out.
+        crate::timer_music::sync(self, ctx);
         self.logic_ticked = true;
     }
 }

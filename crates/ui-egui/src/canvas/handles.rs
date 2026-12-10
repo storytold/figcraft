@@ -74,6 +74,10 @@ fn crop_target(app: &FigApp) -> Option<(NodeId, bool, usize, ImagePaint, UnitRec
     }
     let data = doc.images.get(&img.image)?;
     let crop = img.effective_crop(f64::from(data.width), f64::from(data.height), n.width, n.height);
+    // The handles edit an upright crop only; `image.crop` refuses a turned or mirrored one.
+    if !ImagePaint::is_upright(crop) {
+        return None;
+    }
     Some((id, fills, index, img.clone(), ImagePaint::crop_rect(crop)))
 }
 
@@ -347,6 +351,8 @@ struct GapZone {
 /// Auto layout zones of a single selected AL frame, in screen space.
 struct Zones {
     id: NodeId,
+    /// The frame's own box.
+    frame: Rect,
     /// Padding bands: (side, rect, value).
     bands: Vec<(usize, Rect, f64)>,
     gaps: Vec<GapZone>,
@@ -354,24 +360,60 @@ struct Zones {
     tracks: Vec<[Pos2; 2]>,
 }
 
-/// Screen-space grip targets. Opposite grips stay at least 20 pixels apart, moving outward from
-/// their midpoint only when needed: tiny frames and zoomed-out content must not merge them into
-/// one indistinguishable target. Bands keep their actual padding geometry.
-fn padding_handles(bands: &[(usize, Rect, f64)]) -> Vec<(usize, Rect, f64)> {
+/// Below this many screen pixels on its shorter side, a frame shows no padding or gap handles:
+/// they would cover the layer, and its own resize handles take the room.
+const HANDLES_HIDE_BELOW: f32 = 24.0;
+/// From this many screen pixels on its shorter side, a frame's padding grips are full size; below
+/// it they shrink with the frame on screen, down to half size.
+const HANDLES_FULL_FROM: f32 = 48.0;
+
+/// The size of the padding grips (1 = full) for a frame whose box is `frame` on screen, or None
+/// where the frame is too small on screen to show padding and gap handles. The frame's size on
+/// screen follows the zoom: zooming out shrinks the grips, then hides them.
+fn handle_scale(frame: Rect) -> Option<f32> {
+    grip_scale(frame.width().min(frame.height()))
+}
+
+/// The size of a spacing grip (1 = full) beside layers `extent` screen pixels across, or None
+/// where that is too small to show one: full size from [`HANDLES_FULL_FROM`], down to half size,
+/// hidden below [`HANDLES_HIDE_BELOW`]. Shared by the auto layout padding grips and the smart
+/// selection's spacing handles.
+pub(crate) fn grip_scale(extent: f32) -> Option<f32> {
+    (extent >= HANDLES_HIDE_BELOW).then(|| (extent / HANDLES_FULL_FROM).clamp(0.5, 1.0))
+}
+
+/// The selected auto layout frame's zones and the size of its grips, when it shows them.
+fn shown_zones(app: &FigApp) -> Option<(Zones, f32)> {
+    let z = al_zones(app)?;
+    let scale = handle_scale(z.frame)?;
+    Some((z, scale))
+}
+
+/// Screen-space grip targets at grip size `scale`. Opposite grips stay at least 20 pixels (at full
+/// size) apart, moving outward from their midpoint only when needed: small frames must not merge
+/// them into one indistinguishable target. Bands keep their actual padding geometry.
+fn padding_handles(bands: &[(usize, Rect, f64)], scale: f32) -> Vec<(usize, Rect, f64)> {
+    let apart = 20.0 * scale;
     bands
         .iter()
         .map(|&(side, band, value)| {
             let mut center = band.center();
             if let Some((_, opposite, _)) = bands.iter().find(|(s, _, _)| *s == (side + 2) % 4) {
                 let (axis, other) = if side.is_multiple_of(2) { (&mut center.y, opposite.center().y) } else { (&mut center.x, opposite.center().x) };
-                if (*axis - other).abs() < 20.0 {
-                    *axis = (*axis + other) / 2.0 + if matches!(side, 0 | 3) { -10.0 } else { 10.0 };
+                if (*axis - other).abs() < apart {
+                    *axis = (*axis + other) / 2.0 + if matches!(side, 0 | 3) { -apart / 2.0 } else { apart / 2.0 };
                 }
             }
-            let rect = Rect::from_center_size(center, if side.is_multiple_of(2) { vec2(20.0, 12.0) } else { vec2(12.0, 20.0) });
-            (side, rect, value)
+            let size = if side.is_multiple_of(2) { vec2(20.0, 12.0) } else { vec2(12.0, 20.0) };
+            (side, Rect::from_center_size(center, size * scale), value)
         })
         .collect()
+}
+
+/// The painted grip inside a padding handle's target.
+fn padding_grip(side: usize, handle: Rect, scale: f32) -> Rect {
+    let size = if side.is_multiple_of(2) { vec2(16.0, 4.0) } else { vec2(4.0, 16.0) };
+    Rect::from_center_size(handle.center(), size * scale)
 }
 
 /// Resolve overlapping targets by distance to the visible grip, shared by hover and press.
@@ -495,7 +537,7 @@ fn al_zones(app: &FigApp) -> Option<Zones> {
         }
     }
     gaps.retain(|g| g.rect.width() > 0.5 && g.rect.height() > 0.5);
-    Some(Zones { id, bands, gaps, tracks })
+    Some(Zones { id, frame: band(0.0, 0.0, fw, fh), bands, gaps, tracks })
 }
 
 /// The gradient's line, stops and end handles on the canvas.
@@ -583,9 +625,9 @@ pub fn draw(app: &mut FigApp, painter: &egui::Painter) {
     if !tool_move && dragging.is_none() {
         return;
     }
-    let Some(z) = al_zones(app) else { return };
+    let Some((z, scale)) = shown_zones(app) else { return };
     let tokens = crate::theme::Tokens::get(painter.ctx());
-    let handles = padding_handles(&z.bands);
+    let handles = padding_handles(&z.bands, scale);
     let active_side = match &dragging {
         Some(Drag::Padding { side, .. }) => Some(*side),
         _ => hover.and_then(|pos| padding_at(&handles, pos).map(|(side, _, _)| side)),
@@ -601,7 +643,7 @@ pub fn draw(app: &mut FigApp, painter: &egui::Painter) {
             let offset = if side.is_multiple_of(2) { vec2(28.0, 0.0) } else { vec2(0.0, -20.0) };
             pink_label(painter, crate::canvas::fmt(*v), handle.center() + offset);
         }
-        let grip = Rect::from_center_size(handle.center(), if side.is_multiple_of(2) { vec2(16.0, 4.0) } else { vec2(4.0, 16.0) });
+        let grip = padding_grip(*side, *handle, scale);
         painter.rect_filled(grip, CornerRadius::same(2), if linked { tokens.padding_grip } else { tokens.padding_grip.gamma_multiply(0.6) });
         painter.rect_stroke(
             grip,
@@ -760,8 +802,8 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> Input {
     if app.session.tool.tool != figcraft_engine::ToolId::Move || app.session.tool.busy() {
         return Input::Ignored;
     }
-    let Some(Zones { id, bands, gaps, .. }) = al_zones(app) else { return Input::Ignored };
-    if let Some((side, _, value)) = padding_at(&padding_handles(&bands), pos) {
+    let Some((Zones { id, bands, gaps, .. }, scale)) = shown_zones(app) else { return Input::Ignored };
+    if let Some((side, _, value)) = padding_at(&padding_handles(&bands, scale), pos) {
         let cursor = if side.is_multiple_of(2) { egui::CursorIcon::ResizeVertical } else { egui::CursorIcon::ResizeHorizontal };
         ctx.set_cursor_icon(cursor);
         if pressed {

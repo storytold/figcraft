@@ -844,7 +844,7 @@ impl LiveLink for Link {
     fn hosting(&mut self, _: &str, _: &str, _: &str, _: Option<Admin>) -> Result<(HostInfo, Option<AdminReply>), String> {
         Err("not in this test".into())
     }
-    fn share(&mut self, _: &str, _: &str, _: &str, _: &[String], _: bool) -> Result<Option<Shared>, String> {
+    fn share(&mut self, _: &str, _: &str, _: &str, _: &[String], _: bool, _: Option<u64>) -> Result<Option<Shared>, String> {
         Err("not in this test".into())
     }
     fn leave(&mut self, _: u64) {}
@@ -898,6 +898,7 @@ fn arrive(r: &mut Run, script: &Arc<Mutex<Script>>, n: usize) {
         network: true,
         access: Access::Edit,
         view: None,
+        comment: None,
     };
     script.lock().unwrap().events.extend([(session, LiveEvent::Welcome { info, peers: vec![] }), (session, LiveEvent::Sync(w))]);
     for _ in 0..3 {

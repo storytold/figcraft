@@ -1348,6 +1348,14 @@ pub fn grid_lines(g: &LayoutGrid, w: f64, h: f64) -> Vec<Rect> {
     out
 }
 
+/// Whether the columns or rows of layout grid `g` draw as outlines rather than filled: those whose
+/// colour is fully opaque, so a grid set to a solid colour leaves the artwork under it visible (a
+/// stretched row and column at 100% would otherwise cover the frame). A square grid always draws
+/// lines.
+pub fn grid_outlined(g: &LayoutGrid) -> bool {
+    g.kind != GridKind::Grid && g.color.a >= 1.0
+}
+
 /// Whether a frame's layout grids apply: they don't show (or snap) on a frame turned off 0°.
 pub fn grids_shown(doc: &Document, frame: NodeId) -> bool {
     figcraft_geom::rotation_degrees(doc.world_transform(frame)).abs() < 1e-6

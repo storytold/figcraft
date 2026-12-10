@@ -143,6 +143,7 @@ fn dynamic_labels() -> Vec<&'static str> {
     // Board shapes, stamps and code languages (the board tools' flyouts and the contextual bar).
     v.extend(figcraft_doc::BoardShape::ALL.iter().map(|b| b.label()));
     v.extend(figcraft_doc::Stamp::ALL.iter().map(|b| b.label()));
+    v.extend(figcraft_doc::Sticker::ALL.iter().map(|k| k.label()));
     v.extend(figcraft_doc::TapePattern::ALL.iter().chain([&figcraft_doc::TapePattern::Image]).map(|t| t.label()));
     v.extend(figcraft_doc::CodeLanguage::ALL.iter().map(|l| l.label()));
     v.extend(figcraft_engine::board::MindSides::ALL.iter().map(|m| m.label()));
@@ -225,6 +226,13 @@ fn importer_notes() -> BTreeSet<String> {
         }
     }
     keys
+}
+
+/// Why shader code can't be drawn: the templates `figcraft_doc::ShaderError` carries, each given to
+/// `fail(` in the shader language's source. The Design panel shows them translated.
+fn shader_errors() -> BTreeSet<String> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../doc/src/shader_code.rs");
+    literals(&std::fs::read_to_string(path).unwrap(), &["fail("]).into_iter().collect()
 }
 
 /// The `src` directory of the craft-fig sources this build uses, as Cargo resolved them.
@@ -318,7 +326,7 @@ fn english() -> &'static Lang {
 
 #[test]
 fn every_key_in_the_code_is_in_the_english_catalog_and_no_other() {
-    let used: BTreeSet<String> = used_keys().into_iter().chain(dynamic_keys()).chain(importer_notes()).collect();
+    let used: BTreeSet<String> = used_keys().into_iter().chain(dynamic_keys()).chain(importer_notes()).chain(shader_errors()).collect();
     let en: BTreeSet<String> = english().ui().iter().map(|(k, _)| k.to_string()).collect();
     let missing: Vec<_> = used.difference(&en).collect();
     let unused: Vec<_> = en.difference(&used).collect();
@@ -803,6 +811,55 @@ fn polish_integer_plurals() {
 }
 
 #[test]
+fn french_spanish_and_portuguese_take_many_for_whole_millions() {
+    let at = |code: &str| LANGS.iter().position(|l| l.code == code).unwrap();
+    for code in ["fr", "es", "es-419", "pt-BR"] {
+        // Whole millions past the 32-bit range too (a `usize` count on the web).
+        for n in [1_000_000, 2_000_000, 7_000_000, 1_000_000_000, 5_000_000_000, 1_000_000_000_000] {
+            assert_eq!(plural(code, n), Plural::Many, "{code}: {n}");
+            assert_eq!(decimal_plural(code, n, 0, 0), Plural::Many, "{code}: {n}");
+            assert_eq!(Decimal::new(n as f64, 1).plural(code), Plural::Many, "{code}: {n}");
+        }
+        for n in [2, 5, 999_999, 1_000_001, 1_500_000, 2_000_001, 5_000_000_001] {
+            assert_eq!(plural(code, n), Plural::Other, "{code}: {n}");
+            assert_eq!(Decimal::new(n as f64, 1).plural(code), Plural::Other, "{code}: {n}");
+        }
+        // 1,000,000.5 has a fraction: not `many`.
+        assert_ne!(decimal_plural(code, 1_000_000, 1, 5), Plural::Many, "{code}");
+    }
+    for code in ["fr", "pt-BR"] {
+        assert_eq!(plural(code, 0), Plural::One, "{code}");
+        assert_eq!(plural(code, 1), Plural::One, "{code}");
+    }
+    assert_eq!(plural("es", 0), Plural::Other);
+    assert_eq!(plural("es", 1), Plural::One);
+    // Their catalogs translate every English plural with a `many` form, and 1,000,000 picks it.
+    let english_plurals: Vec<_> = LANGS[0].ui().iter().filter(|(_, t)| matches!(t, Text::Plural(_))).map(|(k, _)| *k).collect();
+    assert!(!english_plurals.is_empty());
+    for code in ["fr", "es", "pt-BR"] {
+        for key in &english_plurals {
+            let many = match find(LANGS[at(code)].ui(), key) {
+                Some(Text::Plural(Forms { many: Some(many), .. })) => *many,
+                _ => panic!("{code}: {key:?} has no plural entry with a `many` form"),
+            };
+            assert_eq!(counted(at(code), key, 1_000_000), many, "{code}: {key}");
+        }
+    }
+    let layers = |code: &str| [0, 1, 2, 1_000_000, 1_000_001].map(|n| counted(at(code), "{n} layers", n));
+    assert_eq!(layers("fr"), ["{n} calque", "{n} calque", "{n} calques", "{n} de calques", "{n} calques"]);
+    assert_eq!(layers("es"), ["{n} capas", "{n} capa", "{n} capas", "{n} de capas", "{n} capas"]);
+    assert_eq!(layers("es-419"), layers("es"));
+    assert_eq!(layers("pt-BR"), ["{n} camada", "{n} camada", "{n} camadas", "{n} de camadas", "{n} camadas"]);
+    // An entry without `many` reads `other`, as Czech's do.
+    let cs = at("cs");
+    let other = |key: &str| match find(LANGS[cs].ui(), key) {
+        Some(Text::Plural(Forms { many: None, other, .. })) => *other,
+        _ => panic!("{key}: a Czech plural without `many`"),
+    };
+    assert_eq!(counted_by(cs, "{n} layers", |_| Plural::Many), other("{n} layers"));
+}
+
+#[test]
 fn plural_fallback_uses_the_language_of_its_catalog() {
     // A plural es-419 doesn't overlay reads Spanish's entry under Spanish's rule.
     let es = LANGS.iter().position(|l| l.code == "es").unwrap();
@@ -812,10 +869,13 @@ fn plural_fallback_uses_the_language_of_its_catalog() {
     }
     // Unsupported optional categories use other; existing one/other languages are unchanged.
     for code in ["en", "es", "de"] {
-        for n in [0, 2, 11, 21, 1_000_000] {
+        for n in [0, 2, 11, 21, 1_000_001] {
             assert_eq!(plural(code, n), Plural::Other, "{code}: {n}");
         }
         assert_eq!(plural(code, 1), Plural::One, "{code}");
+    }
+    for code in ["en", "de"] {
+        assert_eq!(plural(code, 1_000_000), Plural::Other, "{code}");
     }
     assert_eq!(counted(0, "{n} layers", 21), "{n} layers");
     assert_eq!(counted(0, "unknown {n}", 21), "unknown {n}");
@@ -878,7 +938,7 @@ fn every_catalog_language_has_its_decimal_plural_rule() {
 fn decimal_counts_without_a_fraction_keep_the_integer_rule() {
     for lang in LANGS {
         for n in (0..=200).chain([1_000, 1_000_000]) {
-            assert_eq!(decimal_plural(lang.code, n as u64, 0, 0), plural(lang.code, n), "{}: {n}", lang.code);
+            assert_eq!(decimal_plural(lang.code, n, 0, 0), plural(lang.code, n), "{}: {n}", lang.code);
             assert_eq!(Decimal::new(n as f64, 1).plural(lang.code), plural(lang.code, n), "{}: {n}", lang.code);
         }
     }

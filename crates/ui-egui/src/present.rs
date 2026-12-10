@@ -58,12 +58,15 @@ mod picture_tests;
 
 #[cfg(test)]
 use chrome::choose_device;
+#[cfg(test)]
+pub(crate) use chrome::{COMMENTS_W, side_layout};
 pub use chrome::{Pane, PresentTab, PresentWindow, open_window, pane_id, show, show_pane, show_window};
 #[cfg(test)]
 pub(crate) use chrome::{own_title_bar, pane_captions, pane_title_bar, pane_window};
 pub use layout::Place;
 #[cfg(test)]
 use layout::{FULL, layout};
+pub use navigate::flow_frames;
 #[cfg(test)]
 use navigate::next_delay;
 pub use scroll::{apply_scroll, fit_viewport, fling_axis, page_settings, raise_fixed, rubber_band, scroll_range, scroll_range_in, viewport};
@@ -255,7 +258,8 @@ pub struct PresentView {
     pub scale: PresentScale,
     /// Draw the device's body around its screen.
     pub device_frame: bool,
-    /// Show the comments on the presented frame (Shift+C).
+    /// The comment mode (C, Shift+C): pins on the presented frame, a click there places a comment,
+    /// and the comments sidebar lists the threads on the flow's screens.
     pub comments: bool,
     /// A click where nothing reacts flashes the hotspots (the layers with interactions).
     pub hotspot_hints: bool,
@@ -361,6 +365,9 @@ pub struct Presenter {
     /// The page area in view and the pixel scale it was drawn at last frame: a change is motion,
     /// which the detail waits out.
     last_view: Option<(figcraft_geom::Rect, f64)>,
+    /// Where the pointer is this frame on the page of each root shown (the screen and its open
+    /// overlays, each placed on its own): what their code shaders read as `pointer`.
+    pointers: Vec<(NodeId, Point)>,
     /// Small current-screen preview in the full-window bar, cached until its content changes.
     bar_thumb: Option<(NodeId, usize, egui::TextureHandle)>,
     arrived: f64,
@@ -528,6 +535,7 @@ impl Presenter {
             detail_asked: None,
             detail_worker: None,
             last_view: None,
+            pointers: Vec::new(),
             bar_thumb: None,
             arrived: -1.0,
             delays_fired: HashSet::new(),

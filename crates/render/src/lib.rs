@@ -93,6 +93,18 @@ pub struct Options {
     /// The interface is dark: sections draw their preset colours in dark tones (see
     /// [`figcraft_doc::section_dark_tone`]). The canvas only; the stored colours are unchanged.
     pub dark_sections: bool,
+    /// What code shaders read (Motion's preview plays them; still by default).
+    pub live: Live,
+}
+
+/// What code shaders read while a prototype or an animation plays: seconds into their `time`, and
+/// the pointer (page units), which each shader sees in its own layer's coordinates. The default,
+/// time 0 and no pointer (read as the layer's centre), draws them still, as the editing canvas and
+/// every export do.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Live {
+    pub time: f64,
+    pub pointer: Option<figcraft_geom::Point>,
 }
 
 pub(crate) fn new_pixmap(w: u32, h: u32) -> Option<Pixmap> {
@@ -343,6 +355,7 @@ fn render_one(doc: &Document, page: NodeId, view: &View, opts: &Options) -> Opti
         magnified_image_pixels: opts.magnified_image_pixels,
         under: None,
         time: 0.0,
+        live: opts.live,
         casting: false,
         masking: false,
         dark_sections: opts.dark_sections,
@@ -363,12 +376,12 @@ fn render_one(doc: &Document, page: NodeId, view: &View, opts: &Options) -> Opti
 
 /// Render several nodes (in z-order) into an existing pixmap through `view`.
 pub fn render_nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap) {
-    nodes_into(doc, ids, view, pix, 0.0, None, false);
+    nodes_into(doc, ids, view, pix, Live::default(), None, false);
 }
 
-/// [`render_nodes_into`] `time` seconds into animated GIFs.
+/// [`render_nodes_into`] `live.time` seconds into animated GIFs, with code shaders reading `live`.
 /// `masking`: they are part of a mask being drawn ([`draw::Ctx::masking`]).
-fn nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap, time: f64, under: Option<&backdrop::Under>, masking: bool) {
+fn nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap, live: Live, under: Option<&backdrop::Under>, masking: bool) {
     let bounds = draw::Bounds::default();
     let ctx = draw::Ctx {
         doc,
@@ -381,7 +394,8 @@ fn nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap, tim
         preview: false,
         magnified_image_pixels: false,
         under,
-        time,
+        time: live.time,
+        live,
         casting: false,
         masking,
         dark_sections: false,
@@ -427,7 +441,7 @@ pub fn render_alone(doc: &Document, id: NodeId, view: &View, how: Alone, in_mask
         }
     }
     let mut pix = Pixmap::new(view.width.clamp(1, 16_384), view.height.clamp(1, 16_384))?;
-    nodes_into(&tmp, &[id], view, &mut pix, 0.0, None, in_mask);
+    nodes_into(&tmp, &[id], view, &mut pix, Live::default(), None, in_mask);
     Some(pix)
 }
 
@@ -495,23 +509,24 @@ fn drawn_bounds(doc: &Document, n: &figcraft_doc::Node, world: Affine) -> Option
 
 /// Rasterise one node at `scale` (export). Transparent background.
 pub fn render_node(doc: &Document, id: NodeId, scale: f64) -> Option<Pixmap> {
-    render_node_at(doc, id, scale, 0.0)
+    render_node_at(doc, id, scale, Live::default())
 }
 
-/// [`render_node`] `time` seconds into animated GIFs (the presenter plays them).
-pub fn render_node_at(doc: &Document, id: NodeId, scale: f64, time: f64) -> Option<Pixmap> {
-    area_at(doc, &[id], None, export_bounds(doc, id)?, scale, time)
+/// [`render_node`] `live.time` seconds into animated GIFs, with code shaders reading `live` (the
+/// presenter plays them).
+pub fn render_node_at(doc: &Document, id: NodeId, scale: f64, live: Live) -> Option<Pixmap> {
+    area_at(doc, &[id], None, export_bounds(doc, id)?, scale, live)
 }
 
 /// Rasterise `ids` (bottom to top) over page area `b` at `scale` (export): the image starts at the
 /// area's top-left and its sides round up to whole pixels. `None` past 16384 pixels a side.
 pub fn render_area(doc: &Document, ids: &[NodeId], b: Rect, scale: f64) -> Option<Pixmap> {
-    area_at(doc, ids, None, b, scale, 0.0)
+    area_at(doc, ids, None, b, scale, Live::default())
 }
 
-/// [`render_area`] `time` seconds into animated GIFs (the presenter plays them).
-pub fn render_area_at(doc: &Document, ids: &[NodeId], b: Rect, scale: f64, time: f64) -> Option<Pixmap> {
-    area_at(doc, ids, None, b, scale, time)
+/// [`render_area`] as [`render_node_at`] draws it.
+pub fn render_area_at(doc: &Document, ids: &[NodeId], b: Rect, scale: f64, live: Live) -> Option<Pixmap> {
+    area_at(doc, ids, None, b, scale, live)
 }
 
 /// [`render_area`] for an export of layers that sit among `page_layers` (the page's top-level
@@ -519,14 +534,14 @@ pub fn render_area_at(doc: &Document, ids: &[NodeId], b: Rect, scale: f64, time:
 /// them on that page, clipped to the area (#2213). Only `ids` are drawn; the layers above stay
 /// out. Without such an effect it is [`render_area`].
 pub fn render_area_over(doc: &Document, ids: &[NodeId], page_layers: &[NodeId], b: Rect, scale: f64) -> Option<Pixmap> {
-    area_at(doc, ids, Some((page_layers, (0.0, 0.0))), b, scale, 0.0)
+    area_at(doc, ids, Some((page_layers, (0.0, 0.0))), b, scale, Live::default())
 }
 
 /// [`render_area_over`] for layers on their way `by` (page units) from where `doc` has them (a
 /// drag): they are drawn as they are in `doc`, over area `b`, but their background blur or glass
 /// reads what lies under them `by` away, so the image shows them as they look there, moved back.
 pub fn render_area_moved(doc: &Document, ids: &[NodeId], page_layers: &[NodeId], b: Rect, scale: f64, by: (f64, f64)) -> Option<Pixmap> {
-    area_at(doc, ids, Some((page_layers, by)), b, scale, 0.0)
+    area_at(doc, ids, Some((page_layers, by)), b, scale, Live::default())
 }
 
 /// The most pixels a side of a [`render_area`] image can have.
@@ -543,7 +558,7 @@ fn area_scale(scale: f64) -> f64 {
     if scale.is_finite() && scale > 0.0 { scale.min(64.0) } else { 1.0 }
 }
 
-fn area_at(doc: &Document, ids: &[NodeId], over: Option<(&[NodeId], (f64, f64))>, b: Rect, scale: f64, time: f64) -> Option<Pixmap> {
+fn area_at(doc: &Document, ids: &[NodeId], over: Option<(&[NodeId], (f64, f64))>, b: Rect, scale: f64, live: Live) -> Option<Pixmap> {
     let (w, h) = area_pixels(b, scale);
     let scale = area_scale(scale);
     let max = f64::from(MAX_AREA_SIDE);
@@ -576,7 +591,7 @@ fn area_at(doc: &Document, ids: &[NodeId], over: Option<(&[NodeId], (f64, f64))>
         _ => None,
     };
     let under = beneath.as_ref().map(|(back, m)| backdrop::Under::new(back, (*m, *m), None));
-    nodes_into(doc, ids, &view, &mut pix, time, under.as_ref(), false);
+    nodes_into(doc, ids, &view, &mut pix, live, under.as_ref(), false);
     Some(pix)
 }
 

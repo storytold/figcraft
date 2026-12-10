@@ -284,7 +284,7 @@ impl LiveLink for Link {
     fn hosting(&mut self, _: &str, _: &str, _: &str, _: Option<Admin>) -> Result<(HostInfo, Option<AdminReply>), String> {
         Err("not in this test".into())
     }
-    fn share(&mut self, _: &str, _: &str, _: &str, _: &[String], _: bool) -> Result<Option<Shared>, String> {
+    fn share(&mut self, _: &str, _: &str, _: &str, _: &[String], _: bool, _: Option<u64>) -> Result<Option<Shared>, String> {
         Err("not in this test".into())
     }
     fn leave(&mut self, _: u64) {}
@@ -319,6 +319,7 @@ fn arrive(script: &Arc<Mutex<Script>>, session: u64, file: &str) {
         network: true,
         access: Access::Edit,
         view: None,
+        comment: None,
     };
     // Two pages: a tab comes back on the second.
     let mut file = Session::new();

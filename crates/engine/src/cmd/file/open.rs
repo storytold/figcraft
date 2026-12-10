@@ -50,12 +50,16 @@ pub(super) fn reopen_closed(s: &mut Session, _: &Value) -> Result<Value> {
     opened
 }
 
-/// Put `path` at the top of the recent files.
+/// Put `path` at the top of the recent files. A design file joins the project library too, where
+/// it stays when it drops off the recent files.
 pub(super) fn remember(s: &mut Session, path: &str) {
     let r = &mut s.prefs.recent_files;
     r.retain(|p| p != path);
     r.insert(0, path.to_string());
     r.truncate(MAX_RECENT);
+    if crate::cmd::projects::is_project_file(std::path::Path::new(path)) {
+        s.projects.touch(path, None, crate::cmd::comment::now_secs());
+    }
 }
 
 /// Take the recent files `drop` picks off the list, noting them as forgotten.

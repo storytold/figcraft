@@ -4,18 +4,24 @@
 //! installs with confirmation, runs, updates and removes it; a plugin that reads the web is listed
 //! with its hosts, installed once they are approved and asks again when an update changes them;
 //! the raw protocol refuses wrong keys and stray messages, and sends hosts only to clients that read
-//! them; and the server's command line lists and moderates.
+//! them; and the server's command line lists and moderates. Ratings: one per rater, replaced by its
+//! later one, averaged in listings, refused out of range or for plugins not held, counted in the
+//! address's budget, sent only to clients that read them, and cleared by the operator.
 
 use std::path::Path;
 
-use figcraft_collab::message::{ClientMsg, OpenPlugins, PLUGIN_HOSTS, PROTOCOL, PluginReply, PluginReq, ServerMsg};
+use figcraft_collab::message::{
+    ClientMsg, OpenPlugins, PLUGIN_HOSTS, PLUGIN_RATINGS, PLUGIN_TEAM_LIBRARIES, PROTOCOL, PluginRating, PluginReply, PluginReq, ServerMsg,
+};
+use figcraft_collab_net::hub::Backend;
 use figcraft_plugin::bundle::{Asset, Bundle, sha256_hex};
 use serde_json::json;
 
+use crate::abuse::ADMIN_PER_MINUTE;
 use crate::cli::{self, Cli, Command};
-use crate::directory::{DirectoryConfig, INDEX, PLUGINS};
-use crate::store::{Store, StoreConfig};
-use crate::test_util::{Raw, TempDir, config, key, session};
+use crate::directory::{DirectoryConfig, INDEX, PLUGINS, RATINGS};
+use crate::store::{BUSY_ADMIN, Store, StoreConfig};
+use crate::test_util::{Raw, TempDir, config, ip, key, session};
 
 pub(crate) fn wasm() -> Vec<u8> {
     wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "figcraft_run") (param i32) (result i32) i32.const 0))"#).unwrap()
@@ -136,7 +142,7 @@ fn bad_bundles_caps_and_keys() {
     assert!(matches!(d.handle(false, PluginReq::Publish { bundle: bundle(ID, "1.0.0") }), PluginReply::Failed { reason } if reason.contains("key")));
     assert!(matches!(d.handle(false, PluginReq::Unpublish { id: ID.into(), version: None }), PluginReply::Failed { .. }));
     assert!(matches!(d.handle(true, PluginReq::Publish { bundle: bundle(ID, "1.0.0") }), PluginReply::Published(_)));
-    assert!(matches!(d.handle(false, PluginReq::List { query: "x".repeat(100_000) }), PluginReply::List(_)));
+    assert!(matches!(d.handle(false, PluginReq::List { query: "x".repeat(100_000) }), PluginReply::ListWithRatings(_)));
     // Fetches share a budget: a flood is turned away, not queued.
     let busy = (0..800).filter_map(|_| d.fetch(ID, None).err()).filter(|e| e.contains("busy")).count();
     assert!(busy > 0, "a flood of fetches hits the budget");
@@ -232,6 +238,170 @@ fn web_folder(root: &Path, version: &str, hosts: &[&str]) -> std::path::PathBuf 
 
 const WEB: &str = "org.example.web";
 
+const TEAM: &str = "org.example.team-kit";
+/// The team-list link of file `f1` on a server (it holds no token), and another server.
+const KIT_LINK: &str = "figcraft://join?host=127.0.0.1:7878&file=f1&team=1";
+const KIT_SERVER: &str = "127.0.0.1:7879";
+/// A share link of the same file with its token, which no directory may hand out.
+const KIT_TOKEN: &str = "0123456789abcdef";
+
+/// A manifest whose plugin enables the team libraries `links` (plugin API 11).
+fn team_manifest(version: &str, links: &[&str]) -> String {
+    json!({"id": TEAM, "name": "Team kit", "version": version, "author": "Ada Example", "main": "tiny.wasm", "api": 11,
+           "permissions": {"access": "write", "commands": ["library.place"], "teamLibraries": links}})
+    .to_string()
+}
+
+fn team_bundle(version: &str, links: &[&str]) -> Vec<u8> {
+    Bundle { manifest: team_manifest(version, links), wasm: wasm(), assets: Vec::new() }.encode()
+}
+
+/// A plugin folder whose plugin enables the team libraries `links`.
+fn team_folder(root: &Path, version: &str, links: &[&str]) -> std::path::PathBuf {
+    let dir = root.join(format!("team-{version}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("figcraft-plugin.json"), team_manifest(version, links)).unwrap();
+    std::fs::write(dir.join("tiny.wasm"), wasm()).unwrap();
+    dir
+}
+
+/// The team libraries an entry lists, as `plugin.directory.list` shows them.
+fn kit_libraries() -> serde_json::Value {
+    json!([{"server": "ws://127.0.0.1:7878/", "file": "f1"}, {"server": "ws://127.0.0.1:7879/", "file": null}])
+}
+
+/// A plugin that enables team libraries (plugin API 11) is kept and listed with the server and file
+/// each names (never a link's token); a link that reads two ways refuses it.
+#[test]
+fn a_plugin_that_enables_team_libraries_is_kept_and_listed_with_them() {
+    let dir = TempDir::new("plugins-team-store");
+    let mut store = Store::open(dir.path(), cfg(dir.path(), |_| {})).unwrap();
+    let d = store.directory();
+    let e = d.publish(&team_bundle("1.0.0", &[KIT_LINK, KIT_SERVER, "ws://127.0.0.1:7878/?file=f1"])).unwrap();
+    assert_eq!(serde_json::to_value(&e.team_libraries).unwrap(), kit_libraries(), "two links of one file are one library");
+    assert!(d.publish(&bundle(ID, "1.0.0")).unwrap().team_libraries.is_empty());
+    assert_eq!(serde_json::to_value(&d.list("team").first().unwrap().team_libraries).unwrap(), kit_libraries());
+    assert_eq!(serde_json::to_value(&d.fetch(TEAM, None).unwrap().0.team_libraries).unwrap(), kit_libraries());
+    for bad in ["figcraft://join?host=127.0.0.1:7878&file=f1&file=f2", "https://example.org/?file=f1", "ws://user@127.0.0.1:7878/?file=f1"] {
+        let why = d.publish(&team_bundle("2.0.0", &[bad])).unwrap_err();
+        assert!(why.contains("teamLibraries") && why.contains("share link"), "{bad}: {why}");
+    }
+    // A link that carries a token (or another key) isn't kept: the bundle, served as it is to
+    // anyone who can reach the server, would hand it out.
+    for leaky in [
+        format!("figcraft://join?host=127.0.0.1:7878&file=f1&token={KIT_TOKEN}"),
+        format!("ws://127.0.0.1:7878/?file=f1&token={KIT_TOKEN}"),
+        format!("ws://127.0.0.1:7878/?file=f1&secret={KIT_TOKEN}"),
+    ] {
+        let why = d.publish(&team_bundle("2.0.0", &[KIT_SERVER, &leaky])).unwrap_err();
+        assert!(why.contains("entry 2 of `permissions.teamLibraries` carries a token"), "{leaky}: {why}");
+        assert!(!why.contains(KIT_TOKEN), "the refusal doesn't echo it");
+    }
+    assert_eq!(d.fetch(TEAM, None).unwrap().0.version, "1.0.0", "nothing was kept");
+    // Publishing it the newer way does the same; it still needs the key.
+    assert!(matches!(d.handle(true, PluginReq::PublishWithTeamLibraries { bundle: team_bundle("1.1.0", &[KIT_SERVER]) }),
+        PluginReply::Published(e) if e.team_libraries.len() == 1));
+    assert!(matches!(d.handle(false, PluginReq::PublishWithTeamLibraries { bundle: team_bundle("1.2.0", &[KIT_SERVER]) }),
+        PluginReply::Failed { reason } if reason.contains("key")));
+    drop(store);
+    // Kept across a restart, and nothing kept holds a token.
+    for file in std::fs::read_dir(dir.path().join(PLUGINS)).unwrap() {
+        let bytes = std::fs::read(file.unwrap().path()).unwrap();
+        assert!(!bytes.windows(KIT_TOKEN.len()).any(|w| w == KIT_TOKEN.as_bytes()));
+    }
+    assert!(std::fs::read_to_string(dir.path().join(PLUGINS).join(INDEX)).unwrap().contains("teamLibraries"));
+    let mut store = Store::open(dir.path(), cfg(dir.path(), |_| {})).unwrap();
+    assert_eq!(store.directory().fetch(TEAM, None).unwrap().0.team_libraries.len(), 1);
+}
+
+#[test]
+fn publish_browse_install_and_update_a_plugin_that_enables_team_libraries_over_the_network() {
+    let dir = TempDir::new("plugins-team-net");
+    let mut server = crate::start(&config(dir.path())).unwrap();
+    let addr = server.addr();
+    let with_key = format!("ws://{addr}/?key={}", key(dir.path()));
+    let plain = format!("ws://{addr}/");
+    let mut publisher = session("Ada");
+    let r = ex(
+        &mut publisher,
+        "plugin.directory.publish",
+        json!({"path": team_folder(dir.path(), "1.0.0", &[KIT_LINK, KIT_SERVER]), "server": with_key}),
+    );
+    assert_eq!(r["published"]["teamLibraries"], kit_libraries());
+    // A version naming a link with its token is refused before it is sent.
+    let leaky = format!("ws://127.0.0.1:7878/?file=f1&token={KIT_TOKEN}");
+    let e = publisher
+        .execute("plugin.directory.publish", &json!({"path": team_folder(dir.path(), "1.0.5", &[&leaky]), "server": with_key}))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("carries a token") && !e.contains(KIT_TOKEN), "{e}");
+    // Browsing lists its libraries; installing needs them approved.
+    let mut user = session("Bo");
+    let listed = ex(&mut user, "plugin.directory.list", json!({"server": plain}));
+    let p = listed["plugins"][0].clone();
+    assert_eq!((p["id"].as_str(), p["version"].as_str(), p["teamLibraries"].clone()), (Some(TEAM), Some("1.0.0"), kit_libraries()));
+    assert!(user.execute("plugin.directory.install", &json!({"id": TEAM})).unwrap_err().to_string().contains("team libraries"));
+    let e = user.execute("plugin.directory.install", &json!({"id": TEAM, "confirm": true})).unwrap_err().to_string();
+    assert!(e.contains("`teamLibraries`") && e.contains("ws://127.0.0.1:7878/ file f1"), "the libraries need approving too: {e}");
+    let e = user
+        .execute(
+            "plugin.directory.install",
+            &json!({"id": TEAM, "confirm": true, "teamLibraries": [{"server": "ws://127.0.0.1:7878/", "file": "f1"}]}),
+        )
+        .unwrap_err();
+    assert!(e.to_string().contains("other team libraries"), "{e}");
+    let r =
+        ex(&mut user, "plugin.directory.install", json!({"id": TEAM, "confirm": true, "sha256": p["sha256"], "teamLibraries": p["teamLibraries"]}));
+    assert_eq!(r["teamLibraries"], kit_libraries(), "the confirmation names its libraries");
+    assert_eq!(r["permissions"]["teamLibraries"], json!([KIT_LINK, KIT_SERVER]));
+    // Share links approve them as well.
+    ex(&mut user, "plugin.remove", json!({"id": TEAM}));
+    ex(&mut user, "plugin.directory.install", json!({"id": TEAM, "confirm": true, "teamLibraries": [KIT_SERVER, "ws://127.0.0.1:7878/?file=f1"]}));
+    // An update with the same libraries enables no other ones, and goes in as it is. (It still counts
+    // as a change of permissions: an entry can't say whether a plugin of API 8 with write access
+    // ships libraries, so the app shows its confirmation.)
+    ex(&mut publisher, "plugin.directory.publish", json!({"path": team_folder(dir.path(), "1.0.1", &[KIT_LINK, KIT_SERVER]), "server": with_key}));
+    let r = ex(&mut user, "plugin.directory.updates", json!({}));
+    assert_eq!(r["updates"][0]["version"].as_str(), Some("1.0.1"), "{r}");
+    let same = figcraft_engine::plugin_directory::pending_updates(&user).next().unwrap().entry.clone();
+    assert!(!figcraft_engine::plugin_directory::team_libraries_change(&user.prefs.plugins[0].manifest, &same));
+    ex(&mut user, "plugin.directory.install", json!({"id": TEAM, "version": "1.0.1", "server": plain, "confirm": true, "samePermissions": true}));
+    // An update that adds a library asks again before it installs.
+    let added = "ws://127.0.0.1:7880/?file=icons";
+    ex(
+        &mut publisher,
+        "plugin.directory.publish",
+        json!({"path": team_folder(dir.path(), "1.1.0", &[KIT_LINK, KIT_SERVER, added]), "server": with_key}),
+    );
+    let r = ex(&mut user, "plugin.directory.updates", json!({}));
+    assert_eq!((r["updates"][0]["version"].as_str(), r["updates"][0]["permissionsChanged"].as_bool()), (Some("1.1.0"), Some(true)), "{r}");
+    assert_eq!(r["updates"][0]["teamLibraries"][2], json!({"server": "ws://127.0.0.1:7880/", "file": "icons"}));
+    let update = figcraft_engine::plugin_directory::pending_updates(&user).next().unwrap().entry.clone();
+    assert!(figcraft_engine::plugin_directory::team_libraries_change(&user.prefs.plugins[0].manifest, &update));
+    let e = user.execute("plugin.directory.install", &json!({"id": TEAM, "version": "1.1.0", "server": plain, "confirm": true})).unwrap_err();
+    assert!(e.to_string().contains("`teamLibraries`"), "the new library needs approving: {e}");
+    let e = user
+        .execute("plugin.directory.install", &json!({"id": TEAM, "version": "1.1.0", "server": plain, "confirm": true, "samePermissions": true}))
+        .unwrap_err();
+    assert!(e.to_string().contains("other permissions"), "{e}");
+    let e = user
+        .execute(
+            "plugin.directory.install",
+            &json!({"id": TEAM, "version": "1.1.0", "server": plain, "confirm": true, "teamLibraries": kit_libraries()}),
+        )
+        .unwrap_err();
+    assert!(e.to_string().contains("other team libraries"), "the libraries approved before aren't enough: {e}");
+    assert_eq!(user.prefs.plugins[0].manifest.version, "1.0.1");
+    let r = ex(
+        &mut user,
+        "plugin.directory.install",
+        json!({"id": TEAM, "version": "1.1.0", "server": plain, "confirm": true, "teamLibraries": update.team_libraries}),
+    );
+    assert_eq!(r["teamLibraries"].as_array().map(Vec::len), Some(3));
+    assert_eq!(user.prefs.plugins[0].manifest.version, "1.1.0");
+    server.stop();
+}
+
 #[test]
 fn a_plugin_that_reads_the_web_is_kept_and_listed_with_its_hosts() {
     let dir = TempDir::new("plugins-web-store");
@@ -305,34 +475,67 @@ fn publish_browse_install_and_update_a_plugin_that_reads_the_web_over_the_networ
     server.stop();
 }
 
+/// The directory's next answer on a raw connection.
+fn answer(raw: &mut Raw) -> PluginReply {
+    match raw.next() {
+        ServerMsg::Plugins(r) => *r,
+        other => panic!("not a directory answer: {other:?}"),
+    }
+}
+
+/// Opening a directory connection without the key, as a client announcing `client_version`.
+fn open(client_version: &str) -> ClientMsg {
+    ClientMsg::OpenPlugins(OpenPlugins { protocol: PROTOCOL, key: String::new(), client_version: client_version.into() })
+}
+
+/// A raw connection to the directory at `addr` as a client announcing `client_version`, its
+/// opening answer, and the answer to listing every plugin.
+fn browse_raw(addr: std::net::SocketAddr, client_version: &str) -> (Raw, PluginReply, PluginReply) {
+    let mut raw = Raw::connect(addr);
+    raw.send(&open(client_version));
+    let ready = answer(&mut raw);
+    raw.send(&ClientMsg::Plugins(PluginReq::List { query: String::new() }));
+    let listed = answer(&mut raw);
+    (raw, ready, listed)
+}
+
 #[test]
 fn hosts_go_only_to_clients_that_read_them() {
     let dir = TempDir::new("plugins-web-raw");
     Store::open(dir.path(), config(dir.path()).store()).unwrap().directory().publish(&web_bundle(WEB, "1.0.0", &["api.example.org"])).unwrap();
     let mut server = crate::start(&config(dir.path())).unwrap();
     let addr = server.addr();
-    let answer = |raw: &mut Raw| match raw.next() {
-        ServerMsg::Plugins(r) => *r,
-        other => panic!("not a directory answer: {other:?}"),
-    };
-    let open =
-        |client_version: &str| ClientMsg::OpenPlugins(OpenPlugins { protocol: PROTOCOL, key: String::new(), client_version: client_version.into() });
     // An older client: the older answers, whose entries carry no hosts.
-    let mut raw = Raw::connect(addr);
-    raw.send(&open("0.19.0"));
-    assert_eq!(answer(&mut raw), PluginReply::Ready { publisher: false });
-    raw.send(&ClientMsg::Plugins(PluginReq::List { query: String::new() }));
-    assert!(matches!(answer(&mut raw), PluginReply::List(l) if l.len() == 1 && l[0].hosts.is_empty()));
+    let (mut raw, ready, listed) = browse_raw(addr, "0.19.0");
+    assert_eq!(ready, PluginReply::Ready { publisher: false });
+    assert!(matches!(listed, PluginReply::List(l) if l.len() == 1 && l[0].hosts.is_empty()));
     raw.send(&ClientMsg::Plugins(PluginReq::Fetch { id: WEB.into(), version: None }));
     assert!(matches!(answer(&mut raw), PluginReply::Bundle { entry, .. } if entry.hosts.is_empty()));
     // A client that reads them.
-    let mut raw = Raw::connect(addr);
-    raw.send(&open(&format!("0.20.0 {PLUGIN_HOSTS}")));
-    assert_eq!(answer(&mut raw), PluginReply::ReadyWithHosts { publisher: false });
-    raw.send(&ClientMsg::Plugins(PluginReq::List { query: String::new() }));
-    assert!(matches!(answer(&mut raw), PluginReply::ListWithHosts(l) if l[0].hosts == ["api.example.org"]));
+    let (mut raw, ready, listed) = browse_raw(addr, &format!("0.20.0 {PLUGIN_HOSTS}"));
+    assert_eq!(ready, PluginReply::ReadyWithHosts { publisher: false });
+    assert!(matches!(listed, PluginReply::ListWithHosts(l) if l[0].hosts == ["api.example.org"]));
     raw.send(&ClientMsg::Plugins(PluginReq::Fetch { id: WEB.into(), version: None }));
     assert!(matches!(answer(&mut raw), PluginReply::BundleWithHosts { entry, .. } if entry.hosts == ["api.example.org"]));
+    server.stop();
+}
+
+#[test]
+fn team_libraries_go_only_to_clients_that_read_them() {
+    let dir = TempDir::new("plugins-team-raw");
+    Store::open(dir.path(), config(dir.path()).store()).unwrap().directory().publish(&team_bundle("1.0.0", &[KIT_LINK])).unwrap();
+    let mut server = crate::start(&config(dir.path())).unwrap();
+    let addr = server.addr();
+    // A client that reads hosts only: the entries carry no team libraries (and it refuses the plugin).
+    let (_, ready, listed) = browse_raw(addr, &format!("0.20.0 {PLUGIN_HOSTS}"));
+    assert_eq!(ready, PluginReply::ReadyWithHosts { publisher: false });
+    assert!(matches!(listed, PluginReply::ListWithHosts(l) if l.len() == 1 && l[0].team_libraries.is_empty()));
+    // A client that reads them.
+    let (mut raw, ready, listed) = browse_raw(addr, &format!("0.21.0 {PLUGIN_HOSTS} {PLUGIN_TEAM_LIBRARIES}"));
+    assert_eq!(ready, PluginReply::ReadyWithTeamLibraries { publisher: false });
+    assert!(matches!(listed, PluginReply::ListWithTeamLibraries(l) if l[0].team_libraries[0].file.as_deref() == Some("f1")));
+    raw.send(&ClientMsg::Plugins(PluginReq::Fetch { id: TEAM.into(), version: None }));
+    assert!(matches!(answer(&mut raw), PluginReply::BundleWithTeamLibraries { entry, .. } if entry.team_libraries.len() == 1));
     server.stop();
 }
 
@@ -389,4 +592,182 @@ fn the_command_line_lists_and_moderates() {
     let parsed = cli::parse(&["plugins".to_string(), "remove".into(), ID.into(), "--version".into(), "1.0.0".into()]).unwrap();
     assert_eq!(parsed.command, Command::RemovePlugin { id: ID.into(), version: Some("1.0.0".into()) });
     assert_eq!(cli::parse(&["--version".to_string()]).unwrap().command, Command::Version);
+}
+
+const RATER_A: &str = "0123456789abcdef0123456789abcdef";
+const RATER_B: &str = "fedcba9876543210fedcba9876543210";
+
+fn rated(count: u64, stars: u64) -> Option<PluginRating> {
+    Some(PluginRating { count, stars })
+}
+
+#[test]
+fn ratings_replace_average_refuse_and_survive_a_restart() {
+    let dir = TempDir::new("plugins-ratings");
+    {
+        let mut store = Store::open(dir.path(), cfg(dir.path(), |_| {})).unwrap();
+        let d = store.directory();
+        d.publish(&bundle(ID, "1.0.0")).unwrap();
+        assert_eq!(d.list("")[0].rating, rated(0, 0), "listed unrated");
+        assert_eq!(d.rate(ID, RATER_A, 5).unwrap(), PluginRating { count: 1, stars: 5 });
+        assert_eq!(d.rate(ID, RATER_B, 2).unwrap(), PluginRating { count: 2, stars: 7 });
+        // A later rating from the same rater replaces its earlier one.
+        let r = d.rate(ID, RATER_A, 3).unwrap();
+        assert_eq!((r, r.average()), (PluginRating { count: 2, stars: 5 }, Some(2.5)));
+        assert_eq!(d.list("")[0].rating, rated(2, 5));
+        // Refused, with a reason, and nothing changes.
+        for stars in [0, 6, 255] {
+            assert!(d.rate(ID, RATER_A, stars).unwrap_err().contains("1 to 5"), "{stars}");
+        }
+        assert!(d.rate("org.example.nope", RATER_A, 4).unwrap_err().contains("no such plugin"));
+        for rater in ["short", "not/a/rater/id/at/all/really", ""] {
+            assert!(d.rate(ID, rater, 4).is_err(), "{rater:?}");
+        }
+        assert_eq!(d.rating_of(ID), PluginRating { count: 2, stars: 5 });
+        // Over the protocol the listing carries them beside each entry.
+        let PluginReply::ListWithRatings(list) = d.handle(false, PluginReq::List { query: String::new() }) else { panic!("not a rated listing") };
+        assert_eq!(list[0].1, PluginRating { count: 2, stars: 5 });
+        let refused = d.handle(false, PluginReq::Rate { id: ID.into(), rater: RATER_A.into(), stars: 9 });
+        assert!(matches!(refused, PluginReply::Failed { reason } if reason.contains("1 to 5")));
+    }
+    // Kept across a restart, without the rater ids themselves.
+    let kept = std::fs::read_to_string(dir.path().join(PLUGINS).join(RATINGS)).unwrap();
+    assert!(!kept.contains(RATER_A) && !kept.contains(RATER_B), "{kept}");
+    let mut store = Store::open(dir.path(), cfg(dir.path(), |_| {})).unwrap();
+    let d = store.directory();
+    assert_eq!(d.rating_of(ID), PluginRating { count: 2, stars: 5 });
+    // Unpublishing one version keeps them; the last one forgets them.
+    d.publish(&bundle(ID, "1.1.0")).unwrap();
+    d.unpublish(ID, Some("1.0.0")).unwrap();
+    assert_eq!(d.rating_of(ID).count, 2);
+    d.unpublish(ID, None).unwrap();
+    d.publish(&bundle(ID, "2.0.0")).unwrap();
+    assert_eq!(d.rating_of(ID), PluginRating::default(), "published again, it starts unrated");
+}
+
+#[test]
+fn the_operator_clears_a_plugins_ratings() {
+    let dir = TempDir::new("plugins-ratings-clear");
+    let run = |command: Command| cli::run(&Cli { config: config(dir.path()), command });
+    {
+        let mut store = Store::open(dir.path(), config(dir.path()).store()).unwrap();
+        let d = store.directory();
+        d.publish(&bundle(ID, "1.0.0")).unwrap();
+        d.publish(&bundle("org.example.other", "1.0.0")).unwrap();
+        d.rate(ID, RATER_A, 1).unwrap();
+        d.rate(ID, RATER_B, 2).unwrap();
+        d.rate("org.example.other", RATER_A, 5).unwrap();
+        // Only with the key.
+        let refused = d.handle(false, PluginReq::ClearRatings { id: ID.into() });
+        assert!(matches!(refused, PluginReply::Failed { reason } if reason.contains("key")));
+    }
+    let table = run(Command::Plugins).unwrap();
+    assert!(table.contains("RATING") && table.contains("1.5 (2)") && table.contains("5.0 (1)"), "{table}");
+    assert_eq!(run(Command::ClearRatings { id: ID.into() }).unwrap(), format!("Cleared 2 ratings of {ID}.\n"));
+    assert!(run(Command::ClearRatings { id: "org.example.nope".into() }).unwrap_err().contains("no such plugin"));
+    // Through the running server too.
+    let mut server = crate::start(&config(dir.path())).unwrap();
+    assert_eq!(run(Command::ClearRatings { id: ID.into() }).unwrap(), format!("Cleared 0 ratings of {ID}.\n"));
+    assert_eq!(run(Command::ClearRatings { id: "org.example.other".into() }).unwrap(), "Cleared 1 rating of org.example.other.\n");
+    server.stop();
+    let mut store = Store::open(dir.path(), config(dir.path()).store()).unwrap();
+    assert_eq!(
+        (store.directory().rating_of(ID), store.directory().rating_of("org.example.other")),
+        (PluginRating::default(), PluginRating::default())
+    );
+    let parsed = cli::parse(&["plugins".to_string(), "clear-ratings".into(), ID.into()]).unwrap();
+    assert_eq!(parsed.command, Command::ClearRatings { id: ID.into() });
+}
+
+#[test]
+fn rating_requests_count_in_the_address_budget() {
+    let dir = TempDir::new("plugins-ratings-budget");
+    let mut store = Store::open(dir.path(), config(dir.path()).store()).unwrap();
+    store.directory().publish(&bundle(ID, "1.0.0")).unwrap();
+    store.frozen = Some(std::time::Instant::now());
+    let rate =
+        |store: &mut Store, from: &str| Backend::plugins(store, ip(from), false, PluginReq::Rate { id: ID.into(), rater: RATER_A.into(), stars: 4 });
+    let done = (0..100).filter(|_| matches!(rate(&mut store, "198.51.100.7"), PluginReply::Rated(_))).count();
+    assert_eq!(done, ADMIN_PER_MINUTE as usize, "a minute's worth, then wait");
+    assert_eq!(rate(&mut store, "198.51.100.7"), PluginReply::Failed { reason: BUSY_ADMIN.into() });
+    // Browsing costs nothing, and another address has its own budget.
+    assert!(matches!(
+        Backend::plugins(&mut store, ip("198.51.100.7"), false, PluginReq::List { query: String::new() }),
+        PluginReply::ListWithRatings(_)
+    ));
+    assert!(matches!(rate(&mut store, "198.51.100.8"), PluginReply::Rated(PluginRating { count: 1, stars: 4 })));
+}
+
+#[test]
+fn ratings_go_only_to_clients_that_read_them() {
+    let dir = TempDir::new("plugins-ratings-raw");
+    {
+        let mut store = Store::open(dir.path(), config(dir.path()).store()).unwrap();
+        store.directory().publish(&bundle(ID, "1.0.0")).unwrap();
+        store.directory().rate(ID, RATER_A, 4).unwrap();
+    }
+    let mut server = crate::start(&config(dir.path())).unwrap();
+    let addr = server.addr();
+    let answer = |raw: &mut Raw| match raw.next() {
+        ServerMsg::Plugins(r) => *r,
+        other => panic!("not a directory answer: {other:?}"),
+    };
+    let open =
+        |client_version: &str| ClientMsg::OpenPlugins(OpenPlugins { protocol: PROTOCOL, key: String::new(), client_version: client_version.into() });
+    // A client from before ratings: its answers as before.
+    let mut raw = Raw::connect(addr);
+    raw.send(&open(&format!("0.20.0 {PLUGIN_HOSTS}")));
+    assert_eq!(answer(&mut raw), PluginReply::ReadyWithHosts { publisher: false });
+    raw.send(&ClientMsg::Plugins(PluginReq::List { query: String::new() }));
+    assert!(matches!(answer(&mut raw), PluginReply::ListWithHosts(l) if l.len() == 1 && l[0].rating.is_none()));
+    let mut raw = Raw::connect(addr);
+    raw.send(&open(&format!("0.21.0 {PLUGIN_HOSTS} {PLUGIN_TEAM_LIBRARIES}")));
+    assert_eq!(answer(&mut raw), PluginReply::ReadyWithTeamLibraries { publisher: false });
+    raw.send(&ClientMsg::Plugins(PluginReq::List { query: String::new() }));
+    assert!(matches!(answer(&mut raw), PluginReply::ListWithTeamLibraries(l) if l.len() == 1 && l[0].rating.is_none()));
+    // One that reads them.
+    let mut raw = Raw::connect(addr);
+    raw.send(&open(&format!("0.21.0 {PLUGIN_HOSTS} {PLUGIN_TEAM_LIBRARIES} {PLUGIN_RATINGS}")));
+    assert_eq!(answer(&mut raw), PluginReply::ReadyWithRatings { publisher: false });
+    raw.send(&ClientMsg::Plugins(PluginReq::List { query: String::new() }));
+    assert!(matches!(answer(&mut raw), PluginReply::ListWithRatings(l) if l[0].1 == PluginRating { count: 1, stars: 4 }));
+    raw.send(&ClientMsg::Plugins(PluginReq::Rate { id: ID.into(), rater: RATER_B.into(), stars: 1 }));
+    assert_eq!(answer(&mut raw), PluginReply::Rated(PluginRating { count: 2, stars: 5 }));
+    raw.send(&ClientMsg::Plugins(PluginReq::Rate { id: "org.example.nope".into(), rater: RATER_B.into(), stars: 1 }));
+    assert!(matches!(answer(&mut raw), PluginReply::Failed { reason } if reason.contains("no such plugin")));
+    raw.send(&ClientMsg::Plugins(PluginReq::ClearRatings { id: ID.into() }));
+    assert!(matches!(answer(&mut raw), PluginReply::Failed { reason } if reason.contains("key")));
+    server.stop();
+}
+
+#[test]
+fn people_rate_installed_plugins_over_the_network() {
+    let dir = TempDir::new("plugins-ratings-net");
+    let mut server = crate::start(&config(dir.path())).unwrap();
+    let addr = server.addr();
+    let plain = format!("ws://{addr}/");
+    let mut publisher = session("Ada");
+    ex(
+        &mut publisher,
+        "plugin.directory.publish",
+        json!({"path": folder(dir.path(), "1.0.0"), "server": format!("ws://{addr}/?key={}", key(dir.path()))}),
+    );
+    let (mut bo, mut cy) = (session("Bo"), session("Cy"));
+    for user in [&mut bo, &mut cy] {
+        let listed = ex(user, "plugin.directory.list", json!({"server": plain}));
+        assert_eq!((listed["ratings"].clone(), listed["plugins"][0]["rating"].clone()), (json!(true), json!({"average": null, "count": 0})));
+        ex(user, "plugin.directory.install", json!({"id": ID, "confirm": true}));
+    }
+    let r = ex(&mut bo, "plugin.directory.rate", json!({"plugin": ID, "stars": 5}));
+    assert_eq!(r["rating"], json!({"average": 5.0, "count": 1}));
+    let r = ex(&mut cy, "plugin.directory.rate", json!({"plugin": ID, "stars": 2}));
+    assert_eq!(r["rating"], json!({"average": 3.5, "count": 2}));
+    // Bo changes their mind: still two ratings.
+    let r = ex(&mut bo, "plugin.directory.rate", json!({"plugin": ID, "stars": 4}));
+    assert_eq!(r["rating"], json!({"average": 3.0, "count": 2}));
+    let listed = ex(&mut cy, "plugin.directory.list", json!({}));
+    assert_eq!(listed["plugins"][0]["rating"], json!({"average": 3.0, "count": 2}));
+    let e = cy.execute("plugin.directory.rate", &json!({"plugin": ID, "stars": 0})).unwrap_err().to_string();
+    assert!(e.contains("1 to 5"), "{e}");
+    server.stop();
 }
