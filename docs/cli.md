@@ -144,7 +144,7 @@ $ figcraft-cli diff design.fig roundtrip.fig
 show what was dropped or added, not what changed inside a layer: equal counts don't prove the files
 are identical.
 
-### `export <file> -o <out> [--format png|jpg|svg|webp|pdf|xml|fig|jam|penpot] [--scale N] [--page NAME] [--node ID|NAME] [--bleed LENGTH] [--crop-marks] [--bleed-marks] [--cmyk] [--output-intent] [--vd-compat bestEffort|exact|ignore] [--strict] [--layout flat|flutter|ios|android]`
+### `export <file> -o <out> [--format png|jpg|svg|webp|pdf|xml|fig|jam|penpot|webm] [--scale N] [--page NAME] [--node ID|NAME] [--bleed LENGTH] [--crop-marks] [--bleed-marks] [--cmyk] [--output-intent] [--vd-compat bestEffort|exact|ignore] [--strict] [--layout flat|flutter|ios|android]`
 
 - `<out>` is a directory: one file per top-level frame of the selected page, named
   after the frame (`Home.png`, `Settings.png`…); with no frames, one file per top-level layer.
@@ -189,6 +189,10 @@ are identical.
   Layers opened from a `.penpot` keep their Penpot ids, and unchanged text, layouts, interactions
   and tokens are written back from the original. What Penpot cannot represent is printed as
   `note:` lines.
+- `--format webm` (or an `<out>` ending in `.webm`) writes the page's Motion timeline as a VP9
+  video, one frame per frame of the timeline at its frame rate, drawn at `--scale`; with `--node`,
+  only that layer. Every frame shows one area, which holds the layers all through the timeline.
+  A video holds at most 3600 frames, 8192 pixels a side and 2 billion pixels in all.
 - `--strict` (with `fig`, `jam`, `penpot` or `xml`, the formats that report what they can't hold) turns
   those notes into a failure: when the export would leave out or change anything, nothing is
   written or replaced, and the command exits 1 with the reasons on one `error:` line. A folder of

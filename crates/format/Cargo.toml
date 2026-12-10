@@ -39,8 +39,8 @@ craft-raw = { workspace = true }
 # Camera raw development (src/raw.rs) and video fills (src/video.rs); the browser build leaves them out (#2720).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 craft-media = { workspace = true }
-# `vp9-decode`: WebM video fills whose track is VP9.
-craft-video = { workspace = true, features = ["vp9-decode"] }
+# `vp9-decode`: WebM video fills whose track is VP9; `vp9-encode`: the Motion timeline exported as WebM.
+craft-video = { workspace = true, features = ["vp9-decode", "vp9-encode"] }
 craft-color = { workspace = true }
 # `heif`: iPhone and Mac photos (HEIC); `avif-decode`: AVIF images. Desktop only, like the other codecs left out of the browser.
 craft-image-codecs = { workspace = true, features = ["default", "heif", "avif-decode"] }

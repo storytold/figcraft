@@ -196,3 +196,24 @@ fn gray_and_rgb_frames_show_as_well_as_ycbcr_ones() {
     let ycbcr = rgba(&frame(ColorFamily::YCbCr, &[40, 128, 128], 8, false)).unwrap();
     assert!(ycbcr[0].abs_diff(dark) <= 1);
 }
+
+#[test]
+fn a_written_webm_plays_back_its_frames_in_order_at_their_rate() {
+    use crate::video::WebmWriter;
+    // Odd sides: the picture is encoded a pixel larger, its edge repeated.
+    let (w, h) = (33, 17);
+    let mut out = WebmWriter::new(w, h, 10).unwrap();
+    // Opaque dark, light and mid greys, then a transparent frame, which shows over white.
+    for (grey, alpha) in [(40, 255), (200, 255), (120, 255), (0, 0)] {
+        out.push(&[grey, grey, grey, alpha].repeat((w * h) as usize)).unwrap();
+    }
+    assert!(out.push(&[0; 4]).is_err(), "a frame of another size is refused");
+    let bytes = out.finish().unwrap();
+    assert_eq!(crate::video::webm_size(&bytes), Some(Ok((w + 1, h + 1))));
+    let mut p = Player::new(Clip::open(Arc::new(bytes)).unwrap()).unwrap();
+    let (secs, frame) = p.clip().timing();
+    assert!((secs / frame - 4.0).abs() < 1e-6 && (frame - 0.1).abs() < 1e-6, "four frames a tenth of a second apart: {secs} {frame}");
+    let shown: Vec<u8> = [0.0, 0.1, 0.2, 0.3].iter().map(|t| grey(&p.frame_at(*t).unwrap())).collect();
+    assert!(shown[0] < shown[2] && shown[2] < shown[1] && shown[1] < shown[3], "{shown:?}");
+    assert!(WebmWriter::new(0, 4, 10).is_err() && WebmWriter::new(4, 4, 0).is_err());
+}

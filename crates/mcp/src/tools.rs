@@ -370,11 +370,11 @@ fn tools() -> Vec<Value> {
         tool(
             "export",
             "Export",
-            "Export layers (default: the selection, else every top-level layer of the current page) as png, jpg, svg, webp, pdf or xml (an Android Vector Drawable, with `warnings` for what it changed or left out, per `vdCompat`) at `scale`, or the whole file as `fig` (experimental: written from public format knowledge, with `warnings` for what was left out; other apps may not open every file) (PDF: with `bleed`, `cropMarks`, `bleedMarks`, `cmyk` and `outputIntent` for print; options `contentsOnly`, `includeBoundingBox`, and for SVG `svgOutlineText`, `svgIdAttribute`, `svgSimplifyStroke`; for XML `svgIdAttribute` and `vdCompat`; for png, jpg and webp `colorProfile`). With `path` the file is written there (absolute path recommended) and the result says where. Without `path`: png/jpg/webp come back as an image content block, svg as text, xml as text followed by `{format, warnings}`, other formats as base64 `data`.",
+            "Export layers (default: the selection, else every top-level layer of the current page) as png, jpg, svg, webp, pdf or xml (an Android Vector Drawable, with `warnings` for what it changed or left out, per `vdCompat`) at `scale`, or the whole file as `fig` (experimental: written from public format knowledge, with `warnings` for what was left out; other apps may not open every file), or the page's Motion timeline as a `webm` video (of the one layer in `ids`, else of the whole current page; desktop only) (PDF: with `bleed`, `cropMarks`, `bleedMarks`, `cmyk` and `outputIntent` for print; options `contentsOnly`, `includeBoundingBox`, and for SVG `svgOutlineText`, `svgIdAttribute`, `svgSimplifyStroke`; for XML `svgIdAttribute` and `vdCompat`; for png, jpg and webp `colorProfile`). With `path` the file is written there (absolute path recommended) and the result says where. Without `path`: png/jpg/webp come back as an image content block, svg as text, xml as text followed by `{format, warnings}`, other formats as base64 `data`.",
             obj(
                 json!({
                     "ids": ids_schema("Layers to export (several are composited into one image)"),
-                    "format": {"type": "string", "enum": ["png", "jpg", "svg", "webp", "pdf", "xml", "fig"], "description": "Format (default png, or from the path's extension)"},
+                    "format": {"type": "string", "enum": ["png", "jpg", "svg", "webp", "pdf", "xml", "fig", "webm"], "description": "Format (default png, or from the path's extension)"},
                     "scale": num("Pixel scale for raster formats (default 1, max 64)"),
                     "size": string("Instead of `scale`: `2x`, or a width or height in pixels like `512w` / `512h`"),
                     "path": string("Output file path"),
@@ -1262,13 +1262,17 @@ fn select(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, Str
 
 fn export(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, String> {
     let mut params = Map::new();
-    if let Some(ids) = ids_arg(a, "ids")? {
+    let ids = ids_arg(a, "ids")?;
+    let format = s_arg(a, "format")?.map(str::to_ascii_lowercase);
+    if format.as_deref() == Some("webm") {
+        return export_video(b, a, ids);
+    }
+    if let Some(ids) = ids {
         params.insert("ids".into(), json!(ids));
     }
-    let format = s_arg(a, "format")?.map(str::to_ascii_lowercase);
     if let Some(f) = &format {
         if !["png", "jpg", "jpeg", "svg", "webp", "pdf", "xml", "fig"].contains(&f.as_str()) {
-            return Err(format!("unknown format `{f}` (png|jpg|svg|webp|pdf|xml|fig)"));
+            return Err(format!("unknown format `{f}` (png|jpg|svg|webp|pdf|xml|fig|webm)"));
         }
         params.insert("format".into(), json!(f));
     }
@@ -1330,6 +1334,23 @@ fn export(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, Str
             Ok(ToolResult::json(&out))
         }
     }
+}
+
+/// `export` as webm: the page's Motion timeline as a video (`motion.export`), of the one layer in
+/// `ids`, else of the whole current page.
+fn export_video(b: &mut dyn Backend, a: &Map<String, Value>, ids: Option<Vec<u64>>) -> Result<ToolResult, String> {
+    let mut params = json!({"format": "webm"});
+    match ids.as_deref() {
+        None | Some([]) => {}
+        Some([id]) => params["node"] = json!(id),
+        Some(_) => return Err("webm exports one layer's timeline, or the whole page's without `ids`".into()),
+    }
+    for k in ["scale", "path", "contentsOnly", "includeBoundingBox"] {
+        if let Some(v) = a.get(k).filter(|v| !v.is_null()) {
+            params[k] = v.clone();
+        }
+    }
+    exec(b, "motion.export", params).map(|v| ToolResult::json(&v))
 }
 
 fn screenshot(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, String> {

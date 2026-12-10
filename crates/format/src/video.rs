@@ -405,6 +405,93 @@ pub fn poster(bytes: &[u8]) -> Option<Picture> {
     Player::new(Clip::new(Arc::new(bytes.to_vec()), movie, track))?.frame_at(0.0)
 }
 
+/// Why this build writes no video; `None`: it does ([`WebmWriter`]).
+pub fn no_encoder() -> Option<&'static str> {
+    None
+}
+
+/// A WebM being written: VP9 video of frames drawn as RGBA, at a fixed frame rate.
+pub struct WebmWriter {
+    encoder: craft_video::vp9::Vp9Encoder,
+    mux: matroska::MkvWriter<std::io::Cursor<Vec<u8>>>,
+    /// The frames' size as drawn, and as encoded (each side rounded up to even, for 4:2:0 chroma).
+    drawn: (usize, usize),
+    coded: (usize, usize),
+    fps: u32,
+    frames: u64,
+    /// BT.709 from 720 lines, BT.601 below, as [`rgba`] reads an untagged picture back.
+    hd: bool,
+}
+
+impl WebmWriter {
+    /// A video of `width` × `height` frames (at most [`MAX_SIDE`] a side) at `fps` frames a second.
+    pub fn new(width: u32, height: u32, fps: u32) -> Result<WebmWriter, String> {
+        if !fits(width, height) {
+            return Err(format!("a {width} × {height} video is too large; videos up to {MAX_SIDE} pixels a side can be written"));
+        }
+        if fps == 0 {
+            return Err("a video needs a frame rate".into());
+        }
+        let even = |n: u32| n + n % 2;
+        let (w, h) = (even(width), even(height));
+        let encoder = craft_video::vp9::Vp9Encoder::new(craft_video::vp9::EncoderConfig { width: w, height: h, ..Default::default() });
+        let mut spec = matroska::TrackSpec::new(matroska::TrackKind::Video, "V_VP9");
+        spec.video_size = Some((w, h));
+        let opts = matroska::MuxOptions { doc_type: "webm".into(), ..matroska::MuxOptions::default() };
+        let mux = matroska::MkvWriter::new(std::io::Cursor::new(Vec::new()), vec![spec], opts).map_err(|e| e.to_string())?;
+        let size = |w: u32, h: u32| (w as usize, h as usize);
+        Ok(WebmWriter { encoder, mux, drawn: size(width, height), coded: size(w, h), fps, frames: 0, hd: h >= 720 })
+    }
+
+    /// The next frame: `width` × `height` premultiplied RGBA rows, as the renderer draws them;
+    /// what isn't opaque shows over white.
+    pub fn push(&mut self, rgba: &[u8]) -> Result<(), String> {
+        let ((dw, dh), (w, h)) = (self.drawn, self.coded);
+        if rgba.len() != dw * dh * 4 {
+            return Err(format!("a frame of {} bytes isn't a {dw} × {dh} picture", rgba.len()));
+        }
+        // Luma and chroma weights of red and blue; green takes the rest.
+        let (kr, kb) = if self.hd { (0.2126, 0.0722) } else { (0.299, 0.114) };
+        // Over white, in 0..=1; the odd last row and column repeat to fill the coded size.
+        let px = |x: usize, y: usize| {
+            let i = (y.min(dh - 1) * dw + x.min(dw - 1)) * 4;
+            let under = 255.0 - f64::from(rgba[i + 3]);
+            [0, 1, 2].map(|c| ((f64::from(rgba[i + c]) + under) / 255.0).min(1.0))
+        };
+        // Studio range: luma 16–235, chroma 16–240 around 128.
+        let to8 = |v: f64| v.round().clamp(0.0, 255.0) as u8;
+        let mut luma = vec![0u8; w * h];
+        let (mut cb, mut cr) = (vec![0u8; w * h / 4], vec![0u8; w * h / 4]);
+        for y in (0..h).step_by(2) {
+            for x in (0..w).step_by(2) {
+                let (mut sb, mut sr) = (0.0, 0.0);
+                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                    let [r, g, b] = px(x + dx, y + dy);
+                    let l = kr * r + (1.0 - kr - kb) * g + kb * b;
+                    luma[(y + dy) * w + x + dx] = to8(16.0 + 219.0 * l);
+                    sb += (b - l) / (2.0 * (1.0 - kb));
+                    sr += (r - l) / (2.0 * (1.0 - kr));
+                }
+                let c = y / 2 * (w / 2) + x / 2;
+                cb[c] = to8(128.0 + 224.0 * sb / 4.0);
+                cr[c] = to8(128.0 + 224.0 * sr / 4.0);
+            }
+        }
+        let data = self.encoder.encode_yuv420(&luma, &cb, &cr);
+        // A profile 0 frame header: frame marker, profile, show_existing_frame, then frame_type (0: key).
+        let key = data.first().is_some_and(|b| b & 0b0000_1100 == 0);
+        let nanos = (self.frames as f64 * 1e9 / f64::from(self.fps)).round();
+        self.mux.write_frame(0, nanos as _, key, &data, None).map_err(|e| e.to_string())?;
+        self.frames += 1;
+        Ok(())
+    }
+
+    /// The finished file.
+    pub fn finish(self) -> Result<Vec<u8>, String> {
+        Ok(self.mux.finish().map_err(|e| e.to_string())?.into_inner())
+    }
+}
+
 /// An MP4 of one grey 32 × 32 frame per `lumas` entry at 10 frames a second, for tests: B-frames
 /// included, so frames leave the decoder in another order than they enter it.
 #[cfg(any(test, feature = "test-support"))]

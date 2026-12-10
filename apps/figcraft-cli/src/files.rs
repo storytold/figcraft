@@ -327,7 +327,7 @@ pub fn export(file: &str, out: &str, t: &Target, io: &mut Io) -> CliResult<i32> 
     let layout = t.layout.as_deref().filter(|l| *l != "flat");
     // A layout writes a folder: an image, `.fig`, `.jam` or `.penpot` file name would write something else.
     if let Some(layout) = layout
-        && (image_format(&ext(out)).is_some() || matches!(ext(out).as_str(), "fig" | "jam" | "penpot"))
+        && (image_format(&ext(out)).is_some() || matches!(ext(out).as_str(), "fig" | "jam" | "penpot" | "webm"))
     {
         return Err(CliError::Usage(format!("--layout {layout} writes a folder: give --out a folder, not {out}")));
     }
@@ -351,12 +351,22 @@ pub fn export(file: &str, out: &str, t: &Target, io: &mut Io) -> CliResult<i32> 
     }
     let page = page_named(&doc, t.page.as_deref())?;
     let (scale, node, print) = (t.scale, t.node.as_deref(), &t.print);
+    let target = node.map(|q| find_node(&doc, page, q)).transpose()?;
+    // `.webm`: the page's Motion timeline (or the layer's part in it) as a video.
+    if t.format.as_deref().map_or(ext(out) == "webm", |f| f.eq_ignore_ascii_case("webm")) {
+        let mut p = json!({"format": "webm", "page": page, "scale": scale, "path": out});
+        if let Some(id) = target {
+            p["node"] = json!(id);
+        }
+        Session::with_document(doc).execute("motion.export", &p).map_err(|e| CliError::Failed(e.to_string()))?;
+        outln!(io, "{out}");
+        return Ok(0);
+    }
     let fmt = match t.format.as_deref() {
         Some(f) => image_format(&f.to_ascii_lowercase())
-            .ok_or_else(|| CliError::Usage(format!("unknown --format `{f}` (png|jpg|svg|webp|pdf|xml|fig|jam|penpot)")))?,
+            .ok_or_else(|| CliError::Usage(format!("unknown --format `{f}` (png|jpg|svg|webp|pdf|xml|fig|jam|penpot|webm)")))?,
         None => image_format(&ext(out)).unwrap_or(ExportFormat::Png),
     };
-    let target = node.map(|q| find_node(&doc, page, q)).transpose()?;
     let single = image_format(&ext(out)).is_some();
     if let Some(layout) = layout {
         let ids = folder_ids(&doc, page, target);

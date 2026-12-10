@@ -71,6 +71,32 @@ pub fn poster(_bytes: &[u8]) -> Option<Picture> {
     None
 }
 
+/// Why no video is written in the browser: it has no video encoder.
+pub const NO_ENCODER: &str = "video export requires the desktop app; the browser version has no video encoder";
+
+/// Why this build writes no video: [`NO_ENCODER`].
+pub fn no_encoder() -> Option<&'static str> {
+    Some(NO_ENCODER)
+}
+
+/// A WebM being written; never made in the browser.
+pub struct WebmWriter(());
+
+impl WebmWriter {
+    /// Refused: see [`NO_ENCODER`].
+    pub fn new(_width: u32, _height: u32, _fps: u32) -> Result<WebmWriter, String> {
+        Err(NO_ENCODER.into())
+    }
+
+    pub fn push(&mut self, _rgba: &[u8]) -> Result<(), String> {
+        Err(NO_ENCODER.into())
+    }
+
+    pub fn finish(self) -> Result<Vec<u8>, String> {
+        Err(NO_ENCODER.into())
+    }
+}
+
 #[cfg(test)]
 impl Clip {
     fn for_tests() -> Clip {
@@ -82,6 +108,13 @@ impl Clip {
 impl Player {
     fn for_tests() -> Player {
         Player { clip: Clip::for_tests() }
+    }
+}
+
+#[cfg(test)]
+impl WebmWriter {
+    fn for_tests() -> WebmWriter {
+        WebmWriter(())
     }
 }
 
@@ -103,6 +136,10 @@ mod tests {
         assert!(Clip::open(Arc::new(MP4.to_vec())).is_none());
         assert!(size(MP4).is_none());
         assert!(poster(MP4).is_none());
+        assert_eq!(super::no_encoder(), Some(super::NO_ENCODER));
+        assert_eq!(super::WebmWriter::new(16, 16, 30).err().as_deref(), Some(super::NO_ENCODER), "no video is written");
+        let mut writer = super::WebmWriter::for_tests();
+        assert!(writer.push(&[0; 4]).is_err() && writer.finish().is_err());
         assert!(Player::new(Clip::for_tests()).is_none());
         let clip = Clip::for_tests();
         assert_eq!(clip.timing(), (0.0, f64::INFINITY));
