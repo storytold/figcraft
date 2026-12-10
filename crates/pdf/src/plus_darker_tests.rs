@@ -469,6 +469,13 @@ fn plus_darker_reaches_into_the_print_bleed() {
     let back = bleed(&d, f);
     let (masked, past) = (at(&back, 200.0, 80.0), at(&back, 245.0, 80.0));
     assert!(close(masked, inside) && close(past, inside), "reversed runs: {masked:?} {past:?} (want {inside:?})");
+    // A mask with nothing over it, drawn last child, so first: it masks nothing, the pane included.
+    let lone = d.create(f, NodeKind::Rectangle, "Lone mask", 0.0, 140.0, 20.0, 20.0).unwrap();
+    solid(&mut d, lone, "000000");
+    d.get_mut(lone).unwrap().is_mask = true;
+    let back = bleed(&d, f);
+    let (lonely, past) = (at(&back, 200.0, 80.0), at(&back, 245.0, 80.0));
+    assert!(close(lonely, inside) && close(past, inside), "lone mask: {lonely:?} {past:?} (want {inside:?})");
     // A plus-darker frame fills its bleed too.
     let (mut d, f, ..) = scene(false);
     d.get_mut(f).unwrap().blend = BlendMode::PlusDarker;

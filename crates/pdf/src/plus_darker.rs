@@ -421,8 +421,8 @@ fn with_bleed(doc: &Document, root: NodeId, b: f64) -> Option<Document> {
     let mut d = doc.clone();
     // Its children go into a pass-through group, in the order they are drawn, so their order
     // (reversed in some auto layouts) and their masks stay among themselves. A reversed layout
-    // reverses whole mask runs (a mask stays under what it masks): each run with a mask goes
-    // into a pass-through group of its own, so it masks only its own layers, as before.
+    // reverses whole mask runs (a mask stays under what it masks): each run with a mask (a
+    // mask alone too) goes into a pass-through group of its own, so it masks only its own layers.
     let runs = doc.paint_runs(n);
     if !runs.is_empty() {
         let pass = |d: &mut Document, parent: NodeId| -> Option<NodeId> {
@@ -433,7 +433,9 @@ fn with_bleed(doc: &Document, root: NodeId, b: f64) -> Option<Document> {
         let g = pass(&mut d, root)?;
         for run in runs {
             let ids = n.children.get(run).unwrap_or(&[]);
-            let into = if ids.len() > 1 { pass(&mut d, g)? } else { g };
+            // A mask by itself too: in a new order it would mask what follows it.
+            let masks = ids.iter().any(|c| doc.node(*c).is_some_and(|c| c.is_mask));
+            let into = if masks { pass(&mut d, g)? } else { g };
             for c in ids {
                 d.reparent(*c, into, None).ok()?;
             }
