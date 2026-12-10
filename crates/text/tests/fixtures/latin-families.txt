@@ -1,4 +1,4 @@
-# Synthetic paths; family/style inventory from craft-fonts 76ba5a0496503c0e2841abd626295038cbe07cde.
+# Synthetic paths; family/style inventory from craft-fonts c54329d9e0d75cb5a668014573986905b76bb6e7.
 Inter | Regular | fonts/face.ttf | Latn
 Inter | Italic | fonts/face.ttf | Latn
 Inter | SemiBold | fonts/face.ttf | Latn
@@ -50,3 +50,8 @@ Poppins | Bold | fonts/face.ttf | Latn
 Poppins | Italic | fonts/face.ttf | Latn
 Nunito Sans | Variable | fonts/face.ttf | Latn
 Nunito Sans | Italic Variable | fonts/face.ttf | Latn
+Noto Sans | Condensed SemiBold | fonts/face.ttf | Latn
+Figtree | Regular | fonts/face.ttf | Latn
+Figtree | Italic | fonts/face.ttf | Latn
+Figtree | SemiBold | fonts/face.ttf | Latn
+Figtree | Bold | fonts/face.ttf | Latn

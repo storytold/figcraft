@@ -28,7 +28,7 @@ jobs:
       tooling-revision: main
       app-name: figcraft
       manual-actors: '["bflatastic","dylanmtaylor","echelon","FredApps","skylartaylor"]'
-      craft-fonts-ref: 37827adc41fd165f9a9234ac40f94dbad353aa69
+      craft-fonts-ref: c54329d9e0d75cb5a668014573986905b76bb6e7
       # One producer run builds every listed platform for one all-or-nothing release. The pin is the
       # craft-common-actions main commit that merged the exact-analysis admission (#371, after #370,
       # #369 and #364).
