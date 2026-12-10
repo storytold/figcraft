@@ -2471,7 +2471,9 @@ and `team.join` says where):
 `team.list` gives it), and the files of a team open with the key without it ever being shown.
 Every command that asks the server opens a member connection of its own; a server that can't be
 reached, or that no longer knows the key (the member was taken out), says so in the error or in
-`team.files`' `state` and `reason`.
+`team.files`' `state` and `reason`. Over plain `ws://` the desktop app opens a member connection
+(and redeems an invitation, whose answer is a key) only to a server on this computer or the local
+network, by the address it connected to: a server on the internet needs `wss://`.
 
 - `team.join {link, name?}` joins the team an invitation link names
   (`figcraft://team?server=…&invite=<code>`, with `&cert=…` for a server with a certificate of its
@@ -2527,13 +2529,16 @@ reached, or that no longer knows the key (the member was taken out), says so in 
   `{team, id, name, created, files}`, `team.renameProject {team, id, name}`, `team.moveFile {team,
   file, project}` (`project` an id, or null for none; it must be given) and, for the team's admins,
   `team.removeProject {team, id}` → `{removed, files}` (its files stay in the team, in no
-  project). A server older than projects answers them with an error that says so.
+  project; `files` counts those the last listing here had in it). A project the last listing
+  doesn't have is asked for before it is refused. A server older than projects answers them with
+  an error that says so.
 - `team.setPrivate {team, file, private, member?}` → `{team, file, private, privateTo,
   privateToName, mine, listed}`: `private: true` makes a file you put in the team private to you
   (edit access; the server refuses a file someone else put there; a team admin may make any file
   private, and name another `member`): only that member sees and opens it (not even an admin is
-  shown someone else's), and the server disconnects the others in it (an open copy closes with
-  the server's reason, for good). `private: false` shares it with the whole team again: your own
+  shown someone else's), and the server disconnects the others in it: their session ends with the
+  server's reason, for good, and their tab stays open as a copy of their own (it no longer syncs).
+  `private: false` shares it with the whole team again: your own
   private file at any access, or any file for an admin. `listed` is false once the file is
   private to someone else: it leaves your list. An open file private to someone tells its team
   libraries nothing about how it uses them (usage, insertions and detachments go with the file's
@@ -2571,7 +2576,7 @@ reached, or that no longer knows the key (the member was taken out), says so in 
   its server, then forgets the team and its key here (out of the keychain too; `keyRemains` says why
   it couldn't be, or is null); a key the server no longer knows is forgotten as well, and
   `forget: true` drops a team whose server can't be reached (`onServer: true`: it couldn't be
-  told).
+  told). The team's files open here stop syncing with its key; their copies stay open.
 
 ### Plugins
 
