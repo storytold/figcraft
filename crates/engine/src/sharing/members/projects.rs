@@ -175,15 +175,11 @@ fn new(s: &mut Session, p: &Value) -> Result<Value> {
         Some(b) => b.as_bool().ok_or_else(|| bad(CMD, "`board` must be true (a new board) or false (a new design file)"))?,
     };
     let project = project_param(s, CMD, &t, p)?;
-    let private = match get(p, "private") {
-        None | Some(Value::Null) => false,
-        Some(b) => b.as_bool().ok_or_else(|| bad(CMD, "`private` must be true (only you see it) or false (the whole team's)"))?,
-    };
     let before = s.active;
     s.execute(if board { "file.newBoard" } else { "file.new" }, &json!({}))?;
     let (document, uid) = (s.active, s.ds()?.uid);
     let name = s.doc()?.name.clone();
-    let id = match start_member_publish(s, CMD, &t.server, &t.key, None, project.clone(), private) {
+    let id = match start_member_publish(s, CMD, &t.server, &t.key, None, project.clone()) {
         Ok(id) => id,
         // Nothing was put in the team: the new tab goes again.
         Err(e) => {
@@ -206,7 +202,6 @@ fn new(s: &mut Session, p: &Value) -> Result<Value> {
         "board": board,
         "project": project,
         "projectName": project_name,
-        "private": private,
     }))
 }
 
@@ -215,7 +210,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         spec!(
             "team.new",
             "New file in team",
-            "{team, board? (true: a new board; default false: a new design file), project? (the id of the team's project it goes in, from `team.projects`; omitted or null: in no project), private? (true: private to you as soon as it is on the server, as `team.setPrivate` makes it; default false)} → {session, status: \"connecting\", document (the new tab, now in front), alreadyOpen: false, file (null until it is on the server: `collab.peers` then gives its link), team, name (\"Untitled\" or \"Untitled board\"), board, project, projectName, private}: a new empty file, opened at once and put in the team (on its list for every member, in the project; a private one for you only) without asking anything first; rename it with `file.rename` and `team.renameFile`. Needs edit access in the team",
+            "{team, board? (true: a new board; default false: a new design file), project? (the id of the team's project it goes in, from `team.projects`; omitted or null: in no project)} → {session, status: \"connecting\", document (the new tab, now in front), alreadyOpen: false, file (null until it is on the server: `collab.peers` then gives its link), team, name (\"Untitled\" or \"Untitled board\"), board, project, projectName}: a new empty file, opened at once and put in the team (on its list for every member, in the project) without asking anything first; rename it with `file.rename` and `team.renameFile`. Needs edit access in the team",
             false,
             new
         ),

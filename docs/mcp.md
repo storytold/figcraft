@@ -2532,31 +2532,27 @@ network, by the address it connected to: a server on the internet needs `wss://`
   member of, as last heard (no network). `removed`: the server said your key isn't a member's (and
   the keychain no longer holds it).
 - `team.files {team}` → `{team, name, access, admin, web, state: listed | offline, reason, removed,
-  files: [{file, name, project, projectName, title, updated, people, access, privateTo,
-  privateToName, mine, archived, link, webLink}], projects: [{id, name, created, files,
-  archived}]}`: the team's files, most recently changed first, each with the id and name of the
-  project it is in (null: in no project), and the team's projects by name (`files` counts those
-  in its row, `archived` its archived ones). `privateTo` is the id of the member a private file is
-  private to (null: the whole team's), with their name when known; `mine` says it is private to
-  you. The server lists no one else's private files. `archived` files are listed too: they are
+  files: [{file, name, project, projectName, title, updated, people, access, archived, link,
+  webLink}], projects: [{id, name, created, files, archived}]}`: the team's files, most recently
+  changed first, each with the id and name of the project it is in (null: in no project), and the
+  team's projects by name (`files` counts those in its row, `archived` its archived ones).
+  `archived` files are listed too: they are
   kept and still open, but the window keeps them out of the project rows, under the team's
   Archive. `link` is the file's team link (`figcraft://join?…&team=1`, no secret: every member
   opens it with their own key) and `webLink` the same in the server's browser build. A server
   older than projects can't read the request: the session then lists the team as before (once a
   run, it remembers), with `projects: null`, `project` null and `projectName` the part of the
-  file's name before " · " (`title` the rest); it keeps no private or archived files.
+  file's name before " · " (`title` the rest); it keeps no archived files.
 - `team.open {team, file}` → `{session, status: "connecting", document, alreadyOpen, file, team}`:
   joins the file with the member's key (poll `collab.peers` until `"live"`; its `link` is the team
   link). `collab.join {link}` with a team link of a server this session is a member of does the
   same.
-- `team.new {team, board?, project?, private?}` → `{session, status: "connecting", document,
-  alreadyOpen: false, file, team, name, board, project, projectName, private}`: a new empty design
+- `team.new {team, board?, project?}` → `{session, status: "connecting", document,
+  alreadyOpen: false, file, team, name, board, project, projectName}`: a new empty design
   file (`board: true`: a board) named "Untitled" ("Untitled board"), opened in front at once and
   put in the team, in the project `project` (an id from `team.projects`; omitted or null: in no
   project). Nothing to fill in first; `file` is null until the file is on the server (then
-  `collab.peers` gives its link). With `private: true` the session makes the file private to you
-  (`team.setPrivate`) as soon as the server has it; if that fails, it says so and the file stays
-  the team's. Needs edit access.
+  `collab.peers` gives its link). Needs edit access.
 - `team.publish {team, name?, board?, project?}` puts the open file in the team (`board: true` /
   `false`: a new empty board / design file first, named `name`), in `project` (or in none):
   uploaded on a member connection, on the team list for every member at once, and this tab syncs
@@ -2575,22 +2571,9 @@ network, by the address it connected to: a server on the internet needs `wss://`
   project; `files` counts those the last listing here had in it). A project the last listing
   doesn't have is asked for before it is refused. A server older than projects answers them with
   an error that says so.
-- `team.setPrivate {team, file, private, member?}` → `{team, file, private, privateTo,
-  privateToName, mine, listed}`: `private: true` makes a file you put in the team private to you
-  (edit access; the server refuses a file someone else put there; a team admin may make any file
-  private, and name another `member`): only that member sees and opens it (not even an admin is
-  shown someone else's), and the server disconnects the others in it: their session ends with the
-  server's reason, for good, and their tab stays open as a copy of their own (it no longer syncs).
-  `private: false` shares it with the whole team again: your own
-  private file at any access, or any file for an admin. `listed` is false once the file is
-  private to someone else: it leaves your list. An open file private to someone tells its team
-  libraries nothing about how it uses them (usage, insertions and detachments go with the file's
-  name, which everyone who reads a library's usage sees); a team file tells them only once the
-  team's list (`team.files`) has shown it as the whole team's in this run.
-  `team.setArchived {team, file, archived}` → `{team, file, archived}` archives a file (it leaves
-  the project rows but is kept and still opens) or restores it; edit access, and a private file's
-  member alone. A server older than private and archived files answers both with an error that
-  says so.
+- `team.setArchived {team, file, archived}` → `{team, file, archived}` archives a file (it leaves
+  the project rows but is kept and still opens) or restores it; edit access. A server older than
+  archived files answers with an error that says so.
 - `team.members {team}` → `{team, me, admin, members: [{id, name, role, access, admin, joined,
   online, me}], max}`. `role` is `admin` (edits too, invites people and changes members), `edit`,
   `comment` or `view`; one member on several devices is listed once.

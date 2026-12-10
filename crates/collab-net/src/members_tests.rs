@@ -194,8 +194,7 @@ fn a_member_puts_a_file_in_the_team_then_joins_it_with_their_key() {
 }
 
 /// A member taken out of the team, or one who left, stops trying to get back into a file they were
-/// in, as does one whose file became private to someone else; one whose access changed joins again
-/// (and gets the new access).
+/// in; one whose access changed joins again (and gets the new access).
 #[test]
 fn a_removed_member_stops_and_a_changed_one_joins_again() {
     use crate::join::{GuestConfig, Next, Outcome, after};
@@ -207,7 +206,6 @@ fn a_removed_member_stops_and_a_changed_one_joins_again() {
         "that key isn't a team member's (you may have been removed from the team)",
         "this file isn't on the team list now (it may have been removed, or its sharing stopped)",
         "This file left the team list, so your key no longer opens it. Your copy stays open",
-        "this file was made private",
     ] {
         let next = after(Outcome::Refused(why.into()), &cfg, true, &mut 0, &inbox);
         assert!(matches!(next, Next::Stop(Some(_))), "{why}: tried again");

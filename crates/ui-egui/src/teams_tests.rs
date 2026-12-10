@@ -15,10 +15,8 @@
 //! anyone but the last admin leaves; the Join a team dialog, opened from a browser invitation,
 //! joins and shows the team, asks no name for a device link, and closed while it joins still keeps
 //! the team; renaming an open team file names it as the server does; and the Share popover of a
-//! team file copies its link, never the key, and says whom it is for only when the team's list
-//! does. A private file's card has a lock and its menu shares it again (another's makes it
-//! private); Archive takes a file out of the rows into the team's Archive, whose Restore brings it
-//! back.
+//! team file copies its link, never the key. Archive takes a file out of the rows into the team's
+//! Archive, whose Restore brings it back; someone who only views archives nothing.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -52,8 +50,7 @@ struct Script {
     /// Studio's projects and the project of each of its files in one (Lab keeps none).
     projects: Vec<ProjectInfo>,
     placed: BTreeMap<String, String>,
-    /// Studio's private files (whom each is private to) and archived files.
-    private: BTreeMap<String, String>,
+    /// Studio's archived files.
     archived: BTreeSet<String>,
     /// Files put in the team.
     published: Vec<PublishOptions>,
@@ -117,29 +114,15 @@ impl Script {
     fn answer(&mut self, server: &str, req: Admin) -> AdminReply {
         match req {
             Admin::Team => AdminReply::Team { web: team_of(server).web, files: self.files_of(server) },
-            // Someone else's private files are never listed (you are m1).
             Admin::TeamProjects => AdminReply::TeamProjects {
                 web: team_of(server).web,
                 files: self
                     .files_of(server)
                     .into_iter()
-                    .filter(|f| self.private.get(&f.file.id).is_none_or(|m| m == "m1"))
-                    .map(|f| ProjectFile {
-                        private_to: self.private.get(&f.file.id).cloned(),
-                        archived: self.archived.contains(&f.file.id),
-                        project: self.placed.get(&f.file.id).cloned(),
-                        team: f,
-                    })
+                    .map(|f| ProjectFile { archived: self.archived.contains(&f.file.id), project: self.placed.get(&f.file.id).cloned(), team: f })
                     .collect(),
                 projects: self.projects.clone(),
             },
-            Admin::SetPrivate { file, member } => {
-                match member {
-                    Some(m) => self.private.insert(file, m),
-                    None => self.private.remove(&file),
-                };
-                AdminReply::Done
-            }
             Admin::SetArchived { file, archived } => {
                 if archived {
                     self.archived.insert(file);
@@ -816,16 +799,6 @@ fn share_popover(h: &mut Harness, script: &Shared, file: &str) -> Vec<Shape> {
     click(h, &shapes, "Share")
 }
 
-/// A team file the team's list doesn't have (not listed yet in this run): the Share popover can't
-/// say whom it is for, and says nothing of the whole team.
-#[test]
-fn the_share_popover_of_a_team_file_not_listed_says_nothing_of_whom_it_is_for() {
-    let (mut h, script) = harness(&[(STUDIO, KEY)]);
-    let shapes = share_popover(&mut h, &script, "f9");
-    assert!(has_text(&shapes, "A file of your team: whoever may open it opens the link with their own access."), "{:?}", names(&shapes));
-    assert!(!has_text(&shapes, "A file of your team: everyone in it opens the link with their own access."));
-}
-
 #[test]
 fn the_share_popover_of_a_team_file_copies_its_link_never_the_key() {
     let (mut h, script) = harness(&[(STUDIO, KEY)]);
@@ -1081,69 +1054,13 @@ fn a_server_older_than_projects_groups_by_name_and_offers_no_project_actions() {
     assert!(asked(&script, |r| matches!(r, Admin::CreateProject { .. } | Admin::MoveFile { .. })).is_empty());
 }
 
-/// Studio's page, its project Archive renamed Drafts (the team's Archive is another thing), after
-/// `prepare` changed what its server keeps.
-fn studio_page(prepare: impl FnOnce(&mut Script)) -> (Harness, Shared, Vec<Shape>) {
+/// Studio's page, its project Archive renamed Drafts (the team's Archive is another thing).
+fn studio_page() -> (Harness, Shared, Vec<Shape>) {
     let (mut h, script) = harness(&[(STUDIO, KEY)]);
-    let mut sc = script.lock().unwrap();
-    sc.projects[0].name = "Drafts".into();
-    prepare(&mut sc);
-    drop(sc);
+    script.lock().unwrap().projects[0].name = "Drafts".into();
     let shapes = h.frames(1);
     let shapes = click(&mut h, &shapes, "Studio");
     (h, script, shapes)
-}
-
-/// The card of the file titled `title` (a screen reader's name for it starts with the title).
-fn card_node(h: &mut Harness, title: &str) -> Node {
-    let start = format!("{title}, ");
-    a11y_tree(h).into_iter().find(|n| n.label().is_some_and(|l| l.starts_with(&start))).unwrap_or_else(|| panic!("no card {title:?}"))
-}
-
-/// How often Studio was asked to make `file` private to `member` (`None`: the team's again).
-fn set_private(script: &Shared, file: &str, member: Option<&str>) -> usize {
-    script
-        .lock()
-        .unwrap()
-        .asked
-        .iter()
-        .filter(|(_, r)| matches!(r, Some(Admin::SetPrivate { file: f, member: m }) if f == file && m.as_deref() == member))
-        .count()
-}
-
-#[test]
-fn a_private_files_card_has_a_lock_and_its_menu_shares_it_and_makes_others_private() {
-    // Notes is private to you; Grace's private Plans never reach the app.
-    let (mut h, script, shapes) = studio_page(|sc| {
-        sc.private.insert("f3".into(), "m1".into());
-        sc.files[0].1.push(file("f4", "Plans", 40));
-        sc.private.insert("f4".into(), "m2".into());
-    });
-    assert!(has_text(&shapes, "Notes") && !has_text(&shapes, "Plans"), "{:?}", names(&shapes));
-    assert_eq!(card_node(&mut h, "Notes").description(), Some("Only you see this file"), "a lock that says so");
-    assert_eq!(card_node(&mut h, "Trail map").description(), None);
-    // Its menu shares it with the team again.
-    let shapes = h.frames(1);
-    let shapes = secondary_click(&mut h, text_center(&shapes, "Notes"));
-    assert!(has_text(&shapes, "Share with the team") && !has_text(&shapes, "Make private") && has_text(&shapes, "Archive"), "{:?}", names(&shapes));
-    click(&mut h, &shapes, "Share with the team");
-    assert_eq!(set_private(&script, "f3", None), 1);
-    assert_eq!(toast(&h), "Shared Notes with the team");
-    assert_eq!(card_node(&mut h, "Notes").description(), None, "the lock goes");
-    // Another file's menu makes it private to you.
-    let shapes = h.frames(1);
-    let shapes = secondary_click(&mut h, text_center(&shapes, "Trail map"));
-    click(&mut h, &shapes, "Make private");
-    assert_eq!(set_private(&script, "f1", Some("m1")), 1);
-    assert_eq!(toast(&h), "Only you see Trail map now");
-    assert_eq!(card_node(&mut h, "Trail map").description(), Some("Only you see this file"));
-    // Someone who only views makes nothing private and archives nothing.
-    let team = &mut h.app.session.prefs.teams[0];
-    (team.access, team.admin) = (Access::View, false);
-    let shapes = h.frames(2);
-    let shapes = secondary_click(&mut h, text_center(&shapes, "Lodges"));
-    assert!(has_text(&shapes, "Copy link") && !has_text(&shapes, "Make private") && !has_text(&shapes, "Archive"), "{:?}", names(&shapes));
-    no_key(&h);
 }
 
 /// What Studio was asked to archive (`true`) or restore, file by file.
@@ -1162,7 +1079,7 @@ fn archived(script: &Shared) -> Vec<(String, bool)> {
 
 #[test]
 fn archiving_moves_a_file_from_the_rows_into_the_archive_whose_restore_brings_it_back() {
-    let (mut h, script, shapes) = studio_page(|_| {});
+    let (mut h, script, shapes) = studio_page();
     assert!(!has_text(&shapes, "Archive"), "no Archive while nothing is archived: {:?}", names(&shapes));
     let shapes = secondary_click(&mut h, text_center(&shapes, "Lodges"));
     click(&mut h, &shapes, "Archive");
@@ -1195,5 +1112,11 @@ fn archiving_moves_a_file_from_the_rows_into_the_archive_whose_restore_brings_it
     );
     let shapes = click(&mut h, &shapes, "← All projects");
     assert!(has_text(&shapes, "Lodges") && !has_text(&shapes, "Archive"), "{:?}", names(&shapes));
+    // Someone who only views archives nothing.
+    let team = &mut h.app.session.prefs.teams[0];
+    (team.access, team.admin) = (Access::View, false);
+    let shapes = h.frames(2);
+    let shapes = secondary_click(&mut h, text_center(&shapes, "Lodges"));
+    assert!(has_text(&shapes, "Copy link") && !has_text(&shapes, "Archive"), "{:?}", names(&shapes));
     no_key(&h);
 }

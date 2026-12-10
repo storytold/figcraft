@@ -105,9 +105,6 @@ pub struct MemberFile {
     pub file: String,
     /// The file's team link (`figcraft://join?…&team=1`; empty without a file).
     link: String,
-    /// A file being put in the team that is made private to the member as soon as it is there
-    /// (`team.new {private}`); cleared once asked.
-    pub(crate) private: bool,
     /// The member it was opened as (their id in the team): what the server says about this
     /// session is about that membership, not one a device link put in its place since.
     pub(crate) member: String,
@@ -418,11 +415,8 @@ pub struct Lives {
     /// (`collab.recoverFile`).
     pub(crate) recovering: Vec<crate::online::Recovering>,
     /// Team library fetches a server's notice asked for that waited for an earlier check to finish
-    /// (sent from [`Session::live_poll`]), with the document (its uid) each is for.
-    pub(crate) library_notices: Vec<(u64, String, LibraryReq)>,
-    /// The team files whose session ended while their document stays open here as a copy, by the
-    /// document's uid (this run only): a private one still tells its team libraries nothing.
-    pub(crate) team_copies: BTreeMap<u64, MemberFile>,
+    /// (sent from [`Session::live_poll`]).
+    pub(crate) library_notices: Vec<(String, LibraryReq)>,
 }
 
 impl Lives {
@@ -529,15 +523,10 @@ impl Lives {
         self.sessions.insert(live.id, live);
     }
 
-    /// End session `id` (stop hosting or leave) and forget it. A team file's document that stays
-    /// open is remembered as the team's copy ([`team_copies`](Self::team_copies)).
+    /// End session `id` (stop hosting or leave) and forget it.
     pub(crate) fn end(&mut self, id: SessionId) -> Option<Live> {
         self.leave(id);
-        let live = self.sessions.remove(&id);
-        if let Some((uid, member)) = live.as_ref().and_then(|l| Some((l.doc_uid?, l.member.clone()?))) {
-            self.team_copies.insert(uid, member);
-        }
-        live
+        self.sessions.remove(&id)
     }
 
     /// Tell the link session `id` is over.

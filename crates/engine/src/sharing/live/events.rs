@@ -193,13 +193,10 @@ impl Session {
         match e {
             Event::Status(Status::Failed { reason }) => {
                 // A team's file closed on a member taken out of the team: the team says so too.
-                // One made private to someone else is no longer on the team's list here.
-                if let Some(m) = live.member.clone() {
-                    if crate::members::removed_by(&reason) {
-                        self.team_removed(&m.server, &m.member);
-                    } else if reason.contains(crate::members::MADE_PRIVATE) && !m.file.is_empty() {
-                        self.team_file_gone(&m.server, &m.file);
-                    }
+                if let Some(m) = live.member.clone()
+                    && crate::members::removed_by(&reason)
+                {
+                    self.team_removed(&m.server, &m.member);
                 }
                 self.live_fail(id, reason);
             }
@@ -264,15 +261,10 @@ impl Session {
                     self.message = Some(format!("Published {} to the server", p.name));
                 }
                 // A file put in a team is the team's: no owner token of yours, and its team link.
-                // One to be private is made so now that it has an id.
-                let mut private = None;
                 if let Some(m) = live.member.as_mut() {
                     p.owner = None;
                     m.set_file(&p.file);
                     self.message = Some(format!("Put {} in the team", p.name));
-                    if std::mem::take(&mut m.private) {
-                        private = Some(m.clone());
-                    }
                 }
                 let server = live.server.clone();
                 live.published = Some(p.clone());
@@ -280,9 +272,6 @@ impl Session {
                 live.confirmed_at = Some(crate::cmd::comment::now_secs());
                 live.unconfirmed_since = None;
                 self.online_published(&server, &p);
-                if let Some(m) = private {
-                    self.make_private(&m.server, &m.file);
-                }
             }
             Event::Shared(Ok(links)) => {
                 let links = clean_shared(links);
