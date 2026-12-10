@@ -301,32 +301,52 @@ fn a_request_carries_the_design_language_documents_and_again_once_one_changed() 
     assert!(crate::chat::design_system(&mut app, usize::MAX).is_some(), "again after an edit in the part left out");
 }
 
+/// A full design system and long documents, in a fresh conversation.
+fn populated() -> Option<crate::FigApp> {
+    let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+    app.session.execute("variable.createCollection", &json!({"name": "Theme"})).ok()?;
+    for i in 0..300 {
+        app.session.execute("style.create", &json!({"type": "paint", "name": format!("Brand colour {i:03}"), "value": "#3366ff"})).ok()?;
+        let v = json!({"collection": "Theme", "name": format!("colour/brand/{i:03}"), "type": "color", "value": "#3366ff"});
+        app.session.execute("variable.create", &v).ok()?;
+    }
+    for _ in 0..4 {
+        node(&mut app.session, json!({"type": "document", "markdown": "Use the Button component for every action. ".repeat(1_000)}))?;
+    }
+    Some(app)
+}
+
 #[test]
 fn the_documents_take_only_the_room_the_rest_of_a_request_leaves() {
-    // A full design system and long documents, in a fresh conversation each time.
-    let populated = || {
-        let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
-        app.session.execute("variable.createCollection", &json!({"name": "Theme"})).expect("collection");
-        for i in 0..300 {
-            app.session
-                .execute("style.create", &json!({"type": "paint", "name": format!("Brand colour {i:03}"), "value": "#3366ff"}))
-                .expect("style");
-            let v = json!({"collection": "Theme", "name": format!("colour/brand/{i:03}"), "type": "color", "value": "#3366ff"});
-            app.session.execute("variable.create", &v).expect("variable");
-        }
-        for _ in 0..4 {
-            node(&mut app.session, json!({"type": "document", "markdown": "Use the Button component for every action. ".repeat(1_000)}))
-                .expect("created");
-        }
-        app
-    };
-    let alone = crate::chat::request_context(&mut populated(), &[], 10).expect("told");
+    let alone = crate::chat::request_context(&mut populated().expect("file"), &[], "Go", &[]).expect("told");
     assert!(alone.contains("Use the Button component"), "documents go when there is room");
     // A long request leaves the documents less room: the whole request still fits the smallest budget.
-    let asked = 15_000;
-    let crowded = crate::chat::request_context(&mut populated(), &[], asked).expect("told");
-    assert!(crowded.len() + 2 + asked <= figcraft_agent::session::MIN_REQUEST, "{} bytes", crowded.len() + 2 + asked);
+    let words = "x".repeat(15_000);
+    let crowded = crate::chat::request_context(&mut populated().expect("file"), &[], &words, &[]).expect("told");
+    assert!(crowded.len() + 2 + words.len() <= figcraft_agent::session::MIN_REQUEST, "{} bytes", crowded.len() + 2 + words.len());
     assert!(crowded.contains("Use the Button component") && crowded.len() < alone.len(), "the documents gave way, shortened");
+}
+
+#[test]
+fn a_request_with_an_image_still_fits_when_the_file_has_long_documents() {
+    let mut app = populated().expect("file");
+    let mut p = figcraft_agent::Provider::new("Stand-in", figcraft_agent::ApiKind::OpenAiCompletions, "http://127.0.0.1:9/v1");
+    p.model = "m".into();
+    p.api_key = "k".into();
+    p.vision = true;
+    // The smallest window: the request gets MIN_REQUEST.
+    p.context_window = 0;
+    app.chat.agents.providers.push(p.clone());
+    let image = figcraft_agent::neutral::Image { mime: "image/png".into(), data: "A".repeat(15_000) };
+    let words = "Rebuild this as editable layers";
+    let context = crate::chat::request_context(&mut app, &[], words, std::slice::from_ref(&image));
+    assert!(context.as_deref().is_some_and(|c| c.contains("Use the Button component")), "the documents still go, shortened");
+    // Nothing listens there: a request that fits fails on the connection, not on its size.
+    let (bridge, remote) = figcraft_agent::bridge::pair("Test", Arc::new(|| {}));
+    drop(bridge);
+    let mut agent = figcraft_agent::Agent::new(p, remote);
+    let r = agent.run_turn_with(words, context, vec![image], &|_| {}, &Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    assert!(!r.as_ref().is_err_and(|e| e.contains("too large")), "{r:?}");
 }
 
 #[test]
@@ -334,7 +354,7 @@ fn an_agent_tab_request_carries_the_documents_in_its_provider_payload() {
     use std::io::{BufRead, BufReader, Read, Write};
     let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
     node(&mut app.session, json!({"type": "document", "markdown": "# Voice\n\nNo exclamation marks, ever."})).expect("created");
-    let context = crate::chat::request_context(&mut app, &[], "Make a sign-up screen".len());
+    let context = crate::chat::request_context(&mut app, &[], "Make a sign-up screen", &[]);
 
     // A stand-in OpenAI-compatible endpoint that hands over each request body and answers "Done."
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");

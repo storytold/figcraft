@@ -3081,7 +3081,7 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
     if variants > 1 {
         model_text.push_str(&variant_instruction(variants));
     }
-    let context = request_context(app, &layers, model_text.len());
+    let context = request_context(app, &layers, &model_text, &images);
     app.chat.draft.clear();
     app.chat.error = None;
     if !layers.is_empty() || !image_names.is_empty() || !skill_names.is_empty() {
@@ -3102,11 +3102,14 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
 
 /// Everything a request carries besides the person's words: the skills, the design system and
 /// documents, the pages and the layers' design context. The documents get what is left of the
-/// smallest request a model takes after the rest and the `asked` bytes of the person's words.
-pub(crate) fn request_context(app: &mut FigApp, layers: &[LayerRef], asked: usize) -> Option<String> {
+/// smallest request a model takes after the rest, the person's `words` and the `images`.
+pub(crate) fn request_context(app: &mut FigApp, layers: &[LayerRef], words: &str, images: &[figcraft_agent::neutral::Image]) -> Option<String> {
     let selection = selection_context(app, layers);
     let pages = pages_context(app);
     let skills = skills_catalog(&mut app.chat);
+    // An image the model reads counts whole against the request; one it can't read leaves a note.
+    let vision = app.chat.agents.active().is_some_and(|p| p.vision);
+    let asked = words.len() + if vision { images.iter().map(|i| i.data.len()).sum() } else { 100 };
     // Each part is followed by a blank line, and the context by one before the words.
     let used = asked + [&skills, &pages, &selection].into_iter().flatten().map(|s| s.len() + 2).sum::<usize>() + 4;
     let design = design_system(app, figcraft_agent::session::MIN_REQUEST.saturating_sub(used));

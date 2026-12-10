@@ -46,7 +46,8 @@ offers a few example requests, or the connection choices when nothing is connect
   on the same terms, with an instruction to follow them (`crates/agent/src/documents.rs`). Each is
   sent whole under its id and name while all of them, names and notes included, fit their room:
   16,000 characters at most, and never more than what the smallest request a model takes (60,000
-  characters) leaves after the person's words, the skills, the design system, the pages and the
+  characters) leaves after the person's words, the attached images a model that reads images is
+  sent, the skills, the design system, the pages and the
   layers' context. Past that each gets an even share, shortened in the middle, and the agent reads
   a shortened one with the `design_documents` tool. With more documents than fit at all, the rest
   are only counted. An edit anywhere in a document, a part left out included, sends them again. A
