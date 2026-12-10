@@ -18,6 +18,7 @@ pub(super) struct JobKey {
     dots: Option<figcraft_render::Dots>,
     dark_sections: bool,
     pub(super) highlighter_generation: Option<u64>,
+    live: figcraft_render::Live,
 }
 
 /// Whether a finished render goes on screen: an image of the file and page shown (`shown`), and
@@ -80,6 +81,7 @@ pub(super) fn request_render(
     } else {
         super::drag_sprite::sync(app, ctx, ppp, max_texture_side)
     };
+    let live = app.motion_live(ctx);
     let Ok(ds) = app.session.ds() else { return };
     let rect = app.canvas.rect;
     let (mut ox, mut oy) = ds.view.origin();
@@ -152,6 +154,7 @@ pub(super) fn request_render(
         dots,
         dark_sections,
         highlighter_generation,
+        live,
     };
     if let Some(previous) = &app.canvas.submitted {
         let previous_origin = (previous.origin.0 as f64 / 1000.0, previous.origin.1 as f64 / 1000.0);
@@ -178,6 +181,7 @@ pub(super) fn request_render(
         dark_sections,
         uid: ds.uid,
         highlighter_generation,
+        live,
         zoom_preview: ds.view.pixel_preview_scale().is_none(),
         at: web_time::Instant::now(),
     };

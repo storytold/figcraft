@@ -837,8 +837,8 @@ fn the_detail_replaces_the_whole_frame_texture_instead_of_drawing_over_it() {
     // The pixel's alpha is the rectangle's 0.5 in the whole-frame render and in the detail render.
     let doc = ui.app.session.doc().unwrap();
     let alpha = |pix: &figcraft_render::Pixmap| pix.data()[3];
-    let whole = figcraft_render::render_node_at(doc, frame, 0.5, 0.0).unwrap();
-    let detail = figcraft_render::render_area_at(doc, &[frame], figcraft_geom::Rect::new(0.0, 0.0, 100.0, 100.0), 2.0, 0.0).unwrap();
+    let whole = figcraft_render::render_node(doc, frame, 0.5).unwrap();
+    let detail = figcraft_render::render_area(doc, &[frame], figcraft_geom::Rect::new(0.0, 0.0, 100.0, 100.0), 2.0).unwrap();
     assert!((i32::from(alpha(&whole)) - 128).abs() <= 1 && (i32::from(alpha(&detail)) - 128).abs() <= 1);
 
     // On screen, no whole-frame texture is drawn under the detail: one texture covers its centre.
@@ -1062,4 +1062,60 @@ fn a_frames_texture_is_kept_across_an_unrelated_edit_and_replaced_by_a_related_o
     assert_ne!(p.rev, rev, "the edit is a new revision");
     let replaced = p.texture(&ctx, s.doc().unwrap(), a, 1.0, 0.0).expect("a frame is drawn").tex.id();
     assert_ne!(replaced, first, "the frame's own edit replaces the texture");
+}
+
+/// Frame `A` (100 × 100 at the page's origin) filled by a rectangle whose shader runs `source`,
+/// red to blue.
+fn shaded(source: &str) -> (Document, NodeId) {
+    use figcraft_doc::{Effect, EffectKind, Shader, ShaderPattern};
+    let mut d = Document::new("shaders");
+    let page = d.first_page().unwrap();
+    let a = d.create(page, NodeKind::Frame, "A", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let r = d.create(a, NodeKind::Rectangle, "R", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let n = d.get_mut(r).unwrap();
+    n.fills = vec![Paint::solid(Color::from_hex("808080").unwrap())];
+    let shader = Shader {
+        pattern: ShaderPattern::Code,
+        source: source.into(),
+        color: Color::from_hex("FF0000").unwrap(),
+        secondary: Color::from_hex("0000FF").unwrap(),
+        ..Shader::default()
+    };
+    n.effects = vec![Effect { kind: EffectKind::Shader(shader), visible: true }];
+    (d, a)
+}
+
+#[test]
+fn a_shader_reading_time_moves_on_in_the_presenter_and_a_still_one_keeps_its_texture() {
+    let ctx = egui::Context::default();
+    for (source, moves) in [("fract(x + time)", true), ("fract(x)", false)] {
+        let (d, a) = shaded(source);
+        let mut p = player_on(d.clone(), a);
+        let first = p.texture(&ctx, &d, a, 1.0, 0.0).expect("a frame is drawn").tex.id();
+        let later = p.texture(&ctx, &d, a, 1.0, 0.25).expect("a frame is drawn").tex.id();
+        assert_eq!(later != first, moves, "{source}");
+        if moves {
+            let n = p.uploaded.len();
+            assert!(p.uploaded[n - 1].1.pixels != p.uploaded[n - 2].1.pixels, "a quarter of a second on, the pattern has moved");
+        }
+    }
+}
+
+#[test]
+fn a_shader_reading_the_pointer_follows_it_in_the_presenter() {
+    // Blue within a quarter period (8 units) of the pointer.
+    let (d, a) = shaded("1 - step(0.25, length(x - pointer.x, y - pointer.y))");
+    let mut p = player_on(d.clone(), a);
+    let ctx = egui::Context::default();
+    let blue_at = |p: &Presenter, x: usize, y: usize| {
+        let img = &p.uploaded.last().expect("an image").1;
+        img.pixels[y * img.size[0] + x].b() > 200
+    };
+    p.pointers = vec![(a, Point::new(20.0, 80.0))];
+    let first = p.texture(&ctx, &d, a, 1.0, 0.0).expect("a frame is drawn").tex.id();
+    assert!(blue_at(&p, 20, 80) && !blue_at(&p, 80, 20));
+    assert_eq!(p.texture(&ctx, &d, a, 1.0, 0.0).unwrap().tex.id(), first, "a still pointer keeps the picture");
+    p.pointers = vec![(a, Point::new(80.0, 20.0))];
+    p.texture(&ctx, &d, a, 1.0, 0.0).expect("a frame is drawn");
+    assert!(blue_at(&p, 80, 20) && !blue_at(&p, 20, 80), "the shader follows the pointer");
 }

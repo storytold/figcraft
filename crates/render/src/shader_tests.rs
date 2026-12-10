@@ -329,3 +329,65 @@ fn hostile_code_draws_without_crashing() {
         assert_eq!(px(&render_at(&d, r, (0.0, 0.0)), 100, 100)[3], 255, "{source}");
     }
 }
+
+#[test]
+fn time_moves_a_playing_shader_and_a_still_drawing_holds_it_at_the_start() {
+    let (d, r) = square(code("fract(x + time)"));
+    let still = render_node(&d, r, 1.0).unwrap();
+    assert!(render_node_at(&d, r, 1.0, Live::default()).unwrap().data() == still.data(), "exports draw time 0");
+    let later = render_node_at(&d, r, 1.0, Live { time: 0.25, pointer: None }).unwrap();
+    assert!(later.data() != still.data(), "a quarter of a second on, the pattern has moved");
+    // A shader that doesn't read time stays as it was.
+    let (d, r) = square(opaque(ShaderPattern::Plasma));
+    assert!(render_node_at(&d, r, 1.0, Live { time: 0.25, pointer: None }).unwrap().data() == render_node(&d, r, 1.0).unwrap().data());
+}
+
+#[test]
+fn the_pointer_reaches_the_shader_in_its_layers_own_coordinates() {
+    // Blue within a quarter period (8 units) of the pointer, red elsewhere.
+    let (mut d, r) = square(code("1 - step(0.25, length(x - pointer.x, y - pointer.y))"));
+    let blue = |p: &Pixmap, x: u32, y: u32| px(p, x, y)[2] > 200;
+    let at = |d: &Document, x: f64, y: f64| render_node_at(d, r, 1.0, Live { time: 0.0, pointer: Some(figcraft_geom::Point::new(x, y)) }).unwrap();
+    // The square's top-left is page (50, 50): the pointer at page (70, 130) is (20, 80) in it.
+    let followed = at(&d, 70.0, 130.0);
+    assert!(blue(&followed, 20, 80) && !blue(&followed, 80, 20), "the shader follows the pointer");
+    // Without a pointer it reads the layer's centre.
+    let p = render_node(&d, r, 1.0).unwrap();
+    assert!(blue(&p, 50, 50) && !blue(&p, 20, 80));
+    // Moved with the layer, the pointer at the same place in it draws the same.
+    d.get_mut(r).unwrap().transform = figcraft_geom::Affine::translate((300.0, -40.0));
+    assert!(at(&d, 320.0, 40.0).data() == followed.data());
+}
+
+#[test]
+fn a_player_redraws_only_for_the_inputs_a_shown_shader_reads() {
+    let reads = |source: &str, visible: bool| {
+        let (mut d, r) = square(code(source));
+        d.get_mut(r).unwrap().effects[0].visible = visible;
+        let page = d.first_page().unwrap();
+        shader::reads_live(&d, page)
+    };
+    assert_eq!(reads("fract(x + time)", true), (true, false));
+    assert_eq!(reads("pointer.x - x", true), (false, true));
+    assert_eq!(reads("let t = time; t + pointer.y", true), (true, true));
+    assert_eq!(reads("x", true), (false, false));
+    assert_eq!(reads("fract(x + time)", false), (false, false), "a hidden shader");
+    assert_eq!(reads("time +", true), (false, false), "code that can't be drawn");
+}
+
+#[test]
+fn the_retained_canvas_redraws_when_time_moves_on() {
+    let (d, _) = square(code("fract(x + time)"));
+    let page = d.first_page().unwrap();
+    let doc = std::sync::Arc::new(d);
+    let v = View { origin: (0.0, 0.0), scale: 1.0, width: 200, height: 200 };
+    let mut retained = Retained::default();
+    let at = |retained: &mut Retained, time: f64| {
+        let opts = Options { live: Live { time, pointer: None }, ..Options::default() };
+        retained.render(&doc, page, &v, &opts).map(|(_, p, _)| p.data().to_vec()).unwrap()
+    };
+    let still = at(&mut retained, 0.0);
+    let later = at(&mut retained, 0.25);
+    assert!(later != still);
+    assert!(later == at(&mut Retained::default(), 0.25), "as a fresh render draws it");
+}

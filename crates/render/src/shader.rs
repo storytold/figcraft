@@ -4,8 +4,8 @@
 //! out from that point alone: it stays put when the canvas pans or renders in pieces, moves, turns
 //! and scales with the layer, and every export draws the same pattern.
 
-use figcraft_doc::{MAX_SHADER_STACK, Shader, ShaderFn, ShaderInput, ShaderOp, ShaderPattern, ShaderProgram};
-use figcraft_geom::Affine;
+use figcraft_doc::{Document, EffectKind, MAX_SHADER_STACK, NodeId, Shader, ShaderFn, ShaderInput, ShaderOp, ShaderPattern, ShaderProgram};
+use figcraft_geom::{Affine, Point};
 use std::f64::consts::TAU;
 use tiny_skia::Pixmap;
 
@@ -17,8 +17,9 @@ const BAND_ROWS: u32 = 128;
 /// `size` in local units), blended with the shader's blend mode, within the layer's own coverage:
 /// each pixel keeps its alpha (a translucent fill stays as translucent, an antialiased edge as
 /// soft) and only its colour changes. Left out when the layer budget has no room for its strips.
-/// A code shader whose code can't be drawn draws nothing ([`Shader::code`] says why).
-pub fn shader(layer: &mut Pixmap, s: &Shader, xf: Affine, size: (f64, f64)) {
+/// A code shader whose code can't be drawn draws nothing ([`Shader::code`] says why). A code
+/// shader reads `time` (seconds) and `pointer` (local units; none reads as the layer's centre).
+pub fn shader(layer: &mut Pixmap, s: &Shader, xf: Affine, size: (f64, f64), time: f64, pointer: Option<Point>) {
     let s = s.sanitized();
     if s.color.a <= 0.0 && s.secondary.a <= 0.0 {
         return;
@@ -28,17 +29,21 @@ pub fn shader(layer: &mut Pixmap, s: &Shader, xf: Affine, size: (f64, f64)) {
         Some(Err(_)) => return,
         None => None,
     };
-    // A still drawing: the start of time, the pointer at the centre.
-    let mut code = program.as_ref().map(|p| Code::new(p, 0.0, (0.0, 0.0)));
+    // Local units → pattern coordinates: about the layer's centre, turned back by the shader's
+    // angle and in periods of the pattern (one period is one unit).
+    let (w0, h0) = size;
+    let centre = (if w0.is_finite() { w0 / 2.0 } else { 0.0 }, if h0.is_finite() { h0 / 2.0 } else { 0.0 });
+    let local = Affine::scale(1.0 / s.scale) * Affine::rotate(-s.angle.to_radians()) * Affine::translate((-centre.0, -centre.1));
+    // A value that isn't a number reads as a still drawing does: the start of time, the centre.
+    let finite = |v: f64| if v.is_finite() { v } else { 0.0 };
+    let pointer = pointer.map_or(Point::ZERO, |p| local * p);
+    let mut code = program.as_ref().map(|p| Code::new(p, finite(time), (finite(pointer.x), finite(pointer.y))));
     let mut value_at = |u: f64, v: f64| match &mut code {
         Some(c) => c.value(u, v),
         None => value(s.pattern, u, v),
     };
-    // Layer pixels → local units, about the layer's centre, turned back by the shader's angle and
-    // in periods of the pattern: one period is one unit.
-    let (w0, h0) = size;
-    let centre = (if w0.is_finite() { w0 / 2.0 } else { 0.0 }, if h0.is_finite() { h0 / 2.0 } else { 0.0 });
-    let m = Affine::scale(1.0 / s.scale) * Affine::rotate(-s.angle.to_radians()) * Affine::translate((-centre.0, -centre.1)) * xf.inverse();
+    // Layer pixels → pattern coordinates.
+    let m = local * xf.inverse();
     let coeffs = m.as_coeffs();
     if !coeffs.iter().all(|v| v.is_finite()) {
         return;
@@ -81,6 +86,27 @@ pub fn shader(layer: &mut Pixmap, s: &Shader, xf: Affine, size: (f64, f64)) {
             l[2] = premul(o[2]);
         }
     }
+}
+
+/// Whether a shown code shader on a visible layer of `root`'s subtree reads `time`, and whether
+/// one reads `pointer`: what a player must redraw that layer for as time passes or the pointer
+/// moves (nothing, when both are false).
+pub fn reads_live(doc: &Document, root: NodeId) -> (bool, bool) {
+    let (mut time, mut pointer) = (false, false);
+    for n in doc.subtree(root).into_iter().filter_map(|id| doc.node(id)).filter(|n| n.visible) {
+        for e in n.effects.iter().filter(|e| e.visible) {
+            if let EffectKind::Shader(s) = &e.kind
+                && let Some(Ok(p)) = s.code()
+            {
+                time |= p.reads(ShaderInput::Time);
+                pointer |= p.reads(ShaderInput::PointerX) || p.reads(ShaderInput::PointerY);
+                if time && pointer {
+                    return (true, true);
+                }
+            }
+        }
+    }
+    (time, pointer)
 }
 
 /// The sanitised shader `s`'s pattern (with the colours' own opacity, premultiplied) into `dst`,

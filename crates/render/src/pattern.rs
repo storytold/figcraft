@@ -63,6 +63,8 @@ pub fn cell_pixmap(doc: &Document, pt: &PatternPaint, w: f64, h: f64, scale: f64
         magnified_image_pixels: false,
         under: None,
         time,
+        // shortcut: a shader in a pattern's source holds still; pass the render's `live` here when one should move.
+        live: crate::Live::default(),
         casting: false,
         masking: false,
         dark_sections: false,

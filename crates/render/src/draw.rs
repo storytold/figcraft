@@ -39,6 +39,8 @@ pub struct Ctx<'a, 'd> {
     pub under: Option<&'a Under<'a>>,
     /// Seconds into animated GIFs (0: their first frame; only the presenter plays them).
     pub time: f64,
+    /// What code shaders read ([`crate::Live`]).
+    pub live: crate::Live,
     /// Paint bounds already worked out in this render.
     pub bounds: &'a Bounds<'d>,
     /// Drawing only what a pass-through layer casts its shadows from, before it draws again onto
@@ -1231,7 +1233,11 @@ fn layer_effects(ctx: &Ctx, layer: &mut Pixmap, n: &Node, id: NodeId, lxf: Affin
             EffectKind::LayerBlur(b) => blur::apply(layer, b, (n.width, n.height), lxf, ctx.scale),
             EffectKind::Noise(nz) => grain::noise(layer, nz, lxf, id.0 as u32),
             EffectKind::Texture(t) => grain::texture(layer, t, lxf, ctx.scale, id.0 as u32),
-            EffectKind::Shader(s) => crate::shader::shader(layer, s, lxf, (n.width, n.height)),
+            EffectKind::Shader(s) => {
+                // The pointer in the layer's own coordinates.
+                let pointer = ctx.live.pointer.map(|p| ctx.doc.world_transform(id).inverse() * p);
+                crate::shader::shader(layer, s, lxf, (n.width, n.height), ctx.live.time, pointer);
+            }
             _ => {}
         }
     }

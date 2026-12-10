@@ -159,6 +159,11 @@ impl ShaderProgram {
         self.lets
     }
 
+    /// Whether the steps read `input`.
+    pub fn reads(&self, input: ShaderInput) -> bool {
+        self.ops.contains(&ShaderOp::Input(input))
+    }
+
     fn check_stack(&self) -> Result<(), ExprError> {
         let mut depth = 0usize;
         for op in &self.ops {

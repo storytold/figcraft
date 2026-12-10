@@ -206,6 +206,9 @@ pub struct MotionUi {
     pub edit_blocked: bool,
     /// The page evaluated at the playhead and what it was built from.
     pub preview: Option<(Preview, std::sync::Arc<figcraft_doc::Document>)>,
+    /// Whether the page's code shaders read `time` and `pointer`, and what that was found for
+    /// (its playhead left at 0): see [`crate::FigApp::motion_live`].
+    pub live_reads: Option<(Preview, (bool, bool))>,
     /// The frames playback has drawn, for the timeline's frame-rate readout.
     pub fps: FpsMeter,
 }

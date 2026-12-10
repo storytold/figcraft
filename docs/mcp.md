@@ -2756,8 +2756,11 @@ through the outlines of its layers.
     (`[{"name": "speed", "value": 2}]`). The source is one expression, after any number of
     `let name = value;` lines; `//` starts a comment. Inputs: `x` and `y` (the point about the
     layer's centre, turned by `angle`, in periods of `scale`), `time` (seconds) and `pointer.x`,
-    `pointer.y` (in the same units as `x` and `y`); a still drawing and every export use `time` 0
-    and the pointer at the centre. Constants `pi` and `tau`; operators `+ - * / %` and unary `-`,
+    `pointer.y` (in the same units as `x` and `y`). In the prototype player `time` counts the
+    seconds since the screen or overlay showed and `pointer` follows the pointer over it, and with
+    the Motion timeline open `time` is the playhead and `pointer` the pointer over the canvas: the
+    layer redraws each frame they change. The editing canvas, a still drawing and every export use
+    `time` 0 and the pointer at the centre. Constants `pi` and `tau`; operators `+ - * / %` and unary `-`,
     with brackets; functions `sin cos tan asin acos atan atan2(y, x) sqrt exp ln pow(a, b) abs
     sign floor ceil round fract min(a, b) max(a, b) clamp(v, lo, hi) mix(a, b, t) step(edge, v)
     smoothstep(lo, hi, v) length(x, y)`. There are no loops: a source is refused when it would
