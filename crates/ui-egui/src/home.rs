@@ -1,6 +1,6 @@
 //! The home screen: Recents (new file, open, join with a code, the Getting started tips, open and
 //! recent files ([`crate::home_recents`]), and templates to start from on a first run), Online (your online files:
-//! [`crate::online`]) and Templates (the starter templates as cards with thumbnails rendered from
+//! [`crate::online`]), the teams this computer is a member of ([`teams`]) and Templates (the starter templates as cards with thumbnails rendered from
 //! the documents themselves, searched and filtered by kind).
 
 use std::collections::BTreeMap;
@@ -18,6 +18,7 @@ use crate::widgets;
 pub mod home_recents;
 pub mod online;
 pub mod server_files;
+pub mod teams;
 
 /// The section the home screen shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -26,6 +27,8 @@ pub enum Section {
     Recents,
     Online,
     Templates,
+    /// A team's page ([`teams`]): which one is [`teams::TeamsUi::team`].
+    Team,
 }
 
 impl Section {
@@ -42,11 +45,12 @@ impl Section {
             Section::Recents => "recents",
             Section::Online => "online",
             Section::Templates => "templates",
+            Section::Team => "team",
         }
     }
 
     pub fn parse(id: &str) -> Option<Section> {
-        Section::ALL.into_iter().map(|(section, ..)| section).find(|section| section.id() == id)
+        Section::ALL.into_iter().map(|(section, ..)| section).chain([Section::Team]).find(|section| section.id() == id)
     }
 }
 
@@ -171,6 +175,13 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
             opened_join(app);
             return;
         }
+        if app.ui.home_view.file_query.trim().is_empty() && app.ui.home_view.section == Section::Team {
+            // A team's page lays itself out in the area (and scrolls its own list).
+            let area = main.shrink2(vec2(40.0, 24.0));
+            teams::section(app, ui, area, &t);
+            opened_join(app);
+            return;
+        }
         ui.scope_builder(egui::UiBuilder::new().max_rect(main), |ui| {
             egui::ScrollArea::vertical().id_salt("home").auto_shrink([false, false]).show(ui, |ui| {
                 egui::Frame::NONE.inner_margin(egui::Margin::symmetric(40, 24)).show(ui, |ui| {
@@ -253,6 +264,7 @@ fn sidebar(app: &mut FigApp, ui: &mut Ui, t: &Tokens, left: Rect) {
         }
         y += 34.0;
     }
+    y = teams::sidebar(app, ui, t, left, y, left.max.y - 44.0);
     let pref_y = (left.max.y - 44.0).max(y + 12.0);
     if pref_y > y + 12.0 {
         ui.painter().line_segment([pos2(left.min.x + 12.0, pref_y - 6.0), pos2(left.max.x - 12.0, pref_y - 6.0)], Stroke::new(1.0, t.border));
@@ -335,7 +347,7 @@ fn search_results(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
 }
 
 /// A ring around a card or row that has the keyboard.
-fn focus_ring(ui: &Ui, t: &Tokens, rect: Rect, resp: &Response, radius: u8) {
+pub(crate) fn focus_ring(ui: &Ui, t: &Tokens, rect: Rect, resp: &Response, radius: u8) {
     if resp.has_focus() {
         ui.painter().rect_stroke(rect, CornerRadius::same(radius), Stroke::new(2.0, t.focus), StrokeKind::Outside);
     }
