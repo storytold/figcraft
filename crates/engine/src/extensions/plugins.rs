@@ -135,7 +135,8 @@ const DENIED: &[&str] = &[
     "plugins.",
     "libraries.",
     "library.add",
-    // Contacts the servers a file names, and remembers them as yours (#1097).
+    // Contacts the servers a file names, and remembers them as yours (#1097): only the team
+    // libraries a manifest names ([`team_checks`]).
     "library.check",
     // Uploads the open document to a server.
     "library.publishToServer",
@@ -156,11 +157,16 @@ const ALLOWED: &[&str] = &["doc.list", "version.list"];
 
 /// Why a plugin may not call `command` with `params` (before running it), if it may not. A plugin
 /// with `permissions.libraries` or `permissions.teamLibraries` may call `library.add`, whose `path`
-/// [`library_to_add`] checks.
+/// [`library_to_add`] checks; one with `permissions.teamLibraries` may call `library.check`, whose
+/// libraries [`team_checks`] limits.
 fn refusal(m: &Manifest, command: &str, params: &Value) -> Option<String> {
     let p = &m.permissions;
-    let ships_libraries = command == "library.add" && !(p.libraries.is_empty() && p.team_libraries.is_empty());
-    if DENIED.iter().any(|p| command.starts_with(p)) && !ALLOWED.contains(&command) && !ships_libraries {
+    let library_permission = match command {
+        "library.add" => !(p.libraries.is_empty() && p.team_libraries.is_empty()),
+        "library.check" => !p.team_libraries.is_empty(),
+        _ => false,
+    };
+    if DENIED.iter().any(|p| command.starts_with(p)) && !ALLOWED.contains(&command) && !library_permission {
         return Some(format!("`{command}` isn't available to plugins"));
     }
     // A preview runs its inner command, which the plugin's permissions and the denied list must cover too.
@@ -198,7 +204,7 @@ fn refusal(m: &Manifest, command: &str, params: &Value) -> Option<String> {
     if command == "dev.compare" && get(params, "version").is_some_and(|v| !v.is_null()) {
         return Some("plugins can't read saved versions: leave out `version`".into());
     }
-    if !m.permissions.allows(command) && !ships_libraries {
+    if !m.permissions.allows(command) && !library_permission {
         return Some(format!("`{command}` isn't in the commands {} asked permission for", m.name));
     }
     if m.permissions.access == Access::Read && find_command(command).is_some_and(|c| c.history) {
@@ -240,6 +246,23 @@ fn library_to_add(s: &mut Session, m: &Manifest, params: &Value) -> std::result:
         return Err(crate::live::NO_TEAM_LIBRARIES.into());
     }
     Ok(Adding::Team(json!({"path": path.trim()})))
+}
+
+/// The share links a plugin's `library.check {library?}` checks: the enabled team library it names,
+/// refused unless [`crate::plugin_team::refusal`] admits it as one `m` could enable, or else every
+/// enabled team library it admits (none is an empty check).
+fn team_checks(s: &Session, m: &Manifest, params: &Value) -> std::result::Result<Vec<String>, String> {
+    // As `execute` would: a misspelt `library` mustn't become a check of every library.
+    crate::cmd::refuse_unknown_params("library.check", params).map_err(|e| e.to_string())?;
+    let mut links = crate::cmd::library::check_targets(s.doc().map_err(|e| e.to_string())?, params).map_err(|e| e.to_string())?;
+    if string(params, "library").is_some() {
+        if let Some(why) = links.first().and_then(|l| crate::plugin_team::refusal(m, l)) {
+            return Err(why);
+        }
+    } else {
+        links.retain(|l| crate::plugin_team::refusal(m, l).is_none());
+    }
+    Ok(links)
 }
 
 /// A shipped library for `library.add`: `name` must name one of the libraries its manifest
@@ -392,12 +415,16 @@ impl figcraft_plugin::Host for EngineHost<'_> {
             },
             _ => (params, false, false),
         };
+        let checks = if command == "library.check" { Some(team_checks(self.s, self.manifest, &params)?) } else { None };
         let read_only = self.manifest.permissions.access == Access::Read;
         let ui_before = self.s.ui_requests.len();
         let r = as_app(own, || {
             self.s.grouped(command, |s| {
                 let doc = s.ds()?.doc.clone();
-                let v = s.execute(command, &params)?;
+                let v = match &checks {
+                    Some(links) => crate::cmd::library::check_links(s, links, true)?,
+                    None => s.execute(command, &params)?,
+                };
                 let opened_ui = s.ui_requests.len() > ui_before;
                 s.ui_requests.truncate(ui_before);
                 if opened_ui {
@@ -982,12 +1009,84 @@ pub fn specs() -> Vec<CommandSpec> {
 #[cfg(test)]
 mod refusal_tests {
     use super::*;
+    use figcraft_plugin::Host;
 
     #[test]
     fn read_only_plugin_cannot_publish_to_server() {
         let m = Manifest::parse(r#"{"id":"x.y","name":"X","main":"plugin.wasm"}"#).unwrap();
         let r = refusal(&m, "library.publishToServer", &json!({}));
         assert!(r.is_some(), "library.publishToServer uploads the document and must be refused");
+    }
+
+    /// A network link that records the team libraries asked in the background and reaches none.
+    struct Asked(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl crate::live::LiveLink for Asked {
+        fn host(&mut self, _: u64, _: crate::live::HostOptions) -> std::result::Result<crate::live::SessionInfo, String> {
+            Err("no".into())
+        }
+        fn join(&mut self, _: u64, _: &str, _: &str) -> std::result::Result<(), String> {
+            Err("no".into())
+        }
+        fn leave(&mut self, _: u64) {}
+        fn presence(&mut self, _: u64, _: &crate::live::Presence) {}
+        fn send(&mut self, _: u64, _: figcraft_collab::message::ClientMsg) {}
+        fn poll(&mut self) -> Vec<(u64, crate::live::Event)> {
+            Vec::new()
+        }
+        fn library_background(&mut self, jobs: Vec<(String, figcraft_collab::message::LibraryReq)>) -> bool {
+            let mut asked = self.0.lock().unwrap();
+            for (link, req) in jobs {
+                if matches!(req, figcraft_collab::message::LibraryReq::Fetch { .. }) {
+                    asked.push(link);
+                }
+            }
+            true
+        }
+    }
+
+    /// A plugin checks only the enabled team libraries its `permissions.teamLibraries` names, and a
+    /// read-only one may check them but not accept their updates.
+    #[test]
+    fn a_plugin_checks_only_the_team_libraries_it_names() {
+        let mine = "figcraft://join?host=127.0.0.1:7878&file=f1&token=0123456789abcdef";
+        let other = "figcraft://join?host=127.0.0.1:7878&file=f2&token=0123456789abcdef";
+        let third = "figcraft://join?host=127.0.0.1:7878&file=f3&token=0123456789abcdef";
+        let mut s = Session::new();
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        s.live.install(Box::new(Asked(asked.clone())));
+        for (id, path) in [("a", mine), ("b", other), ("c", third)] {
+            let link = figcraft_doc::LibraryLink { id: id.into(), name: id.to_uppercase(), path: path.into(), ..Default::default() };
+            s.doc_mut().unwrap().libraries_mut().enabled.push(link);
+        }
+        // The user checked this one before: a plugin's check still doesn't ask it.
+        s.allow_library(third);
+        let team = |entries: Value| {
+            Manifest::from_value(&json!({"id": "x.y", "name": "X", "main": "plugin.wasm", "api": 11, "permissions": {"teamLibraries": entries}}))
+                .unwrap()
+        };
+        let m = team(json!(["figcraft://join?host=127.0.0.1:7878&file=f1&team=1"]));
+        let mut host = EngineHost { s: &mut s, manifest: &m, saves: 0, requests: 0 };
+        let why = host.call("library.check", r#"{"library":"B"}"#).unwrap_err();
+        assert!(why.contains("permissions.teamLibraries") && !why.contains("0123456789abcdef"), "{why}");
+        // A misspelt `library` is refused, not read as "all of them".
+        let why = host.call("library.check", r#"{"libary":"A"}"#).unwrap_err();
+        assert!(why.contains("libary"), "{why}");
+        assert!(!host.s.library_allowed(other) && !host.s.library_allowed(mine), "refused before anything is remembered");
+        assert!(asked.lock().unwrap().is_empty(), "nothing was asked: {:?}", asked.lock().unwrap());
+        for p in [r#"{"library":"A"}"#, "{}"] {
+            let r: Value = serde_json::from_str(&host.call("library.check", p).unwrap()).unwrap();
+            assert_eq!(r["checking"], 1, "{p}");
+        }
+        assert!(host.s.library_allowed(mine) && !host.s.library_allowed(other), "all of them means all it names");
+        assert_eq!(*asked.lock().unwrap(), [mine, mine], "only its own library was asked, once per check");
+        for edits in ["library.acceptUpdates", "library.add"] {
+            assert!(host.call(edits, &json!({"path": mine}).to_string()).is_err_and(|why| why.contains("may only read")), "{edits}");
+        }
+        // Without team libraries of its own, checking stays closed.
+        let none = team(json!([]));
+        let mut host = EngineHost { s: &mut s, manifest: &none, saves: 0, requests: 0 };
+        assert!(host.call("library.check", "{}").is_err_and(|why| why.contains("isn't available to plugins")));
     }
 
     #[test]
