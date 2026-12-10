@@ -3,7 +3,7 @@
 use base64::Engine as _;
 use figcraft_color::{Color, Gradient, GradientKind, Paint, PaintKind};
 use figcraft_doc::anim::motion::{AnimProperty, AnimValue, Ease};
-use figcraft_doc::{Blur, BlurType, Effect, EffectKind, NodeId, NodeKind};
+use figcraft_doc::{Blur, BlurType, Effect, EffectKind, NodeId, NodeKind, Noise};
 use figcraft_geom::Vec2;
 use serde_json::{Value, json};
 
@@ -273,7 +273,7 @@ fn a_layer_drawn_as_an_image_fades_in_from_nothing_as_its_image() {
     key(&mut s, r, "Opacity", 1000, AnimValue::Scalar(1.0));
 
     let (svg, warnings) = animated(&mut s, r);
-    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(warnings.iter().all(|w| w.contains("image")), "{warnings:?}");
     let doc = roxmltree::Document::parse(&svg).expect("parses as XML");
     let fade = animations(&doc, "animate").into_iter().find(|a| a.attribute("attributeName") == Some("opacity")).expect("a fade");
     assert_eq!(fade.attribute("values"), Some("0;1;1"));
@@ -289,6 +289,62 @@ fn a_layer_drawn_as_an_image_fades_in_from_nothing_as_its_image() {
         group.children().filter(|c| c.is_element() && !c.tag_name().name().starts_with("animate") && c.tag_name().name() != "image").collect();
     assert!(!vectors.is_empty() && vectors.iter().all(|v| shown(v, "none")), "the stand-in vectors hide");
     assert_still_the_static_export(&mut s, r, &svg);
+}
+
+#[test]
+fn a_layer_with_noise_fading_in_from_nothing_keeps_its_vectors() {
+    let mut s = Session::new();
+    let r = rect(&mut s, 0.0, 0.0);
+    let n = s.doc_mut().expect("doc").node_mut(r).expect("rect");
+    n.fills = vec![Paint::solid(Color::BLACK)];
+    n.opacity = 0.0;
+    n.effects = vec![Effect { kind: EffectKind::Noise(Noise { density: 0.6, ..Noise::default() }), visible: true }];
+    key(&mut s, r, "Opacity", 0, AnimValue::Scalar(0.0));
+    key(&mut s, r, "Opacity", 1000, AnimValue::Scalar(1.0));
+
+    let (svg, _) = animated(&mut s, r);
+    let doc = roxmltree::Document::parse(&svg).expect("parses as XML");
+    assert!(animations(&doc, "animate").iter().any(|a| a.attribute("attributeName") == Some("opacity")), "{svg}");
+    let hidden = doc.descendants().any(|e| e.tag_name().name() == "set" && e.attribute("to") == Some("none"));
+    assert!(!hidden, "the fill stays drawn under the grain: {svg}");
+    assert!(doc.descendants().any(|e| e.attribute("fill") == Some("#000000")), "{svg}");
+    assert_still_the_static_export(&mut s, r, &svg);
+}
+
+#[test]
+fn a_whole_image_fading_in_inside_a_clipping_frame_moves_with_its_layer() {
+    let mut s = Session::new();
+    let frame = id_of(&ex(&mut s, "node.create", json!({"type": "frame", "x": 0, "y": 0, "width": 100, "height": 100}))["id"]).expect("frame");
+    let r = embedded(&mut s, 0.0);
+    let doc = s.doc_mut().expect("doc");
+    doc.node_mut(frame).expect("frame").clip = true;
+    doc.reparent(r, frame, None).expect("into the frame");
+    key(&mut s, r, "Opacity", 0, AnimValue::Scalar(0.0));
+    key(&mut s, r, "Opacity", 1000, AnimValue::Scalar(1.0));
+    key(&mut s, r, "Position", 0, AnimValue::Vec2(Vec2::new(0.0, 0.0)));
+    key(&mut s, r, "Position", 1000, AnimValue::Vec2(Vec2::new(60.0, 0.0)));
+
+    let (svg, warnings) = animated(&mut s, frame);
+    assert!(!warnings.iter().any(|w| w.contains("clip")), "{warnings:?}");
+    let doc = roxmltree::Document::parse(&svg).expect("parses as XML");
+    let image = doc.descendants().find(|e| e.tag_name().name() == "image" && e.attribute("display") == Some("none")).expect("the whole render");
+    assert!(image.children().any(|c| c.tag_name().name() == "animateTransform"), "it moves with the layer: {svg}");
+    assert_still_the_static_export(&mut s, frame, &svg);
+}
+
+#[test]
+fn a_whole_image_fading_in_says_its_size_is_left_out() {
+    let mut s = Session::new();
+    let r = embedded(&mut s, 0.0);
+    key(&mut s, r, "Opacity", 0, AnimValue::Scalar(0.0));
+    key(&mut s, r, "Opacity", 1000, AnimValue::Scalar(1.0));
+    key(&mut s, r, "Width", 0, AnimValue::Scalar(40.0));
+    key(&mut s, r, "Width", 1000, AnimValue::Scalar(80.0));
+
+    let (svg, warnings) = animated(&mut s, r);
+    assert!(warnings.iter().any(|w| w.contains("size") && w.contains("drawn as an image")), "{warnings:?}");
+    let doc = roxmltree::Document::parse(&svg).expect("parses as XML");
+    assert!(!animations(&doc, "animate").iter().any(|a| a.attribute("attributeName") == Some("d")), "{svg}");
 }
 
 #[test]
