@@ -213,6 +213,8 @@ impl FigApp {
         {
             self.save_prefs();
         }
+        // So is the project library, each time it changes.
+        self.save_projects();
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.ui.frame_ms = t0.elapsed().as_secs_f64() * 1000.0;

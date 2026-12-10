@@ -515,7 +515,8 @@ pub(crate) fn close_decision(app: &mut FigApp, ctx: &Context) -> CloseDecision {
     }
     let hold = !app.unsaved().is_empty() || !app.windows.list.is_empty();
     request_close(app, ctx);
-    if hold { CloseDecision::Hold } else { CloseDecision::Close }
+    // The project library couldn't be kept: asked first ([`FigApp::projects_kept_for_quit`]).
+    if hold || app.ui.home_view.projects.quit_unsaved.is_some() { CloseDecision::Hold } else { CloseDecision::Close }
 }
 
 /// The custom title bar's Close button uses the same unsaved-file check as a system close event.
@@ -534,6 +535,11 @@ pub(crate) fn request_close(app: &mut FigApp, ctx: &Context) {
 }
 
 fn close_current(app: &mut FigApp, ctx: &Context) {
+    // Quitting: the project library's changes are kept first, or the person is asked.
+    if app.windows.current == 0 && app.windows.list.is_empty() && !app.projects_kept_for_quit() {
+        ctx.request_repaint();
+        return;
+    }
     // Once only: a second close of the same window before [`begin`] runs (two quits while the
     // main window is hidden, when only the app's logic runs) would act on the window that took its
     // place, without asking about that window's files.
@@ -541,6 +547,12 @@ fn close_current(app: &mut FigApp, ctx: &Context) {
         app.windows.closing.push(app.windows.current);
     }
     ctx.request_repaint_of(ViewportId::ROOT);
+}
+
+/// Quit without the project library's changes, which couldn't be kept (the person chose to).
+pub(crate) fn quit_now(app: &mut FigApp, ctx: &Context) {
+    app.ui.home_view.projects.quit_anyway = true;
+    close_current(app, ctx);
 }
 
 /// What the unsaved-changes question was answered with.
