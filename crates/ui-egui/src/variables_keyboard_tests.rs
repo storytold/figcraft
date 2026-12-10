@@ -97,6 +97,8 @@ fn a_rows_menu_opens_from_the_keyboard_and_gives_it_back() {
         assert!(!menu_open(&u), "{row}: Escape closes the menu");
         assert_eq!(focused(&u), row, "the row has the keyboard again");
         assert_eq!(u.app.ui.variables.as_ref().unwrap().selected.len(), 1, "{row}: that Escape leaves the selection alone");
+        keys(&mut u, &[Key::Escape]);
+        assert!(u.app.ui.variables.as_ref().unwrap().selected.is_empty(), "{row}: the next one clears it");
     }
 }
 
@@ -211,4 +213,11 @@ fn a_rename_or_a_delete_from_the_keyboard_leaves_it_on_a_row() {
     keys(&mut u, &[Key::Enter]);
     assert!(!variables(&u).iter().any(|v| v.contains("logo")));
     assert_eq!(focused(&u), "Theme", "its collection's row, as the group is gone");
+
+    tab_to(&mut u, "green");
+    menu(&mut u);
+    down_to(&mut u, "Delete variable");
+    keys(&mut u, &[Key::Enter]);
+    assert!(!variables(&u).contains(&"color/green".to_string()));
+    assert_eq!(focused(&u), "Theme", "the same for a variable");
 }
