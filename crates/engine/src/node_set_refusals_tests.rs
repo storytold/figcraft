@@ -86,8 +86,34 @@ fn a_font_style_draws_in_the_nearest_face_and_says_so_when_it_differs() {
     let text = w[0].as_str().unwrap();
     assert!(w.len() == 1 && text.contains("isn't installed") && !text.contains("`Hairline`"), "{out}");
     let fallback = figcraft_text::find_face("No Such Family 7f3a", "Hairline").unwrap();
-    let kept = crate::fonts::draws_style(&fallback, "Hairline");
-    assert_eq!(text.contains(&format!("in {} (Hairline not available)", fallback.style)), !kept, "{text}");
+    assert_eq!(text.contains(&format!("in {} (Hairline not available)", fallback.style)), !fallback.draws_style("Hairline"), "{text}");
+}
+
+#[test]
+fn a_missing_familys_warning_follows_the_style_its_text_ends_up_in() {
+    // #3447: the style the text is set in once the call applies, however the call reached it: a
+    // `fontWeight`, a style kept from before, or a style change alone. Which faces the fallback has
+    // differs by machine; `fontdb_names_tests` covers `draws_style` with faces of known styles.
+    figcraft_text::scan_system_fonts();
+    const MISSING: &str = "No Such Family 3447";
+    let mut s = Session::new();
+    let t = id(&ex(&mut s, "node.create", json!({"type": "text", "text": "Hi", "props": {"fontStyle": "Bold"}}))["id"]);
+    let style = |s: &Session| s.doc().unwrap().node(t).unwrap().kind.text().unwrap().spans()[0].2.font_style.clone();
+    let check = |s: &mut Session, props: Value| {
+        let out = ex(s, "node.set", json!({"ids": [t], "props": props}));
+        let w: Vec<&str> = out["warnings"].as_array().map(|w| w.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+        let missing: Vec<&&str> = w.iter().filter(|w| w.contains(MISSING) && w.contains("isn't installed")).collect();
+        assert_eq!(missing.len(), 1, "{props}: {out}");
+        let st = style(s);
+        let drawn = figcraft_text::find_face(MISSING, &st).unwrap();
+        assert_eq!(missing[0].contains(&format!("({st} not available)")), !drawn.draws_style(&st), "{props}: {out}");
+    };
+    // A Bold layer moved to a missing family keeps Bold.
+    check(&mut s, json!({"fontFamily": MISSING}));
+    assert_eq!(style(&s), "Bold");
+    check(&mut s, json!({"fontStyle": "Black Italic"}));
+    check(&mut s, json!({"fontWeight": 100}));
+    assert_ne!(style(&s), "Black Italic");
 }
 
 #[test]

@@ -196,6 +196,39 @@ fn a_missing_family_names_the_family_that_stands_in_for_it() {
 }
 
 #[test]
+fn a_missing_familys_fallback_says_whether_it_keeps_the_style_asked_for() {
+    // #3447: the warning for a missing family names a style its fallback face can't draw.
+    let bytes: &'static [u8] = Box::leak(super::fallback_tests::synthetic_font_with_advance("Synthetic Stand-in", 500).into_boxed_slice());
+    let face = |family: &str, style: &str, weight: u16, italic: bool| {
+        let mut f = Face::from_bytes(FontBytes::Static(bytes), 0, Some(family), Some(style)).unwrap();
+        f.instances.clear();
+        (f.weight, f.italic) = (weight, italic);
+        f
+    };
+    let mut db = FontDb::default();
+    // The default family in Regular only: Bold draws in Regular, which doesn't keep it.
+    db.add(face("Arial", "Regular", 400, false));
+    let drawn = db.find_or_stand_in("Synthetic Unknown", "Bold").unwrap();
+    assert!(drawn.draws_style("Regular") && !drawn.draws_style("Bold") && !drawn.draws_style("Italic"));
+    db.add(face("Arial", "Bold", 700, false));
+    assert!(db.find_or_stand_in("Synthetic Unknown", "Bold").unwrap().draws_style("Bold"));
+    // An upright variable face slants through its `ital` or `slnt` axis and spans its weights.
+    let axis = |tag: &str, min: f64, max: f64| super::Axis { tag: tag.into(), name: tag.into(), min, default: min.max(0.0), max, hidden: false };
+    let mut variable = face("Synthetic Variable", "Regular", 400, false);
+    variable.axes = vec![axis("wght", 100.0, 900.0)];
+    assert!(variable.draws_style("Black") && !variable.draws_style("Bold Italic"));
+    variable.axes.push(axis("ital", 0.0, 1.0));
+    assert!(variable.draws_style("Bold Italic"));
+    variable.axes[1] = axis("slnt", -10.0, 0.0);
+    assert!(variable.draws_style("Thin Italic"));
+    // None of the default families: the first family read, in its face nearest the style.
+    let mut db = FontDb::default();
+    db.add(face("Synthetic Other", "Regular", 400, false));
+    let bold = db.add(face("Synthetic Other", "Bold", 700, false));
+    assert!(Arc::ptr_eq(&db.find_or_stand_in("Synthetic Unknown", "Bold").unwrap(), &bold));
+}
+
+#[test]
 fn a_missing_cjk_family_draws_with_an_installed_one_of_its_language() {
     // #1223: Noto Sans SC missing drew Latin in the default face and each ideograph from the first
     // fallback with it, a Japanese design before a Chinese one.

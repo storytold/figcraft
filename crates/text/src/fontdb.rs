@@ -350,6 +350,20 @@ impl Face {
         self.instances.iter().find(|i| norm_style(&i.name) == want)
     }
 
+    /// This face draws `style` as asked: it is that style or a named instance of it, or it has the
+    /// weight the name implies (a variable face, within its range) and its slant (an upright
+    /// variable face through its `ital` or `slnt` axis, as [`axis_values`](Self::axis_values) sets it).
+    pub fn draws_style(&self, style: &str) -> bool {
+        if norm_style(&self.style) == norm_style(style) || self.instance(style).is_some() {
+            return true;
+        }
+        let want_w = i32::from(figcraft_doc::style_weight(style));
+        let want_i = style.to_ascii_lowercase().contains("italic");
+        let w = self.axis("wght").map_or(i32::from(self.weight), |a| a.clamp(f64::from(want_w)).round() as i32);
+        let slants = self.axis("ital").is_some_and(|a| a.max >= 1.0) || self.axis("slnt").is_some_and(|a| a.min < 0.0);
+        w == want_w && (self.italic == want_i || (want_i && slants))
+    }
+
     /// The user-space axis values `style` asks of this face, one per axis in axis order (empty for
     /// static fonts). Starts from the named instance matching the style name (else the weight and
     /// italic the name implies, with an optical size that follows the font size), then applies the
@@ -1155,7 +1169,9 @@ impl FontDb {
                 return Some(f);
             }
         }
-        self.faces.first().cloned()
+        // None of those: the first font read, in its face nearest `style`.
+        let first = self.faces.first()?;
+        self.best(&first.family, style).or_else(|| Some(first.clone()))
     }
 
     /// Faces to try for characters the primary face lacks.
