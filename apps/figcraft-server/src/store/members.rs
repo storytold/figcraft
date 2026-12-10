@@ -16,6 +16,7 @@
 
 use figcraft_collab::message::{InviteInfo, MAX_INVITES, MAX_MEMBERS, MemberInfo, Membership, Signal, TeamInfo};
 
+use super::projects::{NO_PROJECTS, about_projects};
 use super::team::shared;
 use super::{
     Access, Action, Admin, AdminReply, BUSY_ADMIN, Handled, IpAddr, OpenFile, Path, Store, clean_name, disk, hash, is_bidi_control, now, same_secret,
@@ -59,10 +60,10 @@ pub const LEFT: &str = "you left the team";
 pub const CHANGED: &str = "your access changed: join again";
 
 /// Why a file that isn't on the team list can't be managed on a member connection.
-const NOT_TEAM_FILE: &str = "that file isn't one of the team's files";
+pub const NOT_TEAM_FILE: &str = "that file isn't one of the team's files";
 
 /// Who made an invitation when it wasn't a member.
-const OPERATOR: &str = "operator";
+pub(super) const OPERATOR: &str = "operator";
 
 /// The team as kept in [`MEMBERS`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -162,7 +163,7 @@ fn member_name(s: &str) -> Result<String, String> {
 /// Whether `req` changes the team or its files: such requests count against the address's budget
 /// ([`Action::Admin`]); looking doesn't.
 fn changes_team(req: &Admin) -> bool {
-    !matches!(req, Admin::Team | Admin::Members | Admin::Invites)
+    !matches!(req, Admin::Team | Admin::Members | Admin::Invites | Admin::TeamProjects)
 }
 
 /// What a member's request is refused with when they may not make it.
@@ -314,6 +315,10 @@ impl Store {
         open: &dyn Fn(&str) -> Option<OpenFile>,
         online: &dyn Fn(&str) -> bool,
     ) -> Handled {
+        // Projects are the members': a server without them has none.
+        if about_projects(&req) && !self.cfg.hosting.members {
+            return refused(NO_PROJECTS);
+        }
         let roster = match self.roster() {
             Ok(r) => r,
             Err(e) => return refused(&e),
@@ -333,6 +338,7 @@ impl Store {
         }
         let done = |r: Result<(), String>| r.map_or_else(|reason| refused(&reason), |()| AdminReply::Done.into());
         match req {
+            req if about_projects(&req) => self.project_request(member.as_deref(), access, admin, req, open),
             Admin::Team => self.team_with(access, open).into(),
             Admin::Members => AdminReply::Members(self.members(online)).into(),
             Admin::Invite { .. } | Admin::Invites | Admin::RevokeInvite { .. } | Admin::SetMember { .. } if !admin => refused(ADMINS_ONLY),

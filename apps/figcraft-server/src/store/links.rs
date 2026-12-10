@@ -167,6 +167,7 @@ impl Store {
         let entry = self.files.remove(file).ok_or("this file isn't on the server (it may have been removed)")?;
         self.forget_codes(file, entry.links.iter().filter_map(|l| l.code.clone()));
         drop(entry);
+        self.forget_project(file);
         let dir = self.dir(file);
         fs::remove_dir_all(&dir)
             .map_err(|e| format!("it is no longer served, but its folder {} couldn't be deleted ({e}); delete it by hand", dir.display()))?;

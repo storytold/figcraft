@@ -3,6 +3,7 @@ use figcraft_collab_net::hub::about_members;
 
 use super::journal::flush_log;
 use super::members::MEMBERS_ONLY;
+use super::projects::{NO_PROJECTS, about_projects};
 use super::team::{shared, team_admits};
 use super::{
     Access, Action, Admin, AdminReply, Admission, BUSY_ADMIN, BUSY_DOWNLOADS, Backend, ClientMsg, Closing, Handled, HostInfo, IpAddr, LibraryReply,
@@ -241,6 +242,8 @@ impl Backend for Store {
                 };
             }
             Admin::Owned { files } => return self.owned(files).into(),
+            // A team's projects are its members' (on their connections).
+            r if about_projects(r) => return failed(if self.cfg.hosting.members { MEMBERS_ONLY } else { NO_PROJECTS }),
             // Anyone who reaches the server, when its operator turned the team list on.
             Admin::Team => return self.team(open).into(),
             Admin::Links { file }
@@ -264,9 +267,9 @@ impl Backend for Store {
 
     fn admin(&mut self, ip: IpAddr, req: Admin, open: &dyn Fn(&str) -> Option<OpenFile>) -> Handled {
         let failed = |reason: String| Handled::from(AdminReply::Failed { reason });
-        // The operator as the team's top admin (the hub sends these to `team_request` itself, with
-        // who is online; on the data directory nobody is).
-        if about_members(&req) {
+        // The operator as the team's top admin (the hub sends the members' requests to
+        // `team_request` itself, with who is online; on the data directory nobody is).
+        if about_members(&req) || about_projects(&req) {
             return self.team_request(ip, None, req, open, &|_| false);
         }
         if changes_files(&req) && !self.abuse.allow(ip, Action::Admin, self.clock()) {
@@ -303,14 +306,13 @@ impl Backend for Store {
             | Admin::RevokeInvite { .. }
             | Admin::SetMember { .. }
             | Admin::RemoveMember { .. }
-            | Admin::RenameMember { .. } => self.team_request(ip, None, req, open, &|_| false),
-            // A team's projects: not kept by this server yet.
-            Admin::TeamProjects
+            | Admin::RenameMember { .. }
+            | Admin::TeamProjects
             | Admin::CreateProject { .. }
             | Admin::RenameProject { .. }
             | Admin::RemoveProject { .. }
             | Admin::MoveFile { .. }
-            | Admin::PublishInto { .. } => failed("this server keeps no projects".into()),
+            | Admin::PublishInto { .. } => self.team_request(ip, None, req, open, &|_| false),
             Admin::Code { file, token } => self.set_code(&file, &token).map_or_else(failed, |code| AdminReply::Code { code }.into()),
             Admin::Owned { files } => self.owned(&files).into(),
             Admin::Team => self.team(open).into(),

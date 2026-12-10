@@ -34,7 +34,7 @@ pub(crate) fn crew(dir: &std::path::Path) -> Config {
 }
 
 /// One request with the server key (the operator).
-fn operator(dir: &std::path::Path, addr: SocketAddr, req: Admin) -> AdminReply {
+pub(crate) fn operator(dir: &std::path::Path, addr: SocketAddr, req: Admin) -> AdminReply {
     let mut replies = manage::request(&Endpoint::plain(addr.to_string()), &key(dir), vec![req], &NetLimits::default(), Duration::from_secs(10));
     replies.as_mut().map(|r| r.remove(0)).unwrap()
 }
@@ -59,13 +59,13 @@ pub(crate) fn redeem(addr: SocketAddr, code: &str, name: &str) -> Result<Members
 }
 
 /// A member joined with a fresh invitation: their key and who they are.
-fn member(dir: &std::path::Path, addr: SocketAddr, name: &str, access: Access, admin: bool) -> (String, MemberInfo) {
+pub(crate) fn member(dir: &std::path::Path, addr: SocketAddr, name: &str, access: Access, admin: bool) -> (String, MemberInfo) {
     let m = redeem(addr, &invitation(dir, addr, access, admin, 1, None), name).unwrap();
     (m.key, m.team.me)
 }
 
 /// A member connection opened with `key`, and the team it says.
-fn open_team(addr: SocketAddr, key: &str) -> Result<(Raw, TeamInfo), String> {
+pub(crate) fn open_team(addr: SocketAddr, key: &str) -> Result<(Raw, TeamInfo), String> {
     let mut raw = Raw::connect(addr);
     raw.send(&ClientMsg::OpenTeam(OpenTeam { protocol: PROTOCOL, client_version: figcraft_collab::message::client_version(), key: key.into() }));
     match raw.next() {
@@ -76,7 +76,7 @@ fn open_team(addr: SocketAddr, key: &str) -> Result<(Raw, TeamInfo), String> {
 }
 
 /// One request on a member connection.
-fn request(raw: &mut Raw, req: Admin) -> AdminReply {
+pub(crate) fn request(raw: &mut Raw, req: Admin) -> AdminReply {
     raw.send(&ClientMsg::Admin(req));
     match raw.next() {
         ServerMsg::Admin(r) => *r,
@@ -84,12 +84,12 @@ fn request(raw: &mut Raw, req: Admin) -> AdminReply {
     }
 }
 
-fn failed(reply: &AdminReply, why: &str) -> bool {
+pub(crate) fn failed(reply: &AdminReply, why: &str) -> bool {
     matches!(reply, AdminReply::Failed { reason } if reason.contains(why))
 }
 
 /// A new file of the team, published on member connection `raw`: its id.
-fn publish(raw: &mut Raw, name: &str) -> String {
+pub(crate) fn publish(raw: &mut Raw, name: &str) -> String {
     match request(raw, Admin::Publish { name: name.into(), snapshot: snapshot(name) }) {
         AdminReply::Files(files) if files.len() == 1 => files[0].id.clone(),
         other => panic!("not published: {other:?}"),

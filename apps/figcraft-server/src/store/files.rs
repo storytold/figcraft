@@ -11,9 +11,9 @@ impl Store {
         self.keep(name, snapshot, By::Operator, &|_| Ok(())).and_then(with_links).map(|(info, edit, view, _)| (info, edit, view))
     }
 
-    /// Keep a document team member `member` (an id) published: on the team list at once, never
-    /// expiring, with no share links (members join it with their keys) and the member kept as its
-    /// owner in `meta.json`.
+    /// Keep a document team member `member` (an id, or `operator` for the server key) published:
+    /// on the team list at once, never expiring, with no share links (members join it with their
+    /// keys) and the member kept as its owner in `meta.json`.
     pub fn publish_member(&mut self, member: &str, name: &str, snapshot: &[Change]) -> Result<FileInfo, String> {
         self.keep(name, snapshot, By::Member(member), &|_| Ok(())).map(|(info, ..)| info)
     }

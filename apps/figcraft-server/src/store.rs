@@ -19,6 +19,8 @@
 //! <data>/blocked.json            addresses the operator blocked
 //! <data>/reports.json            reports people sent about files
 //! <data>/members.json            the team's members and invitations (see `members`)
+//! <data>/projects.json           the team's projects and the project each file is in (see
+//!                                `projects`)
 //! ```
 //!
 //! A server open to the public ([`HostingConfig::open`]) also keeps files anyone published
@@ -61,6 +63,7 @@ mod journal;
 mod library;
 mod links;
 pub(crate) mod members;
+pub(crate) mod projects;
 pub(crate) mod team;
 
 pub use library::library_name;
@@ -212,7 +215,8 @@ struct Meta {
     /// list while it is kept.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     team: bool,
-    /// Published by this team member (an id): its owner.
+    /// Published by this team member (an id, or `operator`: the server key put it in the team):
+    /// its owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     member: Option<String>,
 }
@@ -427,6 +431,9 @@ pub struct Store {
     /// The team's members and invitations, or why `members.json` couldn't be read (then nobody
     /// joins or changes the team, and nothing is written over it).
     roster: Result<members::Roster, String>,
+    /// The team's projects, or why `projects.json` couldn't be read (then nobody changes them,
+    /// and nothing is written over it).
+    projects: Result<projects::Projects, String>,
     _lock: File,
 }
 
@@ -553,7 +560,7 @@ impl Store {
     /// `None` when someone else holds the directory.
     pub fn try_open(root: &Path, cfg: StoreConfig) -> Result<Option<Store>, String> {
         let Some(lock) = lock(root)? else { return Ok(None) };
-        for name in [KEY, BLOCKED, REPORTS, members::MEMBERS] {
+        for name in [KEY, BLOCKED, REPORTS, members::MEMBERS, projects::PROJECTS] {
             let _ = fs::remove_file(disk::temp_of(&root.join(name)));
         }
         let key = load_key(root)?;
@@ -582,6 +589,7 @@ impl Store {
             cut_short: Vec::new(),
             free: None,
             roster: members::load(root),
+            projects: projects::load(root),
             _lock: lock,
         };
         for problem in startup_problems {
@@ -589,6 +597,10 @@ impl Store {
         }
         if let Err(e) = &store.roster {
             let why = format!("{e}: team members can't join or be changed until it is restored (nothing is written over it)");
+            store.note(why);
+        }
+        if let Err(e) = &store.projects {
+            let why = format!("{e}: the team's projects can't be changed until it is restored (nothing is written over it)");
             store.note(why);
         }
         store.scan(&dir);
