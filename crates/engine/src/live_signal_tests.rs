@@ -242,6 +242,23 @@ fn a_hand_raised_back_is_a_high_five_when_the_host_says_so() {
 }
 
 #[test]
+fn your_hands_coming_back_late_end_as_the_host_sent_them() {
+    // You raise a hand to Hana, she raises hers back in time, and a gap later you raise another
+    // to her, all before anything comes back from the host.
+    let (mut s, script) = joined(true);
+    s.execute("collab.highFive", &json!({"peer": 1})).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(Signal::HIGH_FIVE_GAP_MS));
+    s.execute("collab.highFive", &json!({"peer": 1})).unwrap();
+    // Then it all arrives, in the host's order: your first hand, the high-five, your second hand.
+    push(&script, vec![Event::Signal(2, Signal::high_five(1)), Event::Signal(1, Signal::high_five_clap(2)), Event::Signal(2, Signal::high_five(1))]);
+    s.live_poll();
+    // Your newer hand waits, as everyone else sees it; Hana's high-five still plays.
+    let summary = s.live_summary();
+    assert_eq!(summary["highFive"], json!({"to": 1, "clapped": false}));
+    assert_eq!(summary["peers"][0]["highFive"], json!({"to": 2, "clapped": true}));
+}
+
+#[test]
 fn your_high_five_goes_to_someone_in_the_session_at_most_once_a_gap() {
     let (mut s, script) = joined(true);
     for bad in [json!({}), json!({"peer": "1"}), json!({"peer": -1}), json!({"peer": 2}), json!({"peer": 9}), json!({"peer": 1.5})] {

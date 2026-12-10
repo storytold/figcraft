@@ -98,12 +98,19 @@ impl Hands {
         self.raised.get(&who).is_none_or(|at| now.saturating_duration_since(*at) >= Duration::from_millis(Signal::HIGH_FIVE_GAP_MS))
     }
 
-    /// `from` raised a hand to `to` at `now`, waiting for one raised back. Whether two hands meet
-    /// isn't decided here: the host decides it on its clock ([`meet`](Self::meet)).
+    /// `from` raised a hand to `to` at `now`, waiting for one raised back, and may raise the next
+    /// one a gap later. Whether two hands meet isn't decided here: the host decides it on its
+    /// clock ([`meet`](Self::meet)).
     pub(crate) fn raise(&mut self, from: u32, to: u32, now: Instant) {
+        self.show(from, to, now);
+        self.raised.insert(from, now);
+    }
+
+    /// `from`'s hand to `to` shows from `now`, waiting (as the host passed it on: the gap is the
+    /// host's to keep).
+    fn show(&mut self, from: u32, to: u32, now: Instant) {
         self.by.retain(|_, h| h.stage(now).is_some());
         self.by.insert(from, Hand { to, at: now, clap: None });
-        self.raised.insert(from, now);
     }
 
     /// The host says `from`'s hand to `to` met the one `to` raised back: both play the high-five
@@ -115,7 +122,6 @@ impl Hands {
         self.by.insert(from, Hand { to, at: now, clap: Some(now) });
         let at = self.by.get(&to).filter(|h| h.to == from).map_or(now, |h| h.at);
         self.by.insert(to, Hand { to: from, at, clap: Some(now) });
-        self.raised.insert(from, now);
     }
 
     /// Whether `to` has a hand up for `from` here, still waiting: raising `from`'s back answers it
@@ -248,6 +254,8 @@ impl Session {
     /// host found it met the hand `to` raised back in time, on its clock; this app doesn't measure
     /// that again, nor the one-second gap, since hands passed on seconds apart can arrive here
     /// together (a busy network, a window in the background) and every app must show the same.
+    /// Each is taken in the order the host sent them, yours too: what yours shows before it comes
+    /// back is only feedback, and your next hand's gap counts from when you raised it.
     pub(super) fn live_hand_in(live: &mut super::Live, from: u32, to: u32, met: bool) {
         let me = live.info.as_ref().map(|i| i.me);
         let known = |id: u32| live.peers.contains_key(&id) || me == Some(id);
@@ -257,9 +265,8 @@ impl Session {
         let now = Instant::now();
         if met {
             live.hands.meet(from, to, now);
-        } else if me != Some(from) || live.hands.get(from, now).is_none_or(|h| h.to != to) {
-            // Yours, passed back still waiting, is already up here.
-            live.hands.raise(from, to, now);
+        } else {
+            live.hands.show(from, to, now);
         }
     }
 

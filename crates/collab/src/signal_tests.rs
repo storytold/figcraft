@@ -162,6 +162,25 @@ fn the_server_decides_whether_hands_meet_in_time() {
 }
 
 #[test]
+fn a_hand_raised_to_someone_who_left_never_meets() {
+    let mut s = server();
+    let (a, _) = s.join(hello(&client_version())).unwrap();
+    let (_, out) = s.join(hello(&client_version())).unwrap();
+    let Some(Outgoing::To(_, welcome)) = out.into_iter().next() else { panic!("no welcome") };
+    let mut b = Client::join(welcome).unwrap();
+    let ms = std::time::Duration::from_millis;
+    let t0 = std::time::Instant::now() + ms(Signal::HIGH_FIVE_WAIT_MS) * 10;
+    assert_eq!(s.high_five_ok(a, b.id(), t0), Some(false));
+    // B drops out and resumes under its id within the wait: the clients took a's hand down when
+    // b left, so b's raised back is no high-five.
+    s.leave(b.id());
+    let ClientMsg::Hello(h) = b.reconnect(hello(&client_version())) else { panic!("not a hello") };
+    assert_eq!(s.join(h).unwrap().0, b.id());
+    assert_eq!(s.high_five_ok(a, b.id(), t0 + ms(500)), None, "a keeps its gap");
+    assert_eq!(s.high_five_ok(b.id(), a, t0 + ms(1500)), Some(false));
+}
+
+#[test]
 fn high_fives_reach_only_clients_that_announce_them() {
     let mut s = server();
     let (a, _) = s.join(hello(&client_version())).unwrap();

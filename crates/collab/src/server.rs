@@ -650,6 +650,9 @@ impl Server {
         self.branch_versions_capable.remove(&id);
         self.design_review.remove(&id);
         self.high_fives.remove(&id);
+        // Hands raised to the leaver can't meet one any more (clients took them down; it may
+        // resume under the same id), but their senders keep their gap.
+        self.high_fives.values_mut().filter(|h| h.to == id).for_each(|h| h.met = true);
         if self.spotlight == Some(id) {
             self.spotlight = None;
         }

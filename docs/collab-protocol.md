@@ -536,7 +536,10 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   clock: it passes each hand on to everyone who reads high-fives, the sender included, marked
   `clap` when it met the other's. Apps play the high-five when that arrives and never match
   hands on their own clock, so hands held back by the network and delivered together, or late,
-  show the same high-fives on every screen. Reduced motion keeps the hands still, without the burst, and
+  show the same high-fives on every screen. Your own hand shows at once as feedback, and each
+  hand the host passes back replaces it, in the order the host sent them. When someone leaves,
+  the hands raised to them can no longer meet one, even if they come back under the same id.
+  Reduced motion keeps the hands still, without the burst, and
   makes them vanish without fading. A hand goes up at most once a second per person: the host
   drops the ones that come sooner, on its own clock, and each app keeps to it for its own hands
   (raising again sooner is refused before anything is sent). An app doesn't measure the gap again
