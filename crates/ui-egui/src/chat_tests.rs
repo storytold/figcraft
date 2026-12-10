@@ -330,40 +330,40 @@ fn the_documents_take_only_the_room_the_rest_of_a_request_leaves() {
 #[test]
 fn a_request_with_an_image_still_fits_when_the_file_has_long_documents() {
     let mut app = populated().expect("file");
-    let mut p = figcraft_agent::Provider::new("Stand-in", figcraft_agent::ApiKind::OpenAiCompletions, "http://127.0.0.1:9/v1");
+    // A small window, reported by the model's endpoint.
+    let (base, received) = stand_in(json!({"data": [{"id": "m", "context_window": 64_000, "max_output_tokens": 4_096}]})).expect("stand-in");
+    let mut p = figcraft_agent::Provider::new("Stand-in", figcraft_agent::ApiKind::OpenAiCompletions, &base);
     p.model = "m".into();
     p.api_key = "k".into();
     p.vision = true;
-    // The smallest window: the request gets MIN_REQUEST.
-    p.context_window = 0;
     app.chat.agents.providers.push(p.clone());
     let image = figcraft_agent::neutral::Image { mime: "image/png".into(), data: "A".repeat(15_000) };
     let words = "Rebuild this as editable layers";
     let context = crate::chat::request_context(&mut app, &[], words, std::slice::from_ref(&image));
     assert!(context.as_deref().is_some_and(|c| c.contains("Use the Button component")), "the documents still go, shortened");
-    // Nothing listens there: a request that fits fails on the connection, not on its size.
     let (bridge, remote) = figcraft_agent::bridge::pair("Test", Arc::new(|| {}));
     drop(bridge);
     let mut agent = figcraft_agent::Agent::new(p, remote);
-    let r = agent.run_turn_with(words, context, vec![image], &|_| {}, &Arc::new(std::sync::atomic::AtomicBool::new(false)));
-    assert!(!r.as_ref().is_err_and(|e| e.contains("too large")), "{r:?}");
+    let r = agent.run_turn_with(words, context, vec![image.clone()], &|_| {}, &Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    assert!(r.is_ok(), "{r:?}");
+    let body = received.recv_timeout(Duration::from_secs(10)).expect("the request reached the model");
+    assert!(body.contains("Use the Button component") && body.contains(&image.data) && body.contains(words), "documents, image and words sent");
 }
 
-#[test]
-fn an_agent_tab_request_carries_the_documents_in_its_provider_payload() {
+/// A stand-in OpenAI-compatible endpoint: `GET /models` gets `models`, and every chat request
+/// is handed over and answered "Done.".
+fn stand_in(models: serde_json::Value) -> Option<(String, std::sync::mpsc::Receiver<String>)> {
     use std::io::{BufRead, BufReader, Read, Write};
-    let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
-    node(&mut app.session, json!({"type": "document", "markdown": "# Voice\n\nNo exclamation marks, ever."})).expect("created");
-    let context = crate::chat::request_context(&mut app, &[], "Make a sign-up screen", &[]);
-
-    // A stand-in OpenAI-compatible endpoint that hands over each request body and answers "Done."
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
-    let addr = listener.local_addr().expect("addr");
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
+    let addr = listener.local_addr().ok()?;
     let (bodies, received) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
-            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let Ok(read) = stream.try_clone() else { continue };
+            let mut reader = BufReader::new(read);
+            let mut request = String::new();
+            let _ = reader.read_line(&mut request);
             let mut length = 0usize;
             loop {
                 let mut line = String::new();
@@ -378,27 +378,35 @@ fn an_agent_tab_request_carries_the_documents_in_its_provider_payload() {
             }
             let mut body = vec![0; length];
             let _ = reader.read_exact(&mut body);
-            let _ = bodies.send(String::from_utf8_lossy(&body).into_owned());
-            let sse = format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}]}));
-            let _ = write!(
-                stream,
-                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{sse}",
-                sse.len()
-            );
+            let (kind, reply) = if request.starts_with("GET") {
+                ("application/json", models.to_string())
+            } else {
+                let _ = bodies.send(String::from_utf8_lossy(&body).into_owned());
+                let done = json!({"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}]});
+                ("text/event-stream", format!("data: {done}\n\ndata: [DONE]\n\n"))
+            };
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len());
             let _ = stream.flush();
         }
     });
+    Some((format!("http://{addr}/v1"), received))
+}
 
-    let mut p = figcraft_agent::Provider::new("Stand-in", figcraft_agent::ApiKind::OpenAiCompletions, &format!("http://{addr}/v1"));
+#[test]
+fn an_agent_tab_request_carries_the_documents_in_its_provider_payload() {
+    let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+    node(&mut app.session, json!({"type": "document", "markdown": "# Voice\n\nNo exclamation marks, ever."})).expect("created");
+    let context = crate::chat::request_context(&mut app, &[], "Make a sign-up screen", &[]);
+
+    let (base, received) = stand_in(json!({"data": []})).expect("stand-in");
+    let mut p = figcraft_agent::Provider::new("Stand-in", figcraft_agent::ApiKind::OpenAiCompletions, &base);
     p.model = "m".into();
     p.api_key = "k".into();
     let (bridge, remote) = figcraft_agent::bridge::pair("Test", Arc::new(|| {}));
     drop(bridge);
     let mut agent = figcraft_agent::Agent::new(p, remote);
     let _ = agent.run_turn("Make a sign-up screen", context, &|_| {}, &Arc::new(std::sync::atomic::AtomicBool::new(false)));
-    // The agent first asks for the model's limits (a GET, no body); the chat request follows.
-    let body =
-        std::iter::from_fn(|| received.recv_timeout(Duration::from_secs(10)).ok()).find(|b| !b.is_empty()).expect("a request reached the endpoint");
+    let body = received.recv_timeout(Duration::from_secs(10)).expect("a request reached the endpoint");
     assert!(body.contains("No exclamation marks, ever.") && body.contains("Make a sign-up screen"), "{body}");
 }
 

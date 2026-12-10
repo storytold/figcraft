@@ -28,6 +28,9 @@ const CHARS_PER_TOKEN: usize = 3;
 /// The most output a request asks for when the model reports a larger limit: room for a long
 /// answer without giving most of the context window to it.
 const OUTPUT_CAP: u32 = 32_768;
+/// What one image counts as against the budget: providers scale an image down and charge it by
+/// its pixels, about 1,600 tokens at most, however many bytes its encoding takes.
+const IMAGE_CHARS: usize = 1_600 * CHARS_PER_TOKEN;
 /// Tool output longer than this is clipped before the model sees it.
 const TOOL_TEXT_MAX: usize = 60_000;
 /// Characters of request the panel sizes what it attaches to, so a request also fits a model with
@@ -834,9 +837,9 @@ fn message_chars(m: &Message) -> usize {
         .iter()
         .map(|b| match b {
             Block::Text(t) => t.len(),
-            Block::Image(i) => i.data.len(),
+            Block::Image(_) => IMAGE_CHARS,
             Block::ToolCall { name, args, .. } => name.len() + args.to_string().len(),
-            Block::ToolResult { text, images, .. } => text.len() + images.iter().map(|i| i.data.len()).sum::<usize>(),
+            Block::ToolResult { text, images, .. } => text.len() + images.len() * IMAGE_CHARS,
         })
         .sum()
 }
@@ -1307,7 +1310,8 @@ mod tests {
         let mut agent = agent_for("https://example.test/v1", "m");
         report(&mut agent, ModelLimits::default());
         let budget = agent.budget();
-        let image = crate::neutral::Image { mime: "image/png".into(), data: "A".repeat(budget / 4) };
+        let image = crate::neutral::Image { mime: "image/png".into(), data: "AAAA".into() };
+        let per_step = budget / (12 * IMAGE_CHARS) + 1;
         agent.messages = (0..12)
             .map(|_| Message {
                 role: Role::User,
@@ -1316,7 +1320,7 @@ mod tests {
                     name: "screenshot".into(),
                     ok: true,
                     text: "x".repeat(budget / 20),
-                    images: vec![image.clone()],
+                    images: vec![image.clone(); per_step],
                 }],
             })
             .collect();
@@ -1415,18 +1419,21 @@ mod tests {
         assert_eq!(max_steps_from(Some("99999999999999999999999")), MAX_STEPS_CEILING);
     }
 
-    /// A stand-in OpenAI-compatible endpoint whose every answer asks for one more tool call;
-    /// returns its address and how many requests it has answered.
-    fn endless_tool_caller() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    /// A stand-in OpenAI-compatible endpoint: `GET /models` gets `models`, and the n-th chat
+    /// request gets the streamed chunk `answer(n)`. Returns its address and the chat request
+    /// bodies it received.
+    fn stand_in(models: Value, answer: impl Fn(usize) -> Value + Send + 'static) -> (String, std::sync::mpsc::Receiver<String>) {
         use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
         let addr = listener.local_addr().expect("addr");
-        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let seen = count.clone();
+        let (bodies, received) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
+            let mut n = 0;
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
                 let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                let mut request = String::new();
+                let _ = reader.read_line(&mut request);
                 let mut length = 0usize;
                 loop {
                     let mut line = String::new();
@@ -1441,38 +1448,68 @@ mod tests {
                 }
                 let mut body = vec![0; length];
                 let _ = reader.read_exact(&mut body);
-                let n = seen.fetch_add(1, Ordering::SeqCst);
-                let call = json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": format!("c{n}"),
-                    "function": {"name": crate::skills::TOOL_NAME, "arguments": "{\"name\":\"none\"}"}}]}, "finish_reason": "tool_calls"}]});
-                let sse = format!("data: {call}\n\ndata: [DONE]\n\n");
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{sse}",
-                    sse.len()
-                );
+                let (kind, reply) = if request.starts_with("GET") {
+                    ("application/json", models.to_string())
+                } else {
+                    let _ = bodies.send(String::from_utf8_lossy(&body).into_owned());
+                    n += 1;
+                    ("text/event-stream", format!("data: {}\n\ndata: [DONE]\n\n", answer(n)))
+                };
+                let _ =
+                    write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len());
                 let _ = stream.flush();
             }
         });
-        (format!("http://{addr}/v1"), count)
+        (format!("http://{addr}/v1"), received)
+    }
+
+    fn stand_in_agent(base: &str, model: &str) -> Agent {
+        let mut agent = agent_for(base, model);
+        agent.provider.api_key = "k".into();
+        agent
     }
 
     #[test]
     fn a_turn_stops_at_the_configured_step_limit() {
-        let (base, count) = endless_tool_caller();
-        let mut p = Provider::new("Stand-in", ApiKind::OpenAiCompletions, &base);
-        p.model = "m".into();
-        p.api_key = "k".into();
-        let (bridge, remote) = crate::bridge::pair("Test", Arc::new(|| {}));
-        drop(bridge);
-        let mut agent = Agent::new(p, remote);
+        // Every answer asks for one more tool call.
+        let (base, bodies) = stand_in(json!({"data": []}), |n| {
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": format!("c{n}"),
+                "function": {"name": crate::skills::TOOL_NAME, "arguments": "{\"name\":\"none\"}"}}]}, "finish_reason": "tool_calls"}]})
+        });
+        let mut agent = stand_in_agent(&base, "m");
         agent.max_steps = 3;
-        // The model's limits already looked up, so the stand-in counts model steps only.
-        report(&mut agent, ModelLimits::default());
         let cancel = Arc::new(AtomicBool::new(false));
         let err = agent.run_turn("go", None, &|_| {}, &cancel).expect_err("the limit ends the turn");
         assert!(err.contains("after 3 steps"), "{err}");
         assert!(err.contains(MAX_STEPS_ENV), "the message says how to raise it: {err}");
-        assert_eq!(count.load(Ordering::SeqCst), 3, "one request per step, no more");
+        assert_eq!(bodies.try_iter().count(), 3, "one request per step, no more");
+    }
+
+    #[test]
+    fn a_request_too_large_for_the_stored_window_reaches_a_model_that_reports_room_for_it() {
+        let models = json!({"data": [{"id": "deepseek-flash", "context_window": 1_048_576, "max_output_tokens": 393_216}]});
+        let (base, bodies) = stand_in(models, |_| json!({"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}]}));
+        let mut agent = stand_in_agent(&base, "deepseek-flash");
+        let stored = agent.budget();
+        let context = "d".repeat(stored + 100_000);
+        let cancel = Arc::new(AtomicBool::new(false));
+        agent.run_turn("go", Some(context.clone()), &|_| {}, &cancel).expect("sent and answered");
+        let body: Value = serde_json::from_str(&bodies.try_recv().expect("the request reached the model")).expect("json");
+        assert!(body.to_string().contains(&context), "sent whole");
+        assert_eq!(body["max_tokens"], OUTPUT_CAP, "a long answer is asked for");
+    }
+
+    #[test]
+    fn a_large_screenshot_among_the_last_steps_leaves_the_conversation_usable() {
+        let mut agent = agent_for("https://example.test/v1", "m");
+        report(&mut agent, ModelLimits::default());
+        // The self-review's look at the canvas: a detailed PNG far longer than the budget.
+        let png = crate::neutral::Image { mime: "image/png".into(), data: "A".repeat(agent.budget() * 2) };
+        agent.messages.push(Message::user_text("make a card"));
+        agent.messages.push(Message { role: Role::User, blocks: vec![Block::Text(REVIEW_PROMPT.into()), Block::Image(png)] });
+        assert!(agent.sendable().is_ok(), "the review step goes out");
+        agent.messages.push(Message::user_text("now a darker one"));
+        assert!(agent.sendable().is_ok(), "and the requests after it");
     }
 
     #[test]

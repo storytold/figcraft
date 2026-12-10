@@ -255,7 +255,9 @@ after a minute, and at once when the connection changes. A lookup that takes lon
 seconds counts as failed, and Stop ends the request at once while it waits. The answer may use the reported output
 limit up to 32,768 tokens (or a higher `maxTokens` saved on the connection), never more than half
 the context window; an OpenAI-compatible request sends it as `max_tokens` only when the endpoint
-reported one. The conversation is sized at about three characters a token: the window less the
+reported one. The conversation is sized at about three characters a token, and each image as
+about 1,600 tokens, which is what providers charge for a scaled-down image whatever its encoded
+size: the window less the
 answer's output limit (and at least 24,000 characters where half the window has them) and less the
 instructions and tool definitions every request carries, up to 800,000 characters. A request
 larger than that is refused before it is sent, and a window with no room left at all refuses
