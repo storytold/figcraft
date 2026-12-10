@@ -242,12 +242,23 @@ fn all_layout_grids(app: &FigApp, painter: &egui::Painter, doc: &Document, board
     }
 }
 
-/// The outlines of the frames above layer `c` that clip its content and cut into its box (one
-/// that holds the box whole changes nothing and is left out); `None` when one leaves it nothing.
+/// The outlines of the frames above layer `c` that clip its content and cut into what its grids
+/// cover (one that holds it whole changes nothing and is left out); `None` when one leaves it
+/// nothing. What the grids cover is the frame's box and every visible band, since fixed-size
+/// columns and rows can reach past the frame.
 fn clip_areas(doc: &Document, c: NodeId, tolerance: f64) -> Option<Vec<ClipArea>> {
     let n = doc.node(c)?;
     let w = doc.world_transform(c);
-    let quad: Vec<Point> = [(0.0, 0.0), (n.width, 0.0), (n.width, n.height), (0.0, n.height)].iter().map(|(x, y)| w * Point::new(*x, *y)).collect();
+    let covered = n
+        .grids
+        .iter()
+        .filter(|g| g.visible)
+        .flat_map(|g| figcraft_layout::grid_lines(g, n.width, n.height))
+        .fold(figcraft_geom::Rect::new(0.0, 0.0, n.width, n.height), |b, r| b.union(r.abs()));
+    let quad: Vec<Point> = [(covered.x0, covered.y0), (covered.x1, covered.y0), (covered.x1, covered.y1), (covered.x0, covered.y1)]
+        .iter()
+        .map(|(x, y)| w * Point::new(*x, *y))
+        .collect();
     let whole = area(&quad);
     let mut out = Vec::new();
     for a in doc.ancestors(c).into_iter().filter_map(|a| doc.node(a)).filter(|a| a.clip && a.kind.is_frame_like()) {

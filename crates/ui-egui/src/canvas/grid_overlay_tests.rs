@@ -320,6 +320,26 @@ fn opaque_columns_cut_by_rounded_corners_stay_outlines_inside_the_outline() {
 }
 
 #[test]
+fn fixed_size_bands_reaching_past_their_frame_stay_inside_the_clipping_parent() {
+    for kind in ["columns", "rows"] {
+        let mut s = Session::new();
+        let outer = frame_at(&mut s, None, 0, 0);
+        // Wholly inside the outer frame, with bands far wider than itself.
+        let inner = id(s.execute("node.create", &json!({"type": "frame", "x": 20, "y": 20, "width": 40, "height": 40, "parent": outer})).unwrap());
+        let (mut app, ctx) = app(s);
+        let before = drawn_points(&app, &ctx);
+        let wide = json!({"kind": kind, "align": "min", "count": 2, "size": 60, "gutter": 10, "offset": 0});
+        app.session.execute("grid.add", &json!({"ids": [inner], "grid": wide})).unwrap();
+        let grid = added(&before, drawn_points(&app, &ctx));
+        assert!(!grid.is_empty(), "{kind}: the bands show");
+        let outer_on_screen = Rect::from_two_pos(app.to_screen(0.0, 0.0), app.to_screen(100.0, 100.0)).expand(0.5);
+        for p in grid.iter().flatten() {
+            assert!(outer_on_screen.contains(*p), "{kind}: {p:?} is outside the clipping parent");
+        }
+    }
+}
+
+#[test]
 fn a_line_along_a_strip_boundary_comes_back_once() {
     use figcraft_geom::Point;
     // A circle's outline has a vertex at its middle height, where two strips meet.
