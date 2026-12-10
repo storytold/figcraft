@@ -268,6 +268,11 @@ pub enum Entry {
     /// A page's motion timeline settings (value:
     /// [`TimelineSettings`](figcraft_doc::anim::motion::TimelineSettings)).
     Timeline(NodeId),
+    /// A key a plugin keeps on the document, by plugin id and key (value: the string;
+    /// `document.setPluginData`). Each key syncs on its own, so two people's writes both stay.
+    /// Kept last, like [`DocProp::DesignReview`]; read only by peers that announce
+    /// [`crate::message::PLUGIN_DATA`].
+    PluginData(String, String),
 }
 
 /// One synced value a change writes: a node property, a document-level property or a
@@ -347,15 +352,41 @@ impl Change {
 
     /// Whether this writes the file's design review settings: a batch carrying one can't be read
     /// by a peer that doesn't announce [`crate::message::DESIGN_REVIEW`], so the server keeps it
-    /// out of what it sends them ([`Self::without_design_review`]).
+    /// out of what it sends them ([`Reads::keep`]).
     pub(crate) fn is_design_review(&self) -> bool {
         matches!(self, Change::SetDoc { prop: DocProp::DesignReview, .. })
     }
+}
 
-    /// `changes` without the review-setting edits: what an older peer reads of a batch (its other
-    /// edits, order kept), or of a catch-up delta or snapshot.
-    pub(crate) fn without_design_review(changes: Vec<Self>) -> Vec<Self> {
-        changes.into_iter().filter(|c| !c.is_design_review()).collect()
+/// Which of the document properties and entries added after the protocol a peer can decode, by the words its
+/// client version announces: the server keeps the others out of everything it sends that peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Reads {
+    /// [`DocProp::DesignReview`] ([`crate::message::DESIGN_REVIEW`]).
+    pub design_review: bool,
+    /// [`Entry::PluginData`] ([`crate::message::PLUGIN_DATA`]).
+    pub plugin_data: bool,
+}
+
+impl Reads {
+    pub(crate) const ALL: Reads = Reads { design_review: true, plugin_data: true };
+
+    pub(crate) fn of(client_version: &str) -> Self {
+        Reads { design_review: crate::message::reads_design_review(client_version), plugin_data: crate::message::reads_plugin_data(client_version) }
+    }
+
+    /// Whether the peer can decode `change`.
+    pub(crate) fn reads(self, change: &Change) -> bool {
+        match change {
+            c if c.is_design_review() => self.design_review,
+            Change::Put { entry: Entry::PluginData(..), .. } | Change::Remove { entry: Entry::PluginData(..) } => self.plugin_data,
+            _ => true,
+        }
+    }
+
+    /// What the peer reads of `changes` (a batch, a catch-up delta or snapshot), order kept.
+    pub(crate) fn keep(self, changes: Vec<Change>) -> Vec<Change> {
+        if self == Self::ALL { changes } else { changes.into_iter().filter(|c| self.reads(c)).collect() }
     }
 }
 
@@ -367,7 +398,7 @@ impl Entry {
             Entry::Comment(_) => Some(Family::Comments),
             Entry::Collection(_) => Some(Family::Collections),
             Entry::Variable(_) => Some(Family::Variables),
-            Entry::DevSnapshot(_) | Entry::Image(_) | Entry::Ballot(_) | Entry::Timeline(_) => None,
+            Entry::DevSnapshot(_) | Entry::Image(_) | Entry::Ballot(_) | Entry::Timeline(_) | Entry::PluginData(..) => None,
         }
     }
 
@@ -382,7 +413,7 @@ impl Entry {
             Entry::Variable(id) => Some(id_space(id, VARIABLE_ID_PREFIX)),
             Entry::Collection(id) => Some(id_space(id, COLLECTION_ID_PREFIX)),
             Entry::Comment(id) => Some(space_of(*id)),
-            Entry::DevSnapshot(_) | Entry::Image(_) | Entry::Ballot(_) | Entry::Timeline(_) => None,
+            Entry::DevSnapshot(_) | Entry::Image(_) | Entry::Ballot(_) | Entry::Timeline(_) | Entry::PluginData(..) => None,
         }
     }
 
@@ -397,6 +428,7 @@ impl Entry {
             Entry::Image(hash) => format!("image {hash}"),
             Entry::Ballot(voter) => format!("ballot of {voter}"),
             Entry::Timeline(page) => format!("timeline of {page}"),
+            Entry::PluginData(plugin, key) => format!("{plugin}'s document data {key}"),
         }
     }
 
@@ -407,7 +439,7 @@ impl Entry {
             Entry::Comment(_) => Some(Family::Comments),
             Entry::Collection(_) => Some(Family::Collections),
             Entry::Variable(_) => Some(Family::Variables),
-            Entry::DevSnapshot(_) | Entry::Image(_) | Entry::Ballot(_) | Entry::Timeline(_) => None,
+            Entry::DevSnapshot(_) | Entry::Image(_) | Entry::Ballot(_) | Entry::Timeline(_) | Entry::PluginData(..) => None,
         }
     }
 }

@@ -692,8 +692,11 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   needs to; closing one asks about unsaved changes; `window.new`, `window.list`, `window.focus` and
   `window` on any control request.
 - **Missing:** wide-gamut colour on the canvas (egui draws sRGB, so P3 colours outside sRGB clip on
-  screen; exports keep them); a screen-reader tree in windows other than the main one (eframe 0.37
-  gives only the main window one; verified in the fork's viewport setup).
+  screen; exports keep them).
+- **Landed (2026-12-10):** every window, the presentation's and the popped-out preview's included,
+  publishes its own screen-reader tree (the pinned eframe fork gives each window its own AccessKit
+  adapter), so files, presentations and the preview no longer stay in the main window while a
+  screen reader runs.
 - **Landed (2026-12-04, #173):** window places, sizes, states and screens are restored at the next
   start with their tabs and panels (session restore).
 - **Estimate:** 4–8 h.

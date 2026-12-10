@@ -470,6 +470,34 @@ top image paint, or the one at `index`) returns `{image, format, width, height, 
 about 12 MB (16 MB once encoded, the largest reply) is refused before it is read. `image.replace` with `data` puts an image
 back, keeping the paint's fill mode, crop and adjustments.
 
+## Data in the document
+
+A plugin can keep its own data in the document, as string keys and values, in two places:
+
+- On a layer (pages included): `node.set {ids, props: {pluginData: {key: value}}}` (a `null` value
+  removes a key); `node.get` reports `pluginData: {key: value}` (values as strings) when a layer
+  has any.
+- On the document itself, apart from any layer:
+
+| Command | Params | Does |
+|---|---|---|
+| `document.pluginData` | `{key?}` | The plugin's own document data: `{plugin, data: {key: value}}`, or with `key` `{plugin, key, value}` (`value` null when the key isn't set). Needs only read access. |
+| `document.setPluginData` | `{key, value}` | Sets `key` to `value` (a string; `null` removes the key) as one undo step, and returns `{plugin, key, value}`. Writing the value a key already has, or removing a key that isn't there, changes nothing. Needs `write` access. |
+
+Each plugin's document data is its own: FigCraft fills in the plugin's id, and a call that names
+another plugin's (`plugin`) is refused, so no plugin reads or overwrites another's. Keys and plugin
+ids are 1–128 characters without control characters, a value is at most 64 KB, and one plugin
+keeps at most 256 KB (keys and values) in a document, for at most 256 plugins; a call past these,
+or with a value that isn't a string, is refused and changes nothing. The data is saved in the
+`.figcraft` file (a file from an older FigCraft opens without any, and an older FigCraft opens the
+file without it), goes back with undo, and in a live session reaches everyone in the file key by
+key, so two people writing different keys both keep their write (people on an older FigCraft don't
+get it). A read-only document (a view link, a version preview) refuses the writes and still
+answers the reads.
+
+Outside plugins (the command line, the control channel, MCP), both commands take the plugin's id
+as `plugin`: `document.pluginData {plugin, key?}`, `document.setPluginData {plugin, key, value}`.
+
 ## What a plugin can't do
 
 Whatever its manifest says, FigCraft refuses these calls (the plugin gets the refusal as an error
@@ -802,7 +830,3 @@ import what you need from `figcraft`.
 - The web: one request at a time while the app waits, with no streaming either way; a plugin
   can't set credentials headers such as `Authorization` or `Cookie`; and a plugin that sends data
   (API 12) can't be listed in or installed from a plugin directory.
-- Data in the document: plugins keep data on layers (pages included) with `node.set {props:
-  {pluginData: {key: value}}}` (a `null` value removes a key) and read it back with `node.get`, which
-  reports `pluginData: {key: value}` (values as strings) when a layer has any; there is no separate
-  per-document store.

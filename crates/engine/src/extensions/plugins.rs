@@ -341,6 +341,17 @@ fn writes_widget_data(params: &Value, depth: usize) -> bool {
         }
 }
 
+/// `params` of a document plugin data command, aimed at plugin `m`'s own data: a plugin can't name
+/// another's.
+fn own_data(m: &Manifest, mut params: Value) -> std::result::Result<Value, String> {
+    let Some(p) = params.as_object_mut() else { return Err("params must be an object".into()) };
+    if p.get("plugin").is_some_and(|id| !id.is_null() && id.as_str() != Some(m.id.as_str())) {
+        return Err(format!("{} can only reach its own document data: leave out `plugin`", m.name));
+    }
+    p.insert("plugin".into(), json!(m.id));
+    Ok(params)
+}
+
 /// The sandbox's view of the session: commands go through [`refusal`] and run as nested groups,
 /// so a refused one leaves nothing behind.
 struct EngineHost<'s> {
@@ -413,6 +424,7 @@ impl figcraft_plugin::Host for EngineHost<'_> {
                 Adding::Shipped(params, own) => (params, own, false),
                 Adding::Team(params) => (params, false, true),
             },
+            crate::plugin_store::READ | crate::plugin_store::WRITE => (own_data(self.manifest, params)?, false, false),
             _ => (params, false, false),
         };
         let checks = if command == "library.check" { Some(team_checks(self.s, self.manifest, &params)?) } else { None };

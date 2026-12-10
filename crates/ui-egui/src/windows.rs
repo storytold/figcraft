@@ -320,18 +320,10 @@ fn exchange(app: &mut FigApp, p: &mut Pane) {
 
 /// Open a window (`window.new`) with open file `index` moved into it, the file at `path`, or a new
 /// file, at screen point `at` (else beside this window). Returns its id. With one window (the
-/// browser) or a screen reader running, a file opens as a tab here instead (and the error says so).
+/// browser) a file opens as a tab here instead (and the error says so). Every window publishes its
+/// own screen-reader tree, so a screen reader running changes nothing.
 pub fn open(app: &mut FigApp, ctx: &Context, index: Option<usize>, path: Option<&str>, at: Option<Pos2>) -> Result<u64, String> {
-    // shortcut: eframe 0.37 gives only the main window an AccessKit adapter, so other windows have
-    // no screen-reader tree; while a screen reader runs files stay tabs here. Upgrade when eframe
-    // adapts every viewport.
-    let one = if ctx.embed_viewports() {
-        Some("This build has one window: files open as tabs")
-    } else if crate::a11y::active(ctx) {
-        Some("With a screen reader running, files open as tabs in the main window")
-    } else {
-        None
-    };
+    let one = ctx.embed_viewports().then_some("This build has one window: files open as tabs");
     let uid = match (index, path) {
         (Some(i), _) => match (app.session.docs.get(i), one) {
             (Some(_), Some(why)) => return Err(why.into()),
