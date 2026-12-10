@@ -109,8 +109,9 @@ impl Store {
     /// Keep `next` as the archived files (nothing changes when it can't be written). What it says
     /// about files that are gone is forgotten on the way.
     fn keep_team_files(&mut self, mut next: TeamFiles) -> Result<(), String> {
-        // A file skipped at startup (damaged) keeps its mark: it may be restored.
-        next.archived.retain(|file, _| self.files.contains_key(file) || self.dir(file).exists());
+        // A file skipped at startup (damaged) keeps its mark: it may be restored. So does one
+        // whose folder can't be looked at: only a folder surely gone drops it.
+        next.archived.retain(|file, _| self.files.contains_key(file) || self.dir(file).try_exists().unwrap_or(true));
         write_json(&self.root.join(TEAM_FILES), &next).map_err(|e| format!("couldn't keep the team's archived files: {e}"))?;
         self.team_files = Ok(next);
         Ok(())
