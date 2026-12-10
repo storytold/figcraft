@@ -2451,8 +2451,11 @@ key (the member was taken out), says so in the error or in `team.files`' `state`
 - `team.join {link, name?}` joins the team an invitation link names
   (`figcraft://team?server=…&invite=<code>`, with `&cert=…` for a server with a certificate of its
   own, or the browser's `<web>#team=<link>`) as `name` (1 to 64 characters; default: your name in
-  Preferences) → the team as `team.list` gives it. One membership per server; a wrong, used-up or
-  expired invitation, or a name someone in the team goes by, is the server's refusal.
+  Preferences) → the team as `team.list` gives it, with `device`. One membership per server; a wrong,
+  used-up or expired invitation, or a name someone in the team goes by, is the server's refusal. A
+  device link (the same link ending in `&device=1`, from `team.linkDevice`) adds this session to
+  the member it was made for: no `name` is asked or sent, they keep their name and access
+  (`device: true`), and it takes the place of a membership this session had on that server.
 - `team.list {}` → `{teams: [{team, host, name, member, me, access, admin, web, joined, files,
   problem, removed}], max}`: the teams this session is a member of, as last heard (no network).
 - `team.files {team}` → `{team, name, access, admin, web, state: listed | offline, reason, removed,
@@ -2489,8 +2492,9 @@ key (the member was taken out), says so in the error or in `team.files`' `state`
   file, project}` (`project` an id, or null for none; it must be given) and, for the team's admins,
   `team.removeProject {team, id}` → `{removed, files}` (its files stay in the team, in no
   project). A server older than projects answers them with an error that says so.
-- `team.members {team}` → `{team, me, admin, members: [{id, name, access, admin, joined, online,
-  me}], max}`.
+- `team.members {team}` → `{team, me, admin, members: [{id, name, role, access, admin, joined,
+  online, me}], max}`. `role` is `admin` (edits too, invites people and changes members), `edit`,
+  `comment` or `view`; one member on several devices is listed once.
 - `team.invite {team, access, admin?, label?, maxUses?, days?}` → `{id, link, web, access, admin,
   label, uses, maxUses, expires, created}`: a new invitation (by default for one person,
   `maxUses` 1, 0 being any number; `days` 0, the default: it never stops). `link` carries the invitation's code, shown this
@@ -2499,6 +2503,15 @@ key (the member was taken out), says so in the error or in `team.files`' `state`
   without codes), `team.revokeInvite {team, id}`, `team.setMember {team, id, access, admin?}`
   (their open files close and they join again with the new access) and `team.removeMember {team,
   id}` (their key stops working).
+- `team.setRole {team, id, role}` (`admin`, `edit`, `comment` or `view`) → `{id, role, access,
+  admin}` is `team.setMember` by one choice, for the team's admins; its server keeps at least one
+  admin.
+- `team.linkDevice {team, member?, days?}` → `{id, link, web, member, name, you, expires}`: a link
+  that signs one more computer or browser in as yourself (or, for a team admin, as `member`), with
+  that member's name and access. It works once, for `days` (1 to 30; default 7, as the server
+  decides); `link` ends in `&device=1` and carries a code shown this once, `web` is the same for the
+  browser. Until it is used it shows among the team's invitations (as "Another device for <name>");
+  removing the member ends every device's key.
 - `team.rename {team, id?, name}` renames yourself (no `id`), or anyone for a team admin.
 - `team.leave {team, forget?}` → `{left, team, onServer}` takes you out of the team on its server,
   then forgets the team and its key here; a key the server no longer knows is forgotten as well,
