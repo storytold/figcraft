@@ -183,6 +183,13 @@ fn text_hyperlinks_become_link_annotations() {
     assert!(s.contains("/Subtype/Image"), "{s}");
     assert_eq!(s.matches("/Subtype/Link").count(), 1, "{s}");
     assert!(s.contains(&format!("/Rect[{rect}]")), "{s}");
+    // A shown mask's text is drawn, links and all; a hidden one's isn't.
+    for (shown, links) in [(true, 1), (false, 0)] {
+        let n = d.get_mut(t).unwrap();
+        (n.is_mask, n.show_mask) = (true, shown);
+        let s = text(&export_pdf(&d, &[f], &PdfOptions::default()).unwrap());
+        assert_eq!(s.matches("/Subtype/Link").count(), links, "shown: {shown}: {s}");
+    }
 }
 
 #[test]

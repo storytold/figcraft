@@ -451,6 +451,12 @@ fn plus_darker_reaches_into_the_print_bleed() {
     d.get_mut(pane).unwrap().transform = figcraft_geom::Affine::translate((242.0, 40.0));
     let only = at(&bleed(&d, f), 245.0, 80.0);
     assert!(close(only, past), "{only:?} {past:?}");
+    // In an auto layout drawn last child first, the frame's fill still lies under every child.
+    d.get_mut(pane).unwrap().transform = figcraft_geom::Affine::translate((170.0, 40.0));
+    d.get_mut(f).unwrap().layout = Some(figcraft_doc::AutoLayout { reverse_z: true, ..Default::default() });
+    let back = bleed(&d, f);
+    let (inside, past) = (at(&back, 200.0, 80.0), at(&back, 245.0, 80.0));
+    assert!(close(inside, past) && inside[3] == 255 && inside[1] <= 2, "reversed: {inside:?} {past:?}");
     // A plus-darker frame fills its bleed too.
     let (mut d, f, ..) = scene(false);
     d.get_mut(f).unwrap().blend = BlendMode::PlusDarker;

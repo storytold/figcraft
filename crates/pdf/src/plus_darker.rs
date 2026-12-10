@@ -112,7 +112,8 @@ impl Exporter<'_> {
     }
 
     /// The hyperlinks of the text in layer `id` (at `xf`, `depth` deep), drawn as an image: noted
-    /// as its vectors would note them (not inside a soft mask, where nothing is clickable).
+    /// as its vectors would note them (not inside a soft mask, where nothing is clickable; a mask
+    /// layer's own text only when the mask is shown).
     pub(crate) fn plus_darker_links(&mut self, id: NodeId, xf: figcraft_geom::Affine, depth: usize) {
         let doc = self.doc;
         let Some(n) = doc.node(id) else { return };
@@ -126,7 +127,7 @@ impl Exporter<'_> {
             if let Some(cn) = doc.node(*c)
                 && cn.visible
                 && cn.opacity > 0.0
-                && !cn.is_mask
+                && (!cn.is_mask || cn.show_mask)
             {
                 self.plus_darker_links(*c, xf * cn.transform, depth + 1);
             }
@@ -418,6 +419,19 @@ fn with_bleed(doc: &Document, root: NodeId, b: f64) -> Option<Document> {
     use figcraft_geom::kurbo::Shape;
     let n = doc.node(root).filter(|n| n.kind.is_frame_like())?;
     let mut d = doc.clone();
+    // Its children go into a pass-through group, in the order they are drawn, so their order
+    // (reversed in some auto layouts) and their masks stay among themselves.
+    let order: Vec<NodeId> = n.paint_order().collect();
+    if !order.is_empty() {
+        let g = d.create(root, NodeKind::Group, "", 0.0, 0.0, 0.0, 0.0).ok()?;
+        d.node_mut(g)?.blend = BlendMode::PassThrough;
+        for c in order {
+            d.reparent(c, g, None).ok()?;
+        }
+    }
+    if let Some(l) = d.node_mut(root)?.layout.as_mut() {
+        l.reverse_z = false;
+    }
     // The frame's fills and strokes become layers of their own in it, as plain layers at its box:
     // the fills first, the strokes over its children when it clips, else under them.
     let mut part = |at: Option<usize>, kind: NodeKind, fills: bool, grow: f64| -> Option<()> {
@@ -441,6 +455,7 @@ fn with_bleed(doc: &Document, root: NodeId, b: f64) -> Option<Document> {
             blend: BlendMode::Normal,
             is_mask: false,
             clip: false,
+            layout: None,
             ..n.clone()
         };
         Some(())
