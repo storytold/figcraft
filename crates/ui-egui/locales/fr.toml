@@ -1273,6 +1273,7 @@ status = "draft — needs native review"
 "Section color" = "Couleur de la section"
 "Sections" = "Sections"
 "See all templates" = "Voir tous les modèles"
+"See all {n} colors" = { one = "Voir {n} couleur", many = "Voir les {n} de couleurs", other = "Voir les {n} couleurs" }
 "Select a frame and add a starting point to present it as a flow." = "Sélectionnez un cadre et ajoutez un point de départ pour le présenter comme un flux."
 "Select a frame to preview it" = "Sélectionnez un cadre pour le prévisualiser"
 "Select a layer to see its properties and code" = "Sélectionnez un calque pour voir ses propriétés et son code"
@@ -2525,6 +2526,13 @@ status = "draft — needs native review"
 "The drawing can't be read. Clear it and draw again." = "Le dessin est illisible. Effacez-le et dessinez à nouveau."
 "Getting the icons ready to compare with your drawing…" = "Préparation des icônes pour les comparer à votre dessin…"
 "None of these icons could be compared with a drawing. Search them by name instead." = "Aucune de ces icônes n’a pu être comparée à un dessin. Recherchez-les plutôt par nom."
+"Folder deleted; its {n} files are kept" = { one = "Dossier supprimé ; son {n} fichier est conservé", many = "Dossier supprimé ; ses {n} de fichiers sont conservés", other = "Dossier supprimé ; ses {n} fichiers sont conservés" }
+"Its {n} files stay in All projects, in no folder." = { one = "Son {n} fichier reste dans Tous les projets, sans dossier.", many = "Ses {n} de fichiers restent dans Tous les projets, sans dossier.", other = "Ses {n} fichiers restent dans Tous les projets, sans dossier." }
+"Remove {n} files from your projects?" = { one = "Retirer {n} fichier de vos projets ?", many = "Retirer {n} de fichiers de vos projets ?", other = "Retirer {n} fichiers de vos projets ?" }
+"Your folders had {n} broken references: they were repaired (the original file is kept at {path})" = { one = "Vos dossiers avaient {n} référence cassée : elle a été réparée (le fichier d’origine est conservé dans {path})", many = "Vos dossiers avaient {n} de références cassées : elles ont été réparées (le fichier d’origine est conservé dans {path})", other = "Vos dossiers avaient {n} références cassées : elles ont été réparées (le fichier d’origine est conservé dans {path})" }
+"Your folders had {n} broken references: they were repaired, but the original file couldn't be kept aside, so changes won't be saved: {error}" = { one = "Vos dossiers avaient {n} référence cassée : elle a été réparée, mais le fichier d’origine n’a pas pu être mis de côté, donc les modifications ne seront pas enregistrées : {error}", many = "Vos dossiers avaient {n} de références cassées : elles ont été réparées, mais le fichier d’origine n’a pas pu être mis de côté, donc les modifications ne seront pas enregistrées : {error}", other = "Vos dossiers avaient {n} références cassées : elles ont été réparées, mais le fichier d’origine n’a pas pu être mis de côté, donc les modifications ne seront pas enregistrées : {error}" }
+"{n} files go in it" = { one = "{n} fichier y sera placé", many = "{n} de fichiers y seront placés", other = "{n} fichiers y seront placés" }
+"{n} folders" = { one = "{n} dossier", many = "{n} de dossiers", other = "{n} dossiers" }
 
 [commands]
 "file.refresh" = "Recharger les fichiers enregistrés"

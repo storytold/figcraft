@@ -21,10 +21,10 @@
 //! archived (by them), so nothing is lost and nobody's list fills up with them; when that couldn't
 //! be done then (the server stopped between writing `members.json` and `team-files.json`, or
 //! `team-files.json` couldn't be read or written), it is done when the store next opens. A
-//! `team-files.json` that can't be read is reported and left alone: as nobody can tell which files
-//! are private, members get no team list and open no team file with their keys until it is
-//! restored (the server key still does, and share links still open their files), and nothing is
-//! written over it.
+//! `team-files.json` that can't be read, or whose records are incomplete, is reported and left
+//! alone: as nobody can tell which files are private, members get no team list and open no team
+//! file with their keys until it is restored (the server key still does, and share links still
+//! open their files), and nothing is written over it.
 
 use serde::{Deserialize, Serialize};
 
@@ -49,14 +49,13 @@ pub(super) fn about_privacy(req: &Admin) -> bool {
     matches!(req, Admin::SetPrivate { .. } | Admin::SetArchived { .. })
 }
 
-/// The private and archived files as kept in [`TEAM_FILES`].
+/// The private and archived files as kept in [`TEAM_FILES`]. Both maps are always written, so one
+/// that is missing means the file is damaged.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct TeamFiles {
     /// The member each private file is private to, by file id.
-    #[serde(default)]
     private: BTreeMap<String, String>,
     /// When and by whom each archived file was archived, by file id.
-    #[serde(default)]
     archived: BTreeMap<String, Archived>,
 }
 
@@ -71,6 +70,17 @@ struct Archived {
 }
 
 impl TeamFiles {
+    /// Why what was read can't be what the server wrote: a record that names no file, or no member.
+    fn check(&self) -> Result<(), String> {
+        if let Some((file, _)) = self.private.iter().find(|(file, to)| file.is_empty() || to.is_empty()) {
+            return Err(format!("the file {file:?} is private to nobody"));
+        }
+        if let Some((file, _)) = self.archived.iter().find(|(file, a)| file.is_empty() || a.by.is_empty()) {
+            return Err(format!("the file {file:?} was archived by nobody"));
+        }
+        Ok(())
+    }
+
     /// The member `file` is private to (`None`: the whole team's).
     pub(super) fn private_to(&self, file: &str) -> Option<&str> {
         self.private.get(file).map(String::as_str)
@@ -82,13 +92,17 @@ impl TeamFiles {
     }
 }
 
-/// Read the private and archived files at `root` (none kept yet: none), or why they can't be read.
+/// Read the private and archived files at `root` (none kept yet: none), or why they can't be read
+/// (also when whether it is there can't be told).
 pub(super) fn load(root: &Path) -> Result<TeamFiles, String> {
     let path = root.join(TEAM_FILES);
-    if !path.exists() {
+    if !path.try_exists().map_err(|e| format!("{TEAM_FILES} can't be read ({e})"))? {
         return Ok(TeamFiles::default());
     }
-    disk::read_capped(&path, 16 << 20).and_then(|b| serde_json::from_slice(&b).map_err(|e| format!("{TEAM_FILES} is damaged ({e})")))
+    let files: TeamFiles =
+        disk::read_capped(&path, 16 << 20).and_then(|b| serde_json::from_slice(&b).map_err(|e| format!("{TEAM_FILES} is damaged ({e})")))?;
+    files.check().map_err(|e| format!("{TEAM_FILES} is damaged ({e})"))?;
+    Ok(files)
 }
 
 /// Who looks at the team's files: whom a private file is shown to.
@@ -208,8 +222,9 @@ impl Store {
     /// As the store opens, with members on: the files private to someone who is no longer in the
     /// team are the team's again, archived, as when they left. That is left to do when the server
     /// stopped between writing `members.json` and `team-files.json` as a member left, or when
-    /// `team-files.json` couldn't be read or written then. While either can't be read, nothing is
-    /// given back, and that is said.
+    /// `team-files.json` couldn't be read or written then. While either can't be read, or
+    /// `members.json` is missing although files are private to members (a team nobody joined has
+    /// none: it was lost), nothing is given back, and that is said.
     pub(super) fn release_departed(&mut self) {
         if !self.cfg.hosting.members {
             return;
@@ -220,6 +235,14 @@ impl Store {
             );
             return;
         };
+        if !marks.private.is_empty() && !self.root.join(MEMBERS).exists() {
+            let why = format!(
+                "{MEMBERS} is missing, but files are private to team members: they stay private, and aren't given back to the team, until it is restored and the server starts again"
+            );
+            log::warn!("{why}");
+            self.note(why);
+            return;
+        }
         let gone: BTreeSet<String> = marks.private.values().filter(|id| self.has_member(id).is_err()).cloned().collect();
         for id in gone {
             log::warn!("member {id} is no longer in the team, but files are still private to them: they are the team's again, archived");

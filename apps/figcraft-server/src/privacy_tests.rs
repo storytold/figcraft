@@ -136,6 +136,31 @@ fn a_private_file_is_listed_and_opened_only_by_its_member() {
     assert!(matches!(operator(dir.path(), addr, Admin::Team), AdminReply::Team { files, .. } if files.iter().any(|f| f.file.id == game)));
 }
 
+/// A member's key is refused a file that isn't on the server, another member's private file and a
+/// file off the team list in the same words, in the file and on its library, so the refusal tells
+/// none of them apart.
+#[test]
+fn a_member_is_refused_every_file_they_may_not_open_in_the_same_words() {
+    let dir = TempDir::new("privacy-refusals");
+    let server = crate::start(&crew(dir.path())).unwrap();
+    let addr = server.addr();
+    let (ada_key, ada) = member(dir.path(), addr, "Ada", Access::Edit, true);
+    let (bob_key, _) = member(dir.path(), addr, "Bob", Access::Edit, true);
+    let (mut ada_team, _) = open_team(addr, &ada_key).unwrap();
+    let game = publish(&mut ada_team, "Game Exploration");
+    assert_eq!(private(&mut ada_team, &game, Some(&ada.id)), AdminReply::Done);
+    let off_list = unlisted(dir.path(), addr);
+    let missing = "0000000000000000".to_string();
+    assert!(!marks(&mut ada_team).contains_key(&missing));
+    for file in [&game, &off_list, &missing] {
+        let in_file = hello(addr, file, &bob_key, "Bob").err();
+        let on_library = library(addr, file, &bob_key).err();
+        assert!(in_file.is_some(), "{file} opened");
+        assert_eq!(in_file, on_library, "{file}");
+        assert_eq!(in_file, hello(addr, &game, &bob_key, "Bob").err(), "{file}");
+    }
+}
+
 #[test]
 fn making_a_file_private_ends_the_other_members_connections_into_it() {
     let dir = TempDir::new("privacy-ends");
@@ -347,6 +372,50 @@ fn private_files_of_someone_no_longer_in_the_team_are_given_back_at_startup() {
     assert!(on_disk["private"].as_object().is_none_or(serde_json::Map::is_empty), "{on_disk}");
 }
 
+/// A `members.json` that is missing is a team nobody joined yet, never one that everyone left: the
+/// files private to members stay theirs, and it is reported, until it is restored.
+#[test]
+fn a_missing_member_list_gives_no_private_file_back() {
+    let dir = TempDir::new("privacy-no-roster");
+    let (ada_key, ada, sketches) = {
+        let server = crate::start(&crew(dir.path())).unwrap();
+        let (ada_key, ada) = member(dir.path(), server.addr(), "Ada", Access::Edit, true);
+        let (mut team, _) = open_team(server.addr(), &ada_key).unwrap();
+        let sketches = publish(&mut team, "Sketches");
+        assert_eq!(private(&mut team, &sketches, Some(&ada.id)), AdminReply::Done);
+        (ada_key, ada.id, sketches)
+    };
+    let roster = std::fs::read(dir.path().join(MEMBERS)).unwrap();
+    let marked = kept(dir.path());
+    std::fs::remove_file(dir.path().join(MEMBERS)).unwrap();
+    {
+        let store = Store::open(dir.path(), crew(dir.path()).store()).unwrap();
+        assert!(store.problems().iter().any(|p| p.contains(MEMBERS)), "{:?}", store.problems());
+    }
+    assert_eq!(kept(dir.path()), marked, "nothing given back");
+    // Restored, the file is still hers alone.
+    std::fs::write(dir.path().join(MEMBERS), roster).unwrap();
+    let server = crate::start(&crew(dir.path())).unwrap();
+    let (mut team, _) = open_team(server.addr(), &ada_key).unwrap();
+    assert_eq!(marks(&mut team).get(&sketches), Some(&(Some(ada), false)));
+}
+
+/// A `team-files.json` or `members.json` whose presence can't be told (here: a link to itself) is
+/// one that can't be read, never one that isn't there: no file is taken for the team's, and no
+/// member for gone.
+#[cfg(unix)]
+#[test]
+fn lists_that_cant_be_looked_at_are_reported_as_unreadable() {
+    let dir = TempDir::new("privacy-unstattable");
+    for name in [TEAM_FILES, MEMBERS] {
+        std::os::unix::fs::symlink(name, dir.path().join(name)).unwrap();
+    }
+    let store = Store::open(dir.path(), crew(dir.path()).store()).unwrap();
+    for name in [TEAM_FILES, MEMBERS] {
+        assert!(store.problems().iter().any(|p| p.contains(name)), "{name}: {:?}", store.problems());
+    }
+}
+
 #[test]
 fn private_and_archived_files_survive_a_restart_and_a_removed_file_drops_out() {
     let dir = TempDir::new("privacy-restart");
@@ -372,29 +441,77 @@ fn private_and_archived_files_survive_a_restart_and_a_removed_file_drops_out() {
     }
 }
 
+/// A removed file whose folder couldn't be deleted is back after a restart, and still private: its
+/// mark goes with its folder, not before.
+#[cfg(unix)]
+#[test]
+fn a_private_file_whose_folder_couldnt_be_deleted_stays_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new("privacy-undeleted");
+    let folder = |file: &str| dir.path().join("files").join(file);
+    let mode = |file: &str, mode: u32| std::fs::set_permissions(folder(file), std::fs::Permissions::from_mode(mode)).unwrap();
+    let (ada_key, ada, bob_key, sketches) = {
+        let server = crate::start(&crew(dir.path())).unwrap();
+        let addr = server.addr();
+        let (ada_key, ada) = member(dir.path(), addr, "Ada", Access::Edit, true);
+        let (bob_key, _) = member(dir.path(), addr, "Bob", Access::Edit, false);
+        let (mut team, _) = open_team(addr, &ada_key).unwrap();
+        let sketches = publish(&mut team, "Sketches");
+        assert_eq!(private(&mut team, &sketches, Some(&ada.id)), AdminReply::Done);
+        // Its folder can't be emptied (as root it can: nothing to see then).
+        mode(&sketches, 0o500);
+        if std::fs::write(folder(&sketches).join("probe"), b"").is_ok() {
+            mode(&sketches, 0o700);
+            return;
+        }
+        let removed = request(&mut team, Admin::Remove { file: sketches.clone() });
+        mode(&sketches, 0o700);
+        assert!(failed(&removed, "couldn't be deleted"), "{removed:?}");
+        (ada_key, ada.id, bob_key, sketches)
+    };
+    let server = crate::start(&crew(dir.path())).unwrap();
+    let (mut bob, _) = open_team(server.addr(), &bob_key).unwrap();
+    assert!(!marks(&mut bob).contains_key(&sketches), "hidden from Bob");
+    let (mut ada_team, _) = open_team(server.addr(), &ada_key).unwrap();
+    assert_eq!(marks(&mut ada_team).get(&sketches), Some(&(Some(ada), false)));
+}
+
+/// A `team-files.json` that isn't JSON, or whose records are incomplete or hold no one: each
+/// counts as damaged.
 #[test]
 fn a_damaged_list_of_private_files_opens_nothing_to_members_and_is_never_written_over() {
-    let dir = TempDir::new("privacy-damaged");
-    std::fs::write(dir.path().join(TEAM_FILES), b"{ not json").unwrap();
-    let mut store = Store::open(dir.path(), crew(dir.path()).store()).unwrap();
-    assert!(store.problems().iter().any(|p| p.contains(TEAM_FILES)));
-    let at = ip("127.0.0.1");
-    let invite = Admin::Invite { access: Access::Edit, admin: true, label: String::new(), max_uses: 1, expires: None };
-    let AdminReply::Invited(i) = store.team_request(at, None, invite, &|_| None, &|_| false).reply else { panic!("not invited") };
-    let joined = store.redeem(at, &i.code, "Ada").unwrap();
-    let ada = joined.team.me.id;
-    let file = store.publish_member(&ada, "Homepage", &snapshot("Homepage")).unwrap().id;
-    // Nobody can tell which files are private: members get no list and their keys open nothing.
-    let mut ask = |by: Option<&str>, req: Admin| store.team_request(at, by, req, &|_| None, &|_| false).reply;
-    assert!(failed(&ask(Some(&ada), Admin::Team), "can't be read"));
-    assert!(failed(&ask(Some(&ada), Admin::TeamProjects), "can't be read"));
-    assert!(failed(&ask(Some(&ada), Admin::SetArchived { file: file.clone(), archived: true }), "can't be read"));
-    assert!(failed(&ask(None, Admin::SetPrivate { file: file.clone(), member: None }), "can't be read"));
-    assert!(store.admit(&file, &joined.key).is_err_and(|e| e.contains("can't be read")));
-    // The server key still gets the list.
-    assert!(matches!(store.admin(at, Admin::Team, &|_| None).reply, AdminReply::Team { files, .. } if files.len() == 1));
-    store.remove(&file).unwrap();
-    assert_eq!(std::fs::read(dir.path().join(TEAM_FILES)).unwrap(), b"{ not json");
+    let damaged: [&[u8]; 6] = [
+        b"{ not json",
+        b"{}",
+        br#"{"archived": {}}"#,
+        br#"{"private": {"f": "m"}}"#,
+        br#"{"private": {}, "archived": {"f": {"at": 1}}}"#,
+        br#"{"private": {"f": ""}, "archived": {"g": {"at": 1, "by": ""}}}"#,
+    ];
+    for kept in damaged {
+        let what = String::from_utf8_lossy(kept);
+        let dir = TempDir::new("privacy-damaged");
+        std::fs::write(dir.path().join(TEAM_FILES), kept).unwrap();
+        let mut store = Store::open(dir.path(), crew(dir.path()).store()).unwrap();
+        assert!(store.problems().iter().any(|p| p.contains(TEAM_FILES)), "{what}");
+        let at = ip("127.0.0.1");
+        let invite = Admin::Invite { access: Access::Edit, admin: true, label: String::new(), max_uses: 1, expires: None };
+        let AdminReply::Invited(i) = store.team_request(at, None, invite, &|_| None, &|_| false).reply else { panic!("not invited") };
+        let joined = store.redeem(at, &i.code, "Ada").unwrap();
+        let ada = joined.team.me.id;
+        let file = store.publish_member(&ada, "Homepage", &snapshot("Homepage")).unwrap().id;
+        // Nobody can tell which files are private: members get no list and their keys open nothing.
+        let mut ask = |by: Option<&str>, req: Admin| store.team_request(at, by, req, &|_| None, &|_| false).reply;
+        assert!(failed(&ask(Some(&ada), Admin::Team), "can't be read"), "{what}");
+        assert!(failed(&ask(Some(&ada), Admin::TeamProjects), "can't be read"), "{what}");
+        assert!(failed(&ask(Some(&ada), Admin::SetArchived { file: file.clone(), archived: true }), "can't be read"), "{what}");
+        assert!(failed(&ask(None, Admin::SetPrivate { file: file.clone(), member: None }), "can't be read"), "{what}");
+        assert!(store.admit(&file, &joined.key).is_err_and(|e| e.contains("can't be read")), "{what}");
+        // The server key still gets the list.
+        assert!(matches!(store.admin(at, Admin::Team, &|_| None).reply, AdminReply::Team { files, .. } if files.len() == 1));
+        store.remove(&file).unwrap();
+        assert_eq!(std::fs::read(dir.path().join(TEAM_FILES)).unwrap(), kept, "{what}");
+    }
 }
 
 #[test]
@@ -417,7 +534,7 @@ fn without_members_private_files_are_refused_and_kept_off_the_open_team_list() {
         (file.clone(), team_link(addr, &file).unwrap())
     };
     // A file made private while members were on stays off the list everyone sees once they are off.
-    std::fs::write(dir.path().join(TEAM_FILES), json!({"private": {&file: "0a1b2c3d4e5f"}}).to_string()).unwrap();
+    std::fs::write(dir.path().join(TEAM_FILES), json!({"private": {&file: "0a1b2c3d4e5f"}, "archived": {}}).to_string()).unwrap();
     let server = crate::start(&cfg).unwrap();
     let addr = server.addr();
     assert!(listed(addr).1.is_empty());

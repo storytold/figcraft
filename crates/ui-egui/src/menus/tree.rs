@@ -4,7 +4,20 @@ use super::{Color32, CornerRadius, Icon, Id, Rect, Sense, Stroke, Tokens, Ui, a1
 /// it. `key` names the submenu (its menu path, unique in its menu tree). Returns what `add`
 /// returned.
 pub(crate) fn submenu<R>(ui: &mut Ui, key: &str, label: &str, t: &Tokens, add: impl FnOnce(&mut Ui) -> Option<R>) -> Option<R> {
-    submenu_at(ui, SubmenuOptions { area: Id::unique(("submenu", key)), key, label, gap: 4.0, constrain: false, tokens: t }, add)
+    submenu_at(ui, SubmenuOptions { area: Id::unique(("submenu", key)), key, label, gap: 4.0, constrain: false, tokens: t, themed: false }, add)
+}
+
+/// [`submenu`] in a theme-coloured popup menu (`right::context_popup` and its kind) rather than a
+/// dark menu tree: its row and panel follow the theme as the popup's own rows do. Its open state
+/// lives under `root`, which the popup's owner forgets ([`forget_tree`]) each time the popup opens,
+/// so a submenu hovered before doesn't reopen with it.
+pub(crate) fn popup_submenu<R>(ui: &mut Ui, root: Id, key: &str, label: &str, add: impl FnOnce(&mut Ui) -> Option<R>) -> Option<R> {
+    let level = at_key(ui);
+    if ui.data(|d| d.get_temp::<At>(level)).is_none() {
+        ui.data_mut(|d| d.insert_temp(level, At { root, path: String::new() }));
+    }
+    let t = Tokens::get(ui.ctx());
+    submenu_at(ui, SubmenuOptions { area: Id::unique(("submenu", key)), key, label, gap: 4.0, constrain: false, tokens: &t, themed: true }, add)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -249,14 +262,17 @@ pub(super) struct SubmenuOptions<'a> {
     pub(super) gap: f32,
     pub(super) constrain: bool,
     pub(super) tokens: &'a Tokens,
+    /// In a theme-coloured popup ([`popup_submenu`]), not a dark menu tree.
+    pub(super) themed: bool,
 }
 
 pub(super) fn submenu_at<R>(ui: &mut Ui, options: SubmenuOptions<'_>, add: impl FnOnce(&mut Ui) -> Option<R>) -> Option<R> {
-    let SubmenuOptions { area, key, label, gap, constrain, tokens: t } = options;
+    let SubmenuOptions { area, key, label, gap, constrain, tokens: t, themed } = options;
     let at = level_at(ui);
     let aim = aiming(ui);
     let w = ui.available_width();
-    let (r, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
+    // As tall as the rows beside it: a popup's are 26, a menu tree's 28.
+    let (r, resp) = ui.allocate_exact_size(vec2(w, if themed { 26.0 } else { 28.0 }), Sense::click());
     // The keyboard and clicks open it at once; hovering after a moment.
     if resp.has_focus() || resp.clicked() {
         set_open(ui.ctx(), at.root, &at.path, Some(key));
@@ -275,7 +291,7 @@ pub(super) fn submenu_at<R>(ui: &mut Ui, options: SubmenuOptions<'_>, add: impl 
     // The open submenu's row stays highlighted while the pointer is in the submenu (not while it
     // rests on another row of this menu).
     let keep = open && !pending_elsewhere(ui.ctx(), &at);
-    paint_submenu_row(ui, r, label, keep || (resp.hovered() && !aim) || resp.has_focus(), t);
+    paint_submenu_row(ui, r, label, keep || (resp.hovered() && !aim) || resp.has_focus(), t, themed);
     if !open {
         return None;
     }
@@ -292,7 +308,7 @@ pub(super) fn submenu_at<R>(ui: &mut Ui, options: SubmenuOptions<'_>, add: impl 
         .order(egui::Order::Foreground)
         .constrain(constrain || cramped)
         .constrain_to(if constrain || cramped { screen } else { vertical_bounds(ui.ctx()) })
-        .show(ui.ctx(), |ui| menu_frame(ui, t, child, add));
+        .show(ui.ctx(), |ui| menu_frame(ui, t, child, themed, add));
     let panel = shown.response.rect;
     with_level(ui.ctx(), &at, |l| l.panel = Some(panel));
     shown.inner
@@ -307,9 +323,12 @@ pub(crate) fn separator(ui: &mut Ui) {
 }
 
 /// A menu panel drawing menu level `at`.
-pub(super) fn menu_frame<R>(ui: &mut Ui, t: &Tokens, at: At, add: impl FnOnce(&mut Ui) -> R) -> R {
+pub(super) fn menu_frame<R>(ui: &mut Ui, t: &Tokens, at: At, themed: bool, add: impl FnOnce(&mut Ui) -> R) -> R {
+    // A popup's submenu takes the popup's fill and outline; a menu tree is dark in every theme.
+    let (fill, stroke) = if themed { (ui.visuals().window_fill, ui.visuals().window_stroke) } else { (t.menu, Stroke::NONE) };
     egui::Frame::NONE
-        .fill(t.menu)
+        .fill(fill)
+        .stroke(stroke)
         .corner_radius(CornerRadius::same(crate::theme::MENU_RADIUS))
         .inner_margin(egui::Margin::same(8))
         .shadow(egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(60) })
@@ -435,12 +454,15 @@ pub(super) fn indented_item(ui: &mut Ui, label: &str, shortcut: &str, enabled: b
     resp.clicked()
 }
 
-fn paint_submenu_row(ui: &mut Ui, r: Rect, label: &str, highlight: bool, t: &Tokens) {
+fn paint_submenu_row(ui: &mut Ui, r: Rect, label: &str, highlight: bool, t: &Tokens, themed: bool) {
     if highlight {
         ui.painter().rect_filled(r, CornerRadius::same(5), t.menu_hover);
     }
-    let galley = ui.painter().layout_no_wrap(label.to_string(), regular(12.0), t.menu_text);
-    need_width(ui, 28.0 + galley.size().x + 28.0);
-    ui.painter().galley(pos2(r.min.x + 28.0, r.center().y - galley.size().y / 2.0), galley, t.menu_text);
-    icons::paint(ui.painter(), Rect::from_center_size(pos2(r.max.x - 12.0, r.center().y), vec2(12.0, 12.0)), Icon::ChevronRight, t.menu_text);
+    // In a popup it reads like the popup's rows (`right::menu_row`): the theme's text, white only
+    // on the highlight, and the label where theirs start.
+    let (col, size, inset) = if themed { (if highlight { t.menu_text } else { t.text }, 11.5, 8.0) } else { (t.menu_text, 12.0, 28.0) };
+    let galley = ui.painter().layout_no_wrap(label.to_string(), regular(size), col);
+    need_width(ui, inset + galley.size().x + 28.0);
+    ui.painter().galley(pos2(r.min.x + inset, r.center().y - galley.size().y / 2.0), galley, col);
+    icons::paint(ui.painter(), Rect::from_center_size(pos2(r.max.x - 12.0, r.center().y), vec2(12.0, 12.0)), Icon::ChevronRight, col);
 }

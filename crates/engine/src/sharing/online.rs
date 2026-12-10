@@ -539,7 +539,7 @@ fn recover_file(s: &mut Session, p: &Value) -> Result<Value> {
     if s.prefs.online_files.get(i).is_some_and(|f| s.online_session(f).is_some()) {
         return Err(bad(CMD, "this file is open already"));
     }
-    let copy = Box::new(crate::cmd::file::recovered(&path)?);
+    let copy = Box::new(crate::cmd::file::recovered(&path)?.0);
     // The whole document is asked for (no change is "after" this number): the app has no state
     // of its own to catch up from.
     let session = join_recorded(s, CMD, i, Some(Resume { seq: u64::MAX, ..at }))?;

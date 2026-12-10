@@ -72,6 +72,7 @@ type PrefRead = fn(&crate::Prefs) -> bool;
 const PREF_TOGGLES: &[(&str, PrefRead)] = &[
     ("view.autoHideNavBar", |p| p.nav_bar_auto_hide),
     ("pref.keepTool", |p| p.keep_tool),
+    ("pref.shapeColorFromSelection", |p| p.shape_color_from_selection),
     ("pref.highlightHover", |p| p.highlight_on_hover),
     ("pref.renameDuplicates", |p| p.rename_duplicates),
     ("pref.showDimensions", |p| p.show_dimensions),
@@ -559,6 +560,13 @@ pub fn specs() -> Vec<CommandSpec> {
             ok()
         }),
         spec!("pref.keepTool", "Keep tool selected after use", "{on?}", false, |s, p| pref(s, p, |x| &mut x.keep_tool)),
+        spec!(
+            "pref.shapeColorFromSelection",
+            "New shapes use the selected layer's color",
+            "{on?}  rectangles, ellipses, polygons and stars drawn with their tools take the top visible solid fill of the selected layer (over the default properties); without a selection, or one with no solid fill, they keep the default fill (grey, or the one Set default properties set); off by default → {on}",
+            false,
+            |s, p| pref(s, p, |x| &mut x.shape_color_from_selection)
+        ),
         spec!("pref.highlightHover", "Highlight layers on hover", "{on?}", false, |s, p| pref(s, p, |x| &mut x.highlight_on_hover)),
         spec!("pref.renameDuplicates", "Rename duplicated layers", "{on?}", false, |s, p| pref(s, p, |x| &mut x.rename_duplicates)),
         spec!("pref.showDimensions", "Show dimensions on objects", "{on?}", false, |s, p| pref(s, p, |x| &mut x.show_dimensions)),

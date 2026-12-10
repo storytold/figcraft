@@ -63,6 +63,7 @@ use crate::{DocState, EngineError, Result, Session, TextEdit, ViewState, bad, sp
 
 mod branch_versions;
 mod branches;
+mod embed;
 mod events;
 mod host;
 mod join;

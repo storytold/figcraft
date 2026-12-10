@@ -3,8 +3,9 @@
 //! publishing for those who may edit, inviting and changing members for admins) and joins the
 //! team's files with their access and under their name. Changing or removing a member ends their
 //! connections, library connections included, and takes back the invitations an admin made; a file
-//! that leaves the team list ends its members' sessions in it; the last admin stays one unless the
-//! server key says otherwise; without a key the team list is closed; the team survives a restart.
+//! that leaves the team list (its sharing stops or expires) ends its members' sessions in it; the
+//! last admin stays one unless the server key says otherwise; without a key the team list is
+//! closed; the team survives a restart.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -14,6 +15,7 @@ use figcraft_collab::message::{
     Access, Admin, AdminReply, ClientMsg, LibraryReply, MemberInfo, Membership, OpenHosting, OpenLibrary, OpenTeam, PROTOCOL, Redeem, ResolveTeam,
     ServerMsg, Signal, TeamInfo,
 };
+use figcraft_collab_net::hub::UNLISTED;
 use figcraft_collab_net::{Endpoint, NetLimits, manage};
 
 use crate::config::Config;
@@ -300,15 +302,17 @@ fn changing_or_removing_a_member_ends_their_connections() {
     // Bob is in the file and on his member connection; Cy joined too.
     let (mut in_file, ..) = hello(addr, &file, &bob_key, "Bob").unwrap();
     let (mut team, _) = open_team(addr, &bob_key).unwrap();
-    let cy_code = invitation(dir.path(), addr, Access::View, false, 1, None);
-    let cy = redeem(addr, &cy_code, "Cy").unwrap();
+    let AdminReply::Invited(cy_invite) =
+        operator(dir.path(), addr, Admin::Invite { access: Access::View, admin: false, label: "Cy".into(), max_uses: 2, expires: None })
+    else {
+        panic!("not invited")
+    };
+    let cy = redeem(addr, &cy_invite.code, "Cy").unwrap();
     let (mut cy_team, _) = open_team(addr, &cy.key).unwrap();
-    // Revoking the invitation Cy came with ends nothing.
-    let AdminReply::Invites(open) = request(&mut ada, Admin::Invites) else { panic!("no invites") };
-    for i in open {
-        assert_eq!(request(&mut ada, Admin::RevokeInvite { id: i.id }), AdminReply::Done);
-    }
+    // Revoking the invitation Cy came with (it still works) ends nothing: nobody else joins with it.
+    assert_eq!(request(&mut ada, Admin::RevokeInvite { id: cy_invite.id.clone() }), AdminReply::Done);
     assert!(matches!(request(&mut cy_team, Admin::Members), AdminReply::Members(_)), "still connected");
+    assert!(redeem(addr, &cy_invite.code, "Dee").is_err(), "revoked");
     // Ada changes Bob to view: both his connections end, and he joins again as a viewer.
     assert_eq!(request(&mut ada, Admin::SetMember { id: bob.id.clone(), access: Access::View, admin: false }), AdminReply::Done);
     assert_eq!(refusal(&mut in_file), CHANGED);
@@ -443,6 +447,38 @@ fn a_member_in_a_file_that_leaves_the_team_list_is_disconnected() {
         ServerMsg::Refused { reason } => panic!("the link holder was disconnected: {reason}"),
         _ => None,
     });
+}
+
+#[test]
+fn a_member_in_a_file_whose_sharing_expires_is_disconnected() {
+    let dir = TempDir::new("members-expired");
+    let server = crate::start(&crew(dir.path())).unwrap();
+    let addr = server.addr();
+    let (bob_key, _) = member(dir.path(), addr, "Bob", Access::Edit, false);
+    // The operator shares a file of their own with a join code on a link that expires: it is on
+    // the team list until then.
+    let file = match operator(dir.path(), addr, Admin::Publish { name: "Shared".into(), snapshot: snapshot("Shared") }) {
+        AdminReply::Published { file, .. } => file.id,
+        other => panic!("not published: {other:?}"),
+    };
+    let soon = now() + 3600;
+    let AdminReply::Link(shared) = operator(dir.path(), addr, Admin::create_link(&file, Access::View, String::new(), Some(soon))) else {
+        panic!("no link")
+    };
+    assert!(matches!(operator(dir.path(), addr, Admin::Code { file: file.clone(), token: shared.token }), AdminReply::Code { .. }));
+    let (mut inside, ..) = hello(addr, &file, &bob_key, "Bob").unwrap();
+    let mut lib = Raw::connect(addr);
+    let version = figcraft_collab::message::client_version();
+    lib.send(&ClientMsg::OpenLibrary(OpenLibrary { protocol: PROTOCOL, file: file.clone(), token: bob_key.clone(), client_version: version }));
+    assert!(matches!(lib.next(), ServerMsg::Library(_)));
+    // The link expires while Bob is in the file: the file leaves the list, as when sharing stops,
+    // and his key no longer keeps him in it or on its library. (Anything the server hears lets it
+    // see the time has come; the clock is held for the test, so nothing else would.)
+    set_date(dir.path(), soon);
+    inside.send(&ClientMsg::Ping);
+    assert_eq!(refusal(&mut inside), UNLISTED);
+    assert_eq!(refusal(&mut lib), UNLISTED);
+    assert!(hello(addr, &file, &bob_key, "Bob").is_err());
 }
 
 #[test]

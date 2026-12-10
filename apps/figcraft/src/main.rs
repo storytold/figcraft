@@ -42,6 +42,7 @@ mod launch_profile;
 mod nightly_session;
 mod process_identity;
 mod profile_root;
+mod projects_store;
 mod recovery;
 mod services;
 mod start_shift;
@@ -58,6 +59,8 @@ mod apple_events_tests;
 mod args_tests;
 #[cfg(test)]
 mod graphics_tests;
+#[cfg(test)]
+mod projects_store_tests;
 #[cfg(test)]
 mod recovery_online_tests;
 #[cfg(test)]
@@ -479,6 +482,12 @@ fn main() -> eframe::Result {
     // server refusing a key keep or forget them there.
     session.live.keys = svc.take_team_keys();
     let team_notice = svc.take_team_notice();
+    // The project library, or on a first run with it the recent design files to start from. It is
+    // in place before the files named on the command line open, so they join it.
+    session.projects = svc.projects.take().unwrap_or_else(|| projects_store::seeded(&session.prefs.recent_files));
+    // Only a run with a settings folder keeps it: the `projects.*` commands refuse elsewhere.
+    session.projects.kept = svc.has_settings();
+    let projects_notice = svc.projects_notice.take();
     // A desktop run that holds no chosen name signs comments, board stickies and live sessions with
     // the system account's name rather than the default "You" ([`user_name`]). Asked here, where
     // what this run is stays known: whether it has a settings folder to keep a name in, and whether
@@ -566,6 +575,7 @@ fn main() -> eframe::Result {
     // listed.
     fig.ui.font_checks = opened;
     fig.note_recovered(recovered.copies);
+    fig.note_projects(projects_notice.as_ref());
     if let Some(message) = failed_open {
         fig.show_error(message);
     }

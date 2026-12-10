@@ -709,6 +709,7 @@ a later step can use `{"$step": 0, "field": "ids/0"}` to target the first match.
 | `set_properties {ids, props}` | `node.set` on layers (geometry, fills, strokes, effects, corner radius, auto layout, sizing, constraints, masks (`isMask`, `maskType: alpha\|vector\|luminance`, `showMask`: the mask also draws as a layer under what it masks), handoff status (`devStatus: none\|readyForDev\|completed`; marking again clears "Changed"), a section's `sectionContentsHidden`, text…); returns the updated layers. |
 | `inspect_document {depth, allPages, fields?, outline?}` | The document as JSON (its `id`, layer tree, styles, selection, history); `fields` selects layer properties, `outline: true` gives a compact tree (below). The tools that act on a document also take `document` (see Naming the document below). |
 | `get_node {id, depth, fields?, outline?}` | One layer as JSON; takes the same `fields` and `outline` options; `pluginData` (`{key: value}`, values as strings) when the layer or page has layer data written with `set_properties {props: {pluginData}}`. |
+| `design_documents {id?}` | The file's design-language documents: every Markdown document layer on every page, nested ones included, as `{documents: [{id, name, page, markdown}]}` with each source whole, however deeply nested; `id` reads that one as `{documents: [{id, name, markdown}]}` (an error when it is no document). See [Markdown documents](#markdown-documents). |
 | `design_context {ids?, scope?, depth?, maxNodes?, maxBytes?}` | Everything needed to build a design in one read: see [Design context](#design-context). |
 | `export_assets {ids?, dir?, dryRun?}` | Write the selection's images and vectors into `dir` as files named by their content: see [Asset handoff](#asset-handoff). |
 | `compare_design {image, id?, density?, tolerance?}` | Compare a capture of the built page with a frame, on this computer: see [Visual verification](#visual-verification). |
@@ -910,7 +911,7 @@ Returns `{fitted: [{id, fontSize, lines, fits, orphan}]}`. Use case: a carousel 
 
 A board is a file of its own kind for thinking together: `file.newBoard {name?}` opens one (its
 page is light; `inspect_document` says `kind: "board"`). Board objects are ordinary layers with a
-`board` entry `get_node` shows (`{type: sticky|shape|connector|label|stamp|sticker|ink|mindNode|codeBlock, …}`; a connector may say
+`board` entry `get_node` shows (`{type: sticky|shape|connector|label|stamp|sticker|ink|mindNode|codeBlock|stack, …}`; a connector may say
 `branch: true`), so the usual
 commands move, resize, recolour, copy, delete and undo them. On a design file the board commands
 refuse; on a board `proto.*`, `dev.*`, `view.prototype` and `view.devMode` refuse. Each of these is
@@ -935,6 +936,19 @@ one undo step and returns the ids it made:
   (`sticky` or a `board.shape` kind) makes that kind instead: a shape after a shape keeps its
   size, a shape after a sticky is a new shape's size (the app's picker on a "+" let go on empty
   board).
+- `board.stack {ids?}` → `{id, count, stickies}`: the stickies and sticky stacks given (or
+  selected) as one stack (`{type: stack, layout?: fan}`) where the first one is: a frame holding the
+  stickies, bottom first, piled 6 units below and right of each other, with a badge counting them
+  on top. The stack is picked and moved as one. A stack named first takes the others in; a stack
+  left with fewer than two stickies goes. Dropping a sticky so its middle lands on another sticky
+  or on a stack (a drag, a nudge or `transform.move`) stacks it the same way; one moved off its
+  stack leaves it.
+- `board.stackLayout {id?, layout: pile|fan}` → `{id, layout, count}`: a stack (or the stack of a
+  sticky in it) piled up, or fanned out side by side in a row, 24 apart, so every note reads; it
+  stays one stack.
+- `board.spreadStack {id?, columns?}` → `{ids, columns}`: a stack's stickies laid out loose in a
+  grid from its top-left corner, 24 apart (`columns` 1 to 500; default about as many as rows); the
+  stack goes and its stickies are selected.
 - `board.mindMap {x?, y?, text?, children?, parent?, edit?}` → `{id, text, children: [{id, text, connector}]}`:
   a mind map: a first node (`mindNode`, bold 24, no box; `text` defaults to `Topic`, `x`/`y` to the
   view's centre, in the parent's coordinates) with up to 20 `children` (texts; default `Idea 1`, `Idea 2`, `Idea 3`)
@@ -1178,6 +1192,12 @@ as its content. Its layers are built from the source and follow every change to 
   ```` ``` ```` and `~~~` fences are code blocks highlighted by their language (`js`, `py`, `rust`…).
 - In a line, `**strong**`, `*emphasis*`, `` `code` `` and `[links](https://…)` are styled.
   Quotes, tables and rules are shown as written.
+- A link can point into the file: `[Button](figcraft://node/12)` names a layer or a component by its
+  id (the link Copy link to selection gives), `[Spacing](figcraft://variable/VariableID:3)` names a
+  variable of this file by its id. Ids match exactly. A click on such a link on the canvas selects the
+  layer on its page and zooms to it, or opens the variable in the Variables window; a web or mail link
+  opens in the browser. A link whose layer or variable was deleted is drawn struck through in red and
+  only says so when clicked; it is whole again when the layer or variable comes back.
 - Its layers are rebuilt from the source, so they are changed only through it: a layer moved,
   created or pasted into a document is refused (a plain paste with a layer of it selected goes on the
   page instead). A generated layer that is deleted comes back. The document is picked and moved whole.
@@ -1191,6 +1211,14 @@ Commands:
 - `node.set {id, props: {markdown}}`: replaces the source. One undo step.
 - `file.exportMarkdown {id?, path?}` → `{id, path, bytes}`, or `{id, format: "md", data}` (base64) without
   a path: the document's source, byte for byte. `id` (or the one selected layer) may be the document or a layer in it.
+- `document.followLink {url}` → `{layer}`, `{variable}` or `{url}`: follows a document's link as a click
+  does. Without a window a variable's link only reports the variable. A broken link is refused and
+  changes nothing.
+
+Documents are where a team writes the rules for its design (voice, spacing, which component to use
+when), so agents read them whole: the `design_documents` tool, and a `figcraft://markdown/{id}`
+resource per document in `resources/list`. The in-app agent is sent them with every conversation
+([harness](harness.md)).
 
 ### Sections, handoff and arrow keys
 
@@ -1306,6 +1334,13 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   its value as the arrow keys do (up adds, Shift the big step; a trackpad steps every 24 points);
   off by default, when the wheel only scrolls the panels. A field without the keyboard never takes
   the wheel (#286).
+- `pref.shapeColorFromSelection {on?}`: New shapes use the selected layer's color (off by
+  default). On, rectangles, ellipses, polygons and stars drawn or clicked with their tools take the
+  top visible solid fill of the selected layer, over the default properties; with nothing selected,
+  or no solid fill on the selection, they keep the default fill (grey, or the one Edit ▸ Set
+  default properties set). The selected colour replaces the default fill's style link and variable
+  bindings too. Shapes made by commands
+  (`shape.rectangle`…) are unchanged (#3476). Returns `{on}`.
 - `pref.liveDrag {on?}`: Redraw layers while dragging (on by default; Shift+Cmd/Ctrl+D in the
   app). Off, a move leaves the layers where they were on the canvas and moves only their selection
   outline, asking for no render until the release, when they are drawn at their new place; the
@@ -1348,9 +1383,10 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   starts in a new file, so control callers have a document). The Home screen then offers Restore
   last session.
 - `pref.keepUnsaved {on?}`: quitting the desktop app doesn't ask about unsaved changes: the files
-  that have them are kept as recovery copies and open again, still unsaved and without a path, at
-  the next start (off by default; a file that has a path comes back as an unsaved copy beside the
-  saved file). The copies are written first: when one can't be (a full disk, a folder it can't
+  that have them are kept as recovery copies and open again, still unsaved, at the next start (off
+  by default; a file that has a path comes back as that file, in its own tab, and saving writes
+  there; when another app wrote to the file since the document last read or saved it, the save
+  refuses to replace that until asked, as it would have before the quit). The copies are written first: when one can't be (a full disk, a folder it can't
   write to) the quit asks as usual, so nothing is lost without an answer. Closing a window that
   isn't the last still asks, and so does a quit when the app can't keep recovery copies
   (Preferences then says so). The message at the next start says the files are from the app's
@@ -2314,6 +2350,13 @@ only: a host stops hosting it, a guest leaves it.
   server says about its hosting, before publishing (`open`: no key needed; `idleDays`: how long
   files published without the key are kept unopened, null when they are kept). A server older
   than open hosting is reported as taking files only with its key.
+- `collab.embedCode {target?, id?}` → `{code, url}`: an `<iframe>` that shows the open file
+  read-only and live in another page, for a file shared online (`collab.share`) or published.
+  `target`: `file` (default), `frame` (layer `id`, default the one selected, zoomed to) or
+  `prototype` (played from frame `id`, default where Present starts). `url` is the server's
+  browser build (its `web_url`) at `embed`, with the file's view link in the fragment. Refused
+  when the file has no view link on a server, the server names no browser build, or is older
+  than embed codes ([`server.md`](server.md#embedding-a-file-in-another-page)).
 - `collab.files {refresh?}` → `{files: [{server, host, file, name, created, opened, shared, code,
   viewCode, state, expires, session, document, hasOwnerToken}], problems: [{server, host, state,
   reason}], max}`: **your online files**, the files this session (or, attached, the app with its
@@ -2954,6 +2997,14 @@ through the outlines of its layers.
     (the layer and the reason, among the open's `repairs`), and keeps the code as written. The four built-in patterns written this
     way draw the same pixels, for example rings: `0.5 + 0.5 * sin(tau * length(x, y))`, and
     swirl: `0.5 + 0.5 * sin(tau * (length(x, y) + 3 * atan2(y, x) / tau))`.
+  - **In the Design panel:** a code shader's settings show its source in a code field, saved
+    when the field loses focus (Tab, or a click elsewhere) as one undo step; code left unfinished
+    when another layer is selected is dropped. Why the code can't be drawn shows under the field,
+    with its line, and the field stays editable. Each name the code reads that the language
+    doesn't define (not an input, constant, function or `let` name) becomes a parameter with a
+    number field of its own: a new one starts at 1, one still read keeps its value, and one no
+    longer read goes. Each parameter edit is one undo step. Through `effect.set`, `source` and
+    `params` are set as given, without this.
 - **Exports:** PNG, PDF and SVG draw the same pixels as the canvas. PDF and SVG keep layers vector
   and embed images for what vectors can't show: background blur and glass (from what lies under
   the layer: on the page in PDF, among the exported layers in SVG), layer blur, noise, texture and shader
@@ -3195,6 +3246,7 @@ A name a tool or command doesn't take (`run_command {args}` for `params`, a step
 | `figcraft://comments` | Every open comment thread on every page, as JSON. |
 | `figcraft://node/{id}` (template) | One layer with children to depth 2; the link Copy link to selection copies. |
 | `figcraft://command/{id}` (template) | One command's docs, e.g. `figcraft://command/layout.add`. |
+| `figcraft://markdown/{id}` (template) | One Markdown document layer's source, whole, as `text/markdown`; any other layer is not found. `resources/list` lists one such resource per document in the file, named after it. |
 
 ## Prompts
 

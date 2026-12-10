@@ -820,6 +820,38 @@ pub struct Stamp {
     pub(crate) identity: Option<u64>,
 }
 
+impl Stamp {
+    /// As one line of text, kept beside a recovery copy so the next run knows which saved file
+    /// the copy's changes were made on (#3470); [`Self::parse`] reads it back.
+    pub fn to_text(&self) -> String {
+        let modified = self.modified.and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos());
+        let or_dash = |v: Option<String>| v.unwrap_or_else(|| "-".into());
+        format!("{} {} {}", self.len, or_dash(modified.map(|m| m.to_string())), or_dash(self.identity.map(|i| i.to_string())))
+    }
+
+    /// A stamp written by [`Self::to_text`] (`None` when it isn't one).
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut parts = text.trim().split(' ');
+        let len = parts.next()?.parse().ok()?;
+        let field = |p: Option<&str>| -> Option<Option<u128>> {
+            match p? {
+                "-" => Some(None),
+                v => v.parse().ok().map(Some),
+            }
+        };
+        let modified = field(parts.next())?;
+        let identity = field(parts.next())?;
+        if parts.next().is_some() {
+            return None;
+        }
+        let modified = match modified {
+            Some(n) => Some(std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_nanos(u64::try_from(n).ok()?))?),
+            None => None,
+        };
+        Some(Self { len, modified, identity: identity.map(u64::try_from).transpose().ok()? })
+    }
+}
+
 /// Read a confined file's size, modification time and native identity without retaining an open
 /// descriptor. Non-files and paths outside the active read roots are refused.
 pub fn stamp(path: impl AsRef<Path>) -> Result<Stamp> {

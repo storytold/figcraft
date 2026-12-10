@@ -555,7 +555,13 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     }
     // A label rename the press took the keyboard from commits first, not into a move it begins.
     crate::frame_labels::commit_released_rename(app, &ctx);
-    let own_cursor = input(app, ui, &resp);
+    // An embed's canvas ([`crate::view_only`]) is only looked around in.
+    let own_cursor = if app.ui.view_only.is_some() {
+        input::navigate(app, ui, &resp);
+        false
+    } else {
+        input(app, ui, &resp)
+    };
     // A browser names no dragged file until the drop, so documents there still say "import", or
     // in Dev Mode show the Dev Mode note, though they open when dropped.
     let documents = ctx.input(|i| i.raw.hovered_files.iter().all(|f| f.path.as_deref().is_some_and(crate::is_document)));

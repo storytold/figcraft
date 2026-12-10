@@ -21,6 +21,8 @@ figcraft-text = { workspace = true }
 craft-window = { workspace = true }
 # The suite's settings folder: `FIGCRAFT_CONFIG_DIR`, a portable marker, then the platform folder.
 craft-settings = { workspace = true }
+# The project library's file: replaced atomically and flushed with its folder (src/projects_store.rs).
+craft-atomic = { workspace = true }
 # Shared nightly profile isolation, launch protocol, and security fence.
 craft-nightly = { workspace = true }
 # Team members' keys in the system's keychain, as suite accounts (RFC-0025; src/team_keys.rs).

@@ -78,6 +78,8 @@ fn unmapped(item: &BoardItem) -> Option<(&'static str, &'static str)> {
         BoardItem::MindNode { .. } => ("mind map node", "a plain frame"),
         BoardItem::Tape { .. } => ("washi tape", "a plain frame"),
         BoardItem::Link { .. } => ("link card", "a plain frame"),
+        BoardItem::Stack { .. } => ("sticky stack", "a plain frame holding its stickies"),
+        BoardItem::StackCount => ("sticky stack count", "a plain layer"),
     })
 }
 

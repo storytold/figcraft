@@ -29,6 +29,10 @@ pub struct Prefs {
     pub nudge_small: f64,
     pub nudge_big: f64,
     pub keep_tool: bool,
+    /// Rectangles, ellipses, polygons and stars drawn with their tools take the top solid fill of
+    /// the selected layer instead of the default grey (`pref.shapeColorFromSelection`, off by
+    /// default).
+    pub shape_color_from_selection: bool,
     pub rename_duplicates: bool,
     pub highlight_on_hover: bool,
     pub number_keys_opacity: bool,
@@ -255,6 +259,7 @@ impl Default for Prefs {
             nudge_small: 1.0,
             nudge_big: 10.0,
             keep_tool: false,
+            shape_color_from_selection: false,
             rename_duplicates: false,
             highlight_on_hover: true,
             number_keys_opacity: true,

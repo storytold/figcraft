@@ -281,6 +281,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                 let mut toggles = vec![];
                 for (label, val, cmd) in [
                     (tr("Keep tool selected after use"), prefs.keep_tool, "pref.keepTool"),
+                    (tr("New shapes use the selected layer's color"), prefs.shape_color_from_selection, "pref.shapeColorFromSelection"),
                     (tr("Highlight layers on hover"), prefs.highlight_on_hover, "pref.highlightHover"),
                     (tr("Rename duplicated layers"), prefs.rename_duplicates, "pref.renameDuplicates"),
                     (tr("Show dimensions on objects"), prefs.show_dimensions, "pref.showDimensions"),
@@ -484,6 +485,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     crate::live::publish_dialog(app, ctx);
     crate::online::dialogs(app, ctx);
     crate::home::teams::dialogs(app, ctx);
+    crate::home_projects::dialogs(app, ctx);
     crate::windows::confirm_close(app, ctx);
     crate::windows::confirm_close_tab(app, ctx);
     crate::import_report::show_retry(app, ctx);

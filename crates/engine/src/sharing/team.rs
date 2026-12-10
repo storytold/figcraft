@@ -90,8 +90,8 @@ fn link_parts(server: &str) -> (String, String) {
     (plain_server(server), pin_of(query).map(|c| format!("cert={c}&")).unwrap_or_default())
 }
 
-/// `s` with every byte but the unreserved ones `%XX`-escaped.
-fn escaped(s: &str) -> String {
+/// `s` with every byte but the unreserved ones `%XX`-escaped (a link put in an address).
+pub(crate) fn escaped(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => char::from(b).to_string(),

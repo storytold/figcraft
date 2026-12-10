@@ -41,6 +41,19 @@ offers a few example requests, or the connection choices when nothing is connect
   build with them (`{$var}`, `fillStyle`, `textStyle`, `effectStyle`, `instance.create`) and to
   say when a raw value was needed. It goes once per conversation and again only when it changed
   (a hash of the text), so it does not cost tokens on every turn.
+- **Design-language documents.** The file's Markdown documents (the Document tool's layers, where
+  a team writes its rules: voice, spacing, which component to use when) go with the design system,
+  on the same terms, with an instruction to follow them (`crates/agent/src/documents.rs`). Each is
+  sent whole under its id and name while all of them, names and notes included, fit their room:
+  16,000 characters at most, and never more than what the smallest request a model takes (60,000
+  characters) leaves after the person's words, the attached images a model that reads images is
+  sent, the skills, the design system, the pages and the
+  layers' context. Past that each gets an even share, shortened in the middle, and the agent reads
+  a shortened one with the `design_documents` tool. With more documents than fit at all, the rest
+  are only counted. An edit anywhere in a document, a part left out included, sends them again. A
+  file with documents and no design system still sends them. The in-app agent sees at most
+  60,000 characters of any one tool result, so it reads a longer document as both ends with the
+  middle left out; an MCP client gets every source whole.
 - **Screenshot to layers.** With an image attached and the box empty, *Rebuild as editable
   layers* sends a short request; the model also gets fixed instructions (a new frame beside the
   content, nested auto layout, real text, the file's design system, then a screenshot to compare

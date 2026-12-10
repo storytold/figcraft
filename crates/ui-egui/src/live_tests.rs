@@ -126,6 +126,11 @@ impl Harness {
 
     /// The host's welcome for the join started last: you are Ada, with Hana (the host) here.
     pub(crate) fn welcome(&mut self) {
+        self.welcome_as(figcraft_engine::live::Access::Edit);
+    }
+
+    /// [`welcome`](Self::welcome) for a link that gives `access`.
+    pub(crate) fn welcome_as(&mut self, access: figcraft_engine::live::Access) {
         let info = SessionInfo {
             role: Role::Guest,
             me: 2,
@@ -137,7 +142,7 @@ impl Harness {
             url: String::new(),
             address: "127.0.0.1:47900".into(),
             network: false,
-            access: figcraft_engine::live::Access::Edit,
+            access,
             view: None,
             comment: None,
         };
@@ -147,17 +152,22 @@ impl Harness {
     /// The host's welcome with the document (a session server seeded with this document): it opens
     /// as a new tab, which is then the synced document.
     pub(crate) fn sync(&mut self) {
+        self.sync_as(figcraft_engine::live::Access::Edit);
+        assert!(self.app.session.live_shared());
+    }
+
+    /// [`sync`](Self::sync) for a link that gives `access` (the window may leave at once).
+    pub(crate) fn sync_as(&mut self, access: figcraft_engine::live::Access) {
         use figcraft_engine::figcraft_collab::message::{ClientMsg, ServerMsg};
         use figcraft_engine::figcraft_collab::{Client, Limits, Outgoing, Server};
         let mut server = Server::new(self.app.session.doc().unwrap().clone(), "", Limits::default());
         let ClientMsg::Hello(host) = Client::hello("f", "", "Hana", "") else { panic!("no hello") };
         server.join(host).unwrap();
         let ClientMsg::Hello(me) = Client::hello("f", "", "Ada", "") else { panic!("no hello") };
-        let (_, outs) = server.join(me).unwrap();
+        let (_, outs) = server.join_as(me, access).unwrap();
         let w = outs.into_iter().find_map(|o| if let Outgoing::To(_, w @ ServerMsg::Welcome { .. }) = o { Some(w) } else { None }).unwrap();
         self.send(vec![LiveEvent::Sync(w)]);
         self.frames(2);
-        assert!(self.app.session.live_shared());
     }
 
     pub(crate) fn page(&self) -> NodeId {

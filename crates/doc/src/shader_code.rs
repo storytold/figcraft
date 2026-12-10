@@ -121,26 +121,31 @@ impl ShaderProgram {
     /// Read and check `source`, with `params` by name: why it can't be drawn otherwise (a
     /// syntax error, an unknown name, or more steps than the budget allows).
     pub fn compile(source: &str, params: &[ShaderParam]) -> Result<ShaderProgram, ExprError> {
+        Self::check(source, params).map_err(|e| ExprError { message: e.message(), at: e.at })
+    }
+
+    /// [`Self::compile`], with why as a [`ShaderError`] (its text to translate and its values).
+    pub fn check(source: &str, params: &[ShaderParam]) -> Result<ShaderProgram, ShaderError> {
         // Counted before the source is copied, so a huge one costs nothing more.
         if source.chars().nth(MAX_SHADER_SOURCE).is_some() {
-            return Err(ExprError { message: format!("Keep shader code under {MAX_SHADER_SOURCE} characters"), at: 0 });
+            return Err(fail("Keep shader code under {max} characters", 0).with("max", MAX_SHADER_SOURCE));
         }
         if params.len() > MAX_SHADER_PARAMS {
-            return Err(ExprError { message: format!("Use at most {MAX_SHADER_PARAMS} parameters"), at: 0 });
+            return Err(fail("Use at most {max} parameters", 0).with("max", MAX_SHADER_PARAMS));
         }
         let s: Vec<char> = source.chars().collect();
         for (k, p) in params.iter().enumerate() {
             let name = &p.name;
             let problem = if !is_name(name) {
-                format!("`{name}` can't name a parameter: use letters, digits and _")
+                fail("`{name}` can't name a parameter: use letters, digits and _", 0)
             } else if reserved(name) {
-                format!("`{name}` is already a name in shader code: rename the parameter")
+                fail("`{name}` is already a name in shader code: rename the parameter", 0)
             } else if params.get(..k).is_some_and(|before| before.iter().any(|q| q.name == *name)) {
-                format!("Two parameters are named `{name}`")
+                fail("Two parameters are named `{name}`", 0)
             } else {
                 continue;
             };
-            return Err(ExprError { message: problem, at: 0 });
+            return Err(problem.with("name", name));
         }
         let mut p = Parser { s, i: 0, params, lets: Vec::new(), ops: Vec::new() };
         p.program()?;
@@ -164,7 +169,7 @@ impl ShaderProgram {
         self.ops.contains(&ShaderOp::Input(input))
     }
 
-    fn check_stack(&self) -> Result<(), ExprError> {
+    fn check_stack(&self) -> Result<(), ShaderError> {
         let mut depth = 0usize;
         for op in &self.ops {
             let (pops, pushes) = match op {
@@ -176,11 +181,88 @@ impl ShaderProgram {
             };
             depth = depth.saturating_sub(pops) + pushes;
             if depth > MAX_SHADER_STACK {
-                return Err(ExprError { message: "The shader code is nested too deeply".into(), at: 0 });
+                return Err(fail("The shader code is nested too deeply", 0));
             }
         }
         Ok(())
     }
+}
+
+/// Why shader code can't be drawn: an English `template` (a translation key) with `{name}`
+/// placeholders, their values, and the character where it went wrong.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShaderError {
+    pub template: &'static str,
+    pub args: Vec<(&'static str, String)>,
+    pub at: usize,
+}
+
+impl ShaderError {
+    fn with(mut self, key: &'static str, value: impl std::fmt::Display) -> Self {
+        self.args.push((key, value.to_string()));
+        self
+    }
+
+    /// The English text, with the values in.
+    pub fn message(&self) -> String {
+        self.args.iter().fold(self.template.to_string(), |m, (k, v)| m.replace(&format!("{{{k}}}"), v))
+    }
+}
+
+/// A [`ShaderError`] at character `at`. Every template is a literal here, so the interface's
+/// catalog check finds each one (`fail(` in this file).
+fn fail(template: &'static str, at: usize) -> ShaderError {
+    ShaderError { template, args: Vec::new(), at }
+}
+
+/// The names `source` reads that the language doesn't give: its parameters, in the order they
+/// first appear (not its `let` names, inputs, constants or functions).
+pub fn shader_param_names(source: &str) -> Vec<String> {
+    // Code past the length limit is refused whole (`ShaderProgram::check` says so): not read.
+    if source.chars().nth(MAX_SHADER_SOURCE).is_some() {
+        return Vec::new();
+    }
+    let s: Vec<char> = source.chars().collect();
+    let word = |from: usize| -> String { s.iter().skip(from).take_while(|c| c.is_ascii_alphanumeric() || **c == '_').collect() };
+    // (name, follows `let`, is called).
+    let mut words: Vec<(String, bool, bool)> = Vec::new();
+    let mut i = 0;
+    while let Some(&c) = s.get(i) {
+        if c == '/' && s.get(i + 1) == Some(&'/') {
+            while s.get(i).is_some_and(|c| *c != '\n') {
+                i += 1;
+            }
+        } else if c.is_ascii_digit() || c == '.' {
+            // A number, with any exponent (`1e-3`), isn't a name.
+            i += 1;
+            while let Some(&d) = s.get(i) {
+                let sign = matches!(d, '+' | '-') && matches!(s.get(i - 1), Some('e' | 'E')) && s.get(i - 2).is_some_and(char::is_ascii_digit);
+                if !(d.is_ascii_alphanumeric() || d == '.' || sign) {
+                    break;
+                }
+                i += 1;
+            }
+        } else if c.is_ascii_alphabetic() || c == '_' {
+            let w = word(i);
+            i += w.chars().count();
+            if w == "pointer" && s.get(i) == Some(&'.') {
+                i += 1 + word(i + 1).chars().count();
+            }
+            let called = s.iter().skip(i).find(|c| !c.is_whitespace()) == Some(&'(');
+            let after_let = words.last().is_some_and(|(prev, ..)| prev == "let");
+            words.push((w, after_let, called));
+        } else {
+            i += 1;
+        }
+    }
+    let lets: Vec<&str> = words.iter().filter(|w| w.1).map(|w| w.0.as_str()).collect();
+    let mut names: Vec<String> = Vec::new();
+    for (w, after_let, called) in &words {
+        if !after_let && !called && !reserved(w) && !lets.contains(&w.as_str()) && !names.contains(w) {
+            names.push(w.clone());
+        }
+    }
+    names
 }
 
 /// Letters, digits and `_`, not starting with a digit.
@@ -195,7 +277,7 @@ fn reserved(name: &str) -> bool {
         || ShaderFn::ALL.iter().any(|f| f.name() == name)
 }
 
-type Step = Result<(), ExprError>;
+type Step = Result<(), ShaderError>;
 
 struct Parser<'a> {
     s: Vec<char>,
@@ -210,8 +292,9 @@ impl Parser<'_> {
         self.s.get(self.i + k).copied()
     }
 
-    fn err(&self, message: impl Into<String>) -> ExprError {
-        ExprError { message: message.into(), at: self.i }
+    /// Why the code can't be drawn, here.
+    fn fail(&self, template: &'static str) -> ShaderError {
+        fail(template, self.i)
     }
 
     /// Skip whitespace and `//` comments.
@@ -231,14 +314,14 @@ impl Parser<'_> {
 
     fn emit(&mut self, op: ShaderOp) -> Step {
         if self.ops.len() >= MAX_SHADER_OPS {
-            return Err(self.err(format!("This shader takes more than {MAX_SHADER_OPS} steps for every pixel: make it simpler")));
+            return Err(self.fail("This shader takes more than {max} steps for every pixel: make it simpler").with("max", MAX_SHADER_OPS));
         }
         self.ops.push(op);
         Ok(())
     }
 
-    fn deeper(&self, depth: usize) -> Result<usize, ExprError> {
-        if depth >= MAX_SHADER_STACK * 4 { Err(self.err("The shader code is nested too deeply")) } else { Ok(depth + 1) }
+    fn deeper(&self, depth: usize) -> Result<usize, ShaderError> {
+        if depth >= MAX_SHADER_STACK * 4 { Err(self.fail("The shader code is nested too deeply")) } else { Ok(depth + 1) }
     }
 
     /// A name starting here (`pointer.x` reads as one), without moving past it.
@@ -262,7 +345,7 @@ impl Parser<'_> {
         loop {
             self.ws();
             if self.peek(0).is_none() {
-                return Err(self.err(if self.lets.is_empty() { "Type shader code" } else { "End with the value to draw" }));
+                return Err(if self.lets.is_empty() { self.fail("Type shader code") } else { self.fail("End with the value to draw") });
             }
             if self.name_here().as_deref() != Some("let") {
                 break;
@@ -277,9 +360,9 @@ impl Parser<'_> {
         }
         match self.peek(0) {
             None => Ok(()),
-            Some(')') => Err(self.err("Unexpected ): there's no ( to close")),
-            Some(_) if self.name_here().is_some() => Err(self.err("Add an operator, or `;` after a `let` line")),
-            Some(c) => Err(self.err(format!("Unexpected {c}"))),
+            Some(')') => Err(self.fail("Unexpected ): there's no ( to close")),
+            Some(_) if self.name_here().is_some() => Err(self.fail("Add an operator, or `;` after a `let` line")),
+            Some(c) => Err(self.fail("Unexpected {char}").with("char", c)),
         }
     }
 
@@ -288,23 +371,23 @@ impl Parser<'_> {
         self.i += 3;
         self.ws();
         let at = self.i;
-        let Some(name) = self.name_here() else { return Err(self.err("Name the value after `let`")) };
+        let Some(name) = self.name_here() else { return Err(self.fail("Name the value after `let`")) };
         if reserved(&name) || self.params.iter().any(|p| p.name == name) || self.lets.contains(&name) {
-            return Err(ExprError { message: format!("`{name}` is already a name: choose another"), at });
+            return Err(fail("`{name}` is already a name: choose another", at).with("name", name));
         }
         if self.lets.len() >= MAX_SHADER_LETS {
-            return Err(ExprError { message: format!("Use at most {MAX_SHADER_LETS} `let` names"), at });
+            return Err(fail("Use at most {max} `let` names", at).with("max", MAX_SHADER_LETS));
         }
         self.i += name.chars().count();
         self.ws();
         if self.peek(0) != Some('=') {
-            return Err(self.err(format!("Add `=` after `let {name}`")));
+            return Err(self.fail("Add `=` after `let {name}`").with("name", name));
         }
         self.i += 1;
         self.expr(0)?;
         self.ws();
         if self.peek(0) != Some(';') {
-            return Err(self.err("End the `let` line with `;`"));
+            return Err(self.fail("End the `let` line with `;`"));
         }
         self.i += 1;
         self.emit(ShaderOp::Store(self.lets.len()))?;
@@ -347,13 +430,13 @@ impl Parser<'_> {
     fn primary(&mut self, depth: usize) -> Step {
         let d = self.deeper(depth)?;
         self.ws();
-        let Some(c) = self.peek(0) else { return Err(self.err("Something is missing at the end")) };
+        let Some(c) = self.peek(0) else { return Err(self.fail("Something is missing at the end")) };
         if c == '(' {
             self.i += 1;
             self.expr(d)?;
             self.ws();
             if self.peek(0) != Some(')') {
-                return Err(self.err("Add a closing )"));
+                return Err(self.fail("Add a closing )"));
             }
             self.i += 1;
             return Ok(());
@@ -363,7 +446,7 @@ impl Parser<'_> {
             return self.emit(ShaderOp::Const(n));
         }
         let at = self.i;
-        let Some(name) = self.name_here() else { return Err(self.err(format!("Unexpected {c}"))) };
+        let Some(name) = self.name_here() else { return Err(self.fail("Unexpected {char}").with("char", c)) };
         self.i += name.chars().count();
         let mut after = self.i;
         while self.s.get(after).is_some_and(|c| c.is_whitespace()) {
@@ -384,9 +467,9 @@ impl Parser<'_> {
         } else if name == "tau" {
             ShaderOp::Const(std::f64::consts::TAU)
         } else if ShaderFn::ALL.iter().any(|f| f.name() == name) {
-            return Err(ExprError { message: format!("Call `{name}` with its values in brackets"), at });
+            return Err(fail("Call `{name}` with its values in brackets", at).with("name", name));
         } else {
-            return Err(ExprError { message: format!("No input, parameter or value named `{name}`"), at });
+            return Err(fail("No input, parameter or value named `{name}`", at).with("name", name));
         };
         self.emit(op)
     }
@@ -394,7 +477,7 @@ impl Parser<'_> {
     /// The values of function `name` up to its `)` (the `(` is read).
     fn call(&mut self, name: &str, at: usize, depth: usize) -> Step {
         let Some(f) = ShaderFn::ALL.iter().copied().find(|f| f.name() == name) else {
-            return Err(ExprError { message: format!("No function named `{name}`"), at });
+            return Err(fail("No function named `{name}`", at).with("name", name));
         };
         let mut n = 0;
         self.ws();
@@ -410,13 +493,13 @@ impl Parser<'_> {
             }
         }
         if self.peek(0) != Some(')') {
-            return Err(self.err("Add a closing ) or a , between values"));
+            return Err(self.fail("Add a closing ) or a , between values"));
         }
         self.i += 1;
         let want = f.arity();
         if n != want {
-            let values = if want == 1 { "value" } else { "values" };
-            return Err(ExprError { message: format!("`{name}` takes {want} {values}, not {n}"), at });
+            let e = if want == 1 { fail("`{name}` takes 1 value, not {n}", at) } else { fail("`{name}` takes {want} values, not {n}", at) };
+            return Err(e.with("name", name).with("want", want).with("n", n));
         }
         self.emit(ShaderOp::Call(f))
     }
@@ -431,7 +514,7 @@ impl Parser<'_> {
         out
     }
 
-    fn number(&mut self) -> Result<f64, ExprError> {
+    fn number(&mut self) -> Result<f64, ShaderError> {
         let start = self.i;
         let mut text = self.take(|c| c.is_ascii_digit() || c == '.');
         // An exponent: 1e3, 2.5E-4.
@@ -443,7 +526,7 @@ impl Parser<'_> {
         }
         match text.parse::<f64>() {
             Ok(n) if n.is_finite() => Ok(n),
-            _ => Err(ExprError { message: format!("`{text}` isn't a number"), at: start }),
+            _ => Err(fail("`{text}` isn't a number", start).with("text", text)),
         }
     }
 }

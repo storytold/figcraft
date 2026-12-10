@@ -87,8 +87,13 @@ pub trait Backend: Send + 'static {
         None
     }
 
-    /// The time [`wake_at`](Self::wake_at) named came.
-    fn wake(&mut self) {}
+    /// The time [`wake_at`](Self::wake_at) named came. The files that left the team list on
+    /// their own meanwhile (the links that kept them on it expired): as with
+    /// [`Handled::unlisted`], whoever is in one, or uses its library, with a member's key is
+    /// refused and closed.
+    fn wake(&mut self) -> Vec<String> {
+        Vec::new()
+    }
 
     /// The hub is stopping: save the open files.
     fn stop(&mut self, _open: Vec<(&str, &mut Server)>) {}

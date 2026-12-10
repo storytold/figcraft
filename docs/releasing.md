@@ -116,12 +116,13 @@ rather than ship without them. The browser has no system fonts, so a web build w
 can't draw text.
 `crates/text/build.rs` reads both `fonts/manifest.txt` and `fonts/latin-manifest.txt`, so the pin
 must combine the Latin presentation catalog and the current core UI faces. Required web builds
-validate the emitted Inter Regular/SemiBold and Noto Sans Georgian Regular faces after filtering;
+validate the emitted Figtree Regular/SemiBold, Inter Regular/SemiBold, Noto Sans Georgian Regular and
+Noto Sans Arabic Regular faces after filtering;
 a missing required face, style or asset fails the required web build. Excluded Adobe rows
 are skipped before resolving their asset paths.
 Native builds retain the permitted Latin presentation faces. Source Sans 3 and Source Serif 4
 are filtered on every target under FigCraft's asset policy. The web build keeps its smaller
-allowlist: Inter, Noto Sans Georgian and Archivo SemiBold when supplied. A distribution whose
+allowlist: Figtree (the interface font), Inter, Noto Sans Georgian, Noto Sans Arabic and Archivo SemiBold when supplied. A distribution whose
 users write another script adds the manifest families it needs, comma-separated, with
 `FIGCRAFT_WEB_FONTS` (`FIGCRAFT_WEB_FONTS="Noto Sans Thai" trunk build --release`); a named family
 the build doesn't embed gets a warning, and each one adds its size to the wasm, which must stay

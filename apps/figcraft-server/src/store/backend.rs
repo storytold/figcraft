@@ -26,6 +26,7 @@ fn changes_files(req: &Admin) -> bool {
             | Admin::Team
             | Admin::Members
             | Admin::Invites
+            | Admin::Web
     )
 }
 
@@ -56,7 +57,13 @@ impl Backend for Store {
         // Whom the file is private to: a key (or a team link) opens it only for them. While that
         // can't be told, no key or team link opens any file (its own links still do).
         let private = self.team_files().map(|t| t.private_to(file).map(str::to_string));
-        let entry = self.entry(file)?;
+        let entry = match self.entry(file) {
+            Ok(entry) => entry,
+            // A member's key is refused every file it doesn't open in the same words, so a file
+            // that isn't on the server reads like one private to someone else or off the list.
+            Err(_) if member.is_some() => return Err(private.err().unwrap_or_else(|| NOT_LISTED.into())),
+            Err(why) => return Err(why),
+        };
         let hidden = !matches!(private, Ok(None));
         let link = Self::link_of(entry, token).filter(|&i| team_admits(team, entry, i, today, hidden)).and_then(|i| entry.links.get(i));
         if let Some(l) = link {
@@ -152,11 +159,14 @@ impl Backend for Store {
     }
 
     fn wake_at(&self) -> Option<std::time::Instant> {
-        self.unpark_at()
+        let in_secs = |at: u64| std::time::Duration::from_secs(at.saturating_sub(self.today()));
+        let listing = self.listing_expires_at().and_then(|at| std::time::Instant::now().checked_add(in_secs(at)));
+        self.unpark_at().into_iter().chain(listing).min()
     }
 
-    fn wake(&mut self) {
+    fn wake(&mut self) -> Vec<String> {
         self.unpark_due();
+        self.expired_off_list()
     }
 
     fn stop(&mut self, open: Vec<(&str, &mut Server)>) {
@@ -257,6 +267,8 @@ impl Backend for Store {
             r if about_privacy(r) => return failed(if self.cfg.hosting.members { MEMBERS_ONLY } else { NO_PRIVACY }),
             // Anyone who reaches the server, when its operator turned the team list on.
             Admin::Team => return self.team(Viewer::Anyone, open).into(),
+            // Anyone who reaches the server: every embed code of its files points there.
+            Admin::Web => return AdminReply::Web { web: self.cfg.hosting.web.clone() }.into(),
             Admin::Links { file }
             | Admin::CreateLink { file, .. }
             | Admin::CreateExpiringLink { file, .. }
@@ -330,6 +342,7 @@ impl Backend for Store {
             Admin::Code { file, token } => self.set_code(&file, &token).map_or_else(failed, |code| AdminReply::Code { code }.into()),
             Admin::Owned { files } => self.owned(&files).into(),
             Admin::Team => self.team(Viewer::Operator, open).into(),
+            Admin::Web => AdminReply::Web { web: self.cfg.hosting.web.clone() }.into(),
             // The hub removes people itself (it knows who is connected); it never asks the store.
             Admin::RemovePeer { .. } => failed("removing someone from a file is done by the server's hub".into()),
             Admin::Remove { file } => {

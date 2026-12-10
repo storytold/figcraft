@@ -13,6 +13,7 @@ pub mod layout;
 pub mod library;
 pub mod lists;
 pub mod page;
+pub mod projects;
 pub mod props;
 pub mod proto;
 pub mod proto_actions;
@@ -85,6 +86,7 @@ fn registry() -> &'static Registry {
         list.extend(section::specs());
         list.extend(layout::specs());
         list.extend(file::specs());
+        list.extend(projects::specs());
         list.extend(page::specs());
         list.extend(view::specs());
         list.extend(crate::keymap::specs());
@@ -136,6 +138,7 @@ fn registry() -> &'static Registry {
         list.extend(crate::restore::specs());
         list.extend(crate::datafill::specs());
         list.extend(crate::textfit::specs());
+        list.extend(crate::markdown_doc::specs());
         list.extend(crate::board::specs());
         list.extend(crate::board::tape_specs());
         list.extend(crate::board::sticker_specs());

@@ -300,8 +300,8 @@ is refused with `open_publish`.
   and uses its team library, with the member's access and under the member's name in the team,
   whatever name the app sends (a rename from inside the file is ignored); a file private to another
   member is the exception (see [Private and archived team files](#private-and-archived-team-files)). When a file leaves the
-  list (its last link with a code is revoked: Stop sharing), the members in it by their keys are
-  disconnected; people who joined with one of its links stay while the link does. A team list link
+  list (its last link with a code is revoked: Stop sharing, or expires), the members in it by their
+  keys are disconnected; people who joined with one of its links stay while the link does. A team list link
   (`figcraft://join?server=…&file=<id>&team=1`) carries no key: a member's app joins it with its own.
 - **Closed to everyone else.** Without a member's key, the team list, its team links and
   publishing without the key are refused ("this team's files are for its members: join with an
@@ -384,11 +384,11 @@ and a team file can be **archived**.
 
 - **Private.** Only its member sees a private file on the team list and opens it, and its team
   library, with their key. To every other member, admins included, it is as if it weren't on the
-  list: it isn't listed, their key is refused in the words a file off the list gets ("this file
-  isn't on the team list now (it may have been removed, or its sharing stopped)"), and moving,
-  renaming, archiving or removing it is answered "that file isn't one of the team's files", so
-  nobody learns it is there. People who joined with one of the file's own share links still open
-  it: they hold a link. The server key sees and opens every file.
+  list: it isn't listed, their key is refused in the words a file off the list or no longer on the
+  server gets ("this file isn't on the team list now (it may have been removed, or its sharing
+  stopped)"), and moving, renaming, archiving or removing it is answered "that file isn't one of the
+  team's files", so nobody learns it is there. People who joined with one of the file's own share
+  links still open it: they hold a link. The server key sees and opens every file.
 - **Who makes a file private.** A member who may edit makes a file they published private to
   themself (`meta.json` keeps who published it), and no other: a file someone else put in the team
   is refused ("only the member who published that file, or a team admin, may make it private").
@@ -408,20 +408,56 @@ and a team file can be **archived**.
 - **What the server keeps.** `team-files.json` in the data directory, written atomically: the
   member each private file is private to, and when and by whom (a member's id, or `operator`) each
   archived file was archived, by file id. A removed file drops out of it. A `team-files.json` that
-  can't be read is reported at startup and left alone: as nobody can tell which files are private,
+  can't be read, or whose records are incomplete (a list missing, an entry that names no file or
+  member), is reported at startup and left alone: as nobody can tell which files are private,
   members get no team list and their keys open no team file until it is restored (the server key
   still does, and share links still open their files). Should giving a removed member's files
   back to the team fail (`team-files.json` can't be read or written then, or the server stops
   between writing `members.json` and `team-files.json`), they stay hidden from the members and
   the server logs a warning; the next time it starts, it gives the files private to anyone no
   longer in the team back to the team, archived, and logs that (`figcraft-server files private
-  FILE off` gives one back at once).
+  FILE off` gives one back at once). A missing `members.json` is never a team that everyone left:
+  while files are private to members, the server then gives none back and reports it, until it is
+  restored.
 - **Without members** the server keeps no private or archived files: the requests are answered
   "private and archived files need team members (members = true)". Turning members off keeps
   `team-files.json`, and its private files stay off the team list everyone then sees (their team
   links don't open them).
 - **Upgrade note.** A server older than private files can't read the requests and refuses the
   connection ("that message couldn't be read"); it lists every file to every member.
+
+## Embedding a file in another page
+
+A file shared online can be shown inside another site (a documentation tool, a wiki, a blog
+post) read-only and live: whoever made the change, the page shows it at once. In the Share
+popover, while the file is shared, **Copy embed code** opens to **Whole file** (the file, on the
+page it opens on), **Selected frame** (the one layer selected, zoomed to) and **Prototype** (played from
+where Present starts), and copies an `<iframe>` to paste into the other page. Scripts and agents
+get the same code from `collab.embedCode {target: "file" | "frame" | "prototype", id?}`
+([`mcp.md`](mcp.md#live-sessions)).
+
+- **What it needs.** The server's operator sets `web_url` to where the server's browser build is
+  served (see [Deploy on a Linux server](#deploy-on-a-linux-server)); without it, or on a server
+  older than embed codes, the app says so and copies nothing.
+- **What it shows.** The iframe opens `<web_url>embed#join=<the file's view link, escaped>` (with
+  `#play&join=…` for the prototype). The browser build there joins with the link at once and
+  shows the canvas with no tabs, toolbar or panels (they can't be brought back), or the presenter
+  for a prototype. A frame's embed opens zoomed to that frame, with nothing selected. Pan and
+  zoom work; the canvas has no context menu, shortcuts or menus, and nothing changes the file.
+  `/app/embed` is never the editor: without a view link it only says that the address names no
+  file. The link rides in the address's fragment, which the browser never sends to the web host
+  or the framing page's server.
+- **Only view links.** An embed that is opened with a link that could edit or comment leaves the
+  file at once and says why, so a page that frames it never gets a way to change the file.
+- **Who can frame what.** The site's headers let other sites frame `/app/embed` only. Every other
+  page, the editor opened with an edit link included, may be framed by the site's own pages and
+  no others (`Content-Security-Policy: frame-ancestors 'self'`, `X-Frame-Options: SAMEORIGIN`).
+  The Caddy example in `packaging/server/Caddyfile` sets both and serves the editor at
+  `/app/embed`; behind another web server, do the same.
+- **Stopping.** Stop sharing revokes the view link, and every embed of the file stops with it
+  (a playing prototype ends too, and it says why). Sharing again makes a new view link: copy the embed code again.
+- **Who is shown.** Each open embed is in the file as a viewer, under the name its browser has in
+  Preferences, as anyone who joins with the view link is.
 
 ## Joining
 
@@ -633,7 +669,7 @@ are errors):
 | `messages_per_second` | 200 | Open: messages an address may send a second (a burst of four seconds' worth) |
 | `team_files` | (none) | The [team list](#the-team-list): everyone who reaches the server sees the files shared from it now and opens them with this access, `edit`, `comment` or `view` |
 | `team_publish` | false | Everyone who reaches the server publishes without the key, straight to the team list, and those files never expire ([a workspace for the team](#a-workspace-for-the-team)); needs `team_files = "edit"`, refused with `open_publish` |
-| `web_url` | (none) | Where your browser build is served (`https://figcraft.example.com/app/`): the team list's browser links point there |
+| `web_url` | (none) | Where your browser build is served (`https://figcraft.example.com/app/`): the team list's browser links and [embed codes](#embedding-a-file-in-another-page) point there |
 | `members` | false | The team list is for the [team's members](#team-members): each joins with an invitation and gets a key of their own; needs `team_files`, refused with `open_publish` (flag `--members`) |
 | `team_name` | (the server's address) | The team's name, as the members' apps show it; at most 64 characters (flag `--team-name`) |
 
@@ -1080,6 +1116,9 @@ The editor opens at `https://figcraft.example.com/app/`; the hostname root remai
 browser's `figcraft-server` meta tag as described in the
 [web-hosting guide](../packaging/web/README.md#live-sessions), using the server address without a
 publishing key. That guide also covers browser requirements, fonts and static-file delivery.
+Set `web_url = "https://figcraft.example.com/app/"` for browser links and
+[embed codes](#embedding-a-file-in-another-page); the block lets other sites frame only
+`/app/embed`.
 
 **In Docker instead of systemd.** [`packaging/server/Dockerfile`](../packaging/server/Dockerfile)
 builds a small image (the binary on a distroless base, no shell) that runs as an unprivileged
