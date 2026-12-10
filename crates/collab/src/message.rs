@@ -635,8 +635,10 @@ pub enum Admin {
     /// own, keeps their name and access, and works once. `member`: whose (`None`: yourself). A
     /// member, an admin too, asks only for their own; someone else's is for the server key alone
     /// (a managing connection names the member). `expires`: when it stops working (seconds since
-    /// 1970, UTC; `None`: in 7 days). A member has at most [`MAX_DEVICES`] keys. Removing the member
-    /// ends every device's key.
+    /// 1970, UTC; `None`: in 7 days; a member's own at most 30 days from now). A member has one
+    /// such link at most: a new one takes the place of the one made for them before, which stops
+    /// working; they don't count toward [`MAX_INVITES`]. A member has at most [`MAX_DEVICES`] keys.
+    /// Removing the member ends every device's key.
     LinkDevice { member: Option<String>, expires: Option<u64> },
     // Private and archived team files, appended likewise.
     /// Make a team file private to a member, so only they see and open it, or the whole team's
@@ -964,7 +966,8 @@ pub struct ReportInfo {
     pub reason: String,
 }
 
-/// The most members a server's team has, and the most invitations that work at once.
+/// The most members a server's team has, and the most invitations that work at once (links to
+/// more devices apart: a member has one at most).
 pub const MAX_MEMBERS: usize = 1_000;
 pub const MAX_INVITES: usize = 200;
 

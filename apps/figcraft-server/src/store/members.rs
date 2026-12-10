@@ -9,7 +9,9 @@
 //! One person uses the team on several devices (computers, browsers) as one member: a link to one
 //! more device ([`Admin::LinkDevice`]) is an invitation for that member, which works once and
 //! gives them one more key instead of making a member, up to [`MAX_DEVICES`] keys. A member makes
-//! one only for themself; the server key makes one for any member. Removing the member ends every
+//! one only for themself, working at most [`MAX_DEVICE_LINK_DAYS`]; the server key makes one for
+//! any member. A member has one such link at most (a new one takes the place of the one before),
+//! and they don't count toward the invitations that work at once. Removing the member ends every
 //! key.
 //!
 //! Kept in `<data>/members.json`, written atomically: the members (id, name, access, admin, when
@@ -83,6 +85,17 @@ pub const NAME_THE_MEMBER: &str = "the server key isn't a team member: say which
 
 /// How long a link to one more device works unless told (days).
 const DEVICE_LINK_DAYS: u64 = 7;
+
+/// The longest a member's own link to one more device may work (days; the server key's may work
+/// longer).
+pub const MAX_DEVICE_LINK_DAYS: u64 = 30;
+
+/// How far past [`MAX_DEVICE_LINK_DAYS`] a member's link may be asked to work (seconds): an app
+/// counts the days from its own clock, which may be ahead of the server's.
+const CLOCK_LEEWAY: u64 = 3_600;
+
+/// Why an invitation is refused whose expiry is now or before.
+const PAST: &str = "that expiry is in the past: an invitation must stop working later than now";
 
 /// Why a member who uses the team on the most devices gets no more: told to them (`you`), or about
 /// them, `name`, to whoever asked for the link.
@@ -533,17 +546,14 @@ impl Store {
     }
 
     /// The team as a new invitation that stops working at `expires` is added to it: with the
-    /// invitations that no longer work forgotten, or why there is no room for one.
+    /// invitations that no longer work forgotten, or why it can't stop working then.
     fn before_invitation(&self, expires: Option<u64>) -> Result<Roster, String> {
         let today = self.today();
         if expires.is_some_and(|at| at <= today) {
-            return Err("that expiry is in the past: an invitation must stop working later than now".into());
+            return Err(PAST.into());
         }
         let mut next = self.roster()?.clone();
         next.forget_dead(today);
-        if next.invites.len() >= MAX_INVITES {
-            return Err(format!("a team has at most {MAX_INVITES} invitations that work at once: revoke one first"));
-        }
         Ok(next)
     }
 
@@ -561,6 +571,10 @@ impl Store {
     /// once). Invitations that no longer work are forgotten first.
     fn invite(&mut self, by: &str, access: Access, admin: bool, label: &str, max_uses: u32, expires: Option<u64>) -> Result<InviteInfo, String> {
         let next = self.before_invitation(expires)?;
+        // Links to more devices don't count: each member has at most one.
+        if next.invites.iter().filter(|i| i.for_member.is_none()).count() >= MAX_INVITES {
+            return Err(format!("a team has at most {MAX_INVITES} invitations that work at once: revoke one first"));
+        }
         let label: String = clean_name(label).chars().take(100).collect();
         let inv = Invitation {
             id: String::new(),
@@ -580,13 +594,19 @@ impl Store {
         Ok(inv)
     }
 
-    /// A link to one more device of member `id`, made `by` a member (an id) or the operator: it,
-    /// with its code (shown this once). It works once, until `expires` (`None`: for
-    /// [`DEVICE_LINK_DAYS`]), and shows the member's access and name. Invitations that no longer
-    /// work are forgotten first.
+    /// A link to one more device of member `id`, made `by` that member or the operator: it, with
+    /// its code (shown this once). It works once, until `expires` (`None`: for
+    /// [`DEVICE_LINK_DAYS`]; a member's own at most [`MAX_DEVICE_LINK_DAYS`] from now), and shows
+    /// the member's access and name. A member has one such link at most: it takes the place of the
+    /// one made for them before, which stops working. Invitations that no longer work are
+    /// forgotten first; links to more devices don't count toward [`MAX_INVITES`].
     fn link_device(&mut self, by: &str, id: &str, expires: Option<u64>) -> Result<InviteInfo, String> {
-        let expires = expires.unwrap_or_else(|| self.today().saturating_add(DEVICE_LINK_DAYS * 86_400));
-        let next = self.before_invitation(Some(expires))?;
+        let today = self.today();
+        let expires = expires.unwrap_or_else(|| today.saturating_add(DEVICE_LINK_DAYS * 86_400));
+        if by != OPERATOR && expires > today.saturating_add(MAX_DEVICE_LINK_DAYS * 86_400 + CLOCK_LEEWAY) {
+            return Err(format!("a link to another device works for at most {MAX_DEVICE_LINK_DAYS} days: choose an earlier expiry"));
+        }
+        let mut next = self.before_invitation(Some(expires))?;
         let m = next.members.get(next.at(id)?).ok_or("the team has no member with that id")?;
         if m.keys.len() >= MAX_DEVICES {
             return Err(too_many_devices(by == id, &m.name));
@@ -604,6 +624,7 @@ impl Store {
             by: by.to_string(),
             for_member: Some(id.to_string()),
         };
+        next.invites.retain(|i| i.for_member.as_deref() != Some(id));
         let inv = self.add_invitation(next, inv)?;
         log::info!("event=device_link invite={} by={by} member={id}", inv.id);
         Ok(inv)

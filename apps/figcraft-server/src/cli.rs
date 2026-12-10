@@ -940,6 +940,7 @@ fn device_linked(cfg: &Config, i: &InviteInfo) -> Result<String, String> {
         None => out.push_str("  (set web_url for a link that opens in the browser)\n"),
     }
     let _ = writeln!(out, "Send it to the member only: opened on their new device, it signs that device in as them, with their name and access.");
+    let _ = writeln!(out, "It takes the place of the link to another device made for them before, which no longer works.");
     let _ = writeln!(out, "Their other devices keep working: to end those, remove the member and invite them again.");
     let _ = writeln!(out, "This is the only time the code is shown (the server keeps only a hash).");
     Ok(out)

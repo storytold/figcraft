@@ -333,10 +333,12 @@ connection ("that message couldn't be read"), and an older app never sends them.
 `linkDevice {member, expires}` is answered `invited` with a link to one more device: an
 invitation for that member (`member`: their id; none for yourself; a member, an admin too, gets
 one only for themself, and someone else's is `Failed` "only the server's operator may make a
-device link for someone else"; a managing connection names one) which works once, until `expires` (none: 7 days on), with
-the member's access and the label "Another device for <name>". Its app link is the invitation's
-with `&device=1` after the code (`figcraft://team?server=…&invite=<code>&device=1`), wrapped in
-the browser link as usual. `Redeem` with its code gives that member one more key instead of making
+device link for someone else"; a managing connection names one) which works once, until `expires`
+(none: 7 days on; a member's own at most 30 days on), with the member's access and the label
+"Another device for <name>". A member has one such link at most: a new one takes the place of the
+one made for them before, and they don't count toward `MAX_INVITES`. Its app link is the
+invitation's with `&device=1` after the code (`figcraft://team?server=…&invite=<code>&device=1`),
+wrapped in the browser link as usual. `Redeem` with its code gives that member one more key instead of making
 a member: the `name` is ignored and may be empty, and `Joined {key, team}` names that member as
 `me`. It is `Refused` when the member has left the team since ("that link was for someone who is
 no longer in the team") or already has `MAX_DEVICES` (10) keys. Every key opens the member's

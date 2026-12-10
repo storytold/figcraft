@@ -1,17 +1,19 @@
 //! One member on several devices (`Admin::LinkDevice`) against a real server: a link to one more
 //! device gives its member one more key, under their name and with their access, and works once;
-//! only the server key makes one for someone else (an admin's from before no longer works);
-//! removing the member ends every device and the links made for them; a member has at most
+//! only the server key makes one for someone else (an admin's from before no longer works); a
+//! member has one at most, a member's own works at most a month, and they leave the invitations
+//! room; removing the member ends every device and the links made for them; a member has at most
 //! `MAX_DEVICES` keys; a `members.json` from before several devices still opens.
 
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 
-use figcraft_collab::message::{Access, Admin, AdminReply, InviteInfo, MAX_DEVICES};
+use figcraft_collab::message::{Access, Admin, AdminReply, InviteInfo, MAX_DEVICES, MAX_INVITES};
 use serde_json::json;
 
 use crate::members_tests::{crew, failed, hello, member, open_team, operator, publish, redeem, refusal, request};
-use crate::store::members::{GONE, MEMBERS, NAME_THE_MEMBER, NOT_MEMBER, OTHERS_DEVICE, REMOVED, WRONG_INVITE};
-use crate::store::{hash, now, set_date};
+use crate::store::members::{GONE, MAX_DEVICE_LINK_DAYS, MEMBERS, NAME_THE_MEMBER, NOT_MEMBER, OTHERS_DEVICE, REMOVED, WRONG_INVITE};
+use crate::store::{Store, hash, now, set_date};
 use crate::test_util::{Raw, TempDir};
 
 /// A new link to one more device, asked for on member connection `raw`.
@@ -152,9 +154,8 @@ fn removing_the_member_ends_every_device_and_the_links_made_for_them() {
     let (bob_key, bob) = member(dir.path(), addr, "Bob", Access::Edit, false);
     let (mut team, _) = open_team(addr, &bob_key).unwrap();
     let laptop = redeem(addr, &device_link(&mut team, None, None).code, "").unwrap().key;
-    // One link Bob made for himself and one the server key made for him are still waiting.
-    let his = device_link(&mut team, None, None);
-    let hers = operator_link(dir.path(), addr, &bob.id);
+    // A link the server key made for him is still waiting.
+    let waiting = operator_link(dir.path(), addr, &bob.id);
     let (mut in_file, ..) = hello(addr, &file, &laptop, "Bob").unwrap();
     // Removed, Bob's connections on both devices end, and neither key opens anything.
     assert_eq!(request(&mut ada, Admin::RemoveMember { id: bob.id.clone() }), AdminReply::Done);
@@ -164,11 +165,60 @@ fn removing_the_member_ends_every_device_and_the_links_made_for_them() {
         assert_eq!(open_team(addr, key).err().as_deref(), Some(NOT_MEMBER));
         assert!(hello(addr, &file, key, "Bob").is_err());
     }
-    // The links for him leave the list and say why they no longer work.
+    // The link for him leaves the list and says why it no longer works.
     assert!(invites(&mut ada).is_empty());
-    for link in [his, hers] {
-        assert_eq!(redeem(addr, &link.code, "").err().as_deref(), Some(GONE));
+    assert_eq!(redeem(addr, &waiting.code, "").err().as_deref(), Some(GONE));
+}
+
+/// A member's links to more devices: one at most, a new one taking the place of the one before; a
+/// member's own works at most a month; and they leave room for the invitations, so a member who
+/// only views can't fill the team's invitations with links that never end and stop the admins
+/// inviting anyone.
+#[test]
+fn a_member_has_one_device_link_at_most_and_it_ends_within_a_month() {
+    let dir = TempDir::new("devices-one-link");
+    let mut store = Store::open(dir.path(), crew(dir.path()).store()).unwrap();
+    // Each request from an address of its own, so no address's budget is what stops it.
+    let mut next_ip = 0u32;
+    let mut ask = |store: &mut Store, by: Option<&str>, req: Admin| {
+        next_ip += 1;
+        store.team_request(IpAddr::from(Ipv4Addr::from(0x0a00_0000 + next_ip)), by, req, &|_| None, &|_| false).reply
+    };
+    let code = |reply: AdminReply| match reply {
+        AdminReply::Invited(i) => i.code,
+        other => panic!("not invited: {other:?}"),
+    };
+    let invite = |access, admin| Admin::Invite { access, admin, label: String::new(), max_uses: 1, expires: None };
+    let at = IpAddr::from(Ipv4Addr::LOCALHOST);
+    let (admin, view) = (code(ask(&mut store, None, invite(Access::Edit, true))), code(ask(&mut store, None, invite(Access::View, false))));
+    let ada = store.redeem(at, &admin, "Ada").unwrap().team.me.id;
+    let viewer = store.redeem(at, &view, "Viewer").unwrap().team.me.id;
+    // Never ending, or ending later than a month from now, is refused for a member's own.
+    let month = now() + MAX_DEVICE_LINK_DAYS * 86_400;
+    for too_late in [u64::MAX, month + 86_400] {
+        let reply = ask(&mut store, Some(&viewer), Admin::LinkDevice { member: None, expires: Some(too_late) });
+        assert!(failed(&reply, &format!("at most {MAX_DEVICE_LINK_DAYS} days")), "{reply:?}");
     }
+    // Asked for again and again (by an app whose clock is a minute ahead, for a month), one link
+    // waits: the latest, and the ones before no longer work.
+    let mut links = Vec::new();
+    for _ in 0..MAX_INVITES + 5 {
+        links.push(code(ask(&mut store, Some(&viewer), Admin::LinkDevice { member: None, expires: Some(month + 60) })));
+    }
+    let AdminReply::Invites(waiting) = ask(&mut store, Some(&ada), Admin::Invites) else { panic!("no invitations") };
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    // The admins still invite as many people as ever, and links to more devices come on top.
+    for _ in 0..MAX_INVITES {
+        code(ask(&mut store, Some(&ada), invite(Access::Edit, false)));
+    }
+    assert!(failed(&ask(&mut store, Some(&ada), invite(Access::Edit, false)), &format!("at most {MAX_INVITES}")));
+    code(ask(&mut store, Some(&ada), Admin::LinkDevice { member: None, expires: None }));
+    // The server key's link for the viewer takes the place of theirs too, and may work longer.
+    let longer = Admin::LinkDevice { member: Some(viewer.clone()), expires: Some(month + 30 * 86_400) };
+    let operators = code(ask(&mut store, None, longer));
+    let latest = links.last().cloned().unwrap_or_default();
+    assert_eq!(store.redeem(at, &latest, "").err().as_deref(), Some(WRONG_INVITE));
+    assert_eq!(store.redeem(at, &operators, "").map(|m| m.team.me.id).ok(), Some(viewer));
 }
 
 #[test]
@@ -196,20 +246,22 @@ fn expired_and_used_device_links_are_refused() {
 #[test]
 fn a_member_uses_the_team_on_at_most_ten_devices() {
     let dir = TempDir::new("devices-cap");
-    // Ada already has every device but one.
+    // Ada already has every device but one, and two links waiting (from a server that let a member
+    // have more than one).
     let keys: Vec<String> = (1..MAX_DEVICES).map(|n| format!("AdaDeviceKey{n:010}")).collect();
     let ada = json!({ "id": "0a0a0a0a0a0a", "name": "Ada", "access": "edit", "admin": false, "joined": 1,
         "keys": keys.iter().map(|k| hash(k)).collect::<Vec<_>>(), "via": "operator" });
-    seed(dir.path(), json!([ada]));
+    let (last, one_too_many) = ("AdaLastDeviceCode000001", "AdaOneTooManyCode000001");
+    let link = |id: &str, code: &str| {
+        json!({ "id": id, "code_sha256": hash(code), "access": "edit", "admin": false, "label": "Another device for Ada", "uses": 0,
+            "max_uses": 1, "created": 1, "by": "operator", "for_member": "0a0a0a0a0a0a" })
+    };
+    let roster = json!({ "members": [ada], "invites": [link("0b0000000001", last), link("0b0000000002", one_too_many)] });
+    std::fs::write(dir.path().join(MEMBERS), roster.to_string()).unwrap();
     let server = crate::start(&crew(dir.path())).unwrap();
     let addr = server.addr();
-    let link = || match operator(dir.path(), addr, Admin::LinkDevice { member: Some("0a0a0a0a0a0a".into()), expires: None }) {
-        AdminReply::Invited(i) => i.code,
-        other => panic!("no device link: {other:?}"),
-    };
-    let (last, one_too_many) = (link(), link());
-    let tenth = redeem(addr, &last, "").unwrap().key;
-    let refused = redeem(addr, &one_too_many, "").unwrap_err();
+    let tenth = redeem(addr, last, "").unwrap().key;
+    let refused = redeem(addr, one_too_many, "").unwrap_err();
     assert!(refused.contains(&format!("{MAX_DEVICES} devices")), "{refused}");
     // Every key still opens the team, and no more links are made for her.
     let (mut team, _) = open_team(addr, &tenth).unwrap();

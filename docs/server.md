@@ -275,7 +275,8 @@ accounts anywhere else. Each member has an access to the team's files (`edit`, `
   admin.
 - **More devices.** One person uses the team on several devices (their computers, a browser) as
   one member, under one name and with one access. A **link to one more device** is an invitation
-  for that member which works once, for 7 days unless told:
+  for that member which works once, for 7 days unless told (a member's own for at most 30 days;
+  an expiry later than that, or in the past, is refused):
   `figcraft://team?server=wss://figcraft.example.com/&invite=<code>&device=1`, which the browser
   link wraps as for any invitation. Joining with it asks no name: the server gives the member one
   more key, of that device's own, and the app there is that member. Any member makes one for
@@ -286,8 +287,9 @@ accounts anywhere else. Each member has an access to the team's files (`edit`, `
   operator may make a device link for someone else"), and a link an admin made for someone else
   on an earlier server no longer works. A member has at most 10 keys. There is no list of a
   member's devices yet: to end a lost device's key, remove the member and invite them again.
-  Admins see the links among the invitations, labelled "Another device for <name>" with the
-  member's access, and may revoke them.
+  A member has one link to one more device at most: a new one, theirs or the server key's, takes
+  the place of the one made for them before, which stops working. Admins see the links among the
+  invitations, labelled "Another device for <name>" with the member's access, and may revoke them.
 - **What a key opens.** A member's app opens a member connection with it: the team list, each file
   with the member's own access, and the members, with who is connected now. Members who may edit
   put new files in the team (on the list at once, never expiring, with no share links; `meta.json`
@@ -324,9 +326,9 @@ accounts anywhere else. Each member has an access to the team's files (`edit`, `
   uses, expiry, when and by whom it was made, and for a link to one more device the member it is
   for. Keys and codes are 128 random bits and never kept; a presented one is hashed and compared
   with every key's or invitation's hash in constant time. Invitations that no longer work are
-  forgotten when the next one is made (at most 200 work at once; a team has at most 1,000
-  members). A `members.json` that can't be read is reported at startup and left alone:
-  nobody joins or changes the team until it is restored.
+  forgotten when the next one is made (at most 200 work at once, links to more devices apart; a
+  team has at most 1,000 members). A `members.json` that can't be read is reported at startup and
+  left alone: nobody joins or changes the team until it is restored.
 - **Turning it off** stops the keys at once (the team is kept for when it is turned on again), and
   the team list is then open to everyone who reaches the server, as `team_files` alone is.
 - **Upgrade note.** An app older than team members can't join with an invitation; a server older
@@ -572,7 +574,7 @@ port as everything else; no other service is involved.
 | `figcraft-server members invites` / `members revoke-invite ID` | The invitations that still work / stop one working (whoever joined with it stays a member) |
 | `figcraft-server members set ID [--access edit\|comment\|view] [--admin\|--no-admin]` | Change a member: their open connections end, and they join again with the new access |
 | `figcraft-server members rename ID NAME` / `members remove ID` | Rename a member / take them out of the team: their keys stop working and they are disconnected on every device |
-| `figcraft-server members device-link ID [--days N]` | A [link to one more device](#team-members) of a member (for one who lost theirs; it works once, for 7 days unless told), printed once: its code, its app link (`…&device=1`) and, with `web_url`, its browser link |
+| `figcraft-server members device-link ID [--days N]` | A [link to one more device](#team-members) of a member (for one who lost theirs; it works once, for 7 days unless told, and takes the place of the link made for them before), printed once: its code, its app link (`…&device=1`) and, with `web_url`, its browser link |
 | `figcraft-server projects [list]` | The [team's projects](#team-projects): id, name, how many files are in each (and how many of those are archived) and when it was made; then how many files are in none, and the private files with the member each is private to |
 | `figcraft-server projects create NAME` / `projects rename ID NAME` | A new project (its id is printed) / a project's new name |
 | `figcraft-server projects remove ID` | Remove a project: its files stay on the team list, in no project |
