@@ -44,7 +44,7 @@ fn links(n: usize, codes: Option<(&str, &str)>) -> SharedLinks {
         link: format!("figcraft://join?server=wss://share.example:443/&file=f1&token=Share{what}Share{what}0{n}"),
         code: code.map(str::to_string),
     };
-    SharedLinks { edit: link("edit", codes.map(|c| c.0)), view: Some(link("view", codes.map(|c| c.1))), comment: None }
+    SharedLinks { edit: link("edit", codes.map(|c| c.0)), view: Some(link("view", codes.map(|c| c.1))), comment: None, expires: None }
 }
 
 type Shared = Arc<Mutex<Script>>;
@@ -106,12 +106,12 @@ impl LiveLink for Link {
         s.published.push(opts);
         Ok(())
     }
-    fn share(&mut self, _: &str, _: &str, _: &str, revoke: &[String], create: bool) -> Result<Option<SharedLinks>, String> {
+    fn share(&mut self, _: &str, _: &str, _: &str, revoke: &[String], create: bool, expires: Option<u64>) -> Result<Option<SharedLinks>, String> {
         let mut s = self.0.lock().unwrap();
         s.revoked.extend(revoke.iter().cloned());
         s.shares += usize::from(create);
         let n = s.shares;
-        Ok(create.then(|| links(n, Some((&format!("NEWED1T0{n}"), &format!("NEWV1EW0{n}"))))))
+        Ok(create.then(|| SharedLinks { expires, ..links(n, Some((&format!("NEWED1T0{n}"), &format!("NEWV1EW0{n}")))) }))
     }
     fn hosting(
         &mut self,
@@ -253,6 +253,29 @@ fn not_sharing_the_popover_offers_one_way_to_start_and_one_to_join() {
     let s = script.lock().unwrap();
     assert!(s.hosted.is_empty() && s.published.is_empty() && s.joined.is_empty());
     assert_eq!(h.app.session.live().status, Status::Off);
+}
+
+/// Online, the links and codes others get can stop working after a time picked before sharing
+/// (never, by default); the share then says when. The local network offers no such choice.
+#[test]
+fn an_online_share_stops_working_after_the_time_picked() {
+    let (mut h, script) = harness();
+    let shapes = open(&mut h);
+    for t in ["Links and codes stop working after", "Never", "1 day", "7 days", "30 days"] {
+        assert!(has_text(&shapes, t), "the popover shows {t:?}");
+    }
+    let shapes = click(&mut h, &shapes, "Local network");
+    assert!(!has_text(&shapes, "Links and codes stop working after"));
+    let shapes = click(&mut h, &shapes, "Online");
+    let shapes = click(&mut h, &shapes, "7 days");
+    click(&mut h, &shapes, "Start sharing");
+    let asked = script.lock().unwrap().published[0].expires.expect("asked with an expiry");
+    let week = figcraft_engine::cmd::comment::now_secs() + 7 * 86_400;
+    assert!(asked <= week && asked + 60 > week, "a week from when it was shared");
+    // The server's links carry it, and the share shows it.
+    let shapes = shared_on_the_server(&mut h, &script, SharedLinks { expires: Some(asked), ..links(0, Some(("K7M2QX9TD", "4FHJ8R2WN"))) });
+    let date = figcraft_engine::live::utc_date(asked);
+    assert!(has_text(&shapes, &format!("These codes and links stop working on {date}.")));
 }
 
 #[test]

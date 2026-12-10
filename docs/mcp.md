@@ -2232,15 +2232,17 @@ and `collab.peers` are about the **active document's** session (`doc.switch {ind
 one that is), and `sessions` in `collab.peers` lists them all. Closing a document ends its session
 only: a host stops hosting it, a guest leaves it.
 
-- `collab.share {via?, access?, server?, name?, port?, bind?}` shares the active document with a
+- `collab.share {via?, access?, server?, name?, expires?, port?, bind?}` shares the active document with a
   **join code**, the short way to do what `collab.publish` and `collab.host` do. `via: "online"`
   (the default) publishes it to the server in Preferences (`pref.publishServer {url?}`: the
   FigCraft server unless changed; `{url: ""}` turns online sharing off, `{}` goes back to the
   built-in one; `server` names another for this call, with `?key=…` when it needs its key) and
   returns `status: "connecting"`; once `collab.peers` says `"live"`, `code` is the code to give
   others (`K7M-2QX-9TD`) and `share` is `{via, access, shared, editCode, viewCode, commentCode, editLink,
-  viewLink, commentLink}`: links and codes made for others (`published.edit` / `published.view` and `link` are
-  your own way in; keep them). `access: "view"` (or calling again with it while shared) makes
+  viewLink, commentLink, expires}`: links and codes made for others (`published.edit` / `published.view` and `link` are
+  your own way in; keep them). `expires` (online, seconds since 1970, later than now) makes those
+  links and codes stop opening then: joining with them afterwards is refused with the date they
+  expired; without it they open until sharing stops, and links already given keep theirs. `access: "view"` (or calling again with it while shared) makes
   `code` the view-only one, and `access: "comment"` the one for viewing and commenting (whoever
   joins with it adds, replies to, reacts to and resolves comments but can't change the design;
   `commentCode` is null from a server older than comment links, and asking for it then fails). A server older than join codes leaves `code` null: give
@@ -2344,10 +2346,10 @@ only: a host stops hosting it, a guest leaves it.
 - `collab.manageFile {file, action, server?, owner?, …}` manages a file published without the key,
   with its owner token. `server` and `owner` default to what is recorded for one of your online
   files (`collab.files`); give both for a file that isn't recorded here. `links` → `{links: [{id,
-  access, label, created}]}`; `createLink {access?: view|edit, label?}` → `{id, access, link}` (a
-  new share link, shown once); `revoke {link}` (whoever joined with it is disconnected); `share`
-  → `{shared: true, code, viewCode, editLink, viewLink}` (new links and join codes for others; the
-  same ones when it is shared already) and `unshare` → `{shared: false, …}` (the recorded links
+  access, label, created, expires}]}`; `createLink {access?: view|edit, label?, expires?}` → `{id,
+  access, link, expires}` (a new share link, shown once); `revoke {link}` (whoever joined with it
+  is disconnected); `share {expires?}` → `{shared: true, code, viewCode, editLink, viewLink,
+  expires}` (new links and join codes for others; the same ones when it is shared already) and `unshare` → `{shared: false, …}` (the recorded links
   and codes are revoked and whoever joined with them is disconnected; the file stays yours on the
   server); `rename {name}` (its name on the server and in your list) and `remove` (the file is
   deleted from the server, whoever is in it is disconnected, it leaves your list and a session

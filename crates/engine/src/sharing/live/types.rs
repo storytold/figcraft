@@ -227,6 +227,9 @@ pub struct Shared {
     pub view: Option<SharedLink>,
     /// `None`: a server older than comment links, or a share made before them.
     pub comment: Option<SharedLink>,
+    /// When the links stop opening (seconds since 1970, UTC); `None`: never.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires: Option<u64>,
 }
 
 impl Shared {
@@ -369,8 +372,9 @@ pub enum NetRequest {
     Upload(PublishOptions),
     /// Change who else gets into `file` on the server at `server` (its address, with `?key=…`, or
     /// the file's `owner` token): revoke the links with these ids, then, to `create`, make a new
-    /// edit link and view link with their join codes ([`LiveLink::share`]).
-    Share { server: String, file: String, owner: String, revoke: Vec<String>, create: bool },
+    /// edit link and view link with their join codes ([`LiveLink::share`]), which stop opening at
+    /// `expires` (seconds since 1970; `None`: never).
+    Share { server: String, file: String, owner: String, revoke: Vec<String>, create: bool, expires: Option<u64> },
     /// Ask the server at `server` about its hosting and, with a file's owner token, manage that
     /// file ([`LiveLink::hosting`]).
     Hosting { server: String, file: String, owner: String, req: Option<Admin> },
@@ -524,6 +528,8 @@ pub struct PublishOptions {
     /// Share the file once it is there: links and join codes for others ([`Event::Shared`];
     /// `collab.share`).
     pub share: bool,
+    /// When the links for others stop opening (seconds since 1970, UTC; `None`: never).
+    pub expires: Option<u64>,
 }
 
 /// The networking behind live sessions, installed by the app ([`Lives::install`]). It carries
@@ -609,13 +615,23 @@ pub trait LiveLink: Send {
         Err(NO_HOSTING.into())
     }
     /// See [`NetRequest::Share`]; waits for the server. Errors never echo the key or the token.
-    fn share(&mut self, _server: &str, _file: &str, _owner: &str, _revoke: &[String], _create: bool) -> std::result::Result<Option<Shared>, String> {
+    fn share(
+        &mut self,
+        _server: &str,
+        _file: &str,
+        _owner: &str,
+        _revoke: &[String],
+        _create: bool,
+        _expires: Option<u64>,
+    ) -> std::result::Result<Option<Shared>, String> {
         Err(NO_HOSTING.into())
     }
     /// Send `req` and wait for the answer (through the methods above).
     fn request(&mut self, req: NetRequest) -> NetReply {
         match req {
-            NetRequest::Share { server, file, owner, revoke, create } => NetReply::Share(self.share(&server, &file, &owner, &revoke, create)),
+            NetRequest::Share { server, file, owner, revoke, create, expires } => {
+                NetReply::Share(self.share(&server, &file, &owner, &revoke, create, expires))
+            }
             NetRequest::Plugins { server, req } => NetReply::Plugins(self.plugins(&server, req)),
             NetRequest::Library { link, req } => NetReply::Library(self.library(&link, req)),
             NetRequest::Upload(o) => NetReply::Upload(self.upload(o)),

@@ -14,6 +14,32 @@ use crate::message::{NO_PLUGIN_RATINGS, PLUGIN_RATINGS, PluginRating, reads_plug
 use crate::sim::Rng;
 use crate::{Error, Replica, diff};
 
+/// A link's expiry goes only to managing clients that read it: the plain answers keep the shape
+/// older clients decode, and the newer ones read back as the plain answer with the expiry.
+#[test]
+fn a_links_expiry_goes_only_to_clients_that_read_it() {
+    let link = LinkInfo { id: "l".into(), file: "f".into(), access: Access::View, label: "Client".into(), created: 6, expires: Some(1_800_000_000) };
+    #[derive(serde::Serialize)]
+    struct Before {
+        id: String,
+        file: String,
+        access: Access,
+        label: String,
+        created: u64,
+    }
+    let plain = AdminReply::Links(vec![link.clone()]).with_expiry(false);
+    let before = vec![Before { id: "l".into(), file: "f".into(), access: Access::View, label: "Client".into(), created: 6 }];
+    let bytes = encode(&plain).unwrap();
+    // The wire version, the `Links` discriminant, then the links as an older build encoded them.
+    assert_eq!(bytes[..2], [WIRE_VERSION, 3]);
+    assert_eq!(bytes[2..], postcard::to_allocvec(&before).unwrap()[..], "an older client reads the plain answer as before");
+    let AdminReply::Links(read) = decode::<AdminReply>(&encode(&plain).unwrap(), usize::MAX).unwrap() else { panic!() };
+    assert_eq!(read[0].expires, None);
+    let newer = AdminReply::Links(vec![link.clone()]).with_expiry(true);
+    assert_eq!(decode::<AdminReply>(&encode(&newer).unwrap(), usize::MAX).unwrap().read(), AdminReply::Links(vec![link]));
+    assert!(crate::message::reads_link_expiry(&client_version()) && !crate::message::reads_link_expiry("0.12.1 comments hosting"));
+}
+
 /// The older plugin answers encode an entry as before the hosts (an older client reads them, and
 /// gets no hosts); the newer ones, sent only to clients that read them, keep the hosts.
 #[test]
@@ -249,11 +275,12 @@ fn samples() -> (Vec<ClientMsg>, Vec<ServerMsg>) {
         ClientMsg::Admin(Admin::Unblock { ip: "2001:db8::".into() }),
         ClientMsg::Admin(Admin::Blocked),
         ClientMsg::Admin(Admin::RemovePeer { file: "f".into(), client: 7 }),
+        ClientMsg::Admin(Admin::CreateExpiringLink { file: "f".into(), access: Access::Comment, label: "Client".into(), expires: 1_800_000_000 }),
         ClientMsg::Report { reason: "Spam ☕".into() },
     ];
     let snapshot = Replica::new(Document::new("Snap")).snapshot().unwrap();
     let file = FileInfo { id: "f".into(), name: "Café".into(), created: 1, updated: 2, seq: 3, bytes: 4, people: 5 };
-    let link = LinkInfo { id: "l".into(), file: "f".into(), access: Access::Edit, label: String::new(), created: 6 };
+    let link = LinkInfo { id: "l".into(), file: "f".into(), access: Access::Edit, label: String::new(), created: 6, expires: None };
     let new_link = NewLink { link: link.clone(), token: "t".into() };
     let entry = PluginEntry {
         id: "org.example.p".into(),
@@ -297,7 +324,12 @@ fn samples() -> (Vec<ClientMsg>, Vec<ServerMsg>) {
         ServerMsg::Admin(Box::new(AdminReply::Ready)),
         ServerMsg::Admin(Box::new(AdminReply::Published { file: file.clone(), edit: new_link.clone(), view: new_link.clone() })),
         ServerMsg::Admin(Box::new(AdminReply::Files(vec![file.clone()]))),
-        ServerMsg::Admin(Box::new(AdminReply::Links(vec![link]))),
+        ServerMsg::Admin(Box::new(AdminReply::Links(vec![link.clone()]))),
+        ServerMsg::Admin(Box::new(AdminReply::LinksWithExpiry(vec![LinkInfo { expires: Some(1_800_000_000), ..link.clone() }, link]))),
+        ServerMsg::Admin(Box::new(AdminReply::LinkWithExpiry(NewLink {
+            link: LinkInfo { expires: Some(7), ..new_link.link.clone() },
+            token: "t".into(),
+        }))),
         ServerMsg::Admin(Box::new(AdminReply::Link(new_link.clone()))),
         ServerMsg::Admin(Box::new(AdminReply::Done)),
         ServerMsg::Admin(Box::new(AdminReply::Failed { reason: "no".into() })),
