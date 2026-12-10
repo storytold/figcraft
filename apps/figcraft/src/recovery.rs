@@ -5,7 +5,8 @@
 //! once the document is saved or closed. The app holds a lock on its folder. At startup, the folders
 //! whose lock is free belong to runs that ended without closing: their copies open again as
 //! unsaved documents (`file.recover`), each of the file it was a copy of: a note beside the copy
-//! (`<uid>.file`, written whole before the copy) holds the file's path, so saving writes back
+//! (`<uid>.file`, written whole just before the copy, headed by the copy's content hash so it
+//! counts only beside that very copy) holds the file's path, so saving writes back
 //! there and the restored tab of that file is the recovered document, not a second tab beside it
 //! (#3470), and the file as the document last read or wrote it, so a save refuses to replace what
 //! another app wrote to the file since, as it would have in that run. Each such copy **stays until this run has its own copy of
@@ -406,13 +407,7 @@ impl Recovery {
                     remove_copy(&path);
                     return false;
                 }
-                // The file's note before the copy, whole or not at all: a copy never sits beside
-                // a note of another file, and one whose note can't be written isn't counted.
-                if let Err(error) = write_file_note(&path.with_extension(FILE), file.as_deref()) {
-                    log::warn!("recovery: can't write the file note of {}: {error}", path.display());
-                    return false;
-                }
-                if !write_atomic(&path, uid, &doc, &versions, &branches, &images) {
+                if !write_atomic(&path, uid, &doc, &versions, &branches, &images, file.as_deref()) {
                     // The copy before it may be of the file as it was before a save: without a
                     // note it comes back with no path rather than with this one's.
                     let note = path.with_extension(FILE);
@@ -614,9 +609,12 @@ fn rejoin_online(file: &Path, s: &mut Session) -> Option<u64> {
     s.execute("collab.recoverFile", &params).ok()?.get("session")?.as_u64()
 }
 
-/// Write the note of the file a copy is of (`text`, from [`recovery_file`]) at `note` through a
-/// temporary file and a rename, so it is whole or the one before it; without one, remove it.
-fn write_file_note(note: &Path, text: Option<&str>) -> std::io::Result<()> {
+/// Write the note of the file the copy `archive` is of (`text`, from [`recovery_file`]) at `note`
+/// through a temporary file and a rename, so it is whole or the one before it, headed by the
+/// archive's content hash: a note counts only beside the very copy it was written for, so a run
+/// that ends between the note and its copy leaves the copy before with no note of its own. Without
+/// `text`, the note is removed.
+fn write_file_note(note: &Path, archive: &[u8], text: Option<&str>) -> std::io::Result<()> {
     let Some(text) = text else {
         return match std::fs::remove_file(note) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
@@ -624,19 +622,32 @@ fn write_file_note(note: &Path, text: Option<&str>) -> std::io::Result<()> {
         };
     };
     let tmp = note.with_extension(format!("{FILE}.tmp"));
-    let written = write_private(&tmp, text.as_bytes()).and_then(|()| std::fs::rename(&tmp, note));
+    let body = format!("{}\n{text}", figcraft_format::image_hash(archive));
+    let written = write_private(&tmp, body.as_bytes()).and_then(|()| std::fs::rename(&tmp, note));
     if written.is_err() {
         settle(std::fs::remove_file(&tmp), &tmp);
     }
     written
 }
 
-/// `file.recover`'s `file` and `stamp` for the copy at `copy`, from its note (none without one):
-/// the file it is of, and that file as the copy's document last read or wrote it, so a save
-/// refuses to replace what was written to it since (another app's save, say).
+/// The bytes of the copy at `copy`.
+fn read_copy(copy: &Path) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    open_regular(copy, figcraft_engine::cmd::file::MAX_DOCUMENT_FILE)?.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// `file.recover`'s `file` and `stamp` for the copy at `copy`, from its note (none without one, or
+/// with a note written for another copy): the file it is of, and that file as the copy's document
+/// last read or wrote it, so a save refuses to replace what was written to it since (another
+/// app's save, say). Read before the copy's images are put back, which rewrites it.
 fn file_of(copy: &Path) -> (Option<String>, Option<String>) {
     let Ok(note) = std::fs::read_to_string(copy.with_extension(FILE)) else { return (None, None) };
     let mut lines = note.lines();
+    let of_this_copy = lines.next().is_some_and(|hash| read_copy(copy).is_ok_and(|bytes| figcraft_format::image_hash(&bytes) == hash));
+    if !of_this_copy {
+        return (None, None);
+    }
     let file = lines.next().filter(|f| !f.is_empty()).map(str::to_string);
     match lines.next() {
         // A stamp that can't be read: which file the changes were made on is unknown, so the copy
@@ -648,8 +659,17 @@ fn file_of(copy: &Path) -> (Option<String>, Option<String>) {
 
 /// Write document `uid`'s `doc` with its version history and branches to `path` through a
 /// temporary file, its images keyed by content hash in `images` beside it (each written once);
-/// false when it couldn't be written (the copy before it is still there).
-fn write_atomic(path: &Path, uid: u64, doc: &figcraft_engine::doc::Document, versions: &[Version], branches: &[Branch], images: &Images) -> bool {
+/// false when it couldn't be written (the copy before it is still there). `file`: the note of the
+/// file it is of ([`write_file_note`]), written whole just before the copy takes its place.
+fn write_atomic(
+    path: &Path,
+    uid: u64,
+    doc: &figcraft_engine::doc::Document,
+    versions: &[Version],
+    branches: &[Branch],
+    images: &Images,
+    file: Option<&str>,
+) -> bool {
     let Ok(copy) = figcraft_format::save_bytes_images_beside(doc, versions, branches) else { return false };
     // Claimed before they are looked for, so they aren't removed meanwhile.
     images.claim(uid, copy.images.keys().cloned());
@@ -662,6 +682,12 @@ fn write_atomic(path: &Path, uid: u64, doc: &figcraft_engine::doc::Document, ver
     }
     let tmp = path.with_extension("tmp");
     if write_private(&tmp, &copy.archive).is_err() {
+        settle(std::fs::remove_file(&tmp), &tmp);
+        return false;
+    }
+    // A copy whose note can't be written isn't counted (a quit that keeps unsaved files asks).
+    if let Err(error) = write_file_note(&path.with_extension(FILE), &copy.archive, file) {
+        log::warn!("recovery: can't write the file note of {}: {error}", path.display());
         settle(std::fs::remove_file(&tmp), &tmp);
         return false;
     }
@@ -804,7 +830,8 @@ pub fn wait_for_ended_runs(root: &Path) {
 pub fn recover_all(root: &Path, s: &mut Session) -> Recovered {
     let mut out = Recovered::default();
     let Ok(entries) = std::fs::read_dir(root) else { return out };
-    let mut open = |file: &Path, lock: Option<&Arc<File>>, s: &mut Session| {
+    // `of`: its file and stamp ([`file_of`]), read before its images are put back.
+    let mut open = |file: &Path, lock: Option<&Arc<File>>, s: &mut Session, (of, stamp): (Option<String>, Option<String>)| {
         if file.extension().is_none_or(|e| e != "figcraft") {
             return;
         }
@@ -813,7 +840,6 @@ pub fn recover_all(root: &Path, s: &mut Session) -> Recovered {
             out.waiting.push(Waiting { until: Until::Session(session), copy: file.to_path_buf(), _lock: Some(lock.clone()) });
             return;
         }
-        let (of, stamp) = file_of(file);
         let params = json!({"path": file.to_string_lossy(), "file": of, "stamp": stamp});
         if let Ok(r) = s.execute("file.recover", &params) {
             out.copies += 1;
@@ -827,7 +853,8 @@ pub fn recover_all(root: &Path, s: &mut Session) -> Recovered {
     for e in entries.flatten() {
         let path = e.path();
         if !path.is_dir() {
-            open(&path, None, s);
+            let of = file_of(&path);
+            open(&path, None, s, of);
             continue;
         }
         // Still running (another window of the app), or not ours to take.
@@ -863,10 +890,20 @@ pub fn recover_all(root: &Path, s: &mut Session) -> Recovered {
                 // A copy cut off mid-write; the one before it is still there.
                 settle(std::fs::remove_file(f), f);
             } else if f.extension().is_some_and(|e| e == "figcraft") {
+                let of = file_of(f);
                 // A copy whose images can't be put back stays as it is, for the next start.
                 if let Some(left_out) = join_images(f, &path.join(IMAGES)) {
                     lost += left_out;
-                    open(f, Some(&lock), s);
+                    // Its note follows it, now that it holds its images, should it stay for a
+                    // later start; failing that, it comes back then with no path.
+                    if let (Some(file), stamp) = &of {
+                        let text = stamp.as_ref().map_or_else(|| file.clone(), |stamp| format!("{file}\n{stamp}"));
+                        let note = f.with_extension(FILE);
+                        if read_copy(f).and_then(|bytes| write_file_note(&note, &bytes, Some(&text))).is_err() {
+                            settle(std::fs::remove_file(&note), &note);
+                        }
+                    }
+                    open(f, Some(&lock), s, of);
                 }
             }
         }

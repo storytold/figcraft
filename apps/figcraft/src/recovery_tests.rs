@@ -98,6 +98,32 @@ fn a_copy_whose_file_note_cant_be_written_isnt_kept() {
     let _ = std::fs::remove_dir_all(&files);
 }
 
+/// A run that ends after writing a copy's note but before the copy takes its place (the file was
+/// saved as another since the copy before) leaves that copy beside a note of another copy: it
+/// comes back with no path, never as the other file, where saving would replace newer work.
+#[test]
+fn a_note_written_for_another_copy_gives_no_path() {
+    let (root, other) = (root("note-of"), self::root("note-of-other"));
+    let files = self::root("note-of-saved");
+    std::fs::create_dir_all(&files).unwrap();
+    let mut s = Session::new();
+    s.execute("file.saveAs", &json!({"path": files.join("A.figcraft").to_string_lossy()})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    let left = crashed(&s, &root);
+    s.execute("file.saveAs", &json!({"path": files.join("B.figcraft").to_string_lossy()})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 0, "width": 10, "height": 10})).unwrap();
+    let newer = crashed(&s, &other);
+    // The newer write got as far as its note.
+    let note = format!("{}.file", s.docs[0].uid);
+    std::fs::copy(newer.join(&note), left.join(&note)).unwrap();
+    let mut next = Session::empty();
+    assert_eq!(recover(&root, &mut next), 1);
+    assert!(next.docs[0].is_dirty() && next.docs[0].path.is_none(), "not B's, nor anyone's");
+    for d in [root, other, files] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
 /// A copy of a saved file comes back as that file (#3470): a tab already showing it as saved takes
 /// the copy in its place, so the file is one tab that saves to it; when another app saved the file
 /// before the copy was written, a save still refuses to replace that until asked.
