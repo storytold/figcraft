@@ -233,7 +233,7 @@ fn paint_each(
     let stretch = crate::paint::max_stretch(a, b, c, d);
     for p in paints {
         let k = if matches!(p.kind, PaintKind::Image(_)) { stretch } else { scale };
-        let Some(prep) = prepare_at(p, w, h, k, ctx.doc, ctx.time, ctx.preview) else { continue };
+        let Some(prep) = prepare_at(p, w, h, k, ctx.doc, (ctx.time, ctx.live.time), ctx.preview) else { continue };
         let prep = if ctx.magnified_image_pixels && matches!(p.kind, PaintKind::Image(_)) { pixels_when_magnified(prep, scale) } else { prep };
         let prep = if matches!(p.kind, PaintKind::Image(_)) { averaged_when_shrunk(prep, path, xf, (pix.width(), pix.height())) } else { prep };
         let paint = tiny_skia::Paint { shader: prep.shader(), anti_alias: true, blend_mode: ts_blend(p.blend), ..Default::default() };

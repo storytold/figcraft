@@ -123,7 +123,7 @@ fn an_exported_fit_image_passes_by_the_border_the_canvas_padded() {
     let mut d = figcraft_doc::Document::new("padded");
     d.images.insert(hash.into(), data);
     let paint = Paint::image(hash, ImageScaleMode::Fit);
-    let pixmap = |scale: f64, preview: bool| match paint::prepare_at(&paint, 200.0, 200.0, scale, &d, 0.0, preview) {
+    let pixmap = |scale: f64, preview: bool| match paint::prepare_at(&paint, 200.0, 200.0, scale, &d, (0.0, 0.0), preview) {
         Some(paint::Prepared::Pattern { pixmap, .. }) => pixmap,
         _ => panic!("the image didn't draw as a pattern"),
     };
@@ -180,7 +180,7 @@ fn dragging_an_adjustment_on_a_tiled_image_decodes_it_once() {
         if let PaintKind::Image(img) = &mut paint.kind {
             img.filters = f;
         }
-        match paint::prepare_at(&paint, 600.0, 400.0, 1.0, &d, 0.0, true) {
+        match paint::prepare_at(&paint, 600.0, 400.0, 1.0, &d, (0.0, 0.0), true) {
             Some(paint::Prepared::Pattern { pixmap, .. }) => last = Some((f, pixmap)),
             _ => panic!("the tile didn't draw as a pattern"),
         }

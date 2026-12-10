@@ -90,10 +90,18 @@ pub fn shader(layer: &mut Pixmap, s: &Shader, xf: Affine, size: (f64, f64), time
 
 /// Whether a shown code shader on a visible layer of `root`'s subtree reads `time`, and whether
 /// one reads `pointer`: what a player must redraw that layer for as time passes or the pointer
-/// moves (nothing, when both are false).
+/// moves (nothing, when both are false). A pattern fill's source counts for `time` (its cells play
+/// it), as deep as patterns nest; not for the pointer, which a cell reads at its centre.
 pub fn reads_live(doc: &Document, root: NodeId) -> (bool, bool) {
+    reads_live_at(doc, root, 0)
+}
+
+fn reads_live_at(doc: &Document, root: NodeId, depth: u32) -> (bool, bool) {
     let (mut time, mut pointer) = (false, false);
     for n in doc.subtree(root).into_iter().filter_map(|id| doc.node(id)).filter(|n| n.visible) {
+        if !time && depth < crate::pattern::MAX_DEPTH {
+            time = crate::retained::pattern_sources_of(n).any(|src| src != root && reads_live_at(doc, src, depth + 1).0);
+        }
         for e in n.effects.iter().filter(|e| e.visible) {
             if let EffectKind::Shader(s) = &e.kind
                 && let Some(Ok(p)) = s.code()

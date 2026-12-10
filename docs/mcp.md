@@ -2759,7 +2759,8 @@ through the outlines of its layers.
     `pointer.y` (in the same units as `x` and `y`). In the prototype player `time` counts the
     seconds since the screen or overlay showed and `pointer` follows the pointer over it, and with
     the Motion timeline open `time` is the playhead and `pointer` the pointer over the canvas: the
-    layer redraws each frame they change. The editing canvas, a still drawing and every export use
+    layer redraws each frame they change, through Smart Animate transitions too. A pattern fill's
+    cells play their source's `time` and read `pointer` at its centre. The editing canvas, a still drawing and every export use
     `time` 0 and the pointer at the centre. Constants `pi` and `tau`; operators `+ - * / %` and unary `-`,
     with brackets; functions `sin cos tan asin acos atan atan2(y, x) sqrt exp ln pow(a, b) abs
     sign floor ceil round fract min(a, b) max(a, b) clamp(v, lo, hi) mix(a, b, t) step(edge, v)

@@ -77,7 +77,7 @@ impl DetailWorker {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn with_render(ctx: &egui::Context, render: impl Fn(&Ask) -> Option<egui::ColorImage> + Send + 'static) -> Self {
+    pub(super) fn with_render(ctx: &egui::Context, render: impl Fn(&Ask) -> Option<egui::ColorImage> + Send + 'static) -> Self {
         let slot = Slot::default();
         let (done, rx) = std::sync::mpsc::channel();
         let (ctx, viewport, asks) = (ctx.clone(), ctx.viewport_id(), slot.clone());
@@ -126,6 +126,11 @@ impl DetailWorker {
             self.done = Some(Answer { seq: self.submitted, image: render(&ask) });
         }
         self.submitted
+    }
+
+    /// Whether request `seq`'s answer is still to come (as of the last poll).
+    pub fn waiting(&self, seq: u64) -> bool {
+        self.answered < seq
     }
 
     /// The newest answer finished since the last poll.

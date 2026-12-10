@@ -391,3 +391,14 @@ fn the_retained_canvas_redraws_when_time_moves_on() {
     assert!(later != still);
     assert!(later == at(&mut Retained::default(), 0.25), "as a fresh render draws it");
 }
+
+#[test]
+fn a_pattern_fills_source_shader_plays_on_with_the_layer_it_fills() {
+    let (mut d, src) = square(code("fract(x + time)"));
+    let p = d.first_page().unwrap();
+    let filled = d.create(p, NodeKind::Rectangle, "Filled", 300.0, 0.0, 100.0, 100.0).unwrap();
+    d.get_mut(filled).unwrap().fills = vec![Paint::pattern(src.0)];
+    assert_eq!(shader::reads_live(&d, filled), (true, false), "the source's time counts; a cell reads the pointer at its centre");
+    let still = render_node(&d, filled, 1.0).unwrap();
+    assert!(render_node_at(&d, filled, 1.0, Live { time: 0.25, pointer: None }).unwrap().data() != still.data(), "the cells move on");
+}

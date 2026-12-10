@@ -1119,3 +1119,72 @@ fn a_shader_reading_the_pointer_follows_it_in_the_presenter() {
     p.texture(&ctx, &d, a, 1.0, 0.0).expect("a frame is drawn");
     assert!(blue_at(&p, 80, 20) && !blue_at(&p, 20, 80), "the shader follows the pointer");
 }
+
+/// Screens `A` and `B` (200 × 200), each filled by a rectangle named `Bg` whose shader reads
+/// `time`, alike in everything else: a Smart Animate between them changes nothing but the shader.
+fn shaded_pair() -> (figcraft_engine::Session, NodeId, NodeId) {
+    let mut s = figcraft_engine::Session::new();
+    let mut screen = |x: f64, name: &str| {
+        let f = id(&s.execute("frame.create", &json!({"x": x, "y": 0, "width": 200, "height": 200, "name": name})).unwrap());
+        let props = json!({"name": "Bg", "fills": [{"type": "solid", "color": "#808080"}]});
+        let r = id(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 200, "height": 200, "parent": f, "props": props})).unwrap());
+        let shader = json!({"type": "shader", "pattern": "code", "source": "fract(x + time)", "color": "#FF0000", "secondary": "#0000FF"});
+        s.execute("effect.add", &json!({"ids": [r], "effect": shader})).unwrap();
+        f
+    };
+    let (a, b) = (screen(0.0, "A"), screen(300.0, "B"));
+    (s, a, b)
+}
+
+#[test]
+fn a_shader_reading_time_plays_on_through_a_smart_animate() {
+    let (s, a, b) = shaded_pair();
+    let mut ui = Ui::new(s);
+    ui.run("proto.present", json!({"start": a}));
+    ui.frames(2, Vec::new);
+    let p = ui.app.ui.present.as_mut().unwrap();
+    p.anim_cost = Some(|_| 1.0);
+    p.uploaded.clear();
+    p.go(b, Transition::SmartAnimate, 1.0, Easing::Linear, ui.time + 1.0 / 60.0, true, false);
+    for _ in 0..4 {
+        ui.time += 0.1;
+        ui.frame(vec![]);
+    }
+    let p = ui.app.ui.present.as_ref().unwrap();
+    assert!(p.anim.is_some(), "still playing");
+    let frames: Vec<&egui::ColorImage> = p.uploaded.iter().filter(|(id, _)| id.is_none()).map(|(_, img)| img).collect();
+    assert!(frames.len() >= 3, "{} frames", frames.len());
+    assert!(frames.windows(2).all(|w| w[0].pixels != w[1].pixels), "each frame of the transition shows the shader moved on");
+}
+
+#[test]
+fn a_detail_rendering_slower_than_the_display_is_waited_for_while_a_shader_plays() {
+    let (s, a, _) = shaded_pair();
+    let mut doc = s.doc().unwrap().clone();
+    // Tall enough to need a detail at twice the frame's size.
+    doc.get_mut(a).unwrap().height = 9701.0;
+    let ctx = egui::Context::default();
+    let mut p = player_on(doc.clone(), a);
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let go = std::sync::Mutex::new(go_rx);
+    p.detail_worker = Some(super::detail::DetailWorker::with_render(&ctx, move |_| {
+        let _ = go.lock().map(|rx| rx.recv());
+        Some(egui::ColorImage::filled([1, 1], egui::Color32::WHITE))
+    }));
+    let (whole, view) = (figcraft_geom::Rect::new(0.0, 0.0, 200.0, 9701.0), figcraft_geom::Rect::new(0.0, 0.0, 200.0, 860.0));
+    let ask = |p: &mut Presenter, now: f64| {
+        p.detail_texture(&ctx, &doc, a, 2.0, whole, view, false, now);
+        p.detail_asked.map(|asked| asked.seq)
+    };
+    let first = ask(&mut p, 0.0).expect("a detail is asked for");
+    // The shader moves on every display frame while that render is still going.
+    for k in 1..5 {
+        assert_eq!(ask(&mut p, f64::from(k) / 60.0), Some(first), "the render in flight is waited for, not replaced");
+    }
+    go_tx.send(()).unwrap();
+    p.settle_detail(&ctx);
+    assert!(p.detail.is_some(), "it is shown");
+    let next = ask(&mut p, 0.1).expect("a detail is asked for");
+    assert!(next > first, "then the next one is asked for the time now");
+    go_tx.send(()).unwrap();
+}

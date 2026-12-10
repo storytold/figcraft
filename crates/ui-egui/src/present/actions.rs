@@ -292,7 +292,7 @@ impl Presenter {
 
     /// Seconds into the frame's animated GIFs and code shaders with the pointer they read, and the
     /// picture of them showing (see [`Self::texture`]).
-    fn frame_clock(&self, ctx: &egui::Context, doc: &Document, id: NodeId, now: f64) -> (figcraft_render::Live, Option<(u64, f64)>) {
+    pub(super) fn frame_clock(&self, ctx: &egui::Context, doc: &Document, id: NodeId, now: f64) -> (figcraft_render::Live, Option<(u64, f64)>) {
         // Animated GIFs play from when the frame arrived: a new texture when one of them moves on,
         // and a wake-up for that moment (nothing else draws frames while it shows). egui wakes a
         // display frame before the time asked for, a little earlier still at times: ask that much
@@ -352,11 +352,22 @@ impl Presenter {
         // before the request, so a font loading while the worker renders leaves it stale.
         let fonts = figcraft_text::layout_generation();
         let asked = self.detail_asked.is_some_and(|a| a.id == id && a.key == key && a.fonts == fonts && covers(&a.bounds));
+        // A detail of this view still rendering is waited for, not replaced, when only its GIFs or
+        // code shaders moved on: replaced every display frame, a render slower than one would never
+        // be shown. The details then advance as fast as they render.
+        let rendering = self.detail_asked.is_some_and(|a| {
+            a.id == id
+                && a.key.0 == key.0
+                && a.key.1 == key.1
+                && a.fonts == fonts
+                && covers(&a.bounds)
+                && self.detail_worker.as_ref().is_some_and(|w| w.waiting(a.seq))
+        });
         let side = ctx.input(|i| i.max_texture_side) as f64 - 2.0;
         // No detail is needed (the frame now fits one texture, or none of it is in view): an
         // earlier one at this scale must not stand in over the whole-frame texture.
         let rect = detail_plan(whole, visible, px, side)?;
-        if !moving && !asked {
+        if !moving && !asked && !rendering {
             let ask = super::detail::Ask { doc: doc.clone(), id, rect, scale: texture_scale_for(rect, px, side), live };
             let seq = self.detail_worker.get_or_insert_with(|| super::detail::DetailWorker::new(ctx)).submit(ask);
             self.detail_asked = Some(super::detail::Asked { seq, id, key, bounds: rect, fonts });

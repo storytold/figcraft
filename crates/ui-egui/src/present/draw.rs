@@ -155,9 +155,11 @@ fn smart_frame(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Context, 
     // second) would show only a frame or two of it. The in-between frames come at the resolution
     // that renders in time; the screen it lands on is drawn sharp.
     let detail = p.anim_detail;
+    // Its code shaders play on through the transition, as on the screen it lands on.
+    let (live, _) = p.frame_clock(ctx, &tmp, p.current, now);
     let mut drawn = false;
     if let Some(b) = bounds
-        && let Some(pix) = figcraft_render::render_node(&tmp, p.current, texture_scale(ctx, b, px) * detail)
+        && let Some(pix) = figcraft_render::render_node_at(&tmp, p.current, texture_scale(ctx, b, px) * detail, live)
     {
         let img = crate::render_worker::screen_image(&pix, tmp.color_profile);
         #[cfg(test)]
