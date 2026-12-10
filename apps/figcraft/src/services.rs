@@ -34,7 +34,8 @@ pub struct Desktop {
     /// Why the last save didn't keep the preferences ([`Services::prefs_not_saved`]).
     prefs_not_saved: Option<String>,
     /// The records of teams whose key the keychain couldn't give back at start, as the preferences
-    /// had them: every save keeps them ([`crate::team_keys::Opened::away`]).
+    /// had them: every save keeps them ([`crate::team_keys::Opened::away`]), until one saved with a
+    /// team of this run's on the same server in its place drops it.
     teams_away: Vec<Value>,
     /// The keychain the window's session keeps and forgets team keys with, until it is handed over
     /// ([`Desktop::take_team_keys`]).
@@ -940,7 +941,13 @@ impl Services for Desktop {
     }
     fn save_prefs(&mut self, prefs: &Prefs) {
         if let Some(dir) = &self.dir {
-            self.prefs_not_saved = write_prefs_keeping(dir, prefs, &self.teams_away).err();
+            let saved = write_prefs_keeping(dir, prefs, &self.teams_away);
+            // A team set aside at start that a team joined since took the place of is gone once
+            // that one is saved: leaving the new one later doesn't bring the old one back.
+            if saved.is_ok() {
+                self.teams_away = crate::team_keys::still_away(&self.teams_away, prefs).cloned().collect();
+            }
+            self.prefs_not_saved = saved.err();
         }
     }
     fn prefs_not_saved(&mut self) -> Option<String> {

@@ -25,12 +25,14 @@
 //!   file of an app's own, not records inside the preferences.
 //! - With no keychain, a team joined works for this run only ([`KeyKept::ThisRun`]) and the join
 //!   says so: the crate has no encrypted-file fallback at this revision.
+//! - A Nightly keeps its account list in its profile, and its keychain entries under handles of its
+//!   own ([`Profiled`]): what it forgets is never the stable app's key for the same member.
 //! - A team whose key can't be read at start (a locked keychain) isn't opened this run, and its
 //!   record stays in the preferences as it was ([`Opened::away`]), so it comes back once the
 //!   keychain opens. One whose account is gone (forgotten by another window, deleted in the
 //!   keychain's own window, refused by its server) is dropped, and the person is told.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use craft_suite_account::{Keychain, NewAccount, Secret, Store, TokenStore, accounts, paths};
 use figcraft_engine::Prefs;
@@ -47,16 +49,48 @@ pub struct TeamKeys<S: TokenStore = Keychain> {
     tokens: S,
 }
 
-impl TeamKeys<Keychain> {
+impl TeamKeys<Profiled<Keychain>> {
     /// The suite folder for this platform and the platform's keychain, as [`Store::open`] has them.
-    /// A Nightly keeps its account list in its own profile instead, as it keeps the suite's fonts
-    /// (its keychain entries share the suite's one service name).
+    /// A Nightly keeps its account list in its own profile instead, as it keeps the suite's fonts,
+    /// and its keychain entries under handles of its own ([`Profiled`]).
     pub fn system() -> Self {
-        let dir = match crate::launch_profile::current().root() {
+        let root = crate::launch_profile::current().root();
+        let dir = match root {
             Some(root) => Some(root.join(crate::profile_root::ACCOUNTS)),
             None => paths::resolve(&paths::Probe::default()).dir,
         };
-        TeamKeys::at(dir, Keychain)
+        TeamKeys::profiled(dir, Keychain, root)
+    }
+}
+
+/// A token store whose entries a Nightly profile keeps apart: under the profile's own handles, so
+/// a key it forgets (leaving a team, a key its server refuses) is never the stable app's, or another
+/// profile's, for the same member. The stable app's are the suite's own handles.
+#[derive(Clone, Debug, Default)]
+pub struct Profiled<S> {
+    tokens: S,
+    /// What a handle is prefixed with in `tokens` (empty: the suite's own handles).
+    prefix: String,
+}
+
+impl<S> Profiled<S> {
+    fn entry(&self, handle: &str) -> String {
+        format!("{}{handle}", self.prefix)
+    }
+}
+
+impl<S: TokenStore> TokenStore for Profiled<S> {
+    fn available(&self) -> Result<(), String> {
+        self.tokens.available()
+    }
+    fn get(&self, handle: &str) -> Result<Option<Secret>, String> {
+        self.tokens.get(&self.entry(handle))
+    }
+    fn put(&self, handle: &str, token: &Secret) -> Result<(), String> {
+        self.tokens.put(&self.entry(handle), token)
+    }
+    fn remove(&self, handle: &str) -> Result<(), String> {
+        self.tokens.remove(&self.entry(handle))
     }
 }
 
@@ -105,6 +139,13 @@ impl<S: TokenStore + Clone> TeamKeys<S> {
     /// store `tokens`.
     pub fn at(dir: Option<PathBuf>, tokens: S) -> Self {
         TeamKeys { store: Store::at(dir, tokens.clone()), tokens }
+    }
+
+    /// [`at`](Self::at) for the profile at `profile` (a Nightly's root; `None`: the stable app):
+    /// a profile's keys are under handles of its own in `tokens` ([`Profiled`]).
+    pub fn profiled(dir: Option<PathBuf>, tokens: S, profile: Option<&Path>) -> TeamKeys<Profiled<S>> {
+        let prefix = profile.map(|root| format!("figcraft-nightly {}#", root.display())).unwrap_or_default();
+        TeamKeys::at(dir, Profiled { tokens, prefix })
     }
 
     /// Keep `key` as the account of member `member` (going by `display`) on `server`: its handle,

@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use craft_suite_account::{Memory, NewAccount, Secret, Store};
+use craft_suite_account::{Memory, NewAccount, Secret, Store, TokenStore};
 use figcraft_engine::Session;
 use figcraft_engine::figcraft_collab::message::{Access, Admin, AdminReply, ClientMsg, MemberInfo, Membership, TeamInfo};
 use figcraft_engine::live::{Event, HostOptions, LiveLink, Presence, SessionInfo};
@@ -32,6 +32,7 @@ const OLD_KEY: &str = "MemberKeyMemberKey0001";
 struct Server {
     members: Vec<(String, String, String)>,
     devices: Vec<(String, String)>,
+    offline: bool,
 }
 
 struct Link(Arc<Mutex<Server>>);
@@ -75,6 +76,9 @@ impl LiveLink for Link {
     }
     fn team(&mut self, _: &str, key: &str, req: Option<Admin>) -> Result<(TeamInfo, Option<AdminReply>), String> {
         let mut s = self.0.lock().unwrap();
+        if s.offline {
+            return Err("no answer from the server (timed out)".into());
+        }
         let Some((id, name, _)) = s.members.iter().find(|(.., k)| k == key).cloned() else {
             return Err("the server refused: that key isn't a team member's (you may have been removed from the team)".into());
         };
@@ -150,7 +154,11 @@ struct App {
 }
 
 fn start(folders: &Folders, keychain: &Memory, server: &Arc<Mutex<Server>>) -> App {
-    let keys = TeamKeys::at(Some(folders.suite.clone()), keychain.clone());
+    start_with(folders, TeamKeys::at(Some(folders.suite.clone()), keychain.clone()), server)
+}
+
+/// [`start`] with the keys in `keys`.
+fn start_with<S: TokenStore + Clone + Send + 'static>(folders: &Folders, keys: TeamKeys<S>, server: &Arc<Mutex<Server>>) -> App {
     let mut svc = Desktop::load_with(Some(folders.prefs.clone()), Arc::new(Mutex::new(None)), keys);
     let mut s = Session::new();
     if let Some(prefs) = svc.prefs.clone() {
@@ -354,6 +362,58 @@ fn a_keychain_that_cant_be_read_at_start_keeps_its_teams_for_a_later_one() {
     assert_eq!(open.s.prefs.teams[0].key, key, "back, with its key");
 }
 
+/// A keychain that is locked until the test opens it.
+#[derive(Clone)]
+struct Lockable {
+    keys: Memory,
+    locked: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Lockable {
+    fn check(&self) -> Result<(), String> {
+        if self.locked.load(std::sync::atomic::Ordering::SeqCst) { Err("the keychain is locked".into()) } else { Ok(()) }
+    }
+}
+
+impl TokenStore for Lockable {
+    fn available(&self) -> Result<(), String> {
+        self.check()
+    }
+    fn get(&self, handle: &str) -> Result<Option<Secret>, String> {
+        self.check()?;
+        self.keys.get(handle)
+    }
+    fn put(&self, handle: &str, token: &Secret) -> Result<(), String> {
+        self.check()?;
+        self.keys.put(handle, token)
+    }
+    fn remove(&self, handle: &str) -> Result<(), String> {
+        self.check()?;
+        self.keys.remove(handle)
+    }
+}
+
+/// A team set aside at start (a locked keychain) that a team joined later on the same server took
+/// the place of doesn't come back when that one is left.
+#[test]
+fn a_team_set_aside_and_replaced_since_doesnt_come_back_when_the_new_one_is_left() {
+    let folders = Folders::new("replaced");
+    let (keychain, server) = (Memory::new(), Arc::<Mutex<Server>>::default());
+    let mut app = start(&folders, &keychain, &server);
+    app.join(SERVER, "Ada");
+    app.svc.save_prefs(&app.s.prefs);
+    // Locked at start: Ada's team is set aside. Opened later, the person joins again as Bo, then
+    // leaves.
+    let lockable = Lockable { keys: keychain.clone(), locked: Arc::new(true.into()) };
+    let mut locked = start_with(&folders, TeamKeys::at(Some(folders.suite.clone()), lockable.clone()), &server);
+    assert!(locked.s.prefs.teams.is_empty());
+    lockable.locked.store(false, std::sync::atomic::Ordering::SeqCst);
+    locked.join(SERVER, "Bo");
+    locked.ok("team.leave", json!({"team": SERVER}));
+    assert!(folders.teams_on_disk().is_empty(), "{:?}", folders.teams_on_disk());
+    assert!(start(&folders, &keychain, &server).s.prefs.teams.is_empty(), "Ada's team doesn't come back");
+}
+
 /// The address forms a team server's account takes: only `https` and this computer's own `http`
 /// are ones the suite keeps keys for.
 #[test]
@@ -371,4 +431,26 @@ fn a_team_servers_account_is_its_web_address() {
     }
     assert!(!allowed_service_base(&service("ws://192.168.1.20:47900/").unwrap()), "a plain ws:// server elsewhere isn't");
     assert_eq!(service("https://team.example/"), None);
+}
+
+/// A Nightly signed in as the same member keeps its key apart from the stable app's, in the same
+/// keychain: forgetting the team there leaves the stable app's key, and its team, alone.
+#[test]
+fn a_nightlys_keys_are_its_own_and_forgetting_one_leaves_the_stable_apps_alone() {
+    let (stable, nightly) = (Folders::new("stable"), Folders::new("nightly"));
+    let (keychain, server) = (Memory::new(), Arc::<Mutex<Server>>::default());
+    let mut app = start(&stable, &keychain, &server);
+    app.join(SERVER, "Ada");
+    app.svc.save_prefs(&app.s.prefs);
+    // The same member on a Nightly, with its own profile, by a device link.
+    server.lock().unwrap().devices.push(("DeviceCodeDeviceCode01".into(), "m1".into()));
+    let keys = TeamKeys::profiled(Some(nightly.suite.clone()), keychain.clone(), Some(&nightly.prefs));
+    let mut night = start_with(&nightly, keys, &server);
+    night.ok("team.join", json!({"link": device_link(SERVER, "DeviceCodeDeviceCode01")}));
+    assert_eq!(keychain.count(), 2, "a key each");
+    // The Nightly forgets the team without reaching its server.
+    server.lock().unwrap().offline = true;
+    night.ok("team.leave", json!({"team": SERVER, "forget": true}));
+    let again = start(&stable, &keychain, &server);
+    assert_eq!(again.s.prefs.teams.len(), 1, "the stable app's key is still there");
 }
