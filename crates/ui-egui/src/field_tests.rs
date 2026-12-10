@@ -1594,6 +1594,49 @@ fn unfinished_shader_code_stays_with_its_layer() {
     assert_eq!((shader_of(&u, a).source, shader_of(&u, b).source), ("x".to_string(), "x".to_string()));
 }
 
+/// Removing or hiding an effect while its code field holds unfinished code: the click that takes
+/// the field's focus acts on the row first, and the code that follows neither lands in the effect
+/// that moves into its place nor brings the hidden one back.
+#[test]
+fn a_row_action_during_a_code_edit_keeps_what_it_did() {
+    for label in ["Remove", "Toggle"] {
+        let mut s = Session::new();
+        let r = code_shader_rect(&mut s, 0.0, "x");
+        s.execute("effect.add", &json!({"type": "dropShadow"})).unwrap();
+        let shadow = effects_of(s.doc().unwrap(), r)[1].clone();
+        let mut u = Ui::new(s);
+        u.ctx.enable_accesskit();
+        u.ctx.data_mut(|d| d.insert_temp(Id::unique(("fx_open", 0usize)), true));
+        u.frame(vec![]);
+        let code = u.ctx.read_response(Id::unique(("fx_code", 0usize)).with("te")).expect("the code field").rect;
+        // The row's button: the last one so named above the code field (the fill's is higher up).
+        let nodes = u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
+        let at = nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Button && n.label() == Some(label))
+            .filter_map(|(_, n)| n.bounds())
+            .filter(|b| (b.y1 as f32) <= code.min.y)
+            .max_by(|a, b| a.y0.total_cmp(&b.y0))
+            .map(|b| pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+            .expect("the effect row's button");
+        retype_code(&mut u, "y", |u| click(u, at));
+        u.frame(vec![]);
+        let effects = effects_of(u.app.session.doc().unwrap(), r);
+        if label == "Remove" {
+            assert_eq!(effects, [shadow], "the shadow that moved up is left as it was");
+        } else {
+            assert!(!effects[0].visible, "the effect stays hidden");
+            assert_eq!(shader_of(&u, r).source, "y", "and gets the code typed into it");
+            assert_eq!(effects[1], shadow);
+        }
+    }
+}
+
+/// Layer `r`'s effects.
+fn effects_of(doc: &figcraft_doc::Document, r: NodeId) -> Vec<figcraft_doc::Effect> {
+    doc.node(r).unwrap().effects.to_vec()
+}
+
 /// The texts painted in the last frame: what they say, whether they end in an ellipsis, and where
 /// they show (within their clip).
 fn painted_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, bool, egui::Rect)> {
