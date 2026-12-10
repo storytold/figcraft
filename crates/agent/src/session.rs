@@ -227,7 +227,13 @@ impl Agent {
             ));
         }
         // Checked on a shortened copy first: a refused request leaves the conversation as it was.
-        if self.messages.last().map(message_chars).unwrap_or(0) > self.budget() {
+        // The attached context can be clipped to fit, so only the person's words and images count
+        // here.
+        let asked = self.messages.last().map_or(0, |m| {
+            let context: usize = m.blocks.iter().map(|b| if let Block::Context(c) = b { c.len() } else { 0 }).sum();
+            message_chars(m) - context
+        });
+        if asked > self.budget() {
             self.messages.pop();
             return Err("this request is too large for the model's context window; attach fewer or smaller images, or shorten it".into());
         }
@@ -1567,6 +1573,20 @@ mod tests {
         }
         assert!(last.contains(&"x".repeat(30_000)), "the newest context goes whole");
         assert!(last.contains("[older design context left out]") || last.contains("[clipped to fit"), "older context gave way");
+    }
+
+    #[test]
+    fn a_panel_sized_context_is_clipped_to_fit_a_small_model_and_the_words_go_whole() {
+        let models = json!({"data": [{"id": "m", "context_window": 32_000, "max_output_tokens": 4_096}]});
+        let (base, bodies) = stand_in(models, |_| json!({"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}]}));
+        let mut agent = stand_in_agent(&base, "m");
+        let words = "make the header darker";
+        let context = format!("design context: {}", "x".repeat(MIN_REQUEST));
+        let cancel = Arc::new(AtomicBool::new(false));
+        agent.run_turn(words, Some(context), &|_| {}, &cancel).expect("goes out with the context clipped");
+        assert!(agent.budget() < MIN_REQUEST, "a window smaller than what the panel attaches");
+        let body = bodies.try_recv().expect("the request reached the model");
+        assert!(body.contains(words) && body.contains("design context: x") && body.contains("[clipped to fit"), "{}", &body[..200.min(body.len())]);
     }
 
     #[test]

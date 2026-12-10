@@ -266,7 +266,9 @@ the last eight messages stay whole where they can: when the older ones are not e
 recent tool output and of the design context attached to recent requests is clipped too (every
 tool call keeps its result, and the person's own words are never shortened there), and a
 conversation that still does not fit is refused before it is sent. The attached context travels
-in a block of its own beside the person's words, so older context is left out before any of them. The check runs on a shortened copy, so a refused request leaves the conversation as it
+in a block of its own beside the person's words, so older context is left out before any of them,
+and the newest request is refused as too large only when its words and images alone do not fit:
+its attached context is clipped to the room the model has. The check runs on a shortened copy, so a refused request leaves the conversation as it
 was. The conversation itself is shortened only once the model's limits are known: a
 reopened one is not trimmed when it is loaded, and while a lookup has failed each request sends a
 shortened copy, so the conversation keeps every step for when the lookup succeeds. For a model that
