@@ -644,6 +644,19 @@ whatever FigCraft's settings say, as above.
   props; use `variable.bind` for other fields. `style.move {styles, before?, folder?}`
   reorders (and with `folder`, renames into it), `style.duplicate {style}` adds "<name> copy" right
   below, `style.renameFolder {folder, name}`.
+- **Animation styles** save a Motion clip's kind, duration, delay and easing (springs with their
+  mass) under a name: `style.create {type: "animation", name, from, clip?}` makes one from a
+  layer's clip (its first without `clip`) and links that clip, or takes a `value` such as
+  `{"kind": "Scale", "duration_ms": 400, "delay_ms": 0, "easing": "EaseOut"}`.
+  `style.apply {style, ids?, clip?}` puts it on that clip or on every clip of the layers,
+  `motion.clip {style}` starts a clip from it, and `motion.clipUpdate {node, id, style}` links an
+  existing clip (`style: null` unlinks and keeps the values). A clip that changes kind this way
+  starts from the new kind's own direction and amount. Linked clips (`style` on the clip) follow
+  `style.update`; editing a linked clip's kind, timing or easing unlinks it, and
+  `style.detach {which: "animation", clip?}` unlinks without changing it. Libraries publish
+  animation styles like other styles: `library.applyStyle {library, style, ids?, clip?}` copies
+  one in, and accepting the library's updates moves the clips using it. A `.fig` file has no
+  animation styles: saving to one leaves them out and says so.
 - **Variables**: `variable.bind` refuses a variable of a type the field doesn't take (a colour on
   `width`); scopes only filter pickers. `variable.delete` / `variable.deleteCollection` unbind the
   layers using them (they keep their last value) and give aliases to them their values. An

@@ -41,11 +41,17 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
         spec!(
             "motion.clip",
             "Add animation",
-            "{ids?, kind, mode?, time?} (a clip of `kind` on the selected layers, starting at `time`; returns each layer's clip id)",
+            "{ids?, kind?, mode?, time?, style? (an animation style's id or name)} (a clip of `kind` on the selected layers, starting at `time`; with `style`, a clip using that animation style, which sets its kind, duration, delay and easing; returns each layer's clip id)",
             true,
             clip_add
         ),
-        spec!("motion.clipUpdate", "Edit animation clip", "{node, id, clip} (the whole clip, as the editor holds it)", true, clip_update),
+        spec!(
+            "motion.clipUpdate",
+            "Edit animation clip",
+            "{node, id, clip?, style?} (`clip`: the whole clip, as the editor holds it, its `style` link included; `style`: an animation style's id or name the clip takes and follows, or null to keep its values and unlink; at least one of them)",
+            true,
+            clip_update
+        ),
         spec!("motion.clipDelete", "Delete animation clip", "{node, id}", true, clip_delete),
         spec!("motion.track", "Show/hide track", "{node, property, visible?} (without `visible`, the track flips)", true, track_visible),
         spec!(
@@ -280,11 +286,18 @@ fn keyframe_ease(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn clip_add(s: &mut Session, p: &Value) -> Result<Value> {
-    let name = req_string("motion.clip", p, "kind")?;
-    let kind = kind_of(&name).ok_or_else(|| {
-        let names: Vec<&str> = ClipKind::ALL.iter().map(ClipKind::name).collect();
-        bad("motion.clip", format!("`kind` must be one of {}", names.join(", ")))
-    })?;
+    let style = match string(p, "style") {
+        Some(key) => Some(super::styles::animation_style("motion.clip", s.doc()?, &key)?),
+        None => None,
+    };
+    let kind = match (&style, string(p, "kind")) {
+        (Some((_, st)), _) => st.kind,
+        (None, Some(name)) => kind_of(&name).ok_or_else(|| {
+            let names: Vec<&str> = ClipKind::ALL.iter().map(ClipKind::name).collect();
+            bad("motion.clip", format!("`kind` must be one of {}", names.join(", ")))
+        })?,
+        (None, None) => return Err(bad("motion.clip", "`kind` (or `style`) is required")),
+    };
     let mode = match string(p, "mode") {
         Some(n) => mode_of(&n).ok_or_else(|| bad("motion.clip", "`mode` must be In, Out or Custom"))?,
         None => ClipMode::In,
@@ -298,6 +311,10 @@ fn clip_add(s: &mut Session, p: &Value) -> Result<Value> {
         let mut c = Clip::new(kind, mode);
         c.id = n.motion.next_clip_id();
         c.delay_ms = time;
+        if let Some((sid, values)) = &style {
+            c.take_style(values);
+            c.style = Some(sid.clone());
+        }
         clips.push(json!({"node": id.0, "id": c.id}));
         n.motion.clips.push(c);
         n.motion.normalize();
@@ -309,15 +326,37 @@ fn clip_add(s: &mut Session, p: &Value) -> Result<Value> {
 fn clip_update(s: &mut Session, p: &Value) -> Result<Value> {
     let node = req_id("motion.clipUpdate", p, "node")?;
     let id = req_num("motion.clipUpdate", p, "id")?.max(0.0) as u32;
-    let mut clip = parse::<Clip>("motion.clipUpdate", p, "clip")?.ok_or_else(|| bad("motion.clipUpdate", "`clip` is required"))?;
-    clip.id = id;
-    clip.sanitize();
+    let clip = parse::<Clip>("motion.clipUpdate", p, "clip")?;
+    // `style: null` unlinks, so its presence counts, not only a value.
+    let style = match p.get("style") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(_) => {
+            let key = req_string("motion.clipUpdate", p, "style")?;
+            Some(Some(super::styles::animation_style("motion.clipUpdate", s.doc()?, &key)?))
+        }
+    };
+    if clip.is_none() && style.is_none() {
+        return Err(bad("motion.clipUpdate", "`clip` or `style` is required"));
+    }
     let doc = s.doc_mut()?;
     let m = motion_mut(doc, node)?;
     let Some(c) = m.clips.iter_mut().find(|c| c.id == id) else {
         return Err(bad("motion.clipUpdate", format!("layer {} has no clip {id}", node.0)));
     };
-    *c = clip;
+    if let Some(mut clip) = clip {
+        clip.id = id;
+        clip.sanitize();
+        *c = clip;
+    }
+    match style {
+        Some(Some((sid, values))) => {
+            c.take_style(&values);
+            c.style = Some(sid);
+        }
+        Some(None) => c.style = None,
+        None => {}
+    }
     m.normalize();
     doc.mark_dirty([node]);
     Ok(json!({"ok": true}))

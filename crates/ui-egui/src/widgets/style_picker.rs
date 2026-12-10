@@ -1391,6 +1391,13 @@ fn editor(ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut Frame) {
                 }
             }
             StyleKind::Text { style: def, .. } => text_properties(ui, doc, &style, def, out),
+            StyleKind::Animation { animation: a } => {
+                let label = trf(
+                    "{kind} · {duration} ms · delay {delay} ms · {easing}",
+                    &[("kind", &tr(a.kind.name())), ("duration", &a.duration_ms), ("delay", &a.delay_ms), ("easing", &tr(a.easing.name()))],
+                );
+                property_row(ui, &label, None, slot);
+            }
         }
     });
     ui.add_space(8.0);
