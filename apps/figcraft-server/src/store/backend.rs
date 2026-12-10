@@ -313,6 +313,8 @@ impl Backend for Store {
             | Admin::RemoveProject { .. }
             | Admin::MoveFile { .. }
             | Admin::PublishInto { .. } => self.team_request(ip, None, req, open, &|_| false),
+            // More devices for one member: not kept by this server yet.
+            Admin::LinkDevice { .. } => failed("this server can't link more devices to a member".into()),
             Admin::Code { file, token } => self.set_code(&file, &token).map_or_else(failed, |code| AdminReply::Code { code }.into()),
             Admin::Owned { files } => self.owned(&files).into(),
             Admin::Team => self.team(open).into(),

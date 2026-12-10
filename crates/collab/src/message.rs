@@ -629,6 +629,13 @@ pub enum Admin {
     /// answered like a member's publish: [`AdminReply::Files`] with the new file. Members who may
     /// edit.
     PublishInto { name: String, snapshot: Vec<Change>, project: Option<String> },
+    // More devices for one member, appended likewise.
+    /// A link for using the team on one more device as the same member
+    /// ([`AdminReply::Invited`]): joining with its code gives that member one more key of their
+    /// own, keeps their name and access, and works once. `member`: whose (`None`: yourself; someone
+    /// else's: team admins only). `expires`: when it stops working (seconds since 1970, UTC;
+    /// `None`: in 7 days). Removing the member ends every device's key.
+    LinkDevice { member: Option<String>, expires: Option<u64> },
 }
 
 impl Admin {
