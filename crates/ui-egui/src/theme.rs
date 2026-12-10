@@ -369,8 +369,9 @@ pub fn install_fonts(ctx: &Context, system: bool, cjk: u8) {
     }
     brand.extend(fonts.families.get(&FontFamily::Name("semibold".into())).cloned().unwrap_or_default());
     fonts.families.insert(FontFamily::Name("brand".into()), brand);
-    // CJK and other scripts from craft-fonts as fallbacks (Noto Sans CJK only with FIGCRAFT_EMBED_CJK).
-    const BUILT_IN: [&str; 8] = [
+    // CJK and other scripts from craft-fonts as fallbacks after Figtree and Inter, which lack them
+    // (Noto Sans CJK only with FIGCRAFT_EMBED_CJK; web builds keep the other scripts by request).
+    const BUILT_IN: [&str; 17] = [
         "Inter",
         "BIZ UDPGothic",
         "Noto Sans CJK SC",
@@ -378,7 +379,16 @@ pub fn install_fonts(ctx: &Context, system: bool, cjk: u8) {
         "Noto Sans Hebrew",
         "Noto Sans Georgian",
         "Noto Sans Thai",
+        "Noto Sans Lao",
         "Noto Sans Devanagari",
+        "Noto Sans Bengali",
+        "Noto Sans Gurmukhi",
+        "Noto Sans Gujarati",
+        "Noto Sans Oriya",
+        "Noto Sans Tamil",
+        "Noto Sans Telugu",
+        "Noto Sans Kannada",
+        "Noto Sans Malayalam",
     ];
     let lang = crate::i18n::current().map_or("en", |l| l.code);
     // A Chinese UI draws Han in a Chinese face: the built-in Japanese one goes after the system faces.
@@ -653,6 +663,35 @@ mod tests {
         ctx.fonts_mut(|f| {
             for font in [regular(11.0), semibold(11.0)] {
                 assert!(f.has_glyphs(&font, thai), "UI font draws {thai:?}");
+            }
+        });
+    }
+
+    /// Lao and the Indic scripts other than Devanagari draw in craft-fonts' Noto faces, not system
+    /// ones, like Thai and Hindi: each embedded face is a built-in UI fallback.
+    #[test]
+    fn ui_font_draws_lao_and_indic_scripts_with_their_built_in_noto_faces() {
+        let samples = [
+            ("Noto Sans Lao", "ພາສາລາວ"),
+            ("Noto Sans Bengali", "বাংলা"),
+            ("Noto Sans Gurmukhi", "ਪੰਜਾਬੀ"),
+            ("Noto Sans Gujarati", "ગુજરાતી"),
+            ("Noto Sans Oriya", "ଓଡ଼ିଆ"),
+            ("Noto Sans Tamil", "தமிழ்"),
+            ("Noto Sans Telugu", "తెలుగు"),
+            ("Noto Sans Kannada", "ಕನ್ನಡ"),
+            ("Noto Sans Malayalam", "മലയാളം"),
+        ];
+        let ctx = Context::default();
+        install_fonts(&ctx, false, 0);
+        let input =
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 100.0))), ..Default::default() };
+        ctx.run_ui(input, |_| {}).textures_delta.clear();
+        ctx.fonts_mut(|f| {
+            for (family, text) in samples.iter().filter(|(family, _)| figcraft_text::CRAFT_FONTS.iter().any(|c| c.family == *family)) {
+                for font in [regular(11.0), semibold(11.0)] {
+                    assert!(f.has_glyphs(&font, text), "UI font draws {text:?} with {family}");
+                }
             }
         });
     }
