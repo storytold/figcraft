@@ -46,6 +46,7 @@ mod recovery;
 mod services;
 mod start_shift;
 mod startup;
+mod team_keys;
 mod user_name;
 mod window_frame;
 #[cfg(target_os = "linux")]
@@ -69,6 +70,8 @@ mod services_tests;
 mod settings_dir_tests;
 #[cfg(test)]
 mod startup_tests;
+#[cfg(test)]
+mod team_keys_tests;
 
 use std::sync::{Arc, Mutex};
 
@@ -467,11 +470,15 @@ fn main() -> eframe::Result {
     let xwayland = xwayland_pen::opens_through_xwayland();
     #[cfg(not(target_os = "linux"))]
     let xwayland = false;
-    let svc = services::Desktop::load(recovery.clone(), xwayland);
+    let mut svc = services::Desktop::load(recovery.clone(), xwayland);
     svc.follow_system_dark(wake(&ctx_slot));
     if let Some(prefs) = svc.prefs.clone() {
         session.prefs = prefs;
     }
+    // The teams' keys are kept in the system's keychain (team_keys.rs): joining, leaving and a
+    // server refusing a key keep or forget them there.
+    session.live.keys = svc.take_team_keys();
+    let team_notice = svc.take_team_notice();
     // A desktop run that holds no chosen name signs comments, board stickies and live sessions with
     // the system account's name rather than the default "You" ([`user_name`]). Asked here, where
     // what this run is stays known: whether it has a settings folder to keep a name in, and whether
@@ -488,6 +495,9 @@ fn main() -> eframe::Result {
     // report or retry prompt just like File > Open.
     figcraft_ui_egui::i18n::set(&session.prefs.language, figcraft_ui_egui::Services::system_language(&svc).as_deref());
     let mut fig = FigApp::new(session, Box::new(svc));
+    if let Some(notice) = team_notice {
+        fig.toast(notice);
+    }
     open_startup_files(&mut fig, &args.files);
     let session = &mut fig.session;
     let mut opened: Vec<u64> = session.docs.iter().map(|d| d.uid).collect();

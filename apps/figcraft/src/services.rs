@@ -1,10 +1,13 @@
-//! Desktop services: native file dialogs, clipboard, URLs, persisted preferences.
+//! Desktop services: native file dialogs, clipboard, URLs, persisted preferences (the team keys
+//! among them in the system's keychain: [`crate::team_keys`]).
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
+use craft_suite_account::TokenStore;
+use figcraft_engine::members::KeyStore;
 use figcraft_engine::{Prefs, Session};
 use figcraft_ui_egui::{DialogFuture, FigApp, Services};
 use serde_json::{Value, json};
@@ -30,6 +33,14 @@ pub struct Desktop {
     no_cursor_theme: bool,
     /// Why the last save didn't keep the preferences ([`Services::prefs_not_saved`]).
     prefs_not_saved: Option<String>,
+    /// The records of teams whose key the keychain couldn't give back at start, as the preferences
+    /// had them: every save keeps them ([`crate::team_keys::Opened::away`]).
+    teams_away: Vec<Value>,
+    /// The keychain the window's session keeps and forgets team keys with, until it is handed over
+    /// ([`Desktop::take_team_keys`]).
+    team_keys: Option<Box<dyn KeyStore>>,
+    /// What reading the team keys at start has to tell the person ([`Desktop::take_team_notice`]).
+    team_notice: Option<String>,
 }
 
 /// The settings folder's name in the platform folder, as it always was (the suite keeps existing
@@ -96,14 +107,29 @@ fn seed(to: &Path, from: &Path) {
 impl Desktop {
     /// `x11_window`: the window opens through X11 even on a Wayland session (the pen, #1180).
     pub fn load(recovery: crate::recovery::Shared, x11_window: bool) -> Self {
-        let mut svc = Self::load_from(config_dir(), recovery);
+        let mut svc = Self::load_with(config_dir(), recovery, crate::team_keys::TeamKeys::system());
         svc.no_cursor_theme = !x11_window && crate::cursor_theme::missing();
         svc
     }
 
-    /// With the preferences kept in `dir`.
+    /// With the preferences kept in `dir`, and the team keys in no keychain (tests).
+    #[cfg(test)]
     pub fn load_from(dir: Option<PathBuf>, recovery: crate::recovery::Shared) -> Self {
-        let state = dir.as_deref().map_or_else(|| json!({}), read_state);
+        Self::load_with(dir, recovery, crate::team_keys::TeamKeys::at(None, craft_suite_account::Memory::new()))
+    }
+
+    /// With the preferences kept in `dir` and the team keys in `keys`: each team's key comes back
+    /// from it, and keys the preferences still hold move into it ([`TeamKeys::open`]); those that
+    /// moved leave the preferences file at once.
+    ///
+    /// [`TeamKeys::open`]: crate::team_keys::TeamKeys::open
+    pub fn load_with<S: TokenStore + Clone + Send + 'static>(
+        dir: Option<PathBuf>,
+        recovery: crate::recovery::Shared,
+        keys: crate::team_keys::TeamKeys<S>,
+    ) -> Self {
+        let mut state = dir.as_deref().map_or_else(|| json!({}), read_state);
+        let opened = state.pointer_mut("/prefs/teams").map(|teams| keys.open(teams, chrono::Utc::now().timestamp())).unwrap_or_default();
         let prefs = state.get("prefs").and_then(|p| serde_json::from_value::<Prefs>(p.clone()).ok()).map(|mut p| {
             // Recent files lived next to the preferences before they moved into them.
             if p.recent_files.is_empty()
@@ -112,8 +138,15 @@ impl Desktop {
                 p.recent_files = old.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
             }
             p.recent_files.truncate(figcraft_engine::cmd::file::MAX_RECENT);
+            crate::team_keys::mark(&mut p, &opened);
             p
         });
+        if opened.moved > 0
+            && let (Some(dir), Some(prefs)) = (dir.as_deref(), prefs.as_ref())
+            && let Err(why) = write_prefs_keeping(dir, prefs, &opened.away)
+        {
+            log::warn!("team keys: moved into the keychain, but the preferences hold them until they are saved: {why}");
+        }
         let reduce_motion = Arc::new(AtomicBool::new(false));
         let flag = reduce_motion.clone();
         std::thread::spawn(move || flag.store(system_reduce_motion(), Ordering::Relaxed));
@@ -130,7 +163,21 @@ impl Desktop {
             last_folder: Arc::default(),
             no_cursor_theme: false,
             prefs_not_saved: None,
+            teams_away: opened.away,
+            team_keys: Some(Box::new(keys)),
+            team_notice: opened.notice,
         }
+    }
+
+    /// The keychain for the window's session to keep and forget team keys with
+    /// ([`figcraft_engine::live::Lives::keys`]), handed over once.
+    pub fn take_team_keys(&mut self) -> Option<Box<dyn KeyStore>> {
+        self.team_keys.take()
+    }
+
+    /// What reading the team keys at start has to tell the person, once.
+    pub fn take_team_notice(&mut self) -> Option<String> {
+        self.team_notice.take()
     }
 
     /// Whether this run has a settings folder to read preferences from and keep them in
@@ -525,8 +572,10 @@ pub fn shutdown(app: &mut FigApp, dir: Option<&Path>, recovery: Option<crate::re
     app.session.remember_open_files();
     app.session.remember_views();
     if let Some(dir) = dir {
-        // Quitting: nobody is left to tell, the log has it.
-        let _ = write_prefs(dir, &app.session.prefs);
+        // Through the services, which keep the teams the keychain couldn't open this run. Quitting:
+        // nobody is left to tell, the log has it.
+        app.services.save_prefs(&app.session.prefs);
+        let _ = app.services.prefs_not_saved();
         // A normal quit: whatever was being restored, this run got through it.
         mark_restoring(dir, false);
     }
@@ -539,15 +588,25 @@ pub fn shutdown(app: &mut FigApp, dir: Option<&Path>, recovery: Option<crate::re
     drop(std::mem::take(&mut app.session.live));
 }
 
+/// [`write_prefs_keeping`] with no teams set aside (tests).
+#[cfg(test)]
+pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) -> Result<(), String> {
+    write_prefs_keeping(dir, prefs, &[])
+}
+
 /// Write `prefs` to `dir` atomically (a temporary file renamed over the old one: a crash leaves
-/// either version whole). They hold online owner tokens, so on Unix only the owner can read them.
+/// either version whole). They hold online owner tokens, so on Unix only the owner can read them;
+/// team keys are in the keychain ([`crate::team_keys`]), not here.
 /// The recent files are merged with the ones on disk ([`merged_recents`]), and the agent consent
 /// saved there stays unless `prefs` holds a newer change of it ([`Prefs::connect_agents_at`]):
 /// another app window's older copy never brings back consent the person took back, however often
 /// that window saves. Reading, merging and writing hold a lock on `state.json.lock`, so saves from
 /// several app processes at once take turns and none writes over a change it didn't read. A save
 /// that can't take the lock writes nothing. Either failure is logged and returned.
-pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) -> Result<(), String> {
+///
+/// `away` are the records of teams whose key the keychain couldn't give back this run, written back
+/// as they were (unless `prefs` writes a team on that server again).
+fn write_prefs_keeping(dir: &Path, prefs: &Prefs, away: &[Value]) -> Result<(), String> {
     let lock = lock_state(dir).map_err(|e| {
         let why = format!("couldn't lock them in {} for saving: {e}", dir.display());
         log::warn!("preferences: {why}");
@@ -557,6 +616,13 @@ pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) -> Result<(), String> {
     let on_disk = read_state(dir);
     let mut kept = json!(prefs);
     kept["recent_files"] = json!(merged_recents(prefs, &on_disk));
+    let away: Vec<Value> = crate::team_keys::still_away(away, prefs).cloned().collect();
+    if !away.is_empty() {
+        match kept.get_mut("teams").and_then(Value::as_array_mut) {
+            Some(teams) => teams.extend(away),
+            None => kept["teams"] = Value::Array(away),
+        }
+    }
     // The installation's plugin rater id, once kept, stays: a window that read the preferences
     // before it was made (or made its own meanwhile) never replaces or drops it ([`keep_rater`]).
     if let Some(id) = kept_rater(&on_disk) {
@@ -591,8 +657,8 @@ fn kept_rater(on_disk: &Value) -> Option<String> {
 
 /// The installation's one plugin rater id, shared by every app window
 /// ([`figcraft_engine::plugin_directory::RaterStore`]): the one kept in `dir`'s preferences, or
-/// else `mine`, which is kept there now. Holds the same lock as [`write_prefs`], so two windows
-/// rating for the first time at once still end with one id. `None` when it can't be kept.
+/// else `mine`, which is kept there now. Holds the same lock as [`write_prefs_keeping`], so two
+/// windows rating for the first time at once still end with one id. `None` when it can't be kept.
 pub(crate) fn keep_rater(dir: &Path, mine: &str) -> Option<String> {
     let lock = lock_state(dir).map_err(|e| log::warn!("preferences: couldn't lock them in {} for the rater id: {e}", dir.display())).ok()?;
     let mut state = read_state(dir);
@@ -616,7 +682,7 @@ pub(crate) fn keep_rater(dir: &Path, mine: &str) -> Option<String> {
 }
 
 /// The lock every preferences save holds while it reads, merges and writes `state.json`
-/// ([`write_prefs`]), across app processes; released when the file is dropped.
+/// ([`write_prefs_keeping`]), across app processes; released when the file is dropped.
 fn lock_state(dir: &Path) -> std::io::Result<std::fs::File> {
     std::fs::create_dir_all(dir)?;
     let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(dir.join("state.json.lock"))?;
@@ -874,7 +940,7 @@ impl Services for Desktop {
     }
     fn save_prefs(&mut self, prefs: &Prefs) {
         if let Some(dir) = &self.dir {
-            self.prefs_not_saved = write_prefs(dir, prefs).err();
+            self.prefs_not_saved = write_prefs_keeping(dir, prefs, &self.teams_away).err();
         }
     }
     fn prefs_not_saved(&mut self) -> Option<String> {
