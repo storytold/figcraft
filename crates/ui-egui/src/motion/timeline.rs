@@ -201,6 +201,12 @@ fn build_rows(app: &FigApp, page: NodeId) -> Vec<Row> {
     rows
 }
 
+/// The labels of the rows the timeline lists on `page`, top to bottom.
+#[cfg(test)]
+pub(crate) fn row_labels(app: &FigApp, page: NodeId) -> Vec<String> {
+    build_rows(app, page).into_iter().map(|r| r.label).collect()
+}
+
 pub fn panel(app: &mut FigApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     let Ok(page) = app.session.page() else { return };
@@ -295,6 +301,11 @@ fn header_row(app: &mut FigApp, ui: &mut Ui, header: Rect, t: &Tokens, settings:
     // Collapse / expand every layer.
     if icon_button(ui, at(163.0, 22.0, 24.0), Icon::ChevronUp, "fold", tr("Collapse layers"), false, t).clicked() {
         acts.push(Act::FoldAll);
+    }
+    // Keyframes from the selected frame to another one, picked in a dialog.
+    let label = crate::i18n::command("motion.fromStates", "Keyframes from two states");
+    if icon_button(ui, at(186.0, 22.0, 24.0), Icon::Prototype, "from_states", &label, false, t).clicked() {
+        crate::menus::invoke(app, "motion.fromStates");
     }
     // While it plays: the frames per second actually drawn, next to the page's target.
     if playing {
