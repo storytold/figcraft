@@ -404,6 +404,41 @@ impl Ctx<'_> {
     }
 }
 
+impl Ctx<'_> {
+    /// The colour bindings of a vector region's own paints (`paints`, the paint list it was read
+    /// from), named as a layer's (`fills/<i>/color`, `fills/<i>/stops/<j>/color`). As for a layer,
+    /// indices only count when every paint came across.
+    pub(super) fn region_bindings(&mut self, region: &mut figcraft_doc::Region, paints: &[Value]) {
+        let Some(ours) = region.fills.as_ref().filter(|f| f.len() == paints.len()) else { return };
+        let mut found: Vec<(String, &str)> = Vec::new();
+        for (i, (p, our)) in paints.iter().zip(ours).enumerate() {
+            let stops = match &our.kind {
+                PaintKind::Gradient(g) => g.stops.len(),
+                _ => 0,
+            };
+            for (s, stop) in list(p, "gradientStops").iter().enumerate().take(stops) {
+                if let Some(var) = stop.get("boundVariables").and_then(|b| b.get("color")).and_then(alias) {
+                    found.push((format!("fills/{i}/stops/{s}/color"), var));
+                }
+            }
+            if let Some(var) = p.get("boundVariables").and_then(|b| b.get("color")).and_then(alias)
+                && our.solid_color().is_some()
+            {
+                found.push((format!("fills/{i}/color"), var));
+            }
+        }
+        for (field, var) in found {
+            match self.var_kinds.get(var) {
+                Some(VariableType::Color) => {
+                    region.bound.insert(field, var.to_string());
+                }
+                Some(_) => self.warn("variable bindings whose variable type doesn't fit the property were skipped"),
+                None => self.warn("variable bindings to variables that aren't in the variables JSON (library variables) were skipped"),
+            }
+        }
+    }
+}
+
 /// The binding key prefix of an instance's component property (the engine's `PROP_BINDING`).
 pub(crate) const PROP_BINDING: &str = "componentProperties/";
 

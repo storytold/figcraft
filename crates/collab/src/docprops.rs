@@ -67,6 +67,9 @@ pub(crate) struct Index {
     comments: Option<KeyIndex<u64>>,
     collections: Option<KeyIndex<String>>,
     variables: Option<KeyIndex<String>>,
+    /// What each plugin's document data weighs so far in the batch (see [`put_plugin_data`]), so
+    /// a batch of many keys isn't weighed again key by key.
+    plugin_bytes: BTreeMap<String, usize>,
 }
 
 /// The position of the first entry with each key in one list, and the list's length when it was
@@ -308,6 +311,31 @@ pub(crate) fn validate_image_raw_within(key: &str, width: u32, height: u32, byte
     Ok(ImageData::new(Arc::new(bytes), width, height))
 }
 
+/// Whether `bytes` are what `key` names: a content-hash key ([`ImageData::claims_content_hash`])
+/// that is exactly their lowercase sha256 (what a cache of images by content hash may keep).
+pub fn hashes_to(key: &str, bytes: &[u8]) -> bool {
+    ImageData::claims_content_hash(key) && key == sha256_hex(bytes)
+}
+
+/// The content-addressed images `changes` put, with their bytes, each checked as a change applying
+/// would check it (so they hash to their keys); the rest are skipped.
+pub fn put_images(changes: &[Change]) -> Vec<(String, Arc<Vec<u8>>)> {
+    changes
+        .iter()
+        .filter_map(|c| match c {
+            Change::Put { entry: Entry::Image(key), value } if ImageData::claims_content_hash(key) => {
+                image_of(key, value).ok().and_then(|img| img.bytes()).map(|b| (key.clone(), b))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The content-addressed images of `doc` whose bytes hash to their keys, with those bytes.
+pub fn hashed_images(doc: &Document) -> Vec<(String, Arc<Vec<u8>>)> {
+    doc.images.iter().filter_map(|(key, img)| img.bytes().filter(|b| hashes_to(key, b)).map(|b| (key.clone(), b))).collect()
+}
+
 /// Validate base64-encoded image bytes and dimensions under [`ImageData::MAX_BYTES`].
 pub(crate) fn validate_image_base64(key: &str, width: u32, height: u32, encoded: &str) -> Result<ImageData, Error> {
     validate_image_base64_within(key, width, height, encoded, ImageData::MAX_BYTES)
@@ -431,7 +459,60 @@ pub(crate) fn diff(a: &Document, b: &Document, out: &mut Vec<Change>) -> Result<
     diff_map(&a.images, &b.images, |x, y| x == y, |k| Entry::Image(k.clone()), image_json, out)?;
     diff_map(&a.votes, &b.votes, |x, y| x == y, |k| Entry::Ballot(k.clone()), Json::of, out)?;
     // A timeline belongs to one page: two people setting up different pages both keep their edit.
-    diff_map(&a.timelines, &b.timelines, |x, y| x == y, |k| Entry::Timeline(*k), Json::of, out)
+    diff_map(&a.timelines, &b.timelines, |x, y| x == y, |k| Entry::Timeline(*k), Json::of, out)?;
+    // Plugin data syncs key by key: two people's writes to different keys both stay.
+    let empty = BTreeMap::new();
+    for id in a.plugin_data.keys().chain(b.plugin_data.keys().filter(|k| !a.plugin_data.contains_key(*k))) {
+        let (da, db) = (a.plugin_data.get(id).unwrap_or(&empty), b.plugin_data.get(id).unwrap_or(&empty));
+        if da == db {
+            continue;
+        }
+        let entry = |k: &String| Entry::PluginData(id.clone(), k.clone());
+        out.extend(da.keys().filter(|k| !db.contains_key(*k)).map(|k| Change::Remove { entry: entry(k) }));
+        // Writes that shrink the plugin's data go first: each step of the batch then stays within
+        // the limit the end state keeps, which a peer checks change by change.
+        let mut puts: Vec<(&String, &String)> = db.iter().filter(|(k, v)| da.get(*k) != Some(*v)).collect();
+        puts.sort_by_key(|(k, v)| v.len() as i64 - da.get(*k).map_or(-(k.len() as i64), |o| o.len() as i64));
+        for (k, v) in puts {
+            out.push(Change::Put { entry: entry(k), value: Json::of(v)? });
+        }
+    }
+    Ok(())
+}
+
+/// Put plugin `id`'s `key` = `value` (a peer's claim): within the limits `document.setPluginData`
+/// keeps, with the plugin's running weight in `index`.
+fn put_plugin_data(doc: &mut Document, id: &str, key: &str, value: &Json, index: &mut Index) -> Result<(), Error> {
+    use figcraft_doc::plugin_store::{MAX_PLUGIN_STORES, entry_refusal, over_store, store_bytes};
+    let v: String = value.read("plugin data")?;
+    let data = doc.plugin_data.get(id);
+    let refusal = entry_refusal(id, key, &v)
+        .or_else(|| (data.is_none() && doc.plugin_data.len() >= MAX_PLUGIN_STORES).then(|| format!("at most {MAX_PLUGIN_STORES} plugins")));
+    if let Some(why) = refusal {
+        return Err(Error::Invalid(format!("plugin data: {why}")));
+    }
+    let bytes = index.plugin_bytes.entry(id.to_string()).or_insert_with(|| data.map_or(0, store_bytes));
+    let old = data.and_then(|d| d.get(key)).map_or(0, |o| key.len() + o.len());
+    let new = bytes.saturating_sub(old).saturating_add(key.len() + v.len());
+    if let Some(why) = over_store(new) {
+        return Err(Error::Invalid(format!("plugin data: {why}")));
+    }
+    *bytes = new;
+    doc.plugin_data.entry(id.to_string()).or_default().insert(key.to_string(), v);
+    Ok(())
+}
+
+/// Remove plugin `id`'s `key` (a plugin left without keys goes), keeping its weight in `index`.
+fn remove_plugin_data(doc: &mut Document, id: &str, key: &str, index: &mut Index) {
+    let Some(data) = doc.plugin_data.get_mut(id) else { return };
+    if let Some(old) = data.remove(key)
+        && let Some(bytes) = index.plugin_bytes.get_mut(id)
+    {
+        *bytes = bytes.saturating_sub(key.len() + old.len());
+    }
+    if data.is_empty() {
+        doc.plugin_data.remove(id);
+    }
 }
 
 /// [`apply_indexed`] for one change on its own.
@@ -513,6 +594,7 @@ pub(crate) fn apply_indexed(doc: &mut Document, change: &Change, index: &mut Ind
                 // cannot hand the ruler a duration it would loop to forever.
                 doc.timelines.insert(*k, value.read("timeline settings")?);
             }
+            Entry::PluginData(id, k) => put_plugin_data(doc, id, k, value, index)?,
         },
         Change::Remove { entry } => match entry {
             Entry::Style(k) => STYLES.remove(doc, k, index),
@@ -540,6 +622,7 @@ pub(crate) fn apply_indexed(doc: &mut Document, change: &Change, index: &mut Ind
             Entry::Timeline(k) => {
                 doc.timelines.remove(k);
             }
+            Entry::PluginData(id, k) => remove_plugin_data(doc, id, k, index),
         },
         _ => return Err(Error::Invalid("not a document-level change".into())),
     }
@@ -578,6 +661,7 @@ pub(crate) fn entry_value(doc: &Document, entry: &Entry) -> Result<Option<Json>,
         Entry::Image(k) => doc.images.get(k).map(image_json),
         Entry::Ballot(k) => doc.votes.get(k).map(Json::of),
         Entry::Timeline(k) => doc.timelines.get(k).map(Json::of),
+        Entry::PluginData(id, k) => doc.plugin_data.get(id).and_then(|d| d.get(k)).map(Json::of),
     };
     value.transpose()
 }
@@ -593,6 +677,7 @@ pub(crate) fn has(doc: &Document, entry: &Entry) -> bool {
         Entry::Image(k) => doc.images.contains_key(k),
         Entry::Ballot(k) => doc.votes.contains_key(k),
         Entry::Timeline(k) => doc.timelines.contains_key(k),
+        Entry::PluginData(id, k) => doc.plugin_data.get(id).is_some_and(|d| d.contains_key(k)),
     }
 }
 

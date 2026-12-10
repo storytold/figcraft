@@ -125,7 +125,7 @@ impl Bridge {
         let (inbox, repaint) = (self.inbox.clone(), ctx.clone());
         self.host.listen(move |message| {
             let heard = match message {
-                Message::Open { name, data } => open_bytes(&name, &data),
+                Message::Open { name, data } => open_bytes(name.as_deref().unwrap_or(crate::hostmode::NAMELESS), &data),
                 Message::Saved { id } => Some(FromHost::Saved(id)),
                 _ => None,
             };

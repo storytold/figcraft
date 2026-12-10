@@ -98,3 +98,65 @@ fn a_text_range_is_read_at_its_character_and_mixed_colours_have_no_single_ratio(
     assert!(black > grey, "each range is read in its own colour: {black} vs {grey}");
     assert!(s.execute("inspect.contrast", &json!({"id": t})).is_err(), "the whole layer has no single colour");
 }
+
+#[test]
+fn a_probe_reads_as_the_layer_does_and_keeps_the_fills_over_the_edited_one() {
+    use figcraft_color::Color;
+    let mut s = Session::new();
+    let f = frame(&mut s, "#FFFFFF");
+    let t = id(&ex(&mut s, "text.create", json!({"text": "Grey", "x": 20, "y": 20, "parent": f, "props": {"fontSize": 16, "fill": "#777777"}})));
+    let doc = s.doc().unwrap();
+    let layer = super::contrast::of_layer(doc, t, None).unwrap();
+    let probe = super::contrast::probe(doc, t, None, Some(0)).unwrap();
+    let grey = Color::from_hex("#777777").unwrap();
+    assert!((probe.contrast(grey).ratio - layer.ratio).abs() < 1e-4, "the fill as it is reads as the layer does");
+    assert!(probe.contrast(Color::BLACK).ratio > layer.ratio, "a darker fill on white has more contrast");
+    // An opaque fill over the edited one hides it: no colour of it changes the ratio.
+    ex(&mut s, "node.set", json!({"id": t, "fills": ["#777777", "#000000"]}));
+    let probe = super::contrast::probe(s.doc().unwrap(), t, None, Some(0)).unwrap();
+    assert_eq!(probe.contrast(Color::WHITE).ratio, probe.contrast(Color::BLACK).ratio);
+    assert!(probe.level_lines(0.0, 1.0, 4.5, 24).is_empty(), "nothing to draw when the fill can't change the ratio");
+    // A hidden edited fill has nothing to try.
+    ex(&mut s, "node.set", json!({"id": t, "fills": [{"type": "solid", "color": "#777777", "visible": false}]}));
+    assert!(super::contrast::probe(s.doc().unwrap(), t, None, Some(0)).is_none());
+}
+
+#[test]
+fn a_text_ranges_probe_needs_its_paint_visible_and_blending_normally() {
+    let mut s = Session::new();
+    let f = frame(&mut s, "#FFFFFF");
+    let t = id(&ex(&mut s, "text.create", json!({"text": "Grey", "x": 20, "y": 20, "parent": f, "props": {"fontSize": 16, "fill": "#777777"}})));
+    let range = |s: &Session| super::contrast::probe(s.doc().unwrap(), t, Some(0), None);
+    assert!(range(&s).is_some(), "a plain solid range can be tried");
+    // The range's picker keeps its paint's visibility and blend mode: no line can be told then.
+    ex(&mut s, "text.style", json!({"id": t, "start": 0, "end": 4, "textFills": [{"type": "solid", "color": "#777777", "visible": false}]}));
+    assert!(range(&s).is_none(), "a hidden range paint");
+    ex(&mut s, "text.style", json!({"id": t, "start": 0, "end": 4, "textFills": [{"type": "solid", "color": "#777777", "blend": "multiply"}]}));
+    assert!(range(&s).is_none(), "a range paint that blends");
+}
+
+#[test]
+fn level_lines_part_the_passing_colours_from_the_failing_ones() {
+    use figcraft_color::Hsb;
+    let mut s = Session::new();
+    let f = frame(&mut s, "#808080");
+    let rect = id(&ex(
+        &mut s,
+        "node.create",
+        json!({"type": "rectangle", "parent": f, "x": 10, "y": 10, "width": 20, "height": 20, "props": {"fill": "#FF0000"}}),
+    ));
+    let probe = super::contrast::probe(s.doc().unwrap(), rect, None, Some(0)).unwrap();
+    let needed = 3.0;
+    let lines = probe.level_lines(210.0, 1.0, needed, 24);
+    assert!(!lines.is_empty(), "on mid grey, dark colours pass and the middle fails");
+    for line in &lines {
+        assert!(line.windows(2).all(|w| w[0].0 < w[1].0), "a line runs from less to more saturation");
+        for &(sat, b) in line {
+            let ratio = |b: f32| probe.contrast(Hsb { h: 210.0, s: sat, b: b.clamp(0.0, 1.0) }.to_color()).ratio;
+            let (below, above) = (ratio(b - 0.02), ratio(b + 0.02));
+            assert!((below >= needed) != (above >= needed), "({sat}, {b}) is where a colour stops or starts passing: {below} vs {above}");
+        }
+    }
+    // At 1:1 every colour passes: no line.
+    assert!(probe.level_lines(210.0, 1.0, 1.0, 24).is_empty());
+}

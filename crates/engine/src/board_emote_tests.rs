@@ -1,4 +1,4 @@
-//! Emotes (`board.emote`): checked, kept only as passing session state (never the document or an
+//! Emotes (`board.emote` on boards, `collab.emote` in any file's live session): checked, kept only as passing session state (never the document or an
 //! undo step), and carried to the others in a live session as a signal.
 
 use std::sync::Arc;
@@ -85,4 +85,66 @@ fn an_emote_reaches_the_others_in_a_live_session() {
     let burst = ds.emotes.last().expect("the emote shows");
     assert_eq!((burst.emote, burst.page, burst.x, burst.y, burst.by.as_deref()), (Emote::Clap, page, 5.0, 6.0, Some("Hana")));
     assert!(Arc::ptr_eq(&ds.doc, &before), "nothing in the document");
+}
+
+#[test]
+fn a_design_file_emote_goes_round_a_live_session_at_the_pointer() {
+    // Outside a session a design file has nobody to react to.
+    let (mut a, script) = session();
+    a.execute("file.new", &json!({})).unwrap();
+    let err = a.execute("collab.emote", &json!({"kind": "heart", "x": 0, "y": 0})).unwrap_err();
+    assert!(matches!(err, EngineError::Disabled(..)), "{err}");
+    a.execute("collab.host", &json!({})).unwrap();
+    let (mut server, me, welcome) = serve(a.doc().unwrap());
+    // Live, but the host hasn't said it reads signals yet (as an older one never does).
+    push(&script, vec![welcome]);
+    a.live_poll();
+    let err = a.execute("collab.emote", &json!({"kind": "heart", "x": 0, "y": 0})).unwrap_err();
+    assert!(matches!(err, EngineError::Disabled(..)), "{err}");
+    push(&script, vec![Event::Signal(me, Signal::ready())]);
+    a.live_poll();
+    let page = a.ds().unwrap().page;
+    let ClientMsg::Hello(h) = Client::hello("f", "", "Ada", "#FF8800") else { panic!("not a hello") };
+    let (ada, outs) = server.join(Hello { client_version: client_version(), ..h }).unwrap();
+    let ada_welcome = outs.into_iter().find_map(|o| if let Outgoing::To(_, w @ ServerMsg::Welcome { .. }) = o { Some(w) } else { None }).unwrap();
+    for bad in [json!({"kind": "wave"}), json!({"kind": "fire", "x": 3}), json!({"kind": "fire", "x": 3, "y": "NaN"})] {
+        assert!(matches!(a.execute("collab.emote", &bad), Err(EngineError::BadParams { .. })), "{bad}");
+    }
+    assert!(matches!(a.execute("collab.emote", &json!({"kind": "fire"})), Err(EngineError::BadParams { .. })), "no pointer yet");
+    // At the pointer, by default.
+    a.execute("collab.cursor", &json!({"x": 30, "y": 40})).unwrap();
+    std::mem::take(&mut script.lock().unwrap().msgs);
+    let doc = a.ds().unwrap().doc.clone();
+    let undo = a.ds().unwrap().history.undo.len();
+    let r = a.execute("collab.emote", &json!({"kind": "laugh"})).unwrap();
+    assert_eq!((&r["x"], &r["y"], &r["shared"]), (&json!(30.0), &json!(40.0), &json!(true)));
+    let ds = a.ds().unwrap();
+    assert!(Arc::ptr_eq(&ds.doc, &doc) && !ds.is_dirty(), "the file is untouched");
+    assert_eq!(ds.history.undo.len(), undo, "not an undo step");
+    assert_eq!(ds.emotes.last().map(|b| (b.emote, b.by.clone())), Some((Emote::Laugh, None)), "it plays here too");
+    let sent: Vec<ClientMsg> = std::mem::take(&mut script.lock().unwrap().msgs);
+    let got: Vec<Signal> = sent
+        .into_iter()
+        .flat_map(|m| server.receive(me, m))
+        .filter_map(|o| match o {
+            Outgoing::To(to, ServerMsg::Signal { client_id, signal }) if to == ada && client_id == me => Some(signal),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(got, vec![Signal::emote("laugh", page, 30.0, 40.0)]);
+    // Ada's design file shows it at the host's pointer, with the host's name.
+    let (mut b, script_b) = session();
+    b.execute("collab.join", &json!({"link": "figcraft://join?host=a:1&file=f&token=t"})).unwrap();
+    push(&script_b, vec![Event::Welcome { info: info(Role::Guest, ada), peers: vec![peer(me, "Hana")] }, Event::Sync(ada_welcome)]);
+    b.live_poll();
+    assert!(b.live_shared() && !crate::board::is_board(b.doc().unwrap()));
+    let before = b.ds().unwrap().doc.clone();
+    let undo_b = b.ds().unwrap().history.undo.len();
+    push(&script_b, got.into_iter().map(|sig| Event::Signal(me, sig)).collect());
+    b.live_poll();
+    let ds = b.ds().unwrap();
+    let burst = ds.emotes.last().expect("the emote shows");
+    assert_eq!((burst.emote, burst.page, burst.x, burst.y, burst.by.as_deref()), (Emote::Laugh, page, 30.0, 40.0, Some("Hana")));
+    assert!(Arc::ptr_eq(&ds.doc, &before), "nothing in the document");
+    assert_eq!(ds.history.undo.len(), undo_b, "nor in the undo history");
 }

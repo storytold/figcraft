@@ -120,6 +120,17 @@ pub trait Services {
     /// Keep the preferences now (the installed plugins or their settings changed), as the app
     /// does when it quits.
     fn save_prefs(&mut self, _prefs: &figcraft_engine::Prefs) {}
+    /// Keep the project library now (folders, favourites); `Err`: why it wasn't kept. Unless
+    /// `overwrite`, a library another app window saved since this one last read or kept it is
+    /// left as it is ([`ProjectsNotSaved::Changed`](crate::ProjectsNotSaved::Changed)).
+    fn save_projects(&mut self, _projects: &figcraft_engine::projects::Projects, _overwrite: bool) -> Result<(), crate::ProjectsNotSaved> {
+        Ok(())
+    }
+    /// The project library as it is kept now (another app window's changes), which later saves
+    /// build on.
+    fn reload_projects(&mut self) -> Result<figcraft_engine::projects::Projects, String> {
+        Err("no library is kept here".into())
+    }
     /// Why the last [`save_prefs`](Self::save_prefs) didn't keep the preferences, once: the app
     /// tells the person ([`FigApp::save_prefs`](crate::FigApp::save_prefs)).
     fn prefs_not_saved(&mut self) -> Option<String> {
@@ -146,6 +157,26 @@ pub trait Services {
     /// Ask for them (the browser asks the person): they join the font list by name, each read when
     /// text uses it.
     fn ask_for_local_fonts(&mut self) {}
+    /// The platform can play sound (the board timer's music). False: the timer stays silent and
+    /// its music settings say so.
+    fn sound(&self) -> bool {
+        false
+    }
+    /// Play `pcm` (one channel of samples from -1 to 1, `rate` a second) over and over from its
+    /// start at `volume` (0–1), in place of any loop playing. False when nothing plays (no sound
+    /// output on this computer, or it couldn't be opened).
+    fn loop_play(&mut self, _pcm: Arc<[f32]>, _rate: u32, _volume: f32) -> bool {
+        false
+    }
+    /// The loop playing goes on at `volume` (0–1).
+    fn loop_volume(&mut self, _volume: f32) {}
+    /// The loop [`Self::loop_play`] started isn't heard after all: its output failed once it was
+    /// started, or while it was still opening. The platform repaints when that happens.
+    fn loop_failed(&mut self) -> bool {
+        false
+    }
+    /// Silence the loop playing, if any.
+    fn loop_stop(&mut self) {}
 }
 
 /// How handing a document's own file over went ([`Services::deliver_document`]).

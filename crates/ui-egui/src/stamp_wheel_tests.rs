@@ -51,12 +51,16 @@ fn undo_steps(u: &Ui) -> usize {
 
 #[test]
 fn the_segments_lie_on_their_rings() {
-    assert_eq!(slot_at(vec2(0.0, 0.0)), None, "the middle cancels");
-    assert_eq!(slot_at(vec2(0.0, -100.0)), Some(0), "the stamps go round the outside, the first at the top");
-    assert_eq!(slot_at(vec2(0.0, -400.0)), Some(0), "past the edge still picks the stamp that way");
-    assert_eq!(slot_at(vec2(0.0, -50.0)), Some(Stamp::ALL.len()), "the emotes go round the inside");
-    let right = slot_at(vec2(100.0, 0.0)).unwrap();
+    assert_eq!(slot_at(vec2(0.0, 0.0), true), None, "the middle cancels");
+    assert_eq!(slot_at(vec2(0.0, -100.0), true), Some(0), "the stamps go round the outside, the first at the top");
+    assert_eq!(slot_at(vec2(0.0, -400.0), true), Some(0), "past the edge still picks the stamp that way");
+    assert_eq!(slot_at(vec2(0.0, -50.0), true), Some(Stamp::ALL.len()), "the emotes go round the inside");
+    let right = slot_at(vec2(100.0, 0.0), true).unwrap();
     assert!(right > 0 && right < Stamp::ALL.len(), "clockwise from the top");
+    // A design file's wheel is the emotes alone: farther out is still the emote that way.
+    assert_eq!(slot_at(vec2(0.0, -50.0), false), Some(0));
+    assert_eq!(slot_at(vec2(0.0, -400.0), false), Some(0));
+    assert_eq!(click_at(vec2(0.0, -100.0), false), None, "past its edge a click picks nothing");
 }
 
 #[test]
@@ -148,8 +152,8 @@ fn the_keys_move_the_highlight_with_the_keyboard_and_enter_picks() {
 fn a_click_outside_the_wheel_cancels_it() {
     let (mut u, _, at) = board_with_sticky();
     let steps = undo_steps(&u);
-    assert_eq!(click_at(vec2(0.0, -100.0)), Some(0), "a click on a stamp picks it");
-    assert_eq!(click_at(vec2(0.0, -400.0)), None, "past the edge a click picks nothing");
+    assert_eq!(click_at(vec2(0.0, -100.0), true), Some(0), "a click on a stamp picks it");
+    assert_eq!(click_at(vec2(0.0, -400.0), true), None, "past the edge a click picks nothing");
     point(&mut u, at);
     tap(&mut u, KEY);
     assert!(crate::stamp_wheel::open(&u.app));

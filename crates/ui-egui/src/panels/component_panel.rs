@@ -270,7 +270,7 @@ fn current_variant_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, variant: &N
         });
     }
     if variant_conflicts(doc, set).iter().any(|g| g.contains(&variant.id)) {
-        widgets::note(ui, tr("Some variants have the same property values: give each one a unique combination"), t.warning);
+        conflicts_warning(app, ui, doc, set);
     }
     // The set's other properties apply to this variant too, at their defaults: listed so they
     // don't look missing (#3020), edited on the set like the variant properties. A slot has no
@@ -294,6 +294,19 @@ fn current_variant_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, variant: &N
             }
         });
     }
+}
+
+/// The warning that variants of `set` share a combination of property values, with a button that
+/// selects every variant in the conflicting groups.
+fn conflicts_warning(app: &mut FigApp, ui: &mut Ui, doc: &Document, set: NodeId) {
+    let t = Tokens::get(ui.ctx());
+    widgets::note(ui, tr("Some variants have the same property values: give each one a unique combination"), t.warning);
+    row(ui, 32.0, |ui| {
+        if widgets::button(ui, tr("Select conflicting variants"), false, true).clicked() {
+            let ids: Vec<NodeId> = variant_conflicts(doc, set).into_iter().flatten().collect();
+            app.run("select.set", json!({"ids": ids}));
+        }
+    });
 }
 
 /// Where `owner`'s shared (non-variant) properties are read: they live on every variant of a set,
@@ -355,7 +368,7 @@ fn properties_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, owner: NodeId) {
         widgets::note(ui, tr("Add properties to make instances configurable"), t.text_tertiary);
     }
     if is_set && !variant_conflicts(doc, owner).is_empty() {
-        widgets::note(ui, tr("Some variants have the same property values: give each one a unique combination"), t.warning);
+        conflicts_warning(app, ui, doc, owner);
     }
     // Variant properties, one row each: the name (renamed in place), the values, a button that
     // opens Edit property (the default and the values) and delete. Dragged by their left margin to

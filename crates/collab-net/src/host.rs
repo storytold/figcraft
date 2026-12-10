@@ -1,8 +1,8 @@
 //! The session host the app embeds: the shared [hub](crate::hub) serving one file, the one the
-//! app shares, with the session's edit token and, for a share that has one, its view token. The
-//! person hosting is in it without a socket: their presence goes in with [`Host::presence`], their
-//! edits with [`Host::send`], what others do comes out through their [`Inbox`]. When the host
-//! stops, the session ends for everyone.
+//! app shares, with the session's edit token and, for a share that has them, its view and comment
+//! tokens. The person hosting is in it without a socket: their presence goes in with
+//! [`Host::presence`], their edits with [`Host::send`], what others do comes out through their
+//! [`Inbox`]. When the host stops, the session ends for everyone.
 
 use std::io;
 use std::net::{SocketAddr, TcpListener};
@@ -31,6 +31,9 @@ pub struct HostConfig {
     /// A second secret that lets its holders look and not edit (`None`: everyone who gets in
     /// edits). It must differ from `token`.
     pub view_token: Option<String>,
+    /// A third secret that lets its holders look and comment, not edit (`None`: there is no way
+    /// in for commenting). It must differ from `token` and `view_token`.
+    pub comment_token: Option<String>,
     /// The shared document (the session's authoritative copy starts from it).
     pub doc: Document,
     /// The host's own name (empty: "Host").
@@ -51,11 +54,13 @@ pub struct Host {
 }
 
 /// The app's one file and its tokens: whoever has the edit token edits, whoever has the view
-/// token only looks (the server refuses their changes).
+/// token only looks (the server refuses their changes), whoever has the comment token looks and
+/// comments (the server refuses their other changes).
 struct OneFile {
     file: String,
     token: String,
     view: Option<String>,
+    comment: Option<String>,
 }
 
 impl Backend for OneFile {
@@ -64,13 +69,15 @@ impl Backend for OneFile {
         if file != self.file {
             return Err("this invite is for another file or an earlier session".into());
         }
-        // Both tokens are compared, whichever matches, so the time taken doesn't tell them apart.
+        // Every token is compared, whichever matches, so the time taken doesn't tell them apart.
         let edit = same_secret(token, &self.token);
         let view = self.view.as_deref().is_some_and(|v| same_secret(token, v));
-        match (edit, view) {
-            (true, _) => Ok(Admission { access: Access::Edit, link: None }),
-            (false, true) => Ok(Admission { access: Access::View, link: None }),
-            (false, false) => Err("wrong session token".into()),
+        let comment = self.comment.as_deref().is_some_and(|c| same_secret(token, c));
+        match (edit, view, comment) {
+            (true, _, _) => Ok(Admission { access: Access::Edit, link: None }),
+            (false, true, _) => Ok(Admission { access: Access::View, link: None }),
+            (false, false, true) => Ok(Admission { access: Access::Comment, link: None }),
+            (false, false, false) => Err("wrong session token".into()),
         }
     }
 
@@ -89,6 +96,11 @@ impl Host {
         // A view token equal to the edit token would let its holders edit: nobody gets in with it.
         if cfg.view_token.as_deref().is_some_and(|v| same_secret(v, &cfg.token)) {
             return Err(io::Error::other("the view-only secret is the same as the edit secret"));
+        }
+        // Nor may the comment token be either of the others: its holders would get more or less.
+        let taken = |c: &str| same_secret(c, &cfg.token) || cfg.view_token.as_deref().is_some_and(|v| same_secret(c, v));
+        if cfg.comment_token.as_deref().is_some_and(taken) {
+            return Err(io::Error::other("the comment secret is the same as another of the session's secrets"));
         }
         // The file's review settings stay inside the limits this build keeps: clients apply every
         // arriving value against them, so a file past them (written by an older or looser build)
@@ -140,7 +152,7 @@ impl Host {
             }
         }
         let me = server.peers().find(|p| p.client_id == me).cloned().ok_or_else(|| io::Error::other("the host didn't join its own session"))?;
-        let backend = OneFile { file: cfg.file.clone(), token: cfg.token, view: cfg.view_token };
+        let backend = OneFile { file: cfg.file.clone(), token: cfg.token, view: cfg.view_token, comment: cfg.comment_token };
         let local = Local { file: cfg.file, server, id: me.client_id, inbox };
         let hosting = Hosting::start(listener, backend, cfg.limits, Some(local), tls)?;
         Ok(Host { hosting, me, cert_sha256 })

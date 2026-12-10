@@ -22,6 +22,8 @@ pub struct Publish {
     /// Share the file once it is there: links and join codes for others
     /// ([`Event::Shared`](figcraft_engine::live::Event::Shared)).
     pub share: bool,
+    /// When the links for others stop opening (seconds since 1970; `None`: never).
+    pub expires: Option<u64>,
 }
 
 /// How an error starts when the server said no (then its reason), rather than not answering.
@@ -92,24 +94,36 @@ pub(crate) struct Links {
     pub comment: Option<NewLink>,
 }
 
-/// The request for a new link of `access` to `file`, for others.
-fn link_request(file: &str, access: Access) -> Admin {
-    Admin::CreateLink { file: file.to_string(), access, label: format!("Shared ({})", access.id()) }
+/// The request for a new link of `access` to `file`, for others, that stops opening at `expires`.
+fn shared_link_request(file: &str, access: Access, expires: Option<u64>) -> Admin {
+    Admin::create_link(file, access, format!("Shared ({})", access.id()), expires)
 }
 
 /// The requests that revoke `file`'s links with the ids in `revoke`, then, to `create`, make a new
-/// edit link and a new view link.
-pub(crate) fn link_requests(file: &str, revoke: &[String], create: bool) -> Vec<Admin> {
+/// edit link and a new view link, which stop opening at `expires`.
+pub(crate) fn link_requests(file: &str, revoke: &[String], create: bool, expires: Option<u64>) -> Vec<Admin> {
     let mut requests: Vec<Admin> = revoke.iter().map(|id| Admin::Revoke { file: file.to_string(), link: id.clone() }).collect();
-    requests.extend(create.then(|| [link_request(file, Access::Edit), link_request(file, Access::View)]).into_iter().flatten());
+    requests.extend(
+        create.then(|| [shared_link_request(file, Access::Edit, expires), shared_link_request(file, Access::View, expires)]).into_iter().flatten(),
+    );
     requests
 }
 
-/// The request for a comment link to `file`, asked on a connection of its own once
-/// [`made_links`] gave the others: a server from before comment links can't read it and closes
-/// the connection (the file is shared without one then).
-pub(crate) fn comment_request(file: &str) -> Vec<Admin> {
-    vec![link_request(file, Access::Comment)]
+/// Why asking for links that stop opening at `expires` failed with `e`: a server older than link
+/// expiry can't read the request.
+pub(crate) fn expiry_error(expires: Option<u64>, e: String) -> String {
+    if expires.is_some() && e.contains("couldn't be read") {
+        "this server can't make links that expire (it is older than this app): share without an expiry, or update the server".into()
+    } else {
+        e
+    }
+}
+
+/// The request for a comment link to `file` (stopping at `expires`), asked on a connection of its
+/// own once [`made_links`] gave the others: a server from before comment links can't read it and
+/// closes the connection (the file is shared without one then).
+pub(crate) fn comment_request(file: &str, expires: Option<u64>) -> Vec<Admin> {
+    vec![shared_link_request(file, Access::Comment, expires)]
 }
 
 /// The comment link the answers to [`comment_request`] made, if any.
@@ -152,8 +166,9 @@ pub(crate) fn shared(server: &Endpoint, file: &str, Links { edit, view, comment 
         id: l.link.id,
         code: codes.next().flatten(),
     };
+    let expires = edit.link.expires;
     let (edit, view) = (link(edit), Some(link(view)));
-    Shared { edit, view, comment: comment.map(link) }
+    Shared { edit, view, comment: comment.map(link), expires }
 }
 
 /// A hosting answer as the app shows it: a new link whole, in place of its token.

@@ -45,6 +45,7 @@ pub(crate) fn joined(h: &mut Harness, access: Access) {
         network: false,
         access,
         view: None,
+        comment: None,
     };
     h.send(vec![LiveEvent::Welcome { info, peers: vec![] }, LiveEvent::Sync(w)]);
     h.frames(2);
