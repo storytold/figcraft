@@ -1,9 +1,10 @@
 //! Code for a layer, as shown by the Inspect panel and returned by `inspect.code`: CSS for the
-//! layer itself, HTML or React for its subtree, and SwiftUI, Jetpack Compose, ArkUI (HarmonyOS),
-//! Flutter (stacks for auto layout, absolute offsets otherwise) or Uno Platform C# Markup.
+//! layer itself, HTML or React for its subtree, and SwiftUI, Jetpack Compose, Android view XML,
+//! ArkUI (HarmonyOS), Flutter (stacks for auto layout, absolute offsets otherwise) or Uno Platform
+//! C# Markup.
 //! Components become components whose properties are parameters and instances become calls passing their values (see
 //! [`crate::component_codegen`]); variables bound to a layer become CSS custom properties, and
-//! their iOS and Android code syntax in SwiftUI and Compose. The output is a starting point, not a
+//! their iOS and Android code syntax in SwiftUI, Compose and Android XML. The output is a starting point, not a
 //! pixel-exact translation.
 
 use figcraft_color::{Color, Gradient, GradientKind, ImagePaint, ImageScaleMode, Paint, PaintKind};
@@ -18,6 +19,7 @@ use crate::component_codegen::{Component, Param};
 use crate::params::{get, id_of, num_or, string, targets};
 use crate::{bad, spec};
 
+mod android;
 mod arkui;
 mod compose;
 mod css;
@@ -26,6 +28,7 @@ pub(crate) mod html;
 mod swift;
 mod uno;
 
+use android::android;
 pub(crate) use arkui::arkui;
 pub(crate) use compose::{compose, kotlin_color};
 pub(crate) use css::Tokens;
@@ -48,14 +51,14 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![spec!(
         "inspect.code",
         "Code for layer",
-        "{id?, language?: css|html|react|leptos|vue|tailwind|swiftui|compose|arkui|flutter|uno|raw (default css; raw is a component's code connect template as written, other layers HTML; html, react, leptos and vue are the whole layer tree; components take their properties as parameters, instances pass their values; a component connected to code (codeConnect.set) gives its import and snippet instead; tailwind is React with Tailwind CSS v4 utilities for pages: fluid auto layout boxes, instances inlined with their overrides, bound variables as theme utilities), mobile? (tailwind: a mobile frame with the same layer names; the code is mobile first with the desktop layer's classes behind lg:), unit?: px|rem (CSS, HTML, React, Leptos and Vue; default px), rootFontSize? (rem: pixels per rem, default 16)} → {code, language, connected}",
+        "{id?, language?: css|html|react|leptos|vue|tailwind|swiftui|compose|android|arkui|flutter|uno|raw (default css; android is layout XML: LinearLayout for auto layout, ConstraintLayout otherwise; raw is a component's code connect template as written, other layers HTML; html, react, leptos and vue are the whole layer tree; components take their properties as parameters, instances pass their values; a component connected to code (codeConnect.set) gives its import and snippet instead; tailwind is React with Tailwind CSS v4 utilities for pages: fluid auto layout boxes, instances inlined with their overrides, bound variables as theme utilities), mobile? (tailwind: a mobile frame with the same layer names; the code is mobile first with the desktop layer's classes behind lg:), unit?: px|rem (CSS, HTML, React, Leptos and Vue; default px), rootFontSize? (rem: pixels per rem, default 16)} → {code, language, connected}",
         false,
         |s, p| {
             let cmd = "inspect.code";
             let id = targets(s, p).first().copied().ok_or_else(|| bad(cmd, "select a layer"))?;
             let lang = match string(p, "language") {
                 Some(l) => CodeLang::from_id(&l)
-                    .ok_or_else(|| bad(cmd, "language: css|html|react|leptos|vue|tailwind|swiftui|compose|arkui|flutter|uno|raw"))?,
+                    .ok_or_else(|| bad(cmd, "language: css|html|react|leptos|vue|tailwind|swiftui|compose|android|arkui|flutter|uno|raw"))?,
                 None => CodeLang::Css,
             };
             let rem = match string(p, "unit").map(|u| u.to_ascii_lowercase()).as_deref() {
@@ -105,6 +108,8 @@ pub enum CodeLang {
     Tailwind,
     SwiftUi,
     Compose,
+    /// Android layout XML: `LinearLayout` for auto layout, `ConstraintLayout` otherwise.
+    AndroidXml,
     /// HarmonyOS ArkUI: an ArkTS struct (`@Component`, `build`).
     ArkUi,
     /// A Flutter `StatelessWidget` (Dart) with its widget tree.
@@ -117,7 +122,7 @@ pub enum CodeLang {
 }
 
 impl CodeLang {
-    pub const ALL: [CodeLang; 12] = [
+    pub const ALL: [CodeLang; 13] = [
         CodeLang::Css,
         CodeLang::Html,
         CodeLang::React,
@@ -126,6 +131,7 @@ impl CodeLang {
         CodeLang::Tailwind,
         CodeLang::SwiftUi,
         CodeLang::Compose,
+        CodeLang::AndroidXml,
         CodeLang::ArkUi,
         CodeLang::Flutter,
         CodeLang::Uno,
@@ -141,6 +147,7 @@ impl CodeLang {
             CodeLang::Tailwind => "tailwind",
             CodeLang::SwiftUi => "swiftui",
             CodeLang::Compose => "compose",
+            CodeLang::AndroidXml => "android",
             CodeLang::ArkUi => "arkui",
             CodeLang::Flutter => "flutter",
             CodeLang::Uno => "uno",
@@ -157,6 +164,7 @@ impl CodeLang {
             CodeLang::Tailwind => "React + Tailwind",
             CodeLang::SwiftUi => "SwiftUI",
             CodeLang::Compose => "Compose",
+            CodeLang::AndroidXml => "Android XML",
             CodeLang::ArkUi => "ArkUI",
             CodeLang::Flutter => "Flutter",
             CodeLang::Uno => "Uno C# Markup",
@@ -182,6 +190,9 @@ impl CodeLang {
         }
         if s.eq_ignore_ascii_case("arkts") {
             return Some(CodeLang::ArkUi);
+        }
+        if s.eq_ignore_ascii_case("android-xml") {
+            return Some(CodeLang::AndroidXml);
         }
         if s.eq_ignore_ascii_case("dart") {
             return Some(CodeLang::Flutter);
@@ -303,6 +314,7 @@ pub fn code_for(doc: &Document, id: NodeId, lang: CodeLang) -> String {
     match lang {
         CodeLang::Css => css(doc, id),
         CodeLang::Html => html(doc, id),
+        CodeLang::AndroidXml => android(doc, id),
         CodeLang::Raw => crate::code_connect::link(doc, id, lang)
             .and_then(|l| crate::code_connect::connected_code(doc, id, lang, l))
             .unwrap_or_else(|| html(doc, id)),
@@ -781,6 +793,83 @@ mod tests {
         let v = s.execute("inspect.code", &json!({"id": f, "language": "compose"})).unwrap();
         assert_eq!(v["code"].as_str().unwrap(), kt);
         assert!(s.execute("inspect.code", &json!({"id": f, "language": "cobol"})).is_err());
+    }
+
+    const ANDROID: &str = "http://schemas.android.com/apk/res/android";
+    const APP: &str = "http://schemas.android.com/apk/res-auto";
+
+    /// The `android:` attribute `name` of `node`.
+    fn android_attr<'a>(node: roxmltree::Node<'a, '_>, name: &str) -> Option<&'a str> {
+        node.attribute((ANDROID, name))
+    }
+
+    #[test]
+    fn android_xml_writes_an_auto_layout_frame_as_a_linear_layout() {
+        let mut s = Session::new();
+        let f = card(&mut s);
+        s.execute("node.set", &json!({"id": f, "props": {"gap": 8, "paddingLeft": 16, "paddingTop": 4}})).unwrap();
+        let xml = code_for(s.doc().unwrap(), f, CodeLang::AndroidXml);
+        let parsed = roxmltree::Document::parse(&xml).unwrap_or_else(|e| panic!("{e}: {xml}"));
+        let root = parsed.root_element();
+        assert_eq!(root.tag_name().name(), "LinearLayout", "{xml}");
+        assert_eq!(android_attr(root, "orientation"), Some("horizontal"));
+        assert_eq!(android_attr(root, "paddingStart"), Some("16dp"));
+        assert_eq!(android_attr(root, "paddingTop"), Some("4dp"));
+        assert!(android_attr(root, "layout_width").is_some_and(|w| w.ends_with("dp")), "{xml}");
+        let kids: Vec<_> = root.children().filter(|c| c.is_element()).collect();
+        let [text, dot] = kids[..] else { panic!("two children: {xml}") };
+        assert_eq!(text.tag_name().name(), "TextView");
+        assert_eq!(android_attr(text, "text"), Some("Say \\\"hi\\\" $5\\nnow"), "Android escapes, XML unescaped");
+        assert!(android_attr(text, "textSize").is_some_and(|v| v.ends_with("sp")), "{xml}");
+        assert_eq!(android_attr(text, "layout_marginStart"), None, "no gap before the first child");
+        assert_eq!(android_attr(dot, "layout_marginStart"), Some("8dp"), "the gap before the next one");
+        assert!(xml.contains("<!-- needs a background drawable for an oval"), "{xml}");
+        // Listed, and through the command.
+        assert!(CodeLang::ALL.contains(&CodeLang::AndroidXml));
+        assert_eq!(CodeLang::from_id("Android XML"), Some(CodeLang::AndroidXml));
+        let v = s.execute("inspect.code", &json!({"id": f, "language": "android"})).unwrap();
+        assert_eq!((v["code"].as_str(), v["language"].as_str()), (Some(xml.as_str()), Some("android")));
+    }
+
+    #[test]
+    fn android_xml_pins_free_children_and_escapes_hostile_text() {
+        let mut s = Session::new();
+        let f = id_of(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 200, "height": 100, "name": "a --> b"})).unwrap()["id"]).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 40, "height": 30, "parent": f})).unwrap();
+        s.execute("text.create", &json!({"text": "@<&>'\"\u{7}", "x": 0, "y": 50, "parent": f})).unwrap();
+        s.execute("shape.star", &json!({"x": 0, "y": 0, "width": 10, "height": 10, "parent": f, "name": "--><x/>"})).unwrap();
+        let xml = code_for(s.doc().unwrap(), f, CodeLang::AndroidXml);
+        let parsed = roxmltree::Document::parse(&xml).unwrap_or_else(|e| panic!("{e}: {xml}"));
+        let root = parsed.root_element();
+        assert_eq!(root.tag_name().name(), "androidx.constraintlayout.widget.ConstraintLayout", "{xml}");
+        let rect = root.children().find(|c| c.has_tag_name("View")).expect("the rectangle");
+        assert_eq!((android_attr(rect, "layout_marginStart"), android_attr(rect, "layout_marginTop")), (Some("10dp"), Some("20dp")));
+        assert_eq!(rect.attribute((APP, "layout_constraintTop_toTopOf")), Some("parent"));
+        let text = root.children().find(|c| c.has_tag_name("TextView")).expect("the text");
+        assert_eq!(android_attr(text, "text"), Some("\\@<&>\\'\\\""), "not a resource reference");
+        assert!(code_for(s.doc().unwrap(), NodeId(999_999), CodeLang::AndroidXml).is_empty());
+    }
+
+    #[test]
+    fn android_xml_names_bound_variables_by_their_android_code_syntax() {
+        let mut s = Session::new();
+        let f = card(&mut s);
+        s.execute("variable.createCollection", &json!({"name": "Tokens"})).unwrap();
+        for (name, kind, value, android) in [("brand", "color", json!("#0d99ff"), "@color/brand"), ("space", "number", json!(16), "@dimen/space_md")]
+        {
+            s.execute("variable.create", &json!({"collection": "Tokens", "name": name, "type": kind, "value": value})).unwrap();
+            s.execute("variable.update", &json!({"variable": name, "codeSyntax": {"ANDROID": android}})).unwrap();
+        }
+        for (field, variable) in [("gap", "space"), ("padding", "space"), ("fill", "brand")] {
+            s.execute("variable.bind", &json!({"ids": [f], "field": field, "variable": variable})).unwrap();
+        }
+        let xml = code_for(s.doc().unwrap(), f, CodeLang::AndroidXml);
+        let parsed = roxmltree::Document::parse(&xml).unwrap_or_else(|e| panic!("{e}: {xml}"));
+        let root = parsed.root_element();
+        assert_eq!(android_attr(root, "background"), Some("@color/brand"), "{xml}");
+        assert_eq!(android_attr(root, "paddingEnd"), Some("@dimen/space_md"), "{xml}");
+        let dot = root.children().filter(|c| c.is_element()).nth(1).expect("second child");
+        assert_eq!(android_attr(dot, "layout_marginStart"), Some("@dimen/space_md"), "{xml}");
     }
 
     #[test]
