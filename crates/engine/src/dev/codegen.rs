@@ -836,7 +836,10 @@ mod tests {
         let mut s = Session::new();
         let f = id_of(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 200, "height": 100, "name": "a --> b"})).unwrap()["id"]).unwrap();
         s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 40, "height": 30, "parent": f})).unwrap();
-        s.execute("text.create", &json!({"text": "@<&>'\"\u{7}", "x": 0, "y": 50, "parent": f})).unwrap();
+        let t =
+            id_of(&s.execute("text.create", &json!({"text": "@<&>'\"\u{7}\u{FFFE}\u{FFFF}", "x": 0, "y": 50, "parent": f})).unwrap()["id"]).unwrap();
+        let kept = s.doc().unwrap().node(t).is_some_and(|n| matches!(&n.kind, NodeKind::Text(d) if d.characters.contains('\u{FFFF}')));
+        assert!(kept, "the text keeps the characters XML forbids");
         s.execute("shape.star", &json!({"x": 0, "y": 0, "width": 10, "height": 10, "parent": f, "name": "--><x/>"})).unwrap();
         let xml = code_for(s.doc().unwrap(), f, CodeLang::AndroidXml);
         let parsed = roxmltree::Document::parse(&xml).unwrap_or_else(|e| panic!("{e}: {xml}"));
@@ -855,8 +858,7 @@ mod tests {
         let mut s = Session::new();
         let f = card(&mut s);
         s.execute("variable.createCollection", &json!({"name": "Tokens"})).unwrap();
-        for (name, kind, value, android) in [("brand", "color", json!("#0d99ff"), "@color/brand"), ("space", "number", json!(16), "@dimen/space_md")]
-        {
+        for (name, kind, value, android) in [("brand", "color", json!("#0d99ff"), "@color/brand"), ("space", "number", json!(0), "@dimen/space_md")] {
             s.execute("variable.create", &json!({"collection": "Tokens", "name": name, "type": kind, "value": value})).unwrap();
             s.execute("variable.update", &json!({"variable": name, "codeSyntax": {"ANDROID": android}})).unwrap();
         }
@@ -869,7 +871,39 @@ mod tests {
         assert_eq!(android_attr(root, "background"), Some("@color/brand"), "{xml}");
         assert_eq!(android_attr(root, "paddingEnd"), Some("@dimen/space_md"), "{xml}");
         let dot = root.children().filter(|c| c.is_element()).nth(1).expect("second child");
-        assert_eq!(android_attr(dot, "layout_marginStart"), Some("@dimen/space_md"), "{xml}");
+        assert_eq!(android_attr(dot, "layout_marginStart"), Some("@dimen/space_md"), "a zero gap keeps its name: {xml}");
+    }
+
+    #[test]
+    fn android_xml_pins_children_a_linear_layout_cant_place() {
+        let mut s = Session::new();
+        let row = card(&mut s);
+        let linear = |s: &Session| {
+            roxmltree::Document::parse(&code_for(s.doc().unwrap(), row, CodeLang::AndroidXml)).unwrap().root_element().tag_name().name()
+                == "LinearLayout"
+        };
+        assert!(linear(&s));
+        s.execute("node.set", &json!({"id": row, "props": {"mainAlign": "spaceBetween"}})).unwrap();
+        assert!(!linear(&s), "auto gaps come from the free space, not the gap");
+        s.execute("node.set", &json!({"id": row, "props": {"mainAlign": "min"}})).unwrap();
+        let kid = s.doc().unwrap().node(row).unwrap().children[1];
+        s.execute("node.set", &json!({"id": kid, "props": {"absolute": true}})).unwrap();
+        let xml = code_for(s.doc().unwrap(), row, CodeLang::AndroidXml);
+        let parsed = roxmltree::Document::parse(&xml).unwrap_or_else(|e| panic!("{e}: {xml}"));
+        let root = parsed.root_element();
+        assert_ne!(root.tag_name().name(), "LinearLayout", "a child that ignores the auto layout: {xml}");
+        assert!(root.children().filter(|c| c.is_element()).all(|c| c.attribute((APP, "layout_constraintTop_toTopOf")) == Some("parent")), "{xml}");
+    }
+
+    #[test]
+    fn android_xml_names_a_shared_text_style_as_a_text_appearance() {
+        let mut s = Session::new();
+        let t = id_of(&s.execute("text.create", &json!({"text": "Title", "x": 0, "y": 0})).unwrap()["id"]).unwrap();
+        let st = s.execute("style.create", &json!({"type": "text", "name": "Heading/Large 1", "from": t})).unwrap()["id"].clone();
+        s.execute("style.apply", &json!({"style": st, "ids": [t]})).unwrap();
+        let xml = code_for(s.doc().unwrap(), t, CodeLang::AndroidXml);
+        let parsed = roxmltree::Document::parse(&xml).unwrap_or_else(|e| panic!("{e}: {xml}"));
+        assert_eq!(android_attr(parsed.root_element(), "textAppearance"), Some("@style/TextAppearance.Heading.Large_1"), "{xml}");
     }
 
     #[test]

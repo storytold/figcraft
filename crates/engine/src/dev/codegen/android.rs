@@ -63,11 +63,18 @@ fn xml(s: &str) -> String {
             '"' => out.push_str("&quot;"),
             '\n' => out.push_str("&#10;"),
             '\t' => out.push_str("&#9;"),
-            c if c.is_control() => {}
+            // Control characters and the two noncharacters XML 1.0 forbids.
+            c if c.is_control() || matches!(c, '\u{FFFE}' | '\u{FFFF}') => {}
             c => out.push(c),
         }
     }
     out
+}
+
+/// [`bound_dp`], `None` for a zero length no variable names (a bound one stays, whatever its value).
+fn bound_len(doc: &Document, n: &Node, fields: &[&str], value: f64) -> Option<String> {
+    let s = bound_dp(doc, n, fields, value);
+    (value != 0.0 || s != format!("{}dp", num(value))).then_some(s)
 }
 
 /// Text as Android reads a string attribute: quotes, backslashes and line breaks escaped, and a
@@ -173,8 +180,10 @@ fn view(ctx: &Ctx, id: NodeId, depth: usize, place: Place, out: &mut String) {
             a.push(("android:layout_marginTop", format!("{}dp", num(y))));
         }
     }
-    if n.opacity < 1.0 {
-        a.push(("android:alpha", bound(doc, n, &["opacity"], num(f64::from(n.opacity)))));
+    let opacity = num(f64::from(n.opacity));
+    let alpha = bound(doc, n, &["opacity"], opacity.clone());
+    if n.opacity < 1.0 || alpha != opacity {
+        a.push(("android:alpha", alpha));
     }
     if let Some(s) = drop_shadow(n) {
         a.push(("android:elevation", format!("{}dp", num(s.radius / 2.0))));
@@ -226,9 +235,17 @@ fn view(ctx: &Ctx, id: NodeId, depth: usize, place: Place, out: &mut String) {
         }
         k if k.is_frame_like() || matches!(k, NodeKind::Group) => {
             a.extend(fill.map(|c| ("android:background", c)));
-            // A wrapping or grid layout places its children at their offsets, as a free frame does.
-            let linear = n.layout.as_ref().filter(|l| l.mode != LayoutMode::Grid && !l.wrap);
-            let gap = linear.map(|l| bound_dp(doc, n, &["gap"], l.gap)).filter(|_| linear.is_some_and(|l| l.gap != 0.0));
+            let children = ctx.kids(n);
+            // A wrapping or grid layout, auto gaps (space between, around, evenly) and children
+            // that ignore the auto layout can't be a `LinearLayout`: the children are pinned at the
+            // offsets the layout gave them, as in a free frame.
+            let linear = n.layout.as_ref().filter(|l| {
+                l.mode != LayoutMode::Grid
+                    && !l.wrap
+                    && matches!(l.main_align, MainAlign::Min | MainAlign::Center | MainAlign::Max)
+                    && !children.iter().any(|c| doc.node(*c).is_some_and(|cn| cn.child_layout.absolute))
+            });
+            let gap = linear.and_then(|l| bound_len(doc, n, &["gap"], l.gap));
             let tag = match linear {
                 Some(l) => {
                     let vertical = l.mode == LayoutMode::Vertical;
@@ -240,16 +257,13 @@ fn view(ctx: &Ctx, id: NodeId, depth: usize, place: Place, out: &mut String) {
                         ("android:paddingEnd", 1, r),
                         ("android:paddingBottom", 2, b),
                     ] {
-                        if v != 0.0 {
-                            a.push((attr, bound_dp(doc, n, &PADDING[at], v)));
-                        }
+                        a.extend(bound_len(doc, n, &PADDING[at], v).map(|v| (attr, v)));
                     }
                     a.extend(gravity(l).map(|g| ("android:gravity", g)));
                     "LinearLayout"
                 }
                 None => "androidx.constraintlayout.widget.ConstraintLayout",
             };
-            let children = ctx.kids(n);
             if children.is_empty() {
                 open(out, depth, tag, &a, true);
                 return;
