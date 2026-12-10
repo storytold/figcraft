@@ -182,6 +182,10 @@ fn files_dialogs_history_and_plugins_are_off_limits() {
     let mut s = Session::new();
     let a = rect(&mut s, 0.0);
     ex(&mut s, "select.set", json!({"ids": [a]}));
+    // Animated, so a GIF export would otherwise write.
+    for (t, v) in [(0, 1.0), (500, 0.5)] {
+        ex(&mut s, "motion.keyframe", json!({"ids": [a], "property": "Opacity", "time": t, "value": {"Scalar": v}}));
+    }
     let dir = std::env::temp_dir().join(format!("figcraft-plugin-deny-{}", std::process::id()));
     let target = dir.join("stolen.figcraft").to_string_lossy().into_owned();
     let refused = [
@@ -199,6 +203,7 @@ fn files_dialogs_history_and_plugins_are_off_limits() {
         ("codeConnect.export", json!({"path": target})),
         ("codeConnect.import", json!({"path": "/etc/passwd"})),
         ("component.playground", json!({"id": a, "path": target})),
+        ("motion.export", json!({"node": a, "path": target})),
         ("variable.import", json!({"variables": "/etc/passwd"})),
         ("collab.recoverFile", json!({"path": "copy.figcraft", "file": "x", "session": 1, "client": 1, "seq": 0})),
         ("window.new", json!({"path": "C:/Windows/win.ini"})),
