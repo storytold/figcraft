@@ -20,14 +20,14 @@
 //! momentum after a drag or the wheel lets go ([`fling_axis`]), and a drag past the end of a
 //! scroll range stretches ([`rubber_band`]) and springs back on release.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use egui::{Align2, Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 use figcraft_color::{Color, Paint, PaintKind};
 use figcraft_doc::proto::{
     Action, Device, DeviceColor, Direction, Easing, KeyMods, Overflow, OverlayAnchor, OverlayPosition, PrototypeSettings, ScrollPosition, Transition,
-    Trigger,
+    Trigger, match_layers,
 };
 use figcraft_doc::{Document, HConstraint, Node, NodeId, NodeKind, VConstraint};
 use figcraft_geom::{Affine, Point};
@@ -61,13 +61,15 @@ use chrome::choose_device;
 pub use chrome::{Pane, PresentTab, PresentWindow, open_window, pane_id, show, show_pane, show_window};
 #[cfg(test)]
 pub(crate) use chrome::{own_title_bar, pane_captions, pane_title_bar, pane_window};
+#[cfg(test)]
+use figcraft_doc::proto::name_path;
 pub use layout::Place;
 #[cfg(test)]
 use layout::{FULL, layout};
 #[cfg(test)]
 use navigate::next_delay;
 pub use scroll::{apply_scroll, fit_viewport, fling_axis, page_settings, raise_fixed, rubber_band, scroll_range, scroll_range_in, viewport};
-pub use transition::{FramePlacement, direction_vec, lerp_transform, match_layers, name_path, overlay_rect, smart_interpolate, transition_frames};
+pub use transition::{FramePlacement, direction_vec, lerp_transform, overlay_rect, smart_interpolate, transition_frames};
 
 /// A mouse trigger waiting out its delay: interaction `k` of `node`, hit at `rect` while `root`
 /// (the screen or the top overlay) showed; due at `due` on the player's clock.

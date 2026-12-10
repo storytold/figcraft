@@ -296,6 +296,11 @@ fn header_row(app: &mut FigApp, ui: &mut Ui, header: Rect, t: &Tokens, settings:
     if icon_button(ui, at(163.0, 22.0, 24.0), Icon::ChevronUp, "fold", tr("Collapse layers"), false, t).clicked() {
         acts.push(Act::FoldAll);
     }
+    // Keyframes from the selected frame to another one, picked in a dialog.
+    let label = crate::i18n::command("motion.fromStates", "Keyframes from two states");
+    if icon_button(ui, at(186.0, 22.0, 24.0), Icon::Prototype, "from_states", &label, false, t).clicked() {
+        crate::menus::invoke(app, "motion.fromStates");
+    }
     // While it plays: the frames per second actually drawn, next to the page's target.
     if playing {
         let text = fps_text(app.ui.motion.fps.fps(), settings.fps);

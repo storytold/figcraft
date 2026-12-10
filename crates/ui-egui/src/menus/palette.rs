@@ -362,8 +362,11 @@ pub(crate) fn command_sections(q: &str) -> Vec<(String, Vec<ActionRow>)> {
     }
     let menu_items = MENU.iter().filter(|m| m.label != SEP).map(|m| (m.id, m.label));
     // A row runs its command without parameters (as its menu item does, dialogs included): one
-    // that needs them is offered only through a menu item.
-    let engine = figcraft_engine::all_commands().iter().filter(|c| !figcraft_engine::cmd::needs_params(c.id)).map(|c| (c.id, c.label));
+    // that needs them is offered only through a menu item, or when a dialog asks for them.
+    let engine = figcraft_engine::all_commands()
+        .iter()
+        .filter(|c| !figcraft_engine::cmd::needs_params(c.id) || super::ASKED_IN_UI.contains(&c.id))
+        .map(|c| (c.id, c.label));
     let candidates: Box<dyn Iterator<Item = (&str, &str)>> = if ql.is_empty() { Box::new(menu_items) } else { Box::new(menu_items.chain(engine)) };
     let mut seen = std::collections::HashSet::new();
     // The labels menu items show: a command no menu lists that reads the same is left out.

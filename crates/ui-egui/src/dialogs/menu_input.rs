@@ -8,6 +8,18 @@ pub enum MenuInput {
     /// How much Simplify vector simplifies, 0 (least) to 100 (most); see [`simplify_tolerance`].
     Simplify(f64),
     MoveToPage,
+    /// The frame Motion keys the selected frame's layers towards (`motion.fromStates`).
+    MotionFromStates,
+}
+
+/// The selected frame `motion.fromStates` keys from: the one selected layer, when it is a top-level
+/// frame.
+fn state_frame(app: &FigApp) -> Option<figcraft_doc::NodeId> {
+    let doc = app.session.doc().ok()?;
+    match app.session.selection()[..] {
+        [id] if doc.top_level_frame(id) == Some(id) => Some(id),
+        _ => None,
+    }
 }
 
 /// The amount Simplify vector opens with: the tolerance the command uses when given none.
@@ -21,6 +33,19 @@ pub fn simplify_tolerance(amount: f64) -> f64 {
     0.05 * 10f64.powf(amount / 50.0)
 }
 
+/// After `motion.fromStates`: the timeline opens on the new keys, and a toast says what was keyed
+/// and how many layers had no match.
+fn states_keyed(app: &mut FigApp, out: &serde_json::Value) {
+    let count = |k: &str| out[k].as_u64().unwrap_or(0);
+    crate::motion::set_open(app, true);
+    let keyed = i18n::trf("Layers keyed: {count}", &[("count", &count("layers"))]);
+    let toast = match count("unmatched") {
+        0 => keyed,
+        n => format!("{keyed} · {}", i18n::trf("Without a match: {count}", &[("count", &n)])),
+    };
+    app.toast(toast);
+}
+
 /// Menus and Actions cannot pass a value themselves. Gather it here, then run the regular
 /// command so the same validation and undo behaviour apply as for programmatic callers.
 pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
@@ -31,6 +56,7 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
         MenuInput::Offset(_) => i18n::command("vector.offset", "Offset path"),
         MenuInput::Simplify(_) => i18n::command("vector.simplify", "Simplify vector"),
         MenuInput::MoveToPage => i18n::command("object.moveToPage", "Move to page"),
+        MenuInput::MotionFromStates => i18n::command("motion.fromStates", "Keyframes from two states"),
     };
     let mut open = true;
     let mut action: Option<(&str, serde_json::Value)> = None;
@@ -96,10 +122,32 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
                     crate::widgets::label(ui, tr("No other pages"), t.text_secondary);
                 }
             }
+            MenuInput::MotionFromStates => match (state_frame(app), app.session.ds()) {
+                (Some(from), Ok(ds)) => {
+                    crate::widgets::label(ui, tr("Animate the selected frame's layers to the frame:"), t.text_secondary);
+                    let frames: Vec<_> = ds.doc.top_frames(ds.page).into_iter().filter(|f| *f != from).collect();
+                    for to in &frames {
+                        if let Some(node) = ds.doc.node(*to)
+                            && crate::widgets::button(ui, &node.name, false, true).clicked()
+                        {
+                            action = Some(("motion.fromStates", json!({"from": from, "to": to})));
+                        }
+                    }
+                    if frames.is_empty() {
+                        crate::widgets::label(ui, tr("No other frames on this page"), t.text_secondary);
+                    }
+                }
+                _ => crate::widgets::label(ui, tr("Select the frame to animate from"), t.text_secondary),
+            },
         }
     });
     if let Some((id, params)) = action {
-        app.run(id, params);
+        let from_states = id == "motion.fromStates";
+        if let Some(out) = app.run(id, params)
+            && from_states
+        {
+            states_keyed(app, &out);
+        }
     } else if open {
         app.ui.menu_input = Some(input);
     }
