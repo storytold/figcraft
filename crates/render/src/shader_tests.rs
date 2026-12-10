@@ -227,3 +227,66 @@ fn hostile_values_draw_without_crashing() {
     let (d, r) = square(Shader { color: Color::TRANSPARENT, secondary: Color::TRANSPARENT, ..Shader::default() });
     assert_eq!(px(&render_at(&d, r, (0.0, 0.0)), 100, 100), [128, 128, 128, 255]);
 }
+
+/// The built-in patterns written as shader code.
+const BUILT_IN_AS_CODE: [(ShaderPattern, &str); 4] = [
+    (ShaderPattern::Waves, "0.5 + 0.5 * sin(tau * x)"),
+    (ShaderPattern::Rings, "0.5 + 0.5 * sin(tau * length(x, y))"),
+    (ShaderPattern::Swirl, "// Three arms.\n0.5 + 0.5 * sin(tau * (length(x, y) + 3 * atan2(y, x) / tau))"),
+    (
+        ShaderPattern::Plasma,
+        "let r = length(x, y);\n0.5 + 0.125 * (sin(tau * x) + sin(tau * y) + sin(tau * (x + y) * 0.7071067811865476) + sin(tau * r * 0.75))",
+    ),
+];
+
+fn code(source: &str) -> Shader {
+    Shader { source: source.into(), ..opaque(ShaderPattern::Code) }
+}
+
+#[test]
+fn the_built_in_patterns_written_as_code_draw_the_same() {
+    for (scale, angle) in [(32.0, 0.0), (17.5, 30.0)] {
+        for (pattern, source) in BUILT_IN_AS_CODE {
+            let (d, r) = square(Shader { scale, angle, ..opaque(pattern) });
+            let built_in = render_at(&d, r, (0.0, 0.0));
+            let (d, r) = square(Shader { scale, angle, ..code(source) });
+            let coded = render_at(&d, r, (0.0, 0.0));
+            assert!(built_in.data() == coded.data(), "{pattern:?} at {scale}, {angle}°");
+        }
+    }
+}
+
+#[test]
+fn code_that_cant_be_drawn_draws_nothing() {
+    let (mut d, r) = square(Shader::default());
+    d.get_mut(r).unwrap().effects.clear();
+    let plain = render_at(&d, r, (0.0, 0.0));
+    let past_budget = vec!["sin(x)"; 200].join(" + ");
+    for source in ["0.5 + * x", "wobble(x)", "", past_budget.as_str()] {
+        let s = code(source);
+        assert!(matches!(s.code(), Some(Err(_))), "{source:?}");
+        let (d, r) = square(s);
+        assert!(render_at(&d, r, (0.0, 0.0)).data() == plain.data(), "{source:?}");
+    }
+}
+
+#[test]
+fn parameters_time_and_pointer_change_the_value() {
+    let s = Shader { params: vec![figcraft_doc::ShaderParam { name: "k".into(), value: 0.25 }], ..code("fract(k * x + time)") };
+    let Some(Ok(p)) = s.code() else { panic!("{:?}", s.code()) };
+    let still = shader::Code::new(&p, 0.0, (0.0, 0.0)).value(1.0, 0.0);
+    let later = shader::Code::new(&p, 0.5, (0.0, 0.0)).value(1.0, 0.0);
+    assert!((still - 0.25).abs() < 1e-9 && (later - 0.75).abs() < 1e-9, "{still} {later}");
+    let Ok(p) = figcraft_doc::ShaderProgram::compile("pointer.x - x", &[]) else { panic!() };
+    let near = shader::Code::new(&p, 0.0, (0.75, 0.0)).value(0.25, 0.0);
+    assert!((near - 0.5).abs() < 1e-9, "{near}");
+}
+
+#[test]
+fn hostile_code_draws_without_crashing() {
+    for source in ["x / 0 + n", "ln(-1) + sqrt(-x)", "pow(1e300, 1e300)", "clamp(x, 1, 0) + smoothstep(1, 1, x)", "x % 0"] {
+        let s = Shader { params: vec![figcraft_doc::ShaderParam { name: "n".into(), value: f64::NAN }], ..code(source) };
+        let (d, r) = square(s);
+        assert_eq!(px(&render_at(&d, r, (0.0, 0.0)), 100, 100)[3], 255, "{source}");
+    }
+}

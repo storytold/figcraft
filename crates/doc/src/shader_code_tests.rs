@@ -1,0 +1,78 @@
+//! Shader code: what reads, what is refused and why.
+
+use crate::{MAX_SHADER_OPS, Shader, ShaderOp, ShaderParam, ShaderPattern, ShaderProgram};
+
+fn param(name: &str, value: f64) -> ShaderParam {
+    ShaderParam { name: name.into(), value }
+}
+
+fn error(source: &str) -> String {
+    ShaderProgram::compile(source, &[param("speed", 2.0)]).err().map(|e| e.message).unwrap_or_default()
+}
+
+#[test]
+fn lets_params_inputs_and_comments_read() {
+    let p = ShaderProgram::compile("// rings\nlet r = length(x, y);\n0.5 + 0.5 * sin(tau * (r - speed * time)) // drift\n", &[param("speed", 2.0)])
+        .unwrap();
+    assert_eq!(p.lets(), 1);
+    // The parameter's value is read in, and `pointer.x` is one name.
+    assert!(p.ops().contains(&ShaderOp::Const(2.0)));
+    assert!(ShaderProgram::compile("x - pointer.x + y % 2 - -pointer.y", &[]).is_ok());
+}
+
+#[test]
+fn syntax_errors_say_what_and_where() {
+    let e = ShaderProgram::compile("sin(x", &[]).unwrap_err();
+    assert!(e.message.contains(')'), "{e:?}");
+    assert_eq!(e.at, 5);
+    for (source, says) in [
+        ("", "Type"),
+        ("let a = x;", "value to draw"),
+        ("let a = x 1", "`;`"),
+        ("foo + 1", "`foo`"),
+        ("bar(x)", "function"),
+        ("sin(x, y)", "takes 1"),
+        ("sin", "brackets"),
+        ("x y", "operator"),
+        ("x)", "no ("),
+        ("let x = 1; x", "already"),
+        ("1 $ 2", "$"),
+    ] {
+        assert!(error(source).contains(says), "{source:?}: {:?}", error(source));
+    }
+}
+
+#[test]
+fn a_source_past_the_budget_is_refused_with_a_reason() {
+    let fits = vec!["x"; MAX_SHADER_OPS / 2].join(" + ");
+    assert!(ShaderProgram::compile(&fits, &[]).is_ok());
+    let past = vec!["x"; MAX_SHADER_OPS].join(" + ");
+    assert!(ShaderProgram::compile(&past, &[]).unwrap_err().message.contains("steps for every pixel"));
+    // Deep nesting is refused too, without overflowing the parser's own stack.
+    let deep = format!("{}x{}", "(1 + ".repeat(5_000), ")".repeat(5_000));
+    assert!(ShaderProgram::compile(&deep, &[]).is_err());
+}
+
+#[test]
+fn bad_parameter_names_are_refused() {
+    for ps in [vec![param("time", 1.0)], vec![param("a b", 1.0)], vec![param("k", 1.0), param("k", 2.0)]] {
+        assert!(ShaderProgram::compile("x", &ps).is_err(), "{ps:?}");
+    }
+}
+
+#[test]
+fn only_a_code_shader_has_code_and_old_files_read_unchanged() {
+    assert!(Shader::default().code().is_none());
+    let s = Shader { pattern: ShaderPattern::Code, source: "x +".into(), ..Shader::default() };
+    assert!(matches!(s.code(), Some(Err(_))));
+    // A built-in shader writes no source or parameters, and reads back the same.
+    let json = serde_json::to_string(&Shader::default()).unwrap();
+    assert!(!json.contains("source") && !json.contains("params"), "{json}");
+    let back: Shader = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+    assert_eq!(back, s);
+    // As an effect object written by hand (the form `effect.add` and `effect.set` take).
+    let e: crate::Effect =
+        serde_json::from_str(r#"{"type": "shader", "pattern": "code", "source": "fract(k * x)", "params": [{"name": "k", "value": 3}]}"#).unwrap();
+    let crate::EffectKind::Shader(s) = e.kind else { panic!("{e:?}") };
+    assert!(matches!(s.code(), Some(Ok(_))), "{s:?}");
+}
