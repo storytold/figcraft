@@ -30,6 +30,7 @@ pub(crate) use export::{fig_exported, file_saved};
 use menu_input::menu_input_dialog;
 pub use menu_input::{MenuInput, SIMPLIFY_DEFAULT, simplify_tolerance};
 pub mod branch_ui;
+pub mod check_designs;
 pub mod credits;
 pub mod import_report;
 pub mod missing_fonts;
@@ -253,6 +254,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     crate::import_report::show(app, ctx);
     crate::missing_fonts::show(app, ctx);
     crate::sampled_color::show(app, ctx);
+    crate::check_designs::show(app, ctx);
     let t = Tokens::get(ctx);
     if app.ui.about {
         let mut open = true;
