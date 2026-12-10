@@ -550,13 +550,25 @@ fn follow_frame(painter: &egui::Painter, canvas: Rect, name: &str, fill: Color32
     painter.galley(r.min + vec2(8.0, 3.0), galley, text_on(fill));
 }
 
+/// The radius of [`people_bar`]'s avatars, and the step from one to the next.
+const AVATAR_R: f32 = 12.0;
+const AVATAR_STEP: f32 = 20.0;
+
+/// How wide an `area` [`people_bar`] needs for you, `others` more people, the agent while it is
+/// at work and the people menu's chevron.
+pub fn people_width(app: &FigApp, ctx: &egui::Context, others: usize) -> f32 {
+    let avatars = others + usize::from(agent::shown(app, ctx).is_some());
+    // Yours 2 in, a step to each next one, the chevron (16 wide) 10 past the last; 2 to spare.
+    2.0 * AVATAR_R + 22.0 + AVATAR_STEP * avatars as f32
+}
+
 /// You and the others at the top of the right panel, within `area`: click someone to follow
 /// them (again to stop); right-click them to remove them from the session (when you host it or
 /// own the file); the chevron lists everyone.
 pub fn people_bar(app: &mut FigApp, ui: &mut Ui, area: Rect) {
     let t = Tokens::get(ui.ctx());
-    const R: f32 = 12.0;
-    const STEP: f32 = 20.0;
+    const R: f32 = AVATAR_R;
+    const STEP: f32 = AVATAR_STEP;
     let cy = area.center().y;
     let live = app.session.live();
     let me_name = match live.info.as_ref() {

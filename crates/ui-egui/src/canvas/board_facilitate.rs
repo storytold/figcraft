@@ -94,8 +94,8 @@ fn people_and_share(app: &mut FigApp, ui: &mut Ui) {
     /// Avatars shown before the rest fold into a count.
     const AVATARS: usize = 5;
     let others = app.session.live().peers.len().min(AVATARS);
-    // Room for your avatar, the others' (20 apart) and the people menu's chevron.
-    let (people, _) = ui.allocate_exact_size(vec2(46.0 + 20.0 * others as f32, CELL), egui::Sense::hover());
+    let w = crate::live::people_width(app, ui.ctx(), others);
+    let (people, _) = ui.allocate_exact_size(vec2(w, CELL), egui::Sense::hover());
     crate::live::people_bar(app, ui, people);
     let tip = crate::shortcuts::tip(tr("Design panel"), "view.design");
     if icons::button(ui, Icon::Panels, CELL, false, tip).clicked() {

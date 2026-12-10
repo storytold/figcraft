@@ -68,6 +68,19 @@ fn bar(u: &Ui) -> Option<Rect> {
     bar_shown(&u.ctx).then(|| u.ctx.memory(|m| m.area_rect(egui::Id::unique("board_bar")))).flatten()
 }
 
+/// The control in the pill at the board's top right whose name starts with `name` (the toolbar
+/// at the bottom has a Design panel button too). AccessKit must be on.
+fn top_pill_control(u: &mut Ui, name: &str) -> Rect {
+    let top = f64::from(u.app.canvas.rect.min.y + 60.0);
+    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    let (_, b) = nodes
+        .iter()
+        .filter_map(|(_, n)| Some((n.label()?, n.bounds()?)))
+        .find(|(label, b)| label.starts_with(name) && b.y1 < top)
+        .unwrap_or_else(|| panic!("no {name:?} in the top-right pill"));
+    Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32))
+}
+
 #[test]
 fn the_board_toolbar_picks_tools_with_their_colours_shapes_and_stamps() {
     let mut u = board();
@@ -242,6 +255,21 @@ fn a_board_you_only_view_offers_no_bar() {
     h.frames(2);
     assert!(h.app.session.active_read_only().is_some());
     assert!(!bar_shown(&h.ctx), "view only: nothing to edit");
+}
+
+/// With an agent at work and no one else in the session, the top-right pill makes room for the
+/// agent's avatar: the people menu's chevron ends before the Design panel's button.
+#[test]
+fn the_top_right_pill_makes_room_for_an_agent_at_work() {
+    let mut u = board();
+    u.app.session.execute_as(Some("Helper"), "board.sticky", &json!({"x": 0, "y": 0})).unwrap();
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let agent = top_pill_control(&mut u, "Helper (agent)");
+    let chevron = top_pill_control(&mut u, "People in this file");
+    let design = top_pill_control(&mut u, "Design panel");
+    assert!(agent.max.x <= chevron.min.x, "the agent's avatar, then the chevron ({agent:?}, {chevron:?})");
+    assert!(chevron.max.x <= design.min.x, "the chevron ends before the Design panel's button ({chevron:?}, {design:?})");
 }
 
 #[test]
