@@ -993,6 +993,14 @@ impl Effect {
         self.visible && !matches!(&self.kind, EffectKind::Shader(s) if matches!(s.code(), Some(Err(_))))
     }
 
+    /// Why a code shader's code can't be drawn, and where, for people (it is kept, and draws
+    /// nothing); `None` for every other effect.
+    pub fn code_problem(&self) -> Option<String> {
+        let EffectKind::Shader(s) = &self.kind else { return None };
+        let err = s.code()?.err()?;
+        Some(format!("Shader code, at character {}: {}. The shader draws nothing until it is fixed", err.at, err.message))
+    }
+
     /// Effect types in the order the Design panel lists them: (label, type name).
     pub const TYPES: [(&str, &str); 8] = [
         ("Drop shadow", "dropShadow"),

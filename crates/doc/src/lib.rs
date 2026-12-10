@@ -1288,6 +1288,12 @@ impl Document {
         issues
     }
 
+    /// The layers' code shaders whose code can't be drawn, each with its layer and why (the
+    /// first hundred): they are kept as written, and draw nothing.
+    pub fn shader_issues(&self) -> Vec<String> {
+        self.nodes.values().flat_map(|n| n.shader_problems()).take(100).collect()
+    }
+
     /// Every node reachable from a page through reciprocal parent/child links, each once (cycles
     /// and repeated children are walked once, so this is linear in the node count).
     fn reachable(&self) -> std::collections::BTreeSet<NodeId> {

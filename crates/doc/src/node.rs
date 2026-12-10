@@ -886,6 +886,11 @@ impl Node {
             && !self.effects.iter().any(crate::Effect::shows)
     }
 
+    /// Why each of the layer's code shaders that can't be drawn draws nothing, naming the layer.
+    pub fn shader_problems(&self) -> impl Iterator<Item = String> + '_ {
+        self.effects.iter().filter_map(|e| e.code_problem().map(|p| format!("{} “{}”: {p}", self.id, self.name)))
+    }
+
     /// A section whose contents are hidden: only its name and outline show; its children are
     /// skipped when rendering and hit testing.
     pub fn hides_contents(&self) -> bool {

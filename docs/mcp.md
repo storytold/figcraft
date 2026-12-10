@@ -2764,8 +2764,9 @@ through the outlines of its layers.
     take more than 256 steps a pixel or nest more than 32 values deep, when it is longer than
     4,000 characters, or when the shader has more than 32 `params`. A source with an error, or
     one refused, is kept but draws nothing (the layer looks and exports as without the effect);
-    `effect.add` and `effect.set` still succeed and say why in `warnings`, with the character
-    where it went wrong. The four built-in patterns written this
+    `effect.add`, `effect.set` and `node.set` with `effects` still succeed and say why in
+    `warnings`, with the character where it went wrong; opening a file that holds one says so too
+    (the layer and the reason, among the open's `repairs`), and keeps the code as written. The four built-in patterns written this
     way draw the same pixels, for example rings: `0.5 + 0.5 * sin(tau * length(x, y))`, and
     swirl: `0.5 + 0.5 * sin(tau * (length(x, y) + 3 * atan2(y, x) / tau))`.
 - **Exports:** PNG, PDF and SVG draw the same pixels as the canvas. PDF and SVG keep layers vector

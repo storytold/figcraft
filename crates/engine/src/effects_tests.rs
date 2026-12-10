@@ -171,6 +171,13 @@ fn shader_code_that_cant_be_drawn_is_kept_and_reported() {
         assert!(warning.contains(says), "{cmd}: {reply}");
     }
     assert_eq!(s.doc().unwrap().node(r).unwrap().effects.len(), 2);
+    // A whole effect list set at once says the same, per shader.
+    let shader = |source: &str| json!({"type": "shader", "pattern": "code", "source": source});
+    let reply = s.execute("node.set", &json!({"ids": [r], "props": {"effects": [shader("fract(x)"), shader("sin(x"), shader(&long)]}})).unwrap();
+    let warnings: Vec<&str> = reply["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str()).collect();
+    assert_eq!(warnings.len(), 2, "{reply}");
+    assert!(warnings[0].contains("character 5") && warnings[1].contains("steps for every pixel"), "{reply}");
+    assert!(s.execute("node.set", &json!({"ids": [r], "props": {"effects": [shader("fract(x)")]}})).unwrap().get("warnings").is_none());
 }
 
 #[test]
