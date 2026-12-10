@@ -778,6 +778,42 @@ fn an_answer_to_a_key_a_device_link_replaced_stands_for_nothing() {
     assert!(matches!(&again, Some((_, NetRequest::Team { key: k, .. })) if k.0 == key), "asked again with the new key: {again:?}");
 }
 
+/// A change waiting in the background is bound to the membership it started with: leaving, answered
+/// after a device link put another in its place, doesn't leave as the new member.
+#[test]
+fn a_waiting_leave_doesnt_leave_the_membership_a_device_link_put_in_its_place() {
+    let (mut s, script) = member_of(false);
+    script.lock().unwrap().background = true;
+    assert_eq!(s.start_background("team.leave", json!({"team": SERVER})).unwrap(), None);
+    let (job, asked) = script.lock().unwrap().out.pop().unwrap();
+    script.lock().unwrap().devices.insert(DEVICE_CODE.into(), "m2".into());
+    ex(&mut s, "team.join", json!({"link": device_link(SERVER, DEVICE_CODE)}));
+    let reply = Link(script.clone()).request(asked);
+    script.lock().unwrap().answers.push(Event::Net { job, reply: Box::new(reply) });
+    s.live_poll();
+    let (_, done) = s.take_background_done().expect("answered");
+    assert!(done.unwrap_err().to_string().contains("device link"));
+    assert!(script.lock().unwrap().out.is_empty(), "nothing asked as the new member");
+    assert_eq!(s.prefs.teams.iter().map(|t| t.member.as_str()).collect::<Vec<_>>(), ["m2"], "still in, as the new member");
+    assert!(script.lock().unwrap().members.iter().any(|(m, _)| m.id == "m2"), "and on the server");
+}
+
+/// A device link's membership ends the team's files open with the key it replaced: opening one
+/// again joins with the new key, never the old member's session.
+#[test]
+fn a_device_link_ends_the_files_open_with_the_key_it_replaced() {
+    let (mut s, script) = member_of(false);
+    let opened = ex(&mut s, "team.open", json!({"team": SERVER, "file": "f1"}));
+    let old = opened["session"].as_u64().unwrap();
+    script.lock().unwrap().devices.insert(DEVICE_CODE.into(), "m2".into());
+    ex(&mut s, "team.join", json!({"link": device_link(SERVER, DEVICE_CODE)}));
+    assert!(s.live.get(old).is_none(), "the old member's session ended");
+    let again = ex(&mut s, "team.open", json!({"team": SERVER, "file": "f1"}));
+    assert_eq!(again["alreadyOpen"], false, "{again}");
+    let key = s.prefs.teams[0].key.clone();
+    assert_eq!(script.lock().unwrap().joined.last(), Some(&member_link(SERVER, "f1", &key)), "joined as the new member");
+}
+
 /// A device link's membership starts fresh: what the server said to the one it replaced, and a
 /// file of that one closing on its removal, take nothing from it.
 #[test]
@@ -943,6 +979,8 @@ fn a_new_file_opens_at_once_and_goes_in_the_team_in_its_project_or_in_none() {
     // A project the team doesn't have, or a member who only views: nothing made, nothing left open.
     let (docs, sent) = (s.docs.len(), script.lock().unwrap().published.len());
     assert!(err(&mut s, "team.new", json!({"team": SERVER, "project": "gone"})).contains("team.projects"));
+    // Private team files are gone: asking for one is refused (an unknown parameter), not published.
+    assert!(err(&mut s, "team.new", json!({"team": SERVER, "private": true})).contains("`private`"));
     s.prefs.teams[0].access = Access::View;
     assert!(err(&mut s, "team.new", json!({"team": SERVER, "board": true})).contains("edit access"));
     assert_eq!((s.docs.len(), script.lock().unwrap().published.len()), (docs, sent));

@@ -17,6 +17,7 @@
 use serde_json::Value;
 
 use crate::live::{NetReply, NetRequest};
+use crate::online::same_server;
 use crate::{EngineError, Result, Session};
 
 /// A command waiting for a server.
@@ -120,6 +121,14 @@ impl Session {
             Ok(Some(v)) => self.background.done.push((command, Ok(v))),
             Err(e) => self.background.done.push((command, Err(e))),
         }
+    }
+
+    /// Running again for an answer: whether one of the answers so far was to a team request on
+    /// `server` under a key other than `key` (the membership there was replaced meanwhile).
+    pub(crate) fn answered_for_another_key(&self, server: &str, key: &str) -> bool {
+        self.background.run.as_ref().is_some_and(|r| {
+            r.answers.iter().any(|(sent, _)| matches!(sent, NetRequest::Team { server: s, key: k, .. } if same_server(s, server) && k.0 != key))
+        })
     }
 
     /// One request to a server, for a command: answered from an earlier answer when the command

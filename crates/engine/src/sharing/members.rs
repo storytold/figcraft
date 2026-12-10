@@ -494,6 +494,15 @@ impl Session {
             .ok_or_else(|| bad(cmd, "this computer isn't a member of a team on that server (`team.list` lists its teams)"))
     }
 
+    /// The team on `server`'s files open here stop syncing with the membership's key (it is gone or
+    /// replaced); their copies stay open.
+    fn end_team_files(&mut self, server: &str) {
+        let open: Vec<u64> = self.live.iter().filter(|l| l.member.as_ref().is_some_and(|m| same_server(&m.server, server))).map(|l| l.id).collect();
+        for id in open {
+            self.live.end(id);
+        }
+    }
+
     /// The teams changed: the app saves the preferences at once (a crash must not lose a key).
     fn teams_changed(&mut self) {
         self.prefs.teams.truncate(MAX_TEAMS);
@@ -508,7 +517,16 @@ impl Session {
     /// One request to team `t` on a member connection: its answer, or why the team couldn't be
     /// reached or refused it (the outer error: why it couldn't be sent from here). Who the member
     /// is there is taken over into the record.
+    /// A change waiting in the background is bound to the membership it started with: when a device
+    /// link has put another in its place meanwhile, it isn't made again as the new member.
     fn team_request(&mut self, t: &JoinedTeam, req: Admin) -> Result<std::result::Result<AdminReply, String>> {
+        let reads = matches!(req, Admin::Team | Admin::TeamProjects | Admin::Members | Admin::Invites);
+        if !reads && self.answered_for_another_key(&t.server, &t.key) {
+            return Err(EngineError::Other(format!(
+                "your membership of {} on this computer changed while this was on its way (a device link took its place), so it wasn't done for the new one",
+                t.team
+            )));
+        }
         let projects = about_projects(&req);
         let device = matches!(req, Admin::LinkDevice { .. });
         let archive = about_archive(&req);
@@ -652,7 +670,12 @@ fn join(s: &mut Session, p: &Value) -> Result<Value> {
     result["device"] = json!(device);
     result["notKept"] = json!(not_kept);
     match had {
-        Some(i) => s.prefs.teams[i] = record,
+        Some(i) => {
+            s.prefs.teams[i] = record;
+            // Its files open here were joined with the replaced key: they end, as leaving ends them,
+            // and open again as the new member.
+            s.end_team_files(&server);
+        }
         None => s.prefs.teams.push(record),
     }
     s.teams_changed();
@@ -1092,11 +1115,7 @@ fn leave(s: &mut Session, p: &Value) -> Result<Value> {
     let remains = s.forget_key(&t.kept);
     s.teams_changed();
     s.live.teams.retain(|k, _| !same_server(k, &t.server));
-    // The team's files open here stop syncing with its key; their copies stay open.
-    let open: Vec<u64> = s.live.iter().filter(|l| l.member.as_ref().is_some_and(|m| same_server(&m.server, &t.server))).map(|l| l.id).collect();
-    for id in open {
-        s.live.end(id);
-    }
+    s.end_team_files(&t.server);
     s.message = Some(match &remains {
         None => format!("You left {}", t.team),
         Some(why) => format!("You left {}, but its key couldn't be taken out of the keychain ({why})", t.team),
