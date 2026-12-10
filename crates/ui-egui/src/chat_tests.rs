@@ -273,13 +273,131 @@ fn a_mention_offers_components_before_other_layers_of_the_same_name() {
 #[test]
 fn the_design_system_goes_once_per_conversation_until_it_changes() {
     let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
-    assert!(crate::chat::design_system(&mut app).is_none(), "an empty file has none to tell");
+    assert!(crate::chat::design_system(&mut app, usize::MAX).is_none(), "an empty file has none to tell");
     node(&mut app.session, json!({"type": "component", "name": "Button", "x": 0, "y": 0, "width": 80, "height": 32})).expect("created");
-    let first = crate::chat::design_system(&mut app).expect("the components are told");
+    let first = crate::chat::design_system(&mut app, usize::MAX).expect("the components are told");
     assert!(first.contains("Button"));
-    assert!(crate::chat::design_system(&mut app).is_none(), "not again while it is the same");
+    assert!(crate::chat::design_system(&mut app, usize::MAX).is_none(), "not again while it is the same");
     node(&mut app.session, json!({"type": "component", "name": "Badge", "x": 0, "y": 60, "width": 40, "height": 20})).expect("created");
-    assert!(crate::chat::design_system(&mut app).is_some_and(|t| t.contains("Badge")), "again once it changed");
+    assert!(crate::chat::design_system(&mut app, usize::MAX).is_some_and(|t| t.contains("Badge")), "again once it changed");
+}
+
+#[test]
+fn a_request_carries_the_design_language_documents_and_again_once_one_changed() {
+    let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+    let d = node(&mut app.session, json!({"type": "document", "markdown": "# Voice\n\nShort sentences. No exclamation marks."})).expect("created");
+    let first = crate::chat::design_system(&mut app, usize::MAX).expect("a file with only a document still tells it");
+    assert!(first.contains("Short sentences. No exclamation marks."), "{first}");
+    assert!(!first.contains("Build with it"), "no design system to build with is claimed");
+    assert!(crate::chat::design_system(&mut app, usize::MAX).is_none(), "not again while it is the same");
+    app.session.execute("node.set", &json!({"id": d, "props": {"markdown": "# Voice\n\nWarm and plain."}})).expect("edited");
+    assert!(crate::chat::design_system(&mut app, usize::MAX).is_some_and(|t| t.contains("Warm and plain.")), "again once it changed");
+
+    // An edit of the same length in the middle a long document is shortened by is a change too.
+    let long = |word: &str| format!("# Rules\n\n{0}{word}{0}", "Keep it plain. ".repeat(2_000));
+    app.session.execute("node.set", &json!({"id": d, "props": {"markdown": long("alpha")}})).expect("edited");
+    assert!(crate::chat::design_system(&mut app, usize::MAX).is_some_and(|t| !t.contains("alpha")), "the middle is left out of the request");
+    app.session.execute("node.set", &json!({"id": d, "props": {"markdown": long("omega")}})).expect("edited");
+    assert!(crate::chat::design_system(&mut app, usize::MAX).is_some(), "again after an edit in the part left out");
+}
+
+/// A full design system and long documents, in a fresh conversation.
+fn populated() -> Option<crate::FigApp> {
+    let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+    app.session.execute("variable.createCollection", &json!({"name": "Theme"})).ok()?;
+    for i in 0..300 {
+        app.session.execute("style.create", &json!({"type": "paint", "name": format!("Brand colour {i:03}"), "value": "#3366ff"})).ok()?;
+        let v = json!({"collection": "Theme", "name": format!("colour/brand/{i:03}"), "type": "color", "value": "#3366ff"});
+        app.session.execute("variable.create", &v).ok()?;
+    }
+    for _ in 0..4 {
+        node(&mut app.session, json!({"type": "document", "markdown": "Use the Button component for every action. ".repeat(1_000)}))?;
+    }
+    Some(app)
+}
+
+#[test]
+fn the_documents_take_only_the_room_the_rest_of_a_request_leaves() {
+    let alone = crate::chat::request_context(&mut populated().expect("file"), &[], "Go", &[]).expect("told");
+    assert!(alone.contains("Use the Button component"), "documents go when there is room");
+    // A long request leaves the documents less room: the whole request still fits the smallest budget.
+    let words = "x".repeat(15_000);
+    let crowded = crate::chat::request_context(&mut populated().expect("file"), &[], &words, &[]).expect("told");
+    assert!(crowded.len() + 2 + words.len() <= figcraft_agent::session::MIN_REQUEST, "{} bytes", crowded.len() + 2 + words.len());
+    assert!(crowded.contains("Use the Button component") && crowded.len() < alone.len(), "the documents gave way, shortened");
+}
+
+#[test]
+fn a_request_with_an_image_still_fits_when_the_file_has_long_documents() {
+    let mut app = populated().expect("file");
+    let mut p = figcraft_agent::Provider::new("Stand-in", figcraft_agent::ApiKind::OpenAiCompletions, "http://127.0.0.1:9/v1");
+    p.model = "m".into();
+    p.api_key = "k".into();
+    p.vision = true;
+    // The smallest window: the request gets MIN_REQUEST.
+    p.context_window = 0;
+    app.chat.agents.providers.push(p.clone());
+    let image = figcraft_agent::neutral::Image { mime: "image/png".into(), data: "A".repeat(15_000) };
+    let words = "Rebuild this as editable layers";
+    let context = crate::chat::request_context(&mut app, &[], words, std::slice::from_ref(&image));
+    assert!(context.as_deref().is_some_and(|c| c.contains("Use the Button component")), "the documents still go, shortened");
+    // Nothing listens there: a request that fits fails on the connection, not on its size.
+    let (bridge, remote) = figcraft_agent::bridge::pair("Test", Arc::new(|| {}));
+    drop(bridge);
+    let mut agent = figcraft_agent::Agent::new(p, remote);
+    let r = agent.run_turn_with(words, context, vec![image], &|_| {}, &Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    assert!(!r.as_ref().is_err_and(|e| e.contains("too large")), "{r:?}");
+}
+
+#[test]
+fn an_agent_tab_request_carries_the_documents_in_its_provider_payload() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+    node(&mut app.session, json!({"type": "document", "markdown": "# Voice\n\nNo exclamation marks, ever."})).expect("created");
+    let context = crate::chat::request_context(&mut app, &[], "Make a sign-up screen", &[]);
+
+    // A stand-in OpenAI-compatible endpoint that hands over each request body and answers "Done."
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (bodies, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut length = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    length = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0; length];
+            let _ = reader.read_exact(&mut body);
+            let _ = bodies.send(String::from_utf8_lossy(&body).into_owned());
+            let sse = format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}]}));
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{sse}",
+                sse.len()
+            );
+            let _ = stream.flush();
+        }
+    });
+
+    let mut p = figcraft_agent::Provider::new("Stand-in", figcraft_agent::ApiKind::OpenAiCompletions, &format!("http://{addr}/v1"));
+    p.model = "m".into();
+    p.api_key = "k".into();
+    let (bridge, remote) = figcraft_agent::bridge::pair("Test", Arc::new(|| {}));
+    drop(bridge);
+    let mut agent = figcraft_agent::Agent::new(p, remote);
+    let _ = agent.run_turn("Make a sign-up screen", context, &|_| {}, &Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let body = received.recv_timeout(Duration::from_secs(10)).expect("a request reached the endpoint");
+    assert!(body.contains("No exclamation marks, ever.") && body.contains("Make a sign-up screen"), "{body}");
 }
 
 #[test]

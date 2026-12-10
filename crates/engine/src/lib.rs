@@ -26,6 +26,7 @@ pub mod guard;
 pub mod icons;
 pub mod keymap;
 pub mod measure;
+pub mod projects;
 pub mod proto_run;
 pub mod restore;
 mod selection;
@@ -180,6 +181,8 @@ pub struct Session {
     pub live: live::Lives,
     /// Commands the UI runs without waiting on a server ([`Session::start_background`]).
     pub background: background::Background,
+    /// The home screen's folders and favourites (`projects.*`); files opened or saved join it.
+    pub projects: projects::Projects,
     /// Session restore: the last run's session while it is on offer, online files on their way.
     pub restore: restore::State,
     /// Live agent events (comment changes), shared with the control channel's `events.poll`.
@@ -301,6 +304,8 @@ mod board_reshape_tests;
 mod board_route_around_tests;
 #[cfg(test)]
 mod board_shape_fit_tests;
+#[cfg(test)]
+mod board_stack_tests;
 #[cfg(test)]
 mod board_sticker_tests;
 #[cfg(test)]
@@ -699,6 +704,8 @@ mod plugin_team_libraries_tests;
 pub(crate) mod plugins_tests;
 #[cfg(test)]
 mod progressive_blur_tests;
+#[cfg(test)]
+mod projects_tests;
 #[cfg(test)]
 mod prop_order_tests;
 #[cfg(test)]

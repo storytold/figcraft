@@ -188,6 +188,47 @@ fn end_keyboard_box(app: &mut FigApp, ctx: &egui::Context) {
     }
 }
 
+/// Zoom (pinch, Cmd/Ctrl+scroll; a plain mouse wheel with Scroll wheel zoom) about the pointer at
+/// `pos`; other scrolls pan.
+fn zoom_or_scroll(app: &mut FigApp, pos: Pos2, zoom_delta: f32, scroll: egui::Vec2, shift: bool) {
+    if (zoom_delta - 1.0).abs() > 1e-4 {
+        let anchor = app.to_page(pos);
+        if let Ok(ds) = app.session.ds_mut() {
+            let z = ds.view.zoom * f64::from(zoom_delta);
+            ds.view.set_zoom_at(z, (anchor.x, anchor.y));
+            ds.revision += 1;
+        }
+    } else if scroll != egui::Vec2::ZERO
+        && let Ok(ds) = app.session.ds_mut()
+    {
+        ds.view.scroll(f64::from(scroll.x), f64::from(scroll.y), shift);
+        ds.revision += 1;
+    }
+}
+
+/// The canvas of an embed ([`crate::view_only`]): only looking around. The wheel, pinches and
+/// scrolls zoom and pan as on any canvas, and a drag with any button pans; nothing reaches the
+/// tools, so nothing is selected, edited or opens a menu.
+pub(super) fn navigate(app: &mut FigApp, ui: &Ui, resp: &egui::Response) {
+    let ctx = ui.ctx().clone();
+    let (mods, pan, zoom_delta, hover_pos) =
+        ctx.input(|i| (i.modifiers, i.multi_touch().map_or(egui::Vec2::ZERO, |m| m.translation_delta), i.zoom_delta(), i.pointer.hover_pos()));
+    let (wheel, zoom_delta) = wheel_zoom(app, &ctx, zoom_delta, mods.shift);
+    let down = ctx.input(|i| pan_button_down(i) || i.pointer.primary_down());
+    let Some(pos) = hover_pos.filter(|p| app.canvas.rect.contains(*p)) else {
+        if !down {
+            app.canvas.middle_pan = None;
+        }
+        return;
+    };
+    if resp.hovered() {
+        zoom_or_scroll(app, pos, zoom_delta, wheel + pan, mods.shift);
+    }
+    if (down && resp.hovered()) || app.canvas.middle_pan.is_some() {
+        pan_view(app, &ctx, pos, &mods, down);
+    }
+}
+
 /// One frame of a pan (the middle or a side button held, or Space + drag): the view follows the
 /// pointer from where the pan began, and the pan ends once no button that pans is held.
 fn pan_view(app: &mut FigApp, ctx: &egui::Context, pos: Pos2, mods: &egui::Modifiers, middle_down: bool) {
@@ -338,22 +379,8 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
         app.ui.key_box = None;
         app.ui.pick = None;
     }
-    // Zoom (pinch, Cmd/Ctrl+scroll; a plain mouse wheel with Scroll wheel zoom) about the pointer;
-    // other scrolls pan.
     if resp.hovered() {
-        if (zoom_delta - 1.0).abs() > 1e-4 {
-            let anchor = app.to_page(pos);
-            if let Ok(ds) = app.session.ds_mut() {
-                let z = ds.view.zoom * f64::from(zoom_delta);
-                ds.view.set_zoom_at(z, (anchor.x, anchor.y));
-                ds.revision += 1;
-            }
-        } else if scroll != egui::Vec2::ZERO
-            && let Ok(ds) = app.session.ds_mut()
-        {
-            ds.view.scroll(f64::from(scroll.x), f64::from(scroll.y), mods.shift);
-            ds.revision += 1;
-        }
+        zoom_or_scroll(app, pos, zoom_delta, scroll, mods.shift);
     }
     if zoom_tool(app, ui, resp, pos, mods, editing_text || typing_elsewhere) || crate::stamp_wheel::open(app) {
         return true;

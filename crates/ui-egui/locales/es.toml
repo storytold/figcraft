@@ -1278,6 +1278,7 @@ status = "draft — needs native review"
 "Save files automatically" = "Guardar archivos automáticamente"
 "Search templates" = "Buscar plantillas"
 "See all templates" = "Ver todas las plantillas"
+"See all {n} colors" = { one = "Ver {n} color", many = "Ver los {n} de colores", other = "Ver los {n} colores" }
 "Select layers and they space themselves as their content changes" = "Selecciona capas y se espaciarán solas cuando cambie su contenido"
 "SHA-256: {sha}…" = "SHA-256: {sha}…"
 "Same as layer" = "Igual que la capa"
@@ -2548,6 +2549,13 @@ status = "draft — needs native review"
 "The drawing can't be read. Clear it and draw again." = "No se puede leer el dibujo. Bórralo y vuelve a dibujar."
 "Getting the icons ready to compare with your drawing…" = "Preparando los iconos para compararlos con tu dibujo…"
 "None of these icons could be compared with a drawing. Search them by name instead." = "Ninguno de estos iconos se pudo comparar con un dibujo. Búscalos por nombre."
+"Folder deleted; its {n} files are kept" = { one = "Carpeta eliminada; se conserva su {n} archivo", many = "Carpeta eliminada; se conservan sus {n} de archivos", other = "Carpeta eliminada; se conservan sus {n} archivos" }
+"Its {n} files stay in All projects, in no folder." = { one = "Su {n} archivo queda en Todos los proyectos, sin carpeta.", many = "Sus {n} de archivos quedan en Todos los proyectos, sin carpeta.", other = "Sus {n} archivos quedan en Todos los proyectos, sin carpeta." }
+"Remove {n} files from your projects?" = { one = "¿Quitar {n} archivo de tus proyectos?", many = "¿Quitar {n} de archivos de tus proyectos?", other = "¿Quitar {n} archivos de tus proyectos?" }
+"Your folders had {n} broken references: they were repaired (the original file is kept at {path})" = { one = "Tus carpetas tenían {n} referencia rota: se reparó (el archivo original se conserva en {path})", many = "Tus carpetas tenían {n} de referencias rotas: se repararon (el archivo original se conserva en {path})", other = "Tus carpetas tenían {n} referencias rotas: se repararon (el archivo original se conserva en {path})" }
+"Your folders had {n} broken references: they were repaired, but the original file couldn't be kept aside, so changes won't be saved: {error}" = { one = "Tus carpetas tenían {n} referencia rota: se reparó, pero no se pudo apartar el archivo original, así que los cambios no se guardarán: {error}", many = "Tus carpetas tenían {n} de referencias rotas: se repararon, pero no se pudo apartar el archivo original, así que los cambios no se guardarán: {error}", other = "Tus carpetas tenían {n} referencias rotas: se repararon, pero no se pudo apartar el archivo original, así que los cambios no se guardarán: {error}" }
+"{n} files go in it" = { one = "{n} archivo irá en ella", many = "{n} de archivos irán en ella", other = "{n} archivos irán en ella" }
+"{n} folders" = { one = "{n} carpeta", many = "{n} de carpetas", other = "{n} carpetas" }
 
 [commands]
 "file.refresh" = "Volver a cargar los archivos guardados"

@@ -1,7 +1,7 @@
 //! Embeds the optional craft-fonts build input (`CRAFT_FONTS_DIR`): both `fonts/manifest.txt` and the
 //! opt-in Latin presentation fonts in `fonts/latin-manifest.txt` (Inter, Roboto, …). Unset or missing,
-//! `CRAFT_FONTS` is empty and native apps use system fonts. Required web releases enforce Inter
-//! Regular/SemiBold, Noto Sans Georgian Regular and Noto Sans Arabic Regular after filtering.
+//! `CRAFT_FONTS` is empty and native apps use system fonts. Required web releases enforce
+//! `REQUIRED_WEB_FACES` after filtering.
 //! Recipe: craft-fonts `docs/integration.md`.
 //! Noto Sans CJK only with `FIGCRAFT_EMBED_CJK` set (the web build's only way to show CJK UI text).
 //! Noto Sans Arabic is included by default so Persian and Arabic remain readable without local fonts
@@ -77,6 +77,17 @@ fn not_embedded<'a>(web_fonts: &'a [String], faces: &[(String, String)]) -> Vec<
     web_fonts.iter().map(String::as_str).filter(|w| !faces.iter().any(|(family, _)| family == w)).collect()
 }
 
+/// The faces a required web release must embed: the interface font (Figtree) and its Inter
+/// fallback first, from the Latin catalog, then the Georgian UI and Arabic text fallbacks.
+const REQUIRED_WEB_FACES: [(&str, &str); 6] = [
+    ("Figtree", "Regular"),
+    ("Figtree", "SemiBold"),
+    ("Inter", "Regular"),
+    ("Inter", "SemiBold"),
+    ("Noto Sans Georgian", "Regular"),
+    ("Noto Sans Arabic", "Regular"),
+];
+
 /// Collect the effective catalog and enforce the required web release faces after filtering.
 /// `embed_scripts`: script tags whose faces a web build keeps as well. Families named in `web_fonts`
 /// that nothing embedded get a warning (most likely misspelt).
@@ -120,7 +131,7 @@ fn input_fonts(
         println!("cargo::warning=FIGCRAFT_WEB_FONTS: {family:?} isn't embedded: {why}");
     }
     if required && wasm {
-        for (family, style) in [("Inter", "Regular"), ("Inter", "SemiBold"), ("Noto Sans Georgian", "Regular"), ("Noto Sans Arabic", "Regular")] {
+        for (family, style) in REQUIRED_WEB_FACES {
             if !faces.iter().any(|(f, s)| f == family && s == style) {
                 return Err(format!("required web font missing: {family} {style}; CRAFT_FONTS_DIR must include both Latin and core release faces"));
             }
@@ -180,15 +191,15 @@ fn craft_fonts(
         if cjk && !embed_cjk {
             continue;
         }
-        // Web builds have a size budget: Inter, Noto Sans Georgian (small, for the Georgian UI),
-        // Noto Sans Arabic (Persian/Arabic would otherwise show boxes without local fonts, #1902),
-        // only the SemiBold wordmark, optionally Noto Sans CJK (every CJK script, for CJK
-        // UI text), the faces of the scripts `FIGCRAFT_EMBED_SCRIPTS` names, and the
+        // Web builds have a size budget: Figtree (the UI font), Inter, Noto Sans Georgian (small, for
+        // the Georgian UI), Noto Sans Arabic (Persian/Arabic would otherwise show boxes without local
+        // fonts, #1902), only the SemiBold wordmark, optionally Noto Sans CJK (every CJK script,
+        // for CJK UI text), the faces of the scripts `FIGCRAFT_EMBED_SCRIPTS` names, and the
         // families a distribution names in `FIGCRAFT_WEB_FONTS` (a Thai face for Thai text, say).
         let wordmark = *family == "Archivo" && *style == "SemiBold";
         let asked = scripts.split(',').map(str::trim).any(|s| embed_scripts.iter().any(|e| e.eq_ignore_ascii_case(s)));
         let added = web_fonts.iter().any(|f| f == family);
-        if wasm && !matches!(*family, "Inter" | "Noto Sans Georgian" | "Noto Sans Arabic") && !wordmark && !cjk && !asked && !added {
+        if wasm && !matches!(*family, "Figtree" | "Inter" | "Noto Sans Georgian" | "Noto Sans Arabic") && !wordmark && !cjk && !asked && !added {
             continue;
         }
         let path = dir.join(file).canonicalize().map_err(|e| format!("{file}: {e}"))?;
@@ -307,17 +318,17 @@ mod tests {
         assert!(!native.entries.contains("PackedFont"));
     }
 
-    /// Asserts the native Latin catalog keeps its 43 permitted presentation faces, the web
-    /// catalog keeps only the four Inter faces, Adobe-authored families are absent, and
-    /// permitted native faces remain.
+    /// Asserts the native Latin catalog keeps its 49 permitted presentation faces, the web
+    /// catalog keeps only the five Figtree and four Inter faces, Adobe-authored families are absent,
+    /// and permitted native faces remain.
     #[test]
     fn restored_latin_catalog_preserves_permitted_native_faces_and_web_budget() {
         let f = Fixture::new();
         std::fs::write(f.0.join("fonts/latin-manifest.txt"), include_str!("tests/fixtures/latin-families.txt")).unwrap();
         let native = craft_fonts(&f.0, "fonts/latin-manifest.txt", false, false, &[], &[], None).unwrap();
-        assert_eq!(native.faces.len(), 43, "all prior permitted presentation faces remain available");
+        assert_eq!(native.faces.len(), 49, "all prior permitted presentation faces remain available");
         let web = craft_fonts(&f.0, "fonts/latin-manifest.txt", true, false, &[], &[], None).unwrap();
-        assert_eq!(web.faces.len(), 4, "the web catalog keeps only the four Inter faces");
+        assert_eq!(web.faces.len(), 9, "the web catalog keeps only the five Figtree and four Inter faces");
         for catalog in [&native, &web] {
             assert!(!catalog.entries.contains("Source Sans 3"));
             assert!(!catalog.entries.contains("Source Serif 4"));
@@ -327,23 +338,28 @@ mod tests {
         assert!(input_fonts(Some(&f.0), true, true, false, &[], &[], None).is_ok());
     }
 
-    /// Asserts required web input rejects a catalog missing Inter Regular or Inter SemiBold.
+    /// Asserts required web input rejects a catalog missing any required Figtree or Inter face.
     #[test]
     fn required_web_rejects_core_only_and_partial_latin_catalogs() {
         let f = Fixture::new();
-        assert!(input_fonts(Some(&f.0), true, true, false, &[], &[], None).unwrap_err().contains("Inter Regular"));
-        f.manifest("latin-manifest.txt", &[("Inter", "Regular"), ("Unrelated", "SemiBold")]);
-        assert!(input_fonts(Some(&f.0), true, true, false, &[], &[], None).unwrap_err().contains("Inter SemiBold"));
+        assert!(input_fonts(Some(&f.0), true, true, false, &[], &[], None).unwrap_err().contains("Figtree Regular"));
+        let latin = &REQUIRED_WEB_FACES[..4];
+        for (i, &(family, style)) in latin.iter().enumerate() {
+            // The faces before this one, and an unrelated face in its style.
+            f.manifest("latin-manifest.txt", &[&latin[..i], &[("Unrelated", style)]].concat());
+            assert!(input_fonts(Some(&f.0), true, true, false, &[], &[], None).unwrap_err().contains(&format!("{family} {style}")));
+        }
     }
 
-    /// Asserts required web input embeds the Inter, Georgian and Arabic catalogs (four entries) and
-    /// rejects a manifest without Noto Sans Georgian Regular.
+    /// Asserts required web input embeds the Figtree, Inter, Georgian and Arabic catalogs (six
+    /// entries) and rejects a manifest without Noto Sans Georgian Regular.
     #[test]
     fn required_web_embeds_both_catalogs_and_requires_georgian() {
         let f = Fixture::new();
-        f.manifest("latin-manifest.txt", &[("Inter", "Regular"), ("Inter", "SemiBold")]);
+        f.manifest("latin-manifest.txt", &REQUIRED_WEB_FACES[..4]);
         let entries = input_fonts(Some(&f.0), true, true, false, &[], &[], None).unwrap();
-        assert_eq!(entries.matches("CraftFont {").count(), 4);
+        assert_eq!(entries.matches("CraftFont {").count(), REQUIRED_WEB_FACES.len());
+        assert!(entries.contains("family: \"Figtree\""));
         assert!(entries.contains("family: \"Inter\""));
         assert!(entries.contains("family: \"Noto Sans Georgian\""));
         assert!(entries.contains("family: \"Noto Sans Arabic\""));
@@ -367,7 +383,7 @@ mod tests {
     #[test]
     fn required_web_rejects_missing_asset_even_with_all_face_rows() {
         let f = Fixture::new();
-        f.manifest("latin-manifest.txt", &[("Inter", "Regular"), ("Inter", "SemiBold")]);
+        f.manifest("latin-manifest.txt", &REQUIRED_WEB_FACES[..4]);
         std::fs::remove_file(f.0.join("fonts/face.ttf")).unwrap();
         assert!(input_fonts(Some(&f.0), true, true, false, &[], &[], None).unwrap_err().contains("fonts/face.ttf"));
     }
@@ -387,7 +403,7 @@ mod tests {
     #[test]
     fn required_web_rejects_missing_arabic_regular() {
         let f = Fixture::new();
-        f.manifest("latin-manifest.txt", &[("Inter", "Regular"), ("Inter", "SemiBold")]);
+        f.manifest("latin-manifest.txt", &REQUIRED_WEB_FACES[..4]);
         for arabic in [None, Some("Bold")] {
             let mut faces = vec![("Noto Sans Georgian", "Regular")];
             if let Some(style) = arabic {

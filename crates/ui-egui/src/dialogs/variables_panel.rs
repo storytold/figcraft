@@ -103,6 +103,8 @@ pub struct Editor {
     bulk_edit: Vec<String>,
     /// That editor's tab: 0 Details, 1 Scope.
     bulk_tab: usize,
+    /// The selected row is scrolled to when next drawn (a document's link opened it).
+    reveal: bool,
 }
 
 /// A click on row `id`: plain selects only it, Shift extends from the anchor to it through the
@@ -215,6 +217,11 @@ impl Editor {
     /// An editor showing `collection` (id or name; the first one when None or unknown).
     pub fn on(collection: Option<String>) -> Self {
         Editor { collection, ..Default::default() }
+    }
+
+    /// An editor showing this file's variable `id` of `collection`, selected and scrolled to.
+    pub fn at_variable(collection: String, id: String) -> Self {
+        Editor { collection: Some(collection), anchor: Some(id.clone()), selected: vec![id], reveal: true, ..Default::default() }
     }
 
     /// An editor showing a collection of enabled library `library` (id or name).
@@ -1474,6 +1481,9 @@ fn var_row(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, v: &Va
     let sense = if can_drag(view, st) { Sense::click_and_drag() } else { Sense::click() };
     let (r, resp) = ui.allocate_exact_size(vec2(width, ROW_H), sense);
     let selected = editable && st.selected.contains(&v.id);
+    if selected && std::mem::take(&mut st.reveal) {
+        ui.scroll_to_rect(r, Some(egui::Align::Center));
+    }
     if selected {
         ui.painter().rect_filled(r, CornerRadius::ZERO, t.selected_row);
     } else if resp.hovered() || (editable && st.details.as_deref() == Some(v.id.as_str())) {
