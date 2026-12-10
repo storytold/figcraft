@@ -174,7 +174,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "edit.findReplace",
             "Find and replace",
-            "{find, replace? (text layers), layerNames? (bool), select? (default true)}",
+            "{find, replace? (text layers), layerNames? (bool), picked? ([result ids]: replace in these results only), select? (default true)} → {matches, results: [{id, name, page, pageName, field: text|name, text}]}",
             true,
             find_replace
         ),
