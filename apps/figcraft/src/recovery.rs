@@ -4,7 +4,11 @@
 //! in the config folder, in the background, at most every [`INTERVAL`] seconds, and the copy goes
 //! once the document is saved or closed. The app holds a lock on its folder. At startup, the folders
 //! whose lock is free belong to runs that ended without closing: their copies open again as
-//! unsaved documents (`file.recover`). Each such copy **stays until this run has its own copy of
+//! unsaved documents (`file.recover`), each of the file it was a copy of: a note beside the copy
+//! (`<uid>.file`) holds the file's path, so saving writes back there and the restored tab of
+//! that file is the recovered document, not a second tab beside it (#3470). A file written after
+//! its copy was (saved by another run) isn't given to the copy, which then opens with no path, so
+//! saving can't replace that. Each such copy **stays until this run has its own copy of
 //! the document** (or it is saved or closed): until then it is the only copy on disk, and a run
 //! that can't keep copies of its own leaves it for the next start. Then it goes, and its folder
 //! with its last copy. Closing the app normally removes its own.
@@ -210,7 +214,6 @@ impl Copy {
 struct Cleanup {
     flight: Option<JoinHandle<bool>>,
     path: PathBuf,
-    note: PathBuf,
     uid: u64,
     images: Arc<Images>,
 }
@@ -220,8 +223,7 @@ impl Drop for Cleanup {
         if let Some(h) = self.flight.take() {
             let _ = h.join();
         }
-        let removed = settle(std::fs::remove_file(&self.path), &self.path);
-        settle(std::fs::remove_file(&self.note), &self.note);
+        let removed = remove_copy(&self.path);
         // A copy that stays on disk keeps its images, which it needs to be recovered.
         if removed {
             self.images.release(self.uid);
@@ -341,14 +343,14 @@ impl Recovery {
     /// Drop document `uid`'s copy: a write in flight is cancelled, and the copy is removed once it
     /// ended (on a helper thread unless `wait`), so the write can't bring it back; then the images
     /// only it used.
-    fn cancel_in_flight(&mut self, uid: u64, mut w: Copy, path: PathBuf, note: PathBuf, wait: bool) {
+    fn cancel_in_flight(&mut self, uid: u64, mut w: Copy, path: PathBuf, wait: bool) {
         let stale = &mut self.stale;
         let flight = w.flight.take();
         let finished = flight.as_ref().is_none_or(|f| f.2.is_finished());
         if let Some((_, cancel, _)) = &flight {
             cancel.store(true, Ordering::Release);
         }
-        let cleanup = Cleanup { flight: flight.map(|(_, _, h)| h), path, note, uid, images: Arc::clone(&self.images) };
+        let cleanup = Cleanup { flight: flight.map(|(_, _, h)| h), path, uid, images: Arc::clone(&self.images) };
         if wait || finished {
             drop(cleanup);
         // A helper that can't start drops the cleanup, which then runs here.
@@ -361,10 +363,9 @@ impl Recovery {
     pub fn write(&mut self, s: &Session, wait: bool) {
         for d in &s.docs {
             let path = self.dir.join(format!("{}.figcraft", d.uid));
-            let note = path.with_extension(ONLINE);
             if !needs_copy(s, d) {
                 if let Some(w) = self.written.remove(&d.uid) {
-                    self.cancel_in_flight(d.uid, w, path, note, wait);
+                    self.cancel_in_flight(d.uid, w, path, wait);
                 }
                 continue;
             }
@@ -395,31 +396,34 @@ impl Recovery {
             // server's changes than its copy holds.
             let online =
                 s.online_of(d.uid).map(|(server, file, at)| format!("{server}\n{file}\n{} {} {} {}", at.session, at.client_id, at.seq, at.secret));
+            // The file it is of, so the next start saves it back there (#3470).
+            let file = d.path.clone();
             let cancel = Arc::new(AtomicBool::new(false));
             let cancel_bg = Arc::clone(&cancel);
             let (images, uid) = (Arc::clone(&self.images), d.uid);
             let job = move || {
                 if cancel_bg.load(Ordering::Acquire) {
-                    settle(std::fs::remove_file(&path), &path);
-                    settle(std::fs::remove_file(&note), &note);
+                    remove_copy(&path);
                     return false;
                 }
                 if !write_atomic(&path, uid, &doc, &versions, &branches, &images) {
                     return false;
                 }
                 if cancel_bg.load(Ordering::Acquire) {
-                    settle(std::fs::remove_file(&path), &path);
-                    settle(std::fs::remove_file(&note), &note);
+                    remove_copy(&path);
                     return false;
                 }
-                let _ = match online {
-                    // The note holds the secret the client resumes with: owner-only, as the copy.
-                    Some(text) => write_private(&note, text.as_bytes()),
-                    None => std::fs::remove_file(&note),
-                };
+                // The notes hold the secret the client resumes with and the file's place:
+                // owner-only, as the copy.
+                for (ext, text) in [(FILE, file.as_deref()), (ONLINE, online.as_deref())] {
+                    let note = path.with_extension(ext);
+                    let _ = match text {
+                        Some(text) => write_private(&note, text.as_bytes()),
+                        None => std::fs::remove_file(&note),
+                    };
+                }
                 if cancel_bg.load(Ordering::Acquire) {
-                    settle(std::fs::remove_file(&path), &path);
-                    settle(std::fs::remove_file(&note), &note);
+                    remove_copy(&path);
                     return false;
                 }
                 true
@@ -445,8 +449,7 @@ impl Recovery {
         for uid in closed {
             if let Some(w) = self.written.remove(&uid) {
                 let path = self.dir.join(format!("{uid}.figcraft"));
-                let note = self.dir.join(format!("{uid}.{ONLINE}"));
-                self.cancel_in_flight(uid, w, path, note, wait);
+                self.cancel_in_flight(uid, w, path, wait);
             }
         }
     }
@@ -540,9 +543,7 @@ fn remove_unused_images(dir: &Path) {
 /// Remove a kept copy and its note, and its folder with its last copy (while another is kept
 /// there, its lock is held).
 fn remove_kept(w: Waiting) {
-    settle(std::fs::remove_file(&w.copy), &w.copy);
-    let note = w.copy.with_extension(ONLINE);
-    settle(std::fs::remove_file(&note), &note);
+    remove_copy(&w.copy);
     let last = w._lock.as_ref().is_some_and(|l| Arc::strong_count(l) == 1);
     let dir = w.copy.parent().map(Path::to_path_buf).filter(|_| last);
     drop(w);
@@ -556,6 +557,19 @@ fn remove_kept(w: Waiting) {
 
 /// The extension of the note beside the copy of a document that is one of your online files.
 const ONLINE: &str = "online";
+
+/// The extension of the note beside the copy of a document that has a file: the file's path.
+const FILE: &str = "file";
+
+/// Remove the copy at `copy` and its notes; whether the copy is gone.
+fn remove_copy(copy: &Path) -> bool {
+    let removed = settle(std::fs::remove_file(copy), copy);
+    for ext in [ONLINE, FILE] {
+        let note = copy.with_extension(ext);
+        settle(std::fs::remove_file(&note), &note);
+    }
+    removed
+}
 
 /// How long the startup waits, once, for folder locks that may free themselves (#334).
 #[cfg(unix)]
@@ -591,6 +605,17 @@ fn rejoin_online(file: &Path, s: &mut Session) -> Option<u64> {
     let params =
         json!({"path": file.to_string_lossy(), "server": server, "file": id, "session": session, "client": client, "seq": seq, "secret": secret});
     s.execute("collab.recoverFile", &params).ok()?.get("session")?.as_u64()
+}
+
+/// The file the copy at `copy` is of, from its note: `None` without one, or when the file was
+/// written after the copy (saved by another run, say), so saving the copy can't replace that.
+fn file_of(copy: &Path) -> Option<String> {
+    let note = copy.with_extension(FILE);
+    let file = std::fs::read_to_string(&note).ok()?;
+    // The note's time, not the copy's: putting the images back rewrites the copy.
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let newer = modified(Path::new(&file)).zip(modified(&note)).is_some_and(|(file, note)| file > note);
+    (!file.is_empty() && !newer).then_some(file)
 }
 
 /// Write document `uid`'s `doc` with its version history and branches to `path` through a
@@ -760,10 +785,11 @@ pub fn recover_all(root: &Path, s: &mut Session) -> Recovered {
             out.waiting.push(Waiting { until: Until::Session(session), copy: file.to_path_buf(), _lock: Some(lock.clone()) });
             return;
         }
-        let before: Vec<u64> = s.docs.iter().map(|d| d.uid).collect();
-        if s.execute("file.recover", &json!({"path": file.to_string_lossy()})).is_ok() {
+        let params = json!({"path": file.to_string_lossy(), "file": file_of(file)});
+        if let Ok(r) = s.execute("file.recover", &params) {
             out.copies += 1;
-            if let Some(uid) = s.docs.iter().map(|d| d.uid).find(|u| !before.contains(u)) {
+            // Its tab: a new one, or the file's own when it was open already.
+            if let Some(uid) = r.get("index").and_then(serde_json::Value::as_u64).and_then(|i| s.docs.get(i as usize)).map(|d| d.uid) {
                 out.waiting.push(Waiting { until: Until::Copied(uid), copy: file.to_path_buf(), _lock: lock.cloned() });
             }
         }
@@ -816,7 +842,7 @@ pub fn recover_all(root: &Path, s: &mut Session) -> Recovered {
             }
         }
         // The notes go with their copies (one whose copy stays, stays with it).
-        for f in files.iter().filter(|f| f.extension().is_some_and(|e| e == ONLINE) && !f.with_extension("figcraft").exists()) {
+        for f in files.iter().filter(|f| f.extension().is_some_and(|e| e == ONLINE || e == FILE) && !f.with_extension("figcraft").exists()) {
             settle(std::fs::remove_file(f), f);
         }
         // Empty now unless a copy couldn't be read, or is kept (its lock held).

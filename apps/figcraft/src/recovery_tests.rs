@@ -74,6 +74,40 @@ fn crashed(s: &Session, root: &std::path::Path) -> std::path::PathBuf {
     left
 }
 
+/// A copy of a saved file comes back as that file (#3470): a tab already showing it as saved takes
+/// the copy in its place, so the file is one tab that saves to it; once another run wrote the file
+/// after the copy, the copy opens beside it with no path, so saving can't replace that.
+#[test]
+fn a_copy_comes_back_as_its_file_unless_the_file_was_written_after_it() {
+    let root = root("file");
+    let files = self::root("file-saved");
+    std::fs::create_dir_all(&files).unwrap();
+    let path = files.join("A.figcraft").to_string_lossy().into_owned();
+    let mut s = Session::new();
+    s.execute("file.saveAs", &json!({"path": path})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    crashed(&s, &root);
+    // Opened from the command line before the copies are looked at.
+    let mut next = Session::empty();
+    next.execute("file.open", &json!({"path": path})).unwrap();
+    let uid = next.docs[0].uid;
+    assert_eq!(recover(&root, &mut next), 1);
+    assert_eq!(next.docs.len(), 1, "one tab of A");
+    let ds = &next.docs[0];
+    assert!(ds.uid == uid && ds.is_dirty() && ds.path.as_deref() == Some(path.as_str()));
+    // Saved by that run, then written by another after its copy.
+    next.execute("shape.rectangle", &json!({"x": 20, "y": 0, "width": 10, "height": 10})).unwrap();
+    let _ = std::fs::remove_dir_all(root.join("crashed"));
+    crashed(&next, &root);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    std::fs::write(&path, std::fs::read(&path).unwrap()).unwrap();
+    let mut later = Session::empty();
+    assert_eq!(recover(&root, &mut later), 1);
+    assert!(later.docs[0].is_dirty() && later.docs[0].path.is_none());
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&files);
+}
+
 fn copies_in(d: &std::path::Path) -> usize {
     std::fs::read_dir(d).map_or(0, |d| d.flatten().filter(|f| f.path().extension().is_some_and(|e| e == "figcraft")).count())
 }
