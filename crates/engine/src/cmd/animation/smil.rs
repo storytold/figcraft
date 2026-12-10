@@ -106,7 +106,9 @@ pub fn animated_svg(doc: &Document, page: NodeId, ids: &[NodeId], setting: &Expo
     let start = motion::evaluate_measured(doc, page, 0.0, &LaidOutText);
     let svg = export_text(&start, ids, setting)?;
     let mut warnings = Vec::new();
-    let exported: HashSet<NodeId> = ids.iter().flat_map(|i| doc.subtree(*i)).collect();
+    // The layers the export draws: with `contentsOnly` off the whole page, a slice its container.
+    let drawn = super::super::file::drawn_layers(&start, ids, setting);
+    let exported: HashSet<NodeId> = drawn.iter().flat_map(|i| doc.subtree(*i)).collect();
     let layers: Vec<NodeId> = motion::animated_nodes(doc, page).into_iter().filter(|i| exported.contains(i)).collect();
     if layers.is_empty() {
         return Ok(AnimatedSvg { svg, animated: 0, warnings });
@@ -156,11 +158,16 @@ pub fn animated_svg(doc: &Document, page: NodeId, ids: &[NodeId], setting: &Expo
     let mut inserts: BTreeMap<usize, String> = BTreeMap::new();
     let mut animated = 0;
     for id in &layers {
-        let (Some(n), Some(&g)) = (played.node(*id), tree.layers.get(id)) else { continue };
+        let Some(n) = played.node(*id) else { continue };
+        let Some(&g) = tree.layers.get(id) else {
+            warnings.extend(
+                drawn_inside(&start, &tree, *id).map(|image| format!("{}: it is drawn inside {image}'s image, so its animation is left out", n.name)),
+            );
+            continue;
+        };
         let before = inserts.values().map(String::len).sum::<usize>();
         let name = n.name.clone();
-        let kids = &tree.kids[g];
-        let embedded = kids.iter().any(|k| tree.els[*k].name == "image");
+        let embedded = !tree.images(g).is_empty();
         if embedded {
             warnings.push(format!("{name}: its effects are an image of the start, so only its position, scale, rotation and opacity animate"));
         }
@@ -180,7 +187,7 @@ pub fn animated_svg(doc: &Document, page: NodeId, ids: &[NodeId], setting: &Expo
             let pivot = outer * first.transform * Point::new(first.width / 2.0, first.height / 2.0);
             let found = transform_targets(&tree, g);
             // The frame's clip moves along when the group carrying it (or holding what it clips) takes the move.
-            let clip_moves = found.is_none() || (tree.els[g].attr("clip-path").is_none() && clipped_above(doc, *id, ids));
+            let clip_moves = found.is_none() || (tree.els[g].attr("clip-path").is_none() && clipped_above(doc, *id, &drawn));
             let targets = found.unwrap_or_else(|| vec![(g, Affine::IDENTITY)]);
             let mut moved = false;
             let start_inv = first.transform.inverse();
@@ -211,7 +218,7 @@ pub fn animated_svg(doc: &Document, page: NodeId, ids: &[NodeId], setting: &Expo
                 warnings.push(format!("{name}: the clip of the frame around it moves with it"));
             }
             // The file is the size of the start: an exported layer that moves can leave it.
-            if moved && ids.contains(id) {
+            if moved && drawn.contains(id) {
                 warnings.push(format!(
                     "{name}: the file is its size at the start, so where it moves it can leave the picture; export the frame around it"
                 ));
@@ -223,11 +230,14 @@ pub fn animated_svg(doc: &Document, page: NodeId, ids: &[NodeId], setting: &Expo
         let fade_clips = clips(&[ClipKind::Opacity]);
         if !fades.is_empty() || fade_clips {
             let o0 = start.node(*id).map_or(1.0, |s| f64::from(s.opacity));
-            let baked = if tree.els[g].attr("opacity").is_none() && o0 < 0.999 { o0 } else { 1.0 };
-            if baked > 0.0 {
-                let mut at = |t: f64| Some(Sample::of(vec![f64::from(local_at(n, t).opacity) / baked]));
-                if let Some(keys) = plan(dur, step, &fades, fade_clips, &mut at).filter(|k| changes(k)) {
-                    inserts.entry(g).or_default().push_str(&animate_markup("opacity", &keys, |s| fmt(s.nums[0], 4), &timing));
+            let (baked, swaps) = image_fade(&tree, &shapes, *id, g, o0, &name, &mut warnings);
+            let mut at = |t: f64| Some(Sample::of(vec![f64::from(local_at(n, t).opacity) / baked]));
+            if let Some(keys) = plan(dur, step, &fades, fade_clips, &mut at).filter(|k| changes(k)) {
+                inserts.entry(g).or_default().push_str(&animate_markup("opacity", &keys, |s| fmt(s.nums[0], 4), &timing));
+                for (el, href) in swaps {
+                    // The image's own opacity (a backdrop's) is the layer's start opacity too.
+                    let own = tree.els[el].attr("opacity").map_or("", |_| "<set attributeName=\"opacity\" to=\"1\"/>");
+                    inserts.entry(el).or_default().push_str(&format!("<set attributeName=\"href\" to=\"{href}\"/>{own}"));
                 }
             }
         }
@@ -248,8 +258,13 @@ pub fn animated_svg(doc: &Document, page: NodeId, ids: &[NodeId], setting: &Expo
             let mut changed_shape = false;
             for (j, el) in tree.owned(g).into_iter().enumerate() {
                 for attr in SHAPE_ATTRS {
-                    let mut at = |t: f64| shapes.attr_at(t, *id, j, &tree.els[el].name, attr).map(|v| Sample::text(&v));
+                    let mut at = |t: f64| {
+                        let v = shapes.attr_at(t, *id, j, &tree.els[el].name, attr)?;
+                        Some(Sample::text(&if attr == "d" { with_corners(&v).unwrap_or(v) } else { v }))
+                    };
                     match plan(dur, step, &reshapes, reshape_clips, &mut at) {
+                        // Outlines of other commands don't interpolate: SMIL would jump between them.
+                        Some(keys) if keys.iter().any(|k| k.value.shape != keys[0].value.shape) => changed_shape = true,
                         Some(keys) if changes(&keys) => {
                             inserts.entry(el).or_default().push_str(&animate_markup(attr, &keys, |s| s.text.clone(), &timing));
                         }
@@ -260,7 +275,7 @@ pub fn animated_svg(doc: &Document, page: NodeId, ids: &[NodeId], setting: &Expo
                 }
             }
             if changed_shape {
-                warnings.push(format!("{name}: its outline or fill is left out where its drawing changes shape"));
+                warnings.push(format!("{name}: its outline or fill is left out, as its drawing changes shape over the timeline"));
             }
         }
         if inserts.values().map(String::len).sum::<usize>() > before {
@@ -268,6 +283,56 @@ pub fn animated_svg(doc: &Document, page: NodeId, ids: &[NodeId], setting: &Expo
         }
     }
     Ok(AnimatedSvg { svg: splice(&svg, &plain, &inserts), animated, warnings })
+}
+
+/// How the fade of layer `id` (group `g`, opacity `o0` at the start) plays over the images its
+/// group holds: what its opacities are divided by, and the opaque render each image swaps to.
+fn image_fade(tree: &Tree, shapes: &Shapes, id: NodeId, g: usize, o0: f64, name: &str, warnings: &mut Vec<String>) -> (f64, Vec<(usize, String)>) {
+    let on_group = tree.els[g].attr("opacity");
+    let images = tree.images(g);
+    if on_group.is_none() && o0 < 0.999 {
+        // A layer drawn as an image has its start opacity in the pixels: SMIL swaps in a render of
+        // it opaque and fades the group, so it can fade above where it starts.
+        let opaque = shapes.opaque_images(id);
+        if opaque.len() == images.len() {
+            return (1.0, images.into_iter().zip(opaque).collect());
+        }
+        warnings.push(format!("{name}: it is drawn as an image at its start opacity, so it fades no higher than that"));
+        return (o0, Vec::new());
+    }
+    if on_group == Some("0") && shapes.opaque_images(id).len() > images.len() {
+        warnings.push(format!("{name}: it starts fully transparent, so its effects drawn as an image are left out"));
+    }
+    (1.0, Vec::new())
+}
+
+/// A square-cornered rectangle's outline (`M x0 y0 L x1 y0 L x1 y1 L x0 y1 Z`) written the way the
+/// exporter writes a rounded one, with corners of no size, so a radius growing from or to zero
+/// interpolates. `None` for any other outline.
+fn with_corners(d: &str) -> Option<String> {
+    let s = Sample::text(d);
+    let [x0, y0, x1, ya, xb, y1, xc, yb] = s.nums[..] else { return None };
+    if s.shape != "M# #L# #L# #L# #Z" || (ya, xb, xc, yb) != (y0, x1, x0, y1) {
+        return None;
+    }
+    let p = |x: f64, y: f64| format!("{} {}", fmt(x, 3), fmt(y, 3));
+    let corner = |x: f64, y: f64| format!("L{0}C{0} {0} {0}L{0}", p(x, y));
+    Some(format!("M{}{}{}{}{}Z", p(x0, y0), corner(x1, y0), corner(x1, y1), corner(x0, y1), corner(x0, y0)))
+}
+
+/// The name of the layer whose image draws `id`: a visible layer that has no group of its own
+/// because a layer above it is embedded whole as an image.
+fn drawn_inside(start: &Document, tree: &Tree, id: NodeId) -> Option<String> {
+    for a in std::iter::once(id).chain(start.ancestors(id)) {
+        let n = start.node(a)?;
+        if a != id && tree.layers.contains_key(&a) {
+            return Some(n.name.clone());
+        }
+        if !n.visible {
+            return None;
+        }
+    }
+    None
 }
 
 /// Why a track SVG doesn't play is left out.
@@ -594,6 +659,18 @@ impl Shapes<'_> {
         el.attrs.iter().find(|(k, _)| k == attr).map(|(_, v)| v.clone()).or_else(|| (attr == "fill-opacity").then(|| "1".into()))
     }
 
+    /// The `href`s of the images layer `id`'s group holds, drawn at the start but opaque.
+    fn opaque_images(&self, id: NodeId) -> Vec<String> {
+        let mut doc = self.marked.clone();
+        if let Some(n) = doc.node_mut(id) {
+            n.opacity = 1.0;
+        }
+        let Ok(text) = export_text(&doc, self.ids, &self.setting) else { return Vec::new() };
+        let tree = Tree::new(parse(&text));
+        let images = tree.layers.get(&id).map(|g| tree.images(*g)).unwrap_or_default();
+        images.into_iter().filter_map(|i| tree.els[i].attr("href").map(str::to_string)).collect()
+    }
+
     fn export_at(&self, t: f64) -> Option<HashMap<NodeId, Vec<Owned>>> {
         let mut doc = self.marked.clone();
         for (id, ev) in motion::evaluate_frame(self.played, self.page, t).nodes {
@@ -732,6 +809,11 @@ impl Tree {
             }
         }
         Tree { els, layers, kids, owner }
+    }
+
+    /// The `<image>`s right inside group `g`: renders of the layer's effects, or of the layer whole.
+    fn images(&self, g: usize) -> Vec<usize> {
+        self.kids[g].iter().copied().filter(|k| self.els[*k].name == "image").collect()
     }
 
     /// The elements group `g` holds outside the groups of the layers in it.

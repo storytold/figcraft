@@ -3,7 +3,7 @@
 use base64::Engine as _;
 use figcraft_color::{Color, Gradient, GradientKind, Paint, PaintKind};
 use figcraft_doc::anim::motion::{AnimProperty, AnimValue, Ease};
-use figcraft_doc::{NodeId, NodeKind};
+use figcraft_doc::{Blur, BlurType, Effect, EffectKind, NodeId, NodeKind};
 use figcraft_geom::Vec2;
 use serde_json::{Value, json};
 
@@ -46,7 +46,7 @@ fn without_animation(xml: &str) -> String {
     fn walk(n: roxmltree::Node, out: &mut String) {
         if n.is_element() {
             let name = n.tag_name().name();
-            if name.starts_with("animate") {
+            if name.starts_with("animate") || name == "set" {
                 return;
             }
             let mut attrs: Vec<String> = n.attributes().map(|a| format!("{}={}", a.name(), a.value())).collect();
@@ -215,6 +215,95 @@ fn text_and_gradient_tracks_are_left_out_with_a_warning() {
     let svg = decode(&out);
     assert!(roxmltree::Document::parse(&svg).is_ok());
     assert!(!svg.contains("attributeName=\"font-size\""));
+}
+
+#[test]
+fn a_corner_radius_growing_from_zero_interpolates() {
+    let mut s = Session::new();
+    let r = rect(&mut s, 0.0, 0.0);
+    key(&mut s, r, "Corner radius", 0, AnimValue::Scalar(0.0));
+    key(&mut s, r, "Corner radius", 1000, AnimValue::Scalar(8.0));
+
+    let (svg, warnings) = animated(&mut s, r);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let doc = roxmltree::Document::parse(&svg).expect("parses as XML");
+    let outline = animations(&doc, "animate").into_iter().find(|a| a.attribute("attributeName") == Some("d")).expect("the outline animates");
+    let values: Vec<&str> = outline.attribute("values").expect("values").split(';').collect();
+    let commands = |d: &str| d.chars().filter(char::is_ascii_alphabetic).collect::<String>();
+    assert!(values.iter().all(|v| commands(v) == commands(values[0])), "every outline has the same commands, so SMIL interpolates: {values:?}");
+    assert_ne!(values.first(), values.last());
+    assert_still_the_static_export(&mut s, r, &svg);
+}
+
+/// A rectangle the exporter embeds whole as an image (a progressive blur), at `opacity`.
+fn embedded(s: &mut Session, opacity: f32) -> NodeId {
+    let r = rect(s, 0.0, 0.0);
+    let n = s.doc_mut().expect("doc").node_mut(r).expect("rect");
+    n.fills = vec![Paint::solid(Color::BLACK)];
+    n.opacity = opacity;
+    n.effects =
+        vec![Effect { kind: EffectKind::LayerBlur(Blur { radius: 6.0, blur_type: BlurType::Progressive, ..Blur::default() }), visible: true }];
+    r
+}
+
+#[test]
+fn a_layer_drawn_as_an_image_fades_above_its_start_opacity() {
+    let mut s = Session::new();
+    let r = embedded(&mut s, 0.5);
+    key(&mut s, r, "Opacity", 0, AnimValue::Scalar(0.5));
+    key(&mut s, r, "Opacity", 1000, AnimValue::Scalar(1.0));
+
+    let (svg, warnings) = animated(&mut s, r);
+    assert!(!warnings.iter().any(|w| w.contains("no higher")), "{warnings:?}");
+    let doc = roxmltree::Document::parse(&svg).expect("parses as XML");
+    let fade = animations(&doc, "animate").into_iter().find(|a| a.attribute("attributeName") == Some("opacity")).expect("a fade");
+    assert_eq!(fade.attribute("values"), Some("0.5;1;1"), "the group's opacity, the image swapped for an opaque one");
+    let swap = animations(&doc, "set").into_iter().find(|a| a.attribute("attributeName") == Some("href")).expect("the opaque render");
+    assert_eq!(swap.parent().map(|p| p.tag_name().name()), Some("image"));
+    assert_still_the_static_export(&mut s, r, &svg);
+}
+
+#[test]
+fn a_layer_drawn_as_an_image_fading_in_from_nothing_says_its_effects_are_left_out() {
+    let mut s = Session::new();
+    let r = embedded(&mut s, 0.0);
+    key(&mut s, r, "Opacity", 0, AnimValue::Scalar(0.0));
+    key(&mut s, r, "Opacity", 1000, AnimValue::Scalar(1.0));
+
+    let (svg, warnings) = animated(&mut s, r);
+    assert!(warnings.iter().any(|w| w.contains("starts fully transparent")), "{warnings:?}");
+    let doc = roxmltree::Document::parse(&svg).expect("parses as XML");
+    let fade = animations(&doc, "animate").into_iter().find(|a| a.attribute("attributeName") == Some("opacity")).expect("still fades in");
+    assert_eq!(fade.attribute("values"), Some("0;1;1"));
+}
+
+#[test]
+fn a_layer_inside_a_group_drawn_as_an_image_says_its_animation_is_left_out() {
+    let mut s = Session::new();
+    let frame = id_of(&ex(&mut s, "node.create", json!({"type": "frame", "x": 0, "y": 0, "width": 100, "height": 100}))["id"]).expect("frame");
+    let doc = s.doc_mut().expect("doc");
+    doc.node_mut(frame).expect("frame").effects =
+        vec![Effect { kind: EffectKind::LayerBlur(Blur { radius: 6.0, blur_type: BlurType::Progressive, ..Blur::default() }), visible: true }];
+    let r = doc.create(frame, NodeKind::Rectangle, "Card", 10.0, 10.0, 30.0, 30.0).expect("rect");
+    doc.node_mut(r).expect("rect").fills = vec![Paint::solid(Color::BLACK)];
+    key(&mut s, r, "Opacity", 0, AnimValue::Scalar(1.0));
+    key(&mut s, r, "Opacity", 1000, AnimValue::Scalar(0.0));
+
+    let (svg, warnings) = animated(&mut s, frame);
+    assert!(warnings.iter().any(|w| w.starts_with("Card:") && w.contains("left out")), "{warnings:?}");
+    assert!(!svg.contains("<animate"));
+}
+
+#[test]
+fn an_export_of_the_area_animates_every_layer_it_draws() {
+    let mut s = Session::new();
+    let a = rect(&mut s, 0.0, 0.0);
+    let b = rect(&mut s, 200.0, 0.0);
+    key(&mut s, b, "Opacity", 0, AnimValue::Scalar(1.0));
+    key(&mut s, b, "Opacity", 1000, AnimValue::Scalar(0.0));
+    let out = ex(&mut s, "motion.export", json!({"node": a.0, "format": "svg", "contentsOnly": false}));
+    assert_eq!(out["animated"], 1, "with contents only off, the other layers drawn are animated too");
+    assert!(decode(&out).contains("attributeName=\"opacity\""));
 }
 
 #[test]
