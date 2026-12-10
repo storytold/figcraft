@@ -3075,6 +3075,7 @@ dependencies = [
  "image",
  "log",
  "regex",
+ "roxmltree 0.21.2",
  "same-file",
  "serde",
  "serde_json",
