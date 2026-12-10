@@ -1129,9 +1129,9 @@ impl FontDb {
     }
 
     /// The face that draws `family` + `style` when the family isn't installed: a close stand-in in
-    /// the same style ([`stand_ins`]), else the default.
+    /// the same style ([`stand_ins`]), else the default family's face nearest that style.
     pub fn stand_in(&mut self, family: &str, style: &str) -> Option<Arc<Face>> {
-        stand_ins(&family.trim().to_lowercase()).iter().find_map(|f| self.find(f, style)).or_else(|| self.default_face())
+        stand_ins(&family.trim().to_lowercase()).iter().find_map(|f| self.find(f, style)).or_else(|| self.default_face_in(style))
     }
 
     /// The family of the face that draws `family` + `style` when the family isn't installed
@@ -1144,8 +1144,14 @@ impl FontDb {
 
     /// The default face (Inter Regular if embedded, else any system sans).
     pub fn default_face(&mut self) -> Option<Arc<Face>> {
+        self.default_face_in("Regular")
+    }
+
+    /// The first default family's face nearest `style`, so a missing family set in Bold draws bold
+    /// (#3447).
+    fn default_face_in(&mut self, style: &str) -> Option<Arc<Face>> {
         for fam in ["Inter", "Helvetica Neue", "Helvetica", "Arial", "Segoe UI", "Roboto", "DejaVu Sans", "Liberation Sans", "Noto Sans"] {
-            if let Some(f) = self.find(fam, "Regular") {
+            if let Some(f) = self.find(fam, style) {
                 return Some(f);
             }
         }

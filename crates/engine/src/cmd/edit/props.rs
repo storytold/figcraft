@@ -239,7 +239,8 @@ fn clipped_variants(doc: &figcraft_doc::Document, ids: &[NodeId]) -> Vec<String>
 /// A `fontFamily` that isn't installed draws in a fallback font: say so, and where to get it
 /// ([`crate::fonts::missing_warning`]). Then the `fontStyle` warnings.
 pub(crate) fn font_warnings(doc: &figcraft_doc::Document, ids: &[NodeId], props: &serde_json::Map<String, Value>) -> Vec<String> {
-    let missing = props.get("fontFamily").and_then(Value::as_str).and_then(crate::fonts::missing_warning);
+    let style = props.get("fontStyle").and_then(Value::as_str);
+    let missing = props.get("fontFamily").and_then(Value::as_str).and_then(|f| crate::fonts::missing_warning(f, style));
     missing.into_iter().chain(font_style_warnings(doc, ids, props)).collect()
 }
 
@@ -261,7 +262,6 @@ fn font_style_warnings(doc: &figcraft_doc::Document, ids: &[NodeId], props: &ser
     families.sort();
     families.dedup();
     let norm = |s: &str| s.to_lowercase().replace([' ', '-', '_'], "");
-    let (want_w, want_i) = (i32::from(figcraft_doc::style_weight(style)), style.to_lowercase().contains("italic"));
     families
         .into_iter()
         .filter_map(|family| {
@@ -270,8 +270,7 @@ fn font_style_warnings(doc: &figcraft_doc::Document, ids: &[NodeId], props: &ser
                 return None;
             }
             let face = figcraft_text::find_face(&family, style).filter(|f| f.family.eq_ignore_ascii_case(&family))?;
-            let w = face.axis("wght").map_or(i32::from(face.weight), |a| a.clamp(f64::from(want_w)).round() as i32);
-            if face.instance(style).is_some() || (w == want_w && face.italic == want_i) {
+            if crate::fonts::draws_style(&face, style) {
                 return None;
             }
             Some(format!("{family} has no `{style}` style: it draws in {}, the nearest (it has: {})", face.style, styles.join(", ")))

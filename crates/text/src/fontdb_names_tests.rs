@@ -160,7 +160,8 @@ fn a_well_known_family_that_isnt_installed_draws_with_a_close_stand_in_in_its_st
     assert!(Arc::ptr_eq(&db.find_or_stand_in("Menlo", "Regular").unwrap(), &consolas), "a code font for a code font");
     assert!(Arc::ptr_eq(&db.find_or_stand_in("Google Sans", "Regular").unwrap(), &roboto), "ahead of the default");
     assert!(Arc::ptr_eq(&db.find_or_stand_in("SF Pro Display", "Bold").unwrap(), &inter_bold), "the style asked for");
-    assert!(Arc::ptr_eq(&db.find_or_stand_in("Synthetic Unknown", "Bold").unwrap(), &inter), "others keep the default");
+    assert!(Arc::ptr_eq(&db.find_or_stand_in("Synthetic Unknown", "Regular").unwrap(), &inter), "others: the default family");
+    assert!(Arc::ptr_eq(&db.find_or_stand_in("Synthetic Unknown", "Bold").unwrap(), &inter_bold), "in the style asked for (#3447)");
     // The stand-in only draws: the family itself is still missing.
     assert!(!db.has_family("Menlo") && !db.has_family("Google Sans"));
 }
@@ -175,8 +176,11 @@ fn a_missing_family_names_the_family_that_stands_in_for_it() {
     db.add(face("Pretendard", "Regular"));
     assert_eq!(db.stand_in_family("SF Pro", "Regular").as_deref(), Some("Pretendard"));
     db.add(face("Inter", "Regular"));
-    db.add(face("Inter", "Bold"));
     db.add(face("Consolas", "Regular"));
+    // #3447: a missing family not in the stand-in table draws in the default family's face nearest
+    // its style, not always its Regular.
+    let inter_bold = db.add(face("Inter", "Bold"));
+    assert!(Arc::ptr_eq(&db.find_or_stand_in("Synthetic Unknown", "Bold").unwrap(), &inter_bold));
     assert_eq!(db.stand_in_family("SF Pro", "Regular").as_deref(), Some("Inter"), "the first one installed");
     assert_eq!(db.stand_in_family("SF Pro Display", "Bold").as_deref(), Some("Inter"));
     assert_eq!(db.stand_in_family("Menlo", "Regular").as_deref(), Some("Consolas"));

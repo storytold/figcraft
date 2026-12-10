@@ -79,11 +79,15 @@ fn a_font_style_draws_in_the_nearest_face_and_says_so_when_it_differs() {
     let w = out["warnings"][0].as_str().unwrap();
     assert!(w.contains(&family) && w.contains("`Black`") && w.contains("nearest"), "{w}");
     assert_eq!(s.doc().unwrap().node(t).unwrap().kind.text().unwrap().spans()[0].2.font_style, "Black");
-    // A family that isn't installed keeps any style name without a word about the style (files from
-    // elsewhere name theirs); only the family is named (#2935).
+    // A family that isn't installed keeps any style name (files from elsewhere name theirs): one
+    // warning names the family (#2935), and the fallback's face when it lacks that weight (#3447).
     let out = ex(&mut s, "node.set", json!({"ids": [t], "props": {"fontFamily": "No Such Family 7f3a", "fontStyle": "Hairline"}}));
     let w = out["warnings"].as_array().unwrap();
-    assert!(w.len() == 1 && w[0].as_str().unwrap().contains("isn't installed") && !w[0].as_str().unwrap().contains("Hairline"), "{out}");
+    let text = w[0].as_str().unwrap();
+    assert!(w.len() == 1 && text.contains("isn't installed") && !text.contains("`Hairline`"), "{out}");
+    let fallback = figcraft_text::find_face("No Such Family 7f3a", "Hairline").unwrap();
+    let kept = crate::fonts::draws_style(&fallback, "Hairline");
+    assert_eq!(text.contains(&format!("in {} (Hairline not available)", fallback.style)), !kept, "{text}");
 }
 
 #[test]
