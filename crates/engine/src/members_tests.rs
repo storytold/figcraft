@@ -8,9 +8,13 @@
 //! A server that keeps projects lists each file with its project; members make, rename and fill
 //! projects, admins remove them (their files stay, in no project); a new file opens at once and goes
 //! in the team, in a project or in none; a file is renamed on the server; and a server older than
-//! projects is listed as before, by name.
+//! projects is listed as before, by name. A file private to you is listed as yours (another
+//! member's never is); making a file private, sharing it again, archiving and restoring it go to the
+//! server and show in the list at once; a new file made private is made so once it is on the
+//! server; an open file made private to someone else closes with the server's reason; and a server
+//! older than private files says so.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use figcraft_collab::message::{
@@ -44,6 +48,11 @@ struct Script {
     placed: BTreeMap<String, String>,
     /// Device links (their codes) and the member each was made for.
     devices: BTreeMap<String, String>,
+    /// Whom each private file is private to, and the archived files.
+    private: BTreeMap<String, String>,
+    archived: BTreeSet<String>,
+    /// A server that reads the requests about private and archived files but keeps neither.
+    no_privacy: bool,
     /// A server that keeps team members but is older than projects (and linking devices): it can't
     /// read a request about them.
     older: bool,
@@ -95,15 +104,51 @@ impl Script {
         let taken = |s: &Script, name: &str, id: &str| s.projects.iter().any(|p| p.id != id && p.name.eq_ignore_ascii_case(name));
         match req {
             Admin::Team => AdminReply::Team { web: WEB.into(), files: self.files.clone() },
+            // Another member's private files are never listed.
             Admin::TeamProjects => AdminReply::TeamProjects {
                 web: WEB.into(),
                 files: self
                     .files
                     .iter()
-                    .map(|f| ProjectFile { private_to: None, archived: false, team: f.clone(), project: self.placed.get(&f.file.id).cloned() })
+                    .filter(|f| self.private.get(&f.file.id).is_none_or(|m| *m == me.id))
+                    .map(|f| ProjectFile {
+                        private_to: self.private.get(&f.file.id).cloned(),
+                        archived: self.archived.contains(&f.file.id),
+                        team: f.clone(),
+                        project: self.placed.get(&f.file.id).cloned(),
+                    })
                     .collect(),
                 projects: self.projects.clone(),
             },
+            Admin::SetPrivate { .. } | Admin::SetArchived { .. } if self.no_privacy => {
+                AdminReply::Failed { reason: "this server keeps no private or archived files".into() }
+            }
+            // The server's rules and words: another's private file isn't one of yours to see; you
+            // make a file private to yourself with edit access and give your own back at any
+            // access; an admin does anything.
+            Admin::SetPrivate { file, .. } | Admin::SetArchived { file, .. }
+                if !me.admin && self.private.get(file.as_str()).is_some_and(|m| *m != me.id) =>
+            {
+                AdminReply::Failed { reason: "that file isn't one of the team's files".into() }
+            }
+            Admin::SetPrivate { member: Some(m), .. } if !me.admin && *m != me.id => admins_only(),
+            Admin::SetPrivate { member: Some(_), .. } if !me.admin && me.access != Access::Edit => editors_only(),
+            Admin::SetPrivate { file, member } => {
+                match member {
+                    Some(m) => self.private.insert(file, m),
+                    None => self.private.remove(&file),
+                };
+                AdminReply::Done
+            }
+            Admin::SetArchived { .. } if me.access != Access::Edit => editors_only(),
+            Admin::SetArchived { file, archived } => {
+                if archived {
+                    self.archived.insert(file);
+                } else {
+                    self.archived.remove(&file);
+                }
+                AdminReply::Done
+            }
             Admin::CreateProject { .. } | Admin::RenameProject { .. } | Admin::MoveFile { .. } | Admin::Rename { .. }
                 if me.access != Access::Edit =>
             {
@@ -269,6 +314,8 @@ impl LiveLink for Link {
                     | Admin::RemoveProject { .. }
                     | Admin::MoveFile { .. }
                     | Admin::LinkDevice { .. }
+                    | Admin::SetPrivate { .. }
+                    | Admin::SetArchived { .. }
             )
         };
         if s.older && req.as_ref().is_some_and(about_projects) {
@@ -997,4 +1044,195 @@ fn a_role_is_one_choice_that_sets_access_and_admin_together() {
     s.live.unsaved = false;
     ex(&mut s, "team.setRole", json!({"team": SERVER, "id": "m1", "role": "edit"}));
     assert!(!s.prefs.teams[0].admin && s.live.unsaved);
+}
+
+/// [`with_projects`], with Lodges (in Hike) archived, Sketch (in no project) private to you, and
+/// Plans private to Grace.
+fn with_private_and_archived(admin: bool) -> (Session, Arc<Mutex<Script>>) {
+    let (mut s, script) = with_projects(admin);
+    let mut sc = script.lock().unwrap();
+    sc.files.extend([file("f3", "Lodges", 15, 0), file("f4", "Sketch", 5, 0), file("f5", "Plans", 3, 0)]);
+    sc.placed.insert("f3".into(), "p1".into());
+    sc.archived.insert("f3".into());
+    sc.private.insert("f4".into(), "m1".into());
+    sc.private.insert("f5".into(), "m2".into());
+    drop(sc);
+    ex(&mut s, "team.files", json!({"team": SERVER}));
+    (s, script)
+}
+
+/// File `file` as `team.files` lists it now (the server is asked again), if it does.
+fn listed(s: &mut Session, file: &str) -> Option<Value> {
+    let listed = ex(s, "team.files", json!({"team": SERVER}));
+    listed["files"].as_array().unwrap().iter().find(|f| f["file"] == file).cloned()
+}
+
+#[test]
+fn a_teams_files_say_whom_they_are_private_to_and_archived_ones_leave_the_rows() {
+    let (mut s, _) = with_private_and_archived(false);
+    let sketch = listed(&mut s, "f4").expect("your private file is listed");
+    assert_eq!((&sketch["privateTo"], &sketch["privateToName"], &sketch["mine"]), (&json!("m1"), &json!("Ada"), &json!(true)));
+    assert!(listed(&mut s, "f5").is_none(), "another member's private file is never listed");
+    let notes = listed(&mut s, "f2").unwrap();
+    assert_eq!((&notes["privateTo"], &notes["mine"], &notes["archived"]), (&Value::Null, &json!(false), &json!(false)));
+    let lodges = listed(&mut s, "f3").unwrap();
+    assert_eq!((&lodges["archived"], &lodges["projectName"]), (&json!(true), &json!("Hike")), "listed, archived, still in its project");
+    // The rows leave it out: Hike counts one file in its row and one archived.
+    let projects = ex(&mut s, "team.projects", json!({"team": SERVER}));
+    let hike = projects["projects"].as_array().unwrap().iter().find(|p| p["id"] == "p1").cloned().unwrap();
+    assert_eq!((&hike["files"], &hike["archived"]), (&json!(1), &json!(1)));
+    let now = s.team_now(SERVER).unwrap();
+    let rows: Vec<&str> = now.current().map(|f| f.file.as_str()).collect();
+    let archive: Vec<&str> = now.archive().map(|f| f.file.as_str()).collect();
+    assert!(!rows.contains(&"f3") && archive == ["f3"], "rows {rows:?}, archive {archive:?}");
+    assert!(now.loose().all(|f| f.file != "f3"));
+    assert_eq!(projects["noProject"], 2, "Notes and Sketch");
+}
+
+#[test]
+fn a_file_made_private_is_yours_alone_until_you_share_it_with_the_team_again() {
+    let (mut s, script) = with_private_and_archived(false);
+    let made = ex(&mut s, "team.setPrivate", json!({"team": SERVER, "file": "f2", "private": true}));
+    assert!(matches!(script.lock().unwrap().asked.last(), Some((_, Some(Admin::SetPrivate { file, member: Some(m) }))) if file == "f2" && m == "m1"));
+    assert_eq!((&made["mine"], &made["listed"], &made["privateToName"]), (&json!(true), &json!(true), &json!("Ada")));
+    assert_eq!(s.team_now(SERVER).and_then(|n| n.private_to("f2")), Some("m1"), "kept here at once");
+    assert_eq!(listed(&mut s, "f2").unwrap()["mine"], true, "and on the server");
+    // Shared again.
+    ex(&mut s, "team.setPrivate", json!({"team": SERVER, "file": "f2", "private": false}));
+    assert!(matches!(script.lock().unwrap().asked.last(), Some((_, Some(Admin::SetPrivate { member: None, .. })))));
+    assert_eq!(s.team_now(SERVER).and_then(|n| n.private_to("f2")), None);
+    assert_eq!(listed(&mut s, "f2").unwrap()["privateTo"], Value::Null);
+    // Private to someone else is for admins: the server's refusal, and nothing changes here.
+    let e = err(&mut s, "team.setPrivate", json!({"team": SERVER, "file": "f2", "private": true, "member": "m2"}));
+    assert!(e.starts_with("couldn't make the file private") && e.contains("admins only"), "{e}");
+    assert!(listed(&mut s, "f2").is_some());
+    // Someone who only views makes nothing private, but gives their own private file back.
+    script.lock().unwrap().members[0].0.access = Access::View;
+    let e = err(&mut s, "team.setPrivate", json!({"team": SERVER, "file": "f2", "private": true}));
+    assert!(e.contains("edit access"), "{e}");
+    ex(&mut s, "team.setPrivate", json!({"team": SERVER, "file": "f4", "private": false}));
+    assert_eq!(listed(&mut s, "f4").unwrap()["privateTo"], Value::Null);
+    script.lock().unwrap().members[0].0.access = Access::Edit;
+    for bad in [
+        json!({"file": "f2"}),
+        json!({"file": "f2", "private": "yes"}),
+        json!({"file": "f2", "private": false, "member": "m2"}),
+        json!({"file": "f2", "private": true, "member": "../m2"}),
+        json!({"file": "../f2", "private": true}),
+    ] {
+        let mut p = json!({"team": SERVER});
+        p.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+        let e = err(&mut s, "team.setPrivate", p);
+        assert!(e.contains("`private`") || e.contains("`member`") || e.contains("`file`"), "{e}");
+    }
+
+    // An admin makes it private to Grace: it leaves this list at once, as it does the server's.
+    let (mut a, script) = with_private_and_archived(true);
+    ex(&mut a, "team.members", json!({"team": SERVER}));
+    let made = ex(&mut a, "team.setPrivate", json!({"team": SERVER, "file": "f1", "private": true, "member": "m2"}));
+    assert_eq!((&made["mine"], &made["listed"], &made["privateToName"]), (&json!(false), &json!(false), &json!("Grace")));
+    assert_eq!(script.lock().unwrap().private.get("f1").map(String::as_str), Some("m2"));
+    assert!(a.team_now(SERVER).is_some_and(|n| n.files.as_ref().is_some_and(|l| l.iter().all(|f| f.file != "f1"))));
+    assert!(listed(&mut a, "f1").is_none());
+}
+
+#[test]
+fn archiving_takes_a_file_out_of_the_rows_and_restoring_brings_it_back() {
+    let (mut s, script) = with_private_and_archived(false);
+    let done = ex(&mut s, "team.setArchived", json!({"team": SERVER, "file": "f1", "archived": true}));
+    assert_eq!(done["archived"], true);
+    assert!(matches!(script.lock().unwrap().asked.last(), Some((_, Some(Admin::SetArchived { file, archived: true }))) if file == "f1"));
+    let now = s.team_now(SERVER).unwrap();
+    assert!(now.is_archived("f1") && now.current().all(|f| f.file != "f1"), "out of the rows at once");
+    assert_eq!(listed(&mut s, "f1").unwrap()["archived"], true, "and on the server");
+    ex(&mut s, "team.setArchived", json!({"team": SERVER, "file": "f1", "archived": false}));
+    assert!(s.team_now(SERVER).is_some_and(|n| n.current().any(|f| f.file == "f1")), "back in its row");
+    assert_eq!(listed(&mut s, "f1").unwrap()["archived"], false);
+    assert!(err(&mut s, "team.setArchived", json!({"team": SERVER, "file": "f1"})).contains("`archived`"));
+    // Someone who only views: the server's refusal.
+    script.lock().unwrap().members[0].0.access = Access::View;
+    assert!(err(&mut s, "team.setArchived", json!({"team": SERVER, "file": "f1", "archived": true})).contains("edit access"));
+    assert!(!s.team_now(SERVER).unwrap().is_archived("f1"));
+}
+
+#[test]
+fn a_new_private_file_is_made_private_to_you_once_it_is_on_the_server() {
+    let (mut s, script) = with_projects(false);
+    let made = ex(&mut s, "team.new", json!({"team": SERVER, "private": true, "project": "p1"}));
+    assert_eq!(made["private"], true);
+    let asked_private = |script: &Arc<Mutex<Script>>| {
+        script
+            .lock()
+            .unwrap()
+            .asked
+            .iter()
+            .filter_map(|(_, r)| if let Some(Admin::SetPrivate { file, member }) = r { Some((file.clone(), member.clone())) } else { None })
+            .collect::<Vec<_>>()
+    };
+    assert!(asked_private(&script).is_empty(), "it has no id before it is there");
+    let published = Published {
+        server: SERVER.into(),
+        file: "n1".into(),
+        name: "Untitled".into(),
+        edit: team_link(SERVER, "n1"),
+        view: String::new(),
+        owner: None,
+        expires: None,
+    };
+    script.lock().unwrap().events.push(Event::Published(published.clone()));
+    s.live_poll();
+    assert_eq!(asked_private(&script), [("n1".to_string(), Some("m1".to_string()))]);
+    assert_eq!(script.lock().unwrap().private.get("n1").map(String::as_str), Some("m1"));
+    // Once: another word about it asks nothing more; a plain new file is the team's.
+    script.lock().unwrap().events.push(Event::Published(published));
+    s.live_poll();
+    ex(&mut s, "team.new", json!({"team": SERVER}));
+    let published = Published {
+        server: SERVER.into(),
+        file: "n2".into(),
+        name: "Untitled".into(),
+        edit: team_link(SERVER, "n2"),
+        view: String::new(),
+        owner: None,
+        expires: None,
+    };
+    script.lock().unwrap().events.push(Event::Published(published));
+    s.live_poll();
+    assert_eq!(asked_private(&script).len(), 1);
+    assert!(err(&mut s, "team.new", json!({"team": SERVER, "private": "yes"})).contains("`private`"));
+}
+
+#[test]
+fn an_open_file_made_private_to_someone_else_closes_with_the_servers_reason() {
+    let (mut s, script) = with_projects(false);
+    let opened = ex(&mut s, "team.open", json!({"team": SERVER, "file": "f1"}));
+    let refused = crate::live::Status::Failed { reason: "The host refused: this file was made private".into() };
+    let mut sc = script.lock().unwrap();
+    sc.session = opened["session"].as_u64().unwrap();
+    sc.events.push(Event::Status(refused));
+    drop(sc);
+    s.live_poll();
+    let id = opened["session"].as_u64().unwrap();
+    let status = s.live.get(id).map(|l| l.status.clone());
+    assert!(matches!(&status, Some(crate::live::Status::Failed { reason }) if reason.contains("made private")), "{status:?}");
+    assert!(s.message.as_deref().is_some_and(|m| m.contains("made private")), "said: {:?}", s.message);
+    let now = s.team_now(SERVER).unwrap();
+    assert!(now.files.as_ref().is_some_and(|l| l.iter().all(|f| f.file != "f1")), "off the team's list here");
+    assert!(!now.removed, "you are still in the team");
+}
+
+#[test]
+fn a_server_older_than_private_files_says_so_and_the_team_is_fine() {
+    let (mut s, script) = member_of(false);
+    script.lock().unwrap().older = true;
+    let e = err(&mut s, "team.setPrivate", json!({"team": SERVER, "file": "f1", "private": true}));
+    assert!(e.contains("keeps no private or archived files"), "{e}");
+    let e = err(&mut s, "team.setArchived", json!({"team": SERVER, "file": "f1", "archived": true}));
+    assert!(e.contains("keeps no private or archived files"), "{e}");
+    assert_eq!(ex(&mut s, "team.list", json!({}))["teams"][0]["problem"], Value::Null);
+    // One that reads them but keeps neither: its words.
+    let (mut s, script) = member_of(false);
+    script.lock().unwrap().no_privacy = true;
+    let e = err(&mut s, "team.setArchived", json!({"team": SERVER, "file": "f1", "archived": true}));
+    assert!(e.contains("keeps no private or archived files"), "{e}");
 }

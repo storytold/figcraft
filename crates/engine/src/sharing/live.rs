@@ -104,6 +104,9 @@ pub struct MemberFile {
     pub file: String,
     /// The file's team link (`figcraft://join?…&team=1`; empty without a file).
     link: String,
+    /// A file being put in the team that is made private to the member as soon as it is there
+    /// (`team.new {private}`); cleared once asked.
+    pub(crate) private: bool,
 }
 
 impl MemberFile {

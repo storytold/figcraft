@@ -118,7 +118,8 @@ fn start_publish(s: &mut Session, cmd: &str, server: &str, p: &Value, share: boo
 /// Start putting the open file in the team on `server` for command `cmd`, as the member with
 /// `key`, named `name`, in the team's project `project` (`None`: in none): it is uploaded on a
 /// member connection, then this tab syncs through the server as a file of the team
-/// ([`Live::member`]). The new session.
+/// ([`Live::member`]); a `private` one is made private to the member as soon as it is there. The
+/// new session.
 pub(crate) fn start_member_publish(
     s: &mut Session,
     cmd: &str,
@@ -126,6 +127,7 @@ pub(crate) fn start_member_publish(
     key: &str,
     name: Option<String>,
     project: Option<String>,
+    private: bool,
 ) -> Result<SessionId> {
     let (doc, uid) = s.ds().map(|ds| (ds.doc.clone(), ds.uid))?;
     check_sharable(cmd, &doc)?;
@@ -143,7 +145,7 @@ pub(crate) fn start_member_publish(
         project,
     };
     let (id, ()) = s.live.start(cmd, Some(server), |l, id| l.publish(id, opts).map_err(|e| bad(cmd, e)))?;
-    let member = Some(super::MemberFile::new(server, ""));
+    let member = Some(super::MemberFile { private, ..super::MemberFile::new(server, "") });
     s.live.open(Live { id, status: Status::Connecting, doc_uid: Some(uid), tab: Some(uid), server: server.to_string(), member, ..Live::default() });
     Ok(id)
 }

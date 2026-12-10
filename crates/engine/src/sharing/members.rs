@@ -23,12 +23,17 @@
 //! A server older than projects lists the files without; then a file's project is the part of its
 //! name before " · " ([`project_of`]), as before.
 //!
+//! A file of the team may be private to one member, so only they see and open it, and it may be
+//! archived: kept and still openable, but out of the project rows ([`privacy`]). `team.files` says
+//! which, `team.setPrivate` and `team.setArchived` change them, and `team.new` can make a new file
+//! private to you as soon as it is on the server.
+//!
 //! What the servers said last is kept for this run only ([`TeamNow`]); the `team` parameter of
 //! every command is the team's server address, as `team.list` gives it. Requests go through the
 //! live link like every server request ([`Session::net`]), so the window sends them in the
 //! background.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use figcraft_collab::message::{
     Access, Admin, AdminReply, InviteInfo, MAX_INVITES, MAX_MEMBERS, MAX_PROJECTS, MemberInfo, Membership as ServerMembership, ProjectFile,
@@ -58,6 +63,7 @@ pub const MAX_INVITE_DAYS: u64 = 365;
 /// The longest name a project of a team has (characters).
 pub const MAX_PROJECT_NAME: usize = 64;
 
+mod privacy;
 mod projects;
 
 /// A team this computer is a member of, as kept with the preferences.
@@ -240,6 +246,12 @@ pub struct TeamNow {
     /// The team's server keeps no projects (it is older than them): its files are listed without,
     /// and a file's project is the part of its name before " · " ([`project_of`]).
     pub no_projects: bool,
+    /// Whom each of [`files`](Self::files) that is private is private to (file id → member id):
+    /// only they see and open it. A server sends a member only their own private files.
+    pub private: BTreeMap<String, String>,
+    /// The archived ones among [`files`](Self::files): kept and still openable, but out of the
+    /// project rows (the team's Archive lists them).
+    pub archived: BTreeSet<String>,
     /// Its members, admins first (`None`: not asked yet).
     pub members: Option<Vec<MemberInfo>>,
     /// The invitations that still work, without their codes (`None`: not asked yet; admins only).
@@ -258,6 +270,13 @@ pub const NOT_MEMBER: &str = "isn't a team member's";
 /// keeps no projects.
 pub const NO_PROJECTS: &str = "keeps no projects";
 
+/// How the app (and a server that knows the requests but keeps neither) says a team's server keeps
+/// no private or archived files.
+pub const NO_PRIVACY: &str = "keeps no private or archived files";
+
+/// How a server ends the connections into a file that became private to someone else.
+pub const MADE_PRIVATE: &str = "made private";
+
 impl TeamNow {
     /// The project file `file` is in, on a server that keeps projects.
     pub fn file_project(&self, file: &str) -> Option<&ProjectInfo> {
@@ -271,10 +290,45 @@ impl TeamNow {
     }
 
     /// The files in no project, on a server that keeps projects (on one that doesn't: the files
-    /// whose names say none).
+    /// whose names say none), archived ones apart.
     pub fn loose(&self) -> impl Iterator<Item = &TeamFile> {
         let kept = self.projects.is_some();
-        self.files.iter().flatten().filter(move |f| if kept { self.file_project(&f.file).is_none() } else { project_of(&f.name).0.is_none() })
+        self.current().filter(move |f| if kept { self.file_project(&f.file).is_none() } else { project_of(&f.name).0.is_none() })
+    }
+
+    /// The member file `file` is private to (`None`: the whole team's).
+    pub fn private_to(&self, file: &str) -> Option<&str> {
+        self.private.get(file).map(String::as_str)
+    }
+
+    /// File `file` is archived.
+    pub fn is_archived(&self, file: &str) -> bool {
+        self.archived.contains(file)
+    }
+
+    /// The files the project rows show: all but the archived ones.
+    pub fn current(&self) -> impl Iterator<Item = &TeamFile> {
+        self.files.iter().flatten().filter(|f| !self.is_archived(&f.file))
+    }
+
+    /// The archived files (the team's Archive).
+    pub fn archive(&self) -> impl Iterator<Item = &TeamFile> {
+        self.files.iter().flatten().filter(|f| self.is_archived(&f.file))
+    }
+
+    /// The name of member `id`, as the team's member list said it last.
+    pub fn member_name(&self, id: &str) -> Option<&str> {
+        self.members.as_ref()?.iter().find(|m| m.id == id).map(|m| m.name.as_str())
+    }
+
+    /// File `file` is no longer on the team's list here (it became private to someone else).
+    pub(crate) fn forget_file(&mut self, file: &str) {
+        if let Some(list) = self.files.as_mut() {
+            list.retain(|f| f.file != file);
+        }
+        self.placed.remove(file);
+        self.private.remove(file);
+        self.archived.remove(file);
     }
 
     /// The projects in name order, ignoring case, as the server keeps them.
@@ -296,6 +350,11 @@ fn about_projects(req: &Admin) -> bool {
             | Admin::MoveFile { .. }
             | Admin::PublishInto { .. }
     )
+}
+
+/// A request about private or archived files (a server older than them can't read it).
+fn about_privacy(req: &Admin) -> bool {
+    matches!(req, Admin::SetPrivate { .. } | Admin::SetArchived { .. })
 }
 
 /// Whether a server ended a member's connection with `reason` because they are no longer in the
@@ -447,6 +506,7 @@ impl Session {
     fn team_request(&mut self, t: &JoinedTeam, req: Admin) -> Result<std::result::Result<AdminReply, String>> {
         let projects = about_projects(&req);
         let device = matches!(req, Admin::LinkDevice { .. });
+        let privacy = about_privacy(&req);
         let ask = NetRequest::Team { server: t.server.clone(), key: Secret(t.key.clone()), req: Some(req) };
         let (reply, _) = self.net(ask)?;
         let answer = match reply {
@@ -463,9 +523,13 @@ impl Session {
             NetReply::Team(Err(why)) if projects && why.contains("couldn't be read") => {
                 return Ok(Err(self.no_projects(&t.server, None)));
             }
-            // Likewise a server older than linking devices: the team itself is fine.
+            // Likewise a server older than linking devices, or than private and archived files:
+            // the team itself is fine.
             NetReply::Team(Err(why)) if device && why.contains("couldn't be read") => {
                 return Ok(Err(format!("{} can't link another device to a member yet (it is older than this app)", server_host(&t.server))));
+            }
+            NetReply::Team(Err(why)) if privacy && why.contains("couldn't be read") => {
+                return Ok(Err(format!("{} {NO_PRIVACY} (it is older than this app)", server_host(&t.server))));
             }
             NetReply::Team(Err(why)) => {
                 let why = if why.contains("couldn't be read") {
@@ -494,6 +558,8 @@ impl Session {
         let now = self.team_now_mut(server);
         (now.no_projects, now.projects) = (true, None);
         now.placed.clear();
+        now.private.clear();
+        now.archived.clear();
         why.unwrap_or_else(|| format!("{} {NO_PROJECTS} (it is older than this app)", server_host(server)))
     }
 
@@ -576,8 +642,13 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({"teams": teams, "max": MAX_TEAMS}))
 }
 
+/// The name of member `id` of team `t`: yours, or as its member list said it last.
+fn name_of(t: &JoinedTeam, now: &TeamNow, id: &str) -> Option<String> {
+    if id == t.member { Some(t.name.clone()) } else { now.member_name(id).map(str::to_string) }
+}
+
 /// The team's files as `team.files` gives them: each with its project (on a server older than
-/// projects, the part of its name before " · ").
+/// projects, the part of its name before " · "), whom it is private to and whether it is archived.
 fn files_json(t: &JoinedTeam, now: &TeamNow) -> Vec<Value> {
     now.files
         .iter()
@@ -593,6 +664,7 @@ fn files_json(t: &JoinedTeam, now: &TeamNow) -> Vec<Value> {
                     (None, project, title)
                 }
             };
+            let private = now.private_to(&f.file);
             json!({
                 "file": f.file,
                 "name": f.name,
@@ -602,6 +674,10 @@ fn files_json(t: &JoinedTeam, now: &TeamNow) -> Vec<Value> {
                 "updated": f.updated,
                 "people": f.people,
                 "access": f.access.id(),
+                "privateTo": private,
+                "privateToName": private.and_then(|m| name_of(t, now, m)),
+                "mine": private == Some(t.member.as_str()),
+                "archived": now.is_archived(&f.file),
                 "link": team_link(&t.server, &f.file),
                 "webLink": Some(t.web.as_str()).filter(|w| !w.is_empty()).map(|w| web_link(w, &t.server, &f.file)),
             })
@@ -610,29 +686,46 @@ fn files_json(t: &JoinedTeam, now: &TeamNow) -> Vec<Value> {
 }
 
 /// The team's projects as `team.files` and `team.projects` give them, with how many files each
-/// has (`None`: the server keeps none).
+/// has in its row and how many archived (`None`: the server keeps none).
 fn projects_json(now: &TeamNow) -> Option<Vec<Value>> {
     let projects = now.projects.as_ref()?;
-    let count = |id: &str| now.placed.values().filter(|p| p.as_str() == id).count();
-    Some(projects.iter().map(|p| json!({"id": p.id, "name": p.name, "created": p.created, "files": count(&p.id)})).collect())
+    let count = |id: &str, archived: bool| now.placed.iter().filter(|(f, p)| p.as_str() == id && now.is_archived(f) == archived).count();
+    Some(
+        projects
+            .iter()
+            .map(|p| json!({"id": p.id, "name": p.name, "created": p.created, "files": count(&p.id, false), "archived": count(&p.id, true)}))
+            .collect(),
+    )
 }
 
 impl Session {
-    /// The server listed the team's files with their projects: keep them.
+    /// The server listed the team's files with their projects, whom they are private to and which
+    /// are archived: keep them.
     fn take_projects(&mut self, server: &str, files: Vec<ProjectFile>, projects: Vec<ProjectInfo>) {
         let projects = clean_projects(projects);
-        let mut placed = BTreeMap::new();
+        let (mut placed, mut private, mut archived) = (BTreeMap::new(), BTreeMap::new(), BTreeSet::new());
         let mut list = Vec::with_capacity(files.len());
         for f in files {
+            let id = f.team.file.id.clone();
             if let Some(p) = f.project.filter(|p| projects.iter().any(|q| &q.id == p)) {
-                placed.insert(f.team.file.id.clone(), p);
+                placed.insert(id.clone(), p);
+            }
+            if let Some(m) = f.private_to.filter(|m| valid_id(m)) {
+                private.insert(id.clone(), m);
+            }
+            if f.archived {
+                archived.insert(id);
             }
             list.push(f.team);
         }
         let list = clean_files(list);
-        placed.retain(|file, _| list.iter().any(|f| &f.file == file));
+        let listed = |file: &String| list.iter().any(|f| &f.file == file);
+        placed.retain(|file, _| listed(file));
+        private.retain(|file, _| listed(file));
+        archived.retain(listed);
         let now = self.team_now_mut(server);
         (now.files, now.projects, now.placed, now.no_projects) = (Some(list), Some(projects), placed, false);
+        (now.private, now.archived) = (private, archived);
         now.sort_projects();
     }
 
@@ -646,6 +739,8 @@ impl Session {
                 let now = self.team_now_mut(&t.server);
                 (now.files, now.projects) = (Some(clean_files(files)), None);
                 now.placed.clear();
+                now.private.clear();
+                now.archived.clear();
             }
             Ok(_) => return Ok(Err("the server answered something else".into())),
             // Older than projects (it is marked so now): as before them.
@@ -725,7 +820,7 @@ fn publish(s: &mut Session, p: &Value) -> Result<Value> {
             s.execute(new, &json!({"name": name.clone().unwrap_or_else(|| "Untitled".into())}))?;
         }
     }
-    let id = start_member_publish(s, CMD, &t.server, &t.key, name, project)?;
+    let id = start_member_publish(s, CMD, &t.server, &t.key, name, project, false)?;
     Ok(s.live.get(id).map_or(Value::Null, |l| s.summary(l)))
 }
 
@@ -1013,7 +1108,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "team.files",
             "Team files",
-            "{team} → {team, name, access, admin, web, state: listed | offline (the server couldn't be reached or refused: `reason` says why, and the files are those listed last), reason, removed (the server said your key isn't a member's), files: [{file (its id), name, project (the id of its project, or null: in no project), projectName (its project's name; on a server older than projects, the part of its name before \" · \"; null: in no project), title (the name to show: on a server older than projects, the part after \" · \"), updated (seconds since 1970), people (in it now), access (yours), link (figcraft://join?…&team=1: no secret in it; whoever is a member opens it with their own key), webLink (the same in the browser, or null)}], projects: [{id, name, created, files}] by name (null: the server keeps no projects: it is older than them)}: the team's files, most recently changed first",
+            "{team} → {team, name, access, admin, web, state: listed | offline (the server couldn't be reached or refused: `reason` says why, and the files are those listed last), reason, removed (the server said your key isn't a member's), files: [{file (its id), name, project (the id of its project, or null: in no project), projectName (its project's name; on a server older than projects, the part of its name before \" · \"; null: in no project), title (the name to show: on a server older than projects, the part after \" · \"), updated (seconds since 1970), people (in it now), access (yours), privateTo (the id of the member it is private to: only they see and open it; null: the whole team's), privateToName (their name, when known), mine (private to you), archived (kept and still opens, but out of the project rows), link (figcraft://join?…&team=1: no secret in it; whoever is a member opens it with their own key), webLink (the same in the browser, or null)}], projects: [{id, name, created, files (in its row), archived (its archived files)}] by name (null: the server keeps no projects: it is older than them)}: the team's files, most recently changed first, archived ones too. The server lists no one else's private files",
             false,
             files
         ),
@@ -1104,5 +1199,6 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
     .into_iter()
     .chain(projects::specs())
+    .chain(privacy::specs())
     .collect()
 }
