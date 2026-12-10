@@ -348,9 +348,10 @@ an older app never sends it but joins with such a link as with any invitation.
 **Private and archived team files** came later within version 2 the same way. On a member
 connection, `setPrivate {file, member}` makes a file of the team list private to a member
 (`member`: their id) or the team's again (none), and `setArchived {file, archived}` archives a
-team file or brings it back; both are answered `done`. A member who may edit makes a file they see
-private to themself, the member a file is private to gives it back, and admins name any member on
-any team file; archiving takes edit access, and a private file is its member's alone to archive.
+team file or brings it back; both are answered `done`. A member who may edit makes a file they
+published (the server keeps who did) private to themself, and no other file, the member a file is
+private to gives it back, and admins name any member on any team file; archiving takes edit
+access, and a private file is its member's alone to archive.
 `teamProjects` gives each file `private_to` (a member's id, or none) and `archived`: a member is
 sent only their own private files, a managing connection every one. To every other member a
 private file is as if it weren't on the list: `team` and `teamProjects` leave it out, a `Hello` or

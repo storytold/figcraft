@@ -382,9 +382,11 @@ and a team file can be **archived**.
   renaming, archiving or removing it is answered "that file isn't one of the team's files", so
   nobody learns it is there. People who joined with one of the file's own share links still open
   it: they hold a link. The server key sees and opens every file.
-- **Who makes a file private.** A member who may edit makes a file they see private to themself,
-  and the member a file is private to gives it back to the team, whatever their access. Admins
-  make any file of the team list private to any member, or the team's again, also one private to
+- **Who makes a file private.** A member who may edit makes a file they published private to
+  themself (`meta.json` keeps who published it), and no other: a file someone else put in the team
+  is refused ("only the member who published that file, or a team admin, may make it private").
+  The member a file is private to gives it back to the team, whatever their access. Admins make
+  any file of the team list private to any member, or the team's again, also one private to
   someone else. The server key may do all of it, on any file it keeps:
   `figcraft-server files private FILE MEMBER|off`. Making a file private ends the other members'
   connections into it at once, in the file and on its team library, with "this file was made

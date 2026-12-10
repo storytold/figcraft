@@ -1,12 +1,13 @@
 //! Private and archived team files (`privacy`): with team members on, a file of the team list can
 //! be private to one member, so that only they see it on the list and open it with their key, and
 //! it can be archived: kept and still opened, but listed apart. A member who may edit makes a file
-//! they see private to themself, and the member a file is private to gives it back to the team;
-//! team admins make any file of the team private to any member, or the team's again; the server
-//! key may do all of it, on any file. Making a file private ends the other members' connections
-//! into it (in the file and on its team library); people who joined with one of the file's own
-//! share links stay, as they hold a link. Members who may edit archive the files they see and
-//! bring them back (a private file: only its member, whatever their access), which ends nothing.
+//! they published (`meta.json` keeps them as its owner) private to themself, and no other file;
+//! the member a file is private to gives it back to the team; team admins make any file of the
+//! team private to any member, or the team's again; the server key may do all of it, on any file.
+//! Making a file private ends the other members' connections into it (in the file and on its team
+//! library); people who joined with one of the file's own share links stay, as they hold a link.
+//! Members who may edit archive the files they see and bring them back (a private file: only its
+//! member, whatever their access), which ends nothing.
 //!
 //! To every member but its own, a private file is as if it weren't on the team list: it isn't
 //! listed, a key doesn't open it, and moving, renaming, archiving or removing it is refused with
@@ -33,6 +34,9 @@ pub const TEAM_FILES: &str = "team-files.json";
 
 /// What a server without team members answers about private and archived files.
 pub const NO_PRIVACY: &str = "private and archived files need team members (members = true)";
+
+/// Why a member who isn't an admin can't make a file someone else published private.
+pub const NOT_PUBLISHER: &str = "only the member who published that file, or a team admin, may make it private";
 
 /// Why a file that isn't kept here can't be made private or archived with the server key.
 const NOT_KEPT: &str = "this file isn't on the server (it may have been removed)";
@@ -132,6 +136,11 @@ impl Store {
         Ok(())
     }
 
+    /// Whether member `id` published `file`: `meta.json` keeps them as its owner.
+    fn published_by(&self, file: &str, id: &str) -> bool {
+        self.files.get(file).is_some_and(|e| e.meta.member.as_deref() == Some(id))
+    }
+
     /// Keep `next` as the private and archived files (nothing changes when it can't be written).
     /// What it says about files that are gone is forgotten on the way.
     fn keep_team_files(&mut self, mut next: TeamFiles) -> Result<(), String> {
@@ -217,12 +226,14 @@ impl Store {
                     return Err(NOT_TEAM_FILE.into());
                 }
             }
-            // A member: a file they see, private to themself (with edit access) or the team's.
+            // A member: a file they published, private to themself (with edit access), or their
+            // own private file the team's again.
             Some(me) => {
                 self.sees(file, Viewer::Member(me))?;
                 match member {
                     Some(to) if to != me => return Err(ADMINS_ONLY.into()),
                     Some(_) if before.is_none() && access != Access::Edit => return Err(EDITORS_ONLY.into()),
+                    Some(_) if before.is_none() && !self.published_by(file, me) => return Err(NOT_PUBLISHER.into()),
                     _ => {}
                 }
             }

@@ -639,9 +639,11 @@ pub enum Admin {
     LinkDevice { member: Option<String>, expires: Option<u64> },
     // Private and archived team files, appended likewise.
     /// Make a team file private to a member, so only they see and open it, or the whole team's
-    /// again (`member: None`) ([`AdminReply::Done`]). A member may make their own files private
-    /// to themself and share them again; team admins may make any file private to any member.
-    /// Others in the file when it becomes private are disconnected.
+    /// again (`member: None`) ([`AdminReply::Done`]). A member who isn't an admin makes a file
+    /// private only to themself, only with edit access, and only a file they published (the
+    /// server keeps who did); the member a file is private to makes it the whole team's again,
+    /// whatever their access. Team admins may make any file of the team private to any member, or
+    /// the team's again. Others in the file when it becomes private are disconnected.
     SetPrivate { file: String, member: Option<String> },
     /// Archive a team file or bring it back ([`AdminReply::Done`]). Members who may edit (a
     /// private file: its member).

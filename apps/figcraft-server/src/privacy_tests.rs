@@ -19,7 +19,7 @@ use crate::config::Config;
 use crate::members_tests::{crew, failed, hello, member, open_team, operator, publish, refusal, request};
 use crate::store::Store;
 use crate::store::members::{ADMINS_ONLY, EDITORS_ONLY, MEMBERS_ONLY, NOT_TEAM_FILE};
-use crate::store::privacy::{NO_PRIVACY, TEAM_FILES};
+use crate::store::privacy::{NO_PRIVACY, NOT_PUBLISHER, TEAM_FILES};
 use crate::store::team::{NOT_LISTED, NOT_SHARED};
 use crate::team_tests::{ask, listed, team_link};
 use crate::test_util::{Raw, TempDir, config, ip, snapshot};
@@ -185,7 +185,7 @@ fn members_who_may_edit_make_files_private_to_themselves_and_admins_to_anyone() 
     assert!(failed(&private(&mut cy_team, &file, Some(&bob.id)), ADMINS_ONLY));
     assert!(failed(&private(&mut bob_team, &file, Some(&dee.id)), ADMINS_ONLY));
     assert_eq!(marks(&mut dee_team).get(&file), Some(&(None, false)), "nothing changed");
-    // A member who may edit makes a file they see theirs; to the others it isn't the team's.
+    // A member who may edit makes a file they published theirs; to the others it isn't the team's.
     assert_eq!(private(&mut bob_team, &file, Some(&bob.id)), AdminReply::Done);
     assert!(failed(&private(&mut dee_team, &file, None), NOT_TEAM_FILE));
     assert!(failed(&private(&mut dee_team, &file, Some(&dee.id)), NOT_TEAM_FILE));
@@ -209,6 +209,41 @@ fn members_who_may_edit_make_files_private_to_themselves_and_admins_to_anyone() 
     assert_eq!(marks(&mut dee_team).get(&file), Some(&(Some(dee.id.clone()), false)));
     assert_eq!(operator(dir.path(), addr, Admin::SetPrivate { file: file.clone(), member: None }), AdminReply::Done);
     assert!(failed(&operator(dir.path(), addr, Admin::SetPrivate { file: "0000000000000000".into(), member: None }), "isn't on the server"));
+}
+
+/// A member who may edit, but isn't an admin, makes only a file they published private: another
+/// member's file stays the team's, its publisher stays in it, and the admins still have it.
+#[test]
+fn a_member_makes_only_a_file_they_published_private() {
+    let dir = TempDir::new("privacy-publisher");
+    let server = crate::start(&crew(dir.path())).unwrap();
+    let addr = server.addr();
+    let (ada_key, _) = member(dir.path(), addr, "Ada", Access::Edit, true);
+    let (bob_key, _) = member(dir.path(), addr, "Bob", Access::Edit, false);
+    let (dee_key, dee) = member(dir.path(), addr, "Dee", Access::Edit, false);
+    let (mut ada, _) = open_team(addr, &ada_key).unwrap();
+    let (mut bob, _) = open_team(addr, &bob_key).unwrap();
+    let (mut dee_team, _) = open_team(addr, &dee_key).unwrap();
+    let file = publish(&mut bob, "Bob's work");
+    let (mut bob_in, ..) = hello(addr, &file, &bob_key, "Bob").unwrap();
+    // Dee may edit and sees the file, but didn't publish it: she can't take it from the team.
+    assert!(failed(&private(&mut dee_team, &file, Some(&dee.id)), NOT_PUBLISHER));
+    // Nothing changed: Bob stays in it and opens it again, and it is on everyone's list.
+    assert!(still_open(&mut bob_in));
+    assert!(hello(addr, &file, &bob_key, "Bob").is_ok());
+    for raw in [&mut bob, &mut ada, &mut dee_team] {
+        assert_eq!(marks(raw).get(&file), Some(&(None, false)));
+    }
+    assert!(!kept(dir.path()).contains(&file));
+    // A file she published she makes private, and gives back to the team.
+    let hers = publish(&mut dee_team, "Dee's draft");
+    assert_eq!(private(&mut dee_team, &hers, Some(&dee.id)), AdminReply::Done);
+    assert!(!marks(&mut bob).contains_key(&hers));
+    assert_eq!(private(&mut dee_team, &hers, None), AdminReply::Done);
+    // An admin still makes Bob's file private to her, and she gives it back as its member.
+    assert_eq!(private(&mut ada, &file, Some(&dee.id)), AdminReply::Done);
+    assert_eq!(private(&mut dee_team, &file, None), AdminReply::Done);
+    assert_eq!(marks(&mut bob).get(&file), Some(&(None, false)));
 }
 
 #[test]
