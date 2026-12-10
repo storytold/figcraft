@@ -130,13 +130,13 @@ fn view(ctx: &Ctx, id: NodeId, depth: usize, place: Place, used: &mut Vec<String
 }
 
 /// Whether a stack needs a spacer before and after its `arranged` children, and its axis: a stack
-/// of fixed length packs them at its start, centre or end, which `.fill` distribution would
+/// whose length is set from outside (fixed, or filling its parent) packs them at its start, centre or end, which `.fill` distribution would
 /// otherwise do by stretching one of them. `None` when nothing is left over to take up: the stack
 /// hugs, spreads its children, or one of them fills along it.
 fn packed_spacers(n: &Node, l: &AutoLayout, arranged: &[&Node]) -> Option<(bool, bool, &'static str)> {
     let vertical = l.mode == LayoutMode::Vertical;
     let along = |sizing: &figcraft_doc::ChildLayout| if vertical { sizing.sizing_v } else { sizing.sizing_h };
-    if along(&n.child_layout) != Sizing::Fixed || arranged.iter().any(|c| along(&c.child_layout) == Sizing::Fill) {
+    if along(&n.child_layout) == Sizing::Hug || arranged.iter().any(|c| along(&c.child_layout) == Sizing::Fill) {
         return None;
     }
     let axis = if vertical { ".vertical" } else { ".horizontal" };
@@ -460,6 +460,28 @@ mod tests {
         make(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 40, "height": 40, "parent": f}));
         s.execute("layout.add", &json!({"ids": [f]})).unwrap();
         assert!(!code_for(s.doc().unwrap(), f, CodeLang::UiKit).contains("Spacer"));
+    }
+
+    #[test]
+    fn a_row_filling_its_parent_packs_its_children_with_spacers() {
+        let mut s = Session::new();
+        let col = make(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 300, "height": 200, "name": "Column"}));
+        let r = make(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 60, "parent": col, "name": "Row"}));
+        for name in ["Ok", "Cancel"] {
+            make(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 40, "height": 40, "parent": r, "name": name}));
+        }
+        s.execute("layout.add", &json!({"ids": [col]})).unwrap();
+        s.execute("node.set", &json!({"id": col, "props": {"layout": "vertical", "padding": 0, "sizingH": "fixed", "sizingV": "fixed"}})).unwrap();
+        s.execute("node.set", &json!({"id": col, "props": {"width": 300, "height": 200}})).unwrap();
+        s.execute("layout.add", &json!({"ids": [r]})).unwrap();
+        s.execute("node.set", &json!({"id": r, "props": {"layout": "horizontal", "gap": 8, "padding": 0, "sizingH": "fill"}})).unwrap();
+        let doc = s.doc().unwrap();
+        let row = doc.node(r).unwrap();
+        assert!(row.width > 88.0, "room is left over in the row: {}", row.width);
+        let code = code_for(doc, col, CodeLang::UiKit);
+        assert!(code.contains("row.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true"), "{code}");
+        assert!(code.contains("ok.widthAnchor.constraint(equalToConstant: 40)"), "{code}");
+        assert!(code.contains("let rowSpacer = UIView()") && code.contains("row.setCustomSpacing(0, after: cancel)"), "{code}");
     }
 
     #[test]
