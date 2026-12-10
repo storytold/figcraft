@@ -71,7 +71,7 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
         spec!(
             "motion.export",
             "Export animation",
-            "{page?, node?, format? (gif, the default, or css), path?, scale? (gif)} (gif: the page's first visible top-level frame, or `node`, played over the page's timeline: one frame every 1/fps up to the duration, looping forever when the timeline loops and playing once otherwise; returns the file's `path`, or its base64 `data`, with `frames`, `width`, `height`, and a `note` when the GIF plays slower than the timeline, past 50 fps; a page without animation is refused. css: one @keyframes rule and one class rule per animated layer of the page, or of `node` alone; written to `path`, else returned as `text`; what CSS can't animate is listed in `warnings`, and when that is all there is, `layers` is 0 and nothing is written)",
+            "{page?, node?, format? (gif, the default, or css), path?, scale? (gif)} (gif: the page's first visible top-level frame, or `node`, played over the page's timeline: one frame every 1/fps up to the duration, looping forever when the timeline loops and playing once otherwise; returns the file's `path`, or its base64 `data`, with `frames`, `width`, `height` and `warnings` (past 50 fps, frames left out so the GIF keeps the timeline's timing; semi-transparent pixels, which GIF can't keep); a page without animation is refused. css: one @keyframes rule and one class rule per animated layer of the page, or of `node` alone; written to `path`, else returned as `text`; what CSS can't animate is listed in `warnings`, and when that is all there is, `layers` is 0 and nothing is written)",
             false,
             motion_export
         ),
@@ -458,6 +458,23 @@ const MAX_EXPORT_PIXELS: f64 = 256.0 * 1024.0 * 1024.0;
 /// The shortest frame most GIF players keep, in hundredths of a second (shorter ones play slower).
 const MIN_GIF_DELAY_CS: u32 = 2;
 
+/// The timeline frames a GIF shows, with each one's delay in hundredths of a second (GIF's unit).
+/// A frame starts where its time rounds to; one that would start less than [`MIN_GIF_DELAY_CS`]
+/// after the last one shown (past 50 fps) is left out, so the GIF plays as long as the timeline.
+fn gif_schedule(frames: u32, fps: u32) -> Vec<(u32, u32)> {
+    let start = |i: u32| (f64::from(i) * 100.0 / f64::from(fps.max(1))).round() as u32;
+    let total = start(frames);
+    let mut shown: Vec<(u32, u32)> = Vec::new();
+    for i in 0..frames {
+        let at = start(i);
+        if shown.last().is_none_or(|&(_, last)| at >= last + MIN_GIF_DELAY_CS && at + MIN_GIF_DELAY_CS <= total) {
+            shown.push((i, at));
+        }
+    }
+    let ends: Vec<u32> = shown.iter().skip(1).map(|&(_, at)| at).chain([total]).collect();
+    shown.iter().zip(ends).map(|(&(i, at), end)| (i, end.saturating_sub(at).max(MIN_GIF_DELAY_CS))).collect()
+}
+
 fn motion_gif(s: &mut Session, p: &Value) -> Result<Value> {
     use base64::Engine as _;
     use image::codecs::gif::{GifEncoder, Repeat};
@@ -494,12 +511,14 @@ fn motion_gif(s: &mut Session, p: &Value) -> Result<Value> {
         )));
     }
     let pose = |i: u32| motion::evaluate_measured(doc, page, f64::from(i) * 1000.0 / f64::from(timeline.fps), &LaidOutText);
+    let schedule = gif_schedule(frames, timeline.fps);
 
     // The PNG export's path: its area (every frame's, so whatever moves stays in), layers and backdrop.
     let ids = [node];
     let setting = figcraft_doc::ExportSetting::default();
-    let area = (0..frames)
-        .filter_map(|i| super::file::export_area(&pose(i), &ids, &setting))
+    let area = schedule
+        .iter()
+        .filter_map(|&(i, _)| super::file::export_area(&pose(i), &ids, &setting))
         .reduce(|a, b| a.union(b))
         .ok_or_else(|| refused("nothing to export".into()))?;
     let (w, h) = figcraft_render::area_pixels(area, scale);
@@ -517,26 +536,37 @@ fn motion_gif(s: &mut Session, p: &Value) -> Result<Value> {
     let to_srgb = doc.color_profile.conversion_to(figcraft_color::ColorProfile::Srgb);
     let gif_err = |e: image::ImageError| EngineError::Other(format!("GIF: {e}"));
     let mut bytes = Vec::new();
+    let mut translucent = false;
     {
         let mut enc = GifEncoder::new_with_speed(&mut bytes, 10);
         // Without the repeat block a GIF plays once.
         if timeline.looping {
             enc.set_repeat(Repeat::Infinite).map_err(gif_err)?;
         }
-        let mut shown_cs = 0;
-        for i in 0..frames {
+        for &(i, delay) in &schedule {
             let mut pix = figcraft_render::render_area_over(&pose(i), &drawn, &backdrop, area, scale)
                 .ok_or_else(|| EngineError::Other("render failed".into()))?;
             to_srgb.apply_pixels(pix.data_mut());
             let rgba = image::RgbaImage::from_raw(pix.width(), pix.height(), figcraft_render::to_rgba8(&pix))
                 .ok_or_else(|| EngineError::Other("render failed".into()))?;
-            // GIF delays are whole hundredths of a second: each frame ends where its own end rounds
-            // to, so the whole plays as long as the timeline.
-            let end_cs = (f64::from(i + 1) * 100.0 / f64::from(timeline.fps)).round() as u32;
-            let delay = end_cs.saturating_sub(shown_cs).max(MIN_GIF_DELAY_CS);
-            shown_cs += delay;
+            translucent |= rgba.pixels().any(|px| px.0[3] != 0 && px.0[3] != 255);
             enc.encode_frame(image::Frame::from_parts(rgba, 0, 0, image::Delay::from_numer_denom_ms(delay * 10, 1))).map_err(gif_err)?;
         }
+    }
+    let mut warnings = Vec::new();
+    if schedule.len() < frames as usize {
+        warnings.push(format!(
+            "GIF frames last at least 1/{} s: {} of this {} fps timeline's {frames} frames are kept, each at its own time",
+            100 / MIN_GIF_DELAY_CS,
+            schedule.len(),
+            timeline.fps
+        ));
+    }
+    if translucent {
+        warnings.push(
+            "GIF pixels are either opaque or clear: semi-transparent pixels (soft edges, a fading layer over nothing) lose their transparency"
+                .to_string(),
+        );
     }
     let mut out = match string(p, "path") {
         Some(path) => {
@@ -546,12 +576,10 @@ fn motion_gif(s: &mut Session, p: &Value) -> Result<Value> {
         None => json!({"data": base64::engine::general_purpose::STANDARD.encode(&bytes)}),
     };
     out["format"] = json!("gif");
-    out["frames"] = json!(frames);
+    out["frames"] = json!(schedule.len());
     out["width"] = json!(w);
     out["height"] = json!(h);
-    if timeline.fps > 100 / MIN_GIF_DELAY_CS {
-        out["note"] = json!(format!("GIF frames last at least 1/{} s, so this {} fps animation plays slower", 100 / MIN_GIF_DELAY_CS, timeline.fps));
-    }
+    out["warnings"] = json!(warnings);
     Ok(out)
 }
 
@@ -1242,6 +1270,7 @@ mod tests {
         let ms: u32 = frames.iter().map(|f| f.delay().numer_denom_ms()).map(|(n, d)| n / d).sum();
         assert_eq!(ms, 1000, "the GIF plays as long as the timeline");
         assert!(loops(&gif), "a looping timeline loops forever");
+        assert_eq!(r["warnings"], json!([]), "opaque frames at 30 fps lose nothing");
 
         // The first frame is the PNG export at t=0; the rectangle then leaves where it started.
         let png = s.execute("file.export", &json!({"ids": [frame], "format": "png"})).expect("png");
@@ -1261,6 +1290,47 @@ mod tests {
         assert_eq!(written, gif);
         s.execute("motion.timeline", &json!({"loop": false})).expect("once");
         assert!(!loops(&data(&s.execute("motion.export", &json!({})).expect("export"))));
+    }
+
+    /// Past 50 fps, frames GIF can't time are left out, and the GIF still lasts the timeline.
+    #[test]
+    fn a_fast_timeline_keeps_its_length_in_the_gif() {
+        for fps in [30, 50, 60, 120, 240] {
+            for duration in [1000, 1010, 333] {
+                let settings = figcraft_doc::anim::motion::TimelineSettings { duration_ms: duration, fps, looping: false };
+                let frames = settings.frame_count();
+                let schedule = super::gif_schedule(frames, fps);
+                let cs: u32 = schedule.iter().map(|&(_, d)| d).sum();
+                let length = f64::from(frames) * 100.0 / f64::from(fps);
+                assert!((f64::from(cs) - length).abs() <= 1.0, "{fps} fps, {duration} ms: {cs} cs for {length}");
+                assert!(schedule.iter().all(|&(_, d)| d >= super::MIN_GIF_DELAY_CS), "{fps} fps: {schedule:?}");
+                assert!(schedule.windows(2).all(|w| w[0].0 < w[1].0) && schedule[0].0 == 0, "in order, from the first");
+                assert_eq!(schedule.len() == frames as usize, fps <= 50, "{fps} fps keeps every frame only up to 50");
+            }
+        }
+
+        let (mut s, _) = moving_rectangle();
+        s.execute("motion.timeline", &json!({"fps": 60})).expect("60 fps");
+        let r = s.execute("motion.export", &json!({})).expect("export");
+        let frames = gif_frames(&data(&r));
+        let ms: u32 = frames.iter().map(|f| f.delay().numer_denom_ms()).map(|(n, d)| n / d).sum();
+        assert_eq!(ms, 1000, "one second still");
+        assert!(frames.len() < 60 && r["frames"].as_u64() == Some(frames.len() as u64));
+        assert!(r["warnings"][0].as_str().is_some_and(|w| w.contains("frames are kept")), "{r}");
+    }
+
+    /// A layer fading over nothing: GIF can't keep its partial transparency, and says so.
+    #[test]
+    fn a_fade_over_nothing_warns_that_gif_has_no_partial_transparency() {
+        let mut s = Session::new();
+        let rect = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).expect("rect")["id"].clone();
+        for (t, v) in [(0, 1.0), (1000, 0.2)] {
+            s.execute("motion.keyframe", &json!({"ids": [rect], "property": "Opacity", "time": t, "value": {"Scalar": v}})).expect("key");
+        }
+        s.execute("motion.timeline", &json!({"duration": 1000, "fps": 10})).expect("timeline");
+        let r = s.execute("motion.export", &json!({"node": rect})).expect("export");
+        let warnings = r["warnings"].as_array().expect("warnings");
+        assert!(warnings.iter().any(|w| w.as_str().is_some_and(|w| w.contains("semi-transparent"))), "{r}");
     }
 
     #[test]

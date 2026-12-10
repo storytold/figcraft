@@ -663,9 +663,13 @@ whatever FigCraft's settings say, as above.
   a page's Motion timeline as an animated GIF (`format` is `gif`, the default; `css` is below): the page's first
   visible top-level frame, or `node`, rendered like a PNG export at every 1/fps up to the duration,
   looping forever when the timeline loops and playing once otherwise. It returns `path` and
-  `bytes` (or base64 `data` without `path`), `frames`, `width` and `height`, and a `note` when the
-  timeline is faster than 50 fps, which GIF frames can't keep up with. A page without animation,
-  more than 1000 frames, or more than 256 megapixels over all frames is refused with the reason.
+  `bytes` (or base64 `data` without `path`), `frames`, `width`, `height` and `warnings`. GIF times
+  frames in hundredths of a second, at least 1/50 s each: past 50 fps, frames are left out and the
+  rest keep their times, so the GIF lasts as long as the timeline, and `warnings` says how many
+  were kept. GIF pixels are opaque or clear: semi-transparent ones (soft edges, a layer fading over
+  nothing) lose their transparency, also named in `warnings`. A page without animation, more than
+  1000 frames, more than 256 megapixels over all frames, or more than 16,384 px per side is
+  refused with the reason.
 - **Motion as CSS**: `motion.export {format: "css", page?, node?, path?}` writes the page's
   timeline (or one layer's) as one `@keyframes` rule and one class rule per animated layer, named
   as the layer's class in the HTML code of its page (`inspect.code {language: "html"}` on the
