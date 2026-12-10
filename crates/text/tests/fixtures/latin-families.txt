@@ -1,4 +1,4 @@
-# Synthetic paths; family/style inventory from craft-fonts c54329d9e0d75cb5a668014573986905b76bb6e7.
+# Synthetic paths; family/style inventory from craft-fonts 24784f1552471dad877558495d2f3acfc50430c5.
 Inter | Regular | fonts/face.ttf | Latn
 Inter | Italic | fonts/face.ttf | Latn
 Inter | SemiBold | fonts/face.ttf | Latn
@@ -55,3 +55,4 @@ Figtree | Regular | fonts/face.ttf | Latn
 Figtree | Italic | fonts/face.ttf | Latn
 Figtree | SemiBold | fonts/face.ttf | Latn
 Figtree | Bold | fonts/face.ttf | Latn
+Figtree | Variable | fonts/face.ttf | Latn

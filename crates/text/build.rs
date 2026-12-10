@@ -318,17 +318,17 @@ mod tests {
         assert!(!native.entries.contains("PackedFont"));
     }
 
-    /// Asserts the native Latin catalog keeps its 48 permitted presentation faces, the web
-    /// catalog keeps only the four Figtree and four Inter faces, Adobe-authored families are absent,
+    /// Asserts the native Latin catalog keeps its 49 permitted presentation faces, the web
+    /// catalog keeps only the five Figtree and four Inter faces, Adobe-authored families are absent,
     /// and permitted native faces remain.
     #[test]
     fn restored_latin_catalog_preserves_permitted_native_faces_and_web_budget() {
         let f = Fixture::new();
         std::fs::write(f.0.join("fonts/latin-manifest.txt"), include_str!("tests/fixtures/latin-families.txt")).unwrap();
         let native = craft_fonts(&f.0, "fonts/latin-manifest.txt", false, false, &[], &[], None).unwrap();
-        assert_eq!(native.faces.len(), 48, "all prior permitted presentation faces remain available");
+        assert_eq!(native.faces.len(), 49, "all prior permitted presentation faces remain available");
         let web = craft_fonts(&f.0, "fonts/latin-manifest.txt", true, false, &[], &[], None).unwrap();
-        assert_eq!(web.faces.len(), 8, "the web catalog keeps only the four Figtree and four Inter faces");
+        assert_eq!(web.faces.len(), 9, "the web catalog keeps only the five Figtree and four Inter faces");
         for catalog in [&native, &web] {
             assert!(!catalog.entries.contains("Source Sans 3"));
             assert!(!catalog.entries.contains("Source Serif 4"));

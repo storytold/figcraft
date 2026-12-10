@@ -32,4 +32,4 @@ jobs:
     uses: storytold/craft-common-actions/.github/workflows/freebsd.yml@main
     with:
       run-package-check: true
-      craft-fonts-ref: c54329d9e0d75cb5a668014573986905b76bb6e7
+      craft-fonts-ref: 24784f1552471dad877558495d2f3acfc50430c5

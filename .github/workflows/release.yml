@@ -58,7 +58,7 @@ jobs:
       macos-runner: macos-15
       # Combined Latin presentation and core UI catalog. Required web builds enforce
       # Inter Regular/SemiBold and Noto Sans Georgian Regular after asset-policy filtering.
-      craft-fonts-ref: c54329d9e0d75cb5a668014573986905b76bb6e7
+      craft-fonts-ref: 24784f1552471dad877558495d2f3acfc50430c5
       has-server: true
       # The browser has no system fonts: without craft-fonts the web build can't draw text (#885).
       # crates/text/build.rs keeps the web allowlist small (Inter and Georgian).
