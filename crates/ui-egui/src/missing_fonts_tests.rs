@@ -186,6 +186,12 @@ fn placing_images_or_clearing_recents_does_not_bring_it_back() {
 
 /// The middle of the button labelled `label` in the window, from the AccessKit tree.
 pub(crate) fn click_button(u: &mut Ui, label: &str) {
+    click_button_now(u, label);
+    u.frame(vec![]);
+}
+
+/// [`click_button`] without the frame after the click: the next frame's input is the first the click's pass decides.
+pub(crate) fn click_button_now(u: &mut Ui, label: &str) {
     u.ctx.enable_accesskit();
     u.frame(vec![]);
     let update = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update");
@@ -194,7 +200,6 @@ pub(crate) fn click_button(u: &mut Ui, label: &str) {
     let at = egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
     u.button(at, true);
     u.button(at, false);
-    u.frame(vec![]);
 }
 
 #[test]

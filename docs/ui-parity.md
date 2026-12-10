@@ -201,8 +201,10 @@ in the table. `crates/ui-egui/src/shortcut_keys_tests.rs` drives the keys a look
   has them, a command reset to its default key included. They are checked as Load… checks a file,
   so entries this version can't use are left out, counted, and each listed with why in the
   notifications. A page writes them only when they change in it, so a tab left open doesn't put
-  back older keys when it keeps another preference. Not done: the framework's Alt+digit claims (Windows Alt+numpad entry) know
-  only the default keys, and keys are one set for both platforms.
+  back older keys when it keeps another preference. On Windows and Linux an Alt+digit key of the
+  keymap in force, yours included, reaches its command instead of starting Alt+numpad character
+  entry, and a row records Alt+digit keys (`alt_digit_claims_tests`). Not done: keys are one set
+  for both platforms.
 - **Keyboard layouts:** keys follow the character typed, named as on a US keyboard. Characters
   egui has no key for (`ü`, `ж`) arrive as the key at that position (egui's fallback); a symbol
   another layout types with Shift (`/` is Shift+7 on a German keyboard) now counts without the
