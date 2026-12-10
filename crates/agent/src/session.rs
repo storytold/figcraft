@@ -27,6 +27,9 @@ pub const MAX_STEPS_ENV: &str = "FIGCRAFT_AGENT_MAX_STEPS";
 const CHARS_PER_TOKEN: usize = 3;
 /// Tool output longer than this is clipped before the model sees it.
 const TOOL_TEXT_MAX: usize = 60_000;
+/// Characters of request the smallest context window takes; a request longer than its model's
+/// budget is refused.
+pub const MIN_REQUEST: usize = 60_000;
 /// The name every command runs as in the app (its avatar, its comment signature).
 pub const AGENT_NAME: &str = "FigCraft Agent";
 /// What the agent is told when it is handed the canvas to check its own work.
@@ -551,7 +554,7 @@ impl Agent {
 
     /// Characters of conversation the model's context window takes, with room for the answer.
     fn budget(&self) -> usize {
-        (self.provider.context_window as usize).saturating_mul(CHARS_PER_TOKEN).saturating_sub(24_000).clamp(60_000, 800_000)
+        (self.provider.context_window as usize).saturating_mul(CHARS_PER_TOKEN).saturating_sub(24_000).clamp(MIN_REQUEST, 800_000)
     }
 }
 

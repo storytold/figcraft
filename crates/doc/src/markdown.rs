@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use figcraft_color::Color;
 
-use crate::{CodeLanguage, MAX_LIST_INDENT};
+use crate::{CodeLanguage, MAX_LIST_INDENT, NodeId};
 
 /// The most characters a document's source holds.
 pub const MD_MAX_CHARS: usize = 200_000;
@@ -26,6 +26,33 @@ pub const MD_PAPER: Color = Color::WHITE;
 pub const MD_INK: Color = Color::from_rgb8_const(0x1E, 0x1E, 0x1E);
 /// Its links: 6.7:1 on the paper, and underlined, so colour is not the only sign.
 pub const MD_LINK: Color = Color::from_rgb8_const(0x0A, 0x55, 0xC8);
+/// A link to a layer or variable that is gone: 6.5:1 on the paper, and struck through, so colour
+/// is not the only sign.
+pub const MD_BROKEN: Color = Color::from_rgb8_const(0xB3, 0x26, 0x1E);
+/// What a link to a variable starts with: `figcraft://variable/<id>` (a layer's is
+/// [`NodeId::LINK_PREFIX`]).
+pub const MD_VARIABLE_LINK: &str = "figcraft://variable/";
+
+/// What a document's link points at in its own file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MdTarget {
+    /// A layer (a component is one) by id.
+    Layer(NodeId),
+    /// A variable by id.
+    Variable(String),
+    /// A layer or variable link whose id can't be one.
+    Bad,
+}
+
+/// The layer or variable link `url` is (`figcraft://node/<id>`, `figcraft://variable/<id>`); None
+/// for any other address.
+pub fn md_target(url: &str) -> Option<MdTarget> {
+    if let Some(id) = url.strip_prefix(NodeId::LINK_PREFIX) {
+        return Some(id.parse().map_or(MdTarget::Bad, MdTarget::Layer));
+    }
+    let id = url.strip_prefix(MD_VARIABLE_LINK)?;
+    Some(if id.is_empty() { MdTarget::Bad } else { MdTarget::Variable(id.to_string()) })
+}
 
 /// The text size of a heading of `level` (1 the largest).
 pub fn md_heading_size(level: u8) -> f64 {

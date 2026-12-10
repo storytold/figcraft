@@ -709,6 +709,7 @@ a later step can use `{"$step": 0, "field": "ids/0"}` to target the first match.
 | `set_properties {ids, props}` | `node.set` on layers (geometry, fills, strokes, effects, corner radius, auto layout, sizing, constraints, masks (`isMask`, `maskType: alpha\|vector\|luminance`, `showMask`: the mask also draws as a layer under what it masks), handoff status (`devStatus: none\|readyForDev\|completed`; marking again clears "Changed"), a section's `sectionContentsHidden`, text…); returns the updated layers. |
 | `inspect_document {depth, allPages, fields?, outline?}` | The document as JSON (its `id`, layer tree, styles, selection, history); `fields` selects layer properties, `outline: true` gives a compact tree (below). The tools that act on a document also take `document` (see Naming the document below). |
 | `get_node {id, depth, fields?, outline?}` | One layer as JSON; takes the same `fields` and `outline` options; `pluginData` (`{key: value}`, values as strings) when the layer or page has layer data written with `set_properties {props: {pluginData}}`. |
+| `design_documents {id?}` | The file's design-language documents: every Markdown document layer on every page, nested ones included, as `{documents: [{id, name, page, markdown}]}` with each source whole, however deeply nested; `id` reads that one as `{documents: [{id, name, markdown}]}` (an error when it is no document). See [Markdown documents](#markdown-documents). |
 | `design_context {ids?, scope?, depth?, maxNodes?, maxBytes?}` | Everything needed to build a design in one read: see [Design context](#design-context). |
 | `export_assets {ids?, dir?, dryRun?}` | Write the selection's images and vectors into `dir` as files named by their content: see [Asset handoff](#asset-handoff). |
 | `compare_design {image, id?, density?, tolerance?}` | Compare a capture of the built page with a frame, on this computer: see [Visual verification](#visual-verification). |
@@ -1191,6 +1192,12 @@ as its content. Its layers are built from the source and follow every change to 
   ```` ``` ```` and `~~~` fences are code blocks highlighted by their language (`js`, `py`, `rust`…).
 - In a line, `**strong**`, `*emphasis*`, `` `code` `` and `[links](https://…)` are styled.
   Quotes, tables and rules are shown as written.
+- A link can point into the file: `[Button](figcraft://node/12)` names a layer or a component by its
+  id (the link Copy link to selection gives), `[Spacing](figcraft://variable/VariableID:3)` names a
+  variable of this file by its id. Ids match exactly. A click on such a link on the canvas selects the
+  layer on its page and zooms to it, or opens the variable in the Variables window; a web or mail link
+  opens in the browser. A link whose layer or variable was deleted is drawn struck through in red and
+  only says so when clicked; it is whole again when the layer or variable comes back.
 - Its layers are rebuilt from the source, so they are changed only through it: a layer moved,
   created or pasted into a document is refused (a plain paste with a layer of it selected goes on the
   page instead). A generated layer that is deleted comes back. The document is picked and moved whole.
@@ -1204,6 +1211,14 @@ Commands:
 - `node.set {id, props: {markdown}}`: replaces the source. One undo step.
 - `file.exportMarkdown {id?, path?}` → `{id, path, bytes}`, or `{id, format: "md", data}` (base64) without
   a path: the document's source, byte for byte. `id` (or the one selected layer) may be the document or a layer in it.
+- `document.followLink {url}` → `{layer}`, `{variable}` or `{url}`: follows a document's link as a click
+  does. Without a window a variable's link only reports the variable. A broken link is refused and
+  changes nothing.
+
+Documents are where a team writes the rules for its design (voice, spacing, which component to use
+when), so agents read them whole: the `design_documents` tool, and a `figcraft://markdown/{id}`
+resource per document in `resources/list`. The in-app agent is sent them with every conversation
+([harness](harness.md)).
 
 ### Sections, handoff and arrow keys
 
@@ -1361,9 +1376,10 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   starts in a new file, so control callers have a document). The Home screen then offers Restore
   last session.
 - `pref.keepUnsaved {on?}`: quitting the desktop app doesn't ask about unsaved changes: the files
-  that have them are kept as recovery copies and open again, still unsaved and without a path, at
-  the next start (off by default; a file that has a path comes back as an unsaved copy beside the
-  saved file). The copies are written first: when one can't be (a full disk, a folder it can't
+  that have them are kept as recovery copies and open again, still unsaved, at the next start (off
+  by default; a file that has a path comes back as that file, in its own tab, and saving writes
+  there; when another app wrote to the file since the document last read or saved it, the save
+  refuses to replace that until asked, as it would have before the quit). The copies are written first: when one can't be (a full disk, a folder it can't
   write to) the quit asks as usual, so nothing is lost without an answer. Closing a window that
   isn't the last still asks, and so does a quit when the app can't keep recovery copies
   (Preferences then says so). The message at the next start says the files are from the app's
@@ -2327,6 +2343,13 @@ only: a host stops hosting it, a guest leaves it.
   server says about its hosting, before publishing (`open`: no key needed; `idleDays`: how long
   files published without the key are kept unopened, null when they are kept). A server older
   than open hosting is reported as taking files only with its key.
+- `collab.embedCode {target?, id?}` → `{code, url}`: an `<iframe>` that shows the open file
+  read-only and live in another page, for a file shared online (`collab.share`) or published.
+  `target`: `file` (default), `frame` (layer `id`, default the one selected, zoomed to) or
+  `prototype` (played from frame `id`, default where Present starts). `url` is the server's
+  browser build (its `web_url`) at `embed`, with the file's view link in the fragment. Refused
+  when the file has no view link on a server, the server names no browser build, or is older
+  than embed codes ([`server.md`](server.md#embedding-a-file-in-another-page)).
 - `collab.files {refresh?}` → `{files: [{server, host, file, name, created, opened, shared, code,
   viewCode, state, expires, session, document, hasOwnerToken}], problems: [{server, host, state,
   reason}], max}`: **your online files**, the files this session (or, attached, the app with its
@@ -3076,6 +3099,7 @@ A name a tool or command doesn't take (`run_command {args}` for `params`, a step
 | `figcraft://comments` | Every open comment thread on every page, as JSON. |
 | `figcraft://node/{id}` (template) | One layer with children to depth 2; the link Copy link to selection copies. |
 | `figcraft://command/{id}` (template) | One command's docs, e.g. `figcraft://command/layout.add`. |
+| `figcraft://markdown/{id}` (template) | One Markdown document layer's source, whole, as `text/markdown`; any other layer is not found. `resources/list` lists one such resource per document in the file, named after it. |
 
 ## Prompts
 
