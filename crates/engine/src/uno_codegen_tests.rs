@@ -805,15 +805,20 @@ fn a_horizontal_wrap_is_a_flex_panel_with_row_and_column_gaps() {
 #[test]
 fn a_wrapping_frame_with_a_stroke_or_corners_draws_them_on_a_border_behind_its_panel() {
     let mut s = Session::new();
-    for (name, props) in [
-        ("stroke", json!({"wrap": true, "padding": 6, "fills": ["#FFFFFF"], "stroke": "#000000", "strokeWeight": 2})),
-        ("corners", json!({"wrap": true, "padding": 6, "fills": ["#FFFFFF"], "cornerRadius": 8})),
+    let stroke = json!({"wrap": true, "padding": 6, "fills": ["#FFFFFF"], "stroke": "#000000", "strokeWeight": 2, "strokeAlign": "inside"});
+    let mut excluded = stroke.clone();
+    excluded["strokesIncluded"] = json!(false);
+    for (name, props, padding) in [
+        // Included in the layout, an inside stroke adds to the padding, as FigCraft lays it out.
+        ("stroke", stroke, ".Padding(8)"),
+        ("stroke", excluded, ".Padding(6)"),
+        ("corners", json!({"wrap": true, "padding": 6, "fills": ["#FFFFFF"], "cornerRadius": 8}), ".Padding(6)"),
     ] {
         let f = row(&mut s, props);
         let code = uno(&mut s, f);
-        // The panel takes neither (it has no such properties) and keeps the padding and layout.
+        // The panel takes neither (it has no such properties) and keeps the layout, inset as in the design.
         let panel = chain(&code, "rowLayout");
-        assert!(code.contains("var rowLayout = new FlexPanel()") && panel.contains(&".Padding(6)".to_string()), "{name}: {code}");
+        assert!(code.contains("var rowLayout = new FlexPanel()") && panel.contains(&padding.to_string()), "{name}: {code}");
         assert!(!panel.iter().any(|c| c.starts_with(".Border") || c.starts_with(".CornerRadius") || c.starts_with(".Background")), "{name}: {code}");
         // A border behind it in a grid of the frame's size draws the box.
         let border = chain(&code, "rowBorder");
@@ -823,6 +828,11 @@ fn a_wrapping_frame_with_a_stroke_or_corners_draws_them_on_a_border_behind_its_p
         assert!(chain(&code, "row").contains(&".Width(200)".to_string()) && code.contains("var row = new Grid()"), "{name}: {code}");
         assert_eq!(adds(&code), ["row.Children.Add(rowBorder);", "rowLayout.Children.Add(a);", "row.Children.Add(rowLayout);"], "{name}: {code}");
     }
+    // Per-side weights add side by side (a `Padding` takes left, top, right, bottom).
+    let f = row(&mut s, json!({"wrap": true, "padding": 6, "stroke": "#000000", "strokeAlign": "inside"}));
+    set(&mut s, f, json!({"strokeTopWeight": 1, "strokeRightWeight": 2, "strokeBottomWeight": 3, "strokeLeftWeight": 4}));
+    let code = uno(&mut s, f);
+    assert!(chain(&code, "rowLayout").contains(&".Padding(10, 7, 8, 9)".to_string()), "{code}");
 }
 
 #[test]

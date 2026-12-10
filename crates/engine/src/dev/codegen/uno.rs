@@ -719,7 +719,10 @@ impl<'a> Gen<'a> {
             } else {
                 self.paint_box(&mut line, n, false, at);
             }
-            let inner = if behind { [pt, pr, pb, pl] } else { pad };
+            // With the border beside it, the layout insets its content as FigCraft's does: the
+            // padding, plus an inside stroke when strokes are included.
+            let (it, ir, ib, il) = figcraft_layout::insets(n, l);
+            let inner = if behind { [it, ir, ib, il] } else { pad };
             if grid {
                 grid_calls(&mut line, l, &tracks, inner);
             } else {
