@@ -63,6 +63,11 @@ pub fn sync(app: &mut FigApp, ctx: &egui::Context) {
         Some(Cue::Stop) => app.services.loop_stop(),
         None => {}
     }
+    // An output that failed after it started: as if it had refused the loop.
+    if app.timer_music.player.playing() && app.services.loop_failed() {
+        app.services.loop_stop();
+        app.timer_music.player.refused();
+    }
     if let Some(left) = left.filter(|_| app.timer_music.player.playing()) {
         crate::repaint_in(ctx, (left as f64 + 5.0) / 1000.0);
     }

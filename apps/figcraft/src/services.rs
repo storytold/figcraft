@@ -888,10 +888,20 @@ impl Services for Desktop {
         true
     }
     fn loop_play(&mut self, pcm: Arc<[f32]>, rate: u32, volume: f32) -> bool {
-        self.sound.play(pcm, rate, volume)
+        // An output that fails later wakes the window, so the music settings can say so.
+        let ctx = self.egui_ctx.clone();
+        let wake: crate::sound::Wake = Arc::new(move || {
+            if let Some(ctx) = &ctx {
+                ctx.request_repaint();
+            }
+        });
+        self.sound.play(pcm, rate, volume, wake)
     }
     fn loop_volume(&mut self, volume: f32) {
         self.sound.set_volume(volume);
+    }
+    fn loop_failed(&mut self) -> bool {
+        self.sound.failed()
     }
     fn loop_stop(&mut self) {
         self.sound.stop();

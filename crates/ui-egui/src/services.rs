@@ -159,6 +159,11 @@ pub trait Services {
     }
     /// The loop playing goes on at `volume` (0–1).
     fn loop_volume(&mut self, _volume: f32) {}
+    /// The loop [`Self::loop_play`] started isn't heard after all: its output failed once it was
+    /// started, or while it was still opening. The platform repaints when that happens.
+    fn loop_failed(&mut self) -> bool {
+        false
+    }
     /// Silence the loop playing, if any.
     fn loop_stop(&mut self) {}
 }

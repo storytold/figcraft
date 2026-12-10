@@ -12,11 +12,16 @@ use crate::Services;
 use crate::board_ui_tests::board;
 use crate::timer_music::{RATE, make};
 
-/// A sound output that keeps what it was asked ("play", "volume", "stop"), or refuses to play.
+/// A sound output that keeps what it was asked ("play", "volume", "stop"), or refuses to play,
+/// or fails once it started (`failed`, set by the test).
 struct Speaker {
-    log: Rc<RefCell<Vec<&'static str>>>,
+    log: Log,
     works: bool,
+    failed: Rc<std::cell::Cell<bool>>,
 }
+
+/// What the sound output was asked, in order.
+type Log = Rc<RefCell<Vec<&'static str>>>;
 
 impl Services for Speaker {
     fn sound(&self) -> bool {
@@ -33,13 +38,71 @@ impl Services for Speaker {
     fn loop_stop(&mut self) {
         self.log.borrow_mut().push("stop");
     }
+    fn loop_failed(&mut self) -> bool {
+        self.failed.get()
+    }
 }
 
-fn with_speaker(works: bool) -> (crate::layers_drag_tests::Ui, Rc<RefCell<Vec<&'static str>>>) {
+fn with_speaker(works: bool) -> (crate::layers_drag_tests::Ui, Log) {
+    let (u, log, _) = with_failing_speaker(works);
+    (u, log)
+}
+
+fn with_failing_speaker(works: bool) -> (crate::layers_drag_tests::Ui, Log, Rc<std::cell::Cell<bool>>) {
     let mut u = board();
     let log = Rc::new(RefCell::new(Vec::new()));
-    u.app.services = Box::new(Speaker { log: log.clone(), works });
-    (u, log)
+    let failed = Rc::new(std::cell::Cell::new(false));
+    u.app.services = Box::new(Speaker { log: log.clone(), works, failed: failed.clone() });
+    (u, log, failed)
+}
+
+/// An output that took the loop and failed afterwards (one that opens in the background) is
+/// silent as if it had refused it: the popover says so, and the next start asks again.
+#[test]
+fn an_output_that_fails_after_starting_is_silent() {
+    let (mut u, log, failed) = with_failing_speaker(true);
+    u.app.run("board.timer", json!({"action": "start"}));
+    u.frame(vec![]);
+    assert!(!u.app.timer_music.is_silent());
+    failed.set(true);
+    u.frame(vec![]);
+    assert!(u.app.timer_music.is_silent(), "the popover says there is no sound");
+    assert_eq!(*log.borrow(), ["play", "stop"], "what is left of the output is closed");
+    u.app.run("board.timer", json!({"action": "stop"}));
+    u.frame(vec![]);
+    assert_eq!(*log.borrow(), ["play", "stop"], "nothing more to stop");
+    failed.set(false);
+    u.app.run("board.timer", json!({"action": "start"}));
+    u.frame(vec![]);
+    assert_eq!(*log.borrow(), ["play", "stop", "play"], "asked again");
+    assert!(!u.app.timer_music.is_silent());
+}
+
+/// The volume slider in the music settings follows the arrow keys once it has the keyboard.
+#[test]
+fn the_volume_follows_the_arrow_keys() {
+    use egui::{Event, Key, Modifiers};
+    let (mut u, _) = with_speaker(true);
+    let ctx = u.ctx.clone();
+    let draw = |u: &mut crate::layers_drag_tests::Ui, events: Vec<Event>| {
+        let input =
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))), events, ..Default::default() };
+        ctx.run_ui(input, |ui| crate::timer_music::settings(&mut u.app, ui)).textures_delta.clear();
+    };
+    let press = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    let slider = egui::Id::unique("board_timer_music_volume");
+    draw(&mut u, vec![]);
+    ctx.memory_mut(|m| m.request_focus(slider));
+    draw(&mut u, vec![]);
+    let before = u.app.session.prefs.timer_music.volume;
+    draw(&mut u, vec![press(Key::ArrowRight)]);
+    let louder = u.app.session.prefs.timer_music.volume;
+    assert!(louder > before, "{before} → {louder}");
+    draw(&mut u, vec![press(Key::ArrowLeft), press(Key::ArrowLeft)]);
+    assert!(u.app.session.prefs.timer_music.volume < before);
+    draw(&mut u, vec![press(Key::End)]);
+    assert!(u.app.session.prefs.timer_music.volume > louder);
+    assert!(ctx.memory(|m| m.has_focus(slider)), "the arrows leave the keyboard on the slider");
 }
 
 #[test]
