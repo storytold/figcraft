@@ -29,7 +29,7 @@ impl Store {
             Ok(()) => {
                 let mut revoked = vec![(file.clone(), link)];
                 revoked.extend(self.team_unshared(&file).into_iter().map(|l| (file.clone(), l)));
-                Handled { reply: AdminReply::Done, revoked, removed: None, blocked: None }
+                Handled { revoked, ..Handled::from(AdminReply::Done) }
             }
             Err(reason) => AdminReply::Failed { reason }.into(),
         }
@@ -44,7 +44,7 @@ impl Backend for Store {
         let l = link.ok_or("this link isn't valid (it may have been revoked)")?;
         match l.expired(today) {
             Some(why) => Err(why),
-            None => Ok(Admission { access: l.access, link: Some(l.id.clone()) }),
+            None => Ok(Admission { access: l.access, link: Some(l.id.clone()), member: None }),
         }
     }
 
@@ -265,7 +265,7 @@ impl Backend for Store {
             Admin::Listing => AdminReply::Listing(self.listing(open)).into(),
             Admin::Reports => AdminReply::Reports(self.reports.clone()).into(),
             Admin::Block { ip } => match self.block(&ip, true) {
-                Ok(ip) => Handled { reply: AdminReply::Done, revoked: Vec::new(), removed: None, blocked: Some(ip) },
+                Ok(ip) => Handled { blocked: Some(ip), ..Handled::from(AdminReply::Done) },
                 Err(e) => failed(e),
             },
             Admin::Unblock { ip } => self.block(&ip, false).map_or_else(failed, |_| AdminReply::Done.into()),
@@ -291,7 +291,7 @@ impl Backend for Store {
                     Ok(()) => AdminReply::Done,
                     Err(reason) => AdminReply::Failed { reason },
                 };
-                Handled { reply, revoked: Vec::new(), removed: Some(file), blocked: None }
+                Handled { reply, removed: Some(file), ..Handled::from(AdminReply::Done) }
             }
         }
     }
