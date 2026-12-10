@@ -752,9 +752,12 @@ fn group_rows(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st:
     let members: Vec<&Variable> = view.in_collection(&coll.id).collect();
     let names: Vec<&str> = members.iter().map(|v| v.name.as_str()).collect();
     let list = groups(names.iter().copied());
-    if list.is_empty() {
-        // No group left (the last grouped variable went during the drag, say): none drags.
+    // A group drag ends once its group is gone (its variables deleted during the drag, say), so a
+    // group made later under that name never moves in its place.
+    if st.group_drag.as_ref().is_some_and(|(_, g)| !list.contains(g)) {
         st.group_drag = None;
+    }
+    if list.is_empty() {
         return;
     }
     // A drag whose release nothing saw ends before a row here takes it. (`keys` ends one on
