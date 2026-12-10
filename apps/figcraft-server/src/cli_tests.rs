@@ -218,6 +218,7 @@ fn parsing_the_members_commands() {
         parsed(&["members", "set", "a1", "--no-admin", "--members"]),
         Ok(Command::SetMember { id: "a1".into(), access: None, admin: Some(false) })
     );
+    assert_eq!(parsed(&["members", "device-link", "a1", "--days", "3", "--members"]), Ok(Command::DeviceLink { id: "a1".into(), days: Some(3) }));
     for bad in
         [&["members", "set", "a1", "--members"][..], &["members", "invite", "--days", "0", "--members"], &["members", "invite", "--uses", "-1"]]
     {
@@ -263,6 +264,11 @@ fn managing_the_team_from_the_command_line() {
     let ada = crate::members_tests::redeem(addr, &code, "Ada").unwrap().team.me;
     let list = run(Command::Members).unwrap();
     assert!(list.contains(&ada.id) && list.contains("Ada"), "{list}");
+    // A link to one more device of hers, for both the app and the browser: it signs in as her.
+    let device = run(Command::DeviceLink { id: ada.id.clone(), days: Some(3) }).unwrap();
+    let code = code_of(&device);
+    assert!(device.contains(&format!("&invite={code}&device=1")) && device.contains(&format!("%26invite%3D{code}%26device%3D1")), "{device}");
+    assert_eq!(crate::members_tests::redeem(addr, &code, "").unwrap().team.me.id, ada.id);
     let second = run(Command::Invite { access: Access::View, admin: false, uses: 1, days: None, label: "Bob".into() }).unwrap();
     let code = code_of(&second);
     assert!(second.contains(&format!("figcraft://team?server=ws://{addr}/&invite={code}")), "links name the running server: {second}");

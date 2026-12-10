@@ -51,7 +51,11 @@ Usage:
   figcraft-server members set ID [--access edit|comment|view] [--admin|--no-admin]
                                                  change a member (their open connections end)
   figcraft-server members rename ID NAME         rename a member
-  figcraft-server members remove ID              take a member out of the team (their key stops working)
+  figcraft-server members remove ID              take a member out of the team (their keys stop working)
+  figcraft-server members device-link ID [--days N]
+                                                 a link that adds one more device to a member (for
+                                                 one who lost theirs; works once, for 7 days unless
+                                                 told): prints its code and links
   figcraft-server projects [list]                the team's projects (with members = true)
   figcraft-server projects create NAME           a new project
   figcraft-server projects rename ID NAME        rename a project
@@ -119,6 +123,7 @@ pub enum Command {
     SetMember { id: String, access: Option<Access>, admin: Option<bool> },
     RenameMember { id: String, name: String },
     RemoveMember { id: String },
+    DeviceLink { id: String, days: Option<u64> },
     Projects,
     CreateProject { name: String },
     RenameProject { id: String, name: String },
@@ -232,6 +237,7 @@ pub fn parse_env(args: &[String], var: impl Fn(&str) -> Option<String>) -> Resul
         ["members", "set", _] => return Err("members set needs --access edit, comment or view, or --admin or --no-admin".into()),
         ["members", "rename", id, name] => Command::RenameMember { id: id.to_string(), name: name.to_string() },
         ["members", "remove", id] => Command::RemoveMember { id: id.to_string() },
+        ["members", "device-link", id] => Command::DeviceLink { id: id.to_string(), days },
         ["projects"] | ["projects", "list"] => Command::Projects,
         ["projects", "create", name] => Command::CreateProject { name: name.to_string() },
         ["projects", "rename", id, name] => Command::RenameProject { id: id.to_string(), name: name.to_string() },
@@ -383,9 +389,16 @@ pub fn run(cli: &Cli) -> Result<String, String> {
             other => unexpected(other),
         },
         Command::RemoveMember { id } => match admin(cfg, Admin::RemoveMember { id: id.clone() })? {
-            AdminReply::Done => Ok(format!("Removed member {id} from the team: their key no longer works, and they were disconnected.\n")),
+            AdminReply::Done => Ok(format!("Removed member {id} from the team: their keys no longer work, and they were disconnected.\n")),
             other => unexpected(other),
         },
+        Command::DeviceLink { id, days } => {
+            let expires = days.map(|d| store::now().saturating_add(d.saturating_mul(86_400)));
+            match admin(cfg, Admin::LinkDevice { member: Some(id.clone()), expires })? {
+                AdminReply::Invited(i) => device_linked(cfg, &i),
+                other => unexpected(other),
+            }
+        }
         Command::Projects => {
             let (files, projects) = team_projects(cfg)?;
             Ok(projects_table(&files, &projects))
@@ -784,11 +797,13 @@ fn why(reply: AdminReply) -> String {
 }
 
 /// The app link of an invitation to the team on `server`, `figcraft://team?server=…&invite=<code>`
-/// (with the server's certificate pin, `cert=`, as its other links have it), and the browser link
-/// to it in the browser build at `web` (`<web>#team=<the app link, escaped>`; none without one).
-/// The browser never sends an address's fragment to the web server.
-pub fn invitation_links(server: &Endpoint, web: &str, code: &str) -> (String, Option<String>) {
-    let link = format!("figcraft://team?server={}&{}invite={code}", server.url(), server.cert_pair());
+/// (with the server's certificate pin, `cert=`, as its other links have it; with `&device=1` for a
+/// link to one more device of a member), and the browser link to it in the browser build at `web`
+/// (`<web>#team=<the app link, escaped>`; none without one). The browser never sends an address's
+/// fragment to the web server.
+pub fn invitation_links(server: &Endpoint, web: &str, code: &str, device: bool) -> (String, Option<String>) {
+    let device = if device { "&device=1" } else { "" };
+    let link = format!("figcraft://team?server={}&{}invite={code}{device}", server.url(), server.cert_pair());
     let escaped: String = link
         .bytes()
         .map(|b| match b {
@@ -802,7 +817,7 @@ pub fn invitation_links(server: &Endpoint, web: &str, code: &str) -> (String, Op
 
 /// A new invitation, with its code and links: shown this once.
 fn invited(cfg: &Config, i: &InviteInfo) -> Result<String, String> {
-    let (link, browser) = invitation_links(&link_endpoint(cfg)?, &cfg.web()?, &i.code);
+    let (link, browser) = invitation_links(&link_endpoint(cfg)?, &cfg.web()?, &i.code, false);
     let uses = match i.max_uses {
         0 => "any number of people".to_string(),
         1 => "one person".to_string(),
@@ -820,6 +835,26 @@ fn invited(cfg: &Config, i: &InviteInfo) -> Result<String, String> {
         None => out.push_str("  (set web_url for a link that opens in the browser)\n"),
     }
     let _ = writeln!(out, "Send the link to whoever you invite: this is the only time the code is shown (the server keeps only a hash).");
+    Ok(out)
+}
+
+/// A new link to one more device of a member, with its code and links: shown this once.
+fn device_linked(cfg: &Config, i: &InviteInfo) -> Result<String, String> {
+    let (link, browser) = invitation_links(&link_endpoint(cfg)?, &cfg.web()?, &i.code, true);
+    let until = i.expires.map_or_else(String::new, |at| format!(", until {}", date(at)));
+    let mut out = String::new();
+    let _ = writeln!(out, "New link {}: {} ({} access{}); it works once{until}.", i.id, i.label, i.access.id(), if i.admin { ", admin" } else { "" });
+    let _ = writeln!(out, "  Code:    {}", i.code);
+    let _ = writeln!(out, "  App:     {link}");
+    match browser {
+        Some(b) => {
+            let _ = writeln!(out, "  Browser: {b}");
+        }
+        None => out.push_str("  (set web_url for a link that opens in the browser)\n"),
+    }
+    let _ = writeln!(out, "Send it to the member only: opened on their new device, it signs that device in as them, with their name and access.");
+    let _ = writeln!(out, "Their other devices keep working: to end those, remove the member and invite them again.");
+    let _ = writeln!(out, "This is the only time the code is shown (the server keeps only a hash).");
     Ok(out)
 }
 
