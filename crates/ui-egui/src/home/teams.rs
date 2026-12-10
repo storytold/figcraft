@@ -10,10 +10,10 @@
 //! without: a file's project is then the part of its name before " · ", and there are no project
 //! actions. Renaming a team file you have open renames it on its server too ([`renamed`]).
 //!
-//! Its Members page lists everyone; the team's admins also invite people (access, admin, how many
-//! may join, for how long, then copy the link: the browser's when the team has one), revoke open
-//! invitations, and change or remove members. Everyone may leave. The Join a team dialog takes an
-//! invitation link and a name; the browser opens it filled in from a page address with `#team=`.
+//! Its Members page ([`members`]) shows who is in the team and their roles; admins invite people in
+//! one click and change roles inline. The Join a team dialog takes an invitation link and a name
+//! (none for a link that adds this device to an existing member); the browser opens it filled in
+//! from a page address with `#team=`.
 //!
 //! Everything here acts through the `team.*` commands, sent without the window waiting for the
 //! server ([`FigApp::run_background`]), and reads what they left in the engine
@@ -24,20 +24,21 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use egui::{Align2, CornerRadius, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
-use figcraft_engine::figcraft_collab::message::{Access, InviteInfo, MemberInfo};
-use figcraft_engine::live::utc_date;
-use figcraft_engine::members::{JoinedTeam, TeamNow, project_of};
+use figcraft_engine::figcraft_collab::message::Access;
+use figcraft_engine::members::{JoinedTeam, MemberRole, TeamNow, project_of};
 use figcraft_engine::online::{same_server, server_host};
-use figcraft_engine::team::{TeamFile, team_link, web_link};
+use figcraft_engine::team::{TeamFile, parse_invitation, team_link, web_link};
 use serde_json::{Value, json};
 
 use crate::FigApp;
 use crate::a11y;
 use crate::home::{Section, focus_ring};
-use crate::i18n::{tr, tr_noop, trf, trn};
+use crate::i18n::{tr, trf, trn};
 use crate::icons::{self, Icon};
 use crate::theme::{Tokens, regular, semibold};
 use crate::widgets;
+
+mod members;
 
 const FILES: &str = "team.files";
 const MEMBERS: &str = "team.members";
@@ -49,16 +50,6 @@ const GAP: f32 = 16.0;
 const CARD_MIN: f32 = 180.0;
 const MAX_COLS: usize = 5;
 const CARD_TEXT: f32 = 42.0;
-/// A list row's height.
-const ROW: f32 = 36.0;
-
-/// How many people an invitation lets join (0: any number), with its label.
-const USES: [(u64, &str); 3] = [(1, tr_noop("One person")), (10, tr_noop("Up to 10 people")), (0, tr_noop("Any number"))];
-/// How long an invitation works (days; 0: until it is revoked), with its label.
-const DAYS: [(u64, &str); 4] = [(1, tr_noop("1 day")), (7, tr_noop("7 days")), (30, tr_noop("30 days")), (0, tr_noop("Never"))];
-/// What a member may do, as the members page says it.
-const ACCESS: [(Access, &str); 3] =
-    [(Access::Edit, tr_noop("Can edit")), (Access::Comment, tr_noop("Can comment")), (Access::View, tr_noop("View only"))];
 
 /// Which page of a team shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -113,22 +104,6 @@ enum Renaming {
     File { team: String, file: String },
 }
 
-/// The members page's invitation settings.
-#[derive(Clone, Debug)]
-struct InviteForm {
-    access: Access,
-    admin: bool,
-    /// Indices into [`USES`] and [`DAYS`].
-    uses: usize,
-    days: usize,
-}
-
-impl Default for InviteForm {
-    fn default() -> Self {
-        InviteForm { access: Access::Edit, admin: false, uses: 0, days: 1 }
-    }
-}
-
 /// UI state of the teams in the home screen.
 #[derive(Default)]
 pub struct TeamsUi {
@@ -150,16 +125,9 @@ pub struct TeamsUi {
     renaming: Option<(Renaming, String)>,
     /// Remove project… was chosen (team, id, name): the question shows.
     remove_project: Option<(String, String, String)>,
-    invite: InviteForm,
-    /// The invitation made last: its team, its link and the browser's.
-    made: Option<(String, String, Option<String>)>,
-    /// Leave… was chosen for this team (its server and name): the question shows.
-    leave: Option<(String, String)>,
-    /// Remove… was chosen for this member (team, id, name): the question shows.
-    remove: Option<(String, String, String)>,
-    /// Rename… was chosen for this member (team, id) and the name being typed.
-    rename: Option<(String, String, String)>,
     focus_rename: bool,
+    /// The Members page.
+    members: members::MembersUi,
 }
 
 /// The team whose page shows, if this computer is still a member.
@@ -179,6 +147,7 @@ pub fn go(app: &mut FigApp, server: &str, view: Narrow, page: Page) {
         // Asked when it shows.
         teams.drawn = None;
         teams.query.clear();
+        teams.members.clear_search();
     }
     app.ui.home_view.section = Section::Team;
     app.ui.home_view.file_query.clear();
@@ -407,7 +376,7 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, area: Rect, t: &Tokens) {
         a11y::container(ui, egui::accesskit::Role::Region, &team.team);
         match app.ui.teams.page {
             Page::Files => files_page(app, ui, t, &team),
-            Page::Members => members_page(app, ui, t, &team),
+            Page::Members => members::page(app, ui, t, &team),
         }
     });
 }
@@ -783,232 +752,7 @@ pub(crate) fn renamed(app: &mut FigApp, ctx: &egui::Context, name: &str) {
     app.run_background(ctx, "team.renameFile", params, Box::new(|_, ctx, _| ctx.request_repaint()));
 }
 
-// ---- the members page -------------------------------------------------------------------------
-
-/// What a member's row says after their name.
-fn member_detail(m: &MemberInfo) -> String {
-    let mut parts = vec![ACCESS.iter().find(|(a, _)| *a == m.access).map_or("", |(_, l)| tr(l)).to_string()];
-    if m.admin {
-        parts.push(tr("Admin").to_string());
-    }
-    if m.online {
-        parts.push(tr("Online now").to_string());
-    }
-    let date = utc_date(m.joined);
-    parts.push(trf("Joined {date}", &[("date", &date.get(..10).unwrap_or(&date))]));
-    parts.join(" · ")
-}
-
-/// What an invitation's row says.
-fn invite_detail(i: &InviteInfo) -> String {
-    let access = ACCESS.iter().find(|(a, _)| *a == i.access).map_or("", |(_, l)| tr(l));
-    let uses = match i.max_uses {
-        0 => trf("Joined with it: {count}", &[("count", &i.uses)]),
-        max => trf("Used {uses} of {max}", &[("uses", &i.uses), ("max", &max)]),
-    };
-    let ends = match i.expires {
-        Some(at) => {
-            let date = utc_date(at);
-            trf("Works until {date}", &[("date", &date.get(..10).unwrap_or(&date))])
-        }
-        None => tr("Works until revoked").to_string(),
-    };
-    let admin = if i.admin { format!(" · {}", tr("Admin")) } else { String::new() };
-    format!("{access}{admin} · {uses} · {ends}")
-}
-
-/// The team's members; for its admins also invitations and changes to members; Leave for all.
-fn members_page(app: &mut FigApp, ui: &mut Ui, t: &Tokens, team: &JoinedTeam) {
-    if link_button(ui, t, &trf("← {team}", &[("team", &team.team)])) {
-        app.ui.teams.page = Page::Files;
-        app.ui.teams.drawn = None;
-    }
-    let now = app.session.team_now(&team.server).cloned().unwrap_or_default();
-    let members = now.members.clone().unwrap_or_default();
-    heading(ui, t, &trf("Members of {team}", &[("team", &team.team)]));
-    widgets::label(ui, &format!("{} · {}", trf("Members: {count}", &[("count", &members.len())]), rights(team)), t.text_secondary);
-    problems(app, ui, t, team);
-    if app.session.waiting_for(MEMBERS) {
-        widgets::label(ui, tr("Asking the server…"), t.text_secondary);
-    }
-    egui::ScrollArea::vertical().id_salt("team_members").auto_shrink([false, false]).show(ui, |ui| {
-        ui.set_max_width(ui.available_width().min(720.0));
-        if team.admin {
-            invite_ui(app, ui, t, team);
-            let invites = now.invites.clone().unwrap_or_default();
-            ui.add_space(14.0);
-            ui.label(egui::RichText::new(tr("Open invitations")).font(semibold(14.0)).color(t.text));
-            if invites.is_empty() {
-                widgets::label(ui, tr("No invitation works now."), t.text_secondary);
-            }
-            for i in &invites {
-                invite_row(app, ui, t, team, i);
-            }
-        }
-        ui.add_space(14.0);
-        ui.label(egui::RichText::new(tr("Members")).font(semibold(14.0)).color(t.text));
-        for m in &members {
-            member_row(app, ui, t, team, m);
-        }
-        ui.add_space(18.0);
-        if widgets::button(ui, tr("Leave team…"), false, true).clicked() {
-            app.ui.teams.leave = Some((team.server.clone(), team.team.clone()));
-        }
-        widgets::label(ui, tr("Leaving takes your key out of the team: joining again needs a new invitation."), t.text_secondary);
-        ui.add_space(24.0);
-    });
-}
-
-/// Invite people: what they may do, whether they are admins, how many may join with the link and
-/// for how long; then the link to copy.
-fn invite_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens, team: &JoinedTeam) {
-    ui.add_space(10.0);
-    ui.label(egui::RichText::new(tr("Invite people")).font(semibold(14.0)).color(t.text));
-    let form = app.ui.teams.invite.clone();
-    let mut next = form.clone();
-    let segmented =
-        |ui: &mut Ui, labels: &[&str], at: usize| ui.allocate_ui(vec2(380.0, widgets::FIELD_H), |ui| widgets::segmented_text(ui, labels, at)).inner;
-    widgets::label(ui, tr("They may"), t.text_secondary);
-    let access: Vec<&str> = ACCESS.iter().map(|(_, l)| tr(l)).collect();
-    if let Some(i) = segmented(ui, &access, ACCESS.iter().position(|(a, _)| *a == form.access).unwrap_or(0)) {
-        next.access = ACCESS.get(i).map_or(Access::Edit, |(a, _)| *a);
-    }
-    if widgets::checkbox(ui, form.admin, tr("Admins: they may invite people and change members too")) {
-        next.admin = !form.admin;
-    }
-    widgets::label(ui, tr("Who may join with the link"), t.text_secondary);
-    let uses: Vec<&str> = USES.iter().map(|(_, l)| tr(l)).collect();
-    if let Some(i) = segmented(ui, &uses, form.uses) {
-        next.uses = i;
-    }
-    widgets::label(ui, tr("The link works for"), t.text_secondary);
-    let days: Vec<&str> = DAYS.iter().map(|(_, l)| tr(l)).collect();
-    if let Some(i) = segmented(ui, &days, form.days) {
-        next.days = i;
-    }
-    app.ui.teams.invite = next.clone();
-    let busy = app.session.waiting_for("team.invite");
-    ui.add_space(4.0);
-    if widgets::button(ui, if busy { tr("Making the link…") } else { tr("Make invitation link") }, true, !busy).clicked() {
-        let params = json!({
-            "team": team.server,
-            "access": next.access.id(),
-            "admin": next.admin,
-            "maxUses": USES.get(next.uses).map_or(1, |u| u.0),
-            "days": DAYS.get(next.days).map_or(7, |d| d.0),
-        });
-        let server = team.server.clone();
-        let done: crate::Done = Box::new(move |app, ctx, v| {
-            let link = v["link"].as_str().unwrap_or_default().to_string();
-            app.ui.teams.made = Some((server.clone(), link, v["web"].as_str().map(str::to_string)));
-            app.toast(tr("Invitation link made: copy it and send it to the people you invite"));
-            app.run_background(ctx, INVITES, json!({"team": server}), Box::new(|_, ctx, _| ctx.request_repaint()));
-        });
-        app.run_background(ui.ctx(), "team.invite", params, done);
-    }
-    let made = app.ui.teams.made.clone().filter(|(s, _, _)| same_server(s, &team.server));
-    if let Some((_, link, web)) = made {
-        let shown = web.clone().unwrap_or_else(|| link.clone());
-        ui.horizontal(|ui| {
-            let w = (ui.available_width() - 200.0).max(120.0);
-            ui.label(egui::RichText::new(widgets::elide(ui, &shown, w)).font(regular(10.5)).monospace());
-            if widgets::button(ui, tr("Copy link"), true, true).clicked() {
-                app.clipboard_set_text(&shown);
-                app.toast(tr("Invitation link copied"));
-            }
-            if web.is_some() && widgets::button(ui, tr("Copy app link"), false, true).clicked() {
-                app.clipboard_set_text(&link);
-                app.toast(tr("Invitation link copied"));
-            }
-        });
-        widgets::label(
-            ui,
-            tr("Anyone with this link can join until it is used up or stops working: send it only to the people you invite."),
-            t.text_secondary,
-        );
-    }
-}
-
-/// An open invitation: what it gives, how often it was used, until when; Revoke.
-fn invite_row(app: &mut FigApp, ui: &mut Ui, t: &Tokens, team: &JoinedTeam, i: &InviteInfo) {
-    ui.horizontal(|ui| {
-        let name = if i.label.is_empty() { tr("Invitation") } else { i.label.as_str() };
-        ui.vertical(|ui| {
-            ui.label(egui::RichText::new(name).font(regular(12.0)).color(t.text));
-            widgets::label(ui, &invite_detail(i), t.text_secondary);
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let busy = app.session.waiting_for("team.revokeInvite");
-            if widgets::button(ui, tr("Revoke"), false, !busy).on_hover_text(trf("Revoke {name}", &[("name", &name)])).clicked() {
-                let done: crate::Done = Box::new(|app, ctx, _| {
-                    app.toast(tr("Invitation revoked: nobody joins with it any more"));
-                    ctx.request_repaint();
-                });
-                app.run_background(ui.ctx(), "team.revokeInvite", json!({"team": team.server, "id": i.id}), done);
-            }
-        });
-    });
-}
-
-/// A member: their name and what they may do; a menu with what you may change about them.
-fn member_row(app: &mut FigApp, ui: &mut Ui, t: &Tokens, team: &JoinedTeam, m: &MemberInfo) {
-    let me = m.id == team.member;
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
-    let name = if me { trf("{name} (you)", &[("name", &m.name)]) } else { m.name.clone() };
-    let detail = member_detail(m);
-    let more = Rect::from_center_size(pos2(r.max.x - 18.0, r.center().y), vec2(24.0, 24.0));
-    let row = crate::home::FileRow {
-        mark: Some((if m.online { Icon::LiveShared } else { Icon::LivePrivate }, if m.online { t.success } else { t.icon_secondary })),
-        name: &name,
-        ink: t.text,
-        detail: &detail,
-        detail_size: 11.0,
-        detail_ink: t.text_secondary,
-    };
-    crate::home::file_row(ui, t, r.with_max_x(more.min.x - 4.0), &resp, &row);
-    if !(team.admin || me) {
-        return;
-    }
-    let label = trf("Actions for {name}", &[("name", &m.name)]);
-    let mresp = ui.interact(more, Id::unique(("team_member_more", &team.server, &m.id)), Sense::click()).on_hover_text(&label);
-    a11y::menu_button(&mresp, &label, a11y::menu_open(&mresp));
-    if mresp.hovered() {
-        ui.painter().rect_filled(more, CornerRadius::same(5), t.pressed);
-    }
-    focus_ring(ui, t, more, &mresp, 5);
-    icons::paint(ui.painter(), widgets::icon_glyph_rect(more), Icon::Dots, t.icon);
-    let set = |app: &mut FigApp, ctx: &egui::Context, access: Access, admin: bool| {
-        let params = json!({"team": team.server, "id": m.id, "access": access.id(), "admin": admin});
-        let said = trf("{name} changed: their open files close, and they join again as they may now", &[("name", &m.name)]);
-        app.run_background(ctx, "team.setMember", params, Box::new(move |app, _, _| app.toast(said)));
-    };
-    crate::right::menu_popup(&mresp).width(240.0).show(|ui| {
-        let ctx = ui.ctx().clone();
-        if team.admin {
-            for (access, label) in ACCESS {
-                if crate::right::menu_check(ui, m.access == access, tr(label), "") && m.access != access {
-                    set(app, &ctx, access, m.admin);
-                    ui.close();
-                }
-            }
-            let admin = if m.admin { tr("Remove admin rights") } else { tr("Make admin") };
-            if crate::right::menu_item(ui, admin, "") {
-                set(app, &ctx, m.access, !m.admin);
-                ui.close();
-            }
-            widgets::separator(ui);
-        }
-        if crate::right::menu_item(ui, tr("Rename…"), "") {
-            app.ui.teams.rename = Some((team.server.clone(), m.id.clone(), m.name.clone()));
-            app.ui.teams.focus_rename = true;
-            ui.close();
-        }
-        if team.admin && !me && crate::right::menu_item(ui, tr("Remove from team…"), "") {
-            app.ui.teams.remove = Some((team.server.clone(), m.id.clone(), m.name.clone()));
-            ui.close();
-        }
-    });
-}
+// ---- leaving --------------------------------------------------------------------------------
 
 /// Leave the team on `server` (`forget`: drop it here whatever its server says).
 fn leave(app: &mut FigApp, ctx: &egui::Context, server: &str, name: &str, forget: bool) {
@@ -1025,37 +769,30 @@ fn leave(app: &mut FigApp, ctx: &egui::Context, server: &str, name: &str, forget
 /// Escape closes the teams' dialogs.
 fn dialog_keys(app: &mut FigApp, ctx: &egui::Context) {
     let s = &mut app.ui.teams;
-    let open = s.join.is_some()
-        || s.new_project.is_some()
-        || s.renaming.is_some()
-        || s.remove_project.is_some()
-        || s.leave.is_some()
-        || s.remove.is_some()
-        || s.rename.is_some();
+    let open = s.join.is_some() || s.new_project.is_some() || s.renaming.is_some() || s.remove_project.is_some() || s.members.dialog_open();
     if open && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-        let (join, new_project) = (s.join.is_some(), s.new_project.is_some());
-        if join {
-            app.cancel_background("team.join");
-        }
-        if new_project {
-            app.cancel_background("team.createProject");
+        for cmd in ["team.join", "team.createProject", "team.linkDevice"] {
+            app.cancel_background(cmd);
         }
         let s = &mut app.ui.teams;
-        (s.join, s.new_project, s.renaming, s.remove_project, s.leave, s.remove, s.rename) = (None, None, None, None, None, None, None);
+        (s.join, s.new_project, s.renaming, s.remove_project) = (None, None, None, None);
+        s.members.close_dialogs();
     }
 }
 
-/// Join a team, New project, the questions before removing a project, leaving or removing
-/// someone, and the rename dialogs.
+/// Join a team, New project, the question before removing a project, the rename dialogs, and the
+/// Members page's.
 pub fn dialogs(app: &mut FigApp, ctx: &egui::Context) {
     dialog_keys(app, ctx);
     join_dialog(app, ctx);
     new_project_dialog(app, ctx);
     confirm_dialogs(app, ctx);
-    rename_dialog(app, ctx);
     renaming_dialog(app, ctx);
+    members::dialogs(app, ctx);
 }
 
+/// Join a team: the invitation link and your name in the team. A link that adds this device to an
+/// existing member asks no name: it says so instead.
 fn join_dialog(app: &mut FigApp, ctx: &egui::Context) {
     let Some(mut form) = app.ui.teams.join.take() else { return };
     let t = Tokens::get(ctx);
@@ -1067,6 +804,9 @@ fn join_dialog(app: &mut FigApp, ctx: &egui::Context) {
         form.error = app.ui.last_error.clone();
         form.focus_name = form.error.as_deref().is_some_and(|e| e.contains("goes by"));
     }
+    let device = parse_invitation(form.link.trim()).ok().filter(|i| i.device);
+    // The team this device is in on that server already, if it is: the link's member takes its place.
+    let had = device.as_ref().and_then(|i| app.session.teams().iter().find(|t| same_server(&t.server, &i.server)).cloned());
     let (mut open, mut go, mut cancel) = (true, false, false);
     crate::dialogs::window(tr("Join a team"), ctx).id(Id::unique("team_join_dialog")).open(&mut open).show(ctx, |ui| {
         ui.set_width(380.0);
@@ -1078,32 +818,66 @@ fn join_dialog(app: &mut FigApp, ctx: &egui::Context) {
         if std::mem::take(&mut form.focus) {
             resp.request_focus();
         }
-        widgets::label(ui, tr("Your name in the team"), t.text_secondary);
-        let named = widgets::text_input(ui, Id::unique("team_join_name"), &mut form.name, 380.0, tr("Your name"));
-        a11y::text(&named, tr("Your name in the team"), &form.name);
-        if std::mem::take(&mut form.focus_name) {
-            named.request_focus();
+        let mut named = None;
+        match (&device, &had) {
+            (Some(_), Some(had)) => {
+                let about = trf("This link adds this device to {team} as an existing member: you keep your name and role.", &[("team", &had.team)]);
+                widgets::label(ui, &about, t.text);
+                widgets::label(
+                    ui,
+                    &trf("This device is in {team} as {name} now: the link's member takes that place.", &[("team", &had.team), ("name", &had.name)]),
+                    t.text_secondary,
+                );
+            }
+            (Some(i), None) => {
+                let about = trf(
+                    "This link adds this device to the team on {server} as an existing member: you keep your name and role.",
+                    &[("server", &server_host(&i.server))],
+                );
+                widgets::label(ui, &about, t.text);
+            }
+            (None, _) => {
+                widgets::label(ui, tr("Your name in the team"), t.text_secondary);
+                let r = widgets::text_input(ui, Id::unique("team_join_name"), &mut form.name, 380.0, tr("Your name"));
+                a11y::text(&r, tr("Your name in the team"), &form.name);
+                if std::mem::take(&mut form.focus_name) {
+                    r.request_focus();
+                }
+                named = Some(r);
+            }
         }
         if let Some(why) = &form.error {
             widgets::label(ui, why, t.danger);
         }
-        let enter = (resp.lost_focus() || named.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let left = resp.lost_focus() || named.as_ref().is_some_and(egui::Response::lost_focus);
+        let enter = left && ui.input(|i| i.key_pressed(egui::Key::Enter));
         widgets::label(ui, tr("This app keeps a key of its own for the team: there is no password to remember."), t.text_secondary);
-        let ready = !form.link.trim().is_empty() && !form.name.trim().is_empty() && !busy;
+        let ready = !form.link.trim().is_empty() && (device.is_some() || !form.name.trim().is_empty()) && !busy;
+        let label = match (device.is_some(), busy) {
+            (true, true) => tr("Adding…"),
+            (true, false) => tr("Add this device"),
+            (false, true) => tr("Joining…"),
+            (false, false) => tr("Join"),
+        };
         ui.horizontal(|ui| {
-            go = widgets::button(ui, if busy { tr("Joining…") } else { tr("Join") }, true, ready).clicked() || (enter && ready);
+            go = widgets::button(ui, label, true, ready).clicked() || (enter && ready);
             cancel = widgets::button(ui, tr("Cancel"), false, true).clicked();
         });
     });
     if go {
         let done: crate::Done = Box::new(|app, _, v| {
             app.ui.teams.join = None;
-            app.toast(trf("You joined {team}", &[("team", &v["name"].as_str().unwrap_or_default())]));
+            let team = v["name"].as_str().unwrap_or_default();
+            app.toast(if v["device"] == true {
+                trf("This device is in {team} now, as {name}", &[("team", &team), ("name", &v["me"].as_str().unwrap_or_default())])
+            } else {
+                trf("You joined {team}", &[("team", &team)])
+            });
             if let Some(server) = v["team"].as_str() {
                 go_to(app, server);
             }
         });
-        let params = json!({"link": form.link.trim(), "name": form.name.trim()});
+        let params = if device.is_some() { json!({"link": form.link.trim()}) } else { json!({"link": form.link.trim(), "name": form.name.trim()}) };
         (form.asked, form.error) = (true, None);
         app.ui.last_error = None;
         app.ui.teams.join = Some(form);
@@ -1187,7 +961,7 @@ fn new_project_dialog(app: &mut FigApp, ctx: &egui::Context) {
     }
 }
 
-/// The questions before removing a project, leaving a team and removing someone from it.
+/// The question before removing a project.
 fn confirm_dialogs(app: &mut FigApp, ctx: &egui::Context) {
     let t = Tokens::get(ctx);
     if let Some((server, id, name)) = app.ui.teams.remove_project.take() {
@@ -1213,79 +987,6 @@ fn confirm_dialogs(app: &mut FigApp, ctx: &egui::Context) {
         } else if open && !cancel {
             app.ui.teams.remove_project = Some((server, id, name));
         }
-    }
-    if let Some((server, name)) = app.ui.teams.leave.take() {
-        let (mut open, mut go, mut cancel) = (true, false, false);
-        crate::dialogs::window(tr("Leave team"), ctx).id(Id::unique("team_leave")).open(&mut open).show(ctx, |ui| {
-            ui.set_width(380.0);
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-            widgets::label(ui, &trf("Leave {team}?", &[("team", &name)]), t.text);
-            widgets::label(
-                ui,
-                tr("Your key stops opening the team's files, and this computer forgets it. Joining again needs a new invitation."),
-                t.danger,
-            );
-            ui.horizontal(|ui| {
-                go = widgets::button(ui, tr("Leave"), true, true).clicked();
-                cancel = widgets::button(ui, tr("Cancel"), false, true).clicked();
-            });
-        });
-        if go {
-            leave(app, ctx, &server, &name, false);
-        } else if open && !cancel {
-            app.ui.teams.leave = Some((server, name));
-        }
-    }
-    if let Some((server, id, name)) = app.ui.teams.remove.take() {
-        let (mut open, mut go, mut cancel) = (true, false, false);
-        crate::dialogs::window(tr("Remove from team"), ctx).id(Id::unique("team_remove")).open(&mut open).show(ctx, |ui| {
-            ui.set_width(380.0);
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-            widgets::label(ui, &trf("Remove {name} from the team?", &[("name", &name)]), t.text);
-            widgets::label(
-                ui,
-                tr("Their key stops working and their open files close (they keep their copies). They can only come back with a new invitation."),
-                t.danger,
-            );
-            ui.horizontal(|ui| {
-                go = widgets::button(ui, tr("Remove"), true, true).clicked();
-                cancel = widgets::button(ui, tr("Cancel"), false, true).clicked();
-            });
-        });
-        if go {
-            let said = trf("{name} was removed from the team", &[("name", &name)]);
-            app.run_background(ctx, "team.removeMember", json!({"team": server, "id": id}), Box::new(move |app, _, _| app.toast(said)));
-        } else if open && !cancel {
-            app.ui.teams.remove = Some((server, id, name));
-        }
-    }
-}
-
-fn rename_dialog(app: &mut FigApp, ctx: &egui::Context) {
-    let Some((server, id, mut name)) = app.ui.teams.rename.take() else { return };
-    let t = Tokens::get(ctx);
-    let focus = std::mem::take(&mut app.ui.teams.focus_rename);
-    let (mut open, mut go, mut cancel) = (true, false, false);
-    crate::dialogs::window(tr("Rename member"), ctx).id(Id::unique("team_rename")).open(&mut open).show(ctx, |ui| {
-        ui.set_width(380.0);
-        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-        widgets::label(ui, tr("The name everyone in the team sees on their cursor and comments."), t.text_secondary);
-        let resp = widgets::text_input(ui, Id::unique("team_rename_name"), &mut name, 380.0, tr("Name"));
-        a11y::text(&resp, tr("Name"), &name);
-        if focus {
-            resp.request_focus();
-        }
-        go = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        ui.horizontal(|ui| {
-            go |= widgets::button(ui, tr("Rename"), true, !name.trim().is_empty()).clicked();
-            cancel = widgets::button(ui, tr("Cancel"), false, true).clicked();
-        });
-    });
-    if go && !name.trim().is_empty() {
-        let params = json!({"team": server, "id": id, "name": name.trim()});
-        app.run_background(ctx, "team.rename", params, Box::new(|_, ctx, _| ctx.request_repaint()));
-    } else if open && !cancel {
-        app.ui.teams.rename = Some((server, id, name));
     }
 }
 
@@ -1345,7 +1046,7 @@ pub fn inspect(app: &FigApp) -> Value {
                 "files": files.map(|f| f.iter().map(|f| json!({"file": f.file, "name": f.name, "project": project(f)})).collect::<Vec<_>>()),
                 "keepsProjects": now.is_some_and(kept),
                 "projects": groups.map(|g| g.into_iter().filter(|g| g.view != Narrow::Loose).map(|g| g.name).collect::<Vec<_>>()),
-                "members": now.and_then(|n| n.members.as_ref()).map(|m| m.iter().map(|m| json!({"id": m.id, "name": m.name, "detail": member_detail(m)})).collect::<Vec<_>>()),
+                "members": now.and_then(|n| n.members.as_ref()).map(|m| m.iter().map(|m| json!({"id": m.id, "name": m.name, "role": MemberRole::of(m.access, m.admin).id(), "online": m.online})).collect::<Vec<_>>()),
                 "invites": now.and_then(|n| n.invites.as_ref()).map(Vec::len),
                 "removed": now.is_some_and(|n| n.removed),
                 "problem": now.and_then(|n| n.problem.as_deref()),
@@ -1366,14 +1067,13 @@ pub fn inspect(app: &FigApp) -> Value {
         "noProject": loose,
         "teams": teams,
         "joinDialog": s.join.is_some(),
+        "joinAddsDevice": s.join.as_ref().is_some_and(|j| parse_invitation(j.link.trim()).is_ok_and(|i| i.device)),
         "newProject": s.new_project.as_ref().map(|n| json!({"name": n.name, "error": n.error})),
         "renaming": s.renaming.as_ref().map(|(what, name)| match what {
             Renaming::Project { id, .. } => json!({"project": id, "name": name}),
             Renaming::File { file, .. } => json!({"file": file, "name": name}),
         }),
         "confirmRemoveProject": s.remove_project.as_ref().map(|r| &r.2),
-        "invitationMade": s.made.is_some(),
-        "confirmLeave": s.leave.as_ref().map(|l| &l.1),
-        "confirmRemove": s.remove.as_ref().map(|r| &r.2),
+        "membersPage": s.members.inspect(),
     })
 }

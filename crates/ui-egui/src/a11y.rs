@@ -1048,6 +1048,15 @@ pub fn text(resp: &Response, label: &str, value: &str) {
     });
 }
 
+/// A text field showing `value` to read, select and copy, not to change (a link made for you).
+pub fn read_only_text(resp: &Response, label: &str, value: &str) {
+    node(resp, label, |n| {
+        n.set_role(Role::TextInput);
+        n.set_value(value);
+        n.set_read_only();
+    });
+}
+
 /// A dropdown showing `value`, open when `expanded`.
 pub fn combo(resp: &Response, label: &str, value: &str, expanded: bool) {
     // An unlabelled dropdown goes by what it shows.

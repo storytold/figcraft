@@ -229,6 +229,25 @@ fn lit_row(
     resp
 }
 
+/// A menu item for something that can't be taken back (Remove from team…): its label in the
+/// theme's danger colour, lined up with the check items around it; highlighted like any other row.
+pub fn menu_item_danger(ui: &mut Ui, label: &str) -> bool {
+    let t = Tokens::get(ui.ctx());
+    let text = ui.painter().layout_no_wrap(format!("    {label}"), regular(11.5), Color32::PLACEHOLDER);
+    let w = ui.available_width().max(menu_row_width(text.size().x, 0.0).ceil());
+    let (r, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
+    a11y::menu_item(&resp, label, "", None);
+    a11y::own_focus(&resp);
+    let lit = resp.hovered() || resp.has_focus();
+    if lit {
+        ui.painter().rect_filled(r, CornerRadius::same(5), t.menu_hover);
+    }
+    let col = if lit { t.menu_text } else { t.danger };
+    let x = if crate::widgets::rtl(ui) { r.max.x - MENU_PAD - text.size().x } else { r.min.x + MENU_PAD };
+    ui.painter().galley(pos2(x, r.center().y - text.size().y / 2.0), text, col);
+    resp.clicked()
+}
+
 /// A menu item with a check mark when `on` (the unchecked ones line up with it).
 pub fn menu_check(ui: &mut Ui, on: bool, label: &str, shortcut: &str) -> bool {
     marked_row(ui, Some(on), label, shortcut)

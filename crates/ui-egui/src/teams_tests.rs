@@ -6,13 +6,18 @@
 //! asks only a name and shows the new, empty project; a card's menu moves its file to another
 //! project and renames it; a project is renamed and, asked first, removed; renaming an open team
 //! file renames it on the server; a server older than projects groups by name and offers no project
-//! actions; the members page lets an admin make an invitation link (the browser's), copy and revoke
-//! it, and anyone leave; the Join a team dialog, opened from a browser invitation, joins and shows
-//! the team; and the Share popover of a team file copies its link, never the key.
+//! actions; the Members page says who is in the team and what each may do: one click makes and
+//! copies an invitation link (the browser's) with the default role, Change… sets its limits, open
+//! invitations are revoked, a role dropdown changes a member (the last admin's is locked; lowering
+//! your own asks first; removing someone asks first), a search shows for many people, and Use on
+//! another device… shows a link to copy; anyone leaves; the Join a team dialog, opened from a
+//! browser invitation, joins and shows the team, and asks no name for a device link; and the Share
+//! popover of a team file copies its link, never the key.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use egui::accesskit::{Node, Role as A11yRole};
 use egui::{Event, Key, PointerButton, Pos2, Shape};
 use figcraft_engine::figcraft_collab::message::{
     Access, Admin, AdminReply, ClientMsg, FileInfo, InviteInfo, MemberInfo, Membership, ProjectFile, ProjectInfo, TeamFile, TeamInfo,
@@ -20,7 +25,7 @@ use figcraft_engine::figcraft_collab::message::{
 use figcraft_engine::live::{
     Event as LiveEvent, HostOptions, LiveLink, NetReply, NetRequest, Presence, PublishOptions, Published, Role, SessionInfo,
 };
-use figcraft_engine::team::{invite_web_link, member_link, parse_invite};
+use figcraft_engine::team::{device_web_link, invite_web_link, member_link, parse_invitation, parse_invite};
 use serde_json::json;
 
 use crate::live_tests::{Harness, has_text, text_center, texts};
@@ -31,6 +36,7 @@ const WEB: &str = "https://studio.example/app/";
 const KEY: &str = "MemberKeyMemberKey0001";
 const LAB_KEY: &str = "LabKeyLabKeyLabKey0001";
 const CODE: &str = "InviteCodeInviteCode01";
+const DEVICE_CODE: &str = "DeviceCodeDeviceCode01";
 
 /// What the scripted servers keep and were asked.
 #[derive(Default)]
@@ -43,6 +49,8 @@ struct Script {
     /// Files put in the team.
     published: Vec<PublishOptions>,
     invites: Vec<InviteInfo>,
+    /// Studio's members (you are `m1`).
+    members: Vec<MemberInfo>,
     /// Member requests: the server and what was asked.
     asked: Vec<(String, Option<Admin>)>,
     redeemed: Vec<(String, String, String)>,
@@ -61,6 +69,10 @@ fn me(admin: bool) -> MemberInfo {
     MemberInfo { id: "m1".into(), name: "Ada".into(), access: Access::Edit, admin, joined: 1_790_000_000, online: true }
 }
 
+fn person(id: &str, name: &str, access: Access, admin: bool) -> MemberInfo {
+    MemberInfo { id: id.into(), name: name.into(), access, admin, joined: 1_790_000_000, online: false }
+}
+
 fn team_of(server: &str) -> TeamInfo {
     let (name, web, admin) = if server == STUDIO { ("Studio", WEB, true) } else { ("Lab", "", false) };
     TeamInfo { name: name.into(), web: web.into(), me: me(admin) }
@@ -75,6 +87,17 @@ fn about_projects(r: &Admin) -> bool {
 }
 
 impl Script {
+    /// Who you are on `server` now (on Studio, as its member list says).
+    fn team_info(&self, server: &str) -> TeamInfo {
+        let mut info = team_of(server);
+        if server == STUDIO
+            && let Some(m) = self.members.iter().find(|m| m.id == "m1")
+        {
+            info.me = m.clone();
+        }
+        info
+    }
+
     fn files_of(&self, server: &str) -> Vec<TeamFile> {
         self.files.iter().find(|(s, _)| s == server).map(|(_, f)| f.clone()).unwrap_or_default()
     }
@@ -118,12 +141,38 @@ impl Script {
                 }
                 AdminReply::Done
             }
-            Admin::Members => AdminReply::Members(vec![
-                team_of(server).me,
-                MemberInfo { id: "m2".into(), name: "Grace".into(), access: Access::View, admin: false, joined: 1_790_000_000, online: false },
-            ]),
+            Admin::Members if server == STUDIO => AdminReply::Members(self.members.clone()),
+            Admin::Members => AdminReply::Members(vec![team_of(server).me, person("m2", "Grace", Access::View, false)]),
+            Admin::SetMember { id, access, admin } => {
+                self.members.iter_mut().filter(|m| m.id == id).for_each(|m| (m.access, m.admin) = (access, admin));
+                AdminReply::Done
+            }
+            Admin::RemoveMember { id } => {
+                self.members.retain(|m| m.id != id);
+                AdminReply::Done
+            }
+            Admin::LinkDevice { member, expires } => {
+                let whose = member.unwrap_or_else(|| "m1".into());
+                let Some(m) = self.members.iter().find(|m| m.id == whose).cloned() else {
+                    return AdminReply::Failed { reason: "the team has no member with that id".into() };
+                };
+                let made = InviteInfo {
+                    id: format!("d{}", self.invites.len() + 1),
+                    code: DEVICE_CODE.into(),
+                    access: m.access,
+                    admin: m.admin,
+                    label: format!("Another device for {}", m.name),
+                    uses: 0,
+                    max_uses: 1,
+                    expires: expires.or(Some(1_790_604_800)),
+                    created: 1,
+                };
+                self.invites.push(made.clone());
+                AdminReply::Invited(made)
+            }
             Admin::Invite { access, admin, label, max_uses, expires } => {
-                let made = InviteInfo { id: "i1".into(), code: CODE.into(), access, admin, label, uses: 0, max_uses, expires, created: 1 };
+                let id = format!("i{}", self.invites.len() + 1);
+                let made = InviteInfo { id, code: CODE.into(), access, admin, label, uses: 0, max_uses, expires, created: 1 };
                 self.invites.push(made.clone());
                 AdminReply::Invited(made)
             }
@@ -161,12 +210,16 @@ impl LiveLink for Link {
             return Err("the server refused: that message couldn't be read".into());
         }
         let reply = req.map(|r| s.answer(server, r));
-        Ok((team_of(server), reply))
+        Ok((s.team_info(server), reply))
     }
     fn redeem(&mut self, server: &str, code: &str, name: &str) -> Result<Membership, String> {
         self.0.lock().unwrap().redeemed.push((server.into(), code.into(), name.into()));
         if name == "Grace" {
             return Err(format!("the server refused: someone in the team already goes by {name}: choose another name"));
+        }
+        // A device link: the member it was made for, whatever the name.
+        if code == DEVICE_CODE {
+            return Ok(Membership { key: format!("{KEY}d"), team: team_of(server) });
         }
         Ok(Membership { key: KEY.into(), team: team_of(server) })
     }
@@ -214,6 +267,8 @@ fn harness(teams: &[(&str, &str)]) -> (Harness, Shared) {
     sc.projects =
         vec![ProjectInfo { id: "p2".into(), name: "Archive".into(), created: 1 }, ProjectInfo { id: "p1".into(), name: "Hike".into(), created: 1 }];
     sc.placed = [("f1", "p1"), ("f2", "p1")].into_iter().map(|(f, p)| (f.to_string(), p.to_string())).collect();
+    let admin = teams.first().is_some_and(|(s, _)| *s == STUDIO);
+    sc.members = vec![me(admin), person("m2", "Grace", Access::View, false)];
     drop(sc);
     h.app.session.live.install(Box::new(Link(script.clone())));
     h.app.services = Box::new(Clipboard(script.clone()));
@@ -302,48 +357,243 @@ fn a_card_opens_its_file_with_the_members_key() {
     no_key(&h);
 }
 
-#[test]
-fn an_admin_makes_copies_and_revokes_an_invitation_and_anyone_leaves() {
-    let (mut h, script) = harness(&[(STUDIO, KEY), (LAB, LAB_KEY)]);
+/// The AccessKit tree a screen reader would get now.
+fn a11y_tree(h: &mut Harness) -> Vec<Node> {
+    h.ctx.enable_accesskit();
+    h.frame(vec![]);
+    let out = h.frame_output(vec![]);
+    out.platform_output.accesskit_update.expect("an AccessKit update").nodes.into_iter().map(|(_, n)| n).collect()
+}
+
+fn named<'a>(nodes: &'a [Node], label: &str) -> &'a Node {
+    nodes.iter().find(|n| n.label() == Some(label)).unwrap_or_else(|| panic!("nothing named {label:?}"))
+}
+
+/// The middle of the control named `label`.
+fn center_of(h: &mut Harness, label: &str) -> Pos2 {
+    let b = named(&a11y_tree(h), label).bounds().expect("bounds");
+    Pos2::new(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
+}
+
+/// Studio's Members page, as its admin (or, with `admin` false, as a member who isn't one), with
+/// `members` in the team (you are `m1`, Ada).
+fn members_page(admin: bool, members: Vec<MemberInfo>) -> (Harness, Shared) {
+    let (mut h, script) = harness(&[(STUDIO, KEY)]);
+    script.lock().unwrap().members = members;
+    h.app.session.prefs.teams[0].admin = admin;
     let shapes = h.frames(1);
     let shapes = click(&mut h, &shapes, "Studio");
-    let shapes = click(&mut h, &shapes, "Members");
-    for t in ["Members of Studio", "Ada (you)", "Grace", "Invite people", "Open invitations", "Leave team…"] {
-        assert!(has_text(&shapes, t), "the members page shows {t:?}");
+    click(&mut h, &shapes, "Members");
+    h.frames(3);
+    (h, script)
+}
+
+/// What Studio was asked to make an invitation with last: access, admin, uses and expiry.
+fn invited(script: &Shared) -> Option<(Access, bool, u32, Option<u64>)> {
+    script.lock().unwrap().asked.iter().rev().find_map(|(_, r)| match r {
+        Some(Admin::Invite { access, admin, max_uses, expires, .. }) => Some((*access, *admin, *max_uses, *expires)),
+        _ => None,
+    })
+}
+
+fn copied(script: &Shared) -> String {
+    script.lock().unwrap().copied.last().cloned().unwrap_or_default()
+}
+
+#[test]
+fn one_click_copies_an_invite_link_with_the_default_role_and_change_sets_its_limits() {
+    let (mut h, script) = members_page(true, vec![me(true), person("m2", "Grace", Access::View, false)]);
+    let shapes = h.frames(1);
+    for t in ["Members", "Members: 2 · Admins: 1", "Invite people", "People", "Ada (you)", "Grace", "Leave team…"] {
+        assert!(has_text(&shapes, t), "the members page shows {t:?}: {:?}", names(&shapes));
     }
-    assert_eq!(asked(&script, |r| matches!(r, Admin::Members)), [STUDIO.to_string()]);
-    let shapes = click(&mut h, &shapes, "Make invitation link");
-    let invited =
-        script.lock().unwrap().asked.iter().find_map(|(_, r)| {
-            if let Some(Admin::Invite { access, max_uses, expires, .. }) = r { Some((*access, *max_uses, *expires)) } else { None }
-        });
-    let (access, max_uses, expires) = invited.unwrap();
-    assert_eq!((access, max_uses), (Access::Edit, 1), "one person to edit, by default");
-    assert!(expires.is_some(), "an invitation stops working by default");
-    let shapes = click(&mut h, &shapes, "Copy link");
-    let copied = script.lock().unwrap().copied.last().cloned().unwrap();
-    assert!(copied.starts_with(WEB), "the browser's link, since the team has one: {copied}");
-    assert_eq!(parse_invite(&copied), Ok((STUDIO.to_string(), CODE.to_string())));
-    assert_eq!(toast(&h), "Invitation link copied");
-    // The open invitation, revoked.
-    assert!(has_text(&shapes, "Revoke"));
-    let shapes = click(&mut h, &shapes, "Revoke");
-    assert!(script.lock().unwrap().invites.is_empty());
-    assert!(!has_text(&h.frames(2), "Revoke"));
+    assert!(has_text(&shapes, "For one person · works for 7 days · "), "the limits, under the button: {:?}", names(&shapes));
+    assert!(!has_text(&shapes, "Who may join"), "the choices wait for Change…");
+    // One click: made, copied (the browser's link: the team has a browser build) and shown.
+    let shapes = click(&mut h, &shapes, "Copy invite link");
+    let (access, admin, uses, expires) = invited(&script).expect("an invitation was made");
+    assert_eq!((access, admin, uses), (Access::Edit, false, 1), "to edit, for one person, by default");
+    assert!(expires.is_some(), "it stops working by default");
+    let link = copied(&script);
+    assert!(link.starts_with(WEB), "the browser's link: {link}");
+    assert_eq!(parse_invite(&link), Ok((STUDIO.to_string(), CODE.to_string())));
+    assert!(has_text(&shapes, "✓ Copied") && has_text(&shapes, "Copy a new link"), "{:?}", names(&shapes));
+    let field = named(&a11y_tree(&mut h), "Invitation link").clone();
+    assert!(field.is_read_only() && field.value() == Some(link.as_str()), "the link to read and copy, not to change");
+    let shapes = h.frames(1);
+    let shapes = click(&mut h, &shapes, "Copy app link instead");
+    assert!(copied(&script).starts_with("figcraft://team?"), "{}", copied(&script));
+    assert!(has_text(&shapes, "Copy browser link instead"));
+    // The open invitation, in the summary and its own row.
+    assert!(has_text(&shapes, "Members: 2 · Admins: 1 · Open invitations: 1"), "{:?}", names(&shapes));
+    assert!(has_text(&shapes, "Can edit · One person"), "{:?}", names(&shapes));
+
+    // Change…: anyone with the link, until revoked; the link shown was for the old limits.
+    // (The pointer leaves the link it was on first: its tooltip would take the click.)
+    h.frame(vec![Event::PointerMoved(text_center(&shapes, "Change…"))]);
+    let shapes = h.frames(2);
+    let shapes = click(&mut h, &shapes, "Change…");
+    let shapes = click(&mut h, &shapes, "Anyone with the link");
+    let shapes = click(&mut h, &shapes, "Until revoked");
+    assert!(has_text(&shapes, "For anyone with the link · works until revoked · "), "{:?}", names(&shapes));
+    assert!(!has_text(&shapes, "✓ Copied") && has_text(&shapes, "Copy invite link"));
+    // Another role from the dropdown.
+    let shapes = click(&mut h, &shapes, "Can edit");
+    click(&mut h, &shapes, "    Can comment");
+    let shapes = h.frames(1);
+    let shapes = click(&mut h, &shapes, "Copy invite link");
+    assert_eq!(invited(&script), Some((Access::Comment, false, 0, None)));
+    // Revoked from the list.
+    assert!(has_text(&shapes, "Can comment · Anyone with the link"), "{:?}", names(&shapes));
+    let before = script.lock().unwrap().invites.len();
+    click(&mut h, &shapes, "Revoke");
+    assert_eq!(script.lock().unwrap().invites.len(), before - 1);
+    no_key(&h);
+}
+
+#[test]
+fn a_role_dropdown_changes_a_member_removing_asks_first_and_the_last_admin_is_locked() {
+    let (mut h, script) = members_page(true, vec![person("m3", "Zoe", Access::Edit, false), person("m2", "Grace", Access::View, false), me(true)]);
+    let shapes = h.frames(1);
+    let y = |t: &str| text_center(&shapes, t).y;
+    assert!(y("Ada (you)") < y("Grace") && y("Grace") < y("Zoe"), "you first, then by name");
+    // The team's only admin: locked, saying why.
+    let tree = a11y_tree(&mut h);
+    let locked = tree.iter().find(|n| n.role() == A11yRole::ComboBox && n.value() == Some("Admin")).expect("your role");
+    assert!(locked.is_disabled() && locked.description() == Some("The team needs at least one admin"));
+    let shapes = click(&mut h, &shapes, "Admin");
+    assert!(!has_text(&shapes, "✓ Admin"), "no menu opens");
+
+    // Grace's role: a choice in place.
+    let shapes = click(&mut h, &shapes, "Can view");
+    for t in ["✓ Can view", "    Admin", "    Can edit", "    Can comment", "    Remove from team…"] {
+        assert!(has_text(&shapes, t), "the role menu has {t:?}: {:?}", names(&shapes));
+    }
+    let shapes = click(&mut h, &shapes, "    Can comment");
+    assert_eq!(asked(&script, |r| matches!(r, Admin::SetMember { id, access: Access::Comment, admin: false } if id == "m2")).len(), 1);
+    assert_eq!(toast(&h), "Grace can comment now");
+    assert!(has_text(&shapes, "Can comment"), "the row follows: {:?}", names(&shapes));
+    // Made an admin: Ada's role unlocks.
+    let shapes = click(&mut h, &shapes, "Can comment");
+    let shapes = click(&mut h, &shapes, "    Admin");
+    assert!(asked(&script, |r| matches!(r, Admin::SetMember { id, access: Access::Edit, admin: true } if id == "m2")).len() == 1);
+    let tree = a11y_tree(&mut h);
+    assert!(tree.iter().filter(|n| n.role() == A11yRole::ComboBox && n.value() == Some("Admin")).all(|n| !n.is_disabled()));
+
+    // Removing Zoe asks first (her role is the last "Can edit": the invitation's is first).
+    h.click(last_text_center(&shapes, "Can edit"));
+    let shapes = h.frames(4);
+    let shapes = click(&mut h, &shapes, "    Remove from team…");
+    assert!(has_text(&shapes, "Remove Zoe from the team?"), "{:?}", names(&shapes));
+    assert!(asked(&script, |r| matches!(r, Admin::RemoveMember { .. })).is_empty());
+    click(&mut h, &shapes, "Remove");
+    let shapes = h.frames(3);
+    assert_eq!(asked(&script, |r| matches!(r, Admin::RemoveMember { id } if id == "m3")).len(), 1);
+    assert!(!has_text(&shapes, "Zoe"), "{:?}", names(&shapes));
+}
+
+#[test]
+fn lowering_your_own_role_asks_first() {
+    let (mut h, script) = members_page(true, vec![me(true), person("m2", "Grace", Access::Edit, true)]);
+    let shapes = h.frames(1);
+    // Two admins: yours is a dropdown; Grace's reads Admin too, below yours.
+    let (_, at, size) = texts(&shapes).into_iter().find(|(t, _, _)| t == "Admin").unwrap();
+    h.click(at + size / 2.0);
+    let shapes = h.frames(3);
+    assert!(!has_text(&shapes, "    Remove from team…"), "you leave instead: {:?}", names(&shapes));
+    let shapes = click(&mut h, &shapes, "    Can edit");
+    assert!(has_text(&shapes, "Change your role in Studio to Can edit?"), "{:?}", names(&shapes));
+    assert!(asked(&script, |r| matches!(r, Admin::SetMember { .. })).is_empty(), "nothing changed yet");
+    assert_eq!(h.app.inspect()["teams"]["membersPage"]["confirmRole"], "edit");
+    click(&mut h, &shapes, "Change my role");
+    h.frames(3);
+    assert_eq!(asked(&script, |r| matches!(r, Admin::SetMember { id, access: Access::Edit, admin: false } if id == "m1")).len(), 1);
+    assert!(!h.app.session.teams()[0].admin, "you are no longer an admin here either");
+    // Not an admin now: roles read as text, and nobody can be invited from here.
+    let shapes = h.frames(2);
+    assert!(!has_text(&shapes, "Invite people") && has_text(&shapes, "Can edit"), "{:?}", names(&shapes));
+    assert!(a11y_tree(&mut h).iter().all(|n| n.role() != A11yRole::ComboBox), "no dropdowns");
+}
+
+#[test]
+fn a_search_shows_for_more_than_eight_people() {
+    let few = vec![me(true), person("m2", "Grace", Access::View, false)];
+    let (mut h, _) = members_page(true, few);
+    assert!(!has_text(&h.frames(1), "Search people"));
+    let many: Vec<MemberInfo> =
+        std::iter::once(me(true)).chain((2..=9).map(|i| person(&format!("m{i}"), &format!("Person {i}"), Access::View, false))).collect();
+    let (mut h, _) = members_page(true, many);
+    let shapes = h.frames(1);
+    assert!(has_text(&shapes, "Search people"));
+    h.click(text_center(&shapes, "Search people"));
+    h.frame(vec![Event::Text("son 7".into())]);
+    let shapes = h.frames(2);
+    assert!(has_text(&shapes, "Person 7") && !has_text(&shapes, "Person 8") && !has_text(&shapes, "Ada (you)"), "{:?}", names(&shapes));
+}
+
+#[test]
+fn use_on_another_device_shows_a_link_to_copy_and_a_device_link_joins_with_no_name() {
+    let (mut h, script) = members_page(false, vec![me(false), person("m2", "Grace", Access::View, false)]);
+    assert!(!has_text(&h.frames(1), "Invite people"), "not an admin");
+    let more = center_of(&mut h, "More for Ada");
+    h.click(more);
+    let shapes = h.frames(2);
+    assert!(has_text(&shapes, "Use on another device…") && has_text(&shapes, "Rename…"), "{:?}", names(&shapes));
+    let shapes = click(&mut h, &shapes, "Use on another device…");
+    let shapes = h.frames(2).into_iter().chain(shapes).collect::<Vec<_>>();
+    assert!(matches!(script.lock().unwrap().asked.last(), Some((_, Some(Admin::LinkDevice { member: None, expires: None })))));
+    assert!(has_text(&shapes, "Use on another device"), "{:?}", names(&shapes));
+    assert!(
+        has_text(&shapes, "Keep it to yourself: whoever opens it first is signed in as you."),
+        "it says what the link does: {:?}",
+        names(&shapes)
+    );
+    click(&mut h, &shapes, "Copy link");
+    let link = copied(&script);
+    assert!(link.starts_with(WEB) && parse_invitation(&link).is_ok_and(|i| i.device), "{link}");
+    assert!(has_text(&h.frames(1), "✓ Copied"));
+    // Grace's row has no menu for someone who isn't an admin.
+    assert!(a11y_tree(&mut h).iter().all(|n| n.label() != Some("More for Grace")));
+    key(&mut h, Key::Escape, 1);
+    assert!(h.app.inspect()["teams"]["membersPage"]["deviceLink"].is_null());
+
+    // On the other computer: the dialog asks no name, and the device joins as Ada.
+    let (mut other, script) = harness(&[]);
+    crate::live::open_invite(&mut other.app, &device_web_link(WEB, STUDIO, DEVICE_CODE));
+    let shapes = other.frames(2);
+    let about = "This link adds this device to the team on studio.example as an existing member: you keep your name and role.";
+    assert!(has_text(&shapes, about) && !has_text(&shapes, "Your name in the team"), "{:?}", names(&shapes));
+    assert_eq!(other.app.inspect()["teams"]["joinAddsDevice"], true);
+    click(&mut other, &shapes, "Add this device");
+    other.frames(4);
+    assert_eq!(script.lock().unwrap().redeemed.last(), Some(&(STUDIO.to_string(), DEVICE_CODE.to_string(), String::new())));
+    assert_eq!(toast(&other), "This device is in Studio now, as Ada");
+    assert_eq!(other.app.session.teams().len(), 1);
+    no_key(&other);
+}
+
+#[test]
+fn an_admin_links_a_device_for_someone_else_and_anyone_leaves() {
+    let (mut h, script) = members_page(true, vec![me(true), person("m2", "Grace", Access::View, false)]);
+    let more = center_of(&mut h, "More for Grace");
+    h.click(more);
+    let shapes = h.frames(2);
+    let shapes = click(&mut h, &shapes, "Link a device for Grace…");
+    let shapes = h.frames(2).into_iter().chain(shapes).collect::<Vec<_>>();
+    assert!(matches!(script.lock().unwrap().asked.last(), Some((_, Some(Admin::LinkDevice { member: Some(m), .. }))) if m == "m2"));
+    assert!(has_text(&shapes, "Whoever opens it first is signed in as Grace: send it only to them."), "{:?}", names(&shapes));
+    let shapes = click(&mut h, &shapes, "Done");
+    // It waits with the open invitations, said in the UI's words.
+    assert!(has_text(&shapes, "Another device for Grace"), "{:?}", names(&shapes));
 
     // Leaving asks first, then takes the team out of the sidebar.
     let shapes = click(&mut h, &shapes, "Leave team…");
     assert!(has_text(&shapes, "Leave Studio?"));
     let shapes = click(&mut h, &shapes, "Leave");
     assert!(asked(&script, |r| matches!(r, Admin::RemoveMember { id } if id == "m1")).contains(&STUDIO.to_string()));
-    assert_eq!(h.app.session.teams().len(), 1);
-    assert!(!has_text(&shapes, "Studio") && has_text(&shapes, "Lab"));
+    assert!(h.app.session.teams().is_empty());
+    assert!(!has_text(&shapes, "Studio"));
     assert_eq!(toast(&h), "You left Studio");
-
-    // A member who isn't an admin invites nobody.
-    let shapes = click(&mut h, &shapes, "Lab");
-    let shapes = click(&mut h, &shapes, "Members");
-    assert!(has_text(&shapes, "Members of Lab") && !has_text(&shapes, "Invite people"));
 }
 
 /// Press the Join a team dialog's Join (the home screen has a Join of its own, for codes, beneath it).
