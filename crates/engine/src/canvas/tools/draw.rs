@@ -114,12 +114,16 @@ impl Session {
                     log::warn!("default properties not applied to a new shape: {e}");
                 }
             }
-            // `sel` is still the selection from before the shape: its colour wins over the defaults.
+            // `sel` is still the selection from before the shape: its colour wins over the defaults,
+            // so the default fill's style link and variable bindings go with the default fill.
             if selection_color
                 && let Some(paint) = selected_color(doc, sel)
                 && let Some(n) = doc.node_mut(nid)
             {
+                use crate::cmd::lists::{BoundList, list_binding};
                 n.fills = vec![paint];
+                n.styles.fill = None;
+                n.bound.retain(|k, _| !list_binding(k).is_some_and(|(l, ..)| l == BoundList::Fills));
             }
             *sel = vec![nid];
             created = Some(nid);

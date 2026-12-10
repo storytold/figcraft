@@ -563,7 +563,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "pref.shapeColorFromSelection",
             "New shapes use the selected layer's color",
-            "{on?}  rectangles, ellipses, polygons and stars drawn with their tools take the top visible solid fill of the selected layer (over the default properties); without a selection, or one with no solid fill, they keep the default grey; off by default → {on}",
+            "{on?}  rectangles, ellipses, polygons and stars drawn with their tools take the top visible solid fill of the selected layer (over the default properties); without a selection, or one with no solid fill, they keep the default fill (grey, or the one Set default properties set); off by default → {on}",
             false,
             |s, p| pref(s, p, |x| &mut x.shape_color_from_selection)
         ),

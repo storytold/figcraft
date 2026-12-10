@@ -1309,7 +1309,9 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
 - `pref.shapeColorFromSelection {on?}`: New shapes use the selected layer's color (off by
   default). On, rectangles, ellipses, polygons and stars drawn or clicked with their tools take the
   top visible solid fill of the selected layer, over the default properties; with nothing selected,
-  or no solid fill on the selection, they keep the default grey. Shapes made by commands
+  or no solid fill on the selection, they keep the default fill (grey, or the one Edit ▸ Set
+  default properties set). The selected colour replaces the default fill's style link and variable
+  bindings too. Shapes made by commands
   (`shape.rectangle`…) are unchanged (#3476). Returns `{on}`.
 - `pref.liveDrag {on?}`: Redraw layers while dragging (on by default; Shift+Cmd/Ctrl+D in the
   app). Off, a move leaves the layers where they were on the canvas and moves only their selection
