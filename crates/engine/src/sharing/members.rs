@@ -1,8 +1,9 @@
 //! Teams you are a member of (storytold/figcraft#742): on a `figcraft-server` whose operator keeps
 //! team members, each person has a key of their own. Joining with an invitation link
 //! (`figcraft://team?server=…&invite=<code>`, [`crate::team::invite_link`]) gives the app its
-//! member's key, which it keeps with the preferences ([`Prefs::teams`](crate::Prefs::teams)) and
-//! never shows: no command result, summary or `Debug` output carries it.
+//! member's key, which it never shows: no command result, summary or `Debug` output carries it. The
+//! team is kept with the preferences ([`Prefs::teams`](crate::Prefs::teams)); its key with them too
+//! in the browser, and in the system's keychain in the desktop app ([`keys`], RFC-0025).
 //!
 //! With the key the app opens a member connection to the team (`OpenTeam`) for each request: the
 //! team's files with the member's own access, its members, and, for the team's admins, its
@@ -39,7 +40,7 @@ use figcraft_collab::message::{
     Access, Admin, AdminReply, InviteInfo, MAX_INVITES, MAX_MEMBERS, MAX_PROJECTS, MemberInfo, Membership as ServerMembership, ProjectFile,
     ProjectInfo, TeamInfo,
 };
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
 use crate::cmd::CommandSpec;
@@ -63,11 +64,16 @@ pub const MAX_INVITE_DAYS: u64 = 365;
 /// The longest name a project of a team has (characters).
 pub const MAX_PROJECT_NAME: usize = 64;
 
+mod keys;
 mod privacy;
 mod projects;
 
-/// A team this computer is a member of, as kept with the preferences.
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) use keys::write;
+pub use keys::{KeyKept, KeyStore};
+
+/// A team this computer is a member of, as kept with the preferences (its key with them only when
+/// [`kept`](Self::kept) says so: [`keys`]).
+#[derive(Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct JoinedTeam {
     /// The team's server (`wss://host/`, with the certificate its links pin when they do:
@@ -87,6 +93,10 @@ pub struct JoinedTeam {
     pub admin: bool,
     /// When this computer joined (seconds since 1970).
     pub joined: u64,
+    /// Where the key is kept between runs: the app sets it as it reads the preferences, and the
+    /// key store ([`KeyStore`]) as a team is joined. Never read from the preferences themselves.
+    #[serde(skip)]
+    pub kept: KeyKept,
 }
 
 impl Default for JoinedTeam {
@@ -102,6 +112,7 @@ impl Default for JoinedTeam {
             access: Access::View,
             admin: false,
             joined: 0,
+            kept: KeyKept::WithPrefs,
         }
     }
 }
@@ -115,6 +126,7 @@ impl std::fmt::Debug for JoinedTeam {
             .field("name", &self.name)
             .field("access", &self.access)
             .field("admin", &self.admin)
+            .field("kept", &self.kept.id())
             .finish_non_exhaustive()
     }
 }
@@ -465,10 +477,11 @@ impl Session {
         self.live.teams.entry(key).or_default()
     }
 
-    /// The team on `server` took this member out (a file of it closed saying so).
+    /// The team on `server` took this member out (a file of it closed saying so): its key is
+    /// forgotten.
     pub(crate) fn team_removed(&mut self, server: &str) {
-        if self.prefs.teams.iter().any(|t| same_server(&t.server, server)) {
-            self.team_now_mut(server).removed = true;
+        if self.prefs.teams.iter().any(|t| same_server(&t.server, server)) && !std::mem::replace(&mut self.team_now_mut(server).removed, true) {
+            self.key_refused(server);
         }
     }
 
@@ -538,8 +551,12 @@ impl Session {
                     why
                 };
                 let now = self.team_now_mut(&t.server);
-                now.removed = removed_by(&why);
+                let was = std::mem::replace(&mut now.removed, removed_by(&why));
                 now.problem = Some(why.clone());
+                // The key no longer opens the team: it is forgotten (once).
+                if now.removed && !was {
+                    self.key_refused(&t.server);
+                }
                 return Ok(Err(why));
             }
             _ => return Ok(Err("the server answered something else".into())),
@@ -584,6 +601,7 @@ impl Session {
             "files": now.and_then(|n| n.files.as_ref()).map(Vec::len),
             "problem": now.and_then(|n| n.problem.as_deref()),
             "removed": now.is_some_and(|n| n.removed),
+            "kept": t.kept.id(),
         })
     }
 }
@@ -621,14 +639,26 @@ fn join(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mut record = JoinedTeam { server: server.clone(), key, member: team.me.id.clone(), name, joined: now(), ..JoinedTeam::default() };
     record.take(&team);
-    let record =
+    let mut record =
         record.clean().ok_or_else(|| EngineError::Other("the server answered the invitation with something that isn't a membership".into()))?;
+    // One membership per server: a device link's takes the place of the one this device had, whose
+    // key is forgotten first (a link for the same member keeps its key under the same account).
+    let had = s.prefs.teams.iter().position(|t| same_server(&t.server, &server));
+    if let Some(old) = had.map(|i| s.prefs.teams[i].kept.clone())
+        && let Some(why) = s.forget_key(&old)
+    {
+        log::warn!("team keys: the key a device link replaced couldn't be taken out of the keychain: {why}");
+    }
+    let not_kept = s.keep_key(&mut record);
     let mut result = s.joined_json(&record);
     result["device"] = json!(device);
-    s.message =
-        Some(if device { format!("This device is in {} now, as {}", record.team, record.name) } else { format!("You joined {}", record.team) });
-    // One membership per server: a device link's takes the place of the one this device had.
-    match s.prefs.teams.iter().position(|t| same_server(&t.server, &server)) {
+    result["notKept"] = json!(not_kept);
+    let joined = if device { format!("This device is in {} now, as {}", record.team, record.name) } else { format!("You joined {}", record.team) };
+    s.message = Some(match &not_kept {
+        None => joined,
+        Some(why) => format!("{joined}. This computer can't keep your key ({why}): you'll need to join again after a restart"),
+    });
+    match had {
         Some(i) => s.prefs.teams[i] = record,
         None => s.prefs.teams.push(record),
     }
@@ -1078,10 +1108,14 @@ fn leave(s: &mut Session, p: &Value) -> Result<Value> {
         Err(e) => return Err(not_left(&e.to_string())),
     };
     s.prefs.teams.retain(|r| !same_server(&r.server, &t.server));
+    let remains = s.forget_key(&t.kept);
     s.teams_changed();
     s.live.teams.retain(|k, _| !same_server(k, &t.server));
-    s.message = Some(format!("You left {}", t.team));
-    Ok(json!({"left": true, "team": t.server, "onServer": on_server}))
+    s.message = Some(match &remains {
+        None => format!("You left {}", t.team),
+        Some(why) => format!("You left {}, but its key couldn't be taken out of the keychain ({why})", t.team),
+    });
+    Ok(json!({"left": true, "team": t.server, "onServer": on_server, "keyRemains": remains}))
 }
 
 /// Why leaving a team failed: `why`, and the way to drop it here anyway.
@@ -1094,14 +1128,14 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "team.join",
             "Join a team",
-            "{link (the invitation link: figcraft://team?server=…&invite=…, or the browser's …#team=…), name? (the name you go by in the team, 1 to 64 characters; default: your name in Preferences)} → the team as `team.list` gives it, with device: you are a member now, and this computer keeps your key with the preferences (never shown, in no result). One membership per server. A device link (…&device=1, from `team.linkDevice`) adds this device to the member it was made for: no name is asked, they keep their name and access, and it takes the place of a membership this device had on that server (device: true)",
+            "{link (the invitation link: figcraft://team?server=…&invite=…, or the browser's …#team=…), name? (the name you go by in the team, 1 to 64 characters; default: your name in Preferences)} → the team as `team.list` gives it, with device and notKept: you are a member now, and this computer keeps your key (never shown, in no result): in the system's keychain in the desktop app (kept: keychain), with the page in the browser (kept: preferences). Where the keychain can't keep it (none, or a locked one), it works for this run only (kept: thisRun, notKept says why): join again after a restart. One membership per server. A device link (…&device=1, from `team.linkDevice`) adds this device to the member it was made for: no name is asked, they keep their name and access, and it takes the place of a membership this device had on that server (device: true)",
             false,
             join
         ),
         spec!(
             "team.list",
             "Your teams",
-            "{} → {teams: [{team (its server address: the `team` the other team commands take), host, name, member (your id there), me (the name you go by), access: edit | comment | view, admin, web (where its browser build is, or null), joined, files (how many files it listed last, or null), problem (why its last request failed, or null), removed (its server said your key isn't a member's: you were taken out of the team; `team.leave` forgets it here)}], max}: the teams this computer is a member of, as last heard (no network)",
+            "{} → {teams: [{team (its server address: the `team` the other team commands take), host, name, member (your id there), me (the name you go by), access: edit | comment | view, admin, web (where its browser build is, or null), joined, files (how many files it listed last, or null), problem (why its last request failed, or null), removed (its server said your key isn't a member's: you were taken out of the team, and this computer forgot the key; `team.leave` forgets the team here), kept (where your key is kept between runs: keychain | preferences | thisRun)}], max}: the teams this computer is a member of, as last heard (no network)",
             false,
             list
         ),
@@ -1192,7 +1226,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "team.leave",
             "Leave team",
-            "{team, forget? (true: drop the team from this computer even when its server can't be reached or refuses)} → {left, team, onServer (you may still be a member on the server: it couldn't be told)}: you are taken out of the team on its server, then this computer forgets it and your key (a key the server no longer knows, after you were removed, is forgotten without `forget`). Joining again needs a new invitation; the team's last admin can't leave",
+            "{team, forget? (true: drop the team from this computer even when its server can't be reached or refuses)} → {left, team, onServer (you may still be a member on the server: it couldn't be told), keyRemains (why the key couldn't be taken out of the keychain, or null)}: you are taken out of the team on its server, then this computer forgets it and your key (a key the server no longer knows, after you were removed, is forgotten without `forget`). Joining again needs a new invitation; the team's last admin can't leave",
             false,
             leave
         ),

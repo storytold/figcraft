@@ -132,9 +132,11 @@ pub struct Prefs {
     /// [`online`]), most recently opened first, at most [`online::MAX_ONLINE_FILES`].
     #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "online::read")]
     pub online_files: Vec<online::OnlineFile>,
-    /// The teams on servers this computer is a member of, with the member's key (a password: see
-    /// [`members`]), in the order they were joined, at most [`members::MAX_TEAMS`].
-    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "members::read")]
+    /// The teams on servers this computer is a member of, in the order they were joined, at most
+    /// [`members::MAX_TEAMS`]. Each holds the member's key (a password: see [`members`]), written
+    /// with them only where it is kept with them ([`members::KeyKept`]: the browser; the desktop
+    /// app keeps it in the keychain), and a team whose key is kept for this run only isn't written.
+    #[serde(skip_serializing_if = "Vec::is_empty", serialize_with = "members::write", deserialize_with = "members::read")]
     pub teams: Vec<members::JoinedTeam>,
     /// The Getting started tips on the home screen were closed (Help ▸ Getting started shows them
     /// again).

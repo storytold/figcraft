@@ -394,6 +394,10 @@ pub struct Lives {
     /// Registers the app as the opener of `figcraft://` invite links (the desktop app on Windows
     /// installs one; see [`crate::invite_links`]).
     pub links: Option<Box<dyn crate::invite_links::LinkRegistrar>>,
+    /// Keeps the keys of the teams you are a member of apart from the preferences: the desktop app
+    /// installs the system's keychain ([`crate::members::KeyStore`]). None (the browser, a session
+    /// without a window): they are kept with the preferences.
+    pub keys: Option<Box<dyn crate::members::KeyStore>>,
     /// The recorded online files or your team libraries changed since the app last saved the
     /// preferences (it saves them at once: a crash must not lose an owner token).
     pub unsaved: bool,
