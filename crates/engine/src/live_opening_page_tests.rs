@@ -188,10 +188,19 @@ fn choosing_the_published_page_against_another_wins_when_it_arrives_last() {
         for i in 0..2 {
             assert_eq!(Session::with_document(saved(room.s(i))).page().unwrap(), want, "{label}: person {i}'s save reopens on it");
         }
-        // The clearing on the way is no step of its own: one undo takes the choice back.
-        let depth = room.s(1).undo_depth().0;
-        assert_eq!(room.s(1).execute("edit.undo", &json!({})).unwrap()["undone"], true);
-        assert_eq!(room.s(1).undo_depth().0 + 1, depth, "{label}: one step");
+        // The last choice undone, in one step, gives back the one before it: its flag and the
+        // current page it had set.
+        let earlier = if last == 1 { other } else { published };
+        let depth = room.s(last).undo_depth().0;
+        assert_eq!(room.s(last).execute("edit.undo", &json!({})).unwrap()["undone"], true);
+        assert_eq!(room.s(last).undo_depth().0 + 1, depth, "{label}: one step");
+        room.settle();
+        room.check();
+        let doc = room.server.document().clone();
+        let flagged = |p: NodeId| matches!(doc.node(p).map(|n| &n.kind), Some(NodeKind::Page { opening: true, .. }));
+        assert_eq!(doc.current_page, Some(earlier), "{label}: undo restores the current page before it");
+        assert!(flagged(earlier) && !flagged(want), "{label}: and the earlier choice alone");
+        assert_eq!(joined(&doc, LINK).page().unwrap(), earlier, "{label}: a joiner lands on it");
     }
 }
 
