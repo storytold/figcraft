@@ -591,7 +591,6 @@ fn split_vector(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = req_targets("vector.split", s, p)?;
     let doc = s.doc_mut()?;
     let mut out = Vec::new();
-    let mut in_flow = Vec::new();
     let mut split_any = false;
     for id in ids {
         let n = doc.get(id)?.clone();
@@ -606,54 +605,46 @@ fn split_vector(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         };
         let index = doc.index_in_parent(id).map(|i| i + 1);
-        let first = out.len();
+        // In an auto layout flow each piece would take a slot of its own and move. A container
+        // stands in for the vector instead: its transform, box and layout settings (sizing, limits,
+        // grid cell), the pieces inside in the vector's own coordinates, so the box and every
+        // place stay as they were. A vector that fills is rescaled by the layout; a group's box
+        // follows its pieces and can't be, so a frame without fill or clipping holds them, the
+        // pieces scaling with it along the vector's own axes.
+        let in_flow = doc.node(parent).is_some_and(|p| p.layout.is_some()) && !n.child_layout.absolute;
+        let fills = n.child_layout.sizing_h == Sizing::Fill || n.child_layout.sizing_v == Sizing::Fill;
+        let (holder, at) = if in_flow {
+            let hid = doc.alloc_id();
+            let mut h = Node::new(hid, if fills { NodeKind::Frame } else { NodeKind::Group }, n.name.clone(), n.width, n.height);
+            (h.transform, h.child_layout, h.clip) = (n.transform, n.child_layout.clone(), false);
+            h.fills.clear();
+            doc.insert(h, parent, index)?;
+            (hid, None)
+        } else {
+            (parent, index)
+        };
         for (k, piece) in pieces.into_iter().enumerate() {
             let pid = doc.alloc_id();
             let mut v = n.clone();
             v.id = pid;
             v.children.clear();
             v.kind = NodeKind::Vector { network: piece.into() };
-            doc.insert(v, parent, index.map(|i| i + k))?;
+            if in_flow {
+                (v.transform, v.child_layout) = (Affine::IDENTITY, Default::default());
+                if fills {
+                    v.constraints =
+                        figcraft_doc::Constraints { horizontal: figcraft_doc::HConstraint::Scale, vertical: figcraft_doc::VConstraint::Scale };
+                }
+            }
+            doc.insert(v, holder, at.map(|i| i + k))?;
             crate::vectoredit::refit(doc, pid)?;
             out.push(pid);
         }
         doc.remove(id)?;
-        // In an auto layout flow each piece would take a slot of its own and move: grouped, they
-        // keep the one slot the vector had and their places in it.
-        if doc.node(parent).is_some_and(|p| p.layout.is_some()) && !n.child_layout.absolute {
-            in_flow.push((out.split_off(first), n.name.clone(), n.child_layout.clone()));
-        }
         split_any = true;
     }
     if !split_any {
         return Err(EngineError::Disabled("vector.split".into(), "select a vector made of separate pieces".into()));
-    }
-    for (pieces, name, child_layout) in in_flow {
-        // The container stands in for the vector in the flow: its sizing, limits and grid cell.
-        // A vector that fills is rescaled by the layout; a group's bounds follow its pieces and
-        // can't be, so a frame without fill or clipping holds them, the pieces scaling with it.
-        let fills = child_layout.sizing_h == Sizing::Fill || child_layout.sizing_v == Sizing::Fill;
-        let holder = if fills {
-            let made = wrap(s, &json!({"ids": pieces, "name": name}), "vector.split", Wrap::Frame)?;
-            id_of(&made["id"]).ok_or_else(|| bad("vector.split", "no frame made"))?
-        } else {
-            group(s, &pieces, &name)?
-        };
-        let doc = s.doc_mut()?;
-        let h = doc.get_mut(holder)?;
-        h.child_layout = child_layout;
-        if fills {
-            (h.fills, h.clip) = (Vec::new(), false);
-        }
-        for p in &pieces {
-            let piece = doc.get_mut(*p)?;
-            piece.child_layout = Default::default();
-            if fills {
-                piece.constraints =
-                    figcraft_doc::Constraints { horizontal: figcraft_doc::HConstraint::Scale, vertical: figcraft_doc::VConstraint::Scale };
-            }
-        }
-        out.extend(pieces);
     }
     s.set_selection(out.clone());
     Ok(json!({"ids": out}))

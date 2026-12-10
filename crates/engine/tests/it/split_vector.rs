@@ -109,41 +109,45 @@ fn gradient_and_image_fills_stay_where_they_were() {
 
 #[test]
 fn pieces_in_an_auto_layout_frame_keep_their_places() {
-    // (case, layout direction, the vector's props once in the frame)
+    const SIDE_BY_SIDE: &str = "M0 0H30V40H0Z M60 0H90V40H60Z";
+    // Turned, pieces on a diagonal have a smaller box together than the vector had.
+    const DIAGONAL: &str = "M0 0H30V30H0Z M60 60H90V90H60Z";
+    // (case, path, layout direction, the vector's props once in the frame)
     let cases = [
-        ("fixed", "horizontal", json!({})),
-        ("rotated", "horizontal", json!({"rotation": 20})),
-        ("fill", "horizontal", json!({"layoutSizingHorizontal": "FILL"})),
-        ("grid cell", "grid", json!({"gridColumn": 2, "gridRow": 1, "gridAlignH": "max"})),
+        ("fixed", SIDE_BY_SIDE, "horizontal", json!({})),
+        ("rotated", SIDE_BY_SIDE, "horizontal", json!({"rotation": 20})),
+        ("rotated diagonal", DIAGONAL, "horizontal", json!({"rotation": 45})),
+        ("fill", SIDE_BY_SIDE, "horizontal", json!({"layoutSizingHorizontal": "FILL"})),
+        ("grid cell", SIDE_BY_SIDE, "grid", json!({"gridColumn": 2, "gridRow": 1, "gridAlignH": "max"})),
     ];
     let mut failures = Vec::new();
-    for (case, direction, props) in cases {
+    for (case, path, direction, props) in cases {
+        let fill = case == "fill";
         let mut s = Session::new();
-        let v =
-            id(&run(&mut s, "vector.create", json!({"path": "M0 0H30V40H0Z M60 0H90V40H60Z", "x": 20, "y": 20, "props": {"fill": "#FF0000"}}))["id"]);
+        let v = id(&run(&mut s, "vector.create", json!({"path": path, "x": 20, "y": 20, "props": {"fill": "#FF0000"}}))["id"]);
         let (a, b) = (rectangle(&mut s, 150.0), rectangle(&mut s, 200.0));
         run(&mut s, "layout.add", json!({"ids": [v, a, b], "direction": direction}));
         let frame = s.doc().unwrap().node(v).unwrap().parent.unwrap();
-        if case == "fill" {
+        if fill {
             // Room to fill: the frame wider than its layers.
             run(&mut s, "node.set", json!({"ids": [frame], "props": {"layoutSizingHorizontal": "FIXED", "width": 360}}));
         }
         if props.as_object().is_some_and(|p| !p.is_empty()) {
             run(&mut s, "node.set", json!({"ids": [v], "props": props}));
         }
-        if case == "fill" {
+        if fill {
             assert!(s.doc().unwrap().node(v).unwrap().width > 100.0, "the vector fills the frame's spare room");
         }
         // A filling layer shows its sizing when the frame changes size: the frame is narrowed both
         // before the split (then undone) and after it.
         let narrow = |s: &mut Session| {
-            if case == "fill" {
+            if fill {
                 run(s, "node.set", json!({"ids": [frame], "props": {"width": 300}}));
             }
         };
         narrow(&mut s);
         let expected = pixels(s.doc().unwrap());
-        if case == "fill" {
+        if fill {
             run(&mut s, "edit.undo", json!({}));
         }
         let out = run(&mut s, "vector.split", json!({"ids": [v]}));

@@ -194,20 +194,16 @@ impl VectorNetwork {
         for (_, piece, q) in order {
             // The groups placed so far that fill the spot where this piece lies, in any region: one
             // pass over the loops, adding up the winding of each region's groups around the spot.
-            let mut windings: Vec<(usize, usize, i32)> = Vec::new();
+            let mut windings: std::collections::BTreeMap<(usize, usize), i32> = std::collections::BTreeMap::new();
             for l in loops.iter().filter(|l| placed.get(l.piece).copied().unwrap_or(false) && l.bbox.contains(q)) {
                 let w = l.path.winding(q);
-                if w == 0 {
-                    continue;
-                }
-                let group = sets.find(l.piece);
-                match windings.iter_mut().find(|(r, g, _)| *r == l.region && *g == group) {
-                    Some(entry) => entry.2 += w,
-                    None => windings.push((l.region, group, w)),
+                if w != 0 {
+                    *windings.entry((l.region, sets.find(l.piece))).or_insert(0) += w;
                 }
             }
             let filling: Vec<usize> = windings
                 .into_iter()
+                .map(|((r, g), w)| (r, g, w))
                 .filter(|(r, _, w)| {
                     let even_odd = self.regions.get(*r).is_some_and(|r| r.winding == WindingRule::EvenOdd);
                     if even_odd { w % 2 != 0 } else { *w != 0 }
