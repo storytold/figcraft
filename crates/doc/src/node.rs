@@ -883,7 +883,12 @@ impl Node {
             && !self.fills.iter().any(|f| f.visible)
             && !region_fill
             && !self.has_visible_stroke()
-            && !self.effects.iter().any(|e| e.visible)
+            && !self.effects.iter().any(crate::Effect::shows)
+    }
+
+    /// Why each of the layer's code shaders that can't be drawn draws nothing, naming the layer.
+    pub fn shader_problems(&self) -> impl Iterator<Item = String> + '_ {
+        self.effects.iter().filter_map(|e| e.code_problem().map(|p| format!("{} “{}”: {p}", self.id, self.name)))
     }
 
     /// A section whose contents are hidden: only its name and outline show; its children are

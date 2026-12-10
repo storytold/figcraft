@@ -224,6 +224,7 @@ fn build_meta(doc: &Document) -> Result<WireMeta, Error> {
         votes: doc.votes.clone(),
         vote_history: doc.vote_history.clone(),
         images,
+        plugin_data: doc.plugin_data.clone(),
     })
 }
 

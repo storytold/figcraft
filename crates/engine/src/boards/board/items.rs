@@ -3,8 +3,8 @@ use super::{
     AUTHOR_INK, Affine, AutoLayout, BlendMode, BoardItem, BoardShape, Color, Connector, Constraints, CrossAlign, Document, Effect, EffectKind, End,
     EngineError, HConstraint, INK, LayoutMode, MainAlign, Node, NodeId, NodeKind, Paint, Result, SHAPE, STAMP_SIZE, STICKY, STICKY_GAP, STICKY_PAD,
     Session, Shadow, Side, Sizing, StrokeAlign, StrokeCap, StrokeJoin, TextAlignH, TextAutoResize, TextData, VConstraint, Value, VectorNetwork,
-    author, bad, boolean, color_param, get, id, id_of, json, line_shade, num, num_or, parent_of, req_num, require, shape_of, stamp_of, string,
-    textedit,
+    author, bad, boolean, color_param, get, id, id_of, json, line_shade, num, num_or, parent_of, req_num, require, routing_of, shape_of, stamp_of,
+    string, textedit,
 };
 
 /// A new layer at the top of `parent`, at `at` in it, made by `f`.
@@ -223,6 +223,12 @@ pub(super) fn add_connected(s: &mut Session, p: &Value) -> Result<Value> {
         Some("sticky") => None,
         Some(v) => Some(shape_of(cmd, v)?),
     };
+    // The connector's style, as `board.setStyle {style}` sets it; default the Connector tool's.
+    let routing = match get(p, "style") {
+        None => s.tool.board.routing,
+        Some(Value::String(v)) => routing_of(cmd, v)?,
+        Some(other) => return Err(bad(cmd, format!("`style` is straight, elbow or curved, not `{other}`"))),
+    };
     let side = string(p, "side").unwrap_or_else(|| "right".into());
     let parent = n.parent.ok_or_else(|| bad(cmd, "that object has no parent"))?;
     let at = n.transform.translation();
@@ -253,7 +259,7 @@ pub(super) fn add_connected(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => (to_at, from_side, to_side),
     };
-    let (routing, author, page, size) = (s.tool.board.routing, author(s), s.page()?, s.tool.board.sticky_size);
+    let (author, page, size) = (author(s), s.page()?, s.tool.board.sticky_size);
     if editing.is_some() {
         textedit::end(s)?;
     }

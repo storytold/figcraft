@@ -111,7 +111,7 @@ pub fn from_layer(n: &Node, field: &str, kind: &StyleKind) -> BTreeMap<String, V
 }
 
 /// `st`'s value with its bound fields resolved in `modes`.
-fn resolved(vars: &Variables, st: &Style, modes: &Modes) -> StyleKind {
+pub(crate) fn resolved(vars: &Variables, st: &Style, modes: &Modes) -> StyleKind {
     let mut kind = st.kind.clone();
     // `bound` is a BTreeMap, so `fontStyle` applies before `fontWeight` and a weight wins when a file carries both
     // (pinned by `font_weight_wins_over_font_style_when_a_file_carries_both`).

@@ -207,7 +207,7 @@ impl std::io::Write for ByteCounter {
 impl Serialize for CompactDocument<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let d = self.doc;
-        let mut st = serializer.serialize_struct("Document", 23)?;
+        let mut st = serializer.serialize_struct("Document", 24)?;
         st.serialize_field("name", &d.name)?;
         if !d.kind.is_design() {
             st.serialize_field("kind", &d.kind)?;
@@ -258,6 +258,9 @@ impl Serialize for CompactDocument<'_> {
         }
         if !d.fonts.is_empty() {
             st.serialize_field("fonts", &d.fonts)?;
+        }
+        if !d.plugin_data.is_empty() {
+            st.serialize_field("plugin_data", &d.plugin_data)?;
         }
         st.end()
     }
