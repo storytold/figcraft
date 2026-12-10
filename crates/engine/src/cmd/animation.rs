@@ -71,12 +71,14 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
         spec!(
             "motion.export",
             "Export animation",
-            "{page?, node?, format, path?} (`format`: css, one @keyframes rule and one class rule per animated layer of the page, or of `node` alone; written to `path`, else returned as `text`; what CSS can't animate is listed in `warnings`, and when that is all there is, `layers` is 0 and nothing is written)",
+            "{page?, node?, format, path?, svgOutlineText?, svgSimplifyStroke?, svgIdAttribute?, contentsOnly?, includeBoundingBox? (file.export's SVG options, for svg)} (`format`: css, one @keyframes rule and one class rule per animated layer of the page, or of `node` alone; written to `path`, else returned as `text`; what CSS can't animate is listed in `warnings`, and when that is all there is, `layers` is 0 and nothing is written) | `format`: svg: the node's SVG export as the timeline starts (the whole page without `node`), with the page's timeline added as SMIL animation a viewer without it ignores: each animated layer's position, scale, rotation (about its centre) and opacity, and its outline (width, height, corner radius) and first solid fill's colour on its own paths; keyframe times as keyTimes, bezier eases as keySplines, springs, back eases and clips sampled at the timeline's frame rate; looping repeats, otherwise it holds the last frame; written to `path`, else returned as base64 `data` → {format, animated (layers that move), warnings (what is left out: text, gradient, stroke, shadow and blur tracks; the size and fill of layers drawn as images)}",
             false,
             motion_export
         ),
     ]
 }
+
+mod smil;
 
 /// The property a name picks (`Opacity`, `Position`, `Stop 2 color`…), case-insensitively.
 fn prop_param(cmd: &str, p: &Value) -> Result<AnimProperty> {
@@ -445,8 +447,11 @@ fn motion_timeline(s: &mut Session, p: &Value) -> Result<Value> {
 fn motion_export(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "motion.export";
     let format = req_string(CMD, p, "format")?;
+    if format.trim().eq_ignore_ascii_case("svg") {
+        return smil::export(s, p);
+    }
     if !format.trim().eq_ignore_ascii_case("css") {
-        return Err(bad(CMD, format!("`format` must be css, not `{format}`")));
+        return Err(bad(CMD, format!("`format` must be css or svg, not `{format}`")));
     }
     let doc = s.doc()?;
     let node = opt_id(CMD, p, "node")?;
