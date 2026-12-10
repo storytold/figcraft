@@ -230,6 +230,8 @@ impl Presenter {
         self.held.clear();
         self.key_queue.clear();
         self.design = self.original.clone();
+        // Widget timers asked for before the restart belong to the run it ends.
+        self.widget_timers = figcraft_engine::widgets::CopyTimers::default();
         self.relayout();
         self.arrive(now);
     }
