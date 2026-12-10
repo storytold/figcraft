@@ -635,13 +635,7 @@ fn sync_text_field_owner(ui: &mut Ui, id: Id, current_val: &str) -> (Option<Stri
 
 /// Discard an editor's active draft and surrender focus.
 fn clear_field_editor(ui: &mut Ui, id: Id) {
-    ui.data_mut(|d| {
-        d.remove::<String>(id.with("editing"));
-        d.remove::<SelectionSnapshot>(id.with("owner_sel"));
-        d.remove::<Option<f64>>(id.with("owner_val"));
-        d.remove::<Option<f64>>(id.with("adopt"));
-        d.remove::<String>(id.with("owner_text"));
-    });
+    forget_field_draft(ui.ctx(), id);
     ui.memory_mut(|m| m.surrender_focus(id.with("te")));
 }
 
@@ -998,11 +992,14 @@ pub fn multiline_draft(ui: &Ui, id: Id) -> Option<String> {
     ui.memory(|m| m.has_focus(id.with("te"))).then(|| ui.data(|d| d.get_temp(id.with("editing")))).flatten()
 }
 
-/// Drop what multiline field `id` holds: with focus kept, it starts again from its value.
-pub fn forget_multiline_draft(ctx: &egui::Context, id: Id) {
+/// Drop what text, number or multiline field `id` holds unsaved: a focus lost after this commits
+/// nothing, and with focus kept it starts again from its value.
+pub fn forget_field_draft(ctx: &egui::Context, id: Id) {
     ctx.data_mut(|d| {
         d.remove::<String>(id.with("editing"));
         d.remove::<SelectionSnapshot>(id.with("owner_sel"));
+        d.remove::<Option<f64>>(id.with("owner_val"));
+        d.remove::<Option<f64>>(id.with("adopt"));
         d.remove::<String>(id.with("owner_text"));
     });
 }

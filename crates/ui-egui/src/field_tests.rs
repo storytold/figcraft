@@ -1596,13 +1596,16 @@ fn unfinished_shader_code_stays_with_its_layer() {
 
 /// Removing or hiding an effect while its code field holds unfinished code: the click that takes
 /// the field's focus acts on the row first, and the code that follows neither lands in the effect
-/// that moves into its place nor brings the hidden one back.
+/// that moves into its place, even one equal to it, nor brings the hidden one back.
 #[test]
 fn a_row_action_during_a_code_edit_keeps_what_it_did() {
-    for label in ["Remove", "Toggle"] {
+    let shadow = json!({"type": "dropShadow"});
+    let same_code = json!({"type": "shader", "pattern": "code", "source": "x"});
+    for (label, next) in [("Remove", &shadow), ("Remove", &same_code), ("Toggle", &shadow)] {
         let mut s = Session::new();
         let r = code_shader_rect(&mut s, 0.0, "x");
         s.execute("effect.add", &json!({"type": "dropShadow"})).unwrap();
+        s.execute("effect.set", &json!({"index": 1, "effect": next})).unwrap();
         let shadow = effects_of(s.doc().unwrap(), r)[1].clone();
         let mut u = Ui::new(s);
         u.ctx.enable_accesskit();
@@ -1623,7 +1626,7 @@ fn a_row_action_during_a_code_edit_keeps_what_it_did() {
         u.frame(vec![]);
         let effects = effects_of(u.app.session.doc().unwrap(), r);
         if label == "Remove" {
-            assert_eq!(effects, [shadow], "the shadow that moved up is left as it was");
+            assert_eq!(effects, [shadow], "the effect that moved up is left as it was: {next}");
         } else {
             assert!(!effects[0].visible, "the effect stays hidden");
             assert_eq!(shader_of(&u, r).source, "y", "and gets the code typed into it");

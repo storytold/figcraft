@@ -36,6 +36,7 @@ pub(crate) fn effects(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[Node
         let mut open = effect_open(ui.ctx(), i);
         // A click on the row's background highlights it for Cmd/Ctrl+C (`property_rows`).
         let highlight = crate::property_rows::fill(app, PropertyKind::Effect, i, selected_row);
+        let mut replaced = false;
         let header = row_target(ui, 32.0, highlight, |ui| {
             if icons::button(ui, Icon::Effects, 24.0, open, tr("Effect settings")).clicked() {
                 open = !open;
@@ -48,7 +49,7 @@ pub(crate) fn effects(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[Node
                     if menu_item(ui, tr(l), "")
                         && let Some(ne) = Effect::of_type(ty)
                     {
-                        app.run("effect.set", json!({"ids": ids, "index": i, "effect": ne}));
+                        replaced |= app.run("effect.set", json!({"ids": ids, "index": i, "effect": ne})).is_some();
                         ui.close();
                     }
                 }
@@ -77,10 +78,13 @@ pub(crate) fn effects(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[Node
                 ui.close();
             }
             if can_paste && menu_item(ui, tr("Paste effect"), "") {
-                app.run("effect.paste", json!({"ids": ids, "index": i}));
+                replaced |= app.run("effect.paste", json!({"ids": ids, "index": i})).is_some();
                 ui.close();
             }
         });
+        if replaced || removed == Some(i) {
+            forget_drafts(ui.ctx(), i, e);
+        }
         if open {
             effect_settings(app, ui, &ids, i, e);
         }
@@ -429,6 +433,16 @@ type ColorEdit<'a> = dyn Fn(&mut FigApp, bool, figcraft_color::Color, Option<boo
 fn current_effect(app: &FigApp, ids: &[NodeId], i: usize, e: &Effect) -> Option<Effect> {
     let cur = common(app.session.doc().ok()?, ids, |n| n.effects.get(i).cloned())??;
     (Effect { visible: e.visible, ..cur.clone() } == *e).then_some(cur)
+}
+
+/// Drop what effect `i`'s code and parameter fields hold unsaved: the row was removed or replaced,
+/// and the focus they lose to that click must not save into the effect now at `i`, even an equal one.
+fn forget_drafts(ctx: &egui::Context, i: usize, e: &Effect) {
+    let EffectKind::Shader(sh) = &e.kind else { return };
+    widgets::forget_field_draft(ctx, Id::unique(("fx_code", i)));
+    for k in 0..sh.params.len() {
+        widgets::forget_field_draft(ctx, Id::unique(("fx_sp", i, k)));
+    }
 }
 
 /// `e` with `f` applied to its kind.

@@ -626,7 +626,7 @@ pub(crate) fn add_rule(app: &mut FigApp, ctx: &egui::Context, id: NodeId, text: 
     if app.run("responsive.rule", json!({"id": id, "text": text})).is_some() {
         // Both: a field that kept focus (an assistive Click doesn't move it) would bring the rule back.
         ctx.data_mut(|d| d.remove_temp::<String>(field));
-        widgets::forget_multiline_draft(ctx, editor);
+        widgets::forget_field_draft(ctx, editor);
     }
 }
 
