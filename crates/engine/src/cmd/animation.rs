@@ -68,8 +68,17 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
             true,
             motion_timeline
         ),
+        spec!(
+            "motion.export",
+            "Export animation",
+            "{page? (default the node's page, else the current one), node? (a layer; default the whole page), format (svg), path? (else returns base64 `data`), svgOutlineText?, svgSimplifyStroke?, svgIdAttribute?, contentsOnly?, includeBoundingBox? (file.export's SVG options)}  the node's SVG export as the timeline starts, with the page's timeline added as SMIL animation a viewer without it ignores: each animated layer's position, scale, rotation (about its centre) and opacity, and its outline (width, height, corner radius) and first solid fill's colour on its own paths; keyframe times as keyTimes, bezier eases as keySplines, springs, back eases and clips sampled at the timeline's frame rate; looping repeats, otherwise it holds the last frame → {format, animated (layers that move), warnings (what is left out: text, gradient, stroke, shadow and blur tracks; the size and fill of layers drawn as images)}",
+            false,
+            smil::export
+        ),
     ]
 }
+
+mod smil;
 
 /// The property a name picks (`Opacity`, `Position`, `Stop 2 color`…), case-insensitively.
 fn prop_param(cmd: &str, p: &Value) -> Result<AnimProperty> {

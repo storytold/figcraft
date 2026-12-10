@@ -607,6 +607,8 @@ mod menu_gaps_tests;
 #[cfg(test)]
 mod mind_map_handle_tests;
 #[cfg(test)]
+mod motion_svg_tests;
+#[cfg(test)]
 mod move_shortcut_tests;
 #[cfg(test)]
 mod moved_by_tests;
