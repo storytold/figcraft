@@ -1,8 +1,9 @@
 use super::{
-    CodeLang, Color, Ctx, Document, GradientKind, ImageScaleMode, LayoutMode, Node, NodeId, NodeKind, PADDING, Paint, PaintKind, crop_frame,
-    drop_shadow, first_fill, gradient_axis, gradient_stops, image_asset, indent, literal, named, native_gradient_kind, num, num6, paints_a_box,
-    pattern_notes, radius, stroke_color, text_paints, tile_scale, visible_fills,
+    CodeLang, Color, CrossAlign, Ctx, Document, GradientKind, ImageScaleMode, LayoutMode, MainAlign, Node, NodeId, NodeKind, PADDING, Paint,
+    PaintKind, crop_frame, drop_shadow, first_fill, gradient_axis, gradient_stops, image_asset, indent, literal, named, native_gradient_kind, num,
+    num6, paints_a_box, pattern_notes, radius, stroke_color, text_paints, tile_scale, visible_fills,
 };
+use figcraft_doc::AutoLayout;
 
 // ------------------------------------------------------------------ SwiftUI
 
@@ -122,17 +123,68 @@ pub(super) fn swift_weight(w: u16) -> &'static str {
 /// SwiftUI for a layer and its subtree at `depth`; `extra` modifiers go last (a free child's
 /// offset). A layer a boolean parameter shows sits in an `if`.
 pub(crate) fn swift(ctx: &Ctx, id: NodeId, depth: usize, out: &mut String, extra: &[String]) {
+    swift_spaced(ctx, id, depth, out, extra, (0, 0));
+}
+
+/// [`swift`] with `spacers` before and after the layer, inside its `if`: hiding a layer takes its
+/// share of an auto gap away too.
+fn swift_spaced(ctx: &Ctx, id: NodeId, depth: usize, out: &mut String, extra: &[String], spacers: (usize, usize)) {
     let Some(n) = ctx.doc.node(id) else { return };
-    if id != ctx.root
-        && let Some(p) = ctx.param(n, "visible")
-    {
-        let pad = indent(depth);
-        out.push_str(&format!("{pad}if {} {{\n", p.ident));
-        swift_layer(ctx, n, depth + 1, out, extra);
-        out.push_str(&format!("{pad}}}\n"));
-        return;
+    let shown = ctx.param(n, "visible").filter(|_| id != ctx.root);
+    let at = depth + usize::from(shown.is_some());
+    let spacer = format!("{}Spacer(minLength: 0)\n", indent(at));
+    if let Some(p) = shown {
+        out.push_str(&format!("{}if {} {{\n", indent(depth), p.ident));
     }
-    swift_layer(ctx, n, depth, out, extra);
+    out.push_str(&spacer.repeat(spacers.0));
+    swift_layer(ctx, n, at, out, extra);
+    out.push_str(&spacer.repeat(spacers.1));
+    if shown.is_some() {
+        out.push_str(&format!("{}}}\n", indent(depth)));
+    }
+}
+
+/// The spacers before and after each child of a stack with an auto gap (none for the other
+/// alignments, whose stack hugs its children): equal spacers share the free space, so one between
+/// the children only, one at the edges as well, or two between them for one at each edge.
+fn auto_gap_spacers(ctx: &Ctx, align: MainAlign, children: &[NodeId]) -> Vec<(usize, usize)> {
+    // Counting from a child that is always there keeps the spacers between the ones that show.
+    let anchor = children.iter().position(|c| ctx.doc.node(*c).is_some_and(|n| ctx.param(n, "visible").is_none())).unwrap_or(0);
+    (0..children.len())
+        .map(|i| match align {
+            MainAlign::Min | MainAlign::Center | MainAlign::Max => (0, 0),
+            MainAlign::SpaceBetween => (usize::from(i > anchor), usize::from(i < anchor)),
+            MainAlign::SpaceAround => (1, 1),
+            MainAlign::SpaceEvenly => (usize::from(i <= anchor), usize::from(i >= anchor)),
+        })
+        .collect()
+}
+
+/// Where a stack sits in its frame: the main alignment on its axis, the cross alignment on the
+/// other.
+fn swift_frame_alignment(l: &AutoLayout) -> &'static str {
+    // 0 at the start, 1 in the middle, 2 at the end. A stack with an auto gap fills its axis.
+    let main = match l.main_align {
+        MainAlign::Center => 1,
+        MainAlign::Max => 2,
+        _ => 0,
+    };
+    let cross = match l.cross_align {
+        CrossAlign::Min | CrossAlign::Baseline => 0,
+        CrossAlign::Center => 1,
+        CrossAlign::Max => 2,
+    };
+    match if l.mode == LayoutMode::Vertical { (cross, main) } else { (main, cross) } {
+        (0, 0) => ".topLeading",
+        (1, 0) => ".top",
+        (_, 0) => ".topTrailing",
+        (0, 1) => ".leading",
+        (1, 1) => ".center",
+        (_, 1) => ".trailing",
+        (0, _) => ".bottomLeading",
+        (1, _) => ".bottom",
+        _ => ".bottomTrailing",
+    }
 }
 
 /// A layer name safe for a single-line `//` comment: line breaks become spaces.
@@ -193,9 +245,20 @@ fn swift_layer(ctx: &Ctx, n: &Node, depth: usize, out: &mut String, extra: &[Str
         }
         k if k.is_frame_like() || matches!(k, NodeKind::Group) => {
             let children = ctx.kids(n);
-            let open = match n.layout.as_ref().map(|l| (l.mode, l)) {
-                Some((LayoutMode::Vertical, l)) => format!("VStack(alignment: .leading, spacing: {}) {{", bound(&["gap"], num(l.gap))),
-                Some((_, l)) => format!("HStack(alignment: .center, spacing: {}) {{", bound(&["gap"], num(l.gap))),
+            let open = match &n.layout {
+                Some(l) => {
+                    let (tag, cross) = match (l.mode, l.cross_align) {
+                        (LayoutMode::Vertical, CrossAlign::Min | CrossAlign::Baseline) => ("VStack", ".leading"),
+                        (LayoutMode::Vertical, CrossAlign::Center) => ("VStack", ".center"),
+                        (LayoutMode::Vertical, CrossAlign::Max) => ("VStack", ".trailing"),
+                        (_, CrossAlign::Min) => ("HStack", ".top"),
+                        (_, CrossAlign::Center) => ("HStack", ".center"),
+                        (_, CrossAlign::Max) => ("HStack", ".bottom"),
+                        (_, CrossAlign::Baseline) => ("HStack", ".firstTextBaseline"),
+                    };
+                    let spacing = if l.main_align.is_auto_gap() { "0".into() } else { bound(&["gap"], num(l.gap)) };
+                    format!("{tag}(alignment: {cross}, spacing: {spacing}) {{")
+                }
                 None => "ZStack(alignment: .topLeading) {".to_string(),
             };
             out.push_str(&format!("{pad}{open}\n"));
@@ -208,7 +271,8 @@ fn swift_layer(ctx: &Ctx, n: &Node, depth: usize, out: &mut String, extra: &[Str
                 }
                 None => depth + 1,
             };
-            for c in &children {
+            let spacers = auto_gap_spacers(ctx, n.layout.as_ref().map_or(MainAlign::Min, |l| l.main_align), &children);
+            for (c, spacers) in children.iter().zip(spacers) {
                 // Free children sit at their offset inside a ZStack.
                 let offset: Vec<String> = match doc.node(*c).filter(|_| n.layout.is_none()) {
                     Some(cn) => {
@@ -217,7 +281,7 @@ fn swift_layer(ctx: &Ctx, n: &Node, depth: usize, out: &mut String, extra: &[Str
                     }
                     None => Vec::new(),
                 };
-                swift(ctx, *c, inner, out, &offset);
+                swift_spaced(ctx, *c, inner, out, &offset, spacers);
             }
             if slot.is_some() {
                 out.push_str(&format!("{pad}    }}\n"));
@@ -236,7 +300,8 @@ fn swift_layer(ctx: &Ctx, n: &Node, depth: usize, out: &mut String, extra: &[Str
                     ));
                 }
             }
-            mods.push(format!(".frame(width: {w}, height: {h}, alignment: .topLeading)"));
+            let align = n.layout.as_ref().map_or(".topLeading", swift_frame_alignment);
+            mods.push(format!(".frame(width: {w}, height: {h}, alignment: {align})"));
             // Each background goes behind the ones before it, so the top fill is written first.
             let paints: Vec<(String, bool)> = visible_fills(n).rev().filter_map(|(i, p)| swift_paint(doc, n, i, p)).collect();
             let image = paints.iter().any(|(_, image)| *image);

@@ -512,3 +512,29 @@ fn case_colliding_variant_properties_get_distinct_data_attributes() {
         assert!(def.contains("#FF0000"), "{lang}:\n{def}");
     }
 }
+
+#[test]
+fn a_hidden_layer_takes_its_auto_gap_away_in_swiftui() {
+    let mut s = Session::new();
+    let f = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 300, "height": 40, "name": "Bar"})));
+    let kids: Vec<NodeId> = (0..3)
+        .map(|_| idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 40, "height": 30, "parent": f, "props": {"cornerRadius": 4}}))))
+        .collect();
+    ex(&mut s, "layout.add", json!({"ids": [f]}));
+    let c = idv(&ex(&mut s, "component.create", json!({"ids": [f]})));
+    // The first child: the gap after it has to go with it, or the second one would leave the start.
+    ex(&mut s, "component.addProperty", json!({"id": kids[0], "name": "Show icon", "type": "boolean", "default": true}));
+    for (main, want) in [
+        ("spaceBetween", ["if showIcon {", "RoundedRectangle", "Spacer", "}", "RoundedRectangle", "Spacer", "RoundedRectangle"].as_slice()),
+        (
+            "spaceEvenly",
+            ["if showIcon {", "Spacer", "RoundedRectangle", "}", "Spacer", "RoundedRectangle", "Spacer", "RoundedRectangle", "Spacer"].as_slice(),
+        ),
+    ] {
+        ex(&mut s, "node.set", json!({"id": c, "props": {"layout": "horizontal", "mainAlign": main}}));
+        let swift = code(&mut s, c, "swiftui");
+        let stack = swift.lines().skip_while(|l| !l.contains("HStack(")).skip(1).map(str::trim);
+        let lines: Vec<&str> = stack.filter(|l| !l.starts_with('.')).map(|l| l.split('(').next().unwrap_or(l)).take(want.len()).collect();
+        assert_eq!(lines, want, "{main}:\n{swift}");
+    }
+}
