@@ -5,99 +5,17 @@
 //! rules the collaboration link connects with ([`figcraft_collab::address`]): anything they could
 //! read two ways (escapes, a key given twice, user info, a fragment) is refused.
 
-use figcraft_collab::address::{Address, MAX_LINK, safe_path, valid_host};
+pub(crate) use figcraft_collab::address::{TeamLibrary as Target, team_library as read};
 
 use crate::plugins::Manifest;
 
-/// What a team library link or server address names: the server (its WebSocket URL, with a
-/// certificate pin when it has one) and, for a link, the file.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Target {
-    server: String,
-    file: Option<String>,
-}
-
-const NOT_A_LINK: &str =
-    "isn't a team library's share link (figcraft://join?…&file=…, ws://host:port/?file=…) or a server address (host:port, ws://…, wss://…)";
-
-/// Read `entry`: a share link (`figcraft://join?host=…|server=…&file=…`, `ws(s)://…?file=…`, a
-/// team-list link) or a server address alone (`host:port`, `ws(s)://host[:port][/path]`).
-pub(crate) fn read(entry: &str) -> Result<Target, &'static str> {
-    let entry = entry.trim();
-    if entry.is_empty() || entry.len() > MAX_LINK || !entry.bytes().all(|b| b.is_ascii_graphic()) || entry.contains(['%', '#', '@', '\\']) {
-        return Err(NOT_A_LINK);
-    }
-    let Some((scheme, rest)) = entry.split_once("://") else {
-        // A server's `host:port` alone.
-        return if valid_host(entry) { Ok(Target { server: format!("ws://{}/", lower_host(entry)), file: None }) } else { Err(NOT_A_LINK) };
-    };
-    let (server, pairs) = if scheme.eq_ignore_ascii_case("figcraft") {
-        let (path, query) = rest.split_once('?').ok_or(NOT_A_LINK)?;
-        if !path.trim_end_matches('/').eq_ignore_ascii_case("join") {
-            return Err(NOT_A_LINK);
-        }
-        let pairs = pairs(query)?;
-        let server = match (value(&pairs, "server"), value(&pairs, "host")) {
-            (Some(url), None) if !url.contains('?') => endpoint(&Address::split(url).map_err(|_| NOT_A_LINK)?)?,
-            (None, Some(host)) if valid_host(host) => format!("ws://{}/", lower_host(host)),
-            _ => return Err(NOT_A_LINK),
-        };
-        (server, pairs)
-    } else {
-        let a = Address::split(entry).map_err(|_| NOT_A_LINK)?;
-        (endpoint(&a)?, pairs(a.query)?)
-    };
-    if value(&pairs, "code").is_some() || value(&pairs, "key").is_some() {
-        return Err(NOT_A_LINK);
-    }
-    // A pinned certificate is part of which server is trusted.
-    let server = match value(&pairs, "cert") {
-        Some(cert) if server.starts_with("wss://") && cert.len() == 43 && id_chars(cert) => format!("{server}?cert={cert}"),
-        Some(_) => return Err(NOT_A_LINK),
-        None => server,
-    };
-    let file = match value(&pairs, "file") {
-        Some(f) if (1..=64).contains(&f.len()) && id_chars(f) => Some(f.to_string()),
-        Some(_) => return Err(NOT_A_LINK),
-        None if pairs.iter().all(|(k, _)| *k == "cert") => None,
-        None => return Err(NOT_A_LINK),
-    };
-    Ok(Target { server, file })
-}
-
-/// `ws(s)://host:port/path/` of an address (the host's name in lower case); a path with `.` or
-/// `..` segments isn't one.
-fn endpoint(a: &Address) -> Result<String, &'static str> {
-    if !safe_path(a.path) {
-        return Err(NOT_A_LINK);
-    }
-    let path = if a.path.ends_with('/') { a.path.to_string() } else { format!("{}/", a.path) };
-    Ok(format!("{}://{}{path}", if a.secure { "wss" } else { "ws" }, lower_host(&a.host)))
-}
-
-fn lower_host(host: &str) -> String {
-    host.to_ascii_lowercase()
-}
-
-fn id_chars(s: &str) -> bool {
-    s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
-/// A query's `key=value` pairs; a key given twice is refused, so no reader takes the other one.
-fn pairs(query: &str) -> Result<Vec<(&str, &str)>, &'static str> {
-    let mut out: Vec<(&str, &str)> = Vec::new();
-    for pair in query.split('&').filter(|p| !p.is_empty()) {
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        if out.iter().any(|(seen, _)| *seen == k) {
-            return Err(NOT_A_LINK);
-        }
-        out.push((k, v));
-    }
-    Ok(out)
-}
-
-fn value<'a>(pairs: &[(&str, &'a str)], key: &str) -> Option<&'a str> {
-    pairs.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+/// What plugin `m`'s manifest names in `permissions.teamLibraries`, read (entries that don't read
+/// are left out: [`check_manifest`] refuses them), without duplicates, sorted.
+pub(crate) fn targets(m: &Manifest) -> Vec<Target> {
+    let mut out: Vec<Target> = m.permissions.team_libraries.iter().filter_map(|l| read(l).ok()).collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Why plugin `m`'s manifest can't be installed for its team libraries, if it can't: an entry that

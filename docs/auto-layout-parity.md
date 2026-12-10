@@ -36,8 +36,11 @@ arrows on the sides. Alt synchronises the opposite side to the dragged value, an
 synchronises all four. Shift alone snaps the dragged padding side, or a dragged gap, to
 multiples of the big nudge amount from Preferences, and changes no other side. Affected bands
 and grips highlight immediately when modifiers change, both before and during a drag. One undo
-restores every affected side. On very small frames or at reduced zoom, opposite grips move
-outward to stay at least 20 screen pixels apart; the padding bands keep their geometry.
+restores every affected side. The grips follow the frame's size on screen, which the zoom
+sets: full size (16 × 4 pixels) while its shorter side is 48 screen pixels or more, smaller
+below that down to half size, and hidden, with the gap bands, below 24 pixels, where they would
+cover the layer. On small frames, opposite grips move outward to stay at least 20 screen pixels
+(at full size) apart; the padding bands keep their geometry.
 Overlapping hit targets select the nearest visible grip for both hover and drag. Hover keeps
 the resize cursor while updating the hovered layer, and a secondary click opens the normal
 canvas context menu. Only the primary press and active drag capture pointer input.
@@ -117,6 +120,7 @@ Status: **pass** (a case in the suite holds), **fixed** (the suite found a diver
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-09 | patch | M2, #3415: the padding grips of the selected auto layout frame stayed full size at any zoom, so zoomed out they covered a small frame. They now shrink with the frame's size on screen (full size from 48 pixels on its shorter side, half size at 24) and, with the gap bands, hide below 24 pixels, where the frame's own resize handles take the room (`padding_tests`). The spacing handles between the layers of a smart selection follow the same rule, by how far the layers on both sides of a gap reach along it on screen; where they hide, a drag in the gap moves the selection (`selection_spacing_tests`). Numbers unchanged. |
 | 2026-12-08 | patch | #3245: an auto layout frame with a fixed width or height smaller than its padding grew to its padding whenever layout ran, so a 37 px band with 30 px padding top and bottom, opened from a `.fig` at its saved size, became 60 px on the first edit. A Fixed or Fill axis now keeps its size, and content that does not fit overflows (centred on the padded box when centred); only a hugging axis keeps the padding as its floor. Flow and grid layouts. Tests: `padding_and_stroke_rules`, `grid_rules`. Numbers unchanged |
 | 2026-12-08 | minor | #3188: the Design panel's constraints were two dropdowns. A constraints square now sits beside them, stacked: an inner square with a bar from each side to the edge and a centre line each way, lit where the selection is pinned. A click on a bar pins that side, Shift-click adds or takes away a side, a centre line centres; each part is a keyboard toggle with its own focus ring, and each axis shows on its own when the other is mixed. Tests: `constraints_square_tests`. |
 | 2026-12-07 | minor | M2, #3139: dragging a layer within, into or out of an auto layout frame made its other children jump to their new places. They now glide there over 0.18 s with an ease-out, turning from where they show when the slot changes again, and glide back when the drag leaves the frame or is cancelled. Only the canvas drawing animates: the document, hit testing, undo and the final layout are unchanged, and the canvas draws the live document again once nothing moves. Reduce motion (the preference or the system's setting) turns it off. Not covered: the dragged layer itself, and reordering with the arrow keys or the Layers panel. Tests in `crates/ui-egui/src/canvas/reflow.rs` check the glide's start, middle and end against the layout, a reversal, a cancel, leaving a frame, and a real drag through the canvas. |

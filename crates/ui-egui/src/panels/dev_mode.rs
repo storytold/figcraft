@@ -592,15 +592,8 @@ pub fn responsive_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: Nod
         draft = v;
     }
     // While the field has focus, what it holds is the rule. Without focus, text it kept when the
-    // section went away mid-edit was never shown: it isn't sent, and it's dropped so the next
-    // edit starts from the draft the field shows.
-    let focused = ui.memory(|m| m.has_focus(editor.with("te")));
-    let draft = if focused {
-        ui.data(|d| d.get_temp::<String>(editor)).unwrap_or(draft)
-    } else {
-        ui.data_mut(|d| d.remove_temp::<String>(editor));
-        draft
-    };
+    // section went away mid-edit was never shown: it isn't sent (the field drops it).
+    let draft = widgets::multiline_draft(ui, editor).unwrap_or(draft);
     row(ui, 32.0, |ui| {
         if widgets::button(ui, tr("Add rule"), false, !draft.trim().is_empty()).clicked() {
             add_rule(app, ui.ctx(), id, &draft);
@@ -632,10 +625,8 @@ pub(crate) fn add_rule(app: &mut FigApp, ctx: &egui::Context, id: NodeId, text: 
     let (field, editor) = (rule_draft(app, id), rule_editor(app, id));
     if app.run("responsive.rule", json!({"id": id, "text": text})).is_some() {
         // Both: a field that kept focus (an assistive Click doesn't move it) would bring the rule back.
-        ctx.data_mut(|d| {
-            d.remove_temp::<String>(field);
-            d.remove_temp::<String>(editor);
-        });
+        ctx.data_mut(|d| d.remove_temp::<String>(field));
+        widgets::forget_field_draft(ctx, editor);
     }
 }
 

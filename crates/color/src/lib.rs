@@ -541,6 +541,11 @@ pub struct ImagePaint {
     /// Crop transform (Crop mode): the unit-box → image-uv mapping as a 2×3 matrix.
     #[serde(default)]
     pub crop: Option<[f64; 6]>,
+    /// Where the tile grid lies in the node (Tile mode): the 2×3 matrix from the grid's own axes
+    /// (the image's pixels at the tile scale) to the node's. Identity: upright, starting at the
+    /// node's top-left corner.
+    #[serde(default = "identity6", skip_serializing_if = "is_identity6")]
+    pub tile_transform: [f64; 6],
     #[serde(default)]
     pub filters: ImageFilters,
     /// How a video fill plays in a presented prototype (still images ignore it).
@@ -600,11 +605,12 @@ impl ImagePaint {
 
     /// The crop transform in effect: the stored one, or (when unset) the Fill placement so that
     /// switching to Crop keeps the picture where it was.
+    /// Any stored crop that can be inverted holds, also one that turns or mirrors the picture
+    /// (a boolean group's); only crop editing needs an upright one ([`Self::is_upright`]).
     pub fn effective_crop(&self, iw: f64, ih: f64, w: f64, h: f64) -> [f64; 6] {
         if let Some(c) = self.crop
             && c.iter().all(|v| v.is_finite())
-            && c[0].abs() > 1e-9
-            && c[3].abs() > 1e-9
+            && (c[0] * c[3] - c[1] * c[2]).abs() > 1e-18
         {
             return c;
         }
@@ -635,6 +641,53 @@ impl ImagePaint {
         (-e / a, -f / d, (1.0 - e) / a, (1.0 - f) / d)
     }
 
+    /// Whether `crop` keeps the image upright in the node's box: not turned, sheared or mirrored,
+    /// so [`Self::crop_rect`] and [`Self::crop_from_rect`] say all there is to say about it.
+    pub fn is_upright(crop: [f64; 6]) -> bool {
+        let size = crop[0].min(crop[3]);
+        size > 0.0 && crop[1].abs() <= 1e-9 * size && crop[2].abs() <= 1e-9 * size
+    }
+
+    /// The box `(x0, y0, x1, y1)` the image covers in the node's unit box, also for a crop that
+    /// turns it (the box around its corners); `None` when the crop can't be inverted.
+    pub fn image_bounds(crop: [f64; 6]) -> Option<(f64, f64, f64, f64)> {
+        let [a, b, c, d, e, f] = crop;
+        let det = a * d - b * c;
+        if !det.is_finite() || det.abs() < 1e-18 {
+            return None;
+        }
+        // The inverse maps image uv back to the unit box.
+        let unit = |u: f64, v: f64| ((d * (u - e) - c * (v - f)) / det, (a * (v - f) - b * (u - e)) / det);
+        let corners = [unit(0.0, 0.0), unit(1.0, 0.0), unit(0.0, 1.0), unit(1.0, 1.0)];
+        let (xs, ys) = (corners.map(|p| p.0), corners.map(|p| p.1));
+        let lo = |v: [f64; 4]| v.into_iter().fold(f64::INFINITY, f64::min);
+        let hi = |v: [f64; 4]| v.into_iter().fold(f64::NEG_INFINITY, f64::max);
+        Some((lo(xs), lo(ys), hi(xs), hi(ys)))
+    }
+
+    /// Takes whole quarter turns out of the crop into the image's own [`Self::rotation`], so a
+    /// crop that turns the picture by a quarter (or about one) becomes an upright one that the
+    /// crop handles can edit. The picture stays where it was.
+    pub fn fold_quarter_turns(&mut self) {
+        let Some(mut c) = self.crop else { return };
+        // How near the crop is to upright: first how near its axes lie to the box's, whichever way
+        // they point (a mirrored crop's axes point against each other), then how few point back.
+        let upright = |c: [f64; 6]| {
+            let (x, y) = (c[0] / c[0].hypot(c[1]).max(1e-300), c[3] / c[2].hypot(c[3]).max(1e-300));
+            4.0 * (x.abs() + y.abs()) + x + y
+        };
+        let (mut best, mut turns) = (c, 0);
+        for q in 1..4 {
+            // One more clockwise quarter turn of the image moves its uv (u, v) to (1 - v, u).
+            c = [-c[1], c[0], -c[3], c[2], 1.0 - c[5], c[4]];
+            if upright(c) > upright(best) + 1e-12 {
+                (best, turns) = (c, q);
+            }
+        }
+        self.crop = Some(best);
+        self.rotation = (self.rotation + turns).rem_euclid(4);
+    }
+
     /// The crop transform that places the image at `(x0, y0, x1, y1)` in the unit box.
     pub fn crop_from_rect(x0: f64, y0: f64, x1: f64, y1: f64) -> [f64; 6] {
         let a = 1.0 / (x1 - x0).abs().max(1e-6);
@@ -646,6 +699,17 @@ impl ImagePaint {
 
 fn one64() -> f64 {
     1.0
+}
+
+/// The 2×3 identity matrix.
+pub const IDENTITY6: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+fn identity6() -> [f64; 6] {
+    IDENTITY6
+}
+
+fn is_identity6(m: &[f64; 6]) -> bool {
+    *m == IDENTITY6
 }
 
 /// How pattern tiles are laid out.
@@ -800,6 +864,7 @@ impl Paint {
                 scale: 1.0,
                 rotation: 0,
                 crop: None,
+                tile_transform: IDENTITY6,
                 filters: ImageFilters::default(),
                 video: VideoPlayback::default(),
             }),

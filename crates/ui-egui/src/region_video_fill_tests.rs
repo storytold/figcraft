@@ -51,13 +51,13 @@ fn an_av1_webm_picked_for_a_regions_fill_fills_it_with_the_video() {
 }
 
 #[test]
-fn a_vp9_webm_picked_for_a_regions_fill_is_refused_with_the_reason() {
+fn a_vp8_webm_picked_for_a_regions_fill_is_refused_with_the_reason() {
     let (mut u, id, target) = region_picker();
     let before = region_fills(&u, id);
-    let bytes = figcraft_format::video::test_mkv("V_VP9", Vec::new(), (32, 32), [(vec![0x82, 0x49, 0x83, 0x42, 0], true)]).unwrap();
+    let bytes = figcraft_format::video::test_mkv("V_VP8", Vec::new(), (32, 32), [(vec![0; 16], true)]).unwrap();
     take_picked_file(&mut u.app, &target, &picked(&bytes, "clip.webm"));
     let toast = u.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
-    assert!(toast.contains("WebM") && toast.contains("VP9"), "the toast says why: {toast:?}");
+    assert!(toast.contains("WebM") && toast.contains("VP8"), "the toast says why: {toast:?}");
     assert_eq!(region_fills(&u, id), before, "the region keeps its paint");
     assert!(u.app.session.doc().unwrap().images.is_empty());
 }

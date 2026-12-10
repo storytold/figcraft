@@ -15,6 +15,15 @@ impl Session {
     /// a sticky or a shape on a board; editing the field like any text, its plugin told when editing
     /// ends). Whether it was taken.
     fn object_double_click(&mut self, doc: &Document, leaf: NodeId, sel: &[NodeId], p: Point, edits: bool) -> Result<bool> {
+        // A document is edited in its source: the Design panel's field takes the keys.
+        if edits
+            && matches!(self.tool.tool, ToolId::Move | ToolId::Scale)
+            && let Some(d) = crate::markdown_doc::document_of(doc, leaf)
+        {
+            self.set_selection(vec![d]);
+            self.request_ui("document.editSource", serde_json::json!({"id": d}));
+            return Ok(true);
+        }
         if matches!(self.tool.tool, ToolId::Move | ToolId::Scale) && self.board_double_click(doc, leaf, sel)? {
             return Ok(true);
         }

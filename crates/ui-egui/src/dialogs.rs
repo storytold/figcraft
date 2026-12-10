@@ -27,9 +27,10 @@ pub(crate) use batch_rename::open_batch_rename;
 use color_profile::color_profile_dialog;
 use export::export_dialog;
 pub(crate) use export::{fig_exported, file_saved};
-pub use menu_input::MenuInput;
 use menu_input::menu_input_dialog;
+pub use menu_input::{MenuInput, SIMPLIFY_DEFAULT, simplify_tolerance};
 pub mod branch_ui;
+pub mod check_designs;
 pub mod credits;
 pub mod import_report;
 pub mod missing_fonts;
@@ -253,6 +254,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     crate::import_report::show(app, ctx);
     crate::missing_fonts::show(app, ctx);
     crate::sampled_color::show(app, ctx);
+    crate::check_designs::show(app, ctx);
     let t = Tokens::get(ctx);
     if app.ui.about {
         let mut open = true;
@@ -279,6 +281,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                 let mut toggles = vec![];
                 for (label, val, cmd) in [
                     (tr("Keep tool selected after use"), prefs.keep_tool, "pref.keepTool"),
+                    (tr("New shapes use the selected layer's color"), prefs.shape_color_from_selection, "pref.shapeColorFromSelection"),
                     (tr("Highlight layers on hover"), prefs.highlight_on_hover, "pref.highlightHover"),
                     (tr("Rename duplicated layers"), prefs.rename_duplicates, "pref.renameDuplicates"),
                     (tr("Show dimensions on objects"), prefs.show_dimensions, "pref.showDimensions"),
@@ -481,6 +484,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     crate::live::join_dialog(app, ctx);
     crate::live::publish_dialog(app, ctx);
     crate::online::dialogs(app, ctx);
+    crate::home_projects::dialogs(app, ctx);
     crate::windows::confirm_close(app, ctx);
     crate::windows::confirm_close_tab(app, ctx);
     crate::import_report::show_retry(app, ctx);

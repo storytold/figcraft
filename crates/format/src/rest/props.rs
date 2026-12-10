@@ -209,6 +209,7 @@ fn image(cx: &mut Ctx, p: &Value) -> ImagePaint {
         scale: num(p, "scalingFactor").filter(|s| *s > 0.0).map_or(1.0, |s| s.min(1e3)),
         rotation: (num(p, "rotation").unwrap_or(0.0).clamp(-1e6, 1e6) / 90.0).round().rem_euclid(4.0) as i32,
         crop,
+        tile_transform: figcraft_doc::color::IDENTITY6,
         filters: ImageFilters {
             exposure: filter("exposure"),
             contrast: filter("contrast"),

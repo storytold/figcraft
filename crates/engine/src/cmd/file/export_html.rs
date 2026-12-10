@@ -7,8 +7,11 @@
 //! overflow scrolls, scrolls inside a box the size of what the player shows of it.
 //! Mouse enter and mouse leave follow their link when the pointer enters or leaves the hotspot;
 //! while hovering shows its screen over the current one until the pointer leaves the hotspot's
-//! place, without a history entry. A trigger whose actions set variables, set a variable mode or
-//! branch on a condition runs them in the page's script, its links included.
+//! place, without a history entry. On drag follows its link once a press on its layer moves past a
+//! few pixels (the way its transition goes, if it has one); while pressing shows its screen until
+//! the press ends, as while hovering does, mouse, touch or pen alike. A trigger whose actions set
+//! variables, set a variable mode or branch on a condition runs them in the page's script, its
+//! links included.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -90,7 +93,9 @@ const NAV_SCRIPT: &str = concat!(
     "else{const w=nt&&open(t,'_blank');if(w)w.opener=null;else location.href=t}return 1};",
     "const act=(a,k)=>{const d=a.dataset;return d[k+'Run']?run(+d[k+'Run']):d[k]&&go(d[k],k+'Blank'in d,{t:d[k+'T'],r:d[k+'R'],g:d[k+'G']})};",
     // Back is the only `javascript:` link.
-    "document.addEventListener('click',e=>{const a=e.target.closest('a');if(!a||a.target)return;const d=a.dataset;if(d.run||d.downRun||d.upRun){e.preventDefault();press(d,e);return}",
+    // A press that moved, or that showed a screen while it lasted, is no click (`nc`): only the
+    // viewer's own click is dropped, never one the script makes (a delay's link).
+    "document.addEventListener('click',e=>{if(nc&&e.isTrusted){nc=0;e.preventDefault();return}const a=e.target.closest('a');if(!a||a.target)return;const d=a.dataset;if(d.run||d.downRun||d.upRun){e.preventDefault();press(d,e);return}",
     "const back=a.href.startsWith('javascript:');if(back||a.matches('[href^=\"#s\"]')){e.preventDefault();go(back?'back':a.hash,0,a.dataset)}});",
     // Only the pointer leaving puts a hover's variables back: a screen change ends the hover and
     // keeps them, as the player does.
@@ -98,10 +103,12 @@ const NAV_SCRIPT: &str = concat!(
     "return left&&act(a,'leave')}};",
     // A hotspot counts only where it shows: inside the box its screen scrolls in, if it has one.
     "const clip=(r,v)=>({left:Math.max(r.left,v.left),top:Math.max(r.top,v.top),right:Math.min(r.right,v.right),bottom:Math.min(r.bottom,v.bottom)});",
-    "let px,py;const track=(x,y)=>{if(end)return;px=x;py=y;if(h&&!(x>=h.r.left&&x<h.r.right&&y>=h.r.top&&y<h.r.bottom)&&unhover(1))return;",
-    "const sh=shown(),v=(sh.querySelector('.v')||sh).getBoundingClientRect();",
-    "const hits=x==null?[]:[...sh.querySelectorAll('a:not([data-after])')].filter(a=>{const r=clip(a.getBoundingClientRect(),v);",
-    "return x>=r.left&&x<r.right&&y>=r.top&&y<r.bottom}).reverse();",
+    // The hotspots of screen `sh` (scrolling in box `v`) under a point, top-most first.
+    "const at=(x,y,sh=shown(),v=(sh.querySelector('.v')||sh).getBoundingClientRect())=>x==null?[]:[...sh.querySelectorAll('a:not([data-after])')]",
+    ".filter(a=>{const r=clip(a.getBoundingClientRect(),v);return x>=r.left&&x<r.right&&y>=r.top&&y<r.bottom}).reverse();",
+    // While pressing holds its screen wherever the pointer goes.
+    "let px,py;const track=(x,y)=>{if(end)return;px=x;py=y;if(h&&h.p)return;if(h&&!(x>=h.r.left&&x<h.r.right&&y>=h.r.top&&y<h.r.bottom)&&unhover(1))return;",
+    "const sh=shown(),v=(sh.querySelector('.v')||sh).getBoundingClientRect(),hits=at(x,y,sh,v);",
     "const left=inside.filter(a=>!hits.includes(a)),entered=hits.filter(a=>!inside.includes(a));inside=hits;",
     "for(const a of left)if(act(a,'leave'))return;for(const a of entered)if(act(a,'enter'))return;",
     // A hover to a section shows the screen shown last in it; the screen it shows counts as shown.
@@ -118,9 +125,39 @@ const NAV_SCRIPT: &str = concat!(
     // Scrolling moves hotspots under a pointer that stays still.
     "document.addEventListener('scroll',()=>{if(px!=null)track(px,py)},true);",
     "document.documentElement.addEventListener('pointerleave',e=>{if(e.pointerType!=='touch')track()});",
-    "addEventListener('hashchange',()=>{const f=h&&h.s||cur;unhover();inside=[];",
+    // A press under way drags none of the hotspots of the screen it began on once that is gone.
+    "addEventListener('hashchange',()=>{if(pt)pt.d=[];const f=h&&h.s||cur;unhover();inside=[];",
     "const n=history.state||{i:0},t=shown(),k=q?null:n.i>st.i?n.t:n.i<st.i?st.r:null;q=0;st=n;cur=t;seen(t);if(end)end();if(k!=null&&f&&t&&f!==t&&!R.matches)play(f,t,'t'+k);",
     "if(location.hash!==on)arm()});",
+    // A press with the mouse's main button, a finger or a pen (`pt`: its pointer, where it went
+    // down, the on drag hotspots under it). Once it moves more than 6 px it is a drag: the first
+    // of those whose transition goes the drag's way (`data-drag-d`: mostly left, right, up or
+    // down; none: any way) follows its `data-drag` link, as the player's on drag does. The
+    // top-most while pressing hotspot under it shows its `data-press` screen as a hover screen
+    // (`p`), whatever the pointer does, until the press ends; then the screen it came from shows
+    // again with the variables as they were. While it shows, the page holds the pointer
+    // (`setPointerCapture`), so its release reaches the page even outside the window, and losing
+    // the pointer ends the press; only such a press is held, as the click after it is dropped
+    // anyway and other presses keep their click's target. A press also ends when the window loses
+    // the focus, or when the mouse comes back with its button already up.
+    // A finger on an on drag hotspot doesn't scroll the page the way a drag there goes (another
+    // way it still scrolls, and the press ends with it), and a link or image under the press
+    // isn't dragged out of it.
+    "let pt=null,nc=0;const way=(w,x,y)=>!w||(w==='l'?x<0&&-x>=Math.abs(y):w==='r'?x>0&&x>=Math.abs(y):w==='t'?y<0&&-y>=Math.abs(x):y>0&&y>=Math.abs(x));",
+    "document.addEventListener('pointerdown',e=>{if(e.button)return;if(pt){if(pt.id!==e.pointerId)return;lift(pt)}nc=0;const hs=end?[]:at(e.clientX,e.clientY);",
+    "pt={id:e.pointerId,x:e.clientX,y:e.clientY,d:hs.filter(a=>a.dataset.drag||a.dataset.dragRun)};const a=!h&&hs.find(a=>a.dataset.press||a.dataset.pressRun);if(!a)return;",
+    "let d=a.dataset,sv=null;if(d.pressRun){sv=snap();const o=run(+d.pressRun,1);d=o?{press:o.go,pressG:o.g}:{}}",
+    "const to=d.press&&(d.pressG&&last[d.pressG]?'#'+last[d.pressG]:d.press),s=to&&to!=='#'+under().id&&document.querySelector(to);",
+    "if(s){h={a,p:1,s,v:sv};seen(s);s.classList.add('hov');b.classList.add('h');inside=[]}else if(sv&&rd)h={a,p:1,s:null,v:sv};else if(sv)rs(sv);",
+    "if(h&&h.p)try{document.documentElement.setPointerCapture(e.pointerId)}catch(x){}});",
+    "document.addEventListener('pointermove',e=>{if(!pt||e.pointerId!==pt.id)return;if(e.pointerType==='mouse'&&!(e.buttons&1))return lift(e);if(pt.m)return;",
+    "const x=e.clientX-pt.x,y=e.clientY-pt.y;if(Math.hypot(x,y)<=6)return;pt.m=nc=1;const a=!end&&pt.d.find(a=>way(a.dataset.dragD,x,y));if(a)act(a,'drag')});",
+    "const lift=e=>{if(!pt||e.id!==pt.id&&e.pointerId!==pt.id)return;pt=null;if(h&&h.p){const v=h.v;unhover();if(v)rs(v);nc=1}if(nc)setTimeout(()=>nc=0,0)};",
+    "document.addEventListener('pointerup',lift);document.addEventListener('pointercancel',lift);addEventListener('blur',()=>{if(pt)lift(pt)});",
+    "document.documentElement.addEventListener('lostpointercapture',lift);",
+    "document.addEventListener('touchmove',e=>{const t=e.touches[0];if(!pt||!t)return;const x=t.clientX-pt.x,y=t.clientY-pt.y;",
+    "if(h&&h.p||pt.d.some(a=>way(a.dataset.dragD,x,y)))e.preventDefault()},{passive:false});",
+    "document.addEventListener('dragstart',e=>{if(pt)e.preventDefault()});document.addEventListener('contextmenu',e=>{if(h&&h.p)e.preventDefault()});",
     "addEventListener('pagehide',stop);addEventListener('pageshow',e=>{if(e.persisted){q=0;arm()}});arm();",
     "function play(f,t,c){f.classList.add('out');t.classList.add('in');b.classList.add(c,'from');",
     "const a=t.getBoundingClientRect(),o=f.getBoundingClientRect();f.style.setProperty('--clip',`inset(${a.top-o.top}px ${o.right-a.right}px ${o.bottom-a.bottom}px ${a.left-o.left}px)`);",
@@ -199,6 +236,9 @@ const COLOURS: &str = "colour variables and colours in expressions (they give no
 const HOVER_LINKS: &str = "back and open link while hovering (it shows a frame)";
 const HOVER_MOTION: &str = "transitions while hovering (its frame shows at once)";
 const POINTER_TABS: &str = "new tabs from mouse enter or leave (where browsers block them as pop-ups, the link opens in the prototype's tab)";
+const PRESS_LINKS: &str = "back and open link while pressing (it shows a frame)";
+const PRESS_MOTION: &str = "transitions while pressing (its frame shows at once)";
+const DRAG_TABS: &str = "new tabs from a drag (where browsers block them as pop-ups, the link opens in the prototype's tab)";
 
 /// The trigger a hotspot's link answers to in the exported page.
 #[derive(Clone, Copy, PartialEq)]
@@ -207,6 +247,8 @@ enum On {
     Enter,
     Leave,
     Hover,
+    Drag,
+    Press,
 }
 
 impl On {
@@ -216,6 +258,8 @@ impl On {
             Trigger::MouseEnter => Some(On::Enter),
             Trigger::MouseLeave => Some(On::Leave),
             Trigger::OnHover => Some(On::Hover),
+            Trigger::OnDrag => Some(On::Drag),
+            Trigger::OnPress => Some(On::Press),
             _ => None,
         }
     }
@@ -227,6 +271,8 @@ impl On {
             On::Enter => "enter",
             On::Leave => "leave",
             On::Hover => "hover",
+            On::Drag => "drag",
+            On::Press => "press",
         }
     }
 
@@ -236,7 +282,21 @@ impl On {
             On::Enter => "a mouse enter",
             On::Leave => "a mouse leave",
             On::Hover => "a while hovering",
+            On::Drag => "an on drag",
+            On::Press => "a while pressing",
         }
+    }
+
+    /// While hovering and while pressing show a screen over the current one for as long as they
+    /// last: navigate only, at once.
+    fn shows(self) -> bool {
+        matches!(self, On::Hover | On::Press)
+    }
+
+    /// What the page leaves out of a trigger that shows a screen: back and open link, and
+    /// transitions.
+    fn shown_left_out(self) -> (&'static str, &'static str) {
+        if self == On::Press { (PRESS_LINKS, PRESS_MOTION) } else { (HOVER_LINKS, HOVER_MOTION) }
     }
 }
 
@@ -261,6 +321,16 @@ enum Link {
         up: Option<usize>,
         click: Option<usize>,
     },
+}
+
+/// What the page leaves out of a new tab trigger `on` opens: the script opens it without a click,
+/// which browsers may block as a pop-up. None for a click (and the triggers that open no links).
+fn pointer_tabs(on: On) -> Option<&'static str> {
+    match on {
+        On::Enter | On::Leave => Some(POINTER_TABS),
+        On::Drag => Some(DRAG_TABS),
+        On::Click | On::Hover | On::Press => None,
+    }
 }
 
 /// The programs of the page's script, and the variables and collections they read and set.
@@ -348,21 +418,23 @@ impl Programs<'_> {
                     }
                     out.push(json!({"if": list}));
                 }
-                Action::Back | Action::OpenUrl { .. } if on == Some(On::Hover) => {
-                    left_out.insert(HOVER_LINKS.into());
+                Action::Back | Action::OpenUrl { .. } if on.is_some_and(On::shows) => {
+                    left_out.insert(on.map_or(HOVER_LINKS, |o| o.shown_left_out().0).into());
                 }
-                // While hovering shows its frame at once.
-                Action::Navigate { .. } if on == Some(On::Hover) => {
+                // While hovering and while pressing show their frame at once.
+                Action::Navigate { .. } if on.is_some_and(On::shows) => {
                     if it.transition != Transition::Instant {
-                        left_out.insert(HOVER_MOTION.into());
+                        left_out.insert(on.map_or(HOVER_MOTION, |o| o.shown_left_out().1).into());
                     }
                     if let Some(link) = action_link(doc, &Interaction { transition: Transition::Instant, ..it.clone() }, a, index, left_out) {
                         out.push(self.link_op(&link, motions));
                     }
                 }
                 _ => {
-                    if matches!(on, Some(On::Enter | On::Leave)) && matches!(a, Action::OpenUrl { url, new_tab: true } if is_web_link(url)) {
-                        left_out.insert(POINTER_TABS.into());
+                    if let Some(tabs) = on.and_then(pointer_tabs)
+                        && matches!(a, Action::OpenUrl { url, new_tab: true } if is_web_link(url))
+                    {
+                        left_out.insert(tabs.into());
                     }
                     if let Some(link) = action_link(doc, it, a, index, left_out) {
                         out.push(self.link_op(&link, motions));
@@ -634,11 +706,11 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
             if !(r.width() > 0.0 && r.height() > 0.0) {
                 continue;
             }
-            let links = links_of(&doc, node, &index, &mut programs, &mut motions, &mut left_out);
+            let (links, drag_way) = links_of(&doc, node, &index, &mut programs, &mut motions, &mut left_out);
             if links.is_empty() {
                 continue;
             }
-            let mut attrs = String::new();
+            let mut attrs = drag_way_attr(drag_way);
             for (on, link) in &links {
                 let name = on.attr();
                 let _ = match (on, link) {
@@ -654,11 +726,11 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
                     }
                 };
                 // A pointer link's transition and its reverse: `data-enter-t` and so on. While
-                // hovering shows at once.
+                // hovering and while pressing show at once.
                 if let Link::Screen(_, (tr, ms, easing), section) = *link
                     && *on != On::Click
                 {
-                    if matches!(on, On::Enter | On::Leave) {
+                    if matches!(on, On::Enter | On::Leave | On::Drag) {
                         for (attr, tr) in [("t", tr), ("r", tr.reversed())] {
                             if tr != Transition::Instant {
                                 let _ = write!(attrs, " data-{name}-{attr}=\"{}\"", motion_class(&mut motions, tr, ms, easing));
@@ -707,7 +779,7 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
         "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><style>\
          html,body{{margin:0;height:100%}}body{{display:flex;align-items:center;justify-content:center;overflow:hidden;background:{}}}\
          .s{{display:none;position:relative;flex:none}}.s:target,.start{{display:block}}.s:target~.start{{display:none}}\
-         .s img{{display:block;width:100%;height:100%}}body.h .s{{display:none!important}}body.h .s.hov{{display:block!important}}.s a{{position:absolute}}.s a:not([href]){{pointer-events:none}}\
+         .s img{{display:block;width:100%;height:100%;-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}}body.h .s{{display:none!important}}body.h .s.hov{{display:block!important}}.s a{{position:absolute}}.s a:not([href]){{pointer-events:none}}\
          .v{{width:100%;height:100%}}.c{{position:relative}}.s a:focus-visible{{outline:2px solid #0d99ff;outline-offset:2px}}.v:focus-visible{{outline:2px solid #0d99ff;outline-offset:-2px}}\
          .s a.late{{left:50%;bottom:12px;transform:translateX(-50%);max-width:90%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;\
          padding:8px 12px;border-radius:6px;background:#fff;color:#000;box-shadow:0 1px 4px #0006;font:13px system-ui,sans-serif}}\
@@ -718,6 +790,19 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
         background.to_css_hex()
     );
     Ok((html, frames.len(), left_out.into_iter().collect()))
+}
+
+/// The way an on drag must go to start its directional transition, `data-drag-d` (mostly left,
+/// right, up or down; see the script), or nothing when any way does.
+fn drag_way_attr(way: Option<Direction>) -> String {
+    let Some(d) = way else { return String::new() };
+    let way = match d {
+        Direction::Left => "l",
+        Direction::Right => "r",
+        Direction::Top => "t",
+        Direction::Bottom => "b",
+    };
+    format!(" data-drag-d=\"{way}\"")
 }
 
 /// The `href` (and `target`) attributes of a link, and a screen link's transition classes forward
@@ -784,9 +869,11 @@ fn scroll_area(doc: &Document, frame: NodeId, device: Option<&Device>) -> Option
 }
 
 /// The links a hotspot makes, at most one per trigger: for each of click (or mouse down / up),
-/// mouse enter, mouse leave and while hovering, its first interaction's first navigate, back or
-/// open link action (while hovering: navigate only). A trigger other than while hovering whose
-/// actions set variables or branch runs all of its interactions' actions as a program instead.
+/// mouse enter, mouse leave, while hovering, on drag and while pressing, its first interaction's
+/// first navigate, back or open link action (while hovering and while pressing: navigate only). A
+/// trigger whose actions set variables or branch runs its interactions' actions as a program
+/// instead. With an on drag link comes the direction its interaction's transition moves, if it
+/// has one: only a drag that way starts it, as in the player.
 /// What the page can't play goes into `left_out`; After delay is `delayed_links`'.
 fn links_of(
     doc: &Document,
@@ -795,9 +882,10 @@ fn links_of(
     programs: &mut Programs,
     motions: &mut Vec<(String, String)>,
     left_out: &mut BTreeSet<String>,
-) -> Vec<(On, Link)> {
+) -> (Vec<(On, Link)>, Option<Direction>) {
     let mut links: Vec<(On, Link)> = Vec::new();
-    let Some(n) = doc.node(node) else { return links };
+    let mut drag_way = None;
+    let Some(n) = doc.node(node) else { return (links, drag_way) };
     // The interactions the player runs for each trigger: the first of its kind (a click's mouse
     // down, mouse up and click each), when any of them sets variables or branches.
     let firsts = |on: On| -> Vec<&Interaction> {
@@ -807,8 +895,10 @@ fn links_of(
         };
         kinds.iter().filter_map(|k| n.interactions.iter().find(|it| On::of(&it.trigger) == Some(on) && k(&it.trigger))).collect()
     };
-    let run: Vec<On> =
-        [On::Click, On::Enter, On::Leave, On::Hover].into_iter().filter(|on| firsts(*on).iter().any(|it| has_vars(&it.actions))).collect();
+    let run: Vec<On> = [On::Click, On::Enter, On::Leave, On::Hover, On::Drag, On::Press]
+        .into_iter()
+        .filter(|on| firsts(*on).iter().any(|it| has_vars(&it.actions)))
+        .collect();
     for it in &n.interactions {
         if matches!(it.trigger, Trigger::AfterDelay { .. }) {
             continue;
@@ -842,25 +932,28 @@ fn links_of(
                     [None, None, Some(k)] => Link::Run(k),
                     [down, up, click] => Link::Press { down, up, click },
                 };
+                if on == On::Drag {
+                    drag_way = firsts(on).first().and_then(|it| it.transition.direction());
+                }
                 links.push((on, link));
             }
             continue;
         }
         for a in &it.actions {
             let found = match a {
-                Action::Back | Action::OpenUrl { .. } if on == On::Hover => {
-                    left_out.insert(HOVER_LINKS.into());
+                Action::Back | Action::OpenUrl { .. } if on.shows() => {
+                    left_out.insert(on.shown_left_out().0.into());
                     None
                 }
-                // While hovering shows its frame at once.
-                Action::Navigate { .. } if on == On::Hover => {
+                // While hovering and while pressing show their frame at once.
+                Action::Navigate { .. } if on.shows() => {
                     if it.transition != Transition::Instant {
-                        left_out.insert(HOVER_MOTION.into());
+                        left_out.insert(on.shown_left_out().1.into());
                     }
                     action_link(doc, &Interaction { transition: Transition::Instant, ..it.clone() }, a, index, left_out)
                 }
-                Action::OpenUrl { url, new_tab: true } if is_web_link(url) && on != On::Click => {
-                    left_out.insert(POINTER_TABS.into());
+                Action::OpenUrl { url, new_tab: true } if is_web_link(url) && pointer_tabs(on).is_some() => {
+                    left_out.extend(pointer_tabs(on).map(String::from));
                     action_link(doc, it, a, index, left_out)
                 }
                 _ => action_link(doc, it, a, index, left_out),
@@ -869,11 +962,14 @@ fn links_of(
             if links.iter().any(|(o, _)| *o == on) {
                 left_out.insert(format!("{}'s links after its first", on.name()));
             } else {
+                if on == On::Drag {
+                    drag_way = it.transition.direction();
+                }
                 links.push((on, found));
             }
         }
     }
-    links
+    (links, drag_way)
 }
 
 /// The After delay interactions in `frame`, on it or any layer in it (the player times them all

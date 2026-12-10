@@ -203,6 +203,43 @@ pub(crate) fn take_look(g: &mut Node, source: &Node) {
     g.effects = source.effects.clone();
 }
 
+/// Boolean group `g` took its fills from operand `source` ([`take_look`]), but its paints are laid
+/// out in its own box, which covers every operand: each image fill is cropped to that box so its
+/// pixels stay where `source` showed them on the page (#3423). Whole quarter turns of `source`
+/// against the group go into the image's own rotation, so the crop stays upright and editable. A
+/// tiled image keeps its grid: its placement follows `source`'s box into the group's, at any angle,
+/// scale or flip ([`keep_tiles_in_place`]). Call it once the box is fitted.
+pub(crate) fn keep_images_in_place(doc: &mut Document, g: NodeId, source: NodeId) -> Result<()> {
+    use figcraft_color::{ImageScaleMode, PaintKind};
+    let (Some(gn), Some(sn)) = (doc.node(g), doc.node(source)) else { return Ok(()) };
+    if gn.fills != sn.fills || !sn.fills.iter().any(|f| matches!(f.kind, PaintKind::Image(_))) {
+        return Ok(());
+    }
+    let (world, gworld) = (doc.world_transform(source), doc.world_transform(g));
+    let mut fills = crate::tools::cropped_image_fills(doc, sn, world, gworld, (gn.width, gn.height));
+    let to_group = gworld.inverse() * world;
+    for paint in &mut fills {
+        let PaintKind::Image(img) = &mut paint.kind else { continue };
+        match img.scale_mode {
+            ImageScaleMode::Tile => keep_tiles_in_place(img, to_group),
+            ImageScaleMode::Crop => img.fold_quarter_turns(),
+            _ => {}
+        }
+    }
+    doc.get_mut(g)?.fills = fills;
+    Ok(())
+}
+
+/// Tiled image `img` of a layer, drawn instead in a box whose axes `to_group` maps the layer's
+/// into: its grid's placement goes along with the layer's box, shifted, turned, scaled or flipped,
+/// so every tile stays where it was.
+fn keep_tiles_in_place(img: &mut figcraft_color::ImagePaint, to_group: Affine) {
+    let placed = (to_group * Affine::new(img.tile_transform)).as_coeffs();
+    if placed.iter().all(|v| v.is_finite()) && Affine::new(placed).determinant().abs() > 1e-12 {
+        img.tile_transform = placed;
+    }
+}
+
 /// Wrap the selection in a new container at the topmost selected layer's place. Errors name `cmd`,
 /// the command that asked.
 /// Group `ids` under a group named `name`, in place of the topmost; the group's id.
@@ -247,12 +284,13 @@ fn wrap(s: &mut Session, p: &Value, cmd: &str, w: Wrap) -> Result<Value> {
         _ => Node::new(gid, kind, name, local.width(), local.height()),
     };
     g.transform = Affine::translate((local.x0, local.y0));
-    if let Wrap::Bool(op) = w {
-        // A boolean group looks like its top layer; a subtraction like the bottom one it cuts.
-        let source = if op == BoolOp::Subtract { ids.first() } else { ids.last() };
-        if let Some(first) = source.and_then(|i| doc.node(*i)) {
-            take_look(&mut g, first);
-        }
+    // A boolean group looks like its top layer; a subtraction like the bottom one it cuts.
+    let look = match w {
+        Wrap::Bool(op) => if op == BoolOp::Subtract { ids.first() } else { ids.last() }.copied(),
+        _ => None,
+    };
+    if let Some(first) = look.and_then(|i| doc.node(i)) {
+        take_look(&mut g, first);
     }
     if let Wrap::Frame = w {
         g.clip = true;
@@ -265,6 +303,9 @@ fn wrap(s: &mut Session, p: &Value, cmd: &str, w: Wrap) -> Result<Value> {
     }
     if !matches!(w, Wrap::Frame | Wrap::Section) {
         let _ = doc.fit_to_children(gid);
+    }
+    if let Some(source) = look {
+        keep_images_in_place(doc, gid, source)?;
     }
     s.set_selection(vec![gid]);
     Ok(json!({"id": gid}))
@@ -1132,7 +1173,7 @@ fn offset_path(s: &mut Session, p: &Value) -> Result<Value> {
             let (paint_width, paint_height, paint_transform) = source.regions[0].paint_frame(n.width, n.height);
             for region in &mut part.regions {
                 region.winding = WindingRule::EvenOdd;
-                region.fills = source.regions[0].fills.clone();
+                region.take_fills_of(&source.regions[0]);
                 region.paint_space = Some(RegionPaintSpace { width: paint_width, height: paint_height, transform: paint_transform });
             }
             append_network(&mut net, part);
@@ -1179,7 +1220,7 @@ fn append_region_path(net: &mut VectorNetwork, path: &BezPath, source: &Region, 
     let mut part = VectorNetwork::from_path(path);
     for region in &mut part.regions {
         region.winding = winding;
-        region.fills = source.fills.clone();
+        region.take_fills_of(source);
         region.paint_space = source.paint_space;
     }
     append_network(net, part);
@@ -1208,7 +1249,7 @@ fn join(s: &mut Session, p: &Value) -> Result<Value> {
                 let last = network.vertices.len() - 1;
                 network.segments.push(Segment::line(last, 0));
                 let all: Vec<usize> = (0..network.segments.len()).collect();
-                network.regions.push(Region { loops: vec![all], winding: WindingRule::NonZero, fills: None, paint_space: None });
+                network.regions.push(Region { loops: vec![all], winding: WindingRule::NonZero, ..Default::default() });
             }
         }
         return ok();

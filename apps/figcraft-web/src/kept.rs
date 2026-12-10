@@ -1,9 +1,10 @@
 //! What the page keeps across reloads, in the browser's local storage: your name (Preferences ▸
-//! Your name), so a reload or a later visit joins live sessions and comments as you, and the keys
-//! you chose in the Keyboard shortcuts panel.
+//! Your name), so a reload or a later visit joins live sessions and comments as you, the keys you
+//! chose in the Keyboard shortcuts panel, and your board timer music (which loop, how loud, muted).
 
+use figcraft_engine::timer_music::TimerMusic;
 use figcraft_engine::{Prefs, Session};
-use serde_json::json;
+use serde_json::{Value, json};
 
 /// Put back the name the page kept, checked as one typed in Preferences: the page's
 /// storage is anyone's to change.
@@ -12,6 +13,48 @@ pub fn restore_name(session: &mut Session, kept: Option<String>) {
         && let Err(e) = session.execute("pref.userName", &json!({"name": name}))
     {
         log::warn!("the kept name wasn't used: {e}");
+    }
+}
+
+/// The timer music settings as the page keeps them.
+pub fn timer_music(m: &TimerMusic) -> String {
+    json!({"track": m.track.id(), "volume": m.volume, "muted": m.muted}).to_string()
+}
+
+/// Put back the timer music the page kept, checked as `board.timerMusic` checks it; anything it
+/// refuses leaves the default.
+pub fn restore_timer_music(session: &mut Session, kept: Option<String>) {
+    let Some(kept) = kept.and_then(|k| serde_json::from_str::<Value>(&k).ok()).filter(Value::is_object) else { return };
+    let before = session.prefs_unsaved;
+    if let Err(e) = session.execute("board.timerMusic", &kept) {
+        log::warn!("the kept timer music wasn't used: {e}");
+    }
+    // Read back, not changed: nothing new to keep.
+    session.prefs_unsaved = before;
+}
+
+/// The timer music this page last read from the storage or wrote to it. A save writes it only
+/// when it changed here, so a page left open since before another tab muted the music doesn't
+/// turn it back on when it keeps some other preference.
+pub struct KeptTimerMusic {
+    last: String,
+}
+
+impl KeptTimerMusic {
+    /// What the page has once it put back the kept music.
+    pub fn new(prefs: &Prefs) -> Self {
+        Self { last: timer_music(&prefs.timer_music) }
+    }
+
+    /// What to write now: `None` when nothing changed here.
+    pub fn changed(&self, prefs: &Prefs) -> Option<String> {
+        let now = timer_music(&prefs.timer_music);
+        (now != self.last).then_some(now)
+    }
+
+    /// The storage holds `kept` now.
+    pub fn written(&mut self, kept: String) {
+        self.last = kept;
     }
 }
 
@@ -69,16 +112,53 @@ impl KeptShortcuts {
 
 #[cfg(test)]
 mod tests {
+    use figcraft_engine::timer_music::TimerMusic;
     use figcraft_engine::{Session, keymap};
     use serde_json::json;
 
-    use super::{KeptShortcuts, restore_name, restore_shortcuts, shortcuts};
+    use super::{KeptShortcuts, KeptTimerMusic, restore_name, restore_shortcuts, restore_timer_music, shortcuts, timer_music};
 
     /// The keymap's own keys are one table for the whole process here: tests that change them take
     /// turns.
     fn keymap_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A mute kept by one page is there on the next; junk in the storage leaves the default.
+    #[test]
+    fn the_timer_music_survives_a_reload() {
+        let mut before = Session::new();
+        before.execute("board.timerMusic", &json!({"track": "upbeat", "volume": 0.3, "muted": true})).unwrap();
+        let mut after = Session::new();
+        restore_timer_music(&mut after, Some(timer_music(&before.prefs.timer_music)));
+        assert_eq!(after.prefs.timer_music, before.prefs.timer_music);
+        for junk in ["", "loud", "[1]", r#"{"track": "polka", "muted": true}"#] {
+            let mut fresh = Session::new();
+            restore_timer_music(&mut fresh, Some(junk.into()));
+            assert_eq!(fresh.prefs.timer_music, TimerMusic::default(), "{junk}");
+        }
+    }
+
+    /// A page saves its timer music only when it changed there: keeping another preference from a
+    /// page opened before another tab muted the music leaves the mute in the storage.
+    #[test]
+    fn a_stale_page_leaves_another_tabs_mute_alone() {
+        // A page opened before another tab muted the music keeps your name: the music isn't written.
+        let mut stale = Session::new();
+        let mut kept = KeptTimerMusic::new(&stale.prefs);
+        let mut other = Session::new();
+        let other_kept = KeptTimerMusic::new(&other.prefs);
+        other.execute("board.timerMusic", &json!({"muted": true})).unwrap();
+        assert!(other_kept.changed(&other.prefs).is_some(), "the other tab writes its mute");
+        stale.execute("pref.userName", &json!({"name": "Alice"})).unwrap();
+        assert_eq!(kept.changed(&stale.prefs), None, "only the name changed");
+
+        // A change of its own is written once.
+        stale.execute("board.timerMusic", &json!({"volume": 0.2})).unwrap();
+        let mine = kept.changed(&stale.prefs).expect("the volume changed here");
+        kept.written(mine);
+        assert_eq!(kept.changed(&stale.prefs), None, "written once");
     }
 
     /// What one page kept, the next one restores; junk in the storage is cleaned like typing.

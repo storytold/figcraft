@@ -541,10 +541,22 @@ fn paint_row(
         .and_then(|v| v.color());
     // A tracked colour is edited by the diamond's field: the picker would write the static paint,
     // which the animation overrides.
-    let tracked = node.as_ref().is_some_and(|n| animated && n.motion.track(prop).is_some());
+    // The first gradient fill is animated by the Motion inspector's Gradient rows: its swatch
+    // shows the gradient at the playhead, and once any of it is keyed the picker stays closed too.
+    let gradient = node.as_ref().filter(|n| fills && figcraft_doc::anim::motion::first_gradient(&n.fills) == Some(i));
+    let tracked = node.as_ref().is_some_and(|n| animated && n.motion.track(prop).is_some())
+        || gradient.is_some_and(|n| n.motion.tracks.iter().any(|t| t.property.is_gradient()));
+    let shown_gradient = gradient.filter(|_| tracked).and_then(|n| {
+        let mut out = n.clone();
+        figcraft_doc::anim::motion::evaluate_node(n, app.ui.motion.playhead_ms).apply_to(n, &mut out);
+        out.fills.get(i).map(|g| g.kind.clone())
+    });
     // The swatch and the hex field show the evaluated colour, keeping the paint's own opacity,
     // visibility and blend mode.
-    let display = shown.map_or_else(|| p.clone(), |c| Paint { kind: PaintKind::Solid { color: c }, ..p.clone() });
+    let display = match shown_gradient {
+        Some(kind) => Paint { kind, ..p.clone() },
+        None => shown.map_or_else(|| p.clone(), |c| Paint { kind: PaintKind::Solid { color: c }, ..p.clone() }),
+    };
     let resp = row_target(ui, 32.0, highlight, |ui| {
         let w = ui.available_width() - 60.0 - if animated { 32.0 } else { 0.0 };
         let (sresp, e) = widgets::paint_field(ui, Id::unique(("swatch", fills, i)), Id::unique(("pop", fills, i)), &display, w, |child, text_r| {

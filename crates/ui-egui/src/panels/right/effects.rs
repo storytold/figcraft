@@ -36,6 +36,7 @@ pub(crate) fn effects(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[Node
         let mut open = effect_open(ui.ctx(), i);
         // A click on the row's background highlights it for Cmd/Ctrl+C (`property_rows`).
         let highlight = crate::property_rows::fill(app, PropertyKind::Effect, i, selected_row);
+        let mut replaced = false;
         let header = row_target(ui, 32.0, highlight, |ui| {
             if icons::button(ui, Icon::Effects, 24.0, open, tr("Effect settings")).clicked() {
                 open = !open;
@@ -48,7 +49,7 @@ pub(crate) fn effects(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[Node
                     if menu_item(ui, tr(l), "")
                         && let Some(ne) = Effect::of_type(ty)
                     {
-                        app.run("effect.set", json!({"ids": ids, "index": i, "effect": ne}));
+                        replaced |= app.run("effect.set", json!({"ids": ids, "index": i, "effect": ne})).is_some();
                         ui.close();
                     }
                 }
@@ -77,10 +78,13 @@ pub(crate) fn effects(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[Node
                 ui.close();
             }
             if can_paste && menu_item(ui, tr("Paste effect"), "") {
-                app.run("effect.paste", json!({"ids": ids, "index": i}));
+                replaced |= app.run("effect.paste", json!({"ids": ids, "index": i})).is_some();
                 ui.close();
             }
         });
+        if replaced || removed == Some(i) {
+            forget_drafts(ui.ctx(), i, e);
+        }
         if open {
             effect_settings(app, ui, &ids, i, e);
         }
@@ -362,6 +366,38 @@ fn effect_settings(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, e: &
                     }
                 });
             });
+            if sh.pattern == ShaderPattern::Code {
+                // Code and parameters go to the effect as it is now, and only while it is still
+                // this one: the row's remove, toggle or type menu may have changed it this frame,
+                // before a field reports the focus it lost to that click.
+                if let Some(src) = shader_code(ui, i, sh)
+                    && let Some(mut cur) = current_effect(app, ids, i, e)
+                    && let EffectKind::Shader(s) = &mut cur.kind
+                {
+                    *s = s.with_source(src);
+                    set(app, cur, None);
+                }
+                let cur = current_effect(app, ids, i, e);
+                // One field per parameter the code reads, two to a row; each edit is one undo step.
+                for (row_k, pair) in sh.params.chunks(2).enumerate() {
+                    row(ui, 32.0, |ui| {
+                        for (j, p) in pair.iter().enumerate() {
+                            let k = row_k * 2 + j;
+                            let ed = widgets::number_field(ui, Id::unique(("fx_sp", i, k)), Lead::Text(&p.name), Some(p.value), "", half, 0.1);
+                            let Some(cur) = &cur else { continue };
+                            edit(app, ed, &|v| {
+                                tweaked(cur, |kind| {
+                                    if let EffectKind::Shader(s) = kind
+                                        && let Some(q) = s.params.get_mut(k)
+                                    {
+                                        q.value = v;
+                                    }
+                                })
+                            });
+                        }
+                    });
+                }
+            }
             row(ui, 32.0, |ui| {
                 let (lo, hi) = Shader::SCALE_RANGE;
                 let ed = widgets::number_field(ui, Id::unique(("fx_ss", i)), Lead::Text(tr("Scale")), Some(sh.scale), "", half, 1.0);
@@ -375,8 +411,39 @@ fn effect_settings(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, e: &
     }
 }
 
+/// A code shader's source field, with why the code can't be drawn under it (the field stays
+/// editable); returns the code when it is committed.
+fn shader_code(ui: &mut Ui, i: usize, sh: &Shader) -> Option<String> {
+    widgets::sublabels(ui, tr("Code"), None);
+    let out = widgets::code_field(ui, Id::unique(("fx_code", i)), &sh.source, "0.5 + 0.5 * sin(tau * x)", 5);
+    if let Err(err) = figcraft_doc::ShaderProgram::check(&sh.source, &sh.params) {
+        let line = sh.source.chars().take(err.at).filter(|c| *c == '\n').count() + 1;
+        let args: Vec<(&str, &dyn std::fmt::Display)> = err.args.iter().map(|(k, v)| (*k, v as &dyn std::fmt::Display)).collect();
+        let message = trf(err.template, &args);
+        widgets::note(ui, &trf("Line {line}: {message}", &[("line", &line), ("message", &message)]), crate::theme::Tokens::get(ui.ctx()).danger);
+    }
+    out
+}
+
 /// Applies a new colour to an effect: (app, secondary colour, colour, scrubbing: `Some(done)`).
 type ColorEdit<'a> = dyn Fn(&mut FigApp, bool, figcraft_color::Color, Option<bool>) + 'a;
+
+/// Effect `i` of `ids` as the document holds it now, when it is still `e` apart from its visibility
+/// (`None` once it was removed, replaced or changed).
+fn current_effect(app: &FigApp, ids: &[NodeId], i: usize, e: &Effect) -> Option<Effect> {
+    let cur = common(app.session.doc().ok()?, ids, |n| n.effects.get(i).cloned())??;
+    (Effect { visible: e.visible, ..cur.clone() } == *e).then_some(cur)
+}
+
+/// Drop what effect `i`'s code and parameter fields hold unsaved: the row was removed or replaced,
+/// and the focus they lose to that click must not save into the effect now at `i`, even an equal one.
+fn forget_drafts(ctx: &egui::Context, i: usize, e: &Effect) {
+    let EffectKind::Shader(sh) = &e.kind else { return };
+    widgets::forget_field_draft(ctx, Id::unique(("fx_code", i)));
+    for k in 0..sh.params.len() {
+        widgets::forget_field_draft(ctx, Id::unique(("fx_sp", i, k)));
+    }
+}
 
 /// `e` with `f` applied to its kind.
 fn tweaked(e: &Effect, f: impl FnOnce(&mut EffectKind)) -> Effect {
