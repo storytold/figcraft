@@ -109,6 +109,7 @@ impl Store {
         }
         self.codes.entry(found_by).or_default().insert(file.to_string());
         self.forget_codes(file, before);
+        self.find_listing_expiry();
         log::info!("event=code file={file} link={id}");
         Ok(code)
     }

@@ -47,12 +47,20 @@ impl Store {
     /// With members: when the next link that keeps a file on the team list expires (seconds since
     /// 1970), so [`expired_off_list`](Self::expired_off_list) is asked then.
     pub(super) fn listing_expires_at(&self) -> Option<u64> {
+        self.listing_next
+    }
+
+    /// Look through the links for [`listing_expires_at`](Self::listing_expires_at): at startup,
+    /// after each look at the team list, and when a link gets a join code (the only way a link
+    /// comes to keep its file on the list). A link revoked or a file removed leaves it as it was:
+    /// at worst the list is looked at once for nothing.
+    pub(super) fn find_listing_expiry(&mut self) {
         if !self.cfg.hosting.members {
-            return None;
+            return;
         }
         let after = self.listing_checked;
         let links = self.files.values().filter(|e| !e.meta.team).flat_map(|e| &e.links);
-        links.filter(|l| lists(l)).filter_map(|l| l.expires).filter(|&at| at > after).min()
+        self.listing_next = links.filter(|l| lists(l)).filter_map(|l| l.expires).filter(|&at| at > after).min();
     }
 
     /// With members: the files that left the team list since this was last asked because their
@@ -63,6 +71,7 @@ impl Store {
         if !self.cfg.hosting.members {
             return Vec::new();
         }
+        self.find_listing_expiry();
         let expired_now = |l: &Link| lists(l) && l.expires.is_some_and(|at| since < at && at <= today);
         self.files.iter().filter(|(_, e)| !shared(e, today) && e.links.iter().any(expired_now)).map(|(id, _)| id.clone()).collect()
     }
