@@ -139,3 +139,45 @@ fn nothing_applies_while_an_edit_is_in_progress() {
     u.frame(vec![]);
     assert!(!u.app.ui.check_designs.as_ref().unwrap().stale, "listed again once the edit is over");
 }
+
+/// A window listing one radius, and the radius's layer.
+fn waiting_window() -> (Ui, NodeId) {
+    let mut s = Session::new();
+    ex(&mut s, "variable.createCollection", json!({"name": "T"}));
+    ex(&mut s, "variable.create", json!({"collection": "T", "name": "space", "type": "number", "value": 16}));
+    let a = rect(&mut s, json!({"cornerRadius": 16}));
+    let u = opened(s);
+    assert_eq!(rows(&u).len(), 1);
+    (u, a)
+}
+
+fn stale(u: &Ui) -> bool {
+    u.app.ui.check_designs.as_ref().expect("the window is open").stale
+}
+
+#[test]
+fn a_cancelled_edit_lets_the_list_apply_again() {
+    let (mut u, a) = waiting_window();
+    u.app.session.begin_interaction("Edit").unwrap();
+    u.app.session.execute("node.set", &json!({"id": a, "props": {"name": "Moved"}})).unwrap();
+    u.frame(vec![]);
+    assert!(stale(&u), "the list waits for the edit");
+    u.app.session.cancel_interaction().unwrap();
+    u.frame(vec![]);
+    assert!(!stale(&u), "back at the listed version, the rows hold again");
+    press(&mut u, "Apply to all");
+    assert!(u.app.session.doc().unwrap().node(a).unwrap().bound.contains_key("cornerRadius"), "Apply to all works again");
+}
+
+#[test]
+fn a_preview_ended_without_a_change_lets_the_list_apply_again() {
+    let (mut u, a) = waiting_window();
+    figcraft_engine::textpreview::show(&mut u.app.session, "node.set", &json!({"id": a, "props": {"name": "Previewed"}})).unwrap();
+    u.frame(vec![]);
+    assert!(stale(&u), "the list waits for the preview");
+    assert!(figcraft_engine::textpreview::end(&mut u.app.session));
+    u.frame(vec![]);
+    assert!(!stale(&u), "back at the listed version, the rows hold again");
+    press(&mut u, "Apply to all");
+    assert!(u.app.session.doc().unwrap().node(a).unwrap().bound.contains_key("cornerRadius"), "Apply to all works again");
+}

@@ -106,17 +106,26 @@ fn list_when_changed(app: &mut FigApp) {
     let page = app.session.page().ok();
     let same_file = shown.uid == ds.uid;
     let same_view = same_file && shown.page == page;
-    if same_view && shown.listed.as_ptr() == Arc::as_ptr(&ds.doc) {
+    let unchanged = same_view && shown.listed.as_ptr() == Arc::as_ptr(&ds.doc);
+    let busy = ds.interaction.is_some() || ds.text_preview.is_some();
+    let uid = ds.uid;
+    if unchanged && !busy {
+        // A cancelled edit or a preview ended without a change is back at the listed version:
+        // its rows hold again.
+        if let Some(shown) = app.ui.check_designs.as_mut() {
+            shown.stale = false;
+        }
         return;
     }
-    let uid = ds.uid;
     // A drag or a text preview changes the file every frame: the list waits for it to end and
-    // nothing applies meanwhile; another file or page drops the rows at once.
-    if ds.interaction.is_some() || ds.text_preview.is_some() {
-        if let Some(shown) = app.ui.check_designs.as_mut() {
+    // nothing applies meanwhile; another file or page drops the rows at once, and they are
+    // listed again whatever version the edit ends at.
+    if busy {
+        if let Some(shown) = app.ui.check_designs.as_mut().filter(|_| !unchanged) {
             shown.stale = true;
             if !same_view {
                 shown.rows.clear();
+                shown.listed = Weak::new();
             }
         }
         return;
