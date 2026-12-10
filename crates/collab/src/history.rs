@@ -244,20 +244,30 @@ impl Step {
         written.chain(self.nodes.keys().copied()).collect()
     }
 
-    /// The pages whose setting the step changed (a page's motion timeline) and the parents a
-    /// layer it moved had before and after: they place the step on pages besides its layers.
+    /// The parents the step's layers have on either side of it: those a layer it moved left and
+    /// went to, and those a layer it creates or brings back goes under. Taking it back or again
+    /// needs them.
+    fn parents(&self) -> BTreeSet<NodeId> {
+        let moved = self
+            .writes
+            .iter()
+            .filter(|(t, _)| matches!(t, Target::Node(_, Prop::Parent)))
+            .flat_map(|(_, sides)| sides.iter().flatten().filter_map(|v| v.read::<Option<NodeId>>("parent").ok().flatten()));
+        let made = self.nodes.values().flat_map(|s| s.iter().flatten()).filter_map(|c| match c {
+            Change::Create { parent: Some(p), .. } => Some(*p),
+            _ => None,
+        });
+        moved.chain(made).collect()
+    }
+
+    /// The pages whose setting the step changed (a page's motion timeline) and its
+    /// [`parents`](Self::parents): they place the step on pages besides its layers.
     fn page_anchors(&self) -> Vec<NodeId> {
-        let mut out = Vec::new();
-        for (t, sides) in &self.writes {
-            match t {
-                Target::Node(_, Prop::Parent) => {
-                    out.extend(sides.iter().flatten().filter_map(|v| v.read::<Option<NodeId>>("parent").ok().flatten()));
-                }
-                Target::Entry(Entry::Timeline(page)) => out.push(*page),
-                _ => {}
-            }
-        }
-        out
+        let timelines = self.writes.keys().filter_map(|t| match t {
+            Target::Entry(Entry::Timeline(page)) => Some(*page),
+            _ => None,
+        });
+        self.parents().into_iter().chain(timelines).collect()
     }
 
     /// The pages in `doc` the layers the step changed are on, with those of its
@@ -288,11 +298,14 @@ impl Step {
         if self.layers().is_empty() && self.page_anchors().is_empty() { &[] } else { &self.origin }
     }
 
-    /// Whether the two steps changed nothing in common (no layer, no file-wide value), so either
-    /// can be undone or redone without the other.
+    /// Whether the two steps changed nothing in common (no layer, no file-wide value) and neither
+    /// changed a parent the other's layers go under (a layer moved out of a frame that was
+    /// deleted next goes back only once the frame is back), so either can be undone or redone
+    /// without the other.
     pub fn independent_of(&self, other: &Step) -> bool {
         let file = |s: &Step| s.writes.keys().filter(|t| !matches!(t, Target::Node(..))).cloned().collect::<BTreeSet<_>>();
-        self.layers().is_disjoint(&other.layers()) && file(self).is_disjoint(&file(other))
+        let (mine, theirs) = (self.layers(), other.layers());
+        mine.is_disjoint(&theirs) && self.parents().is_disjoint(&theirs) && other.parents().is_disjoint(&mine) && file(self).is_disjoint(&file(other))
     }
 
     /// The batches since this step are unknown (a reconnect brought a snapshot): every target

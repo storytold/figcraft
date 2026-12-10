@@ -511,6 +511,43 @@ fn live_a_layer_moved_to_another_page_is_undone_from_the_page_it_left() {
     assert_eq!(room.server.document().page_of(a), Some(one), "back for everyone");
 }
 
+/// In a live session, a layer moved out of a frame that was deleted next goes back only once the
+/// frame is back: undo on the page it went to waits for the deletion's undo on the page it left,
+/// then puts it back in the frame for everyone.
+#[test]
+fn live_a_move_out_of_a_deleted_frame_waits_for_the_frame() {
+    let (mut s, one, two) = two_pages();
+    let a = rect(&mut s, 0.0);
+    ex(&mut s, "object.frameSelection", json!({"ids": [a]}));
+    let frame = s.doc().unwrap().node(a).unwrap().parent.unwrap();
+    let mut room = Room::new(s.doc().unwrap().clone(), 2, 17);
+    let p = room.s(0);
+    select(p, one);
+    ex(p, "object.moveToPage", json!({"ids": [a], "page": two}));
+    ex(p, "edit.delete", json!({"ids": [frame]}));
+    room.settle();
+    let p = room.s(0);
+    select(p, two);
+    let r = ex(p, "edit.undo", json!({}));
+    assert_eq!(
+        (r["undone"].clone(), id_of(&r["elsewhere"]), r["elsewhere"]["after"].clone()),
+        (json!(false), one, json!(true)),
+        "the deletion first"
+    );
+    room.settle();
+    assert_eq!(room.server.document().page_of(a), Some(two), "the move is kept");
+    let p = room.s(0);
+    select(p, one);
+    assert_eq!(ex(p, "edit.undo", json!({}))["undone"], true, "the frame comes back");
+    room.settle();
+    let p = room.s(0);
+    select(p, two);
+    assert_eq!(ex(p, "edit.undo", json!({}))["undone"], true, "then the move");
+    room.settle();
+    room.check();
+    assert_eq!(room.server.document().node(a).unwrap().parent, Some(frame), "back in its frame for everyone");
+}
+
 /// In a live session too, a page's timeline is undone on that page only.
 #[test]
 fn live_a_page_s_timeline_is_undone_only_on_that_page() {
