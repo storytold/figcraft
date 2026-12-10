@@ -79,6 +79,8 @@ pub struct Hands {
     by: BTreeMap<u32, Hand>,
     raised: BTreeMap<u32, Instant>,
     wave: Wave,
+    /// Whose cursor the wave is being made next to.
+    wave_to: Option<u32>,
 }
 
 impl Hands {
@@ -274,32 +276,44 @@ impl Session {
     /// canvas). `screen` is where the pointer itself is on the screen (pixels) when it is a
     /// gesture sample: over the canvas with no button held and nothing else under way; `None`
     /// otherwise, which starts the wave over. Only `screen` makes waves, so a view that pans or
-    /// zooms under a still pointer, or a drag, never does. A wave next to someone's cursor (within
-    /// [`WAVE_NEAR`] pixels, on your page) raises your hand to the nearest one.
+    /// zooms under a still pointer, or a drag, never does. A wave made all along next to someone's
+    /// cursor you can see (within [`WAVE_NEAR`] pixels, on your page, with View ▸ Multiplayer
+    /// cursors on) raises your hand to them; moving away from them, or nearer someone else, starts
+    /// it over.
     pub fn live_pointer(&mut self, at: Option<(f64, f64)>, screen: Option<(f64, f64)>) {
         let page = self.page().ok();
         let shared = self.live_shared();
         let zoom = self.ds().map_or(1.0, |d| d.view.zoom);
         let zoom = if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 };
+        let cursors = self.ds().map_or(true, |d| d.view.multiplayer_cursors);
         let Some(live) = self.live_mut() else { return };
         live.cursor = at;
         let (Some((x, y)), Some((sx, sy))) = (at, screen) else {
             live.hands.wave = Wave::default();
             return;
         };
-        if live.status != Status::Live || !live.high_fives || !live.hands.wave.feed_at(Instant::now(), sx, sy) {
+        if live.status != Status::Live || !live.high_fives {
             return;
         }
-        // Others' cursors on your page (before the document arrives, on whatever page shows).
+        // The nearest of the others' cursors on your page (before the document arrives, on
+        // whatever page shows), when they show.
         let near = live
             .presence
             .iter()
-            .filter(|(id, _)| live.peers.contains_key(id))
+            .filter(|(id, _)| cursors && live.peers.contains_key(id))
             .filter_map(|(id, p)| p.cursor.filter(|_| !shared || presence_page(p) == page).map(|(_, cx, cy)| (*id, (cx - x).hypot(cy - y) * zoom)))
             .filter(|(_, d)| *d <= WAVE_NEAR)
-            .min_by(|a, b| a.1.total_cmp(&b.1));
-        if let Some((peer, _)) = near {
-            // Too soon after the last one: the wave is let go.
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(id, _)| id);
+        let Some(peer) = near else {
+            live.hands.wave = Wave::default();
+            return;
+        };
+        if live.hands.wave_to.replace(peer) != Some(peer) {
+            live.hands.wave = Wave::default();
+        }
+        // Too soon after the last one: the wave is let go.
+        if live.hands.wave.feed_at(Instant::now(), sx, sy) {
             let _ = self.live_high_five(peer);
         }
     }

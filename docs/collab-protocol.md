@@ -574,7 +574,9 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   With no accounts, anyone in a session can spotlight.
 - **High-fives.** Waving your pointer itself quickly side to side next to someone's cursor (three
   changes of direction within a second, each stroke at least 16 pixels and more across than up
-  or down, their cursor within 160 pixels on your page) raises a hand at your pointer to them: a
+  or down, made all along within 160 pixels of their cursor on your page, and only while View ▸
+  Multiplayer cursors shows it; agents' `collab.highFive` doesn't depend on it) raises a hand at
+  your pointer to them: a
   `highFive` signal naming their client id, which everyone in the session sees at your cursor.
   When they raise theirs back within 4 seconds, both hands play a short high-five (0.8 s: they
   lean toward each other with a burst around them), then fade over half a second; a hand nobody

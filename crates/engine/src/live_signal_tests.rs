@@ -447,6 +447,41 @@ fn only_the_pointer_itself_waves() {
 }
 
 #[test]
+fn a_wave_counts_only_next_to_a_cursor_you_can_see() {
+    let (mut s, script) = joined(true);
+    let page = s.page().unwrap();
+    push(&script, vec![Event::Presence(1, Presence { cursor: Some((page, 100.0, 100.0)), ..Default::default() })]);
+    s.live_poll();
+    let pointer = |s: &mut Session, xs: &[f64]| {
+        for x in xs {
+            s.live_pointer(Some((*x, 120.0)), Some((*x, 120.0)));
+        }
+    };
+    // Two turns far from Hana, the third next to her: not a wave next to her.
+    pointer(&mut s, &[460.0, 430.0, 400.0, 420.0, 440.0, 400.0, 300.0, 200.0, 140.0, 160.0]);
+    assert!(sent(&script).is_empty());
+    // With others' cursors hidden, a whole wave where Hana's would be does nothing.
+    s.live_pointer(None, None);
+    s.execute("view.multiplayerCursors", &json!({"on": false})).unwrap();
+    let side_to_side = [120.0, 140.0, 160.0, 140.0, 120.0, 140.0, 160.0, 140.0, 120.0];
+    pointer(&mut s, &side_to_side);
+    assert!(sent(&script).is_empty());
+    // Half a wave while hidden, the rest once they show again: not one either.
+    pointer(&mut s, &side_to_side[..5]);
+    s.execute("view.multiplayerCursors", &json!({"on": true})).unwrap();
+    pointer(&mut s, &side_to_side[5..]);
+    assert!(sent(&script).is_empty());
+    // A whole wave next to her, seen, does it.
+    pointer(&mut s, &side_to_side);
+    assert_eq!(sent(&script), vec![Signal::high_five(1)]);
+    // Agents raise hands whatever the view shows.
+    let (mut s, script) = joined(true);
+    s.execute("view.multiplayerCursors", &json!({"on": false})).unwrap();
+    s.execute("collab.highFive", &json!({"peer": 1})).unwrap();
+    assert_eq!(sent(&script), vec![Signal::high_five(1)]);
+}
+
+#[test]
 fn a_host_without_high_fives_gets_no_wave() {
     let (mut s, script) = joined_with(vec![Signal::ready()]);
     let page = s.page().unwrap();
