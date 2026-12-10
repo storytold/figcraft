@@ -101,15 +101,30 @@ impl Presenter {
         did
     }
 
-    /// Run the widget clicks the player took: each calls its plugin back on the player's copy (the
-    /// prototype's own state of the widget), as on the canvas but without touching the file.
-    /// Then the widget timers on the copy that are due fire (only those that asked to fire while
-    /// presenting are kept).
+    /// Run the widget clicks the player took and the values typed into widgets' fields, in the
+    /// order they happened: each calls its plugin back on the player's copy (the prototype's own
+    /// state of the widget), as on the canvas but without touching the file. Then the widget
+    /// timers on the copy that are due fire (only those that asked to fire while presenting are
+    /// kept).
     pub fn click_widgets(&mut self, s: &figcraft_engine::Session) -> WidgetRun {
         let mut run = WidgetRun::default();
-        for (id, target) in std::mem::take(&mut self.widget_clicks) {
+        for ev in std::mem::take(&mut self.widget_events) {
             let Some(doc) = self.design.clone() else { break };
-            match figcraft_engine::widgets::click_on(s, doc, id, &target, &mut self.widget_timers) {
+            let timers = &mut self.widget_timers;
+            let done = match &ev {
+                super::WidgetEvent::Click(id, target) => figcraft_engine::widgets::click_on(s, doc, *id, target, timers),
+                super::WidgetEvent::Text(layer, value) => figcraft_engine::widgets::set_text_on(s, doc, *layer, value, timers),
+                super::WidgetEvent::Edit(w, field, nth) => {
+                    // The field as its widget is now: typing in what an earlier callback removed
+                    // starts nowhere.
+                    let shown = self.doc.as_ref();
+                    if let Some((d, layer)) = shown.and_then(|d| Some((d, figcraft_engine::widgets::field_layer(d, (*w, field, *nth))?))) {
+                        self.field_edit = Some(super::FieldEdit::new(d, layer));
+                    }
+                    continue;
+                }
+            };
+            match done {
                 Ok((d, _)) => {
                     self.design = Some(d);
                     self.relayout();
@@ -118,7 +133,11 @@ impl Presenter {
                 Err(e) => run.error = Some(e.to_string()),
             }
         }
-        if self.widget_timers.due()
+        // Timers wait while a field is typed in, as on the canvas: their redraw would replace the
+        // field's layer. Ending the typing runs this again, which fires them.
+        let typing = self.field_edit.is_some();
+        if !typing
+            && self.widget_timers.due()
             && let Some(doc) = self.design.clone()
         {
             match figcraft_engine::widgets::fire_on(s, doc, &mut self.widget_timers) {
@@ -133,7 +152,7 @@ impl Presenter {
                 Err(e) => run.error = Some(e.to_string()),
             }
         }
-        run.next = self.widget_timers.next();
+        run.next = self.widget_timers.next().filter(|_| !typing);
         run
     }
 

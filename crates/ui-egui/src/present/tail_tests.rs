@@ -229,6 +229,56 @@ fn a_widget_without_its_plugin_says_so_and_stays() {
     assert!(toast(&u).is_some_and(|t| t.contains("no plugin")), "{:?}", toast(&u));
 }
 
+/// A widget plugin (API 14) with a field, one line of at most 5 characters with a placeholder,
+/// and a clickable square `go`. Inserted or clicked it draws the field empty (its state stays);
+/// an edit draws nothing (the value stays).
+fn field_module() -> Vec<u8> {
+    let look = json!({"root": {"type": "frame", "name": "Form", "layout": "vertical", "padding": 10, "fill": "#FFFFFF", "children": [
+        {"type": "text", "name": "Name", "field": "name", "text": "", "placeholder": "Your name", "maxLength": 5, "singleLine": true, "size": 14, "width": 160},
+        {"type": "rectangle", "name": "Go", "target": "go", "width": 20, "height": 20, "fill": "#0D99FF"}]}});
+    form_module(&look, false, None)
+}
+
+/// A widget plugin drawing `look` when inserted, clicked or its timer fires, and after a field
+/// edit only when `redraws` (a redraw makes new layers). With `timer` (a `widget_timer` request),
+/// a click also asks for it.
+fn form_module(look: &Value, redraws: bool, timer: Option<&Value>) -> Vec<u8> {
+    let (look, timer) = (look.to_string(), timer.map(Value::to_string).unwrap_or_default());
+    // Needles read as one little-endian i32: `"fie` (a field edit's field), `"tim` (a timer's
+    // event), `"tar` (a click's target); bytes JSON never holds stand for "never".
+    let never = 0x7fff_ffff;
+    let edits = if redraws { never } else { 0x6569_6622 };
+    let clicks = if timer.is_empty() { never } else { 0x7261_7422 };
+    let q = |s: &str| s.replace('"', "\\\"");
+    let wat = format!(
+        r#"(module
+          (import "figcraft" "reply_read" (func $reply_read (param i32 i32) (result i32)))
+          (import "figcraft" "widget_render" (func $render (param i32 i32) (result i32)))
+          (import "figcraft" "widget_timer" (func $timer (param i32 i32) (result i32)))
+          (memory (export "memory") 2)
+          (data (i32.const 1000) "{}") (data (i32.const 13000) "{}")
+          (func $has (param $n i32) (param $needle i32) (result i32) (local $i i32)
+            (block $done (loop $scan
+              (br_if $done (i32.gt_s (i32.add (local.get $i) (i32.const 4)) (local.get $n)))
+              (if (i32.eq (i32.load (i32.add (i32.const 20000) (local.get $i))) (local.get $needle)) (then (return (i32.const 1))))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br $scan)))
+            (i32.const 0))
+          (func (export "figcraft_run") (param $n i32) (result i32)
+            (drop (call $reply_read (i32.const 20000) (local.get $n)))
+            (if (call $has (local.get $n) (i32.const {edits})) (then (return (i32.const 0))))
+            (drop (call $render (i32.const 1000) (i32.const {})))
+            (if (call $has (local.get $n) (i32.const 0x6d697422)) (then (return (i32.const 0))))
+            (if (call $has (local.get $n) (i32.const {clicks})) (then (drop (call $timer (i32.const 13000) (i32.const {})))))
+            (i32.const 0)))"#,
+        q(&look),
+        q(&timer),
+        look.len(),
+        timer.len()
+    );
+    wat::parse_str(&wat).unwrap()
+}
+
 /// The delay of the timer the test widget asks for when it's inserted, and a wait that outlasts
 /// it.
 const TIMER_MS: u64 = 300;
@@ -293,6 +343,249 @@ fn timer_module() -> Vec<u8> {
         d.len()
     );
     wat::parse_str(&wat).unwrap()
+}
+
+/// Screen A (presented) holding the form widget; the widget and its field.
+fn field_setup() -> (Harness, NodeId, NodeId) {
+    let (u, w) = form_setup(field_module());
+    let field = u.app.session.doc().unwrap().node(w).unwrap().children[0];
+    (u, w, field)
+}
+
+/// Screen A (presented) holding a widget of plugin `module`; the widget.
+fn form_setup(module: Vec<u8>) -> (Harness, NodeId) {
+    let mut s = Session::new();
+    let manifest = json!({"id": "org.test.form", "name": "Form", "version": "1.0.0", "main": "w.wasm", "api": 14, "widget": true, "permissions": {"access": "read"}});
+    ex(&mut s, "plugin.import", json!({"manifest": manifest, "wasm": base64::engine::general_purpose::STANDARD.encode(module)}));
+    let a = frame(&mut s, "A", 0.0);
+    let w = id(&ex(&mut s, "widget.insert", json!({"plugin": "org.test.form", "x": 40, "y": 40})));
+    ex(&mut s, "node.reparent", json!({"ids": [w], "parent": a}));
+    // A fixed size, so each field has an area to click on even where no font lays its text out.
+    let fields: Vec<NodeId> = s
+        .doc()
+        .unwrap()
+        .node(w)
+        .unwrap()
+        .children
+        .iter()
+        .copied()
+        .filter(|c| figcraft_engine::widgets::field_of(s.doc().unwrap(), *c).is_some())
+        .collect();
+    for field in fields {
+        ex(&mut s, "node.set", json!({"id": field, "props": {"textAutoResize": "none", "width": 160, "height": 20}}));
+    }
+    let mut u = Harness::new(s);
+    u.run("proto.present", json!({"start": a}));
+    u.frames(2, Vec::new);
+    (u, w)
+}
+
+/// A click at `at` pressed and released in one frame, as a quick tap can arrive.
+fn tap(u: &mut Harness, at: egui::Pos2) {
+    let b = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+    u.frame(vec![Event::PointerMoved(at), b(true), b(false)]);
+    u.frames(2, Vec::new);
+}
+
+fn key(key: egui::Key) -> Vec<Event> {
+    let k = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+    vec![k(true), k(false)]
+}
+
+/// The value field `field` of the presented copy holds (empty while its placeholder shows), and
+/// what it shows.
+fn typed(u: &Harness, field: NodeId) -> (String, String) {
+    let doc = u.app.ui.present.as_ref().unwrap().doc.as_ref().unwrap();
+    let shown = doc.node(field).unwrap().kind.text().unwrap().characters.clone();
+    (figcraft_engine::widgets::field_value(doc, field).unwrap(), shown)
+}
+
+#[test]
+fn a_widget_field_takes_typing_in_the_presented_prototype_within_its_settings() {
+    let (mut u, w, field) = field_setup();
+    let undo = u.app.session.ds().unwrap().history.undo.len();
+    assert_eq!(typed(&u, field), (String::new(), "Your name".into()), "the placeholder shows in the prototype");
+    // A click on the field opens a box over it with the keyboard: typing and pasting stop at five
+    // characters, and a pasted line break is a space.
+    let at = on_screen(&u, field).center();
+    click(&mut u, at);
+    assert!(crate::a11y::field_focused(&u.ctx), "the field takes the keyboard");
+    u.frame(vec![Event::Text("ab".into())]);
+    u.frame(vec![Event::Paste("c\nd".into())]);
+    u.frame(vec![Event::Text("zz".into())]);
+    // Enter ends a single-line field: the value reaches the widget on the prototype's copy.
+    u.frame(key(egui::Key::Enter));
+    u.frames(2, Vec::new);
+    assert_eq!(typed(&u, field), ("abc d".into(), "abc d".into()));
+    assert_eq!(state(u.app.ui.present.as_ref().unwrap().doc.as_ref().unwrap(), w), r#"{"name":"abc d"}"#);
+    assert!(u.app.ui.present.is_some(), "Enter didn't end the presentation");
+    // The file, its history and the canvas keep theirs.
+    assert_eq!(state(u.app.session.doc().unwrap(), w), "");
+    assert_eq!(u.app.session.ds().unwrap().history.undo.len(), undo);
+    assert_eq!(toast(&u), None, "no error");
+    // Escape drops what was typed and keeps the presentation.
+    let at = on_screen(&u, field).center();
+    click(&mut u, at);
+    u.frame(vec![Event::Text("x".into())]);
+    u.frame(key(egui::Key::Escape));
+    u.frames(2, Vec::new);
+    assert!(u.app.ui.present.is_some(), "Escape in the field only ends the typing");
+    assert_eq!(typed(&u, field).0, "abc d");
+}
+
+/// Whether a widget's field is being typed in in the presenter.
+fn editing(u: &Harness) -> bool {
+    u.app.ui.present.as_ref().unwrap().field_edit.is_some()
+}
+
+#[test]
+fn a_pasted_windows_line_break_counts_as_one_space_in_the_prototype() {
+    let (mut u, _, field) = field_setup();
+    let at = on_screen(&u, field).center();
+    click(&mut u, at);
+    // At the limit of five, as on the canvas: the line break is one space, and "d" still fits.
+    u.frame(vec![Event::Paste("ab\r\ncd".into())]);
+    u.frame(key(egui::Key::Enter));
+    u.frames(2, Vec::new);
+    assert_eq!(typed(&u, field).0, "ab cd");
+}
+
+#[test]
+fn a_typed_list_mark_stays_text_in_the_prototype() {
+    let (mut u, w, field) = field_setup();
+    let at = on_screen(&u, field).center();
+    click(&mut u, at);
+    // Typed a key at a time, "- " starts no list here either.
+    for c in ["-", " ", "a"] {
+        u.frame(vec![Event::Text(c.into())]);
+    }
+    u.frame(key(egui::Key::Enter));
+    u.frames(2, Vec::new);
+    assert_eq!(state(u.app.ui.present.as_ref().unwrap().doc.as_ref().unwrap(), w), r#"{"name":"- a"}"#);
+}
+
+#[test]
+fn a_widget_timer_waits_while_its_field_is_typed_in() {
+    let look = json!({"root": {"type": "frame", "name": "Form", "layout": "vertical", "padding": 10, "fill": "#FFFFFF", "children": [
+        {"type": "text", "name": "Name", "field": "name", "text": "", "maxLength": 5, "singleLine": true, "size": 14, "width": 160},
+        {"type": "rectangle", "name": "Go", "target": "go", "width": 20, "height": 20, "fill": "#0D99FF"}]}});
+    let timer = json!({"name": "t", "afterMs": TIMER_MS, "whilePresenting": true});
+    let (mut u, w) = form_setup(form_module(&look, false, Some(&timer)));
+    let child = |u: &Harness, i: usize| u.app.ui.present.as_ref().unwrap().doc.as_ref().unwrap().node(w).unwrap().children[i];
+    let timers = |u: &Harness| u.app.ui.present.as_ref().unwrap().widget_timers.len();
+    // A click on the square asks for a timer that redraws the widget on the prototype's copy.
+    let at = on_screen(&u, child(&u, 1)).center();
+    click(&mut u, at);
+    assert_eq!(timers(&u), 1);
+    let field = child(&u, 0);
+    let at = on_screen(&u, field).center();
+    click(&mut u, at);
+    u.frame(vec![Event::Text("Ada".into())]);
+    // Due while typing, it waits: the field keeps its layer and the box its typing.
+    past_due(&mut u);
+    assert_eq!((timers(&u), child(&u, 0), editing(&u)), (1, field, true));
+    // Ending the typing hands the value on, then the timer fires.
+    u.frame(key(egui::Key::Enter));
+    u.frames(2, Vec::new);
+    assert_eq!((timers(&u), editing(&u), toast(&u)), (0, false, None));
+    assert_ne!(child(&u, 0), field, "the timer redrew the widget");
+    assert_eq!(state(u.app.ui.present.as_ref().unwrap().doc.as_ref().unwrap(), w), r#"{"name":"Ada"}"#);
+}
+
+#[test]
+fn a_click_on_the_widget_comes_after_the_typing_it_ends() {
+    let (mut u, w, field) = field_setup();
+    let at = on_screen(&u, field).center();
+    click(&mut u, at);
+    u.frame(vec![Event::Text("Ada".into())]);
+    // The click on the widget's square ends the typing: the value reaches the plugin first, and
+    // the click's redraw keeps it in the state.
+    let go = u.app.ui.present.as_ref().unwrap().doc.as_ref().unwrap().node(w).unwrap().children[1];
+    let at = on_screen(&u, go).center();
+    click(&mut u, at);
+    assert_eq!(state(u.app.ui.present.as_ref().unwrap().doc.as_ref().unwrap(), w), r#"{"name":"Ada"}"#);
+    assert_eq!((toast(&u), editing(&u)), (None, false));
+}
+
+#[test]
+fn a_tap_on_the_widget_in_one_frame_comes_after_the_typing_it_ends() {
+    let (mut u, w, field) = field_setup();
+    let at = on_screen(&u, field).center();
+    tap(&mut u, at);
+    assert!(editing(&u), "a tap opens the field");
+    u.frame(vec![Event::Text("Ada".into())]);
+    // Pressed and released in one frame, the tap on the square still hands the value on first.
+    let go = u.app.ui.present.as_ref().unwrap().doc.as_ref().unwrap().node(w).unwrap().children[1];
+    let at = on_screen(&u, go).center();
+    tap(&mut u, at);
+    assert_eq!(state(u.app.ui.present.as_ref().unwrap().doc.as_ref().unwrap(), w), r#"{"name":"Ada"}"#);
+    assert_eq!((toast(&u), editing(&u)), (None, false));
+}
+
+#[test]
+fn moving_to_another_field_of_a_widget_that_redraws_keeps_typing() {
+    // Two fields; the widget redraws after each edit, which replaces their layers.
+    let look = json!({"root": {"type": "frame", "name": "Form", "layout": "vertical", "padding": 10, "gap": 10, "fill": "#FFFFFF", "children": [
+        {"type": "text", "name": "Name", "field": "name", "text": "", "size": 14, "width": 160},
+        {"type": "text", "name": "City", "field": "city", "text": "", "maxLength": 3, "size": 14, "width": 160}]}});
+    let (mut u, w) = form_setup(form_module(&look, true, None));
+    let child = |u: &Harness, i: usize| u.app.ui.present.as_ref().unwrap().doc.as_ref().unwrap().node(w).unwrap().children[i];
+    let (name, city) = (child(&u, 0), child(&u, 1));
+    let at = on_screen(&u, name).center();
+    tap(&mut u, at);
+    u.frame(vec![Event::Text("Ada".into())]);
+    // A tap on the other field in one frame: the name reaches the plugin, which redraws, and the
+    // box opens on the city as it is now.
+    let at = on_screen(&u, city).center();
+    tap(&mut u, at);
+    let p = u.app.ui.present.as_ref().unwrap();
+    let new_city = child(&u, 1);
+    assert_ne!(new_city, city, "the redraw made new layers");
+    assert_eq!(p.field_edit.as_ref().map(|e| e.layer), Some(new_city), "typing goes on in the city");
+    assert!(crate::a11y::field_focused(&u.ctx), "the box has the keyboard");
+    // Its settings came with it: three characters at most.
+    u.frame(vec![Event::Text("Rome".into())]);
+    // A tap beside the widget ends it.
+    let at = on_screen(&u, w).max + egui::vec2(30.0, 30.0);
+    tap(&mut u, at);
+    let doc = u.app.ui.present.as_ref().unwrap().doc.as_ref().unwrap();
+    let saved: Value = serde_json::from_str(&state(doc, w)).unwrap();
+    assert_eq!((saved["name"].as_str(), saved["city"].as_str()), (Some("Ada"), Some("Rom")));
+    assert_eq!((toast(&u), editing(&u)), (None, false));
+}
+
+#[test]
+fn typing_ends_when_its_field_leaves_the_screen_or_the_prototype_restarts() {
+    let (mut u, w, field) = field_setup();
+    // A button beside the widget on A goes to B.
+    let a = u.app.ui.present.as_ref().unwrap().start();
+    let b = frame(&mut u.app.session, "B", 400.0);
+    let button = id(&u.run("shape.rectangle", json!({"x": 220, "y": 300, "width": 40, "height": 40, "parent": a})));
+    u.run(
+        "proto.interaction.add",
+        json!({"id": button, "trigger": {"type": "onClick"}, "action": {"type": "navigate", "dest": b}, "transition": {"type": "instant"}}),
+    );
+    u.frames(2, Vec::new);
+    let at = on_screen(&u, field).center();
+    click(&mut u, at);
+    u.frame(vec![Event::Text("Bo".into())]);
+    let at = on_screen(&u, button).center();
+    click(&mut u, at);
+    // On B the field is gone: its typing ended and reached the widget on the prototype's copy.
+    assert_eq!(screen(&u), "B");
+    assert!(!editing(&u) && !crate::a11y::field_focused(&u.ctx), "no box left over B");
+    assert_eq!(state(u.app.ui.present.as_ref().unwrap().design.as_ref().unwrap(), w), r#"{"name":"Bo"}"#);
+    // Restarting drops what is being typed with the rest of the prototype's changes.
+    u.app.ui.present.as_mut().unwrap().restart(a, 0.0);
+    u.frames(2, Vec::new);
+    let at = on_screen(&u, field).center();
+    click(&mut u, at);
+    u.frame(vec![Event::Text("Cy".into())]);
+    let now = u.ctx.input(|i| i.time);
+    u.app.ui.present.as_mut().unwrap().restart(a, now);
+    u.frames(2, Vec::new);
+    assert!(!editing(&u) && !crate::a11y::field_focused(&u.ctx), "the box went with the restart");
+    assert_eq!((typed(&u, field).0, toast(&u)), (String::new(), None));
 }
 
 /// A file with screen A and the timer widget's plugin installed; nothing presented yet.

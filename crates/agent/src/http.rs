@@ -84,6 +84,17 @@ pub struct Reply {
 
 impl Http {
     pub fn new() -> Self {
+        // A streamed answer can run for minutes: no whole-request deadline, but a stuck
+        // connection is caught by the per-read limit.
+        Self::build(None)
+    }
+
+    /// For a short question (the model list): the whole request ends within `deadline`.
+    pub fn with_deadline(deadline: Duration) -> Self {
+        Self::build(Some(deadline))
+    }
+
+    fn build(deadline: Option<Duration>) -> Self {
         let (roots, trust_error) = match root_certs() {
             Ok(roots) => (roots, None),
             Err(e) => {
@@ -92,9 +103,7 @@ impl Http {
             }
         };
         let config = ureq::Agent::config_builder()
-            // A streamed answer can run for minutes: no whole-request deadline, but a stuck
-            // connection is caught by the per-read limit.
-            .timeout_global(None)
+            .timeout_global(deadline)
             .timeout_connect(Some(Duration::from_secs(20)))
             .timeout_recv_response(Some(Duration::from_secs(120)))
             .timeout_per_read(Some(Duration::from_secs(300)))

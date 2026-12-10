@@ -13,7 +13,9 @@
 //! callback can open the plugin's panel, whose callbacks get the widget and can redraw it
 //! ([`panel_callback`]). Since API 13 a callback can ask to be called back once more after a delay
 //! (a timer: [`PendingTimer`], fired by [`Session::widget_timers_tick`] or `widget.fireTimers`).
-//! See `docs/plugins.md`.
+//! Since API 14 a field can have a placeholder (drawn dimmer while it's empty, never its value), a
+//! `maxLength` and `singleLine` ([`field_options`]), which typing on the canvas and
+//! `widget.setText` both keep. See `docs/plugins.md`.
 
 use std::time::Duration;
 
@@ -21,8 +23,8 @@ use figcraft_color::{ImageScaleMode, Paint};
 use figcraft_doc::{Document, Node, NodeId, NodeKind, TextData};
 use figcraft_geom::{Affine, Point};
 use figcraft_plugin::widget::{MAX_IMAGE_BYTES, MAX_NODES, MAX_STATE_BYTES, MAX_TIMERS, check_menu, check_state, clean_field};
+pub use figcraft_plugin::{FieldOptions, MenuItem, MenuKind};
 use figcraft_plugin::{Instance, Manifest, RunOutput, UiChange, WidgetHover, WidgetKind, WidgetNode, WidgetRender, WidgetTimer};
-pub use figcraft_plugin::{MenuItem, MenuKind};
 use serde_json::{Map, Value, json};
 use web_time::Instant;
 
@@ -44,6 +46,12 @@ const TARGET: &str = "figcraft.widget.target";
 const FIELD: &str = "figcraft.widget.field";
 /// On a widget or a layer inside one: how it looks while the pointer is over it (JSON).
 const HOVER: &str = "figcraft.widget.hover";
+/// On an editable field's text layer: its settings (API 14: placeholder, length, single line; JSON).
+const FIELD_OPTIONS: &str = "figcraft.widget.field.options";
+/// On an editable field's text layer while it shows its placeholder: the field is empty.
+const PLACEHOLDER: &str = "figcraft.widget.field.placeholder";
+/// A placeholder is drawn in the field's own colours at this share of their opacity.
+const PLACEHOLDER_DIM: f32 = 0.5;
 /// Images in a widget are at most this many pixels on a side.
 const MAX_IMAGE_SIDE: u32 = 4096;
 /// All images of one widget together are at most this many pixels once decoded (four of the largest).
@@ -87,6 +95,106 @@ pub fn field_at(doc: &Document, hit: NodeId, p: Point) -> Option<NodeId> {
 pub fn field_of(doc: &Document, id: NodeId) -> Option<(NodeId, String)> {
     let field = doc.node(id).filter(|n| matches!(n.kind, NodeKind::Text(_)))?.plugin_data.get(FIELD)?.clone();
     Some((widget_of(doc, id)?, field))
+}
+
+/// The settings of editable field `id` (a text layer): none when it has none or they're unusable
+/// (they may come from a file).
+pub fn field_options(doc: &Document, id: NodeId) -> FieldOptions {
+    doc.node(id)
+        .and_then(|n| n.plugin_data.get(FIELD_OPTIONS))
+        .filter(|s| s.len() <= MAX_STATE_BYTES)
+        .and_then(|s| serde_json::from_str::<FieldOptions>(s).ok())
+        .filter(|o| o.check().is_ok())
+        .unwrap_or_default()
+}
+
+/// The text layers inside widget `w` that show its field `field`.
+fn field_layers(doc: &Document, w: NodeId, field: &str) -> Vec<NodeId> {
+    doc.subtree(w)
+        .into_iter()
+        .filter(|l| doc.node(*l).is_some_and(|n| n.plugin_data.get(FIELD).is_some_and(|f| f == field) && matches!(n.kind, NodeKind::Text(_))))
+        .collect()
+}
+
+/// Where editable field `id` (a text layer) is in its widget: the widget, the field's name and
+/// which of the layers showing that field it is. It names the field across a redraw, which makes
+/// new layers.
+pub fn field_place(doc: &Document, id: NodeId) -> Option<(NodeId, String, usize)> {
+    let (w, field) = field_of(doc, id)?;
+    let nth = field_layers(doc, w, &field).iter().position(|l| *l == id)?;
+    Some((w, field, nth))
+}
+
+/// The text layer at `place` (see [`field_place`]) as widget `w` is now.
+pub fn field_layer(doc: &Document, (w, field, nth): (NodeId, &str, usize)) -> Option<NodeId> {
+    field_layers(doc, w, field).get(nth).copied().filter(|l| field_of(doc, *l).is_some())
+}
+
+/// The settings layers `layers` of one field take a value under: a single line when any of them is
+/// one and the shortest `maxLength` of them, so no layer gets a value its own settings refuse (a
+/// plugin can't describe a field whose layers differ, but a file can carry anything). The
+/// placeholder is `own`'s, the layer being edited.
+fn strictest(doc: &Document, layers: &[NodeId], own: Option<NodeId>) -> FieldOptions {
+    let mut o = own.map(|l| field_options(doc, l)).unwrap_or_default();
+    for l in layers {
+        let each = field_options(doc, *l);
+        o.single_line |= each.single_line;
+        o.max_length = match (o.max_length, each.max_length) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+    }
+    o
+}
+
+/// The settings typing into editable field `id` (a text layer) keeps: its own, made as strict as
+/// those of the other layers showing the same field.
+pub fn field_limits(doc: &Document, id: NodeId) -> FieldOptions {
+    match field_of(doc, id) {
+        Some((w, field)) => strictest(doc, &field_layers(doc, w, &field), Some(id)),
+        None => field_options(doc, id),
+    }
+}
+
+/// The value editable field `id` shows: its text, or nothing while it shows its placeholder.
+pub fn field_value(doc: &Document, id: NodeId) -> Option<String> {
+    let n = doc.node(id)?;
+    let t = n.kind.text()?;
+    Some(if n.plugin_data.contains_key(PLACEHOLDER) { String::new() } else { t.characters.clone() })
+}
+
+/// Show `value` in editable field `id`, or its placeholder (in its colours, dimmer) when `value` is
+/// empty and it has one. The placeholder is only drawn: the field's value stays empty.
+pub(crate) fn show_value(doc: &mut Document, id: NodeId, value: &str, cmd: &str) -> Result<()> {
+    let placeholder = field_options(doc, id).placeholder;
+    let shows = value.is_empty() && !placeholder.is_empty();
+    let text = Map::from_iter([("characters".to_string(), Value::String(if shows { placeholder } else { value.to_string() }))]);
+    crate::cmd::props::apply(cmd, doc, id, &text)?;
+    let n = doc.get_mut(id)?;
+    let dim: Option<Vec<Paint>> = shows.then(|| n.fills.iter().map(|p| Paint { opacity: p.opacity * PLACEHOLDER_DIM, ..p.clone() }).collect());
+    let was = if shows { n.plugin_data.insert(PLACEHOLDER.into(), "1".into()) } else { n.plugin_data.remove(PLACEHOLDER) };
+    if let NodeKind::Text(t) = &mut n.kind
+        && (shows || was.is_some())
+    {
+        let len = t.char_count();
+        t.restyle(0, len, |s| s.fills.clone_from(&dim));
+    }
+    Ok(())
+}
+
+/// Take the placeholder out of editable field `id` when it shows it, so typing starts in an empty
+/// field in the field's own colours. Whether it showed one.
+pub(crate) fn clear_placeholder(doc: &mut Document, id: NodeId) -> bool {
+    let Ok(n) = doc.get_mut(id) else { return false };
+    if n.plugin_data.remove(PLACEHOLDER).is_none() {
+        return false;
+    }
+    if let NodeKind::Text(t) = &mut n.kind {
+        let len = t.char_count();
+        t.replace_range(0, len, "");
+        t.restyle(0, 0, |s| s.fills = None);
+    }
+    true
 }
 
 /// The layers of a widget under page point `p` that change while the pointer is over them (the
@@ -201,6 +309,9 @@ fn callback(s: &mut Session, p: &InstalledPlugin, w: NodeId, event: Option<Value
     match out.widget.take() {
         Some(r) if m.api < 4 && r.uses_api_4() => return Err(bad("widget.render", format!("{}: fields and menus need plugin API 4", m.name))),
         Some(r) if m.api < 6 && r.uses_api_6() => return Err(bad("widget.render", format!("{}: lines and SVG need plugin API 6", m.name))),
+        Some(r) if m.api < 14 && r.uses_api_14() => {
+            return Err(bad("widget.render", format!("{}: a field's placeholder, maxLength and singleLine need plugin API 14", m.name)));
+        }
         Some(r) => build(s, &m.id, w, &r)?,
         None if inserting => return Err(bad("widget.insert", format!("{} drew no widget", m.name))),
         None => {}
@@ -237,6 +348,9 @@ pub(crate) fn panel_callback(
             e
         })?;
         if let Some(r) = out.widget.take() {
+            if m.api < 14 && r.uses_api_14() {
+                return Err(bad("widget.render", format!("{}: a field's placeholder, maxLength and singleLine need plugin API 14", m.name)));
+            }
             build(s, &m.id, w, &r)?;
         }
         schedule(s, m, w, std::mem::take(&mut out.timers))?;
@@ -324,6 +438,10 @@ fn add(doc: &mut Document, parent: NodeId, d: &WidgetNode, cmd: &str, pixels: &m
     }
     doc.insert(n, parent, None)?;
     crate::cmd::props::apply(cmd, doc, id, &props(d, false))?;
+    // Once it has its colours, an empty field shows its placeholder.
+    if d.kind == WidgetKind::Text && d.options.is_set() {
+        show_value(doc, id, &d.text, cmd)?;
+    }
     d.children.iter().try_for_each(|c| add(doc, id, c, cmd, pixels))
 }
 
@@ -355,6 +473,9 @@ fn mark(n: &mut Node, d: &WidgetNode) {
     }
     if !d.field.is_empty() {
         n.plugin_data.insert(FIELD.into(), d.field.clone());
+    }
+    if let Some(o) = d.options.is_set().then(|| serde_json::to_string(&d.options).ok()).flatten() {
+        n.plugin_data.insert(FIELD_OPTIONS.into(), o);
     }
     set_hover(n, d.hover.as_ref());
 }
@@ -756,7 +877,12 @@ fn set_text(s: &mut Session, p: &Value) -> Result<Value> {
     if !all.contains(&field) {
         return Err(bad(cmd, format!("the widget has no field `{field}` (it has: {})", all.join(", "))));
     }
+    // The field's layers (more than one may show it): the value must suit all of them, so the
+    // strictest of their settings apply (API 14).
+    let layers = field_layers(s.doc()?, w, &field);
+    let options = strictest(s.doc()?, &layers, None);
     let value = match p.get("value") {
+        Some(Value::String(v)) if options.is_set() => options.clean(v).map_err(|e| bad(cmd, e))?,
         Some(Value::String(v)) => clean_field(v).map_err(|e| bad(cmd, e))?,
         _ => return Err(bad(cmd, "`value` required (text)")),
     };
@@ -770,11 +896,8 @@ fn set_text(s: &mut Session, p: &Value) -> Result<Value> {
         state.insert(field.clone(), Value::String(value.clone()));
         check_state(&state).map_err(|e| bad(cmd, e))?;
         let doc = ds.doc_mut();
-        let text = Map::from_iter([("characters".to_string(), Value::String(value))]);
-        for l in doc.subtree(w) {
-            if doc.node(l).is_some_and(|n| n.plugin_data.get(FIELD) == Some(&field) && matches!(n.kind, NodeKind::Text(_))) {
-                crate::cmd::props::apply(cmd, doc, l, &text)?;
-            }
+        for l in &layers {
+            show_value(doc, *l, &value, cmd)?;
         }
         doc.get_mut(w)?.plugin_data.insert(STATE.into(), Value::Object(state).to_string());
         crate::normalize(doc, &before);
@@ -815,6 +938,18 @@ pub fn click_on(s: &Session, doc: Document, id: NodeId, target: &str, timers: &m
     Ok((copy_back(scratch, timers)?, out))
 }
 
+/// Set editable field `id` (a text layer in a widget) to `value` on `doc`, a document that isn't
+/// one of the session's: the prototype player's copy, as [`click_on`] clicks one. The same as
+/// `widget.setText` (the value is checked against the field's settings and the plugin is called
+/// back), but nothing reaches the session's documents and there is no undo step. `timers` are the
+/// copy's, as for [`click_on`].
+pub fn set_text_on(s: &Session, doc: Document, id: NodeId, value: &str, timers: &mut CopyTimers) -> Result<(Document, Value)> {
+    let (w, field) = field_of(&doc, id).ok_or_else(|| bad("widget.setText", format!("{id} isn't a widget's field")))?;
+    let mut scratch = copy_session(s, doc, timers);
+    let out = set_text(&mut scratch, &json!({"id": w, "field": field, "value": value}))?;
+    Ok((copy_back(scratch, timers)?, out))
+}
+
 fn list(s: &mut Session, _p: &Value) -> Result<Value> {
     prune_timers(s);
     let (doc, uid, now) = (s.doc()?, s.ds()?.uid, Instant::now());
@@ -852,7 +987,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "widget.setText",
             "Edit widget field",
-            "{id (a widget or a layer in one), field (see widget.list), value (text, up to 1000 characters), fuel?} sets an editable field as typing in it would: the value goes into the state under the field's name and the plugin is called back; one undo step → like widget.insert",
+            "{id (a widget or a layer in one), field (see widget.list), value (text, up to 1000 characters or the field's maxLength; line breaks become spaces in a single-line field), fuel?} sets an editable field as typing in it would: the value goes into the state under the field's name and the plugin is called back; one undo step → like widget.insert",
             false,
             set_text
         ),

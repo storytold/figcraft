@@ -62,7 +62,8 @@ pub(super) fn player(p: &mut Presenter, ui: &mut Ui, rect: Rect, now: f64, chrom
     if let Some(l) = layout(p, area, chrome, ctx.pixels_per_point()) {
         // The pane only takes the keyboard while the pointer is over it. While a link notice shows
         // the prototype takes neither keys nor the pointer (Escape there cancels the notice).
-        let keys = chrome.keys && p.link_notice.is_none() && !menu_open && (!chrome.pane || over);
+        // Nor while a widget's field is typed in.
+        let keys = chrome.keys && p.link_notice.is_none() && p.field_edit.is_none() && !menu_open && (!chrome.pane || over);
         input(
             p,
             &ctx,
@@ -95,6 +96,7 @@ pub(super) fn player(p: &mut Presenter, ui: &mut Ui, rect: Rect, now: f64, chrom
     if let Some((d, _)) = body {
         device_glass(&painter, d.name, l.screen, l.landscape);
     }
+    field_editor(p, ui, &l);
     // Timers: wake up for the soonest pending "after delay" of the layer that can fire it (they
     // wait while a transition plays, which draws every frame anyway).
     if p.anim.is_none()
@@ -116,6 +118,71 @@ pub(super) fn player(p: &mut Presenter, ui: &mut Ui, rect: Rect, now: f64, chrom
         ctx.request_repaint();
     }
     action
+}
+
+/// The text box over the widget field being typed in: its placeholder while it's empty, no more
+/// characters than its `maxLength`, and in a single-line field one line, which Enter ends. Ending
+/// it (Enter there, or a click elsewhere) hands the value to the widget; Escape drops it.
+fn field_editor(p: &mut Presenter, ui: &mut Ui, l: &Layout) {
+    let (root, place, clip) = l.active(p.current);
+    let Some(layer) = p.field_edit.as_ref().map(|e| e.layer) else { return };
+    let id = ui.make_persistent_id(("present_field", layer));
+    // A field no longer on the screen shown (the prototype went to another frame, or an overlay
+    // opened over it or closed with it) ends its typing, as a click elsewhere does.
+    let shown = layer == root || l.disp.is_ancestor(root, layer);
+    let (Some(b), Some(n)) = (l.disp.world_bounds(layer).filter(|_| shown), l.disp.node(layer)) else {
+        ui.memory_mut(|m| m.surrender_focus(id));
+        p.end_field_edit();
+        return;
+    };
+    let Some(e) = p.field_edit.as_mut() else { return };
+    // Escape cancels the edit here, before the presenter would end on it.
+    if e.had_focus && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        ui.memory_mut(|m| m.surrender_focus(id));
+        p.field_edit = None;
+        return;
+    }
+    // Line endings are made one character (a single line's a space) before the box counts them
+    // against its limit, as the canvas counts them.
+    if e.had_focus {
+        let single = e.options.single_line;
+        ui.input_mut(|i| {
+            for ev in &mut i.events {
+                if let egui::Event::Paste(t) | egui::Event::Text(t) = ev
+                    && t.contains('\r')
+                {
+                    *t = t.replace("\r\n", "\n").replace('\r', "\n");
+                }
+                if let egui::Event::Paste(t) | egui::Event::Text(t) = ev
+                    && single
+                    && t.contains('\n')
+                {
+                    *t = t.replace('\n', " ");
+                }
+            }
+        });
+    }
+    let size = (n.kind.text().map_or(14.0, |t| t.style.font_size) * place.scale).clamp(6.0, 96.0) as f32;
+    let rect = place.rect(b);
+    let rect = Rect::from_min_size(rect.min, vec2(rect.width().max(size * 8.0), rect.height().max(size * 1.5))).intersect(clip);
+    let o = &e.options;
+    let edit = if o.single_line { egui::TextEdit::singleline(&mut e.value) } else { egui::TextEdit::multiline(&mut e.value) };
+    let resp = ui.put(
+        rect,
+        edit.id(id).font(egui::FontId::proportional(size)).hint_text(o.placeholder.as_str()).char_limit(o.max_chars()).desired_width(rect.width()),
+    );
+    crate::a11y::text(&resp, &n.name, &e.value);
+    if std::mem::take(&mut e.focus) {
+        resp.request_focus();
+    }
+    e.had_focus = resp.has_focus();
+    // Whatever else brought a line break into one line (the platform's own input) is a space.
+    if o.single_line && e.value.contains(['\n', '\r']) {
+        e.value = o.fit(&e.value, usize::MAX);
+    }
+    if resp.lost_focus() {
+        p.end_field_edit();
+    }
 }
 
 /// Inspecting: the layer under the pointer becomes the inspected one; it is outlined.

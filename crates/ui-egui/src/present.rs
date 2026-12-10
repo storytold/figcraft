@@ -27,7 +27,7 @@ use egui::{Align2, Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, StrokeK
 use figcraft_color::{Color, Paint, PaintKind};
 use figcraft_doc::proto::{
     Action, Device, DeviceColor, Direction, Easing, KeyMods, Overflow, OverlayAnchor, OverlayPosition, PrototypeSettings, ScrollPosition, Transition,
-    Trigger,
+    Trigger, match_layers,
 };
 use figcraft_doc::{Document, HConstraint, Node, NodeId, NodeKind, VConstraint};
 use figcraft_geom::{Affine, Point};
@@ -63,6 +63,8 @@ pub(crate) use chrome::{COMMENTS_W, side_layout};
 pub use chrome::{Pane, PresentTab, PresentWindow, open_window, pane_id, show, show_pane, show_window};
 #[cfg(test)]
 pub(crate) use chrome::{own_title_bar, pane_captions, pane_title_bar, pane_window};
+#[cfg(test)]
+use figcraft_doc::proto::name_path;
 pub use layout::Place;
 #[cfg(test)]
 use layout::{FULL, layout};
@@ -70,7 +72,7 @@ pub use navigate::flow_frames;
 #[cfg(test)]
 use navigate::next_delay;
 pub use scroll::{apply_scroll, fit_viewport, fling_axis, page_settings, raise_fixed, rubber_band, scroll_range, scroll_range_in, viewport};
-pub use transition::{FramePlacement, direction_vec, lerp_transform, match_layers, name_path, overlay_rect, smart_interpolate, transition_frames};
+pub use transition::{FramePlacement, direction_vec, lerp_transform, overlay_rect, smart_interpolate, transition_frames};
 
 /// A mouse trigger waiting out its delay: interaction `k` of `node`, hit at `rect` while `root`
 /// (the screen or the top overlay) showed; due at `due` on the player's clock.
@@ -438,10 +440,67 @@ pub struct Presenter {
     uses_pads: bool,
     /// The controller buttons held at the last poll (bit i: standard layout index i).
     pads_held: u32,
-    /// Clicks on widgets' clickable parts (widget, target), for [`Presenter::click_widgets`].
-    widget_clicks: Vec<(NodeId, String)>,
+    /// Clicks on widgets' clickable parts and values typed into their fields, in the order they
+    /// happened, for [`Presenter::click_widgets`].
+    widget_events: Vec<WidgetEvent>,
+    /// The widget field being typed in (a click on it starts it).
+    field_edit: Option<FieldEdit>,
     /// The timers widgets asked for on the player's copy (those that fire while presenting).
     widget_timers: figcraft_engine::widgets::CopyTimers,
+}
+
+/// What the player hands a widget's plugin after the frame.
+#[derive(Clone, Debug, PartialEq)]
+enum WidgetEvent {
+    /// A click on a clickable part: the widget and its target.
+    Click(NodeId, String),
+    /// A value typed into a field: the field's text layer and the value.
+    Text(NodeId, String),
+    /// Typing starts in a field once what came before it ran: the widget, the field's name and
+    /// which of its layers (see [`figcraft_engine::widgets::field_place`]), found again in the
+    /// widget as those callbacks redrew it.
+    Edit(NodeId, String, usize),
+}
+
+/// A widget's editable field typed in in the prototype: a text box over it, with the field's
+/// placeholder, length and single line. Ending it sends the value to the widget's plugin on the
+/// prototype's own copy, as a click on a widget does.
+pub(crate) struct FieldEdit {
+    /// The field's text layer.
+    layer: NodeId,
+    value: String,
+    /// The value it had: ending with it unchanged calls nothing, as on the canvas.
+    was: String,
+    options: figcraft_engine::widgets::FieldOptions,
+    /// The box takes the keyboard on its first frame.
+    focus: bool,
+    /// The box had the keyboard at the end of the last frame (its Escape is then its own).
+    had_focus: bool,
+}
+
+impl FieldEdit {
+    /// Typing into field `layer` of `doc`, as it is now.
+    fn new(doc: &Document, layer: NodeId) -> Self {
+        let value = figcraft_engine::widgets::field_value(doc, layer).unwrap_or_default();
+        FieldEdit { layer, was: value.clone(), value, options: figcraft_engine::widgets::field_limits(doc, layer), focus: true, had_focus: false }
+    }
+
+    /// What ending it hands to the widget: the field and its new value, when it changed.
+    fn ended(self) -> Option<WidgetEvent> {
+        (self.value != self.was).then_some(WidgetEvent::Text(self.layer, self.value))
+    }
+}
+
+impl Presenter {
+    /// End typing in a widget's field: its value, when it changed, goes to the plugin after
+    /// what happened before it and before what comes after. Typing still waiting to start (see
+    /// [`WidgetEvent::Edit`]) ends unstarted.
+    fn end_field_edit(&mut self) {
+        self.widget_events.retain(|e| !matches!(e, WidgetEvent::Edit(..)));
+        if let Some(ended) = self.field_edit.take().and_then(FieldEdit::ended) {
+            self.widget_events.push(ended);
+        }
+    }
 }
 
 impl Presenter {
@@ -515,7 +574,8 @@ impl Presenter {
             held: Vec::new(),
             uses_pads: false,
             pads_held: 0,
-            widget_clicks: Vec::new(),
+            widget_events: Vec::new(),
+            field_edit: None,
             widget_timers: figcraft_engine::widgets::CopyTimers::default(),
         }
     }

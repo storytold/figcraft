@@ -26,7 +26,11 @@
 //! - background blur and glass: the renderer draws them from a render of everything under the node
 //!   on the page (its ancestors' fills included), placed under the node's content;
 //! - layer blur, noise and texture: the whole node is rendered by `figcraft_render` and placed as
-//!   one image.
+//!   one image;
+//! - plus darker (a layer's, a paint's or a shadow's blend; PDF has no such mode): the renderer
+//!   draws the layer over what lies under it within its bounds, and an image of what that changes
+//!   goes over the PDF's own drawing there, so it matches the PNG export (patterns whose source
+//!   has it are drawn by the renderer). Other blend modes stay PDF blend modes.
 //!
 //! Pages are sized in points, one point per pixel of the document. For print ([`PdfOptions::print`],
 //! see [`print`]): a bleed around each page, crop and bleed marks, MediaBox / BleedBox / TrimBox,
@@ -34,6 +38,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 mod draw;
+mod plus_darker;
 pub mod print;
 mod raster;
 mod text;
@@ -238,6 +243,8 @@ mod export_tests;
 mod group_effects_tests;
 #[cfg(test)]
 mod pattern_depth_tests;
+#[cfg(test)]
+mod plus_darker_tests;
 #[cfg(test)]
 mod print_tests;
 #[cfg(test)]

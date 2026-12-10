@@ -202,6 +202,12 @@ fn build_rows(app: &FigApp, page: NodeId) -> Vec<Row> {
     rows
 }
 
+/// The labels of the rows the timeline lists on `page`, top to bottom.
+#[cfg(test)]
+pub(crate) fn row_labels(app: &FigApp, page: NodeId) -> Vec<String> {
+    build_rows(app, page).into_iter().map(|r| r.label).collect()
+}
+
 pub fn panel(app: &mut FigApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     let Ok(page) = app.session.page() else { return };
@@ -297,8 +303,13 @@ fn header_row(app: &mut FigApp, ui: &mut Ui, header: Rect, t: &Tokens, settings:
     if icon_button(ui, at(163.0, 22.0, 24.0), Icon::ChevronUp, "fold", tr("Collapse layers"), false, t).clicked() {
         acts.push(Act::FoldAll);
     }
+    // Keyframes from the selected frame to another one, picked in a dialog.
+    let label = crate::i18n::command("motion.fromStates", "Keyframes from two states");
+    if icon_button(ui, at(186.0, 22.0, 24.0), Icon::Prototype, "from_states", &label, false, t).clicked() {
+        crate::menus::invoke(app, "motion.fromStates");
+    }
     // Export the page's animation (`motion.export`).
-    if icon_button(ui, at(186.0, 22.0, 24.0), Icon::Export, "export", tr("Export as GIF"), false, t).clicked() {
+    if icon_button(ui, at(209.0, 22.0, 24.0), Icon::Export, "export", tr("Export as GIF"), false, t).clicked() {
         acts.push(Act::Export);
     }
     // While it plays: the frames per second actually drawn, next to the page's target.
@@ -1649,7 +1660,7 @@ mod tests {
         crate::motion::set_open(&mut u.app, true);
         u.frame(vec![]);
         // The button, in the header at the top of the 309 pt panel on the 900 pt test screen.
-        let at = pos2(186.0, 900.0 - super::HEIGHT + super::HEADER_H / 2.0);
+        let at = pos2(209.0, 900.0 - super::HEIGHT + super::HEADER_H / 2.0);
         u.frame(vec![Event::PointerMoved(at)]);
         u.frame(vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
         u.frame(vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);

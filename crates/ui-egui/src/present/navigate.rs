@@ -229,6 +229,10 @@ impl Presenter {
         self.temp = None;
         self.held.clear();
         self.key_queue.clear();
+        // The prototype starts over: typing in a widget's field, and widget events waiting for
+        // the copy it is about to drop, go with it.
+        self.field_edit = None;
+        self.widget_events.clear();
         self.design = self.original.clone();
         // Widget timers asked for before the restart belong to the run it ends.
         self.widget_timers = figcraft_engine::widgets::CopyTimers::default();

@@ -185,6 +185,7 @@ pub static MENU: &[MenuItem] = &[
     m!("Object", SEP, ""),
     m!("Object", "Flatten", "vector.flatten"),
     m!("Object", "Outline stroke", "vector.outlineStroke"),
+    m!("Object", "Split vector", "vector.split"),
     m!("Object/Boolean groups", "Union", "bool.union"),
     m!("Object/Boolean groups", "Subtract", "bool.subtract"),
     m!("Object/Boolean groups", "Intersect", "bool.intersect"),
