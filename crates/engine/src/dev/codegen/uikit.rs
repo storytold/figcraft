@@ -88,6 +88,10 @@ fn view(ctx: &Ctx, id: NodeId, depth: usize, place: Place, used: &mut Vec<String
     for line in lines {
         out.push_str(&format!("{PAD}{line}\n"));
     }
+    let arranged: Vec<&Node> = kids.iter().filter_map(|c| doc.node(*c)).filter(|cn| stack.is_some() && !cn.child_layout.absolute).collect();
+    let packed = stack.filter(|_| !arranged.is_empty()).and_then(|l| packed_spacers(n, l, &arranged));
+    let lead = packed.and_then(|(lead, _, axis)| lead.then(|| spacer(&v, label, axis, used, out)));
+    let mut last = None;
     for c in kids {
         let Some(cn) = doc.node(c) else { continue };
         let [_, _, _, _, x, y] = cn.transform.as_coeffs();
@@ -111,12 +115,64 @@ fn view(ctx: &Ctx, id: NodeId, depth: usize, place: Place, used: &mut Vec<String
             if let Some(fill) = cross_fill {
                 out.push_str(&format!("{PAD}{child}.{fill}\n"));
             }
+            if add == "addArrangedSubview" {
+                last = Some(child);
+            }
         }
+    }
+    if let Some((_, trail, axis)) = packed {
+        end_packing(&v, label, (lead.as_deref(), trail.then_some(last).flatten().as_deref()), axis, used, out);
     }
     if depth == 0 {
         out.push('\n');
     }
     Some(v)
+}
+
+/// Whether a stack needs a spacer before and after its `arranged` children, and its axis: a stack
+/// of fixed length packs them at its start, centre or end, which `.fill` distribution would
+/// otherwise do by stretching one of them. `None` when nothing is left over to take up: the stack
+/// hugs, spreads its children, or one of them fills along it.
+fn packed_spacers(n: &Node, l: &AutoLayout, arranged: &[&Node]) -> Option<(bool, bool, &'static str)> {
+    let vertical = l.mode == LayoutMode::Vertical;
+    let along = |sizing: &figcraft_doc::ChildLayout| if vertical { sizing.sizing_v } else { sizing.sizing_h };
+    if along(&n.child_layout) != Sizing::Fixed || arranged.iter().any(|c| along(&c.child_layout) == Sizing::Fill) {
+        return None;
+    }
+    let axis = if vertical { ".vertical" } else { ".horizontal" };
+    match l.main_align {
+        MainAlign::Min => Some((false, true, axis)),
+        MainAlign::Center => Some((true, true, axis)),
+        MainAlign::Max => Some((true, false, axis)),
+        MainAlign::SpaceBetween | MainAlign::SpaceAround | MainAlign::SpaceEvenly => None,
+    }
+}
+
+/// Closes a packed stack `v`: no gap after its `lead` spacer, and with a `last` child (when it
+/// packs to the start or centre) no gap after it and a trailing spacer, as long as the lead one.
+fn end_packing(v: &str, label: &str, (lead, last): (Option<&str>, Option<&str>), axis: &str, used: &mut Vec<String>, out: &mut String) {
+    // The spacers take the room the children leave, without a gap of their own beside them.
+    if let Some(lead) = lead {
+        out.push_str(&format!("{PAD}{v}.setCustomSpacing(0, after: {lead})\n"));
+    }
+    let Some(last) = last else { return };
+    out.push_str(&format!("{PAD}{v}.setCustomSpacing(0, after: {last})\n"));
+    let end = spacer(v, label, axis, used, out);
+    if let Some(lead) = lead {
+        let dim = if axis == ".horizontal" { "widthAnchor" } else { "heightAnchor" };
+        out.push_str(&format!("{PAD}{end}.{dim}.constraint(equalTo: {lead}.{dim}).isActive = true\n"));
+    }
+}
+
+/// Adds a flexible empty view to stack `v` along `axis` and returns its name: it gives way before
+/// any child does, so the children keep their sizes.
+fn spacer(v: &str, label: &str, axis: &str, used: &mut Vec<String>, out: &mut String) -> String {
+    let s = ident(&format!("{label} spacer"), used);
+    out.push_str(&format!("\n{PAD}let {s} = UIView()\n"));
+    out.push_str(&format!("{PAD}{s}.setContentHuggingPriority(UILayoutPriority(1), for: {axis})\n"));
+    out.push_str(&format!("{PAD}{s}.setContentCompressionResistancePriority(UILayoutPriority(1), for: {axis})\n"));
+    out.push_str(&format!("{PAD}{v}.addArrangedSubview({s})\n"));
+    s
 }
 
 /// A bound variable's iOS code syntax in place of the value.
@@ -363,6 +419,49 @@ mod tests {
         assert!(!code.contains("title.widthAnchor") && !code.contains("title.heightAnchor"), "hugging text stays free: {code}");
     }
 
+    /// A fixed 300 wide row (padding 10, gap 8) of two fixed 40 wide buttons, packed by `align`.
+    fn row(s: &mut Session, align: &str) -> String {
+        let f = make(s, "frame.create", json!({"x": 0, "y": 0, "width": 300, "height": 60, "name": "Row"}));
+        for name in ["Ok", "Cancel"] {
+            make(s, "frame.create", json!({"x": 0, "y": 0, "width": 40, "height": 40, "parent": f, "name": name}));
+        }
+        s.execute("layout.add", &json!({"ids": [f]})).unwrap();
+        let props = json!({"layout": "horizontal", "gap": 8, "padding": 10, "sizingH": "fixed", "sizingV": "fixed", "mainAlign": align});
+        s.execute("node.set", &json!({"id": f, "props": props})).unwrap();
+        s.execute("node.set", &json!({"id": f, "props": {"width": 300, "height": 60}})).unwrap();
+        assert_eq!(s.doc().unwrap().node(f).map(|n| n.width), Some(300.0), "the row keeps its width");
+        code_for(s.doc().unwrap(), f, CodeLang::UiKit)
+    }
+
+    #[test]
+    fn a_fixed_stack_packs_its_children_with_spacers() {
+        let mut s = Session::new();
+        let code = row(&mut s, "min");
+        for want in [
+            "ok.widthAnchor.constraint(equalToConstant: 40)",
+            "cancel.widthAnchor.constraint(equalToConstant: 40)",
+            "row.spacing = 8",
+            "row.setCustomSpacing(0, after: cancel)",
+            "let rowSpacer = UIView()",
+            "rowSpacer.setContentHuggingPriority(UILayoutPriority(1), for: .horizontal)",
+        ] {
+            assert!(code.contains(want), "{want}:\n{code}");
+        }
+        assert!(code.find("row.addArrangedSubview(cancel)").unwrap() < code.find("row.addArrangedSubview(rowSpacer)").unwrap(), "{code}");
+        // Centred: a spacer on each side, as wide as each other; at the end: one before them.
+        let code = row(&mut s, "center");
+        assert!(code.find("row.addArrangedSubview(rowSpacer)").unwrap() < code.find("row.addArrangedSubview(ok)").unwrap(), "{code}");
+        assert!(code.contains("rowSpacer2.widthAnchor.constraint(equalTo: rowSpacer.widthAnchor).isActive = true"), "{code}");
+        let code = row(&mut s, "max");
+        assert!(code.contains("row.setCustomSpacing(0, after: rowSpacer)") && !code.contains("rowSpacer2"), "{code}");
+        // Spread children and hugging stacks leave nothing over.
+        assert!(!row(&mut s, "spaceBetween").contains("Spacer"));
+        let f = make(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 300, "height": 60, "name": "Hug"}));
+        make(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 40, "height": 40, "parent": f}));
+        s.execute("layout.add", &json!({"ids": [f]})).unwrap();
+        assert!(!code_for(s.doc().unwrap(), f, CodeLang::UiKit).contains("Spacer"));
+    }
+
     #[test]
     fn swift_keywords_are_not_view_names_and_italics_are_kept() {
         let mut s = Session::new();
@@ -393,6 +492,8 @@ mod tests {
         assert_eq!(out["language"], "uikit");
         let code = out["code"].as_str().unwrap().to_string();
         assert!(code.contains(".paragraphStyle: titleParagraph") && code.contains("CAShapeLayer()"), "{code}");
+        // A centred fixed row's spacers too, as a second function in the file.
+        let code = format!("{code}\n{}", row(&mut s, "center"));
         let path = std::env::temp_dir().join(format!("figcraft-uikit-{}.swift", std::process::id()));
         std::fs::write(&path, &code).unwrap();
         let run = std::process::Command::new("swiftc").arg("-parse").arg(&path).output();
