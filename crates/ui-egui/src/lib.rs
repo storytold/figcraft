@@ -474,6 +474,8 @@ mod variables_group_create_tests;
 #[cfg(test)]
 mod variables_import_ui_tests;
 #[cfg(test)]
+mod variables_keyboard_tests;
+#[cfg(test)]
 mod variables_rename_tests;
 #[cfg(test)]
 mod variables_select_tests;

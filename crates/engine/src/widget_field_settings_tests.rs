@@ -1,4 +1,4 @@
-//! Widget field settings (plugin API 13): a placeholder shown while a field is empty and never its
+//! Widget field settings (plugin API 14): a placeholder shown while a field is empty and never its
 //! value, a maximum length that typing, pasting and `widget.setText` keep, and single-line fields
 //! where Enter ends the edit and line breaks become spaces; on the canvas, on boards and in a
 //! presented prototype's copy. The test plugin outputs its input; on a field edit it draws nothing
@@ -38,7 +38,7 @@ fn form() -> Vec<u8> {
 
 fn session() -> (Session, NodeId) {
     let mut s = Session::new();
-    install(&mut s, manifest(ID, 13), &form());
+    install(&mut s, manifest(ID, 14), &form());
     let w = idv(&ex(&mut s, "widget.insert", json!({"plugin": ID, "x": 40, "y": 40})));
     (s, w)
 }
@@ -183,11 +183,11 @@ fn a_field_takes_typed_list_marks_as_text_like_set_text() {
 }
 
 #[test]
-fn field_settings_need_api_13() {
+fn field_settings_need_api_14() {
     let mut s = Session::new();
-    // An API 10 plugin (clickable panel images) keeps plain fields.
-    install(&mut s, manifest("org.test.older", 10), &form());
-    assert!(err(&mut s, "widget.insert", json!({"plugin": "org.test.older"})).contains("need plugin API 13"));
+    // An API 13 plugin (widget timers) keeps plain fields.
+    install(&mut s, manifest("org.test.older", 13), &form());
+    assert!(err(&mut s, "widget.insert", json!({"plugin": "org.test.older"})).contains("need plugin API 14"));
     assert!(ex(&mut s, "widget.list", json!({}))["widgets"].as_array().unwrap().is_empty(), "rolled back");
     // Settings forged into a file are checked like a plugin's: junk reads as none.
     let (mut s, w) = session();
@@ -226,7 +226,7 @@ fn layers_of_one_field_keep_the_strictest_settings() {
 #[test]
 fn field_settings_work_on_a_board() {
     let mut s = Session::new();
-    install(&mut s, manifest(ID, 13), &form());
+    install(&mut s, manifest(ID, 14), &form());
     ex(&mut s, "file.newBoard", json!({}));
     let w = idv(&ex(&mut s, "widget.insert", json!({"plugin": ID, "x": 400, "y": 40})));
     assert_eq!(label(&s, w), shows_placeholder());
@@ -252,16 +252,17 @@ fn a_presented_prototype_shows_the_placeholder_on_its_own_copy() {
     ex(&mut s, "widget.setText", json!({"id": w, "field": "label", "value": "Hi"}));
     let undo = undo_len(&s);
     // The click redraws the prototype's copy with the field empty: it shows the placeholder there.
-    let (copy, _) = click_on(&s, s.doc().unwrap().clone(), w, "inc").unwrap();
+    let mut t = crate::widgets::CopyTimers::default();
+    let (copy, _) = click_on(&s, s.doc().unwrap().clone(), w, "inc", &mut t).unwrap();
     assert_eq!(field_in(&copy, w, 0), shows_placeholder());
     assert_eq!((label(&s, w), undo_len(&s)), (shows("Hi"), undo), "the file stays as it was");
     // A field typed in there takes its value on the copy alone, within its settings.
     let field = copy.node(w).unwrap().children[0];
-    assert!(set_text_on(&s, copy.clone(), field, "toolong").unwrap_err().to_string().contains("longer than 5"));
-    let (copy, out) = set_text_on(&s, copy, field, "a\nb").unwrap();
+    assert!(set_text_on(&s, copy.clone(), field, "toolong", &mut t).unwrap_err().to_string().contains("longer than 5"));
+    let (copy, out) = set_text_on(&s, copy, field, "a\nb", &mut t).unwrap();
     assert_eq!((out["state"]["label"].clone(), field_in(&copy, w, 0)), (json!("a b"), shows("a b")));
-    let (copy, _) = set_text_on(&s, copy, field, "").unwrap();
+    let (copy, _) = set_text_on(&s, copy, field, "", &mut t).unwrap();
     assert_eq!(field_in(&copy, w, 0), shows_placeholder());
     assert_eq!((label(&s, w), state(&mut s, w), undo_len(&s)), (shows("Hi"), json!({"label": "Hi"}), undo));
-    assert!(set_text_on(&s, copy, w, "x").is_err(), "only a field takes text");
+    assert!(set_text_on(&s, copy, w, "x", &mut t).is_err(), "only a field takes text");
 }

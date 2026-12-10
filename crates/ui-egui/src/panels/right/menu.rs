@@ -155,6 +155,47 @@ impl Menu {
     }
 }
 
+/// The context menu of a row the keyboard can be on, `resp` (its visible part `rect`): a secondary
+/// click opens it at the pointer, and Shift+F10 or the Menu key with the row focused opens it below
+/// the row, its first item focused. Returns whether the row should get the keyboard back: a menu
+/// the keyboard opened closed, other than by a click elsewhere. For a window the app's own keyboard
+/// navigation leaves alone (`a11y::blocked`), which does this for other menus.
+pub(crate) fn row_menu(resp: &egui::Response, rect: Rect, content: impl FnOnce(&mut Ui)) -> bool {
+    let ctx = &resp.ctx;
+    // Set while a menu the keyboard opened is open: whether its first item has had the focus.
+    let key = resp.id.with("row_menu_entered");
+    let pressed = resp.has_focus().then(|| a11y::binding_pressed(ctx, &["view.contextMenu"])).flatten();
+    if let Some((_, k, m)) = pressed {
+        ctx.input_mut(|i| i.consume_key(m, k));
+        ctx.data_mut(|d| d.insert_temp(key, false));
+    } else if resp.secondary_clicked() {
+        ctx.data_mut(|d| d.remove::<bool>(key));
+    }
+    let entered = ctx.data(|d| d.get_temp::<bool>(key));
+    let mut menu = context_popup(resp);
+    if entered.is_some() {
+        menu = menu.open_below(pressed.is_some(), rect);
+    }
+    let Some(shown) = menu.show(content) else {
+        ctx.data_mut(|d| d.remove::<bool>(key));
+        return false;
+    };
+    if shown.response.should_close() {
+        // This Escape closed the menu: what is behind it leaves it alone.
+        ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        ctx.data_mut(|d| d.remove::<bool>(key));
+        return entered.is_some() && !shown.response.clicked_elsewhere();
+    }
+    if entered == Some(false) {
+        if let Some(first) = a11y::first_in(ctx, shown.response.layer_id) {
+            ctx.memory_mut(|m| m.request_focus(first));
+            ctx.data_mut(|d| d.insert_temp(key, true));
+        }
+        ctx.request_repaint();
+    }
+    false
+}
+
 pub fn menu_item(ui: &mut Ui, label: &str, shortcut: &str) -> bool {
     menu_row(ui, label, shortcut, 0.0, |_, _, _| {}).clicked()
 }

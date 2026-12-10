@@ -443,6 +443,8 @@ pub struct Presenter {
     widget_events: Vec<WidgetEvent>,
     /// The widget field being typed in (a click on it starts it).
     field_edit: Option<FieldEdit>,
+    /// The timers widgets asked for on the player's copy (those that fire while presenting).
+    widget_timers: figcraft_engine::widgets::CopyTimers,
 }
 
 /// What the player hands a widget's plugin after the frame.
@@ -572,6 +574,7 @@ impl Presenter {
             pads_held: 0,
             widget_events: Vec::new(),
             field_edit: None,
+            widget_timers: figcraft_engine::widgets::CopyTimers::default(),
         }
     }
 

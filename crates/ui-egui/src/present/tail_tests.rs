@@ -229,7 +229,7 @@ fn a_widget_without_its_plugin_says_so_and_stays() {
     assert!(toast(&u).is_some_and(|t| t.contains("no plugin")), "{:?}", toast(&u));
 }
 
-/// A widget plugin (API 13) with a field, one line of at most 5 characters with a placeholder,
+/// A widget plugin (API 14) with a field, one line of at most 5 characters with a placeholder,
 /// and a clickable square `go`. Inserted or clicked it draws the field empty (its state stays);
 /// an edit draws nothing (the value stays).
 fn field_module() -> Vec<u8> {
@@ -269,6 +269,72 @@ fn form_module(look: &Value, redraws: bool) -> Vec<u8> {
     wat::parse_str(&wat).unwrap()
 }
 
+/// The delay of the timer the test widget asks for when it's inserted, and a wait that outlasts
+/// it.
+const TIMER_MS: u64 = 300;
+const PAST_DUE: std::time::Duration = std::time::Duration::from_millis(TIMER_MS * 2);
+/// The delay of the timer a click asks for: long enough for the click's frames and a restart to
+/// pass first, even in a slow (instrumented) build, and a wait that outlasts it.
+const CLICK_TIMER_MS: u64 = 3000;
+const PAST_CLICK_DUE: std::time::Duration = std::time::Duration::from_millis(CLICK_TIMER_MS + 600);
+
+/// A widget plugin with timers (API 13): inserted it shows "one" (n: 1) and asks for timer `d`
+/// ([`TIMER_MS`]); a click on its square `inc` shows "two" (n: 2) and asks for `d` and for `p`
+/// ([`CLICK_TIMER_MS`]), which fires while presenting; any timer shows "fired" (n: 3).
+fn timer_module() -> Vec<u8> {
+    let look = |n: u32, label: &str| {
+        json!({"state": {"n": n}, "root": {"type": "frame", "name": "Ticker", "layout": "horizontal", "gap": 8, "padding": 10, "fill": "#FFFFFF",
+            "children": [{"type": "text", "text": label, "size": 12}, {"type": "rectangle", "target": "inc", "width": 40, "height": 40, "fill": "#0D99FF"}]}})
+        .to_string()
+    };
+    let (one, two, fired) = (look(1, "one"), look(2, "two"), look(3, "fired"));
+    let d = json!({"name": "d", "afterMs": TIMER_MS}).to_string();
+    let p = json!({"name": "p", "afterMs": CLICK_TIMER_MS, "whilePresenting": true}).to_string();
+    let q = |s: &str| s.replace('"', "\\\"");
+    // `"tim` (a timer's event) and `"tar` (a click's), each read as one little-endian i32.
+    let wat = format!(
+        r#"(module
+          (import "figcraft" "reply_read" (func $reply_read (param i32 i32) (result i32)))
+          (import "figcraft" "widget_render" (func $render (param i32 i32) (result i32)))
+          (import "figcraft" "widget_timer" (func $timer (param i32 i32) (result i32)))
+          (memory (export "memory") 2)
+          (data (i32.const 1000) "{}") (data (i32.const 5000) "{}") (data (i32.const 9000) "{}")
+          (data (i32.const 13000) "{}") (data (i32.const 13200) "{}")
+          (func $has (param $n i32) (param $needle i32) (result i32) (local $i i32)
+            (block $done (loop $scan
+              (br_if $done (i32.gt_s (i32.add (local.get $i) (i32.const 4)) (local.get $n)))
+              (if (i32.eq (i32.load (i32.add (i32.const 20000) (local.get $i))) (local.get $needle)) (then (return (i32.const 1))))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br $scan)))
+            (i32.const 0))
+          (func (export "figcraft_run") (param $n i32) (result i32)
+            (drop (call $reply_read (i32.const 20000) (local.get $n)))
+            (if (call $has (local.get $n) (i32.const 0x6d697422))
+              (then (drop (call $render (i32.const 9000) (i32.const {}))) (return (i32.const 0))))
+            (if (call $has (local.get $n) (i32.const 0x72617422))
+              (then
+                (drop (call $render (i32.const 5000) (i32.const {})))
+                (drop (call $timer (i32.const 13000) (i32.const {})))
+                (drop (call $timer (i32.const 13200) (i32.const {})))
+                (return (i32.const 0))))
+            (drop (call $render (i32.const 1000) (i32.const {})))
+            (drop (call $timer (i32.const 13000) (i32.const {})))
+            (i32.const 0)))"#,
+        q(&one),
+        q(&two),
+        q(&fired),
+        q(&d),
+        q(&p),
+        fired.len(),
+        two.len(),
+        d.len(),
+        p.len(),
+        one.len(),
+        d.len()
+    );
+    wat::parse_str(&wat).unwrap()
+}
+
 /// Screen A (presented) holding the form widget; the widget and its field.
 fn field_setup() -> (Harness, NodeId, NodeId) {
     let (u, w) = form_setup(field_module());
@@ -279,7 +345,7 @@ fn field_setup() -> (Harness, NodeId, NodeId) {
 /// Screen A (presented) holding a widget of plugin `module`; the widget.
 fn form_setup(module: Vec<u8>) -> (Harness, NodeId) {
     let mut s = Session::new();
-    let manifest = json!({"id": "org.test.form", "name": "Form", "version": "1.0.0", "main": "w.wasm", "api": 13, "widget": true, "permissions": {"access": "read"}});
+    let manifest = json!({"id": "org.test.form", "name": "Form", "version": "1.0.0", "main": "w.wasm", "api": 14, "widget": true, "permissions": {"access": "read"}});
     ex(&mut s, "plugin.import", json!({"manifest": manifest, "wasm": base64::engine::general_purpose::STANDARD.encode(module)}));
     let a = frame(&mut s, "A", 0.0);
     let w = id(&ex(&mut s, "widget.insert", json!({"plugin": "org.test.form", "x": 40, "y": 40})));
@@ -468,6 +534,240 @@ fn typing_ends_when_its_field_leaves_the_screen_or_the_prototype_restarts() {
     u.frames(2, Vec::new);
     assert!(!editing(&u) && !crate::a11y::field_focused(&u.ctx), "the box went with the restart");
     assert_eq!((typed(&u, field).0, toast(&u)), (String::new(), None));
+}
+
+/// A file with screen A and the timer widget's plugin installed; nothing presented yet.
+fn timer_setup() -> (Harness, NodeId) {
+    let mut s = Session::new();
+    let manifest = json!({"id": "org.test.ticker", "name": "Ticker", "version": "1.0.0", "main": "w.wasm", "api": 13, "widget": true, "permissions": {"access": "read"}});
+    ex(&mut s, "plugin.import", json!({"manifest": manifest, "wasm": base64::engine::general_purpose::STANDARD.encode(timer_module())}));
+    let a = frame(&mut s, "A", 0.0);
+    (Harness::new(s), a)
+}
+
+/// Put the timer widget in screen A of the file: it asks for timer `d` at once.
+fn insert_ticker(u: &mut Harness, a: NodeId) -> NodeId {
+    let s = &mut u.app.session;
+    let w = id(&ex(s, "widget.insert", json!({"plugin": "org.test.ticker", "x": 40, "y": 40})));
+    ex(s, "node.reparent", json!({"ids": [w], "parent": a}));
+    w
+}
+
+/// Let the timers asked for so far come due, then draw a few frames.
+fn past_due(u: &mut Harness) {
+    std::thread::sleep(PAST_DUE);
+    u.frames(3, Vec::new);
+}
+
+/// Let the timer a click asked for come due too, then draw a few frames.
+fn past_click_due(u: &mut Harness) {
+    std::thread::sleep(PAST_CLICK_DUE);
+    u.frames(3, Vec::new);
+}
+
+#[test]
+fn restarting_the_prototype_drops_the_timers_of_its_run() {
+    let (mut u, a) = timer_setup();
+    // Presented with no frame in between: the file's own timer waits for the presentation.
+    let w = insert_ticker(&mut u, a);
+    let doc = u.app.session.doc().unwrap();
+    let square = doc.subtree(w).into_iter().find(|i| doc.node(*i).is_some_and(|n| n.plugin_data.contains_key("figcraft.widget.target"))).unwrap();
+    u.run("proto.present", json!({"start": a}));
+    u.frames(2, Vec::new);
+    let player = |u: &Harness| state(u.app.ui.present.as_ref().unwrap().doc.as_ref().unwrap(), w);
+    assert_eq!(player(&u), r#"{"n":1}"#);
+    // A click asks for a timer on the prototype's copy; a restart before it is due drops it.
+    let r = on_screen(&u, square);
+    click(&mut u, r.center());
+    assert_eq!(player(&u), r#"{"n":2}"#);
+    assert_eq!(u.app.ui.present.as_ref().unwrap().widget_timers.len(), 1);
+    let r_key = |pressed| egui::Event::Key { key: egui::Key::R, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+    u.frame(vec![r_key(true), r_key(false)]);
+    assert!(u.app.ui.present.as_ref().unwrap().widget_timers.is_empty());
+    past_click_due(&mut u);
+    assert_eq!(player(&u), r#"{"n":1}"#, "restarted, and the timer of the run before never fired");
+    assert_eq!(state(u.app.session.doc().unwrap(), w), r#"{"n":1}"#, "the file's own timer still waits");
+    assert_eq!(toast(&u), None, "no error");
+}
+
+/// How soon `out` asks window `viewport` to draw again (none: it doesn't).
+fn repaint_delay(out: &egui::FullOutput, viewport: egui::ViewportId) -> Option<std::time::Duration> {
+    out.viewport_output.get(&viewport).map(|v| v.repaint_delay)
+}
+
+#[test]
+fn a_prototype_playing_in_another_window_holds_only_its_files_timers() {
+    let mut s = Session::new();
+    let manifest = json!({"id": "org.test.ticker", "name": "Ticker", "version": "1.0.0", "main": "w.wasm", "api": 13, "widget": true, "permissions": {"access": "read"}});
+    ex(&mut s, "plugin.import", json!({"manifest": manifest, "wasm": base64::engine::general_purpose::STANDARD.encode(timer_module())}));
+    let a = frame(&mut s, "A", 0.0);
+    let main_file = s.ds().unwrap().uid;
+    ex(&mut s, "file.new", json!({}));
+    let b = frame(&mut s, "B", 0.0);
+    let other_file = s.ds().unwrap().uid;
+    let mut u = Harness::new(s);
+    u.ctx.set_embed_viewports(false);
+    let geo = crate::restore::Geometry { pos: None, size: egui::vec2(1000.0, 700.0), maximized: false, fullscreen: false, scale: None, settle: None };
+    let win = crate::windows::push(&mut u.app, crate::UiState::default(), geo);
+    crate::windows::take_tabs(&mut u.app, win, &[other_file], Some(other_file));
+    u.frames(2, Vec::new);
+    // The other window presents file B; then each file gets the ticker, with no frame in between.
+    let w_other = crate::windows::as_window(&mut u.app, win, |app| {
+        app.session.execute("proto.present", &json!({"start": b})).unwrap();
+        app.handle_ui_requests();
+        let w = id(&ex(&mut app.session, "widget.insert", json!({"plugin": "org.test.ticker", "x": 40, "y": 40})));
+        ex(&mut app.session, "node.reparent", json!({"ids": [w], "parent": b}));
+        w
+    })
+    .unwrap();
+    assert!(u.app.ui.present.is_none(), "the main window presents nothing");
+    assert_eq!(u.app.presented_files(), [other_file]);
+    assert_eq!(u.app.session.ds().unwrap().uid, main_file);
+    let w_main = insert_ticker(&mut u, a);
+    past_due(&mut u);
+    let file = |u: &Harness, uid: u64, w: NodeId| state(&u.app.session.docs.iter().find(|d| d.uid == uid).unwrap().doc, w);
+    assert_eq!(file(&u, main_file, w_main), r#"{"n":3}"#, "the main window's file fires its timer");
+    assert_eq!(file(&u, other_file, w_other), r#"{"n":1}"#, "the file presented in the other window holds its own");
+    // The presentation ends: the timer fires, and the window showing that file draws again.
+    crate::windows::as_window(&mut u.app, win, |app| app.ui.present = None);
+    let out = u.frame_output(Vec::new());
+    assert_eq!(file(&u, other_file, w_other), r#"{"n":3}"#);
+    assert_eq!(repaint_delay(&out, crate::windows::viewport(win)), Some(std::time::Duration::ZERO), "the other window is asked to draw");
+}
+
+#[test]
+fn a_timer_asked_for_in_another_window_wakes_the_main_window() {
+    let mut s = Session::new();
+    let manifest = json!({"id": "org.test.ticker", "name": "Ticker", "version": "1.0.0", "main": "w.wasm", "api": 13, "widget": true, "permissions": {"access": "read"}});
+    ex(&mut s, "plugin.import", json!({"manifest": manifest, "wasm": base64::engine::general_purpose::STANDARD.encode(timer_module())}));
+    ex(&mut s, "file.new", json!({}));
+    let other_file = s.ds().unwrap().uid;
+    let mut u = Harness::new(s);
+    u.ctx.set_embed_viewports(false);
+    let geo = crate::restore::Geometry { pos: None, size: egui::vec2(1000.0, 700.0), maximized: false, fullscreen: false, scale: None, settle: None };
+    let win = crate::windows::push(&mut u.app, crate::UiState::default(), geo);
+    crate::windows::take_tabs(&mut u.app, win, &[other_file], Some(other_file));
+    // The main window settles until it asks for no frame soon.
+    let idle = |out: &egui::FullOutput| repaint_delay(out, egui::ViewportId::ROOT).is_some_and(|d| d > std::time::Duration::from_secs(1));
+    let mut settled = false;
+    for _ in 0..60 {
+        if idle(&u.frame_output(Vec::new())) {
+            settled = true;
+            break;
+        }
+    }
+    assert!(settled, "the main window goes idle");
+    // The other window's file gets the ticker; then only that window draws, the main one idle.
+    crate::windows::as_window(&mut u.app, win, |app| ex(&mut app.session, "widget.insert", json!({"plugin": "org.test.ticker", "x": 40, "y": 40})));
+    let vp = crate::windows::viewport(win);
+    let mut input = egui::RawInput { viewport_id: vp, time: Some(u.time + 1.0 / 60.0), ..Default::default() };
+    input.viewports.insert(vp, egui::ViewportInfo::default());
+    let app = &mut u.app;
+    let mut out = u.ctx.run_ui(input, |ui| crate::windows::draw(app, win, ui));
+    out.textures_delta.clear();
+    let wake = repaint_delay(&out, egui::ViewportId::ROOT);
+    assert!(wake.is_some_and(|d| d <= std::time::Duration::from_millis(TIMER_MS)), "the main window wakes for the timer: {wake:?}");
+}
+
+#[test]
+fn the_last_timer_of_a_prototype_redraws_it_at_once() {
+    let (mut u, a) = timer_setup();
+    let w = insert_ticker(&mut u, a);
+    ex(&mut u.app.session, "widget.fireTimers", json!({"all": true}));
+    let doc = u.app.session.doc().unwrap();
+    let square = doc.subtree(w).into_iter().find(|i| doc.node(*i).is_some_and(|n| n.plugin_data.contains_key("figcraft.widget.target"))).unwrap();
+    u.run("proto.present", json!({"start": a}));
+    u.frames(2, Vec::new);
+    let r = on_screen(&u, square);
+    click(&mut u, r.center());
+    // Once it has settled, the player only waits for its copy's timer.
+    let mut out = u.frame_output(Vec::new());
+    for _ in 0..30 {
+        if repaint_delay(&out, egui::ViewportId::ROOT).is_some_and(|d| d > std::time::Duration::from_millis(100)) {
+            break;
+        }
+        out = u.frame_output(Vec::new());
+    }
+    assert!(
+        repaint_delay(&out, egui::ViewportId::ROOT).is_some_and(|d| d > std::time::Duration::from_millis(100)),
+        "{:?}",
+        repaint_delay(&out, egui::ViewportId::ROOT)
+    );
+    std::thread::sleep(PAST_CLICK_DUE);
+    // The frame that fires it, the last one pending, asks for the next at once to show the change.
+    let out = u.frame_output(Vec::new());
+    let p = u.app.ui.present.as_ref().unwrap();
+    assert!(p.widget_timers.is_empty());
+    assert_eq!(state(p.doc.as_ref().unwrap(), w), r#"{"n":3}"#);
+    assert_eq!(repaint_delay(&out, egui::ViewportId::ROOT), Some(std::time::Duration::ZERO));
+}
+
+#[test]
+fn file_timers_wait_while_a_prototype_plays_full_window_or_in_the_preview_pane() {
+    let (mut u, a) = timer_setup();
+    let file = |u: &Harness, w: NodeId| state(u.app.session.doc().unwrap(), w);
+    // Presented in the full window: the file's widget timer waits.
+    u.run("proto.present", json!({"start": a}));
+    let w = insert_ticker(&mut u, a);
+    past_due(&mut u);
+    assert_eq!(file(&u, w), r#"{"n":1}"#, "held while presenting");
+    u.app.ui.present = None;
+    past_due(&mut u);
+    assert_eq!(file(&u, w), r#"{"n":3}"#, "fired once the presentation ended");
+    // In the preview pane over the canvas: the same.
+    u.run("proto.preview", json!({"start": a}));
+    assert!(u.app.ui.preview.is_some());
+    let w2 = insert_ticker(&mut u, a);
+    past_due(&mut u);
+    assert_eq!(file(&u, w2), r#"{"n":1}"#, "held while the preview pane plays");
+    u.run("proto.closePreview", json!({}));
+    past_due(&mut u);
+    assert_eq!(file(&u, w2), r#"{"n":3}"#, "fired once the preview closed");
+    assert_eq!(toast(&u), None, "no error");
+}
+
+#[test]
+fn file_timers_wait_while_a_prototype_plays_in_a_presentation_window() {
+    let (mut u, a) = timer_setup();
+    // A platform that can open windows: one that can't presents in a tab instead.
+    u.ctx.set_embed_viewports(false);
+    u.run("proto.present", json!({"window": true, "start": a}));
+    u.frames(2, Vec::new);
+    assert!(u.app.ui.present_window.is_some(), "presented in a window of its own");
+    let w = insert_ticker(&mut u, a);
+    past_due(&mut u);
+    assert_eq!(state(u.app.session.doc().unwrap(), w), r#"{"n":1}"#, "held while the window presents");
+    u.app.ui.present_window = None;
+    past_due(&mut u);
+    assert_eq!(state(u.app.session.doc().unwrap(), w), r#"{"n":3}"#, "fired once the window closed");
+}
+
+#[test]
+fn a_widget_clicked_in_the_prototype_keeps_its_presenting_timers_on_the_copy() {
+    let (mut u, a) = timer_setup();
+    let w = insert_ticker(&mut u, a);
+    // The file's own timer fires first: nothing of the file's is pending while presenting.
+    let r = ex(&mut u.app.session, "widget.fireTimers", json!({"all": true}));
+    assert_eq!((r["fired"].as_array().map(Vec::len), &r["pending"]), (Some(1), &json!([])));
+    let doc = u.app.session.doc().unwrap();
+    let square = doc.subtree(w).into_iter().find(|i| doc.node(*i).is_some_and(|n| n.plugin_data.contains_key("figcraft.widget.target"))).unwrap();
+    u.run("proto.present", json!({"start": a}));
+    u.frames(2, Vec::new);
+    let player = |u: &Harness| state(u.app.ui.present.as_ref().unwrap().doc.as_ref().unwrap(), w);
+    assert_eq!(player(&u), r#"{"n":3}"#);
+    let r = on_screen(&u, square);
+    click(&mut u, r.center());
+    assert_eq!(player(&u), r#"{"n":2}"#, "the click redrew the prototype's widget");
+    let p = u.app.ui.present.as_ref().unwrap();
+    assert_eq!(p.widget_timers.len(), 1, "only the timer that fires while presenting is kept for the copy");
+    past_click_due(&mut u);
+    assert_eq!(player(&u), r#"{"n":3}"#, "the timer fired on the prototype's copy");
+    assert!(u.app.ui.present.as_ref().unwrap().widget_timers.is_empty());
+    // The file keeps its own state, and the copy's timers never reach it.
+    assert_eq!(state(u.app.session.doc().unwrap(), w), r#"{"n":3}"#);
+    let r = ex(&mut u.app.session, "widget.fireTimers", json!({"all": true}));
+    assert_eq!((&r["fired"], &r["pending"]), (&json!([]), &json!([])));
+    assert_eq!(toast(&u), None, "no error");
 }
 
 #[test]

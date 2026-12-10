@@ -88,7 +88,7 @@ fn text_of(s: &Session, id: NodeId) -> Result<TextData> {
     }
 }
 
-/// The settings of the widget field being edited, when it has any (API 13; as strict as those of
+/// The settings of the widget field being edited, when it has any (API 14; as strict as those of
 /// every layer showing the same field), and how many more characters it takes in place of the
 /// selection.
 fn field_settings(s: &Session) -> Option<(crate::widgets::FieldOptions, usize)> {
@@ -315,7 +315,7 @@ fn insert_model(s: &mut Session, text: &str, ime_commit: bool) -> Result<ImeInse
         }
         return Ok(ImeInsertion::Nothing);
     }
-    // A widget's field with a single line or a length (API 13) takes line breaks as spaces and
+    // A widget's field with a single line or a length (API 14) takes line breaks as spaces and
     // stops at its limit.
     let settings = field_settings(s);
     // It takes text as typed, as `widget.setText` and the prototype's box do.
