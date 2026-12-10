@@ -41,6 +41,12 @@ offers a few example requests, or the connection choices when nothing is connect
   build with them (`{$var}`, `fillStyle`, `textStyle`, `effectStyle`, `instance.create`) and to
   say when a raw value was needed. It goes once per conversation and again only when it changed
   (a hash of the text), so it does not cost tokens on every turn.
+- **Design-language documents.** The file's Markdown documents (the Document tool's layers, where
+  a team writes its rules: voice, spacing, which component to use when) go with the design system,
+  on the same terms, with an instruction to follow them (`crates/agent/src/documents.rs`). Each is
+  sent whole under its name and id while all of them fit 16,000 characters; past that each gets an
+  even share, shortened in the middle, and the agent reads a shortened one whole with the
+  `design_documents` tool. A file with documents and no design system still sends them.
 - **Screenshot to layers.** With an image attached and the box empty, *Rebuild as editable
   layers* sends a short request; the model also gets fixed instructions (a new frame beside the
   content, nested auto layout, real text, the file's design system, then a screenshot to compare

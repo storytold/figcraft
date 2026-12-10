@@ -102,6 +102,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "set_properties",
     "inspect_document",
     "get_node",
+    "design_documents",
     "design_context",
     "export_assets",
     "compare_design",
@@ -130,6 +131,7 @@ const DOCUMENT_TOOLS: &[&str] = &[
     "set_properties",
     "inspect_document",
     "get_node",
+    "design_documents",
     "design_context",
     "export_assets",
     "compare_design",
@@ -277,6 +279,13 @@ fn tools() -> Vec<Value> {
                 }),
                 &["id"],
             ),
+            true,
+        ),
+        tool(
+            "design_documents",
+            "Design-language documents",
+            "The file's design-language documents: its Markdown document layers, where the team writes the rules for this design (voice, spacing, which component to use when). Each comes back with its id, name, page and Markdown source whole. Follow them when designing in this file. `id` reads one document.",
+            obj(json!({"id": id_schema("A document layer (default every document in the file)")}), &[]),
             true,
         ),
         tool(
@@ -540,6 +549,19 @@ fn design_context(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolRes
     }
 }
 
+/// The file's Markdown document layers with their sources whole, or the one `id` names.
+fn design_documents(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, String> {
+    let id = a.get("id").filter(|v| !v.is_null()).map(id_arg).transpose()?;
+    let docs = crate::resources::design_documents(b)?;
+    let docs: Vec<Value> = docs.iter().filter(|d| id.is_none_or(|id| d.id == id)).map(|d| d.to_json()).collect();
+    if let Some(id) = id
+        && docs.is_empty()
+    {
+        return Err(format!("layer {id} is not a document on a page of this file"));
+    }
+    Ok(ToolResult::json(&json!({"documents": docs})))
+}
+
 /// `file.exportAssets` into `dir`, made absolute here: an attached app runs in another folder.
 fn export_assets(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, String> {
     let mut params = Map::new();
@@ -749,6 +771,7 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
         "set_properties" => set_properties(b, &a),
         "inspect_document" => inspect_document(b, &a),
         "get_node" => get_node(b, &a),
+        "design_documents" => design_documents(b, &a),
         "design_context" => design_context(b, &a),
         "export_assets" => export_assets(b, &a),
         "compare_design" => compare_design(b, &a),

@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 figcraft-mcp = { workspace = true }
 figcraft-color = { workspace = true }
+figcraft-doc = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 base64 = { workspace = true }

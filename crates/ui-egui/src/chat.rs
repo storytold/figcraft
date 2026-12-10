@@ -3312,8 +3312,8 @@ const REBUILD_PROMPT: &str = "[Rebuild the attached screenshot as an editable de
 - Give layers clear names. Use simple shapes for icons and images, sized like the original.
 - When done, take a screenshot of the new frame, compare it with the original, and fix the differences.]";
 
-/// The file's styles, variables and components, for the model to build with. `None` when the
-/// file has none, or when this conversation was already told the same.
+/// The file's styles, variables, components and design-language documents, for the model to build
+/// with. `None` when the file has none, or when this conversation was already told the same.
 pub(crate) fn design_system(app: &mut FigApp) -> Option<String> {
     use std::hash::{Hash, Hasher};
     let styles = app.session.execute("style.list", &json!({})).ok().filter(|v| v.as_array().is_some_and(|a| !a.is_empty()));
@@ -3338,13 +3338,14 @@ pub(crate) fn design_system(app: &mut FigApp) -> Option<String> {
         }
         Err(_) => Vec::new(),
     };
-    if styles.is_none() && variables.is_none() && components.is_empty() {
-        return None;
-    }
-    let mut text = String::from(
-        "[The file's design system. Build with it: colours as {$var: name} or fillStyle/strokeStyle, text with textStyle, \
+    let documents = app.session.doc().ok().and_then(figcraft_agent::documents::context);
+    let mut text = String::new();
+    if styles.is_some() || variables.is_some() || !components.is_empty() {
+        text.push_str(
+            "[The file's design system. Build with it: colours as {$var: name} or fillStyle/strokeStyle, text with textStyle, \
 shadows with effectStyle, existing components with instance.create. Add a raw value only when nothing fits, and say so.]",
-    );
+        );
+    }
     if let Some(v) = &styles {
         text.push_str("\nStyles: ");
         text.push_str(&figcraft_agent::neutral::clip(&v.to_string(), 8_000));
@@ -3356,6 +3357,15 @@ shadows with effectStyle, existing components with instance.create. Add a raw va
     if !components.is_empty() {
         text.push_str("\nComponents: ");
         text.push_str(&components.join(", "));
+    }
+    if let Some(d) = documents {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(&d);
+    }
+    if text.is_empty() {
+        return None;
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut h);

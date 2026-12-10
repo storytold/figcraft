@@ -283,6 +283,18 @@ fn the_design_system_goes_once_per_conversation_until_it_changes() {
 }
 
 #[test]
+fn a_request_carries_the_design_language_documents_and_again_once_one_changed() {
+    let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+    let d = node(&mut app.session, json!({"type": "document", "markdown": "# Voice\n\nShort sentences. No exclamation marks."})).expect("created");
+    let first = crate::chat::design_system(&mut app).expect("a file with only a document still tells it");
+    assert!(first.contains("Short sentences. No exclamation marks."), "{first}");
+    assert!(!first.contains("Build with it"), "no design system to build with is claimed");
+    assert!(crate::chat::design_system(&mut app).is_none(), "not again while it is the same");
+    app.session.execute("node.set", &json!({"id": d, "props": {"markdown": "# Voice\n\nWarm and plain."}})).expect("edited");
+    assert!(crate::chat::design_system(&mut app).is_some_and(|t| t.contains("Warm and plain.")), "again once it changed");
+}
+
+#[test]
 fn the_brief_becomes_variables_and_styles_in_one_undo_step_and_again_without_copies() {
     use figcraft_agent::brief::{Brief, Existing};
     let mut s = figcraft_engine::Session::new();
