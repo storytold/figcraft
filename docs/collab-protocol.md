@@ -331,8 +331,9 @@ connection ("that message couldn't be read"), and an older app never sends them.
 
 **More devices for one member** came later within version 2 the same way. On a member connection,
 `linkDevice {member, expires}` is answered `invited` with a link to one more device: an
-invitation for that member (`member`: their id; none for yourself; someone else's for admins
-only; a managing connection names one) which works once, until `expires` (none: 7 days on), with
+invitation for that member (`member`: their id; none for yourself; a member, an admin too, gets
+one only for themself, and someone else's is `Failed` "only the server's operator may make a
+device link for someone else"; a managing connection names one) which works once, until `expires` (none: 7 days on), with
 the member's access and the label "Another device for <name>". Its app link is the invitation's
 with `&device=1` after the code (`figcraft://team?server=…&invite=<code>&device=1`), wrapped in
 the browser link as usual. `Redeem` with its code gives that member one more key instead of making

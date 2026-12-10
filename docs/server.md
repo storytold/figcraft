@@ -279,12 +279,15 @@ accounts anywhere else. Each member has an access to the team's files (`edit`, `
   `figcraft://team?server=wss://figcraft.example.com/&invite=<code>&device=1`, which the browser
   link wraps as for any invitation. Joining with it asks no name: the server gives the member one
   more key, of that device's own, and the app there is that member. Any member makes one for
-  themself from their app; admins, and the server key, for any member, as for someone who lost
-  their device: `figcraft-server members device-link ID [--days N]`. A member has at most 10 keys.
-  There is no list of a member's devices yet: to end a lost device's key, remove the member and
-  invite them again. Admins see the links among the invitations, labelled "Another device for
-  <name>" with the member's access, and may revoke them; an admin's link for someone else stops
-  working, as their invitations do, when the admin is removed or demoted.
+  themself from their app, and only for themself: whoever opens a link is signed in as its member,
+  so a link for someone else would let its maker act as them. Only the server key makes one for
+  any member, as for someone who lost their device: `figcraft-server members device-link ID
+  [--days N]`; a member, an admin too, who asks for someone else's is refused ("only the server's
+  operator may make a device link for someone else"), and a link an admin made for someone else
+  on an earlier server no longer works. A member has at most 10 keys. There is no list of a
+  member's devices yet: to end a lost device's key, remove the member and invite them again.
+  Admins see the links among the invitations, labelled "Another device for <name>" with the
+  member's access, and may revoke them.
 - **What a key opens.** A member's app opens a member connection with it: the team list, each file
   with the member's own access, and the members, with who is connected now. Members who may edit
   put new files in the team (on the list at once, never expiring, with no share links; `meta.json`
@@ -812,7 +815,7 @@ What someone can do, by what they hold (the server is reached through TLS at the
 | Someone with a file's **comment link** | What a view link gives, and add, reply to, react to, resolve, move and remove that file's comment threads (anyone's: comments are signed with the name in Preferences, there are no accounts) | Change anything else in it (the server refuses a batch that touches more than comment threads); reach any other file; manage links |
 | Someone with a file's **edit link** | Change that file, within its size cap; publish its team library (on a public server only for files published with the key); report it | Reach any other file; grow it past `max_file_mb` or its publisher's share; list, make or revoke links; rename or remove it |
 | Whoever holds a file's **owner token** (published without the key) | List, make and revoke that file's links (disconnecting whoever joined with a revoked one, which is how the app stops sharing), ask for join codes for links whose token they hold, rename it on the server, remove it; ask whether it is still there, its name, link ids and expiry (asking doesn't count as opening it) | Touch any other file, even with its id; tell a file that doesn't exist from one they don't own; list files; read reports; block; anything of the plugin directory |
-| A **team member** (their key, with `members`) | Open the team list and join its files and use their team libraries with their own access, under their name in the team; see the members and who is connected; with edit access, put new files in the team and rename its files; as an admin, invite people (as admins too), change and remove members and remove the team's files; rename themself, use the team on more devices (a link to one more device: as an admin, for anyone) or leave | Reach a file that isn't on the list, or stay in one that leaves it (without one of its links); keep a connection open after they are changed or removed, or keep their invitations working after they stop being an admin; link a device to someone else unless they are an admin; use the team on more than 10 devices; list, make or revoke links; read reports; block; change their own access unless they are an admin; remove or demote the last admin; take another member's name; learn anyone's key or an invitation's code (only hashes are kept) |
+| A **team member** (their key, with `members`) | Open the team list and join its files and use their team libraries with their own access, under their name in the team; see the members and who is connected; with edit access, put new files in the team and rename its files; as an admin, invite people (as admins too), change and remove members and remove the team's files; rename themself, use the team on more devices (a link to one more device, for themself) or leave | Reach a file that isn't on the list, or stay in one that leaves it (without one of its links); keep a connection open after they are changed or removed, or keep their invitations working after they stop being an admin; link a device to someone else, admins included; use the team on more than 10 devices; list, make or revoke links; read reports; block; change their own access unless they are an admin; remove or demote the last admin; take another member's name; learn anyone's key or an invitation's code (only hashes are kept) |
 | The **operator** (server key, or the machine) | Everything above for every file, reports, blocks, the plugin directory, the team's members and invitations; read every file on disk | Recover a lost link, owner token or member's key (only hashes are kept) |
 
 Limits that hold against everyone: message sizes by what a connection is for, file sizes as they

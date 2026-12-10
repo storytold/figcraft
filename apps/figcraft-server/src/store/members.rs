@@ -8,8 +8,9 @@
 //!
 //! One person uses the team on several devices (computers, browsers) as one member: a link to one
 //! more device ([`Admin::LinkDevice`]) is an invitation for that member, which works once and
-//! gives them one more key instead of making a member, up to [`MAX_DEVICES`] keys. Removing the
-//! member ends every key.
+//! gives them one more key instead of making a member, up to [`MAX_DEVICES`] keys. A member makes
+//! one only for themself; the server key makes one for any member. Removing the member ends every
+//! key.
 //!
 //! Kept in `<data>/members.json`, written atomically: the members (id, name, access, admin, when
 //! they joined, the SHA-256 of each of their keys and the invitation they came with) and the
@@ -72,6 +73,10 @@ pub const NOT_TEAM_FILE: &str = "that file isn't one of the team's files";
 
 /// Why a link to one more device of a member who has left the team since is refused.
 pub const GONE: &str = "that link was for someone who is no longer in the team";
+
+/// Why a member, an admin too, can't make a link to one more device of someone else's: it would
+/// sign in whoever opens it as that member.
+pub const OTHERS_DEVICE: &str = "only the server's operator may make a device link for someone else";
 
 /// Why the server key, which is no member, names the member a link to one more device is for.
 pub const NAME_THE_MEMBER: &str = "the server key isn't a team member: say which member the link to another device is for";
@@ -246,9 +251,14 @@ impl Roster {
     }
 
     /// Why invitation `inv` no longer works at `today`, if it doesn't: it expired or was used up,
-    /// or it is a link to one more device of a member who has left the team since.
+    /// or it is a link to one more device of a member who has left the team since, or one an admin
+    /// made for someone else before only the server key could.
     fn why_dead(&self, inv: &Invitation, today: u64) -> Option<String> {
-        inv.dead(today).or_else(|| inv.for_member.as_ref().filter(|id| self.at(id).is_err()).map(|_| GONE.to_string()))
+        let Some(id) = &inv.for_member else { return inv.dead(today) };
+        if inv.by != OPERATOR && inv.by != *id {
+            return Some(WRONG_INVITE.to_string());
+        }
+        inv.dead(today).or_else(|| self.at(id).is_err().then(|| GONE.to_string()))
     }
 
     /// Forget the invitations that no longer work at `today`.
@@ -457,7 +467,8 @@ impl Store {
                 self.invite(by, access, admin, &label, max_uses, expires).map_or_else(|reason| refused(&reason), |i| AdminReply::Invited(i).into())
             }
             Admin::Invites => AdminReply::Invites(self.invites()).into(),
-            Admin::LinkDevice { member: Some(whose), .. } if !admin && !me(&whose) => refused(ADMINS_ONLY),
+            // Someone else's device: the server key only, for a member who lost theirs.
+            Admin::LinkDevice { member: Some(whose), .. } if member.is_some() && !me(&whose) => refused(OTHERS_DEVICE),
             Admin::LinkDevice { member: whose, expires } => {
                 // Yourself, unless told; the server key is no member, so it names one.
                 let Some(whose) = whose.or_else(|| member.clone()) else { return refused(NAME_THE_MEMBER) };

@@ -1,8 +1,8 @@
 //! One member on several devices (`Admin::LinkDevice`) against a real server: a link to one more
 //! device gives its member one more key, under their name and with their access, and works once;
-//! only admins make one for someone else; removing the member ends every device and the links made
-//! for them; a member has at most `MAX_DEVICES` keys; a `members.json` from before several devices
-//! still opens.
+//! only the server key makes one for someone else (an admin's from before no longer works);
+//! removing the member ends every device and the links made for them; a member has at most
+//! `MAX_DEVICES` keys; a `members.json` from before several devices still opens.
 
 use std::path::Path;
 
@@ -10,13 +10,21 @@ use figcraft_collab::message::{Access, Admin, AdminReply, InviteInfo, MAX_DEVICE
 use serde_json::json;
 
 use crate::members_tests::{crew, failed, hello, member, open_team, operator, publish, redeem, refusal, request};
-use crate::store::members::{ADMINS_ONLY, GONE, MEMBERS, NAME_THE_MEMBER, NOT_MEMBER, REMOVED};
+use crate::store::members::{GONE, MEMBERS, NAME_THE_MEMBER, NOT_MEMBER, OTHERS_DEVICE, REMOVED, WRONG_INVITE};
 use crate::store::{hash, now, set_date};
 use crate::test_util::{Raw, TempDir};
 
 /// A new link to one more device, asked for on member connection `raw`.
 fn device_link(raw: &mut Raw, member: Option<&str>, expires: Option<u64>) -> InviteInfo {
     match request(raw, Admin::LinkDevice { member: member.map(str::to_string), expires }) {
+        AdminReply::Invited(i) => i,
+        other => panic!("no device link: {other:?}"),
+    }
+}
+
+/// A new link to one more device of member `id`, made with the server key.
+fn operator_link(dir: &Path, addr: std::net::SocketAddr, id: &str) -> InviteInfo {
+    match operator(dir, addr, Admin::LinkDevice { member: Some(id.to_string()), expires: None }) {
         AdminReply::Invited(i) => i,
         other => panic!("no device link: {other:?}"),
     }
@@ -63,7 +71,7 @@ fn a_device_link_gives_the_member_one_more_key_with_their_name_and_access() {
     assert_eq!(people.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["Ada", "Bob"]);
     // Admins see the links that still work, with whose they are; a used one is gone.
     assert!(invites(&mut ada).is_empty(), "used once, it no longer works");
-    let pending = device_link(&mut ada, Some(&bob.id), None);
+    let pending = operator_link(dir.path(), addr, &bob.id);
     let listed = invites(&mut ada);
     assert_eq!(
         listed.iter().map(|i| (i.id.as_str(), i.label.as_str(), i.access)).collect::<Vec<_>>(),
@@ -71,23 +79,66 @@ fn a_device_link_gives_the_member_one_more_key_with_their_name_and_access() {
     );
 }
 
+/// A device link signs whoever opens it in as its member: an admin who could make one for someone
+/// else would hold a key that acts as them, unseen, and outlives the admin's own removal.
 #[test]
-fn only_admins_make_a_device_link_for_someone_else() {
+fn only_the_server_key_makes_a_device_link_for_someone_else() {
     let dir = TempDir::new("devices-rights");
     let server = crate::start(&crew(dir.path())).unwrap();
     let addr = server.addr();
-    let (_, ada) = member(dir.path(), addr, "Ada", Access::Edit, true);
+    let (eve_key, eve_me) = member(dir.path(), addr, "Eve", Access::Edit, true);
+    let (cy_key, cy) = member(dir.path(), addr, "Cy", Access::Edit, true);
     let (bob_key, bob) = member(dir.path(), addr, "Bob", Access::Edit, false);
+    let (mut eve, _) = open_team(addr, &eve_key).unwrap();
+    let (mut cy_team, _) = open_team(addr, &cy_key).unwrap();
     let (mut team, _) = open_team(addr, &bob_key).unwrap();
+    let secret = publish(&mut cy_team, "Cy's secret");
+    assert_eq!(request(&mut cy_team, Admin::SetPrivate { file: secret.clone(), member: Some(cy.id.clone()) }), AdminReply::Done);
     let ask = |raw: &mut Raw, whose: Option<&str>| request(raw, Admin::LinkDevice { member: whose.map(str::to_string), expires: None });
-    assert!(failed(&ask(&mut team, Some(&ada.id)), ADMINS_ONLY), "Bob can't become Ada on a device");
+    // Eve, an admin, gets no link for Cy (another admin) or Bob; Bob none for Cy.
+    assert!(failed(&ask(&mut eve, Some(&cy.id)), OTHERS_DEVICE), "Eve can't become Cy on a device");
+    assert!(failed(&ask(&mut eve, Some(&bob.id)), OTHERS_DEVICE));
+    assert!(failed(&ask(&mut team, Some(&cy.id)), OTHERS_DEVICE), "Bob can't become Cy on a device");
+    assert!(invites(&mut eve).is_empty(), "no link was made");
+    // Removed, Eve keeps nothing that opens the team or Cy's private file.
+    assert_eq!(request(&mut cy_team, Admin::RemoveMember { id: eve_me.id }), AdminReply::Done);
+    assert!(open_team(addr, &eve_key).is_err());
+    assert!(hello(addr, &secret, &eve_key, "Eve").is_err());
+    // Each member makes one for themself, named or not.
     assert!(matches!(ask(&mut team, Some(&bob.id)), AdminReply::Invited(_)), "naming himself");
+    assert!(matches!(ask(&mut cy_team, None), AdminReply::Invited(_)));
     // The server key names the member: it is nobody itself.
     let by_operator = |whose: Option<&str>| operator(dir.path(), addr, Admin::LinkDevice { member: whose.map(str::to_string), expires: None });
     assert!(failed(&by_operator(None), NAME_THE_MEMBER));
     assert!(failed(&by_operator(Some("000000000000")), "no member"));
-    let AdminReply::Invited(link) = by_operator(Some(&ada.id)) else { panic!("no device link") };
-    assert_eq!(redeem(addr, &link.code, "").unwrap().team.me.id, ada.id);
+    let AdminReply::Invited(link) = by_operator(Some(&cy.id)) else { panic!("no device link") };
+    assert_eq!(redeem(addr, &link.code, "").unwrap().team.me.id, cy.id);
+}
+
+/// A link to one more device an admin made for someone else on a server from before the rule above
+/// no longer works; the member's own and the server key's still do.
+#[test]
+fn a_device_link_an_admin_made_for_someone_else_no_longer_works() {
+    let dir = TempDir::new("devices-old-links");
+    let member = |id: &str, name: &str, admin: bool, key: &str| json!({ "id": id, "name": name, "access": "edit", "admin": admin, "joined": 1, "keys": [hash(key)], "via": "operator" });
+    let link = |id: &str, code: &str, by: &str| {
+        json!({ "id": id, "code_sha256": hash(code), "access": "edit", "admin": true, "label": "Another device for Cy", "uses": 0,
+            "max_uses": 1, "expires": now() + 86_400, "created": 1, "by": by, "for_member": "0c0c0c0c0c0c" })
+    };
+    let (eves, cys, operators) = ("EveMadeThisCode00000001", "CyMadeThisCode000000001", "OperatorMadeCode0000001");
+    let roster = json!({
+        "members": [member("0e0e0e0e0e0e", "Eve", true, "EvesKeyEvesKey00000001"), member("0c0c0c0c0c0c", "Cy", true, "CysKeyCysKey0000000001")],
+        "invites": [link("0a0000000001", eves, "0e0e0e0e0e0e"), link("0a0000000002", cys, "0c0c0c0c0c0c"), link("0a0000000003", operators, "operator")],
+    });
+    std::fs::write(dir.path().join(MEMBERS), roster.to_string()).unwrap();
+    let server = crate::start(&crew(dir.path())).unwrap();
+    let addr = server.addr();
+    let (mut cy, _) = open_team(addr, "CysKeyCysKey0000000001").unwrap();
+    assert_eq!(invites(&mut cy).iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["0a0000000002", "0a0000000003"]);
+    assert_eq!(redeem(addr, eves, "").err().as_deref(), Some(WRONG_INVITE));
+    for code in [cys, operators] {
+        assert_eq!(redeem(addr, code, "").unwrap().team.me.id, "0c0c0c0c0c0c");
+    }
 }
 
 #[test]
@@ -101,9 +152,9 @@ fn removing_the_member_ends_every_device_and_the_links_made_for_them() {
     let (bob_key, bob) = member(dir.path(), addr, "Bob", Access::Edit, false);
     let (mut team, _) = open_team(addr, &bob_key).unwrap();
     let laptop = redeem(addr, &device_link(&mut team, None, None).code, "").unwrap().key;
-    // One link Bob made for himself and one Ada made for him are still waiting.
+    // One link Bob made for himself and one the server key made for him are still waiting.
     let his = device_link(&mut team, None, None);
-    let hers = device_link(&mut ada, Some(&bob.id), None);
+    let hers = operator_link(dir.path(), addr, &bob.id);
     let (mut in_file, ..) = hello(addr, &file, &laptop, "Bob").unwrap();
     // Removed, Bob's connections on both devices end, and neither key opens anything.
     assert_eq!(request(&mut ada, Admin::RemoveMember { id: bob.id.clone() }), AdminReply::Done);

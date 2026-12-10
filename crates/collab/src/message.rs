@@ -632,10 +632,11 @@ pub enum Admin {
     // More devices for one member, appended likewise.
     /// A link for using the team on one more device as the same member
     /// ([`AdminReply::Invited`]): joining with its code gives that member one more key of their
-    /// own, keeps their name and access, and works once. `member`: whose (`None`: yourself; someone
-    /// else's: team admins only). `expires`: when it stops working (seconds since 1970, UTC;
-    /// `None`: in 7 days). A member has at most [`MAX_DEVICES`] keys. Removing the member ends every
-    /// device's key.
+    /// own, keeps their name and access, and works once. `member`: whose (`None`: yourself). A
+    /// member, an admin too, asks only for their own; someone else's is for the server key alone
+    /// (a managing connection names the member). `expires`: when it stops working (seconds since
+    /// 1970, UTC; `None`: in 7 days). A member has at most [`MAX_DEVICES`] keys. Removing the member
+    /// ends every device's key.
     LinkDevice { member: Option<String>, expires: Option<u64> },
     // Private and archived team files, appended likewise.
     /// Make a team file private to a member, so only they see and open it, or the whole team's
@@ -979,7 +980,7 @@ pub const MAX_DEVICES: usize = 10;
 /// [`Admin::Members`], [`Admin::RenameMember`] and [`Admin::RemoveMember`] about themself, and for
 /// the team's admins [`Admin::Invite`], [`Admin::Invites`], [`Admin::RevokeInvite`],
 /// [`Admin::SetMember`], those about anyone and [`Admin::Remove`] of a team file; anything else is
-/// `Failed`. Any member may ask for [`Admin::LinkDevice`] about themself, admins about anyone.
+/// `Failed`. Any member may ask for [`Admin::LinkDevice`] about themself, and only about themself.
 /// Changing or removing a member ends their connections with `Refused` and the reason. A member
 /// joins a file of the team with a [`Hello`] whose token is their key. Servers older than this
 /// message can't read it and refuse the connection.
