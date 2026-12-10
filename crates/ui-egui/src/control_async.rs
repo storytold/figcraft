@@ -14,6 +14,7 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use base64::Engine as _;
 use egui::Context;
 use figcraft_doc::{ExportFormat, ExportSize, NodeId};
+use figcraft_engine::cmd::animation::video::Mp4Export;
 use figcraft_engine::cmd::file::{CompletedNativeSave, PreparedNativeSave, export_bytes, export_ids};
 use figcraft_engine::file_access::Roots;
 use serde_json::{Value, json};
@@ -253,9 +254,10 @@ pub(crate) fn spawn_ui_save(app: &mut FigApp) -> bool {
     }
 }
 
-/// Intercept slow control requests (`ui.render` and native `engine.execute("file.save")`) and run
-/// them off the UI thread. Returns `None` when the request was handled or spawned asynchronously,
-/// or `Some(r)` to fall through to normal synchronous `control::handle`.
+/// Intercept slow control requests (`ui.render`, native `engine.execute("file.save")` and
+/// `engine.execute("motion.export", {format: "mp4"})`) and run them off the UI thread. Returns
+/// `None` when the request was handled or spawned asynchronously, or `Some(r)` to fall through to
+/// normal synchronous `control::handle`.
 pub(crate) fn try_dispatch(app: &mut FigApp, ctx: &Context, r: ControlRequest) -> Option<ControlRequest> {
     if r.method == "ui.render" {
         dispatch_render(app, ctx, r);
@@ -264,7 +266,43 @@ pub(crate) fn try_dispatch(app: &mut FigApp, ctx: &Context, r: ControlRequest) -
     if is_save(&r) {
         return dispatch_save(app, ctx, r);
     }
+    if is_mp4_export(&r) {
+        dispatch_mp4(app, ctx, r);
+        return None;
+    }
     Some(r)
+}
+
+fn is_mp4_export(r: &ControlRequest) -> bool {
+    let cmd = r.params.get("command").and_then(Value::as_str).unwrap_or_default();
+    r.method == "engine.execute" && Mp4Export::is_call(cmd, r.params.get("params").unwrap_or(&Value::Null))
+}
+
+/// An agent's MP4 export: read on the UI thread from a snapshot of its document, then rendered,
+/// encoded and written on a worker under the request's file access roots; the reply is the
+/// command's result.
+fn dispatch_mp4(app: &mut FigApp, ctx: &Context, r: ControlRequest) {
+    let params = r.params.get("params").cloned().unwrap_or_else(|| json!({}));
+    let job = in_document(app, &r.params, |s| Mp4Export::prepare(s, &params).map_err(|e| e.to_string()));
+    let job = match job {
+        Ok(job) => job,
+        Err(err) => {
+            let _ = r.reply.send(ControlReply { id: r.id, result: Err(err) });
+            return;
+        }
+    };
+    let roots = r.roots.or_else(|| app.automation_roots.clone());
+    let (id, reply) = (r.id, r.reply);
+    let (id_bg, reply_bg, repaint) = (id.clone(), reply.clone(), ctx.clone());
+    let spawned = std::thread::Builder::new().name("figcraft-mcp-video".into()).stack_size(figcraft_render::RENDER_STACK).spawn(move || {
+        // A panic is an error, so the caller always hears back.
+        let result = figcraft_engine::file_access::confined(roots.as_ref(), || figcraft_engine::guard::run("motion.export", || job.run()));
+        let _ = reply_bg.send(ControlReply { id: id_bg, result: result.map_err(|e| e.to_string()) });
+        repaint.request_repaint();
+    });
+    if let Err(err) = spawned {
+        let _ = reply.send(ControlReply { id, result: Err(format!("couldn't start video worker: {err}")) });
+    }
 }
 
 fn dispatch_render(app: &mut FigApp, ctx: &Context, r: ControlRequest) {
@@ -370,6 +408,47 @@ mod video_tests {
 
     fn toast(app: &FigApp) -> String {
         app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default()
+    }
+
+    /// An agent's `motion.export {format: "mp4"}` runs on a worker and answers the command's
+    /// result; a request confined to one folder can't write outside it.
+    #[test]
+    fn an_agents_mp4_export_runs_on_a_worker_within_its_roots() {
+        use crate::control::ControlRequest;
+        use figcraft_engine::file_access::Roots;
+        use std::sync::Arc;
+        let dir = std::env::temp_dir().join(format!("figcraft-video-mcp-{}", std::process::id()));
+        let inside = dir.join("inside");
+        std::fs::create_dir_all(&inside).unwrap();
+        let mut s = Session::new();
+        let r = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone();
+        for (time, x) in [(0, 0), (500, 80)] {
+            s.execute("motion.keyframe", &json!({"ids": [r], "property": "Position", "time": time, "value": {"Vec2": {"x": x, "y": 0}}})).unwrap();
+        }
+        let mut app = FigApp::new(s, Box::new(crate::NoServices));
+        let inside_path = inside.display().to_string();
+        let roots = Arc::new(Roots::new(std::slice::from_ref(&inside_path), std::slice::from_ref(&inside_path)).unwrap());
+        let mut export = |path: &std::path::Path| {
+            let (reply, rx) = std::sync::mpsc::channel();
+            let params = json!({"command": "motion.export", "params": {"format": "mp4", "path": path.to_string_lossy()}});
+            let r = ControlRequest {
+                roots: Some(Arc::clone(&roots)),
+                id: json!(1),
+                method: "engine.execute".into(),
+                params,
+                reply,
+                state: Default::default(),
+            };
+            assert!(super::try_dispatch(&mut app, &egui::Context::default(), r).is_none(), "exported on a worker");
+            rx.recv().unwrap().result
+        };
+        let out = inside.join("slide.mp4");
+        assert_eq!(export(&out).unwrap()["frames"], 120, "the command's result");
+        assert!(figcraft_format::video::size(&std::fs::read(&out).unwrap()).is_some(), "a video the reader plays");
+        let outside = dir.join("outside.mp4");
+        assert!(export(&outside).is_err(), "outside its roots");
+        assert!(!outside.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// File ▸ Export animation as MP4… writes the video on a worker: the menu returns before the

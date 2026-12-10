@@ -12,6 +12,7 @@ use figcraft_format::video::{MAX_SIDE, Mp4Encoder};
 use figcraft_geom::Rect;
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::sync::Arc;
 
 const CMD: &str = "motion.export";
 /// The most frames one video renders (a minute at 60 frames a second).
@@ -33,21 +34,52 @@ pub struct Video {
 }
 
 pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
-    let (page, ids) = exported(s, p)?;
-    let v = mp4(s.doc()?, page, &ids, num(p, "scale").unwrap_or(1.0), &|_, _| {})?;
-    let mut r = json!({"format": "mp4", "frames": v.frames, "fps": v.fps, "duration": v.duration_ms, "width": v.width, "height": v.height});
-    match string(p, "path") {
-        Some(path) => {
-            crate::file_access::write(&path, &v.bytes)?;
-            r["path"] = json!(path);
-            r["bytes"] = json!(v.bytes.len());
-        }
-        None => {
-            use base64::Engine as _;
-            r["data"] = json!(base64::engine::general_purpose::STANDARD.encode(&v.bytes));
-        }
+    Mp4Export::prepare(s, p)?.run()
+}
+
+/// A `motion.export {format: "mp4"}` call read on the session's thread, with a snapshot of its
+/// document, so the slow part ([`Mp4Export::run`]) can run on another thread (the window's control
+/// channel does) and answer what the command would have.
+pub struct Mp4Export {
+    doc: Arc<Document>,
+    page: NodeId,
+    ids: Vec<NodeId>,
+    scale: f64,
+    path: Option<String>,
+}
+
+impl Mp4Export {
+    /// Refuses what [`Session::execute`] would before running the command.
+    pub fn prepare(s: &Session, p: &Value) -> Result<Mp4Export> {
+        crate::cmd::refuse_unknown_params(CMD, p)?;
+        crate::board::refuse_on_board(s, CMD)?;
+        let (page, ids) = exported(s, p)?;
+        Ok(Mp4Export { doc: Arc::clone(&s.ds()?.doc), page, ids, scale: num(p, "scale").unwrap_or(1.0), path: string(p, "path") })
     }
-    Ok(r)
+
+    /// The video, written to `path` (under the file access roots of the thread it runs on) or
+    /// returned as base64 `data`: the command's result.
+    pub fn run(self) -> Result<Value> {
+        let v = mp4(&self.doc, self.page, &self.ids, self.scale, &|_, _| {})?;
+        let mut r = json!({"format": "mp4", "frames": v.frames, "fps": v.fps, "duration": v.duration_ms, "width": v.width, "height": v.height});
+        match self.path {
+            Some(path) => {
+                crate::file_access::write(&path, &v.bytes)?;
+                r["path"] = json!(path);
+                r["bytes"] = json!(v.bytes.len());
+            }
+            None => {
+                use base64::Engine as _;
+                r["data"] = json!(base64::engine::general_purpose::STANDARD.encode(&v.bytes));
+            }
+        }
+        Ok(r)
+    }
+
+    /// Whether a command call is `motion.export` with `format: "mp4"`.
+    pub fn is_call(cmd: &str, p: &Value) -> bool {
+        cmd == CMD && string(p, "format").is_some_and(|f| f.trim().eq_ignore_ascii_case("mp4"))
+    }
 }
 
 /// `ids` (on `page`: its top-level layers, or one layer) as an MP4 of the page's timeline at

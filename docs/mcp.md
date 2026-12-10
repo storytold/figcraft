@@ -683,7 +683,9 @@ whatever FigCraft's settings say, as above.
   `{format, frames, fps, duration (ms), width, height}` with `path` and `bytes`, or base64 `data`
   without `path`. Refused with the reason, before anything is drawn: when nothing there is
   animated, past 3600 frames, past 2 billion pixels over all frames, with a side past 8192 pixels,
-  and in the browser version, which has no video encoder. File ▸ Export animation as MP4… exports
+  and in the browser version, which has no video encoder. In the desktop window the export runs
+  on a background thread, so the window stays responsive and the call answers when the file is
+  done. File ▸ Export animation as MP4… exports
   the current page the same way on a background thread, its toast counting the frames drawn, and `figcraft-cli export --format mp4` does too (`docs/cli.md`).
 - **Variables**: `variable.bind` refuses a variable of a type the field doesn't take (a colour on
   `width`); scopes only filter pickers. `variable.delete` / `variable.deleteCollection` unbind the
