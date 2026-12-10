@@ -121,8 +121,10 @@ impl LiveLink for Link {
         req: Option<figcraft_engine::figcraft_collab::message::Admin>,
     ) -> Result<(figcraft_engine::live::HostInfo, Option<figcraft_engine::figcraft_collab::message::AdminReply>), String> {
         use figcraft_engine::figcraft_collab::message::{Admin, AdminReply};
-        if matches!(req, Some(Admin::Remove { .. })) {
-            self.0.lock().unwrap().removed.push(file.to_string());
+        match req {
+            Some(Admin::Remove { .. }) => self.0.lock().unwrap().removed.push(file.to_string()),
+            Some(Admin::Web) => return Ok((Default::default(), Some(AdminReply::Web { web: "https://share.example/app/".into() }))),
+            _ => {}
         }
         Ok((Default::default(), Some(AdminReply::Done)))
     }
@@ -359,6 +361,25 @@ fn sharing_online_shows_the_code_copies_it_and_stops() {
     assert!(has_text(&shapes, "NEW-ED1-T01") && has_text(&shapes, "Stop sharing") && !has_text(&shapes, "K7M-2QX-9TD"));
     let s = script.lock().unwrap();
     assert_eq!((s.published.len(), s.shares), (1, 1));
+}
+
+#[test]
+fn copy_embed_code_offers_the_file_a_frame_or_the_prototype_and_copies_an_iframe() {
+    let (mut h, script) = harness();
+    let shapes = open(&mut h);
+    click(&mut h, &shapes, "Start sharing");
+    let shapes = on_the_server(&mut h, &script, Some(("K7M2QX9TD", "4FHJ8R2WN")));
+    let shapes = click(&mut h, &shapes, "Copy embed code");
+    for t in ["Whole file", "Selected frame", "Prototype"] {
+        assert!(has_text(&shapes, t), "it offers {t:?}");
+    }
+    assert!(has_text(&shapes, "K7M-2QX-9TD"), "inside the Share popover");
+    click(&mut h, &shapes, "Whole file");
+    h.frames(3);
+    let copied = script.lock().unwrap().copied.clone();
+    let [code] = copied.as_slice() else { panic!("copied {copied:?}") };
+    assert!(code.starts_with("<iframe ") && code.contains("src=\"https://share.example/app/embed#join="), "{code}");
+    assert!(code.contains("ShareviewShareview00") && !code.contains("Shareedit"), "the view link, never the edit link: {code}");
 }
 
 #[test]

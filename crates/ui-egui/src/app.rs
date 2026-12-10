@@ -276,6 +276,8 @@ impl FigApp {
         tabs::relink_presents(self);
         // A window that only presents has no tabs to go to (crate::view_only).
         let view_only = self.ui.view_only.is_some();
+        // An embed of a file's canvas: the editor below draws it, its interface hidden.
+        let embed_canvas = view_only && crate::view_only::canvas(self);
         // A presentation in a window of its own plays on whatever this window shows.
         present::show_window(self, &ctx);
         if !view_only {
@@ -284,7 +286,7 @@ impl FigApp {
         // Control/window work and this pass's physical tab click may have replaced the owner.
         // A shared field ID in that replacement must never consume the old commit marker.
         let field_save = shortcuts::revalidate_field_save(self, &ctx, field_save);
-        if self.ui.present.is_some() || view_only {
+        if self.ui.present.is_some() || (view_only && !embed_canvas) {
             // Leaving the editor ends the way back from a main component to its instance.
             self.leave_return_to_instance();
             // A close request can arrive while the presenter fills the window. Let its unsaved
@@ -485,21 +487,26 @@ impl FigApp {
         }
         // Before the shortcuts: keys the hovered pane's prototype uses don't reach the editor, and
         // the arrows step through comment threads with the Comment tool.
-        present::show_pane(self, &ctx);
-        comments::keys(self, &ctx);
-        dev_compare::keys(self, &ctx);
-        branch_ui::keys(self, &ctx);
-        crate::version_compare::keys(self, &ctx);
-        live::dialog_keys(self, &ctx);
-        super::shortcuts_panel::keys(self, &ctx);
-        dialogs::keys(self, &ctx);
-        shortcuts::handle_input(self, &ctx, typing, paste, ime_input, field_save);
-        menus::popups(self, &ctx);
-        variable_ui::picker(self, &ctx);
-        style_picker::show(self, &ctx);
-        crate::component_panel::prop_edit_window(self, &ctx);
-        crate::layout_panel::show(self, &ctx);
-        crate::right::show_stroke_settings(self, &ctx);
+        // An embed's canvas has no shortcuts, menus or editing windows: it is only looked at.
+        if embed_canvas {
+            shortcuts::clear_field_save_marker(&ctx);
+        } else {
+            present::show_pane(self, &ctx);
+            comments::keys(self, &ctx);
+            dev_compare::keys(self, &ctx);
+            branch_ui::keys(self, &ctx);
+            crate::version_compare::keys(self, &ctx);
+            live::dialog_keys(self, &ctx);
+            super::shortcuts_panel::keys(self, &ctx);
+            dialogs::keys(self, &ctx);
+            shortcuts::handle_input(self, &ctx, typing, paste, ime_input, field_save);
+            menus::popups(self, &ctx);
+            variable_ui::picker(self, &ctx);
+            style_picker::show(self, &ctx);
+            crate::component_panel::prop_edit_window(self, &ctx);
+            crate::layout_panel::show(self, &ctx);
+            crate::right::show_stroke_settings(self, &ctx);
+        }
         self.end_unwanted_text_preview(&ctx);
         self.end_pen_outside_design();
         dialogs::show(self, &ctx);

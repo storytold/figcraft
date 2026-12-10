@@ -263,6 +263,13 @@ pub fn specs() -> Vec<CommandSpec> {
             server_info
         ),
         spec!(
+            "collab.embedCode",
+            "Copy embed code",
+            "{target?: file (default: the file, on the page it opens on) | frame (the layer `id`, default the one selected, zoomed to) | prototype (played from frame `id`, default where Present starts), id?} → {code (an `<iframe>` to paste into another page), url}: for a file shared online (`collab.share`) or published; the iframe shows the server's browser build (its `web_url`, asked of the server) with the file's view link, read-only and following every edit, and nothing to edit with. Refused when the file has no view link on a server, the server names no browser build, or is older than embed codes",
+            false,
+            super::embed::embed_code
+        ),
+        spec!(
             "collab.manageFile",
             "Manage published file",
             "{file (its id), server?, owner? (the server's address and the owner token you got when you published the file without the key; each defaults to what is recorded for one of your online files, see `collab.files`), key? (instead of `owner`: the server's key, also taken from ?key=… in `server`; manages any file on that server, such as one published with the key), action: links | createLink | revoke | share (others get new links and join codes) | unshare (the links and codes others got are revoked; the file stays yours on the server) | rename | remove (the file is deleted from the server and leaves your online files), access? (createLink: view (default) | comment | edit), label? (createLink), expires? (createLink, share: when the new links stop opening, in seconds since 1970 (UTC), later than now; joining with them is refused after it; default: never; a server older than link expiry refuses it), link? (revoke: a link's id), name? (rename)} → {links: [{id, access, label, created, expires (or null)}]} | {id, access, link (a new share link, shown once), expires} | {shared, code, viewCode, commentCode, editLink, viewLink, commentLink, expires} | {done}",

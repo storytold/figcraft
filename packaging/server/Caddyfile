@@ -22,13 +22,21 @@ figcraft.example.com {
 # directly inside it and subdirectories such as snippets/ kept. See packaging/web/README.md for
 # the browser's figcraft-server meta tag; never put a publishing key in public HTML.
 # Open the editor at /app/. The hostname root remains the WSS endpoint, not an editor homepage.
+# Set web_url = "https://figcraft.example.com/app/" in server.toml so embed codes point here.
+# Only /app/embed (the read-only embed view) may be framed by other sites; everything else,
+# the editor with an edit link included, only by this site's own pages.
 #
 # figcraft.example.com {
 # 	encode gzip
 #
 # 	redir /app /app/?{query} 308
 #
-# 	@entry path /app/ /app/index.html
+# 	@framed_here not path /app/embed
+# 	header @framed_here Content-Security-Policy "frame-ancestors 'self'"
+# 	header @framed_here X-Frame-Options SAMEORIGIN
+# 	rewrite /app/embed /app/index.html
+#
+# 	@entry path /app/ /app/index.html /app/embed
 # 	header @entry Cache-Control "no-cache"
 #
 # 	@release_assets path /app/figcraft-web-*.js /app/figcraft-web-*_bg.wasm
