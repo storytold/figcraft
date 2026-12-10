@@ -237,7 +237,7 @@ impl LiveLink for NetLink {
         // Until the upload is done the invite names only the server.
         let cfg = GuestConfig::new(Invite { server: server.clone(), file: String::new(), token: String::new() }, o.me);
         let member = o.member.map(|k| k.0);
-        let job = Publish { server, key, name: o.name, doc: o.doc, share: o.share, expires: o.expires, member };
+        let job = Publish { server, key, name: o.name, doc: o.doc, share: o.share, expires: o.expires, member, project: o.project };
         let (id, sock) = socket();
         let inbox = self.sessions.inbox();
         run(id, Driver::publish(sock, cfg, job, inbox.clone(), Instant::now()));

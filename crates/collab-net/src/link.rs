@@ -258,7 +258,7 @@ impl LiveLink for NetLink {
         let cfg = self.guest_config(Invite { server: server.clone(), file: String::new(), token: String::new() }, None, &o.me);
         let inbox = self.sessions.inbox();
         let member = o.member.map(|k| k.0);
-        let job = Publish { server, key, name: o.name, doc: o.doc, share: o.share, expires: o.expires, member };
+        let job = Publish { server, key, name: o.name, doc: o.doc, share: o.share, expires: o.expires, member, project: o.project };
         let guest = Guest::publish(job, cfg, inbox.clone()).map_err(|e| format!("can't start the connection: {e}"))?;
         self.started(session, Active::Guest(guest), inbox);
         Ok(())

@@ -205,13 +205,13 @@ fn not_published(e: &str) -> Next {
 /// Publish `job` (see the module docs): [`Event::Hosting`] (published without the key),
 /// [`Event::Published`] and, to share, [`Event::Shared`], then the join.
 pub(crate) fn publish(job: Publish) -> Next {
-    let Publish { server, key, name, doc, share, expires, member } = job;
-    let upload = match requests::upload(&name, &doc) {
-        Ok(r) => r,
-        Err(e) => return not_published(&e),
-    };
-    // A team member's: on a member connection, then joined with the key.
+    let Publish { server, key, name, doc, share, expires, member, project } = job;
+    // A team member's: on a member connection (into the project, if any), then joined with the key.
     if let Some(key) = member {
+        let upload = match requests::member_upload(&name, &doc, project.as_deref()) {
+            Ok(r) => r,
+            Err(e) => return not_published(&e),
+        };
         let ex = Exchange::member(server.clone(), &key, vec![upload]);
         return Next::Ask(
             Box::new(ex),
@@ -221,6 +221,10 @@ pub(crate) fn publish(job: Publish) -> Next {
             }),
         );
     }
+    let upload = match requests::upload(&name, &doc) {
+        Ok(r) => r,
+        Err(e) => return not_published(&e),
+    };
     let ex = Exchange::new(server.clone(), key.as_deref(), "", "", vec![upload]);
     Next::Ask(
         Box::new(ex),

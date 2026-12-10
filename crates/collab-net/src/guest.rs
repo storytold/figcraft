@@ -201,7 +201,7 @@ pub(crate) fn upload_file(
 fn upload(job: &Publish, mut cfg: GuestConfig) -> Result<(GuestConfig, Published, Option<HostInfo>), String> {
     let (edit, published, hosting) = match job.member.as_deref() {
         Some(key) => {
-            let publish = vec![requests::upload(&job.name, &job.doc)?];
+            let publish = vec![requests::member_upload(&job.name, &job.doc, job.project.as_deref())?];
             let (_, replies) = manage::team(&job.server, key, publish, &cfg.limits, cfg.connect_timeout)?;
             let (invite, published) = requests::member_uploaded(&job.server, replies.into_iter().next(), key)?;
             (invite, published, None)

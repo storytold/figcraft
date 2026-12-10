@@ -2,7 +2,8 @@
 //! admission is tested with the server): the desktop link asks the team on a member connection
 //! with the key, waiting or in the background; an invitation's code makes a member; a key or code
 //! the server refuses is its refusal, never echoed; and a file put in the team goes up on a member
-//! connection, then is joined with a hello whose token is the key.
+//! connection (into a project when it names one), then is joined with a hello whose token is the
+//! key.
 
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
@@ -35,10 +36,12 @@ fn doc() -> Document {
     d
 }
 
-/// What the scripted server was sent: each connection's first message, and every hello's token.
+/// What the scripted server was sent: each connection's first message, the project of each file
+/// put in the team (`None`: in none), and every hello's token.
 #[derive(Default)]
 struct Seen {
     opened: Vec<ClientMsg>,
+    put_in: Vec<Option<String>>,
     hello_tokens: Vec<String>,
 }
 
@@ -67,10 +70,12 @@ fn team_server(seen: Arc<Mutex<Seen>>) -> String {
                     ClientMsg::OpenTeam(o) if o.key == KEY => {
                         let _ = send(&mut ws, &ServerMsg::TeamReady(Box::new(team())));
                         while let Some(ClientMsg::Admin(req)) = read(&mut ws) {
-                            let reply = match req {
+                            let reply = match req.clone() {
                                 Admin::Members => AdminReply::Members(vec![me()]),
                                 // A member's file has no share links: the file alone.
-                                Admin::Publish { name, .. } => {
+                                Admin::Publish { name, .. } | Admin::PublishInto { name, .. } => {
+                                    let project = if let Admin::PublishInto { project, .. } = &req { project.clone() } else { None };
+                                    seen.lock().unwrap().put_in.push(project);
                                     AdminReply::Files(vec![FileInfo { id: FILE.into(), name, created: 1, updated: 1, seq: 0, bytes: 1, people: 0 }])
                                 }
                                 _ => AdminReply::Failed { reason: "team admins only".into() },
@@ -148,13 +153,11 @@ fn a_member_asks_the_team_with_their_key_and_an_invitation_makes_a_member() {
     assert!(events.iter().any(|(_, e)| matches!(e, Event::Net { job: 9, reply } if matches!(**reply, NetReply::Team(Ok(_))))), "{events:#?}");
 }
 
-#[test]
-fn a_member_puts_a_file_in_the_team_then_joins_it_with_their_key() {
-    let seen = Arc::new(Mutex::new(Seen::default()));
-    let server = team_server(seen.clone());
-    let mut link = link();
+/// Put a new file in the team on `server` as session `session`, into `project`: the events until
+/// the welcome.
+fn put_in_team(link: &mut NetLink, session: u64, server: &str, project: Option<&str>) -> Vec<(u64, Event)> {
     let opts = PublishOptions {
-        server: server.clone(),
+        server: server.to_string(),
         key: None,
         name: "Poster".into(),
         me: "Ada".into(),
@@ -162,16 +165,32 @@ fn a_member_puts_a_file_in_the_team_then_joins_it_with_their_key() {
         share: false,
         expires: None,
         member: Some(Secret(KEY.into())),
+        project: project.map(String::from),
     };
-    link.publish(1, opts).unwrap();
-    let events = poll_until(&mut link, "the welcome", |e| e.iter().any(|(_, e)| matches!(e, Event::Welcome { .. })));
+    link.publish(session, opts).unwrap();
+    poll_until(link, "the welcome", |e| e.iter().any(|(s, e)| *s == session && matches!(e, Event::Welcome { .. })))
+}
+
+#[test]
+fn a_member_puts_a_file_in_the_team_then_joins_it_with_their_key() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let server = team_server(seen.clone());
+    let mut link = link();
+    let events = put_in_team(&mut link, 1, &server, None);
     let published = events.iter().find_map(|(_, e)| if let Event::Published(p) = e { Some(p.clone()) } else { None }).unwrap();
     assert_eq!(published.file, FILE);
     assert!(published.edit.contains("team=1") && !published.edit.contains(KEY) && published.owner.is_none(), "{published:?}");
-    let seen = seen.lock().unwrap();
-    assert!(matches!(seen.opened.first(), Some(ClientMsg::OpenTeam(o)) if o.key == KEY), "uploaded on a member connection");
-    assert_eq!(seen.hello_tokens, [KEY], "joined with the key");
+    {
+        let seen = seen.lock().unwrap();
+        assert!(matches!(seen.opened.first(), Some(ClientMsg::OpenTeam(o)) if o.key == KEY), "uploaded on a member connection");
+        assert_eq!(seen.hello_tokens, [KEY], "joined with the key");
+    }
     link.leave(1);
+
+    // Straight into one of the team's projects.
+    put_in_team(&mut link, 2, &server, Some("p1"));
+    assert_eq!(seen.lock().unwrap().put_in, [None, Some("p1".to_string())], "the first in no project, the second in p1");
+    link.leave(2);
 }
 
 /// A member taken out of the team, or one who left, stops trying to get back into a file they were

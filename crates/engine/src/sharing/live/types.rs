@@ -563,6 +563,9 @@ pub struct PublishOptions {
     /// As a member of the team on the server, with this key (`key` is then `None`): the file goes
     /// on the team's list, and this app joins it with the key, as it joins any file of the team.
     pub member: Option<Secret>,
+    /// As a member, the id of the team's project the file goes in (`None`: in none). Only a server
+    /// that keeps projects reads it.
+    pub project: Option<String>,
 }
 
 /// The networking behind live sessions, installed by the app ([`Lives::install`]). It carries

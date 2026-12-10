@@ -27,6 +27,8 @@ pub struct Publish {
     /// As a member of the team on the server, with this key (`key` is then `None`): the file is
     /// uploaded on a member connection and joined with the key.
     pub member: Option<String>,
+    /// As a member, the team's project the file goes in (`None`: in none).
+    pub project: Option<String>,
 }
 
 /// How an error starts when the server said no (then its reason), rather than not answering.
@@ -74,6 +76,14 @@ pub(crate) fn upload(name: &str, doc: &Document) -> Result<Admin, String> {
     Ok(Admin::Publish { name: name.to_string(), snapshot })
 }
 
+/// The request that puts `doc` in the team as a member's new file named `name`, in the team's
+/// project `project`; without one, the plain [`upload`] (a server older than projects reads it).
+pub(crate) fn member_upload(name: &str, doc: &Document, project: Option<&str>) -> Result<Admin, String> {
+    let Some(project) = project else { return upload(name, doc) };
+    let snapshot = Replica::new(doc.clone()).snapshot().map_err(|e| e.to_string())?;
+    Ok(Admin::PublishInto { name: name.to_string(), snapshot, project: Some(project.to_string()) })
+}
+
 /// What `server`'s answer to [`upload`] means: the edit link to join the file with, and where it
 /// is with its links (and its owner token, published without the key).
 pub(crate) fn uploaded(server: &Endpoint, reply: Option<AdminReply>) -> Result<(Invite, Published), String> {
@@ -89,7 +99,7 @@ pub(crate) fn uploaded(server: &Endpoint, reply: Option<AdminReply>) -> Result<(
     Ok((edit, published))
 }
 
-/// What `server`'s answer to [`upload`] on a member connection means: the invite to join the new
+/// What `server`'s answer to [`member_upload`] on a member connection means: the invite to join the new
 /// file with (the member's `key` its token), and where it is. A member's file has no share links
 /// (the server answers with the file alone): no owner token, and its team link to hand out.
 pub(crate) fn member_uploaded(server: &Endpoint, reply: Option<AdminReply>, key: &str) -> Result<(Invite, Published), String> {

@@ -54,7 +54,16 @@ fn server() -> Endpoint {
 fn job(key: Option<&str>, share: bool) -> Publish {
     let mut doc = Document::new("Poster");
     doc.repair();
-    Publish { server: server(), key: key.map(String::from), name: "Poster".into(), doc: Arc::new(doc), share, expires: None, member: None }
+    Publish {
+        server: server(),
+        key: key.map(String::from),
+        name: "Poster".into(),
+        doc: Arc::new(doc),
+        share,
+        expires: None,
+        member: None,
+        project: None,
+    }
 }
 
 fn config() -> GuestConfig {
@@ -619,8 +628,9 @@ fn the_browser_asks_the_team_with_the_members_key_and_joins_it_with_a_code() {
     assert!(matches!(sent.as_slice(), [ClientMsg::Redeem(r)] if r.code == CODE && r.name == "Bo"), "{sent:?}");
 }
 
-/// A file put in the team from the browser goes up on a member connection; then the browser joins
-/// it with the key, and the file's links are its team link (no token).
+/// A file put in the team from the browser goes up on a member connection (into a project when it
+/// names one); then the browser joins it with the key, and the file's links are its team link (no
+/// token).
 #[test]
 fn the_browser_puts_a_file_in_the_team_then_joins_it_with_the_key() {
     let t0 = Instant::now();
@@ -637,4 +647,11 @@ fn the_browser_puts_a_file_in_the_team_then_joins_it_with_the_key() {
     assert!(p.file == FILE && p.edit.contains("team=1") && !p.edit.contains(KEY) && p.view.is_empty() && p.owner.is_none(), "{p:?}");
     d.opened(t0);
     assert!(matches!(last(&d), ClientMsg::Hello(h) if h.token == KEY && h.file == FILE), "the join's hello carries the key");
+
+    // Into one of the team's projects: the server is asked to put it there.
+    let (mut d, _) = publish(Publish { member: Some(KEY.into()), project: Some("p1".into()), ..job(None, false) }, t0);
+    d.opened(t0);
+    say(&mut d, &team_ready(), t0);
+    let into = matches!(last(&d), ClientMsg::Admin(Admin::PublishInto { name, project, .. }) if name == "Poster" && project.as_deref() == Some("p1"));
+    assert!(into, "{:?}", last(&d));
 }

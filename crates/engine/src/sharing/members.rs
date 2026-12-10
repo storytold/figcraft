@@ -486,7 +486,7 @@ fn publish(s: &mut Session, p: &Value) -> Result<Value> {
             s.execute(new, &json!({"name": name.clone().unwrap_or_else(|| "Untitled".into())}))?;
         }
     }
-    let id = start_member_publish(s, CMD, &t.server, &t.key, name)?;
+    let id = start_member_publish(s, CMD, &t.server, &t.key, name, None)?;
     Ok(s.live.get(id).map_or(Value::Null, |l| s.summary(l)))
 }
 
