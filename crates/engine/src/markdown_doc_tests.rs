@@ -200,3 +200,106 @@ fn a_code_block_that_lost_its_code_is_made_again() {
         node(&s, b).children.iter().map(|c| node(&s, *c)).filter(|n| n.kind.text().is_some()).map(|n| n.child_layout.absolute).collect();
     assert_eq!(texts, vec![false, true], "its code, then its line numbers");
 }
+
+/// The page point at the middle of the first drawn stretch of the link to `url` in document `d`;
+/// None where no font draws it.
+fn link_point(s: &Session, d: NodeId, url: &str) -> Option<(f64, f64)> {
+    let doc = s.doc().unwrap();
+    let c = node(s, d)
+        .children
+        .into_iter()
+        .find(|c| doc.node(*c).and_then(|n| n.kind.text()).is_some_and(|td| td.runs.iter().any(|r| r.style.link.as_deref() == Some(url))))?;
+    let n = doc.node(c).unwrap();
+    let run = n.kind.text().unwrap().runs.iter().find(|r| r.style.link.as_deref() == Some(url)).unwrap();
+    let (layout, dy) = figcraft_text::layout_node(n).unwrap();
+    if layout.glyphs.is_empty() {
+        return None; // no fonts
+    }
+    let b = layout.selection_rects(run.start, run.end)[0];
+    let p = doc.world_transform(c) * figcraft_geom::Point::new(b.center().x, b.center().y + dy);
+    Some((p.x, p.y))
+}
+
+/// A click on document `d`'s link to `url`; with no fonts to draw it, the command such a click
+/// runs. Whether it was a click.
+fn click(s: &mut Session, d: NodeId, url: &str) -> bool {
+    let Some((x, y)) = link_point(s, d, url) else {
+        let _ = s.execute("document.followLink", &json!({"url": url}));
+        return false;
+    };
+    s.pointer(&PointerEvent::at(PointerKind::Down, x, y, 1.0)).unwrap();
+    s.pointer(&PointerEvent::at(PointerKind::Up, x, y, 1.0)).unwrap();
+    true
+}
+
+/// The link run to `url` in document `d`'s text.
+fn link_style(s: &Session, d: NodeId, url: &str) -> figcraft_doc::TextStyle {
+    let doc = s.doc().unwrap();
+    node(s, d)
+        .children
+        .iter()
+        .filter_map(|c| doc.node(*c).and_then(|n| n.kind.text()))
+        .find_map(|td| td.runs.iter().find(|r| r.style.link.as_deref() == Some(url)).map(|r| r.style.clone()))
+        .unwrap()
+}
+
+#[test]
+fn a_click_on_a_link_selects_its_component_or_opens_its_variable() {
+    let mut s = Session::new();
+    // The component sits on another page: following the link goes there.
+    let first = s.page().unwrap();
+    s.execute("page.add", &json!({})).unwrap();
+    let r = id(&s.execute("node.create", &json!({"type": "rectangle", "x": 2000, "y": 2000})).unwrap(), "id");
+    let comp = NodeId(s.execute("component.create", &json!({"ids": [r]})).unwrap()["id"].as_u64().unwrap());
+    let other = s.page().unwrap();
+    s.execute("variable.createCollection", &json!({"name": "Tokens"})).unwrap();
+    let var = s.execute("variable.create", &json!({"collection": "Tokens", "name": "space", "type": "number", "value": 8})).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    s.execute("page.select", &json!({"id": first})).unwrap();
+    let (to_comp, to_var) = (comp.link(), format!("figcraft://variable/{var}"));
+    let d = document(&mut s, &format!("Use the [button]({to_comp}) with [the spacing]({to_var})."));
+    assert_eq!(link_style(&s, d, &to_comp).decoration, TextDecoration::Underline);
+
+    click(&mut s, d, &to_comp);
+    assert_eq!((s.selection(), s.page().unwrap()), (vec![comp], other), "the component is selected on its page");
+
+    s.execute("page.select", &json!({"id": first})).unwrap();
+    s.ui_requests.clear();
+    click(&mut s, d, &to_var);
+    assert!(s.ui_requests.iter().any(|q| q.kind == "variable.open" && q.data["id"] == json!(var)), "the variable is opened");
+}
+
+#[test]
+fn a_link_to_something_deleted_is_drawn_broken_and_does_nothing() {
+    let mut s = Session::new();
+    let r = id(&s.execute("node.create", &json!({"type": "rectangle", "x": 900})).unwrap(), "id");
+    let to_r = r.link();
+    let d = document(&mut s, &format!("See [the box]({to_r}), [a ghost](figcraft://variable/VariableID:404) and [junk](figcraft://node/x)."));
+    let whole = link_style(&s, d, &to_r);
+    for gone in ["figcraft://variable/VariableID:404", "figcraft://node/x"] {
+        let st = link_style(&s, d, gone);
+        assert_eq!(st.decoration, TextDecoration::Strikethrough, "{gone}");
+        assert_ne!(st.fills, whole.fills, "{gone} is drawn in another colour");
+    }
+
+    s.execute("edit.delete", &json!({"ids": [r]})).unwrap();
+    let broken = link_style(&s, d, &to_r);
+    assert_eq!(broken.decoration, TextDecoration::Strikethrough);
+    assert_ne!(broken.fills, whole.fills);
+    // A click on it changes nothing beyond picking the document, and says why.
+    s.execute("select.none", &json!({})).unwrap();
+    let before = s.doc().unwrap().clone();
+    s.message = None;
+    if click(&mut s, d, &to_r) {
+        assert!(s.message.is_some());
+        assert_eq!(s.selection(), vec![d]);
+    }
+    assert!(s.execute("document.followLink", &json!({"url": to_r})).is_err());
+    assert!(*s.doc().unwrap() == before, "the file is unchanged");
+
+    // Undone, the box is back and so is the link.
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(link_style(&s, d, &to_r), whole);
+}
