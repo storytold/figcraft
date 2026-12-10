@@ -33,10 +33,14 @@ pub fn simplify_tolerance(amount: f64) -> f64 {
     0.05 * 10f64.powf(amount / 50.0)
 }
 
-/// After `motion.fromStates`: the timeline opens on the new keys, and a toast says what was keyed
-/// and how many layers had no match.
+/// After `motion.fromStates`: the keyed layers are selected, so the timeline (which lists the
+/// selection) opens on their new tracks, and a toast says what was keyed and how many layers had
+/// no match.
 fn states_keyed(app: &mut FigApp, out: &serde_json::Value) {
     let count = |k: &str| out[k].as_u64().unwrap_or(0);
+    if out["keyedLayers"].as_array().is_some_and(|ids| !ids.is_empty()) {
+        app.run("select.set", json!({"ids": out["keyedLayers"]}));
+    }
     crate::motion::set_open(app, true);
     let keyed = i18n::trf("Layers keyed: {count}", &[("count", &count("layers"))]);
     let toast = match count("unmatched") {
@@ -126,13 +130,16 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
                 (Some(from), Ok(ds)) => {
                     crate::widgets::label(ui, tr("Animate the selected frame's layers to the frame:"), t.text_secondary);
                     let frames: Vec<_> = ds.doc.top_frames(ds.page).into_iter().filter(|f| *f != from).collect();
-                    for to in &frames {
-                        if let Some(node) = ds.doc.node(*to)
-                            && crate::widgets::button(ui, &node.name, false, true).clicked()
-                        {
-                            action = Some(("motion.fromStates", json!({"from": from, "to": to})));
+                    // A page of many frames scrolls instead of growing the dialog past the window.
+                    egui::ScrollArea::vertical().id_salt("motion_from_states").max_height(320.0).show(ui, |ui| {
+                        for to in &frames {
+                            if let Some(node) = ds.doc.node(*to)
+                                && crate::widgets::button(ui, &node.name, false, true).clicked()
+                            {
+                                action = Some(("motion.fromStates", json!({"from": from, "to": to})));
+                            }
                         }
-                    }
+                    });
                     if frames.is_empty() {
                         crate::widgets::label(ui, tr("No other frames on this page"), t.text_secondary);
                     }

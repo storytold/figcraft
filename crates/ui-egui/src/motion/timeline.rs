@@ -201,6 +201,12 @@ fn build_rows(app: &FigApp, page: NodeId) -> Vec<Row> {
     rows
 }
 
+/// The labels of the rows the timeline lists on `page`, top to bottom.
+#[cfg(test)]
+pub(crate) fn row_labels(app: &FigApp, page: NodeId) -> Vec<String> {
+    build_rows(app, page).into_iter().map(|r| r.label).collect()
+}
+
 pub fn panel(app: &mut FigApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     let Ok(page) = app.session.page() else { return };

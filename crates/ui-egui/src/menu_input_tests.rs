@@ -162,7 +162,11 @@ fn keyframes_from_two_states_asks_for_the_target_frame() {
     click(&mut ui, pos2(f64::midpoint(end.x0, end.x1) as f32, f64::midpoint(end.y0, end.y1) as f32));
     assert!(ui.app.ui.menu_input.is_none(), "the dialog closes");
     assert!(ui.app.ui.last_error.is_none());
-    assert!(ui.app.ui.motion_open, "the timeline shows the new keys");
+    assert!(ui.app.ui.motion_open, "the timeline opens");
+    // The keyed card is selected, so the timeline lists it with its new Position row.
+    let page = ui.app.session.page().unwrap();
+    let rows = crate::motion::timeline::row_labels(&ui.app, page);
+    assert_eq!(rows, ["Card", "Position"], "the timeline shows the new keys");
     let doc = ui.app.session.doc().unwrap();
     assert!(doc.subtree(NodeId(from)).iter().any(|id| !doc.node(*id).unwrap().motion.is_empty()), "the card is keyed");
 }

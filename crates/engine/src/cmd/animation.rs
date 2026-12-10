@@ -71,7 +71,7 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
         spec!(
             "motion.fromStates",
             "Keyframes from two states",
-            "{from, to, time?, duration?, ease?} (two top-level frames: every layer of `from` whose name path matches a layer of `to`, as smart animate pairs them, gets keyframes on each property that differs, its own value at `time` (0) and its match's at `time + duration` (300 ms), the segment eased by `ease` (EaseOut); the page's timeline grows to fit; returns the keys added and the layers left without a match)",
+            "{from, to, time?, duration?, ease?} (two top-level frames: every layer of `from` whose name path matches a layer of `to`, as smart animate pairs them, gets keyframes on each property that differs, its own value at `time` (0) and its match's at `time + duration` (300 ms), the segment eased by `ease` (EaseOut); the page's timeline grows to fit; refused when such a track already has a key inside the span; returns the keys added, the layers keyed and the layers left without a match)",
             true,
             from_states
         ),
@@ -149,6 +149,14 @@ fn from_states(s: &mut Session, p: &Value) -> Result<Value> {
                 stop = motion::AnimValue::Scalar(x + (y - x + 180.0).rem_euclid(360.0) - 180.0);
             }
             if start != stop && start.is_finite() && stop.is_finite() {
+                // A key already inside the span would split the new segment and its easing: refused,
+                // nothing written, rather than deleting the user's keys.
+                if let Some(k) = a.motion.track(prop).and_then(|t| t.keys.iter().find(|k| k.time_ms > time && k.time_ms < end)) {
+                    return Err(bad(
+                        CMD,
+                        format!("layer {} already has a {} key at {} ms, between {time} and {end} ms", f.0, prop.name(), k.time_ms),
+                    ));
+                }
                 keys.push((*f, prop, start, stop));
             }
         }
@@ -176,7 +184,10 @@ fn from_states(s: &mut Session, p: &Value) -> Result<Value> {
         doc.mark_dirty([page]);
     }
     doc.mark_dirty(layers.iter().copied());
-    Ok(json!({"added": keys.len() * 2, "layers": layers.len(), "unmatched": unmatched.len(), "unmatchedLayers": unmatched, "end": end}))
+    let keyed: Vec<u64> = layers.iter().map(|id| id.0).collect();
+    Ok(
+        json!({"added": keys.len() * 2, "layers": layers.len(), "keyedLayers": keyed, "unmatched": unmatched.len(), "unmatchedLayers": unmatched, "end": end}),
+    )
 }
 
 /// The property a name picks (`Opacity`, `Position`, `Stop 2 color`…), case-insensitively.
@@ -843,6 +854,24 @@ mod tests {
         for bad in [json!({"from": a.0, "to": a.0}), json!({"from": card.0, "to": b.0}), json!({"from": a.0, "to": b.0, "duration": 0})] {
             assert!(s.execute("motion.fromStates", &bad).is_err(), "{bad}");
         }
+    }
+
+    /// A key already inside the span would cut the generated segment short: the command refuses and
+    /// leaves every track as it was; outside the span, the user's keys stay beside the new ones.
+    #[test]
+    fn two_states_refuse_a_key_inside_the_span_and_keep_those_outside() {
+        let (mut s, a, b, card, ..) = two_states();
+        s.execute("motion.keyframe", &json!({"ids": [card.0], "property": "Opacity", "time": 150, "value": {"Scalar": 0.9}})).expect("key");
+        let before = s.doc().expect("doc").node(card).expect("card").motion.clone();
+        let err = s.execute("motion.fromStates", &json!({"from": a.0, "to": b.0})).expect_err("refused");
+        assert!(err.to_string().contains("150"), "{err}");
+        assert_eq!(s.doc().expect("doc").node(card).expect("card").motion, before, "nothing written");
+
+        let out = s.execute("motion.fromStates", &json!({"from": a.0, "to": b.0, "time": 500})).expect("after the key");
+        assert_eq!(out["keyedLayers"], json!([card.0]));
+        let n = s.doc().expect("doc").node(card).expect("card");
+        let opacity = n.motion.track(figcraft_doc::anim::motion::AnimProperty::Opacity).expect("opacity");
+        assert_eq!(opacity.keys.iter().map(|k| k.time_ms).collect::<Vec<_>>(), [150, 500, 800]);
     }
 
     #[test]
