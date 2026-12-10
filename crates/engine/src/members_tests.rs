@@ -97,7 +97,11 @@ impl Script {
             Admin::Team => AdminReply::Team { web: WEB.into(), files: self.files.clone() },
             Admin::TeamProjects => AdminReply::TeamProjects {
                 web: WEB.into(),
-                files: self.files.iter().map(|f| ProjectFile { team: f.clone(), project: self.placed.get(&f.file.id).cloned() }).collect(),
+                files: self
+                    .files
+                    .iter()
+                    .map(|f| ProjectFile { private_to: None, archived: false, team: f.clone(), project: self.placed.get(&f.file.id).cloned() })
+                    .collect(),
                 projects: self.projects.clone(),
             },
             Admin::CreateProject { .. } | Admin::RenameProject { .. } | Admin::MoveFile { .. } | Admin::Rename { .. }

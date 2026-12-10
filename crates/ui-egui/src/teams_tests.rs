@@ -107,7 +107,11 @@ impl Script {
             Admin::Team => AdminReply::Team { web: team_of(server).web, files: self.files_of(server) },
             Admin::TeamProjects => AdminReply::TeamProjects {
                 web: team_of(server).web,
-                files: self.files_of(server).into_iter().map(|f| ProjectFile { project: self.placed.get(&f.file.id).cloned(), team: f }).collect(),
+                files: self
+                    .files_of(server)
+                    .into_iter()
+                    .map(|f| ProjectFile { private_to: None, archived: false, project: self.placed.get(&f.file.id).cloned(), team: f })
+                    .collect(),
                 projects: self.projects.clone(),
             },
             Admin::CreateProject { name } if self.projects.iter().any(|p| p.name.eq_ignore_ascii_case(&name)) => {
