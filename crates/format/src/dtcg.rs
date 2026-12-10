@@ -174,13 +174,15 @@ fn color_value(c: Color, profile: ColorProfile) -> Value {
     o
 }
 
-/// Whether `v` holds design tokens (an object with a `$value` somewhere) rather than the variables
-/// JSON.
+/// Whether `v` holds design tokens (an object with a `$value` somewhere, or a top-level group that
+/// lists its modes under our extension, as an exported empty collection does) rather than the
+/// variables JSON.
 pub fn is_tokens(v: &Value) -> bool {
     fn has(v: &Value, depth: usize) -> bool {
         depth <= MAX_DEPTH && v.as_object().is_some_and(|o| o.contains_key("$value") || o.values().any(|c| has(c, depth + 1)))
     }
-    has(v, 0)
+    let declares = |g: &Value| g.as_object().and_then(extension).and_then(|e| e.get("modes")).is_some_and(Value::is_array);
+    has(v, 0) || v.as_object().is_some_and(|o| o.iter().any(|(k, g)| !k.starts_with('$') && declares(g)))
 }
 
 /// One token read: where it is and what it holds.
@@ -340,7 +342,8 @@ pub fn import(v: &Value, profile: ColorProfile, default_mode: &dyn Fn(&str) -> O
         });
     }
     // A group whose tokens were all skipped (a file of shadows) adds no collection.
-    vars.collections.retain(|c| declared.contains(&c.id) || vars.variables.iter().any(|v| v.collection == c.id));
+    let used: HashSet<&str> = vars.variables.iter().map(|v| v.collection.as_str()).collect();
+    vars.collections.retain(|c| declared.contains(&c.id) || used.contains(c.id.as_str()));
     if rems {
         w.push(format!("rem dimensions were read at {REM_PX} px to the rem"));
     }

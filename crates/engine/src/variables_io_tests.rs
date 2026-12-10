@@ -954,3 +954,18 @@ fn plain_design_tokens_update_the_default_mode() {
     assert_eq!(radius.values.get(&coll.modes[0].id), Some(&VariableValue::Number(10.0)));
     assert_eq!(radius.values.get(&coll.modes[1].id), Some(&VariableValue::Number(6.5)), "the other mode keeps its value");
 }
+
+// A tokens file of only an empty collection (#3499) reads back: it has no `$value` anywhere, only
+// the modes our extension lists.
+#[test]
+fn design_tokens_of_an_empty_collection_round_trip() {
+    let mut s = Session::new();
+    ex(&mut s, "variable.createCollection", json!({"name": "Empty", "modes": ["Light", "Dark"]}));
+    let text = ex(&mut s, "variable.export", json!({"format": "dtcg"}))["text"].as_str().unwrap().to_string();
+
+    let mut t = Session::new();
+    ex(&mut t, "variable.import", json!({"variables": text}));
+    let coll = t.doc().unwrap().variables.collection("Empty").expect("the empty collection reads back").clone();
+    let modes: Vec<&str> = coll.modes.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(modes, ["Light", "Dark"]);
+}
