@@ -227,12 +227,21 @@ impl<B: Backend> Hub<B> {
                 },
                 None => Some(rx.recv().unwrap_or(HubIn::Stop)),
             };
-            // A burst: handle what's waiting, then make it durable and answer.
+            // A burst: handle what's waiting, then make it durable and answer. The backend's work
+            // that came due goes first: a member whose file left the team list meanwhile is gone
+            // before anything they sent is handled. (Its time is asked again here, as the clock
+            // the backend counts in may have moved while the hub waited; a time a message of this
+            // burst brings forward is checked after the burst.)
+            let mut wake = self.backend.wake_at();
             let mut next = first;
             let mut handled = 0;
             while let Some(m) = next.take() {
                 if matches!(m, HubIn::Stop) {
                     break 'run;
+                }
+                if wake.is_some_and(|t| t <= Instant::now()) {
+                    self.wake_backend();
+                    wake = self.backend.wake_at();
                 }
                 self.handle(m);
                 handled += 1;
@@ -242,8 +251,7 @@ impl<B: Backend> Hub<B> {
             }
             self.flush_due(Instant::now());
             if self.backend.wake_at().is_some_and(|t| t <= Instant::now()) {
-                let unlisted = self.backend.wake();
-                self.unlist(unlisted);
+                self.wake_backend();
             }
             self.send_out();
         }
@@ -821,6 +829,13 @@ impl<B: Backend> Hub<B> {
             }
             self.gone(conn);
         }
+    }
+
+    /// The backend's time came: whoever is in a file that left the team list meanwhile with a
+    /// member's key is refused and closed.
+    fn wake_backend(&mut self) {
+        let unlisted = self.backend.wake();
+        self.unlist(unlisted);
     }
 
     /// Refuse connections with `why` and drop them at once (nothing more they send counts).

@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use figcraft_collab::Client;
 use figcraft_collab::message::{
-    Access, Admin, AdminReply, ClientMsg, LibraryReply, MemberInfo, Membership, OpenHosting, OpenLibrary, OpenTeam, PROTOCOL, Redeem, ResolveTeam,
-    ServerMsg, Signal, TeamInfo,
+    Access, Admin, AdminReply, ClientMsg, LibraryReply, Manage, MemberInfo, Membership, OpenHosting, OpenLibrary, OpenTeam, PROTOCOL, Redeem,
+    ResolveTeam, ServerMsg, Signal, TeamInfo,
 };
 use figcraft_collab_net::hub::UNLISTED;
 use figcraft_collab_net::{Endpoint, NetLimits, manage};
@@ -479,6 +479,38 @@ fn a_member_in_a_file_whose_sharing_expires_is_disconnected() {
     assert_eq!(refusal(&mut inside), UNLISTED);
     assert_eq!(refusal(&mut lib), UNLISTED);
     assert!(hello(addr, &file, &bob_key, "Bob").is_err());
+}
+
+/// A file whose last listing link expired is shared again with a join code on another link: the
+/// members who were in it are still disconnected, as the expiry came first.
+#[test]
+fn a_member_stays_disconnected_when_the_file_is_shared_again_after_its_link_expired() {
+    let dir = TempDir::new("members-relisted");
+    let server = crate::start(&crew(dir.path())).unwrap();
+    let addr = server.addr();
+    let (bob_key, _) = member(dir.path(), addr, "Bob", Access::Edit, false);
+    let file = match operator(dir.path(), addr, Admin::Publish { name: "Shared".into(), snapshot: snapshot("Shared") }) {
+        AdminReply::Published { file, .. } => file.id,
+        other => panic!("not published: {other:?}"),
+    };
+    let soon = now() + 3600;
+    let AdminReply::Link(expiring) = operator(dir.path(), addr, Admin::create_link(&file, Access::View, String::new(), Some(soon))) else {
+        panic!("no link")
+    };
+    let AdminReply::Link(other) = operator(dir.path(), addr, Admin::create_link(&file, Access::View, String::new(), None)) else { panic!("no link") };
+    assert!(matches!(operator(dir.path(), addr, Admin::Code { file: file.clone(), token: expiring.token }), AdminReply::Code { .. }));
+    let (mut inside, ..) = hello(addr, &file, &bob_key, "Bob").unwrap();
+    // The operator's connection is open before the link expires, so the code is its next message.
+    let mut op = Raw::connect(addr);
+    op.send(&ClientMsg::Manage(Manage { protocol: PROTOCOL, key: key(dir.path()), client_version: figcraft_collab::message::client_version() }));
+    assert!(matches!(op.next(), ServerMsg::Admin(r) if *r == AdminReply::Ready));
+    // Everything sent to Bob so far is read: his ping is answered.
+    inside.send(&ClientMsg::Ping);
+    until(&mut inside, |m| matches!(m, ServerMsg::Pong).then_some(()));
+    set_date(dir.path(), soon);
+    assert!(matches!(request(&mut op, Admin::Code { file: file.clone(), token: other.token }), AdminReply::Code { .. }));
+    inside.send(&ClientMsg::Ping);
+    assert_eq!(inside.next(), ServerMsg::Refused { reason: UNLISTED.into() });
 }
 
 #[test]
