@@ -20,11 +20,15 @@ pub struct Handled {
     /// Files that left the team list: whoever is in one, or uses its library, with a member's key
     /// is refused ([`UNLISTED`](super::UNLISTED)) and closed.
     pub unlisted: Vec<String>,
+    /// Files made private to a team member: `(file, member id)`; whoever is in one, or uses its
+    /// library, with another member's key is refused ([`MADE_PRIVATE`](super::MADE_PRIVATE)) and
+    /// closed.
+    pub private: Vec<(String, String)>,
 }
 
 impl From<AdminReply> for Handled {
     fn from(reply: AdminReply) -> Self {
-        Self { reply, revoked: Vec::new(), removed: None, blocked: None, ended: Vec::new(), unlisted: Vec::new() }
+        Self { reply, revoked: Vec::new(), removed: None, blocked: None, ended: Vec::new(), unlisted: Vec::new(), private: Vec::new() }
     }
 }
 
